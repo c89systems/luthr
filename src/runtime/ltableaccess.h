@@ -221,7 +221,7 @@ l_sinline int luaH_readhashvalue (global_State *g, const Node *nodes,
 }
 
 LUAI_FUNC int luaH_offeratomic (Table *, uint64_t);
-LUAI_FUNC int luaH_replacehashcell (LuaHashCell *, uint64_t, uint64_t);
+LUAI_FUNC int luaH_replacehashcell (LuaHashCell *, uint64_t *, uint64_t);
 LUAI_FUNC void luaH_syncatomic (Table *);
 
 l_sinline int luaH_readpackedrecord (Table *table, unsigned index, lu_byte kind,

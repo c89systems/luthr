@@ -97,6 +97,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_result_without_slot native_loop_result_gc
     parked cancel_parked idle_notifications standby_carriers idle_affinity metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
+    hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
     nursery_edges_incremental nursery_edges_generational
     nursery_survivors_incremental nursery_survivors_generational

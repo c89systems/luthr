@@ -155,8 +155,8 @@ int luaH_offeratomic (Table *table, uint64_t layout) {
   return advertise(table, layout, LUA_TABLE_SPLIT_VALUES);
 }
 
-int luaH_replacehashcell (LuaHashCell *cell, uint64_t old, uint64_t next) {
-  return __atomic_compare_exchange_n(&cell->word, &old, next, 0,
+int luaH_replacehashcell (LuaHashCell *cell, uint64_t *old, uint64_t next) {
+  return __atomic_compare_exchange_n(&cell->word, old, next, 0,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 

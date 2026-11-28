@@ -43,8 +43,8 @@ static void hold(void) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
 }
 
-int __real_luaH_replacehashcell(LuaHashCell *, uint64_t, uint64_t);
-int __wrap_luaH_replacehashcell(LuaHashCell *cell, uint64_t old,
+int __real_luaH_replacehashcell(LuaHashCell *, uint64_t *, uint64_t);
+int __wrap_luaH_replacehashcell(LuaHashCell *cell, uint64_t *old,
                                 uint64_t replacement) {
   if (cell == probe.atomic_cell && !probe.entered) {
     hold();
@@ -545,12 +545,16 @@ static void check_atomic_hash(lua_State *L) {
   lua_xmove(L, probe.first, 1);
   lua_pushboolean(L, 0);
   lua_setfield(L, 1, "field-1");
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "field-1");
   image = probe.table->node;
   require(image->u.hashflags & LUA_HASH_CELLS);
   probe.atomic_cell = luaH_hashcell(
       image,
       (const Node *)luaH_shortslot(luaH_shortposition(image, name), name));
-  probe.atomic_cell->word = LUA_HASH_CELL_EPOCH - LUA_HASH_CELL_STEP;
+  require((probe.atomic_cell->word & LUA_HASH_CELL_TAG) == LUA_VFALSE);
+  probe.atomic_cell->word =
+      LUA_HASH_CELL_EPOCH - LUA_HASH_CELL_STEP + LUA_VFALSE;
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 10;
   require(pthread_create(&writer, NULL, first, NULL) == 0);
@@ -587,6 +591,29 @@ static void check_atomic_hash(lua_State *L) {
   lua_setfield(L, 1, "field-1");
   require(lua_getfield(probe.first, 1, "field-1") == LUA_TNUMBER);
   require(lua_tointeger(probe.first, -1) == LUA_MININTEGER);
+  lua_pop(probe.first, 1);
+
+  /* An already shared young table still needs a remembered edge when it
+   * replaces a scalar in an active cell of the old receiver. */
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "field-1");
+  lua_newtable(L);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, -2, 1);
+  lua_lock(L);
+  GCObject *child = gcvalue(s2v(L->top.p - 1));
+  luaA_share(L, child);
+  require(!luaC_tracing(L));
+  if (luaC_kind(G(L)) == KGC_GENMINOR)
+    require(isold(obj2gco(probe.table)) && !isold(child));
+  lua_unlock(L);
+  lua_setfield(L, 1, "field-1");
+  if (luaC_kind(G(L)) == KGC_GENMINOR)
+    require(getage(obj2gco(probe.table)) == G_TOUCHED1);
+  lua_gc(L, LUA_GCSTEP, (size_t)0);
+  require(lua_getfield(probe.first, 1, "field-1") == LUA_TTABLE);
+  require(lua_rawgeti(probe.first, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(probe.first, -1) == 42);
 }
 
 int main(int argc, char **argv) {

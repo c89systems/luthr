@@ -95,10 +95,21 @@ static LuaScheduledTask *take (LuaScheduledTask **head,
   return task;
 }
 
+static int preferwriter (const LuaScheduledTask *task, const LuaCarrier *candidate) {
+  LuaCarrier *carrier = task->write_carrier;
+  return carrier != NULL && carrier != candidate &&
+    __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE) == NULL &&
+    monotonicns() < task->write_deadline;
+}
+
 static int eligible (LuaScheduledTask *task, LuaCarrier *carrier) {
   LuaCarrier *affinity = __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE);
   LuaScheduledTask *reserved;
   if (affinity != NULL && affinity != carrier) return 0;
+  if (task->write_carrier != NULL && affinity == NULL &&
+      task->reason == SC_READY && !task->native_pending &&
+      !__atomic_load_n(&task->root.stop_requested, __ATOMIC_RELAXED) &&
+      preferwriter(task, carrier)) return 0;
   reserved = __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE);
   return !task->native_pending || reserved == NULL || reserved == task;
 }
@@ -858,12 +869,18 @@ static void poll (LuaExecution *execution, lua_State *L) {
   int timed = task->polls == 0;  /* requests set polls to 1 in either mode */
   int serial = s->config.slots == 1;
   int reason = SC_READY;
+  int move = 0;
   unsigned publishing, reentry;
   if (!serial && L == task->root.thread)
     task->ready_live = L->task_live_bytes;
   pollnative(task, L);
   if (!timed && --task->polls != 0) return;
   task->polls = s->config.quantum_polls;
+  if (l_unlikely(task->write_move)) {
+    task->write_move = 0;
+    move = execution->native_depth == 0 && execution->pin_depth == 0 &&
+           preferwriter(task, task->carrier);
+  }
   if (l_unlikely(task->minor_deadline != 0)) {
     LuaExecution *driver = __atomic_load_n(&s->minor_driver, __ATOMIC_ACQUIRE);
     if (driver != execution) task->minor_deadline = 0;
@@ -878,7 +895,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
   ** also publishes the recipient's queue entry to the following load. */
   publishing = __atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE);
   reentry = __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE);
-  if (__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) == 0 &&
+  if (!move && __atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) == 0 &&
       reentry == 0 &&
       __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
     /* A notified waiter cannot enter the runnable queue until its outgoing
@@ -888,7 +905,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
     return;
   }
   /* A native return needs prompt access to the sole managed slot. */
-  if (timed && (!serial || reentry == 0)) {
+  if (!move && timed && (!serial || reentry == 0)) {
     uint64_t now = monotonicns();
     size_t live;
     if (task->slice_deadline == 0) {
@@ -938,6 +955,34 @@ static void poll (LuaExecution *execution, lua_State *L) {
   }
   else pause(task, reason);
   luaW_attach(L, depth);
+}
+
+/* Repeated CAS losses on one key indicate cache-line contention. Move
+** the next Lua quantum toward a shared carrier and let resource and
+** native continuations retain their ordinary eligibility. */
+void luaSC_hashconflict (lua_State *L, const void *cell) {
+  LuaExecution *execution = luaX_execution(L);
+  LuaScheduledTask *task;
+  LuaScheduler *s;
+  uintptr_t identity;
+  if (execution == NULL || execution->poll != poll ||
+      execution->native_depth != 0 || execution->pin_depth != 0) return;
+  task = execution->context;
+  s = task->scheduler;
+  if (task->external || s->config.slots <= 1 || !isLua(L->ci)) return;
+  identity = cast(uintptr_t, cell);
+  if (identity != task->write_cell) {
+    task->write_cell = identity;
+    task->write_collisions = 0;
+  }
+  if (++task->write_collisions != 4) return;
+  task->write_carrier = &s->carriers[(identity >> 6) % s->config.slots];
+  task->write_deadline = monotonicns() + 4 * DEFAULT_SLICE_NS;
+  if (task->carrier != task->write_carrier) {
+    task->write_move = 1;
+    task->polls = 1;
+    L->poll_remaining = 1;
+  }
 }
 
 static void resourcewait (LuaExecution *execution, pthread_mutex_t *mutex,
@@ -1138,14 +1183,16 @@ static int needslots (LuaScheduler *s) {
       (!luaW_stopped(&s->global->world) || haswork(s, NULL))) || collectorready(s));
 }
 
-static void recallslots (LuaScheduler *s) {
-  unsigned i, released = 0;
+static void pollcapacity (LuaScheduler *s) {
+  unsigned i, available = 0, released = 0;
   for (i = 0; i < s->config.slots; i++) {
     LuaExecutionSlot *slot = &s->slots[i];
     void *owner = __atomic_load_n(&slot->owner, __ATOMIC_ACQUIRE);
-    if (recallslot(slot, owner, NULL)) released++;
+    if (owner == NULL) available = 1;
+    else if (recallslot(slot, owner, NULL)) released++;
   }
-  if (released != 0) wakework(s, released > 1);
+  /* A carrier preference can expire while a free slot is already idle. */
+  if (available || released != 0) wakework(s, released > 1);
 }
 
 /* One idle carrier checks reservations while there is work to dispatch.
@@ -1168,7 +1215,7 @@ static void waitforwork (LuaCarrier *carrier) {
       s->slot_watcher = carrier;
       status = pthread_cond_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
-        if (carrier->sleeping && needslots(s)) recallslots(s);
+        if (carrier->sleeping && needslots(s)) pollcapacity(s);
       }
       else luaX_checksync(status);
     }
@@ -1210,6 +1257,7 @@ static void *carrierentry (void *argument) {
     if (task->carrier != NULL && task->carrier != carrier) task->migrations++;
     task->carrier = carrier;
     task->dispatches++;
+    if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
     luaCT_resume(&task->fiber, &carrier->context);
     lua_assert(luaQ_current() == NULL);
     lock(s);

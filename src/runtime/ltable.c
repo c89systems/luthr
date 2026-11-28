@@ -3756,6 +3756,61 @@ l_sinline int atomichashname (TString *name) {
   return name->shrlen < 2 || getstr(name)[0] != '_' || getstr(name)[1] != '_';
 }
 
+/* The stack is admitted throughout this transaction. A trace already in
+** progress uses the usual deletion barrier before publication. If tracing
+** starts here, its arm rendezvous still owes this stack's acknowledgement,
+** so shading after the compare precedes the first payload scan. */
+static void __attribute__((noinline)) finishpublishedhash (
+    lua_State *L, Table *table, TString *name, GCObject *object, uint64_t old) {
+  lu_byte tag = cast_byte(old & LUA_HASH_CELL_TAG);
+  if (luaC_tracing(L)) {
+    if (tag & BIT_ISCOLLECTABLE)
+      luaC_traceobject(L, cast(GCObject *, cast(uintptr_t, luaH_hashcellbody(old) << 3)));
+    luaC_traceobject(L, obj2gco(name));
+  }
+  if (tag == LUA_VEMPTY) luaC_syncbarrier(L, obj2gco(table), obj2gco(name));
+  if (object != NULL) luaC_syncbarrier(L, obj2gco(table), object);
+}
+
+/* A populated compact cell, an ordinary scalar or published table, and
+** an inactive marker need neither graph promotion nor the generic barrier. */
+l_sinline int replacepublishedhash (lua_State *L, Table *table, LuaHashCell *cell,
+    TString *name, const TValue *value, uint64_t replacement, uint64_t layout) {
+  global_State *g = G(L);
+  GCObject *object = NULL;
+  uint64_t old;
+  unsigned attempt;
+  if (iscollectable(value)) {
+    Table *referent;
+    if (!ttistable(value)) return 0;
+    referent = hvalue(value);
+    if (__atomic_load_n(&referent->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+      return 0;
+    object = obj2gco(referent);
+  }
+  old = __atomic_load_n(&cell->word, __ATOMIC_ACQUIRE);
+  for (attempt = 0; attempt < 16; ++attempt) {
+    uint64_t epoch = old & LUA_HASH_CELL_EPOCH;
+    lu_byte tag = cast_byte(old & LUA_HASH_CELL_TAG);
+    if (tag == 0 || epoch == LUA_HASH_CELL_EPOCH ||
+        (tag == LUA_VEMPTY && luaH_hashcellbody(old) != name->hash) ||
+        !luaH_samelayout(table, layout) || luaC_tracing(L))
+      return 0;
+    if ((old & ~LUA_HASH_CELL_EPOCH) == replacement) return 1;
+    if (luaH_replacehashcell(cell, &old, epoch | replacement)) {
+      if (luaC_tracing(L) ||
+          (luaC_kind(g) == KGC_GENMINOR &&
+           ((object != NULL && !isold(object)) ||
+            (tag == LUA_VEMPTY && !isold(obj2gco(name))))))
+        finishpublishedhash(L, table, name, object, old);
+      return 1;
+    }
+    if ((old & LUA_HASH_CELL_EPOCH) == epoch)
+      luaSC_hashconflict(L, cell);
+  }
+  return 0;
+}
+
 /* The value changes either before the layout owner invalidates this
 ** cell, or fails its comparison. In particular, a retired short key never
 ** needs a separate publication of its value tag and its cursor identity. */
@@ -3779,6 +3834,9 @@ static int __attribute__((noinline)) trysetshorthash (
         __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(name)) {
       LuaHashCell *cell = luaH_hashcell(nodes, node);
       unsigned attempt;
+      if ((layout & LUA_TABLE_SPLIT_VALUES) &&
+          replacepublishedhash(L, table, cell, name, value, replacement, layout))
+        return 1;
       if (!(layout & LUA_TABLE_SPLIT_VALUES) && !luaH_offeratomic(table, layout))
         return 0;
       layout |= LUA_TABLE_SPLIT_VALUES;
@@ -3807,12 +3865,14 @@ static int __attribute__((noinline)) trysetshorthash (
           luaC_traceobject(L, obj2gco(name));
           luaC_tracevalue(L, value);
         }
-        if (luaH_replacehashcell(cell, old, epoch | replacement)) {
+        if (luaH_replacehashcell(cell, &old, epoch | replacement)) {
           if (tag == LUA_VEMPTY)
             luaC_objbarrierback(L, obj2gco(table), obj2gco(name));
           luaC_barrierback(L, obj2gco(table), value);
           return 1;
         }
+        if ((old & LUA_HASH_CELL_EPOCH) == epoch)
+          luaSC_hashconflict(L, cell);
       }
       return 0;
     }

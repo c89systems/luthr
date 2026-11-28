@@ -58,6 +58,11 @@ struct LuaScheduledTask {
   size_t slice_live;  /* private bytes observed at the start of this slice */
   size_t ready_live;  /* last owned sample of the task-private heap */
   uint64_t ready_deadline;  /* set on the first preferential bypass */
+  LuaCarrier *write_carrier;  /* time-limited preference after hash collisions */
+  uintptr_t write_cell;  /* sampled address, never dereferenced */
+  uint64_t write_deadline;
+  unsigned write_collisions;
+  int write_move;
 };
 
 struct LuaCarrier {
@@ -119,6 +124,7 @@ LUAI_FUNC void luaSC_restorenative (LuaExecution *);
 LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 /* Caller owns world.mutex and has volunteered to complete a new minor. */
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
+LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
 /* Completion is acknowledged only after the final outgoing context is saved.
 ** Waiting doesn't join an opaque native activation or discard its outcome. */

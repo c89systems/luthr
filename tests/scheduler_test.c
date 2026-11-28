@@ -51,6 +51,8 @@ struct fixture {
   size_t live;
   uint64_t poll_time_ns;
   unsigned native_lease_test, native_lease_polls;
+  unsigned hash_route, hash_checked;
+  int hash_expiry, hash_blocked, hash_release;
   int inspect_polls, shutting_down, parallel_check, deny;
 };
 static struct fixture *fixture;
@@ -141,7 +143,8 @@ void __wrap_luaW_attach(lua_State *L, LuaWorldScope scope) {
 
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
-  if (clock == CLOCK_MONOTONIC && fixture != NULL && luaQ_current() != NULL) {
+  if (clock == CLOCK_MONOTONIC && fixture != NULL &&
+      (luaQ_current() != NULL || fixture->hash_route != 0)) {
     uint64_t ns = __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_RELAXED);
     if (ns != 0) {
       time->tv_sec = (time_t)(ns / 1000000000);
@@ -301,7 +304,49 @@ void __wrap_luaQ_wakewaiter(LuaWaiter *waiter) {
 void __real_luaX_poll(lua_State *);
 void __wrap_luaX_poll(lua_State *L) {
   LuaExecution *execution = luaQ_current();
+  struct fixture *f = fixture;
+  LuaCarrier *route = NULL;
   unsigned lease_poll = 0;
+  if (f->hash_expiry && execution == &f->tasks[0].fiber.execution &&
+      isLua(L->ci)) {
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    if (!f->hash_blocked) {
+      f->hash_blocked = 1;
+      require(pthread_cond_broadcast(&f->changed) == 0);
+      while (!f->hash_release)
+        require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+    }
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+  }
+  if (f->hash_route != 0 &&
+      execution == &f->tasks[f->hash_route - 1].fiber.execution &&
+      !f->hash_checked && isLua(L->ci) && execution->native_depth == 0) {
+    LuaScheduledTask *task = execution->context;
+    LuaScheduler *s = &f->scheduler;
+    unsigned index = task->carrier == &s->carriers[0] ? 1 : 0;
+    const void *cell = (void *)(uintptr_t)((index + s->config.slots) * 64);
+    for (unsigned i = 0; i < 3; i++)
+      luaSC_hashconflict(L, cell);
+    require(task->write_carrier == NULL);
+    luaSC_hashconflict(L, cell);
+    require(task->write_move && task->write_carrier == &s->carriers[index]);
+    route = task->write_carrier;
+    if (f->hash_expiry) {
+      route = f->tasks[0].carrier;
+      require(route != NULL && route != task->carrier);
+      require(__atomic_load_n(&route->reserved, __ATOMIC_ACQUIRE) == NULL);
+      task->write_carrier = route;
+    } else if (f->hash_route == 2) {
+      /* The occupied carrier can change while the destination is queued.
+       * A native reservation must override the temporary preference. */
+      task->write_carrier =
+          __atomic_load_n(&f->tasks[0].affinity, __ATOMIC_ACQUIRE);
+      require(task->write_carrier != NULL &&
+              task->write_carrier != task->carrier);
+      route = task->carrier;
+    }
+    f->hash_checked = 1;
+  }
   if (fixture->native_lease_test && execution != NULL &&
       L == fixture->tasks[0].root.thread && fixture->seen[0] && isLua(L->ci) &&
       execution->native_depth == 0 && fixture->native_lease_polls < 2) {
@@ -316,6 +361,18 @@ void __wrap_luaX_poll(lua_State *L) {
     inspecting = 0;
   } else
     __real_luaX_poll(L);
+  if (route != NULL) {
+    LuaScheduledTask *task = execution->context;
+    require(!task->write_move);
+    if (f->hash_expiry) {
+      struct timespec now;
+      require(task->carrier != route);
+      require(__real_clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+      require((uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec >=
+              task->write_deadline);
+    } else
+      require(task->carrier == route);
+  }
   if (lease_poll != 0) {
     LuaScheduler *s = &fixture->scheduler;
     require(pthread_mutex_lock(&s->native_mutex) == 0);
@@ -1166,6 +1223,57 @@ static void parallel_native_compensation(struct fixture *f) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
   require(collect(f, 0, LUA_OK) == 500500);
   require(collect(f, 1, LUA_OK) == 500500);
+  finish(f);
+}
+
+static void hash_placement(struct fixture *f, int mode) {
+  struct timespec now;
+  unsigned worker = mode != 0;
+  f->hash_expiry = mode == 2;
+  if (!f->hash_expiry) {
+    require(__real_clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    f->poll_time_ns = (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+  }
+  f->hash_route = worker + 1;
+  init(f, 2);
+  lua_gc(f->main, LUA_GCSTOP);
+  if (mode == 1) {
+    lua_pushcfunction(f->main, block_binding);
+    lua_setglobal(f->main, "block_binding");
+    submit(f, 0, "return block_binding()", 0);
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    while (!f->native_entered)
+      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+  }
+  if (f->hash_expiry) {
+    submit(f, 0, "local n=0; for i=1,10000 do n=n+i end; return n", 0);
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    while (!f->hash_blocked)
+      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+  }
+  submit(f, worker,
+         "local n=0; for i=1,10000 do n=n+i end; "
+         "coroutine.yield(); return n",
+         0);
+  require(collect(f, worker, LUA_OK) == 50005000);
+  require(f->hash_checked);
+  if (mode == 1) {
+    require(luaSC_nativeactive(&f->scheduler) == 1);
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    f->native_release = 1;
+    require(pthread_cond_broadcast(&f->changed) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+    require(collect(f, 0, LUA_OK) == 500500);
+  }
+  if (f->hash_expiry) {
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    f->hash_release = 1;
+    require(pthread_cond_broadcast(&f->changed) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+    require(collect(f, 0, LUA_OK) == 50005000);
+  }
   finish(f);
 }
 
@@ -3875,6 +3983,12 @@ int main(int argc, char **argv) {
     native_progress(f, 1, 0);
   else if (strcmp(argv[1], "parallel_native_compensation") == 0)
     parallel_native_compensation(f);
+  else if (strcmp(argv[1], "hash_placement") == 0)
+    hash_placement(f, 0);
+  else if (strcmp(argv[1], "hash_placement_native") == 0)
+    hash_placement(f, 1);
+  else if (strcmp(argv[1], "hash_placement_expiry") == 0)
+    hash_placement(f, 2);
   else if (strcmp(argv[1], "native_overlapping_stops") == 0)
     native_overlapping_stops(f);
   else if (strcmp(argv[1], "native_return_compensation") == 0)
