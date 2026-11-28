@@ -821,7 +821,8 @@ set_target_properties(file_library_test PROPERTIES C_STANDARD 99)
 target_compile_options(file_library_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(file_library_test PRIVATE luthr_static)
 target_link_options(file_library_test PRIVATE
-  -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=fclose -Wl,--wrap=flockfile)
+  -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=fclose -Wl,--wrap=flockfile
+  -Wl,--wrap=fwrite)
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND NOT TARGET debug_worker_stack)
   target_compile_definitions(file_library_test PRIVATE LUTHR_TEST_SMALL_NATIVE_STACK)
 endif()
@@ -839,11 +840,13 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-foreach(gc IN ITEMS incremental generational)
-  add_test(NAME file_library_blocked_lines_${gc}
-    COMMAND file_library_test blocked_lines_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(file_library_blocked_lines_${gc}
-    PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+foreach(case IN ITEMS lines write)
+  foreach(gc IN ITEMS incremental generational)
+    add_test(NAME file_library_blocked_${case}_${gc}
+      COMMAND file_library_test blocked_${case}_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(file_library_blocked_${case}_${gc}
+      PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+  endforeach()
 endforeach()
 luthr_test_program(package_library_test package_library_test.c)
 set_target_properties(package_library_test PROPERTIES C_STANDARD 99)

@@ -22,7 +22,7 @@
     }                                                                          \
   } while (0)
 struct fixture {
-  lua_State *state, *line_reader;
+  lua_State *state, *line_reader, *writer;
   luthr_lua_runtime *runtime;
   const char *mode, *directory;
   char *path;
@@ -31,11 +31,14 @@ struct fixture {
   int deny, fail_open, armed, pinned;
   int wait_for_read;
   sem_t reading;
+  int wait_for_write;
+  sem_t writing, resume_write;
   pthread_t carrier;
 };
 static struct fixture *active;
 FILE *__real_fopen(const char *, const char *);
 int __real_fclose(FILE *);
+size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 FILE *__wrap_fopen(const char *path, const char *mode) {
   FILE *file;
   if (active->fail_open) {
@@ -54,6 +57,17 @@ FILE *__wrap_fopen64(const char *path, const char *mode) {
 int __wrap_fclose(FILE *file) {
   active->closed++;
   return __real_fclose(file);
+}
+size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+  if (__atomic_exchange_n(&active->wait_for_write, 0, __ATOMIC_ACQ_REL)) {
+    int status;
+    require(sem_post(&active->writing) == 0);
+    do {
+      status = sem_wait(&active->resume_write);
+    } while (status == -1 && errno == EINTR);
+    require(status == 0);
+  }
+  return __real_fwrite(data, size, count, file);
 }
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
   struct fixture *test = context;
@@ -189,6 +203,74 @@ static void blocked_lines(struct fixture *test) {
   lua_close(state);
   require(test->opened == test->closed);
 }
+
+static int capture_writer(lua_State *state) {
+  active->writer = state;
+  __atomic_store_n(&active->wait_for_write, 1, __ATOMIC_RELEASE);
+  return 0;
+}
+
+static void blocked_write(struct fixture *test) {
+  static const unsigned char write_work[] =
+      "local file <close> = assert(io.open(pipe_path,'wb')); "
+      "assert(file:setvbuf('no')); assert(file:write('') == file); "
+      "capture_writer(); assert(file:write('write',-42) == file); return 42";
+  static const unsigned char peer_work[] = "return 99";
+  luthr_lua_scheduler_config config = {.parallelism = 1, .native_limit = 1};
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task *writer, *peer;
+  luthr_lua_task_result result;
+  struct timespec deadline;
+  lua_State *state = luaL_newstate();
+  char bytes[8];
+  int descriptors[2];
+  require(state != NULL && pipe(descriptors) == 0);
+  luaL_openlibs(state);
+  lua_gc(state, strstr(test->mode, "generational") ? LUA_GCGEN : LUA_GCINC);
+  lua_pushfstring(state, "/proc/self/fd/%d", descriptors[1]);
+  lua_setglobal(state, "pipe_path");
+  lua_pushcfunction(state, capture_writer);
+  lua_setglobal(state, "capture_writer");
+  require(sem_init(&test->writing, 0, 0) == 0);
+  require(sem_init(&test->resume_write, 0, 0) == 0);
+  require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_submit_buffer(scheduler, write_work,
+                                       sizeof(write_work) - 1, "writer", NULL,
+                                       &writer) == LUTHR_LUA_RUNTIME_OK);
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 5;
+  require(sem_timedwait(&test->writing, &deadline) == 0);
+  require(close(descriptors[1]) == 0);
+  require(luthr_lua_task_submit_buffer(scheduler, peer_work,
+                                       sizeof(peer_work) - 1, "write-peer",
+                                       NULL, &peer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_wait(peer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK && result.result_count == 1);
+  require(luthr_lua_task_collect(peer, state, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(lua_tointeger(state, -1) == 99);
+  lua_pop(state, 1);
+  require(luthr_lua_task_free(peer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_poll(writer, &result) == LUTHR_LUA_RUNTIME_PENDING);
+  require(lua_gettop(test->writer) == 4);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(sem_post(&test->resume_write) == 0);
+  require(luthr_lua_task_wait(writer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK && result.result_count == 1);
+  require(luthr_lua_task_collect(writer, state, &result) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(lua_tointeger(state, -1) == 42);
+  require(read(descriptors[0], bytes, sizeof(bytes)) == sizeof(bytes));
+  require(memcmp(bytes, "write-42", sizeof(bytes)) == 0);
+  require(close(descriptors[0]) == 0);
+  require(luthr_lua_task_free(writer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(sem_destroy(&test->resume_write) == 0);
+  require(sem_destroy(&test->writing) == 0);
+  lua_close(state);
+  require(test->opened == test->closed);
+}
+
 static void write_file(struct fixture *test, const char *bytes, size_t size) {
   FILE *file = fopen(test->path, "wb");
   require(file != NULL && fwrite(bytes, 1, size, file) == size);
@@ -510,7 +592,10 @@ int main(int argc, char **argv) {
   test->mode = argv[1];
   test->directory = argv[2];
   if (strstr(test->mode, "blocked")) {
-    blocked_lines(test);
+    if (strstr(test->mode, "write"))
+      blocked_write(test);
+    else
+      blocked_lines(test);
     free(test);
     return 0;
   }

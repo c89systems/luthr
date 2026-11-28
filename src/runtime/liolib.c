@@ -24,6 +24,7 @@
 #include "lauxowned.h"
 #include "lcall.h"
 #include "llimits.h"
+#include "lstackapi.h"
 #include "lualib.h"
 
 
@@ -792,6 +793,13 @@ static int io_readline (lua_State *L) {
 /* }====================================================== */
 
 
+static int writeerror (lua_State *L, size_t written) {
+  int n = luaL_fileresult(L, 0, NULL);
+  lua_pushinteger(L, cast_st2S(written));
+  return n + 1;
+}
+
+
 static int g_write (lua_State *L, FILE *f, int arg) {
   int nargs = lua_gettop(L) - arg;
   size_t totalbytes = 0;  /* total number of bytes written */
@@ -809,11 +817,7 @@ static int g_write (lua_State *L, FILE *f, int arg) {
       s = luaL_checklstring(L, arg, &len);
     numbytes = fwrite(s, sizeof(char), len, f);
     totalbytes += numbytes;
-    if (numbytes < len) {  /* write error? */
-      int n = luaL_fileresult(L, 0, NULL);
-      lua_pushinteger(L, cast_st2S(totalbytes));
-      return n + 1;  /* return fail, error msg., error code, and counter */
-    }
+    if (numbytes < len) return writeerror(L, totalbytes);
   }
   return 1;  /* no errors; file handle already on stack top */
 }
@@ -824,8 +828,76 @@ static int io_write (lua_State *L) {
 }
 
 
+enum { SMALL_WRITE_ARGS = 4, SMALL_WRITE_BYTES = 256 };
+
+typedef struct SmallWrite {
+  FILE *file;
+  size_t count;
+  size_t lengths[SMALL_WRITE_ARGS];
+  char bytes[SMALL_WRITE_BYTES];
+} SmallWrite;
+
+
+/* Snapshot a bounded set of plain arguments while the native frame owns
+** the stack. A rejected probe leaves the original partial-write and error
+** ordering to g_write. The successful probe releases the stack before I/O. */
+static int preparesmallwrite (lua_State *L, SmallWrite *write) {
+  CallInfo *ci = L->ci;
+  StkId first = ci->func.p + 1;
+  ptrdiff_t nargs = L->top.p - first;
+  const TValue *file = s2v(first);
+  const LStream *stream;
+  TValue mt;
+  size_t i, used = 0;
+  if (isLua(ci) || nargs < 1 || nargs > SMALL_WRITE_ARGS + 1 ||
+      L->top.p >= ci->top.p ||
+      !ttisfulluserdata(file) ||
+      !luaA_cachedregistryfield(L, LUA_FILEHANDLE, &mt) || !ttistable(&mt) ||
+      luaA_readmetatable(G(L), file) != hvalue(&mt)) return 0;
+  stream = cast(const LStream *, getudatamem(uvalue(file)));
+  /* Custom stream callbacks can reenter Lua between individual writes. */
+  if (stream->closef != io_fclose) return 0;
+  write->count = cast_sizet(nargs - 1);
+  for (i = 0; i < write->count; i++) {
+    const TValue *value = s2v(first + i + 1);
+    size_t len;
+    if (ttisstring(value)) {
+      const char *bytes = getlstr(tsvalue(value), len);
+      if (len > sizeof(write->bytes) - used) return 0;
+      memcpy(write->bytes + used, bytes, len);
+    }
+    else if (ttisinteger(value) && sizeof(write->bytes) - used >= LUA_N2SBUFFSZ)
+      len = luaO_tostringbuff(value, write->bytes + used);
+    else return 0;
+    write->lengths[i] = len;
+    used += len;
+  }
+  write->file = stream->f;
+  setobj2s(L, L->top.p, file);
+  api_incr_top(L);
+  return 1;
+}
+
+
 static int f_write (lua_State *L) {
-  FILE *f = tofile(L);
+  FILE *f;
+  SmallWrite write;
+  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+    int ready = preparesmallwrite(L, &write);
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    if (ready) {
+      size_t i, written = 0;
+      errno = 0;
+      for (i = 0; i < write.count; i++) {
+        size_t len = write.lengths[i];
+        size_t count = fwrite(write.bytes + written, 1, len, write.file);
+        written += count;
+        if (count < len) return writeerror(L, written);
+      }
+      return 1;
+    }
+  }
+  f = tofile(L);
   lua_pushvalue(L, 1);  /* push file at the stack top (to be returned) */
   return g_write(L, f, 2);
 }

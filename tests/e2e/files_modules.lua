@@ -19,6 +19,29 @@ assert(io.type(file)=='closed file')
 assert(not pcall(function() file:read('a') end))
 assert(os.remove(path))
 
+do
+  local output <close> = assert(io.open(path, 'w+b'))
+  local embedded = 'a\0b'
+  for i = 1, 200 do
+    assert(output:write(i, embedded, math.mininteger, '\n') == output)
+  end
+  local payload = ('long\0'):rep(100)
+  assert(output:write(payload, 2.5) == output)
+  assert(not pcall(output.write, output, 'partial', {}, 'unwritten'))
+  assert(output:seek('set') == 0)
+  for i = 1, 200 do
+    assert(output:read('l') == i .. embedded .. tostring(math.mininteger))
+  end
+  assert(output:read('a') == payload .. '2.5partial')
+end
+do
+  local input <close> = assert(io.open(path, 'rb'))
+  local ok, message, code, written = input:write('x', 1)
+  assert(not ok and type(message) == 'string' and type(code) == 'number'
+         and written == 0)
+end
+assert(os.remove(path))
+
 local long=('segment\0'):rep(8192)
 file=assert(io.open(path,'w+b'))
 assert(file:write('\n',long,'\n','last\0line'))
