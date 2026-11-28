@@ -110,6 +110,25 @@ static void comparetag (Emitter *e, unsigned reg, unsigned tag) {
   emit(e, tag);
 }
 
+static void negate (Emitter *e, unsigned a, unsigned b) {
+  unsigned char *floating, *done;
+  comparetag(e, b, LUA_VNUMINT);
+  floating = branch(e, NOT_EQUAL);
+  loadvalue(e, b);
+  emit(e, 0x48, 0xf7, 0xd8);  /* neg rax, with Lua's integer wraparound */
+  storevalue(e, a);
+  storetag(e, a, LUA_VNUMINT);
+  done = branch(e, 0);
+  linkbranch(e, floating, e->next);
+  comparetag(e, b, LUA_VNUMFLT);
+  exitif(e, NOT_EQUAL);
+  loadvalue(e, b);
+  emit(e, 0x48, 0x0f, 0xba, 0xf8, 63);  /* btc rax, 63: flip the double sign */
+  storevalue(e, a);
+  storetag(e, a, LUA_VNUMFLT);
+  linkbranch(e, done, e->next);
+}
+
 static void opcodepc (Emitter *e, unsigned offset) {
   emit(e, 0xbb);  /* mov ebx, imm32 */
   word(e, offset);
@@ -382,6 +401,15 @@ static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
         luaH_trysetfield(L, table, key, value, 0))
       return 1;
   }
+  if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
+  return 0;
+}
+
+static int setindex (lua_State *L, const TValue *receiver, const TValue *key,
+                     TValue *value) {
+  unsigned budget = L->poll_remaining--;
+  if (ttistable(receiver) && luaH_tryset(L, hvalue(receiver), key, value, 0))
+    return 1;
   if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
   return 0;
 }
@@ -690,6 +718,9 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_LOADTRUE: case OP_LOADFALSE:
         moveorload(&e, p, ins);
         break;
+      case OP_UNM:
+        negate(&e, a, b);
+        break;
       case OP_GETFIELD:
         readfield(&e, p, pc, a, b, c);
         continue;
@@ -752,6 +783,14 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         break;
       case OP_SETFIELD:
         writefield(&e, p, site->pc + cast_int(pc), a, b, c);
+        continue;  /* charge is part of the call */
+      case OP_SETTABLE:
+        emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+        argument(&e, 6, a);
+        argument(&e, 2, b);
+        if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, &p->k[c]));
+        else argument(&e, 1, c);
+        call(&e, cast(uintptr_t, setindex), 1);
         continue;  /* charge is part of the call */
       case OP_NEWTABLE:
         charge(&e);

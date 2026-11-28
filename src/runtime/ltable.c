@@ -3421,16 +3421,13 @@ l_sinline int replacearrayinteger (lua_State *L, Table *table,
 /* A successful insert publishes both identity and value at once. Closing
 ** the old image or adding a metatable seals its absent slots before the new
 ** layout becomes visible. */
-l_sinline int trysetinthash (Table *table, LuaHashPart *part,
-                               lua_Integer key, const TValue *value,
-                               uint64_t layout) {
+l_sinline int trysetinthash (Table *table, LuaIntHash **map, lua_Integer key,
+                             const TValue *value, uint64_t layout) {
   uint64_t replacement = luaH_intword(key, value), word, kind;
-  LuaIntHash **map;
   LuaIntHash *hash;
   uint64_t *slot;
-  if (replacement == 0 || !luaH_intkey(key)) return 0;
-  map = intmap(table, part);
-  if (map == NULL) return 0;
+  lua_assert(luaH_intkey(key));
+  if (replacement == 0) return 0;
   hash = __atomic_load_n(map, __ATOMIC_ACQUIRE);
   if (hash == NULL) return 0;
   slot = luaH_intprobe(hash, key, &word);
@@ -3460,11 +3457,26 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
   publish = !published(value);
   if (publish && !ttistable(value)) return 0;
   if (ttisinteger(key)) {
+    lua_Integer integer = ivalue(key);
+    if (luaH_intkey(integer)) {
+      Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+      LuaHashDirectory *directory = luaH_hashdir(image);
+      if (directory != NULL && !luaH_isrefdir(image)) {
+        unsigned index = distributedpart(l_castS2U(integer));
+        LuaHashPart *part = luaH_part(directory, index);
+        if (publish) return 0;
+        if (trysetinthash(table, &directory->integers[index - 1], integer,
+                          value, layout)) return 1;
+        return sharedpartset(L, table, part, key, value, raw, layout,
+                             retry != NULL ? &retry->part : NULL, NULL,
+                             retry != NULL ? &retry->needed : NULL);
+      }
+    }
     slot.payload = NULL;
     slot.node = NULL;
     slot.part = NULL;
     slot.intword = 0;
-    if (locateprefix(table, ivalue(key), layout, &slot)) {
+    if (locateprefix(table, integer, layout, &slot)) {
       if (layout & LUA_TABLE_INTEGER_ARRAY)
         return replacearrayinteger(L, table, &slot, value, raw, layout, retry);
       if (ttisinteger(value)) {
@@ -3482,8 +3494,6 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     if (slot.payload == NULL ||
         luaH_isrefdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))) {
       if (publish) return 0;  /* growth may need transitive promotion */
-      if (slot.payload == NULL && ttisinteger(key) &&
-          trysetinthash(table, slot.part, ivalue(key), value, layout)) return 1;
       return sharedpartset(L, table, slot.part, key, value, raw, layout,
                          retry != NULL ? &retry->part : NULL, NULL,
                          retry != NULL ? &retry->needed : NULL);
@@ -4653,6 +4663,31 @@ static int __attribute__((noinline)) readsharedinthash (
     uint64_t sequence) {
   TValue index;
   LuaTableSlot slot = {0};
+  /* Compact cells already contain both the key and its complete value.
+  ** Validate the same retained partition revision as a generic lookup. */
+  if (luaH_intkey(key)) {
+    Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+    LuaHashDirectory *directory = luaH_hashdir(image);
+    if (directory != NULL && !luaH_isrefdir(image)) {
+      unsigned partition = distributedpart(l_castS2U(key));
+      const LuaHashPart *part = luaH_part(directory, partition);
+      uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+      LuaIntHash *hash;
+      if (revision & 1) return 0;
+      hash = __atomic_load_n(&directory->integers[partition - 1],
+                             __ATOMIC_ACQUIRE);
+      if (hash != NULL) {
+        uint64_t word;
+        luaH_intprobe(hash, key, &word);
+        if ((word & LUA_IHASH_KIND) == LUA_IHASH_VALUE) {
+          if (!samepartversion(t, sequence, part, revision)) return 0;
+          setivalue(res, luaH_intvalueof(word));
+          *tag = LUA_VNUMINT;
+          return 1;
+        }
+      }
+    }
+  }
   setivalue(&index, key);
   if (!findhashslot(t, &index, LUA_VNUMINT, sequence, &slot, 0) ||
       !readslot(G(L), L, t, &slot, sequence, res, tag)) return 0;
@@ -4668,6 +4703,7 @@ int luaH_trygetsharedint (lua_State *L, Table *t, lua_Integer key, TValue *res,
   TValue value;
   lu_byte found;
   if (!readsequence(L, t, &sequence)) return 0;
+  if (key <= 0) return readsharedinthash(L, t, key, res, tag, sequence);
   array = luaH_readarray(t);
   index = retainedarrayindex(array, key);
   if (index == 0) return readsharedinthash(L, t, key, res, tag, sequence);

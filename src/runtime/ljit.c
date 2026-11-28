@@ -58,7 +58,7 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
     entries |= UINT64_C(1) << (pc - start);
     if ((op != OP_JMP && a >= p->maxstacksize) ||
         (dispatch >= NUM_OPCODES && dispatch <= LUA_DISPATCH_BEFORE_PAIRS) ||
-        (op != OP_SETFIELD && op != OP_JMP &&
+        (op != OP_SETFIELD && op != OP_SETTABLE && op != OP_JMP &&
          a >= control && a <= control + 2))
       return -1;
     switch (op) {
@@ -67,8 +67,9 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
         break;
-      case OP_MOVE:
+      case OP_MOVE: case OP_UNM:
         if (GETARG_B(ins) >= p->maxstacksize) return -1;
+        computes |= op == OP_UNM;
         break;
       case OP_GETUPVAL: case OP_GETTABUP:
         if (GETARG_B(ins) >= p->sizeupvalues ||
@@ -120,8 +121,10 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
         break;
       }
       case OP_SETFIELD:
+      case OP_SETTABLE:
         stackonly = 0;
-        if (!validconstant(p, GETARG_B(ins), 1) ||
+        if ((op == OP_SETFIELD ? !validconstant(p, GETARG_B(ins), 1)
+                               : GETARG_B(ins) >= p->maxstacksize) ||
             (TESTARG_k(ins) ? !validconstant(p, GETARG_C(ins), 0)
                            : GETARG_C(ins) >= p->maxstacksize))
           return -1;

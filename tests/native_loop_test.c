@@ -203,6 +203,104 @@ static void check_parallel(lua_State *L) {
   require(G(L)->native_loop_bytes == 0);
 }
 
+static void check_indexed_loops(lua_State *L) {
+  enum { WIDTH = 4, WORK = 6000 };
+  LuaSchedulerConfig config = {.slots = WIDTH,
+                               .carriers = 2 * WIDTH,
+                               .native_limit = WIDTH,
+                               .callback_limit = WIDTH};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[WIDTH] = {0};
+  const LClosure *indexed, *negate;
+  require(luaL_dostring(
+              L, "local function indexed(rows, offset, n) "
+                 "  for i=1,n do rows[-(offset+i)] = i end "
+                 "  local sum = 0 "
+                 "  for i=1,n do sum = sum + rows[-(offset+i)] end "
+                 "  return sum "
+                 "end "
+                 "local function negate(value) "
+                 "  local result, sum = nil, 0 "
+                 "  for i=1,700 do result = -value; sum = sum + i end "
+                 "  assert(sum == 245350) "
+                 "  return result "
+                 "end "
+                 "assert(indexed({}, 0, 700) == 245350) "
+                 "local writes = 0 "
+                 "local proxy = setmetatable({}, {__newindex=function(t,k,v) "
+                 "  writes = writes + 1; rawset(t,k,v) "
+                 "end}) "
+                 "assert(indexed(proxy, 0, 700) == 245350 and writes == 700) "
+                 "assert(negate(math.mininteger) == math.mininteger) "
+                 "assert(1/negate(0.0) == -math.huge) "
+                 "local calls = 0 "
+                 "local value = setmetatable({}, {__unm=function() "
+                 "  calls = calls + 1; return 19 "
+                 "end}) "
+                 "assert(negate(value) == 19 and calls == 700) "
+                 "return indexed, negate") == LUA_OK);
+  indexed = lua_topointer(L, 1);
+  negate = lua_topointer(L, 2);
+  require(indexed->p->sizeloops == 2 && negate->p->sizeloops == 1);
+  require(indexed->p->loops[0].entry > LUA_LOOP_UNAVAILABLE &&
+          indexed->p->loops[1].entry > LUA_LOOP_UNAVAILABLE &&
+          negate->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+  lua_newtable(L);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_xmove(L, child, 2);
+    lua_pushinteger(child, i * WORK);
+    lua_pushinteger(child, WORK);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 3) == 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1);
+    require(lua_tointeger(L, -1) == WORK * (WORK + 1) / 2);
+    lua_pop(L, 1);
+  }
+  for (int i = 0; i < WIDTH * WORK; ++i) {
+    require(lua_rawgeti(L, 2, -1 - i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i % WORK + 1);
+    lua_pop(L, 1);
+  }
+  require(luaL_dostring(
+              L,
+              "return function(rows) "
+              "  local payload = {77} "
+              "  rows[-17] = payload "
+              "  collectgarbage('collect') "
+              "  assert(rawequal(rows[-17.0], payload) and rows[-17][1] == 77) "
+              "  rows[-17] = 17 "
+              "  rows[0] = 3 "
+              "  assert(rows[-17] == 17 and rows[0] == 3) "
+              "  rows[0] = nil "
+              "  local reads, writes = 0, 0 "
+              "  setmetatable(rows, { "
+              "    __index=function(_, k) "
+              "      assert(k == 0); reads=reads+1; return 8 "
+              "    end, "
+              "    __newindex=function(t, k, v) "
+              "      assert(k == 0); writes=writes+1; rawset(t, k, v) "
+              "    end "
+              "  }) "
+              "  assert(rows[0] == 8) "
+              "  rows[0] = 9 "
+              "  assert(rows[0] == 9 and reads == 1 and writes == 1) "
+              "end") == LUA_OK);
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
 static void check_cancel(lua_State *L) {
   LuaSchedulerConfig config = {
       .slots = 1,
@@ -1024,6 +1122,11 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "owned_row_fields_incremental") == 0 ? LUA_GCINC
                                                                    : LUA_GCGEN);
     check_owned_row_fields(L);
+  } else if (strcmp(argv[1], "indexed_incremental") == 0 ||
+             strcmp(argv[1], "indexed_generational") == 0) {
+    lua_gc(L,
+           strcmp(argv[1], "indexed_incremental") == 0 ? LUA_GCINC : LUA_GCGEN);
+    check_indexed_loops(L);
   } else if (strcmp(argv[1], "native_append_incremental") == 0 ||
              strcmp(argv[1], "native_append_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "native_append_incremental") == 0 ? LUA_GCINC
