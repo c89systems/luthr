@@ -158,6 +158,8 @@ static void beginaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
     if (object != NULL && object->tt == LUA_VTABLE && luaC_tracing(L))
       luaC_prepareweak(L, gco2t(object));
   }
+  else if (object != NULL && object->tt == LUA_VTABLE && lock == objectlock(object))
+    luaH_syncatomic(gco2t(object));
 }
 
 void luaA_begin (lua_State *L, GCObject *object, LuaObjectScope *scope) {

@@ -438,6 +438,28 @@ l_sinline unsigned luaH_nodesize (const Node *nodes) {
     ? 0 : twoto(nodes->u.lsize);
 }
 
+enum { LUA_HASH_PARTITIONED = 1, LUA_HASH_CELLS = 2 };
+
+/* Separate atomic cells keep private nodes compact and give small shared
+** hashes a cache line for each independently written value. */
+typedef struct LuaHashCell {
+  uint64_t word;
+} LuaHashCell;
+
+l_sinline size_t luaH_hashcellstride (unsigned count) {
+  return count <= 16 ? 64 : sizeof(LuaHashCell);
+}
+
+l_sinline size_t luaH_hashcellbytes (unsigned count) {
+  return 63 + luaH_hashcellstride(count) * count;
+}
+
+l_sinline LuaHashCell *luaH_hashcell (const Node *nodes, const Node *node) {
+  unsigned count = luaH_nodesize(nodes);
+  uintptr_t address = (cast(uintptr_t, nodes + count) + 63) & ~cast(uintptr_t, 63);
+  return cast(LuaHashCell *, address + (node - nodes) * luaH_hashcellstride(count));
+}
+
 l_sinline unsigned luaH_hashparts (const Table *table) {
   return luaH_hashdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))
          != NULL ? LUA_HASH_PARTS : 1;
@@ -820,8 +842,8 @@ LUAI_FUNC Node *luaH_mainposition (const Table *t, const TValue *key);
 ** validated chunks may be followed; captured pointers can otherwise be bits
 ** from a concurrently assigned numeric value. A NULL global state omits row
 ** checks; the caller must validate the sequence and still-private sharing. */
-LUAI_FUNC unsigned luaH_tracechunk (struct global_State *, const Table *, unsigned, unsigned, int,
-                                    GCObject **);
+LUAI_FUNC unsigned luaH_tracechunk (struct global_State *, const Table *,
+                                    unsigned, unsigned, int, uint64_t, GCObject **);
 /* Nonparking snapshot. NULL L is reserved for collector reads of weak mode. */
 LUAI_FUNC int luaH_readshortstr (struct global_State *, lua_State *, Table *,
                                 TString *, TValue *);

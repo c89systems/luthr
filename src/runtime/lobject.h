@@ -845,7 +845,7 @@ typedef union Node {
     TValuefields;  /* fields for value */
     lu_byte key_tt;  /* key type */
     lu_byte lsize;  /* immutable log2 of capacity, used in the first node only */
-    lu_byte partitioned;  /* first node of a secondary hash image */
+    lu_byte hashflags;  /* immutable backing flags, first node only */
     int next;  /* for chaining */
     Value key_val;  /* key value */
   } u;
@@ -869,7 +869,8 @@ typedef union Node {
 
 
 /* Layout owners close admission with the low bit. Element writers announce
-** their row group for this layout. Only tag changes announce split values. */
+** their row group for this layout. Split publication announces readers
+** must check the slot's representation. */
 enum {
   LUA_TABLE_SPLIT_VALUES = 2,
   LUA_TABLE_INTEGER_ARRAY = 4,

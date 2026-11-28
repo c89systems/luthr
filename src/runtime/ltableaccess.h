@@ -153,6 +153,77 @@ l_sinline int luaH_readvalue (global_State *g, const Value *payload,
   return luaH_samerow(writer, before);
 }
 
+/* The low seven bits are a Lua tag. Zero leaves the ordinary node
+** authoritative. The rest carry a compact value and a layout revision.
+** A saturated revision permanently closes this cell until resize. */
+enum { LUA_HASH_CELL_TAG_BITS = 7, LUA_HASH_CELL_BODY_BITS = 44 };
+#define LUA_HASH_CELL_TAG (UINT64_C(127))
+#define LUA_HASH_CELL_LIMIT (UINT64_C(1) << LUA_HASH_CELL_BODY_BITS)
+#define LUA_HASH_CELL_BIAS (LUA_HASH_CELL_LIMIT / 2)
+#define LUA_HASH_CELL_STEP (LUA_HASH_CELL_LIMIT << LUA_HASH_CELL_TAG_BITS)
+#define LUA_HASH_CELL_EPOCH (~(LUA_HASH_CELL_STEP - 1))
+
+l_sinline uint64_t luaH_hashcellbody (uint64_t word) {
+  return (word >> LUA_HASH_CELL_TAG_BITS) & (LUA_HASH_CELL_LIMIT - 1);
+}
+
+l_sinline uint64_t luaH_packhash (const TValue *value, unsigned hash) {
+  uint64_t body;
+  lu_byte tag = rawtt(value);
+  if (ttisnil(value)) {
+    tag = LUA_VEMPTY;
+    body = hash;
+  }
+  else if (ttisinteger(value)) body = l_castS2U(ivalue(value)) + LUA_HASH_CELL_BIAS;
+  else if (iscollectable(value)) {
+    uintptr_t pointer = cast(uintptr_t, gcvalue(value));
+    if (pointer & 7) return 0;
+    body = pointer >> 3;
+  }
+  else if (ttisboolean(value)) body = 0;
+  else return 0;
+  return body < LUA_HASH_CELL_LIMIT
+    ? (body << LUA_HASH_CELL_TAG_BITS) | tag : 0;
+}
+
+l_sinline void luaH_unpackhash (uint64_t word, TValue *value) {
+  lu_byte tag = cast_byte(word & LUA_HASH_CELL_TAG);
+  uint64_t body = luaH_hashcellbody(word);
+  if (tag & BIT_ISCOLLECTABLE) val_(value).gc = cast(GCObject *, cast(uintptr_t, body << 3));
+  else if (tag == LUA_VNUMINT) val_(value).i = l_castU2S(body - LUA_HASH_CELL_BIAS);
+  else val_(value).bits = body;
+  settt_(value, tag);
+}
+
+l_sinline lu_byte luaH_readhashkey (const Node *nodes, const Node *node,
+                                    uint64_t layout) {
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS)) {
+    uint64_t word = __atomic_load_n(&luaH_hashcell(nodes, node)->word,
+                                      __ATOMIC_ACQUIRE);
+    lu_byte tag = cast_byte(word & LUA_HASH_CELL_TAG);
+    if (tag != 0) return tag == LUA_VEMPTY ? LUA_TDEADSTR : ctb(LUA_VSHRSTR);
+  }
+  return __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
+}
+
+l_sinline int luaH_readhashvalue (global_State *g, const Node *nodes,
+                                  const Node *node,
+                                  TValue *value, uint64_t layout) {
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS)) {
+    uint64_t word = __atomic_load_n(&luaH_hashcell(nodes, node)->word,
+                                      __ATOMIC_ACQUIRE);
+    if (word & LUA_HASH_CELL_TAG) {
+      luaH_unpackhash(word, value);
+      return 1;
+    }
+  }
+  return luaH_readvalue(g, &node->u.value_, &node->u.tt_, value, layout);
+}
+
+LUAI_FUNC int luaH_offeratomic (Table *, uint64_t);
+LUAI_FUNC int luaH_replacehashcell (LuaHashCell *, uint64_t, uint64_t);
+LUAI_FUNC void luaH_syncatomic (Table *);
+
 l_sinline int luaH_readpackedrecord (Table *table, unsigned index, lu_byte kind,
                                      TValue *value) {
   const Value *payload = luaH_inlinerecordvalues(table) + index;

@@ -197,7 +197,8 @@ static unsigned l_hashfloat (lua_Number n) {
 */
 static unsigned mainindex (const Node *nodes, unsigned size, const TValue *key) {
   switch (ttypetag(key)) {
-    case LUA_VNUMINT: return hashint(size, ivalue(key), nodes->u.partitioned);
+    case LUA_VNUMINT: return hashint(size, ivalue(key),
+                                    nodes->u.hashflags & LUA_HASH_PARTITIONED);
     case LUA_VNUMFLT: return hashmod(size, l_hashfloat(fltvalue(key)));
     case LUA_VSHRSTR: return lmod(tsvalue(key)->hash, size);
     case LUA_VLNGSTR: return lmod(luaS_hashlongstr(tsvalue(key)), size);
@@ -506,7 +507,9 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
 
 /* 'node' size in bytes */
 static size_t sizehash (const Node *nodes) {
-  return cast_sizet(luaH_nodesize(nodes)) * sizeof(Node) + extraLastfree(nodes);
+  unsigned count = luaH_nodesize(nodes);
+  return cast_sizet(count) * sizeof(Node) + extraLastfree(nodes) +
+    ((nodes->u.hashflags & LUA_HASH_CELLS) ? luaH_hashcellbytes(count) : 0);
 }
 
 static char *hashbase (Node *nodes) {
@@ -859,7 +862,7 @@ static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
 ** comparison ensures that the shift in the second one does not
 ** overflow.
 */
-static Node *initnodes (char *storage, int lsize, int partitioned) {
+static Node *initnodes (char *storage, int lsize, int flags) {
   Node *base;
   if (lsize < 0) {  /* no elements to hash part? */
     base = cast(Node *, &luaH_dummynode);
@@ -870,7 +873,7 @@ static Node *initnodes (char *storage, int lsize, int partitioned) {
     size_t offset = lsize >= LIMFORLAST ? sizeof(Limbox) : 0;
     base = cast(Node *, storage + offset);
     base->u.lsize = cast_byte(lsize);
-    base->u.partitioned = cast_byte(partitioned);
+    base->u.hashflags = cast_byte(flags);
     if (offset != 0)
       cast(Limbox *, storage)->lastfree = base + size;
     for (i = 0; i < cast_int(size); i++) {
@@ -878,6 +881,10 @@ static Node *initnodes (char *storage, int lsize, int partitioned) {
       setnext(n, 0);
       setnilkey(n);
       setempty(gval(n));
+      if (flags & LUA_HASH_CELLS) {
+        LuaHashCell *cell = luaH_hashcell(base, n);
+        cell->word = 0;
+      }
     }
   }
   return base;
@@ -889,14 +896,58 @@ static size_t nodebytes (int lsize) {
          (lsize >= LIMFORLAST ? sizeof(Limbox) : 0);
 }
 
-static int setnodevector (lua_State *L, Table *t, int lsize) {
+static int setnodevector (lua_State *L, Table *t, int lsize, int cells) {
   char *storage = NULL;
   if (lsize >= 0) {
-    storage = luaM_realloc_(L, NULL, 0, nodebytes(lsize));
+    size_t bytes = nodebytes(lsize);
+    if (cells) bytes += luaH_hashcellbytes(twoto(lsize));
+    storage = luaM_realloc_(L, NULL, 0, bytes);
     if (storage == NULL) return 0;
   }
-  __atomic_store_n(&t->node, initnodes(storage, lsize, 0), __ATOMIC_RELEASE);
+  __atomic_store_n(&t->node, initnodes(storage, lsize, cells ? LUA_HASH_CELLS : 0),
+                   __ATOMIC_RELEASE);
   return 1;
+}
+
+/* Promote a shared image without relocating its keys relative to one
+** another. In particular, a deleted key may still be a valid next cursor. */
+static void addhashcells (lua_State *L, Table *table) {
+  Node *old = table->node;
+  unsigned i, count = luaH_nodesize(old);
+  size_t prefix = extraLastfree(old);
+  size_t bytes = sizehash(old);
+  LuaTableRetirement *retirement = NULL;
+  char *storage;
+  Node *nodes;
+  lua_assert(count != 0 && !(old->u.hashflags & LUA_HASH_CELLS));
+  if (separate(table, hashbase(old))) {
+    retirement = luaM_realloc_(L, NULL, 0, sizeof(*retirement));
+    if (retirement == NULL) return;
+  }
+  storage = luaM_realloc_(L, NULL, 0, bytes + luaH_hashcellbytes(count));
+  if (storage == NULL) {
+    if (retirement != NULL) luaM_free(L, retirement);
+    return;
+  }
+  nodes = cast(Node *, storage + prefix);
+  memcpy(nodes, old, count * sizeof(Node));
+  nodes->u.hashflags |= LUA_HASH_CELLS;
+  if (prefix != 0) {
+    const Limbox *previous = cast(Limbox *, hashbase(old));
+    cast(Limbox *, storage)->lastfree = nodes + (previous->lastfree - old);
+  }
+  for (i = 0; i < count; i++) {
+    LuaHashCell *cell = luaH_hashcell(nodes, nodes + i);
+    cell->word = 0;
+  }
+  __atomic_store_n(&table->node, nodes, __ATOMIC_RELEASE);
+  if (retirement != NULL) {
+    retirement->array = NULL;
+    retirement->array_bytes = 0;
+    retirement->nodes = hashbase(old);
+    retirement->node_bytes = bytes;
+    luaHS_publish(L, retirement, 0);
+  }
 }
 
 
@@ -1041,7 +1092,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     retirement = luaM_new(L, LuaTableRetirement);
   /* Once the descriptor exists, allocations report failure without throwing:
   ** every error releases it and leaves the original image installed. */
-  if (!setnodevector(L, &newt, lsize)) {
+  if (!setnodevector(L, &newt, lsize, oldnodes->u.hashflags & LUA_HASH_CELLS)) {
     if (retirement != NULL) luaM_free(L, retirement);
     luaR_poproot(L, &image);
     luaM_error(L);
@@ -1596,7 +1647,7 @@ static void __attribute__((noinline)) initfreshhash (lua_State *L, Table *t,
   luaC_tracepointer(L, obj2gco(t));
   if (isLua(L->ci) && L->top.p < L->ci->top.p) L->top.p = L->ci->top.p;
   if (luaC_hastaskheap(L)) luaC_taskbacking(L, t, bytes);
-  if (!setnodevector(L, t, lsize)) luaM_error(L);
+  if (!setnodevector(L, t, lsize, 0)) luaM_error(L);
   if (luaC_tasktable(t)) luaC_taskresize(L, t, cast(l_mem, bytes));
   L->top.p = restorestack(L, top);
   luaR_poproot(L, &root);
@@ -1949,7 +2000,7 @@ static void materializerecord (lua_State *L, Table *t) {
   bytes = nodebytes(logsize);
   luaC_taskbacking(L, t, bytes);
   if (backing != NULL) retirement = luaM_new(L, LuaTableRetirement);
-  if (!setnodevector(L, &image, logsize)) {
+  if (!setnodevector(L, &image, logsize, 0)) {
     if (retirement != NULL) luaM_free(L, retirement);
     luaM_error(L);
   }
@@ -2073,7 +2124,8 @@ l_sinline const TValue *findinteger (Node *n, lua_Integer key) {
 
 static const TValue *getintfromhash (Node *nodes, lua_Integer key) {
   if (luaH_recordshape(nodes) != 0) return &luaH_absentkey;
-  return findinteger(nodes + hashint(nodesteps(nodes), key, nodes->u.partitioned),
+  return findinteger(nodes + hashint(nodesteps(nodes), key,
+                                    nodes->u.hashflags & LUA_HASH_PARTITIONED),
                      key);
 }
 
@@ -2398,6 +2450,7 @@ typedef struct LuaTableSlot {
   Value *payload;
   lu_byte *tag;
   Node *node;
+  const Node *nodes;  /* image containing this node */
   LuaHashPart *part;
   uint64_t intword;
   union {
@@ -2429,7 +2482,7 @@ l_sinline int __attribute__((always_inline)) probehash (
        (mode != HASH_CURSOR || steps < LUA_NEXT_PROBE_LIMIT);
        steps++) {
     Node *node = base + index;
-    lu_byte tag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
+    lu_byte tag = luaH_readhashkey(base, node, part != NULL ? 0 : layout);
     int next;
     if (!scalar || tag == scalar || (scalar == ctb(LUA_VSHRSTR) &&
         ((mode == HASH_CURSOR && keytagisdead(tag)) ||
@@ -2453,6 +2506,7 @@ l_sinline int __attribute__((always_inline)) probehash (
         slot->payload = &node->u.value_;
         slot->tag = &node->u.tt_;
         slot->node = node;
+        slot->nodes = base;
         return 1;
       }
     }
@@ -3698,6 +3752,78 @@ l_sinline int trysetinthash (Table *table, LuaIntHash **map, lua_Integer key,
   return 1;
 }
 
+l_sinline int atomichashname (TString *name) {
+  return name->shrlen < 2 || getstr(name)[0] != '_' || getstr(name)[1] != '_';
+}
+
+/* The value changes either before the layout owner invalidates this
+** cell, or fails its comparison. In particular, a retired short key never
+** needs a separate publication of its value tag and its cursor identity. */
+static int __attribute__((noinline)) trysetshorthash (
+    lua_State *L, Table *table, Node *nodes, TString *name, const TValue *value,
+    uint64_t replacement) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  unsigned count, index, step;
+  if ((layout & 1) || !sharedwriteallowed(L, table) ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != nodes)
+    return 0;
+  count = luaH_nodesize(nodes);
+  if (count == 0) return 0;
+  index = lmod(name->hash, count);
+  for (step = 0; step < count; step++) {
+    Node *node = nodes + index;
+    lu_byte keytag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
+    int next;
+    if (keytag == ctb(LUA_VSHRSTR) &&
+        __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(name)) {
+      LuaHashCell *cell = luaH_hashcell(nodes, node);
+      unsigned attempt;
+      if (!(layout & LUA_TABLE_SPLIT_VALUES) && !luaH_offeratomic(table, layout))
+        return 0;
+      layout |= LUA_TABLE_SPLIT_VALUES;
+      if (ttislngstring(value) && luaC_taskstring(gcvalue(value))) return 0;
+      if (!published(value) &&
+          (!ttistable(value) || !luaA_tryshareleaf(L, hvalue(value)))) return 0;
+      for (attempt = 0; attempt < 16; ++attempt) {
+        uint64_t old = __atomic_load_n(&cell->word, __ATOMIC_ACQUIRE);
+        uint64_t epoch = old & LUA_HASH_CELL_EPOCH;
+        lu_byte tag = cast_byte(old & LUA_HASH_CELL_TAG);
+        int tracing = luaC_tracing(L);
+        GCObject *edge = NULL;
+        if (tracing) {
+          if (tag & BIT_ISCOLLECTABLE)
+            edge = cast(GCObject *, cast(uintptr_t, luaH_hashcellbody(old) << 3));
+          else if (tag == 0 && (__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) &
+                                 BIT_ISCOLLECTABLE))
+            edge = __atomic_load_n(&node->u.value_.gc, __ATOMIC_ACQUIRE);
+        }
+        if (!luaH_samelayout(table, layout)) return 0;
+        if (epoch == LUA_HASH_CELL_EPOCH ||
+            (tag == LUA_VEMPTY && luaH_hashcellbody(old) != name->hash)) return 0;
+        if ((old & ~LUA_HASH_CELL_EPOCH) == replacement) return 1;
+        if (tracing) {
+          if (edge != NULL) luaC_traceobject(L, edge);
+          luaC_traceobject(L, obj2gco(name));
+          luaC_tracevalue(L, value);
+        }
+        if (luaH_replacehashcell(cell, old, epoch | replacement)) {
+          if (tag == LUA_VEMPTY)
+            luaC_objbarrierback(L, obj2gco(table), obj2gco(name));
+          luaC_barrierback(L, obj2gco(table), value);
+          return 1;
+        }
+      }
+      return 0;
+    }
+    next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
+    if (next == 0 || !luaH_samelayout(table, layout)) return 0;
+    index += cast_uint(next);
+    if (index >= count) return 0;
+  }
+  return 0;
+}
+
 /* Keep the shared snapshot's frame out of ordinary private assignments. */
 static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *table,
                        const TValue *key, TValue *value, int raw,
@@ -3758,6 +3884,10 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
   }
   if (slot.payload == NULL) return 0;
   node = slot.node;
+  if (node != NULL && slot.part == NULL && (slot.nodes->u.hashflags & LUA_HASH_CELLS)) {
+    lu_byte keytag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
+    if (keytag == ctb(LUA_VSHRSTR) || keytag == LUA_TDEADSTR) return 0;
+  }
   writer = claimslot(L, table, slot.payload, layout, retry);
   if (writer == NULL) return 0;
   /* Revalidate a retired key under the row claim. A missing value can still
@@ -3863,10 +3993,12 @@ static int __attribute__((noinline)) sharedset (lua_State *L, Table *table,
                        LuaTableWriteRetry *retry) {
   if (ttisshrstring(key)) {
     TString *name = tsvalue(key);
+    Node *nodes;
     LuaRecordShape keys;
     /* Finalizer registrations serialize or validate against layout changes. */
     if (name->shrlen == 4 && memcmp(getshrstr(name), "__gc", 4) == 0) return 0;
-    keys = luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
+    nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    keys = luaH_recordshape(nodes);
     if (keys != 0) {
       unsigned field = luaH_recordindex(keys, name);
       uintptr_t image;
@@ -3892,6 +4024,14 @@ static int __attribute__((noinline)) sharedset (lua_State *L, Table *table,
         return 1;
       }
       return sharedrecordset(L, table, name, field, value, raw, retry);
+    }
+    if (atomichashname(name) && luaH_hashdir(nodes) == NULL &&
+        __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL) {
+      uint64_t replacement = luaH_packhash(value, name->hash);
+      if (nodes->u.hashflags & LUA_HASH_CELLS)
+        return replacement != 0 &&
+          trysetshorthash(L, table, nodes, name, value, replacement);
+      if (replacement != 0 && !luaC_tracing(L) && published(value)) return 0;
     }
   }
   else if (ttislngstring(key) && tsslen(tsvalue(key)) == 4 &&
@@ -4243,6 +4383,14 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
     luaR_poproot(L, &anchor);
     return assigned;
   }
+  if (ttisshrstring(key) && t->metatable == NULL &&
+      !luaC_tasktable(t) && !luaW_iscollector(L) &&
+      (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) &&
+      !(t->node->u.hashflags & LUA_HASH_CELLS) &&
+      atomichashname(tsvalue(key)) &&
+      luaH_packhash(value, tsvalue(key)->hash) != 0 &&
+      !isabstkey(gethashshortstr(t, tsvalue(key))))
+    addhashcells(L, t);
   hres = rawpset(L, t, key, value);
   if (hres != HOK) {
     if (!raw && t->metatable != NULL) return 0;
@@ -4462,7 +4610,9 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
     luaH_readvalue(g, slot->payload, slot->tag, &value, 0);
     if (!samepartversion(table, sequence, slot->part, slot->revision)) return 0;
   }
-  else if (!luaH_readvalue(g, slot->payload, slot->tag, &value, sequence) ||
+  else if (!(slot->node != NULL
+               ? luaH_readhashvalue(g, slot->nodes, slot->node, &value, sequence)
+               : luaH_readvalue(g, slot->payload, slot->tag, &value, sequence)) ||
            !luaH_samelayout(table, sequence)) return 0;
   if (slot->node != NULL) *tag = luaH_hashvalue(&value, result);
   else {
@@ -4474,9 +4624,11 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
 
 /* Interned strings and light userdata compare by pointer identity. Read
 ** the value directly from the retained image that located its key. */
-l_sinline int readidentityhash (global_State *g, Table *table, Node *nodes,
+l_sinline int __attribute__((always_inline)) readidentityhash (
+    global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
-    lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision) {
+    lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
+    int cells) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
                                                : hashmod(size, hash);
@@ -4489,8 +4641,9 @@ l_sinline int readidentityhash (global_State *g, Table *table, Node *nodes,
           ? cast(const void *, __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE))
           : __atomic_load_n(&node->u.key_val.p, __ATOMIC_ACQUIRE)) == key) {
       TValue value;
-      if (!luaH_readvalue(g, &node->u.value_, &node->u.tt_, &value,
-                         part != NULL ? 0 : layout) ||
+      if (!(cells ? luaH_readhashvalue(g, nodes, node, &value, layout)
+                  : luaH_readvalue(g, &node->u.value_, &node->u.tt_, &value,
+                                   part != NULL ? 0 : layout)) ||
           !samepartversion(table, layout, part, revision)) return 0;
       *tag = luaH_hashvalue(&value, result);
       return 1;
@@ -4516,7 +4669,15 @@ static int __attribute__((noinline)) readshortpart (
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, part, revision);
+                          key->hash, result, tag, layout, part, revision, 0);
+}
+
+/* Keep the compact decoder outside readers of ordinary hash storage. */
+static int __attribute__((noinline)) readshortcells (
+    global_State *g, Table *table, Node *nodes, TString *key, TValue *result,
+    lu_byte *tag, uint64_t layout) {
+  return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
+                          key->hash, result, tag, layout, NULL, 0, 1);
 }
 
 l_sinline int __attribute__((always_inline)) readshortslot (
@@ -4566,8 +4727,10 @@ l_sinline int __attribute__((always_inline)) readshortslot (
     if (directory != NULL)
       return readshortpart(g, table, directory, key, result, tag, *sequence);
   }
+  if ((*sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
+    return readshortcells(g, table, nodes, key, result, tag, *sequence);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, *sequence, NULL, 0);
+                          key->hash, result, tag, *sequence, NULL, 0, 0);
 }
 
 /* Check the actual key and tag, even when reusing a slot after an opaque
@@ -4594,9 +4757,11 @@ lua_CFunction luaH_readlightindex (lua_State *L, Udata *object, unsigned *hint) 
   table = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
   if (table == NULL) return NULL;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  if (layout & (1 | LUA_TABLE_SPLIT_VALUES)) return NULL;
+  if (layout & 1) return NULL;
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   if (luaH_hashdir(nodes) != NULL || luaH_recordshape(nodes) != 0) return NULL;
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && !(nodes->u.hashflags & LUA_HASH_CELLS))
+    return NULL;
   key = G(L)->tmname[TM_INDEX];
   size = nodesteps(nodes);
   index = *hint;
@@ -4675,12 +4840,10 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
   for (steps = 0; steps < 8 && index < size; steps++) {
     Node *node = nodes + index;
     int next;
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) ==
-        ctb(LUA_VSHRSTR)) {
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
       GCObject *key = __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE);
       TValue value;
-      if (!luaH_readvalue(g, &node->u.value_, &node->u.tt_, &value,
-                         part != NULL ? 0 : layout) ||
+      if (!luaH_readhashvalue(g, nodes, node, &value, part != NULL ? 0 : layout) ||
           !samepartversion(table, layout, part, revision)) goto miss;
       /* A published nonempty key belongs to this strong layout. Deleting
       ** the entry shades the key, and the ticket retains the layout. */
@@ -4758,7 +4921,23 @@ l_sinline unsigned __attribute__((always_inline)) tracechunk (
 }
 
 unsigned luaH_tracechunk (global_State *g, const Table *view, unsigned first,
-                           unsigned count, int hash, GCObject **edges) {
+                           unsigned count, int hash, uint64_t layout,
+                           GCObject **edges) {
+  if (hash && (layout & LUA_TABLE_SPLIT_VALUES) &&
+      (view->node->u.hashflags & LUA_HASH_CELLS)) {
+    unsigned i, found = 0;
+    for (i = first; i < first + count; ++i) {
+      const Node *node = view->node + i;
+      TValue value;
+      if (!luaH_readhashvalue(g, view->node, node, &value, layout))
+        return UINT_MAX;
+      if (isempty(&value)) continue;
+      if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) & BIT_ISCOLLECTABLE)
+        __atomic_load(&node->u.key_val.gc, &edges[found++], __ATOMIC_ACQUIRE);
+      if (iscollectable(&value)) edges[found++] = gcvalue(&value);
+    }
+    return found;
+  }
   /* Select the slot layout once when there are no split writes to validate. */
   if (g == NULL) {
     if (hash) return tracechunk(NULL, view, first, count, 1, edges);
@@ -4897,7 +5076,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
     return 1;
   }
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision)) return 0;
+                        res, &tag, sequence, part, revision, 0)) return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
 }

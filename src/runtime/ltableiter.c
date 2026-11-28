@@ -144,10 +144,12 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
     const Node *node = cursor->nodes + index;
     TValue value, nextkey;
     lu_byte keytag;
-    if (tagisempty(__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE))) continue;
-    if (!luaH_readvalue(G(L), &node->u.value_, &node->u.tt_, &value, rows) ||
-        isempty(&value)) return -1;
-    keytag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
+    if ((!(rows & LUA_TABLE_SPLIT_VALUES) ||
+         !(cursor->nodes->u.hashflags & LUA_HASH_CELLS)) &&
+        tagisempty(__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE))) continue;
+    if (!luaH_readhashvalue(G(L), cursor->nodes, node, &value, rows)) return -1;
+    if (isempty(&value)) continue;
+    keytag = luaH_readhashkey(cursor->nodes, node, rows);
     __atomic_load(&node->u.key_val, &val_(&nextkey), __ATOMIC_ACQUIRE);
     if (keytagisdead(keytag) || keytag == LUA_VNIL || !cursorvalid(cursor) ||
         !luaH_samelayout(t, layout))

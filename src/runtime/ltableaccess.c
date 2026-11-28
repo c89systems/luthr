@@ -151,6 +151,55 @@ static int advertise (Table *table, uint64_t layout, uint64_t flag) {
   return 0;
 }
 
+int luaH_offeratomic (Table *table, uint64_t layout) {
+  return advertise(table, layout, LUA_TABLE_SPLIT_VALUES);
+}
+
+int luaH_replacehashcell (LuaHashCell *cell, uint64_t old, uint64_t next) {
+  return __atomic_compare_exchange_n(&cell->word, &old, next, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Old addresses stay valid for optimistic readers. Increment the revision
+** before the owner can change a key or move a value out of this image. */
+static int invalidatehashcells (Table *table) {
+  Node *nodes = table->node;
+  unsigned i, count;
+  if (luaH_recordshape(nodes) != 0 || luaH_hashdir(nodes) != NULL ||
+      !(nodes->u.hashflags & LUA_HASH_CELLS)) return 0;
+  count = luaH_nodesize(nodes);
+  for (i = 0; i < count; i++) {
+    Node *node = nodes + i;
+    LuaHashCell *cell = luaH_hashcell(nodes, node);
+    uint64_t word = __atomic_load_n(&cell->word, __ATOMIC_RELAXED);
+    if ((word & LUA_HASH_CELL_EPOCH) == LUA_HASH_CELL_EPOCH) continue;
+    word = __atomic_add_fetch(&cell->word, LUA_HASH_CELL_STEP, __ATOMIC_SEQ_CST);
+    if (word & LUA_HASH_CELL_TAG) {
+      TValue value;
+      luaH_unpackhash(word, &value);
+      __atomic_store(&node->u.value_, &val_(&value), __ATOMIC_RELEASE);
+      __atomic_store_n(&node->u.tt_, rawtt(&value), __ATOMIC_RELEASE);
+      if (isempty(&value))
+        __atomic_store_n(&node->u.key_tt, LUA_TDEADSTR, __ATOMIC_RELEASE);
+      __atomic_store_n(&cell->word, word & LUA_HASH_CELL_EPOCH,
+                       __ATOMIC_RELEASE);
+    }
+  }
+  return 1;
+}
+
+/* A stopped collector can use the ordinary node image without claiming
+** layout ownership. Mutators have already left their admissions. */
+void luaH_syncatomic (Table *table) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_RELAXED);
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && invalidatehashcells(table)) {
+    uint64_t version = (layout & 1) ? 0 : LUA_TABLE_VERSION_STEP;
+    __atomic_store_n(&table->sequence,
+      (layout & ~cast(uint64_t, LUA_TABLE_SPLIT_VALUES)) + version,
+      __ATOMIC_RELEASE);
+  }
+}
+
 l_sinline LuaTableWriter *tryclaimwriter (lua_State *L, Table *table,
                                           const void *slot, uint64_t layout,
                                           LuaPartNotice *notice) {
@@ -201,6 +250,7 @@ int luaH_quiescewriters (lua_State *L, Table *table, int wait) {
     if (!wait) return 0;
     luaH_waitwriters(L, table, NULL);
   }
+  if (layout & LUA_TABLE_SPLIT_VALUES) invalidatehashcells(table);
   if (layout & LUA_TABLE_WRITER_FLAGS)
     __atomic_store_n(&table->sequence, layout & ~cast(uint64_t, LUA_TABLE_WRITER_FLAGS),
                      __ATOMIC_RELEASE);
@@ -364,7 +414,8 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
 
 /* A private scalar replacement preserves both the key and the graph. The
 ** marker can see the field without taking ownership. While it is tracing,
-** use its ordinary version protocol for any tag change. */
+** use its ordinary version protocol for any tag change. A present field
+** also bypasses __newindex when the table has a metatable. */
 l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
                                    const TValue *value) {
   lu_byte tag = rawtt(value), oldtag;
@@ -374,7 +425,6 @@ l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
   lu_byte *node_tag = NULL;
   unsigned field = 0;
   if (tagisempty(tag) || (tag & BIT_ISCOLLECTABLE) ||
-      table->metatable != NULL ||
       (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)))
     return 0;
   if (keys != 0) {

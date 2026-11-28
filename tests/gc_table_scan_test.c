@@ -89,11 +89,11 @@ int __wrap_luaC_scanstrong(lua_State *L, LuaTraceWork *work, Table *table) {
   return result;
 }
 unsigned __real_luaH_tracechunk(global_State *, const Table *, unsigned,
-                                unsigned, int, GCObject **)
+                                unsigned, int, uint64_t, GCObject **)
     __attribute__((weak));
 unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
                                 unsigned first, unsigned count, int hash,
-                                GCObject **edges) {
+                                uint64_t layout, GCObject **edges) {
   unsigned found;
   if (scanning && probe.retirement && !probe.entered) {
     /* The scanner has validated the old view and will dereference it after
@@ -113,7 +113,7 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
     interrupted = 1;
     hold();
   }
-  found = __real_luaH_tracechunk(g, view, first, count, hash, edges);
+  found = __real_luaH_tracechunk(g, view, first, count, hash, layout, edges);
   hash_chunk = hash;
   first_chunk = first;
   if (scanning)

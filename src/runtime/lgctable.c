@@ -61,7 +61,8 @@ l_sinline int scanpart (lua_State *L, LuaTraceWork *work, Table *table,
     if (slots > TRACE_SLOTS) slots = TRACE_SLOTS;
     count = luaH_tracechunk(part == NULL && (sequence & LUA_TABLE_SPLIT_VALUES) ?
                             G(L) : NULL,
-                            view, first, slots, hash, edges);
+                            view, first, slots, hash,
+                            part == NULL ? sequence : 0, edges);
     /* Never inspect the target header before the tag/payload pair is valid. */
     if (count == UINT_MAX ||
         (part != NULL &&

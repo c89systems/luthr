@@ -24,7 +24,9 @@ static struct {
   pthread_cond_t changed;
   lua_State *first, *second, *layout;
   Table *table;
+  LuaHashCell *atomic_cell;
   int entered, release, second_done, layout_waiting, layout_done;
+  int rejected;
   int hash, record, graph, deleting, collision, second_parent, length;
   lua_Integer second_key;
   unsigned first_slot;
@@ -39,6 +41,18 @@ static void hold(void) {
   while (!probe.release)
     require(pthread_cond_wait(&probe.changed, &probe.mutex) == 0);
   require(pthread_mutex_unlock(&probe.mutex) == 0);
+}
+
+int __real_luaH_replacehashcell(LuaHashCell *, uint64_t, uint64_t);
+int __wrap_luaH_replacehashcell(LuaHashCell *cell, uint64_t old,
+                                uint64_t replacement) {
+  if (cell == probe.atomic_cell && !probe.entered) {
+    hold();
+    int committed = __real_luaH_replacehashcell(cell, old, replacement);
+    probe.rejected = !committed;
+    return committed;
+  }
+  return __real_luaH_replacehashcell(cell, old, replacement);
 }
 
 void __real_luaA_begin(lua_State *, GCObject *, LuaObjectScope *);
@@ -453,6 +467,8 @@ static void check_hash_reinsert(lua_State *L) {
   lua_xmove(L, first, 1);
   lua_pushvalue(L, 1);
   lua_xmove(L, second, 1);
+  lua_pushinteger(L, 17);
+  lua_setfield(L, 1, "turnover");
   image = table->node;
   slot = luaH_shortslot(image + bucket, key);
   require(ttisinteger(slot) && ivalue(slot) == 17);
@@ -511,6 +527,68 @@ static void check_hash_reinsert(lua_State *L) {
           lua_tointeger(L, -1) == 42);
 }
 
+static void check_atomic_hash(lua_State *L) {
+  struct timespec deadline;
+  pthread_t writer;
+  TString *name;
+  Node *image;
+  int scan;
+  lua_createtable(L, 0, 64);
+  probe.table = (Table *)lua_topointer(L, 1);
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "field-1");
+  lua_pushliteral(L, "field-1");
+  name = tsvalue(s2v(L->top.p - 1));
+  lua_pop(L, 1);
+  probe.first = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, probe.first, 1);
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "field-1");
+  image = probe.table->node;
+  require(image->u.hashflags & LUA_HASH_CELLS);
+  probe.atomic_cell = luaH_hashcell(
+      image,
+      (const Node *)luaH_shortslot(luaH_shortposition(image, name), name));
+  probe.atomic_cell->word = LUA_HASH_CELL_EPOCH - LUA_HASH_CELL_STEP;
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 10;
+  require(pthread_create(&writer, NULL, first, NULL) == 0);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  while (!probe.entered)
+    require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
+            0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  require(lua_getfield(L, 1, "field-1") == LUA_TBOOLEAN);
+  require(!lua_toboolean(L, -1));
+  lua_pop(L, 1);
+  /* A pending compare neither owns a writer row nor delays the collector
+   * or the replacement of the layout containing its original address. */
+  lua_lock(L);
+  scan = luaA_tryscan(L, obj2gco(probe.table));
+  require(scan != 0);
+  require((probe.atomic_cell->word & LUA_HASH_CELL_EPOCH) ==
+          LUA_HASH_CELL_EPOCH);
+  luaA_endscan(L, obj2gco(probe.table), scan);
+  luaH_resizearray(L, probe.table, 32);
+  require(probe.table->node != image);
+  lua_unlock(L);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  probe.release = 1;
+  require(pthread_cond_broadcast(&probe.changed) == 0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  require(pthread_join(writer, NULL) == 0);
+  require(probe.rejected);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(L, 1, "field-1") == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 11);
+  lua_pop(L, 1);
+  lua_pushinteger(L, LUA_MININTEGER);
+  lua_setfield(L, 1, "field-1");
+  require(lua_getfield(probe.first, 1, "field-1") == LUA_TNUMBER);
+  require(lua_tointeger(probe.first, -1) == LUA_MININTEGER);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   pthread_t a, b, c;
@@ -530,8 +608,12 @@ int main(int argc, char **argv) {
   probe.second_parent = 1;
   lua_gc(L, strcmp(argv[1], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
-  if (strcmp(argv[2], "hash_reinsert") == 0) {
-    check_hash_reinsert(L);
+  if (strcmp(argv[2], "hash_reinsert") == 0 ||
+      strcmp(argv[2], "hash_atomic") == 0) {
+    if (strcmp(argv[2], "hash_atomic") == 0)
+      check_atomic_hash(L);
+    else
+      check_hash_reinsert(L);
     lua_close(L);
     require(pthread_cond_destroy(&probe.changed) == 0);
     require(pthread_mutex_destroy(&probe.mutex) == 0);
@@ -558,6 +640,11 @@ int main(int argc, char **argv) {
     snprintf(probe.hash_second, sizeof(probe.hash_second), "field-2");
   } else
     lua_createtable(L, probe.hash ? 0 : 1024, probe.hash ? 64 : 0);
+  /* A metatable keeps the ordinary row protocol for short keys. */
+  if (probe.hash && !probe.record) {
+    lua_newtable(L);
+    lua_setmetatable(L, -2);
+  }
   probe.table = (Table *)lua_topointer(L, 1);
   for (i = 1; !probe.record && i <= (probe.hash ? 1U : 1024U); i++) {
     char key[32];
@@ -679,7 +766,8 @@ int main(int argc, char **argv) {
       require(probe.graph ? ttistable(&value) : ttisinteger(&value));
     } else {
       found = luaH_tracechunk(changes_tag ? G(L) : NULL, probe.table,
-                              probe.first_slot, 1, probe.hash, edges);
+                              probe.first_slot, 1, probe.hash,
+                              probe.table->sequence, edges);
       if (changes_tag)
         require(found == UINT_MAX);
       else if (probe.hash) {

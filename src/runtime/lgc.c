@@ -31,6 +31,7 @@
 #include "luthr_hook_policy.h"
 #include "lstring.h"
 #include "ltable.h"
+#include "ltableaccess.h"
 #include "ltablestorage.h"
 #include "ltm.h"
 
@@ -1382,6 +1383,7 @@ static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
   if (!quiescent && !(reservation = luaA_tryscan(L, o))) return 0;
   if (o->tt == LUA_VTABLE) {
     Table *table = gco2t(o);
+    if (quiescent) luaH_syncatomic(table);
     if (reservation && !preparemode(L, table)) {
       luaA_endscan(L, o, reservation);
       return 0;
@@ -1801,6 +1803,7 @@ void luaC_scantrace (lua_State *L, LuaTraceWork *work, unsigned limit) {
         deferweak(&work->retry, &work->retry_tail, object);
         continue;
       }
+      if (quiescent) luaH_syncatomic(gco2t(object));
       if (work->phase == TRACE_EPHEMERONS) {
         nw2black(object);
         if (traverseephemeron(work, gco2t(object), work->direction))
