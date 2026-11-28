@@ -449,7 +449,7 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
           if (luaH_partinteger(array)) {
             lua_Integer value = luaH_partintload(arrayval(array, offset));
             lua_assert(value != LUA_PART_FROZEN);
-            if (value == LUA_PART_EMPTY) continue;
+            if (!luaH_arrayintpresent(value)) continue;
             setivalue(s2v(key), luaH_indexfrompart(part, i + 1));
             setivalue(s2v(key + 1), value);
             return 1;
@@ -1163,20 +1163,32 @@ static void sealinthash (Table *table, int sealed) {
 
 /* An insertion into an empty integer slot races this exchange. It either
 ** publishes before the metatable changes or sees a sealed, absent slot. */
-static void sealintegerarray (Table *table, int sealed) {
+static void sealintegerblock (Value *array, int sealed) {
   unsigned i;
-  Value *array;
-  lua_Integer from, to;
-  if (!luaH_integerarray(table)) return;
-  array = luaH_array(table);
-  from = sealed ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
-  to = sealed ? LUA_ARRAY_SEALED : LUA_PART_EMPTY;
-  for (i = 0; i < table->asize; ++i) {
+  lua_Integer from = sealed ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
+  lua_Integer to = sealed ? LUA_ARRAY_SEALED : LUA_PART_EMPTY;
+  for (i = 0; i < luaH_arraycapacity(array); ++i) {
     Value *cell = arrayval(array, i);
     lua_Integer expected = luaH_partintload(cell);
     if (expected == from)
       __atomic_compare_exchange_n(&cell->i, &expected, to, 0,
                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void sealintegerarray (Table *table, int sealed) {
+  LuaHashDirectory *directory = luaH_hashdir(table->node);
+  unsigned i;
+  if (luaH_integerarray(table)) sealintegerblock(luaH_array(table), sealed);
+  if (directory != NULL && !luaH_isrefdir(table->node)) {
+    for (i = 1; i < LUA_HASH_PARTS; ++i) {
+      const LuaPartArray *array = luaH_part(directory, i)->array;
+      unsigned block, count = luaH_partblocks(luaH_partcapacity(array));
+      for (block = 0; block < count; ++block) {
+        Value *values = luaH_partblockview(array, block);
+        if (luaH_partinteger(values)) sealintegerblock(values, sealed);
+      }
+    }
   }
 }
 
@@ -2003,7 +2015,7 @@ lu_byte luaH_getinthash (Table *t, lua_Integer key, TValue *res) {
       if (luaH_partinteger(array)) {
         lua_Integer value = luaH_partintload(arrayval(array, i));
         lua_assert(value != LUA_PART_FROZEN);
-        if (value == LUA_PART_EMPTY) return LUA_VEMPTY;
+        if (!luaH_arrayintpresent(value)) return LUA_VEMPTY;
         setivalue(res, value);
         return LUA_VNUMINT;
       }
@@ -2401,7 +2413,7 @@ l_sinline int __attribute__((always_inline)) findhashslot (
           array = luaH_partslot(segments, &i);
           slot->payload = arrayval(array, i);
           slot->tag = luaH_partinteger(array) ? NULL : arraytag(array, i);
-          if (writing) slot->occupied = luaH_partcount(array, i);
+          if (writing && slot->tag != NULL) slot->occupied = luaH_partcount(array, i);
           return 1;
         }
       }
@@ -2601,16 +2613,24 @@ static unsigned partlive (const LuaPartArray *array) {
   for (block = 0; block < count; ++block) {
     const Value *values = luaH_partblockview(array, block);
     unsigned size = luaH_arraycapacity(values);
-    const unsigned *counters = luaH_partcountbase(values, size);
     unsigned i;
-    for (i = 0; i < luaH_partcounts(size); ++i)
-      total += __atomic_load_n(&counters[i], __ATOMIC_RELAXED);
+    if (luaH_partinteger(values)) {
+      /* A packed slot carries both presence and value. Sample density only
+      ** when sizing a new image, without serializing inserts on a counter. */
+      for (i = 0; i < size; ++i)
+        total += luaH_arrayintpresent(luaH_partintload(arrayval(values, i)));
+    }
+    else {
+      const unsigned *counters = luaH_partcountbase(values, size);
+      for (i = 0; i < luaH_partcounts(size); ++i)
+        total += __atomic_load_n(&counters[i], __ATOMIC_RELAXED);
+    }
   }
   return total;
 }
 
 static LuaPartSize __attribute__((noinline)) partsize (
-    LuaHashPart *part, const TValue *key) {
+    Table *table, LuaHashPart *part, const TValue *key, const TValue *value) {
   Counters ct = {0};
   LuaPartSize result = {0};
   Node *nodes = part->nodes;
@@ -2618,6 +2638,7 @@ static LuaPartSize __attribute__((noinline)) partsize (
   unsigned oldsize = luaH_partcapacity(part->array);
   unsigned index = ttisinteger(key) ? partarrayindex(ivalue(key)) : 0;
   unsigned oldlive = index != 0 ? partlive(part->array) : 0;
+  unsigned firstwide = index != 0 && !luaH_arrayintfits(value) ? index : UINT_MAX;
   /* A non-array insertion needs only free hash capacity. */
   if (index != 0) {
     /* Every candidate that grows this partition includes all old slots. */
@@ -2630,8 +2651,12 @@ static LuaPartSize __attribute__((noinline)) partsize (
     Node *node = nodes + i;
     if (!isempty(gval(node))) {
       ct.total++;
-      if (index != 0 && keyisinteger(node))
-        countint(partarrayindex(keyival(node)), &ct);
+      if (index != 0 && keyisinteger(node)) {
+        unsigned rank = partarrayindex(keyival(node));
+        countint(rank, &ct);
+        if (rank != 0 && rank < firstwide && !luaH_arrayintfits(gval(node)))
+          firstwide = rank;
+      }
     }
   }
   result.array = 0;
@@ -2640,6 +2665,8 @@ static LuaPartSize __attribute__((noinline)) partsize (
     unsigned capacity = computesizes(&ct);
     if (capacity > oldsize) {
       result.array = capacity;
+      result.integer = capacity < firstwide && !luaH_isrefdir(table->node) &&
+        !__atomic_load_n(&part->general_array, __ATOMIC_RELAXED);
       ct.total -= ct.na - oldlive;
     }
   }
@@ -2656,24 +2683,20 @@ l_sinline void setpartarray (Value *array, unsigned index, const TValue *value) 
     __atomic_fetch_add(luaH_partcount(array, index), delta, __ATOMIC_RELAXED);
 }
 
-/* Changes to presence still hold the element admission. Integer overwrites
-** can race with this publication, but they cannot change the count. */
-l_sinline void storepartint (Value *cell, unsigned *count, lua_Integer old,
-                              const TValue *value) {
-  unsigned delta = cast_uint(old == LUA_PART_EMPTY) - cast_uint(ttisnil(value));
-  lua_Integer integer = ttisnil(value) ? LUA_PART_EMPTY : ivalue(value);
-  __atomic_store_n(&cell->i, integer, __ATOMIC_RELEASE);
-  if (delta != 0) __atomic_fetch_add(count, delta, __ATOMIC_RELAXED);
-}
-
 l_sinline int currentblocks (const LuaHashPart *part, const LuaHashGrowth *growth) {
   return growth->array == NULL || (part->array == growth->previous &&
          luaH_partcapacity(growth->previous) == growth->size.previous &&
          __atomic_load_n(&part->block_version, __ATOMIC_RELAXED) == growth->block_version);
 }
 
-static void publishpartblocks (LuaHashPart *part, LuaHashGrowth *growth) {
+static void publishpartblocks (const Table *table, LuaHashPart *part,
+                               LuaHashGrowth *growth) {
   lua_assert(currentblocks(part, growth));
+  if (growth->size.integer && table->metatable != NULL) {
+    unsigned i, end = luaH_partblocks(growth->size.array);
+    for (i = luaH_partblocks(growth->size.previous); i < end; ++i)
+      sealintegerblock(growth->array->blocks[i], 1);
+  }
   if (growth->previous != NULL) {
     growth->retirement->array = growth->previous;
     growth->retirement->array_bytes = partarraybytes(growth->previous->size);
@@ -2690,7 +2713,7 @@ static int __attribute__((noinline)) appendpartarray (lua_State *L, Table *table
   unsigned oldsize = luaH_partcapacity(part->array);
   unsigned capacity = oldsize != 0 ? oldsize * 2 : 1;
   Value *block;
-  int integer = oldsize >= LUA_ARRAY_BLOCK && luaH_partintfits(value) &&
+  int integer = luaH_arrayintfits(value) && !luaH_isrefdir(table->node) &&
     !__atomic_load_n(&part->general_array, __ATOMIC_RELAXED);
   if (capacity <= oldsize || capacity > MAXASIZE || capacity >= part->firsthashindex)
     return 0;
@@ -2705,15 +2728,15 @@ static int __attribute__((noinline)) appendpartarray (lua_State *L, Table *table
   block = luaH_partslot(growth->array, &index);
   luaC_tracevalue(L, value);
   if (luaH_partinteger(block))
-    storepartint(arrayval(block, index), luaH_partcount(block, index), LUA_PART_EMPTY, value);
+    storearrayinteger(table, arrayval(block, index), value);
   else setpartarray(block, index, value);
-  publishpartblocks(part, growth);
+  publishpartblocks(table, part, growth);
   luaC_barrierback(L, obj2gco(table), value);
   return 1;
 }
 
 static void __attribute__((noinline)) growpart (
-    lua_State *L, LuaHashPart *part, LuaHashGrowth *growth,
+    lua_State *L, Table *table, LuaHashPart *part, LuaHashGrowth *growth,
     const TValue *key, TValue *value) {
   unsigned i, size = luaH_nodesize(part->nodes);
   unsigned capacity = growth->size.array;
@@ -2737,9 +2760,13 @@ static void __attribute__((noinline)) growpart (
       lua_assert(slot > growth->size.previous);
       --slot;
       block = luaH_partslot(growth->array, &slot);
-      if (!luaH_partintfits(item))
+      if (!luaH_arrayintfits(item))
         __atomic_store_n(&part->general_array, 1, __ATOMIC_RELAXED);
-      setpartarray(block, slot, item);
+      if (luaH_partinteger(block)) {
+        lua_assert(luaH_arrayintfits(item));
+        storearrayinteger(table, arrayval(block, slot), item);
+      }
+      else setpartarray(block, slot, item);
     }
     else {
       int inserted = insertkey(NULL, growth->nodes, index, cast(TValue *, item));
@@ -2748,7 +2775,7 @@ static void __attribute__((noinline)) growpart (
       UNUSED(inserted);
     }
   }
-  if (capacity != 0) publishpartblocks(part, growth);
+  if (capacity != 0) publishpartblocks(table, part, growth);
   part->firsthashindex = firsthashindex;
   growth->retirement->nodes = size != 0 ? hashbase(part->nodes) : NULL;
   growth->retirement->node_bytes = sizehash(part->nodes);
@@ -2793,9 +2820,8 @@ static Value *generalizepartblock (lua_State *L, LuaHashPart *part,
   for (i = 0; i < size; ++i) {
     lua_Integer integer = __atomic_exchange_n(&arrayval(old, i)->i,
         LUA_PART_FROZEN, __ATOMIC_ACQ_REL);
-    if (integer != LUA_PART_EMPTY) {
+    if (luaH_arrayintpresent(integer)) {
       TValue value;
-      lua_assert(integer != LUA_PART_FROZEN);
       setivalue(&value, integer);
       setpartarray(replacement, i, &value);
     }
@@ -2851,15 +2877,15 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
       if (luaH_partinteger(array)) {
         Value *cell = arrayval(array, index);
         lua_Integer integer = luaH_partintload(cell);
-        if (!raw && integer == LUA_PART_EMPTY && table->metatable != NULL)
+        if (!raw && !luaH_arrayintpresent(integer) && table->metatable != NULL)
           return 0;
-        if (ttisnil(value) || luaH_partintfits(value)) {
-          storepartint(cell, luaH_partcount(array, index), integer, value);
+        if (ttisnil(value) || luaH_arrayintfits(value)) {
+          storearrayinteger(table, cell, value);
           return 1;
         }
         array = generalizepartblock(L, part, luaH_partblock(arrayindex - 1));
       }
-      if (!ttisnil(value) && !luaH_partintfits(value))
+      if (!ttisnil(value) && !luaH_arrayintfits(value))
         __atomic_store_n(&part->general_array, 1, __ATOMIC_RELAXED);
       if (!raw && tagisempty(*arraytag(array, index)) && table->metatable != NULL)
         return 0;
@@ -2910,14 +2936,15 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
   }
   else {
     if (!insertat(L, nodes, key, value, position)) {
-      if (needed != NULL) *needed = partsize(part, key);
+      if (needed != NULL) *needed = partsize(table, part, key, value);
       if (growth == NULL || growth->size.array != needed->array ||
           growth->size.previous != needed->previous ||
+          growth->size.integer != needed->integer ||
           growth->size.log < needed->log || !currentblocks(part, growth)) {
         __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
         return -1;
       }
-      growpart(L, part, growth, key, value);
+      growpart(L, table, part, growth, key, value);
     }
     else if (arrayindex != 0 && arrayindex < part->firsthashindex)
       part->firsthashindex = arrayindex;
@@ -3168,7 +3195,7 @@ static int assignreference (lua_State *L, Table *table, LuaHashPart *part,
     *needed = (LuaPartSize){next, capacity, LUA_PART_KEEP_HASH, 0, 0, 0};
     if (growth == NULL || growth->size.array != next || !currentblocks(part, growth))
       return 0;
-    publishpartblocks(part, growth);
+    publishpartblocks(table, part, growth);
   }
   block = luaH_partslot(part->array, &index);
   if (part->reffree != 0) {
@@ -3346,28 +3373,6 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
   return assigned;
 }
 
-static int __attribute__((noinline)) sharedintset (lua_State *L, Table *table,
-    const LuaTableSlot *slot, TValue *value, int raw, uint64_t layout,
-    LuaTableWriteRetry *retry) {
-  lua_Integer integer = luaH_partintload(slot->payload);
-  LuaTableWriter *writer;
-  int assigned;
-  if (integer == LUA_PART_FROZEN || (!ttisnil(value) && !luaH_partintfits(value)))
-    return 0;
-  if (integer != LUA_PART_EMPTY && !ttisnil(value) &&
-      __atomic_compare_exchange_n(&slot->payload->i, &integer, ivalue(value), 0,
-                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-    return 1;
-  writer = claimslot(L, table, slot->payload, layout, retry);
-  if (writer == NULL) return 0;
-  integer = luaH_partintload(slot->payload);
-  assigned = integer != LUA_PART_FROZEN &&
-    (raw || integer != LUA_PART_EMPTY || table->metatable == NULL);
-  if (assigned) storepartint(slot->payload, slot->occupied, integer, value);
-  luaH_releasewriter(L, table, writer);
-  return assigned;
-}
-
 /* The prefix address is retained by the storage epoch. The element writer
 ** validates its layout and excludes tag changes before the payload store. */
 l_sinline int setflatint (lua_State *L, Table *table, const LuaTableSlot *slot,
@@ -3395,7 +3400,8 @@ static int __attribute__((noinline)) storearraypresence (
   int assigned = 0;
   if (writer == NULL) return 0;
   old = luaH_partintload(cell);
-  if (raw || luaH_arrayintpresent(old) || table->metatable == NULL) {
+  if (old != LUA_PART_FROZEN &&
+      (raw || luaH_arrayintpresent(old) || table->metatable == NULL)) {
     storearrayinteger(table, cell, value);
     assigned = 1;
   }
@@ -3499,7 +3505,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
                          retry != NULL ? &retry->needed : NULL);
     }
     if (slot.tag == NULL)
-      return sharedintset(L, table, &slot, value, raw, layout, retry);
+      return replacearrayinteger(L, table, &slot, value, raw, layout, retry);
   }
   if (slot.payload == NULL) return 0;
   node = slot.node;
@@ -3534,7 +3540,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
   luaH_elementstore(L, table, slot.payload, slot.tag, value);
   if (slot.part != NULL) {
     unsigned delta = cast_uint(tagisempty(oldtag)) - cast_uint(ttisnil(value));
-    if (!ttisnil(value) && !luaH_partintfits(value))
+    if (!ttisnil(value) && !luaH_arrayintfits(value))
       __atomic_store_n(&slot.part->general_array, 1, __ATOMIC_RELAXED);
     if (delta != 0) __atomic_fetch_add(slot.occupied, delta, __ATOMIC_RELAXED);
   }
@@ -4193,8 +4199,8 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
   if (slot->tag == NULL) {
     lua_Integer integer = luaH_partintload(slot->payload);
     if (integer == LUA_PART_FROZEN || !luaH_samelayout(table, sequence)) return 0;
-    *tag = integer == LUA_PART_EMPTY ? LUA_VEMPTY : LUA_VNUMINT;
-    if (integer != LUA_PART_EMPTY) setivalue(result, integer);
+    *tag = luaH_arrayintpresent(integer) ? LUA_VNUMINT : LUA_VEMPTY;
+    if (luaH_arrayintpresent(integer)) setivalue(result, integer);
     return 1;
   }
   if (slot->part != NULL && (slot->node != NULL || slot->intword != 0 ||

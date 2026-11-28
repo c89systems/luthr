@@ -508,6 +508,76 @@ static void check_integer_blocks(lua_State *L) {
   check(L, key, LUA_MININTEGER);
 }
 
+static void check_integer_block_presence(lua_State *L) {
+  const lua_Integer hole = luaH_indexfrompart(1, 260);
+  unsigned offset = 259;
+  Value *block;
+  LuaTableWriter *row;
+  TValue key, value;
+  struct retained_integer race = {
+      .before = LUA_PART_EMPTY, .after = LUA_ARRAY_SEALED, .offset = 259};
+  pthread_t writer;
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 256);
+  race.observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, race.observer, 1);
+  for (int i = 1; i <= 257; ++i)
+    put(L, -i, i);
+  for (unsigned i = 1; i <= 512; ++i)
+    if (i != 260)
+      put(L, luaH_indexfrompart(1, i), i);
+  race.table = (Table *)lua_topointer(L, 1);
+  block = luaH_partslot(luaH_partarray(race.table, 1), &offset);
+  require(luaH_partinteger(block));
+
+  lua_lock(L);
+  row = luaH_claimwriter(L, race.table, arrayval(block, offset),
+                         race.table->sequence);
+  require(row != NULL);
+  setivalue(&key, hole);
+  setivalue(&value, 260);
+  require(luaH_tryset(L, race.table, &key, &value, 0));
+  luaH_releasewriter(L, race.table, row);
+  lua_unlock(L);
+  check(L, hole, 260);
+  lua_pushnil(L);
+  lua_rawseti(L, 1, hole);
+
+  lua_gc(L, LUA_GCSTOP);
+  wait_for_integer(&race, &writer);
+  lua_newtable(L);
+  require(lua_setmetatable(L, 1));
+  finish_integer(&race, writer);
+  lua_gc(L, LUA_GCRESTART);
+  put(L, luaH_indexfrompart(1, 513), 513);
+  offset = 513;
+  block = luaH_partslot(luaH_partarray(race.table, 1), &offset);
+  require(luaH_partinteger(block));
+  require(luaH_partintload(arrayval(block, offset)) == LUA_ARRAY_SEALED);
+
+  require(luaL_loadstring(
+              L,
+              "local t,hole,first,fresh=...; local calls=0; "
+              "setmetatable(t,{__newindex=function(o,k,v) "
+              "  calls=calls+1; rawset(o,k,v+1) end}); "
+              "assert(rawget(t,hole)==nil); "
+              "for k in pairs(t) do assert(k~=hole) end; "
+              "local key=hole+0.0; t[key]=10; "
+              "assert(t[hole]==11 and calls==1); "
+              "t[hole]=nil; t[hole]=20; assert(t[hole]==21 and calls==2); "
+              "assert(t[first]==513); "
+              "t[fresh]=30; assert(t[fresh]==31 and calls==3); "
+              "t[hole]=nil; setmetatable(t,nil); t[hole]=40; "
+              "t[fresh]=math.mininteger+2; collectgarbage('collect'); "
+              "assert(t[hole]==40 and t[fresh]==math.mininteger+2)") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, hole);
+  lua_pushinteger(L, luaH_indexfrompart(1, 513));
+  lua_pushinteger(L, luaH_indexfrompart(1, 514));
+  require(lua_pcall(L, 4, 0, 0) == LUA_OK);
+}
+
 static void check_integer_prefix(lua_State *L) {
   struct retained_integer race = {.before = LUA_MAXINTEGER,
                                   .after = LUA_PART_FROZEN,
@@ -995,6 +1065,7 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
+  check_integer_block_presence(L);
   check_integer_prefix(L);
   check_integer_growth(L);
   check_prefilled_hash(L, 1);

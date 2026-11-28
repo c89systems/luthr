@@ -578,10 +578,6 @@ l_sinline int luaH_partinteger (const Value *block) {
   return arrayheader(block)->hint != 0;
 }
 
-l_sinline int luaH_partintfits (const TValue *value) {
-  return ttisinteger(value) && ivalue(value) > LUA_PART_FROZEN;
-}
-
 l_sinline lua_Integer luaH_partintload (const Value *cell) {
   return __atomic_load_n(&cell->i, __ATOMIC_ACQUIRE);
 }

@@ -68,8 +68,7 @@ static int nextarrayview (lua_State *L, Table *t, TValue *key, TValue *result,
       Value *cell = prefix ? luaH_integercell(array, index) : arrayval(array, index);
       lua_Integer integer = luaH_partintload(cell);
       if (integer == LUA_PART_FROZEN) return -1;
-      if (prefix ? !luaH_arrayintpresent(integer) : integer == LUA_PART_EMPTY)
-        continue;
+      if (!luaH_arrayintpresent(integer)) continue;
       setivalue(&value, integer);
     }
     else {
