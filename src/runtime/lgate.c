@@ -462,6 +462,21 @@ static uintptr_t argumentvalue (const TValue *value) {
   return LUA_ARGUMENT_TAG(tag);
 }
 
+__attribute__((cold)) uintptr_t luaW_packargument (const TValue *value) {
+  return argumentvalue(value);
+}
+
+void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
+                                    unsigned dynamic) {
+  lua_assert(dynamic != 0 && (dynamic >> LUA_NATIVE_ARGUMENTS) == 0);
+  do {
+    unsigned slot = cast_uint(__builtin_ctz(dynamic));
+    __atomic_store_n(&gate->arguments[slot], argumentvalue(s2v(arguments + slot)),
+                     __ATOMIC_RELEASE);
+    dynamic &= dynamic - 1;
+  } while (dynamic != 0);
+}
+
 /* The ordinary stack remains authoritative. Once it is exposed, a pure
 ** observation can linearize at the read of its packed argument. Clear the
 ** observations before any owner can change the corresponding stack slots. */
@@ -477,7 +492,7 @@ void luaW_publishnativearguments (lua_State *L, StkId func) {
 /* The loop owns the same stack through a storage ticket. The surrounding
 ** native activation already offers its managed slot and pins this carrier. */
 void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
-                             int method) {
+                             int method, LuaArgumentPublisher publish) {
   luaD_initframe(L, L->ci->next, func, CIST_C | status,
                  L->top.p + LUA_MINSTACK);
   if (method) {
@@ -489,6 +504,7 @@ void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
     __atomic_store_n(&L->stack_gate.arguments[1],
         argumentshortstring(tsvalue(s2v(func + 2))), __ATOMIC_RELEASE);
   }
+  else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
   else luaW_publishnativearguments(L, func);
   luaX_releaseread(L, method && append_supported ? luaX_appendlease() : 0);
 }

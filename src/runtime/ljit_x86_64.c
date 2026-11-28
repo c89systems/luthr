@@ -583,7 +583,76 @@ static void moveorload (Emitter *e, const Proto *p, Instruction ins) {
 }
 
 
-int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+#if !defined(HARDSTACKTESTS)
+static int argumentsetup (OpCode op) {
+  return op == OP_MOVE || op == OP_LOADK || op == OP_LOADI ||
+         op == OP_LOADF || op == OP_LOADTRUE || op == OP_LOADFALSE;
+}
+
+static uintptr_t literalargument (const Proto *p, Instruction ins) {
+  TValue value;
+  switch (GET_OPCODE(ins)) {
+    case OP_LOADK: return luaW_packargument(&p->k[GETARG_Bx(ins)]);
+    case OP_LOADI: setivalue(&value, GETARG_sBx(ins)); break;
+    case OP_LOADF: setfltvalue(&value, cast_num(GETARG_sBx(ins))); break;
+    case OP_LOADTRUE: setbtvalue(&value); break;
+    case OP_LOADFALSE: setbfvalue(&value); break;
+    default: return 0;
+  }
+  return luaW_packargument(&value);
+}
+
+/* A publisher runs with the ordinary stack ticket after installing the
+** C frame. Literal words come from its live prototype. An incoming jump
+** cuts off the knowledge before its target, including any skipped loads. */
+static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
+    Emitter *e, const Proto *p,
+    const Instruction *body, unsigned pc, unsigned base, unsigned count) {
+  uintptr_t literals[MAXARG_A + 1] = {0};
+  unsigned first = pc, i, dynamic = 0, known = 0;
+  unsigned limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
+  unsigned char *skip, *entry;
+  if (limit < 3) return 0;
+  while (first != 0 && argumentsetup(GET_OPCODE(body[first - 1]))) --first;
+  if (pc - first < 3) return 0;
+  for (i = 0; i < first; ++i) {
+    if (GET_OPCODE(body[i]) == OP_JMP) {
+      unsigned target = cast_uint(cast_int(i) + 1 + GETARG_sJ(body[i]));
+      if (target > first && target <= pc) first = target;
+    }
+  }
+  for (i = first; i < pc; ++i) {
+    Instruction setup = body[i];
+    literals[GETARG_A(setup)] = GET_OPCODE(setup) == OP_MOVE
+      ? literals[GETARG_B(setup)] : literalargument(p, setup);
+  }
+  for (i = 0; i < limit; ++i) {
+    if (literals[base + i] == 0) dynamic |= 1u << i;
+    else ++known;
+  }
+  if (known < 3) return 0;
+  skip = branch(e, 0);
+  entry = e->next;
+  emit(e, 0xf3, 0x0f, 0x1e, 0xfa);  /* endbr64 */
+  for (i = 0; i < limit; ++i) {
+    if ((dynamic >> i) & 1u) continue;
+    immediate(e, 0, literals[base + i]);
+    emit(e, 0x48, 0x89, 0x87);  /* release store to [rdi + argument offset] */
+    word(e, offsetof(LuaStackGate, arguments) + i * sizeof(uintptr_t));
+  }
+  if (dynamic != 0) {
+    indexarg(e, 2, dynamic);  /* edx = remaining argument positions */
+    immediate(e, 0, cast(uintptr_t, luaW_publishdynamicarguments));
+    emit(e, 0xff, 0xe0);  /* tail call with the original gate and argument base */
+  }
+  else emit(e, 0xc3);
+  linkbranch(e, skip, e->next);
+  return cast(uintptr_t, entry);
+}
+#endif
+
+
+__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                unsigned char *code, size_t capacity) {
   Emitter e = { .next = code, .end = code + capacity };
   const Instruction *body = p->code + site->pc;
@@ -644,16 +713,20 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins))};
         continue;
 #if !defined(HARDSTACKTESTS)
-      case OP_CALL:
+      case OP_CALL: {
+        uintptr_t publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);
+        if (publish != 0) immediate(&e, 1, publish);
+        else emit(&e, 0x31, 0xc9);  /* rcx = optional argument publisher */
         call(&e, cast(uintptr_t, b != 0 && c == 1 ? luaD_tryloopcall
                                                  : luaD_tryloopresults), 1);
         loadbase(&e);
         opcodepc(&e, pc + 1);
         exitif(&e, NEGATIVE);
         continue;
+      }
 #endif
       case OP_GETTABLE: {
         Instruction field = body[pc + 1];
@@ -773,7 +846,8 @@ static int stringlength (TValue *result, const TValue *value) {
 
 /* The call reserves a whole straight-line body's poll budget. Charge actual
 ** instructions in r15d and publish it when the still-live frame returns. */
-int luaJ_emitcall (const Proto *p, unsigned char *code, size_t capacity) {
+__attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
+                                         size_t capacity) {
   Emitter e = { .next = code, .end = code + capacity };
   const unsigned char *labels[LUA_NATIVE_CALL_WORDS] = {NULL};
   NativeJump jumps[3 * LUA_NATIVE_CALL_WORDS];

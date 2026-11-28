@@ -126,12 +126,18 @@ LUAI_FUNC void luaD_hookcall (lua_State *L, CallInfo *ci);
 LUAI_FUNC void luaD_calllightmethod (lua_State *L, StkId func,
                                     lua_CFunction method);
 #if !defined(HARDSTACKTESTS)
+typedef void (*LuaArgumentPublisher)(LuaStackGate *gate, StkId arguments);
+
 LUAI_FUNC NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
                                                    unsigned status);
 LUAI_FUNC void luaW_finishnativeframe (lua_State *L, NativeStackContext *context);
 LUAI_FUNC void luaW_publishloopframe (lua_State *L, StkId func,
-                                     unsigned status, int method);
+                                     unsigned status, int method,
+                                     LuaArgumentPublisher publish);
 LUAI_FUNC void luaW_publishnativearguments (lua_State *L, StkId func);
+LUAI_FUNC uintptr_t luaW_packargument (const TValue *value);
+LUAI_FUNC void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
+                                             unsigned dynamic);
 LUAI_FUNC int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
                                    int nargs, int nresults, TStatus *status);
 #endif

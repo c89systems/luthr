@@ -2,7 +2,7 @@
 #ifndef ljit_h
 #define ljit_h
 
-#include "lstate.h"
+#include "ldo.h"
 
 typedef struct LuaLoopFrame {
   lua_State *thread;
@@ -44,9 +44,9 @@ LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      const TValue *key, unsigned offset);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
-                               unsigned offset);
+                               unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
-                                  unsigned offset);
+                                  unsigned offset, LuaArgumentPublisher publish);
 #endif
 LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);

@@ -1234,7 +1234,8 @@ l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
-    StkId argtop, const Instruction *at, unsigned status, int method) {
+    StkId argtop, const Instruction *at, unsigned status, int method,
+    LuaArgumentPublisher publish) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
@@ -1245,7 +1246,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   caller->u.l.savedpc = at + 1;
   if (frame->detached != NULL) {
     L->top.p = argtop;
-    luaW_publishloopframe(L, func, status, method);
+    luaW_publishloopframe(L, func, status, method, publish);
   }
   else {
     context = startloopnative(L, func, argtop, status, method);
@@ -1329,7 +1330,8 @@ static int tryloopclosure (LuaLoopFrame *frame, StkId func, StkId argtop,
   return -1;
 }
 
-int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset) {
+int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
+                       LuaArgumentPublisher publish) {
   const Instruction *at = frame->entry + offset;
   StkId top = func + GETARG_B(*at);
   NativeStackContext *context;
@@ -1339,10 +1341,11 @@ int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset) {
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 1, 0);
+  return callloopnative(frame, context, func, top, at, 1, 0, publish);
 }
 
-int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset) {
+int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
+                          LuaArgumentPublisher publish) {
   const Instruction *at = frame->entry + offset;
   lua_State *L = frame->thread;
   unsigned inputs = GETARG_B(*at), results = GETARG_C(*at);
@@ -1362,7 +1365,7 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset) {
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, results, 0);
+  return callloopnative(frame, context, func, top, at, results, 0, publish);
 }
 
 /* The stack claim retains cells and operands and blocks trace arming.
@@ -1479,7 +1482,7 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
       setfvalue(s2v(func), function);
       setobj2s(L, func + 1, object);
       setobj2s(L, func + 2, key);
-      completed = callloopnative(frame, context, func, func + 3, at, 2, 1);
+      completed = callloopnative(frame, context, func, func + 3, at, 2, 1, NULL);
       if (completed) return completed;
     }
     if (frame->detached != NULL) return 0;
