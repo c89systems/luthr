@@ -284,10 +284,11 @@ static void check_shared_array_loop(lua_State *L) {
     lua_pushinteger(L, i);
     lua_rawseti(L, 1, i);
   }
-  require(luaL_dostring(L, "return function(box, head, tail, n, probe) "
+  require(luaL_dostring(L, "return function(box, head, tail, n, probe, seed) "
                            "  local sum, zero = 0, 0 "
                            "  for i=1,n do "
-                           "    sum=sum+box[head]; box[head]=i; box[tail+i]=i "
+                           "    sum=sum+box[head]; box[head]=i "
+                           "    box[tail+i]=seed+i "
                            "    if i%50==zero then local ok=probe.poll end "
                            "  end "
                            "  return sum "
@@ -309,15 +310,22 @@ static void check_shared_array_loop(lua_State *L) {
   lua_pushcfunction(child, change_array_layout);
   lua_setfield(child, -2, "__index");
   require(lua_setmetatable(child, -2));
-  require(lua_resume(child, L, 5, &results) == LUA_OK && results == 1);
+  lua_pushinteger(child, LUA_MAXINTEGER - 224);
+  require(lua_resume(child, L, 6, &results) == LUA_OK && results == 1);
   require(lua_tointeger(child, -1) ==
           ARRAY_HEAD + ARRAY_STEPS * (ARRAY_STEPS - 1) / 2 - 50 - 520);
   require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   require(array_polls == ARRAY_STEPS / ARRAY_POLL);
+  /* A running loop crosses each internal sentinel as a Lua integer. */
+  for (int i = 0; i <= 3; ++i) {
+    require(lua_rawgeti(L, 1, ARRAY_PREFIX + 225 + i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == LUA_MININTEGER + i);
+    lua_pop(L, 1);
+  }
   require(lua_rawgeti(L, 1, ARRAY_PREFIX + 450) == LUA_TSTRING);
   require(strcmp(lua_tostring(L, -1), "retained") == 0);
   require(lua_rawgeti(L, 1, ARRAY_PREFIX + 451) == LUA_TNUMBER);
-  require(lua_tointeger(L, -1) == 451);
+  require(lua_tointeger(L, -1) == LUA_MININTEGER + 226);
   require(lua_rawlen(L, 1) == ARRAY_PREFIX + ARRAY_STEPS);
 }
 

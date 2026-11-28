@@ -61,8 +61,8 @@ static unsigned char *branch (Emitter *e, unsigned condition) {
 }
 
 enum {
-  BE = 0x86, EQUAL = 0x84, NOT_EQUAL = 0x85,
-  NEGATIVE = 0x88, NONNEGATIVE = 0x89
+  ABOVE_EQUAL = 0x83, EQUAL = 0x84, NOT_EQUAL = 0x85, BE = 0x86,
+  NEGATIVE = 0x88, NONNEGATIVE = 0x89, LESS_EQUAL = 0x8e
 };
 
 static void linkbranch (Emitter *e, unsigned char *patch,
@@ -561,8 +561,101 @@ static void arrayborrowarg (Emitter *e, unsigned site) {
   word(e, arrayborrowoffset(site));
 }
 
+/* Fast hits use the same layout, collector, and sentinel checks as the C
+** accessor. x86-64 loads provide acquire ordering, and the locked compare
+** cannot overwrite a cell a concurrent layout change has sealed or frozen. */
+static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
+                                     unsigned key, unsigned value, int write,
+                                     const TValue *constant) {
+  unsigned borrow = arrayborrowoffset(site);
+  unsigned char *misses[11], **miss = misses, *done;
+  _Static_assert(sizeof(Value) == 8, "packed cells are addressed by qword");
+  _Static_assert(LUA_TABLE_WRITER_GROUP_MASK < INT32_MAX,
+                 "the layout mask sign extends from an immediate");
+  _Static_assert(LUA_PART_FROZEN + 1 == LUA_ARRAY_SEALED,
+                 "the packed write rejects two adjacent sentinels");
+  if (constant != NULL && !luaH_arrayintfits(constant)) return NULL;
+
+  /* An ordinary hash site never fills the borrow. Test identity first to
+  ** reach the C handler before doing any of the array checks. */
+  emit(e, 0x49, 0x8b, 0xb5);  /* mov rsi, [r13 + table] */
+  word(e, slot(table));
+  emit(e, 0x48, 0x3b, 0xb4, 0x24);  /* cmp rsi, [rsp + borrow.table] */
+  word(e, borrow + offsetof(LuaArrayBorrow, table));
+  *miss++ = branch(e, NOT_EQUAL);
+  comparetag(e, table, ctb(LUA_VTABLE));
+  *miss++ = branch(e, NOT_EQUAL);
+  comparetag(e, key, LUA_VNUMINT);
+  *miss++ = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x95);  /* mov rdx, [r13 + key] */
+  word(e, slot(key));
+  emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.index] */
+  word(e, borrow + offsetof(LuaArrayBorrow, index));
+  emit(e, 0x48, 0x29, 0xca);  /* sub rdx, rcx */
+  emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.size] */
+  word(e, borrow + offsetof(LuaArrayBorrow, size));
+  emit(e, 0x48, 0x39, 0xca);  /* cmp rdx, rcx */
+  *miss++ = branch(e, ABOVE_EQUAL);
+  emit(e, 0x48, 0x8b, 0x8e);  /* mov rcx, [rsi + sequence] */
+  word(e, offsetof(Table, sequence));
+  emit(e, 0x48, 0x33, 0x8c, 0x24);  /* xor rcx, [rsp + borrow.layout] */
+  word(e, borrow + offsetof(LuaArrayBorrow, layout));
+  emit(e, 0x48, 0xf7, 0xc1);  /* test rcx, sign-extended layout mask */
+  word(e, ~cast_uint(LUA_TABLE_WRITER_GROUP_MASK));
+  *miss++ = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x8e);  /* mov rcx, [r14 + global] */
+  word(e, offsetof(lua_State, l_G));
+  emit(e, 0x48, 0xf7, 0x81);  /* test qword [rcx + world.control], imm32 */
+  word(e, offsetof(global_State, world) + offsetof(LuaWorld, control));
+  word(e, LUA_MARK_ACTIVE | (write ? LUA_WORLD_STOPPED : 0));
+  *miss++ = branch(e, NOT_EQUAL);
+  if (write) {
+    emit(e, 0xf6, 0x86);  /* test byte [rsi + table.flags], imm8 */
+    word(e, offsetof(Table, flags));
+    emit(e, LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES);
+    *miss++ = branch(e, NOT_EQUAL);
+  }
+
+  emit(e, 0x48, 0x8b, 0xbc, 0x24);  /* mov rdi, [rsp + borrow.first] */
+  word(e, borrow + offsetof(LuaArrayBorrow, first));
+  emit(e, 0x48, 0xf7, 0xda);  /* neg rdx */
+  emit(e, 0x48, 0x8b, 0x04, 0xd7);  /* mov rax, [rdi + rdx*8] */
+  immediate(e, 8, l_castS2U(LUA_ARRAY_SEALED));
+  if (write) {
+    if (constant == NULL) {
+      comparetag(e, value, LUA_VNUMINT);
+      *miss++ = branch(e, NOT_EQUAL);
+      emit(e, 0x49, 0x8b, 0x8d);  /* mov rcx, [r13 + value] */
+      word(e, slot(value));
+      emit(e, 0x4c, 0x39, 0xc1);  /* cmp rcx, r8 */
+      *miss++ = branch(e, LESS_EQUAL);
+    }
+    else immediate(e, 1, l_castS2U(ivalue(constant)));
+    emit(e, 0x49, 0xff, 0xc8);  /* dec r8, to LUA_PART_FROZEN */
+    emit(e, 0x49, 0x89, 0xc1);  /* mov r9, rax */
+    emit(e, 0x4d, 0x29, 0xc1);  /* sub r9, r8 */
+    emit(e, 0x49, 0x83, 0xf9, 1);  /* cmp r9, 1, excluding frozen and sealed */
+    *miss++ = branch(e, BE);
+    emit(e, 0xf0, 0x48, 0x0f, 0xb1, 0x0c, 0xd7);  /* lock cmpxchg [rdi + rdx*8], rcx */
+    *miss++ = branch(e, NOT_EQUAL);
+    charge(e);
+  }
+  else {
+    emit(e, 0x4c, 0x39, 0xc0);  /* cmp rax, r8 */
+    *miss++ = branch(e, LESS_EQUAL);
+    storevalue(e, value);
+    storetag(e, value, LUA_VNUMINT);
+  }
+  done = branch(e, 0);
+  for (unsigned char **patch = misses; patch < miss; ++patch)
+    linkbranch(e, *patch, e->next);
+  return done;
+}
+
 static void readtable (Emitter *e, const Proto *p, OpCode op,
                        unsigned a, unsigned b, unsigned c, unsigned site) {
+  unsigned char *done = op == OP_GETTABLE && e->table_writes
+    ? borrowedindex(e, site, b, c, a, 0, NULL) : NULL;
   switch (op) {
     case OP_GETUPVAL:
       readupval(e, a, b);
@@ -596,6 +689,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
         else call(e, cast(uintptr_t, gettable), 1);
       }
   }
+  if (done != NULL) linkbranch(e, done, e->next);
 }
 
 /* A call that can drop admission invalidates the native stack's borrows. */
@@ -991,16 +1085,20 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_SETFIELD:
         writefield(&e, p, site->pc + cast_int(pc), a, b, c);
         continue;  /* charge is part of the call */
-      case OP_SETTABLE:
+      case OP_SETTABLE: {
+        const TValue *constant = TESTARG_k(ins) ? &p->k[c] : NULL;
+        unsigned char *done = borrowedindex(&e, array_site, a, b, c, 1, constant);
         emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
         argument(&e, 6, a);
         argument(&e, 2, b);
-        if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, &p->k[c]));
+        if (constant != NULL) immediate(&e, 1, cast(uintptr_t, constant));
         else argument(&e, 1, c);
         emit(&e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
         arrayborrowarg(&e, array_site++);
         call(&e, cast(uintptr_t, setindex), 1);
-        continue;  /* charge is part of the call */
+        if (done != NULL) linkbranch(&e, done, e.next);
+        continue;  /* either store path charges the instruction */
+      }
       case OP_NEWTABLE:
         forgettableborrows(&e);
         charge(&e);

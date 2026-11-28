@@ -378,10 +378,14 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   uintptr_t address;
   if (systempage <= 0 || systempage > JIT_CODE_LIMIT) return LUA_LOOP_UNAVAILABLE;
   page = cast_sizet(systempage);
-  /* These reads include both inlined snapshots and a handler for misses. */
+  /* Indexed accesses can include guards, an inlined access, and a miss call. */
   for (i = 0; i < site->words; i++) {
     OpCode op = GET_OPCODE(p->code[site->pc + i]);
-    estimate += (op == OP_GETFIELD || op == OP_GETUPVAL) ? 176u : 112u;
+    switch (op) {
+      case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;
+      case OP_GETFIELD: case OP_GETUPVAL: estimate += 176; break;
+      default: estimate += 112; break;
+    }
   }
   codesize = ((estimate + page - 1) / page) * page;
   bytes = codesize + page - 1;
