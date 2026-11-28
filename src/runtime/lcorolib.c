@@ -19,6 +19,9 @@
 #include "lapi.h"
 #include "lapiowned.h"
 #include "lauxowned.h"
+#include "lbuiltin.h"
+#include "lcall.h"
+#include "ldebug.h"
 #include "ldo.h"
 #include "llimits.h"
 #include "lexec.h"
@@ -56,27 +59,14 @@ static void finishresume (lua_State *L, lua_State *co, LuaApiRegion *region,
 }
 
 /*
-** Resumes a coroutine. Returns the number of results for non-error
+** Resumes a reserved coroutine. Returns the number of results for non-error
 ** cases, -1 for errors, or -2 when another operation owns the target.
 */
-static int auxresume (lua_State *L, lua_State *co, int narg,
-                      LuaCoroutineScope *scope) {
-  NativeStackContext *context = luaE_getnativestackcontext();
-  LuaApiRegion *region = context->api_region;
-  LuaWorldScope suspended = {0};
+static int resumepair (lua_State *L, lua_State *co, int narg,
+                       LuaCoroutineScope *scope, LuaApiRegion *region,
+                       LuaWorldScope suspended) {
   int status, nres;
   l_uint32 calls;
-  if (L == co) return -2;
-  /* A local continuation can use the caller's slot. If its stack is being
-  ** borrowed, release the caller and take the gates in canonical order. */
-  if (region != NULL && region->state == L && L->stack_peer == NULL &&
-      !luaW_ownsheap(L) && luaX_joinpair(L, co))
-    context->api_region = NULL;
-  else {
-    suspended = luaW_suspendapi();
-    region = NULL;
-    luaX_lockpair(L, co);
-  }
   if (!luaO_claim(L, co, scope)) {
     finishresume(L, co, region, suspended);
     return -2;
@@ -122,6 +112,25 @@ static int auxresume (lua_State *L, lua_State *co, int narg,
   }
 }
 
+static int auxresume (lua_State *L, lua_State *co, int narg,
+                      LuaCoroutineScope *scope) {
+  NativeStackContext *context = luaE_getnativestackcontext();
+  LuaApiRegion *region = context->api_region;
+  LuaWorldScope suspended = {0};
+  if (L == co) return -2;
+  /* A local continuation can use the caller's slot. If its stack is being
+  ** borrowed, release the caller and take the gates in canonical order. */
+  if (region != NULL && region->state == L && L->stack_peer == NULL &&
+      !luaW_ownsheap(L) && luaX_joinpair(L, co))
+    context->api_region = NULL;
+  else {
+    suspended = luaW_suspendapi();
+    region = NULL;
+    luaX_lockpair(L, co);
+  }
+  return resumepair(L, co, narg, scope, region, suspended);
+}
+
 
 int luaB_coresume (lua_State *L) {
   lua_State *co = getco(L);
@@ -146,9 +155,8 @@ int luaB_coresume (lua_State *L) {
 }
 
 
-static int wrapresume (lua_State *L, lua_State *co, int narg) {
-  LuaCoroutineScope scope;
-  int r = auxresume(L, co, narg, &scope);
+static int wrapresult (lua_State *L, lua_State *co, int r,
+                       LuaCoroutineScope *scope) {
   if (r == -2)
     return luaL_error(L, "cannot resume non-suspended coroutine");
   if (l_unlikely(r < 0)) {  /* error? */
@@ -166,16 +174,17 @@ static int wrapresume (lua_State *L, lua_State *co, int narg) {
       lua_insert(L, -2);
       lua_concat(L, 2);
     }
-    luaO_end(&scope);
+    luaO_end(scope);
     return lua_error(L);  /* propagate error */
   }
-  luaO_end(&scope);
+  luaO_end(scope);
   return r;
 }
 
 
 int luaB_auxwrap (lua_State *L) {
   LuaNativeRoot target;
+  LuaCoroutineScope scope;
   const TValue *value;
   lua_State *co;
   int narg, nres;
@@ -193,8 +202,44 @@ int luaB_auxwrap (lua_State *L) {
   co = thvalue(value);
   narg = cast_int(L->top.p - (L->ci->func.p + 1));
   lua_unlock(L);
-  nres = wrapresume(L, co, narg);
+  nres = auxresume(L, co, narg, &scope);
+  nres = wrapresult(L, co, nres, &scope);
   return luaL_rootresult(L, &target, 1, nres);
+}
+
+/* A private wrapper retains its capture through the nonwaiting pair claim.
+** The coroutine operation keeps both states rooted once either gate can be
+** withdrawn. The ordinary C frame stays visible during the whole resume. */
+int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
+  CallInfo *caller = L->ci;
+  CClosure *closure;
+  lua_State *co;
+  LuaCallScope call;
+  LuaCoroutineScope operation;
+  LuaWorldScope suspended = {0};
+  ptrdiff_t offset;
+  int nargs, nres;
+  if (!ttisCclosure(s2v(func)) || !isLuacode(caller) || caller->next == NULL ||
+      gethookmask(L) || L->stack_peer != NULL || L->object_scopes != NULL ||
+      L->stack_last.p - L->top.p <= LUA_MINSTACK || luaW_ownsheap(L))
+    return -1;
+  closure = clCvalue(s2v(func));
+  if (closure->nupvalues != 1 || !luaA_local(L, obj2gco(closure)) ||
+      !ttisthread(&closure->upvalue[0]))
+    return -1;
+  co = thvalue(&closure->upvalue[0]);
+  offset = savestack(L, func);
+  if (co == L || !luaX_joinpair(L, co)) return -1;
+  func = restorestack(L, offset);
+  nargs = cast_int(L->top.p - (func + 1));
+  luaQ_begincall(L, 1, &call);
+  luaD_initframe(L, caller->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
+  luaQ_entercall(L, &call);
+  call.context->api_region = NULL;
+  nres = resumepair(L, co, nargs, &operation, &call.api, suspended);
+  nres = wrapresult(L, co, nres, &operation);
+  luaQ_leavecall(L, &call);
+  return nres;
 }
 
 

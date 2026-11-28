@@ -40,4 +40,43 @@ ok, first, second, third = coroutine.resume(protected, "result")
 assert(ok and first == true and second == "result" and third == "finished")
 assert(coroutine.status(protected) == "dead")
 
+local parent=coroutine.running()
+local restored=coroutine.wrap(function(first, second)
+  assert(debug.getinfo(parent, 0, "S").what=="C")
+  local a,b,c=coroutine.yield(first+second, nil, first*second)
+  return a,b,c
+end)
+local a,b,c=restored(6, 7)
+assert(a==13 and b==nil and c==42)
+a,b,c=restored(true, nil, "done")
+assert(a==true and b==nil and c=="done")
+
+local replacement=coroutine.create(function(value) return value-1 end)
+assert(debug.setupvalue(restored, 1, replacement)=="")
+local called,returned=0,0
+debug.sethook(function(event)
+  if debug.getinfo(2, "f").func==restored then
+    if event=="call" then called=called+1
+    elseif event=="return" then returned=returned+1 end
+  end
+end, "cr")
+assert(restored(43)==42)
+debug.sethook()
+assert(called==1 and returned==1)
+
+local token,closed={},0
+local failing=coroutine.wrap(function()
+  local resource <close> = setmetatable({}, {
+    __close=function(_, err)
+      assert(err==token)
+      closed=closed+1
+    end
+  })
+  coroutine.yield("ready")
+  error(token, 0)
+end)
+assert(failing()=="ready")
+local ok,err=pcall(failing)
+assert(not ok and err==token and closed==1)
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')

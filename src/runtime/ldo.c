@@ -20,6 +20,7 @@
 #include "lbuiltin.h"
 #include "lcall.h"
 #include "laccess.h"
+#include "lcontrol.h"
 #include "lroots.h"
 #include "lcoroscope.h"
 #include "ldebug.h"
@@ -826,8 +827,10 @@ int luaD_precallC (lua_State *L, StkId func,
   CallInfo *ci;
   int n;
 #if !defined(HARDSTACKTESTS)
+  n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
-  else {
+  else if (managed && f == luaB_auxwrap) n = luaB_tryauxwrap(L, func, status);
+  if (n < 0) {
     NativeStackContext *context = managed ? NULL
       : luaW_trynativeframe(L, func, status);
     if (context != NULL) {

@@ -1046,8 +1046,18 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  if (nested)
-    require(lua_status(f->tasks[0].root.thread) == LUA_OK);
+  if (nested) {
+    lua_State *caller = f->tasks[0].root.thread;
+    lua_Debug frame;
+    require(lua_status(caller) == LUA_OK);
+    require(lua_checkstack(caller, 4096));
+    require(lua_getstack(caller, 0, &frame));
+    require(lua_getinfo(caller, "Sf", &frame) && strcmp(frame.what, "C") == 0);
+    /* Drop the wrapper's capture before the other task collects. */
+    lua_pushnil(caller);
+    require(lua_setupvalue(caller, -2, 1) != NULL);
+    lua_pop(caller, 1);
+  }
   for (i = 1; i < 5; i++)
     submit(f, i,
            nested && i == 1

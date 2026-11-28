@@ -280,11 +280,15 @@ void luaA_move (lua_State *from, lua_State *to, int n) {
   api_checkpop(from, n);
   api_check(from, to->ci->top.p - to->top.p >= n, "stack overflow");
   for (i = 0; i < n; i++) {
-    /* Promotion can wait for a weak cutoff. Retain every source stack root
-    ** and recompute its address after that admission boundary. */
-    luaA_sharevalue(from, s2v(from->top.p - n + i));
-    luaC_tracevalue(to, s2v(from->top.p - n + i));
-    setobjs2s(to, to->top.p, from->top.p - n + i);
+    StkId source = from->top.p - n + i;
+    if (iscollectable(s2v(source))) {
+      /* Promotion can wait for a weak cutoff. Retain the source stack
+      ** roots and recompute the address after that admission boundary. */
+      luaA_sharevalue(from, s2v(source));
+      source = from->top.p - n + i;
+      luaC_tracevalue(to, s2v(source));
+    }
+    setobjs2s(to, to->top.p, source);
     to->top.p++;  /* stack already checked by previous 'api_check' */
   }
   from->top.p -= n;
