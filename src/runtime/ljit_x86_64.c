@@ -46,7 +46,7 @@ static void word (Emitter *e, unsigned value) {
 }
 
 static void immediate (Emitter *e, unsigned reg, uint64_t value) {
-  emit(e, 0x48, 0xb8 + reg);  /* movabs reg, imm64 */
+  emit(e, 0x48 | (reg >> 3), 0xb8 + (reg & 7));  /* movabs reg, imm64 */
   writebytes(e, &value, sizeof(value));
 }
 
@@ -320,6 +320,39 @@ static int getinteger (lua_State *L, TValue *dst, const TValue *table,
   return 1;
 }
 
+/* A present numeric field in an owned record needs neither a shared slot
+** snapshot nor a Lua call. Retain the array's row with its usual read
+** barrier. A rejected probe leaves both original instructions untouched. */
+static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
+                              const TValue *key, TString *name,
+                              TValue *result) {
+  Table *array, *record, *keys;
+  unsigned index, field;
+  TValue retained;
+  lu_byte tag;
+  if (L->poll_remaining <= 2 || !ttistable(table) || !ttisinteger(key))
+    return 0;
+  array = hvalue(table);
+  if (!luaA_localtable(L, array)) return 0;
+  index = luaH_indexin(ivalue(key), array->asize);
+  if (index == 0 || *getArrTag(array, index - 1) != ctb(LUA_VTABLE))
+    return 0;
+  record = gco2t(getArrVal(array, index - 1)->gc);
+  if (!luaA_localtable(L, record)) return 0;
+  keys = luaH_recordkeys(record->node);
+  if (keys == NULL) return 0;
+  field = luaH_recordindex(keys, name);
+  if (field == keys->asize) return 0;
+  tag = luaH_recordtag(record->arraydata, field);
+  if (tag != LUA_VNUMINT && tag != LUA_VNUMFLT) return 0;
+  sethvalue(L, &retained, record);
+  luaH_privatevalue(L, array, &retained, ctb(LUA_VTABLE));
+  setobj(L, row, &retained);
+  luaH_recordlocalvalue(luaH_inlinerecordvalues(record) + field, tag, result);
+  L->poll_remaining -= 2;
+  return 1;
+}
+
 static int readcapture (lua_State *L, LClosure *closure, TValue *result,
                          unsigned index);
 
@@ -355,7 +388,8 @@ static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
 
 
 static void argument (Emitter *e, unsigned reg, unsigned index) {
-  emit(e, 0x49, 0x8d, 0x85 + 8 * reg);  /* lea reg, [r13 + payload] */
+  /* lea reg, [r13 + payload] */
+  emit(e, 0x49 | ((reg >> 3) << 2), 0x8d, 0x85 + 8 * (reg & 7));
   word(e, slot(index));
 }
 
@@ -432,6 +466,19 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
   call(e, cast(uintptr_t, getfieldormethod), 1);
   charge(e);
   linkbranch(e, done, e->next);
+}
+
+static unsigned char *readownedrowfield (Emitter *e, const Proto *p,
+    unsigned a, unsigned b, unsigned c, Instruction field) {
+  emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+  argument(e, 6, a);          /* rsi = row */
+  argument(e, 2, b);          /* rdx = array */
+  argument(e, 1, c);          /* rcx = array index */
+  immediate(e, 8, cast(uintptr_t, tsvalue(&p->k[GETARG_C(field)])));
+  argument(e, 9, GETARG_A(field));
+  call(e, cast(uintptr_t, getownedrowfield), 0);
+  emit(e, 0x85, 0xc0);  /* test eax, eax */
+  return branch(e, NOT_EQUAL);
 }
 
 static void writefield (Emitter *e, const Proto *p, int pc,
@@ -608,8 +655,21 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         exitif(&e, NEGATIVE);
         continue;
 #endif
-      case OP_GETUPVAL: case OP_GETTABUP:
-      case OP_GETTABLE: case OP_GETI:
+      case OP_GETTABLE: {
+        Instruction field = body[pc + 1];
+        unsigned char *done = NULL;
+        if (GET_OPCODE(field) == OP_GETFIELD && GETARG_B(field) == a)
+          done = readownedrowfield(&e, p, a, b, c, field);
+        readtable(&e, p, op, a, b, c);
+        if (done == NULL) break;
+        charge(&e);
+        positions[++pc] = e.next;  /* independent entry for a forward jump */
+        beginstep(&e, pc);
+        readfield(&e, p, pc, GETARG_A(field), a, GETARG_C(field));
+        linkbranch(&e, done, e.next);
+        continue;
+      }
+      case OP_GETUPVAL: case OP_GETTABUP: case OP_GETI:
         readtable(&e, p, op, a, b, c);
         break;
       case OP_SETFIELD:

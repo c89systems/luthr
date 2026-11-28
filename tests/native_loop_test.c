@@ -115,6 +115,55 @@ static void check_serial(lua_State *L) {
   require(G(L)->native_loop_bytes == 0);
 }
 
+static void check_owned_row_fields(lua_State *L) {
+  const LClosure *closure;
+  lua_State *child;
+  int results;
+  require(luaL_dostring(
+              L, "local function walk(rows, fallback, take) "
+                 "  local sum = 0 "
+                 "  for i = 1, 700 do "
+                 "    local row = fallback "
+                 "    if take then row = rows[i] end "
+                 "    sum = sum + row.value "
+                 "  end "
+                 "  return sum "
+                 "end "
+                 "local rows = {} "
+                 "for i = 1, 700 do rows[i] = {value=i, key=i} end "
+                 "local fallback = {value=7} "
+                 "assert(walk(rows, fallback, true) == 245350) "
+                 "assert(walk(rows, fallback, false) == 4900) "
+                 "local array_misses, field_misses = 0, 0 "
+                 "rows[317] = nil "
+                 "setmetatable(rows, {__index=function(_, i) "
+                 "  assert(i == 317); array_misses = array_misses + 1 "
+                 "  return {value=i} "
+                 "end}) "
+                 "rows[653] = setmetatable({}, {__index=function(_, key) "
+                 "  assert(key == 'value'); field_misses = field_misses + 1 "
+                 "  return 653 "
+                 "end}) "
+                 "rows[700].value = 700.5 "
+                 "collectgarbage('collect') "
+                 "assert(walk(rows, fallback, true) == 245350.5) "
+                 "assert(array_misses == 1 and field_misses == 1) "
+                 "return walk, rows, fallback") == LUA_OK);
+  closure = lua_topointer(L, 1);
+  require(closure->p->sizeloops == 1 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  /* The same compiled body must still work after the rows are shared. */
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 3);
+  lua_pushboolean(L, 1);
+  lua_xmove(L, child, 4);
+  require(lua_resume(child, L, 3, &results) == LUA_OK && results == 1);
+  require(lua_tonumber(child, -1) == 245350.5);
+}
+
 static void check_parallel(lua_State *L) {
   enum { WIDTH = 4, WORK = 24000 };
   LuaSchedulerConfig config = {
@@ -868,6 +917,11 @@ int main(int argc, char **argv) {
     check_cancel(L);
   } else if (strcmp(argv[1], "native_fields") == 0) {
     check_native_fields(L);
+  } else if (strcmp(argv[1], "owned_row_fields_incremental") == 0 ||
+             strcmp(argv[1], "owned_row_fields_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "owned_row_fields_incremental") == 0 ? LUA_GCINC
+                                                                   : LUA_GCGEN);
+    check_owned_row_fields(L);
   } else if (strcmp(argv[1], "native_append_incremental") == 0 ||
              strcmp(argv[1], "native_append_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "native_append_incremental") == 0 ? LUA_GCINC
