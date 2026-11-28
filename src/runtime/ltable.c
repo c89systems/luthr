@@ -693,27 +693,33 @@ static size_t concretesize (unsigned int size) {
          luaH_arraycardcount(size) * sizeof(uint64_t);
 }
 
-/* The payload becomes the complete value in integer mode. The old tags
-** contain no GC edges and stay unchanged until this backing retires. */
-void luaH_shareintegerarray (Table *table) {
-  unsigned size = table->asize;
-  Value *array;
-  unsigned i, used = 0;
-  lua_assert(size >= LUA_SHARED_INTEGER_ARRAY_MIN);
-  lua_Integer empty = table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
-  if (luaH_integerarray(table)) return;
-  array = luaH_array(table);
-  if (!separate(table, array - size)) return;
+static int arrayintegercount (const Value *array, unsigned size, unsigned *used) {
+  unsigned i;
+  *used = 0;
   for (i = 0; i < size; ++i) {
     lu_byte tag = *arraytag(array, i);
     if (!tagisempty(tag)) {
       if (tag != LUA_VNUMINT ||
           !luaH_arrayintpresent(luaH_partintload(arrayval(array, i))))
-        return;
-      ++used;
+        return 0;
+      ++*used;
     }
   }
-  if (used < size / 2) return;
+  return 1;
+}
+
+/* The payload becomes the complete value in integer mode. The old tags
+** contain no GC edges and stay unchanged until this backing retires. */
+void luaH_shareintegerarray (Table *table) {
+  unsigned size = table->asize;
+  Value *array;
+  unsigned i, used;
+  lua_assert(size >= LUA_SHARED_INTEGER_ARRAY_MIN);
+  lua_Integer empty = table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
+  if (luaH_integerarray(table)) return;
+  array = luaH_array(table);
+  if (!separate(table, array - size) ||
+      !arrayintegercount(array, size, &used) || used < size / 2) return;
   /* Each transposition consists of disjoint pairs. Initialize empty
   ** payloads as part of the same pass, leaving the old tags in place. */
   for (i = 0; i < size; ++i) {
@@ -811,7 +817,7 @@ static void resizecards (const Table *t, Value *array, unsigned size,
 ** new size is double the old one (the most common case).
 */
 static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
-                           unsigned newasize) {
+                           unsigned newasize, int packed) {
   if (oldasize == newasize)
     return luaH_array(t);  /* nothing to be done */
   else if (newasize == 0) return NULL;
@@ -827,11 +833,12 @@ static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
     if (tomove > 0) {
       /* move common elements to new position */
       Value *op = luaH_array(t);  /* original array */
-      if (!luaH_integerarray(t))
+      if (!packed && !luaH_integerarray(t))
         memcpy(np - tomove, op - tomove, arraypayload(tomove));
     }
     arrayheader(np)->size = newasize;
     arrayheader(np)->hint = newasize / 2u;
+    if (packed) tomove = 0;
     memset(arraytag(np, tomove), LUA_VEMPTY, newasize - tomove);
     if (newasize >= LUA_ARRAY_CARD_MIN)
       resizecards(t, np, newasize, luaH_integerarray(t) ? 0 : tomove);
@@ -962,19 +969,25 @@ static void resizeintegerarray (Value *old, unsigned oldsize, Value *array,
 ** partial group may move when it becomes full. Keep the new tag lane free
 ** of edges so a dense growth needs no unpack or second promotion pass. */
 static void growintegerarray (Table *table, Value *old, unsigned oldsize,
-                              Value *array, unsigned size) {
+                              Value *array, unsigned size, int freeze) {
   lua_Integer empty = table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
   unsigned i, full = oldsize - oldsize % LUA_ARRAY_STRIPE;
   unsigned boundary = full + LUA_ARRAY_STRIPE;
-  for (i = 0; i < full; ++i)
-    arrayval(array, i)->i = freezeinteger(arrayval(old, i));
-  for (; i < oldsize; ++i)
-    luaH_integercell(array, i)->i = freezeinteger(arrayval(old, i));
+  if (freeze) {
+    for (i = 0; i < full; ++i)
+      arrayval(array, i)->i = freezeinteger(arrayval(old, i));
+    for (; i < oldsize; ++i)
+      luaH_integercell(array, i)->i = freezeinteger(arrayval(old, i));
+  }
+  else {
+    for (i = 0; i < oldsize; ++i)
+      luaH_integercell(array, i)->i = tagisempty(*arraytag(old, i))
+        ? empty : arrayval(old, i)->i;
+  }
   for (; i < size && i < boundary; ++i)
     luaH_integercell(array, i)->i = empty;
   for (; i < size; ++i)
     arrayval(array, i)->i = empty;
-  memset(arraytag(array, 0), LUA_VEMPTY, oldsize);
 }
 
 /*
@@ -983,7 +996,7 @@ static void growintegerarray (Table *table, Value *old, unsigned oldsize,
 ** A hash-only resize leaves the array backing in place.
 */
 static void rawresize (lua_State *L, Table *t, unsigned newasize,
-                                          unsigned nhsize, int keepintegers) {
+                                          unsigned nhsize, int packed) {
   Table newt;  /* to keep the new hash part */
   LuaNativeRoot image;
   unsigned oldasize = t->asize;
@@ -1029,7 +1042,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     luaM_error(L);
   }
   /* allocate new array */
-  newarray = resizearray(L, t, oldasize, newasize);
+  newarray = resizearray(L, t, oldasize, newasize, packed);
   newt.arraydata = 0;
   newt.asize = 0;
   if (l_unlikely(newarray == NULL && newasize > 0)) {  /* allocation failed? */
@@ -1038,9 +1051,10 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     luaR_poproot(L, &image);
     luaM_error(L);  /* raise error (with array unchanged) */
   }
-  if (keepintegers) {
-    lua_assert(freeze && newasize > oldasize && oldnodes == &luaH_dummynode && nhsize == 0);
-    growintegerarray(t, oldarray, oldasize, newarray, newasize);
+  if (packed) {
+    lua_assert(newasize > oldasize);
+    growintegerarray(t, oldarray, oldasize, newarray, newasize, freeze);
+    __atomic_fetch_or(&t->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
   }
   else if (freeze) {
     resizeintegerarray(oldarray, oldasize, newarray, newasize, newt.node);
@@ -1355,6 +1369,25 @@ static int compactintegernodes (const Node *nodes) {
   return 1;
 }
 
+/* Choose the destination before moving either image. A hash entry only
+** affects the decision if it will become an array element. */
+static int packarraygrowth (const Table *table, unsigned capacity,
+                            const TValue *key, const TValue *value) {
+  const Node *nodes = table->node;
+  unsigned i, size = luaH_nodesize(nodes), used;
+  if (ttisinteger(key) && l_castS2U(ivalue(key)) - 1u < capacity &&
+      !luaH_arrayintfits(value)) return 0;
+  if (!luaH_integerarray(table) &&
+      !arrayintegercount(luaH_array(table), table->asize, &used)) return 0;
+  for (i = 0; i < size; ++i) {
+    const Node *node = nodes + i;
+    if (keyisinteger(node) && l_castS2U(keyival(node)) - 1u < capacity &&
+        !isempty(gval(node)) && !luaH_arrayintfits(gval(node)))
+      return 0;
+  }
+  return 1;
+}
+
 /*
 ** Rehash a table. First, count its keys. If there are array indices
 ** outside the array part, compute the new best size for that part.
@@ -1374,7 +1407,7 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
   if (t->node == &luaH_dummynode && t->asize == 0 && arraykey &&
       ivalue(ek) == 1 && luaC_tasktable(t)) {
     enum { SMALL_ARRAY = (64 - sizeof(LuaArrayHeader)) / (sizeof(Value) + 1) };
-    Value *array = resizearray(L, t, 0, SMALL_ARRAY);
+    Value *array = resizearray(L, t, 0, SMALL_ARRAY, 0);
     if (l_unlikely(array == NULL)) luaM_error(L);
     __atomic_store_n(&t->arraydata, cast(uintptr_t, array), __ATOMIC_RELEASE);
     __atomic_store_n(&t->asize, SMALL_ARRAY, __ATOMIC_RELEASE);
@@ -1428,10 +1461,10 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
          luaA_lockwatched(&t->access)))))
     partitionhash(L, t, ek, value);
   else {
-    int keepintegers = asize > t->asize && nsize == 0 &&
-      t->node == &luaH_dummynode && luaH_integerarray(t) &&
-      luaH_arrayintfits(value);
-    rawresize(L, t, asize, nsize, keepintegers);
+    int packed = asize > t->asize && asize >= LUA_SHARED_INTEGER_ARRAY_MIN &&
+      (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) &&
+      packarraygrowth(t, asize, ek, value);
+    rawresize(L, t, asize, nsize, packed);
   }
 }
 
@@ -1947,12 +1980,8 @@ static void luaH_newkey (lua_State *L, Table *t, const TValue *key,
                 (__atomic_load_n(&t->sharing, __ATOMIC_RELAXED) & LUA_OBJECT_SHARED) &&
                 restoreshortkey(t, key, value)) || insertkey(L, t->node, key, value);
     if (!done) {  /* could not find a free place? */
-      unsigned previous = t->asize;
       rehash(L, t, key, value);  /* grow table */
       newcheckedkey(t, key, value);  /* insert key in grown table */
-      if (t->asize != previous && t->asize >= LUA_SHARED_INTEGER_ARRAY_MIN &&
-          (__atomic_load_n(&t->sharing, __ATOMIC_RELAXED) & LUA_OBJECT_SHARED))
-        luaH_shareintegerarray(t);
     }
     luaC_barrierback(L, obj2gco(t), key);
     /* for debugging only: any new key may force an emergency collection */

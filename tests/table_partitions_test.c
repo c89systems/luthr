@@ -578,6 +578,55 @@ static void check_integer_block_presence(lua_State *L) {
   require(lua_pcall(L, 4, 0, 0) == LUA_OK);
 }
 
+static void check_integer_image_growth(lua_State *L, int moves_table_value) {
+  const lua_Integer far_key = (lua_Integer)1 << 40;
+  Table *table;
+  lua_State *observer;
+  lua_settop(L, 0);
+  lua_createtable(L, 64, 2);
+  table = (Table *)lua_topointer(L, 1);
+  for (int i = 1; i <= 20; ++i)
+    put(L, i, i);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  require(!luaH_integerarray(table));
+  for (int i = 21; i <= 45; ++i)
+    put(L, i, i);
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 100);
+  lua_rawseti(L, -2, 1);
+  lua_rawseti(L, 1, far_key);
+  if (moves_table_value) {
+    lua_createtable(L, 1, 0);
+    lua_pushinteger(L, 66);
+    lua_rawseti(L, -2, 1);
+    lua_rawseti(L, 1, 66);
+  } else
+    put(L, 66, 66);
+  require(table->asize == 64);
+  put(L, 65, 65);
+  require(table->asize >= 66);
+  require(luaH_integerarray(table) == !moves_table_value);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= 45; ++i)
+    check(observer, i, i);
+  require(lua_rawgeti(observer, 1, 64) == LUA_TNIL);
+  lua_pop(observer, 1);
+  check(observer, 65, 65);
+  if (moves_table_value) {
+    require(lua_rawgeti(observer, 1, 66) == LUA_TTABLE);
+    require(lua_rawgeti(observer, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(observer, -1) == 66);
+    lua_pop(observer, 2);
+  } else
+    check(observer, 66, 66);
+  require(lua_rawgeti(observer, 1, far_key) == LUA_TTABLE);
+  require(lua_rawgeti(observer, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(observer, -1) == 100);
+  lua_pop(observer, 2);
+}
+
 static void check_integer_prefix(lua_State *L) {
   struct retained_integer race = {.before = LUA_MAXINTEGER,
                                   .after = LUA_PART_FROZEN,
@@ -1066,6 +1115,8 @@ int main(int argc, char **argv) {
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
   check_integer_block_presence(L);
+  check_integer_image_growth(L, 0);
+  check_integer_image_growth(L, 1);
   check_integer_prefix(L);
   check_integer_growth(L);
   check_prefilled_hash(L, 1);
