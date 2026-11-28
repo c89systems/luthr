@@ -289,6 +289,19 @@ l_sinline int luaH_strongaccess (lua_State *L, Table *table) {
   return !luaC_tracing(L) || luaC_strongtable(G(L), table);
 }
 
+l_sinline int luaH_sharedwriteallowed (lua_State *L, Table *table) {
+  return !luaW_stopped(&G(L)->world) &&
+    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) &&
+    luaH_strongaccess(L, table);
+}
+
+l_sinline int luaH_casarrayinteger (Value *cell, lua_Integer value) {
+  lua_Integer old = luaH_partintload(cell);
+  return (old == LUA_PART_EMPTY || luaH_arrayintpresent(old)) &&
+    __atomic_compare_exchange_n(&cell->i, &old, value, 0,
+                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 /* The owned search accepts this hint. The empty hash makes size+1 absent
 ** for the sampled layout. Reading the last tag needs no payload snapshot,
 ** but a weak value may need the collector's pending cutoff applied. */

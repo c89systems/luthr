@@ -2628,7 +2628,8 @@ l_sinline unsigned retainedarrayindex (Value *array, lua_Integer key) {
   return array != NULL ? luaH_indexin(key, arrayheader(array)->size) : 0;
 }
 
-l_sinline Value *packedpartcell (const Table *table, unsigned index) {
+l_sinline Value *packedpartblock (const Table *table, unsigned index,
+                                  unsigned *offset) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaHashDirectory *directory = luaH_hashdir(image);
   if (directory != NULL && !luaH_isrefdir(image)) {
@@ -2637,9 +2638,52 @@ l_sinline Value *packedpartcell (const Table *table, unsigned index) {
     const LuaPartArray *array = __atomic_load_n(&luaH_part(directory, part)->array,
                                                __ATOMIC_ACQUIRE);
     Value *block = luaH_partslot(array, &rank);
-    if (block != NULL && luaH_partinteger(block)) return arrayval(block, rank);
+    if (block != NULL && luaH_partinteger(block)) {
+      *offset = rank;
+      return block;
+    }
   }
   return NULL;
+}
+
+l_sinline Value *packedpartcell (const Table *table, unsigned index) {
+  unsigned offset;
+  Value *block = packedpartblock(table, index, &offset);
+  return block != NULL ? arrayval(block, offset) : NULL;
+}
+
+int luaH_borrowarray (Table *table, lua_Integer key, LuaArrayBorrow *borrow) {
+  unsigned index = arrayindex(key), capacity, size = 1;
+  uint64_t layout;
+  Value *array, *first;
+  if (index == 0 ||
+      !(__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED))
+    return 0;
+  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if (layout & 1) return 0;
+  array = luaH_readarray(table);
+  capacity = luaH_arraycapacity(array);
+  if (index <= capacity) {
+    if (!(layout & LUA_TABLE_INTEGER_ARRAY)) return 0;
+    first = luaH_integercell(array, index - 1);
+  }
+  else {
+    unsigned offset;
+    Value *block = packedpartblock(table, index, &offset);
+    if (block == NULL) return 0;
+    index -= offset;
+    size = luaH_arraycapacity(block);
+    first = arrayval(block, 0);
+    if (index <= capacity) {
+      unsigned covered = capacity - index + 1;
+      index += covered;
+      first -= covered;
+      size -= covered;
+    }
+  }
+  if (!luaH_samelayout(table, layout)) return 0;
+  *borrow = (LuaArrayBorrow){table, first, layout, index, size};
+  return 1;
 }
 
 l_sinline int locateprefix (Table *table, lua_Integer key, uint64_t layout,
@@ -3471,12 +3515,6 @@ static int __attribute__((noinline)) sharedpartset (
   return result;
 }
 
-l_sinline int sharedwriteallowed (lua_State *L, Table *table) {
-  return !luaW_stopped(&G(L)->world) &&
-    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) &&
-    luaH_strongaccess(L, table);
-}
-
 static LuaHashDirectory *referencedirectory (Table *table) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   return luaH_isrefdir(image) ? luaH_hashdir(image) : NULL;
@@ -3499,7 +3537,7 @@ static int beginreferences (lua_State *L, Table *table, LuaHashPart *part,
   for (;;) {
     uint64_t layout;
     int claimed;
-    if (!sharedwriteallowed(L, table)) break;
+    if (!luaH_sharedwriteallowed(L, table)) break;
     if (luaH_waitlayout(L, table)) continue;
     layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
     if (layout & 1) break;
@@ -3587,7 +3625,7 @@ l_sinline void releasereference (lua_State *L, Table *table, LuaHashPart *part,
 static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
                               LuaPartNotice *notice) {
   uint64_t layout;
-  if (!sharedwriteallowed(L, table)) return 0;
+  if (!luaH_sharedwriteallowed(L, table)) return 0;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   return !(layout & 1) && luaH_tryclaimpart(L, table, part, layout, notice);
 }
@@ -3641,7 +3679,7 @@ int luaH_unref (lua_State *L, Table *table, int ref) {
 
 l_sinline uint64_t sharedlayout (lua_State *L, Table *table,
                                  const TValue *key) {
-  return sharedwriteallowed(L, table) && published(key)
+  return luaH_sharedwriteallowed(L, table) && published(key)
     ? __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) : 1;
 }
 
@@ -3687,7 +3725,7 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
     return 1;
   }
   payload = luaH_inlinerecordvalues(table) + field;
-  if ((layout & 1) || !sharedwriteallowed(L, table)) return 0;
+  if ((layout & 1) || !luaH_sharedwriteallowed(L, table)) return 0;
   if (!published(value) &&
       ((!raw && table->metatable != NULL) || !ttistable(value) ||
        !luaA_tryshareleaf(L, hvalue(value))))
@@ -3748,19 +3786,12 @@ static int __attribute__((noinline)) storearraypresence (
   return assigned;
 }
 
-l_sinline int tryintegercell (Value *cell, lua_Integer value) {
-  lua_Integer old = luaH_partintload(cell);
-  return (old == LUA_PART_EMPTY || luaH_arrayintpresent(old)) &&
-    __atomic_compare_exchange_n(&cell->i, &old, value, 0,
-                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
-
 l_sinline int replacearrayinteger (lua_State *L, Table *table,
     const LuaTableSlot *slot, const TValue *value, int raw, uint64_t layout,
     LuaTableWriteRetry *retry) {
   if (!ttisnil(value)) {
     if (!luaH_arrayintfits(value) || !luaH_samelayout(table, layout)) return 0;
-    if (tryintegercell(slot->payload, ivalue(value))) return 1;
+    if (luaH_casarrayinteger(slot->payload, ivalue(value))) return 1;
   }
   return storearraypresence(L, table, slot, value, raw, layout, retry);
 }
@@ -3771,7 +3802,7 @@ static int __attribute__((noinline)) trypositiveinteger (
     lua_State *L, Table *table, unsigned index, lua_Integer value) {
   uint64_t layout;
   Value *array, *cell;
-  if (!sharedwriteallowed(L, table)) return 0;
+  if (!luaH_sharedwriteallowed(L, table)) return 0;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if (layout & 1) return 0;
   array = luaH_readarray(table);
@@ -3780,7 +3811,7 @@ static int __attribute__((noinline)) trypositiveinteger (
     cell = luaH_integercell(array, index - 1);
   }
   else cell = packedpartcell(table, index);
-  return cell != NULL && luaH_samelayout(table, layout) && tryintegercell(cell, value);
+  return cell != NULL && luaH_samelayout(table, layout) && luaH_casarrayinteger(cell, value);
 }
 
 /* A successful insert publishes both identity and value at once. Closing
@@ -3876,7 +3907,7 @@ static int __attribute__((noinline)) trysetshorthash (
     uint64_t replacement) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   unsigned count, index, step;
-  if ((layout & 1) || !sharedwriteallowed(L, table) ||
+  if ((layout & 1) || !luaH_sharedwriteallowed(L, table) ||
       __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != nodes)
     return 0;
@@ -4072,7 +4103,7 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
   LuaTableWriter *writer = NULL;
   GCObject *displaced = NULL;
   int assigned;
-  if ((layout & 1) || !sharedwriteallowed(L, table) || ttisnil(value)) return 0;
+  if ((layout & 1) || !luaH_sharedwriteallowed(L, table) || ttisnil(value)) return 0;
   if (!published(value) &&
       ((!raw && table->metatable != NULL) || !ttistable(value) ||
        !luaA_tryshareleaf(L, hvalue(value)))) return 0;
@@ -4440,7 +4471,7 @@ l_sinline int setloopcompact (lua_State *L, Table *t, lua_Integer key,
   if ((layout & 1) || directory == NULL || luaH_isrefdir(image) ||
       !luaH_intkey(directory->intbase, key) ||
       !(__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) ||
-      !sharedwriteallowed(L, t)) return 0;
+      !luaH_sharedwriteallowed(L, t)) return 0;
   return trysetinthash(t, &directory->integers[distributedpart(l_castS2U(key)) - 1],
                        key, value, layout);
 }

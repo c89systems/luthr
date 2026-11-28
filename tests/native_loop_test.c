@@ -237,6 +237,90 @@ static void check_shared_hash_loop(lua_State *L) {
   require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
 }
 
+enum {
+  ARRAY_HEAD = 13,
+  ARRAY_PREFIX = 2048,
+  ARRAY_STEPS = 900,
+  ARRAY_POLL = 50
+};
+static unsigned array_polls;
+
+static int read_missing_array_head(lua_State *L) {
+  require(lua_tointeger(L, 2) == ARRAY_HEAD);
+  lua_pushinteger(L, 80);
+  return 1;
+}
+
+static int change_array_layout(lua_State *L) {
+  unsigned step = ++array_polls * ARRAY_POLL;
+  if (step == 450) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    lua_pushliteral(L, "retained");
+    lua_rawseti(L, -2, ARRAY_PREFIX + 450);
+    lua_pushinteger(L, LUA_MININTEGER);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_pushinteger(L, 400);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_gc(L, LUA_GCCOLLECT);
+  } else if (step == 600) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    lua_pushnil(L);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_newtable(L);
+    lua_pushcfunction(L, read_missing_array_head);
+    lua_setfield(L, -2, "__index");
+    require(lua_setmetatable(L, -2));
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+static void check_shared_array_loop(lua_State *L) {
+  lua_State *child;
+  const LClosure *closure;
+  int results;
+  lua_createtable(L, ARRAY_PREFIX, 0);
+  for (int i = 1; i <= ARRAY_PREFIX; ++i) {
+    lua_pushinteger(L, i);
+    lua_rawseti(L, 1, i);
+  }
+  require(luaL_dostring(L, "return function(box, head, tail, n, probe) "
+                           "  local sum, zero = 0, 0 "
+                           "  for i=1,n do "
+                           "    sum=sum+box[head]; box[head]=i; box[tail+i]=i "
+                           "    if i%50==zero then local ok=probe.poll end "
+                           "  end "
+                           "  return sum "
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 2);
+  lua_pushinteger(child, ARRAY_HEAD);
+  lua_pushinteger(child, ARRAY_PREFIX);
+  lua_pushinteger(child, ARRAY_STEPS);
+  lua_newuserdatauv(child, 1, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  require(lua_setiuservalue(child, -2, 1));
+  lua_newtable(child);
+  lua_pushcfunction(child, change_array_layout);
+  lua_setfield(child, -2, "__index");
+  require(lua_setmetatable(child, -2));
+  require(lua_resume(child, L, 5, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) ==
+          ARRAY_HEAD + ARRAY_STEPS * (ARRAY_STEPS - 1) / 2 - 50 - 520);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(array_polls == ARRAY_STEPS / ARRAY_POLL);
+  require(lua_rawgeti(L, 1, ARRAY_PREFIX + 450) == LUA_TSTRING);
+  require(strcmp(lua_tostring(L, -1), "retained") == 0);
+  require(lua_rawgeti(L, 1, ARRAY_PREFIX + 451) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 451);
+  require(lua_rawlen(L, 1) == ARRAY_PREFIX + ARRAY_STEPS);
+}
+
 static void check_mixed_table_loop(lua_State *L) {
   const LClosure *closure;
   require(
@@ -1307,6 +1391,11 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
+  } else if (strcmp(argv[1], "shared_array_incremental") == 0 ||
+             strcmp(argv[1], "shared_array_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC
+                                                               : LUA_GCGEN);
+    check_shared_array_loop(L);
   } else if (strcmp(argv[1], "mixed_table_incremental") == 0 ||
              strcmp(argv[1], "mixed_table_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC

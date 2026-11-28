@@ -490,6 +490,14 @@ typedef struct LuaHashBorrow {
   uint64_t layout;
 } LuaHashBorrow;
 
+/* A compiled index access retains an integer block for one admitted burst. */
+typedef struct LuaArrayBorrow {
+  Table *table;
+  Value *first;
+  uint64_t layout;
+  unsigned index, size;
+} LuaArrayBorrow;
+
 l_sinline size_t luaH_hashcellstride (unsigned count) {
   return count <= 16 ? 64 : sizeof(LuaHashCell);
 }
@@ -833,6 +841,7 @@ LUAI_FUNC int luaH_tryloopset (lua_State *, Table *, const TValue *, TValue *,
                                LuaHashBorrow *);
 LUAI_FUNC int luaH_tryloopget (lua_State *, Table *, const TValue *, TValue *,
                                const LuaHashBorrow *);
+LUAI_FUNC int luaH_borrowarray (Table *, lua_Integer, LuaArrayBorrow *);
 LUAI_FUNC int luaH_trytasksetshort (lua_State *, Table *, uint64_t,
                                      const TValue *, TValue *, int);
 LUAI_FUNC int luaH_trysetfield (lua_State *, Table *, const TValue *, TValue *, int);

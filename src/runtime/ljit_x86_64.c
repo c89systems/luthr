@@ -21,6 +21,7 @@ typedef struct Emitter {
   unsigned char *next, *end;
   unsigned char *exits[384];
   unsigned nexits;
+  unsigned array_borrows;
   int failed, table_writes;
 } Emitter;
 
@@ -328,11 +329,34 @@ static int gettable (lua_State *L, TValue *dst, const TValue *table,
   return 1;
 }
 
+/* Resolve storage once per index site and block. Each access still samples
+** the live cell. Layout changes or a frozen cell force ordinary indexing. */
+l_sinline Value *borrowedarraycell (Table *table, lua_Integer key,
+                                    LuaArrayBorrow *borrow) {
+  if (borrow->table == table && l_castS2U(key) - borrow->index < borrow->size &&
+      luaH_samelayout(table, borrow->layout))
+    return borrow->first - (l_castS2U(key) - borrow->index);
+  if (!luaH_borrowarray(table, key, borrow)) return NULL;
+  return borrow->first - (l_castS2U(key) - borrow->index);
+}
+
 static int getloopindex (lua_State *L, TValue *dst, const TValue *table,
-                          const TValue *key, const LuaHashBorrow *borrow) {
-  if (ttistable(table) &&
-      luaH_tryloopget(L, hvalue(table), key, dst, borrow))
-    return 1;
+                          const TValue *key, const LuaHashBorrow *hash,
+                          LuaArrayBorrow *array) {
+  if (ttistable(table)) {
+    Table *t = hvalue(table);
+    if (ttisinteger(key) && ivalue(key) > 0) {
+      Value *cell = borrowedarraycell(t, ivalue(key), array);
+      if (cell != NULL) {
+        lua_Integer integer = luaH_partintload(cell);
+        if (luaH_arrayintpresent(integer) && luaH_strongaccess(L, t)) {
+          setivalue(dst, integer);
+          return 1;
+        }
+      }
+    }
+    if (luaH_tryloopget(L, t, key, dst, hash)) return 1;
+  }
   return gettable(L, dst, table, key);
 }
 
@@ -433,10 +457,18 @@ static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
 }
 
 static int setindex (lua_State *L, const TValue *receiver, const TValue *key,
-                     TValue *value, LuaHashBorrow *borrow) {
+                     TValue *value, LuaHashBorrow *hash, LuaArrayBorrow *array) {
   unsigned budget = L->poll_remaining--;
-  if (ttistable(receiver) && luaH_tryloopset(L, hvalue(receiver), key, value, borrow))
-    return 1;
+  if (ttistable(receiver)) {
+    Table *table = hvalue(receiver);
+    if (ttisinteger(key) && ivalue(key) > 0 && luaH_arrayintfits(value)) {
+      Value *cell = borrowedarraycell(table, ivalue(key), array);
+      if (cell != NULL && luaH_sharedwriteallowed(L, table) &&
+          luaH_casarrayinteger(cell, ivalue(value)))
+        return 1;
+    }
+    if (luaH_tryloopset(L, table, key, value, hash)) return 1;
+  }
   if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
   return 0;
 }
@@ -520,8 +552,17 @@ void readupval (Emitter *e, unsigned a, unsigned b) {
   linkbranch(e, done, e->next);
 }
 
+static unsigned arrayborrowoffset (unsigned site) {
+  return sizeof(LuaHashBorrow) + site * sizeof(LuaArrayBorrow);
+}
+
+static void arrayborrowarg (Emitter *e, unsigned site) {
+  emit(e, 0x4c, 0x8d, 0x8c, 0x24);  /* r9 = array borrow at rsp + offset */
+  word(e, arrayborrowoffset(site));
+}
+
 static void readtable (Emitter *e, const Proto *p, OpCode op,
-                       unsigned a, unsigned b, unsigned c) {
+                       unsigned a, unsigned b, unsigned c, unsigned site) {
   switch (op) {
     case OP_GETUPVAL:
       readupval(e, a, b);
@@ -549,6 +590,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
         argument(e, 1, c);
         if (e->table_writes) {
           emit(e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
+          arrayborrowarg(e, site);
           call(e, cast(uintptr_t, getloopindex), 1);
         }
         else call(e, cast(uintptr_t, gettable), 1);
@@ -556,12 +598,20 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
   }
 }
 
-/* Table-write loops own a borrow record on their native stack. A call that
-** can drop admission discards the borrowed address before entering C. */
-static void forgethash (Emitter *e) {
-  _Static_assert(offsetof(LuaHashBorrow, table) == 0,
+/* A call that can drop admission invalidates the native stack's borrows. */
+static void forgettableborrows (Emitter *e) {
+  _Static_assert(offsetof(LuaHashBorrow, table) == 0 &&
+                   offsetof(LuaArrayBorrow, table) == 0,
                  "the first borrow word is its validity guard");
-  if (e->table_writes) emit(e, 0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0);
+  if (e->table_writes) {
+    unsigned i;
+    emit(e, 0x31, 0xc0);  /* xor eax, eax */
+    emit(e, 0x48, 0x89, 0x04, 0x24);  /* mov [rsp], rax */
+    for (i = 0; i < e->array_borrows; ++i) {
+      emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + offset], rax */
+      word(e, arrayborrowoffset(i));
+    }
+  }
 }
 
 static void readfield (Emitter *e, const Proto *p, unsigned pc,
@@ -569,7 +619,7 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
   unsigned char *ordinary, *done;
   comparetag(e, b, ctb(LUA_VUSERDATA));
   ordinary = branch(e, NOT_EQUAL);
-  forgethash(e);
+  forgettableborrows(e);
   emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
   argument(e, 6, b);          /* rsi = receiver */
   immediate(e, 2, cast(uintptr_t, &p->k[c]));
@@ -676,11 +726,12 @@ static void preserveregisters (Emitter *e) {
 
 static void entryframe (Emitter *e) {
   preserveregisters(e);
-  _Static_assert(sizeof(LuaHashBorrow) % 16 == 0 && sizeof(LuaHashBorrow) < 128,
+  _Static_assert(sizeof(LuaHashBorrow) % 16 == 0 && sizeof(LuaArrayBorrow) % 16 == 0,
                  "the borrow record must keep call alignment");
   if (e->table_writes) {
-    emit(e, 0x48, 0x83, 0xec, sizeof(LuaHashBorrow));  /* sub rsp, size */
-    forgethash(e);
+    emit(e, 0x48, 0x81, 0xec);  /* sub rsp, size */
+    word(e, arrayborrowoffset(e->array_borrows));
+    forgettableborrows(e);
   }
   emit(e, 0x49, 0x89, 0xfc);        /* r12 = frame */
   emit(e, 0x4d, 0x8b, 0xb4, 0x24);  /* mov r14, [r12 + thread] */
@@ -690,8 +741,10 @@ static void entryframe (Emitter *e) {
 
 static void leaveframe (Emitter *e) {
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
-  if (e->table_writes)
-    emit(e, 0x48, 0x83, 0xc4, sizeof(LuaHashBorrow));  /* add rsp, size */
+  if (e->table_writes) {
+    emit(e, 0x48, 0x81, 0xc4);  /* add rsp, size */
+    word(e, arrayborrowoffset(e->array_borrows));
+  }
   emit(e, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
 }
 
@@ -820,12 +873,13 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned char *loop;
   unsigned char *positions[LUA_LOOP_MAX_WORDS] = {NULL};
   NativeJump jumps[LUA_LOOP_MAX_WORDS];
-  unsigned njumps = 0;
+  unsigned njumps = 0, array_site = 0;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
   for (pc = 0; pc < last; pc++) {
     OpCode op = GET_OPCODE(body[pc]);
     if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
+    if (op == OP_GETTABLE || op == OP_SETTABLE) ++e.array_borrows;
   }
   entryframe(&e);
   opcodepc(&e, 0);
@@ -903,6 +957,7 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           continue;
         }
         publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
+        forgettableborrows(&e);
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);
@@ -921,7 +976,7 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         unsigned char *done = NULL;
         if (GET_OPCODE(field) == OP_GETFIELD && GETARG_B(field) == a)
           done = readownedrowfield(&e, p, a, b, c, field);
-        readtable(&e, p, op, a, b, c);
+        readtable(&e, p, op, a, b, c, array_site++);
         if (done == NULL) break;
         charge(&e);
         positions[++pc] = e.next;  /* independent entry for a forward jump */
@@ -931,7 +986,7 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         continue;
       }
       case OP_GETUPVAL: case OP_GETTABUP: case OP_GETI:
-        readtable(&e, p, op, a, b, c);
+        readtable(&e, p, op, a, b, c, 0);
         break;
       case OP_SETFIELD:
         writefield(&e, p, site->pc + cast_int(pc), a, b, c);
@@ -943,10 +998,11 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, &p->k[c]));
         else argument(&e, 1, c);
         emit(&e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
+        arrayborrowarg(&e, array_site++);
         call(&e, cast(uintptr_t, setindex), 1);
         continue;  /* charge is part of the call */
       case OP_NEWTABLE:
-        forgethash(&e);
+        forgettableborrows(&e);
         charge(&e);
         opcodepc(&e, pc + 2);
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
