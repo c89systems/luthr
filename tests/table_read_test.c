@@ -1055,6 +1055,84 @@ static void registry_snapshots(lua_State *state, int generational) {
   lua_copy(state, 1, LUA_REGISTRYINDEX);
 }
 
+static const char registry_field_name[] = "luthr.native.registry.a";
+enum { REGISTRY_FIELD_ROUNDS = 64 };
+
+static void check_registry_field(lua_State *L, const char *name,
+                                 lua_Integer expected) {
+  require(lua_getfield(L, LUA_REGISTRYINDEX, name) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == expected);
+  lua_pop(L, 2);
+}
+
+static void *read_registry_fields(void *context) {
+  struct stack_reader *reader = context;
+  lua_State *L = reader->child;
+  lua_pushstring(L, registry_field_name);
+  lua_pop(L, 1);
+  for (unsigned i = 0; i < REGISTRY_FIELD_ROUNDS; ++i) {
+    rendezvous(&reader->admitted);
+    check_registry_field(L, registry_field_name, i);
+    check_registry_field(L, registry_field_name, i);
+    rendezvous(&reader->admitted);
+  }
+  return NULL;
+}
+
+static void write_registry_field(lua_State *L, const char *name,
+                                 lua_Integer value) {
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, value);
+  lua_rawseti(L, -2, 1);
+  lua_setfield(L, LUA_REGISTRYINDEX, name);
+}
+
+static void registry_field_snapshots(lua_State *L) {
+  struct stack_reader reader;
+  pthread_t thread;
+  char name[sizeof(registry_field_name)];
+  lua_settop(L, 0);
+  lua_pushvalue(L, LUA_REGISTRYINDEX);
+  reader.child = lua_newthread(L);
+  require(pthread_barrier_init(&reader.admitted, NULL, 2) == 0);
+  require(pthread_create(&thread, NULL, read_registry_fields, &reader) == 0);
+  for (unsigned i = 0; i < REGISTRY_FIELD_ROUNDS; ++i) {
+    if (i % 8 == 0 && i != 0) {
+      lua_newtable(L);
+      lua_replace(L, LUA_REGISTRYINDEX);
+    } else if (i % 8 == 1 && i != 1)
+      lua_copy(L, 1, LUA_REGISTRYINDEX);
+    write_registry_field(L, registry_field_name, i);
+    rendezvous(&reader.admitted);
+    if (i % 8 == 3)
+      lua_gc(L, LUA_GCCOLLECT);
+    rendezvous(&reader.admitted);
+  }
+  require(pthread_join(thread, NULL) == 0);
+  require(pthread_barrier_destroy(&reader.admitted) == 0);
+
+  memcpy(name, registry_field_name, sizeof(name));
+  check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
+  name[sizeof(name) - 2] = 'b';
+  write_registry_field(L, name, 91);
+  check_registry_field(reader.child, name, 91);
+  name[sizeof(name) - 2] = 'a';
+  check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
+
+  /* Table-valued entries may become weak and then disappear. */
+  lua_newtable(L);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  require(lua_setmetatable(L, 1));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(reader.child, LUA_REGISTRYINDEX, name) == LUA_TNIL);
+  lua_pop(reader.child, 1);
+  lua_pushnil(L);
+  require(lua_setmetatable(L, 1));
+}
+
 static void *writer(void *argument) {
   struct fixture *test = argument;
   lua_State *state = test->writer;
@@ -1100,7 +1178,7 @@ static void native_retirement(lua_State *L) {
   require(table->inline_bytes == 0);
   watched = table->node;
   returned = 0;
-  require(luaH_readsharedname(L, table, "field", 5, &value));
+  require(luaH_readsharedname(L, table, "field", 5, &value, NULL));
   require(ttisinteger(&value) && ivalue(&value) == 42);
   require(pthread_create(&writer, NULL, drain_native_retirement, &test) == 0);
   while (!(luaW_control(&G(L)->world) & LUA_WORLD_STORAGE_WAIT))
@@ -1109,7 +1187,7 @@ static void native_retirement(lua_State *L) {
   require(__atomic_load_n(&test.writer_done, __ATOMIC_ACQUIRE) == 0);
   luaX_leavebounded(L);
   require(!luaX_trysharedread(L));
-  require(luaH_readsharedname(other, table, "field", 5, &value));
+  require(luaH_readsharedname(other, table, "field", 5, &value, NULL));
   require(ttisinteger(&value) && ivalue(&value) == 42);
   require(__atomic_load_n(&returned, __ATOMIC_RELAXED) == 0);
   luaX_leavebounded(other);
@@ -2088,9 +2166,10 @@ int main(int argc, char **argv) {
     userdata_index(state);
   else if (strncmp(argv[1], "userdata_named_", 15) == 0)
     userdata_named(state, strcmp(argv[1], "userdata_named_generational") == 0);
-  else if (strncmp(argv[1], "registry_", 9) == 0)
+  else if (strncmp(argv[1], "registry_", 9) == 0) {
     registry_snapshots(state, strcmp(argv[1], "registry_generational") == 0);
-  else if (strcmp(argv[1], "primitive_index") == 0)
+    registry_field_snapshots(state);
+  } else if (strcmp(argv[1], "primitive_index") == 0)
     primitive_index(state);
   else if (strcmp(argv[1], "string_publication") == 0)
     string_publication(state);

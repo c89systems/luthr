@@ -2683,7 +2683,9 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     if (!raw && table->metatable != NULL) return 0;
     if (ttisnil(value)) return 1;
   }
-  if (existing && rawtt(slot) == rawtt(value)) {
+  /* Registry readers can cache the value until this partition changes. */
+  if (existing && rawtt(slot) == rawtt(value) &&
+      !(ttisshrstring(key) && luaH_isrefdir(table->node))) {
     Node *node = nodefromval(slot);
     tracenodewrite(L, slot, value);
     __atomic_store(&node->u.value_, &value->value_, __ATOMIC_RELEASE);
@@ -4098,7 +4100,7 @@ int luaH_readshortstr (global_State *g, lua_State *L, Table *table, TString *key
 }
 
 int luaH_readsharedname (lua_State *L, Table *table, const char *name,
-                         size_t len, TValue *result) {
+                         size_t len, TValue *result, LuaRegistryField *field) {
   global_State *g = G(L);
   LuaHashDirectory *directory;
   LuaHashPart *part;
@@ -4111,6 +4113,7 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
              (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
               LUA_GATE_MANAGED));
   lua_assert(len <= LUAI_MAXSHORTLEN);
+  lua_assert(field == NULL || len < sizeof(field->name));
   if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
     return 0;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
@@ -4158,6 +4161,17 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
           if (hint != NULL && guess == 0)
             *hint = (cast(uint64_t, hash) << 32) | cast_uint(index + 1);
           setobj(L, result, &value);
+          if (field != NULL && luaH_isrefdir(image) &&
+              __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
+              samepartversion(table, layout, part, revision) &&
+              __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) == field->binding) {
+            field->table = table;
+            field->layout = layout;
+            field->revision = revision;
+            field->value = value;
+            memcpy(field->name, name, len + 1);
+            field->partition_version = &part->version;
+          }
           return 1;
         }
       }

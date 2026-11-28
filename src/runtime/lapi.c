@@ -1222,25 +1222,34 @@ static int readnamedfield (lua_State *L, const TValue *object, const char *name,
   if (!ttistable(object)) return 0;
   while (len <= LUAI_MAXSHORTLEN && name[len] != '\0') len++;
   return len <= LUAI_MAXSHORTLEN &&
-         luaH_readsharedname(L, hvalue(object), name, len, result);
+         luaH_readsharedname(L, hvalue(object), name, len, result, NULL);
+}
+
+
+l_sinline int testnamedudata (lua_State *L, int idx, const char *name,
+                               void **result, int cached) {
+  const TValue *object = index2addr(L, idx);
+  TValue value;
+  void *payload = luaA_udatapointer(object);
+  Table *mt = payload != NULL ? luaA_readmetatable(G(L), object) : NULL;
+  if (mt != NULL && !(cached ? luaA_cachedregistryfield(L, name, &value)
+                             : luaA_readregistryfield(L, name, &value))) return 0;
+  *result = mt != NULL && ttistable(&value) && hvalue(&value) == mt
+    ? payload : NULL;
+  return 1;
 }
 
 
 int luaA_testnamedudata (lua_State *L, int idx, const char *name, void **result) {
-  const TValue *object;
-  TValue registry, value;
-  Table *mt;
-  void *payload;
   int ready;
-  if (ispseudo(idx) || !luaX_trysharedread(L)) return 0;
-  object = index2addr(L, idx);
-  payload = luaA_udatapointer(object);
-  mt = payload != NULL ? luaA_readmetatable(G(L), object) : NULL;
-  ready = mt == NULL || (luaA_tryregistry(G(L), &registry) &&
-                         readnamedfield(L, &registry, name, &value));
-  if (ready)
-    *result = mt != NULL && ttistable(&value) && hvalue(&value) == mt
-      ? payload : NULL;
+  if (ispseudo(idx)) return 0;
+  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+    ready = testnamedudata(L, idx, name, result, 1);
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    if (ready) return 1;
+  }
+  if (!luaX_trysharedread(L)) return 0;
+  ready = testnamedudata(L, idx, name, result, 0);
   luaX_leavesharedread(L);
   return ready;
 }
@@ -1249,11 +1258,22 @@ int luaA_testnamedudata (lua_State *L, int idx, const char *name, void **result)
 LUA_API int lua_getfield (lua_State *L, int idx, const char *k) {
   LuaNativeRoot indexed;
   int result;
+  if (idx == LUA_REGISTRYINDEX && luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+    TValue value;
+    int found = luaA_cachedregistryfield(L, k, &value);
+    if (found) {
+      setobj2s(L, L->top.p, &value);
+      api_incr_top(L);
+      result = ttype(&value);
+    }
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    if (found) return result;
+  }
   if (idx >= LUA_REGISTRYINDEX && luaX_trysharedread(L)) {
-    TValue registry, value;
-    const TValue *object = idx != LUA_REGISTRYINDEX ? index2addr(L, idx)
-      : luaA_tryregistry(G(L), &registry) ? &registry : NULL;
-    if (object != NULL && readnamedfield(L, object, k, &value)) {
+    TValue value;
+    int found = idx == LUA_REGISTRYINDEX ? luaA_readregistryfield(L, k, &value)
+      : readnamedfield(L, index2addr(L, idx), k, &value);
+    if (found) {
       setobj2s(L, L->top.p, &value);
       api_incr_top(L);
       result = ttype(&value);
@@ -1814,21 +1834,19 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
 
 
 void luaA_setnamedmeta (lua_State *L, const char *name) {
-  TValue registry, value;
+  TValue value;
   if (__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
     int bound = !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
                 ttisfulluserdata(s2v(L->top.p - 1)) &&
-                luaA_tryregistry(G(L), &registry) &&
-                readnamedfield(L, &registry, name, &value) && ttistable(&value) &&
+                luaA_readregistryfield(L, name, &value) && ttistable(&value) &&
                 luaC_trybindtaskmeta(L, uvalue(s2v(L->top.p - 1)), hvalue(&value));
     luaX_leavesharedread(L);
     if (bound) return;
   }
   lua_lock(L);
-  if (luaA_tryregistry(G(L), &registry) &&
-      readnamedfield(L, &registry, name, &value)) {
+  if (luaA_readregistryfield(L, name, &value)) {
     setobj2s(L, L->top.p, &value);
     api_incr_top(L);
   }

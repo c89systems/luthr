@@ -19,7 +19,7 @@ LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
 /* Caller holds managed admission or a shared read ticket. Only a strong,
 ** present field succeeds. */
 LUAI_FUNC int luaH_readsharedname (lua_State *, Table *, const char *, size_t,
-                                   TValue *);
+                                    TValue *, LuaRegistryField *);
 /* A shared read ticket acquired outside marking also retains weak fields. */
 LUAI_FUNC int luaH_readsharedpointer (lua_State *, Table *, void *, TValue *);
 LUAI_FUNC lu_byte luaH_getinthash (Table *, lua_Integer, TValue *);

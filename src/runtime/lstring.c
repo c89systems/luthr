@@ -477,6 +477,7 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache->epoch = 0;
     cache->results = NULL;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
+    memset(cache->registry, 0, sizeof(cache->registry));
     L->strcache = cache;
   }
   if (l_unlikely(cache->epoch != G(L)->strcache_epoch)) {

@@ -1676,9 +1676,23 @@ static void native_metadata_without_slot(struct fixture *f) {
   finish(f);
 }
 
+static const char native_registry_probe[] = "luthr.registry-probe";
+
 static int read_native_registry(lua_State *L) {
   int ref = (int)luaL_checkinteger(L, 2);
+  lua_pushstring(L, native_registry_probe);
+  lua_pop(L, 1);
+  require(lua_getfield(L, LUA_REGISTRYINDEX, native_registry_probe) ==
+          LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 35);
+  lua_pop(L, 1);
   blocked_leaf(L);
+  for (int i = 0; i < 2; ++i) {
+    require(lua_getfield(L, LUA_REGISTRYINDEX, native_registry_probe) ==
+            LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 36);
+    lua_pop(L, 1);
+  }
   unsigned *payload = luaL_checkudata(L, 1, "luthr.registry-read");
   require(*payload == 42);
   require(lua_getfield(L, LUA_REGISTRYINDEX, "luthr.registry-read") ==
@@ -1694,6 +1708,8 @@ static int read_native_registry(lua_State *L) {
 static void native_registry_without_slot(struct fixture *f) {
   init(f, 1);
   lua_gc(f->main, LUA_GCSTOP);
+  lua_pushinteger(f->main, 35);
+  lua_setfield(f->main, LUA_REGISTRYINDEX, native_registry_probe);
   luaL_newmetatable(f->main, "luthr.registry-read");
   lua_pushinteger(f->main, 51);
   lua_setfield(f->main, -2, "answer");
@@ -1719,6 +1735,8 @@ static void native_registry_without_slot(struct fixture *f) {
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  lua_pushinteger(f->main, 36);
+  lua_setfield(f->main, LUA_REGISTRYINDEX, native_registry_probe);
   submit(f, 1, "wait_for_native_operation(); return 52", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->waiting)

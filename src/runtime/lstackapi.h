@@ -237,6 +237,23 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
   return luaX_tryboundedscope(L, LUA_MARK_ACTIVE);
 }
 
+/* Foreign borrowers close the full gate and fence before joining the
+** preferred carrier's short stack claim. */
+l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
+  LuaStackGate *gate = &L->stack_gate;
+  __atomic_store_n(&gate->native_busy, 1, __ATOMIC_RELEASE);
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  if (l_likely(luaX_boundedstackready(L, requests | LUA_WORLD_ARM_TRACE)))
+    return 1;
+  __atomic_store_n(&gate->native_busy, 0, __ATOMIC_RELEASE);
+  return 0;
+}
+
+l_sinline int luaX_trycarrier (lua_State *L, unsigned requests) {
+  return __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) ==
+           __builtin_thread_pointer() && luaX_claimnativevalues(L, requests);
+}
+
 /* Reading the frame and appending to it leave the observed slots intact. */
 l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
   LuaStackGate *gate = &L->stack_gate;
@@ -246,13 +263,7 @@ l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
     return luaX_valueenterslow(L, 0);
   carrier = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED);
   if (carrier == __builtin_thread_pointer()) {
-    /* The sole preferred carrier cannot nest a leaf operation. Foreign
-    ** borrowers close the full gate and fence before joining this marker. */
-    __atomic_store_n(&gate->native_busy, 1, __ATOMIC_RELEASE);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (l_likely(luaX_boundedstackready(L, LUA_WORLD_ARM_TRACE)))
-      return LUA_VALUE_NATIVE;
-    __atomic_store_n(&gate->native_busy, 0, __ATOMIC_RELEASE);
+    if (luaX_claimnativevalues(L, 0)) return LUA_VALUE_NATIVE;
   }
   else if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;
   return luaX_reservevalues(L);

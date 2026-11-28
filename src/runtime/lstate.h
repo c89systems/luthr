@@ -155,6 +155,16 @@ typedef struct LuaResultHistory {
 } LuaResultHistory;
 
 enum { LUA_FIELD_HINTS = 8 };
+enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
+
+typedef struct LuaRegistryField {
+  const Table *table;
+  const uint64_t *partition_version;
+  uint64_t binding, layout, revision;
+  TValue value;
+  char name[LUA_REGISTRY_NAME_BYTES];
+} LuaRegistryField;
+
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
   LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS
@@ -173,6 +183,7 @@ typedef struct LuaStringCache {
   uint64_t epoch;
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
+  LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaResultHistory *results;
 } LuaStringCache;
 
