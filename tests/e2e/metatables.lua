@@ -168,6 +168,27 @@ do
   end
 end
 
+do
+  local t={}
+  for i=1,2400 do t[-i]=i end
+  local retained={answer=42}
+  t[-1]=retained
+  t[0]='zero'  -- the folded negative key -1 and zero can share a rank
+  t[-(1<<28)]=2401
+  local count=0
+  for key,value in pairs(t) do
+    count=count+1
+    if key==0 then assert(value=='zero')
+    elseif key==-1 then assert(value==retained)
+    elseif key==-(1<<28) then assert(value==2401)
+    else assert(key>=-2400 and key<=-2 and value==-key) end
+  end
+  assert(count==2402 and t[0]=='zero' and t[-1]==retained)
+  t[-1]=nil
+  collectgarbage('collect')
+  assert(t[-1]==nil and t[0]=='zero' and t[-(1<<28)]==2401)
+end
+
 local keys={false,true,0,1,1.5,-7,math.maxinteger,
   'short',string.rep('long key',20),{},function() end,coroutine.create(function() end)}
 local mixed=setmetatable({},{})

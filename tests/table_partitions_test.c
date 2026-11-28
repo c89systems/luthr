@@ -1066,7 +1066,7 @@ int main(int argc, char **argv) {
   pthread_t first, second, same, layout;
   struct timespec deadline;
   unsigned oldsize, total = 657;
-  lua_Integer key, empty_slot, peer = -1024;
+  lua_Integer key, empty_slot, peer = -258;
   require(argc == 2);
   require(L != NULL);
   probe.main = L;
@@ -1133,6 +1133,12 @@ int main(int argc, char **argv) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
   while (partition(peer) != partition(-1))
     --peer;
+  /* This insertion fits the held partition's current integer image. */
+  {
+    uint64_t word;
+    LuaIntHash *integers = luaH_partintegers(probe.table, partition(peer));
+    require(luaH_intprobe(integers, peer, &word) != NULL && word == 0);
+  }
   put(L, peer, 7000);
   check(L, peer, 7000);
   put(L, peer, 7002);
@@ -1221,9 +1227,23 @@ int main(int argc, char **argv) {
   {
     unsigned part = partition(-1);
     LuaIntHash *integers = luaH_partintegers(probe.table, part);
-    uintptr_t image = (uintptr_t)integers;
-    unsigned limit = integers->size - integers->size / 4;
+    uintptr_t image;
+    unsigned limit;
+    require(luaH_intdirect(integers));
     key = -262144;
+    while (partition(key) != part)
+      --key;
+    reject(L, key, 1);
+    require(luaH_partintegers(probe.table, part) == integers);
+    check(L, -1, 7001);
+    put(L, key, -key);
+    check(L, key, -key);
+    --key;
+    ++total;
+    integers = luaH_partintegers(probe.table, part);
+    require(!luaH_intdirect(integers));
+    image = (uintptr_t)integers;
+    limit = integers->size - integers->size / 4;
     while (integers->used < limit) {
       if (partition(key) == part) {
         put(L, key, -key);

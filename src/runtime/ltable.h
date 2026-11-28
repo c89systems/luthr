@@ -290,6 +290,7 @@ typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
   unsigned wide;
+  unsigned first;  /* first directly indexed rank, or LUA_IHASH_PROBED */
   lua_Unsigned base;
   uint64_t slots[];
 } LuaIntHash;
@@ -312,6 +313,11 @@ l_sinline TValue *luaH_intpayload (const LuaIntHash *hash, const uint64_t *slot)
 #define LUA_IHASH_WIDE  (UINT64_C(2) << 61)
 #define LUA_IHASH_DEAD  (UINT64_C(3) << 61)
 #define LUA_IHASH_SEAL  (UINT64_C(1) << 63)
+#define LUA_IHASH_PROBED UINT_MAX
+
+l_sinline int luaH_intdirect (const LuaIntHash *hash) {
+  return hash->first != LUA_IHASH_PROBED;
+}
 
 /* Keep one signed 32-bit window in the atomic cells. Positive indices that
 ** can belong to the array remain eligible for normal array growth. */
@@ -349,9 +355,12 @@ l_sinline uint64_t luaH_intword (lua_Integer key, const TValue *value) {
 ** keys so a dense run from one worker keeps its neighboring cells together.
 ** For nonpositive 32-bit keys, the upper 32 bits of the partition hash are
 ** either zero or a common multiple of fifteen. */
-l_sinline unsigned luaH_intbucket (unsigned size, lua_Integer key) {
+l_sinline unsigned luaH_intrank (lua_Integer key) {
   uint64_t bits = l_castS2U(key);
-  uint32_t rank = cast(uint32_t, bits ^ (bits >> 16)) / LUA_HASH_SHARDS;
+  return cast(uint32_t, bits ^ (bits >> 16)) / LUA_HASH_SHARDS;
+}
+
+l_sinline unsigned luaH_intbucket (unsigned size, unsigned rank) {
   uint32_t group = rank >> 3;
   group ^= group >> 11;
   group *= UINT32_C(0x9e3779b9);
@@ -362,14 +371,26 @@ l_sinline unsigned luaH_intbucket (unsigned size, lua_Integer key) {
 ** probe. Only growth can discard a tombstone. */
 l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
                                     uint64_t *word) {
-  unsigned i, index = luaH_intbucket(hash->size, key);
-  for (i = 0; i < hash->size; ++i) {
-    uint64_t *slot = &hash->slots[index];
-    *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    /* All keys in this map share the high bits of the same window. */
-    if (!(*word & LUA_IHASH_KIND) || cast(uint32_t, *word) == cast(uint32_t, key))
-      return slot;
-    index = (index + 1) & (hash->size - 1);
+  unsigned rank = luaH_intrank(key);
+  if (luaH_intdirect(hash)) {
+    unsigned index = rank - hash->first;
+    if (index < hash->size) {
+      uint64_t *slot = &hash->slots[index];
+      *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+      /* A key from the other half of the window can have the same rank. */
+      if (!(*word & LUA_IHASH_KIND) || cast(uint32_t, *word) == cast(uint32_t, key))
+        return slot;
+    }
+  }
+  else {
+    unsigned i, index = luaH_intbucket(hash->size, rank);
+    for (i = 0; i < hash->size; ++i) {
+      uint64_t *slot = &hash->slots[index];
+      *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+      if (!(*word & LUA_IHASH_KIND) || cast(uint32_t, *word) == cast(uint32_t, key))
+        return slot;
+      index = (index + 1) & (hash->size - 1);
+    }
   }
   *word = 0;
   return NULL;
