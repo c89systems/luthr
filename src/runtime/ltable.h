@@ -543,6 +543,22 @@ l_sinline Value *luaH_partslot (const LuaPartArray *array, unsigned *index) {
 ** The ordinary tag lane remains empty, so it never supplies collector edges. */
 #define LUA_PART_EMPTY LUA_MININTEGER
 #define LUA_PART_FROZEN (LUA_MININTEGER + 1)
+#define LUA_ARRAY_SEALED (LUA_MININTEGER + 2)
+
+enum { LUA_SHARED_INTEGER_ARRAY_MIN = 8 };
+
+l_sinline int luaH_integerarray (const Table *table) {
+  return (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) &
+          LUA_TABLE_INTEGER_ARRAY) != 0;
+}
+
+l_sinline int luaH_arrayintfits (const TValue *value) {
+  return ttisinteger(value) && ivalue(value) > LUA_ARRAY_SEALED;
+}
+
+l_sinline int luaH_arrayintpresent (lua_Integer value) {
+  return value > LUA_ARRAY_SEALED;
+}
 
 l_sinline int luaH_partinteger (const Value *block) {
   return arrayheader(block)->hint != 0;

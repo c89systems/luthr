@@ -58,14 +58,17 @@ static int nextarrayview (lua_State *L, Table *t, TValue *key, TValue *result,
                          unsigned *budget, const LuaHashCursor *cursor) {
   unsigned count = size - index < *budget ? size - index : *budget;
   unsigned end = index + count;
-  int integers = cursor != NULL && luaH_partinteger(array);
+  int prefix = cursor == NULL && (layout & LUA_TABLE_INTEGER_ARRAY);
+  int integers = prefix || (cursor != NULL && luaH_partinteger(array));
+  if (prefix && !luaH_samelayout(t, layout)) return -1;
   for (; index < end; index++) {
     const lu_byte *tag = arraytag(array, index);
     TValue value;
     if (integers) {
       lua_Integer integer = luaH_partintload(arrayval(array, index));
       if (integer == LUA_PART_FROZEN) return -1;
-      if (integer == LUA_PART_EMPTY) continue;
+      if (prefix ? !luaH_arrayintpresent(integer) : integer == LUA_PART_EMPTY)
+        continue;
       setivalue(&value, integer);
     }
     else {

@@ -156,7 +156,7 @@ void luaA_share (lua_State *L, GCObject *object) {
           for (i = 0; i < table->asize; i++)
             if (*getArrTag(table, i) & BIT_ISCOLLECTABLE)
               enqueue(L, getArrVal(table, i)->gc, &roots.pending);
-          if (table->asize >= LUA_PART_BLOCK_SIZE)
+          if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
             luaH_shareintegerarray(table);
           for (p = 0; p < parts; ++p) {
             Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);

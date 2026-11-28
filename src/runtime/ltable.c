@@ -412,21 +412,26 @@ static unsigned findindex (lua_State *L, Table *t, TValue *key,
 
 /* An in-flight integer overwrite can finish even after this caller
 ** acquired layout ownership. The tag and index are stable throughout. */
-l_sinline void readownedarray (Table *table, unsigned index, lu_byte tag,
-                                TValue *value) {
-  __atomic_load(getArrVal(table, index), &value->value_, __ATOMIC_ACQUIRE);
-  settt_(value, tag);
+l_sinline lu_byte readownedarray (Table *table, unsigned index, TValue *value,
+                                   int integers) {
+  if (integers) {
+    lua_Integer integer = luaH_partintload(getArrVal(table, index));
+    if (!luaH_arrayintpresent(integer)) return LUA_VEMPTY;
+    setivalue(value, integer);
+    return LUA_VNUMINT;
+  }
+  else return luaH_arrayvalue(table, index, value);
 }
 
 static int rawnext (lua_State *L, Table *t, StkId key) {
   unsigned int asize = t->asize;
   unsigned part = 0, parts = luaH_hashparts(t);
   unsigned i = findindex(L, t, s2v(key), asize, &part);
+  int integers = luaH_integerarray(t);
   for (; i < asize; i++) {  /* try first array part */
-    lu_byte tag = *getArrTag(t, i);
+    lu_byte tag = readownedarray(t, i, s2v(key + 1), integers);
     if (!tagisempty(tag)) {  /* a non-empty entry? */
       setivalue(s2v(key), cast_int(i) + 1);
-      readownedarray(t, i, tag, s2v(key + 1));
       return 1;
     }
   }
@@ -598,7 +603,8 @@ static void countint (lua_Integer key, Counters *ct) {
 }
 
 
-l_sinline int arraykeyisempty (const Table *t, unsigned key) {
+l_sinline int arraykeyisempty (const Table *t, unsigned key, int integers) {
+  if (integers) return !luaH_arrayintpresent(luaH_partintload(getArrVal(t, key - 1)));
   int tag = *getArrTag(t, key - 1);
   return tagisempty(tag);
 }
@@ -613,6 +619,7 @@ static void numusearray (const Table *t, Counters *ct) {
   unsigned int ause = 0;  /* summation of 'nums' */
   unsigned int i = 1;  /* index to traverse all array keys */
   unsigned int asize = t->asize;
+  int integers = luaH_integerarray(t);
   /* traverse each slice */
   for (lg = 0, ttlg = 1; lg <= MAXABITS; lg++, ttlg *= 2) {
     unsigned int lc = 0;  /* counter */
@@ -624,7 +631,7 @@ static void numusearray (const Table *t, Counters *ct) {
     }
     /* count elements in range (2^(lg - 1), 2^lg] */
     for (; i <= lim; i++) {
-      if (!arraykeyisempty(t, i))
+      if (!arraykeyisempty(t, i, integers))
         lc++;
     }
     ct->nums[lg] += lc;
@@ -685,26 +692,22 @@ static size_t concretesize (unsigned int size) {
          luaH_arraycardcount(size) * sizeof(uint64_t);
 }
 
-l_sinline int integerarray (const Table *table) {
-  return (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) &
-          LUA_TABLE_INTEGER_ARRAY) != 0;
-}
-
-/* Layout ownership excludes changes to tags. Keep their ordinary encoding
-** for length, iteration and tracing, and reserve two payloads for integer
-** overwrites. The frozen payload is only used while retiring an image. */
+/* The payload becomes the complete value in integer mode. The old tags
+** contain no GC edges and stay unchanged until this backing retires. */
 void luaH_shareintegerarray (Table *table) {
   unsigned size = table->asize;
   Value *array;
   unsigned i, used = 0;
-  lua_assert(size >= LUA_PART_BLOCK_SIZE);
-  if (integerarray(table)) return;
+  lua_assert(size >= LUA_SHARED_INTEGER_ARRAY_MIN);
+  lua_Integer empty = table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
+  if (luaH_integerarray(table)) return;
   array = luaH_array(table);
   if (!separate(table, array - size)) return;
   for (i = 0; i < size; ++i) {
     lu_byte tag = *arraytag(array, i);
     if (!tagisempty(tag)) {
-      if (tag != LUA_VNUMINT || luaH_partintload(arrayval(array, i)) <= LUA_PART_FROZEN)
+      if (tag != LUA_VNUMINT ||
+          !luaH_arrayintpresent(luaH_partintload(arrayval(array, i))))
         return;
       ++used;
     }
@@ -712,9 +715,16 @@ void luaH_shareintegerarray (Table *table) {
   if (used < size / 2) return;
   for (i = 0; i < size; ++i)
     if (tagisempty(*arraytag(array, i)))
-      __atomic_store_n(&arrayval(array, i)->i, LUA_PART_EMPTY, __ATOMIC_RELAXED);
+      __atomic_store_n(&arrayval(array, i)->i, empty, __ATOMIC_RELAXED);
   lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
   __atomic_fetch_or(&table->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
+}
+
+l_sinline lua_Integer freezeinteger (Value *cell) {
+  lua_Integer value = __atomic_exchange_n(&cell->i, LUA_PART_FROZEN,
+                                            __ATOMIC_ACQ_REL);
+  lua_assert(value != LUA_PART_FROZEN);
+  return value;
 }
 
 /* A late overwrite either precedes its cell's exchange and is copied,
@@ -725,7 +735,7 @@ void luaH_widenintegerarray (lua_State *L, Table *table) {
   Value *old, *replacement;
   unsigned i, size;
   size_t bytes;
-  if (!integerarray(table)) return;
+  if (!luaH_integerarray(table)) return;
   lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
   size = table->asize;
   bytes = concretesize(size);
@@ -740,11 +750,9 @@ void luaH_widenintegerarray (lua_State *L, Table *table) {
   arrayheader(replacement)->size = size;
   arrayheader(replacement)->hint = __atomic_load_n(lenhint(table), __ATOMIC_RELAXED);
   for (i = 0; i < size; ++i) {
-    lua_Integer value = __atomic_exchange_n(&arrayval(old, i)->i, LUA_PART_FROZEN,
-                                            __ATOMIC_ACQ_REL);
-    lua_assert(value != LUA_PART_FROZEN);
+    lua_Integer value = freezeinteger(arrayval(old, i));
     arrayval(replacement, i)->i = value;
-    *arraytag(replacement, i) = value == LUA_PART_EMPTY ? LUA_VEMPTY : LUA_VNUMINT;
+    *arraytag(replacement, i) = luaH_arrayintpresent(value) ? LUA_VNUMINT : LUA_VEMPTY;
   }
   if (size >= LUA_ARRAY_CARD_MIN)
     memset(cast_charp(replacement) + luaH_cardoffset(size), 0xff,
@@ -806,15 +814,14 @@ static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
     if (tomove > 0) {
       /* move common elements to new position */
       Value *op = luaH_array(t);  /* original array */
-      size_t tomoveb = arraypayload(tomove);
-      lua_assert(tomoveb > 0);
-      memcpy(np - tomove, op - tomove, tomoveb);
+      if (!luaH_integerarray(t))
+        memcpy(np - tomove, op - tomove, arraypayload(tomove));
     }
     arrayheader(np)->size = newasize;
     arrayheader(np)->hint = newasize / 2u;
     memset(arraytag(np, tomove), LUA_VEMPTY, newasize - tomove);
     if (newasize >= LUA_ARRAY_CARD_MIN)
-      resizecards(t, np, newasize, tomove);
+      resizecards(t, np, newasize, luaH_integerarray(t) ? 0 : tomove);
     return np;
   }
 }
@@ -902,7 +909,7 @@ static void exchangehashpart (Table *t1, Table *t2) {
 ** Re-insert into the new hash part of a table the elements from the
 ** vanishing slice of the array part.
 */
-static void reinsertOldSlice (Table *t, unsigned oldasize,
+static void reinsertOldSlice (Table *t, Node *nodes, unsigned oldasize,
                                         unsigned newasize) {
   unsigned i;
   for (i = newasize; i < oldasize; i++) {  /* traverse vanishing slice */
@@ -911,35 +918,45 @@ static void reinsertOldSlice (Table *t, unsigned oldasize,
       TValue key, aux;
       setivalue(&key, l_castU2S(i) + 1);  /* make the key */
       farr2val(t, i, tag, &aux);  /* copy value into 'aux' */
-      insertkey(NULL, t->node, &key, &aux);
+      insertkey(NULL, nodes, &key, &aux);
     }
   }
 }
 
+/* Start freezing only after both replacement allocations succeeded. The
+** atomic exchange supplies the last value even when a writer overlaps the
+** layout close. Restore the tags before using the new general backing. */
+static void resizeintegerarray (Value *old, unsigned oldsize, Value *array,
+                                 unsigned size, Node *nodes) {
+  unsigned i, retained = oldsize < size ? oldsize : size;
+  for (i = 0; i < retained; ++i) {
+    lua_Integer integer = freezeinteger(arrayval(old, i));
+    arrayval(array, i)->i = integer;
+    *arraytag(array, i) = luaH_arrayintpresent(integer) ? LUA_VNUMINT : LUA_VEMPTY;
+  }
+  for (; i < oldsize; ++i) {
+    lua_Integer integer = freezeinteger(arrayval(old, i));
+    if (luaH_arrayintpresent(integer)) {
+      TValue key, value;
+      setivalue(&key, cast(lua_Integer, i) + 1);
+      setivalue(&value, integer);
+      insertkey(NULL, nodes, &key, &value);
+    }
+  }
+}
 
 /*
-** Resize a flat table 't' for the new sizes. Both allocations (for
-** the hash part and for the array part) can fail, which creates some
-** subtleties. If the first allocation, for the hash part, fails, an
-** error is raised and that is it. Otherwise, it copies the elements from
-** the shrinking part of the array (if it is shrinking) into the new
-** hash. Then it reallocates the array part.  If that fails, the table
-** is in its original state; the function frees the new hash part and then
-** raises the allocation error. Otherwise, it sets the new hash part
-** into the table, initializes the new part of the array (if any) with
-** nils and reinserts the elements of the old hash back into the new
-** parts of the table.
-** Note that if the new size for the array part ('newasize') is equal to
-** the old one ('oldasize'), this function will do nothing with that
-** part.
+** Prepare both replacement images before moving entries. An allocation
+** failure leaves the old layout installed, including its integer mode.
+** A hash-only resize leaves the array backing in place.
 */
 static void rawresize (lua_State *L, Table *t, unsigned newasize,
                                           unsigned nhsize) {
   Table newt;  /* to keep the new hash part */
   LuaNativeRoot image;
   unsigned oldasize = t->asize;
+  int freeze = newasize != oldasize && luaH_integerarray(t);
   Value *newarray;
-  if (newasize != oldasize) luaH_widenintegerarray(L, t);
   Value *oldarray = luaH_array(t);
   Node *oldnodes = t->node;
   void *retired_array = oldasize != newasize && oldasize != 0 &&
@@ -979,12 +996,6 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     luaR_poproot(L, &image);
     luaM_error(L);
   }
-  if (newasize < oldasize) {  /* will array shrink? */
-    /* re-insert into the new hash the elements from vanishing slice */
-    exchangehashpart(t, &newt);  /* pretend table has new hash */
-    reinsertOldSlice(t, oldasize, newasize);
-    exchangehashpart(t, &newt);  /* restore old hash (in case of errors) */
-  }
   /* allocate new array */
   newarray = resizearray(L, t, oldasize, newasize);
   newt.arraydata = 0;
@@ -995,6 +1006,13 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     luaR_poproot(L, &image);
     luaM_error(L);  /* raise error (with array unchanged) */
   }
+  if (freeze) {
+    resizeintegerarray(oldarray, oldasize, newarray, newasize, newt.node);
+    __atomic_fetch_and(&t->sequence, ~cast(uint64_t, LUA_TABLE_INTEGER_ARRAY),
+                       __ATOMIC_RELAXED);
+  }
+  else if (newasize < oldasize)
+    reinsertOldSlice(t, newt.node, oldasize, newasize);
   /* allocation ok; initialize new part of the array */
   exchangehashpart(t, &newt);  /* 't' has the new hash ('newt' has the old) */
   __atomic_store_n(&t->arraydata, cast(uintptr_t, newarray), __ATOMIC_RELEASE);
@@ -1107,13 +1125,38 @@ static void sealinthash (Table *table, int sealed) {
   }
 }
 
+/* An insertion into an empty integer slot races this exchange. It either
+** publishes before the metatable changes or sees a sealed, absent slot. */
+static void sealintegerarray (Table *table, int sealed) {
+  unsigned i;
+  Value *array;
+  lua_Integer from, to;
+  if (!luaH_integerarray(table)) return;
+  array = luaH_array(table);
+  from = sealed ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
+  to = sealed ? LUA_ARRAY_SEALED : LUA_PART_EMPTY;
+  for (i = 0; i < table->asize; ++i) {
+    Value *cell = arrayval(array, i);
+    lua_Integer expected = luaH_partintload(cell);
+    if (expected == from)
+      __atomic_compare_exchange_n(&cell->i, &expected, to, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+}
+
 void luaH_storemetatable (lua_State *L, Table *table, Table *mt) {
   int unseal = mt == NULL && table->metatable != NULL;
   if (gettableflags(table) & LUA_TABLE_STRING_INDEX)
     luaA_invalidatestringindex(L, table);
-  if (mt != NULL) sealinthash(table, 1);
+  if (mt != NULL) {
+    if (table->metatable == NULL) sealintegerarray(table, 1);
+    sealinthash(table, 1);
+  }
   __atomic_store_n(&table->metatable, mt, __ATOMIC_RELEASE);
-  if (unseal) sealinthash(table, 0);
+  if (unseal) {
+    sealintegerarray(table, 0);
+    sealinthash(table, 0);
+  }
 }
 
 /* The registry starts partitioned. Other shared hashes switch once large
@@ -1290,6 +1333,7 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
     if (luaC_tasktable(t)) luaC_taskresize(L, t, cast(l_mem, concretesize(SMALL_ARRAY)));
     return;
   }
+ countkeys:
   /* reset counts */
   for (i = 0; i <= MAXABITS; i++) ct.nums[i] = 0;
   ct.na = 0;
@@ -1305,6 +1349,12 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
   else {  /* compute best size for array part */
     numusearray(t, &ct);  /* count keys in array part */
     asize = computesizes(&ct);  /* compute new size for array part */
+  }
+  /* A late insertion can still fill a hole in the retired slice. Freeze
+  ** before sizing the destination hash so every such value fits there. */
+  if (asize < t->asize && luaH_integerarray(t)) {
+    luaH_widenintegerarray(L, t);
+    goto countkeys;
   }
   /* all keys not in the array part go to the hash part */
   nsize = ct.total - ct.na;
@@ -1838,8 +1888,12 @@ static void luaH_newkey (lua_State *L, Table *t, const TValue *key,
                 (__atomic_load_n(&t->sharing, __ATOMIC_RELAXED) & LUA_OBJECT_SHARED) &&
                 restoreshortkey(t, key, value)) || insertkey(L, t->node, key, value);
     if (!done) {  /* could not find a free place? */
+      unsigned previous = t->asize;
       rehash(L, t, key, value);  /* grow table */
       newcheckedkey(t, key, value);  /* insert key in grown table */
+      if (t->asize != previous && t->asize >= LUA_SHARED_INTEGER_ARRAY_MIN &&
+          (__atomic_load_n(&t->sharing, __ATOMIC_RELAXED) & LUA_OBJECT_SHARED))
+        luaH_shareintegerarray(t);
     }
     luaC_barrierback(L, obj2gco(t), key);
     /* for debugging only: any new key may force an emergency collection */
@@ -1921,11 +1975,8 @@ lu_byte luaH_getinthash (Table *t, lua_Integer key, TValue *res) {
 
 static lu_byte rawgetint (Table *t, lua_Integer key, TValue *res) {
   unsigned k = ikeyinarray(t, key);
-  lu_byte tag;
-  if (k == 0) return luaH_getinthash(t, key, res);
-  tag = *getArrTag(t, k - 1);
-  if (!tagisempty(tag)) readownedarray(t, k - 1, tag, res);
-  return tag;
+  return k != 0 ? readownedarray(t, k - 1, res, luaH_integerarray(t))
+                : luaH_getinthash(t, key, res);
 }
 
 static const TValue *gethashshortstr (Table *t, TString *key) {
@@ -2070,19 +2121,20 @@ static void tracearraywrite (lua_State *L, Table *t, unsigned i, TValue *val) {
   }
 }
 
-l_sinline void storearrayinteger (Value *cell, lu_byte *tag, const TValue *value) {
-  lua_Integer integer = ttisnil(value) ? LUA_PART_EMPTY : ivalue(value);
+l_sinline void storearrayinteger (const Table *table, Value *cell,
+                                   const TValue *value) {
+  lua_Integer integer = !ttisnil(value) ? ivalue(value) :
+    table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
   __atomic_store_n(&cell->i, integer, __ATOMIC_RELEASE);
-  __atomic_store_n(tag, rawtt(value), __ATOMIC_RELEASE);
 }
 
 /* The closed layout serializes presence changes. A previously admitted
 ** scalar writer can still replace a present integer until the cell changes. */
 l_sinline void storearrayowned (lua_State *L, Table *table, unsigned index,
                                 TValue *value) {
-  if (integerarray(table)) {
-    if (ttisnil(value) || luaH_partintfits(value)) {
-      storearrayinteger(getArrVal(table, index), getArrTag(table, index), value);
+  if (luaH_integerarray(table)) {
+    if (ttisnil(value) || luaH_arrayintfits(value)) {
+      storearrayinteger(table, getArrVal(table, index), value);
       return;
     }
     luaH_widenintegerarray(L, table);
@@ -2094,7 +2146,7 @@ l_sinline void storearrayowned (lua_State *L, Table *table, unsigned index,
 static int psetint (lua_State *L, Table *t, lua_Integer key, TValue *val) {
   lua_Unsigned u = l_castS2U(key) - 1u;
   if (u < t->asize) {
-    if (!tagisempty(*getArrTag(t, u))) {
+    if (!arraykeyisempty(t, cast_uint(u) + 1, luaH_integerarray(t))) {
       storearrayowned(L, t, cast_uint(u), val);
       return HOK;
     }
@@ -3283,9 +3335,8 @@ l_sinline int setflatint (lua_State *L, Table *table, const LuaTableSlot *slot,
   return assigned ? 1 : -1;
 }
 
-/* Presence still changes both the Lua tag and the payload. Use the same
-** row protocol as a general array so independent deletions need not
-** close the layout. The CAS path never overwrites an absent value. */
+/* Deletions hold a row so a metatable transition can seal all absent slots
+** before allowing more deletions. Raw writes can also fill a sealed slot. */
 static int __attribute__((noinline)) storearraypresence (
     lua_State *L, Table *table, const LuaTableSlot *slot, const TValue *value,
     int raw, uint64_t layout, LuaTableWriteRetry *retry) {
@@ -3295,12 +3346,9 @@ static int __attribute__((noinline)) storearraypresence (
   int assigned = 0;
   if (writer == NULL) return 0;
   old = luaH_partintload(cell);
-  if (raw || old != LUA_PART_EMPTY || table->metatable == NULL) {
-    if ((old == LUA_PART_EMPTY) == ttisnil(value) ||
-        luaH_beginsplit(table, writer, cell, layout)) {
-      storearrayinteger(cell, slot->tag, value);
-      assigned = 1;
-    }
+  if (raw || luaH_arrayintpresent(old) || table->metatable == NULL) {
+    storearrayinteger(table, cell, value);
+    assigned = 1;
   }
   luaH_releasewriter(L, table, writer);
   return assigned;
@@ -3311,9 +3359,9 @@ l_sinline int replacearrayinteger (lua_State *L, Table *table,
     LuaTableWriteRetry *retry) {
   if (!ttisnil(value)) {
     lua_Integer old;
-    if (!luaH_partintfits(value) || !luaH_samelayout(table, layout)) return 0;
+    if (!luaH_arrayintfits(value) || !luaH_samelayout(table, layout)) return 0;
     old = luaH_partintload(slot->payload);
-    if (old > LUA_PART_FROZEN &&
+    if ((old == LUA_PART_EMPTY || luaH_arrayintpresent(old)) &&
         __atomic_compare_exchange_n(&slot->payload->i, &old, ivalue(value), 0,
                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
       return 1;
@@ -3963,11 +4011,12 @@ static lua_Unsigned hash_search (lua_State *L, Table *t, unsigned asize) {
 }
 
 
-static unsigned int binsearch (Table *array, unsigned int i, unsigned int j) {
+static unsigned int binsearch (Table *array, unsigned int i, unsigned int j,
+                               int integers) {
   lua_assert(i <= j);
   while (j - i > 1u) {  /* binary search */
     unsigned int m = (i + j) / 2;
-    if (arraykeyisempty(array, m)) j = m;
+    if (arraykeyisempty(array, m, integers)) j = m;
     else i = m;
   }
   return i;
@@ -3995,34 +4044,35 @@ static lua_Unsigned newhint (Table *t, unsigned hint) {
 */
 static lua_Unsigned rawgetn (lua_State *L, Table *t) {
   unsigned asize = t->asize;
+  int integers = luaH_integerarray(t);
   if (asize > 0) {  /* is there an array part? */
     const unsigned maxvicinity = 4;
     unsigned limit = __atomic_load_n(lenhint(t), __ATOMIC_RELAXED);
     if (limit == 0)
       limit = 1;  /* make limit a valid index in the array */
-    if (arraykeyisempty(t, limit)) {  /* t[limit] empty? */
+    if (arraykeyisempty(t, limit, integers)) {  /* t[limit] empty? */
       /* there must be a border before 'limit' */
       unsigned i;
       /* look for a border in the vicinity of the hint */
       for (i = 0; i < maxvicinity && limit > 1; i++) {
         limit--;
-        if (!arraykeyisempty(t, limit))
+        if (!arraykeyisempty(t, limit, integers))
           return newhint(t, limit);  /* 'limit' is a border */
       }
       /* t[limit] still empty; search for a border in [0, limit) */
-      return newhint(t, binsearch(t, 0, limit));
+      return newhint(t, binsearch(t, 0, limit, integers));
     }
     else {  /* 'limit' is present in table; look for a border after it */
       unsigned i;
       /* look for a border in the vicinity of the hint */
       for (i = 0; i < maxvicinity && limit < asize; i++) {
         limit++;
-        if (arraykeyisempty(t, limit))
+        if (arraykeyisempty(t, limit, integers))
           return newhint(t, limit - 1);  /* 'limit - 1' is a border */
       }
-      if (arraykeyisempty(t, asize)) {  /* last element empty? */
+      if (arraykeyisempty(t, asize, integers)) {  /* last element empty? */
         /* t[limit] not empty; search for a border in [limit, asize) */
-        return newhint(t, binsearch(t, limit, asize));
+        return newhint(t, binsearch(t, limit, asize, integers));
       }
     }
     /* last element non empty; set a hint to speed up finding that again */
@@ -4030,7 +4080,7 @@ static lua_Unsigned rawgetn (lua_State *L, Table *t) {
     __atomic_store_n(lenhint(t), asize, __ATOMIC_RELAXED);
   }
   /* no array part or t[asize] is not empty; check the hash part */
-  lua_assert(asize == 0 || !arraykeyisempty(t, asize));
+  lua_assert(asize == 0 || !arraykeyisempty(t, asize, integers));
   if (isdummy(t) || hashkeyisempty(t, asize + 1))
     return asize;  /* 'asize + 1' is empty */
   else  /* 'asize + 1' is also non empty */
@@ -4051,6 +4101,20 @@ static int readsequence (lua_State *L, Table *table, uint64_t *sequence) {
   return availableread(L, table, *sequence);
 }
 
+l_sinline int readarrayinteger (Table *table, const Value *cell, TValue *result,
+                                  lu_byte *tag, uint64_t sequence) {
+  lua_Integer integer;
+  if (!luaH_samelayout(table, sequence)) return 0;
+  integer = luaH_partintload(cell);
+  if (integer == LUA_PART_FROZEN) return 0;
+  if (luaH_arrayintpresent(integer)) {
+    setivalue(result, integer);
+    *tag = LUA_VNUMINT;
+  }
+  else *tag = LUA_VEMPTY;
+  return 1;
+}
+
 l_sinline int readslot (global_State *g, lua_State *L, Table *table,
                         const LuaTableSlot *slot, uint64_t sequence,
                         TValue *result, lu_byte *tag) {
@@ -4064,6 +4128,9 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
     *tag = LUA_VABSTKEY;
     return 1;
   }
+  if ((sequence & LUA_TABLE_INTEGER_ARRAY) &&
+      slot->part == NULL && slot->node == NULL)
+    return readarrayinteger(table, slot->payload, result, tag, sequence);
   if (slot->tag == NULL) {
     lua_Integer integer = luaH_partintload(slot->payload);
     if (integer == LUA_PART_FROZEN || !luaH_samelayout(table, sequence)) return 0;
@@ -4555,6 +4622,11 @@ int luaH_trygetsharedint (lua_State *L, Table *t, lua_Integer key, TValue *res,
   array = luaH_readarray(t);
   index = retainedarrayindex(array, key);
   if (index == 0) return readsharedinthash(L, t, key, res, tag, sequence);
+  if (sequence & LUA_TABLE_INTEGER_ARRAY) {
+    if (!readarrayinteger(t, array - index, res, tag, sequence)) return 0;
+    if (*tag == LUA_VEMPTY) *tag = finishsharedread(L, t, res, *tag, sequence);
+    return 1;
+  }
   if (!luaH_readvalue(G(L), array - index, arraytag(array, index - 1),
                       &value, sequence) || !luaH_samelayout(t, sequence)) return 0;
   found = rawtt(&value);
@@ -4725,7 +4797,13 @@ lua_Unsigned luaH_getn (lua_State *L, Table *t) {
   if (result != 0) return result;
   if (emptyborder(L, t)) return 0;
   luaA_begin(L, obj2gco(t), &scope);
-  result = rawgetn(L, t);
+  /* A previously admitted insertion may fill the last hole we observed.
+  ** Deletions are drained by layout ownership, so a present lower bound
+  ** remains present while we recheck its successor. */
+  do {
+    result = rawgetn(L, t);
+  } while (luaH_integerarray(t) && result < t->asize &&
+           !arraykeyisempty(t, cast_uint(result) + 1, 1));
   luaA_end(L, &scope);
   return result;
 }

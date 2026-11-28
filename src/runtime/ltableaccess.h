@@ -228,6 +228,12 @@ l_sinline unsigned luaH_cachedborder (lua_State *L, Table *table, int nometa) {
   size = arrayheader(array)->size;
   if (__atomic_load_n(&arrayheader(array)->hint, __ATOMIC_RELAXED) != size)
     return 0;
+  if (layout & LUA_TABLE_INTEGER_ARRAY) {
+    lua_Integer integer;
+    if (!luaH_samelayout(table, layout)) return 0;
+    integer = luaH_partintload(arrayval(array, size - 1));
+    return luaH_arrayintpresent(integer) && luaH_samelayout(table, layout) ? size : 0;
+  }
   tag = __atomic_load_n(arraytag(array, size - 1), __ATOMIC_ACQUIRE);
   if (!tagisempty(tag) &&
       (!(tag & BIT_ISCOLLECTABLE) || luaH_strongaccess(L, table)) &&
