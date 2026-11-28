@@ -129,6 +129,42 @@ static void check_sparse_value(lua_State *L) {
   lua_pop(L, 2);
 }
 
+static void check_prefilled_hash(lua_State *L, lua_Integer step) {
+  lua_State *reader;
+  Table *table;
+  unsigned count = 0;
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 0);
+  table = (Table *)lua_topointer(L, 1);
+  for (lua_Integer i = 1; i <= 4096; ++i)
+    put(L, -i * step, i);
+  require(luaH_hashparts(table) == LUA_HASH_PARTS);
+  require(luaH_partintegers(table, partition(-step)) != NULL);
+  lua_pushnil(L);
+  while (lua_next(L, 1) != 0) {
+    lua_Integer key = lua_tointeger(L, -2);
+    require(key < 0 && key % step == 0);
+    require(lua_tointeger(L, -1) == -key / step);
+    lua_pop(L, 1);
+    put(L, key, -key / step + 1);
+    ++count;
+  }
+  require(count == 4096);
+  put(L, INT32_MIN, 12);
+  put(L, 0, 89);
+  reader = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, reader, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (lua_Integer i = 1; i <= 4096; ++i)
+    check(reader, -i * step, i + 1);
+  check(reader, INT32_MIN, 12);
+  check(reader, 0, 89);
+  put(reader, -step, LUA_MAXINTEGER);
+  check(L, -step, LUA_MAXINTEGER);
+  lua_pop(reader, 1);
+}
+
 static int reject_insert(lua_State *L) {
   probe.deny_after = probe.deny_count;
   put(L, probe.denied_key, -probe.denied_key);
@@ -149,7 +185,7 @@ static void reject(lua_State *L, lua_Integer key, unsigned allocation) {
 
 static void *hold_writer(void *unused) {
   (void)unused;
-  put(probe.first, -1, 7000);
+  put(probe.first, -1, LUA_MAXINTEGER);
   return NULL;
 }
 
@@ -212,7 +248,7 @@ static void *grow_partition(void *unused) {
     lua_pushnil(probe.second);
     lua_rawseti(probe.second, 1, index);
   }
-  check(probe.second, -1, 7000);
+  check(probe.second, -1, LUA_MAXINTEGER);
   require(pthread_mutex_lock(&probe.mutex) == 0);
   probe.finished = 1;
   require(pthread_cond_broadcast(&probe.changed) == 0);
@@ -560,7 +596,7 @@ int main(int argc, char **argv) {
   pthread_t first, second, same, layout;
   struct timespec deadline;
   unsigned oldsize, total = 657;
-  lua_Integer key, empty_slot;
+  lua_Integer key, empty_slot, peer = -1024;
   require(argc == 2);
   require(L != NULL);
   probe.main = L;
@@ -597,6 +633,7 @@ int main(int argc, char **argv) {
   require(directory != NULL);
   require(probe.table->asize == 0);
   probe.first_part = luaH_part(directory, partition(-1));
+  put(L, -1, LUA_MAXINTEGER);
   empty_slot = luaH_indexfrompart(partition(-1), 2);
   for (unsigned i = 1; i <= 4; ++i)
     put(L, luaH_indexfrompart(partition(-1), i), i);
@@ -624,6 +661,12 @@ int main(int argc, char **argv) {
     require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
             0);
   require(pthread_mutex_unlock(&probe.mutex) == 0);
+  while (partition(peer) != partition(-1))
+    --peer;
+  put(L, peer, 7000);
+  check(L, peer, 7000);
+  put(L, peer, 7002);
+  check(L, peer, 7002);
   {
     TValue index, value;
     setivalue(&index, empty_slot);
@@ -671,6 +714,8 @@ int main(int argc, char **argv) {
   require(pthread_join(same, NULL) == 0 && probe.same_done);
   require(pthread_join(layout, NULL) == 0 && probe.layout_done);
   probe.first_part = NULL;
+  lua_pushnil(L);
+  lua_rawseti(L, 1, peer);
   for (unsigned i = 1; i <= 4; ++i) {
     lua_pushnil(L);
     lua_rawseti(L, 1, luaH_indexfrompart(partition(-1), i));
@@ -687,7 +732,7 @@ int main(int argc, char **argv) {
     unsigned filled = 0;
     for (unsigned i = 0; i < size; ++i)
       filled += !isempty(gval(nodes + i));
-    key = -16384;
+    key = -((lua_Integer)1 << 40);
     for (; filled < size; --key) {
       if (partition(key) == probe.part) {
         put(L, key, -key);
@@ -703,6 +748,29 @@ int main(int argc, char **argv) {
     check(L, key, -key);
     ++total;
   }
+  {
+    unsigned part = partition(-1);
+    LuaIntHash *integers = luaH_partintegers(probe.table, part);
+    uintptr_t image = (uintptr_t)integers;
+    unsigned limit = integers->size - integers->size / 4;
+    key = -262144;
+    while (integers->used < limit) {
+      if (partition(key) == part) {
+        put(L, key, -key);
+        ++total;
+      }
+      --key;
+    }
+    while (partition(key) != part)
+      --key;
+    reject(L, key, 1);
+    require(luaH_partintegers(probe.table, part) == integers);
+    check(L, -1, 7001);
+    put(L, key, -key);
+    require((uintptr_t)luaH_partintegers(probe.table, part) != image);
+    check(L, key, -key);
+    ++total;
+  }
   lua_pushinteger(L, total);
   lua_setglobal(L, "expected");
   lua_pushvalue(L, 1);
@@ -711,17 +779,24 @@ int main(int argc, char **argv) {
          "assert((k<0 and (v==-k or k==-1 and v==7001)) or "
          "(k>=(1<<40) and k<(1<<41) and k==v)); count=count+1 end; "
          "assert(count==expected and t[-257.0]==257); "
+         "count=0; for k,v in pairs(t) do count=count+1; "
+         "if k==-2 then t[k]={v} end end; "
+         "assert(count==expected and t[-2][1]==2); t[-2]=2; "
          "for i=1,200 do t[i]=i end; assert(#t==200 and t[-1]==7001); "
          "local mt={__newindex=function(o,k,v) rawset(o,k,v+1) end}; "
          "setmetatable(t,mt); t['missing']=9; assert(t.missing==10); "
+         "t[-999999]=9; assert(t[-999999]==10); "
+         "t[-999999]=9; assert(t[-999999]==9); t[-999999]=nil; "
          "t[19]=nil; t[19]=9; assert(t[19]==10); t[19]=19; "
          "t[math.maxinteger]=7; assert(t[math.maxinteger]==8); "
          "t[math.maxinteger]=9; assert(t[math.maxinteger]==9); "
          "mt.__newindex=nil; mt.__mode='v'; "
          "for i=1,200 do t['weak'..i]={i} end; "
+         "t[-3]={}; "
          "local keep=t.weak1; collectgarbage('collect'); "
          "collectgarbage('collect'); "
-         "assert(keep and t.weak1==keep and t.weak2==nil and t[-1]==7001); "
+         "assert(keep and t.weak1==keep and t.weak2==nil and t[-3]==nil and "
+         "t[-1]==7001); "
          "mt.__mode='k'; local k={}; t[k]={k}; "
          "collectgarbage('collect'); assert(t[k][1]==k); "
          "k=nil; collectgarbage('collect'); collectgarbage('collect'); "
@@ -741,6 +816,8 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
+  check_prefilled_hash(L, 1);
+  check_prefilled_hash(L, 65537);
 done:
   lua_close(L);
   require(pthread_cond_destroy(&probe.changed) == 0);

@@ -319,12 +319,7 @@ void luaA_setmetatable (lua_State *L, const TValue *object, Table *mt) {
     }
     if (mt != NULL) luaA_publish(L, owner, &rooted_mt.value);
     luaC_prewriteptr(L, luaA_objectmeta(object), mt);
-    if (ttistable(object)) {
-      Table *table = hvalue(object);
-      if (gettableflags(table) & LUA_TABLE_STRING_INDEX)
-        luaA_invalidatestringindex(L, table);
-      __atomic_store_n(&table->metatable, mt, __ATOMIC_RELEASE);
-    }
+    if (ttistable(object)) luaH_storemetatable(L, hvalue(object), mt);
     else luaA_storeudatameta(uvalue(object), mt);
     if (mt) {
       luaC_objbarrier(L, gcvalue(object), mt);

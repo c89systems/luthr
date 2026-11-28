@@ -132,6 +132,32 @@ static int scanarray (lua_State *L, LuaTraceWork *work, Table *table,
   return 1;
 }
 
+static int scanintvalues (lua_State *L, LuaTraceWork *work, Table *table,
+                           const LuaHashPart *part, unsigned partition,
+                           LuaIntHash *hash) {
+  const TValue *values = luaH_intvalues(hash);
+  unsigned i = 0;
+  if (values == NULL) return 1;
+  while (i < hash->size) {
+    GCObject *edges[TRACE_SLOTS];
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+    unsigned end = i + TRACE_SLOTS, count = 0;
+    if ((layout | revision) & 1) return 0;
+    if (luaH_partintegers(table, partition) != hash) return 0;
+    if (end > hash->size) end = hash->size;
+    for (; i < end; ++i) {
+      if (__atomic_load_n(&values[i].tt_, __ATOMIC_ACQUIRE) & BIT_ISCOLLECTABLE)
+        edges[count++] = __atomic_load_n(&val_(&values[i]).gc, __ATOMIC_ACQUIRE);
+    }
+    if (__atomic_load_n(&part->version, __ATOMIC_ACQUIRE) != revision ||
+        !luaH_samelayout(table, layout)) return 0;
+    luaC_traceedges(work, edges, count);
+    if (luaW_stopped(&G(L)->world)) return 0;
+  }
+  return 1;
+}
+
 int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
   Table view, *metatable;
   Table *keys;
@@ -194,7 +220,10 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
     if (i != 0) {
       const LuaPartArray *array = __atomic_load_n(&part->array, __ATOMIC_ACQUIRE);
       unsigned block, count = luaH_partblocks(luaH_partcapacity(array));
+      LuaIntHash *integers = references ? NULL :
+        __atomic_load_n(&directory->integers[i - 1], __ATOMIC_ACQUIRE);
       view.node = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
+      if (!scanintvalues(L, work, table, part, i, integers)) return 0;
       for (block = 0; block < count; ++block) {
         Value *slots = luaH_partblockview(array, block);
         if (luaH_partinteger(slots)) continue;

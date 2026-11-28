@@ -107,6 +107,12 @@ void luaC_traceview (lua_State *L, const Table *view) {
     if (p != 0) {
       unsigned block;
       Value *array;
+      LuaIntHash *hash = luaH_partintegers(view, p);
+      const TValue *values = luaH_intvalues(hash);
+      if (values != NULL) {
+        unsigned i;
+        for (i = 0; i < hash->size; ++i) luaC_tracevalue(L, &values[i]);
+      }
       for (block = 0; (array = luaH_arrayblock(view, p, block)) != NULL; ++block)
         traceviewarray(L, array, 0, luaH_arraycapacity(array));
     }
@@ -359,6 +365,18 @@ void luaC_prepareweak (lua_State *L, Table *table) {
     if (keys == NULL && (pending & 1)) {
       unsigned block;
       Value *array;
+      LuaIntHash *hash = luaH_partintegers(table, p);
+      TValue *values = luaH_intvalues(hash);
+      if (values != NULL) {
+        for (i = 0; i < hash->size; ++i) {
+          if (iscollectable(&values[i]) && weakdead(L, gcvalue(&values[i]))) {
+            uint64_t word = __atomic_load_n(&hash->slots[i], __ATOMIC_ACQUIRE);
+            __atomic_store_n(&values[i].tt_, LUA_VNIL, __ATOMIC_RELEASE);
+            __atomic_store_n(&hash->slots[i], LUA_IHASH_DEAD | LUA_IHASH_SEAL |
+                             cast(uint32_t, word), __ATOMIC_RELEASE);
+          }
+        }
+      }
       for (block = 0; (array = luaH_arrayblock(table, p, block)) != NULL; ++block) {
         unsigned size = luaH_arraycapacity(array);
         for (i = 0; i < size; i++) {

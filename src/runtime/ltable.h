@@ -256,6 +256,84 @@ enum {
   LUA_HASH_WRITING = 1,
   LUA_HASH_WAITING = 2
 };
+
+/* Sparse integer keys have an atomic index in partitioned hashes. An
+** optional TValue tail holds values outside the compact range. */
+typedef struct LuaIntHash {
+  unsigned size;
+  unsigned used;
+  unsigned wide;
+  uint64_t slots[];
+} LuaIntHash;
+
+_Static_assert(offsetof(LuaIntHash, slots) == sizeof(LuaIntHash), "integer cells");
+_Static_assert(_Alignof(TValue) <= _Alignof(uint64_t), "integer value tail");
+
+l_sinline TValue *luaH_intvalues (const LuaIntHash *hash) {
+  return hash != NULL && hash->wide
+    ? cast(TValue *, cast(uintptr_t, hash->slots + hash->size)) : NULL;
+}
+
+l_sinline TValue *luaH_intpayload (const LuaIntHash *hash, const uint64_t *slot) {
+  lua_assert(hash->wide);
+  return luaH_intvalues(hash) + (slot - hash->slots);
+}
+
+#define LUA_IHASH_KIND  (UINT64_C(3) << 61)
+#define LUA_IHASH_VALUE (UINT64_C(1) << 61)
+#define LUA_IHASH_WIDE  (UINT64_C(2) << 61)
+#define LUA_IHASH_DEAD  (UINT64_C(3) << 61)
+#define LUA_IHASH_SEAL  (UINT64_C(1) << 63)
+
+l_sinline int luaH_intkey (lua_Integer key) {
+  return key <= 0 && key >= INT32_MIN;
+}
+
+l_sinline lua_Integer luaH_intkeyof (uint64_t word) {
+  return cast(int32_t, word);
+}
+
+l_sinline lua_Integer luaH_intvalueof (uint64_t word) {
+  return cast(int64_t, word << 3) >> 35;
+}
+
+l_sinline uint64_t luaH_intword (lua_Integer key, const TValue *value) {
+  const lua_Integer limit = INT64_C(1) << 28;
+  lua_Integer number;
+  if (!ttisinteger(value)) return 0;
+  number = ivalue(value);
+  if (number < -limit || number >= limit) return 0;
+  return LUA_IHASH_VALUE | cast(uint32_t, key) |
+    ((cast(uint64_t, number) & ((UINT64_C(1) << 29) - 1)) << 32);
+}
+
+/* Use the rank within the partition. Disperse groups rather than individual
+** keys so a dense run from one worker keeps its neighboring cells together.
+** For nonpositive 32-bit keys, the upper 32 bits of the partition hash are
+** either zero or a common multiple of fifteen. */
+l_sinline unsigned luaH_intbucket (unsigned size, lua_Integer key) {
+  uint64_t bits = l_castS2U(key);
+  uint32_t rank = cast(uint32_t, bits ^ (bits >> 16)) / (LUA_HASH_PARTS - 1);
+  uint32_t group = rank >> 3;
+  group ^= group >> 11;
+  group *= UINT32_C(0x9e3779b9);
+  return ((group << 3) | (rank & 7u)) & (size - 1);
+}
+
+/* Deletion retains the exact key for 'next'. An empty slot terminates the
+** probe. Only growth can discard a tombstone. */
+l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
+                                    uint64_t *word) {
+  unsigned i, index = luaH_intbucket(hash->size, key);
+  for (i = 0; i < hash->size; ++i) {
+    uint64_t *slot = &hash->slots[index];
+    *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!(*word & LUA_IHASH_KIND) || luaH_intkeyof(*word) == key) return slot;
+    index = (index + 1) & (hash->size - 1);
+  }
+  *word = 0;
+  return NULL;
+}
 /* Growth appends blocks without moving published slots. A retained directory
 ** keeps its original bound. A type change can replace one integer block. */
 typedef struct LuaPartArray {
@@ -279,6 +357,7 @@ typedef struct LuaHashPart {
 
 typedef struct LuaHashDirectory {
   LuaHashPart parts[LUA_HASH_PARTS - 1];
+  LuaIntHash *integers[];  /* absent from the registry directory */
 } LuaHashDirectory;
 _Static_assert(_Alignof(LuaHashDirectory) >= 8, "hash directory image tags");
 
@@ -290,6 +369,7 @@ enum { LUA_NEXT_PROBE_LIMIT = 128 };
 typedef struct LuaHashCursor {
   Node *nodes;
   const LuaPartArray *array;
+  LuaIntHash *integers;
   const LuaHashPart *part;
   uint64_t version;
   unsigned partition, index;
@@ -304,6 +384,12 @@ l_sinline LuaHashDirectory *luaH_hashdir (const Node *image) {
 l_sinline int luaH_isrefdir (const Node *image) {
   return (cast(uintptr_t, image) & LUA_HASH_DIRECTORY_MASK)
          == LUA_HASH_DIRECTORY_MASK;
+}
+
+l_sinline LuaIntHash *luaH_partintegers (const Table *table, unsigned part) {
+  Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  return part != 0 && !luaH_isrefdir(image) ? __atomic_load_n(
+    &luaH_hashdir(image)->integers[part - 1], __ATOMIC_ACQUIRE) : NULL;
 }
 
 /* The directory is retained by the reader's storage epoch. */
@@ -339,6 +425,7 @@ l_sinline Node *luaH_hashnodes (const Table *table, unsigned index) {
 
 LUAI_FUNC l_mem luaH_tablework (const Table *);
 LUAI_FUNC l_mem luaH_arrayslots (const Table *);
+LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 
 
 

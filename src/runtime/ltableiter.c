@@ -103,6 +103,32 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
     index = start + length;
   }
   index -= capacity;
+  if (cursor->integers != NULL) {
+    LuaIntHash *hash = cursor->integers;
+    unsigned available = index < hash->size ? hash->size - index : 0;
+    count = available < *budget ? available : *budget;
+    end = index + count;
+    for (; index < end; ++index) {
+      uint64_t word = __atomic_load_n(&hash->slots[index], __ATOMIC_ACQUIRE);
+      uint64_t kind = word & LUA_IHASH_KIND;
+      TValue value;
+      if (kind == LUA_IHASH_VALUE) {
+        setivalue(&value, luaH_intvalueof(word));
+      }
+      else if (kind == LUA_IHASH_WIDE) {
+        const TValue *wide = luaH_intpayload(hash, &hash->slots[index]);
+        luaH_readvalue(G(L), &val_(wide), &wide->tt_, &value, 0);
+      }
+      else continue;
+      if (!cursorvalid(cursor) || !luaH_samelayout(t, layout) || isempty(&value))
+        return -1;
+      setivalue(key, luaH_intkeyof(word));
+      return emitnext(L, key, result, &value);
+    }
+    *budget -= count;
+    if (index < hash->size || !cursorvalid(cursor)) return -1;
+    index -= hash->size;
+  }
   count = size - index < *budget ? size - index : *budget;
   end = index + count;
   for (; index < end; index++) {
@@ -151,6 +177,7 @@ static int __attribute__((noinline)) nexttableview (lua_State *L, Table *t,
     if (dir != NULL) {
       cursor.partition = 1;
       if (!luaH_cursorpart(&cursor, dir)) return -1;
+      cursor.integers = luaH_partintegers(t, cursor.partition);
     }
   }
   else if (!luaH_hashresume(t, dir, key, layout, &cursor)) return -1;
@@ -163,6 +190,7 @@ static int __attribute__((noinline)) nexttableview (lua_State *L, Table *t,
       return luaH_samelayout(t, layout) ? 0 : -1;
     cursor.index = 0;
     if (!luaH_cursorpart(&cursor, dir)) return -1;
+    cursor.integers = luaH_partintegers(t, cursor.partition);
   }
 }
 
