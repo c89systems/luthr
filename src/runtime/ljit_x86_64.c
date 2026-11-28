@@ -328,6 +328,14 @@ static int gettable (lua_State *L, TValue *dst, const TValue *table,
   return 1;
 }
 
+static int getloopindex (lua_State *L, TValue *dst, const TValue *table,
+                          const TValue *key, const LuaHashBorrow *borrow) {
+  if (ttistable(table) &&
+      luaH_tryloopget(L, hvalue(table), key, dst, borrow))
+    return 1;
+  return gettable(L, dst, table, key);
+}
+
 static int getinteger (lua_State *L, TValue *dst, const TValue *table,
                        lua_Integer key) {
   TValue result;
@@ -383,6 +391,22 @@ static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return 1;
 }
 
+static int comparevalues (const TValue *left, const TValue *right);
+
+#if !defined(HARDSTACKTESTS)
+/* This form returns no values and cannot allocate or run user code. A
+** miss resumes the untranslated CALL with the original operands. */
+static int tryloopassert (lua_State *L, StkId func) {
+  if (!checktag(s2v(func), LUA_VBCF) ||
+      bcfindex(s2v(func)) != LUA_LEAF_ASSERT || l_isfalse(s2v(func + 1)) ||
+      gethookmask(L) || L->ci->u.l.captures != 0 ||
+      L->policy != NULL || luaTK_hasstops(L))
+    return 0;
+  L->top.p = func;
+  return 1;
+}
+#endif
+
 static int gettabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
                      const TValue *key) {
   TValue table;
@@ -393,7 +417,7 @@ static int gettabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
 /* A write may request a nursery poll. Charge the instruction first and
 ** restore the budget on a side exit only if the barrier left it alone. */
 static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
-                     TValue *value, int record, LuaHashWrite *borrow) {
+                     TValue *value, int record, LuaHashBorrow *borrow) {
   unsigned budget = L->poll_remaining--;
   if (ttistable(receiver)) {
     Table *table = hvalue(receiver);
@@ -409,7 +433,7 @@ static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
 }
 
 static int setindex (lua_State *L, const TValue *receiver, const TValue *key,
-                     TValue *value, LuaHashWrite *borrow) {
+                     TValue *value, LuaHashBorrow *borrow) {
   unsigned budget = L->poll_remaining--;
   if (ttistable(receiver) && luaH_tryloopset(L, hvalue(receiver), key, value, borrow))
     return 1;
@@ -523,7 +547,11 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       }
       else {
         argument(e, 1, c);
-        call(e, cast(uintptr_t, gettable), 1);
+        if (e->table_writes) {
+          emit(e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
+          call(e, cast(uintptr_t, getloopindex), 1);
+        }
+        else call(e, cast(uintptr_t, gettable), 1);
       }
   }
 }
@@ -531,7 +559,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
 /* Table-write loops own a borrow record on their native stack. A call that
 ** can drop admission discards the borrowed address before entering C. */
 static void forgethash (Emitter *e) {
-  _Static_assert(offsetof(LuaHashWrite, table) == 0,
+  _Static_assert(offsetof(LuaHashBorrow, table) == 0,
                  "the first borrow word is its validity guard");
   if (e->table_writes) emit(e, 0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0);
 }
@@ -592,6 +620,26 @@ static void writefield (Emitter *e, const Proto *p, int pc,
   call(e, cast(uintptr_t, setfield), 1);
 }
 
+static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+unsigned char *equalitybranch (Emitter *e, const Proto *p, Instruction ins) {
+  unsigned a = GETARG_A(ins), b = GETARG_B(ins);
+  OpCode op = GET_OPCODE(ins);
+  if (op == OP_EQK && ttisnil(&p->k[b])) {
+    charge(e);
+    comparetag(e, a, LUA_VNIL);
+    return branch(e, GETARG_k(ins) ? EQUAL : NOT_EQUAL);
+  }
+  argument(e, 7, a);
+  if (op == OP_EQ) argument(e, 6, b);
+  else immediate(e, 6, cast(uintptr_t, &p->k[b]));
+  call(e, cast(uintptr_t, comparevalues), 0);
+  emit(e, 0x85, 0xc0);  /* test eax, eax */
+  exitif(e, NEGATIVE);
+  charge(e);
+  emit(e, 0x85, 0xc0);
+  return branch(e, GETARG_k(ins) ? NOT_EQUAL : EQUAL);
+}
+
 
 static void checkintegerloop (Emitter *e, unsigned control) {
   for (unsigned i = 0; i < 3; i++) {
@@ -628,10 +676,10 @@ static void preserveregisters (Emitter *e) {
 
 static void entryframe (Emitter *e) {
   preserveregisters(e);
-  _Static_assert(sizeof(LuaHashWrite) % 16 == 0 && sizeof(LuaHashWrite) < 128,
+  _Static_assert(sizeof(LuaHashBorrow) % 16 == 0 && sizeof(LuaHashBorrow) < 128,
                  "the borrow record must keep call alignment");
   if (e->table_writes) {
-    emit(e, 0x48, 0x83, 0xec, sizeof(LuaHashWrite));  /* sub rsp, size */
+    emit(e, 0x48, 0x83, 0xec, sizeof(LuaHashBorrow));  /* sub rsp, size */
     forgethash(e);
   }
   emit(e, 0x49, 0x89, 0xfc);        /* r12 = frame */
@@ -643,7 +691,7 @@ static void entryframe (Emitter *e) {
 static void leaveframe (Emitter *e) {
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
   if (e->table_writes)
-    emit(e, 0x48, 0x83, 0xc4, sizeof(LuaHashWrite));  /* add rsp, size */
+    emit(e, 0x48, 0x83, 0xc4, sizeof(LuaHashBorrow));  /* add rsp, size */
   emit(e, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
 }
 
@@ -801,12 +849,24 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_LOADTRUE: case OP_LOADFALSE:
         moveorload(&e, p, ins);
         break;
+      case OP_LFALSESKIP:
+        storetag(&e, a, LUA_VFALSE);
+        charge(&e);
+        jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
+        continue;
       case OP_UNM:
         negate(&e, a, b);
         break;
       case OP_GETFIELD:
         readfield(&e, p, pc, a, b, c);
         continue;
+      case OP_EQ: case OP_EQK: {
+        unsigned char *patch = equalitybranch(&e, p, ins);
+        ++pc;  /* the comparison's following JMP */
+        jumps[njumps++] = (NativeJump){patch,
+          cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc]))};
+        continue;
+      }
       case OP_TEST: case OP_TESTSET: {
         unsigned source = op == OP_TESTSET ? b : a;
         int truthy = GETARG_k(ins);
@@ -833,8 +893,16 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         continue;
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
-        uintptr_t publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
-        lua_assert(!e.table_writes);  /* loop entry validation excludes stores */
+        uintptr_t publish;
+        if (!(site->flags & LUA_LOOP_BOUNDED)) {
+          lua_assert(b == 2 && c == 1);
+          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+          argument(&e, 6, a);
+          call(&e, cast(uintptr_t, tryloopassert), 1);
+          charge(&e);
+          continue;
+        }
+        publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);

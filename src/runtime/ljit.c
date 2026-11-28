@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -28,6 +29,27 @@ static int validconstant (const Proto *p, int index, int key) {
   return index < p->sizek && (!key || ttisshrstring(&p->k[index]));
 }
 
+/* Only consider a leaf guard when the callee was loaded by name inside
+** the loop. The guard still checks the live value after any rebinding. */
+l_sinline int assertcall (const Proto *p, int start, int pc, Instruction call) {
+  unsigned reg = GETARG_A(call);
+  if (GETARG_B(call) != 2 || GETARG_C(call) != 1) return 0;
+  while (--pc >= start) {
+    Instruction load = p->code[pc];
+    OpCode op = GET_OPCODE(load);
+    if (GETARG_A(load) == reg && testAMode(op)) {
+      unsigned k;
+      TString *name;
+      if (op != OP_GETTABUP) return 0;
+      k = GETARG_C(load);
+      if (!validconstant(p, k, 1)) return 0;
+      name = tsvalue(&p->k[k]);
+      return name->shrlen == 6 && memcmp(getshrstr(name), "assert", 6) == 0;
+    }
+  }
+  return 0;
+}
+
 /* A straight-line body keeps its real Lua registers and exits at the next
 ** original instruction on a failed guard. A loop can run in a frame that
 ** has captures when none of its instructions access the captured slots. */
@@ -35,8 +57,9 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
                        unsigned *dispatch) {
   Instruction branch = p->code[end];
   int span, start, pc, control, resultcall = -1;
-  unsigned fields = 0, calls = 0, computes = 0, stackonly = 1;
+  unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
+  unsigned first;
   uint64_t entries = 0, targets = 0, openinputs = 0;
   if (GET_OPCODE(branch) != OP_FORLOOP || end + 1 >= p->sizecode) return -1;
   span = GETARG_Bx(branch);
@@ -47,8 +70,12 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
   if (control + 2 >= p->maxstacksize ||
       p->dispatch[end].opcode != OP_FORLOOP)
     return -1;
-  if (p->dispatch[start].opcode != cast_uint(GET_OPCODE(p->code[start])) &&
-      p->dispatch[start].opcode != LUA_PAIR_OP_MOVE_OP_MOVE)
+  first = p->dispatch[start].opcode;
+  if (first != cast_uint(GET_OPCODE(p->code[start])) &&
+      first != LUA_PAIR_OP_MOVE_OP_MOVE &&
+      first != LUA_PAIR_OP_GETUPVAL_OP_MOVE &&
+      first != LUA_PAIR_OP_GETUPVAL_OP_GETTABLE &&
+      first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE)
     return -1;
   for (pc = start; pc < end; pc++) {
     Instruction ins = p->code[pc];
@@ -63,6 +90,10 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
       return -1;
     switch (op) {
       case OP_LOADI: case OP_LOADF: case OP_LOADTRUE: case OP_LOADFALSE:
+        break;
+      case OP_LFALSESKIP:
+        if (pc + 2 > end) return -1;
+        targets |= UINT64_C(1) << (pc + 2 - start);
         break;
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
@@ -104,13 +135,16 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
             (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
              GETARG_B(p->code[pc + 1]) != 0)) return -1;
         calls++;
+        assertions += assertcall(p, start, pc, ins);
         if (GETARG_C(ins) != 1) resultcall = pc;
         break;
 #endif
-      case OP_TEST: case OP_TESTSET: case OP_JMP: {
+      case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET: case OP_JMP: {
         int target;
         if (op != OP_JMP) {
-          if ((op == OP_TESTSET && GETARG_B(ins) >= p->maxstacksize) ||
+          if (((op == OP_EQ || op == OP_TESTSET) &&
+               GETARG_B(ins) >= p->maxstacksize) ||
+              (op == OP_EQK && !validconstant(p, GETARG_B(ins), 0)) ||
               ++pc >= end || GET_OPCODE(p->code[pc]) != OP_JMP) return -1;
           targets |= UINT64_C(1) << (pc + 1 - start);
           ins = p->code[pc];
@@ -163,7 +197,7 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
   }
   entries |= UINT64_C(1) << (end - start);  /* the FORLOOP back edge */
   if (targets & (~entries | openinputs)) return -1;
-  if (calls && !stackonly) return -1;
+  if (calls != assertions && !stackonly) return -1;
   /* A forwarding loop only benefits from entering compiled code when its
   ** callee is native. Guard the leading move before entering the loop and
   ** preserve the ordinary paired dispatch when it holds a Lua function. */
@@ -298,8 +332,11 @@ void luaJ_lower (lua_State *L, Proto *p) {
     unsigned bounded, dispatch;
     int start = loopentry(p, pc, &bounded, &dispatch);
     if (start < 0) continue;
-    sites[count++] = (LuaLoopSite){ .pc = start, .words = cast_uint(pc - start + 1),
-                                   .flags = bounded ? LUA_LOOP_BOUNDED : 0 };
+    sites[count++] = (LuaLoopSite){
+      .pc = start, .words = cast_uint(pc - start + 1),
+      .flags = bounded ? LUA_LOOP_BOUNDED : 0,
+      .fallback = p->dispatch[start].opcode
+    };
     p->dispatch[start].opcode = dispatch;
   }
   p->loops = sites;

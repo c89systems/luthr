@@ -1956,13 +1956,12 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     goto *(&&L_cells + disptab[GET_OPCODE(i)]);
   }
   vmcase(LUA_NATIVE_LOOP) {
-    LuaLoopSite *site;
+    LuaLoopSite *site = luaJ_loopat(p, cast_int(ip - code));
     LuaLoopCode native;
     uintptr_t address;
     unsigned resume, control;
     if (l_unlikely(trap || gethookmask(L)))
       goto ordinaryloop;
-    site = luaJ_loopat(p, cast_int(ip - code));
     control = GETARG_A(ip[site->words - 1]);
     if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
@@ -2009,7 +2008,7 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     pc = ip + resume;
     vmbreak;
    ordinaryloop:
-    goto *(&&L_cells + disptab[GET_OPCODE(i)]);
+    goto *(&&L_cells + disptab[site->fallback]);
   }
   vmcase(LUA_CALL_FUNCTION_FIELD) {
 #if !defined(HARDSTACKTESTS)

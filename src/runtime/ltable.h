@@ -448,12 +448,12 @@ typedef struct LuaHashCell {
 
 /* A compiled burst borrows this slot only until its next safepoint.
 ** The version protects the meaning of the address, not its lifetime. */
-typedef struct LuaHashWrite {
+typedef struct LuaHashBorrow {
   Table *table;
   TString *name;
   LuaHashCell *cell;
   uint64_t layout;
-} LuaHashWrite;
+} LuaHashBorrow;
 
 l_sinline size_t luaH_hashcellstride (unsigned count) {
   return count <= 16 ? 64 : sizeof(LuaHashCell);
@@ -795,7 +795,9 @@ LUAI_FUNC int luaH_assignowned (lua_State *L, Table *t, const TValue *key,
 ** for ordinary rooted access; no encoded storage location escapes. */
 LUAI_FUNC int luaH_tryset (lua_State *, Table *, const TValue *, TValue *, int);
 LUAI_FUNC int luaH_tryloopset (lua_State *, Table *, const TValue *, TValue *,
-                               LuaHashWrite *);
+                               LuaHashBorrow *);
+LUAI_FUNC int luaH_tryloopget (lua_State *, Table *, const TValue *, TValue *,
+                               const LuaHashBorrow *);
 LUAI_FUNC int luaH_trytasksetshort (lua_State *, Table *, uint64_t,
                                      const TValue *, TValue *, int);
 LUAI_FUNC int luaH_trysetfield (lua_State *, Table *, const TValue *, TValue *, int);

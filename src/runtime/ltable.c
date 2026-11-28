@@ -4350,7 +4350,7 @@ int luaH_tryset (lua_State *L, Table *t, const TValue *key, TValue *value,
 ** Only the compiled caller needs this resolution, so ordinary assignments
 ** keep their original path through the shared setter. */
 static int __attribute__((noinline)) resolveloopfield (
-    Table *table, const TValue *key, LuaHashWrite *borrow) {
+    Table *table, const TValue *key, LuaHashBorrow *borrow) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaTableSlot slot = {0};
@@ -4370,7 +4370,7 @@ static int __attribute__((noinline)) resolveloopfield (
 }
 
 int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
-                      LuaHashWrite *borrow) {
+                      LuaHashBorrow *borrow) {
   TString *name;
   if (!ttisshrstring(key)) return luaH_tryset(L, t, key, value, 0);
   name = tsvalue(key);
@@ -4387,8 +4387,30 @@ int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
     }
   }
   else if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED)
-    *borrow = (LuaHashWrite){ .table = t, .name = name };
+    *borrow = (LuaHashBorrow){ .table = t, .name = name };
   return luaH_tryset(L, t, key, value, 0);
+}
+
+/* Reuse the address only. An independent load still sees writes from
+** another execution, and a layout change falls back to normal indexing. */
+int luaH_tryloopget (lua_State *L, Table *t, const TValue *key, TValue *result,
+                     const LuaHashBorrow *borrow) {
+  uint64_t word;
+  lu_byte tag;
+  if (borrow->table != t || borrow->cell == NULL ||
+      !ttisshrstring(key) || borrow->name != tsvalue(key))
+    return 0;
+  word = __atomic_load_n(&borrow->cell->word, __ATOMIC_ACQUIRE);
+  tag = cast_byte(word & LUA_HASH_CELL_TAG);
+  if (tag == 0 || !luaH_strongaccess(L, t) ||
+      !luaH_samelayout(t, borrow->layout))
+    return 0;
+  if (tag == LUA_VEMPTY) setnilvalue(result);
+  else {
+    luaH_unpackhash(word, result);
+    luaC_tracevalue(L, result);
+  }
+  return 1;
 }
 
 int luaH_trysetrecord (lua_State *L, Table *t, TString *key, unsigned index,

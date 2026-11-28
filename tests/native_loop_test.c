@@ -237,6 +237,65 @@ static void check_shared_hash_loop(lua_State *L) {
   require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
 }
 
+static void check_mixed_table_loop(lua_State *L) {
+  const LClosure *closure;
+  require(
+      luaL_dostring(
+          L,
+          "local function make(value, _ENV) "
+          "  return function(box, key, expected, n) "
+          "    for i=1,n do "
+          "      box[key]=value "
+          "      local observed=box[key] "
+          "      assert(observed==expected or observed==nil) "
+          "      box[key]=nil "
+          "    end "
+          "    return n "
+          "  end "
+          "end "
+          "local builtin=assert "
+          "local env={assert=builtin} "
+          "local box, value, alternate, key = {}, {}, {}, 'field' "
+          "local run=make(value, env) "
+          "assert(run(box,key,value,800)==800 and box[key]==nil) "
+          "assert(make(nil,env)(box,key,value,800)==800) "
+          "local comparisons=0 "
+          "setmetatable(value,{__eq=function(a,b) "
+          "  assert(rawequal(a,value) and rawequal(b,alternate)) "
+          "  comparisons=comparisons+1 "
+          "  if comparisons==13 then return coroutine.yield('eq') end "
+          "  return true "
+          "end}) "
+          "local co=coroutine.create(run) "
+          "local ok, result=coroutine.resume(co,box,key,alternate,300) "
+          "assert(ok and result=='eq' and rawequal(box[key],value)) "
+          "ok,result=coroutine.resume(co,true) "
+          "assert(ok and result==300 and comparisons==300 and box[key]==nil) "
+          "ok,result=pcall(run,box,key,false,20) "
+          "assert(not ok and result:match('assertion failed')) "
+          "assert(rawequal(box[key],value)) "
+          "local calls=0 "
+          "env.assert=function(flag) "
+          "  calls=calls+1; builtin(flag) "
+          "  if calls==1 then coroutine.yield('rebound') end "
+          "end "
+          "co=coroutine.create(run) "
+          "ok,result=coroutine.resume(co,box,key,value,300) "
+          "assert(ok and result=='rebound' and rawequal(box[key],value)) "
+          "ok,result=coroutine.resume(co) "
+          "assert(ok and result==300 and calls==300 and box[key]==nil) "
+          "env.assert=builtin "
+          "local events=0 "
+          "debug.sethook(function() events=events+1 end, '', 3) "
+          "result=run(box,key,value,20) "
+          "debug.sethook() "
+          "assert(result==20 and events>20) "
+          "return run") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+}
+
 static void check_parallel(lua_State *L) {
   enum { WIDTH = 4, WORK = 24000 };
   LuaSchedulerConfig config = {
@@ -1248,6 +1307,11 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
+  } else if (strcmp(argv[1], "mixed_table_incremental") == 0 ||
+             strcmp(argv[1], "mixed_table_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC
+                                                              : LUA_GCGEN);
+    check_mixed_table_loop(L);
   } else if (strcmp(argv[1], "indexed_incremental") == 0 ||
              strcmp(argv[1], "indexed_generational") == 0) {
     lua_gc(L,

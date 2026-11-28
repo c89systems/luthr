@@ -28,7 +28,8 @@ typedef struct LuaLoopSite {
   int pc;
   unsigned words;
   unsigned hits;
-  unsigned flags;
+  unsigned short flags;
+  unsigned short fallback;  /* interpreter dispatch at the loop's entry */
   uintptr_t entry;  /* atomic: cold, compiling, unavailable, or executable */
   void *allocation;  /* owns the executable bytes and their alignment pad */
   size_t allocsize;
