@@ -164,6 +164,79 @@ static void check_owned_row_fields(lua_State *L) {
   require(lua_tonumber(child, -1) == 245350.5);
 }
 
+static unsigned hash_polls, hash_reinsertions;
+
+static int reinsert_hash_field(lua_State *L) {
+  require(strcmp(luaL_checkstring(L, 2), "selected") == 0);
+  require(lua_rawgeti(L, 3, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 1);
+  lua_pop(L, 1);
+  lua_rawset(L, 1);
+  hash_reinsertions++;
+  return 0;
+}
+
+static int change_hash_layout(lua_State *L) {
+  require(strcmp(luaL_checkstring(L, 2), "poll") == 0);
+  if (++hash_polls == 128) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    require(lua_getfield(L, 3, "selected") == LUA_TTABLE);
+    require(lua_rawgeti(L, 4, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 2);
+    lua_settop(L, 3);
+    for (int i = 1; i <= 256; ++i) {
+      lua_pushinteger(L, i);
+      lua_rawseti(L, 3, i);
+    }
+    lua_pushnil(L);
+    lua_setfield(L, 3, "selected");
+    lua_newtable(L);
+    lua_pushcfunction(L, reinsert_hash_field);
+    lua_setfield(L, -2, "__newindex");
+    lua_setmetatable(L, 3);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+static void check_shared_hash_loop(lua_State *L) {
+  lua_State *child;
+  const LClosure *closure;
+  int results;
+  lua_createtable(L, 0, 4);
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "selected");
+  require(luaL_dostring(
+              L, "return function(box) "
+                 "  local key, first, second = 'selected', {1}, {2} "
+                 "  return function(probe) "
+                 "    for i=1,900 do "
+                 "      box[key]=first; box[key]=second; local ok=probe.poll "
+                 "    end "
+                 "    return box[key][1] "
+                 "  end "
+                 "end") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_call(L, 1, 1);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_xmove(L, child, 1);
+  lua_newuserdatauv(child, 1, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  require(lua_setiuservalue(child, 2, 1));
+  lua_newtable(child);
+  lua_pushcfunction(child, change_hash_layout);
+  lua_setfield(child, -2, "__index");
+  lua_setmetatable(child, 2);
+  require(lua_resume(child, L, 1, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) == 2);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(hash_polls == 900 && hash_reinsertions == 1);
+  require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
+}
+
 static void check_parallel(lua_State *L) {
   enum { WIDTH = 4, WORK = 24000 };
   LuaSchedulerConfig config = {
@@ -1170,6 +1243,11 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "owned_row_fields_incremental") == 0 ? LUA_GCINC
                                                                    : LUA_GCGEN);
     check_owned_row_fields(L);
+  } else if (strcmp(argv[1], "shared_hash_incremental") == 0 ||
+             strcmp(argv[1], "shared_hash_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
+                                                              : LUA_GCGEN);
+    check_shared_hash_loop(L);
   } else if (strcmp(argv[1], "indexed_incremental") == 0 ||
              strcmp(argv[1], "indexed_generational") == 0) {
     lua_gc(L,

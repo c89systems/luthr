@@ -341,9 +341,11 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   uintptr_t address;
   if (systempage <= 0 || systempage > JIT_CODE_LIMIT) return LUA_LOOP_UNAVAILABLE;
   page = cast_sizet(systempage);
-  /* Field reads include both the direct and native metamethod sequences. */
-  for (i = 0; i < site->words; i++)
-    estimate += GET_OPCODE(p->code[site->pc + i]) == OP_GETFIELD ? 176u : 112u;
+  /* These reads include both inlined snapshots and a handler for misses. */
+  for (i = 0; i < site->words; i++) {
+    OpCode op = GET_OPCODE(p->code[site->pc + i]);
+    estimate += (op == OP_GETFIELD || op == OP_GETUPVAL) ? 176u : 112u;
+  }
   codesize = ((estimate + page - 1) / page) * page;
   bytes = codesize + page - 1;
   if (!reservebytes(G(L), bytes)) return LUA_LOOP_UNAVAILABLE;

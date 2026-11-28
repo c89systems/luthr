@@ -3774,8 +3774,9 @@ static void __attribute__((noinline)) finishpublishedhash (
 
 /* A populated compact cell, an ordinary scalar or published table, and
 ** an inactive marker need neither graph promotion nor the generic barrier. */
-l_sinline int replacepublishedhash (lua_State *L, Table *table, LuaHashCell *cell,
-    TString *name, const TValue *value, uint64_t replacement, uint64_t layout) {
+l_sinline int __attribute__((always_inline)) replacepublishedhash (
+    lua_State *L, Table *table, LuaHashCell *cell, TString *name,
+    const TValue *value, uint64_t replacement, uint64_t layout) {
   global_State *g = G(L);
   GCObject *object = NULL;
   uint64_t old;
@@ -4343,6 +4344,51 @@ int luaH_tryset (lua_State *L, Table *t, const TValue *key, TValue *value,
     return sharedset(L, t, key, value, raw, NULL) > 0;
   }
   return sharing == cast(uintptr_t, L) && tryprivatewrite(L, t, key, value, raw, 0);
+}
+
+/* A lookup is worth repeating once a burst has used the same field twice.
+** Only the compiled caller needs this resolution, so ordinary assignments
+** keep their original path through the shared setter. */
+static int __attribute__((noinline)) resolveloopfield (
+    Table *table, const TValue *key, LuaHashWrite *borrow) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  LuaTableSlot slot = {0};
+  TString *name = tsvalue(key);
+  if ((layout & (LUA_TABLE_SPLIT_VALUES | 1)) != LUA_TABLE_SPLIT_VALUES ||
+      luaH_recordshape(nodes) != 0 || luaH_hashdir(nodes) != NULL ||
+      !(nodes->u.hashflags & LUA_HASH_CELLS) || !atomichashname(name) ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+      !probehash(table, nodes, key, ctb(LUA_VSHRSTR), layout,
+                 &slot, NULL, 0, HASH_WRITE) || slot.node == NULL ||
+      __atomic_load_n(&slot.node->u.key_tt, __ATOMIC_ACQUIRE) != ctb(LUA_VSHRSTR) ||
+      !luaH_samelayout(table, layout))
+    return 0;
+  borrow->cell = luaH_hashcell(nodes, slot.node);
+  borrow->layout = layout;
+  return 1;
+}
+
+int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
+                      LuaHashWrite *borrow) {
+  TString *name;
+  if (!ttisshrstring(key)) return luaH_tryset(L, t, key, value, 0);
+  name = tsvalue(key);
+  if (borrow->table == t && borrow->name == name) {
+    uint64_t word = luaH_packhash(value, name->hash);
+    if (word != 0 && !(gettableflags(t) &
+                      (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) &&
+        !luaW_stopped(&G(L)->world) &&
+        (borrow->cell != NULL || resolveloopfield(t, key, borrow))) {
+      if (replacepublishedhash(L, t, borrow->cell, name, value, word,
+                               borrow->layout))
+        return 1;
+      borrow->cell = NULL;
+    }
+  }
+  else if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED)
+    *borrow = (LuaHashWrite){ .table = t, .name = name };
+  return luaH_tryset(L, t, key, value, 0);
 }
 
 int luaH_trysetrecord (lua_State *L, Table *t, TString *key, unsigned index,

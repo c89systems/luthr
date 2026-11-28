@@ -15,13 +15,13 @@
 #include "lvm.h"
 
 /* r12 = frame, r13 = Lua registers, r14 = thread, ebx = side-exit PC.
-** Generated code accesses only the owning frame directly. Shared objects
-** always go through the same C accessors and barriers as the interpreter. */
+** Generated code uses the interpreter's publication protocol for shared
+** cell reads and its C accessors for operations with barriers. */
 typedef struct Emitter {
   unsigned char *next, *end;
   unsigned char *exits[384];
   unsigned nexits;
-  int failed;
+  int failed, table_writes;
 } Emitter;
 
 typedef struct NativeJump {
@@ -393,13 +393,15 @@ static int gettabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
 /* A write may request a nursery poll. Charge the instruction first and
 ** restore the budget on a side exit only if the barrier left it alone. */
 static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
-                     TValue *value, int record) {
+                     TValue *value, int record, LuaHashWrite *borrow) {
   unsigned budget = L->poll_remaining--;
   if (ttistable(receiver)) {
     Table *table = hvalue(receiver);
     if ((record >= 0 && luaH_trysetrecord(L, table, tsvalue(key),
                                          cast_uint(record), value)) ||
-        luaH_trysetfield(L, table, key, value, 0))
+        (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == cast(uintptr_t, L)
+          ? luaH_trysetfield(L, table, key, value, 0) :
+          luaH_tryloopset(L, table, key, value, borrow)))
       return 1;
   }
   if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
@@ -407,9 +409,9 @@ static int setfield (lua_State *L, const TValue *receiver, const TValue *key,
 }
 
 static int setindex (lua_State *L, const TValue *receiver, const TValue *key,
-                     TValue *value) {
+                     TValue *value, LuaHashWrite *borrow) {
   unsigned budget = L->poll_remaining--;
-  if (ttistable(receiver) && luaH_tryset(L, hvalue(receiver), key, value, 0))
+  if (ttistable(receiver) && luaH_tryloopset(L, hvalue(receiver), key, value, borrow))
     return 1;
   if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
   return 0;
@@ -441,18 +443,71 @@ static void indexarg (Emitter *e, unsigned reg, unsigned value) {
   word(e, value);
 }
 
+/* x86 loads are acquire loads. Use the wide shared cell's sequence and
+** integer checks exactly as in luaF_tryloadshared, committing the register
+** only after both have been validated. Keep this compilation-only routine
+** out of the section that precedes the runtime's hot text. */
+static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+void readupval (Emitter *e, unsigned a, unsigned b) {
+  unsigned char *slow[6], *done;
+  const unsigned sequence = offsetof(UpVal, sequence);
+  const unsigned integer = offsetof(UpVal, integer);
+  emit(e, 0x49, 0x83, 0xbc, 0x24);  /* cmp qword [frame + detached], 0 */
+  word(e, offsetof(LuaLoopFrame, detached));
+  emit(e, 0);
+  slow[0] = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [frame + closure] */
+  word(e, offsetof(LuaLoopFrame, closure));
+  emit(e, 0x48, 0x8b, 0x80);        /* mov rax, [rax + upval] */
+  word(e, offsetof(LClosure, upvals) + b * sizeof(UpVal *));
+  emit(e, 0x4c, 0x39, 0xb0);        /* cmp [rax + sharing], thread */
+  word(e, offsetof(UpVal, sharing));
+  slow[1] = branch(e, EQUAL);
+  emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
+  word(e, integer);
+  emit(e, 0);
+  slow[2] = branch(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8b, 0x88);        /* mov rcx, [rax + sequence] */
+  word(e, sequence);
+  emit(e, 0xf6, 0xc1, LUA_CELL_WRITING);  /* test cl, writing bit */
+  slow[3] = branch(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8b, 0x90);        /* mov rdx, [rax + payload] */
+  word(e, offsetof(UpVal, value) + offsetof(TValue, value_));
+  emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
+  word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
+  emit(e, 0x48, 0x39, 0x88);        /* cmp [rax + sequence], rcx */
+  word(e, sequence);
+  slow[4] = branch(e, NOT_EQUAL);
+  emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
+  word(e, integer);
+  emit(e, 0);
+  slow[5] = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x89, 0x95);        /* mov [r13 + slot], rdx */
+  word(e, slot(a));
+  emit(e, 0x45, 0x88, 0x85);        /* mov [r13 + tag], r8b */
+  word(e, tagoffset(a));
+  done = branch(e, 0);
+  for (unsigned i = 0; i < sizeof(slow) / sizeof(slow[0]); i++)
+    linkbranch(e, slow[i], e->next);
+  emit(e, 0x4c, 0x89, 0xe7);        /* rdi = frame */
+  argument(e, 6, a);
+  indexarg(e, 2, b);
+  call(e, cast(uintptr_t, getupval), 1);
+  linkbranch(e, done, e->next);
+}
+
 static void readtable (Emitter *e, const Proto *p, OpCode op,
                        unsigned a, unsigned b, unsigned c) {
   switch (op) {
-    case OP_GETTABUP: case OP_GETUPVAL:
+    case OP_GETUPVAL:
+      readupval(e, a, b);
+      break;
+    case OP_GETTABUP:
       emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
       argument(e, 6, a);          /* rsi = destination */
       indexarg(e, 2, b);          /* edx = upvalue number */
-      if (op == OP_GETUPVAL) call(e, cast(uintptr_t, getupval), 1);
-      else {
-        immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
-        call(e, cast(uintptr_t, gettabup), 1);
-      }
+      immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
+      call(e, cast(uintptr_t, gettabup), 1);
       break;
     default:
       emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
@@ -473,11 +528,20 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
   }
 }
 
+/* Table-write loops own a borrow record on their native stack. A call that
+** can drop admission discards the borrowed address before entering C. */
+static void forgethash (Emitter *e) {
+  _Static_assert(offsetof(LuaHashWrite, table) == 0,
+                 "the first borrow word is its validity guard");
+  if (e->table_writes) emit(e, 0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0);
+}
+
 static void readfield (Emitter *e, const Proto *p, unsigned pc,
                        unsigned a, unsigned b, unsigned c) {
   unsigned char *ordinary, *done;
   comparetag(e, b, ctb(LUA_VUSERDATA));
   ordinary = branch(e, NOT_EQUAL);
+  forgethash(e);
   emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
   argument(e, 6, b);          /* rsi = receiver */
   immediate(e, 2, cast(uintptr_t, &p->k[c]));
@@ -524,6 +588,7 @@ static void writefield (Emitter *e, const Proto *p, int pc,
   else argument(e, 1, c);
   emit(e, 0x41, 0xb8);  /* r8d = optional constructor field */
   word(e, cast_uint(luaV_recordfield(p, pc)));
+  emit(e, 0x49, 0x89, 0xe1);  /* r9 = borrowed hash record at rsp */
   call(e, cast(uintptr_t, setfield), 1);
 }
 
@@ -563,6 +628,12 @@ static void preserveregisters (Emitter *e) {
 
 static void entryframe (Emitter *e) {
   preserveregisters(e);
+  _Static_assert(sizeof(LuaHashWrite) % 16 == 0 && sizeof(LuaHashWrite) < 128,
+                 "the borrow record must keep call alignment");
+  if (e->table_writes) {
+    emit(e, 0x48, 0x83, 0xec, sizeof(LuaHashWrite));  /* sub rsp, size */
+    forgethash(e);
+  }
   emit(e, 0x49, 0x89, 0xfc);        /* r12 = frame */
   emit(e, 0x4d, 0x8b, 0xb4, 0x24);  /* mov r14, [r12 + thread] */
   word(e, offsetof(LuaLoopFrame, thread));
@@ -571,6 +642,8 @@ static void entryframe (Emitter *e) {
 
 static void leaveframe (Emitter *e) {
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
+  if (e->table_writes)
+    emit(e, 0x48, 0x83, 0xc4, sizeof(LuaHashWrite));  /* add rsp, size */
   emit(e, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
 }
 
@@ -702,6 +775,10 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned njumps = 0;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
+  for (pc = 0; pc < last; pc++) {
+    OpCode op = GET_OPCODE(body[pc]);
+    if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
+  }
   entryframe(&e);
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
@@ -757,6 +834,7 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
         uintptr_t publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
+        lua_assert(!e.table_writes);  /* loop entry validation excludes stores */
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);
@@ -796,9 +874,11 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         argument(&e, 2, b);
         if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, &p->k[c]));
         else argument(&e, 1, c);
+        emit(&e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
         call(&e, cast(uintptr_t, setindex), 1);
         continue;  /* charge is part of the call */
       case OP_NEWTABLE:
+        forgethash(&e);
         charge(&e);
         opcodepc(&e, pc + 2);
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
