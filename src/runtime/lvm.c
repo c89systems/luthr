@@ -1746,10 +1746,10 @@ static unsigned executecaptured (lua_State *L, Instruction i,
 }
 
 
-/* The linker and VM must see the same labels. GCC also needs distinct
-** dispatch sites to preserve the branch history of each opcode. */
+/* The relative dispatch table requires its labels in the same section.
+** Keep distinct dispatch sites to preserve each opcode's branch history. */
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, noclone, optimize("no-gcse", "no-crossjumping")))
+__attribute__((noinline, noclone, optimize("no-gcse", "no-crossjumping", "no-reorder-blocks-and-partition")))
 #else
 __attribute__((noinline))
 #endif
