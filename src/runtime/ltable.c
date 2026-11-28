@@ -3003,8 +3003,58 @@ static int __attribute__((noinline)) appendpartarray (lua_State *L, Table *table
   return 1;
 }
 
-/* A sorted run can start beyond the dense prefix. Promote its block once
-** the hash shows a run, then let that run open the next block directly.
+typedef struct LuaBlockMoves {
+  Node *nodes[LUA_PART_BLOCK_SIZE];
+  unsigned count;
+  unsigned run;
+} LuaBlockMoves;
+
+l_sinline int addblockmove (LuaBlockMoves *moves, Node *node,
+                            unsigned offset, unsigned trigger) {
+  if (!luaH_arrayintfits(gval(node))) return 0;
+  moves->nodes[moves->count++] = node;
+  moves->run += trigger - offset - 1 < LUA_PART_GROW_RUN - 1;
+  return 1;
+}
+
+/* Prove the run and collect the live entries in the same traversal. Scan
+** small hash images in storage order. In a large image probe only the keys
+** that can be present, with one hash fold for the entire aligned block. */
+static int blockmoves (const LuaHashPart *part, unsigned count, unsigned start,
+                       lua_Unsigned first, unsigned trigger,
+                       LuaBlockMoves *moves) {
+  Node *nodes = part->nodes;
+  unsigned lo, hi, i;
+  if (part->lasthashindex <= start ||
+      part->firsthashindex > start + LUA_PART_BLOCK_SIZE)
+    return trigger == 0;
+  lo = part->firsthashindex > start ? part->firsthashindex - start - 1 : 0;
+  hi = part->lasthashindex - start;
+  if (hi > LUA_PART_BLOCK_SIZE) hi = LUA_PART_BLOCK_SIZE;
+  if (count <= hi - lo) {
+    for (i = 0; i < count; ++i) {
+      Node *node = nodes + i;
+      if (keyisinteger(node) && !isempty(gval(node))) {
+        lua_Unsigned offset = l_castS2U(keyival(node)) - first;
+        if (offset < LUA_PART_BLOCK_SIZE &&
+            !addblockmove(moves, node, cast_uint(offset), trigger)) return 0;
+      }
+    }
+  }
+  else {
+    unsigned salt = foldint(start, count) ^ lmod(start, count);
+    /* Every rank in the block has the same high bits in foldint. */
+    for (i = lo; i < hi; ++i) {
+      const TValue *entry = findinteger(nodes + lmod((start + i) ^ salt, count),
+                                        l_castU2S(first + i));
+      if (!isempty(entry) && !addblockmove(moves, nodefromval(entry), i, trigger))
+        return 0;
+    }
+  }
+  return trigger == 0 || moves->run == LUA_PART_GROW_RUN - 1;
+}
+
+/* A run can start beyond the dense prefix, then open its successor block.
 ** Bound directory growth by installed storage for distant sparse keys. */
 static int __attribute__((noinline)) growsparseblock (
     Table *table, LuaHashPart *part, unsigned index, const TValue *value,
@@ -3015,14 +3065,12 @@ static int __attribute__((noinline)) growsparseblock (
   unsigned offset = index - 1 - start;
   unsigned capacity = luaH_partcapacity(old);
   unsigned wanted = capacity, count = luaH_nodesize(part->nodes), i;
-  const TValue *entries[LUA_PART_BLOCK_SIZE];
+  LuaBlockMoves moves;
   lua_Integer first;
   unsigned lane;
-  int migrate;
   uint64_t revision;
   Value *page;
-  if (block <= LUA_PART_BLOCK_SHIFT || luaH_isrefdir(table->node) ||
-      !luaH_arrayintfits(value)) return 0;
+  if (luaH_isrefdir(table->node)) return 0;
   if (offset == 0) {
     Value *before;
     unsigned previous = start - 1;
@@ -3032,7 +3080,7 @@ static int __attribute__((noinline)) growsparseblock (
       if (!luaH_arrayintpresent(luaH_partintload(arrayval(before, previous - i))))
         return 0;
   }
-  else if ((offset + 1) % LUA_PART_GROW_RUN != 0) return 0;
+  else if (count < LUA_PART_GROW_RUN) return 0;
   if (start >= capacity) {
     wanted = 1u << luaO_ceillog2(start + LUA_PART_BLOCK_SIZE);
     if (wanted > MAXASIZE ||
@@ -3040,26 +3088,10 @@ static int __attribute__((noinline)) growsparseblock (
           luaH_partblocks(luaH_partslots(old)) + 1)) return 0;
   }
   lane = cast_uint(part - luaH_hashdir(table->node)->parts) + 1;
-  if (luaH_indexfrompart(lane, start + LUA_PART_BLOCK_SIZE) > MAXASIZE)
-    return 0;
-  if (offset != 0) {
-    if (count < LUA_PART_GROW_RUN) return 0;
-    for (i = 1; i < LUA_PART_GROW_RUN; ++i) {
-      lua_Integer key = luaH_indexfrompart(lane, index - i);
-      if (!luaH_arrayintfits(findinteger(part->nodes + hashint(count, key, 1), key)))
-        return 0;
-    }
-  }
   first = luaH_indexfrompart(lane, start + 1);
-  migrate = part->firsthashindex <= start + LUA_PART_BLOCK_SIZE &&
-            part->lasthashindex > start;
-  for (i = 0; migrate && i < LUA_PART_BLOCK_SIZE; ++i) {
-    lua_Integer key = first + i;
-    const TValue *entry = findinteger(part->nodes +
-      hashint(nodesteps(part->nodes), key, 1), key);
-    if (!isempty(entry) && !luaH_arrayintfits(entry)) return 0;
-    entries[i] = entry;
-  }
+  if (first + LUA_PART_BLOCK_SIZE - 1 > MAXASIZE) return 0;
+  moves.count = moves.run = 0;
+  if (!blockmoves(part, count, start, l_castS2U(first), offset, &moves)) return 0;
   if (needed != NULL)
     *needed = (LuaPartSize){wanted, capacity, LUA_PART_KEEP_HASH, 1, 0, 0, block + 1};
   if (growth == NULL || growth->size.page != block + 1 ||
@@ -3069,12 +3101,10 @@ static int __attribute__((noinline)) growsparseblock (
   page = growth->page;
   revision = __atomic_load_n(&part->version, __ATOMIC_RELAXED);
   __atomic_store_n(&part->version, revision + 1, __ATOMIC_RELEASE);
-  for (i = 0; migrate && i < LUA_PART_BLOCK_SIZE; ++i) {
-    const TValue *entry = entries[i];
-    if (!isempty(entry)) {
-      arrayval(page, i)->i = ivalue(entry);
-      __atomic_store_n(&cast(TValue *, entry)->tt_, LUA_VEMPTY, __ATOMIC_RELEASE);
-    }
+  for (i = 0; i < moves.count; ++i) {
+    Node *node = moves.nodes[i];
+    arrayval(page, cast_uint(keyival(node) - first))->i = ivalue(gval(node));
+    __atomic_store_n(&node->u.tt_, LUA_VEMPTY, __ATOMIC_RELEASE);
   }
   arrayval(page, offset)->i = ivalue(value);
   if (table->metatable != NULL) sealintegerblock(page, 1);
@@ -3272,7 +3302,9 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     if (!raw && table->metatable != NULL) return 0;
     if (ttisnil(value)) return 1;
   }
-  if (!existing && arrayindex != 0) {
+  if (!existing && arrayindex > LUA_PART_BLOCK_SIZE &&
+      ((arrayindex - 1) % LUA_PART_BLOCK_SIZE == 0 ||
+       arrayindex % LUA_PART_GROW_RUN == 0) && luaH_arrayintfits(value)) {
     int promoted = growsparseblock(table, part, arrayindex, value, growth, needed);
     if (promoted != 0) return promoted;
   }

@@ -704,6 +704,51 @@ static void check_sparse_array_blocks(lua_State *L) {
          "assert(next(t,k)~=k)");
 }
 
+static void check_sparse_block_mixed(lua_State *L, int large_hash) {
+  unsigned start = (large_hash ? 513 : 20) * LUA_PART_BLOCK_SIZE;
+  const lua_Integer first = luaH_indexfrompart(1, start + 1);
+  const lua_Integer wide = first + LUA_PART_BLOCK_SIZE - 1;
+  Table *table;
+  lua_State *reader;
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 256);
+  table = (Table *)lua_topointer(L, 1);
+  reader = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, reader, 1);
+  for (int i = 1; i <= 257; ++i)
+    put(L, -i, i);
+  if (large_hash) {
+    for (lua_Integer key = (lua_Integer)1 << 40, inserted = 0; inserted < 512;
+         ++key) {
+      if (partition(key) == 1) {
+        put(L, key, key);
+        ++inserted;
+      }
+    }
+  }
+  lua_pushliteral(L, "wide");
+  lua_rawseti(L, 1, wide);
+  for (unsigned i = LUA_PART_GROW_RUN - 1; i != 0; --i)
+    put(L, first + i - 1, i);
+  put(L, first + LUA_PART_GROW_RUN - 1, LUA_PART_GROW_RUN);
+  require(!luaH_partcontains(luaH_partarray(table, 1), start + 1));
+  require(lua_rawgeti(reader, 1, wide) == LUA_TSTRING);
+  require(strcmp(lua_tostring(reader, -1), "wide") == 0);
+  lua_pop(reader, 1);
+  put(L, wide, -4);
+  for (unsigned i = 2 * LUA_PART_GROW_RUN - 1; i > LUA_PART_GROW_RUN; --i)
+    put(L, first + i - 1, i);
+  put(L, first + 2 * LUA_PART_GROW_RUN - 1, 2 * LUA_PART_GROW_RUN);
+  require(luaH_partcontains(luaH_partarray(table, 1), start + 1));
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 1; i <= 2 * LUA_PART_GROW_RUN; ++i)
+    check(reader, first + i - 1, i);
+  check(reader, wide, -4);
+  require(lua_rawgeti(reader, 1, first + 2 * LUA_PART_GROW_RUN) == LUA_TNIL);
+  lua_pop(reader, 1);
+}
+
 static void check_stable_array_prefix(lua_State *L) {
   enum { prefix = 2048, last = 8193 };
   Table *table;
@@ -1310,6 +1355,8 @@ int main(int argc, char **argv) {
   check_integer_image_growth(L, 0);
   check_integer_image_growth(L, 1);
   check_sparse_array_blocks(L);
+  check_sparse_block_mixed(L, 0);
+  check_sparse_block_mixed(L, 1);
   check_stable_array_prefix(L);
   check_striped_prefix(L);
   check_shared_hash_run(L);
