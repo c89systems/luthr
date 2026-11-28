@@ -337,7 +337,8 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
 /* Growth appends blocks without moving published slots. A retained directory
 ** keeps its original bound. A type change can replace one integer block. */
 typedef struct LuaPartArray {
-  unsigned size;
+  unsigned size;  /* logical bound, including holes */
+  unsigned slots;
   Value *blocks[];
 } LuaPartArray;
 
@@ -348,6 +349,7 @@ typedef struct LuaHashPart {
   uint64_t block_version;  /* advances when a published block changes type */
   unsigned gate;
   unsigned firsthashindex;  /* lower bound on the array indices in the hash */
+  unsigned lasthashindex;  /* upper bound, reset on rehash */
   unsigned general_array;  /* an array assignment needed the full value format */
   unsigned refend;  /* highest allocated local index, including released slots */
   unsigned reffree;  /* first released local index, or zero */
@@ -533,10 +535,21 @@ l_sinline Value *luaH_partblockview (const LuaPartArray *array, unsigned block) 
 }
 
 l_sinline Value *luaH_partslot (const LuaPartArray *array, unsigned *index) {
-  unsigned block = luaH_partblock(*index);
-  lua_assert(*index < array->size);
-  *index -= luaH_partblockstart(block);
-  return luaH_partblockview(array, block);
+  if (*index < luaH_partcapacity(array)) {
+    unsigned block = luaH_partblock(*index);
+    Value *values = luaH_partblockview(array, block);
+    if (values != NULL) *index -= luaH_partblockstart(block);
+    return values;
+  }
+  return NULL;
+}
+
+l_sinline int luaH_partcontains (const LuaPartArray *array, unsigned index) {
+  return index != 0 && luaH_partslot(array, &(unsigned){index - 1}) != NULL;
+}
+
+l_sinline unsigned luaH_partslots (const LuaPartArray *array) {
+  return array != NULL ? __atomic_load_n(&array->slots, __ATOMIC_RELAXED) : 0;
 }
 
 /* The integer format uses the existing payload lane as the whole value.
@@ -604,13 +617,18 @@ l_sinline unsigned *luaH_partcount (const Value *array, unsigned index) {
 }
 
 /* Part zero remains the original flat prefix. */
-l_sinline Value *luaH_arrayblock (const Table *table, unsigned part,
-                                  unsigned block) {
+l_sinline Value *luaH_nextarrayblock (const Table *table, unsigned part,
+                                      unsigned *block) {
   const LuaPartArray *array;
-  if (part == 0) return block == 0 ? luaH_array(table) : NULL;
+  unsigned count;
+  if (part == 0) return (*block)++ == 0 ? luaH_array(table) : NULL;
   array = luaH_partarray(table, part);
-  return block < luaH_partblocks(luaH_partcapacity(array))
-    ? luaH_partblockview(array, block) : NULL;
+  count = luaH_partblocks(luaH_partcapacity(array));
+  while (*block < count) {
+    Value *values = luaH_partblockview(array, (*block)++);
+    if (values != NULL) return values;
+  }
+  return NULL;
 }
 
 /* Computes the address of the tag for the abstract C-index 'k' */

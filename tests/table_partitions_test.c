@@ -627,6 +627,83 @@ static void check_integer_image_growth(lua_State *L, int moves_table_value) {
   lua_pop(observer, 2);
 }
 
+static void check_sparse_array_blocks(lua_State *L) {
+  const unsigned start = 20 * LUA_PART_BLOCK_SIZE;
+  const lua_Integer trigger = luaH_indexfrompart(1, start + LUA_ARRAY_BLOCK);
+  const lua_Integer edge = luaH_indexfrompart(1, start + 1);
+  const lua_Integer next =
+      luaH_indexfrompart(1, start + LUA_PART_BLOCK_SIZE + 1);
+  const LuaPartArray *directory;
+  Value *first, *second;
+  Table *table;
+  lua_State *observer;
+  unsigned offset;
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 256);
+  table = (Table *)lua_topointer(L, 1);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  for (int i = 1; i <= 257; ++i)
+    put(L, -i, i);
+  for (unsigned i = 1; i < LUA_ARRAY_BLOCK; ++i)
+    put(L, luaH_indexfrompart(1, start + i), i);
+  directory = luaH_partarray(table, 1);
+  require(!luaH_partcontains(directory, start + 1));
+  reject(L, trigger, 1);
+  reject(L, trigger, 2);
+  require(luaH_partarray(table, 1) == directory);
+  for (unsigned i = 1; i < LUA_ARRAY_BLOCK; ++i)
+    check(observer, luaH_indexfrompart(1, start + i), i);
+
+  for (unsigned i = LUA_ARRAY_BLOCK; i <= LUA_PART_BLOCK_SIZE; ++i)
+    put(L, luaH_indexfrompart(1, start + i), i);
+  directory = luaH_partarray(table, 1);
+  offset = start;
+  first = luaH_partslot(directory, &offset);
+  require(first != NULL && luaH_partinteger(first) && offset == 0);
+  require(luaH_partslots(directory) == LUA_PART_BLOCK_SIZE);
+  require(!luaH_partcontains(directory, 1));
+  lua_newtable(L);
+  require(lua_setmetatable(L, 1));
+  put(L, next, 999);
+  directory = luaH_partarray(table, 1);
+  offset = start;
+  require(luaH_partslot(directory, &offset) == first);
+  offset = start + LUA_PART_BLOCK_SIZE;
+  second = luaH_partslot(directory, &offset);
+  require(second != NULL && luaH_partinteger(second) && offset == 0);
+  require(luaH_partintload(arrayval(second, 1)) == LUA_ARRAY_SEALED);
+  require(luaH_partslots(directory) == 2 * LUA_PART_BLOCK_SIZE);
+  put(L, 1, 717);
+  check(observer, 1, 717);
+  for (unsigned i = 1; i <= LUA_PART_BLOCK_SIZE; ++i)
+    check(observer, luaH_indexfrompart(1, start + i), i);
+  check(observer, next, 999);
+  require(lua_rawlen(L, 1) == 1);
+
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 917);
+  lua_rawseti(L, -2, 1);
+  lua_rawseti(L, 1, edge);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(observer, 1, edge) == LUA_TTABLE);
+  require(lua_rawgeti(observer, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(observer, -1) == 917);
+  lua_pop(observer, 2);
+  lua_pushvalue(L, 1);
+  lua_setglobal(L, "sparse_array_blocks");
+  lua_pushinteger(L, edge);
+  lua_setglobal(L, "sparse_array_edge");
+  run(L, "local t=sparse_array_blocks; local seen={}; local n=0; "
+         "for k,v in pairs(t) do assert(not seen[k]); seen[k]=true; n=n+1 end; "
+         "assert(n==515 and seen[1] and seen[sparse_array_edge]); "
+         "setmetatable(t,{__mode='v'}); collectgarbage('collect'); "
+         "assert(not rawget(t,sparse_array_edge) and #t==1); "
+         "local k=sparse_array_edge; t[k]=8; t[k]=nil; "
+         "assert(next(t,k)~=k)");
+}
+
 static void check_integer_prefix(lua_State *L) {
   struct retained_integer race = {.before = LUA_MAXINTEGER,
                                   .after = LUA_PART_FROZEN,
@@ -1117,6 +1194,7 @@ int main(int argc, char **argv) {
   check_integer_block_presence(L);
   check_integer_image_growth(L, 0);
   check_integer_image_growth(L, 1);
+  check_sparse_array_blocks(L);
   check_integer_prefix(L);
   check_integer_growth(L);
   check_prefilled_hash(L, 1);

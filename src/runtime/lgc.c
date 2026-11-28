@@ -1011,7 +1011,7 @@ static int traversearray (LuaTraceWork *work, Table *h) {
         }
       }
     }
-    for (block = 0; (array = luaH_arrayblock(h, p, block)) != NULL; ++block) {
+    for (block = 0; (array = luaH_nextarrayblock(h, p, &block)) != NULL;) {
       unsigned i, asize = luaH_arraycapacity(array);
       for (i = 0; i < asize; i++) {
         GCObject *o = gcvalarr(array, i);

@@ -98,6 +98,12 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
   while (index < capacity) {
     unsigned offset = index;
     Value *array = luaH_partslot(cursor->array, &offset);
+    if (array == NULL) {
+      if (*budget == 0) return -1;
+      --*budget;
+      index = luaH_partblockstart(luaH_partblock(index) + 1);
+      continue;
+    }
     unsigned length = luaH_arraycapacity(array);
     unsigned start = index - offset;
     int more = nextarrayview(L, t, key, result, array, offset, length,

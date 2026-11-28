@@ -113,7 +113,7 @@ void luaC_traceview (lua_State *L, const Table *view) {
         unsigned i;
         for (i = 0; i < hash->size; ++i) luaC_tracevalue(L, &values[i]);
       }
-      for (block = 0; (array = luaH_arrayblock(view, p, block)) != NULL; ++block)
+      for (block = 0; (array = luaH_nextarrayblock(view, p, &block)) != NULL;)
         traceviewarray(L, array, 0, luaH_arraycapacity(array));
     }
     for (; nodes < end; ++nodes) {
@@ -377,7 +377,7 @@ void luaC_prepareweak (lua_State *L, Table *table) {
           }
         }
       }
-      for (block = 0; (array = luaH_arrayblock(table, p, block)) != NULL; ++block) {
+      for (block = 0; (array = luaH_nextarrayblock(table, p, &block)) != NULL;) {
         unsigned size = luaH_arraycapacity(array);
         for (i = 0; i < size; i++) {
           lu_byte *tag = arraytag(array, i);

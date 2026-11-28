@@ -226,7 +226,7 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
       if (!scanintvalues(L, work, table, part, i, integers)) return 0;
       for (block = 0; block < count; ++block) {
         Value *slots = luaH_partblockview(array, block);
-        if (luaH_partinteger(slots)) continue;
+        if (slots == NULL || luaH_partinteger(slots)) continue;
         view.arraydata = cast(uintptr_t, slots);
         if (!scanpart(L, work, table, &view, 0, luaH_arraycapacity(slots),
                       0, references ? part : NULL, young_edges)) return 0;
