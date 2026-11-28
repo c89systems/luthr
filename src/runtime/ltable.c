@@ -415,7 +415,7 @@ static unsigned findindex (lua_State *L, Table *t, TValue *key,
 l_sinline lu_byte readownedarray (Table *table, unsigned index, TValue *value,
                                    int integers) {
   if (integers) {
-    lua_Integer integer = luaH_partintload(getArrVal(table, index));
+    lua_Integer integer = luaH_partintload(luaH_integercell(luaH_array(table), index));
     if (!luaH_arrayintpresent(integer)) return LUA_VEMPTY;
     setivalue(value, integer);
     return LUA_VNUMINT;
@@ -604,7 +604,8 @@ static void countint (lua_Integer key, Counters *ct) {
 
 
 l_sinline int arraykeyisempty (const Table *t, unsigned key, int integers) {
-  if (integers) return !luaH_arrayintpresent(luaH_partintload(getArrVal(t, key - 1)));
+  if (integers)
+    return !luaH_arrayintpresent(luaH_partintload(luaH_integercell(luaH_array(t), key - 1)));
   int tag = *getArrTag(t, key - 1);
   return tagisempty(tag);
 }
@@ -713,9 +714,21 @@ void luaH_shareintegerarray (Table *table) {
     }
   }
   if (used < size / 2) return;
-  for (i = 0; i < size; ++i)
-    if (tagisempty(*arraytag(array, i)))
-      __atomic_store_n(&arrayval(array, i)->i, empty, __ATOMIC_RELAXED);
+  /* Each transposition consists of disjoint pairs. Initialize empty
+  ** payloads as part of the same pass, leaving the old tags in place. */
+  for (i = 0; i < size; ++i) {
+    Value *original = arrayval(array, i), *mapped = luaH_integercell(array, i);
+    unsigned j = cast_uint(array - 1 - mapped);
+    lua_Integer value;
+    if (j < i) continue;
+    if (j == i && !tagisempty(*arraytag(array, i))) continue;
+    value = tagisempty(*arraytag(array, i)) ? empty : luaH_partintload(original);
+    if (j != i) {
+      lua_Integer other = tagisempty(*arraytag(array, j)) ? empty : luaH_partintload(mapped);
+      __atomic_store_n(&original->i, other, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&mapped->i, value, __ATOMIC_RELEASE);
+  }
   lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
   __atomic_fetch_or(&table->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
 }
@@ -750,7 +763,7 @@ void luaH_widenintegerarray (lua_State *L, Table *table) {
   arrayheader(replacement)->size = size;
   arrayheader(replacement)->hint = __atomic_load_n(lenhint(table), __ATOMIC_RELAXED);
   for (i = 0; i < size; ++i) {
-    lua_Integer value = freezeinteger(arrayval(old, i));
+    lua_Integer value = freezeinteger(luaH_integercell(old, i));
     arrayval(replacement, i)->i = value;
     *arraytag(replacement, i) = luaH_arrayintpresent(value) ? LUA_VNUMINT : LUA_VEMPTY;
   }
@@ -930,12 +943,12 @@ static void resizeintegerarray (Value *old, unsigned oldsize, Value *array,
                                  unsigned size, Node *nodes) {
   unsigned i, retained = oldsize < size ? oldsize : size;
   for (i = 0; i < retained; ++i) {
-    lua_Integer integer = freezeinteger(arrayval(old, i));
+    lua_Integer integer = freezeinteger(luaH_integercell(old, i));
     arrayval(array, i)->i = integer;
     *arraytag(array, i) = luaH_arrayintpresent(integer) ? LUA_VNUMINT : LUA_VEMPTY;
   }
   for (; i < oldsize; ++i) {
-    lua_Integer integer = freezeinteger(arrayval(old, i));
+    lua_Integer integer = freezeinteger(luaH_integercell(old, i));
     if (luaH_arrayintpresent(integer)) {
       TValue key, value;
       setivalue(&key, cast(lua_Integer, i) + 1);
@@ -945,13 +958,32 @@ static void resizeintegerarray (Value *old, unsigned oldsize, Value *array,
   }
 }
 
+/* Full groups have the same physical order in either backing. The last
+** partial group may move when it becomes full. Keep the new tag lane free
+** of edges so a dense growth needs no unpack or second promotion pass. */
+static void growintegerarray (Table *table, Value *old, unsigned oldsize,
+                              Value *array, unsigned size) {
+  lua_Integer empty = table->metatable == NULL ? LUA_PART_EMPTY : LUA_ARRAY_SEALED;
+  unsigned i, full = oldsize - oldsize % LUA_ARRAY_STRIPE;
+  unsigned boundary = full + LUA_ARRAY_STRIPE;
+  for (i = 0; i < full; ++i)
+    arrayval(array, i)->i = freezeinteger(arrayval(old, i));
+  for (; i < oldsize; ++i)
+    luaH_integercell(array, i)->i = freezeinteger(arrayval(old, i));
+  for (; i < size && i < boundary; ++i)
+    luaH_integercell(array, i)->i = empty;
+  for (; i < size; ++i)
+    arrayval(array, i)->i = empty;
+  memset(arraytag(array, 0), LUA_VEMPTY, oldsize);
+}
+
 /*
 ** Prepare both replacement images before moving entries. An allocation
 ** failure leaves the old layout installed, including its integer mode.
 ** A hash-only resize leaves the array backing in place.
 */
 static void rawresize (lua_State *L, Table *t, unsigned newasize,
-                                          unsigned nhsize) {
+                                          unsigned nhsize, int keepintegers) {
   Table newt;  /* to keep the new hash part */
   LuaNativeRoot image;
   unsigned oldasize = t->asize;
@@ -1006,7 +1038,11 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     luaR_poproot(L, &image);
     luaM_error(L);  /* raise error (with array unchanged) */
   }
-  if (freeze) {
+  if (keepintegers) {
+    lua_assert(freeze && newasize > oldasize && oldnodes == &luaH_dummynode && nhsize == 0);
+    growintegerarray(t, oldarray, oldasize, newarray, newasize);
+  }
+  else if (freeze) {
     resizeintegerarray(oldarray, oldasize, newarray, newasize, newt.node);
     __atomic_fetch_and(&t->sequence, ~cast(uint64_t, LUA_TABLE_INTEGER_ARRAY),
                        __ATOMIC_RELAXED);
@@ -1050,7 +1086,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
 
 static void rawresizearray (lua_State *L, Table *t, unsigned int nasize) {
   unsigned nsize = luaH_nodesize(t->node);
-  rawresize(L, t, nasize, nsize);
+  rawresize(L, t, nasize, nsize, 0);
 }
 
 static void destroyparts (LuaHashDirectory *directory, unsigned count) {
@@ -1379,7 +1415,12 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
         (asize > t->asize && asize >= HASH_PARTITION_THRESHOLD &&
          luaA_lockwatched(&t->access)))))
     partitionhash(L, t, ek, value);
-  else rawresize(L, t, asize, nsize);
+  else {
+    int keepintegers = asize > t->asize && nsize == 0 &&
+      t->node == &luaH_dummynode && luaH_integerarray(t) &&
+      luaH_arrayintfits(value);
+    rawresize(L, t, asize, nsize, keepintegers);
+  }
 }
 
 /*
@@ -1834,8 +1875,14 @@ static void materializerecord (lua_State *L, Table *t) {
 */
 static void newcheckedkey (Table *t, const TValue *key, TValue *value) {
   unsigned i = keyinarray(t, key);
-  if (i > 0)  /* is key in the array part? */
-    obj2arr(t, i - 1, value);  /* set value in the array */
+  if (i > 0) {
+    if (luaH_integerarray(t)) {
+      lua_assert(luaH_arrayintfits(value));
+      __atomic_store_n(&luaH_integercell(luaH_array(t), i - 1)->i, ivalue(value),
+                       __ATOMIC_RELEASE);
+    }
+    else obj2arr(t, i - 1, value);
+  }
   else {
     LuaHashDirectory *directory = luaH_hashdir(t->node);
     if (directory != NULL && ttisinteger(key) && luaH_intkey(ivalue(key))) {
@@ -2134,7 +2181,7 @@ l_sinline void storearrayowned (lua_State *L, Table *table, unsigned index,
                                 TValue *value) {
   if (luaH_integerarray(table)) {
     if (ttisnil(value) || luaH_arrayintfits(value)) {
-      storearrayinteger(table, getArrVal(table, index), value);
+      storearrayinteger(table, luaH_integercell(luaH_array(table), index), value);
       return;
     }
     luaH_widenintegerarray(L, table);
@@ -2383,11 +2430,13 @@ l_sinline unsigned retainedarrayindex (Value *array, lua_Integer key) {
   return array != NULL ? luaH_indexin(key, arrayheader(array)->size) : 0;
 }
 
-l_sinline int locateprefix (Table *table, lua_Integer key, LuaTableSlot *slot) {
+l_sinline int locateprefix (Table *table, lua_Integer key, uint64_t layout,
+                             LuaTableSlot *slot) {
   Value *array = luaH_readarray(table);
   unsigned k = retainedarrayindex(array, key);
   if (k != 0) {
-    slot->payload = array - k;
+    slot->payload = layout & LUA_TABLE_INTEGER_ARRAY
+      ? luaH_integercell(array, k - 1) : array - k;
     slot->tag = arraytag(array, k - 1);
     return 1;
   }
@@ -2396,7 +2445,7 @@ l_sinline int locateprefix (Table *table, lua_Integer key, LuaTableSlot *slot) {
 
 l_sinline int locateinteger (Table *table, const TValue *key, uint64_t layout,
                              LuaTableSlot *slot, int writing) {
-  if (locateprefix(table, ivalue(key), slot)) return 1;
+  if (locateprefix(table, ivalue(key), layout, slot)) return 1;
   return findhashslot(table, key, LUA_VNUMINT, layout, slot, writing);
 }
 
@@ -3415,7 +3464,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     slot.node = NULL;
     slot.part = NULL;
     slot.intword = 0;
-    if (locateprefix(table, ivalue(key), &slot)) {
+    if (locateprefix(table, ivalue(key), layout, &slot)) {
       if (layout & LUA_TABLE_INTEGER_ARRAY)
         return replacearrayinteger(L, table, &slot, value, raw, layout, retry);
       if (ttisinteger(value)) {
@@ -4623,7 +4672,8 @@ int luaH_trygetsharedint (lua_State *L, Table *t, lua_Integer key, TValue *res,
   index = retainedarrayindex(array, key);
   if (index == 0) return readsharedinthash(L, t, key, res, tag, sequence);
   if (sequence & LUA_TABLE_INTEGER_ARRAY) {
-    if (!readarrayinteger(t, array - index, res, tag, sequence)) return 0;
+    if (!readarrayinteger(t, luaH_integercell(array, index - 1), res, tag,
+                          sequence)) return 0;
     if (*tag == LUA_VEMPTY) *tag = finishsharedread(L, t, res, *tag, sequence);
     return 1;
   }
@@ -4726,7 +4776,7 @@ void luaH_resize (lua_State *L, Table *t, unsigned asize, unsigned hsize) {
   LuaObjectScope scope;
   luaA_begin(L, obj2gco(t), &scope);
   materializerecord(L, t);
-  rawresize(L, t, asize, hsize);
+  rawresize(L, t, asize, hsize, 0);
   luaA_end(L, &scope);
 }
 

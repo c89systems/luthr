@@ -216,7 +216,7 @@ l_sinline int luaH_strongaccess (lua_State *L, Table *table) {
 ** but a weak value may need the collector's pending cutoff applied. */
 l_sinline unsigned luaH_cachedborder (lua_State *L, Table *table, int nometa) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  const Value *array;
+  Value *array;
   unsigned size;
   lu_byte tag;
   if ((layout & 1) ||
@@ -231,7 +231,7 @@ l_sinline unsigned luaH_cachedborder (lua_State *L, Table *table, int nometa) {
   if (layout & LUA_TABLE_INTEGER_ARRAY) {
     lua_Integer integer;
     if (!luaH_samelayout(table, layout)) return 0;
-    integer = luaH_partintload(arrayval(array, size - 1));
+    integer = luaH_partintload(luaH_integercell(array, size - 1));
     return luaH_arrayintpresent(integer) && luaH_samelayout(table, layout) ? size : 0;
   }
   tag = __atomic_load_n(arraytag(array, size - 1), __ATOMIC_ACQUIRE);

@@ -547,6 +547,20 @@ l_sinline Value *luaH_partslot (const LuaPartArray *array, unsigned *index) {
 
 enum { LUA_SHARED_INTEGER_ARRAY_MIN = 8 };
 
+enum { LUA_ARRAY_LANES = 8, LUA_ARRAY_STRIPE = LUA_ARRAY_LANES * LUA_ARRAY_LANES };
+
+/* Transpose each complete group of eight cache lines. Writers to adjacent
+** logical indices can then update separate lines without padding every cell.
+** The last partial group keeps its ordinary order. */
+l_sinline Value *luaH_integercell (Value *array, unsigned index) {
+  unsigned within = index % LUA_ARRAY_STRIPE;
+  unsigned start = index - within;
+  if (arrayheader(array)->size - start >= LUA_ARRAY_STRIPE)
+    index = start + (within % LUA_ARRAY_LANES) * LUA_ARRAY_LANES +
+                    within / LUA_ARRAY_LANES;
+  return arrayval(array, index);
+}
+
 l_sinline int luaH_integerarray (const Table *table) {
   return (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) &
           LUA_TABLE_INTEGER_ARRAY) != 0;

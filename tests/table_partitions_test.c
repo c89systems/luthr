@@ -404,7 +404,8 @@ static void *try_saved_integer(void *argument) {
     block = luaH_partslot(luaH_partarray(race->table, 1), &offset);
     require(luaH_partinteger(block));
   }
-  cell = arrayval(block, offset);
+  cell =
+      race->prefix ? luaH_integercell(block, offset) : arrayval(block, offset);
   expected = luaH_partintload(cell);
   require(expected == race->before);
   require(pthread_mutex_lock(&probe.mutex) == 0);
@@ -558,7 +559,7 @@ static void check_integer_prefix(lua_State *L) {
 
   lua_lock(L);
   old = luaH_array(race.table);
-  writer = luaH_claimwriter(L, race.table, arrayval(old, key - 1),
+  writer = luaH_claimwriter(L, race.table, luaH_integercell(old, key - 1),
                             race.table->sequence);
   require(writer != NULL);
   setivalue(&index, key);
@@ -641,6 +642,33 @@ static void check_integer_growth(lua_State *L) {
   for (int i = 1; i <= 300; ++i)
     check(observer, i, i);
   require(lua_rawlen(L, 1) == 300);
+
+  /* A partial group becomes striped when dense growth extends its backing. */
+  enum { prefix = 1073 };
+  lua_settop(L, 0);
+  lua_createtable(L, prefix, 0);
+  for (int i = 1; i <= prefix; ++i)
+    put(L, i, i);
+  table = (Table *)lua_topointer(L, 1);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  require(luaH_integerarray(table));
+  old = luaH_readarray(table);
+  probe.denied_key = prefix + 1;
+  lua_pushcfunction(L, reject_block_change);
+  lua_pushvalue(L, 1);
+  require(lua_pcall(L, 1, 0, 0) == LUA_ERRMEM);
+  lua_pop(L, 1);
+  require(probe.deny_after == 0 && luaH_readarray(table) == old);
+  put(observer, prefix + 1, prefix + 1);
+  require(luaH_integerarray(table) && table->asize > prefix);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= prefix + 1; ++i)
+    check(L, i, i);
+  require(lua_rawlen(L, 1) == prefix + 1);
+  require(lua_rawgeti(L, 1, prefix + 2) == LUA_TNIL);
+  lua_pop(L, 1);
 }
 
 static void check_integer_keys(lua_State *L, int count, lua_Integer stride) {
