@@ -1569,6 +1569,28 @@ static __attribute__((noinline)) int rawgetpointerlocked (
 
 
 LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
+  if (idx > LUA_REGISTRYINDEX &&
+      luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+    const TValue *object = index2addr(L, idx);
+    const LuaStringCache *cache = L->strcache;
+    /* A weak cutoff expires these values and joins the stack claim. The
+    ** receiver and row version validate the association in this epoch. */
+    if (cache != NULL && cache->pointer.epoch == G(L)->strcache_epoch &&
+        ttistable(object)) {
+      const LuaPointerRead *hint = &cache->pointer;
+      Table *table = hvalue(object);
+      if (hint->table == cast(uintptr_t, table) && hint->key == cast(uintptr_t, p) &&
+          luaH_samelayout(table, hint->layout) &&
+          luaH_samerow(hint->writer, hint->revision)) {
+        int result = ttype(&hint->value);
+        setobj2s(L, L->top.p, &hint->value);
+        api_incr_top(L);
+        luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+        return result;
+      }
+    }
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  }
   if (idx >= LUA_REGISTRYINDEX &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     TValue registry, value;

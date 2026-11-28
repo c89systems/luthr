@@ -230,14 +230,10 @@ LuaTableWriter *luaH_claimwriter (lua_State *L, Table *table, const void *slot,
 
 int luaH_beginsplit (Table *table, LuaTableWriter *writer, Value *slot,
                      uint64_t layout) {
-  uint64_t sequence;
   /* Announce split publication before either component changes. A reader
   ** using the previous layout must detect this change on validation. */
   if (!advertise(table, layout, LUA_TABLE_SPLIT_VALUES)) return 0;
-  sequence = __atomic_load_n(&writer->sequence, __ATOMIC_RELAXED);
-  lua_assert(!(sequence & 1));
-  __atomic_store_n(&writer->slot, cast(uintptr_t, slot), __ATOMIC_RELEASE);
-  __atomic_store_n(&writer->sequence, sequence + 1, __ATOMIC_RELEASE);
+  luaH_beginrow(writer, slot);
   return 1;
 }
 

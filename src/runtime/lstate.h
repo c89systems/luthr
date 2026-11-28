@@ -165,6 +165,13 @@ typedef struct LuaRegistryField {
   char name[LUA_REGISTRY_NAME_BYTES];
 } LuaRegistryField;
 
+typedef struct LuaPointerRead {
+  uintptr_t table, key;
+  const struct LuaTableWriter *writer;  /* stable for the lifetime of the VM */
+  uint64_t epoch, layout, revision;
+  TValue value;
+} LuaPointerRead;
+
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
   LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS
@@ -184,6 +191,7 @@ typedef struct LuaStringCache {
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
   LuaRegistryField registry[LUA_REGISTRY_FIELDS];
+  LuaPointerRead pointer;
   LuaResultHistory *results;
 } LuaStringCache;
 

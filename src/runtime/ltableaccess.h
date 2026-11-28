@@ -134,9 +134,16 @@ l_sinline int luaH_readrow (LuaTableWriter *writer, const Value *payload,
     __atomic_load_n(&writer->slot, __ATOMIC_ACQUIRE) != cast(uintptr_t, payload);
 }
 
-l_sinline int luaH_samerow (LuaTableWriter *writer, uint64_t before) {
+l_sinline int luaH_samerow (const LuaTableWriter *writer, uint64_t before) {
   return writer == NULL ||
          __atomic_load_n(&writer->sequence, __ATOMIC_ACQUIRE) == before;
+}
+
+l_sinline void luaH_beginrow (LuaTableWriter *writer, Value *slot) {
+  uint64_t sequence = __atomic_load_n(&writer->sequence, __ATOMIC_RELAXED);
+  lua_assert(!(sequence & 1));
+  __atomic_store_n(&writer->slot, cast(uintptr_t, slot), __ATOMIC_RELEASE);
+  __atomic_store_n(&writer->sequence, sequence + 1, __ATOMIC_RELEASE);
 }
 
 l_sinline int luaH_readvalue (global_State *g, const Value *payload,

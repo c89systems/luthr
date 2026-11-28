@@ -1950,6 +1950,8 @@ static int construct_native_hash(lua_State *L) {
   return 1;
 }
 
+static const char native_pointer_key;
+
 static int read_native_pointer_keys(lua_State *L) {
   static const char keys[4], absent;
   lua_createtable(L, 0, 4);
@@ -1967,7 +1969,36 @@ static int read_native_pointer_keys(lua_State *L) {
   lua_rawsetp(L, LUA_REGISTRYINDEX, NULL);
   lua_pushvalue(L, -1);
   lua_setglobal(L, "native_weak_table");
+  lua_pushliteral(L, "pointer cache");
+  lua_pop(L, 1);
+  lua_newtable(L);
+  lua_pushvalue(L, -1);
+  lua_rawsetp(L, -3, &keys[1]);
+  require(lua_rawgetp(L, -2, &keys[1]) == LUA_TTABLE);
+  require(lua_rawequal(L, -1, -2));
+  lua_pop(L, 2);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(lua_rawgetp(L, -1, &keys[1]) == LUA_TNIL);
+  lua_pop(L, 1);
+  lua_createtable(L, 0, 2);
+  lua_pushinteger(L, 29);
+  lua_rawsetp(L, -2, &native_pointer_key);
+  lua_pushvalue(L, -1);
+  lua_setglobal(L, "native_pointer_table");
+  for (int i = 0; i < 2; ++i) {
+    require(lua_rawgetp(L, -1, &native_pointer_key) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 29);
+    lua_pop(L, 1);
+  }
+  lua_pushinteger(L, 37);
+  lua_rawsetp(L, -2, &native_pointer_key);
+  require(lua_rawgetp(L, -1, &native_pointer_key) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 37);
+  lua_pop(L, 1);
   blocked_leaf(L);
+  require(lua_rawgetp(L, -1, &native_pointer_key) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 51);
+  lua_pop(L, 2);
   require(lua_rawgetp(L, -1, &keys[3]) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == 27);
   lua_pop(L, 1);
@@ -2252,6 +2283,13 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
   }
   if (!gc_after)
     require(lua_gc(f->main, LUA_GCSTOP) == 0);
+  if (fn == read_native_pointer_keys) {
+    require(lua_getglobal(f->main, "native_pointer_table") == LUA_TTABLE);
+    lua_pushlightuserdata(f->main, (void *)&native_pointer_key);
+    lua_pushinteger(f->main, 51);
+    lua_settable(f->main, -3);
+    lua_pop(f->main, 1);
+  }
   /* The peer holds the only managed slot until the native operation ends. */
   submit(f, 1, "wait_for_native_operation(); return 52", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);

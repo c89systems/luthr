@@ -3963,6 +3963,9 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     luaH_releasewriter(L, table, writer);
     return 0;
   }
+  /* A cached pointer-key read validates the row even for same-tag writes. */
+  if (oldtag == rawtt(value) && slot.part == NULL && ttislightuserdata(key))
+    luaH_beginrow(writer, slot.payload);
   if (l_unlikely(revive)) {
     if (ttisnil(value)) {
       luaH_releasewriter(L, table, writer);
@@ -4756,7 +4759,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
     global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
     lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
-    int cells) {
+    int cells, LuaPointerRead *hint) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
                                                : hashmod(size, hash);
@@ -4769,11 +4772,21 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
           ? cast(const void *, __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE))
           : __atomic_load_n(&node->u.key_val.p, __ATOMIC_ACQUIRE)) == key) {
       TValue value;
+      LuaTableWriter *writer = hint ? luaH_writer(g, &node->u.value_) : NULL;
+      uint64_t before = writer != NULL
+        ? __atomic_load_n(&writer->sequence, __ATOMIC_ACQUIRE) : 0;
       if (!(cells ? luaH_readhashvalue(g, nodes, node, &value, layout)
                   : luaH_readvalue(g, &node->u.value_, &node->u.tt_, &value,
                                    part != NULL ? 0 : layout)) ||
           !samepartversion(table, layout, part, revision)) return 0;
       *tag = luaH_hashvalue(&value, result);
+      if (writer != NULL && !tagisempty(*tag) && !(before & 1) &&
+          luaH_samerow(writer, before)) {
+        *hint = (LuaPointerRead){.table = cast(uintptr_t, table),
+          .key = cast(uintptr_t, key), .writer = writer,
+          .epoch = g->strcache_epoch, .layout = layout, .revision = before,
+          .value = *result};
+      }
       return 1;
     }
     next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
@@ -4797,7 +4810,7 @@ static int __attribute__((noinline)) readshortpart (
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, part, revision, 0);
+                          key->hash, result, tag, layout, part, revision, 0, NULL);
 }
 
 /* Keep the compact decoder outside readers of ordinary hash storage. */
@@ -4805,7 +4818,7 @@ static int __attribute__((noinline)) readshortcells (
     global_State *g, Table *table, Node *nodes, TString *key, TValue *result,
     lu_byte *tag, uint64_t layout) {
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, NULL, 0, 1);
+                          key->hash, result, tag, layout, NULL, 0, 1, NULL);
 }
 
 l_sinline int __attribute__((always_inline)) readshortslot (
@@ -4858,7 +4871,7 @@ l_sinline int __attribute__((always_inline)) readshortslot (
   if ((*sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
     return readshortcells(g, table, nodes, key, result, tag, *sequence);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, *sequence, NULL, 0, 0);
+                          key->hash, result, tag, *sequence, NULL, 0, 0, NULL);
 }
 
 /* Check the actual key and tag, even when reusing a slot after an opaque
@@ -5185,6 +5198,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   Node *nodes;
   LuaHashDirectory *directory;
   LuaHashPart *part = NULL;
+  LuaPointerRead *hint = NULL;
   uint64_t sequence, revision = 0;
   unsigned hash = point2uint(pointer);
   lu_byte tag;
@@ -5203,8 +5217,10 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
     setnilvalue(res);
     return 1;
   }
+  if (part == NULL && L->strcache != NULL)
+    hint = &L->strcache->pointer;
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision, 0)) return 0;
+                        res, &tag, sequence, part, revision, 0, hint)) return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
 }
