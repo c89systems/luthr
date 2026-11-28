@@ -2089,8 +2089,10 @@ static void shared_ordinary_iteration(lua_State *state, int generational) {
     }
     luaX_lockstate(state);
     Table *table = hvalue(s2v(state->ci->func.p + 1));
+    /* A partitioned integer prefix may reserve a complete stripe. The
+     * iteration below checks the exact entries rather than its capacity. */
     require(luaH_recordkeys(table->node) == NULL &&
-            table->asize == (unsigned)array);
+            table->asize >= (unsigned)array);
     require(luaH_hashparts(table) == (shape == 2 ? LUA_HASH_PARTS : 1));
     luaX_unlockstate(state);
     require(pthread_barrier_init(&test.ready, NULL, 2) == 0);

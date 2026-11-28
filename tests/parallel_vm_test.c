@@ -2,7 +2,9 @@
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lmempage.h>
 #include <lstate.h>
+#include <ltable.h>
 #include <lua.h>
 #include <lualib.h>
 #include <pthread.h>
@@ -38,7 +40,7 @@ struct fixture {
   pthread_t failure_carrier;
   void *failure_owner;
   unsigned failures_left;
-  size_t failure_minimum;
+  size_t failure_size;
   unsigned allocation_failures;
   unsigned emergency_frees;
   global_State *global;
@@ -368,7 +370,7 @@ static void *allocate(void *context, void *pointer, size_t old_size,
     fixture->emergency_frees++;
   if (fixture->failures_left != 0 &&
       pthread_equal(fixture->failure_carrier, pthread_self()) && size != 0 &&
-      size >= fixture->failure_minimum &&
+      (fixture->failure_size == 0 || size == fixture->failure_size) &&
       (pointer == NULL || size > old_size)) {
     if (!fixture->allocator_blocked) {
       fixture->allocator_blocked = 1;
@@ -745,9 +747,12 @@ static int fail_allocation(lua_State *state) {
   check(pthread_mutex_lock(&fixture->mutex));
   fixture->failure_carrier = pthread_self();
   fixture->failure_owner = luaQ_ownertoken();
-  /* Refilling a small page can recover from a failed allocator call. Target
-   * the actual array growth so both failures belong to that allocation. */
-  fixture->failure_minimum = table ? 4096 * sizeof(Value) : 0;
+  /* Fail the new shared directory and its retry while the array prefix is
+   * still installed and the allocator callback can park. */
+  fixture->failure_size = table ? sizeof(LuaAllocBlock) +
+                                      sizeof(LuaHashDirectory) +
+                                      LUA_ARRAY_SHARDS * sizeof(LuaIntHash *)
+                                : 0;
   fixture->failures_left =
       2; /* original attempt, then the emergency-GC retry */
   check(pthread_mutex_unlock(&fixture->mutex));

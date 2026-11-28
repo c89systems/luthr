@@ -251,7 +251,11 @@ l_sinline lu_byte luaH_recordvalue (const Table *table, unsigned index,
 #define LUA_HASH_DIRECTORY_TAG cast(uintptr_t, 1)
 #define LUA_HASH_REFERENCE_TAG cast(uintptr_t, 4)
 #define LUA_HASH_DIRECTORY_MASK (LUA_HASH_DIRECTORY_TAG | LUA_HASH_REFERENCE_TAG)
-#define LUA_HASH_PARTS 16
+enum {
+  LUA_ARRAY_SHARDS = 16,
+  LUA_HASH_SHARDS = 15,
+  LUA_HASH_PARTS = LUA_ARRAY_SHARDS + 1  /* include the flat prefix */
+};
 enum {
   LUA_HASH_WRITING = 1,
   LUA_HASH_WAITING = 2
@@ -313,7 +317,7 @@ l_sinline uint64_t luaH_intword (lua_Integer key, const TValue *value) {
 ** either zero or a common multiple of fifteen. */
 l_sinline unsigned luaH_intbucket (unsigned size, lua_Integer key) {
   uint64_t bits = l_castS2U(key);
-  uint32_t rank = cast(uint32_t, bits ^ (bits >> 16)) / (LUA_HASH_PARTS - 1);
+  uint32_t rank = cast(uint32_t, bits ^ (bits >> 16)) / LUA_HASH_SHARDS;
   uint32_t group = rank >> 3;
   group ^= group >> 11;
   group *= UINT32_C(0x9e3779b9);
@@ -479,17 +483,21 @@ typedef struct LuaArrayHeader {
 
 /* Adjacent indices share a lane until the end of their block. Keep the
 ** mapping stable as either the array or hash in that lane grows. */
-enum { LUA_ARRAY_BLOCK = 64 };
+enum {
+  LUA_ARRAY_BLOCK_SHIFT = 8,
+  LUA_ARRAY_BLOCK = 1 << LUA_ARRAY_BLOCK_SHIFT,
+  LUA_PART_GROW_RUN = 64
+};
 l_sinline unsigned luaH_partindex (unsigned index) {
   unsigned offset = index - 1;
-  return offset / (LUA_ARRAY_BLOCK * (LUA_HASH_PARTS - 1)) * LUA_ARRAY_BLOCK +
+  return offset / (LUA_ARRAY_BLOCK * LUA_ARRAY_SHARDS) * LUA_ARRAY_BLOCK +
          offset % LUA_ARRAY_BLOCK + 1;
 }
 
 l_sinline lua_Integer luaH_indexfrompart (unsigned part, unsigned index) {
   unsigned offset = index - 1;
   return cast(lua_Integer, offset / LUA_ARRAY_BLOCK) *
-    (LUA_ARRAY_BLOCK * (LUA_HASH_PARTS - 1)) +
+    (LUA_ARRAY_BLOCK * LUA_ARRAY_SHARDS) +
     (part - 1) * LUA_ARRAY_BLOCK + offset % LUA_ARRAY_BLOCK + 1;
 }
 
@@ -508,7 +516,7 @@ l_sinline unsigned luaH_partcapacity (const LuaPartArray *array) {
 
 /* Start with geometric blocks. Cap a block so a representation change
 ** never copies an unbounded number of slots under layout ownership. */
-enum { LUA_PART_BLOCK_SHIFT = 8, LUA_PART_BLOCK_SIZE = 1 << LUA_PART_BLOCK_SHIFT };
+enum { LUA_PART_BLOCK_SHIFT = LUA_ARRAY_BLOCK_SHIFT, LUA_PART_BLOCK_SIZE = LUA_ARRAY_BLOCK };
 l_sinline unsigned luaH_partblock (unsigned index) {
   if (index >= LUA_PART_BLOCK_SIZE)
     return (index >> LUA_PART_BLOCK_SHIFT) + LUA_PART_BLOCK_SHIFT;

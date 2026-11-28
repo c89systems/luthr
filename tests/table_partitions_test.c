@@ -108,7 +108,7 @@ void __wrap_luaQ_wake(pthread_cond_t *cond, LuaWaiter **list) {
 
 static unsigned partition(lua_Integer key) {
   lua_Unsigned bits = (lua_Unsigned)key;
-  return 1 + (unsigned)((bits ^ (bits >> 16)) % (LUA_HASH_PARTS - 1));
+  return 1 + (unsigned)((bits ^ (bits >> 16)) % LUA_HASH_SHARDS);
 }
 
 static void put(lua_State *L, lua_Integer key, lua_Integer number) {
@@ -629,7 +629,7 @@ static void check_integer_image_growth(lua_State *L, int moves_table_value) {
 
 static void check_sparse_array_blocks(lua_State *L) {
   const unsigned start = 20 * LUA_PART_BLOCK_SIZE;
-  const lua_Integer trigger = luaH_indexfrompart(1, start + LUA_ARRAY_BLOCK);
+  const lua_Integer trigger = luaH_indexfrompart(1, start + LUA_PART_GROW_RUN);
   const lua_Integer edge = luaH_indexfrompart(1, start + 1);
   const lua_Integer next =
       luaH_indexfrompart(1, start + LUA_PART_BLOCK_SIZE + 1);
@@ -646,17 +646,17 @@ static void check_sparse_array_blocks(lua_State *L) {
   lua_xmove(L, observer, 1);
   for (int i = 1; i <= 257; ++i)
     put(L, -i, i);
-  for (unsigned i = 1; i < LUA_ARRAY_BLOCK; ++i)
+  for (unsigned i = 1; i < LUA_PART_GROW_RUN; ++i)
     put(L, luaH_indexfrompart(1, start + i), i);
   directory = luaH_partarray(table, 1);
   require(!luaH_partcontains(directory, start + 1));
   reject(L, trigger, 1);
   reject(L, trigger, 2);
   require(luaH_partarray(table, 1) == directory);
-  for (unsigned i = 1; i < LUA_ARRAY_BLOCK; ++i)
+  for (unsigned i = 1; i < LUA_PART_GROW_RUN; ++i)
     check(observer, luaH_indexfrompart(1, start + i), i);
 
-  for (unsigned i = LUA_ARRAY_BLOCK; i <= LUA_PART_BLOCK_SIZE; ++i)
+  for (unsigned i = LUA_PART_GROW_RUN; i <= LUA_PART_BLOCK_SIZE; ++i)
     put(L, luaH_indexfrompart(1, start + i), i);
   directory = luaH_partarray(table, 1);
   offset = start;
@@ -702,6 +702,101 @@ static void check_sparse_array_blocks(lua_State *L) {
          "assert(not rawget(t,sparse_array_edge) and #t==1); "
          "local k=sparse_array_edge; t[k]=8; t[k]=nil; "
          "assert(next(t,k)~=k)");
+}
+
+static void check_stable_array_prefix(lua_State *L) {
+  enum { prefix = 2048, last = 8193 };
+  Table *table;
+  Value *original;
+  lua_State *observer;
+  lua_settop(L, 0);
+  lua_createtable(L, prefix, 0);
+  table = (Table *)lua_topointer(L, 1);
+  for (int i = 1; i <= prefix; ++i)
+    put(L, i, i);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  require(luaH_integerarray(table));
+  original = luaH_readarray(table);
+  reject(L, prefix + 1, 1);
+  require(luaH_hashdir(table->node) == NULL);
+  require(luaH_readarray(table) == original);
+  check(observer, prefix, prefix);
+  for (int i = prefix + 1; i <= last; ++i)
+    put(observer, i, i);
+  require(luaH_hashdir(table->node) != NULL);
+  require(luaH_readarray(table) == original && table->asize == prefix);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawlen(L, 1) == last);
+  for (int i = 1; i <= last; ++i)
+    check(L, i, i);
+  put(L, prefix, LUA_MAXINTEGER);
+  put(L, prefix + 1, LUA_MININTEGER);
+  check(observer, prefix, LUA_MAXINTEGER);
+  check(observer, prefix + 1, LUA_MININTEGER);
+}
+
+static void check_striped_prefix(lua_State *L) {
+  Table *table;
+  Value *original, *stripe;
+  lua_State *observer;
+  lua_settop(L, 0);
+  lua_createtable(L, 8, 256);
+  table = (Table *)lua_topointer(L, 1);
+  for (int i = 1; i <= 8; ++i)
+    put(L, i, i);
+  put(L, 32, 32);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  for (int i = 1; i < 256; ++i)
+    put(L, -i, i);
+  require(luaH_hashdir(table->node) == NULL && table->asize == 8);
+  original = luaH_readarray(table);
+  reject(L, -256, 2 + LUA_HASH_SHARDS);
+  require(luaH_hashdir(table->node) == NULL &&
+          luaH_readarray(table) == original);
+  check(observer, 32, 32);
+  put(L, -256, 256);
+  require(luaH_hashdir(table->node) != NULL);
+  require(table->asize == LUA_ARRAY_STRIPE && luaH_integerarray(table));
+  stripe = luaH_readarray(table);
+  for (unsigned i = 1; i < LUA_ARRAY_LANES; ++i) {
+    uintptr_t a = (uintptr_t)luaH_integercell(stripe, i - 1);
+    uintptr_t b = (uintptr_t)luaH_integercell(stripe, i);
+    require((a >> 6) != (b >> 6));
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= 8; ++i)
+    check(observer, i, i);
+  for (int i = 1; i <= 256; ++i)
+    check(observer, -i, i);
+  check(observer, 32, 32);
+}
+
+static void check_shared_hash_run(lua_State *L) {
+  const lua_Integer start = 1 << 18;
+  Table *table;
+  lua_State *observer;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  table = (Table *)lua_topointer(L, 1);
+  observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, observer, 1);
+  for (int i = 1; i <= 512; ++i)
+    put(L, start + i * 512, i);
+  require(luaH_hashdir(table->node) == NULL);
+  for (int i = 1; i <= 4096; ++i)
+    put(L, start + i, i);
+  require(luaH_hashdir(table->node) != NULL && table->asize == 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= 4096; ++i)
+    check(observer, start + i, i);
+  check(observer, start + 512 * 512, 512);
+  require(lua_rawgeti(observer, 1, start) == LUA_TNIL);
+  lua_pop(observer, 1);
 }
 
 static void check_integer_prefix(lua_State *L) {
@@ -1195,6 +1290,9 @@ int main(int argc, char **argv) {
   check_integer_image_growth(L, 0);
   check_integer_image_growth(L, 1);
   check_sparse_array_blocks(L);
+  check_stable_array_prefix(L);
+  check_striped_prefix(L);
+  check_shared_hash_run(L);
   check_integer_prefix(L);
   check_integer_growth(L);
   check_prefilled_hash(L, 1);
