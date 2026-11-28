@@ -585,6 +585,36 @@ local bytes = string.pack('<i8I2',-42,65535)
 local signed, unsigned, position = string.unpack('<i8I2',bytes)
 assert(signed==-42 and unsigned==65535 and position==#bytes+1)
 do
+  local pack, unpack = string.pack, string.unpack
+  local aligned = '>!4 B Xh i2 <I2'
+  for i = 1, 16 do
+    local binary = pack(aligned, i, -42, 0x1234)
+    equal(binary, string.char(i, 0, 255, 214, 0x34, 0x12))
+    local a,b,c,next_byte = unpack(aligned, 'head'..binary, -6)
+    assert(a==i and b==-42 and c==0x1234 and next_byte==11)
+  end
+  local mixed = 'c3s1z'
+  local binary = pack(mixed, 'a', 'x\0y', 'tail')
+  equal(binary,'a\0\0\3x\0ytail\0')
+  local first, second, third, next_byte = unpack(mixed, binary)
+  assert(first=='a\0\0' and second=='x\0y' and third=='tail')
+  assert(next_byte==#binary+1)
+  local bits = pack('<f>d=n', 1.5, -2.25, 3.125)
+  local a,b,c,last = unpack('<f>d=n', bits)
+  assert(a==1.5 and b==-2.25 and c==3.125 and last==#bits+1)
+  equal(pack('<I2c3', '257', 45), '\1\1'..'45\0')
+  local ok, reason = pcall(function()
+    local value = pack('B?', 256)
+    return #value
+  end)
+  assert(not ok and reason:find('unsigned overflow',1,true))
+  ok, reason = pcall(function()
+    local value = unpack('<I8?', '\0')
+    return value
+  end)
+  assert(not ok and reason:find('data string too short',1,true))
+end
+do
   local format = '<I2'..('I2'):rep(95)
   local values = {}
   for i=1,96 do values[i]=i*17 end

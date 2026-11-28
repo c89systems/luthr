@@ -34,13 +34,21 @@ end
 local function work(id)
   local own = {}
   local sum = 0
+  local payload = ("bin\0"):rep(15)
+  local format = ">I4s2s2"
   for i = 1, count do
     own[name(id, i)] = i
     local stable = i % 128 + 1
     assert(names[name(0, stable)] == stable)
     local result = name(id + 1024, i)
     assert(#result == 8 and rawlen(result) == 8)
-    if i % 127 == 0 then collectgarbage("step", 0) end
+    if i % 127 == 0 then
+      local record = string.pack(format, i, payload, result)
+      local index, long, short, following = string.unpack(format, record)
+      collectgarbage("step", 0)
+      assert(index == i and long == payload and short == result)
+      assert(following == #record + 1)
+    end
   end
   collectgarbage("collect")
   for i = 1, count do

@@ -9,6 +9,8 @@ LUAI_FUNC int luaB_strbyte (lua_State *L);
 LUAI_FUNC int luaB_strfind (lua_State *L);
 LUAI_FUNC int luaB_strmatch (lua_State *L);
 LUAI_FUNC int luaB_strformat (lua_State *L);
+LUAI_FUNC int luaB_strpack (lua_State *L);
+LUAI_FUNC int luaB_strunpack (lua_State *L);
 LUAI_FUNC int luaB_strlen (lua_State *L);
 LUAI_FUNC int luaB_utf8len (lua_State *L);
 LUAI_FUNC int luaB_mathtointeger (lua_State *L);
@@ -51,7 +53,7 @@ enum {
 #define LUA_NUMERIC_ENUM(name, expression) LUA_LEAF_MATH_##name,
   LUA_NUMERIC_FUNCTIONS(LUA_NUMERIC_ENUM)
 #undef LUA_NUMERIC_ENUM
-  LUA_LEAF_STRFORMAT, LUA_LEAF_OSDIFFTIME,
+  LUA_LEAF_STRFORMAT, LUA_LEAF_OSDIFFTIME, LUA_LEAF_STRPACK, LUA_LEAF_STRUNPACK,
   LUA_LEAF_COUNT
 };
 
@@ -68,6 +70,9 @@ LUAI_FUNC int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
 LUAI_FUNC int luaB_leafformat (lua_State *L, StkId func, int nargs, TValue *value,
                                int wanted, const Instruction *at,
                                int *returned);
+LUAI_FUNC int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
+                               TValue *value, int wanted,
+                               const Instruction *at, int *returned);
 
 /* The direct matcher needs room for two positions and two captures,
 ** or up to four captures when it returns no positions. */

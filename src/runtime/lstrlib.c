@@ -2384,7 +2384,8 @@ typedef enum KOption {
   Kzstr,	/* zero-terminated strings */
   Kpadding,	/* padding */
   Kpaddalign,	/* padding for alignment */
-  Knop		/* no-op (configuration or spaces) */
+  Knop,		/* no-op (configuration or spaces) */
+  Kinvalid	/* invalid format during a speculative decode */
 } KOption;
 
 
@@ -2413,9 +2414,11 @@ static size_t getnum (const char **fmt, size_t df) {
 */
 static unsigned getnumlimit (Header *h, const char **fmt, size_t df) {
   size_t sz = getnum(fmt, df);
-  if (l_unlikely((sz - 1u) >= MAXINTSIZE))
-    return cast_uint(luaL_error(h->L,
-               "integral size (%d) out of limits [1,%d]", sz, MAXINTSIZE));
+  if (l_unlikely((sz - 1u) >= MAXINTSIZE)) {
+    if (h->L != NULL)
+      luaL_error(h->L, "integral size (%d) out of limits [1,%d]", sz, MAXINTSIZE);
+    return 0;
+  }
   return cast_uint(sz);
 }
 
@@ -2452,13 +2455,15 @@ static KOption getoption (Header *h, const char **fmt, size_t *size) {
     case 'f': *size = sizeof(float); return Kfloat;
     case 'n': *size = sizeof(lua_Number); return Knumber;
     case 'd': *size = sizeof(double); return Kdouble;
-    case 'i': *size = getnumlimit(h, fmt, sizeof(int)); return Kint;
-    case 'I': *size = getnumlimit(h, fmt, sizeof(int)); return Kuint;
-    case 's': *size = getnumlimit(h, fmt, sizeof(size_t)); return Kstring;
+    case 'i': *size = getnumlimit(h, fmt, sizeof(int)); return *size ? Kint : Kinvalid;
+    case 'I': *size = getnumlimit(h, fmt, sizeof(int)); return *size ? Kuint : Kinvalid;
+    case 's': *size = getnumlimit(h, fmt, sizeof(size_t)); return *size ? Kstring : Kinvalid;
     case 'c':
       *size = getnum(fmt, cast_sizet(-1));
-      if (l_unlikely(*size == cast_sizet(-1)))
-        luaL_error(h->L, "missing size for format option 'c'");
+      if (l_unlikely(*size == cast_sizet(-1))) {
+        if (h->L != NULL) luaL_error(h->L, "missing size for format option 'c'");
+        return Kinvalid;
+      }
       return Kchar;
     case 'z': return Kzstr;
     case 'x': *size = 1; return Kpadding;
@@ -2470,49 +2475,58 @@ static KOption getoption (Header *h, const char **fmt, size_t *size) {
     case '!': {
       const size_t maxalign = offsetof(struct cD, u);
       h->maxalign = getnumlimit(h, fmt, maxalign);
+      if (h->maxalign == 0) return Kinvalid;
       break;
     }
-    default: luaL_error(h->L, "invalid format option '%c'", opt);
+    default:
+      if (h->L != NULL) luaL_error(h->L, "invalid format option '%c'", opt);
+      return Kinvalid;
   }
   return Knop;
 }
 
 
 /*
-** Read, classify, and fill other details about the next option.
-** 'psize' is filled with option's size, 'notoalign' with its
-** alignment requirements.
-** Local variable 'size' gets the size to be aligned. (Kpadal option
-** always gets its full alignment, other options are limited by
-** the maximum alignment ('maxalign'). Kchar option needs no alignment
-** despite its size.
+** Read the next field's width and effective alignment. Its padding
+** depends on the current offset, which can follow variable-length data.
 */
-static KOption getdetails (Header *h, size_t totalsize, const char **fmt,
-                           size_t *psize, unsigned *ntoalign) {
+static KOption getfieldformat (Header *h, const char **fmt, size_t *psize,
+                                unsigned *alignment) {
   KOption opt = getoption(h, fmt, psize);
   size_t align = *psize;  /* usually, alignment follows size */
   if (opt == Kpaddalign) {  /* 'X' gets alignment from following option */
-    if (**fmt == '\0' || getoption(h, fmt, &align) == Kchar || align == 0)
-      luaL_argerror(h->L, 1, "invalid next option for option 'X'");
+    KOption next = **fmt != '\0' ? getoption(h, fmt, &align) : Kinvalid;
+    if (next == Kchar || next == Kinvalid || align == 0) {
+      if (h->L != NULL) luaL_argerror(h->L, 1, "invalid next option for option 'X'");
+      return Kinvalid;
+    }
   }
-  if (align <= 1 || opt == Kchar)  /* need no alignment? */
-    *ntoalign = 0;
-  else {
+  if (align <= 1 || opt == Kchar) align = 1;  /* need no alignment */
+  else if (opt != Kinvalid) {
     if (align > h->maxalign)  /* enforce maximum alignment */
       align = h->maxalign;
     if (l_unlikely(!ispow2(align))) {  /* not a power of 2? */
-      *ntoalign = 0;  /* to avoid warnings */
-      luaL_argerror(h->L, 1, "format asks for alignment not power of 2");
-    }
-    else {
-      /* 'szmoda' = totalsize % align */
-      unsigned szmoda = cast_uint(totalsize & (align - 1));
-      *ntoalign = cast_uint((align - szmoda) & (align - 1));
+      if (h->L != NULL)
+        luaL_argerror(h->L, 1, "format asks for alignment not power of 2");
+      return Kinvalid;
     }
   }
+  *alignment = cast_uint(align);
   return opt;
 }
 
+l_sinline unsigned binarypadding (size_t position, unsigned align) {
+  return cast_uint(0u - position) & (align - 1);
+}
+
+static KOption getdetails (Header *h, size_t position, const char **fmt,
+                           size_t *size, unsigned *padding) {
+  unsigned align = 1;
+  KOption opt = getfieldformat(h, fmt, size, &align);
+  lua_assert(opt != Kinvalid);
+  *padding = binarypadding(position, align);
+  return opt;
+}
 
 /*
 ** Pack integer 'n' with 'size' bytes and 'islittle' endianness.
@@ -2520,9 +2534,8 @@ static KOption getdetails (Header *h, size_t totalsize, const char **fmt,
 ** the size of a Lua integer, correcting the extra sign-extension
 ** bytes if necessary (by default they would be zeros).
 */
-static void packint (luaL_Buffer *b, lua_Unsigned n,
-                     int islittle, unsigned size, int neg) {
-  char *buff = luaL_prepbuffsize(b, size);
+static void writebinaryint (char *buff, lua_Unsigned n,
+                              int islittle, unsigned size, int neg) {
   unsigned i;
   buff[islittle ? 0 : size - 1] = (char)(n & MC);  /* first byte */
   for (i = 1; i < size; i++) {
@@ -2533,7 +2546,21 @@ static void packint (luaL_Buffer *b, lua_Unsigned n,
     for (i = SZINT; i < size; i++)  /* correct extra bytes */
       buff[islittle ? i : size - 1 - i] = (char)MC;
   }
-  luaL_addsize(b, size);  /* add result to buffer */
+}
+
+static void packint (luaL_Buffer *b, lua_Unsigned n,
+                     int islittle, unsigned size, int neg) {
+  writebinaryint(luaL_prepbuffsize(b, size), n, islittle, size, neg);
+  luaL_addsize(b, size);
+}
+
+static int binaryintfits (lua_Integer n, unsigned size, int issigned) {
+  if (size >= SZINT) return 1;
+  if (issigned) {
+    lua_Integer lim = (lua_Integer)1 << (size * NB - 1);
+    return -lim <= n && n < lim;
+  }
+  return (lua_Unsigned)n < ((lua_Unsigned)1 << (size * NB));
 }
 
 
@@ -2553,7 +2580,7 @@ static void copywithendian (char *dest, const char *src,
 }
 
 
-static int str_pack (lua_State *L) {
+int luaB_strpack (lua_State *L) {
   LuaNativeRoot format;
   size_t formatlen;
   luaL_Buffer b;
@@ -2577,18 +2604,13 @@ static int str_pack (lua_State *L) {
     switch (opt) {
       case Kint: {  /* signed integers */
         lua_Integer n = luaL_checkinteger(L, arg);
-        if (size < SZINT) {  /* need overflow check? */
-          lua_Integer lim = (lua_Integer)1 << ((size * NB) - 1);
-          luaL_argcheck(L, -lim <= n && n < lim, arg, "integer overflow");
-        }
+        luaL_argcheck(L, binaryintfits(n, cast_uint(size), 1), arg, "integer overflow");
         packint(&b, (lua_Unsigned)n, h.islittle, cast_uint(size), (n < 0));
         break;
       }
       case Kuint: {  /* unsigned integers */
         lua_Integer n = luaL_checkinteger(L, arg);
-        if (size < SZINT)  /* need overflow check? */
-          luaL_argcheck(L, (lua_Unsigned)n < ((lua_Unsigned)1 << (size * NB)),
-                           arg, "unsigned overflow");
+        luaL_argcheck(L, binaryintfits(n, cast_uint(size), 0), arg, "unsigned overflow");
         packint(&b, (lua_Unsigned)n, h.islittle, cast_uint(size), 0);
         break;
       }
@@ -2658,6 +2680,7 @@ static int str_pack (lua_State *L) {
       case Kpaddalign: case Knop:
         arg--;  /* undo increment */
         break;
+      case Kinvalid: lua_assert(0); break;
     }
     luaQ_work(L, &h.work);
   }
@@ -2698,8 +2721,8 @@ static int str_packsize (lua_State *L) {
 ** it must check the unread bytes to see whether they do not cause an
 ** overflow.
 */
-static lua_Integer unpackint (lua_State *L, const char *str,
-                              int islittle, int size, int issigned) {
+static int readbinaryint (const char *str, int islittle, int size,
+                            int issigned, lua_Integer *result) {
   lua_Unsigned res = 0;
   int i;
   int limit = (size  <= SZINT) ? size : SZINT;
@@ -2717,10 +2740,20 @@ static lua_Integer unpackint (lua_State *L, const char *str,
     int mask = (!issigned || (lua_Integer)res >= 0) ? 0 : MC;
     for (i = limit; i < size; i++) {
       if (l_unlikely((unsigned char)str[islittle ? i : size - 1 - i] != mask))
-        luaL_error(L, "%d-byte integer does not fit into Lua Integer", size);
+        return 0;
     }
   }
-  return (lua_Integer)res;
+  *result = (lua_Integer)res;
+  return 1;
+}
+
+static lua_Integer unpackint (lua_State *L, const char *str,
+                              int islittle, int size, int issigned) {
+  lua_Integer result;
+  if (!readbinaryint(str, islittle, size, issigned, &result))
+    return cast(lua_Integer,
+      luaL_error(L, "%d-byte integer does not fit into Lua Integer", size));
+  return result;
 }
 
 
@@ -2730,7 +2763,7 @@ static void unpackstring (lua_State *L, Header *h, const char *src, size_t len) 
 }
 
 
-static int str_unpack (lua_State *L) {
+int luaB_strunpack (lua_State *L) {
   LuaNativeRoot roots[2];
   size_t formatlen, ld, pos;
   Header h;
@@ -2806,6 +2839,7 @@ static int str_unpack (lua_State *L) {
       case Kpaddalign: case Kpadding: case Knop:
         n--;  /* undo increment */
         break;
+      case Kinvalid: lua_assert(0); break;
     }
     pos += size;
     luaQ_work(L, &h.work);
@@ -2816,6 +2850,262 @@ static int str_unpack (lua_State *L) {
   luaR_poproot(L, &roots[0]);
   lua_unlock(L);
   return n + 1;
+}
+
+enum { BINARY_FORMAT_BYTES = 32, BINARY_FIELDS = 8, BINARY_BYTES = 128 };
+
+typedef struct BinaryField {
+  lu_byte option, size, align, little;
+} BinaryField;
+
+typedef struct BinaryPlan {
+  char format[BINARY_FORMAT_BYTES];
+  unsigned length;
+  int count;
+  unsigned values;
+  BinaryField fields[BINARY_FIELDS];
+} BinaryPlan;
+
+typedef struct BinarySlice {
+  const char *bytes;
+  size_t length;
+} BinarySlice;
+
+/* Formats contain no VM pointers. Consume the carrier-local plan before
+** allocating a result or entering a path that can park. */
+static __attribute__((noipa)) const BinaryPlan *binaryplan (TString *format) {
+  static __thread BinaryPlan plans[4];
+  size_t len;
+  const char *text = getlstr(format, len);
+  BinaryPlan *plan;
+  if (len == 0 || len > BINARY_FORMAT_BYTES) return NULL;
+  plan = &plans[(len + cast_uchar(text[len / 2])) % 4];
+  if (plan->length != len || memcmp(plan->format, text, len) != 0) {
+    Header h;
+    const char *next = text;
+    int count = 0;
+    unsigned values = 0;
+    initheader(NULL, &h);
+    memcpy(plan->format, text, len);
+    plan->length = cast_uint(len);
+    plan->count = -1;
+    while (*next != '\0') {
+      size_t size;
+      unsigned align;
+      KOption op = getfieldformat(&h, &next, &size, &align);
+      if (op == Knop) continue;
+      if (op == Kinvalid || size > BINARY_BYTES || count == BINARY_FIELDS)
+        return NULL;
+      plan->fields[count++] = (BinaryField){cast_byte(op), cast_byte(size),
+                                           cast_byte(align), cast_byte(h.islittle)};
+      values += op != Kpadding && op != Kpaddalign;
+    }
+    plan->count = count;
+    plan->values = values;
+  }
+  return plan->count >= 0 ? plan : NULL;
+}
+
+static int encodebinary (const BinaryPlan *plan, StkId args,
+                           char *output, size_t *length) {
+  size_t pos = 0;
+  for (int i = 0; i < plan->count; ++i) {
+    BinaryField field = plan->fields[i];
+    unsigned size = field.size, pad = binarypadding(pos, field.align);
+    const TValue *value;
+    char *dest;
+    if (pad + size > BINARY_BYTES - pos) return 0;
+    if (pad != 0) memset(output + pos, LUAL_PACKPADBYTE, pad);
+    pos += pad;
+    dest = output + pos;
+    pos += size;
+    if (field.option == Kpaddalign) continue;
+    if (field.option == Kpadding) {
+      *dest = LUAL_PACKPADBYTE;
+      continue;
+    }
+    value = s2v(args++);
+    switch (field.option) {
+      case Kint: case Kuint: {
+        int issigned = field.option == Kint;
+        lua_Integer n;
+        if (!tointegerns(value, &n) || !binaryintfits(n, size, issigned))
+          return 0;
+        writebinaryint(dest, (lua_Unsigned)n, field.little, size, issigned && n < 0);
+        break;
+      }
+      case Kchar: case Kstring: case Kzstr: {
+        size_t len;
+        const char *source;
+        if (!ttisstring(value)) return 0;
+        source = getlstr(tsvalue(value), len);
+        if (field.option == Kchar) {
+          if (len > size) return 0;
+          memset(dest + len, LUAL_PACKPADBYTE, size - len);
+        }
+        else {
+          if (len > BINARY_BYTES - pos) return 0;
+          if (field.option == Kzstr) {
+            if (len == BINARY_BYTES - pos || memchr(source, '\0', len) != NULL)
+              return 0;
+            dest[len] = '\0';
+            ++pos;
+          }
+          else {
+            if (!binaryintfits(cast(lua_Integer, len), size, 0)) return 0;
+            writebinaryint(dest, len, field.little, size, 0);
+            dest += size;
+          }
+          pos += len;
+        }
+        memcpy(dest, source, len);
+        break;
+      }
+      case Kfloat: case Kdouble: case Knumber: {
+        lua_Number n;
+        if (!tonumberns(value, n)) return 0;
+        if (field.option == Kfloat) {
+          float f = (float)n;
+          copywithendian(dest, (const char *)&f, size, field.little);
+        }
+        else if (field.option == Kdouble) {
+          double d = (double)n;
+          copywithendian(dest, (const char *)&d, size, field.little);
+        }
+        else copywithendian(dest, (const char *)&n, size, field.little);
+        break;
+      }
+      default: return 0;
+    }
+  }
+  *length = pos;
+  return 1;
+}
+
+static int decodebinary (const BinaryPlan *plan, const char *bytes, size_t len,
+                           size_t pos, TValue *values, BinarySlice *slices) {
+  unsigned n = 0;
+  for (int i = 0; i < plan->count; ++i) {
+    BinaryField field = plan->fields[i];
+    unsigned size = field.size, pad = binarypadding(pos, field.align);
+    const char *source;
+    if (pad + size > len - pos) return -1;
+    pos += pad;
+    source = bytes + pos;
+    pos += size;
+    switch (field.option) {
+      case Kint: case Kuint: {
+        lua_Integer integer;
+        if (!readbinaryint(source, field.little, size, field.option == Kint,
+                            &integer)) return -1;
+        setivalue(&values[n++], integer);
+        break;
+      }
+      case Kchar:
+        slices[n++] = (BinarySlice){source, size};
+        break;
+      case Kstring: {
+        lua_Integer length;
+        if (!readbinaryint(source, field.little, size, 0, &length) ||
+            (lua_Unsigned)length > len - pos) return -1;
+        slices[n++] = (BinarySlice){bytes + pos, cast_sizet(length)};
+        pos += cast_sizet(length);
+        break;
+      }
+      case Kzstr: {
+        const char *end = memchr(source, '\0', len - pos);
+        if (end == NULL) return -1;
+        slices[n++] = (BinarySlice){source, cast_sizet(end - source)};
+        pos = cast_sizet(end - bytes) + 1;
+        break;
+      }
+      case Kfloat: {
+        float f;
+        copywithendian((char *)&f, source, size, field.little);
+        setfltvalue(&values[n++], (lua_Number)f);
+        break;
+      }
+      case Kdouble: {
+        double d;
+        copywithendian((char *)&d, source, size, field.little);
+        setfltvalue(&values[n++], (lua_Number)d);
+        break;
+      }
+      case Knumber: {
+        lua_Number number;
+        copywithendian((char *)&number, source, size, field.little);
+        setfltvalue(&values[n++], number);
+        break;
+      }
+      case Kpadding: case Kpaddalign: break;
+      default: return -1;
+    }
+  }
+  setivalue(&values[n++], cast(lua_Integer, pos) + 1);
+  return cast_int(n);
+}
+
+int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
+                      TValue *values, int wanted, const Instruction *at,
+                      int *returned) {
+  char output[BINARY_BYTES];
+  BinarySlice slices[LUA_LEAF_RESULTS] = {{0}};
+  const BinaryPlan *plan;
+  int n, i;
+  LuaNativeRoot subject;
+  if (!ttisstring(s2v(func + 1))) return -1;
+  plan = binaryplan(tsvalue(s2v(func + 1)));
+  if (plan == NULL) return -1;
+  if (unpack) {
+    size_t len, start;
+    const char *src;
+    lua_Integer first = 1;
+    if (nargs < 2 || !ttisstring(s2v(func + 2)) ||
+        plan->values >= LUA_LEAF_RESULTS) return -1;
+    if (nargs >= 3 && !ttisnil(s2v(func + 3)) &&
+        !tointegerns(s2v(func + 3), &first)) return -1;
+    src = getlstr(tsvalue(s2v(func + 2)), len);
+    start = luaB_firstpos(first, len) - 1;
+    if (len > BINARY_BYTES || start > len) return -1;
+    n = decodebinary(plan, src, len, start, values, slices);
+    if (n < 0) return -1;
+  }
+  else {
+    size_t len;
+    if (plan->values > cast_uint(nargs - 1) ||
+        !encodebinary(plan, func + 2, output, &len)) return -1;
+    slices[0] = (BinarySlice){output, len};
+    n = 1;
+  }
+  for (i = 0; i < n; ++i) {
+    if (slices[i].bytes != NULL) {
+      TString *ts = luaS_tryresultlstr(L, slices[i].bytes, slices[i].length);
+      if (ts == NULL) break;
+      setsvalue(L, &values[i], ts);
+    }
+  }
+  if (i == n) return n;
+  if (luaD_beginleafresult(L, func, nargs, wanted, at) == NULL) return -1;
+  if (unpack) {
+    luaR_pushroot(L, &subject);
+    luaR_setroot(L, &subject, s2v(func + 2));
+  }
+  for (i = 0; i < n; ++i) {
+    if (slices[i].bytes != NULL) {
+      TString *ts = luaS_resultlstr(L, slices[i].bytes, slices[i].length);
+      setsvalue2s(L, L->top.p, ts);
+      api_incr_top(L);
+    }
+    else {
+      setobj2s(L, L->top.p, &values[i]);
+      api_incr_top(L);
+    }
+  }
+  if (unpack) luaR_poproot(L, &subject);
+  luaC_checkGC(L);
+  luaD_poscall(L, L->ci, n);
+  *returned = 1;
+  return n;
 }
 
 /* }====================================================== */
@@ -2836,9 +3126,9 @@ static const luaL_Reg strlib[] = {
   {"reverse", str_reverse},
   {"sub", luaB_strsub},
   {"upper", str_upper},
-  {"pack", str_pack},
+  {"pack", luaB_strpack},
   {"packsize", str_packsize},
-  {"unpack", str_unpack},
+  {"unpack", luaB_strunpack},
   {NULL, NULL}
 };
 
