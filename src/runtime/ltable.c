@@ -263,7 +263,7 @@ static unsigned hashpart (const TValue *key) {
 l_sinline Node *keynodes (const Table *table, const TValue *key) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_RELAXED);
   LuaHashDirectory *directory = luaH_hashdir(image);
-  if (luaH_recordkeys(image) != NULL) return cast(Node *, &luaH_dummynode);
+  if (luaH_recordshape(image) != 0) return cast(Node *, &luaH_dummynode);
   if (directory == NULL) return image;
   return ttisnil(key) ? cast(Node *, &luaH_dummynode) :
                        luaH_part(directory, hashpart(key))->nodes;
@@ -1565,16 +1565,17 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   return t;
 }
 
-Table *luaH_newrecord (lua_State *L, Table *keys, int tasklocal) {
+Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
   unsigned i;
   uintptr_t tags = LUA_RECORD_TAGS;
-  Table *t = newtable(L, keys->asize * sizeof(Value), tasklocal, 0);
-  lua_assert(keys->asize <= LUA_RECORD_MAX_FIELDS);
-  t->node = cast(Node *, cast(uintptr_t, keys) | LUA_RECORD_TAG);
-  for (i = 0; i < keys->asize; i++)
+  Table *t = newtable(L, luaH_recordcount(keys) * sizeof(Value), tasklocal, 0);
+  lua_assert(luaH_recordcount(keys) <= LUA_RECORD_MAX_FIELDS);
+  t->node = cast(Node *, keys);
+  for (i = 0; i < luaH_recordcount(keys); i++)
     tags |= cast(uintptr_t, LUA_VABSTKEY) << ((i + 1) * 8);
   t->arraydata = tags;
-  if (!luaC_tasklayout(L, t, keys)) luaC_objbarrier(L, t, keys);
+  if (!luaC_tasklayout(L, t, luaH_recordobject(keys)))
+    luaC_objbarrier(L, t, luaH_recordobject(keys));
   return t;
 }
 
@@ -1654,7 +1655,7 @@ Table *luaH_trycachedtable (lua_State *L, unsigned asize, unsigned hsize) {
 
 
 l_sinline lu_mem hashbytes (const Table *owner, Node *nodes) {
-  return (nodes != &luaH_dummynode && luaH_recordkeys(nodes) == NULL &&
+  return (nodes != &luaH_dummynode && luaH_recordshape(nodes) == 0 &&
           separate(owner, hashbase(nodes)))
     ? sizehash(nodes) : 0;
 }
@@ -1934,7 +1935,8 @@ static lu_byte freezerecordslot (Table *table, uintptr_t image, uintptr_t tags,
 }
 
 static void materializerecord (lua_State *L, Table *t) {
-  Table image, *keys = luaH_recordkeys(t->node);
+  Table image;
+  LuaRecordShape keys = luaH_recordshape(t->node);
   uintptr_t previous = t->arraydata;
   LuaRecordStorage *backing = luaH_recordbacking(previous);
   LuaTableRetirement *retirement = NULL;
@@ -1942,8 +1944,8 @@ static void materializerecord (lua_State *L, Table *t) {
   unsigned i;
   int logsize;
   size_t bytes;
-  if (keys == NULL) return;
-  logsize = luaO_ceillog2(keys->asize);
+  if (keys == 0) return;
+  logsize = luaO_ceillog2(luaH_recordcount(keys));
   bytes = nodebytes(logsize);
   luaC_taskbacking(L, t, bytes);
   if (backing != NULL) retirement = luaM_new(L, LuaTableRetirement);
@@ -1956,12 +1958,12 @@ static void materializerecord (lua_State *L, Table *t) {
   previous = t->arraydata;  /* an allocation retry may have cleared weak values */
   lua_assert(luaH_recordbacking(previous) == backing);
   tags = luaH_recordtags(previous);
-  for (i = 0; i < keys->asize; i++) {
+  for (i = 0; i < luaH_recordcount(keys); i++) {
     TValue value;
     if (!tagisempty(freezerecordslot(t, previous, tags, i, &value))) {
       TValue key;
       int inserted;
-      arr2obj(keys, i, &key);
+      setsvalue(L, &key, luaH_recordname(keys, i));
       inserted = insertkey(NULL, image.node, &key, &value);
       lua_assert(inserted);
       UNUSED(inserted);
@@ -2070,7 +2072,7 @@ l_sinline const TValue *findinteger (Node *n, lua_Integer key) {
 }
 
 static const TValue *getintfromhash (Node *nodes, lua_Integer key) {
-  if (luaH_recordkeys(nodes) != NULL) return &luaH_absentkey;
+  if (luaH_recordshape(nodes) != 0) return &luaH_absentkey;
   return findinteger(nodes + hashint(nodesteps(nodes), key, nodes->u.partitioned),
                      key);
 }
@@ -2144,22 +2146,22 @@ static const TValue *gethashshortstr (Table *t, TString *key) {
 }
 
 lu_byte luaH_getshortowned (Table *t, TString *key, TValue *res) {
-  Table *keys = luaH_recordkeys(t->node);
-  if (keys != NULL) {
+  LuaRecordShape keys = luaH_recordshape(t->node);
+  if (keys != 0) {
     unsigned index = luaH_recordindex(keys, key);
-    return index < keys->asize ? withvariant(luaH_recordvalue(t, index, res))
+    return index < luaH_recordcount(keys) ? withvariant(luaH_recordvalue(t, index, res))
                               : LUA_VABSTKEY;
   }
   return luaH_hashvalue(gethashshortstr(t, key), res);
 }
 
 
-static unsigned recordlongindex (const Table *keys, TString *key) {
+static unsigned recordlongindex (LuaRecordShape keys, TString *key) {
   unsigned i;
   if (tsslen(key) <= LUAI_MAXSHORTLEN)
-    for (i = 0; i < keys->asize; i++)
-      if (luaS_eqstr(key, gco2ts(getArrVal(keys, i)->gc))) return i;
-  return keys->asize;
+    for (i = 0; i < luaH_recordcount(keys); i++)
+      if (luaS_eqstr(key, luaH_recordname(keys, i))) return i;
+  return luaH_recordcount(keys);
 }
 
 static const TValue *gethashlongstr (Table *t, TString *key) {
@@ -2170,10 +2172,10 @@ static const TValue *gethashlongstr (Table *t, TString *key) {
 }
 
 static lu_byte rawgetlongstr (Table *t, TString *key, TValue *result) {
-  Table *keys = luaH_recordkeys(t->node);
-  if (keys != NULL) {
+  LuaRecordShape keys = luaH_recordshape(t->node);
+  if (keys != 0) {
     unsigned index = recordlongindex(keys, key);
-    return index < keys->asize ? withvariant(luaH_recordvalue(t, index, result))
+    return index < luaH_recordcount(keys) ? withvariant(luaH_recordvalue(t, index, result))
                               : LUA_VABSTKEY;
   }
   return luaH_hashvalue(gethashlongstr(t, key), result);
@@ -2313,7 +2315,7 @@ static int psetint (lua_State *L, Table *t, lua_Integer key, TValue *val) {
 
 
 static int rawpset (lua_State *L, Table *t, const TValue *key, TValue *val) {
-  lua_assert(luaH_recordkeys(t->node) == NULL);
+  lua_assert(luaH_recordshape(t->node) == 0);
   luaC_tracevalue(L, key);
   switch (ttypetag(key)) {
     case LUA_VSHRSTR:
@@ -2468,9 +2470,9 @@ l_sinline int __attribute__((always_inline)) findhashslot (
     LuaTableSlot *slot, int writing) {
   Node *base = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaHashDirectory *directory = luaH_hashdir(base);
-  Table *keys = luaH_recordkeys(base);
+  LuaRecordShape keys = luaH_recordshape(base);
   uint64_t revision = 0;
-  if (keys != NULL) return writing || !ttisstring(key);
+  if (keys != 0) return writing || !ttisstring(key);
   if (directory != NULL) {
     unsigned index = scalar == LUA_VNUMINT ? integerpart(ivalue(key)) :
       scalar == ctb(LUA_VSHRSTR) ? distributedpart(tsvalue(key)->hash) :
@@ -3861,15 +3863,15 @@ static int __attribute__((noinline)) sharedset (lua_State *L, Table *table,
                        LuaTableWriteRetry *retry) {
   if (ttisshrstring(key)) {
     TString *name = tsvalue(key);
-    Table *keys;
+    LuaRecordShape keys;
     /* Finalizer registrations serialize or validate against layout changes. */
     if (name->shrlen == 4 && memcmp(getshrstr(name), "__gc", 4) == 0) return 0;
-    keys = luaH_recordkeys(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
-    if (keys != NULL) {
+    keys = luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
+    if (keys != 0) {
       unsigned field = luaH_recordindex(keys, name);
       uintptr_t image;
       lu_byte kind;
-      if (field >= keys->asize) return 0;
+      if (field >= luaH_recordcount(keys)) return 0;
       image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
       kind = (image & LUA_RECORD_TAGS)
         ? luaH_recordtag(luaH_recordtags(image), field) : LUA_VABSTKEY;
@@ -3916,7 +3918,7 @@ static int __attribute__((noinline)) assignpackedrecord (lua_State *L,
     LuaRecordStorage *backing = luaH_recordbacking(table->arraydata);
     int install = backing == NULL;
     if (install) {
-      unsigned i, fields = luaH_recordkeys(table->node)->asize;
+      unsigned i, fields = luaH_recordcount(luaH_recordshape(table->node));
       backing = luaM_new(L, LuaRecordStorage);
       backing->tags = table->arraydata;  /* allocation can clear weak entries */
       for (i = 0; i < fields; i++) {
@@ -3963,10 +3965,10 @@ l_sinline int storeownedrecord (lua_State *L, Table *table, Value *payload,
   return 1;
 }
 
-l_sinline unsigned recordwriteindex (Table *keys, const TValue *key) {
+l_sinline unsigned recordwriteindex (LuaRecordShape keys, const TValue *key) {
   if (ttisshrstring(key)) return luaH_recordindex(keys, tsvalue(key));
   if (ttislngstring(key)) return recordlongindex(keys, tsvalue(key));
-  return keys->asize;
+  return luaH_recordcount(keys);
 }
 
 l_sinline int ignorerecordmiss (Table *table, const TValue *key,
@@ -3975,13 +3977,13 @@ l_sinline int ignorerecordmiss (Table *table, const TValue *key,
          !ttisnil(key) && !(ttisfloat(key) && luai_numisnan(fltvalue(key)));
 }
 
-l_sinline int assignrecord (lua_State *L, Table *table, Table *keys,
+l_sinline int assignrecord (lua_State *L, Table *table, LuaRecordShape keys,
                              const TValue *key, TValue *value, int raw) {
   unsigned index = recordwriteindex(keys, key);
   uintptr_t image;
   LuaRecordStorage *backing;
   lu_byte tag;
-  if (index == keys->asize) return ignorerecordmiss(table, key, value, raw);
+  if (index == luaH_recordcount(keys)) return ignorerecordmiss(table, key, value, raw);
   image = table->arraydata;
   backing = luaH_recordbacking(image);
   tag = luaH_recordtag(luaH_recordtags(image), index);
@@ -4008,13 +4010,13 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
                                TValue *value, int raw, int tracing,
                                int retained) {
   Node *nodes = table->node;
-  Table *keys = luaH_recordkeys(nodes);
+  LuaRecordShape keys = luaH_recordshape(nodes);
   LuaHashDirectory *directory;
   unsigned index;
   int result;
-  if (keys != NULL) {
+  if (keys != 0) {
     index = recordwriteindex(keys, key);
-    if (index == keys->asize) return ignorerecordmiss(table, key, value, raw);
+    if (index == luaH_recordcount(keys)) return ignorerecordmiss(table, key, value, raw);
     return storeownedrecord(L, table, luaH_inlinerecordvalues(table) + index,
                             &table->arraydata, index, value, raw, tracing);
   }
@@ -4118,7 +4120,7 @@ int luaH_trytasksetshort (lua_State *L, Table *t, uint64_t state,
   enum { MAX_NATIVE_HASH_NODES = 16 };
   lua_assert(ttisshrstring(key) && luaC_tasktablestate(t, state));
   if (gettableflags(t) & LUA_TABLE_STRING_INDEX) return 0;
-  if (luaH_recordkeys(nodes) == NULL &&
+  if (luaH_recordshape(nodes) == 0 &&
       (luaH_hashdir(nodes) != NULL ||
        nodesteps(nodes) > MAX_NATIVE_HASH_NODES)) return 0;
   if (!luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
@@ -4145,14 +4147,14 @@ int luaH_tryset (lua_State *L, Table *t, const TValue *key, TValue *value,
 
 int luaH_trysetrecord (lua_State *L, Table *t, TString *key, unsigned index,
                        TValue *value) {
-  Table *keys;
+  LuaRecordShape keys;
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
     return 0;
-  keys = luaH_recordkeys(t->node);
+  keys = luaH_recordshape(t->node);
   /* A hook can replace the constructor's receiver. Its live layout must
   ** confirm the field name at the selected slot before the direct store. */
-  if (keys == NULL || index >= keys->asize ||
-      getArrVal(keys, index)->gc != obj2gco(key)) return 0;
+  if (keys == 0 || index >= luaH_recordcount(keys) ||
+      luaH_recordname(keys, index) != key) return 0;
   return tryprivatewrite(L, t, NULL, value, 0, index);
 }
 
@@ -4194,7 +4196,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
                        int raw) {
   int hres;
   LuaHashPart *part;
-  Table *keys;
+  LuaRecordShape keys;
   if (gettableflags(t) & LUA_TABLE_STRING_INDEX)
     luaA_invalidatestringindex(L, t);
   if (gettableflags(t) & LUA_TABLE_STRING_RANGES)
@@ -4204,8 +4206,8 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
     luaA_sharevalue(L, key);
     luaA_sharevalue(L, value);
   }
-  keys = luaH_recordkeys(t->node);
-  if (keys != NULL) {
+  keys = luaH_recordshape(t->node);
+  if (keys != 0) {
     if (assignrecord(L, t, keys, key, value, raw)) {
       invalidateTMcache(t);
       luaC_barrierback(L, obj2gco(t), value);
@@ -4524,11 +4526,11 @@ l_sinline int __attribute__((always_inline)) readshortslot (
   *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   {
-    Table *keys = luaH_recordkeys(nodes);
-    if (keys != NULL) {
+    LuaRecordShape keys = luaH_recordshape(nodes);
+    if (keys != 0) {
       unsigned index = luaH_recordindex(keys, key);
       TValue value = {0};
-      if (index < keys->asize) {
+      if (index < luaH_recordcount(keys)) {
         uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
         LuaRecordStorage *backing;
         lu_byte found;
@@ -4594,7 +4596,7 @@ lua_CFunction luaH_readlightindex (lua_State *L, Udata *object, unsigned *hint) 
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if (layout & (1 | LUA_TABLE_SPLIT_VALUES)) return NULL;
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  if (luaH_hashdir(nodes) != NULL || luaH_recordkeys(nodes) != NULL) return NULL;
+  if (luaH_hashdir(nodes) != NULL || luaH_recordshape(nodes) != 0) return NULL;
   key = G(L)->tmname[TM_INDEX];
   size = nodesteps(nodes);
   index = *hint;
@@ -4647,7 +4649,7 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if ((layout & 1) || !luaC_strongtable(g, table)) return 0;
   image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  if (luaH_recordkeys(image) != NULL) return 0;
+  if (luaH_recordshape(image) != 0) return 0;
   directory = luaH_hashdir(image);
   if (L->strcache != NULL) {
     /* The address selects a hint. The retained table image and complete
@@ -4789,7 +4791,7 @@ static lu_byte __attribute__((noinline)) getrooted (lua_State *L, Table *table,
     LuaTableWriter *writer;
     TValue snapshot;
     uint64_t sequence;
-    if (luaH_recordkeys(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))) break;
+    if (luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))) break;
     if (!luaH_strongaccess(L, table)) break;
     if (luaH_waitlayout(L, table)) continue;
     if (!readsequence(L, table, &sequence)) {
@@ -4889,7 +4891,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
     if (revision & 1) return 0;
     nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   }
-  if (luaH_recordkeys(nodes) != NULL) {
+  if (luaH_recordshape(nodes) != 0) {
     if (!luaH_samelayout(t, sequence)) return 0;
     setnilvalue(res);
     return 1;
@@ -5089,21 +5091,21 @@ void luaH_resizearray (lua_State *L, Table *t, unsigned asize) {
   luaA_end(L, &scope);
 }
 
-static int nextrecord (lua_State *L, Table *t, Table *keys, StkId key) {
+static int nextrecord (lua_State *L, Table *t, LuaRecordShape keys, StkId key) {
   unsigned i = 0;
   TValue value;
   if (!ttisnil(s2v(key))) {
     const TValue *previous = s2v(key);
     if (ttisshrstring(previous)) i = luaH_recordindex(keys, tsvalue(previous));
     else if (ttislngstring(previous)) i = recordlongindex(keys, tsvalue(previous));
-    else i = keys->asize;
-    if (i == keys->asize || luaH_recordvalue(t, i, &value) == LUA_VABSTKEY)
+    else i = luaH_recordcount(keys);
+    if (i == luaH_recordcount(keys) || luaH_recordvalue(t, i, &value) == LUA_VABSTKEY)
       luaG_runerror(L, "invalid key to 'next'");
     i++;
   }
-  for (; i < keys->asize; i++) {
+  for (; i < luaH_recordcount(keys); i++) {
     if (tagisempty(luaH_recordvalue(t, i, &value))) continue;
-    arr2obj(keys, i, s2v(key));
+    setsvalue2s(L, key, luaH_recordname(keys, i));
     setobj2s(L, key + 1, &value);
     return 1;
   }
@@ -5112,11 +5114,11 @@ static int nextrecord (lua_State *L, Table *t, Table *keys, StkId key) {
 
 int luaH_nextlocked (lua_State *L, Table *t, StkId key) {
   LuaObjectScope scope;
-  Table *keys;
+  LuaRecordShape keys;
   int result;
   luaA_begin(L, obj2gco(t), &scope);
-  keys = luaH_recordkeys(t->node);
-  result = keys != NULL ? nextrecord(L, t, keys, key) : rawnext(L, t, key);
+  keys = luaH_recordshape(t->node);
+  result = keys != 0 ? nextrecord(L, t, keys, key) : rawnext(L, t, key);
   if (result) {
     luaC_tracevalue(L, s2v(key));
     luaC_tracevalue(L, s2v(key + 1));

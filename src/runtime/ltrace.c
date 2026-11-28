@@ -71,13 +71,13 @@ l_sinline void traceviewarray (lua_State *L, const Value *array,
 
 void luaC_traceview (lua_State *L, const Table *view) {
   unsigned p, parts;
-  const Table *keys;
+  LuaRecordShape keys;
   if (!luaC_tracing(L)) return;
-  keys = luaH_recordkeys(view->node);
-  if (keys != NULL) {
+  keys = luaH_recordshape(view->node);
+  if (keys != 0) {
     uintptr_t tags = luaH_recordtags(view->arraydata);
-    luaC_traceobject(L, cast(GCObject *, keys));
-    for (p = 0; p < keys->asize; p++) {
+    luaC_traceobject(L, luaH_recordobject(keys));
+    for (p = 0; p < luaH_recordcount(keys); p++) {
       lu_byte tag = luaH_recordtag(tags, p);
       if (tag == LUA_RECORD_WIDE || (tag & BIT_ISCOLLECTABLE)) {
         TValue value = {0};
@@ -134,8 +134,8 @@ void luaC_snapshotproto (lua_State *L, Proto *proto) {
     return;
   if (proto->source != NULL) luaC_traceobject(L, obj2gco(proto->source));
   for (i = 0; i < proto->sizerecords; i++)
-    if (proto->records[i].keys != NULL)
-      luaC_traceobject(L, obj2gco(proto->records[i].keys));
+    if (proto->records[i].keys != 0)
+      luaC_traceobject(L, luaH_recordobject(proto->records[i].keys));
   for (i = 0; i < proto->sizek; i++) luaC_tracevalue(L, &proto->k[i]);
   for (i = 0; i < proto->sizeupvalues; i++)
     if (proto->upvalues[i].name != NULL)
@@ -327,7 +327,7 @@ void luaC_prepareweak (lua_State *L, Table *table) {
   unsigned cutoff = __atomic_load_n(&G(L)->trace_weakcutoff, __ATOMIC_ACQUIRE);
   unsigned pending, i, p, parts;
   uint64_t state;
-  Table *keys;
+  LuaRecordShape keys;
   if (cutoff == 0) return;
   state = luaC_tablestate(table);
   if (!luaC_weakvalid(G(L), state)) return;
@@ -338,13 +338,13 @@ void luaC_prepareweak (lua_State *L, Table *table) {
   pending = (cutoff & luaC_weakmode(state)) &
             ~cast_uint(state >> LUA_WEAK_CLEARED_SHIFT);
   if (pending == 0) return;
-  keys = luaH_recordkeys(table->node);
-  if (keys != NULL) {
+  keys = luaH_recordshape(table->node);
+  if (keys != 0) {
     /* The descriptor owns interned names and has no weak key edges. */
     LuaRecordStorage *backing = luaH_recordbacking(table->arraydata);
     uintptr_t *tags = backing != NULL ? &backing->tags : &table->arraydata;
     if (pending & 1) {
-      for (i = 0; i < keys->asize; i++) {
+      for (i = 0; i < luaH_recordcount(keys); i++) {
         lu_byte tag = luaH_recordtag(*tags, i);
         if (tag == LUA_RECORD_WIDE || (tag & BIT_ISCOLLECTABLE)) {
           TValue value = {0};
@@ -362,7 +362,7 @@ void luaC_prepareweak (lua_State *L, Table *table) {
   parts = luaH_hashparts(table);
   for (p = 0; p < parts; ++p) {
     Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);
-    if (keys == NULL && (pending & 1)) {
+    if (keys == 0 && (pending & 1)) {
       unsigned block;
       Value *array;
       LuaIntHash *hash = luaH_partintegers(table, p);

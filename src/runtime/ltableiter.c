@@ -16,28 +16,28 @@ static int emitnext (lua_State *L, TValue *key, TValue *result,
 static int nextrecordview (lua_State *L, Table *table, TValue *key,
                            TValue *result) {
   uint64_t version = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  Table *keys;
+  LuaRecordShape keys;
   unsigned index = 0;
   uintptr_t image;
   TValue value = {0};
   if ((version & 1) || !luaH_strongaccess(L, table)) return -1;
-  keys = luaH_recordkeys(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
-  if (keys == NULL) return -1;
+  keys = luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
+  if (keys == 0) return -1;
   image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
   if (!ttisnil(key)) {
     if (!ttisshrstring(key)) return -1;
     index = luaH_recordindex(keys, tsvalue(key));
-    if (index == keys->asize ||
+    if (index == luaH_recordcount(keys) ||
         !luaH_readrecord(G(L), table, image, index, &value, version) ||
         isabstkey(&value))
       return -1;
     index++;
   }
-  for (; index < keys->asize; index++) {
+  for (; index < luaH_recordcount(keys); index++) {
     if (!luaH_readrecord(G(L), table, image, index, &value, version)) return -1;
     if (isempty(&value)) continue;
     if (!luaH_samelayout(table, version)) return -1;
-    arr2obj(keys, index, key);
+    setsvalue(L, key, luaH_recordname(keys, index));
     return emitnext(L, key, result, &value);
   }
   return luaH_samelayout(table, version) ? 0 : -1;
@@ -171,7 +171,7 @@ static int __attribute__((noinline)) nexttableview (lua_State *L, Table *t,
   unsigned budget = LUA_NEXT_PROBE_LIMIT;
   if ((layout & 1) || !luaH_strongaccess(L, t)) return -1;
   image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
-  if (luaH_recordkeys(image) != NULL) return -1;
+  if (luaH_recordshape(image) != 0) return -1;
   dir = luaH_hashdir(image);
   array = luaH_readarray(t);
   size = array != NULL ? arrayheader(array)->size : 0;
@@ -206,7 +206,7 @@ static int __attribute__((noinline)) nexttableview (lua_State *L, Table *t,
 /* A failed snapshot or the end of iteration leaves both slots unchanged. */
 int luaH_trynext (lua_State *L, Table *table, TValue *key, TValue *result) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  return luaH_recordkeys(image) != NULL ? nextrecordview(L, table, key, result)
+  return luaH_recordshape(image) != 0 ? nextrecordview(L, table, key, result)
                                        : nexttableview(L, table, key, result);
 }
 

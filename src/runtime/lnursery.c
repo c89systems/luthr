@@ -517,10 +517,10 @@ int luaC_bindtaskuserdata (lua_State *L, Udata *userdata, Table *mt,
 
 /* Immutable key layouts belong to the cohort's root directory. Only the
 ** pass that prunes that directory needs to visit each record's layout. */
-int luaC_tasklayout (lua_State *L, Table *table, Table *keys) {
+int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys) {
   if (!luaC_tasktable(table)) return 0;
-  lua_assert(!luaC_tasktable(keys));
-  if (tryretaintaskroot(L, obj2gco(keys), LUA_TASK_ROOT_LAYOUT)) return 1;
+  lua_assert(keys->tt == LUA_VSHRSTR || !luaC_tasktable(gco2t(keys)));
+  if (tryretaintaskroot(L, keys, LUA_TASK_ROOT_LAYOUT)) return 1;
   luaC_sealtask(L);
   return 0;
 }
@@ -831,16 +831,16 @@ static int drainnursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan,
     }
     start = offset;
     if (start == 0) {
-      Table *keys = luaH_recordkeys(t->node);
+      LuaRecordShape keys = luaH_recordshape(t->node);
       if (t->metatable != NULL)
         visitnursery(L, obj2gco(t->metatable), &gray, scan);
-      if (keys != NULL) {
+      if (keys != 0) {
         Value *values = luaH_inlinerecordvalues(t);
         uintptr_t tags = luaH_recordtags(t->arraydata);
         unsigned i;
         if (scan == NURSERY_CONSTRUCTION || scan == NURSERY_TASK_ROOTS)
-          visitnursery(L, obj2gco(keys), &gray, scan);
-        for (i = 0; i < keys->asize; i++) {
+          visitnursery(L, luaH_recordobject(keys), &gray, scan);
+        for (i = 0; i < luaH_recordcount(keys); i++) {
           lu_byte tag = luaH_recordtag(tags, i);
           if (tag == LUA_RECORD_WIDE) {
             TValue value = {0};
@@ -851,7 +851,7 @@ static int drainnursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan,
           else if (nurseryedge(tag, scan))
             visitnursery(L, values[i].gc, &gray, scan);
         }
-        budget -= budget < keys->asize ? budget : keys->asize;
+        budget -= budget < luaH_recordcount(keys) ? budget : luaH_recordcount(keys);
         t = NULL;
         continue;
       }
@@ -1199,9 +1199,9 @@ void luaC_collectnursery (lua_State *L) {
     if (--remaining == 0) return;
     if (o->tt == LUA_VTABLE && luaC_nurserytable(L, gco2t(o))) {
       Table *t = gco2t(o);
-      Table *keys = luaH_recordkeys(t->node);
+      LuaRecordShape keys = luaH_recordshape(t->node);
       unsigned nodes = allocsizenode(t);
-      if (keys != NULL) nodes += keys->asize + 1;
+      if (keys != 0) nodes += luaH_recordcount(keys) + 1;
       if (t->asize >= remaining || nodes >= remaining - t->asize) return;
       remaining -= t->asize + nodes;
       unpinned += (luaC_tablestate(t) & NURSERY_ROOT) == 0;

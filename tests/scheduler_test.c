@@ -2991,7 +2991,7 @@ static int nursery_layout_count(lua_State *L) {
   const TValue *value = s2v(L->ci->func.p + 1);
   unsigned count = 0;
   require(ttistable(value) && luaC_tasktable(hvalue(value)));
-  require(luaH_recordkeys(hvalue(value)->node) != NULL);
+  require(luaH_recordshape(hvalue(value)->node) != 0);
   for (unsigned i = 0; i < L->task_root_count; i++)
     count += (L->task_roots[i] & LUA_TASK_ROOT_LAYOUT) != 0;
   lua_pushinteger(L, count);

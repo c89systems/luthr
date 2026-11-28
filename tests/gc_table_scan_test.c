@@ -369,7 +369,7 @@ int main(int argc, char **argv) {
     lua_gc(L, LUA_GCCOUNT);
     require(getage(obj2gco(probe.table)) == G_SURVIVAL);
   } else if (probe.fields) {
-    require(probe.record ? luaH_recordkeys(probe.table->node) != NULL
+    require(probe.record ? luaH_recordshape(probe.table->node) != 0
                          : argc == 3);
     lua_newtable(L);
     probe.child = (GCObject *)lua_topointer(L, -1);
@@ -543,7 +543,7 @@ int main(int argc, char **argv) {
     }
   } else if (probe.fields) {
     if (probe.record) {
-      require(luaH_recordkeys(probe.table->node) == NULL);
+      require(luaH_recordshape(probe.table->node) == 0);
       require(lua_getfield(probe.writer, probe.index, "extra") == LUA_TNUMBER);
       require(lua_tointeger(probe.writer, -1) == 85);
       lua_pop(probe.writer, 1);

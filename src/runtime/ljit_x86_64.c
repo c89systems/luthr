@@ -345,7 +345,8 @@ static int getinteger (lua_State *L, TValue *dst, const TValue *table,
 static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
                               const TValue *key, TString *name,
                               TValue *result) {
-  Table *array, *record, *keys;
+  Table *array, *record;
+  LuaRecordShape keys;
   unsigned index, field;
   TValue retained;
   lu_byte tag;
@@ -358,10 +359,10 @@ static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
     return 0;
   record = gco2t(getArrVal(array, index - 1)->gc);
   if (!luaA_localtable(L, record)) return 0;
-  keys = luaH_recordkeys(record->node);
-  if (keys == NULL) return 0;
+  keys = luaH_recordshape(record->node);
+  if (keys == 0) return 0;
   field = luaH_recordindex(keys, name);
-  if (field == keys->asize) return 0;
+  if (field == luaH_recordcount(keys)) return 0;
   tag = luaH_recordtag(record->arraydata, field);
   if (tag != LUA_VNUMINT && tag != LUA_VNUMFLT) return 0;
   sethvalue(L, &retained, record);

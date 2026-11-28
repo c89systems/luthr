@@ -24,6 +24,24 @@ assert(rawget(target,'routed')==nil and proxy.routed==42)
 assert(target.unknown==nil)
 
 do
+  local make=assert(load(string.dump(function(value) return {entry=value} end)))
+  local payload={answer=42}
+  local value=make(payload)
+  local key, found=next(value)
+  assert(key=='entry' and found==payload and next(value,key)==nil)
+  local redirected={}
+  setmetatable(value,{__newindex=redirected})
+  rawset(value,'entry',nil)
+  assert(next(value)==nil)
+  value.entry=payload
+  assert(rawget(value,'entry')==nil and redirected.entry==payload)
+  rawset(value,'entry',payload)
+  rawset(value,'added',false)
+  collectgarbage('collect')
+  assert(value.entry==payload and value.added==false)
+end
+
+do
   local seen, result = 0, nil
   local mt={__eq=function()
     seen=seen+1

@@ -629,8 +629,10 @@ typedef struct AbsLineInfo {
 */
 #define needvatab(p)	((p)->flag |= PF_VATAB)
 
+typedef uintptr_t LuaRecordShape;
+
 typedef struct LuaRecordSite {
-  struct Table *keys;  /* immutable array of interned field names */
+  LuaRecordShape keys;  /* immutable shape: an interned name or an array of names */
   int pc;             /* constructor instruction in the portable code */
   lu_byte projection;  /* instructions through a consuming field read */
   lu_byte operand;  /* projected source, or publication receiver (NO_REG if none) */

@@ -33,20 +33,20 @@ l_sinline void packrecordfield (Table *table, Value *payload, unsigned index,
 static int shareleaf (lua_State *L, Table *table) {
   enum { LEAF_SLOTS = 4 };
   Node *nodes = table->node;
-  Table *keys = luaH_recordkeys(nodes);
+  LuaRecordShape keys = luaH_recordshape(nodes);
   unsigned i, size;
   int tracing = luaC_tracing(L);
   if (table->metatable != NULL ||
       (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
       luaC_tasktable(table) || (tracing && !luaC_strongtable(G(L), table)))
     return 0;
-  if (keys != NULL) {
+  if (keys != 0) {
     uintptr_t tags = table->arraydata;
     lua_assert((tags & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) == LUA_RECORD_TAGS);
-    for (i = 0; i < keys->asize; i++)
+    for (i = 0; i < luaH_recordcount(keys); i++)
       if (luaH_recordtag(tags, i) & BIT_ISCOLLECTABLE) return 0;
     if (!tracing) {
-      for (i = 0; i < keys->asize; i++)
+      for (i = 0; i < luaH_recordcount(keys); i++)
         packrecordfield(table, luaH_inlinerecordvalues(table) + i, i,
                          luaH_recordtag(tags, i));
     }
@@ -138,14 +138,14 @@ void luaA_share (lua_State *L, GCObject *object) {
       switch (current->tt) {
         case LUA_VTABLE: {
           Table *table = gco2t(current);
-          Table *keys = luaH_recordkeys(table->node);
+          LuaRecordShape keys = luaH_recordshape(table->node);
           unsigned p, parts = luaH_hashparts(table);
           enqueue(L, cast(GCObject *, table->metatable), &roots.pending);
-          if (keys != NULL) {
+          if (keys != 0) {
             uintptr_t tags = table->arraydata;
             Value *values = luaH_inlinerecordvalues(table);
             lua_assert(luaH_recordbacking(tags) == NULL);
-            for (i = 0; i < keys->asize; i++) {
+            for (i = 0; i < luaH_recordcount(keys); i++) {
               lu_byte tag = luaH_recordtag(tags, i);
               if (tag & BIT_ISCOLLECTABLE)
                 enqueue(L, values[i].gc, &roots.pending);

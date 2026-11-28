@@ -86,16 +86,16 @@ l_sinline int luaH_trygetint (lua_State *L, Table *table, lua_Integer key,
 l_sinline int luaH_trygetshortstr (lua_State *L, Table *table, TString *key,
                                    TValue *result, lu_byte *tag) {
   Node *nodes;
-  Table *keys;
+  LuaRecordShape keys;
   lu_byte found;
   if (!luaA_localtable(L, table))
     return luaH_trygetsharedshortstr(L, table, key, result, tag);
   nodes = table->node;
   lua_assert(luaH_hashdir(nodes) == NULL);
-  keys = luaH_recordkeys(nodes);
-  if (keys != NULL) {
+  keys = luaH_recordshape(nodes);
+  if (keys != 0) {
     unsigned index = luaH_recordindex(keys, key);
-    found = index < keys->asize
+    found = index < luaH_recordcount(keys)
       ? luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index,
                               luaH_recordtag(table->arraydata, index), result)
       : LUA_VABSTKEY;

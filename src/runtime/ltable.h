@@ -38,10 +38,15 @@ l_sinline int luaH_samelayout (const Table *table, uint64_t layout) {
   return ((current ^ layout) & ~cast(uint64_t, LUA_TABLE_WRITER_GROUP_MASK)) == 0;
 }
 
-/* The node field points to the constructor's immutable key array. The array
-** word holds either inline tags or a pointer to tags and full-width slots.
+/* The node field points to the constructor's immutable shape, a single
+** interned name or an array of names. The array word holds either inline
+** tags or a pointer to tags and full-width slots.
 ** Both forms keep the low bit set, unlike an ordinary array pointer. */
 #define LUA_RECORD_TAG cast(uintptr_t, 2)
+#define LUA_RECORD_SINGLE cast(uintptr_t, 4)
+#define LUA_RECORD_SHAPE_MASK (LUA_RECORD_TAG | LUA_RECORD_SINGLE)
+_Static_assert(_Alignof(Table) >= 8 && _Alignof(TString) >= 8,
+               "record shape pointer tags");
 #define LUA_RECORD_TAGS cast(uintptr_t, 1)
 #define LUA_RECORD_BACKING cast(uintptr_t, 2)
 /* The packed marker is outside the Lua tag range and carries no GC edge. */
@@ -76,10 +81,28 @@ l_sinline uintptr_t luaH_recordtags (uintptr_t image) {
   return backing != NULL ? __atomic_load_n(&backing->tags, __ATOMIC_ACQUIRE) : image;
 }
 
-l_sinline Table *luaH_recordkeys (const Node *image) {
+l_sinline LuaRecordShape luaH_recordshape (const Node *image) {
   uintptr_t address = cast(uintptr_t, image);
-  return address & LUA_RECORD_TAG
-    ? cast(Table *, address & ~LUA_RECORD_TAG) : NULL;
+  return (address & LUA_RECORD_TAG) ? address : 0;
+}
+
+l_sinline LuaRecordShape luaH_singleshape (TString *name) {
+  lua_assert((cast(uintptr_t, name) & LUA_RECORD_SHAPE_MASK) == 0);
+  return cast(uintptr_t, name) | LUA_RECORD_SHAPE_MASK;
+}
+
+l_sinline LuaRecordShape luaH_multishape (Table *names) {
+  lua_assert((cast(uintptr_t, names) & LUA_RECORD_SHAPE_MASK) == 0);
+  return cast(uintptr_t, names) | LUA_RECORD_TAG;
+}
+
+l_sinline GCObject *luaH_recordobject (LuaRecordShape shape) {
+  return cast(GCObject *, shape & ~LUA_RECORD_SHAPE_MASK);
+}
+
+l_sinline unsigned luaH_recordcount (LuaRecordShape shape) {
+  return shape & LUA_RECORD_SINGLE
+    ? 1 : cast(Table *, luaH_recordobject(shape))->asize;
 }
 
 l_sinline Value *luaH_inlinerecordvalues (const Table *table) {
@@ -244,7 +267,7 @@ l_sinline lu_byte luaH_recordvalue (const Table *table, unsigned index,
                                  result);
 }
 
-#define isdummy(t) ((t)->node == &luaH_dummynode || luaH_recordkeys((t)->node))
+#define isdummy(t) ((t)->node == &luaH_dummynode || luaH_recordshape((t)->node))
 
 /* Directory tags are immutable after publication. Keep the reference kind
 ** in the tagged image so looking it up never touches a writer's partition. */
@@ -411,7 +434,7 @@ l_sinline int luaH_cursorpart (LuaHashCursor *cursor,
 }
 
 l_sinline unsigned luaH_nodesize (const Node *nodes) {
-  return nodes == &luaH_dummynode || luaH_recordkeys(nodes) != NULL
+  return nodes == &luaH_dummynode || luaH_recordshape(nodes) != 0
     ? 0 : twoto(nodes->u.lsize);
 }
 
@@ -423,7 +446,7 @@ l_sinline unsigned luaH_hashparts (const Table *table) {
 l_sinline Node *luaH_hashnodes (const Table *table, unsigned index) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaHashDirectory *directory = luaH_hashdir(image);
-  if (luaH_recordkeys(image) != NULL || (directory != NULL && index == 0))
+  if (luaH_recordshape(image) != 0 || (directory != NULL && index == 0))
     return cast(Node *, &luaH_dummynode);
   return directory == NULL ? image :
     __atomic_load_n(&luaH_part(directory, index)->nodes, __ATOMIC_ACQUIRE);
@@ -645,11 +668,21 @@ l_sinline Value *luaH_nextarrayblock (const Table *table, unsigned part,
 /* Computes the address of the value for the abstract C-index 'k' */
 #define getArrVal(t,k)	arrayval(luaH_array(t), (k))
 
-l_sinline unsigned luaH_recordindex (const Table *keys, const TString *key) {
+l_sinline TString *luaH_recordname (LuaRecordShape shape, unsigned index) {
+  GCObject *names = luaH_recordobject(shape);
+  return shape & LUA_RECORD_SINGLE ? cast(TString *, names)
+    : cast(TString *, getArrVal(cast(Table *, names), index)->gc);
+}
+
+l_sinline unsigned luaH_recordindex (LuaRecordShape shape, const TString *key) {
+  GCObject *names = luaH_recordobject(shape);
+  const Table *array;
   unsigned i;
-  for (i = 0; i < keys->asize; i++)
-    if (cast(const void *, getArrVal(keys, i)->gc) == key) return i;
-  return keys->asize;
+  if (shape & LUA_RECORD_SINGLE) return cast(const void *, names) != key;
+  array = cast(const Table *, names);
+  for (i = 0; i < array->asize; i++)
+    if (cast(const void *, getArrVal(array, i)->gc) == key) return i;
+  return array->asize;
 }
 
 /* Large arrays carry one stamp per group of slots. Scalar cards have
@@ -754,7 +787,7 @@ LUAI_FUNC Table *luaH_trycachedtable (lua_State *, unsigned, unsigned);
 /* Fill an unpublished flat hash from distinct, permanent VM roots and scalars. */
 LUAI_FUNC void luaH_initfields (lua_State *, Table *, TString *const *,
                                  TValue *, unsigned);
-LUAI_FUNC Table *luaH_newrecord (lua_State *, Table *, int);
+LUAI_FUNC Table *luaH_newrecord (lua_State *, LuaRecordShape, int);
 #define LUA_TABLE_INLINE_LIMIT 288
 LUAI_FUNC void luaH_resize (lua_State *L, Table *t, unsigned nasize,
                                                     unsigned nhsize);

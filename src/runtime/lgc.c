@@ -571,33 +571,33 @@ static void linkwork (LuaTraceList *list, GCObject *object) {
 /* A scalar record's only edge is its immutable key descriptor. Validate
 ** the image before finishing the claim. A subsequent layout change or
 ** reference store uses the same barriers as a write after a full scan. */
-l_sinline Table *recordleaf (global_State *g, Table *table) {
+l_sinline LuaRecordShape recordleaf (global_State *g, Table *table) {
   uint64_t sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  Table *keys = luaH_recordkeys(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
+  LuaRecordShape keys = luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
   uintptr_t tags, sharing;
   uint64_t state;
-  if (keys == NULL || (sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
-    return NULL;
+  if (keys == 0 || (sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
+    return 0;
   tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
   if ((tags & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS ||
       (cast_uint(tags >> 8) & (UINT32_C(0x01010101) * BIT_ISCOLLECTABLE)) ||
       __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
-    return NULL;
+    return 0;
   sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
   /* Promotion can temporarily add another edge to the table. */
   if ((sharing & LUA_OBJECT_SHARED) && sharing != LUA_OBJECT_SHARED)
-    return NULL;
+    return 0;
   state = luaC_tablestate(table);
-  if (!luaH_samelayout(table, sequence)) return NULL;
+  if (!luaH_samelayout(table, sequence)) return 0;
   if (luaC_weakvalid(g, state)) {
-    if (luaC_weakmode(state) != 0) return NULL;
+    if (luaC_weakmode(state) != 0) return 0;
   }
   else luaC_settablestate(table, luaC_weakstamp(g));
   return keys;
 }
 
 static void markwork (LuaTraceWork *work, GCObject *object) {
-  Table *keys;
+  LuaRecordShape keys;
   if (!claimmark(work->global, object)) return;
   work->claims++;
   if (novariant(object->tt) == LUA_TSTRING) {
@@ -605,10 +605,10 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
     nw2black(object);
   }
   else if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
-           (keys = recordleaf(work->global, gco2t(object))) != NULL) {
-    if (keys != work->record_keys) {
-      markwork(work, obj2gco(keys));
-      work->record_keys = keys;
+           (keys = recordleaf(work->global, gco2t(object))) != 0) {
+    if (keys != work->record_shape) {
+      markwork(work, luaH_recordobject(keys));
+      work->record_shape = keys;
     }
     work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
     luaC_finishstrong(work, object, 0);
@@ -966,7 +966,7 @@ static void traverseweakvalue (LuaTraceWork *work, Table *h) {
   unsigned p, parts = luaH_hashparts(h);
   /* if there is array part, assume it may have white values (it is not
      worth traversing it now just to check) */
-  int hasclears = luaH_arrayslots(h) > 0 || luaH_recordkeys(h->node) != NULL;
+  int hasclears = luaH_arrayslots(h) > 0 || luaH_recordshape(h->node) != 0;
   for (p = 0; p < parts; ++p) {
     Node *n = luaH_hashnodes(h, p), *limit = n + luaH_nodesize(n);
     if (luaH_intvalues(luaH_partintegers(h, p)) != NULL) hasclears = 1;
@@ -1025,12 +1025,12 @@ static int traversearray (LuaTraceWork *work, Table *h) {
   return marked;
 }
 
-static int traverserecord (LuaTraceWork *work, Table *h, Table *keys) {
+static int traverserecord (LuaTraceWork *work, Table *h, LuaRecordShape keys) {
   uintptr_t image = h->arraydata;
   uintptr_t tags = luaH_recordtags(image);
   unsigned i;
   int marked = 0;
-  for (i = 0; i < keys->asize; i++) {
+  for (i = 0; i < luaH_recordcount(keys); i++) {
     lu_byte tag = luaH_recordtag(tags, i);
     if (tag == LUA_RECORD_WIDE || (tag & BIT_ISCOLLECTABLE)) {
       TValue value = {0};
@@ -1062,9 +1062,9 @@ static int traverseephemeron (LuaTraceWork *work, Table *h, int inv) {
   int hasclears = 0;  /* true if table has white keys */
   int hasww = 0;  /* true if table has entry "white-key -> white-value" */
   unsigned p, parts = luaH_hashparts(h);
-  Table *keys = luaH_recordkeys(h->node);
+  LuaRecordShape keys = luaH_recordshape(h->node);
   /* Compact records have only short-string keys, which are never weak. */
-  int marked = keys != NULL ? traverserecord(work, h, keys)
+  int marked = keys != 0 ? traverserecord(work, h, keys)
                             : traversearray(work, h);
   /* Alternate direction between convergence rounds to shorten long chains. */
   for (p = 0; p < parts; ++p) {
@@ -1099,8 +1099,8 @@ static int traverseephemeron (LuaTraceWork *work, Table *h, int inv) {
 
 static void traversestrongtable (LuaTraceWork *work, Table *h) {
   unsigned p, parts = luaH_hashparts(h);
-  Table *keys = luaH_recordkeys(h->node);
-  if (keys != NULL) {
+  LuaRecordShape keys = luaH_recordshape(h->node);
+  if (keys != 0) {
     traverserecord(work, h, keys);
     genlink(work, obj2gco(h));
     return;
@@ -1177,9 +1177,9 @@ static int preparemode (lua_State *L, Table *h) {
 
 static l_mem traversetable (LuaTraceWork *work, Table *h) {
   global_State *g = work->global;
-  Table *keys = luaH_recordkeys(h->node);
+  LuaRecordShape keys = luaH_recordshape(h->node);
   traceobjectN(work, h->metatable);
-  if (keys != NULL) markwork(work, obj2gco(keys));
+  if (keys != 0) markwork(work, luaH_recordobject(keys));
   switch (getmode(g, h)) {
     case 0:  /* not weak */
       traversestrongtable(work, h);
@@ -1197,7 +1197,7 @@ static l_mem traversetable (LuaTraceWork *work, Table *h) {
         linkwork(&work->allweak, obj2gco(h));
       break;
   }
-  return keys != NULL ? 2 + keys->asize : luaH_tablework(h);
+  return keys != 0 ? 2 + luaH_recordcount(keys) : luaH_tablework(h);
 }
 
 

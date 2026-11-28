@@ -369,7 +369,7 @@ l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
                                    const TValue *value) {
   lu_byte tag = rawtt(value), oldtag;
   Node *nodes = table->node;
-  Table *keys = luaH_recordkeys(nodes);
+  LuaRecordShape keys = luaH_recordshape(nodes);
   Value *payload;
   lu_byte *node_tag = NULL;
   unsigned field = 0;
@@ -377,10 +377,10 @@ l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
       table->metatable != NULL ||
       (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)))
     return 0;
-  if (keys != NULL) {
+  if (keys != 0) {
     uintptr_t tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
     field = luaH_recordindex(keys, name);
-    if (field == keys->asize) return 0;
+    if (field == luaH_recordcount(keys)) return 0;
     oldtag = luaH_recordtag(tags, field);
     payload = luaH_inlinerecordvalues(table) + field;
   }

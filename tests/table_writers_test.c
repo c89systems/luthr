@@ -385,7 +385,7 @@ static void check_backed_transition(lua_State *L, int graph) {
   for (unsigned i = 0; i < 2; ++i)
     require(pthread_join(threads[i], NULL) == 0);
   require(pthread_barrier_destroy(&resize) == 0);
-  require(luaH_recordkeys(table->node) == NULL);
+  require(luaH_recordshape(table->node) == 0);
   lua_gc(L, LUA_GCCOLLECT);
   check_backed_value(L, graph);
   require(lua_getfield(L, 1, "sibling") == LUA_TNUMBER &&
@@ -554,7 +554,7 @@ int main(int argc, char **argv) {
         LUA_OK);
     lua_pushinteger(L, LUA_MININTEGER);
     require(lua_pcall(L, 1, 1, 0) == LUA_OK);
-    require(luaH_recordkeys(((Table *)lua_topointer(L, 1))->node) != NULL);
+    require(luaH_recordshape(((Table *)lua_topointer(L, 1))->node) != 0);
     snprintf(probe.hash_second, sizeof(probe.hash_second), "field-2");
   } else
     lua_createtable(L, probe.hash ? 0 : 1024, probe.hash ? 64 : 0);

@@ -781,7 +781,7 @@ static unsigned recordfields (const Proto *p, int pc, lu_byte *fields,
   if (GET_OPCODE(insn) != OP_NEWTABLE || TESTARG_k(insn) ||
       GETARG_vC(insn) != 0) return 0;
   hash = cast_uint(GETARG_vB(insn));
-  if (hash < 2 || hash > 3) return 0;
+  if (hash == 0 || hash > 3) return 0;
   hash = 1u << (hash - 1);
   reg = cast_uint(GETARG_A(insn));
   for (at = pc + 2; at < p->sizecode && at - pc <= 16; at++) {
@@ -947,7 +947,7 @@ static void lowerrecords (lua_State *L, Proto *p) {
   if (sites == 0) return;
   p->records = luaM_newvectorchecked(L, sites, LuaRecordSite);
   p->sizerecords = sites;
-  for (pc = 0; pc < sites; pc++) p->records[pc].keys = NULL;
+  for (pc = 0; pc < sites; pc++) p->records[pc].keys = 0;
   sites = 0;
   for (pc = 0; pc < p->sizecode; pc++) {
     unsigned i, count;
@@ -965,18 +965,26 @@ static void lowerrecords (lua_State *L, Proto *p) {
     if (plan.projection != 0 && p->dispatch[pc].opcode == OP_NEWTABLE)
       p->dispatch[pc].opcode = LUA_PROJECT_TABLE;
     if (count == 0) continue;
-    keys = luaH_new(L, count, 0);
-    p->records[sites - 1].keys = keys;
-    luaC_objbarrier(L, p, keys);
+    if (count == 1) {
+      p->records[sites - 1].keys = luaH_singleshape(tsvalue(&p->k[fields[0]]));
+      keys = NULL;  /* the prototype already retains the name */
+    }
+    else {
+      keys = luaH_new(L, count, 0);
+      p->records[sites - 1].keys = luaH_multishape(keys);
+      luaC_objbarrier(L, p, keys);
+    }
     for (i = 0; i < count; i++) {
       const TValue *key = &p->k[fields[i]];
       int store = pc + stores[i];
-      obj2arr(keys, i, key);
-      luaC_barrierback(L, obj2gco(keys), key);
+      if (keys != NULL) {
+        obj2arr(keys, i, key);
+        luaC_barrierback(L, obj2gco(keys), key);
+      }
       if (p->dispatch[store].opcode == OP_SETFIELD)
         p->dispatch[store].opcode = LUA_SETRECORD_0 + i;
     }
-    luaA_share(L, obj2gco(keys));
+    if (keys != NULL) luaA_share(L, obj2gco(keys));
   }
 }
 

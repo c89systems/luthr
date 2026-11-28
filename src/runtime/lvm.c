@@ -1557,7 +1557,7 @@ static void __attribute__((noinline)) createtable (
   unsigned array = cast_uint(GETARG_vC(i));
   const Proto *proto = ci_func(ci)->p;
   int reg = GETARG_A(i);
-  Table *keys = NULL;
+  LuaRecordShape keys = 0;
   Table *table;
   int tasklocal = 1;
   if (hash != 0) hash = 1u << (hash - 1);  /* log2(hash size) + 1 */
@@ -1582,7 +1582,7 @@ static void __attribute__((noinline)) createtable (
     }
   }
   L->top.p = ci->func.p + 2 + reg;
-  table = keys != NULL ? luaH_newrecord(L, keys, tasklocal)
+  table = keys != 0 ? luaH_newrecord(L, keys, tasklocal)
                       : luaH_newtable(L, array, hash, tasklocal);
   sethvalue2s(L, L->top.p - 1, table);
   if (luaC_hastaskheap(L) && L->task_nursery_bytes >= L->task_nursery_limit)

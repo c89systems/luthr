@@ -153,7 +153,7 @@ static void record_publish_child(lua_State *L, lua_State *other) {
   {
     StkId key = L->top.p - 1;
     Table *parent = hvalue(s2v(key - 4));
-    require(luaH_recordkeys(parent->node) != NULL);
+    require(luaH_recordshape(parent->node) != 0);
     require(luaH_trysetfield(L, parent, s2v(key - 1), s2v(key - 3), 0));
     require(luaH_trysetfield(L, parent, s2v(key), s2v(key - 2), 0));
   }
@@ -180,7 +180,8 @@ static void record_publish_child(lua_State *L, lua_State *other) {
 }
 
 static void record_table(lua_State *L, lua_State *other) {
-  const Table *record, *second, *keys, *metatable;
+  const Table *record, *second, *metatable;
+  LuaRecordShape keys;
   luaL_openlibs(L);
   record_publish_child(L, other);
   run_chunk(L,
@@ -204,8 +205,8 @@ static void record_table(lua_State *L, lua_State *other) {
             2);
   record = lua_topointer(L, 2);
   second = lua_topointer(L, 3);
-  keys = luaH_recordkeys(record->node);
-  require(keys != NULL && keys == luaH_recordkeys(second->node));
+  keys = luaH_recordshape(record->node);
+  require(keys != 0 && keys == luaH_recordshape(second->node));
   require(record != second && lua_rawlen(L, 2) == 0);
   budget(record, 96);
   lua_pop(L, 1);
@@ -215,7 +216,7 @@ static void record_table(lua_State *L, lua_State *other) {
   lua_xmove(L, other, 1);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_topointer(other, 1) == record);
-  require(luaH_recordkeys(record->node) == keys);
+  require(luaH_recordshape(record->node) == keys);
   require(lua_rawgeti(other, 1, 1) == LUA_TNIL);
   lua_pop(other, 1);
   lua_pushexternalstring(other, "key", 3, NULL, NULL);
@@ -230,7 +231,7 @@ static void record_table(lua_State *L, lua_State *other) {
   lua_pop(other, 1);
   lua_pushnil(other);
   lua_rawseti(other, 1, 9999);
-  require(luaH_recordkeys(record->node) == keys);
+  require(luaH_recordshape(record->node) == keys);
   lua_pushnil(other);
   require(lua_next(other, 1));
   lua_pop(other, 1);
@@ -242,7 +243,7 @@ static void record_table(lua_State *L, lua_State *other) {
   require(lua_next(other, 1) == 0);
   lua_pushinteger(other, 43);
   lua_rawseti(other, 1, 1);
-  require(luaH_recordkeys(record->node) == NULL);
+  require(luaH_recordshape(record->node) == 0);
   require(lua_topointer(other, 1) == record);
   require(lua_rawgeti(other, 1, 1) == LUA_TNUMBER);
   require(lua_tointeger(other, -1) == 43);
@@ -257,10 +258,10 @@ static void record_table(lua_State *L, lua_State *other) {
             2);
   record = lua_topointer(L, 2);
   metatable = lua_topointer(L, 3);
-  keys = luaH_recordkeys(record->node);
-  require(keys != NULL && luaH_recordkeys(metatable->node) != NULL);
+  keys = luaH_recordshape(record->node);
+  require(keys != 0 && luaH_recordshape(metatable->node) != 0);
   require(lua_setmetatable(L, 2));
-  require(keys == luaH_recordkeys(record->node));
+  require(keys == luaH_recordshape(record->node));
   lua_setglobal(L, "record_fixture");
   run_chunk(L,
             "local t = record_fixture; record_fixture = nil; "
@@ -272,11 +273,11 @@ static void record_table(lua_State *L, lua_State *other) {
             "assert(m.__newindex.value == 8 and m.__newindex.extra == 9); "
             "return t",
             1);
-  require(luaH_recordkeys(record->node) == keys);
+  require(luaH_recordshape(record->node) == keys);
   lua_pushliteral(L, "extra");
   lua_pushinteger(L, 14);
   lua_rawset(L, 2);
-  require(luaH_recordkeys(record->node) == NULL);
+  require(luaH_recordshape(record->node) == 0);
   require(lua_getfield(L, 2, "key") == LUA_TNUMBER &&
           lua_tointeger(L, -1) == 3);
   lua_pop(L, 1);
@@ -287,8 +288,8 @@ static void record_table(lua_State *L, lua_State *other) {
             "return {integer=n, float=1.25, edge=edge, name='record'}",
             1);
   record = lua_topointer(L, 2);
-  keys = luaH_recordkeys(record->node);
-  require(keys != NULL && keys->asize == 4);
+  keys = luaH_recordshape(record->node);
+  require(keys != 0 && luaH_recordcount(keys) == 4);
   budget(record, 112);
   lua_xmove(L, other, 1);
   lua_gc(L, LUA_GCCOLLECT);
@@ -354,7 +355,7 @@ static void record_table(lua_State *L, lua_State *other) {
     lua_gc(L, LUA_GCCOLLECT);
     for (int i = 1; i <= 3; i++) {
       const Table *weak = lua_topointer(other, i);
-      require(luaH_recordkeys(weak->node) != NULL);
+      require(luaH_recordshape(weak->node) != 0);
       require((luaH_recordbacking(weak->arraydata) != NULL) == backed);
       require(lua_getfield(other, i, "key") ==
               (i == 1 ? LUA_TTABLE : LUA_TNIL));

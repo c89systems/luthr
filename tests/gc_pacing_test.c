@@ -959,7 +959,8 @@ static void leaf_publication(int generational) {
   lua_gc(L, LUA_GCSTOP);
   require(luaL_dostring(
               L, "local keep; for i=1,6000 do keep={keep} end\n"
-                 "return {false}, {last=false}, {number=42,ratio=1.25},\n"
+                 "local hash={}; hash.last=false\n"
+                 "return {false}, hash, {number=42,ratio=1.25},\n"
                  "       {number=-7,ratio=2.5}, {child={},number=3}, keep") ==
           LUA_OK);
   lua_pushliteral(L, "last");
@@ -970,6 +971,7 @@ static void leaf_publication(int generational) {
   require(luaC_tracing(L) && !luaW_stopped(&G(L)->world));
   array = hvalue(s2v(L->stack.p + 1));
   hash = hvalue(s2v(L->stack.p + 2));
+  require(luaH_recordshape(hash->node) == 0);
   first = hvalue(s2v(L->stack.p + 3));
   second = hvalue(s2v(L->stack.p + 4));
   graph = hvalue(s2v(L->stack.p + 5));

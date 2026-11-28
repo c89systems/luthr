@@ -160,7 +160,7 @@ static int scanintvalues (lua_State *L, LuaTraceWork *work, Table *table,
 
 int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
   Table view, *metatable;
-  Table *keys;
+  LuaRecordShape keys;
   LuaHashDirectory *directory;
   unsigned i, parts;
   lu_mem bytes;
@@ -177,15 +177,15 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
   }
   mode = strongmode(L, table, metatable, sequence);
   if (mode != 1) return mode;
-  keys = luaH_recordkeys(view.node);
-  if (keys != NULL) {
+  keys = luaH_recordshape(view.node);
+  if (keys != 0) {
     GCObject *edges[LUA_RECORD_MAX_FIELDS + 2];
     Value *values = luaH_inlinerecordvalues(table);
     uintptr_t tags = luaH_recordtags(view.arraydata);
     unsigned count = 1;
-    edges[0] = obj2gco(keys);
+    edges[0] = luaH_recordobject(keys);
     if (metatable != NULL) edges[count++] = obj2gco(metatable);
-    for (i = 0; i < keys->asize; i++) {
+    for (i = 0; i < luaH_recordcount(keys); i++) {
       lu_byte tag = luaH_recordtag(tags, i);
       if (tag == LUA_RECORD_WIDE || (sequence & LUA_TABLE_SPLIT_VALUES)) {
         TValue value = {0};
