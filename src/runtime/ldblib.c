@@ -26,6 +26,7 @@
 #include "llimits.h"
 #include "lroots.h"
 #include "lstring.h"
+#include "ltask.h"
 #include "ltable.h"
 
 
@@ -236,6 +237,44 @@ static void pushinfotable (lua_State *L, unsigned fields, const lua_Debug *ar) {
   luaC_checkGC(L);
 }
 
+
+/* This projection cannot invoke code or allocate. Level zero names the
+** builtin itself even though no C frame is needed for the inspection. */
+int luaB_tryfunctionfield (lua_State *L, StkId func,
+                           const Instruction *field) {
+  CallInfo *caller = L->ci;
+  const TValue *target = s2v(func + 1);
+  const TValue *option = s2v(func + 2);
+  int mask = gethookmask(L);
+  if (L->poll_remaining <= 1 || L->policy != NULL ||
+      (L->openupval != NULL && L->openupval->level >= savestack(L, func)) ||
+      !checktag(s2v(func), LUA_VLCF) || fvalue(s2v(func)) != luaB_getinfo ||
+      !ttisshrstring(option) || tsvalue(option)->shrlen != 1 ||
+      getshrstr(tsvalue(option))[0] != 'f' ||
+      (mask & (LUA_MASKLINE | LUA_MASKCOUNT)) || (L->allowhook && mask))
+    return 0;
+  if (ttisinteger(target)) {
+    int level = cast_int(ivalue(target));
+    if (level < 0) return 0;
+    if (level == 0) target = s2v(func);
+    else {
+      CallInfo *ci = luaG_getstack(L, level - 1);
+      if (ci == NULL) return 0;
+      target = s2v(ci->func.p);
+    }
+  }
+  else if (!ttisfunction(target)) return 0;
+  setobj2s(L, func, target);
+  L->top.p = func + 1;
+  --L->poll_remaining;
+  if (mask) L->oldpc = pcRel(field, ci_func(caller)->p);
+  if (l_unlikely(luaTK_hasstops(L))) {
+    caller->u.l.savedpc = field + 1;
+    caller->u.l.rootpc = field;
+    luaTK_checkstop(L);
+  }
+  return 1;
+}
 
 /* A same-thread inspection can remain in the VM's stack ownership. Keep the
 ** actual C frame visible for level zero, caller lookup, allocation and unwind. */

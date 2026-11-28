@@ -73,6 +73,50 @@ do
 end
 
 do
+  local getinfo=debug.getinfo
+  local function inspect(target, options)
+    return getinfo(target, options).func
+  end
+  local target=function() return 42 end
+  assert(inspect(0,'f')==getinfo)
+  assert(inspect(target,'f')==target and inspect(target,'fn')==target)
+  assert(inspect(1,'f')==inspect)
+  assert(not pcall(inspect,99999,'f'))
+  local field_reads=0
+  local function replacement()
+    return setmetatable({}, {__index=function(_, key)
+      assert(key=='func')
+      field_reads=field_reads+1
+      return target
+    end})
+  end
+  getinfo=replacement
+  assert(inspect(0,'f')==target and field_reads==1)
+  getinfo=debug.getinfo
+
+  local entries,exits=0,0
+  debug.sethook(function(event)
+    if debug.getinfo(2,'f').func==getinfo then
+      if event=='call' then entries=entries+1
+      elseif event=='return' then exits=exits+1 end
+    end
+  end,'cr')
+  assert(inspect(target,'f')==target)
+  debug.sethook()
+  assert(entries==1 and exits==1)
+  local count=0
+  debug.sethook(function()
+    if debug.getinfo(2,'f').func==inspect then count=count+1 end
+  end,'',1)
+  assert(inspect(target,'f')==target)
+  local with_function=count
+  count=0
+  assert(inspect(target,'fn')==target)
+  debug.sethook()
+  assert(with_function>0 and count==with_function)
+end
+
+do
   local marker = {}
   local function target() return 42 end
   local function native_error()

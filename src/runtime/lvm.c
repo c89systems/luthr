@@ -2011,6 +2011,15 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
    ordinaryloop:
     goto *(&&L_cells + disptab[GET_OPCODE(i)]);
   }
+  vmcase(LUA_CALL_FUNCTION_FIELD) {
+#if !defined(HARDSTACKTESTS)
+    if (!trap && luaB_tryfunctionfield(L, RA(i), pc)) {
+      ++pc;
+      vmbreak;
+    }
+#endif
+    directdispatch(OP_CALL);
+  }
 #undef directdispatch
 #undef l_tforloop
 #undef l_tforcall
@@ -2047,12 +2056,29 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
   }
 }
 
+/* The field read replaces the sole result in the same uncaptured register.
+** The VM checks the callee and options when executing the linked dispatch. */
+static int functionfieldsite (const Proto *p, int pc) {
+  Instruction call = p->code[pc], field = p->code[pc + 1];
+  unsigned reg = GETARG_A(call), key = GETARG_C(field);
+  const TValue *value;
+  if (GETARG_B(call) != 3 || GETARG_C(call) != 2 ||
+      GETARG_A(field) != reg || GETARG_B(field) != reg ||
+      key >= cast_uint(p->sizek)) return 0;
+  value = &p->k[key];
+  return ttisshrstring(value) && tsvalue(value)->shrlen == 4 &&
+         memcmp(getshrstr(tsvalue(value)), "func", 4) == 0;
+}
+
 void luaV_linkdispatch (Proto *p) {
   const int32_t *offsets = execute(NULL, NULL);
   int pc;
   for (pc = 0; pc < p->sizecode; pc++) {
     unsigned op = p->dispatch[pc].opcode;
     lua_assert(op < LUA_DISPATCH_COUNT);
+    if (op == OP_CALL && pc + 1 < p->sizecode &&
+        p->dispatch[pc + 1].opcode == OP_GETFIELD && functionfieldsite(p, pc))
+      op = LUA_CALL_FUNCTION_FIELD;
     p->dispatch[pc].offset = offsets[op];
   }
 }
