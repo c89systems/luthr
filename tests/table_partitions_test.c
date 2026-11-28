@@ -387,7 +387,7 @@ static int reject_block_change(lua_State *L) {
 struct retained_integer {
   lua_State *observer;
   Table *table;
-  int loaded, converted;
+  int prefix, loaded, converted;
 };
 
 static void *try_retired_integer(void *argument) {
@@ -396,8 +396,12 @@ static void *try_retired_integer(void *argument) {
   Value *block, *cell;
   lua_Integer expected;
   lua_lock(race->observer);
-  block = luaH_partslot(luaH_partarray(race->table, 1), &offset);
-  require(luaH_partinteger(block));
+  if (race->prefix)
+    block = luaH_readarray(race->table);
+  else {
+    block = luaH_partslot(luaH_partarray(race->table, 1), &offset);
+    require(luaH_partinteger(block));
+  }
   cell = arrayval(block, offset);
   expected = luaH_partintload(cell);
   require(expected == LUA_MAXINTEGER);
@@ -490,6 +494,91 @@ static void check_integer_blocks(lua_State *L) {
   require(lua_rawgeti(L, 1, other) == LUA_TNIL);
   lua_pop(L, 1);
   check(L, key, LUA_MININTEGER);
+}
+
+static void check_integer_prefix(lua_State *L) {
+  struct retained_integer race = {.prefix = 1};
+  const lua_Integer key = 260;
+  TValue index, value;
+  LuaTableWriter *writer;
+  Value *old;
+  pthread_t thread;
+  lua_settop(L, 0);
+  lua_createtable(L, 1024, 0);
+  for (unsigned i = 1; i <= 1024; ++i)
+    if (i != 64)
+      put(L, i, i);
+  race.table = (Table *)lua_topointer(L, 1);
+  race.observer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, race.observer, 1);
+  require(race.table->sequence & LUA_TABLE_INTEGER_ARRAY);
+  lua_pushvalue(L, 1);
+  lua_setglobal(L, "integer_prefix");
+  run(L, "local t=integer_prefix; local calls=0; "
+         "setmetatable(t,{__newindex=function(o,k,v) "
+         "  calls=calls+1; rawset(o,k,v+1) end}); "
+         "local k=64.0; t[k]=100; assert(t[k]==101 and calls==1); "
+         "t[k]=200; assert(t[k]==200 and calls==1); "
+         "t[k]=nil; t[k]=300; assert(t[k]==301 and calls==2); "
+         "local n=0; for i,v in pairs(t) do "
+         "  assert(i==n+1 and v==(i==64 and 301 or i)); n=n+1 end; "
+         "assert(n==1024 and rawlen(t)==1024)");
+  require(race.table->sequence & LUA_TABLE_INTEGER_ARRAY);
+
+  lua_lock(L);
+  old = luaH_array(race.table);
+  writer = luaH_claimwriter(L, race.table, arrayval(old, key - 1),
+                            race.table->sequence);
+  require(writer != NULL);
+  setivalue(&index, key);
+  setivalue(&value, LUA_MAXINTEGER);
+  require(luaH_tryset(L, race.table, &index, &value, 1));
+  luaH_releasewriter(L, race.table, writer);
+  lua_unlock(L);
+  check(L, key, LUA_MAXINTEGER);
+
+  probe.denied_key = key;
+  lua_pushcfunction(L, reject_block_change);
+  lua_pushvalue(L, 1);
+  require(lua_pcall(L, 1, 0, 0) == LUA_ERRMEM);
+  lua_pop(L, 1);
+  require(probe.deny_after == 0 &&
+          (race.table->sequence & LUA_TABLE_INTEGER_ARRAY) &&
+          luaH_array(race.table) == old);
+  check(L, key, LUA_MAXINTEGER);
+
+  lua_gc(L, LUA_GCSTOP);
+  require(pthread_create(&thread, NULL, try_retired_integer, &race) == 0);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  while (!race.loaded)
+    require(pthread_cond_wait(&probe.changed, &probe.mutex) == 0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  put(L, key, LUA_MININTEGER);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  race.converted = 1;
+  require(pthread_cond_broadcast(&probe.changed) == 0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  require(pthread_join(thread, NULL) == 0);
+  lua_gc(L, LUA_GCRESTART);
+  require(!(race.table->sequence & LUA_TABLE_INTEGER_ARRAY));
+  check(L, key, LUA_MININTEGER);
+  run(L, "local t=integer_prefix; setmetatable(t,{__mode='v'}); "
+         "t[259]={}; collectgarbage('collect'); collectgarbage('collect'); "
+         "assert(t[259]==nil and t[258]==258 and t[260]==math.mininteger)");
+
+  lua_createtable(L, 512, 0);
+  for (unsigned i = 1; i <= 512; ++i) {
+    lua_pushinteger(L, i);
+    lua_rawseti(L, 3, i);
+  }
+  lua_pushvalue(L, 3);
+  lua_xmove(L, race.observer, 1);
+  lua_pushvalue(L, 3);
+  lua_setglobal(L, "integer_prefix");
+  require(((Table *)lua_topointer(L, 3))->sequence & LUA_TABLE_INTEGER_ARRAY);
+  run(L, "local t=integer_prefix; t[513]=false; assert(rawlen(t)==513); "
+         "for i=1,512 do assert(t[i]==i) end; assert(t[513]==false)");
 }
 
 static void check_integer_keys(lua_State *L, int count, lua_Integer stride) {
@@ -816,6 +905,7 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
+  check_integer_prefix(L);
   check_prefilled_hash(L, 1);
   check_prefilled_hash(L, 65537);
 done:

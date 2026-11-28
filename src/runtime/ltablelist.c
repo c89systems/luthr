@@ -43,6 +43,7 @@ static void __attribute__((noinline)) setlistrooted (lua_State *L, Table *t,
   }
   else {
     if (last > t->asize) luaH_resizearray(L, t, last);
+    luaH_widenintegerarray(L, t);
     storelist(L, t, restorestack(L, offset), count, last, luaC_tracing(L));
   }
   luaA_end(L, &scope);

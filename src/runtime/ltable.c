@@ -410,6 +410,14 @@ static unsigned findindex (lua_State *L, Table *t, TValue *key,
 }
 
 
+/* An in-flight integer overwrite can finish even after this caller
+** acquired layout ownership. The tag and index are stable throughout. */
+l_sinline void readownedarray (Table *table, unsigned index, lu_byte tag,
+                                TValue *value) {
+  __atomic_load(getArrVal(table, index), &value->value_, __ATOMIC_ACQUIRE);
+  settt_(value, tag);
+}
+
 static int rawnext (lua_State *L, Table *t, StkId key) {
   unsigned int asize = t->asize;
   unsigned part = 0, parts = luaH_hashparts(t);
@@ -418,7 +426,7 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
     lu_byte tag = *getArrTag(t, i);
     if (!tagisempty(tag)) {  /* a non-empty entry? */
       setivalue(s2v(key), cast_int(i) + 1);
-      farr2val(t, i, tag, s2v(key + 1));
+      readownedarray(t, i, tag, s2v(key + 1));
       return 1;
     }
   }
@@ -677,6 +685,81 @@ static size_t concretesize (unsigned int size) {
          luaH_arraycardcount(size) * sizeof(uint64_t);
 }
 
+l_sinline int integerarray (const Table *table) {
+  return (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) &
+          LUA_TABLE_INTEGER_ARRAY) != 0;
+}
+
+/* Layout ownership excludes changes to tags. Keep their ordinary encoding
+** for length, iteration and tracing, and reserve two payloads for integer
+** overwrites. The frozen payload is only used while retiring an image. */
+void luaH_shareintegerarray (Table *table) {
+  unsigned size = table->asize;
+  Value *array;
+  unsigned i, used = 0;
+  lua_assert(size >= LUA_PART_BLOCK_SIZE);
+  if (integerarray(table)) return;
+  array = luaH_array(table);
+  if (!separate(table, array - size)) return;
+  for (i = 0; i < size; ++i) {
+    lu_byte tag = *arraytag(array, i);
+    if (!tagisempty(tag)) {
+      if (tag != LUA_VNUMINT || luaH_partintload(arrayval(array, i)) <= LUA_PART_FROZEN)
+        return;
+      ++used;
+    }
+  }
+  if (used < size / 2) return;
+  for (i = 0; i < size; ++i)
+    if (tagisempty(*arraytag(array, i)))
+      __atomic_store_n(&arrayval(array, i)->i, LUA_PART_EMPTY, __ATOMIC_RELAXED);
+  lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
+  __atomic_fetch_or(&table->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
+}
+
+/* A late overwrite either precedes its cell's exchange and is copied,
+** or finds the permanent sentinel in the old backing. The storage epoch
+** retains that backing without making either operation wait for readers. */
+void luaH_widenintegerarray (lua_State *L, Table *table) {
+  LuaTableRetirement *retirement;
+  Value *old, *replacement;
+  unsigned i, size;
+  size_t bytes;
+  if (!integerarray(table)) return;
+  lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
+  size = table->asize;
+  bytes = concretesize(size);
+  retirement = luaM_new(L, LuaTableRetirement);
+  replacement = luaM_realloc_(L, NULL, 0, bytes);
+  if (replacement == NULL) {
+    luaM_free(L, retirement);
+    luaM_error(L);
+  }
+  replacement += size;
+  old = luaH_array(table);
+  arrayheader(replacement)->size = size;
+  arrayheader(replacement)->hint = __atomic_load_n(lenhint(table), __ATOMIC_RELAXED);
+  for (i = 0; i < size; ++i) {
+    lua_Integer value = __atomic_exchange_n(&arrayval(old, i)->i, LUA_PART_FROZEN,
+                                            __ATOMIC_ACQ_REL);
+    lua_assert(value != LUA_PART_FROZEN);
+    arrayval(replacement, i)->i = value;
+    *arraytag(replacement, i) = value == LUA_PART_EMPTY ? LUA_VEMPTY : LUA_VNUMINT;
+  }
+  if (size >= LUA_ARRAY_CARD_MIN)
+    memset(cast_charp(replacement) + luaH_cardoffset(size), 0xff,
+           luaH_arraycardcount(size) * sizeof(uint64_t));
+  __atomic_store_n(&table->arraydata, cast(uintptr_t, replacement),
+                   __ATOMIC_RELEASE);
+  __atomic_fetch_and(&table->sequence, ~cast(uint64_t, LUA_TABLE_INTEGER_ARRAY),
+                     __ATOMIC_RELAXED);
+  retirement->array = old - size;
+  retirement->array_bytes = bytes;
+  retirement->nodes = NULL;
+  retirement->node_bytes = 0;
+  luaHS_publish(L, retirement, 0);
+}
+
 static void resizecards (const Table *t, Value *array, unsigned size,
                          unsigned copied) {
   uint64_t *cards = cast(uint64_t *, cast_charp(array) + luaH_cardoffset(size));
@@ -856,6 +939,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
   LuaNativeRoot image;
   unsigned oldasize = t->asize;
   Value *newarray;
+  if (newasize != oldasize) luaH_widenintegerarray(L, t);
   Value *oldarray = luaH_array(t);
   Node *oldnodes = t->node;
   void *retired_array = oldasize != newasize && oldasize != 0 &&
@@ -1837,8 +1921,11 @@ lu_byte luaH_getinthash (Table *t, lua_Integer key, TValue *res) {
 
 static lu_byte rawgetint (Table *t, lua_Integer key, TValue *res) {
   unsigned k = ikeyinarray(t, key);
-  return k != 0 ? luaH_arrayvalue(t, k - 1, res)
-                : luaH_getinthash(t, key, res);
+  lu_byte tag;
+  if (k == 0) return luaH_getinthash(t, key, res);
+  tag = *getArrTag(t, k - 1);
+  if (!tagisempty(tag)) readownedarray(t, k - 1, tag, res);
+  return tag;
 }
 
 static const TValue *gethashshortstr (Table *t, TString *key) {
@@ -1983,13 +2070,32 @@ static void tracearraywrite (lua_State *L, Table *t, unsigned i, TValue *val) {
   }
 }
 
+l_sinline void storearrayinteger (Value *cell, lu_byte *tag, const TValue *value) {
+  lua_Integer integer = ttisnil(value) ? LUA_PART_EMPTY : ivalue(value);
+  __atomic_store_n(&cell->i, integer, __ATOMIC_RELEASE);
+  __atomic_store_n(tag, rawtt(value), __ATOMIC_RELEASE);
+}
+
+/* The closed layout serializes presence changes. A previously admitted
+** scalar writer can still replace a present integer until the cell changes. */
+l_sinline void storearrayowned (lua_State *L, Table *table, unsigned index,
+                                TValue *value) {
+  if (integerarray(table)) {
+    if (ttisnil(value) || luaH_partintfits(value)) {
+      storearrayinteger(getArrVal(table, index), getArrTag(table, index), value);
+      return;
+    }
+    luaH_widenintegerarray(L, table);
+  }
+  tracearraywrite(L, table, index, value);
+  obj2arr(table, index, value);
+}
+
 static int psetint (lua_State *L, Table *t, lua_Integer key, TValue *val) {
   lua_Unsigned u = l_castS2U(key) - 1u;
   if (u < t->asize) {
-    lu_byte *tag = getArrTag(t, u);
-    if (!tagisempty(*tag)) {
-      tracearraywrite(L, t, cast_uint(u), val);
-      fval2arr(t, u, tag, val);
+    if (!tagisempty(*getArrTag(t, u))) {
+      storearrayowned(L, t, cast_uint(u), val);
       return HOK;
     }
     return ~cast_int(u);
@@ -2066,9 +2172,7 @@ static void rawfinishset (lua_State *L, Table *t, const TValue *key,
     setnodevalue(L, node, value);
   }
   else {  /* array entry */
-    hres = ~hres;  /* real index */
-    tracearraywrite(L, t, cast_uint(hres), value);
-    obj2arr(t, cast_uint(hres), value);
+    storearrayowned(L, t, cast_uint(~hres), value);
   }
 }
 
@@ -3179,6 +3283,44 @@ l_sinline int setflatint (lua_State *L, Table *table, const LuaTableSlot *slot,
   return assigned ? 1 : -1;
 }
 
+/* Presence still changes both the Lua tag and the payload. Use the same
+** row protocol as a general array so independent deletions need not
+** close the layout. The CAS path never overwrites an absent value. */
+static int __attribute__((noinline)) storearraypresence (
+    lua_State *L, Table *table, const LuaTableSlot *slot, const TValue *value,
+    int raw, uint64_t layout, LuaTableWriteRetry *retry) {
+  Value *cell = slot->payload;
+  LuaTableWriter *writer = claimslot(L, table, cell, layout, retry);
+  lua_Integer old;
+  int assigned = 0;
+  if (writer == NULL) return 0;
+  old = luaH_partintload(cell);
+  if (raw || old != LUA_PART_EMPTY || table->metatable == NULL) {
+    if ((old == LUA_PART_EMPTY) == ttisnil(value) ||
+        luaH_beginsplit(table, writer, cell, layout)) {
+      storearrayinteger(cell, slot->tag, value);
+      assigned = 1;
+    }
+  }
+  luaH_releasewriter(L, table, writer);
+  return assigned;
+}
+
+l_sinline int replacearrayinteger (lua_State *L, Table *table,
+    const LuaTableSlot *slot, const TValue *value, int raw, uint64_t layout,
+    LuaTableWriteRetry *retry) {
+  if (!ttisnil(value)) {
+    lua_Integer old;
+    if (!luaH_partintfits(value) || !luaH_samelayout(table, layout)) return 0;
+    old = luaH_partintload(slot->payload);
+    if (old > LUA_PART_FROZEN &&
+        __atomic_compare_exchange_n(&slot->payload->i, &old, ivalue(value), 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      return 1;
+  }
+  return storearraypresence(L, table, slot, value, raw, layout, retry);
+}
+
 /* A successful insert publishes both identity and value at once. Closing
 ** the old image or adding a metatable seals its absent slots before the new
 ** layout becomes visible. */
@@ -3226,6 +3368,8 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     slot.part = NULL;
     slot.intword = 0;
     if (locateprefix(table, ivalue(key), &slot)) {
+      if (layout & LUA_TABLE_INTEGER_ARRAY)
+        return replacearrayinteger(L, table, &slot, value, raw, layout, retry);
       if (ttisinteger(value)) {
         int result = setflatint(L, table, &slot, value, layout, retry);
         if (result >= 0) return result;
@@ -3234,6 +3378,9 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     else if (!findhashslot(table, key, LUA_VNUMINT, layout, &slot, 1)) return 0;
   }
   else if (!locateslot(table, key, rawtt(key), layout, &slot, 1)) return 0;
+  if ((layout & LUA_TABLE_INTEGER_ARRAY) && slot.part == NULL &&
+      slot.node == NULL && slot.payload != NULL)
+    return replacearrayinteger(L, table, &slot, value, raw, layout, retry);
   if (slot.part != NULL) {
     if (slot.payload == NULL ||
         luaH_isrefdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))) {
@@ -3754,10 +3901,7 @@ static void rawsetint (lua_State *L, Table *t, lua_Integer key, TValue *value) {
   }
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED)
     luaA_sharevalue(L, value);
-  if (ik > 0) {
-    tracearraywrite(L, t, ik - 1, value);
-    obj2arr(t, ik - 1, value);
-  }
+  if (ik > 0) storearrayowned(L, t, ik - 1, value);
   else {
     int ok = rawfinishnodeset(L, getintfromhash(t->node, key), value);
     if (!ok) {

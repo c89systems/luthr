@@ -664,6 +664,8 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
 LUAI_FUNC lu_byte luaH_get (lua_State *L, Table *t, const TValue *key, TValue *res);
 LUAI_FUNC lu_byte luaH_getstr (lua_State *L, Table *t, TString *key, TValue *res);
 LUAI_FUNC lu_byte luaH_getint (lua_State *L, Table *t, lua_Integer key, TValue *res);
+LUAI_FUNC void luaH_shareintegerarray (Table *t);
+LUAI_FUNC void luaH_widenintegerarray (lua_State *L, Table *t);
 
 /* Caller owns 't'. Reads do not allocate; writes require rooted key/value
 ** storage that remains valid through allocation and collection. */

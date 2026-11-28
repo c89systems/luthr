@@ -215,7 +215,8 @@ int main(int argc, char **argv) {
     lua_setmetatable(L, 1);
   }
   for (i = 1; i <= 4096; i++) {
-    lua_pushinteger(L, 0);
+    /* Keep the general array layout for the deliberate writer collision. */
+    lua_pushinteger(L, !hash && i == 4096 ? LUA_MININTEGER : 0);
     lua_rawseti(L, 1, hash ? -(lua_Integer)i : (lua_Integer)i);
   }
   /* Choose an actual collision among occupied storage, independent of hash

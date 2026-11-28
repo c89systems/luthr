@@ -561,7 +561,8 @@ int main(int argc, char **argv) {
   probe.table = (Table *)lua_topointer(L, 1);
   for (i = 1; !probe.record && i <= (probe.hash ? 1U : 1024U); i++) {
     char key[32];
-    lua_pushinteger(L, 0);
+    /* Exercise the general array's writer rows with a full-width value. */
+    lua_pushinteger(L, !probe.hash && i == 1024 ? LUA_MININTEGER : 0);
     if (probe.hash) {
       snprintf(key, sizeof(key), "field-%u", i);
       lua_setfield(L, 1, key);
@@ -605,7 +606,7 @@ int main(int argc, char **argv) {
     probe.second_parent = 2;
     other = (Table *)lua_topointer(L, 2);
     for (i = 1; i <= 4096; i++) {
-      lua_pushinteger(L, 0);
+      lua_pushinteger(L, i == 4096 ? LUA_MININTEGER : 0);
       lua_rawseti(L, 2, i);
     }
     for (i = 0; i < 4096; i++)
