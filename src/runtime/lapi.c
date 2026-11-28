@@ -1017,6 +1017,19 @@ LUA_API void lua_pushinteger (lua_State *L, lua_Integer n) {
 }
 
 
+static __attribute__((noinline)) const char *pushlstringlocked (
+    lua_State *L, const char *s, size_t len, int replacebuffer) {
+  TString *ts;
+  lua_lock(L);
+  ts = replacebuffer ? luaS_resultlstr(L, s, len) : luaS_cachelstr(L, s, len);
+  setsvalue2s(L, L->top.p - replacebuffer, ts);
+  if (!replacebuffer) api_incr_top(L);
+  luaC_checkGC(L);
+  s = getstr(ts);
+  lua_unlock(L);
+  return s;
+}
+
 /*
 ** Pushes on the stack a string with given length. The canonical empty
 ** string is selected without reading 's' when 'len' is zero.
@@ -1040,14 +1053,7 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
     }
     luaX_leavebounded(L);
   }
-  lua_lock(L);
-  ts = replacebuffer ? luaS_resultlstr(L, s, len) : luaS_cachelstr(L, s, len);
-  setsvalue2s(L, L->top.p - replacebuffer, ts);
-  if (!replacebuffer) api_incr_top(L);
-  luaC_checkGC(L);
-  s = getstr(ts);
-  lua_unlock(L);
-  return s;
+  return pushlstringlocked(L, s, len, replacebuffer);
 }
 
 LUA_API const char *lua_pushlstring (lua_State *L, const char *s, size_t len) {
@@ -1546,11 +1552,23 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
 }
 
 
-LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
+static __attribute__((noinline)) int rawgetpointerlocked (
+    lua_State *L, int idx, const void *p) {
   LuaNativeRoot indexed;
   Table *t;
   TValue k;
   int result;
+  lua_lock(L);
+  t = gettable(L, idx, &indexed);
+  setpvalue(&k, cast_voidp(p));
+  result = finishrawget(L, luaH_get(L, t, &k, s2v(L->top.p)));
+  luaR_poproot(L, &indexed);
+  lua_unlock(L);
+  return result;
+}
+
+
+LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
   if (idx >= LUA_REGISTRYINDEX &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     TValue registry, value;
@@ -1560,19 +1578,13 @@ LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
         luaH_readsharedpointer(L, hvalue(object), cast_voidp(p), &value)) {
       setobj2s(L, L->top.p, &value);
       api_incr_top(L);
-      result = ttype(&value);
+      int result = ttype(&value);
       luaX_leavesharedread(L);
       return result;
     }
     luaX_leavesharedread(L);
   }
-  lua_lock(L);
-  t = gettable(L, idx, &indexed);
-  setpvalue(&k, cast_voidp(p));
-  result = finishrawget(L, luaH_get(L, t, &k, s2v(L->top.p)));
-  luaR_poproot(L, &indexed);
-  lua_unlock(L);
-  return result;
+  return rawgetpointerlocked(L, idx, p);
 }
 
 

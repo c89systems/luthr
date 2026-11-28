@@ -678,12 +678,10 @@ l_sinline const Proto *scalarcallee (lua_State *L, int nargs, int nresults,
   return p;
 }
 
-carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
-                                TStatus *status) {
-  NativeStackContext *context = luaE_resolvestack(&thread_context);
+static __attribute__((noinline)) int enterothercall (lua_State *L,
+    NativeStackContext *context, int nargs, int nresults, int bounded) {
   LuaExecution *execution = context->execution;
   uintptr_t owner;
-  if (status != NULL) *status = LUA_OK;
   if (context->api_region != NULL) {
     StkId func;
     const Proto *p;
@@ -696,26 +694,8 @@ carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
     return 0;
   }
   if (execution == NULL || execution->native_depth != 0) {
-    int bounded = 0, probed = 0;
+    int probed = 0;
     uintptr_t expected;
-#if !defined(HARDSTACKTESTS)
-    if (context->compiled_reentry && status == NULL) {
-      /* Compiled callbacks touch stack registers and stable upvalue cells. */
-      bounded = luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                                   LUA_WORLD_ARM_TRACE);
-      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults)) return 1;
-      context->compiled_reentry = 0;
-    }
-    /* Classify a protected C trampoline before acting on the scalar hint.
-    ** Its last nested Lua call may have set that hint on the same carrier. */
-    if (status != NULL && (execution == NULL ||
-        (execution->managed_depth == 0 && execution->scheduler != NULL &&
-         execution->trusted == NULL))) {
-      bounded = luaX_tryobserve(L, 0);
-      if (bounded && luaD_trynativepcall(L, context, nargs, nresults, status))
-        return 1;
-    }
-#endif
     /* Reuse the existing ticket for a scalar callee. On ordinary unprotected
     ** entry, spend a bounded ticket only after a previous scalar success. */
     if (bounded || context->scalar_reentry) {
@@ -771,6 +751,34 @@ carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
   owner = apienter(L, context);
   if (owner != 0) preparecall(L, cast(NativeStackContext *, owner));
   return 0;
+}
+
+carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
+                                TStatus *status) {
+  NativeStackContext *context = luaE_resolvestack(&thread_context);
+  int bounded = 0;
+  if (status != NULL) *status = LUA_OK;
+#if !defined(HARDSTACKTESTS)
+  LuaExecution *execution = context->execution;
+  if (context->api_region == NULL &&
+      (execution == NULL || execution->native_depth != 0)) {
+    if (status == NULL && context->compiled_reentry) {
+      bounded = luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                   LUA_WORLD_ARM_TRACE);
+      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults)) return 1;
+      context->compiled_reentry = 0;
+    }
+    /* A protected trampoline can itself have set the scalar reentry hint. */
+    if (status != NULL && (execution == NULL ||
+        (execution->managed_depth == 0 && execution->scheduler != NULL &&
+         execution->trusted == NULL))) {
+      bounded = luaX_tryobserve(L, 0);
+      if (bounded && luaD_trynativepcall(L, context, nargs, nresults, status))
+        return 1;
+    }
+  }
+#endif
+  return enterothercall(L, context, nargs, nresults, bounded);
 }
 
 void luaX_apileave (lua_State *L) {

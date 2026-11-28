@@ -257,8 +257,8 @@ l_noret luaD_throwbaselevel (lua_State *L, TStatus errcode) {
 }
 
 
-l_sinline TStatus finishprotected (lua_State *L, lua_longjmp *lj,
-                                     l_uint32 oldnCcalls) {
+static __attribute__((noinline)) TStatus finishprotected (lua_State *L,
+    lua_longjmp *lj, l_uint32 oldnCcalls) {
   NativeStackContext *context = lj->context;
   LuaExecution *execution = lj->execution;
   TStatus status;
@@ -661,11 +661,25 @@ static unsigned tryfuncTM (lua_State *L, StkId func, unsigned status) {
 }
 
 
-/* Generic case for 'moveresult' */
-l_sinline void genmoveresults (lua_State *L, StkId res, int nres,
-                                             int wanted) {
-  StkId firstresult = L->top.p - nres;  /* index of first result */
+/* Share the multi-result and __close epilogue across the call paths. */
+static __attribute__((noinline)) void moveotherresults (lua_State *L,
+    StkId res, int nres, l_uint32 fwanted) {
+  int wanted = get_nresults(fwanted);
+  StkId firstresult;
   int i;
+  if (fwanted & CIST_TBC) {
+    L->ci->u2.nres = nres;
+    L->ci->callstatus |= CIST_CLSRET;  /* in case of yields */
+    res = luaF_close(L, res, CLOSEKTOP, 1);
+    L->ci->callstatus &= ~CIST_CLSRET;
+    if (gethookmask(L)) {
+      ptrdiff_t savedres = savestack(L, res);
+      rethook(L, L->ci, nres);
+      res = restorestack(L, savedres);
+    }
+  }
+  if (wanted == LUA_MULTRET) wanted = nres;
+  firstresult = L->top.p - nres;
   if (nres > wanted)  /* extra results? */
     nres = wanted;  /* don't need them */
   for (i = 0; i < nres; i++)  /* move all results to correct place */
@@ -679,9 +693,8 @@ l_sinline void genmoveresults (lua_State *L, StkId res, int nres,
 /*
 ** Given 'nres' results at 'firstResult', move 'fwanted-1' of them
 ** to 'res'.  Handle most typical cases (zero results for commands,
-** one result for expressions, multiple results for tail calls/single
-** parameters) separated. The flag CIST_TBC in 'fwanted', if set,
-** forces the switch to go to the default case.
+** one result for expressions) separately. CIST_TBC selects the common
+** epilogue even when the result count would otherwise take a short path.
 */
 l_sinline void moveresults (lua_State *L, StkId res, int nres,
                                           l_uint32 fwanted) {
@@ -696,27 +709,9 @@ l_sinline void moveresults (lua_State *L, StkId res, int nres,
         setobjs2s(L, res, L->top.p - nres);  /* move it to proper place */
       L->top.p = res + 1;
       return;
-    case LUA_MULTRET + 1:
-      genmoveresults(L, res, nres, nres);  /* we want all results */
+    default:
+      moveotherresults(L, res, nres, fwanted);
       break;
-    default: {  /* two/more results and/or to-be-closed variables */
-      int wanted = get_nresults(fwanted);
-      if (fwanted & CIST_TBC) {  /* to-be-closed variables? */
-        L->ci->u2.nres = nres;
-        L->ci->callstatus |= CIST_CLSRET;  /* in case of yields */
-        res = luaF_close(L, res, CLOSEKTOP, 1);
-        L->ci->callstatus &= ~CIST_CLSRET;
-        if (gethookmask(L)) {  /* if needed, call hook after '__close's */
-          ptrdiff_t savedres = savestack(L, res);
-          rethook(L, L->ci, nres);
-          res = restorestack(L, savedres);  /* hook can move stack */
-        }
-        if (wanted == LUA_MULTRET)
-          wanted = nres;  /* we want all results */
-      }
-      genmoveresults(L, res, nres, wanted);
-      break;
-    }
   }
 }
 
@@ -1394,13 +1389,29 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
   return callloopnative(frame, context, func, top, at, results, 0, publish, 0);
 }
 
+static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
+    StkId func, StkId top, const Instruction *at, int wanted, unsigned storage) {
+  CallInfo *ci;
+  L->nCcalls += nyci;
+  ci = luaD_initframe(L, L->ci->next, func, cast_uint(wanted + 1), top);
+  ci->callstatus |= CIST_FRESH;
+  luaD_initluaframe(ci, at);
+  if (storage) luaX_leavesharedread(L);
+  else luaX_leavebounded(L);
+  lua_lock(L);
+  if (luaV_execute(L, L->ci)) luaD_throw(L, LUA_YIELD);
+  L->nCcalls -= nyci;
+  adjustresults(L, wanted);
+  lua_unlock(L);
+}
+
 /* The stack claim retains cells and operands and blocks trace arming.
 ** On a guard exit, publish a regular Lua frame before releasing the claim.
 ** Its written registers and capture assignments remain visible on reentry. */
 int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
                            int nargs, int wanted) {
   CallInfo *ci = L->ci;
-  StkId func, base, top;
+  StkId func, base, top, slot;
   LClosure *closure;
   Proto *p;
   uintptr_t address;
@@ -1430,8 +1441,9 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   luaX_invalidatearguments(&L->stack_gate);
   base = func + 1;
   top = base + p->maxstacksize;
-  L->top.p = base + p->numparams;  /* fixed-arity callbacks ignore surplus args */
-  while (L->top.p < top) setnilvalue2s(L->top.p++);
+  /* Fixed-arity callbacks ignore surplus arguments. */
+  for (slot = base + p->numparams; slot < top; slot++) setnilvalue2s(slot);
+  L->top.p = top;
   at = p->code + cast(LuaCallCode, address)(L, base, closure);
   exit = GET_OPCODE(*at);
   if ((exit == OP_RETURN0 || exit == OP_RETURN1) &&
@@ -1445,17 +1457,7 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
     else luaX_leavebounded(L);
     return 1;
   }
-  L->nCcalls += nyci;
-  ci = luaD_initframe(L, ci->next, func, cast_uint(wanted + 1), top);
-  ci->callstatus |= CIST_FRESH;
-  luaD_initluaframe(ci, at);
-  if (storage) luaX_leavesharedread(L);
-  else luaX_leavebounded(L);
-  lua_lock(L);
-  if (luaV_execute(L, L->ci)) luaD_throw(L, LUA_YIELD);
-  L->nCcalls -= nyci;
-  adjustresults(L, wanted);
-  lua_unlock(L);
+  resumecompiledstack(L, func, top, at, wanted, storage);
   return 1;
 }
 #endif
