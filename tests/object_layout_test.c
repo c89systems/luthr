@@ -371,6 +371,29 @@ static void record_table(lua_State *L, lua_State *other) {
 
   run_chunk(
       L,
+      "local rows = assert(load([[ "
+      "  local rows = {} "
+      "  for i=1,1800 do rows[i] = {index=i, payload=i*2, flag=false} end "
+      "  return rows "
+      "]]))(); "
+      "collectgarbage('collect'); "
+      "for i=1,#rows do "
+      "  local row=rows[i]; "
+      "  assert(row.index==i and row.payload==i*2 and row.flag==false); "
+      "end; "
+      "local strong, weak = rows[32], rows[1024]; "
+      "setmetatable(weak, {__mode='v'}); "
+      "strong.payload = {owner=strong}; weak.payload = {owner=weak}; "
+      "strong.extra = {value=42}; "
+      "for i=1,64 do collectgarbage('step',0) end; "
+      "collectgarbage('collect'); collectgarbage('collect'); "
+      "assert(strong.index == 32 and strong.payload.owner == strong); "
+      "assert(strong.extra.value == 42 and weak.payload == nil); "
+      "assert(weak.index == 1024 and rows[1800].payload == 3600)",
+      0);
+
+  run_chunk(
+      L,
       "local function field(a,b) return ({first=a, second=b}).first end; "
       "local function item(a,b) return ({a,b})[2] end; "
       "local function absent(a) return ({first=a}).missing end; "

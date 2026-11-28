@@ -125,6 +125,7 @@ typedef struct LuaTraceWork {
   LuaAllocPage *staged_page;
   uint64_t staged_bits;
   unsigned staged_word;
+  Table *record_keys;  /* last immutable key descriptor retained by this batch */
 } LuaTraceWork;
 
 l_sinline int luaC_pagetracepending (global_State *g) {

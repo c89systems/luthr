@@ -568,12 +568,50 @@ static void linkwork (LuaTraceList *list, GCObject *object) {
   set2gray(object);
 }
 
+/* A scalar record's only edge is its immutable key descriptor. Validate
+** the image before finishing the claim. A subsequent layout change or
+** reference store uses the same barriers as a write after a full scan. */
+l_sinline Table *recordleaf (global_State *g, Table *table) {
+  uint64_t sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Table *keys = luaH_recordkeys(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
+  uintptr_t tags, sharing;
+  uint64_t state;
+  if (keys == NULL || (sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
+    return NULL;
+  tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+  if ((tags & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS ||
+      (cast_uint(tags >> 8) & (UINT32_C(0x01010101) * BIT_ISCOLLECTABLE)) ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
+    return NULL;
+  sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
+  /* Promotion can temporarily add another edge to the table. */
+  if ((sharing & LUA_OBJECT_SHARED) && sharing != LUA_OBJECT_SHARED)
+    return NULL;
+  state = luaC_tablestate(table);
+  if (!luaH_samelayout(table, sequence)) return NULL;
+  if (luaC_weakvalid(g, state)) {
+    if (luaC_weakmode(state) != 0) return NULL;
+  }
+  else luaC_settablestate(table, luaC_weakstamp(g));
+  return keys;
+}
+
 static void markwork (LuaTraceWork *work, GCObject *object) {
+  Table *keys;
   if (!claimmark(work->global, object)) return;
   work->claims++;
   if (novariant(object->tt) == LUA_TSTRING) {
     work->marked += luaC_objsize(object);
     nw2black(object);
+  }
+  else if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
+           (keys = recordleaf(work->global, gco2t(object))) != NULL) {
+    if (keys != work->record_keys) {
+      markwork(work, obj2gco(keys));
+      work->record_keys = keys;
+    }
+    work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
+    luaC_finishstrong(work, object, 0);
   }
   else if (work->local_remaining != 0) {
     work->local_remaining--;
