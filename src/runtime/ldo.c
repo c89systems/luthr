@@ -829,7 +829,7 @@ int luaD_precallC (lua_State *L, StkId func,
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
   else {
     NativeStackContext *context = managed ? NULL
-      : luaW_trynativeframe(L, func, status, 1);
+      : luaW_trynativeframe(L, func, status);
     if (context != NULL) {
       n = (*f)(L);
       luaW_finishnativeframe(L, context);
@@ -1195,7 +1195,7 @@ static __attribute__((noinline)) NativeStackContext *startloopnative (
   StkId top = L->top.p;
   NativeStackContext *context;
   L->top.p = argtop;
-  context = luaW_trynativeframe(L, func, status, 0);
+  context = luaW_trynativeframe(L, func, status);
   if (context == NULL) {
     L->top.p = top;
     L->nCcalls -= method;
@@ -1253,13 +1253,11 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   }
   n = (*function)(L);
   if (method) luaX_endappend(&L->stack_gate);
-  /* The compiled group keeps its original storage-ticket protocol. A
-  ** standalone reentry cannot publish a second carrier inside this group. */
-  if (luaX_trysharedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                              LUA_WORLD_ARM_TRACE, 0)) {
+  /* The pinned carrier retains its preference across the group. A loop
+  ** still needs a storage ticket before using operands across calls. */
+  if (luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                               LUA_WORLD_ARM_TRACE)) {
     CallInfo *call = L->ci;
-    lua_assert(__atomic_load_n(&L->stack_gate.native_carrier,
-                              __ATOMIC_RELAXED) == NULL);
     if (call->callstatus == (CIST_C | status) &&
         (status != 0 || n <= LUA_MINSTACK) &&
         !capturesfrom(L, call->func.p) && !gethookmask(L) && !caller->u.l.trap &&

@@ -215,8 +215,7 @@ l_sinline void luaX_leavesharedread (lua_State *L) {
 /* Publish the epoch with the stack claim, then acquire the current control
 ** word before loading a layout. A reclaimer either sees the earlier ticket
 ** or its replacement preceded the reader's final control-word load. */
-l_sinline int luaX_trysharedscope (lua_State *L, unsigned requests,
-                                  int checkcarrier) {
+l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
   uint64_t control;
   if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
       ~LUA_GATE_OFFER_MASK) return 0;
@@ -225,14 +224,9 @@ l_sinline int luaX_trysharedscope (lua_State *L, unsigned requests,
   if (control & requests) return 0;
   if (!luaX_claimvalues(&L->stack_gate,
                         luaW_epoch(control) | LUA_GATE_SHARED_READ)) return 0;
-  if (l_likely(checkcarrier ? luaX_boundedready(L, requests)
-                           : luaX_boundedstackready(L, requests))) return 1;
+  if (l_likely(luaX_boundedready(L, requests))) return 1;
   luaX_leavesharedread(L);
   return 0;
-}
-
-l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
-  return luaX_trysharedscope(L, requests, 1);
 }
 
 l_sinline int luaX_trysharedread (lua_State *L) {

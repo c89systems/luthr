@@ -514,7 +514,7 @@ l_sinline void resumehostcall (lua_State *L, NativeStackContext *context) {
 /* A reusable frame with no inherited heap or API scope can be published
 ** before dispatch. A scheduled call must already have a pinned permit. */
 NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
-                                         unsigned status, int standalone) {
+                                         unsigned status) {
   NativeStackContext *context = luaX_boundcontext(L);
   LuaExecution *execution = context->execution;
   LuaScheduledTask *task = NULL;
@@ -547,7 +547,7 @@ NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
     luaC_notifybarriers(G(L));
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaW_publishnativearguments(L, func);
-  if (standalone) prefernativecarrier(L);
+  prefernativecarrier(L);
   L->native_depth = 1;
   if (task != NULL) {
     if (L->allocation_debt.pending != 0) luaM_withdrawdebt(L);
