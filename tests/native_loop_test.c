@@ -593,6 +593,65 @@ static int loop_argument_branch(lua_State *L) {
   return 0;
 }
 
+typedef struct ArgumentProbe {
+  lua_Integer start;
+  unsigned calls;
+} ArgumentProbe;
+
+static int observe_loop_arguments(lua_State *L) {
+  ArgumentProbe *probe = lua_touserdata(L, 1);
+  int isnumber;
+  lua_Integer value = lua_tointegerx(L, 3, &isnumber);
+  require(probe != NULL && lua_type(L, 1) == LUA_TUSERDATA);
+  require(isnumber && lua_isinteger(L, 3));
+  require((lua_Unsigned)value == (lua_Unsigned)probe->start + ++probe->calls);
+  require(strcmp(luaL_checkstring(L, 2), "marker") == 0);
+  require(lua_toboolean(L, 4) && lua_tointeger(L, 5) == 17);
+  return 0;
+}
+
+static void check_native_argument_values(lua_State *L) {
+  const lua_Integer bound = (lua_Integer)1 << 56;
+  const lua_Integer starts[] = {-bound - 350, bound - 350,
+                                LUA_MAXINTEGER - 350};
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  const LClosure *closure;
+  int where;
+
+  require(luaL_dostring(L, "return function(check, object, start) "
+                           "for i=1,700 do "
+                           "  check(object,'marker',start+i,true,17) "
+                           "end end") == LUA_OK);
+  where = lua_gettop(L);
+  closure = lua_topointer(L, where);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < sizeof(starts) / sizeof(starts[0]); ++i) {
+    LuaScheduledTask task = {0};
+    lua_State *child = lua_newthread(L);
+    ArgumentProbe *probe;
+    int status, results;
+    lua_pushvalue(L, where);
+    lua_xmove(L, child, 1);
+    lua_pushcfunction(child, observe_loop_arguments);
+    probe = lua_newuserdatauv(child, sizeof(*probe), i == 0 ? 0 : 2);
+    *probe = (ArgumentProbe){starts[i], 0};
+    lua_pushvalue(child, -1);
+    lua_xmove(child, L, 1);
+    lua_pushinteger(child, starts[i]);
+    require(luaSC_submit(&scheduler, &task, child, 3) == 0);
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 0 && probe->calls == 700);
+    lua_pop(L, 2);
+  }
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  lua_pop(L, 1);
+}
+
 static unsigned result_calls;
 
 static int resume_loop_result(lua_State *L, int status,
@@ -981,6 +1040,7 @@ int main(int argc, char **argv) {
     check_native_capture_race(L);
   } else if (strcmp(argv[1], "native_calls") == 0) {
     check_native_calls(L);
+    check_native_argument_values(L);
   } else if (strcmp(argv[1], "lua_calls_incremental") == 0 ||
              strcmp(argv[1], "lua_calls_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "lua_calls_incremental") == 0 ? LUA_GCINC

@@ -586,7 +586,8 @@ static void moveorload (Emitter *e, const Proto *p, Instruction ins) {
 #if !defined(HARDSTACKTESTS)
 static int argumentsetup (OpCode op) {
   return op == OP_MOVE || op == OP_LOADK || op == OP_LOADI ||
-         op == OP_LOADF || op == OP_LOADTRUE || op == OP_LOADFALSE;
+         op == OP_LOADF || op == OP_LOADTRUE || op == OP_LOADFALSE ||
+         (op >= OP_ADDI && op <= OP_MMBINK);
 }
 
 static uintptr_t literalargument (const Proto *p, Instruction ins) {
@@ -623,7 +624,11 @@ static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
   }
   for (i = first; i < pc; ++i) {
     Instruction setup = body[i];
-    literals[GETARG_A(setup)] = GET_OPCODE(setup) == OP_MOVE
+    OpCode op = GET_OPCODE(setup);
+    /* Compiled arithmetic only writes its destination. Its metamethod
+    ** instruction is reached after a side exit, which skips publication. */
+    if (testMMMode(op)) continue;
+    literals[GETARG_A(setup)] = op == OP_MOVE
       ? literals[GETARG_B(setup)] : literalargument(p, setup);
   }
   for (i = 0; i < limit; ++i) {
