@@ -406,6 +406,30 @@ static int userdata_reference(lua_State *L) {
   return 1;
 }
 
+static int resize_field_metatable(lua_State *L) {
+  static char extra_keys[32];
+  int amount = (++field_calls & 1) != 0;
+  require(strcmp(luaL_checkstring(L, 2), amount ? "amount" : "count") == 0);
+  if (field_calls == 130) {
+    require(lua_getmetatable(L, 1));
+    for (unsigned i = 0; i < sizeof(extra_keys); ++i) {
+      lua_pushinteger(L, i);
+      lua_rawsetp(L, -2, &extra_keys[i]);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+  } else if (field_calls == 258) {
+    require(lua_getmetatable(L, 1));
+    lua_newtable(L);
+    lua_pushinteger(L, 7);
+    lua_setfield(L, -2, "amount");
+    lua_pushinteger(L, 11);
+    lua_setfield(L, -2, "count");
+    lua_setfield(L, -2, "__index");
+  }
+  lua_pushinteger(L, amount ? 2 : 4);
+  return 1;
+}
+
 static void check_native_fields(lua_State *L) {
   const LClosure *closure;
   lua_State *child;
@@ -490,6 +514,22 @@ static void check_native_fields(lua_State *L) {
   require(lua_setmetatable(L, -2));
   require(lua_pcall(L, 1, 1, 0) == LUA_OK);
   require(lua_tointeger(L, -1) == 2100 && field_calls == 700);
+
+  field_calls = 0;
+  require(luaL_dostring(L, "return function(row) "
+                           "local sum = 0; for i = 1, 700 do "
+                           "sum = sum + row.amount + row.count end; return sum "
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  lua_pushvalue(L, -1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, resize_field_metatable);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(field_calls == 258 && lua_tointeger(L, -1) == 129 * 6 + 571 * 18);
 }
 
 enum { APPEND_BLOCK_AT = 160, APPEND_RACE_ROUNDS = 64 };

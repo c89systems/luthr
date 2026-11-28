@@ -419,21 +419,11 @@ void luaW_returnnative (lua_State *L, LuaWorldScope scope,
 }
 
 #if !defined(HARDSTACKTESTS)
-l_sinline uintptr_t argumentpointer (void *pointer, int tag) {
-  uintptr_t address = cast(uintptr_t, pointer);
-  return LUA_ARGUMENT_TAG(tag) |
-    (address <= LUA_ARGUMENT_ADDRESS ? LUA_ARGUMENT_INLINE | address : 0);
-}
-
 l_sinline uintptr_t argumentstring (const char *bytes, size_t length, int tag) {
   uintptr_t address = cast(uintptr_t, bytes);
   return LUA_ARGUMENT_TAG(tag) |
     (address <= LUA_ARGUMENT_ADDRESS && length <= LUA_ARGUMENT_MAX_LENGTH
       ? (cast(uintptr_t, length) << LUA_ARGUMENT_LENGTH_SHIFT) | address : 0);
-}
-
-l_sinline uintptr_t argumentuserdata (Udata *object) {
-  return argumentpointer(getudatamem(object), LUA_VUSERDATA);
 }
 
 l_sinline uintptr_t argumentshortstring (TString *string) {
@@ -443,8 +433,8 @@ l_sinline uintptr_t argumentshortstring (TString *string) {
 static uintptr_t argumentvalue (const TValue *value) {
   int tag = ttypetag(value);
   switch (tag) {
-    case LUA_VUSERDATA: return argumentuserdata(uvalue(value));
-    case LUA_VLIGHTUSERDATA: return argumentpointer(pvalue(value), tag);
+    case LUA_VUSERDATA: return luaX_packuserdata(uvalue(value));
+    case LUA_VLIGHTUSERDATA: return luaX_packpointer(pvalue(value), tag);
     case LUA_VSHRSTR: return argumentshortstring(tsvalue(value));
     case LUA_VLNGSTR: {
       size_t length;
@@ -492,21 +482,12 @@ void luaW_publishnativearguments (lua_State *L, StkId func) {
 /* The loop owns the same stack through a storage ticket. The surrounding
 ** native activation already offers its managed slot and pins this carrier. */
 void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
-                             int method, LuaArgumentPublisher publish) {
+                             LuaArgumentPublisher publish) {
   luaD_initframe(L, L->ci->next, func, CIST_C | status,
                  L->top.p + LUA_MINSTACK);
-  if (method) {
-    /* The generated field call has exactly these two published operands. */
-    lua_assert(L->top.p == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
-               ttisshrstring(s2v(func + 2)));
-    __atomic_store_n(&L->stack_gate.arguments[0],
-        argumentuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
-    __atomic_store_n(&L->stack_gate.arguments[1],
-        argumentshortstring(tsvalue(s2v(func + 2))), __ATOMIC_RELEASE);
-  }
-  else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
+  if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
   else luaW_publishnativearguments(L, func);
-  luaX_releaseread(L, method && append_supported ? luaX_appendlease() : 0);
+  luaX_leavesharedread(L);
 }
 
 /* Ordinary embedders can reclaim a free gate directly. The claim is visible

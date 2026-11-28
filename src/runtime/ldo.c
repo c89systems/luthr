@@ -1245,7 +1245,7 @@ l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
     StkId argtop, const Instruction *at, unsigned status, int method,
-    LuaArgumentPublisher publish) {
+    LuaArgumentPublisher publish, uintptr_t field) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
@@ -1256,7 +1256,23 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   caller->u.l.savedpc = at + 1;
   if (frame->detached != NULL) {
     L->top.p = argtop;
-    luaW_publishloopframe(L, func, status, method, publish);
+    if (method) {
+      LuaStackGate *gate = &L->stack_gate;
+      /* The generated call carries the packed key. The carrier may keep
+      ** the idle append offer after releasing its storage ticket. */
+      uint64_t idle = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED)
+        == __builtin_thread_pointer() ? luaX_appendlease() : 0;
+      lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
+                 ttisshrstring(s2v(func + 2)));
+      lua_assert(field == luaW_packargument(s2v(func + 2)));
+      luaD_initframe(L, caller->next, func, CIST_C | status,
+                     argtop + LUA_MINSTACK);
+      __atomic_store_n(&gate->arguments[0],
+        luaX_packuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
+      __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
+      luaX_releaseread(L, idle);
+    }
+    else luaW_publishloopframe(L, func, status, publish);
   }
   else {
     context = startloopnative(L, func, argtop, status, method);
@@ -1351,7 +1367,7 @@ int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 1, 0, publish);
+  return callloopnative(frame, context, func, top, at, 1, 0, publish, 0);
 }
 
 int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
@@ -1375,7 +1391,7 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, results, 0, publish);
+  return callloopnative(frame, context, func, top, at, results, 0, publish, 0);
 }
 
 /* The stack claim retains cells and operands and blocks trace arming.
@@ -1472,7 +1488,8 @@ static __attribute__((noinline)) int loopfieldfallback (
 /* Return zero to execute the original instruction, or a negative value
 ** when the field call completed and a newly installed trap needs dispatch. */
 int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
-                           const TValue *key, unsigned offset) {
+                           const TValue *key, unsigned offset,
+                           uintptr_t field) {
   lua_State *L = frame->thread;
   const Instruction *at = frame->entry + offset;
   lua_CFunction function;
@@ -1492,11 +1509,14 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
       setfvalue(s2v(func), function);
       setobj2s(L, func + 1, object);
       setobj2s(L, func + 2, key);
-      completed = callloopnative(frame, context, func, func + 3, at, 2, 1, NULL);
+      completed = callloopnative(frame, context, func, func + 3, at, 2, 1,
+                                  NULL, field);
       if (completed) return completed;
     }
     if (frame->detached != NULL) return 0;
   }
+#else
+  UNUSED(field);
 #endif
   return loopfieldfallback(frame, object, key, at, function);
 }

@@ -69,6 +69,16 @@ enum {
 #define LUA_ARGUMENT_INTEGER (LUA_ARGUMENT_INLINE - 1)
 #define LUA_ARGUMENT_SIGN (LUA_ARGUMENT_INLINE >> 1)
 
+l_sinline uintptr_t luaX_packpointer (void *pointer, int tag) {
+  uintptr_t address = cast(uintptr_t, pointer);
+  return LUA_ARGUMENT_TAG(tag) |
+    (address <= LUA_ARGUMENT_ADDRESS ? LUA_ARGUMENT_INLINE | address : 0);
+}
+
+l_sinline uintptr_t luaX_packuserdata (Udata *object) {
+  return luaX_packpointer(getudatamem(object), LUA_VUSERDATA);
+}
+
 l_sinline uintptr_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
   return slot < LUA_NATIVE_ARGUMENTS

@@ -481,6 +481,11 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
   argument(e, 6, b);          /* rsi = receiver */
   immediate(e, 2, cast(uintptr_t, &p->k[c]));
   indexarg(e, 1, pc);         /* ecx = original instruction offset */
+#if !defined(HARDSTACKTESTS)
+  immediate(e, 8, luaW_packargument(&p->k[c]));
+#else
+  emit(e, 0x45, 0x31, 0xc0);  /* xor r8d, r8d */
+#endif
   call(e, cast(uintptr_t, luaD_loopfieldmethod), 1);
   loadbase(e);
   opcodepc(e, pc + 1);
