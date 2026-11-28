@@ -87,7 +87,7 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->tail = &gate->head;
   gate->ready = 1;
   gate->native_carrier = NULL;
-  gate->native_busy = 0;
+  gate->native_state = 0;
   gate->values = 0;
   for (i = 0; i < LUA_NATIVE_ARGUMENTS; i++) gate->arguments[i] = 0;
 }
@@ -96,7 +96,7 @@ void luaX_destroygate (LuaStackGate *gate) {
   if (!gate->ready)
     return;
   lua_assert((gate->word == 0 || gate->word == LUA_GATE_DORMANT) &&
-             gate->head == NULL && gate->values == 0 && gate->native_busy == 0 &&
+             gate->head == NULL && gate->values == 0 && gate->native_state == 0 &&
              gate->native_carrier == NULL &&
              gate->arguments[0] == 0 && gate->arguments[1] == 0 &&
              gate->tail == &gate->head);
@@ -112,7 +112,7 @@ void __attribute__((cold)) luaX_fencenativevalues (void) {
 }
 
 void __attribute__((cold)) luaX_waitnativevalues (LuaStackGate *gate) {
-  while (__atomic_load_n(&gate->native_busy, __ATOMIC_ACQUIRE))
+  while (__atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) & LUA_NATIVE_BUSY)
     sched_yield();
 }
 

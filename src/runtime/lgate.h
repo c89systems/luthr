@@ -28,6 +28,7 @@ enum {
 
 enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
 enum { LUA_NATIVE_ARGUMENTS = 8 };
+enum { LUA_NATIVE_BUSY = 1 };
 
 /* A scheduled root can publish its inactive stack and its recallable slot
 ** in one word. Linux x86-64 userspace addresses use at most 56 bits.
@@ -40,7 +41,7 @@ typedef struct LuaStackGate {
   struct LuaGateWaiter *head;
   struct LuaGateWaiter **tail;
   int ready;
-  unsigned native_busy;
+  unsigned native_state;  /* a short claim or the depth plus one, shifted left */
   uint64_t values;  /* bounded API scope; a shared read also carries its epoch */
   uintptr_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   void *native_carrier;  /* published and retired by this native activation */
@@ -59,10 +60,25 @@ LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_clearargumenttail (LuaStackGate *gate);
 LUAI_FUNC void luaX_initappend (void);
 
+/* Only a stack owner may invalidate this view. Leave a speculative
+** carrier claim alone, including a claim that must retry at the full gate. */
+l_sinline void luaX_clearframeview (LuaStackGate *gate) {
+  unsigned view = __atomic_load_n(&gate->native_state, __ATOMIC_RELAXED);
+  if (view > LUA_NATIVE_BUSY)
+    __atomic_compare_exchange_n(&gate->native_state, &view, 0, 0,
+                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
+  return __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) >> 1;
+}
+
 l_sinline void luaX_endnativevalues (LuaStackGate *gate) {
   if (__atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED) ==
       __builtin_thread_pointer()) {
-    lua_assert(!__atomic_load_n(&gate->native_busy, __ATOMIC_RELAXED));
+    lua_assert(!(__atomic_load_n(&gate->native_state, __ATOMIC_RELAXED) &
+                 LUA_NATIVE_BUSY));
+    luaX_clearframeview(gate);
     __atomic_store_n(&gate->native_carrier, NULL, __ATOMIC_RELEASE);
   }
 }
@@ -90,7 +106,7 @@ l_sinline int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
       luaX_fencenativevalues();
       fenced = 1;
     }
-    if (__atomic_load_n(&gate->native_busy, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) & LUA_NATIVE_BUSY)
       luaX_waitnativevalues(gate);
   }
   if (l_unlikely(__atomic_load_n(&gate->values, __ATOMIC_SEQ_CST)))

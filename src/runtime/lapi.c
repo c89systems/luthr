@@ -259,14 +259,31 @@ static int __attribute__((noinline)) checkstacklocked (lua_State *L, int n) {
   return result;
 }
 
+/* The depth also certifies that the frame can accept a minimum-sized
+** reservation. A publisher must own either the short carrier claim or
+** the ordinary bounded ticket until this release store. */
+l_sinline int publishframeview (lua_State *L, CallInfo *ci, StkId top) {
+  if (isLua(ci) || ci->top.p - top < LUA_MINSTACK ||
+      L->stack_last.p - top <= LUA_MINSTACK) return 0;
+  __atomic_store_n(&L->stack_gate.native_state,
+                   cast_uint(top - ci->func.p) << 1, __ATOMIC_RELEASE);
+  return 1;
+}
+
 
 LUA_API int lua_checkstack (lua_State *L, int n) {
+  LuaStackGate *gate = &L->stack_gate;
+  if (cast_uint(n) <= LUA_MINSTACK && luaX_readframeview(gate) != 0)
+    return 1;
   if (luaX_tryobserve(L, 0)) {
     api_check(L, n >= 0, "negative 'n'");
     if (L->stack_last.p - L->top.p > n) {
       CallInfo *ci = L->ci;
       /* Reserving existing capacity leaves published arguments intact. */
       if (ci->top.p < L->top.p + n) ci->top.p = L->top.p + n;
+      if (__atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED) ==
+          __builtin_thread_pointer())
+        publishframeview(L, ci, L->top.p);
       luaX_leavebounded(L);
       return 1;
     }
@@ -343,9 +360,20 @@ LUA_API int lua_absindex (lua_State *L, int idx) {
 
 
 LUA_API int lua_gettop (lua_State *L) {
+  CallInfo *ci;
+  StkId top;
   int result;
-  uintptr_t owner = luaX_enterobservation(L, 1);
-  result = cast_int(L->top.p - (L->ci->func.p + 1));
+  uintptr_t owner;
+  unsigned view = luaX_readframeview(&L->stack_gate);
+  if (view != 0) return cast_int(view) - 1;
+  owner = luaX_enterobservation(L, 1);
+  ci = L->ci;
+  top = L->top.p;
+  result = cast_int(top - (ci->func.p + 1));
+  /* A leased field append can grow the stack without a carrier claim. */
+  if (owner == LUA_VALUE_NATIVE &&
+      !(__atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED) & LUA_GATE_APPEND) &&
+      publishframeview(L, ci, top)) return result;
   luaX_leaveboundedvalue(L, owner);
   return result;
 }
@@ -974,6 +1002,7 @@ LUA_API void lua_pushinteger (lua_State *L, lua_Integer n) {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     /* A competing full owner fences after publishing its gate reservation. */
     if (luaX_boundedstackready(L, 0)) {
+      lua_assert(luaX_readframeview(&L->stack_gate) == 0);
       setivalue(s2v(L->top.p), n);
       api_incr_top(L);
       luaX_leavebounded(L);

@@ -117,6 +117,7 @@ l_sinline void luaX_invalidatearguments (LuaStackGate *gate) {
 /* After reserving the gate, retire the view before touching stack slots. */
 l_sinline void luaX_claimstack (LuaStackGate *gate) {
   luaX_joinvalues(gate);
+  luaX_clearframeview(gate);
   luaX_invalidatearguments(gate);
 }
 
@@ -168,7 +169,14 @@ l_sinline int luaX_boundedready (lua_State *L, unsigned requests) {
   ** join it. A claim observing the subsequent gate release sees the
   ** active carrier preference and yields to it. */
   carrier = __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_ACQUIRE);
-  return carrier == NULL || carrier == __builtin_thread_pointer();
+  if (carrier == NULL) return 1;
+  if (carrier != __builtin_thread_pointer()) return 0;
+  /* The current carrier owns both this ticket and the published view.
+  ** A full borrower joins the ticket before changing either. */
+  if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) >
+      LUA_NATIVE_BUSY)
+    __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
+  return 1;
 }
 
 /* Upgrade a stack-only claim before loading table storage. A withdrawing
@@ -251,11 +259,11 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
 ** preferred carrier's short stack claim. */
 l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
-  __atomic_store_n(&gate->native_busy, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_RELEASE);
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
   if (l_likely(luaX_boundedstackready(L, requests | LUA_WORLD_ARM_TRACE)))
     return 1;
-  __atomic_store_n(&gate->native_busy, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gate->native_state, 0, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -292,7 +300,7 @@ l_sinline void luaX_valueleave (lua_State *L, uintptr_t owner) {
 
 l_sinline void luaX_leaveboundedvalue (lua_State *L, uintptr_t owner) {
   if (owner == LUA_VALUE_NATIVE)
-    __atomic_store_n(&L->stack_gate.native_busy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
   else if (l_likely(owner == LUA_VALUE_BOUNDED)) luaX_leavebounded(L);
   else if (owner != 0) luaX_releasevalues(L, owner);
 }

@@ -547,9 +547,11 @@ static void meet_append_race(void) {
 }
 
 static int wait_for_foreign_stack(lua_State *L) {
+  require(lua_checkstack(L, 2));
   require(lua_gettop(L) == 2);
   __atomic_store_n(&append_stage, 1, __ATOMIC_RELEASE);
   wait_for_append_stage(2);
+  require(lua_gettop(L) == 3);
   lua_pushinteger(L, 7);
   __atomic_store_n(&append_stage, 3, __ATOMIC_RELEASE);
   wait_for_append_stage(4);
@@ -563,6 +565,12 @@ static int raise_from_native(lua_State *L) {
 
 static int blocking_field_result(lua_State *L) {
   ++append_calls;
+  if (append_calls < APPEND_BLOCK_AT) {
+    require(lua_gettop(L) == 2);
+    lua_pushinteger(L, 3);
+    require(lua_gettop(L) == 3);
+    return 1;
+  }
   if (append_calls == APPEND_BLOCK_AT) {
     lua_pushcfunction(L, wait_for_foreign_stack);
     lua_pushvalue(L, 1);
