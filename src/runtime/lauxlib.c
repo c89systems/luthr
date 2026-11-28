@@ -35,6 +35,7 @@
 #include "lgc.h"
 #include "lauxowned.h"
 #include "lvm.h"
+#include "lzio.h"
 
 
 void luaL_rootarg (lua_State *L, int arg, LuaNativeRoot *root) {
@@ -929,28 +930,15 @@ LUALIB_API int luaL_loadfilex (lua_State *L, const char *filename,
 }
 
 
-typedef struct LoadS {
-  const char *s;
-  size_t size;
-} LoadS;
-
-
-static const char *getS (lua_State *L, void *ud, size_t *size) {
-  LoadS *ls = (LoadS *)ud;
-  UNUSED(L);
-  if (ls->size == 0) return NULL;
-  *size = ls->size;
-  ls->size = 0;
-  return ls->s;
-}
-
-
 LUALIB_API int luaL_loadbufferx (lua_State *L, const char *buff, size_t size,
                                  const char *name, const char *mode) {
-  LoadS ls;
-  ls.s = buff;
-  ls.size = size;
-  return luaA_load(L, getS, &ls, name, mode, 1);
+  ZIO z;
+  int status;
+  lua_lock(L);
+  luaZ_initbytes(L, &z, buff, size);
+  status = luaA_load(L, &z, name, mode, NULL);
+  lua_unlock(L);
+  return status;
 }
 
 

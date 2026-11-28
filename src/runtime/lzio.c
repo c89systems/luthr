@@ -29,6 +29,7 @@ static int readchunk (ZIO *z) {
   lua_State *L = z->L;
   const char *buff;
   LuaCallScope call;
+  if (z->reader == NULL) return 0;
   luaQ_begincall(L, z->managed, &call);
   luaQ_entercall(L, &call);
   buff = z->reader(L, z->data, &size);
@@ -49,6 +50,12 @@ void luaZ_init (lua_State *L, ZIO *z, lua_Reader reader, void *data, int managed
   z->p = NULL;
   z->managed = managed;
   z->budget = INPUT_POLL_BYTES;
+}
+
+void luaZ_initbytes (lua_State *L, ZIO *z, const char *bytes, size_t size) {
+  luaZ_init(L, z, NULL, NULL, 0);
+  z->remaining = size;
+  z->p = bytes;
 }
 
 /* Expose only bytes before the next checkpoint. The checkpoint byte uses

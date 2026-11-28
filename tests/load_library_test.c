@@ -263,13 +263,20 @@ static void native_enter(LuaExecution *execution, lua_State *state) {
   ((struct fixture *)execution->context)->admissions++;
 }
 static void admission(struct fixture *test) {
+  static union {
+    lua_Integer alignment;
+    char bytes[1024];
+  } fixed;
   lua_State *state = test->state;
+  size_t size;
+  const char *dump;
   LuaExecution execution = {0};
   NativeStackContext *previous = luaE_getnativestackcontext(),
                      context = *previous;
   execute(state, "function owned() return assert(load('return 42'))() end; "
                  "function scripted() local n=0; return assert(load(function() "
-                 "n=n+1; if n==1 then return 'return 42' end end))() end");
+                 "n=n+1; if n==1 then return 'return 42' end end))() end; "
+                 "fixed_image=string.dump(function() return 42 end)");
   execution.context = test;
   execution.native_enter = native_enter;
   context.execution = &execution;
@@ -282,6 +289,17 @@ static void admission(struct fixture *test) {
     lua_pop(state, 1);
     require(test->admissions == 0);
   }
+  require(luaL_loadbufferx(state, "", 0, "=empty", "t") == LUA_OK);
+  require(lua_pcall(state, 0, 0, 0) == LUA_OK);
+  lua_getglobal(state, "fixed_image");
+  dump = lua_tolstring(state, -1, &size);
+  require(dump != NULL && size <= sizeof(fixed.bytes));
+  memcpy(fixed.bytes, dump, size);
+  lua_pop(state, 1);
+  require(luaL_loadbufferx(state, fixed.bytes, size, "=fixed", "B") == LUA_OK);
+  require(lua_pcall(state, 0, 1, 0) == LUA_OK &&
+          lua_tointeger(state, -1) == 42 && test->admissions == 0);
+  lua_pop(state, 1);
   lua_getglobal(state, "load");
   lua_pushcfunction(state, native_reader);
   require(lua_pcall(state, 1, 1, 0) == LUA_OK && lua_isfunction(state, -1));

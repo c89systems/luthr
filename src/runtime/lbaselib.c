@@ -27,6 +27,7 @@
 #include "lauxowned.h"
 #include "lbuiltin.h"
 #include "lvm.h"
+#include "lzio.h"
 
 
 static int luaB_print (lua_State *L) {
@@ -442,38 +443,72 @@ static const char *generic_reader (lua_State *L, void *ud, size_t *size) {
   return luaL_roottostring(L, reader->chunk, size);
 }
 
+static const char *loadownedstring (lua_State *L, int arg, LuaNativeRoot *root,
+                                   size_t *len) {
+  TValue *value = &root->value;
+  if (!ttisstring(value)) {
+    if (l_unlikely(!cvt2str(value))) {
+      lua_unlock(L);
+      luaL_typeerror(L, arg, "string");
+      return NULL;  /* error always throws */
+    }
+    luaO_tostring(L, value);
+  }
+  return getlstr(tsvalue(value), *len);
+}
+
 static int luaB_load (lua_State *L) {
   LuaNativeRoot roots[5];  /* input/reader, name, mode, env, current fragment */
   LoadReader reader;
-  int status, env = !lua_isnone(L, 4), string;
-  unsigned index;
-  size_t l;
+  ZIO z;
+  int status, string, nargs, nroots = 4;
+  int index;
+  size_t l = 0;
   const char *s = NULL, *mode = NULL, *chunkname;
-  for (index = 0; index < 4; ++index)
-    luaL_rootarg(L, cast_int(index + 1), &roots[index]);
-  lua_lock(L); luaR_pushroot(L, &roots[4]); lua_unlock(L);
+  lua_lock(L);
+  nargs = cast_int(L->top.p - L->ci->func.p - 1);
+  for (index = 0; index < nroots; ++index) {
+    luaR_pushroot(L, &roots[index]);
+    if (index < nargs)
+      luaR_setroot(L, &roots[index], s2v(L->ci->func.p + index + 1));
+  }
   string = ttisstring(&roots[0].value) || cvt2str(&roots[0].value);
-  if (string) s = luaL_roottostring(L, &roots[0], &l);
+  if (string) s = loadownedstring(L, 1, &roots[0], &l);
   if (!ttisnil(&roots[2].value)) {
     size_t ignored;
-    mode = loadstringarg(L, 3, &roots[2], &ignored);
-    luaL_argcheck(L, strchr(mode, 'B') == NULL, 3, "invalid mode");
+    mode = loadownedstring(L, 3, &roots[2], &ignored);
+    if (l_unlikely(strchr(mode, 'B') != NULL)) {
+      lua_unlock(L);
+      return luaL_argerror(L, 3, "invalid mode");
+    }
   }
   chunkname = string ? s : "=(load)";
   if (!ttisnil(&roots[1].value)) {
     size_t ignored;
-    chunkname = loadstringarg(L, 2, &roots[1], &ignored);
+    chunkname = loadownedstring(L, 2, &roots[1], &ignored);
   }
   if (string) {
-    status = luaL_loadbufferx(L, s, l, chunkname, mode);
+    luaZ_initbytes(L, &z, s, l);
   }
   else {  /* loading from a reader function */
-    luaL_argexpected(L, ttisfunction(&roots[0].value), 1, "function");
+    if (l_unlikely(!ttisfunction(&roots[0].value))) {
+      lua_unlock(L);
+      return luaL_typeerror(L, 1, "function");
+    }
+    luaR_pushroot(L, &roots[4]);
+    nroots++;
     reader.function = &roots[0]; reader.chunk = &roots[4];
-    status = luaA_load(L, generic_reader, &reader, chunkname, mode, 1);
+    luaZ_init(L, &z, generic_reader, &reader, 1);
   }
-  status = load_aux(L, status, env ? &roots[3] : NULL);
-  return luaL_rootresult(L, roots, 5, status);
+  status = luaA_load(L, &z, chunkname, mode, nargs >= 4 ? &roots[3] : NULL);
+  if (l_unlikely(status != LUA_OK)) {
+    setobjs2s(L, L->top.p, L->top.p - 1);  /* make room before the error */
+    setnilvalue(s2v(L->top.p - 1));
+    api_incr_top(L);
+  }
+  while (nroots != 0) luaR_poproot(L, &roots[--nroots]);
+  lua_unlock(L);
+  return status == LUA_OK ? 1 : 2;
 }
 
 /* }====================================================== */

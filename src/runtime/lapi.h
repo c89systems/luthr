@@ -19,11 +19,12 @@
 #define api_check(l,e,msg)	((void)(l), lua_assert((e) && msg))
 #endif
 
-/* Only owned memory readers and runtime Lua-reader trampolines pass managed=1.
-** Public reader callbacks retain native admission. Borrowed C strings/storage
-** remain the caller's responsibility for the duration of this call. */
-LUAI_FUNC int luaA_load (lua_State *L, lua_Reader reader, void *data,
-                       const char *name, const char *mode, int managed);
+struct Zio;
+
+/* Parse under the caller's stack reservation. The caller retains the input
+** buffer or reader data and roots any explicit environment. */
+LUAI_FUNC int luaA_load (lua_State *L, struct Zio *z, const char *name,
+                        const char *mode, const struct LuaNativeRoot *env);
 /* Auxiliary reference transactions own one table through free-list mutation
 ** and publication. A zero result denotes a consumed nil (no table access). */
 LUAI_FUNC int luaA_ref (lua_State *L, int idx);

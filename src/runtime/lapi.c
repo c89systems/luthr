@@ -2036,15 +2036,12 @@ LUA_API int lua_pcallk (lua_State *L, int nargs, int nresults, int errfunc,
 }
 
 
-int luaA_load (lua_State *L, lua_Reader reader, void *data,
-               const char *chunkname, const char *mode, int managed) {
-  ZIO z;
+int luaA_load (lua_State *L, ZIO *z, const char *chunkname, const char *mode,
+               const LuaNativeRoot *env) {
   TStatus status;
-  lua_lock(L);
   luaC_checkGC(L);
   if (!chunkname) chunkname = "?";
-  luaZ_init(L, &z, reader, data, managed);
-  status = luaD_protectedparser(L, &z, chunkname, mode);
+  status = luaD_protectedparser(L, z, chunkname, mode);
   if (status == LUA_OK) {  /* no errors? */
     LuaNativeRoot function;
     LClosure *f;
@@ -2052,21 +2049,26 @@ int luaA_load (lua_State *L, lua_Reader reader, void *data,
     luaR_setroot(L, &function, s2v(L->top.p - 1));
     f = clLvalue(&function.value);
     if (f->nupvalues >= 1) {  /* does it have an upvalue? */
-      /* get global table from registry */
       TValue gt;
-      getGlobalTable(L, &gt);
-      /* set global table as 1st upvalue of 'f' (may be LUA_ENV) */
-      luaF_writeupval(L, __atomic_load_n(&f->upvals[0], __ATOMIC_ACQUIRE), &gt);
+      const TValue *value = &gt;
+      if (env == NULL) getGlobalTable(L, &gt);
+      else value = &env->value;
+      luaF_writeupval(L, __atomic_load_n(&f->upvals[0], __ATOMIC_ACQUIRE), value);
     }
     luaR_poproot(L, &function);
   }
-  lua_unlock(L);
   return APIstatus(status);
 }
 
 LUA_API int lua_load (lua_State *L, lua_Reader reader, void *data,
                       const char *chunkname, const char *mode) {
-  return luaA_load(L, reader, data, chunkname, mode, 0);
+  ZIO z;
+  int status;
+  lua_lock(L);
+  luaZ_init(L, &z, reader, data, 0);
+  status = luaA_load(L, &z, chunkname, mode, NULL);
+  lua_unlock(L);
+  return status;
 }
 
 /*
