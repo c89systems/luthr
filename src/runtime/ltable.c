@@ -390,7 +390,8 @@ static unsigned findindex (lua_State *L, Table *t, TValue *key,
       capacity = luaH_partcapacity(luaH_partarray(t, *part));
       integers = luaH_partintegers(t, *part);
       if (ttisinteger(key)) {
-        if (integers != NULL && luaH_intkey(ivalue(key))) {
+        if (integers != NULL && integers->size != 0 &&
+            luaH_intkey(integers->base, ivalue(key))) {
           uint64_t word;
           uint64_t *slot = luaH_intprobe(integers, ivalue(key), &word);
           if (!(word & LUA_IHASH_KIND)) luaG_runerror(L, "invalid key to 'next'");
@@ -482,7 +483,7 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
               setobj2s(L, key + 1, luaH_intpayload(integers, &integers->slots[i]));
             }
             else continue;
-            setivalue(s2v(key), luaH_intkeyof(word));
+            setivalue(s2v(key), luaH_intkeyof(integers, word));
             return 1;
           }
           i -= integers->size;
@@ -1179,10 +1180,12 @@ static size_t hashdirbytes (int references) {
     (references ? 0 : (LUA_HASH_PARTS - 1) * sizeof(LuaIntHash *));
 }
 
-l_sinline LuaIntHash **intmap (const Table *table, const LuaHashPart *part) {
+l_sinline LuaIntHash **intmap (const Table *table, const LuaHashPart *part,
+                               lua_Integer key) {
   Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaHashDirectory *dir = luaH_hashdir(image);
-  return !luaH_isrefdir(image) ? &dir->integers[part - dir->parts] : NULL;
+  return !luaH_isrefdir(image) && luaH_intkey(dir->intbase, key)
+    ? &dir->integers[part - dir->parts] : NULL;
 }
 
 static LuaIntHash *newinthash (lua_State *L, unsigned size, unsigned wide) {
@@ -1193,6 +1196,7 @@ static LuaIntHash *newinthash (lua_State *L, unsigned size, unsigned wide) {
     hash->size = size;
     hash->used = 0;
     hash->wide = wide;
+    hash->base = 0;
     memset(hash->slots, 0, bytes - sizeof(*hash));
   }
   return hash;
@@ -1200,7 +1204,7 @@ static LuaIntHash *newinthash (lua_State *L, unsigned size, unsigned wide) {
 
 static void putintword (LuaIntHash *hash, uint64_t word, const TValue *value) {
   uint64_t old;
-  uint64_t *slot = luaH_intprobe(hash, luaH_intkeyof(word), &old);
+  uint64_t *slot = luaH_intprobe(hash, luaH_intkeyof(hash, word), &old);
   lua_assert(slot != NULL && !(old & LUA_IHASH_KIND));
   if ((word & LUA_IHASH_KIND) == LUA_IHASH_WIDE)
     setobj(cast(lua_State *, NULL), luaH_intpayload(hash, slot), value);
@@ -1300,12 +1304,14 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
   int stripesmall = extra != NULL && oldsize != 0 && oldsize < LUA_ARRAY_STRIPE &&
     packarraygrowth(table, LUA_ARRAY_STRIPE, extra, extra_value);
   int indexed = 0;
+  lua_Unsigned intbase = extra != NULL && ttisinteger(extra) &&
+    luaH_intcandidate(ivalue(extra)) ? luaH_intbase(ivalue(extra)) : 0;
   LuaHashDirectory *directory;
   LuaTableRetirement *retirement;
   size_t directorybytes = hashdirbytes(extra == NULL);
   if (extra != NULL) {
     unsigned part = hashpart(extra);
-    if (ttisinteger(extra) && luaH_intkey(ivalue(extra))) {
+    if (ttisinteger(extra) && luaH_intkey(intbase, ivalue(extra))) {
       integers[part]++;
       wide[part] = luaH_intword(ivalue(extra), extra_value) == 0;
       indexed = 1;
@@ -1323,7 +1329,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
       if (stripesmall && ttisinteger(&key) &&
           l_castS2U(ivalue(&key)) - 1u < LUA_ARRAY_STRIPE) continue;
       part = hashpart(&key);
-      if (extra != NULL && ttisinteger(&key) && luaH_intkey(ivalue(&key))) {
+      if (extra != NULL && ttisinteger(&key) && luaH_intkey(intbase, ivalue(&key))) {
         integers[part]++;
         indexed = 1;
         if (luaH_intword(ivalue(&key), gval(node)) == 0) wide[part] = 1;
@@ -1341,6 +1347,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
     luaM_free(L, retirement);
     luaM_error(L);
   }
+  directory->intbase = intbase;
   for (i = 1; i < LUA_HASH_PARTS; ++i) {
     unsigned count = counts[i];
     LuaHashPart *part = luaH_part(directory, i);
@@ -1357,6 +1364,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
         freehash(L, table, part->nodes, 0);
         break;
       }
+      intpart->base = intbase;
     }
     if (extra != NULL) directory->integers[i - 1] = intpart;
     part->general_array = extra == NULL;
@@ -1414,7 +1422,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
       partition = hashpart(&key);
       part = luaH_part(directory, partition);
       if (keyisinteger(node)) {
-        if (indexed && luaH_intkey(ivalue(&key))) {
+        if (indexed && luaH_intkey(intbase, ivalue(&key))) {
           uint64_t word = luaH_intword(ivalue(&key), gval(node));
           putintword(directory->integers[partition - 1], word != 0 ? word : LUA_IHASH_WIDE |
                      cast(uint32_t, ivalue(&key)), gval(node));
@@ -1454,13 +1462,13 @@ void luaH_initrefs (lua_State *L, Table *registry) {
   partitionhash(L, registry, NULL, NULL);
 }
 
-static int compactintegernodes (const Node *nodes) {
+static int compactintegernodes (const Node *nodes, lua_Unsigned base) {
   unsigned size = luaH_nodesize(nodes);
   unsigned i;
   for (i = 0; i < size; ++i) {
     const Node *node = nodes + i;
     if (!isempty(gval(node)) &&
-        (!keyisinteger(node) || !luaH_intkey(keyival(node)) ||
+        (!keyisinteger(node) || !luaH_intkey(base, keyival(node)) ||
          luaH_intword(keyival(node), gval(node)) == 0))
       return 0;
   }
@@ -1560,9 +1568,9 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
   ** before publication without changing the order of an existing traversal.
   ** Nursery tables use the flat resize path's backing accounting. */
   compact = asize == 0 && nsize >= HASH_PARTITION_THRESHOLD &&
-    ttisinteger(ek) && luaH_intkey(ivalue(ek)) &&
+    ttisinteger(ek) && luaH_intcandidate(ivalue(ek)) &&
     luaH_intword(ivalue(ek), value) != 0 && !luaC_tasktable(t) &&
-    compactintegernodes(t->node);
+    compactintegernodes(t->node, luaH_intbase(ivalue(ek)));
   shared = (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) != 0;
   /* Keep a large packed prefix in place. New ranges can grow independently
   ** once the existing array is large enough to amortize the directory. */
@@ -2049,7 +2057,8 @@ static void newcheckedkey (Table *t, const TValue *key, TValue *value) {
   }
   else {
     LuaHashDirectory *directory = luaH_hashdir(t->node);
-    if (directory != NULL && ttisinteger(key) && luaH_intkey(ivalue(key))) {
+    if (directory != NULL && ttisinteger(key) &&
+        luaH_intkey(directory->intbase, ivalue(key))) {
       LuaIntHash *integers = luaH_partintegers(t, hashpart(key));
       if (integers != NULL) {
         uint64_t word = luaH_intword(ivalue(key), value);
@@ -2143,7 +2152,7 @@ lu_byte luaH_getinthash (Table *t, lua_Integer key, TValue *res) {
     LuaHashPart *part = luaH_part(directory, partition);
     unsigned i = partarrayindex(key);
     const LuaPartArray *segments = part->array;
-    if (luaH_intkey(key) && !luaH_isrefdir(nodes) &&
+    if (!luaH_isrefdir(nodes) && luaH_intkey(directory->intbase, key) &&
         directory->integers[partition - 1] != NULL) {
       LuaIntHash *integers = directory->integers[partition - 1];
       uint64_t word;
@@ -2534,7 +2543,8 @@ l_sinline int __attribute__((always_inline)) findhashslot (
     LuaHashPart *part = luaH_part(directory, index);
     lua_assert(index != 0);
     slot->part = part;
-    if (!writing && scalar == LUA_VNUMINT && luaH_intkey(ivalue(key)) &&
+    if (!writing && scalar == LUA_VNUMINT &&
+        luaH_intkey(directory->intbase, ivalue(key)) &&
         !luaH_isrefdir(base)) {
       LuaIntHash *hash;
       revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
@@ -3244,12 +3254,13 @@ static int fullinthash (const LuaIntHash *hash) {
 }
 
 static void growinthash (lua_State *L, LuaHashPart *part, LuaIntHash **map,
-                         LuaHashGrowth *growth) {
+                         LuaHashGrowth *growth, lua_Unsigned base) {
   LuaIntHash *old = *map;
   LuaIntHash *next = growth->integers;
   uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_RELAXED);
   int same = next->size == old->size;
   unsigned i;
+  next->base = base;
   __atomic_store_n(&part->version, revision + 1, __ATOMIC_RELEASE);
   for (i = 0; i < old->size; ++i) {
     uint64_t word = __atomic_fetch_or(&old->slots[i], LUA_IHASH_SEAL, __ATOMIC_ACQ_REL);
@@ -3301,7 +3312,7 @@ static int writeinthash (lua_State *L, Table *table, LuaHashPart *part,
           *needed = (LuaPartSize){0, 0, LUA_PART_KEEP_HASH, 0, capacity, needswide, 0};
         return -1;
       }
-      growinthash(L, part, map, growth);
+      growinthash(L, part, map, growth, luaH_intbase(integer));
       continue;
     }
     if (kind != LUA_IHASH_WIDE && (packed != 0 || ttisnil(value))) {
@@ -3342,8 +3353,8 @@ static int writeinthash (lua_State *L, Table *table, LuaHashPart *part,
 static int writepart (lua_State *L, Table *table, LuaHashPart *part,
                       const TValue *key, TValue *value, int raw,
                       LuaHashGrowth *growth, LuaPartSize *needed) {
-  if (ttisinteger(key) && luaH_intkey(ivalue(key))) {
-    LuaIntHash **map = intmap(table, part);
+  if (ttisinteger(key) && luaH_intcandidate(ivalue(key))) {
+    LuaIntHash **map = intmap(table, part, ivalue(key));
     if (map != NULL && *map != NULL)
       return writeinthash(L, table, part, map, key, value, raw, growth, needed);
   }
@@ -3735,7 +3746,7 @@ l_sinline int trysetinthash (Table *table, LuaIntHash **map, lua_Integer key,
   uint64_t replacement = luaH_intword(key, value), word, kind;
   LuaIntHash *hash;
   uint64_t *slot;
-  lua_assert(luaH_intkey(key));
+  lua_assert(luaH_intcandidate(key));
   if (replacement == 0) return 0;
   hash = __atomic_load_n(map, __ATOMIC_ACQUIRE);
   if (hash == NULL) return 0;
@@ -3900,10 +3911,11 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
   if (publish && !ttistable(value)) return 0;
   if (ttisinteger(key)) {
     lua_Integer integer = ivalue(key);
-    if (luaH_intkey(integer)) {
+    if (luaH_intcandidate(integer)) {
       Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
       LuaHashDirectory *directory = luaH_hashdir(image);
-      if (directory != NULL && !luaH_isrefdir(image)) {
+      if (directory != NULL && !luaH_isrefdir(image) &&
+          luaH_intkey(directory->intbase, integer)) {
         unsigned index = distributedpart(l_castS2U(integer));
         LuaHashPart *part = luaH_part(directory, index);
         if (publish) return 0;
@@ -4235,7 +4247,8 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
   }
   directory = luaH_hashdir(nodes);
   if (directory != NULL) {
-    if (!luaH_isrefdir(nodes) && ttisinteger(key) && luaH_intkey(ivalue(key))) {
+    if (!luaH_isrefdir(nodes) && ttisinteger(key) &&
+        luaH_intkey(directory->intbase, ivalue(key))) {
       unsigned partindex = integerpart(ivalue(key));
       LuaHashPart *part = luaH_part(directory, partindex);
       LuaIntHash **map = &directory->integers[partindex - 1];
@@ -4372,9 +4385,27 @@ static int __attribute__((noinline)) resolveloopfield (
   return 1;
 }
 
+/* Scalar updates can use the packed map before dispatching general
+** assignments. Both paths use the same layout and insertion checks. */
+l_sinline int setloopcompact (lua_State *L, Table *t, lua_Integer key,
+                              const TValue *value) {
+  uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
+  Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  LuaHashDirectory *directory = luaH_hashdir(image);
+  if ((layout & 1) || directory == NULL || luaH_isrefdir(image) ||
+      !luaH_intkey(directory->intbase, key) ||
+      !(__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) ||
+      !sharedwriteallowed(L, t)) return 0;
+  return trysetinthash(t, &directory->integers[distributedpart(l_castS2U(key)) - 1],
+                       key, value, layout);
+}
+
 int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
                       LuaHashBorrow *borrow) {
   TString *name;
+  if (ttisinteger(key) && luaH_intcandidate(ivalue(key)) &&
+      ttisinteger(value) && setloopcompact(L, t, ivalue(key), value))
+    return 1;
   if (!ttisshrstring(key)) return luaH_tryset(L, t, key, value, 0);
   name = tsvalue(key);
   if (borrow->table == t && borrow->name == name) {
@@ -4394,12 +4425,42 @@ int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
   return luaH_tryset(L, t, key, value, 0);
 }
 
+static int readsequence (lua_State *L, Table *table, uint64_t *sequence);
+
+/* The word contains the complete scalar value. The retained layout and
+** partition revision validate the binding without a general TValue read. */
+l_sinline int readcompactinteger (Table *t, lua_Integer key, TValue *res,
+                                  uint64_t sequence) {
+  Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  LuaHashDirectory *directory = luaH_hashdir(image);
+  unsigned partition;
+  const LuaHashPart *part;
+  uint64_t revision, word;
+  LuaIntHash *hash;
+  if (directory == NULL || luaH_isrefdir(image) ||
+      !luaH_intkey(directory->intbase, key)) return 0;
+  partition = distributedpart(l_castS2U(key));
+  part = luaH_part(directory, partition);
+  revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+  if (revision & 1) return 0;
+  hash = __atomic_load_n(&directory->integers[partition - 1], __ATOMIC_ACQUIRE);
+  if (hash == NULL) return 0;
+  luaH_intprobe(hash, key, &word);
+  if ((word & LUA_IHASH_KIND) != LUA_IHASH_VALUE ||
+      !samepartversion(t, sequence, part, revision)) return 0;
+  setivalue(res, luaH_intvalueof(word));
+  return 1;
+}
+
 /* Reuse the address only. An independent load still sees writes from
 ** another execution, and a layout change falls back to normal indexing. */
 int luaH_tryloopget (lua_State *L, Table *t, const TValue *key, TValue *result,
                      const LuaHashBorrow *borrow) {
   uint64_t word;
   lu_byte tag;
+  if (ttisinteger(key) && luaH_intcandidate(ivalue(key)))
+    return readsequence(L, t, &word) &&
+      readcompactinteger(t, ivalue(key), result, word);
   if (borrow->table != t || borrow->cell == NULL ||
       !ttisshrstring(key) || borrow->name != tsvalue(key))
     return 0;
@@ -5246,30 +5307,9 @@ static int __attribute__((noinline)) readsharedinthash (
     uint64_t sequence) {
   TValue index;
   LuaTableSlot slot = {0};
-  /* Compact cells already contain both the key and its complete value.
-  ** Validate the same retained partition revision as a generic lookup. */
-  if (luaH_intkey(key)) {
-    Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
-    LuaHashDirectory *directory = luaH_hashdir(image);
-    if (directory != NULL && !luaH_isrefdir(image)) {
-      unsigned partition = distributedpart(l_castS2U(key));
-      const LuaHashPart *part = luaH_part(directory, partition);
-      uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
-      LuaIntHash *hash;
-      if (revision & 1) return 0;
-      hash = __atomic_load_n(&directory->integers[partition - 1],
-                             __ATOMIC_ACQUIRE);
-      if (hash != NULL) {
-        uint64_t word;
-        luaH_intprobe(hash, key, &word);
-        if ((word & LUA_IHASH_KIND) == LUA_IHASH_VALUE) {
-          if (!samepartversion(t, sequence, part, revision)) return 0;
-          setivalue(res, luaH_intvalueof(word));
-          *tag = LUA_VNUMINT;
-          return 1;
-        }
-      }
-    }
+  if (luaH_intcandidate(key) && readcompactinteger(t, key, res, sequence)) {
+    *tag = LUA_VNUMINT;
+    return 1;
   }
   setivalue(&index, key);
   if (!findhashslot(t, &index, LUA_VNUMINT, sequence, &slot, 0) ||
@@ -5506,7 +5546,8 @@ int luaH_hashresume (Table *t, const LuaHashDirectory *dir, const TValue *key,
       return 1;
     }
   }
-  if (cursor->integers != NULL && ttisinteger(key) && luaH_intkey(ivalue(key))) {
+  if (cursor->integers != NULL && cursor->integers->size != 0 && ttisinteger(key) &&
+      luaH_intkey(cursor->integers->base, ivalue(key))) {
     uint64_t word;
     LuaIntHash *hash = cursor->integers;
     uint64_t *entry = luaH_intprobe(hash, ivalue(key), &word);

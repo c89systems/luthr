@@ -128,6 +128,46 @@ cached.third=3
 assert(cached.third==3)
 
 -- Misses insert keys through the allocating path; hits copy whole values.
+do
+  for _,base in ipairs({1<<40, -(1<<40), math.mininteger, math.maxinteger-4096}) do
+    local t={}
+    for i=1,1800 do rawset(t,base+i,i) end
+    local other=base+(1<<32)+1
+    local edge=base+(1<<31)
+    t[other]=91
+    t[edge]=92
+    t[1]=93
+    t[base+1]={value=94}
+    t[base+2]=nil
+    local seen={}
+    local count=0
+    for k,v in pairs(t) do
+      assert(not seen[k])
+      seen[k]=true
+      count=count+1
+      if k==other then assert(v==91)
+      elseif k==edge then assert(v==92)
+      elseif k==1 then assert(v==93)
+      elseif k==base+1 then assert(v.value==94)
+      else assert(k>=base+3 and k<=base+1800 and v==k-base) end
+    end
+    assert(count==1802 and seen[base+1] and seen[other] and seen[edge])
+    local newkey
+    setmetatable(t,{__mode='v',__newindex=function(row,k,v)
+      newkey=k
+      rawset(row,k,v)
+    end})
+    t[base+2]=95
+    assert(newkey==base+2 and t[base+2]==95 and rawlen(t)==1)
+    collectgarbage('collect')
+    assert(t[base+1]==nil and t[base+2]==95 and t[other]==91)
+    t[base+1]=96
+    assert(newkey==base+1 and t[base+1]==96)
+    for k in pairs(t) do t[k]=nil end
+    assert(next(t)==nil)
+  end
+end
+
 local keys={false,true,0,1,1.5,-7,math.maxinteger,
   'short',string.rep('long key',20),{},function() end,coroutine.create(function() end)}
 local mixed=setmetatable({},{})

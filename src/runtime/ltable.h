@@ -290,6 +290,7 @@ typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
   unsigned wide;
+  lua_Unsigned base;
   uint64_t slots[];
 } LuaIntHash;
 
@@ -312,12 +313,22 @@ l_sinline TValue *luaH_intpayload (const LuaIntHash *hash, const uint64_t *slot)
 #define LUA_IHASH_DEAD  (UINT64_C(3) << 61)
 #define LUA_IHASH_SEAL  (UINT64_C(1) << 63)
 
-l_sinline int luaH_intkey (lua_Integer key) {
-  return key <= 0 && key >= INT32_MIN;
+/* Keep one signed 32-bit window in the atomic cells. Positive indices that
+** can belong to the array remain eligible for normal array growth. */
+l_sinline int luaH_intcandidate (lua_Integer key) {
+  return key <= 0 || l_castS2U(key) > UINT_MAX;
 }
 
-l_sinline lua_Integer luaH_intkeyof (uint64_t word) {
-  return cast(int32_t, word);
+l_sinline lua_Unsigned luaH_intbase (lua_Integer key) {
+  return l_castS2U(key) - l_castS2U(cast(int32_t, key));
+}
+
+l_sinline int luaH_intkey (lua_Unsigned base, lua_Integer key) {
+  return luaH_intcandidate(key) && luaH_intbase(key) == base;
+}
+
+l_sinline lua_Integer luaH_intkeyof (const LuaIntHash *hash, uint64_t word) {
+  return l_castU2S(hash->base + l_castS2U(cast(int32_t, word)));
 }
 
 l_sinline lua_Integer luaH_intvalueof (uint64_t word) {
@@ -355,7 +366,9 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
   for (i = 0; i < hash->size; ++i) {
     uint64_t *slot = &hash->slots[index];
     *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (!(*word & LUA_IHASH_KIND) || luaH_intkeyof(*word) == key) return slot;
+    /* All keys in this map share the high bits of the same window. */
+    if (!(*word & LUA_IHASH_KIND) || cast(uint32_t, *word) == cast(uint32_t, key))
+      return slot;
     index = (index + 1) & (hash->size - 1);
   }
   *word = 0;
@@ -386,6 +399,7 @@ typedef struct LuaHashPart {
 
 typedef struct LuaHashDirectory {
   LuaHashPart parts[LUA_HASH_PARTS - 1];
+  lua_Unsigned intbase;  /* immutable for the published directory */
   LuaIntHash *integers[];  /* absent from the registry directory */
 } LuaHashDirectory;
 _Static_assert(_Alignof(LuaHashDirectory) >= 8, "hash directory image tags");

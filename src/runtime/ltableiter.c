@@ -131,7 +131,7 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
       else continue;
       if (!cursorvalid(cursor) || !luaH_samelayout(t, layout) || isempty(&value))
         return -1;
-      setivalue(key, luaH_intkeyof(word));
+      setivalue(key, luaH_intkeyof(hash, word));
       return emitnext(L, key, result, &value);
     }
     *budget -= count;
