@@ -318,8 +318,17 @@ TString *luaS_createlngstrobj (lua_State *L, size_t l, int result) {
 }
 
 TString *luaS_trytasklstr (lua_State *L, const char *str, size_t len) {
-  GCObject *object = luaC_trytaskstring(L, sizestrreg(len), 0);
+  GCObject *object = L->task_objects;
   TString *ts;
+  /* The stack claim protects the nursery list against reclamation and
+  ** transfer. Reuse an equal string still at the head of that list. */
+  if (object != NULL && object->tt == LUA_VLNGSTR) {
+    ts = gco2ts(object);
+    if (ts->shrlen == LSTRREG && ts->lnglen == len &&
+        memcmp(getlngstr(ts), str, len) == 0)
+      return ts;
+  }
+  object = luaC_trytaskstring(L, sizestrreg(len), 0);
   if (object == NULL) return NULL;
   ts = initlong(L, object, len);
   memcpy(getlngstr(ts), str, len);

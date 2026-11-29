@@ -3312,8 +3312,12 @@ static int native_publish_strings(lua_State *L) {
   char bytes[80];
   memset(bytes, 'z', sizeof(bytes));
   luaL_checkstack(L, count, "native strings");
-  for (int i = 0; i < count; i++)
+  for (int i = 0; i < count - 1; i++) {
+    bytes[9] = (char)(i % 128);
     lua_pushlstring(L, bytes, sizeof(bytes));
+  }
+  bytes[9] = 'z';
+  lua_pushlstring(L, bytes, sizeof(bytes));
   lua_setglobal(L, "published_string");
   return 0;
 }
@@ -3330,7 +3334,10 @@ static void nursery_native_strings(struct fixture *f, int generational) {
          "local before=collectgarbage('count'); "
          "local saved=copy_string(function(s) check(s); "
          "collectgarbage('collect') end,42); "
-         "for i=1,18000 do copy_string(check,i) end; "
+         "for i=1,9000 do "
+         "  assert(copy_string(check,i):byte(10)==i%128); "
+         "  assert(copy_string(check,i):byte(10)==i%128) "
+         "end; "
          "assert(collectgarbage('count') < before+1024); "
          "publish_strings(); collectgarbage('collect'); "
          "local after=collectgarbage('count'); "
