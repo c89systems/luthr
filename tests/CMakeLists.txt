@@ -128,7 +128,7 @@ luthr_test_program(native_lifecycle_test native_lifecycle_test.c)
 set_target_properties(native_lifecycle_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror -mtls-dialect=gnu2)
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
-foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait
+foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness stream
     stream_cancel stream_shutdown coroutine_allocations
     protected_incremental protected_generational protected_cancel)

@@ -5,6 +5,7 @@
 #include <lpipe.h>
 #include <lscheduler.h>
 #include <lualib.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +183,47 @@ static int block(lua_State *L) {
   lua_pushinteger(L, 100 + i);
   return 1;
 }
+
+static void *wait_for_completion(void *argument) {
+  LuaScheduledTask *task = argument;
+  struct timespec deadline;
+  require(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+  deadline.tv_sec += 5;
+  luaSC_waituntil(task, &deadline);
+  require(luaSC_complete(task));
+  return NULL;
+}
+
+static void completion_waiters(struct fixture *f) {
+  pthread_t waiters[2];
+  struct timespec expired;
+  init(f);
+  foreign(f, "block", block);
+  submit(f, 0, "return block(...)", 0);
+  lock(f);
+  while (f->entered != 1)
+    change(f);
+  unlock(f);
+
+  require(clock_gettime(CLOCK_MONOTONIC, &expired) == 0);
+  luaSC_waituntil(&f->tasks[0], &expired);
+  require(!luaSC_complete(&f->tasks[0]));
+  for (unsigned i = 0; i < 2; ++i)
+    require(pthread_create(&waiters[i], NULL, wait_for_completion,
+                           &f->tasks[0]) == 0);
+  while (__atomic_load_n(&f->scheduler.completion_waiters, __ATOMIC_SEQ_CST) !=
+         2)
+    sched_yield();
+  submit(f, 1, "return 42", 0);
+  require(collect(f, 1, LUA_OK) == 42);
+  require(!luaSC_complete(&f->tasks[0]));
+  release_blockers(f);
+  for (unsigned i = 0; i < 2; ++i)
+    require(pthread_join(waiters[i], NULL) == 0);
+  require(collect(f, 0, LUA_OK) == 100);
+  finish(f);
+}
+
 static int probe(lua_State *L) {
   require(native_marker == 0);
   __atomic_fetch_add(&active->probes, 1, __ATOMIC_RELAXED);
@@ -623,7 +665,7 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
   lua_gc(f->main, LUA_GCCOLLECT);
   if (shutdown) {
     require(luaSC_shutdown(&f->scheduler) == LUA_TK_PENDING);
-    require(!f->tasks[0].complete && !f->tasks[1].complete);
+    require(!luaSC_complete(&f->tasks[0]) && !luaSC_complete(&f->tasks[1]));
   } else if (cancel) {
     require(luaTK_requeststop(&f->tasks[2].root) == LUA_OK);
     (void)collect(f, 2, LUA_ERRRUN);
@@ -774,6 +816,8 @@ int main(int argc, char **argv) {
   require(f != NULL && argc == 2);
   if (strcmp(argv[1], "affinity") == 0)
     affinity(f, 0, 0);
+  else if (strcmp(argv[1], "completion_waiters") == 0)
+    completion_waiters(f);
   else if (strncmp(argv[1], "protected_", 10) == 0)
     protected_native(f, strcmp(argv[1], "protected_incremental") != 0,
                      strcmp(argv[1], "protected_cancel") == 0);

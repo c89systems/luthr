@@ -49,7 +49,8 @@ struct LuaScheduledTask {
   unsigned home, polls;
   unsigned dispatches, handoffs, migrations, parks, early_wakes;
   int native_used;  /* an outer native call returned since the last Lua poll */
-  int nargs, reason, complete, notified, published;
+  int nargs, reason, notified, published;
+  int complete;  /* atomic; carrier has returned from the fiber */
   int native;  /* atomic permit grant, held through both active use and reuse */
   int native_pending, native_notified, external;
   lu_byte turn;  /* queue position at dispatch */
@@ -101,9 +102,10 @@ struct LuaScheduler {
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned reentry_waiting;  /* atomic native-return/callback progress request */
   unsigned external_yields;  /* atomic fairness request from provider threads */
-  unsigned handoff_epoch;  /* scheduler mutex; saved-context publication */
+  unsigned handoff_epoch;  /* atomic; saved-context publication */
+  unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
-  unsigned submitted, outstanding;
+  unsigned submitted;
   unsigned created, next_home;
   unsigned gc_active;  /* scheduler mutex; leave capacity for a phase driver */
   int closed, stopping, ready;
@@ -111,6 +113,10 @@ struct LuaScheduler {
   void *completion_context;
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
 };
+
+l_sinline int luaSC_complete (const LuaScheduledTask *task) {
+  return __atomic_load_n(&task->complete, __ATOMIC_SEQ_CST);
+}
 
 /* Explicit private limits until final workload sizing. carriers must cover
 ** slots + native_limit. Records are initially zeroed. The VM, engine and task
@@ -133,6 +139,7 @@ LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int
 /* Completion is acknowledged only after the final outgoing context is saved.
 ** Waiting doesn't join an opaque native activation or discard its outcome. */
 LUAI_FUNC void luaSC_wait (LuaScheduledTask *);
+LUAI_FUNC void luaSC_waituntil (LuaScheduledTask *, const struct timespec *);
 LUAI_FUNC int luaSC_collect (lua_State *, LuaScheduledTask *, int *, int *);
 LUAI_FUNC int luaSC_shutdown (LuaScheduler *);
 typedef struct LuaCallbackOutcome {

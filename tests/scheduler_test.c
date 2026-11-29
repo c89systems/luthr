@@ -709,7 +709,7 @@ static void fairness(struct fixture *f, unsigned slots, int generational) {
     handoffs += f->tasks[i].handoffs;
   }
   require(f->started == TASKS && handoffs != 0);
-  require(f->scheduler.submitted == TASKS && f->scheduler.outstanding == 0);
+  require(f->scheduler.submitted == TASKS && f->scheduler.tasks == NULL);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(f->finalized == TASKS);
   finish(f);
@@ -1123,12 +1123,12 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
            (int)i);
   for (i = 1; i < 5; i++)
     require(collect(f, i, LUA_OK) == 500);
-  require(!f->tasks[0].complete && f->scheduler.native_peak == 1);
+  require(!luaSC_complete(&f->tasks[0]) && f->scheduler.native_peak == 1);
   if (shutdown) {
     f->shutting_down = 1;
     require(luaSC_shutdown(&f->scheduler) == LUA_TK_PENDING);
     require(luaSC_shutdown(&f->scheduler) == LUA_TK_PENDING);
-    require(!f->tasks[0].complete);
+    require(!luaSC_complete(&f->tasks[0]));
     require(luaSC_destroy(f->main, &f->scheduler) == EBUSY);
     {
       lua_State *L = lua_newthread(f->main);
@@ -2387,7 +2387,7 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
     require(pthread_mutex_lock(&s->native_mutex) == 0);
     require(s->native_waiters.head == NULL);
     require(pthread_mutex_unlock(&s->native_mutex) == 0);
-    require(!f->tasks[0].complete && f->native_entered == 1);
+    require(!luaSC_complete(&f->tasks[0]) && f->native_entered == 1);
   }
   require(luaSC_collect(f->main, &f->tasks[0], &status, &results) ==
           LUA_TK_PENDING);

@@ -213,7 +213,7 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.callbacks_active = engine->callbacks_active;
   snapshot.tasks = scheduler->handles;
   for (task = engine->tasks; task != NULL; task = task->registered_next) {
-    if (task->complete)
+    if (luaSC_complete(task))
       snapshot.finished++;
   }
   check(pthread_mutex_unlock(&engine->mutex));
@@ -335,15 +335,11 @@ static luthr_lua_task_result outcome(luthr_lua_task *task) {
 }
 luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
                                              luthr_lua_task_result *out) {
-  int complete;
   if (task == NULL || out == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   if (__atomic_load_n(&task->collected, __ATOMIC_ACQUIRE))
     return LUTHR_LUA_RUNTIME_ERR_STATE;
-  check(pthread_mutex_lock(&task->scheduler->engine.mutex));
-  complete = task->task.complete;
-  check(pthread_mutex_unlock(&task->scheduler->engine.mutex));
-  if (!complete)
+  if (!luaSC_complete(&task->task))
     return LUTHR_LUA_RUNTIME_PENDING;
   *out = outcome(task);
   return LUTHR_LUA_RUNTIME_OK;
@@ -351,9 +347,7 @@ luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
 luthr_lua_runtime_status luthr_lua_task_wait(luthr_lua_task *task,
                                              long timeout_ms,
                                              luthr_lua_task_result *out) {
-  LuaScheduler *engine;
   struct timespec deadline;
-  int status = 0;
   if (task == NULL || out == NULL || luaQ_current() != NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   if (timeout_ms == 0)
@@ -368,17 +362,7 @@ luthr_lua_runtime_status luthr_lua_task_wait(luthr_lua_task *task,
       deadline.tv_nsec -= 1000000000;
     }
   }
-  engine = &task->scheduler->engine;
-  check(pthread_mutex_lock(&engine->mutex));
-  while (!task->task.complete && status != ETIMEDOUT) {
-    status = timeout_ms < 0
-                 ? pthread_cond_wait(&engine->changed, &engine->mutex)
-                 : pthread_cond_timedwait(&engine->changed, &engine->mutex,
-                                          &deadline);
-    if (status != 0 && status != ETIMEDOUT)
-      abort();
-  }
-  check(pthread_mutex_unlock(&engine->mutex));
+  luaSC_waituntil(&task->task, timeout_ms < 0 ? NULL : &deadline);
   return luthr_lua_task_poll(task, out);
 }
 luthr_lua_runtime_status luthr_lua_task_cancel(luthr_lua_task *task) {

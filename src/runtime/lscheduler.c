@@ -338,7 +338,7 @@ static int recallslot (LuaExecutionSlot *slot, void *owner, void *next) {
   if (tagged & NATIVE_SLOT_TAG) return changeslot(slot, owner, next);
   if ((tagged & TASK_SLOT_TAG) && slot->stack_offer != 0) {
     LuaScheduledTask *task = cast(LuaScheduledTask *, tagged & ~cast(uintptr_t, SLOT_TAGS));
-    if (!task->complete && takeoffer(task, slot->stack_offer)) {
+    if (!luaSC_complete(task) && takeoffer(task, slot->stack_offer)) {
       lua_assert(__atomic_load_n(&slot->owner, __ATOMIC_RELAXED) == owner);
       __atomic_store_n(&slot->owner, next, __ATOMIC_SEQ_CST);
       return 1;
@@ -442,7 +442,12 @@ static void pause (LuaScheduledTask *task, int reason) {
   lua_assert(execution->native_depth == 0 || affinity != NULL);
   UNUSED(affinity);
   dropcachednative(task, 1);
-  if (reason != SC_CONTINUE) luaSC_releaseslot(task);
+  /* After a terminal return, the carrier can pass a managed slot directly
+  ** to its next task. A native offer still uses the ordinary release path. */
+  if (reason != SC_CONTINUE &&
+      (reason != SC_DONE || execution->allocation_cache == NULL ||
+       task->stack_offer != 0))
+    luaSC_releaseslot(task);
   task->reason = reason;
   luaCT_pause(&task->fiber);
   if (execution->native_depth == 0) luaD_rebindexecution(execution);
@@ -943,11 +948,11 @@ static void poll (LuaExecution *execution, lua_State *L) {
   if (task->external) {
     unsigned epoch;
     lock(s);
-    epoch = s->handoff_epoch;
-    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_RELEASE);
+    epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_SEQ_CST);
     notify(s);
     wakework(s, 1);
-    while (epoch == s->handoff_epoch &&
+    while (epoch == __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST) &&
            __atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 &&
            haswork(s, NULL)) changed(s);
     __atomic_fetch_sub(&s->external_yields, 1, __ATOMIC_RELEASE);
@@ -1118,6 +1123,18 @@ static void taskentry (void *argument) {
   abort();
 }
 
+static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
+                             LuaExecutionSlot *slot, unsigned index) {
+  LuaScheduler *s = carrier->scheduler;
+  __atomic_fetch_sub(&s->runnable, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&slot->owner, taskowner(task), __ATOMIC_RELEASE);
+  bindslot(task, slot);
+  task->slice_deadline = 0;
+  task->ready_deadline = 0;
+  task->home = index;
+  carrier->cursor = (index + 1) % s->config.slots;
+}
+
 static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
   LuaScheduler *s = carrier->scheduler;
   unsigned i;
@@ -1144,13 +1161,7 @@ static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
       if (!locked) unlock(s);
       continue;
     }
-    __atomic_fetch_sub(&s->runnable, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&slot->owner, taskowner(task), __ATOMIC_RELEASE);
-    bindslot(task, slot);
-    task->slice_deadline = 0;
-    task->ready_deadline = 0;
-    task->home = index;
-    carrier->cursor = (index + 1) % s->config.slots;
+    binddispatched(carrier, task, slot, index);
     return task;
   }
   return NULL;
@@ -1230,12 +1241,55 @@ static void waitforwork (LuaCarrier *carrier) {
   }
 }
 
+static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
+  /* Final publication transfers the task record to its collector. Only the
+  ** scheduler remains live on this carrier after the store. */
+  __atomic_fetch_add(&s->handoff_epoch, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
+  if (s->completed != NULL) s->completed(s->completion_context);
+  /* A waiter registers before its final predicate check. It either sees
+  ** the completed context or makes this publisher take the wake mutex. */
+  if (__atomic_load_n(&s->completion_waiters, __ATOMIC_SEQ_CST) != 0 ||
+      __atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0) {
+    lock(s);
+    notify(s);
+    unlock(s);
+  }
+}
+
+static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
+                                           LuaScheduledTask *finished) {
+  LuaScheduler *s = carrier->scheduler;
+  LuaExecutionSlot *slot = finished->slot;
+  if (slot != NULL) {
+    LuaScheduledTask *next = NULL;
+    unsigned index = cast_uint(slot - s->slots);
+    lua_assert(finished->stack_offer == 0 &&
+               finished->fiber.execution.allocation_cache == &slot->allocation);
+    bindslot(finished, NULL);
+    if (__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0) {
+      next = localwork(s, index, carrier);
+      if (next != NULL) {
+        binddispatched(carrier, next, slot, index);
+        return next;
+      }
+    }
+    releaseownedslot(slot, finished);
+    slotreturned(s);
+  }
+  return NULL;
+}
+
 static void *carrierentry (void *argument) {
   LuaCarrier *carrier = argument;
   LuaScheduler *s = carrier->scheduler;
+  LuaScheduledTask *next = NULL;
   for (;;) {
-    LuaScheduledTask *task = dispatch(carrier, 0);
+    LuaScheduledTask *task = next;
     LuaExecutionSlot *collector = NULL;
+    next = NULL;
+    if (task == NULL) task = dispatch(carrier, 0);
     if (task == NULL) {
       lock(s);
       while (!s->stopping && (task = dispatch(carrier, 1)) == NULL &&
@@ -1260,15 +1314,14 @@ static void *carrierentry (void *argument) {
     if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
     luaCT_resume(&task->fiber, &carrier->context);
     lua_assert(luaQ_current() == NULL);
-    lock(s);
-    s->handoff_epoch++;
     if (task->reason == SC_DONE) {
-      task->complete = 1;
-      lua_assert(s->outstanding != 0);
-      s->outstanding--;
-      if (s->completed != NULL) s->completed(s->completion_context);
+      next = takefinishedslot(carrier, task);
+      publishcomplete(s, task);
+      continue;
     }
-    else if (task->reason == SC_RESOURCE) {
+    lock(s);
+    __atomic_fetch_add(&s->handoff_epoch, 1, __ATOMIC_SEQ_CST);
+    if (task->reason == SC_RESOURCE) {
       if (task->notified) {
         enqueue(s, task);
         __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
@@ -1532,19 +1585,32 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
   s->tasks = task;
   s->submitted++;
-  s->outstanding++;
   enqueue(s, task);
   notify(s);
   unlock(s);
   return LUA_OK;
 }
 
-void luaSC_wait (LuaScheduledTask *task) {
+void luaSC_waituntil (LuaScheduledTask *task, const struct timespec *deadline) {
   LuaScheduler *s = task->scheduler;
+  int status = 0;
   lua_assert(s != NULL && luaQ_current() == NULL);
+  if (luaSC_complete(task)) return;
   lock(s);
-  while (!task->complete) changed(s);
+  __atomic_fetch_add(&s->completion_waiters, 1, __ATOMIC_SEQ_CST);
+  while (!luaSC_complete(task) && status != ETIMEDOUT) {
+    if (deadline == NULL) changed(s);
+    else {
+      status = pthread_cond_timedwait(&s->changed, &s->mutex, deadline);
+      if (status != ETIMEDOUT) luaX_checksync(status);
+    }
+  }
+  __atomic_fetch_sub(&s->completion_waiters, 1, __ATOMIC_SEQ_CST);
   unlock(s);
+}
+
+void luaSC_wait (LuaScheduledTask *task) {
+  luaSC_waituntil(task, NULL);
 }
 
 int luaSC_collect (lua_State *L, LuaScheduledTask *task,
@@ -1552,8 +1618,10 @@ int luaSC_collect (lua_State *L, LuaScheduledTask *task,
   LuaScheduler *s = task->scheduler;
   int result;
   if (s == NULL || luaQ_current() != NULL) return LUA_TK_INVALID;
+  /* Slot recall holds this mutex while inspecting an incomplete task's
+  ** Lua root. Wait for that inspection before removing the root. */
   lock(s);
-  result = task->complete ? LUA_OK : LUA_TK_PENDING;
+  result = luaSC_complete(task) ? LUA_OK : LUA_TK_PENDING;
   unlock(s);
   if (result != LUA_OK) return result;
   result = luaTK_collect(L, &task->root, status, results);
@@ -1689,7 +1757,7 @@ int luaSC_destroy (lua_State *L, LuaScheduler *s) {
   unsigned i;
   if (!s->ready || G(L) != s->global || luaQ_current() != NULL) return EINVAL;
   lock(s);
-  if (s->tasks != NULL || s->outstanding != 0 || s->callbacks_active != 0) {
+  if (s->tasks != NULL || s->callbacks_active != 0) {
     unlock(s);
     return EBUSY;
   }
