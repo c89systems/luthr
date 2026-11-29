@@ -1185,7 +1185,7 @@ void *luaM_trytasktable (lua_State *L, size_t size, int refill) {
 /* Consume a contiguous prefix of recycled slots, or bump the virgin
 ** cursor. The caller initializes every reserved header before polling. */
 unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *run) {
-  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(sizeof(Table))];
+  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(LUA_TABLE_BARE_BYTES)];
   unsigned first;
   if (!taskpageavailable(page)) return 0;
   lua_assert(count != 0);
@@ -1211,7 +1211,7 @@ unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *ru
   lua_assert(first + count <= page->task_top);
   luaMP_setrange(page->trace_slots, first, count);
   luaMP_setrange(luaMP_taskbits(page)->young, first, count);
-  chargetaskslots(L, page, sizeof(Table) * count, count, 1);
+  chargetaskslots(L, page, LUA_TABLE_BARE_BYTES * count, count, 1);
   *run = (LuaTaskTableRun){page, first, count};
   return count;
 }

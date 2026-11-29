@@ -358,8 +358,7 @@ static void sweep_pooled(int separate_parts) {
       Table *table = (Table *)lua_topointer(L, -1);
       lua_lock(L);
       luaH_resize(L, table, 2, 2);
-      require(table->inline_bytes == 0 &&
-              luaH_pooledsize(table) > sizeof(Table));
+      require(luaH_pooledsize(table) > sizeof(Table) + table->inline_bytes);
       lua_unlock(L);
     }
     if (i == 0) {

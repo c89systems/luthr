@@ -22,8 +22,9 @@ typedef struct LuaObjectScope {
 #define luaA_initsharing(L,o) ((o)->sharing = cast(uintptr_t, (L)))
 
 /* Only untouched batch-born rows point at their allocation page. Its owner
-** becomes NULL when a row escapes. Slot writes and scoped access give the row
-** its own owner word before it can acquire storage or an outgoing edge. */
+** becomes NULL when a row escapes. A private row may initialize its inline
+** array with a scalar. Other writes give the row its own owner word before
+** it can acquire backing storage or outgoing edges. */
 #define LUA_OBJECT_PAGE cast(uintptr_t, 2)
 _Static_assert(_Alignof(LuaAllocPage) >= 4 && _Alignof(GCObject) >= 4 &&
                _Alignof(lua_State) >= 4, "object owner pointer tags");

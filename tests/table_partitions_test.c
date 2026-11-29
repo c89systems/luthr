@@ -462,13 +462,18 @@ static void check_initial_array_block(lua_State *L, int shared) {
     lua_xmove(L, reader, 1);
   }
   lua_gc(L, LUA_GCSTOP);
-  reject(L, 1, 1);
   require(lua_rawlen(reader, 1) == 0);
-  put(L, 1, 1);
-  /* An unhinted table grows through the first block without another
-     allocation, whether the caller published it before starting or not. */
   probe.deny_after = 1;
-  for (int i = 2; i <= LUA_SHARED_INTEGER_ARRAY_MIN; ++i)
+  put(L, 1, 1);
+  require(probe.deny_after == 1);
+  probe.deny_after = 0;
+  /* Failure to grow the inline singleton retains its value and border. */
+  reject(L, 2, 1);
+  check(reader, 1, 1);
+  require(lua_rawlen(reader, 1) == 1);
+  put(L, 2, 2);
+  probe.deny_after = 1;
+  for (int i = 3; i <= LUA_SHARED_INTEGER_ARRAY_MIN; ++i)
     put(L, i, i);
   require(probe.deny_after == 1);
   probe.deny_after = 0;

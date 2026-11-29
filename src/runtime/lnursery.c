@@ -177,8 +177,8 @@ l_sinline unsigned tasktablebatch (lua_State *L, unsigned count) {
   size_t limit = used != 0 ? L->task_nursery_limit : TASK_NURSERY_START;
   size_t room, until_poll;
   if (!nurseryopen(L) || used >= capacity || used >= limit) return 0;
-  room = (capacity - used) / sizeof(Table);
-  until_poll = (limit - used - 1) / sizeof(Table) + 1;
+  room = (capacity - used) / LUA_TABLE_BARE_BYTES;
+  until_poll = (limit - used - 1) / LUA_TABLE_BARE_BYTES + 1;
   if (room > until_poll) room = until_poll;
   return count > room ? cast_uint(room) : count;
 }
@@ -208,7 +208,7 @@ unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *ru
   if (count == 0) return 0;
   count = luaM_trytasktablerun(L, count, run);
   if (count == 0) return 0;
-  bytes = sizeof(Table) * count;
+  bytes = LUA_TABLE_BARE_BYTES * count;
   if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
   charge(L, bytes);
   L->task_live_bytes += bytes;

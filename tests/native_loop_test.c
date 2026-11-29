@@ -622,6 +622,15 @@ static void check_index_fill(lua_State *L) {
   require(lua_rawgeti(L, -1, 7) == LUA_TNUMBER && lua_tointeger(L, -1) == -7);
   lua_pop(L, 1);
   require(lua_rawgeti(L, -1, 3) == LUA_TNUMBER && lua_tointeger(L, -1) == 3);
+
+  require(luaL_loadstring(L, "local t=...; "
+                             "for i=1,65540 do t[i]=i end; "
+                             "assert(rawlen(t)==65540); "
+                             "for i=65540,65533,-1 do "
+                             "  assert(t[i]==i); t[i]=nil; assert(#t==i-1) "
+                             "end") == LUA_OK);
+  lua_createtable(L, 65540, 0);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
 }
 
 static void *edit_shared_row(void *thread) {
@@ -662,8 +671,9 @@ static void check_private_table_batch(lua_State *L) {
   pthread_t edits[2];
   LuaAllocPage *previous_page = NULL;
   const LuaAllocBlock *dead_slot;
+  const Table *shared_first;
   int status, results, page_row = 0, weak_row = 0, later_row = 0, rows, weak;
-  int previous_row = 0, older_row = 0;
+  int previous_row = 0, older_row = 0, scalar_row = 0;
   lua_settop(L, 0);
   require(luaL_dostring(L, "return function(n,collect) "
                            "local rows={}; "
@@ -671,7 +681,9 @@ static void check_private_table_batch(lua_State *L) {
                            "local last=math.min(first+95,n); "
                            "for i=first,last do rows[i]={} end; "
                            "for i=first,math.min(last,n*3//4),2 do "
-                           "rows[i][1]={i} end end; "
+                           "rows[i][1]={i} end; "
+                           "for i=first+1,math.min(last,n*3//4),2 do "
+                           "rows[i][1]=i end end; "
                            "collect(rows,n); "
                            "return rows end") == LUA_OK);
   require(luaSC_init(L, &scheduler, &config) == 0);
@@ -709,6 +721,15 @@ static void check_private_table_batch(lua_State *L) {
       require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
               lua_tointeger(L, -1) == i);
       lua_pop(L, 2);
+    } else if (i <= edit_limit) {
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+              lua_tointeger(L, -1) == i);
+      lua_pop(L, 1);
+      if (page != NULL) {
+        require(luaH_array(row) == (const Value *)(row + 1) + 1);
+        require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
+        scalar_row = i;
+      }
     } else {
       require(lua_rawlen(L, -1) == 0);
       page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
@@ -727,7 +748,7 @@ static void check_private_table_batch(lua_State *L) {
     }
     lua_pop(L, 1);
   }
-  require(page_row != 0 && weak_row != 0 && later_row != 0);
+  require(page_row != 0 && weak_row != 0 && later_row != 0 && scalar_row != 0);
   lua_newtable(L);
   weak = lua_gettop(L);
   lua_newtable(L);
@@ -742,7 +763,7 @@ static void check_private_table_batch(lua_State *L) {
 
   for (int i = 0; i < 2; ++i) {
     writers[i] = lua_newthread(L);
-    require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+    require(lua_rawgeti(L, rows, scalar_row) == LUA_TTABLE);
     lua_xmove(L, writers[i], 1);
     lua_pushinteger(writers[i], i + 1);
     lua_newtable(writers[i]);
@@ -757,12 +778,25 @@ static void check_private_table_batch(lua_State *L) {
   require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
   require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
   lua_pop(L, 1);
-  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  require(lua_rawgeti(L, rows, scalar_row) == LUA_TTABLE);
   for (int i = 1; i <= 2; ++i) {
     require(lua_rawgeti(L, -1, i) == LUA_TTABLE);
     require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == i);
     lua_pop(L, 2);
   }
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  shared_first = lua_topointer(L, -1);
+  lua_xmove(L, writers[0], 1);
+  lua_replace(writers[0], 1);
+  lua_pushinteger(writers[0], LUA_MININTEGER);
+  lua_rawseti(writers[0], 1, 1);
+  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  require(luaH_array(shared_first) == (const Value *)(shared_first + 1) + 1);
+  require(lua_rawlen(L, -1) == 1);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+          lua_tointeger(L, -1) == LUA_MININTEGER);
+  lua_pop(L, 2);
   /* A slot kept by the preceding collection must be swept in this one
    * when its strong reference is removed. Live neighbors still pin the page.
    */

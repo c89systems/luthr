@@ -184,7 +184,7 @@ static int __attribute__((noinline)) nexttableview (lua_State *L, Table *t,
   if (luaH_recordshape(image) != 0) return -1;
   dir = luaH_hashdir(image);
   array = luaH_readarray(t);
-  size = array != NULL ? arrayheader(array)->size : 0;
+  size = luaH_arraycapacity(array);
   index = ttisinteger(key) ? luaH_indexin(ivalue(key), size) : 0;
   cursor.nodes = image;
   if (index != 0 || ttisnil(key)) {

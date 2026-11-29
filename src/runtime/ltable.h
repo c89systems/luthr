@@ -749,13 +749,15 @@ LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 ** and 'getArrVal'.
 */
 
-typedef struct LuaArrayHeader {
-  unsigned hint;  /* flat length hint, or immutable integer block flag */
-  unsigned size;  /* immutable capacity of this backing allocation */
-} LuaArrayHeader;
+/* Capacity is exact. Large flat arrays store wide length hints after their
+** cards. Segmented blocks use the header hint as a format flag. */
+#define LUA_ARRAY_HEADER_BYTES (sizeof(unsigned) + sizeof(uint16_t))
+#define LUA_TABLE_FIRST_BYTES (sizeof(Value) + LUA_ARRAY_HEADER_BYTES + 1)
+#define LUA_TABLE_BARE_BYTES (sizeof(Table) + LUA_TABLE_FIRST_BYTES)
 
-#define arrayheader(a) cast(LuaArrayHeader *, (a))
-#define arraytag(a,k) (cast(lu_byte *, (a)) + sizeof(LuaArrayHeader) + (k))
+#define arraycapacity(a) (*cast(unsigned *, (a)))
+#define arrayhint(a) cast(uint16_t *, cast(lu_byte *, (a)) + sizeof(unsigned))
+#define arraytag(a,k) (cast(lu_byte *, (a)) + LUA_ARRAY_HEADER_BYTES + (k))
 #define arrayval(a,k) ((a) - 1 - (k))
 
 /* Adjacent indices share a lane until the end of their block. Keep the
@@ -779,7 +781,7 @@ l_sinline lua_Integer luaH_indexfrompart (unsigned part, unsigned index) {
 }
 
 l_sinline unsigned luaH_arraycapacity (const Value *array) {
-  return array != NULL ? arrayheader(array)->size : 0;
+  return array != NULL ? arraycapacity(array) : 0;
 }
 
 l_sinline const LuaPartArray *luaH_partarray (const Table *table, unsigned part) {
@@ -874,7 +876,7 @@ l_sinline unsigned luaH_stripeoffset (unsigned offset) {
 l_sinline Value *luaH_integercell (Value *array, unsigned index) {
   unsigned within = index % LUA_ARRAY_STRIPE;
   unsigned start = index - within;
-  if (arrayheader(array)->size - start >= LUA_ARRAY_STRIPE)
+  if (arraycapacity(array) - start >= LUA_ARRAY_STRIPE)
     index = start + luaH_stripeoffset(within);
   return arrayval(array, index);
 }
@@ -893,7 +895,7 @@ l_sinline int luaH_arrayintpresent (lua_Integer value) {
 }
 
 l_sinline int luaH_partinteger (const Value *block) {
-  return arrayheader(block)->hint != 0;
+  return *arrayhint(block) != 0;
 }
 
 l_sinline lua_Integer luaH_partintload (const Value *cell) {
@@ -908,7 +910,7 @@ l_sinline unsigned luaH_partcounts (unsigned size) {
 }
 
 l_sinline size_t luaH_partcountoffset (unsigned size) {
-  return (sizeof(LuaArrayHeader) + size + sizeof(unsigned) - 1) &
+  return (LUA_ARRAY_HEADER_BYTES + size + sizeof(unsigned) - 1) &
          ~(sizeof(unsigned) - 1);
 }
 
@@ -972,12 +974,40 @@ enum { LUA_ARRAY_CARD_SLOTS = 64, LUA_ARRAY_CARD_MIN = 256 };
 #define LUA_ARRAY_CARD_SCANNING (UINT64_MAX - 1)
 
 l_sinline size_t luaH_cardoffset (unsigned size) {
-  size_t bytes = sizeof(LuaArrayHeader) + cast_sizet(size);
+  size_t bytes = LUA_ARRAY_HEADER_BYTES + cast_sizet(size);
   return (bytes + sizeof(uint64_t) - 1) & ~(sizeof(uint64_t) - 1);
 }
 
 l_sinline unsigned luaH_arraycardcount (unsigned size) {
   return size / LUA_ARRAY_CARD_SLOTS + (size % LUA_ARRAY_CARD_SLOTS != 0);
+}
+
+l_sinline size_t luaH_arraycardend (unsigned size) {
+  return luaH_cardoffset(size) + luaH_arraycardcount(size) * sizeof(uint64_t);
+}
+
+l_sinline unsigned *luaH_widehint (const Value *array, unsigned size) {
+  return cast(unsigned *, cast_charp(array) + luaH_arraycardend(size));
+}
+
+l_sinline unsigned luaH_arrayhint (const Value *array) {
+  unsigned hint = __atomic_load_n(arrayhint(array), __ATOMIC_ACQUIRE);
+  if (l_unlikely(hint == UINT16_MAX)) {
+    unsigned size = arraycapacity(array);
+    if (size > UINT16_MAX)
+      return __atomic_load_n(luaH_widehint(array, size), __ATOMIC_RELAXED);
+  }
+  return hint;
+}
+
+l_sinline void luaH_setarrayhint (Value *array, unsigned hint) {
+  if (l_unlikely(hint >= UINT16_MAX)) {
+    unsigned size = arraycapacity(array);
+    if (size > UINT16_MAX)
+      __atomic_store_n(luaH_widehint(array, size), hint, __ATOMIC_RELAXED);
+    __atomic_store_n(arrayhint(array), UINT16_MAX, __ATOMIC_RELEASE);
+  }
+  else __atomic_store_n(arrayhint(array), cast(uint16_t, hint), __ATOMIC_RELAXED);
 }
 
 l_sinline uint64_t *luaH_arraycards (const Table *t) {
@@ -990,13 +1020,6 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
                      __ATOMIC_RELEASE);
 }
 
-
-/*
-** The header between the two arrays holds the hint for #t;
-** see luaH_getn. It is stored there to avoid wasting space in
-** the structure Table for tables with no array part.
-*/
-#define lenhint(t)	(&arrayheader(luaH_array(t))->hint)
 
 
 /*

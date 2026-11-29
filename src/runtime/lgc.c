@@ -325,7 +325,7 @@ void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
 ** The current cache page is already enrolled in shared sweeping. */
 unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
                                 unsigned count, int local) {
-  LuaAllocBlock *block = luaM_takecachedblocks(L, sizeof(Table), &count);
+  LuaAllocBlock *block = luaM_takecachedblocks(L, LUA_TABLE_BARE_BYTES, &count);
   if (block != NULL) {
     global_State *g = G(L);
     LuaAllocPage *page = luaMP_page(block);
@@ -797,7 +797,7 @@ static void __attribute__((noinline)) markpageleaves (
           kept |= UINT64_C(1) << (slot % 64);
         }
         work->claims++;
-        work->marked += sizeof(Table);
+        work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
         continue;
       }
     }

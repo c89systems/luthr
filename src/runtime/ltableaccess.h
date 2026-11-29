@@ -316,8 +316,8 @@ l_sinline unsigned luaH_cachedborder (lua_State *L, Table *table, int nometa) {
     return 0;
   array = luaH_readarray(table);
   if (array == NULL) return 0;
-  size = arrayheader(array)->size;
-  if (__atomic_load_n(&arrayheader(array)->hint, __ATOMIC_RELAXED) != size)
+  size = arraycapacity(array);
+  if (luaH_arrayhint(array) != size)
     return 0;
   if (layout & LUA_TABLE_INTEGER_ARRAY) {
     lua_Integer integer;

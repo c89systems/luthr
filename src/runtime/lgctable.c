@@ -19,7 +19,7 @@ static int snapshot (Table *table, Table *view, Table **metatable,
   view->arraydata = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
   view->asize = 0;
   if (view->arraydata != 0 && !(view->arraydata & LUA_RECORD_TAGS))
-    view->asize = arrayheader(luaH_array(view))->size;
+    view->asize = arraycapacity(luaH_array(view));
   view->node = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   *metatable = __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE);
   return luaH_samelayout(table, *sequence);
