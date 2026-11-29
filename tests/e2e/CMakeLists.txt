@@ -128,6 +128,12 @@ foreach(runtime IN ITEMS upstream luthr embedded)
 endforeach()
 
 foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_luthr_shared_array_blocks_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_array_growth "${collector}" 4 4 8 4096 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_array_blocks_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
   add_test(NAME lua_scheduled_luthr_shared_sparse_pages_${collector}
     COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
       shared_sparse_growth "${collector}" 4 4 8 16000 3 1 0

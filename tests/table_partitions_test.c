@@ -439,6 +439,59 @@ static void finish_integer(struct retained_integer *race, pthread_t writer) {
   require(pthread_join(writer, NULL) == 0);
 }
 
+static int redirect_reserved_index(lua_State *L) {
+  lua_pushvalue(L, 3);
+  lua_rawseti(L, 1, -1);
+  return 0;
+}
+
+static void check_reserved_array_blocks(lua_State *L) {
+  const lua_Integer first = 8193, missing = 24577, redirected = 28673;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  lua_State *writer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  for (int i = 1; i <= 8; ++i)
+    put(writer, i, i);
+  for (int i = 0; i < 64; ++i)
+    put(writer, first + i, i);
+
+  Table *table = (Table *)lua_topointer(L, 1);
+  require(luaH_hashparts(table) == 1);
+  reject_at(L, 1, first + 64, 8);
+  require(luaH_hashparts(table) == 1);
+  put(writer, first + 64, 64);
+  require(luaH_hashparts(table) == LUA_HASH_PARTS);
+  for (int i = 0; i <= 64; ++i)
+    check(writer, first + i, i);
+
+  reject_at(L, 1, missing, 1);
+  put(writer, missing, 85);
+  check(L, missing, 85);
+  lua_newtable(L);
+  lua_pushcfunction(L, redirect_reserved_index);
+  lua_setfield(L, -2, "__newindex");
+  require(lua_setmetatable(L, 1));
+  lua_pushinteger(L, 91);
+  lua_seti(L, 1, redirected);
+  check(L, -1, 91);
+  require(lua_rawgeti(L, 1, redirected) == LUA_TNIL);
+  lua_pop(L, 1);
+
+  lua_newtable(writer);
+  lua_pushinteger(writer, 99);
+  lua_rawseti(writer, -2, 1);
+  lua_rawseti(writer, 1, redirected);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, 1, redirected) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 99);
+  lua_pop(L, 2);
+  for (int i = 1; i <= 8; ++i)
+    check(L, i, i);
+}
+
 static void check_integer_blocks(lua_State *L) {
   const lua_Integer key = luaH_indexfrompart(1, 260);
   const lua_Integer other = luaH_indexfrompart(1, 515);
@@ -1491,6 +1544,7 @@ int main(int argc, char **argv) {
   check_sparse_integer_ranges(L);
   check_isolated_integer_ranges(L);
   check_dense_allocation_failure(L);
+  check_reserved_array_blocks(L);
   check_integer_blocks(L);
   check_integer_block_presence(L);
   check_integer_image_growth(L, 0);

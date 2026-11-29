@@ -572,6 +572,7 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
 typedef struct LuaPartArray {
   unsigned size;  /* logical bound, including holes */
   unsigned slots;
+  unsigned reserved;  /* indices assigned to array blocks from first use */
   Value *blocks[];
 } LuaPartArray;
 
