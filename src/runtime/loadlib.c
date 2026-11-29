@@ -26,6 +26,8 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lauxowned.h"
+#include "lbuiltin.h"
+#include "lcall.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lexec.h"
@@ -726,11 +728,12 @@ static int searcher_preload (lua_State *L) {
 enum { RNAME, RKEY, RPACKAGE, RLOADED, RSEARCHERS, RLOADER, RDATA, RVALUE,
        REQUIRE_ROOTS };
 
-static int tryregistryfield (lua_State *L, TString *key, TValue *value) {
+static int tryregistryfield (lua_State *L, unsigned key, TValue *value) {
   TValue registry;
   lu_byte tag;
+  if (L->strcache != NULL && luaA_readpackageregistry(L, key, value)) return 1;
   return luaA_tryregistry(G(L), &registry) && ttistable(&registry) &&
-         luaH_trygetshortstr(L, hvalue(&registry), key, value, &tag) &&
+         luaH_trygetshortstr(L, hvalue(&registry), packagekey(L, key), value, &tag) &&
          !tagisempty(tag);
 }
 
@@ -748,7 +751,7 @@ static int trypreload (lua_State *L, LuaNativeRoot *roots) {
       L->ci->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK + 2 ||
       L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) || luaC_tracing(L))
     return 0;
-  if (!tryregistryfield(L, packagekey(L, LUA_PACKAGE_PRELOAD), &preload) ||
+  if (!tryregistryfield(L, LUA_PACKAGE_PRELOAD, &preload) ||
       !ttistable(&preload) ||
       !luaH_trygetshortstr(L, hvalue(&preload), tsvalue(&roots[RKEY].value),
                            &loader, &tag) || tagisempty(tag) || !ttisfunction(&loader))
@@ -834,8 +837,7 @@ static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
 static int tryloaded (lua_State *L, TString *module, TValue *loaded,
                        TValue *value) {
   lu_byte tag;
-  if (luaC_tracing(L) ||
-      !tryregistryfield(L, packagekey(L, LUA_PACKAGE_LOADED), loaded) ||
+  if (!tryregistryfield(L, LUA_PACKAGE_LOADED, loaded) ||
       !ttistable(loaded))
     return 0;
   return luaH_trygetshortstr(L, hvalue(loaded), module, value, &tag) &&
@@ -843,27 +845,15 @@ static int tryloaded (lua_State *L, TString *module, TValue *loaded,
 }
 
 
-static int ll_require (lua_State *L) {
+/* A miss keeps the particular loaded table selected by the first probe
+** alive across the searcher and loader calls. */
+static __attribute__((noinline)) int loadmodule (lua_State *L,
+                                                 const TValue *loaded) {
   LuaNativeRoot roots[REQUIRE_ROOTS];
-  TValue loaded, value;
-  int lookup = 0;
+  TValue package;
   size_t len;
   unsigned index;
   const char *name;
-  lua_lock(L);
-  if (L->top.p == L->ci->func.p + 2 && ttisshrstring(s2v(L->top.p - 1))) {
-    TString *module = tsvalue(s2v(L->top.p - 1));
-    if (memchr(getshrstr(module), '\0', module->shrlen) == NULL &&
-        tryloaded(L, module, &loaded, &value)) {
-      if (!l_isfalse(&value)) {
-        setobj2s(L, L->top.p, &value);
-        api_incr_top(L);
-        lua_unlock(L);
-        return 1;
-      }
-      lookup = 1;
-    }
-  }
   name = luaL_ownedrootstring(L, 1, &roots[RNAME], &len);
   if (L->top.p != L->ci->func.p + 2) {
     lua_unlock(L);
@@ -872,19 +862,18 @@ static int ll_require (lua_State *L) {
   }
   for (index = 1; index < REQUIRE_ROOTS; ++index)
     luaR_pushroot(L, &roots[index]);
-  if (lookup) {
+  if (loaded != NULL) {
     /* The probe used the interned name and no operation has parked since. */
     luaR_copyroot(L, &roots[RKEY], &roots[RNAME].value);
-    luaR_copyroot(L, &roots[RLOADED], &loaded);
-    luaR_copyroot(L, &roots[RVALUE], &value);
+    luaR_copyroot(L, &roots[RLOADED], loaded);
   }
   else
     setsvalue(L, &roots[RKEY].value, modulekey(L, &roots[RNAME], len));
   if (ttisCclosure(s2v(L->ci->func.p))) {
     CClosure *function = clCvalue(s2v(L->ci->func.p));
     if (function->nupvalues >= 1) {
-      if (luaA_readslot(&function->sequence, &function->upvalue[0], &value))
-        luaR_setroot(L, &roots[RPACKAGE], &value);
+      if (luaA_readslot(&function->sequence, &function->upvalue[0], &package))
+        luaR_setroot(L, &roots[RPACKAGE], &package);
       else {
         LuaObjectScope scope;
         luaA_begin(L, obj2gco(function), &scope);
@@ -893,14 +882,13 @@ static int ll_require (lua_State *L) {
       }
     }
   }
-  if (!lookup) {
+  if (loaded == NULL) {
     getregistryroot(L, packagekey(L, LUA_PACKAGE_LOADED), &roots[RLOADED]);
     getroot(L, &roots[RLOADED], &roots[RKEY].value, &roots[RVALUE]);
   }
   if (!l_isfalse(&roots[RVALUE].value)) {
     pushroot(L, &roots[RVALUE]);
     poproots(L, roots, REQUIRE_ROOTS);
-    lua_unlock(L);
     return 1;
   }
   findloader(L, roots, name);
@@ -920,9 +908,64 @@ static int ll_require (lua_State *L) {
   pushroot(L, &roots[RVALUE]);
   pushroot(L, &roots[RDATA]);
   poproots(L, roots, REQUIRE_ROOTS);
-  lua_unlock(L);
   return 2;
 }
+
+l_sinline int requirelookup (lua_State *L, StkId argument,
+                              TValue *loaded, TValue *value) {
+  if (L->top.p == argument + 1 && ttisshrstring(s2v(argument))) {
+    TString *module = tsvalue(s2v(argument));
+    return memchr(getshrstr(module), '\0', module->shrlen) == NULL &&
+           tryloaded(L, module, loaded, value);
+  }
+  return 0;
+}
+
+l_sinline int returnmodule (lua_State *L, const TValue *value) {
+  setobj2s(L, L->top.p, value);
+  api_incr_top(L);
+  return 1;
+}
+
+int luaB_require (lua_State *L) {
+  TValue loaded, value;
+  int n;
+  lua_lock(L);
+  if (requirelookup(L, L->ci->func.p + 1, &loaded, &value))
+    n = l_isfalse(&value) ? loadmodule(L, &loaded) : returnmodule(L, &value);
+  else n = loadmodule(L, NULL);
+  lua_unlock(L);
+  return n;
+}
+
+#if !defined(HARDSTACKTESTS)
+static __attribute__((noinline)) int loadmoduleframe (lua_State *L, StkId func,
+                                       unsigned status, const TValue *loaded) {
+  LuaCallScope scope;
+  int n;
+  luaD_initframe(L, L->ci->next, func, status | CIST_C,
+                 L->top.p + LUA_MINSTACK);
+  luaQ_begincall(L, 1, &scope);
+  luaQ_entercall(L, &scope);
+  n = loadmodule(L, loaded);
+  luaQ_leavecall(L, &scope);
+  return n;
+}
+
+/* A hit only needs stack ownership. On a miss enter the managed scope
+** once, keeping the result of the lookup across the loader call. */
+int luaB_tryrequire (lua_State *L, StkId func, unsigned status) {
+  TValue loaded, value;
+  if (L->ci->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK ||
+      gethookmask(L) || luaW_ownsheap(L) ||
+      !requirelookup(L, func + 1, &loaded, &value) || gethookmask(L))
+    return -1;
+  if (l_isfalse(&value)) return loadmoduleframe(L, func, status, &loaded);
+  setobj2s(L, L->top.p, &value);
+  L->top.p++;
+  return LUA_REQUIRE_HIT;
+}
+#endif
 
 /* }====================================================== */
 
@@ -986,7 +1029,7 @@ LUAMOD_API int luaopen_package (lua_State *L) {
   lua_setfield(L, -2, "preload");
   lua_pushglobaltable(L);
   lua_pushvalue(L, -2);  /* set 'package' as upvalue for next lib */
-  luaQ_pushmanaged(L, ll_require, 1);
+  luaQ_pushmanaged(L, luaB_require, 1);
   lua_setfield(L, -2, "require");
   lua_pop(L, 1);  /* pop global table */
   return 1;  /* return 'package' table */

@@ -825,6 +825,15 @@ int luaD_precallC (lua_State *L, StkId func,
   n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
   else if (managed && f == luaB_auxwrap) n = luaB_tryauxwrap(L, func, status);
+  else if (managed && f == luaB_require && !capturesfrom(L, func)) {
+    n = luaB_tryrequire(L, func, status);
+    if (n == LUA_REQUIRE_HIT) {
+      moveresults(L, func, 1, status & CIST_NRESULTS);
+      checkreturn(L);
+      n = 1;
+      goto finished;
+    }
+  }
   if (n < 0) {
     NativeStackContext *context = managed ? NULL
       : luaW_trynativeframe(L, func, status);
@@ -848,6 +857,9 @@ int luaD_precallC (lua_State *L, StkId func,
     checkreturn(L);
   }
   else luaD_poscall(L, ci, n);
+#if !defined(HARDSTACKTESTS)
+ finished:
+#endif
   /* A callback can consume the poll that first requested nursery work. */
   if (l_unlikely(L->task_nursery_pending) && L->native_depth == 0 && isLua(L->ci))
     L->poll_remaining = 1;

@@ -138,6 +138,7 @@ l_sinline int luaA_readslot (const uint64_t *sequence, const TValue *slot,
 LUAI_FUNC int luaA_tryregistry (global_State *g, TValue *value);
 LUAI_FUNC int luaA_readregistryfield (lua_State *, const char *, TValue *);
 LUAI_FUNC int luaA_cachedregistryfield (lua_State *, const char *, TValue *);
+LUAI_FUNC int luaA_readpackageregistry (lua_State *, unsigned, TValue *);
 LUAI_FUNC void luaA_getregistry (lua_State *L, LuaNativeRoot *result);
 LUAI_FUNC void luaA_storeregistry (lua_State *L, const TValue *value);
 

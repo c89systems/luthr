@@ -105,6 +105,31 @@ assert(reloaded.answer==42 and origin==':preload:' and loads==3)
 assert(registry._LOADED.portable_e2e_module==reloaded)
 registry._LOADED=loaded
 
+local require_calls, require_returns=0,0
+debug.sethook(function(event)
+  if debug.getinfo(2,'f').func==require then
+    if event=='call' then require_calls=require_calls+1
+    else require_returns=require_returns+1 end
+  end
+end,'cr')
+local cached, extra=require('portable_e2e_module')
+debug.sethook()
+assert(cached==loaded.portable_e2e_module and extra==nil)
+assert(require_calls==1 and require_returns==1)
+
+local replacing='portable_e2e_replace_loaded'
+local next_loaded={}
+package.preload[replacing]=function()
+  registry._LOADED=next_loaded
+  collectgarbage('collect')
+  return 'original registry'
+end
+local from_original,original_origin=require(replacing)
+assert(from_original=='original registry' and original_origin==':preload:')
+assert(loaded[replacing]==from_original and next_loaded[replacing]==nil)
+registry._LOADED=loaded
+package.preload[replacing],loaded[replacing]=nil,nil
+
 local binary='portable_e2e_binary\0suffix'
 package.preload.portable_e2e_binary=function(name,data)
   assert(name==binary and data==':preload:')

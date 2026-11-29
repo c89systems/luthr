@@ -22,10 +22,11 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
 ** and every named write advances the partition version. The stack claim
 ** retains both the registry and the validated result. */
 l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *field,
-                                     const char *name, uint64_t binding,
-                                     TValue *result) {
+                                     const char *name, int fixed,
+                                     uint64_t binding, TValue *result) {
   if (field == NULL || field->partition_version == NULL || field->binding != binding ||
-      strcmp(field->name, name) != 0 || !luaH_samelayout(field->table, field->layout) ||
+      (!fixed && strcmp(field->name, name) != 0) ||
+      !luaH_samelayout(field->table, field->layout) ||
       __atomic_load_n(field->partition_version, __ATOMIC_ACQUIRE) != field->revision ||
       __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) != binding) return 0;
   *result = field->value;
@@ -35,7 +36,7 @@ l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *fiel
 int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
   global_State *g = G(L);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  return cachedregistryfield(g, registryhint(L, name), name, binding, result);
+  return cachedregistryfield(g, registryhint(L, name), name, 0, binding, result);
 }
 
 static int __attribute__((noinline)) registryfieldmiss (
@@ -58,6 +59,20 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
   global_State *g = G(L);
   LuaRegistryField *field = registryhint(L, name);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  if (cachedregistryfield(g, field, name, binding, result)) return 1;
+  if (cachedregistryfield(g, field, name, 0, binding, result)) return 1;
   return registryfieldmiss(L, name, result, field, binding);
+}
+
+int luaA_readpackageregistry (lua_State *L, unsigned key, TValue *result) {
+  global_State *g = G(L);
+  LuaRegistryField *field;
+  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
+  lua_assert(L->strcache != NULL && key < LUA_PACKAGE_REGISTRY_KEYS);
+  field = &L->strcache->package_registry[key];
+  if (!cachedregistryfield(g, field, NULL, 1, binding, result)) {
+    TString *name = __atomic_load_n(&g->package_keys[key], __ATOMIC_ACQUIRE);
+    if (!registryfieldmiss(L, getshrstr(name), result, field, binding)) return 0;
+  }
+  luaC_tracevalue(L, result);
+  return 1;
 }

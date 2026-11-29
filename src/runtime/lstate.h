@@ -174,7 +174,8 @@ typedef struct LuaPointerRead {
 
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
-  LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS
+  LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS,
+  LUA_PACKAGE_REGISTRY_KEYS = LUA_PACKAGE_SEARCHERS
 };
 enum { LUA_DATE_INTEGER_FIELDS = 8, LUA_DATE_FIELDS = 9 };
 enum {
@@ -193,6 +194,7 @@ typedef struct LuaStringCache {
   LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaPointerRead pointer;
   LuaResultHistory *results;
+  LuaRegistryField package_registry[LUA_PACKAGE_REGISTRY_KEYS];
 } LuaStringCache;
 
 

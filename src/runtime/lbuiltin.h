@@ -30,6 +30,9 @@ LUAI_FUNC int luaB_trygetinfo (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_tryfunctionfield (lua_State *L, StkId func,
                                      const Instruction *field);
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
+LUAI_FUNC int luaB_require (lua_State *L);
+enum { LUA_REQUIRE_HIT = -2 };  /* result on caller's stack, no new frame */
+LUAI_FUNC int luaB_tryrequire (lua_State *L, StkId func, unsigned status);
 
 /* The fixed-arity numeric functions share one implementation between their
 ** C entries and the VM. The expression column is used by the math library. */
