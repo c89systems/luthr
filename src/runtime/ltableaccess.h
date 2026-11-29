@@ -16,6 +16,8 @@ LUAI_FUNC int luaH_trygetsharedint (lua_State *, Table *, lua_Integer,
                                     TValue *, lu_byte *);
 LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
                                          TValue *, lu_byte *);
+LUAI_FUNC int luaH_trygetshortslot (lua_State *, Table *, TString *, TValue *,
+                                    lu_byte *, unsigned *);
 typedef struct LuaNamedBorrow {
   const Node *nodes;
   const Node *node;

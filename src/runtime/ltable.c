@@ -6080,13 +6080,20 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
   return 1;
 }
 
-/* Interned strings and light userdata compare by pointer identity. Read
-** the value directly from the retained image that located its key. */
+/* Interned strings and light userdata compare by pointer identity. */
+l_sinline int samehashkey (const Node *node, const void *key, lu_byte tag) {
+  return __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == tag &&
+    (tag == ctb(LUA_VSHRSTR)
+      ? cast(const void *, __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE))
+      : __atomic_load_n(&node->u.key_val.p, __ATOMIC_ACQUIRE)) == key;
+}
+
+/* Read the value from the retained image that located its key. */
 l_sinline int __attribute__((always_inline)) readidentityhash (
     global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
     lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
-    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow) {
+    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow, unsigned *slot) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
                                                : hashmod(size, hash);
@@ -6094,10 +6101,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
   for (steps = 0; steps < size; steps++) {
     Node *node = nodes + index;
     int next;
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == keytag &&
-        (keytag == ctb(LUA_VSHRSTR)
-          ? cast(const void *, __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE))
-          : __atomic_load_n(&node->u.key_val.p, __ATOMIC_ACQUIRE)) == key) {
+    if (samehashkey(node, key, keytag)) {
       TValue value;
       LuaTableWriter *writer = hint ? luaH_writer(g, &node->u.value_) : NULL;
       uint64_t before = writer != NULL
@@ -6107,6 +6111,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
                                    part != NULL ? 0 : layout)) ||
           !samepartversion(table, layout, part, revision)) return 0;
       *tag = luaH_hashvalue(&value, result);
+      if (slot != NULL && *slot != index + 1) *slot = index + 1;
       if (borrow != NULL && !isempty(&value) && !iscollectable(&value))
         *borrow = (LuaNamedBorrow){nodes, node, layout};
       if (writer != NULL && !tagisempty(*tag) && !(before & 1) &&
@@ -6139,7 +6144,8 @@ static int __attribute__((noinline)) readshortpart (
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, part, revision, 0, NULL, NULL);
+                          key->hash, result, tag, layout, part, revision, 0, NULL,
+                          NULL, NULL);
 }
 
 /* Keep the compact decoder outside readers of ordinary hash storage. */
@@ -6147,7 +6153,8 @@ static int __attribute__((noinline)) readshortcells (
     global_State *g, Table *table, Node *nodes, TString *key, TValue *result,
     lu_byte *tag, uint64_t layout, LuaNamedBorrow *borrow) {
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow);
+                          key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow,
+                          NULL);
 }
 
 l_sinline int __attribute__((always_inline)) readshortimage (
@@ -6198,7 +6205,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
     return readshortcells(g, table, nodes, key, result, tag, sequence, borrow);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, result, tag, sequence, NULL, 0, 0, NULL,
-                          borrow);
+                          borrow, NULL);
 }
 
 l_sinline int readshortslot (global_State *g, lua_State *L, Table *table,
@@ -6555,7 +6562,8 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   if (part == NULL && L->strcache != NULL)
     hint = &L->strcache->pointer;
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision, 0, hint, NULL)) return 0;
+                        res, &tag, sequence, part, revision, 0, hint, NULL, NULL))
+    return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
 }
@@ -6664,6 +6672,42 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
     }
   }
   return readsharedshortstr(L, t, key, res, tag, layout, nodes);
+}
+
+/* The hint is a one-based bucket index. The table image and key are
+** checked on each access, so changing layouts or keys needs no invalidation. */
+int luaH_trygetshortslot (lua_State *L, Table *t, TString *key,
+                          TValue *res, lu_byte *tag, unsigned *hint) {
+  uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  unsigned index = *hint - 1u;
+  lua_assert(strisinterned(key));
+  if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
+      (layout & (1 | LUA_TABLE_SPLIT_VALUES)) != LUA_TABLE_SPLIT_VALUES ||
+      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
+      !(nodes->u.hashflags & LUA_HASH_CELLS))
+    return luaH_trygetshortstr(L, t, key, res, tag);
+  if (index < nodesteps(nodes)) {
+    const Node *node = nodes + index;
+    if (samehashkey(node, obj2gco(key), ctb(LUA_VSHRSTR))) {
+      uint64_t word = __atomic_load_n(&luaH_hashcell(nodes, node)->word,
+                                        __ATOMIC_ACQUIRE);
+      if ((word & LUA_HASH_CELL_TAG) && luaH_samelayout(t, layout) &&
+          !luaC_tracing(L)) {
+        TValue value;
+        luaH_unpackhash(word, &value);
+        *tag = luaH_hashvalue(&value, res);
+        if (tagisempty(*tag)) *tag = finishsharedread(L, t, res, *tag, layout);
+        return 1;
+      }
+    }
+  }
+  if (!availableread(L, t, layout) ||
+      !readidentityhash(G(L), t, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
+                       key->hash, res, tag, layout, NULL, 0, 1, NULL, NULL, hint))
+    return 0;
+  *tag = finishsharedread(L, t, res, *tag, layout);
+  return 1;
 }
 
 /* Retain a flat scalar cell for the current admitted bytecode burst.

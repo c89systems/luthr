@@ -248,13 +248,20 @@ static void parallel(struct fixture *test) {
   require(pthread_barrier_init(&test->rendezvous, NULL, 2) == 0);
   lua_pushcfunction(state, join_loader);
   lua_setglobal(state, "join_loader");
-  execute(state, "package.preload.parallel=function(n,d) assert(n=='parallel' "
+  execute(state, "package.loaded.parallel=41; package.loaded.parallel=nil; "
+                 "package.preload.parallel=function(n,d) assert(n=='parallel' "
                  "and d==':preload:'); join_loader(); "
                  "collectgarbage('collect'); return {answer=42} end");
   for (int i = 0; i < 2; ++i) {
     actors[i].state = lua_newthread(state);
-    require(luaL_loadstring(actors[i].state, "return require('parallel')") ==
-            LUA_OK);
+    lua_pushstring(actors[i].state, "parallel");
+    lua_pop(actors[i].state, 1);
+    require(luaL_loadstring(actors[i].state,
+                            "local first,origin=require('parallel'); "
+                            "for i=1,100 do "
+                            "  local hit,extra=require('parallel'); "
+                            "  assert(hit.answer==42 and extra==nil) "
+                            "end; return first,origin") == LUA_OK);
   }
   for (int i = 0; i < 2; ++i)
     require(pthread_create(&workers[i], NULL, load_parallel, &actors[i]) == 0);

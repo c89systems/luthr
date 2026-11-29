@@ -840,6 +840,9 @@ static int tryloaded (lua_State *L, TString *module, TValue *loaded,
   if (!tryregistryfield(L, LUA_PACKAGE_LOADED, loaded) ||
       !ttistable(loaded))
     return 0;
+  if (L->strcache != NULL)
+    return luaH_trygetshortslot(L, hvalue(loaded), module, value, &tag,
+                                 &L->strcache->require_slot) && !luaV_needsindex(tag);
   return luaH_trygetshortstr(L, hvalue(loaded), module, value, &tag) &&
          !luaV_needsindex(tag);
 }

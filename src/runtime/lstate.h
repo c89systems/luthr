@@ -202,6 +202,7 @@ typedef struct LuaStringCache {
   LuaPointerRead pointer;
   LuaResultHistory *results;
   LuaRegistryField package_registry[LUA_PACKAGE_REGISTRY_KEYS];
+  unsigned require_slot;  /* one-based bucket hint for the loaded table */
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */

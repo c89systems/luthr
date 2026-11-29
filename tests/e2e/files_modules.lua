@@ -205,6 +205,35 @@ searchers[1]=preload_searcher
 package.loaded[name]=nil
 original_preload[name]=nil
 
+do
+  local cache={}
+  local names={'portable_reload_a','portable_reload_b'}
+  local generation=0
+  registry._LOADED=cache
+  for _,key in ipairs(names) do
+    package.preload[key]=function(module,where)
+      assert(module==key and where==':preload:')
+      return {generation=generation}
+    end
+  end
+  for i=1,64 do
+    generation=i
+    local key=names[i%2+1]
+    cache[key]=nil
+    local value,origin=require(key)
+    assert(value.generation==i and origin==':preload:')
+    assert(cache[key]==value and require(key)==value)
+    cache['filler_'..i]=i
+  end
+  setmetatable(cache,{__mode='v'})
+  collectgarbage('collect')
+  for _,key in ipairs(names) do
+    assert(cache[key]==nil and require(key).generation==generation)
+    package.preload[key]=nil
+  end
+  registry._LOADED=loaded
+end
+
 local ok,failure=xpcall(function() error({answer=42}) end,function(value)
   assert(value.answer==42)
   return 'handled'
