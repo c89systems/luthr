@@ -766,7 +766,7 @@ static void check_private_table_batch(lua_State *L) {
               lua_tointeger(L, -1) == i);
       lua_pop(L, 1);
       if (page != NULL) {
-        require(luaH_array(row) == (const Value *)(row + 1) + 1);
+        require(luaH_array(row) == luaH_firstarray(row));
         require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
         scalar_row = i;
       }
@@ -832,7 +832,7 @@ static void check_private_table_batch(lua_State *L) {
   lua_pushinteger(writers[0], LUA_MININTEGER);
   lua_rawseti(writers[0], 1, 1);
   require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
-  require(luaH_array(shared_first) == (const Value *)(shared_first + 1) + 1);
+  require(luaH_array(shared_first) == luaH_firstarray(shared_first));
   require(lua_rawlen(L, -1) == 1);
   require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
           lua_tointeger(L, -1) == LUA_MININTEGER);

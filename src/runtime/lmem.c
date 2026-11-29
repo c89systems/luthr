@@ -964,16 +964,26 @@ l_sinline size_t finalizerbytes (unsigned blockbytes, unsigned pool) {
   return pool < LUA_ALLOC_BINS && blockbytes >= sizeof(Table) ? sizeof(uint64_t) : 0;
 }
 
+l_sinline size_t slotmetadata (unsigned blockbytes, unsigned pool) {
+  return finalizerbytes(blockbytes, pool) +
+         (pool == LUA_ALLOC_TABLE_POOL ? LUA_TABLE_PAGE_INLINE : 0);
+}
+
 static void preparepage (LuaAllocPage *page,
                          unsigned blockbytes, unsigned pool, size_t bytes,
                          lua_State *task) {
   unsigned stride = blockbytes + sizeof(LuaAllocBlock);
   size_t extent = bytes - LUA_ALLOC_PAGE_HEADER -
     (task ? sizeof(LuaTaskPageBits) : 0);
-  size_t tickets = finalizerbytes(blockbytes, pool);
-  int leaves = pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
-  unsigned slots = cast_uint(leaves ? (extent - 7) / (stride + tickets + 1)
-                                    : extent / (stride + tickets));
+  size_t metadata = slotmetadata(blockbytes, pool);
+  int leaves = pool == LUA_ALLOC_TABLE_POOL;
+  unsigned slots = cast_uint(leaves ? (extent - 7) / (stride + metadata + 1)
+                                    : extent / (stride + metadata));
+  _Static_assert(LUA_TABLE_FIRST_BYTES <= LUA_TABLE_PAGE_INLINE &&
+                 LUA_TABLE_PAGE_INLINE % _Alignof(Value) == 0,
+                 "first array slot fits the page layout");
+  _Static_assert(sizeof(Table) % _Alignof(LuaAllocBlock) == 0,
+                 "bare table slots preserve allocation alignment");
   lua_assert(blockbytes % _Alignof(LuaAllocBlock) == 0);
   page->local = NULL;
   page->remote = 0;
@@ -1001,7 +1011,7 @@ static void preparepage (LuaAllocPage *page,
   page->task_stamps = 0;
   if (leaves) {
     page->task_stamps = LUA_PAGE_MARK_BIAS + page->slot_end +
-                       cast_uint(slots * tickets);
+                       cast_uint(slots * metadata);
     if (task != NULL)
       memset(luaMP_leafmarks(page), 0, ((slots + 63) / 64) * sizeof(uint64_t));
     else
@@ -1183,8 +1193,8 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
   LuaAllocPage *page = L->task_alloc_pages[index];
   if (!taskpageavailable(page)) {
     size_t bytes, minimum = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits) +
-      2 * (sizeof(LuaAllocBlock) + blockbytes + finalizerbytes(blockbytes, pool));
-    if (pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES)) minimum += sizeof(uint64_t) + 8;
+      2 * (sizeof(LuaAllocBlock) + blockbytes + slotmetadata(blockbytes, pool));
+    if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
     if (!refill) return NULL;
     bytes = page == NULL ? LUA_ALLOC_PAGE_MAX / 8 : page->bytes * 2;
     bytes = limitpage(G(L), bytes, minimum);
@@ -1215,7 +1225,8 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
 }
 
 void *luaM_trytasktable (lua_State *L, size_t size, int refill) {
-  unsigned pool = luaMP_sizeclass(size);
+  unsigned pool = size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
+                                               : luaMP_sizeclass(size);
   return trytaskpage(L, size, cast_uint(luaMP_binbytes(pool)), pool, refill, 1);
 }
 
@@ -1254,7 +1265,7 @@ static unsigned taketablerun (LuaAllocPage *page, unsigned count,
 }
 
 unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
-  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(LUA_TABLE_BARE_BYTES)];
+  LuaAllocPage *page = L->task_alloc_pages[LUA_ALLOC_TABLE_POOL];
   if (!taskpageavailable(page)) return 0;
   count = taketablerun(page, count, run);
   luaMP_setrange(page->trace_slots, run->first, count);
@@ -1349,7 +1360,8 @@ static LuaAllocPage *refill (lua_State *L, unsigned blockbytes, unsigned pool,
   ** chunks, not OS mappings: reserving 4 KiB per cold coroutine/class strands
   ** most of a small public heap. Always fit at least two complete blocks. */
   size_t minimum = LUA_ALLOC_PAGE_HEADER +
-    2 * (sizeof(LuaAllocBlock) + blockbytes + finalizerbytes(blockbytes, pool));
+    2 * (sizeof(LuaAllocBlock) + blockbytes + slotmetadata(blockbytes, pool));
+  if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
   size_t bytes;
   if (minimum < ALLOC_PAGE_MIN) minimum = ALLOC_PAGE_MIN;
   bytes = growcache(L, allocationcache(L), pool, minimum,
@@ -1462,7 +1474,8 @@ static void *allocatepooled (lua_State *L, size_t size, unsigned blockbytes,
                              unsigned pool, int emergency) {
   LuaAllocPage *page = *cachepage(allocationcache(L), pool);
   LuaAllocBlock *block = page != NULL ? takeblock(page) : NULL;
-  lua_assert(size <= blockbytes);
+  lua_assert(size <= blockbytes ||
+             (pool == LUA_ALLOC_TABLE_POOL && size == LUA_TABLE_BARE_BYTES));
   if (block == NULL) {
     page = refill(L, blockbytes, pool, emergency);
     if (page == NULL) return NULL;
@@ -1473,13 +1486,13 @@ static void *allocatepooled (lua_State *L, size_t size, unsigned blockbytes,
   return block + 1;
 }
 
-void *luaM_trycachedobject (lua_State *L, size_t size) {
+l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
   LuaAllocPage *page;
   LuaAllocBlock *block;
   if (size > LUA_ALLOC_MAX) return NULL;
   page = *cachepage(allocationcache(L), luaMP_sizeclass(size));
   if (page == NULL || !luaMP_haslocal(page) ||
-      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
+      (collectable && __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0))
     return NULL;
   block = takeblock(page);
   lua_assert(block != NULL);
@@ -1487,10 +1500,20 @@ void *luaM_trycachedobject (lua_State *L, size_t size) {
   return block + 1;
 }
 
+void *luaM_trycachedobject (lua_State *L, size_t size) {
+  return trycachedblock(L, size, 1);
+}
+
+void *luaM_trycachedbytes (lua_State *L, size_t size) {
+  void *block = trycachedblock(L, size, 0);
+  if (block != NULL) L->gc_check_pending = 1;
+  return block;
+}
+
 /* Reserve a range without publishing headers or polling. */
 unsigned luaM_trycachedtablerun (lua_State *L, unsigned count, LuaTableRun *run) {
   LuaAllocPage *page =
-    *cachepage(allocationcache(L), luaMP_sizeclass(LUA_TABLE_BARE_BYTES));
+    *cachepage(allocationcache(L), LUA_ALLOC_TABLE_POOL);
   if (page == NULL || !luaMP_haslocal(page) ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
     return 0;
@@ -1502,6 +1525,8 @@ unsigned luaM_trycachedtablerun (lua_State *L, unsigned count, LuaTableRun *run)
 
 static void *allocateblock (lua_State *L, size_t size, int tag,
                             unsigned poolbase, int emergency) {
+  if (tag == LUA_TTABLE && size == LUA_TABLE_BARE_BYTES)
+    return allocatepooled(L, size, sizeof(Table), LUA_ALLOC_TABLE_POOL, emergency);
   if (size <= LUA_ALLOC_MAX) {
     unsigned bin = luaMP_sizeclass(size);
     return allocatepooled(L, size, cast_uint(luaMP_binbytes(bin)),

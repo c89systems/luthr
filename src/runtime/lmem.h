@@ -135,6 +135,8 @@ LUAI_FUNC void *luaM_resizecontrol (lua_State *L, void *block, size_t osize,
 LUAI_FUNC void *luaM_tryalloc (lua_State *L, size_t size);
 /* Bounded allocation from an admitted owner's enrolled page. */
 LUAI_FUNC void *luaM_trycachedobject (lua_State *L, size_t size);
+/* Bounded allocation for backing bytes, with no collector header. */
+LUAI_FUNC void *luaM_trycachedbytes (lua_State *L, size_t size);
 LUAI_FUNC void *luaM_allocframes (lua_State *L, size_t size);
 /* A capacity query or opportunistic shrink may fail without emergency GC. */
 LUAI_FUNC void *luaM_allocstack (lua_State *L, size_t size, int emergency);

@@ -1072,11 +1072,12 @@ void luaC_waittrace (lua_State *L) {
 /* A packed weak stamp has fewer bits than the trace epoch. On wrap,
 ** invalidate old caches at the existing quiescent trace boundary. */
 static void resetweakstamps (global_State *g) {
-  unsigned last = luaMP_sizeclass(LUA_TABLE_INLINE_LIMIT);
   unsigned pool;
-  for (pool = luaMP_sizeclass(sizeof(Table)); pool <= last; pool++) {
+  for (pool = luaMP_sizeclass(sizeof(Table)); pool < LUA_ALLOC_BINS; pool++) {
     LuaAllocPage *page;
-    size_t stride = sizeof(LuaAllocBlock) + luaMP_binbytes(pool);
+    size_t blockbytes = luaMP_binbytes(pool);
+    size_t stride = sizeof(LuaAllocBlock) + blockbytes;
+    if (blockbytes > LUA_TABLE_INLINE_LIMIT) continue;
     for (page = g->sweep_pages[pool]; page != NULL; page = page->sweep_next) {
       size_t offset, limit = luaMP_slotend(page);
       if (page->state != LUA_PAGE_OPEN || page->sweep_epoch == 0) continue;

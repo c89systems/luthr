@@ -552,7 +552,9 @@ static char *hashbase (Node *nodes) {
 /* A displaced inline image stays allocated with its owner. Existing readers
 ** can validate their layout sequence even after the owner resizes. */
 static int separate (const Table *owner, const void *base) {
-  return cast(uintptr_t, base) - cast(uintptr_t, owner + 1) >= owner->inline_bytes;
+  return cast(uintptr_t, base) - cast(uintptr_t, owner + 1) >= owner->inline_bytes &&
+    (owner->inline_bytes != LUA_TABLE_FIRST_BYTES ||
+     base != luaH_firstarray(owner) - 1);
 }
 
 static void freepart (lua_State *L, void *part, size_t bytes, int private) {
@@ -2199,7 +2201,9 @@ l_sinline Table *createtable (lua_State *L, unsigned asize, unsigned hsize,
   if (bytes != 0) {
     char *storage = cast_charp(t + 1);
     if (asize != 0) {
-      t->arraydata = cast(uintptr_t, cast(Value *, storage) + asize);
+      Value *array = bytes == LUA_TABLE_FIRST_BYTES
+        ? luaH_firstarray(t) : cast(Value *, storage) + asize;
+      t->arraydata = cast(uintptr_t, array);
       t->asize = asize;
       arraycapacity(luaH_array(t)) = asize;
       luaH_setarrayhint(luaH_array(t), asize / 2u);
@@ -4553,6 +4557,58 @@ static int __attribute__((noinline)) trypositiveinteger (
   return cell != NULL && luaH_samelayout(table, layout) && luaH_casarrayinteger(cell, value);
 }
 
+l_sinline int virginarray (Table *table, uint64_t sequence) {
+  return __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) == sequence &&
+    __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) == 0 &&
+    __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) == &luaH_dummynode &&
+    __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
+    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES));
+}
+
+/* Build the first array image while its layout is reserved. The loop has
+** only scalar writes, and taking a cached backing block cannot park. */
+static unsigned fillfirstindices (lua_State *L, Table *table, unsigned count,
+                                   int shared) {
+  enum { size = LUA_SHARED_INTEGER_ARRAY_MIN };
+  size_t bytes = concretesize(size);
+  int task = !shared && luaC_tasktable(table);
+  int reservation;
+  Value *backing, *array;
+  unsigned i;
+  if (task && !luaC_tasktableeligible(L, bytes)) return 0;
+  backing = luaM_trycachedbytes(L, bytes);
+  if (backing == NULL) return 0;
+  reservation = luaA_tryscan(L, obj2gco(table));
+  if (reservation == 0 || !virginarray(table, 1) || !luaH_strongaccess(L, table)) {
+    if (reservation != 0) luaA_endscan(L, obj2gco(table), reservation);
+    luaM_free_(L, backing, bytes);
+    return 0;
+  }
+  array = backing + size;
+  if (count > size) count = size;
+  luaA_mutabletable(L, table);
+  if (task) luaC_taskbacking(L, table, bytes);
+  arraycapacity(array) = size;
+  luaH_setarrayhint(array, count);
+  if (shared) {
+    for (i = 0; i < size; i++)
+      luaH_integercell(array, i)->i = i < count ? cast(lua_Integer, i + 1)
+                                                 : LUA_PART_EMPTY;
+    memset(arraytag(array, 0), LUA_VEMPTY, size);
+    __atomic_fetch_or(&table->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
+  }
+  else {
+    for (i = 0; i < count; i++) arrayval(array, i)->i = cast(lua_Integer, i + 1);
+    memset(arraytag(array, 0), LUA_VNUMINT, count);
+    memset(arraytag(array, count), LUA_VEMPTY, size - count);
+  }
+  __atomic_store_n(&table->arraydata, cast(uintptr_t, array), __ATOMIC_RELEASE);
+  __atomic_store_n(&table->asize, size, __ATOMIC_RELEASE);
+  if (task) luaC_taskresize(L, table, cast(l_mem, bytes));
+  luaA_endscan(L, obj2gco(table), reservation);
+  return count;
+}
+
 /* Reuse the packed prefix address while installing individual values.
 ** Each CAS still orders the store against freezing and sealing its cell.
 ** An owned prefix stops before it would remove a collector edge. */
@@ -4562,6 +4618,11 @@ unsigned luaH_fillindices (lua_State *L, Table *table, lua_Integer key,
   unsigned i, first;
   LuaArrayBorrow block;
   if (!luaH_sharedwriteallowed(L, table)) return 0;
+  if (key == 1 && virginarray(table, 0)) {
+    uintptr_t owner = luaA_resolveowner(sharing);
+    if (owner == LUA_OBJECT_SHARED || owner == cast(uintptr_t, L))
+      return fillfirstindices(L, table, count, owner == LUA_OBJECT_SHARED);
+  }
   if (sharing == cast(uintptr_t, L)) {
     Value *array;
     unsigned index = arrayindex(key);
@@ -5226,14 +5287,6 @@ int luaH_trytasksetshort (lua_State *L, Table *t, uint64_t state,
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
   return 1;
-}
-
-l_sinline int virginarray (Table *table, uint64_t sequence) {
-  return __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) == sequence &&
-    __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) == 0 &&
-    __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) == &luaH_dummynode &&
-    __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
-    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES));
 }
 
 l_sinline int firstscalarcandidate (const Table *table, const TValue *key,

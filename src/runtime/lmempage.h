@@ -5,6 +5,7 @@
 #include "lua.h"
 #include "llimits.h"
 #include "lexec.h"
+#include "lobject.h"
 #include <stdint.h>
 
 struct global_State;
@@ -206,6 +207,7 @@ LUAI_FUNC void luaMC_notify (LuaCacheBorrow *borrow);
 #define LUA_ALLOC_MAX 512
 #define LUA_ALLOC_USERDATA_MAX 2048
 #define LUA_ALLOC_PAGE_MAX 65536
+#define LUA_TABLE_PAGE_INLINE 16
 
 l_sinline unsigned luaMP_slotindex (const LuaAllocPage *page,
                                     const LuaAllocBlock *block) {
@@ -229,9 +231,19 @@ l_sinline uint64_t *luaMP_finalizerstamp (LuaAllocPage *page,
          luaMP_slotindex(page, block);
 }
 
+/* The first array cells follow the finalizer tickets. Empty rows can share
+** cache lines with the next header without touching this part of the page. */
+l_sinline Value *luaMP_tablearray (const LuaAllocPage *page,
+                                    const LuaAllocBlock *block) {
+  size_t base = luaMP_slotend(page) + page->capacity * sizeof(uint64_t);
+  lua_assert(page->pool == LUA_ALLOC_TABLE_POOL);
+  return cast(Value *, cast_charp(page) + base +
+                luaMP_slotindex(page, block) * LUA_TABLE_PAGE_INLINE);
+}
+
 l_sinline size_t luaMP_binbytes (unsigned bin) {
   static const unsigned short sizes[LUA_ALLOC_BINS] =
-    {16, 32, 64, 96, 112, 128, 160, 192, 256, 288, LUA_ALLOC_MAX};
+    {16, 32, 64, 96, 112, 128, 160, 192, 256, 288, LUA_ALLOC_MAX, sizeof(Table)};
   lua_assert(bin < LUA_ALLOC_BINS);
   return sizes[bin];
 }

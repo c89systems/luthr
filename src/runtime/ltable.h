@@ -8,6 +8,7 @@
 #define ltable_h
 
 #include <pthread.h>
+#include "lmempage.h"
 #include "lobject.h"
 
 #define gnode(t,i)	(&(t)->node[i])
@@ -755,7 +756,11 @@ LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 #define LUA_TABLE_FIRST_BYTES (sizeof(Value) + LUA_ARRAY_HEADER_BYTES + 1)
 #define LUA_TABLE_BARE_BYTES (sizeof(Table) + LUA_TABLE_FIRST_BYTES)
 
-l_sinline Value *luaH_firstarray (Table *table) {
+l_sinline Value *luaH_firstarray (const Table *table) {
+  if (table->inline_bytes == LUA_TABLE_FIRST_BYTES) {
+    const LuaAllocBlock *block = cast(const LuaAllocBlock *, table) - 1;
+    return luaMP_tablearray(luaMP_page(block), block) + 1;
+  }
   return cast(Value *, table + 1) + 1;
 }
 

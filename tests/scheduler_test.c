@@ -3371,7 +3371,6 @@ static int nursery_recycled_page(lua_State *L) {
 
 static void nursery_recycled_pages(struct fixture *f, int generational) {
   const LuaAllocPage *page;
-  unsigned pool = luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
   init(f, 1);
   managed(f->main, "recycled_page", nursery_recycled_page);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
@@ -3381,7 +3380,7 @@ static void nursery_recycled_pages(struct fixture *f, int generational) {
                                  "assert(#rows==50000)") == LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   lua_gc(f->main, LUA_GCRESTART);
-  page = G(f->main)->allocation_spare[pool];
+  page = G(f->main)->allocation_spare[LUA_ALLOC_TABLE_POOL];
   require(page != NULL);
   for (size_t i = 0;
        page != NULL && i < sizeof(f->swept_pages) / sizeof(f->swept_pages[0]);
@@ -3391,14 +3390,27 @@ static void nursery_recycled_pages(struct fixture *f, int generational) {
   submit(f, 0,
          "local rows={}; for i=1,8192 do rows[i]={} end; "
          "assert(recycled_page(rows)); "
-         "rows[512][1]=42; rows[513].answer=43; "
-         "recycled_rows=rows; return #rows",
+         "rows[512][1]=42; rows[512][2]=rows[513]; rows[513].answer=43; "
+         "recycled_rows=rows; "
+         "local function fill(t) for i=1,5 do t[i]=i end end; "
+         "local own={}; fill(own); assert(#own==5 and own[6]==nil); "
+         "local shared={}; recycled_array=shared; fill(shared); "
+         "local edits=0; local special=setmetatable({}, "
+         "  {__newindex=function() edits=edits+1 end}); "
+         "fill(special); assert(edits==5 and next(special)==nil); "
+         "return #rows",
          0);
   require(collect(f, 0, LUA_OK) == 8192);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(luaL_dostring(
               f->main, "local rows=recycled_rows; assert(#rows==8192); "
                        "assert(rows[512][1]==42 and rows[513].answer==43); "
+                       "assert(rows[512][2]==rows[513]); "
+                       "local one=table.create(1); assert(next(one)==nil); "
+                       "one[1]=rows[512]; one[2]=rows[513]; "
+                       "assert(one[1]==rows[512] and one[2]==rows[513]); "
+                       "local a=recycled_array; assert(#a==5 and a[6]==nil); "
+                       "for i=1,5 do assert(a[i]==i) end; "
                        "for i=2,#rows do assert(rows[i]~=rows[i-1]); "
                        "  if i~=512 and i~=513 then assert(next(rows[i])==nil) "
                        "  end end") == LUA_OK);

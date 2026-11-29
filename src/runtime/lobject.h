@@ -891,7 +891,7 @@ enum {
 typedef struct Table {
   CommonHeader;
   lu_byte flags;  /* 1<<p means tagmethod(p) is not present */
-  lu_byte inline_bytes;  /* immutable tail allocation, retained across resize */
+  lu_byte inline_bytes;  /* backing bytes retained across resize */
   unsigned int asize;  /* number of slots in 'array' array */
   uintptr_t sharing;
   uint64_t sequence;
