@@ -37,13 +37,26 @@ static struct {
   int installed;
 } new_rows;
 static unsigned nursery_batches, nursery_batch_polls;
+static struct {
+  lua_State *writer;
+  lua_Integer missed, resumed;
+} row_retry;
 
-unsigned __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
-                                   StkId);
-unsigned __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
-                                   unsigned count, StkId result) {
-  unsigned added = __real_luaH_fillnewtables(L, table, key, count, result);
-  if (added != 0 && luaC_tasktable(table)) {
+int __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
+                              StkId);
+int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
+                              unsigned count, StkId result) {
+  int added;
+  if (L == row_retry.writer && key >= 4 && count >= 4) {
+    if (row_retry.missed == 0) {
+      row_retry.missed = key;
+      return 0;
+    }
+    if (row_retry.resumed == 0)
+      row_retry.resumed = key;
+  }
+  added = __real_luaH_fillnewtables(L, table, key, count, result);
+  if (added > 0 && luaC_tasktable(table)) {
     __atomic_fetch_add(&nursery_batches, 1, __ATOMIC_RELAXED);
     if (L->poll_remaining == 1)
       __atomic_fetch_add(&nursery_batch_polls, 1, __ATOMIC_RELAXED);
@@ -613,12 +626,16 @@ static void check_private_table_batch(lua_State *L) {
   lua_pushinteger(worker, count);
   __atomic_store_n(&nursery_batches, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&nursery_batch_polls, 0, __ATOMIC_RELAXED);
+  row_retry.writer = worker;
+  row_retry.missed = row_retry.resumed = 0;
   require(luaSC_submit(&scheduler, &task, worker, 1) == 0);
   luaSC_wait(&task);
+  row_retry.writer = NULL;
   require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
   require(status == LUA_OK && results == 1 && lua_rawlen(L, -1) == count);
   require(__atomic_load_n(&nursery_batches, __ATOMIC_RELAXED) > 0);
   require(__atomic_load_n(&nursery_batch_polls, __ATOMIC_RELAXED) > 0);
+  require(row_retry.missed > 0 && row_retry.resumed == row_retry.missed + 1);
   for (int i = 1; i <= count; ++i) {
     require(lua_rawgeti(L, -1, i) == LUA_TTABLE);
     require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == i);

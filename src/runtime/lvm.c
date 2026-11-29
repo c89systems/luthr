@@ -1608,12 +1608,14 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
 ** one reservation. The loop counter and any temporary slot describe
 ** exactly the completed prefix on every exit. */
 static const Instruction *__attribute__((noinline))
-filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words) {
+filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words,
+               int *retry) {
   unsigned cost = words == 2 ? 2 : 3;
   StkId loop = base + GETARG_A(body[words - 1]);
   const TValue *parent = s2v(base + GETARG_A(body[words - 2]));
   lua_Unsigned remaining;
-  unsigned count, added, budget;
+  unsigned count, budget, completed;
+  int added;
   lua_Integer index;
   if (!ttistable(parent) || !ttisinteger(s2v(loop)) ||
       !ttisinteger(s2v(loop + 1)) || ivalue(s2v(loop + 1)) != 1 ||
@@ -1625,23 +1627,30 @@ filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words
   count = budget / cost;
   if (count > LUA_TABLE_FILL_BATCH) count = LUA_TABLE_FILL_BATCH;
   if (remaining < count) count = cast_uint(remaining) + 1;
-  if (count < 2) return NULL;
+  if (count < 2) {
+    *retry = 1;
+    return NULL;
+  }
   if (words == 2)
     added = luaH_fillindices(L, hvalue(parent), index, count);
   else
     added = luaH_fillnewtables(L, hvalue(parent), index, count,
                                base + GETARG_A(body[0]));
-  if (added == 0) return NULL;
+  if (added <= 0) {
+    *retry = added == 0;
+    return NULL;
+  }
+  completed = cast_uint(added);
   /* Task allocation can schedule an earlier poll for its nursery. */
   if (L->poll_remaining == budget)
-    L->poll_remaining -= added * cost - 1;  /* vmfetch charged one */
-  if (remaining < added) {
+    L->poll_remaining -= completed * cost - 1;  /* vmfetch charged one */
+  if (remaining < completed) {
     chgivalue(s2v(loop), 0);
-    chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, added - 1)));
+    chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, completed - 1)));
     return body + words;
   }
-  chgivalue(s2v(loop), l_castU2S(remaining - added));
-  chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, added)));
+  chgivalue(s2v(loop), l_castU2S(remaining - completed));
+  chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, completed)));
   return body;
 }
 
@@ -2004,15 +2013,19 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     if (l_unlikely(trap || gethookmask(L)))
       goto ordinaryloop;
     if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS)) {
+      int retry = (site->flags & LUA_LOOP_FILL_INTS) != 0;
       if (ci->u.l.captures == 0) {
-        const Instruction *resume = filltableloop(L, base, ip, site->words);
+        const Instruction *resume = filltableloop(L, base, ip, site->words,
+                                                  &retry);
         if (resume != NULL) {
           pc = resume;
           updatetrap(ci);
           vmbreak;
         }
       }
-      if (site->flags & LUA_LOOP_FILL_INTS) goto ordinaryloop;
+      /* A single ordinary iteration can grow the array or refill the
+      ** allocator. Retry the batch at the next back edge. */
+      if (retry) goto ordinaryloop;
     }
     control = GETARG_A(ip[site->words - 1]);
     if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;

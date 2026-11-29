@@ -1960,27 +1960,28 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
 
 /* Fill vacant array slots under one layout reservation. Rows use the
 ** receiver's ownership and nursery so creating them cannot seal a cohort.
-** A cache miss returns the prefix completed without a safepoint. */
-unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
-                              unsigned count, StkId result) {
-  unsigned index = arrayindex(key), added = 0;
+** Return the completed prefix, zero to retry after one ordinary iteration,
+** or -1 if this layout or slot requires a different loop path. */
+int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
+                        unsigned count, StkId result) {
+  unsigned index = arrayindex(key);
   uintptr_t sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
   int local = sharing == cast(uintptr_t, L);
-  int reservation;
+  int reservation, result_count = -1;
   lua_assert(count <= LUA_TABLE_FILL_BATCH);
   if (index == 0 ||
-      index > __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) ||
       (!local && sharing != LUA_OBJECT_SHARED) ||
       __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
-      !luaH_sharedwriteallowed(L, table)) return 0;
+      !luaH_sharedwriteallowed(L, table)) return -1;
+  if (index > __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE)) return 0;
   reservation = luaA_tryscan(L, obj2gco(table));
   if (reservation == 0) return 0;
   if (table->metatable == NULL && table->node == &luaH_dummynode &&
       !luaH_integerarray(table) && luaH_strongaccess(L, table) &&
       index <= table->asize) {
     GCObject *objects[LUA_TABLE_FILL_BATCH];
-    unsigned i, vacant = 0;
+    unsigned i, vacant = 0, added = 0;
     unsigned capacity = table->asize - index + 1;
     int task = local && luaC_tasktable(table);
     TValue value;
@@ -1988,9 +1989,11 @@ unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
     --index;
     while (vacant < count && tagisempty(*getArrTag(table, index + vacant)))
       ++vacant;
-    if (vacant != 0)
+    if (vacant != 0) {
       added = task ? luaC_trytasktables(L, objects, vacant)
                    : luaC_trycachedtables(L, objects, vacant, local);
+      result_count = cast_int(added);
+    }
     for (i = 0; i < added; ++i) {
       Table *row = gco2t(objects[i]);
       inittable(row, 0, sharing);
@@ -2004,7 +2007,7 @@ unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
     if (added != 0) { setobj2s(L, result, &value); }
   }
   luaA_endscan(L, obj2gco(table), reservation);
-  return added;
+  return result_count;
 }
 
 Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
