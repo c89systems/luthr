@@ -267,6 +267,7 @@ endfunction()
 
 set(integers_iterations 500000)
 set(independent_tables_iterations 5000)
+set(small_shared_arrays_iterations 384)
 set(mixed_records_iterations 25000)
 set(shared_table_iterations 10000)
 set(shared_hash_iterations 10000)
@@ -286,7 +287,7 @@ foreach(workload IN LISTS callback_workloads)
 endforeach()
 set(native_streaming_iterations 6000)
 set(native_records_iterations 6000)
-set(workloads integers independent_tables mixed_records shared_table shared_hash
+set(workloads integers independent_tables small_shared_arrays mixed_records shared_table shared_hash
     shared_growth shared_array_growth shared_sparse_growth shared_isolated_growth shared_reads closures
     allocation_gc ${callback_workloads} ${lua_applications})
 if(native_module)

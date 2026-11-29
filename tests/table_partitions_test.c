@@ -452,6 +452,37 @@ static int redirect_reserved_index(lua_State *L) {
   return 0;
 }
 
+static void check_initial_array_block(lua_State *L, int shared) {
+  lua_State *reader = L;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  if (shared) {
+    reader = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, reader, 1);
+  }
+  lua_gc(L, LUA_GCSTOP);
+  reject(L, 1, 1);
+  require(lua_rawlen(reader, 1) == 0);
+  put(L, 1, 1);
+  /* An unhinted table grows through the first block without another
+     allocation, whether the caller published it before starting or not. */
+  probe.deny_after = 1;
+  for (int i = 2; i <= LUA_SHARED_INTEGER_ARRAY_MIN; ++i)
+    put(L, i, i);
+  require(probe.deny_after == 1);
+  probe.deny_after = 0;
+  require(lua_rawlen(reader, 1) == LUA_SHARED_INTEGER_ARRAY_MIN);
+  for (int i = 1; i <= LUA_SHARED_INTEGER_ARRAY_MIN; ++i)
+    check(reader, i, i);
+  put(L, 2, LUA_MININTEGER);
+  check(reader, 2, LUA_MININTEGER);
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  check(reader, 1, 1);
+  check(reader, LUA_SHARED_INTEGER_ARRAY_MIN, LUA_SHARED_INTEGER_ARRAY_MIN);
+}
+
 static void check_reserved_array_blocks(lua_State *L) {
   const lua_Integer first = 8193, missing = 24577, redirected = 28673;
   lua_settop(L, 0);
@@ -1692,6 +1723,8 @@ int main(int argc, char **argv) {
   check_sparse_integer_ranges(L);
   check_isolated_integer_ranges(L);
   check_dense_allocation_failure(L);
+  check_initial_array_block(L, 0);
+  check_initial_array_block(L, 1);
   check_reserved_array_blocks(L);
   check_shared_dense_growth(L);
   check_integer_blocks(L);

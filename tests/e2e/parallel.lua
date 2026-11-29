@@ -43,6 +43,16 @@ local workloads={
     for i=1,n do sum=sum+rows[i].key+rows[i].value end
     return sum
   end,
+  small_shared_arrays=function(id)
+    local rows={}
+    shared[id]=rows
+    for j=1,n do
+      local row={}
+      rows[j]=row
+      for i=1,8 do row[i]=i end
+    end
+    return n
+  end,
   calendar_records=function(id)
     local second=id%60
     local first=os.date('!*t',leap_day+second)
@@ -272,11 +282,13 @@ end
 local work=assert(workloads[kind],'unknown workload')
 if kind=='independent_tables' or kind=='array_records' then total=total*3 end
 if kind=='mixed_records' then total=total*2 end
-if kind=='shared_reads' then total=n end
+if kind=='shared_reads' or kind=='small_shared_arrays' then total=n end
 if kind=='allocation_gc' or kind=='allocation_only' then total=total+n end
 local function prepare()
   if kind=='shared_reads' then
     shared.value=1
+  elseif kind=='small_shared_arrays' then
+    shared={}
   elseif kind=='mixed_records' then
     shared={}
     for id=1,tasks do
@@ -294,6 +306,16 @@ end
 local function verify()
   if kind=='calendar_records' then
     for id=1,tasks do checkdate(shared[id],id%60) end
+  elseif kind=='small_shared_arrays' then
+    for id=1,tasks do
+      local rows=shared[id]
+      assert(rawlen(rows)==n)
+      for j=1,n do
+        local row=rows[j]
+        assert(rawlen(row)==8)
+        for i=1,8 do assert(row[i]==i) end
+      end
+    end
   elseif kind=='shared_table' then
     for id=1,tasks do
       for i=1,n do assert(shared[(id-1)*n+i]==i) end

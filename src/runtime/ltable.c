@@ -1844,14 +1844,19 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
   int compact;
   int shared;
   lua_assert(luaH_hashdir(t->node) == NULL);
-  /* Start an unhinted private sequence with one small backing block. The
-  ** first key proves there are no hash entries to redistribute and growing
-  ** into the rest of the block needs only ordinary owner stores. */
+  /* Start a sequence with one small block. There are no entries to migrate.
+  ** Shared integer arrays start in the same format used for later growth. */
   if (t->node == &luaH_dummynode && t->asize == 0 && arraykey &&
-      ivalue(ek) == 1 && luaC_tasktable(t)) {
-    enum { SMALL_ARRAY = (64 - sizeof(LuaArrayHeader)) / (sizeof(Value) + 1) };
-    Value *array = resizearray(L, t, 0, SMALL_ARRAY, 0);
+      ivalue(ek) == 1) {
+    enum { SMALL_ARRAY = LUA_SHARED_INTEGER_ARRAY_MIN };
+    int packed = luaH_arrayintfits(value) &&
+      (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED);
+    Value *array = resizearray(L, t, 0, SMALL_ARRAY, packed);
     if (l_unlikely(array == NULL)) luaM_error(L);
+    if (packed) {
+      growintegerarray(t, NULL, 0, array, SMALL_ARRAY, 0);
+      __atomic_fetch_or(&t->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&t->arraydata, cast(uintptr_t, array), __ATOMIC_RELEASE);
     __atomic_store_n(&t->asize, SMALL_ARRAY, __ATOMIC_RELEASE);
     if (luaC_tasktable(t)) luaC_taskresize(L, t, cast(l_mem, concretesize(SMALL_ARRAY)));
