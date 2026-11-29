@@ -333,11 +333,13 @@ static int gettable (lua_State *L, TValue *dst, const TValue *table,
 ** the live cell. Layout changes or a frozen cell force ordinary indexing. */
 l_sinline Value *borrowedarraycell (Table *table, lua_Integer key,
                                     LuaArrayBorrow *borrow) {
-  if (borrow->table == table && l_castS2U(key) - borrow->index < borrow->size &&
-      luaH_samelayout(table, borrow->layout))
-    return borrow->first - (l_castS2U(key) - borrow->index);
-  if (!luaH_borrowarray(table, key, borrow)) return NULL;
-  return borrow->first - (l_castS2U(key) - borrow->index);
+  lua_Unsigned offset;
+  if ((borrow->table != table || l_castS2U(key) - borrow->index >= borrow->size ||
+       !luaH_samelayout(table, borrow->layout)) &&
+      !luaH_borrowarray(table, key, borrow))
+    return NULL;
+  offset = l_castS2U(key) - borrow->index;
+  return borrow->first - (borrow->transposed ? luaH_stripeoffset(cast_uint(offset)) : offset);
 }
 
 static int getloopindex (lua_State *L, TValue *dst, const TValue *table,
@@ -568,8 +570,9 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
                                      unsigned key, unsigned value, int write,
                                      const TValue *constant) {
   unsigned borrow = arrayborrowoffset(site);
-  unsigned char *misses[11], **miss = misses, *done;
+  unsigned char *misses[11], **miss = misses, *linear, *done;
   _Static_assert(sizeof(Value) == 8, "packed cells are addressed by qword");
+  _Static_assert(LUA_ARRAY_LANES == 8, "the packed prefix swaps two three-bit fields");
   _Static_assert(LUA_TABLE_WRITER_GROUP_MASK < INT32_MAX,
                  "the layout mask sign extends from an immediate");
   _Static_assert(LUA_PART_FROZEN + 1 == LUA_ARRAY_SEALED,
@@ -592,7 +595,7 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.index] */
   word(e, borrow + offsetof(LuaArrayBorrow, index));
   emit(e, 0x48, 0x29, 0xca);  /* sub rdx, rcx */
-  emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.size] */
+  emit(e, 0x0f, 0xb7, 0x8c, 0x24);  /* movzx ecx, word [rsp + borrow.size] */
   word(e, borrow + offsetof(LuaArrayBorrow, size));
   emit(e, 0x48, 0x39, 0xca);  /* cmp rdx, rcx */
   *miss++ = branch(e, ABOVE_EQUAL);
@@ -616,6 +619,16 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
     *miss++ = branch(e, NOT_EQUAL);
   }
 
+  emit(e, 0x80, 0xbc, 0x24);  /* cmp byte [rsp + borrow.transposed], 0 */
+  word(e, borrow + offsetof(LuaArrayBorrow, transposed));
+  emit(e, 0);
+  linear = branch(e, EQUAL);
+  emit(e, 0x89, 0xd1,         /* mov ecx, edx */
+          0x83, 0xe2, 7,      /* and edx, 7 */
+          0xc1, 0xe2, 3,      /* shl edx, 3 */
+          0xc1, 0xe9, 3,      /* shr ecx, 3 */
+          0x09, 0xca);        /* or edx, ecx */
+  linkbranch(e, linear, e->next);
   emit(e, 0x48, 0x8b, 0xbc, 0x24);  /* mov rdi, [rsp + borrow.first] */
   word(e, borrow + offsetof(LuaArrayBorrow, first));
   emit(e, 0x48, 0xf7, 0xda);  /* neg rdx */

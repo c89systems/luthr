@@ -672,7 +672,9 @@ typedef struct LuaArrayBorrow {
   Table *table;
   Value *first;
   uint64_t layout;
-  unsigned index, size;
+  unsigned index;
+  unsigned short size;
+  lu_byte transposed;
 } LuaArrayBorrow;
 
 l_sinline size_t luaH_hashcellstride (unsigned count) {
@@ -844,6 +846,10 @@ enum { LUA_SHARED_INTEGER_ARRAY_MIN = 8 };
 
 enum { LUA_ARRAY_LANES = 8, LUA_ARRAY_STRIPE = LUA_ARRAY_LANES * LUA_ARRAY_LANES };
 
+l_sinline unsigned luaH_stripeoffset (unsigned offset) {
+  return (offset % LUA_ARRAY_LANES) * LUA_ARRAY_LANES + offset / LUA_ARRAY_LANES;
+}
+
 /* Transpose each complete group of eight cache lines. Writers to adjacent
 ** logical indices can then update separate lines without padding every cell.
 ** The last partial group keeps its ordinary order. */
@@ -851,8 +857,7 @@ l_sinline Value *luaH_integercell (Value *array, unsigned index) {
   unsigned within = index % LUA_ARRAY_STRIPE;
   unsigned start = index - within;
   if (arrayheader(array)->size - start >= LUA_ARRAY_STRIPE)
-    index = start + (within % LUA_ARRAY_LANES) * LUA_ARRAY_LANES +
-                    within / LUA_ARRAY_LANES;
+    index = start + luaH_stripeoffset(within);
   return arrayval(array, index);
 }
 

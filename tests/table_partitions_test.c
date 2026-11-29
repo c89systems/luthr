@@ -1047,6 +1047,13 @@ static void check_integer_growth(lua_State *L) {
   require(luaH_integerarray(table));
   old = luaH_readarray(table);
   probe.denied_key = prefix + 1;
+  lua_pushvalue(L, 1);
+  lua_setglobal(L, "partial_prefix");
+  run(L, "local t=partial_prefix; local n=rawlen(t); local sum=0; "
+         "for i=1,n do t[i]=t[i]+1 end; "
+         "for i=n,1,-1 do sum=sum+t[i]; t[i]=t[i]-1 end; "
+         "assert(sum==n*(n+3)//2 and rawlen(t)==n and t[n+1]==nil); "
+         "partial_prefix=nil");
   lua_pushcfunction(L, reject_block_change);
   lua_pushvalue(L, 1);
   require(lua_pcall(L, 1, 0, 0) == LUA_ERRMEM);

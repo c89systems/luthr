@@ -2988,9 +2988,12 @@ l_sinline Value *packedpartcell (const Table *table, unsigned index) {
 }
 
 int luaH_borrowarray (Table *table, lua_Integer key, LuaArrayBorrow *borrow) {
-  unsigned index = arrayindex(key), capacity, size = 1;
+  unsigned index = arrayindex(key), capacity, size;
   uint64_t layout;
   Value *array, *first;
+  lu_byte transposed = 0;
+  _Static_assert(LUA_PART_BLOCK_SIZE <= USHRT_MAX &&
+                   LUA_ARRAY_STRIPE <= USHRT_MAX, "borrow size holds a full block");
   if (index == 0 ||
       !(__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED))
     return 0;
@@ -2999,8 +3002,15 @@ int luaH_borrowarray (Table *table, lua_Integer key, LuaArrayBorrow *borrow) {
   array = luaH_readarray(table);
   capacity = luaH_arraycapacity(array);
   if (index <= capacity) {
+    unsigned start = (index - 1) / LUA_ARRAY_STRIPE * LUA_ARRAY_STRIPE;
     if (!(layout & LUA_TABLE_INTEGER_ARRAY)) return 0;
-    first = luaH_integercell(array, index - 1);
+    index = start + 1;
+    first = arrayval(array, start);
+    size = capacity - start;
+    if (size >= LUA_ARRAY_STRIPE) {
+      size = LUA_ARRAY_STRIPE;
+      transposed = 1;
+    }
   }
   else {
     unsigned offset;
@@ -3017,7 +3027,8 @@ int luaH_borrowarray (Table *table, lua_Integer key, LuaArrayBorrow *borrow) {
     }
   }
   if (!luaH_samelayout(table, layout)) return 0;
-  *borrow = (LuaArrayBorrow){table, first, layout, index, size};
+  *borrow = (LuaArrayBorrow){table, first, layout, index, cast(unsigned short, size),
+                             transposed};
   return 1;
 }
 
