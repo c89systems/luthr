@@ -16,6 +16,14 @@ LUAI_FUNC int luaH_trygetsharedint (lua_State *, Table *, lua_Integer,
                                     TValue *, lu_byte *);
 LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
                                          TValue *, lu_byte *);
+typedef struct LuaNamedBorrow {
+  const Node *nodes;
+  const Node *node;
+  uint64_t layout;
+} LuaNamedBorrow;
+
+LUAI_FUNC int luaH_trygetloophash (lua_State *, Table *, TString *, TValue *,
+                                  lu_byte *, LuaNamedBorrow *);
 /* Caller holds managed admission or a shared read ticket. Only a strong,
 ** present field succeeds. */
 LUAI_FUNC int luaH_readsharedname (lua_State *, Table *, const char *, size_t,

@@ -5940,7 +5940,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
     global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
     lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
-    int cells, LuaPointerRead *hint) {
+    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
                                                : hashmod(size, hash);
@@ -5961,6 +5961,8 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
                                    part != NULL ? 0 : layout)) ||
           !samepartversion(table, layout, part, revision)) return 0;
       *tag = luaH_hashvalue(&value, result);
+      if (borrow != NULL && !isempty(&value) && !iscollectable(&value))
+        *borrow = (LuaNamedBorrow){nodes, node, layout};
       if (writer != NULL && !tagisempty(*tag) && !(before & 1) &&
           luaH_samerow(writer, before)) {
         *hint = (LuaPointerRead){.table = cast(uintptr_t, table),
@@ -5991,20 +5993,20 @@ static int __attribute__((noinline)) readshortpart (
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, part, revision, 0, NULL);
+                          key->hash, result, tag, layout, part, revision, 0, NULL, NULL);
 }
 
 /* Keep the compact decoder outside readers of ordinary hash storage. */
 static int __attribute__((noinline)) readshortcells (
     global_State *g, Table *table, Node *nodes, TString *key, TValue *result,
-    lu_byte *tag, uint64_t layout) {
+    lu_byte *tag, uint64_t layout, LuaNamedBorrow *borrow) {
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, NULL, 0, 1, NULL);
+                          key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow);
 }
 
 l_sinline int __attribute__((always_inline)) readshortslot (
     global_State *g, lua_State *L, Table *table, TString *key, TValue *result,
-    lu_byte *tag, uint64_t *sequence) {
+    lu_byte *tag, uint64_t *sequence, LuaNamedBorrow *borrow) {
   Node *nodes;
   *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
@@ -6050,9 +6052,10 @@ l_sinline int __attribute__((always_inline)) readshortslot (
       return readshortpart(g, table, directory, key, result, tag, *sequence);
   }
   if ((*sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
-    return readshortcells(g, table, nodes, key, result, tag, *sequence);
+    return readshortcells(g, table, nodes, key, result, tag, *sequence, borrow);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, *sequence, NULL, 0, 0, NULL);
+                          key->hash, result, tag, *sequence, NULL, 0, 0, NULL,
+                          borrow);
 }
 
 /* Check the actual key and tag, even when reusing a slot after an opaque
@@ -6111,7 +6114,7 @@ int luaH_readshortstr (global_State *g, lua_State *L, Table *table, TString *key
                        TValue *result) {
   lu_byte tag;
   uint64_t sequence;
-  if (!readshortslot(g, L, table, key, result, &tag, &sequence)) return 0;
+  if (!readshortslot(g, L, table, key, result, &tag, &sequence, NULL)) return 0;
   if (tagisempty(tag)) setnilvalue(result);
   return 1;
 }
@@ -6401,7 +6404,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   if (part == NULL && L->strcache != NULL)
     hint = &L->strcache->pointer;
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision, 0, hint)) return 0;
+                        res, &tag, sequence, part, revision, 0, hint, NULL)) return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
 }
@@ -6483,7 +6486,18 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
                                 TValue *res, lu_byte *tag) {
   uint64_t sequence;
   lua_assert(strisinterned(key));
-  if (!readshortslot(G(L), L, t, key, res, tag, &sequence)) return 0;
+  if (!readshortslot(G(L), L, t, key, res, tag, &sequence, NULL)) return 0;
+  *tag = finishsharedread(L, t, res, *tag, sequence);
+  return 1;
+}
+
+/* Retain a flat scalar cell for the current admitted bytecode burst.
+** Its address must be dropped before the next safepoint. */
+int luaH_trygetloophash (lua_State *L, Table *t, TString *key,
+                         TValue *res, lu_byte *tag, LuaNamedBorrow *borrow) {
+  uint64_t sequence;
+  if (luaA_localtable(L, t)) return luaH_trygetshortstr(L, t, key, res, tag);
+  if (!readshortslot(G(L), L, t, key, res, tag, &sequence, borrow)) return 0;
   *tag = finishsharedread(L, t, res, *tag, sequence);
   return 1;
 }

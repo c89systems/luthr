@@ -4,6 +4,7 @@
 #include "ljit.h"
 #include "lscheduler.h"
 #include "ltable.h"
+#include "ltableaccess.h"
 #include "lualib.h"
 
 #include <errno.h>
@@ -43,6 +44,25 @@ static struct {
   lua_State *writer;
   lua_Integer missed, resumed;
 } row_retry;
+
+static struct {
+  lua_State *reader;
+  Table *marker;
+  int ready, updated;
+} captured_field;
+
+int __real_luaH_trygetloophash(lua_State *, Table *, TString *, TValue *,
+                               lu_byte *, LuaNamedBorrow *);
+int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
+                               TValue *result, lu_byte *tag,
+                               LuaNamedBorrow *borrow) {
+  if (L == captured_field.reader && table == captured_field.marker &&
+      !__atomic_exchange_n(&captured_field.ready, 1, __ATOMIC_ACQ_REL)) {
+    while (!__atomic_load_n(&captured_field.updated, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return __real_luaH_trygetloophash(L, table, key, result, tag, borrow);
+}
 
 int __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
                               StkId);
@@ -340,6 +360,76 @@ static void check_shared_hash_loop(lua_State *L) {
   require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   require(hash_polls == 900 && hash_reinsertions == 1);
   require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
+}
+
+static void *change_captured_field(void *thread) {
+  lua_State *L = thread;
+  int results;
+  while (!__atomic_load_n(&captured_field.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  require(lua_resume(L, NULL, 1, &results) == LUA_OK && results == 0);
+  __atomic_store_n(&captured_field.updated, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_captured_fields(lua_State *L) {
+  enum { STEPS = 2048 };
+  for (int mode = 2; mode <= 4; mode++) {
+    int results;
+    lua_Integer marked;
+    pthread_t change;
+    lua_State *reader, *writer;
+    const LClosure *closure;
+    lua_settop(L, 0);
+    require(luaL_dostring(
+                L, "local source,marker={},{}; source.value=1; marker.on=0; "
+                   "local fallback={__index={value=3}}; "
+                   "local replacement={value=4}; "
+                   "local function scan(n) "
+                   "  local sum,seen=0,0; "
+                   "  for i=1,n do "
+                   "    sum=sum+source.value; seen=seen+marker.on "
+                   "  end; return sum,seen "
+                   "end; "
+                   "local function update(mode) "
+                   "  if mode==2 then source.value=2 "
+                   "  elseif mode==3 then "
+                   "    source.value=nil; setmetatable(source,fallback) "
+                   "  else source=replacement end; marker.on=1 "
+                   "end; return scan,update,marker") == LUA_OK);
+    closure = lua_topointer(L, 1);
+    require(closure != NULL && closure->p->sizeloops == 1);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, STEPS);
+    lua_call(L, 1, 2);
+    require(lua_tointeger(L, -2) == STEPS && lua_tointeger(L, -1) == 0);
+    require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 2);
+    reader = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, reader, 1);
+    lua_pushinteger(reader, STEPS);
+    writer = lua_newthread(L);
+    lua_pushvalue(L, 2);
+    lua_xmove(L, writer, 1);
+    lua_pushinteger(writer, mode);
+    captured_field.reader = reader;
+    captured_field.marker = (Table *)lua_topointer(L, 3);
+    __atomic_store_n(&captured_field.ready, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&captured_field.updated, 0, __ATOMIC_RELAXED);
+    lua_gc(L, LUA_GCSTOP);
+    require(pthread_create(&change, NULL, change_captured_field, writer) == 0);
+    require(lua_resume(reader, L, 1, &results) == LUA_OK && results == 2);
+    require(pthread_join(change, NULL) == 0);
+    captured_field.reader = NULL;
+    captured_field.marker = NULL;
+    lua_gc(L, LUA_GCRESTART);
+    lua_gc(L, LUA_GCCOLLECT);
+    marked = lua_tointeger(reader, -1);
+    /* The iteration that observes the first marker already read its field. */
+    require(marked > 1 && marked <= STEPS);
+    require(lua_tointeger(reader, -2) == STEPS + (marked - 1) * (mode - 1));
+  }
 }
 
 enum {
@@ -2002,6 +2092,7 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
+    check_captured_fields(L);
   } else if (strcmp(argv[1], "shared_array_incremental") == 0 ||
              strcmp(argv[1], "shared_array_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC
