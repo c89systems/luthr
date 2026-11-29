@@ -599,7 +599,7 @@ set_target_properties(sharing_roots_test PROPERTIES C_STANDARD 99)
 target_compile_options(sharing_roots_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sharing_roots_test PRIVATE luthr_static)
 target_link_options(sharing_roots_test PRIVATE -Wl,--wrap=luaA_end)
-foreach(collector IN ITEMS incremental generational minor)
+foreach(collector IN ITEMS incremental generational minor strong_incremental strong_generational)
   add_test(NAME sharing_roots_${collector} COMMAND sharing_roots_test ${collector})
   set_tests_properties(sharing_roots_${collector} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)

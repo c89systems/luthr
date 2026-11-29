@@ -743,8 +743,8 @@ static int arrayintegercount (const Value *array, unsigned size, unsigned *used)
   return 1;
 }
 
-/* The payload becomes the complete value in integer mode. The old tags
-** contain no GC edges and stay unchanged until this backing retires. */
+/* The caller is the private producer or holds layout ownership. The old
+** tags contain no GC edges and stay unchanged until this backing retires. */
 void luaH_shareintegerarray (Table *table) {
   unsigned size = table->asize;
   Value *array;
@@ -770,7 +770,8 @@ void luaH_shareintegerarray (Table *table) {
     }
     __atomic_store_n(&mapped->i, value, __ATOMIC_RELEASE);
   }
-  lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
+  lua_assert((__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
+             !(__atomic_load_n(&table->sharing, __ATOMIC_RELAXED) & LUA_OBJECT_SHARED));
   __atomic_fetch_or(&table->sequence, LUA_TABLE_INTEGER_ARRAY, __ATOMIC_RELAXED);
 }
 
@@ -1957,18 +1958,19 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   return t;
 }
 
-/* These stores fill vacant array slots while one layout reservation excludes
-** replacement, metatable changes and other writers. Cached allocations
-** are born shared and need no nursery promotion. A cache miss returns the
-** completed prefix so the VM can execute the next iteration normally. */
+/* Fill vacant array slots under one layout reservation. Rows use the
+** receiver's ownership and nursery so creating them cannot seal a cohort.
+** A cache miss returns the prefix completed without a safepoint. */
 unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
                               unsigned count, StkId result) {
   unsigned index = arrayindex(key), added = 0;
+  uintptr_t sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
+  int local = sharing == cast(uintptr_t, L);
   int reservation;
   lua_assert(count <= LUA_TABLE_FILL_BATCH);
   if (index == 0 ||
       index > __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
+      (!local && sharing != LUA_OBJECT_SHARED) ||
       __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
       !luaH_sharedwriteallowed(L, table)) return 0;
@@ -1980,21 +1982,25 @@ unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
     GCObject *objects[LUA_TABLE_FILL_BATCH];
     unsigned i, vacant = 0;
     unsigned capacity = table->asize - index + 1;
+    int task = local && luaC_tasktable(table);
     TValue value;
     if (count > capacity) count = capacity;
     --index;
     while (vacant < count && tagisempty(*getArrTag(table, index + vacant)))
       ++vacant;
-    if (vacant != 0) added = luaC_trysharedtables(L, objects, vacant);
+    if (vacant != 0)
+      added = task ? luaC_trytasktables(L, objects, vacant)
+                   : luaC_trycachedtables(L, objects, vacant, local);
     for (i = 0; i < added; ++i) {
       Table *row = gco2t(objects[i]);
-      inittable(row, 0, LUA_OBJECT_SHARED);
+      inittable(row, 0, sharing);
       row->node = cast(Node *, &luaH_dummynode);
       sethvalue(L, &value, row);
-      luaC_tracevalue(L, &value);
+      if (!task) luaC_tracevalue(L, &value);
       obj2arr(table, index + i, &value);
-      luaC_barrierback(L, obj2gco(table), &value);
+      if (!task) luaC_barrierback(L, obj2gco(table), &value);
     }
+    if (task && added != 0) luaC_linktasktables(L, table, objects, added);
     if (added != 0) { setobj2s(L, result, &value); }
   }
   luaA_endscan(L, obj2gco(table), reservation);

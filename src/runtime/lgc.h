@@ -486,7 +486,12 @@ LUAI_FUNC int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
 LUAI_FUNC int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys);
 LUAI_FUNC int luaC_taskallocate (lua_State *L, GCObject *object, size_t bytes);
 LUAI_FUNC GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill);
-LUAI_FUNC unsigned luaC_trysharedtables (lua_State *L, GCObject **, unsigned);
+LUAI_FUNC unsigned luaC_trytasktables (lua_State *, GCObject **, unsigned);
+LUAI_FUNC unsigned luaC_tasktablebatch (lua_State *, unsigned);
+LUAI_FUNC void luaC_linktasktables (lua_State *, Table *, GCObject *const *,
+                                    unsigned);
+LUAI_FUNC unsigned luaC_trycachedtables (lua_State *L, GCObject **, unsigned,
+                                         int local);
 LUAI_FUNC GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC int luaC_tasktableeligible (lua_State *L, size_t bytes);
 LUAI_FUNC int luaC_taskpagefits (lua_State *L, size_t bytes);

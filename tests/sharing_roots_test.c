@@ -2,6 +2,7 @@
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lgc.h>
+#include <ltable.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,24 +73,32 @@ int main(int argc, char **argv) {
   struct timespec deadline;
   uint64_t epoch;
   unsigned i;
-  int minor;
+  int minor, strong;
   require(argc == 2 && L != NULL);
   minor = strcmp(argv[1], "minor") == 0;
-  lua_gc(L,
-         minor || strcmp(argv[1], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
+  strong = strncmp(argv[1], "strong_", 7) == 0;
+  lua_gc(L, minor || strstr(argv[1], "generational") ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
   probe.source = lua_newthread(L);
   lua_newtable(probe.source);
   probe.root = (GCObject *)lua_topointer(probe.source, 1);
-  lua_newtable(probe.source);
-  lua_pushliteral(probe.source, "v");
-  lua_setfield(probe.source, 2, "__mode");
-  lua_setmetatable(probe.source, 1);
+  if (!strong) {
+    lua_newtable(probe.source);
+    lua_pushliteral(probe.source, "v");
+    lua_setfield(probe.source, 2, "__mode");
+    lua_setmetatable(probe.source, 1);
+  }
   for (i = 1; i <= 2; i++) {
     unsigned slot = minor ? 3 - i : i;
-    lua_createtable(probe.source, 1, 0);
-    lua_pushinteger(probe.source, (lua_Integer)slot + 41);
-    lua_rawseti(probe.source, 2, 1);
+    unsigned width = strong ? LUA_SHARED_INTEGER_ARRAY_MIN : 1;
+    if (strong)
+      lua_newtable(probe.source);
+    else
+      lua_createtable(probe.source, 1, 0);
+    for (unsigned j = 1; j <= width; ++j) {
+      lua_pushinteger(probe.source, (lua_Integer)slot + 40 + j);
+      lua_rawseti(probe.source, 2, j);
+    }
     /* The final pending head is old, while its temporary successor is young.
      * A root descriptor alone cannot make an old head's edge visible to minors.
      */
@@ -105,6 +114,10 @@ int main(int argc, char **argv) {
   while (!probe.entered)
     require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
             0);
+  if (strong) {
+    require(probe.source->sharing_roots != NULL);
+    require(probe.source->sharing_roots->pending == NULL);
+  }
   require(pthread_mutex_unlock(&probe.mutex) == 0);
   epoch = G(L)->trace_epoch;
   for (i = 0; i < 64 && G(L)->trace_epoch - epoch < 3; i++) {
@@ -126,6 +139,15 @@ int main(int argc, char **argv) {
   require(probe.source->sharing_roots == NULL);
   for (i = 1; i <= 2; i++) {
     require(lua_rawgeti(probe.source, 1, (lua_Integer)i) == LUA_TTABLE);
+    if (strong) {
+      Table *row = (Table *)lua_topointer(probe.source, 2);
+      require(luaH_integerarray(row));
+      require(lua_rawgeti(probe.source, 2, LUA_SHARED_INTEGER_ARRAY_MIN) ==
+              LUA_TNUMBER);
+      require(lua_tointeger(probe.source, 3) ==
+              (lua_Integer)i + 40 + LUA_SHARED_INTEGER_ARRAY_MIN);
+      lua_pop(probe.source, 1);
+    }
     require(lua_rawgeti(probe.source, 2, 1) == LUA_TNUMBER);
     require(lua_tointeger(probe.source, 3) == (lua_Integer)i + 41);
     lua_pop(probe.source, 2);
@@ -134,7 +156,8 @@ int main(int argc, char **argv) {
   for (i = 0; i < 2; i++)
     lua_gc(L, LUA_GCCOLLECT);
   for (i = 1; i <= 2; i++) {
-    require(lua_rawgeti(probe.source, 1, (lua_Integer)i) == LUA_TNIL);
+    require(lua_rawgeti(probe.source, 1, (lua_Integer)i) ==
+            (strong ? LUA_TTABLE : LUA_TNIL));
     lua_pop(probe.source, 1);
   }
   lua_close(L);

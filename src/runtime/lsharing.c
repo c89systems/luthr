@@ -27,9 +27,9 @@ l_sinline void packrecordfield (Table *table, Value *payload, unsigned index,
   }
 }
 
-/* The owner is still the only mutator. During tracing leave the field image
-** intact for any scanner that sampled it, and retain the leaf before making
-** it reachable from another execution. */
+/* The owner is still the only mutator. During tracing leave record fields
+** intact for any scanner that sampled them. Packing an integer array keeps
+** its tag lane free of references for both layouts. */
 static int shareleaf (lua_State *L, Table *table) {
   enum { LEAF_SLOTS = 4 };
   Node *nodes = table->node;
@@ -52,15 +52,19 @@ static int shareleaf (lua_State *L, Table *table) {
     }
   }
   else {
-    if (table->asize > LEAF_SLOTS || luaH_hashdir(nodes) != NULL) return 0;
+    unsigned limit = nodes == &luaH_dummynode ? LUA_SHARED_INTEGER_ARRAY_MIN
+                                             : LEAF_SLOTS;
+    if (table->asize > limit || luaH_hashdir(nodes) != NULL) return 0;
     size = luaH_nodesize(nodes);
-    if (size > LEAF_SLOTS - table->asize) return 0;
+    if (size > limit - table->asize) return 0;
     for (i = 0; i < table->asize; i++)
       if (*getArrTag(table, i) & BIT_ISCOLLECTABLE) return 0;
     for (i = 0; i < size; i++)
       if (!isempty(gval(nodes + i)) && (iscollectable(gval(nodes + i)) ||
           (keyiscollectable(nodes + i) && !keyisshrstr(nodes + i))))
         return 0;
+    if (table->asize == LUA_SHARED_INTEGER_ARRAY_MIN)
+      luaH_shareintegerarray(table);
   }
   if (tracing) luaC_traceobject(L, obj2gco(table));
   __atomic_store_n(&table->sharing, LUA_OBJECT_SHARED, __ATOMIC_RELEASE);
@@ -72,7 +76,8 @@ int luaA_tryshareleaf (lua_State *L, Table *table) {
          shareleaf(L, table);
 }
 
-static void enqueue (lua_State *L, GCObject *object, GCObject **pending) {
+static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
+                      int strong) {
   uintptr_t *state;
   uintptr_t owner;
   if (object == NULL || (state = luaA_sharing(object)) == NULL) return;
@@ -82,6 +87,10 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending) {
   if ((object->tt == LUA_VTABLE && luaC_tasktable(gco2t(object))) ||
       luaC_taskuserdata(object))
     luaC_sealtask(L);
+  /* A strong edge keeps the leaf alive without a temporary queue link.
+  ** For a weak edge the pending list is also a root across ownership waits. */
+  if (strong && object->tt == LUA_VTABLE && shareleaf(L, gco2t(object)))
+    return;
   /* The queue is a temporary root even for a graph reached through weak edges.
   ** Table ownership resolves the current weak cutoff before enqueueing them. */
   luaC_tracepointer(L, object);
@@ -92,8 +101,9 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending) {
   *pending = object;
 }
 
-static void value (lua_State *L, const TValue *edge, GCObject **pending) {
-  if (iscollectable(edge)) enqueue(L, gcvalue(edge), pending);
+static void value (lua_State *L, const TValue *edge, GCObject **pending,
+                    int strong) {
+  if (iscollectable(edge)) enqueue(L, gcvalue(edge), pending, strong);
 }
 
 void luaA_share (lua_State *L, GCObject *object) {
@@ -114,7 +124,7 @@ void luaA_share (lua_State *L, GCObject *object) {
   roots.previous = L->sharing_roots;
   roots.pending = roots.current = NULL;
   L->sharing_roots = &roots;
-  enqueue(L, object, &roots.pending);
+  enqueue(L, object, &roots.pending, 0);
   while (roots.pending != NULL) {
     GCObject *current = roots.pending;
     uintptr_t *state = luaA_sharing(current);
@@ -129,7 +139,7 @@ void luaA_share (lua_State *L, GCObject *object) {
       /* Enqueue materialized an open binding before switching its storage. */
       TValue edge;
       luaF_loadshared(gco2upv(current), &edge);
-      value(L, &edge, &roots.pending);
+      value(L, &edge, &roots.pending, 1);
     }
     else {
       LuaObjectScope scope;
@@ -140,7 +150,8 @@ void luaA_share (lua_State *L, GCObject *object) {
           Table *table = gco2t(current);
           LuaRecordShape keys = luaH_recordshape(table->node);
           unsigned p, parts = luaH_hashparts(table);
-          enqueue(L, cast(GCObject *, table->metatable), &roots.pending);
+          int strong = table->metatable == NULL && luaH_strongaccess(L, table);
+          enqueue(L, cast(GCObject *, table->metatable), &roots.pending, 1);
           if (keys != 0) {
             uintptr_t tags = table->arraydata;
             Value *values = luaH_inlinerecordvalues(table);
@@ -148,22 +159,23 @@ void luaA_share (lua_State *L, GCObject *object) {
             for (i = 0; i < luaH_recordcount(keys); i++) {
               lu_byte tag = luaH_recordtag(tags, i);
               if (tag & BIT_ISCOLLECTABLE)
-                enqueue(L, values[i].gc, &roots.pending);
+                enqueue(L, values[i].gc, &roots.pending, strong);
               else packrecordfield(table, values + i, i, tag);
             }
             break;
           }
           for (i = 0; i < table->asize; i++)
             if (*getArrTag(table, i) & BIT_ISCOLLECTABLE)
-              enqueue(L, getArrVal(table, i)->gc, &roots.pending);
+              enqueue(L, getArrVal(table, i)->gc, &roots.pending, strong);
           if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
             luaH_shareintegerarray(table);
           for (p = 0; p < parts; ++p) {
             Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);
             for (; node < end; ++node) {
               if (!isempty(gval(node))) {
-                if (keyiscollectable(node)) enqueue(L, gckey(node), &roots.pending);
-                value(L, gval(node), &roots.pending);
+                if (keyiscollectable(node))
+                  enqueue(L, gckey(node), &roots.pending, strong);
+                value(L, gval(node), &roots.pending, strong);
               }
             }
           }
@@ -172,20 +184,20 @@ void luaA_share (lua_State *L, GCObject *object) {
         case LUA_VLCL: {
           LClosure *closure = gco2lcl(current);
           for (i = 0; i < closure->nupvalues; i++)
-            enqueue(L, cast(GCObject *, closure->upvals[i]), &roots.pending);
+            enqueue(L, cast(GCObject *, closure->upvals[i]), &roots.pending, 1);
           break;
         }
         case LUA_VCCL: {
           CClosure *closure = gco2ccl(current);
           for (i = 0; i < closure->nupvalues; i++)
-            value(L, &closure->upvalue[i], &roots.pending);
+            value(L, &closure->upvalue[i], &roots.pending, 1);
           break;
         }
         default: {
           Udata *userdata = gco2u(current);
-          enqueue(L, cast(GCObject *, userdata->metatable), &roots.pending);
+          enqueue(L, cast(GCObject *, userdata->metatable), &roots.pending, 1);
           for (i = 0; i < userdata->nuvalue; i++)
-            value(L, &userdata->uv[i].uv, &roots.pending);
+            value(L, &userdata->uv[i].uv, &roots.pending, 1);
           break;
         }
       }

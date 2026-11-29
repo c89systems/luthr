@@ -171,6 +171,18 @@ int luaC_tasktableeligible (lua_State *L, size_t bytes) {
   return nurseryopen(L) && taskspace(L, bytes);
 }
 
+unsigned luaC_tasktablebatch (lua_State *L, unsigned count) {
+  size_t used = L->task_nursery_bytes;
+  size_t capacity = taskcapacity(L);
+  size_t limit = used != 0 ? L->task_nursery_limit : TASK_NURSERY_START;
+  size_t room, until_poll;
+  if (!nurseryopen(L) || used >= capacity || used >= limit) return 0;
+  room = (capacity - used) / sizeof(Table);
+  until_poll = (limit - used - 1) / sizeof(Table) + 1;
+  if (room > until_poll) room = until_poll;
+  return count > room ? cast_uint(room) : count;
+}
+
 /* Limit fragmented private pages independently of the live payload. The
 ** mature allowance is granted only after a local scan finds survivors. */
 int luaC_taskpagefits (lua_State *L, size_t bytes) {
@@ -538,6 +550,23 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
   }
   else if (!tryretaintaskroot(L, value, 0)) return 0;
   return 1;
+}
+
+/* All children are newly created in this same nursery and have no edges. */
+void luaC_linktasktables (lua_State *L, Table *parent, GCObject *const *children,
+                          unsigned count) {
+  uint64_t state = luaC_tablestate(parent);
+  unsigned i;
+  lua_assert(luaC_tasktablestate(parent, state));
+  if (!(state & NURSERY_TASK_EDGES))
+    luaC_settablestate(parent, state | NURSERY_TASK_EDGES);
+  if (l_unlikely(L->task_mark_scan != 0)) {
+    NurseryScan scan = cast(NurseryScan, L->task_mark_scan);
+    for (i = 0; i < count; ++i) visitnursery(L, children[i], &L->task_trace.gray, scan);
+  }
+  else if (state & NURSERY_TASKOLD) {
+    for (i = 0; i < count; ++i) remembertarget(L, children[i]);
+  }
 }
 
 int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value) {

@@ -1107,13 +1107,52 @@ void luaM_trimtaskpages (lua_State *L) {
   }
 }
 
+/* Consume owned slots and charge the page and execution once per run. */
+l_sinline unsigned taketaskslots (lua_State *L, LuaAllocPage *page,
+                                   size_t size, int table, GCObject **objects,
+                                   unsigned count) {
+  unsigned taken = 0;
+  uintptr_t header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
+  uint64_t *young = table ? luaMP_taskbits(page)->young : NULL;
+  while (taken < count && taskpageavailable(page)) {
+    LuaAllocBlock *block;
+    unsigned slot;
+    if (page->local != NULL) {
+      block = page->local;
+      page->local = block->block.link.next;
+      slot = luaMP_slotindex(page, block);
+    }
+    else {
+      slot = page->task_top++;
+      block = luaMP_slotblock(page, slot);
+    }
+    __atomic_store_n(&block->block.page, header, __ATOMIC_RELAXED);
+    if (table) {
+      uint64_t bit = UINT64_C(1) << (slot % 64);
+      lua_assert(!(page->trace_slots[slot / 64] & bit));
+      page->trace_slots[slot / 64] |= bit;
+      young[slot / 64] |= bit;
+    }
+    objects[taken++] = cast(GCObject *, block + 1);
+  }
+  if (taken != 0) {
+    if (table && !page->task_dirty) {
+      page->task_dirty = 1;
+      page->dirty_next = L->task_young_pages;
+      L->task_young_pages = page;
+    }
+    page->used += taken;
+    page->task_bytes += size * taken;
+    accountprivate(L, -cast(l_mem, size * taken));
+  }
+  return taken;
+}
+
 static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
                           unsigned pool, int refill, int table) {
   unsigned index = taskpageindex(pool);
   LuaAllocPage *page = L->task_alloc_pages[index];
-  LuaAllocBlock *block;
-  unsigned slot;
-  uint64_t bit;
+  GCObject *object = NULL;
   if (!taskpageavailable(page)) {
     size_t bytes, minimum = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits) +
       2 * (sizeof(LuaAllocBlock) + blockbytes + finalizerbytes(blockbytes, pool));
@@ -1138,37 +1177,18 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     L->task_pages = L->task_alloc_pages[index] = page;
     L->task_page_bytes += bytes;
   }
-  if (page->local != NULL) {
-    block = page->local;
-    page->local = block->block.link.next;
-    slot = luaMP_slotindex(page, block);
-  }
-  else {
-    slot = page->task_top++;
-    block = luaMP_slotblock(page, slot);
-  }
-  page->used++;
-  __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
-                    __ATOMIC_RELAXED);
-  if (table) {
-    bit = UINT64_C(1) << (slot % 64);
-    lua_assert(!(page->trace_slots[slot / 64] & bit));
-    page->trace_slots[slot / 64] |= bit;
-    luaMP_taskbits(page)->young[slot / 64] |= bit;
-    if (!page->task_dirty) {
-      page->task_dirty = 1;
-      page->dirty_next = L->task_young_pages;
-      L->task_young_pages = page;
-    }
-  }
-  page->task_bytes += size;
-  accountprivate(L, -cast(l_mem, size));
-  return block + 1;
+  taketaskslots(L, page, size, table, &object, 1);
+  return object;
 }
 
 void *luaM_trytasktable (lua_State *L, size_t size, int refill) {
   unsigned pool = luaMP_sizeclass(size);
   return trytaskpage(L, size, cast_uint(luaMP_binbytes(pool)), pool, refill, 1);
+}
+
+unsigned luaM_trytasktables (lua_State *L, GCObject **objects, unsigned count) {
+  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(sizeof(Table))];
+  return page != NULL ? taketaskslots(L, page, sizeof(Table), 1, objects, count) : 0;
 }
 
 void *luaM_trytaskstring (lua_State *L, size_t size, int refill) {

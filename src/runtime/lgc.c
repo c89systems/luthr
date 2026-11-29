@@ -323,8 +323,8 @@ void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
 
 /* The caller finishes constructing and linking the objects without a poll.
 ** The current cache page is already enrolled in shared sweeping. */
-unsigned luaC_trysharedtables (lua_State *L, GCObject **objects,
-                                unsigned count) {
+unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
+                                unsigned count, int local) {
   LuaAllocBlock *block = luaM_takecachedblocks(L, sizeof(Table), &count);
   if (block != NULL) {
     global_State *g = G(L);
@@ -332,7 +332,10 @@ unsigned luaC_trysharedtables (lua_State *L, GCObject **objects,
     uint64_t epoch = g->sweep_plan.epoch;
     uintptr_t header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
     lu_byte mark = luaC_newmark(g);
+    uintptr_t state = local && !luaW_iscollector(L) ? L->nursery_epoch : 0;
+    GCObject *head = state != 0 ? L->new_tables : NULL;
     unsigned i;
+    if (state != 0 && head == NULL) luaW_trackpublisher(L);
     luaC_noteyoung(g);
     if (luaC_sweeping(L)) header |= luaMP_birth(epoch);
     for (i = 0; i < count; ++i) {
@@ -342,10 +345,18 @@ unsigned luaC_trysharedtables (lua_State *L, GCObject **objects,
       setmarked(object, mark);
       object->tt = LUA_VTABLE;
       object->next = NULL;
-      gco2t(object)->gcstate = 0;
+      gco2t(object)->gcstate = state;
+      if (state != 0) {
+        luaC_allocnext(object) = head;
+        head = object;
+      }
       __atomic_store_n(&block->block.page, header, __ATOMIC_RELEASE);
       objects[i] = object;
       block = next;
+    }
+    if (state != 0) {
+      L->new_tables = head;
+      L->nursery_tables += count;
     }
     luaMP_publishslot(L, page, epoch + 1);
     L->gc_check_pending = 1;
@@ -368,6 +379,27 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
     UNUSED(owned);
   }
   return o;
+}
+
+unsigned luaC_trytasktables (lua_State *L, GCObject **objects, unsigned count) {
+  unsigned i;
+  count = luaC_tasktablebatch(L, count);
+  if (count == 0) return 0;
+  count = luaM_trytasktables(L, objects, count);
+  if (count != 0) {
+    int owned;
+    for (i = 0; i < count; ++i) {
+      GCObject *object = objects[i];
+      setmarked(object, LUA_TASK_PAGE_MARK);
+      object->tt = LUA_VTABLE;
+      object->next = NULL;
+      gco2t(object)->gcstate = LUA_TASK_PAGE_STATE;
+    }
+    owned = luaC_taskallocate(L, objects[0], sizeof(Table) * count);
+    lua_assert(owned);
+    UNUSED(owned);
+  }
+  return count;
 }
 
 static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
