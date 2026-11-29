@@ -169,10 +169,12 @@ void luaA_begin (lua_State *L, GCObject *object, LuaObjectScope *scope) {
 
 uintptr_t luaA_untagtable (lua_State *L, Table *table, uintptr_t sharing) {
   LuaAllocPage *page = luaA_ownerpage(sharing);
-  lua_State *owner = luaMP_rowowner(page);
+  uintptr_t pageowner = luaMP_pageowner(page);
+  lua_State *owner = cast(lua_State *, pageowner & ~LUA_PAGE_TASK_PRIVATE);
   uintptr_t resolved = owner == NULL ? LUA_OBJECT_SHARED : cast(uintptr_t, owner);
   lua_assert(owner == NULL || owner == L || luaW_iscollector(L));
   UNUSED(L);
+  if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_unbindtaskrow(owner, page, table);
   /* A private row has one mutator. After publication every opener resolves
   ** to the same permanent shared state. */
   __atomic_store_n(&table->sharing, resolved, __ATOMIC_RELEASE);

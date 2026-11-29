@@ -36,7 +36,8 @@ static struct {
   unsigned published;
   int installed;
 } new_rows;
-static unsigned nursery_batches, nursery_batch_polls;
+static unsigned nursery_batches, nursery_batch_polls, nursery_crossings;
+static unsigned nursery_remembered_edits;
 static struct {
   lua_State *writer;
   lua_Integer missed, resumed;
@@ -57,9 +58,14 @@ int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
   }
   added = __real_luaH_fillnewtables(L, table, key, count, result);
   if (added > 0 && luaC_tasktable(table)) {
+    const LuaAllocBlock *block =
+        (const LuaAllocBlock *)getArrVal(table, key - 1)->gc - 1;
+    LuaAllocPage *page = luaMP_page(block);
     __atomic_fetch_add(&nursery_batches, 1, __ATOMIC_RELAXED);
     if (L->poll_remaining == 1)
       __atomic_fetch_add(&nursery_batch_polls, 1, __ATOMIC_RELAXED);
+    if (luaMP_slotindex(page, block) % 64 + (unsigned)added > 64)
+      __atomic_fetch_add(&nursery_crossings, 1, __ATOMIC_RELAXED);
   }
   if (L == new_rows.writer && added > 1 &&
       !__atomic_load_n(&new_rows.published, __ATOMIC_RELAXED)) {
@@ -69,6 +75,19 @@ int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
       sched_yield();
   }
   return added;
+}
+
+void __real_luaC_unbindtaskrow(lua_State *, LuaAllocPage *, Table *);
+void __wrap_luaC_unbindtaskrow(lua_State *L, LuaAllocPage *page, Table *row) {
+  unsigned slot = luaMP_slotindex(page, (const LuaAllocBlock *)row - 1);
+  uint64_t *word = &luaMP_taskbits(page)->remembered[slot / 64];
+  uint64_t bit = UINT64_C(1) << (slot % 64);
+  int remembered = (*word & bit) && L->task_mark_scan == 0;
+  __real_luaC_unbindtaskrow(L, page, row);
+  if (L == row_retry.writer && remembered) {
+    require((*word & bit) == 0 && row->next != NULL);
+    __atomic_fetch_add(&nursery_remembered_edits, 1, __ATOMIC_RELAXED);
+  }
 }
 
 static lua_Integer packed_value(Table *table, unsigned index) {
@@ -634,7 +653,7 @@ static int collect_private_rows(lua_State *L) {
 }
 
 static void check_private_table_batch(lua_State *L) {
-  enum { count = 4096 };
+  enum { count = 4096, edit_limit = count * 3 / 4 };
   LuaSchedulerConfig config = {
       .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
   LuaScheduler scheduler = {0};
@@ -642,11 +661,17 @@ static void check_private_table_batch(lua_State *L) {
   lua_State *worker, *writers[2];
   pthread_t edits[2];
   LuaAllocPage *previous_page = NULL;
-  int status, results, page_row = 0, weak_row = 0, previous_row = 0, rows, weak;
+  const LuaAllocBlock *dead_slot;
+  int status, results, page_row = 0, weak_row = 0, later_row = 0, rows, weak;
+  int previous_row = 0, older_row = 0;
   lua_settop(L, 0);
   require(luaL_dostring(L, "return function(n,collect) "
-                           "local rows={}; for i=1,n do rows[i]={} end "
-                           "for i=1,n,2 do rows[i][1]={i} end; "
+                           "local rows={}; "
+                           "for first=1,n,96 do "
+                           "local last=math.min(first+95,n); "
+                           "for i=first,last do rows[i]={} end; "
+                           "for i=first,math.min(last,n*3//4),2 do "
+                           "rows[i][1]={i} end end; "
                            "collect(rows,n); "
                            "return rows end") == LUA_OK);
   require(luaSC_init(L, &scheduler, &config) == 0);
@@ -657,6 +682,8 @@ static void check_private_table_batch(lua_State *L) {
   lua_pushcfunction(worker, collect_private_rows);
   __atomic_store_n(&nursery_batches, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&nursery_batch_polls, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_crossings, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_remembered_edits, 0, __ATOMIC_RELAXED);
   row_retry.writer = worker;
   row_retry.missed = row_retry.resumed = 0;
   require(luaSC_submit(&scheduler, &task, worker, 2) == 0);
@@ -666,6 +693,8 @@ static void check_private_table_batch(lua_State *L) {
   require(status == LUA_OK && results == 1 && lua_rawlen(L, -1) == count);
   require(__atomic_load_n(&nursery_batches, __ATOMIC_RELAXED) > 0);
   require(__atomic_load_n(&nursery_batch_polls, __ATOMIC_RELAXED) > 0);
+  require(__atomic_load_n(&nursery_crossings, __ATOMIC_RELAXED) > 0);
+  require(__atomic_load_n(&nursery_remembered_edits, __ATOMIC_RELAXED) > 0);
   require(row_retry.missed > 0 && row_retry.resumed == row_retry.missed + 1);
   rows = lua_gettop(L);
   for (int i = 1; i <= count; ++i) {
@@ -674,7 +703,7 @@ static void check_private_table_batch(lua_State *L) {
     require(lua_rawgeti(L, rows, i) == LUA_TTABLE);
     row = lua_topointer(L, -1);
     page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
-    if ((i & 1) != 0) {
+    if (i <= edit_limit && (i & 1) != 0) {
       require(page == NULL);
       require(lua_rawgeti(L, -1, 1) == LUA_TTABLE);
       require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
@@ -686,17 +715,19 @@ static void check_private_table_batch(lua_State *L) {
       if (page != NULL) {
         require(!luaMP_taskprivate(page) && luaMP_rowowner(page) == NULL);
         require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
-        if (page == previous_page) {
+        if (page == previous_page && older_row != 0) {
           page_row = i;
           weak_row = previous_row;
+          later_row = older_row;
         }
+        older_row = page == previous_page ? previous_row : 0;
         previous_page = page;
         previous_row = i;
       }
     }
     lua_pop(L, 1);
   }
-  require(page_row != 0 && weak_row != 0);
+  require(page_row != 0 && weak_row != 0 && later_row != 0);
   lua_newtable(L);
   weak = lua_gettop(L);
   lua_newtable(L);
@@ -704,6 +735,7 @@ static void check_private_table_batch(lua_State *L) {
   lua_setfield(L, -2, "__mode");
   require(lua_setmetatable(L, weak));
   require(lua_rawgeti(L, rows, weak_row) == LUA_TTABLE);
+  dead_slot = (const LuaAllocBlock *)lua_topointer(L, -1) - 1;
   lua_rawseti(L, weak, 1);
   lua_pushnil(L);
   lua_rawseti(L, rows, weak_row);
@@ -723,6 +755,7 @@ static void check_private_table_batch(lua_State *L) {
     require(pthread_join(edits[i], NULL) == 0);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
   lua_pop(L, 1);
   require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
   for (int i = 1; i <= 2; ++i) {
@@ -730,6 +763,26 @@ static void check_private_table_batch(lua_State *L) {
     require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == i);
     lua_pop(L, 2);
   }
+  /* A slot kept by the preceding collection must be swept in this one
+   * when its strong reference is removed. Live neighbors still pin the page.
+   */
+  require(lua_rawgeti(L, rows, later_row) == LUA_TTABLE);
+  dead_slot = (const LuaAllocBlock *)lua_topointer(L, -1) - 1;
+  if (luaC_kind(G(L)) == KGC_INC) {
+    LuaAllocPage *page = luaMP_page(dead_slot);
+    LuaTaskSweepBits *sweep = luaMP_tasksweep(page);
+    unsigned slot = luaMP_slotindex(page, dead_slot);
+    require(__atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) ==
+            luaC_traceepoch(G(L)));
+    require(__atomic_load_n(&sweep->kept[slot / 64], __ATOMIC_RELAXED) &
+            (UINT64_C(1) << (slot % 64)));
+  }
+  lua_rawseti(L, weak, 1);
+  lua_pushnil(L);
+  lua_rawseti(L, rows, later_row);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
   require(luaSC_destroy(L, &scheduler) == 0);
 }
 

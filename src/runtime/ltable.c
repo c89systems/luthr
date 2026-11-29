@@ -1958,6 +1958,40 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   return t;
 }
 
+/* Initialize the allocation header and table together while the whole
+** range belongs to this execution. The reservation cannot poll. */
+static unsigned __attribute__((noinline)) filltaskrows (
+    lua_State *L, Table *table, unsigned index, unsigned count, StkId result) {
+  LuaTaskTableRun run;
+  char *next;
+  size_t stride;
+  uintptr_t page;
+  unsigned i;
+  TValue value;
+  count = luaC_trytasktablerun(L, count, &run);
+  if (count == 0) return 0;
+  next = cast_charp(luaMP_slotblock(run.page, run.first));
+  stride = sizeof(LuaAllocBlock) + run.page->blockbytes;
+  page = cast(uintptr_t, run.page);
+  for (i = 0; i < count; i++, next += stride) {
+    LuaAllocBlock *block = cast(LuaAllocBlock *, next);
+    Table *row = cast(Table *, block + 1);
+    __atomic_store_n(&block->block.page, page | LUA_BLOCK_COLLECTABLE,
+                      __ATOMIC_RELAXED);
+    __atomic_store_n(&row->marked, LUA_TASK_PAGE_MARK, __ATOMIC_RELAXED);
+    row->tt = LUA_VTABLE;
+    row->next = NULL;
+    row->gcstate = LUA_TASK_PAGE_STATE;
+    inittable(row, 0, page | LUA_OBJECT_PAGE);
+    row->node = cast(Node *, &luaH_dummynode);
+    sethvalue(L, &value, row);
+    obj2arr(table, index + i, &value);
+  }
+  luaC_linktasktablerun(L, table, &run);
+  setobj2s(L, result, &value);
+  return count;
+}
+
 /* Fill vacant array slots under one layout reservation. Rows use the
 ** receiver's ownership and nursery so creating them cannot seal a cohort.
 ** Return the completed prefix, zero to retry after one ordinary iteration,
@@ -1980,35 +2014,30 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
   if (table->metatable == NULL && table->node == &luaH_dummynode &&
       !luaH_integerarray(table) && luaH_strongaccess(L, table) &&
       index <= table->asize) {
-    GCObject *objects[LUA_TABLE_FILL_BATCH];
-    unsigned i, vacant = 0, added = 0;
+    unsigned vacant = 0;
     unsigned capacity = table->asize - index + 1;
-    int task = local && luaC_tasktable(table);
-    uintptr_t rowowner = sharing;
-    TValue value;
     if (count > capacity) count = capacity;
     --index;
     while (vacant < count && tagisempty(*getArrTag(table, index + vacant)))
       ++vacant;
-    if (vacant != 0) {
-      added = task ? luaC_trytasktables(L, objects, vacant)
-                   : luaC_trycachedtables(L, objects, vacant, local);
+    if (vacant != 0 && local && luaC_tasktable(table))
+      result_count = cast_int(filltaskrows(L, table, index, vacant, result));
+    else if (vacant != 0) {
+      GCObject *objects[LUA_TABLE_FILL_BATCH];
+      unsigned i, added = luaC_trycachedtables(L, objects, vacant, local);
+      TValue value;
       result_count = cast_int(added);
+      for (i = 0; i < added; ++i) {
+        Table *row = gco2t(objects[i]);
+        inittable(row, 0, sharing);
+        row->node = cast(Node *, &luaH_dummynode);
+        sethvalue(L, &value, row);
+        luaC_tracevalue(L, &value);
+        obj2arr(table, index + i, &value);
+        luaC_barrierback(L, obj2gco(table), &value);
+      }
+      if (added != 0) { setobj2s(L, result, &value); }
     }
-    if (task && added != 0)
-      rowowner = cast(uintptr_t, luaMP_page(cast(LuaAllocBlock *, objects[0]) - 1))
-        | LUA_OBJECT_PAGE;
-    for (i = 0; i < added; ++i) {
-      Table *row = gco2t(objects[i]);
-      inittable(row, 0, rowowner);
-      row->node = cast(Node *, &luaH_dummynode);
-      sethvalue(L, &value, row);
-      if (!task) luaC_tracevalue(L, &value);
-      obj2arr(table, index + i, &value);
-      if (!task) luaC_barrierback(L, obj2gco(table), &value);
-    }
-    if (task && added != 0) luaC_linktasktables(L, table, objects, added);
-    if (added != 0) { setobj2s(L, result, &value); }
   }
   luaA_endscan(L, obj2gco(table), reservation);
   return result_count;

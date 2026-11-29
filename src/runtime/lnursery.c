@@ -171,7 +171,7 @@ int luaC_tasktableeligible (lua_State *L, size_t bytes) {
   return nurseryopen(L) && taskspace(L, bytes);
 }
 
-unsigned luaC_tasktablebatch (lua_State *L, unsigned count) {
+l_sinline unsigned tasktablebatch (lua_State *L, unsigned count) {
   size_t used = L->task_nursery_bytes;
   size_t capacity = taskcapacity(L);
   size_t limit = used != 0 ? L->task_nursery_limit : TASK_NURSERY_START;
@@ -200,6 +200,19 @@ static void charge (lua_State *L, size_t bytes) {
     L->task_nursery_pending = 1;
     L->poll_remaining = 1;
   }
+}
+
+unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *run) {
+  size_t bytes;
+  count = tasktablebatch(L, count);
+  if (count == 0) return 0;
+  count = luaM_trytasktablerun(L, count, run);
+  if (count == 0) return 0;
+  bytes = sizeof(Table) * count;
+  if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
+  charge(L, bytes);
+  L->task_live_bytes += bytes;
+  return count;
 }
 
 int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
@@ -460,6 +473,20 @@ static void remembertarget (lua_State *L, GCObject *value) {
   L->task_remembered = value;
 }
 
+/* The range can count untouched rows as live without tracing them. Once
+** a scope can give a row an outgoing edge, use the normal remembered list. */
+void luaC_unbindtaskrow (lua_State *L, LuaAllocPage *page, Table *row) {
+  const LuaAllocBlock *block = cast(const LuaAllocBlock *, row) - 1;
+  unsigned slot = luaMP_slotindex(page, block);
+  uint64_t *word = &luaMP_taskbits(page)->remembered[slot / 64];
+  uint64_t bit = UINT64_C(1) << (slot % 64);
+  lua_assert(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
+  if (*word & bit) {
+    *word &= ~bit;
+    if (L->task_mark_scan == 0) remembertarget(L, obj2gco(row));
+  }
+}
+
 l_sinline int tryretaintaskroot (lua_State *L, GCObject *value, uintptr_t flags) {
   uintptr_t root = cast(uintptr_t, value);
   uint16_t *slot = rootslot(L, root);
@@ -551,21 +578,20 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
   return 1;
 }
 
-/* All children are newly created in this same nursery and have no edges. */
-void luaC_linktasktables (lua_State *L, Table *parent, GCObject *const *children,
-                          unsigned count) {
+/* New rows have no edges. An old owner can keep the entire range alive
+** through the next young sweep without linking each child. */
+void luaC_linktasktablerun (lua_State *L, Table *parent,
+                            const LuaTaskTableRun *run) {
   uint64_t state = luaC_tablestate(parent);
-  unsigned i;
+  LuaTaskPageBits *bits = luaMP_taskbits(run->page);
   lua_assert(luaC_tasktablestate(parent, state));
+  lua_assert(luaMP_taskprivate(run->page) && luaMP_rowowner(run->page) == L);
   if (!(state & NURSERY_TASK_EDGES))
     luaC_settablestate(parent, state | NURSERY_TASK_EDGES);
-  if (l_unlikely(L->task_mark_scan != 0)) {
-    NurseryScan scan = cast(NurseryScan, L->task_mark_scan);
-    for (i = 0; i < count; ++i) visitnursery(L, children[i], &L->task_trace.gray, scan);
-  }
-  else if (state & NURSERY_TASKOLD) {
-    for (i = 0; i < count; ++i) remembertarget(L, children[i]);
-  }
+  if (l_unlikely(L->task_mark_scan != 0))
+    luaMP_setrange(bits->live, run->first, run->count);
+  else if (state & NURSERY_TASKOLD)
+    luaMP_setrange(bits->remembered, run->first, run->count);
 }
 
 int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value) {
@@ -929,11 +955,12 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
     }
     page->task_dirty = 0;
     for (word = 0; word < LUA_PAGE_TRACE_WORDS; word++) {
-      uint64_t live = bits->live[word];
+      uint64_t live = bits->live[word] | (young ? bits->remembered[word] : 0);
       uint64_t youngslots = bits->young[word];
       uint64_t slots = (young ? youngslots : page->trace_slots[word]) & ~live;
       uint64_t survivors = youngslots & live;
       bits->young[word] = bits->live[word] = 0;
+      bits->remembered[word] = 0;
       page->trace_slots[word] &= ~slots;
       while (survivors != 0) {
         unsigned index = word * 64 + cast_uint(__builtin_ctzll(survivors));

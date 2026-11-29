@@ -381,27 +381,6 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
   return o;
 }
 
-unsigned luaC_trytasktables (lua_State *L, GCObject **objects, unsigned count) {
-  unsigned i;
-  count = luaC_tasktablebatch(L, count);
-  if (count == 0) return 0;
-  count = luaM_trytasktables(L, objects, count);
-  if (count != 0) {
-    int owned;
-    for (i = 0; i < count; ++i) {
-      GCObject *object = objects[i];
-      setmarked(object, LUA_TASK_PAGE_MARK);
-      object->tt = LUA_VTABLE;
-      object->next = NULL;
-      gco2t(object)->gcstate = LUA_TASK_PAGE_STATE;
-    }
-    owned = luaC_taskallocate(L, objects[0], sizeof(Table) * count);
-    lua_assert(owned);
-    UNUSED(owned);
-  }
-  return count;
-}
-
 static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
                            int tasklocal) {
   global_State *g = G(L);
@@ -762,12 +741,36 @@ l_sinline LuaAllocPage *leafpage (GCObject *object) {
   return luaA_ownerpage(__atomic_load_n(&gco2t(object)->sharing, __ATOMIC_ACQUIRE));
 }
 
+/* A worker encountering a page while another initializes its certificate
+** can omit that word. Sweep still examines every uncertified slot. */
+l_sinline void recordkept (LuaAllocPage *page, uint64_t epoch, unsigned word,
+                            uint64_t kept) {
+  LuaTaskSweepBits *sweep = luaMP_tasksweep(page);
+  if (__atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) != epoch) {
+    unsigned idle = 0;
+    if (!__atomic_compare_exchange_n(&sweep->preparing, &idle, 1, 0,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      return;
+    if (__atomic_load_n(&sweep->epoch, __ATOMIC_RELAXED) != epoch) {
+      memset(sweep->kept, 0, sizeof(sweep->kept));
+      __atomic_store_n(&sweep->epoch, epoch, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&sweep->preparing, 0, __ATOMIC_RELEASE);
+  }
+  __atomic_fetch_or(&sweep->kept[word], kept, __ATOMIC_RELAXED);
+}
+
 /* An inherited stamp and a materialized stamp use the same transition.
 ** The mark exchange also arbitrates against materialization. A writer
 ** that unbinds a leaf shades its new references and updates its age. */
 static void __attribute__((noinline)) markpageleaves (
     LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i, state = luaC_markstate(work->global);
+  uint64_t epoch = (state & (LUA_MARK_YOUNG | AGEBITS)) == 0
+    ? luaC_traceepoch(work->global) : 0;
+  LuaAllocPage *pending = NULL;
+  unsigned word = 0;
+  uint64_t kept = 0;
   for (i = 0; i < count; i++) {
     GCObject *object = objects[i];
     LuaAllocPage *page = leafpage(object);
@@ -779,6 +782,20 @@ static void __attribute__((noinline)) markpageleaves (
       if (!luaC_unmarked(state, previous)) continue;
       if (!(previous & bit2mask(QUEUEDBIT, FINALIZEDBIT)) &&
           stampleaf(gco2t(object), state, previous, raw)) {
+        if (epoch != 0) {
+          const LuaAllocBlock *block = cast(const LuaAllocBlock *, object) - 1;
+          unsigned slot = luaMP_slotindex(page, block);
+          /* Task rows keep their original allocation header on adoption. */
+          lua_assert(luaMP_page(block) == page &&
+                     !(luaMP_header(block) & LUA_BLOCK_BIRTH));
+          if (pending != page || word != slot / 64) {
+            if (pending != NULL) recordkept(pending, epoch, word, kept);
+            pending = page;
+            word = slot / 64;
+            kept = 0;
+          }
+          kept |= UINT64_C(1) << (slot % 64);
+        }
         work->claims++;
         work->marked += sizeof(Table);
         continue;
@@ -786,6 +803,7 @@ static void __attribute__((noinline)) markpageleaves (
     }
     markwork(work, object);
   }
+  if (pending != NULL) recordkept(pending, epoch, word, kept);
 }
 
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
@@ -2656,6 +2674,37 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
   return 1;
 }
 
+/* Every certified slot already has the current major mark and no birth
+** flags. A major sweep has no per-object age transition to apply. */
+static unsigned __attribute__((noinline)) sweepcertifiedpage (
+    lua_State *L, LuaSweepWork *work, LuaTaskSweepBits *sweep, uintptr_t birth) {
+  LuaAllocPage *page = work->page;
+  unsigned first, visited = 0;
+  int covered = 0;
+  for (first = 0; first < page->task_capacity; first += 64) {
+    unsigned slots = page->task_capacity - first;
+    uint64_t kept = __atomic_load_n(&sweep->kept[first / 64], __ATOMIC_RELAXED);
+    uint64_t remaining = ~kept;
+    if (slots < 64) remaining &= (UINT64_C(1) << slots) - 1;
+    if (kept != 0) {
+      visited += cast_uint(__builtin_popcountll(kept));
+      covered = 1;
+    }
+    while (remaining != 0) {
+      unsigned slot = first + cast_uint(__builtin_ctzll(remaining));
+      LuaAllocBlock *block = luaMP_slotblock(page, slot);
+      uintptr_t header = luaMP_header(block);
+      remaining &= remaining - 1;
+      if ((header & LUA_BLOCK_COLLECTABLE) && (header & LUA_BLOCK_BIRTH) != birth) {
+        sweepslot(L, work, block, header);
+        visited++;
+      }
+    }
+  }
+  if (covered) luaMP_young(page, G(L)->sweep_plan.epoch + 1);
+  return visited;
+}
+
 static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
   global_State *g = G(L);
   if (work->page != NULL) {
@@ -2666,7 +2715,12 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
     LuaAllocBlock *first = NULL, *last = NULL;
     l_mem bytes = 0;
     size_t offset, limit = luaMP_slotend(page);
-    if (!work->full_page || !release_dead_page(L, work, stride, birth)) {
+    LuaTaskSweepBits *sweep = work->kind == SWEEP_MAJOR && page->task_capacity != 0
+      ? luaMP_tasksweep(page) : NULL;
+    if (sweep != NULL && __atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) ==
+          luaC_traceepoch(g))
+      work->count = sweepcertifiedpage(L, work, sweep, birth);
+    else if (!work->full_page || !release_dead_page(L, work, stride, birth)) {
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
         LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);

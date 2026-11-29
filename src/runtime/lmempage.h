@@ -97,16 +97,55 @@ l_sinline unsigned luaMP_sweeppool (unsigned index) {
 typedef struct LuaTaskPageBits {
   uint64_t live[LUA_PAGE_TRACE_WORDS];
   uint64_t young[LUA_PAGE_TRACE_WORDS];
+  uint64_t remembered[LUA_PAGE_TRACE_WORDS];  /* untouched rows from old owners */
 } LuaTaskPageBits;
+
+/* After adoption, a major trace can use the same storage to certify live
+** slots. A partial certificate is enough to skip those slots in sweep. */
+typedef struct LuaTaskSweepBits {
+  uint64_t epoch;
+  unsigned preparing;
+  uint64_t kept[LUA_PAGE_TRACE_WORDS];
+} LuaTaskSweepBits;
+
+typedef union LuaTaskPageStorage {
+  LuaTaskPageBits nursery;
+  LuaTaskSweepBits sweep;
+} LuaTaskPageStorage;
+
+typedef struct LuaTaskTableRun {
+  LuaAllocPage *page;
+  unsigned first;
+  unsigned count;
+} LuaTaskTableRun;
+
+l_sinline void luaMP_setrange (uint64_t *bits, unsigned first, unsigned count) {
+  while (count != 0) {
+    unsigned shift = first % 64;
+    unsigned width = 64 - shift;
+    if (width > count) width = count;
+    bits[first / 64] |= (UINT64_MAX >> (64 - width)) << shift;
+    first += width;
+    count -= width;
+  }
+}
 
 l_sinline size_t luaMP_slotend (const LuaAllocPage *page) {
   return page->slot_end;
 }
 
-l_sinline LuaTaskPageBits *luaMP_taskbits (LuaAllocPage *page) {
+l_sinline LuaTaskPageStorage *luaMP_taskstorage (LuaAllocPage *page) {
   lua_assert(page->task_capacity != 0);
-  return cast(LuaTaskPageBits *, cast_charp(page) + page->bytes -
-                                sizeof(LuaTaskPageBits));
+  return cast(LuaTaskPageStorage *, cast_charp(page) + page->bytes -
+                                   sizeof(LuaTaskPageStorage));
+}
+
+l_sinline LuaTaskPageBits *luaMP_taskbits (LuaAllocPage *page) {
+  return &luaMP_taskstorage(page)->nursery;
+}
+
+l_sinline LuaTaskSweepBits *luaMP_tasksweep (LuaAllocPage *page) {
+  return &luaMP_taskstorage(page)->sweep;
 }
 
 #define LUA_PAGE_NOTIFIED cast(uintptr_t, 1)
@@ -131,8 +170,8 @@ LUAI_FUNC void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
                                     unsigned count, l_mem bytes, int private);
 LUAI_FUNC void luaMP_resetnotice (LuaAllocPage *page);
 LUAI_FUNC void *luaM_trytasktable (lua_State *L, size_t size, int refill);
-LUAI_FUNC unsigned luaM_trytasktables (lua_State *, struct GCObject **,
-                                       unsigned);
+LUAI_FUNC unsigned luaM_trytasktablerun (lua_State *, unsigned,
+                                         LuaTaskTableRun *);
 LUAI_FUNC void *luaM_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill);
 LUAI_FUNC void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page,
