@@ -104,6 +104,37 @@ static void run_chunk(lua_State *L, const char *source, int results) {
   require(status == LUA_OK);
 }
 
+static void date_table(lua_State *L, lua_State *other) {
+  const Table *table;
+  const Node *nodes;
+  luaL_requiref(L, LUA_OSLIBNAME, luaopen_os, 1);
+  lua_pop(L, 1);
+  run_chunk(L, "return os.date('!*t', 0)", 1);
+  table = lua_topointer(L, -1);
+  require(table != NULL);
+  nodes = table->node;
+  require(luaH_nodesize(nodes) == LUA_TABLE_FIXED_HASH_NODES);
+  require((uintptr_t)nodes - (uintptr_t)(table + 1) < luaH_inlinebytes(table));
+  require(luaH_pooledsize((Table *)table) ==
+          sizeof(Table) + luaH_inlinebytes(table));
+  lua_xmove(L, other, 1);
+
+  for (int i = 1; i <= 64; ++i) {
+    lua_pushfstring(other, "extra%d", i);
+    lua_pushinteger(other, i);
+    lua_rawset(other, 1);
+  }
+  require(table->node != nodes);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(other, 1, "year") == LUA_TNUMBER);
+  require(lua_tointeger(other, -1) == 1970);
+  lua_pop(other, 1);
+  require(lua_getfield(other, 1, "extra64") == LUA_TNUMBER);
+  require(lua_tointeger(other, -1) == 64);
+  lua_pop(other, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void record_constructor_hooks(lua_State *L) {
   run_chunk(L,
             "local function make(n) return {key=n, value=n+1} end\n"
@@ -452,6 +483,8 @@ int main(int argc, char **argv) {
   if (strncmp(argv[1], "table_", 6) == 0) {
     if (strcmp(argv[1], "table_record") == 0)
       record_table(L, other);
+    else if (strcmp(argv[1], "table_date") == 0)
+      date_table(L, other);
     else {
       require(strcmp(argv[1], "table_lua") == 0 ||
               strcmp(argv[1], "table_api") == 0);

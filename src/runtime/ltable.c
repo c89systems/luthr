@@ -552,7 +552,8 @@ static char *hashbase (Node *nodes) {
 /* A displaced inline image stays allocated with its owner. Existing readers
 ** can validate their layout sequence even after the owner resizes. */
 static int separate (const Table *owner, const void *base) {
-  return cast(uintptr_t, base) - cast(uintptr_t, owner + 1) >= owner->inline_bytes &&
+  return cast(uintptr_t, base) - cast(uintptr_t, owner + 1) >=
+           luaH_inlinebytes(owner) &&
     (owner->inline_bytes != LUA_TABLE_FIRST_BYTES ||
      base != luaH_firstarray(owner) - 1);
 }
@@ -1945,8 +1946,12 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
 
 
 _Static_assert(sizeof(Table) <= LUA_TABLE_INLINE_LIMIT &&
-               LUA_TABLE_INLINE_LIMIT - sizeof(Table) <= UCHAR_MAX,
+               LUA_TABLE_INLINE_LIMIT - sizeof(Table) < LUA_TABLE_LARGE_INLINE,
                "inline table payload fits its size field");
+_Static_assert(sizeof(Limbox) == sizeof(Node *) &&
+               LUA_TABLE_FIXED_HASH_BYTES > LUA_TABLE_LARGE_INLINE &&
+               sizeof(Table) + LUA_TABLE_FIXED_HASH_BYTES <= LUA_ALLOC_MAX,
+               "fixed hash extent fits an allocation class");
 _Static_assert(sizeof(Table) + 8 * sizeof(Node) + sizeof(Limbox) <=
                LUA_TABLE_INLINE_LIMIT, "eight inline hash nodes");
 _Static_assert(sizeof(Table) % _Alignof(Value) == 0 &&
@@ -1958,7 +1963,10 @@ l_sinline void inittable (Table *t, size_t bytes, uintptr_t sharing) {
   t->sharing = sharing;
   t->sequence = 0;
   t->metatable = NULL;
-  t->inline_bytes = cast_byte(bytes);
+  lua_assert(bytes < LUA_TABLE_LARGE_INLINE ||
+             bytes == LUA_TABLE_FIXED_HASH_BYTES);
+  t->inline_bytes = bytes == LUA_TABLE_FIXED_HASH_BYTES
+    ? LUA_TABLE_LARGE_INLINE : cast_byte(bytes);
   t->flags = maskflags;
   t->arraydata = 0;
   t->asize = 0;
@@ -2240,7 +2248,7 @@ l_sinline lu_mem hashbytes (const Table *owner, Node *nodes) {
 
 /* The caller holds the layout or provides a validated snapshot. */
 lu_mem luaH_size (const Table *owner, const Table *layout) {
-  lu_mem sz = cast(lu_mem, sizeof(Table) + owner->inline_bytes);
+  lu_mem sz = cast(lu_mem, sizeof(Table) + luaH_inlinebytes(owner));
   Node *image = layout->node;
   LuaHashDirectory *directory = luaH_hashdir(image);
   if (luaH_recordbacking(layout->arraydata) != NULL)
@@ -2314,7 +2322,7 @@ l_mem luaH_arrayslots (const Table *table) {
 /* Every external part at most this size comes from a pool. A sweep batch
 ** never enters the host allocator while a collector could wait on it. */
 size_t luaH_pooledsize (Table *t) {
-  size_t size = sizeof(*t) + t->inline_bytes;
+  size_t size = sizeof(*t) + luaH_inlinebytes(t);
   if (luaH_recordbacking(t->arraydata) != NULL)
     return size + sizeof(LuaRecordStorage);
   if (luaH_hashdir(t->node) != NULL) return 0;
@@ -2334,7 +2342,7 @@ size_t luaH_pooledsize (Table *t) {
 
 l_mem luaH_freepooled (lua_State *L, Table *t) {
   size_t size = luaH_pooledsize(t);
-  size_t header = sizeof(*t) + t->inline_bytes;
+  size_t header = sizeof(*t) + luaH_inlinebytes(t);
   lua_assert(luaMP_page(cast(LuaAllocBlock *, t) - 1) != NULL);
   if (size == 0) return 0;
   if (size != header) luaH_freeparts(L, t, 0);
@@ -2376,7 +2384,7 @@ void luaH_retire (lua_State *L, Table *t) {
     luaM_retire_(L, luaH_hashdir(t->node), hashdirbytes(luaH_isrefdir(t->node)));
   if (t->asize != 0 && separate(t, luaH_array(t) - t->asize))
     luaM_retire_(L, luaH_array(t) - t->asize, concretesize(t->asize));
-  luaM_retire_(L, t, sizeof(*t) + t->inline_bytes);
+  luaM_retire_(L, t, sizeof(*t) + luaH_inlinebytes(t));
 }
 
 void luaH_freeparts (lua_State *L, Table *t, int private) {
@@ -2410,7 +2418,7 @@ void luaH_freeparts (lua_State *L, Table *t, int private) {
 void luaH_free (lua_State *L, Table *t) {
   lua_assert(luaA_lockowner(&t->access) == NULL);
   luaH_freeparts(L, t, 0);
-  luaM_freemem(L, t, sizeof(*t) + t->inline_bytes);
+  luaM_freemem(L, t, sizeof(*t) + luaH_inlinebytes(t));
 }
 
 
@@ -2498,6 +2506,7 @@ static int insertkey (lua_State *L, Node *nodes, const TValue *key, TValue *valu
 }
 
 enum { NAMED_SLOT_BITS = 4, NAMED_HASH_NODES = 1 << NAMED_SLOT_BITS };
+_Static_assert(NAMED_HASH_NODES == LUA_TABLE_FIXED_HASH_NODES, "fixed hash class");
 
 /* Keep the ordinary Lua hash layout, including collisions. Fixed library
 ** records can place their already rooted keys without probing each time. */
@@ -2537,14 +2546,16 @@ void luaH_planfields (TString *const *keys, uint16_t *fields, unsigned count) {
   }
 }
 
-void luaH_initfields (lua_State *L, Table *t, TString *const *keys,
-                      const uint16_t *fields, const TValue *values,
-                      unsigned count) {
+Table *luaH_newfields (lua_State *L, TString *const *keys,
+                       const uint16_t *fields, const TValue *values,
+                       unsigned count) {
+  Table *t;
+  int lsize;
   unsigned i;
-  UNUSED(L);
-  lua_assert(luaA_localtable(L, t) && t->metatable == NULL && t->asize == 0 &&
-             luaH_hashdir(t->node) == NULL &&
-             luaH_nodesize(t->node) == twoto(luaO_ceillog2(count)));
+  lua_assert(count > 0 && count <= NAMED_HASH_NODES);
+  lsize = luaO_ceillog2(count);
+  t = newtable(L, nodebytes(lsize), 1, 0);
+  t->node = initnodes(cast_charp(t + 1), lsize, 0);
   for (i = 0; i < count; i++) {
     TString *name = __atomic_load_n(&keys[i], __ATOMIC_ACQUIRE);
     unsigned field = __atomic_load_n(&fields[i], __ATOMIC_ACQUIRE);
@@ -2559,6 +2570,7 @@ void luaH_initfields (lua_State *L, Table *t, TString *const *keys,
     setnodekey(node, &key);
     setobj2t(L, gval(node), &values[i]);
   }
+  return t;
 }
 
 /* Stop stale atomic writers at the old address. Any writer winning before

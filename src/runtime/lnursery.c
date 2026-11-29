@@ -730,7 +730,7 @@ l_sinline void freeset (lua_State *L, GCObject *o, int allocation_links) {
       if (o->tt == LUA_VTABLE) {
         Table *table = gco2t(o);
         lua_assert(luaC_tasktable(table) && luaA_lockowner(&table->access) == NULL);
-        bytes += sizeof(*table) + table->inline_bytes;
+        bytes += sizeof(*table) + luaH_inlinebytes(table);
         if (!inlineonly) luaH_freeparts(L, table, 1);
       }
       else if (o->tt == LUA_VUSERDATA) {
@@ -1157,7 +1157,7 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
         }
         else {
           if (object->tt == LUA_VTABLE)
-            bytes += sizeof(Table) + gco2t(object)->inline_bytes;
+            bytes += sizeof(Table) + luaH_inlinebytes(gco2t(object));
           else {
             TString *string = gco2ts(object);
             lua_assert(object->tt == LUA_VLNGSTR && (string->extra & LSTR_TASKPAGE));
@@ -1241,7 +1241,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
       size_t bytes;
       if (o->tt == LUA_VTABLE) {
         Table *table = gco2t(o);
-        bytes = sizeof(*table) + table->inline_bytes;
+        bytes = sizeof(*table) + luaH_inlinebytes(table);
         reclaimed += luaH_size(table, table);
       }
       else if (o->tt == LUA_VUSERDATA) {

@@ -268,9 +268,8 @@ static void pushdatetable (lua_State *L, const struct tm *stm) {
   unsigned count = datevalues(L, stm, values);
   Table *date;
   lua_lock(L);
-  date = luaH_new(L, 0, count);
-  luaH_initfields(L, date, G(L)->date_keys,
-                  G(L)->date_fields[count == LUA_DATE_FIELDS], values, count);
+  date = luaH_newfields(L, G(L)->date_keys,
+                       G(L)->date_fields[count == LUA_DATE_FIELDS], values, count);
   sethvalue2s(L, L->top.p, date);
   api_incr_top(L);
   luaC_checkGC(L);

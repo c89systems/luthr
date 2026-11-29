@@ -790,6 +790,18 @@ LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 #define LUA_TABLE_FIRST_BYTES (sizeof(Value) + LUA_ARRAY_HEADER_BYTES + 1)
 #define LUA_TABLE_BARE_BYTES (sizeof(Table) + LUA_TABLE_FIRST_BYTES)
 
+/* Short inline extents are byte counts. A fixed hash with sixteen buckets
+** has one larger extent, leaving the common table header the same size. */
+#define LUA_TABLE_LARGE_INLINE UCHAR_MAX
+#define LUA_TABLE_FIXED_HASH_NODES 16
+#define LUA_TABLE_FIXED_HASH_BYTES \
+  (sizeof(Node *) + LUA_TABLE_FIXED_HASH_NODES * sizeof(Node))
+
+l_sinline size_t luaH_inlinebytes (const Table *table) {
+  return table->inline_bytes == LUA_TABLE_LARGE_INLINE
+    ? LUA_TABLE_FIXED_HASH_BYTES : table->inline_bytes;
+}
+
 l_sinline Value *luaH_firstarray (const Table *table) {
   if (table->inline_bytes == LUA_TABLE_FIRST_BYTES) {
     const LuaAllocBlock *block = cast(const LuaAllocBlock *, table) - 1;
@@ -1175,7 +1187,7 @@ LUAI_FUNC unsigned luaH_fillindices (lua_State *, Table *, lua_Integer,
                                      unsigned);
 /* Fill an unpublished flat hash from distinct, permanent VM roots and scalars. */
 LUAI_FUNC void luaH_planfields (TString *const *, uint16_t *, unsigned);
-LUAI_FUNC void luaH_initfields (lua_State *, Table *, TString *const *,
+LUAI_FUNC Table *luaH_newfields (lua_State *, TString *const *,
                                  const uint16_t *, const TValue *, unsigned);
 LUAI_FUNC Table *luaH_newrecord (lua_State *, LuaRecordShape, int);
 #define LUA_TABLE_INLINE_LIMIT 288

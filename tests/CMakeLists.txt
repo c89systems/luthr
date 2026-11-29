@@ -587,7 +587,7 @@ set_target_properties(object_layout_test PROPERTIES C_STANDARD 99)
 target_compile_options(object_layout_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(object_layout_test PRIVATE luthr_static)
 foreach(collector IN ITEMS incremental generational)
-  foreach(kind IN ITEMS closure capture cell managed userdata userdata_values table_lua table_api table_record)
+  foreach(kind IN ITEMS closure capture cell managed userdata userdata_values table_lua table_api table_record table_date)
     add_test(NAME object_layout_${kind}_${collector}
       COMMAND object_layout_test ${kind} ${collector})
     set_tests_properties(object_layout_${kind}_${collector} PROPERTIES

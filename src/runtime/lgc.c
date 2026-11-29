@@ -719,7 +719,7 @@ l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
   if (!__atomic_compare_exchange_n(&table->marked, &expected, next, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     return 0;
-  if (promote) work->promoted += sizeof(Table) + table->inline_bytes;
+  if (promote) work->promoted += sizeof(Table) + luaH_inlinebytes(table);
   return 1;
 }
 
@@ -766,7 +766,7 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
   if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
       markscalar(work, gco2t(object), state, marked)) {
     work->claims++;
-    work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
+    work->marked += sizeof(Table) + luaH_inlinebytes(gco2t(object));
     return;
   }
   if (!claimwhite(state, object, marked)) return;
@@ -781,7 +781,7 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
       markwork(work, luaH_recordobject(keys));
       work->record_shape = keys;
     }
-    work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
+    work->marked += sizeof(Table) + luaH_inlinebytes(gco2t(object));
     luaC_finishstrong(work, object, keys == 0 &&
                       (luaC_markstate(work->global) & LUA_MARK_YOUNG));
   }
@@ -1060,7 +1060,9 @@ static void resetweakstamps (global_State *g) {
     LuaAllocPage *page;
     size_t blockbytes = luaMP_binbytes(pool);
     size_t stride = sizeof(LuaAllocBlock) + blockbytes;
-    if (blockbytes > LUA_TABLE_INLINE_LIMIT) continue;
+    if (blockbytes > LUA_TABLE_INLINE_LIMIT &&
+        pool != luaMP_sizeclass(sizeof(Table) + LUA_TABLE_FIXED_HASH_BYTES))
+      continue;
     for (page = g->sweep_pages[pool]; page != NULL; page = page->sweep_next) {
       size_t offset, limit = luaMP_slotend(page);
       if (page->state != LUA_PAGE_OPEN || page->sweep_epoch == 0) continue;
@@ -2794,7 +2796,7 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
       Table *table = gco2t(object);
       size = luaH_pooledsize(table);
       if (size == 0) return 0;
-      headers += cast(l_mem, sizeof(*table) + table->inline_bytes);
+      headers += cast(l_mem, sizeof(*table) + luaH_inlinebytes(table));
     }
     else {
       lua_assert(!tofinalize(object));
