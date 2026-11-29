@@ -26,8 +26,13 @@ enum { LUA_NATIVE_CALL_WORDS = 32 };
 enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
   LUA_LOOP_STACK_ONLY = 8, LUA_LOOP_FILL_TABLES = 16, LUA_LOOP_FILL_INTS = 32,
-  LUA_LOOP_METHOD = 64, LUA_LOOP_METHOD_SHIFT = 8  /* receiver register */
+  LUA_LOOP_METHOD = 64, LUA_LOOP_FILL_RECORDS = 128,
+  LUA_LOOP_METHOD_SHIFT = 8  /* receiver register */
 };
+
+struct LuaRecordFill;
+LUAI_FUNC int luaJ_recordfill (const Proto *, const Instruction *, unsigned,
+                               struct LuaRecordFill *);
 
 typedef struct LuaLoopSite {
   int pc;

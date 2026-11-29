@@ -336,12 +336,13 @@ l_sinline void publishleafmarks (uint64_t *stamp, uint64_t lanes,
 
 /* The caller initializes headers and table payloads together while the
 ** array layout is reserved. The cache page is enrolled in shared sweeping. */
-unsigned luaC_trycachedtables (lua_State *L, unsigned count, uintptr_t sharing,
-                                LuaTableRun *run, LuaTableBirth *birth) {
+unsigned luaC_trycachedtables (lua_State *L, size_t size, unsigned count,
+                               uintptr_t sharing, LuaTableRun *run,
+                               LuaTableBirth *birth) {
   global_State *g = G(L);
   LuaAllocPage *page;
   int local = sharing == cast(uintptr_t, L);
-  count = luaM_trycachedtablerun(L, count, run);
+  count = luaM_trycachedtablerun(L, size, count, run);
   if (count == 0) return 0;
   page = run->page;
   birth->epoch = g->sweep_plan.epoch;

@@ -187,14 +187,14 @@ int luaC_tasktableeligible (lua_State *L, size_t bytes) {
   return nurseryopen(L) && taskspace(L, bytes);
 }
 
-l_sinline unsigned tasktablebatch (lua_State *L, unsigned count) {
+l_sinline unsigned tasktablebatch (lua_State *L, size_t size, unsigned count) {
   size_t used = L->task_nursery_bytes;
   size_t capacity = taskcapacity(L);
   size_t limit = used != 0 ? L->task_nursery_limit : TASK_NURSERY_START;
   size_t room, until_poll;
   if (!nurseryopen(L) || used >= capacity || used >= limit) return 0;
-  room = (capacity - used) / LUA_TABLE_BARE_BYTES;
-  until_poll = (limit - used - 1) / LUA_TABLE_BARE_BYTES + 1;
+  room = (capacity - used) / size;
+  until_poll = (limit - used - 1) / size + 1;
   if (room > until_poll) room = until_poll;
   return count > room ? cast_uint(room) : count;
 }
@@ -218,13 +218,14 @@ static void charge (lua_State *L, size_t bytes) {
   }
 }
 
-unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
+unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
+                               LuaTableRun *run) {
   size_t bytes;
-  count = tasktablebatch(L, count);
+  count = tasktablebatch(L, size, count);
   if (count == 0) return 0;
-  count = luaM_trytasktablerun(L, count, run);
+  count = luaM_trytasktablerun(L, size, count, run);
   if (count == 0) return 0;
-  bytes = LUA_TABLE_BARE_BYTES * count;
+  bytes = size * count;
   if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
   charge(L, bytes);
   L->task_live_bytes += bytes;
@@ -625,10 +626,14 @@ int luaC_bindtaskuserdata (lua_State *L, Udata *userdata, Table *mt,
 
 /* Immutable key layouts belong to the cohort's root directory. Only the
 ** pass that prunes that directory needs to visit each record's layout. */
+int luaC_trytasklayout (lua_State *L, GCObject *keys) {
+  lua_assert(keys->tt == LUA_VSHRSTR || !luaC_tasktable(gco2t(keys)));
+  return tryretaintaskroot(L, keys, LUA_TASK_ROOT_LAYOUT);
+}
+
 int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys) {
   if (!luaC_tasktable(table)) return 0;
-  lua_assert(keys->tt == LUA_VSHRSTR || !luaC_tasktable(gco2t(keys)));
-  if (tryretaintaskroot(L, keys, LUA_TASK_ROOT_LAYOUT)) return 1;
+  if (luaC_trytasklayout(L, keys)) return 1;
   luaC_sealtask(L);
   return 0;
 }
@@ -648,8 +653,8 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
   return 1;
 }
 
-/* New rows have no edges. An old owner can keep the entire range alive
-** through the next young sweep without linking each child. */
+/* Rows contain no collectable field values. The root directory retains
+** any record layout. An old owner remembers the entire range at once. */
 void luaC_linktasktablerun (lua_State *L, Table *parent,
                             const LuaTableRun *run) {
   uint64_t state = luaC_tablestate(parent);

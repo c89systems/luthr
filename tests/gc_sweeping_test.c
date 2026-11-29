@@ -40,12 +40,13 @@ static struct fixture {
 static lua_State *arming_writer;
 static unsigned arming_rows;
 
-unsigned __real_luaC_trycachedtables(lua_State *, unsigned, uintptr_t,
+unsigned __real_luaC_trycachedtables(lua_State *, size_t, unsigned, uintptr_t,
                                      LuaTableRun *, LuaTableBirth *);
-unsigned __wrap_luaC_trycachedtables(lua_State *L, unsigned count,
+unsigned __wrap_luaC_trycachedtables(lua_State *L, size_t size, unsigned count,
                                      uintptr_t sharing, LuaTableRun *run,
                                      LuaTableBirth *birth) {
-  unsigned added = __real_luaC_trycachedtables(L, count, sharing, run, birth);
+  unsigned added =
+      __real_luaC_trycachedtables(L, size, count, sharing, run, birth);
   if (L == arming_writer) {
     unsigned mark;
     require(added >= 3 && luaA_ownerpage(birth->sharing) == run->page);
@@ -379,7 +380,7 @@ static int shared_leaf_birth(lua_State *state) {
   luaW_stop(state);
   luaC_beginsweep(state, SWEEP_OLD, 0);
   luaW_start(state);
-  require(luaH_fillnewtables(state, parent, 1, 2, state->top.p - 1) == 2);
+  require(luaH_fillnewtables(state, parent, 1, 2, state->top.p - 1, NULL) == 2);
   leaf = gco2t(getArrVal(parent, 0)->gc);
   block = (const LuaAllocBlock *)leaf - 1;
   test.birth_page = luaMP_page(block);
@@ -420,7 +421,8 @@ static void *write_arming_rows(void *argument) {
   lua_State *writer = argument;
   Table *parent = (Table *)lua_topointer(writer, 1);
   lua_lock(writer);
-  require(luaH_fillnewtables(writer, parent, 1, 3, writer->top.p - 1) == 3);
+  require(luaH_fillnewtables(writer, parent, 1, 3, writer->top.p - 1, NULL) ==
+          3);
   for (unsigned i = 0; i < 3; i++) {
     GCObject *row = getArrVal(parent, i)->gc;
     require(!iswhite(G(writer), row));

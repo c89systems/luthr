@@ -1280,14 +1280,18 @@ static unsigned taketablerun (LuaAllocPage *page, unsigned count,
   return count;
 }
 
-unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
-  LuaAllocPage *page = L->task_alloc_pages[LUA_ALLOC_TABLE_POOL];
+unsigned luaM_trytasktablerun (lua_State *L, size_t size, unsigned count,
+                               LuaTableRun *run) {
+  unsigned pool = size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
+                                               : luaMP_sizeclass(size);
+  LuaAllocPage *page = L->task_alloc_pages[taskpageindex(pool)];
   if (!taskpageavailable(page)) return 0;
   count = taketablerun(page, count, run);
   luaMP_setrange(page->trace_slots, run->first, count);
   luaMP_setrange(luaMP_taskbits(page)->young, run->first, count);
-  luaMP_setrange(luaMP_leafmarks(page), run->first, count);
-  chargetaskslots(L, page, LUA_TABLE_BARE_BYTES * count, count, 1);
+  if (pool == LUA_ALLOC_TABLE_POOL)
+    luaMP_setrange(luaMP_leafmarks(page), run->first, count);
+  chargetaskslots(L, page, size * count, count, 1);
   return count;
 }
 
@@ -1527,15 +1531,17 @@ void *luaM_trycachedbytes (lua_State *L, size_t size) {
 }
 
 /* Reserve a range without publishing headers or polling. */
-unsigned luaM_trycachedtablerun (lua_State *L, unsigned count, LuaTableRun *run) {
-  LuaAllocPage *page =
-    *cachepage(allocationcache(L), LUA_ALLOC_TABLE_POOL);
+unsigned luaM_trycachedtablerun (lua_State *L, size_t size, unsigned count,
+                                 LuaTableRun *run) {
+  unsigned pool = size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
+                                               : luaMP_sizeclass(size);
+  LuaAllocPage *page = *cachepage(allocationcache(L), pool);
   if (page == NULL || !luaMP_haslocal(page) ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
     return 0;
   count = taketablerun(page, count, run);
   page->used += count;
-  account(L, -cast(l_mem, count * LUA_TABLE_BARE_BYTES));
+  account(L, -cast(l_mem, count * size));
   return count;
 }
 

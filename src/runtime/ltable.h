@@ -1183,8 +1183,16 @@ LUAI_FUNC void luaH_set (lua_State *L, Table *t, const TValue *key,
 LUAI_FUNC Table *luaH_newtable (lua_State *, unsigned, unsigned, int);
 LUAI_FUNC Table *luaH_trycachedtable (lua_State *, unsigned, unsigned);
 enum { LUA_TABLE_FILL_BATCH = 32 };
+typedef struct LuaRecordFill {
+  LuaRecordShape keys;
+  struct {
+    lua_Unsigned multiplier, addend;
+    lu_byte reg;  /* optional result register of the initializer */
+  } fields[LUA_RECORD_MAX_FIELDS];
+} LuaRecordFill;
+
 LUAI_FUNC int luaH_fillnewtables (lua_State *, Table *, lua_Integer,
-                                  unsigned, StkId);
+                                  unsigned, StkId, const LuaRecordFill *);
 LUAI_FUNC unsigned luaH_fillindices (lua_State *, Table *, lua_Integer,
                                      unsigned);
 /* Fill an unpublished flat hash from distinct, permanent VM roots and scalars. */

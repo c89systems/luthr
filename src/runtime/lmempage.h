@@ -184,9 +184,9 @@ LUAI_FUNC void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
                                     unsigned count, l_mem bytes, int private);
 LUAI_FUNC void luaMP_resetnotice (LuaAllocPage *page);
 LUAI_FUNC void *luaM_trytasktable (lua_State *L, size_t size, int refill);
-LUAI_FUNC unsigned luaM_trytasktablerun (lua_State *, unsigned,
+LUAI_FUNC unsigned luaM_trytasktablerun (lua_State *, size_t, unsigned,
                                          LuaTableRun *);
-LUAI_FUNC unsigned luaM_trycachedtablerun (lua_State *, unsigned,
+LUAI_FUNC unsigned luaM_trycachedtablerun (lua_State *, size_t, unsigned,
                                            LuaTableRun *);
 LUAI_FUNC void *luaM_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill);

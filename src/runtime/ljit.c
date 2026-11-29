@@ -9,8 +9,10 @@
 #include <unistd.h>
 
 #include "ljit.h"
+#include "lfunc.h"
 #include "lmem.h"
 #include "lopcodes.h"
+#include "ltable.h"
 
 enum {
   JIT_MIN_WORDS = 3,
@@ -27,6 +29,73 @@ static int arithmetic (OpCode op) {
 
 static int validconstant (const Proto *p, int index, int key) {
   return index < p->sizek && (!key || ttisshrstring(&p->k[index]));
+}
+
+/* Each field is an integer constant or an affine expression of the numeric
+** loop index. Keep every original instruction available on a side exit. */
+int luaJ_recordfill (const Proto *p, const Instruction *body, unsigned words,
+                       LuaRecordFill *plan) {
+  const LuaRecordSite *site = luaF_recordsite(p, cast_int(body - p->code));
+  const Instruction *at = body + 2, *store = body + words - 2;
+  Instruction create = *body, loop = store[1];
+  int control = GETARG_A(loop), row = GETARG_A(create), index = control + 2;
+  unsigned i, count, cost = words - 1;
+  if (site == NULL || site->keys == 0 || GET_OPCODE(*store) != OP_SETTABLE ||
+      TESTARG_k(*store) || GETARG_A(*store) >= control ||
+      GETARG_B(*store) != index || GETARG_C(*store) != row || row <= index)
+    return 0;
+  count = luaH_recordcount(site->keys);
+  for (i = 0; i < count; i++) {
+    lua_Unsigned multiplier = 1, addend = 0;
+    int reg = NO_REG, source = index;
+    Instruction ins;
+    OpCode op;
+    if (at >= store) return 0;
+    ins = *at++;
+    op = GET_OPCODE(ins);
+    if (op != OP_SETFIELD) {
+      if ((op != OP_ADDI && op != OP_ADDK && op != OP_SUBK && op != OP_MULK) ||
+          store - at < 2 || GETARG_B(ins) != index ||
+          GET_OPCODE(*at) != (op == OP_ADDI ? OP_MMBINI : OP_MMBINK))
+        return 0;
+      source = reg = GETARG_A(ins);
+      if (source <= index || source == row || source >= p->maxstacksize)
+        return 0;
+      if (op == OP_ADDI) addend = l_castS2U(GETARG_sC(ins));
+      else {
+        int constant = GETARG_C(ins);
+        lua_Unsigned n;
+        if (!validconstant(p, constant, 0) || !ttisinteger(&p->k[constant]))
+          return 0;
+        n = l_castS2U(ivalue(&p->k[constant]));
+        if (op == OP_MULK) multiplier = n;
+        else addend = op == OP_SUBK ? 0 - n : n;
+      }
+      --cost;  /* the original integer arithmetic skips its metamethod */
+      ++at;
+      ins = *at++;
+    }
+    if (GET_OPCODE(ins) != OP_SETFIELD || GETARG_A(ins) != row ||
+        !validconstant(p, GETARG_B(ins), 1) ||
+        tsvalue(&p->k[GETARG_B(ins)]) != luaH_recordname(site->keys, i))
+      return 0;
+    if (TESTARG_k(ins)) {
+      int constant = GETARG_C(ins);
+      if (reg != NO_REG || !validconstant(p, constant, 0) ||
+          !ttisinteger(&p->k[constant])) return 0;
+      multiplier = 0;
+      addend = l_castS2U(ivalue(&p->k[constant]));
+    }
+    else if (GETARG_C(ins) != source) return 0;
+    if (plan != NULL) {
+      plan->fields[i].multiplier = multiplier;
+      plan->fields[i].addend = addend;
+      plan->fields[i].reg = cast_byte(reg);
+    }
+  }
+  if (at != store) return 0;
+  if (plan != NULL) plan->keys = site->keys;
+  return cost;
 }
 
 static Instruction callsource (const Proto *p, int start, int pc,
@@ -266,6 +335,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           GETARG_C(store) == GETARG_A(create))
         *flags |= LUA_LOOP_FILL_TABLES;
     }
+    else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
+      *flags |= LUA_LOOP_FILL_RECORDS;
   }
   if (dispatch != NULL) *dispatch = loopdispatch;
   return start;

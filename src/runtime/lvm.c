@@ -1516,19 +1516,6 @@ static const TValue *projectedvalue (const LuaRecordSite *site,
   }
 }
 
-l_sinline const LuaRecordSite *constructorsite (const Proto *p,
-                                               const Instruction *at) {
-  int index = cast_int(at - p->code);
-  int low = 0, high = p->sizerecords;
-  while (low < high) {
-    int middle = low + (high - low) / 2;
-    if (p->records[middle].pc < index) low = middle + 1;
-    else high = middle;
-  }
-  if (low < p->sizerecords && p->records[low].pc == index) return &p->records[low];
-  return NULL;
-}
-
 static void __attribute__((noinline)) projecttable (
     lua_State *L, const Proto *proto, CallInfo *ci, StkId result,
     const Instruction *first, const LuaRecordSite *site) {
@@ -1566,7 +1553,7 @@ static void __attribute__((noinline)) createtable (
     array += cast_uint(GETARG_Ax(extra)) * (MAXARG_vC + 1);
   }
   if (proto->sizerecords != 0) {
-    const LuaRecordSite *site = constructorsite(proto, at);
+    const LuaRecordSite *site = luaF_recordsite(proto, cast_int(at - proto->code));
     if (site != NULL) {
       keys = site->keys;
       /* Placement only. Ownership and metamethods still follow the store. */
@@ -1607,9 +1594,11 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
 ** one reservation. The loop counter and any temporary slot describe
 ** exactly the completed prefix on every exit. */
 static const Instruction *__attribute__((noinline))
-filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words,
-               int *retry) {
+filltableloop (lua_State *L, const Proto *p, StkId base, const Instruction *body,
+               unsigned words, unsigned flags, int *retry) {
   unsigned cost = words == 2 ? 2 : 3;
+  LuaRecordFill record;
+  const LuaRecordFill *plan = NULL;
   StkId loop = base + GETARG_A(body[words - 1]);
   const TValue *parent = s2v(base + GETARG_A(body[words - 2]));
   lua_Unsigned remaining;
@@ -1622,6 +1611,12 @@ filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words
       L->policy != NULL || luaTK_hasstops(L)) return NULL;
   remaining = l_castS2U(ivalue(s2v(loop)));
   index = ivalue(s2v(loop + 2));
+  if (flags & LUA_LOOP_FILL_RECORDS) {
+    cost = luaJ_recordfill(p, body, words, &record);
+    lua_assert(cost != 0);
+    if (cost == 0) return NULL;
+    plan = &record;
+  }
   budget = L->poll_remaining;
   count = budget / cost;
   if (count > LUA_TABLE_FILL_BATCH) count = LUA_TABLE_FILL_BATCH;
@@ -1634,12 +1629,24 @@ filltableloop (lua_State *L, StkId base, const Instruction *body, unsigned words
     added = luaH_fillindices(L, hvalue(parent), index, count);
   else
     added = luaH_fillnewtables(L, hvalue(parent), index, count,
-                               base + GETARG_A(body[0]));
+                               base + GETARG_A(body[0]), plan);
   if (added <= 0) {
     *retry = added == 0;
     return NULL;
   }
   completed = cast_uint(added);
+  if (plan != NULL) {
+    lua_Unsigned last = l_castS2U(index) + completed - 1;
+    unsigned i;
+    for (i = 0; i < luaH_recordcount(record.keys); i++) {
+      unsigned reg = record.fields[i].reg;
+      if (reg != NO_REG) {
+        lua_Integer value = l_castU2S(record.fields[i].multiplier * last +
+                                       record.fields[i].addend);
+        setivalue(s2v(base + reg), value);
+      }
+    }
+  }
   /* Task allocation can schedule an earlier poll for its nursery. */
   if (L->poll_remaining == budget)
     L->poll_remaining -= completed * cost - 1;  /* vmfetch charged one */
@@ -1878,7 +1885,7 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     vmbreak;
   }
   vmcase(LUA_PROJECT_TABLE) {
-    const LuaRecordSite *site = constructorsite(p, ip);
+    const LuaRecordSite *site = luaF_recordsite(p, cast_int(ip - code));
     lua_assert(site != NULL && site->projection != 0);
     if (l_unlikely(trap || ci->u.l.captures != 0 ||
                    L->poll_remaining <= site->projection || gethookmask(L))) {
@@ -2038,11 +2045,12 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
       const TValue *receiver = s2v(base + (site->flags >> LUA_LOOP_METHOD_SHIFT));
       if (!ttistable(receiver) && !ttisfulluserdata(receiver)) goto ordinaryloop;
     }
-    if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS)) {
+    if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS |
+                        LUA_LOOP_FILL_RECORDS)) {
       int retry = (site->flags & LUA_LOOP_FILL_INTS) != 0;
       if (ci->u.l.captures == 0) {
-        const Instruction *resume = filltableloop(L, base, ip, site->words,
-                                                  &retry);
+        const Instruction *resume = filltableloop(L, p, base, ip, site->words,
+                                                  site->flags, &retry);
         if (resume != NULL) {
           pc = resume;
           updatetrap(ci);

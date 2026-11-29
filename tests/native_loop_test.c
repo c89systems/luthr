@@ -40,6 +40,7 @@ static struct {
   int installed;
 } new_rows;
 static unsigned nursery_batches, nursery_batch_polls, nursery_crossings;
+static unsigned record_batches, nursery_record_batches;
 static unsigned nursery_remembered_edits;
 static lua_State *string_task;
 static unsigned string_page_resets;
@@ -115,9 +116,10 @@ int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
 }
 
 int __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
-                              StkId);
+                              StkId, const LuaRecordFill *);
 int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
-                              unsigned count, StkId result) {
+                              unsigned count, StkId result,
+                              const LuaRecordFill *plan) {
   int added;
   if (L == row_retry.writer && key >= 4 && count >= 4) {
     if (row_retry.missed == 0) {
@@ -127,7 +129,12 @@ int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
     if (row_retry.resumed == 0)
       row_retry.resumed = key;
   }
-  added = __real_luaH_fillnewtables(L, table, key, count, result);
+  added = __real_luaH_fillnewtables(L, table, key, count, result, plan);
+  if (plan != NULL && added > 1) {
+    __atomic_fetch_add(&record_batches, 1, __ATOMIC_RELAXED);
+    if (luaC_tasktable(table))
+      __atomic_fetch_add(&nursery_record_batches, 1, __ATOMIC_RELAXED);
+  }
   if (added > 0 && luaC_tasktable(table)) {
     const LuaAllocBlock *block =
         (const LuaAllocBlock *)getArrVal(table, key - 1)->gc - 1;
@@ -337,6 +344,82 @@ static void check_owned_row_fields(lua_State *L) {
   lua_xmove(L, child, 4);
   require(lua_resume(child, L, 3, &results) == LUA_OK && results == 1);
   require(lua_tonumber(child, -1) == 245350.5);
+}
+
+static void check_record_batches(lua_State *L) {
+  enum { WIDTH = 2, ROWS = 4096 };
+  LuaSchedulerConfig config = {.slots = WIDTH,
+                               .carriers = 2 * WIDTH,
+                               .native_limit = WIDTH,
+                               .callback_limit = WIDTH};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[WIDTH] = {0};
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L,
+              "return function(n, rows) "
+              "  rows = rows or {} "
+              "  for i=1,n do "
+              "    rows[i]={key=i,value=i*0x4000000000000000,shift=i-7,tag=5} "
+              "  end "
+              "  return rows "
+              "end") == LUA_OK);
+  __atomic_store_n(&record_batches, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_record_batches, 0, __ATOMIC_RELAXED);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, ROWS);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(__atomic_load_n(&record_batches, __ATOMIC_RELAXED) > 0);
+  require(luaL_loadstring(
+              L,
+              "local build = ... "
+              "local writes = 0 "
+              "local parent = setmetatable({}, {__newindex=function(t,i,v) "
+              "  assert(v.key==i and v.shift==i-7) "
+              "  writes=writes+1; rawset(t,i,v) "
+              "end}) "
+              "assert(build(128,parent)==parent and writes==128)") == LUA_OK);
+  lua_pushvalue(L, 1);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, child, 1);
+    lua_pushinteger(child, ROWS);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 1) == 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1);
+  }
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(__atomic_load_n(&nursery_record_batches, __ATOMIC_RELAXED) > 0);
+
+  /* Drop the prototype and retain only its constructed records. */
+  lua_remove(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= WIDTH + 1; i++) {
+    require(luaL_loadstring(
+                L, "local rows,n = ... "
+                   "assert(#rows == n and rows[1] ~= rows[2]) "
+                   "for j=1,n do "
+                   "  local row=rows[j] "
+                   "  assert(row.key==j and row.value==j*0x4000000000000000 "
+                   "         and row.shift==j-7 and row.tag==5) "
+                   "end "
+                   "rows[1].value={rows[n]} "
+                   "rows[n]=nil "
+                   "collectgarbage('collect') "
+                   "assert(rows[1].value[1].key==n)") == LUA_OK);
+    lua_pushvalue(L, i);
+    lua_pushinteger(L, ROWS);
+    require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+  }
 }
 
 static unsigned hash_polls, hash_reinsertions;
@@ -2528,6 +2611,7 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "owned_row_fields_incremental") == 0 ? LUA_GCINC
                                                                    : LUA_GCGEN);
     check_owned_row_fields(L);
+    check_record_batches(L);
   } else if (strcmp(argv[1], "shared_hash_incremental") == 0 ||
              strcmp(argv[1], "shared_hash_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC

@@ -52,6 +52,16 @@ enum { LUA_SCALAR_REGISTERS = 8, LUA_SCALAR_CODE_LIMIT = 16 };
 LUAI_FUNC Proto *luaF_newproto (lua_State *L);
 LUAI_FUNC Proto *luaF_newloadedproto (lua_State *L, int instructions);
 LUAI_FUNC void luaF_lowerproto (lua_State *L, Proto *p);
+l_sinline const LuaRecordSite *luaF_recordsite (const Proto *p, int pc) {
+  int low = 0, high = p->sizerecords;
+  while (low < high) {
+    int middle = low + (high - low) / 2;
+    if (p->records[middle].pc < pc) low = middle + 1;
+    else high = middle;
+  }
+  return low < p->sizerecords && p->records[low].pc == pc
+    ? &p->records[low] : NULL;
+}
 LUAI_FUNC CClosure *luaF_newCclosure (lua_State *L, int nupvals);
 LUAI_FUNC LClosure *luaF_newLclosure (lua_State *L, int nupvals);
 LUAI_FUNC void luaF_initupvals (lua_State *L, LClosure *cl);

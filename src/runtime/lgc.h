@@ -490,9 +490,10 @@ LUAI_FUNC int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value);
 LUAI_FUNC int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
                                 GCObject *value);
 LUAI_FUNC int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys);
+LUAI_FUNC int luaC_trytasklayout (lua_State *L, GCObject *keys);
 LUAI_FUNC int luaC_taskallocate (lua_State *L, GCObject *object, size_t bytes);
 LUAI_FUNC GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill);
-LUAI_FUNC unsigned luaC_trytasktablerun (lua_State *, unsigned,
+LUAI_FUNC unsigned luaC_trytasktablerun (lua_State *, size_t, unsigned,
                                          LuaTableRun *);
 LUAI_FUNC void luaC_linktasktablerun (lua_State *, Table *,
                                       const LuaTableRun *);
@@ -503,7 +504,7 @@ typedef struct LuaTableBirth {
   lu_byte mark, leaf;
 } LuaTableBirth;
 
-LUAI_FUNC unsigned luaC_trycachedtables (lua_State *, unsigned, uintptr_t,
+LUAI_FUNC unsigned luaC_trycachedtables (lua_State *, size_t, unsigned, uintptr_t,
                                          LuaTableRun *, LuaTableBirth *);
 LUAI_FUNC void luaC_linkcachedtablerun (lua_State *, Table *,
                                         const LuaTableRun *,
