@@ -1938,6 +1938,29 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     vmbreak;
   }
 #undef STORELOAD
+  vmcase(LUA_ADD_FIELD) {
+    Instruction add = *pc;
+    TValue *receiver = vRB(i);
+    lua_Integer delta;
+    if (l_unlikely(trap || L->poll_remaining <= 2 || gethookmask(L) ||
+                   !ttistable(receiver))) {
+      directdispatch(OP_GETFIELD);
+    }
+    if (GET_OPCODE(add) == OP_ADDI)
+      delta = GETARG_sC(add);
+    else {
+      TValue *operand = vRC(add);
+      if (l_unlikely(!ttisinteger(operand))) { directdispatch(OP_GETFIELD); }
+      delta = ivalue(operand);
+    }
+    if (l_unlikely(!luaH_tryaddfield(L, hvalue(receiver), tsvalue(KC(i)),
+                                    delta, s2v(RA(i))))) {
+      directdispatch(OP_GETFIELD);
+    }
+    pc += 3;  /* integer addition skips its metamethod instruction */
+    L->poll_remaining -= 2;
+    continue;  /* reuse the main instruction fetch */
+  }
 /* The first operation cannot suspend. A hook or poll due at the second
 ** instruction uses the ordinary fetch so the VM observes the same boundary.
 ** Enter the second handler with its original PCs before it can raise or park. */
@@ -2139,6 +2162,25 @@ static int functionfieldsite (const Proto *p, int pc) {
          memcmp(getshrstr(tsvalue(value)), "func", 4) == 0;
 }
 
+/* Both arithmetic operands and the store must use uncaptured registers.
+** Keep every instruction independently dispatchable for side entries and
+** leave the entire expression to the interpreter when a guard fails. */
+static int addfieldsite (const Proto *p, int pc) {
+  Instruction load = p->code[pc], add = p->code[pc + 1], store = p->code[pc + 3];
+  int reg = GETARG_A(load), table = GETARG_B(load), key = GETARG_C(load);
+  unsigned op = p->dispatch[pc + 1].opcode;
+  if (op != OP_ADD && op != OP_ADDI) return 0;
+  if (reg == table || reg >= p->maxstacksize || table >= p->maxstacksize ||
+      key >= p->sizek || !ttisshrstring(&p->k[key]) ||
+      GETARG_A(add) != reg || GETARG_B(add) != reg ||
+      p->dispatch[pc + 3].opcode != OP_SETFIELD || TESTARG_k(store) ||
+      GETARG_A(store) != table || GETARG_B(store) != key || GETARG_C(store) != reg)
+    return 0;
+  if (op == OP_ADDI) return GET_OPCODE(p->code[pc + 2]) == OP_MMBINI;
+  return GETARG_C(add) != reg && GETARG_C(add) < p->maxstacksize &&
+         GET_OPCODE(p->code[pc + 2]) == OP_MMBIN;
+}
+
 void luaV_linkdispatch (Proto *p) {
   const int32_t *offsets = execute(NULL, NULL);
   int pc;
@@ -2148,6 +2190,8 @@ void luaV_linkdispatch (Proto *p) {
     if (op == OP_CALL && pc + 1 < p->sizecode &&
         p->dispatch[pc + 1].opcode == OP_GETFIELD && functionfieldsite(p, pc))
       op = LUA_CALL_FUNCTION_FIELD;
+    else if (op == OP_GETFIELD && pc < p->sizecode - 3 && addfieldsite(p, pc))
+      op = LUA_ADD_FIELD;
     p->dispatch[pc].offset = offsets[op];
   }
 }

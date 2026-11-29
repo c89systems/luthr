@@ -4,6 +4,7 @@
 #include "laccess.h"
 #include "ltableaccess.h"
 #include "ldo.h"
+#include "lvm.h"
 
 _Static_assert(LUA_TABLE_WRITERS % LUA_TABLE_WRITER_GROUPS == 0,
                "writer groups must cover all rows");
@@ -408,44 +409,75 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
   luaC_barrierback(L, obj2gco(table), value);
 }
 
+typedef struct LocalField {
+  lu_byte *node_tag;
+  unsigned index;
+  lu_byte tag;
+} LocalField;
+
+l_sinline Value *localshortfield (Table *table, TString *name, LocalField *field) {
+  Node *nodes = table->node;
+  LuaRecordShape keys = luaH_recordshape(nodes);
+  if (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES))
+    return NULL;
+  if (keys != 0) {
+    uintptr_t tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+    unsigned index = luaH_recordindex(keys, name);
+    if (index == luaH_recordcount(keys)) return NULL;
+    field->node_tag = NULL;
+    field->index = index;
+    field->tag = luaH_recordtag(tags, index);
+    return luaH_inlinerecordvalues(table) + index;
+  }
+  else {
+    Node *node;
+    lua_assert(luaH_hashdir(nodes) == NULL);
+    node = luaH_shortposition(nodes, name);
+    if (!keyisshrstr(node) || keystrval(node) != name) return NULL;
+    field->node_tag = &node->u.tt_;
+    field->index = 0;
+    field->tag = __atomic_load_n(field->node_tag, __ATOMIC_ACQUIRE);
+    return &node->u.value_;
+  }
+}
+
 /* A private scalar replacement preserves both the key and the graph. The
 ** marker can see the field without taking ownership. While it is tracing,
 ** use its ordinary version protocol for any tag change. A present field
 ** also bypasses __newindex when the table has a metatable. */
 l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
                                    const TValue *value) {
-  lu_byte tag = rawtt(value), oldtag;
-  Node *nodes = table->node;
-  LuaRecordShape keys = luaH_recordshape(nodes);
+  lu_byte tag = rawtt(value);
+  LocalField field;
   Value *payload;
-  lu_byte *node_tag = NULL;
-  unsigned field = 0;
-  if (tagisempty(tag) || (tag & BIT_ISCOLLECTABLE) ||
-      (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)))
-    return 0;
-  if (keys != 0) {
-    uintptr_t tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
-    field = luaH_recordindex(keys, name);
-    if (field == luaH_recordcount(keys)) return 0;
-    oldtag = luaH_recordtag(tags, field);
-    payload = luaH_inlinerecordvalues(table) + field;
-  }
-  else {
-    Node *node;
-    lua_assert(luaH_hashdir(nodes) == NULL);
-    node = luaH_shortposition(nodes, name);
-    if (!keyisshrstr(node) || keystrval(node) != name) return 0;
-    node_tag = &node->u.tt_;
-    oldtag = __atomic_load_n(node_tag, __ATOMIC_ACQUIRE);
-    payload = &node->u.value_;
-  }
-  if (tagisempty(oldtag) || (oldtag & BIT_ISCOLLECTABLE) ||
-      (tag != oldtag && luaC_tracing(L))) return 0;
+  if (tagisempty(tag) || (tag & BIT_ISCOLLECTABLE)) return 0;
+  payload = localshortfield(table, name, &field);
+  if (payload == NULL || tagisempty(field.tag) ||
+      (field.tag & BIT_ISCOLLECTABLE) ||
+      (tag != field.tag && luaC_tracing(L))) return 0;
   __atomic_store(payload, &val_(value), __ATOMIC_RELEASE);
-  if (tag != oldtag) {
-    if (node_tag != NULL) __atomic_store_n(node_tag, tag, __ATOMIC_RELEASE);
-    else luaH_setrecordtag(&table->arraydata, field, tag);
+  if (tag != field.tag) {
+    if (field.node_tag != NULL)
+      __atomic_store_n(field.node_tag, tag, __ATOMIC_RELEASE);
+    else luaH_setrecordtag(&table->arraydata, field.index, tag);
   }
+  return 1;
+}
+
+int luaH_tryaddfield (lua_State *L, Table *table, TString *name,
+                      lua_Integer delta, TValue *result) {
+  LocalField field;
+  Value *payload;
+  lua_Integer sum;
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1))
+    return 0;
+  payload = localshortfield(table, name, &field);
+  if (payload == NULL || field.tag != LUA_VNUMINT) return 0;
+  /* The field is present throughout and neither key nor tag changes. */
+  sum = intop(+, __atomic_load_n(&payload->i, __ATOMIC_RELAXED), delta);
+  __atomic_store_n(&payload->i, sum, __ATOMIC_RELEASE);
+  setivalue(result, sum);
   return 1;
 }
 

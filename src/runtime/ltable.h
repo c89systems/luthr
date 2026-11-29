@@ -1162,6 +1162,8 @@ LUAI_FUNC int luaH_borrowarray (Table *, lua_Integer, LuaArrayBorrow *);
 LUAI_FUNC int luaH_trytasksetshort (lua_State *, Table *, uint64_t,
                                      const TValue *, TValue *, int);
 LUAI_FUNC int luaH_trysetfield (lua_State *, Table *, const TValue *, TValue *, int);
+LUAI_FUNC int luaH_tryaddfield (lua_State *, Table *, TString *, lua_Integer,
+                                TValue *);
 LUAI_FUNC int luaH_trysetrecord (lua_State *, Table *, TString *, unsigned,
                                  TValue *);
 LUAI_FUNC int luaH_setshared (lua_State *, Table *, const TValue *, TValue *, int);

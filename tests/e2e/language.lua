@@ -18,6 +18,61 @@ local a,b,c = table.unpack(packed,1,3)
 assert(a==nil and b==42 and c==nil)
 
 do
+  local function add(t, delta)
+    t.value = t.value + delta
+    t.value = t.value + 1
+    return t
+  end
+
+  local counter = {value = math.maxinteger}
+  assert(add(counter, 0).value == math.mininteger)
+  assert(add(counter, 2).value == math.mininteger + 3)
+  counter.value = 39.5
+  assert(add(counter, 1.5).value == 42.0 and math.type(counter.value) == 'float')
+
+  local reads, adds, writes = 0, 0, 0
+  local operand = setmetatable({}, {__add = function(_, delta)
+    adds = adds + 1
+    return 39 + delta
+  end})
+  local proxy = setmetatable({}, {
+    __index = function(_, key)
+      assert(key == 'value')
+      reads = reads + 1
+      return operand
+    end,
+    __newindex = function(t, key, value)
+      assert(key == 'value' and value == 41)
+      writes = writes + 1
+      rawset(t, key, value)
+    end,
+  })
+  assert(add(proxy, 2).value == 42)
+  assert(reads == 1 and adds == 1 and writes == 1)
+
+  local function add_captured(t, delta)
+    local function replace() delta = 40 end
+    replace()
+    t.value = t.value + delta
+    return t.value
+  end
+  counter.value = 2
+  assert(add_captured(counter, 0) == 42)
+
+  counter.value = 1
+  local steps = 0
+  debug.sethook(function(event)
+    if event == 'count' and debug.getinfo(2, 'f').func == add then
+      steps = steps + 1
+      if steps == 2 then assert(debug.setlocal(2, 2, 40) == 'delta') end
+    end
+  end, '', 1)
+  local result = add(counter, 0).value
+  debug.sethook()
+  assert(result == 42 and steps == 7)
+end
+
+do
   local floor, ceil, sqrt = math.floor, math.ceil, math.sqrt
   assert(floor(math.maxinteger) == math.maxinteger)
   assert(ceil(math.mininteger) == math.mininteger)
