@@ -106,10 +106,7 @@ void __wrap_luaQ_wake(pthread_cond_t *cond, LuaWaiter **list) {
   }
 }
 
-static unsigned partition(lua_Integer key) {
-  lua_Unsigned bits = (lua_Unsigned)key;
-  return 1 + (unsigned)((bits ^ (bits >> 16)) % LUA_HASH_SHARDS);
-}
+static unsigned partition(lua_Integer key) { return luaH_inthashpart(key); }
 
 static void put(lua_State *L, lua_Integer key, lua_Integer number) {
   lua_pushinteger(L, number);
@@ -1054,6 +1051,45 @@ static void check_integer_keys(lua_State *L, int count, lua_Integer stride) {
   lua_pop(L, 1);
 }
 
+static void check_sparse_integer_ranges(lua_State *L) {
+  const lua_Integer base = (lua_Integer)1 << 40;
+  const lua_Integer starts[] = {base + 256, base + 65536, base - 8192,
+                                base + ((lua_Integer)1 << 32)};
+  enum { count = 1024, ranges = sizeof(starts) / sizeof(starts[0]) };
+  lua_newtable(L);
+  int index = lua_gettop(L);
+  lua_State *writer = lua_newthread(L);
+  lua_pushvalue(L, index);
+  lua_xmove(L, writer, 1);
+  for (int range = 0; range < ranges; ++range)
+    for (int i = 0; i < count; ++i)
+      put(writer, starts[range] + i, range * count + i);
+
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int range = 0; range < ranges; ++range)
+    for (int i = 0; i < count; ++i) {
+      lua_pushnumber(L, (lua_Number)(starts[range] + i));
+      require(lua_rawget(L, index) == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == range * count + i);
+      lua_pop(L, 1);
+    }
+
+  int removed = 0;
+  lua_pushnil(L);
+  while (lua_next(L, index) != 0) {
+    int value = (int)lua_tointeger(L, -1);
+    require(value >= 0 && value < ranges * count);
+    require(lua_tointeger(L, -2) == starts[value / count] + value % count);
+    lua_pop(L, 1);
+    lua_pushvalue(L, -1);
+    lua_pushnil(L);
+    lua_rawset(L, index);
+    ++removed;
+  }
+  require(removed == ranges * count && lua_rawlen(L, index) == 0);
+  lua_settop(L, index - 1);
+}
+
 static void *release_reference(void *argument) {
   lua_State *L = argument;
   luaL_unref(L, LUA_REGISTRYINDEX,
@@ -1349,6 +1385,7 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 8192 * (LUA_HASH_PARTS - 1), 1);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 65537);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
+  check_sparse_integer_ranges(L);
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
   check_integer_block_presence(L);

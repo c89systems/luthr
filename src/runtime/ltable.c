@@ -136,10 +136,6 @@ l_sinline unsigned partarrayindex (lua_Integer key) {
 }
 
 
-l_sinline lua_Unsigned distributedbits (lua_Unsigned bits) {
-  return bits ^ (bits >> 16);
-}
-
 l_sinline unsigned foldint (uint64_t bits, unsigned size) {
   uint64_t high = (bits >> 16) * UINT64_C(0x9e3779b97f4a7c15);
   return lmod(cast_uint(bits ^ (high >> 32)), size);
@@ -152,7 +148,7 @@ l_sinline unsigned hashint (unsigned size, lua_Integer i, int partitioned) {
   if (partitioned) {
     unsigned index = partarrayindex(i);
     uint64_t bits = index != 0 ? index - 1 :
-                    distributedbits(ui) / LUA_HASH_SHARDS;
+      luaH_shardrank(luaH_foldhashkey(ui), luaH_sparseshift(i));
     return foldint(bits, size);
   }
   if (i < 0) return foldint(ui, size);
@@ -227,14 +223,14 @@ l_sinline Node *mainpositionfromnode (Node *nodes, Node *nd) {
 }
 
 l_sinline unsigned distributedpart (lua_Unsigned bits) {
-  return 1 + cast_uint(distributedbits(bits) % LUA_HASH_SHARDS);
+  return 1 + cast_uint(luaH_foldhashkey(bits) % LUA_HASH_SHARDS);
 }
 
 l_sinline unsigned integerpart (lua_Integer integer) {
   unsigned index = arrayindex(integer);
   return index != 0
     ? 1 + ((index - 1) / LUA_ARRAY_BLOCK) % LUA_ARRAY_SHARDS
-    : distributedpart(l_castS2U(integer));
+    : luaH_inthashpart(integer);
 }
 
 static unsigned hashpart (const TValue *key) {
@@ -3433,6 +3429,8 @@ static int writeinthash (lua_State *L, Table *table, LuaHashPart *part,
       }
       if (expand && luaH_intdirect(hash))
         first = grownintfirst(hash, integer, capacity);
+      else if (hash->size == 0 && luaH_sparseshift(integer) != 0)
+        first = luaH_intrank(integer) & ~(capacity - 1);
       growinthash(L, part, map, growth, luaH_intbase(integer), first);
       continue;
     }
@@ -4024,7 +4022,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
       LuaHashDirectory *directory = luaH_hashdir(image);
       if (directory != NULL && !luaH_isrefdir(image) &&
           luaH_intkey(directory->intbase, integer)) {
-        unsigned index = distributedpart(l_castS2U(integer));
+        unsigned index = luaH_inthashpart(integer);
         LuaHashPart *part = luaH_part(directory, index);
         if (publish) return 0;
         if (trysetinthash(table, &directory->integers[index - 1], integer,
@@ -4504,7 +4502,7 @@ l_sinline int setloopcompact (lua_State *L, Table *t, lua_Integer key,
       !luaH_intkey(directory->intbase, key) ||
       !(__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) ||
       !luaH_sharedwriteallowed(L, t)) return 0;
-  return trysetinthash(t, &directory->integers[distributedpart(l_castS2U(key)) - 1],
+  return trysetinthash(t, &directory->integers[luaH_inthashpart(key) - 1],
                        key, value, layout);
 }
 
@@ -4547,7 +4545,7 @@ l_sinline int readcompactinteger (Table *t, lua_Integer key, TValue *res,
   LuaIntHash *hash;
   if (directory == NULL || luaH_isrefdir(image) ||
       !luaH_intkey(directory->intbase, key)) return 0;
-  partition = distributedpart(l_castS2U(key));
+  partition = luaH_inthashpart(key);
   hash = __atomic_load_n(&directory->integers[partition - 1], __ATOMIC_ACQUIRE);
   if (hash == NULL) return 0;
   luaH_intprobe(hash, key, &word);

@@ -279,6 +279,7 @@ enum {
   LUA_HASH_SHARDS = 15,
   LUA_HASH_PARTS = LUA_ARRAY_SHARDS + 1  /* include the flat prefix */
 };
+enum { LUA_SPARSE_SHARD_SHIFT = 8 };
 enum {
   LUA_HASH_WRITING = 1,
   LUA_HASH_WAITING = 2
@@ -351,13 +352,34 @@ l_sinline uint64_t luaH_intword (lua_Integer key, const TValue *value) {
     ((cast(uint64_t, number) & ((UINT64_C(1) << 29) - 1)) << 32);
 }
 
-/* Use the rank within the partition. Disperse groups rather than individual
-** keys so a dense run from one worker keeps its neighboring cells together.
-** For nonpositive 32-bit keys, the upper 32 bits of the partition hash are
-** either zero or a common multiple of fifteen. */
+l_sinline lua_Unsigned luaH_foldhashkey (lua_Unsigned bits) {
+  return bits ^ (bits >> 16);
+}
+
+l_sinline unsigned luaH_sparseshift (lua_Integer key) {
+  return key > cast(lua_Integer, UINT_MAX) ? LUA_SPARSE_SHARD_SHIFT : 0;
+}
+
+/* Keep neighboring wide positive keys in one partition. Creating a run
+** then touches one writer gate and occupancy counter at a time. */
+l_sinline unsigned luaH_inthashpart (lua_Integer key) {
+  lua_Unsigned bits = luaH_foldhashkey(l_castS2U(key));
+  return 1 + cast_uint((bits >> luaH_sparseshift(key)) % LUA_HASH_SHARDS);
+}
+
+/* Keep the offset in a group when removing the partition from its rank.
+** A packed window uses only the low 32 bits of the folded key. Within
+** either half of the window the discarded high bits are constant. */
+l_sinline uint64_t luaH_shardrank (uint64_t bits, unsigned shift) {
+  uint64_t mask = (UINT64_C(1) << shift) - 1;
+  return (((bits >> shift) / LUA_HASH_SHARDS) << shift) | (bits & mask);
+}
+
 l_sinline unsigned luaH_intrank (lua_Integer key) {
-  uint64_t bits = l_castS2U(key);
-  return cast(uint32_t, bits ^ (bits >> 16)) / LUA_HASH_SHARDS;
+  uint32_t bits = cast(uint32_t, luaH_foldhashkey(l_castS2U(key)));
+  unsigned shift = luaH_sparseshift(key);
+  if (shift == 0) return bits / LUA_HASH_SHARDS;
+  return cast_uint(luaH_shardrank(bits, LUA_SPARSE_SHARD_SHIFT));
 }
 
 l_sinline unsigned luaH_intbucket (unsigned size, unsigned rank) {
