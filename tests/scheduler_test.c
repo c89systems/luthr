@@ -39,6 +39,7 @@ struct fixture {
   int admission_fifo, cancel_grant;
   unsigned pause_hold, pause_seen, pause_release;
   unsigned finalized, nursery_finished;
+  uintptr_t swept_pages[16];
   const void *metatable_under_edit;
   unsigned finalizer_sampled, finalizer_resume;
   unsigned native_callback_done;
@@ -3349,6 +3350,61 @@ static void nursery_native_strings(struct fixture *f, int generational) {
   finish(f);
 }
 
+static int nursery_recycled_page(lua_State *L) {
+  const struct fixture *f = fixture;
+  const TValue *value = s2v(L->ci->func.p + 1);
+  require(ttistable(value) && luaC_tasktable(hvalue(value)));
+  for (const LuaAllocPage *page = L->task_pages; page != NULL;
+       page = page->next) {
+    require(luaMP_taskprivate(page));
+    for (size_t j = 0; j < sizeof(f->swept_pages) / sizeof(f->swept_pages[0]);
+         j++) {
+      if ((uintptr_t)page == f->swept_pages[j]) {
+        lua_pushboolean(L, 1);
+        return 1;
+      }
+    }
+  }
+  lua_pushboolean(L, 0);
+  return 1;
+}
+
+static void nursery_recycled_pages(struct fixture *f, int generational) {
+  const LuaAllocPage *page;
+  unsigned pool = luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
+  init(f, 1);
+  managed(f->main, "recycled_page", nursery_recycled_page);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  lua_gc(f->main, LUA_GCSTOP);
+  require(luaL_dostring(f->main, "local rows={}; "
+                                 "for i=1,50000 do rows[i]={} end; "
+                                 "assert(#rows==50000)") == LUA_OK);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  lua_gc(f->main, LUA_GCRESTART);
+  page = G(f->main)->allocation_spare[pool];
+  require(page != NULL);
+  for (size_t i = 0;
+       page != NULL && i < sizeof(f->swept_pages) / sizeof(f->swept_pages[0]);
+       i++, page = page->next)
+    f->swept_pages[i] = (uintptr_t)page;
+
+  submit(f, 0,
+         "local rows={}; for i=1,8192 do rows[i]={} end; "
+         "assert(recycled_page(rows)); "
+         "rows[512][1]=42; rows[513].answer=43; "
+         "recycled_rows=rows; return #rows",
+         0);
+  require(collect(f, 0, LUA_OK) == 8192);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  require(luaL_dostring(
+              f->main, "local rows=recycled_rows; assert(#rows==8192); "
+                       "assert(rows[512][1]==42 and rows[513].answer==43); "
+                       "for i=2,#rows do assert(rows[i]~=rows[i-1]); "
+                       "  if i~=512 and i~=513 then assert(next(rows[i])==nil) "
+                       "  end end") == LUA_OK);
+  finish(f);
+}
+
 static void nursery_edges(struct fixture *f, int generational) {
   int status, results;
   init(f, 2);
@@ -4258,6 +4314,10 @@ int main(int argc, char **argv) {
     nursery_native_strings(f, 0);
   else if (strcmp(argv[1], "nursery_native_strings_generational") == 0)
     nursery_native_strings(f, 1);
+  else if (strcmp(argv[1], "nursery_recycled_pages_incremental") == 0)
+    nursery_recycled_pages(f, 0);
+  else if (strcmp(argv[1], "nursery_recycled_pages_generational") == 0)
+    nursery_recycled_pages(f, 1);
   else if (strcmp(argv[1], "nursery_full_incremental") == 0)
     nursery_full(f, 0);
   else if (strcmp(argv[1], "nursery_mark_incremental") == 0)

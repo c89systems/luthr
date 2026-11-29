@@ -1192,12 +1192,17 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
       luaC_sealtask(L);
       return NULL;
     }
-    page = cast(LuaAllocPage *, firsttry(L, NULL, 0, bytes));
-    if (page == NULL) return NULL;
-    /* Backing admission may have transferred the previous cohort. */
-    if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
-      callfrealloc(L, page, bytes, 0);
-      return NULL;
+    /* Swept pages have left every shared cursor. The same backing can
+    ** hold a fresh private page without entering the allocator. */
+    page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
+    if (page == NULL) {
+      page = cast(LuaAllocPage *, firsttry(L, NULL, 0, bytes));
+      if (page == NULL) return NULL;
+      /* Backing admission may have transferred the previous cohort. */
+      if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
+        callfrealloc(L, page, bytes, 0);
+        return NULL;
+      }
     }
     preparepage(page, blockbytes, pool, bytes, L);
     memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));

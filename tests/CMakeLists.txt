@@ -111,6 +111,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_native_incremental nursery_native_generational
     nursery_native_allocation_incremental nursery_native_allocation_generational
     nursery_native_strings_incremental nursery_native_strings_generational
+    nursery_recycled_pages_incremental nursery_recycled_pages_generational
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})
