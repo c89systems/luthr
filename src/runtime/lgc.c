@@ -649,35 +649,48 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
   return 1;
 }
 
-l_sinline int stampleaf (Table *table, unsigned state, lu_byte previous,
-                          lu_byte expected) {
+l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
+                         lu_byte previous, lu_byte expected, int survive) {
   lu_byte next = luaC_stamp(state, previous);
-  if ((state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL)
-    next = cast_byte((next & ~AGEBITS) | G_SURVIVAL_CLEAN);
-  return __atomic_compare_exchange_n(&table->marked, &expected, next, 0,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  int promote = (state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL;
+  /* Publish the old age with the mark. A concurrent young-edge store
+  ** either dirties the survivor first or remembers the new old owner. */
+  if (promote) next = cast_byte((next & ~AGEBITS) | G_OLD);
+  else if (survive) next = cast_byte(next | G_SURVIVAL);
+  if (!__atomic_compare_exchange_n(&table->marked, &expected, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return 0;
+  if (promote) work->promoted += sizeof(Table) + table->inline_bytes;
+  return 1;
 }
 
-/* Empty tables have no outgoing work. Validate the layout before directly
-** stamping the mark and the clean-survivor proof. Mutation shades new
-** edges, and the generational barrier dirties survivors with young edges.
-** A promotion link or remembered-list owner still needs a regular scan. */
-l_sinline int markempty (global_State *g, Table *table, unsigned state,
-                         lu_byte marked) {
+/* Validate an empty or inline scalar table before marking it as a leaf.
+** Mutation shades new edges, and the age exchange orders the surviving
+** table against young-edge stores. Pending sharing links still need a scan. */
+l_sinline int markscalar (LuaTraceWork *work, Table *table, unsigned state,
+                          lu_byte marked) {
   uint64_t sequence, mode;
+  uintptr_t image;
   if (marked & bit2mask(QUEUEDBIT, FINALIZEDBIT)) return 0;
   sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if ((sequence & (1 | LUA_TABLE_SPLIT_VALUES)) ||
       __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
-      __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE) != 0 ||
       __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
     return 0;
+  image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+  if (image != 0 &&
+      (table->inline_bytes != LUA_TABLE_FIRST_BYTES ||
+       image != cast(uintptr_t, luaH_firstarray(table)) ||
+       (sequence & LUA_TABLE_INTEGER_ARRAY) ||
+       (__atomic_load_n(arraytag(cast(Value *, image), 0), __ATOMIC_ACQUIRE) &
+        BIT_ISCOLLECTABLE)))
+    return 0;
   mode = luaC_tablestate(table);
-  if ((luaC_weakvalid(g, mode) && luaC_weakmode(mode) != 0) ||
+  if ((luaC_weakvalid(work->global, mode) && luaC_weakmode(mode) != 0) ||
       !luaH_samelayout(table, sequence))
     return 0;
-  return stampleaf(table, state, marked, marked);
+  return stampleaf(work, table, state, marked, marked, 0);
 }
 
 static void markwork (LuaTraceWork *work, GCObject *object) {
@@ -688,7 +701,7 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
   marked = getmarked(object);
   if (!luaC_unmarked(state, marked)) return;
   if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
-      markempty(work->global, gco2t(object), state, marked)) {
+      markscalar(work, gco2t(object), state, marked)) {
     work->claims++;
     work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
     return;
@@ -741,23 +754,32 @@ l_sinline LuaAllocPage *leafpage (GCObject *object) {
   return luaA_ownerpage(__atomic_load_n(&gco2t(object)->sharing, __ATOMIC_ACQUIRE));
 }
 
-/* A worker encountering a page while another initializes its certificate
-** can omit that word. Sweep still examines every uncertified slot. */
-l_sinline void recordkept (LuaAllocPage *page, uint64_t epoch, unsigned word,
-                            uint64_t kept) {
+/* A worker encountering a page during initialization can leave new leaves
+** at their ordinary age. Sweep still examines every uncertified slot. */
+l_sinline LuaTaskSweepBits *preparesweepproof (LuaAllocPage *page,
+                                               uint64_t epoch) {
   LuaTaskSweepBits *sweep = luaMP_tasksweep(page);
   if (__atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) != epoch) {
     unsigned idle = 0;
     if (!__atomic_compare_exchange_n(&sweep->preparing, &idle, 1, 0,
                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-      return;
+      return NULL;
     if (__atomic_load_n(&sweep->epoch, __ATOMIC_RELAXED) != epoch) {
       memset(sweep->kept, 0, sizeof(sweep->kept));
+      memset(sweep->survivors, 0, sizeof(sweep->survivors));
       __atomic_store_n(&sweep->epoch, epoch, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&sweep->preparing, 0, __ATOMIC_RELEASE);
   }
-  __atomic_fetch_or(&sweep->kept[word], kept, __ATOMIC_RELAXED);
+  return sweep;
+}
+
+l_sinline void recordsweepword (LuaTaskSweepBits *sweep, unsigned word,
+                                 uint64_t kept, uint64_t survivors) {
+  if (kept != 0)
+    __atomic_fetch_or(&sweep->kept[word], kept, __ATOMIC_RELAXED);
+  if (survivors != 0)
+    __atomic_fetch_or(&sweep->survivors[word], survivors, __ATOMIC_RELAXED);
 }
 
 /* An inherited stamp and a materialized stamp use the same transition.
@@ -766,35 +788,47 @@ l_sinline void recordkept (LuaAllocPage *page, uint64_t epoch, unsigned word,
 static void __attribute__((noinline)) markpageleaves (
     LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i, state = luaC_markstate(work->global);
-  uint64_t epoch = (state & (LUA_MARK_YOUNG | AGEBITS)) == 0
-    ? luaC_traceepoch(work->global) : 0;
+  int young = (state & LUA_MARK_YOUNG) != 0;
+  uint64_t epoch = luaC_traceepoch(work->global);
   LuaAllocPage *pending = NULL;
+  LuaTaskSweepBits *proof = NULL;
   unsigned word = 0;
-  uint64_t kept = 0;
+  uint64_t kept = 0, survivors = 0;
   for (i = 0; i < count; i++) {
     GCObject *object = objects[i];
     LuaAllocPage *page = leafpage(object);
     if (page != NULL) {
       lu_byte raw, previous;
+      unsigned age;
+      int cover, survive;
       if (luaMP_taskprivate(page)) continue;
       raw = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
       previous = raw == LUA_TASK_PAGE_MARK ? page->task_mark : raw;
       if (!luaC_unmarked(state, previous)) continue;
+      age = previous & AGEBITS;
+      cover = !young || age <= G_SURVIVAL;
+      if (cover && pending != page) {
+        recordsweepword(proof, word, kept, survivors);
+        pending = page;
+        proof = preparesweepproof(page, epoch);
+        kept = survivors = 0;
+      }
+      survive = young && age == G_NEW && proof != NULL;
       if (!(previous & bit2mask(QUEUEDBIT, FINALIZEDBIT)) &&
-          stampleaf(gco2t(object), state, previous, raw)) {
-        if (epoch != 0) {
+          stampleaf(work, gco2t(object), state, previous, raw, survive)) {
+        if (cover && proof != NULL) {
           const LuaAllocBlock *block = cast(const LuaAllocBlock *, object) - 1;
           unsigned slot = luaMP_slotindex(page, block);
           /* Task rows keep their original allocation header on adoption. */
           lua_assert(luaMP_page(block) == page &&
                      !(luaMP_header(block) & LUA_BLOCK_BIRTH));
-          if (pending != page || word != slot / 64) {
-            if (pending != NULL) recordkept(pending, epoch, word, kept);
-            pending = page;
+          if (word != slot / 64) {
+            recordsweepword(proof, word, kept, survivors);
             word = slot / 64;
-            kept = 0;
+            kept = survivors = 0;
           }
-          kept |= UINT64_C(1) << (slot % 64);
+          if (survive) survivors |= UINT64_C(1) << (slot % 64);
+          else kept |= UINT64_C(1) << (slot % 64);
         }
         work->claims++;
         work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
@@ -803,7 +837,7 @@ static void __attribute__((noinline)) markpageleaves (
     }
     markwork(work, object);
   }
-  if (pending != NULL) recordkept(pending, epoch, word, kept);
+  recordsweepword(proof, word, kept, survivors);
 }
 
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
@@ -2049,6 +2083,7 @@ void luaC_publishtrace (lua_State *L, LuaTraceWork *work) {
     plan->deferred = work->retry;
   }
   plan->changed |= work->changed;
+  plan->base_marked += work->promoted;
   g->GCmarked += work->marked;
   /* Phase decisions join every batch, so claim counts can be published once
   ** with the work rather than contending on one cache line per object. */
@@ -2674,17 +2709,26 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
   return 1;
 }
 
-/* Every certified slot already has the current major mark and no birth
-** flags. A major sweep has no per-object age transition to apply. */
+/* Certified slots already have the current mark and no birth flags.
+** A major sweep leaves their age alone. A full generational trace has
+** already installed the old age, including before concurrent stores.
+** Minor marks age new leaves in place and promote clean survivors. Sweep
+** only needs to keep pages with newly aged leaves on the young directory. */
 static unsigned __attribute__((noinline)) sweepcertifiedpage (
     lua_State *L, LuaSweepWork *work, LuaTaskSweepBits *sweep, uintptr_t birth) {
   LuaAllocPage *page = work->page;
   unsigned first, visited = 0;
-  int covered = 0;
+  int covered = 0, young = work->kind == SWEEP_YOUNG;
   for (first = 0; first < page->task_capacity; first += 64) {
     unsigned slots = page->task_capacity - first;
     uint64_t kept = __atomic_load_n(&sweep->kept[first / 64], __ATOMIC_RELAXED);
-    uint64_t remaining = ~kept;
+    uint64_t survivors = young
+      ? __atomic_load_n(&sweep->survivors[first / 64], __ATOMIC_RELAXED) : 0;
+    uint64_t remaining = ~(kept | survivors);
+    if (survivors != 0) {
+      work->minor_work = 1;
+      kept |= survivors;
+    }
     if (slots < 64) remaining &= (UINT64_C(1) << slots) - 1;
     if (kept != 0) {
       visited += cast_uint(__builtin_popcountll(kept));
@@ -2695,13 +2739,15 @@ static unsigned __attribute__((noinline)) sweepcertifiedpage (
       LuaAllocBlock *block = luaMP_slotblock(page, slot);
       uintptr_t header = luaMP_header(block);
       remaining &= remaining - 1;
-      if ((header & LUA_BLOCK_COLLECTABLE) && (header & LUA_BLOCK_BIRTH) != birth) {
+      if ((header & LUA_BLOCK_COLLECTABLE) && (header & LUA_BLOCK_BIRTH) != birth &&
+          (!young || !isold(cast(GCObject *, block + 1)))) {
         sweepslot(L, work, block, header);
         visited++;
       }
     }
   }
-  if (covered) luaMP_young(page, G(L)->sweep_plan.epoch + 1);
+  if ((covered && work->kind == SWEEP_MAJOR) || (young && work->minor_work))
+    luaMP_young(page, G(L)->sweep_plan.epoch + 1);
   return visited;
 }
 
@@ -2715,7 +2761,7 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
     LuaAllocBlock *first = NULL, *last = NULL;
     l_mem bytes = 0;
     size_t offset, limit = luaMP_slotend(page);
-    LuaTaskSweepBits *sweep = work->kind == SWEEP_MAJOR && page->task_capacity != 0
+    LuaTaskSweepBits *sweep = page->task_capacity != 0
       ? luaMP_tasksweep(page) : NULL;
     if (sweep != NULL && __atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) ==
           luaC_traceepoch(g))

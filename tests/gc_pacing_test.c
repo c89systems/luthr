@@ -651,8 +651,8 @@ static void young_cycle(lua_State *L) {
   require(lua_gc(L, LUA_GCISRUNNING) == 0);
 }
 
-/* A concurrent sweep can promote a parent before a child allocated outside
- * its frozen cohort. Their ages must not imply that the edge is already old.
+/* Marking can promote a parent before a subsequent store installs a child
+ * allocated outside the sweep cohort. The next minor must retain that edge.
  */
 static void cohort_promotion(void) {
   lua_State *L = luaL_newstate();
@@ -679,8 +679,8 @@ static void cohort_promotion(void) {
   lua_lock(L);
   start_stopped_trace(L);
   luaC_waittrace(L);
-  require(luaC_sweeping(L) && getage(parent) == G_SURVIVAL_CLEAN);
-  require(getage(control) == G_SURVIVAL_CLEAN);
+  require(luaC_sweeping(L) && getage(parent) == G_OLD && !isgray(parent));
+  require(getage(control) == G_OLD && !isgray(control));
   lua_unlock(L);
   lua_getglobal(L, "parent");
   lua_newtable(L);

@@ -49,9 +49,11 @@ void __wrap_luaW_restore(lua_State *state, LuaWorldScope scope,
     lua_gc(test->worker, LUA_GCSTOP);
     lua_createtable(test->worker, OBJECTS, 0);
     for (unsigned i = 1; i <= OBJECTS; ++i) {
-      lua_createtable(test->worker, 1, 0);
+      lua_createtable(test->worker, 2, 0);
       lua_pushinteger(test->worker, i);
       lua_rawseti(test->worker, -2, 1);
+      lua_pushvalue(test->worker, -1);
+      lua_rawseti(test->worker, -2, 2);
       lua_rawseti(test->worker, -2, i);
     }
     lua_gc(test->worker, LUA_GCRESTART);
@@ -230,7 +232,7 @@ static int boundary(lua_State *state) {
   lua_gc(state, LUA_GCSTOP);
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   lua_gc(state, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
-  execute(state, "rows={}; for i=1,4096 do rows[i]={i} end");
+  execute(state, "rows={}; for i=1,4096 do local r={i}; r[2]=r; rows[i]=r end");
   test.collector = state;
   test.worker = lua_newthread(state);
   lua_gc(state, LUA_GCRESTART);

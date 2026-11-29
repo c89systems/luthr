@@ -100,12 +100,13 @@ typedef struct LuaTaskPageBits {
   uint64_t remembered[LUA_PAGE_TRACE_WORDS];  /* untouched rows from old owners */
 } LuaTaskPageBits;
 
-/* After adoption, a major trace can use the same storage to certify live
-** slots. A partial certificate is enough to skip those slots in sweep. */
+/* After adoption, tracing records slots whose liveness and age are already
+** settled. A partial set is enough to skip those slots in sweep. */
 typedef struct LuaTaskSweepBits {
   uint64_t epoch;
   unsigned preparing;
   uint64_t kept[LUA_PAGE_TRACE_WORDS];
+  uint64_t survivors[LUA_PAGE_TRACE_WORDS];  /* new leaves aged by a minor mark */
 } LuaTaskSweepBits;
 
 typedef union LuaTaskPageStorage {

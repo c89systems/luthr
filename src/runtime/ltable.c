@@ -555,10 +555,6 @@ static int separate (const Table *owner, const void *base) {
   return cast(uintptr_t, base) - cast(uintptr_t, owner + 1) >= owner->inline_bytes;
 }
 
-l_sinline Value *firstarray (Table *table) {
-  return cast(Value *, table + 1) + 1;
-}
-
 static void freepart (lua_State *L, void *part, size_t bytes, int private) {
   if (private) luaM_freeprivate_(L, part, bytes);
   else luaM_free_(L, part, bytes);
@@ -1853,7 +1849,7 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
   int shared;
   lua_assert(luaH_hashdir(t->node) == NULL);
   if (t->node == &luaH_dummynode && t->asize == 1 && arraykey &&
-      ivalue(ek) == 2 && luaH_array(t) == firstarray(t)) {
+      ivalue(ek) == 2 && luaH_array(t) == luaH_firstarray(t)) {
     unsigned size = LUA_SHARED_INTEGER_ARRAY_MIN;
     int packed = (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) &&
       packarraygrowth(t, size, ek, value);
@@ -5166,7 +5162,7 @@ l_sinline int firstscalarcandidate (const Table *table, const TValue *key,
 /* Install the first array once. Resizes leave the displaced storage in the
 ** table, so both old backing pointers and saved layout generations stay valid. */
 l_sinline void installfirstscalar (Table *table, const TValue *value) {
-  Value *array = firstarray(table);
+  Value *array = luaH_firstarray(table);
   arraycapacity(array) = 1;
   *arrayhint(array) = 1;
   *arrayval(array, 0) = val_(value);

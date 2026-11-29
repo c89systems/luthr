@@ -138,8 +138,10 @@ void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
   __real_luaC_traceedges(work, edges, n);
   if (scanning && probe.leaf && n == 1 && edges[0] == probe.child) {
     require(!iswhite(work->global, probe.child) && !isgray(probe.child));
-    if (probe.leaf_survivor)
-      require(getage(probe.child) == G_SURVIVAL_CLEAN);
+    if (probe.leaf_survivor) {
+      require(getage(probe.child) == G_OLD);
+      require(work->promoted >= (l_mem)sizeof(Table));
+    }
     hold();
   }
   if (scanning && probe.relocate && hash_chunk && first_chunk == 0)
@@ -378,6 +380,10 @@ int main(int argc, char **argv) {
   } else if (probe.leaf) {
     lua_newtable(L);
     probe.child = (GCObject *)lua_topointer(L, -1);
+    if (probe.leaf_survivor) {
+      lua_pushinteger(L, 17);
+      lua_rawseti(L, -2, 1);
+    }
     lua_rawseti(L, 3, 1);
   } else if (probe.promotion) {
     /* A table replacing another table uses the same-tag shared slot path.
@@ -507,7 +513,7 @@ int main(int argc, char **argv) {
   if (probe.promotion)
     require(getage(obj2gco(probe.table)) == G_SURVIVAL_DIRTY);
   if (probe.leaf_survivor)
-    require(getage(probe.child) == G_SURVIVAL_DIRTY);
+    require(getage(probe.child) == G_TOUCHED0);
   if (probe.relocate || probe.fields)
     require(!iswhite(G(L), probe.child));
   if (probe.fields || probe.list)
@@ -536,7 +542,7 @@ int main(int argc, char **argv) {
   if (probe.retirement)
     require(pthread_join(drainer, NULL) == 0);
   require(pthread_join(marker, NULL) == 0);
-  if (probe.remember || probe.cards || probe.promotion) {
+  if (probe.remember || probe.cards || probe.promotion || probe.leaf_survivor) {
     lua_gc(L, LUA_GCCOUNT); /* join this minor, without starting another */
     if (probe.cards) {
       uint64_t *cards = luaH_arraycards(probe.table);

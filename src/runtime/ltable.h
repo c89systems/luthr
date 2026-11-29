@@ -755,6 +755,10 @@ LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 #define LUA_TABLE_FIRST_BYTES (sizeof(Value) + LUA_ARRAY_HEADER_BYTES + 1)
 #define LUA_TABLE_BARE_BYTES (sizeof(Table) + LUA_TABLE_FIRST_BYTES)
 
+l_sinline Value *luaH_firstarray (Table *table) {
+  return cast(Value *, table + 1) + 1;
+}
+
 #define arraycapacity(a) (*cast(unsigned *, (a)))
 #define arrayhint(a) cast(uint16_t *, cast(lu_byte *, (a)) + sizeof(unsigned))
 #define arraytag(a,k) (cast(lu_byte *, (a)) + LUA_ARRAY_HEADER_BYTES + (k))

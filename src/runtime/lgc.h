@@ -115,7 +115,7 @@ typedef struct LuaTraceWork {
   GCObject *retry, *retry_tail;
   GCObject *objects[LUA_TRACE_BATCH];
   uint64_t claims;
-  l_mem marked;
+  l_mem marked, promoted;
   lu_mem scanned;
   unsigned count, object_count, phase, direction, changed;
   GCObject *local;  /* discoveries that fit in this claim's remaining budget */
