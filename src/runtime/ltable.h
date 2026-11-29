@@ -970,12 +970,31 @@ l_sinline unsigned luaH_recordindex (LuaRecordShape shape, const TString *key) {
   return array->asize;
 }
 
-/* Large arrays carry one stamp per group of slots. Scalar cards have
-** never held a reference in this image. Other cards are zero when dirty,
-** or retain the major epoch in which a young scan proved them clean. */
+/* Large arrays carry one stamp per group of slots. A run records a
+** contiguous allocation-page range in this card. Both ordinary cards
+** and runs can retain the major epoch of a clean young scan. */
 enum { LUA_ARRAY_CARD_SLOTS = 64, LUA_ARRAY_CARD_MIN = 256 };
 #define LUA_ARRAY_CARD_SCALAR UINT64_MAX
 #define LUA_ARRAY_CARD_SCANNING (UINT64_MAX - 1)
+#define LUA_ARRAY_CARD_RUN (UINT64_C(1) << 63)
+#define LUA_ARRAY_CARD_RUN_BITS 12
+#define LUA_ARRAY_CARD_RUN_MASK ((UINT64_C(1) << LUA_ARRAY_CARD_RUN_BITS) - 1)
+
+l_sinline int luaH_cardhasrun (uint64_t stamp) {
+  return stamp >= LUA_ARRAY_CARD_RUN && stamp < LUA_ARRAY_CARD_SCANNING;
+}
+
+l_sinline unsigned luaH_cardrunstart (uint64_t stamp) {
+  return cast_uint(stamp) % LUA_ARRAY_CARD_SLOTS;
+}
+
+l_sinline unsigned luaH_cardruncount (uint64_t stamp) {
+  return (cast_uint(stamp) / LUA_ARRAY_CARD_SLOTS) % LUA_ARRAY_CARD_SLOTS + 1;
+}
+
+l_sinline uint64_t luaH_cardrunepoch (uint64_t stamp) {
+  return (stamp & ~LUA_ARRAY_CARD_RUN) >> LUA_ARRAY_CARD_RUN_BITS;
+}
 
 l_sinline size_t luaH_cardoffset (unsigned size) {
   size_t bytes = LUA_ARRAY_HEADER_BYTES + cast_sizet(size);
@@ -1018,6 +1037,16 @@ l_sinline uint64_t *luaH_arraycards (const Table *t) {
   return cast(uint64_t *, cast_charp(luaH_array(t)) + luaH_cardoffset(t->asize));
 }
 
+/* Invalidate before publishing a replacement payload. A marker that
+** reads that payload must no longer accept the old range. */
+l_sinline void luaH_invalidaterowrun (Table *t, unsigned index, lu_byte oldtag) {
+  if (t->asize >= LUA_ARRAY_CARD_MIN && oldtag == ctb(LUA_VTABLE)) {
+    uint64_t *card = &luaH_arraycards(t)[index / LUA_ARRAY_CARD_SLOTS];
+    if (luaH_cardhasrun(__atomic_load_n(card, __ATOMIC_RELAXED)))
+      __atomic_store_n(card, 0, __ATOMIC_RELEASE);
+  }
+}
+
 l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
   if (t->asize >= LUA_ARRAY_CARD_MIN && iscollectable(value))
     __atomic_store_n(&luaH_arraycards(t)[index / LUA_ARRAY_CARD_SLOTS], 0,
@@ -1032,9 +1061,13 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
 #define arr2obj(h,k,val)  \
   ((val)->tt_ = *getArrTag(h,(k)), (val)->value_ = *getArrVal(h,(k)))
 
-#define obj2arr(h,k,val)  \
+#define storearraycell(h,k,val) \
   (__atomic_store(getArrVal(h,(k)), &(val)->value_, __ATOMIC_RELEASE), \
-   __atomic_store_n(getArrTag(h,(k)), (val)->tt_, __ATOMIC_RELEASE), \
+   __atomic_store_n(getArrTag(h,(k)), (val)->tt_, __ATOMIC_RELEASE))
+
+#define obj2arr(h,k,val)  \
+  (luaH_invalidaterowrun(h, (k), *getArrTag(h,(k))), \
+   storearraycell(h, (k), val), \
    luaH_dirtyarray(h, (k), val))
 
 
@@ -1047,7 +1080,8 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
   ((res)->tt_ = tag, (res)->value_ = *getArrVal(h,(k)))
 
 #define fval2arr(h,k,tag,val)  \
-  (__atomic_store(getArrVal(h,(k)), &(val)->value_, __ATOMIC_RELEASE), \
+  (luaH_invalidaterowrun(h, (k), *(tag)), \
+   __atomic_store(getArrVal(h,(k)), &(val)->value_, __ATOMIC_RELEASE), \
    __atomic_store_n((tag), (val)->tt_, __ATOMIC_RELEASE), \
    luaH_dirtyarray(h, (k), val))
 

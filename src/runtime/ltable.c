@@ -832,7 +832,12 @@ static void resizecards (const Table *t, Value *array, unsigned size,
   if (t->asize >= LUA_ARRAY_CARD_MIN) {
     const uint64_t *old = luaH_arraycards(t);
     for (i = 0; i < luaH_arraycardcount(copied); i++) {
-      if (__atomic_load_n(&old[i], __ATOMIC_ACQUIRE) != LUA_ARRAY_CARD_SCALAR)
+      uint64_t stamp = __atomic_load_n(&old[i], __ATOMIC_ACQUIRE);
+      if (luaH_cardhasrun(stamp) &&
+          i * LUA_ARRAY_CARD_SLOTS + luaH_cardrunstart(stamp) +
+            luaH_cardruncount(stamp) <= copied)
+        cards[i] = LUA_ARRAY_CARD_RUN | (stamp & LUA_ARRAY_CARD_RUN_MASK);
+      else if (stamp != LUA_ARRAY_CARD_SCALAR)
         cards[i] = 0;
     }
   }
@@ -1969,6 +1974,44 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   return t;
 }
 
+/* The private array holds exact addresses for this range. Merge adjoining
+** batches if they extend the same page run, otherwise retain the longer
+** range in the card. New values clear any cached young-scan epoch. */
+static void recordrowrun (Table *table, unsigned index,
+                           const LuaTaskTableRun *run) {
+  uint64_t *cards = luaH_arraycards(table);
+  unsigned first = run->first, count = run->count;
+  size_t stride = sizeof(LuaAllocBlock) + run->page->blockbytes;
+  while (count != 0) {
+    unsigned offset = index % LUA_ARRAY_CARD_SLOTS;
+    unsigned width = LUA_ARRAY_CARD_SLOTS - offset;
+    uint64_t *card = &cards[index / LUA_ARRAY_CARD_SLOTS];
+    uint64_t old = __atomic_load_n(card, __ATOMIC_RELAXED);
+    unsigned start = offset, length;
+    if (width > count) width = count;
+    length = width;
+    if (luaH_cardhasrun(old)) {
+      unsigned previous = luaH_cardrunstart(old), kept = luaH_cardruncount(old);
+      lua_assert(previous + kept <= offset || previous >= offset + width);
+      if (previous + kept == offset && kept <= first &&
+          cast(uintptr_t, getArrVal(table, index - kept)->gc) ==
+          cast(uintptr_t, getArrVal(table, index)->gc) - stride * kept) {
+        start = previous;
+        length += kept;
+      }
+      else if (kept >= width) {
+        start = previous;
+        length = kept;
+      }
+    }
+    __atomic_store_n(card, LUA_ARRAY_CARD_RUN | start |
+                     ((length - 1) * LUA_ARRAY_CARD_SLOTS), __ATOMIC_RELEASE);
+    index += width;
+    first += width;
+    count -= width;
+  }
+}
+
 /* Initialize the allocation header and table together while the whole
 ** range belongs to this execution. The reservation cannot poll. */
 static unsigned __attribute__((noinline)) filltaskrows (
@@ -1996,8 +2039,9 @@ static unsigned __attribute__((noinline)) filltaskrows (
     inittable(row, LUA_TABLE_FIRST_BYTES, page | LUA_OBJECT_PAGE);
     row->node = cast(Node *, &luaH_dummynode);
     sethvalue(L, &value, row);
-    obj2arr(table, index + i, &value);
+    storearraycell(table, index + i, &value);
   }
+  if (table->asize >= LUA_ARRAY_CARD_MIN) recordrowrun(table, index, &run);
   luaC_linktasktablerun(L, table, &run);
   setobj2s(L, result, &value);
   return count;
@@ -2046,10 +2090,18 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
         row->node = cast(Node *, &luaH_dummynode);
         sethvalue(L, &value, row);
         if (!packed) luaC_tracevalue(L, &value);
-        obj2arr(table, index + i, &value);
+        storearraycell(table, index + i, &value);
         if (!packed) luaC_barrierback(L, obj2gco(table), &value);
       }
       if (added != 0) {
+        /* Vacant slots cannot displace a recorded run. Dirty each card
+        ** once while the layout still excludes scanners and writers. */
+        if (table->asize >= LUA_ARRAY_CARD_MIN) {
+          uint64_t *cards = luaH_arraycards(table);
+          unsigned last = (index + added - 1) / LUA_ARRAY_CARD_SLOTS;
+          for (i = index / LUA_ARRAY_CARD_SLOTS; i <= last; i++)
+            __atomic_store_n(&cards[i], 0, __ATOMIC_RELEASE);
+        }
         if (packed) luaC_linksharedtablerun(L, table, objects, added, born);
         setobj2s(L, result, &value);
       }
@@ -4793,6 +4845,9 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     if (luaC_tracing(L) && keyiscollectable(node))
       luaC_traceobject(L, gckey(node));
   }
+  if (slot.part == NULL && node == NULL)
+    luaH_invalidaterowrun(table, cast_uint(luaH_array(table) - 1 - slot.payload),
+                          oldtag);
   luaH_elementstore(L, table, slot.payload, slot.tag, value);
   if (slot.part != NULL) {
     unsigned delta = cast_uint(tagisempty(oldtag)) - cast_uint(ttisnil(value));

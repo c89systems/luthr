@@ -855,14 +855,70 @@ l_sinline uint64_t leafwhite (uint64_t word, uint64_t stamp, int young) {
          ((word >> MAJOR0BIT) | (word >> MAJOR1BIT));
 }
 
+/* The compare-exchange orders marking against a writer taking ownership
+** of the lane. Detached objects still need the ordinary traversal. */
+l_sinline unsigned markleafword (LuaTraceWork *work, uint64_t *stamp,
+                                  uint64_t lanes, unsigned state, int *young) {
+  int minor = (state & LUA_MARK_YOUNG) != 0;
+  unsigned bits = minor ? bitmask(MINORBIT) : MARKSTAMPS | AGEBITS;
+  uint64_t current = LUA_PAGE_MARK_LANES * (state & bits);
+  uint64_t before = __atomic_load_n(stamp, __ATOMIC_RELAXED);
+  uint64_t selected, detached, after;
+  do {
+    detached = (before >> LUA_PAGE_MARK_DETACHED_BIT) & lanes;
+    selected = (lanes ^ detached) & leafwhite(before, current, minor);
+    after = (before & ~(selected * bits)) | (selected * (state & bits));
+  } while (selected != 0 &&
+           !__atomic_compare_exchange_n(stamp, &before, after, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+  if (selected != 0) {
+    unsigned claims = luaMP_countmarks(selected);
+    work->claims += claims;
+    work->marked += claims * LUA_TABLE_BARE_BYTES;
+  }
+  if (young != NULL && ((lanes ^ detached) & ~(before >> 2)) != 0)
+    *young = 1;
+  return luaMP_markbits(detached);
+}
+
+int luaC_tracerowrun (LuaTraceWork *work, GCObject *anchor, unsigned count,
+                       int *young) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, anchor) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  uint64_t *marks;
+  unsigned first, state;
+  if (page == NULL || (marks = luaMP_leafmarks(page)) == NULL) return 0;
+  if (luaMP_taskprivate(page)) {
+    if (young != NULL) *young = 1;
+    return 1;
+  }
+  first = luaMP_slotindex(page, block);
+  if (count > page->capacity - first) return 0;
+  state = luaC_markstate(work->global);
+  while (count != 0) {
+    unsigned start = first % 8, span = 8 - start, fallback;
+    uint64_t lanes;
+    if (span > count) span = count;
+    lanes = luaMP_markmask(start, span);
+    fallback = markleafword(work, &marks[first / 8], lanes, state, young);
+    while (fallback != 0) {
+      unsigned slot = first - start + cast_uint(__builtin_ctz(fallback));
+      GCObject *object = cast(GCObject *, luaMP_slotblock(page, slot) + 1);
+      if (young != NULL && !*young && !isold(object)) *young = 1;
+      markwork(work, object);
+      fallback &= fallback - 1;
+    }
+    first += span;
+    count -= span;
+  }
+  return 1;
+}
+
 /* One exchange marks contiguous leaf slots in an eight-byte word.
 ** Detaching a slot for mutation makes its lane unavailable to this path. */
 static void __attribute__((noinline)) markpageleaves (
     LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i = 0, state = luaC_markstate(work->global);
-  int young = (state & LUA_MARK_YOUNG) != 0;
-  unsigned bits = young ? bitmask(MINORBIT) : MARKSTAMPS | AGEBITS;
-  uint64_t current = LUA_PAGE_MARK_LANES * (state & bits);
   while (i < count) {
     GCObject *object = objects[i];
     LuaAllocPage *page = leafpage(object);
@@ -881,8 +937,7 @@ static void __attribute__((noinline)) markpageleaves (
       uintptr_t next;
       int reverse = start != 0 && i + 1 < count &&
                     cast(uintptr_t, objects[i + 1]) == address - stride;
-      uint64_t lanes, before, selected, detached, after;
-      uint64_t *stamp;
+      uint64_t lanes;
       unsigned fallback;
       lua_assert(luaMP_page(block) == page && luaMP_leafmarks(page) != NULL);
       if (reverse) {
@@ -896,23 +951,9 @@ static void __attribute__((noinline)) markpageleaves (
         next += stride;
         span++;
       }
-      lanes = (LUA_PAGE_MARK_LANES >> ((8 - span) * 8)) <<
-              ((reverse ? start + 1 - span : start) * 8);
-      stamp = &luaMP_leafmarks(page)[slot / 8];
-      before = __atomic_load_n(stamp, __ATOMIC_RELAXED);
-      do {
-        detached = (before >> LUA_PAGE_MARK_DETACHED_BIT) & lanes;
-        selected = (lanes ^ detached) & leafwhite(before, current, young);
-        after = (before & ~(selected * bits)) | (selected * (state & bits));
-      } while (selected != 0 &&
-               !__atomic_compare_exchange_n(stamp, &before, after, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
-      if (selected != 0) {
-        unsigned claims = luaMP_countmarks(selected);
-        work->claims += claims;
-        work->marked += claims * LUA_TABLE_BARE_BYTES;
-      }
-      fallback = luaMP_markbits(detached);
+      lanes = luaMP_markmask(reverse ? start + 1 - span : start, span);
+      fallback = markleafword(work, &luaMP_leafmarks(page)[slot / 8], lanes,
+                             state, NULL);
       while (fallback != 0) {
         unsigned lane = cast_uint(__builtin_ctz(fallback));
         markwork(work, objects[i + (reverse ? start - lane : lane - start)]);

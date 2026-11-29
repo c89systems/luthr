@@ -388,6 +388,7 @@ void luaC_prepareweak (lua_State *L, Table *table) {
         for (i = 0; i < size; i++) {
           lu_byte *tag = arraytag(array, i);
           if ((*tag & BIT_ISCOLLECTABLE) && weakdead(L, arrayval(array, i)->gc)) {
+            if (p == 0) luaH_invalidaterowrun(table, i, *tag);
             __atomic_store_n(tag, LUA_VEMPTY, __ATOMIC_RELEASE);
             if (p != 0)
               __atomic_fetch_sub(luaH_partcount(array, i), 1, __ATOMIC_RELAXED);

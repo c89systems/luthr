@@ -85,11 +85,46 @@ l_sinline int scanpart (lua_State *L, LuaTraceWork *work, Table *table,
   return 1;
 }
 
+/* Only the anchor needs loading from the array. The card and layout
+** checks validate that the remaining entries still name this same run. */
+static int scanrowcard (lua_State *L, LuaTraceWork *work, Table *table,
+                        const Table *view, unsigned first, unsigned end,
+                        uint64_t *card, uint64_t stamp, uint64_t layout,
+                        uint64_t epoch, int *young_edges) {
+  unsigned start = first + luaH_cardrunstart(stamp);
+  unsigned count = luaH_cardruncount(stamp), stop = start + count;
+  GCObject *anchor;
+  int young = 0;
+  int *ages = epoch != 0 ? &young : young_edges;
+  if (work->phase != TRACE_MARK || stop > end ||
+      (layout & LUA_TABLE_SPLIT_VALUES))
+    return -1;
+  if (__atomic_load_n(getArrTag(view, start), __ATOMIC_ACQUIRE) !=
+      ctb(LUA_VTABLE))
+    return -1;
+  anchor = __atomic_load_n(&getArrVal(view, start)->gc, __ATOMIC_ACQUIRE);
+  if (__atomic_load_n(card, __ATOMIC_ACQUIRE) != stamp ||
+      !luaH_samelayout(table, layout))
+    return -1;
+  if (!luaC_tracerowrun(work, anchor, count, ages)) return -1;
+  if (!scanpart(L, work, table, view, first, start, 0, NULL, ages) ||
+      !scanpart(L, work, table, view, stop, end, 0, NULL, ages))
+    return 0;
+  if (epoch != 0 && !young) {
+    uint64_t clean = LUA_ARRAY_CARD_RUN | (stamp & LUA_ARRAY_CARD_RUN_MASK) |
+                     (epoch << LUA_ARRAY_CARD_RUN_BITS);
+    __atomic_compare_exchange_n(card, &stamp, clean, 0,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  }
+  if (young_edges != NULL && young) *young_edges = 1;
+  return 1;
+}
+
 /* A scalar card has no edges for any trace. A young-clean stamp also skips
 ** old edges for its major epoch. A reference store dirties either proof;
 ** the existing barriers shade edges if the store races with the skip. */
 static int scanarray (lua_State *L, LuaTraceWork *work, Table *table,
-                      const Table *view, int *young_edges) {
+                      const Table *view, uint64_t layout, int *young_edges) {
   global_State *g = G(L);
   uint64_t epoch = 0;
   uint64_t *cards;
@@ -98,7 +133,7 @@ static int scanarray (lua_State *L, LuaTraceWork *work, Table *table,
     return scanpart(L, work, table, view, 0, view->asize, 0, NULL, young_edges);
   if (isold(obj2gco(table)) && (luaC_markstate(g) & LUA_MARK_YOUNG)) {
     epoch = __atomic_load_n(&g->major_completed, __ATOMIC_ACQUIRE) + 1;
-    if (epoch >= LUA_ARRAY_CARD_SCANNING) epoch = 0;
+    if (epoch > luaH_cardrunepoch(LUA_ARRAY_CARD_RUN - 1)) epoch = 0;
   }
   cards = luaH_arraycards(view);
   for (first = 0; first < view->asize; first += LUA_ARRAY_CARD_SLOTS) {
@@ -111,6 +146,18 @@ static int scanarray (lua_State *L, LuaTraceWork *work, Table *table,
       continue;
     }
     if (end > view->asize) end = view->asize;
+    if (luaH_cardhasrun(stamp)) {
+      if (epoch == 0 || luaH_cardrunepoch(stamp) != epoch) {
+        scanned = scanrowcard(L, work, table, view, first, end, card, stamp,
+                              layout, epoch, young_edges);
+        if (scanned == 0 ||
+            (scanned < 0 &&
+             !scanpart(L, work, table, view, first, end, 0, NULL, young_edges)))
+          return 0;
+      }
+      if (luaW_stopped(&g->world)) return 0;
+      continue;
+    }
     if (epoch == 0) {
       if (!scanpart(L, work, table, view, first, end, 0, NULL, young_edges))
         return 0;
@@ -214,7 +261,7 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
   else if (directory == NULL && getage(obj2gco(table)) == G_SURVIVAL &&
            (luaC_markstate(G(L)) & LUA_MARK_YOUNG))
     young_edges = &young;
-  if (!scanarray(L, work, table, &view, young_edges)) return 0;
+  if (!scanarray(L, work, table, &view, sequence, young_edges)) return 0;
   parts = directory != NULL ? LUA_HASH_PARTS : 1;
   bytes = luaH_size(table, &view);
   for (i = directory != NULL ? 1u : 0u; i < parts; ++i) {

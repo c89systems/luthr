@@ -704,6 +704,7 @@ LUAI_FUNC unsigned luaC_skiplivefinalizers (global_State *g, unsigned limit);
 LUAI_FUNC int luaC_scanstrong (lua_State *, LuaTraceWork *, Table *);
 LUAI_FUNC int luaC_tablesize (Table *, l_mem *);
 LUAI_FUNC void luaC_traceedges (LuaTraceWork *, GCObject **, unsigned);
+LUAI_FUNC int luaC_tracerowrun (LuaTraceWork *, GCObject *, unsigned, int *);
 LUAI_FUNC void luaC_finishstrong (LuaTraceWork *, GCObject *, int old_edges);
 LUAI_FUNC int luaC_scanvalues (lua_State *, LuaTraceWork *, GCObject *);
 LUAI_FUNC unsigned luaC_objectchunk (GCObject *, unsigned, unsigned,

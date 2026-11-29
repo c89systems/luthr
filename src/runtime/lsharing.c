@@ -78,18 +78,21 @@ int luaA_tryshareleaf (lua_State *L, Table *table) {
 
 /* A row still bound to its page has no outgoing graph. One release publishes
 ** all such rows on that page, including rows visible through other roots. */
-l_sinline int sharepage (lua_State *L, GCObject *object, uintptr_t owner) {
-  LuaAllocPage *page = luaA_ownerpage(owner);
-  uintptr_t pageowner;
-  if (page == NULL) return 0;
-  lua_assert(object->tt == LUA_VTABLE);
-  UNUSED(object);
-  pageowner = luaMP_pageowner(page);
+l_sinline void publishrowpage (lua_State *L, LuaAllocPage *page,
+                                uintptr_t pageowner) {
   if (pageowner != 0) {
     lua_assert((pageowner & ~LUA_PAGE_TASK_PRIVATE) == cast(uintptr_t, L));
     if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_sealtask(L);
     __atomic_store_n(&page->task_owner, 0, __ATOMIC_RELEASE);
   }
+}
+
+l_sinline int sharepage (lua_State *L, GCObject *object, uintptr_t owner) {
+  LuaAllocPage *page = luaA_ownerpage(owner);
+  if (page == NULL) return 0;
+  lua_assert(object->tt == LUA_VTABLE);
+  UNUSED(object);
+  publishrowpage(L, page, luaMP_pageowner(page));
   return 1;
 }
 
@@ -116,6 +119,76 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
   __atomic_store_n(state, cast(uintptr_t, *pending) | LUA_OBJECT_SHARED,
                     __ATOMIC_RELEASE);
   *pending = object;
+}
+
+/* Layout ownership keeps the array's slots stable. A row detached for
+** mutation may have outgoing edges and must follow the normal promotion
+** path. Once the page is shared, any new detachment inherits that state. */
+static int sharerowrun (lua_State *L, GCObject *anchor, unsigned count,
+                         GCObject **pending) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, anchor) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  uintptr_t owner;
+  uint64_t *marks;
+  unsigned first;
+  if (page == NULL || (marks = luaMP_leafmarks(page)) == NULL) return 0;
+  owner = luaMP_pageowner(page);
+  if (owner & LUA_PAGE_TASK_PRIVATE) return 0;
+  first = luaMP_slotindex(page, block);
+  if (count > page->capacity - first) return 0;
+  while (count != 0) {
+    unsigned start = first % 8, span = 8 - start, fallback;
+    uint64_t lanes, detached, word;
+    if (span > count) span = count;
+    lanes = luaMP_markmask(start, span);
+    word = __atomic_load_n(&marks[first / 8], __ATOMIC_ACQUIRE);
+    detached = (word >> LUA_PAGE_MARK_DETACHED_BIT) & lanes;
+    if (detached != lanes && owner != 0) {
+      publishrowpage(L, page, owner);
+      owner = 0;
+    }
+    fallback = luaMP_markbits(detached);
+    while (fallback != 0) {
+      unsigned slot = first - start + cast_uint(__builtin_ctz(fallback));
+      enqueue(L, cast(GCObject *, luaMP_slotblock(page, slot) + 1), pending, 1);
+      fallback &= fallback - 1;
+    }
+    first += span;
+    count -= span;
+  }
+  return 1;
+}
+
+static void sharearraypart (lua_State *L, const Table *table, unsigned first,
+                            unsigned end, GCObject **pending, int strong) {
+  unsigned i;
+  for (i = first; i < end; i++)
+    if (*getArrTag(table, i) & BIT_ISCOLLECTABLE)
+      enqueue(L, getArrVal(table, i)->gc, pending, strong);
+}
+
+static void __attribute__((noinline)) sharearraycards (
+    lua_State *L, const Table *table, GCObject **pending) {
+  uint64_t *cards = luaH_arraycards(table);
+  unsigned first;
+  for (first = 0; first < table->asize; first += LUA_ARRAY_CARD_SLOTS) {
+    unsigned end = first + LUA_ARRAY_CARD_SLOTS;
+    uint64_t stamp = __atomic_load_n(&cards[first / LUA_ARRAY_CARD_SLOTS],
+                                      __ATOMIC_ACQUIRE);
+    if (stamp == LUA_ARRAY_CARD_SCALAR) continue;
+    if (end > table->asize) end = table->asize;
+    if (luaH_cardhasrun(stamp)) {
+      unsigned start = first + luaH_cardrunstart(stamp);
+      unsigned count = luaH_cardruncount(stamp);
+      if (start + count <= end && *getArrTag(table, start) == ctb(LUA_VTABLE) &&
+          sharerowrun(L, getArrVal(table, start)->gc, count, pending)) {
+        sharearraypart(L, table, first, start, pending, 1);
+        sharearraypart(L, table, start + count, end, pending, 1);
+        continue;
+      }
+    }
+    sharearraypart(L, table, first, end, pending, 1);
+  }
 }
 
 static void value (lua_State *L, const TValue *edge, GCObject **pending,
@@ -181,9 +254,9 @@ void luaA_share (lua_State *L, GCObject *object) {
             }
             break;
           }
-          for (i = 0; i < table->asize; i++)
-            if (*getArrTag(table, i) & BIT_ISCOLLECTABLE)
-              enqueue(L, getArrVal(table, i)->gc, &roots.pending, strong);
+          if (strong && table->asize >= LUA_ARRAY_CARD_MIN)
+            sharearraycards(L, table, &roots.pending);
+          else sharearraypart(L, table, 0, table->asize, &roots.pending, strong);
           if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
             luaH_shareintegerarray(table);
           for (p = 0; p < parts; ++p) {

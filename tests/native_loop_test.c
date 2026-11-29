@@ -662,6 +662,45 @@ static int collect_private_rows(lua_State *L) {
   return 0;
 }
 
+static void check_published_run_edits(lua_State *L, int rows, int weak) {
+  const Table *table = lua_topointer(L, rows);
+  const uint64_t *cards = luaH_arraycards(table);
+  unsigned kept = 0, replaced = 0;
+  for (unsigned card = 0; card < luaH_arraycardcount(table->asize); ++card) {
+    uint64_t stamp = __atomic_load_n(&cards[card], __ATOMIC_ACQUIRE);
+    if (luaH_cardhasrun(stamp) && luaH_cardruncount(stamp) > 1) {
+      kept = card * LUA_ARRAY_CARD_SLOTS + luaH_cardrunstart(stamp) + 1;
+      replaced = kept + luaH_cardruncount(stamp) - 1;
+      break;
+    }
+  }
+  require(replaced != 0);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  lua_rawseti(L, weak, 1);
+  lua_newtable(L);
+  lua_pushinteger(L, 73);
+  lua_rawseti(L, -2, 1);
+  lua_rawseti(L, rows, replaced);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 73);
+  lua_pop(L, 1);
+
+  require(lua_getmetatable(L, weak));
+  require(lua_setmetatable(L, rows));
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, rows, kept) == LUA_TNIL);
+  lua_pop(L, 1);
+  lua_pushnil(L);
+  require(lua_setmetatable(L, rows));
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  lua_pop(L, 1);
+}
+
 static void check_private_table_batch(lua_State *L) {
   enum { count = 4096, edit_limit = count * 3 / 4 };
   LuaSchedulerConfig config = {
@@ -842,6 +881,8 @@ static void check_private_table_batch(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
   require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
+  lua_pop(L, 1);
+  check_published_run_edits(L, rows, weak);
   require(luaSC_destroy(L, &scheduler) == 0);
 }
 

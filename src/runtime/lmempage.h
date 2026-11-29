@@ -128,6 +128,10 @@ l_sinline unsigned luaMP_markbits (uint64_t lanes) {
   return cast_uint((lanes * UINT64_C(0x0102040810204080)) >> 56);
 }
 
+l_sinline uint64_t luaMP_markmask (unsigned start, unsigned count) {
+  return (LUA_PAGE_MARK_LANES >> ((8 - count) * 8)) << (start * 8);
+}
+
 l_sinline unsigned luaMP_countmarks (uint64_t lanes) {
   return cast_uint((lanes * LUA_PAGE_MARK_LANES) >> 56);
 }
