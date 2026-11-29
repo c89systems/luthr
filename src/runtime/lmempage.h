@@ -51,7 +51,7 @@ struct LuaAllocPage {
   unsigned task_backing;
   unsigned task_dirty;
   unsigned task_top;  /* first virgin slot, before any free-list reuse */
-  unsigned task_capacity;  /* nonzero through the lifetime of a task page */
+  unsigned capacity;  /* number of allocation slots */
   unsigned slot_end;  /* slot metadata follows the allocation slots */
   unsigned task_stamps;  /* inherited stamp or biased offset to leaf marks */
   LuaAllocPage *sweep_next;
@@ -107,6 +107,7 @@ typedef struct LuaTaskTableRun {
 } LuaTaskTableRun;
 
 #define LUA_PAGE_MARK_LANES UINT64_C(0x0101010101010101)
+#define LUA_PAGE_MARK_BIRTH_BIT 6  /* sweep eligibility is in the block header */
 #define LUA_PAGE_MARK_DETACHED_BIT 7
 #define LUA_PAGE_MARK_DETACHED (1u << LUA_PAGE_MARK_DETACHED_BIT)
 #define LUA_PAGE_MARK_BIAS (UCHAR_MAX + 1u)
@@ -147,7 +148,7 @@ l_sinline size_t luaMP_slotend (const LuaAllocPage *page) {
 }
 
 l_sinline LuaTaskPageBits *luaMP_taskbits (LuaAllocPage *page) {
-  lua_assert(page->task_capacity != 0);
+  lua_assert(luaMP_taskprivate(page));
   return cast(LuaTaskPageBits *, cast_charp(page) + page->bytes -
                                 sizeof(LuaTaskPageBits));
 }

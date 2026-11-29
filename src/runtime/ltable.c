@@ -2035,7 +2035,7 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
       result_count = cast_int(filltaskrows(L, table, index, vacant, result));
     else if (vacant != 0) {
       GCObject *objects[LUA_TABLE_FILL_BATCH];
-      unsigned i, added = luaC_trycachedtables(L, objects, vacant, local);
+      unsigned i, added = luaC_trycachedtables(L, objects, vacant, &sharing);
       TValue value;
       result_count = cast_int(added);
       for (i = 0; i < added; ++i) {

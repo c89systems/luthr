@@ -1,3 +1,4 @@
+#include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <ldo.h>
@@ -6,6 +7,7 @@
 #include <lmem.h>
 #include <lroots.h>
 #include <lstate.h>
+#include <ltable.h>
 #include <lualib.h>
 #include <pthread.h>
 #include <sched.h>
@@ -28,7 +30,9 @@ static struct fixture {
   pthread_cond_t changed;
   lua_State *collector, *worker, *finisher;
   const void *revive;
+  LuaAllocPage *birth_page;
   unsigned kind, helpers, scanned, freed;
+  unsigned birth_sweeps;
   unsigned boundaries;
   int entered, release, emergency, finished, unwind, unwound, boundary;
 } *fixture;
@@ -93,6 +97,8 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
     require(work->page->bytes <= LUA_ALLOC_PAGE_MAX);
     if (cells > sweep_limit)
       sweep_limit = cells;
+    if (test != NULL && work->page == test->birth_page)
+      test->birth_sweeps++;
   }
   for (object = work->next; object != NULL;
        object = work->phase == SWEEP_GRAY ? *luaC_graylink(object)
@@ -334,6 +340,60 @@ static int promoted_builder(lua_State *state) {
   return 0;
 }
 
+static int shared_leaf_birth(lua_State *state) {
+  struct fixture test = {0};
+  lua_State *reader;
+  Table *parent, *leaf;
+  const LuaAllocBlock *block;
+  lua_gc(state, LUA_GCINC);
+  lua_gc(state, LUA_GCSTOP);
+  lua_createtable(state, 4, 0);
+  parent = (Table *)lua_topointer(state, 1);
+  reader = lua_newthread(state);
+  lua_pushvalue(state, 1);
+  lua_xmove(state, reader, 1);
+  lua_newtable(state); /* Warm an enrolled table page for the batch. */
+  lua_lock(state);
+  luaW_stop(state);
+  luaC_beginsweep(state, SWEEP_OLD, 0);
+  luaW_start(state);
+  require(luaH_fillnewtables(state, parent, 1, 2, state->top.p - 1) == 2);
+  leaf = gco2t(getArrVal(parent, 0)->gc);
+  block = (const LuaAllocBlock *)leaf - 1;
+  test.birth_page = luaMP_page(block);
+  require(luaA_ownerpage(leaf->sharing) == test.birth_page);
+  require((luaMP_header(block) & LUA_BLOCK_BIRTH) ==
+          luaMP_birth(G(state)->sweep_plan.epoch));
+  fixture = &test;
+  luaC_waitsweep(state);
+  fixture = NULL;
+  require(test.birth_sweeps == 1);
+  require(getage(leaf) == G_NEW);
+  require(leaf->marked == LUA_TASK_PAGE_MARK);
+  lua_unlock(state);
+
+  require(lua_rawgeti(reader, 1, 2) == LUA_TTABLE);
+  lua_newtable(reader);
+  lua_pushinteger(reader, 73);
+  lua_rawseti(reader, -2, 1);
+  lua_rawseti(reader, -2, 1);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(!(luaMP_header(block) & LUA_BLOCK_BIRTH));
+  require(leaf->marked == LUA_TASK_PAGE_MARK);
+  require(lua_rawgeti(reader, 1, 1) == LUA_TTABLE);
+  require(lua_topointer(reader, -1) == leaf && lua_rawlen(reader, -1) == 0);
+  require(lua_rawgeti(reader, -2, 1) == LUA_TTABLE);
+  require(lua_rawgeti(reader, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(reader, -1) == 73);
+  lua_pop(reader, 3);
+  lua_pushnil(state);
+  lua_rawseti(state, 1, 1);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(!(luaMP_header(block) & LUA_BLOCK_COLLECTABLE));
+  lua_close(state);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   struct fixture test = {0};
   lua_State *state = luaL_newstate();
@@ -347,6 +407,8 @@ int main(int argc, char **argv) {
     return empty_bands(state);
   if (strcmp(argv[1], "promoted_builder") == 0)
     return promoted_builder(state);
+  if (strcmp(argv[1], "shared_leaf_birth") == 0)
+    return shared_leaf_birth(state);
   test.kind = strstr(argv[1], "minor") != NULL        ? SWEEP_YOUNG
               : strstr(argv[1], "conversion") != NULL ? SWEEP_OLD
                                                       : SWEEP_MAJOR;

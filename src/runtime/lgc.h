@@ -498,7 +498,7 @@ LUAI_FUNC void luaC_linktasktablerun (lua_State *, Table *,
                                       const LuaTaskTableRun *);
 LUAI_FUNC void luaC_unbindtaskrow (lua_State *, LuaAllocPage *, Table *);
 LUAI_FUNC unsigned luaC_trycachedtables (lua_State *L, GCObject **, unsigned,
-                                         int local);
+                                         uintptr_t *);
 LUAI_FUNC GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC int luaC_tasktableeligible (lua_State *L, size_t bytes);
 LUAI_FUNC int luaC_taskpagefits (lua_State *L, size_t bytes);

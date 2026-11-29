@@ -967,7 +967,7 @@ static void preparepage (LuaAllocPage *page,
   size_t extent = bytes - LUA_ALLOC_PAGE_HEADER -
     (task ? sizeof(LuaTaskPageBits) : 0);
   size_t tickets = finalizerbytes(blockbytes, pool);
-  int leaves = task != NULL && pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
+  int leaves = pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
   unsigned slots = cast_uint(leaves ? (extent - 7) / (stride + tickets + 1)
                                     : extent / (stride + tickets));
   lua_assert(blockbytes % _Alignof(LuaAllocBlock) == 0);
@@ -992,13 +992,17 @@ static void preparepage (LuaAllocPage *page,
   page->task_owner = task == NULL ? 0 : cast(uintptr_t, task) | LUA_PAGE_TASK_PRIVATE;
   page->task_backing = page->task_dirty = 0;
   page->task_top = 0;
-  page->task_capacity = task ? slots : 0;
+  page->capacity = slots;
   page->slot_end = cast_uint(LUA_ALLOC_PAGE_HEADER) + slots * stride;
   page->task_stamps = 0;
   if (leaves) {
     page->task_stamps = LUA_PAGE_MARK_BIAS + page->slot_end +
                        cast_uint(slots * tickets);
-    memset(luaMP_leafmarks(page), 0, ((slots + 63) / 64) * sizeof(uint64_t));
+    if (task != NULL)
+      memset(luaMP_leafmarks(page), 0, ((slots + 63) / 64) * sizeof(uint64_t));
+    else
+      memset(luaMP_leafmarks(page), LUA_PAGE_MARK_DETACHED,
+             ((slots + 7) / 8) * sizeof(uint64_t));
   }
   page->task_bytes = 0;
   page->trace_scale = (LUA_ALLOC_PAGE_MAX + stride - 1) / stride;
@@ -1051,7 +1055,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   lua_assert(luaMP_taskprivate(page) && page->owner == NULL);
   /* Shared allocation uses a free list; virgin slots need it only if the
   ** page escapes. Unpublished pages can allocate these slots in order. */
-  for (slot = page->task_top; slot < page->task_capacity; slot++) {
+  for (slot = page->task_top; slot < page->capacity; slot++) {
     LuaAllocBlock *block = luaMP_slotblock(page, slot);
     block->block.page = cast(uintptr_t, page);
     block->block.link.next = page->local;
@@ -1061,7 +1065,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   if (marks == NULL) page->task_stamps = mark;
   else {
     uint64_t inherited = LUA_PAGE_MARK_LANES * mark;
-    unsigned i = (page->task_capacity + 7) / 8;
+    unsigned i = (page->capacity + 7) / 8;
     /* Expand the bitmap in place, starting with its last group of slots. */
     while (i-- != 0) {
       unsigned leaves = cast_uint(marks[i / 8] >> ((i % 8) * 8)) & 0xffu;
@@ -1095,7 +1099,7 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
 
 l_sinline int taskpageavailable (const LuaAllocPage *page) {
   return page != NULL &&
-    (page->local != NULL || page->task_top < page->task_capacity);
+    (page->local != NULL || page->task_top < page->capacity);
 }
 
 l_sinline unsigned taskpageindex (unsigned pool) {
@@ -1225,7 +1229,7 @@ unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *ru
   }
   else {
     first = page->task_top;
-    if (count > page->task_capacity - first) count = page->task_capacity - first;
+    if (count > page->capacity - first) count = page->capacity - first;
     page->task_top = first + count;
   }
   lua_assert(first + count <= page->task_top);

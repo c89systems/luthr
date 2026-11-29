@@ -321,10 +321,23 @@ void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
   else luaC_publishobjects(L, object, object);
 }
 
+/* The allocating execution owns these slots. A sweep or trace can update
+** the neighboring lanes while the newly allocated lanes are installed. */
+l_sinline void publishleafmarks (uint64_t *stamp, uint64_t lanes,
+                                  unsigned mark) {
+  uint64_t before = __atomic_load_n(stamp, __ATOMIC_RELAXED);
+  uint64_t keep = ~(lanes * UCHAR_MAX);
+  uint64_t added = lanes * mark;
+  do {
+    lua_assert(((before >> LUA_PAGE_MARK_DETACHED_BIT) & lanes) == lanes);
+  } while (!__atomic_compare_exchange_n(stamp, &before, (before & keep) | added,
+                                        0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
 /* The caller finishes constructing and linking the objects without a poll.
 ** The current cache page is already enrolled in shared sweeping. */
 unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
-                                unsigned count, int local) {
+                                unsigned count, uintptr_t *sharing) {
   LuaAllocBlock *block = luaM_takecachedblocks(L, LUA_TABLE_BARE_BYTES, &count);
   if (block != NULL) {
     global_State *g = G(L);
@@ -332,17 +345,34 @@ unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
     uint64_t epoch = g->sweep_plan.epoch;
     uintptr_t header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
     lu_byte mark = luaC_newmark(g);
+    int local = *sharing == cast(uintptr_t, L);
     uintptr_t state = local && !luaW_iscollector(L) ? L->nursery_epoch : 0;
+    uint64_t *marks = local ? NULL : luaMP_leafmarks(page);
+    unsigned word = 0, packed = mark;
+    uint64_t lanes = 0;
     GCObject *head = state != 0 ? L->new_tables : NULL;
     unsigned i;
     if (state != 0 && head == NULL) luaW_trackpublisher(L);
     luaC_noteyoung(g);
-    if (luaC_sweeping(L)) header |= luaMP_birth(epoch);
+    if (luaC_sweeping(L)) {
+      header |= luaMP_birth(epoch);
+      packed |= bitmask(LUA_PAGE_MARK_BIRTH_BIT);
+    }
     for (i = 0; i < count; ++i) {
       GCObject *object = cast(GCObject *, block + 1);
       LuaAllocBlock *next = block->block.link.next;
       lua_assert(luaMP_page(block) == page);
-      setmarked(object, mark);
+      if (marks != NULL) {
+        unsigned slot = luaMP_slotindex(page, block);
+        if (lanes != 0 && word != slot / 8) {
+          publishleafmarks(&marks[word], lanes, packed);
+          lanes = 0;
+        }
+        word = slot / 8;
+        lanes |= UINT64_C(1) << ((slot % 8) * 8);
+        __atomic_store_n(&object->marked, LUA_TASK_PAGE_MARK, __ATOMIC_RELAXED);
+      }
+      else setmarked(object, mark);
       object->tt = LUA_VTABLE;
       object->next = NULL;
       gco2t(object)->gcstate = state;
@@ -353,6 +383,10 @@ unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
       __atomic_store_n(&block->block.page, header, __ATOMIC_RELEASE);
       objects[i] = object;
       block = next;
+    }
+    if (marks != NULL) {
+      publishleafmarks(&marks[word], lanes, packed);
+      *sharing = cast(uintptr_t, page) | LUA_OBJECT_PAGE;
     }
     if (state != 0) {
       L->new_tables = head;
@@ -825,19 +859,28 @@ static void __attribute__((noinline)) markpageleaves (
       unsigned slot = luaMP_slotindex(page, block);
       unsigned start = slot % 8, span = 1;
       unsigned end = 8 - start;
-      size_t stride = sizeof(*block) + page->blockbytes;
-      uintptr_t next = cast(uintptr_t, object) + stride;
+      ptrdiff_t stride = cast(ptrdiff_t, sizeof(*block) + page->blockbytes);
+      uintptr_t address = cast(uintptr_t, object);
+      uintptr_t next;
+      int reverse = start != 0 && i + 1 < count &&
+                    cast(uintptr_t, objects[i + 1]) == address - stride;
       uint64_t lanes, before, selected, detached, after;
       uint64_t *stamp;
       unsigned fallback;
       lua_assert(luaMP_page(block) == page && luaMP_leafmarks(page) != NULL);
+      if (reverse) {
+        stride = -stride;
+        end = start + 1;
+      }
+      else if (end > page->capacity - slot) end = page->capacity - slot;
       if (end > count - i) end = count - i;
-      if (end > page->task_capacity - slot) end = page->task_capacity - slot;
+      next = address + stride;
       while (span < end && cast(uintptr_t, objects[i + span]) == next) {
         next += stride;
         span++;
       }
-      lanes = (LUA_PAGE_MARK_LANES >> ((8 - span) * 8)) << (start * 8);
+      lanes = (LUA_PAGE_MARK_LANES >> ((8 - span) * 8)) <<
+              ((reverse ? start + 1 - span : start) * 8);
       stamp = &luaMP_leafmarks(page)[slot / 8];
       before = __atomic_load_n(stamp, __ATOMIC_RELAXED);
       do {
@@ -855,7 +898,7 @@ static void __attribute__((noinline)) markpageleaves (
       fallback = luaMP_markbits(detached);
       while (fallback != 0) {
         unsigned lane = cast_uint(__builtin_ctz(fallback));
-        markwork(work, objects[i + lane - start]);
+        markwork(work, objects[i + (reverse ? start - lane : lane - start)]);
         fallback &= fallback - 1;
       }
       i += span;
@@ -2733,11 +2776,64 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
   return 1;
 }
 
+typedef struct LuaSweepReturns {
+  LuaAllocBlock *first, *last;
+  l_mem bytes;
+  unsigned count;
+} LuaSweepReturns;
+
+l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
+                                     LuaSweepReturns *returned,
+                                     LuaAllocBlock *block, uintptr_t birth) {
+  uintptr_t header = luaMP_header(block);
+  GCObject *object = cast(GCObject *, block + 1);
+  if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
+      (work->kind == SWEEP_YOUNG && isold(object)))
+    return 0;
+  if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
+      isdead(G(L), object)) {
+    lua_assert(!tofinalize(object));
+    lua_assert(object->tt != LUA_VLNGSTR || gco2ts(object)->shrlen >= LSTRREG);
+    returned->bytes += luaC_objsize(object);
+    __atomic_store_n(&block->block.page, cast(uintptr_t, work->page),
+                     __ATOMIC_RELAXED);
+    block->block.link.next = returned->first;
+    returned->first = block;
+    if (returned->last == NULL) returned->last = block;
+    returned->count++;
+  }
+  else sweepslot(L, work, block, header);
+  return 1;
+}
+
+/* A slot born during sweep keeps its original block flags until it becomes
+** eligible. Clear those flags before retiring the packed birth bit so that
+** a simultaneous materialization still leaves an ordinary valid header. */
+l_sinline uint64_t deferredleaves (LuaAllocPage *page, unsigned first,
+                                  uint64_t pending, uintptr_t birth) {
+  unsigned slots = luaMP_markbits(pending);
+  uint64_t deferred = 0;
+  while (slots != 0) {
+    unsigned lane = cast_uint(__builtin_ctz(slots));
+    LuaAllocBlock *block = luaMP_slotblock(page, first + lane);
+    uintptr_t header = luaMP_header(block);
+    if ((header & LUA_BLOCK_BIRTH) == birth)
+      deferred |= UINT64_C(1) << (lane * 8);
+    else if (header & LUA_BLOCK_BIRTH)
+      __atomic_store_n(&block->block.page,
+                       header & ~cast(uintptr_t, LUA_BLOCK_BIRTH),
+                       __ATOMIC_RELAXED);
+    slots &= slots - 1;
+  }
+  return deferred;
+}
+
 /* The page stamps of live leaves settle sweep without loading their headers.
 ** A writer either detaches before the age exchange, or inherits the new age
 ** and remembers its young references through the ordinary barrier. */
 static unsigned __attribute__((noinline)) sweepleafpage (
-    lua_State *L, LuaSweepWork *work, uint64_t *marks, uintptr_t birth) {
+    lua_State *L, LuaSweepWork *work, LuaSweepReturns *returned,
+    uint64_t *marks, uintptr_t birth) {
   LuaAllocPage *page = work->page;
   unsigned first, visited = 0;
   unsigned state = luaC_markstate(G(L));
@@ -2745,41 +2841,39 @@ static unsigned __attribute__((noinline)) sweepleafpage (
   int hasyoung = 0;
   uint64_t current = LUA_PAGE_MARK_LANES * (state & MARKSTAMPS);
   lua_assert(minor == ((state & LUA_MARK_YOUNG) != 0));
-  for (first = 0; first < page->task_capacity; first += 8) {
-    unsigned slots = page->task_capacity - first;
+  for (first = 0; first < page->capacity; first += 8) {
+    unsigned slots = page->capacity - first;
     uint64_t *stamp = &marks[first / 8];
-    uint64_t before = __atomic_load_n(stamp, __ATOMIC_RELAXED);
-    uint64_t live, young, promoted, next;
+    uint64_t before = __atomic_load_n(stamp, __ATOMIC_ACQUIRE);
+    uint64_t live, young, promoted, deferred, next;
     unsigned remaining;
     if (slots > 8) slots = 8;
     do {
-      live = LUA_PAGE_MARK_LANES & ~(before >> LUA_PAGE_MARK_DETACHED_BIT) &
-             ~leafwhite(before, current, minor);
+      uint64_t active = LUA_PAGE_MARK_LANES &
+                        ~(before >> LUA_PAGE_MARK_DETACHED_BIT);
+      uint64_t pending = active & (before >> LUA_PAGE_MARK_BIRTH_BIT);
+      deferred = pending != 0 ? deferredleaves(page, first, pending, birth) : 0;
+      live = (active ^ deferred) & ~leafwhite(before, current, minor);
       young = live & ~(before >> 2);
       promoted = minor ? young & before : 0;
-      next = before;
+      next = before & ~((pending ^ deferred) << LUA_PAGE_MARK_BIRTH_BIT);
       if (minor)
-        next = (before & ~(young * AGEBITS)) | promoted * G_OLD |
+        next = (next & ~(young * AGEBITS)) | promoted * G_OLD |
                (young ^ promoted);
       else if (work->kind == SWEEP_OLD)
-        next = (before & ~(young * AGEBITS)) | young * G_OLD;
+        next = (next & ~(young * AGEBITS)) | young * G_OLD;
     } while (next != before &&
              !__atomic_compare_exchange_n(stamp, &before, next, 0,
-                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     visited += luaMP_countmarks(minor ? young : live);
     hasyoung |= ((live & ~(next >> 2)) != 0);
     work->addedold += luaMP_countmarks(promoted) * LUA_TABLE_BARE_BYTES;
-    remaining = ((1u << slots) - 1) & ~luaMP_markbits(live);
+    remaining = ((1u << slots) - 1) & ~luaMP_markbits(live | deferred);
     while (remaining != 0) {
       unsigned slot = first + cast_uint(__builtin_ctz(remaining));
       LuaAllocBlock *block = luaMP_slotblock(page, slot);
-      uintptr_t header = luaMP_header(block);
       remaining &= remaining - 1;
-      if ((header & LUA_BLOCK_COLLECTABLE) && (header & LUA_BLOCK_BIRTH) != birth &&
-          (!minor || !isold(cast(GCObject *, block + 1)))) {
-        sweepslot(L, work, block, header);
-        visited++;
-      }
+      visited += sweeppagedslot(L, work, returned, block, birth);
     }
   }
   if (minor && hasyoung) work->minor_work = 1;
@@ -2795,45 +2889,26 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
     uint64_t *marks = luaMP_leafmarks(page);
     size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
     uintptr_t birth = luaMP_birth(g->sweep_plan.epoch);
-    unsigned count = 0, returned = 0;
-    LuaAllocBlock *first = NULL, *last = NULL;
-    l_mem bytes = 0;
+    LuaSweepReturns returned = {0};
     size_t offset, limit = luaMP_slotend(page);
     if (work->full_page && release_dead_page(L, work, stride, birth)) {
       /* release_dead_page accounted for the whole page. */
     }
     else if (marks != NULL)
-      work->count = sweepleafpage(L, work, marks, birth);
+      work->count = sweepleafpage(L, work, &returned, marks, birth);
     else {
+      unsigned count = 0;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
         LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
-        uintptr_t header = luaMP_header(block);
-        GCObject *object = cast(GCObject *, block + 1);
-        if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
-          continue;
-        if (work->kind == SWEEP_YOUNG && isold(object))
-          continue;
-        if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
-            isdead(g, object)) {
-          lua_assert(!tofinalize(object));
-          lua_assert(object->tt != LUA_VLNGSTR || gco2ts(object)->shrlen >= LSTRREG);
-          bytes += luaC_objsize(object);
-          __atomic_store_n(&block->block.page, cast(uintptr_t, page),
-                           __ATOMIC_RELAXED);
-          block->block.link.next = first;
-          first = block;
-          if (last == NULL) last = block;
-          returned++;
-        }
-        else sweepslot(L, work, block, header);
-        count++;
-      }
-      if (returned != 0) {
-        luaM_freeobjectbatch(L, page, first, last, returned, bytes, 0);
-        work->freed += bytes;
+        count += sweeppagedslot(L, work, &returned, block, birth);
       }
       work->count = count;
+    }
+    if (returned.count != 0) {
+      luaM_freeobjectbatch(L, page, returned.first, returned.last,
+                          returned.count, returned.bytes, 0);
+      work->freed += returned.bytes;
     }
   }
   else {
