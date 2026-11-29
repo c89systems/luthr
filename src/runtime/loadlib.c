@@ -728,15 +728,6 @@ static int searcher_preload (lua_State *L) {
 enum { RNAME, RKEY, RPACKAGE, RLOADED, RSEARCHERS, RLOADER, RDATA, RVALUE,
        REQUIRE_ROOTS };
 
-static int tryregistryfield (lua_State *L, unsigned key, TValue *value) {
-  TValue registry;
-  lu_byte tag;
-  if (L->strcache != NULL && luaA_readpackageregistry(L, key, value)) return 1;
-  return luaA_tryregistry(G(L), &registry) && ttistable(&registry) &&
-         luaH_trygetshortstr(L, hvalue(&registry), packagekey(L, key), value, &tag) &&
-         !tagisempty(tag);
-}
-
 #if !defined(HARDSTACKTESTS)
 /* A successful built-in preload search has no Lua call or allocation. Use
 ** the live searcher and registry entries, and keep a real searcher frame
@@ -751,10 +742,11 @@ static int trypreload (lua_State *L, LuaNativeRoot *roots) {
       L->ci->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK + 2 ||
       L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) || luaC_tracing(L))
     return 0;
-  if (!tryregistryfield(L, LUA_PACKAGE_PRELOAD, &preload) ||
+  if (!luaA_readpackageregistry(L, LUA_PACKAGE_PRELOAD, &preload) ||
       !ttistable(&preload) ||
-      !luaH_trygetshortstr(L, hvalue(&preload), tsvalue(&roots[RKEY].value),
-                           &loader, &tag) || tagisempty(tag) || !ttisfunction(&loader))
+      !luaH_trygetshortslot(L, hvalue(&preload), tsvalue(&roots[RKEY].value),
+                            &loader, &tag, &L->preload_slot) ||
+      tagisempty(tag) || !ttisfunction(&loader))
     return 0;
   luaC_condGC(L, return 0, (void)0);
   luaD_checknativestack(L);
@@ -837,14 +829,32 @@ static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
 static int tryloaded (lua_State *L, TString *module, TValue *loaded,
                        TValue *value) {
   lu_byte tag;
-  if (!tryregistryfield(L, LUA_PACKAGE_LOADED, loaded) ||
+  if (!luaA_readpackageregistry(L, LUA_PACKAGE_LOADED, loaded) ||
       !ttistable(loaded))
     return 0;
-  if (L->strcache != NULL)
-    return luaH_trygetshortslot(L, hvalue(loaded), module, value, &tag,
-                                 &L->strcache->require_slot) && !luaV_needsindex(tag);
-  return luaH_trygetshortstr(L, hvalue(loaded), module, value, &tag) &&
-         !luaV_needsindex(tag);
+  return luaH_trygetshortslot(L, hvalue(loaded), module, value, &tag,
+                               &L->require_slot) && !luaV_needsindex(tag);
+}
+
+
+/* Resolve the result from the same loaded table, even when the loader
+** changed the registry. A committed publication must never be repeated. */
+static void finishmodule (lua_State *L, LuaNativeRoot *roots) {
+  LuaNativeRoot *loaded = &roots[RLOADED], *key = &roots[RKEY];
+  LuaNativeRoot *result = &roots[RVALUE];
+  int stored = 0;
+  if (!ttisnil(&result->value)) {
+    if (ttistable(&loaded->value) && ttisshrstring(&key->value))
+      stored = luaH_trysetshortslotread(L, hvalue(&loaded->value),
+                                        tsvalue(&key->value), &result->value,
+                                        L->require_slot);
+    if (stored == 0) setroot(L, loaded, key, result);
+  }
+  if (stored <= 0) getroot(L, loaded, &key->value, result);
+  if (ttisnil(&result->value)) {
+    setbtvalue(&result->value);
+    setroot(L, loaded, key, result);
+  }
 }
 
 
@@ -901,13 +911,7 @@ static __attribute__((noinline)) int loadmodule (lua_State *L,
   luaD_callnoyield(L, L->top.p - 3, 1);
   luaR_setroot(L, &roots[RVALUE], s2v(L->top.p - 1));
   L->top.p--;
-  if (!ttisnil(&roots[RVALUE].value))
-    setroot(L, &roots[RLOADED], &roots[RKEY], &roots[RVALUE]);
-  getroot(L, &roots[RLOADED], &roots[RKEY].value, &roots[RVALUE]);
-  if (ttisnil(&roots[RVALUE].value)) {
-    setbtvalue(&roots[RVALUE].value);
-    setroot(L, &roots[RLOADED], &roots[RKEY], &roots[RVALUE]);
-  }
+  finishmodule(L, roots);
   pushroot(L, &roots[RVALUE]);
   pushroot(L, &roots[RDATA]);
   poproots(L, roots, REQUIRE_ROOTS);

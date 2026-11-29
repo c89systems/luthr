@@ -21,11 +21,9 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
 /* Check the binding before borrowing the directory. It lives with the table,
 ** and every named write advances the partition version. The stack claim
 ** retains both the registry and the validated result. */
-l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *field,
-                                     const char *name, int fixed,
-                                     uint64_t binding, TValue *result) {
-  if (field == NULL || field->partition_version == NULL || field->binding != binding ||
-      (!fixed && strcmp(field->name, name) != 0) ||
+l_sinline int cachedbinding (global_State *g, const LuaRegistryBinding *field,
+                              uint64_t binding, TValue *result) {
+  if (field->partition_version == NULL || field->binding != binding ||
       !luaH_samelayout(field->table, field->layout) ||
       __atomic_load_n(field->partition_version, __ATOMIC_ACQUIRE) != field->revision ||
       __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) != binding) return 0;
@@ -33,10 +31,18 @@ l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *fiel
   return 1;
 }
 
+l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *field,
+                                   const char *name, uint64_t binding,
+                                   TValue *result) {
+  return field != NULL && field->snapshot.partition_version != NULL &&
+         strcmp(field->name, name) == 0 &&
+         cachedbinding(g, &field->snapshot, binding, result);
+}
+
 int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
   global_State *g = G(L);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  return cachedregistryfield(g, registryhint(L, name), name, 0, binding, result);
+  return cachedregistryfield(g, registryhint(L, name), name, binding, result);
 }
 
 static int __attribute__((noinline)) registryfieldmiss (
@@ -48,8 +54,8 @@ static int __attribute__((noinline)) registryfieldmiss (
   while (len <= LUAI_MAXSHORTLEN && name[len] != '\0') len++;
   if (len > LUAI_MAXSHORTLEN) return 0;
   if (field != NULL && len < sizeof(field->name)) {
-    field->partition_version = NULL;
-    field->binding = binding;
+    field->snapshot.partition_version = NULL;
+    field->snapshot.binding = binding;
   }
   else field = NULL;
   return luaH_readsharedname(L, hvalue(&registry), name, len, result, field);
@@ -59,20 +65,25 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
   global_State *g = G(L);
   LuaRegistryField *field = registryhint(L, name);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  if (cachedregistryfield(g, field, name, 0, binding, result)) return 1;
+  if (cachedregistryfield(g, field, name, binding, result)) return 1;
   return registryfieldmiss(L, name, result, field, binding);
 }
 
 int luaA_readpackageregistry (lua_State *L, unsigned key, TValue *result) {
   global_State *g = G(L);
-  LuaRegistryField *field;
+  LuaRegistryBinding *field = &L->package_registry[key];
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  lua_assert(L->strcache != NULL && key < LUA_PACKAGE_REGISTRY_KEYS);
-  field = &L->strcache->package_registry[key];
-  if (!cachedregistryfield(g, field, NULL, 1, binding, result)) {
-    TString *name = __atomic_load_n(&g->package_keys[key], __ATOMIC_ACQUIRE);
-    if (!registryfieldmiss(L, getshrstr(name), result, field, binding)) return 0;
+  TValue registry;
+  lua_assert(key < LUA_PACKAGE_REGISTRY_KEYS);
+  if (cachedbinding(g, field, binding, result)) {
+    luaC_tracevalue(L, result);
+    return 1;
   }
-  luaC_tracevalue(L, result);
-  return 1;
+  field->partition_version = NULL;
+  field->binding = binding;
+  return luaA_tryregistry(g, &registry) && ttistable(&registry) &&
+         luaH_readregistrykey(L, hvalue(&registry),
+                              __atomic_load_n(&g->package_keys[key],
+                                               __ATOMIC_ACQUIRE),
+                              result, field);
 }

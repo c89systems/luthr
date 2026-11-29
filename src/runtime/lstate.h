@@ -157,11 +157,15 @@ typedef struct LuaResultHistory {
 enum { LUA_FIELD_HINTS = 8 };
 enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
 
-typedef struct LuaRegistryField {
+typedef struct LuaRegistryBinding {
   const Table *table;
   const uint64_t *partition_version;
   uint64_t binding, layout, revision;
   TValue value;
+} LuaRegistryBinding;
+
+typedef struct LuaRegistryField {
+  LuaRegistryBinding snapshot;
   char name[LUA_REGISTRY_NAME_BYTES];
 } LuaRegistryField;
 
@@ -201,8 +205,6 @@ typedef struct LuaStringCache {
   LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaPointerRead pointer;
   LuaResultHistory *results;
-  LuaRegistryField package_registry[LUA_PACKAGE_REGISTRY_KEYS];
-  unsigned require_slot;  /* one-based bucket hint for the loaded table */
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */
@@ -487,6 +489,9 @@ struct lua_State {
   struct lua_State *publish_next;
   struct lua_State **publish_previous;  /* atomic membership, shard owns links */
   LuaStringCache *strcache;  /* weak API string cache, allocated on first use */
+  unsigned require_slot;  /* one-based bucket hint for the loaded table */
+  unsigned preload_slot;
+  LuaRegistryBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   LuaAllocationCache allocation;
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
   TString *task_string;  /* last private string, invalidated by local sweep */

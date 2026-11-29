@@ -4863,6 +4863,55 @@ l_sinline int __attribute__((always_inline)) replacepublishedhash (
   return 0;
 }
 
+/* Publish through a slot checked against the current hash image. */
+l_sinline int storeshortcell (lua_State *L, Table *table, Node *nodes, Node *node,
+                              TString *name, const TValue *value,
+                              uint64_t replacement, uint64_t layout) {
+  LuaHashCell *cell = luaH_hashcell(nodes, node);
+  unsigned attempt;
+  if ((layout & LUA_TABLE_SPLIT_VALUES) &&
+      replacepublishedhash(L, table, cell, name, value, replacement, layout))
+    return 1;
+  if (!(layout & LUA_TABLE_SPLIT_VALUES) && !luaH_offeratomic(table, layout))
+    return 0;
+  layout |= LUA_TABLE_SPLIT_VALUES;
+  if (ttislngstring(value) && luaC_taskstring(gcvalue(value))) return 0;
+  if (!published(value) &&
+      (!ttistable(value) || !luaA_tryshareleaf(L, hvalue(value)))) return 0;
+  for (attempt = 0; attempt < 16; ++attempt) {
+    uint64_t old = __atomic_load_n(&cell->word, __ATOMIC_ACQUIRE);
+    uint64_t epoch = old & LUA_HASH_CELL_EPOCH;
+    lu_byte tag = cast_byte(old & LUA_HASH_CELL_TAG);
+    int tracing = luaC_tracing(L);
+    GCObject *edge = NULL;
+    if (tracing) {
+      if (tag & BIT_ISCOLLECTABLE)
+        edge = cast(GCObject *, cast(uintptr_t, luaH_hashcellbody(old) << 3));
+      else if (tag == 0 && (__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) &
+                             BIT_ISCOLLECTABLE))
+        edge = __atomic_load_n(&node->u.value_.gc, __ATOMIC_ACQUIRE);
+    }
+    if (!luaH_samelayout(table, layout)) return 0;
+    if (epoch == LUA_HASH_CELL_EPOCH ||
+        (tag == LUA_VEMPTY && luaH_hashcellbody(old) != name->hash)) return 0;
+    if ((old & ~LUA_HASH_CELL_EPOCH) == replacement) return 1;
+    if (tracing) {
+      if (edge != NULL) luaC_traceobject(L, edge);
+      luaC_traceobject(L, obj2gco(name));
+      luaC_tracevalue(L, value);
+    }
+    if (luaH_replacehashcell(cell, &old, epoch | replacement)) {
+      if (tag == LUA_VEMPTY)
+        luaC_objbarrierback(L, obj2gco(table), obj2gco(name));
+      luaC_barrierback(L, obj2gco(table), value);
+      return 1;
+    }
+    if ((old & LUA_HASH_CELL_EPOCH) == epoch)
+      luaSC_hashconflict(L, cell);
+  }
+  return 0;
+}
+
 /* The value changes either before the layout owner invalidates this
 ** cell, or fails its comparison. In particular, a retired short key never
 ** needs a separate publication of its value tag and its cursor identity. */
@@ -4884,49 +4933,8 @@ static int __attribute__((noinline)) trysetshorthash (
     int next;
     if (keytag == ctb(LUA_VSHRSTR) &&
         __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(name)) {
-      LuaHashCell *cell = luaH_hashcell(nodes, node);
-      unsigned attempt;
-      if ((layout & LUA_TABLE_SPLIT_VALUES) &&
-          replacepublishedhash(L, table, cell, name, value, replacement, layout))
-        return 1;
-      if (!(layout & LUA_TABLE_SPLIT_VALUES) && !luaH_offeratomic(table, layout))
-        return 0;
-      layout |= LUA_TABLE_SPLIT_VALUES;
-      if (ttislngstring(value) && luaC_taskstring(gcvalue(value))) return 0;
-      if (!published(value) &&
-          (!ttistable(value) || !luaA_tryshareleaf(L, hvalue(value)))) return 0;
-      for (attempt = 0; attempt < 16; ++attempt) {
-        uint64_t old = __atomic_load_n(&cell->word, __ATOMIC_ACQUIRE);
-        uint64_t epoch = old & LUA_HASH_CELL_EPOCH;
-        lu_byte tag = cast_byte(old & LUA_HASH_CELL_TAG);
-        int tracing = luaC_tracing(L);
-        GCObject *edge = NULL;
-        if (tracing) {
-          if (tag & BIT_ISCOLLECTABLE)
-            edge = cast(GCObject *, cast(uintptr_t, luaH_hashcellbody(old) << 3));
-          else if (tag == 0 && (__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) &
-                                 BIT_ISCOLLECTABLE))
-            edge = __atomic_load_n(&node->u.value_.gc, __ATOMIC_ACQUIRE);
-        }
-        if (!luaH_samelayout(table, layout)) return 0;
-        if (epoch == LUA_HASH_CELL_EPOCH ||
-            (tag == LUA_VEMPTY && luaH_hashcellbody(old) != name->hash)) return 0;
-        if ((old & ~LUA_HASH_CELL_EPOCH) == replacement) return 1;
-        if (tracing) {
-          if (edge != NULL) luaC_traceobject(L, edge);
-          luaC_traceobject(L, obj2gco(name));
-          luaC_tracevalue(L, value);
-        }
-        if (luaH_replacehashcell(cell, &old, epoch | replacement)) {
-          if (tag == LUA_VEMPTY)
-            luaC_objbarrierback(L, obj2gco(table), obj2gco(name));
-          luaC_barrierback(L, obj2gco(table), value);
-          return 1;
-        }
-        if ((old & LUA_HASH_CELL_EPOCH) == epoch)
-          luaSC_hashconflict(L, cell);
-      }
-      return 0;
+      return storeshortcell(L, table, nodes, node, name, value, replacement,
+                             layout);
     }
     next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
     if (next == 0 || !luaH_samelayout(table, layout)) return 0;
@@ -6147,17 +6155,43 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
   return 0;
 }
 
-static int __attribute__((noinline)) readshortpart (
+/* Only the strong reference directory versions every named value write.
+** Recheck the table, partition, and registry after sampling the value. */
+l_sinline void saveregistrybinding (global_State *g, Table *table,
+                                    const LuaHashPart *part, uint64_t layout,
+                                    uint64_t revision, const TValue *value,
+                                    LuaRegistryBinding *field) {
+  if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
+      samepartversion(table, layout, part, revision) &&
+      __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) == field->binding) {
+    field->table = table;
+    field->layout = layout;
+    field->revision = revision;
+    field->value = *value;
+    field->partition_version = &part->version;
+  }
+}
+
+l_sinline int __attribute__((always_inline)) readshortpartition (
     global_State *g, Table *table, LuaHashDirectory *directory, TString *key,
-    TValue *result, lu_byte *tag, uint64_t layout) {
+    TValue *result, lu_byte *tag, uint64_t layout, LuaRegistryBinding *field) {
   LuaHashPart *part = luaH_part(directory, distributedpart(key->hash));
   uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
   Node *nodes;
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
-  return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, part, revision, 0, NULL,
-                          NULL, NULL);
+  if (!readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
+                        key->hash, result, tag, layout, part, revision, 0, NULL,
+                        NULL, NULL)) return 0;
+  if (field != NULL && !tagisempty(*tag))
+    saveregistrybinding(g, table, part, layout, revision, result, field);
+  return 1;
+}
+
+static int __attribute__((noinline)) readshortpart (
+    global_State *g, Table *table, LuaHashDirectory *directory, TString *key,
+    TValue *result, lu_byte *tag, uint64_t layout) {
+  return readshortpartition(g, table, directory, key, result, tag, layout, NULL);
 }
 
 /* Keep the compact decoder outside readers of ordinary hash storage. */
@@ -6349,16 +6383,11 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
           if (hint != NULL && guess == 0)
             *hint = (cast(uint64_t, hash) << 32) | cast_uint(index + 1);
           setobj(L, result, &value);
-          if (field != NULL && luaH_isrefdir(image) &&
-              __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
-              samepartversion(table, layout, part, revision) &&
-              __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) == field->binding) {
-            field->table = table;
-            field->layout = layout;
-            field->revision = revision;
-            field->value = value;
-            memcpy(field->name, name, len + 1);
-            field->partition_version = &part->version;
+          if (field != NULL && luaH_isrefdir(image)) {
+            saveregistrybinding(g, table, part, layout, revision, &value,
+                                &field->snapshot);
+            if (field->snapshot.partition_version != NULL)
+              memcpy(field->name, name, len + 1);
           }
           return 1;
         }
@@ -6719,6 +6748,58 @@ int luaH_trygetshortslot (lua_State *L, Table *t, TString *key,
                        key->hash, res, tag, layout, NULL, 0, 1, NULL, NULL, hint))
     return 0;
   *tag = finishsharedread(L, t, res, *tag, layout);
+  return 1;
+}
+
+/* Use the same retained hash image for a module assignment and its readback.
+** A concurrent layout change can invalidate the read after the write commits. */
+int luaH_trysetshortslotread (lua_State *L, Table *table, TString *key,
+                              TValue *value, unsigned hint) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE), *node;
+  uint64_t word, replacement;
+  TValue result;
+  lua_assert(strisinterned(key));
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
+      (layout & (1 | LUA_TABLE_SPLIT_VALUES)) != LUA_TABLE_SPLIT_VALUES ||
+      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
+      !(nodes->u.hashflags & LUA_HASH_CELLS) || hint - 1u >= nodesteps(nodes) ||
+      !atomichashname(key) ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+      !luaH_sharedwriteallowed(L, table)) return 0;
+  node = nodes + (hint - 1u);
+  if (!samehashkey(node, obj2gco(key), ctb(LUA_VSHRSTR))) return 0;
+  replacement = luaH_packhash(value, key->hash);
+  if (replacement == 0 ||
+      !storeshortcell(L, table, nodes, node, key, value, replacement, layout))
+    return 0;
+  word = __atomic_load_n(&luaH_hashcell(nodes, node)->word, __ATOMIC_ACQUIRE);
+  if (!(word & LUA_HASH_CELL_TAG) || !luaH_samelayout(table, layout) ||
+      !availableread(L, table, layout)) return -1;
+  luaH_unpackhash(word, &result);
+  if (!isempty(&result)) {
+    luaC_tracevalue(L, &result);
+    setobj(L, value, &result);
+    return 1;
+  }
+  return finishsharedread(L, table, value, rawtt(&result), layout) == LUA_VNIL
+    ? 1 : -1;
+}
+
+/* Package keys are permanently interned. A successful probe can seed a
+** coroutine's cache directly from the versioned registry partition. */
+int luaH_readregistrykey (lua_State *L, Table *t, TString *key,
+                          TValue *result, LuaRegistryBinding *field) {
+  global_State *g = G(L);
+  uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
+  Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  lu_byte tag;
+  if (!luaH_isrefdir(image) || !luaC_strongtable(g, t))
+    return luaH_trygetshortstr(L, t, key, result, &tag) && !tagisempty(tag);
+  if ((layout & 1) ||
+      !readshortpartition(g, t, luaH_hashdir(image), key, result, &tag,
+                           layout, field) || tagisempty(tag)) return 0;
+  luaC_tracevalue(L, result);
   return 1;
 }
 

@@ -30,6 +30,11 @@ LUAI_FUNC int luaH_trygetloophash (lua_State *, Table *, TString *, TValue *,
 ** present field succeeds. */
 LUAI_FUNC int luaH_readsharedname (lua_State *, Table *, const char *, size_t,
                                     TValue *, LuaRegistryField *);
+LUAI_FUNC int luaH_readregistrykey (lua_State *, Table *, TString *,
+                                     TValue *, LuaRegistryBinding *);
+/* Zero leaves the assignment pending, minus one leaves only the read pending. */
+LUAI_FUNC int luaH_trysetshortslotread (lua_State *, Table *, TString *,
+                                       TValue *, unsigned);
 /* A shared read ticket acquired outside marking also retains weak fields. */
 LUAI_FUNC int luaH_readsharedpointer (lua_State *, Table *, void *, TValue *);
 LUAI_FUNC lu_byte luaH_getinthash (Table *, lua_Integer, TValue *);

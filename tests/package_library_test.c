@@ -74,6 +74,54 @@ static void execute(lua_State *state, const char *source) {
     fprintf(stderr, "package library: %s\n", lua_tostring(state, -1));
   require(status == LUA_OK);
 }
+static void coroutine_cache(lua_State *state) {
+  lua_State *child;
+  int results;
+  execute(state,
+          "local registry=debug.getregistry(); local name='cache_worker'; "
+          "registry._PRELOAD[name]=function() return {answer=41} end; "
+          "function worker() "
+          "  local loaded=debug.getregistry()._LOADED; "
+          "  for i=1,80 do "
+          "    loaded[name]=nil; local result,origin=require(name); "
+          "    assert(result.answer==41 and origin==':preload:'); "
+          "    assert(require(name)==result) "
+          "  end; loaded=nil; coroutine.yield(); "
+          "  local result,origin=require(name); "
+          "  assert(result.answer==42 and origin==':preload:'); "
+          "  assert(require(name)==result); coroutine.yield(); "
+          "  result,origin=require(name); "
+          "  assert(result.answer==43 and origin==':preload:'); "
+          "  assert(require(name)==result) "
+          "end");
+  child = lua_newthread(state);
+  lua_getglobal(state, "worker");
+  lua_xmove(state, child, 1);
+  require(lua_resume(child, NULL, 0, &results) == LUA_YIELD && results == 0);
+  require(child->strcache == NULL && child->require_slot != 0);
+  require(child->package_registry[LUA_PACKAGE_LOADED].partition_version !=
+          NULL);
+  execute(state, "local r=debug.getregistry(); local loaded=r._LOADED; "
+                 "local name='cache_worker'; loaded[name]=nil; "
+                 "r._PRELOAD[name]=function() "
+                 "  local result; "
+                 "  setmetatable(loaded,{__index=function(t,k) "
+                 "    assert(k==name); return result end, "
+                 "    __newindex=function(t,k,v) "
+                 "      assert(k==name and v.answer==99 and not result); "
+                 "      result={answer=42} end}); "
+                 "  return {answer=99} "
+                 "end");
+  require(lua_resume(child, NULL, 0, &results) == LUA_YIELD && results == 0);
+  execute(state, "local r=debug.getregistry(); "
+                 "r._LOADED={}; r._PRELOAD={cache_worker=function() "
+                 "  return {answer=43} end}; "
+                 "for i=1,512 do r['cache_rehash'..i]=i end; "
+                 "collectgarbage('collect')");
+  require(lua_resume(child, NULL, 0, &results) == LUA_OK && results == 0);
+  require(child->strcache == NULL && child->native_roots == NULL);
+  lua_pop(state, 1);
+}
 static void *release_name(void *context, void *bytes, size_t old_size,
                           size_t size) {
   struct fixture *test = context;
@@ -389,6 +437,8 @@ static void *run(void *context) {
     admission(test);
   else if (strstr(test->mode, "parallel"))
     parallel(test);
+  else if (strstr(test->mode, "coroutine_cache"))
+    coroutine_cache(state);
   else if (strstr(test->mode, "bindings")) {
     lua_pushcfunction(state, stripped);
     lua_setglobal(state, "stripped");

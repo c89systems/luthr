@@ -429,6 +429,9 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->allocation.global = g;
   L->allocation.thread = L;
   L->strcache = NULL;
+  L->require_slot = 0;
+  L->preload_slot = 0;
+  memset(L->package_registry, 0, sizeof(L->package_registry));
   L->participation.next = NULL;
   L->participation.previous = NULL;
   L->participation.thread = L;

@@ -533,8 +533,6 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache->results = NULL;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     memset(cache->registry, 0, sizeof(cache->registry));
-    memset(cache->package_registry, 0, sizeof(cache->package_registry));
-    cache->require_slot = 0;
     memset(cache->chunks, 0, sizeof(cache->chunks));
     L->strcache = cache;
   }

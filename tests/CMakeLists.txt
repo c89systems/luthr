@@ -857,7 +857,7 @@ target_compile_options(package_library_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(package_library_test PRIVATE luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
-    foreach(case IN ITEMS semantics errors metamethods bindings snapshot admission parallel oom)
+    foreach(case IN ITEMS semantics errors metamethods bindings snapshot admission parallel coroutine_cache oom)
       add_test(NAME package_library_${backend}_${case}_${gc}
         COMMAND package_library_test ${backend}_${case}_${gc})
       set_tests_properties(package_library_${backend}_${case}_${gc}
