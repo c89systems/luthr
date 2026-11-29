@@ -585,6 +585,7 @@ typedef struct LuaHashPart {
   unsigned firsthashindex;  /* lower bound on the array indices in the hash */
   unsigned lasthashindex;  /* upper bound, reset on rehash */
   unsigned general_array;  /* an array assignment needed the full value format */
+  unsigned array_reserved;  /* assigned to the array even before its first page */
   unsigned refend;  /* highest allocated local index, including released slots */
   unsigned reffree;  /* first released local index, or zero */
   pthread_cond_t changed;

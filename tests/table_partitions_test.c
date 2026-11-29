@@ -22,6 +22,7 @@ static struct {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   lua_State *main, *first, *second, *same, *layout;
+  lua_State *preparing;
   Table *table;
   LuaHashPart *first_part;
   lua_Integer denied_key, sparse_key;
@@ -33,8 +34,14 @@ static struct {
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
            .changed = PTHREAD_COND_INITIALIZER};
 
+static void hold_partition(void);
+
 void *__real_luaM_realloc_(lua_State *, void *, size_t, size_t);
 void *__wrap_luaM_realloc_(lua_State *L, void *old, size_t bytes, size_t size) {
+  if (L == probe.preparing && old == NULL &&
+      size ==
+          sizeof(LuaHashDirectory) + LUA_ARRAY_SHARDS * sizeof(LuaIntHash *))
+    hold_partition();
   if (L == probe.main && old == NULL && size != 0 && probe.deny_after != 0 &&
       --probe.deny_after == 0)
     return NULL;
@@ -448,7 +455,7 @@ static int redirect_reserved_index(lua_State *L) {
 static void check_reserved_array_blocks(lua_State *L) {
   const lua_Integer first = 8193, missing = 24577, redirected = 28673;
   lua_settop(L, 0);
-  lua_newtable(L);
+  lua_createtable(L, 8, 0);
   lua_State *writer = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, writer, 1);
@@ -459,7 +466,8 @@ static void check_reserved_array_blocks(lua_State *L) {
 
   Table *table = (Table *)lua_topointer(L, 1);
   require(luaH_hashparts(table) == 1);
-  reject_at(L, 1, first + 64, 8);
+  for (unsigned allocation = 1; allocation <= 3; ++allocation)
+    reject_at(L, 1, first + 64, allocation);
   require(luaH_hashparts(table) == 1);
   put(writer, first + 64, 64);
   require(luaH_hashparts(table) == LUA_HASH_PARTS);
@@ -507,6 +515,122 @@ static void check_reserved_array_blocks(lua_State *L) {
          "assert(n==78 and seen[65]==math.mininteger and seen[256]==256); "
          "assert(not seen[9] and not seen[64] and not seen[257]); "
          "reserved_array=nil");
+}
+
+struct array_write {
+  lua_State *state;
+  lua_Integer key;
+};
+
+static void *open_shared_lane(void *argument) {
+  struct array_write *write = argument;
+  put(write->state, write->key, write->key);
+  return NULL;
+}
+
+static pthread_t pause_array_writer(struct array_write *write) {
+  pthread_t thread;
+  struct timespec deadline;
+  probe.entered = probe.release = 0;
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 10;
+  require(pthread_create(&thread, NULL, open_shared_lane, write) == 0);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  while (!probe.entered)
+    require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
+            0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  return thread;
+}
+
+static void resume_array_writer(pthread_t thread) {
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  probe.release = 1;
+  require(pthread_cond_broadcast(&probe.changed) == 0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  require(pthread_join(thread, NULL) == 0);
+}
+
+static void check_shared_dense_growth(lua_State *L) {
+  const int first = LUA_ARRAY_BLOCK + 1, second = 2 * LUA_ARRAY_BLOCK + 1;
+  const int third = 3 * LUA_ARRAY_BLOCK + 1, fourth = 4 * LUA_ARRAY_BLOCK + 1;
+  lua_State *saved_first = probe.first;
+  Table *saved_table = probe.table;
+  LuaHashPart *saved_part = probe.first_part;
+  LuaHashDirectory *directory;
+  Table *table;
+  Value *prefix, *old;
+  lua_State *writer;
+  struct array_write write;
+  pthread_t thread;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  table = (Table *)lua_topointer(L, 1);
+  writer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  for (int i = 1; i <= 8; ++i)
+    put(L, i, i);
+  lua_gc(L, LUA_GCSTOP);
+  old = luaH_readarray(table);
+  for (unsigned allocation = 1; allocation <= 5; ++allocation) {
+    reject(L, first, allocation);
+    require(luaH_hashdir(table->node) == NULL && luaH_readarray(table) == old);
+    require(lua_rawlen(L, 1) == 8);
+  }
+
+  /* A second writer can update the prefix and publish its own tail while
+     the first is allocating. A losing preparation keeps both values. */
+  probe.preparing = writer;
+  write = (struct array_write){writer, first};
+  thread = pause_array_writer(&write);
+  put(L, 1, 101);
+  put(L, second, second);
+  directory = luaH_hashdir(table->node);
+  prefix = luaH_readarray(table);
+  require(directory != NULL && luaH_integerarray(table));
+  require(luaH_arrayslots(table) == LUA_ARRAY_STRIPE + LUA_ARRAY_BLOCK);
+  resume_array_writer(thread);
+  probe.preparing = NULL;
+  check(L, 1, 101);
+  check(L, first, first);
+  check(L, second, second);
+  put(L, 1, 1);
+
+  /* A failed page or lane allocation leaves the same published prefix. */
+  reject(L, third, 1);
+  reject(L, third, 2);
+  require(luaH_arrayslots(table) == LUA_ARRAY_STRIPE + 2 * LUA_ARRAY_BLOCK);
+  require(luaH_hashdir(table->node) == directory &&
+          luaH_readarray(table) == prefix);
+
+  /* A writer retains its lane through publication. A second lane must
+     still be able to open its first page and publish a value. */
+  probe.first = writer;
+  probe.table = table;
+  probe.first_part = luaH_part(directory, 4);
+  write.key = third;
+  thread = pause_array_writer(&write);
+  put(L, fourth, fourth);
+  check(L, fourth, fourth);
+  resume_array_writer(thread);
+  probe.first_part = saved_part;
+  probe.table = saved_table;
+  probe.first = saved_first;
+  lua_gc(L, LUA_GCRESTART);
+  check(L, third, third);
+  for (int i = 9; i < fourth; ++i)
+    put(L, i, i);
+  require(luaH_hashdir(table->node) == directory &&
+          luaH_readarray(table) == prefix);
+  require(luaH_arrayslots(table) == LUA_ARRAY_STRIPE + 5 * LUA_ARRAY_BLOCK);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawlen(writer, 1) == (lua_Unsigned)fourth);
+  lua_pushvalue(L, 1);
+  lua_setglobal(L, "shared_dense_growth");
+  run(L, "local t=shared_dense_growth; local count=0; "
+         "for k,v in pairs(t) do assert(v==k); count=count+1 end; "
+         "assert(count==#t and count==1025); shared_dense_growth=nil");
 }
 
 static void check_integer_blocks(lua_State *L) {
@@ -1026,13 +1150,13 @@ static void check_integer_growth(lua_State *L) {
   Value *old;
   lua_State *observer;
   lua_settop(L, 0);
-  lua_newtable(L);
+  lua_createtable(L, 512, 0);
   table = (Table *)lua_topointer(L, 1);
+  for (int i = 1; i <= 300; ++i)
+    put(L, i, i);
   observer = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, observer, 1);
-  for (int i = 1; i <= 300; ++i)
-    put(observer, i, i);
   require(luaH_integerarray(table) && lua_rawlen(L, 1) == 300);
   old = luaH_array(table);
   lua_pushcfunction(L, reject_integer_resize);
@@ -1569,6 +1693,7 @@ int main(int argc, char **argv) {
   check_isolated_integer_ranges(L);
   check_dense_allocation_failure(L);
   check_reserved_array_blocks(L);
+  check_shared_dense_growth(L);
   check_integer_blocks(L);
   check_integer_block_presence(L);
   check_integer_image_growth(L, 0);
