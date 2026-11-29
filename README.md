@@ -63,12 +63,13 @@ scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 
 ### Equipment monitor
 
-The C host opens motor and coolant temperature streams and exposes them with
-an alarm sink through a native module. The Lua application tracks each
-sensor's running average, raises alarms, and serves an operator console for
-status queries and threshold changes. A stalled coolant sensor can remain
-blocked in `fscanf` while the application handles commands and raises motor
-alarms.
+The C host exposes motor and coolant temperature streams and an alarm sink
+through a native module. The Lua application computes running averages,
+raises alarms, and handles operator commands and threshold changes.
+
+When the coolant task blocks in `fscanf`, Luthr releases its Lua execution
+slot so the motor task and operator console can keep running. In standard Lua,
+coroutines on the same OS thread wait for the blocking call to return.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
@@ -273,10 +274,6 @@ the coolant producer idle. The monitor prints `motor alarm: 77.0 C` while
 the coolant read and the console input are pending. Enter `status` to see
 `motor: 2 samples, average 72.5 C` and `coolant: waiting for samples`.
 Close both producers and the monitor console with Ctrl-D to exit.
-
-On one OS thread, standard Lua coroutines can only switch when control
-returns from a blocking C call. Luthr makes the Lua execution slot available
-to another task as soon as a task enters the native call.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
