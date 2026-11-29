@@ -63,12 +63,11 @@ scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 
 ### Embedded temperature monitor
 
-A C host opens a temperature stream and exposes it as a built-in `sensor`
-module. The Lua application runs two tasks in the same VM. The sampler reads
-the stream, maintains a running average, and reports temperatures of 80 °C or
-above. The operator console handles commands and reads the latest snapshot
-while `sensor.read()` is blocked. Sampling also continues while the console
-waits for input.
+A C host exposes a temperature stream through a built-in `sensor` module. The
+Lua application defines the sampling and alarm logic and runs an operator
+console in the same VM. Operators can query the running average and change the
+alarm threshold while the sampler is blocked in `sensor.read()`. The sampler
+continues to process readings and emit alarms while the console waits for input.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
@@ -76,19 +75,24 @@ on its own line.
 ```lua
 local sensor = require "sensor"
 local latest = { count = 0, sum = 0 }
+local limit = 80
+
+io.stdout:setvbuf("line")
 
 local function sample()
   for temperature in sensor.read do
     latest = { count = latest.count + 1, sum = latest.sum + temperature }
-    if temperature >= 80 then
+    if temperature >= limit then
       print(("temperature alert: %.1f C"):format(temperature))
     end
   end
 end
 
 local function console()
-  for command in io.lines() do
-    if command == "status" then
+  for line in io.lines() do
+    local command, argument = line:match("^%s*(%S+)%s*(.-)%s*$")
+    local new_limit = command == "limit" and tonumber(argument)
+    if command == "status" and argument == "" then
       local snapshot = latest
       if snapshot.count == 0 then
         print("waiting for samples")
@@ -96,8 +100,11 @@ local function console()
         print(("%d samples, average %.1f C"):format(
           snapshot.count, snapshot.sum / snapshot.count))
       end
+    elseif new_limit then
+      limit = new_limit
+      print(("alert threshold: %.1f C"):format(limit))
     else
-      print("Enter status, or close the console with Ctrl-D.")
+      print("Commands: status, limit CELSIUS")
     end
   end
 end
@@ -232,16 +239,19 @@ mkfifo temperatures
 ```
 
 In a second terminal in the same directory, run `cat > temperatures` and leave
-it open. In the monitor terminal, enter `status`. The console prints
-`waiting for samples` before the stream delivers its first reading. Enter `24`
-and `82` on separate lines in the producer terminal. The monitor prints
-`temperature alert: 82.0 C` while the console waits for its next command.
-Enter `status` again to see `2 samples, average 53.0 C` while the stream stays
-open. Close the producer with Ctrl-D, then close the monitor console with
-Ctrl-D.
+it open. Before sending any readings, enter `status` and `limit 75` in the
+monitor terminal. The console responds with `waiting for samples` and
+`alert threshold: 75.0 C` while the sampler waits for its first reading.
 
-With standard Lua coroutines on a single thread, a blocking C read prevents
-the console coroutine in that VM from running until the read returns.
+Enter `24` and `77` on separate lines in the producer terminal. The monitor
+prints `temperature alert: 77.0 C` using the new threshold while the console
+waits for input. Enter `status` again to see `2 samples, average 50.5 C` with the
+stream still open. Close the producer with Ctrl-D, then close the monitor
+console with Ctrl-D.
+
+Luthr can run either task on the single managed execution slot while the other
+is blocked in C. On one OS thread, standard Lua coroutines can only switch
+when control returns from the blocking call.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
