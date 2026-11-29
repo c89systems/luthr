@@ -1471,7 +1471,7 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
 ** On a guard exit, publish a regular Lua frame before releasing the claim.
 ** Its written registers and capture assignments remain visible on reentry. */
 int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
-                           int nargs, int wanted) {
+                           int nargs, int wanted, unsigned entry) {
   CallInfo *ci = L->ci;
   StkId func, base, top, slot;
   LClosure *closure;
@@ -1480,6 +1480,7 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   const Instruction *at;
   OpCode exit;
   unsigned storage;
+  TString *consumed = NULL;
   if (isLua(ci) || ci->next == NULL || gethookmask(L) || luaTK_hasstops(L) ||
       L->policy != NULL || luaX_contextpolicy(context) != NULL ||
       L->errorJmp == NULL || L->errorJmp->context != context ||
@@ -1500,6 +1501,10 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   storage = p->nativecall->flags & LUA_CALL_READS_STORAGE;
   if (storage && !luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                          LUA_WORLD_ARM_TRACE)) return 0;
+  if ((entry & LUA_NATIVE_FRESH_STRING) && nargs != 0 && wanted == 0) {
+    lua_assert(ttislngstring(s2v(L->top.p - 1)));
+    consumed = tsvalue(s2v(L->top.p - 1));
+  }
   luaX_invalidatearguments(&L->stack_gate);
   base = func + 1;
   top = base + p->maxstacksize;
@@ -1515,6 +1520,9 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
     L->top.p = base + (count ? GETARG_A(*at) + 1 : 0);
     moveresults(L, func, count, cast_uint(wanted + 1));
     adjustresults(L, wanted);
+    /* The compiled body stores only scalars into upvalues. Tables and
+    ** arbitrary calls exit to the interpreter. No alias survived this call. */
+    if (consumed != NULL) luaS_recyclelongstr(L, consumed);
     if (storage) luaX_leavesharedread(L);
     else luaX_leavebounded(L);
     return 1;

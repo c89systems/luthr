@@ -266,7 +266,8 @@ l_sinline int publishframeview (lua_State *L, CallInfo *ci, StkId top) {
   if (isLua(ci) || ci->top.p - top < LUA_MINSTACK ||
       L->stack_last.p - top <= LUA_MINSTACK) return 0;
   __atomic_store_n(&L->stack_gate.native_state,
-                   cast_uint(top - ci->func.p) << 1, __ATOMIC_RELEASE);
+                   cast_uint(top - ci->func.p) << LUA_NATIVE_FRAME_SHIFT,
+                   __ATOMIC_RELEASE);
   return 1;
 }
 
@@ -1040,14 +1041,21 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
   if (len <= LUA_ALLOC_MAX - sizestrreg(0) &&
       !(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
         ~LUA_GATE_OFFER_MASK) &&
-      luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_WORLD_ARM_TRACE)) {
+      luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE)) {
+    int fresh = 0;
     ts = len <= LUAI_MAXSHORTLEN ? luaS_trycachedshort(L, s, len)
-         : !isLua(L->ci) ? luaS_trylongstr(L, s, len) : NULL;
+         : !isLua(L->ci) ? luaS_trylongstr(L, s, len, &fresh) : NULL;
     if (ts != NULL) {
       if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
       setsvalue2s(L, L->top.p - replacebuffer, ts);
       if (!replacebuffer) api_incr_top(L);
       s = getstr(ts);
+      /* Any intervening stack claim consumes this proof before it can
+      ** duplicate the value or publish it through another object. */
+      if (fresh && !replacebuffer &&
+          __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) != NULL)
+        __atomic_store_n(&L->stack_gate.native_state, LUA_NATIVE_FRESH_STRING,
+                          __ATOMIC_RELEASE);
       luaX_leavebounded(L);
       return s;
     }

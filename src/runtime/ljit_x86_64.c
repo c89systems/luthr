@@ -1657,7 +1657,9 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
 }
 
 /* The call reserves a whole straight-line body's poll budget. Charge actual
-** instructions in r15d and publish it when the still-live frame returns. */
+** instructions in r15d and publish it when the still-live frame returns.
+** A detached body cannot publish collectable values outside its frame.
+** luaD_trycompiledstack relies on this when discarding a fresh argument. */
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
   Emitter e = { .next = code, .end = code + capacity };

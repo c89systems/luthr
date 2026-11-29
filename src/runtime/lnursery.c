@@ -301,7 +301,8 @@ static void sealtaskstrings (LuaAllocPage *page, lu_byte mark) {
       if (object->tt == LUA_VLNGSTR) {
         TString *string = gco2ts(object);
         setmarked(object, mark);
-        __atomic_fetch_and(&string->extra, cast_byte(~(LSTR_TASK | LSTR_TASKPAGE)),
+        __atomic_fetch_and(&string->extra,
+                           cast_byte(~(LSTR_TASK | LSTR_TASKPAGE | LSTR_RECYCLE)),
                            __ATOMIC_RELEASE);
       }
       slots &= slots - 1;

@@ -164,7 +164,7 @@ LUAI_FUNC int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p,
 LUAI_FUNC int luaD_tryscalarlua (lua_State *L, StkId func, const Proto *p,
                                 int nargs, int wanted);
 LUAI_FUNC int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
-                                     int nargs, int wanted);
+                                     int nargs, int wanted, unsigned entry);
 LUAI_FUNC TStatus luaD_closeprotected (lua_State *L, ptrdiff_t level,
                                                      TStatus status);
 LUAI_FUNC TStatus luaD_pcall (lua_State *L, Pfunc func, void *u,

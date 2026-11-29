@@ -415,7 +415,7 @@ typedef struct GCObject {
 
 /* Flags in 'extra' for long strings. Short strings use it for tokens. */
 enum { LSTR_ZEROHASH = 1, LSTR_TASK = 2, LSTR_TASKLIVE = 4,
-       LSTR_TASKOLD = 8, LSTR_TASKPAGE = 16 };
+       LSTR_TASKOLD = 8, LSTR_TASKPAGE = 16, LSTR_RECYCLE = 32 };
 
 /*
 ** Header for a string value.

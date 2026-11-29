@@ -204,6 +204,7 @@ void luaS_clearcache (global_State *g) {
       LuaStringCache *cache = participant->thread->strcache;
       if (cache != NULL) {
         cache->epoch = cache->pointer.epoch = 0;
+        cache->native_string_epoch = 0;
         memset(cache->chunks, 0, sizeof(cache->chunks));
       }
     }
@@ -320,19 +321,62 @@ TString *luaS_createlngstrobj (lua_State *L, size_t l, int result) {
   return initlong(L, object, l);
 }
 
-/* Reuse the current task nursery or an enrolled allocation page. The
-** caller holds the stack, and a refill stays on the managed path. */
-TString *luaS_trylongstr (lua_State *L, const char *str, size_t len) {
+/* These blocks have no live references. Keep the size and allocation
+** ownership intact so page accounting and a concurrent sweep agree. */
+static TString *copyrecycled (TString *ts, const char *str, size_t len,
+                              int *fresh) {
+  lu_byte flags = __atomic_load_n(&ts->extra, __ATOMIC_RELAXED);
+  __atomic_store_n(&ts->hash, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&ts->extra, cast_byte(flags & ~(LSTR_RECYCLE | LSTR_ZEROHASH)),
+                   __ATOMIC_RELAXED);
+  memcpy(getlngstr(ts), str, len);
+  *fresh = 1;
+  return ts;
+}
+
+/* The caller holds the stack and excludes concurrent marking. A null
+** 'fresh' permits ordinary allocation and immutable content hits only. */
+TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh) {
   TString *ts = L->task_string;
   GCObject *object;
   /* The stack claim protects the recent result against sweep and transfer. */
-  if (ts != NULL && ts->shrlen == LSTRREG && ts->lnglen == len &&
-      memcmp(getlngstr(ts), str, len) == 0) return ts;
+  if (ts != NULL && ts->shrlen == LSTRREG && ts->lnglen == len) {
+    lu_byte flags = __atomic_load_n(&ts->extra, __ATOMIC_RELAXED);
+    if (!(flags & LSTR_RECYCLE)) {
+      if (memcmp(getlngstr(ts), str, len) == 0) return ts;
+    }
+    else if (fresh != NULL) return copyrecycled(ts, str, len, fresh);
+  }
+  if (fresh != NULL) {
+    LuaStringCache *cache = L->strcache;
+    if (cache != NULL && cache->native_string_epoch == G(L)->strcache_epoch) {
+      ts = cache->native_string;
+      if (ts != NULL && ts->lnglen == len) {
+        cache->native_string = NULL;
+        return copyrecycled(ts, str, len, fresh);
+      }
+    }
+  }
   object = luaC_tryresultstring(L, sizestrreg(len));
   if (object == NULL) return NULL;
   ts = initlong(L, object, len);
   memcpy(getlngstr(ts), str, len);
+  if (fresh != NULL) *fresh = 1;
   return ts;
+}
+
+/* Retain only weak pointers. Local sweep drops 'task_string', and shared
+** sweep invalidates the cache epoch before releasing any dead string. */
+void luaS_recyclelongstr (lua_State *L, TString *ts) {
+  lu_byte flags = __atomic_load_n(&ts->extra, __ATOMIC_RELAXED);
+  if (flags & LSTR_TASK) {
+    lua_assert(ts == L->task_string && (flags & LSTR_TASKPAGE));
+    __atomic_store_n(&ts->extra, flags | LSTR_RECYCLE, __ATOMIC_RELAXED);
+  }
+  else if (L->strcache != NULL) {
+    L->strcache->native_string = ts;
+    L->strcache->native_string_epoch = G(L)->strcache_epoch;
+  }
 }
 
 
@@ -485,6 +529,7 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     if (cache == NULL) return NULL;
     cache->epoch = 0;
     cache->pointer.epoch = 0;
+    cache->native_string_epoch = 0;
     cache->results = NULL;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     memset(cache->registry, 0, sizeof(cache->registry));
@@ -630,7 +675,7 @@ TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
 ** existing allocation capacity, so construction cannot park or throw. */
 TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len) {
   GCObject *object;
-  if (len > LUAI_MAXSHORTLEN) return luaS_trylongstr(L, str, len);
+  if (len > LUAI_MAXSHORTLEN) return luaS_trylongstr(L, str, len, NULL);
   if (len <= 1 || !luaC_tracing(L)) {
     TString *cached = luaS_trycachedshort(L, str, len);
     if (cached != NULL) return cached;

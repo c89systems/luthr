@@ -28,7 +28,8 @@ enum {
 
 enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
 enum { LUA_NATIVE_ARGUMENTS = 8 };
-enum { LUA_NATIVE_BUSY = 1 };
+enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
+       LUA_NATIVE_FRAME_SHIFT = 2 };
 
 /* A scheduled root can publish its inactive stack and its recallable slot
 ** in one word. Linux x86-64 userspace addresses use at most 56 bits.
@@ -41,7 +42,7 @@ typedef struct LuaStackGate {
   struct LuaGateWaiter *head;
   struct LuaGateWaiter **tail;
   int ready;
-  unsigned native_state;  /* a short claim or the depth plus one, shifted left */
+  unsigned native_state;  /* short claim, fresh string, or encoded frame depth */
   uint64_t values;  /* bounded API scope; a shared read also carries its epoch */
   uintptr_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   void *native_carrier;  /* published and retired by this native activation */
@@ -60,8 +61,8 @@ LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_clearargumenttail (LuaStackGate *gate);
 LUAI_FUNC void luaX_initappend (void);
 
-/* Only a stack owner may invalidate this view. Leave a speculative
-** carrier claim alone, including a claim that must retry at the full gate. */
+/* Only a stack owner may invalidate the frame view or string proof. Leave
+** a speculative carrier claim alone, including one retrying the full gate. */
 l_sinline void luaX_clearframeview (LuaStackGate *gate) {
   unsigned view = __atomic_load_n(&gate->native_state, __ATOMIC_RELAXED);
   if (view > LUA_NATIVE_BUSY)
@@ -70,7 +71,8 @@ l_sinline void luaX_clearframeview (LuaStackGate *gate) {
 }
 
 l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
-  return __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) >> 1;
+  return __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) >>
+         LUA_NATIVE_FRAME_SHIFT;
 }
 
 l_sinline void luaX_endnativevalues (LuaStackGate *gate) {

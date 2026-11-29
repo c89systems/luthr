@@ -762,9 +762,11 @@ carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
   if (context->api_region == NULL &&
       (execution == NULL || execution->native_depth != 0)) {
     if (status == NULL && context->compiled_reentry) {
-      bounded = luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                                   LUA_WORLD_ARM_TRACE);
-      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults)) return 1;
+      unsigned entry = luaX_tryobserveframe(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                                LUA_WORLD_ARM_TRACE);
+      bounded = entry != 0;
+      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry))
+        return 1;
       context->compiled_reentry = 0;
     }
     /* A protected trampoline can itself have set the scalar reentry hint. */

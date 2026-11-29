@@ -2292,6 +2292,102 @@ static void check_native_callbacks(lua_State *L) {
           LUA_OK);
 }
 
+static pthread_barrier_t string_copy_barrier;
+
+static void wait_string_copy(void) {
+  int status = pthread_barrier_wait(&string_copy_barrier);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static int call_with_native_strings(lua_State *L) {
+  const char *retained = NULL;
+  char data[80];
+  char expected[sizeof(data)];
+  int mode = (int)luaL_checkinteger(L, 2);
+  enum { LOCAL_COPY, RETURN_VALUE, FOREIGN_COPY, KEEP = 240 };
+  lua_settop(L, 3); /* reserve a stack slot for an escaping argument */
+  memset(data, 'x', sizeof(data));
+  for (int i = 1; i <= 600; i++) {
+    data[0] = (char)(i % 128);
+    data[1] = (char)(i / 128);
+    lua_pushvalue(L, 1);
+    lua_pushlstring(L, data, sizeof(data));
+    if (i == KEEP) {
+      memcpy(expected, data, sizeof(data));
+      if (mode == LOCAL_COPY)
+        lua_copy(L, -1, 3);
+      else if (mode == FOREIGN_COPY) {
+        wait_string_copy();
+        wait_string_copy();
+      }
+    }
+    lua_call(L, 1, mode == RETURN_VALUE);
+    if (mode == RETURN_VALUE) {
+      if (i == KEEP)
+        lua_copy(L, -1, 3);
+      lua_pop(L, 1);
+    }
+    if (i == KEEP) {
+      size_t size;
+      retained = lua_tolstring(L, 3, &size);
+      require(retained != NULL && size == sizeof(expected));
+    }
+    if (retained != NULL)
+      require(memcmp(retained, expected, sizeof(expected)) == 0);
+  }
+  return 1;
+}
+
+static void check_native_string_lifetime(lua_State *L) {
+  static const char script[] =
+      "local driver,foreign=...; local keep,total=nil,0; "
+      "local function record(s) "
+      "  total=total+#s; if keep==nil then keep=s end "
+      "end; "
+      "local function echo(s) "
+      "  total=total+#s; return s "
+      "end; "
+      "local saved={driver(record,0)}; "
+      "collectgarbage('collect'); saved[2]=driver(echo,1); "
+      "if foreign then saved[3]=driver(record,2) end; "
+      "assert(keep:byte(1)==1 and keep:byte(2)==0); "
+      "assert(total==(foreign and 1800 or 1200)*80); "
+      "for _,s in ipairs(saved) do "
+      "  assert(#s==80 and s:byte(1)==112 "
+      "         and s:byte(2)==1 and s==saved[1]) "
+      "end; return true";
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  lua_State *child;
+  int status, results;
+  require(luaL_loadstring(L, script) == LUA_OK);
+  lua_pushcfunction(L, call_with_native_strings);
+  lua_pushboolean(L, 0);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK && lua_toboolean(L, -1));
+  lua_pop(L, 1);
+
+  child = lua_newthread(L);
+  require(pthread_barrier_init(&string_copy_barrier, NULL, 2) == 0);
+  require(luaL_loadstring(child, script) == LUA_OK);
+  lua_pushcfunction(child, call_with_native_strings);
+  lua_pushboolean(child, 1);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  require(luaSC_submit(&scheduler, &task, child, 2) == 0);
+  lua_pop(L, 1);
+  wait_string_copy();
+  lua_copy(child, -1, 3);
+  lua_gc(L, LUA_GCCOLLECT);
+  wait_string_copy();
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1 && lua_toboolean(L, -1));
+  lua_pop(L, 1);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(pthread_barrier_destroy(&string_copy_barrier) == 0);
+}
+
 static pthread_barrier_t capture_start;
 
 static int start_capture_race(lua_State *L) {
@@ -2432,6 +2528,7 @@ int main(int argc, char **argv) {
     check_native_results(L);
     check_native_string_pages(L, 0);
     check_native_string_pages(L, 1);
+    check_native_string_lifetime(L);
   } else if (strcmp(argv[1], "native_methods_incremental") == 0 ||
              strcmp(argv[1], "native_methods_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "native_methods_incremental") == 0 ? LUA_GCINC

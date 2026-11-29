@@ -162,8 +162,9 @@ l_sinline int luaX_boundedstackready (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline int luaX_boundedready (lua_State *L, unsigned requests) {
+l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   void *carrier;
+  unsigned state;
   if (!luaX_boundedstackready(L, requests)) return 0;
   /* If the ordinary claim preceded publication the full installer must
   ** join it. A claim observing the subsequent gate release sees the
@@ -173,10 +174,10 @@ l_sinline int luaX_boundedready (lua_State *L, unsigned requests) {
   if (carrier != __builtin_thread_pointer()) return 0;
   /* The current carrier owns both this ticket and the published view.
   ** A full borrower joins the ticket before changing either. */
-  if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) >
-      LUA_NATIVE_BUSY)
+  state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
+  if (state > LUA_NATIVE_BUSY)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
-  return 1;
+  return 1 | (state & LUA_NATIVE_FRESH_STRING);
 }
 
 /* Upgrade a stack-only claim before loading table storage. A withdrawing
@@ -202,11 +203,17 @@ l_sinline int luaX_claimvalues (LuaStackGate *gate, uint64_t ticket) {
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
-l_sinline int luaX_tryobserve (lua_State *L, unsigned requests) {
+l_sinline unsigned luaX_tryobserveframe (lua_State *L, unsigned requests) {
+  unsigned state;
   if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
-  if (l_likely(luaX_boundedready(L, requests))) return 1;
+  state = luaX_boundedready(L, requests);
+  if (l_likely(state != 0)) return state;
   luaX_leavebounded(L);
   return 0;
+}
+
+l_sinline int luaX_tryobserve (lua_State *L, unsigned requests) {
+  return luaX_tryobserveframe(L, requests) != 0;
 }
 
 l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
