@@ -139,10 +139,26 @@ static void taskresize (lua_State *L, l_mem change) {
   luaM_privatebytes(L, change);
 }
 
+/* A private page ages its live slots together when it clears its young
+** bitmap. Only tables outside those pages need an age in the header. */
+l_sinline int taskslotold (LuaAllocPage *page, unsigned slot) {
+  return !(luaMP_taskbits(page)->young[slot / 64] &
+           (UINT64_C(1) << (slot % 64)));
+}
+
+l_sinline int tasktableold (const Table *table, uint64_t state) {
+  if (state & NURSERY_PAGED) {
+    const LuaAllocBlock *block = cast(const LuaAllocBlock *, table) - 1;
+    LuaAllocPage *page = luaMP_page(block);
+    return taskslotold(page, luaMP_slotindex(page, block));
+  }
+  return (state & NURSERY_TASKOLD) != 0;
+}
+
 void luaC_taskresize (lua_State *L, Table *t, l_mem change) {
   lua_assert(luaC_tasktable(t));
   if (L->task_trace.table == t) L->task_trace.offset = 0;
-  if (luaC_tablestate(t) & NURSERY_TASKOLD) {
+  if (tasktableold(t, luaC_tablestate(t))) {
     lua_assert(change >= 0 || cast(size_t, -change) <= L->task_old_bytes);
     L->task_old_bytes += change;
   }
@@ -461,8 +477,10 @@ void __attribute__((cold)) luaC_preparefull (lua_State *L) {
 static void remembertarget (lua_State *L, GCObject *value) {
   int old;
   if (value->next != NULL) return;
-  if (value->tt == LUA_VTABLE)
-    old = (luaC_tablestate(gco2t(value)) & NURSERY_TASKOLD) != 0;
+  if (value->tt == LUA_VTABLE) {
+    Table *table = gco2t(value);
+    old = tasktableold(table, luaC_tablestate(table));
+  }
   else if (value->tt == LUA_VUSERDATA)
     old = (gco2u(value)->task_flags & TASK_UDATA_OLD) != 0;
   else old = (__atomic_load_n(&gco2ts(value)->extra, __ATOMIC_RELAXED) &
@@ -572,7 +590,7 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
   if (luaC_taskobject(value)) {
     if (l_unlikely(L->task_mark_scan != 0))
       visitnursery(L, value, &L->task_trace.gray, cast(NurseryScan, L->task_mark_scan));
-    else if (state & NURSERY_TASKOLD) remembertarget(L, value);
+    else if (tasktableold(table, state)) remembertarget(L, value);
   }
   else if (!tryretaintaskroot(L, value, 0)) return 0;
   return 1;
@@ -590,7 +608,7 @@ void luaC_linktasktablerun (lua_State *L, Table *parent,
     luaC_settablestate(parent, state | NURSERY_TASK_EDGES);
   if (l_unlikely(L->task_mark_scan != 0))
     luaMP_setrange(bits->live, run->first, run->count);
-  else if (state & NURSERY_TASKOLD)
+  else if (tasktableold(parent, state))
     luaMP_setrange(bits->remembered, run->first, run->count);
 }
 
@@ -751,8 +769,8 @@ l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
       unsigned slot;
       uint64_t *live, bit;
       if (!luaMP_taskprivate(page)) return 0;
-      if (scan == NURSERY_TASK_YOUNG && (state & NURSERY_TASKOLD)) return 1;
       slot = luaMP_slotindex(page, block);
+      if (scan == NURSERY_TASK_YOUNG && taskslotold(page, slot)) return 1;
       bit = UINT64_C(1) << (slot % 64);
       live = &luaMP_taskbits(page)->live[slot / 64];
       if (*live & bit) return 1;
@@ -868,6 +886,88 @@ static void seednursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan)
   markstack(L, &trace->gray, scan);
 }
 
+/* Only rows still attached to their page are leaves. Individual mutations
+** clear their bit, forcing a normal visit even if the parent keeps its run. */
+static int marktaskrows (lua_State *L, GCObject *anchor, unsigned offset,
+                          unsigned count, GCObject **gray, NurseryScan scan) {
+  const LuaAllocBlock *block = cast(const LuaAllocBlock *, anchor) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  LuaTaskPageBits *bits;
+  uint64_t *leaves;
+  unsigned slot;
+  if (page == NULL || !luaMP_taskprivate(page) ||
+      (leaves = luaMP_leafmarks(page)) == NULL) return 0;
+  lua_assert(luaMP_rowowner(page) == L);
+  slot = luaMP_slotindex(page, block);
+  if (offset + count > page->capacity - slot) return 0;
+  bits = luaMP_taskbits(page);
+  slot += offset;
+  while (count != 0) {
+    unsigned word = slot / 64, shift = slot % 64;
+    unsigned width = 64 - shift;
+    uint64_t range, fallback;
+    if (width > count) width = count;
+    range = (UINT64_MAX >> (64 - width)) << shift;
+    if (scan == NURSERY_TASK_YOUNG) range &= bits->young[word];
+    bits->live[word] |= range & leaves[word];
+    fallback = range & ~leaves[word];
+    while (fallback != 0) {
+      unsigned index = 64 * word + cast_uint(__builtin_ctzll(fallback));
+      GCObject *row = cast(GCObject *, luaMP_slotblock(page, index) + 1);
+      visitnursery(L, row, gray, scan);
+      fallback &= fallback - 1;
+    }
+    slot += width;
+    count -= width;
+  }
+  return 1;
+}
+
+l_sinline void visitarraypart (lua_State *L, const Value *array, unsigned first,
+                                unsigned end, GCObject **gray, NurseryScan scan) {
+  unsigned i;
+  for (i = first; i < end; i++)
+    if (nurseryedge(*arraytag(array, i), scan))
+      visitnursery(L, arrayval(array, i)->gc, gray, scan);
+}
+
+/* A bounded trace may resume partway through a card. Visit only the
+** intersection with its current budget and keep detached rows visible. */
+static void visitarray (lua_State *L, Table *table, unsigned first,
+                         unsigned end, GCObject **gray, NurseryScan scan) {
+  Value *array = luaH_array(table);
+  if (scan == NURSERY_CONSTRUCTION || table->asize < LUA_ARRAY_CARD_MIN) {
+    visitarraypart(L, array, first, end, gray, scan);
+    return;
+  }
+  const uint64_t *cards = luaH_arraycards(table);
+  while (first < end) {
+    unsigned card = first / LUA_ARRAY_CARD_SLOTS;
+    unsigned begin = card * LUA_ARRAY_CARD_SLOTS;
+    unsigned stop = begin + LUA_ARRAY_CARD_SLOTS;
+    uint64_t stamp = __atomic_load_n(&cards[card], __ATOMIC_RELAXED);
+    if (stop > end) stop = end;
+    if (luaH_cardhasrun(stamp)) {
+      unsigned anchor = begin + luaH_cardrunstart(stamp);
+      unsigned limit = anchor + luaH_cardruncount(stamp);
+      unsigned start = anchor > first ? anchor : first;
+      unsigned finish = limit < stop ? limit : stop;
+      if (start < finish && limit <= table->asize &&
+          *arraytag(array, anchor) == ctb(LUA_VTABLE) &&
+          marktaskrows(L, arrayval(array, anchor)->gc, start - anchor,
+                       finish - start, gray, scan)) {
+        visitarraypart(L, array, first, start, gray, scan);
+        visitarraypart(L, array, finish, stop, gray, scan);
+        first = stop;
+        continue;
+      }
+    }
+    if (stamp != LUA_ARRAY_CARD_SCALAR)
+      visitarraypart(L, array, first, stop, gray, scan);
+    first = stop;
+  }
+}
+
 /* Charge slots as well as tables. A single large array or hash image must
 ** be resumable even when the rest of the gray queue is empty. */
 static int drainnursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan,
@@ -913,9 +1013,11 @@ static int drainnursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan,
     end = cast(size_t, t->asize) + allocsizenode(t);
     stop = budget < end - start ? start + budget : end;
     budget -= stop - start;
-    for (; start < stop && start < t->asize; start++)
-      if (nurseryedge(*getArrTag(t, start), scan))
-        visitnursery(L, getArrVal(t, start)->gc, &gray, scan);
+    if (start < t->asize && start < stop) {
+      unsigned past = stop < t->asize ? cast_uint(stop) : t->asize;
+      visitarray(L, t, cast_uint(start), past, &gray, scan);
+      start = past;
+    }
     for (; start < stop; start++) {
       Node *node = gnode(t, start - t->asize);
       if (isempty(gval(node))) continue;
@@ -959,17 +1061,10 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
       uint64_t live = bits->live[word] | (young ? bits->remembered[word] : 0);
       uint64_t youngslots = bits->young[word];
       uint64_t slots = (young ? youngslots : page->trace_slots[word]) & ~live;
-      uint64_t survivors = youngslots & live;
       bits->young[word] = bits->live[word] = 0;
       bits->remembered[word] = 0;
       page->trace_slots[word] &= ~slots;
       if (slots != 0 && leafmarks != NULL) leafmarks[word] &= ~slots;
-      while (survivors != 0) {
-        unsigned index = word * 64 + cast_uint(__builtin_ctzll(survivors));
-        Table *table = cast(Table *, luaMP_slotblock(page, index) + 1);
-        survivors &= survivors - 1;
-        luaC_settablestate(table, luaC_tablestate(table) | NURSERY_TASKOLD);
-      }
       while (slots != 0) {
         unsigned bit = cast_uint(__builtin_ctzll(slots));
         LuaAllocBlock *block = luaMP_slotblock(page, word * 64 + bit);

@@ -3750,11 +3750,13 @@ static void nursery_mark(struct fixture *f, int generational, int publish) {
   require(luaL_dostring(f->main, "nursery_external={answer=42}") == LUA_OK);
   submit(f, 0,
          "local publish=...; local graph={}; local last; "
+         "local rows={}; for i=1,4096 do rows[i]={} end; "
          "for i=1,131072 do graph[i]={i}; "
          "  if i%64==0 and nursery_marking() then last=i; break end end; "
          "assert(last and nursery_inspect(graph)); "
          "local stackonly={89}; "
          "graph[1][2]={57}; graph[1][3]=nursery_external; "
+         "rows[2070].child={59}; rows[2144]=nil; "
          "nursery_external=nil; graph[2]=nil; nursery_resize(graph); "
          "assert(nursery_marking()); "
          "if publish==1 then collectgarbage('collect'); "
@@ -3767,6 +3769,8 @@ static void nursery_mark(struct fixture *f, int generational, int publish) {
          "for i=1,12000 do local row={i,i+1}; assert(row[2]==i+1) end; "
          "assert(graph[2]==nil and graph[last][1]==last); "
          "assert(graph[1][3].answer==42 and stackonly[1]==89); "
+         "assert(rows[2070].child[1]==59 and rows[2144]==nil); "
+         "assert(#rows[4096]==0 and rows[4095]~=rows[4096]); "
          "return graph[1][2][1]",
          publish);
   require(collect(f, 0, LUA_OK) == 57);
