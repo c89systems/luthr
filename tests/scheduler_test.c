@@ -3584,10 +3584,11 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
   epoch = luaC_traceepoch(G(L));
   /* Charge explicit work so the idle-heap shortcut cannot skip the cycle. */
-  for (unsigned i = 0;
-       i < 512 && (luaC_traceepoch(G(L)) == epoch || luaC_tracing(L)); i++)
+  for (unsigned i = 0; i < 512 && luaC_traceepoch(G(L)) == epoch; i++)
     require(lua_gc(L, LUA_GCSTEP, (size_t)64 * 1024 * 1024) >= 0);
   require(luaC_traceepoch(G(L)) != epoch);
+  /* Counting joins the trace without sealing the parked task heap. */
+  require(lua_gc(L, LUA_GCCOUNT) >= 0);
   require(!luaC_tracing(L));
   require(
       luaL_dostring(L, "for i=1,4096 do assert(nursery_weak[i][1]==i) end") ==
