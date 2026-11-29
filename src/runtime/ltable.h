@@ -281,16 +281,21 @@ enum {
 };
 enum {
   LUA_SPARSE_SHARD_SHIFT = 8,
-  LUA_INT_PAGE_SIZE = 1 << LUA_SPARSE_SHARD_SHIFT
+  LUA_INT_PAGE_SIZE = 1 << LUA_SPARSE_SHARD_SHIFT,
+  LUA_INT_RANGE_SHIFT = 16,
+  LUA_INT_RANGE_SIZE = 1 << LUA_INT_RANGE_SHIFT
 };
 enum {
   LUA_HASH_WRITING = 1,
   LUA_HASH_WAITING = 2
 };
 
-/* Compact cells have an optional TValue tail for wide values. A wide-key
-** partition first indexes pages, whose cells use the same encoding. */
-enum { LUA_INT_WIDE = 1, LUA_INT_PAGE = 2, LUA_INT_DIRECTORY = 4 };
+/* Compact cells have an optional TValue tail for wide values. Clustered
+** keys can use pages, whose cells use the same encoding. */
+enum {
+  LUA_INT_WIDE = 1, LUA_INT_PAGE = 2, LUA_INT_DIRECTORY = 4,
+  LUA_INT_HASHED = 8
+};
 typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
@@ -334,13 +339,17 @@ l_sinline lua_Unsigned luaH_intbase (lua_Integer key) {
   return l_castS2U(key) - l_castS2U(cast(int32_t, key));
 }
 
+#define LUA_INTBASE_RANGE cast(lua_Unsigned, 1)
+
 l_sinline int luaH_intkey (lua_Unsigned base, lua_Integer key) {
-  return luaH_intcandidate(key) && luaH_intbase(key) == base;
+  return luaH_intcandidate(key) && luaH_intbase(key) == (base & ~LUA_INTBASE_RANGE);
 }
 
 l_sinline lua_Integer luaH_intkeyof (const LuaIntHash *hash, uint64_t word) {
   if (hash->flags & LUA_INT_PAGE)
     return l_castU2S(hash->base + (word & (LUA_INT_PAGE_SIZE - 1)));
+  if (hash->flags & LUA_INT_HASHED)
+    return l_castU2S(hash->base + (word & (LUA_INT_RANGE_SIZE - 1)));
   return l_castU2S(hash->base + l_castS2U(cast(int32_t, word)));
 }
 
@@ -363,11 +372,12 @@ l_sinline lua_Unsigned luaH_foldhashkey (lua_Unsigned bits) {
 }
 
 l_sinline unsigned luaH_sparseshift (lua_Integer key) {
-  return key > cast(lua_Integer, UINT_MAX) ? LUA_SPARSE_SHARD_SHIFT : 0;
+  return key < -LUA_INT_PAGE_SIZE || key > cast(lua_Integer, UINT_MAX)
+    ? LUA_SPARSE_SHARD_SHIFT : 0;
 }
 
-/* Keep neighboring wide positive keys in one partition. Creating a run
-** then touches one writer gate and occupancy counter at a time. */
+/* Cluster distant integer keys by page. Keep the negative indices
+** next to zero striped so their slots stay on different cache lines. */
 l_sinline unsigned luaH_inthashpart (lua_Integer key) {
   lua_Unsigned bits = luaH_foldhashkey(l_castS2U(key));
   return 1 + cast_uint((bits >> luaH_sparseshift(key)) % LUA_HASH_SHARDS);
@@ -384,7 +394,8 @@ l_sinline uint64_t luaH_shardrank (uint64_t bits, unsigned shift) {
 l_sinline unsigned luaH_intrank (lua_Integer key) {
   uint32_t bits = cast(uint32_t, luaH_foldhashkey(l_castS2U(key)));
   unsigned shift = luaH_sparseshift(key);
-  if (shift == 0) return bits / LUA_HASH_SHARDS;
+  /* The small striped range and page ranks have disjoint coordinates. */
+  if (shift == 0) return bits / LUA_HASH_SHARDS + (UINT32_C(1) << 31);
   return cast_uint(luaH_shardrank(bits, LUA_SPARSE_SHARD_SHIFT));
 }
 
@@ -395,8 +406,33 @@ l_sinline unsigned luaH_intbucket (unsigned size, unsigned rank) {
   return ((group << 3) | (rank & 7u)) & (size - 1);
 }
 
+/* MurmurHash3's word finalizer disperses keys that share low index bits. */
+l_sinline uint32_t luaH_intmix (lua_Integer key) {
+  uint32_t word = cast(uint32_t, key);
+  word ^= word >> 16;
+  word *= UINT32_C(0x85ebca6b);
+  word ^= word >> 13;
+  word *= UINT32_C(0xc2b2ae35);
+  return word ^ (word >> 16);
+}
+
 l_sinline lua_Unsigned luaH_intpagebase (lua_Integer key) {
   return l_castS2U(key) & ~cast(lua_Unsigned, LUA_INT_PAGE_SIZE - 1);
+}
+
+l_sinline lua_Unsigned luaH_intrangebase (lua_Integer key) {
+  return l_castS2U(key) & ~cast(lua_Unsigned, LUA_INT_RANGE_SIZE - 1);
+}
+
+l_sinline lua_Unsigned luaH_intleafbase (const LuaIntHash *root, lua_Integer key) {
+  return (root->flags & LUA_INT_HASHED) ? luaH_intrangebase(key) : luaH_intpagebase(key);
+}
+
+l_sinline unsigned luaH_intpageoffset (lua_Integer key) {
+  unsigned offset = cast_uint(key) & (LUA_INT_PAGE_SIZE - 1);
+  if (key < 0 && key >= -LUA_INT_PAGE_SIZE)
+    return (offset ^ (LUA_INT_PAGE_SIZE - 1)) / LUA_HASH_SHARDS;
+  return offset;
 }
 
 l_sinline LuaIntHash *luaH_intpageat (const LuaIntHash *root, unsigned i) {
@@ -423,20 +459,31 @@ l_sinline unsigned luaH_intpagebucket (const LuaIntHash *root, lua_Unsigned base
   }
 }
 
+l_sinline unsigned luaH_intdirbucket (const LuaIntHash *root, lua_Integer key,
+                                      LuaIntHash **leaf) {
+  return luaH_intpagebucket(root, luaH_intleafbase(root, key), leaf);
+}
+
 l_sinline LuaIntHash *luaH_intleaf (LuaIntHash *root, lua_Integer key) {
   if (l_unlikely(root->flags & LUA_INT_DIRECTORY)) {
     LuaIntHash *page = NULL;
     if (root->size != 0)
-      luaH_intpagebucket(root, luaH_intpagebase(key), &page);
+      luaH_intdirbucket(root, key, &page);
     return page;
   }
   return root;
 }
 
-l_sinline unsigned luaH_intspan (const LuaIntHash *root) {
+l_sinline unsigned luaH_intstridebits (const LuaIntHash *root) {
+  /* A full range can require two cells of capacity per key. */
+  return (root->flags & LUA_INT_HASHED) ? LUA_INT_RANGE_SHIFT + 1 :
+    LUA_SPARSE_SHARD_SHIFT;
+}
+
+l_sinline lua_Unsigned luaH_intspan (const LuaIntHash *root) {
   if (root == NULL) return 0;
   return root->flags & LUA_INT_DIRECTORY
-    ? root->size * LUA_INT_PAGE_SIZE : root->size;
+    ? cast(lua_Unsigned, root->size) << luaH_intstridebits(root) : root->size;
 }
 
 l_sinline unsigned luaH_intleafcount (const LuaIntHash *root) {
@@ -448,26 +495,28 @@ l_sinline LuaIntHash *luaH_intscanleaf (LuaIntHash *root, unsigned i) {
   return (root->flags & LUA_INT_DIRECTORY) ? luaH_intpageat(root, i) : root;
 }
 
-/* Flat images have one leaf. In a directory each bucket occupies one
-** page-sized step in the cursor even if its leaf only holds a few cells. */
-l_sinline LuaIntHash *luaH_intleafat (const LuaIntHash *root, unsigned offset,
-                                      unsigned *start, unsigned *next) {
+/* A cursor skips the unused portion of a leaf's coordinate range
+** in one step. Only allocated cells are examined. */
+l_sinline LuaIntHash *luaH_intleafat (LuaIntHash *root, lua_Unsigned offset,
+                                      lua_Unsigned *start, lua_Unsigned *next) {
   if (root->flags & LUA_INT_DIRECTORY) {
-    *start = offset & ~(LUA_INT_PAGE_SIZE - 1u);
-    *next = *start + LUA_INT_PAGE_SIZE;
-    return luaH_intpageat(root, offset >> LUA_SPARSE_SHARD_SHIFT);
+    unsigned shift = luaH_intstridebits(root);
+    unsigned index = cast_uint(offset >> shift);
+    *start = cast(lua_Unsigned, index) << shift;
+    *next = cast(lua_Unsigned, index + 1) << shift;
+    return luaH_intpageat(root, index);
   }
   *start = 0;
   *next = root->size;
-  return cast(LuaIntHash *, root);
+  return root;
 }
 
 /* Deletion retains the exact key for 'next'. An empty slot terminates the
 ** probe. Only growth can discard a tombstone. */
 l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
                                     uint64_t *word) {
-  unsigned rank = hash->flags & LUA_INT_PAGE
-    ? cast_uint(key) & (LUA_INT_PAGE_SIZE - 1) : luaH_intrank(key);
+  unsigned rank = hash->flags & LUA_INT_HASHED ? luaH_intmix(key) :
+    (hash->flags & LUA_INT_PAGE ? luaH_intpageoffset(key) : luaH_intrank(key));
   if (luaH_intdirect(hash)) {
     unsigned index = rank - hash->first;
     if (index < hash->size) {
@@ -479,7 +528,8 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
     }
   }
   else {
-    unsigned i, index = luaH_intbucket(hash->size, rank);
+    unsigned i, index = hash->flags & LUA_INT_HASHED
+      ? rank & (hash->size - 1) : luaH_intbucket(hash->size, rank);
     for (i = 0; i < hash->size; ++i) {
       uint64_t *slot = &hash->slots[index];
       *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -491,6 +541,7 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
   *word = 0;
   return NULL;
 }
+
 /* Growth appends blocks without moving published slots. A retained directory
 ** keeps its original bound. A type change can replace one integer block. */
 typedef struct LuaPartArray {
@@ -516,7 +567,7 @@ typedef struct LuaHashPart {
 
 typedef struct LuaHashDirectory {
   LuaHashPart parts[LUA_HASH_PARTS - 1];
-  lua_Unsigned intbase;  /* immutable for the published directory */
+  lua_Unsigned intbase;  /* immutable integer window and range flag */
   LuaIntHash *integers[];  /* absent from the registry directory */
 } LuaHashDirectory;
 _Static_assert(_Alignof(LuaHashDirectory) >= 8, "hash directory image tags");
@@ -532,7 +583,8 @@ typedef struct LuaHashCursor {
   LuaIntHash *integers;
   const LuaHashPart *part;
   uint64_t version;
-  unsigned partition, index;
+  lua_Unsigned index;
+  unsigned partition;
 } LuaHashCursor;
 
 l_sinline LuaHashDirectory *luaH_hashdir (const Node *image) {
@@ -581,7 +633,7 @@ typedef struct LuaHashCell {
 ** The version protects the meaning of the address, not its lifetime. */
 typedef struct LuaHashBorrow {
   Table *table;
-  TString *name;  /* NULL when retaining a direct integer page */
+  TString *name;  /* NULL when retaining an integer page */
   union {
     LuaHashCell *cell;
     LuaIntHash *page;

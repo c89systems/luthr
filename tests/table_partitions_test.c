@@ -1135,6 +1135,61 @@ static void check_sparse_integer_ranges(lua_State *L) {
   lua_settop(L, index - 1);
 }
 
+static void check_isolated_integer_ranges(lua_State *L) {
+  const lua_Integer base = (lua_Integer)1 << 40;
+  const int count = 4096;
+  lua_newtable(L);
+  int index = lua_gettop(L);
+  lua_State *writer = lua_newthread(L);
+  lua_pushvalue(L, index);
+  lua_xmove(L, writer, 1);
+  lua_newtable(writer);
+  lua_pushinteger(writer, 42);
+  lua_setfield(writer, -2, "proof");
+  lua_rawseti(writer, 1, base - 256);
+  for (int i = 2; i <= count; ++i)
+    put(writer, base + (i % 2 == 0 ? i : -i) * 256, i);
+  reject_at(L, index, base + ((lua_Integer)1 << 28), 1);
+  lua_pushliteral(L, "sentinel");
+  lua_pushinteger(L, count);
+  lua_rawset(L, index);
+  lua_gc(L, LUA_GCCOLLECT);
+
+  for (int i = 2; i <= count; ++i) {
+    lua_pushnumber(L, (lua_Number)(base + (i % 2 == 0 ? i : -i) * 256));
+    require(lua_rawget(L, index) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i);
+    lua_pop(L, 1);
+  }
+  int entries = 0;
+  lua_pushnil(L);
+  while (lua_next(L, index) != 0) {
+    if (lua_isinteger(L, -2)) {
+      lua_Integer delta = lua_tointeger(L, -2) - base;
+      int i = (int)(delta / 256);
+      require(delta % 256 == 0 && i >= -count && i <= count);
+      if (i == -1) {
+        require(lua_getfield(L, -1, "proof") == LUA_TNUMBER);
+        require(lua_tointeger(L, -1) == 42);
+        lua_pop(L, 1);
+      } else {
+        require(i > 0 ? i % 2 == 0 : i % 2 != 0);
+        require(lua_tointeger(L, -1) == (i > 0 ? i : -i));
+      }
+    } else {
+      require(strcmp(lua_tostring(L, -2), "sentinel") == 0);
+      require(lua_tointeger(L, -1) == count);
+    }
+    lua_pop(L, 1);
+    lua_pushvalue(L, -1);
+    lua_pushnil(L);
+    lua_rawset(L, index);
+    ++entries;
+  }
+  require(entries == count + 1 && lua_rawlen(L, index) == 0);
+  lua_settop(L, index - 1);
+}
+
 static void *release_reference(void *argument) {
   lua_State *L = argument;
   luaL_unref(L, LUA_REGISTRYINDEX,
@@ -1192,7 +1247,7 @@ int main(int argc, char **argv) {
   pthread_t first, second, same, layout;
   struct timespec deadline;
   unsigned oldsize, total = 657;
-  lua_Integer key, empty_slot, peer = -258;
+  lua_Integer key, empty_slot, peer = -16;
   require(argc == 2);
   require(L != NULL);
   probe.main = L;
@@ -1218,12 +1273,16 @@ int main(int argc, char **argv) {
   lua_pushvalue(L, 1);
   lua_xmove(L, probe.layout, 1);
   for (key = 1; key <= 256; ++key)
-    put(L, -key, key);
+    if (-key != peer)
+      put(L, -key, key);
+  put(L, -258, 258);
   require(luaH_hashparts(probe.table) == 1);
   reject(L, -257, 6);
   require(luaH_hashparts(probe.table) == 1);
   for (key = 1; key <= 256; ++key)
-    check(L, -key, key);
+    if (-key != peer)
+      check(L, -key, key);
+  check(L, -258, 258);
   put(L, -257, 257);
   directory = luaH_hashdir(probe.table->node);
   require(directory != NULL);
@@ -1257,13 +1316,14 @@ int main(int argc, char **argv) {
     require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
             0);
   require(pthread_mutex_unlock(&probe.mutex) == 0);
-  while (partition(peer) != partition(-1))
-    --peer;
+  require(partition(peer) == partition(-1));
   /* This insertion fits the held partition's current integer image. */
   {
     uint64_t word;
-    LuaIntHash *integers = luaH_partintegers(probe.table, partition(peer));
-    require(luaH_intprobe(integers, peer, &word) != NULL && word == 0);
+    LuaIntHash *leaf =
+        luaH_intleaf(luaH_partintegers(probe.table, partition(peer)), peer);
+    require(leaf != NULL && luaH_intprobe(leaf, peer, &word) != NULL &&
+            word == 0);
   }
   put(L, peer, 7000);
   check(L, peer, 7000);
@@ -1353,9 +1413,9 @@ int main(int argc, char **argv) {
   {
     unsigned part = partition(-1);
     LuaIntHash *integers = luaH_partintegers(probe.table, part);
+    LuaIntHash *leaf;
     uintptr_t image;
-    unsigned limit;
-    require(luaH_intdirect(integers));
+    require(integers->flags & LUA_INT_DIRECTORY);
     key = -262144;
     while (partition(key) != part)
       --key;
@@ -1364,26 +1424,18 @@ int main(int argc, char **argv) {
     check(L, -1, 7001);
     put(L, key, -key);
     check(L, key, -key);
-    --key;
     ++total;
-    integers = luaH_partintegers(probe.table, part);
-    require(!luaH_intdirect(integers));
-    image = (uintptr_t)integers;
-    limit = integers->size - integers->size / 4;
-    while (integers->used < limit) {
-      if (partition(key) == part) {
-        put(L, key, -key);
-        ++total;
-      }
-      --key;
-    }
-    while (partition(key) != part)
-      --key;
+
+    leaf = luaH_intleaf(integers, key);
+    require(leaf != NULL && luaH_intdirect(leaf));
+    image = (uintptr_t)leaf;
+    key = l_castU2S(luaH_intpagebase(key)) + (luaH_intpageoffset(key) ^ 8);
     reject(L, key, 1);
     require(luaH_partintegers(probe.table, part) == integers);
+    require(luaH_intleaf(integers, key) == leaf);
     check(L, -1, 7001);
     put(L, key, -key);
-    require((uintptr_t)luaH_partintegers(probe.table, part) != image);
+    require((uintptr_t)luaH_intleaf(integers, key) != image);
     check(L, key, -key);
     ++total;
   }
@@ -1431,6 +1483,7 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 65537);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_sparse_integer_ranges(L);
+  check_isolated_integer_ranges(L);
   check_dense_allocation_failure(L);
   check_integer_blocks(L);
   check_integer_block_presence(L);

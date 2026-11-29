@@ -134,6 +134,12 @@ foreach(collector IN ITEMS incremental generational)
       default-allocator hash-seed=38407)
   set_tests_properties(lua_scheduled_luthr_shared_sparse_pages_${collector}
     PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
+  add_test(NAME lua_scheduled_luthr_shared_isolated_ranges_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_isolated_growth "${collector}" 4 4 8 8192 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_isolated_ranges_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
 endforeach()
 
 foreach(runtime IN ITEMS upstream luthr)

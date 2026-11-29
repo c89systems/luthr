@@ -91,21 +91,21 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
                          const LuaHashCursor *cursor, uint64_t layout,
                          unsigned *budget) {
   unsigned size = luaH_nodesize(cursor->nodes);
-  unsigned index = cursor->index;
+  lua_Unsigned index = cursor->index;
   unsigned capacity = luaH_partcapacity(cursor->array);
   unsigned count, end;
   uint64_t rows = cursor->part == NULL ? layout : 0;
   while (index < capacity) {
-    unsigned offset = index;
+    unsigned offset = cast_uint(index);
     Value *array = luaH_partslot(cursor->array, &offset);
     if (array == NULL) {
       if (*budget == 0) return -1;
       --*budget;
-      index = luaH_partblockstart(luaH_partblock(index) + 1);
+      index = luaH_partblockstart(luaH_partblock(cast_uint(index)) + 1);
       continue;
     }
     unsigned length = luaH_arraycapacity(array);
-    unsigned start = index - offset;
+    unsigned start = cast_uint(index) - offset;
     int more = nextarrayview(L, t, key, result, array, offset, length,
                              start, layout, budget, cursor);
     if (more != 0) return more;
@@ -113,10 +113,10 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
   }
   index -= capacity;
   if (cursor->integers != NULL) {
-    unsigned span = luaH_intspan(cursor->integers), start, next;
+    lua_Unsigned span = luaH_intspan(cursor->integers), start, next;
     for (; index < span; index = next) {
       LuaIntHash *hash = luaH_intleafat(cursor->integers, index, &start, &next);
-      unsigned offset = index - start;
+      unsigned offset = cast_uint(index - start);
       if (*budget == 0) return -1;
       --*budget;  /* a missing bucket still takes one step */
       if (hash == NULL || offset >= hash->size) continue;
@@ -145,8 +145,9 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
     if (!cursorvalid(cursor)) return -1;
     index -= span;
   }
-  count = size - index < *budget ? size - index : *budget;
-  end = index + count;
+  if (index > size) return -1;
+  count = size - cast_uint(index) < *budget ? size - cast_uint(index) : *budget;
+  end = cast_uint(index) + count;
   for (; index < end; index++) {
     const Node *node = cursor->nodes + index;
     TValue value, nextkey;
