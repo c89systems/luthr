@@ -1626,7 +1626,8 @@ static TStatus finishpcallk (lua_State *L,  CallInfo *ci) {
   else {  /* error */
     StkId func = restorestack(L, ci->u2.funcidx);
     L->allowhook = getoah(ci);  /* restore 'allowhook' */
-    func = luaF_close(L, func, status, 1);  /* can yield or raise an error */
+    if (L->tbclist.p >= func || capturesfrom(L, func))
+      func = luaF_close(L, func, status, 1);  /* can yield or raise an error */
     luaD_seterrorobj(L, status, func);
     luaD_shrinkstack(L, L);   /* restore stack size in case of overflow */
     setcistrecst(ci, LUA_OK);  /* clear original status */
@@ -1660,19 +1661,23 @@ static void finishCcall (lua_State *L, CallInfo *ci) {
     /* don't need to reset CIST_CLSRET, as it will be set again anyway */
   }
   else {
-    LuaCallScope call;
-    TStatus status = LUA_YIELD;  /* default if there were no errors */
     int managed = managedCfunction(s2v(ci->func.p));
     lua_KFunction kf = ci->u.c.k;  /* continuation function */
-    /* must have a continuation and must be able to call it */
+    int protected = (ci->callstatus & CIST_YPCALL) != 0;
+    TStatus status = LUA_YIELD;
     lua_assert(kf != NULL && yieldable(L));
-    if (ci->callstatus & CIST_YPCALL)   /* was inside a 'lua_pcallk'? */
-      status = finishpcallk(L, ci);  /* finish it */
+    if (protected) status = finishpcallk(L, ci);
     adjustresults(L, LUA_MULTRET);  /* finish 'lua_callk' */
-    luaQ_begincall(L, managed, &call);
-    luaQ_entercall(L, &call);
-    n = (*kf)(L, APIstatus(status), ci->u.c.ctx);  /* call continuation */
-    luaQ_leavecall(L, &call);
+    /* Builtin result adjustment can use the suspended frame's stack. */
+    n = protected && !luaW_ownsheap(L)
+      ? luaB_finishprotected(L, kf, status, ci->u.c.ctx) : -1;
+    if (n < 0) {
+      LuaCallScope call;
+      luaQ_begincall(L, managed, &call);
+      luaQ_entercall(L, &call);
+      n = (*kf)(L, APIstatus(status), ci->u.c.ctx);
+      luaQ_leavecall(L, &call);
+    }
     api_checknelems(L, n);
   }
   luaD_poscall(L, ci, n);  /* finish 'luaD_call' */
@@ -1907,7 +1912,10 @@ TStatus luaD_closeprotected (lua_State *L, ptrdiff_t level, TStatus status) {
   lu_byte old_allowhooks = L->allowhook;
   for (;;) {  /* keep closing upvalues until no more errors */
     struct CloseP pcl;
-    pcl.level = restorestack(L, level); pcl.status = status;
+    pcl.level = restorestack(L, level);
+    if (L->tbclist.p < pcl.level && !capturesfrom(L, pcl.level))
+      return status;
+    pcl.status = status;
     status = luaD_rawrunprotected(L, &closepaux, &pcl);
     if (l_likely(status == LUA_OK))  /* no more errors? */
       return pcl.status;

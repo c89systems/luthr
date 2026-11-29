@@ -46,7 +46,9 @@ LUAI_FUNC int luaA_checkstack (lua_State *L, int n);
 LUAI_FUNC void luaA_move (lua_State *from, lua_State *to, int n);
 /* Caller owns the current stack reservation. */
 LUAI_FUNC TStatus luaA_pcall (lua_State *L, int nargs, int nresults, int errfunc,
-                              lua_KContext ctx, lua_KFunction k);
+                              lua_KContext ctx, lua_KFunction k,
+                              int checkscalar);
+LUAI_FUNC l_noret luaA_error (lua_State *L);
 
 
 

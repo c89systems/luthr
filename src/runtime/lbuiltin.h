@@ -70,6 +70,8 @@ LUAI_FUNC int luaB_leafmath (unsigned builtin, const TValue *argument,
 LUAI_FUNC int luaB_leafdifftime (const TValue *first, const TValue *second,
                                  TValue *result);
 LUAI_FUNC int luaB_protectedowned (lua_State *L, int handler);
+LUAI_FUNC int luaB_finishprotected (lua_State *L, lua_KFunction continuation,
+                                    TStatus status, lua_KContext extra);
 LUAI_FUNC int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
                               TValue *results, int wanted,
                               const Instruction *at, int *returned);

@@ -19,6 +19,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lfunc.h"
 #include "llimits.h"
 #include "lexec.h"
 #include "lcontrol.h"
@@ -122,14 +123,32 @@ int luaB_tonumber (lua_State *L) {
 
 
 static int luaB_error (lua_State *L) {
-  int level = (int)luaL_optinteger(L, 2, 1);
-  lua_settop(L, 1);
-  if (lua_type(L, 1) == LUA_TSTRING && level > 0) {
+  StkId top;
+  int level = 1;
+  lua_lock(L);
+  top = L->ci->func.p + 2;  /* leave just the error object */
+  if (L->top.p > top && !ttisnil(s2v(top))) {
+    lua_Integer depth;
+    if (l_unlikely(!tointeger(s2v(top), &depth))) {
+      lua_unlock(L);
+      depth = luaL_checkinteger(L, 2);  /* preserve argument diagnostics */
+      lua_lock(L);
+      top = L->ci->func.p + 2;
+    }
+    level = cast_int(depth);
+  }
+  if (L->top.p < top) setnilvalue2s(top - 1);
+  else if (L->top.p > top && L->tbclist.p >= top)
+    top = luaF_close(L, top, CLOSEKTOP, 0);
+  L->top.p = top;
+  if (level > 0 && ttisstring(s2v(top - 1))) {
+    lua_unlock(L);
     luaL_where(L, level);   /* add extra information */
     lua_pushvalue(L, 1);
     lua_concat(L, 2);
+    lua_lock(L);
   }
-  return lua_error(L);
+  luaA_error(L);
 }
 
 
@@ -592,7 +611,13 @@ static int finishpcall (lua_State *L, int status, lua_KContext extra) {
   return results;
 }
 
-static int pcallowned (lua_State *L) {
+int luaB_finishprotected (lua_State *L, lua_KFunction continuation,
+                          TStatus status, lua_KContext extra) {
+  if (continuation != finishpcall) return -1;
+  return protectedresults(L, APIstatus(status), extra);
+}
+
+static int pcallowned (lua_State *L, int checkscalar) {
   StkId base = L->ci->func.p + 1, slot;
   int nargs = cast_int(L->top.p - base) - 1;
   TStatus status;
@@ -601,7 +626,7 @@ static int pcallowned (lua_State *L) {
     setobjs2s(L, slot, slot - 1);
   setbtvalue(s2v(base));
   api_incr_top(L);
-  status = luaA_pcall(L, nargs, LUA_MULTRET, 0, 0, finishpcall);
+  status = luaA_pcall(L, nargs, LUA_MULTRET, 0, 0, finishpcall, checkscalar);
   return protectedresults(L, APIstatus(status), 0);
 }
 
@@ -610,7 +635,7 @@ static int pcallowned (lua_State *L) {
 ** Keep the handler and original function below the protected call.
 ** The continuation can return the flag and results directly above them.
 */
-static int xpcallowned (lua_State *L) {
+static int xpcallowned (lua_State *L, int checkscalar) {
   StkId base = L->ci->func.p + 1, slot;
   int nargs = cast_int(L->top.p - base) - 2;
   TStatus status;
@@ -620,7 +645,7 @@ static int xpcallowned (lua_State *L) {
   setbtvalue(s2v(base + 2));
   setobjs2s(L, base + 3, base);
   L->top.p += 2;
-  status = luaA_pcall(L, nargs, LUA_MULTRET, 2, 2, finishpcall);
+  status = luaA_pcall(L, nargs, LUA_MULTRET, 2, 2, finishpcall, checkscalar);
   return protectedresults(L, APIstatus(status), 2);
 }
 
@@ -631,7 +656,7 @@ int luaB_pcall (lua_State *L) {
     lua_unlock(L);
     return luaL_argerror(L, 1, "value expected");
   }
-  results = pcallowned(L);
+  results = pcallowned(L, 1);
   lua_unlock(L);
   return results;
 }
@@ -645,13 +670,14 @@ int luaB_xpcall (lua_State *L) {
     lua_unlock(L);
     return luaL_typeerror(L, 2, "function");
   }
-  results = xpcallowned(L);
+  results = xpcallowned(L, 1);
   lua_unlock(L);
   return results;
 }
 
 int luaB_protectedowned (lua_State *L, int handler) {
-  return handler ? xpcallowned(L) : pcallowned(L);
+  /* The VM already tried the scalar body before building this frame. */
+  return handler ? xpcallowned(L, 0) : pcallowned(L, 0);
 }
 
 

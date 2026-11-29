@@ -2007,7 +2007,7 @@ static void f_call (lua_State *L, void *ud) {
 
 
 TStatus luaA_pcall (lua_State *L, int nargs, int nresults, int errfunc,
-                     lua_KContext ctx, lua_KFunction k) {
+                     lua_KContext ctx, lua_KFunction k, int checkscalar) {
   struct CallS c;
   TStatus status;
   ptrdiff_t func;
@@ -2026,7 +2026,7 @@ TStatus luaA_pcall (lua_State *L, int nargs, int nresults, int errfunc,
   c.func = L->top.p - (nargs+1);  /* function to be called */
   /* A committed scalar call cannot yield, raise or invoke the error
   ** handler. A rejected probe still needs the ordinary protected frame. */
-  if (ttisLclosure(s2v(c.func))) {
+  if (checkscalar && ttisLclosure(s2v(c.func))) {
     const Proto *p = clLvalue(s2v(c.func))->p;
     if (p->scalar_ticks != 0 &&
         luaD_tryscalarcall(L, c.func, p, nargs, nresults, luaX_boundcontext(L))) {
@@ -2064,7 +2064,7 @@ LUA_API int lua_pcallk (lua_State *L, int nargs, int nresults, int errfunc,
     if (luaX_callenter(L, nargs, nresults, &status)) return APIstatus(status);
   }
   else lua_lock(L);
-  status = luaA_pcall(L, nargs, nresults, errfunc, ctx, k);
+  status = luaA_pcall(L, nargs, nresults, errfunc, ctx, k, 1);
   lua_unlock(L);
   return APIstatus(status);
 }
@@ -2247,17 +2247,20 @@ LUA_API int lua_gc (lua_State *L, int what, ...) {
 */
 
 
-LUA_API int lua_error (lua_State *L) {
-  TValue *errobj;
-  lua_lock(L);
-  errobj = s2v(L->top.p - 1);
+l_noret luaA_error (lua_State *L) {
+  const TValue *errobj = s2v(L->top.p - 1);
   api_checkpop(L, 1);
   /* error object is the memory error message? */
   if (ttisshrstring(errobj) && eqshrstr(tsvalue(errobj), G(L)->memerrmsg))
     luaM_error(L);  /* raise a memory error */
   else
     luaG_errormsg(L);  /* raise a regular error */
-  /* code unreachable; will unlock when control actually leaves the kernel */
+}
+
+
+LUA_API int lua_error (lua_State *L) {
+  lua_lock(L);
+  luaA_error(L);  /* unlocks when control leaves the core */
   return 0;  /* to avoid warnings */
 }
 
