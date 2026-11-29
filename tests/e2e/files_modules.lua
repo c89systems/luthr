@@ -42,6 +42,19 @@ do
 end
 assert(os.remove(path))
 
+do
+  local stream <close> = assert(io.tmpfile())
+  local first, second = 'line', 'next\0record'
+  assert(stream:setvbuf('full', 128))
+  assert(stream:write('>', first, '\n', second, '\n', 'tail'))
+  assert(stream:seek('set') == 0 and stream:read(1) == '>')
+  local next_line = stream:lines()
+  assert(next_line() == first and stream:seek() == #first + 2)
+  assert(stream:read(4) == 'next' and next_line() == '\0record')
+  assert(stream:seek() == #first + #second + 3)
+  assert(next_line() == 'tail' and select('#', next_line()) == 0)
+end
+
 local long=('segment\0'):rep(8192)
 file=assert(io.open(path,'w+b'))
 assert(file:write('\n',long,'\n','last\0line'))

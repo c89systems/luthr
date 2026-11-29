@@ -563,31 +563,64 @@ static int read_line (lua_State *L, FILE *f, int chop) {
 }
 
 
-/* Default line iteration prepares its rooted stream in the managed frame
-** and runs the read under a native admission. A short read needs no stack
-** operations while detached. Long lines keep the regular growing buffer. */
+#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
+/* Consume a complete line already in glibc's read area. This is the same
+** cursor that getc_unlocked advances. The probe must neither refill the
+** stream nor wait for its lock while holding a managed execution slot. */
+static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
+  char *first;
+  int found = 0;
+  if (ftrylockfile(f) != 0) return 0;
+  first = f->_IO_read_ptr;
+  if (first != NULL && first < f->_IO_read_end) {
+    size_t available = cast_sizet(f->_IO_read_end - first);
+    char *newline;
+    if (available > LUAL_BUFFERSIZE) available = LUAL_BUFFERSIZE;
+    newline = cast(char *, memchr(first, '\n', available));
+    if (newline != NULL) {
+      *len = cast_sizet(newline - first);
+      memcpy(buffer, first, *len);
+      f->_IO_read_ptr = newline + 1;
+      clearerr(f);
+      found = 1;
+    }
+  }
+  funlockfile(f);
+  return found;
+}
+#endif
+
+/* Reads which can block run under native admission. Long lines keep the
+** regular growing buffer. */
 static int readiterline (lua_State *L, FILE *f) {
-  LuaCallScope call;
   luaL_Buffer b;
   size_t len;
-  int c, failed, error;
-  luaQ_begincall(L, 0, &call);
-  luaQ_entercall(L, &call);
-  clearerr(f);
-  errno = 0;
-  c = readlinechunk(f, b.init.b, &len);
-  if (c == 0) {
-    luaL_buffinit(L, &b);
-    luaL_addsize(&b, len);
-    readlinerest(f, &b);
-  }
-  error = errno;
-  failed = ferror(f);
-  luaQ_leavecall(L, &call);
-  if (l_unlikely(failed)) {
-    errno = error;
-    luaL_fileresult(L, 0, NULL);
-    return luaL_error(L, "%s", lua_tostring(L, -2));
+  int c;
+#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
+  if (readlinebuffered(f, b.init.b, &len)) c = '\n';
+  else
+#endif
+  {
+    LuaCallScope call;
+    int failed, error;
+    luaQ_begincall(L, 0, &call);
+    luaQ_entercall(L, &call);
+    clearerr(f);
+    errno = 0;
+    c = readlinechunk(f, b.init.b, &len);
+    if (c == 0) {
+      luaL_buffinit(L, &b);
+      luaL_addsize(&b, len);
+      readlinerest(f, &b);
+    }
+    error = errno;
+    failed = ferror(f);
+    luaQ_leavecall(L, &call);
+    if (l_unlikely(failed)) {
+      errno = error;
+      luaL_fileresult(L, 0, NULL);
+      return luaL_error(L, "%s", lua_tostring(L, -2));
+    }
   }
   if (c == 0)
     luaL_pushstringresult(&b);
