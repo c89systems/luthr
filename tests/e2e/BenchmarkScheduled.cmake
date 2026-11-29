@@ -273,6 +273,7 @@ set(shared_hash_iterations 10000)
 set(shared_growth_iterations 2500)
 set(shared_array_growth_iterations 2500)
 set(shared_sparse_growth_iterations 2500)
+set(shared_isolated_growth_iterations 2500)
 set(shared_reads_iterations 500000)
 set(closures_iterations 50000)
 set(allocation_gc_iterations 5000)
@@ -286,7 +287,7 @@ endforeach()
 set(native_streaming_iterations 6000)
 set(native_records_iterations 6000)
 set(workloads integers independent_tables mixed_records shared_table shared_hash
-    shared_growth shared_array_growth shared_sparse_growth shared_reads closures
+    shared_growth shared_array_growth shared_sparse_growth shared_isolated_growth shared_reads closures
     allocation_gc ${callback_workloads} ${lua_applications})
 if(native_module)
   if(native_module STREQUAL "lonejson")

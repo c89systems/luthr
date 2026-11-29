@@ -84,7 +84,7 @@ set(callback_workloads lua_callback native_callbacks native_callbacks_local nati
   native_direct_local native_leaf native_stack native_identity
   native_scalar native_scalar_direct native_protected native_records native_streaming)
 set(scheduled_workloads integers independent_tables mixed_records shared_table shared_hash
-  shared_growth shared_array_growth shared_sparse_growth shared_reads closures
+  shared_growth shared_array_growth shared_sparse_growth shared_isolated_growth shared_reads closures
   allocation_gc ${callback_workloads})
 foreach(runtime IN ITEMS upstream luthr embedded)
   luthr_test_program(scheduled_${runtime} scheduled.c)
@@ -125,6 +125,15 @@ foreach(runtime IN ITEMS upstream luthr embedded)
       endif()
     endforeach()
   endforeach()
+endforeach()
+
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_luthr_shared_sparse_pages_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_sparse_growth "${collector}" 4 4 8 16000 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_sparse_pages_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
 endforeach()
 
 foreach(runtime IN ITEMS upstream luthr)

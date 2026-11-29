@@ -168,16 +168,21 @@ static int reject_insert(lua_State *L) {
   return 0;
 }
 
-static void reject(lua_State *L, lua_Integer key, unsigned allocation) {
+static void reject_at(lua_State *L, int table, lua_Integer key,
+                      unsigned allocation) {
   probe.denied_key = key;
   probe.deny_count = allocation;
   lua_pushcfunction(L, reject_insert);
-  lua_pushvalue(L, 1);
+  lua_pushvalue(L, table);
   require(lua_pcall(L, 1, 0, 0) == LUA_ERRMEM);
   lua_pop(L, 1);
   require(probe.deny_after == 0);
-  require(lua_rawgeti(L, 1, key) == LUA_TNIL);
+  require(lua_rawgeti(L, table, key) == LUA_TNIL);
   lua_pop(L, 1);
+}
+
+static void reject(lua_State *L, lua_Integer key, unsigned allocation) {
+  reject_at(L, 1, key, allocation);
 }
 
 static void *hold_writer(void *unused) {
@@ -1061,6 +1066,12 @@ static void check_sparse_integer_ranges(lua_State *L) {
   lua_State *writer = lua_newthread(L);
   lua_pushvalue(L, index);
   lua_xmove(L, writer, 1);
+  for (int i = 0; i < 256; ++i)
+    put(writer, starts[0] + i, i);
+  reject_at(L, index, starts[0] + 256, 5);
+  reject_at(L, index, starts[0] + 256, 10);
+  for (int i = 0; i < 256; ++i)
+    check(writer, starts[0] + i, i);
   for (int range = 0; range < ranges; ++range)
     for (int i = 0; i < count; ++i)
       put(writer, starts[range] + i, range * count + i);
@@ -1073,6 +1084,13 @@ static void check_sparse_integer_ranges(lua_State *L) {
       require(lua_tointeger(L, -1) == range * count + i);
       lua_pop(L, 1);
     }
+
+  lua_Integer distant = base + ((lua_Integer)1 << 24);
+  reject_at(L, index, distant, 2);
+  put(writer, distant, 101);
+  check(writer, distant, 101);
+  lua_pushnil(L);
+  lua_rawseti(L, index, distant);
 
   int removed = 0;
   lua_pushnil(L);
@@ -1087,6 +1105,33 @@ static void check_sparse_integer_ranges(lua_State *L) {
     ++removed;
   }
   require(removed == ranges * count && lua_rawlen(L, index) == 0);
+  lua_Integer live = starts[1] + 7, dead = starts[2] + 9;
+  lua_newtable(writer);
+  lua_pushinteger(writer, 42);
+  lua_setfield(writer, -2, "proof");
+  lua_rawseti(writer, 1, live);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, index, live) == LUA_TTABLE);
+  require(lua_getfield(L, -1, "proof") == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  /* The stack keeps one wide value live while another page loses its value. */
+  lua_newtable(L);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  require(lua_setmetatable(L, index));
+  lua_newtable(writer);
+  lua_rawseti(writer, 1, dead);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, index, live) == LUA_TTABLE);
+  require(lua_rawequal(L, -1, -2));
+  require(lua_rawgeti(L, index, dead) == LUA_TNIL);
+  lua_pop(L, 3);
+  lua_pushnil(L);
+  require(lua_setmetatable(L, index));
+  put(writer, dead, 73);
+  check(writer, dead, 73);
   lua_settop(L, index - 1);
 }
 

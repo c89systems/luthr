@@ -113,30 +113,37 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
   }
   index -= capacity;
   if (cursor->integers != NULL) {
-    LuaIntHash *hash = cursor->integers;
-    unsigned available = index < hash->size ? hash->size - index : 0;
-    count = available < *budget ? available : *budget;
-    end = index + count;
-    for (; index < end; ++index) {
-      uint64_t word = __atomic_load_n(&hash->slots[index], __ATOMIC_ACQUIRE);
-      uint64_t kind = word & LUA_IHASH_KIND;
-      TValue value;
-      if (kind == LUA_IHASH_VALUE) {
-        setivalue(&value, luaH_intvalueof(word));
+    unsigned span = luaH_intspan(cursor->integers), start, next;
+    for (; index < span; index = next) {
+      LuaIntHash *hash = luaH_intleafat(cursor->integers, index, &start, &next);
+      unsigned offset = index - start;
+      if (*budget == 0) return -1;
+      --*budget;  /* a missing bucket still takes one step */
+      if (hash == NULL || offset >= hash->size) continue;
+      count = hash->size - offset < *budget ? hash->size - offset : *budget;
+      end = offset + count;
+      for (; offset < end; ++offset) {
+        uint64_t word = __atomic_load_n(&hash->slots[offset], __ATOMIC_ACQUIRE);
+        uint64_t kind = word & LUA_IHASH_KIND;
+        TValue value;
+        if (kind == LUA_IHASH_VALUE) {
+          setivalue(&value, luaH_intvalueof(word));
+        }
+        else if (kind == LUA_IHASH_WIDE) {
+          const TValue *wide = luaH_intpayload(hash, &hash->slots[offset]);
+          luaH_readvalue(G(L), &val_(wide), &wide->tt_, &value, 0);
+        }
+        else continue;
+        if (!cursorvalid(cursor) || !luaH_samelayout(t, layout) || isempty(&value))
+          return -1;
+        setivalue(key, luaH_intkeyof(hash, word));
+        return emitnext(L, key, result, &value);
       }
-      else if (kind == LUA_IHASH_WIDE) {
-        const TValue *wide = luaH_intpayload(hash, &hash->slots[index]);
-        luaH_readvalue(G(L), &val_(wide), &wide->tt_, &value, 0);
-      }
-      else continue;
-      if (!cursorvalid(cursor) || !luaH_samelayout(t, layout) || isempty(&value))
-        return -1;
-      setivalue(key, luaH_intkeyof(hash, word));
-      return emitnext(L, key, result, &value);
+      *budget -= count;
+      if (offset < hash->size || !cursorvalid(cursor)) return -1;
     }
-    *budget -= count;
-    if (index < hash->size || !cursorvalid(cursor)) return -1;
-    index -= hash->size;
+    if (!cursorvalid(cursor)) return -1;
+    index -= span;
   }
   count = size - index < *budget ? size - index : *budget;
   end = index + count;

@@ -135,17 +135,18 @@ static int scanarray (lua_State *L, LuaTraceWork *work, Table *table,
 
 static int scanintvalues (lua_State *L, LuaTraceWork *work, Table *table,
                            const LuaHashPart *part, unsigned partition,
-                           LuaIntHash *hash) {
+                           LuaIntHash *root, LuaIntHash *hash,
+                           uint64_t revision) {
   const TValue *values = luaH_intvalues(hash);
   unsigned i = 0;
   if (values == NULL) return 1;
   while (i < hash->size) {
     GCObject *edges[TRACE_SLOTS];
     uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-    uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
     unsigned end = i + TRACE_SLOTS, count = 0;
     if ((layout | revision) & 1) return 0;
-    if (luaH_partintegers(table, partition) != hash) return 0;
+    if (luaH_partintegers(table, partition) != root ||
+        __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) != revision) return 0;
     if (end > hash->size) end = hash->size;
     for (; i < end; ++i) {
       if (__atomic_load_n(&values[i].tt_, __ATOMIC_ACQUIRE) & BIT_ISCOLLECTABLE)
@@ -224,7 +225,16 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
       LuaIntHash *integers = references ? NULL :
         __atomic_load_n(&directory->integers[i - 1], __ATOMIC_ACQUIRE);
       view.node = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
-      if (!scanintvalues(L, work, table, part, i, integers)) return 0;
+      {
+        unsigned index, count = luaH_intleafcount(integers);
+        for (index = 0; index < count; ++index) {
+          uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+          LuaIntHash *leaf = luaH_intscanleaf(integers, index);
+          if ((index % TRACE_SLOTS == 0) && luaW_stopped(&G(L)->world)) return 0;
+          if (!scanintvalues(L, work, table, part, i, integers, leaf, revision))
+            return 0;
+        }
+      }
       for (block = 0; block < count; ++block) {
         Value *slots = luaH_partblockview(array, block);
         if (slots == NULL || luaH_partinteger(slots)) continue;

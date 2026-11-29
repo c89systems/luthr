@@ -279,20 +279,24 @@ enum {
   LUA_HASH_SHARDS = 15,
   LUA_HASH_PARTS = LUA_ARRAY_SHARDS + 1  /* include the flat prefix */
 };
-enum { LUA_SPARSE_SHARD_SHIFT = 8 };
+enum {
+  LUA_SPARSE_SHARD_SHIFT = 8,
+  LUA_INT_PAGE_SIZE = 1 << LUA_SPARSE_SHARD_SHIFT
+};
 enum {
   LUA_HASH_WRITING = 1,
   LUA_HASH_WAITING = 2
 };
 
-/* Sparse integer keys have an atomic index in partitioned hashes. An
-** optional TValue tail holds values outside the compact range. */
+/* Compact cells have an optional TValue tail for wide values. A wide-key
+** partition first indexes pages, whose cells use the same encoding. */
+enum { LUA_INT_WIDE = 1, LUA_INT_PAGE = 2, LUA_INT_DIRECTORY = 4 };
 typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
-  unsigned wide;
+  unsigned flags;
   unsigned first;  /* first directly indexed rank, or LUA_IHASH_PROBED */
-  lua_Unsigned base;
+  lua_Unsigned base;  /* the key window, or the aligned key of a page */
   uint64_t slots[];
 } LuaIntHash;
 
@@ -300,12 +304,12 @@ _Static_assert(offsetof(LuaIntHash, slots) == sizeof(LuaIntHash), "integer cells
 _Static_assert(_Alignof(TValue) <= _Alignof(uint64_t), "integer value tail");
 
 l_sinline TValue *luaH_intvalues (const LuaIntHash *hash) {
-  return hash != NULL && hash->wide
+  return hash != NULL && (hash->flags & LUA_INT_WIDE)
     ? cast(TValue *, cast(uintptr_t, hash->slots + hash->size)) : NULL;
 }
 
 l_sinline TValue *luaH_intpayload (const LuaIntHash *hash, const uint64_t *slot) {
-  lua_assert(hash->wide);
+  lua_assert(hash->flags & LUA_INT_WIDE);
   return luaH_intvalues(hash) + (slot - hash->slots);
 }
 
@@ -335,6 +339,8 @@ l_sinline int luaH_intkey (lua_Unsigned base, lua_Integer key) {
 }
 
 l_sinline lua_Integer luaH_intkeyof (const LuaIntHash *hash, uint64_t word) {
+  if (hash->flags & LUA_INT_PAGE)
+    return l_castU2S(hash->base + (word & (LUA_INT_PAGE_SIZE - 1)));
   return l_castU2S(hash->base + l_castS2U(cast(int32_t, word)));
 }
 
@@ -389,11 +395,79 @@ l_sinline unsigned luaH_intbucket (unsigned size, unsigned rank) {
   return ((group << 3) | (rank & 7u)) & (size - 1);
 }
 
+l_sinline lua_Unsigned luaH_intpagebase (lua_Integer key) {
+  return l_castS2U(key) & ~cast(lua_Unsigned, LUA_INT_PAGE_SIZE - 1);
+}
+
+l_sinline LuaIntHash *luaH_intpageat (const LuaIntHash *root, unsigned i) {
+  return cast(LuaIntHash *, cast(uintptr_t,
+    __atomic_load_n(&root->slots[i], __ATOMIC_ACQUIRE)));
+}
+
+l_sinline unsigned luaH_intpagehome (const LuaIntHash *root, lua_Unsigned base) {
+  uint64_t group = base >> LUA_SPARSE_SHARD_SHIFT;
+  group ^= group >> 21;
+  group *= UINT64_C(0x9e3779b97f4a7c15);
+  return cast_uint(group ^ (group >> 32)) & (root->size - 1);
+}
+
+/* A page identity stays in its bucket until the directory grows. Only the
+** partition owner can install or replace a page. Readers retain the image. */
+l_sinline unsigned luaH_intpagebucket (const LuaIntHash *root, lua_Unsigned base,
+                                       LuaIntHash **page) {
+  unsigned i = luaH_intpagehome(root, base);
+  for (;;) {
+    *page = luaH_intpageat(root, i);
+    if (*page == NULL || (*page)->base == base) return i;
+    i = (i + 1) & (root->size - 1);
+  }
+}
+
+l_sinline LuaIntHash *luaH_intleaf (LuaIntHash *root, lua_Integer key) {
+  if (l_unlikely(root->flags & LUA_INT_DIRECTORY)) {
+    LuaIntHash *page = NULL;
+    if (root->size != 0)
+      luaH_intpagebucket(root, luaH_intpagebase(key), &page);
+    return page;
+  }
+  return root;
+}
+
+l_sinline unsigned luaH_intspan (const LuaIntHash *root) {
+  if (root == NULL) return 0;
+  return root->flags & LUA_INT_DIRECTORY
+    ? root->size * LUA_INT_PAGE_SIZE : root->size;
+}
+
+l_sinline unsigned luaH_intleafcount (const LuaIntHash *root) {
+  if (root == NULL || root->size == 0) return 0;
+  return (root->flags & LUA_INT_DIRECTORY) ? root->size : 1;
+}
+
+l_sinline LuaIntHash *luaH_intscanleaf (LuaIntHash *root, unsigned i) {
+  return (root->flags & LUA_INT_DIRECTORY) ? luaH_intpageat(root, i) : root;
+}
+
+/* Flat images have one leaf. In a directory each bucket occupies one
+** page-sized step in the cursor even if its leaf only holds a few cells. */
+l_sinline LuaIntHash *luaH_intleafat (const LuaIntHash *root, unsigned offset,
+                                      unsigned *start, unsigned *next) {
+  if (root->flags & LUA_INT_DIRECTORY) {
+    *start = offset & ~(LUA_INT_PAGE_SIZE - 1u);
+    *next = *start + LUA_INT_PAGE_SIZE;
+    return luaH_intpageat(root, offset >> LUA_SPARSE_SHARD_SHIFT);
+  }
+  *start = 0;
+  *next = root->size;
+  return cast(LuaIntHash *, root);
+}
+
 /* Deletion retains the exact key for 'next'. An empty slot terminates the
 ** probe. Only growth can discard a tombstone. */
 l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
                                     uint64_t *word) {
-  unsigned rank = luaH_intrank(key);
+  unsigned rank = hash->flags & LUA_INT_PAGE
+    ? cast_uint(key) & (LUA_INT_PAGE_SIZE - 1) : luaH_intrank(key);
   if (luaH_intdirect(hash)) {
     unsigned index = rank - hash->first;
     if (index < hash->size) {
@@ -507,8 +581,11 @@ typedef struct LuaHashCell {
 ** The version protects the meaning of the address, not its lifetime. */
 typedef struct LuaHashBorrow {
   Table *table;
-  TString *name;
-  LuaHashCell *cell;
+  TString *name;  /* NULL when retaining a direct integer page */
+  union {
+    LuaHashCell *cell;
+    LuaIntHash *page;
+  };
   uint64_t layout;
 } LuaHashBorrow;
 

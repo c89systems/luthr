@@ -970,7 +970,9 @@ static void traverseweakvalue (LuaTraceWork *work, Table *h) {
   int hasclears = luaH_arrayslots(h) > 0 || luaH_recordshape(h->node) != 0;
   for (p = 0; p < parts; ++p) {
     Node *n = luaH_hashnodes(h, p), *limit = n + luaH_nodesize(n);
-    if (luaH_intvalues(luaH_partintegers(h, p)) != NULL) hasclears = 1;
+    LuaIntHash *integers = luaH_partintegers(h, p);
+    if (integers != NULL && (integers->flags & (LUA_INT_WIDE | LUA_INT_DIRECTORY)))
+      hasclears = 1;
     for (; n < limit; n++) {
       if (isempty(gval(n)))
         clearkey(n);
@@ -1000,10 +1002,13 @@ static int traversearray (LuaTraceWork *work, Table *h) {
   for (p = 0; p < parts; p++) {
     unsigned block;
     Value *array;
-    LuaIntHash *hash = luaH_partintegers(h, p);
-    const TValue *values = luaH_intvalues(hash);
-    if (values != NULL) {
+    LuaIntHash *root = luaH_partintegers(h, p);
+    unsigned index, count = luaH_intleafcount(root);
+    for (index = 0; index < count; ++index) {
+      LuaIntHash *hash = luaH_intscanleaf(root, index);
+      const TValue *values = luaH_intvalues(hash);
       unsigned i;
+      if (values == NULL) continue;
       for (i = 0; i < hash->size; ++i) {
         GCObject *o = gcvalueN(&values[i]);
         if (o != NULL && iswhite(work->global, o)) {

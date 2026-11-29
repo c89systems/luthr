@@ -107,10 +107,13 @@ void luaC_traceview (lua_State *L, const Table *view) {
     if (p != 0) {
       unsigned block;
       Value *array;
-      LuaIntHash *hash = luaH_partintegers(view, p);
-      const TValue *values = luaH_intvalues(hash);
-      if (values != NULL) {
+      LuaIntHash *root = luaH_partintegers(view, p);
+      unsigned index, count = luaH_intleafcount(root);
+      for (index = 0; index < count; ++index) {
+        LuaIntHash *hash = luaH_intscanleaf(root, index);
+        const TValue *values = luaH_intvalues(hash);
         unsigned i;
+        if (values == NULL) continue;
         for (i = 0; i < hash->size; ++i) luaC_tracevalue(L, &values[i]);
       }
       for (block = 0; (array = luaH_nextarrayblock(view, p, &block)) != NULL;)
@@ -365,9 +368,12 @@ void luaC_prepareweak (lua_State *L, Table *table) {
     if (keys == 0 && (pending & 1)) {
       unsigned block;
       Value *array;
-      LuaIntHash *hash = luaH_partintegers(table, p);
-      TValue *values = luaH_intvalues(hash);
-      if (values != NULL) {
+      LuaIntHash *root = luaH_partintegers(table, p);
+      unsigned index, count = luaH_intleafcount(root);
+      for (index = 0; index < count; ++index) {
+        LuaIntHash *hash = luaH_intscanleaf(root, index);
+        TValue *values = luaH_intvalues(hash);
+        if (values == NULL) continue;
         for (i = 0; i < hash->size; ++i) {
           if (iscollectable(&values[i]) && weakdead(L, gcvalue(&values[i]))) {
             uint64_t word = __atomic_load_n(&hash->slots[i], __ATOMIC_ACQUIRE);
