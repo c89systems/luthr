@@ -294,13 +294,13 @@ enum {
 ** keys can use pages, whose cells use the same encoding. */
 enum {
   LUA_INT_WIDE = 1, LUA_INT_PAGE = 2, LUA_INT_DIRECTORY = 4,
-  LUA_INT_HASHED = 8
+  LUA_INT_RANGE = 8
 };
 typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
   unsigned flags;
-  unsigned first;  /* first directly indexed rank, or LUA_IHASH_PROBED */
+  unsigned first;  /* direct rank, range suffix, or LUA_IHASH_PROBED */
   lua_Unsigned base;  /* the key window, or the aligned key of a page */
   uint64_t slots[];
 } LuaIntHash;
@@ -340,15 +340,28 @@ l_sinline lua_Unsigned luaH_intbase (lua_Integer key) {
 }
 
 #define LUA_INTBASE_RANGE cast(lua_Unsigned, 1)
+enum { LUA_INT_HINT_STRIDE_SHIFT = 1, LUA_INT_HINT_RESIDUE_SHIFT = 5 };
 
 l_sinline int luaH_intkey (lua_Unsigned base, lua_Integer key) {
-  return luaH_intcandidate(key) && luaH_intbase(key) == (base & ~LUA_INTBASE_RANGE);
+  return luaH_intcandidate(key) &&
+    luaH_intbase(key) == (base & ~cast(lua_Unsigned, UINT32_MAX));
+}
+
+l_sinline unsigned luaH_intstride (unsigned hint) {
+  return (hint >> LUA_INT_HINT_STRIDE_SHIFT) & 15u;
+}
+
+/* A matching suffix contributes no bits to the direct slot index. */
+l_sinline unsigned luaH_intstridehint (lua_Unsigned layout, lua_Integer key) {
+  unsigned hint = cast_uint(layout) & ~cast_uint(LUA_INTBASE_RANGE);
+  unsigned mask = (1u << luaH_intstride(hint)) - 1;
+  return (cast_uint(key) & mask) == (hint >> LUA_INT_HINT_RESIDUE_SHIFT) ? hint : 0;
 }
 
 l_sinline lua_Integer luaH_intkeyof (const LuaIntHash *hash, uint64_t word) {
   if (hash->flags & LUA_INT_PAGE)
     return l_castU2S(hash->base + (word & (LUA_INT_PAGE_SIZE - 1)));
-  if (hash->flags & LUA_INT_HASHED)
+  if (hash->flags & LUA_INT_RANGE)
     return l_castU2S(hash->base + (word & (LUA_INT_RANGE_SIZE - 1)));
   return l_castU2S(hash->base + l_castS2U(cast(int32_t, word)));
 }
@@ -425,7 +438,7 @@ l_sinline lua_Unsigned luaH_intrangebase (lua_Integer key) {
 }
 
 l_sinline lua_Unsigned luaH_intleafbase (const LuaIntHash *root, lua_Integer key) {
-  return (root->flags & LUA_INT_HASHED) ? luaH_intrangebase(key) : luaH_intpagebase(key);
+  return (root->flags & LUA_INT_RANGE) ? luaH_intrangebase(key) : luaH_intpagebase(key);
 }
 
 l_sinline unsigned luaH_intpageoffset (lua_Integer key) {
@@ -476,7 +489,7 @@ l_sinline LuaIntHash *luaH_intleaf (LuaIntHash *root, lua_Integer key) {
 
 l_sinline unsigned luaH_intstridebits (const LuaIntHash *root) {
   /* A full range can require two cells of capacity per key. */
-  return (root->flags & LUA_INT_HASHED) ? LUA_INT_RANGE_SHIFT + 1 :
+  return (root->flags & LUA_INT_RANGE) ? LUA_INT_RANGE_SHIFT + 1 :
     LUA_SPARSE_SHARD_SHIFT;
 }
 
@@ -515,10 +528,22 @@ l_sinline LuaIntHash *luaH_intleafat (LuaIntHash *root, lua_Unsigned offset,
 ** probe. Only growth can discard a tombstone. */
 l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
                                     uint64_t *word) {
-  unsigned rank = hash->flags & LUA_INT_HASHED ? luaH_intmix(key) :
-    (hash->flags & LUA_INT_PAGE ? luaH_intpageoffset(key) : luaH_intrank(key));
-  if (luaH_intdirect(hash)) {
-    unsigned index = rank - hash->first;
+  unsigned rank, first = hash->first;
+  if (hash->flags & LUA_INT_RANGE) {
+    if (first == LUA_IHASH_PROBED)
+      rank = luaH_intmix(key);
+    else if (luaH_intstridehint(first, key) == 0) {
+      *word = 0;
+      return NULL;
+    }
+    else {
+      rank = (cast_uint(key) & (LUA_INT_RANGE_SIZE - 1)) >> luaH_intstride(first);
+      first = 0;
+    }
+  }
+  else rank = (hash->flags & LUA_INT_PAGE) ? luaH_intpageoffset(key) : luaH_intrank(key);
+  if (first != LUA_IHASH_PROBED) {
+    unsigned index = rank - first;
     if (index < hash->size) {
       uint64_t *slot = &hash->slots[index];
       *word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -528,7 +553,7 @@ l_sinline uint64_t *luaH_intprobe (LuaIntHash *hash, lua_Integer key,
     }
   }
   else {
-    unsigned i, index = hash->flags & LUA_INT_HASHED
+    unsigned i, index = hash->flags & LUA_INT_RANGE
       ? rank & (hash->size - 1) : luaH_intbucket(hash->size, rank);
     for (i = 0; i < hash->size; ++i) {
       uint64_t *slot = &hash->slots[index];
@@ -567,7 +592,7 @@ typedef struct LuaHashPart {
 
 typedef struct LuaHashDirectory {
   LuaHashPart parts[LUA_HASH_PARTS - 1];
-  lua_Unsigned intbase;  /* immutable integer window and range flag */
+  lua_Unsigned intbase;  /* immutable integer window and range layout */
   LuaIntHash *integers[];  /* absent from the registry directory */
 } LuaHashDirectory;
 _Static_assert(_Alignof(LuaHashDirectory) >= 8, "hash directory image tags");

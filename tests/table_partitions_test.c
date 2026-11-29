@@ -1136,7 +1136,7 @@ static void check_sparse_integer_ranges(lua_State *L) {
 }
 
 static void check_isolated_integer_ranges(lua_State *L) {
-  const lua_Integer base = (lua_Integer)1 << 40;
+  const lua_Integer base = ((lua_Integer)1 << 40) + 29;
   const int count = 4096;
   lua_newtable(L);
   int index = lua_gettop(L);
@@ -1150,6 +1150,10 @@ static void check_isolated_integer_ranges(lua_State *L) {
   for (int i = 2; i <= count; ++i)
     put(writer, base + (i % 2 == 0 ? i : -i) * 256, i);
   reject_at(L, index, base + ((lua_Integer)1 << 28), 1);
+  /* A different suffix expands this range without changing its keys. */
+  reject_at(L, index, base + 1, 1);
+  lua_pushinteger(L, 7);
+  lua_rawseti(L, index, base + 1);
   lua_pushliteral(L, "sentinel");
   lua_pushinteger(L, count);
   lua_rawset(L, index);
@@ -1167,8 +1171,10 @@ static void check_isolated_integer_ranges(lua_State *L) {
     if (lua_isinteger(L, -2)) {
       lua_Integer delta = lua_tointeger(L, -2) - base;
       int i = (int)(delta / 256);
-      require(delta % 256 == 0 && i >= -count && i <= count);
-      if (i == -1) {
+      require(delta == 1 || (delta % 256 == 0 && i >= -count && i <= count));
+      if (delta == 1) {
+        require(lua_tointeger(L, -1) == 7);
+      } else if (i == -1) {
         require(lua_getfield(L, -1, "proof") == LUA_TNUMBER);
         require(lua_tointeger(L, -1) == 42);
         lua_pop(L, 1);
@@ -1186,7 +1192,7 @@ static void check_isolated_integer_ranges(lua_State *L) {
     lua_rawset(L, index);
     ++entries;
   }
-  require(entries == count + 1 && lua_rawlen(L, index) == 0);
+  require(entries == count + 2 && lua_rawlen(L, index) == 0);
   lua_settop(L, index - 1);
 }
 
