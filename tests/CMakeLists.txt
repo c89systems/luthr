@@ -66,7 +66,7 @@ luthr_test_program(native_loop_test native_loop_test.c)
 set_target_properties(native_loop_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_loop_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(native_loop_test PRIVATE luthr_static)
-target_link_options(native_loop_test PRIVATE -Wl,--wrap=mprotect -Wl,--wrap=luaH_claimwriter)
+target_link_options(native_loop_test PRIVATE -Wl,--wrap=mprotect -Wl,--wrap=luaH_claimwriter -Wl,--wrap=luaX_poll)
 foreach(case IN ITEMS serial denied incremental generational cancel native_fields native_callbacks native_calls native_capture_race native_append_incremental native_append_generational native_owner_incremental native_owner_generational native_results_incremental native_results_generational lua_calls_incremental lua_calls_generational owned_row_fields_incremental owned_row_fields_generational indexed_incremental indexed_generational shared_hash_incremental shared_hash_generational shared_array_incremental shared_array_generational mixed_table_incremental mixed_table_generational)
   add_test(NAME native_loop_${case} COMMAND native_loop_test ${case})
   set_tests_properties(native_loop_${case}

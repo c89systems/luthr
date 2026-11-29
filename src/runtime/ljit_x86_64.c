@@ -14,7 +14,8 @@
 #include "ltask.h"
 #include "lvm.h"
 
-/* r12 = frame, r13 = Lua registers, r14 = thread, ebx = side-exit PC.
+/* r12 = frame, r13 = Lua registers, r14 = thread, r15d = poll budget,
+** ebx = side-exit PC.
 ** Generated code uses the interpreter's publication protocol for shared
 ** cell reads and its C accessors for operations with barriers. */
 typedef struct Emitter {
@@ -22,7 +23,7 @@ typedef struct Emitter {
   unsigned char *exits[384];
   unsigned nexits;
   unsigned array_borrows;
-  int failed, table_writes, array_batch;
+  int failed, table_writes, array_batch, iteration_budget;
 } Emitter;
 
 typedef struct LoopBorrows {
@@ -142,16 +143,28 @@ static void opcodepc (Emitter *e, unsigned offset) {
   word(e, offset);
 }
 
-static void beginstep (Emitter *e, unsigned offset) {
-  opcodepc(e, offset);
-  emit(e, 0x41, 0x83, 0xbe);  /* cmp dword [r14 + poll_remaining], 1 */
-  word(e, offsetof(lua_State, poll_remaining));
-  emit(e, 1);
+static void checkbudget (Emitter *e, unsigned instructions) {
+  _Static_assert(LUA_LOOP_MAX_WORDS <= INT8_MAX, "loop budget fits an immediate");
+  emit(e, 0x41, 0x83, 0xff, instructions);  /* cmp r15d, work */
   exitif(e, BE);
 }
 
+static void beginstep (Emitter *e, unsigned offset) {
+  opcodepc(e, offset);
+  if (!e->iteration_budget) checkbudget(e, 1);
+}
+
 static void charge (Emitter *e) {
-  emit(e, 0x41, 0xff, 0x8e);  /* dec dword [r14 + poll_remaining] */
+  emit(e, 0x41, 0xff, 0xcf);  /* dec r15d */
+}
+
+static void loadbudget (Emitter *e) {
+  emit(e, 0x45, 0x8b, 0xbe);  /* mov r15d, [r14 + poll_remaining] */
+  word(e, offsetof(lua_State, poll_remaining));
+}
+
+static void savebudget (Emitter *e) {
+  emit(e, 0x45, 0x89, 0xbe);  /* mov [r14 + poll_remaining], r15d */
   word(e, offsetof(lua_State, poll_remaining));
 }
 
@@ -425,7 +438,7 @@ static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
 }
 
 /* The store batch cannot stay live during a contended upvalue load. */
-static int getbatchupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
+static int tryloopupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return readcapture(frame->thread, frame->closure, dst, index);
 }
 
@@ -533,9 +546,23 @@ static void argument (Emitter *e, unsigned reg, unsigned index) {
   word(e, slot(index));
 }
 
+/* Emit a call to a helper that neither uses nor changes the poll budget. */
 static void call (Emitter *e, uintptr_t target, int guarded) {
   immediate(e, 0, target);
   emit(e, 0xff, 0xd0);  /* call rax */
+  if (guarded) {
+    emit(e, 0x85, 0xc0);  /* test eax, eax */
+    exitif(e, EQUAL);
+  }
+}
+
+/* An interpreter helper can charge work, request a poll, or unwind. Both
+** the helper and any side exit must see the current counter. */
+static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+void budgetcall (Emitter *e, uintptr_t target, int guarded) {
+  savebudget(e);
+  call(e, target, 0);
+  loadbudget(e);
   if (guarded) {
     emit(e, 0x85, 0xc0);  /* test eax, eax */
     exitif(e, EQUAL);
@@ -601,7 +628,8 @@ void readupval (Emitter *e, unsigned a, unsigned b) {
   emit(e, 0x4c, 0x89, 0xe7);        /* rdi = frame */
   argument(e, 6, a);
   indexarg(e, 2, b);
-  call(e, cast(uintptr_t, e->array_batch ? getbatchupval : getupval), 1);
+  if (e->iteration_budget) call(e, cast(uintptr_t, tryloopupval), 1);
+  else budgetcall(e, cast(uintptr_t, getupval), 1);
   linkbranch(e, done, e->next);
 }
 
@@ -750,7 +778,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       argument(e, 6, a);          /* rsi = destination */
       indexarg(e, 2, b);          /* edx = upvalue number */
       immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
-      call(e, cast(uintptr_t, gettabup), 1);
+      budgetcall(e, cast(uintptr_t, gettabup), 1);
       break;
     default:
       emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
@@ -808,7 +836,7 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
 #else
   emit(e, 0x45, 0x31, 0xc0);  /* xor r8d, r8d */
 #endif
-  call(e, cast(uintptr_t, luaD_loopfieldmethod), 1);
+  budgetcall(e, cast(uintptr_t, luaD_loopfieldmethod), 1);
   loadbase(e);
   opcodepc(e, pc + 1);
   exitif(e, NEGATIVE);         /* the completed call set a trap */
@@ -818,7 +846,7 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
   argument(e, 6, a);          /* rsi = destination */
   argument(e, 2, b);          /* rdx = receiver */
   immediate(e, 1, cast(uintptr_t, &p->k[c]));
-  call(e, cast(uintptr_t, getfieldormethod), 1);
+  budgetcall(e, cast(uintptr_t, getfieldormethod), 1);
   charge(e);
   linkbranch(e, done, e->next);
 }
@@ -831,7 +859,7 @@ static unsigned char *readownedrowfield (Emitter *e, const Proto *p,
   argument(e, 1, c);          /* rcx = array index */
   immediate(e, 8, cast(uintptr_t, tsvalue(&p->k[GETARG_C(field)])));
   argument(e, 9, GETARG_A(field));
-  call(e, cast(uintptr_t, getownedrowfield), 0);
+  budgetcall(e, cast(uintptr_t, getownedrowfield), 0);
   emit(e, 0x85, 0xc0);  /* test eax, eax */
   return branch(e, NOT_EQUAL);
 }
@@ -846,7 +874,7 @@ static void writefield (Emitter *e, const Proto *p, int pc,
   emit(e, 0x41, 0xb8);  /* r8d = optional constructor field */
   word(e, cast_uint(luaV_recordfield(p, pc)));
   emit(e, 0x49, 0x89, 0xe1);  /* r9 = borrowed hash record at rsp */
-  call(e, cast(uintptr_t, setfield), 1);
+  budgetcall(e, cast(uintptr_t, setfield), 1);
 }
 
 static __attribute__((noinline, cold, section(".text.luthr_codegen")))
@@ -922,10 +950,12 @@ static void entryframe (Emitter *e) {
   emit(e, 0x4d, 0x8b, 0xb4, 0x24);  /* mov r14, [r12 + thread] */
   word(e, offsetof(LuaLoopFrame, thread));
   loadbase(e);
+  loadbudget(e);
 }
 
 static __attribute__((noinline, cold, section(".text.luthr_codegen")))
 void leaveframe (Emitter *e) {
+  savebudget(e);
   if (e->array_batch) {
     unsigned char *unclaimed;
     emit(e, 0x48, 0x83, 0xbc, 0x24);  /* cmp qword [rsp + array_table], 0 */
@@ -1061,9 +1091,10 @@ static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
 #endif
 
 
-/* A batch can use nonparking lookup helpers. New opcodes must opt in before
-** their generated code can run with a writer admitted. */
-static int arraybatchop (OpCode op) {
+/* These opcodes can run with a writer admitted and space for a whole
+** iteration reserved. Lookups are nonparking. A slow store has a budget
+** checkpoint of its own because the write barrier can request a poll. */
+static int boundedloopop (OpCode op) {
   switch (op) {
     case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
     case OP_LOADTRUE: case OP_LOADFALSE: case OP_LFALSESKIP:
@@ -1095,8 +1126,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
     if (op == OP_GETTABLE || op == OP_SETTABLE) ++e.array_borrows;
     array_writes |= op == OP_SETTABLE;
-    can_park |= !arraybatchop(op);
+    can_park |= !boundedloopop(op);
   }
+  e.iteration_budget = !can_park;
   e.array_batch = array_writes && !can_park;
   entryframe(&e);
   opcodepc(&e, 0);
@@ -1104,6 +1136,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   loop = e.next;
   opcodepc(&e, 0);
   checkhooks(&e);
+  if (e.iteration_budget) checkbudget(&e, site->words);
   for (pc = 0; pc <= last; pc++) {
     Instruction ins = body[pc];
     OpCode op = GET_OPCODE(ins);
@@ -1180,8 +1213,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         indexarg(&e, 2, pc);
         if (publish != 0) immediate(&e, 1, publish);
         else emit(&e, 0x31, 0xc9);  /* rcx = optional argument publisher */
-        call(&e, cast(uintptr_t, b != 0 && c == 1 ? luaD_tryloopcall
-                                                 : luaD_tryloopresults), 1);
+        budgetcall(&e, cast(uintptr_t, b != 0 && c == 1 ? luaD_tryloopcall
+                                                       : luaD_tryloopresults), 1);
         loadbase(&e);
         opcodepc(&e, pc + 1);
         exitif(&e, NEGATIVE);
@@ -1218,8 +1251,12 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         else argument(&e, 1, c);
         emit(&e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
         arrayborrowarg(&e, array_site++);
-        call(&e, e.array_batch ? cast(uintptr_t, setbatchindex) :
-                                cast(uintptr_t, setindex), 1);
+        budgetcall(&e, e.array_batch ? cast(uintptr_t, setbatchindex) :
+                                      cast(uintptr_t, setindex), 1);
+        if (e.iteration_budget) {
+          opcodepc(&e, pc + 1);
+          checkbudget(&e, last - pc);
+        }
         if (done != NULL) linkbranch(&e, done, e.next);
         continue;  /* either store path charges the instruction */
       }
@@ -1229,7 +1266,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         opcodepc(&e, pc + 2);
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         indexarg(&e, 6, pc);
-        call(&e, cast(uintptr_t, luaV_loopnewtable), 1);
+        budgetcall(&e, cast(uintptr_t, luaV_loopnewtable), 1);
         loadbase(&e);
         pc++;  /* the helper consumes EXTRAARG */
         continue;
@@ -1332,8 +1369,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   emit(&e, 0x49, 0x89, 0xfe);  /* r14 = thread */
   emit(&e, 0x49, 0x89, 0xf5);  /* r13 = base */
   emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure */
-  emit(&e, 0x45, 0x8b, 0xbe);  /* mov r15d, [r14 + poll_remaining] */
-  word(&e, offsetof(lua_State, poll_remaining));
+  loadbudget(&e);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
     OpCode op = GET_OPCODE(ins);
@@ -1358,7 +1394,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_LFALSESKIP:
         checkhooks(&e);
         storetag(&e, a, LUA_VFALSE);
-        emit(&e, 0x41, 0xff, 0xcf);
+        charge(&e);
         jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
         continue;
       case OP_GETUPVAL: case OP_SETUPVAL: case OP_GETTABUP:
@@ -1414,7 +1450,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_JMP: {
         unsigned target = cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins));
         checkhooks(&e);
-        emit(&e, 0x41, 0xff, 0xcf);  /* dec r15d */
+        charge(&e);
         jumps[njumps++] = (NativeJump){branch(&e, 0), target};
         continue;
       }
@@ -1431,11 +1467,11 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           call(&e, cast(uintptr_t, comparevalues), 0);
           emit(&e, 0x85, 0xc0);
           exitif(&e, NEGATIVE);
-          emit(&e, 0x41, 0xff, 0xcf);
+          charge(&e);
           emit(&e, 0x85, 0xc0);
           jumps[njumps++] = (NativeJump){branch(&e, NOT_EQUAL), equal};
         } else {
-          emit(&e, 0x41, 0xff, 0xcf);
+          charge(&e);
           comparetag(&e, a, LUA_VNIL);
           jumps[njumps++] = (NativeJump){branch(&e, EQUAL), equal};
           if (op == OP_TEST) {
@@ -1449,14 +1485,12 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       }
       default: return 0;
     }
-    emit(&e, 0x41, 0xff, 0xcf);
+    charge(&e);
   }
   for (pc = 0; pc < njumps; pc++)
     linkbranch(&e, jumps[pc].patch, labels[jumps[pc].target]);
   for (pc = 0; pc < e.nexits; pc++)
     linkbranch(&e, e.exits[pc], e.next);
-  emit(&e, 0x45, 0x89, 0xbe);  /* mov [r14 + poll_remaining], r15d */
-  word(&e, offsetof(lua_State, poll_remaining));
   leaveframe(&e);
   return !e.failed;
 }

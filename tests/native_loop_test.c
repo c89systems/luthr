@@ -2,6 +2,7 @@
 #include "lauxlib.h"
 #include "ljit.h"
 #include "lscheduler.h"
+#include "ltable.h"
 #include "lualib.h"
 
 #include <errno.h>
@@ -26,8 +27,24 @@ static int deny_execute;
 static struct {
   lua_State *writer;
   Table *table;
-  int claimed;
+  int claimed, request_poll;
+  lua_Integer first, second;
 } batch;
+
+static lua_Integer packed_value(Table *table, unsigned index) {
+  return luaH_partintload(luaH_integercell(luaH_array(table), index));
+}
+
+void __real_luaX_poll(lua_State *);
+void __wrap_luaX_poll(lua_State *L) {
+  if (L == batch.writer && batch.request_poll &&
+      __atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE) == 1) {
+    require(packed_value(batch.table, 0) == batch.first + 1);
+    require(packed_value(batch.table, 1) == batch.second);
+    __atomic_store_n(&batch.claimed, 2, __ATOMIC_RELEASE);
+  }
+  __real_luaX_poll(L);
+}
 
 LuaTableWriter *__real_luaH_claimwriter(lua_State *, Table *, const void *,
                                         uint64_t);
@@ -37,8 +54,15 @@ LuaTableWriter *__wrap_luaH_claimwriter(lua_State *L, Table *table,
   if (writer != NULL && L == batch.writer && table == batch.table &&
       !__atomic_load_n(&batch.claimed, __ATOMIC_RELAXED)) {
     __atomic_store_n(&batch.claimed, 1, __ATOMIC_RELEASE);
-    while (!luaA_lockwatched(&table->access))
-      sched_yield();
+    if (batch.request_poll) {
+      batch.first = packed_value(table, 0);
+      batch.second = packed_value(table, 1);
+      /* The successful store consumes one word. Poll before the next one. */
+      L->poll_remaining = 2;
+    } else {
+      while (!luaA_lockwatched(&table->access))
+        sched_yield();
+    }
   }
   return writer;
 }
@@ -400,6 +424,35 @@ static void check_array_batch(lua_State *L) {
     require(lua_tointeger(L, -1) == i * 2 + (i == hole));
     lua_pop(L, 1);
   }
+
+  lua_pushnil(L);
+  require(lua_setmetatable(L, 1));
+  writer = lua_newthread(L);
+  require(luaL_dostring(L, "return function(t,n,a,b) "
+                           "for i=1,n do t[a]=t[a]+1; t[b]=t[b]+1 end end") ==
+          LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, cells);
+  lua_pushinteger(writer, 1);
+  lua_pushinteger(writer, 2);
+  lua_gc(L, LUA_GCSTOP);
+  batch.writer = writer;
+  batch.table = (Table *)lua_topointer(L, 1);
+  batch.request_poll = 1;
+  __atomic_store_n(&batch.claimed, 0, __ATOMIC_RELAXED);
+  require(lua_resume(writer, L, 4, &results) == LUA_OK && results == 0);
+  require(__atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE) == 2);
+  batch.writer = NULL;
+  batch.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  require(lua_rawgeti(L, 1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 2 + cells);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, 1, 2) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 4 + cells);
+  lua_pop(L, 1);
 }
 
 static void check_mixed_table_loop(lua_State *L) {
