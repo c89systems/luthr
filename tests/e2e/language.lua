@@ -155,6 +155,36 @@ do
 end
 
 do
+  local function identity(value) return value end
+  local function empty() end
+  local function choose(value, increment)
+    if increment then return value + 3 end
+    return value
+  end
+  local seen = 0
+  local object = setmetatable({}, {__add=function(self, amount)
+    assert(amount == 3)
+    seen = seen + 1
+    return self
+  end})
+  local first, second = identity(object)
+  assert(first == object and second == nil and identity() == nil)
+  assert(select('#', identity(object)) == 1 and select('#', empty()) == 0)
+  local sum = 0
+  for i = 1, 200 do sum = sum + choose(i, true) end
+  assert(sum == 20700 and choose(object, false) == object and seen == 0)
+  assert(choose(object, true) == object and seen == 1)
+  debug.sethook(function(event)
+    if event == 'call' and debug.getinfo(2, 'f').func == choose then
+      assert(debug.setlocal(2, 1, 40))
+    end
+  end, 'c')
+  local hooked = choose(1, true)
+  debug.sethook()
+  assert(hooked == 43)
+end
+
+do
   local function fixed(first, last)
     return {first, nil, last, name='list'}
   end

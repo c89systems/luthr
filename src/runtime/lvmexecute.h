@@ -468,6 +468,10 @@
           LClosure *closure = clLvalue(s2v(ra));
           const Proto *callee = closure->p;
           int fsize = callee->maxstacksize;
+          if (callee->scalar_ticks != 0 && !trap &&
+              luaD_tryscalarlua(L, ra, callee, b - 1, nresults)) {
+            vmbreak;
+          }
           if (ci->next != NULL && b > callee->numparams &&
               L->stack_last.p - L->top.p > fsize) {
             ci = luaD_initframe(L, ci->next, ra, GETARG_C(i), ra + 1 + fsize);

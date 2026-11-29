@@ -1407,6 +1407,17 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
   StkId top = inputs != 0 ? func + inputs : L->top.p;
   NativeStackContext *context;
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
+  if (ttisLclosure(s2v(func))) {
+    const Proto *p = clLvalue(s2v(func))->p;
+    StkId slot;
+    if (p->scalar_ticks == 0 || frame->detached != NULL ||
+        L->poll_remaining <= p->scalar_ticks + 1u ||
+        !luaD_tryscalarlua(L, func, p, cast_int(top - func) - 1,
+                           cast_int(results) - 1)) return 0;
+    --L->poll_remaining;
+    for (slot = L->top.p; slot < frame->call->top.p; slot++) setnilvalue2s(slot);
+    return 1;
+  }
   if (checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_ASSERT) {
     ptrdiff_t nargs = top - (func + 1);
     if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||
@@ -2315,6 +2326,35 @@ l_sinline int runscalar (lua_State *L, StkId args, const Proto *p,
   return scalarbody(L, args, p, scratch, ticks);
 }
 
+l_sinline void scalarresults (lua_State *L, StkId func, const TValue *value,
+                               int count, int wanted, unsigned ticks) {
+  int i;
+  if (wanted == LUA_MULTRET) wanted = count;
+  if (wanted > 0 && count != 0) { setobj2s(L, func, value); }
+  for (i = count; i < wanted; i++) setnilvalue2s(func + i);
+  L->top.p = func + wanted;
+  L->poll_remaining -= ticks;
+}
+
+int luaD_tryscalarlua (lua_State *L, StkId func, const Proto *p,
+                       int nargs, int wanted) {
+  CallInfo *caller = L->ci;
+  TValue result;
+  const TValue *value;
+  unsigned ticks = p->scalar_ticks;
+  int count;
+  lua_assert(ticks != 0 && isLuacode(caller));
+  if (nargs < p->numparams || L->poll_remaining <= ticks || caller->next == NULL ||
+      L->stack_last.p - (func + nargs + 1) <= p->maxstacksize ||
+      caller->u.l.trap || gethookmask(L) || L->policy != NULL ||
+      luaTK_hasstops(L) || capturesfrom(L, func)) return 0;
+  count = runscalar(L, func + 1, p, &result, &value, &ticks);
+  if (count < 0 || gethookmask(L) || caller->u.l.trap || luaTK_hasstops(L))
+    return 0;
+  scalarresults(L, func, value, count, wanted, ticks);
+  return 1;
+}
+
 /* No arguments move and no protection record is needed until the function
 ** takes a path that can call, raise or yield. */
 static int scalarprotected (lua_State *L, StkId func, int nargs, int handler,
@@ -2385,7 +2425,7 @@ int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p, int nargs,
   TValue result;
   const TValue *value;
   unsigned ticks = p->scalar_ticks;
-  int i, count;
+  int count;
   lua_assert(p->scalar_ticks != 0);
   if (nargs < p->numparams || L->poll_remaining <= p->scalar_ticks ||
       gethookmask(L) ||
@@ -2412,11 +2452,7 @@ int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p, int nargs,
         luaCP_exhausted(L))) ||
       (luaTK_hasstops(L) && luaTK_pendingon(L, context->execution) != NULL))
     return 0;
-  if (wanted == LUA_MULTRET) wanted = count;
-  if (wanted > 0 && count != 0) { setobj2s(L, func, value); }
-  for (i = count; i < wanted; i++) setnilvalue2s(func + i);
-  L->top.p = func + wanted;
-  L->poll_remaining -= ticks;
+  scalarresults(L, func, value, count, wanted, ticks);
   return 1;
 }
 
