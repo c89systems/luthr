@@ -1,3 +1,4 @@
+#include "laccess.h"
 #include "lauxlib.h"
 #include "ljit.h"
 #include "lscheduler.h"
@@ -21,6 +22,26 @@
 
 static unsigned executable_requests;
 static int deny_execute;
+
+static struct {
+  lua_State *writer;
+  Table *table;
+  int claimed;
+} batch;
+
+LuaTableWriter *__real_luaH_claimwriter(lua_State *, Table *, const void *,
+                                        uint64_t);
+LuaTableWriter *__wrap_luaH_claimwriter(lua_State *L, Table *table,
+                                        const void *slot, uint64_t layout) {
+  LuaTableWriter *writer = __real_luaH_claimwriter(L, table, slot, layout);
+  if (writer != NULL && L == batch.writer && table == batch.table &&
+      !__atomic_load_n(&batch.claimed, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&batch.claimed, 1, __ATOMIC_RELEASE);
+    while (!luaA_lockwatched(&table->access))
+      sched_yield();
+  }
+  return writer;
+}
 
 int __real_mprotect(void *, size_t, int);
 int __wrap_mprotect(void *memory, size_t bytes, int protection) {
@@ -327,6 +348,58 @@ static void check_shared_array_loop(lua_State *L) {
   require(lua_rawgeti(L, 1, ARRAY_PREFIX + 451) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == LUA_MININTEGER + 226);
   require(lua_rawlen(L, 1) == ARRAY_PREFIX + ARRAY_STEPS);
+}
+
+static void *install_array_batch_metatable(void *thread) {
+  lua_State *L = thread;
+  while (!__atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE))
+    sched_yield();
+  require(lua_setmetatable(L, 1));
+  return NULL;
+}
+
+static void check_array_batch(lua_State *L) {
+  enum { cells = 1024, hole = 1000 };
+  pthread_t setup;
+  lua_State *writer, *layout;
+  int results;
+  lua_settop(L, 0);
+  lua_createtable(L, cells, 0);
+  for (int i = 1; i <= cells; ++i) {
+    if (i == hole)
+      continue;
+    lua_pushinteger(L, 0);
+    lua_rawseti(L, 1, i);
+  }
+  writer = lua_newthread(L);
+  layout = lua_newthread(L);
+  require(luaL_dostring(L, "return function(t,n) "
+                           "for i=1,n do t[i]=i*2 end end") == LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, cells);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, layout, 1);
+  require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                           "assert(k==1000); rawset(t,k,v+1) end}") == LUA_OK);
+  lua_xmove(L, layout, 1);
+  lua_gc(L, LUA_GCSTOP);
+  batch.writer = writer;
+  batch.table = (Table *)lua_topointer(L, 1);
+  require(pthread_create(&setup, NULL, install_array_batch_metatable, layout) ==
+          0);
+  require(lua_resume(writer, L, 2, &results) == LUA_OK && results == 0);
+  require(pthread_join(setup, NULL) == 0);
+  batch.writer = NULL;
+  batch.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= cells; ++i) {
+    require(lua_rawgeti(L, 1, i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i * 2 + (i == hole));
+    lua_pop(L, 1);
+  }
 }
 
 static void check_mixed_table_loop(lua_State *L) {
@@ -1445,6 +1518,7 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC
                                                                : LUA_GCGEN);
     check_shared_array_loop(L);
+    check_array_batch(L);
   } else if (strcmp(argv[1], "mixed_table_incremental") == 0 ||
              strcmp(argv[1], "mixed_table_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC

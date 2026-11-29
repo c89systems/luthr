@@ -22,8 +22,15 @@ typedef struct Emitter {
   unsigned char *exits[384];
   unsigned nexits;
   unsigned array_borrows;
-  int failed, table_writes;
+  int failed, table_writes, array_batch;
 } Emitter;
+
+typedef struct LoopBorrows {
+  LuaHashBorrow hash;
+  Table *array_table;
+  LuaTableWriter *array_writer;
+  LuaArrayBorrow arrays[];
+} LoopBorrows;
 
 typedef struct NativeJump {
   unsigned char *patch;
@@ -417,6 +424,11 @@ static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return 1;
 }
 
+/* The store batch cannot stay live during a contended upvalue load. */
+static int getbatchupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
+  return readcapture(frame->thread, frame->closure, dst, index);
+}
+
 static int comparevalues (const TValue *left, const TValue *right);
 
 #if !defined(HARDSTACKTESTS)
@@ -473,6 +485,45 @@ static int setindex (lua_State *L, const TValue *receiver, const TValue *key,
   }
   if (L->poll_remaining == budget - 1) L->poll_remaining = budget;
   return 0;
+}
+
+static void endarraybatch (lua_State *L, LoopBorrows *borrows) {
+  if (borrows->array_table != NULL) {
+    luaH_releasewriter(L, borrows->array_table, borrows->array_writer);
+    borrows->array_table = NULL;
+  }
+}
+
+/* A packed slot has no separate tag or collector edge. Layout owners drain
+** admitted writers before moving cells or changing the metatable. Once
+** admitted with no metatable, concurrent scalar stores can publish directly. */
+static int setbatchindex (lua_State *L, const TValue *receiver, const TValue *key,
+                          TValue *value, LoopBorrows *borrows, LuaArrayBorrow *array) {
+  if (ttistable(receiver) && ttisinteger(key) && ivalue(key) > 0 &&
+      luaH_arrayintfits(value)) {
+    Table *table = hvalue(receiver);
+    Value *cell = borrowedarraycell(table, ivalue(key), array);
+    if (cell != NULL && luaH_sharedwriteallowed(L, table)) {
+      if (borrows->array_table != table) {
+        endarraybatch(L, borrows);
+        if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL) {
+          LuaTableWriter *writer = luaH_claimwriter(L, table, borrows, array->layout);
+          if (writer != NULL) {
+            lua_assert(__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL);
+            borrows->array_writer = writer;
+            borrows->array_table = table;
+          }
+        }
+      }
+      if (borrows->array_table == table) {
+        __atomic_store_n(&cell->i, ivalue(value), __ATOMIC_RELEASE);
+        --L->poll_remaining;
+        return 1;
+      }
+    }
+  }
+  endarraybatch(L, borrows);
+  return setindex(L, receiver, key, value, &borrows->hash, array);
 }
 
 
@@ -550,12 +601,12 @@ void readupval (Emitter *e, unsigned a, unsigned b) {
   emit(e, 0x4c, 0x89, 0xe7);        /* rdi = frame */
   argument(e, 6, a);
   indexarg(e, 2, b);
-  call(e, cast(uintptr_t, getupval), 1);
+  call(e, cast(uintptr_t, e->array_batch ? getbatchupval : getupval), 1);
   linkbranch(e, done, e->next);
 }
 
 static unsigned arrayborrowoffset (unsigned site) {
-  return sizeof(LuaHashBorrow) + site * sizeof(LuaArrayBorrow);
+  return offsetof(LoopBorrows, arrays) + site * sizeof(LuaArrayBorrow);
 }
 
 static void arrayborrowarg (Emitter *e, unsigned site) {
@@ -566,11 +617,12 @@ static void arrayborrowarg (Emitter *e, unsigned site) {
 /* Fast hits use the same layout, collector, and sentinel checks as the C
 ** accessor. x86-64 loads provide acquire ordering, and the locked compare
 ** cannot overwrite a cell a concurrent layout change has sealed or frozen. */
-static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
+static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
                                      unsigned key, unsigned value, int write,
                                      const TValue *constant) {
   unsigned borrow = arrayborrowoffset(site);
-  unsigned char *misses[11], **miss = misses, *linear, *done;
+  unsigned char *misses[11], **miss = misses, *admitted = NULL, *linear, *done;
   _Static_assert(sizeof(Value) == 8, "packed cells are addressed by qword");
   _Static_assert(LUA_ARRAY_LANES == 8, "the packed prefix swaps two three-bit fields");
   _Static_assert(LUA_TABLE_WRITER_GROUP_MASK < INT32_MAX,
@@ -606,6 +658,14 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   emit(e, 0x48, 0xf7, 0xc1);  /* test rcx, sign-extended layout mask */
   word(e, ~cast_uint(LUA_TABLE_WRITER_GROUP_MASK));
   *miss++ = branch(e, NOT_EQUAL);
+  if (e->array_batch) {
+    /* An admitted writer keeps the strong layout in place. A stop can
+    ** finish only after this bounded burst leaves admission. */
+    emit(e, 0x4c, 0x8b, 0x94, 0x24);  /* mov r10, [rsp + array_table] */
+    word(e, offsetof(LoopBorrows, array_table));
+    emit(e, 0x4c, 0x39, 0xd6);  /* cmp rsi, r10 */
+    admitted = branch(e, EQUAL);
+  }
   emit(e, 0x49, 0x8b, 0x8e);  /* mov rcx, [r14 + global] */
   word(e, offsetof(lua_State, l_G));
   emit(e, 0x48, 0xf7, 0x81);  /* test qword [rcx + world.control], imm32 */
@@ -618,6 +678,7 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
     emit(e, LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES);
     *miss++ = branch(e, NOT_EQUAL);
   }
+  if (admitted != NULL) linkbranch(e, admitted, e->next);
 
   emit(e, 0x80, 0xbc, 0x24);  /* cmp byte [rsp + borrow.transposed], 0 */
   word(e, borrow + offsetof(LuaArrayBorrow, transposed));
@@ -632,9 +693,9 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   emit(e, 0x48, 0x8b, 0xbc, 0x24);  /* mov rdi, [rsp + borrow.first] */
   word(e, borrow + offsetof(LuaArrayBorrow, first));
   emit(e, 0x48, 0xf7, 0xda);  /* neg rdx */
-  emit(e, 0x48, 0x8b, 0x04, 0xd7);  /* mov rax, [rdi + rdx*8] */
   immediate(e, 8, l_castS2U(LUA_ARRAY_SEALED));
   if (write) {
+    unsigned char *stored = NULL;
     if (constant == NULL) {
       comparetag(e, value, LUA_VNUMINT);
       *miss++ = branch(e, NOT_EQUAL);
@@ -644,6 +705,15 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
       *miss++ = branch(e, LESS_EQUAL);
     }
     else immediate(e, 1, l_castS2U(ivalue(constant)));
+    if (e->array_batch) {
+      unsigned char *unclaimed;
+      emit(e, 0x4c, 0x39, 0xd6);  /* cmp rsi, r10 */
+      unclaimed = branch(e, NOT_EQUAL);
+      emit(e, 0x48, 0x89, 0x0c, 0xd7);  /* mov [rdi + rdx*8], rcx */
+      stored = branch(e, 0);
+      linkbranch(e, unclaimed, e->next);
+    }
+    emit(e, 0x48, 0x8b, 0x04, 0xd7);  /* mov rax, [rdi + rdx*8] */
     emit(e, 0x49, 0xff, 0xc8);  /* dec r8, to LUA_PART_FROZEN */
     emit(e, 0x49, 0x89, 0xc1);  /* mov r9, rax */
     emit(e, 0x4d, 0x29, 0xc1);  /* sub r9, r8 */
@@ -651,9 +721,11 @@ static unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
     *miss++ = branch(e, BE);
     emit(e, 0xf0, 0x48, 0x0f, 0xb1, 0x0c, 0xd7);  /* lock cmpxchg [rdi + rdx*8], rcx */
     *miss++ = branch(e, NOT_EQUAL);
+    if (stored != NULL) linkbranch(e, stored, e->next);
     charge(e);
   }
   else {
+    emit(e, 0x48, 0x8b, 0x04, 0xd7);  /* mov rax, [rdi + rdx*8] */
     emit(e, 0x4c, 0x39, 0xc0);  /* cmp rax, r8 */
     *miss++ = branch(e, LESS_EQUAL);
     storevalue(e, value);
@@ -833,12 +905,18 @@ static void preserveregisters (Emitter *e) {
 
 static void entryframe (Emitter *e) {
   preserveregisters(e);
-  _Static_assert(sizeof(LuaHashBorrow) % 16 == 0 && sizeof(LuaArrayBorrow) % 16 == 0,
+  _Static_assert(offsetof(LoopBorrows, hash) == 0 &&
+                   offsetof(LoopBorrows, arrays) % 16 == 0 &&
+                   sizeof(LuaArrayBorrow) % 16 == 0,
                  "the borrow record must keep call alignment");
   if (e->table_writes) {
     emit(e, 0x48, 0x81, 0xec);  /* sub rsp, size */
     word(e, arrayborrowoffset(e->array_borrows));
     forgettableborrows(e);
+    if (e->array_batch) {
+      emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + array_table], rax (zero) */
+      word(e, offsetof(LoopBorrows, array_table));
+    }
   }
   emit(e, 0x49, 0x89, 0xfc);        /* r12 = frame */
   emit(e, 0x4d, 0x8b, 0xb4, 0x24);  /* mov r14, [r12 + thread] */
@@ -846,7 +924,18 @@ static void entryframe (Emitter *e) {
   loadbase(e);
 }
 
-static void leaveframe (Emitter *e) {
+static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+void leaveframe (Emitter *e) {
+  if (e->array_batch) {
+    unsigned char *unclaimed;
+    emit(e, 0x48, 0x83, 0xbc, 0x24);  /* cmp qword [rsp + array_table], 0 */
+    word(e, offsetof(LoopBorrows, array_table));
+    emit(e, 0);
+    unclaimed = branch(e, EQUAL);
+    emit(e, 0x4c, 0x89, 0xf7, 0x48, 0x89, 0xe6);  /* rdi = thread; rsi = rsp */
+    call(e, cast(uintptr_t, endarraybatch), 0);
+    linkbranch(e, unclaimed, e->next);
+  }
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
   if (e->table_writes) {
     emit(e, 0x48, 0x81, 0xc4);  /* add rsp, size */
@@ -972,7 +1061,24 @@ static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
 #endif
 
 
-__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+/* A batch can use nonparking lookup helpers. New opcodes must opt in before
+** their generated code can run with a writer admitted. */
+static int arraybatchop (OpCode op) {
+  switch (op) {
+    case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
+    case OP_LOADTRUE: case OP_LOADFALSE: case OP_LFALSESKIP:
+    case OP_GETUPVAL: case OP_GETI: case OP_GETTABLE: case OP_SETTABLE:
+    case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET: case OP_JMP:
+    case OP_UNM: case OP_ADDI: case OP_ADD: case OP_SUB: case OP_MUL:
+    case OP_ADDK: case OP_SUBK: case OP_MULK: case OP_MODK: case OP_IDIVK:
+    case OP_MMBIN: case OP_MMBINI: case OP_MMBINK:  /* interpreter side exits */
+      return 1;
+    default: return 0;
+  }
+}
+
+__attribute__((cold, section(".text.luthr_codegen")))
+int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                unsigned char *code, size_t capacity) {
   Emitter e = { .next = code, .end = code + capacity };
   const Instruction *body = p->code + site->pc;
@@ -981,13 +1087,17 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned char *positions[LUA_LOOP_MAX_WORDS] = {NULL};
   NativeJump jumps[LUA_LOOP_MAX_WORDS];
   unsigned njumps = 0, array_site = 0;
+  int array_writes = 0, can_park = 0;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
   for (pc = 0; pc < last; pc++) {
     OpCode op = GET_OPCODE(body[pc]);
     if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
     if (op == OP_GETTABLE || op == OP_SETTABLE) ++e.array_borrows;
+    array_writes |= op == OP_SETTABLE;
+    can_park |= !arraybatchop(op);
   }
+  e.array_batch = array_writes && !can_park;
   entryframe(&e);
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
@@ -1108,7 +1218,8 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         else argument(&e, 1, c);
         emit(&e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
         arrayborrowarg(&e, array_site++);
-        call(&e, cast(uintptr_t, setindex), 1);
+        call(&e, e.array_batch ? cast(uintptr_t, setbatchindex) :
+                                cast(uintptr_t, setindex), 1);
         if (done != NULL) linkbranch(&e, done, e.next);
         continue;  /* either store path charges the instruction */
       }
