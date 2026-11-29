@@ -78,10 +78,11 @@ int luaA_tryshareleaf (lua_State *L, Table *table) {
 
 /* A row still bound to its page has no outgoing graph. One release publishes
 ** all such rows on that page, including rows visible through other roots. */
-l_sinline int sharepage (lua_State *L, GCObject *object, uintptr_t owner) {
+l_sinline LuaAllocPage *sharepage (lua_State *L, GCObject *object,
+                                    uintptr_t owner) {
   LuaAllocPage *page = luaA_ownerpage(owner);
   uintptr_t pageowner;
-  if (page == NULL) return 0;
+  if (page == NULL) return NULL;
   lua_assert(object->tt == LUA_VTABLE);
   UNUSED(object);
   pageowner = luaMP_pageowner(page);
@@ -90,16 +91,19 @@ l_sinline int sharepage (lua_State *L, GCObject *object, uintptr_t owner) {
     if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_sealtask(L);
     __atomic_store_n(&page->task_owner, 0, __ATOMIC_RELEASE);
   }
-  return 1;
+  return page;
 }
 
-static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
-                      int strong) {
+static LuaAllocPage *enqueue (lua_State *L, GCObject *object, GCObject **pending,
+                                int strong) {
   uintptr_t *state;
   uintptr_t owner;
-  if (object == NULL || (state = luaA_sharing(object)) == NULL) return;
+  LuaAllocPage *page;
+  if (object == NULL || (state = luaA_sharing(object)) == NULL) return NULL;
   owner = __atomic_load_n(state, __ATOMIC_ACQUIRE);
-  if ((owner & LUA_OBJECT_SHARED) || sharepage(L, object, owner)) return;
+  if (owner & LUA_OBJECT_SHARED) return NULL;
+  page = sharepage(L, object, owner);
+  if (page != NULL) return page;
   lua_assert(owner == cast(uintptr_t, L));
   if ((object->tt == LUA_VTABLE && luaC_tasktable(gco2t(object))) ||
       luaC_taskuserdata(object))
@@ -107,7 +111,7 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
   /* A strong edge keeps the leaf alive without a temporary queue link.
   ** For a weak edge the pending list is also a root across ownership waits. */
   if (strong && object->tt == LUA_VTABLE && shareleaf(L, gco2t(object)))
-    return;
+    return NULL;
   /* The queue is a temporary root even for a graph reached through weak edges.
   ** Table ownership resolves the current weak cutoff before enqueueing them. */
   luaC_tracepointer(L, object);
@@ -116,6 +120,48 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
   __atomic_store_n(state, cast(uintptr_t, *pending) | LUA_OBJECT_SHARED,
                     __ATOMIC_RELEASE);
   *pending = object;
+  return NULL;
+}
+
+/* The first edge shared the page. Adjacent edges whose stamps are still
+** attached can only refer to edge-free rows covered by that publication. */
+static unsigned sharedrows (Table *parent, unsigned first, GCObject *object,
+                             LuaAllocPage *page) {
+  unsigned index = first + 1, end = parent->asize;
+  uintptr_t address = cast(uintptr_t, object);
+  ptrdiff_t stride = cast(ptrdiff_t, sizeof(LuaAllocBlock) + page->blockbytes);
+  uintptr_t neighbor;
+  uint64_t *marks;
+  unsigned slot, count;
+  int reverse;
+  if (index >= end || *getArrTag(parent, index) != ctb(LUA_VTABLE)) return first;
+  neighbor = cast(uintptr_t, getArrVal(parent, index)->gc);
+  reverse = neighbor == address - stride;
+  if (!reverse && neighbor != address + stride) return first;
+  slot = luaMP_slotindex(page, cast(LuaAllocBlock *, object) - 1);
+  count = reverse ? slot : page->capacity - slot - 1;
+  marks = luaMP_leafmarks(page);
+  lua_assert(marks != NULL && luaMP_pageowner(page) == 0);
+  if (count < end - index) end = index + count;
+  if (reverse) stride = -stride;
+  while (index < end) {
+    unsigned stop;
+    uint64_t word;
+    slot = reverse ? slot - 1 : slot + 1;
+    stop = reverse ? slot % 8 + 1 : 8 - slot % 8;
+    if (stop > end - index) stop = end - index;
+    word = __atomic_load_n(&marks[slot / 8], __ATOMIC_ACQUIRE);
+    do {
+      uint64_t flag = cast(uint64_t, LUA_PAGE_MARK_DETACHED) << (slot % 8 * 8);
+      address += stride;
+      if ((word & flag) || *getArrTag(parent, index) != ctb(LUA_VTABLE) ||
+          cast(uintptr_t, getArrVal(parent, index)->gc) != address)
+        return index - 1;
+      ++index;
+      if (--stop != 0) slot = reverse ? slot - 1 : slot + 1;
+    } while (stop != 0);
+  }
+  return index - 1;
 }
 
 static void value (lua_State *L, const TValue *edge, GCObject **pending,
@@ -181,9 +227,13 @@ void luaA_share (lua_State *L, GCObject *object) {
             }
             break;
           }
-          for (i = 0; i < table->asize; i++)
-            if (*getArrTag(table, i) & BIT_ISCOLLECTABLE)
-              enqueue(L, getArrVal(table, i)->gc, &roots.pending, strong);
+          for (i = 0; i < table->asize; i++) {
+            if (*getArrTag(table, i) & BIT_ISCOLLECTABLE) {
+              GCObject *edge = getArrVal(table, i)->gc;
+              LuaAllocPage *page = enqueue(L, edge, &roots.pending, strong);
+              if (page != NULL && strong) i = sharedrows(table, i, edge, page);
+            }
+          }
           if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
             luaH_shareintegerarray(table);
           for (p = 0; p < parts; ++p) {

@@ -718,7 +718,10 @@ static void check_private_table_batch(lua_State *L) {
     page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
     if (i <= edit_limit && (i & 1) != 0) {
       require(page == NULL);
+      require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
       require(lua_rawgeti(L, -1, 1) == LUA_TTABLE);
+      require(luaA_tableowner((const Table *)lua_topointer(L, -1)) ==
+              LUA_OBJECT_SHARED);
       require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
               lua_tointeger(L, -1) == i);
       lua_pop(L, 2);
