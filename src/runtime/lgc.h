@@ -224,6 +224,7 @@ LUAI_FUNC void luaC_leavegc (lua_State *L, LuaGCFrame *frame);
 ** supplies their first shared mark after publication. */
 #define LUA_TASK_PAGE_MARK cast_byte(bit2mask(FINALIZEDBIT, QUEUEDBIT))
 LUAI_FUNC lu_byte luaC_materializemark (const GCObject *o);
+LUAI_FUNC lu_byte luaC_peekpagemark (const GCObject *o);
 
 l_sinline lu_byte luaC_getmarked (const GCObject *o) {
   lu_byte mark = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
@@ -232,11 +233,15 @@ l_sinline lu_byte luaC_getmarked (const GCObject *o) {
 }
 
 #define getmarked(x) luaC_getmarked(cast(const GCObject *, (x)))
+l_sinline lu_byte luaC_peekmarked (const GCObject *o) {
+  lu_byte mark = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
+  return l_unlikely(mark == LUA_TASK_PAGE_MARK) ? luaC_peekpagemark(o) : mark;
+}
 /* Diagnostic reads can run outside metadata ownership. An exchange also
 ** makes these atomic writes visible to Helgrind's instruction-level model. */
 #define setmarked(x,m) \
   ((void)__atomic_exchange_n(&(x)->marked, (m), __ATOMIC_RELAXED))
-#define isgray(x) testbit(getmarked(x), QUEUEDBIT)
+#define isgray(x) testbit(luaC_peekmarked(cast(const GCObject *, (x))), QUEUEDBIT)
 
 #define tofinalize(x)	testbit(getmarked(x), FINALIZEDBIT)
 
@@ -258,7 +263,7 @@ l_sinline lu_byte luaC_getmarked (const GCObject *o) {
 #define AGEBITS		7  /* all age bits (111) */
 #define luaC_newmark(g) cast_byte(luaC_markstate(g) & (MARKSTAMPS | AGEBITS))
 
-#define getage(o)	(getmarked(o) & AGEBITS)
+#define getage(o)	(luaC_peekmarked(cast(const GCObject *, (o))) & AGEBITS)
 static inline void luaC_setage (GCObject *o, lu_byte age) {
   lu_byte marked = getmarked(o), changed;
   do {
@@ -276,7 +281,8 @@ static inline int luaC_unmarked (unsigned state, lu_byte marked) {
   return (marked & MAJORBITS) != 0 &&
          ((marked ^ state) & MAJORBITS) != 0;
 }
-#define iswhite(g,o) luaC_unmarked(luaC_markstate(g), getmarked(o))
+#define iswhite(g,o) luaC_unmarked(luaC_markstate(g), \
+                                   luaC_peekmarked(cast(const GCObject *, (o))))
 #define isblack(g,o) (!iswhite((g),(o)) && !isgray(o))
 
 enum { NURSERY_TAG = 1, NURSERY_ROOT = 2, NURSERY_LIVE = 4, NURSERY_TASK = 8,
@@ -323,7 +329,7 @@ l_sinline int luaC_taskobject (const GCObject *object) {
 l_sinline int luaC_objectdead (global_State *g, const GCObject *object) {
   unsigned state = cast_uint(__atomic_load_n(&g->world.control, __ATOMIC_ACQUIRE));
   return !(state & LUA_MARK_ACTIVE) &&
-         luaC_unmarked(state, getmarked(object)) &&
+         luaC_unmarked(state, luaC_peekmarked(object)) &&
          !luaC_taskobject(object);
 }
 #define isdead(g,o) luaC_objectdead((g), cast(const GCObject *, (o)))
@@ -590,7 +596,7 @@ static inline int luaC_barrierneeded (lua_State *L, GCObject *owner,
   if (luaC_kind(G(L)) != KGC_GENMINOR) return 0;
   marked = getmarked(owner);
   if ((marked & AGEBITS) <= G_SURVIVAL) return 0;
-  referent = getmarked(value);
+  referent = luaC_peekmarked(value);
   return (referent & AGEBITS) <= G_SURVIVAL_CLEAN;
 }
 

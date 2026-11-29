@@ -256,7 +256,6 @@ static void sealtaskpages (lua_State *L, lua_State *thread, lu_byte mark,
   LuaAllocPage *page = detachtaskpages(thread);
   while (page != NULL) {
     LuaAllocPage *next = page->next;
-    memset(page->trace_slots, 0, sizeof(page->trace_slots));
     page->dirty_next = NULL;
     luaM_adopttaskpage(L, page, epoch, mark);
     page = next;
@@ -481,6 +480,7 @@ void luaC_unbindtaskrow (lua_State *L, LuaAllocPage *page, Table *row) {
   uint64_t *word = &luaMP_taskbits(page)->remembered[slot / 64];
   uint64_t bit = UINT64_C(1) << (slot % 64);
   lua_assert(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
+  luaMP_leafmarks(page)[slot / 64] &= ~bit;
   if (*word & bit) {
     *word &= ~bit;
     if (L->task_mark_scan == 0) remembertarget(L, obj2gco(row));
@@ -948,6 +948,7 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
   while (page != NULL) {
     LuaAllocPage *next = young ? page->dirty_next : page->next;
     LuaTaskPageBits *bits = luaMP_taskbits(page);
+    uint64_t *leafmarks = luaMP_leafmarks(page);
     unsigned word;
     if (page->pool >= LUA_ALLOC_USERDATA_POOL) {
       page = next;
@@ -962,6 +963,7 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
       bits->young[word] = bits->live[word] = 0;
       bits->remembered[word] = 0;
       page->trace_slots[word] &= ~slots;
+      if (slots != 0 && leafmarks != NULL) leafmarks[word] &= ~slots;
       while (survivors != 0) {
         unsigned index = word * 64 + cast_uint(__builtin_ctzll(survivors));
         Table *table = cast(Table *, luaMP_slotblock(page, index) + 1);

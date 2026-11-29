@@ -798,42 +798,40 @@ static void check_private_table_batch(lua_State *L) {
   require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
           lua_tointeger(L, -1) == LUA_MININTEGER);
   lua_pop(L, 2);
-  /* A slot kept by the preceding collection must be swept in this one
-   * when its strong reference is removed. Live neighbors still pin the page.
-   */
+  /* Weak reachability must release a page slot even when its neighbors
+   * survive. Neither the intervening major nor the minor collections
+   * need to transfer this leaf's mark into its header. */
   require(lua_rawgeti(L, rows, later_row) == LUA_TTABLE);
   dead_slot = (const LuaAllocBlock *)lua_topointer(L, -1) - 1;
   {
     LuaAllocPage *page = luaMP_page(dead_slot);
-    LuaTaskSweepBits *sweep = luaMP_tasksweep(page);
+    GCObject *leaf = (GCObject *)(dead_slot + 1);
     unsigned slot = luaMP_slotindex(page, dead_slot);
-    require(__atomic_load_n(&sweep->epoch, __ATOMIC_ACQUIRE) ==
-            luaC_traceepoch(G(L)));
-    require(__atomic_load_n(&sweep->kept[slot / 64], __ATOMIC_RELAXED) &
-            (UINT64_C(1) << (slot % 64)));
+    require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+            LUA_TASK_PAGE_MARK);
     if (luaC_kind(G(L)) == KGC_GENMINOR) {
-      GCObject *leaf = (GCObject *)(dead_slot + 1);
       GCObject *owner = (GCObject *)lua_topointer(L, rows);
-      uint64_t bit = UINT64_C(1) << (slot % 64);
+      uint64_t age = (uint64_t)AGEBITS << ((slot % 8) * 8);
       /* Put this adopted leaf in the next young cohort. Leave the array as
        * its only root so both minor traces discover it through the page. */
       lua_pop(L, 1);
       lua_gc(L, LUA_GCSTOP);
       lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
       lua_lock(L);
-      luaC_setage(leaf, G_NEW);
+      __atomic_fetch_and(&luaMP_leafmarks(page)[slot / 8], ~age,
+                         __ATOMIC_RELAXED);
       luaMP_young(page, G(L)->sweep_plan.epoch + 1);
       luaC_noteyoung(G(L));
       luaC_syncbarrier(L, owner, leaf);
       lua_unlock(L);
       require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
       require(getage(leaf) == G_SURVIVAL);
-      require(sweep->epoch == luaC_traceepoch(G(L)) &&
-              (sweep->survivors[slot / 64] & bit) != 0);
+      require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+              LUA_TASK_PAGE_MARK);
       require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
       require(getage(leaf) == G_OLD);
-      require(sweep->epoch == luaC_traceepoch(G(L)) &&
-              (sweep->kept[slot / 64] & bit) != 0);
+      require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+              LUA_TASK_PAGE_MARK);
       lua_gc(L, LUA_GCRESTART);
       require(lua_rawgeti(L, rows, later_row) == LUA_TTABLE);
     }

@@ -964,9 +964,12 @@ static void preparepage (LuaAllocPage *page,
                          unsigned blockbytes, unsigned pool, size_t bytes,
                          lua_State *task) {
   unsigned stride = blockbytes + sizeof(LuaAllocBlock);
-  size_t extent = bytes - (task ? sizeof(LuaTaskPageStorage) : 0);
-  unsigned slots = cast_uint((extent - LUA_ALLOC_PAGE_HEADER) /
-                             (stride + finalizerbytes(blockbytes, pool)));
+  size_t extent = bytes - LUA_ALLOC_PAGE_HEADER -
+    (task ? sizeof(LuaTaskPageBits) : 0);
+  size_t tickets = finalizerbytes(blockbytes, pool);
+  int leaves = task != NULL && pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES);
+  unsigned slots = cast_uint(leaves ? (extent - 7) / (stride + tickets + 1)
+                                    : extent / (stride + tickets));
   lua_assert(blockbytes % _Alignof(LuaAllocBlock) == 0);
   page->local = NULL;
   page->remote = 0;
@@ -991,7 +994,12 @@ static void preparepage (LuaAllocPage *page,
   page->task_top = 0;
   page->task_capacity = task ? slots : 0;
   page->slot_end = cast_uint(LUA_ALLOC_PAGE_HEADER) + slots * stride;
-  page->task_mark = 0;
+  page->task_stamps = 0;
+  if (leaves) {
+    page->task_stamps = LUA_PAGE_MARK_BIAS + page->slot_end +
+                       cast_uint(slots * tickets);
+    memset(luaMP_leafmarks(page), 0, ((slots + 63) / 64) * sizeof(uint64_t));
+  }
   page->task_bytes = 0;
   page->trace_scale = (LUA_ALLOC_PAGE_MAX + stride - 1) / stride;
 }
@@ -1032,12 +1040,13 @@ static void offerpage (global_State *g, LuaAllocPage *page) {
   *head = page;
 }
 
-/* Publish one mark for the live slots and install the page ahead of any
+/* Publish the inherited stamps and install the page ahead of any
 ** frozen sweep cursor. Its slots join the next sweep cohort. */
 void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
                          lu_byte mark) {
   global_State *g = G(L);
   unsigned pool = page->pool;
+  uint64_t *marks = luaMP_leafmarks(page);
   unsigned slot;
   lua_assert(luaMP_taskprivate(page) && page->owner == NULL);
   /* Shared allocation uses a free list; virgin slots need it only if the
@@ -1049,8 +1058,18 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
     page->local = block;
   }
   page->sweep_epoch = page->used != 0 ? epoch + 1 : 0;
-  page->task_mark = mark;
-  memset(luaMP_tasksweep(page), 0, sizeof(LuaTaskSweepBits));
+  if (marks == NULL) page->task_stamps = mark;
+  else {
+    uint64_t inherited = LUA_PAGE_MARK_LANES * mark;
+    unsigned i = (page->task_capacity + 7) / 8;
+    /* Expand the bitmap in place, starting with its last group of slots. */
+    while (i-- != 0) {
+      unsigned leaves = cast_uint(marks[i / 8] >> ((i % 8) * 8)) & 0xffu;
+      marks[i] = inherited | ((LUA_PAGE_MARK_LANES ^ luaMP_marklanes(leaves)) *
+                              LUA_PAGE_MARK_DETACHED);
+    }
+  }
+  memset(page->trace_slots, 0, sizeof(page->trace_slots));
   __atomic_store_n(&page->task_owner, cast(uintptr_t, luaMP_rowowner(page)),
                     __ATOMIC_RELEASE);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
@@ -1151,8 +1170,9 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
   unsigned index = taskpageindex(pool);
   LuaAllocPage *page = L->task_alloc_pages[index];
   if (!taskpageavailable(page)) {
-    size_t bytes, minimum = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageStorage) +
+    size_t bytes, minimum = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits) +
       2 * (sizeof(LuaAllocBlock) + blockbytes + finalizerbytes(blockbytes, pool));
+    if (pool == luaMP_sizeclass(LUA_TABLE_BARE_BYTES)) minimum += sizeof(uint64_t) + 8;
     if (!refill) return NULL;
     bytes = page == NULL ? LUA_ALLOC_PAGE_MAX / 8 : page->bytes * 2;
     bytes = limitpage(G(L), bytes, minimum);
@@ -1168,7 +1188,7 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
       return NULL;
     }
     preparepage(page, blockbytes, pool, bytes, L);
-    memset(luaMP_taskstorage(page), 0, sizeof(LuaTaskPageStorage));
+    memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));
     page->next = L->task_pages;
     page->previous = NULL;
     L->task_pages = L->task_alloc_pages[index] = page;
@@ -1211,6 +1231,7 @@ unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *ru
   lua_assert(first + count <= page->task_top);
   luaMP_setrange(page->trace_slots, first, count);
   luaMP_setrange(luaMP_taskbits(page)->young, first, count);
+  luaMP_setrange(luaMP_leafmarks(page), first, count);
   chargetaskslots(L, page, LUA_TABLE_BARE_BYTES * count, count, 1);
   *run = (LuaTaskTableRun){page, first, count};
   return count;

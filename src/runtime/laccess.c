@@ -175,6 +175,7 @@ uintptr_t luaA_untagtable (lua_State *L, Table *table, uintptr_t sharing) {
   lua_assert(owner == NULL || owner == L || luaW_iscollector(L));
   UNUSED(L);
   if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_unbindtaskrow(owner, page, table);
+  else (void)getmarked(table);
   /* A private row has one mutator. After publication every opener resolves
   ** to the same permanent shared state. */
   __atomic_store_n(&table->sharing, resolved, __ATOMIC_RELEASE);

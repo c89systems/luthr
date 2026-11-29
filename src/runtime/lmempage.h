@@ -52,8 +52,8 @@ struct LuaAllocPage {
   unsigned task_dirty;
   unsigned task_top;  /* first virgin slot, before any free-list reuse */
   unsigned task_capacity;  /* nonzero through the lifetime of a task page */
-  unsigned slot_end;  /* finalizer tickets and private bitmaps follow the slots */
-  lu_byte task_mark;  /* inherited by task tables when the page is published */
+  unsigned slot_end;  /* slot metadata follows the allocation slots */
+  unsigned task_stamps;  /* inherited stamp or biased offset to leaf marks */
   LuaAllocPage *sweep_next;
   LuaAllocPage **sweep_previous;  /* pool-mutex collector directory */
 };
@@ -100,25 +100,36 @@ typedef struct LuaTaskPageBits {
   uint64_t remembered[LUA_PAGE_TRACE_WORDS];  /* untouched rows from old owners */
 } LuaTaskPageBits;
 
-/* After adoption, tracing records slots whose liveness and age are already
-** settled. A partial set is enough to skip those slots in sweep. */
-typedef struct LuaTaskSweepBits {
-  uint64_t epoch;
-  unsigned preparing;
-  uint64_t kept[LUA_PAGE_TRACE_WORDS];
-  uint64_t survivors[LUA_PAGE_TRACE_WORDS];  /* new leaves aged by a minor mark */
-} LuaTaskSweepBits;
-
-typedef union LuaTaskPageStorage {
-  LuaTaskPageBits nursery;
-  LuaTaskSweepBits sweep;
-} LuaTaskPageStorage;
-
 typedef struct LuaTaskTableRun {
   LuaAllocPage *page;
   unsigned first;
   unsigned count;
 } LuaTaskTableRun;
+
+#define LUA_PAGE_MARK_LANES UINT64_C(0x0101010101010101)
+#define LUA_PAGE_MARK_DETACHED_BIT 7
+#define LUA_PAGE_MARK_DETACHED (1u << LUA_PAGE_MARK_DETACHED_BIT)
+#define LUA_PAGE_MARK_BIAS (UCHAR_MAX + 1u)
+
+l_sinline uint64_t *luaMP_leafmarks (LuaAllocPage *page) {
+  return page->task_stamps < LUA_PAGE_MARK_BIAS ? NULL :
+    cast(uint64_t *, cast_charp(page) + (page->task_stamps - LUA_PAGE_MARK_BIAS));
+}
+
+l_sinline uint64_t luaMP_marklanes (unsigned bits) {
+  uint64_t lanes = bits;
+  lanes = (lanes | (lanes << 28)) & UINT64_C(0x0000000f0000000f);
+  lanes = (lanes | (lanes << 14)) & UINT64_C(0x0003000300030003);
+  return (lanes | (lanes << 7)) & LUA_PAGE_MARK_LANES;
+}
+
+l_sinline unsigned luaMP_markbits (uint64_t lanes) {
+  return cast_uint((lanes * UINT64_C(0x0102040810204080)) >> 56);
+}
+
+l_sinline unsigned luaMP_countmarks (uint64_t lanes) {
+  return cast_uint((lanes * LUA_PAGE_MARK_LANES) >> 56);
+}
 
 l_sinline void luaMP_setrange (uint64_t *bits, unsigned first, unsigned count) {
   while (count != 0) {
@@ -135,18 +146,10 @@ l_sinline size_t luaMP_slotend (const LuaAllocPage *page) {
   return page->slot_end;
 }
 
-l_sinline LuaTaskPageStorage *luaMP_taskstorage (LuaAllocPage *page) {
-  lua_assert(page->task_capacity != 0);
-  return cast(LuaTaskPageStorage *, cast_charp(page) + page->bytes -
-                                   sizeof(LuaTaskPageStorage));
-}
-
 l_sinline LuaTaskPageBits *luaMP_taskbits (LuaAllocPage *page) {
-  return &luaMP_taskstorage(page)->nursery;
-}
-
-l_sinline LuaTaskSweepBits *luaMP_tasksweep (LuaAllocPage *page) {
-  return &luaMP_taskstorage(page)->sweep;
+  lua_assert(page->task_capacity != 0);
+  return cast(LuaTaskPageBits *, cast_charp(page) + page->bytes -
+                                sizeof(LuaTaskPageBits));
 }
 
 #define LUA_PAGE_NOTIFIED cast(uintptr_t, 1)
