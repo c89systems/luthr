@@ -968,19 +968,36 @@ typedef struct ArgumentProbe {
   unsigned calls;
 } ArgumentProbe;
 
+static unsigned argument_stage, argument_calls;
+static int alter_argument;
+
 static int observe_loop_arguments(lua_State *L) {
-  ArgumentProbe *probe = lua_touserdata(L, 1);
   int isnumber;
-  lua_Integer value = lua_tointegerx(L, 3, &isnumber);
+  int altered = alter_argument && ++argument_calls == 400;
+  lua_Integer value;
+  if (altered) {
+    __atomic_store_n(&argument_stage, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&argument_stage, __ATOMIC_ACQUIRE) != 2)
+      sched_yield();
+  }
+  value = lua_tointegerx(L, 3, &isnumber);
+  ArgumentProbe *probe = lua_touserdata(L, 1);
   require(probe != NULL && lua_type(L, 1) == LUA_TUSERDATA);
   require(isnumber && lua_isinteger(L, 3));
-  require((lua_Unsigned)value == (lua_Unsigned)probe->start + ++probe->calls);
+  ++probe->calls;
+  require((lua_Unsigned)value ==
+          (altered ? 31 : (lua_Unsigned)probe->start + probe->calls));
   require(strcmp(luaL_checkstring(L, 2), "marker") == 0);
   require(lua_toboolean(L, 4) && lua_tointeger(L, 5) == 17);
+  if (probe->calls == 450) {
+    lua_pushinteger(L, 31);
+    lua_replace(L, 2);
+    require(lua_type(L, 2) == LUA_TNUMBER && lua_tointeger(L, 2) == 31);
+  }
   return 0;
 }
 
-static void check_native_argument_values(lua_State *L) {
+static void check_native_argument_values(lua_State *L, int literals) {
   const lua_Integer bound = (lua_Integer)1 << 56;
   const lua_Integer starts[] = {-bound - 350, bound - 350,
                                 LUA_MAXINTEGER - 350};
@@ -990,10 +1007,15 @@ static void check_native_argument_values(lua_State *L) {
   const LClosure *closure;
   int where;
 
-  require(luaL_dostring(L, "return function(check, object, start) "
-                           "for i=1,700 do "
-                           "  check(object,'marker',start+i,true,17) "
-                           "end end") == LUA_OK);
+  require(
+      luaL_dostring(
+          L,
+          literals
+              ? "return function(check, object, start) "
+                "for i=1,700 do check(object,'marker',start+i,true,17) end end"
+              : "return function(check, object, start, marker, flag, number) "
+                "for i=1,700 do check(object,marker,start+i,flag,number) end "
+                "end") == LUA_OK);
   where = lua_gettop(L);
   closure = lua_topointer(L, where);
   require(closure != NULL && closure->p->sizeloops == 1);
@@ -1011,7 +1033,26 @@ static void check_native_argument_values(lua_State *L) {
     lua_pushvalue(child, -1);
     lua_xmove(child, L, 1);
     lua_pushinteger(child, starts[i]);
-    require(luaSC_submit(&scheduler, &task, child, 3) == 0);
+    if (!literals) {
+      lua_pushliteral(child, "marker");
+      lua_pushboolean(child, 1);
+      lua_pushinteger(child, 17);
+    }
+    alter_argument = !literals && i == 1;
+    argument_calls = 0;
+    __atomic_store_n(&argument_stage, 0, __ATOMIC_RELAXED);
+    require(luaSC_submit(&scheduler, &task, child, literals ? 3 : 6) == 0);
+    if (alter_argument) {
+      while (__atomic_load_n(&argument_stage, __ATOMIC_ACQUIRE) != 1)
+        sched_yield();
+      require(lua_gettop(child) == 5 &&
+              lua_tointeger(child, 3) == starts[i] + 400);
+      require(lua_checkstack(child, 512));
+      lua_pushinteger(child, 31);
+      lua_replace(child, 3);
+      lua_gc(L, LUA_GCCOLLECT);
+      __atomic_store_n(&argument_stage, 2, __ATOMIC_RELEASE);
+    }
     luaSC_wait(&task);
     require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
     require(status == LUA_OK && results == 0 && probe->calls == 700);
@@ -1430,7 +1471,8 @@ int main(int argc, char **argv) {
     check_native_capture_race(L);
   } else if (strcmp(argv[1], "native_calls") == 0) {
     check_native_calls(L);
-    check_native_argument_values(L);
+    check_native_argument_values(L, 1);
+    check_native_argument_values(L, 0);
   } else if (strcmp(argv[1], "lua_calls_incremental") == 0 ||
              strcmp(argv[1], "lua_calls_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "lua_calls_incremental") == 0 ? LUA_GCINC

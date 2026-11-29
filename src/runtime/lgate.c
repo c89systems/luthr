@@ -479,15 +479,14 @@ void luaW_publishnativearguments (lua_State *L, StkId func) {
                      __ATOMIC_RELEASE);
 }
 
-/* The loop owns the same stack through a storage ticket. The surrounding
-** native activation already offers its managed slot and pins this carrier. */
+/* The loop owns the stack. The surrounding native activation already
+** offers its managed slot and pins this carrier. */
 void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
                              LuaArgumentPublisher publish) {
   luaD_initframe(L, L->ci->next, func, CIST_C | status,
                  L->top.p + LUA_MINSTACK);
   if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
   else luaW_publishnativearguments(L, func);
-  luaX_leavesharedread(L);
 }
 
 /* Ordinary embedders can reclaim a free gate directly. The claim is visible

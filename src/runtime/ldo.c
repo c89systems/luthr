@@ -1235,6 +1235,28 @@ l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
   for (slot = L->top.p; slot < caller->top.p; slot++) setnilvalue2s(slot);
 }
 
+l_sinline void leaveloopstack (LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  else luaX_leavesharedread(L);
+}
+
+void luaD_leaveloopstack (LuaLoopFrame *frame) {
+  leaveloopstack(frame);
+}
+
+/* Loops that only touch registers, captures and immutable data join the
+** preferred carrier's short claim. A full stack borrower fences and joins
+** that claim. Loops that read table storage still announce their epoch. */
+l_sinline int retainloopstack (LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
+  frame->stack_ticket = frame->stack_only &&
+    __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) != NULL;
+  return frame->stack_ticket ? luaX_trycarrier(L, requests)
+                             : luaX_trysharedaccess(L, requests);
+}
+
 /* A scalar loop continues under a stack ticket while its managed slot
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
@@ -1267,7 +1289,10 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
       luaX_releaseread(L, idle);
     }
-    else luaW_publishloopframe(L, func, status, publish);
+    else {
+      luaW_publishloopframe(L, func, status, publish);
+      leaveloopstack(frame);
+    }
   }
   else {
     context = startloopnative(L, func, argtop, status, method);
@@ -1275,10 +1300,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   }
   n = (*function)(L);
   if (method) luaX_endappend(&L->stack_gate);
-  /* The pinned carrier retains its preference across the group. A loop
-  ** still needs a storage ticket before using operands across calls. */
-  if (luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                               LUA_WORLD_ARM_TRACE)) {
+  if (retainloopstack(frame)) {
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&
         (status != 0 || n <= LUA_MINSTACK) &&
@@ -1305,7 +1327,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       frame->detached = context;
       return 1;
     }
-    luaX_leavesharedread(L);
+    leaveloopstack(frame);
   }
   return finishloopnative(frame, context, at, method, n);
 }

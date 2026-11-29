@@ -12,6 +12,7 @@ typedef struct LuaLoopFrame {
   const Instruction *entry;
   NativeStackContext *detached;
   unsigned bounded;
+  unsigned stack_only, stack_ticket;
   unsigned index_hint;
 } LuaLoopFrame;
 
@@ -22,7 +23,10 @@ enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
 /* Managed call bodies can be replayed because they only read shared state. */
-enum { LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4 };
+enum {
+  LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
+  LUA_LOOP_STACK_ONLY = 8
+};
 
 typedef struct LuaLoopSite {
   int pc;
@@ -45,6 +49,7 @@ LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      const TValue *key, unsigned offset,
                                      uintptr_t field);
 #if !defined(HARDSTACKTESTS)
+LUAI_FUNC void luaD_leaveloopstack (LuaLoopFrame *frame);
 LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
                                unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,

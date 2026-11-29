@@ -53,11 +53,12 @@ l_sinline int assertcall (const Proto *p, int start, int pc, Instruction call) {
 /* A straight-line body keeps its real Lua registers and exits at the next
 ** original instruction on a failed guard. A loop can run in a frame that
 ** has captures when none of its instructions access the captured slots. */
-static int loopentry (const Proto *p, int end, unsigned *bounded,
+static int loopentry (const Proto *p, int end, unsigned *flags,
                        unsigned *dispatch) {
   Instruction branch = p->code[end];
   int span, start, pc, control, resultcall = -1;
   unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
+  unsigned storage = 0;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
   uint64_t entries = 0, targets = 0, openinputs = 0;
@@ -103,12 +104,14 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
         computes |= op == OP_UNM;
         break;
       case OP_GETUPVAL: case OP_GETTABUP:
+        storage |= op == OP_GETTABUP;
         if (GETARG_B(ins) >= p->sizeupvalues ||
             (op == OP_GETTABUP && !validconstant(p, GETARG_C(ins), 1)))
           return -1;
         break;
       case OP_GETFIELD: case OP_GETI: case OP_GETTABLE:
         fields |= op == OP_GETFIELD;
+        storage = 1;
         stackonly &= op == OP_GETFIELD;
         if (GETARG_B(ins) >= p->maxstacksize ||
             (op == OP_GETFIELD && !validconstant(p, GETARG_C(ins), 1)) ||
@@ -209,7 +212,11 @@ static int loopentry (const Proto *p, int end, unsigned *bounded,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
-  if (bounded != NULL) *bounded = (fields || calls) && stackonly;
+  if (flags != NULL) {
+    *flags = 0;
+    if ((fields || calls) && stackonly)
+      *flags = LUA_LOOP_BOUNDED | (storage ? 0 : LUA_LOOP_STACK_ONLY);
+  }
   if (dispatch != NULL) *dispatch = loopdispatch;
   return start;
 }
@@ -329,12 +336,12 @@ void luaJ_lower (lua_State *L, Proto *p) {
   if (sites == NULL) return;
   count = 0;
   for (pc = 0; pc < p->sizecode; pc++) {
-    unsigned bounded, dispatch;
-    int start = loopentry(p, pc, &bounded, &dispatch);
+    unsigned flags, dispatch;
+    int start = loopentry(p, pc, &flags, &dispatch);
     if (start < 0) continue;
     sites[count++] = (LuaLoopSite){
       .pc = start, .words = cast_uint(pc - start + 1),
-      .flags = bounded ? LUA_LOOP_BOUNDED : 0,
+      .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
     p->dispatch[start].opcode = dispatch;

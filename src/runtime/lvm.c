@@ -1981,7 +1981,8 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     {
       LuaLoopFrame frame = { .thread = L, .call = ci, .base = base,
                              .closure = cl, .entry = ip,
-                             .bounded = (site->flags & LUA_LOOP_BOUNDED) != 0 };
+                             .bounded = (site->flags & LUA_LOOP_BOUNDED) != 0,
+                             .stack_only = (site->flags & LUA_LOOP_STACK_ONLY) != 0 };
       ++L->poll_remaining;  /* native code charges the already fetched word */
       resume = native(&frame);
 #if !defined(HARDSTACKTESTS)
@@ -1989,7 +1990,7 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
         if (!luaP_isIT(ip[resume])) L->top.p = ci->top.p;
         ci->u.l.rootpc = NULL;  /* uncaptured registers are roots */
         ci->u.l.savedpc = ip + resume;
-        luaX_leavesharedread(L);
+        luaD_leaveloopstack(&frame);
         luaW_finishnativeframe(L, frame.detached);
         frame.base = ci->func.p + 1;
       }
