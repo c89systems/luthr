@@ -1240,11 +1240,15 @@ static __attribute__((noinline)) int finishloopnative (
 /* Native calls can use the upper registers as scratch. Clear the discarded
 ** slots before they can become roots again, and retain the exact result top
 ** for an open call's consumer or a side exit to that consumer. */
+l_sinline void clearloopregisters (lua_State *L, const CallInfo *caller) {
+  StkId slot;
+  for (slot = L->top.p; slot < caller->top.p; slot++) setnilvalue2s(slot);
+}
+
 l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
                                 int n, unsigned status) {
-  StkId slot;
   moveresults(L, func, n, status);
-  for (slot = L->top.p; slot < caller->top.p; slot++) setnilvalue2s(slot);
+  clearloopregisters(L, caller);
 }
 
 l_sinline void leaveloopstack (LuaLoopFrame *frame) {
@@ -1409,23 +1413,35 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
   if (ttisLclosure(s2v(func))) {
     const Proto *p = clLvalue(s2v(func))->p;
-    StkId slot;
     if (p->scalar_ticks == 0 || frame->detached != NULL ||
         L->poll_remaining <= p->scalar_ticks + 1u ||
         !luaD_tryscalarlua(L, func, p, cast_int(top - func) - 1,
                            cast_int(results) - 1)) return 0;
     --L->poll_remaining;
-    for (slot = L->top.p; slot < frame->call->top.p; slot++) setnilvalue2s(slot);
+    clearloopregisters(L, frame->call);
     return 1;
   }
-  if (checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_ASSERT) {
-    ptrdiff_t nargs = top - (func + 1);
-    if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||
-        capturesfrom(L, func) || gethookmask(L) || L->policy != NULL ||
-        luaTK_hasstops(L)) return 0;
+  if (checktag(s2v(func), LUA_VBCF)) {
+    unsigned builtin = bcfindex(s2v(func));
+    int nargs = cast_int(top - (func + 1));
+    if (L->policy != NULL || luaTK_hasstops(L)) return 0;
+    if (builtin == LUA_LEAF_ASSERT) {
+      if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||
+          capturesfrom(L, func) || gethookmask(L)) return 0;
+      L->top.p = top;
+      moveresults(L, func, nargs, results);
+    }
+    else {
+      /* These leaves only produce numeric results and never park or allocate.
+      ** Keep string and storage operations on their original VM path. */
+      if (frame->detached != NULL || frame->call->u.l.trap ||
+          (builtin != LUA_LEAF_MATHTOINTEGER && builtin != LUA_LEAF_OSDIFFTIME &&
+           (builtin < LUA_LEAF_MATH_sin || builtin > LUA_LEAF_MATH_frexp)) ||
+          luaD_tryleaf(L, func, nargs, cast_int(results) - 1, NULL) < 0)
+        return 0;
+      clearloopregisters(L, frame->call);
+    }
     --L->poll_remaining;
-    L->top.p = top;
-    moveresults(L, func, cast_int(nargs), results);
     return 1;
   }
   if (!checktag(s2v(func), LUA_VLCF)) return 0;

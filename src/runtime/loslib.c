@@ -269,7 +269,8 @@ static void pushdatetable (lua_State *L, const struct tm *stm) {
   Table *date;
   lua_lock(L);
   date = luaH_new(L, 0, count);
-  luaH_initfields(L, date, G(L)->date_keys, values, count);
+  luaH_initfields(L, date, G(L)->date_keys,
+                  G(L)->date_fields[count == LUA_DATE_FIELDS], values, count);
   sethvalue2s(L, L->top.p, date);
   api_incr_top(L);
   luaC_checkGC(L);
@@ -482,6 +483,8 @@ LUAMOD_API int luaopen_os (lua_State *L) {
   lua_lock(L);
   for (i = 0; i < LUA_DATE_FIELDS; i++)
     luaS_anchorkey(L, &G(L)->date_keys[i], datenames[i]);
+  luaH_planfields(G(L)->date_keys, G(L)->date_fields[0], LUA_DATE_INTEGER_FIELDS);
+  luaH_planfields(G(L)->date_keys, G(L)->date_fields[1], LUA_DATE_FIELDS);
   lua_unlock(L);
   luaL_newlib(L, syslib);
   luaQ_pushmanaged(L, luaB_osdifftime, 0);

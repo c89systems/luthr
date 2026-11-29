@@ -733,6 +733,7 @@ typedef struct global_State {
   struct LuaUserdataPools *userdata_pools;  /* published on first medium allocation */
   TString *package_keys[LUA_PACKAGE_KEYS];  /* published when package opens */
   TString *date_keys[LUA_DATE_FIELDS];  /* published when os opens */
+  uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */
   TString *debug_keys[LUA_DEBUG_KEYS];  /* published when debug opens */
 } global_State;
 

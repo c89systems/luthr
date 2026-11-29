@@ -1174,8 +1174,9 @@ LUAI_FUNC int luaH_fillnewtables (lua_State *, Table *, lua_Integer,
 LUAI_FUNC unsigned luaH_fillindices (lua_State *, Table *, lua_Integer,
                                      unsigned);
 /* Fill an unpublished flat hash from distinct, permanent VM roots and scalars. */
+LUAI_FUNC void luaH_planfields (TString *const *, uint16_t *, unsigned);
 LUAI_FUNC void luaH_initfields (lua_State *, Table *, TString *const *,
-                                 TValue *, unsigned);
+                                 const uint16_t *, const TValue *, unsigned);
 LUAI_FUNC Table *luaH_newrecord (lua_State *, LuaRecordShape, int);
 #define LUA_TABLE_INLINE_LIMIT 288
 LUAI_FUNC void luaH_resize (lua_State *L, Table *t, unsigned nasize,

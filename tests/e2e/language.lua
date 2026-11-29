@@ -62,6 +62,14 @@ do
   end
   for key in pairs(second) do assert(expected[key] ~= nil) end
   assert(first.year == 2000 and second.year == 1970)
+  first.month = nil
+  for i = 1, 32 do first['extra' .. i] = i end
+  collectgarbage('collect')
+  for key, value in pairs(expected) do
+    if key == 'month' then assert(first[key] == nil and second[key] == value)
+    elseif key ~= 'year' then assert(first[key] == value and second[key] == value) end
+  end
+  for i = 1, 32 do assert(first['extra' .. i] == i and second['extra' .. i] == nil) end
 
   local input = {year=2000, month=2, day=29}
   local normalized = {}
@@ -96,6 +104,19 @@ do
   local elapsed = difftime(18, 19)
   debug.sethook()
   assert(elapsed == 2 and calls == 1)
+
+  local function sum_deltas(finish)
+    local sum = 0
+    for i = 1, 200 do sum = sum + math.tointeger(difftime(finish, i)) end
+    return sum
+  end
+  assert(sum_deltas(202) == 20300 and sum_deltas('202') == 20300)
+  local split, sum = math.modf, 0
+  for i = 1, 200 do
+    local whole, fraction = split(i + 0.5)
+    sum = sum + whole + 2 * fraction
+  end
+  assert(sum == 20300)
 end
 
 do

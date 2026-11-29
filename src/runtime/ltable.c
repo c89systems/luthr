@@ -2497,22 +2497,67 @@ static int insertkey (lua_State *L, Node *nodes, const TValue *key, TValue *valu
   return insertat(L, nodes, key, value, mainpositionTV(nodes, key));
 }
 
+enum { NAMED_SLOT_BITS = 4, NAMED_HASH_NODES = 1 << NAMED_SLOT_BITS };
+
+/* Keep the ordinary Lua hash layout, including collisions. Fixed library
+** records can place their already rooted keys without probing each time. */
+void luaH_planfields (TString *const *keys, uint16_t *fields, unsigned count) {
+  struct HashScratch {
+    Limbox prefix;
+    Node nodes[NAMED_HASH_NODES];
+  } scratch;
+  _Static_assert(offsetof(struct HashScratch, nodes) == sizeof(Limbox),
+                 "scratch hash nodes follow the free cursor");
+  Node *nodes;
+  int lsize;
+  char *storage;
+  unsigned i;
+  lua_assert(count > 0 && count <= NAMED_HASH_NODES);
+  lsize = luaO_ceillog2(count);
+  storage = lsize >= LIMFORLAST ? cast_charp(&scratch) : cast_charp(scratch.nodes);
+  nodes = initnodes(storage, lsize, 0);
+  for (i = 0; i < count; i++) {
+    TString *name = __atomic_load_n(&keys[i], __ATOMIC_ACQUIRE);
+    TValue key, value;
+    int inserted;
+    setsvalue(cast(lua_State *, NULL), &key, name);
+    setivalue(&value, i);
+    inserted = insertkey(NULL, nodes, &key, &value);
+    lua_assert(inserted);
+    UNUSED(inserted);
+  }
+  for (i = 0; i < luaH_nodesize(nodes); i++) {
+    const Node *node = nodes + i;
+    if (!isempty(gval(node))) {
+      unsigned link = cast_uint(gnext(node) + NAMED_HASH_NODES);
+      uint16_t field = cast(uint16_t, (link << NAMED_SLOT_BITS) | i);
+      /* Reopening a library can compute the identical plan concurrently. */
+      __atomic_store_n(&fields[ivalue(gval(node))], field, __ATOMIC_RELEASE);
+    }
+  }
+}
+
 void luaH_initfields (lua_State *L, Table *t, TString *const *keys,
-                      TValue *values, unsigned count) {
+                      const uint16_t *fields, const TValue *values,
+                      unsigned count) {
   unsigned i;
   UNUSED(L);
   lua_assert(luaA_localtable(L, t) && t->metatable == NULL && t->asize == 0 &&
-             luaH_hashdir(t->node) == NULL && count <= luaH_nodesize(t->node));
+             luaH_hashdir(t->node) == NULL &&
+             luaH_nodesize(t->node) == twoto(luaO_ceillog2(count)));
   for (i = 0; i < count; i++) {
     TString *name = __atomic_load_n(&keys[i], __ATOMIC_ACQUIRE);
+    unsigned field = __atomic_load_n(&fields[i], __ATOMIC_ACQUIRE);
+    unsigned slot = field & (NAMED_HASH_NODES - 1);
+    Node *node = t->node + slot;
     TValue key;
-    int inserted;
     lua_assert(strisshr(name) && !iscollectable(&values[i]) &&
-               !ttisnil(&values[i]));
+               !ttisnil(&values[i]) && slot < luaH_nodesize(t->node) &&
+               isempty(gval(node)));
     setsvalue(L, &key, name);
-    inserted = insertkey(NULL, t->node, &key, &values[i]);
-    lua_assert(inserted);
-    UNUSED(inserted);
+    setnext(node, cast_int(field >> NAMED_SLOT_BITS) - NAMED_HASH_NODES);
+    setnodekey(node, &key);
+    setobj2t(L, gval(node), &values[i]);
   }
 }
 
