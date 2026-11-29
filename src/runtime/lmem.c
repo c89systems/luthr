@@ -27,6 +27,7 @@
 #include "lmempage.h"
 #include "lobject.h"
 #include "lstate.h"
+#include "ltable.h"
 
 
 
@@ -966,6 +967,7 @@ static void preparepage (LuaAllocPage *page,
   size_t extent = bytes - (task ? sizeof(LuaTaskPageBits) : 0);
   unsigned slots = cast_uint((extent - LUA_ALLOC_PAGE_HEADER) /
                              (stride + finalizerbytes(blockbytes, pool)));
+  lua_assert(blockbytes % _Alignof(LuaAllocBlock) == 0);
   page->local = NULL;
   page->remote = 0;
   page->notified = NULL;
@@ -1407,6 +1409,16 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
     void *block;
     lua_assert(size == sizeof(LX));
     block = allocatepooled(L, size, blockbytes, LUA_ALLOC_THREAD_POOL, 0);
+    if (block != NULL) return block;
+  }
+  /* Full array blocks have one width and are often allocated in batches by
+  ** shared table growth. Reuse the slot's raw pool for this backing size. */
+  if (tag == 0 && poolbase == 0 &&
+      size == luaH_partblockbytes(LUA_PART_BLOCK_SIZE) &&
+      allocationcache(L)->slot_pages != NULL) {
+    size_t alignment = _Alignof(LuaAllocBlock);
+    unsigned width = cast_uint((size + alignment - 1) & ~(alignment - 1));
+    void *block = allocatepooled(L, size, width, LUA_ALLOC_ARRAY_POOL, 0);
     if (block != NULL) return block;
   }
   return allocatebacking(L, size, tag, emergency);

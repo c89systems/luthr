@@ -101,7 +101,7 @@ static int nexthashview (lua_State *L, Table *t, TValue *key, TValue *result,
     if (array == NULL) {
       if (*budget == 0) return -1;
       --*budget;
-      index = luaH_partblockstart(luaH_partblock(cast_uint(index)) + 1);
+      index = luaH_nextpartindex(cursor->array, cast_uint(index));
       continue;
     }
     unsigned length = luaH_arraycapacity(array);

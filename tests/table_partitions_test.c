@@ -466,6 +466,15 @@ static void check_reserved_array_blocks(lua_State *L) {
   for (int i = 0; i <= 64; ++i)
     check(writer, first + i, i);
 
+  put(L, 65, 65);
+  probe.deny_after = 1;
+  put(L, 256, 256);
+  require(probe.deny_after == 1); /* both keys use the first reserved page */
+  probe.deny_after = 0;
+  put(writer, 65, LUA_MININTEGER);
+  check(L, 65, LUA_MININTEGER);
+  check(L, 256, 256);
+
   reject_at(L, 1, missing, 1);
   put(writer, missing, 85);
   check(L, missing, 85);
@@ -490,6 +499,14 @@ static void check_reserved_array_blocks(lua_State *L) {
   lua_pop(L, 2);
   for (int i = 1; i <= 8; ++i)
     check(L, i, i);
+  lua_pushvalue(L, 1);
+  lua_setglobal(L, "reserved_array");
+  run(L, "local seen,n={},0; "
+         "for k,v in pairs(reserved_array) do "
+         "  assert(not seen[k]); seen[k]=v; n=n+1 end; "
+         "assert(n==78 and seen[65]==math.mininteger and seen[256]==256); "
+         "assert(not seen[9] and not seen[64] and not seen[257]); "
+         "reserved_array=nil");
 }
 
 static void check_integer_blocks(lua_State *L) {

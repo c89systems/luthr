@@ -790,28 +790,44 @@ l_sinline unsigned luaH_partcapacity (const LuaPartArray *array) {
   return array != NULL ? array->size : 0;
 }
 
-/* Start with geometric blocks. Cap a block so a representation change
-** never copies an unbounded number of slots under layout ownership. */
+l_sinline unsigned luaH_partreserved (const LuaPartArray *array) {
+  return array != NULL ? array->reserved : 0;
+}
+
+/* A reservation describes a range already committed to array storage. It
+** uses full pages from the first index. Unreserved lanes start with small
+** blocks so a few entries or registry references need little storage. */
 enum { LUA_PART_BLOCK_SHIFT = LUA_ARRAY_BLOCK_SHIFT, LUA_PART_BLOCK_SIZE = LUA_ARRAY_BLOCK };
-l_sinline unsigned luaH_partblock (unsigned index) {
+l_sinline unsigned luaH_partblock (unsigned index, unsigned reserved) {
+  if (reserved != 0) return index >> LUA_PART_BLOCK_SHIFT;
   if (index >= LUA_PART_BLOCK_SIZE)
     return (index >> LUA_PART_BLOCK_SHIFT) + LUA_PART_BLOCK_SHIFT;
   return index != 0 ? l_numbits(unsigned) - __builtin_clz(index) : 0;
 }
 
-l_sinline unsigned luaH_partblockstart (unsigned block) {
+l_sinline unsigned luaH_partblockstart (unsigned block, unsigned reserved) {
+  if (reserved != 0) return block << LUA_PART_BLOCK_SHIFT;
   if (block > LUA_PART_BLOCK_SHIFT)
     return (block - LUA_PART_BLOCK_SHIFT) << LUA_PART_BLOCK_SHIFT;
   return block != 0 ? 1u << (block - 1) : 0;
 }
 
-l_sinline unsigned luaH_partblocksize (unsigned block) {
-  return block > LUA_PART_BLOCK_SHIFT ? LUA_PART_BLOCK_SIZE :
-    block != 0 ? luaH_partblockstart(block) : 1;
+l_sinline unsigned luaH_partblocksize (unsigned block, unsigned reserved) {
+  return reserved != 0 || block > LUA_PART_BLOCK_SHIFT ? LUA_PART_BLOCK_SIZE :
+    block != 0 ? luaH_partblockstart(block, 0) : 1;
 }
 
-l_sinline unsigned luaH_partblocks (unsigned capacity) {
-  return capacity != 0 ? luaH_partblock(capacity - 1) + 1 : 0;
+l_sinline unsigned luaH_partblocks (unsigned capacity, unsigned reserved) {
+  return capacity != 0 ? luaH_partblock(capacity - 1, reserved) + 1 : 0;
+}
+
+l_sinline unsigned luaH_partblockcount (const LuaPartArray *array) {
+  return luaH_partblocks(luaH_partcapacity(array), luaH_partreserved(array));
+}
+
+l_sinline unsigned luaH_nextpartindex (const LuaPartArray *array, unsigned index) {
+  unsigned reserved = array->reserved;
+  return luaH_partblockstart(luaH_partblock(index, reserved) + 1, reserved);
 }
 
 l_sinline Value *luaH_partblockview (const LuaPartArray *array, unsigned block) {
@@ -820,9 +836,10 @@ l_sinline Value *luaH_partblockview (const LuaPartArray *array, unsigned block) 
 
 l_sinline Value *luaH_partslot (const LuaPartArray *array, unsigned *index) {
   if (*index < luaH_partcapacity(array)) {
-    unsigned block = luaH_partblock(*index);
+    unsigned reserved = array->reserved;
+    unsigned block = luaH_partblock(*index, reserved);
     Value *values = luaH_partblockview(array, block);
-    if (values != NULL) *index -= luaH_partblockstart(block);
+    if (values != NULL) *index -= luaH_partblockstart(block, reserved);
     return values;
   }
   return NULL;
@@ -894,6 +911,11 @@ l_sinline size_t luaH_partcountoffset (unsigned size) {
          ~(sizeof(unsigned) - 1);
 }
 
+l_sinline size_t luaH_partblockbytes (unsigned size) {
+  return cast_sizet(size) * sizeof(Value) + luaH_partcountoffset(size) +
+         luaH_partcounts(size) * sizeof(unsigned);
+}
+
 l_sinline unsigned *luaH_partcountbase (const Value *array, unsigned size) {
   return cast(unsigned *, cast_charp(array) + luaH_partcountoffset(size));
 }
@@ -910,7 +932,7 @@ l_sinline Value *luaH_nextarrayblock (const Table *table, unsigned part,
   unsigned count;
   if (part == 0) return (*block)++ == 0 ? luaH_array(table) : NULL;
   array = luaH_partarray(table, part);
-  count = luaH_partblocks(luaH_partcapacity(array));
+  count = luaH_partblockcount(array);
   while (*block < count) {
     Value *values = luaH_partblockview(array, (*block)++);
     if (values != NULL) return values;

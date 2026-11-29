@@ -473,7 +473,7 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
         unsigned offset = cast_uint(i);
         Value *array = luaH_partslot(segments, &offset);
         if (array == NULL) {
-          i = luaH_partblockstart(luaH_partblock(cast_uint(i)) + 1);
+          i = luaH_nextpartindex(segments, cast_uint(i));
           continue;
         }
         unsigned end = luaH_arraycapacity(array);
@@ -717,13 +717,8 @@ static size_t arraypayload (unsigned int size) {
     return size * (sizeof(Value) + 1) + sizeof(LuaArrayHeader);
 }
 
-static size_t partarraybytes (unsigned size) {
-  return sizeof(LuaPartArray) + luaH_partblocks(size) * sizeof(Value *);
-}
-
-static size_t partblockbytes (unsigned size) {
-  return cast_sizet(size) * sizeof(Value) + luaH_partcountoffset(size) +
-         luaH_partcounts(size) * sizeof(unsigned);
+static size_t partarraybytes (unsigned blocks) {
+  return sizeof(LuaPartArray) + blocks * sizeof(Value *);
 }
 
 static size_t concretesize (unsigned int size) {
@@ -1378,7 +1373,7 @@ static void sealintegerarray (Table *table, int sealed) {
   if (directory != NULL && !luaH_isrefdir(table->node)) {
     for (i = 1; i < LUA_HASH_PARTS; ++i) {
       const LuaPartArray *array = luaH_part(directory, i)->array;
-      unsigned block, count = luaH_partblocks(luaH_partcapacity(array));
+      unsigned block, count = luaH_partblockcount(array);
       for (block = 0; block < count; ++block) {
         Value *values = luaH_partblockview(array, block);
         if (values != NULL && luaH_partinteger(values))
@@ -1452,18 +1447,19 @@ static void planintkey (LuaIntPartitionPlan *plan, lua_Integer key,
 static Value *allocintegerblock (lua_State *L, unsigned size);
 
 static void discardarrayreserve (lua_State *L, LuaPartArray *array) {
-  unsigned i, count = luaH_partblocks(luaH_partcapacity(array));
+  unsigned i, count = luaH_partblockcount(array);
   for (i = 0; i < count; ++i) {
     Value *block = array->blocks[i];
     unsigned size = luaH_arraycapacity(block);
-    if (block != NULL) luaM_freemem(L, block - size, partblockbytes(size));
+    if (block != NULL) luaM_freemem(L, block - size, luaH_partblockbytes(size));
   }
-  if (array != NULL) luaM_freemem(L, array, partarraybytes(array->size));
+  if (array != NULL) luaM_freemem(L, array, partarraybytes(count));
 }
 
 static LuaPartArray *reservearraylane (lua_State *L, unsigned size) {
-  unsigned count = luaH_partblocks(size);
-  LuaPartArray *array = luaM_realloc_(L, NULL, 0, partarraybytes(size));
+  unsigned count = size / LUA_PART_BLOCK_SIZE;
+  LuaPartArray *array = luaM_realloc_(L, NULL, 0, partarraybytes(count));
+  lua_assert(size % LUA_PART_BLOCK_SIZE == 0);
   if (array == NULL) return NULL;
   array->size = array->reserved = size;
   array->slots = 0;
@@ -1473,16 +1469,15 @@ static LuaPartArray *reservearraylane (lua_State *L, unsigned size) {
 
 static int reservearraykey (lua_State *L, Table *table, LuaHashDirectory *directory,
                             lua_Integer key) {
-  unsigned block = luaH_partblock(partarrayindex(key) - 1);
   LuaPartArray *array = luaH_part(directory, integerpart(key))->array;
-  unsigned size = luaH_partblocksize(block);
+  unsigned block = luaH_partblock(partarrayindex(key) - 1, array->reserved);
   Value *values = array->blocks[block];
   if (values != NULL) return 1;
-  values = allocintegerblock(L, size);
+  values = allocintegerblock(L, LUA_PART_BLOCK_SIZE);
   if (values == NULL) return 0;
   if (table->metatable != NULL) sealintegerblock(values, 1);
   array->blocks[block] = values;
-  array->slots += size;
+  array->slots += LUA_PART_BLOCK_SIZE;
   return 1;
 }
 
@@ -2067,11 +2062,11 @@ lu_mem luaH_size (const Table *owner, const Table *layout) {
         }
       }
       if (array != NULL) {
-        unsigned block, count = luaH_partblocks(array->size);
-        sz += partarraybytes(array->size);
+        unsigned block, count = luaH_partblockcount(array);
+        sz += partarraybytes(count);
         for (block = 0; block < count; ++block) {
           Value *slots = luaH_partblockview(array, block);
-          if (slots != NULL) sz += partblockbytes(luaH_arraycapacity(slots));
+          if (slots != NULL) sz += luaH_partblockbytes(luaH_arraycapacity(slots));
         }
       }
     }
@@ -2162,13 +2157,13 @@ void luaH_retire (lua_State *L, Table *t) {
       luaM_retire_(L, integers, intbytes(integers));
     }
     if (array != NULL) {
-      unsigned block, count = luaH_partblocks(array->size);
+      unsigned block, count = luaH_partblockcount(array);
       for (block = 0; block < count; ++block) {
         Value *slots = array->blocks[block];
         unsigned size = luaH_arraycapacity(slots);
-        if (slots != NULL) luaM_retire_(L, slots - size, partblockbytes(size));
+        if (slots != NULL) luaM_retire_(L, slots - size, luaH_partblockbytes(size));
       }
-      luaM_retire_(L, cast_voidp(array), partarraybytes(array->size));
+      luaM_retire_(L, cast_voidp(array), partarraybytes(count));
     }
   }
   if (parts > 1)
@@ -2188,13 +2183,13 @@ void luaH_freeparts (lua_State *L, Table *t, int private) {
     freehash(L, t, luaH_hashnodes(t, i), private);
     freeinthash(L, integers, private);
     if (array != NULL) {
-      unsigned block, count = luaH_partblocks(array->size);
+      unsigned block, count = luaH_partblockcount(array);
       for (block = 0; block < count; ++block) {
         Value *slots = array->blocks[block];
         unsigned size = luaH_arraycapacity(slots);
-        if (slots != NULL) freepart(L, slots - size, partblockbytes(size), private);
+        if (slots != NULL) freepart(L, slots - size, luaH_partblockbytes(size), private);
       }
-      freepart(L, cast_voidp(array), partarraybytes(array->size), private);
+      freepart(L, cast_voidp(array), partarraybytes(count), private);
     }
   }
   if (parts > 1) {
@@ -3107,13 +3102,13 @@ static void freegrowtharray (lua_State *L, LuaPartArray *array,
   for (; first < last; ++first) {
     Value *block = array->blocks[first];
     unsigned size = luaH_arraycapacity(block);
-    luaM_freemem(L, block - size, partblockbytes(size));
+    luaM_freemem(L, block - size, luaH_partblockbytes(size));
   }
-  luaM_freemem(L, array, partarraybytes(array->size));
+  luaM_freemem(L, array, partarraybytes(luaH_partblockcount(array)));
 }
 
 static Value *allocpartblock (lua_State *L, unsigned capacity) {
-  Value *block = luaM_realloc_(L, NULL, 0, partblockbytes(capacity));
+  Value *block = luaM_realloc_(L, NULL, 0, luaH_partblockbytes(capacity));
   if (block != NULL) {
     block += capacity;
     arrayheader(block)->size = capacity;
@@ -3138,7 +3133,10 @@ static Value *allocintegerblock (lua_State *L, unsigned size) {
 static void preparegrowth (lua_State *L, LuaHashPart *part,
                             LuaHashGrowth *growth, LuaPartSize size) {
   char *storage = NULL;
-  unsigned first = luaH_partblocks(size.previous), next = first;
+  /* The reservation is set when the hash directory is published and stays
+  ** fixed for this partition, even if an allocation drops admission. */
+  unsigned reserved = luaH_partreserved(__atomic_load_n(&part->array, __ATOMIC_ACQUIRE));
+  unsigned first = luaH_partblocks(size.previous, reserved), next = first;
   if (size.log > MAXHBITS || (size.log >= 0 && (1u << size.log) > MAXHSIZE))
     luaG_runerror(L, "table overflow");
   if (size.integers > MAXHSIZE ||
@@ -3165,21 +3163,21 @@ static void preparegrowth (lua_State *L, LuaHashPart *part,
     if (growth->integers == NULL) goto failed;
   }
   if (size.page != 0) {
-    unsigned capacity = luaH_partblocksize(size.page - 1);
+    unsigned capacity = luaH_partblocksize(size.page - 1, reserved);
     growth->page = size.integer ? allocintegerblock(L, capacity)
                                 : allocpartblock(L, capacity);
     if (growth->page == NULL) goto failed;
   }
   if (size.array != 0 && (size.page == 0 || size.array != size.previous)) {
-    unsigned count = luaH_partblocks(size.array);
-    growth->array = luaM_realloc_(L, NULL, 0, partarraybytes(size.array));
+    unsigned count = luaH_partblocks(size.array, reserved);
+    growth->array = luaM_realloc_(L, NULL, 0, partarraybytes(count));
     if (growth->array == NULL) goto failed;
     growth->array->size = size.array;
-    growth->array->reserved = 0;
+    growth->array->reserved = reserved;
     if (size.page != 0)
       memset(growth->array->blocks + next, 0, (count - next) * sizeof(Value *));
     for (; size.page == 0 && next < count; ++next) {
-      unsigned capacity = luaH_partblocksize(next);
+      unsigned capacity = luaH_partblocksize(next, reserved);
       Value *block = size.integer ? allocintegerblock(L, capacity)
                                   : allocpartblock(L, capacity);
       if (block == NULL) goto failed;
@@ -3192,7 +3190,7 @@ static void preparegrowth (lua_State *L, LuaHashPart *part,
     growth->previous = __atomic_load_n(&part->array, __ATOMIC_ACQUIRE);
     if (growth->previous != NULL && growth->previous->size == size.previous) {
       unsigned i;
-      growth->array->reserved = growth->previous->reserved;
+      lua_assert(growth->previous->reserved == reserved);
       for (i = 0; i < first; ++i)
         growth->array->blocks[i] = luaH_partblockview(growth->previous, i);
     }
@@ -3205,7 +3203,7 @@ static void preparegrowth (lua_State *L, LuaHashPart *part,
  failed:
   if (growth->page != NULL) {
     unsigned size = luaH_arraycapacity(growth->page);
-    luaM_freemem(L, growth->page - size, partblockbytes(size));
+    luaM_freemem(L, growth->page - size, luaH_partblockbytes(size));
   }
   if (growth->integers != NULL)
     luaM_freemem(L, growth->integers, intbytes(growth->integers));
@@ -3218,14 +3216,15 @@ static void preparegrowth (lua_State *L, LuaHashPart *part,
 static void finishgrowth (lua_State *L, LuaHashGrowth *growth) {
   if (growth->page != NULL) {
     unsigned size = luaH_arraycapacity(growth->page);
-    luaM_freemem(L, growth->page - size, partblockbytes(size));
+    luaM_freemem(L, growth->page - size, luaH_partblockbytes(size));
   }
   if (growth->integers != NULL)
     luaM_freemem(L, growth->integers, intbytes(growth->integers));
-  if (growth->array != NULL)
-    freegrowtharray(L, growth->array, luaH_partblocks(growth->size.previous),
-                     luaH_partblocks(growth->size.page == 0
-                       ? growth->size.array : growth->size.previous));
+  if (growth->array != NULL) {
+    unsigned first = luaH_partblocks(growth->size.previous, growth->array->reserved);
+    freegrowtharray(L, growth->array, first,
+                     growth->size.page == 0 ? luaH_partblockcount(growth->array) : first);
+  }
   if (growth->nodes != NULL && growth->size.log >= 0)
     luaM_freemem(L, hashbase(growth->nodes), sizehash(growth->nodes));
   if (growth->retirement != NULL) {
@@ -3236,7 +3235,7 @@ static void finishgrowth (lua_State *L, LuaHashGrowth *growth) {
 }
 
 static unsigned partlive (const LuaPartArray *array) {
-  unsigned total = 0, block, count = luaH_partblocks(luaH_partcapacity(array));
+  unsigned total = 0, block, count = luaH_partblockcount(array);
   for (block = 0; block < count; ++block) {
     const Value *values = luaH_partblockview(array, block);
     if (values == NULL) continue;
@@ -3321,8 +3320,9 @@ static void publishpartblocks (const Table *table, LuaHashPart *part,
                                LuaHashGrowth *growth) {
   lua_assert(currentblocks(part, growth));
   if (growth->size.page == 0 && growth->size.integer && table->metatable != NULL) {
-    unsigned i, end = luaH_partblocks(growth->size.array);
-    for (i = luaH_partblocks(growth->size.previous); i < end; ++i)
+    unsigned i = luaH_partblocks(growth->size.previous, growth->array->reserved);
+    unsigned end = luaH_partblockcount(growth->array);
+    for (; i < end; ++i)
       sealintegerblock(growth->array->blocks[i], 1);
   }
   growth->array->slots = luaH_partslots(growth->previous) +
@@ -3330,7 +3330,8 @@ static void publishpartblocks (const Table *table, LuaHashPart *part,
       growth->size.array - growth->size.previous);
   if (growth->previous != NULL) {
     growth->retirement->array = growth->previous;
-    growth->retirement->array_bytes = partarraybytes(growth->previous->size);
+    growth->retirement->array_bytes =
+      partarraybytes(luaH_partblockcount(growth->previous));
   }
   __atomic_store_n(&part->array, growth->array, __ATOMIC_RELEASE);
   growth->array = NULL;
@@ -3423,8 +3424,9 @@ static int __attribute__((noinline)) growsparseblock (
     Table *table, LuaHashPart *part, unsigned index, const TValue *value,
     LuaHashGrowth *growth, LuaPartSize *needed) {
   const LuaPartArray *old = part->array;
-  unsigned block = luaH_partblock(index - 1);
-  unsigned start = luaH_partblockstart(block);
+  unsigned reserved = luaH_partreserved(old);
+  unsigned block = luaH_partblock(index - 1, reserved);
+  unsigned start = luaH_partblockstart(block, reserved);
   unsigned offset = index - 1 - start;
   unsigned capacity = luaH_partcapacity(old);
   unsigned wanted = capacity, count = luaH_nodesize(part->nodes), i;
@@ -3447,8 +3449,8 @@ static int __attribute__((noinline)) growsparseblock (
   if (start >= capacity) {
     wanted = 1u << luaO_ceillog2(start + LUA_PART_BLOCK_SIZE);
     if (wanted > MAXASIZE ||
-        luaH_partblocks(wanted) > 4 * (cast_sizet(count) +
-          luaH_partblocks(luaH_partslots(old)) + 1)) return 0;
+        luaH_partblocks(wanted, reserved) > 4 * (cast_sizet(count) +
+          luaH_partblocks(luaH_partslots(old), reserved) + 1)) return 0;
   }
   lane = cast_uint(part - luaH_hashdir(table->node)->parts) + 1;
   first = luaH_indexfrompart(lane, start + 1);
@@ -3552,7 +3554,7 @@ static void invalidatemethod (lua_State *L, Table *table, TString *name) {
 ** its cell, or sees the frozen value and resolves the new image. */
 static Value *generalizepartblock (lua_State *L, LuaHashPart *part,
                                    unsigned block) {
-  unsigned i, size = luaH_partblocksize(block);
+  unsigned i, size = luaH_partblocksize(block, part->array->reserved);
   LuaTableRetirement *retirement = luaM_new(L, LuaTableRetirement);
   Value *replacement = allocpartblock(L, size);
   LuaPartArray *array;
@@ -3564,7 +3566,7 @@ static Value *generalizepartblock (lua_State *L, LuaHashPart *part,
   array = part->array;
   old = luaH_partblockview(array, block);
   if (!luaH_partinteger(old)) {
-    luaM_freemem(L, replacement - size, partblockbytes(size));
+    luaM_freemem(L, replacement - size, luaH_partblockbytes(size));
     luaM_free(L, retirement);
     return old;
   }
@@ -3579,7 +3581,7 @@ static Value *generalizepartblock (lua_State *L, LuaHashPart *part,
     }
   }
   retirement->array = old - size;
-  retirement->array_bytes = partblockbytes(size);
+  retirement->array_bytes = luaH_partblockbytes(size);
   retirement->nodes = NULL;
   retirement->node_bytes = 0;
   __atomic_store_n(&array->blocks[block], replacement, __ATOMIC_RELEASE);
@@ -3591,7 +3593,7 @@ static Value *generalizepartblock (lua_State *L, LuaHashPart *part,
 static LuaPartSize arrayblocksize (const LuaPartArray *array, unsigned index,
                                    const TValue *value) {
   return (LuaPartSize){array->size, array->size, LUA_PART_KEEP_HASH,
-    luaH_arrayintfits(value), 0, 0, luaH_partblock(index - 1) + 1};
+    luaH_arrayintfits(value), 0, 0, luaH_partblock(index - 1, array->reserved) + 1};
 }
 
 /* The reservation assigns this range to the array before any insertions.
@@ -3600,8 +3602,8 @@ static int __attribute__((noinline)) openarrayblock (
     lua_State *L, Table *table, LuaHashPart *part, unsigned index,
     const TValue *value, int raw, LuaHashGrowth *growth, LuaPartSize *needed) {
   LuaPartArray *array = part->array;
-  unsigned block = luaH_partblock(index - 1);
-  unsigned offset = index - 1 - luaH_partblockstart(block);
+  unsigned block = luaH_partblock(index - 1, array->reserved);
+  unsigned offset = index - 1 - luaH_partblockstart(block, array->reserved);
   int integer = luaH_arrayintfits(value);
   Value *page;
   uint64_t revision;
@@ -3679,7 +3681,8 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
           storearrayinteger(table, cell, value);
           return 1;
         }
-        array = generalizepartblock(L, part, luaH_partblock(arrayindex - 1));
+        array = generalizepartblock(L, part, luaH_partblock(arrayindex - 1,
+                                                           segments->reserved));
       }
       if (!ttisnil(value) && !luaH_arrayintfits(value))
         __atomic_store_n(&part->general_array, 1, __ATOMIC_RELAXED);

@@ -221,7 +221,7 @@ int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
     const LuaHashPart *part = directory != NULL ? luaH_part(directory, i) : NULL;
     if (i != 0) {
       const LuaPartArray *array = __atomic_load_n(&part->array, __ATOMIC_ACQUIRE);
-      unsigned block, count = luaH_partblocks(luaH_partcapacity(array));
+      unsigned block, count = luaH_partblockcount(array);
       LuaIntHash *integers = references ? NULL :
         __atomic_load_n(&directory->integers[i - 1], __ATOMIC_ACQUIRE);
       view.node = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
