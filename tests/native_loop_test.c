@@ -51,6 +51,45 @@ static struct {
   int ready, updated;
 } captured_field;
 
+enum { INTEGER_READ, INTEGER_WRITE_CLAIMED, INTEGER_WRITE_OPTIMISTIC };
+
+static struct {
+  lua_State *executor;
+  Table *table;
+  lua_Integer key;
+  int mode, ready, changed;
+} integer_page;
+
+static const lua_Integer wide_integer = (lua_Integer)1 << 42;
+
+LuaHashPart *__real_luaH_claimintegers(lua_State *, const LuaIntegerBorrow *);
+LuaHashPart *__wrap_luaH_claimintegers(lua_State *L,
+                                       const LuaIntegerBorrow *borrow) {
+  LuaHashPart *part = __real_luaH_claimintegers(L, borrow);
+  if (part != NULL && L == integer_page.executor &&
+      integer_page.mode == INTEGER_WRITE_CLAIMED &&
+      !__atomic_exchange_n(&integer_page.ready, 1, __ATOMIC_ACQ_REL)) {
+    while (!luaA_lockwatched(&borrow->table->access))
+      sched_yield();
+  }
+  return part;
+}
+
+uint64_t *__real_luaH_borrowintegers(Table *, lua_Integer, LuaIntegerBorrow *);
+uint64_t *__wrap_luaH_borrowintegers(Table *table, lua_Integer key,
+                                     LuaIntegerBorrow *borrow) {
+  uint64_t *result = __real_luaH_borrowintegers(table, key, borrow);
+  if (result != NULL && table == integer_page.table &&
+      integer_page.mode != INTEGER_WRITE_CLAIMED &&
+      !__atomic_load_n(&integer_page.ready, __ATOMIC_RELAXED)) {
+    integer_page.key = key;
+    __atomic_store_n(&integer_page.ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&integer_page.changed, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return result;
+}
+
 int __real_luaH_trygetloophash(lua_State *, Table *, TString *, TValue *,
                                lu_byte *, LuaNamedBorrow *);
 int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
@@ -429,6 +468,91 @@ static void check_captured_fields(lua_State *L) {
     /* The iteration that observes the first marker already read its field. */
     require(marked > 1 && marked <= STEPS);
     require(lua_tointeger(reader, -2) == STEPS + (marked - 1) * (mode - 1));
+  }
+}
+
+static void *change_integer_page(void *thread) {
+  lua_State *L = thread;
+  while (!__atomic_load_n(&integer_page.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  if (integer_page.mode != INTEGER_READ) {
+    if (integer_page.mode == INTEGER_WRITE_OPTIMISTIC) {
+      /* Retire the borrowed page, then change the key's assignment rules. */
+      lua_pushinteger(L, wide_integer);
+      lua_rawseti(L, 1, integer_page.key);
+      lua_pushnil(L);
+      lua_rawseti(L, 1, integer_page.key);
+    }
+    require(lua_setmetatable(L, 1));
+  } else {
+    lua_pushinteger(L, wide_integer);
+    lua_rawseti(L, 1, integer_page.key);
+  }
+  __atomic_store_n(&integer_page.changed, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_integer_page(lua_State *L, int mode) {
+  enum { cells = 8192 };
+  const lua_Integer first = -65536;
+  const int storing = mode != INTEGER_READ;
+  const char *program =
+      storing ? "return function(t,first,n) for i=1,n do t[first+i]=i end end"
+              : "return function(t,first,n) local sum=0; "
+                "for i=1,n do sum=sum+t[first+i] end; return sum end";
+  pthread_t changes;
+  lua_State *executor, *mutator;
+  int results;
+  const LClosure *closure;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  for (int i = 1; i <= cells - storing; i++) {
+    lua_pushinteger(L, 1);
+    lua_rawseti(L, 1, first + i);
+  }
+  require(luaL_dostring(L, program) == LUA_OK);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  executor = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, executor, 2);
+  lua_pushinteger(executor, first);
+  lua_pushinteger(executor, cells);
+  mutator = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, mutator, 1);
+  if (storing) {
+    require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                             "rawset(t,k,v+1) end}") == LUA_OK);
+    lua_xmove(L, mutator, 1);
+  }
+  integer_page.executor = executor;
+  integer_page.table = (Table *)lua_topointer(L, 1);
+  integer_page.mode = mode;
+  __atomic_store_n(&integer_page.ready, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&integer_page.changed, 0, __ATOMIC_RELAXED);
+  lua_gc(L, LUA_GCSTOP);
+  require(pthread_create(&changes, NULL, change_integer_page, mutator) == 0);
+  require(lua_resume(executor, L, 3, &results) == LUA_OK);
+  require(pthread_join(changes, NULL) == 0);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  integer_page.executor = NULL;
+  integer_page.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  if (storing) {
+    require(results == 0);
+    for (int i = 1; i <= cells; i++) {
+      require(lua_rawgeti(L, 1, first + i) == LUA_TNUMBER);
+      int intercepted = i == cells || (mode == INTEGER_WRITE_OPTIMISTIC &&
+                                       first + i == integer_page.key);
+      require(lua_tointeger(L, -1) == i + intercepted);
+      lua_pop(L, 1);
+    }
+  } else {
+    require(results == 1);
+    require(lua_tointeger(executor, -1) == cells - 1 + wide_integer);
   }
 }
 
@@ -2093,6 +2217,9 @@ int main(int argc, char **argv) {
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
     check_captured_fields(L);
+    check_integer_page(L, INTEGER_WRITE_CLAIMED);
+    check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
+    check_integer_page(L, INTEGER_READ);
   } else if (strcmp(argv[1], "shared_array_incremental") == 0 ||
              strcmp(argv[1], "shared_array_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC

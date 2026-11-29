@@ -5454,6 +5454,67 @@ int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
 
 static int readsequence (lua_State *L, Table *table, uint64_t *sequence);
 
+/* Retain the directory for this layout, but resolve the live page on each
+** span miss. Page replacement seals the old slots before copying them. */
+uint64_t *luaH_borrowintegers (Table *table, lua_Integer key,
+                                LuaIntegerBorrow *borrow) {
+  uint64_t layout;
+  LuaHashDirectory *directory;
+  LuaIntHash *leaf;
+  unsigned lane;
+  if (borrow->table == table && luaH_samelayout(table, borrow->layout)) {
+    directory = borrow->directory;
+    layout = borrow->layout;
+  }
+  else {
+    layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    directory = luaH_hashdir(image);
+    if ((layout & 1) || directory == NULL || luaH_isrefdir(image) ||
+        __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+      return NULL;
+  }
+  if (!luaH_intkey(directory->intbase, key)) return NULL;
+  lane = directory->intbase & LUA_INTBASE_RANGE ? rangepart(key) :
+         luaH_inthashpart(key);
+  leaf = __atomic_load_n(&directory->integers[lane - 1], __ATOMIC_ACQUIRE);
+  if (leaf != NULL) leaf = luaH_intleaf(leaf, key);
+  if (leaf != NULL && luaH_intdirect(leaf)) {
+    unsigned first, shift, width;
+    if (leaf->flags & LUA_INT_RANGE) {
+      first = leaf->first >> LUA_INT_HINT_RESIDUE_SHIFT;
+      shift = luaH_intstride(leaf->first);
+      width = LUA_INT_RANGE_SIZE;
+    }
+    else if ((leaf->flags & LUA_INT_PAGE) && luaH_sparseshift(key) != 0) {
+      first = leaf->first;
+      shift = 0;
+      width = LUA_INT_PAGE_SIZE;
+    }
+    else return NULL;
+    lua_assert(first < width);
+    lua_Unsigned extent = cast(lua_Unsigned, leaf->size) << shift;
+    if (extent > width - first) extent = width - first;
+    LuaIntegerBorrow span = {table, directory, leaf->slots, leaf->base + first,
+                              layout, cast_uint(extent), (1u << shift) - 1,
+                              shift, lane};
+    uint64_t *slot = luaH_intborrowcell(&span, table, key);
+    if (slot == NULL) return NULL;
+    *borrow = span;
+    return slot;
+  }
+  return NULL;
+}
+
+LuaHashPart *luaH_claimintegers (lua_State *L, const LuaIntegerBorrow *borrow) {
+  LuaHashPart *part = luaH_part(borrow->directory, borrow->partition);
+  LuaPartNotice notice = {0};
+  if (luaH_tryclaimpart(L, borrow->table, part, borrow->layout, &notice))
+    return part;
+  if (notice.flags != 0) luaH_notifypart(L, &notice);
+  return NULL;
+}
+
 /* A replacement map seals each old slot before publication. An unsealed
 ** scalar was present when its word was read, even if another slot in this
 ** partition is changing. Wide values still need revision validation. */

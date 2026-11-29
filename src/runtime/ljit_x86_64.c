@@ -23,14 +23,19 @@ typedef struct Emitter {
   unsigned char *exits[384];
   unsigned nexits;
   unsigned array_borrows, capture_borrows;
-  int failed, table_writes, array_batch, iteration_budget;
+  int failed, table_writes, integer_reads, array_batch, iteration_budget;
 } Emitter;
 
 typedef struct LoopBorrows {
   LuaHashBorrow hash;
   Table *array_table;
   LuaTableWriter *array_writer;
-  LuaArrayBorrow arrays[];
+  LuaIntegerBorrow integer_read;
+  LuaIntegerBorrow integer_write;
+  LuaHashPart *integer_part;
+  uint64_t integer_misses;
+  int integer_tried;
+  _Alignas(16) LuaArrayBorrow arrays[];
 } LoopBorrows;
 
 typedef struct LuaCapturedField {
@@ -370,21 +375,49 @@ l_sinline Value *borrowedarraycell (Table *table, lua_Integer key,
 }
 
 static int getloopindex (lua_State *L, TValue *dst, const TValue *table,
-                          const TValue *key, const LuaHashBorrow *hash,
+                          const TValue *key, LoopBorrows *borrows,
                           LuaArrayBorrow *array) {
   if (ttistable(table)) {
     Table *t = hvalue(table);
-    if (ttisinteger(key) && ivalue(key) > 0) {
-      Value *cell = borrowedarraycell(t, ivalue(key), array);
-      if (cell != NULL) {
-        lua_Integer integer = luaH_partintload(cell);
-        if (luaH_arrayintpresent(integer) && luaH_strongaccess(L, t)) {
-          setivalue(dst, integer);
-          return 1;
+    if (ttisinteger(key)) {
+      lua_Integer index = ivalue(key);
+      if (luaH_sparseshift(index) != 0) {
+        LuaIntegerBorrow *borrow = &borrows->integer_read;
+        uint64_t *slot = luaH_intborrowcell(borrow, t, index);
+        if (slot == NULL) {
+          if (borrow->table != t && luaA_localtable(L, t)) {
+            TValue value;
+            /* The sparse key lies outside the array index range. */
+            lu_byte tag = luaH_getinthash(t, index, &value);
+            if (luaV_needsindex(luaH_privatevalue(L, t, &value, tag))) return 0;
+            setobj(L, dst, &value);
+            return 1;
+          }
+          slot = luaH_borrowintegers(t, index, borrow);
+        }
+        if (slot != NULL) {
+          uint64_t word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+          if ((word & (LUA_IHASH_KIND | LUA_IHASH_SEAL)) == LUA_IHASH_VALUE &&
+              cast(uint32_t, word) == cast(uint32_t, index) &&
+              luaH_samelayout(t, borrow->layout)) {
+            setivalue(dst, luaH_intvalueof(word));
+            return 1;
+          }
+          borrow->table = NULL;
+        }
+      }
+      else if (index > 0 && array != NULL) {
+        Value *cell = borrowedarraycell(t, index, array);
+        if (cell != NULL) {
+          lua_Integer integer = luaH_partintload(cell);
+          if (luaH_arrayintpresent(integer) && luaH_strongaccess(L, t)) {
+            setivalue(dst, integer);
+            return 1;
+          }
         }
       }
     }
-    if (luaH_tryloopget(L, t, key, dst, hash)) return 1;
+    if (array != NULL && luaH_tryloopget(L, t, key, dst, &borrows->hash)) return 1;
   }
   return gettable(L, dst, table, key);
 }
@@ -548,18 +581,86 @@ static void endarraybatch (lua_State *L, LoopBorrows *borrows) {
   }
 }
 
+static void endintegerbatch (lua_State *L, LoopBorrows *borrows) {
+  if (borrows->integer_part != NULL) {
+    luaH_releasepart(L, borrows->integer_write.table, borrows->integer_part);
+    borrows->integer_part = NULL;
+  }
+}
+
+static void endindexbatch (lua_State *L, LoopBorrows *borrows) {
+  endarraybatch(L, borrows);
+  endintegerbatch(L, borrows);
+}
+
+/* The first write is optimistic. Reusing the span can amortize admission,
+** which excludes structural writes through the rest of the reservation. */
+l_sinline int setborrowedinteger (lua_State *L, Table *table, lua_Integer key,
+                                  const TValue *value, LoopBorrows *borrows,
+                                  const LuaArrayBorrow *site) {
+  LuaIntegerBorrow *borrow = &borrows->integer_write;
+  uint64_t replacement = luaH_intword(key, value);
+  uint64_t *slot;
+  if (replacement == 0) return 0;
+  slot = luaH_intborrowcell(borrow, table, key);
+  int reuse = slot != NULL;
+  if (!reuse) {
+    uint64_t miss = UINT64_C(1) << (site - borrows->arrays);
+    if (borrows->integer_misses & miss) return 0;
+    endindexbatch(L, borrows);
+    slot = luaH_borrowintegers(table, key, borrow);
+    if (slot == NULL) {
+      borrows->integer_misses |= miss;
+      return 0;
+    }
+    borrows->integer_tried = 0;
+  }
+  uint64_t word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if ((word & (LUA_IHASH_KIND | LUA_IHASH_SEAL)) != LUA_IHASH_VALUE ||
+      cast(uint32_t, word) != cast(uint32_t, key)) {
+    borrows->integer_misses |= UINT64_C(1) << (site - borrows->arrays);
+    borrow->extent = 0;
+    return 0;
+  }
+  if (borrows->integer_part == NULL) {
+    if (!luaH_samelayout(table, borrow->layout) || !luaH_sharedwriteallowed(L, table))
+      return 0;
+    if (reuse && !borrows->integer_tried) {
+      endarraybatch(L, borrows);
+      borrows->integer_tried = 1;
+      borrows->integer_part = luaH_claimintegers(L, borrow);
+      if (borrows->integer_part != NULL) {
+        /* A structural writer may have completed before our claim. */
+        word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if ((word & (LUA_IHASH_KIND | LUA_IHASH_SEAL)) != LUA_IHASH_VALUE ||
+            cast(uint32_t, word) != cast(uint32_t, key)) return 0;
+      }
+    }
+  }
+  if (borrows->integer_part != NULL)
+    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+  else if (!__atomic_compare_exchange_n(slot, &word, replacement, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return 0;
+  --L->poll_remaining;
+  return 1;
+}
+
 /* A packed slot has no separate tag or collector edge. Layout owners drain
 ** admitted writers before moving cells or changing the metatable. Once
 ** admitted with no metatable, concurrent scalar stores can publish directly. */
 static int setbatchindex (lua_State *L, const TValue *receiver, const TValue *key,
                           TValue *value, LoopBorrows *borrows, LuaArrayBorrow *array) {
+  if (ttistable(receiver) && ttisinteger(key) && luaH_sparseshift(ivalue(key)) != 0 &&
+      setborrowedinteger(L, hvalue(receiver), ivalue(key), value, borrows, array))
+    return 1;
   if (ttistable(receiver) && ttisinteger(key) && ivalue(key) > 0 &&
       luaH_arrayintfits(value)) {
     Table *table = hvalue(receiver);
     Value *cell = borrowedarraycell(table, ivalue(key), array);
     if (cell != NULL && luaH_sharedwriteallowed(L, table)) {
       if (borrows->array_table != table) {
-        endarraybatch(L, borrows);
+        endindexbatch(L, borrows);
         if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL) {
           LuaTableWriter *writer = luaH_claimwriter(L, table, borrows, array->layout);
           if (writer != NULL) {
@@ -576,7 +677,7 @@ static int setbatchindex (lua_State *L, const TValue *receiver, const TValue *ke
       }
     }
   }
-  endarraybatch(L, borrows);
+  endindexbatch(L, borrows);
   return setindex(L, receiver, key, value, &borrows->hash, array);
 }
 
@@ -679,7 +780,8 @@ static unsigned arrayborrowoffset (unsigned site) {
 }
 
 static unsigned captureborrowoffset (const Emitter *e, unsigned site) {
-  unsigned arrays = e->table_writes ? arrayborrowoffset(e->array_borrows) : 0;
+  unsigned arrays = e->table_writes ? arrayborrowoffset(e->array_borrows) :
+    e->integer_reads ? arrayborrowoffset(0) : 0;
   return arrays + site * sizeof(LuaCapturedField);
 }
 
@@ -845,9 +947,10 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       }
       else {
         argument(e, 1, c);
-        if (e->table_writes) {
-          emit(e, 0x49, 0x89, 0xe0);  /* r8 = borrowed hash record at rsp */
-          arrayborrowarg(e, site);
+        if (e->table_writes || e->integer_reads) {
+          emit(e, 0x49, 0x89, 0xe0);  /* r8 = borrowed table storage at rsp */
+          if (e->table_writes) arrayborrowarg(e, site);
+          else emit(e, 0x45, 0x31, 0xc9);  /* xor r9d, r9d */
           call(e, cast(uintptr_t, getloopindex), 1);
         }
         else call(e, cast(uintptr_t, gettable), 1);
@@ -861,11 +964,13 @@ static void forgettableborrows (Emitter *e) {
   _Static_assert(offsetof(LuaHashBorrow, table) == 0 &&
                    offsetof(LuaArrayBorrow, table) == 0,
                  "the first borrow word is its validity guard");
-  if (e->table_writes) {
+  if (e->table_writes || e->integer_reads) {
     unsigned i;
     emit(e, 0x31, 0xc0);  /* xor eax, eax */
     emit(e, 0x48, 0x89, 0x04, 0x24);  /* mov [rsp], rax */
-    for (i = 0; i < e->array_borrows; ++i) {
+    emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + integer_read.table], rax */
+    word(e, offsetof(LoopBorrows, integer_read) + offsetof(LuaIntegerBorrow, table));
+    for (i = 0; e->table_writes && i < e->array_borrows; ++i) {
       emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + offset], rax */
       word(e, arrayborrowoffset(i));
     }
@@ -989,7 +1094,7 @@ static void entryframe (Emitter *e) {
                    sizeof(LuaArrayBorrow) % 16 == 0 &&
                    sizeof(LuaCapturedField) % 16 == 0,
                  "the borrow record must keep call alignment");
-  if (e->table_writes || e->capture_borrows != 0) {
+  if (e->table_writes || e->integer_reads || e->capture_borrows != 0) {
     emit(e, 0x48, 0x81, 0xec);  /* sub rsp, size */
     word(e, captureborrowoffset(e, e->capture_borrows));
     forgettableborrows(e);
@@ -1003,6 +1108,12 @@ static void entryframe (Emitter *e) {
     if (e->array_batch) {
       emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + array_table], rax (zero) */
       word(e, offsetof(LoopBorrows, array_table));
+      emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + integer_write.table], rax */
+      word(e, offsetof(LoopBorrows, integer_write) + offsetof(LuaIntegerBorrow, table));
+      emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + integer_part], rax */
+      word(e, offsetof(LoopBorrows, integer_part));
+      emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + integer_misses], rax */
+      word(e, offsetof(LoopBorrows, integer_misses));
     }
   }
   emit(e, 0x49, 0x89, 0xfc);        /* r12 = frame */
@@ -1017,16 +1128,17 @@ void leaveframe (Emitter *e) {
   savebudget(e);
   if (e->array_batch) {
     unsigned char *unclaimed;
-    emit(e, 0x48, 0x83, 0xbc, 0x24);  /* cmp qword [rsp + array_table], 0 */
+    emit(e, 0x48, 0x8b, 0x84, 0x24);  /* mov rax, [rsp + array_table] */
     word(e, offsetof(LoopBorrows, array_table));
-    emit(e, 0);
+    emit(e, 0x48, 0x0b, 0x84, 0x24);  /* or rax, [rsp + integer_part] */
+    word(e, offsetof(LoopBorrows, integer_part));
     unclaimed = branch(e, EQUAL);
     emit(e, 0x4c, 0x89, 0xf7, 0x48, 0x89, 0xe6);  /* rdi = thread; rsi = rsp */
-    call(e, cast(uintptr_t, endarraybatch), 0);
+    call(e, cast(uintptr_t, endindexbatch), 0);
     linkbranch(e, unclaimed, e->next);
   }
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
-  if (e->table_writes || e->capture_borrows != 0) {
+  if (e->table_writes || e->integer_reads || e->capture_borrows != 0) {
     emit(e, 0x48, 0x81, 0xc4);  /* add rsp, size */
     word(e, captureborrowoffset(e, e->capture_borrows));
   }
@@ -1181,15 +1293,18 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   int array_writes = 0, can_park = 0;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
+  _Static_assert(LUA_LOOP_MAX_WORDS <= 64, "the failed claims fit the site mask");
   for (pc = 0; pc < last; pc++) {
     OpCode op = GET_OPCODE(body[pc]);
     if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
     if (op == OP_GETTABLE || op == OP_SETTABLE) ++e.array_borrows;
+    if (op == OP_GETTABLE) e.integer_reads = 1;
     if (op == OP_GETTABUP) ++e.capture_borrows;
     array_writes |= op == OP_SETTABLE;
     can_park |= !boundedloopop(op);
   }
   e.iteration_budget = !can_park;
+  if (can_park) e.integer_reads = 0;
   if (can_park) e.capture_borrows = 0;
   e.array_batch = array_writes && !can_park;
   entryframe(&e);

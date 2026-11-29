@@ -669,6 +669,29 @@ typedef struct LuaHashBorrow {
   uint64_t layout;
 } LuaHashBorrow;
 
+/* A direct integer page has one slot per member of this bounded span. */
+typedef struct LuaIntegerBorrow {
+  Table *table;
+  LuaHashDirectory *directory;
+  uint64_t *slots;
+  lua_Unsigned first;
+  uint64_t layout;
+  unsigned extent, mask, shift, partition;
+} LuaIntegerBorrow;
+
+l_sinline uint64_t *luaH_intborrowcell (const LuaIntegerBorrow *borrow,
+                                        Table *table, lua_Integer key) {
+  if (borrow->table == table) {
+    lua_Unsigned offset = l_castS2U(key) - borrow->first;
+    if (offset < borrow->extent && !(offset & borrow->mask))
+      return borrow->slots + (offset >> borrow->shift);
+  }
+  return NULL;
+}
+
+LUAI_FUNC uint64_t *luaH_borrowintegers (Table *, lua_Integer, LuaIntegerBorrow *);
+LUAI_FUNC LuaHashPart *luaH_claimintegers (lua_State *, const LuaIntegerBorrow *);
+
 /* A compiled index access retains an integer block for one admitted burst. */
 typedef struct LuaArrayBorrow {
   Table *table;
