@@ -2166,6 +2166,12 @@ static int protected_trampoline_without_managed_slot(lua_State *L) {
     call_protected_trampoline(L);
     lua_pop(L, 1);
   }
+  require(lua_gettop(L) == 3);
+  lua_pushcfunction(L, protected_trampoline);
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
+  require(lua_gettop(L) == 4 && lua_rawequal(L, -1, 3));
+  lua_pop(L, 1);
   blocked_leaf(L);
   call_protected_trampoline(L);
   native_operation_done();
@@ -4195,7 +4201,13 @@ int main(int argc, char **argv) {
     native_operation_without_slot(
         f, protected_trampoline_without_managed_slot,
         "local function add(value) return value+1 end; "
-        "local result=native_table_operation(add); return result",
+        "local marker, closed={},false; "
+        "local function fail() "
+        "  local guard <close> = setmetatable({}, {__close=function(_, why) "
+        "    assert(why==marker); closed=true end}); error(marker,0) "
+        "end; "
+        "local result=native_table_operation(add,fail,marker); "
+        "assert(closed); return result",
         0);
   else if (strcmp(argv[1], "native_compiled_table_callback_without_slot") == 0)
     native_operation_without_slot(

@@ -68,26 +68,31 @@
 ** =======================================================
 */
 
-/* chained list of long jump buffers */
-typedef struct lua_longjmp {
-  struct lua_longjmp *previous;
-  struct lua_longjmp *execution_previous;
-  NativeStackContext *context;
-  LuaExecution *execution;
+/* Recovery state is only used when retiring or unwinding a boundary. */
+typedef struct LuaUnwindState {
   unsigned execution_native_depth;
   LuaCallScope *execution_trusted;
-  LuaGCFrame *gc_frame;
-  volatile pthread_t carrier;
-  intptr_t b[5];  /* compiler-owned stack context; no libc thread encoding */
-  volatile TStatus status;  /* error code */
   lu_byte luthr_stack_overflow;
   LuaNativeRoot *native_roots;
   unsigned native_depth;
   unsigned reclaiming;
   LuaWorldScope world_scope;
   LuaObjectScope *object_scopes;
-  LuaCoroutineScope *coroutine_scopes;
   LuaApiRegion *api_region;
+} LuaUnwindState;
+
+/* chained list of long jump buffers */
+typedef struct lua_longjmp {
+  struct lua_longjmp *previous;
+  struct lua_longjmp *execution_previous;
+  NativeStackContext *context;
+  LuaExecution *execution;
+  const LuaUnwindState *unwind;
+  LuaGCFrame *gc_frame;
+  LuaCoroutineScope *coroutine_scopes;
+  volatile pthread_t carrier;
+  intptr_t b[5];  /* compiler-owned stack context; no libc thread encoding */
+  volatile TStatus status;  /* error code */
 } lua_longjmp;
 
 /* Only this logical execution owns these retained native stack locations.
@@ -165,8 +170,8 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
       abort();
     }
     luaO_unwind(L->errorJmp->coroutine_scopes);
-    luaA_unwind(L, L->errorJmp->object_scopes);
-    context->api_region = L->errorJmp->api_region;
+    luaA_unwind(L, L->errorJmp->unwind->object_scopes);
+    context->api_region = L->errorJmp->unwind->api_region;
     L->errorJmp->status = errcode;  /* set status */
     LUAI_THROW(L, L->errorJmp);  /* jump to it */
   }
@@ -245,14 +250,16 @@ int luaD_canselfclose (lua_State *L) {
 
 l_noret luaD_throwbaselevel (lua_State *L, TStatus errcode) {
   if (L->errorJmp) {
+    const LuaUnwindState *unwind;
     /* unroll error entries up to the first level */
     while (L->errorJmp->previous != NULL)
       L->errorJmp = L->errorJmp->previous;
+    unwind = L->errorJmp->unwind;
     luaO_unwind(L->errorJmp->coroutine_scopes);
-    luaA_unwind(L, L->errorJmp->object_scopes);
-    luaX_context(L)->overflow = L->errorJmp->luthr_stack_overflow;
-    L->native_roots = L->errorJmp->native_roots;
-    luaW_restore(L, L->errorJmp->world_scope, L->errorJmp->native_depth);
+    luaA_unwind(L, unwind->object_scopes);
+    luaX_context(L)->overflow = unwind->luthr_stack_overflow;
+    L->native_roots = unwind->native_roots;
+    luaW_restore(L, unwind->world_scope, unwind->native_depth);
   }
   luaD_throw(L, errcode);
 }
@@ -262,59 +269,62 @@ static __attribute__((noinline)) TStatus finishprotected (lua_State *L,
     lua_longjmp *lj, l_uint32 oldnCcalls) {
   NativeStackContext *context = lj->context;
   LuaExecution *execution = lj->execution;
+  const LuaUnwindState *unwind = lj->unwind;
   TStatus status;
   luaC_restoregcframe(lj->gc_frame);
-  context->api_region = lj->api_region;
-  L->reclaiming = lj->reclaiming;
+  context->api_region = unwind->api_region;
+  L->reclaiming = unwind->reclaiming;
   /* Retire the jump buffer before any cleanup callback can park this stack. */
   if (execution != NULL) {
     execution->protected = lj->execution_previous;
-    execution->trusted = lj->execution_trusted;
+    execution->trusted = unwind->execution_trusted;
   }
   /* A managed coroutine yield can keep running on this task. Release the
   ** cached permit on a scheduler park, an error, or an abandoned native frame.
   ** Self-close can abandon a native frame while reporting LUA_OK. */
   status = lj->status;
   if (execution != NULL &&
-      (execution->native_depth != lj->execution_native_depth ||
+      (execution->native_depth != unwind->execution_native_depth ||
        (status != LUA_OK &&
         (status != LUA_YIELD || execution->scheduler == NULL))))
-    luaQ_restorenative(execution, L, lj->execution_native_depth);
+    luaQ_restorenative(execution, L, unwind->execution_native_depth);
   if (status != LUA_OK) {
-    L->native_roots = lj->native_roots;  /* native scopes have unwound */
-    luaW_restore(L, lj->world_scope, lj->native_depth);
+    L->native_roots = unwind->native_roots;  /* native scopes have unwound */
+    luaW_restore(L, unwind->world_scope, unwind->native_depth);
   }
   L->errorJmp = lj->previous;  /* restore old error handler */
   L->nCcalls = oldnCcalls;
   if (l_unlikely(status != LUA_OK))
-    context->overflow = lj->luthr_stack_overflow;
+    context->overflow = unwind->luthr_stack_overflow;
   return status;
 }
 
 static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
                               NativeStackContext *context) {
   l_uint32 oldnCcalls = L->nCcalls;
+  LuaUnwindState unwind;
   lua_longjmp lj;
   lj.status = LUA_OK;
   lj.carrier = pthread_self();
   lj.context = context;
   lj.execution = context->execution;
-  lj.execution_native_depth = lj.execution != NULL
+  unwind.execution_native_depth = lj.execution != NULL
                               ? lj.execution->native_depth : 0;
-  lj.execution_trusted = lj.execution != NULL ? lj.execution->trusted : NULL;
+  unwind.execution_trusted = lj.execution != NULL ? lj.execution->trusted : NULL;
   lj.execution_previous = lj.execution != NULL
                            ? lj.execution->protected : NULL;
   if (lj.execution != NULL)
     lj.execution->protected = &lj;
-  lj.luthr_stack_overflow = context->overflow;
-  lj.native_roots = L->native_roots;
-  lj.native_depth = L->native_depth;
-  lj.reclaiming = L->reclaiming;
+  unwind.luthr_stack_overflow = context->overflow;
+  unwind.native_roots = L->native_roots;
+  unwind.native_depth = L->native_depth;
+  unwind.reclaiming = L->reclaiming;
   lj.gc_frame = luaC_gcframe();
-  lj.world_scope = luaW_scope(L);
-  lj.object_scopes = L->object_scopes;
+  unwind.world_scope = luaW_scope(L);
+  unwind.object_scopes = L->object_scopes;
   lj.coroutine_scopes = context->coroutine_scopes;
-  lj.api_region = context->api_region;
+  unwind.api_region = context->api_region;
+  lj.unwind = &unwind;
   lj.previous = L->errorJmp;  /* chain new error handler */
   L->errorJmp = &lj;
   LUAI_TRY(L, &lj, f, ud);  /* call 'f' catching errors */
@@ -2016,9 +2026,14 @@ TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
 
 
 #if !defined(HARDSTACKTESTS)
+/* A bounded native call nested inside one detached activation has no
+** managed scopes to retain. All such calls share this recovery state. */
+static const LuaUnwindState detachedunwind = {
+  .execution_native_depth = 1, .native_depth = 1
+};
+
 struct NativeProtectedCall {
   lua_CFunction function;
-  int managed;
   int bounded_return;
 };
 
@@ -2026,7 +2041,7 @@ struct NativeProtectedCall {
 /* The enclosing opaque call already owns the carrier and any native permit.
 ** Publish the nested frame under a stack claim and let the callee enter
 ** managed execution through the usual APIs whenever it needs it. */
-static void f_nativeprotected (lua_State *L, void *ud) {
+static __attribute__((noinline)) void f_nativeprotected (lua_State *L, void *ud) {
   struct NativeProtectedCall *call = cast(struct NativeProtectedCall *, ud);
   int n;
   luaW_publishnativearguments(L, L->ci->func.p);
@@ -2048,15 +2063,14 @@ static void f_nativeprotected (lua_State *L, void *ud) {
     luaX_leavebounded(L);
   }
   lua_lock(L);
-  call->managed = 1;
   api_checknelems(L, n);
   luaD_poscall(L, L->ci, n);
 }
 
 
 /* The outer call pins the carrier, and entry through the bounded stack gate
-** holds neither the heap nor an API region. Keep the full recovery record
-** for reentrant Lua, including scopes that a nested error might abandon. */
+** holds neither the heap nor an API region. The jump buffer still belongs to
+** this call, and the coroutine and GC chains record its actual entry point. */
 static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *call,
                                     NativeStackContext *context) {
   LuaExecution *execution = context->execution;
@@ -2064,23 +2078,16 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
   lua_longjmp lj;
   lua_assert(context->api_region == NULL && L->object_scopes == NULL);
   lua_assert(L->world_depth == 0 && !luaW_ownsheap(L));
-  lua_assert(execution == NULL || execution->trusted == NULL);
+  lua_assert(execution == NULL || (execution->trusted == NULL &&
+                                  execution->native_depth == 1));
   lj.previous = L->errorJmp;
   lj.carrier = lj.previous->carrier;
   lj.context = context;
   lj.execution = execution;
-  lj.execution_native_depth = execution != NULL ? execution->native_depth : 0;
-  lj.execution_trusted = NULL;
   lj.execution_previous = execution != NULL ? execution->protected : NULL;
   lj.gc_frame = execution != NULL ? execution->gc_frame : luaC_gcframe();
-  lj.luthr_stack_overflow = context->overflow;
-  lj.native_roots = L->native_roots;
-  lj.native_depth = L->native_depth;
-  lj.reclaiming = L->reclaiming;
-  lj.world_scope = (LuaWorldScope){0};
-  lj.object_scopes = NULL;
+  lj.unwind = &detachedunwind;
   lj.coroutine_scopes = context->coroutine_scopes;
-  lj.api_region = NULL;
   lj.status = LUA_OK;
   if (execution != NULL) execution->protected = &lj;
   L->errorJmp = &lj;
@@ -2090,9 +2097,9 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
   if (l_likely(call->bounded_return)) {
     lua_assert(context->api_region == NULL && luaC_gcframe() == lj.gc_frame);
     lua_assert(execution == NULL || (execution->trusted == NULL &&
-               execution->native_depth == lj.execution_native_depth));
+               execution->native_depth == 1));
     if (execution != NULL) execution->protected = lj.execution_previous;
-    L->reclaiming = lj.reclaiming;
+    L->reclaiming = 0;
     L->errorJmp = lj.previous;
     L->nCcalls = oldnCcalls;
     return LUA_OK;
@@ -2105,7 +2112,7 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
 int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
                          int nargs, int nresults, TStatus *status) {
   LuaExecution *execution = context->execution;
-  struct NativeProtectedCall call = {NULL, 0, 0};
+  struct NativeProtectedCall call = {NULL, 0};
   CallInfo *caller;
   StkId func;
   lu_byte allowhooks;
@@ -2119,7 +2126,9 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
   if (L->errorJmp == NULL || L->errorJmp->context != context ||
       L->errorJmp->execution != execution ||
       !pthread_equal(L->errorJmp->carrier, pthread_self()) ||
-      L->native_depth == 0 || L->world_depth != 0 ||
+      L->native_depth != 1 || L->world_depth != 0 ||
+      L->native_roots != NULL || L->reclaiming || context->overflow ||
+      (execution != NULL && execution->native_depth != 1) ||
       luaW_ownsheap(L) || L->object_scopes != NULL || isLua(caller) ||
       gethookmask(L) || L->policy != NULL ||
       luaX_contextpolicy(context) != NULL || luaTK_hasstops(L) ||
@@ -2144,7 +2153,7 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
     *status = recovercall(L, caller, allowhooks, top, *status);
   L->errfunc = olderr;
   adjustresults(L, nresults);
-  if (*status == LUA_OK && !call.managed) luaX_leavebounded(L);
+  if (call.bounded_return) luaX_leavebounded(L);
   else lua_unlock(L);
   return 1;
 }
