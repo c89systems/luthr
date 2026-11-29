@@ -29,25 +29,40 @@ static int validconstant (const Proto *p, int index, int key) {
   return index < p->sizek && (!key || ttisshrstring(&p->k[index]));
 }
 
-/* Only consider a leaf guard when the callee was loaded by name inside
-** the loop. The guard still checks the live value after any rebinding. */
-l_sinline int assertcall (const Proto *p, int start, int pc, Instruction call) {
+static Instruction callsource (const Proto *p, int start, int pc,
+                               Instruction call) {
   unsigned reg = GETARG_A(call);
-  if (GETARG_B(call) != 2 || GETARG_C(call) != 1) return 0;
   while (--pc >= start) {
     Instruction load = p->code[pc];
-    OpCode op = GET_OPCODE(load);
-    if (GETARG_A(load) == reg && testAMode(op)) {
-      unsigned k;
-      TString *name;
-      if (op != OP_GETTABUP) return 0;
-      k = GETARG_C(load);
-      if (!validconstant(p, k, 1)) return 0;
-      name = tsvalue(&p->k[k]);
-      return name->shrlen == 6 && memcmp(getshrstr(name), "assert", 6) == 0;
-    }
+    if (GETARG_A(load) == reg && testAMode(GET_OPCODE(load))) return load;
   }
-  return 0;
+  return call;
+}
+
+/* The live callee is still checked after any rebinding. */
+static int assertsource (const Proto *p, Instruction load) {
+  TString *name;
+  unsigned k;
+  if (GET_OPCODE(load) != OP_GETTABUP) return 0;
+  k = GETARG_C(load);
+  if (!validconstant(p, k, 1)) return 0;
+  name = tsvalue(&p->k[k]);
+  return name->shrlen == 6 && memcmp(getshrstr(name), "assert", 6) == 0;
+}
+
+/* Compile method calls and a consuming assertion together. An unrelated
+** call in the body can otherwise force a side exit on every iteration. */
+static int methodcalls (const Proto *p, int start, int end) {
+  int pc, methods = 0;
+  for (pc = start; pc < end; pc++) {
+    Instruction i = p->code[pc], source;
+    if (GET_OPCODE(i) != OP_CALL) continue;
+    source = callsource(p, start, pc, i);
+    if (GET_OPCODE(source) == OP_SELF && GETARG_B(i) >= 2) methods++;
+    else if (GETARG_C(i) != 1 || (GETARG_B(i) != 0 && GETARG_B(i) != 2) ||
+             !assertsource(p, source)) return 0;
+  }
+  return methods != 0;
 }
 
 /* A straight-line body keeps its real Lua registers and exits at the next
@@ -56,7 +71,7 @@ l_sinline int assertcall (const Proto *p, int start, int pc, Instruction call) {
 static int loopentry (const Proto *p, int end, unsigned *flags,
                        unsigned *dispatch) {
   Instruction branch = p->code[end];
-  int span, start, pc, control, resultcall = -1;
+  int span, start, pc, control, resultcall = -1, receiver = -1;
   unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
   unsigned storage = 0;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
@@ -128,6 +143,18 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
             (op == OP_GETTABLE && GETARG_C(ins) >= p->maxstacksize))
           return -1;
         break;
+      case OP_SELF: {
+        int object = GETARG_B(ins);
+        /* Guard a receiver already present at loop entry. Receivers built
+        ** inside the body should keep their paired interpreter dispatch. */
+        if (dispatch != OP_SELF || a <= control + 2 || a + 1 >= p->maxstacksize ||
+            object >= control || (receiver >= 0 && receiver != object) ||
+            !validconstant(p, GETARG_C(ins), 1))
+          return -1;
+        receiver = object;
+        fields = storage = 1;
+        break;
+      }
       case OP_CALL:
 #if defined(HARDSTACKTESTS)
         return -1;
@@ -148,7 +175,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
             (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
              GETARG_B(p->code[pc + 1]) != 0)) return -1;
         calls++;
-        assertions += assertcall(p, start, pc, ins);
+        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1)
+          assertions += assertsource(p, callsource(p, start, pc, ins));
         if (GETARG_C(ins) != 1) resultcall = pc;
         break;
 #endif
@@ -211,6 +239,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   entries |= UINT64_C(1) << (end - start);  /* the FORLOOP back edge */
   if (targets & (~entries | openinputs)) return -1;
   if (calls != assertions && !stackonly) return -1;
+  if (receiver >= 0 && !methodcalls(p, start, end)) return -1;
   /* A forwarding loop only benefits from entering compiled code when its
   ** callee is native. Guard the leading move before entering the loop and
   ** preserve the ordinary paired dispatch when it holds a Lua function. */
@@ -226,6 +255,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     *flags = 0;
     if ((fields || calls) && stackonly)
       *flags = LUA_LOOP_BOUNDED | (storage ? 0 : LUA_LOOP_STACK_ONLY);
+    if (receiver >= 0)
+      *flags |= LUA_LOOP_METHOD | (cast_uint(receiver) << LUA_LOOP_METHOD_SHIFT);
     if (span == 4 && first == OP_NEWTABLE) {
       Instruction create = p->code[start], store = p->code[start + 2];
       if (GETARG_A(create) > control + 2 && GETARG_vB(create) == 0 &&

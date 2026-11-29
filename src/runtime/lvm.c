@@ -2011,6 +2011,10 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     unsigned resume, control;
     if (l_unlikely(trap || gethookmask(L)))
       goto ordinaryloop;
+    if (site->flags & LUA_LOOP_METHOD) {
+      const TValue *receiver = s2v(base + (site->flags >> LUA_LOOP_METHOD_SHIFT));
+      if (!ttistable(receiver) && !ttisfulluserdata(receiver)) goto ordinaryloop;
+    }
     if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS)) {
       int retry = (site->flags & LUA_LOOP_FILL_INTS) != 0;
       if (ci->u.l.captures == 0) {

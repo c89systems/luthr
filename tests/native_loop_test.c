@@ -1392,6 +1392,88 @@ static int replacement_field(lua_State *L) {
   return 2;
 }
 
+static unsigned method_calls;
+
+static int next_method(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL || lua_istable(L, 1));
+  require(lua_tointeger(L, 2) == (lua_Integer)++method_calls);
+  lua_pushinteger(L, 3);
+  return 1;
+}
+
+static int first_method(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL);
+  require(lua_tointeger(L, 2) == (lua_Integer)++method_calls);
+  if (method_calls == 257) {
+    require(lua_getmetatable(L, 1));
+    lua_newtable(L);
+    lua_pushcfunction(L, next_method);
+    lua_setfield(L, -2, "step");
+    lua_setfield(L, -2, "__index");
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushinteger(L, 2);
+  return 1;
+}
+
+static int method_lookup(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL);
+  require(strcmp(luaL_checkstring(L, 2), "step") == 0);
+  lua_pushcfunction(L, next_method);
+  return 1;
+}
+
+static void check_native_methods(lua_State *L) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  const LClosure *loop;
+
+  require(luaL_dostring(L, "return function(object) "
+                           "local sum=0; for i=1,600 do "
+                           "  sum=sum+object:step(i) "
+                           "end; return sum end") == LUA_OK);
+  loop = lua_topointer(L, 1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_newtable(L);
+  lua_pushcfunction(L, first_method);
+  lua_setfield(L, -2, "step");
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, 2));
+  lua_newtable(L);
+  lua_pushcfunction(L, next_method);
+  lua_setfield(L, -2, "step");
+  require(luaSC_init(L, &scheduler, &config) == 0);
+
+  for (int mode = 0; mode < 3; mode++) {
+    LuaScheduledTask task = {0};
+    lua_State *child = lua_newthread(L);
+    int status, results;
+    if (mode == 1) {
+      require(lua_getmetatable(L, 2));
+      lua_pushcfunction(L, method_lookup);
+      lua_setfield(L, -2, "__index");
+      lua_pop(L, 1);
+    }
+    method_calls = 0;
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, mode == 2 ? 3 : 2);
+    lua_xmove(L, child, 2);
+    require(luaSC_submit(&scheduler, &task, child, 1) == 0);
+    lua_pop(L, 1);
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && method_calls == 600);
+    require(lua_tointeger(L, -1) == (mode == 0 ? 1800 - 257 : 1800));
+    require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 1);
+  }
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
 static int replace_userdata_field(lua_State *L) {
   require(lua_getmetatable(L, 1));
   lua_pushcfunction(L, replacement_field);
@@ -2336,6 +2418,11 @@ int main(int argc, char **argv) {
                                                                  : LUA_GCGEN);
     check_native_results(L);
     check_native_string_pages(L);
+  } else if (strcmp(argv[1], "native_methods_incremental") == 0 ||
+             strcmp(argv[1], "native_methods_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_methods_incremental") == 0 ? LUA_GCINC
+                                                                 : LUA_GCGEN);
+    check_native_methods(L);
   } else
     check_serial(L);
   lua_close(L);

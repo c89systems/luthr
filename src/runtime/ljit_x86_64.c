@@ -289,6 +289,29 @@ static int getfield (lua_State *L, TValue *dst, const TValue *table,
   return 1;
 }
 
+/* A method hit resolves entirely under the loop's existing stack and
+** storage claim. Retry misses and function-valued __index in the VM before
+** writing either destination. */
+static int getself (lua_State *L, StkId dst, StkId receiver,
+                     const TValue *key) {
+  const TValue *object = s2v(receiver);
+  TValue index, method;
+  Table *table;
+  lu_byte tag;
+  if (ttistable(object)) table = hvalue(object);
+  else {
+    if (!ttisfulluserdata(object) || luaC_tracing(L) ||
+        !luaA_readobjectfield(L, object, G(L)->tmname[TM_INDEX], &index) ||
+        !ttistable(&index)) return 0;
+    table = hvalue(&index);
+  }
+  if (!luaH_trygetshortstr(L, table, tsvalue(key), &method, &tag) ||
+      luaV_needsindex(tag) || !checktag(&method, LUA_VLCF)) return 0;
+  setobj2s(L, dst + 1, object);
+  setobj2s(L, dst, &method);
+  return 1;
+}
+
 /* The method can change between iterations. Resolve it each time against
 ** the live table. A compiled read-only body has no observable writes, so
 ** a side exit can retry the entire lookup through the interpreter. */
@@ -1281,7 +1304,7 @@ static int boundedloopop (OpCode op) {
   switch (op) {
     case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
     case OP_LOADTRUE: case OP_LOADFALSE: case OP_LFALSESKIP:
-    case OP_GETUPVAL: case OP_GETTABUP:
+    case OP_GETUPVAL: case OP_GETTABUP: case OP_SELF:
     case OP_GETI: case OP_GETTABLE: case OP_SETTABLE:
     case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET: case OP_JMP:
     case OP_UNM: case OP_ADDI: case OP_ADD: case OP_SUB: case OP_MUL:
@@ -1353,6 +1376,13 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_GETFIELD:
         readfield(&e, p, pc, a, b, c);
         continue;
+      case OP_SELF:
+        emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+        argument(&e, 6, a);          /* rsi = callee slot */
+        argument(&e, 2, b);          /* rdx = receiver slot */
+        immediate(&e, 1, cast(uintptr_t, &p->k[c]));
+        call(&e, cast(uintptr_t, getself), 1);
+        break;
       case OP_EQ: case OP_EQK: {
         unsigned char *patch = equalitybranch(&e, p, ins);
         ++pc;  /* the comparison's following JMP */
