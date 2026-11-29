@@ -442,8 +442,11 @@ static void *install_array_batch_metatable(void *thread) {
   return NULL;
 }
 
-static void check_array_batch(lua_State *L) {
+static void check_array_batch(lua_State *L, int numeric_fill) {
   enum { cells = 1024, hole = 1000 };
+  const char *fill = numeric_fill
+                         ? "return function(t,n) for i=1,n do t[i]=i end end"
+                         : "return function(t,n) for i=1,n do t[i]=i*2 end end";
   pthread_t setup;
   lua_State *writer, *layout;
   int results;
@@ -457,8 +460,7 @@ static void check_array_batch(lua_State *L) {
   }
   writer = lua_newthread(L);
   layout = lua_newthread(L);
-  require(luaL_dostring(L, "return function(t,n) "
-                           "for i=1,n do t[i]=i*2 end end") == LUA_OK);
+  require(luaL_dostring(L, fill) == LUA_OK);
   lua_xmove(L, writer, 1);
   lua_pushvalue(L, 1);
   lua_xmove(L, writer, 1);
@@ -471,6 +473,7 @@ static void check_array_batch(lua_State *L) {
   lua_gc(L, LUA_GCSTOP);
   batch.writer = writer;
   batch.table = (Table *)lua_topointer(L, 1);
+  __atomic_store_n(&batch.claimed, 0, __ATOMIC_RELAXED);
   require(pthread_create(&setup, NULL, install_array_batch_metatable, layout) ==
           0);
   require(lua_resume(writer, L, 2, &results) == LUA_OK && results == 0);
@@ -481,9 +484,11 @@ static void check_array_batch(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   for (int i = 1; i <= cells; ++i) {
     require(lua_rawgeti(L, 1, i) == LUA_TNUMBER);
-    require(lua_tointeger(L, -1) == i * 2 + (i == hole));
+    require(lua_tointeger(L, -1) == i * (numeric_fill ? 1 : 2) + (i == hole));
     lua_pop(L, 1);
   }
+  if (numeric_fill)
+    return;
 
   lua_pushnil(L);
   require(lua_setmetatable(L, 1));
@@ -2002,7 +2007,8 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC
                                                                : LUA_GCGEN);
     check_shared_array_loop(L);
-    check_array_batch(L);
+    check_array_batch(L, 1);
+    check_array_batch(L, 0);
     check_new_table_batch(L);
     check_index_fill(L);
     check_private_table_batch(L);

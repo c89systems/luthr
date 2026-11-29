@@ -4609,9 +4609,10 @@ static unsigned fillfirstindices (lua_State *L, Table *table, unsigned count,
   return count;
 }
 
-/* Reuse the packed prefix address while installing individual values.
-** Each CAS still orders the store against freezing and sealing its cell.
-** An owned prefix stops before it would remove a collector edge. */
+/* Reuse one packed block while installing an admitted prefix. A layout
+** owner drains the batch before moving cells or installing a metatable.
+** If the block cannot be admitted, scalar CAS still orders each store
+** against freezing and sealing. */
 unsigned luaH_fillindices (lua_State *L, Table *table, lua_Integer key,
                             unsigned count) {
   uintptr_t sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
@@ -4647,6 +4648,25 @@ unsigned luaH_fillindices (lua_State *L, Table *table, lua_Integer key,
   first = cast_uint(key) - block.index;
   lua_assert(first < block.size);
   if (count > block.size - first) count = block.size - first;
+  if (count >= LUA_TABLE_FILL_BATCH / 2) {
+    LuaTableWriter *writer = luaH_claimwriter(L, table, block.first, block.layout);
+    if (writer != NULL) {
+      lua_assert(__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL);
+      if (block.transposed) {
+        for (i = 0; i < count; i++) {
+          Value *cell = block.first - luaH_stripeoffset(first + i);
+          __atomic_store_n(&cell->i, key + i, __ATOMIC_RELEASE);
+        }
+      }
+      else {
+        Value *cell = block.first - first;
+        for (i = 0; i < count; i++)
+          __atomic_store_n(&(cell - i)->i, key + i, __ATOMIC_RELEASE);
+      }
+      luaH_releasewriter(L, table, writer);
+      return count;
+    }
+  }
   for (i = 0; i < count; i++) {
     unsigned offset = first + i;
     Value *cell = block.first - (block.transposed ? luaH_stripeoffset(offset) : offset);
