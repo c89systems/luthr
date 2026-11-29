@@ -28,7 +28,7 @@ static struct {
   GCObject *child, *removed;
   int index, armed, entered, release, written, relocate, pause, pause_release,
       remember, first_write, fields, record, list, cards, scalar_cards,
-      promotion;
+      promotion, leaf;
   int retirement, drained;
   uint64_t initial_layout;
   unsigned chunks;
@@ -126,7 +126,7 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
   if (scanning && probe.scalar_cards && !probe.entered)
     require(!hash && first == LUA_ARRAY_CARD_SLOTS);
   if (scanning && !probe.relocate && !probe.remember && !probe.first_write &&
-      !probe.promotion)
+      !probe.promotion && !probe.leaf)
     hold();
   return found;
 }
@@ -136,6 +136,10 @@ void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
   if (scanning && probe.record)
     hold();
   __real_luaC_traceedges(work, edges, n);
+  if (scanning && probe.leaf && n == 1 && edges[0] == probe.child) {
+    require(!iswhite(work->global, probe.child) && !isgray(probe.child));
+    hold();
+  }
   if (scanning && probe.relocate && hash_chunk && first_chunk == 0)
     hold();
 }
@@ -198,6 +202,13 @@ static void *write_values(void *unused) {
     luaW_start(L);
     lua_unlock(L);
     return NULL;
+  } else if (probe.leaf) {
+    require(lua_rawgeti(L, probe.index, 1) == LUA_TTABLE);
+    lua_newtable(L);
+    lua_pushinteger(L, 88);
+    lua_rawseti(L, -2, 1);
+    lua_rawseti(L, -2, 1);
+    lua_pop(L, 1);
   } else if (probe.retirement) {
     lua_lock(L);
     luaH_resizearray(L, probe.table, 2 * probe.table->asize);
@@ -314,6 +325,7 @@ int main(int argc, char **argv) {
   probe.cards = strcmp(argv[1], "cards_generational") == 0;
   probe.scalar_cards = strncmp(argv[1], "scalar_cards_", 13) == 0;
   probe.promotion = strcmp(argv[1], "promotion_generational") == 0;
+  probe.leaf = strncmp(argv[1], "leaf_", 5) == 0;
   probe.first_write = strncmp(argv[1], "first_write", 11) == 0;
   probe.record = strncmp(argv[1], "record_", 7) == 0;
   probe.fields = probe.record || strncmp(argv[1], "fields", 6) == 0;
@@ -321,6 +333,7 @@ int main(int argc, char **argv) {
   probe.retirement = strncmp(argv[1], "retirement", 10) == 0;
   small = strncmp(argv[1], "first_write_small", 17) == 0;
   array_size = probe.cards                  ? LUA_ARRAY_CARD_MIN
+               : probe.leaf                 ? 1
                : (small || probe.promotion) ? 2
                                             : 128;
   probe.marker = lua_newthread(L);
@@ -359,6 +372,10 @@ int main(int argc, char **argv) {
       lua_pushinteger(L, i);
       lua_rawset(L, 3);
     }
+  } else if (probe.leaf) {
+    lua_newtable(L);
+    probe.child = (GCObject *)lua_topointer(L, -1);
+    lua_rawseti(L, 3, 1);
   } else if (probe.promotion) {
     /* A table replacing another table uses the same-tag shared slot path.
      * The marker has already proven this slot contains an old edge. */
@@ -533,7 +550,12 @@ int main(int argc, char **argv) {
     lua_gc(L, LUA_GCCOLLECT);
     lua_gc(L, LUA_GCCOLLECT);
   }
-  if (probe.first_write) {
+  if (probe.leaf) {
+    require(lua_rawgeti(probe.writer, probe.index, 1) == LUA_TTABLE);
+    require(lua_rawgeti(probe.writer, -1, 1) == LUA_TTABLE);
+    require(lua_rawgeti(probe.writer, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(probe.writer, -1) == 88);
+  } else if (probe.first_write) {
     require(lua_rawgeti(probe.writer, probe.index, 1) == LUA_TNUMBER);
     require(lua_tointeger(probe.writer, -1) == LUA_MININTEGER);
     if (small) {

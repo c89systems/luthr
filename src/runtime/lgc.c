@@ -569,20 +569,26 @@ static void linkwork (LuaTraceList *list, GCObject *object) {
   set2gray(object);
 }
 
-/* A scalar record's only edge is its immutable key descriptor. Validate
-** the image before finishing the claim. A subsequent layout change or
-** reference store uses the same barriers as a write after a full scan. */
-l_sinline LuaRecordShape recordleaf (global_State *g, Table *table) {
+/* An empty table has no edges. A scalar record has only its immutable key
+** descriptor. Validate the image before finishing either claim. A later
+** layout change or reference store uses the normal post-scan barriers. */
+l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) {
   uint64_t sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  LuaRecordShape keys = luaH_recordshape(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
-  uintptr_t tags, sharing;
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  LuaRecordShape keys = luaH_recordshape(nodes);
+  uintptr_t image, sharing;
   uint64_t state;
-  if (keys == 0 || (sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
+  if ((nodes != &luaH_dummynode && keys == 0) ||
+      (sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
     return 0;
-  tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
-  if ((tags & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS ||
-      (cast_uint(tags >> 8) & (UINT32_C(0x01010101) * BIT_ISCOLLECTABLE)) ||
-      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
+  image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+  if (keys == 0) {
+    if (image != 0) return 0;
+  }
+  else if ((image & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS ||
+           (cast_uint(image >> 8) & (UINT32_C(0x01010101) * BIT_ISCOLLECTABLE)))
+    return 0;
+  if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
     return 0;
   sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
   /* Promotion can temporarily add another edge to the table. */
@@ -594,7 +600,8 @@ l_sinline LuaRecordShape recordleaf (global_State *g, Table *table) {
     if (luaC_weakmode(state) != 0) return 0;
   }
   else luaC_settablestate(table, luaC_weakstamp(g));
-  return keys;
+  *shape = keys;
+  return 1;
 }
 
 static void markwork (LuaTraceWork *work, GCObject *object) {
@@ -606,13 +613,14 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
     nw2black(object);
   }
   else if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
-           (keys = recordleaf(work->global, gco2t(object))) != 0) {
-    if (keys != work->record_shape) {
+           leaflayout(work->global, gco2t(object), &keys)) {
+    if (keys != 0 && keys != work->record_shape) {
       markwork(work, luaH_recordobject(keys));
       work->record_shape = keys;
     }
     work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
-    luaC_finishstrong(work, object, 0);
+    luaC_finishstrong(work, object, keys == 0 &&
+                      (luaC_markstate(work->global) & LUA_MARK_YOUNG));
   }
   else if (work->local_remaining != 0) {
     work->local_remaining--;

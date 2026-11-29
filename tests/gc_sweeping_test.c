@@ -44,12 +44,14 @@ void __wrap_luaW_restore(lua_State *state, LuaWorldScope scope,
     /* Reproduce another execution starting a cycle before the suspended
      * driver reacquires its collector scope. Native depth retains its roots. */
     lua_unlock(state);
-    /* Supply fresh mark work for every competing cycle. Earlier collections
-     * may have promoted the original rows without remembering them. */
+    /* Supply rows with array storage so each competing cycle has scan work
+     * to resume after the first step. */
     lua_gc(test->worker, LUA_GCSTOP);
     lua_createtable(test->worker, OBJECTS, 0);
     for (unsigned i = 1; i <= OBJECTS; ++i) {
-      lua_newtable(test->worker);
+      lua_createtable(test->worker, 1, 0);
+      lua_pushinteger(test->worker, i);
+      lua_rawseti(test->worker, -2, 1);
       lua_rawseti(test->worker, -2, i);
     }
     lua_gc(test->worker, LUA_GCRESTART);
@@ -250,7 +252,9 @@ static int boundary(lua_State *state) {
   for (int i = 1; i <= 2; ++i) {
     require(lua_rawlen(test.worker, i) == OBJECTS);
     require(lua_rawgeti(test.worker, i, OBJECTS) == LUA_TTABLE);
-    lua_pop(test.worker, 1);
+    require(lua_rawgeti(test.worker, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(test.worker, -1) == OBJECTS);
+    lua_pop(test.worker, 2);
   }
   execute(state, "for i=1,4096 do assert(rows[i][1]==i) end");
   lua_close(state);
