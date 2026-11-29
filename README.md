@@ -124,8 +124,8 @@ target_link_libraries(example PRIVATE luthr::shared)
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
-ready task results from the host thread. The [task header](include/luthr/tasks.h)
-defines the lifecycle and ownership rules.
+ready task results from the host thread. `<luthr/tasks.h>` defines the lifecycle
+and ownership rules.
 
 ## Tests and benchmarks
 
