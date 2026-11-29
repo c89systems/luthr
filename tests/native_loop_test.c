@@ -2292,6 +2292,43 @@ static void check_native_callbacks(lua_State *L) {
           LUA_OK);
 }
 
+static void check_native_capture_values(lua_State *L) {
+  const LClosure *closure;
+  lua_pushcfunction(L, call_many);
+  lua_setglobal(L, "call_many");
+  require(luaL_dostring(
+              L,
+              "local target,hits=41,0; "
+              "local function compare(value) "
+              "  if value==target then hits=hits+1 end "
+              "end; "
+              "local function check(value,match,n) "
+              "  n=n or 1; local before=hits; "
+              "  call_many(compare,value,n); "
+              "  assert(hits==before+(match and n or 0)) "
+              "end; "
+              "check(41,true,400); check(42,false); check(41.0,true); "
+              "target=math.mininteger; check(math.mininteger,true); "
+              "target='short'; check('short',true); check('other',false); "
+              "target=('x'):rep(80); check(target,true); "
+              "check(('x'):rep(80),true); check(('y'):rep(80),false); "
+              "target=('x'):rep(4096); check(target,true); "
+              "check(('x'):rep(4096),true); check(('y'):rep(4096),false); "
+              "target=-0.0; check(0.0,true); target=0/0; check(target,false); "
+              "local calls=0; local mt={__eq=function() "
+              "  calls=calls+1; return true end}; "
+              "target=setmetatable({},mt); check(target,true); "
+              "check(setmetatable({},mt),true); assert(calls==1); "
+              "local joined='joined'; local function cell() return joined end; "
+              "debug.upvaluejoin(compare,1,cell,1); "
+              "collectgarbage('collect'); check('joined',true); "
+              "return compare") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->nativecall != NULL);
+  require(closure->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+}
+
 static pthread_barrier_t string_copy_barrier;
 
 static void wait_string_copy(void) {
@@ -2397,36 +2434,58 @@ static int start_capture_race(lua_State *L) {
   return 0;
 }
 
-static void check_native_capture_race(lua_State *L) {
+static void check_native_capture_race(lua_State *L, int joining) {
   LuaSchedulerConfig config = {
       .slots = 2, .carriers = 4, .native_limit = 2, .callback_limit = 2};
   LuaScheduler scheduler = {0};
   LuaScheduledTask tasks[2] = {0};
-  const LClosure *overwrite;
+  const LClosure *callback;
+  static const char writing_script[] =
+      "local value,calls=41,0; "
+      "local function overwrite(n) calls=calls+1; value=n end; "
+      "call_many(overwrite,41,400); "
+      "return function(native) "
+      "  start_capture_race(); "
+      "  if native then "
+      "    call_many(overwrite,41,4000); assert(calls==4400) "
+      "  else "
+      "    local marker={}; "
+      "    for i=1,4000 do "
+      "      value=marker; local seen=value; "
+      "      assert(rawequal(seen,marker) or seen==41) "
+      "    end "
+      "  end; return 51 "
+      "end, overwrite";
+  static const char joining_script[] =
+      "local value,integer,marker,seen=41,41,{},0; "
+      "local function read() "
+      "  local current=value; assert(current==integer or current==marker); "
+      "  seen=seen+1 "
+      "end; "
+      "local function original() return value end; "
+      "local function alternate() return marker end; "
+      "call_many(read,false,400); "
+      "return function(native) "
+      "  start_capture_race(); "
+      "  if native then "
+      "    call_many(read,false,4000); assert(seen==4400) "
+      "  else "
+      "    for i=1,4000 do "
+      "      value=marker; debug.upvaluejoin(read,1,alternate,1); "
+      "      value=integer; debug.upvaluejoin(read,1,original,1) "
+      "    end "
+      "  end; return 51 "
+      "end, read";
   require(pthread_barrier_init(&capture_start, NULL, 3) == 0);
   lua_pushcfunction(L, start_capture_race);
   lua_setglobal(L, "start_capture_race");
   lua_pushcfunction(L, call_many);
   lua_setglobal(L, "call_many");
-  require(luaL_dostring(
-              L, "local value,calls=41,0; "
-                 "local function overwrite(n) calls=calls+1; value=n end; "
-                 "call_many(overwrite,41,400); "
-                 "return function(native) "
-                 "  start_capture_race(); "
-                 "  if native then "
-                 "    call_many(overwrite,41,4000); assert(calls==4400) "
-                 "  else "
-                 "    local marker={}; "
-                 "    for i=1,4000 do "
-                 "      value=marker; local seen=value; "
-                 "      assert(rawequal(seen,marker) or seen==41) "
-                 "    end "
-                 "  end; return 51 "
-                 "end, overwrite") == LUA_OK);
-  overwrite = lua_topointer(L, 2);
-  require(overwrite != NULL && overwrite->p->nativecall != NULL);
-  require(overwrite->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  require(luaL_dostring(L, joining ? joining_script : writing_script) ==
+          LUA_OK);
+  callback = lua_topointer(L, 2);
+  require(callback != NULL && callback->p->nativecall != NULL);
+  require(callback->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
   require(luaSC_init(L, &scheduler, &config) == 0);
   for (unsigned i = 0; i < 2; i++) {
     lua_State *child = lua_newthread(L);
@@ -2511,7 +2570,14 @@ int main(int argc, char **argv) {
   } else if (strcmp(argv[1], "native_callbacks") == 0) {
     check_native_callbacks(L);
   } else if (strcmp(argv[1], "native_capture_race") == 0) {
-    check_native_capture_race(L);
+    check_native_capture_race(L, 0);
+  } else if (strcmp(argv[1], "native_capture_reads_incremental") == 0 ||
+             strcmp(argv[1], "native_capture_reads_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_capture_reads_incremental") == 0
+                  ? LUA_GCINC
+                  : LUA_GCGEN);
+    check_native_capture_values(L);
+    check_native_capture_race(L, 1);
   } else if (strcmp(argv[1], "native_calls") == 0) {
     check_native_calls(L);
     check_native_argument_values(L, 1);

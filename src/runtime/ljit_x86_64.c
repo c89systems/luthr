@@ -756,52 +756,56 @@ static void indexarg (Emitter *e, unsigned reg, unsigned value) {
   word(e, value);
 }
 
-/* x86 loads are acquire loads. Use the wide shared cell's sequence and
-** integer checks exactly as in luaF_tryloadshared, committing the register
-** only after both have been validated. Keep this compilation-only routine
-** out of the section that precedes the runtime's hot text. */
+/* rax holds the cell. x86 loads provide the acquire ordering of
+** luaF_tryloadshared. Only commit rdx/r8b after validating both words. */
+static void loadwidecapture (Emitter *e) {
+  emit(e, 0x48, 0x8b, 0x88);  /* mov rcx, [rax + sequence] */
+  word(e, offsetof(UpVal, sequence));
+  emit(e, 0xf6, 0xc1, LUA_CELL_WRITING);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + payload] */
+  word(e, offsetof(UpVal, value) + offsetof(TValue, value_));
+  emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
+  word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
+  emit(e, 0x48, 0x39, 0x88);  /* cmp [rax + sequence], rcx */
+  word(e, offsetof(UpVal, sequence));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + integer], 0 */
+  word(e, offsetof(UpVal, integer));
+  emit(e, 0);
+  exitif(e, NOT_EQUAL);
+}
+
+static void storecapture (Emitter *e, unsigned a) {
+  emit(e, 0x49, 0x89, 0x95);  /* mov [r13 + slot], rdx */
+  word(e, slot(a));
+  emit(e, 0x45, 0x88, 0x85);  /* mov [r13 + tag], r8b */
+  word(e, tagoffset(a));
+}
+
 static __attribute__((noinline, cold, section(".text.luthr_codegen")))
 void readupval (Emitter *e, unsigned a, unsigned b) {
-  unsigned char *slow[6], *done;
-  const unsigned sequence = offsetof(UpVal, sequence);
-  const unsigned integer = offsetof(UpVal, integer);
+  unsigned guards = e->nexits;
+  unsigned char *done;
   emit(e, 0x49, 0x83, 0xbc, 0x24);  /* cmp qword [frame + detached], 0 */
   word(e, offsetof(LuaLoopFrame, detached));
   emit(e, 0);
-  slow[0] = branch(e, NOT_EQUAL);
+  exitif(e, NOT_EQUAL);
   emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [frame + closure] */
   word(e, offsetof(LuaLoopFrame, closure));
   emit(e, 0x48, 0x8b, 0x80);        /* mov rax, [rax + upval] */
   word(e, offsetof(LClosure, upvals) + b * sizeof(UpVal *));
   emit(e, 0x4c, 0x39, 0xb0);        /* cmp [rax + sharing], thread */
   word(e, offsetof(UpVal, sharing));
-  slow[1] = branch(e, EQUAL);
+  exitif(e, EQUAL);
   emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
-  word(e, integer);
+  word(e, offsetof(UpVal, integer));
   emit(e, 0);
-  slow[2] = branch(e, NOT_EQUAL);
-  emit(e, 0x48, 0x8b, 0x88);        /* mov rcx, [rax + sequence] */
-  word(e, sequence);
-  emit(e, 0xf6, 0xc1, LUA_CELL_WRITING);  /* test cl, writing bit */
-  slow[3] = branch(e, NOT_EQUAL);
-  emit(e, 0x48, 0x8b, 0x90);        /* mov rdx, [rax + payload] */
-  word(e, offsetof(UpVal, value) + offsetof(TValue, value_));
-  emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
-  word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
-  emit(e, 0x48, 0x39, 0x88);        /* cmp [rax + sequence], rcx */
-  word(e, sequence);
-  slow[4] = branch(e, NOT_EQUAL);
-  emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
-  word(e, integer);
-  emit(e, 0);
-  slow[5] = branch(e, NOT_EQUAL);
-  emit(e, 0x49, 0x89, 0x95);        /* mov [r13 + slot], rdx */
-  word(e, slot(a));
-  emit(e, 0x45, 0x88, 0x85);        /* mov [r13 + tag], r8b */
-  word(e, tagoffset(a));
+  exitif(e, NOT_EQUAL);
+  loadwidecapture(e);
+  storecapture(e, a);
   done = branch(e, 0);
-  for (unsigned i = 0; i < sizeof(slow) / sizeof(slow[0]); i++)
-    linkbranch(e, slow[i], e->next);
+  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
   emit(e, 0x4c, 0x89, 0xe7);        /* rdi = frame */
   argument(e, 6, a);
   indexarg(e, 2, b);
@@ -1072,10 +1076,43 @@ static __attribute__((noinline, cold, section(".text.luthr_codegen")))
 unsigned char *equalitybranch (Emitter *e, const Proto *p, Instruction ins) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
   OpCode op = GET_OPCODE(ins);
+  unsigned char *unequal_tags, *integers, *short_strings, *other_type;
+  unsigned char *other_string, *identical, *compared;
   if (op == OP_EQK && ttisnil(&p->k[b])) {
     charge(e);
     comparetag(e, a, LUA_VNIL);
     return branch(e, GETARG_k(ins) ? EQUAL : NOT_EQUAL);
+  }
+  if (op == OP_EQ) {
+    emit(e, 0x41, 0x0f, 0xb6, 0x85);  /* movzx eax, byte [r13 + tag a] */
+    word(e, tagoffset(a));
+    emit(e, 0x41, 0x38, 0x85);  /* cmp [r13 + tag b], al */
+    word(e, tagoffset(b));
+    unequal_tags = branch(e, NOT_EQUAL);
+    emit(e, 0x3c, LUA_VNUMINT);  /* cmp al, integer */
+    integers = branch(e, EQUAL);
+    emit(e, 0x3c, ctb(LUA_VSHRSTR));
+    short_strings = branch(e, EQUAL);
+    emit(e, 0x3c, ctb(LUA_VLNGSTR));
+    other_type = branch(e, NOT_EQUAL);
+    /* Only identical long strings are decided by pointer equality. */
+    loadvalue(e, a);
+    emit(e, 0x49, 0x3b, 0x85);  /* cmp rax, [r13 + payload b] */
+    word(e, slot(b));
+    other_string = branch(e, NOT_EQUAL);
+    indexarg(e, 0, 1);  /* eax = true */
+    identical = branch(e, 0);
+    linkbranch(e, integers, e->next);
+    linkbranch(e, short_strings, e->next);
+    loadvalue(e, a);
+    emit(e, 0x49, 0x3b, 0x85);
+    word(e, slot(b));
+    emit(e, 0x0f, 0x94, 0xc0);  /* sete al */
+    emit(e, 0x0f, 0xb6, 0xc0);  /* movzx eax, al */
+    compared = branch(e, 0);
+    linkbranch(e, unequal_tags, e->next);
+    linkbranch(e, other_type, e->next);
+    linkbranch(e, other_string, e->next);
   }
   argument(e, 7, a);
   if (op == OP_EQ) argument(e, 6, b);
@@ -1083,6 +1120,10 @@ unsigned char *equalitybranch (Emitter *e, const Proto *p, Instruction ins) {
   call(e, cast(uintptr_t, comparevalues), 0);
   emit(e, 0x85, 0xc0);  /* test eax, eax */
   exitif(e, NEGATIVE);
+  if (op == OP_EQ) {
+    linkbranch(e, identical, e->next);
+    linkbranch(e, compared, e->next);
+  }
   charge(e);
   emit(e, 0x85, 0xc0);
   return branch(e, GETARG_k(ins) ? NOT_EQUAL : EQUAL);
@@ -1584,6 +1625,47 @@ static void sharedcapture (Emitter *e, unsigned index) {
   exitif(e, NOT_EQUAL);
 }
 
+/* The activation owns private slots and retains the live binding under its
+** bounded claim. A shared read that races a wide store resumes at GETUPVAL. */
+static void readstackcapture (Emitter *e, unsigned dst, unsigned index) {
+  unsigned char *local, *wide, *open, *privatevalue, *integer_done, *wide_done;
+  emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [r12 + upval] */
+  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  emit(e, 0x4c, 0x39, 0xb0);  /* cmp [rax + sharing], r14 */
+  word(e, offsetof(UpVal, sharing));
+  local = branch(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + packed integer] */
+  word(e, offsetof(UpVal, integer));
+  emit(e, 0x48, 0x85, 0xd2);  /* test rdx, rdx */
+  wide = branch(e, EQUAL);
+  emit(e, 0x48, 0x0f, 0xba, 0xfa, 63);  /* btc rdx, 63 */
+  emit(e, 0x41, 0xb0, LUA_VNUMINT);  /* mov r8b, integer tag */
+  integer_done = branch(e, 0);
+  linkbranch(e, wide, e->next);
+  loadwidecapture(e);
+  wide_done = branch(e, 0);
+  linkbranch(e, local, e->next);
+  emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + owner], 0 */
+  word(e, offsetof(UpVal, owner));
+  emit(e, 0);
+  open = branch(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8d, 0x80);  /* lea rax, [rax + value] */
+  word(e, offsetof(UpVal, value));
+  privatevalue = branch(e, 0);
+  linkbranch(e, open, e->next);
+  emit(e, 0x48, 0x8b, 0x80);  /* mov rax, [rax + level] */
+  word(e, offsetof(UpVal, level));
+  emit(e, 0x49, 0x03, 0x86);  /* add rax, [r14 + stack] */
+  word(e, offsetof(lua_State, stack.p));
+  linkbranch(e, privatevalue, e->next);
+  emit(e, 0x48, 0x8b, 0x10);  /* mov rdx, [rax + payload] */
+  _Static_assert(offsetof(TValue, value_) == 0, "payload at slot start");
+  emit(e, 0x44, 0x0f, 0xb6, 0x40, offsetof(TValue, tt_));
+  linkbranch(e, integer_done, e->next);
+  linkbranch(e, wide_done, e->next);
+  storecapture(e, dst);
+}
+
 static void loadstringlength (Emitter *e, unsigned source) {
   unsigned char *is_short;
   emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* movzx edx, byte [r13 + tag] */
@@ -1698,15 +1780,17 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         charge(&e);
         jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
         continue;
-      case OP_GETUPVAL: case OP_SETUPVAL: case OP_GETTABUP:
-        if (op == OP_GETUPVAL) captureadd(&e, p, pc, jumps, &njumps);
+      case OP_GETUPVAL:
+        captureadd(&e, p, pc, jumps, &njumps);
+        readstackcapture(&e, a, b);
+        break;
+      case OP_SETUPVAL: case OP_GETTABUP:
         emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
         emit(&e, 0x4c, 0x89, 0xe6);  /* rsi = closure */
         argument(&e, 2, a);          /* rdx = register */
         indexarg(&e, 1, op == OP_GETTABUP ? ins : b);
         call(&e, op == OP_GETTABUP ? cast(uintptr_t, readcapturedfield) :
-          op == OP_GETUPVAL ? cast(uintptr_t, readcapture) :
-                             cast(uintptr_t, writecapture), 1);
+                                    cast(uintptr_t, writecapture), 1);
         break;
       case OP_CALL:
         /* One checked argument, no results. Any function or error that
@@ -1755,32 +1839,23 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         jumps[njumps++] = (NativeJump){branch(&e, 0), target};
         continue;
       }
-      case OP_EQ: case OP_EQK: case OP_TEST: {
+      case OP_EQ: case OP_EQK: {
         unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
-        unsigned fallthrough = pc + 2;
-        unsigned equal = GETARG_k(ins) == (op != OP_TEST) ? target : fallthrough;
-        unsigned other = equal == target ? fallthrough : target;
         checkhooks(&e);
-        if (op == OP_EQ || (op == OP_EQK && !ttisnil(&p->k[b]))) {
-          argument(&e, 7, a);
-          if (op == OP_EQ) argument(&e, 6, b);
-          else immediate(&e, 6, cast(uintptr_t, &p->k[b]));
-          call(&e, cast(uintptr_t, comparevalues), 0);
-          emit(&e, 0x85, 0xc0);
-          exitif(&e, NEGATIVE);
-          charge(&e);
-          emit(&e, 0x85, 0xc0);
-          jumps[njumps++] = (NativeJump){branch(&e, NOT_EQUAL), equal};
-        } else {
-          charge(&e);
-          comparetag(&e, a, LUA_VNIL);
-          jumps[njumps++] = (NativeJump){branch(&e, EQUAL), equal};
-          if (op == OP_TEST) {
-            comparetag(&e, a, LUA_VFALSE);
-            jumps[njumps++] = (NativeJump){branch(&e, EQUAL), equal};
-          }
-        }
-        jumps[njumps++] = (NativeJump){branch(&e, 0), other};
+        jumps[njumps++] = (NativeJump){equalitybranch(&e, p, ins), target};
+        pc++;
+        continue;
+      }
+      case OP_TEST: {
+        unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
+        checkhooks(&e);
+        unsigned falsy = GETARG_k(ins) ? pc + 2 : target;
+        charge(&e);
+        comparetag(&e, a, LUA_VNIL);
+        jumps[njumps++] = (NativeJump){branch(&e, EQUAL), falsy};
+        comparetag(&e, a, LUA_VFALSE);
+        jumps[njumps++] = (NativeJump){branch(&e, EQUAL), falsy};
+        if (GETARG_k(ins)) jumps[njumps++] = (NativeJump){branch(&e, 0), target};
         pc++;
         continue;
       }
