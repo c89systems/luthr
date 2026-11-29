@@ -40,22 +40,21 @@ static struct fixture {
 static lua_State *arming_writer;
 static unsigned arming_rows;
 
-unsigned __real_luaC_trycachedtables(lua_State *, GCObject **, unsigned,
-                                     uintptr_t *, lu_byte *);
-unsigned __wrap_luaC_trycachedtables(lua_State *L, GCObject **objects,
-                                     unsigned count, uintptr_t *sharing,
-                                     lu_byte *born) {
-  unsigned added =
-      __real_luaC_trycachedtables(L, objects, count, sharing, born);
+unsigned __real_luaC_trycachedtables(lua_State *, unsigned, uintptr_t,
+                                     LuaTableRun *, LuaTableBirth *);
+unsigned __wrap_luaC_trycachedtables(lua_State *L, unsigned count,
+                                     uintptr_t sharing, LuaTableRun *run,
+                                     LuaTableBirth *birth) {
+  unsigned added = __real_luaC_trycachedtables(L, count, sharing, run, birth);
   if (L == arming_writer) {
     unsigned mark;
-    require(added >= 3 && luaA_ownerpage(*sharing) != NULL);
+    require(added >= 3 && luaA_ownerpage(birth->sharing) == run->page);
     __atomic_store_n(&arming_rows, added, __ATOMIC_RELEASE);
     do {
       sched_yield();
       mark = luaC_markstate(G(L));
     } while (!(mark & LUA_MARK_ACTIVE));
-    require((mark & LUA_MARK_ARMING) && luaC_unmarked(mark, *born));
+    require((mark & LUA_MARK_ARMING) && luaC_unmarked(mark, birth->leaf));
   }
   return added;
 }

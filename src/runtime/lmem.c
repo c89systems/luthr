@@ -359,10 +359,14 @@ void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
 
 static LuaAllocBlock *takeblock (LuaAllocPage *page) {
   LuaAllocBlock *head;
-  if (page->local == NULL) luaMP_collectpage(page);
-  head = page->local;
-  if (head == NULL) return NULL;
-  page->local = head->block.link.next;
+  if (page->virgin < page->capacity)
+    head = luaMP_slotblock(page, page->virgin++);
+  else {
+    if (page->local == NULL) luaMP_collectpage(page);
+    head = page->local;
+    if (head == NULL) return NULL;
+    page->local = head->block.link.next;
+  }
   page->used++;
   __atomic_store_n(&head->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
   return head;
@@ -496,7 +500,7 @@ static unsigned reclaimpagebatch (lua_State *L, uint64_t *epoch, int exclusive,
       }
       page->state = LUA_PAGE_RETURNING;
     }
-    else if (page->owner == NULL && page->local != NULL &&
+    else if (page->owner == NULL && luaMP_haslocal(page) &&
              page->available_previous == NULL)
       offerpage(g, page);
     luaMC_return(&borrow);
@@ -991,7 +995,7 @@ static void preparepage (LuaAllocPage *page,
   page->trace_pending = 0;
   page->task_owner = task == NULL ? 0 : cast(uintptr_t, task) | LUA_PAGE_TASK_PRIVATE;
   page->task_backing = page->task_dirty = 0;
-  page->task_top = 0;
+  page->virgin = 0;
   page->capacity = slots;
   page->slot_end = cast_uint(LUA_ALLOC_PAGE_HEADER) + slots * stride;
   page->task_stamps = 0;
@@ -1053,16 +1057,21 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   uint64_t *marks = luaMP_leafmarks(page);
   unsigned slot;
   lua_assert(luaMP_taskprivate(page) && page->owner == NULL);
-  /* Shared allocation uses a free list; virgin slots need it only if the
-  ** page escapes. Unpublished pages can allocate these slots in order. */
-  for (slot = page->task_top; slot < page->capacity; slot++) {
+  /* Shared sweeping can see the virgin range. Initialize its allocation
+  ** headers, and expose the same bump cursor on leaf pages after adoption. */
+  for (slot = page->virgin; slot < page->capacity; slot++) {
     LuaAllocBlock *block = luaMP_slotblock(page, slot);
     block->block.page = cast(uintptr_t, page);
-    block->block.link.next = page->local;
-    page->local = block;
+    if (marks == NULL) {
+      block->block.link.next = page->local;
+      page->local = block;
+    }
   }
   page->sweep_epoch = page->used != 0 ? epoch + 1 : 0;
-  if (marks == NULL) page->task_stamps = mark;
+  if (marks == NULL) {
+    page->task_stamps = mark;
+    page->virgin = page->capacity;
+  }
   else {
     uint64_t inherited = LUA_PAGE_MARK_LANES * mark;
     unsigned i = (page->capacity + 7) / 8;
@@ -1084,7 +1093,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   if (page->used == 0) luaMP_notify(g, page);
   else {
     tracksweep(g, page);
-    if (page->local != NULL) offerpage(g, page);
+    if (luaMP_haslocal(page)) offerpage(g, page);
   }
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
 }
@@ -1098,8 +1107,7 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
 }
 
 l_sinline int taskpageavailable (const LuaAllocPage *page) {
-  return page != NULL &&
-    (page->local != NULL || page->task_top < page->capacity);
+  return page != NULL && luaMP_haslocal(page);
 }
 
 l_sinline unsigned taskpageindex (unsigned pool) {
@@ -1154,7 +1162,7 @@ l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
     slot = luaMP_slotindex(page, block);
   }
   else {
-    slot = page->task_top++;
+    slot = page->virgin++;
     block = luaMP_slotblock(page, slot);
   }
   __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
@@ -1208,36 +1216,46 @@ void *luaM_trytasktable (lua_State *L, size_t size, int refill) {
 
 /* Consume a contiguous prefix of recycled slots, or bump the virgin
 ** cursor. The caller initializes every reserved header before polling. */
-unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *run) {
-  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(LUA_TABLE_BARE_BYTES)];
+static unsigned taketablerun (LuaAllocPage *page, unsigned count,
+                              LuaTableRun *run) {
   unsigned first;
-  if (!taskpageavailable(page)) return 0;
   lua_assert(count != 0);
-  if (page->local != NULL) {
+  if (page->virgin < page->capacity) {
+    first = page->virgin;
+    if (count > page->capacity - first) count = page->capacity - first;
+    page->virgin = first + count;
+  }
+  else {
     LuaAllocBlock *block = page->local;
     LuaAllocBlock *next = block->block.link.next;
     size_t stride = sizeof(*block) + page->blockbytes;
     unsigned taken = 1;
+    int reverse = cast(uintptr_t, next) == cast(uintptr_t, block) - stride;
+    if (reverse) stride = -stride;
     first = luaMP_slotindex(page, block);
-    while (taken < count && cast_charp(next) == cast_charp(block) + stride) {
+    while (taken < count &&
+           cast(uintptr_t, next) == cast(uintptr_t, block) + stride) {
       block = next;
       next = block->block.link.next;
       taken++;
     }
+    if (reverse) first -= taken - 1;
     page->local = next;
     count = taken;
   }
-  else {
-    first = page->task_top;
-    if (count > page->capacity - first) count = page->capacity - first;
-    page->task_top = first + count;
-  }
-  lua_assert(first + count <= page->task_top);
-  luaMP_setrange(page->trace_slots, first, count);
-  luaMP_setrange(luaMP_taskbits(page)->young, first, count);
-  luaMP_setrange(luaMP_leafmarks(page), first, count);
+  lua_assert(first + count <= page->virgin);
+  *run = (LuaTableRun){page, first, count};
+  return count;
+}
+
+unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
+  LuaAllocPage *page = L->task_alloc_pages[luaMP_sizeclass(LUA_TABLE_BARE_BYTES)];
+  if (!taskpageavailable(page)) return 0;
+  count = taketablerun(page, count, run);
+  luaMP_setrange(page->trace_slots, run->first, count);
+  luaMP_setrange(luaMP_taskbits(page)->young, run->first, count);
+  luaMP_setrange(luaMP_leafmarks(page), run->first, count);
   chargetaskslots(L, page, LUA_TABLE_BARE_BYTES * count, count, 1);
-  *run = (LuaTaskTableRun){page, first, count};
   return count;
 }
 
@@ -1258,7 +1276,7 @@ static void abandonpage (lua_State *L, unsigned pool) {
     page->owner = NULL;
     /* A full page has no transferable capacity. Its first actual return
     ** supplies the notification; refills must not queue fruitless sweep work. */
-    lua_assert(page->local == NULL);
+    lua_assert(!luaMP_haslocal(page));
   }
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
 }
@@ -1308,7 +1326,7 @@ static LuaAllocPage *reusecache (lua_State *L, unsigned pool, size_t minimum,
   if (luaC_traceepoch(G(L)) != epoch) *bytes = minimum;
   if (page != NULL) {
     size_t grown;
-    if (page->local != NULL || luaMP_remote(page) != NULL) return page;
+    if (luaMP_haslocal(page) || luaMP_remote(page) != NULL) return page;
     grown = limitpage(G(L), page->bytes * 2, minimum);
     if (grown > *bytes) *bytes = grown;
     abandonpage(L, pool);
@@ -1455,7 +1473,7 @@ void *luaM_trycachedobject (lua_State *L, size_t size) {
   LuaAllocBlock *block;
   if (size > LUA_ALLOC_MAX) return NULL;
   page = *cachepage(allocationcache(L), luaMP_sizeclass(size));
-  if (page == NULL || page->local == NULL ||
+  if (page == NULL || !luaMP_haslocal(page) ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
     return NULL;
   block = takeblock(page);
@@ -1464,27 +1482,17 @@ void *luaM_trycachedobject (lua_State *L, size_t size) {
   return block + 1;
 }
 
-/* Take a prefix of the enrolled page's local free list. The caller turns
-** each reserved block into a live object before it can leave admission. */
-LuaAllocBlock *luaM_takecachedblocks (lua_State *L, size_t size,
-                                      unsigned *count) {
-  LuaAllocPage *page = *cachepage(allocationcache(L), luaMP_sizeclass(size));
-  unsigned limit = *count;
-  LuaAllocBlock *first, *next;
-  lua_assert(limit != 0);
-  *count = 0;
-  if (page == NULL || page->local == NULL ||
+/* Reserve a range without publishing headers or polling. */
+unsigned luaM_trycachedtablerun (lua_State *L, unsigned count, LuaTableRun *run) {
+  LuaAllocPage *page =
+    *cachepage(allocationcache(L), luaMP_sizeclass(LUA_TABLE_BARE_BYTES));
+  if (page == NULL || !luaMP_haslocal(page) ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
-    return NULL;
-  first = next = page->local;
-  while (*count < limit && next != NULL) {
-    next = next->block.link.next;
-    ++*count;
-  }
-  page->local = next;
-  page->used += *count;
-  account(L, -cast(l_mem, *count * size));
-  return first;
+    return 0;
+  count = taketablerun(page, count, run);
+  page->used += count;
+  account(L, -cast(l_mem, count * LUA_TABLE_BARE_BYTES));
+  return count;
 }
 
 static void *allocateblock (lua_State *L, size_t size, int tag,

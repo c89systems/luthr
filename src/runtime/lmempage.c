@@ -9,6 +9,7 @@
 void luaMP_initpage (lua_State *L, LuaAllocPage *page) {
   size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
   size_t offset, limit = luaMP_slotend(page);
+  int leaves = luaMP_leafmarks(page) != NULL;
   lua_assert(!completestate(G(L)) || luaW_iscollector(L) ||
     luaW_active(L->admission) != 0);
   UNUSED(L);
@@ -18,9 +19,12 @@ void luaMP_initpage (lua_State *L, LuaAllocPage *page) {
        offset + stride <= limit; offset += stride) {
     LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
     block->block.page = cast(uintptr_t, page);
-    block->block.link.next = page->local;
-    page->local = block;
+    if (!leaves) {
+      block->block.link.next = page->local;
+      page->local = block;
+    }
   }
+  if (!leaves) page->virgin = page->capacity;
 }
 
 void luaMP_collectpage (LuaAllocPage *page) {

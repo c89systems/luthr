@@ -202,7 +202,7 @@ static void charge (lua_State *L, size_t bytes) {
   }
 }
 
-unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTaskTableRun *run) {
+unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
   size_t bytes;
   count = tasktablebatch(L, count);
   if (count == 0) return 0;
@@ -581,7 +581,7 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
 /* New rows have no edges. An old owner can keep the entire range alive
 ** through the next young sweep without linking each child. */
 void luaC_linktasktablerun (lua_State *L, Table *parent,
-                            const LuaTaskTableRun *run) {
+                            const LuaTableRun *run) {
   uint64_t state = luaC_tablestate(parent);
   LuaTaskPageBits *bits = luaMP_taskbits(run->page);
   lua_assert(luaC_tasktablestate(parent, state));

@@ -493,14 +493,21 @@ LUAI_FUNC int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys);
 LUAI_FUNC int luaC_taskallocate (lua_State *L, GCObject *object, size_t bytes);
 LUAI_FUNC GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill);
 LUAI_FUNC unsigned luaC_trytasktablerun (lua_State *, unsigned,
-                                         LuaTaskTableRun *);
+                                         LuaTableRun *);
 LUAI_FUNC void luaC_linktasktablerun (lua_State *, Table *,
-                                      const LuaTaskTableRun *);
+                                      const LuaTableRun *);
 LUAI_FUNC void luaC_unbindtaskrow (lua_State *, LuaAllocPage *, Table *);
-LUAI_FUNC unsigned luaC_trycachedtables (lua_State *L, GCObject **, unsigned,
-                                         uintptr_t *, lu_byte *);
-LUAI_FUNC void luaC_linksharedtablerun (lua_State *, Table *, GCObject **,
-                                         unsigned, lu_byte);
+typedef struct LuaTableBirth {
+  uint64_t epoch;
+  uintptr_t header, sharing, nursery;
+  lu_byte mark, leaf;
+} LuaTableBirth;
+
+LUAI_FUNC unsigned luaC_trycachedtables (lua_State *, unsigned, uintptr_t,
+                                         LuaTableRun *, LuaTableBirth *);
+LUAI_FUNC void luaC_linkcachedtablerun (lua_State *, Table *,
+                                        const LuaTableRun *,
+                                        const LuaTableBirth *, GCObject *);
 LUAI_FUNC GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC int luaC_tasktableeligible (lua_State *L, size_t bytes);
 LUAI_FUNC int luaC_taskpagefits (lua_State *L, size_t bytes);

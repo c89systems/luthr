@@ -50,13 +50,17 @@ struct LuaAllocPage {
   uintptr_t task_owner;  /* Lua state and its private nursery bit */
   unsigned task_backing;
   unsigned task_dirty;
-  unsigned task_top;  /* first virgin slot, before any free-list reuse */
+  unsigned virgin;  /* next slot outside the recycled free list */
   unsigned capacity;  /* number of allocation slots */
   unsigned slot_end;  /* slot metadata follows the allocation slots */
   unsigned task_stamps;  /* inherited stamp or biased offset to leaf marks */
   LuaAllocPage *sweep_next;
   LuaAllocPage **sweep_previous;  /* pool-mutex collector directory */
 };
+
+l_sinline int luaMP_haslocal (const LuaAllocPage *page) {
+  return page->local != NULL || page->virgin < page->capacity;
+}
 
 #define LUA_PAGE_TASK_PRIVATE cast(uintptr_t, 1)
 
@@ -100,11 +104,11 @@ typedef struct LuaTaskPageBits {
   uint64_t remembered[LUA_PAGE_TRACE_WORDS];  /* untouched rows from old owners */
 } LuaTaskPageBits;
 
-typedef struct LuaTaskTableRun {
+typedef struct LuaTableRun {
   LuaAllocPage *page;
   unsigned first;
   unsigned count;
-} LuaTaskTableRun;
+} LuaTableRun;
 
 #define LUA_PAGE_MARK_LANES UINT64_C(0x0101010101010101)
 #define LUA_PAGE_MARK_BIRTH_BIT 6  /* sweep eligibility is in the block header */
@@ -180,7 +184,9 @@ LUAI_FUNC void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
 LUAI_FUNC void luaMP_resetnotice (LuaAllocPage *page);
 LUAI_FUNC void *luaM_trytasktable (lua_State *L, size_t size, int refill);
 LUAI_FUNC unsigned luaM_trytasktablerun (lua_State *, unsigned,
-                                         LuaTaskTableRun *);
+                                         LuaTableRun *);
+LUAI_FUNC unsigned luaM_trycachedtablerun (lua_State *, unsigned,
+                                           LuaTableRun *);
 LUAI_FUNC void *luaM_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill);
 LUAI_FUNC void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page,

@@ -1974,11 +1974,11 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   return t;
 }
 
-/* The private array holds exact addresses for this range. Merge adjoining
+/* The reserved array holds exact addresses for this range. Merge adjoining
 ** batches if they extend the same page run, otherwise retain the longer
 ** range in the card. New values clear any cached young-scan epoch. */
 static void recordrowrun (Table *table, unsigned index,
-                           const LuaTaskTableRun *run) {
+                           const LuaTableRun *run) {
   uint64_t *cards = luaH_arraycards(table);
   unsigned first = run->first, count = run->count;
   size_t stride = sizeof(LuaAllocBlock) + run->page->blockbytes;
@@ -2014,9 +2014,21 @@ static void recordrowrun (Table *table, unsigned index,
 
 /* Initialize the allocation header and table together while the whole
 ** range belongs to this execution. The reservation cannot poll. */
+l_sinline Table *initrow (LuaAllocBlock *block, uintptr_t sharing,
+                           uintptr_t state, lu_byte mark) {
+  Table *row = cast(Table *, block + 1);
+  __atomic_store_n(&row->marked, mark, __ATOMIC_RELAXED);
+  row->tt = LUA_VTABLE;
+  row->next = NULL;
+  row->gcstate = state;
+  inittable(row, LUA_TABLE_FIRST_BYTES, sharing);
+  row->node = cast(Node *, &luaH_dummynode);
+  return row;
+}
+
 static unsigned __attribute__((noinline)) filltaskrows (
     lua_State *L, Table *table, unsigned index, unsigned count, StkId result) {
-  LuaTaskTableRun run;
+  LuaTableRun run;
   char *next;
   size_t stride;
   uintptr_t page;
@@ -2029,20 +2041,57 @@ static unsigned __attribute__((noinline)) filltaskrows (
   page = cast(uintptr_t, run.page);
   for (i = 0; i < count; i++, next += stride) {
     LuaAllocBlock *block = cast(LuaAllocBlock *, next);
-    Table *row = cast(Table *, block + 1);
+    Table *row = initrow(block, page | LUA_OBJECT_PAGE, LUA_TASK_PAGE_STATE,
+                          LUA_TASK_PAGE_MARK);
     __atomic_store_n(&block->block.page, page | LUA_BLOCK_COLLECTABLE,
                       __ATOMIC_RELAXED);
-    __atomic_store_n(&row->marked, LUA_TASK_PAGE_MARK, __ATOMIC_RELAXED);
-    row->tt = LUA_VTABLE;
-    row->next = NULL;
-    row->gcstate = LUA_TASK_PAGE_STATE;
-    inittable(row, LUA_TABLE_FIRST_BYTES, page | LUA_OBJECT_PAGE);
-    row->node = cast(Node *, &luaH_dummynode);
     sethvalue(L, &value, row);
     storearraycell(table, index + i, &value);
   }
   if (table->asize >= LUA_ARRAY_CARD_MIN) recordrowrun(table, index, &run);
   luaC_linktasktablerun(L, table, &run);
+  setobj2s(L, result, &value);
+  return count;
+}
+
+static unsigned __attribute__((noinline)) fillcachedrows (
+    lua_State *L, Table *table, unsigned index, unsigned count,
+    uintptr_t sharing, StkId result) {
+  LuaTableRun run;
+  LuaTableBirth birth;
+  GCObject *head = L->new_tables;
+  char *next;
+  size_t stride;
+  unsigned i;
+  TValue value;
+  count = luaC_trycachedtables(L, count, sharing, &run, &birth);
+  if (count == 0) return 0;
+  next = cast_charp(luaMP_slotblock(run.page, run.first));
+  stride = sizeof(LuaAllocBlock) + run.page->blockbytes;
+  for (i = 0; i < count; i++, next += stride) {
+    LuaAllocBlock *block = cast(LuaAllocBlock *, next);
+    Table *row = initrow(block, birth.sharing, birth.nursery, birth.mark);
+    if (birth.nursery != 0) {
+      luaC_allocnext(obj2gco(row)) = head;
+      head = obj2gco(row);
+    }
+    __atomic_store_n(&block->block.page, birth.header, __ATOMIC_RELEASE);
+    sethvalue(L, &value, row);
+    if (birth.mark != LUA_TASK_PAGE_MARK) luaC_tracevalue(L, &value);
+    storearraycell(table, index + i, &value);
+    if (birth.mark != LUA_TASK_PAGE_MARK)
+      luaC_barrierback(L, obj2gco(table), &value);
+  }
+  luaC_linkcachedtablerun(L, table, &run, &birth, head);
+  if (table->asize >= LUA_ARRAY_CARD_MIN) {
+    if (birth.mark == LUA_TASK_PAGE_MARK) recordrowrun(table, index, &run);
+    else {
+      uint64_t *cards = luaH_arraycards(table);
+      unsigned last = (index + count - 1) / LUA_ARRAY_CARD_SLOTS;
+      for (i = index / LUA_ARRAY_CARD_SLOTS; i <= last; i++)
+        __atomic_store_n(&cards[i], 0, __ATOMIC_RELEASE);
+    }
+  }
   setobj2s(L, result, &value);
   return count;
 }
@@ -2077,35 +2126,9 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
       ++vacant;
     if (vacant != 0 && local && luaC_tasktable(table))
       result_count = cast_int(filltaskrows(L, table, index, vacant, result));
-    else if (vacant != 0) {
-      GCObject *objects[LUA_TABLE_FILL_BATCH];
-      lu_byte born = 0;
-      unsigned i, added = luaC_trycachedtables(L, objects, vacant, &sharing, &born);
-      int packed = luaA_ownerpage(sharing) != NULL;
-      TValue value;
-      result_count = cast_int(added);
-      for (i = 0; i < added; ++i) {
-        Table *row = gco2t(objects[i]);
-        inittable(row, LUA_TABLE_FIRST_BYTES, sharing);
-        row->node = cast(Node *, &luaH_dummynode);
-        sethvalue(L, &value, row);
-        if (!packed) luaC_tracevalue(L, &value);
-        storearraycell(table, index + i, &value);
-        if (!packed) luaC_barrierback(L, obj2gco(table), &value);
-      }
-      if (added != 0) {
-        /* Vacant slots cannot displace a recorded run. Dirty each card
-        ** once while the layout still excludes scanners and writers. */
-        if (table->asize >= LUA_ARRAY_CARD_MIN) {
-          uint64_t *cards = luaH_arraycards(table);
-          unsigned last = (index + added - 1) / LUA_ARRAY_CARD_SLOTS;
-          for (i = index / LUA_ARRAY_CARD_SLOTS; i <= last; i++)
-            __atomic_store_n(&cards[i], 0, __ATOMIC_RELEASE);
-        }
-        if (packed) luaC_linksharedtablerun(L, table, objects, added, born);
-        setobj2s(L, result, &value);
-      }
-    }
+    else if (vacant != 0)
+      result_count = cast_int(fillcachedrows(L, table, index, vacant, sharing,
+                                              result));
   }
   luaA_endscan(L, obj2gco(table), reservation);
   return result_count;

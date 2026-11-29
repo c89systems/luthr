@@ -334,85 +334,68 @@ l_sinline void publishleafmarks (uint64_t *stamp, uint64_t lanes,
                                         0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
-/* The caller finishes constructing and linking the objects without a poll.
-** The current cache page is already enrolled in shared sweeping. */
-unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
-                                unsigned count, uintptr_t *sharing,
-                                lu_byte *born) {
-  LuaAllocBlock *block = luaM_takecachedblocks(L, LUA_TABLE_BARE_BYTES, &count);
-  if (block != NULL) {
-    global_State *g = G(L);
-    LuaAllocPage *page = luaMP_page(block);
-    uint64_t epoch = g->sweep_plan.epoch;
-    uintptr_t header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
-    lu_byte mark = luaC_newmark(g);
-    int local = *sharing == cast(uintptr_t, L);
-    uintptr_t state = local && !luaW_iscollector(L) ? L->nursery_epoch : 0;
-    uint64_t *marks = local ? NULL : luaMP_leafmarks(page);
-    unsigned word = 0, packed = mark;
-    uint64_t lanes = 0;
-    GCObject *head = state != 0 ? L->new_tables : NULL;
-    unsigned i;
-    if (state != 0 && head == NULL) luaW_trackpublisher(L);
-    luaC_noteyoung(g);
-    if (luaC_sweeping(L)) {
-      header |= luaMP_birth(epoch);
-      packed |= bitmask(LUA_PAGE_MARK_BIRTH_BIT);
-    }
-    for (i = 0; i < count; ++i) {
-      GCObject *object = cast(GCObject *, block + 1);
-      LuaAllocBlock *next = block->block.link.next;
-      lua_assert(luaMP_page(block) == page);
-      if (marks != NULL) {
-        unsigned slot = luaMP_slotindex(page, block);
-        if (lanes != 0 && word != slot / 8) {
-          publishleafmarks(&marks[word], lanes, packed);
-          lanes = 0;
-        }
-        word = slot / 8;
-        lanes |= UINT64_C(1) << ((slot % 8) * 8);
-        __atomic_store_n(&object->marked, LUA_TASK_PAGE_MARK, __ATOMIC_RELAXED);
-      }
-      else setmarked(object, mark);
-      object->tt = LUA_VTABLE;
-      object->next = NULL;
-      gco2t(object)->gcstate = state;
-      if (state != 0) {
-        luaC_allocnext(object) = head;
-        head = object;
-      }
-      __atomic_store_n(&block->block.page, header, __ATOMIC_RELEASE);
-      objects[i] = object;
-      block = next;
-    }
-    if (marks != NULL) {
-      publishleafmarks(&marks[word], lanes, packed);
-      *sharing = cast(uintptr_t, page) | LUA_OBJECT_PAGE;
-      *born = mark;
-    }
-    if (state != 0) {
-      L->new_tables = head;
-      L->nursery_tables += count;
-    }
-    luaMP_publishslot(L, page, epoch + 1);
-    L->gc_check_pending = 1;
+/* The caller initializes headers and table payloads together while the
+** array layout is reserved. The cache page is enrolled in shared sweeping. */
+unsigned luaC_trycachedtables (lua_State *L, unsigned count, uintptr_t sharing,
+                                LuaTableRun *run, LuaTableBirth *birth) {
+  global_State *g = G(L);
+  LuaAllocPage *page;
+  int local = sharing == cast(uintptr_t, L);
+  count = luaM_trycachedtablerun(L, count, run);
+  if (count == 0) return 0;
+  page = run->page;
+  birth->epoch = g->sweep_plan.epoch;
+  birth->sharing = sharing;
+  birth->header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
+  birth->nursery = local && !luaW_iscollector(L) ? L->nursery_epoch : 0;
+  birth->mark = birth->leaf = luaC_newmark(g);
+  if (luaC_sweeping(L)) {
+    birth->header |= luaMP_birth(birth->epoch);
+    birth->leaf |= bitmask(LUA_PAGE_MARK_BIRTH_BIT);
   }
+  /* Adopted pages may still belong to their former nursery owner. */
+  if (!local && luaMP_leafmarks(page) != NULL && luaMP_pageowner(page) == 0) {
+    birth->mark = LUA_TASK_PAGE_MARK;
+    birth->sharing = cast(uintptr_t, page) | LUA_OBJECT_PAGE;
+  }
+  if (birth->nursery != 0 && L->new_tables == NULL) luaW_trackpublisher(L);
+  luaC_noteyoung(g);
   return count;
 }
 
-/* The array was vacant and its layout remains reserved until this barrier.
-** No reader can change one of the newly installed leaves before release.
-** A trace arming during the reservation can have changed the birth stamp.
-** Shade the complete range in that case, and remember its common owner once. */
-void luaC_linksharedtablerun (lua_State *L, Table *owner, GCObject **objects,
-                               unsigned count, lu_byte born) {
-  unsigned state = cast_uint(__atomic_load_n(&G(L)->world.control,
-                                             __ATOMIC_ACQUIRE));
-  lua_assert(count != 0);
-  if ((state & LUA_MARK_ACTIVE) && luaC_unmarked(state, born)) {
-    for (unsigned i = 0; i < count; i++) luaC_traceobject(L, objects[i]);
+/* Make the attached rows visible to sweeping before releasing the array.
+** If arming rotated the mark stamp during construction, shade the range
+** before it can be read. The remembered edge is common to the whole run. */
+void luaC_linkcachedtablerun (lua_State *L, Table *owner,
+                              const LuaTableRun *run,
+                              const LuaTableBirth *birth, GCObject *head) {
+  LuaAllocPage *page = run->page;
+  if (birth->mark == LUA_TASK_PAGE_MARK) {
+    global_State *g = G(L);
+    uint64_t *marks = luaMP_leafmarks(page);
+    unsigned first = run->first, end = first + run->count;
+    while (first < end) {
+      unsigned start = first % 8, count = 8 - start;
+      if (count > end - first) count = end - first;
+      publishleafmarks(&marks[first / 8], luaMP_markmask(start, count),
+                        birth->leaf);
+      first += count;
+    }
+    unsigned state = cast_uint(__atomic_load_n(&g->world.control,
+                                               __ATOMIC_ACQUIRE));
+    if ((state & LUA_MARK_ACTIVE) && luaC_unmarked(state, birth->leaf)) {
+      for (first = run->first; first < end; first++)
+        luaC_traceobject(L, cast(GCObject *, luaMP_slotblock(page, first) + 1));
+    }
+    luaC_objbarrier(L, owner,
+                    cast(GCObject *, luaMP_slotblock(page, run->first) + 1));
   }
-  luaC_objbarrier(L, owner, objects[0]);
+  if (birth->nursery != 0) {
+    L->new_tables = head;
+    L->nursery_tables += run->count;
+  }
+  luaMP_publishslot(L, page, birth->epoch + 1);
+  L->gc_check_pending = 1;
 }
 
 GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
