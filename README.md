@@ -61,64 +61,69 @@ file and buffer execution with embedding policy, and `<luthr/tasks.h>` for
 scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 `<lualib.h>`.
 
-### Embedded temperature monitor
+### Equipment monitor
 
-A C host owns the temperature stream and the alarm output. It exposes both as
-native modules that the Lua application composes into a monitoring service.
-The application processes readings, reports alarms, and serves an operator
-console. Operators can query the running average and change the threshold
-while `sensor.read()` is blocked in `fscanf`. While the console is blocked
-waiting for commands, the sampler can keep processing readings and call
-`alarms.emit()` through the host's reporting binding.
+The C host opens motor and coolant temperature streams and exposes them with
+an alarm sink through a native module. The Lua application tracks each
+sensor's running average, raises alarms, and serves an operator console for
+status queries and threshold changes. A stalled coolant sensor can remain
+blocked in `fscanf` while the application handles commands and raises motor
+alarms.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
 
 ```lua
-local sensor = require "sensor"
-local alarms = require "alarms"
-local latest = { count = 0, sum = 0 }
-local limit = 80
+local device = require "monitor_io"
+local latest = {}
+local limits = { motor = 80, coolant = 95 }
 
 io.stdout:setvbuf("line")
 
-local function sample()
-  for temperature in sensor.read do
-    latest = { count = latest.count + 1, sum = latest.sum + temperature }
-    if temperature >= limit then
-      alarms.emit(("temperature alert: %.1f C"):format(temperature))
+local function sampler(name, read)
+  return function()
+    local count, sum = 0, 0
+    for temperature in read do
+      count, sum = count + 1, sum + temperature
+      latest[name] = { count = count, average = sum / count }
+      if temperature >= limits[name] then
+        device.alarm(("%s alarm: %.1f C"):format(name, temperature))
+      end
     end
   end
 end
 
 local function console()
   for line in io.lines() do
-    local command, argument = line:match("^%s*(%S+)%s*(.-)%s*$")
-    local new_limit = command == "limit" and tonumber(argument)
-    if command == "status" and argument == "" then
-      local snapshot = latest
-      if snapshot.count == 0 then
-        print("waiting for samples")
-      else
-        print(("%d samples, average %.1f C"):format(
-          snapshot.count, snapshot.sum / snapshot.count))
+    local name, value = line:match("^limit%s+(%a+)%s+(%S+)%s*$")
+    local limit = tonumber(value)
+    if line:match("^status%s*$") then
+      for _, sensor in ipairs { "motor", "coolant" } do
+        local snapshot = latest[sensor]
+        if snapshot then
+          print(("%s: %d sample%s, average %.1f C"):format(
+            sensor, snapshot.count, snapshot.count == 1 and "" or "s",
+            snapshot.average))
+        else
+          print(sensor .. ": waiting for samples")
+        end
       end
-    elseif new_limit then
-      limit = new_limit
-      print(("alert threshold: %.1f C"):format(limit))
+    elseif limit and limits[name] then
+      limits[name] = limit
+      print(("%s threshold: %.1f C"):format(name, limit))
     else
-      print("Commands: status, limit CELSIUS")
+      print("Commands: status, limit SENSOR CELSIUS")
     end
   end
 end
 
-return sample, console
+return sampler("motor", device.motor), sampler("coolant", device.coolant), console
 ```
 
-Save the host as `monitor.c`. It registers the device and reporting bindings,
-loads the application, and submits its two Lua entry points as tasks. Both
-tasks share one Lua execution slot. Two native call permits let one task
-enter C while the other is blocked there.
+Save the host as `monitor.c`. It registers the native module, loads the
+application, and submits the two samplers and the console as tasks. One
+managed execution slot runs Lua. Three native call permits let each task
+enter C while the other two are blocked there.
 
 ```c
 #include <lauxlib.h>
@@ -155,14 +160,6 @@ static int emit_alarm(lua_State *L) {
   return 0;
 }
 
-static int open_alarms(lua_State *L) {
-  static const luaL_Reg functions[] = {
-    {"emit", emit_alarm}, {NULL, NULL}
-  };
-  luaL_newlib(L, functions);
-  return 1;
-}
-
 static luthr_lua_task *start(lua_State *vm, luthr_lua_scheduler *scheduler,
                             int function_index) {
   lua_State *script = lua_newthread(vm);
@@ -186,21 +183,25 @@ static void finish(luthr_lua_task *task) {
 }
 
 int main(int argc, char **argv) {
+  enum { sensor_count = 2, task_count = sensor_count + 1 };
+  static const char *const sensors[sensor_count] = {"motor", "coolant"};
   luthr_lua_scheduler_config config = {0};
   lua_State *vm;
   luthr_lua_scheduler *scheduler;
-  luthr_lua_task *sampler;
-  luthr_lua_task *console;
-  FILE *stream;
+  luthr_lua_task *tasks[task_count];
+  FILE *streams[sensor_count];
+  int i;
 
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s TEMPERATURE_STREAM\n", argv[0]);
+  if (argc != sensor_count + 1) {
+    fprintf(stderr, "usage: %s MOTOR_STREAM COOLANT_STREAM\n", argv[0]);
     return EXIT_FAILURE;
   }
-  stream = fopen(argv[1], "r");
-  if (stream == NULL) {
-    perror(argv[1]);
-    return EXIT_FAILURE;
+  for (i = 0; i < sensor_count; ++i) {
+    streams[i] = fopen(argv[i + 1], "r");
+    if (streams[i] == NULL) {
+      perror(argv[i + 1]);
+      return EXIT_FAILURE;
+    }
   }
   vm = luaL_newstate();
   if (vm == NULL)
@@ -208,32 +209,35 @@ int main(int argc, char **argv) {
   luaL_openlibs(vm);
   luaL_getsubtable(vm, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
   lua_newtable(vm);
-  lua_pushlightuserdata(vm, stream);
-  lua_pushcclosure(vm, read_sample, 1);
-  lua_setfield(vm, -2, "read");
-  lua_setfield(vm, -2, "sensor");
-  lua_pop(vm, 1);
-  luaL_requiref(vm, "alarms", open_alarms, 0);
+  for (i = 0; i < sensor_count; ++i) {
+    lua_pushlightuserdata(vm, streams[i]);
+    lua_pushcclosure(vm, read_sample, 1);
+    lua_setfield(vm, -2, sensors[i]);
+  }
+  lua_pushcfunction(vm, emit_alarm);
+  lua_setfield(vm, -2, "alarm");
+  lua_setfield(vm, -2, "monitor_io");
   lua_pop(vm, 1);
 
   if (luaL_loadfile(vm, "monitor.lua") != LUA_OK ||
-      lua_pcall(vm, 0, 2, 0) != LUA_OK) {
+      lua_pcall(vm, 0, task_count, 0) != LUA_OK) {
     fprintf(stderr, "%s\n", lua_tostring(vm, -1));
     return EXIT_FAILURE;
   }
 
   config.parallelism = 1;
-  config.carrier_limit = 3;
-  config.native_limit = 2;
+  config.native_limit = task_count;
+  config.carrier_limit = config.parallelism + config.native_limit;
   check(luthr_lua_scheduler_new(vm, &config, &scheduler));
-  sampler = start(vm, scheduler, 1);
-  console = start(vm, scheduler, 2);
-  finish(sampler);
-  finish(console);
+  for (i = 0; i < task_count; ++i)
+    tasks[i] = start(vm, scheduler, i + 1);
+  for (i = 0; i < task_count; ++i)
+    finish(tasks[i]);
 
   check(luthr_lua_scheduler_free(scheduler));
   lua_close(vm);
-  fclose(stream);
+  for (i = 0; i < sensor_count; ++i)
+    fclose(streams[i]);
   return EXIT_SUCCESS;
 }
 ```
@@ -255,24 +259,24 @@ target_link_libraries(monitor PRIVATE luthr::shared)
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/staged/luthr-sdk
 cmake --build build
-mkfifo temperatures
-./build/monitor temperatures
+mkfifo motor.fifo coolant.fifo
+./build/monitor motor.fifo coolant.fifo
 ```
 
-In a second terminal in the same directory, run `cat > temperatures` and leave
-it open. Before sending any readings, enter `status` and `limit 75` in the
-monitor terminal. The console responds with `waiting for samples` and
-`alert threshold: 75.0 C` while the sampler waits for its first reading.
+From two more terminals in the same directory, run `cat > motor.fifo` and
+`cat > coolant.fifo` and keep both open. Enter `status` and `limit motor 75`
+in the monitor terminal. The console reports that both sensors are waiting
+for samples, then prints `motor threshold: 75.0 C`.
 
-Enter `24` and `77` on separate lines in the producer terminal. The Lua sampler
-calls the host's alarm binding using the new threshold, and the host writes
-`temperature alert: 77.0 C` to stderr while the console waits for input. Enter
-`status` again to see `2 samples, average 50.5 C` with the stream still open.
-Close the producer with Ctrl-D, then close the monitor console with Ctrl-D.
+Enter `68` and `77` on separate lines in the motor producer terminal. Leave
+the coolant producer idle. The monitor prints `motor alarm: 77.0 C` while
+the coolant read and the console input are pending. Enter `status` to see
+`motor: 2 samples, average 72.5 C` and `coolant: waiting for samples`.
+Close both producers and the monitor console with Ctrl-D to exit.
 
-Luthr can run either task on the single managed execution slot while the other
-is blocked in C. On one OS thread, standard Lua coroutines can only switch
-when control returns from the blocking call.
+On one OS thread, standard Lua coroutines can only switch when control
+returns from a blocking C call. Luthr makes the Lua execution slot available
+to another task as soon as a task enters the native call.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
