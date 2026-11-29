@@ -1,144 +1,142 @@
 # Luthr
 
-Luthr is an embeddable Lua 5.5.1 runtime with parallel execution in a shared VM,
-without a global interpreter lock. Tasks share ordinary Lua objects and run on
-a bounded pool of OS threads. The runtime owns scheduling, garbage-collection
-coordination and native-call transitions.
+Luthr is Lua 5.5.1 with shared-memory parallel execution, concurrent garbage
+collection and an embeddable scheduler. Tasks share Lua objects in one VM and
+run on a bounded pool of OS threads without a global interpreter lock. Execution
+slots carry local work queues and allocation caches. Blocking C calls release
+their slots so other Lua tasks can run.
 
-The compatibility target is upstream Lua's language, standard libraries, C API,
-interpreter/compiler behavior and bytecode. The implementation is maintained
-directly in this repository.
+Luthr provides the Lua language, standard libraries, native C API and bytecode
+format, plus a C89 SDK for embedding.
 
-## What it provides
+## Runtime architecture
 
-- Shared-VM tasks with automatic scheduling handoffs for CPU-bound Lua,
-  cancellation, retained results and a completion descriptor for host event loops.
-- Separate limits for managed parallelism, native calls, carriers and callbacks.
-  Blocking native bindings release managed capacity while their C activations
-  remain on the original thread.
-- Nested and registered foreign-thread callbacks, explicit carrier affinity,
-  instruction budgets and invocation-local tracing.
-- Bounded chunk pipes with incremental producer/consumer progress and backpressure.
-- Static and shared libraries, native Lua headers, a C89 embedding interface,
-  the `luthr` interpreter and the `luthrc` bytecode compiler.
+Each task owns a Lua coroutine and its execution state. A carrier borrows an
+execution slot while it runs a task. CPU-bound tasks hand off at runtime
+safepoints, which also service cancellation and instruction budgets. The host
+integrates task completion with `poll` or `epoll`.
 
-Multi-step operations on shared application data still need application
-coordination. Native libraries retain their own thread-safety and affinity rules.
+Synchronization follows the object or resource being shared. Tables use
+versioned storage, and mutable captures use shared cells. The garbage collector
+traces and sweeps alongside running tasks and coordinates at collection phase
+boundaries. Lua exposes both incremental and generational collection modes.
 
-**Status:** pre-1.0 development. The runtime and public task API are implemented;
-concurrency and performance architecture, sizing and final delivery verification
-remain in progress.
-Supported build targets are x86_64 Linux with GNU libc or musl.
+A blocking C activation stays on its carrier and retains its native stack and
+thread-local state. The host sets separate limits for managed parallelism,
+carriers, native calls and callbacks. The SDK includes foreign-thread callbacks,
+carrier affinity, tracing and bounded chunk pipes with backpressure.
 
-## Build and test
+## Run Lua
 
-Use Bash, Make, CMake 3.25+, Ninja, Python 3, pkg-config, ripgrep,
-clang-format and Valgrind with its client headers. Python generates the C89
-interface; the runtime is C and x86_64 assembly.
-
-Builds use pinned Bootlin toolchains through the
-`pkt-systems-cmake-lifecycle` toolchain resolver. Set `LIFECYCLE_SCRIPTS_DIR`
-to its `scripts/` directory if it is installed somewhere other than
-`~/.codex/skills/pkt-systems-cmake-lifecycle/scripts`.
+Luthr builds on x86_64 Linux with GNU libc or musl. See the [build
+guide](docs/building.md) for prerequisites and toolchain setup.
 
 ```sh
-make prepare                         # acquire the pinned GNU tools and Lua test inputs
-make build                           # GNU Debug; one build worker by default
-make unit                            # short implementation checks
-make test                            # full GNU Debug suite
-make test CONFIG=Release              # GNU Release
+make prepare
+make build CONFIG=Release
 
-make prepare TARGET=x86_64-linux-musl
-make test TARGET=x86_64-linux-musl
-make test TARGET=x86_64-linux-musl CONFIG=Release
-
-make format-check
-make memcheck                        # GNU Debug under Valgrind
-make racecheck                       # ThreadSanitizer plus the libc panic Helgrind case
+bin=build/x86_64-linux-gnu/Release
+printf '%s\n' 'print(6 * 7)' > build/hello.lua
+"$bin/luthr" build/hello.lua
+"$bin/luthrc" -o build/hello.luac build/hello.lua
+"$bin/luthr" build/hello.luac
 ```
 
-Preparation is the acquisition step; configure and build use prepared inputs.
-Run build and test commands serially against a stable checkout. Outputs live in
-`build/<target>/<config>/`. The GNU Debug build also supplies the compilation
-database used by the repository's clangd configuration.
-
-The full suite includes identical portable programs on pristine Lua and Luthr,
-the official Lua suite, bytecode cross-execution, generic native modules,
-concurrency/lifecycle tests and relocated SDK consumers. Benchmarks use the same
-Lua workloads for both runtimes:
-
-```sh
-make benchmark
-make benchmark-parallel
-make benchmark-scheduler
-make benchmark-native                # LoneJSON via LUA_PATH and LUA_CPATH
-make benchmark-gc                    # collector work, coordination and stopped-GC controls
-```
-
-Benchmark targets default to Release builds. `make benchmark` prints a comparison
-table and saves it alongside raw samples and CPU/wall medians under
-`build/<target>/Release/benchmarks/lua/`. Ratios are Luthr/upstream elapsed time:
-`2.000x` means Luthr takes twice as long. Timing includes final collection.
-Scheduler output separates execution and cleanup durations while including both
-in total time. `CONFIG` overrides the build mode.
+Both runs print `42`. Invoke `luthr` without a script for the interactive
+interpreter. Use `TARGET=x86_64-linux-musl` to select a musl build.
 
 ## Embed Luthr
 
-`make install CONFIG=Release` stages the SDK under
-`build/sdk/x86_64-linux-gnu/Release/`. Use `TARGET=x86_64-linux-musl` for a musl SDK.
-The SDK exports `luthr::static` and `luthr::shared` CMake targets and a `luthr`
-pkg-config package. Consumers must use a matching target toolchain and libc.
+Run `make install CONFIG=Release` to stage the SDK in
+`build/sdk/x86_64-linux-gnu/Release/`. Build the embedding application with a
+matching target and libc. CMake exports `luthr::shared` and `luthr::static`.
+The pkg-config package is `luthr`.
 
-The C89 interface offers a policy-controlled runtime for synchronous execution:
+Use `<luthr/lua.h>` for the C89 Lua API, `<luthr/lua_runtime.h>` for synchronous
+file and buffer execution with embedding policy, and `<luthr/tasks.h>` for
+scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
+`<lualib.h>`.
+
+### Schedule two tasks
+
+Save this as `example.c`. The host submits two chunks to one scheduler, then
+collects each result onto the host Lua state's stack. The example prints `42`
+twice.
 
 ```c
-#include <luthr/lua_runtime.h>
+#include <luthr/tasks.h>
 #include <stdio.h>
+#include <stdlib.h>
+
+static void check(luthr_lua_runtime_status status) {
+  if (status != LUTHR_LUA_RUNTIME_OK) {
+    fprintf(stderr, "Luthr error %d\n", (int)status);
+    exit(EXIT_FAILURE);
+  }
+}
 
 int main(void) {
-  static const unsigned char source[] = "print(6 * 7)";
-  luthr_lua_runtime *runtime;
-  luthr_lua_runtime_status status;
+  static const unsigned char source[] = "return 6 * 7";
+  luthr_lua_state *vm = luthr_lua_l_newstate();
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task *tasks[2];
+  luthr_lua_task_result result;
+  int i;
 
-  if (luthr_lua_runtime_new(&runtime) != LUTHR_LUA_RUNTIME_OK)
-    return 1;
-  status = luthr_lua_runtime_run_buffer(
-      runtime, source, sizeof(source) - 1, "=example", 0, NULL,
-      LUTHR_LUA_RUNTIME_OPEN_LIBS);
-  if (status != LUTHR_LUA_RUNTIME_OK)
-    fprintf(stderr, "%s\n", luthr_lua_runtime_error(runtime));
-  luthr_lua_runtime_free(runtime);
-  return status == LUTHR_LUA_RUNTIME_OK ? 0 : 1;
+  if (vm == NULL)
+    return EXIT_FAILURE;
+
+  check(luthr_lua_scheduler_new(vm, NULL, &scheduler));
+  for (i = 0; i < 2; ++i)
+    check(luthr_lua_task_submit_buffer(scheduler, source, sizeof(source) - 1,
+                                      "=example", NULL, &tasks[i]));
+  for (i = 0; i < 2; ++i) {
+    check(luthr_lua_task_wait(tasks[i], -1, &result));
+    check(luthr_lua_task_collect(tasks[i], vm, &result));
+    check(result.status);
+    printf("%u\n", luthr_lua_integer_low(luthr_lua_tointeger(vm, -1)));
+    luthr_lua_pop(vm, 1);
+    check(luthr_lua_task_free(tasks[i]));
+  }
+  check(luthr_lua_scheduler_free(scheduler));
+  luthr_lua_close(vm);
+  return EXIT_SUCCESS;
 }
 ```
 
-Link an installed SDK from a CMake project, setting `CMAKE_PREFIX_PATH` to its
-installation directory:
+Use this `CMakeLists.txt` in the embedding project, and set
+`CMAKE_PREFIX_PATH` to the installed SDK directory when configuring it.
 
 ```cmake
+cmake_minimum_required(VERSION 3.25)
+project(example LANGUAGES C)
 find_package(luthr 0.1 REQUIRED CONFIG)
+
 add_executable(example example.c)
-set_target_properties(example PROPERTIES C_STANDARD 90 C_STANDARD_REQUIRED ON)
+set_target_properties(example PROPERTIES
+  C_STANDARD 90 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_link_libraries(example PRIVATE luthr::shared)
 ```
 
-`<luthr/lua.h>` exposes the C89 Lua API. `<lua.h>`, `<lauxlib.h>` and `<lualib.h>`
-provide the native Lua interface. `<luthr/tasks.h>` adds schedulers, task
-submission, completion, cancellation, callbacks and pipes. A scheduler uses one
-VM; tasks retain their outcomes until collected, and task handles must be freed
-before the scheduler and VM. See the public headers for ownership contracts and
-`tests/consumer/main.c` in the checkout for a complete task example.
+Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
+For event-driven hosts, poll the scheduler's completion descriptor and collect
+ready task results from the host thread. The [task header](include/luthr/tasks.h)
+defines the lifecycle and ownership rules.
 
-## Source and license
+## Tests and benchmarks
 
-All implementation lives under `src/`: `src/runtime/` contains the VM, compiler,
-standard libraries and internal execution engine; the other source files
-implement the embedding API, public task API, policy and CPU sizing.
-`include/luthr/` contains public SDK headers, `tests/` contains executable
-verification, and `docs/lua/` retains the upstream manuals.
+```sh
+make test CONFIG=Release
+make benchmark
+make benchmark-scheduler
+```
 
-Luthr is distributed under the [MIT license](LICENSE). The checked-in Lua
-baseline is checksum-pinned 5.5.1; its original notices are retained. Detailed
-[source provenance](docs/lua-source.md), [build notes](docs/building.md) and
-[runtime architecture](docs/parallel-state-design.md) are available alongside
-the implementation.
+`make benchmark` runs the same Lua workloads on Luthr and upstream Lua 5.5.1
+with both collector modes. It prints wall-time ratios and saves samples and
+medians under `build/<target>/Release/benchmarks/lua/`. A ratio of `1.25×`
+means Luthr took 25% longer. The scheduler benchmark measures task execution,
+completion latency and multicore scaling.
+
+The [runtime design](docs/parallel-state-design.md) and [embedding policy
+guide](docs/embedding-policy.md) cover internals and host controls. Luthr is
+distributed under the [MIT license](LICENSE).
