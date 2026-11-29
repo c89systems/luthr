@@ -7,7 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <valgrind.h>
+#include <memcheck.h>
 #if defined(__SANITIZE_THREAD__)
 #include <sanitizer/tsan_interface.h>
 #endif
@@ -22,37 +22,47 @@ _Static_assert(offsetof(LuaContext, r15) == 48, "r15 offset");
 _Static_assert(offsetof(LuaContext, mxcsr) == 56, "mxcsr offset");
 _Static_assert(offsetof(LuaContext, control) == 60, "x87 offset");
 
-int luaCT_create(LuaFiber *fiber, void (*entry)(void *), void *argument) {
+static int mapstack(LuaFiberStack *stack) {
   long page = sysconf(_SC_PAGESIZE);
-  uintptr_t *start;
   if (page <= 0)
     return EINVAL;
-  memset(fiber, 0, sizeof(*fiber));
-  fiber->stack_size = 128U * 1024U;
-  fiber->mapping_size = fiber->stack_size + 2U * (size_t)page;
-  fiber->mapping = mmap(NULL, fiber->mapping_size, PROT_NONE,
+  stack->size = 128U * 1024U;
+  stack->mapping_size = stack->size + 2U * (size_t)page;
+  stack->mapping = mmap(NULL, stack->mapping_size, PROT_NONE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (fiber->mapping == MAP_FAILED) {
-    fiber->mapping = NULL;
+  if (stack->mapping == MAP_FAILED)
     return errno;
-  }
-  fiber->stack = (char *)fiber->mapping + page;
-  if (mprotect(fiber->stack, fiber->stack_size, PROT_READ | PROT_WRITE) != 0) {
+  stack->base = (char *)stack->mapping + page;
+  if (mprotect(stack->base, stack->size, PROT_READ | PROT_WRITE) != 0) {
     int error = errno;
-    (void)munmap(fiber->mapping, fiber->mapping_size);
-    fiber->mapping = NULL;
+    luaCT_unmap(*stack);
     return error;
   }
+  return 0;
+}
+
+int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
+                 void *argument) {
+  uintptr_t *start;
+  if (stack.mapping == NULL) {
+    int status = mapstack(&stack);
+    if (status != 0) return status;
+  }
+  /* A mapping can outlive several tasks. Each entry starts with its own
+   * registers, native-stack metadata and sanitizer identity. */
+  memset(fiber, 0, sizeof(*fiber));
+  fiber->stack = stack;
   fiber->entry = entry;
   fiber->argument = argument;
-  fiber->native.limit = (uintptr_t)fiber->stack + 32768U;
+  fiber->native.limit = (uintptr_t)stack.base + 32768U;
   fiber->native.execution = &fiber->execution;
+  VALGRIND_MAKE_MEM_UNDEFINED(stack.base, stack.size);
   fiber->valgrind_stack =
-      VALGRIND_STACK_REGISTER(fiber->stack, fiber->stack + fiber->stack_size);
+      VALGRIND_STACK_REGISTER(stack.base, stack.base + stack.size);
 #if defined(__SANITIZE_THREAD__)
   fiber->sanitizer_context = __tsan_create_fiber(0);
 #endif
-  start = (uintptr_t *)(fiber->stack + fiber->stack_size - 16U);
+  start = (uintptr_t *)(stack.base + stack.size - 16U);
   start[0] = (uintptr_t)luaCT_boot;
   start[1] = 0; /* bootstrap never returns */
   fiber->context.rsp = (uintptr_t)start;
@@ -62,16 +72,22 @@ int luaCT_create(LuaFiber *fiber, void (*entry)(void *), void *argument) {
   return 0;
 }
 
-void luaCT_destroy(LuaFiber *fiber) {
+LuaFiberStack luaCT_release(LuaFiber *fiber) {
+  LuaFiberStack stack = fiber->stack;
   if (fiber->native.coroutine_scopes != NULL)
     abort();
   VALGRIND_STACK_DEREGISTER(fiber->valgrind_stack);
+  VALGRIND_MAKE_MEM_NOACCESS(stack.base, stack.size);
 #if defined(__SANITIZE_THREAD__)
   __tsan_destroy_fiber(fiber->sanitizer_context);
 #endif
-  if (munmap(fiber->mapping, fiber->mapping_size) != 0)
+  fiber->stack = (LuaFiberStack){0};
+  return stack;
+}
+
+void luaCT_unmap(LuaFiberStack stack) {
+  if (munmap(stack.mapping, stack.mapping_size) != 0)
     abort();
-  fiber->mapping = NULL;
 }
 
 void luaCT_resume(LuaFiber *fiber, LuaContext *caller) {

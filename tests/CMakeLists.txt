@@ -1051,6 +1051,8 @@ foreach(case IN ITEMS incremental generational)
 endforeach()
 add_test(NAME fiber_stack_guards COMMAND fiber_vm_test guards)
 set_tests_properties(fiber_stack_guards PROPERTIES LABELS stack TIMEOUT 10)
+add_test(NAME fiber_stack_cache COMMAND fiber_vm_test cache)
+set_tests_properties(fiber_stack_cache PROPERTIES LABELS "parallel;stack;memcheck" TIMEOUT 30)
 add_test(NAME fiber_execution_boundary COMMAND fiber_vm_test execution_boundary)
 set_tests_properties(fiber_execution_boundary PROPERTIES LABELS runtime TIMEOUT 10)
 

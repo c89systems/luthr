@@ -1324,6 +1324,8 @@ static void destroywaits (LuaScheduler *s) {
 
 static void freeengine (lua_State *L, LuaScheduler *s) {
   unsigned i;
+  while (s->idle_stack_count != 0)
+    luaCT_unmap(s->idle_stacks[--s->idle_stack_count]);
   lua_lock(L);
   luaW_stop(L);
   __atomic_store_n(&s->ready, 0, __ATOMIC_RELEASE);
@@ -1497,39 +1499,44 @@ static void configureexecution (LuaScheduler *s, LuaScheduledTask *task) {
 
 int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
                    int nargs) {
+  LuaFiberStack stack = {0};
   LuaExecution *execution;
   int status;
   if (!s->ready || task->scheduler != NULL || s->global != G(L) ||
       luaQ_current() != NULL || nargs < 0) return EINVAL;
-  status = luaCT_create(&task->fiber, taskentry, task);
+  lock(s);
+  if (s->closed) {
+    unlock(s);
+    return ESHUTDOWN;
+  }
+  if (s->idle_stack_count != 0)
+    stack = s->idle_stacks[--s->idle_stack_count];
+  unlock(s);
+  status = luaCT_create(&task->fiber, stack, taskentry, task);
   if (status != 0) return status;
   configureexecution(s, task);
   execution = &task->fiber.execution;
-  lock(s);
-  if (s->closed) status = ESHUTDOWN;
-  else {
-    /* No worker can see the record until admission and queue publication
-    ** complete. Admission may wait for GC; don't retain the engine mutex. */
-    unlock(s);
-    status = luaTK_admit(L, &task->root, execution);
-    lock(s);
-    if (status == LUA_OK) {
-      task->scheduler = s;
-      task->nargs = nargs;
-      task->home = s->next_home++ % s->config.slots;
-      task->registered_next = s->tasks;
-      task->registered_link = &s->tasks;
-      if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
-      s->tasks = task;
-      s->submitted++;
-      s->outstanding++;
-      enqueue(s, task);
-      notify(s);
-    }
+  /* Admission may wait for GC. Publish the record under the scheduler
+  ** mutex only after Lua has admitted its root. */
+  status = luaTK_admit(L, &task->root, execution);
+  if (status != LUA_OK) {
+    luaCT_unmap(luaCT_release(&task->fiber));
+    return status;
   }
+  lock(s);
+  task->scheduler = s;
+  task->nargs = nargs;
+  task->home = s->next_home++ % s->config.slots;
+  task->registered_next = s->tasks;
+  task->registered_link = &s->tasks;
+  if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
+  s->tasks = task;
+  s->submitted++;
+  s->outstanding++;
+  enqueue(s, task);
+  notify(s);
   unlock(s);
-  if (status != LUA_OK) luaCT_destroy(&task->fiber);
-  return status;
+  return LUA_OK;
 }
 
 void luaSC_wait (LuaScheduledTask *task) {
@@ -1551,13 +1558,18 @@ int luaSC_collect (lua_State *L, LuaScheduledTask *task,
   if (result != LUA_OK) return result;
   result = luaTK_collect(L, &task->root, status, results);
   if (result == LUA_OK) {
+    LuaFiberStack stack = luaCT_release(&task->fiber);
     lock(s);
     *task->registered_link = task->registered_next;
     if (task->registered_next != NULL)
       task->registered_next->registered_link = task->registered_link;
     task->registered_link = NULL;
+    if (!s->closed && s->idle_stack_count < LUA_SCHEDULER_IDLE_STACKS) {
+      s->idle_stacks[s->idle_stack_count++] = stack;
+      stack.mapping = NULL;
+    }
     unlock(s);
-    luaCT_destroy(&task->fiber);
+    if (stack.mapping != NULL) luaCT_unmap(stack);
   }
   return result;
 }

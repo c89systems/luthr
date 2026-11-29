@@ -78,6 +78,8 @@ struct LuaCarrier {
   unsigned local_dispatches, steal_cursor;  /* carrier-local fairness state */
 };
 
+enum { LUA_SCHEDULER_IDLE_STACKS = 8 };
+
 struct LuaScheduler {
   global_State *global;
   LuaSchedulerConfig config;
@@ -93,6 +95,8 @@ struct LuaScheduler {
   LuaCarrier *idle, *standby;  /* scheduler mutex; ordinary and reserve sleepers */
   LuaCarrier *slot_watcher;  /* scheduler mutex; at most one timed sleeper */
   LuaScheduledTask *tasks;
+  LuaFiberStack idle_stacks[LUA_SCHEDULER_IDLE_STACKS];
+  unsigned idle_stack_count;  /* scheduler mutex */
   unsigned runnable;  /* atomic; no-request polls only read this word */
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned reentry_waiting;  /* atomic native-return/callback progress request */

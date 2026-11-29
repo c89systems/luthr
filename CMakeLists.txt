@@ -17,8 +17,10 @@ set(MEMORYCHECK_COMMAND_OPTIONS "--error-exitcode=1 --leak-check=full --errors-f
 find_package(Threads REQUIRED)
 find_path(VALGRIND_CLIENT_INCLUDE_DIR valgrind.h PATH_SUFFIXES valgrind
   NO_CMAKE_FIND_ROOT_PATH REQUIRED)
-configure_file("${VALGRIND_CLIENT_INCLUDE_DIR}/valgrind.h"
-  "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client/valgrind.h" COPYONLY)
+foreach(header IN ITEMS valgrind.h memcheck.h)
+  configure_file("${VALGRIND_CLIENT_INCLUDE_DIR}/${header}"
+    "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client/${header}" COPYONLY)
+endforeach()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(CTest)
 include(cmake/LocalRuntime.cmake)

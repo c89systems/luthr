@@ -4,6 +4,7 @@
 #include <lauxlib.h>
 #include <ldo.h>
 #include <lroots.h>
+#include <lscheduler.h>
 #include <lstring.h>
 #include <lua.h>
 #include <lualib.h>
@@ -427,18 +428,13 @@ static int exercise_vm(int generational) {
   return failed;
 }
 
-static int exercise_guards(void) {
-  struct test_fiber fiber;
-  struct rlimit cores = {0, 0};
-  int side;
-  check(test_fiber_create(&fiber, NULL, NULL));
-  check(setrlimit(RLIMIT_CORE, &cores));
-  for (side = 0; side < 2; ++side) {
+static void check_guards(const LuaFiber *fiber) {
+  for (int side = 0; side < 2; ++side) {
     pid_t child = fork();
     int status;
     if (child == 0) {
       volatile char *guard =
-          side ? fiber.stack + fiber.stack_size : fiber.stack - 1;
+          side ? fiber->stack.base + fiber->stack.size : fiber->stack.base - 1;
       *guard = 1;
       _exit(0);
     }
@@ -446,7 +442,63 @@ static int exercise_guards(void) {
         !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV)
       abort();
   }
+}
+
+static int exercise_guards(void) {
+  struct test_fiber fiber;
+  struct rlimit cores = {0, 0};
+  check(setrlimit(RLIMIT_CORE, &cores));
+  check(test_fiber_create(&fiber, NULL, NULL));
+  check_guards(&fiber);
+  LuaFiberStack stack = luaCT_release(&fiber);
+  check(luaCT_create(&fiber, stack, NULL, NULL));
+  check_guards(&fiber);
   test_fiber_destroy(&fiber);
+  return 0;
+}
+
+static int exercise_stack_cache(void) {
+  enum { BATCH = LUA_SCHEDULER_IDLE_STACKS + 1 };
+  LuaScheduler scheduler = {0};
+  LuaSchedulerConfig config = {.slots = 2, .carriers = 3, .native_limit = 1};
+  void *mappings[BATCH];
+  lua_State *L = luaL_newstate();
+  if (L == NULL)
+    abort();
+  check(luaSC_init(L, &scheduler, &config));
+  for (unsigned round = 0; round < 2; ++round) {
+    LuaScheduledTask tasks[BATCH] = {0};
+    unsigned count = round == 0 ? BATCH : LUA_SCHEDULER_IDLE_STACKS;
+    for (unsigned i = 0; i < count; ++i) {
+      lua_State *thread = lua_newthread(L);
+      check(luaL_loadstring(thread, "return ..."));
+      lua_pushinteger(thread, round * BATCH + i);
+      check(luaSC_submit(&scheduler, &tasks[i], thread, 1));
+      void *mapping = tasks[i].fiber.stack.mapping;
+      if (round == 0) {
+        for (unsigned j = 0; j < i; ++j)
+          check(mapping == mappings[j]);
+        mappings[i] = mapping;
+      } else {
+        check(mapping != mappings[count - i - 1]);
+      }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      int status, results;
+      luaSC_wait(&tasks[i]);
+      check(luaSC_collect(L, &tasks[i], &status, &results));
+      check(status != LUA_OK || results != 1 || !lua_isinteger(L, -1));
+      check(lua_tointeger(L, -1) != round * BATCH + i);
+      lua_pop(L, 1);
+    }
+    check(scheduler.idle_stack_count != LUA_SCHEDULER_IDLE_STACKS);
+    lua_settop(L, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  check(luaSC_shutdown(&scheduler));
+  check(luaSC_destroy(L, &scheduler));
+  check(scheduler.idle_stack_count != 0);
+  lua_close(L);
   return 0;
 }
 
@@ -507,6 +559,8 @@ int main(int argc, char **argv) {
     return 2;
   if (strcmp(argv[1], "guards") == 0)
     return exercise_guards();
+  if (strcmp(argv[1], "cache") == 0)
+    return exercise_stack_cache();
   if (strcmp(argv[1], "execution_boundary") == 0)
     return exercise_execution_boundary();
   if (strcmp(argv[1], "incremental") == 0)

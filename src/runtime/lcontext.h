@@ -10,15 +10,19 @@ typedef struct LuaContext {
   unsigned short control;
 } LuaContext;
 
+typedef struct LuaFiberStack {
+  void *mapping;
+  size_t mapping_size;
+  char *base;
+  size_t size;
+} LuaFiberStack;
+
 typedef struct LuaFiber {
   LuaContext context;
   LuaContext *caller;
   NativeStackContext native;
   LuaExecution execution;
-  void *mapping;
-  size_t mapping_size;
-  char *stack;
-  size_t stack_size;
+  LuaFiberStack stack;
   unsigned valgrind_stack;
   void (*entry)(void *);
   void *argument;
@@ -28,8 +32,9 @@ typedef struct LuaFiber {
 #endif
 } LuaFiber;
 
-LUAI_FUNC int luaCT_create (LuaFiber *, void (*)(void *), void *);
-LUAI_FUNC void luaCT_destroy (LuaFiber *);
+LUAI_FUNC int luaCT_create (LuaFiber *, LuaFiberStack, void (*)(void *), void *);
+LUAI_FUNC LuaFiberStack luaCT_release (LuaFiber *);
+LUAI_FUNC void luaCT_unmap (LuaFiberStack);
 LUAI_FUNC void luaCT_resume (LuaFiber *, LuaContext *);
 LUAI_FUNC void luaCT_pause (LuaFiber *);
 LUAI_FUNC void luaCT_switch (LuaContext *, const LuaContext *);
