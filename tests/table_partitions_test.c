@@ -1754,7 +1754,8 @@ int main(int argc, char **argv) {
   lua_pushexternalstring(L, "external", 8, NULL, NULL);
   require(lua_rawget(L, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 1337);
   check_dense_parts(L);
-  check_integer_keys(L, 8192 * (LUA_HASH_PARTS - 1), 1);
+  /* Fill enough pages in each lane to grow its initial directory. */
+  check_integer_keys(L, 8 * LUA_INT_PAGE_SIZE * LUA_HASH_SHARDS, 1);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 65537);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_sparse_integer_ranges(L);

@@ -1832,7 +1832,7 @@ static unsigned packedarrayreserve (const Table *table, const TValue *key,
       if (index == 0 || index > MAX_ARRAY_RESERVE) continue;
       if (!luaH_arrayintfits(gval(node))) return 0;
       if (index > last) last = index;
-      sampleintpage(&sample, luaH_intpagebase(keyival(node) - 1));
+      sampleintpage(&sample, (index - 1) & ~(LUA_ARRAY_BLOCK - 1u));
     }
   }
   if (!intpagesdense(&sample)) return 0;

@@ -10,6 +10,7 @@
 #include "lfunc.h"
 #include "ljit.h"
 #include "lopcodes.h"
+#include "lscheduler.h"
 #include "ltableaccess.h"
 #include "ltask.h"
 #include "lvm.h"
@@ -33,6 +34,7 @@ typedef struct LoopBorrows {
   LuaIntegerBorrow integer_read;
   LuaIntegerBorrow integer_write;
   LuaHashPart *integer_part;
+  uintptr_t previous_integer_slot;
   uint64_t integer_misses;
   int integer_tried;
   _Alignas(16) LuaArrayBorrow arrays[];
@@ -593,8 +595,9 @@ static void endindexbatch (lua_State *L, LoopBorrows *borrows) {
   endintegerbatch(L, borrows);
 }
 
-/* The first write is optimistic. Reusing the span can amortize admission,
-** which excludes structural writes through the rest of the reservation. */
+/* The first write is optimistic. With multiple execution slots, reserve the
+** partition only for a local run. Scattered writes use individual atomic
+** cells so tasks writing different pages need not claim the same partition. */
 l_sinline int setborrowedinteger (lua_State *L, Table *table, lua_Integer key,
                                   const TValue *value, LoopBorrows *borrows,
                                   const LuaArrayBorrow *site) {
@@ -622,18 +625,27 @@ l_sinline int setborrowedinteger (lua_State *L, Table *table, lua_Integer key,
     borrow->extent = 0;
     return 0;
   }
+  uintptr_t delta = reuse ?
+    cast(uintptr_t, slot) - borrows->previous_integer_slot : 0;
+  borrows->previous_integer_slot = cast(uintptr_t, slot);
   if (borrows->integer_part == NULL) {
     if (!luaH_samelayout(table, borrow->layout) || !luaH_sharedwriteallowed(L, table))
       return 0;
     if (reuse && !borrows->integer_tried) {
-      endarraybatch(L, borrows);
+      LuaExecution *execution = luaX_execution(L);
+      int parallel = execution != NULL && execution->scheduler != NULL &&
+        execution->scheduler->config.slots > 1;
       borrows->integer_tried = 1;
-      borrows->integer_part = luaH_claimintegers(L, borrow);
-      if (borrows->integer_part != NULL) {
-        /* A structural writer may have completed before our claim. */
-        word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-        if ((word & (LUA_IHASH_KIND | LUA_IHASH_SEAL)) != LUA_IHASH_VALUE ||
-            cast(uint32_t, word) != cast(uint32_t, key)) return 0;
+      if (!parallel || delta <= sizeof(*slot) ||
+          delta == -cast(uintptr_t, sizeof(*slot))) {
+        endarraybatch(L, borrows);
+        borrows->integer_part = luaH_claimintegers(L, borrow);
+        if (borrows->integer_part != NULL) {
+          /* A structural writer may have completed before our claim. */
+          word = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+          if ((word & (LUA_IHASH_KIND | LUA_IHASH_SEAL)) != LUA_IHASH_VALUE ||
+              cast(uint32_t, word) != cast(uint32_t, key)) return 0;
+        }
       }
     }
   }

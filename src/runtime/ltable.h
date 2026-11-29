@@ -281,7 +281,9 @@ enum {
   LUA_HASH_PARTS = LUA_ARRAY_SHARDS + 1  /* include the flat prefix */
 };
 enum {
-  LUA_SPARSE_SHARD_SHIFT = 8,
+  /* A borrowed span can cover several strided accesses before resolving
+  ** another page. Leaf allocations still grow on demand. */
+  LUA_SPARSE_SHARD_SHIFT = 11,
   LUA_INT_PAGE_SIZE = 1 << LUA_SPARSE_SHARD_SHIFT,
   LUA_INT_RANGE_SHIFT = 16,
   LUA_INT_RANGE_SIZE = 1 << LUA_INT_RANGE_SHIFT
