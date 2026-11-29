@@ -314,18 +314,23 @@ static void admission(struct fixture *test) {
 }
 static void oom(struct fixture *test) {
   lua_State *state = test->state;
-  execute(state,
-          "source='local n=0; '..string.rep('n=n+1; ',128)..'return n'; "
-          "binary=string.dump(assert(load(source))); "
-          "wide_source='local a,b,c,d,e,f,g,h,i,j=0,0,0,0,0,0,0,0,0,0; '"
-          "..source; "
-          "function text_load() return load(source,'=text','t') end; "
-          "function wide_load() return load(wide_source,'=wide','t') end; "
-          "function binary_load() return load(binary,'=binary','b') end; "
-          "function reader_load() local n=0; return load(function() n=n+1; if "
-          "n==1 then return source end end) end");
+  execute(
+      state,
+      "source='local n=0; '..string.rep('n=n+1; ',128)..'return n'; "
+      "binary=string.dump(assert(load(source))); "
+      "wide_source='local a,b,c,d,e,f,g,h,i,j=0,0,0,0,0,0,0,0,0,0; '"
+      "..source; "
+      "local names={}; for i=1,24 do names[i]=('%q'):format('name-'..i) end; "
+      "many_binary=string.dump(assert(load('local names={'.."
+      "table.concat(names,',')..'}; '..source))); "
+      "function text_load() return load(source,'=text','t') end; "
+      "function wide_load() return load(wide_source,'=wide','t') end; "
+      "function binary_load() return load(binary,'=binary','b') end; "
+      "function many_load() return load(many_binary,'=many','b') end; "
+      "function reader_load() local n=0; return load(function() n=n+1; if "
+      "n==1 then return source end end) end");
   const char *const loaders[] = {"text_load", "binary_load", "reader_load",
-                                 "wide_load"};
+                                 "wide_load", "many_load"};
   for (size_t kind = 0; kind < sizeof(loaders) / sizeof(loaders[0]); ++kind) {
     int complete = 0;
     for (unsigned budget = 0; budget < 160 && !complete; ++budget) {
@@ -399,6 +404,29 @@ static void source_lines(lua_State *state) {
                  "verify(assert(load(string.dump(fn),'=roundtrip','b')))");
 }
 
+static void binary_string_references(lua_State *state) {
+  execute(
+      state,
+      "local source,expected={'return {'},{}; "
+      "for i=1,40 do "
+      "  local text=('value-%d'):format(i); "
+      "  if i%2==0 then text=text..string.rep('x',60) end; "
+      "  expected[i]=text; "
+      "  source[#source+1]=('function() return %q end,%q,'):format(text,text) "
+      "end; source[#source+1]='}'; "
+      "local bytes=string.dump(assert(load(table.concat(source),'=strings'))); "
+      "local offset=1; "
+      "local restored=assert(load(function() "
+      "  collectgarbage('collect'); "
+      "  if offset>#bytes then return nil end; "
+      "  local chunk=bytes:sub(offset,offset+47); offset=offset+#chunk; "
+      "  return chunk "
+      "end,'=fragmented-strings','b'))(); "
+      "for i,text in ipairs(expected) do "
+      "  assert(restored[i*2-1]()==text and restored[i*2]==text) "
+      "end");
+}
+
 static void *run(void *context) {
   struct fixture *test = context;
   lua_State *state;
@@ -447,6 +475,7 @@ static void *run(void *context) {
             "assert(base.load==before)");
     streamed_tokens(state);
     source_lines(state);
+    binary_string_references(state);
   } else if (strstr(test->mode, "errors"))
     execute(
         state,

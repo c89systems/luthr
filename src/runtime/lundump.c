@@ -22,7 +22,6 @@
 #include "lobject.h"
 #include "lroots.h"
 #include "lstring.h"
-#include "ltable.h"
 #include "lundump.h"
 #include "lzio.h"
 
@@ -32,13 +31,18 @@
 #endif
 
 
+enum { INITIAL_STRINGS = 8 };
+
 typedef struct {
   lua_State *L;
   ZIO *Z;
   const char *name;
-  LuaNativeRoot *strings;  /* list for string reuse, created on first string */
+  LuaNativeRoot *string_storage;
+  TString *strings[INITIAL_STRINGS];
+  TString **overflow;
+  size_t capacity;  /* overflow capacity */
   size_t offset;  /* current position relative to beginning of dump */
-  lua_Unsigned nstr;  /* number of strings in the list */
+  size_t nstr;  /* number of strings available for backreferences */
   lu_byte fixed;  /* dump is fixed in memory */
 } LoadState;
 
@@ -137,30 +141,44 @@ static lua_Integer loadInteger (LoadState *S) {
 }
 
 
-/*
-** Load a nullable string into slot 'sl' from prototype 'p'. The
-** assignment to the slot and the barrier must be performed before any
-** possible GC activity, to anchor the string. (Both 'loadVector' and
-** 'luaH_setint' can call the GC.)
-*/
+/* This index borrows strings from the unfinished prototype tree. Each
+** string already has a strong edge from its slot before it enters the
+** index. Constants transfer that edge from 'source' to 'k' without a
+** safepoint. The root for the overflow buffer survives reader callbacks. */
+static void growstrings (LoadState *S) {
+  size_t limit = (MAX_SIZE - udatamemoffset(0)) / sizeof(*S->overflow);
+  size_t old = S->capacity;
+  size_t capacity = old == 0 ? INITIAL_STRINGS
+                             : (old <= limit / 2 ? old * 2 : limit);
+  Udata *storage;
+  TString **entries;
+  TValue root;
+  if (l_unlikely(capacity <= old)) luaM_toobig(S->L);
+  storage = luaS_newudata(S->L, capacity * sizeof(*entries), 0);
+  entries = cast(TString **, getudatamem(storage));
+  if (old != 0) memcpy(entries, S->overflow, old * sizeof(*entries));
+  setuvalue(S->L, &root, storage);
+  luaR_setroot(S->L, S->string_storage, &root);
+  S->overflow = entries;
+  S->capacity = capacity;
+}
+
+/* Load a nullable string into its owning prototype slot before allocation
+** or a reader callback can reach the collector. */
 static void loadString (LoadState *S, Proto *p, TString **sl) {
   lua_State *L = S->L;
   TString *ts;
-  Table *strings;
-  TValue sv;
   size_t size = loadSize(S);
   if (size == 0) {  /* previously saved string? */
     lua_Unsigned idx = loadVarint(S, LUA_MAXUNSIGNED);  /* get its index */
-    TValue stv;
     if (idx == 0) {  /* no string? */
       lua_assert(*sl == NULL);  /* must be prefilled */
       return;
     }
-    if (idx > S->nstr ||
-        novariant(luaH_getint(L, hvalue(&S->strings->value),
-                               l_castU2S(idx), &stv)) != LUA_TSTRING)
-      error(S, "invalid string index");
-    *sl = ts = tsvalue(&stv);  /* get its value */
+    if (idx > S->nstr) error(S, "invalid string index");
+    --idx;  /* bytecode string indices are one-based */
+    *sl = ts = idx < INITIAL_STRINGS ? S->strings[idx]
+                                    : S->overflow[idx - INITIAL_STRINGS];
     luaC_objbarrier(L, p, ts);
     return;  /* do not save it again */
   }
@@ -181,16 +199,13 @@ static void loadString (LoadState *S, Proto *p, TString **sl) {
     loadVector(S, getlngstr(ts), size + 1);  /* load directly in final place */
     luaS_finishlongstr(ts);
   }
-  /* add string to list of saved strings */
-  if (S->nstr == 0) {
-    strings = luaH_new(L, 0, 0);
-    sethvalue(L, &S->strings->value, strings);
+  if (S->nstr < INITIAL_STRINGS) S->strings[S->nstr] = ts;
+  else {
+    size_t index = S->nstr - INITIAL_STRINGS;
+    if (index == S->capacity) growstrings(S);
+    S->overflow[index] = ts;
   }
-  else strings = hvalue(&S->strings->value);
   S->nstr++;
-  setsvalue(L, &sv, ts);
-  luaH_setint(L, strings, l_castU2S(S->nstr), &sv);
-  luaC_objbarrierback(L, obj2gco(strings), ts);
 }
 
 
@@ -417,8 +432,10 @@ LClosure *luaU_undump (lua_State *L, ZIO *Z, LuaNativeRoot *strings,
   S.fixed = cast_byte(fixed);
   S.offset = 1;  /* fist byte was already read */
   checkHeader(&S);
-  S.strings = strings;
+  S.string_storage = strings;
   S.nstr = 0;
+  S.overflow = NULL;
+  S.capacity = 0;
   cl = luaF_newLclosure(L, loadByte(&S));
   setclLvalue(L, &function->value, cl);
   luaF_setproto(L, cl, loadFunctionHeader(&S));
