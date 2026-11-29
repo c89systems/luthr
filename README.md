@@ -61,42 +61,54 @@ file and buffer execution with embedding policy, and `<luthr/tasks.h>` for
 scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 `<lualib.h>`.
 
-### Embedded event handlers
+### Embedded temperature monitor
 
-A C application owns the event transport and exposes it to Lua as the `events`
-module. Luthr releases the consumer's Lua execution slot when it enters the
-blocking receive binding. The dispatcher uses that slot to publish an event in
-the same VM. The host configures one execution slot and two native call permits
-so both C bindings can be active at once.
+A C host opens a temperature stream and exposes it through a blocking
+`sensor.read()` binding. Lua implements the application. One task reads samples,
+updates the running average, and raises alerts. When an operator types `status`
+in the host console, another task reads the latest snapshot from the same VM.
+Luthr lets that task run even while the sampler is blocked inside `sensor.read()`.
 
-Save the consumer as `consume.lua` and the dispatcher as `dispatch.lua`.
-
-```lua
--- consume.lua
-local events = require("events")
-assert(events.receive() == "A")
-print("handled approval event")
-```
+Save the application as `monitor.lua`. Each sample is a temperature in Celsius
+on its own line.
 
 ```lua
--- dispatch.lua
-local events = require("events")
-print("dispatching approval event")
-events.publish("A")
+local latest = { count = 0, sum = 0 }
+
+local function sample()
+  for line in sensor.read do
+    local temperature = assert(tonumber(line), "expected a temperature")
+    latest = { count = latest.count + 1, sum = latest.sum + temperature }
+    if temperature >= 80 then
+      print(("temperature alert: %.1f C"):format(temperature))
+    end
+  end
+end
+
+local function status()
+  local snapshot = latest
+  if snapshot.count == 0 then
+    print("waiting for samples")
+  else
+    print(("%d samples, average %.1f C"):format(
+      snapshot.count, snapshot.sum / snapshot.count))
+  end
+end
+
+return sample, status
 ```
 
-Save the host as `example.c`. It uses a socket pair for the event transport and
-waits for the consumer's C binding to start before submitting the dispatcher.
+Save the host as `monitor.c`. It installs the C binding and runs the two Lua
+functions as tasks. The host provides one Lua execution slot and two native
+call permits so `status` can print while `sensor.read()` is blocked.
 
 ```c
 #include <lauxlib.h>
 #include <lualib.h>
 #include <luthr/tasks.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <string.h>
 
 static void check(luthr_lua_runtime_status status) {
   if (status != LUTHR_LUA_RUNTIME_OK) {
@@ -105,48 +117,34 @@ static void check(luthr_lua_runtime_status status) {
   }
 }
 
-static int receive(lua_State *L) {
-  int fd = (int)lua_tointeger(L, lua_upvalueindex(1));
-  char event;
-  if (write(fd, "R", 1) != 1 || read(fd, &event, 1) != 1)
-    return luaL_error(L, "event receive failed");
-  lua_pushlstring(L, &event, 1);
+static int read_sample(lua_State *L) {
+  FILE *stream = lua_touserdata(L, lua_upvalueindex(1));
+  char line[128];
+  if (fgets(line, sizeof line, stream) == NULL) {
+    if (ferror(stream))
+      return luaL_error(L, "temperature read failed");
+    return 0;
+  }
+  if (strchr(line, '\n') == NULL && !feof(stream))
+    return luaL_error(L, "temperature line too long");
+  lua_pushstring(L, line);
   return 1;
 }
 
-static int publish(lua_State *L) {
-  int fd = (int)lua_tointeger(L, lua_upvalueindex(1));
-  size_t size;
-  const char *event = luaL_checklstring(L, 1, &size);
-  luaL_argcheck(L, size == 1, 1, "expected a one-byte event code");
-  if (write(fd, event, size) != 1)
-    return luaL_error(L, "event publish failed");
-  return 0;
-}
-
-static void bind_event(lua_State *L, const char *name, lua_CFunction fn,
-                       int fd) {
-  lua_pushinteger(L, fd);
-  lua_pushcclosure(L, fn, 1);
-  lua_setfield(L, -2, name);
-}
-
 static luthr_lua_task *start(lua_State *vm, luthr_lua_scheduler *scheduler,
-                            const char *path) {
+                            int function_index) {
   lua_State *script = lua_newthread(vm);
   luthr_lua_task *task;
-  if (luaL_loadfile(script, path) != LUA_OK) {
-    fprintf(stderr, "%s\n", lua_tostring(script, -1));
-    exit(EXIT_FAILURE);
-  }
+  lua_pushvalue(vm, function_index);
+  lua_xmove(vm, script, 1);
   check(luthr_lua_task_submit(scheduler, script, 0, NULL, &task));
   lua_pop(vm, 1);
   return task;
 }
 
-static void finish(luthr_lua_task *task) {
+static void finish(luthr_lua_task *task, long timeout_ms) {
   luthr_lua_task_result result;
-  check(luthr_lua_task_wait(task, 5000, &result));
+  check(luthr_lua_task_wait(task, timeout_ms, &result));
   if (result.status != LUTHR_LUA_RUNTIME_OK) {
     fprintf(stderr, "%s\n", luthr_lua_task_error(task));
     exit(EXIT_FAILURE);
@@ -155,50 +153,55 @@ static void finish(luthr_lua_task *task) {
   check(luthr_lua_task_free(task));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   luthr_lua_scheduler_config config = {0};
   lua_State *vm;
   luthr_lua_scheduler *scheduler;
-  luthr_lua_task *consumer, *dispatcher;
-  int sockets[2];
-  struct pollfd ready;
-  char signal;
+  luthr_lua_task *sampler;
+  FILE *stream;
+  char command[128];
 
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
-    perror("socketpair");
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s TEMPERATURE_STREAM\n", argv[0]);
+    return EXIT_FAILURE;
+  }
+  stream = fopen(argv[1], "r");
+  if (stream == NULL) {
+    perror(argv[1]);
     return EXIT_FAILURE;
   }
   vm = luaL_newstate();
   if (vm == NULL)
     return EXIT_FAILURE;
   luaL_openlibs(vm);
-  luaL_getsubtable(vm, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
   lua_newtable(vm);
-  bind_event(vm, "receive", receive, sockets[1]);
-  bind_event(vm, "publish", publish, sockets[0]);
-  lua_setfield(vm, -2, "events");
-  lua_pop(vm, 1);
+  lua_pushlightuserdata(vm, stream);
+  lua_pushcclosure(vm, read_sample, 1);
+  lua_setfield(vm, -2, "read");
+  lua_setglobal(vm, "sensor");
+
+  if (luaL_loadfile(vm, "monitor.lua") != LUA_OK ||
+      lua_pcall(vm, 0, 2, 0) != LUA_OK) {
+    fprintf(stderr, "%s\n", lua_tostring(vm, -1));
+    return EXIT_FAILURE;
+  }
 
   config.parallelism = 1;
   config.carrier_limit = 3;
   config.native_limit = 2;
   check(luthr_lua_scheduler_new(vm, &config, &scheduler));
-  consumer = start(vm, scheduler, "consume.lua");
-  ready.fd = sockets[0];
-  ready.events = POLLIN;
-  if (poll(&ready, 1, 5000) != 1 ||
-      read(sockets[0], &signal, 1) != 1 || signal != 'R') {
-    fputs("consumer did not reach the event wait\n", stderr);
-    return EXIT_FAILURE;
+  sampler = start(vm, scheduler, 1);
+  while (fgets(command, sizeof command, stdin) != NULL) {
+    if (strcmp(command, "status\n") == 0)
+      finish(start(vm, scheduler, 2), 5000);
+    else
+      fputs("Enter status, or close the console with Ctrl-D.\n", stderr);
   }
-  dispatcher = start(vm, scheduler, "dispatch.lua");
-  finish(dispatcher);
-  finish(consumer);
+  finish(sampler, -1);
 
   check(luthr_lua_scheduler_free(scheduler));
   lua_close(vm);
-  close(sockets[0]);
-  close(sockets[1]);
+  fclose(stream);
   return EXIT_SUCCESS;
 }
 ```
@@ -208,23 +211,31 @@ Use this `CMakeLists.txt` in the embedding project, and set
 
 ```cmake
 cmake_minimum_required(VERSION 3.25)
-project(example LANGUAGES C)
+project(monitor LANGUAGES C)
 find_package(luthr 0.1 REQUIRED CONFIG)
 
-add_executable(example example.c)
-set_target_properties(example PROPERTIES
+add_executable(monitor monitor.c)
+set_target_properties(monitor PROPERTIES
   C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_link_libraries(example PRIVATE luthr::shared)
+target_link_libraries(monitor PRIVATE luthr::shared)
 ```
 
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/staged/luthr-sdk
 cmake --build build
-./build/example
+mkfifo temperatures
+./build/monitor temperatures
 ```
 
-The dispatcher prints `dispatching approval event` while the consumer is in
-the native receive call. The consumer then prints `handled approval event`.
+In a second terminal in the same directory, run `cat > temperatures` and leave
+it open. In the monitor terminal, enter `status` to see `waiting for samples`
+while the sampler waits inside the C binding. Enter `24` and `82` on separate
+lines in the producer terminal. After the temperature alert, enter `status`
+again to see `2 samples, average 53.0 C` while the stream remains open. Close
+the producer with Ctrl-D, then close the monitor console with Ctrl-D.
+
+With standard Lua coroutines on a single thread, a blocking C read prevents
+the status coroutine in that VM from running until the read returns.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
