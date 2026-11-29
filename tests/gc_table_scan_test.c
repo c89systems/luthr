@@ -28,7 +28,7 @@ static struct {
   GCObject *child, *removed;
   int index, armed, entered, release, written, relocate, pause, pause_release,
       remember, first_write, fields, record, list, cards, scalar_cards,
-      promotion, leaf;
+      promotion, leaf, leaf_survivor;
   int retirement, drained;
   uint64_t initial_layout;
   unsigned chunks;
@@ -138,6 +138,8 @@ void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
   __real_luaC_traceedges(work, edges, n);
   if (scanning && probe.leaf && n == 1 && edges[0] == probe.child) {
     require(!iswhite(work->global, probe.child) && !isgray(probe.child));
+    if (probe.leaf_survivor)
+      require(getage(probe.child) == G_SURVIVAL_CLEAN);
     hold();
   }
   if (scanning && probe.relocate && hash_chunk && first_chunk == 0)
@@ -326,6 +328,7 @@ int main(int argc, char **argv) {
   probe.scalar_cards = strncmp(argv[1], "scalar_cards_", 13) == 0;
   probe.promotion = strcmp(argv[1], "promotion_generational") == 0;
   probe.leaf = strncmp(argv[1], "leaf_", 5) == 0;
+  probe.leaf_survivor = strcmp(argv[1], "leaf_generational") == 0;
   probe.first_write = strncmp(argv[1], "first_write", 11) == 0;
   probe.record = strncmp(argv[1], "record_", 7) == 0;
   probe.fields = probe.record || strncmp(argv[1], "fields", 6) == 0;
@@ -453,6 +456,12 @@ int main(int argc, char **argv) {
     /* Remember the old owner. Leave the card under test full of old values. */
     lua_rawseti(probe.writer, 1, probe.cards ? array_size : 1);
   }
+  if (probe.leaf_survivor) {
+    lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+    lua_gc(L, LUA_GCSTEP, (size_t)0);
+    lua_gc(L, LUA_GCCOUNT);
+    require(getage(probe.child) == G_SURVIVAL);
+  }
   lua_lock(L);
   luaW_stop(L);
   if (G(L)->gckind == KGC_GENMINOR) {
@@ -497,6 +506,8 @@ int main(int argc, char **argv) {
             0);
   if (probe.promotion)
     require(getage(obj2gco(probe.table)) == G_SURVIVAL_DIRTY);
+  if (probe.leaf_survivor)
+    require(getage(probe.child) == G_SURVIVAL_DIRTY);
   if (probe.relocate || probe.fields)
     require(!iswhite(G(L), probe.child));
   if (probe.fields || probe.list)

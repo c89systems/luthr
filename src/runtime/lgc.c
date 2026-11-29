@@ -564,17 +564,19 @@ GCObject *luaC_newobj (lua_State *L, lu_byte tt, size_t sz) {
 ** scanners compete through this same monotonic color transition. A winner
 ** publishes either to its local batch or to a shared root list.
 */
-static int claimmark (global_State *g, GCObject *o) {
-  unsigned state = luaC_markstate(g);
-  lu_byte marked, claimed;
-  if (luaC_taskobject(o)) return 0;
-  marked = getmarked(o);
+static inline int claimwhite (unsigned state, GCObject *o, lu_byte marked) {
+  lu_byte claimed;
   do {
     if (!luaC_unmarked(state, marked)) return 0;
     claimed = cast_byte(luaC_stamp(state, marked) | bitmask(QUEUEDBIT));
   } while (!__atomic_compare_exchange_n(&o->marked, &marked, claimed, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
   return 1;
+}
+
+static int claimmark (global_State *g, GCObject *o) {
+  unsigned state = luaC_markstate(g);
+  return !luaC_taskobject(o) && claimwhite(state, o, getmarked(o));
 }
 
 lu_byte luaC_materializemark (const GCObject *o) {
@@ -668,9 +670,47 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
   return 1;
 }
 
+/* Empty tables have no outgoing work. Validate the layout before directly
+** stamping the mark and the clean-survivor proof. Mutation shades new
+** edges, and the generational barrier dirties survivors with young edges.
+** A promotion link or remembered-list owner still needs a regular scan. */
+l_sinline int markempty (global_State *g, Table *table, unsigned state,
+                         lu_byte marked) {
+  uint64_t sequence, mode;
+  lu_byte next;
+  if (marked & bit2mask(QUEUEDBIT, FINALIZEDBIT)) return 0;
+  sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if ((sequence & (1 | LUA_TABLE_SPLIT_VALUES)) ||
+      __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
+      __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE) != 0 ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+    return 0;
+  mode = luaC_tablestate(table);
+  if ((luaC_weakvalid(g, mode) && luaC_weakmode(mode) != 0) ||
+      !luaH_samelayout(table, sequence))
+    return 0;
+  next = luaC_stamp(state, marked);
+  if ((state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL)
+    next = cast_byte((next & ~AGEBITS) | G_SURVIVAL_CLEAN);
+  return __atomic_compare_exchange_n(&table->marked, &marked, next, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 static void markwork (LuaTraceWork *work, GCObject *object) {
+  unsigned state = luaC_markstate(work->global);
+  lu_byte marked;
   LuaRecordShape keys;
-  if (!claimmark(work->global, object)) return;
+  if (luaC_taskobject(object)) return;
+  marked = getmarked(object);
+  if (!luaC_unmarked(state, marked)) return;
+  if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
+      markempty(work->global, gco2t(object), state, marked)) {
+    work->claims++;
+    work->marked += sizeof(Table) + gco2t(object)->inline_bytes;
+    return;
+  }
+  if (!claimwhite(state, object, marked)) return;
   work->claims++;
   if (novariant(object->tt) == LUA_TSTRING) {
     work->marked += luaC_objsize(object);
