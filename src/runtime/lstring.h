@@ -88,7 +88,7 @@ LUAI_FUNC TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len
 LUAI_FUNC TString *luaS_trycachedshort (lua_State *L, const char *str, size_t len);
 /* A managed matcher can reuse or allocate a capture without parking. */
 LUAI_FUNC TString *luaS_trycapture (lua_State *L, const char *str, size_t len);
-LUAI_FUNC TString *luaS_trytasklstr (lua_State *L, const char *str, size_t len);
+LUAI_FUNC TString *luaS_trylongstr (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_trycachedname (lua_State *L, const char *str);
 LUAI_FUNC TString *luaS_trycachedcstring (lua_State *L, const char *str);
 LUAI_FUNC TString *luaS_new (lua_State *L, const char *str);

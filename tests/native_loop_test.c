@@ -2088,7 +2088,7 @@ static int produce_native_string(lua_State *L) {
   return 1;
 }
 
-static void check_native_string_pages(lua_State *L) {
+static void check_native_string_pages(lua_State *L, int scheduled) {
   LuaSchedulerConfig config = {
       .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
   LuaScheduler scheduler = {0};
@@ -2114,15 +2114,21 @@ static void check_native_string_pages(lua_State *L) {
   lua_pushcfunction(child, produce_native_string);
   lua_pushvalue(L, sink);
   lua_xmove(L, child, 1);
-  string_task = child;
-  string_page_resets = 0;
-  require(luaSC_init(L, &scheduler, &config) == 0);
-  require(luaSC_submit(&scheduler, &task, child, 2) == 0);
-  lua_pop(L, 1);
-  luaSC_wait(&task);
-  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1 && string_page_resets != 0);
-  string_task = NULL;
+  if (scheduled) {
+    string_task = child;
+    string_page_resets = 0;
+    require(luaSC_init(L, &scheduler, &config) == 0);
+    require(luaSC_submit(&scheduler, &task, child, 2) == 0);
+    lua_pop(L, 1);
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && string_page_resets != 0);
+    string_task = NULL;
+  } else {
+    require(lua_resume(child, L, 2, &results) == LUA_OK && results == 1);
+    lua_xmove(child, L, 1);
+    lua_remove(L, -2);
+  }
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_getfield(L, sink, "first") == LUA_TSTRING);
   require(lua_rawequal(L, -1, -2));
@@ -2131,7 +2137,8 @@ static void check_native_string_pages(lua_State *L) {
   require(lua_rawlen(L, -1) == 4 &&
           memcmp(lua_tostring(L, -1), "\x40\xe2\x01\x00", 4) == 0);
   lua_settop(L, sink - 1);
-  require(luaSC_destroy(L, &scheduler) == 0);
+  if (scheduled)
+    require(luaSC_destroy(L, &scheduler) == 0);
 }
 
 static void check_native_calls(lua_State *L) {
@@ -2417,7 +2424,8 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "native_results_incremental") == 0 ? LUA_GCINC
                                                                  : LUA_GCGEN);
     check_native_results(L);
-    check_native_string_pages(L);
+    check_native_string_pages(L, 0);
+    check_native_string_pages(L, 1);
   } else if (strcmp(argv[1], "native_methods_incremental") == 0 ||
              strcmp(argv[1], "native_methods_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "native_methods_incremental") == 0 ? LUA_GCINC

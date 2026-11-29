@@ -317,13 +317,15 @@ TString *luaS_createlngstrobj (lua_State *L, size_t l, int result) {
   return initlong(L, object, l);
 }
 
-TString *luaS_trytasklstr (lua_State *L, const char *str, size_t len) {
+/* Reuse the current task nursery or an enrolled allocation page. The
+** caller holds the stack, and a refill stays on the managed path. */
+TString *luaS_trylongstr (lua_State *L, const char *str, size_t len) {
   TString *ts = L->task_string;
   GCObject *object;
   /* The stack claim protects the recent result against sweep and transfer. */
   if (ts != NULL && ts->shrlen == LSTRREG && ts->lnglen == len &&
       memcmp(getlngstr(ts), str, len) == 0) return ts;
-  object = luaC_trytaskstring(L, sizestrreg(len), 0);
+  object = luaC_tryresultstring(L, sizestrreg(len));
   if (object == NULL) return NULL;
   ts = initlong(L, object, len);
   memcpy(getlngstr(ts), str, len);
@@ -621,10 +623,10 @@ TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
 }
 
 /* The caller owns the arguments until it publishes the result. Use only
-** existing nursery capacity, so construction cannot park or throw. */
+** existing allocation capacity, so construction cannot park or throw. */
 TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len) {
   GCObject *object;
-  if (len > LUAI_MAXSHORTLEN) return luaS_trytasklstr(L, str, len);
+  if (len > LUAI_MAXSHORTLEN) return luaS_trylongstr(L, str, len);
   if (len <= 1 || !luaC_tracing(L)) {
     TString *cached = luaS_trycachedshort(L, str, len);
     if (cached != NULL) return cached;

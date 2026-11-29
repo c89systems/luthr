@@ -1042,7 +1042,7 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
         ~LUA_GATE_OFFER_MASK) &&
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_WORLD_ARM_TRACE)) {
     ts = len <= LUAI_MAXSHORTLEN ? luaS_trycachedshort(L, s, len)
-         : !isLua(L->ci) ? luaS_trytasklstr(L, s, len) : NULL;
+         : !isLua(L->ci) ? luaS_trylongstr(L, s, len) : NULL;
     if (ts != NULL) {
       if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
       setsvalue2s(L, L->top.p - replacebuffer, ts);
