@@ -622,8 +622,8 @@ target_compile_options(gc_sweeping_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_sweeping_test PRIVATE luthr_static)
 target_link_options(gc_sweeping_test PRIVATE -Wl,--wrap=luaC_scansweep
   -Wl,--wrap=luaC_sweepbatch -Wl,--wrap=luaC_reclaim -Wl,--wrap=luaQ_poll
-  -Wl,--wrap=luaW_restore)
-foreach(case IN ITEMS incremental minor conversion white_minor resurrect_minor boundary empty_bands promoted_builder shared_leaf_birth threads unwind
+  -Wl,--wrap=luaW_restore -Wl,--wrap=luaC_trycachedtables)
+foreach(case IN ITEMS incremental minor conversion white_minor resurrect_minor boundary empty_bands promoted_builder shared_leaf_birth shared_leaf_arming threads unwind
     emergency_incremental emergency_minor emergency_conversion)
   add_test(NAME gc_sweeping_${case} COMMAND gc_sweeping_test ${case})
   set_tests_properties(gc_sweeping_${case} PROPERTIES

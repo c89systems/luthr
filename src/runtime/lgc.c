@@ -337,7 +337,8 @@ l_sinline void publishleafmarks (uint64_t *stamp, uint64_t lanes,
 /* The caller finishes constructing and linking the objects without a poll.
 ** The current cache page is already enrolled in shared sweeping. */
 unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
-                                unsigned count, uintptr_t *sharing) {
+                                unsigned count, uintptr_t *sharing,
+                                lu_byte *born) {
   LuaAllocBlock *block = luaM_takecachedblocks(L, LUA_TABLE_BARE_BYTES, &count);
   if (block != NULL) {
     global_State *g = G(L);
@@ -387,6 +388,7 @@ unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
     if (marks != NULL) {
       publishleafmarks(&marks[word], lanes, packed);
       *sharing = cast(uintptr_t, page) | LUA_OBJECT_PAGE;
+      *born = mark;
     }
     if (state != 0) {
       L->new_tables = head;
@@ -396,6 +398,21 @@ unsigned luaC_trycachedtables (lua_State *L, GCObject **objects,
     L->gc_check_pending = 1;
   }
   return count;
+}
+
+/* The array was vacant and its layout remains reserved until this barrier.
+** No reader can change one of the newly installed leaves before release.
+** A trace arming during the reservation can have changed the birth stamp.
+** Shade the complete range in that case, and remember its common owner once. */
+void luaC_linksharedtablerun (lua_State *L, Table *owner, GCObject **objects,
+                               unsigned count, lu_byte born) {
+  unsigned state = cast_uint(__atomic_load_n(&G(L)->world.control,
+                                             __ATOMIC_ACQUIRE));
+  lua_assert(count != 0);
+  if ((state & LUA_MARK_ACTIVE) && luaC_unmarked(state, born)) {
+    for (unsigned i = 0; i < count; i++) luaC_traceobject(L, objects[i]);
+  }
+  luaC_objbarrier(L, owner, objects[0]);
 }
 
 GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {

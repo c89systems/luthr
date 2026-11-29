@@ -2035,7 +2035,9 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
       result_count = cast_int(filltaskrows(L, table, index, vacant, result));
     else if (vacant != 0) {
       GCObject *objects[LUA_TABLE_FILL_BATCH];
-      unsigned i, added = luaC_trycachedtables(L, objects, vacant, &sharing);
+      lu_byte born = 0;
+      unsigned i, added = luaC_trycachedtables(L, objects, vacant, &sharing, &born);
+      int packed = luaA_ownerpage(sharing) != NULL;
       TValue value;
       result_count = cast_int(added);
       for (i = 0; i < added; ++i) {
@@ -2043,11 +2045,14 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
         inittable(row, LUA_TABLE_FIRST_BYTES, sharing);
         row->node = cast(Node *, &luaH_dummynode);
         sethvalue(L, &value, row);
-        luaC_tracevalue(L, &value);
+        if (!packed) luaC_tracevalue(L, &value);
         obj2arr(table, index + i, &value);
-        luaC_barrierback(L, obj2gco(table), &value);
+        if (!packed) luaC_barrierback(L, obj2gco(table), &value);
       }
-      if (added != 0) { setobj2s(L, result, &value); }
+      if (added != 0) {
+        if (packed) luaC_linksharedtablerun(L, table, objects, added, born);
+        setobj2s(L, result, &value);
+      }
     }
   }
   luaA_endscan(L, obj2gco(table), reservation);

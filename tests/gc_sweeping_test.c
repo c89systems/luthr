@@ -37,6 +37,29 @@ static struct fixture {
   int entered, release, emergency, finished, unwind, unwound, boundary;
 } *fixture;
 
+static lua_State *arming_writer;
+static unsigned arming_rows;
+
+unsigned __real_luaC_trycachedtables(lua_State *, GCObject **, unsigned,
+                                     uintptr_t *, lu_byte *);
+unsigned __wrap_luaC_trycachedtables(lua_State *L, GCObject **objects,
+                                     unsigned count, uintptr_t *sharing,
+                                     lu_byte *born) {
+  unsigned added =
+      __real_luaC_trycachedtables(L, objects, count, sharing, born);
+  if (L == arming_writer) {
+    unsigned mark;
+    require(added >= 3 && luaA_ownerpage(*sharing) != NULL);
+    __atomic_store_n(&arming_rows, added, __ATOMIC_RELEASE);
+    do {
+      sched_yield();
+      mark = luaC_markstate(G(L));
+    } while (!(mark & LUA_MARK_ACTIVE));
+    require((mark & LUA_MARK_ARMING) && luaC_unmarked(mark, *born));
+  }
+  return added;
+}
+
 void __real_luaW_restore(lua_State *, LuaWorldScope, unsigned);
 void __wrap_luaW_restore(lua_State *state, LuaWorldScope scope,
                          unsigned native) {
@@ -394,6 +417,49 @@ static int shared_leaf_birth(lua_State *state) {
   return 0;
 }
 
+static void *write_arming_rows(void *argument) {
+  lua_State *writer = argument;
+  Table *parent = (Table *)lua_topointer(writer, 1);
+  lua_lock(writer);
+  require(luaH_fillnewtables(writer, parent, 1, 3, writer->top.p - 1) == 3);
+  for (unsigned i = 0; i < 3; i++)
+    require(!iswhite(G(writer), getArrVal(parent, i)->gc));
+  lua_unlock(writer);
+  return NULL;
+}
+
+static int shared_leaf_arming(lua_State *state) {
+  lua_State *writer;
+  pthread_t thread;
+  lua_gc(state, LUA_GCINC);
+  lua_gc(state, LUA_GCSTOP);
+  lua_gc(state, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
+  lua_createtable(state, 4, 0);
+  writer = lua_newthread(state);
+  lua_pushvalue(state, 1);
+  lua_xmove(state, writer, 1);
+  lua_newtable(writer);
+  lua_gc(state, LUA_GCRESTART);
+  arming_writer = writer;
+  require(pthread_create(&thread, NULL, write_arming_rows, writer) == 0);
+  while (!__atomic_load_n(&arming_rows, __ATOMIC_ACQUIRE))
+    sched_yield();
+  lua_lock(state);
+  luaE_setdebt(G(state), 0);
+  luaC_step(state);
+  lua_unlock(state);
+  require(pthread_join(thread, NULL) == 0);
+  arming_writer = NULL;
+  lua_gc(state, LUA_GCCOLLECT);
+  for (int i = 1; i <= 3; i++) {
+    require(lua_rawgeti(state, 1, i) == LUA_TTABLE);
+    require(lua_rawlen(state, -1) == 0);
+    lua_pop(state, 1);
+  }
+  lua_close(state);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   struct fixture test = {0};
   lua_State *state = luaL_newstate();
@@ -409,6 +475,8 @@ int main(int argc, char **argv) {
     return promoted_builder(state);
   if (strcmp(argv[1], "shared_leaf_birth") == 0)
     return shared_leaf_birth(state);
+  if (strcmp(argv[1], "shared_leaf_arming") == 0)
+    return shared_leaf_arming(state);
   test.kind = strstr(argv[1], "minor") != NULL        ? SWEEP_YOUNG
               : strstr(argv[1], "conversion") != NULL ? SWEEP_OLD
                                                       : SWEEP_MAJOR;
