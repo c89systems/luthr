@@ -6150,12 +6150,9 @@ static int __attribute__((noinline)) readshortcells (
                           key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow);
 }
 
-l_sinline int __attribute__((always_inline)) readshortslot (
+l_sinline int __attribute__((always_inline)) readshortimage (
     global_State *g, lua_State *L, Table *table, TString *key, TValue *result,
-    lu_byte *tag, uint64_t *sequence, LuaNamedBorrow *borrow) {
-  Node *nodes;
-  *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    lu_byte *tag, uint64_t sequence, Node *nodes, LuaNamedBorrow *borrow) {
   {
     LuaRecordShape keys = luaH_recordshape(nodes);
     if (keys != 0) {
@@ -6176,32 +6173,40 @@ l_sinline int __attribute__((always_inline)) readshortslot (
             *tag = luaH_hashvalue(&value, result);
             return 1;
           }
-          if (!availableread(L, table, *sequence)) return 0;
+          if (!availableread(L, table, sequence)) return 0;
         }
-        else if (!availableread(L, table, *sequence) ||
+        else if (!availableread(L, table, sequence) ||
                  !luaH_readsplitrecord(g, table, backing, index, found,
-                                        &value, *sequence)) return 0;
+                                        &value, sequence)) return 0;
       }
       else {
-        if (!availableread(L, table, *sequence)) return 0;
+        if (!availableread(L, table, sequence)) return 0;
         settt_(&value, LUA_VABSTKEY);
       }
-      if (!luaH_samelayout(table, *sequence)) return 0;
+      if (!luaH_samelayout(table, sequence)) return 0;
       *tag = luaH_hashvalue(&value, result);
       return 1;
     }
   }
-  if (!availableread(L, table, *sequence)) return 0;
+  if (!availableread(L, table, sequence)) return 0;
   {
     LuaHashDirectory *directory = luaH_hashdir(nodes);
     if (directory != NULL)
-      return readshortpart(g, table, directory, key, result, tag, *sequence);
+      return readshortpart(g, table, directory, key, result, tag, sequence);
   }
-  if ((*sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
-    return readshortcells(g, table, nodes, key, result, tag, *sequence, borrow);
+  if ((sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
+    return readshortcells(g, table, nodes, key, result, tag, sequence, borrow);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, *sequence, NULL, 0, 0, NULL,
+                          key->hash, result, tag, sequence, NULL, 0, 0, NULL,
                           borrow);
+}
+
+l_sinline int readshortslot (global_State *g, lua_State *L, Table *table,
+                             TString *key, TValue *result, lu_byte *tag,
+                             uint64_t *sequence, LuaNamedBorrow *borrow) {
+  *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  return readshortimage(g, L, table, key, result, tag, *sequence, nodes, borrow);
 }
 
 /* Check the actual key and tag, even when reusing a slot after an opaque
@@ -6628,13 +6633,37 @@ lu_byte luaH_getint (lua_State *L, Table *t, lua_Integer key, TValue *res) {
   return getrooted(L, t, &index, res);
 }
 
-int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
-                                TValue *res, lu_byte *tag) {
-  uint64_t sequence;
-  lua_assert(strisinterned(key));
-  if (!readshortslot(G(L), L, t, key, res, tag, &sequence, NULL)) return 0;
+static __attribute__((noinline)) int readsharedshortstr (
+    lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag,
+    uint64_t sequence, Node *nodes) {
+  if (!readshortimage(G(L), L, t, key, res, tag, sequence, nodes, NULL)) return 0;
   *tag = finishsharedread(L, t, res, *tag, sequence);
   return 1;
+}
+
+/* Read the primary bucket of a flat, unsplit image in one pass. A version
+** check validates the sampled key and value. Active marking needs the
+** general read barrier and weak-table checks before publishing a value. */
+int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
+                                TValue *res, lu_byte *tag) {
+  uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  lua_assert(strisinterned(key));
+  if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
+    const Node *node = luaH_shortposition(nodes, key);
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
+        __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key)) {
+      TValue value;
+      luaH_readvalue(G(L), &node->u.value_, &node->u.tt_, &value, 0);
+      if (!isempty(&value) && luaH_samelayout(t, layout) && !luaC_tracing(L)) {
+        setobj(L, res, &value);
+        *tag = rawtt(&value);
+        return 1;
+      }
+    }
+  }
+  return readsharedshortstr(L, t, key, res, tag, layout, nodes);
 }
 
 /* Retain a flat scalar cell for the current admitted bytecode burst.

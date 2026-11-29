@@ -2063,6 +2063,7 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
         frame.base = ci->func.p + 1;
       }
       if (l_unlikely(frame.call != ci)) {
+        if (L->status == LUA_YIELD) vmsuspend;
         ci = frame.call;
         goto startfunc;
       }

@@ -799,18 +799,24 @@ static int __attribute__((noinline)) callCwithscope (lua_State *L, StkId func,
 /* The builtin yield has no native body to unwind. Keep its CallInfo so
 ** resumed arguments, debug inspection and close see the usual Lua frame. */
 #if !defined(HARDSTACKTESTS)
-static int trysuspend (lua_State *L, StkId func, unsigned status) {
+static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
+                       const Instruction *at) {
   CallInfo *ci = L->ci->next;
   LuaExecution *execution;
-  if (ci == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK ||
+  if (ci == NULL || L->stack_last.p - top <= LUA_MINSTACK ||
       !yieldable(L) || !L->resume_active || gethookmask(L) || luaW_ownsheap(L))
     return 0;
   /* A host-driven execution can observe the protected unwind on yield. */
   execution = luaX_execution(L);
   if (execution != NULL && execution->native_restore != NULL) return 0;
-  luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
+  if (at != NULL) {
+    L->ci->u.l.rootpc = at;
+    L->ci->u.l.savedpc = at + 1;
+  }
+  L->top.p = top;
+  luaD_initframe(L, ci, func, status | CIST_C, top + LUA_MINSTACK);
   ci->u.c.k = NULL;
-  ci->u2.nyield = cast_int(L->top.p - (func + 1));
+  ci->u2.nyield = cast_int(top - (func + 1));
   luai_userstateyield(L, ci->u2.nyield);
   L->status = LUA_YIELD;
   return 1;
@@ -1034,7 +1040,8 @@ int luaD_callleaffallback (lua_State *L, StkId func, int wanted) {
   unsigned status = cast_uint(wanted + 1);
   lua_assert(checktag(s2v(func), LUA_VBCF));
 #if !defined(HARDSTACKTESTS)
-  if (bcfindex(s2v(func)) == LUA_LEAF_YIELD && trysuspend(L, func, status))
+  if (bcfindex(s2v(func)) == LUA_LEAF_YIELD &&
+      trysuspend(L, func, L->top.p, status, NULL))
     return 1;
 #endif
   luaD_precallC(L, func, status, fvalue(s2v(func)), 1);
@@ -1390,6 +1397,18 @@ static int tryloopclosure (LuaLoopFrame *frame, StkId func, StkId argtop,
   return -1;
 }
 
+/* Leave the generated loop with the same suspended C frame as the VM.
+** A failed check leaves the original CALL, including its inputs, live. */
+static int tryloopyield (LuaLoopFrame *frame, StkId func, StkId top,
+                         const Instruction *at) {
+  lua_State *L = frame->thread;
+  if (frame->detached != NULL || frame->call->u.l.trap || luaTK_hasstops(L) ||
+      L->policy != NULL || !trysuspend(L, func, top, GETARG_C(*at), at)) return 0;
+  frame->call = L->ci;
+  --L->poll_remaining;
+  return -1;
+}
+
 int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
                        LuaArgumentPublisher publish) {
   const Instruction *at = frame->entry + offset;
@@ -1398,7 +1417,11 @@ int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL &&
              GETARG_B(*at) != 0 && GETARG_C(*at) == 1);
   if (ttisLclosure(s2v(func))) return tryloopclosure(frame, func, top, at);
-  if (!checktag(s2v(func), LUA_VLCF)) return 0;
+  if (!checktag(s2v(func), LUA_VLCF)) {
+    if (checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_YIELD)
+      return tryloopyield(frame, func, top, at);
+    return 0;
+  }
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, 1, 0, publish, 0);
@@ -1425,6 +1448,7 @@ int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
   if (checktag(s2v(func), LUA_VBCF)) {
     unsigned builtin = bcfindex(s2v(func));
     int nargs = cast_int(top - (func + 1));
+    if (builtin == LUA_LEAF_YIELD) return tryloopyield(frame, func, top, at);
     if (L->policy != NULL || luaTK_hasstops(L)) return 0;
     if (builtin == LUA_LEAF_ASSERT) {
       if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||

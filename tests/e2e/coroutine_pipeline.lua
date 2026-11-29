@@ -79,4 +79,32 @@ assert(failing()=="ready")
 local ok,err=pcall(failing)
 assert(not ok and err==token and closed==1)
 
+local function exchange(n)
+  local total=0
+  for i=1,n do
+    local value,extra=coroutine.yield(i, i+n)
+    total=total+value+extra
+  end
+  return total
+end
+
+local n=180
+local worker=coroutine.create(exchange)
+local ok,value,extra=coroutine.resume(worker,n)
+assert(ok and value==1 and extra==1+n)
+for i=2,n do
+  if i==100 then
+    coroutine.yield=function(a,b) return yield(a*2,b) end
+  end
+  ok,value,extra=coroutine.resume(worker,i-1,1)
+  assert(ok and value==(i==100 and 2*i or i) and extra==i+n)
+  assert(debug.getinfo(worker,0,'f').func==yield)
+  if i==100 then
+    coroutine.yield=yield
+    collectgarbage('collect')
+  end
+end
+ok,value=coroutine.resume(worker,n,1)
+assert(ok and value==n*(n+1)//2+n and coroutine.status(worker)=='dead')
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')
