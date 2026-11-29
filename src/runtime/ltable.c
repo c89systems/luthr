@@ -1934,6 +1934,17 @@ _Static_assert(sizeof(Table) % _Alignof(Value) == 0 &&
                sizeof(Table) % _Alignof(Node) == 0 &&
                sizeof(Value) % _Alignof(Node) == 0, "inline table alignment");
 
+l_sinline void inittable (Table *t, size_t bytes, uintptr_t sharing) {
+  luaA_initlock(&t->access);
+  t->sharing = sharing;
+  t->sequence = 0;
+  t->metatable = NULL;
+  t->inline_bytes = cast_byte(bytes);
+  t->flags = maskflags;
+  t->arraydata = 0;
+  t->asize = 0;
+}
+
 l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
                             int cached) {
   size_t size = sizeof(Table) + bytes;
@@ -1942,15 +1953,52 @@ l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
   Table *t;
   if (cached && o == NULL) return NULL;
   t = gco2t(o);
-  luaA_initlock(&t->access);
-  luaA_initsharing(L, t);
-  t->sequence = 0;
-  t->metatable = NULL;
-  t->inline_bytes = cast_byte(bytes);
-  t->flags = maskflags;
-  t->arraydata = 0;
-  t->asize = 0;
+  inittable(t, bytes, cast(uintptr_t, L));
   return t;
+}
+
+/* These stores fill vacant array slots while one layout reservation excludes
+** replacement, metatable changes and other writers. Cached allocations
+** are born shared and need no nursery promotion. A cache miss returns the
+** completed prefix so the VM can execute the next iteration normally. */
+unsigned luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
+                              unsigned count, StkId result) {
+  unsigned index = arrayindex(key), added = 0;
+  int reservation;
+  lua_assert(count <= LUA_TABLE_FILL_BATCH);
+  if (index == 0 ||
+      index > __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
+      !luaH_sharedwriteallowed(L, table)) return 0;
+  reservation = luaA_tryscan(L, obj2gco(table));
+  if (reservation == 0) return 0;
+  if (table->metatable == NULL && table->node == &luaH_dummynode &&
+      !luaH_integerarray(table) && luaH_strongaccess(L, table) &&
+      index <= table->asize) {
+    GCObject *objects[LUA_TABLE_FILL_BATCH];
+    unsigned i, vacant = 0;
+    unsigned capacity = table->asize - index + 1;
+    TValue value;
+    if (count > capacity) count = capacity;
+    --index;
+    while (vacant < count && tagisempty(*getArrTag(table, index + vacant)))
+      ++vacant;
+    if (vacant != 0) added = luaC_trysharedtables(L, objects, vacant);
+    for (i = 0; i < added; ++i) {
+      Table *row = gco2t(objects[i]);
+      inittable(row, 0, LUA_OBJECT_SHARED);
+      row->node = cast(Node *, &luaH_dummynode);
+      sethvalue(L, &value, row);
+      luaC_tracevalue(L, &value);
+      obj2arr(table, index + i, &value);
+      luaC_barrierback(L, obj2gco(table), &value);
+    }
+    if (added != 0) { setobj2s(L, result, &value); }
+  }
+  luaA_endscan(L, obj2gco(table), reservation);
+  return added;
 }
 
 Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
@@ -4364,6 +4412,48 @@ static int __attribute__((noinline)) trypositiveinteger (
   }
   else cell = packedpartcell(table, index);
   return cell != NULL && luaH_samelayout(table, layout) && luaH_casarrayinteger(cell, value);
+}
+
+/* Reuse the packed prefix address while installing individual values.
+** Each CAS still orders the store against freezing and sealing its cell.
+** An owned prefix stops before it would remove a collector edge. */
+unsigned luaH_fillindices (lua_State *L, Table *table, lua_Integer key,
+                            unsigned count) {
+  uintptr_t sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
+  unsigned i, first;
+  LuaArrayBorrow block;
+  if (!luaH_sharedwriteallowed(L, table)) return 0;
+  if (sharing == cast(uintptr_t, L)) {
+    Value *array;
+    unsigned index = arrayindex(key);
+    if (index == 0 || index > table->asize || table->metatable != NULL ||
+        (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1))
+      return 0;
+    array = luaH_array(table);
+    if (count > table->asize - index + 1) count = table->asize - index + 1;
+    for (i = 0; i < count; i++) {
+      unsigned slot = index - 1 + i;
+      lu_byte tag = *arraytag(array, slot);
+      if (tag != LUA_VNUMINT && !tagisempty(tag)) break;
+      __atomic_store_n(&arrayval(array, slot)->i, key + i, __ATOMIC_RELEASE);
+      if (tag != LUA_VNUMINT)
+        __atomic_store_n(arraytag(array, slot), LUA_VNUMINT, __ATOMIC_RELEASE);
+    }
+    return i;
+  }
+  if (sharing != LUA_OBJECT_SHARED || !luaH_borrowarray(table, key, &block) ||
+      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
+    return 0;
+  first = cast_uint(key) - block.index;
+  lua_assert(first < block.size);
+  if (count > block.size - first) count = block.size - first;
+  for (i = 0; i < count; i++) {
+    unsigned offset = first + i;
+    Value *cell = block.first - (block.transposed ? luaH_stripeoffset(offset) : offset);
+    if (!luaH_samelayout(table, block.layout) || !luaH_casarrayinteger(cell, key + i))
+      break;
+  }
+  return i;
 }
 
 /* A successful insert publishes both identity and value at once. Closing

@@ -31,6 +31,27 @@ static struct {
   lua_Integer first, second;
 } batch;
 
+static struct {
+  lua_State *writer;
+  unsigned published;
+  int installed;
+} new_rows;
+
+unsigned __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
+                                   StkId);
+unsigned __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
+                                   unsigned count, StkId result) {
+  unsigned added = __real_luaH_fillnewtables(L, table, key, count, result);
+  if (L == new_rows.writer && added > 1 &&
+      !__atomic_load_n(&new_rows.published, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&new_rows.published, (unsigned)key + added - 1,
+                     __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&new_rows.installed, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return added;
+}
+
 static lua_Integer packed_value(Table *table, unsigned index) {
   return luaH_partintload(luaH_integercell(luaH_array(table), index));
 }
@@ -453,6 +474,116 @@ static void check_array_batch(lua_State *L) {
   require(lua_rawgeti(L, 1, 2) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == 4 + cells);
   lua_pop(L, 1);
+}
+
+static void *observe_new_rows(void *thread) {
+  lua_State *L = thread;
+  unsigned published;
+  do {
+    published = __atomic_load_n(&new_rows.published, __ATOMIC_ACQUIRE);
+    if (published == 0)
+      sched_yield();
+  } while (published == 0);
+  for (unsigned i = 1; i <= published; ++i) {
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    require(lua_rawlen(L, -1) == 0);
+    lua_pop(L, 1);
+  }
+  require(lua_setmetatable(L, 1));
+  __atomic_store_n(&new_rows.installed, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_new_table_batch(lua_State *L) {
+  enum { count = 768, occupied = 5 };
+  pthread_t observer;
+  lua_State *writer, *foreign;
+  const void *previous = NULL;
+  int results;
+  unsigned published;
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCSTOP);
+  lua_createtable(L, count, 0);
+  lua_pushinteger(L, -1);
+  lua_rawseti(L, 1, occupied);
+  writer = lua_newthread(L);
+  foreign = lua_newthread(L);
+  require(luaL_dostring(L, "return function(t,n) "
+                           "for i=1,n do t[i]={} end end") == LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, count);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, foreign, 1);
+  require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                           "v[1]=k; rawset(t,k,v) end}") == LUA_OK);
+  lua_xmove(L, foreign, 1);
+  new_rows.writer = writer;
+  require(pthread_create(&observer, NULL, observe_new_rows, foreign) == 0);
+  require(lua_resume(writer, L, 2, &results) == LUA_OK && results == 0);
+  require(pthread_join(observer, NULL) == 0);
+  published = __atomic_load_n(&new_rows.published, __ATOMIC_RELAXED);
+  require(published > 1 && published < count);
+  new_rows.writer = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawlen(L, 1) == count);
+  for (int i = 1; i <= count; ++i) {
+    const void *current;
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    current = lua_topointer(L, -1);
+    require(current != previous);
+    previous = current;
+    if ((unsigned)i <= published || i == occupied)
+      require(lua_rawgeti(L, -1, 1) == LUA_TNIL);
+    else {
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == i);
+    }
+    lua_pop(L, 2);
+  }
+}
+
+static void check_index_fill(lua_State *L) {
+  static const char source[] =
+      "return function(t,a,b,s) for i=a,b,s do t[i]=i end end";
+  lua_State *writer;
+  int results;
+  lua_settop(L, 0);
+  require(luaL_dostring(L, source) == LUA_OK);
+  writer = lua_newthread(L);
+  lua_newtable(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 3);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, 1);
+  lua_pushinteger(writer, 8);
+  lua_pushinteger(writer, 1);
+  require(lua_resume(writer, L, 4, &results) == LUA_OK && results == 0);
+  for (int i = 1; i <= 8; ++i) {
+    require(lua_rawgeti(L, 3, i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i);
+    lua_pop(L, 1);
+  }
+  require(luaL_dostring(L, "local t={0,0,{1},0,0,0}; "
+                           "for i=1,#t do t[i]=i end; "
+                           "for i=1,6 do assert(t[i]==i) end; "
+                           "local r={x=7}; for i=1,8 do r[i]=i end; "
+                           "assert(r.x==7 and r[8]==8)") == LUA_OK);
+  require(luaL_dostring(
+              L, "return setmetatable({[3]={}}, "
+                 "{__newindex=function(t,k,v) rawset(t,k,-v) end})") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, -2);
+  lua_pushinteger(L, 7);
+  lua_pushinteger(L, 1);
+  lua_pushinteger(L, -2);
+  require(lua_pcall(L, 4, 0, 0) == LUA_OK);
+  require(lua_rawgeti(L, -1, 7) == LUA_TNUMBER && lua_tointeger(L, -1) == -7);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, -1, 3) == LUA_TNUMBER && lua_tointeger(L, -1) == 3);
 }
 
 static void check_mixed_table_loop(lua_State *L) {
@@ -1572,6 +1703,8 @@ int main(int argc, char **argv) {
                                                                : LUA_GCGEN);
     check_shared_array_loop(L);
     check_array_batch(L);
+    check_new_table_batch(L);
+    check_index_fill(L);
   } else if (strcmp(argv[1], "mixed_table_incremental") == 0 ||
              strcmp(argv[1], "mixed_table_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC

@@ -1604,6 +1604,45 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
   return !gethookmask(L) && !ci->u.l.trap;
 }
 
+/* Repeated initialization of an array can commit several iterations under
+** one reservation. The loop counter and any temporary slot describe
+** exactly the completed prefix on every exit. */
+static const Instruction *__attribute__((noinline)) filltableloop (lua_State *L, StkId base,
+                                         const Instruction *body,
+                                         unsigned words) {
+  unsigned cost = words == 2 ? 2 : 3;
+  StkId loop = base + GETARG_A(body[words - 1]);
+  const TValue *parent = s2v(base + GETARG_A(body[words - 2]));
+  lua_Unsigned remaining;
+  unsigned count, added;
+  lua_Integer index;
+  if (!ttistable(parent) || !ttisinteger(s2v(loop)) ||
+      !ttisinteger(s2v(loop + 1)) || ivalue(s2v(loop + 1)) != 1 ||
+      !ttisinteger(s2v(loop + 2)) || L->object_scopes != NULL ||
+      L->policy != NULL || luaTK_hasstops(L)) return NULL;
+  remaining = l_castS2U(ivalue(s2v(loop)));
+  index = ivalue(s2v(loop + 2));
+  count = L->poll_remaining / cost;
+  if (count > LUA_TABLE_FILL_BATCH) count = LUA_TABLE_FILL_BATCH;
+  if (remaining < count) count = cast_uint(remaining) + 1;
+  if (count < 2) return NULL;
+  if (words == 2)
+    added = luaH_fillindices(L, hvalue(parent), index, count);
+  else
+    added = luaH_fillnewtables(L, hvalue(parent), index, count,
+                               base + GETARG_A(body[0]));
+  if (added == 0) return NULL;
+  L->poll_remaining -= added * cost - 1;  /* vmfetch charged one */
+  if (remaining < added) {
+    chgivalue(s2v(loop), 0);
+    chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, added - 1)));
+    return body + words;
+  }
+  chgivalue(s2v(loop), l_castU2S(remaining - added));
+  chgivalue(s2v(loop + 2), intop(+, index, cast(lua_Integer, added)));
+  return body;
+}
+
 /* No register changes until the binding and argument support a bounded call. */
 static int __attribute__((noinline)) trystringrangecall (
     lua_State *L, const TValue *receiver, TString *key, const TValue *index,
@@ -1962,6 +2001,17 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
     unsigned resume, control;
     if (l_unlikely(trap || gethookmask(L)))
       goto ordinaryloop;
+    if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS)) {
+      if (ci->u.l.captures == 0) {
+        const Instruction *resume = filltableloop(L, base, ip, site->words);
+        if (resume != NULL) {
+          pc = resume;
+          updatetrap(ci);
+          vmbreak;
+        }
+      }
+      if (site->flags & LUA_LOOP_FILL_INTS) goto ordinaryloop;
+    }
     control = GETARG_A(ip[site->words - 1]);
     if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);

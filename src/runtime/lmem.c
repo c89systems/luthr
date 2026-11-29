@@ -1394,6 +1394,29 @@ void *luaM_trycachedobject (lua_State *L, size_t size) {
   return block + 1;
 }
 
+/* Take a prefix of the enrolled page's local free list. The caller turns
+** each reserved block into a live object before it can leave admission. */
+LuaAllocBlock *luaM_takecachedblocks (lua_State *L, size_t size,
+                                      unsigned *count) {
+  LuaAllocPage *page = *cachepage(allocationcache(L), luaMP_sizeclass(size));
+  unsigned limit = *count;
+  LuaAllocBlock *first, *next;
+  lua_assert(limit != 0);
+  *count = 0;
+  if (page == NULL || page->local == NULL ||
+      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
+    return NULL;
+  first = next = page->local;
+  while (*count < limit && next != NULL) {
+    next = next->block.link.next;
+    ++*count;
+  }
+  page->local = next;
+  page->used += *count;
+  account(L, -cast(l_mem, *count * size));
+  return first;
+}
+
 static void *allocateblock (lua_State *L, size_t size, int tag,
                             unsigned poolbase, int emergency) {
   if (size <= LUA_ALLOC_MAX) {

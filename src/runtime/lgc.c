@@ -321,6 +321,38 @@ void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
   else luaC_publishobjects(L, object, object);
 }
 
+/* The caller finishes constructing and linking the objects without a poll.
+** The current cache page is already enrolled in shared sweeping. */
+unsigned luaC_trysharedtables (lua_State *L, GCObject **objects,
+                                unsigned count) {
+  LuaAllocBlock *block = luaM_takecachedblocks(L, sizeof(Table), &count);
+  if (block != NULL) {
+    global_State *g = G(L);
+    LuaAllocPage *page = luaMP_page(block);
+    uint64_t epoch = g->sweep_plan.epoch;
+    uintptr_t header = cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE;
+    lu_byte mark = luaC_newmark(g);
+    unsigned i;
+    luaC_noteyoung(g);
+    if (luaC_sweeping(L)) header |= luaMP_birth(epoch);
+    for (i = 0; i < count; ++i) {
+      GCObject *object = cast(GCObject *, block + 1);
+      LuaAllocBlock *next = block->block.link.next;
+      lua_assert(luaMP_page(block) == page);
+      setmarked(object, mark);
+      object->tt = LUA_VTABLE;
+      object->next = NULL;
+      gco2t(object)->gcstate = 0;
+      __atomic_store_n(&block->block.page, header, __ATOMIC_RELEASE);
+      objects[i] = object;
+      block = next;
+    }
+    luaMP_publishslot(L, page, epoch + 1);
+    L->gc_check_pending = 1;
+  }
+  return count;
+}
+
 GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
   GCObject *o;
   if (L->task_owner == NULL || !luaC_tasktableeligible(L, size) ||

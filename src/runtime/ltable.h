@@ -1068,6 +1068,11 @@ LUAI_FUNC void luaH_set (lua_State *L, Table *t, const TValue *key,
 #define luaH_new(L,asize,hsize) luaH_newtable(L, asize, hsize, 1)
 LUAI_FUNC Table *luaH_newtable (lua_State *, unsigned, unsigned, int);
 LUAI_FUNC Table *luaH_trycachedtable (lua_State *, unsigned, unsigned);
+enum { LUA_TABLE_FILL_BATCH = 32 };
+LUAI_FUNC unsigned luaH_fillnewtables (lua_State *, Table *, lua_Integer,
+                                       unsigned, StkId);
+LUAI_FUNC unsigned luaH_fillindices (lua_State *, Table *, lua_Integer,
+                                     unsigned);
 /* Fill an unpublished flat hash from distinct, permanent VM roots and scalars. */
 LUAI_FUNC void luaH_initfields (lua_State *, Table *, TString *const *,
                                  TValue *, unsigned);

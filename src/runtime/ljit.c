@@ -64,7 +64,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   uint64_t entries = 0, targets = 0, openinputs = 0;
   if (GET_OPCODE(branch) != OP_FORLOOP || end + 1 >= p->sizecode) return -1;
   span = GETARG_Bx(branch);
-  if (span < JIT_MIN_WORDS || span > LUA_LOOP_MAX_WORDS || span > end + 1)
+  if (span < 2 || span > LUA_LOOP_MAX_WORDS || span > end + 1)
     return -1;
   start = end + 1 - span;
   control = GETARG_A(branch);
@@ -72,6 +72,16 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       p->dispatch[end].opcode != OP_FORLOOP)
     return -1;
   first = p->dispatch[start].opcode;
+  if (span < JIT_MIN_WORDS) {
+    Instruction store = p->code[start];
+    if (first != OP_SETTABLE || GET_OPCODE(store) != OP_SETTABLE ||
+        TESTARG_k(store) || GETARG_A(store) >= control ||
+        GETARG_B(store) != control + 2 || GETARG_C(store) != control + 2)
+      return -1;
+    if (flags != NULL) *flags = LUA_LOOP_FILL_INTS;
+    if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
+    return start;
+  }
   if (first != cast_uint(GET_OPCODE(p->code[start])) &&
       first != LUA_PAIR_OP_MOVE_OP_MOVE &&
       first != LUA_PAIR_OP_GETUPVAL_OP_MOVE &&
@@ -216,6 +226,15 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     *flags = 0;
     if ((fields || calls) && stackonly)
       *flags = LUA_LOOP_BOUNDED | (storage ? 0 : LUA_LOOP_STACK_ONLY);
+    if (span == 4 && first == OP_NEWTABLE) {
+      Instruction create = p->code[start], store = p->code[start + 2];
+      if (GETARG_A(create) > control + 2 && GETARG_vB(create) == 0 &&
+          GETARG_vC(create) == 0 && !TESTARG_k(create) &&
+          GET_OPCODE(store) == OP_SETTABLE && !TESTARG_k(store) &&
+          GETARG_A(store) < control && GETARG_B(store) == control + 2 &&
+          GETARG_C(store) == GETARG_A(create))
+        *flags |= LUA_LOOP_FILL_TABLES;
+    }
   }
   if (dispatch != NULL) *dispatch = loopdispatch;
   return start;

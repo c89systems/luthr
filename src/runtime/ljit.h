@@ -25,7 +25,7 @@ enum { LUA_NATIVE_CALL_WORDS = 32 };
 /* Managed call bodies can be replayed because they only read shared state. */
 enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
-  LUA_LOOP_STACK_ONLY = 8
+  LUA_LOOP_STACK_ONLY = 8, LUA_LOOP_FILL_TABLES = 16, LUA_LOOP_FILL_INTS = 32
 };
 
 typedef struct LuaLoopSite {
