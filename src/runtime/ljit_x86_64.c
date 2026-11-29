@@ -1573,10 +1573,87 @@ static int writecapture (lua_State *L, LClosure *closure,
   return 1;
 }
 
-static int stringlength (TValue *result, const TValue *value) {
-  if (!ttisstring(value)) return 0;
-  setivalue(result, cast(lua_Integer, tsslen(tsvalue(value))));
-  return 1;
+/* The claim retains cells until the body exits. Resolve the closure's
+** live binding at each access because another task can join an upvalue. */
+static void sharedcapture (Emitter *e, unsigned index) {
+  emit(e, 0x49, 0x8b, 0x94, 0x24);  /* mov rdx, [r12 + upval] */
+  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  emit(e, 0x48, 0x83, 0xba);  /* cmp qword [rdx + sharing], shared */
+  word(e, offsetof(UpVal, sharing));
+  emit(e, LUA_OBJECT_SHARED);
+  exitif(e, NOT_EQUAL);
+}
+
+static void loadstringlength (Emitter *e, unsigned source) {
+  unsigned char *is_short;
+  emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* movzx edx, byte [r13 + tag] */
+  word(e, tagoffset(source));
+  emit(e, 0x83, 0xe2, novariant(0xff));  /* and edx, basic type mask */
+  emit(e, 0x80, 0xfa, LUA_TSTRING);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x95);  /* mov rdx, [r13 + source] */
+  word(e, slot(source));
+  emit(e, 0x4c, 0x0f, 0xbe, 0x82);  /* movsx r8, byte [rdx + shrlen] */
+  word(e, offsetof(TString, shrlen));
+  emit(e, 0x4d, 0x85, 0xc0);  /* test r8, r8 */
+  is_short = branch(e, NONNEGATIVE);
+  emit(e, 0x4c, 0x8b, 0x82);  /* mov r8, [rdx + lnglen] */
+  word(e, offsetof(TString, lnglen));
+  linkbranch(e, is_short, e->next);
+}
+
+static void storelength (Emitter *e, unsigned dst) {
+  emit(e, 0x4d, 0x89, 0x85);  /* mov [r13 + payload], r8 */
+  word(e, slot(dst));
+  storetag(e, dst, LUA_VNUMINT);
+}
+
+/* Carry the packed integer through the addition. Its sign-bit encoding
+** preserves modular addition. All guards precede the first write, so a
+** miss falls through to the original compiled instructions. */
+static void captureadd (Emitter *e, const Proto *p, unsigned pc,
+                         NativeJump *jumps, unsigned *njumps) {
+  const Instruction *code = p->code + pc;
+  unsigned slot_index = GETARG_A(code[0]), index = GETARG_B(code[0]);
+  unsigned length, words, guards = e->nexits;
+  Instruction add, store;
+  if (pc + 4 >= cast_uint(p->sizecode)) return;
+  length = GET_OPCODE(code[1]) == OP_LEN;
+  words = 4 + length;
+  if (pc + words >= cast_uint(p->sizecode)) return;
+  add = code[1 + length];
+  store = code[words - 1];
+  if (GET_OPCODE(store) != OP_SETUPVAL || GETARG_A(store) != slot_index ||
+      GETARG_B(store) != index || GETARG_A(add) != slot_index ||
+      GETARG_B(add) != slot_index) return;
+  if (length) {
+    if (GET_OPCODE(add) != OP_ADD || GETARG_C(add) != GETARG_A(code[1]) ||
+        GETARG_A(code[1]) == slot_index || GETARG_B(code[1]) == slot_index)
+      return;
+    loadstringlength(e, GETARG_B(code[1]));
+  }
+  else if (GET_OPCODE(add) != OP_ADDI) return;
+  sharedcapture(e, index);
+  emit(e, 0x48, 0x8b, 0x82);  /* mov rax, [rdx + packed integer] */
+  word(e, offsetof(UpVal, integer));
+  emit(e, 0x48, 0x85, 0xc0);
+  exitif(e, EQUAL);
+  if (length) emit(e, 0x4c, 0x01, 0xc0);  /* add rax, r8 */
+  else {
+    emit(e, 0x48, 0x05);  /* add rax, sign-extended imm32 */
+    word(e, cast_uint(GETARG_sC(add)));
+  }
+  exitif(e, EQUAL);  /* the minimum integer uses the general slot */
+  sharedcapture(e, index);
+  emit(e, 0x48, 0x89, 0x82);  /* release store to [rdx + packed integer] */
+  word(e, offsetof(UpVal, integer));
+  if (length) storelength(e, GETARG_A(code[1]));
+  emit(e, 0x48, 0x0f, 0xba, 0xf8, 63);  /* decode to the ordinary stack slot */
+  storevalue(e, slot_index);
+  storetag(e, slot_index, LUA_VNUMINT);
+  emit(e, 0x41, 0x83, 0xef, words - 1);  /* opcode count excludes metamethod */
+  jumps[(*njumps)++] = (NativeJump){branch(e, 0), pc + words};
+  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
 }
 
 /* The call reserves a whole straight-line body's poll budget. Charge actual
@@ -1620,6 +1697,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
         continue;
       case OP_GETUPVAL: case OP_SETUPVAL: case OP_GETTABUP:
+        if (op == OP_GETUPVAL) captureadd(&e, p, pc, jumps, &njumps);
         emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
         emit(&e, 0x4c, 0x89, 0xe6);  /* rsi = closure */
         argument(&e, 2, a);          /* rdx = register */
@@ -1651,9 +1729,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         call(&e, cast(uintptr_t, getfield), 1);
         break;
       case OP_LEN:
-        argument(&e, 7, a);          /* rdi = result */
-        argument(&e, 6, b);          /* rsi = operand */
-        call(&e, cast(uintptr_t, stringlength), 1);
+        loadstringlength(&e, b);
+        storelength(&e, a);
         break;
       case OP_ADD:
         arith(&e, op, a, b, c, 0, 0, 0);

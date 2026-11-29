@@ -2265,8 +2265,14 @@ static void check_native_callbacks(lua_State *L) {
               "assert(total==1230 and calls==410 and sample=='xyz'); "
               "local next=setmetatable({}, {__len=function() return 7 end}); "
               "sample=nil; call_many(record,next,10); "
-              "assert(total==1300 and calls==420 and rawequal(sample,next))") ==
-          LUA_OK);
+              "assert(total==1300 and calls==420 and rawequal(sample,next)); "
+              "total,calls=math.maxinteger,math.maxinteger; "
+              "call_many(record,'x',2); "
+              "assert(total==math.mininteger+1 and calls==math.mininteger+1); "
+              "sample=nil; local long=('x'):rep(80); "
+              "call_many(record,long,2); "
+              "assert(total==math.mininteger+161 and calls==math.mininteger+3 "
+              "       and sample==long)") == LUA_OK);
   require(lua_getglobal(L, "record") == LUA_TFUNCTION);
   closure = lua_topointer(L, -1);
   require(closure != NULL && closure->p->nativecall != NULL);
