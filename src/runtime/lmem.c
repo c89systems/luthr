@@ -1116,6 +1116,18 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }
 
+/* The private trace already removed every slot. No observer can see the
+** old headers, and adoption initializes any slots still beyond the cursor. */
+size_t luaM_resetemptypage (lua_State *L, LuaAllocPage *page) {
+  size_t bytes = page->task_bytes;
+  lua_assert(luaMP_taskprivate(page) && !page->task_backing);
+  page->used = page->virgin = 0;
+  page->local = NULL;
+  page->task_bytes = 0;
+  accountprivate(L, cast(l_mem, bytes));
+  return bytes;
+}
+
 l_sinline int taskpageavailable (const LuaAllocPage *page) {
   return page != NULL && luaMP_haslocal(page);
 }
@@ -1152,8 +1164,8 @@ void luaM_trimtaskpages (lua_State *L) {
 
 /* The allocating execution owns the page until its next safepoint. */
 l_sinline void chargetaskslots (lua_State *L, LuaAllocPage *page, size_t bytes,
-                                 unsigned count, int table) {
-  if (table && !page->task_dirty) {
+                                 unsigned count, int bitmap) {
+  if (bitmap && !page->task_dirty) {
     page->task_dirty = 1;
     page->dirty_next = L->task_young_pages;
     L->task_young_pages = page;
@@ -1164,7 +1176,7 @@ l_sinline void chargetaskslots (lua_State *L, LuaAllocPage *page, size_t bytes,
 }
 
 l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
-                               int table) {
+                               int bitmap) {
   LuaAllocBlock *block = page->local;
   unsigned slot;
   if (block != NULL) {
@@ -1177,27 +1189,31 @@ l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
   }
   __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
                     __ATOMIC_RELAXED);
-  if (table) {
+  if (bitmap) {
     uint64_t bit = UINT64_C(1) << (slot % 64);
     lua_assert(!(page->trace_slots[slot / 64] & bit));
     page->trace_slots[slot / 64] |= bit;
     luaMP_taskbits(page)->young[slot / 64] |= bit;
   }
-  chargetaskslots(L, page, size, 1, table);
+  chargetaskslots(L, page, size, 1, bitmap);
   return block + 1;
 }
 
 static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
-                          unsigned pool, int refill, int table) {
+                          unsigned pool, int refill, int bitmap) {
   unsigned index = taskpageindex(pool);
   LuaAllocPage *page = L->task_alloc_pages[index];
   if (!taskpageavailable(page)) {
-    size_t bytes, minimum = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits) +
-      2 * (sizeof(LuaAllocBlock) + blockbytes + slotmetadata(blockbytes, pool));
+    size_t slotbytes = sizeof(LuaAllocBlock) + blockbytes +
+      slotmetadata(blockbytes, pool);
+    size_t header = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits);
+    size_t bytes, minimum = header + 2 * slotbytes;
     if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
     if (!refill) return NULL;
     bytes = page == NULL ? LUA_ALLOC_PAGE_MAX / 8 : page->bytes * 2;
     bytes = limitpage(G(L), bytes, minimum);
+    if (bitmap && bytes > header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS)
+      bytes = header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS;
     if (!luaC_taskpagefits(L, bytes)) {
       luaC_sealtask(L);
       return NULL;
@@ -1221,7 +1237,7 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     L->task_pages = L->task_alloc_pages[index] = page;
     L->task_page_bytes += bytes;
   }
-  return taketaskslot(L, page, size, table);
+  return taketaskslot(L, page, size, bitmap);
 }
 
 void *luaM_trytasktable (lua_State *L, size_t size, int refill) {
@@ -1277,7 +1293,7 @@ unsigned luaM_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
 
 void *luaM_trytaskstring (lua_State *L, size_t size, int refill) {
   unsigned pool = luaMP_sizeclass(size);
-  return trytaskpage(L, size, cast_uint(luaMP_binbytes(pool)), pool, refill, 0);
+  return trytaskpage(L, size, cast_uint(luaMP_binbytes(pool)), pool, refill, 1);
 }
 
 static void abandonpage (lua_State *L, unsigned pool) {

@@ -19,7 +19,7 @@
 #define TASK_NURSERY_BYTES (2u * 1024 * 1024)
 #define TASK_NURSERY_START (128u * 1024)
 #define TASK_MATURE_BYTES (192u * 1024 * 1024)
-/* Only page-backed tables can publish their headers in bulk. */
+/* Bound objects that need individual publication outside private pages. */
 #define TASK_UNPAGED_BYTES (48u * 1024 * 1024)
 #define TASK_YOUNG_BYTES (4 * TASK_NURSERY_START)
 #define TASK_MATURE_START (TASK_NURSERY_BYTES - TASK_YOUNG_BYTES)
@@ -231,6 +231,24 @@ unsigned luaC_trytasktablerun (lua_State *L, unsigned count, LuaTableRun *run) {
   return count;
 }
 
+GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
+  GCObject *object;
+  if (size > LUA_ALLOC_MAX || L->task_owner == NULL ||
+      !nurseryopen(L) || !taskspace(L, size) ||
+      (refill && luaW_iscollector(L))) return NULL;
+  object = luaM_trytaskstring(L, size, refill);
+  if (object == NULL) return NULL;
+  object->tt = LUA_VLNGSTR;
+  object->next = NULL;
+  setmarked(object, luaC_newmark(G(L)));
+  gco2ts(object)->extra = LSTR_TASK | LSTR_TASKPAGE;
+  L->task_string = gco2ts(object);
+  if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
+  charge(L, size);
+  L->task_live_bytes += size;
+  return object;
+}
+
 int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
   int table = o->tt == LUA_VTABLE;
   LuaAllocPage *allocation = luaMP_page(cast(LuaAllocBlock *, o) - 1);
@@ -247,7 +265,11 @@ int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
   if (table)
     gco2t(o)->gcstate = page ? LUA_TASK_PAGE_STATE : NURSERY_TAG | NURSERY_TASK;
   else if (o->tt == LUA_VUSERDATA) gco2u(o)->task_flags = TASK_UDATA;
-  else gco2ts(o)->extra = LSTR_TASK;
+  else {
+    lua_assert(!page);
+    gco2ts(o)->extra = LSTR_TASK;
+    L->task_string = gco2ts(o);
+  }
   if (!page || !table) {
     luaC_allocnext(o) = L->task_objects;
     L->task_objects = o;
@@ -267,12 +289,33 @@ static LuaAllocPage *detachtaskpages (lua_State *thread) {
   return pages;
 }
 
+/* The allocating task still owns these slots. Initialize the shared mark
+** before adoption exposes the page to the shared sweep. */
+static void sealtaskstrings (LuaAllocPage *page, lu_byte mark) {
+  unsigned word, words = (page->virgin + 63) / 64;
+  for (word = 0; word < words; ++word) {
+    uint64_t slots = page->trace_slots[word];
+    while (slots != 0) {
+      unsigned slot = word * 64 + cast_uint(__builtin_ctzll(slots));
+      GCObject *object = cast(GCObject *, luaMP_slotblock(page, slot) + 1);
+      if (object->tt == LUA_VLNGSTR) {
+        TString *string = gco2ts(object);
+        setmarked(object, mark);
+        __atomic_fetch_and(&string->extra, cast_byte(~(LSTR_TASK | LSTR_TASKPAGE)),
+                           __ATOMIC_RELEASE);
+      }
+      slots &= slots - 1;
+    }
+  }
+}
+
 static void sealtaskpages (lua_State *L, lua_State *thread, lu_byte mark,
                            uint64_t epoch) {
   LuaAllocPage *page = detachtaskpages(thread);
   while (page != NULL) {
     LuaAllocPage *next = page->next;
     page->dirty_next = NULL;
+    if (page->pool < LUA_ALLOC_TABLE_POOL) sealtaskstrings(page, mark);
     luaM_adopttaskpage(L, page, epoch, mark);
     page = next;
   }
@@ -359,6 +402,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
   if (strings != NULL) luaC_publishobjects(L, strings, tail);
   sealtaskpages(L, thread, mark, epoch);
   thread->task_objects = NULL;
+  thread->task_string = NULL;
   thread->task_old_objects = NULL;
   thread->task_remembered = obj2gco(thread);
   thread->task_old_bytes = 0;
@@ -483,8 +527,15 @@ static void remembertarget (lua_State *L, GCObject *value) {
   }
   else if (value->tt == LUA_VUSERDATA)
     old = (gco2u(value)->task_flags & TASK_UDATA_OLD) != 0;
-  else old = (__atomic_load_n(&gco2ts(value)->extra, __ATOMIC_RELAXED) &
-              LSTR_TASKOLD) != 0;
+  else {
+    lu_byte flags = __atomic_load_n(&gco2ts(value)->extra, __ATOMIC_RELAXED);
+    if (flags & LSTR_TASKPAGE) {
+      const LuaAllocBlock *block = cast(const LuaAllocBlock *, value) - 1;
+      LuaAllocPage *page = luaMP_page(block);
+      old = taskslotold(page, luaMP_slotindex(page, block));
+    }
+    else old = (flags & LSTR_TASKOLD) != 0;
+  }
   if (old) return;
   value->next = L->task_remembered;
   L->task_remembered = value;
@@ -744,6 +795,7 @@ void luaC_endtask (lua_State *L) {
   pages = detachtaskpages(L);
   pacenursery(L, 0);
   L->task_objects = NULL;
+  L->task_string = NULL;
   L->task_old_objects = NULL;
   L->task_remembered = obj2gco(L);
   L->task_old_bytes = 0;
@@ -757,6 +809,16 @@ void luaC_endtask (lua_State *L) {
   luaM_flushdebt(L);
 }
 
+l_sinline int marktaskslot (LuaAllocPage *page, unsigned slot,
+                            NurseryScan scan) {
+  uint64_t bit = UINT64_C(1) << (slot % 64);
+  uint64_t *live = &luaMP_taskbits(page)->live[slot / 64];
+  if ((scan == NURSERY_TASK_YOUNG && taskslotold(page, slot)) ||
+      (*live & bit)) return 0;
+  *live |= bit;
+  return 1;
+}
+
 l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
                             NurseryScan scan) {
   if (object->tt == LUA_VTABLE) {
@@ -766,15 +828,8 @@ l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
         (state & LUA_TASK_PAGE_STATE) == LUA_TASK_PAGE_STATE) {
       const LuaAllocBlock *block = cast(const LuaAllocBlock *, t) - 1;
       LuaAllocPage *page = luaMP_page(block);
-      unsigned slot;
-      uint64_t *live, bit;
       if (!luaMP_taskprivate(page)) return 0;
-      slot = luaMP_slotindex(page, block);
-      if (scan == NURSERY_TASK_YOUNG && taskslotold(page, slot)) return 1;
-      bit = UINT64_C(1) << (slot % 64);
-      live = &luaMP_taskbits(page)->live[slot / 64];
-      if (*live & bit) return 1;
-      *live |= bit;
+      if (!marktaskslot(page, luaMP_slotindex(page, block), scan)) return 1;
     }
     else {
       if (scan == NURSERY_CONSTRUCTION ? !luaC_nurserytable(L, t)
@@ -810,6 +865,12 @@ l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
     s = gco2ts(object);
     flags = __atomic_load_n(&s->extra, __ATOMIC_RELAXED);
     if (!(flags & LSTR_TASK)) return 0;
+    if (flags & LSTR_TASKPAGE) {
+      const LuaAllocBlock *block = cast(const LuaAllocBlock *, s) - 1;
+      LuaAllocPage *page = luaMP_page(block);
+      marktaskslot(page, luaMP_slotindex(page, block), scan);
+      return 1;
+    }
     if (scan == NURSERY_TASK_YOUNG && (flags & LSTR_TASKOLD)) return 1;
     if (!(flags & LSTR_TASKLIVE))
       __atomic_store_n(&s->extra, flags | LSTR_TASKLIVE, __ATOMIC_RELAXED);
@@ -1051,33 +1112,67 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
     LuaAllocPage *next = young ? page->dirty_next : page->next;
     LuaTaskPageBits *bits = luaMP_taskbits(page);
     uint64_t *leafmarks = luaMP_leafmarks(page);
-    unsigned word;
+    uint64_t retired[LUA_PAGE_TRACE_WORDS], remaining = 0;
+    unsigned word, words = (page->virgin + 63) / 64;
+    unsigned count = 0;
+    size_t bytes = 0;
+    LuaAllocBlock *first = NULL, *last = NULL;
     if (page->pool >= LUA_ALLOC_USERDATA_POOL) {
       page = next;
       continue;
     }
     page->task_dirty = 0;
-    for (word = 0; word < LUA_PAGE_TRACE_WORDS; word++) {
+    for (word = 0; word < words; word++) {
       uint64_t live = bits->live[word] | (young ? bits->remembered[word] : 0);
       uint64_t youngslots = bits->young[word];
       uint64_t slots = (young ? youngslots : page->trace_slots[word]) & ~live;
       bits->young[word] = bits->live[word] = 0;
       bits->remembered[word] = 0;
       page->trace_slots[word] &= ~slots;
+      remaining |= page->trace_slots[word];
+      retired[word] = slots;
       if (slots != 0 && leafmarks != NULL) leafmarks[word] &= ~slots;
+    }
+    if (remaining == 0 && !page->task_backing && page->used != 0) {
+      reclaimed += luaM_resetemptypage(L, page);
+      page = next;
+      continue;
+    }
+    for (word = 0; word < words; ++word) {
+      uint64_t slots = retired[word];
       while (slots != 0) {
         unsigned bit = cast_uint(__builtin_ctzll(slots));
         LuaAllocBlock *block = luaMP_slotblock(page, word * 64 + bit);
-        Table *table = cast(Table *, block + 1);
+        GCObject *object = cast(GCObject *, block + 1);
         slots &= slots - 1;
         /* A backing-buffer free can permit publication of this page. */
         __atomic_store_n(&block->block.page, cast(uintptr_t, page),
                           __ATOMIC_RELAXED);
-        reclaimed += page->task_backing ? luaH_size(table, table)
-                       : sizeof(*table) + table->inline_bytes;
-        table->next = *dead;
-        *dead = obj2gco(table);
+        if (object->tt == LUA_VTABLE && page->task_backing) {
+          Table *table = gco2t(object);
+          reclaimed += luaH_size(table, table);
+          object->next = *dead;
+          *dead = object;
+        }
+        else {
+          if (object->tt == LUA_VTABLE)
+            bytes += sizeof(Table) + gco2t(object)->inline_bytes;
+          else {
+            TString *string = gco2ts(object);
+            lua_assert(object->tt == LUA_VLNGSTR && (string->extra & LSTR_TASKPAGE));
+            bytes += string->shrlen == LSTRREG ? sizestrreg(string->lnglen)
+                                             : luaS_size(string);
+          }
+          if (last == NULL) last = block;
+          block->block.link.next = first;
+          first = block;
+          count++;
+        }
       }
+    }
+    if (count != 0) {
+      luaM_freeobjectbatch(L, page, first, last, count, cast(l_mem, bytes), 1);
+      reclaimed += bytes;
     }
     page = next;
   }
@@ -1176,7 +1271,10 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
     o->next = dead;
     dead = o;
   }
-  if (task) *finalizers = NULL;
+  if (task) {
+    L->task_string = NULL;
+    *finalizers = NULL;
+  }
   if (task) {
     lua_assert(reclaimed <= L->task_live_bytes);
     bytes = L->task_live_bytes - reclaimed;
@@ -1190,7 +1288,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
       L->task_objects = finalizing;
     }
   }
-  if (dead == NULL) return bytes;
+  if (dead == NULL && reclaimed == 0) return bytes;
   /* A later safepoint can widen top. Discard stale registers before freeing
   ** any of their referents, including frees that release admission. */
   for (slot = L->top.p; slot < L->stack_last.p + EXTRA_STACK; slot++)

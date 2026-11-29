@@ -193,6 +193,7 @@ LUAI_FUNC void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill);
 LUAI_FUNC void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page,
                                  uint64_t epoch, lu_byte mark);
 LUAI_FUNC void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page);
+LUAI_FUNC size_t luaM_resetemptypage (lua_State *L, LuaAllocPage *page);
 LUAI_FUNC void luaM_trimtaskpages (lua_State *L);
 /* The caller holds the page's pool mutex throughout the short lease. */
 LUAI_FUNC int luaMC_borrow (lua_State *L, struct LuaAllocationCache *cache,

@@ -2,6 +2,7 @@
 #include "lapi.h"
 #include "lauxlib.h"
 #include "ljit.h"
+#include "lmempage.h"
 #include "lscheduler.h"
 #include "ltable.h"
 #include "ltableaccess.h"
@@ -40,6 +41,16 @@ static struct {
 } new_rows;
 static unsigned nursery_batches, nursery_batch_polls, nursery_crossings;
 static unsigned nursery_remembered_edits;
+static lua_State *string_task;
+static unsigned string_page_resets;
+
+size_t __real_luaM_resetemptypage(lua_State *, LuaAllocPage *);
+size_t __wrap_luaM_resetemptypage(lua_State *L, LuaAllocPage *page) {
+  if (L == string_task && page->pool < LUA_ALLOC_TABLE_POOL)
+    ++string_page_resets;
+  return __real_luaM_resetemptypage(L, page);
+}
+
 static struct {
   lua_State *writer;
   lua_Integer missed, resumed;
@@ -1985,6 +1996,62 @@ static void check_native_results(lua_State *L) {
   require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
 }
 
+static int produce_native_string(lua_State *L) {
+  unsigned number = (unsigned)luaL_checkinteger(L, 1);
+  char data[82];
+  size_t size = 80 + number % 3;
+  memset(data, 'x', size);
+  data[0] = (char)(number & 255u);
+  lua_pushlstring(L, data, size);
+  return 1;
+}
+
+static void check_native_string_pages(lua_State *L) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  int status, results, sink;
+  lua_State *child;
+  lua_newtable(L);
+  sink = lua_gettop(L);
+  child = lua_newthread(L);
+  require(luaL_loadstring(child, "local produce,sink=...; "
+                                 "local first=produce(17); "
+                                 "local small=string.pack('<I4', 123456); "
+                                 "for i=1,16000 do "
+                                 "  local s=produce(i); "
+                                 "  assert(#s==80+i%3 and s:byte()==i%256); "
+                                 "  local p=string.pack('<I4', i); "
+                                 "  assert(string.unpack('<I4', p)==i); "
+                                 "end; "
+                                 "assert(#first==82 and first:byte()==17); "
+                                 "assert(string.unpack('<I4', small)==123456); "
+                                 "sink.first=first; sink.small=small; "
+                                 "return first") == LUA_OK);
+  lua_pushcfunction(child, produce_native_string);
+  lua_pushvalue(L, sink);
+  lua_xmove(L, child, 1);
+  string_task = child;
+  string_page_resets = 0;
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  require(luaSC_submit(&scheduler, &task, child, 2) == 0);
+  lua_pop(L, 1);
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1 && string_page_resets != 0);
+  string_task = NULL;
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(L, sink, "first") == LUA_TSTRING);
+  require(lua_rawequal(L, -1, -2));
+  require(lua_rawlen(L, -1) == 82 && lua_tostring(L, -1)[0] == 17);
+  require(lua_getfield(L, sink, "small") == LUA_TSTRING);
+  require(lua_rawlen(L, -1) == 4 &&
+          memcmp(lua_tostring(L, -1), "\x40\xe2\x01\x00", 4) == 0);
+  lua_settop(L, sink - 1);
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
 static void check_native_calls(lua_State *L) {
   static const lua_Integer expected_sum = 700 * 701 / 2;
   const LClosure *closure;
@@ -2268,6 +2335,7 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "native_results_incremental") == 0 ? LUA_GCINC
                                                                  : LUA_GCGEN);
     check_native_results(L);
+    check_native_string_pages(L);
   } else
     check_serial(L);
   lua_close(L);

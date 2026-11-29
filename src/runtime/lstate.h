@@ -476,6 +476,7 @@ struct lua_State {
   LuaStringCache *strcache;  /* weak API string cache, allocated on first use */
   LuaAllocationCache allocation;
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
+  TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;
   unsigned task_finalizable;
   uintptr_t task_root_inline[LUA_TASK_INLINE_ROOTS];

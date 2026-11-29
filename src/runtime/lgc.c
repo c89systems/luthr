@@ -489,23 +489,6 @@ GCObject *luaC_newtable (lua_State *L, size_t size, int tasklocal) {
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
 }
 
-GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
-  GCObject *object;
-  if (L->task_owner == NULL || !luaC_tasktableeligible(L, size) ||
-      (refill && luaW_iscollector(L))) return NULL;
-  object = luaM_trytaskstring(L, size, refill);
-  if (object != NULL) {
-    int owned;
-    object->tt = LUA_VLNGSTR;
-    object->next = NULL;
-    setmarked(object, luaC_newmark(G(L)));
-    owned = luaC_taskallocate(L, object, size);
-    lua_assert(owned);
-    UNUSED(owned);
-  }
-  return object;
-}
-
 GCObject *luaC_newresultstring (lua_State *L, size_t size) {
   if (size <= LUA_ALLOC_MAX) {
     GCObject *object = luaC_trytaskstring(L, size, 1);
