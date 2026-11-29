@@ -63,17 +63,20 @@ scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 
 ### Embedded temperature monitor
 
-A C host exposes a temperature stream through a built-in `sensor` module. The
-Lua application defines the sampling and alarm logic and runs an operator
-console in the same VM. Operators can query the running average and change the
-alarm threshold while the sampler is blocked in `sensor.read()`. The sampler
-continues to process readings and emit alarms while the console waits for input.
+A C host owns the temperature stream and the alarm output. It exposes both as
+native modules that the Lua application composes into a monitoring service.
+The application processes readings, reports alarms, and serves an operator
+console. Operators can query the running average and change the threshold
+while `sensor.read()` is blocked in `fscanf`. While the console is blocked
+waiting for commands, the sampler can keep processing readings and call
+`alarms.emit()` through the host's reporting binding.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
 
 ```lua
 local sensor = require "sensor"
+local alarms = require "alarms"
 local latest = { count = 0, sum = 0 }
 local limit = 80
 
@@ -83,7 +86,7 @@ local function sample()
   for temperature in sensor.read do
     latest = { count = latest.count + 1, sum = latest.sum + temperature }
     if temperature >= limit then
-      print(("temperature alert: %.1f C"):format(temperature))
+      alarms.emit(("temperature alert: %.1f C"):format(temperature))
     end
   end
 end
@@ -112,9 +115,10 @@ end
 return sample, console
 ```
 
-Save the host as `monitor.c`. It owns the stream and VM and submits the two
-Lua entry points as tasks. Both tasks share one Lua execution slot. Two native
-call permits let one task enter C while the other is blocked there.
+Save the host as `monitor.c`. It registers the device and reporting bindings,
+loads the application, and submits its two Lua entry points as tasks. Both
+tasks share one Lua execution slot. Two native call permits let one task
+enter C while the other is blocked there.
 
 ```c
 #include <lauxlib.h>
@@ -141,6 +145,21 @@ static int read_sample(lua_State *L) {
   if (scanned != 1)
     return luaL_error(L, "expected a temperature reading");
   lua_pushnumber(L, (lua_Number)temperature);
+  return 1;
+}
+
+static int emit_alarm(lua_State *L) {
+  const char *message = luaL_checkstring(L, 1);
+  if (fprintf(stderr, "%s\n", message) < 0)
+    return luaL_error(L, "alarm write failed");
+  return 0;
+}
+
+static int open_alarms(lua_State *L) {
+  static const luaL_Reg functions[] = {
+    {"emit", emit_alarm}, {NULL, NULL}
+  };
+  luaL_newlib(L, functions);
   return 1;
 }
 
@@ -194,6 +213,8 @@ int main(int argc, char **argv) {
   lua_setfield(vm, -2, "read");
   lua_setfield(vm, -2, "sensor");
   lua_pop(vm, 1);
+  luaL_requiref(vm, "alarms", open_alarms, 0);
+  lua_pop(vm, 1);
 
   if (luaL_loadfile(vm, "monitor.lua") != LUA_OK ||
       lua_pcall(vm, 0, 2, 0) != LUA_OK) {
@@ -243,11 +264,11 @@ it open. Before sending any readings, enter `status` and `limit 75` in the
 monitor terminal. The console responds with `waiting for samples` and
 `alert threshold: 75.0 C` while the sampler waits for its first reading.
 
-Enter `24` and `77` on separate lines in the producer terminal. The monitor
-prints `temperature alert: 77.0 C` using the new threshold while the console
-waits for input. Enter `status` again to see `2 samples, average 50.5 C` with the
-stream still open. Close the producer with Ctrl-D, then close the monitor
-console with Ctrl-D.
+Enter `24` and `77` on separate lines in the producer terminal. The Lua sampler
+calls the host's alarm binding using the new threshold, and the host writes
+`temperature alert: 77.0 C` to stderr while the console waits for input. Enter
+`status` again to see `2 samples, average 50.5 C` with the stream still open.
+Close the producer with Ctrl-D, then close the monitor console with Ctrl-D.
 
 Luthr can run either task on the single managed execution slot while the other
 is blocked in C. On one OS thread, standard Lua coroutines can only switch
