@@ -419,7 +419,7 @@ static lua_Unsigned findindex (lua_State *L, Table *t, TValue *key,
       integers = luaH_partintegers(t, *part);
       if (ttisinteger(key)) {
         if (integers != NULL && integers->size != 0 &&
-            luaH_intkey(integers->base, ivalue(key))) {
+            luaH_intkey(directory->intbase, ivalue(key))) {
           if (!intcursor(integers, ivalue(key), &i))
             luaG_runerror(L, "invalid key to 'next'");
           return asize + capacity + i + 1;
@@ -4023,6 +4023,42 @@ static void growinthash (lua_State *L, LuaHashPart *part, LuaIntHash **map,
   }
 }
 
+/* Choose a direct directory when the populated span fits a bounded fraction
+** of its leaves' backing storage. Compute ranks relative to the signed
+** 32-bit key window, which can cross zero in unsigned coordinates. */
+static unsigned intdirectorygrowth (const LuaIntHash *root, lua_Integer key,
+                                     lua_Unsigned *base, unsigned *flags) {
+  unsigned shift = luaH_intpageshift(root);
+  lua_Unsigned origin = luaH_intbase(key) - (UINT64_C(1) << 31);
+  unsigned rank = cast_uint((luaH_intleafbase(root, key) - origin) >> shift);
+  unsigned first = rank, last = rank;
+  lua_Unsigned cells = 0;
+  unsigned capacity;
+  *flags = root->flags & ~LUA_INT_DIRECT_DIRECTORY;
+  if (root->size == 0) return 8;
+  for (unsigned i = 0; i < root->size; ++i) {
+    const LuaIntHash *leaf = luaH_intpageat(root, i);
+    if (leaf != NULL) {
+      unsigned group = cast_uint((leaf->base - origin) >> shift);
+      if (group < first) first = group;
+      if (group > last) last = group;
+      cells += leaf->size;
+    }
+  }
+  capacity = twoto(luaO_ceillog2(last - first + 1));
+  if (capacity <= MAXHSIZE / LUA_INT_PAGE_SIZE &&
+      capacity <= cells / 4 &&
+      capacity <= 2 * LUA_HASH_SHARDS * cast(lua_Unsigned, root->used + 1)) {
+    /* Leave headroom on the side where the new groups are appearing. */
+    if (rank == first && last + 1 >= capacity) first = last + 1 - capacity;
+    *base = origin + (cast(lua_Unsigned, first) << shift);
+    *flags |= LUA_INT_DIRECT_DIRECTORY;
+    return capacity;
+  }
+  capacity = twoto(luaO_ceillog2(2 * (root->used + 1)));
+  return capacity < 8 ? 8 : capacity;
+}
+
 /* Only installation and page-image replacement take the partition claim.
 ** Growing the directory moves pointers, leaving old readers and CAS
 ** writers on the same cell images. */
@@ -4031,11 +4067,14 @@ static int addintleaf (const Table *table, LuaHashPart *part, LuaIntHash **map,
                        unsigned index, lua_Integer key, unsigned wide,
                        LuaHashGrowth *growth, LuaPartSize *needed) {
   unsigned format = root->flags & LUA_INT_RANGE ? LUA_INT_RANGE : LUA_INT_PAGE;
-  int resize = root->used >= root->size - root->size / 4;
+  int resize = (root->flags & LUA_INT_DIRECT_DIRECTORY) ? index == root->size :
+    root->used >= root->size - root->size / 4;
   unsigned hint = !resize && format == LUA_INT_RANGE ?
     luaH_intstridehint(luaH_hashdir(table->node)->intbase, key) : 0;
-  unsigned capacity = resize && root->size != 0 ? root->size * 2 : intleafcapacity(hint);
-  unsigned flags = resize ? root->flags : format | wide;
+  lua_Unsigned base = luaH_intbase(key);
+  unsigned flags = format | wide;
+  unsigned capacity = resize ? intdirectorygrowth(root, key, &base, &flags) :
+    intleafcapacity(hint);
   LuaIntHash *next;
   uint64_t revision;
   if (growth == NULL || (next = growth->integers) == NULL ||
@@ -4048,13 +4087,14 @@ static int addintleaf (const Table *table, LuaHashPart *part, LuaIntHash **map,
   __atomic_store_n(&part->version, revision + 1, __ATOMIC_RELEASE);
   if (resize) {
     unsigned i;
-    next->base = luaH_intbase(key);
+    next->base = base;
     next->used = root->used;
     for (i = 0; i < root->size; ++i) {
       LuaIntHash *page = luaH_intpageat(root, i);
       if (page != NULL) {
         LuaIntHash *entry;
         unsigned target = luaH_intpagebucket(next, page->base, &entry);
+        lua_assert(target < next->size && entry == NULL);
         next->slots[target] = intpageaddress(page);
       }
     }
@@ -6741,8 +6781,8 @@ int luaH_hashresume (Table *t, const LuaHashDirectory *dir, const TValue *key,
       return 1;
     }
   }
-  if (cursor->integers != NULL && cursor->integers->size != 0 && ttisinteger(key) &&
-      luaH_intkey(cursor->integers->base, ivalue(key))) {
+  if (dir != NULL && cursor->integers != NULL && cursor->integers->size != 0 &&
+      ttisinteger(key) && luaH_intkey(dir->intbase, ivalue(key))) {
     lua_Unsigned offset;
     if (!intcursor(cursor->integers, ivalue(key), &offset) ||
         !samepartversion(t, layout, cursor->part, cursor->version)) return 0;

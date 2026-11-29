@@ -295,14 +295,14 @@ enum {
 ** keys can use pages, whose cells use the same encoding. */
 enum {
   LUA_INT_WIDE = 1, LUA_INT_PAGE = 2, LUA_INT_DIRECTORY = 4,
-  LUA_INT_RANGE = 8
+  LUA_INT_RANGE = 8, LUA_INT_DIRECT_DIRECTORY = 16
 };
 typedef struct LuaIntHash {
   unsigned size;
   unsigned used;
   unsigned flags;
   unsigned first;  /* direct rank, range suffix, or LUA_IHASH_PROBED */
-  lua_Unsigned base;  /* the key window, or the aligned key of a page */
+  lua_Unsigned base;  /* key window or start of a direct directory or leaf */
   uint64_t slots[];
 } LuaIntHash;
 
@@ -454,6 +454,10 @@ l_sinline LuaIntHash *luaH_intpageat (const LuaIntHash *root, unsigned i) {
     __atomic_load_n(&root->slots[i], __ATOMIC_ACQUIRE)));
 }
 
+l_sinline unsigned luaH_intpageshift (const LuaIntHash *root) {
+  return root->flags & LUA_INT_RANGE ? LUA_INT_RANGE_SHIFT : LUA_SPARSE_SHARD_SHIFT;
+}
+
 l_sinline unsigned luaH_intpagehome (const LuaIntHash *root, lua_Unsigned base) {
   uint64_t group = base >> LUA_SPARSE_SHARD_SHIFT;
   group ^= group >> 21;
@@ -465,6 +469,11 @@ l_sinline unsigned luaH_intpagehome (const LuaIntHash *root, lua_Unsigned base) 
 ** partition owner can install or replace a page. Readers retain the image. */
 l_sinline unsigned luaH_intpagebucket (const LuaIntHash *root, lua_Unsigned base,
                                        LuaIntHash **page) {
+  if (root->flags & LUA_INT_DIRECT_DIRECTORY) {
+    lua_Unsigned index = (base - root->base) >> luaH_intpageshift(root);
+    *page = index < root->size ? luaH_intpageat(root, cast_uint(index)) : NULL;
+    return index < root->size ? cast_uint(index) : root->size;
+  }
   unsigned i = luaH_intpagehome(root, base);
   for (;;) {
     *page = luaH_intpageat(root, i);

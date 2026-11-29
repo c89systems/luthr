@@ -1261,6 +1261,38 @@ static void check_integer_keys(lua_State *L, int count, lua_Integer stride) {
   }
   table = (Table *)lua_topointer(L, index);
   require(luaH_hashparts(table) == LUA_HASH_PARTS);
+  if (stride == 1) {
+    lua_Integer anchor = -count;
+    lua_Integer outlier = -((lua_Integer)1 << 28);
+    unsigned lane = partition(anchor);
+    LuaIntHash *root = luaH_partintegers(table, lane);
+    LuaIntHash *leaf = luaH_intleaf(root, anchor);
+    int visited = 0;
+    require(root->flags & LUA_INT_DIRECT_DIRECTORY);
+    require(leaf != NULL);
+    lua_pushnil(L);
+    while (lua_next(L, index) != 0) {
+      require(lua_tointeger(L, -1) == -lua_tointeger(L, -2));
+      lua_pop(L, 1);
+      ++visited;
+    }
+    require(visited == count);
+
+    while (partition(outlier) != lane)
+      outlier -= LUA_INT_PAGE_SIZE;
+    reject_at(L, index, outlier, 1);
+    require(luaH_partintegers(table, lane) == root);
+    lua_pushinteger(L, 123);
+    lua_rawseti(L, index, outlier);
+    root = luaH_partintegers(table, lane);
+    require((root->flags & (LUA_INT_DIRECTORY | LUA_INT_DIRECT_DIRECTORY)) ==
+            LUA_INT_DIRECTORY);
+    require(luaH_intleaf(root, anchor) == leaf);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_rawgeti(L, index, outlier) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 123);
+    lua_pop(L, 1);
+  }
   /* A dense shard of regularly spaced keys should avoid long chains. */
   for (unsigned part = 1; part < LUA_HASH_PARTS; ++part) {
     const Node *nodes = luaH_hashnodes(table, part);
