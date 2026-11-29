@@ -63,13 +63,16 @@ scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 
 ### Equipment monitor
 
-The C host exposes motor and coolant temperature streams and an alarm sink
-through a native module. The Lua application computes running averages,
-raises alarms, and handles operator commands and threshold changes.
+This application monitors two temperature feeds and provides an operator
+console. The C host opens the feeds and exposes their blocking reads and an
+alarm sink as a Lua module. Lua implements the sampling loops, running
+averages, alarm thresholds, and console commands.
 
-When the coolant task blocks in `fscanf`, Luthr releases its Lua execution
-slot so the motor task and operator console can keep running. In standard Lua,
-coroutines on the same OS thread wait for the blocking call to return.
+The example runs with one Lua execution slot. While the coolant sampler is
+blocked in the module's `fscanf` call, the motor sampler can process readings
+and the console can accept commands. Luthr releases the slot during the C
+call. With upstream Lua coroutines on a single OS thread, the same blocking
+call occupies the thread until it returns.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
@@ -265,14 +268,18 @@ mkfifo motor.fifo coolant.fifo
 ```
 
 From two more terminals in the same directory, run `cat > motor.fifo` and
-`cat > coolant.fifo` and keep both open. Enter `status` and `limit motor 75`
-in the monitor terminal. The console reports that both sensors are waiting
-for samples, then prints `motor threshold: 75.0 C`.
+`cat > coolant.fifo`. Keep both writers open. Leave the coolant writer idle
+through the first three steps.
 
-Enter `68` and `77` on separate lines in the motor producer terminal. Leave
-the coolant producer idle. The monitor prints `motor alarm: 77.0 C` while
-the coolant read and the console input are pending. Enter `status` to see
-`motor: 2 samples, average 72.5 C` and `coolant: waiting for samples`.
+1. In the monitor console, enter `limit motor 75`. It prints
+   `motor threshold: 75.0 C` while both samplers wait for input.
+2. In the motor producer terminal, enter `68` and `77` on separate lines.
+   The monitor prints `motor alarm: 77.0 C` while the coolant read is pending.
+3. In the console, enter `status`. It reports
+   `motor: 2 samples, average 72.5 C` and `coolant: waiting for samples`.
+4. In the coolant producer terminal, enter `98`. The monitor prints
+   `coolant alarm: 98.0 C`. Run `status` again to see the coolant average.
+
 Close both producers and the monitor console with Ctrl-D to exit.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
