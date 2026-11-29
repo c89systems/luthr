@@ -1,13 +1,14 @@
 # Luthr
 
-Luthr is a free-threaded Lua 5.5.1 runtime for parallel coroutine execution
-within a single VM. Its M:N scheduler multiplexes tasks across a bounded pool of
-OS-thread carriers, with run queues and allocation caches local to execution
-slots. The garbage collector performs concurrent tracing and sweeping in both
-incremental and generational modes, with synchronization at phase boundaries.
-The VM uses versioned table storage, shared upvalue cells and guarded native
-compilation of bytecode loops. Blocking C calls retain carrier affinity while
-releasing managed execution slots.
+Luthr is a free-threaded Lua 5.5.1 runtime that executes coroutines in parallel
+on a shared heap. Its work-stealing M:N scheduler multiplexes tasks across OS
+threads. Blocking C calls retain thread affinity while releasing managed
+execution slots. The garbage collector uses concurrent mark-and-sweep in both
+incremental and generational modes, with write barriers to track references
+and safepoint handshakes for root publication and phase transitions. The
+runtime uses slot-local allocation caches, versioned table storage, and stable
+shared upvalue cells. The VM interprets portable Lua bytecode and JIT-compiles
+eligible loops to x86-64 machine code with guards on types and shared storage.
 
 Luthr provides the Lua language, standard libraries, native C API and bytecode
 format, plus a C89 SDK for embedding.
