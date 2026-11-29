@@ -756,26 +756,15 @@ static int trypreload (lua_State *L, LuaNativeRoot *roots) {
 }
 #endif
 
-/* Take the caller's stack ownership through a successful search. */
-static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
-  lua_Unsigned i;
+/* Calls to arbitrary searchers and diagnostic construction use the live
+** rooted searcher table. The caller has already sampled the first entry. */
+static void __attribute__((noinline)) searchloaders (
+    lua_State *L, LuaNativeRoot *roots, const char *name, int top) {
+  lua_Unsigned i = 1;
   unsigned work = 0;
-  int top;
   int hasmessage = 0;
   luaL_Buffer msg;  /* to build error message */
-  top = cast_int(L->top.p - (L->ci->func.p + 1));
-  getfieldroot(L, &roots[RPACKAGE], packagekey(L, LUA_PACKAGE_SEARCHERS),
-               &roots[RSEARCHERS]);
-  if (l_unlikely(!ttistable(&roots[RSEARCHERS].value))) {
-    lua_unlock(L);
-    luaL_error(L, "'package.searchers' must be a table");
-  }
-  /*  iterate over available searchers to find a loader */
-  for (i = 1; ; i++) {
-    lu_byte tag;
-    tag = luaH_getint(L, hvalue(&roots[RSEARCHERS].value), cast(lua_Integer, i),
-                     &roots[RLOADER].value);
-    if (tagisempty(tag)) setnilvalue(&roots[RLOADER].value);
+  for (;;) {
     if (l_unlikely(ttisnil(&roots[RLOADER].value) || i > LUA_MAXINTEGER)) {
       lua_unlock(L);
       if (!hasmessage) luaL_error(L, "module '%s' not found:", name);
@@ -783,10 +772,6 @@ static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
       luaL_pushresult(&msg);  /* create error message */
       luaL_error(L, "module '%s' not found:%s", name, lua_tostring(L, -1));
     }
-#if !defined(HARDSTACKTESTS)
-    if (i == 1 && trypreload(L, roots))
-      return;
-#endif
     pushroot(L, &roots[RLOADER]);
     pushroot(L, &roots[RKEY]);
     luaD_callnoyield(L, L->top.p - 2, 2);
@@ -820,7 +805,29 @@ static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
     }
     luaQ_work(L, &work);
     lua_lock(L);
+    i++;
+    if (tagisempty(luaH_getint(L, hvalue(&roots[RSEARCHERS].value),
+                               cast(lua_Integer, i), &roots[RLOADER].value)))
+      setnilvalue(&roots[RLOADER].value);
   }
+}
+
+/* Take the caller's stack ownership through a successful search. */
+static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
+  int top = cast_int(L->top.p - (L->ci->func.p + 1));
+  getfieldroot(L, &roots[RPACKAGE], packagekey(L, LUA_PACKAGE_SEARCHERS),
+               &roots[RSEARCHERS]);
+  if (l_unlikely(!ttistable(&roots[RSEARCHERS].value))) {
+    lua_unlock(L);
+    luaL_error(L, "'package.searchers' must be a table");
+  }
+  if (tagisempty(luaH_getint(L, hvalue(&roots[RSEARCHERS].value), 1,
+                             &roots[RLOADER].value)))
+    setnilvalue(&roots[RLOADER].value);
+#if !defined(HARDSTACKTESTS)
+  if (trypreload(L, roots)) return;
+#endif
+  searchloaders(L, roots, name, top);
 }
 
 

@@ -4898,9 +4898,6 @@ l_sinline int storeshortcell (lua_State *L, Table *table, Node *nodes, Node *nod
                               uint64_t replacement, uint64_t layout) {
   LuaHashCell *cell = luaH_hashcell(nodes, node);
   unsigned attempt;
-  if ((layout & LUA_TABLE_SPLIT_VALUES) &&
-      replacepublishedhash(L, table, cell, name, value, replacement, layout))
-    return 1;
   if (!(layout & LUA_TABLE_SPLIT_VALUES) && !luaH_offeratomic(table, layout))
     return 0;
   layout |= LUA_TABLE_SPLIT_VALUES;

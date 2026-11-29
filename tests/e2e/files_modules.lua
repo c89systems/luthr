@@ -170,6 +170,24 @@ assert(not missing and message:find('first searcher declined',1,true)
                    and message:find('second searcher declined',1,true))
 package.searchers=searchers
 
+do
+  local original={}
+  package.searchers=original
+  original[1]=function(name)
+    original[2]=function(next_name)
+      assert(name==next_name)
+      return function() return 42 end, 'updated searcher'
+    end
+    package.searchers={function() error('replacement searcher table') end}
+    collectgarbage('collect')
+    return 'first searcher declined'
+  end
+  local value,source=require('portable_e2e_searcher_update')
+  assert(value==42 and source=='updated searcher')
+  package.searchers=searchers
+  package.loaded.portable_e2e_searcher_update=nil
+end
+
 local name='portable_preload_lookup'
 local original_preload=registry._PRELOAD
 local preload_searcher=searchers[1]
