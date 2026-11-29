@@ -68,6 +68,19 @@ local workloads={
     shared[id]=first
     return sum
   end,
+  chunk_loads=function(id)
+    local sum=0
+    local env={id=id}
+    for i=1,n do
+      local text=assert(load(shared.source,'=parallel','t',env))
+      local binary=assert(load(shared.bytecode,'=parallel','b',env))
+      local t,b=text(i),binary(i)
+      assert(t==i+id and b==t)
+      sum=sum+b-id
+      if (i+id)%37==0 then collectgarbage('collect') end
+    end
+    return sum
+  end,
   protected_scalar=function()
     local sum=0
     local function read(value)
@@ -287,6 +300,9 @@ if kind=='allocation_gc' or kind=='allocation_only' then total=total+n end
 local function prepare()
   if kind=='shared_reads' then
     shared.value=1
+  elseif kind=='chunk_loads' then
+    shared.source='return (...) + id'
+    shared.bytecode=string.dump(assert(load(shared.source,'=parallel','t')),true)
   elseif kind=='small_shared_arrays' then
     shared={}
   elseif kind=='mixed_records' then

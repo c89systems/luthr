@@ -1,3 +1,4 @@
+#include <fenv.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lstate.h>
@@ -427,6 +428,33 @@ static void binary_string_references(lua_State *state) {
       "end");
 }
 
+static void changing_rounding(lua_State *state) {
+  const char *const sources[] = {"return 0.1", "return 1/10"};
+  const int modes[] = {FE_DOWNWARD, FE_UPWARD};
+  int original = fegetround();
+  require(luaL_loadstring(state, "return assert(load(...))()") == LUA_OK);
+  for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+    lua_pushstring(state, sources[i]);
+    for (size_t j = 0; j < sizeof(modes) / sizeof(modes[0]); j++) {
+      lua_Number expected;
+      require(fesetround(modes[j]) == 0);
+      /* Use the uncached C loader as the reference for this FP environment. */
+      require(luaL_loadstring(state, sources[i]) == LUA_OK);
+      require(lua_pcall(state, 0, 1, 0) == LUA_OK);
+      expected = lua_tonumber(state, -1);
+      lua_pop(state, 1);
+      lua_pushvalue(state, -2);
+      lua_pushvalue(state, -2);
+      require(lua_pcall(state, 1, 1, 0) == LUA_OK);
+      require(lua_tonumber(state, -1) == expected);
+      lua_pop(state, 1);
+    }
+    lua_pop(state, 1);
+  }
+  lua_pop(state, 1);
+  require(fesetround(original) == 0);
+}
+
 static void *run(void *context) {
   struct fixture *test = context;
   lua_State *state;
@@ -476,6 +504,7 @@ static void *run(void *context) {
     streamed_tokens(state);
     source_lines(state);
     binary_string_references(state);
+    changing_rounding(state);
   } else if (strstr(test->mode, "errors"))
     execute(
         state,

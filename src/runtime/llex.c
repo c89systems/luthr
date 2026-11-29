@@ -305,6 +305,7 @@ static int read_numeral (LexState *ls, SemInfo *seminfo) {
   }
   else {
     lua_assert(ttisfloat(&obj));
+    ls->z->chunk_source = NULL;  /* decimal locale and floating-point mode */
     seminfo->r = fltvalue(&obj);
     return TK_FLT;
   }

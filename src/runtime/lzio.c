@@ -48,6 +48,7 @@ void luaZ_init (lua_State *L, ZIO *z, lua_Reader reader, void *data, int managed
   z->n = 0;
   z->remaining = 0;
   z->p = NULL;
+  z->chunk_source = z->chunk_name = NULL;
   z->managed = managed;
   z->budget = INPUT_POLL_BYTES;
 }
@@ -56,6 +57,17 @@ void luaZ_initbytes (lua_State *L, ZIO *z, const char *bytes, size_t size) {
   luaZ_init(L, z, NULL, NULL, 0);
   z->remaining = size;
   z->p = bytes;
+}
+
+void luaZ_initstring (lua_State *L, ZIO *z, const TString *source,
+                      const TString *name) {
+  size_t size = tsslen(source);
+  luaZ_initbytes(L, z, getstr(source), size);
+  /* Reuse stays within the loader's existing interval between polls. */
+  if (size < INPUT_POLL_BYTES) {
+    z->chunk_source = source;
+    z->chunk_name = name;
+  }
 }
 
 /* Expose only bytes before the next checkpoint. The checkpoint byte uses

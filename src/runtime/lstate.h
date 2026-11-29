@@ -172,6 +172,13 @@ typedef struct LuaPointerRead {
   TValue value;
 } LuaPointerRead;
 
+typedef struct LuaLoadedChunk {
+  uint64_t epoch;
+  const TString *source;
+  const TString *name;
+  Proto *proto;
+} LuaLoadedChunk;
+
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
   LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS,
@@ -195,6 +202,7 @@ typedef struct LuaStringCache {
   LuaPointerRead pointer;
   LuaResultHistory *results;
   LuaRegistryField package_registry[LUA_PACKAGE_REGISTRY_KEYS];
+  LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
 } LuaStringCache;
 
 

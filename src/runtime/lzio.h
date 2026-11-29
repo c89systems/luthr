@@ -16,6 +16,7 @@
 #define EOZ	(-1)			/* end of stream */
 
 typedef struct Zio ZIO;
+struct TString;
 
 typedef struct Mbuffer {
   char *buffer;
@@ -45,6 +46,9 @@ LUAI_FUNC void luaZ_init (lua_State *L, ZIO *z, lua_Reader reader,
                                         void *data, int managed);
 LUAI_FUNC void luaZ_initbytes (lua_State *L, ZIO *z, const char *bytes,
                               size_t size);
+LUAI_FUNC void luaZ_initstring (lua_State *L, ZIO *z,
+                               const struct TString *source,
+                               const struct TString *name);
 LUAI_FUNC size_t luaZ_read (ZIO* z, void *b, size_t n);	/* read next n bytes */
 
 LUAI_FUNC const void *luaZ_getaddr (ZIO* z, size_t n);
@@ -59,6 +63,8 @@ struct Zio {
   lua_Reader reader;		/* reader function */
   void *data;			/* additional data */
   lua_State *L;			/* Lua state (for reader) */
+  const struct TString *chunk_source;  /* rooted cache key, when eligible */
+  const struct TString *chunk_name;
   int managed;
   unsigned budget;              /* unissued bytes through the next poll */
 };

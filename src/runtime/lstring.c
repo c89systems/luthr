@@ -202,7 +202,10 @@ void luaS_clearcache (global_State *g) {
     for (participant = g->world.participants; participant != NULL;
          participant = participant->next) {
       LuaStringCache *cache = participant->thread->strcache;
-      if (cache != NULL) cache->epoch = cache->pointer.epoch = 0;
+      if (cache != NULL) {
+        cache->epoch = cache->pointer.epoch = 0;
+        memset(cache->chunks, 0, sizeof(cache->chunks));
+      }
     }
   }
 }
@@ -486,6 +489,7 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     memset(cache->registry, 0, sizeof(cache->registry));
     memset(cache->package_registry, 0, sizeof(cache->package_registry));
+    memset(cache->chunks, 0, sizeof(cache->chunks));
     L->strcache = cache;
   }
   if (l_unlikely(cache->epoch != G(L)->strcache_epoch)) {

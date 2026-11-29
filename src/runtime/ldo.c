@@ -23,6 +23,7 @@
 #include "lcontrol.h"
 #include "lroots.h"
 #include "lcoroscope.h"
+#include "lctype.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"
@@ -2127,6 +2128,7 @@ struct SParser {  /* data to 'f_parser' */
   Dyndata dyd;  /* dynamic structures used by the parser */
   const char *mode;
   const char *name;
+  int binary;
 };
 
 
@@ -2136,6 +2138,45 @@ static void checkmode (lua_State *L, const char *mode, const char *x) {
        "attempt to load a %s chunk (mode is '%s')", x, mode);
     luaD_throw(L, LUA_ERRSYNTAX);
   }
+}
+
+static LClosure *reopenchunk (lua_State *L, struct SParser *p,
+                             LuaNativeRoot *prototype, LuaNativeRoot *function) {
+  const LuaStringCache *cache = L->strcache;
+  const LuaLoadedChunk *entry;
+  Proto *proto;
+  LClosure *cl;
+  if (cache == NULL || p->z->chunk_source == NULL) return NULL;
+  entry = &cache->chunks[p->binary];
+  if (entry->epoch != G(L)->strcache_epoch || entry->source != p->z->chunk_source ||
+      entry->name != p->z->chunk_name) return NULL;
+  /* The managed gate joins the cutoff that expires weak entries. Anchor
+  ** the prototype before allocation can release the gate. */
+  proto = entry->proto;
+  setgcovalue(L, &prototype->value, obj2gco(proto));
+  luaC_tracepointer(L, proto);
+  cl = luaF_newLclosure(L, proto->sizeupvalues);
+  setclLvalue(L, &function->value, cl);
+  luaF_setproto(L, cl, proto);
+  return cl;
+}
+
+
+static void rememberchunk (lua_State *L, const struct SParser *p) {
+  LuaStringCache *cache = L->strcache;
+  const TString *source = p->z->chunk_source;
+  const TString *name = p->z->chunk_name;
+  Proto *proto;
+  if (cache == NULL || source == NULL) return;
+  /* The task nursery can reclaim strings between shared GC epochs. */
+  if (luaC_taskstring(obj2gco(source)) ||
+      (name != NULL && luaC_taskstring(obj2gco(name)))) return;
+  proto = clLvalue(s2v(L->top.p - 1))->p;
+  /* Nested prototypes own a closure cache. Keep its scope within each load. */
+  if (proto->sizep == 0)
+    cache->chunks[p->binary] = (LuaLoadedChunk){
+      G(L)->strcache_epoch, source, name, proto
+    };
 }
 
 
@@ -2148,7 +2189,7 @@ static void f_parser (lua_State *L, void *ud) {
   LClosure *cl;
   struct SParser *p = cast(struct SParser *, ud);
   const char *mode = p->mode ? p->mode : "bt";
-  int c;
+  int c, fixed = 0;
   ptrdiff_t otop = savestack(L, L->top.p);  /* original top */
   /* A managed load can hand off before entering the parser. Native callers
   ** retain their existing cancellation boundaries. */
@@ -2159,17 +2200,25 @@ static void f_parser (lua_State *L, void *ud) {
   luaR_pushroot(L, &strings);
   luaR_pushroot(L, &function);
   c = zgetc(p->z);  /* read first character */
-  if (c == LUA_SIGNATURE[0]) {
-    int fixed = 0;
+  p->binary = (c == LUA_SIGNATURE[0]);
+  if (p->binary) {
     if (strchr(mode, 'B') != NULL)
       fixed = 1;
     else
       checkmode(L, mode, "binary");
-    cl = luaU_undump(L, p->z, &strings, &function, p->name, fixed);
   }
   else {
     checkmode(L, mode, "text");
-    cl = luaY_parser(L, p->z, &strings, &function, &p->buff, &p->dyd, p->name, c);
+#if LUA_USE_CTYPE
+    p->z->chunk_source = NULL;  /* token classification depends on the locale */
+#endif
+  }
+  cl = reopenchunk(L, p, &strings, &function);
+  if (cl == NULL) {
+    if (p->binary)
+      cl = luaU_undump(L, p->z, &strings, &function, p->name, fixed);
+    else
+      cl = luaY_parser(L, p->z, &strings, &function, &p->buff, &p->dyd, p->name, c);
   }
   lua_assert(cl->nupvalues == cl->p->sizeupvalues);
   luaF_initupvals(L, cl);
@@ -2205,6 +2254,7 @@ TStatus luaD_protectedparser (lua_State *L, ZIO *z, const char *name,
     proto->build_next = NULL;
     __atomic_store_n(&proto->builder, NULL, __ATOMIC_RELEASE);
   }
+  if (status == LUA_OK) rememberchunk(L, &p);
   decnny(L);
   return status;
 }

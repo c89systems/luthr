@@ -462,8 +462,7 @@ static const char *generic_reader (lua_State *L, void *ud, size_t *size) {
   return luaL_roottostring(L, reader->chunk, size);
 }
 
-static const char *loadownedstring (lua_State *L, int arg, LuaNativeRoot *root,
-                                   size_t *len) {
+static TString *loadownedstring (lua_State *L, int arg, LuaNativeRoot *root) {
   TValue *value = &root->value;
   if (!ttisstring(value)) {
     if (l_unlikely(!cvt2str(value))) {
@@ -473,17 +472,17 @@ static const char *loadownedstring (lua_State *L, int arg, LuaNativeRoot *root,
     }
     luaO_tostring(L, value);
   }
-  return getlstr(tsvalue(value), *len);
+  return tsvalue(value);
 }
 
 static int luaB_load (lua_State *L) {
   LuaNativeRoot roots[5];  /* input/reader, name, mode, env, current fragment */
   LoadReader reader;
   ZIO z;
-  int status, string, nargs, nroots = 4;
+  int status, nargs, nroots = 4;
   int index;
-  size_t l = 0;
-  const char *s = NULL, *mode = NULL, *chunkname;
+  TString *source = NULL, *name = NULL;
+  const char *mode = NULL, *chunkname;
   lua_lock(L);
   nargs = cast_int(L->top.p - L->ci->func.p - 1);
   for (index = 0; index < nroots; ++index) {
@@ -491,23 +490,20 @@ static int luaB_load (lua_State *L) {
     if (index < nargs)
       luaR_setroot(L, &roots[index], s2v(L->ci->func.p + index + 1));
   }
-  string = ttisstring(&roots[0].value) || cvt2str(&roots[0].value);
-  if (string) s = loadownedstring(L, 1, &roots[0], &l);
+  if (ttisstring(&roots[0].value) || cvt2str(&roots[0].value))
+    source = loadownedstring(L, 1, &roots[0]);
   if (!ttisnil(&roots[2].value)) {
-    size_t ignored;
-    mode = loadownedstring(L, 3, &roots[2], &ignored);
+    TString *modestring = loadownedstring(L, 3, &roots[2]);
+    mode = getstr(modestring);
     if (l_unlikely(strchr(mode, 'B') != NULL)) {
       lua_unlock(L);
       return luaL_argerror(L, 3, "invalid mode");
     }
   }
-  chunkname = string ? s : "=(load)";
-  if (!ttisnil(&roots[1].value)) {
-    size_t ignored;
-    chunkname = loadownedstring(L, 2, &roots[1], &ignored);
-  }
-  if (string) {
-    luaZ_initbytes(L, &z, s, l);
+  if (!ttisnil(&roots[1].value)) name = loadownedstring(L, 2, &roots[1]);
+  chunkname = name ? getstr(name) : (source ? getstr(source) : "=(load)");
+  if (source != NULL) {
+    luaZ_initstring(L, &z, source, name);
   }
   else {  /* loading from a reader function */
     if (l_unlikely(!ttisfunction(&roots[0].value))) {

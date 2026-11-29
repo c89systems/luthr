@@ -689,6 +689,33 @@ end,'fragmented-source','t',{}))
 equal(loaded(),5050)
 equal(assert(load(string.dump(loaded,true),'roundtrip','b',{}))(),5050)
 do
+  local source = 'return marker'
+  local binary = string.dump(assert(load(source, '=reused', 't')))
+  for _, input in ipairs({source, binary}) do
+    local mode = input == source and 't' or 'b'
+    local wrongmode = mode == 't' and 'b' or 't'
+    local a = assert(load(input, '=reused', mode, {marker=41}))
+    local b = assert(load(input, '=reused', mode, {marker=42}))
+    assert(a ~= b and debug.upvalueid(a, 1) ~= debug.upvalueid(b, 1))
+    assert(debug.setupvalue(a, 1, {marker=43}) == '_ENV')
+    assert(a() == 43 and b() == 42)
+    assert(load(input, '=reused', wrongmode) == nil)
+    local unset = assert(load(input, '=reused', mode, nil))
+    assert(not pcall(unset))
+    local reads = 0
+    local streamed = assert(load(function()
+      reads = reads + 1
+      if reads == 1 then return input end
+    end, '=reused', mode, {marker=44}))
+    assert(reads >= 1 and streamed() == 44)
+    collectgarbage('collect')
+    local renamed = assert(load(input, '=renamed', mode, {marker=45}))
+    assert(debug.getinfo(renamed, 'S').source ==
+           (mode == 't' and '=renamed' or '=reused'))
+    assert(renamed() == 45 and b() == 42)
+  end
+end
+do
   local phrase = ('compiler-roots-'):rep(9)
   local source = ('return function(s) return s..%q end, ' ..
                   'function() return %q end'):format(phrase, phrase)
