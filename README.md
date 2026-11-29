@@ -1,10 +1,13 @@
 # Luthr
 
-Luthr is Lua 5.5.1 with shared-memory parallel execution, concurrent garbage
-collection and an embeddable scheduler. Tasks share Lua objects in one VM and
-run on a bounded pool of OS threads without a global interpreter lock. Execution
-slots carry local work queues and allocation caches. Blocking C calls release
-their slots so other Lua tasks can run.
+Luthr is a free-threaded Lua 5.5.1 runtime for parallel coroutine execution
+within a single VM. Its M:N scheduler multiplexes tasks across a bounded pool of
+OS-thread carriers, with run queues and allocation caches local to execution
+slots. The garbage collector performs concurrent tracing and sweeping in both
+incremental and generational modes, with synchronization at phase boundaries.
+The VM uses versioned table storage, shared upvalue cells and guarded native
+compilation of bytecode loops. Blocking C calls retain carrier affinity while
+releasing managed execution slots.
 
 Luthr provides the Lua language, standard libraries, native C API and bytecode
 format, plus a C89 SDK for embedding.
@@ -16,15 +19,15 @@ execution slot while it runs a task. CPU-bound tasks hand off at runtime
 safepoints, which also service cancellation and instruction budgets. The host
 integrates task completion with `poll` or `epoll`.
 
-Synchronization follows the object or resource being shared. Tables use
-versioned storage, and mutable captures use shared cells. The garbage collector
-traces and sweeps alongside running tasks and coordinates at collection phase
-boundaries. Lua exposes both incremental and generational collection modes.
+Synchronization follows the object or resource being shared. Shared table
+reads validate storage versions, and published Lua closures refer to shared
+upvalue cells. Write barriers record references for the collector. Collection
+phase transitions coordinate root publication and weak reference processing.
 
-A blocking C activation stays on its carrier and retains its native stack and
-thread-local state. The host sets separate limits for managed parallelism,
-carriers, native calls and callbacks. The SDK includes foreign-thread callbacks,
-carrier affinity, tracing and bounded chunk pipes with backpressure.
+The host sets separate limits for managed parallelism, carriers, native calls
+and callbacks. The SDK provides registered foreign-thread callbacks, explicit
+carrier pinning for native resources, tracing and bounded chunk pipes with
+backpressure.
 
 ## Run Lua
 
