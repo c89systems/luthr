@@ -384,8 +384,12 @@ void luaC_linkcachedtablerun (lua_State *L, Table *owner,
     unsigned state = cast_uint(__atomic_load_n(&g->world.control,
                                                __ATOMIC_ACQUIRE));
     if ((state & LUA_MARK_ACTIVE) && luaC_unmarked(state, birth->leaf)) {
-      for (first = run->first; first < end; first++)
-        luaC_traceobject(L, cast(GCObject *, luaMP_slotblock(page, first) + 1));
+      GCObject *anchor = cast(GCObject *, luaMP_slotblock(page, run->first) + 1);
+      lu_mem claims = 0;
+      int preserved = luaC_preserverowrun(L, anchor, run->count, &claims);
+      lua_assert(preserved);
+      UNUSED(preserved);
+      if (claims != 0) luaC_publishleafmarks(L, claims);
     }
     luaC_objbarrier(L, owner,
                     cast(GCObject *, luaMP_slotblock(page, run->first) + 1));
@@ -840,8 +844,9 @@ l_sinline uint64_t leafwhite (uint64_t word, uint64_t stamp, int young) {
 
 /* The compare-exchange orders marking against a writer taking ownership
 ** of the lane. Detached objects still need the ordinary traversal. */
-l_sinline unsigned markleafword (LuaTraceWork *work, uint64_t *stamp,
-                                  uint64_t lanes, unsigned state, int *young) {
+l_sinline unsigned markleafword (uint64_t *stamp, uint64_t lanes,
+                                  unsigned state, int *young,
+                                  unsigned *claims) {
   int minor = (state & LUA_MARK_YOUNG) != 0;
   unsigned bits = minor ? bitmask(MINORBIT) : MARKSTAMPS | AGEBITS;
   uint64_t current = LUA_PAGE_MARK_LANES * (state & bits);
@@ -854,18 +859,14 @@ l_sinline unsigned markleafword (LuaTraceWork *work, uint64_t *stamp,
   } while (selected != 0 &&
            !__atomic_compare_exchange_n(stamp, &before, after, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
-  if (selected != 0) {
-    unsigned claims = luaMP_countmarks(selected);
-    work->claims += claims;
-    work->marked += claims * LUA_TABLE_BARE_BYTES;
-  }
+  *claims += luaMP_countmarks(selected);
   if (young != NULL && ((lanes ^ detached) & ~(before >> 2)) != 0)
     *young = 1;
   return luaMP_markbits(detached);
 }
 
-int luaC_tracerowrun (LuaTraceWork *work, GCObject *anchor, unsigned count,
-                       int *young) {
+l_sinline int markrowrun (LuaTraceWork *work, lua_State *L, GCObject *anchor,
+                           unsigned count, int *young, unsigned *claims) {
   LuaAllocBlock *block = cast(LuaAllocBlock *, anchor) - 1;
   LuaAllocPage *page = luaMP_page(block);
   uint64_t *marks;
@@ -877,18 +878,19 @@ int luaC_tracerowrun (LuaTraceWork *work, GCObject *anchor, unsigned count,
   }
   first = luaMP_slotindex(page, block);
   if (count > page->capacity - first) return 0;
-  state = luaC_markstate(work->global);
+  state = luaC_markstate(L != NULL ? G(L) : work->global);
   while (count != 0) {
     unsigned start = first % 8, span = 8 - start, fallback;
     uint64_t lanes;
     if (span > count) span = count;
     lanes = luaMP_markmask(start, span);
-    fallback = markleafword(work, &marks[first / 8], lanes, state, young);
+    fallback = markleafword(&marks[first / 8], lanes, state, young, claims);
     while (fallback != 0) {
       unsigned slot = first - start + cast_uint(__builtin_ctz(fallback));
       GCObject *object = cast(GCObject *, luaMP_slotblock(page, slot) + 1);
       if (young != NULL && !*young && !isold(object)) *young = 1;
-      markwork(work, object);
+      if (L != NULL) luaC_traceobject(L, object);
+      else markwork(work, object);
       fallback &= fallback - 1;
     }
     first += span;
@@ -897,11 +899,28 @@ int luaC_tracerowrun (LuaTraceWork *work, GCObject *anchor, unsigned count,
   return 1;
 }
 
+int luaC_tracerowrun (LuaTraceWork *work, GCObject *anchor, unsigned count,
+                       int *young) {
+  unsigned claims = 0;
+  int found = markrowrun(work, NULL, anchor, count, young, &claims);
+  work->claims += claims;
+  work->marked += cast(l_mem, claims) * LUA_TABLE_BARE_BYTES;
+  return found;
+}
+
+int luaC_preserverowrun (lua_State *L, GCObject *anchor, unsigned count,
+                          lu_mem *total) {
+  unsigned claims = 0;
+  int found = markrowrun(NULL, L, anchor, count, NULL, &claims);
+  *total += claims;
+  return found;
+}
+
 /* One exchange marks contiguous leaf slots in an eight-byte word.
 ** Detaching a slot for mutation makes its lane unavailable to this path. */
 static void __attribute__((noinline)) markpageleaves (
     LuaTraceWork *work, GCObject **objects, unsigned count) {
-  unsigned i = 0, state = luaC_markstate(work->global);
+  unsigned i = 0, state = luaC_markstate(work->global), claims = 0;
   while (i < count) {
     GCObject *object = objects[i];
     LuaAllocPage *page = leafpage(object);
@@ -935,8 +954,8 @@ static void __attribute__((noinline)) markpageleaves (
         span++;
       }
       lanes = luaMP_markmask(reverse ? start + 1 - span : start, span);
-      fallback = markleafword(work, &luaMP_leafmarks(page)[slot / 8], lanes,
-                             state, NULL);
+      fallback = markleafword(&luaMP_leafmarks(page)[slot / 8], lanes, state,
+                             NULL, &claims);
       while (fallback != 0) {
         unsigned lane = cast_uint(__builtin_ctz(fallback));
         markwork(work, objects[i + (reverse ? start - lane : lane - start)]);
@@ -945,6 +964,8 @@ static void __attribute__((noinline)) markpageleaves (
       i += span;
     }
   }
+  work->claims += claims;
+  work->marked += cast(l_mem, claims) * LUA_TABLE_BARE_BYTES;
 }
 
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {

@@ -580,7 +580,8 @@ typedef struct LuaSweepPlan {
 enum { LUA_BARRIER_NOTICE = 1u << LUA_BARRIER_SHARDS };
 typedef struct LuaBarrierQueue {
   GCObject *forward, *back;  /* atomic MPSC heads; claims own intrusive links */
-  char padding[64 - 2 * sizeof(GCObject *)];
+  l_mem leafmarked;  /* attached rows are finished by the producer */
+  char padding[64 - 2 * sizeof(GCObject *) - sizeof(l_mem)];
 } LuaBarrierQueue;
 
 #define LUA_TABLE_WRITERS 512

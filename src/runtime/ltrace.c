@@ -93,12 +93,26 @@ void luaC_traceview (lua_State *L, const Table *view) {
   else {
     const uint64_t *cards = luaH_arraycards(view);
     unsigned first;
+    lu_mem claims = 0;
     for (first = 0; first < view->asize; first += LUA_ARRAY_CARD_SLOTS) {
       unsigned end = first + LUA_ARRAY_CARD_SLOTS;
-      if (__atomic_load_n(&cards[first / LUA_ARRAY_CARD_SLOTS],
-                          __ATOMIC_ACQUIRE) != LUA_ARRAY_CARD_SCALAR)
-        traceviewarray(L, luaH_array(view), first, end < view->asize ? end : view->asize);
+      uint64_t stamp = __atomic_load_n(&cards[first / LUA_ARRAY_CARD_SLOTS],
+                                        __ATOMIC_ACQUIRE);
+      if (stamp == LUA_ARRAY_CARD_SCALAR) continue;
+      if (end > view->asize) end = view->asize;
+      if (luaH_cardhasrun(stamp)) {
+        unsigned start = first + luaH_cardrunstart(stamp);
+        unsigned count = luaH_cardruncount(stamp);
+        if (start + count <= end && *getArrTag(view, start) == ctb(LUA_VTABLE) &&
+            luaC_preserverowrun(L, getArrVal(view, start)->gc, count, &claims)) {
+          traceviewarray(L, luaH_array(view), first, start);
+          traceviewarray(L, luaH_array(view), start + count, end);
+          continue;
+        }
+      }
+      traceviewarray(L, luaH_array(view), first, end);
     }
+    if (claims != 0) luaC_publishleafmarks(L, claims);
   }
   if (view->node == NULL) return;
   parts = luaH_hashparts(view);

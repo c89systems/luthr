@@ -673,6 +673,7 @@ LUAI_FUNC void luaC_syncbarrier (lua_State *L, GCObject *o, GCObject *v);
 /* Collector-only: participants have finished all claimed publications. */
 LUAI_FUNC void luaC_drainbarriers (lua_State *L);
 LUAI_FUNC void luaC_publishbarrier (lua_State *, GCObject *, int back);
+LUAI_FUNC void luaC_publishleafmarks (lua_State *, lu_mem claims);
 LUAI_FUNC void luaC_notifybarriers (global_State *);
 /* Shared list publication owns the active collector's queue or quiescence. */
 LUAI_FUNC void luaC_linktrace (global_State *, GCObject *);
@@ -712,6 +713,7 @@ LUAI_FUNC int luaC_scanstrong (lua_State *, LuaTraceWork *, Table *);
 LUAI_FUNC int luaC_tablesize (Table *, l_mem *);
 LUAI_FUNC void luaC_traceedges (LuaTraceWork *, GCObject **, unsigned);
 LUAI_FUNC int luaC_tracerowrun (LuaTraceWork *, GCObject *, unsigned, int *);
+LUAI_FUNC int luaC_preserverowrun (lua_State *, GCObject *, unsigned, lu_mem *);
 LUAI_FUNC void luaC_finishstrong (LuaTraceWork *, GCObject *, int old_edges);
 LUAI_FUNC int luaC_scanvalues (lua_State *, LuaTraceWork *, GCObject *);
 LUAI_FUNC unsigned luaC_objectchunk (GCObject *, unsigned, unsigned,

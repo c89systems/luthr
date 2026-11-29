@@ -421,8 +421,12 @@ static void *write_arming_rows(void *argument) {
   Table *parent = (Table *)lua_topointer(writer, 1);
   lua_lock(writer);
   require(luaH_fillnewtables(writer, parent, 1, 3, writer->top.p - 1) == 3);
-  for (unsigned i = 0; i < 3; i++)
-    require(!iswhite(G(writer), getArrVal(parent, i)->gc));
+  for (unsigned i = 0; i < 3; i++) {
+    GCObject *row = getArrVal(parent, i)->gc;
+    require(!iswhite(G(writer), row));
+    require(__atomic_load_n(&row->marked, __ATOMIC_RELAXED) ==
+            LUA_TASK_PAGE_MARK);
+  }
   lua_unlock(writer);
   return NULL;
 }
