@@ -63,21 +63,22 @@ scheduling. Native modules and hosts can use `<lua.h>`, `<lauxlib.h>` and
 
 ### Embedded temperature monitor
 
-A C host opens a temperature stream and exposes it through a blocking
-`sensor.read()` binding. Lua implements the application. One task reads samples,
-updates the running average, and raises alerts. When an operator types `status`
-in the host console, another task reads the latest snapshot from the same VM.
-Luthr lets that task run even while the sampler is blocked inside `sensor.read()`.
+A C host opens a temperature stream and exposes it as a built-in `sensor`
+module. The Lua application runs two tasks in the same VM. The sampler reads
+the stream, maintains a running average, and reports temperatures of 80 °C or
+above. The operator console handles commands and reads the latest snapshot
+while `sensor.read()` is blocked. Sampling also continues while the console
+waits for input.
 
 Save the application as `monitor.lua`. Each sample is a temperature in Celsius
 on its own line.
 
 ```lua
+local sensor = require "sensor"
 local latest = { count = 0, sum = 0 }
 
 local function sample()
-  for line in sensor.read do
-    local temperature = assert(tonumber(line), "expected a temperature")
+  for temperature in sensor.read do
     latest = { count = latest.count + 1, sum = latest.sum + temperature }
     if temperature >= 80 then
       print(("temperature alert: %.1f C"):format(temperature))
@@ -85,22 +86,28 @@ local function sample()
   end
 end
 
-local function status()
-  local snapshot = latest
-  if snapshot.count == 0 then
-    print("waiting for samples")
-  else
-    print(("%d samples, average %.1f C"):format(
-      snapshot.count, snapshot.sum / snapshot.count))
+local function console()
+  for command in io.lines() do
+    if command == "status" then
+      local snapshot = latest
+      if snapshot.count == 0 then
+        print("waiting for samples")
+      else
+        print(("%d samples, average %.1f C"):format(
+          snapshot.count, snapshot.sum / snapshot.count))
+      end
+    else
+      print("Enter status, or close the console with Ctrl-D.")
+    end
   end
 end
 
-return sample, status
+return sample, console
 ```
 
-Save the host as `monitor.c`. It installs the C binding and runs the two Lua
-functions as tasks. The host provides one Lua execution slot and two native
-call permits so `status` can print while `sensor.read()` is blocked.
+Save the host as `monitor.c`. It owns the stream and VM and submits the two
+Lua entry points as tasks. Both tasks share one Lua execution slot. Two native
+call permits let one task enter C while the other is blocked there.
 
 ```c
 #include <lauxlib.h>
@@ -108,7 +115,6 @@ call permits so `status` can print while `sensor.read()` is blocked.
 #include <luthr/tasks.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 static void check(luthr_lua_runtime_status status) {
   if (status != LUTHR_LUA_RUNTIME_OK) {
@@ -119,15 +125,15 @@ static void check(luthr_lua_runtime_status status) {
 
 static int read_sample(lua_State *L) {
   FILE *stream = lua_touserdata(L, lua_upvalueindex(1));
-  char line[128];
-  if (fgets(line, sizeof line, stream) == NULL) {
-    if (ferror(stream))
-      return luaL_error(L, "temperature read failed");
+  double temperature;
+  int scanned = fscanf(stream, "%lf", &temperature);
+  if (ferror(stream))
+    return luaL_error(L, "temperature read failed");
+  if (scanned == EOF)
     return 0;
-  }
-  if (strchr(line, '\n') == NULL && !feof(stream))
-    return luaL_error(L, "temperature line too long");
-  lua_pushstring(L, line);
+  if (scanned != 1)
+    return luaL_error(L, "expected a temperature reading");
+  lua_pushnumber(L, (lua_Number)temperature);
   return 1;
 }
 
@@ -142,9 +148,9 @@ static luthr_lua_task *start(lua_State *vm, luthr_lua_scheduler *scheduler,
   return task;
 }
 
-static void finish(luthr_lua_task *task, long timeout_ms) {
+static void finish(luthr_lua_task *task) {
   luthr_lua_task_result result;
-  check(luthr_lua_task_wait(task, timeout_ms, &result));
+  check(luthr_lua_task_wait(task, -1, &result));
   if (result.status != LUTHR_LUA_RUNTIME_OK) {
     fprintf(stderr, "%s\n", luthr_lua_task_error(task));
     exit(EXIT_FAILURE);
@@ -158,8 +164,8 @@ int main(int argc, char **argv) {
   lua_State *vm;
   luthr_lua_scheduler *scheduler;
   luthr_lua_task *sampler;
+  luthr_lua_task *console;
   FILE *stream;
-  char command[128];
 
   if (argc != 2) {
     fprintf(stderr, "usage: %s TEMPERATURE_STREAM\n", argv[0]);
@@ -174,11 +180,13 @@ int main(int argc, char **argv) {
   if (vm == NULL)
     return EXIT_FAILURE;
   luaL_openlibs(vm);
+  luaL_getsubtable(vm, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
   lua_newtable(vm);
   lua_pushlightuserdata(vm, stream);
   lua_pushcclosure(vm, read_sample, 1);
   lua_setfield(vm, -2, "read");
-  lua_setglobal(vm, "sensor");
+  lua_setfield(vm, -2, "sensor");
+  lua_pop(vm, 1);
 
   if (luaL_loadfile(vm, "monitor.lua") != LUA_OK ||
       lua_pcall(vm, 0, 2, 0) != LUA_OK) {
@@ -191,13 +199,9 @@ int main(int argc, char **argv) {
   config.native_limit = 2;
   check(luthr_lua_scheduler_new(vm, &config, &scheduler));
   sampler = start(vm, scheduler, 1);
-  while (fgets(command, sizeof command, stdin) != NULL) {
-    if (strcmp(command, "status\n") == 0)
-      finish(start(vm, scheduler, 2), 5000);
-    else
-      fputs("Enter status, or close the console with Ctrl-D.\n", stderr);
-  }
-  finish(sampler, -1);
+  console = start(vm, scheduler, 2);
+  finish(sampler);
+  finish(console);
 
   check(luthr_lua_scheduler_free(scheduler));
   lua_close(vm);
@@ -228,14 +232,16 @@ mkfifo temperatures
 ```
 
 In a second terminal in the same directory, run `cat > temperatures` and leave
-it open. In the monitor terminal, enter `status` to see `waiting for samples`
-while the sampler waits inside the C binding. Enter `24` and `82` on separate
-lines in the producer terminal. After the temperature alert, enter `status`
-again to see `2 samples, average 53.0 C` while the stream remains open. Close
-the producer with Ctrl-D, then close the monitor console with Ctrl-D.
+it open. In the monitor terminal, enter `status`. The console prints
+`waiting for samples` before the stream delivers its first reading. Enter `24`
+and `82` on separate lines in the producer terminal. The monitor prints
+`temperature alert: 82.0 C` while the console waits for its next command.
+Enter `status` again to see `2 samples, average 53.0 C` while the stream stays
+open. Close the producer with Ctrl-D, then close the monitor console with
+Ctrl-D.
 
 With standard Lua coroutines on a single thread, a blocking C read prevents
-the status coroutine in that VM from running until the read returns.
+the console coroutine in that VM from running until the read returns.
 
 Use `luthr_lua_task_submit` to schedule a prepared coroutine with arguments.
 For event-driven hosts, poll the scheduler's completion descriptor and collect
