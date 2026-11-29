@@ -1984,6 +1984,7 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
     unsigned i, vacant = 0, added = 0;
     unsigned capacity = table->asize - index + 1;
     int task = local && luaC_tasktable(table);
+    uintptr_t rowowner = sharing;
     TValue value;
     if (count > capacity) count = capacity;
     --index;
@@ -1994,9 +1995,12 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
                    : luaC_trycachedtables(L, objects, vacant, local);
       result_count = cast_int(added);
     }
+    if (task && added != 0)
+      rowowner = cast(uintptr_t, luaMP_page(cast(LuaAllocBlock *, objects[0]) - 1))
+        | LUA_OBJECT_PAGE;
     for (i = 0; i < added; ++i) {
       Table *row = gco2t(objects[i]);
-      inittable(row, 0, sharing);
+      inittable(row, 0, rowowner);
       row->node = cast(Node *, &luaH_dummynode);
       sethvalue(L, &value, row);
       if (!task) luaC_tracevalue(L, &value);
@@ -2875,7 +2879,8 @@ static int published (const TValue *value) {
   uintptr_t *sharing;
   if (!iscollectable(value) || (sharing = luaA_sharing(gcvalue(value))) == NULL)
     return 1;
-  return (__atomic_load_n(sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) != 0;
+  return (luaA_resolveowner(__atomic_load_n(sharing, __ATOMIC_ACQUIRE)) &
+          LUA_OBJECT_SHARED) != 0;
 }
 
 typedef struct LuaTableSlot {
@@ -4528,7 +4533,7 @@ l_sinline int __attribute__((always_inline)) replacepublishedhash (
     Table *referent;
     if (!ttistable(value)) return 0;
     referent = hvalue(value);
-    if (__atomic_load_n(&referent->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+    if (luaA_tableowner(referent) != LUA_OBJECT_SHARED)
       return 0;
     object = obj2gco(referent);
   }
@@ -5097,7 +5102,7 @@ int luaH_trytasksetshort (lua_State *L, Table *t, uint64_t state,
 
 int luaH_tryset (lua_State *L, Table *t, const TValue *key, TValue *value,
                  int raw) {
-  uintptr_t sharing = __atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE);
+  uintptr_t sharing = luaA_mutabletable(L, t);
   if (sharing & LUA_OBJECT_SHARED) {
     if (ttisinteger(key) && luaH_arrayintfits(value)) {
       unsigned index = arrayindex(ivalue(key));

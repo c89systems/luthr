@@ -605,30 +605,61 @@ static void check_index_fill(lua_State *L) {
   require(lua_rawgeti(L, -1, 3) == LUA_TNUMBER && lua_tointeger(L, -1) == 3);
 }
 
+static void *edit_shared_row(void *thread) {
+  lua_State *L = thread;
+  lua_Integer key = lua_tointeger(L, 2);
+  lua_rawseti(L, 1, key);
+  return NULL;
+}
+
+static int collect_private_rows(lua_State *L) {
+  lua_Integer count = luaL_checkinteger(L, 2);
+  for (lua_Integer i = 2; i <= count; i += 2) {
+    const Table *row;
+    LuaAllocPage *page;
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    row = lua_topointer(L, -1);
+    page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+    if (page != NULL) {
+      require(luaA_tableowner(row) == (uintptr_t)L);
+      require(lua_gc(L, LUA_GCCOLLECT) == 0);
+      require(!luaMP_taskprivate(page));
+      require(luaA_tableowner(row) == (uintptr_t)L);
+      return 0;
+    }
+    lua_pop(L, 1);
+  }
+  require(0);
+  return 0;
+}
+
 static void check_private_table_batch(lua_State *L) {
   enum { count = 4096 };
   LuaSchedulerConfig config = {
       .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
   LuaScheduler scheduler = {0};
   LuaScheduledTask task = {0};
-  lua_State *worker;
-  int status, results;
+  lua_State *worker, *writers[2];
+  pthread_t edits[2];
+  LuaAllocPage *previous_page = NULL;
+  int status, results, page_row = 0, weak_row = 0, previous_row = 0, rows, weak;
   lua_settop(L, 0);
-  require(luaL_dostring(L, "return function(n) "
+  require(luaL_dostring(L, "return function(n,collect) "
                            "local rows={}; for i=1,n do rows[i]={} end "
-                           "collectgarbage('step',0); "
-                           "for i=1,n do rows[i][1]=i end; return rows end") ==
-          LUA_OK);
+                           "for i=1,n,2 do rows[i][1]={i} end; "
+                           "collect(rows,n); "
+                           "return rows end") == LUA_OK);
   require(luaSC_init(L, &scheduler, &config) == 0);
   worker = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, worker, 1);
   lua_pushinteger(worker, count);
+  lua_pushcfunction(worker, collect_private_rows);
   __atomic_store_n(&nursery_batches, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&nursery_batch_polls, 0, __ATOMIC_RELAXED);
   row_retry.writer = worker;
   row_retry.missed = row_retry.resumed = 0;
-  require(luaSC_submit(&scheduler, &task, worker, 1) == 0);
+  require(luaSC_submit(&scheduler, &task, worker, 2) == 0);
   luaSC_wait(&task);
   row_retry.writer = NULL;
   require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
@@ -636,7 +667,65 @@ static void check_private_table_batch(lua_State *L) {
   require(__atomic_load_n(&nursery_batches, __ATOMIC_RELAXED) > 0);
   require(__atomic_load_n(&nursery_batch_polls, __ATOMIC_RELAXED) > 0);
   require(row_retry.missed > 0 && row_retry.resumed == row_retry.missed + 1);
+  rows = lua_gettop(L);
   for (int i = 1; i <= count; ++i) {
+    const Table *row;
+    LuaAllocPage *page;
+    require(lua_rawgeti(L, rows, i) == LUA_TTABLE);
+    row = lua_topointer(L, -1);
+    page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+    if ((i & 1) != 0) {
+      require(page == NULL);
+      require(lua_rawgeti(L, -1, 1) == LUA_TTABLE);
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+              lua_tointeger(L, -1) == i);
+      lua_pop(L, 2);
+    } else {
+      require(lua_rawlen(L, -1) == 0);
+      page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+      if (page != NULL) {
+        require(!luaMP_taskprivate(page) && luaMP_rowowner(page) == NULL);
+        require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
+        if (page == previous_page) {
+          page_row = i;
+          weak_row = previous_row;
+        }
+        previous_page = page;
+        previous_row = i;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  require(page_row != 0 && weak_row != 0);
+  lua_newtable(L);
+  weak = lua_gettop(L);
+  lua_newtable(L);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  require(lua_setmetatable(L, weak));
+  require(lua_rawgeti(L, rows, weak_row) == LUA_TTABLE);
+  lua_rawseti(L, weak, 1);
+  lua_pushnil(L);
+  lua_rawseti(L, rows, weak_row);
+
+  for (int i = 0; i < 2; ++i) {
+    writers[i] = lua_newthread(L);
+    require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+    lua_xmove(L, writers[i], 1);
+    lua_pushinteger(writers[i], i + 1);
+    lua_newtable(writers[i]);
+    lua_pushinteger(writers[i], i + 1);
+    lua_rawseti(writers[i], -2, 1);
+  }
+  for (int i = 0; i < 2; ++i)
+    require(pthread_create(&edits[i], NULL, edit_shared_row, writers[i]) == 0);
+  for (int i = 0; i < 2; ++i)
+    require(pthread_join(edits[i], NULL) == 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  for (int i = 1; i <= 2; ++i) {
     require(lua_rawgeti(L, -1, i) == LUA_TTABLE);
     require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == i);
     lua_pop(L, 2);

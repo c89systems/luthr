@@ -47,7 +47,7 @@ struct LuaAllocPage {
   unsigned trace_pending;  /* atomic word summary and notice ownership */
   unsigned trace_scale;  /* reciprocal of the slot stride in 16-bit units */
   size_t task_bytes;  /* payload of allocated slots while task-owned */
-  unsigned task_private;
+  uintptr_t task_owner;  /* Lua state and its private nursery bit */
   unsigned task_backing;
   unsigned task_dirty;
   unsigned task_top;  /* first virgin slot, before any free-list reuse */
@@ -57,6 +57,20 @@ struct LuaAllocPage {
   LuaAllocPage *sweep_next;
   LuaAllocPage **sweep_previous;  /* pool-mutex collector directory */
 };
+
+#define LUA_PAGE_TASK_PRIVATE cast(uintptr_t, 1)
+
+l_sinline uintptr_t luaMP_pageowner (const LuaAllocPage *page) {
+  return __atomic_load_n(&page->task_owner, __ATOMIC_ACQUIRE);
+}
+
+l_sinline int luaMP_taskprivate (const LuaAllocPage *page) {
+  return (luaMP_pageowner(page) & LUA_PAGE_TASK_PRIVATE) != 0;
+}
+
+l_sinline lua_State *luaMP_rowowner (const LuaAllocPage *page) {
+  return cast(lua_State *, luaMP_pageowner(page) & ~LUA_PAGE_TASK_PRIVATE);
+}
 
 typedef struct LuaUserdataPools {
   pthread_mutex_t mutex[LUA_ALLOC_USERDATA_BINS];

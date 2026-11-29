@@ -205,8 +205,7 @@ static void charge (lua_State *L, size_t bytes) {
 int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
   int table = o->tt == LUA_VTABLE;
   LuaAllocPage *allocation = luaMP_page(cast(LuaAllocBlock *, o) - 1);
-  int page = allocation != NULL &&
-    __atomic_load_n(&allocation->task_private, __ATOMIC_RELAXED);
+  int page = allocation != NULL && luaMP_taskprivate(allocation);
   if (!page) {
     if (!nurseryopen(L)) return 0;
     if (!taskspace(L, bytes) ||
@@ -313,7 +312,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
       __atomic_fetch_and(&s->extra, cast_byte(~(LSTR_TASK | LSTR_TASKOLD | LSTR_TASKLIVE)),
                          __ATOMIC_RELEASE);
       /* Private slots enter the page sweep when the page is adopted. */
-      if (page == NULL || !__atomic_load_n(&page->task_private, __ATOMIC_RELAXED)) {
+      if (page == NULL || !luaMP_taskprivate(page)) {
         luaC_allocnext(o) = strings;
         strings = o;
         if (tail == NULL) tail = o;
@@ -494,7 +493,7 @@ int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt) {
   int registergc;
   if (!luaA_local(L, owner) || !luaC_taskuserdata(owner) ||
       (g->gcstp & GCSTPCLS) ||
-      !(__atomic_load_n(&mt->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED))
+      !(luaA_tableowner(mt) & LUA_OBJECT_SHARED))
     return 0;
   layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
   if ((layout & 1) ||
@@ -587,7 +586,7 @@ void luaC_taskbacking (lua_State *L, Table *table, size_t bytes) {
     lua_assert(luaC_hastaskheap(L));
     if (!taskspace(L, bytes)) luaC_sealtask(L);
     else {
-      if (__atomic_load_n(&page->task_private, __ATOMIC_RELAXED))
+      if (luaMP_taskprivate(page))
         page->task_backing = 1;
       charge(L, bytes);
     }
@@ -615,7 +614,7 @@ l_sinline void freeset (lua_State *L, GCObject *o, int allocation_links) {
     LuaAllocBlock *last = cast(LuaAllocBlock *, o) - 1, *first = NULL;
     LuaAllocPage *page = luaMP_page(last);
     int inlineonly = page != NULL &&
-      __atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE) && !page->task_backing;
+      luaMP_taskprivate(page) && !page->task_backing;
     unsigned count = 0;
     l_mem bytes = 0;
     if (page == NULL) {
@@ -725,7 +724,7 @@ l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
       LuaAllocPage *page = luaMP_page(block);
       unsigned slot;
       uint64_t *live, bit;
-      if (!__atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE)) return 0;
+      if (!luaMP_taskprivate(page)) return 0;
       if (scan == NURSERY_TASK_YOUNG && (state & NURSERY_TASKOLD)) return 1;
       slot = luaMP_slotindex(page, block);
       bit = UINT64_C(1) << (slot % 64);
@@ -1037,7 +1036,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
       {
         LuaAllocPage *page = luaMP_page(cast(LuaAllocBlock *, o) - 1);
         if (page == NULL ||
-            !__atomic_load_n(&page->task_private, __ATOMIC_RELAXED)) {
+            !luaMP_taskprivate(page)) {
           lua_assert(bytes <= L->task_unpaged_bytes);
           L->task_unpaged_bytes -= cast_uint(bytes);
         }

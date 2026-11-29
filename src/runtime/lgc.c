@@ -315,7 +315,7 @@ void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
   LuaAllocPage *page = luaMP_page(block);
   __atomic_store_n(&gco2u(object)->task_flags, 0, __ATOMIC_RELEASE);
   if (page != NULL) {
-    if (!__atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE))
+    if (!luaMP_taskprivate(page))
       publishslot(L, block, page);
   }
   else luaC_publishobjects(L, object, object);
@@ -586,7 +586,7 @@ lu_byte luaC_materializemark (const GCObject *o) {
   lu_byte mark = LUA_TASK_PAGE_MARK;
   uint64_t state;
   lua_assert(o->tt == LUA_VTABLE && page != NULL);
-  if (__atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE)) return 0;
+  if (luaMP_taskprivate(page)) return 0;
   /* Retire the nursery state without overwriting a weak mode installed by
   ** another owner. All competing first readers use the same page mark. */
   state = __atomic_load_n(&table->gcstate, __ATOMIC_RELAXED);
@@ -670,6 +670,15 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
   return 1;
 }
 
+l_sinline int stampleaf (Table *table, unsigned state, lu_byte previous,
+                          lu_byte expected) {
+  lu_byte next = luaC_stamp(state, previous);
+  if ((state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL)
+    next = cast_byte((next & ~AGEBITS) | G_SURVIVAL_CLEAN);
+  return __atomic_compare_exchange_n(&table->marked, &expected, next, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 /* Empty tables have no outgoing work. Validate the layout before directly
 ** stamping the mark and the clean-survivor proof. Mutation shades new
 ** edges, and the generational barrier dirties survivors with young edges.
@@ -677,7 +686,6 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
 l_sinline int markempty (global_State *g, Table *table, unsigned state,
                          lu_byte marked) {
   uint64_t sequence, mode;
-  lu_byte next;
   if (marked & bit2mask(QUEUEDBIT, FINALIZEDBIT)) return 0;
   sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if ((sequence & (1 | LUA_TABLE_SPLIT_VALUES)) ||
@@ -690,11 +698,7 @@ l_sinline int markempty (global_State *g, Table *table, unsigned state,
   if ((luaC_weakvalid(g, mode) && luaC_weakmode(mode) != 0) ||
       !luaH_samelayout(table, sequence))
     return 0;
-  next = luaC_stamp(state, marked);
-  if ((state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL)
-    next = cast_byte((next & ~AGEBITS) | G_SURVIVAL_CLEAN);
-  return __atomic_compare_exchange_n(&table->marked, &marked, next, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  return stampleaf(table, state, marked, marked);
 }
 
 static void markwork (LuaTraceWork *work, GCObject *object) {
@@ -753,8 +757,43 @@ scanrootsnapshot (LuaTraceWork *work, LuaRootSnapshot *snapshot) {
   }
 }
 
+l_sinline LuaAllocPage *leafpage (GCObject *object) {
+  if (object->tt != LUA_VTABLE) return NULL;
+  return luaA_ownerpage(__atomic_load_n(&gco2t(object)->sharing, __ATOMIC_ACQUIRE));
+}
+
+/* An inherited stamp and a materialized stamp use the same transition.
+** The mark exchange also arbitrates against materialization. A writer
+** that unbinds a leaf shades its new references and updates its age. */
+static void __attribute__((noinline)) markpageleaves (
+    LuaTraceWork *work, GCObject **objects, unsigned count) {
+  unsigned i, state = luaC_markstate(work->global);
+  for (i = 0; i < count; i++) {
+    GCObject *object = objects[i];
+    LuaAllocPage *page = leafpage(object);
+    if (page != NULL) {
+      lu_byte raw, previous;
+      if (luaMP_taskprivate(page)) continue;
+      raw = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
+      previous = raw == LUA_TASK_PAGE_MARK ? page->task_mark : raw;
+      if (!luaC_unmarked(state, previous)) continue;
+      if (!(previous & bit2mask(QUEUEDBIT, FINALIZEDBIT)) &&
+          stampleaf(gco2t(object), state, previous, raw)) {
+        work->claims++;
+        work->marked += sizeof(Table);
+        continue;
+      }
+    }
+    markwork(work, object);
+  }
+}
+
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i;
+  if (count != 0 && work->phase == TRACE_MARK && leafpage(objects[0]) != NULL) {
+    markpageleaves(work, objects, count);
+    return;
+  }
   for (i = 0; i < count; i++) markwork(work, objects[i]);
 }
 

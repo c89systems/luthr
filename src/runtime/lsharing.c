@@ -76,13 +76,30 @@ int luaA_tryshareleaf (lua_State *L, Table *table) {
          shareleaf(L, table);
 }
 
+/* A row still bound to its page has no outgoing graph. One release publishes
+** all such rows on that page, including rows visible through other roots. */
+l_sinline int sharepage (lua_State *L, GCObject *object, uintptr_t owner) {
+  LuaAllocPage *page = luaA_ownerpage(owner);
+  uintptr_t pageowner;
+  if (page == NULL) return 0;
+  lua_assert(object->tt == LUA_VTABLE);
+  UNUSED(object);
+  pageowner = luaMP_pageowner(page);
+  if (pageowner != 0) {
+    lua_assert((pageowner & ~LUA_PAGE_TASK_PRIVATE) == cast(uintptr_t, L));
+    if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_sealtask(L);
+    __atomic_store_n(&page->task_owner, 0, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+
 static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
                       int strong) {
   uintptr_t *state;
   uintptr_t owner;
   if (object == NULL || (state = luaA_sharing(object)) == NULL) return;
   owner = __atomic_load_n(state, __ATOMIC_ACQUIRE);
-  if (owner & LUA_OBJECT_SHARED) return;
+  if ((owner & LUA_OBJECT_SHARED) || sharepage(L, object, owner)) return;
   lua_assert(owner == cast(uintptr_t, L));
   if ((object->tt == LUA_VTABLE && luaC_tasktable(gco2t(object))) ||
       luaC_taskuserdata(object))
@@ -116,7 +133,7 @@ void luaA_share (lua_State *L, GCObject *object) {
     return;
   }
   owner = __atomic_load_n(initial, __ATOMIC_ACQUIRE);
-  if (owner & LUA_OBJECT_SHARED) return;
+  if ((owner & LUA_OBJECT_SHARED) || sharepage(L, object, owner)) return;
   /* Keep children discovered by transitive promotion on the pending root
   ** list. In particular a weak edge must survive a later promotion wait. */
   if (object->tt == LUA_VTABLE && owner == cast(uintptr_t, L) &&
@@ -232,7 +249,7 @@ int luaA_bindprivateuserdata (lua_State *L, Udata *userdata, Table *mt) {
   int ready, shared = 0;
   int leaf = userdata->nuvalue == 0 || luaC_taskuserdata(owner);
   if (!luaA_local(L, owner) || luaW_iscollector(L) || (g->gcstp & GCSTPCLS) ||
-      !(__atomic_load_n(&mt->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED))
+      !(luaA_tableowner(mt) & LUA_OBJECT_SHARED))
     return 0;
   if (!leaf) {
     if (!luaH_readshortstr(g, L, mt, g->tmname[TM_GC], &method)) return 0;

@@ -412,7 +412,7 @@ static void __attribute__((noinline)) finishset (lua_State *L, const TValue *t,
     int handled;
     sethvalue(L, &receiver->value, table);
     luaC_tracepointer(L, table);
-    if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) {
+    if (luaA_mutabletable(L, table) & LUA_OBJECT_SHARED) {
       luaA_sharevalue(L, &rooted_key.value);
       luaA_sharevalue(L, &value.value);
       if (luaH_setshared(L, table, &rooted_key.value, &value.value, 0)) goto complete;
@@ -1575,8 +1575,7 @@ static void __attribute__((noinline)) createtable (
           ci->u.l.captures == 0) {
         const TValue *receiver = s2v(ci->func.p + 1 + site->operand);
         if (ttistable(receiver) &&
-            (__atomic_load_n(&hvalue(receiver)->sharing, __ATOMIC_ACQUIRE) &
-             LUA_OBJECT_SHARED))
+            (luaA_tableowner(hvalue(receiver)) & LUA_OBJECT_SHARED))
           tasklocal = 0;
       }
     }

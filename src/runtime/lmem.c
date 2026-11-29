@@ -807,7 +807,7 @@ void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
                           LuaAllocBlock *first, LuaAllocBlock *last,
                           unsigned count, l_mem bytes, int private) {
   lua_assert(count != 0 && bytes > 0);
-  if (__atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE)) {
+  if (luaMP_taskprivate(page)) {
     lua_assert(page->used >= count && page->task_bytes >= cast_sizet(bytes));
     page->used -= count;
     page->task_bytes -= cast_sizet(bytes);
@@ -962,7 +962,7 @@ l_sinline size_t finalizerbytes (unsigned blockbytes, unsigned pool) {
 
 static void preparepage (LuaAllocPage *page,
                          unsigned blockbytes, unsigned pool, size_t bytes,
-                         int task) {
+                         lua_State *task) {
   unsigned stride = blockbytes + sizeof(LuaAllocBlock);
   size_t extent = bytes - (task ? sizeof(LuaTaskPageBits) : 0);
   unsigned slots = cast_uint((extent - LUA_ALLOC_PAGE_HEADER) /
@@ -986,7 +986,7 @@ static void preparepage (LuaAllocPage *page,
   page->trace_next = NULL;
   memset(page->trace_slots, 0, sizeof(page->trace_slots));
   page->trace_pending = 0;
-  page->task_private = task;
+  page->task_owner = task == NULL ? 0 : cast(uintptr_t, task) | LUA_PAGE_TASK_PRIVATE;
   page->task_backing = page->task_dirty = 0;
   page->task_top = 0;
   page->task_capacity = task ? slots : 0;
@@ -1008,7 +1008,7 @@ static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
   global_State *g = G(L);
   LuaAllocationCache *cache = allocationcache(L);
   /* Participation keeps the cache lease stable during initialization. */
-  preparepage(page, blockbytes, pool, bytes, 0);
+  preparepage(page, blockbytes, pool, bytes, NULL);
   luaMP_initpage(L, page);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
   page->next = *poolpages(g, pool);
@@ -1039,7 +1039,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   global_State *g = G(L);
   unsigned pool = page->pool;
   unsigned slot;
-  lua_assert(page->task_private && page->owner == NULL);
+  lua_assert(luaMP_taskprivate(page) && page->owner == NULL);
   /* Shared allocation uses a free list; virgin slots need it only if the
   ** page escapes. Unpublished pages can allocate these slots in order. */
   for (slot = page->task_top; slot < page->task_capacity; slot++) {
@@ -1050,7 +1050,8 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   }
   page->sweep_epoch = page->used != 0 ? epoch + 1 : 0;
   page->task_mark = mark;
-  __atomic_store_n(&page->task_private, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&page->task_owner, cast(uintptr_t, luaMP_rowowner(page)),
+                    __ATOMIC_RELEASE);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
   page->next = *poolpages(g, pool);
   page->previous = poolpages(g, pool);
@@ -1067,7 +1068,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
 /* The page has no external readers and has been unlinked from the task. */
 void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   size_t bytes = page->task_bytes;
-  lua_assert(page->task_private);
+  lua_assert(luaMP_taskprivate(page));
   callfrealloc(L, page, page->bytes, 0);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }
@@ -1170,7 +1171,7 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
       callfrealloc(L, page, bytes, 0);
       return NULL;
     }
-    preparepage(page, blockbytes, pool, bytes, 1);
+    preparepage(page, blockbytes, pool, bytes, L);
     memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));
     page->next = L->task_pages;
     page->previous = NULL;

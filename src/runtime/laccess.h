@@ -20,6 +20,41 @@ typedef struct LuaObjectScope {
 ** The shared bit is permanent. Its remaining bits temporarily link a graph
 ** that is being promoted, before any new cross-state reference is exposed. */
 #define luaA_initsharing(L,o) ((o)->sharing = cast(uintptr_t, (L)))
+
+/* Only untouched batch-born rows point at their allocation page. Its owner
+** becomes NULL when a row escapes. Slot writes and scoped access give the row
+** its own owner word before it can acquire storage or an outgoing edge. */
+#define LUA_OBJECT_PAGE cast(uintptr_t, 2)
+_Static_assert(_Alignof(LuaAllocPage) >= 4 && _Alignof(GCObject) >= 4 &&
+               _Alignof(lua_State) >= 4, "object owner pointer tags");
+
+l_sinline LuaAllocPage *luaA_ownerpage (uintptr_t sharing) {
+  return (sharing & LUA_OBJECT_PAGE)
+    ? cast(LuaAllocPage *, sharing & ~LUA_OBJECT_PAGE) : NULL;
+}
+
+l_sinline uintptr_t luaA_resolveowner (uintptr_t sharing) {
+  LuaAllocPage *page = luaA_ownerpage(sharing);
+  if (l_unlikely(page != NULL)) {
+    lua_State *owner = luaMP_rowowner(page);
+    sharing = owner == NULL ? LUA_OBJECT_SHARED : cast(uintptr_t, owner);
+  }
+  return sharing;
+}
+
+l_sinline uintptr_t luaA_tableowner (const Table *table) {
+  return luaA_resolveowner(__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE));
+}
+
+LUAI_FUNC uintptr_t luaA_untagtable (lua_State *, Table *, uintptr_t);
+
+l_sinline uintptr_t luaA_mutabletable (lua_State *L, Table *table) {
+  uintptr_t sharing = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
+  if (l_unlikely(luaA_ownerpage(sharing) != NULL))
+    sharing = luaA_untagtable(L, table, sharing);
+  return sharing;
+}
+
 l_sinline uintptr_t *luaA_sharing (GCObject *object) {
   switch (object->tt) {
     case LUA_VTABLE: return &gco2t(object)->sharing;

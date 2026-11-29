@@ -51,7 +51,7 @@ static void __attribute__((noinline)) setlistrooted (lua_State *L, Table *t,
 
 void luaH_setlist (lua_State *L, Table *t, StkId base,
                    unsigned count, unsigned last) {
-  uintptr_t sharing = __atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE);
+  uintptr_t sharing = luaA_mutabletable(L, t);
   if (sharing == cast(uintptr_t, L) && last <= t->asize) {
     uint64_t sequence = __atomic_load_n(&t->sequence, __ATOMIC_RELAXED);
     int tracing = luaC_tracing(L);

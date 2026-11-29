@@ -163,7 +163,20 @@ static void beginaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
 }
 
 void luaA_begin (lua_State *L, GCObject *object, LuaObjectScope *scope) {
+  if (object->tt == LUA_VTABLE) luaA_mutabletable(L, gco2t(object));
   beginaccess(L, objectlock(object), object, scope);
+}
+
+uintptr_t luaA_untagtable (lua_State *L, Table *table, uintptr_t sharing) {
+  LuaAllocPage *page = luaA_ownerpage(sharing);
+  lua_State *owner = luaMP_rowowner(page);
+  uintptr_t resolved = owner == NULL ? LUA_OBJECT_SHARED : cast(uintptr_t, owner);
+  lua_assert(owner == NULL || owner == L || luaW_iscollector(L));
+  UNUSED(L);
+  /* A private row has one mutator. After publication every opener resolves
+  ** to the same permanent shared state. */
+  __atomic_store_n(&table->sharing, resolved, __ATOMIC_RELEASE);
+  return resolved;
 }
 
 void luaA_beginpayload (lua_State *L, Udata *object, LuaObjectScope *scope) {
@@ -306,7 +319,7 @@ void luaA_setmetatable (lua_State *L, const TValue *object, Table *mt) {
     int ownerfirst = cast(uintptr_t, owner) < cast(uintptr_t, other);
     if ((ttistable(object) && luaC_tasktable(hvalue(object))) ||
         (luaC_taskuserdata(owner) && mt != NULL &&
-         !(__atomic_load_n(&mt->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED)))
+         !(luaA_tableowner(mt) & LUA_OBJECT_SHARED)))
       luaC_sealtask(L);
     luaA_begin(L, ownerfirst ? owner : other, &first);
     if (pair) luaA_begin(L, ownerfirst ? other : owner, &second);
@@ -584,7 +597,7 @@ int luaA_assign (lua_State *L, const TValue *object, const TValue *key,
   LuaObjectScope first, second;
   int handled, count;
   setnilvalue(&method->value);
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED) {
+  if (luaA_mutabletable(L, table) & LUA_OBJECT_SHARED) {
     luaA_sharevalue(L, key);
     luaA_sharevalue(L, value);
     if (luaH_setshared(L, table, key, value, 0)) return 1;

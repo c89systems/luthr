@@ -292,7 +292,7 @@ l_sinline int luaC_tasktablestate (const Table *table, uint64_t state) {
     return 0;
   if (state & NURSERY_PAGED) {
     LuaAllocPage *page = luaMP_page(cast(const LuaAllocBlock *, table) - 1);
-    return __atomic_load_n(&page->task_private, __ATOMIC_ACQUIRE) != 0;
+    return luaMP_taskprivate(page);
   }
   return 1;
 }
