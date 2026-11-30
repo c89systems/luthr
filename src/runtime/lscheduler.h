@@ -21,7 +21,7 @@ typedef struct LuaSchedulerConfig {
 
 struct LuaExecutionSlot {
   void *owner;  /* atomic allocation-cache permission and task identity */
-  uintptr_t stack_offer;  /* encoded slot identity for combined withdrawals */
+  uint64_t stack_offer;  /* encoded slot identity for combined withdrawals */
   pthread_mutex_t mutex;
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
@@ -41,7 +41,7 @@ struct LuaScheduledTask {
   LuaScheduledTask *registered_next;
   LuaScheduledTask **registered_link;
   LuaExecutionSlot *slot;  /* active slot or the last native offer */
-  uintptr_t stack_offer;  /* last offer published in the root's stack gate */
+  uint64_t stack_offer;  /* last offer published in the root's stack gate */
   LuaWaiter *waiter;
   LuaCarrier *carrier;  /* current dispatch; changes only after publication */
   LuaCarrier *affinity;  /* atomic reservation while pinned/inside opaque C */

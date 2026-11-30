@@ -7,11 +7,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(LUA_USE_VALGRIND)
 #include <memcheck.h>
+#endif
 #if defined(__SANITIZE_THREAD__)
 #include <sanitizer/tsan_interface.h>
 #endif
 
+#if defined(__x86_64__)
 _Static_assert(offsetof(LuaContext, rsp) == 0, "rsp offset");
 _Static_assert(offsetof(LuaContext, rbx) == 8, "rbx offset");
 _Static_assert(offsetof(LuaContext, rbp) == 16, "rbp offset");
@@ -21,6 +24,21 @@ _Static_assert(offsetof(LuaContext, r14) == 40, "r14 offset");
 _Static_assert(offsetof(LuaContext, r15) == 48, "r15 offset");
 _Static_assert(offsetof(LuaContext, mxcsr) == 56, "mxcsr offset");
 _Static_assert(offsetof(LuaContext, control) == 60, "x87 offset");
+#elif defined(__aarch64__)
+_Static_assert(offsetof(LuaContext, x19) == 0 &&
+               offsetof(LuaContext, fp) == 80 &&
+               offsetof(LuaContext, lr) == 88 &&
+               offsetof(LuaContext, sp) == 96 &&
+               offsetof(LuaContext, fpcr) == 104 &&
+               offsetof(LuaContext, d8_d15) == 112 &&
+               offsetof(LuaContext, fpsr) == 176, "AAPCS64 context layout");
+#elif defined(__arm__)
+_Static_assert(offsetof(LuaContext, r4_r11) == 0 &&
+               offsetof(LuaContext, sp) == 32 &&
+               offsetof(LuaContext, lr) == 36 &&
+               offsetof(LuaContext, d8_d15) == 40 &&
+               offsetof(LuaContext, fpscr) == 104, "AAPCS32 context layout");
+#endif
 
 static int mapstack(LuaFiberStack *stack) {
   long page = sysconf(_SC_PAGESIZE);
@@ -43,7 +61,6 @@ static int mapstack(LuaFiberStack *stack) {
 
 int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
                  void *argument) {
-  uintptr_t *start;
   if (stack.mapping == NULL) {
     int status = mapstack(&stack);
     if (status != 0) return status;
@@ -56,19 +73,36 @@ int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
   fiber->argument = argument;
   fiber->native.limit = (uintptr_t)stack.base + 32768U;
   fiber->native.execution = &fiber->execution;
+#if defined(LUA_USE_VALGRIND)
   VALGRIND_MAKE_MEM_UNDEFINED(stack.base, stack.size);
   fiber->valgrind_stack =
       VALGRIND_STACK_REGISTER(stack.base, stack.base + stack.size);
+#endif
 #if defined(__SANITIZE_THREAD__)
   fiber->sanitizer_context = __tsan_create_fiber(0);
 #endif
-  start = (uintptr_t *)(stack.base + stack.size - 16U);
+#if defined(__x86_64__)
+  uintptr_t *start = (uintptr_t *)(stack.base + stack.size - 16U);
   start[0] = (uintptr_t)luaCT_boot;
   start[1] = 0; /* bootstrap never returns */
   fiber->context.rsp = (uintptr_t)start;
   fiber->context.r12 = (uintptr_t)fiber;
   __asm__ volatile("stmxcsr %0" : "=m"(fiber->context.mxcsr));
   __asm__ volatile("fnstcw %0" : "=m"(fiber->context.control));
+#elif defined(__aarch64__)
+  uintptr_t *start = (uintptr_t *)(stack.base + stack.size - 16U);
+  start[0] = start[1] = 0; /* root frame record */
+  fiber->context.sp = fiber->context.fp = (uintptr_t)start;
+  fiber->context.lr = (uintptr_t)luaCT_boot;
+  fiber->context.x19 = (uintptr_t)fiber;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(fiber->context.fpcr));
+  __asm__ volatile("mrs %0, fpsr" : "=r"(fiber->context.fpsr));
+#elif defined(__arm__)
+  fiber->context.sp = (uintptr_t)(stack.base + stack.size);
+  fiber->context.lr = (uintptr_t)luaCT_boot;
+  fiber->context.r4_r11[0] = (uintptr_t)fiber;
+  __asm__ volatile("vmrs %0, fpscr" : "=r"(fiber->context.fpscr));
+#endif
   return 0;
 }
 
@@ -76,8 +110,10 @@ LuaFiberStack luaCT_release(LuaFiber *fiber) {
   LuaFiberStack stack = fiber->stack;
   if (fiber->native.coroutine_scopes != NULL)
     abort();
+#if defined(LUA_USE_VALGRIND)
   VALGRIND_STACK_DEREGISTER(fiber->valgrind_stack);
   VALGRIND_MAKE_MEM_NOACCESS(stack.base, stack.size);
+#endif
 #if defined(__SANITIZE_THREAD__)
   __tsan_destroy_fiber(fiber->sanitizer_context);
 #endif

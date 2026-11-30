@@ -1948,7 +1948,7 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
 _Static_assert(sizeof(Table) <= LUA_TABLE_INLINE_LIMIT &&
                LUA_TABLE_INLINE_LIMIT - sizeof(Table) < LUA_TABLE_LARGE_INLINE,
                "inline table payload fits its size field");
-_Static_assert(sizeof(Limbox) == sizeof(Node *) &&
+_Static_assert(sizeof(Limbox) == _Alignof(Node) &&
                LUA_TABLE_FIXED_HASH_BYTES > LUA_TABLE_LARGE_INLINE &&
                sizeof(Table) + LUA_TABLE_FIXED_HASH_BYTES <= LUA_ALLOC_MAX,
                "fixed hash extent fits an allocation class");
@@ -2042,7 +2042,7 @@ l_sinline Table *initrow (LuaAllocBlock *block, uintptr_t sharing,
     for (i = 0; i < bytes / sizeof(Value); i++) {
       values[i].i = l_castU2S(plan->fields[i].multiplier * key +
                               plan->fields[i].addend);
-      image |= cast(uintptr_t, LUA_VNUMINT) << ((i + 1) * 8);
+      image |= luaH_recordtagbits(i, LUA_VNUMINT);
     }
     row->node = cast(Node *, plan->keys);
     row->arraydata = image;
@@ -2180,7 +2180,7 @@ Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
   lua_assert(luaH_recordcount(keys) <= LUA_RECORD_MAX_FIELDS);
   t->node = cast(Node *, keys);
   for (i = 0; i < luaH_recordcount(keys); i++)
-    tags |= cast(uintptr_t, LUA_VABSTKEY) << ((i + 1) * 8);
+    tags |= luaH_recordtagbits(i, LUA_VABSTKEY);
   t->arraydata = tags;
   if (!luaC_tasklayout(L, t, luaH_recordobject(keys)))
     luaC_objbarrier(L, t, luaH_recordobject(keys));
@@ -2227,7 +2227,7 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
       }
       else values[i] = val_(field);
     }
-    tags |= cast(uintptr_t, tag) << ((i + 1) * 8);
+    tags |= luaH_recordtagbits(i, tag);
   }
   table->arraydata = tags;
   if (!luaC_tasktable(table)) luaC_objbarrier(L, table, shape);

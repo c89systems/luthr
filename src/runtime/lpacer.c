@@ -20,7 +20,8 @@ static void deadline (global_State *g) {
 /* Invert the work/allocated-byte parameter without a floating-point fast path. */
 static l_mem runway (global_State *g, lu_mem work) {
   unsigned p = g->gcparams[LUA_GCPSTEPMUL];
-  unsigned m = p & 15u, e = p >> 4;
+  l_mem m = p & 15u;
+  unsigned e = p >> 4;
   l_mem bytes = work > cast(lu_mem, MAX_LMEM) ? MAX_LMEM : cast(l_mem, work);
   if (e != 0) { m += 16; e--; }
   if (m == 0) return MAX_LMEM;

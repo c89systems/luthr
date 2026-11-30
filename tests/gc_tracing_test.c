@@ -569,7 +569,7 @@ enum {
   STACK_PARK
 };
 
-#define TEST_SLOT_OFFER ((uintptr_t)1 << LUA_GATE_OFFER_SHIFT)
+#define TEST_SLOT_OFFER (UINT64_C(1) << LUA_GATE_OFFER_SHIFT)
 
 struct stack_wait {
   pthread_mutex_t mutex;

@@ -3021,19 +3021,19 @@ static int decodebinary (const BinaryPlan *plan, const char *bytes, size_t len,
       }
       case Kfloat: {
         float f;
-        copywithendian((char *)&f, source, size, field.little);
+        copywithendian((char *)&f, source, sizeof(f), field.little);
         setfltvalue(&values[n++], (lua_Number)f);
         break;
       }
       case Kdouble: {
         double d;
-        copywithendian((char *)&d, source, size, field.little);
+        copywithendian((char *)&d, source, sizeof(d), field.little);
         setfltvalue(&values[n++], (lua_Number)d);
         break;
       }
       case Knumber: {
         lua_Number number;
-        copywithendian((char *)&number, source, size, field.little);
+        copywithendian((char *)&number, source, sizeof(number), field.little);
         setfltvalue(&values[n++], number);
         break;
       }

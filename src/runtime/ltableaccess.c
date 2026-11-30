@@ -110,7 +110,7 @@ int luaH_claimpart (lua_State *L, Table *table, LuaHashPart *part,
           gate | LUA_HASH_WRITING, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
       break;
     if (spins == 32 || luaW_stopped(&G(L)->world)) return -1;
-    __builtin_ia32_pause();
+    lua_spinpause();
   }
   if (!validpart(L, table, layout)) {
     luaH_releasepart(L, table, part);
@@ -396,13 +396,12 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
   tracewrite(L, payload, oldtag, value);
   if (!ttisnil(value)) __atomic_store(payload, &value->value_, __ATOMIC_RELEASE);
   if (oldtag != newtag) {
-    unsigned shift = (index + 1) * 8;
-    uintptr_t mask = cast(uintptr_t, 255) << shift;
+    uintptr_t mask = luaH_recordtagbits(index, LUA_RECORD_TAG_MASK);
     uintptr_t tags = __atomic_load_n(word, __ATOMIC_RELAXED);
     uintptr_t next;
     lua_assert(__atomic_load_n(&luaH_writer(G(L), payload)->sequence,
                                __ATOMIC_RELAXED) & 1);
-    do { next = (tags & ~mask) | (cast(uintptr_t, newtag) << shift); }
+    do { next = (tags & ~mask) | luaH_recordtagbits(index, newtag); }
     while (!__atomic_compare_exchange_n(word, &tags, next, 0,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED));
   }

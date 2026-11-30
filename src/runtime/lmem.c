@@ -577,6 +577,37 @@ static int keepsparepage (global_State *g, LuaAllocPage *page) {
   return 1;
 }
 
+/* A tagged pointer may need stronger alignment than ordinary allocations.
+** Preserve the original address and size for the user's allocator. */
+#define backingextra(a) (_Alignof(LuaAllocBlock) >= (a) ? 0 : \
+                         sizeof(void *) + (a) - 1)
+
+l_sinline void *alignbacking (void *memory, size_t alignment) {
+  size_t extra = backingextra(alignment);
+  if (extra != 0 && memory != NULL) {
+    uintptr_t mask = cast(uintptr_t, alignment - 1);
+    void **aligned = cast(void **, (cast(uintptr_t, memory) + extra) & ~mask);
+    aligned[-1] = memory;
+    return aligned;
+  }
+  return memory;
+}
+
+l_sinline void *originalbacking (void *memory, size_t alignment) {
+  return backingextra(alignment) != 0 ? cast(void **, memory)[-1] : memory;
+}
+
+#define PAGE_ALIGNMENT (LUA_BLOCK_FLAGS + 1)
+#define PAGE_BACKING_EXTRA backingextra(PAGE_ALIGNMENT)
+
+l_sinline LuaAllocPage *alignpage (void *memory) {
+  return alignbacking(memory, PAGE_ALIGNMENT);
+}
+
+l_sinline void *pagebacking (LuaAllocPage *page) {
+  return originalbacking(page, PAGE_ALIGNMENT);
+}
+
 void luaM_drainsparepages (lua_State *L) {
   global_State *g = G(L);
   unsigned i, pools = luaMP_sweepcount(g);
@@ -589,7 +620,7 @@ void luaM_drainsparepages (lua_State *L) {
     *sparetail(g, pool) = head;
     while (page != NULL) {
       LuaAllocPage *next = page->next;
-      luaAL_builtin(NULL, page, page->bytes, 0);
+      luaAL_builtin(NULL, pagebacking(page), page->bytes + PAGE_BACKING_EXTRA, 0);
       page = next;
     }
   }
@@ -642,7 +673,7 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     /* Keep complete cohorts from large table allocations. Ordinary empty
     ** pools release their backing as before, including small-object churn. */
     if (!swept || !keepsparepage(g, page))
-      callfrealloc(L, page, page->bytes, 0);
+      callfrealloc(L, pagebacking(page), page->bytes + PAGE_BACKING_EXTRA, 0);
   }
   luaAL_leave(L, admitted);
   return count;
@@ -1112,7 +1143,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
 void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   size_t bytes = page->task_bytes;
   lua_assert(luaMP_taskprivate(page));
-  callfrealloc(L, page, page->bytes, 0);
+  callfrealloc(L, pagebacking(page), page->bytes + PAGE_BACKING_EXTRA, 0);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }
 
@@ -1222,11 +1253,11 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     ** hold a fresh private page without entering the allocator. */
     page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
     if (page == NULL) {
-      page = cast(LuaAllocPage *, firsttry(L, NULL, 0, bytes));
+      page = alignpage(firsttry(L, NULL, 0, bytes + PAGE_BACKING_EXTRA));
       if (page == NULL) return NULL;
       /* Backing admission may have transferred the previous cohort. */
       if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
-        callfrealloc(L, page, bytes, 0);
+        callfrealloc(L, pagebacking(page), bytes + PAGE_BACKING_EXTRA, 0);
         return NULL;
       }
     }
@@ -1406,11 +1437,11 @@ static LuaAllocPage *refill (lua_State *L, unsigned blockbytes, unsigned pool,
   bytes = growcache(L, allocationcache(L), pool, minimum, bytes);
   page = availablepage(L, pool);
   if (page == NULL) {
-    page = cast(LuaAllocPage *, firsttry(L, NULL, 0, bytes));
+    page = alignpage(firsttry(L, NULL, 0, bytes + PAGE_BACKING_EXTRA));
     if (page == NULL && bytes > minimum) {
       /* Growth is optional: a tight allocator can still supply a small page. */
       bytes = minimum;
-      page = cast(LuaAllocPage *, firsttry(L, NULL, 0, bytes));
+      page = alignpage(firsttry(L, NULL, 0, bytes + PAGE_BACKING_EXTRA));
     }
     if (page == NULL && emergency) {
       int retry = 0;
@@ -1423,7 +1454,8 @@ static LuaAllocPage *refill (lua_State *L, unsigned blockbytes, unsigned pool,
       if (page != NULL) goto ready;
       page = availablepage(L, pool);
       if (page != NULL) goto ready;
-      if (retry) page = cast(LuaAllocPage *, callfrealloc(L, NULL, 0, bytes));
+      if (retry)
+        page = alignpage(callfrealloc(L, NULL, 0, bytes + PAGE_BACKING_EXTRA));
     }
     fresh = page != NULL;
   }
@@ -1469,6 +1501,19 @@ static void *resizebacking (lua_State *L, LuaAllocBlock *block, size_t osize,
 ** accounting and retry behavior, while allocating their exact backing size. */
 void *luaM_alloccontrol (lua_State *L, size_t size) {
   return allocatebacking(L, size, 0, 1);
+}
+
+void *luaM_allocscheduler (lua_State *L, size_t size) {
+  size_t alignment = _Alignof(NativeStackContext);
+  size_t extra = backingextra(alignment);
+  if (size > MAX_SIZE - extra) return NULL;
+  return alignbacking(luaM_alloccontrol(L, size + extra), alignment);
+}
+
+void luaM_freescheduler (lua_State *L, void *block, size_t size) {
+  size_t alignment = _Alignof(NativeStackContext);
+  if (block != NULL)
+    luaM_free_(L, originalbacking(block, alignment), size + backingextra(alignment));
 }
 
 void *luaM_resizecontrol (lua_State *L, void *block, size_t osize,

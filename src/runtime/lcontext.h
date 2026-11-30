@@ -1,13 +1,24 @@
-/* Retained runtime stacks, System V x86_64. See lua.h for license. */
+/* Retained runtime stacks. See lua.h for license. */
 #ifndef lcontext_h
 #define lcontext_h
 
 #include "lstate.h"
 
 typedef struct LuaContext {
+#if defined(__x86_64__)
   uintptr_t rsp, rbx, rbp, r12, r13, r14, r15;
   unsigned mxcsr;
   unsigned short control;
+#elif defined(__aarch64__)
+  uintptr_t x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, fp, lr, sp;
+  uint64_t fpcr, d8_d15[8], fpsr;
+#elif defined(__arm__) && defined(__ARM_PCS_VFP)
+  uintptr_t r4_r11[8], sp, lr;
+  uint64_t d8_d15[8];
+  uint32_t fpscr;
+#else
+#error Unsupported Luthr context ABI
+#endif
 } LuaContext;
 
 typedef struct LuaFiberStack {

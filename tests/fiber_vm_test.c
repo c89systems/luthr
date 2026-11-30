@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/aligned.h"
 #include "private/context.h"
 #include <fenv.h>
 #include <lauxlib.h>
@@ -70,6 +71,7 @@ struct pool {
 static __thread int native_marker;
 
 static void verify_rounding(int expected) {
+#if defined(__x86_64__)
   unsigned mxcsr;
   unsigned short control;
   __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
@@ -77,6 +79,10 @@ static void verify_rounding(int expected) {
   if ((control & 0xc00U) != (unsigned)expected ||
       ((mxcsr >> 3) & 0xc00U) != (unsigned)expected)
     abort();
+#else
+  if (fegetround() != expected)
+    abort();
+#endif
 }
 
 static void check(int status) {
@@ -301,7 +307,7 @@ static int exercise_vm(int generational) {
       "if id==3 then fail_allocation() end; "
       "if id==7 then local t; t=setmetatable({}, {__index=function(self,k) "
       "return self[k]+1 end}); return t.missing end; return sum,id end";
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t carriers[CARRIERS];
   cpu_set_t allowed;
   int cpus[CARRIERS] = {-1, -1};

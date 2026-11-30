@@ -62,6 +62,7 @@ foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limi
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
 
+if(luthr_codegen)
 luthr_test_program(native_loop_test native_loop_test.c)
 set_target_properties(native_loop_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_loop_test PRIVATE -Wall -Wextra -Werror)
@@ -72,10 +73,11 @@ foreach(case IN ITEMS serial denied incremental generational cancel native_field
   set_tests_properties(native_loop_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
+endif()
 
 luthr_test_program(scheduler_test scheduler_test.c)
 set_target_properties(scheduler_test PROPERTIES C_STANDARD 99)
-target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror -mtls-dialect=gnu2)
+target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(scheduler_test PRIVATE luthr_static)
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
@@ -127,7 +129,7 @@ set_tests_properties(scheduler_nursery_native_allocation_incremental
 
 luthr_test_program(native_lifecycle_test native_lifecycle_test.c)
 set_target_properties(native_lifecycle_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror -mtls-dialect=gnu2)
+target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
 foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness stream
@@ -1040,11 +1042,11 @@ foreach(case IN ITEMS mutex condition create_oom create_oom_stack create_oom_mes
   set_tests_properties(callback_entry_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 30)
 endforeach()
 luthr_test_program(fiber_vm_test fiber_vm_test.c)
-target_sources(fiber_vm_test PRIVATE private/context_x86_64.S)
+target_sources(fiber_vm_test PRIVATE "private/context_${luthr_context}.S")
 set_target_properties(fiber_vm_test PROPERTIES C_STANDARD 99)
 target_include_directories(fiber_vm_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
 target_compile_options(fiber_vm_test PRIVATE
-  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;-mtls-dialect=gnu2>")
+  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
 target_link_libraries(fiber_vm_test PRIVATE luthr_static)
 foreach(case IN ITEMS incremental generational)
   add_test(NAME fiber_vm_${case} COMMAND fiber_vm_test ${case})
@@ -1058,11 +1060,11 @@ add_test(NAME fiber_execution_boundary COMMAND fiber_vm_test execution_boundary)
 set_tests_properties(fiber_execution_boundary PROPERTIES LABELS runtime TIMEOUT 10)
 
 luthr_test_program(native_scheduler_test native_scheduler_test.c)
-target_sources(native_scheduler_test PRIVATE private/context_x86_64.S)
+target_sources(native_scheduler_test PRIVATE "private/context_${luthr_context}.S")
 set_target_properties(native_scheduler_test PROPERTIES C_STANDARD 99)
 target_include_directories(native_scheduler_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
 target_compile_options(native_scheduler_test PRIVATE
-  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;-mtls-dialect=gnu2>")
+  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
 target_link_libraries(native_scheduler_test PRIVATE luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
@@ -1316,7 +1318,7 @@ target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 
-add_test(NAME bytecode_compile COMMAND "${LUTHR_RUNTIME_LOADER}"
+add_test(NAME bytecode_compile COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${LUTHR_RUNTIME_LOADER}"
   --library-path "${CMAKE_SYSROOT}/lib:${CMAKE_SYSROOT}/usr/lib"
   "$<TARGET_FILE:luthrc>" -o "${CMAKE_CURRENT_BINARY_DIR}/interpreter.luac"
   "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
@@ -1333,6 +1335,7 @@ add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/InstalledConsumers.cmake")
 set_tests_properties(installed_consumers PROPERTIES FIXTURES_REQUIRED sdk LABELS install TIMEOUT 60)
 
@@ -1349,8 +1352,11 @@ add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared
   gc_membership_test gc_table_scan_test gc_object_scan_test table_writers_test table_contention_test table_layout_wait_test table_partitions_test object_sharing_test object_layout_test sharing_roots_test pipe_publication_test
   gc_sweeping_test
   gc_epochs_test
-  scheduler_test native_lifecycle_test native_loop_test
+  scheduler_test native_lifecycle_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
+if(TARGET native_loop_test)
+  add_dependencies(unit_build native_loop_test)
+endif()
 if(TARGET race_detector_test)
   add_dependencies(unit_build race_detector_test)
 endif()

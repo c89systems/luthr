@@ -56,7 +56,16 @@ enum { LUA_RECORD_MAX_FIELDS = 4, LUA_RECORD_PACKED = 0x3f,
        LUA_RECORD_FLOAT = 0x3c };
 #define LUA_RECORD_FROZEN UINT64_MAX
 #define LUA_RECORD_FLOAT_EMPTY (UINT64_MAX - 1)
-_Static_assert(sizeof(uintptr_t) > LUA_RECORD_MAX_FIELDS, "record tag word");
+#if UINTPTR_MAX == UINT32_MAX
+/* The leaf builtin is the only value tag that uses its eighth bit. */
+enum { LUA_RECORD_TAG_BASE = 2, LUA_RECORD_TAG_WIDTH = 7,
+       LUA_RECORD_BUILTIN = 0x3b };
+#else
+enum { LUA_RECORD_TAG_BASE = 8, LUA_RECORD_TAG_WIDTH = 8 };
+#endif
+#define LUA_RECORD_TAG_MASK ((1u << LUA_RECORD_TAG_WIDTH) - 1u)
+_Static_assert(LUA_RECORD_TAG_BASE + LUA_RECORD_TAG_WIDTH * LUA_RECORD_MAX_FIELDS
+                 <= sizeof(uintptr_t) * CHAR_BIT, "record tag word");
 
 /* The low byte is the Lua tag. Bit 8 reserves the payload for a writer.
 ** Each publication advances the version above those bits. */
@@ -134,7 +143,7 @@ l_sinline int luaH_tryloadwide (const LuaRecordField *slot,
 ** reservation has only the two publication stores left to perform. */
 l_sinline LuaRecordField luaH_loadownedwide (const LuaRecordField *slot) {
   LuaRecordField field;
-  while (!luaH_tryloadwide(slot, &field)) __builtin_ia32_pause();
+  while (!luaH_tryloadwide(slot, &field)) lua_spinpause();
   return field;
 }
 
@@ -158,14 +167,29 @@ l_sinline LuaRecordField luaH_exchangewide (LuaRecordField *slot, lu_byte tag,
   return old;
 }
 
+l_sinline unsigned luaH_recordtagshift (unsigned index) {
+  return LUA_RECORD_TAG_BASE + index * LUA_RECORD_TAG_WIDTH;
+}
+
+l_sinline uintptr_t luaH_recordtagbits (unsigned index, unsigned tag) {
+#if UINTPTR_MAX == UINT32_MAX
+  if (tag == LUA_VBCF) tag = LUA_RECORD_BUILTIN;
+#endif
+  lua_assert(tag <= LUA_RECORD_TAG_MASK);
+  return cast(uintptr_t, tag) << luaH_recordtagshift(index);
+}
+
 l_sinline lu_byte luaH_recordtag (uintptr_t tags, unsigned index) {
-  return cast_byte(tags >> ((index + 1) * 8));
+  lu_byte tag = cast_byte((tags >> luaH_recordtagshift(index)) & LUA_RECORD_TAG_MASK);
+#if UINTPTR_MAX == UINT32_MAX
+  if (tag == LUA_RECORD_BUILTIN) return LUA_VBCF;
+#endif
+  return tag;
 }
 
 l_sinline void luaH_setrecordtag (uintptr_t *word, unsigned index, lu_byte tag) {
-  unsigned shift = (index + 1) * 8;
-  uintptr_t tags = (*word & ~(cast(uintptr_t, 255) << shift)) |
-                   (cast(uintptr_t, tag) << shift);
+  uintptr_t tags = (*word & ~luaH_recordtagbits(index, LUA_RECORD_TAG_MASK)) |
+                   luaH_recordtagbits(index, tag);
   __atomic_store_n(word, tags, __ATOMIC_RELEASE);
 }
 
@@ -795,7 +819,7 @@ LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 #define LUA_TABLE_LARGE_INLINE UCHAR_MAX
 #define LUA_TABLE_FIXED_HASH_NODES 16
 #define LUA_TABLE_FIXED_HASH_BYTES \
-  (sizeof(Node *) + LUA_TABLE_FIXED_HASH_NODES * sizeof(Node))
+  (_Alignof(Node) + LUA_TABLE_FIXED_HASH_NODES * sizeof(Node))
 
 l_sinline size_t luaH_inlinebytes (const Table *table) {
   return table->inline_bytes == LUA_TABLE_LARGE_INLINE

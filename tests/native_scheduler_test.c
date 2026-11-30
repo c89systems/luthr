@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/aligned.h"
 #include "private/context.h"
 #include <laccess.h>
 #include <lauxlib.h>
@@ -731,7 +732,7 @@ static void before_wait(struct task *task) {
   unlock(pool);
 }
 static int exercise_resource_wait(const char *name) {
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t workers[2];
   uintptr_t stacks[2];
   int id, count, carriers;
@@ -1007,7 +1008,8 @@ static int exercise_callback(const char *name) {
       "if shared.finished then shared.observed=shared.finished end; "
       "if id==2 then return nested_callback() end; "
       "if id==7 then return nested_foreign_callback() end; return n+id end";
-  struct callback_fixture *test = calloc(1, sizeof(*test));
+  struct callback_fixture *test =
+      test_aligned_calloc(_Alignof(struct callback_fixture), sizeof(*test));
   struct pool *pool;
   pthread_t providers[2], workers[WORKERS];
   struct foreign_actor probe;
@@ -1369,7 +1371,7 @@ static int exercise_stream(const char *name) {
       "if chunk==nil then break end; "
       "if check_chunk(chunk) then checkpoint:recv(); ack:send('ack') end; "
       "n=n+1 end; return n";
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   struct foreign_actor actor;
   LuaCallback registration;
   pthread_t workers[WORKERS], provider;
@@ -2252,7 +2254,7 @@ static void install_package_audit(struct pool *pool) {
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
 static int exercise_task_wait(const char *name, const char *file_path) {
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t workers[MAX_WORKERS];
   cpu_set_t available;
   int cpu, cpus[2] = {-1, -1};
@@ -2668,7 +2670,7 @@ static void stop_before_wait(struct task *task) {
 }
 static int exercise_stop_wait(const char *name) {
   static const int ids[] = {0, 1, 2, 3, 6};
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t workers[MAX_WORKERS];
   int facade = strstr(name, "facade") != NULL,
       driver = strstr(name, "driver") != NULL;
@@ -3027,7 +3029,7 @@ static int exercise_affinity(const char *name) {
       "local n=affine_scope(function(r) "
       "if affine_nested then return affine_scope(body) else return body(r) end "
       "end); local sum=0; for i=1,4000 do sum=sum+i end; return n+1";
-  struct pool *pool = calloc(1, sizeof(*pool));
+  struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t workers[MAX_WORKERS];
   int facade = strstr(name, "facade") != NULL;
   int oom = strstr(name, "oom") != NULL;
@@ -3281,7 +3283,7 @@ int main(int argc, char **argv) {
     return exercise_resource_wait(argv[1]);
   if (strncmp(argv[1], "foreign_", 8) == 0)
     return exercise_callback(argv[1]);
-  pool = calloc(1, sizeof(*pool));
+  pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   require(pool != NULL);
   generational = strstr(argv[1], "generational") != NULL;
   pool->budget = strstr(argv[1], "budget") != NULL;

@@ -754,7 +754,7 @@ static lua_Number __attribute__((noinline)) stacktonumber (lua_State *L,
 
 
 LUA_API lua_Number lua_tonumberx (lua_State *L, int idx, int *pisnum) {
-  uintptr_t argument = luaX_argument(L, idx);
+  uint64_t argument = luaX_argument(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return cast_num(luaX_argumentinteger(argument));
@@ -781,7 +781,7 @@ static lua_Integer __attribute__((noinline)) stacktointeger (lua_State *L,
 
 
 LUA_API lua_Integer lua_tointegerx (lua_State *L, int idx, int *pisnum) {
-  uintptr_t argument = luaX_argument(L, idx);
+  uint64_t argument = luaX_argument(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return luaX_argumentinteger(argument);
@@ -852,7 +852,7 @@ static const char * __attribute__((noinline)) stacktolstring (lua_State *L,
 
 
 LUA_API const char *lua_tolstring (lua_State *L, int idx, size_t *len) {
-  uintptr_t argument = luaX_argument(L, idx);
+  uint64_t argument = luaX_argument(L, idx);
   const char *bytes = luaX_argumentaddress(argument);
   if (bytes != NULL && novariant(luaX_argumenttag(argument)) == LUA_TSTRING) {
     if (len != NULL)
@@ -921,7 +921,7 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
 
 
 LUA_API void *lua_touserdata (lua_State *L, int idx) {
-  uintptr_t argument = luaX_argument(L, idx);
+  uint64_t argument = luaX_argument(L, idx);
   int tag = luaX_argumenttag(argument);
   if (tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA) {
     if (argument & LUA_ARGUMENT_INLINE) return luaX_argumentaddress(argument);
@@ -1507,7 +1507,7 @@ LUA_API int lua_rawget (lua_State *L, int idx) {
 ** even when another execution has recalled its managed slot. Readers, sealing
 ** and trace arming join the claim before borrowing the stack. */
 l_sinline int localheap (lua_State *L, int idx) {
-  uintptr_t gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
+  uint64_t gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
   return !ispseudo(idx) && (gate & ~LUA_GATE_OFFER_MASK) == 0 &&
     (gate != 0 || __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL) &&
     luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |

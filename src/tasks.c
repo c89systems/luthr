@@ -46,7 +46,7 @@ static void check(int status) {
 static void *allocate(lua_State *L, size_t size) {
   void *block;
   lua_lock(L);
-  block = luaM_alloccontrol(L, size);
+  block = luaM_allocscheduler(L, size);
   if (block != NULL)
     memset(block, 0, size);
   lua_unlock(L);
@@ -54,7 +54,7 @@ static void *allocate(lua_State *L, size_t size) {
 }
 static void release(lua_State *L, void *block, size_t size) {
   lua_lock(L);
-  luaM_free_(L, block, size);
+  luaM_freescheduler(L, block, size);
   lua_unlock(L);
 }
 static void completed(void *context) {
@@ -409,7 +409,7 @@ luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *task) {
   scheduler = task->scheduler;
   lua_lock(scheduler->host);
   luaCP_release(scheduler->host, task->task.policy);
-  luaM_free_(scheduler->host, task, sizeof(*task));
+  luaM_freescheduler(scheduler->host, task, sizeof(*task));
   lua_unlock(scheduler->host);
   check(pthread_mutex_lock(&scheduler->engine.mutex));
   scheduler->handles--;

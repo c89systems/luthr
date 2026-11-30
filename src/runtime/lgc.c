@@ -714,7 +714,10 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
     if (image != 0) return 0;
   }
   else if ((image & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS ||
-           (cast_uint(image >> 8) & (UINT32_C(0x01010101) * BIT_ISCOLLECTABLE)))
+           (image & (luaH_recordtagbits(0, BIT_ISCOLLECTABLE) |
+                     luaH_recordtagbits(1, BIT_ISCOLLECTABLE) |
+                     luaH_recordtagbits(2, BIT_ISCOLLECTABLE) |
+                     luaH_recordtagbits(3, BIT_ISCOLLECTABLE))))
     return 0;
   if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL)
     return 0;
@@ -1543,7 +1546,7 @@ static l_mem traversetable (LuaTraceWork *work, Table *h) {
         linkwork(&work->allweak, obj2gco(h));
       break;
   }
-  return keys != 0 ? 2 + luaH_recordcount(keys) : luaH_tablework(h);
+  return keys != 0 ? 2 + cast(l_mem, luaH_recordcount(keys)) : luaH_tablework(h);
 }
 
 

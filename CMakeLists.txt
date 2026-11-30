@@ -4,10 +4,8 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
 endif()
 project(luthr VERSION 0.1.0 LANGUAGES C ASM)
 
-if(NOT LUTHR_BOOTLIN_READY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-    NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR
-    NOT LUTHR_TARGET MATCHES "^x86_64-linux-(gnu|musl)$")
-  message(FATAL_ERROR "Configure with cmake/toolchains/bootlin.cmake and an x86_64 Linux target")
+if(NOT LUTHR_BOOTLIN_READY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "Configure with cmake/toolchains/bootlin.cmake and a Linux target")
 endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_INSTALL_LIBDIR lib CACHE STRING "Library directory")
@@ -15,12 +13,21 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 set(MEMORYCHECK_COMMAND_OPTIONS "--error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --show-leak-kinds=definite,indirect --fair-sched=yes")
 find_package(Threads REQUIRED)
-find_path(VALGRIND_CLIENT_INCLUDE_DIR valgrind.h PATH_SUFFIXES valgrind
-  NO_CMAKE_FIND_ROOT_PATH REQUIRED)
-foreach(header IN ITEMS valgrind.h memcheck.h)
-  configure_file("${VALGRIND_CLIENT_INCLUDE_DIR}/${header}"
-    "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client/${header}" COPYONLY)
-endforeach()
+if(LUTHR_ARCH STREQUAL "x86_64")
+  find_path(VALGRIND_CLIENT_INCLUDE_DIR valgrind.h PATH_SUFFIXES valgrind
+    NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  foreach(header IN ITEMS valgrind.h memcheck.h)
+    configure_file("${VALGRIND_CLIENT_INCLUDE_DIR}/${header}"
+      "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client/${header}" COPYONLY)
+  endforeach()
+  set(luthr_tls_option -mtls-dialect=gnu2)
+  set(luthr_context x86_64)
+  set(luthr_codegen ljit_x86_64)
+elseif(LUTHR_ARCH STREQUAL "aarch64")
+  set(luthr_context arm64)
+else()
+  set(luthr_context armhf)
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(CTest)
 include(cmake/LocalRuntime.cmake)
@@ -72,17 +79,21 @@ add_custom_target(luthr_facade_header DEPENDS "${facade_header}")
 # Keep dispatch and native paths together ahead of collector and scheduler policy.
 set(lua_sources
   laccess lallocator lapi lbarrier lcallback lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
-  ljit ljit_x86_64 lpacer lparser lpipe lpolicy lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
+  ljit ${luthr_codegen} lpacer lparser lpipe lpolicy lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
   ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
-add_library(luthr_lua_objects OBJECT ${lua_sources} src/runtime/lcontext_x86_64.S)
-target_include_directories(luthr_lua_objects PRIVATE
-  "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
+add_library(luthr_lua_objects OBJECT ${lua_sources}
+  "src/runtime/lcontext_${luthr_context}.S")
+if(LUTHR_ARCH STREQUAL "x86_64")
+  target_include_directories(luthr_lua_objects PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
+  target_compile_definitions(luthr_lua_objects PRIVATE LUA_USE_VALGRIND)
+endif()
 set_target_properties(luthr_lua_objects PROPERTIES
   C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_compile_options(luthr_lua_objects PRIVATE
-  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;-mtls-dialect=gnu2>")
+  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
 target_compile_definitions(luthr_lua_objects PRIVATE LUA_USE_LINUX)
 target_compile_definitions(luthr_lua_objects PRIVATE
   "$<$<CONFIG:Debug>:LUAI_ASSERT;LUA_USE_APICHECK>")
@@ -105,7 +116,7 @@ add_library(luthr_task_objects OBJECT src/policy.c src/tasks.c src/cpu_capacity.
 add_dependencies(luthr_task_objects luthr_facade_header)
 set_target_properties(luthr_task_objects PROPERTIES
   C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
-target_compile_options(luthr_task_objects PRIVATE -Wall -Wextra -Werror -mtls-dialect=gnu2)
+target_compile_options(luthr_task_objects PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_include_directories(luthr_task_objects PRIVATE include "${generated_include}" src/runtime)
 target_link_libraries(luthr_task_objects PRIVATE Threads::Threads)
 

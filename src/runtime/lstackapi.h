@@ -9,7 +9,7 @@
 LUAI_FUNC l_noret luaX_badrelease (void);
 
 l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
-                               uintptr_t offer) {
+                               uint64_t offer) {
   global_State *g = G(L);
   uintptr_t stack = cast(uintptr_t, L);
   int managed = (reservation & LUA_GATE_MANAGED) != 0;
@@ -18,7 +18,7 @@ l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
   unsigned requests;
   /* Preserve waiter registration and any independent slot offer. Withdrawal
   ** into a new offer starts with an exclusive slot. */
-  uintptr_t previous = __atomic_fetch_sub(&L->stack_gate.word, reservation - offer,
+  uint64_t previous = __atomic_fetch_sub(&L->stack_gate.word, reservation - offer,
                                           __ATOMIC_SEQ_CST);
   if (l_unlikely((previous & ~(cast(uintptr_t, LUA_GATE_WAITING | LUA_GATE_DORMANT) |
                                LUA_GATE_OFFER_MASK)) != reservation))
@@ -62,43 +62,43 @@ enum {
   LUA_ARGUMENT_TAG_SHIFT = 58
 };
 
-#define LUA_ARGUMENT_TAG(tag) (cast(uintptr_t, (tag) + 1) << LUA_ARGUMENT_TAG_SHIFT)
-#define LUA_ARGUMENT_ADDRESS ((cast(uintptr_t, 1) << LUA_ARGUMENT_LENGTH_SHIFT) - 1)
+#define LUA_ARGUMENT_TAG(tag) (cast(uint64_t, (tag) + 1) << LUA_ARGUMENT_TAG_SHIFT)
+#define LUA_ARGUMENT_ADDRESS ((UINT64_C(1) << LUA_ARGUMENT_LENGTH_SHIFT) - 1)
 #define LUA_ARGUMENT_MAX_LENGTH ((1u << (LUA_ARGUMENT_TAG_SHIFT - LUA_ARGUMENT_LENGTH_SHIFT)) - 1)
-#define LUA_ARGUMENT_INLINE (cast(uintptr_t, 1) << (LUA_ARGUMENT_TAG_SHIFT - 1))
+#define LUA_ARGUMENT_INLINE (UINT64_C(1) << (LUA_ARGUMENT_TAG_SHIFT - 1))
 #define LUA_ARGUMENT_INTEGER (LUA_ARGUMENT_INLINE - 1)
 #define LUA_ARGUMENT_SIGN (LUA_ARGUMENT_INLINE >> 1)
 
-l_sinline uintptr_t luaX_packpointer (void *pointer, int tag) {
-  uintptr_t address = cast(uintptr_t, pointer);
+l_sinline uint64_t luaX_packpointer (void *pointer, int tag) {
+  uint64_t address = cast(uintptr_t, pointer);
   return LUA_ARGUMENT_TAG(tag) |
     (address <= LUA_ARGUMENT_ADDRESS ? LUA_ARGUMENT_INLINE | address : 0);
 }
 
-l_sinline uintptr_t luaX_packuserdata (Udata *object) {
+l_sinline uint64_t luaX_packuserdata (Udata *object) {
   return luaX_packpointer(getudatamem(object), LUA_VUSERDATA);
 }
 
-l_sinline uintptr_t luaX_argument (lua_State *L, int idx) {
+l_sinline uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
   return slot < LUA_NATIVE_ARGUMENTS
     ? __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE) : 0;
 }
 
-l_sinline int luaX_argumenttag (uintptr_t argument) {
+l_sinline int luaX_argumenttag (uint64_t argument) {
   return cast_int(argument >> LUA_ARGUMENT_TAG_SHIFT) - 1;
 }
 
-l_sinline int luaX_inlineinteger (uintptr_t argument) {
+l_sinline int luaX_inlineinteger (uint64_t argument) {
   return (argument & ~LUA_ARGUMENT_INTEGER) ==
          (LUA_ARGUMENT_TAG(LUA_VNUMINT) | LUA_ARGUMENT_INLINE);
 }
 
-l_sinline void *luaX_argumentaddress (uintptr_t argument) {
-  return cast(void *, argument & LUA_ARGUMENT_ADDRESS);
+l_sinline void *luaX_argumentaddress (uint64_t argument) {
+  return cast(void *, cast(uintptr_t, argument & LUA_ARGUMENT_ADDRESS));
 }
 
-l_sinline lua_Integer luaX_argumentinteger (uintptr_t argument) {
+l_sinline lua_Integer luaX_argumentinteger (uint64_t argument) {
   return l_castU2S(((argument & LUA_ARGUMENT_INTEGER) ^ LUA_ARGUMENT_SIGN) -
                   LUA_ARGUMENT_SIGN);
 }
@@ -126,7 +126,7 @@ l_sinline void luaX_claimstack (LuaStackGate *gate) {
 ** allocation, parking, and other stack reservations require managed admission. */
 l_sinline uintptr_t luaX_valueenter (lua_State *L, int stackonly) {
   if (stackonly) {
-    uintptr_t expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
+    uint64_t expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
     if ((expected & ~LUA_GATE_OFFER_MASK) != 0 ||
         !__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
           expected | LUA_GATE_STACK, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))

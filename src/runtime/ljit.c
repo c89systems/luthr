@@ -14,6 +14,12 @@
 #include "lopcodes.h"
 #include "ltable.h"
 
+#if defined(__x86_64__) && defined(__linux__)
+#define NATIVE_CODE 1
+#else
+#define NATIVE_CODE 0
+#endif
+
 enum {
   JIT_MIN_WORDS = 3,
   JIT_HOT = 64,
@@ -323,7 +329,9 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
-  if (flags != NULL) {
+  if (!NATIVE_CODE || flags != NULL) {
+    unsigned plan;
+    if (flags == NULL) flags = &plan;
     *flags = 0;
     if ((fields || calls) && stackonly)
       *flags = LUA_LOOP_BOUNDED | (storage ? 0 : LUA_LOOP_STACK_ONLY);
@@ -340,6 +348,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     }
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
+    if (!NATIVE_CODE && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS)))
+      return -1;
   }
   if (dispatch != NULL) *dispatch = loopdispatch;
   return start;
@@ -440,7 +450,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
-  if (p->sizep == 0 && callentry(p, &flags)) {
+  if (NATIVE_CODE && p->sizep == 0 && callentry(p, &flags)) {
     sites = luaM_tryalloc(L, sizeof(*sites));
     if (sites != NULL) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
@@ -465,6 +475,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
     if (start < 0) continue;
     sites[count++] = (LuaLoopSite){
       .pc = start, .words = cast_uint(pc - start + 1),
+      .entry = NATIVE_CODE ? LUA_LOOP_COLD : LUA_LOOP_UNAVAILABLE,
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
@@ -489,6 +500,7 @@ LuaLoopSite *luaJ_loopat (const Proto *p, int pc) {
 }
 
 
+#if NATIVE_CODE
 static int reservebytes (global_State *g, size_t bytes) {
   size_t capacity = __atomic_load_n(&g->native_loop_bytes, __ATOMIC_RELAXED);
   do {
@@ -563,6 +575,12 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
   }
   return code > LUA_LOOP_UNAVAILABLE ? code : 0;
 }
+#else
+uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
+  UNUSED(L); UNUSED(p); UNUSED(site);
+  return 0;
+}
+#endif
 
 
 static void freenative (lua_State *L, LuaLoopSite *sites, size_t count,

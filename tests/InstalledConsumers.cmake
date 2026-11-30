@@ -11,6 +11,7 @@ run("${CMAKE_COMMAND}" -E env PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR=
   "${CMAKE_COMMAND}" -S "${source_dir}/tests/consumer" -B "${build_dir}/consumer"
   -G Ninja "-DCMAKE_TOOLCHAIN_FILE=${source_dir}/cmake/toolchains/bootlin.cmake"
   "-DCPKT_LIFECYCLE_SCRIPTS_DIR=${lifecycle_scripts}" "-DLUTHR_TARGET=${target}"
+  "-DCMAKE_CROSSCOMPILING_EMULATOR=${runner}"
   "-DCMAKE_BUILD_TYPE=${config}" "-DCMAKE_PREFIX_PATH=${build_dir}/relocated-sdk"
   "-DCMAKE_FIND_ROOT_PATH=${build_dir}/relocated-sdk"
   "-DLUTHR_SOURCE_DIR=${source_dir}")

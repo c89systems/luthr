@@ -320,9 +320,9 @@ static int changeslot (LuaExecutionSlot *slot, void *previous, void *next) {
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
-static int takeoffer (LuaScheduledTask *task, uintptr_t offer) {
+static int takeoffer (LuaScheduledTask *task, uint64_t offer) {
   LuaStackGate *gate = &task->root.thread->stack_gate;
-  uintptr_t word = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST);
+  uint64_t word = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST);
   do {
     if ((word & LUA_GATE_OFFER_MASK) != offer) return 0;
   } while (!__atomic_compare_exchange_n(&gate->word, &word,
@@ -384,7 +384,7 @@ static void releaseownedslot (LuaExecutionSlot *slot, LuaScheduledTask *task) {
 void luaSC_releaseslot (LuaScheduledTask *task) {
   LuaExecutionSlot *slot = task->slot;
   int managed = task->fiber.execution.allocation_cache != NULL;
-  uintptr_t offer = task->stack_offer;
+  uint64_t offer = task->stack_offer;
   if (slot == NULL) return;
   bindslot(task, NULL);
   task->stack_offer = 0;
@@ -473,7 +473,7 @@ static int tryslot (LuaScheduledTask *task, int reclaim) {
 static int reclaimoffer (LuaExecution *execution) {
   LuaScheduledTask *task = execution->context;
   LuaExecutionSlot *slot = task->slot;
-  uintptr_t offer = task->stack_offer;
+  uint64_t offer = task->stack_offer;
   if (slot == NULL) return 0;
   task->stack_offer = 0;
   if (offer != 0 ? !takeoffer(task, offer)
@@ -1393,7 +1393,7 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
   luaM_free_(L, s->slots, sizeof(*s->slots) * s->config.slots);
   for (i = 0; i < s->config.carriers; i++)
     luaX_checksync(pthread_cond_destroy(&s->carriers[i].changed));
-  luaM_free_(L, s->carriers, sizeof(*s->carriers) * s->config.carriers);
+  luaM_freescheduler(L, s->carriers, sizeof(*s->carriers) * s->config.carriers);
   s->slots = NULL;
   s->carriers = NULL;
   __atomic_store_n(&G(L)->scheduler, NULL, __ATOMIC_RELEASE);
@@ -1456,7 +1456,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     }
   }
   s->slots = luaM_realloc_(L, NULL, 0, config->slots * sizeof(*s->slots));
-  s->carriers = luaM_realloc_(L, NULL, 0, config->carriers * sizeof(*s->carriers));
+  s->carriers = luaM_allocscheduler(L, config->carriers * sizeof(*s->carriers));
   if (s->slots == NULL || s->carriers == NULL) status = ENOMEM;
   else {
     memset(s->slots, 0, config->slots * sizeof(*s->slots));
@@ -1486,8 +1486,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     while (initialized != 0)
       luaX_checksync(pthread_mutex_destroy(&s->slots[--initialized].mutex));
     luaM_free_(L, s->slots, s->slots ? config->slots * sizeof(*s->slots) : 0);
-    luaM_free_(L, s->carriers,
-               s->carriers ? config->carriers * sizeof(*s->carriers) : 0);
+    luaM_freescheduler(L, s->carriers, config->carriers * sizeof(*s->carriers));
     s->slots = NULL;
     s->carriers = NULL;
     __atomic_store_n(&G(L)->scheduler, NULL, __ATOMIC_RELEASE);
@@ -1500,7 +1499,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     s->slots[i].allocation.global = G(L);
     s->slots[i].allocation.permission = &s->slots[i].owner;
     if (i < LUA_GATE_OFFER_MASK >> LUA_GATE_OFFER_SHIFT)
-      s->slots[i].stack_offer = (cast(uintptr_t, i) + 1) << LUA_GATE_OFFER_SHIFT;
+      s->slots[i].stack_offer = (cast(uint64_t, i) + 1) << LUA_GATE_OFFER_SHIFT;
     s->slots[i].allocation.slot_pages = &s->slots[i].stack_pages;
     s->slots[i].allocation.returned = cachereturned;
     s->slots[i].allocation.context = s;

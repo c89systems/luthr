@@ -420,7 +420,7 @@ enum { LSTR_ZEROHASH = 1, LSTR_TASK = 2, LSTR_TASKLIVE = 4,
 /*
 ** Header for a string value.
 */
-typedef struct TString {
+typedef struct __attribute__((aligned(8))) TString {
   CommonHeader;
   lu_byte extra;  /* reserved short string or long-string flags */
   ls_byte shrlen;  /* inline length, or a negative layout kind */

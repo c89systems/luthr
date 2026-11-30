@@ -218,6 +218,14 @@ typedef void (*voidf)(void);
 
 #define l_sinline	static l_inline
 
+l_sinline void lua_spinpause (void) {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+  __asm__ volatile ("yield");
+#endif
+}
+
 
 /*
 ** An unsigned with (at least) 4 bytes
