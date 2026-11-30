@@ -2063,7 +2063,8 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
       setnilvalue2s(slot);
     L->top.p = ci->top.p;
     ++L->poll_remaining;  /* the body charges its own instructions */
-    resume = luaJ_runcall(address, L, base, cl);
+    /* AArch64 managed bodies use ordinary executable text. */
+    resume = cast(LuaCallCode, address)(L, base, cl);
     updatetrap(ci);
     if (resume == 0 && !trap && !gethookmask(L)) {
       --L->poll_remaining;

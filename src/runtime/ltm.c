@@ -18,11 +18,14 @@
 #include "laccess.h"
 #include "lroots.h"
 #include "ldo.h"
+#include "ljit.h"
 #include "lgc.h"
 #include "lobject.h"
+#include "lopcodes.h"
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
+#include "ltask.h"
 #include "ltm.h"
 #include "lvm.h"
 
@@ -118,8 +121,49 @@ void luaT_callTM (lua_State *L, const TValue *f, const TValue *p1,
 }
 
 
+#if !defined(HARDSTACKTESTS)
+/* A bounded, read-only body can use scratch registers above the caller.
+** A guard failure discards those registers and enters the normal frame. */
+static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
+                       const TValue *p2, StkId result) {
+  const Proto *p = closure->p;
+  const LuaLoopSite *site = p->loops;
+  StkId base = L->top.p, slot;
+  unsigned budget = L->poll_remaining;
+  uintptr_t body;
+  Instruction exit;
+  OpCode op;
+  if (site == NULL || p->sizeloops != 1 || !(site->flags & LUA_CALL_MANAGED) ||
+      p->numparams != 2 || budget <= site->words || !isLua(L->ci) ||
+      L->ci->u.l.trap || gethookmask(L) || L->policy != NULL ||
+      luaTK_hasstops(L) || luaC_tracing(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      base < L->ci->top.p || L->stack_last.p - base <= p->maxstacksize)
+    return 0;
+  body = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
+  if (body <= LUA_LOOP_UNAVAILABLE) return 0;
+  setobj2s(L, base, p1);
+  setobj2s(L, base + 1, p2);
+  for (slot = base + 2; slot < base + p->maxstacksize; slot++) setnilvalue2s(slot);
+  exit = p->code[cast(LuaCallCode, body)(L, base, closure)];
+  op = GET_OPCODE(exit);
+  if ((op == OP_RETURN0 || op == OP_RETURN1) &&
+      !gethookmask(L) && !luaTK_hasstops(L)) {
+    --L->poll_remaining;
+    if (op == OP_RETURN1) { setobjs2s(L, result, base + GETARG_A(exit)); }
+    else setnilvalue2s(result);
+    return 1;
+  }
+  L->poll_remaining = budget;
+  return 0;
+}
+#endif
+
 lu_byte luaT_callTMres (lua_State *L, const TValue *f, const TValue *p1,
                         const TValue *p2, StkId res) {
+#if !defined(HARDSTACKTESTS)
+  if (ttisLclosure(f) && trymethod(L, clLvalue(f), p1, p2, res))
+    return ttypetag(s2v(res));
+#endif
   ptrdiff_t result = savestack(L, res);
   StkId func = L->top.p;
   setobj2s(L, func, f);  /* push function (assume EXTRA_STACK) */

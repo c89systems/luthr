@@ -68,13 +68,16 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
     [OP_LOADK] = &&loadk, [OP_LOADNIL] = &&loadnil,
     [OP_LOADTRUE] = &&loadtrue, [OP_LOADFALSE] = &&loadfalse,
     [OP_LFALSESKIP] = &&lfalseskip, [OP_GETUPVAL] = &&getupval,
-    [OP_SETUPVAL] = &&setupval, [OP_GETTABUP] = &&gettabup,
+    [OP_SETUPVAL] = &&setupval, [OP_GETTABUP] = &&gettabup, [OP_GETFIELD] = &&getfield,
     [OP_CALL] = &&call, [OP_LEN] = &&len, [OP_ADD] = &&add,
-    [OP_ADDI] = &&addi, [OP_EQ] = &&equal, [OP_EQK] = &&equalnil,
+    [OP_ADDI] = &&addi, [OP_ADDK] = &&addk, [OP_SUBK] = &&subk, [OP_MULK] = &&mulk,
+    [OP_EQ] = &&equal, [OP_EQK] = &&equalconstant,
     [OP_TEST] = &&test, [OP_JMP] = &&jump,
     [OP_RETURN0] = &&exit, [OP_RETURN1] = &&exit
   };
   const Proto *p = closure->p;
+  const LuaLoopSite *site = p->nativecall != NULL ? p->nativecall : p->loops;
+  const uint32_t increments = site->captureadds;
   const Instruction *pc = p->code;
   unsigned budget = L->poll_remaining;
   Instruction ins;
@@ -116,7 +119,7 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
   ADVANCE(1);
  getupval: {
   unsigned index = cast_uint(pc - p->code);
-  if (p->nativecall->captureadds & (UINT32_C(1) << index)) {
+  if (increments & (UINT32_C(1) << index)) {
     unsigned words = addcapture(L, base, closure, pc);
     if (words != 0) {
       pc += words;
@@ -132,6 +135,9 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
   ADVANCE(1);
  gettabup:
   if (!readcapturedfield(L, closure, RA, ins)) goto exit;
+  ADVANCE(1);
+ getfield:
+  if (!getfield(L, RA, RB, &p->k[GETARG_C(ins)])) goto exit;
   ADVANCE(1);
  call:
   ra = RA;
@@ -157,14 +163,32 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
   setivalue(RA, intop(+, ivalue(left), GETARG_sC(ins)));
   ADVANCE(2);
  }
+#define ARITHMETIC_K(label, intarith, numarith) \
+ label: { \
+  const TValue *left = RB, *right = &p->k[GETARG_C(ins)]; \
+  lua_Number a, b; \
+  if (ttisinteger(left) && ttisinteger(right)) { \
+    setivalue(RA, intop(intarith, ivalue(left), ivalue(right))); \
+  } \
+  else if (tonumberns(left, a) && tonumberns(right, b)) { \
+    setfltvalue(RA, numarith(L, a, b)); \
+  } \
+  else goto exit; \
+  ADVANCE(2); \
+ }
+ ARITHMETIC_K(addk, +, luai_numadd)
+ ARITHMETIC_K(subk, -, luai_numsub)
+ ARITHMETIC_K(mulk, *, luai_nummul)
+#undef ARITHMETIC_K
  equal:
   if (gethookmask(L)) goto exit;
   condition = comparevalues(RA, RB);
   if (condition < 0) goto exit;
   goto conditional;
- equalnil:
+ equalconstant:
   if (gethookmask(L)) goto exit;
-  condition = ttisnil(RA);  /* only nil is eligible */
+  condition = comparevalues(RA, &p->k[GETARG_B(ins)]);
+  if (condition < 0) goto exit;
   goto conditional;
  test:
   if (gethookmask(L)) goto exit;

@@ -457,21 +457,23 @@ void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
-  if (p->sizep == 0 && callentry(p, &flags) &&
-      (NATIVE_LOOPS || !(flags & LUA_CALL_MANAGED))) {
+  if (p->sizep == 0 && callentry(p, &flags)) {
     sites = luaM_tryalloc(L, sizeof(*sites));
     if (sites != NULL) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
-#if !NATIVE_CALLS
-      sites->entry = cast(uintptr_t, luaJ_portablecall);
-      sites->captureadds = luaJ_portableincrements(p);
+#if !NATIVE_LOOPS
+      if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
+        sites->entry = cast(uintptr_t, luaJ_portablecall);
+        sites->captureadds = luaJ_portableincrements(p);
+      }
 #endif
       if (flags & LUA_CALL_MANAGED) {
         p->loops = sites;
         p->sizeloops = 1;
       }
       else p->nativecall = sites;
-      if (NATIVE_LOOPS) p->dispatch[0].opcode = LUA_NATIVE_BODY;
+      if (NATIVE_LOOPS || (flags & LUA_CALL_MANAGED))
+        p->dispatch[0].opcode = LUA_NATIVE_BODY;
     }
     return;
   }

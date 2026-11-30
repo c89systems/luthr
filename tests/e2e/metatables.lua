@@ -382,10 +382,17 @@ do
   end
   assert(sum(receiver,256)==256*42)
   assert(sum(receiver,256)==256*42)
+  assert(not pcall(function() return receiver.unexpected end))
+  receiver.value=math.maxinteger
+  assert(sum(receiver,256)==-512)
   receiver.value=1.25
   assert(sum(receiver,256)==256*2.5)
-  receiver.value=setmetatable({}, {__mul=function(_,scale) return scale+40 end})
-  assert(sum(receiver,256)==256*42)
+  local products=0
+  receiver.value=setmetatable({}, {__mul=function(_,scale)
+    products=products+1
+    return scale+40
+  end})
+  assert(sum(receiver,256)==256*42 and products==256)
   receiver.value=nil
   local calls=0
   getmetatable(receiver).__index=function(object,key)
