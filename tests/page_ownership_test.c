@@ -531,7 +531,7 @@ static void garbage(lua_State *L, struct fixture *f, int hold) {
     memset(blocks[i], (unsigned char)i, BYTES);
   }
   if (hold)
-    f->held = pageof(blocks[BLOCKS / 2]);
+    f->held = luaMP_backing(pageof(blocks[BLOCKS / 2]));
   for (i = 0; i < BLOCKS; i++)
     luaM_free_(L, blocks[i], BYTES);
   lua_unlock(L);

@@ -368,7 +368,9 @@ static void *run(void *context) {
     (void)lua_gc(state, LUA_GCGEN);
   lua_pushcfunction(state, reopen);
   lua_setglobal(state, "reopen");
-  if (strstr(test->mode, "semantics") != NULL)
+  if (strstr(test->mode, "semantics") != NULL) {
+    lua_pushinteger(state, (lua_Integer)(2 * sizeof(long) + sizeof(size_t)));
+    lua_setglobal(state, "native_pack_size");
     execute(
         state,
         "local s=string; local z=s.char(0); assert(s.len('a'..z..'b')==3); "
@@ -436,13 +438,14 @@ static void *run(void *context) {
         "assert(t[12]=='xy'..z..z and t[13]=='abc' and t[14]=='z' and "
         "t[15]==#p+1); "
         "assert(s.pack('<I2',258)=='\\2\\1' and s.pack('>I2',258)=='\\1\\2'); "
-        "assert(s.packsize('>!4bXi4i4c3')==11 and s.packsize('=lLT')==24); "
+        "assert(s.packsize('>!4bXi4i4c3')==11 and "
+        "s.packsize('=lLT')==native_pack_size); "
         "assert(s.packsize('x'..z..'?')==1 and s.pack('c0','')==''); "
         "a,b=s.unpack('>I2','xx'..s.pack('>I2',258),-2); assert(a==258 and "
         "b==5); "
         "a,b=s.unpack('c0',''); assert(a=='' and b==1); "
         "assert(s.unpack('i16',s.pack('i16',-1))==-1)");
-  else if (strstr(test->mode, "errors") != NULL)
+  } else if (strstr(test->mode, "errors") != NULL)
     execute(
         state,
         "for _,f in ipairs({function() string.sub({},1) end,"

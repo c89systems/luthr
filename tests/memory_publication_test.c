@@ -602,7 +602,9 @@ static void page_growth(int limited) {
     fprintf(stderr, "pooled backing allocations: %u calls, largest %zu\n",
             allocator.calls, allocator.max_request);
     require(count == 1500 && allocator.calls < 20);
-    require(allocator.max_request > 4096 && allocator.max_request <= 65536);
+    require(allocator.max_request > 4096 &&
+            allocator.max_request <=
+                LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA);
     require(allocator.live <= base + 262144);
   }
   for (i = 0; i < count; i++) {

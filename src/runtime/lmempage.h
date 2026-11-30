@@ -263,6 +263,18 @@ enum { LUA_PAGE_OPEN, LUA_PAGE_RETURNING, LUA_PAGE_SWEEPING, LUA_PAGE_SWEPT };
 enum { LUA_BLOCK_RETIRED = 1, LUA_BLOCK_COLLECTABLE = 2, LUA_BLOCK_NEW = 4,
        LUA_BLOCK_PARITY = 8, LUA_BLOCK_BIRTH = LUA_BLOCK_NEW | LUA_BLOCK_PARITY,
        LUA_BLOCK_FLAGS = LUA_BLOCK_RETIRED | LUA_BLOCK_COLLECTABLE | LUA_BLOCK_BIRTH };
+
+/* Preserve the address and size received from the embedder's allocator when
+** the tagged page pointer needs stronger alignment. */
+#define luaMP_backingextra(a) (_Alignof(LuaAllocBlock) >= (a) ? 0 : \
+                               sizeof(void *) + (a) - 1)
+#define LUA_ALLOC_PAGE_ALIGNMENT (LUA_BLOCK_FLAGS + 1)
+#define LUA_ALLOC_PAGE_BACKING_EXTRA luaMP_backingextra(LUA_ALLOC_PAGE_ALIGNMENT)
+
+l_sinline void *luaMP_backing (LuaAllocPage *page) {
+  return LUA_ALLOC_PAGE_BACKING_EXTRA != 0 ? cast(void **, page)[-1] : page;
+}
+
 #define luaMP_header(b) __atomic_load_n(&(b)->block.page, __ATOMIC_ACQUIRE)
 #define luaMP_retired(b) ((luaMP_header(b) & LUA_BLOCK_RETIRED) != 0)
 #define luaMP_pageof(header) cast(LuaAllocPage *, (header) & ~cast(uintptr_t, LUA_BLOCK_FLAGS))
