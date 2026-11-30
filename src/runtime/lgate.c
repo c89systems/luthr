@@ -788,7 +788,12 @@ static void warmcallback (lua_State *L, int nargs, NativeStackContext *context) 
   if (site == NULL || nargs < p->numparams || L->poll_remaining <= site->words ||
       gethookmask(L) || L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L))
     return;
-  if (luaJ_prepare(L, p, site) != 0) context->compiled_reentry = 1;
+  if (luaJ_prepare(L, p, site) != 0) {
+    context->compiled_reentry = 1;
+#if defined(__APPLE__)
+    context->compiled_reentry |= site->flags & LUA_CALL_READS_STORAGE;
+#endif
+  }
 }
 #endif
 
@@ -802,11 +807,23 @@ l_noipa int luaX_callenter (lua_State *L, int nargs, int nresults,
   if (context->api_region == NULL &&
       (execution == NULL || execution->native_depth != 0)) {
     if (status == NULL && context->compiled_reentry) {
-      unsigned entry = luaX_tryobserveframe(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                                                LUA_WORLD_ARM_TRACE);
+      unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
+      unsigned entry = 0;
+#if defined(__APPLE__)
+      /* A warm storage reader can acquire both permissions together. */
+      if ((context->compiled_reentry & LUA_CALL_READS_STORAGE) &&
+          luaX_trysharedaccess(L, requests)) entry = LUA_CALL_STORAGE_CLAIM;
+#endif
+      if (entry == 0) entry = luaX_tryobserveframe(L, requests);
       bounded = entry != 0;
       if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry))
         return 1;
+#if defined(__APPLE__)
+      if (entry & LUA_CALL_STORAGE_CLAIM) {
+        luaX_leavesharedread(L);
+        bounded = 0;
+      }
+#endif
       context->compiled_reentry = 0;
     }
     /* A protected trampoline can itself have set the scalar reentry hint. */

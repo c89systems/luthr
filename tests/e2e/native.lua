@@ -19,6 +19,7 @@ do
   assert(native.callback(increment) == 3.5)
 
   local function receive(chunk)
+    assert(chunk)
     value = value + #chunk
     return value
   end
@@ -36,6 +37,9 @@ do
   end})
   assert(native.callback(receive, chunk) == 407 and calls == 1)
   assert(native.callback(receive, 'abc') == 410)
+  assert(native.callback(increment) == 411)
+  assert(native.callback(receive, 'abc') == 414)
+  assert(native.callback(function(n) return 3 * n end, 14) == 42)
 end
 local marker={}
 local ok, failure=pcall(native.callback,function() error(marker) end,0)

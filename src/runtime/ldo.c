@@ -1545,6 +1545,11 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
   api_checkresults(L, nargs, wanted);
   storage = site->flags & LUA_CALL_READS_STORAGE;
+#if defined(__APPLE__)
+  context->compiled_reentry = cast_byte(1 | storage);
+  if (entry & LUA_CALL_STORAGE_CLAIM) storage = LUA_CALL_READS_STORAGE;
+  else
+#endif
   if (storage && !luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                          LUA_WORLD_ARM_TRACE)) return 0;
   if ((entry & LUA_NATIVE_FRESH_STRING) && nargs != 0 && wanted == 0) {

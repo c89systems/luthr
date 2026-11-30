@@ -32,6 +32,7 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, lua_State *L, StkId base,
 enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
+enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts */
 #if defined(__arm__) || defined(__APPLE__)
 #define LUA_PORTABLE_CALLBACKS 1
 #else
