@@ -156,6 +156,20 @@ do
 end
 
 do
+  local calls, total=0,0
+  local function accumulate(delta)
+    calls=calls+1
+    total=total+delta
+    return total
+  end
+  for i=1,130 do assert(native.call(1,accumulate,1)==i) end
+  -- The integer guard can exit after the first capture has changed.
+  assert(native.call(1,accumulate,0.5)==130.5 and calls==131)
+  total=math.maxinteger
+  assert(native.call(1,accumulate,1)==math.mininteger and calls==132)
+end
+
+do
   local priority={}
   local function item(rank)
     local function less(other) return rank<priority[other] end

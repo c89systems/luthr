@@ -9,6 +9,7 @@
 #include "ldebug.h"
 #include "lfunc.h"
 #include "ljit.h"
+#include "ljitcall.h"
 #include "lopcodes.h"
 #include "lscheduler.h"
 #include "ltableaccess.h"
@@ -277,18 +278,6 @@ static void divide (Emitter *e, OpCode op, unsigned a, unsigned b,
 }
 
 
-static int getfield (lua_State *L, TValue *dst, const TValue *table,
-                     const TValue *key) {
-  TValue result;
-  lu_byte tag;
-  if (!ttistable(table) ||
-      !luaH_trygetshortstr(L, hvalue(table), tsvalue(key), &result, &tag) ||
-      luaV_needsindex(tag))
-    return 0;
-  setobj(L, dst, &result);
-  return 1;
-}
-
 /* A method hit resolves entirely under the loop's existing stack and
 ** storage claim. Retry misses and function-valued __index in the VM before
 ** writing either destination. */
@@ -492,9 +481,6 @@ static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
   return 1;
 }
 
-static int readcapture (lua_State *L, LClosure *closure, TValue *result,
-                         unsigned index);
-
 static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   if (frame->detached != NULL)
     return readcapture(frame->thread, frame->closure, dst, index);
@@ -506,8 +492,6 @@ static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
 static int tryloopupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return readcapture(frame->thread, frame->closure, dst, index);
 }
-
-static int comparevalues (const TValue *left, const TValue *right);
 
 #if !defined(HARDSTACKTESTS)
 /* This form returns no values and cannot allocate or run user code. A
@@ -1600,56 +1584,6 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     linkbranch(&e, e.exits[pc], e.next);
   leaveframe(&e);
   return !e.failed;
-}
-
-static int readcapture (lua_State *L, LClosure *closure,
-                        TValue *result, unsigned index) {
-  UpVal *cell = luaF_capturecell(closure, index);
-  if (!luaF_localupval(L, cell))
-    return luaF_tryloadshared(cell, result);
-  setobj(L, result, luaF_privateslot(L, cell));
-  return 1;
-}
-
-static int readcapturedfield (lua_State *L, LClosure *closure,
-                              TValue *result, Instruction ins) {
-  TValue receiver;
-  return readcapture(L, closure, &receiver, GETARG_B(ins)) &&
-         getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
-}
-
-/* A guard exit retains the original EQ so metamethods and unbounded string
-** comparisons execute with an ordinary Lua frame and work checkpoints. */
-static int comparevalues (const TValue *left, const TValue *right) {
-  if ((ttistable(left) && ttistable(right)) ||
-      (ttisfulluserdata(left) && ttisfulluserdata(right)))
-    return gcvalue(left) == gcvalue(right) ? 1 : -1;
-  if (ttisstring(left) && ttisstring(right)) {
-    TString *a = tsvalue(left), *b = tsvalue(right);
-    size_t len = tsslen(a);
-    if (a == b) return 1;
-    if (len > LUA_NATIVE_WORK_SLICE / 4 && len == tsslen(b)) return -1;
-  }
-  return luaV_rawequalobj(left, right);
-}
-
-static int writecapture (lua_State *L, LClosure *closure,
-                         const TValue *value, unsigned index) {
-  UpVal *cell = luaF_capturecell(closure, index);
-  uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
-  lua_Unsigned integer;
-  if (sharing == cast(uintptr_t, L)) {
-    if (!upisopen(cell) || iscollectable(value)) return 0;
-    setobj(L, luaF_privateslot(L, cell), value);
-    return 1;
-  }
-  if (sharing != LUA_OBJECT_SHARED) return luaF_trystoreinteger(cell, value);
-  integer = luaF_packinteger(value);
-  if (integer == 0) return 0;
-  /* This body excludes trace arming. The immediate word supersedes the
-  ** general slot; the next wide writer publishes its slot with zero. */
-  __atomic_store_n(&cell->integer, integer, __ATOMIC_RELEASE);
-  return 1;
 }
 
 /* The claim retains cells until the body exits. Resolve the closure's

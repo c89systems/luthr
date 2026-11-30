@@ -15,9 +15,15 @@
 #include "ltable.h"
 
 #if defined(__x86_64__) && defined(__linux__)
-#define NATIVE_CODE 1
+#define NATIVE_LOOPS 1
 #else
-#define NATIVE_CODE 0
+#define NATIVE_LOOPS 0
+#endif
+
+#if NATIVE_LOOPS || (defined(__aarch64__) && defined(__linux__))
+#define NATIVE_CALLS 1
+#else
+#define NATIVE_CALLS 0
 #endif
 
 enum {
@@ -330,7 +336,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
-  if (!NATIVE_CODE || flags != NULL) {
+  if (!NATIVE_LOOPS || flags != NULL) {
     unsigned plan;
     if (flags == NULL) flags = &plan;
     *flags = 0;
@@ -349,7 +355,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     }
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
-    if (!NATIVE_CODE && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS)))
+    if (!NATIVE_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS)))
       return -1;
   }
   if (dispatch != NULL) *dispatch = loopdispatch;
@@ -451,7 +457,8 @@ void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
-  if (NATIVE_CODE && p->sizep == 0 && callentry(p, &flags)) {
+  if (NATIVE_CALLS && p->sizep == 0 && callentry(p, &flags) &&
+      (NATIVE_LOOPS || !(flags & LUA_CALL_MANAGED))) {
     sites = luaM_tryalloc(L, sizeof(*sites));
     if (sites != NULL) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
@@ -476,7 +483,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
     if (start < 0) continue;
     sites[count++] = (LuaLoopSite){
       .pc = start, .words = cast_uint(pc - start + 1),
-      .entry = NATIVE_CODE ? LUA_LOOP_COLD : LUA_LOOP_UNAVAILABLE,
+      .entry = NATIVE_LOOPS ? LUA_LOOP_COLD : LUA_LOOP_UNAVAILABLE,
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
@@ -501,7 +508,7 @@ LuaLoopSite *luaJ_loopat (const Proto *p, int pc) {
 }
 
 
-#if NATIVE_CODE
+#if NATIVE_CALLS
 static int reservebytes (global_State *g, size_t bytes) {
   size_t capacity = __atomic_load_n(&g->native_loop_bytes, __ATOMIC_RELAXED);
   do {
@@ -538,8 +545,13 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   if (allocation != NULL) {
     address = cast(uintptr_t, allocation);
     code = allocation + (page - address % page) % page;
-    int emitted = site == p->nativecall || (site->flags & LUA_CALL_MANAGED)
-      ? luaJ_emitcall(p, code, codesize) : luaJ_emit(p, site, code, codesize);
+    int emitted;
+#if NATIVE_LOOPS
+    if (site != p->nativecall && !(site->flags & LUA_CALL_MANAGED))
+      emitted = luaJ_emit(p, site, code, codesize);
+    else
+#endif
+      emitted = luaJ_emitcall(p, code, codesize);
     if (emitted) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
