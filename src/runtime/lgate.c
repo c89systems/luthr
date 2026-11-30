@@ -24,6 +24,7 @@
 #include "lgate.h"
 #include "ldo.h"
 #include "lgc.h"
+#include "ljit.h"
 #include "lmem.h"
 #include "lstate.h"
 #include "lstackapi.h"
@@ -767,10 +768,29 @@ static __attribute__((noinline)) int enterothercall (lua_State *L,
   return 0;
 }
 
+#if !defined(__x86_64__) && !defined(HARDSTACKTESTS)
+/* Prepare the detached callback on the managed miss. Lua-to-Lua calls
+** continue through the interpreter's ordinary specialized dispatch. */
+static void warmcallback (lua_State *L, int nargs, NativeStackContext *context) {
+  const TValue *function;
+  Proto *p;
+  LuaLoopSite *site;
+  api_checkpop(L, nargs + 1);
+  function = s2v(L->top.p - (nargs + 1));
+  if (!ttisLclosure(function)) return;
+  p = clLvalue(function)->p;
+  site = p->nativecall;
+  if (site == NULL || nargs < p->numparams || L->poll_remaining <= site->words ||
+      gethookmask(L) || L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L))
+    return;
+  if (luaJ_prepare(L, p, site) != 0) context->compiled_reentry = 1;
+}
+#endif
+
 l_noipa int luaX_callenter (lua_State *L, int nargs, int nresults,
-                                TStatus *status) {
+                            TStatus *status) {
   NativeStackContext *context = luaE_resolvestack(&thread_context);
-  int bounded = 0;
+  int completed, bounded = 0;
   if (status != NULL) *status = LUA_OK;
 #if !defined(HARDSTACKTESTS)
   LuaExecution *execution = context->execution;
@@ -794,7 +814,13 @@ l_noipa int luaX_callenter (lua_State *L, int nargs, int nresults,
     }
   }
 #endif
-  return enterothercall(L, context, nargs, nresults, bounded);
+  completed = enterothercall(L, context, nargs, nresults, bounded);
+#if !defined(__x86_64__) && !defined(HARDSTACKTESTS)
+  if (!completed && status == NULL && context->api_region == NULL &&
+      !isLua(L->ci))
+    warmcallback(L, nargs, context);
+#endif
+  return completed;
 }
 
 void luaX_apileave (lua_State *L) {

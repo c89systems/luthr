@@ -470,7 +470,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
         p->sizeloops = 1;
       }
       else p->nativecall = sites;
-      p->dispatch[0].opcode = LUA_NATIVE_BODY;
+      if (NATIVE_LOOPS) p->dispatch[0].opcode = LUA_NATIVE_BODY;
     }
     return;
   }
@@ -593,8 +593,9 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
 }
 #else
 uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
-  UNUSED(L); UNUSED(p); UNUSED(site);
-  return 0;
+  uintptr_t body = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
+  UNUSED(L); UNUSED(p);
+  return body > LUA_LOOP_UNAVAILABLE ? body : 0;
 }
 #endif
 
