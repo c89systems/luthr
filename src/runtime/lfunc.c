@@ -529,7 +529,8 @@ StkId luaF_close (lua_State *L, StkId level, TStatus status, int yy) {
 ** Only closure creation can bind registers. Child descriptors therefore give
 ** an exact set of possible bindings, independent of a particular invocation.
 ** Variable ranges remain conservative; call results use poscall's publication.
-** The fused generic-for group must select one family throughout the group. */
+** The fused generic-for group uses the same base and dispatch family for
+** all three instructions. Its registers start at that base. */
 static int capturedoperand (Proto *p, int pc, int reg) {
   Instruction i = p->code[pc];
   OpCode op = GET_OPCODE(i);
@@ -540,6 +541,7 @@ static int capturedoperand (Proto *p, int pc, int reg) {
     case OP_RETURN0: case OP_JMP: case OP_EXTRAARG:
       return 0;
     case OP_CALL: case OP_TAILCALL: case OP_RETURN: case OP_CLOSE:
+    case OP_TFORPREP: case OP_TFORCALL: case OP_TFORLOOP:
       return reg >= a;
     case OP_CONCAT:
       return reg >= a && reg < a + b;
@@ -549,7 +551,6 @@ static int capturedoperand (Proto *p, int pc, int reg) {
       return reg == a || reg == a + 1 || reg == b;
     case OP_FORLOOP: case OP_FORPREP:
       return reg >= a && reg < a + 3;
-    case OP_TFORPREP: case OP_TFORCALL: case OP_TFORLOOP:
     case OP_VARARGPREP:
       return 1;
     case OP_SETLIST: {
