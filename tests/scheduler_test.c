@@ -4220,7 +4220,7 @@ int main(int argc, char **argv) {
         f, call_without_managed_slot,
         "local value=0; local expected,actual=42,42; "
         "local function add(delta) assert(actual==expected); "
-        "value=value+delta; return value end; "
+        "value=value+1; return value+delta-1 end; published_callback=add; "
         "local result=native_table_operation(add); return result",
         0);
   else if (strcmp(argv[1], "native_loop_fields_without_slot") == 0 ||

@@ -8,6 +8,31 @@
 #include "ltableaccess.h"
 #include "lvm.h"
 
+/* Match a capture increment whose intermediate register is still live.
+** Lowering has already validated the arithmetic's following metamethod. */
+l_sinline unsigned captureaddwords (const Proto *p, unsigned pc) {
+  const Instruction *code = p->code + pc;
+  unsigned slot = GETARG_A(code[0]), index = GETARG_B(code[0]);
+  unsigned length, words;
+  Instruction add, store;
+  if (pc + 4 >= cast_uint(p->sizecode)) return 0;
+  length = GET_OPCODE(code[1]) == OP_LEN;
+  words = 4 + length;
+  if (pc + words >= cast_uint(p->sizecode)) return 0;
+  add = code[1 + length];
+  store = code[words - 1];
+  if (GET_OPCODE(store) != OP_SETUPVAL || GETARG_A(store) != slot ||
+      GETARG_B(store) != index || GETARG_A(add) != slot ||
+      GETARG_B(add) != slot) return 0;
+  if (length) {
+    if (GET_OPCODE(add) != OP_ADD || GETARG_C(add) != GETARG_A(code[1]) ||
+        GETARG_A(code[1]) == slot || GETARG_B(code[1]) == slot)
+      return 0;
+  }
+  else if (GET_OPCODE(add) != OP_ADDI) return 0;
+  return words;
+}
+
 static int getfield (lua_State *L, TValue *dst, const TValue *table,
                      const TValue *key) {
   TValue result;

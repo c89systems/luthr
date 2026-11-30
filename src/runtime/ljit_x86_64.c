@@ -1669,24 +1669,10 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
                          NativeJump *jumps, unsigned *njumps) {
   const Instruction *code = p->code + pc;
   unsigned slot_index = GETARG_A(code[0]), index = GETARG_B(code[0]);
-  unsigned length, words, guards = e->nexits;
-  Instruction add, store;
-  if (pc + 4 >= cast_uint(p->sizecode)) return;
-  length = GET_OPCODE(code[1]) == OP_LEN;
-  words = 4 + length;
-  if (pc + words >= cast_uint(p->sizecode)) return;
-  add = code[1 + length];
-  store = code[words - 1];
-  if (GET_OPCODE(store) != OP_SETUPVAL || GETARG_A(store) != slot_index ||
-      GETARG_B(store) != index || GETARG_A(add) != slot_index ||
-      GETARG_B(add) != slot_index) return;
-  if (length) {
-    if (GET_OPCODE(add) != OP_ADD || GETARG_C(add) != GETARG_A(code[1]) ||
-        GETARG_A(code[1]) == slot_index || GETARG_B(code[1]) == slot_index)
-      return;
-    loadstringlength(e, GETARG_B(code[1]));
-  }
-  else if (GET_OPCODE(add) != OP_ADDI) return;
+  unsigned words = captureaddwords(p, pc), guards = e->nexits;
+  int length = words == 5;
+  if (words == 0) return;
+  if (length) loadstringlength(e, GETARG_B(code[1]));
   sharedcapture(e, index);
   emit(e, 0x48, 0x8b, 0x82);  /* mov rax, [rdx + packed integer] */
   word(e, offsetof(UpVal, integer));
@@ -1695,7 +1681,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   if (length) emit(e, 0x4c, 0x01, 0xc0);  /* add rax, r8 */
   else {
     emit(e, 0x48, 0x05);  /* add rax, sign-extended imm32 */
-    word(e, cast_uint(GETARG_sC(add)));
+    word(e, cast_uint(GETARG_sC(code[1])));
   }
   exitif(e, EQUAL);  /* the minimum integer uses the general slot */
   sharedcapture(e, index);

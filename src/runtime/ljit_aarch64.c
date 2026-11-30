@@ -37,13 +37,31 @@ static void emit (Emitter *e, uint32_t instruction) {
   e->count++;
 }
 
+static unsigned jump (Emitter *e, unsigned condition) {
+  unsigned position = e->count;
+  emit(e, UINT32_C(0x54000000) | condition);  /* b.cond imm19 */
+  return position;
+}
+
 static void branch (Emitter *e, unsigned condition, unsigned label) {
   if (e->nbranches == sizeof(e->branches) / sizeof(e->branches[0])) {
     e->failed = 1;
     return;
   }
-  e->branches[e->nbranches++] = (Branch){e->count, label};
-  emit(e, UINT32_C(0x54000000) | condition);  /* b.cond imm19 */
+  e->branches[e->nbranches++] = (Branch){jump(e, condition), label};
+}
+
+static int linkbranch (const Emitter *e, unsigned position, unsigned label) {
+  unsigned char *in;
+  uint32_t instruction;
+  int displacement = cast_int(label) - cast_int(position);
+  if (e->failed || displacement < -(1 << 18) || displacement >= (1 << 18))
+    return 0;
+  in = e->code + position * sizeof(uint32_t);
+  memcpy(&instruction, in, sizeof(instruction));
+  instruction |= (cast_uint(displacement) & 0x7ffff) << 5;
+  memcpy(in, &instruction, sizeof(instruction));
+  return 1;
 }
 
 static int finishbranches (const Emitter *e) {
@@ -51,17 +69,8 @@ static int finishbranches (const Emitter *e) {
   if (e->failed) return 0;
   for (i = 0; i < e->nbranches; i++) {
     const Branch *branch = &e->branches[i];
-    unsigned char *in = e->code + branch->position * sizeof(uint32_t);
-    uint32_t instruction;
-    int displacement;
-    if (branch->label > EXIT_LABEL || e->labels[branch->label] == 0)
-      return 0;
-    displacement = cast_int(e->labels[branch->label]) -
-                   cast_int(branch->position);
-    if (displacement < -(1 << 18) || displacement >= (1 << 18)) return 0;
-    memcpy(&instruction, in, sizeof(instruction));
-    instruction |= (cast_uint(displacement) & 0x7ffff) << 5;
-    memcpy(in, &instruction, sizeof(instruction));
+    if (branch->label > EXIT_LABEL || e->labels[branch->label] == 0 ||
+        !linkbranch(e, branch->position, e->labels[branch->label])) return 0;
   }
   return 1;
 }
@@ -156,6 +165,77 @@ static void capture (Emitter *e, uintptr_t target, unsigned reg,
   branch(e, EQ, EXIT_LABEL);
 }
 
+static void loadacquire (Emitter *e, unsigned dst, unsigned address) {
+  emit(e, UINT32_C(0xc8dffc00) | (address << 5) | dst);  /* ldar x */
+}
+
+static void comparex (Emitter *e, unsigned left, unsigned right) {
+  emit(e, UINT32_C(0xeb00001f) | (right << 16) | (left << 5));  /* cmp x */
+}
+
+static void addimmediate (Emitter *e, unsigned reg, int value) {
+  uint32_t operation = value < 0 ? 0xd1000000 : 0x91000000;
+  lua_assert(value >= -4095 && value <= 4095);
+  emit(e, operation | (cast_uint(value < 0 ? -value : value) << 10) |
+          (reg << 5) | reg);
+}
+
+/* A bounded claim keeps the private slot and the selected cell live.
+** Re-read the live binding before any write, including a packed store. */
+static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
+  const Instruction *code = p->code + pc;
+  unsigned dst = GETARG_A(code[0]), index = GETARG_B(code[0]);
+  unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
+  unsigned shared, add, private_store, result;
+  unsigned misses[6], count = 0;
+  if (captureaddwords(p, pc) != 4) return;
+  addoffset(e, 15, CLOSURE, binding);
+  loadacquire(e, 9, 15);
+  addoffset(e, 12, 9, offsetof(UpVal, sharing));
+  loadacquire(e, 12, 12);
+  comparex(e, 12, THREAD);
+  shared = jump(e, NE);
+  memory(e, 0xf9400000, 13, 9, offsetof(UpVal, owner), 8);
+  comparex(e, 13, THREAD);
+  misses[count++] = jump(e, NE);  /* a closed private cell needs its barrier */
+  memory(e, 0xf9400000, 10, 9, offsetof(UpVal, level), 8);
+  memory(e, 0xf9400000, 13, THREAD, offsetof(lua_State, stack.p), 8);
+  emit(e, UINT32_C(0x8b0d014a));  /* add x10,x10,x13 */
+  memory(e, 0x39400000, 13, 10, offsetof(TValue, tt_), 1);
+  compare(e, 13, LUA_VNUMINT);
+  misses[count++] = jump(e, NE);
+  memory(e, 0xf9400000, 11, 10, 0, 8);
+  add = jump(e, ALWAYS);
+  if (!linkbranch(e, shared, e->count)) return;
+  emit(e, UINT32_C(0xf100019f) | (LUA_OBJECT_SHARED << 10));  /* cmp x12,#1 */
+  misses[count++] = jump(e, NE);
+  addoffset(e, 10, 9, offsetof(UpVal, integer));
+  loadacquire(e, 11, 10);
+  comparex(e, 11, 31);
+  misses[count++] = jump(e, EQ);
+  if (!linkbranch(e, add, e->count)) return;
+  addimmediate(e, 11, GETARG_sC(code[1]));
+  loadacquire(e, 13, 15);
+  comparex(e, 13, 9);
+  misses[count++] = jump(e, NE);
+  comparex(e, 12, THREAD);
+  private_store = jump(e, EQ);
+  comparex(e, 11, 31);
+  misses[count++] = jump(e, EQ);  /* minimum integer uses the wide slot */
+  emit(e, UINT32_C(0xc89ffd4b));  /* stlr x11,[x10] */
+  emit(e, UINT32_C(0xd241016b));  /* eor x11,x11,#0x8000000000000000 */
+  result = jump(e, ALWAYS);
+  if (!linkbranch(e, private_store, e->count)) return;
+  memory(e, 0xf9000000, 11, 10, 0, 8);
+  if (!linkbranch(e, result, e->count)) return;
+  storevalue(e, dst, 11);
+  tag(e, dst, LUA_VNUMINT);
+  emit(e, UINT32_C(0x51000c00) | (BUDGET << 5) | BUDGET);  /* sub w22,#3 */
+  branch(e, ALWAYS, pc + 4);
+  while (count != 0)
+    if (!linkbranch(e, misses[--count], e->count)) return;
+}
+
 static int stringlength (lua_State *L, TValue *dst, const TValue *value) {
   if (!ttisstring(value)) return 0;
   setivalue(dst, cast(lua_Integer, tsslen(tsvalue(value))));
@@ -167,12 +247,7 @@ static void addinteger (Emitter *e, Instruction ins, OpCode op) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
   guardtag(e, b, LUA_VNUMINT);
   loadvalue(e, 10, b);
-  if (op == OP_ADDI) {
-    int value = GETARG_sC(ins);
-    uint32_t operation = value < 0 ? 0xd1000000 : 0x91000000;
-    emit(e, operation | (cast_uint(value < 0 ? -value : value) << 10) |
-            (10 << 5) | 10);
-  }
+  if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
   else {
     unsigned c = GETARG_C(ins);
     guardtag(e, c, LUA_VNUMINT);
@@ -269,6 +344,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         branch(&e, ALWAYS, pc + 2);
         continue;
       case OP_GETUPVAL:
+        captureadd(&e, p, pc);
         capture(&e, cast(uintptr_t, readcapture), a, b);
         break;
       case OP_SETUPVAL:
