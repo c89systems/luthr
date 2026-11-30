@@ -216,6 +216,7 @@ set(scheduled_arguments
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dsanitizer=${LUTHR_THREAD_SANITIZER}"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
 
 # Diagnostic executables share the exact production objects. Linker wrapping
@@ -457,6 +458,7 @@ set(benchmark_arguments
   "-Dupstream=$<TARGET_FILE:benchmark_upstream>" "-Dluthr=$<TARGET_FILE:benchmark_luthr>"
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/benchmark.lua"
   "-Dmodule_dir=$<TARGET_FILE_DIR:compat_fixture>"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
 add_custom_target(benchmark_lua
@@ -471,6 +473,21 @@ add_test(NAME lua_benchmark_smoke COMMAND "${CMAKE_COMMAND}" ${benchmark_argumen
   "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/benchmark-smoke"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkSmoke.cmake")
 set_tests_properties(lua_benchmark_smoke PROPERTIES LABELS "runtime;compatibility" TIMEOUT 30)
+
+option(LUTHR_PERFORMANCE_GATE "Check upstream wall time and app scaling with CTest" OFF)
+if(LUTHR_PERFORMANCE_GATE)
+  add_test(NAME lua_performance_gate COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
+    -Dperformance_gate=ON
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-gate/lua"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkLua.cmake")
+  add_test(NAME lua_app_performance_gate COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
+    -Dperformance_gate=ON
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-gate/apps"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake")
+  set_tests_properties(lua_performance_gate lua_app_performance_gate
+    PROPERTIES LABELS "performance_gate" RUN_SERIAL TRUE TIMEOUT 900
+    ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+endif()
 
 foreach(case IN ITEMS language native files_modules metatables diagnostics coroutine_close hooks locale coroutine_pipeline)
   foreach(collector IN ITEMS incremental generational)

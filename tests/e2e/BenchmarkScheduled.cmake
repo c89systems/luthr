@@ -49,13 +49,19 @@ if(samples LESS 1 OR samples GREATER 1000 OR warmups GREATER 1000 OR
     delay_us LESS 1 OR delay_us GREATER 1000000)
   message(FATAL_ERROR "Scheduler benchmark settings outside supported bounds")
 endif()
-execute_process(COMMAND "${luthr}" --capacity RESULT_VARIABLE result
+execute_process(COMMAND ${runner} "${luthr}" --capacity RESULT_VARIABLE result
   OUTPUT_VARIABLE capacity ERROR_VARIABLE error OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT result STREQUAL "0" OR NOT error STREQUAL "")
   message(FATAL_ERROR "Cannot read scheduler benchmark capacity: ${result}: ${error}")
 endif()
 string(JSON affinity GET "${capacity}" affinity_count)
 string(JSON effective GET "${capacity}" effective_cpu_milli)
+if(performance_gate)
+  if(affinity LESS 2 OR (effective GREATER 0 AND effective LESS 2000))
+    message(FATAL_ERROR "The app performance gate requires capacity for two workers")
+  endif()
+  set(levels 1 2)
+endif()
 if(NOT DEFINED levels)
   if(effective GREATER 0)
     math(EXPR limit "(${effective} + 999) / 1000")
@@ -162,7 +168,7 @@ endif()
 file(WRITE "${output_dir}/metadata.json" "${metadata}\n")
 
 function(scheduled_measure runtime slots native delay)
-  execute_process(COMMAND "${${runtime}}" "${work_script}" "${workload}" "${collector}"
+  execute_process(COMMAND ${runner} "${${runtime}}" "${work_script}" "${workload}" "${collector}"
     "${slots}" "${native}" "${tasks}" "${iterations}" "${samples}" "${warmups}" "${delay}"
     default-allocator "hash-seed=${hash_seed}" ${gc_argument}
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -290,7 +296,9 @@ set(native_records_iterations 6000)
 set(workloads integers independent_tables small_shared_arrays mixed_records shared_table shared_hash
     shared_growth shared_array_growth shared_sparse_growth shared_isolated_growth shared_reads closures
     allocation_gc ${callback_workloads} ${lua_applications})
-if(native_module)
+if(performance_gate)
+  set(workloads ${lua_applications})
+elseif(native_module)
   if(native_module STREQUAL "lonejson")
     set(workloads lonejson_reuse lonejson_fresh lonejson_table lonejson_decode
       lonejson_fields lonejson_create)
@@ -359,8 +367,22 @@ foreach(workload IN LISTS workloads)
           file(APPEND "${output_dir}/summary.csv"
             "luthr,${workload},${collector},${width},${native},${tasks},${iterations},${delay},${samples},${medians},${reference_wall},${ratio},${speedup},${reference_execution_cpu},${cpu_ratio}\n")
           message(STATUS "${workload}/${collector}: slots=${width}, native=${native}, delay=${delay}, wall/upstream=${ratio}, execution CPU/upstream=${cpu_ratio}, scaling=${speedup}${throughput}")
+          if(performance_gate)
+            if(width EQUAL 1)
+              math(EXPR limit "${reference_wall} + ${reference_wall} / 4")
+              if(median_wall_ns GREATER limit)
+                list(APPEND gate_failures "${workload}/${collector} used ${ratio}x upstream wall time")
+              endif()
+            elseif(median_wall_ns GREATER_EQUAL serial_${scaling_group})
+              list(APPEND gate_failures "${workload}/${collector} reached ${speedup}x speedup with ${width} workers")
+            endif()
+          endif()
         endforeach()
       endforeach()
     endforeach()
   endforeach()
 endforeach()
+if(gate_failures)
+  list(JOIN gate_failures "\n" failures)
+  message(FATAL_ERROR "App benchmarks require at most 1.25x upstream wall time on one worker and a speedup on two workers\n${failures}")
+endif()
