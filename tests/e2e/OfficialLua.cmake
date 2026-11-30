@@ -50,6 +50,16 @@ if(target MATCHES "-linux-musl$")
     message(FATAL_ERROR "Official literals locale guard not found")
   endif()
   file(WRITE "${suite}/literals.lua" "${adjusted}")
+  # A shell can tail-exec the inner process. Keep the outer shell present
+  # so this case tests translation to an exit code, as the suite expects.
+  file(READ "${suite}/files.lua" source)
+  string(REPLACE [[{"sh -c 'kill -s HUP $$'", "exit"}]]
+    [[{"sh -c 'kill -s HUP $$'; exit $?", "exit"}]]
+    adjusted "${source}")
+  if(adjusted STREQUAL source)
+    message(FATAL_ERROR "Official nested-shell status fixture not found")
+  endif()
+  file(WRITE "${suite}/files.lua" "${adjusted}")
   message(STATUS "Pinned musl: two Portuguese-locale assumption blocks use differential locale E2E coverage")
 endif()
 file(MAKE_DIRECTORY "${suite}/libs/P1")
