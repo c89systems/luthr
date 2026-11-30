@@ -90,6 +90,7 @@ jobs:
             ${{ env.BUILD_DIR }}/correctness.xml
             ${{ env.BUILD_DIR }}/performance.xml
             ${{ env.BUILD_DIR }}/benchmarks/performance-gate
+            ${{ env.BUILD_DIR }}/profiles/*.txt
             ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
           if-no-files-found: warn
           retention-days: 7

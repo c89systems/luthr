@@ -19,5 +19,9 @@ ctest --test-dir "$build_dir" -LE '^performance_gate$' \
   --output-junit "$build_dir/correctness.xml" || status=$?
 ctest --test-dir "$build_dir" -L '^performance_gate$' \
   --parallel 1 --verbose --no-tests=error \
-  --output-junit "$build_dir/performance.xml" || status=$?
+  --output-junit "$build_dir/performance.xml" || {
+    status=$?
+    bash tools/sample-linux-benchmarks.sh "$build_dir" ||
+      printf 'Linux CPU sampling failed\n' >&2
+  }
 exit "$status"
