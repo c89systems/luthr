@@ -265,7 +265,7 @@ unsigned luaW_active (const LuaParticipation *participant) {
 }
 
 void luaW_activate (lua_State *L) {
-  uint64_t previous = __atomic_fetch_or(
+  LuaStackWord previous = __atomic_fetch_or(
     &L->admission->thread->stack_gate.word, LUA_GATE_MANAGED, __ATOMIC_SEQ_CST);
   lua_assert(luaX_gateowner(previous) != NULL &&
              !(previous & (LUA_GATE_ACTIVE | LUA_GATE_DORMANT)));
@@ -295,7 +295,7 @@ l_sinline int rendezvousready (LuaWorld *world, int arming) {
 }
 
 static void withdraw (lua_State *L) {
-  uint64_t previous;
+  LuaStackWord previous;
   /* Every withdrawal here holds world.mutex and retains its stack gate.
   ** A scanner may borrow these stable roots under that mutex, including
   ** when the owner cannot resume until a collection finishes. */
@@ -303,7 +303,7 @@ static void withdraw (lua_State *L) {
   if (L->stack_peer != NULL)
     __atomic_store_n(&L->stack_peer->root_waiting, 1, __ATOMIC_SEQ_CST);
   previous = __atomic_fetch_and(&L->admission->thread->stack_gate.word,
-                                ~cast(uint64_t, LUA_GATE_ACTIVE),
+                                ~cast(LuaStackWord, LUA_GATE_ACTIVE),
                                 __ATOMIC_SEQ_CST);
   lua_assert((previous & LUA_GATE_ACTIVE) == LUA_GATE_MANAGED);
   UNUSED(previous);

@@ -35,14 +35,23 @@ enum { LUA_NATIVE_ARGUMENTS = 8 };
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
        LUA_NATIVE_FRAME_SHIFT = 2 };
 
-/* A scheduled root can publish its inactive stack and its recallable slot
-** in one 64-bit word. Supported user pointers fit in the low 56 bits.
+/* A scheduled root publishes its stack reservation and recallable slot in
+** one native-width word. ARMhf uses the low bits of aligned owner tokens.
 ** A zero code means no offer; slots beyond this encoding remain ordinary. */
+#if UINTPTR_MAX == UINT32_MAX
+typedef uint32_t LuaStackWord;
+#define LUA_GATE_OWNER_ALIGNMENT 256
+#define LUA_GATE_OFFER_SHIFT 4
+#define LUA_GATE_OFFER_MASK (UINT32_C(15) << LUA_GATE_OFFER_SHIFT)
+#else
+typedef uint64_t LuaStackWord;
+#define LUA_GATE_OWNER_ALIGNMENT 16
 #define LUA_GATE_OFFER_SHIFT 56
 #define LUA_GATE_OFFER_MASK (UINT64_MAX << LUA_GATE_OFFER_SHIFT)
+#endif
 
 typedef struct LuaStackGate {
-  uint64_t word;
+  LuaStackWord word;
   struct LuaGateWaiter *head;
   struct LuaGateWaiter **tail;
   int ready;
@@ -72,7 +81,7 @@ l_sinline int luaX_isnativecarrier (void *carrier) {
 #endif
 }
 
-l_sinline struct NativeStackContext *luaX_gateowner (uint64_t word) {
+l_sinline struct NativeStackContext *luaX_gateowner (LuaStackWord word) {
   return cast(struct NativeStackContext *,
     cast(uintptr_t, word & ~(LUA_GATE_FLAGS | LUA_GATE_OFFER_MASK)));
 }

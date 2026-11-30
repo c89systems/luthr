@@ -85,6 +85,10 @@ typedef struct LuaGateWaiter {
 
 _Static_assert(_Alignof(NativeStackContext) > LUA_GATE_FLAGS,
                "stack gate owner tokens must leave space for the flags");
+#if UINTPTR_MAX == UINT32_MAX
+_Static_assert(_Alignof(NativeStackContext) > (LUA_GATE_FLAGS | LUA_GATE_OFFER_MASK),
+               "ARMhf owner tokens must leave space for slot offers");
+#endif
 _Static_assert(offsetof(LuaThreadContext, native) == 0,
                "host token must point to the beginning of its TLS record");
 
@@ -170,7 +174,7 @@ void luaX_clearargumenttail (LuaStackGate *gate) {
     __atomic_store_n(&gate->arguments[i], 0, __ATOMIC_RELEASE);
 }
 
-l_sinline int trygate (LuaStackGate *gate, uint64_t *expected,
+l_sinline int trygate (LuaStackGate *gate, LuaStackWord *expected,
                        uintptr_t desired, int order) {
   while ((*expected & ~LUA_GATE_OFFER_MASK) == 0) {
     if (__atomic_compare_exchange_n(&gate->word, expected, desired | *expected,
@@ -182,7 +186,7 @@ l_sinline int trygate (LuaStackGate *gate, uint64_t *expected,
 static void reserve (lua_State *L, NativeStackContext *context,
                       uintptr_t active) {
   LuaStackGate *gate = &L->stack_gate;
-  uint64_t expected = 0;
+  LuaStackWord expected = 0;
   uintptr_t desired = cast(uintptr_t, context) | active;
   if (!trygate(gate, &expected, desired, __ATOMIC_SEQ_CST)) {
     LuaWorld *world = &G(L)->world;
@@ -199,11 +203,11 @@ static void reserve (lua_State *L, NativeStackContext *context,
     ** and wakes the world queue, or our recheck sees an already free gate. */
     __atomic_fetch_or(&gate->word, LUA_GATE_WAITING, __ATOMIC_SEQ_CST);
     for (;;) {
-      uint64_t idle = LUA_GATE_WAITING | LUA_GATE_DORMANT | LUA_GATE_OFFER_MASK;
+      LuaStackWord idle = LUA_GATE_WAITING | LUA_GATE_DORMANT | LUA_GATE_OFFER_MASK;
       expected = __atomic_load_n(&gate->word, __ATOMIC_RELAXED);
       if (gate->head == &wait && !(expected & ~idle)) {
         uintptr_t dormant = expected & LUA_GATE_DORMANT;
-        uint64_t next = (desired & ~(dormant ? active : 0)) |
+        LuaStackWord next = (desired & ~(dormant ? active : 0)) |
           (expected & (LUA_GATE_DORMANT | LUA_GATE_OFFER_MASK)) |
           (wait.next != NULL ? LUA_GATE_WAITING : 0);
         if (!__atomic_compare_exchange_n(&gate->word, &expected, next, 0,
@@ -240,7 +244,7 @@ l_noipa int luaX_tryreserve (lua_State *target) {
   LuaStackGate *gate = &target->stack_gate;
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
-  uint64_t expected = 0;
+  LuaStackWord expected = 0;
   uintptr_t owner = cast(uintptr_t, context);
   if (trygate(gate, &expected, owner, __ATOMIC_SEQ_CST)) {
     luaX_claimstack(gate);
@@ -255,7 +259,7 @@ l_noipa int luaX_tryreserve (lua_State *target) {
 void luaX_endreserve (lua_State *target, int reservation) {
   if (reservation == 1) {
     /* A gate reserved before tentative admission can already be active. */
-    uint64_t word = __atomic_load_n(&target->stack_gate.word, __ATOMIC_RELAXED);
+    LuaStackWord word = __atomic_load_n(&target->stack_gate.word, __ATOMIC_RELAXED);
     release(target, luaQ_ownertoken(), word & LUA_GATE_MANAGED);
   }
 }
@@ -293,7 +297,7 @@ l_noipa void luaX_lockstate (lua_State *L) {
 
 l_sinline void publishoffer (lua_State *L, NativeStackContext *context,
                               LuaExecution *execution, LuaScheduledTask *task,
-                              uint64_t offer) {
+                              LuaStackWord offer) {
   lua_assert(task->stack_offer == 0);
   task->stack_offer = offer;
   execution->allocation_cache = NULL;
@@ -382,7 +386,7 @@ l_sinline int reclaimstack (lua_State *L, NativeStackContext *context,
                              uintptr_t reservation) {
   LuaExecution *execution = context->execution;
   LuaScheduledTask *task;
-  uint64_t offer, expected, managed;
+  LuaStackWord offer, expected, managed;
   if (execution == NULL || execution->scheduler == NULL ||
       execution->managed_depth != 0 ||
       __atomic_load_n(&execution->scheduler->reentry_waiting,
@@ -509,7 +513,7 @@ void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
 /* Ordinary embedders can reclaim a free gate directly. The claim is visible
 ** before checking for collector requests, just like any managed entry. */
 l_sinline void resumehostcall (lua_State *L, NativeStackContext *context) {
-  uint64_t expected = 0;
+  LuaStackWord expected = 0;
   if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
         cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
@@ -532,7 +536,7 @@ NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
   LuaExecution *execution = context->execution;
   LuaScheduledTask *task = NULL;
   CallInfo *ci = L->ci->next;
-  uint64_t offer = 0;
+  LuaStackWord offer = 0;
   if (context->api_region != NULL || ci == NULL ||
       L->stack_last.p - L->top.p <= LUA_MINSTACK ||
       L->native_depth != 0 || L->world_depth != 0 ||
@@ -613,7 +617,7 @@ int luaX_tryworker (lua_State *L) {
 l_sinline void pollattached (lua_State *L, NativeStackContext *context) {
   LuaApiRegion *region = context->api_region;
   global_State *g = G(L);
-  uint64_t gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_ACQUIRE);
+  LuaStackWord gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_ACQUIRE);
   uint64_t control;
   if (l_unlikely(region->state != L || luaX_gateowner(gate) != context)) {
     fputs("Luthr API crossed an attached runtime activation\n", stderr);
@@ -639,7 +643,7 @@ static void managestack (lua_State *L, NativeStackContext *context) {
   /* The caller owns the stack-only gate. Change its mode in one
   ** transaction while preserving any concurrent waiter registration. */
   uintptr_t owner = cast(uintptr_t, context);
-  uint64_t old = __atomic_fetch_xor(&gate->word, owner | LUA_GATE_ACTIVE,
+  LuaStackWord old = __atomic_fetch_xor(&gate->word, owner | LUA_GATE_ACTIVE,
                                     __ATOMIC_SEQ_CST);
   lua_assert((old & ~(cast(uintptr_t, LUA_GATE_WAITING) | LUA_GATE_OFFER_MASK)) ==
              LUA_GATE_STACK);
@@ -711,7 +715,7 @@ static __attribute__((noinline)) int enterothercall (lua_State *L,
   }
   if (execution == NULL || execution->native_depth != 0) {
     int probed = 0;
-    uint64_t expected;
+    LuaStackWord expected;
     /* Reuse the existing ticket for a scalar callee. On ordinary unprotected
     ** entry, spend a bounded ticket only after a previous scalar success. */
     if (bounded || context->scalar_reentry) {
@@ -957,7 +961,7 @@ void luaX_releaseparent (lua_State *child) {
 
 int luaX_joinpair (lua_State *owner, lua_State *other) {
   NativeStackContext *context = luaX_boundcontext(owner);
-  uint64_t expected = 0;
+  LuaStackWord expected = 0;
   LuaStackGate *gate = &other->stack_gate;
   lua_assert(owner != other && owner->admission == &owner->participation &&
              owner->stack_peer == NULL);

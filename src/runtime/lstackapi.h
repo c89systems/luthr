@@ -9,7 +9,7 @@
 LUAI_FUNC l_noret luaX_badrelease (void);
 
 l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
-                               uint64_t offer) {
+                               LuaStackWord offer) {
   global_State *g = G(L);
   uintptr_t stack = cast(uintptr_t, L);
   int managed = (reservation & LUA_GATE_MANAGED) != 0;
@@ -18,7 +18,7 @@ l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
   unsigned requests;
   /* Preserve waiter registration and any independent slot offer. Withdrawal
   ** into a new offer starts with an exclusive slot. */
-  uint64_t previous = __atomic_fetch_sub(&L->stack_gate.word, reservation - offer,
+  LuaStackWord previous = __atomic_fetch_sub(&L->stack_gate.word, reservation - offer,
                                           __ATOMIC_SEQ_CST);
   if (l_unlikely((previous & ~(cast(uintptr_t, LUA_GATE_WAITING | LUA_GATE_DORMANT) |
                                LUA_GATE_OFFER_MASK)) != reservation))
@@ -126,7 +126,7 @@ l_sinline void luaX_claimstack (LuaStackGate *gate) {
 ** allocation, parking, and other stack reservations require managed admission. */
 l_sinline uintptr_t luaX_valueenter (lua_State *L, int stackonly) {
   if (stackonly) {
-    uint64_t expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
+    LuaStackWord expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
     if ((expected & ~LUA_GATE_OFFER_MASK) != 0 ||
         !__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
           expected | LUA_GATE_STACK, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))

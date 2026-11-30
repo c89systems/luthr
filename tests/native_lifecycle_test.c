@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/aligned.h"
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -812,7 +813,7 @@ static void protected_native(struct fixture *f, int generational, int cancel) {
 }
 
 int main(int argc, char **argv) {
-  struct fixture *f = calloc(1, sizeof(*f));
+  struct fixture *f = test_aligned_calloc(_Alignof(struct fixture), sizeof(*f));
   require(f != NULL && argc == 2);
   if (strcmp(argv[1], "affinity") == 0)
     affinity(f, 0, 0);

@@ -4555,8 +4555,8 @@ int luaH_tryref (lua_State *L, Table *table, const TValue *value,
   int result;
   if (dir == NULL || !published(value) ||
       (iscollectable(value) && luaC_taskobject(gcvalue(value)))) return 0;
-  offer = cast_uint(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) >>
-                   LUA_GATE_OFFER_SHIFT);
+  offer = cast_uint((__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
+                     LUA_GATE_OFFER_MASK) >> LUA_GATE_OFFER_SHIFT);
   lane = offer != 0 ? 1 + (offer - 1) % (LUA_HASH_PARTS - 1) : referencelane(L);
   part = luaH_part(dir, lane);
   if (!tryreferencepart(L, table, part, notice)) return 0;

@@ -340,9 +340,9 @@ static int changeslot (LuaExecutionSlot *slot, void *previous, void *next) {
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
-static int takeoffer (LuaScheduledTask *task, uint64_t offer) {
+static int takeoffer (LuaScheduledTask *task, LuaStackWord offer) {
   LuaStackGate *gate = &task->root.thread->stack_gate;
-  uint64_t word = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST);
+  LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST);
   do {
     if ((word & LUA_GATE_OFFER_MASK) != offer) return 0;
   } while (!__atomic_compare_exchange_n(&gate->word, &word,
@@ -404,7 +404,7 @@ static void releaseownedslot (LuaExecutionSlot *slot, LuaScheduledTask *task) {
 void luaSC_releaseslot (LuaScheduledTask *task) {
   LuaExecutionSlot *slot = task->slot;
   int managed = task->fiber.execution.allocation_cache != NULL;
-  uint64_t offer = task->stack_offer;
+  LuaStackWord offer = task->stack_offer;
   if (slot == NULL) return;
   bindslot(task, NULL);
   task->stack_offer = 0;
@@ -493,7 +493,7 @@ static int tryslot (LuaScheduledTask *task, int reclaim) {
 static int reclaimoffer (LuaExecution *execution) {
   LuaScheduledTask *task = execution->context;
   LuaExecutionSlot *slot = task->slot;
-  uint64_t offer = task->stack_offer;
+  LuaStackWord offer = task->stack_offer;
   if (slot == NULL) return 0;
   task->stack_offer = 0;
   if (offer != 0 ? !takeoffer(task, offer)
@@ -1523,7 +1523,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     s->slots[i].allocation.global = G(L);
     s->slots[i].allocation.permission = &s->slots[i].owner;
     if (i < LUA_GATE_OFFER_MASK >> LUA_GATE_OFFER_SHIFT)
-      s->slots[i].stack_offer = (cast(uint64_t, i) + 1) << LUA_GATE_OFFER_SHIFT;
+      s->slots[i].stack_offer = (cast(LuaStackWord, i) + 1) << LUA_GATE_OFFER_SHIFT;
     s->slots[i].allocation.slot_pages = &s->slots[i].stack_pages;
     s->slots[i].allocation.returned = cachereturned;
     s->slots[i].allocation.context = s;

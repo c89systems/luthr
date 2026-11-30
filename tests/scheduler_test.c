@@ -1368,9 +1368,11 @@ static int blocked_leaf(lua_State *L) {
   return 0;
 }
 
-static void lua_hook_without_native_slot(struct fixture *f) {
+static void lua_hook_without_native_slot(struct fixture *f, int without_offer) {
   lua_State *observer;
   init(f, 1);
+  if (without_offer)
+    f->scheduler.slots[0].stack_offer = 0;
   lua_pushcfunction(f->main, blocked_leaf);
   lua_setglobal(f->main, "hook_blocker");
   observer = lua_newthread(f->main);
@@ -4135,8 +4137,10 @@ int main(int argc, char **argv) {
     native_argument_addresses(f);
   else if (strcmp(argv[1], "native_index_dispatch") == 0)
     native_index_dispatch(f);
-  else if (strcmp(argv[1], "lua_hook_without_native_slot") == 0)
-    lua_hook_without_native_slot(f);
+  else if (strcmp(argv[1], "lua_hook_without_native_slot") == 0 ||
+           strcmp(argv[1], "lua_hook_without_encoded_slot") == 0)
+    lua_hook_without_native_slot(
+        f, strcmp(argv[1], "lua_hook_without_encoded_slot") == 0);
   else if (strcmp(argv[1], "native_recall_during_stack_borrow") == 0)
     native_recall_during_stack_borrow(f, 1, 0);
   else if (strcmp(argv[1], "native_recall_without_stack_offer") == 0)

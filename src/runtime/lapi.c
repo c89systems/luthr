@@ -1508,7 +1508,7 @@ LUA_API int lua_rawget (lua_State *L, int idx) {
 ** even when another execution has recalled its managed slot. Readers, sealing
 ** and trace arming join the claim before borrowing the stack. */
 l_sinline int localheap (lua_State *L, int idx) {
-  uint64_t gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
+  LuaStackWord gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
   return !ispseudo(idx) && (gate & ~LUA_GATE_OFFER_MASK) == 0 &&
     (gate != 0 || __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL) &&
     luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
