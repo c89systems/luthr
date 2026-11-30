@@ -12,7 +12,11 @@ local function run()
   return 1
 end
 local function prepare() finalized = false end
-local function validate() assert(finalized, 'validation started before cleanup collection') end
+local function validate()
+  assert(finalized, 'validation started before cleanup collection')
+  local start = os.clock()
+  while os.clock() - start < 0.001 do end
+end
 return run, prepare, validate, 1
 ]=])
 foreach(runtime IN ITEMS upstream luthr embedded)
