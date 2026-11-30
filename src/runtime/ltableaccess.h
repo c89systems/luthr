@@ -176,9 +176,9 @@ l_sinline int luaH_readvalue (global_State *g, const Value *payload,
 }
 
 /* The low seven bits are a Lua tag. Zero leaves the ordinary node
-** authoritative. The rest carry a compact value and a layout revision.
-** A saturated revision permanently closes this cell until resize. */
-enum { LUA_HASH_CELL_TAG_BITS = 7, LUA_HASH_CELL_BODY_BITS = 44 };
+** authoritative. A 45-bit body holds an eight-byte-aligned 48-bit address.
+** The upper twelve bits carry a revision that closes the cell on saturation. */
+enum { LUA_HASH_CELL_TAG_BITS = 7, LUA_HASH_CELL_BODY_BITS = 45 };
 #define LUA_HASH_CELL_TAG (UINT64_C(127))
 #define LUA_HASH_CELL_LIMIT (UINT64_C(1) << LUA_HASH_CELL_BODY_BITS)
 #define LUA_HASH_CELL_BIAS (LUA_HASH_CELL_LIMIT / 2)

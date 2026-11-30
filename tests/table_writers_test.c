@@ -533,6 +533,23 @@ static void check_atomic_hash(lua_State *L) {
   TString *name;
   Node *image;
   int scan;
+#if UINTPTR_MAX > UINT32_MAX
+  {
+    uintptr_t limit = UINT64_C(1) << 48;
+    TValue value, unpacked;
+    uint64_t word;
+    /* Exercise the address encoding without depending on the allocator's
+     * choice of virtual addresses. Neither pointer is dereferenced. */
+    val_(&value).gc = (GCObject *)(limit - 8);
+    settt_(&value, ctb(LUA_VTABLE));
+    word = luaH_packhash(&value, 0);
+    require(word != 0);
+    luaH_unpackhash(word, &unpacked);
+    require(ttistable(&unpacked) && gcvalue(&unpacked) == gcvalue(&value));
+    val_(&value).gc = (GCObject *)limit;
+    require(luaH_packhash(&value, 0) == 0);
+  }
+#endif
   lua_createtable(L, 0, 64);
   probe.table = (Table *)lua_topointer(L, 1);
   lua_pushboolean(L, 0);
