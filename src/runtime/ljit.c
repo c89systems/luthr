@@ -166,11 +166,14 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
     return start;
   }
+  /* These fused dispatch entries still have independently compilable
+  ** bytecode for both operations. */
   if (first != cast_uint(GET_OPCODE(p->code[start])) &&
       first != LUA_PAIR_OP_MOVE_OP_MOVE &&
       first != LUA_PAIR_OP_GETUPVAL_OP_MOVE &&
       first != LUA_PAIR_OP_GETUPVAL_OP_GETTABLE &&
-      first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE)
+      first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE &&
+      first != LUA_RELOAD_FIELD && first != LUA_RELOAD_KEY)
     return -1;
   for (pc = start; pc < end; pc++) {
     Instruction ins = p->code[pc];

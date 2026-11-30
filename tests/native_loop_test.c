@@ -495,6 +495,71 @@ static void check_shared_hash_loop(lua_State *L) {
   require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
 }
 
+static void check_shared_reload(lua_State *L) {
+  int top = lua_gettop(L);
+  require(luaL_dostring(
+              L,
+              "local function indexed(box, key, value)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    box[key] = value\n"
+              "    local read = box[key]\n"
+              "    sum = sum + (read or 5)\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local function named(box)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    box.selected = 3\n"
+              "    sum = sum + box.selected\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local function branch(box, key, store)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    if store then box[key] = 11 end\n"
+              "    sum = sum + box[key]\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local box = {}\n"
+              "package.loaded.native_reload_test = box\n"
+              "assert(indexed(box, 'selected', 7) == 6300)\n"
+              "assert(indexed(box, 'selected', nil) == 4500)\n"
+              "assert(named(box) == 2700)\n"
+              "assert(branch(box, 'selected', false) == 2700)\n"
+              "assert(branch(box, 'selected', true) == 9900)\n"
+              "local seen, writes\n"
+              "writes = 0\n"
+              "local proxy = setmetatable({}, {\n"
+              "  __newindex = function(_, _, v)\n"
+              "    seen = v and v * 3; writes = writes + 1\n"
+              "  end,\n"
+              "  __index = function() return seen or 17 end\n"
+              "})\n"
+              "assert(indexed(proxy, 'selected', 7) == 18900)\n"
+              "assert(indexed(proxy, 'selected', nil) == 15300)\n"
+              "assert(named(proxy) == 8100 and writes == 2700)\n"
+              "debug.sethook(function(_, line)\n"
+              "  if line == 5 and debug.getinfo(2, 'f').func == indexed then\n"
+              "    rawset(box, 'selected', 17)\n"
+              "  end\n"
+              "end, 'l')\n"
+              "local hooked = indexed(box, 'selected', 7)\n"
+              "debug.sethook()\n"
+              "assert(hooked == 15300)\n"
+              "package.loaded.native_reload_test = nil\n"
+              "return indexed, named, branch") == LUA_OK);
+  for (int i = 1; i <= 3; i++) {
+    const LClosure *closure = lua_topointer(L, top + i);
+    require(closure != NULL && closure->p->sizeloops == 1 &&
+            closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  }
+  lua_settop(L, top);
+}
+
 static void *change_captured_field(void *thread) {
   lua_State *L = thread;
   int results;
@@ -2617,6 +2682,7 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
+    check_shared_reload(L);
     check_captured_fields(L);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
