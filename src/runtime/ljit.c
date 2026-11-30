@@ -457,11 +457,14 @@ void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
-  if (NATIVE_CALLS && p->sizep == 0 && callentry(p, &flags) &&
+  if (p->sizep == 0 && callentry(p, &flags) &&
       (NATIVE_LOOPS || !(flags & LUA_CALL_MANAGED))) {
     sites = luaM_tryalloc(L, sizeof(*sites));
     if (sites != NULL) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
+#if !NATIVE_CALLS
+      sites->entry = cast(uintptr_t, luaJ_portablecall);
+#endif
       if (flags & LUA_CALL_MANAGED) {
         p->loops = sites;
         p->sizeloops = 1;
@@ -603,7 +606,7 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count,
     LuaLoopSite *site = &sites[i];
     uintptr_t code = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
     lua_assert(code != LUA_LOOP_BUILDING);  /* a compiling frame keeps its Proto live */
-    if (code <= LUA_LOOP_UNAVAILABLE) continue;
+    if (code <= LUA_LOOP_UNAVAILABLE || site->allocation == NULL) continue;
     if (retire) luaM_retire_(L, site->allocation, site->allocsize);
     else {
       if (mprotect(cast(void *, code), site->codesize, PROT_READ | PROT_WRITE) != 0)

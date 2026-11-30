@@ -143,6 +143,11 @@ void __wrap_luaW_attach(lua_State *L, LuaWorldScope scope) {
   __real_luaW_attach(L, scope);
 }
 
+#if defined(LUTHR_TEST_TIME64_CLOCK)
+#define __real_clock_gettime __real___clock_gettime64
+#define __wrap_clock_gettime __wrap___clock_gettime64
+#endif
+
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
   if (clock == CLOCK_MONOTONIC && fixture != NULL &&

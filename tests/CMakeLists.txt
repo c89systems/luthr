@@ -83,11 +83,17 @@ luthr_test_program(scheduler_test scheduler_test.c)
 set_target_properties(scheduler_test PROPERTIES C_STANDARD 99)
 target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(scheduler_test PRIVATE luthr_static)
+set(scheduler_clock_gettime clock_gettime)
+if(LUTHR_TARGET STREQUAL "armhf-linux-musl")
+  # Musl's 32-bit ABI redirects clock_gettime to its time64 symbol.
+  set(scheduler_clock_gettime __clock_gettime64)
+  target_compile_definitions(scheduler_test PRIVATE LUTHR_TEST_TIME64_CLOCK)
+endif()
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
   -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=mmap
-  -Wl,--wrap=mprotect -Wl,--wrap=munmap -Wl,--wrap=clock_gettime -Wl,--wrap=luaC_endtask
+  -Wl,--wrap=mprotect -Wl,--wrap=munmap "-Wl,--wrap=${scheduler_clock_gettime}" -Wl,--wrap=luaC_endtask
   -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr)
 foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
     native native_reentry native_coroutine_progress shutdown yield saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
@@ -120,8 +126,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_recycled_pages_incremental nursery_recycled_pages_generational
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
-  if((NOT luthr_codegen AND case MATCHES "^native_compiled_") OR
-     (NOT luthr_native_loops AND case MATCHES "^native_loop_"))
+  if(NOT luthr_native_loops AND case MATCHES "^native_loop_")
     continue()
   endif()
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})

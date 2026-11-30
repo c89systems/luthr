@@ -76,5 +76,6 @@ LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);
 LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,
                             size_t capacity);
+LUAI_FUNC unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure);
 
 #endif
