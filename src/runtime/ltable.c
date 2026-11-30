@@ -6763,6 +6763,33 @@ static __attribute__((noinline)) int readsharedshortstr (
   return 1;
 }
 
+#if defined(__aarch64__)
+/* A first insertion publishes its payload through the tag. A writer that
+** reuses a slot changes the layout before publishing either component. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic warning "-Wtsan"
+#endif
+l_sinline int readprimaryshortstr (const Node *node, TString *key,
+                                    TValue *value) {
+  if (__atomic_load_n(&node->u.key_tt, __ATOMIC_RELAXED) != ctb(LUA_VSHRSTR))
+    return 0;
+  value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_RELAXED);
+  if (isempty(value)) return 0;
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_RELAXED) != obj2gco(key))
+    return 0;
+  __atomic_load(&node->u.value_, &value->value_, __ATOMIC_RELAXED);
+  /* Observe the preceding layout change if a component came from a writer
+  ** that reused the slot. The caller retains the image until validation. */
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  return 1;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 /* Read the primary bucket of a flat, unsplit image in one pass. A version
 ** check validates the sampled key and value. Active marking needs the
 ** general read barrier and weak-table checks before publishing a value. */
@@ -6774,6 +6801,16 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
     const Node *node = luaH_shortposition(nodes, key);
+#if defined(__aarch64__)
+    TValue value;
+    if (readprimaryshortstr(node, key, &value) &&
+        luaH_equallayout(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED), layout) &&
+        !luaC_tracing(L)) {
+      setobj(L, res, &value);
+      *tag = rawtt(&value);
+      return 1;
+    }
+#else
     if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
         __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key)) {
       TValue value;
@@ -6784,6 +6821,7 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
         return 1;
       }
     }
+#endif
   }
   return readsharedshortstr(L, t, key, res, tag, layout, nodes);
 }
