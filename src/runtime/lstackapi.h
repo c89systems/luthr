@@ -180,6 +180,18 @@ l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   return 1 | (state & LUA_NATIVE_FRESH_STRING);
 }
 
+/* Only the holder of a stack ticket can publish its storage epoch. */
+l_sinline void luaX_publishsharedread (LuaStackGate *gate, uint64_t epoch) {
+  LuaStackWord ticket = LUA_GATE_SHARED_READ;
+#if UINTPTR_MAX == UINT32_MAX
+  if (gate->storage_epoch != epoch)
+    __atomic_store_n(&gate->storage_epoch, epoch, __ATOMIC_RELEASE);
+#else
+  ticket |= epoch;
+#endif
+  __atomic_store_n(&gate->values, ticket, __ATOMIC_SEQ_CST);
+}
+
 /* Upgrade a stack-only claim before loading table storage. A withdrawing
 ** layout either joins the announced epoch or precedes the recheck. */
 l_sinline int luaX_retainstorage (lua_State *L, unsigned requests) {
@@ -188,8 +200,7 @@ l_sinline int luaX_retainstorage (lua_State *L, unsigned requests) {
   lua_assert(__atomic_load_n(&gate->values, __ATOMIC_RELAXED) == LUA_GATE_VALUES);
   requests |= LUA_WORLD_STORAGE_WAIT;
   if (control & requests) return 0;
-  __atomic_store_n(&gate->values, luaW_epoch(control) | LUA_GATE_SHARED_READ,
-                   __ATOMIC_SEQ_CST);
+  luaX_publishsharedread(gate, luaW_epoch(control));
   /* The existing values ticket has already validated the carrier. A full
   ** gate must join that ticket before installing another activation. */
   if (luaX_boundedstackready(L, requests)) return 1;
@@ -197,8 +208,8 @@ l_sinline int luaX_retainstorage (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline int luaX_claimvalues (LuaStackGate *gate, uint64_t ticket) {
-  uint64_t expected = 0;
+l_sinline int luaX_claimvalues (LuaStackGate *gate, LuaStackWord ticket) {
+  LuaStackWord expected = 0;
   return __atomic_compare_exchange_n(&gate->values, &expected, ticket, 0,
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
@@ -222,7 +233,7 @@ l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
   return 1;
 }
 
-l_sinline void luaX_releaseread (lua_State *L, uint64_t idle) {
+l_sinline void luaX_releaseread (lua_State *L, LuaStackWord idle) {
   global_State *g = G(L);
   uint64_t control;
   uintptr_t stack = cast(uintptr_t, L);
@@ -247,8 +258,13 @@ l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
   control = luaW_control(&G(L)->world);
   requests |= LUA_WORLD_STORAGE_WAIT;
   if (control & requests) return 0;
+#if UINTPTR_MAX == UINT32_MAX
+  if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
+  luaX_publishsharedread(&L->stack_gate, luaW_epoch(control));
+#else
   if (!luaX_claimvalues(&L->stack_gate,
                         luaW_epoch(control) | LUA_GATE_SHARED_READ)) return 0;
+#endif
   if (l_likely(luaX_boundedready(L, requests))) return 1;
   luaX_leavesharedread(L);
   return 0;

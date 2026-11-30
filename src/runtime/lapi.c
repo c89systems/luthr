@@ -997,7 +997,7 @@ LUA_API void lua_pushnumber (lua_State *L, lua_Number n) {
 
 LUA_API void lua_pushinteger (lua_State *L, lua_Integer n) {
   uintptr_t owner;
-  uint64_t values = __atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED);
+  LuaStackWord values = __atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED);
   if ((values & LUA_GATE_APPEND) && values == luaX_appendlease()) {
     __atomic_store_n(&L->stack_gate.values, values | LUA_GATE_VALUES,
                      __ATOMIC_RELAXED);

@@ -101,6 +101,9 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->native_carrier = NULL;
   gate->native_state = 0;
   gate->values = 0;
+#if UINTPTR_MAX == UINT32_MAX
+  gate->storage_epoch = 0;
+#endif
   for (i = 0; i < LUA_NATIVE_ARGUMENTS; i++) gate->arguments[i] = 0;
 }
 
@@ -148,7 +151,7 @@ l_sinline void prefernativecarrier (lua_State *L) {
 }
 
 void __attribute__((cold)) luaX_waitvalues (LuaStackGate *gate) {
-  uint64_t values;
+  LuaStackWord values;
   while ((values = __atomic_load_n(&gate->values, __ATOMIC_SEQ_CST)) != 0) {
     if (values & LUA_GATE_APPEND) {
       if (values == luaX_appendlease()) {

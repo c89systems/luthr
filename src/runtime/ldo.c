@@ -1321,7 +1321,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       LuaStackGate *gate = &L->stack_gate;
       /* The generated call carries the packed key. The carrier may keep
       ** the idle append offer after releasing its storage ticket. */
-      uint64_t idle = luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))
+      LuaStackWord idle = luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))
         ? luaX_appendlease() : 0;
       lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
                  ttisshrstring(s2v(func + 2)));

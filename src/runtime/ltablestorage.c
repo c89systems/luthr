@@ -166,9 +166,17 @@ static uint64_t minimum (LuaWorld *world, int collector_only,
     else {
       LuaStackGate *stack = &participant->thread->stack_gate;
       uintptr_t gate = __atomic_load_n(&stack->word, __ATOMIC_SEQ_CST);
-      uint64_t ticket = __atomic_load_n(&stack->values, __ATOMIC_SEQ_CST);
-      if ((ticket & LUA_GATE_SHARED_READ) && after(readers, luaW_epoch(ticket)))
-        readers = luaW_epoch(ticket);
+      LuaStackWord ticket = __atomic_load_n(&stack->values, __ATOMIC_SEQ_CST);
+      if (ticket & LUA_GATE_SHARED_READ) {
+#if UINTPTR_MAX == UINT32_MAX
+        /* A later owner's epoch means the earlier ticket has been released.
+        ** New readers validate the storage request after publishing. */
+        uint64_t epoch = __atomic_load_n(&stack->storage_epoch, __ATOMIC_ACQUIRE);
+#else
+        uint64_t epoch = luaW_epoch(ticket);
+#endif
+        if (after(readers, epoch)) readers = epoch;
+      }
       if (gate & LUA_GATE_MANAGED) {
         uint64_t epoch = __atomic_load_n(&participant->storage_epoch,
                                          __ATOMIC_SEQ_CST);

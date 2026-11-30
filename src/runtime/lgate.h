@@ -56,7 +56,10 @@ typedef struct LuaStackGate {
   struct LuaGateWaiter **tail;
   int ready;
   unsigned native_state;  /* short claim, fresh string, or encoded frame depth */
-  uint64_t values;  /* bounded API scope; a shared read also carries its epoch */
+  LuaStackWord values;  /* bounded API scope or idle append carrier */
+#if UINTPTR_MAX == UINT32_MAX
+  uint64_t storage_epoch;  /* published before the shared-read ticket */
+#endif
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   void *native_carrier;  /* published and retired by this native activation */
 } LuaStackGate;
@@ -118,7 +121,7 @@ l_sinline void luaX_endnativevalues (LuaStackGate *gate) {
 }
 
 /* An idle append lease identifies the pinned carrier until it is consumed. */
-l_sinline uint64_t luaX_appendlease (void) {
+l_sinline LuaStackWord luaX_appendlease (void) {
 #if defined(__linux__)
   uintptr_t carrier = cast(uintptr_t, luaX_carriertoken());
   lua_assert(!(carrier & (LUA_GATE_VALUES | LUA_GATE_SHARED_READ |
@@ -130,7 +133,7 @@ l_sinline uint64_t luaX_appendlease (void) {
 }
 
 l_sinline void luaX_endappend (LuaStackGate *gate) {
-  uint64_t values = __atomic_load_n(&gate->values, __ATOMIC_RELAXED);
+  LuaStackWord values = __atomic_load_n(&gate->values, __ATOMIC_RELAXED);
   if ((values & LUA_GATE_APPEND) && values == luaX_appendlease())
     __atomic_store_n(&gate->values, 0, __ATOMIC_RELEASE);
 }
