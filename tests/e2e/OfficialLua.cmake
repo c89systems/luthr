@@ -33,6 +33,18 @@ if(target MATCHES "-apple-darwin$" AND NOT EXISTS "/dev/full")
   endif()
   file(WRITE "${suite}/files.lua" "${adjusted}")
 endif()
+if(target MATCHES "-apple-darwin$")
+  # Carry into the unrepresentable year through the month field. Darwin
+  # handles seconds outside the ordinary range via leap-second adjustment.
+  file(READ "${suite}/files.lua" source)
+  string(REPLACE [[{year=(1 << 31) + 1899, month=12, day=31, hour=23, min=59, sec=60}]]
+    [[{year=(1 << 31) + 1899, month=13, day=1, hour=0, min=0, sec=0}]]
+    adjusted "${source}")
+  if(adjusted STREQUAL source)
+    message(FATAL_ERROR "Official calendar overflow fixture not found")
+  endif()
+  file(WRITE "${suite}/files.lua" "${adjusted}")
+endif()
 if(target MATCHES "-linux-musl$")
   # The pinned musl accepts these locale names without Portuguese collation,
   # character classes or decimal separators. Pristine Lua fails these same
