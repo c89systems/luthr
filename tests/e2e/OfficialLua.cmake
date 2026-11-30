@@ -3,6 +3,33 @@ file(MAKE_DIRECTORY "${work_dir}")
 set(suite "${work_dir}/lua-5.5.1-tests")
 file(REMOVE_RECURSE "${suite}")
 file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${work_dir}")
+if(target MATCHES "-apple-darwin$" AND NOT EXISTS "/dev/full")
+  # Run the same buffered-write assertions in a child with a zero file limit.
+  # Keep the limit in the child so the rest of the suite can write normally.
+  set(full_fixture [=[
+  local f = io.output("/dev/full")
+  assert(f:write("abcd"))   -- write to buffer
+  assert(not f:flush())     -- cannot write to device
+  assert(f:write("abcd"))   -- write to buffer
+  assert(not io.flush())    -- cannot write to device
+  assert(f:close())
+]=])
+  file(READ "${suite}/files.lua" source)
+  string(REPLACE "${full_fixture}" "" adjusted "${source}")
+  if(adjusted STREQUAL source)
+    message(FATAL_ERROR "Official /dev/full fixture not found")
+  endif()
+  string(REPLACE [["/dev/full"]] "arg[1]" flush_probe "${full_fixture}")
+  set(flush_file "${work_dir}/flush-limit")
+  execute_process(COMMAND /bin/sh -c [=[trap '' XFSZ && ulimit -f 0 && exec "$@"]=]
+    flush-probe "${runtime}" -E -e "${flush_probe}" - "${flush_file}"
+    INPUT_FILE /dev/null RESULT_VARIABLE flush_result ERROR_VARIABLE flush_error)
+  file(REMOVE "${flush_file}")
+  if(NOT flush_result STREQUAL "0")
+    message(FATAL_ERROR "Official buffered-write fixture failed (${flush_result}): ${flush_error}")
+  endif()
+  file(WRITE "${suite}/files.lua" "${adjusted}")
+endif()
 if(target MATCHES "-linux-musl$")
   # The pinned musl accepts these locale names without Portuguese collation,
   # character classes or decimal separators. Pristine Lua fails these same
