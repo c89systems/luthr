@@ -282,8 +282,12 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
 ** preferred carrier's short stack claim. */
 l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
+#if defined(__APPLE__)
+  __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_SEQ_CST);
+#else
   __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_RELEASE);
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
   if (l_likely(luaX_boundedstackready(L, requests | LUA_WORLD_ARM_TRACE)))
     return 1;
   __atomic_store_n(&gate->native_state, 0, __ATOMIC_RELEASE);

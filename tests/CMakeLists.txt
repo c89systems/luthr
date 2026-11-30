@@ -54,6 +54,11 @@ target_compile_options(native_sdk_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(native_sdk_test PRIVATE luthr_shared)
 add_test(NAME native_sdk COMMAND native_sdk_test)
 set_tests_properties(native_sdk PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 10)
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME native_sdk_stack_${collector} COMMAND native_sdk_test ${collector})
+  set_tests_properties(native_sdk_stack_${collector}
+    PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
+endforeach()
 
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)

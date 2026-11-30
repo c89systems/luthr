@@ -13,6 +13,8 @@ struct LuaGateWaiter;
 
 #if defined(__linux__)
 #define luaX_carriertoken() __builtin_thread_pointer()
+#elif defined(__APPLE__)
+#define luaX_carriertoken() cast(void *, pthread_self())
 #endif
 
 /* Managed reservations carry an aligned owner token. A stack-only
@@ -65,10 +67,9 @@ typedef struct LuaStackGate {
 } LuaStackGate;
 
 l_sinline void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
   return __atomic_load_n(&gate->native_carrier, order);
 #else
-  /* Carrier leases require the Linux process-wide fence. */
   (void)gate;
   (void)order;
   return NULL;
@@ -78,6 +79,8 @@ l_sinline void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
 l_sinline int luaX_isnativecarrier (void *carrier) {
 #if defined(__linux__)
   return carrier == luaX_carriertoken();
+#elif defined(__APPLE__)
+  return carrier != NULL && carrier == luaX_carriertoken();
 #else
   (void)carrier;
   return 0;
@@ -143,12 +146,18 @@ l_sinline void luaX_endappend (LuaStackGate *gate) {
 l_sinline int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
   void *carrier = luaX_nativecarrier(gate, __ATOMIC_ACQUIRE);
   if (l_unlikely(carrier != NULL && !luaX_isnativecarrier(carrier))) {
+#if defined(__APPLE__)
+    /* The carrier and the borrower publish before looking for each other. */
+    if (__atomic_load_n(&gate->native_state, __ATOMIC_SEQ_CST) & LUA_NATIVE_BUSY)
+      luaX_waitnativevalues(gate);
+#else
     if (!fenced) {
       luaX_fencenativevalues();
       fenced = 1;
     }
     if (__atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE) & LUA_NATIVE_BUSY)
       luaX_waitnativevalues(gate);
+#endif
   }
   if (l_unlikely(__atomic_load_n(&gate->values, __ATOMIC_SEQ_CST)))
     luaX_waitvalues(gate);

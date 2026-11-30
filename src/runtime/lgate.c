@@ -126,7 +126,7 @@ void __attribute__((cold)) luaX_fencenativevalues (void) {
   }
   errno = saved;
 #else
-  /* Only carriers with access to a process-wide fence publish leases. */
+  /* Only Linux uses a process-wide fence to join a lease. */
   abort();
 #endif
 }
@@ -140,8 +140,11 @@ void __attribute__((cold)) luaX_waitnativevalues (LuaStackGate *gate) {
 ** activation. Only the publishing carrier can retire it, after completing
 ** its last API operation and before releasing the full gate. */
 l_sinline void prefernativecarrier (lua_State *L) {
+#if defined(__linux__) || defined(__APPLE__)
+  if (
 #if defined(__linux__)
-  if (append_supported &&
+      append_supported &&
+#endif
       __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) == NULL)
     __atomic_store_n(&L->stack_gate.native_carrier, luaX_carriertoken(),
                      __ATOMIC_RELEASE);
