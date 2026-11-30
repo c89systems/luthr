@@ -22,6 +22,7 @@
 #if defined(__linux__) && !defined(__GLIBC__)
 #include <inttypes.h>
 #include <stdio.h>
+#include <sys/auxv.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -162,20 +163,20 @@ void luaE_shrinkCI (lua_State *L, lua_State *owner) {
 
 
 #if defined(__linux__) && !defined(__GLIBC__)
-/* musl reports only the initial thread's mapped pages. Linux can grow that
-** stack to its resource limit, bounded by the preceding mapping. Do not
-** extend a pthread stack inherited by a child forked from a worker. */
-static uintptr_t mainstacklow (uintptr_t mappedlow) {
-  struct rlimit limit;
+/* Find the initial stack without musl's page-by-page mremap probe. AT_RANDOM
+** belongs to the initial stack even when a worker forks or a runner omits
+** the stack label. Only a labelled Linux stack can grow below its mapping. */
+static int mainstackbounds (uintptr_t *base, size_t *size) {
   FILE *maps;
   char line[128];
-  uintptr_t previous = 0, result = mappedlow;
+  uintptr_t previous = 0, initial;
   uintptr_t position = luaD_nativeposition();
-  if (syscall(SYS_gettid) != getpid() || getrlimit(RLIMIT_STACK, &limit) != 0)
-    return result;
+  int result = 0;
+  if (syscall(SYS_gettid) != getpid()) return 0;
+  initial = cast(uintptr_t, getauxval(AT_RANDOM));
+  if (initial == 0) return 0;
   maps = fopen("/proc/self/maps", "re");
-  if (maps == NULL)
-    return result;
+  if (maps == NULL) return 0;
   while (fgets(line, sizeof(line), maps) != NULL) {
     uintptr_t from, to;
     int valid = sscanf(line, "%" SCNxPTR "-%" SCNxPTR, &from, &to) == 2;
@@ -187,10 +188,16 @@ static uintptr_t mainstacklow (uintptr_t mappedlow) {
     if (!valid)
       continue;
     if (from <= position && position < to) {
-      if (mainstack) {
-        uintptr_t low = limit.rlim_cur >= to ? 0 : to - limit.rlim_cur;
-        if (low < previous) low = previous;
-        if (low < result) result = low;
+      if (from <= initial && initial < to) {
+        struct rlimit limit;
+        if (mainstack && getrlimit(RLIMIT_STACK, &limit) == 0) {
+          uintptr_t low = limit.rlim_cur >= to ? 0 : to - limit.rlim_cur;
+          if (low < previous) low = previous;
+          if (low < from) from = low;
+        }
+        *base = from;
+        *size = to - from;
+        result = 1;
       }
       break;
     }
@@ -205,15 +212,20 @@ uintptr_t luaE_initnativestack (void) {
   uintptr_t low = 0;
   size_t size = 0;
 #if defined(__linux__)
-  pthread_attr_t attributes;
-  void *base = NULL;
-  if (pthread_getattr_np(pthread_self(), &attributes) == 0) {
-    int status = pthread_attr_getstack(&attributes, &base, &size);
-    pthread_attr_destroy(&attributes);
-    if (status == 0)
-      low = cast(uintptr_t, base);
-    else
-      size = 0;
+#if !defined(__GLIBC__)
+  if (!mainstackbounds(&low, &size))
+#endif
+  {
+    pthread_attr_t attributes;
+    void *base = NULL;
+    if (pthread_getattr_np(pthread_self(), &attributes) == 0) {
+      int status = pthread_attr_getstack(&attributes, &base, &size);
+      pthread_attr_destroy(&attributes);
+      if (status == 0)
+        low = cast(uintptr_t, base);
+      else
+        size = 0;
+    }
   }
 #elif defined(__APPLE__)
   uintptr_t high = cast(uintptr_t, pthread_get_stackaddr_np(pthread_self()));
@@ -226,13 +238,6 @@ uintptr_t luaE_initnativestack (void) {
 #error Unsupported Luthr Lua native stack platform
 #endif
   if (low <= UINTPTR_MAX - size) {
-#if defined(__linux__) && !defined(__GLIBC__)
-    if (size != 0) {
-      uintptr_t high = low + size;
-      low = mainstacklow(low);
-      size = high - low;
-    }
-#endif
     if (size > 32768)
       return low + 32768;
   }
