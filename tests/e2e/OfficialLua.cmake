@@ -4,7 +4,7 @@ set(suite "${work_dir}/lua-5.5.1-tests")
 file(REMOVE_RECURSE "${suite}")
 file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${work_dir}")
 if(target MATCHES "-apple-darwin$" AND NOT EXISTS "/dev/full")
-  # Run the same buffered-write assertions in a child with a zero file limit.
+  # Exercise buffered-write failures in a child with a zero file limit.
   # Keep the limit in the child so the rest of the suite can write normally.
   set(full_fixture [=[
   local f = io.output("/dev/full")
@@ -20,6 +20,9 @@ if(target MATCHES "-apple-darwin$" AND NOT EXISTS "/dev/full")
     message(FATAL_ERROR "Official /dev/full fixture not found")
   endif()
   string(REPLACE [["/dev/full"]] "arg[1]" flush_probe "${full_fixture}")
+  # Darwin can retry the failed buffered write during close.
+  string(REPLACE "assert(f:close())" "f:close()\n  assert(io.type(f) == 'closed file')"
+    flush_probe "${flush_probe}")
   set(flush_file "${work_dir}/flush-limit")
   execute_process(COMMAND /bin/sh -c [=[trap '' XFSZ && ulimit -f 0 && exec "$@"]=]
     flush-probe "${runtime}" -E -e "${flush_probe}" - "${flush_file}"
