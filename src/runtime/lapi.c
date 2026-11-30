@@ -282,8 +282,7 @@ LUA_API int lua_checkstack (lua_State *L, int n) {
       CallInfo *ci = L->ci;
       /* Reserving existing capacity leaves published arguments intact. */
       if (ci->top.p < L->top.p + n) ci->top.p = L->top.p + n;
-      if (__atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED) ==
-          luaX_carriertoken())
+      if (luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED)))
         publishframeview(L, ci, L->top.p);
       luaX_leavebounded(L);
       return 1;
@@ -1053,7 +1052,7 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       /* Any intervening stack claim consumes this proof before it can
       ** duplicate the value or publish it through another object. */
       if (fresh && !replacebuffer &&
-          __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) != NULL)
+          luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL)
         __atomic_store_n(&L->stack_gate.native_state, LUA_NATIVE_FRESH_STRING,
                           __ATOMIC_RELEASE);
       luaX_leavebounded(L);

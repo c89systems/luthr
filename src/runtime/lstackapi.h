@@ -169,9 +169,9 @@ l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   /* If the ordinary claim preceded publication the full installer must
   ** join it. A claim observing the subsequent gate release sees the
   ** active carrier preference and yields to it. */
-  carrier = __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_ACQUIRE);
+  carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_ACQUIRE);
   if (carrier == NULL) return 1;
-  if (carrier != luaX_carriertoken()) return 0;
+  if (!luaX_isnativecarrier(carrier)) return 0;
   /* The current carrier owns both this ticket and the published view.
   ** A full borrower joins the ticket before changing either. */
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
@@ -275,8 +275,8 @@ l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
 }
 
 l_sinline int luaX_trycarrier (lua_State *L, unsigned requests) {
-  return __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) ==
-           luaX_carriertoken() && luaX_claimnativevalues(L, requests);
+  return luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))
+         && luaX_claimnativevalues(L, requests);
 }
 
 /* Reading the frame and appending to it leave the observed slots intact. */
@@ -286,8 +286,8 @@ l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
   if (!stackonly || l_unlikely(__atomic_load_n(&gate->word,
                            __ATOMIC_RELAXED) & ~LUA_GATE_OFFER_MASK))
     return luaX_valueenterslow(L, 0);
-  carrier = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED);
-  if (carrier == luaX_carriertoken()) {
+  carrier = luaX_nativecarrier(gate, __ATOMIC_RELAXED);
+  if (luaX_isnativecarrier(carrier)) {
     if (luaX_claimnativevalues(L, 0)) return LUA_VALUE_NATIVE;
   }
   else if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;

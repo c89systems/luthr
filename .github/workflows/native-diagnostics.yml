@@ -53,11 +53,26 @@ jobs:
             --output-junit "$PWD/$BUILD_DIR/correctness.xml"
 
       - name: Run upstream and multicore performance gates
+        id: performance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           ctest --test-dir "$BUILD_DIR" -L '^performance_gate$' \
             --parallel 1 --verbose --no-tests=error \
             --output-junit "$PWD/$BUILD_DIR/performance.xml"
+
+      - name: Sample the streaming callback loop
+        if: ${{ !cancelled() && steps.performance.outcome == 'failure' }}
+        run: |
+          for runtime in upstream luthr; do
+            "$BUILD_DIR/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
+              "$BUILD_DIR/tests/e2e" streaming generational 1 0 1 4096 &
+            benchmark_pid=$!
+            sample_status=0
+            /usr/bin/sample "$benchmark_pid" 3 1 -file "$BUILD_DIR/streaming-$runtime.txt" ||
+              sample_status=$?
+            wait "$benchmark_pid"
+            test "$sample_status" = 0
+          done
 
       - name: Preserve diagnostic results
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -69,5 +84,6 @@ jobs:
             build/arm64-apple-darwin/Release/performance.xml
             build/arm64-apple-darwin/Release/benchmarks/performance-gate
             build/arm64-apple-darwin/Release/tests/e2e/official-*/*.log
+            build/arm64-apple-darwin/Release/streaming-*.txt
           if-no-files-found: error
           retention-days: 7

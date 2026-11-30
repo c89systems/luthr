@@ -1296,7 +1296,7 @@ l_sinline int retainloopstack (LuaLoopFrame *frame) {
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
   frame->stack_ticket = frame->stack_only &&
-    __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) != NULL;
+    luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL;
   return frame->stack_ticket ? luaX_trycarrier(L, requests)
                              : luaX_trysharedaccess(L, requests);
 }
@@ -1321,8 +1321,8 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       LuaStackGate *gate = &L->stack_gate;
       /* The generated call carries the packed key. The carrier may keep
       ** the idle append offer after releasing its storage ticket. */
-      uint64_t idle = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED)
-        == luaX_carriertoken() ? luaX_appendlease() : 0;
+      uint64_t idle = luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))
+        ? luaX_appendlease() : 0;
       lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
                  ttisshrstring(s2v(func + 2)));
       lua_assert(field == luaW_packargument(s2v(func + 2)));

@@ -13,8 +13,6 @@ struct LuaGateWaiter;
 
 #if defined(__linux__)
 #define luaX_carriertoken() __builtin_thread_pointer()
-#else
-LUAI_FUNC void *luaX_carriertoken (void);
 #endif
 
 /* Managed reservations carry an aligned owner token. A stack-only
@@ -54,6 +52,26 @@ typedef struct LuaStackGate {
   void *native_carrier;  /* published and retired by this native activation */
 } LuaStackGate;
 
+l_sinline void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
+#if defined(__linux__)
+  return __atomic_load_n(&gate->native_carrier, order);
+#else
+  /* Carrier leases require the Linux process-wide fence. */
+  (void)gate;
+  (void)order;
+  return NULL;
+#endif
+}
+
+l_sinline int luaX_isnativecarrier (void *carrier) {
+#if defined(__linux__)
+  return carrier == luaX_carriertoken();
+#else
+  (void)carrier;
+  return 0;
+#endif
+}
+
 l_sinline struct NativeStackContext *luaX_gateowner (uint64_t word) {
   return cast(struct NativeStackContext *,
     cast(uintptr_t, word & ~(LUA_GATE_FLAGS | LUA_GATE_OFFER_MASK)));
@@ -82,8 +100,7 @@ l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
 }
 
 l_sinline void luaX_endnativevalues (LuaStackGate *gate) {
-  if (__atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED) ==
-      luaX_carriertoken()) {
+  if (luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))) {
     lua_assert(!(__atomic_load_n(&gate->native_state, __ATOMIC_RELAXED) &
                  LUA_NATIVE_BUSY));
     luaX_clearframeview(gate);
@@ -93,10 +110,14 @@ l_sinline void luaX_endnativevalues (LuaStackGate *gate) {
 
 /* An idle append lease identifies the pinned carrier until it is consumed. */
 l_sinline uint64_t luaX_appendlease (void) {
+#if defined(__linux__)
   uintptr_t carrier = cast(uintptr_t, luaX_carriertoken());
   lua_assert(!(carrier & (LUA_GATE_VALUES | LUA_GATE_SHARED_READ |
                           LUA_GATE_APPEND)));
   return carrier | LUA_GATE_APPEND;
+#else
+  return 0;
+#endif
 }
 
 l_sinline void luaX_endappend (LuaStackGate *gate) {
@@ -108,8 +129,8 @@ l_sinline void luaX_endappend (LuaStackGate *gate) {
 /* A full claim is published before this join. A racing bounded claim must
 ** observe the full claim or finish before the full owner reads the stack. */
 l_sinline int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
-  void *carrier = __atomic_load_n(&gate->native_carrier, __ATOMIC_ACQUIRE);
-  if (l_unlikely(carrier != NULL && carrier != luaX_carriertoken())) {
+  void *carrier = luaX_nativecarrier(gate, __ATOMIC_ACQUIRE);
+  if (l_unlikely(carrier != NULL && !luaX_isnativecarrier(carrier))) {
     if (!fenced) {
       luaX_fencenativevalues();
       fenced = 1;

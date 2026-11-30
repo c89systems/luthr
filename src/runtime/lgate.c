@@ -45,10 +45,6 @@ static void registerappend (void) {
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
   errno = saved;
 }
-#else
-l_noipa void *luaX_carriertoken (void) {
-  return &thread_context;
-}
 #endif
 
 void luaX_initappend (void) {
