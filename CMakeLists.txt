@@ -4,7 +4,7 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
 endif()
 project(luthr VERSION 0.1.0 LANGUAGES C ASM)
 
-if(LUTHR_BOOTLIN_READY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if((LUTHR_BOOTLIN_READY OR LUTHR_NATIVE_LINUX_READY) AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(luthr_os_define LUA_USE_LINUX)
   set(luthr_loader_origin "$ORIGIN")
   set(luthr_export_option --version-script=)
@@ -62,8 +62,10 @@ if(LUTHR_THREAD_SANITIZER)
 endif()
 add_compile_options(
   "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
-  "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build"
-  "-ffile-prefix-map=${LUTHR_TOOLCHAIN_ROOT}=toolchain")
+  "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build")
+if(LUTHR_TOOLCHAIN_ROOT)
+  add_compile_options("-ffile-prefix-map=${LUTHR_TOOLCHAIN_ROOT}=toolchain")
+endif()
 if(CMAKE_SYSROOT)
   add_compile_options("-ffile-prefix-map=${CMAKE_SYSROOT}=")
 elseif(CMAKE_OSX_SYSROOT)

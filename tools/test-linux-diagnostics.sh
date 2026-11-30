@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 || ! ${1:-} =~ ^(x86_64|aarch64|armhf)-linux-(gnu|musl)$ ]]; then
+  printf 'usage: %s <linux-target>\n' "$0" >&2
+  exit 2
+fi
+target=$1
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+build_dir="$PWD/build/native-diagnostics/$target"
+
+bash tools/prepare_lua_reference.sh
+make build TARGET="$target" CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON \
+  BUILD_DIR="$build_dir" TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake"
+
+status=0
+ctest --test-dir "$build_dir" -LE '^performance_gate$' \
+  --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
+  --output-junit "$build_dir/correctness.xml" || status=$?
+ctest --test-dir "$build_dir" -L '^performance_gate$' \
+  --parallel 1 --verbose --no-tests=error \
+  --output-junit "$build_dir/performance.xml" || status=$?
+exit "$status"

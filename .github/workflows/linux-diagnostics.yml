@@ -1,0 +1,95 @@
+name: Linux ARM runtime diagnostics
+
+on:
+  push:
+    branches: [feature/luthr]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.arch }} Linux / ${{ matrix.libc }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        arch: [aarch64, armhf]
+        libc: [gnu, musl]
+        include:
+          - arch: aarch64
+            platform: linux/arm64
+          - arch: armhf
+            platform: linux/arm/v7
+          - libc: gnu
+            image: gcc:13.5.0-bookworm@sha256:6b7aa27743857764f28ca2b8f85f197268f9e50dbd72da08da2e427c1dd2273b
+          - libc: musl
+            image: alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_DIR: build/native-diagnostics/${{ matrix.arch }}-linux-${{ matrix.libc }}
+      TARGET: ${{ matrix.arch }}-linux-${{ matrix.libc }}
+      PLATFORM: ${{ matrix.platform }}
+      BASE_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select runtime and compilers
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker pull --platform "$PLATFORM" "$BASE_IMAGE"
+          execution=native
+          if [[ "$PLATFORM" == linux/arm/v7 ]]; then
+            if ! docker run --rm --platform "$PLATFORM" "$BASE_IMAGE" /bin/true; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends qemu-user-static
+              sudo systemctl restart systemd-binfmt
+            fi
+            if [[ -r /proc/sys/fs/binfmt_misc/qemu-arm ]]; then execution=emulated; fi
+            docker run --rm --platform "$PLATFORM" "$BASE_IMAGE" /bin/true
+          fi
+          mkdir -p "$BUILD_DIR"
+          printf '%s %s on %s at %s\n' "$TARGET" "$execution" "$(uname -m)" "$GITHUB_SHA" |
+            tee "$BUILD_DIR/execution.txt" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$TARGET" == *-musl ]]; then
+            packages='apk add --no-cache bash build-base cmake curl git linux-headers ninja pkgconf python3 readline-dev'
+          else
+            packages='apt-get update && apt-get install -y --no-install-recommends cmake ninja-build pkg-config python3 libreadline-dev'
+          fi
+          docker build --platform "$PLATFORM" --tag luthr-linux-diagnostics - <<DOCKERFILE
+          FROM $BASE_IMAGE
+          RUN $packages
+          DOCKERFILE
+
+      - name: Run correctness and performance checks
+        run: |
+          docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/src" --workdir /src luthr-linux-diagnostics \
+            bash tools/test-linux-diagnostics.sh "$TARGET"
+
+      - name: Preserve diagnostic results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.arch }}-linux-${{ matrix.libc }}-${{ github.sha }}
+          path: |
+            ${{ env.BUILD_DIR }}/execution.txt
+            ${{ env.BUILD_DIR }}/correctness.xml
+            ${{ env.BUILD_DIR }}/performance.xml
+            ${{ env.BUILD_DIR }}/benchmarks/performance-gate
+            ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
+          if-no-files-found: warn
+          retention-days: 7
