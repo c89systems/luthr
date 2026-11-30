@@ -12,7 +12,7 @@ if((LUTHR_BOOTLIN_READY OR LUTHR_NATIVE_LINUX_READY) AND CMAKE_SYSTEM_NAME STREQ
   set(luthr_system_libs m ${CMAKE_DL_LIBS})
 elseif(LUTHR_DARWIN_READY AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
   set(luthr_os_define LUA_USE_POSIX LUA_USE_DLOPEN)
-  set(luthr_cli_define LUA_READLINELIB="/usr/lib/libedit.3.dylib")
+  set(luthr_cli_define LUA_USE_LIBEDIT LUA_READLINELIB="/usr/lib/libedit.3.dylib")
   set(luthr_loader_origin "@loader_path")
   set(luthr_export_option -exported_symbols_list,)
   set(luthr_export_format --darwin-exports)
@@ -102,6 +102,13 @@ set(lua_sources
   ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
+if(LUTHR_TARGET STREQUAL "armhf-linux-gnu")
+  # Lua exposes timestamps as 64-bit integers. lprefix.h already selects
+  # 64-bit file offsets, which glibc's 64-bit time interface also requires.
+  set(luthr_time_define _TIME_BITS=64)
+  set_source_files_properties(src/runtime/loslib.c PROPERTIES
+    COMPILE_DEFINITIONS "${luthr_time_define}")
+endif()
 add_library(luthr_lua_objects OBJECT ${lua_sources}
   "src/runtime/lcontext_${luthr_context}.S")
 if(LUTHR_ARCH STREQUAL "x86_64")

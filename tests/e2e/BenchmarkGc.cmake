@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.25)
+
 include("${CMAKE_CURRENT_LIST_DIR}/BenchmarkStats.cmake")
 foreach(setting IN ITEMS samples warmups tasks work_divisor)
   if(NOT DEFINED ${setting})

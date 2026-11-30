@@ -65,7 +65,7 @@ jobs:
           printf '%s %s on %s at %s\n' "$TARGET" "$execution" "$(uname -m)" "$GITHUB_SHA" |
             tee "$BUILD_DIR/execution.txt" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$TARGET" == *-musl ]]; then
-            packages='apk add --no-cache bash build-base cmake curl git linux-headers ninja pkgconf python3 readline-dev'
+            packages='apk add --no-cache bash build-base cmake curl dash-binsh git linux-headers ninja pkgconf python3 readline-dev'
           else
             packages='apt-get update && apt-get install -y --no-install-recommends cmake ninja-build pkg-config python3 libreadline-dev'
           fi

@@ -15,7 +15,7 @@ make build TARGET="$target" CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON \
 
 status=0
 ctest --test-dir "$build_dir" -LE '^performance_gate$' \
-  --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
+  --parallel 1 --output-on-failure --no-tests=error \
   --output-junit "$build_dir/correctness.xml" || status=$?
 ctest --test-dir "$build_dir" -L '^performance_gate$' \
   --parallel 1 --verbose --no-tests=error \

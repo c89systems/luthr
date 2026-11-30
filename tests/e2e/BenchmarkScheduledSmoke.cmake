@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.25)
+
 include("${CMAKE_CURRENT_LIST_DIR}/BenchmarkScheduled.cmake")
 file(STRINGS "${output_dir}/samples.csv" rows)
 file(STRINGS "${output_dir}/summary.csv" summaries)

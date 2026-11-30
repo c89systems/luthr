@@ -120,6 +120,9 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_recycled_pages_incremental nursery_recycled_pages_generational
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
+  if(NOT luthr_codegen AND case MATCHES "^(native_compiled_|native_loop_)")
+    continue()
+  endif()
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})
   set_tests_properties(scheduler_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)

@@ -481,8 +481,19 @@ static l_readlineT l_readline = NULL;
 typedef void (*l_addhistT) (const char *string);
 static l_addhistT l_addhist = NULL;
 
+#if defined(LUA_USE_LIBEDIT)
+static int l_edit_prompt = 0;
+#endif
+
 
 static char *lua_readline (char *buff, const char *prompt) {
+#if defined(LUA_USE_LIBEDIT)
+  if (l_edit_prompt) {  /* libedit suppresses prompts for redirected stdin */
+    fputs(prompt, stdout);
+    fflush(stdout);
+    prompt = "";
+  }
+#endif
   if (l_readline != NULL)  /* is there a 'readline'? */
     return (*l_readline)(prompt);  /* use it */
   else {  /* emulate 'readline' over 'buff' */
@@ -524,8 +535,13 @@ static void lua_initreadline (lua_State *L) {
       *name = "lua";
     l_readline = cast(l_readlineT, cast_func(dlsym(lib, "readline")));
     l_addhist = cast(l_addhistT, cast_func(dlsym(lib, "add_history")));
-    if (l_readline != NULL)  /* could load readline function? */
+    if (l_readline != NULL) {  /* could load readline function? */
+#if defined(LUA_USE_LIBEDIT)
+      l_edit_prompt = strcmp(rllib, LUA_READLINELIB) == 0 &&
+                      !lua_stdin_is_tty();
+#endif
       return;  /* everything ok */
+    }
     /* else emit a warning */
   }
   lua_warning(L, "unable to load readline library '", 1);
