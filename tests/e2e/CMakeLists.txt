@@ -20,9 +20,9 @@ list(REMOVE_ITEM reference_sources "${reference_dir}/lua.c" "${reference_dir}/lu
 add_library(upstream_lua_objects OBJECT ${reference_sources})
 set_target_properties(upstream_lua_objects PROPERTIES
   C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(upstream_lua_objects PRIVATE LUA_USE_LINUX)
+target_compile_definitions(upstream_lua_objects PRIVATE ${luthr_os_define})
 target_include_directories(upstream_lua_objects PUBLIC "${reference_dir}")
-target_link_libraries(upstream_lua_objects PUBLIC m ${CMAKE_DL_LIBS})
+target_link_libraries(upstream_lua_objects PUBLIC ${luthr_system_libs})
 # Match Luthr's linkage for timings. The upstream tools also use the objects
 # directly so luac can call private Lua functions.
 add_library(upstream_lua_reference SHARED)
@@ -31,18 +31,23 @@ luthr_test_program(upstream_lua "${reference_dir}/lua.c")
 luthr_test_program(upstream_luac "${reference_dir}/luac.c")
 foreach(program IN ITEMS upstream_lua upstream_luac)
   set_target_properties(${program} PROPERTIES C_STANDARD 99)
-  target_compile_definitions(${program} PRIVATE LUA_USE_LINUX)
+  target_compile_definitions(${program} PRIVATE ${luthr_os_define} ${luthr_cli_define})
   target_link_libraries(${program} PRIVATE upstream_lua_objects)
 endforeach()
 
-target_link_options(upstream_lua PRIVATE -Wl,--export-dynamic)
+if(APPLE)
+  set(export_dynamic "LINKER:-export_dynamic")
+else()
+  set(export_dynamic "LINKER:--export-dynamic")
+endif()
+target_link_options(upstream_lua PRIVATE "${export_dynamic}")
 
 foreach(runtime IN ITEMS upstream luthr)
   luthr_test_program(benchmark_${runtime} benchmark_host.c)
   set_target_properties(benchmark_${runtime} PROPERTIES C_STANDARD 99)
   target_compile_options(benchmark_${runtime} PRIVATE -Wall -Wextra -Werror)
   target_include_directories(benchmark_${runtime} BEFORE PRIVATE "${reference_dir}")
-  target_link_options(benchmark_${runtime} PRIVATE -Wl,--export-dynamic)
+  target_link_options(benchmark_${runtime} PRIVATE "${export_dynamic}")
   if(runtime STREQUAL "upstream")
     target_link_libraries(benchmark_${runtime} PRIVATE upstream_lua_reference)
   else()
@@ -101,7 +106,7 @@ foreach(runtime IN ITEMS upstream luthr embedded)
     set(scheduled_slots 1)
     set(scheduled_native 0)
     if(runtime STREQUAL "upstream")
-      target_link_options(scheduled_${runtime} PRIVATE -Wl,--export-dynamic)
+      target_link_options(scheduled_${runtime} PRIVATE "${export_dynamic}")
       target_link_libraries(scheduled_${runtime} PRIVATE upstream_lua_reference)
     else()
       target_link_libraries(scheduled_${runtime} PRIVATE luthr_shared)
@@ -222,6 +227,7 @@ set(scheduled_arguments
 # Diagnostic executables share the exact production objects. Linker wrapping
 # adds invocation-local counters only to the probe; the static control exposes
 # measurement overhead without changing collector algorithms or public APIs.
+if(NOT APPLE)
 foreach(mode IN ITEMS control profile)
   luthr_test_program(scheduled_gc_${mode} scheduled.c)
   target_sources(scheduled_gc_${mode} PRIVATE native.c "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
@@ -308,6 +314,7 @@ add_test(NAME gc_serial_mixed_records_pacing COMMAND "${CMAKE_COMMAND}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/GcSerialPacing.cmake")
 set_tests_properties(gc_serial_mixed_records_pacing PROPERTIES
   LABELS "runtime;parallel;benchmark" TIMEOUT 120)
+endif()
 add_custom_target(benchmark_scheduler
   COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
     "${CMAKE_COMMAND}" ${scheduled_arguments}
@@ -375,7 +382,10 @@ set_tests_properties(lua_parallel_benchmark_smoke lua_parallel_arguments
   PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
 
 add_library(compat_fixture MODULE native.c)
-set_target_properties(compat_fixture PROPERTIES PREFIX "" C_STANDARD 99)
+set_target_properties(compat_fixture PROPERTIES PREFIX "" SUFFIX ".so" C_STANDARD 99)
+if(APPLE)
+  target_link_options(compat_fixture PRIVATE "LINKER:-undefined,dynamic_lookup")
+endif()
 target_include_directories(compat_fixture PRIVATE "${reference_dir}")
 target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
 
@@ -402,14 +412,17 @@ foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
     set(module_source lib22)
   endif()
   add_library(lua_suite_${module} MODULE "${suite_source}/libs/${module_source}.c")
-  set_target_properties(lua_suite_${module} PROPERTIES PREFIX "" OUTPUT_NAME "${module}"
+  set_target_properties(lua_suite_${module} PROPERTIES PREFIX "" SUFFIX ".so" OUTPUT_NAME "${module}"
     C_STANDARD 99 LIBRARY_OUTPUT_DIRECTORY "${suite_modules}")
+  if(APPLE)
+    target_link_options(lua_suite_${module} PRIVATE "LINKER:-undefined,dynamic_lookup")
+  endif()
   target_include_directories(lua_suite_${module} PRIVATE "${reference_dir}")
 endforeach()
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME lua_library_string_lifetime_${collector}
     COMMAND "${CMAKE_COMMAND}" -E env "LUA_CPATH=${suite_modules}/?.so"
-      "$<TARGET_FILE:luthr_test_host>" -l lib2-v2 -e
+      ${CMAKE_CROSSCOMPILING_EMULATOR} "$<TARGET_FILE:luthr_test_host>" -l lib2-v2 -e
       "collectgarbage('${collector}'); for i=1,100 do lib2.newstr(string.rep('x',100)) end; collectgarbage('collect'); keep=setmetatable({}, {__gc=function() keep_string=lib2.newstr(string.rep('y',100)) end}); assert(lib2.id())")
   set_tests_properties(lua_library_string_lifetime_${collector} PROPERTIES
     LABELS "runtime;compatibility;parallel" TIMEOUT 15)
@@ -423,6 +436,8 @@ foreach(runtime IN ITEMS upstream luthr)
   add_test(NAME lua_official_${runtime} COMMAND "${CMAKE_COMMAND}"
     "-Druntime=$<TARGET_FILE:${suite_runtime}>" "-Darchive=${suite_archive}"
     "-Dmodule_dir=${suite_modules}" "-Dtarget=${LUTHR_TARGET}"
+    "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-Dtarget_libraries=${CMAKE_SYSROOT}/lib:${CMAKE_SYSROOT}/usr/lib"
     "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/official-${runtime}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/OfficialLua.cmake")
   set_tests_properties(lua_official_${runtime} PROPERTIES LABELS "runtime;compatibility" TIMEOUT 900)
@@ -501,8 +516,8 @@ foreach(case IN ITEMS language native files_modules metatables diagnostics corou
     add_test(NAME lua_compat_${case}_${collector} COMMAND "${CMAKE_COMMAND}"
       "-Dupstream=$<TARGET_FILE:upstream_lua>" "-Dluthr=$<TARGET_FILE:luthr_test_host>"
       "-Dupstream_compiler=$<TARGET_FILE:upstream_luac>"
-      "-Dluthr_compiler=$<TARGET_FILE:luthrc>" "-Dloader=${LUTHR_RUNTIME_LOADER}"
-      "-Druntime_libraries=${CMAKE_SYSROOT}/lib:${CMAKE_SYSROOT}/usr/lib"
+      "-Dluthr_compiler=$<TARGET_FILE:luthrc>" "-Dcompiler_launch=${LUTHR_COMPILER_LAUNCH}"
+      "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
       "-Dentry=${CMAKE_CURRENT_SOURCE_DIR}/entry.lua"
       "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/${case}.lua"
       "-Dmodule_dir=$<TARGET_FILE_DIR:compat_fixture>" "-Dcollector=${collector}"

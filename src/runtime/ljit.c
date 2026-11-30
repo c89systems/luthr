@@ -109,7 +109,8 @@ static Instruction callsource (const Proto *p, int start, int pc,
   unsigned reg = GETARG_A(call);
   while (--pc >= start) {
     Instruction load = p->code[pc];
-    if (GETARG_A(load) == reg && testAMode(GET_OPCODE(load))) return load;
+    if (cast_uint(GETARG_A(load)) == reg && testAMode(GET_OPCODE(load)))
+      return load;
   }
   return call;
 }

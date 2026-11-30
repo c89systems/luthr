@@ -51,5 +51,9 @@ LUAI_FUNC void luaCT_pause (LuaFiber *);
 LUAI_FUNC void luaCT_switch (LuaContext *, const LuaContext *);
 LUAI_FUNC void luaCT_boot (void);
 LUAI_FUNC l_noret luaCT_entry (LuaFiber *);
+#if defined(__APPLE__)
+LUAI_FUNC int luaCT_saveerror (LuaContext *) __attribute__((returns_twice));
+LUAI_FUNC l_noret luaCT_throwerror (const LuaContext *);
+#endif
 
 #endif

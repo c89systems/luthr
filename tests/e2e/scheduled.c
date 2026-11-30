@@ -9,6 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #ifdef LUTHR_BENCH_SCHEDULER
 #include <luthr/tasks.h>
 #include <poll.h>
@@ -52,6 +57,16 @@ static uint64_t now(clockid_t clock) {
 }
 static struct resident resident(void) {
   struct resident result = {0};
+#if defined(__APPLE__)
+  struct proc_taskinfo task;
+  struct rusage usage;
+  require(proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &task, sizeof(task)) ==
+          sizeof(task));
+  require(getrusage(RUSAGE_SELF, &usage) == 0);
+  result.rss = task.pti_resident_size / 1024;
+  result.hwm = (uint64_t)usage.ru_maxrss / 1024;
+  result.threads = (uint64_t)task.pti_threadnum;
+#else
   FILE *file = fopen("/proc/self/status", "r");
   char line[128];
   require(file != NULL);
@@ -63,6 +78,7 @@ static struct resident resident(void) {
     (void)sscanf(line, "Threads: %" SCNu64, &result.threads);
   }
   require(fclose(file) == 0 && result.threads != 0);
+#endif
   return result;
 }
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
@@ -197,10 +213,12 @@ int main(int argc, char **argv) {
                               "/proc/self/mountinfo") == 0);
   if (argc == 2 && strcmp(argv[1], "--capacity") == 0) {
     printf("{\"affinity_cpus\":[");
+#if defined(__linux__)
     unsigned count = 0;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
       if (CPU_ISSET(cpu, &cpus.affinity))
         printf("%s%d", count++ ? "," : "", cpu);
+#endif
     printf("]");
     capacity(&cpus);
     puts("}");

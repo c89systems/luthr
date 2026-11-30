@@ -2,16 +2,17 @@
 
 ## Prerequisites
 
-Supported targets are `x86_64-linux-gnu` and `x86_64-linux-musl` on an x86_64
-Linux host. Builds use pinned Bootlin toolchains, with no host compiler/libc
-fallback. The `pkt-systems-cmake-lifecycle` skill supplies the toolchain resolver;
-set `LIFECYCLE_SCRIPTS_DIR` to its `scripts/` directory when needed. The default
-is `~/.codex/skills/pkt-systems-cmake-lifecycle/scripts`.
+Linux targets use the pinned Bootlin toolchain for `x86_64`, `aarch64` or
+`armhf` with GNU libc or musl. The `arm64-apple-darwin` target uses the
+selected osxcross SDK on Linux or the active Xcode SDK on macOS.
+Set `LIFECYCLE_SCRIPTS_DIR` to the `pkt-systems-cmake-lifecycle` skill's
+`scripts/` directory when needed. The default is
+`~/.codex/skills/pkt-systems-cmake-lifecycle/scripts`.
 
 Required host tools are Bash 4.4+, Make, CMake 3.25+, Ninja, Python 3, pkg-config,
-ripgrep, clang-format and Valgrind with client headers. Python runs the declared
-C89 interface generator. Configure copies Valgrind's client header into the
-build tree, keeping host include directories out of target compilation.
+ripgrep and clang-format. x86_64 Linux also uses Valgrind client headers.
+Python runs the C89 interface generator. Configure copies the Valgrind
+headers into the build tree for x86_64 target compilation.
 Clangd uses the GNU Debug compilation database.
 
 `make prepare` acquires the selected toolchain and checksum-pinned upstream Lua
@@ -36,6 +37,7 @@ make test CONFIG=Release
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl CONFIG=Release
+make install TARGET=arm64-apple-darwin CONFIG=Release
 
 make format-check
 make memcheck

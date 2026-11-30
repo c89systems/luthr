@@ -283,7 +283,7 @@ LUA_API int lua_checkstack (lua_State *L, int n) {
       /* Reserving existing capacity leaves published arguments intact. */
       if (ci->top.p < L->top.p + n) ci->top.p = L->top.p + n;
       if (__atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED) ==
-          __builtin_thread_pointer())
+          luaX_carriertoken())
         publishframeview(L, ci, L->top.p);
       luaX_leavebounded(L);
       return 1;

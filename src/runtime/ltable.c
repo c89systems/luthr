@@ -3651,7 +3651,7 @@ static LuaPartSize __attribute__((noinline)) partsize (
 l_sinline void setpartarray (Value *array, unsigned index, const TValue *value) {
   unsigned delta = cast_uint(tagisempty(*arraytag(array, index))) -
                    cast_uint(ttisnil(value));
-  __atomic_store(arrayval(array, index), &value->value_, __ATOMIC_RELEASE);
+  luaO_storevalue(arrayval(array, index), value->value_);
   __atomic_store_n(arraytag(array, index), rawtt(value), __ATOMIC_RELEASE);
   if (delta != 0)
     __atomic_fetch_add(luaH_partcount(array, index), delta, __ATOMIC_RELAXED);
@@ -4006,7 +4006,7 @@ l_sinline void writepartvalue (lua_State *L, Table *table, LuaHashPart *part,
     setpartarray(array, index, value);
     __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
   }
-  else __atomic_store(arrayval(array, index), &value->value_, __ATOMIC_RELEASE);
+  else luaO_storevalue(arrayval(array, index), value->value_);
   luaC_barrierback(L, obj2gco(table), value);
 }
 
@@ -4083,7 +4083,7 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
       !(ttisshrstring(key) && luaH_isrefdir(table->node))) {
     Node *node = nodefromval(slot);
     tracenodewrite(L, slot, value);
-    __atomic_store(&node->u.value_, &value->value_, __ATOMIC_RELEASE);
+    luaO_storevalue(&node->u.value_, value->value_);
     if (keyisshrstr(node)) invalidatemethod(L, table, keystrval(node));
     luaC_barrierback(L, obj2gco(table), value);
     return 1;
@@ -5313,7 +5313,7 @@ l_sinline int storeownedrecord (lua_State *L, Table *table, Value *payload,
     if (tag != LUA_VABSTKEY) luaH_setrecordtag(tags, index, LUA_VEMPTY);
   }
   else {
-    __atomic_store(payload, &val_(value), __ATOMIC_RELEASE);
+    luaO_storevalue(payload, val_(value));
     luaH_setrecordtag(tags, index, rawtt(value));
   }
   return 1;

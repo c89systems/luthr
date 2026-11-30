@@ -1137,7 +1137,7 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
   ((val)->tt_ = *getArrTag(h,(k)), (val)->value_ = *getArrVal(h,(k)))
 
 #define storearraycell(h,k,val) \
-  (__atomic_store(getArrVal(h,(k)), &(val)->value_, __ATOMIC_RELEASE), \
+  (luaO_storevalue(getArrVal(h,(k)), (val)->value_), \
    __atomic_store_n(getArrTag(h,(k)), (val)->tt_, __ATOMIC_RELEASE))
 
 #define obj2arr(h,k,val)  \
@@ -1156,7 +1156,7 @@ l_sinline void luaH_dirtyarray (Table *t, unsigned index, const TValue *value) {
 
 #define fval2arr(h,k,tag,val)  \
   (luaH_invalidaterowrun(h, (k), *(tag)), \
-   __atomic_store(getArrVal(h,(k)), &(val)->value_, __ATOMIC_RELEASE), \
+   luaO_storevalue(getArrVal(h,(k)), (val)->value_), \
    __atomic_store_n((tag), (val)->tt_, __ATOMIC_RELEASE), \
    luaH_dirtyarray(h, (k), val))
 

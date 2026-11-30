@@ -1,5 +1,5 @@
 function(run_lua runtime source output_name)
-  execute_process(COMMAND "${runtime}" "${entry}" "${module_dir}" "${source}" "${collector}" "${work_dir}"
+  execute_process(COMMAND ${runner} "${runtime}" "${entry}" "${module_dir}" "${source}" "${collector}" "${work_dir}"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "Lua E2E failed (${result}): ${runtime} ${source}\n${output}${error}")
@@ -25,7 +25,7 @@ foreach(origin IN ITEMS upstream luthr)
     set(runtime "${upstream}")
   endif()
   set(bytecode "${work_dir}/${origin}.luac")
-  execute_process(COMMAND "${loader}" --library-path "${runtime_libraries}"
+  execute_process(COMMAND ${runner} ${compiler_launch}
     "${compiler}" -o "${bytecode}" "${source}"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(NOT result EQUAL 0)

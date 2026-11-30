@@ -968,6 +968,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runtime-header", required=True, type=pathlib.Path)
     parser.add_argument("--task-header", required=True, type=pathlib.Path)
     parser.add_argument("--exports", required=True, type=pathlib.Path)
+    parser.add_argument("--darwin-exports", action="store_true")
     return parser.parse_args()
 
 
@@ -997,8 +998,11 @@ def main() -> int:
         r"\b(luthr_lua_[A-Za-z0-9_]+)\s*\(",
         strip_comments(args.task_header.read_text(encoding="utf-8"))))
     args.exports.parent.mkdir(parents=True, exist_ok=True)
-    export_map = "{\n  global:\n" + "".join(
-        "    " + name + ";\n" for name in sorted(symbols)) + "  local: *;\n};\n"
+    if args.darwin_exports:
+        export_map = "".join("_" + name + "\n" for name in sorted(symbols))
+    else:
+        export_map = "{\n  global:\n" + "".join(
+            "    " + name + ";\n" for name in sorted(symbols)) + "  local: *;\n};\n"
     write_generated_text(args.exports, export_map, encoding="utf-8")
     return 0
 

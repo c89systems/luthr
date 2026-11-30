@@ -3,7 +3,7 @@ file(MAKE_DIRECTORY "${work_dir}")
 set(suite "${work_dir}/lua-5.5.1-tests")
 file(REMOVE_RECURSE "${suite}")
 file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${work_dir}")
-if(target STREQUAL "x86_64-linux-musl")
+if(target MATCHES "-linux-musl$")
   # The pinned musl accepts these locale names without Portuguese collation,
   # character classes or decimal separators. Pristine Lua fails these same
   # assumptions. Keep all other tests; locale.lua compares actual libc results.
@@ -29,9 +29,25 @@ file(MAKE_DIRECTORY "${suite}/libs/P1")
 foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
   file(COPY "${module_dir}/${module}.so" DESTINATION "${suite}/libs")
 endforeach()
+
+set(launcher "${runtime}")
+if(runner)
+  # Keep the launcher as argv[0] so subprocess tests re-enter the emulator.
+  # Pass the target search path inside the guest, including for clean env tests.
+  set(launcher "${work_dir}/lua")
+  set(command "exec")
+  set(arguments ${runner} -E "LD_LIBRARY_PATH=${target_libraries}")
+  foreach(argument IN LISTS arguments)
+    string(REPLACE "'" "'\"'\"'" quoted "${argument}")
+    string(APPEND command " '${quoted}'")
+  endforeach()
+  string(REPLACE "'" "'\"'\"'" quoted "${runtime}")
+  file(WRITE "${launcher}" "#!/bin/sh\n${command} -0 \"$0\" '${quoted}' \"$@\"\n")
+  file(CHMOD "${launcher}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+endif()
 # The I/O tests require non-seekable stdin, including when CTest uses /dev/null.
 execute_process(COMMAND "${CMAKE_COMMAND}" -E true
-  COMMAND "${runtime}" -E all.lua WORKING_DIRECTORY "${suite}"
+  COMMAND "${launcher}" -E all.lua WORKING_DIRECTORY "${suite}"
   RESULT_VARIABLE result OUTPUT_FILE "${work_dir}/stdout.log"
   ERROR_FILE "${work_dir}/stderr.log")
 if(NOT result EQUAL 0)

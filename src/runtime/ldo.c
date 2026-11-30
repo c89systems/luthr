@@ -19,6 +19,7 @@
 #include "lapi.h"
 #include "lbuiltin.h"
 #include "lcall.h"
+#include "lcontext.h"
 #include "laccess.h"
 #include "lcontrol.h"
 #include "lroots.h"
@@ -91,7 +92,11 @@ typedef struct lua_longjmp {
   LuaGCFrame *gc_frame;
   LuaCoroutineScope *coroutine_scopes;
   volatile pthread_t carrier;
+#if defined(__APPLE__)
+  LuaContext b;  /* retained-stack register state */
+#else
   intptr_t b[5];  /* compiler-owned stack context; no libc thread encoding */
+#endif
   volatile TStatus status;  /* error code */
 } lua_longjmp;
 
@@ -110,9 +115,8 @@ void luaD_rebindexecution (LuaExecution *execution) {
 
 /*
 ** LUAI_THROW/LUAI_TRY define how Lua does exception handling.
-** C++ source builds use exceptions. The supported C build uses the pinned
-** compiler's nonlocal-goto mechanism, keeping its recovery context on the
-** retained runtime stack rather than using a libc thread-specific jump buffer.
+** C++ source builds use exceptions. C recovery contexts live on the
+** retained runtime stack and can migrate with it between carriers.
 */
 #if !defined(LUAI_THROW)				/* { */
 
@@ -134,6 +138,12 @@ static void LUAI_TRY (lua_State *L, lua_longjmp *c, Pfunc f, void *ud) {
   }
 }
 
+
+#elif defined(__APPLE__)				/* }{ */
+
+#define LUAI_THROW(L,c) luaCT_throwerror(&(c)->b)
+#define LUAI_TRY(L,c,f,ud) \
+  if (luaCT_saveerror(&(c)->b) == 0) ((f)(L, ud))
 
 #else							/* }{ */
 
@@ -1312,7 +1322,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       /* The generated call carries the packed key. The carrier may keep
       ** the idle append offer after releasing its storage ticket. */
       uint64_t idle = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED)
-        == __builtin_thread_pointer() ? luaX_appendlease() : 0;
+        == luaX_carriertoken() ? luaX_appendlease() : 0;
       lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
                  ttisshrstring(s2v(func + 2)));
       lua_assert(field == luaW_packargument(s2v(func + 2)));

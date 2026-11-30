@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 #define require(condition)                                                     \
   do {                                                                         \
@@ -50,8 +53,13 @@ static uint64_t now(clockid_t clock) {
   return (uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec;
 }
 
-/* Unlike ru_maxrss, this does not inherit the launcher's pre-exec peak. */
 static uint64_t resident_peak(void) {
+#if defined(__APPLE__)
+  struct rusage usage;
+  require(getrusage(RUSAGE_SELF, &usage) == 0);
+  return (uint64_t)usage.ru_maxrss / 1024;
+#else
+  /* Unlike ru_maxrss, VmHWM excludes the launcher's pre-exec peak. */
   char line[128];
   uint64_t peak = 0;
   FILE *file = fopen("/proc/self/status", "r");
@@ -62,6 +70,7 @@ static uint64_t resident_peak(void) {
       break;
   fclose(file);
   return peak;
+#endif
 }
 
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
@@ -111,6 +120,9 @@ static void *run_worker(void *argument) {
   struct worker *worker = argument;
   struct pool *pool = worker->pool;
   unsigned generation = 0;
+#if defined(__APPLE__)
+  worker->stack = pthread_get_stacksize_np(pthread_self());
+#else
   cpu_set_t selected;
   pthread_attr_t attributes;
   void *base;
@@ -122,6 +134,7 @@ static void *run_worker(void *argument) {
   require(pthread_attr_getstack(&attributes, &base, &worker->stack) == 0);
   require(pthread_attr_getguardsize(&attributes, &worker->guard) == 0);
   require(pthread_attr_destroy(&attributes) == 0);
+#endif
   lock(pool);
   for (;;) {
     pool->idle++;
@@ -200,10 +213,12 @@ static int compare_u64(const void *a, const void *b) {
 
 static void capacity_json(const struct bench_capacity *capacity) {
   printf("{\"affinity_cpus\":[");
+#if defined(__linux__)
   unsigned count = 0;
   for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
     if (CPU_ISSET(cpu, &capacity->affinity))
       printf("%s%d", count++ ? "," : "", cpu);
+#endif
   printf("],\"affinity_count\":%u,\"quota_status\":\"%s\",", capacity->cpus,
          bench_quota_name(capacity->status));
   if (capacity->status == BENCH_QUOTA_UNKNOWN)
@@ -221,7 +236,10 @@ int main(int argc, char **argv) {
   lua_State *state;
   uint64_t *services, *latencies, stacks = 0, guards = 0;
   unsigned iterations, samples, warmups, created = 0;
-  int failed = 0, cpu = 0;
+  int failed = 0;
+#if defined(__linux__)
+  int cpu = 0;
+#endif
   if (bench_capacity_read(&capacity, "/proc/self/cgroup",
                           "/proc/self/mountinfo") != 0) {
     perror("benchmark CPU affinity");
@@ -284,10 +302,12 @@ int main(int argc, char **argv) {
     pool.jobs[i].state = lua_newthread(state);
   for (unsigned i = 0; i < pool.width; ++i) {
     struct worker *worker = &pool.workers[i];
+#if defined(__linux__)
     while (!CPU_ISSET(cpu, &capacity.affinity))
       cpu = (cpu + 1) % CPU_SETSIZE;
     worker->cpu = cpu;
     cpu = (cpu + 1) % CPU_SETSIZE;
+#endif
     worker->pool = &pool;
     require(pthread_create(&worker->thread, NULL, run_worker, worker) == 0);
     created++;

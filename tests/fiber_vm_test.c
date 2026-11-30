@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -54,11 +53,11 @@ struct worker {
 struct pool {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
-  pthread_barrier_t managed;
   struct task tasks[TASKS];
   struct worker workers[CARRIERS];
   lua_State *main;
   int parked;
+  unsigned first_dispatches;
   int run;
   int done;
   int stop;
@@ -151,14 +150,17 @@ static void poll(lua_State *state, void *user) {
   task->last_worker = task->worker;
   task->polls++;
   if (task->polls == 1) {
-    int status;
     task->parked_stack = (uintptr_t)state->stack.p;
     if (task->id < CARRIERS) {
       /* These two dispatchers retain their respective state
        * gates/participation. */
-      status = pthread_barrier_wait(&task->pool->managed);
-      if (status != 0 && status != PTHREAD_BARRIER_SERIAL_THREAD)
-        abort();
+      struct pool *pool = task->pool;
+      check(pthread_mutex_lock(&pool->mutex));
+      if (++pool->first_dispatches == CARRIERS)
+        check(pthread_cond_broadcast(&pool->changed));
+      while (pool->first_dispatches < CARRIERS)
+        check(pthread_cond_wait(&pool->changed, &pool->mutex));
+      check(pthread_mutex_unlock(&pool->mutex));
     }
   }
   outgoing = luaE_threadcontext();
@@ -176,12 +178,12 @@ static void poll(lua_State *state, void *user) {
 
 static int pinned(lua_State *state) {
   struct task *task = state->state_poll_context;
-  long carrier = syscall(SYS_gettid);
+  pthread_t carrier = pthread_self();
   native_marker = task->id + 1;
   lua_pushvalue(state, 1);
   if (lua_pcall(state, 0, 1, 0) != LUA_OK ||
-      lua_tointeger(state, -1) != 8002000 || syscall(SYS_gettid) != carrier ||
-      native_marker != task->id + 1)
+      lua_tointeger(state, -1) != 8002000 ||
+      !pthread_equal(pthread_self(), carrier) || native_marker != task->id + 1)
     abort();
   task->native_checks++;
   return 1;
@@ -237,12 +239,14 @@ static void *worker_entry(void *user) {
   struct pool *pool = worker->pool;
   unsigned cursor = 0;
   int original_rounding = fegetround();
+#if defined(__linux__)
   if (worker->cpu >= 0) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     CPU_SET(worker->cpu, &allowed);
     check(pthread_setaffinity_np(pthread_self(), sizeof(allowed), &allowed));
   }
+#endif
   for (;;) {
     struct task *task = NULL;
     unsigned searched;
@@ -309,14 +313,16 @@ static int exercise_vm(int generational) {
       "return self[k]+1 end}); return t.missing end; return sum,id end";
   struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t carriers[CARRIERS];
+#if defined(__linux__)
   cpu_set_t allowed;
   int cpus[CARRIERS] = {-1, -1};
-  int found = 0, i, failed = 0;
+  int found = 0;
+#endif
+  int i, failed = 0;
   if (pool == NULL)
     abort();
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
-  check(pthread_barrier_init(&pool->managed, NULL, CARRIERS));
   pool->main = lua_newstate(allocate, pool, 0);
   if (pool->main == NULL)
     abort();
@@ -353,14 +359,18 @@ static int exercise_vm(int generational) {
     task->state->poll_remaining = 1;
     check(test_fiber_create(&task->fiber, task_entry, task));
   }
+#if defined(__linux__)
   if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
     for (i = 0; i < CPU_SETSIZE && found < CARRIERS; ++i)
       if (CPU_ISSET(i, &allowed))
         cpus[found++] = i;
+#endif
   for (i = 0; i < CARRIERS; ++i) {
     pool->workers[i].pool = pool;
     pool->workers[i].id = i;
+#if defined(__linux__)
     pool->workers[i].cpu = cpus[i];
+#endif
     check(pthread_create(&carriers[i], NULL, worker_entry, &pool->workers[i]));
   }
   check(pthread_mutex_lock(&pool->mutex));
@@ -424,7 +434,6 @@ static int exercise_vm(int generational) {
   }
   lua_close(pool->main);
   failed |= pool->live_bytes != 0;
-  check(pthread_barrier_destroy(&pool->managed));
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   free(pool);
@@ -445,7 +454,13 @@ static void check_guards(const LuaFiber *fiber) {
       _exit(0);
     }
     if (child < 0 || waitpid(child, &status, 0) != child ||
-        !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV)
+        !WIFSIGNALED(status))
+      abort();
+#if defined(__APPLE__)
+    if (WTERMSIG(status) == SIGBUS)
+      continue;
+#endif
+    if (WTERMSIG(status) != SIGSEGV)
       abort();
   }
 }

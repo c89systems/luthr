@@ -76,6 +76,26 @@ static void changed (LuaScheduler *s) {
   luaX_checksync(pthread_cond_wait(&s->changed, &s->mutex));
 }
 
+static int timedwait (pthread_cond_t *cond, pthread_mutex_t *mutex,
+                      const struct timespec *deadline) {
+#if defined(__APPLE__)
+  struct timespec now, remaining;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno;
+  if (deadline->tv_sec < now.tv_sec ||
+      (deadline->tv_sec == now.tv_sec && deadline->tv_nsec <= now.tv_nsec))
+    return ETIMEDOUT;
+  remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+  remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+  if (remaining.tv_nsec < 0) {
+    remaining.tv_sec--;
+    remaining.tv_nsec += 1000000000;
+  }
+  return pthread_cond_timedwait_relative_np(cond, mutex, &remaining);
+#else
+  return pthread_cond_timedwait(cond, mutex, deadline);
+#endif
+}
+
 static void append (LuaScheduledTask **head, LuaScheduledTask **tail,
                     LuaScheduledTask *task) {
   lua_assert(task->next == NULL);
@@ -1224,7 +1244,7 @@ static void waitforwork (LuaCarrier *carrier) {
                                 cast(long, ns % 1000000000)};
       int status;
       s->slot_watcher = carrier;
-      status = pthread_cond_timedwait(&carrier->changed, &s->mutex, &until);
+      status = timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
         if (carrier->sleeping && needslots(s)) pollcapacity(s);
       }
@@ -1403,6 +1423,9 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
 }
 
 static int inittimedcond (pthread_cond_t *cond) {
+#if defined(__APPLE__)
+  return pthread_cond_init(cond, NULL);
+#else
   pthread_condattr_t attributes;
   int status = pthread_condattr_init(&attributes);
   if (status == 0) {
@@ -1411,6 +1434,7 @@ static int inittimedcond (pthread_cond_t *cond) {
     luaX_checksync(pthread_condattr_destroy(&attributes));
   }
   return status;
+#endif
 }
 
 int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config) {
@@ -1600,7 +1624,7 @@ void luaSC_waituntil (LuaScheduledTask *task, const struct timespec *deadline) {
   while (!luaSC_complete(task) && status != ETIMEDOUT) {
     if (deadline == NULL) changed(s);
     else {
-      status = pthread_cond_timedwait(&s->changed, &s->mutex, deadline);
+      status = timedwait(&s->changed, &s->mutex, deadline);
       if (status != ETIMEDOUT) luaX_checksync(status);
     }
   }

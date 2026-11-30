@@ -19,6 +19,10 @@
 #undef _XOPEN_SOURCE  /* use -D_XOPEN_SOURCE=0 to undefine it */
 #endif
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 /*
 ** Allows manipulation of large files in gcc and some other compilers
 */

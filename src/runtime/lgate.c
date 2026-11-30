@@ -10,11 +10,13 @@
 #include "lprefix.h"
 
 #include <errno.h>
-#include <linux/membarrier.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__linux__)
+#include <linux/membarrier.h>
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include "laccess.h"
 #include "lapi.h"
@@ -31,8 +33,9 @@
 
 /* Keep physical TLS private to entry points that resolve it on the current
 ** carrier. Inlining or IPA could preserve its address across fiber migration. */
-#define carrierentry __attribute__((noipa))
 static __thread LuaThreadContext thread_context;
+
+#if defined(__linux__)
 static pthread_once_t append_once = PTHREAD_ONCE_INIT;
 static int append_supported;
 
@@ -42,20 +45,27 @@ static void registerappend (void) {
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
   errno = saved;
 }
+#else
+l_noipa void *luaX_carriertoken (void) {
+  return &thread_context;
+}
+#endif
 
 void luaX_initappend (void) {
+#if defined(__linux__)
   luaX_checksync(pthread_once(&append_once, registerappend));
+#endif
 }
 
-carrierentry LuaThreadContext *luaE_threadcontext (void) {
+l_noipa LuaThreadContext *luaE_threadcontext (void) {
   return &thread_context;
 }
 
-carrierentry NativeStackContext *luaE_getnativestackcontext (void) {
+l_noipa NativeStackContext *luaE_getnativestackcontext (void) {
   return luaE_resolvestack(&thread_context);
 }
 
-carrierentry NativeStackContext *luaE_setnativestackcontext (
+l_noipa NativeStackContext *luaE_setnativestackcontext (
     NativeStackContext *context) {
   NativeStackContext *previous = thread_context.override;
   if (context != NULL && context->execution == NULL)
@@ -104,11 +114,16 @@ void luaX_destroygate (LuaStackGate *gate) {
 }
 
 void __attribute__((cold)) luaX_fencenativevalues (void) {
+#if defined(__linux__)
   int saved = errno;
   while (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) {
     if (errno != EINTR) luaX_checksync(errno);
   }
   errno = saved;
+#else
+  /* Only carriers with access to a process-wide fence publish leases. */
+  abort();
+#endif
 }
 
 void __attribute__((cold)) luaX_waitnativevalues (LuaStackGate *gate) {
@@ -120,10 +135,14 @@ void __attribute__((cold)) luaX_waitnativevalues (LuaStackGate *gate) {
 ** activation. Only the publishing carrier can retire it, after completing
 ** its last API operation and before releasing the full gate. */
 l_sinline void prefernativecarrier (lua_State *L) {
+#if defined(__linux__)
   if (append_supported &&
       __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) == NULL)
-    __atomic_store_n(&L->stack_gate.native_carrier, __builtin_thread_pointer(),
+    __atomic_store_n(&L->stack_gate.native_carrier, luaX_carriertoken(),
                      __ATOMIC_RELEASE);
+#else
+  (void)L;
+#endif
 }
 
 void __attribute__((cold)) luaX_waitvalues (LuaStackGate *gate) {
@@ -219,7 +238,7 @@ static void release (lua_State *L, void *token, uintptr_t active) {
   luaX_releasegate(L, cast(uintptr_t, token) | active);
 }
 
-carrierentry int luaX_tryreserve (lua_State *target) {
+l_noipa int luaX_tryreserve (lua_State *target) {
   LuaStackGate *gate = &target->stack_gate;
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
@@ -267,7 +286,7 @@ static void lockstate (lua_State *L, NativeStackContext *context) {
   luaW_enter(L);
 }
 
-carrierentry void luaX_lockstate (lua_State *L) {
+l_noipa void luaX_lockstate (lua_State *L) {
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
   lockstate(L, context);
@@ -407,7 +426,7 @@ static void attach (lua_State *L, LuaWorldScope scope,
   context->api_region = scope.api_region;
 }
 
-carrierentry void luaW_attach (lua_State *L, LuaWorldScope scope) {
+l_noipa void luaW_attach (lua_State *L, LuaWorldScope scope) {
   attach(L, scope, luaE_resolvestack(&thread_context));
 }
 
@@ -639,7 +658,7 @@ l_sinline uintptr_t apienter (lua_State *L, NativeStackContext *context) {
   return cast(uintptr_t, context);
 }
 
-carrierentry void luaX_apienter (lua_State *L) {
+l_noipa void luaX_apienter (lua_State *L) {
   uintptr_t owner = apienter(L, luaE_resolvestack(&thread_context));
   if (owner != 0) preparecall(L, cast(NativeStackContext *, owner));
 }
@@ -752,7 +771,7 @@ static __attribute__((noinline)) int enterothercall (lua_State *L,
   return 0;
 }
 
-carrierentry int luaX_callenter (lua_State *L, int nargs, int nresults,
+l_noipa int luaX_callenter (lua_State *L, int nargs, int nresults,
                                 TStatus *status) {
   NativeStackContext *context = luaE_resolvestack(&thread_context);
   int bounded = 0;
@@ -790,7 +809,7 @@ void luaX_apileave (lua_State *L) {
   if (context->api_region == NULL) unlockstate(L, context, 0, 1);
 }
 
-carrierentry uintptr_t luaX_valueenterslow (lua_State *L, int reserved) {
+l_noipa uintptr_t luaX_valueenterslow (lua_State *L, int reserved) {
   if (reserved) {
     if (l_likely(!luaW_stopped(&G(L)->world))) {
       if (luaC_tracing(L)) {
@@ -820,7 +839,7 @@ void luaX_valueleaveslow (lua_State *L, uintptr_t owner) {
   else unlockstate(L, cast(NativeStackContext *, owner), 1, 1);
 }
 
-carrierentry int luaX_valuecall (lua_State *L, uintptr_t owner) {
+l_noipa int luaX_valuecall (lua_State *L, uintptr_t owner) {
   if (luaX_boundedowner(owner)) {
     luaX_leaveboundedvalue(L, owner);
     return 0;
@@ -841,7 +860,7 @@ carrierentry int luaX_valuecall (lua_State *L, uintptr_t owner) {
 /* Reserve both stacks before joining managed execution. A blocked reservation
 ** must not count as a mutator or prevent the other owner from collecting.
 ** No managed stack/CI pointer is borrowed until both reservations are ready. */
-carrierentry void luaX_lockpair (lua_State *first, lua_State *second) {
+l_noipa void luaX_lockpair (lua_State *first, lua_State *second) {
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
   LuaExecution *execution = context->execution;

@@ -1,11 +1,24 @@
 cmake_minimum_required(VERSION 3.25)
 if(NOT CMAKE_TOOLCHAIN_FILE)
-  message(FATAL_ERROR "Luthr requires CMAKE_TOOLCHAIN_FILE=cmake/toolchains/bootlin.cmake; use make configure")
+  message(FATAL_ERROR "Luthr requires CMAKE_TOOLCHAIN_FILE=cmake/toolchains/<toolchain>.cmake. Select it with make configure TARGET=<target>.")
 endif()
 project(luthr VERSION 0.1.0 LANGUAGES C ASM)
 
-if(NOT LUTHR_BOOTLIN_READY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "Configure with cmake/toolchains/bootlin.cmake and a Linux target")
+if(LUTHR_BOOTLIN_READY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(luthr_os_define LUA_USE_LINUX)
+  set(luthr_loader_origin "$ORIGIN")
+  set(luthr_export_option --version-script=)
+  set(luthr_pc_private "-lm -ldl -pthread")
+  set(luthr_system_libs m ${CMAKE_DL_LIBS})
+elseif(LUTHR_DARWIN_READY AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  set(luthr_os_define LUA_USE_POSIX LUA_USE_DLOPEN)
+  set(luthr_cli_define LUA_READLINELIB="/usr/lib/libedit.3.dylib")
+  set(luthr_loader_origin "@loader_path")
+  set(luthr_export_option -exported_symbols_list,)
+  set(luthr_export_format --darwin-exports)
+  set(luthr_pc_private "")
+else()
+  message(FATAL_ERROR "Configure with the Luthr toolchain for the selected target")
 endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_INSTALL_LIBDIR lib CACHE STRING "Library directory")
@@ -50,8 +63,12 @@ endif()
 add_compile_options(
   "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
   "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build"
-  "-ffile-prefix-map=${LUTHR_TOOLCHAIN_ROOT}=toolchain"
-  "-ffile-prefix-map=${CMAKE_SYSROOT}=")
+  "-ffile-prefix-map=${LUTHR_TOOLCHAIN_ROOT}=toolchain")
+if(CMAKE_SYSROOT)
+  add_compile_options("-ffile-prefix-map=${CMAKE_SYSROOT}=")
+elseif(CMAKE_OSX_SYSROOT)
+  add_compile_options("-ffile-prefix-map=${CMAKE_OSX_SYSROOT}=")
+endif()
 
 function(luthr_c89 target)
   target_compile_options(${target} PRIVATE
@@ -69,7 +86,7 @@ add_custom_command(OUTPUT "${facade_header}" "${facade_source}" "${export_map}"
     --header "${facade_header}" --source "${facade_source}"
     --runtime-header "${CMAKE_CURRENT_SOURCE_DIR}/include/luthr/lua_runtime.h"
     --task-header "${CMAKE_CURRENT_SOURCE_DIR}/include/luthr/tasks.h"
-    --exports "${export_map}"
+    --exports "${export_map}" ${luthr_export_format}
   DEPENDS tools/generate_lua_c89_facade.py tools/generated_output_paths.py
     src/runtime/lua.h src/runtime/luaconf.h src/runtime/lauxlib.h src/runtime/lualib.h
     include/luthr/lua_runtime.h include/luthr/tasks.h
@@ -94,7 +111,7 @@ set_target_properties(luthr_lua_objects PROPERTIES
   C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_compile_options(luthr_lua_objects PRIVATE
   "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
-target_compile_definitions(luthr_lua_objects PRIVATE LUA_USE_LINUX)
+target_compile_definitions(luthr_lua_objects PRIVATE ${luthr_os_define})
 target_compile_definitions(luthr_lua_objects PRIVATE
   "$<$<CONFIG:Debug>:LUAI_ASSERT;LUA_USE_APICHECK>")
 target_link_libraries(luthr_lua_objects PRIVATE Threads::Threads)
@@ -132,19 +149,20 @@ foreach(linkage IN ITEMS static shared)
     "$<BUILD_INTERFACE:${generated_include}>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-  target_link_libraries(luthr_${linkage} PUBLIC m ${CMAKE_DL_LIBS} Threads::Threads)
+  target_link_libraries(luthr_${linkage} PUBLIC ${luthr_system_libs} Threads::Threads)
 endforeach()
 set_target_properties(luthr_shared PROPERTIES
   VERSION ${PROJECT_VERSION} SOVERSION 0
-  BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+  BUILD_RPATH "${luthr_loader_origin}" INSTALL_RPATH "${luthr_loader_origin}")
 target_link_options(luthr_shared PRIVATE
-  "LINKER:--version-script=${export_map}")
+  "LINKER:${luthr_export_option}${export_map}")
 set_property(TARGET luthr_shared APPEND PROPERTY LINK_DEPENDS
   "${export_map}")
 
 add_executable(luthr src/runtime/lua.c)
-target_compile_definitions(luthr PRIVATE LUA_USE_LINUX)
-set_target_properties(luthr PROPERTIES C_STANDARD 99 INSTALL_RPATH "$ORIGIN/../lib")
+target_compile_definitions(luthr PRIVATE ${luthr_os_define} ${luthr_cli_define})
+set_target_properties(luthr PROPERTIES
+  C_STANDARD 99 INSTALL_RPATH "${luthr_loader_origin}/../${CMAKE_INSTALL_LIBDIR}")
 target_link_libraries(luthr PRIVATE luthr_shared)
 add_executable(luthrc src/runtime/luac.c)
 set_target_properties(luthrc PROPERTIES C_STANDARD 99)

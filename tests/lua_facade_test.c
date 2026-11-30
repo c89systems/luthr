@@ -33,8 +33,8 @@ static void *release_external_string(void *user, void *pointer, size_t old_size,
 static int external_string_contract(void) {
   static const char *const samples[] = {
       "", "short external string",
-      "a long external string used as a table key with ownership retained "
-      "until its exactly-once release callback"};
+      ("a long external string used as a table key with ownership retained "
+       "until its exactly-once release callback")};
   struct external_string_context context;
   luthr_lua_state *state;
   unsigned int i;

@@ -186,6 +186,12 @@ typedef void (*voidf)(void);
 #define cast_func(p) ((voidf)(p))
 #endif
 
+/* Physical TLS must be resolved again after a possible carrier migration. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define l_noipa __attribute__((noipa))
+#else
+#define l_noipa __attribute__((noinline))
+#endif
 
 
 /*

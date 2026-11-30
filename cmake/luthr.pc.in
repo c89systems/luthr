@@ -9,5 +9,5 @@ Name: luthr
 Description: Lua runtime and strict C89 embedding interfaces
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -lluthr
-Libs.private: -lm -ldl -pthread
+Libs.private: @luthr_pc_private@
 Cflags: -I${includedir}

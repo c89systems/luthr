@@ -1017,8 +1017,7 @@ static void compilepattern (PatternPlan *plan, const char *p, size_t len) {
 
 /* This leaf borrows carrier TLS only until the plan has been copied. Cache
 ** the bytes themselves so neither GC nor changing Lua states needs a hook. */
-static void __attribute__((noipa)) patternplan (PatternPlan *plan,
-                                               const char *p, size_t len) {
+static l_noipa void patternplan (PatternPlan *plan, const char *p, size_t len) {
   static __thread struct {
     PatternPlan plan;
     unsigned char len;
@@ -2873,7 +2872,7 @@ typedef struct BinarySlice {
 
 /* Formats contain no VM pointers. Consume the carrier-local plan before
 ** allocating a result or entering a path that can park. */
-static __attribute__((noipa)) const BinaryPlan *binaryplan (TString *format) {
+static l_noipa const BinaryPlan *binaryplan (TString *format) {
   static __thread BinaryPlan plans[4];
   size_t len;
   const char *text = getlstr(format, len);

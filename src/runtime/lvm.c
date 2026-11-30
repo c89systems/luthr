@@ -2200,11 +2200,11 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
 ** The VM checks the callee and options when executing the linked dispatch. */
 static int functionfieldsite (const Proto *p, int pc) {
   Instruction call = p->code[pc], field = p->code[pc + 1];
-  unsigned reg = GETARG_A(call), key = GETARG_C(field);
+  int reg = GETARG_A(call), key = GETARG_C(field);
   const TValue *value;
   if (GETARG_B(call) != 3 || GETARG_C(call) != 2 ||
       GETARG_A(field) != reg || GETARG_B(field) != reg ||
-      key >= cast_uint(p->sizek)) return 0;
+      key >= p->sizek) return 0;
   value = &p->k[key];
   return ttisshrstring(value) && tsvalue(value)->shrlen == 4 &&
          memcmp(getshrstr(tsvalue(value)), "func", 4) == 0;

@@ -16,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 enum {
@@ -67,13 +69,13 @@ struct pool {
   pthread_cond_t changed;
   struct task tasks[MAX_TASKS];
   struct worker workers[MAX_WORKERS];
-  pthread_barrier_t parallel;
   struct task *requests, *requests_tail, *ready, *ready_tail;
   struct task *native_wait, *native_tail;
   lua_State *main;
   luthr_lua_runtime *runtime;
   unsigned managed, native, managed_peak, native_peak, native_waits;
   unsigned managed_limit, parallel_arrivals, await_winners[2], await_losers[2];
+  int parallel_checked;
   unsigned await_closed, await_ready[2];
   void *await_payloads[2];
   int awaiting;
@@ -121,6 +123,16 @@ static void signal_change(struct pool *pool) {
 static void wait_change(struct pool *pool) {
   check(pthread_cond_wait(&pool->changed, &pool->mutex));
 }
+
+static long carrierid(void) {
+#if defined(__APPLE__)
+  uint64_t identifier;
+  check(pthread_threadid_np(NULL, &identifier));
+  return (long)identifier;
+#else
+  return syscall(SYS_gettid);
+#endif
+}
 static void append(struct task **head, struct task **tail, struct task *task) {
   require(task->next == NULL);
   if (*tail != NULL)
@@ -160,7 +172,7 @@ static void release_permit(struct task *task) {
   grant(pool);
 }
 static void park(struct task *task, enum reason reason) {
-  long previous = syscall(SYS_gettid);
+  long previous = carrierid();
   task->reason = reason;
   if (task->fiber.execution.pin_depth != 0) {
     require(
@@ -194,9 +206,9 @@ static void park(struct task *task, enum reason reason) {
   if (task->fiber.execution.pin_depth != 0)
     require(
         pthread_equal(task->fiber.execution.pinned_carrier, pthread_self()));
-  if (previous != syscall(SYS_gettid))
+  if (previous != carrierid())
     task->migrations++;
-  task->last_carrier = syscall(SYS_gettid);
+  task->last_carrier = carrierid();
 }
 static void managed_enter(LuaExecution *execution, lua_State *state) {
   struct task *task = execution->context;
@@ -314,7 +326,7 @@ static void poll(LuaExecution *execution, lua_State *state) {
   struct task *task = execution->context;
   TValue *callee = s2v(state->ci->func.p);
   lua_CFunction function = NULL;
-  long carrier = syscall(SYS_gettid);
+  long carrier = carrierid();
   int helper = -1, index, collect = 0;
   if (ttislcf(callee))
     function = fvalue(callee);
@@ -335,7 +347,7 @@ static void poll(LuaExecution *execution, lua_State *state) {
     task->helper_hold = 1;
   if (execution->native_depth == 0)
     park(task, READY);
-  if (helper >= 0 && carrier != syscall(SYS_gettid))
+  if (helper >= 0 && carrier != carrierid())
     task->helper_migrations[helper]++;
   if (collect)
     (void)lua_gc(state, LUA_GCCOLLECT); /* Retained helper arguments/buffers. */
@@ -447,12 +459,14 @@ static void *worker_entry(void *argument) {
   struct worker *worker = argument;
   struct pool *pool = worker->pool;
   current_worker = worker;
+#if defined(__linux__)
   if (worker->bind_cpu) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     CPU_SET(worker->cpu, &allowed);
     check(pthread_setaffinity_np(pthread_self(), sizeof(allowed), &allowed));
   }
+#endif
   for (;;) {
     struct task *task = NULL;
     lock(pool);
@@ -515,7 +529,7 @@ static int block_binding(lua_State *state) {
   struct pool *pool = fixture;
   int id = (int)lua_tointeger(state, 1);
   unsigned *payload = lua_touserdata(state, 2);
-  long carrier = syscall(SYS_gettid);
+  long carrier = carrierid();
   require(id >= 0 && id < 2 && payload != NULL && *payload == 12345U);
   native_marker = id + 1;
   lock(pool);
@@ -556,7 +570,7 @@ static int block_binding(lua_State *state) {
       require(results == 1 &&
               lua_tointeger(child, -1) == (pool->awaiting ? 42 : 8002000));
       lua_pop(state, 1);
-      require(syscall(SYS_gettid) == carrier && native_marker == id + 1);
+      require(carrierid() == carrier && native_marker == id + 1);
       lock(pool);
       pool->callback_done = 1;
       signal_change(pool);
@@ -564,7 +578,7 @@ static int block_binding(lua_State *state) {
       wait_change(pool);
   }
   unlock(pool);
-  require(syscall(SYS_gettid) == carrier && native_marker == id + 1);
+  require(carrierid() == carrier && native_marker == id + 1);
   require(*payload == 12345U);
   lua_pushinteger(state, id + 10);
   return 1;
@@ -936,12 +950,12 @@ static void init_foreign(struct foreign_actor *actor, struct pool *pool,
 static void *foreign_entry(void *context) {
   struct foreign_actor *actor = context;
   struct pool *pool = actor->task.pool;
-  long carrier = syscall(SYS_gettid);
+  long carrier = carrierid();
   native_marker = actor->argument + 100;
   actor->status =
       luaCB_call(actor->registration, &actor->task.fiber.execution,
                  callback_marshal, actor, actor->error, sizeof(actor->error));
-  require(carrier == syscall(SYS_gettid));
+  require(carrier == carrierid());
   require(native_marker == actor->argument + 100);
   require(luaQ_current() == NULL);
   require(actor->task.fiber.execution.managed_depth == 0 &&
@@ -961,7 +975,7 @@ static int callback_gate(lua_State *state) {
   struct pool *pool = &test->pool;
   unsigned *payload = lua_touserdata(state, 1);
   int id = (int)lua_tointeger(state, 2);
-  long carrier = syscall(SYS_gettid);
+  long carrier = carrierid();
   int marker = native_marker;
   require(payload != NULL && *payload == 12345U);
   if (id == 0) {
@@ -972,7 +986,7 @@ static int callback_gate(lua_State *state) {
       wait_change(pool);
     unlock(pool);
   }
-  require(carrier == syscall(SYS_gettid) && marker == native_marker);
+  require(carrier == carrierid() && marker == native_marker);
   require(*payload == 12345U);
   return 0;
 }
@@ -1330,12 +1344,12 @@ static void run_stream_task(struct task *task) {
 static void *stream_foreign_entry(void *context) {
   struct foreign_actor *actor = context;
   struct pool *pool = actor->task.pool;
-  long carrier = syscall(SYS_gettid);
+  long carrier = carrierid();
   native_marker = 200;
   actor->status =
       luaCB_call(actor->registration, &actor->task.fiber.execution,
                  callback_marshal, actor, actor->error, sizeof(actor->error));
-  require(carrier == syscall(SYS_gettid) && native_marker == 200);
+  require(carrier == carrierid() && native_marker == 200);
   require(luaQ_current() == NULL && !actor->task.permit &&
           actor->task.waiter == NULL);
   require(actor->task.fiber.execution.protected == NULL &&
@@ -1697,11 +1711,12 @@ static void parallel_poll(lua_State *state, void *context) {
   struct task *task = context;
   struct pool *pool = task->pool;
   unsigned arrived;
-  int status;
   if (task->parallel_seen)
     return;
   task->parallel_seen = 1;
+#if defined(__linux__)
   task->parallel_cpu = sched_getcpu();
+#endif
   require(luaQ_current() == &task->fiber.execution &&
           task->fiber.execution.managed_depth != 0);
   lock(pool);
@@ -1716,9 +1731,16 @@ static void parallel_poll(lua_State *state, void *context) {
     check(pthread_mutex_lock(&world->mutex));
     require(luaW_activecount(world) == 2 && !luaW_stopped(world));
     check(pthread_mutex_unlock(&world->mutex));
+    lock(pool);
+    pool->parallel_checked = 1;
+    signal_change(pool);
+    unlock(pool);
+  } else {
+    lock(pool);
+    while (!pool->parallel_checked)
+      wait_change(pool);
+    unlock(pool);
   }
-  status = pthread_barrier_wait(&pool->parallel);
-  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 static int await_task(lua_State *state) {
   int id = (int)luaL_checkinteger(state, 1);
@@ -2256,8 +2278,10 @@ static void install_package_audit(struct pool *pool) {
 static int exercise_task_wait(const char *name, const char *file_path) {
   struct pool *pool = test_aligned_calloc(_Alignof(struct pool), sizeof(*pool));
   pthread_t workers[MAX_WORKERS];
+#if defined(__linux__)
   cpu_set_t available;
   int cpu, cpus[2] = {-1, -1};
+#endif
   int id, facade = strstr(name, "facade") != NULL;
   int early = strstr(name, "early") != NULL;
   int callback = strstr(name, "callback") != NULL;
@@ -2294,6 +2318,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   pool->awaiting = 1;
   pool->managed_limit = 2;
   pool->force_migrate = strstr(name, "migrate") != NULL;
+#if defined(__linux__)
   check(sched_getaffinity(0, sizeof(available), &available));
   for (cpu = 0; cpu < CPU_SETSIZE; ++cpu)
     if (CPU_ISSET(cpu, &available)) {
@@ -2307,9 +2332,9 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   require(cpus[0] >= 0);
   if (cpus[1] < 0)
     cpus[1] = cpus[0];
+#endif
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
-  check(pthread_barrier_init(&pool->parallel, NULL, 2));
   if (facade) {
     static const unsigned char capture[] = "require('fixture')";
     if (movealloc) {
@@ -2454,10 +2479,12 @@ static int exercise_task_wait(const char *name, const char *file_path) {
     pool->tasks[4].before_wait = await_before_wait;
   for (id = 0; id < MAX_WORKERS; ++id) {
     pool->workers[id].pool = pool;
+#if defined(__linux__)
     if (id >= 2) {
       pool->workers[id].bind_cpu = 1;
       pool->workers[id].cpu = cpus[id - 2];
     }
+#endif
     check(pthread_create(&workers[id], NULL, worker_entry, &pool->workers[id]));
   }
   if (file) {
@@ -2517,8 +2544,10 @@ static int exercise_task_wait(const char *name, const char *file_path) {
     wait_change(pool);
   }
   require(pool->parallel_arrivals == 2 && pool->managed_peak == 2);
+#if defined(__linux__)
   require(pool->tasks[2].parallel_cpu == cpus[0] &&
           pool->tasks[3].parallel_cpu == cpus[1]);
+#endif
   unlock(pool);
   submit(pool, 4);
   submit(pool, 5);
@@ -2630,13 +2659,12 @@ static int exercise_task_wait(const char *name, const char *file_path) {
     lua_close(pool->main);
   if (movealloc)
     require(pool->stream_live == 0);
-  check(pthread_barrier_destroy(&pool->parallel));
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
-  printf("task await %s: 2 managed permits on CPUs %d,%d, 2 blocked native "
-         "slots, 4 carriers; "
-         "parallel bytecode, waiting and result ownership preserved\n",
-         name, cpus[0], cpus[1]);
+  printf(
+      "task await %s: 2 managed permits, 2 blocked native slots, 4 carriers; "
+      "parallel bytecode, waiting and result ownership preserved\n",
+      name);
   free(pool);
   return 0;
 }
@@ -2975,7 +3003,7 @@ static int affine_use(lua_State *state) {
   if (owned) {
     long carrier;
     luaQ_beginnative(state, luaQ_current());
-    carrier = syscall(SYS_gettid);
+    carrier = carrierid();
     native_marker = 800;
     if (lua_isfunction(state, 2)) {
       lua_pushvalue(state, 2);
@@ -2983,7 +3011,7 @@ static int affine_use(lua_State *state) {
       require(lua_tointeger(state, -1) == 42);
       lua_pop(state, 1);
     }
-    require(syscall(SYS_gettid) == carrier && native_marker == 800 &&
+    require(carrierid() == carrier && native_marker == 800 &&
             luaQ_pinowner(&resource->pin));
     luaQ_endnative(state, luaQ_current());
   }

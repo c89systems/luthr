@@ -23,12 +23,14 @@ if(LUTHR_THREAD_SANITIZER)
   set_tests_properties(race_detector PROPERTIES LABELS "parallel;unit" TIMEOUT 25)
 endif()
 
+if(NOT APPLE)
 luthr_test_program(cpu_capacity_test cpu_capacity_test.c)
 target_sources(cpu_capacity_test PRIVATE "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
 set_target_properties(cpu_capacity_test PROPERTIES C_STANDARD 99)
 target_compile_options(cpu_capacity_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(cpu_capacity_test PRIVATE Threads::Threads)
 include("${CMAKE_CURRENT_SOURCE_DIR}/CapacityFixtures.cmake")
+endif()
 
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
@@ -75,6 +77,8 @@ foreach(case IN ITEMS serial denied incremental generational cancel native_field
 endforeach()
 endif()
 
+# These fixtures use the GNU linker's --wrap for runtime fault injection.
+if(NOT APPLE)
 luthr_test_program(scheduler_test scheduler_test.c)
 set_target_properties(scheduler_test PROPERTIES C_STANDARD 99)
 target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
@@ -1041,6 +1045,7 @@ foreach(case IN ITEMS mutex condition create_oom create_oom_stack create_oom_mes
   add_test(NAME callback_entry_${case} COMMAND callback_entry_test ${case})
   set_tests_properties(callback_entry_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 30)
 endforeach()
+endif()
 luthr_test_program(fiber_vm_test fiber_vm_test.c)
 target_sources(fiber_vm_test PRIVATE "private/context_${luthr_context}.S")
 set_target_properties(fiber_vm_test PROPERTIES C_STANDARD 99)
@@ -1136,6 +1141,7 @@ foreach(case IN ITEMS incremental generational budget_incremental budget_generat
   set_tests_properties(native_scheduler_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 60)
 endforeach()
 
+if(NOT APPLE)
 luthr_test_program(parallel_vm_test parallel_vm_test.c)
 set_target_properties(parallel_vm_test PROPERTIES C_STANDARD 99)
 target_compile_options(parallel_vm_test PRIVATE -Wall -Wextra -Werror)
@@ -1248,6 +1254,7 @@ foreach(case IN ITEMS string_pointer string_length dump_entry rawset_entry captu
 endforeach()
 set_tests_properties(api_ownership_capture_selfcopy PROPERTIES LABELS "parallel;runtime;memcheck")
 
+endif()
 luthr_test_program(native_roots_test native_roots_test.c)
 set_target_properties(native_roots_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_roots_test PRIVATE -Wall -Wextra -Werror)
@@ -1292,7 +1299,7 @@ foreach(linkage IN ITEMS static shared)
   if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu")
     target_compile_definitions(lua_native_stack_${linkage} PRIVATE LUTHR_TEST_SMALL_NATIVE_STACK)
   endif()
-  if(linkage STREQUAL "static")
+  if(linkage STREQUAL "static" AND NOT APPLE)
     target_compile_definitions(lua_native_stack_${linkage} PRIVATE LUTHR_TEST_WRAP_BOUNDS)
     target_link_options(lua_native_stack_${linkage} PRIVATE -Wl,--wrap=pthread_getattr_np)
   endif()
@@ -1313,13 +1320,12 @@ endif()
 
 luthr_test_program(luthr_test_host "${PROJECT_SOURCE_DIR}/src/runtime/lua.c")
 set_target_properties(luthr_test_host PROPERTIES C_STANDARD 99)
-target_compile_definitions(luthr_test_host PRIVATE LUA_USE_LINUX)
+target_compile_definitions(luthr_test_host PRIVATE ${luthr_os_define} ${luthr_cli_define})
 target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 
-add_test(NAME bytecode_compile COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${LUTHR_RUNTIME_LOADER}"
-  --library-path "${CMAKE_SYSROOT}/lib:${CMAKE_SYSROOT}/usr/lib"
+add_test(NAME bytecode_compile COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${LUTHR_COMPILER_LAUNCH}
   "$<TARGET_FILE:luthrc>" -o "${CMAKE_CURRENT_BINARY_DIR}/interpreter.luac"
   "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(bytecode_compile PROPERTIES FIXTURES_SETUP bytecode LABELS runtime TIMEOUT 10)
@@ -1334,26 +1340,32 @@ set_tests_properties(stage_sdk PROPERTIES FIXTURES_SETUP sdk LABELS install TIME
 add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
+  "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
   "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/InstalledConsumers.cmake")
 set_tests_properties(installed_consumers PROPERTIES FIXTURES_REQUIRED sdk LABELS install TIMEOUT 60)
 
 add_test(NAME public_exports COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/exports.sh"
-  "${CMAKE_NM}" "$<TARGET_FILE:luthr_shared>" "${export_map}")
+  "${CMAKE_NM}" "$<TARGET_FILE:luthr_shared>" "${export_map}" "${CMAKE_SYSTEM_NAME}")
 set_tests_properties(public_exports PROPERTIES LABELS abi TIMEOUT 10)
 
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared
-  lua_facade_static lua_facade_shared native_roots_test execution_wait_test
+  lua_facade_static lua_facade_shared native_roots_test
+  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
+if(NOT APPLE)
+add_dependencies(unit_build execution_wait_test
   capture_cells_test closure_cache_test execution_context_test api_region_test stack_admission_test gc_admission_test value_api_test table_read_test memory_publication_test
   allocation_pool_test allocator_admission_test allocator_interposition_test page_ownership_test gc_pacing_test gc_controller_test
   gc_barriers_test gc_availability_test gc_scheduler_test gc_directory_test gc_requests_test gc_reclamation_test gc_tracing_test finalizer_work_test
   gc_membership_test gc_table_scan_test gc_object_scan_test table_writers_test table_contention_test table_layout_wait_test table_partitions_test object_sharing_test object_layout_test sharing_roots_test pipe_publication_test
   gc_sweeping_test
   gc_epochs_test
-  scheduler_test native_lifecycle_test
-  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
+  scheduler_test native_lifecycle_test)
+set_property(TEST execution_wait_empty execution_wait_managed execution_wait_mixed
+  execution_wait_early APPEND PROPERTY LABELS unit)
+endif()
 if(TARGET native_loop_test)
   add_dependencies(unit_build native_loop_test)
 endif()
@@ -1362,8 +1374,7 @@ if(TARGET race_detector_test)
 endif()
 set_property(TEST lua_facade_static lua_facade_shared public_exports
   native_roots_retain_incremental native_roots_nested_error
-  native_roots_allocation_failure native_roots_publish execution_wait_empty
-  execution_wait_managed execution_wait_mixed execution_wait_early
+  native_roots_allocation_failure native_roots_publish
   APPEND PROPERTY LABELS unit)
 
 add_test(NAME clean_scope COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/clean.sh"

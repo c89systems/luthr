@@ -171,7 +171,7 @@ l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   ** active carrier preference and yields to it. */
   carrier = __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_ACQUIRE);
   if (carrier == NULL) return 1;
-  if (carrier != __builtin_thread_pointer()) return 0;
+  if (carrier != luaX_carriertoken()) return 0;
   /* The current carrier owns both this ticket and the published view.
   ** A full borrower joins the ticket before changing either. */
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
@@ -276,7 +276,7 @@ l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
 
 l_sinline int luaX_trycarrier (lua_State *L, unsigned requests) {
   return __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) ==
-           __builtin_thread_pointer() && luaX_claimnativevalues(L, requests);
+           luaX_carriertoken() && luaX_claimnativevalues(L, requests);
 }
 
 /* Reading the frame and appending to it leave the observed slots intact. */
@@ -287,7 +287,7 @@ l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
                            __ATOMIC_RELAXED) & ~LUA_GATE_OFFER_MASK))
     return luaX_valueenterslow(L, 0);
   carrier = __atomic_load_n(&gate->native_carrier, __ATOMIC_RELAXED);
-  if (carrier == __builtin_thread_pointer()) {
+  if (carrier == luaX_carriertoken()) {
     if (luaX_claimnativevalues(L, 0)) return LUA_VALUE_NATIVE;
   }
   else if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;

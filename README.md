@@ -32,7 +32,8 @@ backpressure.
 
 ## Run Lua
 
-Luthr builds on x86_64 Linux with GNU libc or musl. See the [build
+Luthr targets x86_64, AArch64 and ARMhf Linux with GNU libc or musl, and
+Apple Silicon with macOS 15.0 or newer. See the [build
 guide](docs/building.md) for prerequisites and toolchain setup.
 
 ```sh
@@ -291,6 +292,7 @@ and ownership rules.
 
 ```sh
 make test CONFIG=Release
+make test CONFIG=Release PERFORMANCE_GATE=ON
 make benchmark
 make benchmark-scheduler
 ```
@@ -299,7 +301,9 @@ make benchmark-scheduler
 with both collector modes. It prints wall-time ratios and saves samples and
 medians under `build/<target>/Release/benchmarks/lua/`. A ratio of `1.25×`
 means Luthr took 25% longer. The scheduler benchmark measures task execution,
-completion latency and multicore scaling.
+completion latency and multicore scaling. The performance gates limit
+one-worker wall time to 1.25× upstream and require a two-worker speedup
+on the application workloads.
 
 The [runtime design](docs/parallel-state-design.md) and [embedding policy
 guide](docs/embedding-policy.md) cover internals and host controls. Luthr is

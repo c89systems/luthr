@@ -278,6 +278,8 @@ static void results(struct fixture *f) {
   descriptor.revents = 0;
   require(poll(&descriptor, 1, 1000) == 1 && (descriptor.revents & POLLIN));
   require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(poll(&descriptor, 1, 0) == 0);
+  require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_task_free(f->tasks[0]) == LUTHR_LUA_RUNTIME_BUSY);
   require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_BUSY);
   require(luthr_lua_task_collect(f->tasks[0], f->state, &result) ==

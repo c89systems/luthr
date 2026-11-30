@@ -1127,8 +1127,14 @@ void *luaL_alloc (void *ud, void *ptr, size_t osize, size_t nsize) {
 
 /* Compare against this private entry so an interposed luaL_alloc callback
 ** takes the same admission path as any other embedding allocator. */
+#if defined(__APPLE__)
+__asm__(".globl _luaAL_builtin\n"
+        ".private_extern _luaAL_builtin\n"
+        ".set _luaAL_builtin, _luaL_alloc");
+#else
 LUAI_FUNC void *luaAL_builtin (void *, void *, size_t, size_t)
   __attribute__((alias("luaL_alloc")));
+#endif
 
 
 /*

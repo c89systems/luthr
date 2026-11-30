@@ -11,7 +11,11 @@
 #include <luthr/tasks.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <fcntl.h>
+#else
 #include <sys/eventfd.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -20,7 +24,7 @@ struct luthr_lua_scheduler {
   lua_State *host;
   unsigned handles;
   unsigned registrations;
-  int completion;
+  int completion[2];
   struct luthr_capacity capacity;
 };
 struct luthr_lua_task {
@@ -57,12 +61,42 @@ static void release(lua_State *L, void *block, size_t size) {
   luaM_freescheduler(L, block, size);
   lua_unlock(L);
 }
+static int open_completion(int fd[2]) {
+#if defined(__APPLE__)
+  if (pipe(fd) != 0)
+    return -1;
+  for (unsigned i = 0; i < 2; i++) {
+    if (fcntl(fd[i], F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(fd[i], F_SETFL, O_NONBLOCK) == -1) {
+      close(fd[0]);
+      close(fd[1]);
+      return -1;
+    }
+  }
+#else
+  fd[0] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (fd[0] < 0)
+    return -1;
+  fd[1] = fd[0];
+#endif
+  return 0;
+}
+static void close_completion(int fd[2]) {
+  close(fd[0]);
+#if defined(__APPLE__)
+  close(fd[1]);
+#endif
+}
 static void completed(void *context) {
   luthr_lua_scheduler *scheduler = context;
+#if defined(__APPLE__)
+  unsigned char notice = 1;
+#else
   uint64_t notice = 1;
+#endif
   ssize_t count;
   do {
-    count = write(scheduler->completion, &notice, sizeof(notice));
+    count = write(scheduler->completion[1], &notice, sizeof(notice));
   } while (count < 0 && errno == EINTR);
   if (count < 0 && errno != EAGAIN)
     abort();
@@ -101,7 +135,6 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
   scheduler->host = L;
-  scheduler->completion = -1;
   if (luthr_capacity_read(&scheduler->capacity, "/proc/self/cgroup",
                           "/proc/self/mountinfo") != 0)
     scheduler->capacity.cpus = 1;
@@ -130,14 +163,13 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   selected.quantum_polls = requested.quantum_instructions
                                ? (requested.quantum_instructions - 1) / 1024 + 1
                                : 0;
-  scheduler->completion = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (scheduler->completion < 0) {
+  if (open_completion(scheduler->completion) != 0) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
   }
   status = luaSC_init(L, &scheduler->engine, &selected);
   if (status != 0) {
-    close(scheduler->completion);
+    close_completion(scheduler->completion);
     release(L, scheduler, sizeof(*scheduler));
     return status == EINVAL  ? LUTHR_LUA_RUNTIME_ERR_ARG
            : status == EBUSY ? LUTHR_LUA_RUNTIME_BUSY
@@ -152,20 +184,30 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
 }
 
 int luthr_lua_scheduler_fd(const luthr_lua_scheduler *scheduler) {
-  return scheduler != NULL ? scheduler->completion : -1;
+  return scheduler != NULL ? scheduler->completion[0] : -1;
 }
 luthr_lua_runtime_status
 luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler) {
-  uint64_t notice;
+#if defined(__APPLE__)
+  unsigned char notices[256];
+#else
+  uint64_t notices;
+#endif
   ssize_t count;
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   do {
-    count = read(scheduler->completion, &notice, sizeof(notice));
+    count = read(scheduler->completion[0], &notices, sizeof(notices));
+#if defined(__APPLE__)
+  } while (count > 0 || (count < 0 && errno == EINTR));
+  return count < 0 && errno == EAGAIN ? LUTHR_LUA_RUNTIME_OK
+                                      : LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+#else
   } while (count < 0 && errno == EINTR);
-  return count == sizeof(notice) || (count < 0 && errno == EAGAIN)
+  return count == sizeof(notices) || (count < 0 && errno == EAGAIN)
              ? LUTHR_LUA_RUNTIME_OK
              : LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+#endif
 }
 luthr_lua_runtime_status
 luthr_lua_scheduler_shutdown(luthr_lua_scheduler *scheduler) {
@@ -187,7 +229,7 @@ luthr_lua_scheduler_free(luthr_lua_scheduler *scheduler) {
   L = scheduler->host;
   if (luaSC_destroy(L, &scheduler->engine) != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
-  close(scheduler->completion);
+  close_completion(scheduler->completion);
   release(L, scheduler, sizeof(*scheduler));
   return LUTHR_LUA_RUNTIME_OK;
 }

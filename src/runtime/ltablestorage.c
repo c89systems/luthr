@@ -27,12 +27,16 @@ static int after (uint64_t a, uint64_t b) {
 
 /* GCC emits the hardware fence under ThreadSanitizer but does not model
 ** its ordering. Keep the diagnostic visible and the code instrumented. */
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic warning "-Wtsan"
+#endif
 l_sinline void scanfence (void) {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
 
 void luaHS_scanbegin (lua_State *L) {
   LuaWorld *world = &G(L)->world;

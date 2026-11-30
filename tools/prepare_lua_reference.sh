@@ -2,10 +2,20 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cache="$root/.cache/vendor"
+
+verify_archive() {
+  local actual
+  actual=$(cmake -E sha256sum "$1")
+  if [[ "${actual%% *}" != "$2" ]]; then
+    printf 'Lua reference checksum mismatch: %s\n' "$1" >&2
+    return 1
+  fi
+}
+
 while read -r name digest source; do
   archive="$cache/$name"
   if [[ -f "$archive" ]]; then
-    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+    verify_archive "$archive" "$digest"
     continue
   fi
   mkdir -p -- "$cache"
@@ -13,7 +23,7 @@ while read -r name digest source; do
   trap 'rm -- "$pending"' EXIT
   curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
     --connect-timeout 15 --max-time 120 --output "$pending" "$source"
-  printf '%s  %s\n' "$digest" "$pending" | sha256sum --check --strict
+  verify_archive "$pending" "$digest"
   mv -- "$pending" "$archive"
   trap - EXIT
 done <<'ARCHIVES'

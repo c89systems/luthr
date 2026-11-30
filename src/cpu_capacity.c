@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 const char *luthr_quota_name(enum luthr_quota status) {
   return status == LUTHR_QUOTA_LIMITED     ? "limited"
@@ -12,6 +13,7 @@ const char *luthr_quota_name(enum luthr_quota status) {
                                            : "unknown";
 }
 
+#if defined(__linux__)
 static int token(const char *list, const char *wanted) {
   size_t size = strlen(wanted);
   while (*list) {
@@ -25,7 +27,6 @@ static int token(const char *list, const char *wanted) {
   }
   return 0;
 }
-
 static char *decode(const char *text) {
   char *copy = malloc(strlen(text) + 1), *out = copy;
   if (copy == NULL)
@@ -247,3 +248,18 @@ done:
   }
   return 0;
 }
+#else
+int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
+                        const char *mounts) {
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  (void)groups;
+  (void)mounts;
+  memset(capacity, 0, sizeof(*capacity));
+  if (cpus <= 0)
+    return -1;
+  capacity->cpus = (unsigned)cpus;
+  capacity->status = LUTHR_QUOTA_UNLIMITED;
+  capacity->effective_milli = (uint64_t)cpus * 1000;
+  return 0;
+}
+#endif

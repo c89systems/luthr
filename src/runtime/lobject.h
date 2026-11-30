@@ -71,6 +71,11 @@ typedef union Value {
   lu_byte ub;
 } Value;
 
+/* Both supported compilers accept a mutable input to the generic builtin. */
+l_sinline void luaO_storevalue (Value *target, Value value) {
+  __atomic_store(target, &value, __ATOMIC_RELEASE);
+}
+
 
 /*
 ** Tagged Values. This is the basic representation of values in Lua:
@@ -151,7 +156,7 @@ typedef struct TValue {
 /* to table */
 #define setobj2t(L,obj1,obj2) \
   { TValue *io1=(obj1); const TValue *io2=(obj2); \
-    __atomic_store(&io1->value_, &io2->value_, __ATOMIC_RELEASE); \
+    luaO_storevalue(&io1->value_, io2->value_); \
     __atomic_store_n(&io1->tt_, io2->tt_, __ATOMIC_RELEASE); \
     checkliveness(L,io1); lua_assert(!isnonstrictnil(io1)); }
 
@@ -856,7 +861,7 @@ typedef union Node {
 /* copy a value into a key */
 #define setnodekey(node,obj) \
 	{ Node *n_=(node); const TValue *io_=(obj); \
-	  __atomic_store(&n_->u.key_val, &io_->value_, __ATOMIC_RELEASE); \
+	  luaO_storevalue(&n_->u.key_val, io_->value_); \
           __atomic_store_n(&n_->u.key_tt, io_->tt_, __ATOMIC_RELEASE); }
 
 

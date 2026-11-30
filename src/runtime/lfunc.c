@@ -16,10 +16,14 @@
 #include <stddef.h>
 #include <errno.h>
 #include <limits.h>
-#include <linux/futex.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <os/os_sync_wait_on_address.h>
+#else
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #include "lua.h"
 
@@ -130,8 +134,7 @@ static UpVal *newupval (lua_State *L, StkId level, UpVal **prev) {
   return uv;
 }
 
-/* The low word of the sequence is the futex on the supported x86-64 targets.
-** Register against the current writer so a completed unlock cannot be lost. */
+/* Register against the current writer so a completed unlock cannot be lost. */
 uint64_t luaF_waitcell (UpVal *uv) {
   for (;;) {
     uint64_t version = __atomic_load_n(&uv->sequence, __ATOMIC_RELAXED);
@@ -147,17 +150,32 @@ uint64_t luaF_waitcell (UpVal *uv) {
         continue;
       version = waiting;
     }
+#if defined(__APPLE__)
+    if (os_sync_wait_on_address(&uv->sequence, version, sizeof(uv->sequence),
+                               OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+        errno != EINTR && errno != EFAULT && errno != ENOMEM)
+      luaX_checksync(errno);
+#else
+    /* Linux futexes use the low word of the little-endian sequence. */
     if (syscall(SYS_futex, &uv->sequence, FUTEX_WAIT_PRIVATE,
                 cast(uint32_t, version), NULL, NULL, 0) < 0 &&
         errno != EAGAIN && errno != EINTR)
       luaX_checksync(errno);
+#endif
   }
 }
 
 void luaF_wakecell (UpVal *uv) {
+#if defined(__APPLE__)
+  if (os_sync_wake_by_address_all(&uv->sequence, sizeof(uv->sequence),
+                                  OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 &&
+      errno != ENOENT)
+    luaX_checksync(errno);
+#else
   if (syscall(SYS_futex, &uv->sequence, FUTEX_WAKE_PRIVATE, INT_MAX,
               NULL, NULL, 0) < 0)
     luaX_checksync(errno);
+#endif
 }
 
 /* Cell holders perform only fixed-size reads, writes and binding changes.
@@ -809,7 +827,7 @@ static unsigned recordfields (const Proto *p, int pc, lu_byte *fields,
 static LuaRecordSite projectconstructor (const Proto *p, int pc) {
   LuaRecordSite plan = {0};
   Instruction allocation = p->code[pc];
-  unsigned array, hash, reg;
+  int array, hash, reg;
   int first, at;
   if (GET_OPCODE(allocation) != OP_NEWTABLE || TESTARG_k(allocation) ||
       p->sizecode - pc <= 2 || GET_OPCODE(p->code[pc + 1]) != OP_EXTRAARG)
@@ -824,9 +842,9 @@ static LuaRecordSite projectconstructor (const Proto *p, int pc) {
   if (array != 0) {
     Instruction pack, read;
     OpCode op;
-    unsigned i, index;
+    int i, index;
     if (reg + array >= p->maxstacksize ||
-        cast_uint(p->sizecode - at) < array + 2)
+        p->sizecode - at < array + 2)
       return plan;
     for (i = 1; i <= array; i++) {
       Instruction move = p->code[at++];
@@ -859,16 +877,16 @@ static LuaRecordSite projectconstructor (const Proto *p, int pc) {
   else {
     Instruction read;
     OpCode op;
-    unsigned field;
+    int field;
     for (; at < p->sizecode && at - first < 4; at++) {
       Instruction store = p->code[at];
-      unsigned key, operand;
+      int key, operand;
       if (GET_OPCODE(store) != OP_SETFIELD || GETARG_A(store) != reg)
         break;
       key = GETARG_B(store);
       operand = GETARG_C(store);
-      if (key >= cast_uint(p->sizek) || !ttisshrstring(&p->k[key]) ||
-          operand >= (TESTARG_k(store) ? cast_uint(p->sizek) : reg))
+      if (key >= p->sizek || !ttisshrstring(&p->k[key]) ||
+          operand >= (TESTARG_k(store) ? p->sizek : reg))
         return plan;
     }
     if (at == p->sizecode) return plan;
@@ -885,7 +903,7 @@ static LuaRecordSite projectconstructor (const Proto *p, int pc) {
       plan.projection = cast_byte(at - first);
       return plan;
     }
-    if (field >= cast_uint(p->sizek) || !ttisshrstring(&p->k[field]))
+    if (field >= p->sizek || !ttisshrstring(&p->k[field]))
       return plan;
     for (int i = at - 2; i >= first; i--) {
       Instruction store = p->code[i];

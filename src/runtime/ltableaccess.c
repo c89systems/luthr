@@ -374,13 +374,13 @@ void luaH_elementstore (lua_State *L, Table *table, Value *payload, lu_byte *tag
                          const TValue *value) {
   lu_byte oldtag = *tag;
   if (oldtag == value->tt_ && !iscollectable(value)) {
-    __atomic_store(payload, &value->value_, __ATOMIC_RELEASE);
+    luaO_storevalue(payload, value->value_);
     return;
   }
   lua_assert(tagisempty(oldtag) || oldtag == value->tt_ ||
     (__atomic_load_n(&luaH_writer(G(L), payload)->sequence, __ATOMIC_RELAXED) & 1));
   tracewrite(L, payload, oldtag, value);
-  __atomic_store(payload, &value->value_, __ATOMIC_RELEASE);
+  luaO_storevalue(payload, value->value_);
   if (oldtag != value->tt_) __atomic_store_n(tag, value->tt_, __ATOMIC_RELEASE);
   luaC_barrierback(L, obj2gco(table), value);
 }
@@ -390,11 +390,11 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
                        const TValue *value) {
   lu_byte newtag = ttisnil(value) ? LUA_VEMPTY : rawtt(value);
   if (oldtag == newtag && !iscollectable(value)) {
-    __atomic_store(payload, &value->value_, __ATOMIC_RELEASE);
+    luaO_storevalue(payload, value->value_);
     return;
   }
   tracewrite(L, payload, oldtag, value);
-  if (!ttisnil(value)) __atomic_store(payload, &value->value_, __ATOMIC_RELEASE);
+  if (!ttisnil(value)) luaO_storevalue(payload, value->value_);
   if (oldtag != newtag) {
     uintptr_t mask = luaH_recordtagbits(index, LUA_RECORD_TAG_MASK);
     uintptr_t tags = __atomic_load_n(word, __ATOMIC_RELAXED);
@@ -454,7 +454,7 @@ l_sinline int replacelocalscalar (lua_State *L, Table *table, TString *name,
   if (payload == NULL || tagisempty(field.tag) ||
       (field.tag & BIT_ISCOLLECTABLE) ||
       (tag != field.tag && luaC_tracing(L))) return 0;
-  __atomic_store(payload, &val_(value), __ATOMIC_RELEASE);
+  luaO_storevalue(payload, val_(value));
   if (tag != field.tag) {
     if (field.node_tag != NULL)
       __atomic_store_n(field.node_tag, tag, __ATOMIC_RELEASE);
