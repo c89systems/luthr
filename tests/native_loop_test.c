@@ -560,6 +560,57 @@ static void check_shared_reload(lua_State *L) {
   lua_settop(L, top);
 }
 
+static void check_record_publication(lua_State *L) {
+  int top = lua_gettop(L);
+  const LClosure *closure;
+  require(
+      luaL_dostring(
+          L,
+          "local function publish(target, key, n, reading, enabled, data)\n"
+          "  for i = 1, n do\n"
+          "    target[key] = {seq=i, reading=reading, enabled=enabled, "
+          "data=data}\n"
+          "  end\n"
+          "  return target[key]\n"
+          "end\n"
+          "local box = { sample = false }\n"
+          "package.loaded.native_record_publication = box\n"
+          "local first = publish(box, 'sample', 1024, -1.25, false, nil)\n"
+          "local second = publish(box, 'sample', 512, 2.5, true, "
+          "math.maxinteger)\n"
+          "assert(first ~= second and second == box.sample)\n"
+          "assert(first.seq == 1024 and first.reading == -1.25 "
+          "and first.enabled == false and rawget(first, 'data') == nil)\n"
+          "assert(second.seq == 512 and second.reading == 2.5 "
+          "and second.enabled == true and second.data == math.maxinteger)\n"
+          "local ref = {}\n"
+          "local third = publish(box, 'sample', 512, 0, false, ref)\n"
+          "local private = publish({}, 'sample', 512, -0.0, true, nil)\n"
+          "collectgarbage('collect')\n"
+          "assert(third.data == ref and third.seq == 512)\n"
+          "assert(private.seq == 512 and 1 / private.reading == -math.huge)\n"
+          "local last, writes = nil, 0\n"
+          "local proxy = setmetatable({}, {\n"
+          "  __newindex = function(_, key, row)\n"
+          "    writes = writes + 1\n"
+          "    assert(key == 'sample' and row ~= last and row.seq == writes "
+          "and row.reading == 12 and row.enabled == false and row.data == "
+          "nil)\n"
+          "    last = row\n"
+          "  end,\n"
+          "  __index = function() return last end\n"
+          "})\n"
+          "package.loaded.native_record_publication = proxy\n"
+          "assert(publish(proxy, 'sample', 512, 12, false, nil) == last "
+          "and writes == 512)\n"
+          "package.loaded.native_record_publication = nil\n"
+          "return publish") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_settop(L, top);
+}
+
 static void *change_captured_field(void *thread) {
   lua_State *L = thread;
   int results;
@@ -2683,6 +2734,7 @@ int main(int argc, char **argv) {
                                                               : LUA_GCGEN);
     check_shared_hash_loop(L);
     check_shared_reload(L);
+    check_record_publication(L);
     check_captured_fields(L);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);

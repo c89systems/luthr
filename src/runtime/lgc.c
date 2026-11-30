@@ -420,6 +420,20 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
   return o;
 }
 
+/* Enroll an ordinary table in the same nursery and sweep protocol whether
+** the allocator used an existing slot or had to refill the size class. */
+l_sinline void publishnewtable (lua_State *L, GCObject *o, int collector) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
+  gco2t(o)->gcstate = collector ? 0 : L->nursery_epoch;
+  if (!collector) {
+    if (L->new_tables == NULL) luaW_trackpublisher(L);
+    luaC_allocnext(o) = L->new_tables;
+    L->new_tables = o;
+    L->nursery_tables++;
+  }
+  publishslot(L, block, luaMP_page(block));
+}
+
 static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
                            int tasklocal) {
   global_State *g = G(L);
@@ -438,20 +452,11 @@ static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
   if (tt == LUA_VLNGSTR) gco2ts(o)->extra = 0;
   collector = luaW_iscollector(L);
   if (tt == LUA_VTABLE) {
-    LuaAllocBlock *block = cast(LuaAllocBlock *, p) - 1;
-    LuaAllocPage *page = luaMP_page(block);
-    lua_assert(page != NULL && offset == 0);
+    lua_assert(offset == 0 && luaMP_page(cast(LuaAllocBlock *, p) - 1) != NULL);
     if (tasklocal && !collector && L->task_owner != NULL &&
         luaC_taskallocate(L, o, sz))
       return o;
-    gco2t(o)->gcstate = collector ? 0 : L->nursery_epoch;
-    if (!collector) {
-      if (L->new_tables == NULL) luaW_trackpublisher(L);
-      luaC_allocnext(o) = L->new_tables;
-      L->new_tables = o;
-      L->nursery_tables++;
-    }
-    publishslot(L, block, page);
+    publishnewtable(L, o, collector);
     return o;
   }
   if (tt == LUA_VUSERDATA) {
@@ -488,6 +493,23 @@ GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
 
 GCObject *luaC_newtable (lua_State *L, size_t size, int tasklocal) {
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
+}
+
+GCObject *luaC_trycachedtable (lua_State *L, size_t size) {
+#if !defined(HARDMEMTESTS)
+  GCObject *o = luaM_trycachedobject(L, size);
+  if (o != NULL) {
+    setmarked(o, luaC_newmark(G(L)));
+    o->tt = LUA_VTABLE;
+    o->next = NULL;
+    publishnewtable(L, o, luaW_iscollector(L));
+    L->gc_check_pending = 1;
+  }
+  return o;
+#else
+  UNUSED(L); UNUSED(size);
+  return NULL;
+#endif
 }
 
 GCObject *luaC_newresultstring (lua_State *L, size_t size) {

@@ -2187,6 +2187,53 @@ Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
   return t;
 }
 
+/* Initialize the complete scalar layout before publishing the record to a
+** Lua register. Its only GC edge is the immutable constructor shape. */
+Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
+                          const TValue *fields, int shared) {
+  unsigned count = luaH_recordcount(keys), i;
+  size_t bytes = count * sizeof(Value);
+  size_t size = sizeof(Table) + bytes;
+  uintptr_t tags = LUA_RECORD_TAGS;
+  GCObject *shape = luaH_recordobject(keys);
+  GCObject *object;
+  Table *table;
+  Value *values;
+  if (!shared && L->task_owner != NULL) {
+    if (!luaC_trytasklayout(L, shape)) return NULL;
+    object = luaC_trytasktable(L, size, 0);
+  }
+  else object = luaC_trycachedtable(L, size);
+  if (object == NULL) return NULL;
+  table = gco2t(object);
+  inittable(table, bytes, shared ? LUA_OBJECT_SHARED : cast(uintptr_t, L));
+  table->node = cast(Node *, keys);
+  values = luaH_inlinerecordvalues(table);
+  for (i = 0; i < count; ++i) {
+    const TValue *field = fields + i;
+    lu_byte tag = rawtt(field);
+    lua_assert(!iscollectable(field));
+    if (ttisnil(field)) tag = LUA_VABSTKEY;
+    else if (shared && ttisfloat(field) &&
+             val_(field).bits < LUA_RECORD_FLOAT_EMPTY) {
+      values[i] = val_(field);
+      tag = LUA_RECORD_FLOAT;
+    }
+    else {
+      uint64_t packed = shared ? luaH_packrecord(field) : LUA_RECORD_FROZEN;
+      if (packed != LUA_RECORD_FROZEN) {
+        values[i].bits = packed;
+        tag = LUA_RECORD_PACKED;
+      }
+      else values[i] = val_(field);
+    }
+    tags |= cast(uintptr_t, tag) << ((i + 1) * 8);
+  }
+  table->arraydata = tags;
+  if (!luaC_tasktable(table)) luaC_objbarrier(L, table, shape);
+  return table;
+}
+
 /* A new hash-only table has no old edges or readers to retire. Root the
 ** receiver while allocating its empty image so a failed allocation can
 ** unwind through the normal protected call. */

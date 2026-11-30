@@ -1356,6 +1356,31 @@ static int boundedloopop (OpCode op) {
   }
 }
 
+/* A loop-entry constructor can initialize its complete shape in one step
+** when its field operands already exist. The validated loop has forward
+** branches, and the constructor prefix contains only straight-line stores. */
+static const LuaRecordSite * recordprefix (const Proto *p, int start,
+                                           unsigned last, unsigned *fields) {
+  const LuaRecordSite *record = luaF_recordsite(p, start);
+  const Instruction *body = p->code + start;
+  unsigned i, count;
+  int reg;
+  if (record == NULL || record->keys == 0 || record->projection != 0)
+    return NULL;
+  count = luaH_recordcount(record->keys);
+  if (count + 2 > last) return NULL;
+  reg = GETARG_A(body[0]);
+  for (i = 0; i < count; ++i) {
+    Instruction ins = body[i + 2];
+    if (GET_OPCODE(ins) != OP_SETFIELD || GETARG_A(ins) != reg ||
+        (!TESTARG_k(ins) && GETARG_C(ins) >= reg) ||
+        luaV_recordfield(p, start + cast_int(i + 2)) != cast_int(i))
+      return NULL;
+  }
+  *fields = count;
+  return record;
+}
+
 __attribute__((cold, section(".text.luthr_codegen")))
 int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                unsigned char *code, size_t capacity) {
@@ -1523,7 +1548,19 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         if (done != NULL) linkbranch(&e, done, e.next);
         continue;  /* either store path charges the instruction */
       }
-      case OP_NEWTABLE:
+      case OP_NEWTABLE: {
+        unsigned fields;
+        const LuaRecordSite *record = pc == 0
+          ? recordprefix(p, site->pc, last, &fields) : NULL;
+        if (record != NULL) {
+          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+          immediate(&e, 6, cast(uintptr_t, record));
+          indexarg(&e, 2, fields);
+          budgetcall(&e, cast(uintptr_t, luaV_trylooprecord), 0);
+          emit(&e, 0x85, 0xc0);  /* test eax, eax */
+          jumps[njumps++] = (NativeJump){branch(&e, NOT_EQUAL), 2 + fields};
+          checkbudget(&e, 1);  /* the nursery can request a poll on a miss */
+        }
         forgettableborrows(&e);
         charge(&e);
         opcodepc(&e, pc + 2);
@@ -1533,6 +1570,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         loadbase(&e);
         pc++;  /* the helper consumes EXTRAARG */
         continue;
+      }
       case OP_IDIVK: case OP_MODK:
         divide(&e, op, a, b, l_castS2U(ivalue(&p->k[c])));
         pc++;  /* successful numeric operation skips the metamethod */

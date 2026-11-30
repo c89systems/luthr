@@ -1590,6 +1590,46 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
   return !gethookmask(L) && !ci->u.l.trap;
 }
 
+/* The compiled prefix has no intervening instructions or entry targets.
+** Snapshot scalar operands before consuming a cached allocation. */
+int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
+                        unsigned count) {
+#if defined(HARDMEMTESTS)
+  UNUSED(frame); UNUSED(record); UNUSED(count);
+  return 0;
+#else
+  lua_State *L = frame->thread;
+  const Instruction *body = frame->entry;
+  unsigned reg = GETARG_A(body[0]), budget = L->poll_remaining, i;
+  const TValue *constants = frame->closure->p->k;
+  StkId base = frame->base;
+  TValue fields[LUA_RECORD_MAX_FIELDS];
+  Table *table;
+  int shared = 0;
+  if (budget <= count + 1 || L->policy != NULL || luaTK_hasstops(L) ||
+      gethookmask(L) || frame->call->u.l.trap || luaW_iscollector(L))
+    return 0;
+  for (i = 0; i < count; ++i) {
+    Instruction ins = body[i + 2];
+    unsigned src = GETARG_C(ins);
+    const TValue *value = TESTARG_k(ins) ? constants + src : s2v(base + src);
+    if (iscollectable(value)) return 0;
+    setobj(L, &fields[i], value);
+  }
+  if (record->operand != NO_REG) {
+    const TValue *receiver = s2v(base + record->operand);
+    shared = ttistable(receiver) &&
+             (luaA_tableowner(hvalue(receiver)) & LUA_OBJECT_SHARED);
+  }
+  table = luaH_trynewrecord(L, record->keys, fields, shared);
+  if (table == NULL) return 0;
+  sethvalue2s(L, base + reg, table);
+  L->top.p = base + reg + 1;
+  if (L->poll_remaining == budget) L->poll_remaining -= count + 1;
+  return 1;
+#endif
+}
+
 /* Repeated initialization of an array can commit several iterations under
 ** one reservation. The loop counter and any temporary slot describe
 ** exactly the completed prefix on every exit. */

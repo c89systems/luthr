@@ -1200,6 +1200,7 @@ LUAI_FUNC void luaH_planfields (TString *const *, uint16_t *, unsigned);
 LUAI_FUNC Table *luaH_newfields (lua_State *, TString *const *,
                                  const uint16_t *, const TValue *, unsigned);
 LUAI_FUNC Table *luaH_newrecord (lua_State *, LuaRecordShape, int);
+LUAI_FUNC Table *luaH_trynewrecord (lua_State *, LuaRecordShape, const TValue *, int);
 #define LUA_TABLE_INLINE_LIMIT 288
 LUAI_FUNC void luaH_resize (lua_State *L, Table *t, unsigned nasize,
                                                     unsigned nhsize);
