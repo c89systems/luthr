@@ -78,6 +78,26 @@ jobs:
             done
           done
 
+      - name: Checkout the previous revision for a matched streaming comparison
+        id: baseline
+        if: ${{ !cancelled() && steps.performance.outcome == 'failure' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.before }}
+          path: build/streaming-baseline
+          persist-credentials: false
+
+      - name: Compare streaming with the previous revision on the same runner
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          make -C build/streaming-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
+          baseline_dir="build/streaming-baseline/$BUILD_DIR"
+          cmake --build "$baseline_dir" --target luthr_shared --parallel 3
+          bash tools/compare-release-streaming.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Preserve diagnostic results
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

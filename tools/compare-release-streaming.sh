@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+  printf 'usage: %s <candidate-build-dir> <baseline-library>\n' "$0" >&2
+  exit 2
+fi
+build_dir=$(cd -- "$1" && pwd -P)
+baseline_dir=$(cd -- "$(dirname "$2")" && pwd -P)
+baseline="$baseline_dir/$(basename "$2")"
+test -f "$baseline"
+output="$build_dir/benchmarks/performance-gate/streaming-pair.csv"
+mkdir -p "$(dirname -- "$output")"
+printf 'collector,variant,pair,sample,checksum,cpu_ns,wall_ns\n' > "$output"
+darwin=0
+if [[ $(uname -s) == Darwin ]]; then darwin=1; fi
+args=("$build_dir/tests/e2e/benchmark_luthr" tests/e2e/benchmark.lua
+      "$build_dir/tests/e2e" streaming)
+checksum=
+if ((darwin)); then
+  loader=$(DYLD_PRINT_LIBRARIES=1 DYLD_LIBRARY_PATH="$baseline_dir" \
+    "${args[@]}" incremental 1 0 128 1 2>&1)
+  if [[ $loader != *"$baseline_dir/libluthr."* ]]; then
+    printf 'the benchmark did not load the baseline dylib\n%s\n' "$loader" >&2
+    exit 1
+  fi
+fi
+
+for collector in incremental generational; do
+  for pair in 1 2 3 4 5 6 7; do
+    order=(baseline candidate)
+    if ((pair % 2 == 0)); then order=(candidate baseline); fi
+    for variant in "${order[@]}"; do
+      dir=$build_dir
+      if [[ $variant == baseline ]]; then dir=$baseline_dir; fi
+      if ((darwin)); then
+        record=$(DYLD_LIBRARY_PATH="$dir" "${args[@]}" "$collector" 1 1 1 100)
+      elif [[ $variant == baseline ]]; then
+        record=$(LD_PRELOAD="$baseline" "${args[@]}" "$collector" 1 1 1 100)
+      else
+        record=$("${args[@]}" "$collector" 1 1 1 100)
+      fi
+      if [[ ! $record =~ ^1,([0-9]+),[0-9]+,[0-9]+$ ]]; then
+        printf 'invalid streaming sample from %s\n' "$variant" >&2
+        exit 1
+      fi
+      if [[ -z $checksum ]]; then checksum=${BASH_REMATCH[1]}; fi
+      if [[ ${BASH_REMATCH[1]} != "$checksum" ]]; then
+        printf 'streaming checksum mismatch for %s\n' "$variant" >&2
+        exit 1
+      fi
+      printf '%s,%s,%s,%s\n' "$collector" "$variant" "$pair" "$record" >> "$output"
+    done
+  done
+done
+
+awk -F, 'NR > 1 {print $1, $2, $7}' "$output" |
+  sort -k1,1 -k2,2 -k3,3n |
+  awk '{key=$1 FS $2; if (++samples[key] == 4) {
+    if ($2 == "baseline") baseline = $3;
+    else printf "streaming/%s %.3fx previous revision wall time\n", $1, $3 / baseline;
+  }}'
