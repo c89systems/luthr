@@ -2572,9 +2572,9 @@ static void copywithendian (char *dest, const char *src,
   if (islittle == nativeendian.little)
     memcpy(dest, src, size);
   else {
-    dest += size - 1;
-    while (size-- != 0)
-      *(dest--) = *(src++);
+    unsigned i;
+    for (i = 0; i < size; i++)
+      dest[i] = src[size - 1 - i];
   }
 }
 
