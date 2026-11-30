@@ -1,0 +1,73 @@
+name: Native runtime diagnostics
+
+on:
+  push:
+    branches: [feature/luthr]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  darwin:
+    name: Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      BUILD_DIR: build/arm64-apple-darwin/Release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select native tools
+        run: |
+          brew install bash ninja pkgconf
+          printf '%s\n' "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+          printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Build native diagnostic binaries
+        id: build
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sw_vers
+          xcrun --sdk macosx clang --version
+          make prepare TARGET=arm64-apple-darwin
+          make build TARGET=arm64-apple-darwin CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON
+
+      - name: Run correctness and relocated SDK checks
+        run: |
+          ctest --test-dir "$BUILD_DIR" -LE '^performance_gate$' \
+            --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
+            --output-junit "$PWD/$BUILD_DIR/correctness.xml"
+
+      - name: Run upstream and multicore performance gates
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ctest --test-dir "$BUILD_DIR" -L '^performance_gate$' \
+            --parallel 1 --verbose --no-tests=error \
+            --output-junit "$PWD/$BUILD_DIR/performance.xml"
+
+      - name: Preserve diagnostic results
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-${{ github.sha }}
+          path: |
+            build/arm64-apple-darwin/Release/correctness.xml
+            build/arm64-apple-darwin/Release/performance.xml
+            build/arm64-apple-darwin/Release/benchmarks/performance-gate
+            build/arm64-apple-darwin/Release/tests/e2e/official-*/*.log
+          if-no-files-found: error
+          retention-days: 7
