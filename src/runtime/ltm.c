@@ -128,7 +128,7 @@ static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
                        const TValue *p2, StkId result) {
   const Proto *p = closure->p;
   const LuaLoopSite *site = p->loops;
-  StkId base = L->top.p, slot;
+  StkId base = L->top.p;
   unsigned budget = L->poll_remaining;
   uintptr_t body;
   Instruction exit;
@@ -143,7 +143,7 @@ static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
   if (body <= LUA_LOOP_UNAVAILABLE) return 0;
   setobj2s(L, base, p1);
   setobj2s(L, base + 1, p2);
-  for (slot = base + 2; slot < base + p->maxstacksize; slot++) setnilvalue2s(slot);
+  luaJ_initcallslots(p, site, base, base + p->maxstacksize);
   exit = p->code[cast(LuaCallCode, body)(L, base, closure)];
   op = GET_OPCODE(exit);
   if ((op == OP_RETURN0 || op == OP_RETURN1) &&

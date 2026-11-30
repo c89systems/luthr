@@ -1517,9 +1517,10 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
 int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
                            int nargs, int wanted, unsigned entry) {
   CallInfo *ci = L->ci;
-  StkId func, base, top, slot;
+  StkId func, base, top;
   LClosure *closure;
   Proto *p;
+  const LuaLoopSite *site;
   uintptr_t address;
   const Instruction *at;
   OpCode exit;
@@ -1535,14 +1536,15 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   if (!ttisLclosure(s2v(func)) || capturesfrom(L, func)) return 0;
   closure = clLvalue(s2v(func));
   p = closure->p;
-  if (p->nativecall == NULL || nargs < p->numparams ||
-      L->poll_remaining <= p->nativecall->words ||
+  site = p->nativecall;
+  if (site == NULL || nargs < p->numparams ||
+      L->poll_remaining <= site->words ||
       L->stack_last.p - func <= p->maxstacksize + 1) return 0;
-  address = __atomic_load_n(&p->nativecall->entry, __ATOMIC_ACQUIRE);
+  address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
   if (address <= LUA_LOOP_UNAVAILABLE) return 0;
   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
   api_checkresults(L, nargs, wanted);
-  storage = p->nativecall->flags & LUA_CALL_READS_STORAGE;
+  storage = site->flags & LUA_CALL_READS_STORAGE;
   if (storage && !luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                          LUA_WORLD_ARM_TRACE)) return 0;
   if ((entry & LUA_NATIVE_FRESH_STRING) && nargs != 0 && wanted == 0) {
@@ -1552,8 +1554,7 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   luaX_invalidatearguments(&L->stack_gate);
   base = func + 1;
   top = base + p->maxstacksize;
-  /* Fixed-arity callbacks ignore surplus arguments. */
-  for (slot = base + p->numparams; slot < top; slot++) setnilvalue2s(slot);
+  luaJ_initcallslots(p, site, base, top);
   L->top.p = top;
   at = p->code + luaJ_runcall(address, L, base, closure);
   exit = GET_OPCODE(*at);
@@ -1571,6 +1572,7 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
     else luaX_leavebounded(L);
     return 1;
   }
+  luaJ_initsideexit(p, site, base, cast_uint(at - p->code));
   resumecompiledstack(L, func, top, at, wanted, storage);
   return 1;
 }

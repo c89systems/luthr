@@ -1157,9 +1157,8 @@ lu_mem luaF_protosize (Proto *p) {
             cast_uint(p->sizelineinfo) * sizeof(ls_byte);
   }
   sz += cast_uint(p->sizerecords) * sizeof(LuaRecordSite);
-  sz += cast_uint(p->sizeloops) * sizeof(LuaLoopSite) +
-        __atomic_load_n(&p->loopbytes, __ATOMIC_RELAXED);
-  if (p->nativecall != NULL) sz += sizeof(LuaLoopSite);
+  sz += luaJ_loopsitebytes(p) + __atomic_load_n(&p->loopbytes, __ATOMIC_RELAXED);
+  if (p->nativecall != NULL) sz += luaJ_callsitebytes(p->nativecall);
   if (!(p->flag & PF_FIXED))
     sz += cast_uint(p->sizeabslineinfo) * sizeof(AbsLineInfo);
   return sz;

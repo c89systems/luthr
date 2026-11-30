@@ -32,6 +32,11 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, lua_State *L, StkId base,
 enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
+#if defined(__arm__) || defined(__APPLE__)
+#define LUA_PORTABLE_CALLBACKS 1
+#else
+#define LUA_PORTABLE_CALLBACKS 0
+#endif
 /* Managed call bodies can be replayed because they only read shared state. */
 enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
@@ -52,12 +57,73 @@ typedef struct LuaLoopSite {
     uint32_t captureadds;  /* start PCs of portable callback increments */
   };
   unsigned short flags;
-  unsigned short fallback;  /* interpreter dispatch at the loop's entry */
+  union {
+    unsigned short fallback;  /* interpreter dispatch at the loop's entry */
+    unsigned short init_masks;  /* entry and per-instruction register masks */
+  };
   uintptr_t entry;  /* atomic: cold, compiling, unavailable, or executable */
   void *allocation;  /* owns the executable bytes and their alignment pad */
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
 } LuaLoopSite;
+
+l_sinline size_t luaJ_callsitebytes (const LuaLoopSite *site) {
+#if LUA_PORTABLE_CALLBACKS
+  return sizeof(*site) + site->init_masks * sizeof(uint32_t);
+#else
+  return sizeof(*site);
+#endif
+}
+
+l_sinline size_t luaJ_loopsitebytes (const Proto *p) {
+#if LUA_PORTABLE_CALLBACKS
+  if (p->sizeloops == 1 && (p->loops->flags & LUA_CALL_MANAGED))
+    return luaJ_callsitebytes(p->loops);
+#endif
+  return cast_sizet(p->sizeloops) * sizeof(LuaLoopSite);
+}
+
+l_sinline uint32_t luaJ_registermask (unsigned count) {
+  return count == 32 ? UINT32_MAX : (UINT32_C(1) << count) - 1;
+}
+
+l_sinline const uint32_t *luaJ_initmasks (const LuaLoopSite *site) {
+  return cast(const uint32_t *, site + 1);
+}
+
+l_sinline void luaJ_clearnils (StkId base, uint32_t mask) {
+  while (mask != 0) {
+    setnilvalue2s(base + __builtin_ctz(mask));
+    mask &= mask - 1;
+  }
+}
+
+l_sinline void luaJ_initcallslots (const Proto *p, const LuaLoopSite *site,
+                                    StkId base, StkId top) {
+  StkId slot;
+#if LUA_PORTABLE_CALLBACKS
+  if (site->init_masks != 0) {
+    luaJ_clearnils(base, luaJ_initmasks(site)[0]);
+    return;
+  }
+#else
+  UNUSED(site);
+#endif
+  for (slot = base + p->numparams; slot < top; slot++) setnilvalue2s(slot);
+}
+
+l_sinline void luaJ_initsideexit (const Proto *p, const LuaLoopSite *site,
+                                    StkId base, unsigned offset) {
+#if LUA_PORTABLE_CALLBACKS
+  if (site->init_masks != 0) {
+    const uint32_t *masks = luaJ_initmasks(site);
+    uint32_t present = masks[0] | masks[offset + 1];
+    luaJ_clearnils(base, luaJ_registermask(p->maxstacksize) & ~present);
+  }
+#else
+  UNUSED(p); UNUSED(site); UNUSED(base); UNUSED(offset);
+#endif
+}
 
 LUAI_FUNC void luaJ_lower (lua_State *L, Proto *p);
 LUAI_FUNC void luaJ_freeloops (lua_State *L, Proto *p, int retire);

@@ -27,7 +27,10 @@ do
     assert(native.callback(receive, 'abc') == 3 * i)
   end
   local calls = 0
-  local chunk = setmetatable({}, {__len = function()
+  local chunk = setmetatable({}, {__len = function(input)
+    local name, argument = debug.getlocal(2, 1)
+    assert(name == 'chunk' and argument == input)
+    collectgarbage('collect')
     calls = calls + 1
     return 17
   end})

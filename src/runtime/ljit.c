@@ -452,15 +452,96 @@ static int callentry (const Proto *p, unsigned *flags) {
   return (targets & ~entries) == 0;
 }
 
+#if LUA_PORTABLE_CALLBACKS
+static void initpath (uint32_t *seen, uint32_t *must, uint32_t *may, int pc,
+                      uint32_t defined, uint32_t written) {
+  uint32_t bit = UINT32_C(1) << pc;
+  if (*seen & bit) {
+    must[pc] &= defined;
+    may[pc] |= written;
+  }
+  else {
+    *seen |= bit;
+    must[pc] = defined;
+    may[pc] = written;
+  }
+}
+
+/* A bounded call's forward branches permit one pass over its registers.
+** Preclear operands read before assignment and slots that may be written
+** on only one path. All other nils can wait for an interpreter side exit. */
+static unsigned callslotmasks (const Proto *p, uint32_t *masks) {
+  uint32_t *must = masks + 1;
+  uint32_t may[LUA_NATIVE_CALL_WORDS];
+  uint32_t seen = 1, entry = 0;
+  int pc;
+  if (p->maxstacksize > 32 || p->numparams > p->maxstacksize) return 0;
+  must[0] = may[0] = luaJ_registermask(p->numparams);
+  for (pc = 0; pc < p->sizecode; pc++) {
+    Instruction ins = p->code[pc];
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    uint32_t dst, read = 0, write = 0;
+    int next = pc + 1, other = -1;
+    if (!(seen & (UINT32_C(1) << pc))) continue;
+    dst = a < 32 ? UINT32_C(1) << a : 0;
+    switch (GET_OPCODE(ins)) {
+      case OP_RETURN1: read = dst; next = -1; break;
+      case OP_RETURN0: next = -1; break;
+      case OP_LOADI: case OP_LOADF: case OP_LOADK:
+      case OP_LOADTRUE: case OP_LOADFALSE: case OP_GETUPVAL: case OP_GETTABUP:
+        write = dst; break;
+      case OP_LOADNIL:
+        write = luaJ_registermask(b + 1) << a; break;
+      case OP_LFALSESKIP:
+        write = dst; next++; break;
+      case OP_MOVE: case OP_LEN: case OP_GETFIELD:
+        read = UINT32_C(1) << b; write = dst; break;
+      case OP_SETUPVAL: read = dst; break;
+      case OP_CALL: read = dst | (dst << 1); break;
+      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
+        read = UINT32_C(1) << b;
+        if (GET_OPCODE(ins) == OP_ADD) read |= UINT32_C(1) << GETARG_C(ins);
+        write = dst;
+        next++;
+        break;
+      case OP_JMP: next += GETARG_sJ(ins); break;
+      case OP_EQ: case OP_EQK: case OP_TEST:
+        read = dst;
+        if (GET_OPCODE(ins) == OP_EQ) read |= UINT32_C(1) << b;
+        next++;
+        other = next + GETARG_sJ(p->code[pc + 1]);
+        break;
+      default: return 0;
+    }
+    entry |= (read | may[pc]) & ~must[pc];
+    if (next >= 0) initpath(&seen, must, may, next, must[pc] | write, may[pc] | write);
+    if (other >= 0) initpath(&seen, must, may, other, must[pc] | write, may[pc] | write);
+  }
+  if ((entry | must[0]) == luaJ_registermask(p->maxstacksize)) return 0;
+  masks[0] = entry;
+  return cast_uint(p->sizecode) + 1;
+}
+#endif
+
 
 void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
   if (p->sizep == 0 && callentry(p, &flags)) {
+#if LUA_PORTABLE_CALLBACKS
+    uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
+    unsigned init_masks = callslotmasks(p, masks);
+    sites = luaM_tryalloc(L, sizeof(*sites) + init_masks * sizeof(*masks));
+#else
     sites = luaM_tryalloc(L, sizeof(*sites));
+#endif
     if (sites != NULL) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
+#if LUA_PORTABLE_CALLBACKS
+      sites->init_masks = cast(unsigned short, init_masks);
+      if (init_masks != 0) memcpy(sites + 1, masks, init_masks * sizeof(*masks));
+#endif
 #if !NATIVE_LOOPS
       if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
         sites->entry = cast(uintptr_t, luaJ_portablecall);
@@ -603,7 +684,7 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
 #endif
 
 
-static void freenative (lua_State *L, LuaLoopSite *sites, size_t count,
+static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t bytes,
                         int retire) {
   size_t i;
   for (i = 0; i < count; i++) {
@@ -619,11 +700,12 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count,
       luaM_free_(L, site->allocation, site->allocsize);
     }
   }
-  if (retire) luaM_retirearray(L, sites, count);
-  else luaM_freearray(L, sites, count);
+  if (retire) luaM_retire_(L, sites, bytes);
+  else luaM_free_(L, sites, bytes);
 }
 
 void luaJ_freeloops (lua_State *L, Proto *p, int retire) {
-  freenative(L, p->loops, cast_sizet(p->sizeloops), retire);
-  if (p->nativecall != NULL) freenative(L, p->nativecall, 1, retire);
+  freenative(L, p->loops, cast_sizet(p->sizeloops), luaJ_loopsitebytes(p), retire);
+  if (p->nativecall != NULL)
+    freenative(L, p->nativecall, 1, luaJ_callsitebytes(p->nativecall), retire);
 }
