@@ -47,7 +47,10 @@ LUAI_FUNC int luaJ_recordfill (const Proto *, const Instruction *, unsigned,
 typedef struct LuaLoopSite {
   int pc;
   unsigned words;
-  unsigned hits;
+  union {
+    unsigned hits;
+    uint32_t captureadds;  /* start PCs of portable callback increments */
+  };
   unsigned short flags;
   unsigned short fallback;  /* interpreter dispatch at the loop's entry */
   uintptr_t entry;  /* atomic: cold, compiling, unavailable, or executable */
@@ -76,6 +79,7 @@ LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);
 LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,
                             size_t capacity);
+LUAI_FUNC uint32_t luaJ_portableincrements (const Proto *p);
 LUAI_FUNC unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure);
 
 #endif

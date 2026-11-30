@@ -5,6 +5,35 @@ assert(native.callback(function(value) return value+1 end,41)==42)
 assert(native.callback(function(value)
   return native.callback(function(inner) return inner*2 end,value)
 end,21)==42)
+
+do
+  local value = math.maxinteger
+  local function increment()
+    value = value + 1
+    return value
+  end
+  for i = 0, 129 do
+    assert(native.callback(increment) == math.mininteger + i)
+  end
+  value = 2.5
+  assert(native.callback(increment) == 3.5)
+
+  local function receive(chunk)
+    value = value + #chunk
+    return value
+  end
+  value = 0
+  for i = 1, 130 do
+    assert(native.callback(receive, 'abc') == 3 * i)
+  end
+  local calls = 0
+  local chunk = setmetatable({}, {__len = function()
+    calls = calls + 1
+    return 17
+  end})
+  assert(native.callback(receive, chunk) == 407 and calls == 1)
+  assert(native.callback(receive, 'abc') == 410)
+end
 local marker={}
 local ok, failure=pcall(native.callback,function() error(marker) end,0)
 assert(not ok and failure==marker)

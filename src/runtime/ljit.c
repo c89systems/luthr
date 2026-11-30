@@ -464,6 +464,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
       *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
 #if !NATIVE_CALLS
       sites->entry = cast(uintptr_t, luaJ_portablecall);
+      sites->captureadds = luaJ_portableincrements(p);
 #endif
       if (flags & LUA_CALL_MANAGED) {
         p->loops = sites;

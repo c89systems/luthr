@@ -7,6 +7,58 @@
 #include "ljit.h"
 #include "ljitcall.h"
 
+uint32_t luaJ_portableincrements (const Proto *p) {
+  uint32_t increments = 0;
+  unsigned pc;
+  for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
+    if (GET_OPCODE(p->code[pc]) == OP_GETUPVAL && captureaddwords(p, pc))
+      increments |= UINT32_C(1) << pc;
+  }
+  return increments;
+}
+
+/* Check the operands and the live binding before changing the capture or
+** its intermediate registers. A failed check restarts at GETUPVAL. */
+l_sinline unsigned addcapture (lua_State *L, StkId base, LClosure *closure,
+                                 const Instruction *pc) {
+  int index = GETARG_B(pc[0]);
+  UpVal *cell = luaF_capturecell(closure, index);
+  uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
+  TValue *slot = NULL, *lengthslot = NULL;
+  lua_Integer value, operand;
+  if (sharing == cast(uintptr_t, L)) {
+    if (!upisopen(cell)) return 0;
+    slot = luaF_privateslot(L, cell);
+    if (!ttisinteger(slot)) return 0;
+    value = ivalue(slot);
+  }
+  else {
+    lua_Unsigned packed;
+    if (sharing != LUA_OBJECT_SHARED) return 0;
+    packed = __atomic_load_n(&cell->integer, __ATOMIC_ACQUIRE);
+    if (packed == 0) return 0;
+    value = luaF_unpackinteger(packed);
+  }
+  if (GET_OPCODE(pc[1]) == OP_LEN) {
+    const TValue *input = s2v(base + GETARG_B(pc[1]));
+    if (!ttisstring(input)) return 0;
+    operand = cast(lua_Integer, tsslen(tsvalue(input)));
+    lengthslot = s2v(base + GETARG_A(pc[1]));
+  }
+  else operand = GETARG_sC(pc[1]);
+  value = intop(+, value, operand);
+  if (luaF_capturecell(closure, index) != cell) return 0;
+  if (slot != NULL) { setivalue(slot, value); }
+  else {
+    if (value == LUA_MININTEGER) return 0;
+    __atomic_store_n(&cell->integer, l_castS2U(value) ^ l_castS2U(LUA_MININTEGER),
+                     __ATOMIC_RELEASE);
+  }
+  setivalue(s2v(base + GETARG_A(pc[0])), value);
+  if (lengthslot != NULL) { setivalue(lengthslot, operand); return 5; }
+  return 4;
+}
+
 /* The preceding lowering validates register bounds and forward targets.
 ** Return the first unexecuted instruction, including the final return.
 ** Guards precede each write so the VM can resume after earlier effects. */
@@ -62,9 +114,19 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
  loadfalse:
   setbfvalue(RA);
   ADVANCE(1);
- getupval:
+ getupval: {
+  unsigned index = cast_uint(pc - p->code);
+  if (p->nativecall->captureadds & (UINT32_C(1) << index)) {
+    unsigned words = addcapture(L, base, closure, pc);
+    if (words != 0) {
+      pc += words;
+      budget -= words - 1;
+      DISPATCH();
+    }
+  }
   if (!readcapture(L, closure, RA, GETARG_B(ins))) goto exit;
   ADVANCE(1);
+ }
  setupval:
   if (!writecapture(L, closure, RA, GETARG_B(ins))) goto exit;
   ADVANCE(1);
