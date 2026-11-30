@@ -12,7 +12,7 @@
 ** Lowering has already validated the arithmetic's following metamethod. */
 l_sinline unsigned captureaddwords (const Proto *p, unsigned pc) {
   const Instruction *code = p->code + pc;
-  unsigned slot = GETARG_A(code[0]), index = GETARG_B(code[0]);
+  int slot = GETARG_A(code[0]), index = GETARG_B(code[0]);
   unsigned length, words;
   Instruction add, store;
   if (pc + 4 >= cast_uint(p->sizecode)) return 0;
