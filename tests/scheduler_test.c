@@ -1101,10 +1101,10 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
   lua_pushcfunction(f->main, block_binding); /* unchanged foreign binding */
   lua_setglobal(f->main, "block_binding");
   submit(f, 0,
-         nested
-             ? "local call=coroutine.wrap(function() "
-               "local result=block_binding(); return result end); return call()"
-             : "return block_binding()",
+         nested ? "local call=coroutine.wrap(function() coroutine.yield(); "
+                  "local result=block_binding(); return result end); "
+                  "call(); local result=call(); return result"
+                : "return block_binding()",
          0);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->native_entered)

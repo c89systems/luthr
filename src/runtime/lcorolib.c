@@ -64,10 +64,18 @@ static void finishresume (lua_State *L, lua_State *co, LuaApiRegion *region,
 */
 static int resumepair (lua_State *L, lua_State *co, int narg,
                        LuaCoroutineScope *scope, LuaApiRegion *region,
-                       LuaWorldScope suspended) {
+                       LuaWorldScope suspended, int privatewrapper) {
   int status, nres;
-  l_uint32 calls;
-  if (!luaO_claim(L, co, scope)) {
+  l_uint32 calls = getCcalls(L);
+  /* The caller's private C closure roots the child for a paired resume.
+  ** Publish independent roots before a transfer that can park, before
+  ** dropping the caller's gate, or before running error recovery. */
+  int root = !privatewrapper || co->status != LUA_YIELD ||
+             calls >= LUAI_MAXCCALLS ||
+             co->stack_last.p - co->top.p <= narg ||
+             (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                          LUA_WORLD_ARM_TRACE)) != 0;
+  if (!luaO_claim(L, co, scope, root)) {
     finishresume(L, co, region, suspended);
     return -2;
   }
@@ -76,8 +84,7 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
     lua_pushliteral(L, "too many arguments to resume");
     return -1;  /* error flag */
   }
-  luaA_move(L, co, narg);
-  calls = getCcalls(L);
+  luaA_move(L, co, narg, scope);
   /* Same-carrier resumes can run with both stacks retained. Safepoints
   ** and opaque calls withdraw the suspended caller before leaving Lua. */
   if (region != NULL)
@@ -92,6 +99,8 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
     luaX_lockpair(L, co);
   }
   if (l_likely(status == LUA_OK || status == LUA_YIELD)) {
+    if (L->stack_last.p - L->top.p <= nres + 1)
+      luaO_publish(scope);
     if (l_unlikely(!luaA_checkstack(L, nres + 1))) {
       LuaWorldScope depth;
       finishresume(L, co, region, suspended);
@@ -101,12 +110,13 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
       lua_pushliteral(L, "too many results to resume");
       return -1;  /* error flag */
     }
-    luaA_move(co, L, nres);
+    luaA_move(co, L, nres, scope);
     finishresume(L, co, region, suspended);
     return nres;
   }
   else {
-    luaA_move(co, L, 1);  /* move error message */
+    luaO_publish(scope);
+    luaA_move(co, L, 1, NULL);  /* move error message */
     finishresume(L, co, region, suspended);
     return -1;  /* error flag */
   }
@@ -128,7 +138,7 @@ static int auxresume (lua_State *L, lua_State *co, int narg,
     region = NULL;
     luaX_lockpair(L, co);
   }
-  return resumepair(L, co, narg, scope, region, suspended);
+  return resumepair(L, co, narg, scope, region, suspended, 0);
 }
 
 
@@ -236,7 +246,7 @@ int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
   luaD_initframe(L, caller->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &call);
   call.context->api_region = NULL;
-  nres = resumepair(L, co, nargs, &operation, &call.api, suspended);
+  nres = resumepair(L, co, nargs, &operation, &call.api, suspended, 1);
   nres = wrapresult(L, co, nres, &operation);
   luaQ_leavecall(L, &call);
   return nres;

@@ -20,6 +20,7 @@
 #include "lapiowned.h"
 #include "laccess.h"
 #include "lbuiltin.h"
+#include "lcoroscope.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"
@@ -292,7 +293,7 @@ LUA_API int lua_checkstack (lua_State *L, int n) {
   return checkstacklocked(L, n);
 }
 
-void luaA_move (lua_State *from, lua_State *to, int n) {
+void luaA_move (lua_State *from, lua_State *to, int n, LuaCoroutineScope *scope) {
   int i;
   api_checkpop(from, n);
   api_check(from, to->ci->top.p - to->top.p >= n, "stack overflow");
@@ -301,6 +302,7 @@ void luaA_move (lua_State *from, lua_State *to, int n) {
     if (iscollectable(s2v(source))) {
       /* Promotion can wait for a weak cutoff. Retain the source stack
       ** roots and recompute the address after that admission boundary. */
+      if (scope != NULL && !scope->rooted) luaO_publish(scope);
       luaA_sharevalue(from, s2v(source));
       source = from->top.p - n + i;
       luaC_tracevalue(to, s2v(source));
@@ -315,7 +317,7 @@ LUA_API void lua_xmove (lua_State *from, lua_State *to, int n) {
   if (from == to) return;
   api_check(from, G(from) == G(to), "moving among independent states");
   luaX_lockpair(from, to);
-  luaA_move(from, to, n);
+  luaA_move(from, to, n, NULL);
   luaX_unlockpair(from, to);
 }
 

@@ -7,7 +7,21 @@
 #include "lcoroscope.h"
 #include "lgc.h"
 
-int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
+void luaO_publish (LuaCoroutineScope *scope) {
+  if (!scope->rooted) {
+    lua_State *source = scope->source, *target = scope->target;
+    scope->rooted = 1;
+    /* A later trace sees these roots in the participation directory. A
+    ** trace that already sampled the directory gets both from the barrier. */
+    __atomic_fetch_add(&source->owned_operations, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&target->operation_roots, 1, __ATOMIC_RELEASE);
+    luaC_tracepointer(source, source);
+    luaC_tracepointer(source, target);
+  }
+}
+
+int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope,
+                int root) {
   int available;
   lua_assert(G(L) == G(co));
   lua_assert(L->native_depth != 0);  /* caller's C activation */
@@ -17,20 +31,16 @@ int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
               co->callback_active == 0 &&
               !(co->status == LUA_OK && co->ci != &co->base_ci);
   if (available) {
-    scope->context = luaE_getnativestackcontext();
+    scope->context = luaX_boundcontext(L);
+    lua_assert(scope->context == luaE_getnativestackcontext());
     scope->previous = scope->context->coroutine_scopes;
     scope->context->coroutine_scopes = scope;
     scope->source = L;
     scope->target = co;
     scope->held = 1;
-    /* Both stacks are enrolled and protected from collection here. A later
-    ** trace sees these roots in the participation directory. A trace that
-    ** already sampled the directory gets both through the producer barrier. */
-    __atomic_fetch_add(&L->owned_operations, 1, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&co->operation_roots, 1, __ATOMIC_RELEASE);
+    scope->rooted = 0;
     __atomic_store_n(&co->operation, scope, __ATOMIC_RELEASE);
-    luaC_tracepointer(L, L);
-    luaC_tracepointer(L, co);
+    if (root) luaO_publish(scope);
   }
   return available;
 }
@@ -38,7 +48,7 @@ int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
 int luaO_begin (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
   int available;
   luaX_lockpair(L, co);
-  available = luaO_claim(L, co, scope);
+  available = luaO_claim(L, co, scope, 1);
   luaX_unlockpair(L, co);
   return available;
 }
@@ -53,20 +63,24 @@ static void release (LuaCoroutineScope *scope) {
 }
 
 void luaO_end (LuaCoroutineScope *scope) {
-  NativeStackContext *context = luaE_getnativestackcontext();
-  lua_assert(context == scope->context && context->coroutine_scopes == scope);
+  NativeStackContext *context = scope->context;
+  lua_assert(context == luaE_getnativestackcontext() &&
+             context->coroutine_scopes == scope);
   release(scope);
   context->coroutine_scopes = scope->previous;
-  lua_assert(__atomic_load_n(&scope->source->owned_operations, __ATOMIC_RELAXED) != 0);
-  lua_assert(__atomic_load_n(&scope->target->operation_roots, __ATOMIC_RELAXED) != 0);
-  __atomic_fetch_sub(&scope->source->owned_operations, 1, __ATOMIC_RELEASE);
-  __atomic_fetch_sub(&scope->target->operation_roots, 1, __ATOMIC_RELEASE);
+  if (scope->rooted) {
+    lua_assert(__atomic_load_n(&scope->source->owned_operations, __ATOMIC_RELAXED) != 0);
+    lua_assert(__atomic_load_n(&scope->target->operation_roots, __ATOMIC_RELAXED) != 0);
+    __atomic_fetch_sub(&scope->source->owned_operations, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&scope->target->operation_roots, 1, __ATOMIC_RELEASE);
+  }
 }
 
 void luaO_release (LuaCoroutineScope *boundary) {
   LuaCoroutineScope *scope = luaE_getnativestackcontext()->coroutine_scopes;
   for (; scope != boundary; scope = scope->previous) {
     lua_assert(scope != NULL);
+    luaO_publish(scope);
     release(scope);
   }
 }
