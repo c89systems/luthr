@@ -751,12 +751,12 @@ static void loadwidecapture (Emitter *e) {
   word(e, offsetof(UpVal, value) + offsetof(TValue, value_));
   emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
   word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
-  emit(e, 0x48, 0x39, 0x88);  /* cmp [rax + sequence], rcx */
-  word(e, offsetof(UpVal, sequence));
-  exitif(e, NOT_EQUAL);
   emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + integer], 0 */
   word(e, offsetof(UpVal, integer));
   emit(e, 0);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x48, 0x39, 0x88);  /* cmp [rax + sequence], rcx */
+  word(e, offsetof(UpVal, sequence));
   exitif(e, NOT_EQUAL);
 }
 

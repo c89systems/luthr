@@ -180,8 +180,10 @@ l_sinline int luaF_tryloadshared (UpVal *uv, TValue *value) {
   if (before & LUA_CELL_WRITING) return 0;
   __atomic_load(&uv->value.value_, &payload, __ATOMIC_ACQUIRE);
   tag = __atomic_load_n(&uv->value.tt_, __ATOMIC_ACQUIRE);
-  if (__atomic_load_n(&uv->sequence, __ATOMIC_ACQUIRE) != before ||
-      __atomic_load_n(&uv->integer, __ATOMIC_ACQUIRE) != 0) return 0;
+  /* Clearing a packed integer can expose the wide slot while a writer
+  ** owns the sequence. Validate the sequence after observing that mode. */
+  if (__atomic_load_n(&uv->integer, __ATOMIC_ACQUIRE) != 0 ||
+      __atomic_load_n(&uv->sequence, __ATOMIC_ACQUIRE) != before) return 0;
   value->value_ = payload;
   value->tt_ = tag;
   return 1;
