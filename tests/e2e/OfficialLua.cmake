@@ -53,6 +53,9 @@ if(target MATCHES "-linux-musl$")
     message(FATAL_ERROR "Official literals locale guard not found")
   endif()
   file(WRITE "${suite}/literals.lua" "${adjusted}")
+  message(STATUS "Pinned musl: two Portuguese-locale assumption blocks use differential locale E2E coverage")
+endif()
+if(target MATCHES "-(linux-musl|apple-darwin)$")
   # A shell can tail-exec the inner process. Keep the outer shell present
   # so this case tests translation to an exit code, as the suite expects.
   file(READ "${suite}/files.lua" source)
@@ -62,8 +65,10 @@ if(target MATCHES "-linux-musl$")
   if(adjusted STREQUAL source)
     message(FATAL_ERROR "Official nested-shell status fixture not found")
   endif()
+  string(REPLACE [[assert(not x and y == v[2])]]
+    [[assert(not x and y == v[2], v[1] .. ": got " .. tostring(y) .. " " .. tostring(z))]]
+    adjusted "${adjusted}")
   file(WRITE "${suite}/files.lua" "${adjusted}")
-  message(STATUS "Pinned musl: two Portuguese-locale assumption blocks use differential locale E2E coverage")
 endif()
 file(MAKE_DIRECTORY "${suite}/libs/P1")
 foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
