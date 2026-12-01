@@ -1652,7 +1652,7 @@ static void loadstringlength (Emitter *e, unsigned source) {
   emit(e, 0x4d, 0x85, 0xc0);  /* test r8, r8 */
   is_short = branch(e, NONNEGATIVE);
   emit(e, 0x4c, 0x8b, 0x82);  /* mov r8, [rdx + lnglen] */
-  word(e, offsetof(TString, lnglen));
+  word(e, offsetof(TString, u.lnglen));
   linkbranch(e, is_short, e->next);
 }
 

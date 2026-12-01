@@ -31,13 +31,13 @@
 */
 #define MAXSTRTB luaM_limitN(INT_MAX, TString*)
 
-/* Low hash bits select a partition; the remaining bits select its slot. */
+/* Low hash bits select a partition and the remaining bits select a bucket. */
 #define stringtableof(g,h) (&(g)->strt[(h) % LUA_STRING_SHARDS])
-#define stringslot(h,n) lmod((h) / LUA_STRING_SHARDS, (n))
+#define stringbucket(h,n) lmod((h) / LUA_STRING_SHARDS, (n))
 
 struct LuaStringIndex {
   unsigned size;
-  TString *slots[];
+  TString *buckets[];
 };
 
 static size_t indexbytes (unsigned size) {
@@ -48,7 +48,7 @@ static LuaStringIndex *newindex (lua_State *L, unsigned size) {
   LuaStringIndex *image = luaM_alloccontrol(L, indexbytes(size));
   if (image != NULL) {
     image->size = size;
-    memset(image->slots, 0, cast_sizet(size) * sizeof(TString *));
+    memset(image->buckets, 0, cast_sizet(size) * sizeof(TString *));
   }
   return image;
 }
@@ -61,6 +61,15 @@ unsigned luaS_indexsize (const stringtable *table) {
   return __atomic_load_n(&table->index, __ATOMIC_ACQUIRE)->size;
 }
 
+l_sinline TString **bucketfor (LuaStringIndex *index, unsigned hash) {
+  return &index->buckets[stringbucket(hash, index->size)];
+}
+
+l_sinline void linkshort (LuaStringIndex *index, TString *string) {
+  TString **bucket = bucketfor(index, string->hash);
+  __atomic_store_n(&string->u.hnext, *bucket, __ATOMIC_RELEASE);
+  __atomic_store_n(bucket, string, __ATOMIC_RELEASE);
+}
 
 
 /*
@@ -76,23 +85,32 @@ int luaS_eqstr (TString *a, TString *b) {
 
 
 static unsigned hashbytes (const char *str, size_t l, unsigned h) {
+  /* FNV-1a updates let large copies keep hashing across safepoints. */
   for (; l > 0; l--)
-    h ^= ((h<<5) + (h>>2) + cast_byte(str[l - 1]));
+    h = (h ^ cast_byte(str[l - 1])) * UINT32_C(16777619);
   return h;
 }
 
 
+/* MurmurHash3's finalizer distributes the low shard and slot bits. */
+static unsigned finishhash (unsigned h) {
+  h = (h ^ (h >> 16)) * UINT32_C(0x85ebca6b);
+  h = (h ^ (h >> 13)) * UINT32_C(0xc2b2ae35);
+  return h ^ (h >> 16);
+}
+
+
 unsigned luaS_hash (const char *str, size_t l, unsigned seed) {
-  return hashbytes(str, l, seed ^ cast_uint(l));
+  return finishhash(hashbytes(str, l, seed ^ cast_uint(l)));
 }
 
 unsigned luaS_computelonghash (TString *ts) {
   unsigned hash;
   if (__atomic_load_n(&ts->extra, __ATOMIC_RELAXED) & LSTR_ZEROHASH) return 0;
-  lua_assert(ts->shrlen == LSTRREG && ts->lnglen <= LUA_NATIVE_WORK_SLICE);
+  lua_assert(ts->shrlen == LSTRREG && ts->u.lnglen <= LUA_NATIVE_WORK_SLICE);
   /* Both the seed and contents are immutable. Concurrent first users may
   ** compute the same hash without waiting or reading one another's input. */
-  hash = luaS_hash(getlngstr(ts), ts->lnglen, ts->storage.seed);
+  hash = luaS_hash(getlngstr(ts), ts->u.lnglen, ts->storage.seed);
   if (hash == 0) __atomic_fetch_or(&ts->extra, LSTR_ZEROHASH, __ATOMIC_RELAXED);
   else __atomic_store_n(&ts->hash, hash, __ATOMIC_RELAXED);
   return hash;
@@ -104,10 +122,10 @@ void luaS_finishlongstr (TString *ts) {
   unsigned seed = ts->hash;
   lua_assert(ts->tt == LUA_VLNGSTR);
   if (ts->shrlen == LSTRREG) {
-    if (ts->lnglen <= LUA_NATIVE_WORK_SLICE) return;
+    if (ts->u.lnglen <= LUA_NATIVE_WORK_SLICE) return;
     seed = ts->storage.seed;
   }
-  ts->hash = luaS_hash(getlngstr(ts), ts->lnglen, seed);
+  ts->hash = luaS_hash(getlngstr(ts), ts->u.lnglen, seed);
   ts->extra = ts->hash == 0;
 }
 
@@ -116,7 +134,7 @@ void luaS_finishlongstr (TString *ts) {
 ** otherwise the caller has already filled the result in place. */
 void luaS_buildlongstr (lua_State *L, TString *ts, const char *src,
                         unsigned *work) {
-  size_t remaining = ts->lnglen;
+  size_t remaining = ts->u.lnglen;
   char *dest = getlngstr(ts);
   unsigned hash = ts->storage.seed ^ cast_uint(remaining);
   lua_assert(ts->tt == LUA_VLNGSTR && ts->shrlen == LSTRREG && ts->hash == 0);
@@ -134,12 +152,14 @@ void luaS_buildlongstr (lua_State *L, TString *ts, const char *src,
     hash = hashbytes(dest + remaining, chunk, hash);
     luaQ_workn(L, work, chunk);
   }
-  ts->hash = hash;
-  ts->extra = hash == 0;
+  ts->hash = finishhash(hash);
+  ts->extra = ts->hash == 0;
 }
 
 
-/* Retire the old layout after its last optimistic reader leaves. */
+/* The old array remains readable until its last borrower leaves. A reader
+** can follow links altered by the rehash, but it compares complete strings
+** and retries through the authoritative index on a miss. */
 static int resizeindex (lua_State *L, stringtable *tb, unsigned size,
                         int stopped) {
   LuaStringIndex *old, *image;
@@ -156,11 +176,11 @@ static int resizeindex (lua_State *L, stringtable *tb, unsigned size,
   }
   old = tb->index;
   for (i = 0; i < old->size; i++) {
-    TString *string = old->slots[i];
-    if (string != NULL) {
-      unsigned slot = stringslot(string->hash, size);
-      while (image->slots[slot] != NULL) slot = lmod(slot + 1, size);
-      image->slots[slot] = string;
+    TString *string = old->buckets[i];
+    while (string != NULL) {
+      TString *next = string->u.hnext;
+      linkshort(image, string);
+      string = next;
     }
   }
   __atomic_store_n(&tb->index, image, __ATOMIC_RELEASE);
@@ -272,6 +292,7 @@ static void initfixedstr (TString *ts, const char *str, size_t len,
   ts->next = NULL;
   ts->extra = 0;
   ts->hash = luaS_hash(str, len, seed);
+  ts->u.hnext = NULL;
   copyshrstr(ts, str, len);
 }
 
@@ -305,7 +326,7 @@ void luaS_init (lua_State *L) {
 static TString *initlong (lua_State *L, GCObject *object, size_t l) {
   TString *ts = gco2ts(object);
   ts->hash = 0;
-  ts->lnglen = l;
+  ts->u.lnglen = l;
   ts->shrlen = LSTRREG;  /* signals that it is a regular long string */
   ts->storage.seed = G(L)->seed;
   ts->contents = cast_charp(ts) + REGULAR_STRING_HEADER;
@@ -340,7 +361,7 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
   TString *ts = L->task_string;
   GCObject *object;
   /* The stack claim protects the recent result against sweep and transfer. */
-  if (ts != NULL && ts->shrlen == LSTRREG && ts->lnglen == len) {
+  if (ts != NULL && ts->shrlen == LSTRREG && ts->u.lnglen == len) {
     lu_byte flags = __atomic_load_n(&ts->extra, __ATOMIC_RELAXED);
     if (!(flags & LSTR_RECYCLE)) {
       if (memcmp(getlngstr(ts), str, len) == 0) return ts;
@@ -351,7 +372,7 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
     LuaStringCache *cache = L->strcache;
     if (cache != NULL && cache->native_string_epoch == G(L)->strcache_epoch) {
       ts = cache->native_string;
-      if (ts != NULL && ts->lnglen == len) {
+      if (ts != NULL && ts->u.lnglen == len) {
         cache->native_string = NULL;
         return copyrecycled(ts, str, len, fresh);
       }
@@ -383,28 +404,14 @@ void luaS_recyclelongstr (lua_State *L, TString *ts) {
 void luaS_remove (lua_State *L, TString *ts) {
   stringtable *tb = stringtableof(G(L), ts->hash);
   LuaStringIndex *index = tb->index;
-  unsigned size = index->size;
-  unsigned hole = stringslot(ts->hash, size);
-  unsigned slot;
-  while (index->slots[hole] != ts) {
-    lua_assert(index->slots[hole] != NULL);
-    hole = lmod(hole + 1, size);
+  TString **link = bucketfor(index, ts->hash);
+  while (*link != ts) {
+    lua_assert(*link != NULL);
+    link = &(*link)->u.hnext;
   }
-  /* Sweep owns the shard and any optimistic reader joined the weak cutoff.
-  ** Close the hole for every following key whose probe would cross it. */
-  slot = lmod(hole + 1, size);
-  while (index->slots[slot] != NULL) {
-    TString *string = index->slots[slot];
-    unsigned home = stringslot(string->hash, size);
-    if (lmod(slot - home, size) >= lmod(slot - hole, size)) {
-      __atomic_store_n(&index->slots[hole], string, __ATOMIC_RELEASE);
-      hole = slot;
-    }
-    slot = lmod(slot + 1, size);
-  }
-  __atomic_store_n(&index->slots[hole], NULL, __ATOMIC_RELEASE);
+  __atomic_store_n(link, ts->u.hnext, __ATOMIC_RELEASE);
   tb->nuse--;
-  if (size > LUA_STRING_INITIAL_SLOTS && tb->nuse < size / 4 &&
+  if (index->size > LUA_STRING_INITIAL_SLOTS && tb->nuse < index->size / 4 &&
       !__atomic_load_n(&G(L)->shrink_strings, __ATOMIC_RELAXED))
     __atomic_store_n(&G(L)->shrink_strings, 1, __ATOMIC_RELAXED);
 }
@@ -422,40 +429,28 @@ l_sinline int matches (const TString *ts, const char *str, size_t len,
 static TString *tryinterned (lua_State *L, stringtable *tb,
                              const char *str, size_t len, unsigned hash) {
   LuaStringIndex *index;
-  unsigned step, size, slot;
+  TString *ts;
+  unsigned step;
   if (luaC_sweeping(L) || luaW_iscollector(L)) return NULL;
   index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
-  size = index->size;
-  slot = stringslot(hash, size);
-  for (step = 0; step < 8 && step < size; step++) {
-    TString *ts = __atomic_load_n(&index->slots[slot], __ATOMIC_ACQUIRE);
-    if (ts == NULL) return NULL;
+  ts = __atomic_load_n(bucketfor(index, hash), __ATOMIC_ACQUIRE);
+  for (step = 0; ts != NULL && step < 8; step++) {
     if (matches(ts, str, len, hash)) {
       luaC_tracepointer(L, ts);
       return ts;
     }
-    slot = lmod(slot + 1, size);
+    ts = __atomic_load_n(&ts->u.hnext, __ATOMIC_ACQUIRE);
   }
   return NULL;
 }
 
-/* The shard is exclusive through allocation. Recompute the insertion slot
-** afterward so it cannot refer to a retired image across a safepoint. */
-static void insertshort (stringtable *tb, TString *ts) {
-  LuaStringIndex *index = tb->index;
-  unsigned size = index->size;
-  unsigned slot = stringslot(ts->hash, size);
-  while (index->slots[slot] != NULL)
-    slot = lmod(slot + 1, size);
-  __atomic_store_n(&index->slots[slot], ts, __ATOMIC_RELEASE);
-  tb->nuse++;
-}
-
+static TString *tryinsertshort (lua_State *L, stringtable *tb,
+                                 const char *str, size_t len, unsigned hash);
 
 static TString *internshrstr (lua_State *L, const char *str, size_t len) {
   TString *ts;
   global_State *g = G(L);
-  unsigned hash, slot, step, size;
+  unsigned hash, size;
   stringtable *tb;
   LuaStringIndex *index;
   LuaObjectScope access;
@@ -464,30 +459,25 @@ static TString *internshrstr (lua_State *L, const char *str, size_t len) {
   hash = luaS_hash(str, len, g->seed);
   tb = stringtableof(g, hash);
   ts = tryinterned(L, tb, str, len, hash);
+  if (ts == NULL) ts = tryinsertshort(L, tb, str, len, hash);
   if (ts != NULL) return ts;
   luaA_beginlock(L, &tb->access, &access);
   index = tb->index;
   size = index->size;
-  slot = stringslot(hash, size);
-  for (step = 0; step < size; step++) {
-    ts = index->slots[slot];
-    if (ts == NULL) break;
+  for (ts = *bucketfor(index, hash); ts != NULL; ts = ts->u.hnext) {
     if (matches(ts, str, len, hash)) {
       if (isdead(g, ts)) luaC_revive(g, obj2gco(ts));
       luaC_tracepointer(L, ts);
       luaA_end(L, &access);
       return ts;
     }
-    slot = lmod(slot + 1, size);
   }
-  if (tb->nuse >= size - size / 4) {
-    if (size <= MAXSTRTB / 2)
-      resizeindex(L, tb, size * 2, 0);
-    if (l_unlikely(tb->nuse == tb->index->size - 1)) luaM_error(L);
-  }
+  if (tb->nuse >= size - size / 4 && size <= MAXSTRTB / 2)
+    resizeindex(L, tb, size * 2, 0);
   ts = createstrobj(L, sizestrshr(len), LUA_VSHRSTR, hash);
   copyshrstr(ts, str, len);
-  insertshort(tb, ts);
+  linkshort(tb->index, ts);
+  tb->nuse++;
   luaA_end(L, &access);
   return ts;
 }
@@ -530,7 +520,6 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache->epoch = 0;
     cache->pointer.epoch = 0;
     cache->native_string_epoch = 0;
-    cache->results = NULL;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     memset(cache->registry, 0, sizeof(cache->registry));
     memset(cache->chunks, 0, sizeof(cache->chunks));
@@ -596,59 +585,48 @@ TString *luaS_cachelstr (lua_State *L, const char *str, size_t len) {
   return result;
 }
 
-/* Retain recurring fingerprints until distinct results fill the history.
-** A saturated history can be cleared without visiting any string objects. */
-static int recentresult (lua_State *L, unsigned hash) {
-  LuaResultHistory *history = L->strcache->results;
-  unsigned fingerprint = hash | 1u;
-  unsigned home = lmod(hash ^ (hash >> 16), LUA_RESULT_HISTORY);
-  unsigned slot = home;
-  if (history == NULL) {
-    history = cast(LuaResultHistory *, luaM_tryalloc(L, sizeof(*history)));
-    if (history == NULL) return 1;  /* use interning if the cache cannot grow */
-    if (L->strcache == NULL) {  /* backing allocator admission can park */
-      luaM_free(L, history);
-      return 1;
+/* A cached allocation cannot refill or resize the index. Recheck the
+** probe under the shard lock so two producers agree on one object. */
+static TString *tryinsertshort (lua_State *L, stringtable *tb,
+                                 const char *str, size_t len, unsigned hash) {
+  LuaStringIndex *index;
+  TString *entry, *result = NULL;
+  unsigned step;
+  int reservation;
+  if (luaW_iscollector(L)) return NULL;
+  reservation = luaA_trylock(L, &tb->access);
+  if (reservation == 0) return NULL;
+  index = tb->index;
+  entry = *bucketfor(index, hash);
+  for (step = 0; entry != NULL && step < 8; step++, entry = entry->u.hnext) {
+    if (matches(entry, str, len, hash)) {
+      result = entry;
+      if (isdead(G(L), result)) luaC_revive(G(L), obj2gco(result));
+      luaC_tracepointer(L, result);
+      break;
     }
-    memset(history, 0, sizeof(*history));
-    L->strcache->results = history;
   }
-  while (history->hashes[slot] != 0) {
-    if (history->hashes[slot] == fingerprint) return 1;
-    slot = lmod(slot + 1, LUA_RESULT_HISTORY);
+  if (entry == NULL && tb->nuse < index->size - index->size / 4) {
+    result = luaC_tryshortstring(L, sizestrshr(len));
+    if (result != NULL) {
+      result->hash = hash;
+      copyshrstr(result, str, len);
+      linkshort(index, result);
+      tb->nuse++;
+    }
   }
-  if (history->count == (LUA_RESULT_HISTORY * 3) / 4) {
-    memset(history, 0, sizeof(*history));
-    slot = home;
-  }
-  history->hashes[slot] = fingerprint;
-  history->count++;
-  return 0;
-}
-
-static TString *resultshort (GCObject *object, const char *str, size_t len,
-                              unsigned hash) {
-  TString *result = gco2ts(object);
-  result->hash = hash;
-  if (hash == 0) result->extra |= LSTR_ZEROHASH;
-  copyshrstr(result, str, len);
+  luaA_endlock(L, &tb->access, reservation);
   return result;
 }
 
-TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
+/* A result can borrow or insert a canonical short string before needing
+** the ordinary call frame for an allocation or index refill. */
+static TString *tryresultshort (lua_State *L, const char *str, size_t len) {
   global_State *g = G(L);
-  GCObject *object;
+  stringtable *tb;
   TString *result;
   unsigned hash, set;
   uintptr_t *row;
-  if (len > LUAI_MAXSHORTLEN) {
-    lua_assert(len <= LUA_NATIVE_WORK_SLICE);
-    object = luaC_tryresultstring(L, sizestrreg(len));
-    if (object == NULL) return NULL;
-    result = initlong(L, object, len);
-    memcpy(getlngstr(result), str, len);
-    return result;
-  }
   if (len <= 1) return luaS_trycachedshort(L, str, len);
   set = shortstringset(str, len);
   row = L->strcache != NULL ? stringcacherow(L, set) : NULL;
@@ -657,65 +635,30 @@ TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
     return result;
   }
   hash = luaS_hash(str, len, g->seed);
-  result = tryinterned(L, stringtableof(g, hash), str, len, hash);
-  if (result != NULL) {
-    if (row != NULL) rememberstring(L, set, result, 1);
-    return result;
-  }
-  /* Recurring captures use the ordinary path to enter the intern table.
-  ** The history must already exist for this check to stay non-allocating. */
-  if (row == NULL || L->strcache->results == NULL || recentresult(L, hash))
-    return NULL;
-  object = luaC_tryresultstring(L, sizestrshr(len));
-  return object != NULL ? resultshort(object, str, len, hash) : NULL;
+  tb = stringtableof(g, hash);
+  result = tryinsertshort(L, tb, str, len, hash);
+  if (result == NULL) result = tryinterned(L, tb, str, len, hash);
+  if (result != NULL && row != NULL) rememberstring(L, set, result, 1);
+  return result;
+}
+
+TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
+  GCObject *object;
+  TString *result;
+  if (len <= LUAI_MAXSHORTLEN) return tryresultshort(L, str, len);
+  lua_assert(len <= LUA_NATIVE_WORK_SLICE);
+  object = luaC_tryresultstring(L, sizestrreg(len));
+  if (object == NULL) return NULL;
+  result = initlong(L, object, len);
+  memcpy(getlngstr(result), str, len);
+  return result;
 }
 
 /* The caller owns the arguments until it publishes the result. Use only
 ** existing allocation capacity, so construction cannot park or throw. */
 TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len) {
-  GCObject *object;
   if (len > LUAI_MAXSHORTLEN) return luaS_trylongstr(L, str, len, NULL);
-  if (len <= 1 || !luaC_tracing(L)) {
-    TString *cached = luaS_trycachedshort(L, str, len);
-    if (cached != NULL) return cached;
-  }
-  /* Standalone stacks can publish directly into an enrolled cache page.
-  ** Scheduled tasks retain their nursery allocation path. */
-  object = L->task_owner != NULL ? luaC_trytaskstring(L, sizestrshr(len), 0)
-                                 : luaC_tryresultstring(L, sizestrshr(len));
-  if (object == NULL) return NULL;
-  return resultshort(object, str, len, luaS_hash(str, len, G(L)->seed));
-}
-
-/* Fresh library results compare by contents. Short keys are canonicalized
-** on insertion. A repeated result can enter the interned string cache. */
-TString *luaS_resultlstr (lua_State *L, const char *str, size_t len) {
-  global_State *g = G(L);
-  TString *result;
-  uintptr_t *row;
-  unsigned hash, set;
-  if (len > LUAI_MAXSHORTLEN) return copylong(L, str, len, 1);
-  if (len <= 1) return internshrstr(L, str, len);
-  set = shortstringset(str, len);
-  row = stringcacherow(L, set);
-  if (row != NULL && (result = cachedbytes(row, str, len)) != NULL) {
-    luaC_tracepointer(L, result);
-    return result;
-  }
-  hash = luaS_hash(str, len, g->seed);
-  if (row == NULL || recentresult(L, hash))
-    result = internshrstr(L, str, len);
-  else {
-    result = tryinterned(L, stringtableof(g, hash), str, len, hash);
-    if (result == NULL) {
-      /* The regular value tag still compares by contents. The bytes use
-      ** the compact short layout and the hash is already available. */
-      return resultshort(luaC_newresultstring(L, sizestrshr(len)),
-                         str, len, hash);
-    }
-  }
-  rememberstring(L, set, result, memchr(getshrstr(result), '\0', len) != NULL);
-  return result;
+  return tryresultshort(L, str, len);
 }
 
 l_sinline TString *cachedname (const uintptr_t *row, const char *str,
@@ -828,7 +771,7 @@ TString *luaS_newextlstr (lua_State *L,
     ne.ts->ud = ud;
   }
   ne.ts->shrlen = ne.kind;
-  ne.ts->lnglen = len;
+  ne.ts->u.lnglen = len;
   ne.ts->contents = cast_charp(s);
   luaS_finishlongstr(ne.ts);
   return ne.ts;

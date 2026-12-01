@@ -61,7 +61,7 @@ static void freeobj (lua_State *L, GCObject *o) {
       TString *ts = gco2ts(o);
       if (ts->shrlen == LSTRMEM)
         luaAL_freeexternal(L, ts->storage.falloc, ts->ud, ts->contents,
-                          ts->lnglen + 1);
+                          ts->u.lnglen + 1);
       luaM_freemem(L, ts, luaS_size(ts));
       break;
     }

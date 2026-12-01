@@ -430,7 +430,10 @@ typedef struct __attribute__((aligned(8))) TString {
   lu_byte extra;  /* reserved short string or long-string flags */
   ls_byte shrlen;  /* inline length, or a negative layout kind */
   unsigned int hash;
-  size_t lnglen;  /* length for long strings */
+  union {
+    size_t lnglen;
+    struct TString *hnext;  /* next short string in the intern bucket */
+  } u;
   char *contents;  /* pointer to content in long strings */
   union {
     lua_Alloc falloc;  /* deallocation function for external strings */
@@ -456,14 +459,14 @@ typedef struct __attribute__((aligned(8))) TString {
 
 /* get string length from 'TString *ts' */
 #define tsslen(ts)  \
-	(strisshr(ts) ? cast_sizet((ts)->shrlen) : (ts)->lnglen)
+	(strisshr(ts) ? cast_sizet((ts)->shrlen) : (ts)->u.lnglen)
 
 /*
 ** Get string and length */
 #define getlstr(ts, len)  \
 	(strisshr(ts) \
 	? (cast_void((len) = cast_sizet((ts)->shrlen)), rawgetshrstr(ts)) \
-	: (cast_void((len) = (ts)->lnglen), (ts)->contents))
+	: (cast_void((len) = (ts)->u.lnglen), (ts)->contents))
 
 /* }================================================================== */
 

@@ -246,7 +246,9 @@ static int finishready (lua_State *L) {
   LuaSweepPlan *plan = &g->sweep_plan;
   if (!luaC_sweeping(L) || plan->phase != SWEEP_DONE) return SWEEP_NO_MAINTENANCE;
   lua_assert(plan->busy == 0);
-  if (!g->gcemergency &&
+  /* Keep the intern capacity through minor cycles. A following full sweep
+  ** can trim it after confirming that the old generation has released it. */
+  if (plan->kind != SWEEP_YOUNG && !g->gcemergency &&
       __atomic_load_n(&g->shrink_strings, __ATOMIC_RELAXED))
     return SWEEP_RESIZE_STRINGS;
   return publishfinish(L) ? SWEEP_DRAIN_FINALIZERS : SWEEP_NO_MAINTENANCE;

@@ -83,7 +83,6 @@ LUAI_FUNC Udata *luaS_trytaskudata (lua_State *L, size_t s,
                                     unsigned short nuvalue);
 LUAI_FUNC TString *luaS_newlstr (lua_State *L, const char *str, size_t l);
 LUAI_FUNC TString *luaS_cachelstr (lua_State *L, const char *str, size_t len);
-LUAI_FUNC TString *luaS_resultlstr (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_trycachedshort (lua_State *L, const char *str, size_t len);
 /* A managed matcher can reuse or allocate a capture without parking. */
@@ -104,7 +103,7 @@ LUAI_FUNC TString *luaS_normstr (lua_State *L, TString *ts);
 
 l_sinline size_t luaS_size (const TString *ts) {
   return strisshr(ts) ? sizestrshr(cast_uint(ts->shrlen))
-                      : luaS_sizelngstr(ts->lnglen, ts->shrlen);
+                      : luaS_sizelngstr(ts->u.lnglen, ts->shrlen);
 }
 
 #endif

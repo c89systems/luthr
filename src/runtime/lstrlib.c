@@ -71,7 +71,7 @@ static void addstring (lua_State *L, unsigned *work, luaL_Buffer *b,
 
 /* The caller owns the stack and checks collection after publishing results. */
 static void pushownedshortstring (lua_State *L, const char *src, size_t len) {
-  TString *ts = luaS_resultlstr(L, src, len);
+  TString *ts = luaS_cachelstr(L, src, len);
   setsvalue2s(L, L->top.p, ts);
   api_incr_top(L);
 }
@@ -209,7 +209,7 @@ static void pushresult (lua_State *L, StringResult *result, size_t len,
     luaS_buildlongstr(L, string, NULL, work);
   }
   lua_lock(L);
-  if (string == NULL) string = luaS_resultlstr(L, result->small, len);
+  if (string == NULL) string = luaS_cachelstr(L, result->small, len);
   setsvalue2s(L, L->top.p, string);
   api_incr_top(L);
   luaC_checkGC(L);
@@ -2189,7 +2189,7 @@ int luaB_leafformat (lua_State *L, StkId func, int nargs, TValue *value,
     return 1;
   }
   if (luaD_beginleafresult(L, func, nargs, wanted, at) == NULL) return -1;
-  ts = luaS_resultlstr(L, result, used);
+  ts = luaS_cachelstr(L, result, used);
   setsvalue2s(L, L->top.p, ts);
   api_incr_top(L);
   luaC_checkGC(L);
@@ -3091,7 +3091,7 @@ int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
   }
   for (i = 0; i < n; ++i) {
     if (slices[i].bytes != NULL) {
-      TString *ts = luaS_resultlstr(L, slices[i].bytes, slices[i].length);
+      TString *ts = luaS_cachelstr(L, slices[i].bytes, slices[i].length);
       setsvalue2s(L, L->top.p, ts);
       api_incr_top(L);
     }

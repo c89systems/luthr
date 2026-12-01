@@ -781,9 +781,13 @@ static unsigned string_slots(lua_State *L) {
   return count;
 }
 
-static void sweep_string_index(lua_State *L) {
+static void sweep_string_index(lua_State *L, int generational) {
   unsigned i, grown, shrunk;
   char name[32];
+  if (generational) {
+    lua_gc(L, LUA_GCGEN);
+    lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+  }
   lua_gc(L, LUA_GCSTOP);
   lua_createtable(L, 4096, 0);
   for (i = 1; i <= 4096; i++) {
@@ -795,6 +799,16 @@ static void sweep_string_index(lua_State *L) {
   require(grown >= 4096);
   lua_pop(L, 1);
   lua_gc(L, LUA_GCRESTART);
+  if (generational) {
+    uint64_t minor = G(L)->minor_completed;
+    for (i = 0; i < 32 && G(L)->minor_completed == minor; i++)
+      lua_gc(L, LUA_GCSTEP, 0);
+    require(G(L)->minor_completed > minor);
+    require(string_slots(L) == grown);
+    require(lua_gc(L, LUA_GCCOLLECT) == 0);
+    require(string_slots(L) < grown / 4);
+    return;
+  }
   lua_lock(L);
   G(L)->pacer.goal = MAX_LMEM;
   luaE_setdebt(G(L), 0);
@@ -991,8 +1005,9 @@ int main(int argc, char **argv) {
     reachable_finalizers(L, strcmp(argv[1], "late_finalizer") == 0);
     goto done;
   }
-  if (strcmp(argv[1], "shrink_strings") == 0) {
-    sweep_string_index(L);
+  if (strcmp(argv[1], "shrink_strings") == 0 ||
+      strcmp(argv[1], "shrink_strings_generational") == 0) {
+    sweep_string_index(L, strcmp(argv[1], "shrink_strings_generational") == 0);
     goto done;
   }
   if (strncmp(argv[1], "handoff_", 8) == 0) {

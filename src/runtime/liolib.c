@@ -647,7 +647,7 @@ static int readiterline (lua_State *L, FILE *f) {
   if (c == 0)
     luaL_pushstringresult(&b);
   else if (c == '\n' || len != 0) {
-    TString *line = luaS_resultlstr(L, b.init.b, len);
+    TString *line = luaS_cachelstr(L, b.init.b, len);
     setsvalue2s(L, L->top.p, line);
     api_incr_top(L);
     luaC_checkGC(L);

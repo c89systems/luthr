@@ -1166,7 +1166,7 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
           else {
             TString *string = gco2ts(object);
             lua_assert(object->tt == LUA_VLNGSTR && (string->extra & LSTR_TASKPAGE));
-            bytes += string->shrlen == LSTRREG ? sizestrreg(string->lnglen)
+            bytes += string->shrlen == LSTRREG ? sizestrreg(string->u.lnglen)
                                              : luaS_size(string);
           }
           if (last == NULL) last = block;

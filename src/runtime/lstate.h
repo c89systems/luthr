@@ -147,13 +147,6 @@ struct lua_longjmp;  /* defined in ldo.c */
 #define STRCACHE_M              2
 #endif
 
-enum { LUA_RESULT_HISTORY = 256 };
-
-typedef struct LuaResultHistory {
-  unsigned hashes[LUA_RESULT_HISTORY];
-  unsigned count;
-} LuaResultHistory;
-
 enum { LUA_FIELD_HINTS = 8 };
 enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
 
@@ -204,7 +197,6 @@ typedef struct LuaStringCache {
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
   LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaPointerRead pointer;
-  LuaResultHistory *results;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */

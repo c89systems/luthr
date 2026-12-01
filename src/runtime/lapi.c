@@ -1023,7 +1023,7 @@ static __attribute__((noinline)) const char *pushlstringlocked (
     lua_State *L, const char *s, size_t len, int replacebuffer) {
   TString *ts;
   lua_lock(L);
-  ts = replacebuffer ? luaS_resultlstr(L, s, len) : luaS_cachelstr(L, s, len);
+  ts = luaS_cachelstr(L, s, len);
   setsvalue2s(L, L->top.p - replacebuffer, ts);
   if (!replacebuffer) api_incr_top(L);
   luaC_checkGC(L);

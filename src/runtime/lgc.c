@@ -539,6 +539,23 @@ GCObject *luaC_tryresultstring (lua_State *L, size_t size) {
   return object;
 }
 
+TString *luaC_tryshortstring (lua_State *L, size_t size) {
+#if !defined(HARDMEMTESTS)
+  GCObject *object = luaM_trycachedbytes(L, size);
+  if (object != NULL) {
+    setmarked(object, luaC_newmark(G(L)));
+    object->tt = LUA_VSHRSTR;
+    object->next = NULL;
+    gco2ts(object)->extra = 0;
+    publishobjects(L, object, object, luaC_alloclink(object), 0);
+    return gco2ts(object);
+  }
+#else
+  UNUSED(L); UNUSED(size);
+#endif
+  return NULL;
+}
+
 GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill) {
   GCObject *object;
   int owned;
@@ -3999,7 +4016,6 @@ static int joinminor (lua_State *L, uint64_t *request, int basic) {
       if (basic &&
           __atomic_load_n(&g->young_work, __ATOMIC_ACQUIRE) == 0 &&
           !__atomic_load_n(&g->barrier_ready, __ATOMIC_ACQUIRE) &&
-          !__atomic_load_n(&g->shrink_strings, __ATOMIC_RELAXED) &&
           !luaC_tracing(L) && !luaC_sweeping(L) && !luaW_stopped(&g->world)) {
         luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
         return 0;

@@ -529,6 +529,33 @@ do
 end
 
 do
+  local function pointer(value) return string.format('%p', value) end
+  local originals = {}
+  for i = 0, 63 do
+    local part = string.char(i, 91, 117, 6, 202)
+    local original = part:rep(6)
+    local expected = pointer(original)
+    assert(pointer(part:rep(6)) == expected)
+    assert(pointer(string.pack('c30', original)) == expected)
+    assert(pointer((original .. '!'):match('^(.*)!$')) == expected)
+    local unpacked, nextpos = string.unpack('c30', original .. '!')
+    assert(pointer(unpacked) == expected and nextpos == 31)
+    originals[i + 1] = original
+    collectgarbage('step', 1)
+  end
+  collectgarbage('collect')
+  for i = 0, 63 do
+    local reconstructed = string.char(i, 91, 117, 6, 202):rep(6)
+    assert(pointer(reconstructed) == pointer(originals[i + 1]))
+  end
+
+  local streamed = ('ab\0c'):rep(640)
+  local half = ('ab\0c'):rep(320)
+  local joined = half .. half
+  assert(streamed == joined and ({[streamed] = true})[joined])
+end
+
+do
   local function unless_remainder(value)
     if value % 8 == 3 then error(value, 0) end
     return value

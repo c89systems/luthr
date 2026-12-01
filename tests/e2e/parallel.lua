@@ -47,6 +47,20 @@ local workloads={
     for i=1,n do sum=sum+i end
     return sum
   end,
+  short_string_identity=function(id)
+    local retained, sum={},0
+    for i=1,n do
+      local value=string.pack('<I4c2',i,'\0x')
+      local again=string.pack('<I4c2',i,'\0x')
+      assert(string.format('%p',value)==string.format('%p',again))
+      retained[i]=value
+      assert(#string.pack('<I4I4',i,id)==8)
+      sum=sum+i
+      if (i+id)%41==0 then collectgarbage('step',0) end
+    end
+    shared[id]=retained
+    return sum
+  end,
   independent_tables=function()
     local rows={}
     for i=1,n do rows[i]={key=i,value=i*2} end
@@ -366,6 +380,14 @@ local function verify()
     for i=1,n do assert(fields['field_'..i]==i) end
   elseif kind=='calendar_records' then
     for id=1,tasks do checkdate(shared[id],id%60) end
+  elseif kind=='short_string_identity' then
+    collectgarbage('collect')
+    for i=1,n do
+      local expected=string.format('%p',string.pack('<I4c2',i,'\0x'))
+      for id=1,tasks do
+        assert(string.format('%p',shared[id][i])==expected)
+      end
+    end
   elseif kind=='small_shared_arrays' then
     for id=1,tasks do
       local rows=shared[id]
