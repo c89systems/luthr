@@ -29,6 +29,11 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #else
 #define LUA_PORTABLE_INTEGER_LOOPS 0
 #endif
+#if defined(__arm__) && LUA_PORTABLE_INTEGER_LOOPS && !defined(HARDSTACKTESTS)
+#define LUA_PORTABLE_NATIVE_LOOPS 1
+#else
+#define LUA_PORTABLE_NATIVE_LOOPS 0
+#endif
 #if defined(__APPLE__) && defined(__aarch64__) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
 #define LUA_PORTABLE_FLOAT_PLAN 1
 #else
@@ -66,7 +71,7 @@ enum {
   LUA_LOOP_INTEGERS = 1u << 8, LUA_LOOP_FLOATS = 1u << 9,
   LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
   LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
-  LUA_LOOP_CAPTURE = 1u << 12
+  LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 #if LUA_PORTABLE_CALLBACK_PLAN
@@ -105,6 +110,10 @@ LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
 #if LUA_PORTABLE_FIELD_LOOPS
 LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
+#endif
+#if LUA_PORTABLE_NATIVE_LOOPS
+LUAI_FUNC unsigned luaJ_nativecallloop (LuaLoopFrame *);
+LUAI_FUNC int luaV_loopclosure (lua_State *L, Proto *p, StkId dst);
 #endif
 
 struct LuaRecordFill;

@@ -10,6 +10,106 @@
 #include "lmem.h"
 #include "ltask.h"
 
+#if LUA_PORTABLE_NATIVE_LOOPS
+/* Lua registers are the live image at every side exit. The shared native
+** call machinery publishes each C frame and reclaims the short ticket
+** after it returns. A C call can move the stack, so never retain a slot
+** address across it. */
+luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
+  lua_State *L = frame->thread;
+  LClosure *closure = frame->closure;
+  Proto *p = closure->p;
+  unsigned offset = 0;
+  if (frame->call->u.l.captures != 0 || L->policy != NULL ||
+      luaTK_hasstops(L) || luaC_tracing(L)) return 0;
+  while (L->poll_remaining > 1) {
+    Instruction ins = frame->entry[offset];
+    OpCode op = GET_OPCODE(ins);
+    StkId base = frame->base, dst = base + GETARG_A(ins);
+    unsigned words = 1;
+    switch (op) {
+      case OP_MOVE:
+        setobjs2s(L, dst, base + GETARG_B(ins));
+        break;
+      case OP_LOADI:
+        setivalue(s2v(dst), GETARG_sBx(ins));
+        break;
+      case OP_LOADF:
+        setfltvalue(s2v(dst), cast_num(GETARG_sBx(ins)));
+        break;
+      case OP_LOADTRUE:
+        setbtvalue(s2v(dst));
+        break;
+      case OP_LOADFALSE:
+        setbfvalue(s2v(dst));
+        break;
+      case OP_LOADK:
+        setobj2s(L, dst, p->k + GETARG_Bx(ins));
+        break;
+      case OP_GETUPVAL:
+        if (!readcapture(L, closure, s2v(dst), GETARG_B(ins))) return offset;
+        break;
+      case OP_GETTABUP:
+        if (!readcapturedfield(L, closure, s2v(dst), ins)) return offset;
+        break;
+      case OP_GETFIELD:
+        if (!getfield(L, s2v(dst), s2v(base + GETARG_B(ins)),
+                      p->k + GETARG_C(ins))) return offset;
+        break;
+      case OP_CLOSURE:
+        if (!luaV_loopclosure(L, p->p[GETARG_Bx(ins)], dst)) return offset;
+        break;
+      case OP_CALL: {
+        int completed;
+        if (gethookmask(L)) return offset;
+        if (GETARG_B(ins) != 0 && GETARG_C(ins) == 1)
+          completed = luaD_tryloopcall(frame, dst, offset, NULL);
+        else completed = luaD_tryloopresults(frame, dst, offset, NULL);
+        if (completed == 0) return offset;
+        ++offset;  /* the helper charged the call */
+        if (completed < 0 || gethookmask(L) || frame->call->u.l.captures != 0)
+          return offset;
+        continue;
+      }
+      case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
+      case OP_ADDK: case OP_SUBK: case OP_MULK: {
+        const TValue *left = s2v(base + GETARG_B(ins));
+        lua_Integer a, b;
+        if (!ttisinteger(left)) return offset;
+        a = ivalue(left);
+        if (op == OP_ADDI) b = GETARG_sC(ins);
+        else {
+          const TValue *right = op == OP_ADDK || op == OP_SUBK || op == OP_MULK
+            ? p->k + GETARG_C(ins) : s2v(base + GETARG_C(ins));
+          if (!ttisinteger(right)) return offset;
+          b = ivalue(right);
+        }
+        setivalue(s2v(dst), (op == OP_MUL || op == OP_MULK) ? intop(*, a, b) :
+          (op == OP_SUB || op == OP_SUBK) ? intop(-, a, b) : intop(+, a, b));
+        words = 2;  /* skip the metamethod instruction */
+        break;
+      }
+      case OP_FORLOOP: {
+        lua_Unsigned count;
+        if (gethookmask(L) || !ttisinteger(s2v(dst)) ||
+            !ttisinteger(s2v(dst + 1)) || !ttisinteger(s2v(dst + 2))) return offset;
+        count = l_castS2U(ivalue(s2v(dst)));
+        --L->poll_remaining;
+        if (count == 0) return offset + 1;
+        chgivalue(s2v(dst), l_castU2S(count - 1));
+        chgivalue(s2v(dst + 2), intop(+, ivalue(s2v(dst + 2)), ivalue(s2v(dst + 1))));
+        offset = 0;
+        continue;
+      }
+      default: lua_assert(0); return offset;
+    }
+    --L->poll_remaining;
+    offset += words;
+  }
+  return offset;
+}
+#endif
+
 #if LUA_PORTABLE_NUMERIC_LOOPS
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
 _Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,

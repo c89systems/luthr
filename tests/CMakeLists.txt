@@ -132,7 +132,11 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
   if(NOT luthr_native_loops AND case MATCHES "^native_loop_")
-    continue()
+    if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+            LUTHR_ARCH STREQUAL "armhf" AND
+            case MATCHES "^native_loop_(calls|result)_"))
+      continue()
+    endif()
   endif()
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})
   set_tests_properties(scheduler_${case}

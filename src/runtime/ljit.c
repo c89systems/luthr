@@ -154,6 +154,29 @@ static int methodcalls (const Proto *p, int start, int end) {
   return methods != 0;
 }
 
+#if LUA_PORTABLE_NATIVE_LOOPS
+/* The preceding verifier checked every operand and original instruction
+** boundary. Between native calls the portable executor permits only
+** bounded reads and register writes. */
+static int nativecallloopvalid (const Instruction *body, const Instruction *end) {
+  while (body < end) {
+    switch (GET_OPCODE(*body++)) {
+      case OP_MOVE: case OP_LOADI: case OP_LOADK: case OP_LOADF:
+      case OP_LOADTRUE: case OP_LOADFALSE:
+      case OP_GETUPVAL: case OP_GETTABUP: case OP_GETFIELD:
+      case OP_CLOSURE: case OP_CALL:
+        break;
+      case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
+      case OP_ADDK: case OP_SUBK: case OP_MULK:
+        body++;  /* verifier checked the arithmetic fallback */
+        break;
+      default: return 0;
+    }
+  }
+  return 1;
+}
+#endif
+
 /* A straight-line body keeps its real Lua registers and exits at the next
 ** original instruction on a failed guard. A loop can run in a frame that
 ** has captures when none of its instructions access the captured slots. */
@@ -216,6 +239,13 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
         break;
+#if LUA_PORTABLE_NATIVE_LOOPS
+      case OP_CLOSURE: {
+        int child = GETARG_Bx(ins);
+        if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return -1;
+        break;
+      }
+#endif
       case OP_MOVE: case OP_UNM:
         if (GETARG_B(ins) >= p->maxstacksize) return -1;
         computes |= op == OP_UNM;
@@ -351,6 +381,16 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
+#if LUA_PORTABLE_NATIVE_LOOPS
+  if (calls != 0 && targets == 0 && receiver < 0 && stackonly &&
+      nativecallloopvalid(p->code + start, p->code + end)) {
+    if (flags != NULL)
+      *flags = LUA_LOOP_BOUNDED | LUA_LOOP_NATIVE_CALLS |
+        (storage ? 0 : LUA_LOOP_STACK_ONLY);
+    if (dispatch != NULL) *dispatch = loopdispatch;
+    return start;
+  }
+#endif
   if (!NATIVE_LOOPS || flags != NULL) {
     unsigned plan;
     if (flags == NULL) flags = &plan;
@@ -687,6 +727,10 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if LUA_PORTABLE_FIELD_LOOPS
     else if (flags == LUA_LOOP_FIELDS)
       sites[count - 1].entry = cast(uintptr_t, luaJ_fieldloop);
+#endif
+#if LUA_PORTABLE_NATIVE_LOOPS
+    else if (flags & LUA_LOOP_NATIVE_CALLS)
+      sites[count - 1].entry = cast(uintptr_t, luaJ_nativecallloop);
 #endif
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
     else if (flags == LUA_LOOP_LITERAL)

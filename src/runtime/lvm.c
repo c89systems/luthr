@@ -926,7 +926,7 @@ lua_Integer luaV_shiftl (lua_Integer x, lua_Integer y) {
 ** Reuse an immutable closure from the current tracing cohort.
 ** A cache hit cannot allocate, park or raise an error.
 */
-static LClosure *cachedclosure (lua_State *L, Proto *p) {
+static LUA_ARM_FORCE_INLINE LClosure *cachedclosure (lua_State *L, Proto *p) {
   /* Lua permits reusing indistinguishable functions. A zero-capture closure
   ** is immutable, so independent executions can share it. The cache is weak:
   ** a new tracing cohort invalidates it BEFORE any previous object can retire.
@@ -943,6 +943,15 @@ static LClosure *cachedclosure (lua_State *L, Proto *p) {
   }
   return NULL;
 }
+#if LUA_PORTABLE_NATIVE_LOOPS
+luaAT_entry(, int, luaV_loopclosure,
+            (lua_State *L, Proto *p, StkId dst), (L, p, dst)) {
+  LClosure *closure = cachedclosure(L, p);
+  if (closure == NULL) return 0;
+  setclLvalue2s(L, dst, closure);
+  return 1;
+}
+#endif
 /* Allocate a closure and initialize its captures. */
 static void pushclosure (lua_State *L, Proto *p, LClosure *enclosing, StkId base,
                          StkId ra) {

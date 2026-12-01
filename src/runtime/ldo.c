@@ -1232,7 +1232,7 @@ static __attribute__((noinline)) NativeStackContext *initialloopcontext (
   return context;
 }
 
-l_sinline NativeStackContext *loopcallcontext (LuaLoopFrame *frame, StkId top) {
+l_sinline LUA_ARM_INLINE NativeStackContext *loopcallcontext (LuaLoopFrame *frame, StkId top) {
   lua_State *L = frame->thread;
   NativeStackContext *context = frame->detached;
   if (L->stack_last.p - top <= LUA_MINSTACK ||
@@ -1290,7 +1290,7 @@ l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
   clearloopregisters(L, caller);
 }
 
-l_sinline void leaveloopstack (LuaLoopFrame *frame) {
+l_sinline LUA_ARM_INLINE void leaveloopstack (LuaLoopFrame *frame) {
   lua_State *L = frame->thread;
   if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
   else luaX_leavesharedread(L);
@@ -1303,7 +1303,7 @@ void luaD_leaveloopstack (LuaLoopFrame *frame) {
 /* Loops that only touch registers, captures and immutable data join the
 ** preferred carrier's short claim. A full stack borrower fences and joins
 ** that claim. Loops that read table storage still announce their epoch. */
-l_sinline int retainloopstack (LuaLoopFrame *frame) {
+l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame) {
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
   frame->stack_ticket = frame->stack_only &&
@@ -1440,8 +1440,9 @@ static int tryloopyield (LuaLoopFrame *frame, StkId func, StkId top,
   return -1;
 }
 
-int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
-                       LuaArgumentPublisher publish) {
+luaAT_entry(, int, luaD_tryloopcall,
+            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
+            (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
   StkId top = func + GETARG_B(*at);
   NativeStackContext *context;
@@ -1458,8 +1459,9 @@ int luaD_tryloopcall (LuaLoopFrame *frame, StkId func, unsigned offset,
   return callloopnative(frame, context, func, top, at, 1, 0, publish, 0);
 }
 
-int luaD_tryloopresults (LuaLoopFrame *frame, StkId func, unsigned offset,
-                          LuaArgumentPublisher publish) {
+luaAT_entry(, int, luaD_tryloopresults,
+            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
+            (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
   lua_State *L = frame->thread;
   unsigned inputs = GETARG_B(*at), results = GETARG_C(*at);

@@ -213,6 +213,26 @@ do
 end
 
 do
+  local operation={call=native.callback}
+  local closed=0
+  local function changed(call,value) return call(value)+1 end
+  local function apply(value)
+    if value==32 then _G.native_loop_published=operation end
+    if value==64 then
+      local scope=setmetatable({}, {__close=function() closed=closed+1 end})
+      assert(native.frame(scope,function() return 0 end,4096)==0)
+      operation.call=changed
+      return value+0.5
+    end
+    return value
+  end
+  local sum=0
+  for i=1,128 do sum=sum+operation.call(apply,i) end
+  _G.native_loop_published=nil
+  assert(sum==128*129//2+64.5 and closed==1)
+end
+
+do
   local calls, total=0,0
   local function accumulate(delta)
     calls=calls+1
