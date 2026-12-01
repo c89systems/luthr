@@ -1838,6 +1838,13 @@ static unsigned callfieldprojection (const Proto *p, int pc) {
            ? LUA_CALL_FUNCTION_FIELD : 0;
 }
 
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+int luaV_callprojectsfield (const Proto *p, int pc) {
+  return pc + 1 < p->sizecode && p->dispatch[pc + 1].opcode == OP_GETFIELD &&
+         callfieldprojection(p, pc) != 0;
+}
+#endif
+
 /* Both arithmetic operands and the store must use uncaptured registers.
 ** Keep every instruction independently dispatchable for side entries and
 ** leave the entire expression to the interpreter when a guard fails. */

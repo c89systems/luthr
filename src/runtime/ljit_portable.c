@@ -661,6 +661,11 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   uint32_t bit;
   NumericLoop plan;
   NumericLoopOp *op;
+#if LUA_PORTABLE_NATIVE_LOOPS
+  /* A forwarding loop can use either executor, depending on its callee. */
+  if ((site->flags & LUA_LOOP_NATIVE_CALLS) && ttislcf(source))
+    return luaJ_nativecallloop(frame);
+#endif
   if (frame->call->u.l.captures != 0 || L->policy != NULL ||
       luaTK_hasstops(L) || luaC_tracing(L) ||
       !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 2)) ||
