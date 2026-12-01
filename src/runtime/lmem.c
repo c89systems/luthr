@@ -400,7 +400,9 @@ void luaM_enrollsweep (lua_State *L, LuaAllocPage *page, uint64_t epoch) {
   global_State *g = G(L);
   pthread_mutex_t *mutex = poolmutex(g, page->pool);
   luaX_checksync(pthread_mutex_lock(mutex));
-  tracksweep(g, page);
+  /* Slot publishers sample the epoch before taking this lock. The links
+  ** are authoritative when two publishers observed an earlier zero. */
+  if (page->sweep_previous == NULL) tracksweep(g, page);
   luaMP_young(page, epoch);
   luaX_checksync(pthread_mutex_unlock(mutex));
 }

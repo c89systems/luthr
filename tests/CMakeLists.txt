@@ -318,7 +318,7 @@ target_link_libraries(allocation_pool_test PRIVATE luthr_static)
 target_link_options(allocation_pool_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaMP_initpage -Wl,--wrap=madvise)
 foreach(case IN ITEMS serial parallel batch cap init_gc control_lifetime remote_returns
-    spare_decommit spare_pressure spare_advice_failure)
+    sweep_enrollment spare_decommit spare_pressure spare_advice_failure)
   add_test(NAME allocation_pool_${case} COMMAND allocation_pool_test ${case})
   set_tests_properties(allocation_pool_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)

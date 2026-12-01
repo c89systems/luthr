@@ -460,6 +460,31 @@ static void spare_pressure(void) {
   lua_close(L);
 }
 
+static void sweep_enrollment(void) {
+  lua_State *L = luaL_newstate();
+  require(L != NULL);
+  lua_gc(L, LUA_GCSTOP);
+  lua_newtable(L);
+  const LuaAllocBlock *block = lua_topointer(L, -1);
+  require(block != NULL);
+  lua_lock(L);
+  LuaAllocPage *page = luaMP_page(block - 1);
+  require(page != NULL && page->sweep_previous != NULL);
+  LuaAllocPage **previous = page->sweep_previous;
+  LuaAllocPage *next = page->sweep_next;
+  require(*previous == page);
+
+  /* A second publisher observed the old epoch before taking the pool lock.
+   * Its enrollment must preserve the first publisher's directory links. */
+  luaM_enrollsweep(L, page, G(L)->sweep_plan.epoch + 1);
+  require(page->sweep_previous == previous && page->sweep_next == next);
+  require(*previous == page);
+  lua_unlock(L);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_close(L);
+}
+
 int main(int argc, char **argv) {
   struct allocator allocator = {0};
   lua_State *L;
@@ -476,6 +501,10 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "remote_returns") == 0) {
     remote_returns();
+    return 0;
+  }
+  if (strcmp(argv[1], "sweep_enrollment") == 0) {
+    sweep_enrollment();
     return 0;
   }
   if (strcmp(argv[1], "control_lifetime") == 0) {
