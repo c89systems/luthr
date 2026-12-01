@@ -240,6 +240,7 @@ static void contended_binding(lua_State *state) {
 static void *switch_shared_values(void *argument) {
   run(argument, "for i=1,3000 do "
                 "write_shared(i); write_shared(-i); "
+                "write_shared((1<<30)-1); write_shared(1<<30); "
                 "write_shared({marker=i}); write_shared(math.mininteger) end; "
                 "write_shared(math.maxinteger)");
   return NULL;
@@ -251,7 +252,8 @@ static void integer_bindings(lua_State *state) {
   run(state, "local value=0; "
              "write_shared=function(next) value=next end; "
              "read_shared=function() return value end; "
-             "for _,v in ipairs({17,0,-1,math.mininteger,math.maxinteger,"
+             "for _,v in ipairs({17,0,-1,-(1<<30)-1,-(1<<30),"
+             "(1<<30)-1,1<<30,math.mininteger,math.maxinteger,"
              "false,1.5,{marker=23}}) do "
              "  write_shared(v); collectgarbage('collect'); "
              "  assert(rawequal(read_shared(),v)); "
@@ -266,6 +268,7 @@ static void integer_bindings(lua_State *state) {
              "  assert(value.marker>=1 and value.marker<=3000) "
              "else assert(math.type(value)=='integer'); "
              "  assert(value==math.mininteger or value==math.maxinteger "
+             "         or value==(1<<30)-1 or value==(1<<30) "
              "         or (value>=-3000 and value<=3000)) "
              "end; if i%80==0 then collectgarbage('step',5) end end");
   require(pthread_join(writer, NULL) == 0);
