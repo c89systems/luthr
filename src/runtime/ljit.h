@@ -83,9 +83,9 @@ LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
 #if defined(__arm__)
 LUAI_FUNC int luaJ_literalloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
+#endif
 LUAI_FUNC int luaJ_captureloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_captureloop (LuaLoopFrame *);
-#endif
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
 LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
                                              const Instruction *call,

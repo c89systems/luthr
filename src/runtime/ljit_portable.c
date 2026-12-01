@@ -612,6 +612,7 @@ unsigned luaJ_literalloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
   return 0;
 }
+#endif
 
 /* The loop reads its callee from outside the body. The argument builder
 ** may use the numeric registers, but cannot overwrite the callee source
@@ -718,7 +719,6 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
   return 0;
 }
-#endif
 
 typedef struct YieldLoop {
   CallInfo *caller;

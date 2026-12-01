@@ -421,7 +421,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           luaJ_literalloopvalid(p, p->code + start, span))
         *flags = LUA_LOOP_LITERAL;
 #endif
-#if defined(__arm__) && !defined(HARDSTACKTESTS)
+#if !defined(HARDSTACKTESTS)
       if (*flags == 0 && calls == 1 && targets == 0 &&
           GET_OPCODE(p->code[start]) == OP_MOVE &&
           luaJ_captureloopvalid(p, p->code + start, span))
@@ -684,7 +684,10 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
     else if (flags == LUA_LOOP_LITERAL)
       sites[count - 1].entry = cast(uintptr_t, luaJ_literalloop);
-    else if (flags & LUA_LOOP_CAPTURE)
+#endif
+#if LUA_PORTABLE_INTEGER_LOOPS
+    else if ((flags & LUA_LOOP_CAPTURE) &&
+             !(LUA_AARCH64_NATIVE_LOOPS && (flags & LUA_LOOP_NATIVE_CALLS)))
       sites[count - 1].entry = cast(uintptr_t, luaJ_captureloop);
 #endif
 #if LUA_PORTABLE_NATIVE_LOOPS

@@ -321,6 +321,12 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     control = GETARG_A(ip[site->words - 1]);
     if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
+#if LUA_AARCH64_NATIVE_LOOPS
+    /* A forwarding loop can batch a private capture or compile a C call.
+    ** Select from the current callee before entering machine code. */
+    if ((site->flags & LUA_LOOP_CAPTURE) && !ttislcf(vRB(i)))
+      address = cast(uintptr_t, luaJ_captureloop);
+#endif
     if (l_likely(address > LUA_LOOP_UNAVAILABLE)) native = cast(LuaLoopCode, address);
     else if (address == LUA_LOOP_COLD) {
       ptrdiff_t top = savestack(L, L->top.p);
@@ -343,7 +349,7 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #if LUA_AARCH64_NATIVE_LOOPS
       /* The compiler's cache flush precedes publication of the entry.
       ** Synchronize instruction fetch on this CPU before entering it. */
-      if (site->flags & LUA_LOOP_NATIVE_CALLS)
+      if ((site->flags & LUA_LOOP_NATIVE_CALLS) && native != luaJ_captureloop)
         __asm__ volatile ("isb" ::: "memory");
 #endif
       resume = native(&frame);
