@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        arch: [aarch64, armhf]
+        arch: [armhf, aarch64]
         libc: [gnu, musl]
         include:
           - arch: aarch64
@@ -108,7 +108,7 @@ jobs:
               if [[ "$TARGET" == aarch64-* ]]; then
                 workloads+=(streaming)
               else
-                workloads+=(closures calendar allocation_gc ledger event_report)
+                workloads+=(streaming module_loading closures calendar allocation_gc ledger event_report)
               fi
               for workload in "${workloads[@]}"; do
                 bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.so.0" "$workload"

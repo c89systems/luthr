@@ -732,7 +732,7 @@ enum { RNAME, RKEY, RPACKAGE, RLOADED, RSEARCHERS, RLOADER, RDATA, RVALUE,
 /* A successful built-in preload search has no Lua call or allocation. Use
 ** the live searcher and registry entries, and keep a real searcher frame
 ** for hooks, stack growth, collector work and any unresolved lookup. */
-static int trypreload (lua_State *L, LuaNativeRoot *roots) {
+static LUA_ARM_FORCE_INLINE int trypreload (lua_State *L, LuaNativeRoot *roots) {
   TValue *searcher = &roots[RLOADER].value;
   TValue preload, loader;
   lu_byte tag;
@@ -813,7 +813,8 @@ static void __attribute__((noinline)) searchloaders (
 }
 
 /* Take the caller's stack ownership through a successful search. */
-static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
+static LUA_ARM_FORCE_INLINE void findloader (lua_State *L, LuaNativeRoot *roots,
+                                           const char *name) {
   int top = cast_int(L->top.p - (L->ci->func.p + 1));
   getfieldroot(L, &roots[RPACKAGE], packagekey(L, LUA_PACKAGE_SEARCHERS),
                &roots[RSEARCHERS]);
@@ -833,7 +834,7 @@ static void findloader (lua_State *L, LuaNativeRoot *roots, const char *name) {
 
 /* Consult the actual registry on every call. A raw lookup that would
 ** need a metamethod or a wait is completed by the ordinary rooted path. */
-static int tryloaded (lua_State *L, TString *module, TValue *loaded,
+static LUA_ARM_FORCE_INLINE int tryloaded (lua_State *L, TString *module, TValue *loaded,
                        TValue *value) {
   lu_byte tag;
   if (!luaA_readpackageregistry(L, LUA_PACKAGE_LOADED, loaded) ||
@@ -867,8 +868,8 @@ static void finishmodule (lua_State *L, LuaNativeRoot *roots) {
 
 /* A miss keeps the particular loaded table selected by the first probe
 ** alive across the searcher and loader calls. */
-static __attribute__((noinline)) int loadmodule (lua_State *L,
-                                                 const TValue *loaded) {
+luaAT_entry(static __attribute__((noinline)), int, loadmodule,
+            (lua_State *L, const TValue *loaded), (L, loaded)) {
   LuaNativeRoot roots[REQUIRE_ROOTS];
   TValue package;
   size_t len;
@@ -925,7 +926,7 @@ static __attribute__((noinline)) int loadmodule (lua_State *L,
   return 2;
 }
 
-l_sinline int requirelookup (lua_State *L, StkId argument,
+l_sinline LUA_ARM_INLINE int requirelookup (lua_State *L, StkId argument,
                               TValue *loaded, TValue *value) {
   if (L->top.p == argument + 1 && ttisshrstring(s2v(argument))) {
     TString *module = tsvalue(s2v(argument));
@@ -941,7 +942,7 @@ l_sinline int returnmodule (lua_State *L, const TValue *value) {
   return 1;
 }
 
-int luaB_require (lua_State *L) {
+luaAT_entry(, int, luaB_require, (lua_State *L), (L)) {
   TValue loaded, value;
   int n;
   lua_lock(L);
@@ -968,7 +969,8 @@ static __attribute__((noinline)) int loadmoduleframe (lua_State *L, StkId func,
 
 /* A hit only needs stack ownership. On a miss enter the managed scope
 ** once, keeping the result of the lookup across the loader call. */
-int luaB_tryrequire (lua_State *L, StkId func, unsigned status) {
+luaAT_entry(, int, luaB_tryrequire,
+            (lua_State *L, StkId func, unsigned status), (L, func, status)) {
   TValue loaded, value;
   if (L->ci->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK ||
       gethookmask(L) || luaW_ownsheap(L) ||

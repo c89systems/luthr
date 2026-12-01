@@ -8,6 +8,7 @@
 #define ltable_h
 
 #include <pthread.h>
+#include "larmvariant.h"
 #include "lmempage.h"
 #include "lobject.h"
 
@@ -34,11 +35,11 @@ LUAI_DDEC(const Node luaH_dummynode;)
 
 /* Writer groups only help the next layout owner find outstanding claims.
 ** Readers still validate the layout generation and split-value flag. */
-l_sinline int luaH_equallayout (uint64_t current, uint64_t layout) {
+l_sinline LUA_ARM_INLINE int luaH_equallayout (uint64_t current, uint64_t layout) {
   return ((current ^ layout) & ~cast(uint64_t, LUA_TABLE_WRITER_GROUP_MASK)) == 0;
 }
 
-l_sinline int luaH_samelayout (const Table *table, uint64_t layout) {
+l_sinline LUA_ARM_INLINE int luaH_samelayout (const Table *table, uint64_t layout) {
   return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE),
                           layout);
 }

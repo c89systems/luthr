@@ -4940,7 +4940,7 @@ l_sinline int __attribute__((always_inline)) replacepublishedhash (
 }
 
 /* Publish through a slot checked against the current hash image. */
-l_sinline int storeshortcell (lua_State *L, Table *table, Node *nodes, Node *node,
+l_sinline LUA_ARM_INLINE int storeshortcell (lua_State *L, Table *table, Node *nodes, Node *node,
                               TString *name, const TValue *value,
                               uint64_t replacement, uint64_t layout) {
   LuaHashCell *cell = luaH_hashcell(nodes, node);
@@ -4988,9 +4988,9 @@ l_sinline int storeshortcell (lua_State *L, Table *table, Node *nodes, Node *nod
 /* The value changes either before the layout owner invalidates this
 ** cell, or fails its comparison. In particular, a retired short key never
 ** needs a separate publication of its value tag and its cursor identity. */
-static int __attribute__((noinline)) trysetshorthash (
-    lua_State *L, Table *table, Node *nodes, TString *name, const TValue *value,
-    uint64_t replacement) {
+luaAT_entry(static __attribute__((noinline)), int, trysetshorthash,
+    (lua_State *L, Table *table, Node *nodes, TString *name, const TValue *value,
+     uint64_t replacement), (L, table, nodes, name, value, replacement)) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   unsigned count, index, step;
   if ((layout & 1) || !luaH_sharedwriteallowed(L, table) ||
@@ -5202,9 +5202,9 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
   return assigned;
 }
 
-static int __attribute__((noinline)) sharedset (lua_State *L, Table *table,
-                       const TValue *key, TValue *value, int raw,
-                       LuaTableWriteRetry *retry) {
+luaAT_entry(static __attribute__((noinline)), int, sharedset,
+    (lua_State *L, Table *table, const TValue *key, TValue *value, int raw,
+     LuaTableWriteRetry *retry), (L, table, key, value, raw, retry)) {
   if (ttisshrstring(key)) {
     TString *name = tsvalue(key);
     Node *nodes;
@@ -5528,8 +5528,9 @@ static int __attribute__((noinline)) firstsharedscalar (
   return assigned;
 }
 
-int luaH_tryset (lua_State *L, Table *t, const TValue *key, TValue *value,
-                 int raw) {
+luaAT_entry(, int, luaH_tryset,
+    (lua_State *L, Table *t, const TValue *key, TValue *value, int raw),
+    (L, t, key, value, raw)) {
   uintptr_t sharing = __atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE);
   LuaAllocPage *page = luaA_ownerpage(sharing);
   if (l_unlikely(page != NULL)) {
@@ -6926,8 +6927,9 @@ luaAT_entry(, int, luaH_trygetshortslot,
 
 /* Use the same retained hash image for a module assignment and its readback.
 ** A concurrent layout change can invalidate the read after the write commits. */
-int luaH_trysetshortslotread (lua_State *L, Table *table, TString *key,
-                              TValue *value, unsigned hint) {
+luaAT_entry(, int, luaH_trysetshortslotread,
+    (lua_State *L, Table *table, TString *key, TValue *value, unsigned hint),
+    (L, table, key, value, hint)) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE), *node;
   uint64_t word, replacement;
@@ -6961,8 +6963,9 @@ int luaH_trysetshortslotread (lua_State *L, Table *table, TString *key,
 
 /* Package keys are permanently interned. A successful probe can seed a
 ** coroutine's cache directly from the versioned registry partition. */
-int luaH_readregistrykey (lua_State *L, Table *t, TString *key,
-                          TValue *result, LuaRegistryBinding *field) {
+luaAT_entry(, int, luaH_readregistrykey,
+    (lua_State *L, Table *t, TString *key, TValue *result, LuaRegistryBinding *field),
+    (L, t, key, result, field)) {
   global_State *g = G(L);
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
   Node *image = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);

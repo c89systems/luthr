@@ -21,7 +21,7 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
 /* Check the binding before borrowing the directory. It lives with the table,
 ** and every named write advances the partition version. The stack claim
 ** retains both the registry and the validated result. */
-l_sinline int cachedbinding (global_State *g, const LuaRegistryBinding *field,
+l_sinline LUA_ARM_INLINE int cachedbinding (global_State *g, const LuaRegistryBinding *field,
                               uint64_t binding, TValue *result) {
   if (field->partition_version == NULL || field->binding != binding ||
       !luaH_samelayout(field->table, field->layout) ||
@@ -69,7 +69,8 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
   return registryfieldmiss(L, name, result, field, binding);
 }
 
-int luaA_readpackageregistry (lua_State *L, unsigned key, TValue *result) {
+luaAT_entry(, int, luaA_readpackageregistry,
+            (lua_State *L, unsigned key, TValue *result), (L, key, result)) {
   global_State *g = G(L);
   LuaRegistryBinding *field = &L->package_registry[key];
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);

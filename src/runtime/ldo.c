@@ -921,7 +921,7 @@ CallInfo *luaD_beginleafresult (lua_State *L, StkId func, int nargs,
 
 enum { LEAF_VALUES, LEAF_FORWARD, LEAF_RETURNED };
 
-static int leafresult (lua_State *L, StkId func, unsigned builtin, int nargs,
+static LUA_ARM_FORCE_INLINE int leafresult (lua_State *L, StkId func, unsigned builtin, int nargs,
                        TValue *value, int wanted, const Instruction *at,
                        int *kind) {
   const TValue *first = s2v(func + 1);
@@ -1037,8 +1037,9 @@ static int leafresult (lua_State *L, StkId func, unsigned builtin, int nargs,
 
 /* An eligible builtin finishes in its caller's frame. Its caller delivers
 ** pending errors after publishing that frame. */
-int luaD_tryleaf (lua_State *L, StkId func, int nargs, int wanted,
-                  const Instruction *at) {
+luaAT_entry(, int, luaD_tryleaf,
+    (lua_State *L, StkId func, int nargs, int wanted, const Instruction *at),
+    (L, func, nargs, wanted, at)) {
   int n, kind = LEAF_VALUES;
   TValue values[LUA_LEAF_RESULTS];
   if (nargs < 1 || !isLua(L->ci) || gethookmask(L) ||

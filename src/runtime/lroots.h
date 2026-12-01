@@ -33,7 +33,7 @@ l_sinline void luaR_copyroot (lua_State *L, LuaNativeRoot *root,
   setobj(L, &root->value, value);
 }
 
-l_sinline void luaR_setroot (lua_State *L, LuaNativeRoot *root,
+l_sinline LUA_ARM_INLINE void luaR_setroot (lua_State *L, LuaNativeRoot *root,
                             const TValue *value) {
   luaR_copyroot(L, root, value);
   luaC_tracevalue(L, &root->value);

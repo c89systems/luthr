@@ -248,7 +248,7 @@ void luaA_release (lua_State *L) {
 
 /* Managed admission and the replacement barrier retain the old registry
 ** until a successful snapshot has been shaded or rooted. */
-int luaA_tryregistry (global_State *g, TValue *value) {
+luaAT_entry(, int, luaA_tryregistry, (global_State *g, TValue *value), (g, value)) {
   return luaA_readslot(&g->registry_sequence, &g->l_registry, value);
 }
 

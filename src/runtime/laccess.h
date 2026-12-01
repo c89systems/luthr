@@ -126,7 +126,7 @@ LUAI_FUNC void luaA_unwind (lua_State *L, LuaObjectScope *target);
 LUAI_FUNC void luaA_release (lua_State *L);
 /* Read an inline split value. Validate before interpreting any pointer or
 ** tag. The caller must retain the result before releasing stack admission. */
-l_sinline int luaA_readslot (const uint64_t *sequence, const TValue *slot,
+l_sinline LUA_ARM_INLINE int luaA_readslot (const uint64_t *sequence, const TValue *slot,
                             TValue *value) {
   uint64_t before = __atomic_load_n(sequence, __ATOMIC_ACQUIRE);
   if (before & 1) return 0;
