@@ -251,18 +251,22 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
   return 0;
 }
 
-/* A suspended result-discarding call leaves the previous frame live below
-** its function slot. Guard a single iteration before changing either frame. */
-int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
+typedef struct YieldLoop {
+  CallInfo *caller;
+  LClosure *closure;
+  StkId base;
+  const Instruction *edge;
+  unsigned words, loop, function, args;
+} YieldLoop;
+
+/* The suspended frames retain their layout while the pair is reserved. */
+static int yieldloopplan (lua_State *L, CallInfo *yielded, YieldLoop *plan) {
   CallInfo *caller = yielded->previous;
   LClosure *closure = ci_func(caller);
   const Proto *p = closure->p;
-  const Instruction *edge = caller->u.l.savedpc, *pc;
+  const Instruction *edge = caller->u.l.savedpc;
   StkId base = caller->func.p + 1;
-  const TValue *count, *step, *index;
-  TValue regs[PORTABLE_REGISTERS];
-  uint32_t written, changed;
-  unsigned words, loop, function, args, i;
+  unsigned words, loop, function, args;
   Instruction call;
   if (p->maxstacksize > PORTABLE_REGISTERS ||
       edge <= p->code || edge >= p->code + p->sizecode ||
@@ -271,7 +275,7 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
   words = GETARG_Bx(*edge);
   loop = GETARG_A(*edge);
   if (words < 3 || words > PORTABLE_LOOP_OPS + 2 ||
-      words > cast_uint(edge - p->code) + 1 || L->poll_remaining <= words)
+      words > cast_uint(edge - p->code) + 1)
     return 0;
   call = edge[-1];
   if (GET_OPCODE(call) != OP_CALL || GETARG_C(call) != 1) return 0;
@@ -281,6 +285,24 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
       base + function != yielded->func.p ||
       L->stack_last.p - (base + function + args) <= LUA_MINSTACK)
     return 0;
+  *plan = (YieldLoop){caller, closure, base, edge, words, loop, function, args};
+  return 1;
+}
+
+/* Validate the live operands before changing either suspended frame. */
+static int resumeyieldloop (lua_State *L, CallInfo *yielded,
+                            const YieldLoop *plan) {
+  LClosure *closure = plan->closure;
+  const Proto *p = closure->p;
+  const Instruction *edge = plan->edge, *pc;
+  StkId base = plan->base;
+  const TValue *count, *step, *index;
+  TValue regs[PORTABLE_REGISTERS];
+  uint32_t written, changed;
+  unsigned loop = plan->loop, function = plan->function, args = plan->args, i;
+  lua_assert(L->ci == yielded && yielded->previous == plan->caller &&
+             plan->caller->u.l.savedpc == edge && yielded->func.p == base + function);
+  if (L->poll_remaining <= plan->words) return 0;
   count = s2v(base + loop);
   step = s2v(base + loop + 1);
   index = s2v(base + loop + 2);
@@ -289,7 +311,7 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
     return 0;
   setivalue(&regs[loop + 2], intop(+, ivalue(index), ivalue(step)));
   written = UINT32_C(1) << (loop + 2);
-  for (pc = edge + 1 - words; pc < edge - 1; pc++) {
+  for (pc = edge + 1 - plan->words; pc < edge - 1; pc++) {
     Instruction ins = *pc;
     unsigned dst = GETARG_A(ins), src = getarg(ins, POS_B, SIZE_B);
     uint32_t bit;
@@ -344,9 +366,14 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
   L->top.p = base + function + args;
   yielded->top.p = L->top.p + LUA_MINSTACK;
   yielded->u2.nyield = cast_int(args) - 1;
-  caller->u.l.rootpc = edge - 1;
-  L->poll_remaining -= words;
+  plan->caller->u.l.rootpc = edge - 1;
+  L->poll_remaining -= plan->words;
   return 1;
+}
+
+int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
+  YieldLoop plan;
+  return yieldloopplan(L, yielded, &plan) && resumeyieldloop(L, yielded, &plan);
 }
 
 /* A wrapped iterator can keep the suspended child reserved while the parent
@@ -357,9 +384,12 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
   const Instruction *edge = call + 1, *body, *next = NULL;
   unsigned control = GETARG_A(*call), words, cost, batch;
   CallInfo *ci = L->ci;
+  CallInfo *yielded;
   NumericLoop plan;
+  YieldLoop resume;
   lua_State *co;
   StkId base, iterator;
+  l_uint32 previous_calls;
   lua_assert(GETARG_C(*call) == 1);
   if (control + 5 >= PORTABLE_REGISTERS || ci->u.l.trap || gethookmask(L) ||
       L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
@@ -392,10 +422,23 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
   if (!luaX_joinpair(L, co)) return NULL;
   base = ci->func.p + 1;
   iterator = base + control;
+  yielded = luaD_pairyieldframe(L, co, iterator + 3, 2, 2, &previous_calls);
+  if (yielded == NULL) goto release;
+  if (!yieldloopplan(co, yielded, &resume)) goto restore;
   for (; batch != 0; batch--) {
     TValue previous;
+    StkId results;
+    unsigned count;
+    if (gethookmask(L) || luaTK_hasstops(L) || gethookmask(co) ||
+        luaTK_hasstops(co) || luaC_tracing(co) ||
+        !resumeyieldloop(co, yielded, &resume)) break;
     setobj(L, &previous, s2v(iterator + 3));
-    if (luaD_tryresumepair(L, co, iterator + 3, 2, 2) < 0) break;
+    count = yielded->u2.nyield;
+    results = co->top.p - count;
+    if (count != 0) { setobjs2s(L, iterator + 3, results); }
+    else { setnilvalue2s(iterator + 3); }
+    co->top.p = results;
+    L->top.p = iterator + 4;
     setobjs2s(L, iterator + 4, iterator + 1);
     setobj2s(L, iterator + 5, &previous);
     L->poll_remaining--;
@@ -412,6 +455,9 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
     next = call;
     L->poll_remaining -= plan.count;
   }
+ restore:
+  if (next == NULL) co->nCcalls = previous_calls;
+ release:
   luaX_transferpair(co, L);
   return next;
 }

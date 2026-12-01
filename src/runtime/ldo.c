@@ -1880,7 +1880,7 @@ static TStatus resumewith (lua_State *L, Pfunc run, void *data) {
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
 /* A bounded successor can suspend again with the same C frame, without
 ** entering a protected native call or reconstructing the interpreter. */
-static int tryresumeyield (lua_State *L) {
+static CallInfo *yieldframe (lua_State *L) {
   CallInfo *ci = L->ci;
   CallInfo *caller;
   NativeStackContext *context;
@@ -1890,28 +1890,33 @@ static int tryresumeyield (lua_State *L) {
       L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
       luaW_ownsheap(L) || !checktag(s2v(ci->func.p), LUA_VBCF) ||
       bcfindex(s2v(ci->func.p)) != LUA_LEAF_YIELD)
-    return 0;
+    return NULL;
   caller = ci->previous;
   if (!isLuacode(caller) || caller->u.l.trap || caller->u.l.captures != 0)
-    return 0;
+    return NULL;
   context = luaX_boundcontext(L);
   execution = context->execution;
   if ((execution != NULL && execution->native_restore != NULL) ||
       luaD_nativeposition() <= luaD_nativelimit(context))
-    return 0;
-  return luaJ_resumeyield(L, ci);
+    return NULL;
+  return ci;
+}
+
+static int tryresumeyield (lua_State *L) {
+  CallInfo *ci = yieldframe(L);
+  return ci != NULL && luaJ_resumeyield(L, ci);
 }
 #endif
 
 #if LUA_PORTABLE_INTEGER_LOOPS
-/* The caller holds both gates. This bounded resume cannot drop them,
-** publish collectable results or run code that observes a wrapper frame. */
-int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
-                         unsigned status) {
+/* Both gates retain the suspended frame and its stack space. If no bounded
+** resume commits, the caller restores the previous call depth. */
+CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
+                               int nargs, unsigned status, l_uint32 *previous) {
 #if defined(LUA_DEFAULT_USERSTATERESUME) && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
-  l_uint32 calls = getCcalls(L), previous_calls;
-  StkId results;
-  int i, count, wanted = get_nresults(status);
+  l_uint32 calls = getCcalls(L);
+  int wanted = get_nresults(status);
+  CallInfo *yielded;
   lua_assert(L->stack_peer == co && co->stack_peer == L);
   if (co->status != LUA_YIELD || co->task_owner != NULL ||
       co->resume_active || co->close_active || co->callback_active ||
@@ -1920,14 +1925,33 @@ int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
       L->policy != NULL || luaTK_hasstops(L) || capturesfrom(L, func) ||
       co->stack_last.p - co->top.p <= nargs ||
       (wanted >= 0 && wanted > L->ci->top.p - func))
-    return -1;
-  previous_calls = co->nCcalls;
+    return NULL;
+  *previous = co->nCcalls;
   co->nCcalls = calls + 1;
-  if (!tryresumeyield(co)) {
+  yielded = yieldframe(co);
+  if (yielded == NULL) co->nCcalls = *previous;
+  return yielded;
+#else
+  UNUSED(L); UNUSED(co); UNUSED(func); UNUSED(nargs); UNUSED(status);
+  UNUSED(previous);
+  return NULL;
+#endif
+}
+
+/* The bounded resume keeps both gates and publishes only scalar results. */
+int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
+                         unsigned status) {
+  l_uint32 previous_calls;
+  CallInfo *yielded = luaD_pairyieldframe(L, co, func, nargs, status,
+                                         &previous_calls);
+  StkId results;
+  int i, count, wanted = get_nresults(status);
+  if (yielded == NULL) return -1;
+  if (!luaJ_resumeyield(co, yielded)) {
     co->nCcalls = previous_calls;
     return -1;
   }
-  count = co->ci->u2.nyield;
+  count = yielded->u2.nyield;
   results = co->top.p - count;
   if (wanted == LUA_MULTRET) wanted = count;
   for (i = 0; i < count && i < wanted; i++)
@@ -1936,10 +1960,6 @@ int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
   L->top.p = func + wanted;
   co->top.p = results;
   return count;
-#else
-  UNUSED(L); UNUSED(co); UNUSED(func); UNUSED(nargs); UNUSED(status);
-  return -1;
-#endif
 }
 #endif
 
