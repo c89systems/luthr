@@ -9,60 +9,83 @@
 #include "ltask.h"
 
 #if LUA_PORTABLE_INTEGER_LOOPS
-enum { INTEGER_LOOP_REGISTERS = 32, INTEGER_LOOP_OPS = 8,
-       INTEGER_LOOP_BATCH = 128 };
-_Static_assert(INTEGER_LOOP_OPS <= LUA_MINSTACK,
+#if defined(__arm__) && defined(__ARM_PCS_VFP) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
+#define PORTABLE_FLOAT_LOOPS 1
+#else
+#define PORTABLE_FLOAT_LOOPS 0
+#endif
+enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
+_Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,
                "bounded yields must fit the wrapper's reserved space");
 
-typedef struct IntegerLoopOp {
+typedef struct NumericLoopOp {
   OpCode code;
   unsigned dst, left, right;
-  lua_Unsigned constant;
-} IntegerLoopOp;
+  TValue constant;
+} NumericLoopOp;
 
-typedef struct IntegerLoop {
+typedef struct NumericLoop {
   uint32_t live, writes;
+  unsigned uses_index;
   unsigned count;
-  IntegerLoopOp ops[INTEGER_LOOP_OPS];
-} IntegerLoop;
+  NumericLoopOp ops[PORTABLE_LOOP_OPS];
+} NumericLoop;
 
-/* The loop verifier already checked the control flow and operands. Every
-** write here produces an integer once all live inputs have that tag. */
-static int integerloopplan (const Proto *p, const Instruction *body,
-                            unsigned words, IntegerLoop *plan) {
+/* Once the live inputs have the expected tags, every write has that tag.
+** The integer induction variable is read-only. In a floating-point body it
+** can take part in arithmetic with a float, but can't be copied or used in
+** integer-only arithmetic, which would need an integer output slot. */
+static unsigned numericloopplan (const Proto *p, const Instruction *body,
+                                 unsigned words, NumericLoop *plan) {
   const Instruction *end = body + words - 1;
   unsigned index = GETARG_A(*end) + 2;
-  if (p->maxstacksize > INTEGER_LOOP_REGISTERS) return 0;
-  plan->count = plan->live = plan->writes = 0;
-  while (body < end && plan->count < INTEGER_LOOP_OPS) {
+  uint32_t indexbit;
+  unsigned flags = PORTABLE_FLOAT_LOOPS ? LUA_LOOP_NUMERIC : LUA_LOOP_INTEGERS;
+  if (p->maxstacksize > PORTABLE_REGISTERS) return 0;
+  indexbit = UINT32_C(1) << index;
+  plan->count = plan->live = plan->writes = plan->uses_index = 0;
+  while (body < end && plan->count < PORTABLE_LOOP_OPS) {
     Instruction ins = *body++;
     OpCode code = GET_OPCODE(ins);
     unsigned dst = GETARG_A(ins), left = getarg(ins, POS_B, SIZE_B);
-    unsigned right = INTEGER_LOOP_REGISTERS;
+    unsigned right = PORTABLE_REGISTERS;
     uint32_t uses = 0;
-    lua_Unsigned constant = 0;
+    TValue constant;
+    setivalue(&constant, 0);
     switch (code) {
       case OP_LOADI:
-        constant = l_castS2U(GETARG_sBx(ins));
+        setivalue(&constant, GETARG_sBx(ins));
+        flags &= LUA_LOOP_INTEGERS;
         break;
-      case OP_LOADK:
-        if (!ttisinteger(p->k + GETARG_Bx(ins))) return 0;
-        constant = l_castS2U(ivalue(p->k + GETARG_Bx(ins)));
+      case OP_LOADF:
+        setfltvalue(&constant, cast_num(GETARG_sBx(ins)));
+        flags &= LUA_LOOP_FLOATS;
         code = OP_LOADI;
         break;
+      case OP_LOADK: {
+        const TValue *value = p->k + GETARG_Bx(ins);
+        if (!ttisnumber(value)) return 0;
+        constant = *value;
+        flags &= ttisinteger(value) ? LUA_LOOP_INTEGERS : LUA_LOOP_FLOATS;
+        code = OP_LOADI;
+        break;
+      }
       case OP_MOVE:
         uses = UINT32_C(1) << left;
+        if (left == index) flags &= LUA_LOOP_INTEGERS;
         break;
       case OP_ADDI:
-        constant = l_castS2U(GETARG_sC(ins));
+        setivalue(&constant, GETARG_sC(ins));
         uses = UINT32_C(1) << left;
+        if (left == index) flags &= LUA_LOOP_INTEGERS;
         code = OP_ADD;
         body++;  /* skip the metamethod instruction */
         break;
       case OP_ADDK: case OP_SUBK: case OP_MULK: {
         const TValue *value = p->k + GETARG_C(ins);
-        if (!ttisinteger(value)) return 0;
-        constant = l_castS2U(ivalue(value));
+        constant = *value;
+        if (ttisfloat(value)) flags &= LUA_LOOP_FLOATS;
+        else if (left == index) flags &= LUA_LOOP_INTEGERS;
         uses = UINT32_C(1) << left;
         code = code == OP_ADDK ? OP_ADD : code == OP_SUBK ? OP_SUB : OP_MUL;
         body++;
@@ -71,48 +94,34 @@ static int integerloopplan (const Proto *p, const Instruction *body,
       case OP_ADD: case OP_SUB: case OP_MUL:
         right = GETARG_C(ins);
         uses = (UINT32_C(1) << left) | (UINT32_C(1) << right);
+        if (left == index && right == index) flags &= LUA_LOOP_INTEGERS;
         body++;
         break;
       default: return 0;
     }
     /* The language cannot reference the hidden remaining count or step. */
-    if (uses & (UINT32_C(3) << (index - 2))) return 0;
-    plan->live |= uses & ~plan->writes;
+    if (flags == 0 || (uses & (UINT32_C(3) << (index - 2)))) return 0;
+    plan->live |= uses & ~plan->writes & ~indexbit;
+    plan->uses_index |= (uses & indexbit) != 0;
     plan->writes |= UINT32_C(1) << dst;
-    plan->ops[plan->count++] = (IntegerLoopOp){code, dst, left, right, constant};
+    plan->ops[plan->count++] = (NumericLoopOp){code, dst, left, right, constant};
   }
-  plan->live &= ~(UINT32_C(1) << index);
-  return body == end && plan->count != 0;
+  return body == end && plan->count != 0 ? flags : 0;
 }
 
-int luaJ_integerloopvalid (const Proto *p, const Instruction *body,
-                           unsigned words) {
-  IntegerLoop plan;
-  return integerloopplan(p, body, words, &plan);
+unsigned luaJ_numericloopflags (const Proto *p, const Instruction *body,
+                                 unsigned words) {
+  NumericLoop plan;
+  return numericloopplan(p, body, words, &plan);
 }
 
-unsigned luaJ_integerloop (LuaLoopFrame *frame) {
-  lua_State *L = frame->thread;
-  const Proto *p = frame->closure->p;
-  const LuaLoopSite *site = luaJ_loopat(p, cast_int(frame->entry - p->code));
-  unsigned control = GETARG_A(frame->entry[site->words - 1]);
-  StkId base = frame->base, loop = base + control;
-  lua_Unsigned remaining, step, index, registers[INTEGER_LOOP_REGISTERS];
-  unsigned count, i, j;
+static int runintegerbatch (const NumericLoop *plan, StkId base, unsigned count,
+                            unsigned induction, lua_Unsigned index,
+                            lua_Unsigned step) {
+  lua_Unsigned registers[PORTABLE_REGISTERS];
+  unsigned i, j;
   uint32_t slots;
-  IntegerLoop plan;
-  if (frame->call->u.l.captures != 0 || L->policy != NULL ||
-      luaTK_hasstops(L) || !ttisinteger(s2v(loop)) ||
-      !ttisinteger(s2v(loop + 2)) ||
-      !integerloopplan(p, frame->entry, site->words, &plan)) return 0;
-  remaining = l_castS2U(ivalue(s2v(loop)));
-  step = l_castS2U(ivalue(s2v(loop + 1)));
-  index = l_castS2U(ivalue(s2v(loop + 2)));
-  count = (L->poll_remaining - 1) / (plan.count + 1);
-  if (count > INTEGER_LOOP_BATCH) count = INTEGER_LOOP_BATCH;
-  if (remaining < count) count = cast_uint(remaining) + 1;
-  if (count < 4) return 0;
-  for (slots = plan.live; slots != 0; slots &= slots - 1) {
+  for (slots = plan->live; slots != 0; slots &= slots - 1) {
     unsigned reg = __builtin_ctz(slots);
     const TValue *value = s2v(base + reg);
     if (!ttisinteger(value)) return 0;
@@ -121,14 +130,14 @@ unsigned luaJ_integerloop (LuaLoopFrame *frame) {
   /* The unboxed registers are stack-local. Commit every written slot before
   ** the next poll can inspect roots, run a hook, or move the stack. */
   for (i = 0; i < count; i++, index += step) {
-    registers[control + 2] = index;
-    for (j = 0; j < plan.count; j++) {
-      const IntegerLoopOp *op = &plan.ops[j];
-      lua_Unsigned right = op->right == INTEGER_LOOP_REGISTERS
-                         ? op->constant : registers[op->right];
+    registers[induction] = index;
+    for (j = 0; j < plan->count; j++) {
+      const NumericLoopOp *op = &plan->ops[j];
+      lua_Unsigned right = op->right == PORTABLE_REGISTERS
+                         ? l_castS2U(ivalue(&op->constant)) : registers[op->right];
       lua_Unsigned value;
       switch (op->code) {
-        case OP_LOADI: value = op->constant; break;
+        case OP_LOADI: value = right; break;
         case OP_MOVE: value = registers[op->left]; break;
         case OP_ADD: value = registers[op->left] + right; break;
         case OP_SUB: value = registers[op->left] - right; break;
@@ -137,10 +146,93 @@ unsigned luaJ_integerloop (LuaLoopFrame *frame) {
       registers[op->dst] = value;
     }
   }
-  for (slots = plan.writes; slots != 0; slots &= slots - 1) {
+  for (slots = plan->writes; slots != 0; slots &= slots - 1) {
     unsigned reg = __builtin_ctz(slots);
     setivalue(s2v(base + reg), l_castU2S(registers[reg]));
   }
+  return 1;
+}
+
+#if PORTABLE_FLOAT_LOOPS
+static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
+                          unsigned induction, lua_Unsigned index,
+                          lua_Unsigned step) {
+  lua_Number registers[PORTABLE_REGISTERS], constants[PORTABLE_LOOP_OPS];
+  /* ARM's VFP converts a signed word directly. A monotonic integer loop
+  ** stays in that range when both endpoints do. */
+  lua_Integer first = l_castU2S(index), last = l_castU2S(index + step * (count - 1));
+  int narrow = first >= INT32_MIN && first <= INT32_MAX &&
+               last >= INT32_MIN && last <= INT32_MAX;
+  unsigned i, j;
+  uint32_t slots;
+  for (slots = plan->live; slots != 0; slots &= slots - 1) {
+    unsigned reg = __builtin_ctz(slots);
+    const TValue *value = s2v(base + reg);
+    if (!ttisfloat(value)) return 0;
+    registers[reg] = fltvalue(value);
+  }
+  for (j = 0; j < plan->count; j++) {
+    const TValue *value = &plan->ops[j].constant;
+    constants[j] = ttisfloat(value) ? fltvalue(value) : cast_num(ivalue(value));
+  }
+  for (i = 0; i < count; i++, index += step) {
+    if (plan->uses_index)
+      registers[induction] = narrow ? cast_num(cast(int32_t, l_castU2S(index)))
+                                    : cast_num(l_castU2S(index));
+    for (j = 0; j < plan->count; j++) {
+      const NumericLoopOp *op = &plan->ops[j];
+      lua_Number right = op->right == PORTABLE_REGISTERS
+                       ? constants[j] : registers[op->right];
+      lua_Number value;
+      switch (op->code) {
+        case OP_LOADI: value = right; break;
+        case OP_MOVE: value = registers[op->left]; break;
+        case OP_ADD: value = luai_numadd(NULL, registers[op->left], right); break;
+        case OP_SUB: value = luai_numsub(NULL, registers[op->left], right); break;
+        default: value = luai_nummul(NULL, registers[op->left], right); break;
+      }
+      registers[op->dst] = value;
+    }
+  }
+  for (slots = plan->writes; slots != 0; slots &= slots - 1) {
+    unsigned reg = __builtin_ctz(slots);
+    setfltvalue(s2v(base + reg), registers[reg]);
+  }
+  return 1;
+}
+#endif
+
+unsigned luaJ_numericloop (LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  const Proto *p = frame->closure->p;
+  const LuaLoopSite *site = luaJ_loopat(p, cast_int(frame->entry - p->code));
+  unsigned control = GETARG_A(frame->entry[site->words - 1]);
+  StkId base = frame->base, loop = base + control;
+  lua_Unsigned remaining, step, index;
+  unsigned count, flags;
+  NumericLoop plan;
+  if (frame->call->u.l.captures != 0 || L->policy != NULL ||
+      luaTK_hasstops(L) || !ttisinteger(s2v(loop)) ||
+      !ttisinteger(s2v(loop + 2))) return 0;
+  flags = numericloopplan(p, frame->entry, site->words, &plan);
+  if (flags == 0) return 0;
+  remaining = l_castS2U(ivalue(s2v(loop)));
+  step = l_castS2U(ivalue(s2v(loop + 1)));
+  index = l_castS2U(ivalue(s2v(loop + 2)));
+  count = (L->poll_remaining - 1) / (plan.count + 1);
+  if (count > PORTABLE_LOOP_BATCH) count = PORTABLE_LOOP_BATCH;
+  if (remaining < count) count = cast_uint(remaining) + 1;
+  if (count < 4) return 0;
+  if (!(flags & LUA_LOOP_INTEGERS) ||
+      !runintegerbatch(&plan, base, count, control + 2, index, step)) {
+#if PORTABLE_FLOAT_LOOPS
+    if (!(flags & LUA_LOOP_FLOATS) ||
+        !runfloatbatch(&plan, base, count, control + 2, index, step)) return 0;
+#else
+    return 0;
+#endif
+  }
+  index += step * count;
   L->poll_remaining -= count * (plan.count + 1);
   if (remaining < count) {
     chgivalue(s2v(loop), 0);
@@ -161,17 +253,17 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
   const Instruction *edge = caller->u.l.savedpc, *pc;
   StkId base = caller->func.p + 1;
   const TValue *count, *step, *index;
-  TValue regs[INTEGER_LOOP_REGISTERS];
+  TValue regs[PORTABLE_REGISTERS];
   uint32_t written, changed;
   unsigned words, loop, function, args, i;
   Instruction call;
-  if (p->maxstacksize > INTEGER_LOOP_REGISTERS ||
+  if (p->maxstacksize > PORTABLE_REGISTERS ||
       edge <= p->code || edge >= p->code + p->sizecode ||
       GET_OPCODE(*edge) != OP_FORLOOP)
     return 0;
   words = GETARG_Bx(*edge);
   loop = GETARG_A(*edge);
-  if (words < 3 || words > INTEGER_LOOP_OPS + 2 ||
+  if (words < 3 || words > PORTABLE_LOOP_OPS + 2 ||
       words > cast_uint(edge - p->code) + 1 || L->poll_remaining <= words)
     return 0;
   call = edge[-1];

@@ -50,6 +50,65 @@ do
 end
 
 do
+  local function squares(first, last, step, sum)
+    for i = first, last, step do
+      local value = i * 0.25
+      sum = sum + value * value
+    end
+    return sum
+  end
+
+  local function reference(first, last, step, sum)
+    local i = first
+    while (step > 0 and i <= last) or (step < 0 and i >= last) do
+      local value = i * 0.25
+      sum = sum + value * value
+      i = i + step
+    end
+    return sum
+  end
+
+  for _, range in ipairs({
+    {1, 2000, 1},
+    {1500, -1500, -3},
+    {(1 << 31) - 100, (1 << 31) + 100, 1},
+    {-(1 << 31) + 100, -(1 << 31) - 100, -1},
+    {math.maxinteger - 2000, math.maxinteger - 2, 1},
+    {math.mininteger + 2000, math.mininteger + 2, -1},
+  }) do
+    local first, last, step = table.unpack(range)
+    local result = squares(first, last, step, 0)
+    assert(math.type(result) == 'float')
+    assert(string.pack('n', result) == string.pack('n', reference(first, last, step, 0)))
+  end
+
+  local additions = 0
+  local seed = setmetatable({}, {__add = function(_, value)
+    additions = additions + 1
+    return 40.0 + value
+  end})
+  equal(squares(1, 1000, 1, seed), reference(1, 1000, 1, 40.0))
+  equal(additions, 1)
+
+  local function multiply_add(a, b, sum)
+    for i = 1, 300 do
+      local product = a * b
+      sum = sum + product
+    end
+    return sum
+  end
+  equal(multiply_add(1 + 2^-27, 1 - 2^-27, -300.0), 0.0)
+  local nan = multiply_add(0.0, math.huge, 0.0)
+  assert(nan ~= nan)
+
+  local function multiply(value)
+    for i = 1, 300 do value = value * 1.0 end
+    return value
+  end
+  equal(1 / multiply(-0.0), -math.huge)
+end
+
+do
   local total = 0
   local function add(value) total = total + value end
   local function add_reversed(value) total = value + total end
