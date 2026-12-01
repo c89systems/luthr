@@ -61,16 +61,19 @@ static void wait_for_leaf_stop(struct fixture *test) {
   unlock(test);
 }
 
-int __real_luaD_tryleaf(lua_State *, StkId, int, int);
-int __wrap_luaD_tryleaf(lua_State *state, StkId func, int nargs, int wanted) {
+int __real_luaB_leafmath(unsigned, const TValue *, TValue *);
+int __wrap_luaB_leafmath(unsigned builtin, const TValue *argument,
+                         TValue *results) {
   struct fixture *test = active;
-  int observe = state == test->roots[0].thread && test->armed &&
-                fvalue(s2v(func)) == luaB_mathabs &&
-                strstr(test->mode, "leaf_return") != NULL &&
-                strstr(test->mode, "iterator") == NULL;
-  int result = __real_luaD_tryleaf(state, func, nargs, wanted);
-  if (observe && result >= 0)
+  int result = __real_luaB_leafmath(builtin, argument, results);
+  /* Both numeric call paths reach this point before the VM checks stops. */
+  if (result >= 0 && builtin == LUA_LEAF_MATH_abs &&
+      luaQ_current() == &test->executions[0] && test->armed &&
+      strstr(test->mode, "leaf_return") != NULL &&
+      strstr(test->mode, "iterator") == NULL) {
+    require(isLua(test->roots[0].thread->ci));
     wait_for_leaf_stop(test);
+  }
   return result;
 }
 

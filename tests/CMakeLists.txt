@@ -832,7 +832,7 @@ set_target_properties(task_stop_test PROPERTIES C_STANDARD 99)
 target_compile_options(task_stop_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(task_stop_test PRIVATE luthr_static)
 target_link_options(task_stop_test PRIVATE -Wl,--wrap=lua_resume
-  -Wl,--wrap=luaD_tryleaf -Wl,--wrap=luaH_trynext)
+  -Wl,--wrap=luaB_leafmath -Wl,--wrap=luaH_trynext)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS prestart cpu leaf leaf_return iterator_leaf_return catch xpcall native native_oom continuation callback unprotected foreign_vm oom parser parser_oom yield cleanup_error cleanup_wait request_race late)
