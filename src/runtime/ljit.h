@@ -3,7 +3,6 @@
 #define ljit_h
 
 #include "ldo.h"
-#include "lopcodes.h"
 
 typedef struct LuaLoopFrame {
   lua_State *thread;
@@ -57,11 +56,6 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #else
 #define LUA_PORTABLE_CALLBACKS 0
 #endif
-#if defined(__APPLE__) && defined(__aarch64__)
-#define LUA_PORTABLE_CALLBACK_PLAN 1
-#else
-#define LUA_PORTABLE_CALLBACK_PLAN 0
-#endif
 /* Managed call bodies can be replayed because they only read shared state. */
 enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
@@ -74,19 +68,6 @@ enum {
   LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
-#if LUA_PORTABLE_CALLBACK_PLAN
-enum { LUA_CALL_PORTABLE_PLAN = 1u << 9 };
-enum {
-  LUA_CALL_LOAD_COMPARE = NUM_OPCODES,
-  LUA_CALL_PAIR_COMPARE,
-  LUA_CALL_INCREMENT,
-  LUA_CALL_ASSERT_TRUE,
-  LUA_CALL_OPS
-};
-_Static_assert(LUA_CALL_OPS <= (1 << SIZE_OP), "portable callback opcodes fit");
-#else
-enum { LUA_CALL_OPS = NUM_OPCODES };
-#endif
 
 #if LUA_PORTABLE_NUMERIC_LOOPS
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
@@ -156,10 +137,7 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
 }
 
 l_sinline size_t luaJ_callsitebytes (const LuaLoopSite *site) {
-#if LUA_PORTABLE_CALLBACK_PLAN
-  return sizeof(*site) + site->init_masks * sizeof(uint32_t) +
-    ((site->flags & LUA_CALL_PORTABLE_PLAN) ? site->words * sizeof(Instruction) : 0);
-#elif LUA_PORTABLE_CALLBACKS
+#if LUA_PORTABLE_CALLBACKS
   return sizeof(*site) + site->init_masks * sizeof(uint32_t);
 #else
   return sizeof(*site);
@@ -181,14 +159,6 @@ l_sinline uint32_t luaJ_registermask (unsigned count) {
 l_sinline const uint32_t *luaJ_initmasks (const LuaLoopSite *site) {
   return cast(const uint32_t *, site + 1);
 }
-
-#if LUA_PORTABLE_CALLBACK_PLAN
-l_sinline const Instruction *luaJ_callplan (const Proto *p, const LuaLoopSite *site) {
-  return (site->flags & LUA_CALL_PORTABLE_PLAN)
-    ? cast(const Instruction *, luaJ_initmasks(site) + site->init_masks)
-    : p->code;
-}
-#endif
 
 l_sinline void luaJ_clearnils (StkId base, uint32_t mask) {
   while (mask != 0) {

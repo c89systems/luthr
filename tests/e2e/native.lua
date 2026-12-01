@@ -192,27 +192,6 @@ do
 end
 
 do
-  local left,right,calls=17,17,0
-  local function compare()
-    calls=calls+1
-    assert(left==right)
-    return calls
-  end
-  for i=1,130 do assert(native.call(1,compare)==i) end
-
-  local equality_calls=0
-  local mt={__eq=function()
-    equality_calls=equality_calls+1
-    return true
-  end}
-  left,right=setmetatable({},mt),setmetatable({},mt)
-  assert(native.call(1,compare)==131 and equality_calls==1)
-  right=false
-  local ok,message=pcall(native.call,1,compare)
-  assert(not ok and message:find('assertion failed',1,true) and calls==132)
-end
-
-do
   local operation={call=native.callback}
   local closed=0
   local function changed(call,value) return call(value)+1 end

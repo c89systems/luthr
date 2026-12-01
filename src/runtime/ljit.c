@@ -605,44 +605,6 @@ static unsigned callslotmasks (const Proto *p, uint32_t *masks) {
 }
 #endif
 
-#if LUA_PORTABLE_CALLBACK_PLAN
-/* Preserve one position per bytecode instruction so side exits and jumps
-** enter at their original offsets. */
-static unsigned portableplan (const Proto *p, Instruction *plan) {
-  const Instruction *code = p->code;
-  uint32_t increments = luaJ_portableincrements(p);
-  unsigned pc, words = cast_uint(p->sizecode), groups = 0;
-  memcpy(plan, code, words * sizeof(*plan));
-  for (pc = 0; pc + 1 < words; pc++) {
-    Instruction first = code[pc], second = code[pc + 1];
-    int a = GETARG_A(first);
-    unsigned op;
-    if (GET_OPCODE(first) == OP_GETUPVAL) {
-      if (increments & (UINT32_C(1) << pc)) op = LUA_CALL_INCREMENT;
-      else if (GET_OPCODE(second) == OP_EQ &&
-               (a == GETARG_A(second) || a == GETARG_B(second)))
-        op = LUA_CALL_LOAD_COMPARE;
-      else if (GET_OPCODE(second) == OP_GETUPVAL && pc + 2 < words &&
-               GET_OPCODE(code[pc + 2]) == OP_EQ) {
-        Instruction eq = code[pc + 2];
-        int b = GETARG_A(second), left = GETARG_A(eq), right = GETARG_B(eq);
-        if (a == b || !((a == left && b == right) || (a == right && b == left)))
-          continue;
-        op = LUA_CALL_PAIR_COMPARE;
-      }
-      else continue;
-    }
-    else if (GET_OPCODE(first) == OP_LOADTRUE && GET_OPCODE(second) == OP_CALL &&
-             a == GETARG_A(second) + 1)
-      op = LUA_CALL_ASSERT_TRUE;
-    else continue;
-    SET_OPCODE(plan[pc], op);
-    groups++;
-  }
-  return groups != 0 ? words : 0;
-}
-#endif
-
 
 void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
@@ -655,14 +617,6 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if LUA_PORTABLE_CALLBACKS
     uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
     unsigned init_masks = callslotmasks(p, masks);
-#endif
-#if LUA_PORTABLE_CALLBACK_PLAN
-    Instruction plan[LUA_NATIVE_CALL_WORDS];
-    unsigned plan_words = portableplan(p, plan);
-    if (plan_words != 0) flags |= LUA_CALL_PORTABLE_PLAN;
-    sites = luaM_tryalloc(L, sizeof(*sites) + init_masks * sizeof(*masks) +
-                           plan_words * sizeof(*plan));
-#elif LUA_PORTABLE_CALLBACKS
     sites = luaM_tryalloc(L, sizeof(*sites) + init_masks * sizeof(*masks));
 #else
     sites = luaM_tryalloc(L, sizeof(*sites));
@@ -673,10 +627,6 @@ void luaJ_lower (lua_State *L, Proto *p) {
       sites->init_masks = cast(unsigned short, init_masks);
       if (init_masks != 0) memcpy(sites + 1, masks, init_masks * sizeof(*masks));
 #endif
-#if LUA_PORTABLE_CALLBACK_PLAN
-      if (plan_words != 0)
-        memcpy(cast(uint32_t *, sites + 1) + init_masks, plan, plan_words * sizeof(*plan));
-#endif
 #if !NATIVE_LOOPS
       if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
 #if LUA_ARM_VARIANTS
@@ -685,9 +635,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
         else
 #endif
         sites->entry = cast(uintptr_t, luaJ_portablecall);
-#if !LUA_PORTABLE_CALLBACK_PLAN
         sites->captureadds = luaJ_portableincrements(p);
-#endif
       }
 #endif
       if (flags & LUA_CALL_MANAGED) {

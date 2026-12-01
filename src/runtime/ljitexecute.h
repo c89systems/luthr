@@ -3,7 +3,7 @@
 ** Return the first unexecuted instruction, including the final return.
 ** Guards precede each write so the VM can resume after earlier effects. */
 LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosure *closure) {
-  static const void *const handlers[LUA_CALL_OPS] = {
+  static const void *const handlers[NUM_OPCODES] = {
     [OP_MOVE] = &&move, [OP_LOADI] = &&loadi, [OP_LOADF] = &&loadf,
     [OP_LOADK] = &&loadk, [OP_LOADNIL] = &&loadnil,
     [OP_LOADTRUE] = &&loadtrue, [OP_LOADFALSE] = &&loadfalse,
@@ -13,24 +13,12 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
     [OP_ADDI] = &&addi, [OP_ADDK] = &&addk, [OP_SUBK] = &&subk, [OP_MULK] = &&mulk,
     [OP_EQ] = &&equal, [OP_EQK] = &&equalconstant,
     [OP_TEST] = &&test, [OP_JMP] = &&jump,
-    [OP_RETURN0] = &&exit, [OP_RETURN1] = &&exit,
-#if LUA_PORTABLE_CALLBACK_PLAN
-    [LUA_CALL_LOAD_COMPARE] = &&loadcompare,
-    [LUA_CALL_PAIR_COMPARE] = &&paircompare,
-    [LUA_CALL_INCREMENT] = &&increment,
-    [LUA_CALL_ASSERT_TRUE] = &&asserttrue,
-#endif
+    [OP_RETURN0] = &&exit, [OP_RETURN1] = &&exit
   };
   const Proto *p = closure->p;
   const LuaLoopSite *site = p->nativecall != NULL ? p->nativecall : p->loops;
-#if LUA_PORTABLE_CALLBACK_PLAN
-  const Instruction *program = luaJ_callplan(p, site);
-#define PROGRAM program
-#else
   const uint32_t increments = site->captureadds;
-#define PROGRAM p->code
-#endif
-  const Instruction *pc = PROGRAM;
+  const Instruction *pc = p->code;
   unsigned budget = L->poll_remaining;
   Instruction ins;
   TValue *ra;
@@ -69,29 +57,7 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
  loadfalse:
   setbfvalue(RA);
   ADVANCE(1);
-#if LUA_PORTABLE_CALLBACK_PLAN
- paircompare:
-  if (!readcapture(L, closure, RA, getarg(ins, POS_B, SIZE_B))) goto exit;
-  ins = *++pc;
-  --budget;
-  goto loadcompare;
- loadcompare:
-  if (!readcapture(L, closure, RA, getarg(ins, POS_B, SIZE_B))) goto exit;
-  ins = *++pc;
-  --budget;
-  goto equal;
- increment: {
-  unsigned words = addcapture(L, base, closure, p->code + (pc - program), 1);
-  if (words != 0) {
-    pc += words;
-    budget -= words - 1;
-    DISPATCH();
-  }
-  SET_OPCODE(ins, OP_GETUPVAL);
- }
-#endif
  getupval: {
-#if !LUA_PORTABLE_CALLBACK_PLAN
   unsigned index = cast_uint(pc - p->code);
   if (increments & (UINT32_C(1) << index)) {
     unsigned words = addcapture(L, base, closure, pc, 1);
@@ -101,7 +67,6 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
       DISPATCH();
     }
   }
-#endif
   if (!readcapture(L, closure, RA, GETARG_B(ins))) goto exit;
   ADVANCE(1);
  }
@@ -114,17 +79,6 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
  getfield:
   if (!getfield(L, RA, RB, &p->k[GETARG_C(ins)])) goto exit;
   ADVANCE(1);
-#if LUA_PORTABLE_CALLBACK_PLAN
- asserttrue:
-  setbtvalue(RA);
-  ins = *++pc;
-  --budget;
-  ra = RA;
-  if (gethookmask(L) || !checktag(ra, LUA_VBCF) ||
-      bcfindex(ra) != LUA_LEAF_ASSERT)
-    goto exit;
-  ADVANCE(1);
-#endif
  call:
   ra = RA;
   if (gethookmask(L) || !checktag(ra, LUA_VBCF) ||
@@ -187,8 +141,7 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
   ADVANCE(1 + GETARG_sJ(ins));
  exit:
   L->poll_remaining = budget;
-  return cast_uint(pc - (PROGRAM));
-#undef PROGRAM
+  return cast_uint(pc - p->code);
 #undef RA
 #undef RB
 #undef DISPATCH
