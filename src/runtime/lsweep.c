@@ -286,8 +286,9 @@ static int finishmaintenance (lua_State *L, uint64_t epoch, int complete) {
   return finalize;
 }
 
-static lu_mem sweepbatch (lua_State *L, unsigned limit, int advance,
-                           int complete) {
+luaAT_entry(static, lu_mem, sweepbatch,
+            (lua_State *L, unsigned limit, int advance, int complete),
+            (L, limit, advance, complete)) {
   LuaSweepWork work = {0};
   LuaGCFrame frame;
   LuaWorld *world = &G(L)->world;

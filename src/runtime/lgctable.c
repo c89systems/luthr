@@ -207,7 +207,8 @@ static int scanintvalues (lua_State *L, LuaTraceWork *work, Table *table,
   return 1;
 }
 
-int luaC_scanstrong (lua_State *L, LuaTraceWork *work, Table *table) {
+luaAT_entry(, int, luaC_scanstrong,
+            (lua_State *L, LuaTraceWork *work, Table *table), (L, work, table)) {
   Table view, *metatable;
   LuaRecordShape keys;
   LuaHashDirectory *directory;

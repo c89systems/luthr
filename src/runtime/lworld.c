@@ -553,7 +553,7 @@ void luaW_start (lua_State *L) {
   luaW_heapleave(L);
 }
 
-int luaW_iscollector (lua_State *L) {
+luaAT_entry(, int, luaW_iscollector, (lua_State *L), (L)) {
   LuaWorld *world = &G(L)->world;
   if (L->world_depth != 0) {
     lua_assert(luaW_stopped(world) &&

@@ -144,7 +144,8 @@ void luaC_traceview (lua_State *L, const Table *view) {
 
 /* The caller owns the builder's stack gate, or the prototype is frozen.
 ** This publishes referents, not shared mark-list mutations. */
-void luaC_snapshotproto (lua_State *L, Proto *proto) {
+luaAT_entry(, void, luaC_snapshotproto,
+            (lua_State *L, Proto *proto), (L, proto)) {
   uint64_t epoch = luaC_traceepoch(G(L));
   int i;
   if (__atomic_load_n(&proto->trace_snapshot, __ATOMIC_ACQUIRE) == epoch)

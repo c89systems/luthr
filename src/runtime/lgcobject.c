@@ -5,7 +5,9 @@
 #include "lgc.h"
 
 
-int luaC_scanvalues (lua_State *L, LuaTraceWork *work, GCObject *object) {
+luaAT_entry(, int, luaC_scanvalues,
+            (lua_State *L, LuaTraceWork *work, GCObject *object),
+            (L, work, object)) {
   unsigned first = 0, size;
   uint64_t *version = luaA_sequence(object);
   LuaObjectLock *access = NULL;

@@ -83,7 +83,7 @@
 
 
 static void reallymarkobject (global_State *g, GCObject *o);
-static int claimmark (global_State *g, GCObject *o);
+static LUA_ARM_FORCE_INLINE int claimmark (global_State *g, GCObject *o);
 static int atomic (lua_State *L);
 static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
                          int complete);
@@ -195,7 +195,8 @@ static int iscleared (LuaTraceWork *work, const GCObject *o) {
 /* Mark work can be produced by any execution. Claiming a white object is
 ** monotonic during tracing; a producer never reads mutable object payloads.
 ** Its participation covers the claim-to-publication gap at termination. */
-void luaC_traceobject (lua_State *L, GCObject *o) {
+luaAT_entry(, void, luaC_traceobject,
+            (lua_State *L, GCObject *o), (L, o)) {
   if (!luaC_tracing(L)) return;
   if (!claimmark(G(L), o)) return;
   /* A new ephemeron round that observes this claim must also see its colour. */
@@ -597,7 +598,7 @@ l_sinline LUA_ARM_INLINE int claimwhite (unsigned state, GCObject *o, lu_byte ma
   return 1;
 }
 
-static int claimmark (global_State *g, GCObject *o) {
+static LUA_ARM_FORCE_INLINE int claimmark (global_State *g, GCObject *o) {
   unsigned state = luaC_markstate(g);
   lu_byte mark;
   if (luaC_taskobject(o)) return 0;
@@ -2325,8 +2326,9 @@ static void trimstacks (lua_State *L) {
 ** Classify one exclusively claimed record. Major survivors need no writes.
 ** Generational ages advance with a CAS that preserves mutator barriers.
 */
-int luaC_sweepobject (lua_State *L, GCObject *o, unsigned kind,
-                       LuaSweepWork *work) {
+luaAT_entry(, int, luaC_sweepobject,
+            (lua_State *L, GCObject *o, unsigned kind, LuaSweepWork *work),
+            (L, o, kind, work)) {
   global_State *g = G(L);
   lu_byte marked, changed;
   l_mem bytes = 0;
@@ -3030,7 +3032,8 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
   }
 }
 
-void luaC_scansweep (lua_State *L, LuaSweepWork *work) {
+luaAT_entry(, void, luaC_scansweep,
+            (lua_State *L, LuaSweepWork *work), (L, work)) {
   global_State *g = G(L);
   GCObject *object = work->next;
   if (work->paged) {

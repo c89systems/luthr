@@ -20,12 +20,13 @@ l_sinline unsigned barriershard (lua_State *L) {
          (LUA_BARRIER_SHARDS - 1);
 }
 
-l_sinline void advertise (global_State *g, unsigned shard) {
+l_sinline LUA_ARM_INLINE void advertise (global_State *g, unsigned shard) {
   __atomic_fetch_or(&g->barrier_ready, (1u << shard) | LUA_BARRIER_NOTICE,
                     __ATOMIC_RELEASE);
 }
 
-void luaC_publishbarrier (lua_State *L, GCObject *o, int back) {
+luaAT_entry(, void, luaC_publishbarrier,
+            (lua_State *L, GCObject *o, int back), (L, o, back)) {
   global_State *g = G(L);
   unsigned shard = barriershard(L);
   LuaBarrierQueue *producer = &g->barriers[shard];

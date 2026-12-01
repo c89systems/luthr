@@ -1037,7 +1037,7 @@ l_uint32 luaX_parentcalls (lua_State *from) {
   return calls;
 }
 
-void luaX_pollrequests (lua_State *L) {
+luaAT_entry(, void, luaX_pollrequests, (lua_State *L), (L)) {
   uint64_t control;
   if (L->object_scopes == NULL && luaC_barriernotice(G(L)))
     luaC_notifybarriers(G(L));
