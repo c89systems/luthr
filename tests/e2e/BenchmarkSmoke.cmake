@@ -6,6 +6,14 @@ if(NOT paired_ratio EQUAL 1100000 OR NOT at_limit EQUAL 1250000 OR
     NOT over_limit EQUAL 1250001)
   message(FATAL_ERROR "Paired measurements lost sample order or the wall-time limit")
 endif()
+benchmark_gate_repetitions(12 14000000 50000000 short_trial)
+benchmark_gate_repetitions(12 100000000 50000000 long_trial)
+benchmark_gate_repetitions(12 1000 50000000 clamped_trial)
+benchmark_gate_repetitions(12 0 50000000 zero_trial)
+if(NOT short_trial EQUAL 43 OR NOT long_trial EQUAL 12 OR
+    NOT clamped_trial EQUAL 192 OR NOT zero_trial EQUAL 192)
+  message(FATAL_ERROR "Benchmark calibration lost its target duration or repetition bounds")
+endif()
 file(WRITE "${output_dir}/host.lua"
   "assert(arg[1]=='host-argument'); local t={}; for i=1,64 do t['field-'..i]=i end; for k in pairs(t) do print(k) end\n")
 set(reference_order "")

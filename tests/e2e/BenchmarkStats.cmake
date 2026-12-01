@@ -27,6 +27,23 @@ function(benchmark_median values result)
   set(${result} "${median}" PARENT_SCOPE)
 endfunction()
 
+# Size short trials from upstream CPU time to keep calibration independent
+# of scheduling delays. Both runtimes use the same repetition count.
+function(benchmark_gate_repetitions repetitions reference_cpu target_cpu result)
+  math(EXPR limit "${repetitions} * 16")
+  if(reference_cpu EQUAL 0)
+    set(scaled "${limit}")
+  else()
+    math(EXPR scaled "(${repetitions} * ${target_cpu} + ${reference_cpu} - 1) / ${reference_cpu}")
+    if(scaled LESS repetitions)
+      set(scaled "${repetitions}")
+    elseif(scaled GREATER limit)
+      set(scaled "${limit}")
+    endif()
+  endif()
+  set(${result} "${scaled}" PARENT_SCOPE)
+endfunction()
+
 # Ratios are measured together so load shared by a pair does not move the
 # reference and candidate medians to different runs. Round up at one ppm.
 function(benchmark_paired_ratio numerators denominators result)
