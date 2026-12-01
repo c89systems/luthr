@@ -202,15 +202,28 @@ do
 
   local function multiply_add(a, b, sum)
     for i = 1, 300 do
-      local product = a * b
+      local prepared = a * 1.0
+      local product = prepared * b
       sum = sum + product
-      sum = sum * 1.0  -- make the loop eligible for float-only lowering
     end
     return sum
   end
   equal(multiply_add(1 + 2^-27, 1 - 2^-27, -300.0), 0.0)
   local nan = multiply_add(0.0, math.huge, 0.0)
   assert(nan ~= nan)
+
+  local function accumulated(n, sum, factor)
+    local last = 0.0
+    for i = 1, n do
+      local value = i * 0.25
+      last = value * factor
+      sum = sum - last
+    end
+    return sum, last
+  end
+  local result, last = accumulated(41, 12.0, 2.0)
+  equal(result, -418.5)
+  equal(last, 20.5)
 
   local function multiply(value)
     for i = 1, 300 do value = value * 1.0 end

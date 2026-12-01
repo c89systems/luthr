@@ -28,6 +28,29 @@ typedef struct NumericLoop {
   NumericLoopOp ops[PORTABLE_LOOP_OPS];
 } NumericLoop;
 
+#if LUA_PORTABLE_FLOAT_PLAN
+/* A recurrence must be a final update of one accumulator. Its intermediate
+** value cannot be observed by any of the independent operations. */
+static int floatloopindependent (const NumericLoop *plan) {
+  uint32_t carried = plan->live & plan->writes;
+  const NumericLoopOp *last;
+  unsigned i;
+  if (carried == 0) return 1;
+  last = &plan->ops[plan->count - 1];
+  if (carried != (UINT32_C(1) << last->dst) || last->left != last->dst ||
+      last->right == last->dst ||
+      (last->code != OP_ADD && last->code != OP_SUB && last->code != OP_MUL))
+    return 0;
+  for (i = 0; i + 1 < plan->count; i++) {
+    const NumericLoopOp *op = &plan->ops[i];
+    if (op->dst == last->dst || op->right == last->dst ||
+        (op->code != OP_LOADI && op->left == last->dst))
+      return 0;
+  }
+  return 1;
+}
+#endif
+
 /* Once the live inputs have the expected tags, every write has that tag.
 ** The integer induction variable is read-only. In a floating-point body it
 ** can take part in arithmetic with a float, but can't be copied or used in
@@ -104,7 +127,8 @@ static unsigned loopplan (const Proto *p, const Instruction *body,
 #if LUA_PORTABLE_FLOAT_PLAN
   /* A constant float operand or result must rule out integer arithmetic.
   ** Leave type-polymorphic loops on the ordinary dispatch path. */
-  if (flags != LUA_LOOP_FLOATS) return 0;
+  if (flags != LUA_LOOP_FLOATS || body != end || plan->count == 0 ||
+      !floatloopindependent(plan)) return 0;
 #endif
   return body == end && plan->count != 0 ? flags : 0;
 }
@@ -167,6 +191,102 @@ int runintegerbatch (
 }
 
 #if LUA_PORTABLE_FLOAT_LOOPS
+#if LUA_PORTABLE_FLOAT_PLAN
+enum { FLOAT_TILE = 16 };
+
+typedef struct FloatOperand {
+  const lua_Number *data;
+  unsigned stride;
+} FloatOperand;
+
+typedef struct FloatOperation {
+  OpCode code;
+  FloatOperand left, right;
+} FloatOperation;
+
+static void floatcolumn (lua_Number *restrict out, const FloatOperation *op,
+                           unsigned lanes) {
+  const lua_Number *a = op->left.data, *b = op->right.data;
+  unsigned as = op->left.stride, bs = op->right.stride;
+  unsigned i;
+  switch (op->code) {
+    case OP_LOADI: case OP_MOVE:
+      for (i = 0; i < lanes; i++) out[i] = a[i * as];
+      break;
+    case OP_ADD:
+      for (i = 0; i < lanes; i++) out[i] = luai_numadd(NULL, a[i * as], b[i * bs]);
+      break;
+    case OP_SUB:
+      for (i = 0; i < lanes; i++) out[i] = luai_numsub(NULL, a[i * as], b[i * bs]);
+      break;
+    default:
+      for (i = 0; i < lanes; i++) out[i] = luai_nummul(NULL, a[i * as], b[i * bs]);
+      break;
+  }
+}
+
+static lua_Number floatreduce (lua_Number value, const FloatOperation *op,
+                                unsigned lanes) {
+  const lua_Number *data = op->right.data;
+  unsigned stride = op->right.stride, i;
+  switch (op->code) {
+    case OP_ADD:
+      for (i = 0; i < lanes; i++) value = luai_numadd(NULL, value, data[i * stride]);
+      break;
+    case OP_SUB:
+      for (i = 0; i < lanes; i++) value = luai_numsub(NULL, value, data[i * stride]);
+      break;
+    default:
+      for (i = 0; i < lanes; i++) value = luai_nummul(NULL, value, data[i * stride]);
+      break;
+  }
+  return value;
+}
+
+/* Each destination has a separate column. Independent instructions can run
+** across the tile, and a final reduction consumes its lanes in Lua order. */
+static void floattiles (const NumericLoop *plan, lua_Number *registers,
+    const lua_Number *constants, unsigned count, unsigned induction,
+    lua_Unsigned index, lua_Unsigned step) {
+  lua_Number columns[PORTABLE_LOOP_OPS + 1][FLOAT_TILE];
+  FloatOperand operands[PORTABLE_REGISTERS];
+  FloatOperation operations[PORTABLE_LOOP_OPS];
+  unsigned carried = (plan->live & plan->writes) != 0;
+  unsigned independent = plan->count - carried;
+  unsigned i, extent;
+  uint32_t slots;
+  for (i = 0; i < PORTABLE_REGISTERS; i++)
+    operands[i] = (FloatOperand){&registers[i], 0};
+  operands[induction] = (FloatOperand){columns[PORTABLE_LOOP_OPS], 1};
+  for (i = 0; i < plan->count; i++) {
+    const NumericLoopOp *op = &plan->ops[i];
+    FloatOperand right = op->right == PORTABLE_REGISTERS
+      ? (FloatOperand){&constants[i], 0} : operands[op->right];
+    operations[i] = (FloatOperation){
+      op->code, op->code == OP_LOADI ? right : operands[op->left], right
+    };
+    if (i < independent) operands[op->dst] = (FloatOperand){columns[i], 1};
+  }
+  do {
+    extent = count < FLOAT_TILE ? count : FLOAT_TILE;
+    if (plan->uses_index) {
+      for (i = 0; i < extent; i++, index += step)
+        columns[PORTABLE_LOOP_OPS][i] = cast_num(l_castU2S(index));
+    }
+    for (i = 0; i < independent; i++) floatcolumn(columns[i], &operations[i], extent);
+    if (carried) {
+      unsigned reg = plan->ops[independent].dst;
+      registers[reg] = floatreduce(registers[reg], &operations[independent], extent);
+    }
+    count -= extent;
+  } while (count != 0);
+  for (slots = plan->writes; slots != 0; slots &= slots - 1) {
+    unsigned reg = __builtin_ctz(slots);
+    registers[reg] = operands[reg].data[(extent - 1) * operands[reg].stride];
+  }
+}
+#endif
+
 static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
                           unsigned induction, lua_Unsigned index,
                           lua_Unsigned step) {
@@ -178,7 +298,10 @@ static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
   int narrow = first >= INT32_MIN && first <= INT32_MAX &&
                last >= INT32_MIN && last <= INT32_MAX;
 #endif
-  unsigned i, j;
+  unsigned j;
+#if !LUA_PORTABLE_FLOAT_PLAN
+  unsigned i;
+#endif
   uint32_t slots;
   for (slots = plan->live; slots != 0; slots &= slots - 1) {
     unsigned reg = __builtin_ctz(slots);
@@ -190,6 +313,9 @@ static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
     const TValue *value = &plan->ops[j].constant;
     constants[j] = ttisfloat(value) ? fltvalue(value) : cast_num(ivalue(value));
   }
+#if LUA_PORTABLE_FLOAT_PLAN
+  floattiles(plan, registers, constants, count, induction, index, step);
+#else
   for (i = 0; i < count; i++, index += step) {
     if (plan->uses_index) {
 #if defined(__arm__)
@@ -214,6 +340,7 @@ static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
       registers[op->dst] = value;
     }
   }
+#endif
   for (slots = plan->writes; slots != 0; slots &= slots - 1) {
     unsigned reg = __builtin_ctz(slots);
     setfltvalue(s2v(base + reg), registers[reg]);
@@ -240,6 +367,8 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
       luaTK_hasstops(L) || !ttisinteger(s2v(loop)) ||
       !ttisinteger(s2v(loop + 2))) return 0;
 #if LUA_PORTABLE_FLOAT_PLAN
+  if (l_unlikely(luaD_nativeposition() <= luaD_nativelimit(luaX_context(L))))
+    return 0;
   flags = LUA_LOOP_FLOATS;
 #else
   flags = numericloopplan(p, frame->entry, site->words, &localplan);
