@@ -10,7 +10,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 build_dir="$PWD/build/native-diagnostics/$target"
 
 bash tools/prepare_lua_reference.sh
-make build TARGET="$target" CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON \
+CFLAGS="${CFLAGS:+$CFLAGS }-g1" \
+  make build TARGET="$target" CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON \
   BUILD_DIR="$build_dir" TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake"
 
 status=0

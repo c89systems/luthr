@@ -20,18 +20,27 @@ sample_benchmark() {
     if [[ -f $object ]]; then
       awk -F '\t' -v path="$object" '$1 == path { print $2 }' "$profile.pcs" |
         addr2line -f -e "$object" |
-        awk 'NR % 2 == 1' | sort | uniq -c |
-        awk -v file="${object##*/}" '{ print $1, file, $2 }'
+        awk -v file="${object##*/}" '
+          NR % 2 == 1 { symbol = $0; next }
+          { printf "%s\t%s\t%s\n", file, symbol, $0 }
+        '
     else
-      awk -F '\t' -v path="$object" '$1 == path { n++ } END { print n, path }' \
+      awk -F '\t' -v path="$object" '$1 == path { print path "\t-\t??:0" }' \
         "$profile.pcs"
     fi
-  done < <(cut -f 1 "$profile.pcs" | sort -u) | sort -nr > "$profile.txt"
+  done < <(cut -f 1 "$profile.pcs" | sort -u) > "$profile.locations"
+  cut -f 1,2 "$profile.locations" | sort | uniq -c | sort -nr > "$profile.txt"
+  awk -F '\t' '$3 !~ /^\?\?:/' "$profile.locations" |
+    sort | uniq -c | sort -nr > "$profile.lines.txt"
   printf '\n%s CPU samples\n' "${profile##*/}"
   sed -n '1,20p' "$profile.txt"
+  if [[ -s $profile.lines.txt ]]; then
+    printf '\n%s CPU samples by source line\n' "${profile##*/}"
+    sed -n '1,15p' "$profile.lines.txt"
+  fi
 }
 
-for workload in closures metamethods coroutines native_callbacks streaming; do
+for workload in floating_point closures metamethods coroutines native_callbacks streaming; do
   for runtime in upstream luthr; do
     sample_benchmark "$profile_dir/$workload-$runtime" \
       "$build_dir/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
