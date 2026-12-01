@@ -19,16 +19,6 @@ typedef struct LuaLoopFrame {
 typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);
 typedef unsigned (*LuaCallCode)(lua_State *L, StkId base, LClosure *closure);
 
-/* The publishing carrier cleans and invalidates the code pages. The calling
-** carrier still needs an instruction synchronization event after acquisition. */
-l_sinline unsigned luaJ_runcall (uintptr_t code, lua_State *L, StkId base,
-                                  LClosure *closure) {
-#if defined(__aarch64__) && defined(__linux__)
-  __asm__ volatile ("isb" ::: "memory");
-#endif
-  return cast(LuaCallCode, code)(L, base, closure);
-}
-
 enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
@@ -76,12 +66,25 @@ typedef struct LuaLoopSite {
   union {
     unsigned short fallback;  /* interpreter dispatch at the loop's entry */
     unsigned short init_masks;  /* entry and per-instruction register masks */
+    unsigned short synced;  /* native callback synchronized before publication */
   };
   uintptr_t entry;  /* atomic: cold, compiling, unavailable, or executable */
   void *allocation;  /* owns the executable bytes and their alignment pad */
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
 } LuaLoopSite;
+
+/* If the kernel did not synchronize the executing carrier at publication,
+** it needs its own context synchronization event after acquiring entry. */
+l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
+                                  lua_State *L, StkId base, LClosure *closure) {
+#if defined(__aarch64__) && defined(__linux__)
+  if (!site->synced) __asm__ volatile ("isb" ::: "memory");
+#else
+  UNUSED(site);
+#endif
+  return cast(LuaCallCode, code)(L, base, closure);
+}
 
 l_sinline size_t luaJ_callsitebytes (const LuaLoopSite *site) {
 #if LUA_PORTABLE_CALLBACKS

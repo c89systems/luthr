@@ -1,11 +1,18 @@
 /* Loop eligibility, publication and executable storage. See lua.h for license. */
 #define LUA_CORE
+#if defined(__aarch64__) && defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "lprefix.h"
 
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <linux/membarrier.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include "ljit.h"
@@ -609,6 +616,25 @@ LuaLoopSite *luaJ_loopat (const Proto *p, int pc) {
 
 
 #if NATIVE_CALLS
+#if defined(__aarch64__) && defined(__linux__)
+static pthread_once_t sync_core_once = PTHREAD_ONCE_INIT;
+static int sync_core_supported;
+
+static void registercoresync (void) {
+  sync_core_supported = syscall(SYS_membarrier,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
+}
+
+/* Finish instruction synchronization before the release publication of
+** the entry. A kernel or sandbox that declines it keeps the per-call ISB. */
+static int synccompiledcode (void) {
+  if (pthread_once(&sync_core_once, registercoresync) != 0 ||
+      !sync_core_supported) return 0;
+  return syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+                 0, 0) == 0;
+}
+#endif
+
 static int reservebytes (global_State *g, size_t bytes) {
   size_t capacity = __atomic_load_n(&g->native_loop_bytes, __ATOMIC_RELAXED);
   do {
@@ -655,6 +681,9 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     if (emitted) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
+#if defined(__aarch64__) && defined(__linux__)
+        site->synced = cast(unsigned short, synccompiledcode());
+#endif
         site->allocation = allocation;
         site->allocsize = bytes;
         site->codesize = codesize;

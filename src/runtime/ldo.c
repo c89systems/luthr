@@ -1412,7 +1412,7 @@ static int tryloopclosure (LuaLoopFrame *frame, StkId func, StkId argtop,
   for (slot = base + p->numparams; slot < top; slot++) setnilvalue2s(slot);
   L->top.p = top;
   --L->poll_remaining;
-  resume = p->code + luaJ_runcall(address, L, base, closure);
+  resume = p->code + luaJ_runcall(address, site, L, base, closure);
   op = GET_OPCODE(*resume);
   if ((op == OP_RETURN0 || op == OP_RETURN1) && !gethookmask(L) &&
       !caller->u.l.trap && !luaTK_hasstops(L)) {
@@ -1571,7 +1571,7 @@ int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
   top = base + p->maxstacksize;
   luaJ_initcallslots(p, site, base, top);
   L->top.p = top;
-  at = p->code + luaJ_runcall(address, L, base, closure);
+  at = p->code + luaJ_runcall(address, site, L, base, closure);
   exit = GET_OPCODE(*at);
   if ((exit == OP_RETURN0 || exit == OP_RETURN1) &&
       !gethookmask(L) && !luaTK_hasstops(L)) {
