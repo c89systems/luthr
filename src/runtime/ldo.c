@@ -1539,6 +1539,7 @@ luaAT_entry(, int, luaD_trycompiledstack,
   const Instruction *at;
   OpCode exit;
   unsigned storage;
+  int count;
   TString *consumed = NULL;
   if (isLua(ci) || ci->next == NULL || gethookmask(L) || luaTK_hasstops(L) ||
       L->policy != NULL || luaX_contextpolicy(context) != NULL ||
@@ -1573,15 +1574,31 @@ luaAT_entry(, int, luaD_trycompiledstack,
   luaX_invalidatearguments(&L->stack_gate);
   base = func + 1;
   top = base + p->maxstacksize;
+#if LUA_PRIVATE_CALL_TRACE
+  if (site->flags & LUA_CALL_PRIVATE_TRACE) {
+    TValue value;
+    unsigned ticks;
+    count = luaJ_calltrace(L, closure, luaJ_calltraceplan(site), base, &value, &ticks);
+    if (count >= 0) {
+      L->poll_remaining -= ticks;
+      if (count) { setobj2s(L, base, &value); }
+      L->top.p = base + count;
+      goto finish;
+    }
+  }
+#endif
   luaJ_initcallslots(p, site, base, top);
   L->top.p = top;
   at = p->code + luaJ_runcall(address, site, L, base, closure);
   exit = GET_OPCODE(*at);
   if ((exit == OP_RETURN0 || exit == OP_RETURN1) &&
       !gethookmask(L) && !luaTK_hasstops(L)) {
-    int count = exit == OP_RETURN1;
+    count = exit == OP_RETURN1;
     --L->poll_remaining;
     L->top.p = base + (count ? GETARG_A(*at) + 1 : 0);
+#if LUA_PRIVATE_CALL_TRACE
+   finish:
+#endif
     moveresults(L, func, count, cast_uint(wanted + 1));
     adjustresults(L, wanted);
 #if LUA_NATIVE_RESULT_VIEW || defined(__arm__)

@@ -7,6 +7,61 @@ assert(native.callback(function(value)
 end,21)==42)
 
 do
+  local expected, count, limit = string.rep('x', 128), 0, 130
+  local environment = {assert = assert}
+  local receive
+  do
+    local _ENV = environment
+    receive = function(value)
+      assert(value == expected)
+      if count == limit then return nil end
+      count = count + 1
+      return expected
+    end
+  end
+  for i = 1, 128 do
+    assert(native.callback(receive, expected) == expected and count == i)
+  end
+  assert(not pcall(native.callback, receive, 'unexpected') and count == 128)
+  local result, second, third = native.call(3, receive, expected)
+  assert(result == expected and second == nil and third == nil and count == 129)
+  local calls = 0
+  debug.sethook(function()
+    if debug.getinfo(2, 'f').func == receive then calls = calls + 1 end
+  end, 'c')
+  result = native.callback(receive, expected)
+  debug.sethook()
+  assert(result == expected and count == limit and calls == 1)
+  assert(native.callback(receive, expected) == nil and count == limit)
+
+  local checked, compared = 0, 0
+  environment.assert = function(passed)
+    assert(passed)
+    checked = checked + 1
+  end
+  count = 2.5
+  assert(native.callback(receive, expected) == expected and count == 3.5 and checked == 1)
+  environment.assert = assert
+  assert(native.callback(receive, expected) == expected and count == 4.5)
+  local mt = {__eq = function()
+    compared = compared + 1
+    return true
+  end}
+  expected = setmetatable({}, mt)
+  count = 0
+  assert(rawequal(native.callback(receive, setmetatable({}, mt)), expected))
+  assert(count == 1 and compared == 1)
+
+  local indices = {}
+  for i = 1, debug.getinfo(receive, 'u').nups do
+    indices[debug.getupvalue(receive, i)] = i
+  end
+  debug.upvaluejoin(receive, indices.expected, receive, indices.count)
+  count = math.maxinteger
+  assert(native.callback(receive, count) == math.mininteger and count == math.mininteger)
+end
+
+do
   local value = math.maxinteger
   local function increment()
     value = value + 1

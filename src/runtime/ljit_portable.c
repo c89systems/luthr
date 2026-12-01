@@ -1035,6 +1035,199 @@ int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure) {
 }
 #endif
 
+#if LUA_PRIVATE_CALL_TRACE
+enum {
+  TRACE_FIRST_CAPTURE = LUA_TRACE_ARGS,
+  TRACE_NIL = TRACE_FIRST_CAPTURE + LUA_TRACE_CAPTURES,
+  TRACE_FALSE, TRACE_TRUE, TRACE_ASSERT, TRACE_NO_VALUE,
+  TRACE_BRANCH, TRACE_REPLAY, TRACE_RETURN
+};
+
+typedef struct TraceRegisters {
+  LuaTraceOperand registers[LUA_TRACE_REGISTERS];
+  LuaTraceOperand write;
+  unsigned target;
+} TraceRegisters;
+
+static LuaTraceOperand traceoperand (unsigned source) {
+  return (LuaTraceOperand){ .source = cast_byte(source) };
+}
+
+/* callentry validates the register operands and forward targets. Lower
+** each path into comparisons and a terminal action. Private reads stay
+** symbolic, and each action can fall back before the only store. */
+static int lowertracepath (const Proto *p, LuaCallTrace *trace, unsigned pc,
+                            unsigned ticks, TraceRegisters registers) {
+  for (; pc < cast_uint(p->sizecode); pc++, ticks++) {
+    Instruction ins = p->code[pc];
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    LuaTraceOperand *dst = a < LUA_TRACE_REGISTERS ? &registers.registers[a] : NULL;
+    LuaTraceOperand value;
+    unsigned node;
+    LuaTraceNode *step;
+    switch (GET_OPCODE(ins)) {
+      case OP_GETUPVAL:
+        *dst = traceoperand(TRACE_FIRST_CAPTURE + b);
+        trace->captures |= 1u << dst->source;
+        break;
+      case OP_MOVE:
+        *dst = registers.registers[b];
+        break;
+      case OP_ADDI:
+        if (registers.target != TRACE_NO_VALUE) return -1;
+        value = registers.registers[b];
+        if (value.source >= TRACE_NIL) return -1;
+        trace->integers |= 1u << value.source;
+        value.add += GETARG_sC(ins);
+        *dst = value;
+        pc++;
+        break;
+      case OP_LOADNIL:
+        for (; b != 0; b--) dst[b] = traceoperand(TRACE_NIL);
+        *dst = traceoperand(TRACE_NIL);
+        break;
+      case OP_LFALSESKIP:
+        pc++;
+        /* fall through */
+      case OP_LOADFALSE:
+        *dst = traceoperand(TRACE_FALSE);
+        break;
+      case OP_LOADTRUE:
+        *dst = traceoperand(TRACE_TRUE);
+        break;
+      case OP_JMP:
+        pc += GETARG_sJ(ins);
+        break;
+      case OP_EQ: {
+        unsigned target = pc + 2 + GETARG_sJ(p->code[pc + 1]);
+        int equal, unequal;
+        if (registers.target != TRACE_NO_VALUE || dst->source >= TRACE_ASSERT ||
+            registers.registers[b].source >= TRACE_ASSERT ||
+            trace->count == LUA_TRACE_NODES) return -1;
+        node = trace->count++;
+        step = trace->nodes + node;
+        equal = lowertracepath(p, trace, GETARG_k(ins) ? target : pc + 2,
+                               ticks + 1, registers);
+        if (equal < 0) return -1;
+        unequal = lowertracepath(p, trace, GETARG_k(ins) ? pc + 2 : target,
+                                 ticks + 1, registers);
+        if (unequal < 0) return -1;
+        *step = (LuaTraceNode){*dst, registers.registers[b], TRACE_BRANCH,
+                              cast_byte(equal), cast_byte(unequal), 0};
+        return cast_int(node);
+      }
+      case OP_CALL:
+        value = registers.registers[a + 1];
+        if (registers.target != TRACE_NO_VALUE || dst->source != TRACE_ASSERT ||
+            (value.source != TRACE_TRUE && value.source != TRACE_FALSE)) return -1;
+        if (value.source == TRACE_TRUE) break;
+        if (trace->count == LUA_TRACE_NODES) return -1;
+        node = trace->count++;
+        trace->nodes[node].kind = TRACE_REPLAY;
+        return cast_int(node);
+      case OP_SETUPVAL:
+        if (registers.target != TRACE_NO_VALUE || dst->source >= TRACE_NIL)
+          return -1;
+        registers.target = TRACE_FIRST_CAPTURE + b;
+        registers.write = *dst;
+        trace->captures |= 1u << registers.target;
+        trace->writes |= 1u << registers.target;
+        trace->integers |= 1u << dst->source;
+        break;
+      case OP_RETURN0: case OP_RETURN1:
+        if (GET_OPCODE(ins) == OP_RETURN0) value = traceoperand(TRACE_NO_VALUE);
+        else {
+          value = *dst;
+          if (value.source >= TRACE_ASSERT) return -1;
+        }
+        if (trace->count == LUA_TRACE_NODES) return -1;
+        node = trace->count++;
+        trace->nodes[node] = (LuaTraceNode){value, registers.write,
+          cast_byte(registers.target == TRACE_NO_VALUE ? TRACE_RETURN : registers.target),
+          0, 0, cast_byte(ticks + 1)};
+        return cast_int(node);
+      default:
+        return -1;
+    }
+  }
+  return -1;
+}
+
+int luaJ_lowercalltrace (const Proto *p, LuaCallTrace *trace) {
+  TraceRegisters registers = { .target = TRACE_NO_VALUE };
+  int i;
+  if (p->numparams > LUA_TRACE_ARGS || p->sizeupvalues > LUA_TRACE_CAPTURES ||
+      p->maxstacksize > LUA_TRACE_REGISTERS ||
+      GET_OPCODE(p->code[0]) != OP_GETTABUP) return 0;
+  for (i = 0; i < p->maxstacksize; i++)
+    registers.registers[i] = traceoperand(i < p->numparams ? i : TRACE_NO_VALUE);
+  registers.registers[GETARG_A(p->code[0])] = traceoperand(TRACE_ASSERT);
+  return lowertracepath(p, trace, 1, 1, registers) == 0 && trace->writes != 0;
+}
+
+static const TValue *tracevalue (const TValue *const *values, LuaTraceOperand operand,
+                                  TValue *scratch) {
+  const TValue *value = values[operand.source];
+  if (operand.add == 0) return value;
+  setivalue(scratch, intop(+, ivalue(value), operand.add));
+  return scratch;
+}
+
+int luaJ_calltrace (lua_State *L, LClosure *closure, const LuaCallTrace *trace,
+                     StkId base, TValue *result, unsigned *ticks) {
+  static const TValue nil = {.tt_ = LUA_VNIL};
+  static const TValue falsity = {.tt_ = LUA_VFALSE}, truth = {.tt_ = LUA_VTRUE};
+  const TValue *values[TRACE_NO_VALUE];
+  TValue *write = NULL;
+  TValue builtin, scratch[2];
+  const LuaTraceNode *node = trace->nodes;
+  const Proto *p = closure->p;
+  unsigned mask, i;
+  if (!luaA_local(L, obj2gco(closure)) ||
+      !readcapturedfield(L, closure, &builtin, *p->code) ||
+      !checktag(&builtin, LUA_VBCF) || bcfindex(&builtin) != LUA_LEAF_ASSERT)
+    return -1;
+  for (i = 0; i < p->numparams; i++) values[i] = s2v(base + i);
+  /* Private cells cannot change during this stack claim. Resolve each
+  ** binding once, including aliases introduced by debug.upvaluejoin. */
+  for (mask = trace->captures; mask != 0; mask &= mask - 1) {
+    i = __builtin_ctz(mask);
+    UpVal *cell = luaF_capturecell(closure, i - TRACE_FIRST_CAPTURE);
+    if (!luaF_localupval(L, cell) || ((trace->writes & (1u << i)) && !upisopen(cell)))
+      return -1;
+    values[i] = luaF_privateslot(L, cell);
+  }
+  for (mask = trace->integers; mask != 0; mask &= mask - 1)
+    if (!ttisinteger(values[__builtin_ctz(mask)])) return -1;
+  values[TRACE_NIL] = &nil;
+  values[TRACE_FALSE] = &falsity;
+  values[TRACE_TRUE] = &truth;
+  while (node->kind == TRACE_BRANCH) {
+    const TValue *left = tracevalue(values, node->left, &scratch[0]);
+    const TValue *right = tracevalue(values, node->right, &scratch[1]);
+    int equal = ttisinteger(left) && ttisinteger(right) ? ivalue(left) == ivalue(right)
+                                                       : comparevalues(left, right);
+    if (equal < 0) return -1;
+    node = trace->nodes + (equal ? node->equal : node->unequal);
+  }
+  if (node->kind == TRACE_REPLAY || gethookmask(L) || luaTK_hasstops(L)) return -1;
+  if (node->kind != TRACE_RETURN) write = cast(TValue *, values[node->kind]);
+  i = node->left.source;
+  if (i != TRACE_NO_VALUE) {
+    /* A return can read an alias of the pending store. Replay its load at
+    ** the original instruction so it observes the appropriate value. */
+    if (write != NULL && values[i] == write) return -1;
+    setobj(L, result, tracevalue(values, node->left, &scratch[0]));
+  }
+  if (write != NULL) {
+    const TValue *value = tracevalue(values, node->right, &scratch[0]);
+    setivalue(write, ivalue(value));
+  }
+  *ticks = node->ticks;
+  return i != TRACE_NO_VALUE;
+}
+#endif
+
 #define LUA_PORTABLE_TARGET
 #define LUA_PORTABLE_CALL luaJ_portablecall
 #include "ljitexecute.h"

@@ -72,7 +72,35 @@ enum {
   LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
   LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13
 };
-enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
+enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(HARDSTACKTESTS)
+#define LUA_PRIVATE_CALL_TRACE 1
+#else
+#define LUA_PRIVATE_CALL_TRACE 0
+#endif
+#if LUA_PRIVATE_CALL_TRACE
+enum { LUA_TRACE_NODES = 8, LUA_TRACE_ARGS = 4, LUA_TRACE_CAPTURES = 8,
+       LUA_TRACE_REGISTERS = 8 };
+typedef struct LuaTraceOperand {
+  short add;
+  lu_byte source;
+} LuaTraceOperand;
+
+typedef struct LuaTraceNode {
+  LuaTraceOperand left, right;
+  lu_byte kind, equal, unequal, ticks;
+} LuaTraceNode;
+
+typedef struct LuaCallTrace {
+  unsigned short captures, integers, writes;
+  lu_byte count;
+  LuaTraceNode nodes[LUA_TRACE_NODES];
+} LuaCallTrace;
+
+LUAI_FUNC int luaJ_lowercalltrace (const Proto *, LuaCallTrace *);
+LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, const LuaCallTrace *,
+                             StkId, TValue *, unsigned *);
+#endif
 
 #if LUA_PORTABLE_NUMERIC_LOOPS
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
@@ -146,11 +174,22 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
 
 l_sinline size_t luaJ_callsitebytes (const LuaLoopSite *site) {
 #if LUA_PORTABLE_CALLBACKS
-  return sizeof(*site) + site->init_masks * sizeof(uint32_t);
+  size_t bytes = sizeof(*site) + site->init_masks * sizeof(uint32_t);
+#if LUA_PRIVATE_CALL_TRACE
+  if (site->flags & LUA_CALL_PRIVATE_TRACE) bytes += sizeof(LuaCallTrace);
+#endif
+  return bytes;
 #else
   return sizeof(*site);
 #endif
 }
+
+#if LUA_PRIVATE_CALL_TRACE
+l_sinline const LuaCallTrace *luaJ_calltraceplan (const LuaLoopSite *site) {
+  return cast(const LuaCallTrace *, cast(const uint32_t *, site + 1) +
+                                  site->init_masks);
+}
+#endif
 
 l_sinline size_t luaJ_loopsitebytes (const Proto *p) {
 #if LUA_PORTABLE_CALLBACKS

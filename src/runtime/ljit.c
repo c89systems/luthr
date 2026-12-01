@@ -626,7 +626,15 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if LUA_PORTABLE_CALLBACKS
     uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
     unsigned init_masks = callslotmasks(p, masks);
-    sites = luaM_tryalloc(L, sizeof(*sites) + init_masks * sizeof(*masks));
+    size_t bytes = sizeof(*sites) + init_masks * sizeof(*masks);
+#if LUA_PRIVATE_CALL_TRACE
+    LuaCallTrace trace = {0};
+    if (!(flags & LUA_CALL_MANAGED) && luaJ_lowercalltrace(p, &trace)) {
+      flags |= LUA_CALL_PRIVATE_TRACE;
+      bytes += sizeof(trace);
+    }
+#endif
+    sites = luaM_tryalloc(L, bytes);
 #else
     sites = luaM_tryalloc(L, sizeof(*sites));
 #endif
@@ -635,6 +643,10 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if LUA_PORTABLE_CALLBACKS
       sites->init_masks = cast(unsigned short, init_masks);
       if (init_masks != 0) memcpy(sites + 1, masks, init_masks * sizeof(*masks));
+#if LUA_PRIVATE_CALL_TRACE
+      if (flags & LUA_CALL_PRIVATE_TRACE)
+        memcpy(cast(void *, luaJ_calltraceplan(sites)), &trace, sizeof(trace));
+#endif
 #endif
 #if !NATIVE_LOOPS
       if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
