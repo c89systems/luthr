@@ -14,12 +14,26 @@ if(NOT short_trial EQUAL 43 OR NOT long_trial EQUAL 12 OR
     NOT clamped_trial EQUAL 192 OR NOT zero_trial EQUAL 192)
   message(FATAL_ERROR "Benchmark calibration lost its target duration or repetition bounds")
 endif()
-file(WRITE "${output_dir}/host.lua"
-  "assert(arg[1]=='host-argument'); local t={}; for i=1,64 do t['field-'..i]=i end; for k in pairs(t) do print(k) end\n")
-set(reference_order "")
+file(WRITE "${output_dir}/host.lua" [=[
+assert(arg[1] == 'host-argument')
+local entries, expected = {}, {}
+for i = 1, 64 do
+  local key = 'field-' .. i
+  entries[key] = i
+  expected[key] = i
+end
+for key, value in pairs(entries) do
+  assert(expected[key] == value)
+  expected[key] = nil
+  print(key)
+end
+assert(next(expected) == nil)
+]=])
+# A fixed seed gives reproducible traversal within each implementation.
 foreach(runtime IN ITEMS upstream luthr)
+  set(reference_order "")
   foreach(repetition RANGE 1 2)
-    execute_process(COMMAND "${${runtime}}" "${output_dir}/host.lua" host-argument
+    execute_process(COMMAND ${runner} "${${runtime}}" "${output_dir}/host.lua" host-argument
       RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
     if(NOT result STREQUAL "0" OR NOT error STREQUAL "" OR output STREQUAL "")
       message(FATAL_ERROR "Benchmark host arguments failed: ${runtime}: ${result}: ${error}")
@@ -27,15 +41,15 @@ foreach(runtime IN ITEMS upstream luthr)
     if(reference_order STREQUAL "")
       set(reference_order "${output}")
     elseif(NOT output STREQUAL reference_order)
-      message(FATAL_ERROR "Benchmark hosts used different table layouts: ${runtime}")
+      message(FATAL_ERROR "Benchmark host ${runtime} changed its table order between repetitions")
     endif()
   endforeach()
-  execute_process(COMMAND "${${runtime}}" RESULT_VARIABLE result
+  execute_process(COMMAND ${runner} "${${runtime}}" RESULT_VARIABLE result
     OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(result STREQUAL "0" OR NOT error MATCHES "usage: benchmark_host")
     message(FATAL_ERROR "Benchmark host accepted a missing script: ${runtime}")
   endif()
-  execute_process(COMMAND "${${runtime}}" "${output_dir}/host.lua" wrong-argument
+  execute_process(COMMAND ${runner} "${${runtime}}" "${output_dir}/host.lua" wrong-argument
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(result STREQUAL "0" OR NOT error MATCHES "assertion failed")
     message(FATAL_ERROR "Benchmark host lost a Lua failure: ${runtime}")
@@ -44,7 +58,7 @@ endforeach()
 file(WRITE "${output_dir}/drain.lua"
   "package.cpath=arg[1]..'/?.so'; local native=require('compat_fixture'); local clock=native.monotonic; local gc=collectgarbage; local active=false; local collections=0; collectgarbage=function(...) collections=collections+1; return gc(...) end; native.monotonic=function() if active then assert(collections>0,'sample ended before final collection'); active=false else collections=0; active=true end; return clock() end; dofile([=[${script}]=])\n")
 foreach(runtime IN ITEMS upstream luthr)
-  execute_process(COMMAND "${${runtime}}" "${output_dir}/drain.lua"
+  execute_process(COMMAND ${runner} "${${runtime}}" "${output_dir}/drain.lua"
     "${module_dir}" integers incremental 1 0 100000 1
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(NOT result STREQUAL "0" OR NOT error STREQUAL "")
