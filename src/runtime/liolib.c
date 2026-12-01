@@ -934,9 +934,9 @@ static int preparesmallwrite (lua_State *L, SmallWrite *write) {
 static int f_write (lua_State *L) {
   FILE *f;
   SmallWrite write;
-  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+  if (luaX_trycachedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     int ready = preparesmallwrite(L, &write);
-    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    luaX_leaveboundedvalue(L, LUA_VALUE_CACHED);
     if (ready) {
       size_t i, written = 0;
       errno = 0;

@@ -163,9 +163,12 @@ l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requ
 }
 
 l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requests) {
+#if !LUA_DARWIN_TICKETS
   void *carrier;
+#endif
   unsigned state;
   if (!luaX_boundedstackready(L, requests)) return 0;
+#if !LUA_DARWIN_TICKETS
   /* If the ordinary claim preceded publication the full installer must
   ** join it. A claim observing the subsequent gate release sees the
   ** active carrier preference and yields to it. */
@@ -174,6 +177,8 @@ l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requ
   if (!luaX_isnativecarrier(carrier)) return 0;
   /* The current carrier owns both this ticket and the published view.
   ** A full borrower joins the ticket before changing either. */
+#endif
+  /* The values ticket also protects the frame view and fresh string proof. */
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
   if (state > LUA_NATIVE_BUSY)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
@@ -289,12 +294,8 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
 ** preferred carrier's short stack claim. */
 l_sinline LUA_ARM_INLINE int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
-#if defined(__APPLE__)
-  __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_SEQ_CST);
-#else
   __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_RELEASE);
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
-#endif
   if (l_likely(luaX_boundedstackready(L, requests | LUA_WORLD_ARM_TRACE)))
     return 1;
   __atomic_store_n(&gate->native_state, 0, __ATOMIC_RELEASE);
@@ -305,6 +306,15 @@ l_sinline LUA_ARM_INLINE int luaX_trycarrier (lua_State *L, unsigned requests) {
   return luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))
          && luaX_claimnativevalues(L, requests);
 }
+
+#if LUA_DARWIN_TICKETS
+#define luaX_trycachedscope(L, requests) \
+  luaX_tryobserve((L), (requests) | LUA_WORLD_ARM_TRACE)
+#define LUA_VALUE_CACHED LUA_VALUE_BOUNDED
+#else
+#define luaX_trycachedscope(L, requests) luaX_trycarrier((L), (requests))
+#define LUA_VALUE_CACHED LUA_VALUE_NATIVE
+#endif
 
 /* Reading the frame and appending to it leave the observed slots intact. */
 l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {

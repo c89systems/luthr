@@ -283,7 +283,9 @@ LUA_API int lua_checkstack (lua_State *L, int n) {
       CallInfo *ci = L->ci;
       /* Reserving existing capacity leaves published arguments intact. */
       if (ci->top.p < L->top.p + n) ci->top.p = L->top.p + n;
+#if !LUA_DARWIN_TICKETS
       if (luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED)))
+#endif
         publishframeview(L, ci, L->top.p);
       luaX_leavebounded(L);
       return 1;
@@ -372,10 +374,14 @@ LUA_API int lua_gettop (lua_State *L) {
   ci = L->ci;
   top = L->top.p;
   result = cast_int(top - (ci->func.p + 1));
+#if LUA_DARWIN_TICKETS
+  if (owner == LUA_VALUE_BOUNDED) (void)publishframeview(L, ci, top);
+#else
   /* A leased field append can grow the stack without a carrier claim. */
   if (owner == LUA_VALUE_NATIVE &&
       !(__atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED) & LUA_GATE_APPEND) &&
       publishframeview(L, ci, top)) return result;
+#endif
   luaX_leaveboundedvalue(L, owner);
   return result;
 }
@@ -1054,7 +1060,11 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       /* Any intervening stack claim consumes this proof before it can
       ** duplicate the value or publish it through another object. */
       if (fresh && !replacebuffer &&
+#if LUA_DARWIN_TICKETS
+          L->native_depth != 0)
+#else
           luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL)
+#endif
         __atomic_store_n(&L->stack_gate.native_state, LUA_NATIVE_FRESH_STRING,
                           __ATOMIC_RELEASE);
       luaX_leavebounded(L);
@@ -1291,9 +1301,9 @@ l_sinline int testnamedudata (lua_State *L, int idx, const char *name,
 int luaA_testnamedudata (lua_State *L, int idx, const char *name, void **result) {
   int ready;
   if (ispseudo(idx)) return 0;
-  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+  if (luaX_trycachedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     ready = testnamedudata(L, idx, name, result, 1);
-    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    luaX_leaveboundedvalue(L, LUA_VALUE_CACHED);
     if (ready) return 1;
   }
   if (!luaX_trysharedread(L)) return 0;
@@ -1306,7 +1316,8 @@ int luaA_testnamedudata (lua_State *L, int idx, const char *name, void **result)
 LUA_API int lua_getfield (lua_State *L, int idx, const char *k) {
   LuaNativeRoot indexed;
   int result;
-  if (idx == LUA_REGISTRYINDEX && luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+  if (idx == LUA_REGISTRYINDEX &&
+      luaX_trycachedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     TValue value;
     int found = luaA_cachedregistryfield(L, k, &value);
     if (found) {
@@ -1314,7 +1325,7 @@ LUA_API int lua_getfield (lua_State *L, int idx, const char *k) {
       api_incr_top(L);
       result = ttype(&value);
     }
-    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    luaX_leaveboundedvalue(L, LUA_VALUE_CACHED);
     if (found) return result;
   }
   if (idx >= LUA_REGISTRYINDEX && luaX_trysharedread(L)) {
@@ -1579,7 +1590,7 @@ static __attribute__((noinline)) int rawgetpointerlocked (
 
 LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
   if (idx > LUA_REGISTRYINDEX &&
-      luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+      luaX_trycachedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
     const TValue *object = index2addr(L, idx);
     const LuaStringCache *cache = L->strcache;
     /* A weak cutoff expires these values and joins the stack claim. The
@@ -1594,11 +1605,11 @@ LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
         int result = ttype(&hint->value);
         setobj2s(L, L->top.p, &hint->value);
         api_incr_top(L);
-        luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+        luaX_leaveboundedvalue(L, LUA_VALUE_CACHED);
         return result;
       }
     }
-    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    luaX_leaveboundedvalue(L, LUA_VALUE_CACHED);
   }
   if (idx >= LUA_REGISTRYINDEX &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {

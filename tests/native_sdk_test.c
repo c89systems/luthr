@@ -48,8 +48,10 @@ static int exercise_stack(lua_State *L) {
   while (!__atomic_load_n(&probe.ready, __ATOMIC_ACQUIRE))
     sched_yield();
   do {
+    if (lua_gettop(L) != 2)
+      failed = 1;
     lua_pushvalue(L, 2);
-    if (lua_tocfunction(L, -1) != native_binding)
+    if (lua_gettop(L) != 3 || lua_tocfunction(L, -1) != native_binding)
       failed = 1;
     lua_pop(L, 1);
   } while (++i < 1024 || !__atomic_load_n(&probe.done, __ATOMIC_ACQUIRE));
