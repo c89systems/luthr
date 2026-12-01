@@ -345,6 +345,107 @@ unsigned luaJ_literalloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
   return 0;
 }
+
+/* The loop reads its callee from outside the body. The argument builder
+** may use the numeric registers, but cannot overwrite the callee source
+** or read the function's scratch slot. */
+static int captureloopplan (const Proto *p, const Instruction *body,
+                            unsigned words, NumericLoop *plan) {
+  const Instruction *edge = body + words - 1, *call = edge - 1;
+  unsigned control = GETARG_A(*edge), function = GETARG_A(*call);
+  unsigned source = GETARG_B(*body);
+  uint32_t hidden;
+  if (words < 3 || p->maxstacksize > PORTABLE_REGISTERS ||
+      GET_OPCODE(*call) != OP_CALL || GETARG_C(*call) != 1 ||
+      GETARG_B(*call) == 0 || function <= control + 2 ||
+      GETARG_A(*body) != function || source >= control) return 0;
+  hidden = (UINT32_C(3) << control) | (UINT32_C(1) << function) |
+           (UINT32_C(1) << source);
+  if (body + 1 == call) {
+    plan->count = plan->live = plan->writes = plan->uses_index = 0;
+    return 1;
+  }
+  return (loopplan(p, body + 1, call, control + 2, hidden, plan) &
+          LUA_LOOP_INTEGERS) != 0 && plan->count < PORTABLE_LOOP_OPS;
+}
+
+int luaJ_captureloopvalid (const Proto *p, const Instruction *body,
+                           unsigned words) {
+  NumericLoop plan;
+  return captureloopplan(p, body, words, &plan);
+}
+
+/* Inline a verified integer closure against a single private, open
+** capture. No operation in the batch can publish or rebind either object.
+** Subsequent polls and the ordinary call see the committed register. */
+unsigned luaJ_captureloop (LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  const Proto *p = frame->closure->p, *callee;
+  const Instruction *body = frame->entry, *call;
+  const LuaLoopSite *site = luaJ_loopat(p, cast_int(body - p->code));
+  unsigned control = GETARG_A(body[site->words - 1]), function = GETARG_A(*body);
+  StkId base = frame->base, loop = base + control, slot;
+  const TValue *source = s2v(base + GETARG_B(*body));
+  LClosure *closure;
+  UpVal *cell;
+  Instruction add;
+  lua_Unsigned remaining, step, index;
+  unsigned reg, right, cost, count;
+  uint32_t bit;
+  NumericLoop plan;
+  NumericLoopOp *op;
+  if (frame->call->u.l.captures != 0 || L->policy != NULL ||
+      luaTK_hasstops(L) || luaC_tracing(L) ||
+      !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 2)) ||
+      !ttisLclosure(source)) return 0;
+  closure = clLvalue(source);
+  callee = closure->p;
+  if (callee->nativecall == NULL ||
+      !(callee->nativecall->flags & LUA_CALL_CAPTURE_ADD) ||
+      !luaA_local(L, obj2gco(closure))) return 0;
+  call = body + site->words - 2;
+  if (GETARG_B(*call) <= callee->numparams) return 0;
+  cell = luaF_capturecell(closure, GETARG_B(callee->code[0]));
+  if (!luaF_localupval(L, cell) || !upisopen(cell) || cell->owner != L)
+    return 0;
+  slot = uplevel(cell);
+  if (slot < base || slot >= loop || slot == base + GETARG_B(*body) ||
+      (L->openupval != NULL && uplevel(L->openupval) >= base + function))
+    return 0;
+  reg = cast_uint(slot - base);
+  bit = UINT32_C(1) << reg;
+  if (!captureloopplan(p, body, site->words, &plan) ||
+      ((plan.live | plan.writes) & bit)) return 0;
+  cost = plan.count + 7;  /* call, four leaf ops, callee move, back edge */
+  if (L->poll_remaining <= cost) return 0;
+  remaining = l_castS2U(ivalue(s2v(loop)));
+  count = (L->poll_remaining - 1) / cost;
+  if (count > PORTABLE_LOOP_BATCH) count = PORTABLE_LOOP_BATCH;
+  if (remaining < count) count = cast_uint(remaining);
+  if (count < 4) return 0;  /* keep a final iteration and its usual scratch state */
+  op = &plan.ops[plan.count++];
+  add = callee->code[1];
+  right = PORTABLE_REGISTERS;
+  if (GET_OPCODE(add) == OP_ADD) {
+    unsigned target = GETARG_A(callee->code[0]);
+    unsigned input = GETARG_B(add) == target ? GETARG_C(add) : GETARG_B(add);
+    right = input == target ? reg : function + 1 + input;
+    plan.live |= (UINT32_C(1) << right) & ~plan.writes;
+  }
+  *op = (NumericLoopOp){ .code = OP_ADD, .dst = reg, .left = reg, .right = right };
+  setivalue(&op->constant, GETARG_sC(add));
+  plan.live |= bit;
+  plan.writes |= bit;
+  step = l_castS2U(ivalue(s2v(loop + 1)));
+  index = l_castS2U(ivalue(s2v(loop + 2)));
+  if (!runintegerbatch(&plan, base, count, control + 2, index, step)) return 0;
+  setobjs2s(L, base + function, base + GETARG_B(*body));
+  L->top.p = base + function;
+  L->poll_remaining -= count * cost;
+  chgivalue(s2v(loop), l_castU2S(remaining - count));
+  chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
+  return 0;
+}
 #endif
 
 typedef struct YieldLoop {

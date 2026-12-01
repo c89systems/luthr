@@ -112,6 +112,54 @@ do
 end
 
 do
+  local function reduce(first, last, step, total, prepare)
+    local function add(value) total = total + value end
+    if prepare then prepare(add) end
+    for i = first, last, step do add(i) end
+    return total
+  end
+  equal(reduce(1, 2000, 1, 0), 2001000)
+  equal(reduce(2000, 2, -2, math.maxinteger), math.maxinteger + 1001000)
+  equal(reduce(1, 2000, 1, 0.5), 2001000.5)
+  equal(reduce(1, 2000, 1, 0,
+    function(add) debug.setupvalue(add, 1, 17) end), 2001017)
+
+  local additions = 0
+  local seed = setmetatable({}, {__add = function(_, value)
+    additions = additions + 1
+    return value + 3
+  end})
+  equal(reduce(1, 2000, 1, seed), 2001003)
+  equal(additions, 1)
+
+  local other = 11
+  local function getother() return other end
+  equal(reduce(1, 2000, 1, 7,
+    function(add) debug.upvaluejoin(add, 1, getother, 1) end), 7)
+  equal(other, 2001011)
+
+  local calls = 0
+  local result = reduce(1, 64, 1, 0, function(add)
+    debug.sethook(function()
+      if debug.getinfo(2, 'f').func == add then calls = calls + 1 end
+    end, 'c')
+  end)
+  debug.sethook()
+  equal(result, 2080)
+  equal(calls, 64)
+
+  local function transformed(count)
+    local total = 0
+    local function add(first, second) total = total + second end
+    for i = 1, count do add(i, i * 5 + 2) end
+    return total
+  end
+  equal(transformed(2000), 10009000)
+  local stripped = assert(load(string.dump(transformed, true), '=reduction', 'b'))
+  equal(stripped(2000), 10009000)
+end
+
+do
   local function squares(first, last, step, sum)
     for i = first, last, step do
       local value = i * 0.25

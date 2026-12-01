@@ -41,7 +41,8 @@ enum {
   LUA_LOOP_METHOD_SHIFT = 8,  /* receiver register when LUA_LOOP_METHOD is set */
   LUA_LOOP_INTEGERS = 1u << 8, LUA_LOOP_FLOATS = 1u << 9,
   LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
-  LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11
+  LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
+  LUA_LOOP_CAPTURE = 1u << 12
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 
@@ -52,6 +53,8 @@ LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
 #if defined(__arm__)
 LUAI_FUNC int luaJ_literalloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
+LUAI_FUNC int luaJ_captureloopvalid (const Proto *, const Instruction *, unsigned);
+LUAI_FUNC unsigned luaJ_captureloop (LuaLoopFrame *);
 #endif
 LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
