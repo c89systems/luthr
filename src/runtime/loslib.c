@@ -25,9 +25,16 @@
 #include "lexec.h"
 #include "lgc.h"
 #include "llimits.h"
+#include "lopcodes.h"
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
+#if LUA_DATE_PROJECTION
+#include "ldebug.h"
+#include "ldo.h"
+#include "lpolicy.h"
+#include "ltask.h"
+#endif
 
 
 /*
@@ -263,16 +270,19 @@ static void setallfields (lua_State *L, const struct tm *stm) {
 
 /* The library roots its keys for the lifetime of the VM. Initialize the
 ** private hash before exposing the result on the stack. */
-static void pushdatetable (lua_State *L, const struct tm *stm) {
-  TValue values[LUA_DATE_FIELDS];
-  unsigned count = datevalues(L, stm, values);
-  Table *date;
-  lua_lock(L);
-  date = luaH_newfields(L, G(L)->date_keys,
-                       G(L)->date_fields[count == LUA_DATE_FIELDS], values, count);
+l_sinline void putdatetable (lua_State *L, TValue *values, unsigned count) {
+  Table *date = luaH_newfields(L, G(L)->date_keys,
+                   G(L)->date_fields[count == LUA_DATE_FIELDS], values, count);
   sethvalue2s(L, L->top.p, date);
   api_incr_top(L);
   luaC_checkGC(L);
+}
+
+static void pushdatetable (lua_State *L, const struct tm *stm) {
+  TValue values[LUA_DATE_FIELDS];
+  unsigned count = datevalues(L, stm, values);
+  lua_lock(L);
+  putdatetable(L, values, count);
   lua_unlock(L);
 }
 
@@ -376,6 +386,83 @@ static int os_date (lua_State *L) {
   }
   return 1;
 }
+
+#if LUA_DATE_PROJECTION
+int luaB_datefieldname (const TString *name) {
+  unsigned index;
+  const char *bytes = getshrstr(name);
+  for (index = 0; index < LUA_DATE_FIELDS; index++) {
+    size_t length = strlen(datenames[index]);
+    if (cast_sizet(name->shrlen) == length &&
+        memcmp(bytes, datenames[index], length) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
+                       const Instruction *field) {
+#if !defined(LUA_NUMTIME)
+  CallInfo *caller = L->ci;
+  const TValue *format = s2v(func + 1), *time = s2v(func + 2);
+  NativeStackContext *context;
+  const char *bytes;
+  time_t timestamp;
+  struct tm storage, *date;
+  TValue values[LUA_DATE_FIELDS];
+  unsigned index, count;
+  int utc;
+  if (!checktag(s2v(func), LUA_VLCF) || fvalue(s2v(func)) != os_date ||
+      L->poll_remaining <= 1 || L->policy != NULL || gethookmask(L) ||
+      luaTK_hasstops(L) ||
+      (L->openupval != NULL && L->openupval->level >= savestack(L, func)) ||
+      !ttisshrstring(format) || !ttisinteger(time)) return 0;
+  bytes = getshrstr(tsvalue(format));
+  utc = tsvalue(format)->shrlen == 3 && memcmp(bytes, "!*t", 3) == 0;
+  if (!utc && (tsvalue(format)->shrlen != 2 || memcmp(bytes, "*t", 2) != 0))
+    return 0;
+  timestamp = cast(time_t, ivalue(time));
+  if (timestamp != ivalue(time)) return 0;
+  for (index = 0; index < LUA_DATE_FIELDS && G(L)->date_keys[index] != name; ++index)
+    ;
+  if (index == LUA_DATE_FIELDS) return 0;
+  caller->u.l.rootpc = field - 1;
+  caller->u.l.savedpc = field;
+  L->top.p = func + 3;
+  context = luaW_trynativeframe(L, func, 1 + 1);
+  if (context == NULL) return 0;
+  /* The real C frame makes both arguments visible and releases managed
+  ** capacity while the libc time-zone code can block. */
+  date = utc ? l_gmtime(&timestamp, &storage) : l_localtime(&timestamp, &storage);
+  if (date == NULL)
+    return luaL_error(L, "date result cannot be represented in this installation");
+  luaW_finishnativeframe(L, context);
+  count = datevalues(L, date, values);
+  func = L->ci->func.p;
+  if (L->ci->callstatus != (CIST_C | (1 + 1)) || gethookmask(L) ||
+      L->policy != NULL || L->task_nursery_pending || luaTK_hasstops(L) ||
+      L->poll_remaining <= 1 ||
+      (L->openupval != NULL && L->openupval->level >= savestack(L, func))) {
+    putdatetable(L, values, count);
+    luaD_poscall(L, L->ci, 1);
+    if (L->task_nursery_pending && L->native_depth == 0 && isLua(L->ci))
+      L->poll_remaining = 1;
+    return LUA_DATE_RETURNED_TABLE;
+  }
+  if (index < count) { setobj2s(L, func, &values[index]); }
+  else setnilvalue2s(func);
+  L->top.p = func + 1;
+  L->ci = caller;
+  --L->poll_remaining;
+  if (l_unlikely(luaTK_hasstops(L))) luaTK_deliverstop(L);
+  if (l_unlikely(L->policy != NULL)) luaCP_checklimit(L);
+  return LUA_DATE_RETURNED_FIELD;
+#else
+  UNUSED(L); UNUSED(func); UNUSED(name); UNUSED(field);
+  return 0;
+#endif
+}
+#endif
 
 
 static int os_time (lua_State *L) {

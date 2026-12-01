@@ -350,6 +350,12 @@ OP_EXTRAARG/*	Ax	extra (larger) argument for previous opcode	*/
 
 #define NUM_OPCODES	((int)(OP_EXTRAARG) + 1)
 
+#if defined(__linux__) && defined(__arm__) && !defined(HARDSTACKTESTS)
+#define LUA_DATE_PROJECTION 1
+#else
+#define LUA_DATE_PROJECTION 0
+#endif
+
 /* Private dispatch-map entries. The serialized opcode and operands keep
 ** their original encoding, including the independent second instruction. */
 enum {
@@ -371,6 +377,9 @@ enum {
   LUA_NATIVE_BODY,
   LUA_CALL_FUNCTION_FIELD,
   LUA_ADD_FIELD,
+#if LUA_DATE_PROJECTION
+  LUA_CALL_DATE_FIELD,
+#endif
   LUA_DISPATCH_COUNT
 };
 

@@ -2162,6 +2162,21 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
 #endif
     directdispatch(OP_CALL);
   }
+#if LUA_DATE_PROJECTION
+  vmcase(LUA_CALL_DATE_FIELD) {
+    if (!trap) {
+      int completed = luaB_trydatefield(L, RA(i),
+                        tsvalue(k + GETARG_C(*pc)), pc);
+      if (completed) {
+        if (completed == LUA_DATE_RETURNED_FIELD) ++pc;
+        updatebase(ci);
+        updatetrap(ci);
+        vmbreak;
+      }
+    }
+    directdispatch(OP_CALL);
+  }
+#endif
 #undef directdispatch
 #undef l_tforloop
 #undef l_tforcall
@@ -2200,7 +2215,7 @@ static const int32_t *execute (lua_State *L, CallInfo *ci) {
 
 /* The field read replaces the sole result in the same uncaptured register.
 ** The VM checks the callee and options when executing the linked dispatch. */
-static int functionfieldsite (const Proto *p, int pc) {
+static unsigned callfieldprojection (const Proto *p, int pc) {
   Instruction call = p->code[pc], field = p->code[pc + 1];
   int reg = GETARG_A(call), key = GETARG_C(field);
   const TValue *value;
@@ -2208,8 +2223,14 @@ static int functionfieldsite (const Proto *p, int pc) {
       GETARG_A(field) != reg || GETARG_B(field) != reg ||
       key >= p->sizek) return 0;
   value = &p->k[key];
+#if LUA_DATE_PROJECTION
+  if (reg + 2 < p->maxstacksize && ttisshrstring(value) &&
+      luaB_datefieldname(tsvalue(value)))
+    return LUA_CALL_DATE_FIELD;
+#endif
   return ttisshrstring(value) && tsvalue(value)->shrlen == 4 &&
-         memcmp(getshrstr(tsvalue(value)), "func", 4) == 0;
+         memcmp(getshrstr(tsvalue(value)), "func", 4) == 0
+           ? LUA_CALL_FUNCTION_FIELD : 0;
 }
 
 /* Both arithmetic operands and the store must use uncaptured registers.
@@ -2237,11 +2258,26 @@ void luaV_linkdispatch (Proto *p) {
   for (pc = 0; pc < p->sizecode; pc++) {
     unsigned op = p->dispatch[pc].opcode;
     lua_assert(op < LUA_DISPATCH_COUNT);
+#if LUA_DATE_PROJECTION
     if (op == OP_CALL && pc + 1 < p->sizecode &&
-        p->dispatch[pc + 1].opcode == OP_GETFIELD && functionfieldsite(p, pc))
+        p->dispatch[pc + 1].opcode == OP_GETFIELD) {
+      unsigned projection = callfieldprojection(p, pc);
+      if (projection != 0) op = projection;
+    }
+#else
+    if (op == OP_CALL && pc + 1 < p->sizecode &&
+        p->dispatch[pc + 1].opcode == OP_GETFIELD && callfieldprojection(p, pc))
       op = LUA_CALL_FUNCTION_FIELD;
+#endif
     else if (op == OP_GETFIELD && pc < p->sizecode - 3 && addfieldsite(p, pc))
       op = LUA_ADD_FIELD;
+#if LUA_DATE_PROJECTION
+    /* A paired MOVE enters the ordinary CALL directly. Let the following
+    ** field projection receive control through the linked dispatch. */
+    if (op == LUA_CALL_DATE_FIELD && pc > 0 &&
+        p->dispatch[pc - 1].offset == offsets[LUA_PAIR_OP_MOVE_OP_CALL])
+      p->dispatch[pc - 1].offset = offsets[OP_MOVE];
+#endif
     p->dispatch[pc].offset = offsets[op];
   }
 }

@@ -72,6 +72,7 @@ local workloads={
       local timestamp=leap_day+i
       local date=os.date('!*t',timestamp)
       assert(date~=first and date.sec==i%60)
+      assert(os.date('!*t',timestamp).sec==date.sec)
       sum=sum+math.tointeger(os.difftime(timestamp,leap_day))
       if i%127==0 then collectgarbage('step',0) end
     end

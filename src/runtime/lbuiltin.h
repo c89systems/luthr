@@ -29,6 +29,11 @@ LUAI_FUNC int luaB_getinfo (lua_State *L);
 LUAI_FUNC int luaB_trygetinfo (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_tryfunctionfield (lua_State *L, StkId func,
                                      const Instruction *field);
+LUAI_FUNC int luaB_datefieldname (const TString *name);
+enum { LUA_DATE_RETURNED_TABLE = 1, LUA_DATE_RETURNED_FIELD = 2 };
+/* Zero leaves the call pending. A returned table still needs the field read. */
+LUAI_FUNC int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
+                                 const Instruction *field);
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_require (lua_State *L);
 enum { LUA_REQUIRE_HIT = -2 };  /* result on caller's stack, no new frame */

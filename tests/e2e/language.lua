@@ -272,6 +272,47 @@ do
 end
 
 do
+  local date = os.date
+  local function second(callee, format, timestamp)
+    return callee(format, timestamp).sec
+  end
+  local function fields(format, timestamp)
+    return date(format, timestamp).year, date(format, timestamp).month,
+           date(format, timestamp).day, date(format, timestamp).hour,
+           date(format, timestamp).min, date(format, timestamp).sec,
+           date(format, timestamp).yday, date(format, timestamp).wday,
+           date(format, timestamp).isdst
+  end
+  local names = {'year', 'month', 'day', 'hour', 'min', 'sec', 'yday', 'wday', 'isdst'}
+  for _, format in ipairs{'!*t', '*t'} do
+    for _, timestamp in ipairs{-1, 0, 951782400, 2147483648} do
+      local whole = date(format, timestamp)
+      local projected = {fields(format, timestamp)}
+      for index, name in ipairs(names) do assert(projected[index] == whole[name]) end
+    end
+  end
+  assert(second(date, '!*t', 59.0) == 59)
+  assert(second(date, '%Y', 0) == nil)
+  assert(second(function() return {sec = 42} end, '!*t', 0) == 42)
+  assert(not pcall(second, date, '!*t', math.maxinteger))
+
+  local calls, returns = 0, 0
+  debug.sethook(function(event)
+    if debug.getinfo(2, 'f').func == date then
+      if event == 'call' then
+        calls = calls + 1
+        assert(debug.setlocal(2, 2, 59))
+      elseif event == 'return' then
+        returns = returns + 1
+      end
+    end
+  end, 'cr')
+  local observed = second(date, '!*t', 0)
+  debug.sethook()
+  assert(observed == 59 and calls == 1 and returns == 1)
+end
+
+do
   local difftime = os.difftime
   assert(difftime(19, 20) == -1 and math.type(difftime(20, 19)) == 'float')
   assert(difftime('20', 19.0) == 1 and select('#', difftime(20, 19, false)) == 1)
