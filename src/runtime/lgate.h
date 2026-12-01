@@ -38,7 +38,7 @@ enum { LUA_NATIVE_ARGUMENTS = 8 };
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
        LUA_NATIVE_FRAME_SHIFT = 2 };
 
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__)
 #define LUA_NATIVE_RESULT_VIEW 1
 typedef uint64_t LuaNativeState;
 #else
