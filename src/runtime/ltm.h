@@ -65,6 +65,11 @@ typedef enum {
 
 #define ttypename(x)	luaT_typenames_[(x) + 1]
 
+#if !defined(HARDSTACKTESTS)
+LUAI_FUNC int luaT_tryTMres (lua_State *L, const TValue *f, const TValue *p1,
+                              const TValue *p2, StkId result);
+#endif
+
 LUAI_DDEC(const char *const luaT_typenames_[LUA_TOTALTYPES];)
 
 

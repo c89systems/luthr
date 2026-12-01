@@ -4,6 +4,7 @@
 #include "laccess.h"
 #include "ltableaccess.h"
 #include "ldo.h"
+#include "ljit.h"
 #include "lvm.h"
 
 _Static_assert(LUA_TABLE_WRITERS % LUA_TABLE_WRITER_GROUPS == 0,
@@ -495,3 +496,12 @@ int luaH_trysetfield (lua_State *L, Table *table, const TValue *key, TValue *val
     return tryprivatefield(L, table, key, value, raw);
   return luaH_tryset(L, table, key, value, raw);
 }
+
+#if LUA_PORTABLE_INTEGER_LOOPS
+int luaH_trylocalscalarfield (lua_State *L, Table *table, TString *name,
+                              const TValue *value) {
+  return __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == cast(uintptr_t, L) &&
+    !(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) &&
+    replacelocalscalar(L, table, name, value);
+}
+#endif

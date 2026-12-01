@@ -412,4 +412,47 @@ do
   debug.sethook()
   assert(traced==1 and calls==258)
 end
+
+do
+  local function sum(object,n)
+    local total=0
+    for i=1,n do
+      object.value=i
+      total=total+object.total
+    end
+    return total
+  end
+  local function read(object,key)
+    assert(key=='total')
+    return object.value*2
+  end
+  local object=setmetatable({value=0},{__index=read})
+  assert(sum(object,500)==500*501 and object.value==500)
+
+  local calls=0
+  debug.sethook(function()
+    if debug.getinfo(2,'f').func==read then calls=calls+1 end
+  end,'c')
+  assert(sum(object,500)==500*501 and object.value==500)
+  debug.sethook()
+  assert(calls==500)
+
+  local co=coroutine.create(function()
+    local mt={__index=function(self,key)
+      assert(key=='total' and self.value==1)
+      coroutine.yield(self.value)
+      return self.value*2
+    end}
+    local row=setmetatable({value=0},mt)
+    local result=sum(row,500)
+    return result,row.value
+  end)
+  local ok,value=coroutine.resume(co)
+  assert(ok and value==1)
+  local _,row=debug.getlocal(co,2,1)
+  assert(type(row)=='table')
+  getmetatable(row).__index=read
+  local done,total,last=coroutine.resume(co)
+  assert(done and total==500*501 and last==500)
+end
 print('metatables: hits, misses, writes, replacement, cache, GC, mixed keys, self/pair ownership, errors passed')

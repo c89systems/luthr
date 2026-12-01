@@ -40,7 +40,8 @@ enum {
   LUA_LOOP_METHOD = 64, LUA_LOOP_FILL_RECORDS = 128,
   LUA_LOOP_METHOD_SHIFT = 8,  /* receiver register when LUA_LOOP_METHOD is set */
   LUA_LOOP_INTEGERS = 1u << 8, LUA_LOOP_FLOATS = 1u << 9,
-  LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS
+  LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
+  LUA_LOOP_FIELDS = 1u << 10
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 
@@ -48,6 +49,8 @@ enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
                                           unsigned);
 LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
+LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
+LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
 LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
 LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
