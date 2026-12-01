@@ -1369,6 +1369,25 @@ void luaV_finishOp (lua_State *L) {
 */
 
 
+#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__))
+/* A numeric builtin with one result can write it in the caller's frame
+** without allocating the general leaf result buffer or moving results. */
+l_sinline int tryunaryresult (lua_State *L, StkId func, int nargs, int wanted) {
+  unsigned builtin = bcfindex(s2v(func));
+  TValue result;
+  if (wanted != 1 || nargs < 1 || builtin < LUA_LEAF_MATH_sin ||
+      builtin > LUA_LEAF_MATH_ceil || gethookmask(L) ||
+      (L->openupval != NULL && L->openupval->level >= savestack(L, func)))
+    return 0;
+  if (luaB_leafmath(builtin, s2v(func + 1), &result) < 0 ||
+      l_unlikely(gethookmask(L)))
+    return 0;
+  setobj2s(L, func, &result);
+  L->top.p = func + 1;
+  return 1;
+}
+#endif
+
 /* The per-frame filter occupies otherwise unused union space. Only a possible
 ** captured operand searches the open-cell list; it never parks or reallocates.
 ** Multiple reads of an aliased operand use the same register shadow. */
