@@ -685,6 +685,20 @@
         */
         StkId ra = RA(i);
         readrange(ra, 3 + (GETARG_C(i) > 3 ? GETARG_C(i) : 3));
+#if LUA_PORTABLE_INTEGER_LOOPS
+        if (GETARG_C(i) == 1 && ttisCclosure(s2v(ra))) {
+          CClosure *iterator = clCvalue(s2v(ra));
+          if (iterator->managed && iterator->f == luaB_auxwrap) {
+            const Instruction *next = luaJ_wraploop(L, cl->p, ip, iterator);
+            if (next != NULL) {
+              pc = next;
+              updatetrap(ci);
+              updatebase(ci);
+              vmbreak;
+            }
+          }
+        }
+#endif
         setobjs2s(L, ra + 5, ra + 3);  /* copy the control variable */
         setobjs2s(L, ra + 4, ra + 1);  /* copy state */
         setobjs2s(L, ra + 3, ra);  /* copy function */

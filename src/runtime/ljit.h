@@ -52,6 +52,9 @@ LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
+LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
+                                             const Instruction *call,
+                                             CClosure *closure);
 LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
 LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
 #endif

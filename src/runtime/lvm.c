@@ -21,6 +21,7 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lbuiltin.h"
+#include "lcontrol.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"

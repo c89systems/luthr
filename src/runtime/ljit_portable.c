@@ -4,6 +4,7 @@
 
 #include "lbuiltin.h"
 #include "ldebug.h"
+#include "lgate.h"
 #include "ljit.h"
 #include "ljitcall.h"
 #include "ltask.h"
@@ -35,10 +36,9 @@ typedef struct NumericLoop {
 ** The integer induction variable is read-only. In a floating-point body it
 ** can take part in arithmetic with a float, but can't be copied or used in
 ** integer-only arithmetic, which would need an integer output slot. */
-static unsigned numericloopplan (const Proto *p, const Instruction *body,
-                                 unsigned words, NumericLoop *plan) {
-  const Instruction *end = body + words - 1;
-  unsigned index = GETARG_A(*end) + 2;
+static unsigned loopplan (const Proto *p, const Instruction *body,
+                           const Instruction *end, unsigned index,
+                           uint32_t hidden, NumericLoop *plan) {
   uint32_t indexbit;
   unsigned flags = PORTABLE_FLOAT_LOOPS ? LUA_LOOP_NUMERIC : LUA_LOOP_INTEGERS;
   if (p->maxstacksize > PORTABLE_REGISTERS) return 0;
@@ -99,14 +99,21 @@ static unsigned numericloopplan (const Proto *p, const Instruction *body,
         break;
       default: return 0;
     }
-    /* The language cannot reference the hidden remaining count or step. */
-    if (flags == 0 || (uses & (UINT32_C(3) << (index - 2)))) return 0;
+    if (flags == 0 || ((uses | (UINT32_C(1) << dst)) & hidden)) return 0;
     plan->live |= uses & ~plan->writes & ~indexbit;
     plan->uses_index |= (uses & indexbit) != 0;
     plan->writes |= UINT32_C(1) << dst;
     plan->ops[plan->count++] = (NumericLoopOp){code, dst, left, right, constant};
   }
   return body == end && plan->count != 0 ? flags : 0;
+}
+
+static unsigned numericloopplan (const Proto *p, const Instruction *body,
+                                 unsigned words, NumericLoop *plan) {
+  const Instruction *end = body + words - 1;
+  unsigned control = GETARG_A(*end);
+  if (control + 2 >= PORTABLE_REGISTERS) return 0;
+  return loopplan(p, body, end, control + 2, UINT32_C(3) << control, plan);
 }
 
 unsigned luaJ_numericloopflags (const Proto *p, const Instruction *body,
@@ -340,6 +347,73 @@ int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
   caller->u.l.rootpc = edge - 1;
   L->poll_remaining -= words;
   return 1;
+}
+
+/* A wrapped iterator can keep the suspended child reserved while the parent
+** executes a scalar loop body. Any resume that needs a wrapper frame or can
+** run user code exits at TFORCALL with both stacks in their normal state. */
+const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
+                                   const Instruction *call, CClosure *closure) {
+  const Instruction *edge = call + 1, *body, *next = NULL;
+  unsigned control = GETARG_A(*call), words, cost, batch;
+  CallInfo *ci = L->ci;
+  NumericLoop plan;
+  lua_State *co;
+  StkId base, iterator;
+  lua_assert(GETARG_C(*call) == 1);
+  if (control + 5 >= PORTABLE_REGISTERS || ci->u.l.trap || gethookmask(L) ||
+      L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
+      L->stack_peer != NULL || L->object_scopes != NULL || luaW_ownsheap(L))
+    return NULL;
+  /* The caller verifies the function identity. Only its owning state can
+  ** access this private wrapper's capture while it retains admission. */
+  if (closure->nupvalues != 1 || !luaA_local(L, obj2gco(closure)) ||
+      !ttisthread(&closure->upvalue[0])) return NULL;
+  co = thvalue(&closure->upvalue[0]);
+  if (co == L) return NULL;
+  lua_assert(GET_OPCODE(*edge) == OP_TFORLOOP && GETARG_A(*edge) == control);
+  words = GETARG_Bx(*edge);
+  if (words < 3 || words > PORTABLE_LOOP_OPS * 2 + 2 ||
+      words > cast_uint(edge + 1 - p->code)) return NULL;
+  body = edge + 1 - words;
+  /* The iterator frame occupies the three control slots and the new
+  ** result. Call scratch registers have no live inputs at body entry. */
+  if (!(loopplan(p, body, call, control + 3, UINT32_C(7) << control,
+                 &plan) & LUA_LOOP_INTEGERS) ||
+      (plan.live & (UINT32_C(3) << (control + 4))) ||
+      (ci->u.l.captures & (plan.live | plan.writes | (UINT64_C(63) << control))))
+    return NULL;
+  cost = plan.count + 1;  /* charge each body and each iterator call */
+  batch = (L->poll_remaining - 1) / cost;
+  if (batch < 2) return NULL;
+  if (batch > PORTABLE_LOOP_BATCH) batch = PORTABLE_LOOP_BATCH;
+  ci->u.l.rootpc = call;
+  ci->u.l.savedpc = edge;
+  if (!luaX_joinpair(L, co)) return NULL;
+  base = ci->func.p + 1;
+  iterator = base + control;
+  for (; batch != 0; batch--) {
+    TValue previous;
+    setobj(L, &previous, s2v(iterator + 3));
+    if (luaD_tryresumepair(L, co, iterator + 3, 2, 2) < 0) break;
+    setobjs2s(L, iterator + 4, iterator + 1);
+    setobj2s(L, iterator + 5, &previous);
+    L->poll_remaining--;
+    if (ttisnil(s2v(iterator + 3))) {
+      next = edge + 1;
+      break;
+    }
+    if (!ttisinteger(s2v(iterator + 3)) ||
+        !runintegerbatch(&plan, base, 1, control + 3,
+                         l_castS2U(ivalue(s2v(iterator + 3))), 0)) {
+      next = body;
+      break;
+    }
+    next = call;
+    L->poll_remaining -= plan.count;
+  }
+  luaX_transferpair(co, L);
+  return next;
 }
 #endif
 

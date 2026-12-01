@@ -153,4 +153,68 @@ for i = 1, 200 do
 end
 assert(select('#', bounded()) == 0 and wrapper_hooks == 2)
 
+local function fold(iterator, closer, seed)
+  local function initial() return seed end
+  local sum, squares = seed, 0
+  for value in iterator, nil, nil, closer do
+    sum = sum + value
+    squares = squares + value * value
+  end
+  assert(initial() == seed)
+  return sum, squares
+end
+
+local closed = 0
+local marker = {}
+local closer = setmetatable({}, {__close = function(self, err)
+  closed = closed + 1
+  assert(self ~= nil and (err == nil or err == marker))
+end})
+local function sequence(limit, first, last)
+  return coroutine.wrap(function()
+    for i = 1, limit do yield(i, 17) end
+    if first then yield(first) end
+    if last then yield(last) end
+  end)
+end
+local sum, squares = fold(sequence(512, 513, 514), closer, math.maxinteger)
+assert(sum == math.maxinteger + 514 * 515 // 2)
+assert(squares == 514 * 515 * 1029 // 6 and closed == 1)
+
+sum, squares = fold(sequence(400, 0.5), closer, 0)
+assert(sum == 80200.5 and squares == 400 * 401 * 801 // 6 + 0.25)
+assert(closed == 2)
+
+-- A scalar resume may succeed while the caller needs a metamethod.
+local accumulator = setmetatable({total = 0}, {__add = function(self, value)
+  self.total = self.total + value
+  return self
+end})
+sum, squares = fold(sequence(60), nil, accumulator)
+assert(sum == accumulator and sum.total == 1830 and squares == 60 * 61 * 121 // 6)
+
+local function fold_captured(iterator)
+  local captured = 0
+  local function observe() return captured end
+  for value in iterator do captured = captured + value end
+  return observe()
+end
+assert(fold_captured(sequence(302)) == 302 * 303 // 2)
+
+local aborted = coroutine.wrap(function()
+  for i = 1, 257 do yield(i) end
+  error(marker)
+end)
+local ok, err = pcall(fold, aborted, closer, 0)
+assert(not ok and err == marker and closed == 3)
+
+local until_nil = coroutine.wrap(function()
+  for i = 1, 300 do yield(i) end
+  yield(nil)
+  yield(301)
+end)
+sum, squares = fold(until_nil, closer, 0)
+assert(sum == 45150 and squares == 300 * 301 * 601 // 6 and closed == 4)
+assert(until_nil() == 301)
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')

@@ -31,6 +31,17 @@ local function checkdate(date, second)
          date.yday==60 and date.wday==3 and date.isdst==false)
 end
 local workloads={
+  wrapped_yields=function(id)
+    local limit=n
+    local yield=coroutine.yield
+    local next_value=coroutine.wrap(function()
+      for i=1,limit do yield(i) end
+    end)
+    local sum=0
+    for value in next_value do sum=sum+value end
+    if id%2==0 then collectgarbage('step') end
+    return sum
+  end,
   integers=function()
     local sum=0
     for i=1,n do sum=sum+i end
