@@ -58,6 +58,13 @@ else()
   set(export_dynamic "LINKER:--export-dynamic")
 endif()
 target_link_options(upstream_lua PRIVATE "${export_dynamic}")
+if(LUTHR_TARGET MATCHES "-linux-gnu$")
+  # glibc's clone3 fallback can leave ENOSYS alongside a valid wait status.
+  # Adapt the reference CLI used by the compatibility suite. The benchmark
+  # reference library and the vendored Lua sources remain pristine.
+  target_sources(upstream_lua PRIVATE reference_process_status.c)
+  target_link_options(upstream_lua PRIVATE "LINKER:--wrap=system")
+endif()
 
 foreach(runtime IN ITEMS upstream luthr)
   luthr_test_program(benchmark_${runtime} benchmark_host.c)

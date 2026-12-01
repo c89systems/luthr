@@ -114,6 +114,23 @@ static void execute(lua_State *state, const char *source) {
     fprintf(stderr, "file library: %s\n", lua_tostring(state, -1));
   require(status == LUA_OK);
 }
+
+static void check_process_status(lua_State *state) {
+  int status = system("exit 7");
+  require(status > 0);
+  errno = ENOSYS;
+  require(luaL_execresult(state, status) == 3);
+  require(lua_isnil(state, -3) && lua_isstring(state, -2));
+  require(strcmp(lua_tostring(state, -2), "exit") == 0);
+  require(lua_tointeger(state, -1) == 7);
+  lua_pop(state, 3);
+
+  errno = ECHILD;
+  require(luaL_execresult(state, -1) == 3);
+  require(lua_isnil(state, -3) && lua_isstring(state, -2));
+  require(lua_tointeger(state, -1) == ECHILD);
+  lua_pop(state, 3);
+}
 void __real_flockfile(FILE *file);
 void __wrap_flockfile(FILE *file) {
   if (__atomic_exchange_n(&active->wait_for_read, 0, __ATOMIC_ACQ_REL))
@@ -493,7 +510,8 @@ static void *run(void *context) {
   lua_pushstring(state, test->directory);
   lua_setglobal(state, "directory");
   write_file(test, source, sizeof(source) - 1);
-  if (strstr(test->mode, "semantics"))
+  if (strstr(test->mode, "semantics")) {
+    check_process_status(state);
     execute(state,
             "local f=assert(loadfile(path,'t',{marker=9})); local a,b,c,d=f(); "
             "assert(a==9 and b==42 and c==nil and d==7); marker=9; "
@@ -501,7 +519,7 @@ static void *run(void *context) {
             "assert(select('#',dofile(path))==4); "
             "assert(not pcall(assert(loadfile(path,'t',nil)))); "
             "local old=dofile; assert(require('_G').dofile==old)");
-  else if (strstr(test->mode, "errors")) {
+  } else if (strstr(test->mode, "errors")) {
     execute(
         state,
         "for _,f in ipairs({function() loadfile({}) end, "
