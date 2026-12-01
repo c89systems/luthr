@@ -541,6 +541,8 @@ static void close_state (lua_State *L, int owns_gate) {
              getgcbytes(g) == sizeof(global_State) && g->GCretired == 0);
   if (owns_gate) {
     luaW_start(L);
+    /* A native call closing the state never returns through its handoff. */
+    luaX_endnativevalues(&L->stack_gate);
     lua_unlock(L);
   }
   luaX_destroygate(&L->stack_gate);
