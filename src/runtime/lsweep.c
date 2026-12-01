@@ -71,7 +71,7 @@ void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked) {
       *luaMP_sweepcursor(g, pool) = *luaMP_sweephead(g, pool);
     }
   }
-  __atomic_fetch_and(&g->world.control, ~cast(uint64_t, AGEBITS),
+  __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, AGEBITS),
                    __ATOMIC_RELAXED);
   plan->base_marked = marked;
   plan->next = g->allgc;

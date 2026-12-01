@@ -41,13 +41,13 @@ l_sinline void scanfence (void) {
 void luaHS_scanbegin (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = L->admission;
-  uint64_t epoch = luaW_epoch(luaW_control(world));
+  uint64_t epoch = luaW_currentepoch(world);
   lua_assert(participant->storage_scan == 0);
   __atomic_store_n(&participant->storage_scan, epoch | 1u, __ATOMIC_SEQ_CST);
   /* If a reclaiming batch advanced the epoch before seeing this record,
   ** acquire that publication before accessing a table. Keep the earlier
   ** epoch in the record as a conservative bound for later batches. */
-  (void)luaW_control(world);
+  (void)luaW_currentepoch(world);
   __atomic_fetch_add(&world->storage_scanners, SCAN_READER, __ATOMIC_SEQ_CST);
   scanfence();
 }
@@ -106,7 +106,7 @@ static LuaTableRetirement *finishbatch (lua_State *L) {
   /* The replacement's release-publication precedes this epoch. An entrant
   ** announcing a later epoch must observe the replacement. Older entrants
   ** remain registered until a safepoint or API withdrawal. */
-  epoch = luaW_epoch(__atomic_fetch_add(&world->control, LUA_WORLD_EPOCH_STEP,
+  epoch = luaW_epoch(__atomic_fetch_add(luaW_epochcounter(world), LUA_WORLD_EPOCH_STEP,
                                         __ATOMIC_SEQ_CST));
   for (block = head; block != NULL; block = block->next) block->epoch = epoch;
   __atomic_fetch_add(&world->storage_bytes, L->storage_bytes, __ATOMIC_RELAXED);
@@ -136,7 +136,7 @@ static void notify (LuaWorld *world) {
 
 void luaHS_quiescent (lua_State *L) {
   LuaWorld *world = &G(L)->world;
-  luaHS_announce(world, L->admission, luaW_epoch(luaW_control(world)));
+  luaHS_announce(world, L->admission, luaW_currentepoch(world));
 }
 
 void luaHS_report (LuaWorld *world, LuaParticipation *participant,
@@ -152,7 +152,7 @@ void luaHS_report (LuaWorld *world, LuaParticipation *participant,
 static uint64_t minimum (LuaWorld *world, int collector_only,
                          uint64_t *shared) {
   LuaParticipation *participant;
-  uint64_t result = luaW_epoch(luaW_control(world));
+  uint64_t result = luaW_currentepoch(world);
   uint64_t readers = result;
   uint64_t grace = __atomic_load_n(&world->storage_grace, __ATOMIC_ACQUIRE);
   for (participant = world->participants; participant != NULL;
@@ -273,7 +273,7 @@ static void waitstorage (lua_State *L, const LuaTableRetirement *block) {
                          __ATOMIC_SEQ_CST);
   }
   else if (--world->storage_waiters == 0)
-    __atomic_fetch_and(&world->control, ~cast(uint64_t, LUA_WORLD_STORAGE_WAIT),
+    __atomic_fetch_and(&world->control, ~cast(LuaWorldControl, LUA_WORLD_STORAGE_WAIT),
                        __ATOMIC_SEQ_CST);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   luaC_checksnapshot(L);

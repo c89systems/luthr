@@ -1107,11 +1107,11 @@ static void resetweakstamps (global_State *g) {
 }
 
 static void publishmarkstate (LuaWorld *world, unsigned mark) {
-  uint64_t control = __atomic_load_n(&world->control, __ATOMIC_RELAXED);
-  uint64_t next;
+  LuaWorldControl control = __atomic_load_n(&world->control, __ATOMIC_RELAXED);
+  LuaWorldControl next;
   lua_assert(!(mark & ~LUA_WORLD_MARK_MASK));
   do {
-    next = (control & ~cast(uint64_t, LUA_WORLD_MARK_MASK)) | mark;
+    next = (control & ~cast(LuaWorldControl, LUA_WORLD_MARK_MASK)) | mark;
   } while (!__atomic_compare_exchange_n(&world->control, &control, next, 0,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
@@ -1212,7 +1212,7 @@ void luaC_publishtraceplan (global_State *g) {
   luaP_begin(g);
   g->GCcyclelive = g->pacer.start;
   __atomic_fetch_add(&g->world.work_epoch, 1, __ATOMIC_RELEASE);
-  __atomic_fetch_and(&g->world.control, ~cast(uint64_t, LUA_MARK_ARMING),
+  __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, LUA_MARK_ARMING),
                      __ATOMIC_RELEASE);
 }
 
@@ -1220,7 +1220,7 @@ static void endtrace (lua_State *L) {
   global_State *g = G(L);
   lua_assert(L->world_depth != 0 && g->trace_stacks == NULL &&
              !__atomic_load_n(&g->trace_busy, __ATOMIC_ACQUIRE));
-  __atomic_fetch_and(&g->world.control, ~cast(uint64_t, LUA_MARK_ACTIVE),
+  __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, LUA_MARK_ACTIVE),
                    __ATOMIC_RELEASE);
   g->trace_weakcutoff = 0;
   luaX_checksync(pthread_mutex_lock(&g->trace_mutex));
@@ -1957,7 +1957,7 @@ static int stackready (global_State *g, GCObject *object) {
 
 static void finishstackqueue (global_State *g) {
   if (g->trace_stacks == NULL)
-    __atomic_fetch_and(&g->world.control, ~cast(uint64_t, LUA_WORLD_STACK_ROOTS),
+    __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, LUA_WORLD_STACK_ROOTS),
                        __ATOMIC_SEQ_CST);
 }
 
@@ -4063,7 +4063,7 @@ static uint64_t startfullcycle (lua_State *L) {
   starttrace(L, finish, 0);
   luaC_advancetrace(L);
   lua_assert(epoch == luaC_traceepoch(g));
-  __atomic_fetch_and(&g->world.control, ~cast(uint64_t, LUA_WORLD_SEAL_NURSERIES),
+  __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, LUA_WORLD_SEAL_NURSERIES),
                      __ATOMIC_SEQ_CST);
   luaW_start(L);
   return epoch;

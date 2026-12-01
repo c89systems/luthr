@@ -40,6 +40,12 @@ enum {
 
 enum { LUA_WORLD_RETAIN_COLLECTOR = 1, LUA_WORLD_RETAIN_MUTATORS = 2 };
 
+#if UINTPTR_MAX == UINT32_MAX
+typedef uint32_t LuaWorldControl;
+#else
+typedef uint64_t LuaWorldControl;
+#endif
+
 typedef struct LuaWorld {
   pthread_mutex_t mutex;
   pthread_cond_t changed, resumed, rendezvous;
@@ -54,7 +60,11 @@ typedef struct LuaWorld {
   uint64_t arm_epoch;  /* atomic epoch published before the arm request */
   struct LuaTableRetirement *storage_retired;  /* atomic producer list */
   struct LuaTableRetirement *storage_pending;  /* sole storage_busy consumer */
-  uint64_t control, storage_grace;
+  LuaWorldControl control;
+#if UINTPTR_MAX == UINT32_MAX
+  uint64_t storage_epoch;
+#endif
+  uint64_t storage_grace;
   size_t storage_bytes;
   unsigned storage_busy, storage_workers;
   unsigned storage_scanners;  /* atomic count above the collector wait bit */
@@ -66,7 +76,7 @@ typedef struct LuaWorld {
   LuaParticipation *rendezvous_cursor;  /* world.mutex, unchecked suffix */
 } LuaWorld;
 
-l_sinline LUA_ARM_INLINE uint64_t luaW_control (const LuaWorld *world) {
+l_sinline LUA_ARM_INLINE LuaWorldControl luaW_control (const LuaWorld *world) {
   return __atomic_load_n(&world->control, __ATOMIC_SEQ_CST);
 }
 
@@ -84,6 +94,37 @@ l_sinline int luaW_heapheld (const LuaWorld *world) {
 
 l_sinline uint64_t luaW_epoch (uint64_t control) {
   return control & ~cast(uint64_t, LUA_WORLD_EPOCH_STEP - 1);
+}
+
+/* Stack operations see requests directly in a native-width word. Storage
+** readers and reclaimers separately order their 64-bit epoch on ARMhf. */
+#if UINTPTR_MAX == UINT32_MAX
+#define luaW_epochcounter(world) (&(world)->storage_epoch)
+#else
+#define luaW_epochcounter(world) (&(world)->control)
+#endif
+
+l_sinline LUA_ARM_INLINE uint64_t luaW_currentepoch (const LuaWorld *world) {
+  return luaW_epoch(__atomic_load_n(luaW_epochcounter(world), __ATOMIC_SEQ_CST));
+}
+
+l_sinline LUA_ARM_INLINE uint64_t luaW_epochat (const LuaWorld *world,
+                                               LuaWorldControl control) {
+#if UINTPTR_MAX == UINT32_MAX
+  UNUSED(control);
+  return luaW_currentepoch(world);
+#else
+  UNUSED(world);
+  return luaW_epoch(control);
+#endif
+}
+
+l_sinline LUA_ARM_INLINE void luaW_acquireepoch (const LuaWorld *world) {
+#if UINTPTR_MAX == UINT32_MAX
+  (void)luaW_currentepoch(world);
+#else
+  UNUSED(world);  /* the request load has already acquired the packed epoch */
+#endif
 }
 
 LUAI_FUNC int luaW_init (struct global_State *g);

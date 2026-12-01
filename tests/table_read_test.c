@@ -719,14 +719,14 @@ static void resume_epoch(lua_State *state) {
   luaW_deactivate(state);
   /* A storage epoch wrapping through zero must leave the mark colours intact.
    */
-  __atomic_fetch_add(&world->control,
+  __atomic_fetch_add(luaW_epochcounter(world),
                      (uint64_t)0 - LUA_WORLD_EPOCH_STEP -
-                         luaW_epoch(luaW_control(world)),
+                         luaW_currentepoch(world),
                      __ATOMIC_SEQ_CST);
   require(luaC_markstate(G(state)) == marks);
-  __atomic_fetch_add(&world->control, LUA_WORLD_EPOCH_STEP, __ATOMIC_SEQ_CST);
-  require(luaW_epoch(luaW_control(world)) == 0 &&
-          luaC_markstate(G(state)) == marks);
+  __atomic_fetch_add(luaW_epochcounter(world), LUA_WORLD_EPOCH_STEP,
+                     __ATOMIC_SEQ_CST);
+  require(luaW_currentepoch(world) == 0 && luaC_markstate(G(state)) == marks);
   __atomic_fetch_or(&world->control, LUA_WORLD_STORAGE_WAIT, __ATOMIC_SEQ_CST);
   /* Resumption runs under world.mutex even when a new epoch needs reporting.
    * It must not recursively acquire that mutex to notify storage waiters. */
@@ -738,15 +738,16 @@ static void resume_epoch(lua_State *state) {
    * concurrent request. A subsequent API entry announces the latest epoch. */
   luaW_stop(state);
   require((luaW_control(world) & LUA_WORLD_REQUESTS) == requests);
-  __atomic_fetch_add(&world->control, LUA_WORLD_EPOCH_STEP, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(luaW_epochcounter(world), LUA_WORLD_EPOCH_STEP,
+                     __ATOMIC_SEQ_CST);
   require((luaW_control(world) & LUA_WORLD_REQUESTS) == requests);
   luaW_start(state);
   require((luaW_control(world) & LUA_WORLD_REQUESTS) == LUA_WORLD_STORAGE_WAIT);
   require(luaC_markstate(G(state)) == marks);
   luaX_unlockstate(state);
   luaX_lockstate(state);
-  require(state->admission->storage_epoch == luaW_epoch(luaW_control(world)));
-  __atomic_fetch_and(&world->control, ~(uint64_t)LUA_WORLD_STORAGE_WAIT,
+  require(state->admission->storage_epoch == luaW_currentepoch(world));
+  __atomic_fetch_and(&world->control, ~(LuaWorldControl)LUA_WORLD_STORAGE_WAIT,
                      __ATOMIC_SEQ_CST);
   luaX_unlockstate(state);
 }
@@ -765,12 +766,11 @@ static void batching(lua_State *state) {
   luaX_lockstate(state);
   luaHS_reclaim(state, LUAHS_DRAIN);
   table = hvalue(s2v(state->stack.p + 1));
-  epoch = luaW_epoch(luaW_control(world));
+  epoch = luaW_currentepoch(world);
   for (i = 0; i < 16; i++)
     luaH_resize(state, table, 0, i % 2 ? 16 : 32);
   require(state->storage_bytes != 0 && state->storage_bytes < 65536);
-  require(world->storage_bytes == 0 &&
-          luaW_epoch(luaW_control(world)) == epoch);
+  require(world->storage_bytes == 0 && luaW_currentepoch(world) == epoch);
   mutex_calls = 0;
   measuring = 1;
   for (i = 0; i < 1000; i++) {
@@ -781,7 +781,7 @@ static void batching(lua_State *state) {
   require(mutex_calls == 0);
   luaX_unlockstate(state);
   require(state->storage_retired == NULL && state->storage_bytes == 0);
-  require(luaW_epoch(luaW_control(world)) == epoch + LUA_WORLD_EPOCH_STEP);
+  require(luaW_currentepoch(world) == epoch + LUA_WORLD_EPOCH_STEP);
   lua_gc(state, LUA_GCCOLLECT);
   require(world->storage_bytes == 0);
 }

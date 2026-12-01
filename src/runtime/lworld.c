@@ -60,6 +60,9 @@ int luaW_init (global_State *g) {
   int status, i;
   luaX_initappend();
   world->control = bitmask(MAJOR0BIT);
+#if UINTPTR_MAX == UINT32_MAX
+  world->storage_epoch = 0;
+#endif
   world->entry_waiting = 0;
   world->stop_slots = 0;
   g->seals_pending = 0;
@@ -317,7 +320,7 @@ static void notifyrendezvous (global_State *g, lua_State *L) {
   if (control & LUA_WORLD_ARM_TRACE) {
     if (!rendezvousready(world, 1)) return;
     luaC_publishtraceplan(g);
-    __atomic_fetch_and(&world->control, ~cast(uint64_t, LUA_WORLD_ARM_TRACE),
+    __atomic_fetch_and(&world->control, ~cast(LuaWorldControl, LUA_WORLD_ARM_TRACE),
                        __ATOMIC_SEQ_CST);
     if (heapcount(world) == 0) grantheap(world, L);
     luaQ_wake(&g->phase_changed, &g->phase_waiters);
@@ -420,9 +423,9 @@ static void __attribute__((noinline)) awaitentry (lua_State *L, LuaWorld *world)
 ** observes the stop before any managed access or storage borrow. */
 void luaW_enter (lua_State *L) {
   LuaWorld *world = &G(L)->world;
-  uint64_t control = luaW_control(world);
+  LuaWorldControl control = luaW_control(world);
   lua_assert(luaW_active(L->admission));
-  luaHS_announce(world, L->admission, luaW_epoch(control));
+  luaHS_announce(world, L->admission, luaW_epochat(world, control));
   if (l_unlikely(control & LUA_WORLD_STOPPED)) awaitentry(L, world);
   else {
     if (l_unlikely(control & LUA_WORLD_ARM_TRACE)) luaW_acktrace(L);
@@ -523,7 +526,7 @@ void luaW_stop (lua_State *L) {
   /* Publication drains the parked owners' retirement batches. Tentative
   ** entries cannot touch these buffers until the world resumes. */
   __atomic_store_n(&world->storage_grace,
-    luaW_epoch(luaW_control(world)), __ATOMIC_RELEASE);
+    luaW_currentepoch(world), __ATOMIC_RELEASE);
   luaC_drainbarriers(L);
 }
 
@@ -538,7 +541,7 @@ void luaW_start (lua_State *L) {
   ** scan. They cannot access managed data until stopped becomes false. */
   luaW_resume(L);  /* the collector resumes as an ordinary mutator */
   world->stop_slots = 0;
-  __atomic_fetch_and(&world->control, ~cast(uint64_t, LUA_WORLD_STOPPED),
+  __atomic_fetch_and(&world->control, ~cast(LuaWorldControl, LUA_WORLD_STOPPED),
                      __ATOMIC_SEQ_CST);
   /* A gate can release during a stop that does not consume marking work. */
   if (luaC_waitingstacks(G(L))) luaC_readystack(G(L), 0);

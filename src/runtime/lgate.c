@@ -534,11 +534,12 @@ l_sinline LUA_ARM_INLINE void resumehostcall (lua_State *L, NativeStackContext *
   if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
         cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-    uint64_t control = luaW_control(&G(L)->world);
+    LuaWorld *world = &G(L)->world;
+    LuaWorldControl control = luaW_control(world);
     luaX_claimstack(&L->stack_gate);
     if (l_unlikely((control & (LUA_WORLD_REQUESTS | LUA_MARK_ACTIVE)) ||
         __atomic_load_n(&L->admission->storage_epoch, __ATOMIC_RELAXED) !=
-          luaW_epoch(control)))
+          luaW_epochat(world, control)))
       luaW_enter(L);
     preparecall(L, context);
   }

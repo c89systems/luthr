@@ -196,14 +196,18 @@ l_sinline LUA_ARM_INLINE void luaX_publishsharedread (LuaStackGate *gate, uint64
 ** layout either joins the announced epoch or precedes the recheck. */
 l_sinline LUA_ARM_INLINE int luaX_retainstorage (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
-  uint64_t control = luaW_control(&G(L)->world);
+  LuaWorld *world = &G(L)->world;
+  LuaWorldControl control = luaW_control(world);
   lua_assert(__atomic_load_n(&gate->values, __ATOMIC_RELAXED) == LUA_GATE_VALUES);
   requests |= LUA_WORLD_STORAGE_WAIT;
   if (control & requests) return 0;
-  luaX_publishsharedread(gate, luaW_epoch(control));
+  luaX_publishsharedread(gate, luaW_epochat(world, control));
   /* The existing values ticket has already validated the carrier. A full
   ** gate must join that ticket before installing another activation. */
-  if (luaX_boundedstackready(L, requests)) return 1;
+  if (luaX_boundedstackready(L, requests)) {
+    luaW_acquireepoch(world);
+    return 1;
+  }
   __atomic_store_n(&gate->values, LUA_GATE_VALUES, __ATOMIC_RELEASE);
   return 0;
 }
@@ -248,11 +252,11 @@ l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
   luaX_releaseread(L, 0);
 }
 
-/* Publish the epoch with the stack claim, then acquire the current control
-** word before loading a layout. A reclaimer either sees the earlier ticket
-** or its replacement preceded the reader's final control-word load. */
+/* Publish the epoch with the stack claim, then acquire the current epoch
+** before loading a layout. A reclaimer either sees the earlier ticket
+** or its replacement preceded the final epoch acquisition. */
 l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
-  uint64_t control;
+  LuaWorldControl control;
   if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
       ~LUA_GATE_OFFER_MASK) return 0;
   control = luaW_control(&G(L)->world);
@@ -260,12 +264,15 @@ l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
   if (control & requests) return 0;
 #if UINTPTR_MAX == UINT32_MAX
   if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
-  luaX_publishsharedread(&L->stack_gate, luaW_epoch(control));
+  luaX_publishsharedread(&L->stack_gate, luaW_epochat(&G(L)->world, control));
 #else
   if (!luaX_claimvalues(&L->stack_gate,
                         luaW_epoch(control) | LUA_GATE_SHARED_READ)) return 0;
 #endif
-  if (l_likely(luaX_boundedready(L, requests))) return 1;
+  if (l_likely(luaX_boundedready(L, requests))) {
+    luaW_acquireepoch(&G(L)->world);
+    return 1;
+  }
   luaX_leavesharedread(L);
   return 0;
 }
