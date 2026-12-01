@@ -9,12 +9,7 @@
 #include "ljitcall.h"
 #include "ltask.h"
 
-#if LUA_PORTABLE_INTEGER_LOOPS
-#if defined(__arm__) && defined(__ARM_PCS_VFP) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
-#define PORTABLE_FLOAT_LOOPS 1
-#else
-#define PORTABLE_FLOAT_LOOPS 0
-#endif
+#if LUA_PORTABLE_INTEGER_LOOPS || LUA_PORTABLE_FLOAT_LOOPS
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
 _Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,
                "bounded yields must fit the wrapper's reserved space");
@@ -40,7 +35,8 @@ static unsigned loopplan (const Proto *p, const Instruction *body,
                            const Instruction *end, unsigned index,
                            uint32_t hidden, NumericLoop *plan) {
   uint32_t indexbit;
-  unsigned flags = PORTABLE_FLOAT_LOOPS ? LUA_LOOP_NUMERIC : LUA_LOOP_INTEGERS;
+  unsigned flags = (LUA_PORTABLE_INTEGER_LOOPS ? LUA_LOOP_INTEGERS : 0) |
+                   (LUA_PORTABLE_FLOAT_LOOPS ? LUA_LOOP_FLOATS : 0);
   if (p->maxstacksize > PORTABLE_REGISTERS) return 0;
   indexbit = UINT32_C(1) << index;
   plan->count = plan->live = plan->writes = plan->uses_index = 0;
@@ -165,16 +161,18 @@ int runintegerbatch (
   return 1;
 }
 
-#if PORTABLE_FLOAT_LOOPS
+#if LUA_PORTABLE_FLOAT_LOOPS
 static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
                           unsigned induction, lua_Unsigned index,
                           lua_Unsigned step) {
   lua_Number registers[PORTABLE_REGISTERS], constants[PORTABLE_LOOP_OPS];
+#if defined(__arm__)
   /* ARM's VFP converts a signed word directly. A monotonic integer loop
   ** stays in that range when both endpoints do. */
   lua_Integer first = l_castU2S(index), last = l_castU2S(index + step * (count - 1));
   int narrow = first >= INT32_MIN && first <= INT32_MAX &&
                last >= INT32_MIN && last <= INT32_MAX;
+#endif
   unsigned i, j;
   uint32_t slots;
   for (slots = plan->live; slots != 0; slots &= slots - 1) {
@@ -188,9 +186,14 @@ static int runfloatbatch (const NumericLoop *plan, StkId base, unsigned count,
     constants[j] = ttisfloat(value) ? fltvalue(value) : cast_num(ivalue(value));
   }
   for (i = 0; i < count; i++, index += step) {
-    if (plan->uses_index)
+    if (plan->uses_index) {
+#if defined(__arm__)
       registers[induction] = narrow ? cast_num(cast(int32_t, l_castU2S(index)))
                                     : cast_num(l_castU2S(index));
+#else
+      registers[induction] = cast_num(l_castU2S(index));
+#endif
+    }
     for (j = 0; j < plan->count; j++) {
       const NumericLoopOp *op = &plan->ops[j];
       lua_Number right = op->right == PORTABLE_REGISTERS
@@ -237,7 +240,7 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
   if (count < 4) return 0;
   if (!(flags & LUA_LOOP_INTEGERS) ||
       !runintegerbatch(&plan, base, count, control + 2, index, step)) {
-#if PORTABLE_FLOAT_LOOPS
+#if LUA_PORTABLE_FLOAT_LOOPS
     if (!(flags & LUA_LOOP_FLOATS) ||
         !runfloatbatch(&plan, base, count, control + 2, index, step)) return 0;
 #else
@@ -255,7 +258,9 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index));
   return 0;
 }
+#endif
 
+#if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__)
 /* A literal without aliases can forward an array element from its source
 ** register. A write to that register invalidates subsequent forwarding. */
