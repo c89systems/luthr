@@ -78,25 +78,33 @@ jobs:
             done
           done
 
-      - name: Checkout the previous revision for a matched streaming comparison
+      - name: Checkout the previous revision for matched comparisons
         id: baseline
         if: ${{ !cancelled() && steps.performance.outcome == 'failure' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.before }}
-          path: build/streaming-baseline
+          path: build/performance-baseline
           persist-credentials: false
 
-      - name: Compare streaming with the previous revision on the same runner
+      - name: Compare workloads with the previous revision on the same runner
         if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         continue-on-error: true
         run: |
-          make -C build/streaming-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
-          baseline_dir="build/streaming-baseline/$BUILD_DIR"
+          make -C build/performance-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
+          baseline_dir="build/performance-baseline/$BUILD_DIR"
           cmake --build "$baseline_dir" --target luthr_shared --parallel 3
-          bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" |
-            tee -a "$GITHUB_STEP_SUMMARY"
+          report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
+          workloads=(streaming)
+          if [[ -s "$report" ]]; then
+            while IFS= read -r workload; do workloads+=("$workload"); done < <(
+              LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 && $1 != "streaming" && !seen[$1]++ {print $1}' "$report"
+            )
+          fi
+          for workload in "${workloads[@]}"; do
+            bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" "$workload"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve diagnostic results
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

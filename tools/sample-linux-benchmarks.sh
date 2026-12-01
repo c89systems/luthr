@@ -14,7 +14,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
 sample_benchmark() {
   local profile=$1 object
   shift
-  LUTHR_BENCHMARK_PROFILE="$profile.pcs" LD_PRELOAD="$profile_dir/sampler.so" "$@"
+  LUTHR_BENCHMARK_PROFILE="$profile.pcs" LD_PRELOAD="$profile_dir/sampler.so" "$@" </dev/null
   test -s "$profile.pcs"
   while IFS= read -r object; do
     if [[ -f $object ]]; then
@@ -48,17 +48,34 @@ sample_benchmark() {
   sed -n '1,15p' "$profile.calls.txt"
 }
 
-workloads=(floating_point closures metamethods coroutines native_callbacks streaming)
-if [[ ${build_dir##*/} == armhf-* ]]; then workloads+=(module_loading); fi
-for workload in "${workloads[@]}"; do
-  repetitions=4096
-  if [[ $workload == module_loading ]]; then repetitions=1024; fi
+profile_lua() {
+  local workload=$1 collector=$2 repetitions=$3 runtime
   for runtime in upstream luthr; do
-    sample_benchmark "$profile_dir/$workload-$runtime" \
+    sample_benchmark "$profile_dir/$workload-$collector-$runtime" \
       "$build_dir/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
-      "$build_dir/tests/e2e" "$workload" generational 1 0 1 "$repetitions"
+      "$build_dir/tests/e2e" "$workload" "$collector" 1 0 1 "$repetitions"
   done
-done
+}
+
+report="$build_dir/benchmarks/performance-gate/lua/summary.csv"
+if [[ -s $report ]]; then
+  # Profile the failing collector and budget up to four seconds per runtime.
+  while IFS=, read -r workload collector repetitions; do
+    profile_lua "$workload" "$collector" "$repetitions"
+  done < <(LC_ALL=C awk -F, '
+    NR > 1 && NF == 10 && $10 >= 1.25 {
+      wall = $8 > $9 ? $8 : $9
+      count = wall > 0 ? int(4e9 / wall * $3) : 1
+      if (count < 1) count = 1
+      if (count > 4096) count = 4096
+      printf "%s,%s,%d\n", $1, $2, count
+    }
+  ' "$report")
+else
+  for workload in floating_point closures metamethods coroutines native_callbacks streaming; do
+    profile_lua "$workload" generational 4096
+  done
+fi
 
 for workload in ledger event_report; do
   for runtime in upstream luthr; do
