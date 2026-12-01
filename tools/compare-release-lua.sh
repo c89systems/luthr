@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-  printf 'usage: %s <candidate-build-dir> <baseline-library>\n' "$0" >&2
+if [[ $# < 2 || $# > 3 ]]; then
+  printf 'usage: %s <candidate-build-dir> <baseline-library> [workload]\n' "$0" >&2
+  exit 2
+fi
+workload=${3:-streaming}
+if [[ ! $workload =~ ^[a-z][a-z_]*$ ]]; then
+  printf 'invalid Lua benchmark name %s\n' "$workload" >&2
   exit 2
 fi
 build_dir=$(cd -- "$1" && pwd -P)
 baseline_dir=$(cd -- "$(dirname "$2")" && pwd -P)
 baseline="$baseline_dir/$(basename "$2")"
 test -f "$baseline"
-output="$build_dir/benchmarks/performance-gate/streaming-pair.csv"
+output="$build_dir/benchmarks/performance-gate/$workload-pair.csv"
 mkdir -p "$(dirname -- "$output")"
 printf 'collector,variant,pair,sample,checksum,cpu_ns,wall_ns\n' > "$output"
 darwin=0
 if [[ $(uname -s) == Darwin ]]; then darwin=1; fi
 args=("$build_dir/tests/e2e/benchmark_luthr" tests/e2e/benchmark.lua
-      "$build_dir/tests/e2e" streaming)
+      "$build_dir/tests/e2e" "$workload")
 checksum=
 if ((darwin)); then
   loader=$(DYLD_PRINT_LIBRARIES=1 DYLD_LIBRARY_PATH="$baseline_dir" \
@@ -49,12 +54,12 @@ for collector in incremental generational; do
         record=$("${args[@]}" "$collector" 1 1 1 100)
       fi
       if [[ ! $record =~ ^1,([0-9]+),[0-9]+,[0-9]+$ ]]; then
-        printf 'invalid streaming sample from %s\n' "$variant" >&2
+        printf 'invalid %s sample from %s\n' "$workload" "$variant" >&2
         exit 1
       fi
       if [[ -z $checksum ]]; then checksum=${BASH_REMATCH[1]}; fi
       if [[ ${BASH_REMATCH[1]} != "$checksum" ]]; then
-        printf 'streaming checksum mismatch for %s\n' "$variant" >&2
+        printf '%s checksum mismatch for %s\n' "$workload" "$variant" >&2
         exit 1
       fi
       printf '%s,%s,%s,%s\n' "$collector" "$variant" "$pair" "$record" >> "$output"
@@ -73,6 +78,6 @@ LC_ALL=C awk -F, '
   BEGIN { modes["incremental"] = modes["generational"] = 1 }
 ' "$output" |
   LC_ALL=C sort -k1,1 -k2,2n |
-  LC_ALL=C awk '++samples[$1] == 4 {
-    printf "streaming/%s %.3fx previous revision wall time\n", $1, $2
+  LC_ALL=C awk -v workload="$workload" '++samples[$1] == 4 {
+    printf "%s/%s %.3fx previous revision wall time\n", workload, $1, $2
   }'

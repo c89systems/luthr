@@ -81,30 +81,34 @@ jobs:
             --volume "$PWD:/src" --workdir /src luthr-linux-diagnostics \
             bash tools/test-linux-diagnostics.sh "$TARGET"
 
-      - name: Checkout the previous revision for a matched streaming comparison
+      - name: Checkout the previous revision for matched performance comparisons
         id: baseline
-        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && matrix.arch == 'aarch64' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
+        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.before }}
-          path: build/streaming-baseline
+          path: build/performance-baseline
           persist-credentials: false
 
-      - name: Compare streaming with the previous revision on the same runner
+      - name: Compare Lua workloads with the previous revision on the same runner
         if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         continue-on-error: true
         run: |
           docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
             --volume "$PWD:/src" --workdir /src --env TARGET --env BUILD_DIR \
             luthr-linux-diagnostics bash -euc '
-              baseline_source="$PWD/build/streaming-baseline"
+              baseline_source="$PWD/build/performance-baseline"
               baseline_dir="$baseline_source/build/paired-runtime"
-              make -C "$baseline_source" configure TARGET="$TARGET" CONFIG=Release \
+              CFLAGS=-g1 make -C "$baseline_source" configure TARGET="$TARGET" CONFIG=Release \
                 TOOLCHAIN="$baseline_source/cmake/toolchains/native-linux.cmake" \
                 BUILD_DIR="$baseline_dir" BUILD_TESTING=OFF
               cmake --build "$baseline_dir" --target luthr_shared --parallel 3
-              bash tools/compare-release-streaming.sh "$BUILD_DIR" "$baseline_dir/libluthr.so.0"
+              workloads=(native_callbacks metamethods)
+              if [[ "$TARGET" == aarch64-* ]]; then workloads+=(streaming); fi
+              for workload in "${workloads[@]}"; do
+                bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.so.0" "$workload"
+              done
             ' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve diagnostic results

@@ -95,7 +95,7 @@ jobs:
           make -C build/streaming-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
           baseline_dir="build/streaming-baseline/$BUILD_DIR"
           cmake --build "$baseline_dir" --target luthr_shared --parallel 3
-          bash tools/compare-release-streaming.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" |
+          bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve diagnostic results
