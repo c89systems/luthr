@@ -34,7 +34,6 @@ case "$workload" in
     app_sample=
     ;;
 esac
-checksum=
 if ((darwin)); then
   loader=$(DYLD_PRINT_LIBRARIES=1 DYLD_LIBRARY_PATH="$baseline_dir" \
     "${args[@]}" incremental "${probe[@]}" 2>&1)
@@ -52,7 +51,15 @@ else
   fi
 fi
 
+report="$build_dir/benchmarks/performance-gate/lua/summary.csv"
 for collector in incremental generational; do
+  checksum=
+  if [[ -z $app_sample && -s $report ]]; then
+    repetitions=$(LC_ALL=C awk -F, -v workload="$workload" -v collector="$collector" '
+      $1 == workload && $2 == collector && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }
+    ' "$report")
+    sample[3]=${repetitions:-100}
+  fi
   for pair in 1 2 3 4 5 6 7; do
     order=(baseline candidate)
     if ((pair % 2 == 0)); then order=(candidate baseline); fi
