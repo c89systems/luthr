@@ -30,6 +30,19 @@ target_link_libraries(native_fixture PRIVATE luthr::shared)
 add_test(NAME shared_native_module COMMAND consumer_shared "$<TARGET_FILE_DIR:native_fixture>")
 set_tests_properties(shared_native_module PROPERTIES TIMEOUT 10)
 
+set(installed_bytecode "${CMAKE_CURRENT_BINARY_DIR}/interpreter.luac")
+add_test(NAME installed_bytecode_compile
+  COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${LUTHR_COMPILER_LAUNCH}
+    "$<TARGET_FILE:luthr::luthrc>" -o "${installed_bytecode}"
+    "${LUTHR_SOURCE_DIR}/tests/interpreter.lua")
+set_tests_properties(installed_bytecode_compile PROPERTIES
+  FIXTURES_SETUP installed_bytecode TIMEOUT 10)
+add_test(NAME installed_bytecode_execute
+  COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${LUTHR_COMPILER_LAUNCH}
+    "$<TARGET_FILE:luthr::luthr>" "${installed_bytecode}")
+set_tests_properties(installed_bytecode_execute PROPERTIES
+  FIXTURES_REQUIRED installed_bytecode TIMEOUT 10)
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LUTHR_PC REQUIRED luthr=0.1.0)
 pkg_get_variable(pc_target luthr target)
