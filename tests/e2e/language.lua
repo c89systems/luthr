@@ -204,6 +204,7 @@ do
     for i = 1, 300 do
       local product = a * b
       sum = sum + product
+      sum = sum * 1.0  -- make the loop eligible for float-only lowering
     end
     return sum
   end

@@ -371,8 +371,9 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
     if (!NATIVE_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS
       *flags = luaJ_numericloopflags(p, p->code + start, span);
+#if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__) && !defined(HARDMEMTESTS)
       if (*flags == 0 && first == OP_NEWTABLE &&
           luaJ_literalloopvalid(p, p->code + start, span))
@@ -386,6 +387,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #endif
       if (*flags == 0 && fields && luaJ_fieldloopvalid(p->code + start, span))
         *flags = LUA_LOOP_FIELDS;
+#endif
       if (*flags == 0) return -1;
 #else
       return -1;
@@ -616,9 +618,15 @@ void luaJ_lower (lua_State *L, Proto *p) {
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
-#if LUA_PORTABLE_INTEGER_LOOPS
-    if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0)
+#if LUA_PORTABLE_NUMERIC_LOOPS
+    if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
+#if LUA_PORTABLE_FLOAT_PLAN
+      if (!luaJ_bindnumeric(L, p, &sites[count - 1])) continue;
+#else
       sites[count - 1].entry = cast(uintptr_t, luaJ_numericloop);
+#endif
+    }
+#if LUA_PORTABLE_INTEGER_LOOPS
     else if (flags == LUA_LOOP_FIELDS)
       sites[count - 1].entry = cast(uintptr_t, luaJ_fieldloop);
 #if defined(__arm__)
@@ -626,6 +634,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
       sites[count - 1].entry = cast(uintptr_t, luaJ_literalloop);
     else if (flags == LUA_LOOP_CAPTURE)
       sites[count - 1].entry = cast(uintptr_t, luaJ_captureloop);
+#endif
 #endif
 #endif
     p->dispatch[start].opcode = dispatch;
@@ -770,9 +779,11 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t b
     if (code <= LUA_LOOP_UNAVAILABLE || site->allocation == NULL) continue;
     if (retire) luaM_retire_(L, site->allocation, site->allocsize);
     else {
+#if !LUA_PORTABLE_FLOAT_PLAN
       if (mprotect(cast(void *, code), site->codesize, PROT_READ | PROT_WRITE) != 0)
         abort();  /* return writable storage to the allocator */
       __atomic_fetch_sub(&G(L)->native_loop_bytes, site->allocsize, __ATOMIC_RELAXED);
+#endif
       luaM_free_(L, site->allocation, site->allocsize);
     }
   }

@@ -28,6 +28,19 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #else
 #define LUA_PORTABLE_INTEGER_LOOPS 0
 #endif
+#if defined(__APPLE__) && defined(__aarch64__) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
+#define LUA_PORTABLE_FLOAT_PLAN 1
+#else
+#define LUA_PORTABLE_FLOAT_PLAN 0
+#endif
+#if (defined(__arm__) && defined(__ARM_PCS_VFP) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE) || \
+    LUA_PORTABLE_FLOAT_PLAN
+#define LUA_PORTABLE_FLOAT_LOOPS 1
+#else
+#define LUA_PORTABLE_FLOAT_LOOPS 0
+#endif
+#define LUA_PORTABLE_NUMERIC_LOOPS \
+  (LUA_PORTABLE_INTEGER_LOOPS || LUA_PORTABLE_FLOAT_LOOPS)
 #if defined(__arm__) || defined(__APPLE__)
 #define LUA_PORTABLE_CALLBACKS 1
 #else
@@ -46,10 +59,12 @@ enum {
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
                                           unsigned);
 LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
+#endif
+#if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__)
 LUAI_FUNC int luaJ_literalloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
@@ -84,10 +99,14 @@ typedef struct LuaLoopSite {
     unsigned short synced;  /* native callback synchronized before publication */
   };
   uintptr_t entry;  /* atomic: cold, compiling, unavailable, or executable */
-  void *allocation;  /* owns the executable bytes and their alignment pad */
+  void *allocation;  /* executable bytes and padding, or an immutable loop plan */
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
 } LuaLoopSite;
+
+#if LUA_PORTABLE_FLOAT_PLAN
+LUAI_FUNC int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site);
+#endif
 
 /* If the kernel did not synchronize the executing carrier at publication,
 ** it needs its own context synchronization event after acquiring entry. */
