@@ -78,28 +78,47 @@ jobs:
             done
           done
 
-      - name: Checkout the previous revision for matched comparisons
+      - name: Select a matched performance baseline
+        id: comparison
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+          PERFORMANCE_OUTCOME: ${{ steps.performance.outcome }}
+        run: |
+          ref=$(git log -1 --format='%(trailers:key=Performance-Baseline,valueonly)')
+          if [[ -z "$ref" && "$PERFORMANCE_OUTCOME" == failure ]]; then
+            ref=$PREVIOUS_SHA
+          fi
+          if [[ -n "$ref" && "$ref" != 0000000000000000000000000000000000000000 ]]; then
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+            printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout the baseline revision for matched comparisons
         id: baseline
-        if: ${{ !cancelled() && steps.performance.outcome == 'failure' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
+        if: ${{ !cancelled() && steps.comparison.outputs.ref != '' }}
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.before }}
+          ref: ${{ steps.comparison.outputs.ref }}
           path: build/performance-baseline
           persist-credentials: false
 
-      - name: Compare workloads with the previous revision on the same runner
+      - name: Compare workloads with the baseline on the same runner
         if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         continue-on-error: true
         run: |
+          baseline_sha=$(git -C build/performance-baseline rev-parse HEAD)
+          printf 'Matched baseline `%s`\n' "$baseline_sha" >> "$GITHUB_STEP_SUMMARY"
           make -C build/performance-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
           baseline_dir="build/performance-baseline/$BUILD_DIR"
           cmake --build "$baseline_dir" --target luthr_shared --parallel 3
           report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
-          workloads=(streaming)
+          workloads=(streaming native_callbacks utf8_binary)
           if [[ -s "$report" ]]; then
             while IFS= read -r workload; do workloads+=("$workload"); done < <(
-              LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 && $1 != "streaming" && !seen[$1]++ {print $1}' "$report"
+              LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 &&
+                $1 !~ /^(streaming|native_callbacks|utf8_binary)$/ && !seen[$1]++ {print $1}' "$report"
             )
           fi
           for workload in "${workloads[@]}"; do
