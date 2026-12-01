@@ -38,6 +38,11 @@ enum { LUA_NATIVE_ARGUMENTS = 8 };
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
        LUA_NATIVE_FRAME_SHIFT = 2 };
 
+#if defined(__arm__)
+/* The stack size bound leaves this bit above every encoded frame depth. */
+#define LUA_NATIVE_RESULT UINT32_C(0x80000000)
+#endif
+
 #if defined(__aarch64__)
 #define LUA_NATIVE_RESULT_VIEW 1
 typedef uint64_t LuaNativeState;
@@ -75,6 +80,9 @@ typedef struct LuaStackGate {
 #endif
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   void *native_carrier;  /* published and retired by this native activation */
+#if defined(__arm__)
+  uint64_t result_view;  /* observed only while native_state announces it */
+#endif
 } LuaStackGate;
 
 l_sinline LUA_ARM_INLINE void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
@@ -124,6 +132,8 @@ l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
   LuaNativeState view = __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE);
 #if LUA_NATIVE_RESULT_VIEW
   if (view > UINT32_MAX) return 0;
+#elif defined(__arm__)
+  if (view == LUA_NATIVE_RESULT) return 0;
 #endif
   return cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
 }

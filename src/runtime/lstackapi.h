@@ -81,12 +81,21 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
 
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
-#if LUA_NATIVE_RESULT_VIEW
+#if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
   if (slot < LUA_NATIVE_ARGUMENTS)
     return __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
   if (idx == -1) {
-    uint64_t result = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
-    if (result > UINT32_MAX) return result;
+    LuaNativeState state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+#if defined(__arm__)
+    if (state == LUA_NATIVE_RESULT) {
+      /* Stack owners retire the marker before changing the result slot. */
+      uint64_t result = __atomic_load_n(&L->stack_gate.result_view, __ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) == LUA_NATIVE_RESULT)
+        return result;
+    }
+#else
+    if (state > UINT32_MAX) return state;
+#endif
   }
   return 0;
 #else

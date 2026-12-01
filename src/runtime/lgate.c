@@ -116,6 +116,9 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
 #if UINTPTR_MAX == UINT32_MAX
   gate->storage_epoch = 0;
 #endif
+#if defined(__arm__)
+  gate->result_view = 0;
+#endif
   for (i = 0; i < LUA_NATIVE_ARGUMENTS; i++) gate->arguments[i] = 0;
 }
 

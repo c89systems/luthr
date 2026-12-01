@@ -60,6 +60,11 @@ static int exercise_stack(lua_State *L) {
   return native_binding(L);
 }
 
+static void *append_result_probe(void *data) {
+  lua_pushinteger(data, 42);
+  return NULL;
+}
+
 static int exercise_result(lua_State *L) {
   const char expected[] =
       "a long immutable string returned from a Lua callback";
@@ -83,7 +88,14 @@ static int exercise_result(lua_State *L) {
           memcmp(result, expected, size) != 0)
         return luaL_error(L, "invalid string callback result");
     }
-    lua_pushinteger(L, 42);
+    if (i == 255) {
+      pthread_t writer;
+      if (pthread_create(&writer, NULL, append_result_probe, L) != 0 ||
+          pthread_join(writer, NULL) != 0)
+        return luaL_error(L, "could not run foreign stack writer");
+    } else {
+      lua_pushinteger(L, 42);
+    }
     if (lua_type(L, -1) != LUA_TNUMBER || lua_tointeger(L, -1) != 42)
       return luaL_error(L, "appending left a stale callback observation");
     lua_pop(L, 2);

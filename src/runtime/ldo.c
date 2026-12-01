@@ -1582,15 +1582,23 @@ luaAT_entry(, int, luaD_trycompiledstack,
     L->top.p = base + (count ? GETARG_A(*at) + 1 : 0);
     moveresults(L, func, count, cast_uint(wanted + 1));
     adjustresults(L, wanted);
-#if LUA_NATIVE_RESULT_VIEW
+#if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
     /* A fixed callback result can be observed through the packed view.
     ** The next bounded ticket or full stack owner retires it. */
     if (wanted == 1 &&
         luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL) {
       const TValue *result = s2v(L->top.p - 1);
-      if (ttisnil(result) || ttisstring(result))
+      if (ttisnil(result) || ttisstring(result)) {
+#if defined(__arm__)
+        __atomic_store_n(&L->stack_gate.result_view, luaW_packargument(result),
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&L->stack_gate.native_state, LUA_NATIVE_RESULT,
+                         __ATOMIC_RELEASE);
+#else
         __atomic_store_n(&L->stack_gate.native_state, luaW_packargument(result),
                          __ATOMIC_RELEASE);
+#endif
+      }
     }
 #endif
     /* The compiled body stores only scalars into upvalues. Tables and
