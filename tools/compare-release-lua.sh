@@ -14,7 +14,7 @@ build_dir=$(cd -- "$1" && pwd -P)
 baseline_dir=$(cd -- "$(dirname "$2")" && pwd -P)
 baseline="$baseline_dir/$(basename "$2")"
 test -f "$baseline"
-output="$build_dir/benchmarks/performance-gate/$workload-pair.csv"
+output="${LUTHR_PAIRED_OUTPUT:-$build_dir/benchmarks/performance-gate/$workload-pair.csv}"
 mkdir -p "$(dirname -- "$output")"
 printf 'collector,variant,pair,sample,checksum,cpu_ns,wall_ns\n' > "$output"
 darwin=0
@@ -95,5 +95,5 @@ LC_ALL=C awk -F, '
 ' "$output" |
   LC_ALL=C sort -k1,1 -k2,2n |
   LC_ALL=C awk -v workload="$workload" '++samples[$1] == 4 {
-    printf "%s/%s %.3fx previous revision wall time\n", workload, $1, $2
+    printf "%s/%s %.3fx baseline wall time\n", workload, $1, $2
   }'

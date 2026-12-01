@@ -115,6 +115,29 @@ jobs:
               done
             ' | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Measure ARMv8-A atomics in native ARMhf execution
+        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && matrix.arch == 'armhf' && matrix.libc == 'gnu' }}
+        continue-on-error: true
+        run: |
+          read -r target execution _ < "$BUILD_DIR/execution.txt"
+          if [[ "$execution" != native || "$target" != "$TARGET" ]]; then exit 0; fi
+          docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/src" --workdir /src --env TARGET --env BUILD_DIR \
+            luthr-linux-diagnostics bash -euc '
+              probe="$PWD/$BUILD_DIR/armv8-probe"
+              CFLAGS="-g1 -march=armv8-a" make configure TARGET="$TARGET" CONFIG=Release \
+                TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake" \
+                BUILD_DIR="$probe" BUILD_TESTING=OFF
+              cmake --build "$probe" --target luthr_shared --parallel 3
+              readelf -A "$BUILD_DIR/libluthr.so.0"
+              readelf -A "$probe/libluthr.so.0"
+              printf "Standard ARMhf wall time divided by ARMv8-A wall time\n"
+              for workload in native_callbacks streaming module_loading; do
+                LUTHR_PAIRED_OUTPUT="$BUILD_DIR/benchmarks/performance-gate/$workload-armv8-pair.csv" \
+                  bash tools/compare-release-lua.sh "$BUILD_DIR" "$probe/libluthr.so.0" "$workload"
+              done
+            ' | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Preserve diagnostic results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
