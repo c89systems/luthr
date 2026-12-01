@@ -73,7 +73,8 @@ enum {
   LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(HARDSTACKTESTS)
+#if !defined(HARDSTACKTESTS) && \
+    (LUA_PORTABLE_NATIVE_LOOPS || (defined(__APPLE__) && defined(__aarch64__)))
 #define LUA_PRIVATE_CALL_TRACE 1
 #else
 #define LUA_PRIVATE_CALL_TRACE 0

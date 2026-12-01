@@ -1175,8 +1175,10 @@ static const TValue *tracevalue (const TValue *const *values, LuaTraceOperand op
   return scratch;
 }
 
-int luaJ_calltrace (lua_State *L, LClosure *closure, const LuaCallTrace *trace,
-                     StkId base, TValue *result, unsigned *ticks) {
+luaAT_entry(, int, luaJ_calltrace,
+            (lua_State *L, LClosure *closure, const LuaCallTrace *trace,
+             StkId base, TValue *result, unsigned *ticks),
+            (L, closure, trace, base, result, ticks)) {
   static const TValue nil = {.tt_ = LUA_VNIL};
   static const TValue falsity = {.tt_ = LUA_VFALSE}, truth = {.tt_ = LUA_VTRUE};
   const TValue *values[TRACE_NO_VALUE];
