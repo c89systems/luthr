@@ -739,6 +739,24 @@ l_sinline const Proto *scalarcallee (lua_State *L, int nargs, int nresults,
   return p;
 }
 
+enum { LUA_REENTRY_SCALAR = 1, LUA_REENTRY_INTEGER };
+
+l_sinline LUA_ARM_INLINE int trydetachedscalar (lua_State *L, StkId func, const Proto *p,
+    int nargs, int nresults, NativeStackContext *context) {
+  unsigned mode = LUA_REENTRY_SCALAR;
+#if LUA_ARM_VARIANTS && !defined(HARDSTACKTESTS)
+  if (nargs == 1 && nresults == 1 && p->scalar_scale != 0 &&
+      ttisinteger(s2v(func + 1)) && context->execution == NULL &&
+      L->policy == NULL && luaX_contextpolicy(context) == NULL &&
+      luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED)))
+    mode = LUA_REENTRY_INTEGER;
+#endif
+  if (!luaD_tryscalarcall(L, func, p, nargs, nresults, context)) return 0;
+  adjustresults(L, nresults);
+  context->scalar_reentry = cast_byte(mode);
+  return 1;
+}
+
 luaAT_entry(static __attribute__((noinline)), int, enterothercall,
     (lua_State *L, NativeStackContext *context, int nargs, int nresults, int bounded),
     (L, context, nargs, nresults, bounded)) {
@@ -767,9 +785,7 @@ luaAT_entry(static __attribute__((noinline)), int, enterothercall,
         bounded = 1;
         if (p != NULL) {
           luaX_invalidatearguments(&L->stack_gate);
-          if (luaD_tryscalarcall(L, func, p, nargs, nresults, context)) {
-            adjustresults(L, nresults);
-            context->scalar_reentry = 1;
+          if (trydetachedscalar(L, func, p, nargs, nresults, context)) {
             luaX_leavebounded(L);
             return 1;
           }
@@ -795,9 +811,7 @@ luaAT_entry(static __attribute__((noinline)), int, enterothercall,
         if (p != NULL) {
           traced = luaC_tracing(L);
           if (l_unlikely(traced)) luaC_checksnapshot(L);
-          if (luaD_tryscalarcall(L, func, p, nargs, nresults, context)) {
-            adjustresults(L, nresults);
-            context->scalar_reentry = 1;
+          if (trydetachedscalar(L, func, p, nargs, nresults, context)) {
             if (l_unlikely(traced)) releaseaftertrace(L, LUA_GATE_STACK);
             else luaX_releasegate(L, LUA_GATE_STACK);
             return 1;
@@ -847,6 +861,14 @@ luaAT_entry(l_noipa, int, luaX_callenter,
   if (status != NULL) *status = LUA_OK;
 #if !defined(HARDSTACKTESTS)
   LuaExecution *execution = context->execution;
+#if LUA_ARM_VARIANTS
+  if (status == NULL && nargs == 1 && nresults == 1 && execution == NULL &&
+      context->api_region == NULL && context->scalar_reentry == LUA_REENTRY_INTEGER &&
+      !context->compiled_reentry) {
+    if (luaD_tryintegercallback(L, context)) return 1;
+    context->scalar_reentry = LUA_REENTRY_SCALAR;
+  }
+#endif
   if (context->api_region == NULL &&
       (execution == NULL || execution->native_depth != 0)) {
     if (status == NULL && context->compiled_reentry) {

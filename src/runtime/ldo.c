@@ -2567,13 +2567,16 @@ static int __attribute__((noinline)) interpretscalar (lua_State *L, StkId args,
   return -1;
 }
 
+l_sinline lua_Integer affineresult (const Proto *p, lua_Integer value, int scale) {
+  return intop(+, intop(*, value, scale), p->scalar.bias);
+}
+
 static int __attribute__((noinline)) scalarbody (lua_State *L, StkId args,
                                                  const Proto *p, TValue *result,
                                                  unsigned *ticks) {
   int scale = p->scalar_scale;
   if (scale != 0 && ttisinteger(s2v(args))) {
-    lua_Integer scaled = intop(*, ivalue(s2v(args)), scale);
-    setivalue(result, intop(+, scaled, p->scalar.bias));
+    setivalue(result, affineresult(p, ivalue(s2v(args)), scale));
     return 1;
   }
 #if LUA_SCALAR_MOD_GUARDS
@@ -2711,6 +2714,53 @@ static int tryvmprotected (lua_State *L, StkId func, unsigned status,
   return n;
 }
 
+l_sinline LUA_ARM_INLINE int scalarcallready (lua_State *L, const CallInfo *ci,
+    StkId func, StkId top, const Proto *p, NativeStackContext *context) {
+  return L->poll_remaining > p->scalar_ticks && !gethookmask(L) &&
+    L->errorJmp != NULL && L->errorJmp->context == context && !isLua(ci) &&
+    (L->openupval == NULL || L->openupval->level < savestack(L, func)) &&
+    ci->next != NULL && L->stack_last.p - top > p->maxstacksize &&
+    getCcalls(L) < LUAI_MAXCCALLS - 1 &&
+    context->limit != 0 && luaD_nativeposition() > context->limit;
+}
+
+#if LUA_ARM_VARIANTS && !defined(HARDSTACKTESTS)
+/* A host carrier can return a guarded integer result with a short stack
+** claim. The ordinary entry handles other bodies, policy and hooks. */
+luaAT_entry(, int, luaD_tryintegercallback,
+            (lua_State *L, NativeStackContext *context), (L, context)) {
+  const Proto *p;
+  StkId top, func;
+  lua_Integer value;
+  unsigned ticks;
+  int scale;
+  lua_assert(context->execution == NULL && context->api_region == NULL);
+  if (!luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) return 0;
+  top = L->top.p;
+  api_checkpop(L, 2);
+  func = top - 2;
+  if (!ttisLclosure(s2v(func)) || !ttisinteger(s2v(func + 1))) goto fail;
+  p = clLvalue(s2v(func))->p;
+  scale = p->scalar_scale;
+  if (scale == 0 || !scalarcallready(L, L->ci, func, top, p, context) ||
+      L->policy != NULL || luaX_contextpolicy(context) != NULL) goto fail;
+  api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
+  api_checkresults(L, 1, 1);
+  ticks = p->scalar_ticks;
+  value = affineresult(p, ivalue(s2v(func + 1)), scale);
+  if (l_unlikely(gethookmask(L))) goto fail;
+  luaX_invalidatearguments(&L->stack_gate);
+  setivalue(s2v(func), value);
+  L->top.p = func + 1;
+  L->poll_remaining -= ticks;
+  luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  return 1;
+ fail:
+  luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  return 0;
+}
+#endif
+
 /* Until the result is committed, the ordinary call can restart with its
 ** stack untouched. */
 luaAT_entry(, int, luaD_tryscalarcall,
@@ -2722,13 +2772,8 @@ luaAT_entry(, int, luaD_tryscalarcall,
   unsigned ticks = p->scalar_ticks;
   int count;
   lua_assert(p->scalar_ticks != 0);
-  if (nargs < p->numparams || L->poll_remaining <= p->scalar_ticks ||
-      gethookmask(L) ||
-      L->errorJmp == NULL || L->errorJmp->context != context || isLua(L->ci) ||
-      (L->openupval != NULL && L->openupval->level >= savestack(L, func)) ||
-      L->ci->next == NULL || L->stack_last.p - L->top.p <= p->maxstacksize ||
-      getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-      context->limit == 0 || luaD_nativeposition() <= context->limit)
+  if (nargs < p->numparams ||
+      !scalarcallready(L, L->ci, func, L->top.p, p, context))
     return 0;
   /* Reentry with full admission would apply the invocation's policy. */
   policy = luaX_contextpolicy(context);

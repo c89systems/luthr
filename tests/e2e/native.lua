@@ -7,6 +7,32 @@ assert(native.callback(function(value)
 end,21)==42)
 
 do
+  local function affine(value) return 3 * value + 7 end
+  for i = -16, 16 do
+    assert(native.callback(affine, i) == 3 * i + 7)
+  end
+  assert(native.callback(affine, math.maxinteger) == math.mininteger + 4)
+  local float = native.callback(affine, 2.5)
+  assert(float == 14.5 and math.type(float) == 'float')
+  local object = setmetatable({}, {__mul=function() return 5 end})
+  assert(native.callback(affine, object) == 12)
+  assert(native.callback(affine, -2) == 1)
+  assert(native.callback(affine, -3) == -2)
+
+  local calls = 0
+  debug.sethook(function(event)
+    if event == 'call' and debug.getinfo(2, 'f').func == affine then
+      calls = calls + 1
+      assert(debug.setlocal(2, 1, 11))
+    end
+  end, 'c')
+  local result = native.callback(affine, 0)
+  debug.sethook()
+  assert(result == 40 and calls == 1)
+  assert(native.callback(affine, 0) == 7)
+end
+
+do
   local expected, count, limit = string.rep('x', 128), 0, 130
   local environment = {assert = assert}
   local receive

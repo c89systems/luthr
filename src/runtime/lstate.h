@@ -340,7 +340,7 @@ struct CallInfo {
 typedef struct NativeStackContext {
   uintptr_t limit;
   lu_byte overflow;
-  lu_byte scalar_reentry;  /* the last detached call completed on the stack */
+  lu_byte scalar_reentry;  /* scalar reentry mode of the last detached call */
   lu_byte compiled_reentry;  /* the last detached Lua callee had a bounded body */
   LuaExecution *execution;
   struct LuaCoroutineScope *coroutine_scopes;

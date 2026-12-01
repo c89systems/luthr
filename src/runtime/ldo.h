@@ -165,6 +165,9 @@ LUAI_FUNC CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func
 LUAI_FUNC int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p,
                                  int nargs, int wanted,
                                  NativeStackContext *context);
+#if LUA_ARM_VARIANTS && !defined(HARDSTACKTESTS)
+LUAI_FUNC int luaD_tryintegercallback (lua_State *L, NativeStackContext *context);
+#endif
 /* Complete a verified scalar body inside an admitted Lua caller. */
 LUAI_FUNC int luaD_tryscalarlua (lua_State *L, StkId func, const Proto *p,
                                 int nargs, int wanted);
