@@ -472,6 +472,14 @@
               luaD_tryscalarlua(L, ra, callee, b - 1, nresults)) {
             vmbreak;
           }
+#if LUA_PORTABLE_INTEGER_LOOPS
+          if (!trap && callee->nativecall != NULL &&
+              (callee->nativecall->flags & LUA_CALL_CAPTURE_ADD) &&
+              luaD_trycapturelua(L, ra, closure, b - 1, nresults)) {
+            updatetrap(ci);
+            vmbreak;
+          }
+#endif
           if (ci->next != NULL && b > callee->numparams &&
               L->stack_last.p - L->top.p > fsize) {
             ci = luaD_initframe(L, ci->next, ra, GETARG_C(i), ra + 1 + fsize);

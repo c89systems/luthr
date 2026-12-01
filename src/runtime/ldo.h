@@ -163,6 +163,8 @@ LUAI_FUNC int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p,
 /* Complete a verified scalar body inside an admitted Lua caller. */
 LUAI_FUNC int luaD_tryscalarlua (lua_State *L, StkId func, const Proto *p,
                                 int nargs, int wanted);
+LUAI_FUNC int luaD_trycapturelua (lua_State *L, StkId func, LClosure *closure,
+                                  int nargs, int wanted);
 LUAI_FUNC int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
                                      int nargs, int wanted, unsigned entry);
 LUAI_FUNC TStatus luaD_closeprotected (lua_State *L, ptrdiff_t level,

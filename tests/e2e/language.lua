@@ -49,6 +49,36 @@ do
   assert(hooks > 2000)
 end
 
+do
+  local total = 0
+  local function add(value) total = total + value end
+  local function add_reversed(value) total = value + total end
+  for i = 1, 2000 do add(i); add_reversed(i) end
+  equal(total, 4002000)
+  total = math.maxinteger
+  assert(add(1) == nil and total == math.mininteger)
+  total = 2.5
+  assert(add_reversed(2) == nil and total == 4.5)
+
+  local calls = 0
+  total = setmetatable({}, {__add = function(left, right)
+    assert(left == 31 and right == total)
+    calls = calls + 1
+    return 42
+  end})
+  assert(add_reversed(31) == nil and total == 42 and calls == 1)
+
+  local observed
+  debug.sethook(function()
+    if debug.getinfo(2, 'f').func == add then
+      observed = debug.getlocal(2, 1)
+    end
+  end, 'c')
+  add(1)
+  debug.sethook()
+  assert(total == 43 and observed == 'value')
+end
+
 local mt = {__add=function(a,b) return a.value+b.value end,
   __index=function(_,key) return key..'!' end,
   __len=function() return 42 end}

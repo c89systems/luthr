@@ -188,7 +188,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
   unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
   unsigned shared, add, private_store, result;
   unsigned misses[6], count = 0;
-  if (captureaddwords(p, pc) != 4) return;
+  if (captureaddwords(p, pc, 0) != 4) return;
   addoffset(e, 15, CLOSURE, binding);
   loadacquire(e, 9, 15);
   addoffset(e, 12, 9, offsetof(UpVal, sharing));

@@ -253,7 +253,7 @@ uint32_t luaJ_portableincrements (const Proto *p) {
   uint32_t increments = 0;
   unsigned pc;
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
-    if (GET_OPCODE(p->code[pc]) == OP_GETUPVAL && captureaddwords(p, pc))
+    if (GET_OPCODE(p->code[pc]) == OP_GETUPVAL && captureaddwords(p, pc, 0))
       increments |= UINT32_C(1) << pc;
   }
   return increments;
@@ -262,7 +262,7 @@ uint32_t luaJ_portableincrements (const Proto *p) {
 /* Check the operands and the live binding before changing the capture or
 ** its intermediate registers. A failed check restarts at GETUPVAL. */
 l_sinline unsigned addcapture (lua_State *L, StkId base, LClosure *closure,
-                                 const Instruction *pc) {
+                                 const Instruction *pc, int write_intermediates) {
   int index = GETARG_B(pc[0]);
   UpVal *cell = luaF_capturecell(closure, index);
   uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
@@ -276,17 +276,29 @@ l_sinline unsigned addcapture (lua_State *L, StkId base, LClosure *closure,
   }
   else {
     lua_Unsigned packed;
-    if (sharing != LUA_OBJECT_SHARED) return 0;
+    if (!write_intermediates || sharing != LUA_OBJECT_SHARED) return 0;
     packed = __atomic_load_n(&cell->integer, __ATOMIC_ACQUIRE);
     if (packed == 0) return 0;
     value = luaF_unpackinteger(packed);
   }
-  if (GET_OPCODE(pc[1]) == OP_LEN) {
+  if (write_intermediates && GET_OPCODE(pc[1]) == OP_LEN) {
     const TValue *input = s2v(base + GETARG_B(pc[1]));
     if (!ttisstring(input)) return 0;
     operand = cast(lua_Integer, tsslen(tsvalue(input)));
     lengthslot = s2v(base + GETARG_A(pc[1]));
   }
+#if LUA_PORTABLE_INTEGER_LOOPS
+  else if (!write_intermediates && GET_OPCODE(pc[1]) == OP_ADD) {
+    unsigned reg = GETARG_A(pc[0]);
+    unsigned input = GETARG_B(pc[1]) == reg ? GETARG_C(pc[1]) : GETARG_B(pc[1]);
+    const TValue *source = s2v(base + input);
+    if (input == reg) operand = value;
+    else {
+      if (!ttisinteger(source)) return 0;
+      operand = ivalue(source);
+    }
+  }
+#endif
   else operand = GETARG_sC(pc[1]);
   value = intop(+, value, operand);
   if (luaF_capturecell(closure, index) != cell) return 0;
@@ -296,10 +308,30 @@ l_sinline unsigned addcapture (lua_State *L, StkId base, LClosure *closure,
     __atomic_store_n(&cell->integer, l_castS2U(value) ^ l_castS2U(LUA_MININTEGER),
                      __ATOMIC_RELEASE);
   }
-  setivalue(s2v(base + GETARG_A(pc[0])), value);
+  if (write_intermediates) setivalue(s2v(base + GETARG_A(pc[0])), value);
   if (lengthslot != NULL) { setivalue(lengthslot, operand); return 5; }
   return 4;
 }
+
+#if LUA_PORTABLE_INTEGER_LOOPS
+int luaJ_iscaptureadd (const Proto *p) {
+  Instruction add;
+  unsigned target, input;
+  if (p->sizecode != 5 || GET_OPCODE(p->code[0]) != OP_GETUPVAL ||
+      captureaddwords(p, 0, 1) != 4) return 0;
+  add = p->code[1];
+  if (GET_OPCODE(add) == OP_ADDI) return 1;
+  target = GETARG_A(p->code[0]);
+  input = GETARG_B(add) == target ? GETARG_C(add) : GETARG_B(add);
+  return input == target || input < p->numparams;
+}
+
+/* The managed caller owns the open capture. The verified leaf returns no
+** results, so its scratch registers need no materialization. */
+int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure) {
+  return addcapture(L, args, closure, closure->p->code, 0) != 0;
+}
+#endif
 
 /* The preceding lowering validates register bounds and forward targets.
 ** Return the first unexecuted instruction, including the final return.
@@ -362,7 +394,7 @@ unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure) {
  getupval: {
   unsigned index = cast_uint(pc - p->code);
   if (increments & (UINT32_C(1) << index)) {
-    unsigned words = addcapture(L, base, closure, pc);
+    unsigned words = addcapture(L, base, closure, pc, 1);
     if (words != 0) {
       pc += words;
       budget -= words - 1;

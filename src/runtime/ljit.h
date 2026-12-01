@@ -51,11 +51,14 @@ enum {
   LUA_LOOP_METHOD_SHIFT = 8,  /* receiver register when LUA_LOOP_METHOD is set */
   LUA_LOOP_INTEGERS = 1u << 8  /* otherwise available to the arithmetic loop */
 };
+enum { LUA_CALL_CAPTURE_ADD = 1u << 8 };  /* call-site flags */
 
 #if LUA_PORTABLE_INTEGER_LOOPS
 LUAI_FUNC int luaJ_integerloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_integerloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
+LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
+LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
 #endif
 
 struct LuaRecordFill;

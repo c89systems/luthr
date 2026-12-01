@@ -2513,6 +2513,21 @@ int luaD_tryscalarlua (lua_State *L, StkId func, const Proto *p,
   return 1;
 }
 
+#if LUA_PORTABLE_INTEGER_LOOPS
+int luaD_trycapturelua (lua_State *L, StkId func, LClosure *closure,
+                        int nargs, int wanted) {
+  const Proto *p = closure->p;
+  const unsigned ticks = 4;
+  if (nargs < p->numparams || L->poll_remaining <= ticks ||
+      L->ci->u.l.trap || gethookmask(L) || L->policy != NULL ||
+      luaTK_hasstops(L) || luaC_tracing(L) || capturesfrom(L, func))
+    return 0;
+  if (!luaJ_captureadd(L, func + 1, closure)) return 0;
+  scalarresults(L, func, NULL, 0, wanted, ticks);
+  return 1;
+}
+#endif
+
 /* No arguments move and no protection record is needed until the function
 ** takes a path that can call, raise or yield. */
 static int scalarprotected (lua_State *L, StkId func, int nargs, int handler,

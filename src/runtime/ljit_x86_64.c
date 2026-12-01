@@ -1669,7 +1669,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
                          NativeJump *jumps, unsigned *njumps) {
   const Instruction *code = p->code + pc;
   unsigned slot_index = GETARG_A(code[0]), index = GETARG_B(code[0]);
-  unsigned words = captureaddwords(p, pc), guards = e->nexits;
+  unsigned words = captureaddwords(p, pc, 0), guards = e->nexits;
   int length = words == 5;
   if (words == 0) return;
   if (length) loadstringlength(e, GETARG_B(code[1]));

@@ -535,6 +535,9 @@ void luaJ_lower (lua_State *L, Proto *p) {
   unsigned flags = 0;
   LuaLoopSite *sites;
   if (p->sizep == 0 && callentry(p, &flags)) {
+#if LUA_PORTABLE_INTEGER_LOOPS
+    if (luaJ_iscaptureadd(p)) flags |= LUA_CALL_CAPTURE_ADD;
+#endif
 #if LUA_PORTABLE_CALLBACKS
     uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
     unsigned init_masks = callslotmasks(p, masks);
