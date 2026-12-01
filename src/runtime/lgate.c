@@ -76,10 +76,6 @@ l_noipa NativeStackContext *luaE_getnativestackcontext (void) {
 l_noipa NativeStackContext *luaE_setnativestackcontext (
     NativeStackContext *context) {
   NativeStackContext *previous = thread_context.override;
-#if LUA_DARWIN_CALLBACKS
-  /* A resumed fiber can now run on a different carrier. */
-  if (context != NULL) context->synced_code = 0;
-#endif
   if (context != NULL && context->execution == NULL)
     context->host = &thread_context;
   thread_context.override = context;

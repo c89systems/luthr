@@ -102,42 +102,20 @@ typedef struct LuaLoopSite {
   void *allocation;  /* executable bytes and padding, or an immutable loop plan */
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
-#if LUA_DARWIN_CALLBACKS
-  unsigned nativehits;
-  uint64_t code_generation;
-#endif
 } LuaLoopSite;
-
-l_sinline NativeStackContext *luaJ_managedcontext (lua_State *L) {
-#if LUA_DARWIN_CALLBACKS
-  return luaX_boundcontext(L);
-#else
-  UNUSED(L);
-  return NULL;
-#endif
-}
 
 #if LUA_PORTABLE_FLOAT_PLAN
 LUAI_FUNC int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site);
 #endif
 
-/* A published body requires a context synchronization event on the carrier.
-** Darwin callbacks remember the latest publication synchronized here. */
+/* If the kernel did not synchronize the executing carrier at publication,
+** it needs its own context synchronization event after acquiring entry. */
 l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
-                                  lua_State *L, StkId base, LClosure *closure,
-                                  NativeStackContext *context) {
-#if LUA_DARWIN_CALLBACKS
-  uint64_t generation = site->code_generation;
-  lua_assert(context != NULL);
-  if (context->synced_code < generation) {
-    __asm__ volatile ("isb" ::: "memory");
-    context->synced_code = generation;
-  }
-#elif defined(__aarch64__) && defined(__linux__)
-  UNUSED(context);
+                                  lua_State *L, StkId base, LClosure *closure) {
+#if defined(__aarch64__) && defined(__linux__)
   if (!site->synced) __asm__ volatile ("isb" ::: "memory");
 #else
-  UNUSED(site); UNUSED(context);
+  UNUSED(site);
 #endif
   return cast(LuaCallCode, code)(L, base, closure);
 }
