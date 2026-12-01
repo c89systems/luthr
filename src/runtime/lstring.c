@@ -679,7 +679,10 @@ TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len) {
     TString *cached = luaS_trycachedshort(L, str, len);
     if (cached != NULL) return cached;
   }
-  object = luaC_trytaskstring(L, sizestrshr(len), 0);
+  /* Standalone stacks can publish directly into an enrolled cache page.
+  ** Scheduled tasks retain their nursery allocation path. */
+  object = L->task_owner != NULL ? luaC_trytaskstring(L, sizestrshr(len), 0)
+                                 : luaC_tryresultstring(L, sizestrshr(len));
   if (object == NULL) return NULL;
   return resultshort(object, str, len, luaS_hash(str, len, G(L)->seed));
 }

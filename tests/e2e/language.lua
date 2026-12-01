@@ -1019,6 +1019,27 @@ do
   assert(not ok and reason:find('data string too short',1,true))
 end
 do
+  local pack, unpack = string.pack, string.unpack
+  local layout = '<I4s1c2'
+  local keys, retained = {}, {}
+  for i = 1, 512 do
+    local binary = pack(layout, i, 'métro', '\0x')
+    local id, label, suffix, next_byte = unpack(layout, binary)
+    assert(id == i and label == 'métro' and suffix == '\0x')
+    assert(next_byte == #binary + 1)
+    if i % 16 == 0 then
+      keys[binary] = i
+      retained[i] = binary
+      collectgarbage('step', 8)
+    end
+  end
+  collectgarbage('collect')
+  for i = 16, 512, 16 do
+    assert(unpack(layout, retained[i]) == i)
+    assert(keys[retained[i]] == i and keys[pack(layout, i, 'métro', '\0x')] == i)
+  end
+end
+do
   local format = '<I2'..('I2'):rep(95)
   local values = {}
   for i=1,96 do values[i]=i*17 end
