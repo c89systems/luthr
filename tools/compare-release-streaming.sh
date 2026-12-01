@@ -24,6 +24,14 @@ if ((darwin)); then
     printf 'the benchmark did not load the baseline dylib\n%s\n' "$loader" >&2
     exit 1
   fi
+else
+  interpreter=$(LC_ALL=C readelf -l "${args[0]}" |
+    sed -n 's/.*Requesting program interpreter: \([^]]*\)\].*/\1/p')
+  loader=$(LD_PRELOAD="$baseline" "$interpreter" --list "${args[0]}" 2>&1)
+  if [[ $loader != *"$baseline"* ]]; then
+    printf 'the benchmark did not load the baseline shared library\n%s\n' "$loader" >&2
+    exit 1
+  fi
 fi
 
 for collector in incremental generational; do
@@ -54,9 +62,17 @@ for collector in incremental generational; do
   done
 done
 
-awk -F, 'NR > 1 {print $1, $2, $7}' "$output" |
-  sort -k1,1 -k2,2 -k3,3n |
-  awk '{key=$1 FS $2; if (++samples[key] == 4) {
-    if ($2 == "baseline") baseline = $3;
-    else printf "streaming/%s %.3fx previous revision wall time\n", $1, $3 / baseline;
-  }}'
+LC_ALL=C awk -F, '
+  NR > 1 { wall[$1, $3, $2] = $7 }
+  END {
+    for (pair = 1; pair <= 7; pair++)
+      for (collector in modes)
+        printf "%s %.9f\n", collector,
+          wall[collector, pair, "candidate"] / wall[collector, pair, "baseline"]
+  }
+  BEGIN { modes["incremental"] = modes["generational"] = 1 }
+' "$output" |
+  LC_ALL=C sort -k1,1 -k2,2n |
+  LC_ALL=C awk '++samples[$1] == 4 {
+    printf "streaming/%s %.3fx previous revision wall time\n", $1, $2
+  }'
