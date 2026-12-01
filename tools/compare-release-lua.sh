@@ -44,11 +44,30 @@ if ((darwin)); then
 else
   interpreter=$(LC_ALL=C readelf -l "${args[0]}" |
     sed -n 's/.*Requesting program interpreter: \([^]]*\)\].*/\1/p')
-  loader=$(LD_PRELOAD="$baseline" "$interpreter" --list "${args[0]}" 2>&1)
-  if [[ $loader != *"$baseline"* ]]; then
-    printf 'the benchmark did not load the baseline shared library\n%s\n' "$loader" >&2
-    exit 1
+  if [[ $interpreter == */ld-musl-*.so.1 ]]; then
+    # An absolute preload path and a DT_NEEDED name can load two copies on musl.
+    baseline_soname="$baseline_dir/libluthr.so.0"
+    if [[ ! $baseline_soname -ef $baseline ]]; then
+      printf 'the musl baseline must be available as %s\n' "$baseline_soname" >&2
+      exit 1
+    fi
+    baseline="$baseline_soname"
+    baseline_env=(LD_LIBRARY_PATH="$baseline_dir")
+  else
+    baseline_env=(LD_PRELOAD="$baseline")
   fi
+  check_linux_runtime() {
+    local expected=$1 loader runtimes
+    shift
+    loader=$(env -u LD_PRELOAD "$@" "$interpreter" --list "${args[0]}" 2>&1)
+    runtimes=$(LC_ALL=C awk '/(^|[[:space:]\/])libluthr[.]so[.]/ { ++count } END { print count + 0 }' <<<"$loader")
+    if [[ $runtimes != 1 || $loader != *"$expected "* ]]; then
+      printf 'expected only %s in the benchmark process\n%s\n' "$expected" "$loader" >&2
+      return 1
+    fi
+  }
+  check_linux_runtime "$baseline" "${baseline_env[@]}"
+  check_linux_runtime "$build_dir/libluthr.so.0"
 fi
 
 report="$build_dir/benchmarks/performance-gate/lua/summary.csv"
@@ -69,9 +88,9 @@ for collector in incremental generational; do
       if ((darwin)); then
         record=$(DYLD_LIBRARY_PATH="$dir" "${args[@]}" "$collector" "${sample[@]}")
       elif [[ $variant == baseline ]]; then
-        record=$(LD_PRELOAD="$baseline" "${args[@]}" "$collector" "${sample[@]}")
+        record=$(env -u LD_PRELOAD "${baseline_env[@]}" "${args[@]}" "$collector" "${sample[@]}")
       else
-        record=$("${args[@]}" "$collector" "${sample[@]}")
+        record=$(env -u LD_PRELOAD "${args[@]}" "$collector" "${sample[@]}")
       fi
       if [[ -n $app_sample && $record =~ $app_sample ]]; then
         record="1,${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]}"
