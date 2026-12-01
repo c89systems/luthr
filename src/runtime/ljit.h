@@ -41,11 +41,6 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #endif
 #define LUA_PORTABLE_NUMERIC_LOOPS \
   (LUA_PORTABLE_INTEGER_LOOPS || LUA_PORTABLE_FLOAT_LOOPS)
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
-#define LUA_DARWIN_CALLBACKS 1
-#else
-#define LUA_DARWIN_CALLBACKS 0
-#endif
 #if defined(__arm__) || defined(__APPLE__)
 #define LUA_PORTABLE_CALLBACKS 1
 #else
@@ -107,9 +102,6 @@ typedef struct LuaLoopSite {
   void *allocation;  /* executable bytes and padding, or an immutable loop plan */
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
-#if LUA_DARWIN_CALLBACKS
-  unsigned nativehits;
-#endif
 } LuaLoopSite;
 
 #if LUA_PORTABLE_FLOAT_PLAN
@@ -120,9 +112,7 @@ LUAI_FUNC int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site);
 ** it needs its own context synchronization event after acquiring entry. */
 l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
                                   lua_State *L, StkId base, LClosure *closure) {
-#if LUA_DARWIN_CALLBACKS
-  if (site->codesize != 0) __asm__ volatile ("isb" ::: "memory");
-#elif defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__linux__)
   if (!site->synced) __asm__ volatile ("isb" ::: "memory");
 #else
   UNUSED(site);
