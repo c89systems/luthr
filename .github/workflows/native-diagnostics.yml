@@ -62,21 +62,32 @@ jobs:
             --parallel 1 --verbose --no-tests=error \
             --output-junit "$PWD/$BUILD_DIR/performance.xml"
 
-      - name: Sample streaming callbacks and coroutine resumes
+      - name: Sample Lua workloads that miss the upstream gate
         if: ${{ !cancelled() && steps.performance.outcome == 'failure' }}
         run: |
-          for workload in streaming coroutines; do
+          report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
+          [[ -s "$report" ]] || exit 0
+          profile_dir="$BUILD_DIR/profiles"
+          mkdir -p "$profile_dir"
+          profile_failed=0
+          while IFS=, read -r workload collector repetitions; do
             for runtime in upstream luthr; do
               "$BUILD_DIR/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
-                "$BUILD_DIR/tests/e2e" "$workload" generational 1 0 1 4096 &
+                "$BUILD_DIR/tests/e2e" "$workload" "$collector" 1 0 1 "$repetitions" &
               benchmark_pid=$!
-              sample_status=0
-              /usr/bin/sample "$benchmark_pid" 3 1 -file "$BUILD_DIR/$workload-$runtime.txt" ||
-                sample_status=$?
-              wait "$benchmark_pid"
-              test "$sample_status" = 0
+              /usr/bin/sample "$benchmark_pid" 3 1 \
+                -file "$profile_dir/$workload-$collector-$runtime.txt" || profile_failed=1
+              wait "$benchmark_pid" || profile_failed=1
             done
-          done
+          done < <(LC_ALL=C awk -F, '
+            NR > 1 && NF == 10 && $10 + 0 >= 1.25 {
+              wall = $8 < $9 ? $8 : $9
+              count = wall > 0 ? int(5e9 / wall * $3) + 1 : 1
+              if (count > 4096) count = 4096
+              printf "%s,%s,%d\n", $1, $2, count
+            }
+          ' "$report")
+          exit "$profile_failed"
 
       - name: Select a matched performance baseline
         id: comparison
@@ -106,11 +117,11 @@ jobs:
           baseline_dir="build/performance-baseline/$BUILD_DIR"
           cmake --build "$baseline_dir" --target luthr_shared --parallel 3
           report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
-          workloads=(streaming native_callbacks utf8_binary)
+          workloads=(streaming coroutines native_callbacks utf8_binary)
           if [[ -s "$report" ]]; then
             while IFS= read -r workload; do workloads+=("$workload"); done < <(
               LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 &&
-                $1 !~ /^(streaming|native_callbacks|utf8_binary)$/ && !seen[$1]++ {print $1}' "$report"
+                $1 !~ /^(streaming|coroutines|native_callbacks|utf8_binary)$/ && !seen[$1]++ {print $1}' "$report"
             )
           fi
           for workload in "${workloads[@]}"; do
@@ -127,7 +138,6 @@ jobs:
             build/arm64-apple-darwin/Release/performance.xml
             build/arm64-apple-darwin/Release/benchmarks/performance-gate
             build/arm64-apple-darwin/Release/tests/e2e/official-*/*.log
-            build/arm64-apple-darwin/Release/streaming-*.txt
-            build/arm64-apple-darwin/Release/coroutines-*.txt
+            build/arm64-apple-darwin/Release/profiles/*.txt
           if-no-files-found: error
           retention-days: 7

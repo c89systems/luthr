@@ -855,7 +855,7 @@ int luaD_precallC (lua_State *L, StkId func,
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
   else if (managed && f == luaB_auxwrap) {
     n = luaB_tryauxwrap(L, func, status);
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS
     if (n >= 0 && isLuacode(L->ci)) {
       checkreturn(L);
       goto finished;
@@ -1917,7 +1917,7 @@ static TStatus resumewith (lua_State *L, Pfunc run, void *data) {
   return status == LUA_OK && L->status == LUA_YIELD ? LUA_YIELD : status;
 }
 
-#if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
+#if LUA_PORTABLE_NUMERIC_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
 /* A bounded successor can suspend again with the same C frame, without
 ** entering a protected native call or reconstructing the interpreter. */
 static CallInfo *yieldframe (lua_State *L) {
@@ -1948,7 +1948,7 @@ static int tryresumeyield (lua_State *L) {
 }
 #endif
 
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS
 /* Both gates retain the suspended frame and its stack space. If no bounded
 ** resume commits, the caller restores the previous call depth. */
 CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
@@ -2040,7 +2040,7 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
   L->resume_active = 1;
   luai_userstateresume(L, nargs);
   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
-#if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
+#if LUA_PORTABLE_NUMERIC_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
   if (L->status == LUA_YIELD && L->resume_with_parent && tryresumeyield(L)) {
     *nresults = L->ci->u2.nyield;
     L->resume_active = 0;

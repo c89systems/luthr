@@ -738,7 +738,9 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
   return 0;
 }
+#endif
 
+#if LUA_PORTABLE_NUMERIC_LOOPS
 typedef struct YieldLoop {
   CallInfo *caller;
   LClosure *closure;

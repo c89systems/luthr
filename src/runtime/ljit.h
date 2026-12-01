@@ -106,6 +106,10 @@ LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, const LuaCallTrace *,
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
                                           unsigned);
 LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
+LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
+LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
+                                             const Instruction *call,
+                                             CClosure *closure);
 #endif
 #if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__)
@@ -114,10 +118,6 @@ LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
 #endif
 LUAI_FUNC int luaJ_captureloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_captureloop (LuaLoopFrame *);
-LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
-LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
-                                             const Instruction *call,
-                                             CClosure *closure);
 LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
 LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
 #endif

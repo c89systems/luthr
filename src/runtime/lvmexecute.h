@@ -690,7 +690,7 @@
         */
         StkId ra = RA(i);
         readrange(ra, 3 + (GETARG_C(i) > 3 ? GETARG_C(i) : 3));
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS
         if (GETARG_C(i) == 1 && ttisCclosure(s2v(ra))) {
           CClosure *iterator = clCvalue(s2v(ra));
           if (iterator->managed && iterator->f == luaB_auxwrap) {

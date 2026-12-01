@@ -36,8 +36,12 @@ l_sinline unsigned captureaddwords (const Proto *p, unsigned pc, int registers) 
   return words;
 }
 
-static LUA_ARM_FORCE_INLINE int getfield (lua_State *L, TValue *dst, const TValue *table,
-                     const TValue *key) {
+/* Keep the lookup inline in Darwin's bounded callbacks and coroutine loops. */
+static LUA_ARM_FORCE_INLINE
+#if LUA_PORTABLE_FLOAT_PLAN
+inline __attribute__((always_inline))
+#endif
+int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key) {
   TValue result;
   lu_byte tag;
   if (!ttistable(table) ||
