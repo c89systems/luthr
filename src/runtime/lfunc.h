@@ -43,6 +43,15 @@ struct CallInfo;
 /* Keep a speculative scalar call's stack and safepoint latency bounded. */
 enum { LUA_SCALAR_REGISTERS = 8, LUA_SCALAR_CODE_LIMIT = 16 };
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#define LUA_SCALAR_MOD_GUARDS 1
+enum { LUA_SCALAR_MOD_SHIFT = 16, LUA_SCALAR_MOD_TICKS = 3 };
+#define LUA_SCALAR_MOD_MASK UINT32_C(0xffff)
+#define LUA_SCALAR_MOD_MATCH UINT32_C(0x80000000)
+#else
+#define LUA_SCALAR_MOD_GUARDS 0
+#endif
+
 
 
 /* special status to close upvalues preserving the top of the stack */

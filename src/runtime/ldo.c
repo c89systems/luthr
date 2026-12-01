@@ -2573,9 +2573,21 @@ static int __attribute__((noinline)) scalarbody (lua_State *L, StkId args,
   int scale = p->scalar_scale;
   if (scale != 0 && ttisinteger(s2v(args))) {
     lua_Integer scaled = intop(*, ivalue(s2v(args)), scale);
-    setivalue(result, intop(+, scaled, p->scalar_bias));
+    setivalue(result, intop(+, scaled, p->scalar.bias));
     return 1;
   }
+#if LUA_SCALAR_MOD_GUARDS
+  if (scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {
+    uint32_t test = p->scalar.mod_test;
+    lua_Unsigned remainder = l_castS2U(ivalue(s2v(args))) &
+                             (test & LUA_SCALAR_MOD_MASK);
+    int equal = remainder == ((test & ~LUA_SCALAR_MOD_MATCH) >> LUA_SCALAR_MOD_SHIFT);
+    if (equal != ((test & LUA_SCALAR_MOD_MATCH) != 0)) return -1;
+    setobj(L, result, s2v(args));
+    *ticks = LUA_SCALAR_MOD_TICKS;
+    return 1;
+  }
+#endif
   return interpretscalar(L, args, p, result, ticks);
 }
 

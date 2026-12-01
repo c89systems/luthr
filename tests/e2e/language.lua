@@ -529,6 +529,43 @@ do
 end
 
 do
+  local function unless_remainder(value)
+    if value % 8 == 3 then error(value, 0) end
+    return value
+  end
+  local function with_remainder(value)
+    if value % 8 == 3 then return value end
+    error(value, 0)
+  end
+  local failures = 0
+  local function handle(value)
+    failures = failures + 1
+    return value
+  end
+  for i = -32, 31 do
+    local ok, value = pcall(unless_remainder, i)
+    assert(ok == (i % 8 ~= 3) and value == i)
+    ok, value = xpcall(with_remainder, handle, i)
+    assert(ok == (i % 8 == 3) and value == i)
+  end
+  assert(failures == 56)
+
+  local reload = assert(load(string.dump(with_remainder)))
+  for _, input in ipairs({math.mininteger + 3, -5, 3.0, '3'}) do
+    local ok, value = pcall(reload, input)
+    assert(ok and value == input and math.type(value) == math.type(input))
+  end
+  local mod_calls = 0
+  local token = setmetatable({}, {__mod=function(_, divisor)
+    assert(divisor == 8)
+    mod_calls = mod_calls + 1
+    return 3
+  end})
+  local ok, value = pcall(reload, token)
+  assert(ok and value == token and mod_calls == 1)
+end
+
+do
   local function identity(value) return value end
   local function empty() end
   local function choose(value, increment)

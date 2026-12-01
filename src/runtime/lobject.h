@@ -678,7 +678,10 @@ typedef struct Proto {
   int sizeabslineinfo;  /* size of 'abslineinfo' */
   int linedefined;  /* debug information  */
   int lastlinedefined;  /* debug information  */
-  int32_t scalar_bias;
+  union {
+    int32_t bias;  /* affine body when scalar_scale is nonzero */
+    uint32_t mod_test;  /* otherwise an optional modulo guard */
+  } scalar;
   TValue *k;  /* constants used by the function */
   Instruction *code;  /* opcodes */
   LuaDispatchSlot *dispatch;  /* immutable jump targets after linking */

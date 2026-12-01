@@ -699,7 +699,7 @@ static void scalaraffine (Proto *p) {
         if (scale != 0 && scale >= INT16_MIN && scale <= INT16_MAX &&
             bias >= INT32_MIN && bias <= INT32_MAX) {
           p->scalar_scale = cast(int16_t, scale);
-          p->scalar_bias = cast(int32_t, bias);
+          p->scalar.bias = cast(int32_t, bias);
         }
         return;
       }
@@ -749,6 +749,49 @@ static void scalaraffine (Proto *p) {
     pc++;  /* integer operands make the metamethod instruction unreachable */
   }
 }
+
+#if LUA_SCALAR_MOD_GUARDS
+/* Fold a positive power-of-two remainder test leading directly to a return
+** of its unchanged argument. The other edge stays in the ordinary VM. */
+static void scalarmodguard (Proto *p) {
+  const Instruction *code = p->code;
+  const unsigned prefix = (1u << 0) | (1u << 2);
+  Instruction modulo, compare, branch, returned;
+  unsigned constant, equality;
+  int target, expected, replay = 4;
+  lua_Integer divisor;
+  if (p->numparams != 1 || p->scalar_ticks < LUA_SCALAR_MOD_TICKS ||
+      p->sizecode < 5 || (p->scalar_mask & prefix) != prefix ||
+      p->scalar_scale != 0) return;
+  modulo = code[0];
+  compare = code[2];
+  branch = code[3];
+  if (GET_OPCODE(modulo) != OP_MODK || GETARG_B(modulo) != 0 ||
+      GETARG_A(modulo) == 0 || GET_OPCODE(code[1]) != OP_MMBINK ||
+      GET_OPCODE(compare) != OP_EQI || GETARG_A(compare) != GETARG_A(modulo) ||
+      GET_OPCODE(branch) != OP_JMP) return;
+  constant = GETARG_C(modulo);
+  if (constant >= cast_uint(p->sizek) || !ttisinteger(p->k + constant)) return;
+  divisor = ivalue(p->k + constant);
+  expected = GETARG_sB(compare);
+  if (divisor < 2 || divisor > INT16_MAX + 1 || (divisor & (divisor - 1)) != 0 ||
+      expected < 0 || expected >= divisor) return;
+  target = 4 + GETARG_sJ(branch);
+  if (target <= 4 || target >= p->sizecode) return;
+  returned = code[target];
+  equality = GETARG_k(compare);
+  if (GET_OPCODE(returned) != OP_RETURN1 || GETARG_A(returned) != 0) {
+    returned = code[4];
+    replay = target;
+    equality = !equality;
+    if (GET_OPCODE(returned) != OP_RETURN1 || GETARG_A(returned) != 0) return;
+  }
+  if (p->scalar_mask & (1u << replay)) return;
+  p->scalar.mod_test = cast_uint(divisor - 1) |
+                       (cast_uint(expected) << LUA_SCALAR_MOD_SHIFT) |
+                       (equality ? LUA_SCALAR_MOD_MATCH : 0);
+}
+#endif
 
 static unsigned dispatchpair (unsigned first, unsigned second) {
   switch ((first << SIZE_OP) | second) {
@@ -1067,6 +1110,9 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
   }
   if (count == 0) lowerscalar(p);
   scalaraffine(p);
+#if LUA_SCALAR_MOD_GUARDS
+  scalarmodguard(p);
+#endif
   lowerrecords(L, p);
   luaJ_lower(L, p);
   luaV_linkdispatch(p);
@@ -1109,7 +1155,7 @@ static Proto *newproto (lua_State *L, int instructions) {
   f->scalar_ticks = 0;
   f->scalar_scale = 0;
   f->scalar_mask = 0;
-  f->scalar_bias = 0;
+  f->scalar.mod_test = 0;
   f->locvars = NULL;
   f->sizelocvars = 0;
   f->linedefined = 0;
