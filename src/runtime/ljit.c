@@ -27,7 +27,7 @@
 #define NATIVE_LOOPS 0
 #endif
 
-#if NATIVE_LOOPS || (defined(__aarch64__) && defined(__linux__))
+#if NATIVE_LOOPS || LUA_DARWIN_CALLBACKS || (defined(__aarch64__) && defined(__linux__))
 #define NATIVE_CALLS 1
 #else
 #define NATIVE_CALLS 0
@@ -591,6 +591,9 @@ void luaJ_lower (lua_State *L, Proto *p) {
         sites->entry = cast(uintptr_t, luaJ_portablecall);
         sites->captureadds = luaJ_portableincrements(p);
       }
+#if LUA_DARWIN_CALLBACKS
+      else sites->captureadds = luaJ_portableincrements(p);
+#endif
 #endif
       if (flags & LUA_CALL_MANAGED) {
         p->loops = sites;
@@ -677,6 +680,11 @@ static int synccompiledcode (void) {
                  0, 0) == 0;
 }
 #endif
+#if LUA_DARWIN_CALLBACKS
+/* Each publication follows its I-cache invalidation. The acquiring RMW
+** orders all earlier invalidations before this generation becomes visible. */
+static uint64_t code_generation;
+#endif
 
 static int reservebytes (global_State *g, size_t bytes) {
   size_t capacity = __atomic_load_n(&g->native_loop_bytes, __ATOMIC_RELAXED);
@@ -724,7 +732,11 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     if (emitted) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
-#if defined(__aarch64__) && defined(__linux__)
+#if LUA_DARWIN_CALLBACKS
+        site->code_generation = __atomic_add_fetch(&code_generation, 1,
+                                                   __ATOMIC_ACQ_REL);
+        if (site->code_generation == 0) abort();
+#elif defined(__aarch64__) && defined(__linux__)
         site->synced = cast(unsigned short, synccompiledcode());
 #endif
         site->allocation = allocation;
@@ -743,9 +755,14 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
 uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
   uintptr_t code = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
   if (code == LUA_LOOP_COLD) {
-    unsigned hits = __atomic_load_n(&site->hits, __ATOMIC_RELAXED);
+#if LUA_DARWIN_CALLBACKS
+    unsigned *counter = &site->nativehits;
+#else
+    unsigned *counter = &site->hits;
+#endif
+    unsigned hits = __atomic_load_n(counter, __ATOMIC_RELAXED);
     if (hits < JIT_HOT) {
-      __atomic_store_n(&site->hits, hits + 1, __ATOMIC_RELAXED);
+      __atomic_store_n(counter, hits + 1, __ATOMIC_RELAXED);
       return 0;
     }
     if (__atomic_compare_exchange_n(&site->entry, &code, LUA_LOOP_BUILDING, 0,
@@ -754,6 +771,11 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
       code = compile(L, p, site);
       if (code > LUA_LOOP_UNAVAILABLE)
         __atomic_fetch_add(&p->loopbytes, site->allocsize, __ATOMIC_RELAXED);
+#if LUA_DARWIN_CALLBACKS
+      /* An unsupported body or a host that forbids executable allocation
+      ** can still use the same validated portable callback. */
+      else code = cast(uintptr_t, luaJ_portablecall);
+#endif
       errno = saved;
       __atomic_store_n(&site->entry, code, __ATOMIC_RELEASE);
     }
@@ -779,10 +801,15 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t b
     if (code <= LUA_LOOP_UNAVAILABLE || site->allocation == NULL) continue;
     if (retire) luaM_retire_(L, site->allocation, site->allocsize);
     else {
-#if !LUA_PORTABLE_FLOAT_PLAN
-      if (mprotect(cast(void *, code), site->codesize, PROT_READ | PROT_WRITE) != 0)
-        abort();  /* return writable storage to the allocator */
-      __atomic_fetch_sub(&G(L)->native_loop_bytes, site->allocsize, __ATOMIC_RELAXED);
+#if !LUA_PORTABLE_FLOAT_PLAN || LUA_DARWIN_CALLBACKS
+#if LUA_DARWIN_CALLBACKS
+      if (site->codesize != 0)  /* portable loop plans contain no executable pages */
+#endif
+      {
+        if (mprotect(cast(void *, code), site->codesize, PROT_READ | PROT_WRITE) != 0)
+          abort();  /* return writable storage to the allocator */
+        __atomic_fetch_sub(&G(L)->native_loop_bytes, site->allocsize, __ATOMIC_RELAXED);
+      }
 #endif
       luaM_free_(L, site->allocation, site->allocsize);
     }

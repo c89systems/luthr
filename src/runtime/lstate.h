@@ -15,6 +15,11 @@
 #include "lallocator.h"
 #include "lpacer.h"
 
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(__arm64e__)
+#define LUA_DARWIN_CALLBACKS 1
+#else
+#define LUA_DARWIN_CALLBACKS 0
+#endif
 
 /* Some header files included here need this definition */
 typedef struct CallInfo CallInfo;
@@ -354,6 +359,9 @@ typedef struct NativeStackContext {
   struct LuaCoroutineScope *coroutine_scopes;
   LuaApiRegion *api_region;
   struct LuaThreadContext *host;  /* set for an unmanaged override */
+#if LUA_DARWIN_CALLBACKS
+  uint64_t synced_code;  /* call-site publication synchronized on this carrier */
+#endif
 } NativeStackContext __attribute__((aligned(LUA_GATE_OWNER_ALIGNMENT)));
 
 /* Carrier-local defaults and ambient host scopes share one TLS record. Managed

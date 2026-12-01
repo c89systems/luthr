@@ -11,7 +11,7 @@
 /* Preserve the thread, register base and closure across C helpers. The
 ** remaining budget and the side-exit instruction live in w22 and w23. */
 enum { THREAD = 19, BASE = 20, CLOSURE = 21, BUDGET = 22, EXIT_PC = 23 };
-enum { EQ = 0, NE = 1, MI = 4, HI = 8, LS = 9, ALWAYS = 14 };
+enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, ALWAYS = 14 };
 enum { EXIT_LABEL = LUA_NATIVE_CALL_WORDS };
 
 typedef struct Branch {
@@ -173,6 +173,37 @@ static void comparex (Emitter *e, unsigned left, unsigned right) {
   emit(e, UINT32_C(0xeb00001f) | (right << 16) | (left << 5));  /* cmp x */
 }
 
+/* A bounded call owns private stack slots and closed private cells. Shared
+** captures still use the common versioned reader. */
+static void captureload (Emitter *e, unsigned reg, unsigned index) {
+  unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
+  unsigned shared, closed, copy, done;
+  addoffset(e, 9, CLOSURE, binding);
+  loadacquire(e, 9, 9);
+  addoffset(e, 12, 9, offsetof(UpVal, sharing));
+  loadacquire(e, 12, 12);
+  comparex(e, 12, THREAD);
+  shared = jump(e, NE);
+  memory(e, 0xf9400000, 10, 9, offsetof(UpVal, owner), 8);
+  comparex(e, 10, 31);
+  closed = jump(e, EQ);
+  memory(e, 0xf9400000, 10, 9, offsetof(UpVal, level), 8);
+  memory(e, 0xf9400000, 11, THREAD, offsetof(lua_State, stack.p), 8);
+  emit(e, UINT32_C(0x8b0b014a));  /* add x10,x10,x11 */
+  copy = jump(e, ALWAYS);
+  if (!linkbranch(e, closed, e->count)) return;
+  addoffset(e, 10, 9, offsetof(UpVal, value));
+  if (!linkbranch(e, copy, e->count)) return;
+  memory(e, 0xf9400000, 11, 10, 0, 8);
+  memory(e, 0x39400000, 13, 10, offsetof(TValue, tt_), 1);
+  storevalue(e, reg, 11);
+  storetag(e, reg, 13);
+  done = jump(e, ALWAYS);
+  if (!linkbranch(e, shared, e->count)) return;
+  capture(e, cast(uintptr_t, readcapture), reg, index);
+  (void)linkbranch(e, done, e->count);
+}
+
 static void addimmediate (Emitter *e, unsigned reg, int value) {
   uint32_t operation = value < 0 ? 0xd1000000 : 0x91000000;
   lua_assert(value >= -4095 && value <= 4095);
@@ -258,6 +289,42 @@ static void addinteger (Emitter *e, Instruction ins, OpCode op) {
   tag(e, a, LUA_VNUMINT);
 }
 
+/* Integers and equal object identities need no numeric conversion, string
+** comparison or metamethod. Keep other equalities on the existing path. */
+static void compareequal (Emitter *e, unsigned a, unsigned b) {
+  unsigned different, integer, scalar, other, identity_done, integer_done;
+  loadtag(e, a);
+  move(e, 12, 9);
+  loadtag(e, b);
+  comparex(e, 9, 12);
+  different = jump(e, NE);
+  compare(e, 9, LUA_VNUMINT);
+  integer = jump(e, EQ);
+  compare(e, 9, BIT_ISCOLLECTABLE);
+  scalar = jump(e, LO);
+  loadvalue(e, 10, a);
+  loadvalue(e, 11, b);
+  comparex(e, 10, 11);
+  other = jump(e, NE);
+  immediate(e, 0, 1);
+  identity_done = jump(e, ALWAYS);
+  if (!linkbranch(e, integer, e->count)) return;
+  loadvalue(e, 10, a);
+  loadvalue(e, 11, b);
+  comparex(e, 10, 11);
+  emit(e, UINT32_C(0x1a9f17e0));  /* cset w0, eq */
+  integer_done = jump(e, ALWAYS);
+  if (!linkbranch(e, different, e->count) || !linkbranch(e, scalar, e->count) ||
+      !linkbranch(e, other, e->count)) return;
+  addoffset(e, 0, BASE, slot(a));
+  addoffset(e, 1, BASE, slot(b));
+  call(e, cast(uintptr_t, comparevalues));
+  compare(e, 0, 0);
+  branch(e, MI, EXIT_LABEL);
+  if (!linkbranch(e, identity_done, e->count)) return;
+  (void)linkbranch(e, integer_done, e->count);
+}
+
 static void comparebranch (Emitter *e, const Proto *p, Instruction ins,
                             OpCode op, unsigned pc) {
   unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
@@ -265,11 +332,7 @@ static void comparebranch (Emitter *e, const Proto *p, Instruction ins,
   unsigned condition;
   checkhooks(e);
   if (op == OP_EQ) {
-    addoffset(e, 0, BASE, slot(a));
-    addoffset(e, 1, BASE, slot(b));
-    call(e, cast(uintptr_t, comparevalues));
-    compare(e, 0, 0);
-    branch(e, MI, EXIT_LABEL);
+    compareequal(e, a, b);
     compare(e, 0, GETARG_k(ins));
     condition = EQ;
   }
@@ -345,7 +408,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         continue;
       case OP_GETUPVAL:
         captureadd(&e, p, pc);
-        capture(&e, cast(uintptr_t, readcapture), a, b);
+        captureload(&e, a, b);
         break;
       case OP_SETUPVAL:
         capture(&e, cast(uintptr_t, writecapture), a, b);
