@@ -752,7 +752,7 @@ static void loadwidecapture (Emitter *e) {
   emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
   word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
   emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + integer], 0 */
-  word(e, offsetof(UpVal, packed));
+  word(e, offsetof(UpVal, integer));
   emit(e, 0);
   exitif(e, NOT_EQUAL);
   emit(e, 0x48, 0x39, 0x88);  /* cmp [rax + sequence], rcx */
@@ -783,7 +783,7 @@ void readupval (Emitter *e, unsigned a, unsigned b) {
   word(e, offsetof(UpVal, sharing));
   exitif(e, EQUAL);
   emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
-  word(e, offsetof(UpVal, packed));
+  word(e, offsetof(UpVal, integer));
   emit(e, 0);
   exitif(e, NOT_EQUAL);
   loadwidecapture(e);
@@ -1607,7 +1607,7 @@ static void readstackcapture (Emitter *e, unsigned dst, unsigned index) {
   word(e, offsetof(UpVal, sharing));
   local = branch(e, EQUAL);
   emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + packed integer] */
-  word(e, offsetof(UpVal, packed));
+  word(e, offsetof(UpVal, integer));
   emit(e, 0x48, 0x85, 0xd2);  /* test rdx, rdx */
   wide = branch(e, EQUAL);
   emit(e, 0x48, 0x0f, 0xba, 0xfa, 63);  /* btc rdx, 63 */
@@ -1675,7 +1675,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   if (length) loadstringlength(e, GETARG_B(code[1]));
   sharedcapture(e, index);
   emit(e, 0x48, 0x8b, 0x82);  /* mov rax, [rdx + packed integer] */
-  word(e, offsetof(UpVal, packed));
+  word(e, offsetof(UpVal, integer));
   emit(e, 0x48, 0x85, 0xc0);
   exitif(e, EQUAL);
   if (length) emit(e, 0x4c, 0x01, 0xc0);  /* add rax, r8 */
@@ -1686,7 +1686,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   exitif(e, EQUAL);  /* the minimum integer uses the general slot */
   sharedcapture(e, index);
   emit(e, 0x48, 0x89, 0x82);  /* release store to [rdx + packed integer] */
-  word(e, offsetof(UpVal, packed));
+  word(e, offsetof(UpVal, integer));
   if (length) storelength(e, GETARG_A(code[1]));
   emit(e, 0x48, 0x0f, 0xba, 0xf8, 63);  /* decode to the ordinary stack slot */
   storevalue(e, slot_index);

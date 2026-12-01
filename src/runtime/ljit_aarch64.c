@@ -241,7 +241,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
   if (!linkbranch(e, shared, e->count)) return;
   emit(e, UINT32_C(0xf100019f) | (LUA_OBJECT_SHARED << 10));  /* cmp x12,#1 */
   misses[count++] = jump(e, NE);
-  addoffset(e, 10, 9, offsetof(UpVal, packed));
+  addoffset(e, 10, 9, offsetof(UpVal, integer));
   loadacquire(e, 11, 10);
   comparex(e, 11, 31);
   misses[count++] = jump(e, EQ);

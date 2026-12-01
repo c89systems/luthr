@@ -1614,7 +1614,7 @@ unsigned luaC_objectchunk (GCObject *object, unsigned first, unsigned count,
   }
   else {
     UpVal *cell = gco2upv(object);
-    if (!luaF_packedinteger(__atomic_load_n(&cell->packed, __ATOMIC_ACQUIRE)))
+    if (__atomic_load_n(&cell->integer, __ATOMIC_ACQUIRE) == 0)
       capturevalue(&cell->value, edges, &n);
   }
   return n;
@@ -1745,7 +1745,7 @@ static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
   if (o->tt == LUA_VUPVAL) {
     UpVal *upvalue = gco2upv(o);
     lua_assert(quiescent);
-    if (!luaF_packedinteger(upvalue->packed)) tracevalue(work, &upvalue->value);
+    if (upvalue->integer == 0) tracevalue(work, &upvalue->value);
     work->marked += sizeof(UpVal);
     blacken(work, o);
     genlink(work, o);

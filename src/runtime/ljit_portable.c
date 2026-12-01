@@ -951,7 +951,6 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
   uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
   TValue *slot = NULL, *lengthslot = NULL;
   lua_Integer value, operand;
-  LuaUpvalWord packed = 0;
   if (sharing == cast(uintptr_t, L)) {
     if (!upisopen(cell)) return 0;
     slot = luaF_privateslot(L, cell);
@@ -959,9 +958,10 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
     value = ivalue(slot);
   }
   else {
+    lua_Unsigned packed;
     if (!write_intermediates || sharing != LUA_OBJECT_SHARED) return 0;
-    packed = __atomic_load_n(&cell->packed, __ATOMIC_ACQUIRE);
-    if (!luaF_packedinteger(packed)) return 0;
+    packed = __atomic_load_n(&cell->integer, __ATOMIC_ACQUIRE);
+    if (packed == 0) return 0;
     value = luaF_unpackinteger(packed);
   }
   if (write_intermediates && GET_OPCODE(pc[1]) == OP_LEN) {
@@ -987,17 +987,9 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
   if (luaF_capturecell(closure, index) != cell) return 0;
   if (slot != NULL) { setivalue(slot, value); }
   else {
-#if LUA_NARROW_UPVALUES
-    LuaUpvalWord next = luaF_encodeinteger(value);
-    if (next == 0 ||
-        !__atomic_compare_exchange_n(&cell->packed, &packed, next, 0,
-                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-      return 0;
-#else
     if (value == LUA_MININTEGER) return 0;
-    __atomic_store_n(&cell->packed, l_castS2U(value) ^ l_castS2U(LUA_MININTEGER),
+    __atomic_store_n(&cell->integer, l_castS2U(value) ^ l_castS2U(LUA_MININTEGER),
                      __ATOMIC_RELEASE);
-#endif
   }
   if (write_intermediates) setivalue(s2v(base + GETARG_A(pc[0])), value);
   if (lengthslot != NULL) { setivalue(lengthslot, operand); return 5; }

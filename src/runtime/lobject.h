@@ -770,20 +770,12 @@ l_sinline lua_CFunction luaO_cfunction (lu_byte tag, Value value) {
 /*
 ** Upvalues for Lua closures
 */
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
-#define LUA_NARROW_UPVALUES 1
-typedef uintptr_t LuaUpvalWord;
-#else
-#define LUA_NARROW_UPVALUES 0
-typedef lua_Unsigned LuaUpvalWord;
-#endif
-
 typedef struct UpVal {
   CommonHeader;
   lu_byte reg;  /* register in the binding frame, while open */
   uintptr_t sharing;
   uint64_t sequence;
-  LuaUpvalWord packed;  /* zero selects the versioned slot */
+  lua_Unsigned integer;  /* shared integer, encoded with zero as the empty word */
   GCObject *gclist;
   TValue value;  /* binding, or the owner thread while private and open */
   ptrdiff_t level;  /* byte offset in owner's stack, never a borrowed pointer */

@@ -73,45 +73,23 @@ enum { LUA_CELL_WRITING = 1, LUA_CELL_WAITERS = 2, LUA_CELL_VERSION_STEP = 4 };
 LUAI_FUNC uint64_t luaF_waitcell (UpVal *uv);
 LUAI_FUNC void luaF_wakecell (UpVal *uv);
 
-/* ARMhf stores an aligned heap pointer or a signed 31-bit integer in a
-** single atomic word. All other values use the ordinary TValue slot. */
-l_sinline LuaUpvalWord luaF_encodeinteger (lua_Integer integer) {
-#if LUA_NARROW_UPVALUES
-  const lua_Unsigned limit = UINT32_C(1) << 30;
-  if (l_castS2U(integer) + limit >= 2 * limit) return 0;
-  return (cast(LuaUpvalWord, integer) << 1) | 1;
-#else
-  return l_castS2U(integer) ^ l_castS2U(LUA_MININTEGER);
-#endif
+/* The minimum integer uses the general slot. Every other integer fits one
+** atomic word without a range check or a managed reference. */
+l_sinline lua_Unsigned luaF_packinteger (const TValue *value) {
+  return ttisinteger(value) ? l_castS2U(ivalue(value)) ^ l_castS2U(LUA_MININTEGER)
+                           : 0;
 }
 
-l_sinline LuaUpvalWord luaF_packinteger (const TValue *value) {
-  return ttisinteger(value) ? luaF_encodeinteger(ivalue(value)) : 0;
-}
-
-l_sinline int luaF_packedinteger (LuaUpvalWord packed) {
-#if LUA_NARROW_UPVALUES
-  return (packed & 1) != 0;
-#else
-  return packed != 0;
-#endif
-}
-
-l_sinline lua_Integer luaF_unpackinteger (LuaUpvalWord integer) {
-#if LUA_NARROW_UPVALUES
-  const unsigned sign = UINT32_C(1) << 30;
-  return cast(lua_Integer, (integer >> 1) ^ sign) - cast(lua_Integer, sign);
-#else
+l_sinline lua_Integer luaF_unpackinteger (lua_Unsigned integer) {
   return l_castU2S(integer ^ l_castS2U(LUA_MININTEGER));
-#endif
 }
 
 l_sinline int luaF_trystoreinteger (UpVal *uv, const TValue *value) {
-  LuaUpvalWord next = luaF_packinteger(value), previous;
+  lua_Unsigned next = luaF_packinteger(value), previous;
   if (next == 0) return 0;
-  previous = __atomic_load_n(&uv->packed, __ATOMIC_RELAXED);
-  return luaF_packedinteger(previous) &&
-    __atomic_compare_exchange_n(&uv->packed, &previous, next, 0,
+  previous = __atomic_load_n(&uv->integer, __ATOMIC_RELAXED);
+  return previous != 0 &&
+    __atomic_compare_exchange_n(&uv->integer, &previous, next, 0,
                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
@@ -124,8 +102,8 @@ l_sinline uint64_t luaF_trylockcell (UpVal *uv) {
     return 0;
   /* Stop integer-only writers before giving the full owner its ordinary
   ** slot. The exchange includes any integer written before it won. */
-  if (luaF_packedinteger(__atomic_load_n(&uv->packed, __ATOMIC_RELAXED))) {
-    LuaUpvalWord packed = __atomic_exchange_n(&uv->packed, 0, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&uv->integer, __ATOMIC_RELAXED) != 0) {
+    lua_Unsigned packed = __atomic_exchange_n(&uv->integer, 0, __ATOMIC_ACQ_REL);
     __atomic_store_n(&uv->value.value_.i, luaF_unpackinteger(packed),
                      __ATOMIC_RELEASE);
     __atomic_store_n(&uv->value.tt_, LUA_VNUMINT, __ATOMIC_RELEASE);
@@ -190,21 +168,12 @@ l_sinline void luaF_writeprivate (lua_State *L, UpVal *uv, const TValue *value) 
 /* Acquiring either written component also observes its preceding odd
 ** sequence. An unchanged even sequence validates the whole value. */
 l_sinline LUA_ARM_INLINE int luaF_tryloadshared (UpVal *uv, TValue *value) {
-  LuaUpvalWord packed = __atomic_load_n(&uv->packed, __ATOMIC_ACQUIRE);
+  lua_Unsigned integer = __atomic_load_n(&uv->integer, __ATOMIC_ACQUIRE);
   uint64_t before;
   Value payload;
   lu_byte tag;
-  if (packed != 0) {
-#if LUA_NARROW_UPVALUES
-    if (!luaF_packedinteger(packed)) {
-      GCObject *reference = cast(GCObject *, packed);
-      value->value_.bits = 0;
-      value->value_.gc = reference;
-      value->tt_ = ctb(reference->tt);
-      return 1;
-    }
-#endif
-    setivalue(value, luaF_unpackinteger(packed));
+  if (integer != 0) {
+    setivalue(value, luaF_unpackinteger(integer));
     return 1;
   }
   before = __atomic_load_n(&uv->sequence, __ATOMIC_ACQUIRE);
@@ -213,7 +182,7 @@ l_sinline LUA_ARM_INLINE int luaF_tryloadshared (UpVal *uv, TValue *value) {
   tag = __atomic_load_n(&uv->value.tt_, __ATOMIC_ACQUIRE);
   /* Clearing a packed integer can expose the wide slot while a writer
   ** owns the sequence. Validate the sequence after observing that mode. */
-  if (__atomic_load_n(&uv->packed, __ATOMIC_ACQUIRE) != 0 ||
+  if (__atomic_load_n(&uv->integer, __ATOMIC_ACQUIRE) != 0 ||
       __atomic_load_n(&uv->sequence, __ATOMIC_ACQUIRE) != before) return 0;
   value->value_ = payload;
   value->tt_ = tag;

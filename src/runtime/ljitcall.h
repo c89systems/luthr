@@ -82,25 +82,18 @@ static LUA_ARM_FORCE_INLINE int writecapture (lua_State *L, LClosure *closure,
                          const TValue *value, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
   uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
-#if !LUA_NARROW_UPVALUES
-  LuaUpvalWord integer;
-#endif
+  lua_Unsigned integer;
   if (sharing == cast(uintptr_t, L)) {
     if (!upisopen(cell) || iscollectable(value)) return 0;
     setobj(L, luaF_privateslot(L, cell), value);
     return 1;
   }
-#if LUA_NARROW_UPVALUES
-  /* A pointer-to-integer transition requires the wide writer's barrier. */
-  return luaF_trystoreinteger(cell, value);
-#else
   if (sharing != LUA_OBJECT_SHARED) return luaF_trystoreinteger(cell, value);
   integer = luaF_packinteger(value);
   if (integer == 0) return 0;
   /* The bounded body excludes trace arming and publishes only scalars. */
-  __atomic_store_n(&cell->packed, integer, __ATOMIC_RELEASE);
+  __atomic_store_n(&cell->integer, integer, __ATOMIC_RELEASE);
   return 1;
-#endif
 }
 
 #endif

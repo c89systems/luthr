@@ -76,7 +76,7 @@ static UpVal *newupvalobject (lua_State *L) {
   uv->gclist = NULL;
   uv->level = 0;
   uv->sequence = 0;
-  uv->packed = 0;
+  uv->integer = 0;
   luaA_initsharing(L, uv);
   uv->value.value_.gc = NULL;
   setnilvalue(&uv->value);
@@ -195,25 +195,13 @@ l_sinline void storecell (lua_State *L, UpVal *uv, const TValue *value) {
   luaC_prewrite(L, &uv->value, value);
   luaA_store(L, &uv->value, value);
   luaC_barrier(L, uv, value);
-#if LUA_NARROW_UPVALUES
-  /* The wide slot remains the owning edge. Publish its pointer only after
-  ** the barriers retain the old and new values for concurrent readers. */
-  {
-    LuaUpvalWord reference = iscollectable(value)
-      ? cast(LuaUpvalWord, gcvalue(value)) : 0;
-    lua_assert(!luaF_packedinteger(reference));
-    __atomic_store_n(&uv->packed, reference, __ATOMIC_RELEASE);
-  }
-#endif
 }
 
 void luaF_writecell (lua_State *L, UpVal *uv, const TValue *value) {
   uint64_t writing = luaF_lockcell(uv);
   storecell(L, uv, value);
-#if !LUA_NARROW_UPVALUES
   /* This publishes the wide slot after any intervening immediate store. */
-  __atomic_store_n(&uv->packed, 0, __ATOMIC_RELEASE);
-#endif
+  __atomic_store_n(&uv->integer, 0, __ATOMIC_RELEASE);
   luaF_unlockcell(uv, writing);
 }
 
@@ -242,7 +230,7 @@ void luaF_writecapture (lua_State *L, UpVal *uv, const TValue *value) {
   LuaNativeRoot transfer, upvalue_root;
   /* An immediate value can be stored entirely under the current admission. */
   if (!iscollectable(value)) {
-    LuaUpvalWord integer = luaF_packinteger(value);
+    lua_Unsigned integer = luaF_packinteger(value);
     if (integer != 0) {
       if (!luaF_trystoreinteger(uv, value)) {
         TValue empty = {0};
@@ -251,7 +239,7 @@ void luaF_writecapture (lua_State *L, UpVal *uv, const TValue *value) {
         /* The scanner still reads the general slot. Shade its displaced
         ** edge before handing the cell to integer-only readers and writers. */
         storecell(L, uv, &empty);
-        __atomic_store_n(&uv->packed, integer, __ATOMIC_RELEASE);
+        __atomic_store_n(&uv->integer, integer, __ATOMIC_RELEASE);
         luaF_unlockcell(uv, writing);
       }
     }
