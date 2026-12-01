@@ -5,6 +5,50 @@ equal(math.maxinteger + 1, math.mininteger)
 equal((0xff & 0x39) ~ 0x10, 0x29)
 equal(7 // 3, 2)
 equal(-7 // 3, -3)
+
+do
+  local function sum(first, last, step, value)
+    for i = first, last, step do value = value + i end
+    return value
+  end
+  equal(sum(1, 20000, 1, 0), 200010000)
+  equal(sum(20000, 2, -2, math.maxinteger), math.maxinteger + 100010000)
+  equal(sum(math.maxinteger - 20000, math.maxinteger, 1, 0),
+        20001 * math.maxinteger - 200010000)
+  equal(sum(1, 1000, 1, 0.5), 500500.5)
+  equal(sum(1.0, 1000.0, 1.0, 0), 500500.0)
+  equal(sum(10, 1, 2, 42), 42)
+
+  local adds = 0
+  local seed = setmetatable({}, {__add = function(_, i)
+    adds = adds + 1
+    return i + 41
+  end})
+  equal(sum(1, 1000, 1, seed), 500541)
+  equal(adds, 1)
+
+  local function transform(value, factor)
+    for i = 2500, -2500, -3 do
+      value = value * 3 + i * factor - 7
+    end
+    return value
+  end
+  local i, expected = 2500, math.mininteger
+  while i >= -2500 do
+    expected = expected * 3 + i * 19 - 7
+    i = i - 3
+  end
+  equal(transform(math.mininteger, 19), expected)
+
+  local hooks = 0
+  debug.sethook(function()
+    if debug.getinfo(2, 'f').func == sum then hooks = hooks + 1 end
+  end, '', 1)
+  equal(sum(1, 1000, 1, 0), 500500)
+  debug.sethook()
+  assert(hooks > 2000)
+end
+
 local mt = {__add=function(a,b) return a.value+b.value end,
   __index=function(_,key) return key..'!' end,
   __len=function() return 42 end}

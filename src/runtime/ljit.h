@@ -33,6 +33,11 @@ enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
 enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts */
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+#define LUA_PORTABLE_INTEGER_LOOPS 1
+#else
+#define LUA_PORTABLE_INTEGER_LOOPS 0
+#endif
 #if defined(__arm__) || defined(__APPLE__)
 #define LUA_PORTABLE_CALLBACKS 1
 #else
@@ -43,8 +48,14 @@ enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
   LUA_LOOP_STACK_ONLY = 8, LUA_LOOP_FILL_TABLES = 16, LUA_LOOP_FILL_INTS = 32,
   LUA_LOOP_METHOD = 64, LUA_LOOP_FILL_RECORDS = 128,
-  LUA_LOOP_METHOD_SHIFT = 8  /* receiver register */
+  LUA_LOOP_METHOD_SHIFT = 8,  /* receiver register when LUA_LOOP_METHOD is set */
+  LUA_LOOP_INTEGERS = 1u << 8  /* otherwise available to the arithmetic loop */
 };
+
+#if LUA_PORTABLE_INTEGER_LOOPS
+LUAI_FUNC int luaJ_integerloopvalid (const Proto *, const Instruction *, unsigned);
+LUAI_FUNC unsigned luaJ_integerloop (LuaLoopFrame *);
+#endif
 
 struct LuaRecordFill;
 LUAI_FUNC int luaJ_recordfill (const Proto *, const Instruction *, unsigned,
