@@ -81,20 +81,30 @@ jobs:
             --volume "$PWD:/src" --workdir /src luthr-linux-diagnostics \
             bash tools/test-linux-diagnostics.sh "$TARGET"
 
-      - name: Checkout the previous revision for matched performance comparisons
+      - name: Select a matched performance baseline
+        id: comparison
+        if: ${{ !cancelled() && (steps.diagnostics.outcome == 'success' || steps.diagnostics.outcome == 'failure') }}
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+          PERFORMANCE_OUTCOME: ${{ steps.diagnostics.outcome }}
+        run: bash tools/select-performance-baseline.sh
+
+      - name: Checkout the baseline revision for matched performance comparisons
         id: baseline
-        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' }}
+        if: ${{ !cancelled() && steps.comparison.outputs.ref != '' }}
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.before }}
+          ref: ${{ steps.comparison.outputs.ref }}
           path: build/performance-baseline
           persist-credentials: false
 
-      - name: Compare Lua workloads with the previous revision on the same runner
+      - name: Compare Lua workloads with the baseline on the same runner
         if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         continue-on-error: true
         run: |
+          baseline_sha=$(git -C build/performance-baseline rev-parse HEAD)
+          printf 'Matched baseline `%s`\n' "$baseline_sha" >> "$GITHUB_STEP_SUMMARY"
           docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
             --volume "$PWD:/src" --workdir /src --env TARGET --env BUILD_DIR \
             luthr-linux-diagnostics bash -euc '

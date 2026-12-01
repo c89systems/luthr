@@ -84,15 +84,7 @@ jobs:
         env:
           PREVIOUS_SHA: ${{ github.event.before }}
           PERFORMANCE_OUTCOME: ${{ steps.performance.outcome }}
-        run: |
-          ref=$(git log -1 --format='%(trailers:key=Performance-Baseline,valueonly)')
-          if [[ -z "$ref" && "$PERFORMANCE_OUTCOME" == failure ]]; then
-            ref=$PREVIOUS_SHA
-          fi
-          if [[ -n "$ref" && "$ref" != 0000000000000000000000000000000000000000 ]]; then
-            [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
-            printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
-          fi
+        run: bash tools/select-performance-baseline.sh
 
       - name: Checkout the baseline revision for matched comparisons
         id: baseline
