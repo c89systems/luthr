@@ -1178,7 +1178,8 @@ target_compile_options(cross_api_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(cross_api_test PRIVATE luthr_static)
 target_link_options(cross_api_test PRIVATE -Wl,--wrap=pthread_cond_wait)
 foreach(case IN ITEMS moves_incremental moves_generational moves_bulk move_wait_gc
-    resume_parent_gc close_parent_gc foreign_error forward_close_gc)
+    resume_parent_gc close_parent_gc foreign_error forward_close_gc
+    forward_close_gc_generational)
   add_test(NAME cross_api_${case} COMMAND cross_api_test ${case})
   set_tests_properties(cross_api_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()

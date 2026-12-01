@@ -375,8 +375,11 @@ static int exercise_foreign_error(struct fixture *fixture) {
 
 static int close_ack(lua_State *state) {
   struct resource *resource = lua_touserdata(state, 1);
-  if (resource->magic != 0x1234abcdU || lua_tointeger(state, 2) != 2001000)
+  if (resource == NULL || resource->magic != 0x1234abcdU ||
+      lua_tointeger(state, 2) != 2001000) {
+    fputs("forwarded close lost its resource or changed the sum\n", stderr);
     abort();
+  }
   resource->fixture->closed++;
   resource->fixture->close_active = 0;
   return 0;
@@ -400,26 +403,37 @@ static int error_with_closer(lua_State *state) {
 
 static int exercise_forward_close(struct fixture *fixture) {
   lua_State *state = fixture->main;
+  const char *reason;
   int status;
   lua_pushcfunction(state, close_ack);
   lua_setglobal(state, "fixture_close_ack");
   luaL_newmetatable(state, "cross.close");
   lua_pushcfunction(state, finalize);
   lua_setfield(state, -2, "__gc");
-  if (luaL_loadstring(state,
-                      "return function(self) local sum=0; for i=1,2000 do "
-                      "local t={i}; sum=sum+t[1] end; "
-                      "fixture_close_ack(self,sum) end") != LUA_OK ||
+  /* Keep the rows observable so the VM must allocate during the close. */
+  if (luaL_loadstring(
+          state,
+          "return function(self) local sum, rows=0, {}; "
+          "for i=1,2000 do local t={i}; rows[i%32]=t; "
+          "sum=sum+t[1] end; assert(rows[2000%32][1]==2000); "
+          "collectgarbage('collect'); fixture_close_ack(self,sum) end") !=
+          LUA_OK ||
       lua_pcall(state, 0, 1, 0) != LUA_OK)
     abort();
   lua_setfield(state, -2, "__close");
   lua_pop(state, 1);
   lua_pushcfunction(state, error_with_closer);
   status = lua_pcall(state, 0, 0, 0);
+  reason = status == LUA_ERRRUN ? lua_tostring(state, -1) : NULL;
   if (status != LUA_ERRRUN || fixture->closed != 1 ||
-      fixture->close_gc_frees == 0 ||
-      strcmp(lua_tostring(state, -1), "expected forwarded close error") != 0)
+      fixture->close_gc_frees == 0 || reason == NULL ||
+      strcmp(reason, "expected forwarded close error") != 0) {
+    fprintf(stderr,
+            "forwarded close status %d, closed %d, reclamations %u: %s\n",
+            status, fixture->closed, fixture->close_gc_frees,
+            reason != NULL ? reason : "no Lua error message");
     abort();
+  }
   lua_pop(state, 1);
   return 0;
 }
@@ -443,7 +457,8 @@ int main(int argc, char **argv) {
     fixture.mode = WAIT_CLOSE;
   else if (strcmp(argv[1], "foreign_error") == 0)
     fixture.mode = FOREIGN_ERROR;
-  else if (strcmp(argv[1], "forward_close_gc") == 0)
+  else if (strcmp(argv[1], "forward_close_gc") == 0 ||
+           strcmp(argv[1], "forward_close_gc_generational") == 0)
     fixture.mode = FORWARD_CLOSE;
   else
     return 2;
