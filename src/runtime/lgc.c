@@ -587,7 +587,7 @@ GCObject *luaC_newobj (lua_State *L, lu_byte tt, size_t sz) {
 ** scanners compete through this same monotonic color transition. A winner
 ** publishes either to its local batch or to a shared root list.
 */
-static inline int claimwhite (unsigned state, GCObject *o, lu_byte marked) {
+l_sinline LUA_ARM_INLINE int claimwhite (unsigned state, GCObject *o, lu_byte marked) {
   lu_byte claimed;
   do {
     if (!luaC_unmarked(state, marked)) return 0;
@@ -700,7 +700,8 @@ static void linkwork (LuaTraceList *list, GCObject *object) {
 /* An empty table has no edges. A scalar record has only its immutable key
 ** descriptor. Validate the image before finishing either claim. A later
 ** layout change or reference store uses the normal post-scan barriers. */
-l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) {
+l_sinline LUA_ARM_INLINE int leaflayout (global_State *g, Table *table,
+                                         LuaRecordShape *shape) {
   uint64_t sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
   LuaRecordShape keys = luaH_recordshape(nodes);
@@ -735,7 +736,7 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
   return 1;
 }
 
-l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
+l_sinline LUA_ARM_INLINE int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
                          lu_byte expected, int promotable) {
   lu_byte next = luaC_stamp(state, expected);
   int promote = promotable && (state & LUA_MARK_YOUNG) &&
@@ -753,7 +754,7 @@ l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
 /* Scalar records have one outgoing layout edge and no collectable values.
 ** Their layout and value stores shade both sides of any change during the
 ** trace. When validation succeeds, stamp the row without first queuing it. */
-l_sinline int markscalar (LuaTraceWork *work, Table *table, unsigned state,
+l_sinline LUA_ARM_INLINE int markscalar (LuaTraceWork *work, Table *table, unsigned state,
                           lu_byte marked, LuaRecordShape *shape) {
   uint64_t sequence, mode;
   uintptr_t image;
@@ -793,7 +794,12 @@ l_sinline int markscalar (LuaTraceWork *work, Table *table, unsigned state,
   return stampleaf(work, table, state, marked, 1);
 }
 
+#if LUA_ARM_VARIANTS
+luaAT_entry(static __attribute__((noinline)), void, markwork,
+            (LuaTraceWork *work, GCObject *object), (work, object)) {
+#else
 static void markwork (LuaTraceWork *work, GCObject *object) {
+#endif
   unsigned state = luaC_markstate(work->global);
   lu_byte marked;
   LuaRecordShape keys = 0;
@@ -1008,8 +1014,9 @@ void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
 /* Retain link ownership until both age consumption and the remembered-list
 ** decision are committed. A writer either updates the age of our queued
 ** owner, or claims a released link; it can never publish our private link. */
-void luaC_finishstrong (LuaTraceWork *work, GCObject *object,
-                        int old_edges) {
+luaAT_entry(, void, luaC_finishstrong,
+            (LuaTraceWork *work, GCObject *object, int old_edges),
+            (work, object, old_edges)) {
   lu_byte marked = getmarked(object), changed;
   int remember;
   do {

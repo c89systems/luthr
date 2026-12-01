@@ -6331,12 +6331,8 @@ l_sinline int __attribute__((always_inline)) readshortimage (
 #if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
 /* Admission retains the node allocation while this reader samples a short
 ** collision chain. A payload published into an empty slot is ordered by
-** the value tag. A component from a newer layout carries the writer's
-** preceding reservation to the final validation. */
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic warning "-Wtsan"
-#endif
+** the value tag. Acquiring each sampled component ensures a reader that
+** observes a newer layout also observes its preceding reservation. */
 l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *key,
                               uint64_t layout, TValue *value) {
   unsigned size = nodesteps(nodes);
@@ -6345,13 +6341,11 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
   for (step = 0; step < 4; ++step) {
     const Node *node = nodes + index;
     int next;
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_RELAXED) == ctb(LUA_VSHRSTR)) {
-      value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
+      value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
       if (!isempty(value)) {
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_RELAXED) == obj2gco(key)) {
-          __atomic_load(&node->u.value_, &value->value_, __ATOMIC_RELAXED);
-          __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key)) {
+          __atomic_load(&node->u.value_, &value->value_, __ATOMIC_ACQUIRE);
           return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
                                   layout);
         }
@@ -6364,9 +6358,6 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
   }
   return 0;
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 #endif
 
 l_sinline LUA_ARM_INLINE int readshortslot (global_State *g, lua_State *L, Table *table,
@@ -6570,9 +6561,10 @@ l_sinline unsigned __attribute__((always_inline)) tracechunk (
   return found;
 }
 
-unsigned luaH_tracechunk (global_State *g, const Table *view, unsigned first,
-                           unsigned count, int hash, uint64_t layout,
-                           GCObject **edges) {
+luaAT_entry(, unsigned, luaH_tracechunk,
+            (global_State *g, const Table *view, unsigned first, unsigned count,
+             int hash, uint64_t layout, GCObject **edges),
+            (g, view, first, count, hash, layout, edges)) {
   if (hash && (layout & LUA_TABLE_SPLIT_VALUES) &&
       (view->node->u.hashflags & LUA_HASH_CELLS)) {
     unsigned i, found = 0;

@@ -293,7 +293,7 @@ enum { NURSERY_TAG = 1, NURSERY_ROOT = 2, NURSERY_LIVE = 4, NURSERY_TASK = 8,
 
 #define luaC_tablestate(t) __atomic_load_n(&(t)->gcstate, __ATOMIC_ACQUIRE)
 
-l_sinline int luaC_tasktablestate (const Table *table, uint64_t state) {
+l_sinline LUA_ARM_INLINE int luaC_tasktablestate (const Table *table, uint64_t state) {
   if ((state & (NURSERY_TAG | NURSERY_TASK)) != (NURSERY_TAG | NURSERY_TASK))
     return 0;
   if (state & NURSERY_PAGED) {
@@ -303,24 +303,24 @@ l_sinline int luaC_tasktablestate (const Table *table, uint64_t state) {
   return 1;
 }
 
-l_sinline int luaC_tasktable (const Table *table) {
+l_sinline LUA_ARM_INLINE int luaC_tasktable (const Table *table) {
   return luaC_tasktablestate(table, luaC_tablestate(table));
 }
 
-l_sinline int luaC_taskstring (const GCObject *object) {
+l_sinline LUA_ARM_INLINE int luaC_taskstring (const GCObject *object) {
   return object->tt == LUA_VLNGSTR &&
          (__atomic_load_n(&gco2ts(object)->extra, __ATOMIC_ACQUIRE) & LSTR_TASK);
 }
 
 enum { TASK_UDATA = 1, TASK_UDATA_LIVE = 2, TASK_UDATA_OLD = 4 };
 
-l_sinline int luaC_taskuserdata (const GCObject *object) {
+l_sinline LUA_ARM_INLINE int luaC_taskuserdata (const GCObject *object) {
   return object->tt == LUA_VUSERDATA &&
          (__atomic_load_n(&gco2u(object)->task_flags, __ATOMIC_ACQUIRE) &
           TASK_UDATA);
 }
 
-l_sinline int luaC_taskobject (const GCObject *object) {
+l_sinline LUA_ARM_INLINE int luaC_taskobject (const GCObject *object) {
   if (object->tt == LUA_VTABLE) return luaC_tasktable(gco2t(object));
   if (object->tt == LUA_VUSERDATA) return luaC_taskuserdata(object);
   return luaC_taskstring(object);
