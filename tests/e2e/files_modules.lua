@@ -42,10 +42,10 @@ do
 end
 assert(os.remove(path))
 
-do
+for _, buffering in ipairs({'full', 'no'}) do
   local stream <close> = assert(io.tmpfile())
   local first, second = 'line', 'next\0record'
-  assert(stream:setvbuf('full', 128))
+  assert(stream:setvbuf(buffering, 128))
   assert(stream:write('>', first, '\n', second, '\n', 'tail'))
   assert(stream:seek('set') == 0 and stream:read(1) == '>')
   local next_line = stream:lines()

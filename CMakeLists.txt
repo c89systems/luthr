@@ -109,6 +109,15 @@ set(lua_sources
   ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckSymbolExists)
+  check_symbol_exists(__freadptr "stdio_ext.h" LUTHR_HAVE_FREADPTR)
+  check_symbol_exists(__freadptrinc "stdio_ext.h" LUTHR_HAVE_FREADPTRINC)
+  if(LUTHR_HAVE_FREADPTR AND LUTHR_HAVE_FREADPTRINC)
+    set_source_files_properties(src/runtime/liolib.c PROPERTIES
+      COMPILE_DEFINITIONS LUTHR_STDIO_READPTR)
+  endif()
+endif()
 if(LUTHR_TARGET STREQUAL "armhf-linux-gnu")
   # Lua exposes timestamps as 64-bit integers. lprefix.h already selects
   # 64-bit file offsets, which glibc's 64-bit time interface also requires.

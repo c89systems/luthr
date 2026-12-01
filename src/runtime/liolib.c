@@ -17,6 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(LUTHR_STDIO_READPTR)
+#include <stdio_ext.h>
+#endif
+
 #include "lua.h"
 
 #include "lapiowned.h"
@@ -563,24 +567,39 @@ static int read_line (lua_State *L, FILE *f, int chop) {
 }
 
 
-#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
-/* Consume a complete line already in glibc's read area. This is the same
-** cursor that getc_unlocked advances. The probe must neither refill the
-** stream nor wait for its lock while holding a managed execution slot. */
+#if defined(LUA_USE_POSIX) && (defined(__GLIBC__) || defined(LUTHR_STDIO_READPTR))
+#define LUA_BUFFERED_LINES 1
+/* Consume a complete line from the existing stdio buffer. The cursor is
+** shared with other file methods. The try-lock and bounded scan keep the
+** managed slot available for Lua without waiting or refilling the stream. */
 static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
+#if defined(LUTHR_STDIO_READPTR)
+  const char *first;
+  size_t available;
+#else
   char *first;
+#endif
   int found = 0;
   if (ftrylockfile(f) != 0) return 0;
+#if defined(LUTHR_STDIO_READPTR)
+  first = __freadptr(f, &available);
+  if (first != NULL) {
+#else
   first = f->_IO_read_ptr;
   if (first != NULL && first < f->_IO_read_end) {
     size_t available = cast_sizet(f->_IO_read_end - first);
+#endif
     char *newline;
     if (available > LUAL_BUFFERSIZE) available = LUAL_BUFFERSIZE;
     newline = cast(char *, memchr(first, '\n', available));
     if (newline != NULL) {
       *len = cast_sizet(newline - first);
       memcpy(buffer, first, *len);
+#if defined(LUTHR_STDIO_READPTR)
+      __freadptrinc(f, *len + 1);
+#else
       f->_IO_read_ptr = newline + 1;
+#endif
       clearerr(f);
       found = 1;
     }
@@ -596,7 +615,7 @@ static int readiterline (lua_State *L, FILE *f) {
   luaL_Buffer b;
   size_t len;
   int c;
-#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
+#if defined(LUA_BUFFERED_LINES)
   if (readlinebuffered(f, b.init.b, &len)) c = '\n';
   else
 #endif
