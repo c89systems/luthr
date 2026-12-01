@@ -19,12 +19,25 @@ mkdir -p "$(dirname -- "$output")"
 printf 'collector,variant,pair,sample,checksum,cpu_ns,wall_ns\n' > "$output"
 darwin=0
 if [[ $(uname -s) == Darwin ]]; then darwin=1; fi
-args=("$build_dir/tests/e2e/benchmark_luthr" tests/e2e/benchmark.lua
-      "$build_dir/tests/e2e" "$workload")
+case "$workload" in
+  ledger|event_report)
+    args=("$build_dir/tests/e2e/scheduled_luthr" "tests/e2e/apps/$workload.lua" "$workload")
+    probe=(1 0 1 16 1 0 0 default-allocator hash-seed=21)
+    sample=(1 0 8 8192 1 0 0 default-allocator hash-seed=21)
+    app_sample='^\{"sample":1,"checksum":([0-9]+),"cpu_ns":([0-9]+),"wall_ns":([0-9]+),'
+    ;;
+  *)
+    args=("$build_dir/tests/e2e/benchmark_luthr" tests/e2e/benchmark.lua
+          "$build_dir/tests/e2e" "$workload")
+    probe=(1 0 128 1)
+    sample=(1 1 1 100)
+    app_sample=
+    ;;
+esac
 checksum=
 if ((darwin)); then
   loader=$(DYLD_PRINT_LIBRARIES=1 DYLD_LIBRARY_PATH="$baseline_dir" \
-    "${args[@]}" incremental 1 0 128 1 2>&1)
+    "${args[@]}" incremental "${probe[@]}" 2>&1)
   if [[ $loader != *"$baseline_dir/libluthr."* ]]; then
     printf 'the benchmark did not load the baseline dylib\n%s\n' "$loader" >&2
     exit 1
@@ -47,11 +60,14 @@ for collector in incremental generational; do
       dir=$build_dir
       if [[ $variant == baseline ]]; then dir=$baseline_dir; fi
       if ((darwin)); then
-        record=$(DYLD_LIBRARY_PATH="$dir" "${args[@]}" "$collector" 1 1 1 100)
+        record=$(DYLD_LIBRARY_PATH="$dir" "${args[@]}" "$collector" "${sample[@]}")
       elif [[ $variant == baseline ]]; then
-        record=$(LD_PRELOAD="$baseline" "${args[@]}" "$collector" 1 1 1 100)
+        record=$(LD_PRELOAD="$baseline" "${args[@]}" "$collector" "${sample[@]}")
       else
-        record=$("${args[@]}" "$collector" 1 1 1 100)
+        record=$("${args[@]}" "$collector" "${sample[@]}")
+      fi
+      if [[ -n $app_sample && $record =~ $app_sample ]]; then
+        record="1,${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]}"
       fi
       if [[ ! $record =~ ^1,([0-9]+),[0-9]+,[0-9]+$ ]]; then
         printf 'invalid %s sample from %s\n' "$workload" "$variant" >&2

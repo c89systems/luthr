@@ -6327,11 +6327,63 @@ l_sinline int __attribute__((always_inline)) readshortimage (
                           borrow, NULL);
 }
 
+#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+/* Admission retains the node allocation while this reader samples a short
+** collision chain. A payload published into an empty slot is ordered by
+** the value tag. A component from a newer layout carries the writer's
+** preceding reservation to the final validation. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic warning "-Wtsan"
+#endif
+l_sinline int readflatshort (Table *table, Node *nodes, TString *key,
+                              uint64_t layout, TValue *value) {
+  unsigned size = nodesteps(nodes);
+  unsigned index = lmod(key->hash, size);
+  unsigned step;
+  for (step = 0; step < 4; ++step) {
+    const Node *node = nodes + index;
+    int next;
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_RELAXED) == ctb(LUA_VSHRSTR)) {
+      value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_RELAXED);
+      if (!isempty(value)) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_RELAXED) == obj2gco(key)) {
+          __atomic_load(&node->u.value_, &value->value_, __ATOMIC_RELAXED);
+          __atomic_thread_fence(__ATOMIC_ACQUIRE);
+          return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
+                                  layout);
+        }
+      }
+    }
+    next = __atomic_load_n(&node->u.next, __ATOMIC_RELAXED);
+    if (next == 0) break;
+    index += cast_uint(next);
+    if (index >= size) break;
+  }
+  return 0;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 l_sinline int readshortslot (global_State *g, lua_State *L, Table *table,
                              TString *key, TValue *result, lu_byte *tag,
                              uint64_t *sequence, LuaNamedBorrow *borrow) {
   *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+  if (borrow == NULL && !(*sequence & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
+    TValue value;
+    if (readflatshort(table, nodes, key, *sequence, &value) &&
+        (L == NULL || !luaC_tracing(L))) {
+      *tag = luaH_hashvalue(&value, result);
+      return 1;
+    }
+  }
+#endif
   return readshortimage(g, L, table, key, result, tag, *sequence, nodes, borrow);
 }
 
@@ -6800,6 +6852,13 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
   lua_assert(strisinterned(key));
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
+#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+    TValue value;
+    if (readflatshort(t, nodes, key, layout, &value) && !luaC_tracing(L)) {
+      *tag = luaH_hashvalue(&value, res);
+      return 1;
+    }
+#else
     const Node *node = luaH_shortposition(nodes, key);
 #if defined(__aarch64__)
     TValue value;
@@ -6821,6 +6880,7 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
         return 1;
       }
     }
+#endif
 #endif
   }
   return readsharedshortstr(L, t, key, res, tag, layout, nodes);

@@ -176,6 +176,25 @@ local workloads={
     for i=1,n do sum=sum+shared.value end
     return sum
   end,
+  shared_named_reads=function(id)
+    local fields, marker, proxy=shared.fields, shared.marker, shared.proxy
+    if id==1 then
+      for i=1,n do
+        fields['field_'..i]=i
+        fields.replacing=false
+        fields.replacing=marker
+        fields.replacing=nil
+        fields.replacing=17
+      end
+    else
+      for _=1,n do
+        assert(fields.stable==marker and proxy.stable==marker)
+        local found=fields.replacing
+        assert(found==false or found==marker or found==nil or found==17)
+      end
+    end
+    return n
+  end,
   closures=function()
     local sum=0
     local function add(value) sum=sum+value end
@@ -306,11 +325,17 @@ end
 local work=assert(workloads[kind],'unknown workload')
 if kind=='independent_tables' or kind=='array_records' then total=total*3 end
 if kind=='mixed_records' then total=total*2 end
-if kind=='shared_reads' or kind=='small_shared_arrays' then total=n end
+if kind=='shared_reads' or kind=='shared_named_reads' or kind=='small_shared_arrays' then total=n end
 if kind=='allocation_gc' or kind=='allocation_only' then total=total+n end
 local function prepare()
   if kind=='shared_reads' then
     shared.value=1
+  elseif kind=='shared_named_reads' then
+    local fields, marker={}, {}
+    fields.replacing=17
+    fields.stable=marker
+    shared.fields, shared.marker=fields, marker
+    shared.proxy=setmetatable({}, {__index=fields})
   elseif kind=='chunk_loads' then
     shared.source='return (...) + id'
     shared.bytecode=string.dump(assert(load(shared.source,'=parallel','t')),true)
@@ -331,7 +356,11 @@ local function prepare()
   end
 end
 local function verify()
-  if kind=='calendar_records' then
+  if kind=='shared_named_reads' then
+    local fields=shared.fields
+    assert(fields.stable==shared.marker and fields.replacing==17)
+    for i=1,n do assert(fields['field_'..i]==i) end
+  elseif kind=='calendar_records' then
     for id=1,tasks do checkdate(shared[id],id%60) end
   elseif kind=='small_shared_arrays' then
     for id=1,tasks do

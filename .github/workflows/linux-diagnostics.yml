@@ -105,7 +105,11 @@ jobs:
                 BUILD_DIR="$baseline_dir" BUILD_TESTING=OFF
               cmake --build "$baseline_dir" --target luthr_shared --parallel 3
               workloads=(native_callbacks metamethods coroutines)
-              if [[ "$TARGET" == aarch64-* ]]; then workloads+=(streaming); fi
+              if [[ "$TARGET" == aarch64-* ]]; then
+                workloads+=(streaming)
+              else
+                workloads+=(ledger event_report)
+              fi
               for workload in "${workloads[@]}"; do
                 bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.so.0" "$workload"
               done
