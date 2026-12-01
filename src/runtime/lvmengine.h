@@ -340,6 +340,12 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
                              .bounded = (site->flags & LUA_LOOP_BOUNDED) != 0,
                              .stack_only = (site->flags & LUA_LOOP_STACK_ONLY) != 0 };
       ++L->poll_remaining;  /* native code charges the already fetched word */
+#if LUA_AARCH64_NATIVE_LOOPS
+      /* The compiler's cache flush precedes publication of the entry.
+      ** Synchronize instruction fetch on this CPU before entering it. */
+      if (site->flags & LUA_LOOP_NATIVE_CALLS)
+        __asm__ volatile ("isb" ::: "memory");
+#endif
       resume = native(&frame);
 #if !defined(HARDSTACKTESTS)
       if (frame.detached != NULL) {

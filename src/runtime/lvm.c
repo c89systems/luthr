@@ -943,7 +943,7 @@ static LUA_ARM_FORCE_INLINE LClosure *cachedclosure (lua_State *L, Proto *p) {
   }
   return NULL;
 }
-#if LUA_PORTABLE_NATIVE_LOOPS
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
 luaAT_entry(, int, luaV_loopclosure,
             (lua_State *L, Proto *p, StkId dst), (L, p, dst)) {
   LClosure *closure = cachedclosure(L, p);

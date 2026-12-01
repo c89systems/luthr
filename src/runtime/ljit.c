@@ -154,10 +154,9 @@ static int methodcalls (const Proto *p, int start, int end) {
   return methods != 0;
 }
 
-#if LUA_PORTABLE_NATIVE_LOOPS
-/* The preceding verifier checked every operand and original instruction
-** boundary. Between native calls the portable executor permits only
-** bounded reads and register writes. */
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+/* Check that the already-verified body only reads storage and writes
+** registers between native calls. */
 static int nativecallloopvalid (const Instruction *body, const Instruction *end) {
   while (body < end) {
     switch (GET_OPCODE(*body++)) {
@@ -239,7 +238,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
         break;
-#if LUA_PORTABLE_NATIVE_LOOPS
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
       case OP_CLOSURE: {
         int child = GETARG_Bx(ins);
         if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return -1;
@@ -381,7 +380,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
-#if LUA_PORTABLE_NATIVE_LOOPS
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
   if (calls != 0 && targets == 0 && receiver < 0 && stackonly &&
       nativecallloopvalid(p->code + start, p->code + end)) {
     if (flags != NULL)
@@ -680,6 +679,10 @@ void luaJ_lower (lua_State *L, Proto *p) {
     else if (flags & LUA_LOOP_NATIVE_CALLS)
       sites[count - 1].entry = cast(uintptr_t, luaJ_nativecallloop);
 #endif
+#if LUA_AARCH64_NATIVE_LOOPS
+    else if (flags & LUA_LOOP_NATIVE_CALLS)
+      sites[count - 1].entry = LUA_LOOP_COLD;
+#endif
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
     else if (flags == LUA_LOOP_LITERAL)
       sites[count - 1].entry = cast(uintptr_t, luaJ_literalloop);
@@ -754,6 +757,9 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     switch (op) {
       case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;
       case OP_GETFIELD: case OP_GETUPVAL: estimate += 176; break;
+#if LUA_AARCH64_NATIVE_LOOPS
+      case OP_CALL: estimate += 160; break;  /* call and resume guards */
+#endif
       default: estimate += 112; break;
     }
   }
@@ -765,7 +771,7 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     address = cast(uintptr_t, allocation);
     code = allocation + (page - address % page) % page;
     int emitted;
-#if NATIVE_LOOPS
+#if NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
     if (site != p->nativecall && !(site->flags & LUA_CALL_MANAGED))
       emitted = luaJ_emit(p, site, code, codesize);
     else
@@ -775,7 +781,9 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
 #if defined(__aarch64__) && defined(__linux__)
-        site->synced = cast(unsigned short, synccompiledcode());
+        /* Loop entries keep the fallback opcode in this field. */
+        if (site == p->nativecall)
+          site->synced = cast(unsigned short, synccompiledcode());
 #endif
         site->allocation = allocation;
         site->allocsize = bytes;

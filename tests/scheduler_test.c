@@ -2287,7 +2287,7 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
     const char message[] =
         "foreign stack value retained across a full collection";
     lua_State *target = f->tasks[0].root.thread;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     require(__atomic_load_n(&G(f->main)->native_loop_bytes, __ATOMIC_RELAXED) >
             0);
 #endif

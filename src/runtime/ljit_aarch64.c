@@ -1,4 +1,4 @@
-/* AAPCS64 emitter for bounded Lua callbacks. See lua.h. */
+/* AAPCS64 emitter for bounded Lua callbacks and loops. See lua.h. */
 #define LUA_CORE
 #include "lprefix.h"
 
@@ -7,12 +7,13 @@
 #include "lbuiltin.h"
 #include "ljit.h"
 #include "ljitcall.h"
+#include "ltask.h"
 
 /* Preserve the thread, register base and closure across C helpers. The
 ** remaining budget and the side-exit instruction live in w22 and w23. */
-enum { THREAD = 19, BASE = 20, CLOSURE = 21, BUDGET = 22, EXIT_PC = 23 };
+enum { THREAD = 19, BASE = 20, CLOSURE = 21, BUDGET = 22, EXIT_PC = 23, FRAME = 24 };
 enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, ALWAYS = 14 };
-enum { EXIT_LABEL = LUA_NATIVE_CALL_WORDS };
+enum { EXIT_LABEL = LUA_LOOP_MAX_WORDS };
 
 typedef struct Branch {
   unsigned position;
@@ -22,8 +23,8 @@ typedef struct Branch {
 typedef struct Emitter {
   unsigned char *code;
   unsigned capacity, count, nbranches;
-  unsigned labels[LUA_NATIVE_CALL_WORDS + 1];
-  Branch branches[4 * LUA_NATIVE_CALL_WORDS];
+  unsigned labels[LUA_LOOP_MAX_WORDS + 1];
+  Branch branches[4 * LUA_LOOP_MAX_WORDS];
   int failed;
 } Emitter;
 
@@ -274,19 +275,56 @@ static int stringlength (lua_State *L, TValue *dst, const TValue *value) {
   return 1;
 }
 
-static void addinteger (Emitter *e, Instruction ins, OpCode op) {
+static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
   guardtag(e, b, LUA_VNUMINT);
   loadvalue(e, 10, b);
   if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
   else {
     unsigned c = GETARG_C(ins);
-    guardtag(e, c, LUA_VNUMINT);
-    loadvalue(e, 11, c);
-    emit(e, UINT32_C(0x8b0b014a));  /* add x10,x10,x11 */
+    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK) {
+      const TValue *constant = p->k + c;
+      if (!ttisinteger(constant)) {
+        branch(e, ALWAYS, EXIT_LABEL);
+        return;
+      }
+      immediate(e, 11, l_castS2U(ivalue(constant)));
+    }
+    else {
+      guardtag(e, c, LUA_VNUMINT);
+      loadvalue(e, 11, c);
+    }
+    if (op == OP_SUB || op == OP_SUBK)
+      emit(e, UINT32_C(0xcb0b014a));  /* sub x10,x10,x11 */
+    else if (op == OP_MUL || op == OP_MULK)
+      emit(e, UINT32_C(0x9b0b7d4a));  /* mul x10,x10,x11 */
+    else
+      emit(e, UINT32_C(0x8b0b014a));  /* add x10,x10,x11 */
   }
   storevalue(e, a, 10);
   tag(e, a, LUA_VNUMINT);
+}
+
+static void moveorload (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
+  unsigned a = GETARG_A(ins);
+  if (op == OP_MOVE) {
+    unsigned b = GETARG_B(ins);
+    loadvalue(e, 10, b);
+    loadtag(e, b);
+    storevalue(e, a, 10);
+    storetag(e, a, 9);
+  }
+  else {
+    TValue value;
+    if (op == OP_LOADI) { setivalue(&value, GETARG_sBx(ins)); }
+    else if (op == OP_LOADF) { setfltvalue(&value, cast_num(GETARG_sBx(ins))); }
+    else value = p->k[GETARG_Bx(ins)];
+    if (!ttisnil(&value) && !ttisboolean(&value)) {
+      immediate(e, 10, val_(&value).bits);
+      storevalue(e, a, 10);
+    }
+    tag(e, a, rawtt(&value));
+  }
 }
 
 /* Integers and equal object identities need no numeric conversion, string
@@ -375,24 +413,9 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_RETURN0: case OP_RETURN1:
         branch(&e, ALWAYS, EXIT_LABEL);
         continue;
-      case OP_MOVE:
-        loadvalue(&e, 10, b);
-        loadtag(&e, b);
-        storevalue(&e, a, 10);
-        storetag(&e, a, 9);
+      case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
+        moveorload(&e, p, ins, op);
         break;
-      case OP_LOADI: case OP_LOADF: case OP_LOADK: {
-        TValue value;
-        if (op == OP_LOADI) { setivalue(&value, GETARG_sBx(ins)); }
-        else if (op == OP_LOADF) { setfltvalue(&value, cast_num(GETARG_sBx(ins))); }
-        else value = p->k[GETARG_Bx(ins)];
-        if (!ttisnil(&value) && !ttisboolean(&value)) {
-          immediate(&e, 10, val_(&value).bits);
-          storevalue(&e, a, 10);
-        }
-        tag(&e, a, rawtt(&value));
-        break;
-      }
       case OP_LOADNIL:
         for (; b != 0; b--) storetag(&e, a + b, 31);  /* wzr */
         storetag(&e, a, 31);
@@ -436,7 +459,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         branch(&e, EQ, EXIT_LABEL);
         break;
       case OP_ADD: case OP_ADDI:
-        addinteger(&e, ins, op);
+        integerarithmetic(&e, p, ins, op);
         pc++;  /* leave a failing guard at the original arithmetic */
         break;
       case OP_JMP:
@@ -463,3 +486,147 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   emit(&e, 0xd65f03c0);  /* ret */
   return finishbranches(&e);
 }
+
+#if LUA_AARCH64_NATIVE_LOOPS
+static int nativecallready (const LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  return frame->call->u.l.captures == 0 && L->policy == NULL &&
+         !luaTK_hasstops(L) && !luaC_tracing(L);
+}
+
+/* The common helper publishes the C frame before anything can park. Its
+** return can move the Lua stack, change the budget or enter a new frame. */
+static void loopcall (Emitter *e, Instruction ins, unsigned offset, unsigned words) {
+  int noresults = GETARG_B(ins) != 0 && GETARG_C(ins) == 1;
+  checkhooks(e);
+  memory(e, 0xb9000000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
+  move(e, 0, FRAME);
+  addoffset(e, 1, BASE, slot(GETARG_A(ins)));
+  immediate(e, 2, offset);
+  immediate(e, 3, 0);
+  call(e, cast(uintptr_t, noresults ? luaD_tryloopcall : luaD_tryloopresults));
+  memory(e, 0xb9400000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
+  compare(e, 0, 0);
+  branch(e, EQ, EXIT_LABEL);
+  immediate(e, EXIT_PC, offset + 1);
+  branch(e, MI, EXIT_LABEL);
+  compare(e, BUDGET, words - offset - 1);
+  branch(e, LS, EXIT_LABEL);
+  checkhooks(e);
+  memory(e, 0xf9400000, 9, FRAME, offsetof(LuaLoopFrame, call), 8);
+  memory(e, 0xf9400000, 9, 9, offsetof(CallInfo, u.l.captures), 8);
+  comparex(e, 9, 31);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, BASE, FRAME, offsetof(LuaLoopFrame, base), 8);
+}
+
+static void loopedge (Emitter *e, unsigned control, unsigned words) {
+  unsigned done;
+  checkhooks(e);
+  guardtag(e, control, LUA_VNUMINT);
+  guardtag(e, control + 1, LUA_VNUMINT);
+  guardtag(e, control + 2, LUA_VNUMINT);
+  loadvalue(e, 10, control);
+  charge(e);
+  comparex(e, 10, 31);
+  done = jump(e, EQ);
+  addimmediate(e, 10, -1);
+  storevalue(e, control, 10);
+  loadvalue(e, 11, control + 2);
+  loadvalue(e, 12, control + 1);
+  emit(e, UINT32_C(0x8b0c016b));  /* add x11,x11,x12 */
+  storevalue(e, control + 2, 11);
+  branch(e, ALWAYS, 0);
+  if (!linkbranch(e, done, e->count)) return;
+  immediate(e, EXIT_PC, words);
+}
+
+__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+                                     unsigned char *code, size_t capacity) {
+  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
+  const Instruction *body = p->code + site->pc;
+  unsigned pc;
+  _Static_assert(sizeof(((CallInfo *)0)->u.l.captures) == 8,
+                 "captured register mask loads a doubleword");
+  if (!(site->flags & LUA_LOOP_NATIVE_CALLS) || site->words > LUA_LOOP_MAX_WORDS)
+    return 0;
+  emit(&e, 0xd503245f);  /* bti c */
+  emit(&e, 0xa9bc53f3);  /* stp x19,x20,[sp,#-64]! */
+  emit(&e, 0xa9015bf5);  /* stp x21,x22,[sp,#16] */
+  emit(&e, 0xa90263f7);  /* stp x23,x24,[sp,#32] */
+  emit(&e, 0xf9001bfe);  /* str x30,[sp,#48] */
+  move(&e, FRAME, 0);
+  memory(&e, 0xf9400000, THREAD, FRAME, offsetof(LuaLoopFrame, thread), 8);
+  memory(&e, 0xf9400000, BASE, FRAME, offsetof(LuaLoopFrame, base), 8);
+  memory(&e, 0xf9400000, CLOSURE, FRAME, offsetof(LuaLoopFrame, closure), 8);
+  memory(&e, 0xb9400000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
+  immediate(&e, EXIT_PC, 0);
+  call(&e, cast(uintptr_t, nativecallready));
+  compare(&e, 0, 0);
+  branch(&e, EQ, EXIT_LABEL);
+  for (pc = 0; pc < site->words; pc++) {
+    Instruction ins = body[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins);
+    e.labels[pc] = e.count;
+    immediate(&e, EXIT_PC, pc);
+    if (pc == 0) {
+      compare(&e, BUDGET, site->words);
+      branch(&e, LS, EXIT_LABEL);
+    }
+    switch (op) {
+      case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
+        moveorload(&e, p, ins, op);
+        break;
+      case OP_LOADFALSE: case OP_LOADTRUE:
+        tag(&e, a, op == OP_LOADFALSE ? LUA_VFALSE : LUA_VTRUE);
+        break;
+      case OP_GETUPVAL:
+        captureload(&e, a, GETARG_B(ins));
+        break;
+      case OP_GETTABUP:
+        capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
+        break;
+      case OP_GETFIELD:
+        move(&e, 0, THREAD);
+        addoffset(&e, 1, BASE, slot(a));
+        addoffset(&e, 2, BASE, slot(GETARG_B(ins)));
+        immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
+        call(&e, cast(uintptr_t, getfield));
+        compare(&e, 0, 0);
+        branch(&e, EQ, EXIT_LABEL);
+        break;
+      case OP_CLOSURE:
+        move(&e, 0, THREAD);
+        immediate(&e, 1, cast(uintptr_t, p->p[GETARG_Bx(ins)]));
+        addoffset(&e, 2, BASE, slot(a));
+        call(&e, cast(uintptr_t, luaV_loopclosure));
+        compare(&e, 0, 0);
+        branch(&e, EQ, EXIT_LABEL);
+        break;
+      case OP_CALL:
+        loopcall(&e, ins, pc, site->words);
+        continue;
+      case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
+      case OP_ADDK: case OP_SUBK: case OP_MULK:
+        integerarithmetic(&e, p, ins, op);
+        pc++;
+        break;
+      case OP_FORLOOP:
+        loopedge(&e, a, site->words);
+        continue;
+      default: return 0;
+    }
+    charge(&e);
+  }
+  e.labels[EXIT_LABEL] = e.count;
+  memory(&e, 0xb9000000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
+  move(&e, 0, EXIT_PC);
+  emit(&e, 0xf9401bfe);  /* ldr x30,[sp,#48] */
+  emit(&e, 0xa94263f7);  /* ldp x23,x24,[sp,#32] */
+  emit(&e, 0xa9415bf5);  /* ldp x21,x22,[sp,#16] */
+  emit(&e, 0xa8c453f3);  /* ldp x19,x20,[sp],#64 */
+  emit(&e, 0xd65f03c0);  /* ret */
+  return finishbranches(&e);
+}
+#endif

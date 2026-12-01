@@ -133,7 +133,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
   if(NOT luthr_native_loops AND case MATCHES "^native_loop_")
     if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-            LUTHR_ARCH STREQUAL "armhf" AND
+            LUTHR_ARCH MATCHES "^(aarch64|armhf)$" AND
             case MATCHES "^native_loop_(calls|result)_"))
       continue()
     endif()

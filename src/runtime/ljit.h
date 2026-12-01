@@ -33,6 +33,11 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #else
 #define LUA_PORTABLE_NATIVE_LOOPS 0
 #endif
+#if defined(__aarch64__) && defined(__linux__) && !defined(HARDSTACKTESTS)
+#define LUA_AARCH64_NATIVE_LOOPS 1
+#else
+#define LUA_AARCH64_NATIVE_LOOPS 0
+#endif
 #if defined(__APPLE__) && defined(__aarch64__) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
 #define LUA_PORTABLE_FLOAT_PLAN 1
 #else
@@ -94,6 +99,8 @@ LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 #endif
 #if LUA_PORTABLE_NATIVE_LOOPS
 LUAI_FUNC unsigned luaJ_nativecallloop (LuaLoopFrame *);
+#endif
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
 LUAI_FUNC int luaV_loopclosure (lua_State *L, Proto *p, StkId dst);
 #endif
 
