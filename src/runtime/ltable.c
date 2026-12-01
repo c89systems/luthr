@@ -6174,7 +6174,7 @@ l_sinline int readslot (global_State *g, lua_State *L, Table *table,
 }
 
 /* Interned strings and light userdata compare by pointer identity. */
-l_sinline int samehashkey (const Node *node, const void *key, lu_byte tag) {
+l_sinline LUA_ARM_INLINE int samehashkey (const Node *node, const void *key, lu_byte tag) {
   return __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == tag &&
     (tag == ctb(LUA_VSHRSTR)
       ? cast(const void *, __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE))
@@ -6336,7 +6336,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
 #pragma GCC diagnostic push
 #pragma GCC diagnostic warning "-Wtsan"
 #endif
-l_sinline int readflatshort (Table *table, Node *nodes, TString *key,
+l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *key,
                               uint64_t layout, TValue *value) {
   unsigned size = nodesteps(nodes);
   unsigned index = lmod(key->hash, size);
@@ -6368,7 +6368,7 @@ l_sinline int readflatshort (Table *table, Node *nodes, TString *key,
 #endif
 #endif
 
-l_sinline int readshortslot (global_State *g, lua_State *L, Table *table,
+l_sinline LUA_ARM_INLINE int readshortslot (global_State *g, lua_State *L, Table *table,
                              TString *key, TValue *result, lu_byte *tag,
                              uint64_t *sequence, LuaNamedBorrow *borrow) {
   *sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
@@ -6845,8 +6845,9 @@ l_sinline int readprimaryshortstr (const Node *node, TString *key,
 /* Read the primary bucket of a flat, unsplit image in one pass. A version
 ** check validates the sampled key and value. Active marking needs the
 ** general read barrier and weak-table checks before publishing a value. */
-int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
-                                TValue *res, lu_byte *tag) {
+luaAT_entry(, int, luaH_trygetsharedshortstr,
+            (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
+            (L, t, key, res, tag)) {
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
   lua_assert(strisinterned(key));
@@ -6888,8 +6889,9 @@ int luaH_trygetsharedshortstr (lua_State *L, Table *t, TString *key,
 
 /* The hint is a one-based bucket index. The table image and key are
 ** checked on each access, so changing layouts or keys needs no invalidation. */
-int luaH_trygetshortslot (lua_State *L, Table *t, TString *key,
-                          TValue *res, lu_byte *tag, unsigned *hint) {
+luaAT_entry(, int, luaH_trygetshortslot,
+            (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag, unsigned *hint),
+            (L, t, key, res, tag, hint)) {
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
   unsigned index = *hint - 1u;

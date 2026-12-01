@@ -8,7 +8,7 @@
 
 LUAI_FUNC l_noret luaX_badrelease (void);
 
-l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
+l_sinline LUA_ARM_INLINE void luaX_releaseto (lua_State *L, uintptr_t reservation,
                                LuaStackWord offer) {
   global_State *g = G(L);
   uintptr_t stack = cast(uintptr_t, L);
@@ -35,7 +35,7 @@ l_sinline void luaX_releaseto (lua_State *L, uintptr_t reservation,
     luaW_leave(g, stack, previous & LUA_GATE_FLAGS, control);
 }
 
-l_sinline void luaX_releasegate (lua_State *L, uintptr_t reservation) {
+l_sinline LUA_ARM_INLINE void luaX_releasegate (lua_State *L, uintptr_t reservation) {
   luaX_releaseto(L, reservation, 0);
 }
 
@@ -79,7 +79,7 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
   return luaX_packpointer(getudatamem(object), LUA_VUSERDATA);
 }
 
-l_sinline uint64_t luaX_argument (lua_State *L, int idx) {
+l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
   return slot < LUA_NATIVE_ARGUMENTS
     ? __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE) : 0;
@@ -103,7 +103,7 @@ l_sinline lua_Integer luaX_argumentinteger (uint64_t argument) {
                   LUA_ARGUMENT_SIGN);
 }
 
-l_sinline void luaX_invalidatearguments (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_invalidatearguments (LuaStackGate *gate) {
   if (l_unlikely(__atomic_load_n(&gate->arguments[0], __ATOMIC_RELAXED))) {
     /* Published arguments occupy a contiguous prefix. Field calls use
     ** only the receiver and key, so the rest of the array is already idle. */
@@ -115,7 +115,7 @@ l_sinline void luaX_invalidatearguments (LuaStackGate *gate) {
 }
 
 /* After reserving the gate, retire the view before touching stack slots. */
-l_sinline void luaX_claimstack (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_claimstack (LuaStackGate *gate) {
   luaX_joinvalues(gate);
   luaX_clearframeview(gate);
   luaX_invalidatearguments(gate);
@@ -124,7 +124,7 @@ l_sinline void luaX_claimstack (LuaStackGate *gate) {
 /* Stack-only scopes can borrow stack slots, immutable payloads, and atomic
 ** snapshots from inline heap fields. Retired storage, heap mutation,
 ** allocation, parking, and other stack reservations require managed admission. */
-l_sinline uintptr_t luaX_valueenter (lua_State *L, int stackonly) {
+l_sinline LUA_ARM_INLINE uintptr_t luaX_valueenter (lua_State *L, int stackonly) {
   if (stackonly) {
     LuaStackWord expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
     if ((expected & ~LUA_GATE_OFFER_MASK) != 0 ||
@@ -141,14 +141,14 @@ l_sinline uintptr_t luaX_valueenter (lua_State *L, int stackonly) {
   return luaX_valueenterslow(L, 0);
 }
 
-l_sinline void luaX_leavebounded (lua_State *L) {
+l_sinline LUA_ARM_INLINE void luaX_leavebounded (lua_State *L) {
   __atomic_store_n(&L->stack_gate.values, 0, __ATOMIC_RELEASE);
 }
 
 /* A full gate joins this claim before touching the stack. A C frame
 ** whose roots have been published can rearrange them and read strong
 ** fields. Lua register shadows can still require a read barrier. */
-l_sinline int luaX_boundedstackready (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requests) {
   if (l_likely((__atomic_load_n(&L->stack_gate.word, __ATOMIC_SEQ_CST) &
                 ~LUA_GATE_OFFER_MASK) == 0)) {
     uint64_t control = luaW_control(&G(L)->world);
@@ -162,7 +162,7 @@ l_sinline int luaX_boundedstackready (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   void *carrier;
   unsigned state;
   if (!luaX_boundedstackready(L, requests)) return 0;
@@ -181,7 +181,7 @@ l_sinline unsigned luaX_boundedready (lua_State *L, unsigned requests) {
 }
 
 /* Only the holder of a stack ticket can publish its storage epoch. */
-l_sinline void luaX_publishsharedread (LuaStackGate *gate, uint64_t epoch) {
+l_sinline LUA_ARM_INLINE void luaX_publishsharedread (LuaStackGate *gate, uint64_t epoch) {
   LuaStackWord ticket = LUA_GATE_SHARED_READ;
 #if UINTPTR_MAX == UINT32_MAX
   if (gate->storage_epoch != epoch)
@@ -194,7 +194,7 @@ l_sinline void luaX_publishsharedread (LuaStackGate *gate, uint64_t epoch) {
 
 /* Upgrade a stack-only claim before loading table storage. A withdrawing
 ** layout either joins the announced epoch or precedes the recheck. */
-l_sinline int luaX_retainstorage (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_retainstorage (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
   uint64_t control = luaW_control(&G(L)->world);
   lua_assert(__atomic_load_n(&gate->values, __ATOMIC_RELAXED) == LUA_GATE_VALUES);
@@ -208,13 +208,13 @@ l_sinline int luaX_retainstorage (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline int luaX_claimvalues (LuaStackGate *gate, LuaStackWord ticket) {
+l_sinline LUA_ARM_INLINE int luaX_claimvalues (LuaStackGate *gate, LuaStackWord ticket) {
   LuaStackWord expected = 0;
   return __atomic_compare_exchange_n(&gate->values, &expected, ticket, 0,
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
-l_sinline unsigned luaX_tryobserveframe (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE unsigned luaX_tryobserveframe (lua_State *L, unsigned requests) {
   unsigned state;
   if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
   state = luaX_boundedready(L, requests);
@@ -223,7 +223,7 @@ l_sinline unsigned luaX_tryobserveframe (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline int luaX_tryobserve (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_tryobserve (lua_State *L, unsigned requests) {
   return luaX_tryobserveframe(L, requests) != 0;
 }
 
@@ -233,7 +233,7 @@ l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
   return 1;
 }
 
-l_sinline void luaX_releaseread (lua_State *L, LuaStackWord idle) {
+l_sinline LUA_ARM_INLINE void luaX_releaseread (lua_State *L, LuaStackWord idle) {
   global_State *g = G(L);
   uint64_t control;
   uintptr_t stack = cast(uintptr_t, L);
@@ -244,7 +244,7 @@ l_sinline void luaX_releaseread (lua_State *L, LuaStackWord idle) {
     luaW_leave(g, stack, 0, control);
 }
 
-l_sinline void luaX_leavesharedread (lua_State *L) {
+l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
   luaX_releaseread(L, 0);
 }
 
@@ -280,7 +280,7 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
 
 /* Foreign borrowers close the full gate and fence before joining the
 ** preferred carrier's short stack claim. */
-l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
 #if defined(__APPLE__)
   __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_SEQ_CST);
@@ -294,13 +294,13 @@ l_sinline int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   return 0;
 }
 
-l_sinline int luaX_trycarrier (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_trycarrier (lua_State *L, unsigned requests) {
   return luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))
          && luaX_claimnativevalues(L, requests);
 }
 
 /* Reading the frame and appending to it leave the observed slots intact. */
-l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
+l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
   LuaStackGate *gate = &L->stack_gate;
   void *carrier;
   if (!stackonly || l_unlikely(__atomic_load_n(&gate->word,
@@ -314,7 +314,7 @@ l_sinline uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
   return luaX_reservevalues(L);
 }
 
-l_sinline uintptr_t luaX_enterbounded (lua_State *L, int stackonly) {
+l_sinline LUA_ARM_INLINE uintptr_t luaX_enterbounded (lua_State *L, int stackonly) {
   uintptr_t owner = luaX_enterobservation(L, stackonly);
   if (luaX_boundedowner(owner)) luaX_invalidatearguments(&L->stack_gate);
   return owner;
@@ -325,7 +325,7 @@ l_sinline void luaX_valueleave (lua_State *L, uintptr_t owner) {
   else if (owner != 0) luaX_valueleaveslow(L, owner);
 }
 
-l_sinline void luaX_leaveboundedvalue (lua_State *L, uintptr_t owner) {
+l_sinline LUA_ARM_INLINE void luaX_leaveboundedvalue (lua_State *L, uintptr_t owner) {
   if (owner == LUA_VALUE_NATIVE)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
   else if (l_likely(owner == LUA_VALUE_BOUNDED)) luaX_leavebounded(L);

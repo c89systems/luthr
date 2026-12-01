@@ -6,6 +6,7 @@
 #define lgate_h
 
 #include <pthread.h>
+#include "larmvariant.h"
 #include "llimits.h"
 #include "lexec.h"
 
@@ -66,7 +67,7 @@ typedef struct LuaStackGate {
   void *native_carrier;  /* published and retired by this native activation */
 } LuaStackGate;
 
-l_sinline void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
+l_sinline LUA_ARM_INLINE void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
 #if defined(__linux__) || defined(__APPLE__)
   return __atomic_load_n(&gate->native_carrier, order);
 #else
@@ -76,7 +77,7 @@ l_sinline void *luaX_nativecarrier (const LuaStackGate *gate, int order) {
 #endif
 }
 
-l_sinline int luaX_isnativecarrier (void *carrier) {
+l_sinline LUA_ARM_INLINE int luaX_isnativecarrier (void *carrier) {
 #if defined(__linux__)
   return carrier == luaX_carriertoken();
 #elif defined(__APPLE__)
@@ -102,7 +103,7 @@ LUAI_FUNC void luaX_initappend (void);
 
 /* Only a stack owner may invalidate the frame view or string proof. Leave
 ** a speculative carrier claim alone, including one retrying the full gate. */
-l_sinline void luaX_clearframeview (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_clearframeview (LuaStackGate *gate) {
   unsigned view = __atomic_load_n(&gate->native_state, __ATOMIC_RELAXED);
   if (view > LUA_NATIVE_BUSY)
     __atomic_compare_exchange_n(&gate->native_state, &view, 0, 0,
@@ -114,7 +115,7 @@ l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
          LUA_NATIVE_FRAME_SHIFT;
 }
 
-l_sinline void luaX_endnativevalues (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_endnativevalues (LuaStackGate *gate) {
   if (luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))) {
     lua_assert(!(__atomic_load_n(&gate->native_state, __ATOMIC_RELAXED) &
                  LUA_NATIVE_BUSY));
@@ -135,7 +136,7 @@ l_sinline LuaStackWord luaX_appendlease (void) {
 #endif
 }
 
-l_sinline void luaX_endappend (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_endappend (LuaStackGate *gate) {
   LuaStackWord values = __atomic_load_n(&gate->values, __ATOMIC_RELAXED);
   if ((values & LUA_GATE_APPEND) && values == luaX_appendlease())
     __atomic_store_n(&gate->values, 0, __ATOMIC_RELEASE);
@@ -143,7 +144,7 @@ l_sinline void luaX_endappend (LuaStackGate *gate) {
 
 /* A full claim is published before this join. A racing bounded claim must
 ** observe the full claim or finish before the full owner reads the stack. */
-l_sinline int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
+l_sinline LUA_ARM_INLINE int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
   void *carrier = luaX_nativecarrier(gate, __ATOMIC_ACQUIRE);
   if (l_unlikely(carrier != NULL && !luaX_isnativecarrier(carrier))) {
 #if defined(__APPLE__)
@@ -164,7 +165,7 @@ l_sinline int luaX_joinvaluesfenced (LuaStackGate *gate, int fenced) {
   return fenced;
 }
 
-l_sinline void luaX_joinvalues (LuaStackGate *gate) {
+l_sinline LUA_ARM_INLINE void luaX_joinvalues (LuaStackGate *gate) {
   (void)luaX_joinvaluesfenced(gate, 0);
 }
 

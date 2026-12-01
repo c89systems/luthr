@@ -581,6 +581,11 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #endif
 #if !NATIVE_LOOPS
       if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
+#if LUA_ARM_VARIANTS
+        if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED))
+          sites->entry = cast(uintptr_t, luaJ_portablecall_ordered);
+        else
+#endif
         sites->entry = cast(uintptr_t, luaJ_portablecall);
         sites->captureadds = luaJ_portableincrements(p);
       }

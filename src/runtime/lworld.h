@@ -6,6 +6,7 @@
 #define lworld_h
 
 #include <pthread.h>
+#include "larmvariant.h"
 #include "llimits.h"
 #include "lexec.h"
 
@@ -65,15 +66,15 @@ typedef struct LuaWorld {
   LuaParticipation *rendezvous_cursor;  /* world.mutex, unchecked suffix */
 } LuaWorld;
 
-l_sinline uint64_t luaW_control (const LuaWorld *world) {
+l_sinline LUA_ARM_INLINE uint64_t luaW_control (const LuaWorld *world) {
   return __atomic_load_n(&world->control, __ATOMIC_SEQ_CST);
 }
 
-l_sinline uint64_t luaW_armepoch (const LuaWorld *world) {
+l_sinline LUA_ARM_INLINE uint64_t luaW_armepoch (const LuaWorld *world) {
   return __atomic_load_n(&world->arm_epoch, __ATOMIC_ACQUIRE);
 }
 
-l_sinline int luaW_stopped (const LuaWorld *world) {
+l_sinline LUA_ARM_INLINE int luaW_stopped (const LuaWorld *world) {
   return (luaW_control(world) & LUA_WORLD_STOPPED) != 0;
 }
 

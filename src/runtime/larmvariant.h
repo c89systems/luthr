@@ -1,0 +1,41 @@
+/* Armv8-A versions of complete synchronization paths. See lua.h. */
+#ifndef larmvariant_h
+#define larmvariant_h
+
+#include "llimits.h"
+
+#if defined(__linux__) && defined(__arm__) && __ARM_ARCH == 7 && \
+    defined(__GNUC__) && !defined(__clang__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(__SANITIZE_THREAD__)
+#define LUA_ARM_VARIANTS 1
+#else
+#define LUA_ARM_VARIANTS 0
+#endif
+
+#if LUA_ARM_VARIANTS
+LUAI_DDEC(unsigned luaAT_v8);
+#define LUA_ARM_INLINE __attribute__((always_inline))
+#define LUA_ARM_FORCE_INLINE inline LUA_ARM_INLINE
+#define LUA_ARM_ORDERED __attribute__((target("arch=armv8-a,fpu=vfpv3-d16"), noinline))
+
+/* Compile the same operation for each ISA. Check the process capability
+** once at entry so the compiler emits ordinary atomics throughout the body. */
+#define luaAT_entry(linkage, result, name, parameters, arguments) \
+  l_sinline LUA_ARM_INLINE result name##_body parameters; \
+  static LUA_ARM_ORDERED result name##_ordered parameters { \
+    return name##_body arguments; \
+  } \
+  linkage result name parameters { \
+    if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED)) \
+      return name##_ordered arguments; \
+    return name##_body arguments; \
+  } \
+  l_sinline LUA_ARM_INLINE result name##_body parameters
+#else
+#define LUA_ARM_INLINE
+#define LUA_ARM_FORCE_INLINE
+#define luaAT_entry(linkage, result, name, parameters, arguments) \
+  linkage result name parameters
+#endif
+
+#endif

@@ -145,11 +145,11 @@ LUAI_FUNC void luaF_getcapture (lua_State *L, LClosure *closure, int n,
                                struct LuaNativeRoot *capture);
 LUAI_FUNC void luaF_loadshared (UpVal *uv, TValue *value);
 
-l_sinline UpVal *luaF_capturecell (LClosure *closure, int n) {
+l_sinline LUA_ARM_INLINE UpVal *luaF_capturecell (LClosure *closure, int n) {
   return __atomic_load_n(&closure->upvals[n], __ATOMIC_ACQUIRE);
 }
 
-l_sinline int luaF_localupval (lua_State *L, UpVal *uv) {
+l_sinline LUA_ARM_INLINE int luaF_localupval (lua_State *L, UpVal *uv) {
   return __atomic_load_n(&uv->sharing, __ATOMIC_ACQUIRE) == cast(uintptr_t, L);
 }
 
@@ -167,7 +167,7 @@ l_sinline void luaF_writeprivate (lua_State *L, UpVal *uv, const TValue *value) 
 
 /* Acquiring either written component also observes its preceding odd
 ** sequence. An unchanged even sequence validates the whole value. */
-l_sinline int luaF_tryloadshared (UpVal *uv, TValue *value) {
+l_sinline LUA_ARM_INLINE int luaF_tryloadshared (UpVal *uv, TValue *value) {
   lua_Unsigned integer = __atomic_load_n(&uv->integer, __ATOMIC_ACQUIRE);
   uint64_t before;
   Value payload;
@@ -193,7 +193,7 @@ l_sinline int luaF_tryloadshared (UpVal *uv, TValue *value) {
 ** the closure. A borrowed operand must be consumed or rooted before leaving
 ** participation. The heap write barrier retains overwritten values and cells.
 ** The contended load also holds admission and the stack gate. */
-l_sinline void luaF_loadupval (lua_State *L, UpVal *uv, TValue *value) {
+l_sinline LUA_ARM_INLINE void luaF_loadupval (lua_State *L, UpVal *uv, TValue *value) {
   if (luaF_localupval(L, uv)) {
     const TValue *slot = luaF_privateslot(L, uv);
     value->value_ = slot->value_;

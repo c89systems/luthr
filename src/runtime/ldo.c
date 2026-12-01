@@ -1524,8 +1524,9 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
 /* The stack claim retains cells and operands and blocks trace arming.
 ** On a guard exit, publish a regular Lua frame before releasing the claim.
 ** Its written registers and capture assignments remain visible on reentry. */
-int luaD_trycompiledstack (lua_State *L, NativeStackContext *context,
-                           int nargs, int wanted, unsigned entry) {
+luaAT_entry(, int, luaD_trycompiledstack,
+            (lua_State *L, NativeStackContext *context, int nargs, int wanted, unsigned entry),
+            (L, context, nargs, wanted, entry)) {
   CallInfo *ci = L->ci;
   StkId func, base, top;
   LClosure *closure;
@@ -2661,8 +2662,9 @@ static int tryvmprotected (lua_State *L, StkId func, unsigned status,
 
 /* Until the result is committed, the ordinary call can restart with its
 ** stack untouched. */
-int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p, int nargs,
-                        int wanted, NativeStackContext *context) {
+luaAT_entry(, int, luaD_tryscalarcall,
+            (lua_State *L, StkId func, const Proto *p, int nargs,
+             int wanted, NativeStackContext *context), (L, func, p, nargs, wanted, context)) {
   const LuaPolicy *policy;
   TValue result;
   const TValue *value;

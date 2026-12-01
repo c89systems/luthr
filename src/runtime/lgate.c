@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #if defined(__linux__)
 #include <linux/membarrier.h>
+#include <string.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -40,9 +42,17 @@ static __thread LuaThreadContext thread_context;
 #if defined(__linux__)
 static pthread_once_t append_once = PTHREAD_ONCE_INIT;
 static int append_supported;
+#if LUA_ARM_VARIANTS
+LUAI_DDEF unsigned luaAT_v8;
+#endif
 
 static void registerappend (void) {
   int saved = errno;
+#if LUA_ARM_VARIANTS
+  const char *platform = cast(const char *, getauxval(AT_PLATFORM));
+  __atomic_store_n(&luaAT_v8, platform != NULL && strcmp(platform, "v8l") == 0,
+                   __ATOMIC_RELAXED);
+#endif
   append_supported = syscall(SYS_membarrier,
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
   errno = saved;
@@ -139,7 +149,7 @@ void __attribute__((cold)) luaX_waitnativevalues (LuaStackGate *gate) {
 /* The full gate joins ordinary readers before admitting this native
 ** activation. Only the publishing carrier can retire it, after completing
 ** its last API operation and before releasing the full gate. */
-l_sinline void prefernativecarrier (lua_State *L) {
+l_sinline LUA_ARM_INLINE void prefernativecarrier (lua_State *L) {
 #if defined(__linux__) || defined(__APPLE__)
   if (
 #if defined(__linux__)
@@ -180,7 +190,7 @@ void luaX_clearargumenttail (LuaStackGate *gate) {
     __atomic_store_n(&gate->arguments[i], 0, __ATOMIC_RELEASE);
 }
 
-l_sinline int trygate (LuaStackGate *gate, LuaStackWord *expected,
+l_sinline LUA_ARM_INLINE int trygate (LuaStackGate *gate, LuaStackWord *expected,
                        uintptr_t desired, int order) {
   while ((*expected & ~LUA_GATE_OFFER_MASK) == 0) {
     if (__atomic_compare_exchange_n(&gate->word, expected, desired | *expected,
@@ -497,7 +507,8 @@ void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
 /* The ordinary stack remains authoritative. Once it is exposed, a pure
 ** observation can linearize at the read of its packed argument. Clear the
 ** observations before any owner can change the corresponding stack slots. */
-void luaW_publishnativearguments (lua_State *L, StkId func) {
+luaAT_entry(, void, luaW_publishnativearguments,
+            (lua_State *L, StkId func), (L, func)) {
   StkId args = func + 1;
   ptrdiff_t count = L->top.p - args;
   ptrdiff_t i, limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
@@ -518,7 +529,7 @@ void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
 
 /* Ordinary embedders can reclaim a free gate directly. The claim is visible
 ** before checking for collector requests, just like any managed entry. */
-l_sinline void resumehostcall (lua_State *L, NativeStackContext *context) {
+l_sinline LUA_ARM_INLINE void resumehostcall (lua_State *L, NativeStackContext *context) {
   LuaStackWord expected = 0;
   if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
         cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
@@ -536,8 +547,8 @@ l_sinline void resumehostcall (lua_State *L, NativeStackContext *context) {
 
 /* A reusable frame with no inherited heap or API scope can be published
 ** before dispatch. A scheduled call must already have a pinned permit. */
-NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
-                                         unsigned status) {
+luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
+            (lua_State *L, StkId func, unsigned status), (L, func, status)) {
   NativeStackContext *context = luaX_boundcontext(L);
   LuaExecution *execution = context->execution;
   LuaScheduledTask *task = NULL;
@@ -586,7 +597,8 @@ NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
   return context;
 }
 
-void luaW_finishnativeframe (lua_State *L, NativeStackContext *context) {
+luaAT_entry(, void, luaW_finishnativeframe,
+            (lua_State *L, NativeStackContext *context), (L, context)) {
   LuaExecution *execution = context->execution;
   lua_assert(context == luaQ_ownertoken());
   if (execution == NULL) resumehostcall(L, context);
@@ -704,8 +716,9 @@ l_sinline const Proto *scalarcallee (lua_State *L, int nargs, int nresults,
   return p;
 }
 
-static __attribute__((noinline)) int enterothercall (lua_State *L,
-    NativeStackContext *context, int nargs, int nresults, int bounded) {
+luaAT_entry(static __attribute__((noinline)), int, enterothercall,
+    (lua_State *L, NativeStackContext *context, int nargs, int nresults, int bounded),
+    (L, context, nargs, nresults, bounded)) {
   LuaExecution *execution = context->execution;
   uintptr_t owner;
   if (context->api_region != NULL) {
@@ -803,8 +816,9 @@ static void warmcallback (lua_State *L, int nargs, NativeStackContext *context) 
 }
 #endif
 
-l_noipa int luaX_callenter (lua_State *L, int nargs, int nresults,
-                            TStatus *status) {
+luaAT_entry(l_noipa, int, luaX_callenter,
+            (lua_State *L, int nargs, int nresults, TStatus *status),
+            (L, nargs, nresults, status)) {
   NativeStackContext *context = luaE_resolvestack(&thread_context);
   int completed, bounded = 0;
   if (status != NULL) *status = LUA_OK;

@@ -36,7 +36,7 @@ l_sinline unsigned captureaddwords (const Proto *p, unsigned pc, int registers) 
   return words;
 }
 
-static int getfield (lua_State *L, TValue *dst, const TValue *table,
+static LUA_ARM_FORCE_INLINE int getfield (lua_State *L, TValue *dst, const TValue *table,
                      const TValue *key) {
   TValue result;
   lu_byte tag;
@@ -48,7 +48,7 @@ static int getfield (lua_State *L, TValue *dst, const TValue *table,
   return 1;
 }
 
-static int readcapture (lua_State *L, LClosure *closure,
+static LUA_ARM_FORCE_INLINE int readcapture (lua_State *L, LClosure *closure,
                         TValue *result, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
   if (!luaF_localupval(L, cell))
@@ -57,7 +57,7 @@ static int readcapture (lua_State *L, LClosure *closure,
   return 1;
 }
 
-static int readcapturedfield (lua_State *L, LClosure *closure,
+static LUA_ARM_FORCE_INLINE int readcapturedfield (lua_State *L, LClosure *closure,
                               TValue *result, Instruction ins) {
   TValue receiver;
   return readcapture(L, closure, &receiver, GETARG_B(ins)) &&
@@ -78,7 +78,7 @@ static int comparevalues (const TValue *left, const TValue *right) {
   return luaV_rawequalobj(left, right);
 }
 
-static int writecapture (lua_State *L, LClosure *closure,
+static LUA_ARM_FORCE_INLINE int writecapture (lua_State *L, LClosure *closure,
                          const TValue *value, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
   uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);

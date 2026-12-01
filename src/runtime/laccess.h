@@ -76,7 +76,7 @@ l_sinline uint64_t *luaA_sequence (GCObject *object) {
     default: return NULL;  /* individually atomic pointer fields */
   }
 }
-l_sinline int luaA_localtable (lua_State *L, Table *table) {
+l_sinline LUA_ARM_INLINE int luaA_localtable (lua_State *L, Table *table) {
   if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
     return 0;
   return !luaC_tracing(L) || luaC_strongtable(G(L), table);

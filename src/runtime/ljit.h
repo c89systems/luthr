@@ -181,5 +181,8 @@ LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,
                             size_t capacity);
 LUAI_FUNC uint32_t luaJ_portableincrements (const Proto *p);
 LUAI_FUNC unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure);
+#if LUA_ARM_VARIANTS
+LUAI_FUNC unsigned luaJ_portablecall_ordered (lua_State *L, StkId base, LClosure *closure);
+#endif
 
 #endif

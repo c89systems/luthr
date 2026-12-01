@@ -381,7 +381,7 @@ LUA_API int lua_gettop (lua_State *L) {
 }
 
 
-LUA_API void lua_settop (lua_State *L, int idx) {
+luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
   CallInfo *ci;
   StkId func, newtop;
   ptrdiff_t diff;  /* difference for new top */
@@ -518,7 +518,7 @@ LUA_API void lua_copy (lua_State *L, int fromidx, int toidx) {
 }
 
 
-LUA_API void lua_pushvalue (lua_State *L, int idx) {
+luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
   TValue snapshot;
   const TValue *source;
   uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
@@ -537,7 +537,8 @@ LUA_API void lua_pushvalue (lua_State *L, int idx) {
 
 /* Keep the stack reservation and its rooted snapshots out of the argument
 ** observation paths. A packed argument can return without a C stack frame. */
-static int __attribute__((noinline)) stacktype (lua_State *L, int idx) {
+luaAT_entry(static __attribute__((noinline)), int, stacktype,
+            (lua_State *L, int idx), (L, idx)) {
   TValue snapshot;
   const TValue *o;
   int result;
@@ -820,9 +821,8 @@ static const char *stringbytes (const TValue *value, size_t *len) {
 }
 
 
-static const char * __attribute__((noinline)) stacktolstring (lua_State *L,
-                                                               int idx,
-                                                               size_t *len) {
+luaAT_entry(static __attribute__((noinline)), const char *, stacktolstring,
+            (lua_State *L, int idx, size_t *len), (L, idx, len)) {
   TValue snapshot;
   const char *result;
   uintptr_t owner;
@@ -995,7 +995,7 @@ LUA_API void lua_pushnumber (lua_State *L, lua_Number n) {
 }
 
 
-LUA_API void lua_pushinteger (lua_State *L, lua_Integer n) {
+luaAT_entry(LUA_API, void, lua_pushinteger, (lua_State *L, lua_Integer n), (L, n)) {
   uintptr_t owner;
   LuaStackWord values = __atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED);
   if ((values & LUA_GATE_APPEND) && values == luaX_appendlease()) {
