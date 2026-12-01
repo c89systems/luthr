@@ -15,6 +15,9 @@ LUAI_FUNC int luaB_strlen (lua_State *L);
 LUAI_FUNC int luaB_utf8len (lua_State *L);
 LUAI_FUNC int luaB_mathtointeger (lua_State *L);
 LUAI_FUNC int luaB_osdifftime (lua_State *L);
+#if defined(__arm__)
+LUAI_FUNC int luaB_filewrite (lua_State *L);
+#endif
 LUAI_FUNC int luaB_pcall (lua_State *L);
 LUAI_FUNC int luaB_xpcall (lua_State *L);
 LUAI_FUNC int luaB_assert (lua_State *L);

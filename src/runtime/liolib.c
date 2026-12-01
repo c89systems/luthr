@@ -26,6 +26,9 @@
 #include "lapiowned.h"
 #include "lauxlib.h"
 #include "lauxowned.h"
+#if defined(__arm__)
+#include "lbuiltin.h"
+#endif
 #include "lcall.h"
 #include "llimits.h"
 #include "lstackapi.h"
@@ -931,7 +934,12 @@ static int preparesmallwrite (lua_State *L, SmallWrite *write) {
 }
 
 
-static int f_write (lua_State *L) {
+#if defined(__arm__)
+#define f_write luaB_filewrite
+#else
+static
+#endif
+int f_write (lua_State *L) {
   FILE *f;
   SmallWrite write;
   if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {

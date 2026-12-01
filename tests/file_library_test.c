@@ -59,7 +59,8 @@ int __wrap_fclose(FILE *file) {
   return __real_fclose(file);
 }
 size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
-  if (__atomic_exchange_n(&active->wait_for_write, 0, __ATOMIC_ACQ_REL)) {
+  if (__atomic_load_n(&active->wait_for_write, __ATOMIC_RELAXED) > 0 &&
+      __atomic_sub_fetch(&active->wait_for_write, 1, __ATOMIC_ACQ_REL) == 0) {
     int status;
     require(sem_post(&active->writing) == 0);
     do {
@@ -223,7 +224,8 @@ static void blocked_lines(struct fixture *test) {
 
 static int capture_writer(lua_State *state) {
   active->writer = state;
-  __atomic_store_n(&active->wait_for_write, 1, __ATOMIC_RELEASE);
+  int writes = strstr(active->mode, "loop") ? 2 : 1;
+  __atomic_store_n(&active->wait_for_write, writes, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -232,14 +234,27 @@ static void blocked_write(struct fixture *test) {
       "local file <close> = assert(io.open(pipe_path,'wb')); "
       "assert(file:setvbuf('no')); assert(file:write('') == file); "
       "capture_writer(); assert(file:write('write',-42) == file); return 42";
+  static const unsigned char loop_work[] =
+      "local file <close> = assert(io.open(pipe_path,'wb')); "
+      "assert(file:setvbuf('no')); assert(file:write('') == file); "
+      "capture_writer(); for i=1,3 do assert(file:write('write-42')) end; "
+      "return 42";
   static const unsigned char peer_work[] = "return 99";
+  static const unsigned char rebind_work[] =
+      "local methods=getmetatable(io.stdout).__index; local "
+      "write=methods.write; "
+      "methods.write=function(self) return write(self,'updated!') end; "
+      "return 99";
+  int loop = strstr(test->mode, "loop") != NULL;
+  const char *expected = loop ? "write-42write-42updated!" : "write-42";
+  size_t length = strlen(expected);
   luthr_lua_scheduler_config config = {.parallelism = 1, .native_limit = 1};
   luthr_lua_scheduler *scheduler;
   luthr_lua_task *writer, *peer;
   luthr_lua_task_result result;
   struct timespec deadline;
   lua_State *state = luaL_newstate();
-  char bytes[8];
+  char bytes[24];
   int descriptors[2];
   require(state != NULL && pipe(descriptors) == 0);
   luaL_openlibs(state);
@@ -252,16 +267,18 @@ static void blocked_write(struct fixture *test) {
   require(sem_init(&test->resume_write, 0, 0) == 0);
   require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
           LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_task_submit_buffer(scheduler, write_work,
-                                       sizeof(write_work) - 1, "writer", NULL,
-                                       &writer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_submit_buffer(
+              scheduler, loop ? loop_work : write_work,
+              (loop ? sizeof(loop_work) : sizeof(write_work)) - 1, "writer",
+              NULL, &writer) == LUTHR_LUA_RUNTIME_OK);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 5;
   require(sem_timedwait(&test->writing, &deadline) == 0);
   require(close(descriptors[1]) == 0);
-  require(luthr_lua_task_submit_buffer(scheduler, peer_work,
-                                       sizeof(peer_work) - 1, "write-peer",
-                                       NULL, &peer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_submit_buffer(
+              scheduler, loop ? rebind_work : peer_work,
+              (loop ? sizeof(rebind_work) : sizeof(peer_work)) - 1,
+              "write-peer", NULL, &peer) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_task_wait(peer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
   require(result.status == LUTHR_LUA_RUNTIME_OK && result.result_count == 1);
   require(luthr_lua_task_collect(peer, state, &result) == LUTHR_LUA_RUNTIME_OK);
@@ -269,7 +286,7 @@ static void blocked_write(struct fixture *test) {
   lua_pop(state, 1);
   require(luthr_lua_task_free(peer) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_task_poll(writer, &result) == LUTHR_LUA_RUNTIME_PENDING);
-  require(lua_gettop(test->writer) == 4);
+  require(lua_gettop(test->writer) == (loop ? 3 : 4));
   lua_gc(state, LUA_GCCOLLECT);
   require(sem_post(&test->resume_write) == 0);
   require(luthr_lua_task_wait(writer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
@@ -277,8 +294,8 @@ static void blocked_write(struct fixture *test) {
   require(luthr_lua_task_collect(writer, state, &result) ==
           LUTHR_LUA_RUNTIME_OK);
   require(lua_tointeger(state, -1) == 42);
-  require(read(descriptors[0], bytes, sizeof(bytes)) == sizeof(bytes));
-  require(memcmp(bytes, "write-42", sizeof(bytes)) == 0);
+  require(read(descriptors[0], bytes, sizeof(bytes)) == (ssize_t)length);
+  require(memcmp(bytes, expected, length) == 0);
   require(close(descriptors[0]) == 0);
   require(luthr_lua_task_free(writer) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);

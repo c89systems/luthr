@@ -867,7 +867,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-foreach(case IN ITEMS lines write)
+foreach(case IN ITEMS lines write write_loop)
   foreach(gc IN ITEMS incremental generational)
     add_test(NAME file_library_blocked_${case}_${gc}
       COMMAND file_library_test blocked_${case}_${gc} "${CMAKE_CURRENT_BINARY_DIR}")

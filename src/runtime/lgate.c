@@ -22,6 +22,9 @@
 #include <unistd.h>
 #include "laccess.h"
 #include "lapi.h"
+#if defined(__arm__)
+#include "lbuiltin.h"
+#endif
 #include "lcoroscope.h"
 #include "ldebug.h"
 #include "lgate.h"
@@ -523,6 +526,14 @@ luaAT_entry(, void, luaW_publishnativearguments,
   StkId args = func + 1;
   ptrdiff_t count = L->top.p - args;
   ptrdiff_t i, limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
+#if defined(__arm__)
+  /* The bounded file writer prepares its arguments under the stack ticket.
+  ** Calls that need observations can use the live stack. */
+  if (ttislcf(s2v(func)) && fvalue(s2v(func)) == luaB_filewrite) {
+    lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
+    return;
+  }
+#endif
   for (i = 0; i < limit; i++)
     __atomic_store_n(&L->stack_gate.arguments[i], argumentvalue(s2v(args + i)),
                      __ATOMIC_RELEASE);
