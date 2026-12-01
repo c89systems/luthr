@@ -122,9 +122,14 @@ unsigned luaJ_numericloopflags (const Proto *p, const Instruction *body,
   return numericloopplan(p, body, words, &plan);
 }
 
-static int runintegerbatch (const NumericLoop *plan, StkId base, unsigned count,
-                            unsigned induction, lua_Unsigned index,
-                            lua_Unsigned step) {
+#if defined(__arm__)
+l_sinline __attribute__((always_inline))
+#else
+static
+#endif
+int runintegerbatch (
+    const NumericLoop *plan, StkId base, unsigned count, unsigned induction,
+    lua_Unsigned index, lua_Unsigned step) {
   lua_Unsigned registers[PORTABLE_REGISTERS];
   unsigned i, j;
   uint32_t slots;
@@ -250,6 +255,97 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index));
   return 0;
 }
+
+#if defined(__arm__)
+/* A literal without aliases can forward an array element from its source
+** register. A write to that register invalidates subsequent forwarding. */
+static unsigned literalplan (const Proto *p, const Instruction *body,
+                              unsigned words, NumericLoop *plan) {
+  Instruction scalar[LUA_LOOP_MAX_WORDS], *out = scalar;
+  const Instruction *end = body + words - 1, *at = body + 2;
+  unsigned control = GETARG_A(*end), row = GETARG_A(*body);
+  unsigned length = 0, reads = 0, cost = 2;  /* NEWTABLE and FORLOOP */
+  uint32_t written = 0, elements = 0;
+  if (p->maxstacksize > PORTABLE_REGISTERS || row <= control + 2) return 0;
+  while (at < end) {
+    Instruction ins = *at++;
+    unsigned dst = GETARG_A(ins);
+    Instruction fallback = 0;
+    ++cost;
+    switch (GET_OPCODE(ins)) {
+      case OP_SETFIELD:
+        if (dst != row || length != 0 || !TESTARG_k(ins)) return 0;
+        continue;
+      case OP_SETLIST:
+        if (dst != row || length != 0) return 0;
+        length = GETARG_vB(ins);
+        elements = luaJ_registermask(length) << (row + 1);
+        if ((elements & written) != elements) return 0;
+        continue;
+      case OP_GETI: {
+        unsigned key = GETARG_C(ins), source = row + key;
+        if (GETARG_B(ins) != row || key == 0 || key > length ||
+            !(elements & (UINT32_C(1) << source))) return 0;
+        ins = CREATE_ABCk(OP_MOVE, dst, source, 0, 0);
+        ++reads;
+        break;
+      }
+      case OP_MOVE: case OP_LOADI: case OP_LOADK:
+        break;
+      case OP_ADD: case OP_SUB: case OP_MUL: case OP_ADDI:
+      case OP_ADDK: case OP_SUBK: case OP_MULK:
+        fallback = *at++;  /* the loop verifier checked the side exit */
+        break;
+      default:
+        return 0;
+    }
+    *out++ = ins;
+    if (fallback != 0) *out++ = fallback;
+    written |= UINT32_C(1) << dst;
+    elements &= ~(UINT32_C(1) << dst);
+  }
+  if (reads == 0 || !(loopplan(p, scalar, out, control + 2,
+                     (UINT32_C(3) << control) | (UINT32_C(1) << row),
+                     plan) & LUA_LOOP_INTEGERS)) return 0;
+  return cost;
+}
+
+int luaJ_literalloopvalid (const Proto *p, const Instruction *body,
+                           unsigned words) {
+  NumericLoop plan;
+  return literalplan(p, body, words, &plan) != 0;
+}
+
+unsigned luaJ_literalloop (LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  const Proto *p = frame->closure->p;
+  const LuaLoopSite *site = luaJ_loopat(p, cast_int(frame->entry - p->code));
+  unsigned control = GETARG_A(frame->entry[site->words - 1]);
+  StkId base = frame->base, loop = base + control;
+  lua_Unsigned remaining, step, index;
+  unsigned cost, count;
+  NumericLoop plan;
+  if (frame->call->u.l.captures != 0 || L->policy != NULL || luaTK_hasstops(L) ||
+      !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 2))) return 0;
+  cost = literalplan(p, frame->entry, site->words, &plan);
+  lua_assert(cost != 0);
+  if (cost == 0 || L->poll_remaining <= cost) return 0;
+  /* The following ordinary iteration constructs the actual live table
+  ** before control leaves the loop or a hook can observe the literal. */
+  count = (L->poll_remaining - 1) / cost - 1;
+  if (count > PORTABLE_LOOP_BATCH) count = PORTABLE_LOOP_BATCH;
+  remaining = l_castS2U(ivalue(s2v(loop)));
+  if (remaining < count) count = cast_uint(remaining);
+  if (count < 4) return 0;
+  step = l_castS2U(ivalue(s2v(loop + 1)));
+  index = l_castS2U(ivalue(s2v(loop + 2)));
+  if (!runintegerbatch(&plan, base, count, control + 2, index, step)) return 0;
+  L->poll_remaining -= count * cost;
+  chgivalue(s2v(loop), l_castU2S(remaining - count));
+  chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
+  return 0;
+}
+#endif
 
 typedef struct YieldLoop {
   CallInfo *caller;

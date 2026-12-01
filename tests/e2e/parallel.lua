@@ -213,10 +213,13 @@ local workloads={
   end,
   allocation_only=function()
     local sum=0
+    local last
     for i=1,n do
       local row={i,i+1,i+2,tag='row'}
       sum=sum+row[2]
+      last=row
     end
+    assert(last==nil or last[1]==n)
     return sum
   end,
 }

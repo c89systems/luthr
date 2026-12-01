@@ -50,6 +50,68 @@ do
 end
 
 do
+  local function sum(first, last, step, total)
+    for i = first, last, step do
+      local row = {i, i + 1, i + 2, label = 'row'}
+      total = total + row[2]
+    end
+    return total
+  end
+  equal(sum(1, 1024, 1, 0), 525824)
+  equal(sum(1024, 1, -1, 2), 525826)
+  equal(sum(math.maxinteger - 511, math.maxinteger, 1, 0),
+        512 * math.maxinteger - 512 * 511 // 2 + 512)
+  local stripped = assert(load(string.dump(sum, true), '=literal', 'b'))
+  equal(stripped(1, 1024, 1, 0), 525824)
+
+  local adds = 0
+  local seed = setmetatable({}, {__add = function(_, element)
+    adds = adds + 1
+    return element + 41
+  end})
+  equal(sum(1, 1024, 1, seed), 525865)
+  equal(adds, 1)
+
+  local seen = 0
+  debug.sethook(function()
+    if debug.getinfo(2, 'f').func == sum then
+      for i = 1, 8 do
+        local name, row = debug.getlocal(2, i)
+        if name == 'row' then
+          assert(row.label == 'row' and row[2] == row[1] + 1)
+          seen = seen + 1
+        end
+      end
+    end
+  end, '', 1)
+  equal(sum(1, 64, 1, 0), 2144)
+  debug.sethook()
+  assert(seen >= 64)
+
+  local function sum_pair(n)
+    local total = 0
+    for i = 1, n do
+      local row = {i, i + 1, i + 2, label = 'row'}
+      total = total + row[2] + row[1]
+    end
+    return total
+  end
+  equal(sum_pair(512), 512 * 514)
+
+  local aliases, total = {}, 0
+  for i = 1, 512 do
+    local row = {i, i + 1, i + 2, label = 'row'}
+    aliases[i] = row
+    total = total + row[2] + row[1]
+  end
+  equal(total, 512 * 514)
+  for i = 1, #aliases do
+    assert(aliases[i][1] == i and aliases[i][2] == i + 1)
+    assert(aliases[i] ~= aliases[i + 1])
+  end
+end
+
+do
   local function squares(first, last, step, sum)
     for i = first, last, step do
       local value = i * 0.25

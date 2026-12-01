@@ -315,12 +315,14 @@ set_tests_properties(gc_probe_fanout PROPERTIES
   LABELS "runtime;benchmark;parallel;memcheck;gc_profile" TIMEOUT 30)
 add_test(NAME gc_allocation_bound COMMAND "${CMAKE_COMMAND}"
   "-Dprogram=$<TARGET_FILE:scheduled_gc_control>"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/GcAllocationBound.cmake")
 set_tests_properties(gc_allocation_bound PROPERTIES
   LABELS "runtime;parallel;benchmark" TIMEOUT 120)
 add_test(NAME gc_allocation_bound_extended COMMAND "${CMAKE_COMMAND}"
   "-Dprogram=$<TARGET_FILE:scheduled_gc_control>"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" -Diterations=80000
   -P "${CMAKE_CURRENT_SOURCE_DIR}/GcAllocationBound.cmake")
 set_tests_properties(gc_allocation_bound_extended PROPERTIES
