@@ -6,7 +6,7 @@ if [[ $# < 2 || $# > 3 ]]; then
   exit 2
 fi
 workload=${3:-streaming}
-if [[ ! $workload =~ ^[a-z][a-z_]*$ ]]; then
+if [[ ! $workload =~ ^[a-z][a-z0-9_]*$ ]]; then
   printf 'invalid Lua benchmark name %s\n' "$workload" >&2
   exit 2
 fi
