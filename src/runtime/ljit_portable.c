@@ -149,6 +149,104 @@ unsigned luaJ_integerloop (LuaLoopFrame *frame) {
   chgivalue(s2v(loop + 2), l_castU2S(index));
   return 0;
 }
+
+/* A suspended result-discarding call leaves the previous frame live below
+** its function slot. Guard a single iteration before changing either frame. */
+int luaJ_resumeyield (lua_State *L, CallInfo *yielded) {
+  CallInfo *caller = yielded->previous;
+  LClosure *closure = ci_func(caller);
+  const Proto *p = closure->p;
+  const Instruction *edge = caller->u.l.savedpc, *pc;
+  StkId base = caller->func.p + 1;
+  const TValue *count, *step, *index;
+  TValue regs[INTEGER_LOOP_REGISTERS];
+  uint32_t written, changed;
+  unsigned words, loop, function, args, i;
+  Instruction call;
+  if (p->maxstacksize > INTEGER_LOOP_REGISTERS ||
+      edge <= p->code || edge >= p->code + p->sizecode ||
+      GET_OPCODE(*edge) != OP_FORLOOP)
+    return 0;
+  words = GETARG_Bx(*edge);
+  loop = GETARG_A(*edge);
+  if (words < 3 || words > INTEGER_LOOP_OPS + 2 ||
+      words > cast_uint(edge - p->code) + 1 || L->poll_remaining <= words)
+    return 0;
+  call = edge[-1];
+  if (GET_OPCODE(call) != OP_CALL || GETARG_C(call) != 1) return 0;
+  function = GETARG_A(call);
+  args = GETARG_B(call);
+  if (function <= loop + 2 || args == 0 || function + args > p->maxstacksize ||
+      base + function != yielded->func.p ||
+      L->stack_last.p - (base + function + args) <= LUA_MINSTACK)
+    return 0;
+  count = s2v(base + loop);
+  step = s2v(base + loop + 1);
+  index = s2v(base + loop + 2);
+  if (!ttisinteger(count) || ivalue(count) == 0 ||
+      !ttisinteger(step) || !ttisinteger(index))
+    return 0;
+  setivalue(&regs[loop + 2], intop(+, ivalue(index), ivalue(step)));
+  written = UINT32_C(1) << (loop + 2);
+  for (pc = edge + 1 - words; pc < edge - 1; pc++) {
+    Instruction ins = *pc;
+    unsigned dst = GETARG_A(ins), src = getarg(ins, POS_B, SIZE_B);
+    uint32_t bit;
+    const TValue *value = NULL;
+    if (dst < function || dst >= p->maxstacksize) return 0;
+    bit = UINT32_C(1) << dst;
+    switch (GET_OPCODE(ins)) {
+      case OP_GETUPVAL:
+        if (src >= cast_uint(p->sizeupvalues) ||
+            !readcapture(L, closure, &regs[dst], src))
+          return 0;
+        break;
+      case OP_GETTABUP:
+        if (src >= cast_uint(p->sizeupvalues) || GETARG_C(ins) >= p->sizek ||
+            !ttisshrstring(p->k + GETARG_C(ins)) ||
+            !readcapturedfield(L, closure, &regs[dst], ins)) return 0;
+        break;
+      case OP_MOVE:
+      case OP_GETFIELD:
+        if (src >= p->maxstacksize || src == loop || src == loop + 1) return 0;
+        if (written & (UINT32_C(1) << src)) value = &regs[src];
+        else if (src < function) value = s2v(base + src);
+        else return 0;
+        if (GET_OPCODE(ins) == OP_MOVE) {
+          setobj(L, &regs[dst], value);
+        }
+        else if (GETARG_C(ins) >= p->sizek || !ttisshrstring(p->k + GETARG_C(ins)) ||
+                 !getfield(L, &regs[dst], value, p->k + GETARG_C(ins))) return 0;
+        break;
+      case OP_LOADI:
+        setivalue(&regs[dst], GETARG_sBx(ins));
+        break;
+      default: return 0;
+    }
+    written |= bit;
+  }
+  for (i = function; i < function + args; i++)
+    if (!(written & (UINT32_C(1) << i))) return 0;
+  if (!checktag(&regs[function], LUA_VBCF) ||
+      bcfindex(&regs[function]) != LUA_LEAF_YIELD || gethookmask(L) ||
+      luaTK_hasstops(L) || luaC_tracing(L)) return 0;
+  for (changed = written; changed != 0; changed &= changed - 1)
+    if (iscollectable(&regs[__builtin_ctz(changed)])) return 0;
+
+  /* The next suspension reuses the same C CallInfo and saved back edge.
+  ** Resume arguments are discarded by the original zero-result call. */
+  for (changed = written; changed != 0; changed &= changed - 1) {
+    unsigned reg = __builtin_ctz(changed);
+    setobj2s(L, base + reg, &regs[reg]);
+  }
+  chgivalue(s2v(base + loop), intop(-, ivalue(count), 1));
+  L->top.p = base + function + args;
+  yielded->top.p = L->top.p + LUA_MINSTACK;
+  yielded->u2.nyield = cast_int(args) - 1;
+  caller->u.l.rootpc = edge - 1;
+  L->poll_remaining -= words;
+  return 1;
+}
 #endif
 
 uint32_t luaJ_portableincrements (const Proto *p) {

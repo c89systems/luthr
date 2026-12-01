@@ -107,4 +107,29 @@ end
 ok,value=coroutine.resume(worker,n,1)
 assert(ok and value==n*(n+1)//2+n and coroutine.status(worker)=='dead')
 
+local function count_down()
+  for i = 480, -480, -2 do coroutine.yield(i, 17) end
+end
+local next_value = coroutine.wrap(count_down)
+local _, suspended_thread = debug.getupvalue(next_value, 1)
+local observed_hooks = 0
+for i = 480, -480, -2 do
+  if i == 16 then
+    coroutine.yield = function(v, extra) return yield(v + 100, extra + 1) end
+  elseif i == -10 then
+    debug.sethook(suspended_thread, function() observed_hooks = observed_hooks + 1 end,
+                  '', 1)
+  end
+  local v, extra = next_value('discard this resume argument')
+  assert(v == (i == 16 and i + 100 or i) and extra == (i == 16 and 18 or 17))
+  assert(debug.getinfo(suspended_thread, 0, 'f').func == yield)
+  if i == 16 then
+    coroutine.yield = yield
+    collectgarbage('collect')
+  elseif i == -20 then
+    debug.sethook(suspended_thread)
+  end
+end
+assert(next_value() == nil and observed_hooks > 0)
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')

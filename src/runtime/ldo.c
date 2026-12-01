@@ -60,6 +60,7 @@
 
 #if !defined(luai_userstateyield)
 #define luai_userstateyield(L,n)	((void)L)
+#define LUA_DEFAULT_USERSTATEYIELD
 #endif
 
 
@@ -1867,6 +1868,32 @@ static TStatus resumewith (lua_State *L, Pfunc run, void *data) {
   return status == LUA_OK && L->status == LUA_YIELD ? LUA_YIELD : status;
 }
 
+#if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
+/* A bounded successor can suspend again with the same C frame, without
+** entering a protected native call or reconstructing the interpreter. */
+static int tryresumeyield (lua_State *L) {
+  CallInfo *ci = L->ci;
+  CallInfo *caller;
+  NativeStackContext *context;
+  LuaExecution *execution;
+  if (!L->resume_with_parent || ci->callstatus != (CIST_C | 1) ||
+      ci->u.c.k != NULL || !yieldable(L) || gethookmask(L) ||
+      L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
+      luaW_ownsheap(L) || !checktag(s2v(ci->func.p), LUA_VBCF) ||
+      bcfindex(s2v(ci->func.p)) != LUA_LEAF_YIELD)
+    return 0;
+  caller = ci->previous;
+  if (!isLuacode(caller) || caller->u.l.trap || caller->u.l.captures != 0)
+    return 0;
+  context = luaX_boundcontext(L);
+  execution = context->execution;
+  if ((execution != NULL && execution->native_restore != NULL) ||
+      luaD_nativeposition() <= luaD_nativelimit(context))
+    return 0;
+  return luaJ_resumeyield(L, ci);
+}
+#endif
+
 
 /*
 ** Unrolls a coroutine in protected mode while there are recoverable
@@ -1904,6 +1931,13 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
   L->resume_active = 1;
   luai_userstateresume(L, nargs);
   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
+#if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
+  if (L->status == LUA_YIELD && tryresumeyield(L)) {
+    *nresults = L->ci->u2.nyield;
+    L->resume_active = 0;
+    return LUA_YIELD;
+  }
+#endif
   status = resumewith(L, resume, &nargs);
    /* continue running after recoverable errors */
   status = precover(L, status);

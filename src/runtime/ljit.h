@@ -55,6 +55,7 @@ enum {
 #if LUA_PORTABLE_INTEGER_LOOPS
 LUAI_FUNC int luaJ_integerloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_integerloop (LuaLoopFrame *);
+LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
 #endif
 
 struct LuaRecordFill;
