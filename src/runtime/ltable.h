@@ -1192,6 +1192,7 @@ LUAI_FUNC int luaH_trytasksetshort (lua_State *, Table *, uint64_t,
 LUAI_FUNC int luaH_trysetfield (lua_State *, Table *, const TValue *, TValue *, int);
 LUAI_FUNC int luaH_trylocalscalarfield (lua_State *, Table *, TString *,
                                         const TValue *);
+LUAI_FUNC Value *luaH_localintegerfield (lua_State *, Table *, TString *);
 LUAI_FUNC int luaH_tryaddfield (lua_State *, Table *, TString *, lua_Integer,
                                 TValue *);
 LUAI_FUNC int luaH_trysetrecord (lua_State *, Table *, TString *, unsigned,

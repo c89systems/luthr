@@ -18,6 +18,9 @@ typedef struct FieldLoopStep {
   TValue *dst;
   const TValue *left, *right;
   lua_Integer immediate;
+  Table *receiver;
+  Value *cell;
+  TValue method;
 } FieldLoopStep;
 
 typedef struct FieldLoop {
@@ -101,15 +104,53 @@ int luaJ_fieldloopvalid (const Instruction *body, unsigned words) {
   return fieldloopplan(NULL, body, words, NULL, NULL);
 }
 
-static int fieldloopread (lua_State *L, const FieldLoopStep *step) {
+/* Each batch runs under the same stack ownership. Its writes preserve keys
+** and cannot replace a function, and its callees are bounded readers. */
+static void bindfield (lua_State *L, FieldLoopStep *step, Table *table,
+                        TString *key) {
+  step->receiver = table;
+  step->cell = luaH_localintegerfield(L, table, key);
+  setnilvalue(&step->method);
+}
+
+#if !defined(HARDSTACKTESTS)
+static int bindfieldmethod (lua_State *L, FieldLoopStep *step, Table *table) {
+  Table *meta;
+  lu_byte tag;
+  if (!luaA_localtable(L, table) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
+  meta = table->metatable;
+  if (meta == NULL || !luaA_localtable(L, meta) || meta->metatable != NULL ||
+      (__atomic_load_n(&meta->sequence, __ATOMIC_RELAXED) & 1)) return 0;
+  tag = luaH_getshortowned(meta, G(L)->tmname[TM_INDEX], &step->method);
+  if (!tagisempty(tag) && ttisLclosure(&step->method)) return 1;
+  setnilvalue(&step->method);
+  return 0;
+}
+#endif
+
+static int fieldloopread (lua_State *L, FieldLoopStep *step) {
   const TValue *object = step->left, *key = step->right;
   TValue result, method;
   Table *table;
   lu_byte tag;
   if (!ttistable(object)) return 0;
   table = hvalue(object);
+  if (step->receiver != table) bindfield(L, step, table, tsvalue(key));
+  if (step->cell != NULL) {
+    setivalue(step->dst, __atomic_load_n(&step->cell->i, __ATOMIC_RELAXED));
+    return 1;
+  }
+#if !defined(HARDSTACKTESTS)
+  if (ttisLclosure(&step->method))
+    return luaT_tryTMres(L, &step->method, object, key, cast(StkId, step->dst));
+#endif
   if (!luaH_trygetshortstr(L, table, tsvalue(key), &result, &tag)) return 0;
   if (luaV_needsindex(tag)) {
+#if !defined(HARDSTACKTESTS)
+    if (bindfieldmethod(L, step, table))
+      return luaT_tryTMres(L, &step->method, object, key, cast(StkId, step->dst));
+#endif
     if (!luaA_tryindex(L, table, key, &result, &method, &tag, 1)) return 0;
     if (ttistable(&method)) {
       luaC_tracevalue(L, &method);
@@ -129,16 +170,23 @@ static int fieldloopread (lua_State *L, const FieldLoopStep *step) {
   return 1;
 }
 
-static int runfieldstep (lua_State *L, const FieldLoopStep *step) {
+static int runfieldstep (lua_State *L, FieldLoopStep *step) {
   lua_Integer left, right, value;
   switch (step->code) {
     case OP_LOADI: { setivalue(step->dst, step->immediate); return 1; }
     case OP_MOVE: { setobj(L, step->dst, step->left); return 1; }
     case OP_GETFIELD: return fieldloopread(L, step);
-    case OP_SETFIELD:
-      return ttistable(step->dst) && ttisinteger(step->right) &&
-        luaH_trylocalscalarfield(L, hvalue(step->dst), tsvalue(step->left),
-                                 step->right);
+    case OP_SETFIELD: {
+      Table *table;
+      if (!ttistable(step->dst) || !ttisinteger(step->right)) return 0;
+      table = hvalue(step->dst);
+      if (step->receiver != table) bindfield(L, step, table, tsvalue(step->left));
+      if (step->cell != NULL) {
+        __atomic_store_n(&step->cell->i, ivalue(step->right), __ATOMIC_RELAXED);
+        return 1;
+      }
+      return luaH_trylocalscalarfield(L, table, tsvalue(step->left), step->right);
+    }
     default: break;
   }
   if (!ttisinteger(step->left) ||
@@ -168,7 +216,7 @@ unsigned luaJ_fieldloop (LuaLoopFrame *frame) {
       L->poll_remaining > plan.bound; iteration++) {
     unsigned i;
     for (i = 0; i < plan.count; i++) {
-      const FieldLoopStep *step = &plan.steps[i];
+      FieldLoopStep *step = &plan.steps[i];
       if (!runfieldstep(L, step)) {
         resume = step->offset;
         goto done;

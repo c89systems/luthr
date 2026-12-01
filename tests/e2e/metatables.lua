@@ -455,4 +455,40 @@ do
   local done,total,last=coroutine.resume(co)
   assert(done and total==500*501 and last==500)
 end
+
+do
+  local function multiply(row,key)
+    assert(key=='total')
+    return row.value*2
+  end
+  local function offset(row,key)
+    assert(key=='total')
+    return row.value+5
+  end
+  local first=setmetatable({value=0},{__index=multiply})
+  local second=setmetatable({value=0},{__index=offset})
+  first.next,second.next=second,first
+  local function sum(row,n)
+    local total=0
+    for i=1,n do
+      row.value=i
+      total=total+row.total
+      row=row.next
+    end
+    return total,row
+  end
+  local total,last=sum(first,512)
+  assert(total==256*(3*256+6) and last==first)
+  assert(first.value==511 and second.value==512)
+
+  local calls=0
+  getmetatable(second).__index=function(row,key)
+    assert(key=='total' and row.value==2*calls+2)
+    calls=calls+1
+    return -row.value
+  end
+  total,last=sum(first,512)
+  assert(total==256*255 and last==first and calls==256)
+  assert(first.value==511 and second.value==512)
+end
 print('metatables: hits, misses, writes, replacement, cache, GC, mixed keys, self/pair ownership, errors passed')

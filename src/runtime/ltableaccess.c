@@ -498,6 +498,17 @@ int luaH_trysetfield (lua_State *L, Table *table, const TValue *key, TValue *val
 }
 
 #if LUA_PORTABLE_INTEGER_LOOPS
+/* A bounded call can retain this cell while it permits only integer stores
+** to existing fields and cannot run user code or reach a safepoint. */
+Value *luaH_localintegerfield (lua_State *L, Table *table, TString *name) {
+  LocalField field;
+  Value *payload;
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return NULL;
+  payload = localshortfield(table, name, &field);
+  return payload != NULL && field.tag == LUA_VNUMINT ? payload : NULL;
+}
+
 int luaH_trylocalscalarfield (lua_State *L, Table *table, TString *name,
                               const TValue *value) {
   return __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == cast(uintptr_t, L) &&
