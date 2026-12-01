@@ -81,8 +81,18 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
 
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
+#if LUA_NATIVE_RESULT_VIEW
+  if (slot < LUA_NATIVE_ARGUMENTS)
+    return __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
+  if (idx == -1) {
+    uint64_t result = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+    if (result > UINT32_MAX) return result;
+  }
+  return 0;
+#else
   return slot < LUA_NATIVE_ARGUMENTS
     ? __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE) : 0;
+#endif
 }
 
 l_sinline int luaX_argumenttag (uint64_t argument) {
@@ -164,7 +174,7 @@ l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requ
 
 l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requests) {
   void *carrier;
-  unsigned state;
+  LuaNativeState state;
   if (!luaX_boundedstackready(L, requests)) return 0;
   /* If the ordinary claim preceded publication the full installer must
   ** join it. A claim observing the subsequent gate release sees the
@@ -172,12 +182,16 @@ l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requ
   carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_ACQUIRE);
   if (carrier == NULL) return 1;
   if (!luaX_isnativecarrier(carrier)) return 0;
-  /* The current carrier owns both this ticket and the published view.
+  /* The current carrier owns this ticket and the published observations.
   ** A full borrower joins the ticket before changing either. */
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
   if (state > LUA_NATIVE_BUSY)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
+#if LUA_NATIVE_RESULT_VIEW
+  return state == LUA_NATIVE_FRESH_STRING ? 1 | LUA_NATIVE_FRESH_STRING : 1;
+#else
   return 1 | (state & LUA_NATIVE_FRESH_STRING);
+#endif
 }
 
 /* Only the holder of a stack ticket can publish its storage epoch. */

@@ -60,6 +60,39 @@ static int exercise_stack(lua_State *L) {
   return native_binding(L);
 }
 
+static int exercise_result(lua_State *L) {
+  const char expected[] =
+      "a long immutable string returned from a Lua callback";
+  unsigned i;
+  for (i = 0; i < 256; ++i) {
+    size_t size;
+    const char *result;
+    lua_pushvalue(L, 1);
+    lua_pushboolean(L, (i & 3) != 0);
+    lua_call(L, 1, 1);
+    if ((i & 3) == 0) {
+      if (!lua_isnil(L, -1))
+        return luaL_error(L, "expected nil callback result");
+    } else {
+      if ((i & 15) == 1)
+        lua_gc(L, LUA_GCCOLLECT);
+      if (lua_type(L, -1) != LUA_TSTRING)
+        return luaL_error(L, "expected string callback result");
+      result = lua_tolstring(L, -1, &size);
+      if (result == NULL || size != sizeof(expected) - 1 ||
+          memcmp(result, expected, size) != 0)
+        return luaL_error(L, "invalid string callback result");
+    }
+    lua_pushinteger(L, 42);
+    if (lua_type(L, -1) != LUA_TNUMBER || lua_tointeger(L, -1) != 42)
+      return luaL_error(L, "appending left a stale callback observation");
+    lua_pop(L, 2);
+    if (lua_type(L, -1) != LUA_TFUNCTION || lua_gettop(L) != 1)
+      return luaL_error(L, "popping left a stale callback observation");
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   luthr_lua_scheduler *scheduler;
@@ -67,12 +100,18 @@ int main(int argc, char **argv) {
   luthr_lua_task_result result;
   luthr_lua_scheduler_config config = {0};
   luthr_lua_task_options options = {0};
-  const unsigned char source[] = "return native_binding(41, stack_marker)";
+  const unsigned char source[] =
+      "if exercise_result then "
+      "local text = 'a long immutable string returned from a Lua callback'; "
+      "exercise_result(function(present) if present then return text end end) "
+      "end; return native_binding(41, stack_marker)";
   lua_CFunction binding = native_binding;
   if (L == NULL)
     return 1;
   if (argc == 2) {
     binding = exercise_stack;
+    lua_pushcfunction(L, exercise_result);
+    lua_setglobal(L, "exercise_result");
     if (strcmp(argv[1], "generational") == 0)
       lua_gc(L, LUA_GCGEN);
     else if (strcmp(argv[1], "incremental") != 0) {
