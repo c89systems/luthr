@@ -11,6 +11,8 @@
 #if LUA_PORTABLE_INTEGER_LOOPS
 enum { INTEGER_LOOP_REGISTERS = 32, INTEGER_LOOP_OPS = 8,
        INTEGER_LOOP_BATCH = 128 };
+_Static_assert(INTEGER_LOOP_OPS <= LUA_MINSTACK,
+               "bounded yields must fit the wrapper's reserved space");
 
 typedef struct IntegerLoopOp {
   OpCode code;

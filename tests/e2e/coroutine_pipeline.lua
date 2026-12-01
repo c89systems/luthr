@@ -132,4 +132,25 @@ for i = 480, -480, -2 do
 end
 assert(next_value() == nil and observed_hooks > 0)
 
+local bounded = coroutine.wrap(function()
+  for i = 1, 200 do coroutine.yield(i, i, 17) end
+end)
+local wrapper_hooks = 0
+for i = 1, 200 do
+  if i == 100 then
+    debug.sethook(function()
+      if debug.getinfo(2, "f").func == bounded then wrapper_hooks = wrapper_hooks + 1 end
+    end, "cr")
+  end
+  if i == 50 then
+    local results = table.pack(bounded())
+    assert(results.n == 3 and results[1] == i and results[2] == i and results[3] == 17)
+  else
+    local a, b, c, d = bounded("ignored", {}, nil)
+    assert(a == i and b == i and c == 17 and d == nil)
+  end
+  if i == 100 then debug.sethook() end
+end
+assert(select('#', bounded()) == 0 and wrapper_hooks == 2)
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')

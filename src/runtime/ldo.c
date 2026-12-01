@@ -56,6 +56,7 @@
 */
 #if !defined(luai_userstateresume)
 #define luai_userstateresume(L,n)	((void)L)
+#define LUA_DEFAULT_USERSTATERESUME
 #endif
 
 #if !defined(luai_userstateyield)
@@ -852,7 +853,15 @@ int luaD_precallC (lua_State *L, StkId func,
 #if !defined(HARDSTACKTESTS)
   n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
-  else if (managed && f == luaB_auxwrap) n = luaB_tryauxwrap(L, func, status);
+  else if (managed && f == luaB_auxwrap) {
+    n = luaB_tryauxwrap(L, func, status);
+#if LUA_PORTABLE_INTEGER_LOOPS
+    if (n >= 0 && isLuacode(L->ci)) {
+      checkreturn(L);
+      goto finished;
+    }
+#endif
+  }
   else if (managed && f == luaB_require && !capturesfrom(L, func)) {
     n = luaB_tryrequire(L, func, status);
     if (n == LUA_REQUIRE_HIT) {
@@ -1876,7 +1885,7 @@ static int tryresumeyield (lua_State *L) {
   CallInfo *caller;
   NativeStackContext *context;
   LuaExecution *execution;
-  if (!L->resume_with_parent || ci->callstatus != (CIST_C | 1) ||
+  if (ci->callstatus != (CIST_C | 1) ||
       ci->u.c.k != NULL || !yieldable(L) || gethookmask(L) ||
       L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
       luaW_ownsheap(L) || !checktag(s2v(ci->func.p), LUA_VBCF) ||
@@ -1891,6 +1900,46 @@ static int tryresumeyield (lua_State *L) {
       luaD_nativeposition() <= luaD_nativelimit(context))
     return 0;
   return luaJ_resumeyield(L, ci);
+}
+#endif
+
+#if LUA_PORTABLE_INTEGER_LOOPS
+/* The caller holds both gates. This bounded resume cannot drop them,
+** publish collectable results or run code that observes a wrapper frame. */
+int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
+                         unsigned status) {
+#if defined(LUA_DEFAULT_USERSTATERESUME) && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
+  l_uint32 calls = getCcalls(L), previous_calls;
+  StkId results;
+  int i, count, wanted = get_nresults(status);
+  lua_assert(L->stack_peer == co && co->stack_peer == L);
+  if (co->status != LUA_YIELD || co->task_owner != NULL ||
+      co->resume_active || co->close_active || co->callback_active ||
+      __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL ||
+      calls >= LUAI_MAXCCALLS || L->ci->u.l.trap || gethookmask(L) ||
+      L->policy != NULL || luaTK_hasstops(L) || capturesfrom(L, func) ||
+      co->stack_last.p - co->top.p <= nargs ||
+      (wanted >= 0 && wanted > L->ci->top.p - func))
+    return -1;
+  previous_calls = co->nCcalls;
+  co->nCcalls = calls + 1;
+  if (!tryresumeyield(co)) {
+    co->nCcalls = previous_calls;
+    return -1;
+  }
+  count = co->ci->u2.nyield;
+  results = co->top.p - count;
+  if (wanted == LUA_MULTRET) wanted = count;
+  for (i = 0; i < count && i < wanted; i++)
+    setobjs2s(L, func + i, results + i);
+  for (; i < wanted; i++) setnilvalue2s(func + i);
+  L->top.p = func + wanted;
+  co->top.p = results;
+  return count;
+#else
+  UNUSED(L); UNUSED(co); UNUSED(func); UNUSED(nargs); UNUSED(status);
+  return -1;
+#endif
 }
 #endif
 
@@ -1932,7 +1981,7 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
   luai_userstateresume(L, nargs);
   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
-  if (L->status == LUA_YIELD && tryresumeyield(L)) {
+  if (L->status == LUA_YIELD && L->resume_with_parent && tryresumeyield(L)) {
     *nresults = L->ci->u2.nyield;
     L->resume_active = 0;
     return LUA_YIELD;
