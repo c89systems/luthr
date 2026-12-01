@@ -127,8 +127,7 @@ if(LUTHR_TARGET STREQUAL "armhf-linux-gnu")
 endif()
 add_library(luthr_lua_objects OBJECT ${lua_sources}
   "src/runtime/lcontext_${luthr_context}.S")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-   (LUTHR_ARCH STREQUAL "aarch64" OR LUTHR_ARCH STREQUAL "armhf"))
+if(LUTHR_ARCH STREQUAL "aarch64" OR LUTHR_ARCH STREQUAL "armhf")
   target_sources(luthr_lua_objects PRIVATE src/runtime/ljit_fields.c)
 endif()
 if(LUTHR_ARCH STREQUAL "x86_64")

@@ -498,7 +498,7 @@ int luaH_trysetfield (lua_State *L, Table *table, const TValue *key, TValue *val
   return luaH_tryset(L, table, key, value, raw);
 }
 
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_FIELD_LOOPS
 /* A bounded call can retain this cell while it permits only integer stores
 ** to existing fields and cannot run user code or reach a safepoint. */
 Value *luaH_localintegerfield (lua_State *L, Table *table, TString *name) {

@@ -412,7 +412,7 @@ void luaT_getvarargs (lua_State *L, CallInfo *ci, StkId where, int wanted,
     setnilvalue2s(where + i);
 }
 
-#if LUA_PORTABLE_INTEGER_LOOPS && !defined(HARDSTACKTESTS)
+#if LUA_PORTABLE_FIELD_LOOPS && !defined(HARDSTACKTESTS)
 int luaT_tryTMres (lua_State *L, const TValue *f, const TValue *p1,
                     const TValue *p2, StkId res) {
   return ttisLclosure(f) && trymethod(L, clLvalue(f), p1, p2, res);

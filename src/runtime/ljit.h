@@ -41,6 +41,11 @@ enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts 
 #endif
 #define LUA_PORTABLE_NUMERIC_LOOPS \
   (LUA_PORTABLE_INTEGER_LOOPS || LUA_PORTABLE_FLOAT_LOOPS)
+#if defined(__aarch64__) || defined(__arm__)
+#define LUA_PORTABLE_FIELD_LOOPS 1
+#else
+#define LUA_PORTABLE_FIELD_LOOPS 0
+#endif
 #if defined(__arm__) || defined(__APPLE__)
 #define LUA_PORTABLE_CALLBACKS 1
 #else
@@ -71,14 +76,16 @@ LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_captureloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_captureloop (LuaLoopFrame *);
 #endif
-LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
-LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
 LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
                                              const Instruction *call,
                                              CClosure *closure);
 LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
 LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
+#endif
+#if LUA_PORTABLE_FIELD_LOOPS
+LUAI_FUNC int luaJ_fieldloopvalid (const Instruction *, unsigned);
+LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 #endif
 
 struct LuaRecordFill;

@@ -371,8 +371,12 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
     if (!NATIVE_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
+#if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
 #if LUA_PORTABLE_NUMERIC_LOOPS
       *flags = luaJ_numericloopflags(p, p->code + start, span);
+#else
+      *flags = 0;
+#endif
 #if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__) && !defined(HARDMEMTESTS)
       if (*flags == 0 && first == OP_NEWTABLE &&
@@ -385,6 +389,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           luaJ_captureloopvalid(p, p->code + start, span))
         *flags = LUA_LOOP_CAPTURE;
 #endif
+#endif
+#if LUA_PORTABLE_FIELD_LOOPS
       if (*flags == 0 && fields && luaJ_fieldloopvalid(p->code + start, span))
         *flags = LUA_LOOP_FIELDS;
 #endif
@@ -618,23 +624,23 @@ void luaJ_lower (lua_State *L, Proto *p) {
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
-#if LUA_PORTABLE_NUMERIC_LOOPS
+#if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
     if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
 #if LUA_PORTABLE_FLOAT_PLAN
       if (!luaJ_bindnumeric(L, p, &sites[count - 1])) continue;
-#else
+#elif LUA_PORTABLE_NUMERIC_LOOPS
       sites[count - 1].entry = cast(uintptr_t, luaJ_numericloop);
 #endif
     }
-#if LUA_PORTABLE_INTEGER_LOOPS
+#if LUA_PORTABLE_FIELD_LOOPS
     else if (flags == LUA_LOOP_FIELDS)
       sites[count - 1].entry = cast(uintptr_t, luaJ_fieldloop);
-#if defined(__arm__)
+#endif
+#if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
     else if (flags == LUA_LOOP_LITERAL)
       sites[count - 1].entry = cast(uintptr_t, luaJ_literalloop);
     else if (flags == LUA_LOOP_CAPTURE)
       sites[count - 1].entry = cast(uintptr_t, luaJ_captureloop);
-#endif
 #endif
 #endif
     p->dispatch[start].opcode = dispatch;
