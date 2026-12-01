@@ -125,7 +125,7 @@ jobs:
             --volume "$PWD:/src" --workdir /src --env TARGET --env BUILD_DIR \
             luthr-linux-diagnostics bash -euc '
               probe="$PWD/$BUILD_DIR/armv8-probe"
-              CFLAGS="-g1 -march=armv8-a" make configure TARGET="$TARGET" CONFIG=Release \
+              CFLAGS="-g1 -march=armv8-a -mfpu=vfpv3-d16" make configure TARGET="$TARGET" CONFIG=Release \
                 TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake" \
                 BUILD_DIR="$probe" BUILD_TESTING=OFF
               cmake --build "$probe" --target luthr_shared --parallel 3
