@@ -29,7 +29,7 @@ jobs:
           - arch: armhf
             platform: linux/arm/v7
           - libc: gnu
-            image: gcc:13.5.0-bookworm@sha256:6b7aa27743857764f28ca2b8f85f197268f9e50dbd72da08da2e427c1dd2273b
+            image: gcc:15.3.0-trixie@sha256:169ad652c36ea40af75d6a66682f527dbf0ad02982295d0a8c76f2ee803efeae
           - libc: musl
             image: alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
     defaults:

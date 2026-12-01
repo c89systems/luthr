@@ -19,32 +19,44 @@ sample_benchmark() {
   while IFS= read -r object; do
     if [[ -f $object ]]; then
       awk -F '\t' -v path="$object" '$1 == path { print $2 }' "$profile.pcs" |
-        addr2line -f -e "$object" |
+        addr2line -a -f -i -e "$object" |
         awk -v file="${object##*/}" '
-          NR % 2 == 1 { symbol = $0; next }
-          { printf "%s\t%s\t%s\n", file, symbol, $0 }
+          function emit() {
+            if (inner != "") printf "%s\t%s\t%s\t%s\n", file, inner, source, outer
+          }
+          /^0x[[:xdigit:]]+$/ { emit(); inner = ""; function_line = 1; next }
+          function_line { outer = $0; function_line = 0; next }
+          { if (inner == "") { inner = outer; source = $0 }; function_line = 1 }
+          END { emit() }
         '
     else
-      awk -F '\t' -v path="$object" '$1 == path { print path "\t-\t??:0" }' \
+      awk -F '\t' -v path="$object" '$1 == path { print path "\t-\t??:0\t-" }' \
         "$profile.pcs"
     fi
   done < <(cut -f 1 "$profile.pcs" | sort -u) > "$profile.locations"
   cut -f 1,2 "$profile.locations" | sort | uniq -c | sort -nr > "$profile.txt"
-  awk -F '\t' '$3 !~ /^\?\?:/' "$profile.locations" |
+  awk -F '\t' '$3 !~ /^\?\?:/ { print $1 "\t" $2 "\t" $3 }' "$profile.locations" |
     sort | uniq -c | sort -nr > "$profile.lines.txt"
+  cut -f 1,2,4 "$profile.locations" | sort | uniq -c | sort -nr > "$profile.calls.txt"
   printf '\n%s CPU samples\n' "${profile##*/}"
   sed -n '1,20p' "$profile.txt"
   if [[ -s $profile.lines.txt ]]; then
     printf '\n%s CPU samples by source line\n' "${profile##*/}"
     sed -n '1,15p' "$profile.lines.txt"
   fi
+  printf '\n%s CPU samples by inline function and enclosing symbol\n' "${profile##*/}"
+  sed -n '1,15p' "$profile.calls.txt"
 }
 
-for workload in floating_point closures metamethods coroutines native_callbacks streaming; do
+workloads=(floating_point closures metamethods coroutines native_callbacks streaming)
+if [[ ${build_dir##*/} == armhf-* ]]; then workloads+=(module_loading); fi
+for workload in "${workloads[@]}"; do
+  repetitions=4096
+  if [[ $workload == module_loading ]]; then repetitions=1024; fi
   for runtime in upstream luthr; do
     sample_benchmark "$profile_dir/$workload-$runtime" \
       "$build_dir/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
-      "$build_dir/tests/e2e" "$workload" generational 1 0 1 4096
+      "$build_dir/tests/e2e" "$workload" generational 1 0 1 "$repetitions"
   done
 done
 
