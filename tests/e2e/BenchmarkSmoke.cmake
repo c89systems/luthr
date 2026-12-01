@@ -1,4 +1,11 @@
 include("${CMAKE_CURRENT_LIST_DIR}/BenchmarkLua.cmake")
+benchmark_paired_ratio("110;220;900;440;550" "100;200;300;400;500" paired_ratio)
+benchmark_paired_ratio("1250000000" "1000000000" at_limit)
+benchmark_paired_ratio("1250000001" "1000000000" over_limit)
+if(NOT paired_ratio EQUAL 1100000 OR NOT at_limit EQUAL 1250000 OR
+    NOT over_limit EQUAL 1250001)
+  message(FATAL_ERROR "Paired measurements lost sample order or the wall-time limit")
+endif()
 file(WRITE "${output_dir}/host.lua"
   "assert(arg[1]=='host-argument'); local t={}; for i=1,64 do t['field-'..i]=i end; for k in pairs(t) do print(k) end\n")
 set(reference_order "")
