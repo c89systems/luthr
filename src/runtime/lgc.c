@@ -736,9 +736,10 @@ l_sinline int leaflayout (global_State *g, Table *table, LuaRecordShape *shape) 
 }
 
 l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
-                         lu_byte expected) {
+                         lu_byte expected, int promotable) {
   lu_byte next = luaC_stamp(state, expected);
-  int promote = (state & LUA_MARK_YOUNG) && (next & AGEBITS) == G_SURVIVAL;
+  int promote = promotable && (state & LUA_MARK_YOUNG) &&
+                (next & AGEBITS) == G_SURVIVAL;
   /* Publish the old age with the mark. A concurrent young-edge store
   ** either dirties the survivor first or remembers the new old owner. */
   if (promote) next = cast_byte((next & ~AGEBITS) | G_OLD);
@@ -749,18 +750,32 @@ l_sinline int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
   return 1;
 }
 
-/* Validate an empty or inline scalar table before marking it as a leaf.
-** Mutation shades new edges, and the age exchange orders the surviving
-** table against young-edge stores. Pending sharing links still need a scan. */
+/* Scalar records have one outgoing layout edge and no collectable values.
+** Their layout and value stores shade both sides of any change during the
+** trace. When validation succeeds, stamp the row without first queuing it. */
 l_sinline int markscalar (LuaTraceWork *work, Table *table, unsigned state,
-                          lu_byte marked) {
+                          lu_byte marked, LuaRecordShape *shape) {
   uint64_t sequence, mode;
   uintptr_t image;
+  Node *nodes;
   if (marked & bit2mask(QUEUEDBIT, FINALIZEDBIT)) return 0;
   sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  if ((sequence & (1 | LUA_TABLE_SPLIT_VALUES)) ||
-      __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode ||
-      __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
+  if (sequence & (1 | LUA_TABLE_SPLIT_VALUES)) return 0;
+  nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if (nodes != &luaH_dummynode) {
+    LuaRecordShape keys;
+    int promotable;
+    if (luaH_recordshape(nodes) == 0 || !leaflayout(work->global, table, &keys) ||
+        keys == 0) return 0;
+    /* A survivor whose sole edge already leads to old storage does not
+    ** need a later generational scan to classify that edge. */
+    promotable = (state & LUA_MARK_YOUNG) && (marked & AGEBITS) == G_SURVIVAL &&
+                 isold(luaH_recordobject(keys));
+    if (!stampleaf(work, table, state, marked, promotable)) return 0;
+    *shape = keys;
+    return 1;
+  }
+  if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
     return 0;
   image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
@@ -775,13 +790,13 @@ l_sinline int markscalar (LuaTraceWork *work, Table *table, unsigned state,
   if ((luaC_weakvalid(work->global, mode) && luaC_weakmode(mode) != 0) ||
       !luaH_samelayout(table, sequence))
     return 0;
-  return stampleaf(work, table, state, marked);
+  return stampleaf(work, table, state, marked, 1);
 }
 
 static void markwork (LuaTraceWork *work, GCObject *object) {
   unsigned state = luaC_markstate(work->global);
   lu_byte marked;
-  LuaRecordShape keys;
+  LuaRecordShape keys = 0;
   if (luaC_taskobject(object)) return;
   marked = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
   if (marked == LUA_TASK_PAGE_MARK) {
@@ -790,7 +805,11 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
   }
   if (!luaC_unmarked(state, marked)) return;
   if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
-      markscalar(work, gco2t(object), state, marked)) {
+      markscalar(work, gco2t(object), state, marked, &keys)) {
+    if (keys != 0 && keys != work->record_shape) {
+      markwork(work, luaH_recordobject(keys));
+      work->record_shape = keys;
+    }
     work->claims++;
     work->marked += sizeof(Table) + luaH_inlinebytes(gco2t(object));
     return;

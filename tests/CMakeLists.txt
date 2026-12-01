@@ -499,7 +499,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-foreach(case IN ITEMS remember cards promotion)
+foreach(case IN ITEMS remember cards promotion leaf_record)
   add_test(NAME gc_table_scan_${case}_generational
     COMMAND gc_table_scan_test ${case}_generational)
   set_tests_properties(gc_table_scan_${case}_generational PROPERTIES

@@ -28,7 +28,7 @@ static struct {
   GCObject *child, *removed;
   int index, armed, entered, release, written, relocate, pause, pause_release,
       remember, first_write, fields, record, list, cards, scalar_cards,
-      promotion, leaf, leaf_survivor;
+      promotion, leaf, leaf_survivor, leaf_record;
   int retirement, drained;
   uint64_t initial_layout;
   unsigned chunks;
@@ -211,7 +211,10 @@ static void *write_values(void *unused) {
     lua_newtable(L);
     lua_pushinteger(L, 88);
     lua_rawseti(L, -2, 1);
-    lua_rawseti(L, -2, 1);
+    if (probe.leaf_record)
+      lua_setfield(L, -2, "value");
+    else
+      lua_rawseti(L, -2, 1);
     lua_pop(L, 1);
   } else if (probe.retirement) {
     lua_lock(L);
@@ -330,7 +333,9 @@ int main(int argc, char **argv) {
   probe.scalar_cards = strncmp(argv[1], "scalar_cards_", 13) == 0;
   probe.promotion = strcmp(argv[1], "promotion_generational") == 0;
   probe.leaf = strncmp(argv[1], "leaf_", 5) == 0;
-  probe.leaf_survivor = strcmp(argv[1], "leaf_generational") == 0;
+  probe.leaf_record = strcmp(argv[1], "leaf_record_generational") == 0;
+  probe.leaf_survivor =
+      probe.leaf_record || strcmp(argv[1], "leaf_generational") == 0;
   probe.first_write = strncmp(argv[1], "first_write", 11) == 0;
   probe.record = strncmp(argv[1], "record_", 7) == 0;
   probe.fields = probe.record || strncmp(argv[1], "fields", 6) == 0;
@@ -378,11 +383,26 @@ int main(int argc, char **argv) {
       lua_rawset(L, 3);
     }
   } else if (probe.leaf) {
-    lua_newtable(L);
-    probe.child = (GCObject *)lua_topointer(L, -1);
-    if (probe.leaf_survivor) {
-      lua_pushinteger(L, 17);
-      lua_rawseti(L, -2, 1);
+    if (probe.leaf_record) {
+      LuaRecordShape keys;
+      require(luaL_loadstring(L, "return {value=17, other=18}") == LUA_OK);
+      lua_pushvalue(L, -1);
+      require(lua_pcall(L, 0, 1, 0) == LUA_OK);
+      lua_pop(L, 1);
+      /* Retain the constructor while its descriptor becomes old. The fresh
+       * instance must use that same descriptor. */
+      lua_gc(L, LUA_GCCOLLECT);
+      require(lua_pcall(L, 0, 1, 0) == LUA_OK);
+      probe.child = (GCObject *)lua_topointer(L, -1);
+      keys = luaH_recordshape(gco2t(probe.child)->node);
+      require(keys != 0 && isold(luaH_recordobject(keys)));
+    } else {
+      lua_newtable(L);
+      probe.child = (GCObject *)lua_topointer(L, -1);
+      if (probe.leaf_survivor) {
+        lua_pushinteger(L, 17);
+        lua_rawseti(L, -2, 1);
+      }
     }
     lua_rawseti(L, 3, 1);
   } else if (probe.promotion) {
@@ -569,7 +589,13 @@ int main(int argc, char **argv) {
   }
   if (probe.leaf) {
     require(lua_rawgeti(probe.writer, probe.index, 1) == LUA_TTABLE);
-    require(lua_rawgeti(probe.writer, -1, 1) == LUA_TTABLE);
+    if (probe.leaf_record) {
+      require(lua_getfield(probe.writer, -1, "other") == LUA_TNUMBER);
+      require(lua_tointeger(probe.writer, -1) == 18);
+      lua_pop(probe.writer, 1);
+      require(lua_getfield(probe.writer, -1, "value") == LUA_TTABLE);
+    } else
+      require(lua_rawgeti(probe.writer, -1, 1) == LUA_TTABLE);
     require(lua_rawgeti(probe.writer, -1, 1) == LUA_TNUMBER);
     require(lua_tointeger(probe.writer, -1) == 88);
   } else if (probe.first_write) {
