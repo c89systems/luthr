@@ -350,7 +350,8 @@ OP_EXTRAARG/*	Ax	extra (larger) argument for previous opcode	*/
 
 #define NUM_OPCODES	((int)(OP_EXTRAARG) + 1)
 
-#if defined(__linux__) && defined(__arm__) && !defined(HARDSTACKTESTS)
+#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__)) && \
+    !defined(HARDSTACKTESTS)
 #define LUA_DATE_PROJECTION 1
 #else
 #define LUA_DATE_PROJECTION 0
