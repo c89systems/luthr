@@ -2,8 +2,6 @@ Luthr notices
 =============
 
 LICENSE contains the MIT license for Luthr and its C89 Systems AB changes.
-The C89 embedding facade includes code extracted from the C89 Systems cpkt
-Lua runtime at revision f51ceac900ac39db63a018576c5329a2b2244e5c.
 
 Lua 5.5.1
 ---------
