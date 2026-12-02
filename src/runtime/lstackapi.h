@@ -57,10 +57,7 @@ LUAI_FUNC void luaX_releasevalues (lua_State *L, uintptr_t owner);
 /* The high six bits contain the Lua variant tag plus one. The remaining
 ** bits hold a string address and length, an inline integer or a userdata
 ** address. Zero is unavailable. Borrowers still need a live stack value. */
-enum {
-  LUA_ARGUMENT_LENGTH_SHIFT = 48,
-  LUA_ARGUMENT_TAG_SHIFT = 58
-};
+enum { LUA_ARGUMENT_LENGTH_SHIFT = 48 };
 
 #define LUA_ARGUMENT_TAG(tag) (cast(uint64_t, (tag) + 1) << LUA_ARGUMENT_TAG_SHIFT)
 #define LUA_ARGUMENT_ADDRESS ((UINT64_C(1) << LUA_ARGUMENT_LENGTH_SHIFT) - 1)
@@ -94,7 +91,7 @@ l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
         return result;
     }
 #else
-    if (state > UINT32_MAX) return state;
+    if (state > UINT32_MAX && !luaX_nativestorage(state)) return state;
 #endif
   }
   return 0;
@@ -194,6 +191,7 @@ l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requ
   /* The current carrier owns this ticket and the published observations.
   ** A full borrower joins the ticket before changing either. */
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
+  lua_assert(!luaX_nativestorage(state));
   if (state > LUA_NATIVE_BUSY)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
 #if LUA_NATIVE_RESULT_VIEW
@@ -203,34 +201,29 @@ l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requ
 #endif
 }
 
-/* Only the holder of a stack ticket can publish its storage epoch. */
-l_sinline LUA_ARM_INLINE void luaX_publishsharedread (LuaStackGate *gate, uint64_t epoch) {
-  LuaStackWord ticket = LUA_GATE_SHARED_READ;
+/* ARMhf readers use a native-width claim. A reclamation batch closes
+** admission and observes those claims before freeing any shared buffers. */
+l_sinline LuaStackWord sharedticket (LuaWorldControl control) {
 #if UINTPTR_MAX == UINT32_MAX
-  if (gate->storage_epoch != epoch)
-    __atomic_store_n(&gate->storage_epoch, epoch, __ATOMIC_RELEASE);
+  UNUSED(control);
+  return LUA_GATE_SHARED_READ;
 #else
-  ticket |= epoch;
+  return luaW_epoch(control) | LUA_GATE_SHARED_READ;
 #endif
-  __atomic_store_n(&gate->values, ticket, __ATOMIC_SEQ_CST);
 }
 
-/* Upgrade a stack-only claim before loading table storage. A withdrawing
-** layout either joins the announced epoch or precedes the recheck. */
+/* Publish the upgrade before rechecking requests and reading table storage. */
 l_sinline LUA_ARM_INLINE int luaX_retainstorage (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
   LuaWorld *world = &G(L)->world;
   LuaWorldControl control = luaW_control(world);
   lua_assert(__atomic_load_n(&gate->values, __ATOMIC_RELAXED) == LUA_GATE_VALUES);
-  requests |= LUA_WORLD_STORAGE_WAIT;
+  requests |= LUA_WORLD_STORAGE_CLOSED;
   if (control & requests) return 0;
-  luaX_publishsharedread(gate, luaW_epochat(world, control));
+  __atomic_store_n(&gate->values, sharedticket(control), __ATOMIC_SEQ_CST);
   /* The existing values ticket has already validated the carrier. A full
   ** gate must join that ticket before installing another activation. */
-  if (luaX_boundedstackready(L, requests)) {
-    luaW_acquireepoch(world);
-    return 1;
-  }
+  if (luaX_boundedstackready(L, requests)) return 1;
   __atomic_store_n(&gate->values, LUA_GATE_VALUES, __ATOMIC_RELEASE);
   return 0;
 }
@@ -275,27 +268,17 @@ l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
   luaX_releaseread(L, 0);
 }
 
-/* Publish the epoch with the stack claim, then acquire the current epoch
-** before loading a layout. A reclaimer either sees the earlier ticket
-** or its replacement preceded the final epoch acquisition. */
+/* A reader publishes its claim before checking whether admission is closed.
+** A reclaimer either sees that claim or orders the reader after withdrawal. */
 l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
   LuaWorldControl control;
   if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
       ~LUA_GATE_OFFER_MASK) return 0;
   control = luaW_control(&G(L)->world);
-  requests |= LUA_WORLD_STORAGE_WAIT;
+  requests |= LUA_WORLD_STORAGE_CLOSED;
   if (control & requests) return 0;
-#if UINTPTR_MAX == UINT32_MAX
-  if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
-  luaX_publishsharedread(&L->stack_gate, luaW_epochat(&G(L)->world, control));
-#else
-  if (!luaX_claimvalues(&L->stack_gate,
-                        luaW_epoch(control) | LUA_GATE_SHARED_READ)) return 0;
-#endif
-  if (l_likely(luaX_boundedready(L, requests))) {
-    luaW_acquireepoch(&G(L)->world);
-    return 1;
-  }
+  if (!luaX_claimvalues(&L->stack_gate, sharedticket(control))) return 0;
+  if (l_likely(luaX_boundedready(L, requests))) return 1;
   luaX_leavesharedread(L);
   return 0;
 }
@@ -304,12 +287,44 @@ l_sinline int luaX_trysharedread (lua_State *L) {
   return luaX_trysharedaccess(L, 0);
 }
 
+#if LUA_CARRIER_STORAGE && LUA_NATIVE_RESULT_VIEW
+_Static_assert((UINT64_C(1) << LUA_NATIVE_STORAGE_EPOCH_SHIFT) ==
+               LUA_WORLD_EPOCH_STEP, "native storage epoch width");
+_Static_assert(novariant((LUA_NATIVE_STORAGE_TAG >> LUA_ARGUMENT_TAG_SHIFT) - 1) >=
+               LUA_NUMTYPES, "native storage tag is outside public values");
+#endif
+
+#if LUA_CARRIER_STORAGE
+/* The publishing carrier owns native_state. Stack borrowers already join
+** that field. Publish the storage claim there before checking requests. */
+l_sinline LUA_ARM_INLINE int luaX_claimcarrierstorage (lua_State *L, unsigned requests) {
+  LuaWorldControl control = luaW_control(&G(L)->world);
+  LuaStackGate *gate = &L->stack_gate;
+  LuaNativeState claim;
+  lua_assert(!luaX_nativebusy(__atomic_load_n(&gate->native_state,
+                                               __ATOMIC_RELAXED)));
+  requests |= LUA_WORLD_STORAGE_CLOSED;
+  if (control & requests) return 0;
+  claim = LUA_NATIVE_STORAGE_TAG;
+#if LUA_NATIVE_RESULT_VIEW
+  claim |= luaW_epoch(control) >> LUA_NATIVE_STORAGE_EPOCH_SHIFT;
+#endif
+  __atomic_store_n(&gate->native_state, claim, __ATOMIC_SEQ_CST);
+  if (luaX_boundedstackready(L, requests)) return 1;
+  __atomic_store_n(&gate->native_state, 0, __ATOMIC_RELEASE);
+  return 0;
+}
+#endif
+
 l_sinline int luaX_tryunmarked (lua_State *L) {
   return luaX_tryboundedscope(L, LUA_MARK_ACTIVE);
 }
 
 /* Foreign borrowers close the full gate and fence before joining the
 ** preferred carrier's short stack claim. */
+#if LUA_NATIVE_RESULT_VIEW && defined(__linux__)
+__attribute__((always_inline))
+#endif
 l_sinline LUA_ARM_INLINE int luaX_claimnativevalues (lua_State *L, unsigned requests) {
   LuaStackGate *gate = &L->stack_gate;
 #if defined(__APPLE__)
@@ -330,9 +345,22 @@ l_sinline LUA_ARM_INLINE int luaX_trycarrier (lua_State *L, unsigned requests) {
 }
 
 /* Reading the frame and appending to it leave the observed slots intact. */
+#if LUA_NATIVE_RESULT_VIEW && defined(__linux__)
+__attribute__((always_inline))
+#endif
 l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
   LuaStackGate *gate = &L->stack_gate;
   void *carrier;
+#if LUA_CARRIER_STORAGE
+  if (!stackonly) return luaX_valueenterslow(L, 0);
+  carrier = luaX_nativecarrier(gate, __ATOMIC_RELAXED);
+  /* The carrier checks the gate after publishing its short claim. */
+  if (luaX_isnativecarrier(carrier) && luaX_claimnativevalues(L, 0))
+    return LUA_VALUE_NATIVE;
+  if (l_unlikely(__atomic_load_n(&gate->word, __ATOMIC_RELAXED) & ~LUA_GATE_OFFER_MASK))
+    return luaX_valueenterslow(L, 0);
+  if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;
+#else
   if (!stackonly || l_unlikely(__atomic_load_n(&gate->word,
                            __ATOMIC_RELAXED) & ~LUA_GATE_OFFER_MASK))
     return luaX_valueenterslow(L, 0);
@@ -341,6 +369,7 @@ l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stac
     if (luaX_claimnativevalues(L, 0)) return LUA_VALUE_NATIVE;
   }
   else if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;
+#endif
   return luaX_reservevalues(L);
 }
 

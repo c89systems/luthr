@@ -45,14 +45,25 @@ enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
 enum { LUA_NATIVE_ARGUMENTS = 8 };
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
        LUA_NATIVE_FRAME_SHIFT = 2 };
+enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
+
+#if (defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))) || \
+    (defined(__arm__) && defined(__linux__))
+#define LUA_CARRIER_STORAGE 1
+#else
+#define LUA_CARRIER_STORAGE 0
+#endif
 
 #if defined(__arm__)
 /* The stack size bound leaves this bit above every encoded frame depth. */
 #define LUA_NATIVE_RESULT UINT32_C(0x80000000)
+#define LUA_NATIVE_STORAGE_TAG 3u
 #endif
 
 #if defined(__aarch64__)
 #define LUA_NATIVE_RESULT_VIEW 1
+#define LUA_NATIVE_STORAGE_TAG (UINT64_C(63) << LUA_ARGUMENT_TAG_SHIFT)
+#define LUA_NATIVE_STORAGE_EPOCH_SHIFT 16
 typedef uint64_t LuaNativeState;
 #else
 #define LUA_NATIVE_RESULT_VIEW 0
@@ -83,9 +94,6 @@ typedef struct LuaStackGate {
 #endif
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
   LuaStackWord values;  /* bounded API scope or idle append carrier */
-#if UINTPTR_MAX == UINT32_MAX
-  uint64_t storage_epoch;  /* published before the shared-read ticket */
-#endif
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   void *native_carrier;  /* published and retired by this native activation */
 #if defined(__arm__)
@@ -127,11 +135,30 @@ LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_clearargumenttail (LuaStackGate *gate);
 LUAI_FUNC void luaX_initappend (void);
 
+l_sinline int luaX_nativestorage (LuaNativeState state) {
+#if LUA_CARRIER_STORAGE && LUA_NATIVE_RESULT_VIEW
+  return (state & LUA_NATIVE_STORAGE_TAG) == LUA_NATIVE_STORAGE_TAG;
+#elif LUA_CARRIER_STORAGE
+  return state == LUA_NATIVE_STORAGE_TAG;
+#else
+  UNUSED(state);
+  return 0;
+#endif
+}
+
+l_sinline LUA_ARM_INLINE int luaX_nativebusy (LuaNativeState state) {
+#if LUA_NATIVE_RESULT_VIEW
+  return state == LUA_NATIVE_BUSY || luaX_nativestorage(state);
+#else
+  return (state & LUA_NATIVE_BUSY) != 0;
+#endif
+}
+
 /* Only a stack owner may retire an observation or string proof. Leave a
 ** speculative carrier claim alone, including one retrying the full gate. */
 l_sinline LUA_ARM_INLINE void luaX_clearframeview (LuaStackGate *gate) {
   LuaNativeState view = __atomic_load_n(&gate->native_state, __ATOMIC_RELAXED);
-  if (view > LUA_NATIVE_BUSY)
+  if (view > LUA_NATIVE_BUSY && !luaX_nativestorage(view))
     __atomic_compare_exchange_n(&gate->native_state, &view, 0, 0,
                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
@@ -144,14 +171,6 @@ l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
   if (view == LUA_NATIVE_RESULT) return 0;
 #endif
   return cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
-}
-
-l_sinline LUA_ARM_INLINE int luaX_nativebusy (LuaNativeState state) {
-#if LUA_NATIVE_RESULT_VIEW
-  return state == LUA_NATIVE_BUSY;
-#else
-  return (state & LUA_NATIVE_BUSY) != 0;
-#endif
 }
 
 l_sinline LUA_ARM_INLINE void luaX_endnativevalues (LuaStackGate *gate) {

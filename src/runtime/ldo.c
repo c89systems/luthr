@@ -1303,9 +1303,18 @@ void luaD_leaveloopstack (LuaLoopFrame *frame) {
 /* Loops that only touch registers, captures and immutable data join the
 ** preferred carrier's short claim. A full stack borrower fences and joins
 ** that claim. Loops that read table storage still announce their epoch. */
-l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame) {
+l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
+#if LUA_AARCH64_NATIVE_LOOPS
+  if (!method && !frame->stack_only &&
+      luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))) {
+    frame->stack_ticket = 1;
+    return luaX_claimcarrierstorage(L, requests);
+  }
+#else
+  UNUSED(method);
+#endif
   frame->stack_ticket = frame->stack_only &&
     luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL;
   return frame->stack_ticket ? luaX_trycarrier(L, requests)
@@ -1355,7 +1364,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   }
   n = (*function)(L);
   if (method) luaX_endappend(&L->stack_gate);
-  if (retainloopstack(frame)) {
+  if (retainloopstack(frame, method)) {
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&
         (status != 0 || n <= LUA_MINSTACK) &&
@@ -1508,6 +1517,16 @@ luaAT_entry(, int, luaD_tryloopresults,
   return callloopnative(frame, context, func, top, at, results, 0, publish, 0);
 }
 
+l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
+#if LUA_CARRIER_STORAGE
+  if (storage == LUA_CALL_NATIVE_STORAGE)
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  else
+#endif
+  if (storage) luaX_leavesharedread(L);
+  else luaX_leavebounded(L);
+}
+
 static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
     StkId func, StkId top, const Instruction *at, int wanted, unsigned storage) {
   CallInfo *ci;
@@ -1515,8 +1534,7 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
   ci = luaD_initframe(L, L->ci->next, func, cast_uint(wanted + 1), top);
   ci->callstatus |= CIST_FRESH;
   luaD_initluaframe(ci, at);
-  if (storage) luaX_leavesharedread(L);
-  else luaX_leavebounded(L);
+  leavecompiledstack(L, storage);
   lua_lock(L);
   if (luaV_execute(L, L->ci)) luaD_throw(L, LUA_YIELD);
   L->nCcalls -= nyci;
@@ -1560,9 +1578,10 @@ luaAT_entry(, int, luaD_trycompiledstack,
   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
   api_checkresults(L, nargs, wanted);
   storage = site->flags & LUA_CALL_READS_STORAGE;
-#if defined(__APPLE__)
+#if LUA_CARRIER_STORAGE
   context->compiled_reentry = cast_byte(1 | storage);
-  if (entry & LUA_CALL_STORAGE_CLAIM) storage = LUA_CALL_READS_STORAGE;
+  if (entry & LUA_CALL_NATIVE_STORAGE) storage = LUA_CALL_NATIVE_STORAGE;
+  else if (entry & LUA_CALL_STORAGE_CLAIM) storage = LUA_CALL_READS_STORAGE;
   else
 #endif
   if (storage && !luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
@@ -1601,30 +1620,35 @@ luaAT_entry(, int, luaD_trycompiledstack,
 #endif
     moveresults(L, func, count, cast_uint(wanted + 1));
     adjustresults(L, wanted);
+    /* No alias survived the bounded body. Recycle before publishing the
+    ** final observation or releasing the carrier's storage claim. */
+    if (consumed != NULL) luaS_recyclelongstr(L, consumed);
 #if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
     /* A fixed callback result can be observed through the packed view.
     ** The next bounded ticket or full stack owner retires it. */
-    if (wanted == 1 &&
-        luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL) {
-      const TValue *result = s2v(L->top.p - 1);
-      if (ttisnil(result) || ttisstring(result)) {
-#if defined(__arm__)
-        __atomic_store_n(&L->stack_gate.result_view, luaW_packargument(result),
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&L->stack_gate.native_state, LUA_NATIVE_RESULT,
-                         __ATOMIC_RELEASE);
-#else
-        __atomic_store_n(&L->stack_gate.native_state, luaW_packargument(result),
-                         __ATOMIC_RELEASE);
-#endif
+    {
+      uint64_t view = 0;
+      LuaNativeState observation = 0;
+      if (wanted == 1 &&
+          luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL) {
+        const TValue *result = s2v(L->top.p - 1);
+        if (ttisnil(result) || ttisstring(result))
+          view = luaW_packargument(result);
       }
+#if defined(__arm__)
+      if (view != 0) {
+        __atomic_store_n(&L->stack_gate.result_view, view, __ATOMIC_RELEASE);
+        observation = LUA_NATIVE_RESULT;
+      }
+#else
+      observation = view;
+#endif
+      if (observation != 0 || storage == LUA_CALL_NATIVE_STORAGE)
+        __atomic_store_n(&L->stack_gate.native_state, observation, __ATOMIC_RELEASE);
+      if (storage == LUA_CALL_NATIVE_STORAGE) return 1;
     }
 #endif
-    /* The compiled body stores only scalars into upvalues. Tables and
-    ** arbitrary calls exit to the interpreter. No alias survived this call. */
-    if (consumed != NULL) luaS_recyclelongstr(L, consumed);
-    if (storage) luaX_leavesharedread(L);
-    else luaX_leavebounded(L);
+    leavecompiledstack(L, storage);
     return 1;
   }
   luaJ_initsideexit(p, site, base, cast_uint(at - p->code));

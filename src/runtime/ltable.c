@@ -6451,6 +6451,8 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
   unsigned hash, size, index, steps;
   lua_assert((__atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED) &
               LUA_GATE_SHARED_READ) ||
+             luaX_nativestorage(__atomic_load_n(&L->stack_gate.native_state,
+                                               __ATOMIC_RELAXED)) ||
              (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
               LUA_GATE_MANAGED));
   lua_assert(len <= LUAI_MAXSHORTLEN);

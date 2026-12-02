@@ -1156,10 +1156,10 @@ static void *drain_native_retirement(void *argument) {
   return NULL;
 }
 
-static void native_retirement(lua_State *L) {
+static void native_retirement(lua_State *L, int carrier) {
   struct fixture test = {0};
   pthread_t writer;
-  lua_State *other;
+  lua_State *other = NULL;
   Table *table;
   TValue value;
   lua_gc(L, LUA_GCSTOP);
@@ -1169,11 +1169,22 @@ static void native_retirement(lua_State *L) {
   test.writer = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, test.writer, 1);
-  other = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, other, 1);
-  require(luaX_trysharedread(L));
-  require(luaX_trysharedread(other));
+#if LUA_CARRIER_STORAGE
+  if (carrier) {
+    __atomic_store_n(&L->stack_gate.native_carrier, luaX_carriertoken(),
+                     __ATOMIC_RELEASE);
+    require(luaX_claimcarrierstorage(L, 0));
+  } else
+#else
+  (void)carrier;
+#endif
+  {
+    other = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, other, 1);
+    require(luaX_trysharedread(L));
+    require(luaX_trysharedread(other));
+  }
   table = hvalue(s2v(L->stack.p + 1));
   require(table->inline_bytes == 0);
   watched = table->node;
@@ -1181,16 +1192,25 @@ static void native_retirement(lua_State *L) {
   require(luaH_readsharedname(L, table, "field", 5, &value, NULL));
   require(ttisinteger(&value) && ivalue(&value) == 42);
   require(pthread_create(&writer, NULL, drain_native_retirement, &test) == 0);
-  while (!(luaW_control(&G(L)->world) & LUA_WORLD_STORAGE_WAIT))
+  while (!(luaW_control(&G(L)->world) & LUA_WORLD_STORAGE_WAIT)) {
+    require(!__atomic_load_n(&test.writer_done, __ATOMIC_ACQUIRE));
     sched_yield();
+  }
   require(__atomic_load_n(&returned, __ATOMIC_RELAXED) == 0);
   require(__atomic_load_n(&test.writer_done, __ATOMIC_ACQUIRE) == 0);
-  luaX_leavebounded(L);
-  require(!luaX_trysharedread(L));
-  require(luaH_readsharedname(other, table, "field", 5, &value, NULL));
-  require(ttisinteger(&value) && ivalue(&value) == 42);
-  require(__atomic_load_n(&returned, __ATOMIC_RELAXED) == 0);
-  luaX_leavebounded(other);
+  if (other != NULL) {
+    luaX_leavebounded(L);
+    require(!luaX_trysharedread(L));
+    require(luaH_readsharedname(other, table, "field", 5, &value, NULL));
+    require(ttisinteger(&value) && ivalue(&value) == 42);
+    require(__atomic_load_n(&returned, __ATOMIC_RELAXED) == 0);
+    luaX_leavebounded(other);
+  } else {
+    require(luaH_readsharedname(L, table, "field", 5, &value, NULL));
+    require(ttisinteger(&value) && ivalue(&value) == 42);
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    luaX_endnativevalues(&L->stack_gate);
+  }
   require(pthread_join(writer, NULL) == 0);
   require(__atomic_load_n(&returned, __ATOMIC_RELAXED) == 1);
   watched = NULL;
@@ -2208,7 +2228,11 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "pressure") == 0)
     retirement(state, 1, 1, 0);
   else if (strcmp(argv[1], "native_retirement") == 0)
-    native_retirement(state);
+    native_retirement(state, 0);
+#if LUA_CARRIER_STORAGE
+  else if (strcmp(argv[1], "native_carrier_retirement") == 0)
+    native_retirement(state, 1);
+#endif
   else if (strcmp(argv[1], "native_name_changes") == 0)
     native_name_changes(state);
   else {

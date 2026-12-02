@@ -42,9 +42,14 @@ enum { LUA_WORLD_RETAIN_COLLECTOR = 1, LUA_WORLD_RETAIN_MUTATORS = 2 };
 
 #if UINTPTR_MAX == UINT32_MAX
 typedef uint32_t LuaWorldControl;
+/* ARMhf's epoch occupies a separate word. The publication scan needs
+** its own brief closure, independent of a producer waiting for readers. */
+enum { LUA_WORLD_STORAGE_SCAN = 1u << 16 };
 #else
 typedef uint64_t LuaWorldControl;
+enum { LUA_WORLD_STORAGE_SCAN = 0 };
 #endif
+enum { LUA_WORLD_STORAGE_CLOSED = LUA_WORLD_STORAGE_WAIT | LUA_WORLD_STORAGE_SCAN };
 
 typedef struct LuaWorld {
   pthread_mutex_t mutex;
@@ -116,14 +121,6 @@ l_sinline LUA_ARM_INLINE uint64_t luaW_epochat (const LuaWorld *world,
 #else
   UNUSED(world);
   return luaW_epoch(control);
-#endif
-}
-
-l_sinline LUA_ARM_INLINE void luaW_acquireepoch (const LuaWorld *world) {
-#if UINTPTR_MAX == UINT32_MAX
-  (void)luaW_currentepoch(world);
-#else
-  UNUSED(world);  /* the request load has already acquired the packed epoch */
 #endif
 }
 

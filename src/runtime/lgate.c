@@ -116,9 +116,6 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->native_carrier = NULL;
   gate->native_state = 0;
   gate->values = 0;
-#if UINTPTR_MAX == UINT32_MAX
-  gate->storage_epoch = 0;
-#endif
 #if defined(__arm__)
   gate->result_view = 0;
 #endif
@@ -846,7 +843,7 @@ static void warmcallback (lua_State *L, int nargs, NativeStackContext *context) 
     return;
   if (luaJ_prepare(L, p, site) != 0) {
     context->compiled_reentry = 1;
-#if defined(__APPLE__)
+#if LUA_CARRIER_STORAGE
     context->compiled_reentry |= site->flags & LUA_CALL_READS_STORAGE;
 #endif
   }
@@ -874,17 +871,30 @@ luaAT_entry(l_noipa, int, luaX_callenter,
     if (status == NULL && context->compiled_reentry) {
       unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
       unsigned entry = 0;
-#if defined(__APPLE__)
-      /* A warm storage reader can acquire both permissions together. */
-      if ((context->compiled_reentry & LUA_CALL_READS_STORAGE) &&
-          luaX_trysharedaccess(L, requests)) entry = LUA_CALL_STORAGE_CLAIM;
+#if LUA_CARRIER_STORAGE
+      if (context->compiled_reentry & LUA_CALL_READS_STORAGE) {
+        void *carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED);
+        if (luaX_isnativecarrier(carrier)) {
+          /* A fresh string needs its ordinary observation before reuse. */
+          if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) !=
+                LUA_NATIVE_FRESH_STRING &&
+              luaX_claimcarrierstorage(L, requests))
+            entry = LUA_CALL_NATIVE_STORAGE;
+        }
+        else if (carrier == NULL && luaX_trysharedaccess(L, requests))
+          entry = LUA_CALL_STORAGE_CLAIM;
+      }
 #endif
       if (entry == 0) entry = luaX_tryobserveframe(L, requests);
       bounded = entry != 0;
       if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry))
         return 1;
-#if defined(__APPLE__)
-      if (entry & LUA_CALL_STORAGE_CLAIM) {
+#if LUA_CARRIER_STORAGE
+      if (entry & LUA_CALL_NATIVE_STORAGE) {
+        luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+        bounded = 0;
+      }
+      else if (entry & LUA_CALL_STORAGE_CLAIM) {
         luaX_leavesharedread(L);
         bounded = 0;
       }

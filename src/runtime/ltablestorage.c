@@ -147,6 +147,12 @@ void luaHS_report (LuaWorld *world, LuaParticipation *participant,
   notify(world);
 }
 
+#if UINTPTR_MAX == UINT32_MAX
+/* Epochs are aligned to LUA_WORLD_EPOCH_STEP. A closed ARMhf scan can
+** report a live short reader without assigning it an epoch. */
+enum { STORAGE_SHORT_READER = 1 };
+#endif
+
 /* world.mutex keeps the directory alive. Bounded reads can borrow shared
 ** layouts. Only collector payload work can borrow private layouts. */
 static uint64_t minimum (LuaWorld *world, int collector_only,
@@ -155,6 +161,9 @@ static uint64_t minimum (LuaWorld *world, int collector_only,
   uint64_t result = luaW_currentepoch(world);
   uint64_t readers = result;
   uint64_t grace = __atomic_load_n(&world->storage_grace, __ATOMIC_ACQUIRE);
+#if UINTPTR_MAX == UINT32_MAX
+  lua_assert(collector_only || (luaW_control(world) & LUA_WORLD_STORAGE_CLOSED));
+#endif
   for (participant = world->participants; participant != NULL;
        participant = participant->next) {
     if (collector_only) {
@@ -167,16 +176,31 @@ static uint64_t minimum (LuaWorld *world, int collector_only,
       LuaStackGate *stack = &participant->thread->stack_gate;
       uintptr_t gate = __atomic_load_n(&stack->word, __ATOMIC_SEQ_CST);
       LuaStackWord ticket = __atomic_load_n(&stack->values, __ATOMIC_SEQ_CST);
-      if (ticket & LUA_GATE_SHARED_READ) {
 #if UINTPTR_MAX == UINT32_MAX
-        /* A later owner's epoch means the earlier ticket has been released.
-        ** New readers validate the storage request after publishing. */
-        uint64_t epoch = __atomic_load_n(&stack->storage_epoch, __ATOMIC_ACQUIRE);
-#else
-        uint64_t epoch = luaW_epoch(ticket);
+      if ((ticket & LUA_GATE_SHARED_READ)
+#if LUA_CARRIER_STORAGE
+          || luaX_nativestorage(__atomic_load_n(&stack->native_state,
+                                               __ATOMIC_SEQ_CST))
 #endif
+         )
+        readers |= STORAGE_SHORT_READER;
+#else
+      if (ticket & LUA_GATE_SHARED_READ) {
+        uint64_t epoch = luaW_epoch(ticket);
         if (after(readers, epoch)) readers = epoch;
       }
+#if LUA_CARRIER_STORAGE
+      {
+        LuaNativeState claim = __atomic_load_n(&stack->native_state,
+                                               __ATOMIC_SEQ_CST);
+        if (luaX_nativestorage(claim)) {
+          uint64_t epoch = (claim & ~LUA_NATIVE_STORAGE_TAG)
+                        << LUA_NATIVE_STORAGE_EPOCH_SHIFT;
+          if (after(readers, epoch)) readers = epoch;
+        }
+      }
+#endif
+#endif
       if (gate & LUA_GATE_MANAGED) {
         uint64_t epoch = __atomic_load_n(&participant->storage_epoch,
                                          __ATOMIC_SEQ_CST);
@@ -186,8 +210,18 @@ static uint64_t minimum (LuaWorld *world, int collector_only,
     }
   }
   if (shared != NULL) *shared = readers;
+#if UINTPTR_MAX == UINT32_MAX
+  else if (readers & STORAGE_SHORT_READER) result |= STORAGE_SHORT_READER;
+#endif
   else if (after(result, readers)) result = readers;
   return result;
+}
+
+l_sinline int gracepassed (uint64_t safe, uint64_t epoch) {
+#if UINTPTR_MAX == UINT32_MAX
+  if (safe & STORAGE_SHORT_READER) return 0;
+#endif
+  return after(safe, epoch);
 }
 
 /* Only list transfer is serialized. Helpers return disjoint private batches
@@ -233,7 +267,7 @@ static int waitgrace (LuaWorld *world, const LuaTableRetirement *block) {
     uint64_t shared;
     uint64_t remaining = minimum(world, block->collector_only, &shared);
     if (!after(remaining, block->epoch)) return 1;
-    if (after(shared, block->epoch)) return 0;
+    if (gracepassed(shared, block->epoch)) return 0;
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     sched_yield();
     luaX_checksync(pthread_mutex_lock(&world->mutex));
@@ -290,11 +324,23 @@ static void destroywork (lua_State *L, LuaTableRetirement *head, int all) {
     if (!(checked & (1u << domain))) {
       luaHS_quiescent(L);
       luaX_checksync(pthread_mutex_lock(&world->mutex));
+#if UINTPTR_MAX == UINT32_MAX
+      /* Layouts in this batch were withdrawn before the closure. An
+      ** earlier reader is counted by the scan. A new reader either sees
+      ** the closure or acquires its reopening after those withdrawals. */
+      if (!domain)
+        __atomic_fetch_or(&world->control, LUA_WORLD_STORAGE_SCAN, __ATOMIC_SEQ_CST);
+#endif
       safe[domain] = minimum(world, block->collector_only, NULL);
+#if UINTPTR_MAX == UINT32_MAX
+      if (!domain)
+        __atomic_fetch_and(&world->control, ~cast(LuaWorldControl, LUA_WORLD_STORAGE_SCAN),
+                           __ATOMIC_SEQ_CST);
+#endif
       luaX_checksync(pthread_mutex_unlock(&world->mutex));
       checked |= 1u << domain;
     }
-    if (after(safe[domain], block->epoch)) {
+    if (gracepassed(safe[domain], block->epoch)) {
       size_t bytes = block->bytes;
       head = block->next;
       luaM_free_(L, block->array, block->array_bytes);

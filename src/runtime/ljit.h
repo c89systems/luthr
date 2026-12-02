@@ -23,6 +23,7 @@ enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
 enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts */
+enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
 #define LUA_PORTABLE_INTEGER_LOOPS 1
 #else

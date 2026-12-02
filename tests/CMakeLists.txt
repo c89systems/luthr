@@ -278,6 +278,13 @@ foreach(case IN ITEMS fast length_incremental length_generational
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
+if(LUTHR_TARGET MATCHES "^(aarch64|armhf)-linux-")
+  add_test(NAME table_read_native_carrier_retirement COMMAND
+    table_read_test native_carrier_retirement)
+  set_tests_properties(table_read_native_carrier_retirement
+    PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
+endif()
+
 luthr_test_program(gc_controller_test gc_controller_test.c)
 set_target_properties(gc_controller_test PROPERTIES C_STANDARD 99)
 target_compile_options(gc_controller_test PRIVATE -Wall -Wextra -Werror)
