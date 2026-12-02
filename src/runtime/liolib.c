@@ -570,7 +570,8 @@ static int read_line (lua_State *L, FILE *f, int chop) {
 }
 
 
-#if defined(LUA_USE_POSIX) && (defined(__GLIBC__) || defined(LUTHR_STDIO_READPTR))
+#if defined(LUA_USE_POSIX) && \
+    (defined(__GLIBC__) || defined(LUTHR_STDIO_READPTR) || defined(__APPLE__))
 #define LUA_BUFFERED_LINES 1
 /* Consume a complete line from the existing stdio buffer. The cursor is
 ** shared with other file methods. The try-lock and bounded scan keep the
@@ -579,6 +580,8 @@ static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
 #if defined(LUTHR_STDIO_READPTR)
   const char *first;
   size_t available;
+#elif defined(__APPLE__)
+  const char *first;
 #else
   char *first;
 #endif
@@ -587,6 +590,11 @@ static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
 #if defined(LUTHR_STDIO_READPTR)
   first = __freadptr(f, &available);
   if (first != NULL) {
+#elif defined(__APPLE__)
+  /* Use the same buffered cursor as Darwin's getc_unlocked. */
+  first = cast(const char *, f->_p);
+  if (first != NULL && f->_r > 0) {
+    size_t available = cast_sizet(f->_r);
 #else
   first = f->_IO_read_ptr;
   if (first != NULL && first < f->_IO_read_end) {
@@ -600,6 +608,9 @@ static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
       memcpy(buffer, first, *len);
 #if defined(LUTHR_STDIO_READPTR)
       __freadptrinc(f, *len + 1);
+#elif defined(__APPLE__)
+      f->_p += *len + 1;
+      f->_r -= cast_int(*len + 1);
 #else
       f->_IO_read_ptr = newline + 1;
 #endif
