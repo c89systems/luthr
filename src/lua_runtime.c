@@ -1030,22 +1030,14 @@ static int luthr_lua_runtime_lua_module_loader(lua_State *state) {
   return 1;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 const char *luthr_lua_runtime_lua_version(void) { return LUA_VERSION; }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 const char *luthr_lua_runtime_facade_version(void) { return "1"; }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_new(luthr_lua_runtime **out) {
   return luthr_lua_runtime_new_with_limit(out, 0);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_new_with_limit(luthr_lua_runtime **out, size_t max_bytes) {
   luthr_lua_runtime_allocator_config config;
@@ -1055,8 +1047,6 @@ luthr_lua_runtime_new_with_limit(luthr_lua_runtime **out, size_t max_bytes) {
   return luthr_lua_runtime_new_with_allocator(out, &config);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_new_with_allocator(
     luthr_lua_runtime **out,
     const luthr_lua_runtime_allocator_config *allocator_config) {
@@ -1142,8 +1132,6 @@ luthr_lua_runtime_status luthr_lua_runtime_new_with_allocator(
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
   struct luthr_lua_runtime_allocator allocator;
   struct luthr_lua_runtime_c_module *module;
@@ -1196,8 +1184,6 @@ void *luthr_lua_runtime_state(luthr_lua_runtime *runtime) {
   return runtime != NULL && !in_trace(runtime) ? runtime->state : NULL;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 void luthr_lua_runtime_set_context(luthr_lua_runtime *runtime, void *context) {
   if (runtime != NULL && !in_trace(runtime)) {
     policy_check(pthread_mutex_lock(&runtime->policy_mutex));
@@ -1207,7 +1193,6 @@ void luthr_lua_runtime_set_context(luthr_lua_runtime *runtime, void *context) {
   }
 }
 
-/** Implements the public Lua warning callback operation. */
 void luthr_lua_runtime_set_warning_callback(
     luthr_lua_runtime *runtime, luthr_lua_runtime_warning_fn callback,
     void *context) {
@@ -1219,7 +1204,6 @@ void luthr_lua_runtime_set_warning_callback(
   }
 }
 
-/** Implements the public Lua runtime line observer operation. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_trace_callback(luthr_lua_runtime *runtime,
                                      luthr_lua_runtime_trace_fn callback,
@@ -1240,8 +1224,6 @@ luthr_lua_runtime_set_trace_callback(luthr_lua_runtime *runtime,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 void *luthr_lua_runtime_context(const luthr_lua_runtime *runtime) {
   luthr_lua_runtime *owner;
   void *context;
@@ -1255,8 +1237,6 @@ void *luthr_lua_runtime_context(const luthr_lua_runtime *runtime) {
   return context;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 void *luthr_lua_runtime_context_from_state(void *lua_state) {
   luthr_lua_runtime *runtime;
 
@@ -1278,8 +1258,6 @@ void *luthr_lua_runtime_context_from_state(void *lua_state) {
   return luthr_lua_runtime_context(runtime);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_openlibs(luthr_lua_runtime *runtime) {
   if (runtime == NULL || runtime->state == NULL || in_trace(runtime)) {
@@ -1289,8 +1267,6 @@ luthr_lua_runtime_openlibs(luthr_lua_runtime *runtime) {
   return luthr_lua_runtime_open_libs(runtime, LUTHR_LUA_RUNTIME_LIB_ALL);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_open_libs(luthr_lua_runtime *runtime,
                                                      int libs) {
   luthr_lua_runtime_status status;
@@ -1357,8 +1333,6 @@ luthr_lua_runtime_status luthr_lua_runtime_open_libs(luthr_lua_runtime *runtime,
   return status;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_traceback(luthr_lua_runtime *runtime, int enabled) {
   if (runtime == NULL || runtime->state == NULL || in_trace(runtime)) {
@@ -1369,8 +1343,6 @@ luthr_lua_runtime_set_traceback(luthr_lua_runtime *runtime, int enabled) {
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_instruction_limit(luthr_lua_runtime *runtime,
                                         int instruction_count) {
@@ -1383,8 +1355,6 @@ luthr_lua_runtime_set_instruction_limit(luthr_lua_runtime *runtime,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_clear_instruction_limit(luthr_lua_runtime *runtime) {
   if (runtime == NULL || runtime->state == NULL || in_trace(runtime)) {
@@ -1395,8 +1365,6 @@ luthr_lua_runtime_clear_instruction_limit(luthr_lua_runtime *runtime) {
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_package_path(luthr_lua_runtime *runtime,
                                    const char *path) {
@@ -1407,8 +1375,6 @@ luthr_lua_runtime_set_package_path(luthr_lua_runtime *runtime,
   return luthr_lua_runtime_set_package_field(runtime, "path", path);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_prepend_package_path(luthr_lua_runtime *runtime,
                                        const char *path) {
@@ -1419,8 +1385,6 @@ luthr_lua_runtime_prepend_package_path(luthr_lua_runtime *runtime,
   return luthr_lua_runtime_prepend_package_field(runtime, "path", path);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_package_cpath(luthr_lua_runtime *runtime,
                                     const char *path) {
@@ -1431,8 +1395,6 @@ luthr_lua_runtime_set_package_cpath(luthr_lua_runtime *runtime,
   return luthr_lua_runtime_set_package_field(runtime, "cpath", path);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_prepend_package_cpath(luthr_lua_runtime *runtime,
                                         const char *path) {
@@ -1443,8 +1405,6 @@ luthr_lua_runtime_prepend_package_cpath(luthr_lua_runtime *runtime,
   return luthr_lua_runtime_prepend_package_field(runtime, "cpath", path);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_global_string(luthr_lua_runtime *runtime,
                                     const char *name, const char *value) {
@@ -1461,8 +1421,6 @@ luthr_lua_runtime_set_global_string(luthr_lua_runtime *runtime,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_global_boolean(luthr_lua_runtime *runtime,
                                      const char *name, int value) {
@@ -1479,8 +1437,6 @@ luthr_lua_runtime_set_global_boolean(luthr_lua_runtime *runtime,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_global_number(luthr_lua_runtime *runtime,
                                     const char *name, double value) {
@@ -1497,8 +1453,6 @@ luthr_lua_runtime_set_global_number(luthr_lua_runtime *runtime,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_set_global_integer(luthr_lua_runtime *runtime,
                                      const char *name, long value) {
@@ -1515,8 +1469,6 @@ luthr_lua_runtime_set_global_integer(luthr_lua_runtime *runtime,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status
 luthr_lua_runtime_register_c_module(luthr_lua_runtime *runtime,
                                     const char *module_name,
@@ -1554,8 +1506,6 @@ luthr_lua_runtime_register_c_module(luthr_lua_runtime *runtime,
   return status;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_register_lua_module(
     luthr_lua_runtime *runtime, const char *module_name,
     const unsigned char *source, size_t source_size, const char *chunk_name) {
@@ -1618,8 +1568,6 @@ luthr_lua_runtime_status luthr_lua_runtime_register_lua_module(
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_require(luthr_lua_runtime *runtime,
                                                    const char *module_name) {
   struct luthr_lua_runtime_require_context context;
@@ -1642,8 +1590,6 @@ luthr_lua_runtime_status luthr_lua_runtime_require(luthr_lua_runtime *runtime,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_run_file(luthr_lua_runtime *runtime,
                                                     const char *path, int argc,
                                                     const char *const *argv,
@@ -1685,8 +1631,6 @@ luthr_lua_runtime_status luthr_lua_runtime_run_file(luthr_lua_runtime *runtime,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 luthr_lua_runtime_status luthr_lua_runtime_run_buffer(
     luthr_lua_runtime *runtime, const unsigned char *source, size_t source_size,
     const char *chunk_name, int argc, const char *const *argv, int flags) {
@@ -1729,8 +1673,6 @@ luthr_lua_runtime_status luthr_lua_runtime_run_buffer(
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 const char *luthr_lua_runtime_error(const luthr_lua_runtime *runtime) {
   if (runtime == NULL || runtime->last_error == NULL) {
     return "";
@@ -1738,8 +1680,6 @@ const char *luthr_lua_runtime_error(const luthr_lua_runtime *runtime) {
   return runtime->last_error;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 void luthr_lua_runtime_clear_error(luthr_lua_runtime *runtime) {
   if (runtime == NULL || in_trace(runtime)) {
     return;
@@ -1750,8 +1690,6 @@ void luthr_lua_runtime_clear_error(luthr_lua_runtime *runtime) {
   runtime->last_error = NULL;
 }
 
-/** Implements the public Lua runtime facade function declared in
- * <luthr/lua_runtime.h>. */
 const char *luthr_lua_runtime_status_string(luthr_lua_runtime_status status) {
   switch (status) {
   case LUTHR_LUA_RUNTIME_OK:

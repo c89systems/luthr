@@ -1,17 +1,24 @@
 # Luthr
 
-Luthr is a free-threaded Lua 5.5.1 runtime that executes coroutines in parallel
-on a shared heap. Its work-stealing M:N scheduler multiplexes tasks across OS
-threads. Blocking C calls retain thread affinity while releasing managed
+Luthr is a multicore Lua runtime for building concurrent software and
+extending native applications. It combines Lua's simplicity and flexibility
+with parallel execution that keeps independent work moving during blocking I/O.
+A familiar interpreter and bytecode compiler serve standalone programs, and
+the C SDK lets larger systems reuse Lua code and native libraries.
+
+The free-threaded Lua 5.5.1 VM executes coroutines in parallel on a shared
+heap. A work-stealing M:N scheduler multiplexes tasks across OS threads.
+Blocking C calls retain thread affinity while releasing managed
 execution slots. The garbage collector uses concurrent mark-and-sweep in both
 incremental and generational modes, with write barriers to track references
 and safepoint handshakes for root publication and phase transitions. The
 runtime uses slot-local allocation caches, versioned table storage, and stable
-shared upvalue cells. The VM interprets portable Lua bytecode and JIT-compiles
-eligible loops to x86-64 machine code with guards on types and shared storage.
+shared upvalue cells. The VM interprets portable Lua bytecode and emits guarded
+machine code for selected loops and callbacks on x86_64 and Linux AArch64.
+ARM targets use portable loop and call specializations.
 
-Luthr provides the Lua language, standard libraries, native C API and bytecode
-format, plus a C89 SDK for embedding.
+The C89 SDK exposes the Lua API, task scheduling, and host execution policy.
+Native modules use the standard Lua C API.
 
 ## Runtime architecture
 
@@ -30,25 +37,31 @@ and callbacks. The SDK provides registered foreign-thread callbacks, explicit
 carrier pinning for native resources, tracing and bounded chunk pipes with
 backpressure.
 
-## Run Lua
+## Command line
 
 Luthr targets x86_64, AArch64 and ARMhf Linux with GNU libc or musl, and
-Apple Silicon with macOS 15.0 or newer. See the [build
-guide](docs/building.md) for prerequisites and toolchain setup.
+Apple Silicon with macOS 15.0 or newer. The interpreter `luthr` and compiler
+`luthrc` accept the Lua 5.5.1 `lua` and `luac` options. See the
+[build guide](docs/building.md) for prerequisites and toolchain setup.
 
 ```sh
 make prepare
 make build CONFIG=Release
 
 bin=build/x86_64-linux-gnu/Release
-printf '%s\n' 'print(6 * 7)' > build/hello.lua
-"$bin/luthr" build/hello.lua
+"$bin/luthr" -v
+"$bin/luthr" -e 'print(6 * 7)'
+printf '%s\n' 'print("Hello, " .. (arg[1] or "Lua"))' > build/hello.lua
+"$bin/luthr" build/hello.lua Luthr
+"$bin/luthrc" -p build/hello.lua
 "$bin/luthrc" -o build/hello.luac build/hello.lua
-"$bin/luthr" build/hello.luac
+"$bin/luthr" build/hello.luac Luthr
 ```
 
-Both runs print `42`. Invoke `luthr` without a script for the interactive
-interpreter. Use `TARGET=x86_64-linux-musl` to select a musl build.
+Run `"$bin/luthr"` in a terminal to start the interactive interpreter. Use
+`printf '%s\n' 'print(_VERSION)' | "$bin/luthr" -` to run a chunk from standard
+input. The [command-line guide](docs/cli.md) covers module loading, startup
+variables, script arguments, and bytecode inspection.
 
 ## Embed Luthr
 

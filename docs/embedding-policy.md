@@ -20,6 +20,27 @@ once to a receiver in the same VM, or discards them for a NULL receiver. If
 receiver stack growth fails, the outcome remains available for retry. Free task
 handles after collection and before freeing the scheduler or VM.
 
+## Scheduler configuration
+
+| Field | Default when zero |
+| --- | --- |
+| `parallelism` | Detected CPU capacity, rounded up and capped at eight slots |
+| `native_limit` | The selected number of managed slots |
+| `carrier_limit` | Managed slots plus native permits |
+| `callback_limit` | The selected number of managed slots |
+| `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
+
+CPU capacity uses affinity and visible quotas on Linux and online CPUs on macOS.
+Set explicit limits for a host with a fixed execution budget. An explicit
+carrier limit must cover both the managed slots and the native permits.
+
+`luthr_lua_task_wait()` and `luthr_lua_task_poll()` return `OK` when an outcome
+is ready. Read `result.status` for the task outcome and `result.lua_status`
+for the Lua status. Wait accepts milliseconds, with zero for a poll and a
+negative value for an indefinite wait. The scheduler completion descriptor
+can wake a host event loop. Drain its notifications, then poll and collect
+the ready task handles.
+
 ## Invocation policy
 
 Synchronous runs create fresh invocation policy from the facade defaults.
@@ -62,10 +83,12 @@ requests task cancellation; pending native activations must still unwind.
 Observe completion, collect outcomes and retire registrations before freeing
 the scheduler. A pending result is not proof that cleanup has completed.
 
-Bounded pipes expose Lua `send`, `recv`, `close` and `stats` methods. A chunk
-is at most 1024 bytes; zero configured capacity selects one slot. Producers
-and consumers make incremental progress with backpressure. Creation can raise
-a Lua allocation error and belongs inside a protected Lua boundary.
+Bounded pipes expose Lua `send`, `recv`, `close`, and `stats` methods. A chunk
+is at most 1024 bytes. Zero configured capacity selects one slot. `send` waits
+for space and returns the byte count. `recv` waits for a chunk and returns
+`nil` after the pipe is closed and drained. Close wakes pending operations,
+and further sends raise a Lua error. Create pipes inside a protected Lua
+boundary so allocation errors can be handled.
 
 ## Allocation, stacks and module state
 
@@ -85,5 +108,5 @@ registrations; failed registration releases its new record.
 
 The public headers specify exact status codes, defaults and lifetimes. The
 `public_tasks_*`, `native_lifecycle_*`, `lua_contract_*` and
-`lua_native_stack_*` tests exercise these contracts across static/shared
-libraries and GNU/musl builds.
+`lua_native_stack_*` tests exercise these contracts. The
+[build guide](building.md) describes target and linkage coverage.
