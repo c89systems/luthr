@@ -1,8 +1,6 @@
 name: Linux ARM runtime diagnostics
 
 on:
-  push:
-    branches: [feature/luthr]
   workflow_dispatch:
 
 permissions:
