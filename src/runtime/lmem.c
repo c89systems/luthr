@@ -1678,9 +1678,11 @@ static int prepareudatapools (lua_State *L) {
       pools->spare_tail[ready] = &pools->spare[ready];
       ready++;
     }
+    /* A losing publisher checks only whether a directory exists.
+    ** Consumers acquire its contents through udatapools. */
     if (ready != LUA_ALLOC_USERDATA_BINS ||
         !__atomic_compare_exchange_n(&g->userdata_pools, &expected, pools, 0,
-                                      __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
       while (ready != 0)
         luaX_checksync(pthread_mutex_destroy(&pools->mutex[--ready]));
       luaM_free(L, pools);

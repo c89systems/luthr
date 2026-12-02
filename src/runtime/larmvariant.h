@@ -4,8 +4,10 @@
 
 #include "llimits.h"
 
+/* GCC 14 added the leading barrier on Armv7 sequentially consistent
+** loads. Mixed Armv7 and Armv8 code needs it after an Armv8 store-release. */
 #if defined(__linux__) && defined(__arm__) && __ARM_ARCH == 7 && \
-    defined(__GNUC__) && !defined(__clang__) && \
+    defined(__GNUC__) && __GNUC__ >= 14 && !defined(__clang__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(__SANITIZE_THREAD__)
 #define LUA_ARM_VARIANTS 1
 #else
