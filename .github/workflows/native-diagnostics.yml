@@ -89,6 +89,37 @@ jobs:
           ' "$report")
           exit "$profile_failed"
 
+      - name: Sample applications that miss the upstream gate
+        if: ${{ !cancelled() && steps.performance.outcome == 'failure' }}
+        run: |
+          report="$BUILD_DIR/benchmarks/performance-gate/apps/summary.csv"
+          [[ -s "$report" ]] || exit 0
+          profile_dir="$BUILD_DIR/profiles"
+          mkdir -p "$profile_dir"
+          profile_failed=0
+          while IFS=, read -r workload collector tasks iterations samples; do
+            for runtime in upstream embedded luthr; do
+              "$BUILD_DIR/tests/e2e/scheduled_$runtime" "tests/e2e/apps/$workload.lua" \
+                "$workload" "$collector" 1 0 "$tasks" "$iterations" "$samples" 0 0 \
+                default-allocator hash-seed=0 > /dev/null &
+              benchmark_pid=$!
+              /usr/bin/sample "$benchmark_pid" 3 1 \
+                -file "$profile_dir/app-$workload-$collector-$runtime.txt" || profile_failed=1
+              wait "$benchmark_pid" || profile_failed=1
+            done
+          done < <(LC_ALL=C awk -F, '
+            NR > 1 && $4 == 1 && $5 == 0 && $8 == 0 {
+              key = $2 SUBSEP $3
+              if ($12 > 0 && (!wall[key] || $12 < wall[key])) wall[key] = $12
+              if ($1 == "luthr" && $(NF - 3) + 0 >= 1.25 && wall[key]) {
+                count = int(5e9 / wall[key]) + 1
+                if (count > 1000) count = 1000
+                printf "%s,%s,%d,%d,%d\n", $2, $3, $6, $7, count
+              }
+            }
+          ' "$report")
+          exit "$profile_failed"
+
       - name: Select a matched performance baseline
         id: comparison
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -122,6 +153,13 @@ jobs:
             while IFS= read -r workload; do workloads+=("$workload"); done < <(
               LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 &&
                 $1 !~ /^(streaming|coroutines|native_callbacks|utf8_binary)$/ && !seen[$1]++ {print $1}' "$report"
+            )
+          fi
+          app_report="$BUILD_DIR/benchmarks/performance-gate/apps/summary.csv"
+          if [[ -s "$app_report" ]]; then
+            while IFS= read -r workload; do workloads+=("$workload"); done < <(
+              LC_ALL=C awk -F, 'NR > 1 && $1 == "luthr" && $4 == 1 && $5 == 0 &&
+                $8 == 0 && $(NF - 3) + 0 >= 1.25 && !seen[$2]++ {print $2}' "$app_report"
             )
           fi
           for workload in "${workloads[@]}"; do
