@@ -22,6 +22,11 @@ set(gate_metadata "")
 if(performance_gate)
   set(wall_statistic "median of paired wall ratios")
   set(gate_target_cpu_ns 50000000)
+  if(target STREQUAL "arm64-apple-darwin")
+    # A single scheduler interruption on hosted macOS can approach the
+    # default sample duration. Run more iterations inside each timed pair.
+    set(gate_target_cpu_ns 250000000)
+  endif()
   set(gate_metadata ",\"gate_target_reference_cpu_ns\":${gate_target_cpu_ns}")
 else()
   set(wall_statistic "ratio of wall medians")
