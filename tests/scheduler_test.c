@@ -2977,6 +2977,63 @@ static void idle_notifications(struct fixture *f) {
   observe_idle = 0;
 }
 
+static int managed_then_native(lua_State *L) {
+  struct fixture *f = fixture;
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->waiting = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  while (!f->pause_release)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  lua_getglobal(L, "block_binding");
+  lua_call(L, 0, 1);
+  return 1;
+}
+
+static void native_recall_after_idle(struct fixture *f) {
+  unsigned idle_entries;
+  observe_idle = 1;
+  idle_host = pthread_self();
+  init(f, 1);
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "managed_then_native", managed_then_native);
+  lua_pushcfunction(f->main, block_binding);
+  lua_setglobal(f->main, "block_binding");
+  require(pthread_mutex_lock(&f->idle_mutex) == 0);
+  while (f->idle_entries < f->scheduler.created)
+    require(pthread_cond_wait(&f->idle_changed, &f->idle_mutex) == 0);
+  require(pthread_mutex_unlock(&f->idle_mutex) == 0);
+  submit(f, 0, "return managed_then_native()", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->waiting)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(pthread_mutex_lock(&f->idle_mutex) == 0);
+  idle_entries = f->idle_entries;
+  require(pthread_mutex_unlock(&f->idle_mutex) == 0);
+  submit(f, 1, "return 42", 0);
+  /* The spare parks again with a task queued and the sole slot still held. */
+  require(pthread_mutex_lock(&f->idle_mutex) == 0);
+  while (f->idle_entries == idle_entries)
+    require(pthread_cond_wait(&f->idle_changed, &f->idle_mutex) == 0);
+  require(pthread_mutex_unlock(&f->idle_mutex) == 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->pause_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 1, LUA_OK) == 42);
+  require(!luaSC_complete(&f->tasks[0]));
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 0, LUA_OK) == 500500);
+  finish(f);
+  observe_idle = 0;
+}
+
 static int current_carrier(lua_State *L) {
   LuaScheduledTask *task = luaQ_current()->context;
   lua_pushinteger(L, task->carrier - task->scheduler->carriers);
@@ -4292,6 +4349,8 @@ int main(int argc, char **argv) {
     startup_failures(f);
   else if (strcmp(argv[1], "idle_notifications") == 0)
     idle_notifications(f);
+  else if (strcmp(argv[1], "native_recall_after_idle") == 0)
+    native_recall_after_idle(f);
   else if (strcmp(argv[1], "standby_carriers") == 0)
     standby_carriers(f);
   else if (strcmp(argv[1], "idle_affinity") == 0)

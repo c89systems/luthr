@@ -669,6 +669,16 @@ static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
     }
   }
   if (!pincarrier(execution)) abort();
+  /* With one slot, a queued task normally waits for the running Lua
+  ** task to yield or finish. Wake a sleeper when native admission can
+  ** turn that slot into a recallable offer. A later enqueue wakes its
+  ** own carrier after publishing the runnable count. */
+  if (s->config.slots == 1 &&
+      __atomic_load_n(&s->runnable, __ATOMIC_SEQ_CST) != 0) {
+    lock(s);
+    if (s->slot_watcher == NULL) wakesearch(s);
+    unlock(s);
+  }
   /* Admission still owns this grant if reattachment parks for GC. */
   if (detached) luaW_attach(L, depth);
   task->native_pending = 0;
@@ -1209,6 +1219,8 @@ static LuaExecutionSlot *dispatchcollector (LuaCarrier *carrier) {
 
 static int needslots (LuaScheduler *s) {
   return !s->stopping &&
+    (s->config.slots != 1 ||
+     __atomic_load_n(&s->native, __ATOMIC_SEQ_CST) >= NATIVE_PERMIT) &&
     __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0 &&
     ((__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 &&
       (!luaW_stopped(&s->global->world) || haswork(s, NULL))) || collectorready(s));
@@ -1226,9 +1238,9 @@ static void pollcapacity (LuaScheduler *s) {
   if (available || released != 0) wakework(s, released > 1);
 }
 
-/* One idle carrier checks reservations while there is work to dispatch.
-** Short native calls reuse their slot without waking a carrier or reading
-** a clock. Blocked calls cannot withhold capacity from the queue. */
+/* One idle carrier checks recallable reservations while there is work
+** to dispatch. Cached native permits keep their grace period, while a
+** single-slot run without native permits can wait for a notification. */
 static void waitforwork (LuaCarrier *carrier) {
   LuaScheduler *s = carrier->scheduler;
   LuaCarrier **head = carrier->standby ? &s->standby : &s->idle;
@@ -1239,10 +1251,14 @@ static void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      uint64_t ns = monotonicns() + NATIVE_SLOT_CHECK_NS;
-      struct timespec until = {cast(time_t, ns / 1000000000),
-                                cast(long, ns % 1000000000)};
+      struct timespec until;
       int status;
+      luaX_checksync(clock_gettime(CLOCK_MONOTONIC, &until));
+      until.tv_nsec += NATIVE_SLOT_CHECK_NS;
+      if (until.tv_nsec >= 1000000000) {
+        until.tv_nsec -= 1000000000;
+        until.tv_sec++;
+      }
       s->slot_watcher = carrier;
       status = timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
