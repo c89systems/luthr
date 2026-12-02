@@ -4,7 +4,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=CONFIG --unset=MAKEFLA
   --unset=MFLAGS --unset=MAKEOVERRIDES "${make_program}" --no-print-directory --dry-run
   WORKING_DIRECTORY "${source_dir}" OUTPUT_VARIABLE help RESULT_VARIABLE result)
 if(NOT result EQUAL 0 OR NOT help MATCHES "make release-matrix"
-    OR help MATCHES "cmake -S|cmake --build")
+    OR NOT help MATCHES "make release: " OR help MATCHES "cmake -S|cmake --build")
   message(FATAL_ERROR "Bare make must list the lifecycle commands: ${help}")
 endif()
 

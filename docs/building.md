@@ -210,7 +210,7 @@ suites with performance benchmarks under QEMU. The manually dispatched
 **Full runtime diagnostics** workflow runs correctness and performance checks
 on Linux and Apple Silicon.
 
-`make release-local` runs the clean local release gate on the x86_64 Linux
+`make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default
 branch with a verified signed commit and its exact lightweight release tag.
 On success, `dist/` contains the verified tarballs and `luthr-<version>-CHECKSUMS`.

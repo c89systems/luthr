@@ -6,7 +6,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 cmake "-DLUTHR_CANDIDATE_VERSION=$candidate" -P cmake/ReleaseCheck.cmake
 revision=$(git rev-parse HEAD)
 if [[ $(uname -s)-$(uname -m) != Linux-x86_64 ]]; then
-  printf 'The local release gate requires the x86_64 Linux workstation.\n' >&2
+  printf 'The release gate requires an x86_64 Linux workstation.\n' >&2
   exit 1
 fi
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES
