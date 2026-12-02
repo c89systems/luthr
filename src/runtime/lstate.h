@@ -151,7 +151,8 @@ enum { LUA_FIELD_HINTS = 8 };
 enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
 enum { LUA_LEAF_RESULTS = 4 };
 
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || \
+    (defined(__APPLE__) && defined(__aarch64__))
 #define LUA_MATCH_CACHE_SIZE 8
 #else
 #define LUA_MATCH_CACHE_SIZE 0
