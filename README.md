@@ -46,9 +46,9 @@ Apple Silicon with macOS 15.0 or newer. The interpreter `luthr` and compiler
 
 ```sh
 make prepare
-make build CONFIG=Release
+make build CONFIG=release
 
-bin=build/x86_64-linux-gnu/Release
+bin=build/release
 "$bin/luthr" -v
 "$bin/luthr" -e 'print(6 * 7)'
 printf '%s\n' 'print("Hello, " .. (arg[1] or "Lua"))' > build/hello.lua
@@ -65,8 +65,8 @@ variables, script arguments, and bytecode inspection.
 
 ## Embed Luthr
 
-Run `make install CONFIG=Release` to stage the SDK in
-`build/sdk/x86_64-linux-gnu/Release/`, or extract the SDK archive for your
+Run `make install CONFIG=release` to stage the SDK in
+`build/install/x86_64-linux-gnu/release/`, or extract the SDK archive for your
 target. The archive includes `luthr`, `luthrc`, both library variants, headers,
 and build metadata. Build the embedding application with a matching target
 and libc. CMake exports `luthr::shared` and `luthr::static`. The pkg-config
@@ -310,15 +310,15 @@ and ownership rules.
 ## Tests and benchmarks
 
 ```sh
-make test CONFIG=Release
-make test CONFIG=Release PERFORMANCE_GATE=ON
+make test CONFIG=release
+make test CONFIG=release PERFORMANCE_GATE=ON
 make benchmark
 make benchmark-scheduler
 ```
 
 `make benchmark` runs the same Lua workloads on Luthr and upstream Lua 5.5.1
 with both collector modes. It prints wall-time ratios and saves samples and
-medians under `build/<target>/Release/benchmarks/lua/`. A ratio of `1.25×`
+medians under `build/release/benchmarks/lua/` for the default target. A ratio of `1.25×`
 means Luthr took 25% longer. The scheduler benchmark measures task execution,
 completion latency and multicore scaling. The performance gates limit
 one-worker wall time to 1.25× upstream and require a two-worker speedup

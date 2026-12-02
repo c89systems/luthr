@@ -20,7 +20,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       MACOSX_DEPLOYMENT_TARGET: '15.0'
-      BUILD_DIR: build/arm64-apple-darwin/Release
+      BUILD_DIR: build/arm64-apple-darwin/release
     defaults:
       run:
         shell: bash
@@ -46,7 +46,7 @@ jobs:
           sw_vers
           xcrun --sdk macosx clang --version
           make prepare TARGET=arm64-apple-darwin
-          make build TARGET=arm64-apple-darwin CONFIG=Release JOBS=3 PERFORMANCE_GATE=ON
+          make build TARGET=arm64-apple-darwin CONFIG=release JOBS=3 PERFORMANCE_GATE=ON
 
       - name: Run correctness and relocated SDK checks
         run: |
@@ -144,8 +144,11 @@ jobs:
         run: |
           baseline_sha=$(git -C build/performance-baseline rev-parse HEAD)
           printf 'Matched baseline `%s`\n' "$baseline_sha" >> "$GITHUB_STEP_SUMMARY"
-          make -C build/performance-baseline configure TARGET=arm64-apple-darwin CONFIG=Release BUILD_TESTING=OFF
-          baseline_dir="build/performance-baseline/$BUILD_DIR"
+          baseline_root="$PWD/build/performance-baseline"
+          baseline_dir="$baseline_root/build/paired-runtime"
+          cmake -S "$baseline_root" -B "$baseline_dir" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLUTHR_TARGET=arm64-apple-darwin \
+            -DCMAKE_TOOLCHAIN_FILE="$baseline_root/cmake/toolchains/darwin.cmake"
           cmake --build "$baseline_dir" --target luthr_shared --parallel 3
           report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
           workloads=(streaming coroutines native_callbacks utf8_binary)
@@ -172,10 +175,10 @@ jobs:
         with:
           name: macos-arm64-${{ github.sha }}
           path: |
-            build/arm64-apple-darwin/Release/correctness.xml
-            build/arm64-apple-darwin/Release/performance.xml
-            build/arm64-apple-darwin/Release/benchmarks/performance-gate
-            build/arm64-apple-darwin/Release/tests/e2e/official-*/*.log
-            build/arm64-apple-darwin/Release/profiles/*.txt
+            ${{ env.BUILD_DIR }}/correctness.xml
+            ${{ env.BUILD_DIR }}/performance.xml
+            ${{ env.BUILD_DIR }}/benchmarks/performance-gate
+            ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
+            ${{ env.BUILD_DIR }}/profiles/*.txt
           if-no-files-found: error
           retention-days: 7

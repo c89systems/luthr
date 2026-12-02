@@ -108,9 +108,9 @@ jobs:
             luthr-linux-diagnostics bash -euc '
               baseline_source="$PWD/build/performance-baseline"
               baseline_dir="$baseline_source/build/paired-runtime"
-              CFLAGS=-g1 make -C "$baseline_source" configure TARGET="$TARGET" CONFIG=Release \
-                TOOLCHAIN="$baseline_source/cmake/toolchains/native-linux.cmake" \
-                BUILD_DIR="$baseline_dir" BUILD_TESTING=OFF
+              CFLAGS=-g1 cmake -S "$baseline_source" -B "$baseline_dir" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLUTHR_TARGET="$TARGET" \
+                -DCMAKE_TOOLCHAIN_FILE="$baseline_source/cmake/toolchains/native-linux.cmake"
               cmake --build "$baseline_dir" --target luthr_shared --parallel 3
               workloads=(native_callbacks metamethods coroutines math_library closures)
               if [[ "$TARGET" == aarch64-* ]]; then
@@ -143,7 +143,7 @@ jobs:
             --env PROBE_NAME="$probe_name" --env PROBE_FLAGS="$probe_flags" \
             luthr-linux-diagnostics bash -euc '
               probe="$PWD/$BUILD_DIR/$PROBE_NAME-probe"
-              CFLAGS="-g1 $PROBE_FLAGS" make configure TARGET="$TARGET" CONFIG=Release \
+              CFLAGS="-g1 $PROBE_FLAGS" make configure TARGET="$TARGET" CONFIG=release \
                 TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake" \
                 BUILD_DIR="$probe" BUILD_TESTING=OFF
               cmake --build "$probe" --target luthr_shared --parallel 3

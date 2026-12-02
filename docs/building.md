@@ -29,9 +29,10 @@ checked-in files under `src/`.
 
 ## Build and test
 
-`TARGET`, `CONFIG` (`Debug` or `Release`) and `JOBS` select the build. The
-defaults are `x86_64-linux-gnu`, Debug, and one build job. Benchmark targets
-and `make package` default to Release.
+`TARGET`, `CONFIG` (`debug` or `release`) and `JOBS` select the build. The
+defaults are `x86_64-linux-gnu`, `debug`, and one build job. Benchmark targets
+and `make package` default to `release`. The default target builds in
+`build/debug` or `build/release`. Other targets use `build/<target>/<config>`.
 Run operations serially, keeping sources
 and prepared tools stable until each operation finishes.
 
@@ -40,12 +41,12 @@ make prepare
 make build
 make unit
 make test
-make test CONFIG=Release
+make test CONFIG=release
 
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
-make test TARGET=x86_64-linux-musl CONFIG=Release
-make install TARGET=arm64-apple-darwin CONFIG=Release
+make test TARGET=x86_64-linux-musl CONFIG=release
+make install TARGET=arm64-apple-darwin CONFIG=release
 
 make format-check
 make memcheck
@@ -57,7 +58,7 @@ command and use the sysroot for the selected target. For example, after
 `make prepare TARGET=aarch64-linux-gnu`:
 
 ```sh
-make test TARGET=aarch64-linux-gnu CONFIG=Release \
+make test TARGET=aarch64-linux-gnu CONFIG=release \
   TEST_RUNNER='qemu-aarch64;-cpu;max;-L;/path/to/target/sysroot'
 ```
 
@@ -70,7 +71,7 @@ selection. `make test` builds all test programs and runs the complete CTest
 suite. Select an existing test directly for a focused check:
 
 ```sh
-ctest --test-dir build/x86_64-linux-gnu/Debug -R '^public_tasks_' \
+ctest --test-dir build/debug -R '^public_tasks_' \
   --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 ```
 
@@ -115,20 +116,20 @@ make benchmark
 make benchmark-parallel
 make benchmark-scheduler
 make benchmark-gc
-make test CONFIG=Release PERFORMANCE_GATE=ON
+make test CONFIG=release PERFORMANCE_GATE=ON
 ```
 
 The serial benchmark compares identical Lua workloads on pristine Lua and
 Luthr. It prints a table of median wall-time ratios for both collectors and
 saves `comparison.txt`, `samples.csv`, `summary.csv` and `metadata.json` under
-`build/<target>/<config>/benchmarks/lua/`. A ratio above 1 means Luthr takes
+`benchmarks/lua/` inside the build directory. A ratio above 1 means Luthr takes
 longer; CPU-time medians are retained in the CSV summary. `CONFIG` can override
 the Release default for diagnostic runs.
 The parallel benchmark measures shared-VM execution with host workers.
 The scheduler benchmark exercises the public task API, including mixed native
 work, completion latency, carrier limits and allocator/RSS observations.
 Drivers validate results and retain raw samples and summaries under
-`build/<target>/<config>/benchmarks/`. Interpret results with the recorded
+`benchmarks/` inside the build directory. Interpret results with the recorded
 affinity, CPU quota, and configuration.
 
 `PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
@@ -157,11 +158,11 @@ overhead; neither timing breakdown nor collector choice alone proves causality.
 ## SDK installation
 
 ```sh
-make install CONFIG=Release
-make install TARGET=x86_64-linux-musl CONFIG=Release
+make install CONFIG=release
+make install TARGET=x86_64-linux-musl CONFIG=release
 ```
 
-SDKs are staged under `build/sdk/<target>/<config>/`. Each contains static/shared
+SDKs are staged under `build/install/<target>/<config>/`. Each contains static/shared
 libraries, native and C89 headers, the interpreter/compiler, CMake/pkg-config
 metadata, documentation and license notices. Installed consumers use a matching
 target toolchain and libc. See the root [README](../README.md#embed-luthr) for
@@ -193,3 +194,9 @@ from an extracted copy of the archive. For cross-target Linux execution it
 uses `TEST_RUNNER` when set, or selects QEMU for ARM. Apple Silicon packages
 built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
 floor, and consumer link checks. Consumer execution requires a macOS host.
+
+`make release-local` runs the clean local release gate on the x86_64 Linux
+workstation with the prepared toolchains and QEMU. It requires a clean default
+branch with a verified signed commit and its exact lightweight release tag.
+On success, `dist/` contains the verified tarballs and `luthr-<version>-CHECKSUMS`.
+`make release-check` checks the release identity without starting a build.

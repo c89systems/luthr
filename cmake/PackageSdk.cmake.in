@@ -29,7 +29,7 @@ if(IS_SYMLINK "${checksums}")
   message(FATAL_ERROR "Checksum output is a symlink: ${checksums}")
 endif()
 if(NOT "@CMAKE_BUILD_TYPE@" STREQUAL "Release")
-  message(FATAL_ERROR "Package the SDK with CONFIG=Release")
+  message(FATAL_ERROR "Package the SDK with CONFIG=release")
 endif()
 
 find_program(tar NAMES gtar tar REQUIRED)

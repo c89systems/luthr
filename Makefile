@@ -3,28 +3,38 @@
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-TARGET ?= x86_64-linux-gnu
-CONFIG ?= $(if $(filter package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),Release,Debug)
+DEFAULT_TARGET := x86_64-linux-gnu
+TARGET ?= $(DEFAULT_TARGET)
+CONFIG ?= $(if $(filter package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
 PERFORMANCE_GATE ?= OFF
 BUILD_TESTING ?= ON
 LIFECYCLE_SCRIPTS_DIR ?= $(HOME)/.codex/skills/pkt-systems-cmake-lifecycle/scripts
-BUILD_DIR := $(ROOT)/build/$(TARGET)/$(CONFIG)
-RACE_BUILD_DIR := $(ROOT)/build/$(TARGET)/ThreadSanitizer
-RACE_FALLBACK_DIR := $(ROOT)/build/$(TARGET)/Debug
+BUILD_TYPE_debug := Debug
+BUILD_TYPE_release := Release
+BUILD_TYPE := $(BUILD_TYPE_$(CONFIG))
+ifeq ($(BUILD_TYPE),)
+$(error CONFIG must be debug or release)
+endif
+BUILD_ROOT := $(ROOT)/build/$(if $(filter $(DEFAULT_TARGET),$(TARGET)),,$(TARGET)/)
+BUILD_DIR := $(BUILD_ROOT)$(CONFIG)
+RACE_BUILD_DIR := $(BUILD_ROOT)thread-sanitizer
+RACE_FALLBACK_DIR := $(BUILD_ROOT)debug
+RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
-.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package format format-check clean
+.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package release-check release-local format format-check clean
 help:
-	@printf '%s\n' 'make [build|unit|test|benchmark|benchmark-parallel|benchmark-scheduler|benchmark-native|benchmark-pslog|benchmark-gc|memcheck|racecheck|install|package|format-check|clean]' 'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=Debug|Release JOBS=1' 'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' 'Set TEST_RUNNER to the emulator for local cross-target tests.' 'Set PERFORMANCE_GATE=ON to check one-worker wall time and two-worker app speedup.' 'Package and benchmark targets default to Release. Build and test targets default to Debug.' 'make unit: short, non-exhaustive implementation checks and affected product builds' 'make test, benchmark, memcheck, racecheck: final stabilization after runtime integration' 'make prepare: prepare the pinned toolchain, pristine Lua 5.5.1 reference and compatibility suites' 'make benchmark: upstream/Luthr comparison table, raw samples and medians' 'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' 'make benchmark-scheduler: public task scheduling and native compensation' 'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' 'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' 'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' 'make benchmark-gc: collector work, coordination and stopped-GC controls' 'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.'
+	@printf '%s\n' 'make [build|unit|test|benchmark|benchmark-parallel|benchmark-scheduler|benchmark-native|benchmark-pslog|benchmark-gc|memcheck|racecheck|install|package|release-check|release-local|format-check|clean]' 'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' 'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' 'Set TEST_RUNNER to the emulator for local cross-target tests.' 'Set PERFORMANCE_GATE=ON to check one-worker wall time and two-worker app speedup.' 'Package and benchmark targets default to release. Build and test targets default to debug.' 'make unit: short, non-exhaustive implementation checks and affected product builds' 'make test, benchmark, memcheck, racecheck: final stabilization after runtime integration' 'make prepare: prepare the pinned toolchain, pristine Lua 5.5.1 reference and compatibility suites' 'make benchmark: upstream/Luthr comparison table, raw samples and medians' 'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' 'make benchmark-scheduler: public task scheduling and native compensation' 'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' 'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' 'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' 'make benchmark-gc: collector work, coordination and stopped-GC controls' 'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.'
 	@printf '%s\n' 'make package CANDIDATE_VERSION=0.1.0: verify a Release SDK archive and checksum under build/packages/'
+	@printf '%s\n' 'make release-check: validate the signed, tagged default-branch revision' 'make release-local: clean, verify and assemble final tarballs and checksums under dist/'
 prepare:
 	if [[ "$(TARGET)" != arm64-apple-darwin || "$$(uname -s)" != Darwin ]]; then "$(LIFECYCLE_SCRIPTS_DIR)/cpkt-toolchains.sh" ensure "$(TARGET)"; fi
 	bash "$(ROOT)/tools/prepare_lua_reference.sh"
 configure:
-	cmake -S "$(ROOT)" -B "$(BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(TOOLCHAIN)" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE="$(CONFIG)" -DLUTHR_CANDIDATE_VERSION="$(CANDIDATE_VERSION)" -DBUILD_TESTING="$(BUILD_TESTING)" -DLUTHR_THREAD_SANITIZER=OFF -DCMAKE_CROSSCOMPILING_EMULATOR="$(TEST_RUNNER)" -DLUTHR_PERFORMANCE_GATE="$(PERFORMANCE_GATE)"
+	cmake -S "$(ROOT)" -B "$(BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(TOOLCHAIN)" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DLUTHR_CANDIDATE_VERSION="$(CANDIDATE_VERSION)" -DBUILD_TESTING="$(BUILD_TESTING)" -DLUTHR_THREAD_SANITIZER=OFF -DCMAKE_CROSSCOMPILING_EMULATOR="$(TEST_RUNNER)" -DLUTHR_PERFORMANCE_GATE="$(PERFORMANCE_GATE)"
 build: configure
 	cmake --build "$(BUILD_DIR)" --parallel "$(JOBS)"
 unit: configure
@@ -49,16 +59,20 @@ memcheck: build
 racecheck:
 	cmake -S "$(ROOT)" -B "$(RACE_BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(ROOT)/cmake/toolchains/bootlin.cmake" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DLUTHR_THREAD_SANITIZER=ON
 	cmake --build "$(RACE_BUILD_DIR)" --parallel "$(JOBS)"
-	$(MAKE) configure CONFIG=Debug
+	$(MAKE) configure CONFIG=debug
 	cmake --build "$(RACE_FALLBACK_DIR)" --target cross_api_test --parallel "$(JOBS)"
 # The pinned libtsan cannot recover libc jump buffers (also fails without Lua).
 # Keep this panic/longjmp case under Helgrind; do not suppress its race checks.
 	ctest --test-dir "$(RACE_FALLBACK_DIR)" -T MemCheck -R '^cross_api_foreign_error$$' --overwrite 'MemoryCheckCommandOptions=--tool=helgrind --error-exitcode=1 --history-level=approx --fair-sched=yes' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 	ctest --test-dir "$(RACE_BUILD_DIR)" -L parallel -E '^cross_api_foreign_error$$' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 install: build
-	cmake --install "$(BUILD_DIR)" --prefix "$(ROOT)/build/sdk/$(TARGET)/$(CONFIG)"
+	cmake --install "$(BUILD_DIR)" --prefix "$(ROOT)/build/install/$(TARGET)/$(CONFIG)"
 package: configure
 	cmake --build "$(BUILD_DIR)" --target package_sdk --parallel "$(JOBS)"
+release-check:
+	cmake "-DLUTHR_CANDIDATE_VERSION=$(CANDIDATE_VERSION)" -P "$(ROOT)/cmake/ReleaseCheck.cmake"
+release-local:
+	bash "$(ROOT)/tools/release-local.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)"
 # Runtime sources retain Lua's formatting; format the SDK and tests here.
 format:
 	cd "$(ROOT)" && rg --files src include tests -g '*.[ch]' -g '!src/runtime/**' -0 | xargs -0 clang-format -i
