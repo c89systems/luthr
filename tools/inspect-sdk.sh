@@ -15,9 +15,10 @@ for path in lib/libluthr.a lib/cmake/luthr/luthrConfig.cmake \
   lib/cmake/luthr/luthrConfigVersion.cmake lib/pkgconfig/luthr.pc \
   include/lua.h include/lauxlib.h include/lualib.h include/luaconf.h include/lua.hpp \
   include/luthr/lua.h include/luthr/lua_runtime.h include/luthr/tasks.h \
-  share/luthr/README.md share/luthr/LICENSE; do
+  share/luthr/README.md share/luthr/LICENSE share/luthr/NOTICES; do
   [[ -s "$path" ]] || fail "missing $path"
 done
+cmp -s "$root/NOTICES" share/luthr/NOTICES || fail 'upstream notices differ from the source'
 grep -Fxq "Version: $version" lib/pkgconfig/luthr.pc || fail "pkg-config version mismatch"
 grep -Fxq "target=$target" lib/pkgconfig/luthr.pc || fail "pkg-config target mismatch"
 

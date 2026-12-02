@@ -208,7 +208,7 @@ install(FILES "${facade_header}" include/luthr/lua_runtime.h include/luthr/tasks
 install(FILES src/runtime/lua.h src/runtime/luaconf.h src/runtime/lauxlib.h
   src/runtime/lualib.h src/runtime/lua.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs)
-install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr)
+install(FILES README.md LICENSE NOTICES DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr)
 install(FILES src/runtime/lua.h DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/src/runtime)
 configure_package_config_file(cmake/luthrConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"

@@ -326,4 +326,5 @@ on the application workloads.
 
 The [runtime design](docs/parallel-state-design.md) and [embedding policy
 guide](docs/embedding-policy.md) cover internals and host controls. Luthr is
-distributed under the [MIT license](LICENSE).
+distributed under the [MIT license](LICENSE). The [upstream notices](NOTICES)
+credit the code, documentation, and artwork included in Luthr.
