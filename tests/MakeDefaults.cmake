@@ -48,3 +48,12 @@ check(package release build/arm64-apple-darwin/release OFF TARGET=arm64-apple-da
 check(test release build/release ON CONFIG=release)
 check(test release build/x86_64-linux-musl/release ON TARGET=x86_64-linux-musl CONFIG=release)
 check(test release build/armhf-linux-gnu/release OFF TARGET=armhf-linux-gnu CONFIG=release)
+check(build debug build/debug OFF BUILD_TESTING=OFF)
+
+foreach(target IN ITEMS unit test memcheck racecheck benchmark)
+  execute_process(COMMAND "${make_program}" --no-print-directory --dry-run "${target}" BUILD_TESTING=OFF
+    WORKING_DIRECTORY "${source_dir}" RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(result EQUAL 0 OR NOT error MATCHES "${target} requires BUILD_TESTING=ON" OR NOT output STREQUAL "")
+    message(FATAL_ERROR "${target} must reject disabled testing before configure: ${output}${error}")
+  endif()
+endforeach()

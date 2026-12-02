@@ -2,7 +2,7 @@
 .NOTPARALLEL:
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
-ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+override ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DEFAULT_TARGET := x86_64-linux-gnu
 TARGET ?= $(DEFAULT_TARGET)
 CONFIG ?= $(if $(filter package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),release,debug)
@@ -12,6 +12,12 @@ TEST_RUNNER ?=
 PERFORMANCE_GATE ?= $(if $(TEST_RUNNER),OFF,$(if $(and $(filter test,$(MAKECMDGOALS)),$(filter release,$(CONFIG)),$(filter x86_64-linux-gnu x86_64-linux-musl,$(TARGET))),ON,OFF))
 BUILD_TESTING ?= ON
 LIFECYCLE_SCRIPTS_DIR ?= $(HOME)/.codex/skills/pkt-systems-cmake-lifecycle/scripts
+TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc
+ifneq ($(filter $(TEST_TARGETS),$(MAKECMDGOALS)),)
+ifneq ($(BUILD_TESTING),ON)
+$(error $(filter $(TEST_TARGETS),$(MAKECMDGOALS)) requires BUILD_TESTING=ON)
+endif
+endif
 BUILD_TYPE_debug := Debug
 BUILD_TYPE_release := Release
 BUILD_TYPE := $(BUILD_TYPE_$(CONFIG))
@@ -27,15 +33,34 @@ TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)
 
 .PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
 help:
-	@printf '%s\n' 'make [build|unit|test|benchmark|benchmark-parallel|benchmark-scheduler|benchmark-native|benchmark-pslog|benchmark-gc|memcheck|racecheck|install|package|release-check|release|format-check|clean]' 'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' 'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' 'Set TEST_RUNNER to the emulator for local cross-target tests.' 'Set PERFORMANCE_GATE=ON to check one-worker wall time and two-worker app speedup.' 'Package and benchmark targets default to release. Build and test targets default to debug.' 'make unit: short, non-exhaustive implementation checks and affected product builds' 'make test, benchmark, memcheck, racecheck: final stabilization after runtime integration' 'make prepare: prepare the pinned toolchain, pristine Lua 5.5.1 reference and compatibility suites' 'make benchmark: upstream/Luthr comparison table, raw samples and medians' 'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' 'make benchmark-scheduler: public task scheduling and native compensation' 'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' 'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' 'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' 'make benchmark-gc: collector work, coordination and stopped-GC controls' 'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.'
 	@printf '%s\n' \
+	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
+	  'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' \
+	  'Package and benchmark targets default to release. Build and test targets default to debug.' \
+	  'make prepare: prepare the pinned toolchain and upstream Lua reference inputs' \
+	  'make configure / build: configure or build the selected target' \
+	  'make unit: build and run the short unit suite' \
+	  'make test: run the complete CTest suite, with native x86_64 Release performance gates' \
+	  'make memcheck / racecheck: run native memory and race detector checks' \
+	  'make benchmark: upstream/Luthr comparison table, raw samples and medians' \
+	  'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' \
+	  'make benchmark-scheduler: public task scheduling and native compensation' \
+	  'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' \
+	  'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' \
+	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
+	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
+	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \
+	  'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.' \
+	  'make install: stage the selected SDK under build/install/' \
 	  'make package: build and verify the selected SDK archive under build/packages/' \
 	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
 	  'make release-matrix CANDIDATE_VERSION=0.1.0: test and package all seven targets locally' \
 	  'make prerelease: run the warm release matrix and native Debug tests' \
 	  'make prerelease-hardening: run native memory and race checks and full QEMU suites with benchmarks' \
 	  'make lifecycle-version-contract: validate the signed, tagged default-branch revision' \
-	  'make release: verify the signed release locally and assemble final tarballs under dist/'
+	  'make release: verify the signed release locally and assemble final tarballs under dist/' \
+	  'make format / format-check: format or check SDK and test C sources' \
+	  'make clean: remove local build/, dist/ and .cache/'
 prepare:
 	if [[ "$(TARGET)" != arm64-apple-darwin || "$$(uname -s)" != Darwin ]]; then "$(LIFECYCLE_SCRIPTS_DIR)/cpkt-toolchains.sh" ensure "$(TARGET)"; fi
 	bash "$(ROOT)/tools/prepare_lua_reference.sh"
