@@ -190,7 +190,7 @@ cover the installed tools and the checks for shipped artifacts.
 ## Binary packages
 
 ```sh
-make package TARGET=x86_64-linux-gnu CANDIDATE_VERSION=0.1.0
+make package TARGET=x86_64-linux-gnu CANDIDATE_VERSION=0.0.1
 ```
 
 `make package` produces `luthr-<version>-<target>.tar.gz` and its SHA-256
@@ -205,11 +205,11 @@ uses `TEST_RUNNER` when set, or selects QEMU for ARM. Apple Silicon packages
 built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
 floor, and consumer link checks. Consumer execution requires a macOS host.
 
-Run `make release-matrix CANDIDATE_VERSION=0.1.0` to exercise the seven-target
+Run `make release-matrix CANDIDATE_VERSION=0.0.1` to exercise the seven-target
 matrix locally. It runs the x86_64 Release suites with performance gates, ARM
 unit and end-to-end smoke tests under QEMU, and extracted SDK verification.
 The binary manifest lands in `build/packages/`.
-`make package-verify CANDIDATE_VERSION=0.1.0` rechecks that inventory.
+`make package-verify CANDIDATE_VERSION=0.0.1` rechecks that inventory.
 `make prerelease` adds formatting and native Debug tests.
 `make prerelease-hardening` runs native memory and race checks and the full ARM
 suites with performance benchmarks under QEMU. The manually dispatched

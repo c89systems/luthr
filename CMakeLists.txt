@@ -6,7 +6,7 @@ set(LUTHR_CANDIDATE_VERSION "" CACHE STRING "Explicit version for local release 
 include(cmake/Version.cmake)
 luthr_version("${CMAKE_CURRENT_SOURCE_DIR}" luthr_version)
 project(luthr VERSION "${luthr_version}" LANGUAGES C ASM)
-set(LUTHR_COMPATIBLE_SINCE 0.1.0)
+set(LUTHR_COMPATIBLE_SINCE 0.0.1)
 
 if((LUTHR_BOOTLIN_READY OR LUTHR_NATIVE_LINUX_READY) AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(luthr_os_define LUA_USE_LINUX)

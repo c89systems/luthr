@@ -54,7 +54,7 @@ help:
 	  'make install: stage the selected SDK under build/install/' \
 	  'make package: build and verify the selected SDK archive under build/packages/' \
 	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
-	  'make release-matrix CANDIDATE_VERSION=0.1.0: test and package all seven targets locally' \
+	  'make release-matrix CANDIDATE_VERSION=0.0.1: test and package all seven targets locally' \
 	  'make prerelease: run the warm release matrix and native Debug tests' \
 	  'make prerelease-hardening: run native memory and race checks and full QEMU suites with benchmarks' \
 	  'make lifecycle-version-contract: validate the signed, tagged default-branch revision' \

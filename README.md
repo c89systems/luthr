@@ -277,8 +277,8 @@ target_link_libraries(monitor PRIVATE luthr::shared)
 ```
 
 For a versioned SDK in the 0.1 release line, use
-`find_package(luthr 0.1.0...<0.2.0 REQUIRED CONFIG)` or
-`pkg-config --cflags --libs 'luthr >= 0.1.0'`.
+`find_package(luthr 0.0.1...<0.1.0 REQUIRED CONFIG)` or
+`pkg-config --cflags --libs 'luthr >= 0.0.1'`.
 
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/staged/luthr-sdk
