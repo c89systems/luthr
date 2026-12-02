@@ -339,7 +339,7 @@ l_sinline int luaX_tryunmarked (lua_State *L) {
 
 /* Foreign borrowers close the full gate and fence before joining the
 ** preferred carrier's short stack claim. */
-#if LUA_NATIVE_RESULT_VIEW && defined(__linux__)
+#if LUA_NATIVE_RESULT_VIEW
 __attribute__((always_inline))
 #endif
 l_sinline LUA_ARM_INLINE int luaX_claimnativevalues (lua_State *L, unsigned requests) {
@@ -362,7 +362,7 @@ l_sinline LUA_ARM_INLINE int luaX_trycarrier (lua_State *L, unsigned requests) {
 }
 
 /* Reading the frame and appending to it leave the observed slots intact. */
-#if LUA_NATIVE_RESULT_VIEW && defined(__linux__)
+#if LUA_NATIVE_RESULT_VIEW
 __attribute__((always_inline))
 #endif
 l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stackonly) {
