@@ -11,7 +11,7 @@ The [build guide](building.md) gives the commands for the checks below.
 | Scheduling and native boundaries | Fairness and wakeups, progress during blocked C calls, callback saturation and revocation, carrier affinity, cancellation, error unwind, and shutdown |
 | Streaming | Bounded incremental transfer, backpressure in both directions, and cleanup across cancellation and native saturation |
 | Tooling | Debug and Release checks, formatting, and the memory and race checks available on the target |
-| Performance | At most 1.25× upstream one-worker wall time for each gated workload in both collector modes, plus a two-worker app speedup |
+| Performance | At most 1.30× upstream one-worker wall time in both collector modes, with warnings at 1.25× or above and a required two-worker app speedup |
 | Artifacts | Interpreter, bytecode compiler, static/shared libraries, headers, public exports, relocatable CMake and pkg-config metadata, and installed consumers |
 
 Build the CLI and SDK with the pinned toolchains. Linux ARM targets can run

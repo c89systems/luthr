@@ -47,7 +47,7 @@ unit: configure
 	cmake --build "$(BUILD_DIR)" --target unit_build --parallel "$(JOBS)"
 	ctest --test-dir "$(BUILD_DIR)" -L unit --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 test: build
-	ctest --test-dir "$(BUILD_DIR)" --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+	cmake "-Dbuild_dir=$(BUILD_DIR)" "-Dperformance_gate=$(PERFORMANCE_GATE)" -P "$(ROOT)/tests/RunTests.cmake"
 benchmark: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_lua --parallel "$(JOBS)"
 benchmark-parallel: configure

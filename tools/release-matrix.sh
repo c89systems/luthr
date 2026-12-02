@@ -53,17 +53,19 @@ for target in "${targets[@]}"; do
   [[ $target != x86_64-linux-gnu ]] || release_dir=build/release
   performance=ON
   build_args=()
-  test_args=(-LE '^(install|lifecycle)$')
   if [[ -n $runner && $mode == release ]]; then
     performance=OFF
     build_args=(--target qemu_smoke_build)
-    test_args=(-L '^qemu_smoke$')
   fi
   options=(TARGET="$target" CONFIG=release BUILD_TESTING=ON PERFORMANCE_GATE="$performance" TEST_RUNNER="$runner")
   run_make configure "${options[@]}"
   cmake --build "$release_dir" --parallel "$jobs" "${build_args[@]}"
-  ctest --test-dir "$release_dir" "${test_args[@]}" \
-    --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+  if [[ $performance == ON ]]; then
+    cmake "-Dbuild_dir=$release_dir" -Dperformance_gate=ON -Drelease_matrix=ON -P tests/RunTests.cmake
+  else
+    ctest --test-dir "$release_dir" -L '^qemu_smoke$' \
+      --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+  fi
   if [[ $mode == release ]]; then
     cmake --build "$release_dir" --target package_sdk --parallel "$jobs"
   fi

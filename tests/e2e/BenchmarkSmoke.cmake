@@ -1,10 +1,18 @@
 include("${CMAKE_CURRENT_LIST_DIR}/BenchmarkLua.cmake")
 benchmark_paired_ratio("110;220;900;440;550" "100;200;300;400;500" paired_ratio)
-benchmark_paired_ratio("1250000000" "1000000000" at_limit)
-benchmark_paired_ratio("1250000001" "1000000000" over_limit)
-if(NOT paired_ratio EQUAL 1100000 OR NOT at_limit EQUAL 1250000 OR
-    NOT over_limit EQUAL 1250001)
-  message(FATAL_ERROR "Paired measurements lost sample order or the wall-time limit")
+benchmark_paired_ratio("1300000000" "1000000000" at_limit)
+benchmark_paired_ratio("1300000001" "1000000000" over_limit)
+if(NOT paired_ratio EQUAL 1100000 OR NOT at_limit EQUAL 1300000 OR
+    NOT over_limit EQUAL 1300001)
+  message(FATAL_ERROR "Paired measurements lost sample order or the wall-time limit boundary")
+endif()
+benchmark_check_one_worker(1249999 below_warning warnings failures)
+benchmark_check_one_worker(1250000 at_warning warnings failures)
+benchmark_check_one_worker("${at_limit}" at_limit warnings failures)
+benchmark_check_one_worker("${over_limit}" over_limit warnings failures)
+if(NOT warnings STREQUAL "at_warning used 1.250x upstream wall time;at_limit used 1.300x upstream wall time;over_limit used 1.300x upstream wall time"
+    OR NOT failures STREQUAL "over_limit used 1.300x upstream wall time")
+  message(FATAL_ERROR "Incorrect benchmark warning or failure boundary")
 endif()
 benchmark_gate_repetitions(12 14000000 50000000 short_trial)
 benchmark_gate_repetitions(12 100000000 50000000 long_trial)

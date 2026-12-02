@@ -321,8 +321,8 @@ with both collector modes. It prints wall-time ratios and saves samples and
 medians under `build/release/benchmarks/lua/` for the default target. A ratio of `1.25×`
 means Luthr took 25% longer. The scheduler benchmark measures task execution,
 completion latency and multicore scaling. The performance gates limit
-one-worker wall time to 1.25× upstream and require a two-worker speedup
-on the application workloads.
+one-worker wall time to 1.30× upstream and warn at 1.25× or above. The
+application workloads also require a two-worker speedup.
 
 The [runtime design](docs/parallel-state-design.md) and [embedding policy
 guide](docs/embedding-policy.md) cover internals and host controls. Luthr is

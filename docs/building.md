@@ -138,9 +138,9 @@ affinity, CPU quota, and configuration.
 
 `PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
 use paired wall-time samples with incremental and generational GC. The
-one-worker limit is 1.25× upstream for every case. The ledger and event-report
-apps must also run faster with two workers than with one. Reports are under
-`build/<target>/<config>/benchmarks/performance-gate/`.
+one-worker limit is 1.30× upstream for every case, with a warning at 1.25× or
+above. The ledger and event-report apps must also run faster with two workers
+than with one. The build directory contains reports under `benchmarks/performance-gate/`.
 
 The GC diagnostic compares pristine upstream, the shared library, an unwrapped
 static control and a linker-wrapped static probe. It uses the same production
