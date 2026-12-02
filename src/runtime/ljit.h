@@ -94,7 +94,9 @@ typedef struct LuaTraceNode {
 } LuaTraceNode;
 
 typedef struct LuaCallTrace {
+#if defined(__arm__)
   unsigned builtin_slot;  /* atomic, one-based hash slot hint */
+#endif
   unsigned short integers;
   lu_byte captures, writes, arguments, environment, name, count;
   LuaTraceNode nodes[LUA_TRACE_NODES];

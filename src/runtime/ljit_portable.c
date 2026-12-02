@@ -1192,6 +1192,7 @@ l_sinline int traceequal (const TValue *left, const TValue *right,
   return -1;
 }
 
+#if defined(__arm__)
 static int __attribute__((noinline)) lookuptraceassert (lua_State *L,
     Table *table, TString *key, unsigned *slot) {
   TValue builtin;
@@ -1227,6 +1228,7 @@ l_sinline LUA_ARM_INLINE int traceassert (lua_State *L, Table *table,
   }
   return lookuptraceassert(L, table, key, slot);
 }
+#endif
 
 luaAT_entry(, int, luaJ_calltrace,
             (lua_State *L, LClosure *closure, LuaCallTrace *trace,
@@ -1238,14 +1240,24 @@ luaAT_entry(, int, luaJ_calltrace,
   TValue *write = NULL;
   const TValue *returned = NULL;
   TValue environment;
+#if !defined(__arm__)
+  TValue builtin;
+#endif
   const LuaTraceNode *node = trace->nodes;
   unsigned mask, i;
   if (__atomic_load_n(&closure->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
-      !readcapture(L, closure, &environment, trace->environment) ||
-      !ttistable(&environment) ||
+      !readcapture(L, closure, &environment, trace->environment))
+    return -1;
+#if defined(__arm__)
+  if (!ttistable(&environment) ||
       !traceassert(L, hvalue(&environment), tsvalue(closure->p->k + trace->name),
                     &trace->builtin_slot))
     return -1;
+#else
+  if (!getfield(L, &builtin, &environment, closure->p->k + trace->name) ||
+      !checktag(&builtin, LUA_VBCF) || bcfindex(&builtin) != LUA_LEAF_ASSERT)
+    return -1;
+#endif
   for (i = 0; i < LUA_TRACE_ARGS && i < trace->arguments; i++)
     values[i] = s2v(base + i);
   /* Take each private binding once while the stack claim stabilizes it.
