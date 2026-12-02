@@ -79,8 +79,25 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
 #if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
-  if (slot < LUA_NATIVE_ARGUMENTS)
-    return __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
+  if (slot < LUA_NATIVE_ARGUMENTS) {
+    uint64_t argument = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
+#if defined(__arm__)
+    if (argument == 0 && slot < 2) {
+      LuaNativeState view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+      if (view & LUA_NATIVE_ARGUMENT_PAIR) {
+        if (slot == 0) {
+          unsigned tag = (view ^ LUA_NATIVE_ARGUMENT_PAIR) >> LUA_NATIVE_PAIR_TAG_SHIFT;
+          return cast(uint64_t, tag) << LUA_ARGUMENT_TAG_SHIFT;
+        }
+        uint32_t bits = (view >> LUA_NATIVE_FRAME_SHIFT) & LUA_NATIVE_PAIR_MASK;
+        uint64_t integer = cast(uint64_t, bits ^ LUA_NATIVE_PAIR_SIGN) - LUA_NATIVE_PAIR_SIGN;
+        return LUA_ARGUMENT_TAG(LUA_VNUMINT) | LUA_ARGUMENT_INLINE |
+               (integer & LUA_ARGUMENT_INTEGER);
+      }
+    }
+#endif
+    return argument;
+  }
   if (idx == -1) {
     LuaNativeState state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
 #if defined(__arm__)

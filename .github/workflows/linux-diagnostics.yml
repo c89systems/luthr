@@ -118,7 +118,8 @@ jobs:
               if [[ "$TARGET" == aarch64-* ]]; then
                 workloads+=(streaming)
               else
-                workloads+=(streaming buffered_io module_loading tables calendar allocation_gc ledger event_report)
+                workloads+=(streaming buffered_io module_loading tables calendar allocation_gc
+                  strings utf8_binary ledger event_report)
               fi
               for workload in "${workloads[@]}"; do
                 bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.so.0" "$workload"

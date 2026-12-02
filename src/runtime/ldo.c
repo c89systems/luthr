@@ -1321,6 +1321,27 @@ l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
                              : luaX_trysharedaccess(L, requests);
 }
 
+#if defined(__arm__)
+/* The first argument needs only its type. Put a small second integer and
+** the known frame depth in the same word. Any stack claim retires both. */
+l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId top) {
+  const TValue *first = s2v(func + 1), *second = s2v(func + 2);
+  unsigned tag;
+  lua_Unsigned value;
+  if (top != func + 3 || !ttisinteger(second)) return 0;
+  tag = ttypetag(first);
+  switch (tag) {
+    case LUA_VUSERDATA: case LUA_VLIGHTUSERDATA:
+    case LUA_VSHRSTR: case LUA_VLNGSTR: case LUA_VNUMINT:
+      return 0;
+  }
+  value = l_castS2U(ivalue(second));
+  if (value + LUA_NATIVE_PAIR_SIGN > LUA_NATIVE_PAIR_MASK) return 0;
+  return LUA_NATIVE_ARGUMENT_PAIR | ((tag + 1u) << LUA_NATIVE_PAIR_TAG_SHIFT) |
+         ((cast_uint(value) & LUA_NATIVE_PAIR_MASK) << LUA_NATIVE_FRAME_SHIFT);
+}
+#endif
+
 /* A scalar loop continues under a stack ticket while its managed slot
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
@@ -1354,7 +1375,28 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       luaX_releaseread(L, idle);
     }
     else {
+#if defined(__arm__)
+      LuaStackGate *gate = &L->stack_gate;
+      int observe = frame->stack_ticket ||
+        luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
+      LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
+      if (pair != 0) {
+        lua_assert(__atomic_load_n(&gate->arguments[0], __ATOMIC_RELAXED) == 0);
+        luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
+      }
+      else
+#endif
       luaW_publishloopframe(L, func, status, publish);
+#if defined(__arm__)
+      if (observe) {
+        /* loopcallcontext checked physical capacity. The new C frame
+        ** reserves LUA_MINSTACK slots beyond its arguments. */
+        if (pair != 0) __atomic_store_n(&gate->native_state, pair, __ATOMIC_RELEASE);
+        else luaX_setframeview(gate, cast_uint(argtop - func));
+        if (!frame->stack_ticket) luaX_leavesharedread(L);
+      }
+      else
+#endif
       leaveloopstack(frame);
     }
   }

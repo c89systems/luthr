@@ -26,9 +26,11 @@ static void *observe_stack(void *data) {
   StackProbe *probe = data;
   lua_State *L = probe->state;
   unsigned i;
+  lua_settop(L, 2);
   __atomic_store_n(&probe->ready, 1, __ATOMIC_RELEASE);
   for (i = 0; i < 1024; ++i) {
-    if (lua_tocfunction(L, 2) != native_binding ||
+    int depth = lua_gettop(L);
+    if ((depth != 2 && depth != 3) || lua_tocfunction(L, 2) != native_binding ||
         (i % 16 == 0 && lua_gc(L, LUA_GCCOLLECT) != 0)) {
       probe->failed = 1;
       break;
@@ -48,12 +50,13 @@ static int exercise_stack(lua_State *L) {
   while (!__atomic_load_n(&probe.ready, __ATOMIC_ACQUIRE))
     sched_yield();
   do {
+    lua_settop(L, 2);
     if (lua_gettop(L) != 2)
       failed = 1;
     lua_pushvalue(L, 2);
     if (lua_gettop(L) != 3 || lua_tocfunction(L, -1) != native_binding)
       failed = 1;
-    lua_pop(L, 1);
+    lua_settop(L, 2);
   } while (++i < 1024 || !__atomic_load_n(&probe.done, __ATOMIC_ACQUIRE));
   if (pthread_join(observer, NULL) != 0 || failed || probe.failed)
     return luaL_error(L, "concurrent stack observation failed");

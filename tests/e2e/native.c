@@ -21,6 +21,20 @@ static int callback(lua_State *state) {
   return 1;
 }
 
+static int inspect_pair(lua_State *state) {
+  int kind = lua_type(state, 1);
+  lua_Integer value = luaL_checkinteger(state, 2);
+  lua_settop(state, 2);
+  if (lua_gettop(state) != 2 || !lua_isinteger(state, 2) ||
+      lua_tonumber(state, 2) != (lua_Number)value)
+    return luaL_error(state, "invalid native pair");
+  lua_rotate(state, 1, 1);
+  if (lua_type(state, 2) != kind || lua_tointeger(state, 1) != value)
+    return luaL_error(state, "stale native pair after rotation");
+  lua_pushinteger(state, value);
+  return 1;
+}
+
 static int call(lua_State *state) {
   lua_Integer wanted = luaL_checkinteger(state, 1);
   luaL_argcheck(state, wanted >= LUA_MULTRET && wanted <= 4, 1,
@@ -162,6 +176,7 @@ static int pump(lua_State *state) {
 int luaopen_compat_fixture(lua_State *state);
 int luaopen_compat_fixture(lua_State *state) {
   static const luaL_Reg functions[] = {{"callback", callback},
+                                       {"inspect_pair", inspect_pair},
                                        {"call", call},
                                        {"reference", reference},
                                        {"rebox", rebox},

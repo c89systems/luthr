@@ -57,6 +57,10 @@ enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 #if defined(__arm__)
 /* The stack size bound leaves this bit above every encoded frame depth. */
 #define LUA_NATIVE_RESULT UINT32_C(0x80000000)
+#define LUA_NATIVE_ARGUMENT_PAIR UINT32_C(0x40000000)
+enum { LUA_NATIVE_PAIR_TAG_SHIFT = 24 };
+#define LUA_NATIVE_PAIR_SIGN (UINT32_C(1) << 21)
+#define LUA_NATIVE_PAIR_MASK ((LUA_NATIVE_PAIR_SIGN << 1) - 1)
 #define LUA_NATIVE_STORAGE_TAG 3u
 #endif
 
@@ -163,12 +167,22 @@ l_sinline LUA_ARM_INLINE void luaX_clearframeview (LuaStackGate *gate) {
                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
+l_sinline LUA_ARM_INLINE void luaX_setframeview (LuaStackGate *gate,
+                                                  unsigned depth) {
+#if defined(__arm__)
+  if (depth >= LUA_NATIVE_ARGUMENT_PAIR >> LUA_NATIVE_FRAME_SHIFT) depth = 0;
+#endif
+  __atomic_store_n(&gate->native_state, depth << LUA_NATIVE_FRAME_SHIFT,
+                   __ATOMIC_RELEASE);
+}
+
 l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
   LuaNativeState view = __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE);
 #if LUA_NATIVE_RESULT_VIEW
   if (view > UINT32_MAX) return 0;
 #elif defined(__arm__)
   if (view == LUA_NATIVE_RESULT) return 0;
+  if (view & LUA_NATIVE_ARGUMENT_PAIR) return 3;
 #endif
   return cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
 }

@@ -266,9 +266,7 @@ static int __attribute__((noinline)) checkstacklocked (lua_State *L, int n) {
 l_sinline int publishframeview (lua_State *L, CallInfo *ci, StkId top) {
   if (isLua(ci) || ci->top.p - top < LUA_MINSTACK ||
       L->stack_last.p - top <= LUA_MINSTACK) return 0;
-  __atomic_store_n(&L->stack_gate.native_state,
-                   cast_uint(top - ci->func.p) << LUA_NATIVE_FRAME_SHIFT,
-                   __ATOMIC_RELEASE);
+  luaX_setframeview(&L->stack_gate, cast_uint(top - ci->func.p));
   return 1;
 }
 
@@ -389,6 +387,12 @@ luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
   int stackonly = 1;
   int bounded = 1;
   uintptr_t owner;
+#if defined(__arm__)
+  /* Stack writers retire the published depth before changing it. An
+  ** equal depth completes this operation without touching the stack. */
+  if (idx >= 0 && luaX_readframeview(&L->stack_gate) == cast_uint(idx) + 1u)
+    return;
+#endif
  retry:
   owner = bounded ? luaX_enterbounded(L, stackonly)
                   : luaX_valueenter(L, stackonly);

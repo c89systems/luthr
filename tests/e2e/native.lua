@@ -7,6 +7,20 @@ assert(native.callback(function(value)
 end,21)==42)
 
 do
+  local inspect, first = native.inspect_pair, function() end
+  local total = 0
+  for i = -256, 256 do total = total + inspect(first, i) end
+  assert(total == 0)
+  local limit = 1 << 21
+  for _, value in ipairs({-limit - 1, -limit, limit - 1, limit,
+                          math.mininteger, math.maxinteger}) do
+    assert(inspect(first, value) == value)
+    assert(inspect('two\0bytes', value) == value)
+    assert(inspect(nil, value) == value)
+  end
+end
+
+do
   local function affine(value) return 3 * value + 7 end
   for i = -16, 16 do
     assert(native.callback(affine, i) == 3 * i + 7)
