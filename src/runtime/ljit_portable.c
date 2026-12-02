@@ -1070,7 +1070,7 @@ static int lowertracepath (const Proto *p, LuaCallTrace *trace, unsigned pc,
     switch (GET_OPCODE(ins)) {
       case OP_GETUPVAL:
         *dst = traceoperand(TRACE_FIRST_CAPTURE + b);
-        trace->captures |= 1u << dst->source;
+        trace->captures |= 1u << b;
         break;
       case OP_MOVE:
         *dst = registers.registers[b];
@@ -1132,8 +1132,8 @@ static int lowertracepath (const Proto *p, LuaCallTrace *trace, unsigned pc,
           return -1;
         registers.target = TRACE_FIRST_CAPTURE + b;
         registers.write = *dst;
-        trace->captures |= 1u << registers.target;
-        trace->writes |= 1u << registers.target;
+        trace->captures |= 1u << b;
+        trace->writes |= 1u << b;
         trace->integers |= 1u << dst->source;
         break;
       case OP_RETURN0: case OP_RETURN1:
@@ -1157,22 +1157,39 @@ static int lowertracepath (const Proto *p, LuaCallTrace *trace, unsigned pc,
 
 int luaJ_lowercalltrace (const Proto *p, LuaCallTrace *trace) {
   TraceRegisters registers = { .target = TRACE_NO_VALUE };
+  Instruction first = *p->code;
   int i;
   if (p->numparams > LUA_TRACE_ARGS || p->sizeupvalues > LUA_TRACE_CAPTURES ||
       p->maxstacksize > LUA_TRACE_REGISTERS ||
-      GET_OPCODE(p->code[0]) != OP_GETTABUP) return 0;
+      GET_OPCODE(first) != OP_GETTABUP) return 0;
   for (i = 0; i < p->maxstacksize; i++)
     registers.registers[i] = traceoperand(i < p->numparams ? i : TRACE_NO_VALUE);
-  registers.registers[GETARG_A(p->code[0])] = traceoperand(TRACE_ASSERT);
+  registers.registers[GETARG_A(first)] = traceoperand(TRACE_ASSERT);
+  trace->arguments = p->numparams;
+  trace->environment = cast_byte(GETARG_B(first));
+  trace->name = cast_byte(GETARG_C(first));
   return lowertracepath(p, trace, 1, 1, registers) == 0 && trace->writes != 0;
 }
 
-static const TValue *tracevalue (const TValue *const *values, LuaTraceOperand operand,
-                                  TValue *scratch) {
-  const TValue *value = values[operand.source];
-  if (operand.add == 0) return value;
-  setivalue(scratch, intop(+, ivalue(value), operand.add));
-  return scratch;
+/* Branches use the scalar comparison directly. Comparisons requiring
+** conversion, string contents or a metamethod replay the original code. */
+l_sinline int traceequal (const TValue *left, const TValue *right,
+                           const LuaTraceNode *node) {
+  int tag = rawtt(left);
+  if (tag == LUA_VNUMINT && ttisinteger(right))
+    return intop(+, ivalue(left), node->left.add) ==
+           intop(+, ivalue(right), node->right.add);
+  if (ttype(left) != ttype(right)) return 0;
+  if (ttisstring(left)) {
+    if (tsvalue(left) == tsvalue(right)) return 1;
+    return ttisshrstring(left) && ttisshrstring(right) ? 0 : -1;
+  }
+  if ((ttistable(left) || ttisfulluserdata(left)) && tag == rawtt(right))
+    return gcvalue(left) == gcvalue(right) ? 1 : -1;
+  if (tag == LUA_VNIL || tag == LUA_VFALSE || tag == LUA_VTRUE)
+    return tag == rawtt(right);
+  if (tag == LUA_VNUMFLT && ttisfloat(right)) return fltvalue(left) == fltvalue(right);
+  return -1;
 }
 
 luaAT_entry(, int, luaJ_calltrace,
@@ -1183,23 +1200,25 @@ luaAT_entry(, int, luaJ_calltrace,
   static const TValue falsity = {.tt_ = LUA_VFALSE}, truth = {.tt_ = LUA_VTRUE};
   const TValue *values[TRACE_NO_VALUE];
   TValue *write = NULL;
-  TValue builtin, scratch[2];
+  const TValue *returned = NULL;
+  TValue environment, builtin;
   const LuaTraceNode *node = trace->nodes;
-  const Proto *p = closure->p;
   unsigned mask, i;
-  if (!luaA_local(L, obj2gco(closure)) ||
-      !readcapturedfield(L, closure, &builtin, *p->code) ||
+  if (__atomic_load_n(&closure->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      !readcapture(L, closure, &environment, trace->environment) ||
+      !getfield(L, &builtin, &environment, closure->p->k + trace->name) ||
       !checktag(&builtin, LUA_VBCF) || bcfindex(&builtin) != LUA_LEAF_ASSERT)
     return -1;
-  for (i = 0; i < p->numparams; i++) values[i] = s2v(base + i);
-  /* Private cells cannot change during this stack claim. Resolve each
-  ** binding once, including aliases introduced by debug.upvaluejoin. */
+  for (i = 0; i < LUA_TRACE_ARGS && i < trace->arguments; i++)
+    values[i] = s2v(base + i);
+  /* Take each private binding once while the stack claim stabilizes it.
+  ** Aliases introduced by debug.upvaluejoin can resolve to the same slot. */
   for (mask = trace->captures; mask != 0; mask &= mask - 1) {
     i = __builtin_ctz(mask);
-    UpVal *cell = luaF_capturecell(closure, i - TRACE_FIRST_CAPTURE);
+    UpVal *cell = luaF_capturecell(closure, i);
     if (!luaF_localupval(L, cell) || ((trace->writes & (1u << i)) && !upisopen(cell)))
       return -1;
-    values[i] = luaF_privateslot(L, cell);
+    values[TRACE_FIRST_CAPTURE + i] = luaF_privateslot(L, cell);
   }
   for (mask = trace->integers; mask != 0; mask &= mask - 1)
     if (!ttisinteger(values[__builtin_ctz(mask)])) return -1;
@@ -1207,28 +1226,29 @@ luaAT_entry(, int, luaJ_calltrace,
   values[TRACE_FALSE] = &falsity;
   values[TRACE_TRUE] = &truth;
   while (node->kind == TRACE_BRANCH) {
-    const TValue *left = tracevalue(values, node->left, &scratch[0]);
-    const TValue *right = tracevalue(values, node->right, &scratch[1]);
-    int equal = ttisinteger(left) && ttisinteger(right) ? ivalue(left) == ivalue(right)
-                                                       : comparevalues(left, right);
+    const TValue *left = values[node->left.source];
+    const TValue *right = values[node->right.source];
+    int equal = traceequal(left, right, node);
     if (equal < 0) return -1;
     node = trace->nodes + (equal ? node->equal : node->unequal);
   }
   if (node->kind == TRACE_REPLAY || gethookmask(L) || luaTK_hasstops(L)) return -1;
   if (node->kind != TRACE_RETURN) write = cast(TValue *, values[node->kind]);
-  i = node->left.source;
-  if (i != TRACE_NO_VALUE) {
-    /* A return can read an alias of the pending store. Replay its load at
-    ** the original instruction so it observes the appropriate value. */
-    if (write != NULL && values[i] == write) return -1;
-    setobj(L, result, tracevalue(values, node->left, &scratch[0]));
+  if (node->left.source != TRACE_NO_VALUE) {
+    returned = values[node->left.source];
+    /* A return can read an alias of the pending store. Replay its load. */
+    if (returned == write) return -1;
+    if (node->left.add != 0) {
+      setivalue(result, intop(+, ivalue(returned), node->left.add));
+    }
+    else { setobj(L, result, returned); }
   }
   if (write != NULL) {
-    const TValue *value = tracevalue(values, node->right, &scratch[0]);
-    setivalue(write, ivalue(value));
+    const TValue *source = values[node->right.source];
+    setivalue(write, intop(+, ivalue(source), node->right.add));
   }
   *ticks = node->ticks;
-  return i != TRACE_NO_VALUE;
+  return returned != NULL;
 }
 #endif
 

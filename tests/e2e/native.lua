@@ -60,6 +60,17 @@ do
   assert(result == expected and count == limit and calls == 1)
   assert(native.callback(receive, expected) == nil and count == limit)
 
+  count = 0
+  expected = 'short\0string'
+  assert(native.callback(receive, 'short' .. string.char(0) .. 'string') == expected)
+  expected = string.rep('different allocations', 8)
+  local equivalent = string.rep('different allocations', 7) .. 'different allocations'
+  assert(native.callback(receive, equivalent) == expected and count == 2)
+  expected = 0x20000000000000
+  assert(native.callback(receive, expected + 0.0) == expected and count == 3)
+  expected = expected + 1
+  assert(not pcall(native.callback, receive, 0x20000000000000 + 0.0) and count == 3)
+
   local checked, compared = 0, 0
   environment.assert = function(passed)
     assert(passed)

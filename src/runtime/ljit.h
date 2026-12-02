@@ -93,8 +93,8 @@ typedef struct LuaTraceNode {
 } LuaTraceNode;
 
 typedef struct LuaCallTrace {
-  unsigned short captures, integers, writes;
-  lu_byte count;
+  unsigned short integers;
+  lu_byte captures, writes, arguments, environment, name, count;
   LuaTraceNode nodes[LUA_TRACE_NODES];
 } LuaCallTrace;
 
