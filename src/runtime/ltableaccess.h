@@ -47,34 +47,6 @@ l_sinline Node *luaH_shortposition (Node *nodes, TString *key) {
   return nodes + lmod(key->hash, twoto(nodes->u.lsize));
 }
 
-#if defined(__aarch64__)
-/* The tag publishes the first value. Returning components from a reused
-** slot makes its preceding layout change visible to the caller. */
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic warning "-Wtsan"
-#endif
-l_sinline int luaH_readprimaryshortstr (Table *table, Node *nodes,
-                                         TString *key, uint64_t layout,
-                                         TValue *value) {
-  const Node *node = luaH_shortposition(nodes, key);
-  if (__atomic_load_n(&node->u.key_tt, __ATOMIC_RELAXED) != ctb(LUA_VSHRSTR))
-    return 0;
-  value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_RELAXED);
-  if (isempty(value)) return 0;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_RELAXED) != obj2gco(key))
-    return 0;
-  __atomic_load(&node->u.value_, &value->value_, __ATOMIC_RELAXED);
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
-                          layout);
-}
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
-#endif
-
 l_sinline const TValue *luaH_shortslot (Node *node, TString *key) {
   lua_assert(strisinterned(key));
   for (;;) {

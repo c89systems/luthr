@@ -1228,27 +1228,6 @@ l_sinline LUA_ARM_INLINE int traceassert (lua_State *L, Table *table,
   }
   return lookuptraceassert(L, table, key, slot);
 }
-#else
-/* The common binding is a scalar in the retained primary bucket. Validate
-** its tag and builtin ID without boxing the field through a general read. */
-l_sinline int traceassert (lua_State *L, const TValue *environment,
-                            const TValue *key) {
-  TValue builtin;
-  Table *table;
-  uint64_t layout;
-  Node *nodes;
-  if (!ttistable(environment)) return 0;
-  table = hvalue(environment);
-  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
-      !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) &&
-      luaH_readprimaryshortstr(table, nodes, tsvalue(key), layout, &builtin) &&
-      !luaC_tracing(L))
-    return checktag(&builtin, LUA_VBCF) && bcfindex(&builtin) == LUA_LEAF_ASSERT;
-  return getfield(L, &builtin, environment, key) &&
-         checktag(&builtin, LUA_VBCF) && bcfindex(&builtin) == LUA_LEAF_ASSERT;
-}
 #endif
 
 luaAT_entry(, int, luaJ_calltrace,
@@ -1261,6 +1240,9 @@ luaAT_entry(, int, luaJ_calltrace,
   TValue *write = NULL;
   const TValue *returned = NULL;
   TValue environment;
+#if !defined(__arm__)
+  TValue builtin;
+#endif
   const LuaTraceNode *node = trace->nodes;
   unsigned mask, i;
   if (__atomic_load_n(&closure->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
@@ -1272,7 +1254,8 @@ luaAT_entry(, int, luaJ_calltrace,
                     &trace->builtin_slot))
     return -1;
 #else
-  if (!traceassert(L, &environment, closure->p->k + trace->name))
+  if (!getfield(L, &builtin, &environment, closure->p->k + trace->name) ||
+      !checktag(&builtin, LUA_VBCF) || bcfindex(&builtin) != LUA_LEAF_ASSERT)
     return -1;
 #endif
   for (i = 0; i < LUA_TRACE_ARGS && i < trace->arguments; i++)
