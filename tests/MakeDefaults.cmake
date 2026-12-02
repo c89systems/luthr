@@ -22,3 +22,4 @@ foreach(target IN ITEMS benchmark benchmark-parallel benchmark-scheduler benchma
   check("${target}" Debug CONFIG=Debug)
 endforeach()
 check(build Release CONFIG=Release)
+check(package Release)

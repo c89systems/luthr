@@ -21,7 +21,8 @@ about hardware performance on the corresponding native platform. The Apple
 Silicon workflow runs native correctness, installed-consumer, and performance
 checks for `arm64-apple-darwin`.
 
-Check the shipped artifact layout and link consumers against its installed
-headers and libraries. Read the benchmark samples alongside their summaries
-when a gate is near its threshold. Record incomplete checks and the evidence
-for each supported target before tagging a release.
+Use `make package` for each target to verify the archive's layout and link
+consumers against its extracted headers and libraries. Read the benchmark
+samples alongside their summaries when a gate is near its threshold. Record
+incomplete checks and the evidence for each supported target before tagging a
+release.

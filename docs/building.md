@@ -31,7 +31,7 @@ checked-in files under `src/`.
 
 `TARGET`, `CONFIG` (`Debug` or `Release`) and `JOBS` select the build. The
 defaults are `x86_64-linux-gnu`, Debug, and one build job. Benchmark targets
-default to Release.
+and `make package` default to Release.
 Run operations serially, keeping sources
 and prepared tools stable until each operation finishes.
 
@@ -175,3 +175,21 @@ Installed executables and libraries use relative runtime paths. SDK test
 binaries use the selected toolchain's loader or an emulator where needed.
 [Command-line examples](cli.md) and [release verification](implementation-plan.md)
 cover the installed tools and the checks for shipped artifacts.
+
+## Binary packages
+
+```sh
+make package TARGET=x86_64-linux-gnu CANDIDATE_VERSION=0.1.0
+```
+
+`make package` produces `luthr-<version>-<target>.tar.gz` and its SHA-256
+checksum in `build/packages/`. Each archive contains the full Release SDK
+for one architecture and libc. The build uses the exact lightweight Git
+release tag on `HEAD` or an explicit candidate version. Untagged builds
+without an override use `0.0.0`.
+
+Packaging requires GNU tar and gzip. It checks metadata and builds consumers
+from an extracted copy of the archive. For cross-target Linux execution it
+uses `TEST_RUNNER` when set, or selects QEMU for ARM. Apple Silicon packages
+built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
+floor, and consumer link checks. Consumer execution requires a macOS host.

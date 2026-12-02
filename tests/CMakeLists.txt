@@ -1411,6 +1411,9 @@ set_tests_properties(clean_scope PROPERTIES LABELS lifecycle TIMEOUT 10)
 add_test(NAME make_defaults COMMAND "${CMAKE_COMMAND}"
   "-Dsource_dir=${PROJECT_SOURCE_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/MakeDefaults.cmake")
 set_tests_properties(make_defaults PROPERTIES LABELS "lifecycle;unit" TIMEOUT 10)
+add_test(NAME version_contract COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/version.sh"
+  "${PROJECT_SOURCE_DIR}/cmake/Version.cmake" "${CMAKE_CURRENT_BINARY_DIR}/version-fixture")
+set_tests_properties(version_contract PROPERTIES LABELS lifecycle TIMEOUT 10)
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND CMAKE_BUILD_TYPE STREQUAL "Debug")
   add_test(NAME toolchain_required COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/toolchain-required.sh"
     "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/no-toolchain")

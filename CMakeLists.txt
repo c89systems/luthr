@@ -2,7 +2,11 @@ cmake_minimum_required(VERSION 3.25)
 if(NOT CMAKE_TOOLCHAIN_FILE)
   message(FATAL_ERROR "Luthr requires CMAKE_TOOLCHAIN_FILE=cmake/toolchains/<toolchain>.cmake. Select it with make configure TARGET=<target>.")
 endif()
-project(luthr VERSION 0.1.0 LANGUAGES C ASM)
+set(LUTHR_CANDIDATE_VERSION "" CACHE STRING "Explicit version for local release rehearsals")
+include(cmake/Version.cmake)
+luthr_version("${CMAKE_CURRENT_SOURCE_DIR}" luthr_version)
+project(luthr VERSION "${luthr_version}" LANGUAGES C ASM)
+set(LUTHR_COMPATIBLE_SINCE 0.1.0)
 
 if((LUTHR_BOOTLIN_READY OR LUTHR_NATIVE_LINUX_READY) AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(luthr_os_define LUA_USE_LINUX)
@@ -209,14 +213,23 @@ install(FILES src/runtime/lua.h DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/src/r
 configure_package_config_file(cmake/luthrConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
-write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake"
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/luthrVersionCheck.cmake"
   VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/luthrVersionCheck.cmake" luthr_version_check)
+configure_file(cmake/luthrConfigVersion.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake" @ONLY)
 install(EXPORT luthrTargets NAMESPACE luthr:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
 configure_file(cmake/luthr.pc.in "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
+add_custom_target(package_sdk
+  COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_BINARY_DIR}/PackageSdk.cmake"
+  DEPENDS luthr luthrc luthr_static luthr_shared
+  USES_TERMINAL VERBATIM)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

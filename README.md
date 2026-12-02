@@ -66,9 +66,11 @@ variables, script arguments, and bytecode inspection.
 ## Embed Luthr
 
 Run `make install CONFIG=Release` to stage the SDK in
-`build/sdk/x86_64-linux-gnu/Release/`. Build the embedding application with a
-matching target and libc. CMake exports `luthr::shared` and `luthr::static`.
-The pkg-config package is `luthr`.
+`build/sdk/x86_64-linux-gnu/Release/`, or extract the SDK archive for your
+target. The archive includes `luthr`, `luthrc`, both library variants, headers,
+and build metadata. Build the embedding application with a matching target
+and libc. CMake exports `luthr::shared` and `luthr::static`. The pkg-config
+package is `luthr`.
 
 Use `<luthr/lua.h>` for the C89 Lua API, `<luthr/lua_runtime.h>` for synchronous
 file and buffer execution with embedding policy, and `<luthr/tasks.h>` for
@@ -266,13 +268,17 @@ Use this `CMakeLists.txt` in the embedding project, and set
 ```cmake
 cmake_minimum_required(VERSION 3.25)
 project(monitor LANGUAGES C)
-find_package(luthr 0.1 REQUIRED CONFIG)
+find_package(luthr REQUIRED CONFIG)
 
 add_executable(monitor monitor.c)
 set_target_properties(monitor PROPERTIES
   C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_link_libraries(monitor PRIVATE luthr::shared)
 ```
+
+For a versioned SDK in the 0.1 release line, use
+`find_package(luthr 0.1.0...<0.2.0 REQUIRED CONFIG)` or
+`pkg-config --cflags --libs 'luthr >= 0.1.0'`.
 
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/staged/luthr-sdk
