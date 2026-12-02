@@ -676,6 +676,21 @@ TString *luaS_cachelstr (lua_State *L, const char *str, size_t len) {
   return result;
 }
 
+l_sinline __attribute__((always_inline)) TString *scanshortbucket (
+    TString *entry, const char *str, size_t len, unsigned hash, int owned,
+    int *exhausted) {
+  unsigned step;
+  for (step = 0; entry != NULL && step < 8; step++) {
+    if (matches(entry, str, len, hash)) return entry;
+    /* A claimed bucket excludes rehash and unlink. An optimistic reader
+    ** may follow a newly published link and must acquire its payload. */
+    entry = owned ? entry->u.hnext
+                  : __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
+  }
+  *exhausted = entry == NULL;
+  return NULL;
+}
+
 /* A managed reader can borrow an interned key through the weak cutoff.
 ** During sweep, claim the bucket before examining its weak chain. */
 luaAT_entry(static, TString *, tryinsertshort,
@@ -683,35 +698,30 @@ luaAT_entry(static, TString *, tryinsertshort,
             (L, tb, str, len, hash)) {
   LuaStringIndex *index;
   uintptr_t *bucket;
-  TString *head, *entry, *result = NULL;
-  unsigned step;
+  TString *head, *result;
   uintptr_t observed;
-  int sweeping;
+  int sweeping, exhausted = 0;
   if (luaW_iscollector(L)) return NULL;
   sweeping = luaC_sweeping(L);
   index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
   bucket = bucketfor(index, hash);
   observed = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
-  if (sweeping && !claimbucket(bucket, observed)) return NULL;
-  entry = head = buckethead(observed);
-  for (step = 0; entry != NULL && step < 8; step++) {
-    if (matches(entry, str, len, hash)) {
-      result = entry;
-      break;
-    }
-    entry = __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
+  head = buckethead(observed);
+  if (sweeping) {
+    if (!claimbucket(bucket, observed)) return NULL;
+    result = scanshortbucket(head, str, len, hash, 1, &exhausted);
+    if (result != NULL && isdead(G(L), result)) luaC_revive(G(L), obj2gco(result));
   }
-  if (!sweeping) {
+  else {
+    result = scanshortbucket(head, str, len, hash, 0, &exhausted);
     if (result != NULL) {
       luaC_tracepointer(L, result);
       return result;
     }
-    if (entry != NULL || shortindexfull(tb, index->size) ||
+    if (!exhausted || shortindexfull(tb, index->size) ||
         !claimbucket(bucket, observed)) return NULL;
   }
-  else if (result != NULL && isdead(G(L), result))
-    luaC_revive(G(L), obj2gco(result));
-  if (entry == NULL && (!sweeping || !shortindexfull(tb, index->size))) {
+  if (exhausted && (!sweeping || !shortindexfull(tb, index->size))) {
     void *memory = cachedshortmemory(L, sizestrshr(len));
     if (memory != NULL) {
       result = initshort(L, memory, str, len, hash);
@@ -721,7 +731,7 @@ luaAT_entry(static, TString *, tryinsertshort,
   }
   __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
   if (result != NULL) {
-    if (entry == NULL) publishshort(L, tb, result);
+    if (exhausted) publishshort(L, tb, result);
     else luaC_tracepointer(L, result);
   }
   return result;
