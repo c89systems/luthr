@@ -1,31 +1,40 @@
-name: Linux ARM runtime diagnostics
+name: Linux runtime diagnostics
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: linux-diagnostics-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   linux:
     name: ${{ matrix.arch }} Linux / ${{ matrix.libc }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        arch: [armhf, aarch64]
+        arch: [x86_64, armhf, aarch64]
         libc: [gnu, musl]
         include:
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            host_arch: x86_64
           - arch: aarch64
             platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            host_arch: aarch64
           - arch: armhf
             platform: linux/arm/v7
+            runner: ubuntu-24.04-arm
+            host_arch: aarch64
           - libc: gnu
             image: gcc:15.3.0-trixie@sha256:169ad652c36ea40af75d6a66682f527dbf0ad02982295d0a8c76f2ee803efeae
           - libc: musl
@@ -37,6 +46,7 @@ jobs:
       BUILD_DIR: build/native-diagnostics/${{ matrix.arch }}-linux-${{ matrix.libc }}
       TARGET: ${{ matrix.arch }}-linux-${{ matrix.libc }}
       PLATFORM: ${{ matrix.platform }}
+      HOST_ARCH: ${{ matrix.host_arch }}
       BASE_IMAGE: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +56,7 @@ jobs:
 
       - name: Select runtime and compilers
         run: |
-          test "$(uname -m)" = aarch64
+          test "$(uname -m)" = "$HOST_ARCH"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           docker pull --platform "$PLATFORM" "$BASE_IMAGE"
           execution=native
@@ -64,8 +74,10 @@ jobs:
             tee "$BUILD_DIR/execution.txt" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$TARGET" == *-musl ]]; then
             packages='apk add --no-cache bash build-base cmake curl git linux-headers ninja pkgconf python3 readline-dev'
+            if [[ "$TARGET" == x86_64-* ]]; then packages+=' valgrind-dev'; fi
           else
             packages='apt-get update && apt-get install -y --no-install-recommends cmake ninja-build pkg-config python3 libreadline-dev'
+            if [[ "$TARGET" == x86_64-* ]]; then packages+=' valgrind'; fi
           fi
           docker build --platform "$PLATFORM" --tag luthr-linux-diagnostics - <<DOCKERFILE
           FROM $BASE_IMAGE
@@ -125,7 +137,7 @@ jobs:
             ' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Measure native ARM atomic instruction costs
-        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && matrix.libc == 'gnu' }}
+        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && matrix.libc == 'gnu' && matrix.arch != 'x86_64' }}
         continue-on-error: true
         run: |
           read -r target execution _ < "$BUILD_DIR/execution.txt"

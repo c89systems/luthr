@@ -368,6 +368,10 @@ add_test(NAME lua_scheduled_arguments COMMAND "${CMAKE_COMMAND}" ${scheduled_arg
   -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduledArguments.cmake")
 set_tests_properties(lua_scheduled_smoke lua_scheduled_arguments
   PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
+if(CMAKE_CROSSCOMPILING_EMULATOR OR LUTHR_TARGET MATCHES "^armhf-")
+  # This smoke check starts hundreds of guest benchmark processes.
+  set_tests_properties(lua_scheduled_smoke PROPERTIES TIMEOUT 180)
+endif()
 
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME lua_scheduled_short_string_identity_${collector} COMMAND scheduled_luthr
@@ -483,7 +487,7 @@ include(LuaApplications.cmake)
 foreach(application IN LISTS lua_applications)
   foreach(runtime IN ITEMS upstream luthr)
     set(widths 1)
-    set(labels "runtime;compatibility;application;memcheck")
+    set(labels "runtime;compatibility;application;memcheck;qemu_smoke")
     if(runtime STREQUAL "luthr")
       list(APPEND widths 4)
       list(APPEND labels parallel)
@@ -538,6 +542,10 @@ if(LUTHR_PERFORMANCE_GATE)
   set_tests_properties(lua_performance_gate lua_app_performance_gate
     PROPERTIES LABELS "performance_gate" RUN_SERIAL TRUE TIMEOUT 900
     ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+  if(CMAKE_CROSSCOMPILING_EMULATOR OR LUTHR_TARGET MATCHES "^armhf-")
+    # Guest app runs include a full warmup for each paired process.
+    set_tests_properties(lua_app_performance_gate PROPERTIES TIMEOUT 1500)
+  endif()
 endif()
 
 foreach(case IN ITEMS language native files_modules metatables diagnostics coroutine_close hooks locale coroutine_pipeline)
@@ -548,7 +556,7 @@ foreach(case IN ITEMS language native files_modules metatables diagnostics corou
       "${CMAKE_CURRENT_SOURCE_DIR}/${case}.lua" "${collector}"
       "${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/direct")
     set_tests_properties(lua_e2e_${case}_${collector}
-      PROPERTIES LABELS "runtime;compatibility;memcheck" TIMEOUT 30)
+      PROPERTIES LABELS "runtime;compatibility;memcheck;qemu_smoke" TIMEOUT 30)
     add_test(NAME lua_compat_${case}_${collector} COMMAND "${CMAKE_COMMAND}"
       "-Dupstream=$<TARGET_FILE:upstream_lua>" "-Dluthr=$<TARGET_FILE:luthr_test_host>"
       "-Dupstream_compiler=$<TARGET_FILE:upstream_luac>"
@@ -560,7 +568,7 @@ foreach(case IN ITEMS language native files_modules metatables diagnostics corou
       "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/comparison"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/CompareLua.cmake")
     set_tests_properties(lua_compat_${case}_${collector}
-      PROPERTIES LABELS "runtime;compatibility" TIMEOUT 30)
+      PROPERTIES LABELS "runtime;compatibility;qemu_smoke" TIMEOUT 30)
   endforeach()
 endforeach()
 

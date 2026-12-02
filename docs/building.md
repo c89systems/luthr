@@ -37,6 +37,7 @@ Run operations serially, keeping sources
 and prepared tools stable until each operation finishes.
 
 ```sh
+make
 make prepare
 make build
 make unit
@@ -116,8 +117,11 @@ make benchmark
 make benchmark-parallel
 make benchmark-scheduler
 make benchmark-gc
-make test CONFIG=release PERFORMANCE_GATE=ON
+make test CONFIG=release
 ```
+
+Native x86_64 Release tests enforce the upstream wall-time and multicore
+scaling gates for GNU and musl.
 
 The serial benchmark compares identical Lua workloads on pristine Lua and
 Luthr. It prints a table of median wall-time ratios for both collectors and
@@ -195,8 +199,19 @@ uses `TEST_RUNNER` when set, or selects QEMU for ARM. Apple Silicon packages
 built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
 floor, and consumer link checks. Consumer execution requires a macOS host.
 
+Run `make release-matrix CANDIDATE_VERSION=0.1.0` to exercise the seven-target
+matrix locally. It runs the x86_64 Release suites with performance gates, ARM
+unit and end-to-end smoke tests under QEMU, and extracted SDK verification.
+The binary manifest lands in `build/packages/`.
+`make package-verify CANDIDATE_VERSION=0.1.0` rechecks that inventory.
+`make prerelease` adds formatting and native Debug tests.
+`make prerelease-hardening` runs native memory and race checks and the full ARM
+suites with performance benchmarks under QEMU. The manually dispatched
+**Full runtime diagnostics** workflow runs correctness and performance checks
+on Linux and Apple Silicon.
+
 `make release-local` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default
 branch with a verified signed commit and its exact lightweight release tag.
 On success, `dist/` contains the verified tarballs and `luthr-<version>-CHECKSUMS`.
-`make release-check` checks the release identity without starting a build.
+`make lifecycle-version-contract` checks the release identity without a build.

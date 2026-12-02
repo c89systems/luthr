@@ -1,8 +1,6 @@
-name: Native runtime diagnostics
+name: Full runtime diagnostics
 
 on:
-  push:
-    branches: [feature/luthr]
   workflow_dispatch:
 
 permissions:
@@ -13,6 +11,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  linux:
+    uses: ./.github/workflows/linux-diagnostics.yml
+
   darwin:
     name: Apple Silicon
     runs-on: macos-15

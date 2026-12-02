@@ -1,4 +1,4 @@
-.DEFAULT_GOAL := build
+.DEFAULT_GOAL := help
 .NOTPARALLEL:
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -9,7 +9,7 @@ CONFIG ?= $(if $(filter package benchmark benchmark-parallel benchmark-scheduler
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
-PERFORMANCE_GATE ?= OFF
+PERFORMANCE_GATE ?= $(if $(TEST_RUNNER),OFF,$(if $(and $(filter test,$(MAKECMDGOALS)),$(filter release,$(CONFIG)),$(filter x86_64-linux-gnu x86_64-linux-musl,$(TARGET))),ON,OFF))
 BUILD_TESTING ?= ON
 LIFECYCLE_SCRIPTS_DIR ?= $(HOME)/.codex/skills/pkt-systems-cmake-lifecycle/scripts
 BUILD_TYPE_debug := Debug
@@ -25,11 +25,17 @@ RACE_FALLBACK_DIR := $(BUILD_ROOT)debug
 RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
-.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package release-check release-local format format-check clean
+.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release-local format format-check clean
 help:
 	@printf '%s\n' 'make [build|unit|test|benchmark|benchmark-parallel|benchmark-scheduler|benchmark-native|benchmark-pslog|benchmark-gc|memcheck|racecheck|install|package|release-check|release-local|format-check|clean]' 'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' 'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' 'Set TEST_RUNNER to the emulator for local cross-target tests.' 'Set PERFORMANCE_GATE=ON to check one-worker wall time and two-worker app speedup.' 'Package and benchmark targets default to release. Build and test targets default to debug.' 'make unit: short, non-exhaustive implementation checks and affected product builds' 'make test, benchmark, memcheck, racecheck: final stabilization after runtime integration' 'make prepare: prepare the pinned toolchain, pristine Lua 5.5.1 reference and compatibility suites' 'make benchmark: upstream/Luthr comparison table, raw samples and medians' 'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' 'make benchmark-scheduler: public task scheduling and native compensation' 'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' 'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' 'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' 'make benchmark-gc: collector work, coordination and stopped-GC controls' 'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.'
-	@printf '%s\n' 'make package CANDIDATE_VERSION=0.1.0: verify a Release SDK archive and checksum under build/packages/'
-	@printf '%s\n' 'make release-check: validate the signed, tagged default-branch revision' 'make release-local: clean, verify and assemble final tarballs and checksums under dist/'
+	@printf '%s\n' \
+	  'make package: build and verify the selected SDK archive under build/packages/' \
+	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
+	  'make release-matrix CANDIDATE_VERSION=0.1.0: test and package all seven targets locally' \
+	  'make prerelease: run the warm release matrix and native Debug tests' \
+	  'make prerelease-hardening: run native memory and race checks and full QEMU suites with benchmarks' \
+	  'make lifecycle-version-contract: validate the signed, tagged default-branch revision' \
+	  'make release-local: clean, verify and assemble final tarballs and checksums under dist/'
 prepare:
 	if [[ "$(TARGET)" != arm64-apple-darwin || "$$(uname -s)" != Darwin ]]; then "$(LIFECYCLE_SCRIPTS_DIR)/cpkt-toolchains.sh" ensure "$(TARGET)"; fi
 	bash "$(ROOT)/tools/prepare_lua_reference.sh"
@@ -69,7 +75,19 @@ install: build
 	cmake --install "$(BUILD_DIR)" --prefix "$(ROOT)/build/install/$(TARGET)/$(CONFIG)"
 package: configure
 	cmake --build "$(BUILD_DIR)" --target package_sdk --parallel "$(JOBS)"
-release-check:
+package-checksums package-verify:
+	cmake "-DLUTHR_CANDIDATE_VERSION=$(CANDIDATE_VERSION)" "-DLUTHR_PACKAGE_ACTION=$@" -P "$(ROOT)/cmake/PackageChecksums.cmake"
+release-matrix:
+	bash "$(ROOT)/tools/release-matrix.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)" release
+prerelease: format-check release-matrix
+	$(MAKE) test TARGET=x86_64-linux-gnu CONFIG=debug BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
+prerelease-hardening: format-check
+	$(MAKE) prepare TARGET=x86_64-linux-gnu
+	$(MAKE) memcheck TARGET=x86_64-linux-gnu CONFIG=debug BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
+	$(MAKE) racecheck TARGET=x86_64-linux-gnu BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
+	bash "$(ROOT)/tools/release-matrix.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)" hardening
+release-check: lifecycle-version-contract
+lifecycle-version-contract:
 	cmake "-DLUTHR_CANDIDATE_VERSION=$(CANDIDATE_VERSION)" -P "$(ROOT)/cmake/ReleaseCheck.cmake"
 release-local:
 	bash "$(ROOT)/tools/release-local.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)"

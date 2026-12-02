@@ -1377,6 +1377,15 @@ add_test(NAME public_exports COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/exports.s
   "${CMAKE_NM}" "$<TARGET_FILE:luthr_shared>" "${export_map}" "${CMAKE_SYSTEM_NAME}")
 set_tests_properties(public_exports PROPERTIES LABELS abi TIMEOUT 10)
 
+set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
+  public_tasks_results public_tasks_shared_results public_tasks_parallel_load
+  public_tasks_callback public_tasks_independent_native_limits
+  interpreter bytecode_compile bytecode_execute public_exports
+  APPEND PROPERTY LABELS qemu_smoke)
+add_custom_target(qemu_smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared
+  sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host
+  upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
+
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared
   lua_facade_static lua_facade_shared native_roots_test
