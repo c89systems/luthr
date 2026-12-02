@@ -44,8 +44,9 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_PORTABLE_FLOAT_PLAN 0
 #endif
-#if (defined(__arm__) && defined(__ARM_PCS_VFP) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE) || \
-    LUA_PORTABLE_FLOAT_PLAN
+#if LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE && \
+    ((defined(__arm__) && defined(__ARM_PCS_VFP)) || \
+     (defined(__linux__) && defined(__aarch64__)) || LUA_PORTABLE_FLOAT_PLAN)
 #define LUA_PORTABLE_FLOAT_LOOPS 1
 #else
 #define LUA_PORTABLE_FLOAT_LOOPS 0
