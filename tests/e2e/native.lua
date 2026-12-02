@@ -261,6 +261,43 @@ assert(native.pump(function() return '' end,function() error('unexpected output'
 assert(not pcall(native.pump,function() return 'too long' end,function() end,1))
 assert(not pcall(native.pump,function() return {} end,function() end,1))
 assert(not pcall(native.pump,function() end,function() end,0))
+
+do
+  local environment = {}
+  environment.assert = assert
+  local limit, chunk = 6, 'x'
+  local sent, received, replacements, misses = 0, 0, 0, 0
+  local function replacement(ok)
+    assert(ok)
+    replacements = replacements + 1
+  end
+  local read
+  do
+    local _ENV = environment
+    read = function()
+      assert(sent == received)
+      if sent == limit then return nil end
+      sent = sent + 1
+      return chunk
+    end
+  end
+  local size = native.pump(read, function(value)
+    assert(value == chunk)
+    received = received + 1
+    if received == 2 then
+      environment.assert = replacement
+    elseif received == 4 then
+      environment.assert = nil
+      setmetatable(environment, {__index = function(_, key)
+        assert(key == 'assert')
+        misses = misses + 1
+        return replacement
+      end})
+    end
+  end, 1)
+  assert(size == limit and sent == received and replacements == 5 and misses == 3)
+end
+
 for _,site in ipairs({'reader','writer'}) do
   ok,failure=pcall(native.pump,function()
     if site=='reader' then error(marker) end
