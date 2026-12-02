@@ -9,7 +9,7 @@
 | SHA-256 | `1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce` |
 | Release listing | https://www.lua.org/download.html |
 | Retrieved and verified | 2026-11-14 |
-| License | MIT; upstream notice in [`docs/lua/readme.html`](lua/readme.html#license) and [`src/runtime/lua.h`](../src/runtime/lua.h) |
+| License | MIT. See [`NOTICES`](../NOTICES) and the [Lua license](lua/readme.html#license). |
 
 The checksum identifies the upstream baseline. Luthr maintains the runtime
 directly under `src/runtime/` and builds from that checked-in source.
