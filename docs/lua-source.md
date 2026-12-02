@@ -35,8 +35,9 @@ The official suite uses the following input. [Lua test suites](https://www.lua.o
 | SHA-256 | `da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31` |
 | License | Lua's MIT license; suite files refer to the notice in `lua.h` |
 
-`make prepare` verifies both archives under `.cache/vendor/`. Configure and build
-use those prepared inputs. Each official-suite run extracts a fresh working
+`make prepare` verifies both archives in the shared cpkt dependency cache. A
+verified archive survives `make clean` and requires no download. Configure and
+build use those prepared inputs. Each official-suite run extracts a fresh working
 copy. Five native modules build against upstream headers and load unchanged
 in both runtimes. GNU uses the supplied scripts. Musl and Darwin use the
 same adjustments for the reference and Luthr in `tests/e2e/OfficialLua.cmake`.

@@ -27,6 +27,12 @@ source/test archives. Configure and build only discover prepared inputs.
 Reference sources are extracted into the build tree; product sources are the
 checked-in files under `src/`.
 
+Lua archives use the shared cpkt dependency cache at `$XDG_CACHE_HOME/cpkt/deps`
+or `$HOME/.cache/cpkt/deps`. Set `CPKT_DEPENDENCY_CACHE` to select an owned
+cache under `build/` or `.cache/`. Use the same selection for preparation and
+configuration. Direct CMake builds can set `CPKT_DEPENDENCY_CACHE` as a cache
+path, which takes precedence over the environment.
+
 ## Build and test
 
 `TARGET`, `CONFIG` (`debug` or `release`) and `JOBS` select the build. The
@@ -80,7 +86,7 @@ The format targets check SDK and test code; `src/runtime/` retains Lua's source
 formatting. All generated files, binaries, local SDKs and logs belong under
 `build/`. `make clean` removes `build/`, `dist/` and local `.cache/`, including
 hidden entries, while preserving installed workstation tools and global
-toolchain caches.
+toolchain and dependency caches.
 
 ## Verification coverage
 

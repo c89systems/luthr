@@ -63,7 +63,7 @@ help:
 	  'make clean: remove local build/, dist/ and .cache/'
 prepare:
 	if [[ "$(TARGET)" != arm64-apple-darwin || "$$(uname -s)" != Darwin ]]; then "$(LIFECYCLE_SCRIPTS_DIR)/cpkt-toolchains.sh" ensure "$(TARGET)"; fi
-	bash "$(ROOT)/tools/prepare_lua_reference.sh"
+	cmake -P "$(ROOT)/cmake/LuaReference.cmake"
 configure:
 	cmake -S "$(ROOT)" -B "$(BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(TOOLCHAIN)" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DLUTHR_CANDIDATE_VERSION="$(CANDIDATE_VERSION)" -DBUILD_TESTING="$(BUILD_TESTING)" -DLUTHR_THREAD_SANITIZER=OFF -DCMAKE_CROSSCOMPILING_EMULATOR="$(TEST_RUNNER)" -DLUTHR_PERFORMANCE_GATE="$(PERFORMANCE_GATE)"
 build: configure

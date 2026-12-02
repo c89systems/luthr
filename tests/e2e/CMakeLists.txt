@@ -1,13 +1,7 @@
 # The pristine reference is Lua itself, never a downstream stack dependency.
-set(reference_archive "${PROJECT_SOURCE_DIR}/.cache/vendor/lua-5.5.1.tar.gz")
-if(NOT EXISTS "${reference_archive}")
-  message(FATAL_ERROR "Pristine Lua 5.5.1 reference archive missing. Run make prepare (or bash tools/prepare_lua_reference.sh). Product-only builds may use BUILD_TESTING=OFF.")
-endif()
-file(SHA256 "${reference_archive}" reference_digest)
-if(NOT reference_digest STREQUAL "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce")
-  message(FATAL_ERROR "Pristine Lua 5.5.1 reference archive checksum mismatch")
-endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${reference_archive}")
+include("${PROJECT_SOURCE_DIR}/cmake/LuaReference.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${reference_archive}" "${suite_archive}")
 set(reference_dir "${CMAKE_CURRENT_BINARY_DIR}/upstream/lua-5.5.1/src")
 if(NOT EXISTS "${reference_dir}/lua.h")
   file(ARCHIVE_EXTRACT INPUT "${reference_archive}"
@@ -429,15 +423,6 @@ endif()
 target_include_directories(compat_fixture PRIVATE "${reference_dir}")
 target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
 
-set(suite_archive "${PROJECT_SOURCE_DIR}/.cache/vendor/lua-5.5.1-tests.tar.gz")
-if(NOT EXISTS "${suite_archive}")
-  message(FATAL_ERROR "Official Lua 5.5.1 test archive missing. Run make prepare (or bash tools/prepare_lua_reference.sh).")
-endif()
-file(SHA256 "${suite_archive}" suite_digest)
-if(NOT suite_digest STREQUAL "da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31")
-  message(FATAL_ERROR "Official Lua 5.5.1 test archive checksum mismatch")
-endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${suite_archive}")
 set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
 if(NOT EXISTS "${suite_source}/all.lua")
   file(ARCHIVE_EXTRACT INPUT "${suite_archive}"

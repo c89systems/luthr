@@ -9,7 +9,9 @@ target=$1
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 build_dir="$PWD/build/native-diagnostics/$target"
 
-bash tools/prepare_lua_reference.sh
+# The container user may have no writable home directory.
+export CPKT_DEPENDENCY_CACHE="$PWD/.cache/cpkt/deps"
+cmake -P cmake/LuaReference.cmake
 CFLAGS="${CFLAGS:+$CFLAGS }-g1" \
   make build TARGET="$target" CONFIG=release JOBS=3 PERFORMANCE_GATE=ON \
   BUILD_DIR="$build_dir" TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake"
