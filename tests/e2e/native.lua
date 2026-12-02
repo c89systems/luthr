@@ -273,23 +273,34 @@ assert(native.callback(function() return 42 end)==42)
 do
   local expected, calls = 42, 0
   local function check(value)
-    calls=calls+1
     assert(value==expected)
-    return calls
+    calls=calls+1
+    return value
   end
   for i=1,256 do
-    assert(native.call(1,check,expected,'extra')==i)
+    assert(native.call(1,check,expected,'extra')==expected and calls==i)
   end
 
   local original_assert=assert
+  local prefix='__luthr_native_lookup_growth_'
+  for i=1,128 do _G[prefix..i]=i end
+  assert(native.call(1,check,expected,'extra')==expected and calls==257)
+  for i=1,128 do _G[prefix..i]=nil end
+
+  -- The replacement can have the same callable tag and a different payload.
+  _G.assert=type
+  local value=native.call(1,check,false,'extra')
+  _G.assert=original_assert
+  assert(value==false and calls==258)
+
   local replaced=0
   _G.assert=function(condition)
     original_assert(condition)
     replaced=replaced+1
   end
-  local value=native.call(1,check,expected,'extra')
+  value=native.call(1,check,expected,'extra')
   _G.assert=original_assert
-  assert(value==257 and replaced==1 and calls==257)
+  assert(value==expected and replaced==1 and calls==259)
 
   local equality_calls=0
   local mt={__eq=function()
@@ -297,9 +308,11 @@ do
     return true
   end}
   expected=setmetatable({},mt)
-  assert(native.call(1,check,setmetatable({},mt))==258 and equality_calls==1)
+  local similar=setmetatable({},mt)
+  assert(rawequal(native.call(1,check,similar),similar) and
+    calls==260 and equality_calls==1)
   local passed, message=pcall(native.call,1,check,false)
-  assert(not passed and message:find('assertion failed',1,true) and calls==259)
+  assert(not passed and message:find('assertion failed',1,true) and calls==260)
 end
 
 do

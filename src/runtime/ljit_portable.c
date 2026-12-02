@@ -1192,8 +1192,44 @@ l_sinline int traceequal (const TValue *left, const TValue *right,
   return -1;
 }
 
+static int __attribute__((noinline)) lookuptraceassert (lua_State *L,
+    Table *table, TString *key, unsigned *slot) {
+  TValue builtin;
+  LuaNamedBorrow borrow = {0};
+  lu_byte tag;
+  if (!luaH_trygetloophash(L, table, key, &builtin, &tag, &borrow) ||
+      tagisempty(tag) || !checktag(&builtin, LUA_VBCF) ||
+      bcfindex(&builtin) != LUA_LEAF_ASSERT)
+    return 0;
+  if (borrow.node != NULL && !(borrow.layout & LUA_TABLE_SPLIT_VALUES))
+    __atomic_store_n(slot, cast_uint(borrow.node - borrow.nodes) + 1,
+                      __ATOMIC_RELAXED);
+  return 1;
+}
+
+/* A trace keeps a slot number only. Its existing storage claim retains the
+** current node image. Validate the live binding before eliding the call. */
+l_sinline LUA_ARM_INLINE int traceassert (lua_State *L, Table *table,
+    TString *key, unsigned *slot) {
+  unsigned index = __atomic_load_n(slot, __ATOMIC_RELAXED) - 1;
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) &&
+      index < twoto(nodes->u.lsize)) {
+    const Node *node = nodes + index;
+    if (__atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) == LUA_VBCF &&
+        __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
+        __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key) &&
+        __atomic_load_n(&node->u.value_.i, __ATOMIC_ACQUIRE) == LUA_LEAF_ASSERT &&
+        luaH_samelayout(table, layout) && !luaC_tracing(L))
+      return 1;
+  }
+  return lookuptraceassert(L, table, key, slot);
+}
+
 luaAT_entry(, int, luaJ_calltrace,
-            (lua_State *L, LClosure *closure, const LuaCallTrace *trace,
+            (lua_State *L, LClosure *closure, LuaCallTrace *trace,
              StkId base, TValue *result, unsigned *ticks),
             (L, closure, trace, base, result, ticks)) {
   static const TValue nil = {.tt_ = LUA_VNIL};
@@ -1201,13 +1237,14 @@ luaAT_entry(, int, luaJ_calltrace,
   const TValue *values[TRACE_NO_VALUE];
   TValue *write = NULL;
   const TValue *returned = NULL;
-  TValue environment, builtin;
+  TValue environment;
   const LuaTraceNode *node = trace->nodes;
   unsigned mask, i;
   if (__atomic_load_n(&closure->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
       !readcapture(L, closure, &environment, trace->environment) ||
-      !getfield(L, &builtin, &environment, closure->p->k + trace->name) ||
-      !checktag(&builtin, LUA_VBCF) || bcfindex(&builtin) != LUA_LEAF_ASSERT)
+      !ttistable(&environment) ||
+      !traceassert(L, hvalue(&environment), tsvalue(closure->p->k + trace->name),
+                    &trace->builtin_slot))
     return -1;
   for (i = 0; i < LUA_TRACE_ARGS && i < trace->arguments; i++)
     values[i] = s2v(base + i);

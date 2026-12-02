@@ -1594,7 +1594,7 @@ luaAT_entry(, int, luaD_trycompiledstack,
   StkId func, base, top;
   LClosure *closure;
   Proto *p;
-  const LuaLoopSite *site;
+  LuaLoopSite *site;
   uintptr_t address;
   const Instruction *at;
   OpCode exit;

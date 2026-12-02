@@ -94,13 +94,14 @@ typedef struct LuaTraceNode {
 } LuaTraceNode;
 
 typedef struct LuaCallTrace {
+  unsigned builtin_slot;  /* atomic, one-based hash slot hint */
   unsigned short integers;
   lu_byte captures, writes, arguments, environment, name, count;
   LuaTraceNode nodes[LUA_TRACE_NODES];
 } LuaCallTrace;
 
 LUAI_FUNC int luaJ_lowercalltrace (const Proto *, LuaCallTrace *);
-LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, const LuaCallTrace *,
+LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, LuaCallTrace *,
                              StkId, TValue *, unsigned *);
 #endif
 
@@ -187,9 +188,8 @@ l_sinline size_t luaJ_callsitebytes (const LuaLoopSite *site) {
 }
 
 #if LUA_PRIVATE_CALL_TRACE
-l_sinline const LuaCallTrace *luaJ_calltraceplan (const LuaLoopSite *site) {
-  return cast(const LuaCallTrace *, cast(const uint32_t *, site + 1) +
-                                  site->init_masks);
+l_sinline LuaCallTrace *luaJ_calltraceplan (LuaLoopSite *site) {
+  return cast(LuaCallTrace *, cast(uint32_t *, site + 1) + site->init_masks);
 }
 #endif
 
