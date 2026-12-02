@@ -6328,7 +6328,8 @@ l_sinline int __attribute__((always_inline)) readshortimage (
                           borrow, NULL);
 }
 
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || \
+    (defined(__APPLE__) && defined(__aarch64__))
 /* Admission retains the node allocation while this reader samples a short
 ** collision chain. A payload published into an empty slot is ordered by
 ** the value tag. Acquiring each sampled component ensures a reader that
@@ -6810,7 +6811,7 @@ static __attribute__((noinline)) int readsharedshortstr (
   return 1;
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
 /* A first insertion publishes its payload through the tag. A writer that
 ** reuses a slot changes the layout before publishing either component. */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -6837,9 +6838,8 @@ l_sinline int readprimaryshortstr (const Node *node, TString *key,
 #endif
 #endif
 
-/* Read the primary bucket of a flat, unsplit image in one pass. A version
-** check validates the sampled key and value. Active marking needs the
-** general read barrier and weak-table checks before publishing a value. */
+/* Read a flat, unsplit image in one pass. A version check validates the
+** sampled key and value. Active marking uses the general read barrier. */
 luaAT_entry(, int, luaH_trygetsharedshortstr,
             (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
             (L, t, key, res, tag)) {
@@ -6848,10 +6848,16 @@ luaAT_entry(, int, luaH_trygetsharedshortstr,
   lua_assert(strisinterned(key));
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || \
+    (defined(__APPLE__) && defined(__aarch64__))
     TValue value;
     if (readflatshort(t, nodes, key, layout, &value) && !luaC_tracing(L)) {
+#if defined(__aarch64__)
+      setobj(L, res, &value);
+      *tag = rawtt(&value);
+#else
       *tag = luaH_hashvalue(&value, res);
+#endif
       return 1;
     }
 #else
