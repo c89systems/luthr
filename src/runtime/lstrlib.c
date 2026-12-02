@@ -1285,6 +1285,21 @@ static int scananchored (MatchState *ms, lua_State *L, StkId func,
   return *end != NULL || !retry;
 }
 
+#if LUA_MATCH_CACHE_SIZE
+/* Literal atoms, decimal digits and zero bytes have the same meaning in
+** every locale. Reevaluate other character classes on the current carrier. */
+static int cacheablepattern (const TString *pattern) {
+  const char *p = getshrstr(pattern), *end = p + pattern->shrlen;
+  while (p < end) {
+    if (*p++ == L_ESC) {
+      if (p == end || (*p != 'd' && *p != 'z')) return 0;
+      p++;
+    }
+  }
+  return 1;
+}
+#endif
+
 /* Materialize captures without parking while the VM owns the stack.
 ** A refill finishes the same match in a regular frame. */
 int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
@@ -1293,7 +1308,28 @@ int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
   MatchState ms;
   const char *end;
   int count, i, positions = find ? 2 : 0;
+#if LUA_MATCH_CACHE_SIZE
+  LuaMatchCache *memo = NULL;
+  const TString *subject = NULL, *pattern = NULL;
+  if (nargs != 2) return -1;
+  if (L->strcache != NULL && !luaC_tracing(L) &&
+      ttisshrstring(s2v(func + 1)) && ttisshrstring(s2v(func + 2))) {
+    unsigned slot;
+    subject = tsvalue(s2v(func + 1));
+    pattern = tsvalue(s2v(func + 2));
+    slot = ((subject->hash >> 3) ^ pattern->hash) & (LUA_MATCH_CACHE_SIZE - 1);
+    memo = &L->strcache->matches[slot];
+    /* A completed trace invalidates these weak pointers before sweeping. */
+    if (memo->epoch == G(L)->strcache_epoch && memo->subject == subject &&
+        memo->pattern == pattern && memo->find == find) {
+      memcpy(results, memo->results, memo->count * sizeof(TValue));
+      return cast_int(memo->count);
+    }
+  }
+  if (!scananchored(&ms, L, func, &end)) return -1;
+#else
   if (nargs != 2 || !scananchored(&ms, L, func, &end)) return -1;
+#endif
   if (end == NULL) {
 #if defined(LUA_FAILISFALSE)
     setbfvalue(results);
@@ -1334,6 +1370,17 @@ int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
       setsvalue(L, results + positions + i, value);
     }
   }
+#if LUA_MATCH_CACHE_SIZE
+  /* A short subject only produces interned strings or integer positions. */
+  if (memo != NULL && cacheablepattern(pattern) && !luaC_tracing(L)) {
+    memo->epoch = G(L)->strcache_epoch;
+    memo->subject = subject;
+    memo->pattern = pattern;
+    memo->find = find;
+    memo->count = cast_uint(count + positions);
+    memcpy(memo->results, results, memo->count * sizeof(TValue));
+  }
+#endif
   return count + positions;
 }
 

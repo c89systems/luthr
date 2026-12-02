@@ -149,6 +149,13 @@ struct lua_longjmp;  /* defined in ldo.c */
 
 enum { LUA_FIELD_HINTS = 8 };
 enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
+enum { LUA_LEAF_RESULTS = 4 };
+
+#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#define LUA_MATCH_CACHE_SIZE 8
+#else
+#define LUA_MATCH_CACHE_SIZE 0
+#endif
 
 typedef struct LuaRegistryBinding {
   const Table *table;
@@ -176,6 +183,16 @@ typedef struct LuaLoadedChunk {
   Proto *proto;
 } LuaLoadedChunk;
 
+#if LUA_MATCH_CACHE_SIZE
+typedef struct LuaMatchCache {
+  uint64_t epoch;
+  const TString *subject, *pattern;
+  TValue results[LUA_LEAF_RESULTS];
+  unsigned count;
+  int find;
+} LuaMatchCache;
+#endif
+
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
   LUA_PACKAGE_PRELOAD_ORIGIN, LUA_PACKAGE_KEYS,
@@ -198,6 +215,9 @@ typedef struct LuaStringCache {
   LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaPointerRead pointer;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
+#if LUA_MATCH_CACHE_SIZE
+  LuaMatchCache matches[LUA_MATCH_CACHE_SIZE];
+#endif
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */
 } LuaStringCache;

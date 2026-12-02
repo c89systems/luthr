@@ -90,10 +90,6 @@ LUAI_FUNC int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
                                TValue *value, int wanted,
                                const Instruction *at, int *returned);
 
-/* The direct matcher needs room for two positions and two captures,
-** or up to four captures when it returns no positions. */
-enum { LUA_LEAF_RESULTS = 4 };
-
 /*
 ** Translate a relative initial string position
 ** (negative means back from end): clip result to [1, inf).

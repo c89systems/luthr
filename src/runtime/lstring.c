@@ -254,6 +254,9 @@ void luaS_clearcache (global_State *g) {
         cache->epoch = cache->pointer.epoch = 0;
         cache->native_string_epoch = 0;
         memset(cache->chunks, 0, sizeof(cache->chunks));
+#if LUA_MATCH_CACHE_SIZE
+        memset(cache->matches, 0, sizeof(cache->matches));
+#endif
       }
     }
   }
@@ -614,6 +617,9 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     memset(cache->registry, 0, sizeof(cache->registry));
     memset(cache->chunks, 0, sizeof(cache->chunks));
+#if LUA_MATCH_CACHE_SIZE
+    memset(cache->matches, 0, sizeof(cache->matches));
+#endif
     L->strcache = cache;
   }
   if (l_unlikely(cache->epoch != G(L)->strcache_epoch)) {

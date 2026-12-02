@@ -908,6 +908,30 @@ do
   equal(next_run(),nil)
 end
 do
+  local pattern = '^([^,]+),(%d+)$'
+  for round=1,3 do
+    local digits = ('%02d'):format(round)
+    local subject = 'entry,'..digits
+    local next_field = subject:gmatch('[^,]+')
+    equal(next_field(),'entry')
+    for pass=1,2 do
+      for _=1,8 do
+        local name, number = subject:match(pattern)
+        equal(name,'entry')
+        equal(number,digits)
+      end
+      for _=1,8 do
+        local start, stop, name, number = subject:find(pattern)
+        equal(start,1)
+        equal(stop,#subject)
+        equal(name,'entry')
+        equal(number,digits)
+      end
+      collectgarbage('collect')
+    end
+  end
+end
+do
   for label in ('acdglpsuwxzACDGLPSUWXZ%'):gmatch('.') do
     local atom = '%'..label
     local members = {}
