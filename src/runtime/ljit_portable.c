@@ -1238,10 +1238,12 @@ luaAT_entry(, int, luaJ_calltrace,
     returned = values[node->left.source];
     /* A return can read an alias of the pending store. Replay its load. */
     if (returned == write) return -1;
-    if (node->left.add != 0) {
-      setivalue(result, intop(+, ivalue(returned), node->left.add));
+    if (result != NULL) {
+      if (node->left.add != 0) {
+        setivalue(result, intop(+, ivalue(returned), node->left.add));
+      }
+      else { setobj(L, result, returned); }
     }
-    else { setobj(L, result, returned); }
   }
   if (write != NULL) {
     const TValue *source = values[node->right.source];

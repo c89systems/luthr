@@ -1595,14 +1595,16 @@ luaAT_entry(, int, luaD_trycompiledstack,
   top = base + p->maxstacksize;
 #if LUA_PRIVATE_CALL_TRACE
   if (site->flags & LUA_CALL_PRIVATE_TRACE) {
-    TValue value;
     unsigned ticks;
-    count = luaJ_calltrace(L, closure, luaJ_calltraceplan(site), base, &value, &ticks);
+    /* The trace has no side exits after it writes a result, and captures
+    ** cannot alias the function slot. Return directly to that slot. */
+    count = luaJ_calltrace(L, closure, luaJ_calltraceplan(site), base,
+                          wanted == 0 ? NULL : s2v(func), &ticks);
     if (count >= 0) {
       L->poll_remaining -= ticks;
-      if (count) { setobj2s(L, base, &value); }
-      L->top.p = base + count;
-      goto finish;
+      L->top.p = func + (wanted == 0 ? 0 : count);
+      if (wanted > count) moveresults(L, func, count, cast_uint(wanted + 1));
+      goto returned;
     }
   }
 #endif
@@ -1615,10 +1617,10 @@ luaAT_entry(, int, luaD_trycompiledstack,
     count = exit == OP_RETURN1;
     --L->poll_remaining;
     L->top.p = base + (count ? GETARG_A(*at) + 1 : 0);
-#if LUA_PRIVATE_CALL_TRACE
-   finish:
-#endif
     moveresults(L, func, count, cast_uint(wanted + 1));
+#if LUA_PRIVATE_CALL_TRACE
+   returned:
+#endif
     adjustresults(L, wanted);
     /* No alias survived the bounded body. Recycle before publishing the
     ** final observation or releasing the carrier's storage claim. */

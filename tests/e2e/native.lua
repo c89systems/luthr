@@ -49,6 +49,11 @@ do
     assert(native.callback(receive, expected) == expected and count == i)
   end
   assert(not pcall(native.callback, receive, 'unexpected') and count == 128)
+  assert(select('#', native.call(0, receive, expected)) == 0 and count == 129)
+  count = 128
+  local all = table.pack(native.call(-1, receive, expected))
+  assert(all.n == 1 and all[1] == expected and count == 129)
+  count = 128
   local result, second, third = native.call(3, receive, expected)
   assert(result == expected and second == nil and third == nil and count == 129)
   local calls = 0
