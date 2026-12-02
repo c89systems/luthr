@@ -10,6 +10,10 @@ if [[ $(uname -s)-$(uname -m) != Linux-x86_64 ]]; then
   exit 1
 fi
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES
+options=(JOBS="$jobs" LIFECYCLE_SCRIPTS_DIR="$lifecycle" CANDIDATE_VERSION=)
 "$make_program" clean
-"$make_program" prerelease JOBS="$jobs" LIFECYCLE_SCRIPTS_DIR="$lifecycle" CANDIDATE_VERSION=
+"$make_program" release-matrix "${options[@]}"
+"$make_program" format-check
+"$make_program" test "${options[@]}" TARGET=x86_64-linux-gnu CONFIG=debug \
+  BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
 cmake "-DLUTHR_RELEASE_HEAD=$revision" -P cmake/ReleaseArtifacts.cmake
