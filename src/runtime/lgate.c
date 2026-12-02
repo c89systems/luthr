@@ -741,7 +741,7 @@ enum { LUA_REENTRY_SCALAR = 1, LUA_REENTRY_INTEGER };
 l_sinline LUA_ARM_INLINE int trydetachedscalar (lua_State *L, StkId func, const Proto *p,
     int nargs, int nresults, NativeStackContext *context) {
   unsigned mode = LUA_REENTRY_SCALAR;
-#if LUA_ARM_VARIANTS && !defined(HARDSTACKTESTS)
+#if LUA_CARRIER_INTEGER_CALLBACKS
   if (nargs == 1 && nresults == 1 && p->scalar_scale != 0 &&
       ttisinteger(s2v(func + 1)) && context->execution == NULL &&
       L->policy == NULL && luaX_contextpolicy(context) == NULL &&
@@ -858,7 +858,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
   if (status != NULL) *status = LUA_OK;
 #if !defined(HARDSTACKTESTS)
   LuaExecution *execution = context->execution;
-#if LUA_ARM_VARIANTS
+#if LUA_CARRIER_INTEGER_CALLBACKS
   if (status == NULL && nargs == 1 && nresults == 1 && execution == NULL &&
       context->api_region == NULL && context->scalar_reentry == LUA_REENTRY_INTEGER &&
       !context->compiled_reentry) {

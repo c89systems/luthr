@@ -54,6 +54,13 @@ enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 #define LUA_CARRIER_STORAGE 0
 #endif
 
+#if (LUA_ARM_VARIANTS || (defined(__aarch64__) && defined(__linux__))) && \
+    !defined(HARDSTACKTESTS)
+#define LUA_CARRIER_INTEGER_CALLBACKS 1
+#else
+#define LUA_CARRIER_INTEGER_CALLBACKS 0
+#endif
+
 #if defined(__arm__)
 /* The stack size bound leaves this bit above every encoded frame depth. */
 #define LUA_NATIVE_RESULT UINT32_C(0x80000000)

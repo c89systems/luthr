@@ -2792,7 +2792,7 @@ l_sinline LUA_ARM_INLINE int scalarcallready (lua_State *L, const CallInfo *ci,
     context->limit != 0 && luaD_nativeposition() > context->limit;
 }
 
-#if LUA_ARM_VARIANTS && !defined(HARDSTACKTESTS)
+#if LUA_CARRIER_INTEGER_CALLBACKS
 /* A host carrier can return a guarded integer result with a short stack
 ** claim. The ordinary entry handles other bodies, policy and hooks. */
 luaAT_entry(, int, luaD_tryintegercallback,
