@@ -14,6 +14,14 @@ struct LuaGateWaiter;
 
 #if defined(__linux__)
 #define luaX_carriertoken() __builtin_thread_pointer()
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* XNU publishes the carrier's thread-specific data address here. The gate
+** compares that address as an opaque token. */
+l_sinline void *luaX_carriertoken (void) {
+  uintptr_t token;
+  __asm__ volatile ("mrs %0, tpidrro_el0" : "=r" (token));
+  return cast(void *, token);
+}
 #elif defined(__APPLE__)
 #define luaX_carriertoken() cast(void *, pthread_self())
 #endif
