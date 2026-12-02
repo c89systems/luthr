@@ -162,16 +162,8 @@ int luaC_tryretire (lua_State *L, GCObject *o) {
     return SWEEP_RETIRED;
   }
   if (o->tt == LUA_VSHRSTR) {
-    TString *string = gco2ts(o);
-    stringtable *table = &G(L)->strt[string->hash % LUA_STRING_SHARDS];
-    int reservation = luaA_trylock(L, &table->access);
-    if (!reservation) return SWEEP_RETRY;
-    if (!isdead(G(L), o)) {
-      luaA_endlock(L, &table->access, reservation);
-      return SWEEP_LIVE;
-    }
-    luaS_remove(L, string);
-    luaA_endlock(L, &table->access, reservation);
+    int status = luaS_tryretire(L, gco2ts(o));
+    if (status != SWEEP_RETIRED) return status;
   }
   else if (o->tt == LUA_VUPVAL) {
     UpVal *uv = gco2upv(o);

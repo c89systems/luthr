@@ -49,6 +49,7 @@ local workloads={
   end,
   short_string_identity=function(id)
     local retained, sum={},0
+    local running=collectgarbage('isrunning')
     for i=1,n do
       local value=string.pack('<I4c2',i,'\0x')
       local again=string.pack('<I4c2',i,'\0x')
@@ -56,7 +57,7 @@ local workloads={
       retained[i]=value
       assert(#string.pack('<I4I4',i,id)==8)
       sum=sum+i
-      if (i+id)%41==0 then collectgarbage('step',0) end
+      if running and (i+id)%41==0 then collectgarbage('step',0) end
     end
     shared[id]=retained
     return sum

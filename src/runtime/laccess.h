@@ -117,8 +117,6 @@ LUAI_FUNC void luaA_endscan (lua_State *L, GCObject *object, int reservation);
 /* A VM-owned partition has permanent storage and needs no collectable root. */
 LUAI_FUNC void luaA_beginlock (lua_State *L, LuaObjectLock *lock,
                               LuaObjectScope *scope);
-LUAI_FUNC int luaA_trylock (lua_State *L, LuaObjectLock *lock);
-LUAI_FUNC void luaA_endlock (lua_State *L, LuaObjectLock *lock, int reservation);
 LUAI_FUNC void luaA_end (lua_State *L, LuaObjectScope *scope);
 /* End access but retain scope->root; the caller later pops that native root. */
 LUAI_FUNC void luaA_endrooted (lua_State *L, LuaObjectScope *scope);

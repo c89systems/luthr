@@ -11,6 +11,7 @@
 
 
 #include <string.h>
+#include <sched.h>
 
 #include "lua.h"
 
@@ -29,26 +30,31 @@
 /*
 ** Maximum size for string table.
 */
-#define MAXSTRTB luaM_limitN(INT_MAX, TString*)
+#define MAXSTRTB luaM_limitN(INT_MAX, uintptr_t)
 
 /* Low hash bits select a partition and the remaining bits select a bucket. */
 #define stringtableof(g,h) (&(g)->strt[(h) % LUA_STRING_SHARDS])
 #define stringbucket(h,n) lmod((h) / LUA_STRING_SHARDS, (n))
+#define BUSY_BUCKET cast(uintptr_t, 1)
+#define MOVED_BUCKET cast(uintptr_t, 2)
+#define BUCKET_FLAGS (BUSY_BUCKET | MOVED_BUCKET)
+
+_Static_assert(_Alignof(TString) >= 4, "string bucket flag alignment");
 
 struct LuaStringIndex {
   unsigned size;
-  TString *buckets[];
+  uintptr_t buckets[];
 };
 
 static size_t indexbytes (unsigned size) {
-  return sizeof(LuaStringIndex) + cast_sizet(size) * sizeof(TString *);
+  return sizeof(LuaStringIndex) + cast_sizet(size) * sizeof(uintptr_t);
 }
 
 static LuaStringIndex *newindex (lua_State *L, unsigned size) {
   LuaStringIndex *image = luaM_alloccontrol(L, indexbytes(size));
   if (image != NULL) {
     image->size = size;
-    memset(image->buckets, 0, cast_sizet(size) * sizeof(TString *));
+    memset(image->buckets, 0, cast_sizet(size) * sizeof(uintptr_t));
   }
   return image;
 }
@@ -61,14 +67,29 @@ unsigned luaS_indexsize (const stringtable *table) {
   return __atomic_load_n(&table->index, __ATOMIC_ACQUIRE)->size;
 }
 
-l_sinline TString **bucketfor (LuaStringIndex *index, unsigned hash) {
+l_sinline uintptr_t *bucketfor (LuaStringIndex *index, unsigned hash) {
   return &index->buckets[stringbucket(hash, index->size)];
 }
 
-l_sinline void linkshort (LuaStringIndex *index, TString *string) {
-  TString **bucket = bucketfor(index, string->hash);
-  __atomic_store_n(&string->u.hnext, *bucket, __ATOMIC_RELEASE);
-  __atomic_store_n(bucket, string, __ATOMIC_RELEASE);
+l_sinline TString *buckethead (uintptr_t word) {
+  return cast(TString *, word & ~BUCKET_FLAGS);
+}
+
+l_sinline LUA_ARM_INLINE int claimbucket (uintptr_t *bucket, uintptr_t observed) {
+  return !(observed & BUCKET_FLAGS) &&
+    __atomic_compare_exchange_n(bucket, &observed, observed | BUSY_BUCKET, 0,
+                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+/* A structural owner already excludes a second resize. Bucket holders
+** finish before allocating backing storage or reaching a safepoint. */
+static uintptr_t waitbucket (uintptr_t *bucket) {
+  for (;;) {
+    uintptr_t observed = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
+    lua_assert(!(observed & MOVED_BUCKET));
+    if (claimbucket(bucket, observed)) return observed;
+    sched_yield();
+  }
 }
 
 
@@ -176,10 +197,16 @@ static int resizeindex (lua_State *L, stringtable *tb, unsigned size,
   }
   old = tb->index;
   for (i = 0; i < old->size; i++) {
-    TString *string = old->buckets[i];
+    /* A writer preceding the move changes this chain. A later writer
+    ** must enter through the new image. */
+    uintptr_t observed = waitbucket(&old->buckets[i]);
+    TString *string = buckethead(observed);
+    __atomic_store_n(&old->buckets[i], observed | MOVED_BUCKET, __ATOMIC_RELEASE);
     while (string != NULL) {
       TString *next = string->u.hnext;
-      linkshort(image, string);
+      uintptr_t *bucket = bucketfor(image, string->hash);
+      __atomic_store_n(&string->u.hnext, buckethead(*bucket), __ATOMIC_RELEASE);
+      *bucket = cast(uintptr_t, string);
       string = next;
     }
   }
@@ -201,7 +228,8 @@ void luaS_shrink (lua_State *L) {
     stringtable *tb = &g->strt[i];
     unsigned size = luaS_indexsize(tb);
     unsigned target = size;
-    while (target > LUA_STRING_INITIAL_SLOTS && tb->nuse < target / 4)
+    while (target > LUA_STRING_INITIAL_SLOTS &&
+           __atomic_load_n(&tb->nuse, __ATOMIC_RELAXED) < target / 4)
       target /= 2;
     if (target == size) continue;
     /* A parked allocator can retain the shard across the stop. */
@@ -401,19 +429,47 @@ void luaS_recyclelongstr (lua_State *L, TString *ts) {
 }
 
 
+static TString *unlinkshort (lua_State *L, stringtable *tb, LuaStringIndex *index,
+                             TString *head, TString *ts) {
+  unsigned remaining;
+  lua_assert(head != NULL);
+  if (head == ts) head = ts->u.hnext;
+  else {
+    TString *prev = head;
+    while (prev->u.hnext != ts) {
+      prev = prev->u.hnext;
+      lua_assert(prev != NULL);
+    }
+    __atomic_store_n(&prev->u.hnext, ts->u.hnext, __ATOMIC_RELEASE);
+  }
+  remaining = __atomic_sub_fetch(&tb->nuse, 1, __ATOMIC_RELAXED);
+  if (index->size > LUA_STRING_INITIAL_SLOTS && remaining < index->size / 4 &&
+      !__atomic_load_n(&G(L)->shrink_strings, __ATOMIC_RELAXED))
+    __atomic_store_n(&G(L)->shrink_strings, 1, __ATOMIC_RELAXED);
+  return head;
+}
+
 void luaS_remove (lua_State *L, TString *ts) {
   stringtable *tb = stringtableof(G(L), ts->hash);
   LuaStringIndex *index = tb->index;
-  TString **link = bucketfor(index, ts->hash);
-  while (*link != ts) {
-    lua_assert(*link != NULL);
-    link = &(*link)->u.hnext;
-  }
-  __atomic_store_n(link, ts->u.hnext, __ATOMIC_RELEASE);
-  tb->nuse--;
-  if (index->size > LUA_STRING_INITIAL_SLOTS && tb->nuse < index->size / 4 &&
-      !__atomic_load_n(&G(L)->shrink_strings, __ATOMIC_RELAXED))
-    __atomic_store_n(&G(L)->shrink_strings, 1, __ATOMIC_RELAXED);
+  uintptr_t *bucket = bucketfor(index, ts->hash);
+  lua_assert(!(*bucket & BUCKET_FLAGS));
+  *bucket = cast(uintptr_t, unlinkshort(L, tb, index, buckethead(*bucket), ts));
+}
+
+luaAT_entry(, int, luaS_tryretire, (lua_State *L, TString *ts), (L, ts)) {
+  stringtable *tb = stringtableof(G(L), ts->hash);
+  LuaStringIndex *index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
+  uintptr_t *bucket = bucketfor(index, ts->hash);
+  uintptr_t observed = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
+  TString *head;
+  int dead;
+  if (!claimbucket(bucket, observed)) return SWEEP_RETRY;
+  head = buckethead(observed);
+  dead = isdead(G(L), obj2gco(ts));
+  if (dead) head = unlinkshort(L, tb, index, head, ts);
+  __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
+  return dead ? SWEEP_RETIRED : SWEEP_LIVE;
 }
 
 
@@ -423,25 +479,36 @@ l_sinline int matches (const TString *ts, const char *str, size_t len,
          len == cast_uint(ts->shrlen) && memcmp(str, getshrstr(ts), len) == 0;
 }
 
-/* Sweep starts at a stopped weak cutoff. Before that cutoff a borrowed
-** string stays allocated until we have converted it to a strong reference.
-** The caller holds managed admission through the lookup and return. */
-static TString *tryinterned (lua_State *L, stringtable *tb,
-                             const char *str, size_t len, unsigned hash) {
-  LuaStringIndex *index;
-  TString *ts;
-  unsigned step;
-  if (luaC_sweeping(L) || luaW_iscollector(L)) return NULL;
-  index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
-  ts = __atomic_load_n(bucketfor(index, hash), __ATOMIC_ACQUIRE);
-  for (step = 0; ts != NULL && step < 8; step++) {
-    if (matches(ts, str, len, hash)) {
-      luaC_tracepointer(L, ts);
-      return ts;
-    }
-    ts = __atomic_load_n(&ts->u.hnext, __ATOMIC_ACQUIRE);
-  }
+static TString *initshort (lua_State *L, void *memory, const char *str,
+                            size_t len, unsigned hash) {
+  GCObject *object = cast(GCObject *, memory);
+  TString *result;
+  object->tt = LUA_VSHRSTR;
+  result = gco2ts(object);
+  object->next = NULL;
+  setmarked(object, luaC_newmark(G(L)));
+  result->hash = hash;
+  result->extra = 0;
+  copyshrstr(result, str, len);
+  return result;
+}
+
+static void publishshort (lua_State *L, stringtable *tb, TString *ts) {
+  __atomic_fetch_add(&tb->nuse, 1, __ATOMIC_RELAXED);
+  luaC_publishobjects(L, obj2gco(ts), obj2gco(ts));
+}
+
+l_sinline void *cachedshortmemory (lua_State *L, size_t size) {
+#if defined(HARDMEMTESTS)
+  UNUSED(L); UNUSED(size);
   return NULL;
+#else
+  return luaM_trycachedbytes(L, size);
+#endif
+}
+
+l_sinline LUA_ARM_INLINE int shortindexfull (stringtable *tb, unsigned size) {
+  return __atomic_load_n(&tb->nuse, __ATOMIC_RELAXED) >= size - size / 4;
 }
 
 static TString *tryinsertshort (lua_State *L, stringtable *tb,
@@ -454,31 +521,55 @@ static TString *internshrstr (lua_State *L, const char *str, size_t len) {
   stringtable *tb;
   LuaStringIndex *index;
   LuaObjectScope access;
+  uintptr_t *bucket;
+  TString *head, *fresh;
   if (len == 0) return &g->empty_string;
   if (len == 1) return &g->byte_strings[cast_byte(*str)];
   hash = luaS_hash(str, len, g->seed);
   tb = stringtableof(g, hash);
-  ts = tryinterned(L, tb, str, len, hash);
-  if (ts == NULL) ts = tryinsertshort(L, tb, str, len, hash);
+  ts = tryinsertshort(L, tb, str, len, hash);
   if (ts != NULL) return ts;
   luaA_beginlock(L, &tb->access, &access);
   index = tb->index;
   size = index->size;
-  for (ts = *bucketfor(index, hash); ts != NULL; ts = ts->u.hnext) {
+  bucket = bucketfor(index, hash);
+  head = buckethead(waitbucket(bucket));
+  for (ts = head; ts != NULL; ts = ts->u.hnext) {
     if (matches(ts, str, len, hash)) {
       if (isdead(g, ts)) luaC_revive(g, obj2gco(ts));
+      __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
       luaC_tracepointer(L, ts);
       luaA_end(L, &access);
       return ts;
     }
   }
-  if (tb->nuse >= size - size / 4 && size <= MAXSTRTB / 2)
+  __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
+  if (shortindexfull(tb, size) && size <= MAXSTRTB / 2)
     resizeindex(L, tb, size * 2, 0);
-  ts = createstrobj(L, sizestrshr(len), LUA_VSHRSTR, hash);
-  copyshrstr(ts, str, len);
-  linkshort(tb->index, ts);
-  tb->nuse++;
+  fresh = initshort(L, luaM_newobject(L, LUA_TSTRING, sizestrshr(len)),
+                     str, len, hash);
+  /* The allocator can park and a prepend can win during that time.
+  ** Recheck the bucket before enrolling our candidate. */
+  bucket = bucketfor(tb->index, hash);
+  head = buckethead(waitbucket(bucket));
+  for (ts = head; ts != NULL; ts = ts->u.hnext)
+    if (matches(ts, str, len, hash)) break;
+  if (ts == NULL) {
+    fresh->u.hnext = head;
+    ts = head = fresh;
+  }
+  else if (isdead(g, ts)) luaC_revive(g, obj2gco(ts));
+  __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
+  if (ts == fresh) publishshort(L, tb, ts);
+  else luaC_tracepointer(L, ts);
   luaA_end(L, &access);
+  if (ts != fresh) {
+    LuaNativeRoot root;
+    luaR_pushroot(L, &root);
+    setsvalue(L, &root.value, ts);
+    luaM_freemem(L, fresh, sizestrshr(len));
+    luaR_poproot(L, &root);
+  }
   return ts;
 }
 
@@ -585,37 +676,54 @@ TString *luaS_cachelstr (lua_State *L, const char *str, size_t len) {
   return result;
 }
 
-/* A cached allocation cannot refill or resize the index. Recheck the
-** probe under the shard lock so two producers agree on one object. */
-static TString *tryinsertshort (lua_State *L, stringtable *tb,
-                                 const char *str, size_t len, unsigned hash) {
+/* A managed reader can borrow an interned key through the weak cutoff.
+** During sweep, claim the bucket before examining its weak chain. */
+luaAT_entry(static, TString *, tryinsertshort,
+            (lua_State *L, stringtable *tb, const char *str, size_t len, unsigned hash),
+            (L, tb, str, len, hash)) {
   LuaStringIndex *index;
-  TString *entry, *result = NULL;
+  uintptr_t *bucket;
+  TString *head, *entry, *result = NULL;
   unsigned step;
-  int reservation;
+  uintptr_t observed;
+  int sweeping;
   if (luaW_iscollector(L)) return NULL;
-  reservation = luaA_trylock(L, &tb->access);
-  if (reservation == 0) return NULL;
-  index = tb->index;
-  entry = *bucketfor(index, hash);
-  for (step = 0; entry != NULL && step < 8; step++, entry = entry->u.hnext) {
+  sweeping = luaC_sweeping(L);
+  index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
+  bucket = bucketfor(index, hash);
+  observed = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
+  if (sweeping && !claimbucket(bucket, observed)) return NULL;
+  entry = head = buckethead(observed);
+  for (step = 0; entry != NULL && step < 8; step++) {
     if (matches(entry, str, len, hash)) {
       result = entry;
-      if (isdead(G(L), result)) luaC_revive(G(L), obj2gco(result));
-      luaC_tracepointer(L, result);
       break;
     }
+    entry = __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
   }
-  if (entry == NULL && tb->nuse < index->size - index->size / 4) {
-    result = luaC_tryshortstring(L, sizestrshr(len));
+  if (!sweeping) {
     if (result != NULL) {
-      result->hash = hash;
-      copyshrstr(result, str, len);
-      linkshort(index, result);
-      tb->nuse++;
+      luaC_tracepointer(L, result);
+      return result;
+    }
+    if (entry != NULL || shortindexfull(tb, index->size) ||
+        !claimbucket(bucket, observed)) return NULL;
+  }
+  else if (result != NULL && isdead(G(L), result))
+    luaC_revive(G(L), obj2gco(result));
+  if (entry == NULL && (!sweeping || !shortindexfull(tb, index->size))) {
+    void *memory = cachedshortmemory(L, sizestrshr(len));
+    if (memory != NULL) {
+      result = initshort(L, memory, str, len, hash);
+      result->u.hnext = head;
+      head = result;
     }
   }
-  luaA_endlock(L, &tb->access, reservation);
+  __atomic_store_n(bucket, cast(uintptr_t, head), __ATOMIC_RELEASE);
+  if (result != NULL) {
+    if (entry == NULL) publishshort(L, tb, result);
+    else luaC_tracepointer(L, result);
+  }
   return result;
 }
 
@@ -637,7 +745,6 @@ static TString *tryresultshort (lua_State *L, const char *str, size_t len) {
   hash = luaS_hash(str, len, g->seed);
   tb = stringtableof(g, hash);
   result = tryinsertshort(L, tb, str, len, hash);
-  if (result == NULL) result = tryinterned(L, tb, str, len, hash);
   if (result != NULL && row != NULL) rememberstring(L, set, result, 1);
   return result;
 }

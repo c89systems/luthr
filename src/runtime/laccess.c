@@ -190,15 +190,6 @@ void luaA_beginlock (lua_State *L, LuaObjectLock *lock, LuaObjectScope *scope) {
   beginaccess(L, lock, NULL, scope);
 }
 
-int luaA_trylock (lua_State *L, LuaObjectLock *lock) {
-  return tryaccess(L, lock, NULL);
-}
-
-void luaA_endlock (lua_State *L, LuaObjectLock *lock, int reservation) {
-  lua_assert(reservation != 0 && luaA_lockowner(lock) == luaX_token(L));
-  if (reservation == ACCESS_OWNED) unlockwatched(L, lock);
-}
-
 static void releasescope (lua_State *L, LuaObjectScope *scope) {
   int reservation = scope->held;
   scope->held = 0;
