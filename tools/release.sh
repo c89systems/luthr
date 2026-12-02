@@ -3,6 +3,7 @@ set -euo pipefail
 
 make_program=$1 jobs=$2 lifecycle=$3 candidate=$4
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+export GIT_NO_REPLACE_OBJECTS=1
 cmake "-DLUTHR_CANDIDATE_VERSION=$candidate" -P cmake/ReleaseCheck.cmake
 revision=$(git rev-parse HEAD)
 if [[ $(uname -s)-$(uname -m) != Linux-x86_64 ]]; then

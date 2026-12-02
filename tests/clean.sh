@@ -7,6 +7,8 @@ fi
 fixture=$2
 mkdir -p "$fixture"
 cp "$1" "$fixture/Makefile"
+mkdir -p "$fixture/cmake"
+cp "$(dirname -- "$1")/cmake/OwnedPaths.cmake" "$fixture/cmake/"
 mkdir -p "$fixture/build/.hidden" "$fixture/dist/.hidden" "$fixture/.cache/.hidden" "$fixture/shared-cache"
 printf 'preserve\n' >"$fixture/shared-cache/marker"
 other="$fixture/other-checkout"
@@ -25,3 +27,17 @@ ln -s "$fixture/shared-cache" "$fixture/.cache"
 make -C "$fixture" clean
 [[ ! -e "$fixture/.cache" && ! -L "$fixture/.cache" ]]
 [[ $(cat "$fixture/shared-cache/marker") == preserve ]]
+
+reject_build() {
+  if make -C "$fixture" configure "BUILD_DIR=$1" >"$fixture/error" 2>&1 ||
+      ! grep -Fq 'Expected an owned path below' "$fixture/error"; then
+    cat "$fixture/error" >&2
+    return 1
+  fi
+  [[ ! -e "$1" ]]
+}
+reject_build "$other/build/outside"
+ln -s "$other/build" "$fixture/build"
+trap 'rm -f -- "$fixture/build"' EXIT
+reject_build "$fixture/build/redirected"
+[[ $(cat "$other/build/marker") == preserve ]]

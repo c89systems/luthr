@@ -207,7 +207,16 @@ install(FILES "${facade_header}" include/luthr/lua_runtime.h include/luthr/tasks
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/luthr)
 install(FILES src/runtime/lua.h src/runtime/luaconf.h src/runtime/lauxlib.h
   src/runtime/lualib.h src/runtime/lua.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs)
+install(FILES
+  docs/README.md docs/building.md docs/cli.md docs/coroutine-multiplexing-concept.md
+  docs/embedding-policy.md docs/implementation-plan.md docs/lua-source.md
+  docs/parallel-state-design.md
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs)
+install(FILES
+  docs/lua/OSIApproved.png docs/lua/README docs/lua/contents.html docs/lua/index.css
+  docs/lua/logo.png docs/lua/lua.1 docs/lua/lua.css docs/lua/luac.1
+  docs/lua/manual.css docs/lua/manual.html docs/lua/readme.html
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs/lua)
 install(FILES README.md LICENSE NOTICES DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr)
 configure_package_config_file(cmake/luthrConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
@@ -221,8 +230,10 @@ install(EXPORT luthrTargets NAMESPACE luthr:: DESTINATION ${CMAKE_INSTALL_LIBDIR
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
+set(luthr_pkgconfig_dir "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+file(RELATIVE_PATH luthr_pkgconfig_prefix "/${luthr_pkgconfig_dir}" "/")
 configure_file(cmake/luthr.pc.in "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" @ONLY)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" DESTINATION "${luthr_pkgconfig_dir}")
 
 configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
 add_custom_target(package_sdk
