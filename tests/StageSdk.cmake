@@ -20,6 +20,16 @@ if(result EQUAL 0 OR NOT output MATCHES "Missing SDK install destinations" OR
   message(FATAL_ERROR "An unrelated destination file authorized staging: ${output}")
 endif()
 
+file(WRITE "${install_script}"
+  "invalid ${luthr_sdk_destinations_begin}# BINDIR=bin\n# LIBDIR=lib\n# INCLUDEDIR=include\n# DATADIR=share\n${luthr_sdk_destinations_end}\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" "-Dbuild_dir=${fixture}" "-Dsdk_dir=${sdk}"
+  -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/StageSdk.cmake"
+  RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output)
+if(result EQUAL 0 OR NOT output MATCHES "Invalid SDK install destinations marker" OR
+    NOT EXISTS "${marker}")
+  message(FATAL_ERROR "A malformed opening marker reached staging: ${output}")
+endif()
+
 foreach(destination IN ITEMS "${fixture}/outside" "../outside" ""
     "$<1:${fixture}/outside>" "sha\rre" "share\r")
   file(WRITE "${install_script}"
