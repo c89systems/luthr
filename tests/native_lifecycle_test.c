@@ -34,7 +34,7 @@ struct fixture {
   int opaque_marshalling;
   unsigned cpu_ready, ack_ready, ack_release, generated;
   int verify_handoff, hold_poll;
-  unsigned park_ready, publish_park, release_epoch;
+  unsigned park_ready, publish_park, release_epoch, peer_started;
   size_t peak;
   char error[128];
   size_t live;
@@ -114,9 +114,10 @@ int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
       __atomic_store_n(&f->verify_handoff, 0, __ATOMIC_RELEASE);
       require(__real_pthread_mutex_unlock(mutex) == 0);
       lock(f);
-      while (f->entered == 0)
+      while (!f->peer_started)
         change(f);
-      /* The peer is inside native code with its context still running. */
+      /* The peer still owns the slot. Another task remains runnable. */
+      require(__atomic_load_n(&f->scheduler.runnable, __ATOMIC_ACQUIRE) == 1);
       require(__atomic_load_n(&f->scheduler.handoff_epoch, __ATOMIC_SEQ_CST) !=
               f->release_epoch);
       unlock(f);
@@ -640,10 +641,29 @@ static void callback_fairness(struct fixture *f, int opaque) {
   finish(f);
 }
 
+static int await_handoff(lua_State *L) {
+  struct fixture *f = active;
+  LuaScheduler *s = &f->scheduler;
+  (void)L;
+  require(f->tasks[0].slot != NULL);
+  lock(f);
+  f->peer_started = 1;
+  notify(f);
+  unlock(f);
+  /* Hold the managed slot so the remaining peer stays eligible and queued
+   * while the provider evaluates its handoff predicate. */
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  while (__atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0)
+    require(pthread_cond_wait(&s->changed, &s->mutex) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  return 0;
+}
+
 static void callback_dispatch(struct fixture *f, int verify_handoff) {
   pthread_t thread;
   init(f);
   __atomic_store_n(&f->verify_handoff, verify_handoff, __ATOMIC_RELEASE);
+  f->hold_poll = verify_handoff;
   execute(f->main, "ready={}");
   foreign(f, "block", block);
   register_callback(f, "while not ready.value do end; return 42");
@@ -652,6 +672,7 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   f->callback.thread->state_poll_context = f;
   lua_unlock(f->callback.thread);
   if (verify_handoff) {
+    managed(f, "await_handoff", await_handoff);
     submit(f, 1, "event:recv(); return 42", 0);
     lock(f);
     while (!f->park_ready)
@@ -663,13 +684,22 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   while (!f->cpu_ready)
     change(f);
   unlock(f);
-  submit(f, 0, "ready.value=true; return block(...)", 0);
+  if (verify_handoff) {
+    submit(f, 0, "ready.value=true; await_handoff(); return block(...)", 0);
+    submit(f, 2, "return 17", 0);
+    lock(f);
+    f->ack_release = 1;
+    notify(f);
+    unlock(f);
+  } else
+    submit(f, 0, "ready.value=true; return block(...)", 0);
   require(pthread_join(thread, NULL) == 0);
   require(!__atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE));
   require(f->callback_status == LUA_OK && f->callback_value == 42);
   release_blockers(f);
   require(collect(f, 0, LUA_OK) == 100);
   if (verify_handoff) {
+    require(collect(f, 2, LUA_OK) == 17);
     execute(f->main, "event:send('wake')");
     require(collect(f, 1, LUA_OK) == 42);
   }
