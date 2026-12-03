@@ -276,7 +276,7 @@ set_target_properties(monitor PROPERTIES
 target_link_libraries(monitor PRIVATE luthr::shared)
 ```
 
-For a versioned SDK in the 0.1 release line, use
+For a versioned SDK in the 0.0.x release line, use
 `find_package(luthr 0.0.1...<0.1.0 REQUIRED CONFIG)` or
 `pkg-config --cflags --libs 'luthr >= 0.0.1'`.
 

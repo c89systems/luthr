@@ -37,6 +37,7 @@ reject_build() {
   [[ ! -e "$1" ]]
 }
 reject_build "$other/build/outside"
+cmake "-Dbuild_dir=$fixture/build/owned/" -P "$fixture/cmake/OwnedPaths.cmake"
 ln -s "$other/build" "$fixture/build"
 trap 'rm -f -- "$fixture/build"' EXIT
 reject_build "$fixture/build/redirected"
