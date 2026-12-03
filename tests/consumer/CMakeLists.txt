@@ -69,7 +69,14 @@ set_tests_properties(installed_bytecode_execute PROPERTIES
   FIXTURES_REQUIRED installed_bytecode TIMEOUT 10)
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(LUTHR_PC REQUIRED "${pkg_requirement}")
+# Discover the host program before restricting its module search to the SDK.
+unset(ENV{CMAKE_PREFIX_PATH})
+unset(ENV{CMAKE_FRAMEWORK_PATH})
+unset(ENV{CMAKE_APPBUNDLE_PATH})
+pkg_check_modules(LUTHR_PC "${pkg_requirement}")
+if(NOT LUTHR_PC_FOUND)
+  message(FATAL_ERROR "Installed SDK is missing a compatible luthr pkg-config module")
+endif()
 if(DEFINED next_line)
   pkg_check_modules(LUTHR_PC_UPPER REQUIRED "luthr<${next_line}")
 endif()

@@ -1372,6 +1372,7 @@ add_test(NAME stage_sdk COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(stage_sdk PROPERTIES FIXTURES_SETUP sdk LABELS install TIMEOUT 20)
 add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
+  "-Dpkgconfig_dir=${luthr_pkgconfig_dir}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
