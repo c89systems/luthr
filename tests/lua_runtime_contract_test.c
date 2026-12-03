@@ -150,6 +150,7 @@ static const struct runtime_case cases[] = {
 
 struct failure_allocator {
   int reject_growth;
+  unsigned rejected_growth;
 };
 
 static int native_hook_calls;
@@ -194,16 +195,22 @@ static int exercise_native_gc_hooks(void) {
 static void *allocate(void *user, size_t size) {
   struct failure_allocator *allocator;
   allocator = (struct failure_allocator *)user;
-  return allocator->reject_growth ? NULL : malloc(size);
+  if (allocator->reject_growth) {
+    allocator->rejected_growth++;
+    return NULL;
+  }
+  return malloc(size);
 }
 
 static void *resize(void *user, void *pointer, size_t old_size,
                     size_t new_size) {
   struct failure_allocator *allocator;
   allocator = (struct failure_allocator *)user;
-  return allocator->reject_growth && new_size > old_size
-             ? NULL
-             : realloc(pointer, new_size);
+  if (allocator->reject_growth && new_size > old_size) {
+    allocator->rejected_growth++;
+    return NULL;
+  }
+  return realloc(pointer, new_size);
 }
 
 static void release(void *user, void *pointer, size_t size) {
@@ -465,7 +472,7 @@ static int exercise(const struct runtime_case *item, int observed) {
   const char *message;
   int failed;
   const char *recovery;
-  struct failure_allocator allocator;
+  struct failure_allocator allocator = {0};
   luthr_lua_runtime_allocator_config config;
   int conversion_case;
   unsigned trace_count;
@@ -488,7 +495,6 @@ static int exercise(const struct runtime_case *item, int observed) {
   }
   failed = 0;
   conversion_case = strcmp(item->name, "error_conversion_oom") == 0;
-  allocator.reject_growth = 0;
   memset(&config, 0, sizeof(config));
   config.user = &allocator;
   config.alloc_fn = allocate;
@@ -1063,21 +1069,30 @@ static int exercise_host_frame_oom(int after_trampoline) {
   allocator.reject_growth = 1;
   for (top = 0; top < 128 && luthr_lua_checkstack(state, 1); ++top)
     luthr_lua_pushboolean(state, top & 1);
-  if (top < 2 || top == 128)
+  if (top < 3 || top == 128)
+    goto done;
+  /* The setup needs two slots. The handler needs three after those pushes. */
+  top -= after_trampoline ? 3 : 1;
+  luthr_lua_settop(state, top);
+  if (!luthr_lua_checkstack(state, 1) ||
+      !!luthr_lua_checkstack(state, 2) != after_trampoline ||
+      !!luthr_lua_checkstack(state, 3) != after_trampoline)
     goto done;
   if (after_trampoline) {
-    /* Two pushes fit, but the error-handling reserve needs stack growth. */
-    top -= 2;
+    luthr_lua_pushboolean(state, 0);
+    luthr_lua_pushboolean(state, 0);
+    if (luthr_lua_checkstack(state, 3))
+      goto done;
     luthr_lua_settop(state, top);
   }
-  if (!!luthr_lua_checkstack(state, 2) != after_trampoline ||
-      luthr_lua_checkstack(state, 3) ||
-      luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
+  allocator.rejected_growth = 0;
+  if (luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
           LUTHR_LUA_RUNTIME_ERR_ALLOC ||
-      luthr_lua_gettop(state) != top)
+      allocator.rejected_growth == 0 || luthr_lua_gettop(state) != top)
     goto done;
   for (i = 0; i < top; ++i)
-    if (!!luthr_lua_toboolean(state, i + 1) != (i & 1))
+    if (!luthr_lua_isboolean(state, i + 1) ||
+        !!luthr_lua_toboolean(state, i + 1) != (i & 1))
       goto done;
   luthr_lua_settop(state, 0);
   luthr_lua_getglobal(state, "ready");
