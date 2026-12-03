@@ -1049,6 +1049,10 @@ static int exercise_full_host_frame(void) {
 }
 
 static int exercise_host_frame_oom(int after_trampoline) {
+  const char *expected_error =
+      after_trampoline
+          ? "out of memory reserving Lua stack for error handling"
+          : "out of memory reserving Lua stack for protected call setup";
   luthr_lua_runtime *runtime = NULL;
   luthr_lua_runtime_allocator_config config = {0};
   struct failure_allocator allocator = {0};
@@ -1093,6 +1097,7 @@ static int exercise_host_frame_oom(int after_trampoline) {
   if (luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
           LUTHR_LUA_RUNTIME_ERR_ALLOC ||
       allocator.rejected_size != allocator.reject_size ||
+      strcmp(luthr_lua_runtime_error(runtime), expected_error) != 0 ||
       luthr_lua_gettop(state) != top)
     goto done;
   for (i = 0; i < top; ++i)

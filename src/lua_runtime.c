@@ -585,6 +585,7 @@ static luthr_lua_runtime_status luthr_lua_runtime_call_with_status(
   int function_index;
   int error_index;
   int result;
+  int stack_reserved;
   LuaPolicy *policy;
   LuaPolicyScope scope;
   luthr_lua_runtime_status status;
@@ -592,12 +593,15 @@ static luthr_lua_runtime_status luthr_lua_runtime_call_with_status(
   state = runtime->state;
   function_index = lua_gettop(state) - nargs;
   /* The traceback and error-conversion helpers run on the caller's frame. */
-  policy =
-      lua_checkstack(state, 3) ? runtime_policy(state, NULL, runtime) : NULL;
+  stack_reserved = lua_checkstack(state, 3);
+  policy = stack_reserved ? runtime_policy(state, NULL, runtime) : NULL;
   if (policy == NULL) {
     lua_settop(state, function_index - 1);
-    return luthr_lua_runtime_set_error(runtime, LUTHR_LUA_RUNTIME_ERR_ALLOC,
-                                       "out of memory");
+    return luthr_lua_runtime_set_error(
+        runtime, LUTHR_LUA_RUNTIME_ERR_ALLOC,
+        stack_reserved
+            ? "out of memory"
+            : "out of memory reserving Lua stack for error handling");
   }
   luaCP_begin(policy, &scope);
   __atomic_fetch_add(&runtime->active_calls, 1, __ATOMIC_SEQ_CST);
@@ -674,8 +678,9 @@ static luthr_lua_runtime_status luthr_lua_runtime_protected_call(
   struct luthr_lua_runtime_protected_call call;
 
   if (!lua_checkstack(runtime->state, 2))
-    return luthr_lua_runtime_set_error(runtime, LUTHR_LUA_RUNTIME_ERR_ALLOC,
-                                       "out of memory");
+    return luthr_lua_runtime_set_error(
+        runtime, LUTHR_LUA_RUNTIME_ERR_ALLOC,
+        "out of memory reserving Lua stack for protected call setup");
   call.fn = fn;
   call.context = context;
   lua_pushcfunction(runtime->state, luthr_lua_runtime_call_protected_fn);
