@@ -103,7 +103,7 @@ struct LuaScheduler {
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned reentry_waiting;  /* atomic native-return/callback progress request */
   unsigned external_yields;  /* atomic fairness request from provider threads */
-  unsigned handoff_epoch;  /* atomic; dispatch or saved-context publication */
+  unsigned handoff_epoch;  /* atomic; peer dispatch while a provider yields */
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
   unsigned submitted;

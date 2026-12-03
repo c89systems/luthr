@@ -34,6 +34,7 @@ struct fixture {
   int opaque_marshalling;
   unsigned cpu_ready, ack_ready, ack_release, generated;
   int verify_handoff, hold_poll;
+  unsigned park_ready, publish_park, release_epoch;
   size_t peak;
   char error[128];
   size_t live;
@@ -44,6 +45,51 @@ static struct fixture *active;
 static __thread unsigned native_marker;
 static __thread pthread_mutex_t *watched_queue;
 static __thread unsigned queue_locks;
+
+static void lock(struct fixture *f);
+static void unlock(struct fixture *f);
+static void notify(struct fixture *f);
+static void change(struct fixture *f);
+static void parked(struct fixture *f, unsigned i);
+
+void __real_luaCT_pause(LuaFiber *fiber);
+void __wrap_luaCT_pause(LuaFiber *fiber) {
+  struct fixture *f = active;
+  if (__atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE) &&
+      fiber == &f->tasks[1].fiber) {
+    lock(f);
+    f->park_ready = 1;
+    notify(f);
+    while (!f->publish_park)
+      change(f);
+    unlock(f);
+  }
+  __real_luaCT_pause(fiber);
+}
+
+LuaWorldScope __real_luaW_detach(lua_State *L);
+LuaWorldScope __wrap_luaW_detach(lua_State *L) {
+  struct fixture *f = active;
+  LuaExecution *execution = luaQ_current();
+  if (execution != NULL && execution->scheduler == &f->scheduler &&
+      __atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE)) {
+    LuaScheduledTask *task = execution->context;
+    if (task->external && task->slot != NULL &&
+        __atomic_load_n(&f->scheduler.external_yields, __ATOMIC_SEQ_CST)) {
+      f->release_epoch =
+          __atomic_load_n(&f->scheduler.handoff_epoch, __ATOMIC_SEQ_CST);
+      lock(f);
+      f->publish_park = 1;
+      notify(f);
+      unlock(f);
+      parked(f, 1);
+      /* Publishing the earlier park cannot substitute for a dispatch. */
+      require(__atomic_load_n(&f->scheduler.handoff_epoch, __ATOMIC_SEQ_CST) ==
+              f->release_epoch);
+    }
+  }
+  return __real_luaW_detach(L);
+}
 
 int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
 int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
@@ -66,6 +112,15 @@ int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
       require(__atomic_load_n(&f->scheduler.external_yields,
                               __ATOMIC_SEQ_CST) != 0);
       __atomic_store_n(&f->verify_handoff, 0, __ATOMIC_RELEASE);
+      require(__real_pthread_mutex_unlock(mutex) == 0);
+      lock(f);
+      while (f->entered == 0)
+        change(f);
+      /* The peer is inside native code with its context still running. */
+      require(__atomic_load_n(&f->scheduler.handoff_epoch, __ATOMIC_SEQ_CST) !=
+              f->release_epoch);
+      unlock(f);
+      return 0;
     }
   }
   return __real_pthread_mutex_unlock(mutex);
@@ -596,6 +651,13 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   f->callback.thread->state_poll = cpu_poll;
   f->callback.thread->state_poll_context = f;
   lua_unlock(f->callback.thread);
+  if (verify_handoff) {
+    submit(f, 1, "event:recv(); return 42", 0);
+    lock(f);
+    while (!f->park_ready)
+      change(f);
+    unlock(f);
+  }
   require(pthread_create(&thread, NULL, provider, f) == 0);
   lock(f);
   while (!f->cpu_ready)
@@ -607,6 +669,10 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   require(f->callback_status == LUA_OK && f->callback_value == 42);
   release_blockers(f);
   require(collect(f, 0, LUA_OK) == 100);
+  if (verify_handoff) {
+    execute(f->main, "event:send('wake')");
+    require(collect(f, 1, LUA_OK) == 42);
+  }
   luaCB_revoke(&f->callback);
   require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
   finish(f);
@@ -669,12 +735,10 @@ static int pinned_wait(lua_State *L) {
   return 1;
 }
 
-static void native_standby(struct fixture *f) {
-  unsigned i;
-  init(f);
+static void pin_ordinary_carriers(struct fixture *f) {
   managed(f, "pinned_wait", pinned_wait);
   foreign(f, "probe", probe);
-  for (i = 0; i < 2; i++) {
+  for (unsigned i = 0; i < 2; i++) {
     submit(f, i,
            "probe(); return pinned_wait(function() event:recv(); "
            "return 42 end)",
@@ -683,11 +747,74 @@ static void native_standby(struct fixture *f) {
   }
   require(luaSC_nativeactive(&f->scheduler) == 0);
   require(f->tasks[0].affinity != f->tasks[1].affinity);
+}
+
+static void unpin_ordinary_carriers(struct fixture *f) {
+  execute(f->main, "event:send('first'); event:send('second')");
+  for (unsigned i = 0; i < 2; i++)
+    require(collect(f, i, LUA_OK) == 42);
+}
+
+static void native_standby(struct fixture *f) {
+  init(f);
+  pin_ordinary_carriers(f);
   submit(f, 2, "return probe()", 0);
   require(collect(f, 2, LUA_OK) == 42);
-  execute(f->main, "event:send('first'); event:send('second')");
-  for (i = 0; i < 2; i++)
+  unpin_ordinary_carriers(f);
+  finish(f);
+}
+
+static int await_native_wake(lua_State *L) {
+  struct fixture *f = active;
+  LuaScheduledTask *task = luaQ_current()->context;
+  LuaWorldScope world = luaW_suspendapi();
+  lock(f);
+  /* Model admission parked on a resource, with its native route retained. */
+  task->native_pending = 1;
+  luaQ_wait(L, &f->mutex, &f->changed, &f->waiters);
+  require(task->carrier->standby);
+  task->native_pending = 0;
+  unlock(f);
+  luaW_restoreapi(world);
+  return 0;
+}
+
+static void native_wakes(struct fixture *f, unsigned count) {
+  LuaScheduler *s = &f->scheduler;
+  pthread_t thread;
+  init(f);
+  pin_ordinary_carriers(f);
+  managed(f, "await_native_wake", await_native_wake);
+  execute(f->main, "ready={}");
+  for (unsigned i = 2; i < 2 + count; i++) {
+    submit(f, i, "await_native_wake(); ready.value=true; return 42", 0);
+    parked(f, i);
+  }
+  require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0);
+  f->hold_poll = 1;
+  register_callback(f, "while not ready.value do end; return 42");
+  lua_lock(f->callback.thread);
+  f->callback.thread->state_poll = cpu_poll;
+  f->callback.thread->state_poll_context = f;
+  lua_unlock(f->callback.thread);
+  require(pthread_create(&thread, NULL, provider, f) == 0);
+  lock(f);
+  while (!f->cpu_ready)
+    change(f);
+  /* The provider retains the sole slot through publication of the wake. */
+  luaQ_wake(&f->changed, &f->waiters);
+  require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == count);
+  f->ack_release = 1;
+  notify(f);
+  unlock(f);
+  require(pthread_join(thread, NULL) == 0);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  for (unsigned i = 2; i < 2 + count; i++)
     require(collect(f, i, LUA_OK) == 42);
+  require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0);
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  unpin_ordinary_carriers(f);
   finish(f);
 }
 
@@ -975,6 +1102,10 @@ int main(int argc, char **argv) {
     callback_dispatch(f, 1);
   else if (strcmp(argv[1], "native_standby") == 0)
     native_standby(f);
+  else if (strcmp(argv[1], "native_wake_single") == 0)
+    native_wakes(f, 1);
+  else if (strcmp(argv[1], "native_wake_batch") == 0)
+    native_wakes(f, 2);
   else if (strcmp(argv[1], "standby_lua_queue") == 0)
     standby_lua_queue(f);
   else if (strcmp(argv[1], "stream") == 0)

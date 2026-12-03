@@ -1291,7 +1291,6 @@ static void waitforwork (LuaCarrier *carrier) {
 static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
   /* Final publication transfers the task record to its collector. Only the
   ** scheduler remains live on this carrier after the store. */
-  __atomic_fetch_add(&s->handoff_epoch, 1, __ATOMIC_SEQ_CST);
   __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
   if (s->completed != NULL) s->completed(s->completion_context);
   /* A waiter registers before its final predicate check. It either sees
@@ -1375,7 +1374,6 @@ static void *carrierentry (void *argument) {
       continue;
     }
     lock(s);
-    __atomic_fetch_add(&s->handoff_epoch, 1, __ATOMIC_SEQ_CST);
     if (task->reason == SC_RESOURCE) {
       if (task->notified) {
         enqueue(s, task);
