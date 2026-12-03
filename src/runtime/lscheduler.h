@@ -99,10 +99,11 @@ struct LuaScheduler {
   LuaFiberStack idle_stacks[LUA_SCHEDULER_IDLE_STACKS];
   unsigned idle_stack_count;  /* scheduler mutex */
   unsigned runnable;  /* atomic; no-request polls only read this word */
+  unsigned native_runnable;  /* atomic; queued work awaiting native admission */
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned reentry_waiting;  /* atomic native-return/callback progress request */
   unsigned external_yields;  /* atomic fairness request from provider threads */
-  unsigned handoff_epoch;  /* atomic; saved-context publication */
+  unsigned handoff_epoch;  /* atomic; dispatch or saved-context publication */
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
   unsigned submitted;

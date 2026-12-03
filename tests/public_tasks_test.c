@@ -459,9 +459,10 @@ static void scheduler_replacement(struct fixture *f) {
           LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  f->failing = 1;
   require(luthr_lua_scheduler_new(f->state, NULL, &f->scheduler) ==
           LUTHR_LUA_RUNTIME_ERR_STATE);
-  require(f->scheduler == NULL);
+  require(f->scheduler == NULL && f->failing == 1);
   finish(f);
 }
 static void nested_test(struct fixture *f) {

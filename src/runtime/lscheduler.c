@@ -250,6 +250,8 @@ static void enqueue (LuaScheduler *s, LuaScheduledTask *task) {
   else append(&slot->head, &slot->tail, task);
   slot->count++;
   slot->retained += retainedwork(task);
+  if (task->native_pending)
+    __atomic_fetch_add(&s->native_runnable, 1, __ATOMIC_RELEASE);
   __atomic_fetch_add(&s->runnable, 1, __ATOMIC_SEQ_CST);
   if (task->reason != SC_CONTINUE) wakequeued(s, task);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
@@ -752,6 +754,9 @@ void luaSC_restorenative (LuaExecution *execution) {
 static int haswork (LuaScheduler *s, LuaCarrier *carrier) {
   unsigned i, j;
   int stopped = luaW_stopped(&s->global->world);
+  if (carrier != NULL && !serving(carrier) &&
+      __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE) == NULL &&
+      __atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0) return 0;
   for (i = 0; i < s->config.slots; i++) {
     LuaExecutionSlot *slot = &s->slots[i];
     LuaScheduledTask *task;
@@ -904,7 +909,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
   int serial = s->config.slots == 1;
   int reason = SC_READY;
   int move = 0;
-  unsigned publishing, reentry;
+  unsigned publishing, reentry, epoch = 0;
   if (!serial && L == task->root.thread)
     task->ready_live = L->task_live_bytes;
   pollnative(task, L);
@@ -969,16 +974,18 @@ static void poll (LuaExecution *execution, lua_State *L) {
     }
   }
   task->slice_deadline = 0;
+  if (task->external) {
+    /* Detaching can release the slot. Register before either release path. */
+    epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_SEQ_CST);
+  }
   depth = luaW_detach(L);
   if (execution->allocation_cache == NULL) reason = SC_READY;
   if (reason != SC_CONTINUE)
     luaSC_releaseslot(task);  /* retire trusted helper capacity too */
   task->handoffs++;
   if (task->external) {
-    unsigned epoch;
     lock(s);
-    epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
-    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_SEQ_CST);
     notify(s);
     wakework(s, 1);
     while (epoch == __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST) &&
@@ -1073,7 +1080,7 @@ static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
 typedef struct LuaWakeRun {
   LuaExecutionSlot *slot;
   LuaScheduledTask *head, *tail;
-  unsigned count, retained;
+  unsigned count, retained, native;
 } LuaWakeRun;
 
 static void publishwakes (LuaScheduler *s, LuaWakeRun *run) {
@@ -1085,13 +1092,15 @@ static void publishwakes (LuaScheduler *s, LuaWakeRun *run) {
   slot->tail = run->tail;
   slot->count += run->count;
   slot->retained += run->retained;
+  if (run->native != 0)
+    __atomic_fetch_add(&s->native_runnable, run->native, __ATOMIC_RELEASE);
   __atomic_fetch_add(&s->runnable, run->count, __ATOMIC_SEQ_CST);
   for (task = run->head; task != NULL &&
        (s->idle != NULL || s->standby != NULL); task = task->next)
     wakequeued(s, task);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
   run->head = run->tail = NULL;
-  run->count = run->retained = 0;
+  run->count = run->retained = run->native = 0;
 }
 
 LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter) {
@@ -1116,6 +1125,7 @@ LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter) {
       append(&run->head, &run->tail, ready);
       run->count++;
       run->retained += retainedwork(ready);
+      run->native += ready->native_pending != 0;
     }
     waiter = next;
   } while (waiter != NULL && waiter->execution != NULL &&
@@ -1155,6 +1165,8 @@ static void taskentry (void *argument) {
 static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
                              LuaExecutionSlot *slot, unsigned index) {
   LuaScheduler *s = carrier->scheduler;
+  if (task->native_pending)
+    __atomic_fetch_sub(&s->native_runnable, 1, __ATOMIC_RELEASE);
   __atomic_fetch_sub(&s->runnable, 1, __ATOMIC_SEQ_CST);
   __atomic_store_n(&slot->owner, taskowner(task), __ATOMIC_RELEASE);
   bindslot(task, slot);

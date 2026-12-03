@@ -131,6 +131,8 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   if (config != NULL)
     requested = *config;
   L = mainthread(G(L));
+  if (luaTK_admissionclosed(G(L)))
+    return LUTHR_LUA_RUNTIME_ERR_STATE;
   scheduler = allocate(L, sizeof(*scheduler));
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;

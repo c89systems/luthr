@@ -100,6 +100,15 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   return status;
 }
 
+int luaTK_admissionclosed (global_State *global) {
+  LuaWorld *world = &global->world;
+  int closed;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  closed = global->task_admission_closed;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  return closed;
+}
+
 int luaTK_shutdown (global_State *global) {
   LuaWorld *world = &global->world;
   LuaTaskRoot *task;

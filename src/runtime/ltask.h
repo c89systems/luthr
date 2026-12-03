@@ -93,6 +93,7 @@ LUAI_FUNC int luaTK_requeststop (LuaTaskRoot *task);
 ** callers may cooperate on notices. Neither result joins other entered calls:
 ** the VM and task records must still outlive every operation using them. */
 LUAI_FUNC int luaTK_shutdown (struct global_State *global);
+LUAI_FUNC int luaTK_admissionclosed (struct global_State *global);
 /* State ownership and the current protected execution boundary are required.
 ** Delivery uses a fixed error, bypassing message handlers. Finishing/close
 ** cleanup is exempt. Other VMs entered by a native caller remain opaque work.

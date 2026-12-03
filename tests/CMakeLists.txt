@@ -153,9 +153,11 @@ luthr_test_program(native_lifecycle_test native_lifecycle_test.c)
 set_target_properties(native_lifecycle_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
+target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
+  -Wl,--wrap=pthread_mutex_unlock)
 foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
-    callback_dispatch native_standby stream
+    callback_dispatch callback_release_window native_standby standby_lua_queue stream
     stream_cancel stream_shutdown coroutine_allocations
     protected_incremental protected_generational protected_cancel)
   add_test(NAME native_lifecycle_${case} COMMAND native_lifecycle_test ${case})
@@ -1306,7 +1308,8 @@ foreach(linkage IN ITEMS static shared)
   luthr_c89(lua_contract_${linkage})
   target_link_libraries(lua_contract_${linkage} PRIVATE luthr_${linkage})
   foreach(case IN ITEMS large_arguments large_results large_yields
-      trace_observer trace_limits full_host_frame closed_error close_error_replaced protected_limit
+      trace_observer trace_limits full_host_frame host_frame_setup_oom host_frame_handler_oom
+      closed_error close_error_replaced protected_limit
       xprotected_limit xhandler_limit xhandler_error_limit xhandler_normal gc_limit
       gc_coroutine_limit gc_finite gc_close_limit gc_close_after_limit native_gc_hooks
       coroutine_close_existing_limit coroutine_close_reopen_limit

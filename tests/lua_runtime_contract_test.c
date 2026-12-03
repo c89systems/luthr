@@ -1042,6 +1042,52 @@ static int exercise_full_host_frame(void) {
   return failed;
 }
 
+static int exercise_host_frame_oom(int after_trampoline) {
+  luthr_lua_runtime *runtime = NULL;
+  luthr_lua_runtime_allocator_config config = {0};
+  struct failure_allocator allocator = {0};
+  luthr_lua_state *state;
+  int i, top, failed = 1;
+
+  config.user = &allocator;
+  config.alloc_fn = allocate;
+  config.realloc_fn = resize;
+  config.free_fn = release;
+  if (luthr_lua_runtime_new_with_allocator(&runtime, &config) !=
+      LUTHR_LUA_RUNTIME_OK)
+    return 1;
+  if (luthr_lua_runtime_set_global_boolean(runtime, "ready", 0) !=
+      LUTHR_LUA_RUNTIME_OK)
+    goto done;
+  state = luthr_lua_runtime_state(runtime);
+  allocator.reject_growth = 1;
+  for (top = 0; top < 128 && luthr_lua_checkstack(state, 1); ++top)
+    luthr_lua_pushboolean(state, top & 1);
+  if (top < 2 || top == 128)
+    goto done;
+  if (after_trampoline) {
+    /* Two pushes fit, but the error-handling reserve needs stack growth. */
+    top -= 2;
+    luthr_lua_settop(state, top);
+  }
+  if (!!luthr_lua_checkstack(state, 2) != after_trampoline ||
+      luthr_lua_checkstack(state, 3) ||
+      luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
+          LUTHR_LUA_RUNTIME_ERR_ALLOC ||
+      luthr_lua_gettop(state) != top)
+    goto done;
+  for (i = 0; i < top; ++i)
+    if (!!luthr_lua_toboolean(state, i + 1) != (i & 1))
+      goto done;
+  luthr_lua_settop(state, 0);
+  luthr_lua_getglobal(state, "ready");
+  failed = !luthr_lua_isboolean(state, -1) || luthr_lua_toboolean(state, -1);
+done:
+  allocator.reject_growth = 0;
+  luthr_lua_runtime_free(runtime);
+  return failed;
+}
+
 static int run_case(const char *name) {
   size_t index;
   if (strcmp(name, "trace_observer") == 0) {
@@ -1052,6 +1098,10 @@ static int run_case(const char *name) {
   }
   if (strcmp(name, "full_host_frame") == 0)
     return exercise_full_host_frame();
+  if (strcmp(name, "host_frame_setup_oom") == 0)
+    return exercise_host_frame_oom(0);
+  if (strcmp(name, "host_frame_handler_oom") == 0)
+    return exercise_host_frame_oom(1);
   for (index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
     if (strcmp(name, cases[index].name) == 0) {
       return exercise(&cases[index], 0);

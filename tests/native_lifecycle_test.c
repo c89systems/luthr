@@ -33,6 +33,7 @@ struct fixture {
   int callback_status, nested, marshalling_error;
   int opaque_marshalling;
   unsigned cpu_ready, ack_ready, ack_release, generated;
+  int verify_handoff, hold_poll;
   size_t peak;
   char error[128];
   size_t live;
@@ -41,6 +42,34 @@ struct fixture {
 };
 static struct fixture *active;
 static __thread unsigned native_marker;
+static __thread pthread_mutex_t *watched_queue;
+static __thread unsigned queue_locks;
+
+int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+  if (mutex == watched_queue)
+    queue_locks++;
+  return __real_pthread_mutex_lock(mutex);
+}
+
+int __real_pthread_mutex_unlock(pthread_mutex_t *mutex);
+int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+  struct fixture *f = active;
+  LuaExecution *execution;
+  if (f != NULL && mutex == &f->scheduler.mutex &&
+      __atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE) &&
+      (execution = luaQ_current()) != NULL &&
+      execution->scheduler == &f->scheduler) {
+    LuaScheduledTask *task = execution->context;
+    if (task != NULL && task->external && task->slot == NULL && f->cpu_ready) {
+      /* At slot publication the peer may dispatch immediately. */
+      require(__atomic_load_n(&f->scheduler.external_yields,
+                              __ATOMIC_SEQ_CST) != 0);
+      __atomic_store_n(&f->verify_handoff, 0, __ATOMIC_RELEASE);
+    }
+  }
+  return __real_pthread_mutex_unlock(mutex);
+}
 
 static void lock(struct fixture *f) {
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -498,6 +527,8 @@ static void cpu_poll(lua_State *L, void *context) {
     lock(f);
     f->cpu_ready = 1;
     notify(f);
+    while (f->hold_poll && !f->ack_release)
+      change(f);
     unlock(f);
   }
 }
@@ -554,9 +585,10 @@ static void callback_fairness(struct fixture *f, int opaque) {
   finish(f);
 }
 
-static void callback_dispatch(struct fixture *f) {
+static void callback_dispatch(struct fixture *f, int verify_handoff) {
   pthread_t thread;
   init(f);
+  __atomic_store_n(&f->verify_handoff, verify_handoff, __ATOMIC_RELEASE);
   execute(f->main, "ready={}");
   foreign(f, "block", block);
   register_callback(f, "while not ready.value do end; return 42");
@@ -571,9 +603,58 @@ static void callback_dispatch(struct fixture *f) {
   unlock(f);
   submit(f, 0, "ready.value=true; return block(...)", 0);
   require(pthread_join(thread, NULL) == 0);
+  require(!__atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE));
   require(f->callback_status == LUA_OK && f->callback_value == 42);
   release_blockers(f);
   require(collect(f, 0, LUA_OK) == 100);
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  finish(f);
+}
+
+static void standby_lua_queue(struct fixture *f) {
+  LuaScheduler *s = &f->scheduler;
+  pthread_t thread;
+  unsigned idle;
+  init(f);
+  f->hold_poll = 1;
+  execute(f->main, "ready={}");
+  register_callback(f, "while not ready.value do end; return 42");
+  lua_lock(f->callback.thread);
+  f->callback.thread->state_poll = cpu_poll;
+  f->callback.thread->state_poll_context = f;
+  lua_unlock(f->callback.thread);
+  require(pthread_create(&thread, NULL, provider, f) == 0);
+  lock(f);
+  while (!f->cpu_ready)
+    change(f);
+  unlock(f);
+  submit(f, 0, "ready.value=true; return 42", 0);
+  do {
+    LuaCarrier *carrier;
+    unsigned standby;
+    require(pthread_mutex_lock(&s->mutex) == 0);
+    idle = 0;
+    standby = s->standby != NULL;
+    for (carrier = s->idle; carrier != NULL; carrier = carrier->idle_next)
+      idle++;
+    require(pthread_mutex_unlock(&s->mutex) == 0);
+    if (idle == 2 && standby)
+      break;
+    sched_yield();
+  } while (1);
+  require(luaSC_nativeactive(s) == 0);
+  watched_queue = &s->slots[0].mutex;
+  luaSC_worldresumed(s->global);
+  watched_queue = NULL;
+  require(queue_locks == idle);
+  lock(f);
+  f->ack_release = 1;
+  notify(f);
+  unlock(f);
+  require(pthread_join(thread, NULL) == 0);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  require(collect(f, 0, LUA_OK) == 42);
   luaCB_revoke(&f->callback);
   require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
   finish(f);
@@ -889,9 +970,13 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "opaque_fairness") == 0)
     callback_fairness(f, 1);
   else if (strcmp(argv[1], "callback_dispatch") == 0)
-    callback_dispatch(f);
+    callback_dispatch(f, 0);
+  else if (strcmp(argv[1], "callback_release_window") == 0)
+    callback_dispatch(f, 1);
   else if (strcmp(argv[1], "native_standby") == 0)
     native_standby(f);
+  else if (strcmp(argv[1], "standby_lua_queue") == 0)
+    standby_lua_queue(f);
   else if (strcmp(argv[1], "stream") == 0)
     streaming(f, 0, 0);
   else if (strcmp(argv[1], "stream_cancel") == 0)
