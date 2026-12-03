@@ -150,7 +150,8 @@ static const struct runtime_case cases[] = {
 
 struct failure_allocator {
   int reject_growth;
-  unsigned rejected_growth;
+  size_t reject_size;
+  size_t rejected_size;
 };
 
 static int native_hook_calls;
@@ -192,24 +193,23 @@ static int exercise_native_gc_hooks(void) {
          native_finalizer_hook_calls != 0;
 }
 
+static int reject_growth(struct failure_allocator *allocator, size_t size) {
+  if (!allocator->reject_growth ||
+      (allocator->reject_size != 0 && allocator->reject_size != size))
+    return 0;
+  if (allocator->rejected_size == 0)
+    allocator->rejected_size = size;
+  return 1;
+}
+
 static void *allocate(void *user, size_t size) {
-  struct failure_allocator *allocator;
-  allocator = (struct failure_allocator *)user;
-  if (allocator->reject_growth) {
-    allocator->rejected_growth++;
-    return NULL;
-  }
-  return malloc(size);
+  return reject_growth(user, size) ? NULL : malloc(size);
 }
 
 static void *resize(void *user, void *pointer, size_t old_size,
                     size_t new_size) {
-  struct failure_allocator *allocator;
-  allocator = (struct failure_allocator *)user;
-  if (allocator->reject_growth && new_size > old_size) {
-    allocator->rejected_growth++;
+  if (new_size > old_size && reject_growth(user, new_size))
     return NULL;
-  }
   return realloc(pointer, new_size);
 }
 
@@ -1081,14 +1081,19 @@ static int exercise_host_frame_oom(int after_trampoline) {
   if (after_trampoline) {
     luthr_lua_pushboolean(state, 0);
     luthr_lua_pushboolean(state, 0);
-    if (luthr_lua_checkstack(state, 3))
-      goto done;
-    luthr_lua_settop(state, top);
   }
-  allocator.rejected_growth = 0;
+  /* Capture the stack allocation and let diagnostic allocations proceed. */
+  allocator.rejected_size = 0;
+  if (luthr_lua_checkstack(state, after_trampoline ? 3 : 2) ||
+      allocator.rejected_size == 0)
+    goto done;
+  luthr_lua_settop(state, top);
+  allocator.reject_size = allocator.rejected_size;
+  allocator.rejected_size = 0;
   if (luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
           LUTHR_LUA_RUNTIME_ERR_ALLOC ||
-      allocator.rejected_growth == 0 || luthr_lua_gettop(state) != top)
+      allocator.rejected_size != allocator.reject_size ||
+      luthr_lua_gettop(state) != top)
     goto done;
   for (i = 0; i < top; ++i)
     if (!luthr_lua_isboolean(state, i + 1) ||
