@@ -5,7 +5,7 @@ if(NOT DEFINED sdk_dir)
   file(RENAME "${build_dir}/sdk" "${sdk_dir}")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR=
-  "PKG_CONFIG_LIBDIR=${sdk_dir}/lib/pkgconfig"
+  PKG_CONFIG_LIBDIR=
   "${CMAKE_COMMAND}" -S "${source_dir}/tests/consumer" -B "${build_dir}/consumer"
   -G Ninja "-DCMAKE_TOOLCHAIN_FILE=${toolchain}"
   "-DCPKT_LIFECYCLE_SCRIPTS_DIR=${lifecycle_scripts}" "-DLUTHR_TARGET=${target}"

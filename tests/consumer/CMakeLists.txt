@@ -71,8 +71,7 @@ set_tests_properties(installed_bytecode_execute PROPERTIES
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LUTHR_PC REQUIRED "${pkg_requirement}")
 if(DEFINED next_line)
-  execute_process(COMMAND "${PKG_CONFIG_EXECUTABLE}" --exists
-    "luthr >= ${baseline}" "luthr < ${next_line}" COMMAND_ERROR_IS_FATAL ANY)
+  pkg_check_modules(LUTHR_PC_UPPER REQUIRED "luthr<${next_line}")
 endif()
 pkg_get_variable(pc_target luthr target)
 pkg_get_variable(pc_floor luthr compatible_since)
