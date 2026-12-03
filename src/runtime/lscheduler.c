@@ -138,7 +138,7 @@ static int runnableon (LuaScheduledTask *task, LuaCarrier *carrier, int stopped)
   /* Resource continuations can release a reservation or complete the stop.
   ** Fresh and voluntarily yielded tasks would only park at admission. */
   return (!stopped || task->reason == SC_RESOURCE) && eligible(task, carrier) &&
-    (serving(carrier) ||
+    (serving(carrier) || task->native_pending ||
      __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == carrier);
 }
 
@@ -162,7 +162,8 @@ static void wakequeued (LuaScheduler *s, LuaScheduledTask *task) {
   if (__atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) != 0) return;
   if (waketask(&s->idle, task) || s->standby == NULL) return;
   affinity = __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE);
-  if ((affinity != NULL && affinity->standby) || luaSC_nativeactive(s) != 0)
+  if (task->native_pending || (affinity != NULL && affinity->standby) ||
+      luaSC_nativeactive(s) != 0)
     waketask(&s->standby, task);
 }
 
@@ -751,8 +752,6 @@ void luaSC_restorenative (LuaExecution *execution) {
 static int haswork (LuaScheduler *s, LuaCarrier *carrier) {
   unsigned i, j;
   int stopped = luaW_stopped(&s->global->world);
-  if (carrier != NULL && !serving(carrier) &&
-      __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE) == NULL) return 0;
   for (i = 0; i < s->config.slots; i++) {
     LuaExecutionSlot *slot = &s->slots[i];
     LuaScheduledTask *task;
@@ -1348,6 +1347,14 @@ static void *carrierentry (void *argument) {
     task->carrier = carrier;
     task->dispatches++;
     if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
+    /* A provider can reclaim its slot as soon as the queued peer dispatches.
+    ** The peer may block in native code before it yields or completes. */
+    if (__atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0) {
+      lock(s);
+      __atomic_fetch_add(&s->handoff_epoch, 1, __ATOMIC_SEQ_CST);
+      notify(s);
+      unlock(s);
+    }
     luaCT_resume(&task->fiber, &carrier->context);
     lua_assert(luaQ_current() == NULL);
     if (task->reason == SC_DONE) {
@@ -1487,13 +1494,18 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
   }
   lua_lock(L);
   {
+    global_State *g = G(L);
     LuaScheduler *expected = NULL;
-    if (!__atomic_compare_exchange_n(&G(L)->scheduler, &expected, s, 0,
-          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      lua_unlock(L);
-      destroywaits(s);
-      return EBUSY;
-    }
+    luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+    if (g->task_admission_closed) status = ECANCELED;
+    else if (!__atomic_compare_exchange_n(&g->scheduler, &expected, s, 0,
+              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) status = EBUSY;
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  }
+  if (status != 0) {
+    lua_unlock(L);
+    destroywaits(s);
+    return status;
   }
   s->slots = luaM_realloc_(L, NULL, 0, config->slots * sizeof(*s->slots));
   s->carriers = luaM_allocscheduler(L, config->carriers * sizeof(*s->carriers));

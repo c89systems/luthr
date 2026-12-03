@@ -1018,6 +1018,30 @@ static int exercise_trace_limits(void) {
   return failed;
 }
 
+static int exercise_full_host_frame(void) {
+  luthr_lua_runtime *runtime = NULL;
+  luthr_lua_state *state;
+  int i, failed;
+  if (luthr_lua_runtime_new(&runtime) != LUTHR_LUA_RUNTIME_OK)
+    return 1;
+  state = luthr_lua_runtime_state(runtime);
+  if (!luthr_lua_checkstack(state, 64)) {
+    luthr_lua_runtime_free(runtime);
+    return 1;
+  }
+  for (i = 0; i < 64; ++i)
+    luthr_lua_pushboolean(state, i & 1);
+  failed = luthr_lua_runtime_set_global_boolean(runtime, "ready", 1) !=
+               LUTHR_LUA_RUNTIME_OK ||
+           luthr_lua_gettop(state) != 64 || !luthr_lua_toboolean(state, 64) ||
+           luthr_lua_toboolean(state, 63);
+  luthr_lua_settop(state, 0);
+  luthr_lua_getglobal(state, "ready");
+  failed |= !luthr_lua_toboolean(state, -1);
+  luthr_lua_runtime_free(runtime);
+  return failed;
+}
+
 static int run_case(const char *name) {
   size_t index;
   if (strcmp(name, "trace_observer") == 0) {
@@ -1026,6 +1050,8 @@ static int run_case(const char *name) {
   if (strcmp(name, "trace_limits") == 0) {
     return exercise_trace_limits();
   }
+  if (strcmp(name, "full_host_frame") == 0)
+    return exercise_full_host_frame();
   for (index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
     if (strcmp(name, cases[index].name) == 0) {
       return exercise(&cases[index], 0);

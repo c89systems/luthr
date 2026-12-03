@@ -4129,6 +4129,9 @@ static void fullconcurrent (lua_State *L) {
     trimstacks(L);
     L->reclaim_pages = 1;
   }
+  /* Idle carriers publish retired batches on the main state's stable queue.
+  ** Reclaim unclaimed work using this caller's execution and allocator scope. */
+  luaC_adoptretired(L, mainthread(g));
   if (luaC_retired(L) != NULL || L->reclaim_pages) luaC_reclaim(L);
 }
 

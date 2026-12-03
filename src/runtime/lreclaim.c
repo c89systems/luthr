@@ -107,6 +107,22 @@ static void publishgarbage (lua_State *L, GCObject *head, GCObject *tail) {
     registerreclaimer(L, &G(L)->world);
 }
 
+void luaC_adoptretired (lua_State *L, lua_State *owner) {
+  LuaWorld *world = &G(L)->world;
+  GCObject *head;
+  if (L == owner || luaC_retired(owner) == NULL) return;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  head = luaC_retired(owner);
+  if (head != NULL) {
+    publishgarbage(L, head, owner->retired_tail);
+    __atomic_store_n(&owner->retired, NULL, __ATOMIC_RELEASE);
+    owner->retired_tail = NULL;
+    if (owner->reclaim_registered && owner->reclaim_workers == 0)
+      unregisterreclaimer(owner, world);
+  }
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+}
+
 void luaC_publishretired (lua_State *L, LuaGCFrame *frame) {
   /* Credits precede queue visibility: physical helpers may immediately return
   ** any published block. Publish accounting once for the whole private batch. */

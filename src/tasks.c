@@ -171,9 +171,10 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   if (status != 0) {
     close_completion(scheduler->completion);
     release(L, scheduler, sizeof(*scheduler));
-    return status == EINVAL  ? LUTHR_LUA_RUNTIME_ERR_ARG
-           : status == EBUSY ? LUTHR_LUA_RUNTIME_BUSY
-                             : LUTHR_LUA_RUNTIME_ERR_ALLOC;
+    return status == EINVAL      ? LUTHR_LUA_RUNTIME_ERR_ARG
+           : status == EBUSY     ? LUTHR_LUA_RUNTIME_BUSY
+           : status == ECANCELED ? LUTHR_LUA_RUNTIME_ERR_STATE
+                                 : LUTHR_LUA_RUNTIME_ERR_ALLOC;
   }
   scheduler->engine.completed = completed;
   scheduler->engine.completion_context = scheduler;

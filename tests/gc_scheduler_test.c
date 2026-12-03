@@ -28,6 +28,7 @@ static struct {
   int native_release;
   unsigned after_pause;
   unsigned workers, batches;
+  unsigned external_freed;
   int minor_polled, minor_assist;
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
            .changed = PTHREAD_COND_INITIALIZER};
@@ -123,6 +124,15 @@ static void *collect(void *argument) {
   return NULL;
 }
 
+static void *free_external(void *data, void *memory, size_t old, size_t size) {
+  (void)data;
+  (void)old;
+  require(size == 0);
+  free(memory);
+  __atomic_fetch_add(&probe.external_freed, 1, __ATOMIC_RELAXED);
+  return NULL;
+}
+
 static int block_native(lua_State *L) {
   (void)L;
   require(pthread_mutex_lock(&probe.mutex) == 0);
@@ -165,6 +175,7 @@ static void *try_stopped(void *argument) {
 }
 
 int main(int argc, char **argv) {
+  enum { external_count = 4096, external_size = 63 };
   lua_State *L = luaL_newstate(), *task_state, *receiver;
   LuaScheduler scheduler = {0};
   LuaScheduledTask task = {0};
@@ -172,12 +183,13 @@ int main(int argc, char **argv) {
   LuaSchedulerConfig config = {2, 3, 1, 1, 1};
   pthread_t collector, pauser;
   struct timespec deadline;
-  int status, results, single, stopped, pause, blocked;
+  int status, results, single, stopped, pause, blocked, coroutine;
   require(argc == 2 && L != NULL);
   single = strncmp(argv[1], "single_", 7) == 0;
   stopped = strcmp(argv[1], "stopped_incremental") == 0;
   pause = strstr(argv[1], "pause") != NULL;
   blocked = strcmp(argv[1], "blocked_native") == 0;
+  coroutine = strncmp(argv[1], "sweep_coroutine_", 16) == 0;
   probe.hold_driver = pause;
   if (single) {
     config.slots = 1;
@@ -220,6 +232,16 @@ int main(int argc, char **argv) {
     lua_remove(task_state, 1);
   }
   require(luaSC_init(L, &scheduler, &config) == 0);
+  if (coroutine) {
+    for (unsigned i = 0; i < external_count; ++i) {
+      char *bytes = malloc(external_size + 1);
+      require(bytes != NULL);
+      memset(bytes, 'x', external_size);
+      bytes[external_size] = '\0';
+      lua_pushexternalstring(L, bytes, external_size, free_external, NULL);
+      lua_pop(L, 1);
+    }
+  }
   if (minor_task != NULL) {
     require(luaL_loadstring(task_state,
                             "local major = collectgarbage('step',0); "
@@ -306,7 +328,8 @@ int main(int argc, char **argv) {
   }
   lua_gc(L, LUA_GCRESTART);
   probe.armed = 1;
-  require(pthread_create(&collector, NULL, collect, L) == 0);
+  require(pthread_create(&collector, NULL, collect, coroutine ? receiver : L) ==
+          0);
   require(pthread_mutex_lock(&probe.mutex) == 0);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 10;
@@ -320,10 +343,11 @@ int main(int argc, char **argv) {
    * task must still complete on the other slot before that scanner resumes. */
   require(luaSC_submit(&scheduler, &task, task_state, 0) == LUA_OK);
   luaSC_wait(&task);
-  require(luaSC_collect(receiver, &task, &status, &results) == LUA_OK);
+  require(luaSC_collect(coroutine ? L : receiver, &task, &status, &results) ==
+          LUA_OK);
   require(status == LUA_OK && results == 1 &&
-          lua_tointeger(receiver, -1) == 50005000);
-  lua_pop(receiver, 1);
+          lua_tointeger(coroutine ? L : receiver, -1) == 50005000);
+  lua_pop(coroutine ? L : receiver, 1);
   if (pause) {
     require(pthread_mutex_lock(&probe.mutex) == 0);
     probe.pause = 1;
@@ -348,6 +372,9 @@ int main(int argc, char **argv) {
     require(pthread_join(pauser, NULL) == 0);
   }
   require(pthread_join(collector, NULL) == 0);
+  if (coroutine)
+    require(__atomic_load_n(&probe.external_freed, __ATOMIC_RELAXED) ==
+            external_count);
   if (blocked) {
     require(luaSC_nativeactive(&scheduler) == 2);
     require(pthread_mutex_lock(&probe.mutex) == 0);

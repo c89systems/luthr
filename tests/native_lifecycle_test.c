@@ -554,6 +554,62 @@ static void callback_fairness(struct fixture *f, int opaque) {
   finish(f);
 }
 
+static void callback_dispatch(struct fixture *f) {
+  pthread_t thread;
+  init(f);
+  execute(f->main, "ready={}");
+  foreign(f, "block", block);
+  register_callback(f, "while not ready.value do end; return 42");
+  lua_lock(f->callback.thread);
+  f->callback.thread->state_poll = cpu_poll;
+  f->callback.thread->state_poll_context = f;
+  lua_unlock(f->callback.thread);
+  require(pthread_create(&thread, NULL, provider, f) == 0);
+  lock(f);
+  while (!f->cpu_ready)
+    change(f);
+  unlock(f);
+  submit(f, 0, "ready.value=true; return block(...)", 0);
+  require(pthread_join(thread, NULL) == 0);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  release_blockers(f);
+  require(collect(f, 0, LUA_OK) == 100);
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  finish(f);
+}
+
+static int pinned_wait(lua_State *L) {
+  LuaCarrierPin pin = {0};
+  require(luaQ_pincarrier(&pin) == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_call(L, 0, 1);
+  require(luaQ_unpincarrier(&pin) == LUA_OK);
+  return 1;
+}
+
+static void native_standby(struct fixture *f) {
+  unsigned i;
+  init(f);
+  managed(f, "pinned_wait", pinned_wait);
+  foreign(f, "probe", probe);
+  for (i = 0; i < 2; i++) {
+    submit(f, i,
+           "probe(); return pinned_wait(function() event:recv(); "
+           "return 42 end)",
+           0);
+    parked(f, i);
+  }
+  require(luaSC_nativeactive(&f->scheduler) == 0);
+  require(f->tasks[0].affinity != f->tasks[1].affinity);
+  submit(f, 2, "return probe()", 0);
+  require(collect(f, 2, LUA_OK) == 42);
+  execute(f->main, "event:send('first'); event:send('second')");
+  for (i = 0; i < 2; i++)
+    require(collect(f, i, LUA_OK) == 42);
+  finish(f);
+}
+
 static int await_ack(lua_State *L) {
   struct fixture *f = active;
   LuaWorldScope world = luaW_suspendapi();
@@ -832,6 +888,10 @@ int main(int argc, char **argv) {
     callback_fairness(f, 0);
   else if (strcmp(argv[1], "opaque_fairness") == 0)
     callback_fairness(f, 1);
+  else if (strcmp(argv[1], "callback_dispatch") == 0)
+    callback_dispatch(f);
+  else if (strcmp(argv[1], "native_standby") == 0)
+    native_standby(f);
   else if (strcmp(argv[1], "stream") == 0)
     streaming(f, 0, 0);
   else if (strcmp(argv[1], "stream_cancel") == 0)

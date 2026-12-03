@@ -81,8 +81,10 @@ luthr_lua_scheduler_new(luthr_lua_state *, const luthr_lua_scheduler_config *,
  * leaves it live while task handles, registrations, or active work remain. */
 luthr_lua_runtime_status luthr_lua_scheduler_free(luthr_lua_scheduler *);
 
-/* Stop admission and request cancellation. PENDING means work must still
- * retire. The host can wait and collect before trying shutdown again. */
+/* Permanently close task admission for the VM and request cancellation.
+ * PENDING means work must still retire. The host can wait and collect before
+ * trying shutdown again. Creating another scheduler for this VM returns
+ * ERR_STATE after shutdown. */
 luthr_lua_runtime_status luthr_lua_scheduler_shutdown(luthr_lua_scheduler *);
 
 /* Read selected limits and counters into the output record. */

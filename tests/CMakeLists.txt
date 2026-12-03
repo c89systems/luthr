@@ -35,7 +35,7 @@ endif()
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
-foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown
+foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown replacement
     callback callback_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom automatic independent_native_limits load_error raw_vm)
   add_test(NAME public_tasks_${case} COMMAND public_tasks_test ${case})
   set_tests_properties(public_tasks_${case}
@@ -154,7 +154,8 @@ set_target_properties(native_lifecycle_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
 foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
-    shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness stream
+    shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
+    callback_dispatch native_standby stream
     stream_cancel stream_shutdown coroutine_allocations
     protected_incremental protected_generational protected_cancel)
   add_test(NAME native_lifecycle_${case} COMMAND native_lifecycle_test ${case})
@@ -397,7 +398,8 @@ target_compile_options(gc_scheduler_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_scheduler_test PRIVATE luthr_static)
 target_link_options(gc_scheduler_test PRIVATE -Wl,--wrap=luaC_scantrace
   -Wl,--wrap=luaC_scansweep -Wl,--wrap=luaW_armtrace -Wl,--wrap=luaQ_poll)
-foreach(case IN ITEMS mark_incremental mark_generational sweep_incremental sweep_generational admission roots blocked_native
+foreach(case IN ITEMS mark_incremental mark_generational sweep_incremental sweep_generational
+    sweep_coroutine_incremental sweep_coroutine_generational admission roots blocked_native
     mark_pause_incremental mark_pause_generational sweep_pause_incremental sweep_pause_generational
     single_incremental single_generational stopped_incremental
     minor_inline_generational minor_assist_generational)
@@ -1304,7 +1306,7 @@ foreach(linkage IN ITEMS static shared)
   luthr_c89(lua_contract_${linkage})
   target_link_libraries(lua_contract_${linkage} PRIVATE luthr_${linkage})
   foreach(case IN ITEMS large_arguments large_results large_yields
-      trace_observer trace_limits closed_error close_error_replaced protected_limit
+      trace_observer trace_limits full_host_frame closed_error close_error_replaced protected_limit
       xprotected_limit xhandler_limit xhandler_error_limit xhandler_normal gc_limit
       gc_coroutine_limit gc_finite gc_close_limit gc_close_after_limit native_gc_hooks
       coroutine_close_existing_limit coroutine_close_reopen_limit

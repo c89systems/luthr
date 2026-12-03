@@ -326,12 +326,29 @@ l_sinline LUA_ARM_INLINE int luaC_taskobject (const GCObject *object) {
   return luaC_taskstring(object);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic warning "-Wtsan"
+#endif
 l_sinline int luaC_objectdead (global_State *g, const GCObject *object) {
-  unsigned state = cast_uint(__atomic_load_n(&g->world.control, __ATOMIC_ACQUIRE));
-  return !(state & LUA_MARK_ACTIVE) &&
-         luaC_unmarked(state, luaC_peekmarked(object)) &&
-         !luaC_taskobject(object);
+  unsigned state = cast_uint(__atomic_load_n(&g->world.control,
+                            __ATOMIC_ACQUIRE)) & LUA_WORLD_MARK_MASK;
+  for (;;) {
+    unsigned current;
+    if ((state & LUA_MARK_ACTIVE) || !luaC_unmarked(state, luaC_peekmarked(object)))
+      return 0;
+    /* A new trace can mark the object after we read the previous phase.
+    ** Do not compare that colour with the old phase's stamp. */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    current = cast_uint(__atomic_load_n(&g->world.control,
+                        __ATOMIC_ACQUIRE)) & LUA_WORLD_MARK_MASK;
+    if (current == state) return !luaC_taskobject(object);
+    state = current;
+  }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #define isdead(g,o) luaC_objectdead((g), cast(const GCObject *, (o)))
 
 static inline lu_byte luaC_stamp (unsigned state, lu_byte marked) {
@@ -740,6 +757,7 @@ LUAI_FUNC void luaC_waittrace (lua_State *L);
 /* Destroy privately retired garbage. Normal collection calls this after
 ** resuming mutators; exclusive VM teardown also uses the same path. */
 LUAI_FUNC void luaC_reclaim (lua_State *L);
+LUAI_FUNC void luaC_adoptretired (lua_State *L, lua_State *owner);
 LUAI_FUNC void luaC_assistreclaim (lua_State *L);
 LUAI_FUNC l_mem luaC_objsize (GCObject *object);
 LUAI_FUNC void luaC_retireobject (lua_State *L, GCObject *object);

@@ -451,6 +451,19 @@ static void shutdown_test(struct fixture *f) {
   require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
   finish(f);
 }
+
+static void scheduler_replacement(struct fixture *f) {
+  init(f, 0);
+  require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_new(f->state, NULL, &f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_new(f->state, NULL, &f->scheduler) ==
+          LUTHR_LUA_RUNTIME_ERR_STATE);
+  require(f->scheduler == NULL);
+  finish(f);
+}
 static void nested_test(struct fixture *f) {
   luthr_lua_task_options options;
   init(f, 0);
@@ -795,6 +808,8 @@ int main(int argc, char **argv) {
     nested_test(f);
   else if (strcmp(argv[1], "shutdown") == 0)
     shutdown_test(f);
+  else if (strcmp(argv[1], "replacement") == 0)
+    scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)
     callbacks(f, 0);
   else if (strcmp(argv[1], "callback_budget") == 0)
