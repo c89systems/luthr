@@ -2,24 +2,45 @@ include("${CMAKE_CURRENT_LIST_DIR}/../cmake/StageSdk.cmake")
 
 set(sdk "${build_dir}/sdk")
 luthr_owned_build_path("${sdk}" sdk)
-file(MAKE_DIRECTORY "${sdk}")
-file(WRITE "${sdk}/obsolete-file" "previous SDK")
 set(fixture "${build_dir}/stage-sdk-fixture")
+luthr_owned_build_path("${fixture}" fixture)
+luthr_owned_build_path("${sdk}/obsolete-file" marker)
+luthr_owned_build_path("${fixture}/luthr-sdk-destinations" plan)
+luthr_owned_build_path("${fixture}/cmake_install.cmake" install_script)
+file(MAKE_DIRECTORY "${sdk}")
+file(WRITE "${marker}" "previous SDK")
 file(MAKE_DIRECTORY "${fixture}")
-foreach(destination IN ITEMS "${fixture}/outside" "../outside")
-  file(WRITE "${fixture}/CMakeCache.txt" "CMAKE_INSTALL_LIBDIR:PATH=${destination}\n")
-  file(WRITE "${fixture}/cmake_install.cmake" "message(FATAL_ERROR \"unexpected install\")\n")
+file(WRITE "${install_script}" "message(FATAL_ERROR \"unexpected install\")\n")
+foreach(destination IN ITEMS "${fixture}/outside" "../outside" "" "$<1:${fixture}/outside>")
+  file(WRITE "${plan}" "BINDIR=bin\nLIBDIR=lib\nINCLUDEDIR=include\nDATADIR=${destination}\n")
   execute_process(COMMAND "${CMAKE_COMMAND}" "-Dbuild_dir=${fixture}" "-Dsdk_dir=${sdk}"
     -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/StageSdk.cmake"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output)
-  if(result EQUAL 0 OR NOT output MATCHES "CMAKE_INSTALL_LIBDIR must stay relative" OR
-      NOT EXISTS "${sdk}/obsolete-file")
+  if(result EQUAL 0 OR NOT output MATCHES "CMAKE_INSTALL_DATADIR must be a nonempty relative SDK path" OR
+      NOT EXISTS "${marker}")
     message(FATAL_ERROR "An invalid install directory reached staging: ${output}")
   endif()
 endforeach()
+
+# A redirected fixture must be rejected before the first fixture write.
+luthr_owned_build_path("${fixture}/redirect-check" redirect_check)
+file(MAKE_DIRECTORY "${redirect_check}")
+set(link "${redirect_check}/stage-sdk-fixture")
+if(IS_SYMLINK "${link}")
+  file(REMOVE "${link}")
+endif()
+file(CREATE_LINK "${fixture}" "${link}" SYMBOLIC)
+execute_process(COMMAND "${CMAKE_COMMAND}" "-Dbuild_dir=${redirect_check}"
+  -P "${CMAKE_CURRENT_LIST_FILE}" RESULT_VARIABLE result ERROR_VARIABLE output)
+file(REMOVE "${link}")
+if(result EQUAL 0 OR NOT output MATCHES "Expected an owned path below" OR
+    EXISTS "${redirect_check}/sdk/obsolete-file")
+  message(FATAL_ERROR "A redirected fixture reached staging: ${output}")
+endif()
+
 set(ENV{DESTDIR} "${build_dir}/unexpected-destdir")
 luthr_stage_sdk("${build_dir}" "${sdk}")
-if(EXISTS "${sdk}/obsolete-file" OR EXISTS "$ENV{DESTDIR}")
+if(EXISTS "${marker}" OR EXISTS "$ENV{DESTDIR}")
   message(FATAL_ERROR "SDK staging left obsolete files or honored DESTDIR")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/CheckSdkDocs.cmake")

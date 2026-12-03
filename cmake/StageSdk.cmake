@@ -1,27 +1,38 @@
 cmake_minimum_required(VERSION 3.25)
 include("${CMAKE_CURRENT_LIST_DIR}/OwnedPaths.cmake")
 
-function(luthr_check_sdk_destinations prefix)
-  foreach(kind IN ITEMS BINDIR LIBDIR INCLUDEDIR DATADIR DATAROOTDIR)
-    set(destination "${${prefix}CMAKE_INSTALL_${kind}}")
-    if(IS_ABSOLUTE "${destination}" OR destination MATCHES "(^|/)[.][.](/|$)")
-      message(FATAL_ERROR "CMAKE_INSTALL_${kind} must stay relative to the SDK prefix: ${destination}")
-    endif()
-  endforeach()
+set(luthr_sdk_dirs BINDIR LIBDIR INCLUDEDIR DATADIR)
+
+function(luthr_check_sdk_destination kind destination)
+  string(FIND "${destination}" "\\" backslash)
+  if(destination STREQUAL "" OR IS_ABSOLUTE "${destination}" OR
+      destination MATCHES "(^|/)[.][.](/|$)|[;$\"\r\n]" OR NOT backslash EQUAL -1)
+    message(FATAL_ERROR "CMAKE_INSTALL_${kind} must be a nonempty relative SDK path: ${destination}")
+  endif()
 endfunction()
 
 function(luthr_stage_sdk build_dir sdk_dir)
   luthr_owned_build_path("${build_dir}" build_dir)
   luthr_owned_build_path("${sdk_dir}" sdk_dir)
   cmake_path(IS_PREFIX sdk_dir "${build_dir}" contains_build)
+  luthr_owned_build_path("${build_dir}/luthr-sdk-destinations" plan)
   if(contains_build OR NOT EXISTS "${build_dir}/cmake_install.cmake" OR
-      NOT EXISTS "${build_dir}/CMakeCache.txt")
+      NOT EXISTS "${plan}")
     message(FATAL_ERROR "Cannot stage SDK from ${build_dir} at ${sdk_dir}")
   endif()
-  load_cache("${build_dir}" READ_WITH_PREFIX sdk_
-    CMAKE_INSTALL_BINDIR CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_INCLUDEDIR
-    CMAKE_INSTALL_DATADIR CMAKE_INSTALL_DATAROOTDIR)
-  luthr_check_sdk_destinations(sdk_)
+  file(STRINGS "${plan}" destinations)
+  list(LENGTH destinations count)
+  list(LENGTH luthr_sdk_dirs expected)
+  if(NOT count EQUAL expected)
+    message(FATAL_ERROR "Incomplete SDK install destinations: ${plan}")
+  endif()
+  foreach(kind IN LISTS luthr_sdk_dirs)
+    list(POP_FRONT destinations entry)
+    if(NOT entry MATCHES "^${kind}=(.*)$")
+      message(FATAL_ERROR "Invalid SDK install destination in ${plan}: ${entry}")
+    endif()
+    luthr_check_sdk_destination("${kind}" "${CMAKE_MATCH_1}")
+  endforeach()
 
   file(REMOVE_RECURSE "${sdk_dir}")
   execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=DESTDIR
