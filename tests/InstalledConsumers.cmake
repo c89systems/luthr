@@ -1,4 +1,9 @@
 function(configure_consumer consumer_build result output)
+  set(pkg_config_cache "")
+  if(DEFINED fixture_pkg_config_args)
+    # Keep the entire argument list in one -D option.
+    string(REPLACE ";" "\\;" pkg_config_cache "-DPKG_CONFIG_ARGN:STRING=${fixture_pkg_config_args}")
+  endif()
   execute_process(COMMAND "${CMAKE_COMMAND}" -E env
     ${ARGN}
     PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR=
@@ -9,6 +14,7 @@ function(configure_consumer consumer_build result output)
     "-DCMAKE_BUILD_TYPE=${config}" "-DCMAKE_PREFIX_PATH=${sdk_dir}"
     "-DCMAKE_FIND_ROOT_PATH=${sdk_dir}"
     "-DLUTHR_SOURCE_DIR=${source_dir}"
+    ${pkg_config_cache}
     RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE log)
   set(${result} "${status}" PARENT_SCOPE)
   set(${output} "${log}" PARENT_SCOPE)
@@ -33,7 +39,7 @@ if(check_fallback)
   # The host tool may come from an inherited prefix. The module must come
   # from the relocated SDK even when all inherited paths offer a fallback.
   include("${CMAKE_CURRENT_LIST_DIR}/../cmake/OwnedPaths.cmake")
-  load_cache("${consumer}" READ_WITH_PREFIX host_ PKG_CONFIG_EXECUTABLE)
+  load_cache("${consumer}" READ_WITH_PREFIX host_ PKG_CONFIG_EXECUTABLE PKG_CONFIG_ARGN)
   luthr_owned_build_path("${sdk_dir}/${pkgconfig_dir}/luthr.pc" installed_pc)
   luthr_owned_build_path("${build_dir}/consumer-fallback" fallback)
   file(REMOVE_RECURSE "${fallback}")
@@ -42,7 +48,16 @@ if(check_fallback)
   set(competing_root "${fallback}/package-root")
   set(fallback_build "${fallback}/build")
   file(MAKE_DIRECTORY "${fallback}/bin" "${fallback}/share/pkgconfig" "${competing_root}/bin")
-  file(WRITE "${fallback_tool}" "#!/bin/sh\nexec \"$LUTHR_TEST_PKG_CONFIG\" \"$@\"\n")
+  # Require two probe arguments and pass the original host arguments through.
+  set(fixture_pkg_config_args "--luthr-fixture;argument with spaces\; and a semicolon;${host_PKG_CONFIG_ARGN}")
+  file(WRITE "${fallback_tool}" [=[#!/bin/sh
+if [ "$1" != "--luthr-fixture" ] || [ "$2" != "argument with spaces; and a semicolon" ]; then
+  printf '%s\n' 'The pkg-config fixture arguments were lost or split' >&2
+  exit 1
+fi
+shift 2
+exec "$LUTHR_TEST_PKG_CONFIG" "$@"
+]=])
   file(CHMOD "${fallback_tool}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
   file(CREATE_LINK "${fallback_tool}" "${competing_root}/bin/pkg-config" SYMBOLIC)
   file(RENAME "${installed_pc}" "${fallback_pc}")
