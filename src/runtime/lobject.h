@@ -990,6 +990,9 @@ LUAI_FUNC unsigned luaO_tostringbuff (const TValue *obj, char *buff);
 LUAI_FUNC unsigned luaO_todecimal (char *buff, lua_Unsigned n, int negative);
 LUAI_FUNC lu_byte luaO_hexavalue (int c);
 LUAI_FUNC void luaO_tostring (lua_State *L, TValue *obj);
+typedef lua_Integer (*LuaFormatInteger) (va_list *arguments);
+LUAI_FUNC const char *luaO_pushformat (lua_State *L, const char *fmt,
+                                      va_list source, LuaFormatInteger integer);
 LUAI_FUNC const char *luaO_pushvfstring (lua_State *L, const char *fmt,
                                                        va_list argp);
 LUAI_FUNC const char *luaO_pushfstring (lua_State *L, const char *fmt, ...);

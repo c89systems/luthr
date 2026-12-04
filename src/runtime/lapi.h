@@ -29,6 +29,9 @@ LUAI_FUNC int luaA_load (lua_State *L, struct Zio *z, const char *name,
 ** and publication. A zero result denotes a consumed nil (no table access). */
 LUAI_FUNC int luaA_ref (lua_State *L, int idx);
 LUAI_FUNC void luaA_unref (lua_State *L, int idx, int ref);
+/* Format with the caller's integer representation under stack admission. */
+LUAI_FUNC const char *luaA_pushformat (lua_State *L, const char *fmt,
+                                      va_list arguments, LuaFormatInteger integer);
 
 /* Increments 'L->top.p', checking for stack overflows */
 #define api_incr_top(L)  \

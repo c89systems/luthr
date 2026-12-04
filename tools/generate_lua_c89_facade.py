@@ -739,19 +739,11 @@ LUTHR_LUA_API const char *luthr_lua_ident(void)
 
 static uint64_t luthr_lua_integer_bits(luthr_lua_integer value);
 static lua_Integer luthr_lua_native_integer(luthr_lua_integer value);
-typedef struct luthr_lua_format_call {
-  const char *format;
-  va_list *arguments;
-} luthr_lua_format_call;
-static const char *luthr_lua_push_format_converted(lua_State *native_state,
-                                                  const char *format,
-                                                  va_list arguments);
-static int luthr_lua_push_format_protected(lua_State *native_state);
-static const char *luthr_lua_push_format(luthr_lua_state *state,
-                                         const char *format,
-                                         va_list arguments);
-static const char *luthr_lua_push_memory_message(lua_State *native_state,
-                                                 const char *format, ...);
+
+static lua_Integer luthr_lua_format_integer(va_list *arguments)
+{
+  return luthr_lua_native_integer(va_arg(*arguments, luthr_lua_integer));
+}
 
 LUTHR_LUA_API const char *
 luthr_lua_pushfstring(luthr_lua_state *state, const char *format, ...)
@@ -760,12 +752,11 @@ luthr_lua_pushfstring(luthr_lua_state *state, const char *format, ...)
   const char *result;
 
   va_start(arguments, format);
-  result = luthr_lua_push_format(state, format, arguments);
+  result = luaA_pushformat((lua_State *)state, format, arguments,
+                           luthr_lua_format_integer);
   va_end(arguments);
-  if (result == NULL) {
-    lua_pushstring((lua_State *)state, "not enough memory");
+  if (result == NULL)
     lua_error((lua_State *)state);
-  }
   return result;
 }
 
@@ -773,102 +764,8 @@ LUTHR_LUA_API const char *
 luthr_lua_pushvfstring(luthr_lua_state *state, const char *format,
                       va_list arguments)
 {
-  return luthr_lua_push_format(state, format, arguments);
-}
-
-static const char *
-luthr_lua_push_format(luthr_lua_state *state, const char *format,
-                     va_list arguments)
-{
-  lua_State *native_state;
-  luthr_lua_format_call call;
-  va_list copied_arguments;
-  int status;
-
-  native_state = (lua_State *)state;
-  if (strstr(format, "%I") == NULL && strstr(format, "%U") == NULL)
-    return lua_pushvfstring(native_state, format, arguments);
-  if (!lua_checkstack(native_state, 2)) {
-    (void)luthr_lua_push_memory_message(native_state, "%s", "not enough memory");
-    return NULL;
-  }
-  call.format = format;
-  __builtin_va_copy(copied_arguments, arguments);
-  call.arguments = &copied_arguments;
-  lua_pushcfunction(native_state, luthr_lua_push_format_protected);
-  lua_pushlightuserdata(native_state, &call);
-  status = lua_pcall(native_state, 1, 1, 0);
-  va_end(copied_arguments);
-  if (status != LUA_OK)
-    return NULL;
-  return lua_tolstring(native_state, -1, NULL);
-}
-
-static const char *luthr_lua_push_memory_message(lua_State *native_state,
-                                                 const char *format, ...)
-{
-  va_list arguments;
-  const char *message;
-
-  va_start(arguments, format);
-  message = lua_pushvfstring(native_state, format, arguments);
-  va_end(arguments);
-  return message;
-}
-
-static int luthr_lua_push_format_protected(lua_State *native_state)
-{
-  luthr_lua_format_call *call;
-
-  call = (luthr_lua_format_call *)lua_touserdata(native_state, 1);
-  (void)luthr_lua_push_format_converted(native_state, call->format,
-                                       *call->arguments);
-  return 1;
-}
-
-static const char *
-luthr_lua_push_format_converted(lua_State *native_state, const char *format,
-                               va_list arguments)
-{
-  luaL_Buffer buffer;
-  const char *cursor;
-
-  luaL_buffinit(native_state, &buffer);
-  cursor = format;
-  while (*cursor != '\\0') {
-    const char *percent = strchr(cursor, '%');
-    if (percent == NULL) {
-      luaL_addlstring(&buffer, cursor, strlen(cursor));
-      break;
-    }
-    luaL_addlstring(&buffer, cursor, (size_t)(percent - cursor));
-    cursor = percent + 1;
-    if (*cursor == '\\0') {
-      luaL_addchar(&buffer, '%');
-      break;
-    }
-    switch (*cursor) {
-      case '%': luaL_addchar(&buffer, '%'); break;
-      case 's': lua_pushfstring(native_state, "%s", va_arg(arguments, char *)); break;
-      case 'c': lua_pushfstring(native_state, "%c", va_arg(arguments, int)); break;
-      case 'd': lua_pushfstring(native_state, "%d", va_arg(arguments, int)); break;
-      case 'f': lua_pushfstring(native_state, "%f", va_arg(arguments, double)); break;
-      case 'p': lua_pushfstring(native_state, "%p", va_arg(arguments, void *)); break;
-      case 'I': lua_pushfstring(native_state, "%I", luthr_lua_native_integer(va_arg(arguments, luthr_lua_integer))); break;
-      case 'U': lua_pushfstring(native_state, "%U",
-                                va_arg(arguments, unsigned long)); break;
-      default:
-        luaL_addchar(&buffer, '%');
-        luaL_addchar(&buffer, *cursor);
-        ++cursor;
-        continue;
-    }
-    if (*cursor != '%')
-      luaL_addvalue(&buffer);
-    ++cursor;
-  }
-  luaL_pushresult(&buffer);
-  return lua_tolstring(native_state, -1, NULL);
+  return luaA_pushformat((lua_State *)state, format, arguments,
+                           luthr_lua_format_integer);
 }
 
 LUTHR_LUA_API int luthr_lua_l_error(luthr_lua_state *state,
@@ -878,7 +775,8 @@ LUTHR_LUA_API int luthr_lua_l_error(luthr_lua_state *state,
 
   luaL_where((lua_State *)state, 1);
   va_start(arguments, format);
-  (void)luthr_lua_push_format(state, format, arguments);
+  (void)luaA_pushformat((lua_State *)state, format, arguments,
+                           luthr_lua_format_integer);
   va_end(arguments);
   lua_concat((lua_State *)state, 2);
   return lua_error((lua_State *)state);
@@ -1000,6 +898,7 @@ def source(items: Sequence[Tuple[str, str, str]]) -> str:
 #include <string.h>
 
 #include <lua.h>
+#include <lapi.h>
 #include <lauxlib.h>
 #include <lualib.h>
 

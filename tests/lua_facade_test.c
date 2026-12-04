@@ -10,6 +10,13 @@ static const char *luthr_lua_facade_pushvfstring(luthr_lua_state *state,
 
 static int reject_allocations;
 static char format_test_padding[1024];
+static unsigned format_hook_events;
+
+static void format_test_hook(luthr_lua_state *state, luthr_lua_debug *record) {
+  (void)state;
+  (void)record;
+  ++format_hook_events;
+}
 
 struct external_string_context {
   char *pointer;
@@ -185,6 +192,15 @@ int main(void) {
   }
   luthr_lua_pop(state, 1);
 
+  luthr_lua_sethook(state, format_test_hook,
+                    LUTHR_LUA_MASKCALL | LUTHR_LUA_MASKRET, 0);
+  string = luthr_lua_pushfstring(state, "%d", 1);
+  if (string == 0 || strcmp(string, "1") != 0 || format_hook_events != 0) {
+    luthr_lua_close(state);
+    return 30;
+  }
+  luthr_lua_pop(state, 1);
+
   string = luthr_lua_facade_pushvfstring(state, "%I:%U",
                                          luthr_lua_integer_make(0U, 1U), 65UL);
   if (string == 0 || strcmp(string, "1:A") != 0) {
@@ -193,8 +209,8 @@ int main(void) {
   }
   luthr_lua_pop(state, 1);
 
-  string = luthr_lua_pushfstring(state, "%I", luthr_lua_integer_make(0U, 1U));
-  if (string == 0 || strcmp(string, "1") != 0) {
+  string = luthr_lua_pushfstring(state, "%I", luthr_lua_integer_make(1U, 1U));
+  if (string == 0 || strcmp(string, "4294967297") != 0) {
     luthr_lua_close(state);
     return 7;
   }
@@ -216,6 +232,11 @@ int main(void) {
     return 10;
   }
   luthr_lua_pop(state, 1);
+  luthr_lua_sethook(state, NULL, 0, 0);
+  if (format_hook_events != 0) {
+    luthr_lua_close(state);
+    return 31;
+  }
 
   luthr_lua_pushcfunction(state, luthr_lua_facade_error_with_location);
   luthr_lua_setglobal(state, "fail");

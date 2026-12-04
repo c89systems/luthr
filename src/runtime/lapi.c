@@ -1124,16 +1124,20 @@ LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
 }
 
 
-LUA_API const char *lua_pushvfstring (lua_State *L, const char *fmt,
-                                      va_list argp) {
+const char *luaA_pushformat (lua_State *L, const char *fmt, va_list argp,
+                              LuaFormatInteger integer) {
   const char *ret;
   lua_lock(L);
-  ret = luaO_pushvfstring(L, fmt, argp);
+  ret = luaO_pushformat(L, fmt, argp, integer);
   luaC_checkGC(L);
   lua_unlock(L);
   return ret;
 }
 
+LUA_API const char *lua_pushvfstring (lua_State *L, const char *fmt,
+                                      va_list argp) {
+  return luaA_pushformat(L, fmt, argp, NULL);
+}
 
 LUA_API const char *lua_pushfstring (lua_State *L, const char *fmt, ...) {
   const char *ret;

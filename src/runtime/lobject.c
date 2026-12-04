@@ -555,9 +555,13 @@ static void pushbuff (lua_State *L, void *ud) {
 
 static const char *clearbuff (BuffFS *buff) {
   lua_State *L = buff->L;
+  ptrdiff_t top = savestack(L, L->top.p);
+  TStatus status = luaD_rawrunprotected(L, pushbuff, buff);
   const char *res;
-  if (luaD_rawrunprotected(L, pushbuff, buff) != LUA_OK)  /* errors? */
-    res = NULL;  /* error message is on the top of the stack */
+  if (status != LUA_OK) {
+    luaD_seterrorobj(L, status, restorestack(L, top));
+    res = NULL;
+  }
   else
     res = getstr(tsvalue(s2v(L->top.p - 1)));
   if (buff->b != buff->space)  /* using dynamic buffer? */
@@ -613,11 +617,14 @@ static void addnum2buff (BuffFS *buff, TValue *num) {
 ** this function handles only '%d', '%c', '%f', '%p', '%s', and '%%'
    conventional formats, plus Lua-specific '%I' and '%U'
 */
-const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
+const char *luaO_pushformat (lua_State *L, const char *fmt, va_list source,
+                              LuaFormatInteger integer) {
   BuffFS buff;  /* holds last part of the result */
   const char *e;  /* points to next '%' */
+  va_list argp;
+  va_copy(argp, source);
   initbuff(L, &buff);
-  while ((e = strchr(fmt, '%')) != NULL) {
+  while ((e = strchr(fmt, '%')) != NULL && e[1] != '\0') {
     addstr2buff(&buff, fmt, ct_diff2sz(e - fmt));  /* add 'fmt' up to '%' */
     switch (*(e + 1)) {  /* conversion specifier */
       case 's': {  /* zero-terminated string */
@@ -639,7 +646,9 @@ const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
       }
       case 'I': {  /* a 'lua_Integer' */
         TValue num;
-        setivalue(&num, cast_Integer(va_arg(argp, l_uacInt)));
+        lua_Integer value = integer != NULL ? integer(&argp)
+                                            : cast_Integer(va_arg(argp, l_uacInt));
+        setivalue(&num, value);
         addnum2buff(&buff, &num);
         break;
       }
@@ -674,10 +683,14 @@ const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
     }
     fmt = e + 2;  /* skip '%' and the specifier */
   }
+  va_end(argp);
   addstr2buff(&buff, fmt, strlen(fmt));  /* rest of 'fmt' */
   return clearbuff(&buff);  /* empty buffer into a new string */
 }
 
+const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
+  return luaO_pushformat(L, fmt, argp, NULL);
+}
 
 const char *luaO_pushfstring (lua_State *L, const char *fmt, ...) {
   const char *msg;
