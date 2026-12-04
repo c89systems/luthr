@@ -10,10 +10,10 @@
 #include "lmem.h"
 #include "ltask.h"
 
-#if LUA_PORTABLE_NATIVE_LOOPS
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
 /* The bounded loop retains lookup storage across these two reads. The
 ** original SELF handles callable __index values, misses and other receivers. */
-luaAT_entry(static __attribute__((noinline)), int, readloopmethod,
+luaAT_entry(__attribute__((noinline)), int, luaJ_readloopmethod,
             (lua_State *L, StkId dst, const TValue *receiver, const TValue *key),
             (L, dst, receiver, key)) {
   TValue index, method;
@@ -25,7 +25,9 @@ luaAT_entry(static __attribute__((noinline)), int, readloopmethod,
   setobj2s(L, dst, &method);
   return 1;
 }
+#endif
 
+#if LUA_PORTABLE_NATIVE_LOOPS
 /* Lua registers are the live image at every side exit. The shared native
 ** call machinery publishes each C frame and reclaims the short ticket
 ** after it returns. A C call can move the stack, so never retain a slot
@@ -72,8 +74,8 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
                       p->k + GETARG_C(ins))) return offset;
         break;
       case OP_SELF:
-        if (!readloopmethod(L, dst, s2v(base + GETARG_B(ins)),
-                            p->k + GETARG_C(ins))) return offset;
+        if (!luaJ_readloopmethod(L, dst, s2v(base + GETARG_B(ins)),
+                                p->k + GETARG_C(ins))) return offset;
         break;
       case OP_CLOSURE:
         if (!luaV_loopclosure(L, p->p[GETARG_Bx(ins)], dst)) return offset;

@@ -587,12 +587,13 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_GETTABUP:
         capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
         break;
-      case OP_GETFIELD:
+      case OP_GETFIELD: case OP_SELF:
         move(&e, 0, THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(GETARG_B(ins)));
         immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
-        call(&e, cast(uintptr_t, getfield));
+        call(&e, op == OP_SELF ? cast(uintptr_t, luaJ_readloopmethod)
+                               : cast(uintptr_t, getfield));
         compare(&e, 0, 0);
         branch(&e, EQ, EXIT_LABEL);
         break;

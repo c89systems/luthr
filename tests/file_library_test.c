@@ -235,10 +235,13 @@ static void blocked_write(struct fixture *test) {
       "assert(file:setvbuf('no')); assert(file:write('') == file); "
       "capture_writer(); assert(file:write('write',-42) == file); return 42";
   static const unsigned char loop_work[] =
+      "local function write_loop(file,n) "
+      "for i=1,n do assert(file:write('write-42')) end end; "
+      "do local warmup <close> = assert(io.open('/dev/null','wb')); "
+      "write_loop(warmup,128) end; "
       "local file <close> = assert(io.open(pipe_path,'wb')); "
       "assert(file:setvbuf('no')); assert(file:write('') == file); "
-      "capture_writer(); for i=1,3 do assert(file:write('write-42')) end; "
-      "return 42";
+      "capture_writer(); write_loop(file,3); return 42";
   static const unsigned char peer_work[] = "return 99";
   static const unsigned char rebind_work[] =
       "local methods=getmetatable(io.stdout).__index; local "

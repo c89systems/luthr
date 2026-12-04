@@ -135,6 +135,8 @@ LUAI_FUNC unsigned luaJ_fieldloop (LuaLoopFrame *);
 LUAI_FUNC unsigned luaJ_nativecallloop (LuaLoopFrame *);
 #endif
 #if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+LUAI_FUNC int luaJ_readloopmethod (lua_State *L, StkId dst,
+                                    const TValue *receiver, const TValue *key);
 LUAI_FUNC int luaV_loopclosure (lua_State *L, Proto *p, StkId dst);
 LUAI_FUNC int luaV_callprojectsfield (const Proto *p, int pc);
 #endif

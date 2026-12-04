@@ -165,10 +165,7 @@ static int nativecallloopvalid (const Proto *p, int start, int end) {
       case OP_MOVE: case OP_LOADI: case OP_LOADK: case OP_LOADF:
       case OP_LOADTRUE: case OP_LOADFALSE:
       case OP_GETUPVAL: case OP_GETTABUP: case OP_GETFIELD:
-      case OP_CLOSURE:
-#if LUA_PORTABLE_NATIVE_LOOPS
-      case OP_SELF:
-#endif
+      case OP_CLOSURE: case OP_SELF:
         break;
       case OP_CALL:
         if (p->dispatch[pc].opcode != OP_CALL || luaV_callprojectsfield(p, pc))
@@ -437,8 +434,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #endif
 #if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
       if ((*flags == 0 || *flags == LUA_LOOP_CAPTURE) && calls != 0 &&
-          targets == 0 && (receiver < 0 || LUA_PORTABLE_NATIVE_LOOPS) &&
-          stackonly &&
+          targets == 0 && stackonly &&
           nativecallloopvalid(p, start, end))
         *flags |= LUA_LOOP_BOUNDED | LUA_LOOP_NATIVE_CALLS |
           (storage ? 0 : LUA_LOOP_STACK_ONLY);
