@@ -732,21 +732,34 @@ static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
 }
 #endif
 
-/* Reads which can block run under native admission. Long lines keep the
-** regular growing buffer. */
-static int readiterline (lua_State *L, FILE *f) {
+/* A buffered probe can hold a short lease under managed admission. Release
+** it before waiting for a native slot, which a concurrent close may hold. */
+static int readiterline (lua_State *L, Udata *owner, NativeStackContext *context) {
   luaL_Buffer b;
+  LuaFileLease lease;
+  FILE *f;
+  int buffered = 0;
   size_t len;
   int c;
 #if defined(LUA_BUFFERED_LINES)
-  if (readlinebuffered(f, b.init.b, &len)) c = '\n';
-  else
+  f = borrowfile(L, owner, &lease, context);
+  if (f == NULL) return luaL_error(L, "file is already closed");
+  buffered = readlinebuffered(f, b.init.b, &len);
+  releasefile(&lease);
+#else
+  UNUSED(context);
 #endif
-  {
+  if (buffered) c = '\n';
+  else {
     LuaCallScope call;
     int failed, error;
     luaQ_begincall(L, 0, &call);
     luaQ_entercall(L, &call);
+    f = borrowfile(L, owner, &lease, call.context);
+    if (f == NULL) {
+      luaQ_leavecall(L, &call);
+      return luaL_error(L, "file is already closed");
+    }
     clearerr(f);
     errno = 0;
     c = readlinechunk(f, b.init.b, &len);
@@ -757,6 +770,7 @@ static int readiterline (lua_State *L, FILE *f) {
     }
     error = errno;
     failed = ferror(f);
+    releasefile(&lease);
     luaQ_leavecall(L, &call);
     if (l_unlikely(failed)) {
       errno = error;
@@ -876,8 +890,10 @@ static int f_read (lua_State *L) {
 static int io_readline (lua_State *L) {
   LuaNativeRoot file;
   LuaFileLease lease;
+  LuaCallScope call;
   LuaObjectScope scope;
   CClosure *closure;
+  Udata *owner;
   FILE *stream;
   lua_Integer count;
   int i, n, managed, toclose, shared;
@@ -921,19 +937,16 @@ static int io_readline (lua_State *L) {
     }
     luaA_end(L, &scope);
   }
-  context = luaX_context(L);
-  stream = ttisfulluserdata(&file.value) &&
-           uvalue(&file.value)->len >= sizeof(LStream)
-    ? borrowfile(L, uvalue(&file.value), &lease, context) : NULL;
-  if (stream == NULL) {
+  if (!ttisfulluserdata(&file.value) || uvalue(&file.value)->len < sizeof(LStream)) {
     luaR_poproot(L, &file);
     lua_unlock(L);
     return luaL_error(L, "file is already closed");
   }
+  owner = uvalue(&file.value);
+  context = luaX_context(L);
   managed = context->api_region != NULL && context->api_region->state == L;
   if (n <= 0 && managed) {
-    n = readiterline(L, stream);
-    releasefile(&lease);
+    n = readiterline(L, owner, context);
     if (n == 1) luaR_poproot(L, &file);
     lua_unlock(L);
     if (n == 1) return 1;
@@ -944,14 +957,16 @@ static int io_readline (lua_State *L) {
   lua_unlock(L);
   if (managed) {
     /* A debug hook can replace the format count on a managed iterator. */
-    LuaCallScope call;
     luaQ_begincall(L, 0, &call);
     luaQ_entercall(L, &call);
-    n = g_read(L, stream, 2, n);
-    luaQ_leavecall(L, &call);
   }
-  else n = g_read(L, stream, 2, n < 0 ? 0 : n);
-  releasefile(&lease);
+  stream = borrowfile(L, owner, &lease, managed ? call.context : context);
+  if (stream != NULL) {
+    n = g_read(L, stream, 2, n < 0 ? 0 : n);
+    releasefile(&lease);
+  }
+  if (managed) luaQ_leavecall(L, &call);
+  if (stream == NULL) return luaL_error(L, "file is already closed");
   lua_assert(n > 0);  /* should return at least a nil */
   if (lua_toboolean(L, -n))  /* read at least one value? */
     return luaL_rootresult(L, &file, 1, n);

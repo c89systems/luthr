@@ -31,6 +31,8 @@ struct fixture {
   int deny, fail_open, armed, pinned;
   int wait_for_read;
   sem_t reading;
+  int wait_for_buffered_read;
+  sem_t resume_read;
   int wait_for_write;
   sem_t writing, resume_write;
   pthread_t carrier;
@@ -133,6 +135,19 @@ static void check_process_status(lua_State *state) {
   lua_pop(state, 3);
 }
 void __real_flockfile(FILE *file);
+int __real_ftrylockfile(FILE *file);
+int __wrap_ftrylockfile(FILE *file) {
+  if (__atomic_exchange_n(&active->wait_for_buffered_read, 0,
+                          __ATOMIC_ACQ_REL)) {
+    int status;
+    require(sem_post(&active->reading) == 0);
+    do {
+      status = sem_wait(&active->resume_read);
+    } while (status == -1 && errno == EINTR);
+    require(status == 0);
+  }
+  return __real_ftrylockfile(file);
+}
 void __wrap_flockfile(FILE *file) {
   if (__atomic_exchange_n(&active->wait_for_read, 0, __ATOMIC_ACQ_REL))
     require(sem_post(&active->reading) == 0);
@@ -375,6 +390,73 @@ static void shared_close(struct fixture *test) {
   require(sem_destroy(&test->writing) == 0);
   lua_close(state);
   require(test->opened == test->closed && test->closed == closed + 1);
+}
+
+static void shared_close_read(struct fixture *test) {
+  static const unsigned char read_work[] =
+      "local ok,err=pcall(shared_lines); "
+      "assert(not ok and err:find('file is already closed',1,true))";
+  static const unsigned char close_work[] = "assert(shared_file:close())";
+  luthr_lua_scheduler_config config = {.parallelism = 2, .native_limit = 1};
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task *reader, *closer;
+  luthr_lua_task_result result;
+  struct timespec deadline, now, tick = {0, 1000000};
+  lua_State *state = luaL_newstate();
+  luaL_Stream *stream;
+  int descriptors[2];
+
+  require(state != NULL && pipe(descriptors) == 0);
+  luaL_openlibs(state);
+  lua_gc(state, strstr(test->mode, "generational") ? LUA_GCGEN : LUA_GCINC);
+  lua_pushfstring(state, "/proc/self/fd/%d", descriptors[0]);
+  lua_setglobal(state, "pipe_path");
+  execute(state, "shared_file=assert(io.open(pipe_path,'rb')); "
+                 "shared_lines=shared_file:lines()");
+  lua_getglobal(state, "shared_file");
+  stream = luaL_checkudata(state, -1, LUA_FILEHANDLE);
+  lua_pop(state, 1);
+  require(close(descriptors[0]) == 0);
+  require(write(descriptors[1], "ready\n", 6) == 6);
+  require(close(descriptors[1]) == 0);
+  require(sem_init(&test->reading, 0, 0) == 0);
+  require(sem_init(&test->resume_read, 0, 0) == 0);
+  require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  __atomic_store_n(&test->wait_for_buffered_read, 1, __ATOMIC_RELEASE);
+  require(luthr_lua_task_submit_buffer(scheduler, read_work,
+                                       sizeof(read_work) - 1, "shared-read",
+                                       NULL, &reader) == LUTHR_LUA_RUNTIME_OK);
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 5;
+  require(sem_timedwait(&test->reading, &deadline) == 0);
+  require(luthr_lua_task_submit_buffer(scheduler, close_work,
+                                       sizeof(close_work) - 1, "shared-close",
+                                       NULL, &closer) == LUTHR_LUA_RUNTIME_OK);
+  require(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+  deadline.tv_sec += 5;
+  while (__atomic_load_n(&stream->closef, __ATOMIC_ACQUIRE) != NULL) {
+    require(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    require(now.tv_sec < deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+    nanosleep(&tick, NULL);
+  }
+  require(sem_post(&test->resume_read) == 0);
+  require(luthr_lua_task_wait(closer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_collect(closer, NULL, &result) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_free(closer) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_wait(reader, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_collect(reader, NULL, &result) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_free(reader) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(sem_destroy(&test->resume_read) == 0);
+  require(sem_destroy(&test->reading) == 0);
+  lua_close(state);
+  require(test->opened == test->closed);
 }
 
 static void write_file(struct fixture *test, const char *bytes, size_t size) {
@@ -699,7 +781,9 @@ int main(int argc, char **argv) {
   test->mode = argv[1];
   test->directory = argv[2];
   if (strstr(test->mode, "blocked") || strstr(test->mode, "shared_close")) {
-    if (strstr(test->mode, "shared_close"))
+    if (strstr(test->mode, "shared_close_read"))
+      shared_close_read(test);
+    else if (strstr(test->mode, "shared_close"))
       shared_close(test);
     else if (strstr(test->mode, "write"))
       blocked_write(test);

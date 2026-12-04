@@ -863,7 +863,7 @@ target_compile_options(file_library_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(file_library_test PRIVATE luthr_static)
 target_link_options(file_library_test PRIVATE
   -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=fclose -Wl,--wrap=flockfile
-  -Wl,--wrap=fwrite)
+  -Wl,--wrap=ftrylockfile -Wl,--wrap=fwrite)
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND NOT TARGET debug_worker_stack)
   target_compile_definitions(file_library_test PRIVATE LUTHR_TEST_SMALL_NATIVE_STACK)
 endif()
@@ -894,6 +894,12 @@ foreach(gc IN ITEMS incremental generational)
     COMMAND file_library_test shared_close_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(file_library_shared_close_${gc}
     PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+  if(LUTHR_TARGET MATCHES "-gnu$" OR (LUTHR_HAVE_FREADPTR AND LUTHR_HAVE_FREADPTRINC))
+    add_test(NAME file_library_shared_close_read_${gc}
+      COMMAND file_library_test shared_close_read_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(file_library_shared_close_read_${gc}
+      PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+  endif()
 endforeach()
 luthr_test_program(package_library_test package_library_test.c)
 set_target_properties(package_library_test PROPERTIES C_STANDARD 99)
