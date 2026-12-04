@@ -1,6 +1,8 @@
 name: Full runtime diagnostics
 
 on:
+  push:
+    branches: ['**']
   workflow_dispatch:
 
 permissions:

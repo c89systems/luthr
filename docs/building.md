@@ -212,9 +212,9 @@ The binary manifest lands in `build/packages/`.
 `make package-verify CANDIDATE_VERSION=0.0.1` rechecks that inventory.
 `make prerelease` adds formatting and native Debug tests.
 `make prerelease-hardening` runs native memory and race checks and the full ARM
-suites with performance benchmarks under QEMU. The manually dispatched
-**Full runtime diagnostics** workflow runs correctness and performance checks
-on Linux and Apple Silicon.
+suites with performance benchmarks under QEMU. The **Full runtime diagnostics**
+workflow runs correctness checks and upstream Lua performance gates on all six
+Linux targets and Apple Silicon after branch pushes and on manual dispatch.
 
 `make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default
