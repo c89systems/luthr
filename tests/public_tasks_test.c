@@ -780,6 +780,40 @@ static void load_error(struct fixture *f) {
   luthr_lua_settop(f->state, 0);
   finish(f);
 }
+
+static int preload_opener(void *state) {
+  push_integer((luthr_lua_state *)state, 42);
+  return 1;
+}
+
+static void preload_registration(struct fixture *f) {
+  static const unsigned char source[] = "return 91";
+  unsigned i;
+  char name[32];
+
+  init(f, 0);
+  submit(f, 0,
+         "block(); for i=1,32 do "
+         "local c,l='preload_c'..i,'preload_lua'..i; "
+         "while package.preload[c]==nil do end; assert(require(c)==42); "
+         "while package.preload[l]==nil do end; assert(require(l)==91) end",
+         NULL);
+  entered(f);
+  release_block(f);
+  for (i = 1; i <= 32; ++i) {
+    snprintf(name, sizeof(name), "preload_c%u", i);
+    require(luthr_lua_runtime_register_c_module(
+                f->runtime, name, preload_opener) == LUTHR_LUA_RUNTIME_OK);
+    snprintf(name, sizeof(name), "preload_lua%u", i);
+    require(luthr_lua_runtime_register_lua_module(f->runtime, name, source,
+                                                  sizeof(source) - 1, name) ==
+            LUTHR_LUA_RUNTIME_OK);
+  }
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+  finish(f);
+}
+
 static void *raw_allocate(void *context, void *old, size_t old_size,
                           size_t size) {
   void *block;
@@ -912,6 +946,8 @@ int main(int argc, char **argv) {
     independent_native_limits(f);
   else if (strcmp(argv[1], "load_error") == 0)
     load_error(f);
+  else if (strcmp(argv[1], "preload_registration") == 0)
+    preload_registration(f);
   else if (strcmp(argv[1], "raw_vm") == 0)
     raw_vm(f);
   else

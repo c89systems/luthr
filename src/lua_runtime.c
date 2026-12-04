@@ -43,6 +43,7 @@ struct luthr_lua_runtime {
   lua_State *state;
   pthread_mutex_t policy_mutex;
   pthread_mutex_t allocator_mutex;
+  pthread_mutex_t module_mutex;
   struct luthr_lua_runtime_allocator allocator;
   char *last_error;
   void *context;
@@ -104,12 +105,18 @@ struct luthr_lua_runtime_global_integer_context {
 };
 
 struct luthr_lua_runtime_c_module_context {
+  luthr_lua_runtime *runtime;
   const char *module_name;
   struct luthr_lua_runtime_c_module *module;
+  int linked;
+  int published;
 };
 
 struct luthr_lua_runtime_lua_module_context {
+  luthr_lua_runtime *runtime;
   struct luthr_lua_runtime_chunk *chunk;
+  int linked;
+  int published;
 };
 
 struct luthr_lua_runtime_require_context {
@@ -143,6 +150,7 @@ static int in_trace(luthr_lua_runtime *runtime) {
 }
 
 static void policy_destroy(luthr_lua_runtime *runtime) {
+  policy_check(pthread_mutex_destroy(&runtime->module_mutex));
   policy_check(pthread_mutex_destroy(&runtime->allocator_mutex));
   policy_check(pthread_mutex_destroy(&runtime->policy_mutex));
 }
@@ -850,6 +858,7 @@ static int luthr_lua_runtime_set_global_integer_protected(lua_State *state) {
 static int luthr_lua_runtime_register_c_module_protected(lua_State *state) {
   struct luthr_lua_runtime_protected_call *call;
   struct luthr_lua_runtime_c_module_context *context;
+  luthr_lua_runtime *runtime;
 
   call = (struct luthr_lua_runtime_protected_call *)lua_touserdata(state, 1);
   context = call != NULL
@@ -873,8 +882,14 @@ static int luthr_lua_runtime_register_c_module_protected(lua_State *state) {
   lua_pushcclosure(state, luthr_lua_runtime_c_module_loader, 1);
   lua_pushstring(state, context->module_name);
   lua_insert(state, -2);
+  runtime = context->runtime;
+  policy_check(pthread_mutex_lock(&runtime->module_mutex));
+  context->module->next = runtime->c_modules;
+  runtime->c_modules = context->module;
+  context->linked = 1;
+  policy_check(pthread_mutex_unlock(&runtime->module_mutex));
   lua_rawset(state, -3);
-  lua_pop(state, 1);
+  context->published = 1;
   return 0;
 }
 
@@ -882,6 +897,7 @@ static int luthr_lua_runtime_register_lua_module_protected(lua_State *state) {
   struct luthr_lua_runtime_protected_call *call;
   struct luthr_lua_runtime_lua_module_context *context;
   struct luthr_lua_runtime_chunk *chunk;
+  luthr_lua_runtime *runtime;
 
   call = (struct luthr_lua_runtime_protected_call *)lua_touserdata(state, 1);
   context = call != NULL
@@ -905,10 +921,15 @@ static int luthr_lua_runtime_register_lua_module_protected(lua_State *state) {
   lua_pushcclosure(state, luthr_lua_runtime_lua_module_loader, 1);
   lua_pushstring(state, chunk->module_name);
   lua_insert(state, -2);
-  /* Publish without invoking a metamethod that could retain the loader and
-   * then raise an error before runtime ownership is committed. */
+  runtime = context->runtime;
+  policy_check(pthread_mutex_lock(&runtime->module_mutex));
+  chunk->next = runtime->chunks;
+  runtime->chunks = chunk;
+  context->linked = 1;
+  policy_check(pthread_mutex_unlock(&runtime->module_mutex));
+  /* The loader becomes visible only after its immutable record is linked. */
   lua_rawset(state, -3);
-  lua_pop(state, 1);
+  context->published = 1;
   return 0;
 }
 
@@ -991,17 +1012,23 @@ static int luthr_lua_runtime_c_module_loader(lua_State *state) {
   luthr_lua_runtime *runtime;
   struct luthr_lua_runtime_c_module *module;
   void *candidate;
+  luthr_lua_runtime_c_module_open_fn opener = NULL;
 
   runtime = luthr_lua_runtime_from_state(state);
   if (runtime == NULL || !lua_islightuserdata(state, lua_upvalueindex(1))) {
     return luaL_error(state, "invalid C module opener");
   }
   candidate = lua_touserdata(state, lua_upvalueindex(1));
+  policy_check(pthread_mutex_lock(&runtime->module_mutex));
   for (module = runtime->c_modules; module != NULL; module = module->next) {
     if ((void *)module == candidate) {
-      return module->opener((void *)state);
+      opener = module->opener;
+      break;
     }
   }
+  policy_check(pthread_mutex_unlock(&runtime->module_mutex));
+  if (opener != NULL)
+    return opener((void *)state);
   return luaL_error(state, "invalid C module opener");
 }
 
@@ -1017,11 +1044,13 @@ static int luthr_lua_runtime_lua_module_loader(lua_State *state) {
     return luaL_error(state, "invalid Lua preload chunk");
   }
   candidate = lua_touserdata(state, lua_upvalueindex(1));
+  policy_check(pthread_mutex_lock(&runtime->module_mutex));
   for (chunk = runtime->chunks; chunk != NULL; chunk = chunk->next) {
     if ((void *)chunk == candidate) {
       break;
     }
   }
+  policy_check(pthread_mutex_unlock(&runtime->module_mutex));
   if (chunk == NULL) {
     return luaL_error(state, "invalid Lua preload chunk");
   }
@@ -1090,6 +1119,12 @@ luthr_lua_runtime_status luthr_lua_runtime_new_with_allocator(
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
   }
   if (pthread_mutex_init(&runtime->allocator_mutex, NULL) != 0) {
+    policy_check(pthread_mutex_destroy(&runtime->policy_mutex));
+    luthr_lua_runtime_allocator_free(&allocator, runtime, sizeof(*runtime));
+    return LUTHR_LUA_RUNTIME_ERR_ALLOC;
+  }
+  if (pthread_mutex_init(&runtime->module_mutex, NULL) != 0) {
+    policy_check(pthread_mutex_destroy(&runtime->allocator_mutex));
     policy_check(pthread_mutex_destroy(&runtime->policy_mutex));
     luthr_lua_runtime_allocator_free(&allocator, runtime, sizeof(*runtime));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
@@ -1499,16 +1534,22 @@ luthr_lua_runtime_register_c_module(luthr_lua_runtime *runtime,
                                        "out of memory");
   }
   module->opener = opener;
-  module->next = NULL;
+  memset(&context, 0, sizeof(context));
+  context.runtime = runtime;
   context.module_name = module_name;
   context.module = module;
   status = luthr_lua_runtime_protected_call(
       runtime, luthr_lua_runtime_register_c_module_protected, &context, 0,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
-  if (status == LUTHR_LUA_RUNTIME_OK) {
-    module->next = runtime->c_modules;
-    runtime->c_modules = module;
-  } else {
+  if (!context.published) {
+    if (context.linked) {
+      struct luthr_lua_runtime_c_module **link;
+      policy_check(pthread_mutex_lock(&runtime->module_mutex));
+      for (link = &runtime->c_modules; *link != module; link = &(*link)->next) {
+      }
+      *link = module->next;
+      policy_check(pthread_mutex_unlock(&runtime->module_mutex));
+    }
     luthr_lua_runtime_allocator_free(&runtime->allocator, module,
                                      sizeof(*module));
   }
@@ -1561,20 +1602,24 @@ luthr_lua_runtime_status luthr_lua_runtime_register_lua_module(
   }
   chunk->source_size = source_size;
 
+  memset(&context, 0, sizeof(context));
+  context.runtime = runtime;
   context.chunk = chunk;
   status = luthr_lua_runtime_protected_call(
       runtime, luthr_lua_runtime_register_lua_module_protected, &context, 0,
       LUTHR_LUA_RUNTIME_ERR_RUNTIME);
-  if (status != LUTHR_LUA_RUNTIME_OK) {
+  if (!context.published) {
+    if (context.linked) {
+      struct luthr_lua_runtime_chunk **link;
+      policy_check(pthread_mutex_lock(&runtime->module_mutex));
+      for (link = &runtime->chunks; *link != chunk; link = &(*link)->next) {
+      }
+      *link = chunk->next;
+      policy_check(pthread_mutex_unlock(&runtime->module_mutex));
+    }
     luthr_lua_runtime_free_chunk(runtime, chunk);
-    return status;
   }
-
-  chunk->next = runtime->chunks;
-  runtime->chunks = chunk;
-
-  luthr_lua_runtime_clear_error(runtime);
-  return LUTHR_LUA_RUNTIME_OK;
+  return status;
 }
 
 luthr_lua_runtime_status luthr_lua_runtime_require(luthr_lua_runtime *runtime,
