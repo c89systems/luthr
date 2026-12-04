@@ -832,6 +832,7 @@ l_sinline Udata *inituserdata (lua_State *L, GCObject *object,
   Udata *u = gco2u(object);
   int i;
   u->len = s;
+  u->file_users = 0;
   luaA_initlock(&u->access);
   luaA_initlock(&u->payload_access);
   luaA_initsharing(L, u);

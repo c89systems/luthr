@@ -108,7 +108,7 @@ int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
 
 LuaFiberStack luaCT_release(LuaFiber *fiber) {
   LuaFiberStack stack = fiber->stack;
-  if (fiber->native.coroutine_scopes != NULL)
+  if (fiber->native.coroutine_scopes != NULL || fiber->native.file_leases != NULL)
     abort();
 #if defined(LUA_USE_VALGRIND)
   VALGRIND_STACK_DEREGISTER(fiber->valgrind_stack);

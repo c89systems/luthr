@@ -889,6 +889,12 @@ foreach(case IN ITEMS lines write write_loop)
       PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
   endforeach()
 endforeach()
+foreach(gc IN ITEMS incremental generational)
+  add_test(NAME file_library_shared_close_${gc}
+    COMMAND file_library_test shared_close_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(file_library_shared_close_${gc}
+    PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+endforeach()
 luthr_test_program(package_library_test package_library_test.c)
 set_target_properties(package_library_test PROPERTIES C_STANDARD 99)
 target_compile_options(package_library_test PRIVATE -Wall -Wextra -Werror)

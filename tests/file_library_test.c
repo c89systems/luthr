@@ -55,7 +55,7 @@ FILE *__wrap_fopen64(const char *path, const char *mode) {
   return __wrap_fopen(path, mode);
 }
 int __wrap_fclose(FILE *file) {
-  active->closed++;
+  __atomic_add_fetch(&active->closed, 1, __ATOMIC_RELAXED);
   return __real_fclose(file);
 }
 size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
@@ -306,6 +306,75 @@ static void blocked_write(struct fixture *test) {
   require(sem_destroy(&test->writing) == 0);
   lua_close(state);
   require(test->opened == test->closed);
+}
+
+static void shared_close(struct fixture *test) {
+  static const unsigned char write_work[] =
+      "assert(shared_file:write('lease') == shared_file)";
+  static const unsigned char close_work[] = "assert(shared_file:close())";
+  static const unsigned char observe_work[] =
+      "while io.type(shared_file) == 'file' do end; "
+      "assert(io.type(shared_file) == 'closed file')";
+  const unsigned char *sources[] = {write_work, close_work, observe_work};
+  size_t lengths[] = {sizeof(write_work) - 1, sizeof(close_work) - 1,
+                      sizeof(observe_work) - 1};
+  luthr_lua_scheduler_config config = {.parallelism = 2, .native_limit = 3};
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task *tasks[3];
+  luthr_lua_task_result result;
+  struct timespec deadline;
+  lua_State *state = luaL_newstate();
+  char bytes[8];
+  int descriptors[2];
+  unsigned i, closed;
+
+  require(state != NULL && pipe(descriptors) == 0);
+  luaL_openlibs(state);
+  lua_gc(state, strstr(test->mode, "generational") ? LUA_GCGEN : LUA_GCINC);
+  lua_pushfstring(state, "/proc/self/fd/%d", descriptors[1]);
+  lua_setglobal(state, "pipe_path");
+  execute(state, "shared_file=assert(io.open(pipe_path,'wb')); "
+                 "assert(shared_file:setvbuf('no'))");
+  require(close(descriptors[1]) == 0);
+  require(sem_init(&test->writing, 0, 0) == 0);
+  require(sem_init(&test->resume_write, 0, 0) == 0);
+  require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  closed = __atomic_load_n(&test->closed, __ATOMIC_RELAXED);
+  __atomic_store_n(&test->wait_for_write, 1, __ATOMIC_RELEASE);
+  require(luthr_lua_task_submit_buffer(scheduler, sources[0], lengths[0],
+                                       "shared-write", NULL,
+                                       &tasks[0]) == LUTHR_LUA_RUNTIME_OK);
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 5;
+  require(sem_timedwait(&test->writing, &deadline) == 0);
+  for (i = 1; i < 3; i++)
+    require(luthr_lua_task_submit_buffer(scheduler, sources[i], lengths[i],
+                                         "shared-close", NULL,
+                                         &tasks[i]) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_wait(tasks[2], 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_wait(tasks[1], 50, &result) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  require(__atomic_load_n(&test->closed, __ATOMIC_RELAXED) == closed);
+  require(sem_post(&test->resume_write) == 0);
+  for (i = 0; i < 3; i++) {
+    require(luthr_lua_task_wait(tasks[i], 5000, &result) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(result.status == LUTHR_LUA_RUNTIME_OK);
+    require(luthr_lua_task_collect(tasks[i], NULL, &result) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(luthr_lua_task_free(tasks[i]) == LUTHR_LUA_RUNTIME_OK);
+  }
+  require(read(descriptors[0], bytes, sizeof(bytes)) == 5);
+  require(memcmp(bytes, "lease", 5) == 0);
+  require(read(descriptors[0], bytes, sizeof(bytes)) == 0);
+  require(close(descriptors[0]) == 0);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(sem_destroy(&test->resume_write) == 0);
+  require(sem_destroy(&test->writing) == 0);
+  lua_close(state);
+  require(test->opened == test->closed && test->closed == closed + 1);
 }
 
 static void write_file(struct fixture *test, const char *bytes, size_t size) {
@@ -629,8 +698,10 @@ int main(int argc, char **argv) {
   active = test;
   test->mode = argv[1];
   test->directory = argv[2];
-  if (strstr(test->mode, "blocked")) {
-    if (strstr(test->mode, "write"))
+  if (strstr(test->mode, "blocked") || strstr(test->mode, "shared_close")) {
+    if (strstr(test->mode, "shared_close"))
+      shared_close(test);
+    else if (strstr(test->mode, "write"))
       blocked_write(test);
     else
       blocked_lines(test);

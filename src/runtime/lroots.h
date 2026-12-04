@@ -14,6 +14,8 @@
 ** be protected while copied. A root does not synchronize its mutable referent.
 ** Parallel callers hold managed participation and appropriate stack ownership;
 ** a detached native callback must reenter before modifying these private roots.
+** A bounded stack owner that excludes trace arming and marking may copy an
+** existing strong stack edge into a root or remove that root.
 ** Protected unwinding removes scopes abandoned by errors, yields or self-close;
 ** normal return preserves roots backed by the caller's still-live storage.
 ** An unprotected throw abandons this state's scopes before forwarding/panic.

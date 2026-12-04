@@ -365,6 +365,7 @@ typedef struct NativeStackContext {
   lu_byte compiled_reentry;  /* the last detached Lua callee had a bounded body */
   LuaExecution *execution;
   struct LuaCoroutineScope *coroutine_scopes;
+  struct LuaFileLease *file_leases;
   LuaApiRegion *api_region;
   struct LuaThreadContext *host;  /* set for an unmanaged override */
 } NativeStackContext __attribute__((aligned(LUA_GATE_OWNER_ALIGNMENT)));

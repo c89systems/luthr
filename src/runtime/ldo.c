@@ -17,6 +17,7 @@
 #include "lua.h"
 
 #include "lapi.h"
+#include "lauxowned.h"
 #include "lbuiltin.h"
 #include "lcall.h"
 #include "lcontext.h"
@@ -93,6 +94,7 @@ typedef struct lua_longjmp {
   const LuaUnwindState *unwind;
   LuaGCFrame *gc_frame;
   LuaCoroutineScope *coroutine_scopes;
+  struct LuaFileLease *file_leases;
   volatile pthread_t carrier;
 #if defined(__APPLE__)
   LuaContext b;  /* retained-stack register state */
@@ -182,6 +184,7 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
       abort();
     }
     luaO_unwind(L->errorJmp->coroutine_scopes);
+    luaIO_unwind(context, L->errorJmp->file_leases);
     luaA_unwind(L, L->errorJmp->unwind->object_scopes);
     context->api_region = L->errorJmp->unwind->api_region;
     L->errorJmp->status = errcode;  /* set status */
@@ -192,6 +195,7 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
     lua_State *mainth = mainthread(g);
     lua_CFunction panicf;
     luaO_unwind(NULL);
+    luaIO_unwind(luaE_getnativestackcontext(), NULL);
     luaA_unwind(L, NULL);
     luaE_getnativestackcontext()->api_region = NULL;
     L->native_roots = NULL;  /* every native scope on this thread is abandoned */
@@ -251,12 +255,14 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
 int luaD_canselfclose (lua_State *L) {
   NativeStackContext *context = luaE_getnativestackcontext();
   lua_longjmp *base = L->errorJmp;
-  if (base == NULL) return context->coroutine_scopes == NULL;
+  if (base == NULL)
+    return context->coroutine_scopes == NULL && context->file_leases == NULL;
   while (base->previous != NULL) base = base->previous;
   return base->context == context &&
          base->execution == context->execution &&
          pthread_equal(base->carrier, pthread_self()) &&
-         base->coroutine_scopes == context->coroutine_scopes;
+         base->coroutine_scopes == context->coroutine_scopes &&
+         base->file_leases == context->file_leases;
 }
 
 
@@ -268,6 +274,7 @@ l_noret luaD_throwbaselevel (lua_State *L, TStatus errcode) {
       L->errorJmp = L->errorJmp->previous;
     unwind = L->errorJmp->unwind;
     luaO_unwind(L->errorJmp->coroutine_scopes);
+    luaIO_unwind(luaE_getnativestackcontext(), L->errorJmp->file_leases);
     luaA_unwind(L, unwind->object_scopes);
     luaX_context(L)->overflow = unwind->luthr_stack_overflow;
     L->native_roots = unwind->native_roots;
@@ -335,6 +342,7 @@ static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
   unwind.world_scope = luaW_scope(L);
   unwind.object_scopes = L->object_scopes;
   lj.coroutine_scopes = context->coroutine_scopes;
+  lj.file_leases = context->file_leases;
   unwind.api_region = context->api_region;
   lj.unwind = &unwind;
   lj.previous = L->errorJmp;  /* chain new error handler */
@@ -350,6 +358,8 @@ TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
 /* Retain outer operations when a nested receiver catches an error. */
 void luaD_releaseoperations (lua_State *L) {
   luaO_release(L->errorJmp != NULL ? L->errorJmp->coroutine_scopes : NULL);
+  luaIO_unwind(luaE_getnativestackcontext(),
+               L->errorJmp != NULL ? L->errorJmp->file_leases : NULL);
 }
 
 /* }====================================================== */
@@ -2316,6 +2326,7 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
   lj.gc_frame = execution != NULL ? execution->gc_frame : luaC_gcframe();
   lj.unwind = &detachedunwind;
   lj.coroutine_scopes = context->coroutine_scopes;
+  lj.file_leases = context->file_leases;
   lj.status = LUA_OK;
   if (execution != NULL) execution->protected = &lj;
   L->errorJmp = &lj;

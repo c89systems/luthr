@@ -519,6 +519,7 @@ typedef struct Udata {
   unsigned short nuvalue;  /* number of user values */
   uint32_t metatable_version;  /* separate from the split user values */
   lu_byte task_flags;
+  unsigned file_users;  /* stream leases and closing flag */
   size_t len;  /* number of bytes */
   uint64_t finalizer_order;
   LuaObjectLock access;
@@ -544,6 +545,7 @@ typedef struct Udata0 {
   unsigned short nuvalue;  /* number of user values */
   uint32_t metatable_version;
   lu_byte task_flags;
+  unsigned file_users;
   size_t len;  /* number of bytes */
   uint64_t finalizer_order;
   LuaObjectLock access;
