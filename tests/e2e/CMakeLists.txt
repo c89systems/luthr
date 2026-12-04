@@ -232,6 +232,9 @@ foreach(collector IN ITEMS incremental generational)
     PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
+# Keep the emulator and its options in one CMake -D argument when expanding
+# the benchmark argument lists into commands.
+string(REPLACE ";" "\\;" benchmark_runner "${CMAKE_CROSSCOMPILING_EMULATOR}")
 set(scheduled_arguments
   "-Dupstream=$<TARGET_FILE:scheduled_upstream>" "-Dluthr=$<TARGET_FILE:scheduled_luthr>"
   "-Dembedded=$<TARGET_FILE:scheduled_embedded>"
@@ -239,7 +242,7 @@ set(scheduled_arguments
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dsanitizer=${LUTHR_THREAD_SANITIZER}"
-  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Drunner=${benchmark_runner}"
   "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
 
 # Diagnostic executables share the exact production objects. Linker wrapping
@@ -498,7 +501,7 @@ set(benchmark_arguments
   "-Dupstream=$<TARGET_FILE:benchmark_upstream>" "-Dluthr=$<TARGET_FILE:benchmark_luthr>"
   "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/benchmark.lua"
   "-Dmodule_dir=$<TARGET_FILE_DIR:compat_fixture>"
-  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Drunner=${benchmark_runner}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
 add_custom_target(benchmark_lua
