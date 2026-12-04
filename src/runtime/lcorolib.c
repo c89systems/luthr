@@ -243,13 +243,11 @@ int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
   if (co == L || !luaX_joinpair(L, co)) return -1;
   func = restorestack(L, offset);
   nargs = cast_int(L->top.p - (func + 1));
-#if LUA_PORTABLE_NUMERIC_LOOPS
   nres = luaD_tryresumepair(L, co, func, nargs, status);
   if (nres >= 0) {
     luaX_transferpair(co, L);
     return nres;
   }
-#endif
   luaQ_begincall(L, 1, &call);
   luaD_initframe(L, caller->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &call);

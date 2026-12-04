@@ -53,13 +53,10 @@ if(LUTHR_ARCH STREQUAL "x86_64")
 elseif(LUTHR_ARCH STREQUAL "aarch64")
   set(luthr_context arm64)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(luthr_codegen ljit_aarch64 ljit_portable)
+    set(luthr_codegen ljit_aarch64)
   endif()
 else()
   set(luthr_context armhf)
-endif()
-if(NOT luthr_codegen)
-  set(luthr_codegen ljit_portable)
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(CTest)
@@ -118,7 +115,7 @@ add_custom_target(luthr_facade_header DEPENDS "${facade_header}")
 # Keep dispatch and native paths together ahead of collector and scheduler policy.
 set(lua_sources
   laccess lallocator lapi lbarrier lcallback lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
-  ljit ${luthr_codegen} lpacer lparser lpipe lpolicy lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
+  ljit ${luthr_codegen} ljit_portable lpacer lparser lpipe lpolicy lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
   ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")

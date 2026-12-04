@@ -131,7 +131,6 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
 }
 #endif
 
-#if LUA_PORTABLE_NUMERIC_LOOPS
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
 _Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,
                "bounded yields must fit the wrapper's reserved space");
@@ -254,6 +253,7 @@ static unsigned loopplan (const Proto *p, const Instruction *body,
   return body == end && plan->count != 0 ? flags : 0;
 }
 
+#if LUA_PORTABLE_NUMERIC_LOOPS
 static unsigned numericloopplan (const Proto *p, const Instruction *body,
                                  unsigned words, NumericLoop *plan) {
   const Instruction *end = body + words - 1;
@@ -267,6 +267,7 @@ unsigned luaJ_numericloopflags (const Proto *p, const Instruction *body,
   NumericLoop plan;
   return numericloopplan(p, body, words, &plan);
 }
+#endif
 
 #if defined(__arm__)
 l_sinline __attribute__((always_inline))
@@ -311,6 +312,7 @@ int runintegerbatch (
   return 1;
 }
 
+#if LUA_PORTABLE_NUMERIC_LOOPS
 #if LUA_PORTABLE_FLOAT_LOOPS
 #if LUA_PORTABLE_FLOAT_PLAN
 enum { FLOAT_TILE = 16 };
@@ -742,7 +744,6 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
 }
 #endif
 
-#if LUA_PORTABLE_NUMERIC_LOOPS
 typedef struct YieldLoop {
   CallInfo *caller;
   LClosure *closure;
@@ -953,7 +954,6 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
   luaX_transferpair(co, L);
   return next;
 }
-#endif
 
 uint32_t luaJ_portableincrements (const Proto *p) {
   uint32_t increments = 0;
