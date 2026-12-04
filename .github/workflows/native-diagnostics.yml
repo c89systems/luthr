@@ -123,55 +123,6 @@ jobs:
           ' "$report")
           exit "$profile_failed"
 
-      - name: Select a matched performance baseline
-        id: comparison
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          PREVIOUS_SHA: ${{ github.event.before }}
-          PERFORMANCE_OUTCOME: ${{ steps.performance.outcome }}
-        run: bash tools/select-performance-baseline.sh
-
-      - name: Checkout the baseline revision for matched comparisons
-        id: baseline
-        if: ${{ !cancelled() && steps.comparison.outputs.ref != '' }}
-        continue-on-error: true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.comparison.outputs.ref }}
-          path: build/performance-baseline
-          persist-credentials: false
-
-      - name: Compare workloads with the baseline on the same runner
-        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          baseline_sha=$(git -C build/performance-baseline rev-parse HEAD)
-          printf 'Matched baseline `%s`\n' "$baseline_sha" >> "$GITHUB_STEP_SUMMARY"
-          baseline_root="$PWD/build/performance-baseline"
-          baseline_dir="$baseline_root/build/paired-runtime"
-          cmake -S "$baseline_root" -B "$baseline_dir" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLUTHR_TARGET=arm64-apple-darwin \
-            -DCMAKE_TOOLCHAIN_FILE="$baseline_root/cmake/toolchains/darwin.cmake"
-          cmake --build "$baseline_dir" --target luthr_shared --parallel 3
-          report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
-          workloads=(streaming coroutines native_callbacks utf8_binary)
-          if [[ -s "$report" ]]; then
-            while IFS= read -r workload; do workloads+=("$workload"); done < <(
-              LC_ALL=C awk -F, 'NR > 1 && $10 >= 1.25 &&
-                $1 !~ /^(streaming|coroutines|native_callbacks|utf8_binary)$/ && !seen[$1]++ {print $1}' "$report"
-            )
-          fi
-          app_report="$BUILD_DIR/benchmarks/performance-gate/apps/summary.csv"
-          if [[ -s "$app_report" ]]; then
-            while IFS= read -r workload; do workloads+=("$workload"); done < <(
-              LC_ALL=C awk -F, 'NR > 1 && $1 == "luthr" && $4 == 1 && $5 == 0 &&
-                $8 == 0 && $(NF - 3) + 0 >= 1.25 && !seen[$2]++ {print $2}' "$app_report"
-            )
-          fi
-          for workload in "${workloads[@]}"; do
-            bash tools/compare-release-lua.sh "$BUILD_DIR" "$baseline_dir/libluthr.0.dylib" "$workload"
-          done | tee -a "$GITHUB_STEP_SUMMARY"
-
       - name: Preserve diagnostic results
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
