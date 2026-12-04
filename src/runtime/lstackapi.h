@@ -347,7 +347,9 @@ l_sinline LUA_ARM_INLINE int luaX_claimnativevalues (lua_State *L, unsigned requ
 #if defined(__APPLE__)
   __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_SEQ_CST);
 #else
-  __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_RELEASE);
+  /* The borrower fences after closing admission. Announcing the claim
+  ** publishes no stack data, so only compiler ordering is needed here. */
+  __atomic_store_n(&gate->native_state, LUA_NATIVE_BUSY, __ATOMIC_RELAXED);
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
 #endif
   if (l_likely(luaX_boundedstackready(L, requests | LUA_WORLD_ARM_TRACE)))
