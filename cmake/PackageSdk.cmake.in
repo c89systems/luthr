@@ -62,7 +62,8 @@ foreach(entry IN LISTS extracted)
   endif()
 endforeach()
 include("${source_dir}/cmake/CheckSdkDocs.cmake")
-luthr_check_sdk_docs("${sdk_dir}")
+set(doc_dir "@CMAKE_INSTALL_DATADIR@/luthr")
+luthr_check_sdk_docs("${sdk_dir}/${doc_dir}")
 
 set(inspection "@CMAKE_READELF@")
 set(sysroot "@CMAKE_SYSROOT@")
@@ -88,12 +89,17 @@ elseif(NOT runner AND NOT "@LUTHR_ARCH@" STREQUAL "@CMAKE_HOST_SYSTEM_PROCESSOR@
 endif()
 execute_process(COMMAND bash "${source_dir}/tools/inspect-sdk.sh" "${sdk_dir}" "${target}"
   "${version}" "${inspection}" "@CMAKE_NM@" "${binary_dir}/generated/exports.map"
-  "${source_dir}" "@LUTHR_TOOLCHAIN_ROOT@" "${sysroot}" COMMAND_ERROR_IS_FATAL ANY)
+  "${source_dir}" "@LUTHR_TOOLCHAIN_ROOT@" "${sysroot}"
+  "@CMAKE_INSTALL_BINDIR@" "@CMAKE_INSTALL_LIBDIR@" "@CMAKE_INSTALL_INCLUDEDIR@"
+  "${doc_dir}" "@luthr_loader_origin@/@luthr_cli_library_path@"
+  COMMAND_ERROR_IS_FATAL ANY)
 
 set(build_dir "${work}")
 set(config Release)
 set(toolchain "@CMAKE_TOOLCHAIN_FILE@")
 set(lifecycle_scripts "@CPKT_LIFECYCLE_SCRIPTS_DIR@")
+set(config_dir "@luthr_config_dir@")
+set(pkgconfig_dir "@luthr_pkgconfig_dir@")
 include("${source_dir}/tests/InstalledConsumers.cmake")
 
 file(SHA256 "${archive}" digest)

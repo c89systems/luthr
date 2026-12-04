@@ -9,6 +9,6 @@ compatible_since=@LUTHR_COMPATIBLE_SINCE@
 Name: luthr
 Description: Lua runtime and strict C89 embedding interfaces
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lluthr
+Libs: -L"${libdir}" -lluthr
 Libs.private: @luthr_pc_private@
-Cflags: -I${includedir}
+Cflags: -I"${includedir}"

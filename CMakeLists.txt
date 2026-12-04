@@ -226,18 +226,19 @@ install(FILES
   docs/lua/manual.css docs/lua/manual.html docs/lua/readme.html
   DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs/lua)
 install(FILES README.md LICENSE NOTICES DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr)
+set(luthr_config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/luthr")
 configure_package_config_file(cmake/luthrConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
-  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
+  INSTALL_DESTINATION "${luthr_config_dir}")
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/luthrVersionCheck.cmake"
   VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/luthrVersionCheck.cmake" luthr_version_check)
 configure_file(cmake/luthrConfigVersion.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake" @ONLY)
-install(EXPORT luthrTargets NAMESPACE luthr:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
+install(EXPORT luthrTargets NAMESPACE luthr:: DESTINATION "${luthr_config_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfigVersion.cmake"
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/luthr)
+  DESTINATION "${luthr_config_dir}")
 set(luthr_pkgconfig_dir "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 file(RELATIVE_PATH luthr_pkgconfig_prefix "/${luthr_pkgconfig_dir}" "/")
 configure_file(cmake/luthr.pc.in "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" @ONLY)

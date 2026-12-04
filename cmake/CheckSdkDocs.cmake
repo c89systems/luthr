@@ -1,5 +1,5 @@
-function(luthr_check_sdk_docs sdk)
-  file(GLOB_RECURSE documents "${sdk}/share/luthr/*.md")
+function(luthr_check_sdk_docs doc_dir)
+  file(GLOB_RECURSE documents "${doc_dir}/*.md")
   foreach(document IN LISTS documents)
     file(READ "${document}" content)
     get_filename_component(parent "${document}" DIRECTORY)

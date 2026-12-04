@@ -66,7 +66,7 @@ if(EXISTS "${marker}" OR EXISTS "$ENV{DESTDIR}")
   message(FATAL_ERROR "SDK staging left obsolete files or honored DESTDIR")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/CheckSdkDocs.cmake")
-luthr_check_sdk_docs("${sdk}")
+luthr_check_sdk_docs("${sdk}/${doc_dir}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files
-  "${CMAKE_CURRENT_LIST_DIR}/../NOTICES" "${sdk}/share/luthr/NOTICES"
+  "${CMAKE_CURRENT_LIST_DIR}/../NOTICES" "${sdk}/${doc_dir}/NOTICES"
   COMMAND_ERROR_IS_FATAL ANY)

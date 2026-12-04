@@ -8,6 +8,8 @@ function(configure_consumer consumer_build result output)
     "-DCMAKE_CROSSCOMPILING_EMULATOR=${runner}"
     "-DCMAKE_BUILD_TYPE=${config}" "-DCMAKE_PREFIX_PATH=${sdk_dir}"
     "-DCMAKE_FIND_ROOT_PATH=${sdk_dir}"
+    "-Dluthr_DIR=${sdk_dir}/${config_dir}"
+    "-DLUTHR_PKGCONFIG_DIR=${sdk_dir}/${pkgconfig_dir}"
     "-DLUTHR_SOURCE_DIR=${source_dir}"
     RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE log)
   set(${result} "${status}" PARENT_SCOPE)

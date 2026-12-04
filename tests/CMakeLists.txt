@@ -1395,11 +1395,12 @@ set_tests_properties(bytecode_execute PROPERTIES FIXTURES_REQUIRED bytecode LABE
 add_subdirectory(e2e)
 
 add_test(NAME stage_sdk COMMAND "${CMAKE_COMMAND}"
-  "-Dbuild_dir=${PROJECT_BINARY_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/StageSdk.cmake")
+  "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Ddoc_dir=${CMAKE_INSTALL_DATADIR}/luthr"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/StageSdk.cmake")
 set_tests_properties(stage_sdk PROPERTIES FIXTURES_SETUP sdk LABELS install TIMEOUT 20)
 add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
-  "-Dpkgconfig_dir=${luthr_pkgconfig_dir}"
+  "-Dconfig_dir=${luthr_config_dir}" "-Dpkgconfig_dir=${luthr_pkgconfig_dir}"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
