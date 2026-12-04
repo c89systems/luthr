@@ -202,8 +202,10 @@ set_property(TARGET luthr_shared APPEND PROPERTY LINK_DEPENDS
 
 add_executable(luthr src/runtime/lua.c)
 target_compile_definitions(luthr PRIVATE ${luthr_os_define} ${luthr_cli_define})
+file(RELATIVE_PATH luthr_cli_library_path
+  "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
 set_target_properties(luthr PROPERTIES
-  C_STANDARD 99 INSTALL_RPATH "${luthr_loader_origin}/../${CMAKE_INSTALL_LIBDIR}")
+  C_STANDARD 99 INSTALL_RPATH "${luthr_loader_origin}/${luthr_cli_library_path}")
 target_link_libraries(luthr PRIVATE luthr_shared)
 add_executable(luthrc src/runtime/luac.c)
 set_target_properties(luthrc PROPERTIES C_STANDARD 99)
