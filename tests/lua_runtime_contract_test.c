@@ -1041,6 +1041,10 @@ static int exercise_full_host_frame(void) {
                LUTHR_LUA_RUNTIME_OK ||
            luthr_lua_gettop(state) != 64 || !luthr_lua_toboolean(state, 64) ||
            luthr_lua_toboolean(state, 63);
+  failed |= run_text(runtime, "return ready,42") != LUTHR_LUA_RUNTIME_OK;
+  failed |= luthr_lua_gettop(state) != 64;
+  for (i = 0; i < 64; ++i)
+    failed |= luthr_lua_toboolean(state, i + 1) != (i & 1);
   luthr_lua_settop(state, 0);
   luthr_lua_getglobal(state, "ready");
   failed |= !luthr_lua_toboolean(state, -1);

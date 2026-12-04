@@ -666,10 +666,9 @@ static luthr_lua_runtime_status luthr_lua_runtime_call_with_status(
 }
 
 static luthr_lua_runtime_status
-luthr_lua_runtime_call(luthr_lua_runtime *runtime, int nargs, int nresults) {
-  return luthr_lua_runtime_call_with_status(runtime, nargs, nresults,
-                                            LUTHR_LUA_RUNTIME_ERR_RUNTIME,
-                                            runtime->traceback_enabled);
+luthr_lua_runtime_call(luthr_lua_runtime *runtime) {
+  return luthr_lua_runtime_call_with_status(
+      runtime, 0, 0, LUTHR_LUA_RUNTIME_ERR_RUNTIME, runtime->traceback_enabled);
 }
 
 static luthr_lua_runtime_status luthr_lua_runtime_protected_call(
@@ -1631,14 +1630,7 @@ luthr_lua_runtime_status luthr_lua_runtime_run_file(luthr_lua_runtime *runtime,
     return status;
   }
 
-  status = luthr_lua_runtime_call(runtime, 0, LUA_MULTRET);
-  if (status != LUTHR_LUA_RUNTIME_OK) {
-    return status;
-  }
-
-  lua_settop(runtime->state, 0);
-  luthr_lua_runtime_clear_error(runtime);
-  return LUTHR_LUA_RUNTIME_OK;
+  return luthr_lua_runtime_call(runtime);
 }
 
 luthr_lua_runtime_status luthr_lua_runtime_run_buffer(
@@ -1673,14 +1665,7 @@ luthr_lua_runtime_status luthr_lua_runtime_run_buffer(
     return status;
   }
 
-  status = luthr_lua_runtime_call(runtime, 0, LUA_MULTRET);
-  if (status != LUTHR_LUA_RUNTIME_OK) {
-    return status;
-  }
-
-  lua_settop(runtime->state, 0);
-  luthr_lua_runtime_clear_error(runtime);
-  return LUTHR_LUA_RUNTIME_OK;
+  return luthr_lua_runtime_call(runtime);
 }
 
 const char *luthr_lua_runtime_error(const luthr_lua_runtime *runtime) {

@@ -760,16 +760,24 @@ static void independent_native_limits(struct fixture *f) {
 }
 
 static void load_error(struct fixture *f) {
+  int i;
   init(f, 0);
+  require(luthr_lua_checkstack(f->state, 64));
+  for (i = 0; i < 64; ++i)
+    luthr_lua_pushboolean(f->state, i & 1);
   require(luthr_lua_task_submit_buffer(
               f->scheduler, (const unsigned char *)"local =", 7, "=bad-task",
               NULL, &f->tasks[0]) == LUTHR_LUA_RUNTIME_ERR_LOAD);
-  require(f->tasks[0] == NULL &&
+  require(f->tasks[0] == NULL && luthr_lua_gettop(f->state) == 65 &&
           luthr_lua_type(f->state, -1) == LUTHR_LUA_TSTRING);
   luthr_lua_pop(f->state, 1);
   submit(f, 0, "return 42", NULL);
   (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
   discard(f, 0);
+  require(luthr_lua_gettop(f->state) == 64);
+  for (i = 0; i < 64; ++i)
+    require(luthr_lua_toboolean(f->state, i + 1) == (i & 1));
+  luthr_lua_settop(f->state, 0);
   finish(f);
 }
 static void *raw_allocate(void *context, void *old, size_t old_size,

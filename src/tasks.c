@@ -344,6 +344,8 @@ luthr_lua_runtime_status luthr_lua_task_submit_buffer(
   if (scheduler == NULL || source == NULL || luaQ_current() != NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   L = scheduler->host;
+  if (!lua_checkstack(L, 2))
+    return LUTHR_LUA_RUNTIME_ERR_ALLOC;
   top = lua_gettop(L);
   lua_pushcfunction(L, prepare);
   lua_pushlightuserdata(L, &context);

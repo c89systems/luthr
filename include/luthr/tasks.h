@@ -108,7 +108,8 @@ luthr_lua_runtime_status luthr_lua_task_submit(luthr_lua_scheduler *,
                                                const luthr_lua_task_options *,
                                                luthr_lua_task **);
 /* Compile before returning; source/name storage can be released afterward.
- * Preparation failure leaves a Lua error on the scheduler's host state.
+ * Protected preparation failures leave a Lua error on the host state.
+ * If setup cannot reserve stack space, it leaves the host stack intact.
  * Unlike synchronous facade runs, submission does not replace shared arg. */
 luthr_lua_runtime_status
 luthr_lua_task_submit_buffer(luthr_lua_scheduler *, const unsigned char *,
