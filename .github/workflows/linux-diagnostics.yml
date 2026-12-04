@@ -64,7 +64,8 @@ jobs:
             if ! docker run --rm --platform "$PLATFORM" "$BASE_IMAGE" /bin/true; then
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends qemu-user-static
-              sudo systemctl restart systemd-binfmt
+              # Noble ships this registration in the package's docs on arm64.
+              sudo /usr/lib/systemd/systemd-binfmt /usr/share/doc/qemu-user-static/qemu-arm.conf
             fi
             if [[ -r /proc/sys/fs/binfmt_misc/qemu-arm ]]; then execution=emulated; fi
             docker run --rm --platform "$PLATFORM" "$BASE_IMAGE" /bin/true
