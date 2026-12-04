@@ -46,6 +46,7 @@ LUAI_FUNC void luaL_pushrooted (lua_State *L, const LuaNativeRoot *root);
 LUAI_FUNC int luaL_rootresult (lua_State *L, LuaNativeRoot *roots,
                               unsigned count, int results);
 LUAI_FUNC void luaL_pushstringresult (luaL_Buffer *B);
+LUAI_FUNC void luaL_freeclibs (lua_State *L);
 
 /* Release file operations before their retained C frames are unwound. */
 LUAI_FUNC void luaIO_unwind (NativeStackContext *context,

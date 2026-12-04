@@ -25,6 +25,7 @@
 #include "llimits.h"
 #include "lapi.h"
 #include "laccess.h"
+#include "lallocator.h"
 #include "lauxowned.h"
 #include "lbuiltin.h"
 #include "lcall.h"
@@ -32,6 +33,7 @@
 #include "ldo.h"
 #include "lexec.h"
 #include "lgc.h"
+#include "lmem.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "ltableaccess.h"
@@ -321,12 +323,20 @@ static void setpath (lua_State *L, const char *fieldname,
 
 
 /*
-** External strings created by DLLs may need the DLL code to be
-** deallocated. Library strings therefore have VM lifetime; shutdown destroys
-** ordinary objects before these fixed tokens. Parallel destruction need not
-** impose a global order on unrelated external-string callbacks.
-** (The string itself is irrelevant; its userdata is the DLL pointer.)
+** Native functions and external-string allocators can outlive cache entries.
+** Keep each successful load owned until ordinary objects have been reclaimed.
 */
+
+typedef struct LuaCLib {
+  struct LuaCLib *next;
+  void *handle;
+} LuaCLib;
+
+typedef struct LuaCLibLoad {
+  const char *path;
+  void *handle;
+  LuaCLib *owner;
+} LuaCLibLoad;
 
 
 /*
@@ -335,7 +345,9 @@ static void setpath (lua_State *L, const char *fieldname,
 static void *checkclib (lua_State *L, const char *path) {
   void *plib;
   lua_getfield(L, LUA_REGISTRYINDEX, CLIBS);
-  lua_getfield(L, -1, path);
+  if (!lua_istable(L, -1)) luaL_error(L, "native library cache is unavailable");
+  lua_pushstring(L, path);
+  lua_rawget(L, -2);
   plib = lua_touserdata(L, -1);  /* plib = CLIBS[path] */
   lua_pop(L, 2);  /* pop CLIBS table and 'plib' */
   return plib;
@@ -343,49 +355,67 @@ static void *checkclib (lua_State *L, const char *path) {
 
 
 /*
-** Deallocate function for library strings.
-** Unload the DLL associated with the string being deallocated.
+** Run native shutdown code under the same admission as an external allocator.
 */
 static void *freelib (void *ud, void *ptr, size_t osize, size_t nsize) {
-  /* string itself is irrelevant and static */
   (void)ptr; (void)osize; (void)nsize;
-  lsys_unloadlib(ud);  /* unload library represented by the string */
+  lsys_unloadlib(ud);
   return NULL;
 }
 
 
-/*
-** Create a library string that, when deallocated, will unload 'plib'
-*/
-static void createlibstr (lua_State *L, void *plib) {
-  /* common content for all library strings */
-  static const char dummy[] = "01234567890";
-  TString *token;
-  lua_lock(L);
-  /* Fix the token before publication, keeping its construction-list link
-  ** stable across allocation and registration. */
-  luaW_heapenter(L);
-  token = luaS_newextlstr(L, dummy, sizeof(dummy) - 1, freelib, plib);
-  luaC_fix(L, obj2gco(token));
-  setsvalue2s(L, L->top.p, token);
-  api_incr_top(L);
-  luaW_heapleave(L);
-  luaC_checkGC(L);
-  lua_unlock(L);
+void luaL_freeclibs (lua_State *L) {
+  while (G(L)->clibs != NULL) {
+    LuaCLib *entry = G(L)->clibs;
+    G(L)->clibs = entry->next;
+    luaAL_freeexternal(L, freelib, entry->handle, NULL, 0);
+    luaM_free(L, entry);
+  }
 }
 
 
-/*
-** registry.CLIBS[path] = plib          -- for queries.
-** Keep a reference to the fixed library string alongside the handle.
-*/
+static void getregistryroot (lua_State *L, TString *field, LuaNativeRoot *result);
+
+
+static void cacheclib (lua_State *L, void *ud) {
+  LuaCLibLoad *load = cast(LuaCLibLoad *, ud);
+  global_State *g = G(L);
+  LuaNativeRoot table, key;
+  TValue handle;
+  load->owner = luaM_realloc_(L, NULL, 0, sizeof(LuaCLib));
+  if (load->owner == NULL) luaM_error(L);
+  load->owner->handle = load->handle;
+  luaR_pushroot(L, &table);
+  getregistryroot(L, luaS_new(L, CLIBS), &table);
+  if (!ttistable(&table.value)) luaG_runerror(L, "native library cache is unavailable");
+  luaR_pushroot(L, &key);
+  setsvalue(L, &key.value, luaS_new(L, load->path));
+  setpvalue(&handle, load->handle);
+  luaH_set(L, hvalue(&table.value), &key.value, &handle);
+  /* The owner was allocated before publication. Transfer it to the VM
+  ** without allocating or calling Lua code after the cache write. */
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  load->owner->next = g->clibs;
+  g->clibs = load->owner;
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaR_poproot(L, &key);
+  luaR_poproot(L, &table);
+}
+
+
 static void addtoclib (lua_State *L, const char *path, void *plib) {
-  lua_getfield(L, LUA_REGISTRYINDEX, CLIBS);
-  lua_pushlightuserdata(L, plib);
-  lua_setfield(L, -2, path);  /* CLIBS[path] = plib */
-  createlibstr(L, plib);
-  luaL_ref(L, -2);  /* keep library string in CLIBS */
-  lua_pop(L, 1);  /* pop CLIBS table */
+  LuaCLibLoad load = {path, plib, NULL};
+  TStatus status;
+  lua_lock(L);
+  status = luaD_pcall(L, cacheclib, &load, savestack(L, L->top.p), 0);
+  if (status != LUA_OK) {
+    if (load.owner != NULL) luaM_free(L, load.owner);
+    lua_unlock(L);
+    lsys_unloadlib(plib);
+    lua_lock(L);
+    luaD_throw(L, status);
+  }
+  lua_unlock(L);
 }
 
 

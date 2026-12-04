@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lstate.h>
@@ -18,10 +19,13 @@
 struct fixture {
   lua_State *state;
   luthr_lua_runtime *runtime;
-  const char *mode;
+  const char *mode, *library;
   size_t live;
   unsigned remaining, failures, admissions, released;
   int deny;
+  int fail_after_dlopen;
+  int fail_library_allocation;
+  unsigned library_closes;
   pthread_barrier_t rendezvous;
 };
 struct actor {
@@ -29,6 +33,37 @@ struct actor {
   int status, results;
 };
 static struct fixture *active;
+void *__real_dlopen(const char *path, int flags);
+int __real_dlclose(void *handle);
+void *__real_luaM_realloc_(lua_State *state, void *memory, size_t old_size,
+                           size_t size);
+
+void *__wrap_dlopen(const char *path, int flags) {
+  void *handle = __real_dlopen(path, flags);
+  if (handle != NULL && active->fail_after_dlopen) {
+    active->fail_after_dlopen = 0;
+    active->fail_library_allocation = 1;
+  }
+  return handle;
+}
+
+int __wrap_dlclose(void *handle) {
+  int status = __real_dlclose(handle);
+  if (status == 0 && active->library != NULL)
+    active->library_closes++;
+  return status;
+}
+
+void *__wrap_luaM_realloc_(lua_State *state, void *memory, size_t old_size,
+                           size_t size) {
+  if (active->fail_library_allocation && size > old_size) {
+    active->fail_library_allocation = 0;
+    active->failures++;
+    return NULL;
+  }
+  return __real_luaM_realloc_(state, memory, old_size, size);
+}
+
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
   struct fixture *test = context;
   void *memory;
@@ -270,6 +305,35 @@ static void oom(struct fixture *test) {
     require(complete);
   }
 }
+static void push_library_request(lua_State *state, const char *library) {
+  lua_getglobal(state, "package");
+  lua_getfield(state, -1, "loadlib");
+  lua_remove(state, -2);
+  lua_pushstring(state, library);
+  lua_pushliteral(state, "luaopen_math");
+}
+
+static void loadlib_oom(struct fixture *test) {
+  lua_State *state = test->state;
+  int status;
+  push_library_request(state, test->library);
+  test->fail_after_dlopen = 1;
+  status = lua_pcall(state, 2, 1, 0);
+  require(status == LUA_ERRMEM && test->failures != 0);
+  require(test->library_closes == 1);
+  lua_pop(state, 1);
+
+  lua_getfield(state, LUA_REGISTRYINDEX, "_CLIBS");
+  lua_getfield(state, -1, test->library);
+  require(lua_isnil(state, -1));
+  lua_pop(state, 2);
+
+  push_library_request(state, test->library);
+  require(lua_pcall(state, 2, 1, 0) == LUA_OK);
+  require(lua_iscfunction(state, -1));
+  lua_pop(state, 1);
+}
+
 static int stripped(lua_State *state) {
   lua_CFunction function = lua_tocfunction(state, 1);
   require(function != NULL);
@@ -448,22 +512,30 @@ static void *run(void *context) {
         "assert(not pcall(r,'absent')); local _,p=debug.getupvalue(require,1); "
         "debug.setupvalue(require,1,false); assert(require('_G')==_G); "
         "assert(not pcall(require,'absent')); debug.setupvalue(require,1,p)");
-  } else
+  } else if (strstr(test->mode, "loadlib_oom"))
+    loadlib_oom(test);
+  else
     oom(test);
   require(state->native_roots == NULL && state->object_scopes == NULL);
   if (test->runtime)
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
+  if (test->library != NULL)
+    require(test->library_closes == 2);
   require(test->live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {
   struct fixture *test = calloc(1, sizeof(*test));
   pthread_t worker;
-  require(test != NULL && argc == 2);
+  require(test != NULL && (argc == 2 || argc == 3));
   active = test;
   test->mode = argv[1];
+  if (strstr(test->mode, "loadlib_oom")) {
+    require(argc == 3);
+    test->library = argv[2];
+  }
   require(pthread_create(&worker, NULL, run, test) == 0);
   require(pthread_join(worker, NULL) == 0);
   free(test);

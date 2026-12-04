@@ -16,6 +16,7 @@
 #include "lua.h"
 
 #include "laccess.h"
+#include "lauxowned.h"
 #include "lcallback.h"
 #include "ltask.h"
 #include "ldebug.h"
@@ -3294,9 +3295,10 @@ void luaC_freeallobjects (lua_State *L) {
   retire_pages(L);
   deletelist(L, g->allgc, obj2gco(mainthread(g)), 0);
   lua_assert(g->finobj == NULL);  /* no new finalizers */
-  luaC_reclaim(L);  /* external callbacks precede fixed DLL handle destruction */
+  luaC_reclaim(L);
   deletelist(L, g->fixedgc, NULL, 1);  /* collect fixed objects */
   luaC_reclaim(L);  /* shutdown owns the complete VM until destruction ends */
+  luaL_freeclibs(L);  /* unload after the last external-object callback */
   { int i; for (i = 0; i < LUA_STRING_SHARDS; i++)
       lua_assert(g->strt[i].nuse == 0); }
 }

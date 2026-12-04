@@ -716,6 +716,7 @@ typedef struct global_State {
   uintptr_t tobefnz;  /* atomic ready head, tagged while roots are being read */
   GCObject **tobefnz_tail;  /* stopped writer's tail, valid when head is nonzero */
   GCObject *fixedgc;  /* list of objects not to be collected */
+  struct LuaCLib *clibs;  /* loaded native libraries, retained until shutdown */
   /* fields for generational collector */
   GCObject *survival;  /* start of objects that survived one GC cycle */
   GCObject *old1;  /* start of the old allocation band */

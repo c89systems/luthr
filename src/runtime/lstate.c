@@ -782,6 +782,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->gcstopem = 0;
   g->gcemergency = 0;
   g->finobj = g->fixedgc = NULL;
+  g->clibs = NULL;
   g->tobefnz = 0;
   g->new_finalizers = g->new_finalizers_tail = NULL;
   g->finalizer_sequence = 0;

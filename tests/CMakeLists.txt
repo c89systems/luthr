@@ -905,8 +905,14 @@ luthr_test_program(package_library_test package_library_test.c)
 set_target_properties(package_library_test PROPERTIES C_STANDARD 99)
 target_compile_options(package_library_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(package_library_test PRIVATE luthr_static)
+target_link_options(package_library_test PRIVATE
+  -Wl,--wrap=dlopen -Wl,--wrap=dlclose -Wl,--wrap=luaM_realloc_)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
+    add_test(NAME package_library_${backend}_loadlib_oom_${gc}
+      COMMAND package_library_test ${backend}_loadlib_oom_${gc} "$<TARGET_FILE:luthr_shared>")
+    set_tests_properties(package_library_${backend}_loadlib_oom_${gc}
+      PROPERTIES LABELS "runtime;memcheck" TIMEOUT 120)
     foreach(case IN ITEMS semantics errors metamethods bindings snapshot admission parallel coroutine_cache oom)
       add_test(NAME package_library_${backend}_${case}_${gc}
         COMMAND package_library_test ${backend}_${case}_${gc})
