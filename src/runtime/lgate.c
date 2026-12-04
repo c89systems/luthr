@@ -38,6 +38,22 @@
 #include "ltablestorage.h"
 #include "lscheduler.h"
 
+#if defined(__linux__) && defined(__aarch64__) && defined(__GNUC__) && \
+    !defined(__clang__) && !defined(__gnu_linux__) && !defined(__ARM_FEATURE_ATOMICS)
+#include <asm/hwcap.h>
+
+/* libgcc's outlined atomics have an LSE dispatcher. Its Linux initializer
+** uses glibc's private getauxval alias and is omitted on musl. The hidden
+** flag is local to this ELF image and optional when no helper is linked. */
+extern _Bool __aarch64_have_lse_atomics __attribute__((weak, visibility("hidden")));
+
+static void __attribute__((constructor(101))) initoutlinedatomics (void) {
+  if (&__aarch64_have_lse_atomics != NULL &&
+      (getauxval(AT_HWCAP) & HWCAP_ATOMICS))
+    __aarch64_have_lse_atomics = 1;
+}
+#endif
+
 /* Keep physical TLS private to entry points that resolve it on the current
 ** carrier. Inlining or IPA could preserve its address across fiber migration. */
 static __thread LuaThreadContext thread_context;
