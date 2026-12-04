@@ -523,6 +523,18 @@ static void lua_freeline (char *line) {
 
 #include <dlfcn.h>
 
+#if defined(LUA_USE_LIBEDIT)
+/* dlsym can find a dependency's symbol. Match the readline image itself. */
+static int l_islibedit (void *lib, void *readline_symbol) {
+  Dl_info readline_image, edit_image;
+  void *edit_symbol = dlsym(lib, "el_init");
+  return edit_symbol != NULL &&
+         dladdr(readline_symbol, &readline_image) != 0 &&
+         dladdr(edit_symbol, &edit_image) != 0 &&
+         readline_image.dli_fbase == edit_image.dli_fbase;
+}
+#endif
+
 static void lua_initreadline (lua_State *L) {
   const char *rllib = l_getenv(LUA_RLLIB_VAR);  /* name of readline library */
   void *lib;  /* library handle */
@@ -531,14 +543,15 @@ static void lua_initreadline (lua_State *L) {
   lib = dlopen(rllib, RTLD_NOW | RTLD_LOCAL);
   if (lib != NULL) {
     const char **name = cast(const char**, dlsym(lib, "rl_readline_name"));
+    void *readline_symbol;
     if (name != NULL)
       *name = "lua";
-    l_readline = cast(l_readlineT, cast_func(dlsym(lib, "readline")));
+    readline_symbol = dlsym(lib, "readline");
+    l_readline = cast(l_readlineT, cast_func(readline_symbol));
     l_addhist = cast(l_addhistT, cast_func(dlsym(lib, "add_history")));
     if (l_readline != NULL) {  /* could load readline function? */
 #if defined(LUA_USE_LIBEDIT)
-      l_edit_prompt = strcmp(rllib, LUA_READLINELIB) == 0 &&
-                      !lua_stdin_is_tty();
+      l_edit_prompt = !lua_stdin_is_tty() && l_islibedit(lib, readline_symbol);
 #endif
       return;  /* everything ok */
     }

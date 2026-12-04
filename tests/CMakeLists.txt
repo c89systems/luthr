@@ -1358,6 +1358,14 @@ target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 
+if(APPLE AND NOT CMAKE_CROSSCOMPILING)
+  add_test(NAME libedit_redirected_prompts COMMAND "${CMAKE_COMMAND}"
+    "-Dinterpreter=$<TARGET_FILE:luthr>" "-Dlibedit=${luthr_libedit}"
+    "-Dbuild_dir=${CMAKE_CURRENT_BINARY_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/LibeditPrompts.cmake")
+  set_tests_properties(libedit_redirected_prompts PROPERTIES LABELS "runtime;compatibility" TIMEOUT 10)
+endif()
+
 add_test(NAME bytecode_compile COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${LUTHR_COMPILER_LAUNCH}
   "$<TARGET_FILE:luthrc>" -o "${CMAKE_CURRENT_BINARY_DIR}/interpreter.luac"
   "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
