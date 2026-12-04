@@ -173,16 +173,19 @@ typedef luaL_Stream LStream;
 
 typedef struct LuaFileLease {
   struct LuaFileLease *previous;
+  NativeStackContext *context;
   lua_State *thread;
   Udata *object;
 } LuaFileLease;
 
 
-static void releasefile (NativeStackContext *context) {
-  LuaFileLease *lease = context->file_leases;
+luaAT_entry(static, void, releasefile, (LuaFileLease *lease), (lease)) {
+  NativeStackContext *context = lease->context;
   unsigned users;
+  lua_assert(context->file_leases == lease);
   context->file_leases = lease->previous;
-  users = __atomic_fetch_sub(&lease->object->file_users, 1, __ATOMIC_ACQ_REL);
+  /* The closer acquires the drained count before closing the stream. */
+  users = __atomic_fetch_sub(&lease->object->file_users, 1, __ATOMIC_RELEASE);
   if (l_unlikely(users == FILE_CLOSING + 1)) {
     LuaWorld *world = &G(lease->thread)->world;
     int saved = errno;
@@ -195,29 +198,29 @@ static void releasefile (NativeStackContext *context) {
 
 
 void luaIO_unwind (NativeStackContext *context, LuaFileLease *boundary) {
-  while (context->file_leases != boundary) releasefile(context);
+  while (context->file_leases != boundary) releasefile(context->file_leases);
 }
 
 
 /* A native root retains the userdata. This lease separately retains its
 ** stream while a concurrent close waits outside managed execution. */
-static FILE *borrowfile (lua_State *L, Udata *object, LuaFileLease *lease) {
+luaAT_entry(static, FILE *, borrowfile,
+    (lua_State *L, Udata *object, LuaFileLease *lease, NativeStackContext *context),
+    (L, object, lease, context)) {
   LStream *stream = cast(LStream *, getudatamem(object));
-  NativeStackContext *context;
-  unsigned users;
-  if (isclosed(stream)) return NULL;
-  users = __atomic_load_n(&object->file_users, __ATOMIC_RELAXED);
+  unsigned users = __atomic_load_n(&object->file_users, __ATOMIC_RELAXED);
   do {
     if (users >= FILE_CLOSING - 1) return NULL;
   } while (!__atomic_compare_exchange_n(&object->file_users, &users, users + 1,
                                          0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
-  context = luaE_getnativestackcontext();
+  lease->context = context;
   lease->previous = context->file_leases;
   lease->thread = L;
   lease->object = object;
   context->file_leases = lease;
+  /* Test the live close function after reserving the stream. */
   if (l_likely(!isclosed(stream) && stream->f != NULL)) return stream->f;
-  releasefile(context);
+  releasefile(lease);
   return NULL;
 }
 
@@ -234,14 +237,16 @@ static Udata *rootfile (lua_State *L, int index, LuaNativeRoot *root) {
 
 static FILE *openlease (lua_State *L, int index, LuaNativeRoot *root,
                         LuaFileLease *lease) {
-  FILE *file = borrowfile(L, rootfile(L, index, root), lease);
+  Udata *object = rootfile(L, index, root);
+  FILE *file = borrowfile(L, object, lease, luaE_getnativestackcontext());
   if (l_unlikely(file == NULL)) luaL_error(L, "attempt to use a closed file");
   return file;
 }
 
 
-static int finishlease (lua_State *L, LuaNativeRoot *root, int results) {
-  releasefile(luaE_getnativestackcontext());
+static int finishlease (lua_State *L, LuaNativeRoot *root, LuaFileLease *lease,
+                        int results) {
+  releasefile(lease);
   return luaL_rootresult(L, root, 1, results);
 }
 
@@ -263,11 +268,12 @@ static int io_type (lua_State *L) {
 static int f_tostring (lua_State *L) {
   LuaNativeRoot root;
   LuaFileLease lease;
-  FILE *file = borrowfile(L, rootfile(L, 1, &root), &lease);
+  Udata *object = rootfile(L, 1, &root);
+  FILE *file = borrowfile(L, object, &lease, luaE_getnativestackcontext());
   if (file == NULL)
     lua_pushliteral(L, "file (closed)");
   else {
-    releasefile(luaE_getnativestackcontext());
+    releasefile(&lease);
     lua_pushfstring(L, "file (%p)", file);
   }
   return luaL_rootresult(L, &root, 1, 1);
@@ -852,7 +858,7 @@ static int io_read (lua_State *L) {
   LuaFileLease lease;
   int index = getiofile(L, IO_INPUT);
   FILE *f = openlease(L, index, &root, &lease);
-  return finishlease(L, &root, g_read(L, f, 1, index - 1));
+  return finishlease(L, &root, &lease, g_read(L, f, 1, index - 1));
 }
 
 
@@ -860,7 +866,7 @@ static int f_read (lua_State *L) {
   LuaNativeRoot root;
   LuaFileLease lease;
   FILE *f = openlease(L, 1, &root, &lease);
-  return finishlease(L, &root, g_read(L, f, 2, lua_gettop(L) - 1));
+  return finishlease(L, &root, &lease, g_read(L, f, 2, lua_gettop(L) - 1));
 }
 
 
@@ -874,19 +880,20 @@ static int io_readline (lua_State *L) {
   CClosure *closure;
   FILE *stream;
   lua_Integer count;
-  int i, n, managed, toclose;
+  int i, n, managed, toclose, shared;
   StkId top;
-  LuaApiRegion *region;
+  NativeStackContext *context;
   /* Prepare the iterator inputs in one managed scope. Read from the file
   ** only after releasing the scope since even a single line can block. */
   lua_lock(L);
   luaR_pushroot(L, &file);
   closure = clCvalue(s2v(L->ci->func.p));
-  luaA_begin(L, obj2gco(closure), &scope);
+  shared = !luaA_local(L, obj2gco(closure));
+  if (shared) luaA_begin(L, obj2gco(closure), &scope);
   luaR_copyroot(L, &file, &closure->upvalue[0]);
   n = tointeger(&closure->upvalue[1], &count) ? cast_int(count) : 0;
   toclose = !l_isfalse(&closure->upvalue[2]);
-  luaA_end(L, &scope);
+  if (shared) luaA_end(L, &scope);
   top = L->ci->func.p + 2;
   if (L->tbclist.p >= top) {
     lua_unlock(L);
@@ -914,19 +921,19 @@ static int io_readline (lua_State *L) {
     }
     luaA_end(L, &scope);
   }
+  context = luaX_context(L);
   stream = ttisfulluserdata(&file.value) &&
            uvalue(&file.value)->len >= sizeof(LStream)
-    ? borrowfile(L, uvalue(&file.value), &lease) : NULL;
+    ? borrowfile(L, uvalue(&file.value), &lease, context) : NULL;
   if (stream == NULL) {
     luaR_poproot(L, &file);
     lua_unlock(L);
     return luaL_error(L, "file is already closed");
   }
-  region = luaX_boundcontext(L)->api_region;
-  managed = region != NULL && region->state == L;
+  managed = context->api_region != NULL && context->api_region->state == L;
   if (n <= 0 && managed) {
     n = readiterline(L, stream);
-    releasefile(luaE_getnativestackcontext());
+    releasefile(&lease);
     if (n == 1) luaR_poproot(L, &file);
     lua_unlock(L);
     if (n == 1) return 1;
@@ -944,7 +951,7 @@ static int io_readline (lua_State *L) {
     luaQ_leavecall(L, &call);
   }
   else n = g_read(L, stream, 2, n < 0 ? 0 : n);
-  releasefile(luaE_getnativestackcontext());
+  releasefile(&lease);
   lua_assert(n > 0);  /* should return at least a nil */
   if (lua_toboolean(L, -n))  /* read at least one value? */
     return luaL_rootresult(L, &file, 1, n);
@@ -1008,7 +1015,7 @@ static int io_write (lua_State *L) {
   LuaFileLease lease;
   int index = getiofile(L, IO_OUTPUT);
   FILE *f = openlease(L, index, &root, &lease);
-  return finishlease(L, &root, g_write(L, f, 1));
+  return finishlease(L, &root, &lease, g_write(L, f, 1));
 }
 
 
@@ -1077,7 +1084,7 @@ int f_write (lua_State *L) {
       /* Retain the result's existing strong edge under the same claim. */
       luaR_pushroot(L, &root);
       luaR_copyroot(L, &root, s2v(L->top.p - 1));
-      f = borrowfile(L, owner, &lease);
+      f = borrowfile(L, owner, &lease, luaX_context(L));
       if (f == NULL) luaR_poproot(L, &root);
     }
     luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
@@ -1093,7 +1100,7 @@ int f_write (lua_State *L) {
         if (count < len) break;
       }
       saved = errno;
-      releasefile(luaE_getnativestackcontext());
+      releasefile(&lease);
       if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
         luaR_poproot(L, &root);
         luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
@@ -1105,7 +1112,7 @@ int f_write (lua_State *L) {
   }
   f = openlease(L, 1, &root, &lease);
   luaL_pushrooted(L, &root);  /* push file at the stack top (to be returned) */
-  return finishlease(L, &root, g_write(L, f, 2));
+  return finishlease(L, &root, &lease, g_write(L, f, 2));
 }
 
 
@@ -1123,10 +1130,10 @@ static int f_seek (lua_State *L) {
   errno = 0;
   op = l_fseek(f, offset, mode[op]);
   if (l_unlikely(op))
-    return finishlease(L, &root, luaL_fileresult(L, 0, NULL));
+    return finishlease(L, &root, &lease, luaL_fileresult(L, 0, NULL));
   else {
     lua_pushinteger(L, (lua_Integer)l_ftell(f));
-    return finishlease(L, &root, 1);
+    return finishlease(L, &root, &lease, 1);
   }
 }
 
@@ -1142,7 +1149,7 @@ static int f_setvbuf (lua_State *L) {
   int res;
   errno = 0;
   res = setvbuf(f, NULL, mode[op], (size_t)sz);
-  return finishlease(L, &root, luaL_fileresult(L, res == 0, NULL));
+  return finishlease(L, &root, &lease, luaL_fileresult(L, res == 0, NULL));
 }
 
 
@@ -1151,7 +1158,7 @@ static int aux_flush (lua_State *L, int index) {
   LuaFileLease lease;
   FILE *f = openlease(L, index, &root, &lease);
   errno = 0;
-  return finishlease(L, &root, luaL_fileresult(L, fflush(f) == 0, NULL));
+  return finishlease(L, &root, &lease, luaL_fileresult(L, fflush(f) == 0, NULL));
 }
 
 
