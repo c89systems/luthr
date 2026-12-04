@@ -654,8 +654,10 @@ static void automatic(struct fixture *f) {
 
 static void discard_without_host_stack(struct fixture *f) {
   const char *sources[] = {
-      "local t={}; for i=1,128 do t[i]={i} end; return table.unpack(t)",
-      "error({reason='discard me'})"};
+      "local t={}; for i=1,128 do t[i]={i}; weak_outcomes[i]=t[i] end; "
+      "return table.unpack(t)",
+      "local value={reason='discard me'}; weak_outcomes.error=value; "
+      "error(value)"};
   const luthr_lua_runtime_status statuses[] = {LUTHR_LUA_RUNTIME_OK,
                                                LUTHR_LUA_RUNTIME_ERR_RUNTIME};
   const int lua_statuses[] = {LUTHR_LUA_OK, LUTHR_LUA_ERRRUN};
@@ -665,7 +667,11 @@ static void discard_without_host_stack(struct fixture *f) {
   unsigned i, top;
 
   init(f, 0);
-  execute(f, "collectgarbage('stop')");
+  execute(
+      f,
+      "collectgarbage('stop'); weak_outcomes=setmetatable({}, {__mode='v'})");
+  /* Keep the coroutines rooted on the host without accessing their stacks
+   * after adoption. Weak references expose whether the results stay alive. */
   for (i = 0; i < 2; ++i) {
     children[i] = luthr_lua_newthread(f->state);
     require(children[i] != NULL);
@@ -674,6 +680,10 @@ static void discard_without_host_stack(struct fixture *f) {
                                   &f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
     (void)await(f, i, statuses[i]);
   }
+  require(luthr_lua_l_dostring(
+              f->state,
+              "collectgarbage(); for i=1,128 do assert(weak_outcomes[i]) "
+              "end; assert(weak_outcomes.error)") == LUTHR_LUA_OK);
 
   f->failing = 1;
   for (top = 2; top < 1024 && luthr_lua_checkstack(f->state, 1); ++top)
@@ -689,7 +699,6 @@ static void discard_without_host_stack(struct fixture *f) {
             result.result_count == counts[i]);
     require(luthr_lua_task_poll(f->tasks[i], &result) ==
             LUTHR_LUA_RUNTIME_ERR_STATE);
-    require(luthr_lua_gettop(children[i]) == 0);
     require(luthr_lua_task_free(f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
   }
   require(f->failing == 1 && f->failed == 1);
@@ -702,6 +711,10 @@ static void discard_without_host_stack(struct fixture *f) {
     require(luthr_lua_isinteger(f->state, (int)i + 1));
     require(integer(f->state, (int)i + 1) == i);
   }
+  luthr_lua_settop(f->state, 2);
+  require(luthr_lua_l_dostring(
+              f->state, "collectgarbage(); assert(next(weak_outcomes)==nil)") ==
+          LUTHR_LUA_OK);
   luthr_lua_settop(f->state, 0);
   finish(f);
 }
