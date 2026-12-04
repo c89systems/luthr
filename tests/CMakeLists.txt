@@ -36,7 +36,8 @@ luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown replacement
-    callback callback_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom automatic independent_native_limits load_error raw_vm)
+    callback callback_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
+    automatic independent_native_limits load_error raw_vm)
   add_test(NAME public_tasks_${case} COMMAND public_tasks_test ${case})
   set_tests_properties(public_tasks_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -63,7 +64,7 @@ endforeach()
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)
 target_link_libraries(public_tasks_shared PRIVATE luthr_shared)
-foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limits raw_vm)
+foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limits raw_vm discard_oom)
   add_test(NAME public_tasks_shared_${case} COMMAND public_tasks_shared ${case})
   set_tests_properties(public_tasks_shared_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)

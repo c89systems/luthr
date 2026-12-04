@@ -652,6 +652,60 @@ static void automatic(struct fixture *f) {
   finish(f);
 }
 
+static void discard_without_host_stack(struct fixture *f) {
+  const char *sources[] = {
+      "local t={}; for i=1,128 do t[i]={i} end; return table.unpack(t)",
+      "error({reason='discard me'})"};
+  const luthr_lua_runtime_status statuses[] = {LUTHR_LUA_RUNTIME_OK,
+                                               LUTHR_LUA_RUNTIME_ERR_RUNTIME};
+  const int lua_statuses[] = {LUTHR_LUA_OK, LUTHR_LUA_ERRRUN};
+  const int counts[] = {128, 1};
+  luthr_lua_state *children[2];
+  luthr_lua_task_result result;
+  unsigned i, top;
+
+  init(f, 0);
+  execute(f, "collectgarbage('stop')");
+  for (i = 0; i < 2; ++i) {
+    children[i] = luthr_lua_newthread(f->state);
+    require(children[i] != NULL);
+    require(luthr_lua_l_loadstring(children[i], sources[i]) == LUTHR_LUA_OK);
+    require(luthr_lua_task_submit(f->scheduler, children[i], 0, NULL,
+                                  &f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
+    (void)await(f, i, statuses[i]);
+  }
+
+  f->failing = 1;
+  for (top = 2; top < 1024 && luthr_lua_checkstack(f->state, 1); ++top)
+    push_integer(f->state, top);
+  require(top > 2 && top < 1024 && f->failed == 1);
+  f->failing = 1;
+
+  for (i = 0; i < 2; ++i) {
+    require(luthr_lua_task_collect(f->tasks[i], NULL, &result) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(result.status == statuses[i] &&
+            result.lua_status == lua_statuses[i] &&
+            result.result_count == counts[i]);
+    require(luthr_lua_task_poll(f->tasks[i], &result) ==
+            LUTHR_LUA_RUNTIME_ERR_STATE);
+    require(luthr_lua_gettop(children[i]) == 0);
+    require(luthr_lua_task_free(f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
+  }
+  require(f->failing == 1 && f->failed == 1);
+  f->failing = 0;
+
+  require(luthr_lua_gettop(f->state) == (int)top);
+  require(luthr_lua_tothread(f->state, 1) == children[0]);
+  require(luthr_lua_tothread(f->state, 2) == children[1]);
+  for (i = 2; i < top; ++i) {
+    require(luthr_lua_isinteger(f->state, (int)i + 1));
+    require(integer(f->state, (int)i + 1) == i);
+  }
+  luthr_lua_settop(f->state, 0);
+  finish(f);
+}
+
 static void independent_native_limits(struct fixture *f) {
   struct fixture other = {0};
   struct fixture *peers[2];
@@ -827,6 +881,8 @@ int main(int argc, char **argv) {
     allocation_failure(f, 0);
   else if (strcmp(argv[1], "collect_oom") == 0)
     allocation_failure(f, 1);
+  else if (strcmp(argv[1], "discard_oom") == 0)
+    discard_without_host_stack(f);
   else if (strcmp(argv[1], "automatic") == 0)
     automatic(f);
   else if (strcmp(argv[1], "independent_native_limits") == 0)

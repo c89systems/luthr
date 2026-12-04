@@ -296,11 +296,12 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
 }
 
 static int collect (lua_State *L, LuaTaskRoot *task, int *status, int *results) {
-  LuaWorld *world = &G(L)->world;
+  LuaWorld *world;
   int outcome, count, result;
-  if (task->global != G(L) || task->thread == L ||
-      status == NULL || results == NULL)
+  if (task->global == NULL || status == NULL || results == NULL ||
+      (L != NULL && (task->global != G(L) || task->thread == L)))
     return LUA_TK_INVALID;
+  world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   if (task->phase == LUA_TASK_COLLECTED) result = LUA_TK_COLLECTED;
   else if (task->phase != LUA_TASK_FINISHED) result = LUA_TK_PENDING;
@@ -312,14 +313,15 @@ static int collect (lua_State *L, LuaTaskRoot *task, int *status, int *results) 
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (result != LUA_OK) return result;
-  if (!lua_checkstack(L, count)) {
+  if (L != NULL && !lua_checkstack(L, count)) {
     luaX_checksync(pthread_mutex_lock(&world->mutex));
     task->phase = LUA_TASK_FINISHED;
     luaQ_wake(&world->changed, &task->waiters);
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     return LUA_TK_STACK;
   }
-  lua_xmove(task->thread, L, count);
+  if (L == NULL) lua_pop(task->thread, count);
+  else lua_xmove(task->thread, L, count);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   luaC_retireseal(task->thread);
   __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);

@@ -127,9 +127,10 @@ luthr_lua_runtime_status luthr_lua_task_wait(luthr_lua_task *, long timeout_ms,
 /* Request task cancellation at a runtime boundary. Wait for the outcome
  * before collecting or freeing the task. */
 luthr_lua_runtime_status luthr_lua_task_cancel(luthr_lua_task *);
-/* Transfer once to a same-VM receiver, or discard results when receiver is
- * NULL. Stack-growth failure preserves the outcome for retry. Free requires a
- * collected outcome and no concurrent calls on this handle. */
+/* Transfer once to a same-VM receiver, or discard results without using a host
+ * stack when receiver is NULL. Receiver stack-growth failure preserves the
+ * outcome for retry. Free requires a collected outcome and no concurrent
+ * calls on this handle. */
 luthr_lua_runtime_status luthr_lua_task_collect(luthr_lua_task *,
                                                 luthr_lua_state *receiver,
                                                 luthr_lua_task_result *);

@@ -68,9 +68,10 @@ LUAI_FUNC int luaTK_resume (LuaTaskRoot *task, int nargs, int *results);
 /* Finishing a yield is invalid. Uncaught errors close the coroutine first,
 ** preserving the resulting error object/status. Outputs become its outcome. */
 LUAI_FUNC int luaTK_finish (LuaTaskRoot *task, int *status, int *results);
-/* One collector transfers the outcome without consuming it on stack-growth
-** failure. PENDING does not wait for completion or another collector. After
-** success no Lua state pointer retained by this record may be dereferenced. */
+/* One collector transfers the outcome or discards it when L is NULL.
+** Receiver stack-growth failure preserves the outcome. PENDING does not wait
+** for completion or another collector. After success no Lua state pointer
+** retained by this record may be dereferenced. */
 LUAI_FUNC int luaTK_collect (lua_State *L, LuaTaskRoot *task,
                              int *status, int *results);
 /* Wait outside state gates, releasing managed capacity until completion or a

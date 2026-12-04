@@ -16,9 +16,10 @@ accessing an adopted coroutine after successful admission.
 
 A VM outlives its scheduler, task handles and callback registrations. Outcomes
 remain rooted until collected, including Lua errors. Collection transfers them
-once to a receiver in the same VM, or discards them for a NULL receiver. If
-receiver stack growth fails, the outcome remains available for retry. Free task
-handles after collection and before freeing the scheduler or VM.
+once to a receiver in the same VM. A NULL receiver discards them without using
+a host stack. If receiver stack growth fails, the outcome remains available
+for retry. Free task handles after collection and before freeing the scheduler
+or VM.
 
 ## Scheduler configuration
 

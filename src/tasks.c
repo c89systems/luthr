@@ -423,22 +423,19 @@ luthr_lua_runtime_status luthr_lua_task_collect(luthr_lua_task *task,
   lua_State *L;
   luthr_lua_task_result result;
   luthr_lua_runtime_status status;
-  int lua_status, count, top, collected;
+  int lua_status, count, collected;
   if (task == NULL || out == NULL || luaQ_current() != NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   status = luthr_lua_task_poll(task, &result);
   if (status != LUTHR_LUA_RUNTIME_OK)
     return status;
-  L = receiver != NULL ? (lua_State *)receiver : task->scheduler->host;
-  if (G(L) != task->scheduler->engine.global)
+  L = (lua_State *)receiver;
+  if (L != NULL && G(L) != task->scheduler->engine.global)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
-  top = lua_gettop(L);
   collected = luaSC_collect(L, &task->task, &lua_status, &count);
   if (collected != LUA_OK)
     return collected == LUA_TK_STACK ? LUTHR_LUA_RUNTIME_ERR_ALLOC
                                      : LUTHR_LUA_RUNTIME_ERR_STATE;
-  if (receiver == NULL)
-    lua_settop(L, top);
   __atomic_store_n(&task->collected, 1, __ATOMIC_RELEASE);
   *out = result;
   return LUTHR_LUA_RUNTIME_OK;

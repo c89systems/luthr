@@ -141,6 +141,7 @@ LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int
 ** Waiting doesn't join an opaque native activation or discard its outcome. */
 LUAI_FUNC void luaSC_wait (LuaScheduledTask *);
 LUAI_FUNC void luaSC_waituntil (LuaScheduledTask *, const struct timespec *);
+/* A NULL receiver discards the outcome directly. */
 LUAI_FUNC int luaSC_collect (lua_State *, LuaScheduledTask *, int *, int *);
 LUAI_FUNC int luaSC_shutdown (LuaScheduler *);
 typedef struct LuaCallbackOutcome {
