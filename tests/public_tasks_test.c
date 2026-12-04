@@ -699,7 +699,6 @@ static void discard_without_host_stack(struct fixture *f) {
             result.result_count == counts[i]);
     require(luthr_lua_task_poll(f->tasks[i], &result) ==
             LUTHR_LUA_RUNTIME_ERR_STATE);
-    require(luthr_lua_task_free(f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
   }
   require(f->failing == 1 && f->failed == 1);
   f->failing = 0;
@@ -712,9 +711,12 @@ static void discard_without_host_stack(struct fixture *f) {
     require(integer(f->state, (int)i + 1) == i);
   }
   luthr_lua_settop(f->state, 2);
+  /* Verify that discard releases the values while both handles still exist. */
   require(luthr_lua_l_dostring(
               f->state, "collectgarbage(); assert(next(weak_outcomes)==nil)") ==
           LUTHR_LUA_OK);
+  for (i = 0; i < 2; ++i)
+    require(luthr_lua_task_free(f->tasks[i]) == LUTHR_LUA_RUNTIME_OK);
   luthr_lua_settop(f->state, 0);
   finish(f);
 }
