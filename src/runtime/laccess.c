@@ -458,8 +458,8 @@ int luaA_readtypefield (lua_State *L, int type, TString *key, TValue *result) {
 /* The receiver version covers the entire method lookup, including a
 ** detach/reattach of the same metatable. The table reader covers its fields
 ** and falls back if weak cutoffs or layout changes need ownership. */
-l_sinline int readboundfield (lua_State *L, const TValue *object, TString *key,
-                              TValue *result) {
+l_sinline LUA_ARM_INLINE int readboundfield (
+    lua_State *L, const TValue *object, TString *key, TValue *result) {
   Table *mt;
   mt = luaA_objectmeta(object);
   if (mt == NULL) {
@@ -469,8 +469,9 @@ l_sinline int readboundfield (lua_State *L, const TValue *object, TString *key,
   return luaH_readshortstr(G(L), L, mt, key, result);
 }
 
-int luaA_readobjectfield (lua_State *L, const TValue *object, TString *key,
-                          TValue *result) {
+luaAT_entry(, int, luaA_readobjectfield,
+    (lua_State *L, const TValue *object, TString *key, TValue *result),
+    (L, object, key, result)) {
   if (ttisfulluserdata(object)) {
     const uint32_t *binding = &uvalue(object)->metatable_version;
     uint32_t before = __atomic_load_n(binding, __ATOMIC_ACQUIRE);

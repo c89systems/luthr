@@ -5743,8 +5743,9 @@ int luaH_tryloopget (lua_State *L, Table *t, const TValue *key, TValue *result,
   return 1;
 }
 
-int luaH_trysetrecord (lua_State *L, Table *t, TString *key, unsigned index,
-                       TValue *value) {
+luaAT_entry(, int, luaH_trysetrecord,
+    (lua_State *L, Table *t, TString *key, unsigned index, TValue *value),
+    (L, t, key, index, value)) {
   LuaRecordShape keys;
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
     return 0;
@@ -6431,8 +6432,9 @@ lua_CFunction luaH_readlightindex (lua_State *L, Udata *object, unsigned *hint) 
   return function;
 }
 
-int luaH_readshortstr (global_State *g, lua_State *L, Table *table, TString *key,
-                       TValue *result) {
+luaAT_entry(, int, luaH_readshortstr,
+    (global_State *g, lua_State *L, Table *table, TString *key, TValue *result),
+    (g, L, table, key, result)) {
   lu_byte tag;
   uint64_t sequence;
   if (!readshortslot(g, L, table, key, result, &tag, &sequence, NULL)) return 0;
@@ -6667,8 +6669,8 @@ static lu_byte __attribute__((noinline)) getrooted (lua_State *L, Table *table,
 
 /* A miss completes indexing if the same view also has no metatable.
 ** An unresolved miss must leave the key intact if it aliases the result. */
-static lu_byte finishsharedread (lua_State *L, Table *t, TValue *res,
-                                   lu_byte tag, uint64_t sequence) {
+l_sinline LUA_ARM_INLINE lu_byte finishsharedread (
+    lua_State *L, Table *t, TValue *res, lu_byte tag, uint64_t sequence) {
   if (!tagisempty(tag)) {
     luaC_tracevalue(L, res);
     return tag;
@@ -6761,8 +6763,9 @@ static int __attribute__((noinline)) readsharedinthash (
   return 1;
 }
 
-int luaH_trygetsharedint (lua_State *L, Table *t, lua_Integer key, TValue *res,
-                           lu_byte *tag) {
+luaAT_entry(, int, luaH_trygetsharedint,
+    (lua_State *L, Table *t, lua_Integer key, TValue *res, lu_byte *tag),
+    (L, t, key, res, tag)) {
   uint64_t sequence;
   Value *array;
   unsigned index;

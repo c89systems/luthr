@@ -30,7 +30,8 @@ l_sinline void packrecordfield (Table *table, Value *payload, unsigned index,
 /* The owner is still the only mutator. During tracing leave record fields
 ** intact for any scanner that sampled them. Packing an integer array keeps
 ** its tag lane free of references for both layouts. */
-static int shareleaf (lua_State *L, Table *table) {
+luaAT_entry(static, int, shareleaf,
+    (lua_State *L, Table *table), (L, table)) {
   enum { LEAF_SLOTS = 4 };
   Node *nodes = table->node;
   LuaRecordShape keys = luaH_recordshape(nodes);
