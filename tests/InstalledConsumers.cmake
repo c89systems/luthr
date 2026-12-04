@@ -1,9 +1,4 @@
 function(configure_consumer consumer_build result output)
-  set(pkg_config_cache "")
-  if(DEFINED fixture_pkg_config_args)
-    # Keep the entire argument list in one -D option.
-    string(REPLACE ";" "\\;" pkg_config_cache "-DPKG_CONFIG_ARGN:STRING=${fixture_pkg_config_args}")
-  endif()
   execute_process(COMMAND "${CMAKE_COMMAND}" -E env
     ${ARGN}
     PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR=
@@ -14,7 +9,6 @@ function(configure_consumer consumer_build result output)
     "-DCMAKE_BUILD_TYPE=${config}" "-DCMAKE_PREFIX_PATH=${sdk_dir}"
     "-DCMAKE_FIND_ROOT_PATH=${sdk_dir}"
     "-DLUTHR_SOURCE_DIR=${source_dir}"
-    ${pkg_config_cache}
     RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE log)
   set(${result} "${status}" PARENT_SCOPE)
   set(${output} "${log}" PARENT_SCOPE)
@@ -48,10 +42,18 @@ if(check_fallback)
   set(competing_root "${fallback}/package-root")
   set(fallback_build "${fallback}/build")
   file(MAKE_DIRECTORY "${fallback}/bin" "${fallback}/share/pkgconfig" "${competing_root}/bin")
-  # Require two probe arguments and pass the original host arguments through.
-  set(fixture_pkg_config_args "--luthr-fixture;argument with spaces\; and a semicolon;${host_PKG_CONFIG_ARGN}")
-  file(WRITE "${fallback_tool}" [=[#!/bin/sh
-if [ "$1" != "--luthr-fixture" ] || [ "$2" != "argument with spaces; and a semicolon" ]; then
+  # Replay argv in the launcher so a CMake -D value cannot trim whitespace.
+  set(fixture_pkg_config_args "--luthr-fixture;argument with spaces\; and a 'quote' ")
+  if(NOT "${host_PKG_CONFIG_ARGN}" STREQUAL "")
+    string(APPEND fixture_pkg_config_args ";${host_PKG_CONFIG_ARGN}")
+  endif()
+  set(quoted_args "")
+  foreach(arg ${fixture_pkg_config_args})
+    string(REPLACE "'" "'\\''" quoted_arg "${arg}")
+    string(APPEND quoted_args " '${quoted_arg}'")
+  endforeach()
+  file(WRITE "${fallback_tool}" "#!/bin/sh\nset --${quoted_args} \"$@\"\n" [=[
+if [ "$1" != "--luthr-fixture" ] || [ "$2" != "argument with spaces; and a 'quote' " ]; then
   printf '%s\n' 'The pkg-config fixture arguments were lost or split' >&2
   exit 1
 fi
