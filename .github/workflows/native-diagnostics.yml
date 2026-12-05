@@ -1,0 +1,137 @@
+name: Full runtime diagnostics
+
+on:
+  push:
+    branches: [feature/luthr]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    uses: ./.github/workflows/linux-diagnostics.yml
+
+  darwin:
+    name: Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      BUILD_DIR: build/arm64-apple-darwin/release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select native tools
+        run: |
+          brew install bash ninja pkgconf readline
+          printf '%s\n' "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+          printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          printf 'LUTHR_REFERENCE_READLINE=%s/lib/libreadline.dylib\n' \
+            "$(brew --prefix readline)" >> "$GITHUB_ENV"
+
+      - name: Build native diagnostic binaries
+        id: build
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sw_vers
+          xcrun --sdk macosx clang --version
+          make prepare TARGET=arm64-apple-darwin
+          make build TARGET=arm64-apple-darwin CONFIG=release JOBS=3 PERFORMANCE_GATE=ON
+
+      - name: Run correctness and relocated SDK checks
+        run: |
+          ctest --test-dir "$BUILD_DIR" -LE '^performance_gate$' \
+            --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
+            --output-junit "$PWD/$BUILD_DIR/correctness.xml"
+
+      - name: Run upstream and multicore performance gates
+        id: performance
+        run: |
+          ctest --test-dir "$BUILD_DIR" -L '^performance_gate$' \
+            --parallel 1 --stop-on-failure --verbose --no-tests=error \
+            --output-junit "$PWD/$BUILD_DIR/performance.xml"
+
+      - name: Sample Lua workloads that miss the upstream gate
+        if: ${{ !cancelled() && steps.performance.outcome == 'failure' }}
+        run: |
+          report="$BUILD_DIR/benchmarks/performance-gate/lua/summary.csv"
+          [[ -s "$report" ]] || exit 0
+          profile_dir="$BUILD_DIR/profiles"
+          mkdir -p "$profile_dir"
+          profile_failed=0
+          while IFS=, read -r workload collector repetitions; do
+            for runtime in upstream luthr; do
+              "$BUILD_DIR/tests/e2e/benchmark_$runtime" tests/e2e/benchmark.lua \
+                "$BUILD_DIR/tests/e2e" "$workload" "$collector" 1 0 1 "$repetitions" &
+              benchmark_pid=$!
+              /usr/bin/sample "$benchmark_pid" 3 1 \
+                -file "$profile_dir/$workload-$collector-$runtime.txt" || profile_failed=1
+              wait "$benchmark_pid" || profile_failed=1
+            done
+          done < <(LC_ALL=C awk -F, '
+            NR > 1 && NF == 10 && $10 + 0 >= 1.25 {
+              wall = $8 < $9 ? $8 : $9
+              count = wall > 0 ? int(5e9 / wall * $3) + 1 : 1
+              if (count > 4096) count = 4096
+              printf "%s,%s,%d\n", $1, $2, count
+            }
+          ' "$report")
+          exit "$profile_failed"
+
+      - name: Sample applications that miss the upstream gate
+        if: ${{ !cancelled() && steps.performance.outcome == 'failure' }}
+        run: |
+          report="$BUILD_DIR/benchmarks/performance-gate/apps/summary.csv"
+          [[ -s "$report" ]] || exit 0
+          profile_dir="$BUILD_DIR/profiles"
+          mkdir -p "$profile_dir"
+          profile_failed=0
+          while IFS=, read -r workload collector tasks iterations samples; do
+            for runtime in upstream embedded luthr; do
+              "$BUILD_DIR/tests/e2e/scheduled_$runtime" "tests/e2e/apps/$workload.lua" \
+                "$workload" "$collector" 1 0 "$tasks" "$iterations" "$samples" 0 0 \
+                default-allocator hash-seed=0 > /dev/null &
+              benchmark_pid=$!
+              /usr/bin/sample "$benchmark_pid" 3 1 \
+                -file "$profile_dir/app-$workload-$collector-$runtime.txt" || profile_failed=1
+              wait "$benchmark_pid" || profile_failed=1
+            done
+          done < <(LC_ALL=C awk -F, '
+            NR > 1 && $4 == 1 && $5 == 0 && $8 == 0 {
+              key = $2 SUBSEP $3
+              if ($12 > 0 && (!wall[key] || $12 < wall[key])) wall[key] = $12
+              if ($1 == "luthr" && $(NF - 3) + 0 >= 1.25 && wall[key]) {
+                count = int(5e9 / wall[key]) + 1
+                if (count > 1000) count = 1000
+                printf "%s,%s,%d,%d,%d\n", $2, $3, $6, $7, count
+              }
+            }
+          ' "$report")
+          exit "$profile_failed"
+
+      - name: Preserve diagnostic results
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-${{ github.sha }}
+          path: |
+            ${{ env.BUILD_DIR }}/correctness.xml
+            ${{ env.BUILD_DIR }}/performance.xml
+            ${{ env.BUILD_DIR }}/benchmarks/performance-gate
+            ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
+            ${{ env.BUILD_DIR }}/profiles/*.txt
+          if-no-files-found: error
+          retention-days: 7

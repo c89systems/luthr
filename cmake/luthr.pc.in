@@ -1,0 +1,14 @@
+prefix=${pcfiledir}/@luthr_pkgconfig_prefix@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+target=@LUTHR_TARGET@
+lua_version=5.5.1
+compatible_since=@LUTHR_COMPATIBLE_SINCE@
+
+Name: luthr
+Description: Lua runtime and strict C89 embedding interfaces
+Version: @PROJECT_VERSION@
+Libs: -L"${libdir}" -lluthr
+Libs.private: @luthr_pc_private@
+Cflags: -I"${includedir}"

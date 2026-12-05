@@ -1,0 +1,9 @@
+CompileFlags:
+  CompilationDatabase: build/debug
+Documentation:
+  CommentFormat: Markdown
+---
+If:
+  PathMatch: (dist|build|\.cache)/.*
+Index:
+  Background: Skip

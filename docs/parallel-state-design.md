@@ -1,0 +1,85 @@
+# Luthr runtime architecture
+
+Luthr runs Lua coroutines concurrently over one heap. The scheduler
+multiplexes tasks across OS threads, and the VM coordinates object access,
+collector participation, and native reentry through explicit ownership
+boundaries. [Runtime specification](coroutine-multiplexing-concept.md)
+
+## Ownership
+
+| Owner | State and responsibility |
+| --- | --- |
+| VM | Shared object identity, interned strings, prototypes, lifecycle, and collector phases |
+| Execution slot | Managed admission, local runnable work, allocation caches, and publication bookkeeping |
+| Task | Coroutine frames, roots, policy, cancellation, errors, outcomes, and wait registrations |
+| Shared object or cell | Mutable contents, storage versions, and access synchronization |
+| Carrier | Physical stack, live C activations, and pinned native resources |
+
+A state gate coordinates managed execution and short stack API admissions for
+one Lua thread. An admitted task retains exclusive execution of its own
+coroutine. Shared table reads validate versions and use storage that remains
+live through the admission. Layout changes and conflicts enter the relevant
+object's slow path. Weak-reference reads account for the collector's phase.
+
+A published Lua closure uses stable upvalue cells for mutable bindings. An
+open binding can identify its owner register with a stack offset. The VM routes
+captured register reads and writes through cell-aware paths where needed.
+Debug operations, closing, and upvalue joining use the same binding protocol.
+Root publication retains the cells and live operands across stack movement
+and suspension.
+
+## Scheduling and native execution
+
+Carriers draw tasks from slot-local queues and steal runnable work from peers.
+Safepoints serve fairness, collector requests, cancellation, and instruction
+budgets. Park and wake operations coordinate readiness with context
+publication. A resumed task carries its state and ownership to the selected
+carrier.
+
+Native admission is bounded separately from managed slots. The runtime
+publishes the arguments and roots of an eligible C call before releasing
+managed capacity. Another carrier can then run Lua in that slot while the
+original carrier remains in C. Lua API reentry uses a bounded stack claim or
+reacquires managed ownership according to the operation. Explicit pins keep a
+native resource's create, use, and close operations on the same carrier.
+
+The native entry protocol preserves stack bounds and protected error handling.
+Registered foreign calls enter through their own callback scope. Revocation
+closes admission, and entered calls retain their context until they unwind.
+The scheduler reports task completion through an event descriptor on Linux
+and a nonblocking pipe on macOS. [Embedding and execution policy](embedding-policy.md)
+
+## Allocation and garbage collection
+
+Owner-local caches allocate from pages and batch remote returns. A first
+remote return keeps its page live until the notice is claimed. Reclamation
+processes bounded page batches and retires storage once readers and owners
+have released it. The public allocator accounts for the physical backing
+storage, including pooled pages.
+
+The collector uses concurrent mark-and-sweep in incremental and generational
+modes. Pointer barriers publish gray objects to tracing queues. Bounded
+marking and sweeping slices can run alongside application workers, with
+allocation assists when pressure requires them. Safepoint handshakes
+coordinate root snapshots, phase changes, weak processing, and safe
+reclamation. Full and emergency collections drain outstanding collector work.
+
+Major marking uses rotating stamps. Young marking has separate state and
+uses remembered references from older objects. Sweep workers classify
+disjoint batches. Logical retirement and physical destruction have distinct
+lifetimes, so readers can complete with retained storage. Finalizers enter
+protected execution after the relevant collector boundary.
+
+## VM and code generation
+
+The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
+specializations combine operations or run guarded batches while preserving
+their original instruction locations for hooks, errors, and fallback.
+
+On x86_64 Linux the JIT emits machine code for eligible loops and callback
+bodies. Linux AArch64 emits native code for eligible call bodies and call loops
+and batches guarded numeric loops through the portable executor. ARMhf uses
+portable numeric and callback execution. Apple Silicon uses portable
+specializations including floating-point loop plans and guarded callback
+traces. Guarded execution returns to the interpreter when types, binding
+identity, or runtime admission require the general path.

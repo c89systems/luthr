@@ -1,0 +1,569 @@
+# The pristine reference is Lua itself, never a downstream stack dependency.
+include("${PROJECT_SOURCE_DIR}/cmake/LuaReference.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${reference_archive}" "${suite_archive}")
+set(reference_dir "${CMAKE_CURRENT_BINARY_DIR}/upstream/lua-5.5.1/src")
+if(NOT EXISTS "${reference_dir}/lua.h")
+  file(ARCHIVE_EXTRACT INPUT "${reference_archive}"
+    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/upstream")
+  file(GLOB reference_inputs "${reference_dir}/*.c" "${reference_dir}/*.h")
+  file(TOUCH ${reference_inputs})
+endif()
+file(GLOB reference_sources CONFIGURE_DEPENDS "${reference_dir}/*.c")
+list(REMOVE_ITEM reference_sources "${reference_dir}/lua.c" "${reference_dir}/luac.c")
+if(luthr_time_define)
+  set_source_files_properties("${reference_dir}/loslib.c" PROPERTIES
+    COMPILE_DEFINITIONS "${luthr_time_define}")
+endif()
+add_library(upstream_lua_objects OBJECT ${reference_sources})
+set_target_properties(upstream_lua_objects PROPERTIES
+  C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(upstream_lua_objects PRIVATE ${luthr_os_define})
+target_include_directories(upstream_lua_objects PUBLIC "${reference_dir}")
+target_link_libraries(upstream_lua_objects PUBLIC ${luthr_system_libs})
+# Match Luthr's linkage for timings. The upstream tools also use the objects
+# directly so luac can call private Lua functions.
+add_library(upstream_lua_reference SHARED)
+target_link_libraries(upstream_lua_reference PUBLIC upstream_lua_objects)
+luthr_test_program(upstream_lua "${reference_dir}/lua.c")
+luthr_test_program(upstream_luac "${reference_dir}/luac.c")
+foreach(program IN ITEMS upstream_lua upstream_luac)
+  set_target_properties(${program} PROPERTIES C_STANDARD 99)
+  target_compile_definitions(${program} PRIVATE ${luthr_os_define})
+  target_link_libraries(${program} PRIVATE upstream_lua_objects)
+endforeach()
+if(APPLE)
+  set(LUTHR_REFERENCE_READLINE "$ENV{LUTHR_REFERENCE_READLINE}" CACHE FILEPATH
+    "GNU Readline dylib used by the pristine Lua test executable")
+  if(LUTHR_REFERENCE_READLINE)
+    if(NOT EXISTS "${LUTHR_REFERENCE_READLINE}")
+      message(FATAL_ERROR "Reference Readline library not found: ${LUTHR_REFERENCE_READLINE}")
+    endif()
+    target_compile_definitions(upstream_lua PRIVATE
+      LUA_READLINELIB="${LUTHR_REFERENCE_READLINE}")
+  else()
+    target_compile_definitions(upstream_lua PRIVATE LUA_READLINELIB="libreadline.dylib")
+  endif()
+endif()
+
+if(APPLE)
+  set(export_dynamic "LINKER:-export_dynamic")
+else()
+  set(export_dynamic "LINKER:--export-dynamic")
+endif()
+target_link_options(upstream_lua PRIVATE "${export_dynamic}")
+if(LUTHR_TARGET MATCHES "-linux-gnu$")
+  # glibc's clone3 fallback can leave ENOSYS alongside a valid wait status.
+  # Adapt the reference CLI used by the compatibility suite. The benchmark
+  # reference library and the vendored Lua sources remain pristine.
+  target_sources(upstream_lua PRIVATE reference_process_status.c)
+  target_link_options(upstream_lua PRIVATE "LINKER:--wrap=system")
+endif()
+
+foreach(runtime IN ITEMS upstream luthr)
+  luthr_test_program(benchmark_${runtime} benchmark_host.c)
+  set_target_properties(benchmark_${runtime} PROPERTIES C_STANDARD 99)
+  target_compile_options(benchmark_${runtime} PRIVATE -Wall -Wextra -Werror)
+  target_include_directories(benchmark_${runtime} BEFORE PRIVATE "${reference_dir}")
+  target_link_options(benchmark_${runtime} PRIVATE "${export_dynamic}")
+  if(runtime STREQUAL "upstream")
+    target_link_libraries(benchmark_${runtime} PRIVATE upstream_lua_reference)
+  else()
+    target_link_libraries(benchmark_${runtime} PRIVATE luthr_shared)
+  endif()
+endforeach()
+
+foreach(runtime IN ITEMS upstream luthr)
+  luthr_test_program(parallel_${runtime} parallel.c)
+  target_sources(parallel_${runtime} PRIVATE "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
+  set_target_properties(parallel_${runtime} PROPERTIES C_STANDARD 99)
+  target_compile_options(parallel_${runtime} PRIVATE -Wall -Wextra -Werror)
+  target_include_directories(parallel_${runtime} BEFORE PRIVATE "${reference_dir}")
+  target_link_libraries(parallel_${runtime} PRIVATE Threads::Threads)
+  if(runtime STREQUAL "upstream")
+    target_link_libraries(parallel_${runtime} PRIVATE upstream_lua_reference)
+    set(workers 1)
+  else()
+    target_compile_definitions(parallel_${runtime} PRIVATE LUTHR_BENCH_SHARED_VM)
+    target_link_libraries(parallel_${runtime} PRIVATE luthr_shared)
+    set(workers 2)
+  endif()
+  foreach(workload IN ITEMS integers independent_tables shared_table shared_hash shared_growth shared_reads closures allocation_gc)
+    foreach(collector IN ITEMS incremental generational)
+      add_test(NAME lua_parallel_${runtime}_${workload}_${collector}
+        COMMAND parallel_${runtime} "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+          "${workload}" "${collector}" "${workers}" 8 256 2 1)
+      set_tests_properties(lua_parallel_${runtime}_${workload}_${collector}
+        PROPERTIES LABELS "runtime;benchmark;memcheck" TIMEOUT 30)
+      if(runtime STREQUAL "luthr")
+        set_property(TEST lua_parallel_${runtime}_${workload}_${collector}
+          APPEND PROPERTY LABELS parallel)
+      endif()
+    endforeach()
+  endforeach()
+endforeach()
+
+set(callback_workloads lua_callback native_callbacks native_callbacks_local native_direct
+  native_direct_local native_leaf native_stack native_identity
+  native_scalar native_scalar_direct native_protected native_records native_streaming)
+set(scheduled_workloads integers wrapped_yields independent_tables small_shared_arrays mixed_records shared_table shared_hash
+  shared_growth shared_array_growth shared_sparse_growth shared_isolated_growth shared_reads shared_named_reads closures chunk_loads
+  allocation_gc ${callback_workloads})
+foreach(runtime IN ITEMS upstream luthr embedded)
+  luthr_test_program(scheduled_${runtime} scheduled.c)
+  target_sources(scheduled_${runtime} PRIVATE native.c "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
+  set_target_properties(scheduled_${runtime} PROPERTIES C_STANDARD 99)
+  target_compile_options(scheduled_${runtime} PRIVATE -Wall -Wextra -Werror)
+  target_include_directories(scheduled_${runtime} BEFORE PRIVATE "${reference_dir}")
+  if(runtime STREQUAL "luthr")
+    target_compile_definitions(scheduled_${runtime} PRIVATE LUTHR_BENCH_SCHEDULER)
+    target_link_libraries(scheduled_${runtime} PRIVATE luthr_shared)
+    set(scheduled_slots 2)
+    set(scheduled_native 1)
+  else()
+    set(scheduled_slots 1)
+    set(scheduled_native 0)
+    if(runtime STREQUAL "upstream")
+      target_link_options(scheduled_${runtime} PRIVATE "${export_dynamic}")
+      target_link_libraries(scheduled_${runtime} PRIVATE upstream_lua_reference)
+    else()
+      target_link_libraries(scheduled_${runtime} PRIVATE luthr_shared)
+    endif()
+  endif()
+  set(workloads "${scheduled_workloads}")
+  if(runtime STREQUAL "embedded")
+    set(workloads mixed_records ${callback_workloads})
+  endif()
+  foreach(workload IN LISTS workloads)
+    foreach(collector IN ITEMS incremental generational)
+      add_test(NAME lua_scheduled_${runtime}_${workload}_${collector}
+        COMMAND scheduled_${runtime} "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+          "${workload}" "${collector}" "${scheduled_slots}" "${scheduled_native}"
+          8 256 2 1 1000)
+      set_tests_properties(lua_scheduled_${runtime}_${workload}_${collector}
+        PROPERTIES LABELS "runtime;benchmark;memcheck" TIMEOUT 30)
+      if(runtime STREQUAL "luthr")
+        set_property(TEST lua_scheduled_${runtime}_${workload}_${collector}
+          APPEND PROPERTY LABELS parallel)
+      endif()
+    endforeach()
+  endforeach()
+endforeach()
+
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_luthr_shared_array_blocks_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_array_growth "${collector}" 4 4 8 4096 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_array_blocks_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
+  add_test(NAME lua_scheduled_luthr_shared_sparse_pages_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_sparse_growth "${collector}" 4 4 8 16000 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_sparse_pages_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
+  add_test(NAME lua_scheduled_luthr_shared_isolated_ranges_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      shared_isolated_growth "${collector}" 4 4 8 8192 3 1 0
+      default-allocator hash-seed=38407)
+  set_tests_properties(lua_scheduled_luthr_shared_isolated_ranges_${collector}
+    PROPERTIES LABELS "runtime;parallel" TIMEOUT 30)
+endforeach()
+
+foreach(runtime IN ITEMS upstream luthr)
+  foreach(collector IN ITEMS incremental generational)
+    if(runtime STREQUAL "upstream")
+      set(finalizer_slots 1)
+      set(finalizer_native 0)
+    else()
+      set(finalizer_slots 4)
+      set(finalizer_native 4)
+    endif()
+    add_test(NAME lua_scheduled_${runtime}_finalizer_order_${collector}
+      COMMAND scheduled_${runtime} "${CMAKE_CURRENT_SOURCE_DIR}/finalizers.lua"
+        native_finalizer_order "${collector}" "${finalizer_slots}"
+        "${finalizer_native}" 1 129 2 0 0)
+    set_tests_properties(lua_scheduled_${runtime}_finalizer_order_${collector}
+      PROPERTIES LABELS "runtime;memcheck" TIMEOUT 30)
+  endforeach()
+endforeach()
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_task_finalizers_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/finalizers.lua"
+      native_task_finalizers "${collector}" 4 4 8 1536 2 0 0)
+  set_tests_properties(lua_scheduled_task_finalizers_${collector}
+    PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
+  add_test(NAME lua_scheduled_finalizer_blocked_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/finalizers.lua"
+      native_finalizer_blocked "${collector}" 2 2 2 1024 2 0 0)
+  set_tests_properties(lua_scheduled_finalizer_blocked_${collector}
+    PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
+endforeach()
+
+add_test(NAME lua_scheduled_pattern_iterator COMMAND scheduled_luthr
+  "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" pattern_iterator generational 4 4
+  8 30000 4 1 0 default-allocator hash-seed=38407)
+set_tests_properties(lua_scheduled_pattern_iterator PROPERTIES
+  LABELS "runtime;parallel" TIMEOUT 90)
+
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_short_strings_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/short_strings.lua"
+      short_strings "${collector}" 4 0 8 1536 2 1 0)
+  set_tests_properties(lua_scheduled_short_strings_${collector} PROPERTIES
+    LABELS "runtime;parallel;memcheck" TIMEOUT 60)
+  foreach(slots IN ITEMS 1 4)
+    add_test(NAME lua_scheduled_retained_chain_${collector}_${slots}
+      COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+        retained_chain "${collector}" "${slots}" 1 4 65000 2 1 0)
+    set_tests_properties(lua_scheduled_retained_chain_${collector}_${slots}
+      PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 90)
+  endforeach()
+  add_test(NAME lua_scheduled_nursery_cap_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      independent_tables "${collector}" 8 0 32 18000 2 1 0)
+  set_tests_properties(lua_scheduled_nursery_cap_${collector}
+    PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 90)
+  add_test(NAME lua_scheduled_array_records_${collector}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+      array_records "${collector}" 4 0 8 2000 2 1 0)
+  set_tests_properties(lua_scheduled_array_records_${collector}
+    PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
+endforeach()
+
+# Keep the emulator and its options in one CMake -D argument when expanding
+# the benchmark argument lists into commands.
+string(REPLACE ";" "\\;" benchmark_runner "${CMAKE_CROSSCOMPILING_EMULATOR}")
+set(scheduled_arguments
+  "-Dupstream=$<TARGET_FILE:scheduled_upstream>" "-Dluthr=$<TARGET_FILE:scheduled_luthr>"
+  "-Dembedded=$<TARGET_FILE:scheduled_embedded>"
+  "-Dlibrary=$<TARGET_FILE:luthr_shared>" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
+  "-Dsanitizer=${LUTHR_THREAD_SANITIZER}"
+  "-Drunner=${benchmark_runner}"
+  "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+
+# Diagnostic executables share the exact production objects. Linker wrapping
+# adds invocation-local counters only to the probe; the static control exposes
+# measurement overhead without changing collector algorithms or public APIs.
+if(NOT APPLE)
+foreach(mode IN ITEMS control profile)
+  luthr_test_program(scheduled_gc_${mode} scheduled.c)
+  target_sources(scheduled_gc_${mode} PRIVATE native.c "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
+  set_target_properties(scheduled_gc_${mode} PROPERTIES C_STANDARD 99)
+  target_compile_options(scheduled_gc_${mode} PRIVATE -Wall -Wextra -Werror)
+  target_compile_definitions(scheduled_gc_${mode} PRIVATE LUTHR_BENCH_SCHEDULER)
+  target_link_options(scheduled_gc_${mode} PRIVATE -Wl,--export-dynamic)
+  target_link_libraries(scheduled_gc_${mode} PRIVATE luthr_static)
+endforeach()
+target_sources(scheduled_gc_profile PRIVATE gc_probe.c)
+target_compile_definitions(scheduled_gc_profile PRIVATE LUTHR_BENCH_GC_PROBE)
+luthr_test_program(gc_handoff_probe_test gc_handoff_probe.c)
+target_sources(gc_handoff_probe_test PRIVATE gc_probe.c)
+set_target_properties(gc_handoff_probe_test PROPERTIES C_STANDARD 99)
+target_compile_options(gc_handoff_probe_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(gc_handoff_probe_test PRIVATE luthr_static)
+foreach(symbol IN ITEMS luaW_stop luaW_start luaW_heapenter luaW_collectenter luaW_trycollectenter luaW_heapleave
+    luaAL_realloc
+    luaC_step luaC_userstep luaC_fullgc luaC_syncbarrier luaC_publish luaC_drainbarriers luaC_reclaim
+    luaM_reclaimpages luaQ_wait luaQ_waitcarrier luaC_assistreclaim luaW_waitcollector luaCT_pause
+    luaC_tracebatch luaC_scantrace luaC_assisttrace luaC_polltrace luaC_snapshot luaC_checksnapshot luaC_finishtrace
+    luaC_sweepbatch luaC_sweeppayload luaSC_collectidle luaC_scansweep luaC_pollsweep luaC_assistsweep
+    luaC_runfinalizers luaQ_wake)
+  target_link_options(scheduled_gc_profile PRIVATE "-Wl,--wrap=${symbol}")
+  target_link_options(gc_handoff_probe_test PRIVATE "-Wl,--wrap=${symbol}")
+endforeach()
+add_test(NAME gc_handoff_probe COMMAND gc_handoff_probe_test)
+set_tests_properties(gc_handoff_probe PROPERTIES
+  LABELS "runtime;benchmark;parallel;memcheck;gc_profile" TIMEOUT 15)
+set(gc_arguments
+  "-Dupstream=$<TARGET_FILE:scheduled_upstream>" "-Dshared=$<TARGET_FILE:scheduled_luthr>"
+  "-Dcontrol=$<TARGET_FILE:scheduled_gc_control>" "-Dprofile=$<TARGET_FILE:scheduled_gc_profile>"
+  "-Dlibrary=$<TARGET_FILE:luthr_static>" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
+  "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+add_custom_target(benchmark_gc
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${gc_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/gc"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkGc.cmake"
+  DEPENDS scheduled_upstream scheduled_luthr scheduled_gc_control scheduled_gc_profile
+  VERBATIM USES_TERMINAL)
+add_test(NAME lua_gc_probe_smoke COMMAND "${CMAKE_COMMAND}" ${gc_arguments}
+  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=16 "-Dlevels=1;2"
+  "-Dnative_fixture=$<TARGET_FILE:compat_fixture>"
+  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/gc-probe-smoke"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/GcProbeSmoke.cmake")
+set_tests_properties(lua_gc_probe_smoke PROPERTIES
+  LABELS "runtime;benchmark;parallel;gc_profile" TIMEOUT 120)
+foreach(collector IN ITEMS incremental generational)
+  foreach(mode IN ITEMS running stopped)
+    set(extra)
+    if(mode STREQUAL "stopped")
+      set(extra stopped)
+    endif()
+    add_test(NAME gc_probe_${collector}_${mode} COMMAND scheduled_gc_profile
+      "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" independent_tables
+      "${collector}" 2 1 8 4096 1 0 0 ${extra})
+    set_tests_properties(gc_probe_${collector}_${mode} PROPERTIES
+      LABELS "runtime;benchmark;parallel;memcheck;gc_profile" TIMEOUT 30)
+  endforeach()
+endforeach()
+add_test(NAME gc_probe_fanout COMMAND scheduled_gc_profile
+  "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" independent_tables
+  incremental 8 1 32 5000 1 0 0)
+set_tests_properties(gc_probe_fanout PROPERTIES
+  LABELS "runtime;benchmark;parallel;memcheck;gc_profile" TIMEOUT 30)
+add_test(NAME gc_allocation_bound COMMAND "${CMAKE_COMMAND}"
+  "-Dprogram=$<TARGET_FILE:scheduled_gc_control>"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/GcAllocationBound.cmake")
+set_tests_properties(gc_allocation_bound PROPERTIES
+  LABELS "runtime;parallel;benchmark" TIMEOUT 120)
+add_test(NAME gc_allocation_bound_extended COMMAND "${CMAKE_COMMAND}"
+  "-Dprogram=$<TARGET_FILE:scheduled_gc_control>"
+  "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" -Diterations=80000
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/GcAllocationBound.cmake")
+set_tests_properties(gc_allocation_bound_extended PROPERTIES
+  LABELS "runtime;parallel;benchmark" TIMEOUT 120)
+add_test(NAME gc_serial_mixed_records_pacing COMMAND "${CMAKE_COMMAND}"
+  "-Dprogram=$<TARGET_FILE:scheduled_gc_profile>"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/GcSerialPacing.cmake")
+set_tests_properties(gc_serial_mixed_records_pacing PROPERTIES
+  LABELS "runtime;parallel;benchmark" TIMEOUT 120)
+endif()
+add_custom_target(benchmark_scheduler
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${scheduled_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/scheduler"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
+  DEPENDS scheduled_upstream scheduled_luthr scheduled_embedded VERBATIM USES_TERMINAL)
+add_custom_target(benchmark_native
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${scheduled_arguments} -Dnative_module=lonejson
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/native"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
+  DEPENDS scheduled_upstream scheduled_luthr scheduled_embedded VERBATIM USES_TERMINAL)
+add_custom_target(benchmark_pslog
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${scheduled_arguments} -Dnative_module=pslog
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/pslog"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
+  DEPENDS scheduled_upstream scheduled_luthr scheduled_embedded VERBATIM USES_TERMINAL)
+add_test(NAME lua_scheduled_smoke COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
+  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=2048 -Ddelay_us=1000 -Dhash_seed=21 "-Dlevels=1;2;0"
+  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/scheduled-smoke"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduledSmoke.cmake")
+add_test(NAME lua_scheduled_arguments COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
+  "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/scheduled-errors"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduledArguments.cmake")
+set_tests_properties(lua_scheduled_smoke lua_scheduled_arguments
+  PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
+if(CMAKE_CROSSCOMPILING_EMULATOR OR LUTHR_TARGET MATCHES "^armhf-")
+  # This smoke check starts hundreds of guest benchmark processes.
+  set_tests_properties(lua_scheduled_smoke PROPERTIES TIMEOUT 180)
+endif()
+
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_scheduled_short_string_identity_${collector} COMMAND scheduled_luthr
+    "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" short_string_identity
+    "${collector}" 4 4 8 1024 1 0 0 default-allocator hash-seed=21)
+  set_tests_properties(lua_scheduled_short_string_identity_${collector}
+    PROPERTIES LABELS "runtime;compatibility;parallel;memcheck" TIMEOUT 60)
+  add_test(NAME lua_scheduled_short_string_resize_${collector} COMMAND scheduled_luthr
+    "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" short_string_identity
+    "${collector}" 4 4 8 4096 1 0 0 default-allocator stopped hash-seed=21)
+  set_tests_properties(lua_scheduled_short_string_resize_${collector}
+    PROPERTIES LABELS "runtime;compatibility;parallel;memcheck" TIMEOUT 60)
+  add_test(NAME lua_scheduled_calendar_${collector} COMMAND scheduled_luthr
+    "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" calendar_records
+    "${collector}" 4 4 8 2048 1 0 0 default-allocator hash-seed=21)
+  set_tests_properties(lua_scheduled_calendar_${collector}
+    PROPERTIES LABELS "runtime;compatibility;parallel;memcheck" TIMEOUT 60)
+  foreach(workload IN ITEMS protected_scalar protected_state)
+    set(test lua_scheduled_${workload}_${collector})
+    add_test(NAME ${test} COMMAND scheduled_luthr
+      "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" "${workload}"
+      "${collector}" 4 4 8 2048 1 0 0 default-allocator hash-seed=21)
+    set_tests_properties(${test}
+      PROPERTIES LABELS "runtime;compatibility;parallel;memcheck" TIMEOUT 60)
+  endforeach()
+endforeach()
+
+set(parallel_arguments
+  "-Dupstream=$<TARGET_FILE:parallel_upstream>" "-Dluthr=$<TARGET_FILE:parallel_luthr>"
+  "-Dlibrary=$<TARGET_FILE:luthr_shared>" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
+  "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+add_custom_target(benchmark_parallel
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${parallel_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/parallel"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkParallel.cmake"
+  DEPENDS parallel_upstream parallel_luthr VERBATIM USES_TERMINAL)
+add_test(NAME lua_parallel_benchmark_smoke COMMAND "${CMAKE_COMMAND}" ${parallel_arguments}
+  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=2048 "-Dlevels=1;2"
+  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/parallel-smoke"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkParallelSmoke.cmake")
+add_test(NAME lua_parallel_arguments COMMAND "${CMAKE_COMMAND}" ${parallel_arguments}
+  "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/parallel-errors"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkArguments.cmake")
+set_tests_properties(lua_parallel_benchmark_smoke lua_parallel_arguments
+  PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
+
+add_library(compat_fixture MODULE native.c)
+set_target_properties(compat_fixture PROPERTIES PREFIX "" SUFFIX ".so" C_STANDARD 99)
+if(APPLE)
+  target_link_options(compat_fixture PRIVATE "LINKER:-undefined,dynamic_lookup")
+endif()
+target_include_directories(compat_fixture PRIVATE "${reference_dir}")
+target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
+
+set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
+if(NOT EXISTS "${suite_source}/all.lua")
+  file(ARCHIVE_EXTRACT INPUT "${suite_archive}"
+    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/official-source")
+  file(GLOB suite_native_inputs "${suite_source}/libs/*.c")
+  file(TOUCH ${suite_native_inputs})
+endif()
+set(suite_modules "${CMAKE_CURRENT_BINARY_DIR}/official-libs")
+foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
+  set(module_source "${module}")
+  if(module STREQUAL "lib2-v2")
+    set(module_source lib22)
+  endif()
+  add_library(lua_suite_${module} MODULE "${suite_source}/libs/${module_source}.c")
+  set_target_properties(lua_suite_${module} PROPERTIES PREFIX "" SUFFIX ".so" OUTPUT_NAME "${module}"
+    C_STANDARD 99 LIBRARY_OUTPUT_DIRECTORY "${suite_modules}")
+  if(APPLE)
+    target_link_options(lua_suite_${module} PRIVATE "LINKER:-undefined,dynamic_lookup")
+  endif()
+  target_include_directories(lua_suite_${module} PRIVATE "${reference_dir}")
+endforeach()
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME lua_library_string_lifetime_${collector}
+    COMMAND "${CMAKE_COMMAND}" -E env "LUA_CPATH=${suite_modules}/?.so"
+      ${CMAKE_CROSSCOMPILING_EMULATOR} "$<TARGET_FILE:luthr_test_host>" -l lib2-v2 -e
+      "collectgarbage('${collector}'); for i=1,100 do lib2.newstr(string.rep('x',100)) end; collectgarbage('collect'); keep=setmetatable({}, {__gc=function() keep_string=lib2.newstr(string.rep('y',100)) end}); assert(lib2.id())")
+  set_tests_properties(lua_library_string_lifetime_${collector} PROPERTIES
+    LABELS "runtime;compatibility;parallel" TIMEOUT 15)
+endforeach()
+foreach(runtime IN ITEMS upstream luthr)
+  if(runtime STREQUAL "upstream")
+    set(suite_runtime upstream_lua)
+  else()
+    set(suite_runtime luthr_test_host)
+  endif()
+  add_test(NAME lua_official_${runtime} COMMAND "${CMAKE_COMMAND}"
+    "-Druntime=$<TARGET_FILE:${suite_runtime}>" "-Darchive=${suite_archive}"
+    "-Dmodule_dir=${suite_modules}" "-Dtarget=${LUTHR_TARGET}"
+    "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-Dtarget_libraries=${CMAKE_SYSROOT}/lib:${CMAKE_SYSROOT}/usr/lib"
+    "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/official-${runtime}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/OfficialLua.cmake")
+  set_tests_properties(lua_official_${runtime} PROPERTIES LABELS "runtime;compatibility" TIMEOUT 900)
+endforeach()
+
+include(LuaApplications.cmake)
+foreach(application IN LISTS lua_applications)
+  foreach(runtime IN ITEMS upstream luthr)
+    set(widths 1)
+    set(labels "runtime;compatibility;application;memcheck;qemu_smoke")
+    if(runtime STREQUAL "luthr")
+      list(APPEND widths 4)
+      list(APPEND labels parallel)
+    endif()
+    foreach(width IN LISTS widths)
+      set(native 0)
+      if(runtime STREQUAL "luthr")
+        set(native "${width}")
+      endif()
+      foreach(collector IN ITEMS incremental generational)
+        set(test "lua_app_${application}_${runtime}_${width}_${collector}")
+        add_test(NAME "${test}" COMMAND scheduled_${runtime}
+          "${CMAKE_CURRENT_SOURCE_DIR}/apps/${application}.lua" "${application}"
+          "${collector}" "${width}" "${native}" 8 256 2 1 0
+          default-allocator hash-seed=21)
+        set_tests_properties("${test}" PROPERTIES LABELS "${labels}" TIMEOUT 60)
+      endforeach()
+    endforeach()
+  endforeach()
+endforeach()
+
+set(benchmark_arguments
+  "-Dupstream=$<TARGET_FILE:benchmark_upstream>" "-Dluthr=$<TARGET_FILE:benchmark_luthr>"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/benchmark.lua"
+  "-Dmodule_dir=$<TARGET_FILE_DIR:compat_fixture>"
+  "-Drunner=${benchmark_runner}"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
+  "-Dcompiler=${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+add_custom_target(benchmark_lua
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${benchmark_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/lua"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkLua.cmake"
+  DEPENDS benchmark_upstream benchmark_luthr compat_fixture
+  VERBATIM USES_TERMINAL)
+add_test(NAME lua_benchmark_smoke COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
+  -Dsamples=2 -Dwarmups=1 -Dwork_divisor=100
+  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/benchmark-smoke"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkSmoke.cmake")
+set_tests_properties(lua_benchmark_smoke PROPERTIES LABELS "runtime;compatibility" TIMEOUT 30)
+
+option(LUTHR_PERFORMANCE_GATE "Check upstream wall time and app scaling with CTest" OFF)
+if(LUTHR_PERFORMANCE_GATE)
+  add_test(NAME lua_performance_gate COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
+    -Dperformance_gate=ON
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-gate/lua"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkLua.cmake")
+  add_test(NAME lua_app_performance_gate COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
+    -Dperformance_gate=ON
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-gate/apps"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake")
+  set_tests_properties(lua_performance_gate lua_app_performance_gate
+    PROPERTIES LABELS "performance_gate" RUN_SERIAL TRUE TIMEOUT 900
+    ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+  if(CMAKE_CROSSCOMPILING_EMULATOR OR LUTHR_TARGET MATCHES "^armhf-")
+    # Guest app runs include a full warmup for each paired process.
+    set_tests_properties(lua_app_performance_gate PROPERTIES TIMEOUT 1500)
+  endif()
+endif()
+
+foreach(case IN ITEMS language native files_modules metatables diagnostics coroutine_close hooks locale coroutine_pipeline)
+  foreach(collector IN ITEMS incremental generational)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/direct")
+    add_test(NAME lua_e2e_${case}_${collector} COMMAND luthr_test_host
+      "${CMAKE_CURRENT_SOURCE_DIR}/entry.lua" "$<TARGET_FILE_DIR:compat_fixture>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/${case}.lua" "${collector}"
+      "${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/direct")
+    set_tests_properties(lua_e2e_${case}_${collector}
+      PROPERTIES LABELS "runtime;compatibility;memcheck;qemu_smoke" TIMEOUT 30)
+    add_test(NAME lua_compat_${case}_${collector} COMMAND "${CMAKE_COMMAND}"
+      "-Dupstream=$<TARGET_FILE:upstream_lua>" "-Dluthr=$<TARGET_FILE:luthr_test_host>"
+      "-Dupstream_compiler=$<TARGET_FILE:upstream_luac>"
+      "-Dluthr_compiler=$<TARGET_FILE:luthrc>" "-Dcompiler_launch=${LUTHR_COMPILER_LAUNCH}"
+      "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+      "-Dentry=${CMAKE_CURRENT_SOURCE_DIR}/entry.lua"
+      "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/${case}.lua"
+      "-Dmodule_dir=$<TARGET_FILE_DIR:compat_fixture>" "-Dcollector=${collector}"
+      "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/comparison"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/CompareLua.cmake")
+    set_tests_properties(lua_compat_${case}_${collector}
+      PROPERTIES LABELS "runtime;compatibility;qemu_smoke" TIMEOUT 30)
+  endforeach()
+endforeach()
+
+if(TARGET debug_worker_stack)
+  get_property(e2e_tests DIRECTORY PROPERTY TESTS)
+  foreach(test IN LISTS e2e_tests)
+    set_tests_properties(${test} PROPERTIES
+      ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
+  endforeach()
+endif()

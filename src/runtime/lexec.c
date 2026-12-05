@@ -1,0 +1,408 @@
+/* Private task execution transitions. See Copyright Notice in lua.h */
+#define lexec_c
+#define LUA_CORE
+#include "lprefix.h"
+#include "lapi.h"
+#include "laccess.h"
+#include "lexec.h"
+#include "lscheduler.h"
+#include "lstate.h"
+#include "ltask.h"
+#include <stdlib.h>
+
+LuaExecution *luaQ_current (void) {
+  return luaE_getnativestackcontext()->execution;
+}
+
+static void checkcarrier (LuaExecution *execution) {
+  /* A driver that ignores an accepted routing reservation must never enter
+  ** foreign code on a different carrier. This is a private driver violation. */
+  if (execution->pin_depth != 0 &&
+      !pthread_equal(execution->pinned_carrier, pthread_self())) abort();
+}
+
+int luaQ_pincarrier (LuaCarrierPin *pin) {
+  LuaExecution *execution = luaQ_current();
+  if (pin->active) return LUA_PIN_INVALID;
+  if (execution != NULL) {
+    if (execution->pin_depth == ~0u) return LUA_PIN_OVERFLOW;
+    if (execution->pin_depth != 0) {
+      if (!pthread_equal(execution->pinned_carrier, pthread_self()))
+        return LUA_PIN_INVALID;
+    }
+    else {
+      if (execution->pin_carrier == NULL || execution->unpin_carrier == NULL ||
+          !execution->pin_carrier(execution)) return LUA_PIN_UNAVAILABLE;
+      execution->pinned_carrier = pthread_self();
+    }
+    execution->pin_depth++;
+  }
+  pin->execution = execution;
+  pin->carrier = pthread_self();
+  pin->active = 1;
+  return LUA_OK;
+}
+
+int luaQ_pinowner (const LuaCarrierPin *pin) {
+  return pin->active && pin->execution == luaQ_current() &&
+         pthread_equal(pin->carrier, pthread_self());
+}
+
+int luaQ_unpincarrier (LuaCarrierPin *pin) {
+  LuaExecution *execution = luaQ_current();
+  if (!luaQ_pinowner(pin)) return LUA_PIN_INVALID;
+  if (execution != NULL) {
+    lua_assert(execution->pin_depth != 0);
+    checkcarrier(execution);
+    if (--execution->pin_depth == 0) execution->unpin_carrier(execution);
+  }
+  pin->active = 0;
+  return LUA_OK;
+}
+
+void luaQ_entermanaged (lua_State *L, LuaExecution *execution) {
+  if (execution != NULL) {
+    checkcarrier(execution);
+    if (execution->managed_depth == 0) {
+      /* Admission may park before taking the state gate. A slot already
+      ** assigned to this execution needs no scheduler entry. */
+      if (execution->scheduler != NULL) {
+        if (execution->allocation_cache == NULL) {
+          luaSC_entermanaged(execution);
+          checkcarrier(execution);
+        }
+      }
+      else if (execution->managed_enter != NULL) {
+        execution->managed_enter(execution, L);
+        checkcarrier(execution);
+      }
+    }
+    execution->managed_depth++;
+  }
+}
+
+int luaQ_tryentermanaged (LuaExecution *execution) {
+  checkcarrier(execution);
+  if (execution->managed_depth == 0) {
+    if (execution->scheduler != NULL) {
+      if (!luaSC_trymanaged(execution)) return 0;
+    }
+    else if (execution->managed_enter != NULL) return 0;
+  }
+  execution->managed_depth++;
+  return 1;
+}
+
+void luaQ_leavemanaged (LuaExecution *execution) {
+  if (execution != NULL) {
+    lua_assert(execution->managed_depth != 0);
+    if (--execution->managed_depth == 0) {
+      if (execution->scheduler != NULL) {
+        if (execution->native_depth != 0) luaSC_leavemanaged(execution);
+      }
+      else if (execution->managed_leave != NULL)
+        execution->managed_leave(execution);
+    }
+  }
+}
+
+void luaQ_beginnative (lua_State *L, LuaExecution *execution) {
+  if (execution != NULL) {
+    checkcarrier(execution);
+    /* Admission runs before the foreign activation exists. */
+    if (execution->scheduler != NULL) {
+      if (execution->native_depth == 0) {
+        LuaScheduledTask *task = execution->context;
+        if (__atomic_load_n(&task->native, __ATOMIC_RELAXED) == 0 ||
+            execution->managed_depth == 0) {
+          luaSC_enternative(task, L);
+          checkcarrier(execution);
+        }
+      }
+    }
+    else if (execution->native_enter != NULL) {
+      execution->native_enter(execution, L);
+      checkcarrier(execution);
+    }
+    execution->native_depth++;
+  }
+}
+
+void luaQ_endnative (lua_State *L, LuaExecution *execution) {
+  if (execution != NULL) {
+    lua_assert(execution->native_depth != 0);
+    execution->native_depth--;
+    if (execution->scheduler != NULL) {
+      if (execution->native_depth == 0) {
+        LuaScheduledTask *task = execution->context;
+        lua_assert(!task->native_pending &&
+                   __atomic_load_n(&task->native, __ATOMIC_RELAXED) != 0);
+        task->native_used = 1;
+      }
+    }
+    else if (execution->native_leave != NULL)
+      execution->native_leave(execution, L);
+  }
+}
+
+void luaQ_restorenative (LuaExecution *execution, lua_State *L, unsigned depth) {
+  if (execution != NULL) {
+    unsigned previous = execution->native_depth;
+    execution->native_depth = depth;
+    if (execution->scheduler != NULL) luaSC_restorenative(execution);
+    else if (execution->native_restore != NULL)
+      execution->native_restore(execution, L, previous);
+  }
+}
+
+void luaQ_poll (lua_State *L) {
+  LuaExecution *execution = luaX_execution(L);
+  if (execution != NULL) {
+    checkcarrier(execution);
+    if (execution->poll != NULL) execution->poll(execution, L);
+    checkcarrier(execution);
+  }
+}
+
+void luaQ_requesthandoff (lua_State *L) {
+  LuaExecution *execution = luaX_execution(L);
+  if (execution != NULL && execution->request_handoff != NULL)
+    execution->request_handoff(execution, L);
+}
+
+void luaQ_workpoll (lua_State *L, unsigned *work, size_t amount) {
+  while (amount >= LUA_NATIVE_WORK_SLICE - *work) {
+    amount -= LUA_NATIVE_WORK_SLICE - *work;
+    *work = 0;
+    lua_lock(L);
+    luaX_poll(L);
+    lua_unlock(L);
+  }
+  *work += cast_uint(amount);
+}
+
+void luaQ_setmanagedhook (lua_State *L, lua_Hook hook) {
+  lua_lock(L);
+  __atomic_store_n(&G(L)->managed_hook, hook, __ATOMIC_SEQ_CST);
+  lua_unlock(L);
+}
+
+int luaQ_ismanagedhook (lua_State *L, lua_Hook hook) {
+  return hook == __atomic_load_n(&G(L)->managed_hook, __ATOMIC_SEQ_CST);
+}
+
+void luaQ_setowner (LuaOwner *owner) {
+  __atomic_store_n(&owner->token, luaQ_ownertoken(), __ATOMIC_RELEASE);
+}
+
+int luaQ_isowner (const LuaOwner *owner) {
+  return __atomic_load_n(&owner->token, __ATOMIC_ACQUIRE) == luaQ_ownertoken();
+}
+
+void *luaQ_ownertoken (void) {
+  return luaE_getnativestackcontext();
+}
+
+/* The caller has published roots and withdrawn collection participation where
+** necessary. Registration and wake selection share the predicate's mutex.
+** The wait callback handles notification before outgoing context publication.
+** Reacquire execution capacity without retaining the predicate mutex. */
+static void linkwaiter (LuaWaiter *waiter, LuaExecution *execution,
+                        LuaWaiter **waiters, LuaWaitQueue *queue) {
+  waiter->execution = execution;
+  waiter->queue = queue;
+  if (queue != NULL) {
+    lua_assert(execution != NULL);
+    waiter->next = NULL;
+    waiter->link = queue->tail != NULL ? queue->tail : &queue->head;
+    queue->tail = &waiter->next;
+  }
+  else {
+    waiter->next = *waiters;
+    waiter->link = waiters;
+    if (waiter->next != NULL) waiter->next->link = &waiter->next;
+  }
+  *waiter->link = waiter;
+}
+
+static void unlinkwaiter (LuaWaiter *waiter) {
+  if (waiter->link != NULL) {
+    *waiter->link = waiter->next;
+    if (waiter->next != NULL) waiter->next->link = waiter->link;
+    else if (waiter->queue != NULL) waiter->queue->tail = waiter->link;
+    waiter->link = NULL;
+  }
+}
+
+static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
+                            pthread_cond_t *changed, LuaWaiter *waiter) {
+  LuaExecution *execution = luaQ_current();
+  if (waiter->execution != NULL) {
+    unsigned depth = execution->managed_depth;
+    execution->managed_depth = 0;
+    if (depth != 0 && execution->managed_leave != NULL)
+      execution->managed_leave(execution);
+    execution->wait(execution, mutex, waiter);
+    luaQ_entermanaged(L, execution);
+    if (depth == 0)
+      luaQ_leavemanaged(execution);  /* An opaque native resource needs no VM permit. */
+    else
+      execution->managed_depth = depth;
+    luaX_checksync(pthread_mutex_lock(mutex));
+  }
+  else {
+    while (waiter->link != NULL)
+      luaX_checksync(pthread_cond_wait(changed, mutex));
+  }
+  lua_assert(waiter->link == NULL);
+}
+
+void luaQ_wait (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                 LuaWaiter **waiters) {
+  LuaExecution *execution = luaQ_current();
+  LuaWaiter waiter;
+  linkwaiter(&waiter,
+    execution != NULL && execution->wait != NULL && execution->wake != NULL
+      ? execution : NULL, waiters, NULL);
+  if (waiter.execution != NULL)
+    waitregistered(L, mutex, changed, &waiter);
+  else {
+    luaX_checksync(pthread_cond_wait(changed, mutex));
+    unlinkwaiter(&waiter);  /* also retire after a spurious/direct POSIX signal */
+  }
+}
+
+void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mutex,
+                         pthread_cond_t *changed, LuaWaiter **waiters) {
+  LuaWaiter waiter;
+  UNUSED(L);
+  linkwaiter(&waiter, NULL, waiters, NULL);
+  luaX_checksync(pthread_cond_wait(changed, mutex));
+  unlinkwaiter(&waiter);
+}
+
+static int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                     LuaWaiter **waiters, LuaWaitQueue *queue) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task;
+  LuaWorld *world;
+  LuaStopWait wait;
+  int same, eligible, stopped;
+  if (execution == NULL) goto ordinary;
+  task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  if (task == NULL || task->global != G(L)) goto ordinary;
+  world = &task->global->world;
+  same = mutex == &world->mutex;
+  if (!same) luaX_checksync(pthread_mutex_lock(&world->mutex));
+  eligible = L->close_active == 0 &&
+    ((task->phase == LUA_TASK_RUNNING && L->errorJmp != NULL &&
+      L->errorJmp == execution->protected) ||
+     (task->phase == LUA_TASK_ADMITTED && task->thread == L &&
+      execution->protected == NULL && execution->native_depth == 0 &&
+      execution->managed_depth == 0 &&
+      luaE_getnativestackcontext()->coroutine_scopes == NULL));
+  if (!eligible) {
+    if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    goto ordinary;
+  }
+  if (__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE)) {
+    if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    return 1;
+  }
+  lua_assert(task->stop_wait == NULL);
+  wait.mutex = mutex;
+  wait.changed = changed;
+  wait.observers = 0;
+  task->stop_wait = &wait;
+  linkwaiter(&wait.waiter,
+    execution->wait != NULL && execution->wake != NULL ? execution : NULL,
+    waiters, queue);
+  if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  waitregistered(L, mutex, changed, &wait.waiter);
+  if (!same) luaX_checksync(pthread_mutex_lock(&world->mutex));
+  lua_assert(task->stop_wait == &wait);
+  task->stop_wait = NULL;
+  if (!same) {
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    luaX_checksync(pthread_mutex_unlock(mutex));
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+  }
+  /* Requesters own a borrow, never a world-to-resource lock nesting. The
+  ** resource lease remains live until the last borrower has retired. */
+  while (wait.observers != 0)
+    luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
+  stopped = __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  if (!same) {
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    luaX_checksync(pthread_mutex_lock(mutex));
+  }
+  return stopped;
+ ordinary:
+  if (queue == NULL)
+    luaQ_wait(L, mutex, changed, waiters);
+  else {
+    LuaWaiter waiter;
+    linkwaiter(&waiter, execution, waiters, queue);
+    waitregistered(L, mutex, changed, &waiter);
+  }
+  return 0;
+}
+
+int luaQ_waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                    LuaWaiter **waiters) {
+  return waitstop(L, mutex, changed, waiters, NULL);
+}
+
+int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
+  return waitstop(L, mutex, NULL, &queue->head, queue);
+}
+
+void luaQ_takewaiter (LuaWaiter *waiter) {
+  lua_assert(waiter->link != NULL && waiter->queue != NULL &&
+             waiter->execution != NULL);
+  unlinkwaiter(waiter);
+}
+
+void luaQ_wakewaiter (LuaWaiter *waiter) {
+  lua_assert(waiter->link == NULL && waiter->execution != NULL);
+  waiter->execution->wake(waiter->execution, waiter);
+}
+
+void luaQ_interrupt (LuaStopWait *wait) {
+  LuaWaiter *waiter = &wait->waiter;
+  luaX_checksync(pthread_mutex_lock(wait->mutex));
+  if (wait->changed == NULL) {  /* FIFO scheduler wait with a single notifier */
+    int selected = waiter->link != NULL;
+    if (selected) luaQ_takewaiter(waiter);
+    luaX_checksync(pthread_mutex_unlock(wait->mutex));
+    if (selected) luaQ_wakewaiter(waiter);
+    return;
+  }
+  if (waiter->link != NULL) {
+    unlinkwaiter(waiter);
+    luaX_checksync(pthread_cond_broadcast(wait->changed));
+    if (waiter->execution != NULL)
+      waiter->execution->wake(waiter->execution, waiter);
+  }
+  luaX_checksync(pthread_mutex_unlock(wait->mutex));
+}
+
+void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
+  LuaWaiter *waiter = *waiters;
+  if (waiter == NULL) return;
+  *waiters = NULL;
+  luaX_checksync(pthread_cond_broadcast(changed));
+  while (waiter != NULL) {
+    LuaWaiter *next = waiter->next;
+    if (next != NULL && waiter->execution != NULL && next->execution != NULL &&
+        waiter->execution->scheduler != NULL &&
+        waiter->execution->scheduler == next->execution->scheduler) {
+      waiter = luaSC_wakewaiters(waiter);
+      continue;
+    }
+    waiter->link = NULL;
+    if (waiter->execution != NULL)
+      waiter->execution->wake(waiter->execution, waiter);
+    waiter = next;
+  }
+}

@@ -1,0 +1,2809 @@
+#include "laccess.h"
+#include "lapi.h"
+#include "lauxlib.h"
+#include "ljit.h"
+#include "lmempage.h"
+#include "lscheduler.h"
+#include "ltable.h"
+#include "ltableaccess.h"
+#include "lualib.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#define require(condition)                                                     \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
+
+static unsigned executable_requests;
+static int deny_execute;
+
+static struct {
+  lua_State *writer;
+  Table *table;
+  int claimed, request_poll;
+  lua_Integer first, second;
+} batch;
+
+static struct {
+  lua_State *writer;
+  unsigned published;
+  int installed;
+} new_rows;
+static unsigned nursery_batches, nursery_batch_polls, nursery_crossings;
+static unsigned record_batches, nursery_record_batches;
+static unsigned nursery_remembered_edits;
+static lua_State *string_task;
+static unsigned string_page_resets;
+
+size_t __real_luaM_resetemptypage(lua_State *, LuaAllocPage *);
+size_t __wrap_luaM_resetemptypage(lua_State *L, LuaAllocPage *page) {
+  if (L == string_task && page->pool < LUA_ALLOC_TABLE_POOL)
+    ++string_page_resets;
+  return __real_luaM_resetemptypage(L, page);
+}
+
+static struct {
+  lua_State *writer;
+  lua_Integer missed, resumed;
+} row_retry;
+
+static struct {
+  lua_State *reader;
+  Table *marker;
+  int ready, updated;
+} captured_field;
+
+enum { INTEGER_READ, INTEGER_WRITE_CLAIMED, INTEGER_WRITE_OPTIMISTIC };
+
+static struct {
+  lua_State *executor;
+  Table *table;
+  lua_Integer key;
+  int mode, ready, changed;
+} integer_page;
+
+static const lua_Integer wide_integer = (lua_Integer)1 << 42;
+
+LuaHashPart *__real_luaH_claimintegers(lua_State *, const LuaIntegerBorrow *);
+LuaHashPart *__wrap_luaH_claimintegers(lua_State *L,
+                                       const LuaIntegerBorrow *borrow) {
+  LuaHashPart *part = __real_luaH_claimintegers(L, borrow);
+  if (part != NULL && L == integer_page.executor &&
+      integer_page.mode == INTEGER_WRITE_CLAIMED &&
+      !__atomic_exchange_n(&integer_page.ready, 1, __ATOMIC_ACQ_REL)) {
+    while (!luaA_lockwatched(&borrow->table->access))
+      sched_yield();
+  }
+  return part;
+}
+
+uint64_t *__real_luaH_borrowintegers(Table *, lua_Integer, LuaIntegerBorrow *);
+uint64_t *__wrap_luaH_borrowintegers(Table *table, lua_Integer key,
+                                     LuaIntegerBorrow *borrow) {
+  uint64_t *result = __real_luaH_borrowintegers(table, key, borrow);
+  if (result != NULL && table == integer_page.table &&
+      integer_page.mode != INTEGER_WRITE_CLAIMED &&
+      !__atomic_load_n(&integer_page.ready, __ATOMIC_RELAXED)) {
+    integer_page.key = key;
+    __atomic_store_n(&integer_page.ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&integer_page.changed, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return result;
+}
+
+int __real_luaH_trygetloophash(lua_State *, Table *, TString *, TValue *,
+                               lu_byte *, LuaNamedBorrow *);
+int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
+                               TValue *result, lu_byte *tag,
+                               LuaNamedBorrow *borrow) {
+  if (L == captured_field.reader && table == captured_field.marker &&
+      !__atomic_exchange_n(&captured_field.ready, 1, __ATOMIC_ACQ_REL)) {
+    while (!__atomic_load_n(&captured_field.updated, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return __real_luaH_trygetloophash(L, table, key, result, tag, borrow);
+}
+
+int __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
+                              StkId, const LuaRecordFill *);
+int __wrap_luaH_fillnewtables(lua_State *L, Table *table, lua_Integer key,
+                              unsigned count, StkId result,
+                              const LuaRecordFill *plan) {
+  int added;
+  if (L == row_retry.writer && key >= 4 && count >= 4) {
+    if (row_retry.missed == 0) {
+      row_retry.missed = key;
+      return 0;
+    }
+    if (row_retry.resumed == 0)
+      row_retry.resumed = key;
+  }
+  added = __real_luaH_fillnewtables(L, table, key, count, result, plan);
+  if (plan != NULL && added > 1) {
+    __atomic_fetch_add(&record_batches, 1, __ATOMIC_RELAXED);
+    if (luaC_tasktable(table))
+      __atomic_fetch_add(&nursery_record_batches, 1, __ATOMIC_RELAXED);
+  }
+  if (added > 0 && luaC_tasktable(table)) {
+    const LuaAllocBlock *block =
+        (const LuaAllocBlock *)getArrVal(table, key - 1)->gc - 1;
+    LuaAllocPage *page = luaMP_page(block);
+    __atomic_fetch_add(&nursery_batches, 1, __ATOMIC_RELAXED);
+    if (L->poll_remaining == 1)
+      __atomic_fetch_add(&nursery_batch_polls, 1, __ATOMIC_RELAXED);
+    if (luaMP_slotindex(page, block) % 64 + (unsigned)added > 64)
+      __atomic_fetch_add(&nursery_crossings, 1, __ATOMIC_RELAXED);
+  }
+  if (L == new_rows.writer && added > 1 &&
+      !__atomic_load_n(&new_rows.published, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&new_rows.published, (unsigned)key + added - 1,
+                     __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&new_rows.installed, __ATOMIC_ACQUIRE))
+      sched_yield();
+  }
+  return added;
+}
+
+void __real_luaC_unbindtaskrow(lua_State *, LuaAllocPage *, Table *);
+void __wrap_luaC_unbindtaskrow(lua_State *L, LuaAllocPage *page, Table *row) {
+  unsigned slot = luaMP_slotindex(page, (const LuaAllocBlock *)row - 1);
+  uint64_t *word = &luaMP_taskbits(page)->remembered[slot / 64];
+  uint64_t bit = UINT64_C(1) << (slot % 64);
+  int remembered = (*word & bit) && L->task_mark_scan == 0;
+  __real_luaC_unbindtaskrow(L, page, row);
+  if (L == row_retry.writer && remembered) {
+    require((*word & bit) == 0 && row->next != NULL);
+    __atomic_fetch_add(&nursery_remembered_edits, 1, __ATOMIC_RELAXED);
+  }
+}
+
+static lua_Integer packed_value(Table *table, unsigned index) {
+  return luaH_partintload(luaH_integercell(luaH_array(table), index));
+}
+
+void __real_luaX_poll(lua_State *);
+void __wrap_luaX_poll(lua_State *L) {
+  if (L == batch.writer && batch.request_poll &&
+      __atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE) == 1) {
+    require(packed_value(batch.table, 0) == batch.first + 1);
+    require(packed_value(batch.table, 1) == batch.second);
+    __atomic_store_n(&batch.claimed, 2, __ATOMIC_RELEASE);
+  }
+  __real_luaX_poll(L);
+}
+
+LuaTableWriter *__real_luaH_claimwriter(lua_State *, Table *, const void *,
+                                        uint64_t);
+LuaTableWriter *__wrap_luaH_claimwriter(lua_State *L, Table *table,
+                                        const void *slot, uint64_t layout) {
+  LuaTableWriter *writer = __real_luaH_claimwriter(L, table, slot, layout);
+  if (writer != NULL && L == batch.writer && table == batch.table &&
+      !__atomic_load_n(&batch.claimed, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&batch.claimed, 1, __ATOMIC_RELEASE);
+    if (batch.request_poll) {
+      batch.first = packed_value(table, 0);
+      batch.second = packed_value(table, 1);
+      /* The successful store consumes one word. Poll before the next one. */
+      L->poll_remaining = 2;
+    } else {
+      while (!luaA_lockwatched(&table->access))
+        sched_yield();
+    }
+  }
+  return writer;
+}
+
+int __real_mprotect(void *, size_t, int);
+int __wrap_mprotect(void *memory, size_t bytes, int protection) {
+  if (protection & PROT_EXEC) {
+    require(!(protection & PROT_WRITE));
+    __atomic_fetch_add(&executable_requests, 1, __ATOMIC_RELAXED);
+    if (deny_execute) {
+      errno = EPERM;
+      return -1;
+    }
+  }
+  return __real_mprotect(memory, bytes, protection);
+}
+
+static const char program[] =
+    "return function(row, n, step)\n"
+    "  local sum = 0\n"
+    "  for i = -n, n, step do\n"
+    "    row.balance = row.balance + i % 9\n"
+    "    row.timestamp = (i * 10007) // 31\n"
+    "    row.last = {value=i, doubled=i*2, tripled=i*3}\n"
+    "    sum = sum + row.balance + row.timestamp + row.last.value\n"
+    "    sum = sum + row.last.doubled + row.last.tripled\n"
+    "  end\n"
+    "  return sum\n"
+    "end";
+
+static const Proto *load_loop(lua_State *L) {
+  const LClosure *closure;
+  require(luaL_dostring(L, program) == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  return closure->p;
+}
+
+static void row(lua_State *L, lua_Integer balance) {
+  lua_createtable(L, 0, 3);
+  lua_pushinteger(L, balance);
+  lua_setfield(L, -2, "balance");
+}
+
+static lua_Integer expected(lua_Integer n) {
+  lua_Integer balance = 0, sum = 0;
+  for (lua_Integer i = -n; i <= n; i++) {
+    lua_Integer mod = i % 9, stamp = i * 10007;
+    balance += mod < 0 ? mod + 9 : mod;
+    sum += balance + stamp / 31 - (stamp % 31 < 0) + 6 * i;
+  }
+  return sum;
+}
+
+static void run(lua_State *L, lua_Integer n) {
+  lua_pushvalue(L, 1);
+  row(L, 0);
+  lua_pushinteger(L, n);
+  lua_pushinteger(L, 1);
+  require(lua_pcall(L, 3, 1, 0) == LUA_OK);
+  require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == expected(n));
+  lua_pop(L, 1);
+}
+
+static void check_serial(lua_State *L) {
+  const Proto *proto = load_loop(L);
+  run(L, 700);
+  if (deny_execute) {
+    require(proto->loops[0].entry == LUA_LOOP_UNAVAILABLE);
+    require(G(L)->native_loop_bytes == 0);
+  } else {
+    require(proto->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    require(G(L)->native_loop_bytes == proto->loops[0].allocsize);
+    require(luaL_dostring(
+                L, "return function(walk) "
+                   "  local calls = 0 "
+                   "  local r = {balance=setmetatable({}, {__add=function(_,v) "
+                   "    calls=calls+1; return v end})} "
+                   "  local ticks = 0 "
+                   "  debug.sethook(function() ticks=ticks+1 end, '', 27) "
+                   "  local result = walk({balance=0}, 300, 0.5) "
+                   "  debug.sethook() "
+                   "  assert(result == result and ticks > 10) "
+                   "  return walk(r, 700, 1), calls "
+                   "end") == LUA_OK);
+    lua_pushvalue(L, 1);
+    require(lua_pcall(L, 1, 2, 0) == LUA_OK);
+    require(lua_tointeger(L, -1) == 1);
+    require(lua_tointeger(L, -2) == expected(700));
+    lua_pop(L, 2);
+  }
+  require(executable_requests == 1);
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->native_loop_bytes == 0);
+}
+
+static void check_owned_row_fields(lua_State *L) {
+  const LClosure *closure;
+  lua_State *child;
+  int results;
+  require(luaL_dostring(
+              L, "local function walk(rows, fallback, take) "
+                 "  local sum = 0 "
+                 "  for i = 1, 700 do "
+                 "    local row = fallback "
+                 "    if take then row = rows[i] end "
+                 "    sum = sum + row.value "
+                 "  end "
+                 "  return sum "
+                 "end "
+                 "local rows = {} "
+                 "for i = 1, 700 do rows[i] = {value=i, key=i} end "
+                 "local fallback = {value=7} "
+                 "assert(walk(rows, fallback, true) == 245350) "
+                 "assert(walk(rows, fallback, false) == 4900) "
+                 "local array_misses, field_misses = 0, 0 "
+                 "rows[317] = nil "
+                 "setmetatable(rows, {__index=function(_, i) "
+                 "  assert(i == 317); array_misses = array_misses + 1 "
+                 "  return {value=i} "
+                 "end}) "
+                 "rows[653] = setmetatable({}, {__index=function(_, key) "
+                 "  assert(key == 'value'); field_misses = field_misses + 1 "
+                 "  return 653 "
+                 "end}) "
+                 "rows[700].value = 700.5 "
+                 "collectgarbage('collect') "
+                 "assert(walk(rows, fallback, true) == 245350.5) "
+                 "assert(array_misses == 1 and field_misses == 1) "
+                 "return walk, rows, fallback") == LUA_OK);
+  closure = lua_topointer(L, 1);
+  require(closure->p->sizeloops == 1 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  /* The same compiled body must still work after the rows are shared. */
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 3);
+  lua_pushboolean(L, 1);
+  lua_xmove(L, child, 4);
+  require(lua_resume(child, L, 3, &results) == LUA_OK && results == 1);
+  require(lua_tonumber(child, -1) == 245350.5);
+}
+
+static void check_record_batches(lua_State *L) {
+  enum { WIDTH = 2, ROWS = 4096 };
+  LuaSchedulerConfig config = {.slots = WIDTH,
+                               .carriers = 2 * WIDTH,
+                               .native_limit = WIDTH,
+                               .callback_limit = WIDTH};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[WIDTH] = {0};
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L,
+              "return function(n, rows) "
+              "  rows = rows or {} "
+              "  for i=1,n do "
+              "    rows[i]={key=i,value=i*0x4000000000000000,shift=i-7,tag=5} "
+              "  end "
+              "  return rows "
+              "end") == LUA_OK);
+  __atomic_store_n(&record_batches, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_record_batches, 0, __ATOMIC_RELAXED);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, ROWS);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(__atomic_load_n(&record_batches, __ATOMIC_RELAXED) > 0);
+  require(luaL_loadstring(
+              L,
+              "local build = ... "
+              "local writes = 0 "
+              "local parent = setmetatable({}, {__newindex=function(t,i,v) "
+              "  assert(v.key==i and v.shift==i-7) "
+              "  writes=writes+1; rawset(t,i,v) "
+              "end}) "
+              "assert(build(128,parent)==parent and writes==128)") == LUA_OK);
+  lua_pushvalue(L, 1);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, child, 1);
+    lua_pushinteger(child, ROWS);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 1) == 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1);
+  }
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(__atomic_load_n(&nursery_record_batches, __ATOMIC_RELAXED) > 0);
+
+  /* Drop the prototype and retain only its constructed records. */
+  lua_remove(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= WIDTH + 1; i++) {
+    require(luaL_loadstring(
+                L, "local rows,n = ... "
+                   "assert(#rows == n and rows[1] ~= rows[2]) "
+                   "for j=1,n do "
+                   "  local row=rows[j] "
+                   "  assert(row.key==j and row.value==j*0x4000000000000000 "
+                   "         and row.shift==j-7 and row.tag==5) "
+                   "end "
+                   "rows[1].value={rows[n]} "
+                   "rows[n]=nil "
+                   "collectgarbage('collect') "
+                   "assert(rows[1].value[1].key==n)") == LUA_OK);
+    lua_pushvalue(L, i);
+    lua_pushinteger(L, ROWS);
+    require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+  }
+}
+
+static unsigned hash_polls, hash_reinsertions;
+
+static int reinsert_hash_field(lua_State *L) {
+  require(strcmp(luaL_checkstring(L, 2), "selected") == 0);
+  require(lua_rawgeti(L, 3, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 1);
+  lua_pop(L, 1);
+  lua_rawset(L, 1);
+  hash_reinsertions++;
+  return 0;
+}
+
+static int change_hash_layout(lua_State *L) {
+  require(strcmp(luaL_checkstring(L, 2), "poll") == 0);
+  if (++hash_polls == 128) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    require(lua_getfield(L, 3, "selected") == LUA_TTABLE);
+    require(lua_rawgeti(L, 4, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 2);
+    lua_settop(L, 3);
+    for (int i = 1; i <= 256; ++i) {
+      lua_pushinteger(L, i);
+      lua_rawseti(L, 3, i);
+    }
+    lua_pushnil(L);
+    lua_setfield(L, 3, "selected");
+    lua_newtable(L);
+    lua_pushcfunction(L, reinsert_hash_field);
+    lua_setfield(L, -2, "__newindex");
+    lua_setmetatable(L, 3);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+static void check_shared_hash_loop(lua_State *L) {
+  lua_State *child;
+  const LClosure *closure;
+  int results;
+  lua_createtable(L, 0, 4);
+  lua_pushboolean(L, 0);
+  lua_setfield(L, 1, "selected");
+  require(luaL_dostring(
+              L, "return function(box) "
+                 "  local key, first, second = 'selected', {1}, {2} "
+                 "  return function(probe) "
+                 "    for i=1,900 do "
+                 "      box[key]=first; box[key]=second; local ok=probe.poll "
+                 "    end "
+                 "    return box[key][1] "
+                 "  end "
+                 "end") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_call(L, 1, 1);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_xmove(L, child, 1);
+  lua_newuserdatauv(child, 1, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  require(lua_setiuservalue(child, 2, 1));
+  lua_newtable(child);
+  lua_pushcfunction(child, change_hash_layout);
+  lua_setfield(child, -2, "__index");
+  lua_setmetatable(child, 2);
+  require(lua_resume(child, L, 1, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) == 2);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(hash_polls == 900 && hash_reinsertions == 1);
+  require(lua_rawgeti(L, 1, 256) == LUA_TNUMBER && lua_tointeger(L, -1) == 256);
+}
+
+static void check_shared_reload(lua_State *L) {
+  int top = lua_gettop(L);
+  require(luaL_dostring(
+              L,
+              "local function indexed(box, key, value)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    box[key] = value\n"
+              "    local read = box[key]\n"
+              "    sum = sum + (read or 5)\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local function named(box)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    box.selected = 3\n"
+              "    sum = sum + box.selected\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local function branch(box, key, store)\n"
+              "  local sum = 0\n"
+              "  for i = 1, 900 do\n"
+              "    if store then box[key] = 11 end\n"
+              "    sum = sum + box[key]\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local box = {}\n"
+              "package.loaded.native_reload_test = box\n"
+              "assert(indexed(box, 'selected', 7) == 6300)\n"
+              "assert(indexed(box, 'selected', nil) == 4500)\n"
+              "assert(named(box) == 2700)\n"
+              "assert(branch(box, 'selected', false) == 2700)\n"
+              "assert(branch(box, 'selected', true) == 9900)\n"
+              "local seen, writes\n"
+              "writes = 0\n"
+              "local proxy = setmetatable({}, {\n"
+              "  __newindex = function(_, _, v)\n"
+              "    seen = v and v * 3; writes = writes + 1\n"
+              "  end,\n"
+              "  __index = function() return seen or 17 end\n"
+              "})\n"
+              "assert(indexed(proxy, 'selected', 7) == 18900)\n"
+              "assert(indexed(proxy, 'selected', nil) == 15300)\n"
+              "assert(named(proxy) == 8100 and writes == 2700)\n"
+              "debug.sethook(function(_, line)\n"
+              "  if line == 5 and debug.getinfo(2, 'f').func == indexed then\n"
+              "    rawset(box, 'selected', 17)\n"
+              "  end\n"
+              "end, 'l')\n"
+              "local hooked = indexed(box, 'selected', 7)\n"
+              "debug.sethook()\n"
+              "assert(hooked == 15300)\n"
+              "package.loaded.native_reload_test = nil\n"
+              "return indexed, named, branch") == LUA_OK);
+  for (int i = 1; i <= 3; i++) {
+    const LClosure *closure = lua_topointer(L, top + i);
+    require(closure != NULL && closure->p->sizeloops == 1 &&
+            closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  }
+  lua_settop(L, top);
+}
+
+static void check_record_publication(lua_State *L) {
+  int top = lua_gettop(L);
+  const LClosure *closure;
+  require(
+      luaL_dostring(
+          L,
+          "local function publish(target, key, n, reading, enabled, data)\n"
+          "  for i = 1, n do\n"
+          "    target[key] = {seq=i, reading=reading, enabled=enabled, "
+          "data=data}\n"
+          "  end\n"
+          "  return target[key]\n"
+          "end\n"
+          "local box = { sample = false }\n"
+          "package.loaded.native_record_publication = box\n"
+          "local first = publish(box, 'sample', 1024, -1.25, false, nil)\n"
+          "local second = publish(box, 'sample', 512, 2.5, true, "
+          "math.maxinteger)\n"
+          "assert(first ~= second and second == box.sample)\n"
+          "assert(first.seq == 1024 and first.reading == -1.25 "
+          "and first.enabled == false and rawget(first, 'data') == nil)\n"
+          "assert(second.seq == 512 and second.reading == 2.5 "
+          "and second.enabled == true and second.data == math.maxinteger)\n"
+          "local ref = {}\n"
+          "local third = publish(box, 'sample', 512, 0, false, ref)\n"
+          "local private = publish({}, 'sample', 512, -0.0, true, nil)\n"
+          "collectgarbage('collect')\n"
+          "assert(third.data == ref and third.seq == 512)\n"
+          "assert(private.seq == 512 and 1 / private.reading == -math.huge)\n"
+          "local last, writes = nil, 0\n"
+          "local proxy = setmetatable({}, {\n"
+          "  __newindex = function(_, key, row)\n"
+          "    writes = writes + 1\n"
+          "    assert(key == 'sample' and row ~= last and row.seq == writes "
+          "and row.reading == 12 and row.enabled == false and row.data == "
+          "nil)\n"
+          "    last = row\n"
+          "  end,\n"
+          "  __index = function() return last end\n"
+          "})\n"
+          "package.loaded.native_record_publication = proxy\n"
+          "assert(publish(proxy, 'sample', 512, 12, false, nil) == last "
+          "and writes == 512)\n"
+          "package.loaded.native_record_publication = nil\n"
+          "return publish") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_settop(L, top);
+}
+
+static void *change_captured_field(void *thread) {
+  lua_State *L = thread;
+  int results;
+  while (!__atomic_load_n(&captured_field.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  require(lua_resume(L, NULL, 1, &results) == LUA_OK && results == 0);
+  __atomic_store_n(&captured_field.updated, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_captured_fields(lua_State *L) {
+  enum { STEPS = 2048 };
+  for (int mode = 2; mode <= 4; mode++) {
+    int results;
+    lua_Integer marked;
+    pthread_t change;
+    lua_State *reader, *writer;
+    const LClosure *closure;
+    lua_settop(L, 0);
+    require(luaL_dostring(
+                L, "local source,marker={},{}; source.value=1; marker.on=0; "
+                   "local fallback={__index={value=3}}; "
+                   "local replacement={value=4}; "
+                   "local function scan(n) "
+                   "  local sum,seen=0,0; "
+                   "  for i=1,n do "
+                   "    sum=sum+source.value; seen=seen+marker.on "
+                   "  end; return sum,seen "
+                   "end; "
+                   "local function update(mode) "
+                   "  if mode==2 then source.value=2 "
+                   "  elseif mode==3 then "
+                   "    source.value=nil; setmetatable(source,fallback) "
+                   "  else source=replacement end; marker.on=1 "
+                   "end; return scan,update,marker") == LUA_OK);
+    closure = lua_topointer(L, 1);
+    require(closure != NULL && closure->p->sizeloops == 1);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, STEPS);
+    lua_call(L, 1, 2);
+    require(lua_tointeger(L, -2) == STEPS && lua_tointeger(L, -1) == 0);
+    require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 2);
+    reader = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, reader, 1);
+    lua_pushinteger(reader, STEPS);
+    writer = lua_newthread(L);
+    lua_pushvalue(L, 2);
+    lua_xmove(L, writer, 1);
+    lua_pushinteger(writer, mode);
+    captured_field.reader = reader;
+    captured_field.marker = (Table *)lua_topointer(L, 3);
+    __atomic_store_n(&captured_field.ready, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&captured_field.updated, 0, __ATOMIC_RELAXED);
+    lua_gc(L, LUA_GCSTOP);
+    require(pthread_create(&change, NULL, change_captured_field, writer) == 0);
+    require(lua_resume(reader, L, 1, &results) == LUA_OK && results == 2);
+    require(pthread_join(change, NULL) == 0);
+    captured_field.reader = NULL;
+    captured_field.marker = NULL;
+    lua_gc(L, LUA_GCRESTART);
+    lua_gc(L, LUA_GCCOLLECT);
+    marked = lua_tointeger(reader, -1);
+    /* The iteration that observes the first marker already read its field. */
+    require(marked > 1 && marked <= STEPS);
+    require(lua_tointeger(reader, -2) == STEPS + (marked - 1) * (mode - 1));
+  }
+}
+
+static void *change_integer_page(void *thread) {
+  lua_State *L = thread;
+  while (!__atomic_load_n(&integer_page.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  if (integer_page.mode != INTEGER_READ) {
+    if (integer_page.mode == INTEGER_WRITE_OPTIMISTIC) {
+      /* Retire the borrowed page, then change the key's assignment rules. */
+      lua_pushinteger(L, wide_integer);
+      lua_rawseti(L, 1, integer_page.key);
+      lua_pushnil(L);
+      lua_rawseti(L, 1, integer_page.key);
+    }
+    require(lua_setmetatable(L, 1));
+  } else {
+    lua_pushinteger(L, wide_integer);
+    lua_rawseti(L, 1, integer_page.key);
+  }
+  __atomic_store_n(&integer_page.changed, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_integer_page(lua_State *L, int mode) {
+  enum { cells = 8192 };
+  const lua_Integer first = -65536;
+  const int storing = mode != INTEGER_READ;
+  const char *program =
+      storing ? "return function(t,first,n) for i=1,n do t[first+i]=i end end"
+              : "return function(t,first,n) local sum=0; "
+                "for i=1,n do sum=sum+t[first+i] end; return sum end";
+  pthread_t changes;
+  lua_State *executor, *mutator;
+  int results;
+  const LClosure *closure;
+  lua_settop(L, 0);
+  lua_newtable(L);
+  for (int i = 1; i <= cells - storing; i++) {
+    lua_pushinteger(L, 1);
+    lua_rawseti(L, 1, first + i);
+  }
+  require(luaL_dostring(L, program) == LUA_OK);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  executor = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, executor, 2);
+  lua_pushinteger(executor, first);
+  lua_pushinteger(executor, cells);
+  mutator = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, mutator, 1);
+  if (storing) {
+    require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                             "rawset(t,k,v+1) end}") == LUA_OK);
+    lua_xmove(L, mutator, 1);
+  }
+  integer_page.executor = executor;
+  integer_page.table = (Table *)lua_topointer(L, 1);
+  integer_page.mode = mode;
+  __atomic_store_n(&integer_page.ready, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&integer_page.changed, 0, __ATOMIC_RELAXED);
+  lua_gc(L, LUA_GCSTOP);
+  require(pthread_create(&changes, NULL, change_integer_page, mutator) == 0);
+  require(lua_resume(executor, L, 3, &results) == LUA_OK);
+  require(pthread_join(changes, NULL) == 0);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  integer_page.executor = NULL;
+  integer_page.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  if (storing) {
+    require(results == 0);
+    for (int i = 1; i <= cells; i++) {
+      require(lua_rawgeti(L, 1, first + i) == LUA_TNUMBER);
+      int intercepted = i == cells || (mode == INTEGER_WRITE_OPTIMISTIC &&
+                                       first + i == integer_page.key);
+      require(lua_tointeger(L, -1) == i + intercepted);
+      lua_pop(L, 1);
+    }
+  } else {
+    require(results == 1);
+    require(lua_tointeger(executor, -1) == cells - 1 + wide_integer);
+  }
+}
+
+enum {
+  ARRAY_HEAD = 13,
+  ARRAY_PREFIX = 2048,
+  ARRAY_STEPS = 900,
+  ARRAY_POLL = 50
+};
+static unsigned array_polls;
+
+static int read_missing_array_head(lua_State *L) {
+  require(lua_tointeger(L, 2) == ARRAY_HEAD);
+  lua_pushinteger(L, 80);
+  return 1;
+}
+
+static int change_array_layout(lua_State *L) {
+  unsigned step = ++array_polls * ARRAY_POLL;
+  if (step == 450) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    lua_pushliteral(L, "retained");
+    lua_rawseti(L, -2, ARRAY_PREFIX + 450);
+    lua_pushinteger(L, LUA_MININTEGER);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_pushinteger(L, 400);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_gc(L, LUA_GCCOLLECT);
+  } else if (step == 600) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    lua_pushnil(L);
+    lua_rawseti(L, -2, ARRAY_HEAD);
+    lua_newtable(L);
+    lua_pushcfunction(L, read_missing_array_head);
+    lua_setfield(L, -2, "__index");
+    require(lua_setmetatable(L, -2));
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+static void check_shared_array_loop(lua_State *L) {
+  lua_State *child;
+  const LClosure *closure;
+  int results;
+  lua_createtable(L, ARRAY_PREFIX, 0);
+  for (int i = 1; i <= ARRAY_PREFIX; ++i) {
+    lua_pushinteger(L, i);
+    lua_rawseti(L, 1, i);
+  }
+  require(luaL_dostring(L, "return function(box, head, tail, n, probe, seed) "
+                           "  local sum, zero = 0, 0 "
+                           "  for i=1,n do "
+                           "    sum=sum+box[head]; box[head]=i "
+                           "    box[tail+i]=seed+i "
+                           "    if i%50==zero then local ok=probe.poll end "
+                           "  end "
+                           "  return sum "
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, 2);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 2);
+  lua_pushinteger(child, ARRAY_HEAD);
+  lua_pushinteger(child, ARRAY_PREFIX);
+  lua_pushinteger(child, ARRAY_STEPS);
+  lua_newuserdatauv(child, 1, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  require(lua_setiuservalue(child, -2, 1));
+  lua_newtable(child);
+  lua_pushcfunction(child, change_array_layout);
+  lua_setfield(child, -2, "__index");
+  require(lua_setmetatable(child, -2));
+  lua_pushinteger(child, LUA_MAXINTEGER - 224);
+  require(lua_resume(child, L, 6, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) ==
+          ARRAY_HEAD + ARRAY_STEPS * (ARRAY_STEPS - 1) / 2 - 50 - 520);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(array_polls == ARRAY_STEPS / ARRAY_POLL);
+  /* A running loop crosses each internal sentinel as a Lua integer. */
+  for (int i = 0; i <= 3; ++i) {
+    require(lua_rawgeti(L, 1, ARRAY_PREFIX + 225 + i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == LUA_MININTEGER + i);
+    lua_pop(L, 1);
+  }
+  require(lua_rawgeti(L, 1, ARRAY_PREFIX + 450) == LUA_TSTRING);
+  require(strcmp(lua_tostring(L, -1), "retained") == 0);
+  require(lua_rawgeti(L, 1, ARRAY_PREFIX + 451) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == LUA_MININTEGER + 226);
+  require(lua_rawlen(L, 1) == ARRAY_PREFIX + ARRAY_STEPS);
+}
+
+static void *install_array_batch_metatable(void *thread) {
+  lua_State *L = thread;
+  while (!__atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE))
+    sched_yield();
+  require(lua_setmetatable(L, 1));
+  return NULL;
+}
+
+static void check_array_batch(lua_State *L, int numeric_fill) {
+  enum { cells = 1024, hole = 1000 };
+  const char *fill = numeric_fill
+                         ? "return function(t,n) for i=1,n do t[i]=i end end"
+                         : "return function(t,n) for i=1,n do t[i]=i*2 end end";
+  pthread_t setup;
+  lua_State *writer, *layout;
+  int results;
+  lua_settop(L, 0);
+  lua_createtable(L, cells, 0);
+  for (int i = 1; i <= cells; ++i) {
+    if (i == hole)
+      continue;
+    lua_pushinteger(L, 0);
+    lua_rawseti(L, 1, i);
+  }
+  writer = lua_newthread(L);
+  layout = lua_newthread(L);
+  require(luaL_dostring(L, fill) == LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, cells);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, layout, 1);
+  require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                           "assert(k==1000); rawset(t,k,v+1) end}") == LUA_OK);
+  lua_xmove(L, layout, 1);
+  lua_gc(L, LUA_GCSTOP);
+  batch.writer = writer;
+  batch.table = (Table *)lua_topointer(L, 1);
+  __atomic_store_n(&batch.claimed, 0, __ATOMIC_RELAXED);
+  require(pthread_create(&setup, NULL, install_array_batch_metatable, layout) ==
+          0);
+  require(lua_resume(writer, L, 2, &results) == LUA_OK && results == 0);
+  require(pthread_join(setup, NULL) == 0);
+  batch.writer = NULL;
+  batch.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= cells; ++i) {
+    require(lua_rawgeti(L, 1, i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i * (numeric_fill ? 1 : 2) + (i == hole));
+    lua_pop(L, 1);
+  }
+  if (numeric_fill)
+    return;
+
+  lua_pushnil(L);
+  require(lua_setmetatable(L, 1));
+  writer = lua_newthread(L);
+  require(luaL_dostring(L, "return function(t,n,a,b) "
+                           "for i=1,n do t[a]=t[a]+1; t[b]=t[b]+1 end end") ==
+          LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, cells);
+  lua_pushinteger(writer, 1);
+  lua_pushinteger(writer, 2);
+  lua_gc(L, LUA_GCSTOP);
+  batch.writer = writer;
+  batch.table = (Table *)lua_topointer(L, 1);
+  batch.request_poll = 1;
+  __atomic_store_n(&batch.claimed, 0, __ATOMIC_RELAXED);
+  require(lua_resume(writer, L, 4, &results) == LUA_OK && results == 0);
+  require(__atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE) == 2);
+  batch.writer = NULL;
+  batch.table = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  require(lua_rawgeti(L, 1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 2 + cells);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, 1, 2) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 4 + cells);
+  lua_pop(L, 1);
+}
+
+static void *observe_new_rows(void *thread) {
+  lua_State *L = thread;
+  unsigned published;
+  do {
+    published = __atomic_load_n(&new_rows.published, __ATOMIC_ACQUIRE);
+    if (published == 0)
+      sched_yield();
+  } while (published == 0);
+  for (unsigned i = 1; i <= published; ++i) {
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    require(lua_rawlen(L, -1) == 0);
+    lua_pop(L, 1);
+  }
+  require(lua_setmetatable(L, 1));
+  __atomic_store_n(&new_rows.installed, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void check_new_table_batch(lua_State *L) {
+  enum { count = 768, occupied = 5 };
+  pthread_t observer;
+  lua_State *writer, *foreign;
+  const void *previous = NULL;
+  int results;
+  unsigned published;
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCSTOP);
+  lua_createtable(L, count, 0);
+  lua_pushinteger(L, -1);
+  lua_rawseti(L, 1, occupied);
+  writer = lua_newthread(L);
+  foreign = lua_newthread(L);
+  require(luaL_dostring(L, "return function(t,n) "
+                           "for i=1,n do t[i]={} end end") == LUA_OK);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, count);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, foreign, 1);
+  require(luaL_dostring(L, "return {__newindex=function(t,k,v) "
+                           "v[1]=k; rawset(t,k,v) end}") == LUA_OK);
+  lua_xmove(L, foreign, 1);
+  new_rows.writer = writer;
+  require(pthread_create(&observer, NULL, observe_new_rows, foreign) == 0);
+  require(lua_resume(writer, L, 2, &results) == LUA_OK && results == 0);
+  require(pthread_join(observer, NULL) == 0);
+  published = __atomic_load_n(&new_rows.published, __ATOMIC_RELAXED);
+  require(published > 1 && published < count);
+  new_rows.writer = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawlen(L, 1) == count);
+  for (int i = 1; i <= count; ++i) {
+    const void *current;
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    current = lua_topointer(L, -1);
+    require(current != previous);
+    previous = current;
+    if ((unsigned)i <= published || i == occupied)
+      require(lua_rawgeti(L, -1, 1) == LUA_TNIL);
+    else {
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == i);
+    }
+    lua_pop(L, 2);
+  }
+}
+
+static void check_index_fill(lua_State *L) {
+  static const char source[] =
+      "return function(t,a,b,s) for i=a,b,s do t[i]=i end end";
+  lua_State *writer;
+  int results;
+  lua_settop(L, 0);
+  require(luaL_dostring(L, source) == LUA_OK);
+  writer = lua_newthread(L);
+  lua_newtable(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, writer, 1);
+  lua_pushvalue(L, 3);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, 1);
+  lua_pushinteger(writer, 8);
+  lua_pushinteger(writer, 1);
+  require(lua_resume(writer, L, 4, &results) == LUA_OK && results == 0);
+  for (int i = 1; i <= 8; ++i) {
+    require(lua_rawgeti(L, 3, i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i);
+    lua_pop(L, 1);
+  }
+  require(luaL_dostring(L, "local t={0,0,{1},0,0,0}; "
+                           "for i=1,#t do t[i]=i end; "
+                           "for i=1,6 do assert(t[i]==i) end; "
+                           "local r={x=7}; for i=1,8 do r[i]=i end; "
+                           "assert(r.x==7 and r[8]==8)") == LUA_OK);
+  require(luaL_dostring(
+              L, "return setmetatable({[3]={}}, "
+                 "{__newindex=function(t,k,v) rawset(t,k,-v) end})") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, -2);
+  lua_pushinteger(L, 7);
+  lua_pushinteger(L, 1);
+  lua_pushinteger(L, -2);
+  require(lua_pcall(L, 4, 0, 0) == LUA_OK);
+  require(lua_rawgeti(L, -1, 7) == LUA_TNUMBER && lua_tointeger(L, -1) == -7);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, -1, 3) == LUA_TNUMBER && lua_tointeger(L, -1) == 3);
+
+  require(luaL_loadstring(L, "local t=...; "
+                             "for i=1,65540 do t[i]=i end; "
+                             "assert(rawlen(t)==65540); "
+                             "for i=65540,65533,-1 do "
+                             "  assert(t[i]==i); t[i]=nil; assert(#t==i-1) "
+                             "end") == LUA_OK);
+  lua_createtable(L, 65540, 0);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+}
+
+static void *edit_shared_row(void *thread) {
+  lua_State *L = thread;
+  lua_Integer key = lua_tointeger(L, 2);
+  lua_rawseti(L, 1, key);
+  return NULL;
+}
+
+static int collect_private_rows(lua_State *L) {
+  lua_Integer count = luaL_checkinteger(L, 2);
+  for (lua_Integer i = 2; i <= count; i += 2) {
+    const Table *row;
+    LuaAllocPage *page;
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    row = lua_topointer(L, -1);
+    page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+    if (page != NULL) {
+      require(luaA_tableowner(row) == (uintptr_t)L);
+      require(lua_gc(L, LUA_GCCOLLECT) == 0);
+      require(!luaMP_taskprivate(page));
+      require(luaA_tableowner(row) == (uintptr_t)L);
+      return 0;
+    }
+    lua_pop(L, 1);
+  }
+  require(0);
+  return 0;
+}
+
+static void check_published_run_edits(lua_State *L, int rows, int weak) {
+  const Table *table = lua_topointer(L, rows);
+  const uint64_t *cards = luaH_arraycards(table);
+  unsigned kept = 0, replaced = 0;
+  for (unsigned card = 0; card < luaH_arraycardcount(table->asize); ++card) {
+    uint64_t stamp = __atomic_load_n(&cards[card], __ATOMIC_ACQUIRE);
+    if (luaH_cardhasrun(stamp) && luaH_cardruncount(stamp) > 1) {
+      kept = card * LUA_ARRAY_CARD_SLOTS + luaH_cardrunstart(stamp) + 1;
+      replaced = kept + luaH_cardruncount(stamp) - 1;
+      break;
+    }
+  }
+  require(replaced != 0);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  lua_rawseti(L, weak, 1);
+  lua_newtable(L);
+  lua_pushinteger(L, 73);
+  lua_rawseti(L, -2, 1);
+  lua_rawseti(L, rows, replaced);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 73);
+  lua_pop(L, 1);
+
+  require(lua_getmetatable(L, weak));
+  require(lua_setmetatable(L, rows));
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, rows, kept) == LUA_TNIL);
+  lua_pop(L, 1);
+  lua_pushnil(L);
+  require(lua_setmetatable(L, rows));
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, rows, replaced) == LUA_TTABLE);
+  lua_pop(L, 1);
+}
+
+static void check_private_table_batch(lua_State *L) {
+  enum { count = 4096, edit_limit = count * 3 / 4 };
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  lua_State *worker, *writers[2];
+  pthread_t edits[2];
+  LuaAllocPage *previous_page = NULL;
+  const LuaAllocBlock *dead_slot;
+  const Table *shared_first;
+  int status, results, page_row = 0, weak_row = 0, later_row = 0, rows, weak;
+  int previous_row = 0, older_row = 0, scalar_row = 0;
+  lua_settop(L, 0);
+  require(luaL_dostring(L, "return function(n,collect) "
+                           "local rows={}; "
+                           "for first=1,n,96 do "
+                           "local last=math.min(first+95,n); "
+                           "for i=first,last do rows[i]={} end; "
+                           "for i=first,math.min(last,n*3//4),2 do "
+                           "rows[i][1]={i} end; "
+                           "for i=first+1,math.min(last,n*3//4),2 do "
+                           "rows[i][1]=i end end; "
+                           "collect(rows,n); "
+                           "return rows end") == LUA_OK);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  worker = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, worker, 1);
+  lua_pushinteger(worker, count);
+  lua_pushcfunction(worker, collect_private_rows);
+  __atomic_store_n(&nursery_batches, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_batch_polls, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_crossings, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&nursery_remembered_edits, 0, __ATOMIC_RELAXED);
+  row_retry.writer = worker;
+  row_retry.missed = row_retry.resumed = 0;
+  require(luaSC_submit(&scheduler, &task, worker, 2) == 0);
+  luaSC_wait(&task);
+  row_retry.writer = NULL;
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1 && lua_rawlen(L, -1) == count);
+  require(__atomic_load_n(&nursery_batches, __ATOMIC_RELAXED) > 0);
+  require(__atomic_load_n(&nursery_batch_polls, __ATOMIC_RELAXED) > 0);
+  require(__atomic_load_n(&nursery_crossings, __ATOMIC_RELAXED) > 0);
+  require(__atomic_load_n(&nursery_remembered_edits, __ATOMIC_RELAXED) > 0);
+  require(row_retry.missed > 0 && row_retry.resumed == row_retry.missed + 1);
+  rows = lua_gettop(L);
+  for (int i = 1; i <= count; ++i) {
+    const Table *row;
+    LuaAllocPage *page;
+    require(lua_rawgeti(L, rows, i) == LUA_TTABLE);
+    row = lua_topointer(L, -1);
+    page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+    if (i <= edit_limit && (i & 1) != 0) {
+      require(page == NULL);
+      require(lua_rawgeti(L, -1, 1) == LUA_TTABLE);
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+              lua_tointeger(L, -1) == i);
+      lua_pop(L, 2);
+    } else if (i <= edit_limit) {
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+              lua_tointeger(L, -1) == i);
+      lua_pop(L, 1);
+      if (page != NULL) {
+        require(luaH_array(row) == luaH_firstarray(row));
+        require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
+        scalar_row = i;
+      }
+    } else {
+      require(lua_rawlen(L, -1) == 0);
+      page = luaA_ownerpage(__atomic_load_n(&row->sharing, __ATOMIC_ACQUIRE));
+      if (page != NULL) {
+        require(!luaMP_taskprivate(page) && luaMP_rowowner(page) == NULL);
+        require(luaA_tableowner(row) == LUA_OBJECT_SHARED);
+        if (page == previous_page && older_row != 0) {
+          page_row = i;
+          weak_row = previous_row;
+          later_row = older_row;
+        }
+        older_row = page == previous_page ? previous_row : 0;
+        previous_page = page;
+        previous_row = i;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  require(page_row != 0 && weak_row != 0 && later_row != 0 && scalar_row != 0);
+  lua_newtable(L);
+  weak = lua_gettop(L);
+  lua_newtable(L);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  require(lua_setmetatable(L, weak));
+  require(lua_rawgeti(L, rows, weak_row) == LUA_TTABLE);
+  dead_slot = (const LuaAllocBlock *)lua_topointer(L, -1) - 1;
+  lua_rawseti(L, weak, 1);
+  lua_pushnil(L);
+  lua_rawseti(L, rows, weak_row);
+
+  for (int i = 0; i < 2; ++i) {
+    writers[i] = lua_newthread(L);
+    require(lua_rawgeti(L, rows, scalar_row) == LUA_TTABLE);
+    lua_xmove(L, writers[i], 1);
+    lua_pushinteger(writers[i], i + 1);
+    lua_newtable(writers[i]);
+    lua_pushinteger(writers[i], i + 1);
+    lua_rawseti(writers[i], -2, 1);
+  }
+  for (int i = 0; i < 2; ++i)
+    require(pthread_create(&edits[i], NULL, edit_shared_row, writers[i]) == 0);
+  for (int i = 0; i < 2; ++i)
+    require(pthread_join(edits[i], NULL) == 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, scalar_row) == LUA_TTABLE);
+  for (int i = 1; i <= 2; ++i) {
+    require(lua_rawgeti(L, -1, i) == LUA_TTABLE);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == i);
+    lua_pop(L, 2);
+  }
+  lua_pop(L, 1);
+  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  shared_first = lua_topointer(L, -1);
+  lua_xmove(L, writers[0], 1);
+  lua_replace(writers[0], 1);
+  lua_pushinteger(writers[0], LUA_MININTEGER);
+  lua_rawseti(writers[0], 1, 1);
+  require(lua_rawgeti(L, rows, page_row) == LUA_TTABLE);
+  require(luaH_array(shared_first) == luaH_firstarray(shared_first));
+  require(lua_rawlen(L, -1) == 1);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+          lua_tointeger(L, -1) == LUA_MININTEGER);
+  lua_pop(L, 2);
+  /* Weak reachability must release a page slot even when its neighbors
+   * survive. Neither the intervening major nor the minor collections
+   * need to transfer this leaf's mark into its header. */
+  require(lua_rawgeti(L, rows, later_row) == LUA_TTABLE);
+  dead_slot = (const LuaAllocBlock *)lua_topointer(L, -1) - 1;
+  {
+    LuaAllocPage *page = luaMP_page(dead_slot);
+    GCObject *leaf = (GCObject *)(dead_slot + 1);
+    unsigned slot = luaMP_slotindex(page, dead_slot);
+    require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+            LUA_TASK_PAGE_MARK);
+    if (luaC_kind(G(L)) == KGC_GENMINOR) {
+      GCObject *owner = (GCObject *)lua_topointer(L, rows);
+      uint64_t age = (uint64_t)AGEBITS << ((slot % 8) * 8);
+      /* Put this adopted leaf in the next young cohort. Leave the array as
+       * its only root so both minor traces discover it through the page. */
+      lua_pop(L, 1);
+      lua_gc(L, LUA_GCSTOP);
+      lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+      lua_lock(L);
+      __atomic_fetch_and(&luaMP_leafmarks(page)[slot / 8], ~age,
+                         __ATOMIC_RELAXED);
+      luaMP_young(page, G(L)->sweep_plan.epoch + 1);
+      luaC_noteyoung(G(L));
+      luaC_syncbarrier(L, owner, leaf);
+      lua_unlock(L);
+      require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
+      require(getage(leaf) == G_SURVIVAL);
+      require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+              LUA_TASK_PAGE_MARK);
+      require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
+      require(getage(leaf) == G_OLD);
+      require(__atomic_load_n(&leaf->marked, __ATOMIC_RELAXED) ==
+              LUA_TASK_PAGE_MARK);
+      lua_gc(L, LUA_GCRESTART);
+      require(lua_rawgeti(L, rows, later_row) == LUA_TTABLE);
+    }
+  }
+  lua_rawseti(L, weak, 1);
+  lua_pushnil(L);
+  lua_rawseti(L, rows, later_row);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, weak, 1) == LUA_TNIL);
+  require(!(luaMP_header(dead_slot) & LUA_BLOCK_COLLECTABLE));
+  lua_pop(L, 1);
+  check_published_run_edits(L, rows, weak);
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
+static void check_mixed_table_loop(lua_State *L) {
+  const LClosure *closure;
+  require(
+      luaL_dostring(
+          L,
+          "local function make(value, _ENV) "
+          "  return function(box, key, expected, n) "
+          "    for i=1,n do "
+          "      box[key]=value "
+          "      local observed=box[key] "
+          "      assert(observed==expected or observed==nil) "
+          "      box[key]=nil "
+          "    end "
+          "    return n "
+          "  end "
+          "end "
+          "local builtin=assert "
+          "local env={assert=builtin} "
+          "local box, value, alternate, key = {}, {}, {}, 'field' "
+          "local run=make(value, env) "
+          "assert(run(box,key,value,800)==800 and box[key]==nil) "
+          "assert(make(nil,env)(box,key,value,800)==800) "
+          "local comparisons=0 "
+          "setmetatable(value,{__eq=function(a,b) "
+          "  assert(rawequal(a,value) and rawequal(b,alternate)) "
+          "  comparisons=comparisons+1 "
+          "  if comparisons==13 then return coroutine.yield('eq') end "
+          "  return true "
+          "end}) "
+          "local co=coroutine.create(run) "
+          "local ok, result=coroutine.resume(co,box,key,alternate,300) "
+          "assert(ok and result=='eq' and rawequal(box[key],value)) "
+          "ok,result=coroutine.resume(co,true) "
+          "assert(ok and result==300 and comparisons==300 and box[key]==nil) "
+          "ok,result=pcall(run,box,key,false,20) "
+          "assert(not ok and result:match('assertion failed')) "
+          "assert(rawequal(box[key],value)) "
+          "local calls=0 "
+          "env.assert=function(flag) "
+          "  calls=calls+1; builtin(flag) "
+          "  if calls==1 then coroutine.yield('rebound') end "
+          "end "
+          "co=coroutine.create(run) "
+          "ok,result=coroutine.resume(co,box,key,value,300) "
+          "assert(ok and result=='rebound' and rawequal(box[key],value)) "
+          "ok,result=coroutine.resume(co) "
+          "assert(ok and result==300 and calls==300 and box[key]==nil) "
+          "env.assert=builtin "
+          "local events=0 "
+          "debug.sethook(function() events=events+1 end, '', 3) "
+          "result=run(box,key,value,20) "
+          "debug.sethook() "
+          "assert(result==20 and events>20) "
+          "return run") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+}
+
+static void check_parallel(lua_State *L) {
+  enum { WIDTH = 4, WORK = 24000 };
+  LuaSchedulerConfig config = {
+      .slots = WIDTH,
+      .carriers = 2 * WIDTH,
+      .native_limit = WIDTH,
+      .callback_limit = WIDTH,
+  };
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[WIDTH] = {0};
+  const Proto *proto = load_loop(L);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, child, 1);
+    row(child, 0);
+    lua_pushinteger(child, WORK);
+    lua_pushinteger(child, 1);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 3) == 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < WIDTH; i++) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1);
+    require(lua_tointeger(L, -1) == expected(WORK));
+    lua_pop(L, 1);
+  }
+  require(executable_requests == 1);
+  require(proto->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->native_loop_bytes == 0);
+}
+
+static void check_indexed_loops(lua_State *L) {
+  enum { WIDTH = 4, WORK = 6000 };
+  LuaSchedulerConfig config = {.slots = WIDTH,
+                               .carriers = 2 * WIDTH,
+                               .native_limit = WIDTH,
+                               .callback_limit = WIDTH};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[WIDTH] = {0};
+  const LClosure *indexed, *negate;
+  require(luaL_dostring(
+              L, "local function indexed(rows, offset, n) "
+                 "  for i=1,n do rows[-(offset+i)] = i end "
+                 "  local sum = 0 "
+                 "  for i=1,n do sum = sum + rows[-(offset+i)] end "
+                 "  return sum "
+                 "end "
+                 "local function negate(value) "
+                 "  local result, sum = nil, 0 "
+                 "  for i=1,700 do result = -value; sum = sum + i end "
+                 "  assert(sum == 245350) "
+                 "  return result "
+                 "end "
+                 "assert(indexed({}, 0, 700) == 245350) "
+                 "local writes = 0 "
+                 "local proxy = setmetatable({}, {__newindex=function(t,k,v) "
+                 "  writes = writes + 1; rawset(t,k,v) "
+                 "end}) "
+                 "assert(indexed(proxy, 0, 700) == 245350 and writes == 700) "
+                 "assert(negate(math.mininteger) == math.mininteger) "
+                 "assert(1/negate(0.0) == -math.huge) "
+                 "local calls = 0 "
+                 "local value = setmetatable({}, {__unm=function() "
+                 "  calls = calls + 1; return 19 "
+                 "end}) "
+                 "assert(negate(value) == 19 and calls == 700) "
+                 "return indexed, negate") == LUA_OK);
+  indexed = lua_topointer(L, 1);
+  negate = lua_topointer(L, 2);
+  require(indexed->p->sizeloops == 2 && negate->p->sizeloops == 1);
+  require(indexed->p->loops[0].entry > LUA_LOOP_UNAVAILABLE &&
+          indexed->p->loops[1].entry > LUA_LOOP_UNAVAILABLE &&
+          negate->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+  lua_newtable(L);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_xmove(L, child, 2);
+    lua_pushinteger(child, i * WORK);
+    lua_pushinteger(child, WORK);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 3) == 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < WIDTH; ++i) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1);
+    require(lua_tointeger(L, -1) == WORK * (WORK + 1) / 2);
+    lua_pop(L, 1);
+  }
+  for (int i = 0; i < WIDTH * WORK; ++i) {
+    require(lua_rawgeti(L, 2, -1 - i) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == i % WORK + 1);
+    lua_pop(L, 1);
+  }
+  require(luaL_dostring(
+              L,
+              "return function(rows) "
+              "  local payload = {77} "
+              "  rows[-17] = payload "
+              "  collectgarbage('collect') "
+              "  assert(rawequal(rows[-17.0], payload) and rows[-17][1] == 77) "
+              "  rows[-17] = 17 "
+              "  rows[0] = 3 "
+              "  assert(rows[-17] == 17 and rows[0] == 3) "
+              "  rows[0] = nil "
+              "  local reads, writes = 0, 0 "
+              "  setmetatable(rows, { "
+              "    __index=function(_, k) "
+              "      assert(k == 0); reads=reads+1; return 8 "
+              "    end, "
+              "    __newindex=function(t, k, v) "
+              "      assert(k == 0); writes=writes+1; rawset(t, k, v) "
+              "    end "
+              "  }) "
+              "  assert(rows[0] == 8) "
+              "  rows[0] = 9 "
+              "  assert(rows[0] == 9 and reads == 1 and writes == 1) "
+              "end") == LUA_OK);
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
+static void check_cancel(lua_State *L) {
+  LuaSchedulerConfig config = {
+      .slots = 1,
+      .carriers = 2,
+      .native_limit = 1,
+      .callback_limit = 1,
+  };
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  const Proto *proto = load_loop(L);
+  lua_State *child;
+  int status, results, started;
+  run(L, 700);
+  require(proto->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  row(L, 0);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  lua_xmove(L, child, 2);
+  lua_pushinteger(child, 100000000);
+  lua_pushinteger(child, 1);
+  require(luaSC_submit(&scheduler, &task, child, 3) == 0);
+  lua_pop(L, 1);
+  do {
+    started = lua_getfield(L, 2, "timestamp") == LUA_TNUMBER;
+    lua_pop(L, 1);
+    if (!started)
+      sched_yield();
+  } while (!started);
+  require(luaTK_requeststop(&task.root) == LUA_OK);
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_ERRRUN && results == 1 && task.root.stop_delivered);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->native_loop_bytes == 0);
+}
+
+static unsigned field_calls, field_ticks;
+
+static void count_field_instructions(lua_State *L, lua_Debug *debug) {
+  (void)L;
+  (void)debug;
+  field_ticks++;
+}
+
+static int resume_field(lua_State *L, int status, lua_KContext value) {
+  require(status == LUA_YIELD);
+  lua_pushinteger(L, (lua_Integer)value);
+  return 1;
+}
+
+static int userdata_field(lua_State *L) {
+  const int *value = lua_touserdata(L, 1);
+  require(value != NULL && strcmp(lua_tostring(L, 2), "amount") == 0);
+  field_calls++;
+  if (field_calls == 200) {
+    lua_Debug caller;
+    require(lua_getstack(L, 1, &caller));
+    require(lua_getinfo(L, "l", &caller) && caller.currentline == 4);
+    require(lua_checkstack(L, 2048));
+  }
+  if (field_calls == 317) {
+    lua_pushinteger(L, field_calls);
+    return lua_yieldk(L, 1, (lua_KContext)*value, resume_field);
+  }
+  if (field_calls == 419)
+    lua_sethook(L, count_field_instructions, LUA_MASKCOUNT, 1);
+  lua_pushinteger(L, *value);
+  return 1;
+}
+
+static int replacement_field(lua_State *L) {
+  lua_pushinteger(L, 3);
+  lua_pushinteger(L, 99);
+  return 2;
+}
+
+static unsigned method_calls;
+
+static int next_method(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL || lua_istable(L, 1));
+  require(lua_tointeger(L, 2) == (lua_Integer)++method_calls);
+  lua_pushinteger(L, 3);
+  return 1;
+}
+
+static int first_method(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL);
+  require(lua_tointeger(L, 2) == (lua_Integer)++method_calls);
+  if (method_calls == 257) {
+    require(lua_getmetatable(L, 1));
+    lua_newtable(L);
+    lua_pushcfunction(L, next_method);
+    lua_setfield(L, -2, "step");
+    lua_setfield(L, -2, "__index");
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushinteger(L, 2);
+  return 1;
+}
+
+static int method_lookup(lua_State *L) {
+  require(lua_touserdata(L, 1) != NULL);
+  require(strcmp(luaL_checkstring(L, 2), "step") == 0);
+  lua_pushcfunction(L, next_method);
+  return 1;
+}
+
+static void check_native_methods(lua_State *L) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  const LClosure *loop;
+
+  require(luaL_dostring(L, "return function(object) "
+                           "local sum=0; for i=1,600 do "
+                           "  sum=sum+object:step(i) "
+                           "end; return sum end") == LUA_OK);
+  loop = lua_topointer(L, 1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_newtable(L);
+  lua_pushcfunction(L, first_method);
+  lua_setfield(L, -2, "step");
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, 2));
+  lua_newtable(L);
+  lua_pushcfunction(L, next_method);
+  lua_setfield(L, -2, "step");
+  require(luaSC_init(L, &scheduler, &config) == 0);
+
+  for (int mode = 0; mode < 3; mode++) {
+    LuaScheduledTask task = {0};
+    lua_State *child = lua_newthread(L);
+    int status, results;
+    if (mode == 1) {
+      require(lua_getmetatable(L, 2));
+      lua_pushcfunction(L, method_lookup);
+      lua_setfield(L, -2, "__index");
+      lua_pop(L, 1);
+    }
+    method_calls = 0;
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, mode == 2 ? 3 : 2);
+    lua_xmove(L, child, 2);
+    require(luaSC_submit(&scheduler, &task, child, 1) == 0);
+    lua_pop(L, 1);
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && method_calls == 600);
+    require(lua_tointeger(L, -1) == (mode == 0 ? 1800 - 257 : 1800));
+    require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 1);
+  }
+  require(luaSC_destroy(L, &scheduler) == 0);
+}
+
+static int replace_userdata_field(lua_State *L) {
+  require(lua_getmetatable(L, 1));
+  lua_pushcfunction(L, replacement_field);
+  lua_setfield(L, -2, "__index");
+  lua_pushinteger(L, 2);
+  return 1;
+}
+
+static int replace_userdata_metatable(lua_State *L) {
+  lua_createtable(L, 0, 32);
+  lua_pushcfunction(L, replacement_field);
+  lua_setfield(L, -2, "__index");
+  lua_pushboolean(L, 1);
+  lua_setfield(L, -2, "unrelated");
+  require(lua_setmetatable(L, 1));
+  lua_pushinteger(L, 2);
+  return 1;
+}
+
+static int userdata_reference(lua_State *L) {
+  require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+  field_calls++;
+  return 1;
+}
+
+static int resize_field_metatable(lua_State *L) {
+  static char extra_keys[32];
+  int amount = (++field_calls & 1) != 0;
+  require(strcmp(luaL_checkstring(L, 2), amount ? "amount" : "count") == 0);
+  if (field_calls == 130) {
+    require(lua_getmetatable(L, 1));
+    for (unsigned i = 0; i < sizeof(extra_keys); ++i) {
+      lua_pushinteger(L, i);
+      lua_rawsetp(L, -2, &extra_keys[i]);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+  } else if (field_calls == 258) {
+    require(lua_getmetatable(L, 1));
+    lua_newtable(L);
+    lua_pushinteger(L, 7);
+    lua_setfield(L, -2, "amount");
+    lua_pushinteger(L, 11);
+    lua_setfield(L, -2, "count");
+    lua_setfield(L, -2, "__index");
+  }
+  lua_pushinteger(L, amount ? 2 : 4);
+  return 1;
+}
+
+static void check_native_fields(lua_State *L) {
+  const LClosure *closure;
+  lua_State *child;
+  int *value, results;
+  require(luaL_dostring(L, "return function(row, n)\n"
+                           "  local sum = 0\n"
+                           "  for i = 1, n do\n"
+                           "    sum = sum + row.amount\n"
+                           "  end\n"
+                           "  return sum\n"
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, 1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  lua_pushvalue(L, 1);
+  lua_newtable(L);
+  lua_pushinteger(L, 2);
+  lua_setfield(L, -2, "amount");
+  lua_pushinteger(L, 700);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 1400);
+  lua_pop(L, 1);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  value = lua_newuserdatauv(child, sizeof(*value), 0);
+  *value = 3;
+  lua_newtable(child);
+  lua_pushcfunction(child, userdata_field);
+  lua_setfield(child, -2, "__index");
+  require(lua_setmetatable(child, -2));
+  lua_pushinteger(child, 700);
+  require(lua_resume(child, L, 2, &results) == LUA_YIELD);
+  require(results == 1 && lua_tointeger(child, -1) == 317);
+  lua_pop(child, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_resume(child, L, 0, &results) == LUA_OK);
+  require(results == 1 && lua_tointeger(child, -1) == 2100);
+  require(field_calls == 700 && field_ticks > 200);
+
+  lua_pushvalue(L, 1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_newtable(L);
+  lua_pushcfunction(L, replace_userdata_field);
+  lua_setfield(L, -2, "__index");
+  lua_newtable(L);
+  lua_pushliteral(L, "kv");
+  lua_setfield(L, -2, "__mode");
+  require(lua_setmetatable(L, -2));
+  require(lua_setmetatable(L, -2));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushinteger(L, 100);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 299);
+
+  lua_pushvalue(L, 1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, replace_userdata_metatable);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  lua_pushinteger(L, 100);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 299);
+
+  /* A table read after a native result must resume at the table read,
+     retaining the returned value and the already executed C call. */
+  field_calls = 0;
+  require(luaL_dostring(L, "return function(row) "
+                           "local sum = 0; for i = 1, 700 do "
+                           "sum = sum + row.reference.amount end; return sum "
+                           "end") == LUA_OK);
+  lua_newuserdatauv(L, 1, 1);
+  lua_createtable(L, 0, 1);
+  lua_pushinteger(L, 3);
+  lua_setfield(L, -2, "amount");
+  require(lua_setiuservalue(L, -2, 1));
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, userdata_reference);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 2100 && field_calls == 700);
+
+  field_calls = 0;
+  require(luaL_dostring(L, "return function(row) "
+                           "local sum = 0; for i = 1, 700 do "
+                           "sum = sum + row.amount + row.count end; return sum "
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  lua_pushvalue(L, -1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, resize_field_metatable);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(field_calls == 258 && lua_tointeger(L, -1) == 129 * 6 + 571 * 18);
+}
+
+enum { APPEND_BLOCK_AT = 160, APPEND_RACE_ROUNDS = 64 };
+static unsigned append_calls, append_stage;
+static pthread_barrier_t append_race;
+
+static void wait_for_append_stage(unsigned stage) {
+  while (__atomic_load_n(&append_stage, __ATOMIC_ACQUIRE) != stage)
+    sched_yield();
+}
+
+static void meet_append_race(void) {
+  int status = pthread_barrier_wait(&append_race);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static int wait_for_foreign_stack(lua_State *L) {
+  require(lua_checkstack(L, 2));
+  require(lua_gettop(L) == 2);
+  __atomic_store_n(&append_stage, 1, __ATOMIC_RELEASE);
+  wait_for_append_stage(2);
+  require(lua_gettop(L) == 3);
+  lua_pushinteger(L, 7);
+  __atomic_store_n(&append_stage, 3, __ATOMIC_RELEASE);
+  wait_for_append_stage(4);
+  return 1;
+}
+
+static int raise_from_native(lua_State *L) {
+  lua_pushinteger(L, 19);
+  return lua_error(L);
+}
+
+static int blocking_field_result(lua_State *L) {
+  ++append_calls;
+  if (append_calls < APPEND_BLOCK_AT) {
+    require(lua_gettop(L) == 2);
+    lua_pushinteger(L, 3);
+    require(lua_gettop(L) == 3);
+    return 1;
+  }
+  if (append_calls == APPEND_BLOCK_AT) {
+    lua_pushcfunction(L, wait_for_foreign_stack);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  } else {
+    if (append_calls > APPEND_BLOCK_AT &&
+        append_calls <= APPEND_BLOCK_AT + APPEND_RACE_ROUNDS) {
+      lua_Integer first, second;
+      meet_append_race();
+      if (append_calls & 1)
+        lua_pushinteger(L, 7);
+      else
+        lua_pushnumber(L, 7.0);
+      meet_append_race();
+      require(lua_gettop(L) == 4);
+      first = lua_tointeger(L, 3);
+      second = lua_tointeger(L, 4);
+      require((first == 7 && second == 9) || (first == 9 && second == 7));
+    }
+    if (append_calls == APPEND_BLOCK_AT + APPEND_RACE_ROUNDS + 1) {
+      lua_pushcfunction(L, raise_from_native);
+      require(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+      require(lua_tointeger(L, -1) == 19);
+      lua_pop(L, 1);
+    }
+    lua_pushinteger(L, 3);
+  }
+  return 1;
+}
+
+static int repeat_native_appends(lua_State *L) {
+  lua_Integer sum = 0;
+  for (unsigned i = 0; i < 700; i++) {
+    blocking_field_result(L);
+    sum += lua_tointeger(L, -1);
+    lua_settop(L, 2);
+  }
+  lua_pushinteger(L, sum);
+  return 1;
+}
+
+static void check_native_append(lua_State *L, int standalone) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  lua_State *child;
+  const LClosure *closure;
+  int status, results;
+  const char *program =
+      standalone ? "return function(probe) local sum=probe(1,2); return sum end"
+                 : "return function(row) "
+                   "  local sum = 0; for i = 1, 700 do "
+                   "    sum = sum + row.amount "
+                   "  end; return sum "
+                   "end";
+  require(luaL_dostring(L, program) == LUA_OK);
+  closure = lua_topointer(L, 1);
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  if (standalone)
+    lua_pushcfunction(child, repeat_native_appends);
+  else {
+    lua_newuserdatauv(child, 1, 0);
+    lua_newtable(child);
+    lua_pushcfunction(child, blocking_field_result);
+    lua_setfield(child, -2, "__index");
+    require(lua_setmetatable(child, -2));
+  }
+  require(pthread_barrier_init(&append_race, NULL, 2) == 0);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  require(luaSC_submit(&scheduler, &task, child, 1) == 0);
+
+  wait_for_append_stage(1);
+  if (!standalone)
+    require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(lua_gettop(child) == 2 && lua_checkstack(child, 8192));
+  lua_pushliteral(child, "foreign root");
+  lua_gc(L, LUA_GCCOLLECT);
+  require(strcmp(lua_tostring(child, -1), "foreign root") == 0);
+  __atomic_store_n(&append_stage, 2, __ATOMIC_RELEASE);
+
+  wait_for_append_stage(3);
+  require(lua_gettop(child) == 4 && lua_tointeger(child, -1) == 7);
+  lua_pushinteger(child, 53);
+  lua_replace(child, -2);
+  lua_gc(L, LUA_GCCOLLECT);
+  __atomic_store_n(&append_stage, 4, __ATOMIC_RELEASE);
+  for (unsigned round = 0; round < APPEND_RACE_ROUNDS; round++) {
+    meet_append_race();
+    lua_pushinteger(child, 9);
+    if (round % 8 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+    meet_append_race();
+  }
+
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1 && append_calls == 700);
+  require(lua_tointeger(L, -1) == 699 * 3 + 53);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(pthread_barrier_destroy(&append_race) == 0);
+}
+
+static int call_many(lua_State *L) {
+  lua_Integer n = luaL_checkinteger(L, 3);
+  for (lua_Integer i = 0; i < n; i++) {
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_call(L, 1, 0);
+  }
+  return 0;
+}
+
+static int finish_loop_call(lua_State *L, int status, lua_KContext value) {
+  require(status == LUA_OK || status == LUA_YIELD);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, (lua_Integer)value);
+  lua_call(L, 1, 0);
+  return 0;
+}
+
+static int loop_call(lua_State *L) {
+  lua_Integer value = luaL_checkinteger(L, 2);
+  require(lua_gettop(L) == 6 && lua_toboolean(L, 3));
+  require(strcmp(luaL_checkstring(L, 4), "literal") == 0);
+  require(lua_type(L, 5) == LUA_TBOOLEAN && !lua_toboolean(L, 5));
+  require(lua_tointeger(L, 6) == 8);
+  if (value == 317 && lua_isyieldable(L)) {
+    lua_pushinteger(L, value);
+    return lua_yieldk(L, 1, (lua_KContext)value, finish_loop_call);
+  }
+  return finish_loop_call(L, LUA_OK, (lua_KContext)value);
+}
+
+static unsigned width_calls;
+
+static int loop_argument_width(lua_State *L) {
+  int width = (int)(width_calls++ % 3);
+  require(lua_gettop(L) == (width == 0 ? 9 : width));
+  if (width == 0) {
+    require(strcmp(luaL_checkstring(L, 3), "short") == 0);
+    require(lua_type(L, 4) == LUA_TBOOLEAN && !lua_toboolean(L, 4));
+    require(lua_type(L, 5) == LUA_TNUMBER && lua_tonumber(L, 5) == 1.5);
+    require(strcmp(luaL_checkstring(L, 6),
+                   "a long literal argument across an opaque native call") ==
+            0);
+    require(lua_tointeger(L, 8) == 8 && lua_tointeger(L, 9) == 9);
+    lua_settop(L, 1);
+  } else if (width == 2)
+    require(lua_tointeger(L, 2) == 2);
+  require(lua_type(L, 8) == LUA_TNONE);
+  return 0;
+}
+
+static int loop_argument_branch(lua_State *L) {
+  require(lua_gettop(L) == 6);
+  require(lua_isinteger(L, 1) && lua_tointeger(L, 3) == 17);
+  if (lua_toboolean(L, 6))
+    require(strcmp(luaL_checkstring(L, 2), "selected") == 0);
+  else
+    require(lua_type(L, 2) == LUA_TBOOLEAN && !lua_toboolean(L, 2));
+  require(lua_toboolean(L, 4) && strcmp(luaL_checkstring(L, 5), "suffix") == 0);
+  return 0;
+}
+
+typedef struct ArgumentProbe {
+  lua_Integer start;
+  unsigned calls;
+} ArgumentProbe;
+
+static unsigned argument_stage, argument_calls;
+static int alter_argument;
+
+static int observe_loop_arguments(lua_State *L) {
+  int isnumber;
+  int altered = alter_argument && ++argument_calls == 400;
+  lua_Integer value;
+  if (altered) {
+    __atomic_store_n(&argument_stage, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&argument_stage, __ATOMIC_ACQUIRE) != 2)
+      sched_yield();
+  }
+  value = lua_tointegerx(L, 3, &isnumber);
+  ArgumentProbe *probe = lua_touserdata(L, 1);
+  require(probe != NULL && lua_type(L, 1) == LUA_TUSERDATA);
+  require(isnumber && lua_isinteger(L, 3));
+  ++probe->calls;
+  require((lua_Unsigned)value ==
+          (altered ? 31 : (lua_Unsigned)probe->start + probe->calls));
+  require(strcmp(luaL_checkstring(L, 2), "marker") == 0);
+  require(lua_toboolean(L, 4) && lua_tointeger(L, 5) == 17);
+  if (probe->calls == 450) {
+    lua_pushinteger(L, 31);
+    lua_replace(L, 2);
+    require(lua_type(L, 2) == LUA_TNUMBER && lua_tointeger(L, 2) == 31);
+  }
+  return 0;
+}
+
+static void check_native_argument_values(lua_State *L, int literals) {
+  const lua_Integer bound = (lua_Integer)1 << 56;
+  const lua_Integer starts[] = {-bound - 350, bound - 350,
+                                LUA_MAXINTEGER - 350};
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  const LClosure *closure;
+  int where;
+
+  require(
+      luaL_dostring(
+          L,
+          literals
+              ? "return function(check, object, start) "
+                "for i=1,700 do check(object,'marker',start+i,true,17) end end"
+              : "return function(check, object, start, marker, flag, number) "
+                "for i=1,700 do check(object,marker,start+i,flag,number) end "
+                "end") == LUA_OK);
+  where = lua_gettop(L);
+  closure = lua_topointer(L, where);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < sizeof(starts) / sizeof(starts[0]); ++i) {
+    LuaScheduledTask task = {0};
+    lua_State *child = lua_newthread(L);
+    ArgumentProbe *probe;
+    int status, results;
+    lua_pushvalue(L, where);
+    lua_xmove(L, child, 1);
+    lua_pushcfunction(child, observe_loop_arguments);
+    probe = lua_newuserdatauv(child, sizeof(*probe), i == 0 ? 0 : 2);
+    *probe = (ArgumentProbe){starts[i], 0};
+    lua_pushvalue(child, -1);
+    lua_xmove(child, L, 1);
+    lua_pushinteger(child, starts[i]);
+    if (!literals) {
+      lua_pushliteral(child, "marker");
+      lua_pushboolean(child, 1);
+      lua_pushinteger(child, 17);
+    }
+    alter_argument = !literals && i == 1;
+    argument_calls = 0;
+    __atomic_store_n(&argument_stage, 0, __ATOMIC_RELAXED);
+    require(luaSC_submit(&scheduler, &task, child, literals ? 3 : 6) == 0);
+    if (alter_argument) {
+      while (__atomic_load_n(&argument_stage, __ATOMIC_ACQUIRE) != 1)
+        sched_yield();
+      require(lua_gettop(child) == 5 &&
+              lua_tointeger(child, 3) == starts[i] + 400);
+      require(lua_checkstack(child, 512));
+      lua_pushinteger(child, 31);
+      lua_replace(child, 3);
+      lua_gc(L, LUA_GCCOLLECT);
+      __atomic_store_n(&argument_stage, 2, __ATOMIC_RELEASE);
+    }
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 0 && probe->calls == 700);
+    lua_pop(L, 2);
+  }
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  lua_pop(L, 1);
+}
+
+static unsigned result_calls;
+
+static int resume_loop_result(lua_State *L, int status,
+                              lua_KContext iteration) {
+  require(status == LUA_YIELD);
+  lua_pushinteger(L, (lua_Integer)iteration + 1);
+  return 1;
+}
+
+static int produce_loop_results(lua_State *L) {
+  int count = (int)luaL_checkinteger(L, 1);
+  lua_Integer iteration = luaL_checkinteger(L, 2);
+  result_calls++;
+  if (iteration == 257)
+    require(lua_checkstack(L, 256));
+  if (iteration == 401) {
+    if (count == -1) {
+      lua_pushnil(L);
+      lua_pushliteral(L, "native result rejected");
+      return 2;
+    }
+    if (count == -2) {
+      lua_pushinteger(L, iteration);
+      return lua_yieldk(L, 1, (lua_KContext)iteration, resume_loop_result);
+    }
+  }
+  if (count < 0)
+    count = 1;
+  require(lua_checkstack(L, count + 1));
+  for (int i = 1; i <= count; i++) {
+    if (i == count && count > LUA_MINSTACK) {
+      lua_createtable(L, 0, 1);
+      lua_pushinteger(L, iteration + i);
+      lua_setfield(L, -2, "value");
+      break;
+    }
+    lua_pushinteger(L, iteration + i);
+  }
+  return count;
+}
+
+static int consume_loop_results(lua_State *L) {
+  int count = lua_gettop(L) - 1;
+  lua_Integer iteration = luaL_checkinteger(L, 1);
+  if (iteration == 353 && count > LUA_MINSTACK)
+    lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= count; i++) {
+    if (i == count && count > LUA_MINSTACK) {
+      require(lua_getfield(L, i + 1, "value") == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == iteration + i);
+      lua_pop(L, 1);
+    } else {
+      require(lua_tointeger(L, i + 1) == iteration + i);
+    }
+  }
+  lua_pushinteger(L, count);
+  lua_pushinteger(L, iteration + count);
+  return 2;
+}
+
+static void check_native_results(lua_State *L) {
+  static const int widths[] = {0, 1, 3, LUA_MINSTACK + 5};
+  static const lua_Integer series = 600 * 601 / 2;
+  const LClosure *loop;
+  lua_State *child;
+  int results;
+  require(luaL_dostring(L, "return function(produce,consume,branch,count) "
+                           "local total = 0 "
+                           "for i=1,600 do "
+                           "  if branch then "
+                           "    local a,b = consume(i,produce(count,i)) "
+                           "    total = total+a+(b or 0) "
+                           "  else "
+                           "    local first,second = produce(count,i) "
+                           "    total = total+(second or i) "
+                           "  end "
+                           "end "
+                           "return total end") == LUA_OK);
+  loop = lua_topointer(L, 1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  for (unsigned w = 0; w < sizeof(widths) / sizeof(*widths); w++) {
+    int width = widths[w];
+    for (int consumer = 0; consumer < 4; consumer++) {
+      lua_Integer expected = series + 1200 * width;
+      result_calls = 0;
+      lua_pushvalue(L, 1);
+      lua_pushcfunction(L, produce_loop_results);
+      if (consumer == 1) {
+        require(luaL_dostring(L, "return function(i,...) "
+                                 "local n = select('#',...) "
+                                 "for j=1,n do "
+                                 "  local v=select(j,...) "
+                                 "  if type(v)=='table' then v=v.value end "
+                                 "  assert(v == i+j) "
+                                 "end "
+                                 "return n,i+n end") == LUA_OK);
+      } else if (consumer == 2) {
+        lua_getglobal(L, "assert");
+        expected = width == 0 ? series : 2 * series + 600;
+      } else if (consumer == 3) {
+        lua_pushnil(L);
+        expected = series + (width >= 2 ? 1200 : 0);
+      } else {
+        lua_pushcfunction(L, consume_loop_results);
+      }
+      lua_pushboolean(L, consumer != 3);
+      lua_pushinteger(L, width);
+      require(lua_pcall(L, 4, 1, 0) == LUA_OK);
+      require(result_calls == 600 && lua_tointeger(L, -1) == expected);
+      lua_pop(L, 1);
+    }
+  }
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  lua_pushcfunction(child, produce_loop_results);
+  lua_pushcfunction(child, consume_loop_results);
+  lua_pushboolean(child, 1);
+  lua_pushinteger(child, -2);
+  result_calls = 0;
+  require(lua_resume(child, L, 4, &results) == LUA_YIELD);
+  require(results == 1 && lua_tointeger(child, -1) == 401);
+  lua_pop(child, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_resume(child, L, 0, &results) == LUA_OK);
+  require(results == 1 && lua_tointeger(child, -1) == series + 1200);
+  require(result_calls == 600);
+  lua_pop(L, 1);
+
+  require(luaL_dostring(L, "return function(produce) "
+                           "local sum = 0 "
+                           "for i=1,600 do sum=sum+assert(produce(-1,i)) end "
+                           "return sum end") == LUA_OK);
+  loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, produce_loop_results);
+  result_calls = 0;
+  require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
+  require(result_calls == 401 && lua_isstring(L, -1));
+  require(strstr(lua_tostring(L, -1), "native result rejected") != NULL);
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+}
+
+static int produce_native_string(lua_State *L) {
+  unsigned number = (unsigned)luaL_checkinteger(L, 1);
+  char data[82];
+  size_t size = 80 + number % 3;
+  memset(data, 'x', size);
+  data[0] = (char)(number & 255u);
+  lua_pushlstring(L, data, size);
+  return 1;
+}
+
+static void check_native_string_pages(lua_State *L, int scheduled) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  int status, results, sink;
+  lua_State *child;
+  lua_newtable(L);
+  sink = lua_gettop(L);
+  child = lua_newthread(L);
+  require(luaL_loadstring(child, "local produce,sink=...; "
+                                 "local first=produce(17); "
+                                 "local small=string.pack('<I4', 123456); "
+                                 "for i=1,16000 do "
+                                 "  local s=produce(i); "
+                                 "  assert(#s==80+i%3 and s:byte()==i%256); "
+                                 "  local p=string.pack('<I4', i); "
+                                 "  assert(string.unpack('<I4', p)==i); "
+                                 "end; "
+                                 "assert(#first==82 and first:byte()==17); "
+                                 "assert(string.unpack('<I4', small)==123456); "
+                                 "sink.first=first; sink.small=small; "
+                                 "return first") == LUA_OK);
+  lua_pushcfunction(child, produce_native_string);
+  lua_pushvalue(L, sink);
+  lua_xmove(L, child, 1);
+  if (scheduled) {
+    string_task = child;
+    string_page_resets = 0;
+    require(luaSC_init(L, &scheduler, &config) == 0);
+    require(luaSC_submit(&scheduler, &task, child, 2) == 0);
+    lua_pop(L, 1);
+    luaSC_wait(&task);
+    require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && string_page_resets != 0);
+    string_task = NULL;
+  } else {
+    require(lua_resume(child, L, 2, &results) == LUA_OK && results == 1);
+    lua_xmove(child, L, 1);
+    lua_remove(L, -2);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(L, sink, "first") == LUA_TSTRING);
+  require(lua_rawequal(L, -1, -2));
+  require(lua_rawlen(L, -1) == 82 && lua_tostring(L, -1)[0] == 17);
+  require(lua_getfield(L, sink, "small") == LUA_TSTRING);
+  require(lua_rawlen(L, -1) == 4 &&
+          memcmp(lua_tostring(L, -1), "\x40\xe2\x01\x00", 4) == 0);
+  lua_settop(L, sink - 1);
+  if (scheduled)
+    require(luaSC_destroy(L, &scheduler) == 0);
+}
+
+static void check_native_calls(lua_State *L) {
+  static const lua_Integer expected_sum = 700 * 701 / 2;
+  const LClosure *closure;
+  lua_State *child;
+  int results;
+  require(
+      luaL_dostring(L, "return function(call) "
+                       "local sum = 0; "
+                       "local function add(n) sum = sum + n end; "
+                       "for i=1,700 do call(add,i,true,'literal',false,8) end; "
+                       "return sum end") == LUA_OK);
+  closure = lua_topointer(L, 1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  lua_pushvalue(L, 1);
+  lua_pushcfunction(L, loop_call);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == expected_sum);
+  lua_pop(L, 1);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  lua_pushvalue(L, 1);
+  require(
+      luaL_dostring(
+          L,
+          "return function(add,i,ok,s,no,n) "
+          "assert(ok and s=='literal' and no==false and n==8); add(i) end") ==
+      LUA_OK);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == expected_sum);
+  lua_pop(L, 1);
+
+  child = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, child, 1);
+  lua_pushcfunction(child, loop_call);
+  require(lua_resume(child, L, 1, &results) == LUA_YIELD);
+  require(results == 1 && lua_tointeger(child, -1) == 317);
+  lua_pop(child, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_resume(child, L, 0, &results) == LUA_OK);
+  require(results == 1 && lua_tointeger(child, -1) == expected_sum);
+
+  require(
+      luaL_dostring(L, "return function(check) "
+                       "for i=1,700 do "
+                       "  check(i,2,'short',false,1.5,"
+                       "'a long literal argument across an opaque native call',"
+                       "7,8,9); check(i); check(i,2) "
+                       "end end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, loop_argument_width);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  require(width_calls == 2100 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+
+  require(luaL_dostring(
+              L, "return function(check,choose) "
+                 "for i=1,700 do "
+                 "  check(i,choose and 'selected',17,true,'suffix',choose) "
+                 "end end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  for (int choose = 0; choose <= 1; ++choose) {
+    lua_pushvalue(L, -1);
+    lua_pushcfunction(L, loop_argument_branch);
+    lua_pushboolean(L, choose);
+    require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+    require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  }
+}
+
+static void check_lua_calls(lua_State *L) {
+  const LClosure *loop, *callee;
+  require(
+      luaL_dostring(
+          L,
+          "local count, sum = 0, 0; "
+          "local function add(value) count=count+1; sum=sum+value end; "
+          "local function repeat_add(value,n) "
+          "  local step=add; for i=1,n do step(value) end end; "
+          "repeat_add(3,700); assert(count==700 and sum==2100); "
+          "local handled=0; "
+          "local alternate=setmetatable({}, {__add=function(a,b) "
+          "  handled=handled+1; return a+5 end}); "
+          "repeat_add(alternate,10); "
+          "assert(count==710 and sum==2150 and handled==10); "
+          "local failure={}; "
+          "local bad=setmetatable({}, {__add=function() error(failure) end}); "
+          "local ok,result=pcall(repeat_add,bad,1); "
+          "assert(not ok and result==failure and count==711 and sum==2150); "
+          "collectgarbage('collect'); "
+          "local hooks=0; debug.sethook(function() "
+          "  if debug.getinfo(2,'f').func==add then hooks=hooks+1 end "
+          "end,'c'); repeat_add(4,10); debug.sethook(); "
+          "assert(count==721 and sum==2190 and hooks==10); "
+          "return repeat_add,add") == LUA_OK);
+  loop = lua_topointer(L, 1);
+  callee = lua_topointer(L, 2);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(callee != NULL && callee->p->nativecall != NULL);
+  require(callee->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+}
+
+static void check_native_callbacks(lua_State *L) {
+  const LClosure *closure;
+  lua_pushcfunction(L, call_many);
+  lua_setglobal(L, "call_many");
+  require(luaL_dostring(
+              L,
+              "local total,calls,sample=0,0,nil; "
+              "function record(chunk) "
+              "  total=total+#chunk; calls=calls+1; "
+              "  if sample==nil then sample=chunk end "
+              "end; "
+              "call_many(record,'abc',400); "
+              "assert(total==1200 and calls==400 and sample=='abc'); "
+              "sample=nil; collectgarbage('collect'); "
+              "call_many(record,'xyz',10); "
+              "assert(total==1230 and calls==410 and sample=='xyz'); "
+              "local next=setmetatable({}, {__len=function() return 7 end}); "
+              "sample=nil; call_many(record,next,10); "
+              "assert(total==1300 and calls==420 and rawequal(sample,next)); "
+              "total,calls=math.maxinteger,math.maxinteger; "
+              "call_many(record,'x',2); "
+              "assert(total==math.mininteger+1 and calls==math.mininteger+1); "
+              "sample=nil; local long=('x'):rep(80); "
+              "call_many(record,long,2); "
+              "assert(total==math.mininteger+161 and calls==math.mininteger+3 "
+              "       and sample==long)") == LUA_OK);
+  require(lua_getglobal(L, "record") == LUA_TFUNCTION);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->nativecall != NULL);
+  require(closure->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  require(luaL_dostring(L,
+                        "collectgarbage('stop'); "
+                        "local value, calls = 0, 0; "
+                        "function overwrite(nextvalue) "
+                        "  calls=calls+1; value=nextvalue "
+                        "end; "
+                        "call_many(overwrite, 31, 400); "
+                        "local weak=setmetatable({}, {__mode='v'}); "
+                        "do local old={}; value=old; weak[1]=old end; "
+                        "call_many(overwrite, 41, 1); "
+                        "collectgarbage('collect'); "
+                        "assert(value==41 and calls==401 and weak[1]==nil)") ==
+          LUA_OK);
+}
+
+static void check_native_capture_values(lua_State *L) {
+  const LClosure *closure;
+  lua_pushcfunction(L, call_many);
+  lua_setglobal(L, "call_many");
+  require(luaL_dostring(
+              L,
+              "local target,hits=41,0; "
+              "local function compare(value) "
+              "  if value==target then hits=hits+1 end "
+              "end; "
+              "local function check(value,match,n) "
+              "  n=n or 1; local before=hits; "
+              "  call_many(compare,value,n); "
+              "  assert(hits==before+(match and n or 0)) "
+              "end; "
+              "check(41,true,400); check(42,false); check(41.0,true); "
+              "target=math.mininteger; check(math.mininteger,true); "
+              "target='short'; check('short',true); check('other',false); "
+              "target=('x'):rep(80); check(target,true); "
+              "check(('x'):rep(80),true); check(('y'):rep(80),false); "
+              "target=('x'):rep(4096); check(target,true); "
+              "check(('x'):rep(4096),true); check(('y'):rep(4096),false); "
+              "target=-0.0; check(0.0,true); target=0/0; check(target,false); "
+              "local calls=0; local mt={__eq=function() "
+              "  calls=calls+1; return true end}; "
+              "target=setmetatable({},mt); check(target,true); "
+              "check(setmetatable({},mt),true); assert(calls==1); "
+              "local joined='joined'; local function cell() return joined end; "
+              "debug.upvaluejoin(compare,1,cell,1); "
+              "collectgarbage('collect'); check('joined',true); "
+              "return compare") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->nativecall != NULL);
+  require(closure->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+}
+
+static pthread_barrier_t string_copy_barrier;
+
+static void wait_string_copy(void) {
+  int status = pthread_barrier_wait(&string_copy_barrier);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static int call_with_native_strings(lua_State *L) {
+  const char *retained = NULL;
+  char data[80];
+  char expected[sizeof(data)];
+  int mode = (int)luaL_checkinteger(L, 2);
+  enum { LOCAL_COPY, RETURN_VALUE, FOREIGN_COPY, KEEP = 240 };
+  lua_settop(L, 3); /* reserve a stack slot for an escaping argument */
+  memset(data, 'x', sizeof(data));
+  for (int i = 1; i <= 600; i++) {
+    data[0] = (char)(i % 128);
+    data[1] = (char)(i / 128);
+    lua_pushvalue(L, 1);
+    lua_pushlstring(L, data, sizeof(data));
+    if (i == KEEP) {
+      memcpy(expected, data, sizeof(data));
+      if (mode == LOCAL_COPY)
+        lua_copy(L, -1, 3);
+      else if (mode == FOREIGN_COPY) {
+        wait_string_copy();
+        wait_string_copy();
+      }
+    }
+    lua_call(L, 1, mode == RETURN_VALUE);
+    if (mode == RETURN_VALUE) {
+      if (i == KEEP)
+        lua_copy(L, -1, 3);
+      lua_pop(L, 1);
+    }
+    if (i == KEEP) {
+      size_t size;
+      retained = lua_tolstring(L, 3, &size);
+      require(retained != NULL && size == sizeof(expected));
+    }
+    if (retained != NULL)
+      require(memcmp(retained, expected, sizeof(expected)) == 0);
+  }
+  return 1;
+}
+
+static void check_native_string_lifetime(lua_State *L) {
+  static const char script[] =
+      "local driver,foreign=...; local keep,total=nil,0; "
+      "local function record(s) "
+      "  total=total+#s; if keep==nil then keep=s end "
+      "end; "
+      "local function echo(s) "
+      "  total=total+#s; return s "
+      "end; "
+      "local saved={driver(record,0)}; "
+      "collectgarbage('collect'); saved[2]=driver(echo,1); "
+      "if foreign then saved[3]=driver(record,2) end; "
+      "assert(keep:byte(1)==1 and keep:byte(2)==0); "
+      "assert(total==(foreign and 1800 or 1200)*80); "
+      "for _,s in ipairs(saved) do "
+      "  assert(#s==80 and s:byte(1)==112 "
+      "         and s:byte(2)==1 and s==saved[1]) "
+      "end; return true";
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  lua_State *child;
+  int status, results;
+  require(luaL_loadstring(L, script) == LUA_OK);
+  lua_pushcfunction(L, call_with_native_strings);
+  lua_pushboolean(L, 0);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK && lua_toboolean(L, -1));
+  lua_pop(L, 1);
+
+  child = lua_newthread(L);
+  require(pthread_barrier_init(&string_copy_barrier, NULL, 2) == 0);
+  require(luaL_loadstring(child, script) == LUA_OK);
+  lua_pushcfunction(child, call_with_native_strings);
+  lua_pushboolean(child, 1);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  require(luaSC_submit(&scheduler, &task, child, 2) == 0);
+  lua_pop(L, 1);
+  wait_string_copy();
+  lua_copy(child, -1, 3);
+  lua_gc(L, LUA_GCCOLLECT);
+  wait_string_copy();
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1 && lua_toboolean(L, -1));
+  lua_pop(L, 1);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(pthread_barrier_destroy(&string_copy_barrier) == 0);
+}
+
+static pthread_barrier_t capture_start;
+
+static int start_capture_race(lua_State *L) {
+  (void)L;
+  int status = pthread_barrier_wait(&capture_start);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+  return 0;
+}
+
+static void check_native_capture_race(lua_State *L, int joining) {
+  LuaSchedulerConfig config = {
+      .slots = 2, .carriers = 4, .native_limit = 2, .callback_limit = 2};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask tasks[2] = {0};
+  const LClosure *callback;
+  static const char writing_script[] =
+      "local value,calls=41,0; "
+      "local function overwrite(n) calls=calls+1; value=n end; "
+      "call_many(overwrite,41,400); "
+      "return function(native) "
+      "  start_capture_race(); "
+      "  if native then "
+      "    call_many(overwrite,41,4000); assert(calls==4400) "
+      "  else "
+      "    local marker={}; "
+      "    for i=1,4000 do "
+      "      value=marker; local seen=value; "
+      "      assert(rawequal(seen,marker) or seen==41) "
+      "    end "
+      "  end; return 51 "
+      "end, overwrite";
+  static const char joining_script[] =
+      "local value,integer,marker,seen=41,41,{},0; "
+      "local function read() "
+      "  local current=value; assert(current==integer or current==marker); "
+      "  seen=seen+1 "
+      "end; "
+      "local function original() return value end; "
+      "local function alternate() return marker end; "
+      "call_many(read,false,400); "
+      "return function(native) "
+      "  start_capture_race(); "
+      "  if native then "
+      "    call_many(read,false,4000); assert(seen==4400) "
+      "  else "
+      "    for i=1,4000 do "
+      "      value=marker; debug.upvaluejoin(read,1,alternate,1); "
+      "      value=integer; debug.upvaluejoin(read,1,original,1) "
+      "    end "
+      "  end; return 51 "
+      "end, read";
+  require(pthread_barrier_init(&capture_start, NULL, 3) == 0);
+  lua_pushcfunction(L, start_capture_race);
+  lua_setglobal(L, "start_capture_race");
+  lua_pushcfunction(L, call_many);
+  lua_setglobal(L, "call_many");
+  require(luaL_dostring(L, joining ? joining_script : writing_script) ==
+          LUA_OK);
+  callback = lua_topointer(L, 2);
+  require(callback != NULL && callback->p->nativecall != NULL);
+  require(callback->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  for (unsigned i = 0; i < 2; i++) {
+    lua_State *child = lua_newthread(L);
+    lua_pushvalue(L, 1);
+    lua_xmove(L, child, 1);
+    lua_pushboolean(child, i == 0);
+    require(luaSC_submit(&scheduler, &tasks[i], child, 1) == 0);
+    lua_pop(L, 1);
+  }
+  start_capture_race(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 0; i < 2; i++) {
+    int status, results;
+    luaSC_wait(&tasks[i]);
+    require(luaSC_collect(L, &tasks[i], &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && lua_tointeger(L, -1) == 51);
+    lua_pop(L, 1);
+  }
+  require(luaSC_destroy(L, &scheduler) == 0);
+  require(pthread_barrier_destroy(&capture_start) == 0);
+}
+
+int main(int argc, char **argv) {
+  lua_State *L = luaL_newstate();
+  require(argc == 2 && L != NULL);
+  luaL_openlibs(L);
+  deny_execute = strcmp(argv[1], "denied") == 0;
+  if (strcmp(argv[1], "incremental") == 0) {
+    lua_gc(L, LUA_GCINC);
+    check_parallel(L);
+  } else if (strcmp(argv[1], "generational") == 0) {
+    lua_gc(L, LUA_GCGEN);
+    check_parallel(L);
+  } else if (strcmp(argv[1], "cancel") == 0) {
+    check_cancel(L);
+  } else if (strcmp(argv[1], "native_fields") == 0) {
+    check_native_fields(L);
+  } else if (strcmp(argv[1], "owned_row_fields_incremental") == 0 ||
+             strcmp(argv[1], "owned_row_fields_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "owned_row_fields_incremental") == 0 ? LUA_GCINC
+                                                                   : LUA_GCGEN);
+    check_owned_row_fields(L);
+    check_record_batches(L);
+  } else if (strcmp(argv[1], "shared_hash_incremental") == 0 ||
+             strcmp(argv[1], "shared_hash_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "shared_hash_incremental") == 0 ? LUA_GCINC
+                                                              : LUA_GCGEN);
+    check_shared_hash_loop(L);
+    check_shared_reload(L);
+    check_record_publication(L);
+    check_captured_fields(L);
+    check_integer_page(L, INTEGER_WRITE_CLAIMED);
+    check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
+    check_integer_page(L, INTEGER_READ);
+  } else if (strcmp(argv[1], "shared_array_incremental") == 0 ||
+             strcmp(argv[1], "shared_array_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "shared_array_incremental") == 0 ? LUA_GCINC
+                                                               : LUA_GCGEN);
+    check_shared_array_loop(L);
+    check_array_batch(L, 1);
+    check_array_batch(L, 0);
+    check_new_table_batch(L);
+    check_index_fill(L);
+    check_private_table_batch(L);
+  } else if (strcmp(argv[1], "mixed_table_incremental") == 0 ||
+             strcmp(argv[1], "mixed_table_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC
+                                                              : LUA_GCGEN);
+    check_mixed_table_loop(L);
+  } else if (strcmp(argv[1], "indexed_incremental") == 0 ||
+             strcmp(argv[1], "indexed_generational") == 0) {
+    lua_gc(L,
+           strcmp(argv[1], "indexed_incremental") == 0 ? LUA_GCINC : LUA_GCGEN);
+    check_indexed_loops(L);
+  } else if (strcmp(argv[1], "native_append_incremental") == 0 ||
+             strcmp(argv[1], "native_append_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_append_incremental") == 0 ? LUA_GCINC
+                                                                : LUA_GCGEN);
+    check_native_append(L, 0);
+  } else if (strcmp(argv[1], "native_owner_incremental") == 0 ||
+             strcmp(argv[1], "native_owner_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_owner_incremental") == 0 ? LUA_GCINC
+                                                               : LUA_GCGEN);
+    check_native_append(L, 1);
+  } else if (strcmp(argv[1], "native_callbacks") == 0) {
+    check_native_callbacks(L);
+  } else if (strcmp(argv[1], "native_capture_race") == 0) {
+    check_native_capture_race(L, 0);
+  } else if (strcmp(argv[1], "native_capture_reads_incremental") == 0 ||
+             strcmp(argv[1], "native_capture_reads_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_capture_reads_incremental") == 0
+                  ? LUA_GCINC
+                  : LUA_GCGEN);
+    check_native_capture_values(L);
+    check_native_capture_race(L, 1);
+  } else if (strcmp(argv[1], "native_calls") == 0) {
+    check_native_calls(L);
+    check_native_argument_values(L, 1);
+    check_native_argument_values(L, 0);
+  } else if (strcmp(argv[1], "lua_calls_incremental") == 0 ||
+             strcmp(argv[1], "lua_calls_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "lua_calls_incremental") == 0 ? LUA_GCINC
+                                                            : LUA_GCGEN);
+    check_lua_calls(L);
+  } else if (strcmp(argv[1], "native_results_incremental") == 0 ||
+             strcmp(argv[1], "native_results_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_results_incremental") == 0 ? LUA_GCINC
+                                                                 : LUA_GCGEN);
+    check_native_results(L);
+    check_native_string_pages(L, 0);
+    check_native_string_pages(L, 1);
+    check_native_string_lifetime(L);
+  } else if (strcmp(argv[1], "native_methods_incremental") == 0 ||
+             strcmp(argv[1], "native_methods_generational") == 0) {
+    lua_gc(L, strcmp(argv[1], "native_methods_incremental") == 0 ? LUA_GCINC
+                                                                 : LUA_GCGEN);
+    check_native_methods(L);
+  } else
+    check_serial(L);
+  lua_close(L);
+  return 0;
+}

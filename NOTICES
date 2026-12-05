@@ -1,0 +1,132 @@
+Luthr notices
+=============
+
+LICENSE contains the MIT license for Luthr and its C89 Systems AB changes.
+
+Lua 5.5.1
+---------
+
+Luthr extends the Lua runtime, interpreter, bytecode compiler, and standard
+libraries from Lua 5.5.1. The source and public Lua headers are maintained in
+src/runtime/. Lua was created by Roberto Ierusalimschy, Luiz Henrique de
+Figueiredo, and Waldemar Celes. The import and source checksum are recorded
+in docs/lua-source.md.
+https://www.lua.org/ftp/lua-5.5.1.tar.gz
+
+The bundled Lua 5.5 reference manual and index in docs/lua/ are copyright
+(C) 2020-2026 Lua.org, PUC-Rio. The manual is by Roberto Ierusalimschy,
+Luiz Henrique de Figueiredo, and Waldemar Celes and uses the Lua license below.
+https://www.lua.org/manual/5.5/
+
+Copyright (C) 1994-2026 Lua.org, PUC-Rio.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Algorithm credits carried through Lua
+-------------------------------------
+
+Lua's math library implements xoshiro256** by David Blackman and
+Sebastiano Vigna. They dedicated their reference implementation to the
+public domain.
+https://prng.di.unimi.it/xoshiro256starstar.c
+
+Lua's table sort is based on the quicksort described by Robert Sedgewick
+in Algorithms in MODULA-3 (Addison-Wesley, 1993), as credited in ltablib.c.
+
+Artwork in the Lua documentation
+--------------------------------
+
+The Lua logo is copyright (C) 1998 Lua.org. Graphic design by Alexandre
+Nakonechnyj. The original logo accompanies the Lua documentation and is
+used under the Lua logo terms.
+https://lua.org/images/
+
+The OSI Approved Open Source License mark in the Lua distribution's readme
+is a trademark of the Open Source Initiative. The OSI Keyhole Logo was
+designed by Colin Viebrock. The mark identifies the upstream Lua license.
+https://opensource.org/about/brand-and-trademark-guidelines
+
+Valgrind client requests
+------------------------
+
+The x86_64 runtime includes client request sequences from valgrind.h and
+memcheck.h for stack registration and memory annotations. The following
+terms apply to those headers.
+https://valgrind.org/docs/manual/manual-core-adv.html
+
+Copyright (C) 2000-2017 Julian Seward.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. The origin of this software must not be misrepresented; you must
+   not claim that you wrote the original software.  If you use this
+   software in a product, an acknowledgment in the product
+   documentation would be appreciated but is not required.
+
+3. Altered source versions must be plainly marked as such, and must
+   not be misrepresented as being the original software.
+
+4. The name of the author may not be used to endorse or promote
+   products derived from this software without specific prior written
+   permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS
+OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Target runtime dependencies
+---------------------------
+
+Linux builds use Bootlin's GCC 15.3.0 toolchains. The linker incorporates
+GCC support routines where needed. These include the ARM integer division
+routines by Richard Earnshaw in libgcc/config/arm/lib1funcs.S, copyright
+(C) 1995-2025 Free Software Foundation, Inc. The libgcc source notices
+specify the GNU General Public License version 3 or later with the GCC
+Runtime Library Exception version 3.1.
+https://gnu.googlesource.com/gcc/+/refs/tags/releases/gcc-15.3.0/libgcc/
+https://gnu.googlesource.com/gcc/+/refs/tags/releases/gcc-15.3.0/COPYING.RUNTIME
+
+Linux binaries use startup objects from their target C library and link
+dynamically to GNU libc or musl. The GNU C Library 2.44 identifies its
+copyright as (C) 2026 Free Software Foundation, Inc. Its source carries
+the GNU Lesser General Public License and file-specific notices.
+https://www.gnu.org/software/libc/
+
+musl 1.2.6 is copyright (C) 2005-2020 Rich Felker, et al. The musl source
+contains its MIT license, contributor credits, and terms for its public
+headers and startup objects.
+https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT
+
+Darwin binaries use the macOS SDK and link against Apple's system libraries.
+The operating system supplies those libraries at runtime.
+https://opensource.apple.com/
