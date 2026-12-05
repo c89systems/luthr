@@ -573,6 +573,69 @@ static void callbacks(struct fixture *f, int mode) {
   finish(f);
 }
 
+static void *default_callback_invocations(void *data) {
+  struct fixture *f = data;
+  struct invocation call;
+  unsigned i;
+  memset(&call, 0, sizeof(call));
+  call.fixture = f;
+  lock(f);
+  while (!f->release)
+    change(f);
+  unlock(f);
+  for (i = 0; i < 64; ++i) {
+    provider(&call);
+    require(call.status == LUTHR_LUA_RUNTIME_ERR_LIMIT ||
+            (call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42));
+  }
+  lock(f);
+  f->entered = 1;
+  unlock(f);
+  return NULL;
+}
+
+static void callback_default_budget(struct fixture *f) {
+  struct invocation call;
+  pthread_t thread;
+  int done;
+  init(f, 0);
+  require(luthr_lua_l_loadstring(
+              f->state, "local n=0; for i=1,500 do n=n+i end; "
+                        "assert(n==125250); return 42") == LUTHR_LUA_OK);
+  require(luthr_lua_callback_new(f->scheduler, f->state, 1, NULL,
+                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_pop(f->state, 1);
+  memset(&call, 0, sizeof(call));
+  call.fixture = f;
+  require(luthr_lua_runtime_set_instruction_limit(f->runtime, 30) ==
+          LUTHR_LUA_RUNTIME_OK);
+  provider(&call);
+  require(call.status == LUTHR_LUA_RUNTIME_ERR_LIMIT);
+  require(luthr_lua_runtime_clear_instruction_limit(f->runtime) ==
+          LUTHR_LUA_RUNTIME_OK);
+  provider(&call);
+  require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
+  require(pthread_create(&thread, NULL, default_callback_invocations, f) == 0);
+  lock(f);
+  f->release = 1;
+  signal_change(f);
+  unlock(f);
+  do {
+    require(luthr_lua_runtime_set_instruction_limit(f->runtime, 30) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(luthr_lua_runtime_clear_instruction_limit(f->runtime) ==
+            LUTHR_LUA_RUNTIME_OK);
+    sched_yield();
+    lock(f);
+    done = f->entered;
+    unlock(f);
+  } while (!done);
+  require(pthread_join(thread, NULL) == 0);
+  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  finish(f);
+}
+
 static void pin_test(struct fixture *f, int cancel) {
   luthr_lua_task_result result;
   unsigned receiving;
@@ -926,6 +989,8 @@ int main(int argc, char **argv) {
     callbacks(f, 0);
   else if (strcmp(argv[1], "callback_budget") == 0)
     callbacks(f, 1);
+  else if (strcmp(argv[1], "callback_default_budget") == 0)
+    callback_default_budget(f);
   else if (strcmp(argv[1], "callback_shutdown") == 0)
     callbacks(f, 2);
   else if (strcmp(argv[1], "callback_oom") == 0)

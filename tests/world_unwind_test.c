@@ -157,6 +157,8 @@ static void *run(void *user) {
       state->native_depth != 0 || state->world_depth != 0 ||
       luaW_activecount(&G(state)->world) != 0 ||
       luaW_stopped(&G(state)->world) || luaW_heapheld(&G(state)->world) ||
+      luaA_lockowner(&G(state)->warning_dispatch) != NULL ||
+      luaE_getnativestackcontext()->warning_scopes != NULL ||
       state->heap_waiting != 0 || G(state)->gcemergency != 0 ||
       G(state)->gcstopem != 0;
   context->reject_growth = 0;

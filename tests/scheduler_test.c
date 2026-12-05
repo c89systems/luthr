@@ -2328,6 +2328,125 @@ static void voluntary(struct fixture *f) {
   finish(f);
 }
 
+static int retained_yield(lua_State *L, int status, lua_KContext context) {
+  require(status == LUA_YIELD && context == 17);
+  require(lua_gettop(L) == 2 && lua_isinteger(L, 1) && lua_istable(L, 2));
+  lua_getfield(L, 2, "closed");
+  require(!lua_toboolean(L, -1));
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
+static int yield_with_arguments(lua_State *L) {
+  lua_toclose(L, 2);
+  if (lua_tointeger(L, 1) == 41)
+    return lua_yieldk(L, 0, 17, retained_yield);
+  lua_pushinteger(L, 100);
+  lua_pushinteger(L, 200);
+  return lua_yieldk(L, 2, 17, retained_yield);
+}
+
+static void native_yield_arguments(struct fixture *f) {
+  init(f, 1);
+  lua_pushcfunction(f->main, yield_with_arguments);
+  lua_setglobal(f->main, "yield_with_arguments");
+  submit(f, 0,
+         "local value = ...; "
+         "local handle = setmetatable({}, {__close=function(h) h.closed=true "
+         "end}); "
+         "assert(yield_with_arguments(value, handle) == value); "
+         "assert(handle.closed); return value",
+         41);
+  submit(f, 1,
+         "local value = ...; "
+         "local handle = setmetatable({}, {__close=function(h) h.closed=true "
+         "end}); "
+         "assert(yield_with_arguments(value, handle) == value); "
+         "assert(handle.closed); return value",
+         42);
+  require(collect(f, 0, LUA_OK) == 41);
+  require(collect(f, 1, LUA_OK) == 42);
+  finish(f);
+}
+
+static void warning_tail(void *context, const char *part, int continued) {
+  struct fixture *f = context;
+  unsigned value;
+  require(!continued);
+  if (strcmp(part, "last") == 0)
+    value = 2;
+  else {
+    require(strcmp(part, "peer") == 0);
+    value = 3;
+  }
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  require(f->started < 3);
+  f->seen[f->started++] = value;
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static void warning_head(void *context, const char *part, int continued) {
+  struct fixture *f = context;
+  require(continued && strcmp(part, "first") == 0);
+  lua_setwarnf(f->main, warning_tail, f);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->seen[f->started++] = 1;
+  f->native_entered = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  while (!f->native_release)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static void warning_fragments(struct fixture *f) {
+  LuaScheduler *s = &f->scheduler;
+  initlimits(f, 2, 2);
+  lua_setwarnf(f->main, warning_head, f);
+  submit(f, 0, "warn('first', 'last'); return 41", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  submit(f, 1, "warn('peer'); return 42", 0);
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  while (!f->tasks[1].published &&
+         !__atomic_load_n(&f->tasks[1].complete, __ATOMIC_ACQUIRE))
+    require(pthread_cond_wait(&s->changed, &s->mutex) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 0, LUA_OK) == 41);
+  require(collect(f, 1, LUA_OK) == 42);
+  require(f->started == 3 && f->seen[0] == 1 && f->seen[1] == 2 &&
+          f->seen[2] == 3);
+  lua_setwarnf(f->main, NULL, NULL);
+  finish(f);
+}
+
+static void shutdown_parked(struct fixture *f) {
+  LuaScheduler *s = &f->scheduler;
+  unsigned i;
+  init(f, 2);
+  managed(f->main, "event_wait", event_wait);
+  for (i = 0; i < TASKS; i++)
+    submit(f, i, "return event_wait()", 0);
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  for (i = 0; i < TASKS; i++)
+    while (!f->tasks[i].published)
+      require(pthread_cond_wait(&s->changed, &s->mutex) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  require(luaSC_shutdown(s) == LUA_TK_PENDING);
+  require(luaSC_shutdown(s) == LUA_TK_PENDING);
+  for (i = 0; i < TASKS; i++) {
+    (void)collect(f, i, LUA_ERRRUN);
+    require(f->tasks[i].root.stop_wait == NULL && f->tasks[i].waiter == NULL);
+  }
+  require(f->waiters == NULL && luaSC_shutdown(s) == LUA_OK);
+  finish(f);
+}
+
 static void parked_wait(struct fixture *f, int cancel) {
   LuaScheduler *s;
   init(f, 1);
@@ -4315,6 +4434,12 @@ int main(int argc, char **argv) {
                                   gc);
   } else if (strcmp(argv[1], "yield") == 0)
     voluntary(f);
+  else if (strcmp(argv[1], "native_yield_arguments") == 0)
+    native_yield_arguments(f);
+  else if (strcmp(argv[1], "warning_fragments") == 0)
+    warning_fragments(f);
+  else if (strcmp(argv[1], "shutdown_parked") == 0)
+    shutdown_parked(f);
   else if (strcmp(argv[1], "saturation") == 0)
     native_saturation(f, 0, 0);
   else if (strcmp(argv[1], "cancel_admission") == 0)

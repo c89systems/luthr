@@ -117,6 +117,10 @@ LUAI_FUNC void luaA_endscan (lua_State *L, GCObject *object, int reservation);
 /* A VM-owned partition has permanent storage and needs no collectable root. */
 LUAI_FUNC void luaA_beginlock (lua_State *L, LuaObjectLock *lock,
                               LuaObjectScope *scope);
+/* A native scope owns this VM partition while detached. Its caller records
+** the owner for unwind and releases it only when this returns true. */
+LUAI_FUNC int luaA_begindetached (lua_State *L, LuaObjectLock *lock);
+LUAI_FUNC void luaA_enddetached (lua_State *L, LuaObjectLock *lock);
 LUAI_FUNC void luaA_end (lua_State *L, LuaObjectScope *scope);
 /* End access but retain scope->root; the caller later pops that native root. */
 LUAI_FUNC void luaA_endrooted (lua_State *L, LuaObjectScope *scope);

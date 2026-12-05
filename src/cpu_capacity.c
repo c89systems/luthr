@@ -81,51 +81,6 @@ static char *group_path(const char *file, int *version) {
   return unified;
 }
 
-static int mount_path(const char *file, const char *group, int version,
-                      char **root_out, char **point_out) {
-  FILE *input = fopen(file, "r");
-  char *line = NULL;
-  size_t size = 0, best = 0;
-  if (input == NULL)
-    return -1;
-  while (getline(&line, &size, input) >= 0) {
-    char *separator = strstr(line, " - "), *cursor = line;
-    char *root, *point, *field, *type, *options;
-    int i;
-    if (separator == NULL)
-      continue;
-    *separator = '\0';
-    for (i = 0; i < 3; ++i)
-      if (strsep(&cursor, " ") == NULL)
-        break;
-    field = strsep(&cursor, " ");
-    root = field != NULL ? decode(field) : NULL;
-    field = strsep(&cursor, " ");
-    point = field != NULL ? decode(field) : NULL;
-    cursor = separator + 3;
-    type = strsep(&cursor, " ");
-    (void)strsep(&cursor, " "); /* mount source */
-    options = strsep(&cursor, " \n");
-    if (root != NULL && point != NULL && type != NULL && options != NULL &&
-        ((version == 2 && strcmp(type, "cgroup2") == 0) ||
-         (version == 1 && strcmp(type, "cgroup") == 0 &&
-          token(options, "cpu"))) &&
-        path_prefix(group, root) && strlen(root) >= best) {
-      free(*root_out);
-      free(*point_out);
-      *root_out = root;
-      *point_out = point;
-      best = strlen(root);
-    } else {
-      free(root);
-      free(point);
-    }
-  }
-  free(line);
-  fclose(input);
-  return *root_out == NULL ? -1 : 0;
-}
-
 /* Missing controller files are valid; a missing cgroup directory is unknown. */
 static int quota_at(struct luthr_capacity *capacity, const char *directory,
                     int version) {
@@ -184,35 +139,20 @@ static int quota_at(struct luthr_capacity *capacity, const char *directory,
   return 0;
 }
 
-int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
-                        const char *mounts) {
-  char *group = NULL, *root = NULL, *point = NULL, *directory = NULL;
-  int version, result = -1;
-  memset(capacity, 0, sizeof(*capacity));
-  if (sched_getaffinity(0, sizeof(capacity->affinity), &capacity->affinity) !=
-      0)
-    return -1;
-  capacity->cpus = (unsigned)CPU_COUNT(&capacity->affinity);
-  if (capacity->cpus == 0)
-    return -1;
-  group = group_path(groups, &version);
-  if (group == NULL || group[0] != '/' || strstr(group, "/../") != NULL ||
-      strcmp(group, "/..") == 0 ||
-      (strlen(group) >= 3 && strcmp(group + strlen(group) - 3, "/..") == 0) ||
-      mount_path(mounts, group, version, &root, &point) != 0)
-    goto done;
+static int quota_hierarchy(struct luthr_capacity *capacity, const char *group,
+                           int version, const char *root, const char *point) {
+  char *directory;
+  size_t length;
+  int result = -1;
   if (asprintf(&directory, "%s%s", point,
-               strcmp(root, "/") == 0 ? group : group + strlen(root)) < 0) {
-    directory = NULL;
-    goto done;
-  }
+               strcmp(root, "/") == 0 ? group : group + strlen(root)) < 0)
+    return -1;
   /* Normalize only the doubled slash from a filesystem mounted at '/'. */
   if (strcmp(point, "/") == 0 && directory[1] == '/')
     memmove(directory, directory + 1, strlen(directory));
-  size_t length = strlen(directory);
+  length = strlen(directory);
   if (length > 1 && directory[length - 1] == '/')
     directory[length - 1] = '\0';
-  capacity->status = LUTHR_QUOTA_UNLIMITED;
   for (;;) {
     struct stat status;
     char *slash;
@@ -232,10 +172,76 @@ int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
   }
   result = 0;
 done:
-  free(group);
-  free(root);
-  free(point);
   free(directory);
+  return result;
+}
+
+static int read_mount_quotas(struct luthr_capacity *capacity, const char *file,
+                             const char *group, int version) {
+  FILE *input = fopen(file, "r");
+  char *line = NULL;
+  size_t size = 0;
+  int result = -1;
+  if (input == NULL)
+    return -1;
+  capacity->status = LUTHR_QUOTA_UNLIMITED;
+  while (getline(&line, &size, input) >= 0) {
+    char *separator = strstr(line, " - "), *cursor = line;
+    char *root, *point, *field, *type, *options;
+    int i;
+    if (separator == NULL)
+      continue;
+    *separator = '\0';
+    for (i = 0; i < 3; ++i)
+      if (strsep(&cursor, " ") == NULL)
+        break;
+    field = strsep(&cursor, " ");
+    root = field != NULL ? decode(field) : NULL;
+    field = strsep(&cursor, " ");
+    point = field != NULL ? decode(field) : NULL;
+    cursor = separator + 3;
+    type = strsep(&cursor, " ");
+    (void)strsep(&cursor, " "); /* mount source */
+    options = strsep(&cursor, " \n");
+    if (root != NULL && root[0] == '/' && point != NULL && point[0] == '/' &&
+        type != NULL && options != NULL &&
+        ((version == 2 && strcmp(type, "cgroup2") == 0) ||
+         (version == 1 && strcmp(type, "cgroup") == 0 &&
+          token(options, "cpu"))) &&
+        path_prefix(group, root)) {
+      /* A subtree mount may expose the leaf while a second mount exposes
+       * its ancestors. Keep the minimum across complete readable walks. */
+      struct luthr_capacity candidate = *capacity;
+      if (quota_hierarchy(&candidate, group, version, root, point) == 0) {
+        *capacity = candidate;
+        result = 0;
+      }
+    }
+    free(root);
+    free(point);
+  }
+  free(line);
+  fclose(input);
+  return result;
+}
+
+int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
+                        const char *mounts) {
+  char *group;
+  int version, result = -1;
+  memset(capacity, 0, sizeof(*capacity));
+  if (sched_getaffinity(0, sizeof(capacity->affinity), &capacity->affinity) !=
+      0)
+    return -1;
+  capacity->cpus = (unsigned)CPU_COUNT(&capacity->affinity);
+  if (capacity->cpus == 0)
+    return -1;
+  group = group_path(groups, &version);
+  if (group != NULL && group[0] == '/' && strstr(group, "/../") == NULL &&
+      strcmp(group, "/..") != 0 &&
+      (strlen(group) < 3 || strcmp(group + strlen(group) - 3, "/..") != 0))
+    result = read_mount_quotas(capacity, mounts, group, version);
+  free(group);
   if (result != 0) {
     capacity->status = LUTHR_QUOTA_UNKNOWN;
     capacity->quota_us = capacity->period_us = 0;

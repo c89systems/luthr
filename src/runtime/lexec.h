@@ -124,6 +124,7 @@ typedef struct LuaWaitQueue {
 
 typedef struct LuaStopWait {
   LuaWaiter waiter;
+  struct LuaStopWait *shutdown_next;  /* private to the shutdown borrower */
   pthread_mutex_t *mutex;
   pthread_cond_t *changed;
   unsigned observers;  /* owning task's world mutex */

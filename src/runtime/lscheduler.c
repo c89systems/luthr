@@ -1146,7 +1146,7 @@ static void taskentry (void *argument) {
     if (status == LUA_YIELD) {
       /* Scheduler tasks treat a Lua yield as a voluntary scheduling boundary.
       ** Yielded values are discarded; final outcomes remain rooted. */
-      lua_settop(task->root.thread, 0);
+      if (results != 0) lua_pop(task->root.thread, results);
       pause(task, SC_READY);
     }
   } while (status == LUA_YIELD);

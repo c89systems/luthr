@@ -243,7 +243,8 @@ void luthr_lua_runtime_set_context(luthr_lua_runtime *runtime, void *context);
 /*
  * Replaces the warning sink for this runtime. NULL suppresses warnings.
  * Lua emits fragments; this facade passes each fragment through unchanged.
- * Replacement during a warning takes effect on the next fragment. The
+ * The fragments of a Lua-generated warning stay together across concurrent
+ * tasks. Replacement during a warning takes effect on the next fragment. The
  * callback can run during script execution and runtime destruction.
  */
 void luthr_lua_runtime_set_warning_callback(

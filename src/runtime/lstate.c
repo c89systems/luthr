@@ -774,6 +774,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   memset(g->debug_keys, 0, sizeof(g->debug_keys));
   luaA_initlock(&g->registry_access);
   luaA_initlock(&g->warning_access);
+  luaA_initlock(&g->warning_dispatch);
   luaA_initlock(&g->panic_access);
   luaA_initlock(&g->callbacks_access);
   g->tasks = NULL;
@@ -857,23 +858,73 @@ LUA_API void lua_close (lua_State *L) {
 }
 
 
-void luaE_warning (lua_State *L, const char *msg, int tocont) {
+typedef struct LuaWarningScope {
+  struct LuaWarningScope *previous;
+  lua_State *thread;
+} LuaWarningScope;
+
+void luaE_unwindwarnings (NativeStackContext *context, LuaWarningScope *boundary) {
+  while (context->warning_scopes != boundary) {
+    LuaWarningScope *scope = context->warning_scopes;
+    lua_State *L = scope->thread;
+    context->warning_scopes = scope->previous;
+    luaA_enddetached(L, &G(L)->warning_dispatch);
+  }
+}
+
+static lua_WarnFunction getwarning (lua_State *L, void **context) {
   lua_WarnFunction wf;
-  void *context;
   LuaObjectScope access;
   luaA_beginlock(L, &G(L)->warning_access, &access);
   wf = G(L)->warnf;
-  context = G(L)->ud_warn;
+  *context = G(L)->ud_warn;
   luaA_end(L, &access);
-  if (wf != NULL) {
-    LuaWorldScope depth;
-    LuaExecution *execution = luaX_execution(L);
-    luaQ_beginnative(L, execution);
-    depth = luaW_detach(L);
-    wf(context, msg, tocont);
-    luaW_attach(L, depth);
-    luaQ_endnative(L, execution);
+  return wf;
+}
+
+/* A complete built-in warning holds one dispatch lease. Keep the arguments
+** rooted on the stack and sample replacements between fragments. Contenders
+** wait outside managed execution, and the protected unwind retires the lease
+** if a native sink raises a Lua error. */
+static void warnparts (lua_State *L, const char *const *parts, int count,
+                       int tocont) {
+  void *context;
+  LuaExecution *execution;
+  NativeStackContext *native;
+  LuaWarningScope scope;
+  LuaWorldScope depth;
+  int i, owned;
+  if (getwarning(L, &context) == NULL) return;
+  execution = luaX_execution(L);
+  luaQ_beginnative(L, execution);
+  native = luaE_getnativestackcontext();
+  depth = luaW_detach(L);
+  owned = luaA_begindetached(L, &G(L)->warning_dispatch);
+  if (owned) {
+    scope.previous = native->warning_scopes;
+    scope.thread = L;
+    native->warning_scopes = &scope;
   }
+  luaW_attach(L, depth);
+  for (i = 0; i < count; ++i) {
+    lua_WarnFunction wf = getwarning(L, &context);
+    const char *msg = parts != NULL ? parts[i] :
+      getstr(tsvalue(s2v(L->ci->func.p + i + 1)));
+    depth = luaW_detach(L);
+    if (wf != NULL) wf(context, msg, i + 1 == count ? tocont : 1);
+    if (i + 1 == count && owned)
+      luaE_unwindwarnings(native, scope.previous);
+    luaW_attach(L, depth);
+  }
+  luaQ_endnative(L, execution);
+}
+
+void luaE_warning (lua_State *L, const char *msg, int tocont) {
+  warnparts(L, &msg, 1, tocont);
+}
+
+void luaE_warnstack (lua_State *L, int count) {
+  warnparts(L, NULL, count, 0);
 }
 
 
@@ -885,11 +936,7 @@ void luaE_warnerror (lua_State *L, const char *where) {
   const char *msg = (ttisstring(errobj))
                   ? getstr(tsvalue(errobj))
                   : "error object is not a string";
-  /* produce warning "error in %s (%s)" (where, msg) */
-  luaE_warning(L, "error in ", 1);
-  luaE_warning(L, where, 1);
-  luaE_warning(L, " (", 1);
-  luaE_warning(L, msg, 1);
-  luaE_warning(L, ")", 0);
+  const char *parts[] = {"error in ", where, " (", msg, ")"};
+  warnparts(L, parts, 5, 0);
 }
 

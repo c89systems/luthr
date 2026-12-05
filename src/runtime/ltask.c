@@ -112,26 +112,31 @@ int luaTK_admissionclosed (global_State *global) {
 int luaTK_shutdown (global_State *global) {
   LuaWorld *world = &global->world;
   LuaTaskRoot *task;
+  LuaStopWait *waits = NULL;
+  LuaStopWait **tail = &waits;
   int status;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   global->task_admission_closed = 1;
-  for (task = global->tasks; task != NULL; task = task->next)
+  for (task = global->tasks; task != NULL; task = task->next) {
+    LuaStopWait *wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);
-  for (;;) {
-    LuaStopWait *wait = NULL;
-    for (task = global->tasks; task != NULL; task = task->next)
-      if (!task->shutdown_notified && task->stop_wait != NULL) {
-        task->shutdown_notified = 1;
-        wait = task->stop_wait;
-        wait->observers++;
-        break;
-      }
-    if (wait == NULL) break;
+    if (!task->shutdown_notified && wait != NULL) {
+      task->shutdown_notified = 1;
+      wait->observers++;
+      *tail = wait;
+      tail = &wait->shutdown_next;
+    }
+  }
+  *tail = NULL;
+  if (waits != NULL) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    notifywait(world, wait);
-    /* Collection can retire any record while the world is unlocked. Rescan
-    ** from the root, never from a previously borrowed task/list link. */
+    /* Observer borrows retain these stack records across task collection. */
+    do {
+      LuaStopWait *wait = waits;
+      waits = wait->shutdown_next;
+      notifywait(world, wait);
+    } while (waits != NULL);
     luaX_checksync(pthread_mutex_lock(&world->mutex));
   }
   status = global->tasks == NULL ? LUA_OK : LUA_TK_PENDING;

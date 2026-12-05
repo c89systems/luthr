@@ -63,19 +63,22 @@ static int mutatoraccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
   return tryaccess(L, lock, object);
 }
 
-static int tryaccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
-  uintptr_t token = cast(uintptr_t, luaX_token(L));
+static int tryownership (LuaObjectLock *lock, uintptr_t token) {
   uintptr_t word = __atomic_load_n(&lock->word, __ATOMIC_SEQ_CST);
   uintptr_t owner = word & ~LUA_OBJECT_WAITING;
   lua_assert(!(token & LUA_OBJECT_WAITING));
   if (owner == token) return ACCESS_BORROWED;
   if (owner == 0 && __atomic_compare_exchange_n(&lock->word, &word,
           token | (word & LUA_OBJECT_WAITING), 0, __ATOMIC_SEQ_CST,
-          __ATOMIC_RELAXED)) {
-    version(object, lock, VERSION_ENTER_SHARED);
+          __ATOMIC_RELAXED))
     return ACCESS_OWNED;
-  }
   return 0;
+}
+
+static int tryaccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
+  int held = tryownership(lock, cast(uintptr_t, luaX_token(L)));
+  if (held == ACCESS_OWNED) version(object, lock, VERSION_ENTER_SHARED);
+  return held;
 }
 
 int luaA_tryscan (lua_State *L, GCObject *object) {
@@ -188,6 +191,27 @@ void luaA_beginpayload (lua_State *L, Udata *object, LuaObjectScope *scope) {
 
 void luaA_beginlock (lua_State *L, LuaObjectLock *lock, LuaObjectScope *scope) {
   beginaccess(L, lock, NULL, scope);
+}
+
+int luaA_begindetached (lua_State *L, LuaObjectLock *lock) {
+  uintptr_t token = cast(uintptr_t, luaQ_ownertoken());
+  int held = tryownership(lock, token);
+  if (!held) {
+    LuaWorld *world = &G(L)->world;
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+    do {
+      luaA_watchlock(lock);
+      held = tryownership(lock, token);
+      if (!held) luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
+    } while (!held);
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  }
+  return held == ACCESS_OWNED;
+}
+
+void luaA_enddetached (lua_State *L, LuaObjectLock *lock) {
+  lua_assert(luaA_lockowner(lock) == luaQ_ownertoken());
+  unlockwatched(L, lock);
 }
 
 static void releasescope (lua_State *L, LuaObjectScope *scope) {

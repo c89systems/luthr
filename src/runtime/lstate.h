@@ -366,6 +366,7 @@ typedef struct NativeStackContext {
   LuaExecution *execution;
   struct LuaCoroutineScope *coroutine_scopes;
   struct LuaFileLease *file_leases;
+  struct LuaWarningScope *warning_scopes;
   LuaApiRegion *api_region;
   struct LuaThreadContext *host;  /* set for an unmanaged override */
 } NativeStackContext __attribute__((aligned(LUA_GATE_OWNER_ALIGNMENT)));
@@ -666,6 +667,7 @@ typedef struct global_State {
   LuaObjectLock metatable_access[LUA_NUMTYPES];
   LuaObjectLock registry_access;
   LuaObjectLock warning_access;
+  LuaObjectLock warning_dispatch;
   LuaObjectLock panic_access;
   LuaObjectLock callbacks_access;
   struct LuaTaskRoot *tasks;  /* persistent scheduled-task roots */
@@ -933,6 +935,9 @@ LUAI_FUNC void luaE_nativestackerror (lua_State *L, NativeStackContext *context,
                                      uintptr_t position);
 LUAI_FUNC void luaE_incCstack (lua_State *L);
 LUAI_FUNC void luaE_warning (lua_State *L, const char *msg, int tocont);
+LUAI_FUNC void luaE_warnstack (lua_State *L, int count);
+LUAI_FUNC void luaE_unwindwarnings (NativeStackContext *context,
+                                    struct LuaWarningScope *boundary);
 LUAI_FUNC void luaE_warnerror (lua_State *L, const char *where);
 LUAI_FUNC TStatus luaE_resetthread (lua_State *L, TStatus status);
 /* A known backing budget sizes allocation pages at VM construction. */

@@ -556,7 +556,8 @@ static void runtime_options(luthr_lua_runtime *runtime, const void *settings,
   else {
     memset(options, 0, sizeof(*options));
     policy_check(pthread_mutex_lock(&runtime->policy_mutex));
-    options->instruction_limit = (unsigned long)runtime->instruction_limit;
+    options->instruction_limit =
+        (unsigned long)policy_load(runtime->instruction_limit);
     options->context = runtime->context;
     options->trace = runtime->trace_callback;
     options->trace_context = runtime->trace_context;
