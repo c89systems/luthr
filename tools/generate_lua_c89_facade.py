@@ -772,13 +772,15 @@ LUTHR_LUA_API int luthr_lua_l_error(luthr_lua_state *state,
                                   const char *format, ...)
 {
   va_list arguments;
+  const char *message;
 
   luaL_where((lua_State *)state, 1);
   va_start(arguments, format);
-  (void)luaA_pushformat((lua_State *)state, format, arguments,
-                           luthr_lua_format_integer);
+  message = luaA_pushformat((lua_State *)state, format, arguments,
+                            luthr_lua_format_integer);
   va_end(arguments);
-  lua_concat((lua_State *)state, 2);
+  if (message != NULL)
+    lua_concat((lua_State *)state, 2);
   return lua_error((lua_State *)state);
 }
 

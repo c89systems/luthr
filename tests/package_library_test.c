@@ -296,8 +296,15 @@ static void oom(struct fixture *test) {
           require(lua_tointeger(state, -1) == 42);
         }
         complete = 1;
-      } else
+      } else {
+        if (status != LUA_ERRMEM) {
+          const char *message = lua_tostring(state, -1);
+          fprintf(stderr, "package OOM %s budget %u returned %d: %s\n",
+                  kind ? "missing" : "loader", budget, status,
+                  message ? message : "(no string result)");
+        }
         require(status == LUA_ERRMEM);
+      }
       require(state->native_roots == NULL && state->object_scopes == NULL);
       lua_settop(state, 0);
       lua_gc(state, LUA_GCCOLLECT);

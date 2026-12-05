@@ -104,6 +104,12 @@ static int format_test_pushfstring_integer(luthr_lua_state *state) {
   return 1;
 }
 
+static int format_test_raise_error(luthr_lua_state *state) {
+  reject_allocations = 1;
+  return luthr_lua_l_error(state, "%svalue=%I", format_test_padding,
+                           luthr_lua_integer_make(0U, 12345U));
+}
+
 static int format_test_error_contract(void) {
   luthr_lua_state *state;
   const char *result;
@@ -148,8 +154,25 @@ static int format_test_error_contract(void) {
   luthr_lua_pushcfunction(state, format_test_pushfstring_integer);
   status = luthr_lua_pcall(state, 0, 1, 0);
   reject_allocations = 0;
+  if (status != LUTHR_LUA_ERRMEM) {
+    luthr_lua_close(state);
+    return 4;
+  }
+  luthr_lua_pop(state, 1);
+
+  /* Keep the location prefix interned so the message itself fails. */
+  luthr_lua_pushliteral(state, "format-oom.lua:1: ");
+  luthr_lua_pushcfunction(state, format_test_raise_error);
+  luthr_lua_setglobal(state, "fail");
+  if (luthr_lua_l_loadbuffer(state, "fail()", 6U, "@format-oom.lua") !=
+      LUTHR_LUA_OK) {
+    luthr_lua_close(state);
+    return 6;
+  }
+  status = luthr_lua_pcall(state, 0, 0, 0);
+  reject_allocations = 0;
   luthr_lua_close(state);
-  return status == LUTHR_LUA_ERRMEM ? 0 : 4;
+  return status == LUTHR_LUA_ERRMEM ? 0 : 7;
 }
 
 static int luthr_lua_facade_check_integer(luthr_lua_integer value,
