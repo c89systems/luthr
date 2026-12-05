@@ -701,6 +701,17 @@
               vmbreak;
             }
           }
+#if defined(__linux__)
+          else if (iterator->managed && iterator->f == luaB_fileiterator &&
+                   !haslocalcaptures(ci) && luaB_tryfileiterator(L, iterator, ra + 3, ip)) {
+            luaC_checkGC(L);
+            if (l_unlikely(luaTK_hasstops(L))) luaTK_deliverstop(L);
+            if (l_unlikely(L->policy != NULL)) luaCP_checklimit(L);
+            updatetrap(ci);
+            updatestack(ci);
+            goto l_tfornext;
+          }
+#endif
         }
         setobjs2s(L, ra + 5, ra + 3);  /* copy the control variable */
         setobjs2s(L, ra + 4, ra + 1);  /* copy state */
@@ -708,6 +719,9 @@
         L->top.p = ra + 3 + 3;
         ProtectNT(luaD_call(L, ra + 3, GETARG_C(i)));  /* do the call */
         updatestack(ci);  /* stack may have changed */
+#if defined(__linux__)
+       l_tfornext:
+#endif
         ip = pc; i = *(pc++);  /* go to next instruction */
         lua_assert(GET_OPCODE(i) == OP_TFORLOOP && ra == RA(i));
         goto l_tforloop;

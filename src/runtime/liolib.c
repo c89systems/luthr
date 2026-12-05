@@ -29,12 +29,12 @@
 #include "lapiowned.h"
 #include "lauxlib.h"
 #include "lauxowned.h"
-#if defined(__arm__)
 #include "lbuiltin.h"
-#endif
 #include "lcall.h"
+#include "ldebug.h"
 #include "llimits.h"
 #include "lstackapi.h"
+#include "ltask.h"
 #include "lualib.h"
 
 #if defined(LUA_USE_POSIX) && \
@@ -503,7 +503,11 @@ static int io_output (lua_State *L) {
 }
 
 
+#if defined(__linux__)
+#define io_readline luaB_fileiterator
+#else
 static int io_readline (lua_State *L);
+#endif
 
 
 /*
@@ -779,7 +783,7 @@ luaAT_entry(static, int, probefileline,
     (lua_State *L, Udata *object, char *buffer, size_t *len),
     (L, object, buffer, len)) {
   LStream *stream = cast(LStream *, getudatamem(object));
-  LuaParticipation *part = &L->participation;
+  LuaParticipation *part = L->admission;
   unsigned users = __atomic_load_n(&object->file_users, __ATOMIC_ACQUIRE);
   int found = -1;
   /* The first probe and close compete on this word. An already closing
@@ -796,6 +800,41 @@ luaAT_entry(static, int, probefileline,
     found = readlinebuffered(stream->f, buffer, len);
   __atomic_store_n(&part->file_probe, NULL, __ATOMIC_RELEASE);
   return found;
+}
+#endif
+
+#if defined(__linux__)
+int luaB_tryfileiterator (lua_State *L, CClosure *iterator,
+                          StkId result, const Instruction *at) {
+#if defined(LUA_FENCED_LINES)
+  const TValue *file;
+  char bytes[LUAL_BUFFERSIZE];
+  ptrdiff_t offset;
+  size_t len;
+  TString *line;
+  if (!luaX_membarrier_available || gethookmask(L) || L->policy != NULL ||
+      luaTK_hasstops(L) || L->tbclist.p >= result || iterator->nupvalues != 3 ||
+      !luaA_local(L, obj2gco(iterator)) ||
+      !ttisinteger(&iterator->upvalue[1]) || ivalue(&iterator->upvalue[1]) != 0)
+    return 0;
+  file = &iterator->upvalue[0];
+  if (!ttisfulluserdata(file) || uvalue(file)->len < sizeof(LStream) ||
+      probefileline(L, uvalue(file), bytes, &len) <= 0) return 0;
+  /* The caller retains the iterator. Publish its live registers before
+  ** creating a Lua string. The stream is free for other uses by then. */
+  offset = savestack(L, result);
+  L->ci->u.l.rootpc = at;
+  L->ci->u.l.savedpc = at + 1;
+  L->top.p = result;
+  line = luaS_cachelstr(L, bytes, len);
+  result = restorestack(L, offset);
+  setsvalue2s(L, result, line);
+  L->top.p = result + 1;
+  return 1;
+#else
+  UNUSED(L); UNUSED(iterator); UNUSED(result); UNUSED(at);
+  return 0;
+#endif
 }
 #endif
 
@@ -964,7 +1003,10 @@ static int f_read (lua_State *L) {
 /*
 ** Iteration function for 'lines'.
 */
-static int io_readline (lua_State *L) {
+#if !defined(__linux__)
+static
+#endif
+int io_readline (lua_State *L) {
   LuaNativeRoot file;
   LuaFileLease lease;
   LuaCallScope call;

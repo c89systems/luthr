@@ -9,9 +9,10 @@ assert(file:read('a')=='last')
 assert(file:read('a')=='')
 assert(file:seek('set',0)==0)
 local lines=0
+local expected_lines={'first','second\0binary','last'}
 for line in file:lines() do
   lines=lines+1
-  assert(type(line)=='string')
+  assert(line==expected_lines[lines])
 end
 assert(lines==3)
 assert(file:close())
@@ -29,9 +30,13 @@ do
   assert(output:write(payload, 2.5) == output)
   assert(not pcall(output.write, output, 'partial', {}, 'unwritten'))
   assert(output:seek('set') == 0)
-  for i = 1, 200 do
-    assert(output:read('l') == i .. embedded .. tostring(math.mininteger))
+  local read = 0
+  for line in output:lines() do
+    read=read+1
+    assert(line == read .. embedded .. tostring(math.mininteger))
+    if read==200 then break end
   end
+  assert(read==200)
   assert(output:read('a') == payload .. '2.5partial')
 end
 do
@@ -75,11 +80,11 @@ debug.sethook(function(event)
     if event=='call' then calls=calls+1 else returns=returns+1 end
   end
 end,'cr')
-assert(closing()=='')
-assert(closing()==long)
-assert(closing()=='last\0line')
-assert(select('#',closing())==0)
+local hooked_lines={}
+for line in closing do hooked_lines[#hooked_lines+1]=line end
 debug.sethook()
+assert(#hooked_lines==3 and hooked_lines[1]=='' and hooked_lines[2]==long
+       and hooked_lines[3]=='last\0line')
 assert(calls==4 and returns==4 and io.type(handle)=='closed file')
 assert(os.remove(path))
 

@@ -18,6 +18,11 @@ LUAI_FUNC int luaB_osdifftime (lua_State *L);
 #if defined(__arm__)
 LUAI_FUNC int luaB_filewrite (lua_State *L);
 #endif
+#if defined(__linux__)
+LUAI_FUNC int luaB_fileiterator (lua_State *L);
+LUAI_FUNC int luaB_tryfileiterator (lua_State *L, CClosure *iterator,
+                                    StkId result, const Instruction *at);
+#endif
 LUAI_FUNC int luaB_pcall (lua_State *L);
 LUAI_FUNC int luaB_xpcall (lua_State *L);
 LUAI_FUNC int luaB_assert (lua_State *L);
