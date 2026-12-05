@@ -1824,10 +1824,17 @@ static const int32_t suspended;
 #undef LUA_VM_CREATETABLE
 #undef LUA_VM_TARGET
 
+#if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
 #if LUA_ARM_VARIANTS
 #define LUA_VM_TARGET LUA_ARM_ORDERED
-#define LUA_VM_READSHORT luaH_trygetshortstr_ordered
 #define LUA_VM_CREATETABLE createtable_ordered
+#define LUA_VM_ORDERED_CPU luaAT_v8
+#else
+#define LUA_VM_TARGET LUA_AARCH64_RCPC_TARGET
+#define LUA_VM_CREATETABLE createtable
+#define LUA_VM_ORDERED_CPU luaAT_rcpc
+#endif
+#define LUA_VM_READSHORT luaH_trygetshortstr_ordered
 #define LUA_VM_CAPTURED executecaptured_ordered
 #define LUA_VM_EXECUTE execute_ordered
 #include "lvmengine.h"
@@ -1838,9 +1845,11 @@ static const int32_t suspended;
 #undef LUA_VM_TARGET
 /* Dispatch offsets and entry execution always select the same backend. */
 l_sinline const int32_t *executeselect (lua_State *L, CallInfo *ci) {
-  if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED)) return execute_ordered(L, ci);
+  if (__atomic_load_n(&LUA_VM_ORDERED_CPU, __ATOMIC_RELAXED))
+    return execute_ordered(L, ci);
   return execute(L, ci);
 }
+#undef LUA_VM_ORDERED_CPU
 #else
 #define executeselect execute
 #endif

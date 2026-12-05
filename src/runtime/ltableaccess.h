@@ -16,7 +16,7 @@ LUAI_FUNC int luaH_trygetsharedint (lua_State *, Table *, lua_Integer,
                                     TValue *, lu_byte *);
 LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
                                          TValue *, lu_byte *);
-#if LUA_ARM_VARIANTS
+#if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
 LUAI_FUNC int luaH_trygetsharedshortstr_ordered (lua_State *, Table *, TString *,
                                                 TValue *, lu_byte *);
 #endif
@@ -108,7 +108,7 @@ l_sinline LUA_ARM_INLINE int luaH_trygetshortmode (lua_State *L, Table *table,
   LuaRecordShape keys;
   lu_byte found;
   if (!luaA_localtable(L, table)) {
-#if LUA_ARM_VARIANTS
+#if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
     if (ordered) return luaH_trygetsharedshortstr_ordered(L, table, key, result, tag);
 #else
     UNUSED(ordered);
@@ -137,7 +137,7 @@ l_sinline int luaH_trygetshortstr (lua_State *L, Table *table, TString *key,
   return luaH_trygetshortmode(L, table, key, result, tag, 0);
 }
 
-#if LUA_ARM_VARIANTS
+#if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
 l_sinline LUA_ARM_INLINE int luaH_trygetshortstr_ordered (lua_State *L,
                          Table *table, TString *key, TValue *result, lu_byte *tag) {
   return luaH_trygetshortmode(L, table, key, result, tag, 1);

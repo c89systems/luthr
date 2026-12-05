@@ -73,6 +73,10 @@ jobs:
           mkdir -p "$BUILD_DIR"
           printf '%s %s on %s at %s\n' "$TARGET" "$execution" "$(uname -m)" "$GITHUB_SHA" |
             tee "$BUILD_DIR/execution.txt" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$HOST_ARCH" == aarch64 ]]; then
+            awk '/^(Features|CPU (implementer|architecture|variant|part|revision))[[:space:]]*:/ && !seen[$0]++' /proc/cpuinfo |
+              tee -a "$BUILD_DIR/execution.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ "$TARGET" == *-musl ]]; then
             packages='apk add --no-cache bash build-base cmake curl git linux-headers ninja pkgconf python3 readline-dev'
             if [[ "$TARGET" == x86_64-* ]]; then packages+=' valgrind-dev'; fi
@@ -93,7 +97,7 @@ jobs:
             bash tools/test-linux-diagnostics.sh "$TARGET"
 
       - name: Measure native ARM atomic instruction costs
-        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && matrix.libc == 'gnu' && matrix.arch != 'x86_64' }}
+        if: ${{ !cancelled() && steps.diagnostics.outcome == 'failure' && (matrix.arch == 'aarch64' || (matrix.arch == 'armhf' && matrix.libc == 'gnu')) }}
         continue-on-error: true
         run: |
           read -r target execution _ < "$BUILD_DIR/execution.txt"
@@ -101,10 +105,13 @@ jobs:
           if [[ "$TARGET" == armhf-* ]]; then
             probe_name=armv8
             probe_flags='-march=armv8-a -mfpu=vfpv3-d16'
-          else
-            if ! grep -qw atomics /proc/cpuinfo; then exit 0; fi
+          elif grep -qw atomics /proc/cpuinfo; then
             probe_name=lse
             probe_flags='-march=armv8-a+lse'
+            if grep -qw lrcpc /proc/cpuinfo; then probe_flags+=+rcpc; fi
+          else
+            probe_name=inline-atomics
+            probe_flags='-mno-outline-atomics'
           fi
           docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
             --volume "$PWD:/src" --workdir /src --env TARGET --env BUILD_DIR \
@@ -119,7 +126,11 @@ jobs:
               readelf -A "$probe/libluthr.so.0"
               printf "Standard %s wall time divided by %s probe wall time\n" "$TARGET" "$PROBE_NAME"
               workloads=(native_callbacks streaming)
-              if [[ "$PROBE_NAME" == armv8 ]]; then workloads+=(module_loading); fi
+              if [[ "$PROBE_NAME" == armv8 ]]; then
+                workloads+=(module_loading)
+              elif [[ "$TARGET" == *-musl ]]; then
+                workloads=(utf8_binary buffered_io)
+              fi
               for workload in "${workloads[@]}"; do
                 LUTHR_PAIRED_OUTPUT="$BUILD_DIR/benchmarks/performance-gate/$workload-$PROBE_NAME-pair.csv" \
                   bash tools/compare-release-lua.sh "$BUILD_DIR" "$probe/libluthr.so.0" "$workload"

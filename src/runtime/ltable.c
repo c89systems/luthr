@@ -6827,8 +6827,23 @@ int readsharedshortstr (
 #pragma GCC diagnostic push
 #pragma GCC diagnostic warning "-Wtsan"
 #endif
-l_sinline int readprimaryshortstr (const Node *node, TString *key,
-                                    TValue *value) {
+l_sinline __attribute__((always_inline)) int readprimaryshortstr (
+    const Node *node, TString *key, TValue *value, int rcpc) {
+#if LUA_AARCH64_RCPC
+  if (rcpc) {
+    /* Each acquired component joins the publication that supplied it.
+    ** The value tag also orders the subsequent payload read. */
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) != ctb(LUA_VSHRSTR) ||
+        __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) != obj2gco(key))
+      return 0;
+    value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
+    if (isempty(value)) return 0;
+    __atomic_load(&node->u.value_, &value->value_, __ATOMIC_ACQUIRE);
+    return 1;
+  }
+#else
+  UNUSED(rcpc);
+#endif
   if (__atomic_load_n(&node->u.key_tt, __ATOMIC_RELAXED) != ctb(LUA_VSHRSTR))
     return 0;
   value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_RELAXED);
@@ -6845,6 +6860,32 @@ l_sinline int readprimaryshortstr (const Node *node, TString *key,
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+l_sinline __attribute__((always_inline)) int readarm64shortstr (
+    lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag, int rcpc) {
+  uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
+  lua_assert(strisinterned(key));
+  if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
+    TValue value;
+    if (readprimaryshortstr(luaH_shortposition(nodes, key), key, &value, rcpc) &&
+        luaH_equallayout(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED), layout) &&
+        !luaC_tracing(L)) {
+      setobj(L, res, &value);
+      *tag = rawtt(&value);
+      return 1;
+    }
+  }
+  return readsharedshortstr(L, t, key, res, tag, layout, nodes);
+}
+
+#if LUA_AARCH64_RCPC
+LUA_AARCH64_RCPC_TARGET int luaH_trygetsharedshortstr_ordered (
+    lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag) {
+  return readarm64shortstr(L, t, key, res, tag, 1);
+}
+#endif
 #endif
 
 /* Read the primary bucket of a flat, unsplit image in one pass. A version
@@ -6853,6 +6894,9 @@ l_sinline int readprimaryshortstr (const Node *node, TString *key,
 luaAT_sharedentry(int, luaH_trygetsharedshortstr,
             (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
             (L, t, key, res, tag)) {
+#if defined(__aarch64__)
+  return readarm64shortstr(L, t, key, res, tag, 0);
+#else
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
   Node *nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
   lua_assert(strisinterned(key));
@@ -6866,16 +6910,6 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
     }
 #else
     const Node *node = luaH_shortposition(nodes, key);
-#if defined(__aarch64__)
-    TValue value;
-    if (readprimaryshortstr(node, key, &value) &&
-        luaH_equallayout(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED), layout) &&
-        !luaC_tracing(L)) {
-      setobj(L, res, &value);
-      *tag = rawtt(&value);
-      return 1;
-    }
-#else
     if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
         __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key)) {
       TValue value;
@@ -6887,9 +6921,9 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
       }
     }
 #endif
-#endif
   }
   return readsharedshortstr(L, t, key, res, tag, layout, nodes);
+#endif
 }
 
 /* The hint is a one-based bucket index. The table image and key are

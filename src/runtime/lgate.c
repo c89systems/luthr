@@ -38,6 +38,10 @@
 #include "ltablestorage.h"
 #include "lscheduler.h"
 
+#if LUA_AARCH64_RCPC
+#include <asm/hwcap.h>
+#endif
+
 #if defined(__linux__) && defined(__aarch64__) && defined(__GNUC__) && \
     !defined(__clang__) && !defined(__gnu_linux__) && !defined(__ARM_FEATURE_ATOMICS)
 #include <asm/hwcap.h>
@@ -63,6 +67,8 @@ static pthread_once_t append_once = PTHREAD_ONCE_INIT;
 LUAI_DDEF int luaX_membarrier_available;
 #if LUA_ARM_VARIANTS
 LUAI_DDEF unsigned luaAT_v8;
+#elif LUA_AARCH64_RCPC
+LUAI_DDEF unsigned luaAT_rcpc;
 #endif
 
 static void registerappend (void) {
@@ -70,6 +76,10 @@ static void registerappend (void) {
 #if LUA_ARM_VARIANTS
   const char *platform = cast(const char *, getauxval(AT_PLATFORM));
   __atomic_store_n(&luaAT_v8, platform != NULL && strcmp(platform, "v8l") == 0,
+                   __ATOMIC_RELAXED);
+#endif
+#if LUA_AARCH64_RCPC
+  __atomic_store_n(&luaAT_rcpc, (getauxval(AT_HWCAP) & HWCAP_LRCPC) != 0,
                    __ATOMIC_RELAXED);
 #endif
   luaX_membarrier_available = syscall(SYS_membarrier,

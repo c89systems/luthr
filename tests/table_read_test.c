@@ -79,7 +79,7 @@ int __wrap_luaH_trygetsharedshortstr(lua_State *state, Table *table,
   return __real_luaH_trygetsharedshortstr(state, table, key, result, tag);
 }
 
-#if LUA_ARM_VARIANTS
+#if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
 int __real_luaH_trygetsharedshortstr_ordered(lua_State *, Table *, TString *,
                                              TValue *, lu_byte *);
 int __wrap_luaH_trygetsharedshortstr_ordered(lua_State *state, Table *table,
