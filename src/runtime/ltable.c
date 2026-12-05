@@ -6843,7 +6843,7 @@ l_sinline int readprimaryshortstr (const Node *node, TString *key,
 /* Read the primary bucket of a flat, unsplit image in one pass. A version
 ** check validates the sampled key and value. Active marking needs the
 ** general read barrier and weak-table checks before publishing a value. */
-luaAT_entry(, int, luaH_trygetsharedshortstr,
+luaAT_sharedentry(int, luaH_trygetsharedshortstr,
             (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
             (L, t, key, res, tag)) {
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);

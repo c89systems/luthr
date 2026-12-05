@@ -1813,20 +1813,24 @@ enum { VM_NEXT, VM_START, VM_RETURNING, VM_DONE, VM_SUSPENDED };
 static const int32_t suspended;
 
 #define LUA_VM_TARGET
+#define LUA_VM_READSHORT luaH_trygetshortstr
 #define LUA_VM_CAPTURED executecaptured
 #define LUA_VM_EXECUTE execute
 #include "lvmengine.h"
 #undef LUA_VM_EXECUTE
 #undef LUA_VM_CAPTURED
+#undef LUA_VM_READSHORT
 #undef LUA_VM_TARGET
 
 #if LUA_ARM_VARIANTS
 #define LUA_VM_TARGET LUA_ARM_ORDERED
+#define LUA_VM_READSHORT luaH_trygetshortstr_ordered
 #define LUA_VM_CAPTURED executecaptured_ordered
 #define LUA_VM_EXECUTE execute_ordered
 #include "lvmengine.h"
 #undef LUA_VM_EXECUTE
 #undef LUA_VM_CAPTURED
+#undef LUA_VM_READSHORT
 #undef LUA_VM_TARGET
 /* Dispatch offsets and entry execution always select the same backend. */
 l_sinline const int32_t *executeselect (lua_State *L, CallInfo *ci) {

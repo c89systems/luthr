@@ -16,6 +16,10 @@ LUAI_FUNC int luaH_trygetsharedint (lua_State *, Table *, lua_Integer,
                                     TValue *, lu_byte *);
 LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
                                          TValue *, lu_byte *);
+#if LUA_ARM_VARIANTS
+LUAI_FUNC int luaH_trygetsharedshortstr_ordered (lua_State *, Table *, TString *,
+                                                TValue *, lu_byte *);
+#endif
 LUAI_FUNC int luaH_trygetshortslot (lua_State *, Table *, TString *, TValue *,
                                     lu_byte *, unsigned *);
 typedef struct LuaNamedBorrow {
@@ -98,13 +102,19 @@ l_sinline int luaH_trygetint (lua_State *L, Table *table, lua_Integer key,
   return 1;
 }
 
-l_sinline int luaH_trygetshortstr (lua_State *L, Table *table, TString *key,
-                                   TValue *result, lu_byte *tag) {
+l_sinline LUA_ARM_INLINE int luaH_trygetshortmode (lua_State *L, Table *table,
+                    TString *key, TValue *result, lu_byte *tag, int ordered) {
   Node *nodes;
   LuaRecordShape keys;
   lu_byte found;
-  if (!luaA_localtable(L, table))
+  if (!luaA_localtable(L, table)) {
+#if LUA_ARM_VARIANTS
+    if (ordered) return luaH_trygetsharedshortstr_ordered(L, table, key, result, tag);
+#else
+    UNUSED(ordered);
+#endif
     return luaH_trygetsharedshortstr(L, table, key, result, tag);
+  }
   nodes = table->node;
   lua_assert(luaH_hashdir(nodes) == NULL);
   keys = luaH_recordshape(nodes);
@@ -121,6 +131,18 @@ l_sinline int luaH_trygetshortstr (lua_State *L, Table *table, TString *key,
   *tag = luaH_privatevalue(L, table, result, found);
   return 1;
 }
+
+l_sinline int luaH_trygetshortstr (lua_State *L, Table *table, TString *key,
+                                   TValue *result, lu_byte *tag) {
+  return luaH_trygetshortmode(L, table, key, result, tag, 0);
+}
+
+#if LUA_ARM_VARIANTS
+l_sinline LUA_ARM_INLINE int luaH_trygetshortstr_ordered (lua_State *L,
+                         Table *table, TString *key, TValue *result, lu_byte *tag) {
+  return luaH_trygetshortmode(L, table, key, result, tag, 1);
+}
+#endif
 
 /* Nonparking lookup. A successful read can report an absent key. */
 l_sinline int luaH_tryget (lua_State *L, Table *table, const TValue *key,

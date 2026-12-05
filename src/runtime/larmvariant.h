@@ -22,9 +22,9 @@ LUAI_DDEC(unsigned luaAT_v8);
 
 /* Compile the same operation for each ISA. Check the process capability
 ** once at entry so the compiler emits ordinary atomics throughout the body. */
-#define luaAT_entry(linkage, result, name, parameters, arguments) \
+#define luaAT_define(ordered_linkage, linkage, result, name, parameters, arguments) \
   l_sinline LUA_ARM_INLINE result name##_body parameters; \
-  static LUA_ARM_ORDERED result name##_ordered parameters { \
+  ordered_linkage LUA_ARM_ORDERED result name##_ordered parameters { \
     return name##_body arguments; \
   } \
   linkage result name parameters { \
@@ -33,11 +33,18 @@ LUAI_DDEC(unsigned luaAT_v8);
     return name##_body arguments; \
   } \
   l_sinline LUA_ARM_INLINE result name##_body parameters
+#define luaAT_entry(linkage, result, name, parameters, arguments) \
+  luaAT_define(static, linkage, result, name, parameters, arguments)
+/* A backend that already selected Armv8 can call this variant directly. */
+#define luaAT_sharedentry(result, name, parameters, arguments) \
+  luaAT_define(LUAI_FUNC, , result, name, parameters, arguments)
 #else
 #define LUA_ARM_INLINE
 #define LUA_ARM_FORCE_INLINE
 #define luaAT_entry(linkage, result, name, parameters, arguments) \
   linkage result name parameters
+#define luaAT_sharedentry(result, name, parameters, arguments) \
+  result name parameters
 #endif
 
 #endif
