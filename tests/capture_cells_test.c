@@ -110,14 +110,31 @@ static void collect_at_lookup(lua_State *state) {
   }
 }
 
+static int retry_shared_lookup(TString *key) {
+  return collect_lookup && !collected_lookup &&
+         strcmp(getstr(key), "payload") == 0;
+}
+
 int __wrap_luaH_trygetsharedshortstr(lua_State *state, Table *table,
                                      TString *key, TValue *result,
                                      lu_byte *tag) {
-  if (collect_lookup && !collected_lookup &&
-      strcmp(getstr(key), "payload") == 0)
+  if (retry_shared_lookup(key))
     return 0; /* Force the VM to publish the frame for a retry. */
   return __real_luaH_trygetsharedshortstr(state, table, key, result, tag);
 }
+
+#if LUA_ARM_VARIANTS
+int __real_luaH_trygetsharedshortstr_ordered(lua_State *, Table *, TString *,
+                                             TValue *, lu_byte *);
+int __wrap_luaH_trygetsharedshortstr_ordered(lua_State *state, Table *table,
+                                             TString *key, TValue *result,
+                                             lu_byte *tag) {
+  if (retry_shared_lookup(key))
+    return 0;
+  return __real_luaH_trygetsharedshortstr_ordered(state, table, key, result,
+                                                  tag);
+}
+#endif
 
 lu_byte __wrap_luaH_get(lua_State *state, Table *table, const TValue *key,
                         TValue *result) {

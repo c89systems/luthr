@@ -173,6 +173,7 @@ target_compile_options(capture_cells_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(capture_cells_test PRIVATE luthr_static)
 target_link_options(capture_cells_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaH_trygetsharedshortstr -Wl,--wrap=luaH_get
+  -Wl,--wrap=luaH_trygetsharedshortstr_ordered
   -Wl,--wrap=luaA_begin -Wl,--wrap=luaA_end
   -Wl,--wrap=luaF_loadshared -Wl,--wrap=luaF_writecapture -Wl,--wrap=luaF_storelocals
   -Wl,--wrap=luaF_loadlocal -Wl,--wrap=luaF_loadrange -Wl,--wrap=luaX_pollrequests)
@@ -261,6 +262,7 @@ target_link_options(table_read_test PRIVATE -Wl,--wrap=luaA_begin
   -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=luaS_eqstr -Wl,--wrap=luaM_free_
   -Wl,--wrap=luaA_metafield -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaA_index
   -Wl,--wrap=luaH_trygetsharedshortstr -Wl,--wrap=luaH_get
+  -Wl,--wrap=luaH_trygetsharedshortstr_ordered
   -Wl,--wrap=lua_setmetatable)
 foreach(case IN ITEMS fast length_incremental length_generational
     primitive batching stack_grace private_resize overlap retirement pressure native_retirement native_name_changes failure hash_failure resume

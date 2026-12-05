@@ -63,17 +63,34 @@ static int retry_lookup(TString *key) {
   return 1; /* Simulate a writer invalidating the optimistic snapshot. */
 }
 
+static int observe_shared_lookup(lua_State *state, Table *table, TString *key) {
+  if (table == finished_index && isLua(state->ci))
+    string_vm_reads++;
+  return retry_lookup(key);
+}
+
 int __real_luaH_trygetsharedshortstr(lua_State *, Table *, TString *, TValue *,
                                      lu_byte *);
 int __wrap_luaH_trygetsharedshortstr(lua_State *state, Table *table,
                                      TString *key, TValue *result,
                                      lu_byte *tag) {
-  if (table == finished_index && isLua(state->ci))
-    string_vm_reads++;
-  if (retry_lookup(key))
+  if (observe_shared_lookup(state, table, key))
     return 0;
   return __real_luaH_trygetsharedshortstr(state, table, key, result, tag);
 }
+
+#if LUA_ARM_VARIANTS
+int __real_luaH_trygetsharedshortstr_ordered(lua_State *, Table *, TString *,
+                                             TValue *, lu_byte *);
+int __wrap_luaH_trygetsharedshortstr_ordered(lua_State *state, Table *table,
+                                             TString *key, TValue *result,
+                                             lu_byte *tag) {
+  if (observe_shared_lookup(state, table, key))
+    return 0;
+  return __real_luaH_trygetsharedshortstr_ordered(state, table, key, result,
+                                                  tag);
+}
+#endif
 
 lu_byte __real_luaH_get(lua_State *, Table *, const TValue *, TValue *);
 lu_byte __wrap_luaH_get(lua_State *state, Table *table, const TValue *key,
