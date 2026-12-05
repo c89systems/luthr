@@ -60,7 +60,7 @@ static __thread LuaThreadContext thread_context;
 
 #if defined(__linux__)
 static pthread_once_t append_once = PTHREAD_ONCE_INIT;
-static int append_supported;
+LUAI_DDEF int luaX_membarrier_available;
 #if LUA_ARM_VARIANTS
 LUAI_DDEF unsigned luaAT_v8;
 #endif
@@ -72,7 +72,7 @@ static void registerappend (void) {
   __atomic_store_n(&luaAT_v8, platform != NULL && strcmp(platform, "v8l") == 0,
                    __ATOMIC_RELAXED);
 #endif
-  append_supported = syscall(SYS_membarrier,
+  luaX_membarrier_available = syscall(SYS_membarrier,
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
   errno = saved;
 }
@@ -180,7 +180,7 @@ l_sinline LUA_ARM_INLINE void prefernativecarrier (lua_State *L) {
 #if defined(__linux__) || defined(__APPLE__)
   if (
 #if defined(__linux__)
-      append_supported &&
+      luaX_membarrier_available &&
 #endif
       __atomic_load_n(&L->stack_gate.native_carrier, __ATOMIC_RELAXED) == NULL)
     __atomic_store_n(&L->stack_gate.native_carrier, luaX_carriertoken(),

@@ -444,6 +444,9 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->participation.storage_epoch = 0;
   L->participation.storage_scan = 0;
   L->participation.trace_armed = 0;
+#if defined(__linux__)
+  L->participation.file_probe = NULL;
+#endif
   L->admission = &L->participation;
   L->callback_owner = NULL;
   L->callback_active = 0;

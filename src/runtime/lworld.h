@@ -18,6 +18,9 @@ typedef struct LuaParticipation {
   uint64_t storage_epoch;  /* last point with no optimistic storage borrow */
   uint64_t storage_scan;  /* tagged epoch of an active collector buffer borrow */
   uint64_t trace_armed;  /* written with the stack gate and world.mutex */
+#if defined(__linux__)
+  struct Udata *file_probe;  /* protected by this stack's bounded file read */
+#endif
 } LuaParticipation;
 
 /* A single snapshot covers collector colours, admission requests, and the

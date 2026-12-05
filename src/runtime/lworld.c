@@ -226,6 +226,9 @@ void luaW_unregister (lua_State *L) {
   unlinkpublisher(L);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
+#if defined(__linux__)
+  lua_assert(__atomic_load_n(&participant->file_probe, __ATOMIC_RELAXED) == NULL);
+#endif
   if (participant->previous != NULL) {
     *participant->previous = participant->next;
     if (participant->next != NULL)

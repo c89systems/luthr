@@ -396,7 +396,10 @@ static void shared_close_read(struct fixture *test) {
   static const unsigned char read_work[] =
       "local ok,err=pcall(shared_lines); "
       "assert(not ok and err:find('file is already closed',1,true))";
+  static const unsigned char buffered_work[] =
+      "assert(shared_lines() == 'ready')";
   static const unsigned char close_work[] = "assert(shared_file:close())";
+  int buffered = strstr(test->mode, "buffered") != NULL;
   luthr_lua_scheduler_config config = {.parallelism = 2, .native_limit = 1};
   luthr_lua_scheduler *scheduler;
   luthr_lua_task *reader, *closer;
@@ -417,16 +420,19 @@ static void shared_close_read(struct fixture *test) {
   stream = luaL_checkudata(state, -1, LUA_FILEHANDLE);
   lua_pop(state, 1);
   require(close(descriptors[0]) == 0);
-  require(write(descriptors[1], "ready\n", 6) == 6);
+  require(write(descriptors[1], "xready\n", 7) == 7);
   require(close(descriptors[1]) == 0);
+  if (buffered)
+    require(fgetc(stream->f) == 'x');
   require(sem_init(&test->reading, 0, 0) == 0);
   require(sem_init(&test->resume_read, 0, 0) == 0);
   require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
           LUTHR_LUA_RUNTIME_OK);
   __atomic_store_n(&test->wait_for_buffered_read, 1, __ATOMIC_RELEASE);
-  require(luthr_lua_task_submit_buffer(scheduler, read_work,
-                                       sizeof(read_work) - 1, "shared-read",
-                                       NULL, &reader) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_submit_buffer(
+              scheduler, buffered ? buffered_work : read_work,
+              buffered ? sizeof(buffered_work) - 1 : sizeof(read_work) - 1,
+              "shared-read", NULL, &reader) == LUTHR_LUA_RUNTIME_OK);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 5;
   require(sem_timedwait(&test->reading, &deadline) == 0);
@@ -441,6 +447,8 @@ static void shared_close_read(struct fixture *test) {
             (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
     nanosleep(&tick, NULL);
   }
+  require(luthr_lua_task_wait(closer, 50, &result) ==
+          LUTHR_LUA_RUNTIME_PENDING);
   require(sem_post(&test->resume_read) == 0);
   require(luthr_lua_task_wait(closer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
   require(result.status == LUTHR_LUA_RUNTIME_OK);

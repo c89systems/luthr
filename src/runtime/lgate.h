@@ -13,6 +13,7 @@
 struct LuaGateWaiter;
 
 #if defined(__linux__)
+LUAI_DDEC(int luaX_membarrier_available);
 #define luaX_carriertoken() __builtin_thread_pointer()
 #elif defined(__APPLE__) && defined(__aarch64__)
 /* XNU publishes the carrier's thread-specific data address here. The gate

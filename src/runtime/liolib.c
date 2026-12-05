@@ -13,6 +13,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <locale.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +37,13 @@
 #include "lstackapi.h"
 #include "lualib.h"
 
+#if defined(LUA_USE_POSIX) && \
+    (defined(__GLIBC__) || defined(LUTHR_STDIO_READPTR) || defined(__APPLE__))
+#define LUA_BUFFERED_LINES 1
+#if defined(__linux__)
+#define LUA_FENCED_LINES 1
+#endif
+#endif
 
 /*
 ** Change this macro to accept other modes for 'fopen' besides
@@ -169,6 +179,12 @@ typedef luaL_Stream LStream;
 
 #define isclosed(p)	(__atomic_load_n(&(p)->closef, __ATOMIC_ACQUIRE) == NULL)
 #define FILE_CLOSING  (UINT_MAX - UINT_MAX / 2u)
+#if defined(LUA_FENCED_LINES)
+#define FILE_PROBED   (FILE_CLOSING / 2u)
+#define FILE_USERS    (FILE_PROBED - 1u)
+#else
+#define FILE_USERS    (FILE_CLOSING - 1u)
+#endif
 
 
 typedef struct LuaFileLease {
@@ -186,7 +202,7 @@ luaAT_entry(static, void, releasefile, (LuaFileLease *lease), (lease)) {
   context->file_leases = lease->previous;
   /* The closer acquires the drained count before closing the stream. */
   users = __atomic_fetch_sub(&lease->object->file_users, 1, __ATOMIC_RELEASE);
-  if (l_unlikely(users == FILE_CLOSING + 1)) {
+  if (l_unlikely((users & (FILE_CLOSING | FILE_USERS)) == FILE_CLOSING + 1u)) {
     LuaWorld *world = &G(lease->thread)->world;
     int saved = errno;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
@@ -210,7 +226,7 @@ luaAT_entry(static, FILE *, borrowfile,
   LStream *stream = cast(LStream *, getudatamem(object));
   unsigned users = __atomic_load_n(&object->file_users, __ATOMIC_RELAXED);
   do {
-    if (users >= FILE_CLOSING - 1) return NULL;
+    if ((users & FILE_CLOSING) || (users & FILE_USERS) == FILE_USERS) return NULL;
   } while (!__atomic_compare_exchange_n(&object->file_users, &users, users + 1,
                                          0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
   lease->context = context;
@@ -307,6 +323,26 @@ static LStream *newprefile (lua_State *L) {
 */
 static int io_noclose (lua_State *L);
 
+#if defined(LUA_FENCED_LINES)
+static void joinfileprobes (lua_State *L, Udata *object) {
+  LuaWorld *world = &G(L)->world;
+  /* The close function is already cleared. Force pre-existing probes to
+  ** publish their slot before inspecting the enrollment list. */
+  luaX_fencenativevalues();
+  for (;;) {
+    LuaParticipation *part;
+    int busy;
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+    for (part = world->participants; part != NULL; part = part->next)
+      if (__atomic_load_n(&part->file_probe, __ATOMIC_ACQUIRE) == object) break;
+    busy = part != NULL;
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    if (!busy) return;
+    sched_yield();
+  }
+}
+#endif
+
 static int aux_close (lua_State *L, int require_open) {
   LuaNativeRoot root;
   Udata *object = rootfile(L, 1, &root);
@@ -325,10 +361,13 @@ static int aux_close (lua_State *L, int require_open) {
   users = __atomic_fetch_or(&object->file_users, FILE_CLOSING, __ATOMIC_ACQ_REL);
   if (users & FILE_CLOSING) goto closed;
   cf = __atomic_exchange_n(&p->closef, NULL, __ATOMIC_ACQ_REL);
-  if (users != 0) {
+#if defined(LUA_FENCED_LINES)
+  if (users & FILE_PROBED) joinfileprobes(L, object);
+#endif
+  if (users & FILE_USERS) {
     LuaWorld *world = &G(L)->world;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
-    while (__atomic_load_n(&object->file_users, __ATOMIC_ACQUIRE) != FILE_CLOSING)
+    while (__atomic_load_n(&object->file_users, __ATOMIC_ACQUIRE) & FILE_USERS)
       luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
   }
@@ -679,9 +718,7 @@ static int read_line (lua_State *L, FILE *f, int chop) {
 }
 
 
-#if defined(LUA_USE_POSIX) && \
-    (defined(__GLIBC__) || defined(LUTHR_STDIO_READPTR) || defined(__APPLE__))
-#define LUA_BUFFERED_LINES 1
+#if defined(LUA_BUFFERED_LINES)
 /* Consume a complete line from the existing stdio buffer. The cursor is
 ** shared with other file methods. The try-lock and bounded scan keep the
 ** managed slot available for Lua without waiting or refilling the stream. */
@@ -717,17 +754,47 @@ static int readlinebuffered (FILE *f, char *buffer, size_t *len) {
       memcpy(buffer, first, *len);
 #if defined(LUTHR_STDIO_READPTR)
       __freadptrinc(f, *len + 1);
+      clearerr(f);
 #elif defined(__APPLE__)
       f->_p += *len + 1;
       f->_r -= cast_int(*len + 1);
+      clearerr(f);
 #else
       f->_IO_read_ptr = newline + 1;
+      f->_flags &= ~(_IO_EOF_SEEN | _IO_ERR_SEEN);
 #endif
-      clearerr(f);
       found = 1;
     }
   }
   funlockfile(f);
+  return found;
+}
+#endif
+
+#if defined(LUA_FENCED_LINES)
+/* A buffered probe cannot yield or enter Lua. Announce it on its owned
+** stack; a closer publishes the closing state and joins the announced
+** probe with the kernel fence before disposing of the stream. */
+luaAT_entry(static, int, probefileline,
+    (lua_State *L, Udata *object, char *buffer, size_t *len),
+    (L, object, buffer, len)) {
+  LStream *stream = cast(LStream *, getudatamem(object));
+  LuaParticipation *part = &L->participation;
+  unsigned users = __atomic_load_n(&object->file_users, __ATOMIC_ACQUIRE);
+  int found = -1;
+  /* The first probe and close compete on this word. An already closing
+  ** stream cannot acquire its first probe after the closer has sampled it.
+  ** Acquire also joins a close that cleared this word before a late probe
+  ** set the flag again on the closed stream. */
+  if (!(users & FILE_PROBED))
+    users = __atomic_fetch_or(&object->file_users, FILE_PROBED, __ATOMIC_ACQ_REL);
+  if (users & FILE_CLOSING) return -1;
+  lua_assert(__atomic_load_n(&part->file_probe, __ATOMIC_RELAXED) == NULL);
+  __atomic_store_n(&part->file_probe, object, __ATOMIC_RELAXED);
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  if (!isclosed(stream) && stream->f != NULL)
+    found = readlinebuffered(stream->f, buffer, len);
+  __atomic_store_n(&part->file_probe, NULL, __ATOMIC_RELEASE);
   return found;
 }
 #endif
@@ -742,10 +809,20 @@ static int readiterline (lua_State *L, Udata *owner, NativeStackContext *context
   size_t len;
   int c;
 #if defined(LUA_BUFFERED_LINES)
-  f = borrowfile(L, owner, &lease, context);
-  if (f == NULL) return luaL_error(L, "file is already closed");
-  buffered = readlinebuffered(f, b.init.b, &len);
-  releasefile(&lease);
+#if defined(LUA_FENCED_LINES)
+  if (luaX_membarrier_available)
+    buffered = probefileline(L, owner, b.init.b, &len);
+  else
+#endif
+  {
+    f = borrowfile(L, owner, &lease, context);
+    if (f != NULL) {
+      buffered = readlinebuffered(f, b.init.b, &len);
+      releasefile(&lease);
+    }
+    else buffered = -1;
+  }
+  if (buffered < 0) return luaL_error(L, "file is already closed");
 #else
   UNUSED(context);
 #endif

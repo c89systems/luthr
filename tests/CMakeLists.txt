@@ -895,10 +895,12 @@ foreach(gc IN ITEMS incremental generational)
   set_tests_properties(file_library_shared_close_${gc}
     PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
   if(LUTHR_TARGET MATCHES "-gnu$" OR (LUTHR_HAVE_FREADPTR AND LUTHR_HAVE_FREADPTRINC))
-    add_test(NAME file_library_shared_close_read_${gc}
-      COMMAND file_library_test shared_close_read_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
-    set_tests_properties(file_library_shared_close_read_${gc}
-      PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+    foreach(case IN ITEMS read read_buffered)
+      add_test(NAME file_library_shared_close_${case}_${gc}
+        COMMAND file_library_test shared_close_${case}_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
+      set_tests_properties(file_library_shared_close_${case}_${gc}
+        PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
+    endforeach()
   endif()
 endforeach()
 luthr_test_program(package_library_test package_library_test.c)
