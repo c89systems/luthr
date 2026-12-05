@@ -856,8 +856,9 @@ static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
 #endif
 
 /* Opaque and managed C frames share the same ABI and result completion. */
-int luaD_precallC (lua_State *L, StkId func,
-                     unsigned status, lua_CFunction f, int managed) {
+luaAT_entry(, int, luaD_precallC,
+            (lua_State *L, StkId func, unsigned status, lua_CFunction f,
+             int managed), (L, func, status, f, managed)) {
   CallInfo *ci;
   int n;
 #if !defined(HARDSTACKTESTS)

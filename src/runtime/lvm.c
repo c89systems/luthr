@@ -1566,9 +1566,9 @@ static void __attribute__((noinline)) projecttable (
 
 /* Allocation can park and relocate registers. Keep this operation out of
 ** both dispatch loops, with the destination recoverable from the saved top. */
-static void __attribute__((noinline)) createtable (
-    lua_State *L, CallInfo *ci, const Instruction *at, Instruction i,
-    Instruction extra) {
+luaAT_entry(static __attribute__((noinline)), void, createtable,
+            (lua_State *L, CallInfo *ci, const Instruction *at, Instruction i,
+             Instruction extra), (L, ci, at, i, extra)) {
   unsigned hash = cast_uint(GETARG_vB(i));
   unsigned array = cast_uint(GETARG_vC(i));
   const Proto *proto = ci_func(ci)->p;
@@ -1814,23 +1814,27 @@ static const int32_t suspended;
 
 #define LUA_VM_TARGET
 #define LUA_VM_READSHORT luaH_trygetshortstr
+#define LUA_VM_CREATETABLE createtable
 #define LUA_VM_CAPTURED executecaptured
 #define LUA_VM_EXECUTE execute
 #include "lvmengine.h"
 #undef LUA_VM_EXECUTE
 #undef LUA_VM_CAPTURED
 #undef LUA_VM_READSHORT
+#undef LUA_VM_CREATETABLE
 #undef LUA_VM_TARGET
 
 #if LUA_ARM_VARIANTS
 #define LUA_VM_TARGET LUA_ARM_ORDERED
 #define LUA_VM_READSHORT luaH_trygetshortstr_ordered
+#define LUA_VM_CREATETABLE createtable_ordered
 #define LUA_VM_CAPTURED executecaptured_ordered
 #define LUA_VM_EXECUTE execute_ordered
 #include "lvmengine.h"
 #undef LUA_VM_EXECUTE
 #undef LUA_VM_CAPTURED
 #undef LUA_VM_READSHORT
+#undef LUA_VM_CREATETABLE
 #undef LUA_VM_TARGET
 /* Dispatch offsets and entry execution always select the same backend. */
 l_sinline const int32_t *executeselect (lua_State *L, CallInfo *ci) {

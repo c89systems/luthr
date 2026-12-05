@@ -302,7 +302,9 @@ void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail) {
   publishobjects(L, head, tail, luaC_alloclink(tail), luaW_iscollector(L));
 }
 
-static void publishslot (lua_State *L, LuaAllocBlock *block, LuaAllocPage *page) {
+luaAT_entry(static, void, publishslot,
+            (lua_State *L, LuaAllocBlock *block, LuaAllocPage *page),
+            (L, block, page)) {
   uint64_t epoch = G(L)->sweep_plan.epoch;
   uintptr_t flags = LUA_BLOCK_COLLECTABLE;
   luaC_noteyoung(G(L));
@@ -493,7 +495,8 @@ GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
   return newobjdt(L, tt, sz, offset, 0);
 }
 
-GCObject *luaC_newtable (lua_State *L, size_t size, int tasklocal) {
+luaAT_entry(, GCObject *, luaC_newtable,
+            (lua_State *L, size_t size, int tasklocal), (L, size, tasklocal)) {
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
 }
 

@@ -605,7 +605,8 @@ l_sinline int luaC_nurserytable (lua_State *L, Table *t) {
 
 /* Remember incoming edges from objects that survive independently of this
 ** unpublished cohort. Edges inside the cohort will be traced locally. */
-l_sinline void luaC_nurseryedge (lua_State *L, GCObject *owner, GCObject *value) {
+l_sinline LUA_ARM_INLINE void luaC_nurseryedge (lua_State *L, GCObject *owner,
+                                               GCObject *value) {
   if (value->tt == LUA_VTABLE && luaC_nurserytable(L, gco2t(value)) &&
       (owner->tt != LUA_VTABLE || !luaC_nurserytable(L, gco2t(owner)))) {
     Table *t = gco2t(value);
@@ -613,8 +614,8 @@ l_sinline void luaC_nurseryedge (lua_State *L, GCObject *owner, GCObject *value)
   }
 }
 
-static inline int luaC_barrierneeded (lua_State *L, GCObject *owner,
-                                     GCObject *value) {
+l_sinline LUA_ARM_INLINE int luaC_barrierneeded (lua_State *L, GCObject *owner,
+                                                GCObject *value) {
   lu_byte marked, referent;
   if (luaC_hastaskheap(L) && luaC_taskedge(L, owner, value)) return 0;
   /* The shared trace publishes all newborns before local work can resume. */

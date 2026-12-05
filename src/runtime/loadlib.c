@@ -984,8 +984,9 @@ luaAT_entry(, int, luaB_require, (lua_State *L), (L)) {
 }
 
 #if !defined(HARDSTACKTESTS)
-static __attribute__((noinline)) int loadmoduleframe (lua_State *L, StkId func,
-                                       unsigned status, const TValue *loaded) {
+luaAT_entry(static __attribute__((noinline)), int, loadmoduleframe,
+            (lua_State *L, StkId func, unsigned status, const TValue *loaded),
+            (L, func, status, loaded)) {
   LuaCallScope scope;
   int n;
   luaD_initframe(L, L->ci->next, func, status | CIST_C,

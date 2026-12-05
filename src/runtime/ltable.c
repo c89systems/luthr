@@ -2173,7 +2173,9 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
   return result_count;
 }
 
-Table *luaH_newrecord (lua_State *L, LuaRecordShape keys, int tasklocal) {
+luaAT_entry(, Table *, luaH_newrecord,
+            (lua_State *L, LuaRecordShape keys, int tasklocal),
+            (L, keys, tasklocal)) {
   unsigned i;
   uintptr_t tags = LUA_RECORD_TAGS;
   Table *t = newtable(L, luaH_recordcount(keys) * sizeof(Value), tasklocal, 0);
@@ -6805,7 +6807,12 @@ lu_byte luaH_getint (lua_State *L, Table *t, lua_Integer key, TValue *res) {
   return getrooted(L, t, &index, res);
 }
 
-static __attribute__((noinline)) int readsharedshortstr (
+#if LUA_ARM_VARIANTS
+l_sinline LUA_ARM_INLINE
+#else
+static __attribute__((noinline))
+#endif
+int readsharedshortstr (
     lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag,
     uint64_t sequence, Node *nodes) {
   if (!readshortimage(G(L), L, t, key, res, tag, sequence, nodes, NULL)) return 0;
