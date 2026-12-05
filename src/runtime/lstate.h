@@ -370,6 +370,15 @@ typedef struct NativeStackContext {
   struct LuaThreadContext *host;  /* set for an unmanaged override */
 } NativeStackContext __attribute__((aligned(LUA_GATE_OWNER_ALIGNMENT)));
 
+struct LuaCallScope {
+  LuaCallScope *previous;
+  NativeStackContext *context;
+  unsigned native_depth;
+  int managed;
+  LuaApiRegion api;
+  LuaWorldScope world;
+};
+
 /* Carrier-local defaults and ambient host scopes share one TLS record. Managed
 ** fibers supply their own stack/execution context and never retain this record
 ** across a carrier handoff. */
