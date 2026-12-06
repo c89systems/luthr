@@ -215,10 +215,10 @@ do
     local target = "  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
     assert(writes[2]:find("\27[1;1H\27[2K" .. alert .. target .. "\27[0m", 1, true))
     assert(#visible(writes[2]:match("^\27%[1;1H\27%[2K(.-)\27%[%d+;%d+H")) <= 148)
-    assert(writes[2]:find("NETWORK WAIT", 1, true))
+    assert(writes[2]:find("\27[1;91mNETWORK WAIT\27[0m\27[38;5;244m", 1, true))
     display.now = 1.4
     View.paint(screen, frames, previous, display)
-    assert(writes[3]:find("UNRESPONSIVE", 1, true))
+    assert(writes[3]:find("\27[1;91mUNRESPONSIVE\27[0m\27[38;5;244m", 1, true))
     assert(writes[3]:find("\27[48;5;232m", 1, true))
     assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
 

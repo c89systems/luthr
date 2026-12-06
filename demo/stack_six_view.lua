@@ -77,6 +77,8 @@ function View.panel(game, id, snapshot, layout, status, dim, won)
         frame, accent, footer_accent = winner_border, winner_border, blinking_winner
     elseif snapshot.top_out then
         frame, accent = loser_border, warning
+    elseif snapshot.lag or dim then
+        footer_accent = warning
     end
     local rows = {}
     if not layout.compact then
