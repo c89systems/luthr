@@ -45,6 +45,43 @@ tasks.run({
     end,
 }, 1)
 
+-- A graceful close drains buffered data. Explicit finalization can also
+-- close a pipe while active receivers still hold its lifetime leases.
+for _, finalize_while_waiting in ipairs({false, true}) do
+    local closing = tasks.pipe(2)
+    local finalize = debug.getmetatable(closing).__gc
+    local receivers, jobs, outcomes = 8, {}, {}
+    for i = 1, receivers do
+        jobs[i] = function()
+            local chunk = closing:recv()
+            if chunk ~= nil then
+                assert(chunk == "tail" and closing:recv() == nil)
+            end
+            outcomes[i] = chunk or false
+        end
+    end
+    jobs[receivers + 1] = function()
+        while closing:stats().waiting_receivers ~= receivers do coroutine.yield() end
+        if finalize_while_waiting then
+            finalize(closing)
+        else
+            assert(closing:send("tail") == 4)
+            assert(closing:close())
+        end
+    end
+    tasks.run(jobs, 2)
+    local received = 0
+    for i = 1, receivers do
+        assert(outcomes[i] == false or outcomes[i] == "tail")
+        if outcomes[i] == "tail" then received = received + 1 end
+    end
+    assert(received == (finalize_while_waiting and 0 or 1))
+    if not finalize_while_waiting then finalize(closing) end
+    local stats = closing:stats()
+    assert(stats.closed and not stats.ready and stats.waiting_receivers == 0)
+    assert(closing:recv() == nil)
+end
+
 -- An error cancels a parked sibling and preserves the original error value.
 local parked, started = tasks.pipe(), tasks.pipe()
 local reason = {}

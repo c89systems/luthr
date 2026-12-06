@@ -15,6 +15,7 @@
 #include "ltask.h"
 
 static const char identity;
+enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_EOF };
 typedef struct Delivery {
   int received;
 } Delivery;
@@ -113,7 +114,7 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   Pipe *pipe = access->pipe;
   LuaWorldScope scope;
   int sending = waiting == &pipe->sending;
-  int stopped = 0;
+  int result = WAIT_CHANGED;
   (*waiting)++;
   /* Withdrawal can reclaim and park. The active call and rooted argument
   ** retain the transport while we release its mutex around that boundary. */
@@ -125,12 +126,22 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   /* A peer can make progress before we register a waiter. Recheck the
   ** predicate under the same mutex so its wake cannot be lost. */
   if (!pipe->closed && (delivery != NULL ? !delivery->received :
-      sending ? pipe->count == pipe->capacity : pipe->count == 0))
-    stopped = luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters);
+      sending ? pipe->count == pipe->capacity : pipe->count == 0) &&
+      luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
+    result = WAIT_STOPPED;
   (*waiting)--;
+  /* The active call keeps the mutex alive until this decrement. A drained
+  ** close needs no object access on return. Leave the last retirement of
+  ** a finalizing pipe to retire(), which holds the object gate as well. */
+  if (result == WAIT_CHANGED && !sending && pipe->closed && pipe->count == 0 &&
+      !pipe->finalizing) {
+    lua_assert(pipe->calls != 0);
+    pipe->calls--;
+    result = WAIT_EOF;
+  }
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   luaW_restoreapi(scope);
-  return stopped;
+  return result;
 }
 
 static int send (lua_State *L, int values) {
@@ -177,7 +188,7 @@ static int send (lua_State *L, int values) {
       if (pipe->rendezvous) pipe->pending = &delivery;
       luaQ_wake(&pipe->changed, &pipe->waiters);
       while (pipe->rendezvous && !delivery.received && !pipe->closed) {
-        stopped = waitforchange(L, &access, &pipe->sending, &delivery);
+        stopped = waitforchange(L, &access, &pipe->sending, &delivery) == WAIT_STOPPED;
         pipe = enter(L, &access, owner);
         if (stopped) break;
       }
@@ -195,7 +206,7 @@ static int send (lua_State *L, int values) {
       lua_pushinteger(L, cast(lua_Integer, size));
       return 1;
     }
-    int stopped = waitforchange(L, &access, &pipe->sending, NULL);
+    int stopped = waitforchange(L, &access, &pipe->sending, NULL) == WAIT_STOPPED;
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready); /* This operation still owns its admission. */
     if (stopped) {
@@ -215,9 +226,7 @@ static int receivemethod (lua_State *L) {
   Udata *owner = access.owner;
   if (!pipe->ready) {
     leave(L, &access);
-    lua_pushnil(L);
-    if (values) lua_pushboolean(L, 0);
-    return 1 + values;
+    goto eof;
   }
   pipe->calls++;
   for (;;) {
@@ -253,19 +262,22 @@ static int receivemethod (lua_State *L) {
     }
     if (pipe->closed) {
       retire(L, &access);
-      lua_pushnil(L);
-      if (values) lua_pushboolean(L, 0);
-      return 1 + values;
+      break;
     }
-    int stopped = waitforchange(L, &access, &pipe->receiving, NULL);
+    int result = waitforchange(L, &access, &pipe->receiving, NULL);
+    if (result == WAIT_EOF) break;
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready);
-    if (stopped) {
+    if (result == WAIT_STOPPED) {
       retire(L, &access);
       lua_lock(L);
       luaTK_throwstop(L);
     }
   }
+ eof:
+  lua_pushnil(L);
+  if (values) lua_pushboolean(L, 0);
+  return 1 + values;
 }
 
 static int closepipe (lua_State *L, int finalizing) {
