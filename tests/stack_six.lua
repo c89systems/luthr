@@ -3,7 +3,7 @@ local Game = dofile(demo .. "/stack_six_game.lua")
 local View = dofile(demo .. "/stack_six_view.lua")
 
 local function occupied(row)
-    local _, count = row:gsub("[1-8]", "")
+    local _, count = row:gsub("[1-9]", "")
     return count
 end
 
@@ -72,6 +72,15 @@ end
 assert(not game:spawn(1))
 game:reset()
 assert(game.resets == 1 and game.moves == 1 and board_count(game) == 0)
+
+local attacked = Game.new(6)
+attacked:lock(2, {rotation = 1, x = 1, y = bottom - 1})
+assert(attacked:garbage(2))
+assert(board_count(attacked) == 22)
+assert(attacked.colors[bottom]:match("^9*09*$"))
+assert(attacked.colors[bottom - 2] == "2200000000")
+attacked.board[1], attacked.colors[1] = 1, "1000000000"
+assert(not attacked:garbage(1))
 
 local pose = assert(game:spawn(8))
 assert(pose.x == 4 and pose.y == 1 and pose.rotation == 1)
@@ -144,10 +153,10 @@ game = Game.new(3)
 local active = assert(game:spawn(5))
 local snapshot = View.snapshot(game, 5, active, game:landing(5, active))
 assert(#snapshot.colors == Game.width * Game.height)
-local too_small, min_columns, min_rows = View.layout(Game, 99, 50)
-assert(not too_small and min_columns == 100 and min_rows == 50)
-assert(not View.layout(Game, 100, 49))
-local layout = assert(View.layout(Game, 100, 50))
+local too_small, min_columns, min_rows = View.layout(Game, 147, 53)
+assert(not too_small and min_columns == 148 and min_rows == 53)
+assert(not View.layout(Game, 148, 52))
+local layout = assert(View.layout(Game, 148, 53))
 local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel.rows == 24)
 assert(visible(table.concat(panel.rows)):find("·", 1, true))
@@ -155,7 +164,7 @@ for _, row in ipairs(panel.rows) do
     assert(utf8.len(visible(row)) == 32)
 end
 local wide = assert(View.layout(Game, 213, 59))
-local tall = assert(View.layout(Game, 213, 100))
+local tall = assert(View.layout(Game, 268, 100))
 assert(wide.width == 42 and wide.height == 24)
 assert(tall.width == 62 and tall.height == 46)
 local tall_panel = View.panel(Game, 1, snapshot, tall)
@@ -170,15 +179,25 @@ local output = {
 }
 do
     local screen <close> = View.terminal(output, layout)
-    local frames = {panel, panel, panel, panel, panel, panel}
-    local previous = {}
+    local frames = {panel, panel, panel, panel, panel, panel, panel, panel}
+    local previous = {matches = {}}
     View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
     assert(#writes == 1)
-    for _, position in ipairs({"2;1", "2;35", "2;69", "27;1", "27;35", "27;69", "50;69"}) do
+    for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "29;1", "29;79", "53;117"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
+    end
+    for match = 1, 4 do
+        assert(writes[1]:find(("MATCH %02d   /   TIED"):format(match), 1, true))
     end
     View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
     assert(#writes == 1, "unchanged panels were repainted")
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
 assert(writes[2]:find("\27[?1049l", 1, true))
+
+assert(View.result({score = 2}, {score = 1}) == "P1 LEADS")
+assert(View.result({score = 2}, {score = 2}) == "TIED")
+assert(View.result({score = 2, done = true}, {score = 2, done = true}) == "DRAW")
+assert(View.result({score = 2, done = true}, {score = 1, done = true}) == "P1 WINS / P2 LOSES")
+assert(View.result({score = 2, topped = true, done = true},
+    {score = 1, topped = false, done = true}) == "P2 WINS / P1 LOSES")

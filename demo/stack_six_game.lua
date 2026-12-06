@@ -302,4 +302,16 @@ function Game:reset()
     clear(self)
 end
 
+function Game:garbage(count)
+    for _ = 1, count do
+        if self.board[1] ~= 0 then return false end
+        local hole = math.floor(self:random() * width) + 1
+        table.move(self.board, 2, height, 1)
+        table.move(self.colors, 2, height, 1)
+        self.board[height] = full ~ (1 << (hole - 1))
+        self.colors[height] = string.rep("9", hole - 1) .. "0" .. string.rep("9", width - hole)
+    end
+    return true
+end
+
 return Game
