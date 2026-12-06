@@ -250,7 +250,7 @@ assert(layout.match_spacing == 2)
 local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel == 24)
 assert(panel[1]:find("\27[1;38;5;229mP1", 1, true))
-assert(panel[#panel]:find("\27[1;38;5;159m00 ACK  \27[1;38;5;120m+00\27[1;38;5;159m / \27[1;38;5;215m-00",
+assert(panel[#panel]:find("\27[1;38;5;159mROUND 1  \27[1;38;5;120m+00\27[1;38;5;159m / \27[1;38;5;215m-00",
     1, true))
 assert(visible(table.concat(panel)):find("·", 1, true))
 for _, row in ipairs(panel) do
@@ -305,17 +305,19 @@ do
     View.paint(screen, frames, previous, display)
     assert(#writes == 1, "unchanged panels were repainted")
 
-    frames[1] = View.snapshot(game)
+    local waiting_game = Game.new(3)
+    waiting_game.moves, waiting_game.survived = 5, 4
+    frames[1] = View.snapshot(waiting_game)
     frames[1].waiting_since, frames[1].lag = 1, true
     View.paint(screen, frames, previous, display)
     local alert = "\27[1;5;91m[ SIMULATED NETWORK STALL ]\27[0m\27[1;91m"
     local target = "  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
     assert(writes[2]:find("\27[1;1H\27[2K" .. alert .. target .. "\27[0m", 1, true))
     assert(#visible(writes[2]:match("^\27%[1;1H\27%[2K(.-)\27%[%d+;%d+H")) <= 148)
-    assert(writes[2]:find("\27[1;91mNETWORK WAIT\27[0m\27[38;5;244m", 1, true))
+    assert(writes[2]:find("ROUND 5  \27[1;91mNETWORK WAIT\27[0m\27[38;5;244m", 1, true))
     display.now = 1.4
     View.paint(screen, frames, previous, display)
-    assert(writes[3]:find("\27[1;91mUNRESPONSIVE\27[0m\27[38;5;244m", 1, true))
+    assert(writes[3]:find("ROUND 5  \27[1;91mUNRESPONSIVE\27[0m\27[38;5;244m", 1, true))
     assert(writes[3]:find("\27[48;5;232m", 1, true))
     assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
 
@@ -326,10 +328,12 @@ do
     assert(writes[4]:find("M01/P1 + M02/P1 WAITING FOR TCP", 1, true))
     assert(writes[4]:find("UNRESPONSIVE", 1, true))
     assert(#visible(writes[4]:match("^\27%[1;1H\27%[2K(.-)\27%[%d+;%d+H")) <= 148)
-    frames[1], frames[3] = snapshot, snapshot
+    waiting_game.survived = 5
+    frames[1], frames[3] = View.snapshot(waiting_game), snapshot
     View.paint(screen, frames, previous, display)
     assert(writes[5]:find("\27[48;5;234m", 1, true))
     assert(writes[5]:find("NETWORK STALL SIMULATION ON", 1, true))
+    assert(writes[5]:find("ROUND 6  \27[1;38;5;120m+00", 1, true))
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
 assert(writes[6]:find("\27[?1049l", 1, true))
@@ -368,7 +372,7 @@ do
     frames[2] = View.snapshot(game)
     frames[2].score, frames[2].top_out = 920, 33
     View.paint(screen, frames, previous, display)
-    assert(writes[10]:find("P1  615 pts  \27[1;38;5;159mR1/33\27[0m", 1, true))
+    assert(writes[10]:find("P1  615 pts  \27[1;38;5;159mNEEDS R33\27[0m", 1, true))
     assert(not writes[10]:find(badge, 1, true))
 
     frames[1] = View.snapshot(game)
@@ -379,10 +383,10 @@ do
     View.paint(screen, frames, previous, display)
     frame = writes[11]
     assert(frame:find("\27[3;1H\27[92m│", 1, true))
-    assert(frame:find("\27[25;1H\27[92m└─ \27[1;5;92mWINNER\27[0m\27[92m", 1, true))
+    assert(frame:find("\27[25;1H\27[92m└─ \27[92mROUND 33  \27[1;5;92mWINNER\27[0m\27[92m", 1, true))
     assert(frame:find("\27[14;112H\27[1;38;5;159mDRAW\27[0m", 1, true))
     assert(writes[10]:find("\27[3;39H\27[91m│", 1, true))
-    assert(writes[10]:find("\27[25;39H\27[91m└─ \27[1;91mTOPPED OUT R33\27[0m\27[91m", 1, true))
+    assert(writes[10]:find("\27[25;39H\27[91m└─ \27[1;91mROUND 33  TOPPED OUT\27[0m\27[91m", 1, true))
 end
 
 assert(Game.winner({survived = 44}, {survived = 20}) == nil)

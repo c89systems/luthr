@@ -24,6 +24,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+playing_round=$'ROUND [1-9][0-9]*  \e\\[1;38;5;120m'
+
 wait_for() {
     local output=$1 marker=$2
     for ((attempt=0; attempt<300; attempt++)); do
@@ -91,9 +93,9 @@ check_overlap() {
     sleep 0.35
     grep -qE "${red} $first +[1-9][0-9]* +[0-9]+ WAIT" "$output"
     grep -qE "${red} $second +[1-9][0-9]* +[0-9]+ WAIT" "$output"
-    before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    before=$(grep -oE "$playing_round" "$output" | wc -l)
     sleep 0.25
-    after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    after=$(grep -oE "$playing_round" "$output" | wc -l)
     test "$after" -gt "$before"
     wait_for_recovery "$output" "MATCH ${remaining%/*} / PLAYER ${remaining##*/P} WAITING FOR TCP REPLY"
     stop_demo "$output"
@@ -113,9 +115,9 @@ check_serial_wait() {
     job=$!
     wait_for "$output" '[ SIMULATED NETWORK STALL ]'
     sleep 0.10
-    before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    before=$(grep -oE "$playing_round" "$output" | wc -l)
     sleep 0.50
-    after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    after=$(grep -oE "$playing_round" "$output" | wc -l)
     test "$after" -eq "$before"
     local stalls=0
     for ((attempt=0; attempt<300; attempt++)); do
@@ -149,14 +151,14 @@ check_results() {
         >"$output" 2>"$output.err" &
     job=$!
     wait_for "$output" 'ALL MATCHES COMPLETE   CTRL-C TO EXIT'
-    local loss=$'\e\\[91m└─ \e\\[1;91mTOPPED OUT R[1-9][0-9]*'
-    local winner=$'\e[92m└─ \e[1;5;92mWINNER\e[0m\e[92m'
-    wins=$( { grep -oF "$winner" "$output" || true; } | wc -l)
+    local loss=$'\e\\[91m└─ \e\\[1;91mROUND [1-9][0-9]*  TOPPED OUT'
+    local winner=$'\e\\[92m└─ \e\\[92mROUND [1-9][0-9]*  \e\\[1;5;92mWINNER\e\\[0m\e\\[92m'
+    wins=$( { grep -oE "$winner" "$output" || true; } | wc -l)
     draws=$( { grep -oF $'\e[1;38;5;159mDRAW\e[0m' "$output" || true; } | wc -l)
     test "$((wins + draws))" -eq 4
     test "$(grep -oE "$loss" "$output" | wc -l)" -ge "$((wins + 2 * draws))"
     grep -qE $'P[12]  [1-9][0-9]* pts  \e\\[1;38;5;16;48;5;159m LEADS \e\\[0m' "$output"
-    grep -qE $'ACK  \e\\[1;38;5;120m\\+[0-9]{2}\e\\[1;38;5;159m / \e\\[1;38;5;215m-(0[1-9]|[1-9][0-9])' "$output"
+    grep -qE "$playing_round"$'\\+[0-9]{2}\e\\[1;38;5;159m / \e\\[1;38;5;215m-(0[1-9]|[1-9][0-9])' "$output"
     sleep 0.25
     if grep -qF $'\e[?1049l' "$output"; then return 1; fi
     stop_demo "$output"

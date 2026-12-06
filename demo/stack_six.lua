@@ -114,7 +114,6 @@ local function play(game, bag, peer, publish, step, cooperative)
             reply = assert(peer:receive("*l"))
         end
         local incoming = assert(math.tointeger(reply), "invalid match reply")
-        game.confirmed = game.moves
         game.sent = (game.sent or 0) + cleared
         game.received = (game.received or 0) + incoming
         if not game:garbage(incoming) then

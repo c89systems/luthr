@@ -35,9 +35,9 @@ When a player tops out, the opponent wins by surviving that round. A player
 behind in rounds keeps playing until they reach it or top out. If both top
 out in the same round, the match is a draw. A green frame and blinking label
 mark the winner. Topped-out boards have a red frame and label.
-The footer tracks acknowledged
-turns and garbage rows sent and received during play. The final screen stays
-open until Ctrl-C.
+Each board's footer shows its round alongside garbage counts or the current
+status. A network wait holds the round until the reply arrives. The final
+screen stays open until Ctrl-C.
 
 Resize the terminal before launching. Set both `COLUMNS` and `LINES` when
 redirecting output. Ctrl-C restores the terminal. Use `--help` for seed,

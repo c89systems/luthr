@@ -53,8 +53,8 @@ function View.layout(game, columns, rows)
 end
 
 function View.snapshot(game, piece, pose, landing)
-    return {moves = game.moves, score = game.score, survived = game.survived or 0,
-        confirmed = game.confirmed or 0, sent = game.sent or 0, received = game.received or 0,
+    return {score = game.score, survived = game.survived or 0,
+        sent = game.sent or 0, received = game.received or 0,
         piece = piece, pose = pose, landing = landing,
         colors = table.concat(game.colors)}
 end
@@ -108,9 +108,15 @@ function View.panel(game, id, snapshot, layout, status, dim, won, badge)
             rows[#rows + 1] = rendered
         end
     end
-    local footer = status or ("%02d ACK  %s+%02d%s / %s-%02d"):format(math.min(snapshot.confirmed, 999),
-        sent_color, math.min(snapshot.sent, 99), highlight, received_color, math.min(snapshot.received, 99))
-    rows[#rows + 1] = edge("└", footer, "┘", width, footer_accent or accent, frame)
+    local round = snapshot.top_out or (won and snapshot.survived or snapshot.survived + 1)
+    local footer = ("ROUND %d  "):format(round)
+    if status then
+        footer = footer .. (footer_accent or "") .. status
+    else
+        footer = footer .. ("%s+%02d%s / %s-%02d"):format(sent_color, math.min(snapshot.sent, 99),
+            highlight, received_color, math.min(snapshot.received, 99))
+    end
+    rows[#rows + 1] = edge("└", footer, "┘", width, accent, frame)
     return rows
 end
 
@@ -260,7 +266,7 @@ function View.paint(terminal, frames, previous, display)
             if winner == seat then
                 status = "WINNER"
             elseif snapshot.top_out then
-                status = ("TOPPED OUT R%d"):format(snapshot.top_out)
+                status = "TOPPED OUT"
             elseif unresponsive(snapshot, display.now) then
                 status, dim = "UNRESPONSIVE", true
             elseif snapshot.lag then
@@ -271,7 +277,7 @@ function View.paint(terminal, frames, previous, display)
             if leader == seat then
                 badge = lead_badge
             elseif not winner and opponent.top_out then
-                badge = highlight .. ("R%d/%d"):format(snapshot.survived + 1, opponent.top_out)
+                badge = highlight .. ("NEEDS R%d"):format(opponent.top_out)
             end
             if not last or last.snapshot ~= snapshot or last.status ~= status or last.badge ~= badge then
                 local rows = View.panel(terminal.game, seat, snapshot, layout, status, dim, winner == seat, badge)
