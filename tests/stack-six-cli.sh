@@ -152,8 +152,10 @@ check_results() {
     wins=$( { grep -oE 'MATCH 0[1-4] +/ +P[12] WINS / P[12] LOSES' "$output" || true; } | wc -l)
     draws=$( { grep -oE 'MATCH 0[1-4] +/ +DRAW' "$output" || true; } | wc -l)
     test "$((wins + draws))" -eq 4
-    test "$(grep -oE 'TOPPED OUT R[1-9][0-9]*' "$output" | wc -l)" -ge "$((wins + 2 * draws))"
-    test "$( { grep -oF 'WINNER' "$output" || true; } | wc -l)" -eq "$wins"
+    local loss=$'\e\\[91m└─ \e\\[1;91mTOPPED OUT R[1-9][0-9]*'
+    local winner=$'\e[92m└─ \e[1;5;92mWINNER\e[0m\e[92m'
+    test "$(grep -oE "$loss" "$output" | wc -l)" -ge "$((wins + 2 * draws))"
+    test "$( { grep -oF "$winner" "$output" || true; } | wc -l)" -eq "$wins"
     grep -qE 'ACK  \+[0-9]{2} / -(0[1-9]|[1-9][0-9])' "$output"
     sleep 0.25
     if grep -qF $'\e[?1049l' "$output"; then return 1; fi

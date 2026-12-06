@@ -6,6 +6,9 @@ local highlight = ansi .. "1;38;5;159m"
 local dim_highlight = ansi .. "2;38;5;250m"
 local warning = ansi .. "1;91m"
 local blinking_warning = ansi .. "1;5;91m"
+local winner_border = ansi .. "92m"
+local loser_border = ansi .. "91m"
+local blinking_winner = ansi .. "1;5;92m"
 local screen = ansi .. "?1049h" .. ansi .. "?25l" .. ansi .. "2J"
 local restore = reset .. ansi .. "?25h" .. ansi .. "?1049l"
 local palette = {39, 220, 42, 208, 171, 197, 45, 99, 240}
@@ -54,8 +57,9 @@ function View.snapshot(game, piece, pose, landing)
         colors = table.concat(game.colors)}
 end
 
-local function edge(left, title, right, width, accent)
-    return border .. left .. "─ " .. (accent or highlight) .. title .. border .. " "
+local function edge(left, title, right, width, accent, frame)
+    frame = frame or border
+    return frame .. left .. "─ " .. (accent or highlight) .. title .. reset .. frame .. " "
         .. string.rep("─", width - #title - 5) .. right .. reset
 end
 
@@ -64,18 +68,23 @@ local function contains(turn, dx, dy)
         and (turn.rows[dy + 1] & (1 << dx)) ~= 0
 end
 
-function View.panel(game, id, snapshot, layout, status, dim)
+function View.panel(game, id, snapshot, layout, status, dim, won)
     local piece, pose, offset = snapshot.piece, snapshot.pose, 1
     local turn = pose and game.pieces[piece][pose.rotation]
     local width, styles = layout.width, layout.styles
-    local accent = dim and dim_highlight or highlight
+    local frame, accent, footer_accent = border, dim and dim_highlight or highlight
+    if won then
+        frame, accent, footer_accent = winner_border, winner_border, blinking_winner
+    elseif snapshot.top_out then
+        frame, accent = loser_border, warning
+    end
     local rows = {}
     if not layout.compact then
         rows[1] = edge("┌", ("P%d   %06d PTS   %04d LN"):format(id,
-            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, accent)
+            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, accent, frame)
     end
     for row = 1, game.height do
-        local cells = {border .. "│"}
+        local cells = {frame .. "│"}
         for col = 1, game.width do
             local color = snapshot.colors:byte(offset) - string.byte("0")
             if dim then
@@ -89,7 +98,7 @@ function View.panel(game, id, snapshot, layout, status, dim)
             end
             offset = offset + 1
         end
-        cells[game.width + 2] = reset .. border .. "│" .. reset
+        cells[game.width + 2] = reset .. frame .. "│" .. reset
         local rendered = table.concat(cells)
         for _ = 1, layout.cell_rows do
             rows[#rows + 1] = rendered
@@ -97,7 +106,7 @@ function View.panel(game, id, snapshot, layout, status, dim)
     end
     local footer = status or ("%02d ACK  +%02d / -%02d"):format(math.min(snapshot.confirmed, 999),
         math.min(snapshot.sent, 99), math.min(snapshot.received, 99))
-    rows[#rows + 1] = edge("└", footer, "┘", width, accent)
+    rows[#rows + 1] = edge("└", footer, "┘", width, footer_accent or accent, frame)
     return rows
 end
 
@@ -256,7 +265,7 @@ function View.paint(terminal, frames, previous, display)
                 status = "NETWORK WAIT"
             end
             if not last or last.snapshot ~= snapshot or last.status ~= status then
-                local rows = View.panel(terminal.game, seat, snapshot, layout, status, dim)
+                local rows = View.panel(terminal.game, seat, snapshot, layout, status, dim, winner == seat)
                 local board_column = column + (id - left) * (layout.width + pair_gap)
                 for i, row in ipairs(rows) do
                     if last == nil or row ~= last.rows[i] then

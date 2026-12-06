@@ -30,7 +30,9 @@ and logical CPU for each player. A sample can change as a coroutine moves.
 
 When a player tops out, the opponent wins by surviving that round. A player
 behind in rounds keeps playing until they reach it or top out. If both top
-out in the same round, the match is a draw. The footer tracks acknowledged
+out in the same round, the match is a draw. A green frame and blinking label
+mark the winner. Topped-out boards have a red frame and label.
+The footer tracks acknowledged
 turns and garbage rows sent and received during play. The final screen stays
 open until Ctrl-C.
 

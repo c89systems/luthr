@@ -228,11 +228,17 @@ assert(writes[6]:find("\27[?1049l", 1, true))
 do
     local screen <close> = View.terminal(output, compact, Game)
     local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
+    frames[1] = View.snapshot(game)
+    frames[1].top_out = 33
     View.paint(screen, frames, {matches = {}}, {
         mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
     })
     local frame = writes[7]
     assert(frame:find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
+    assert(frame:find("\27[3;1H\27[91m│", 1, true))
+    assert(frame:find("\27[3;39H\27[92m│", 1, true))
+    assert(frame:find("\27[25;1H\27[91m└─ \27[1;91mTOPPED OUT R33\27[0m\27[91m", 1, true))
+    assert(frame:find("\27[25;39H\27[92m└─ \27[1;5;92mWINNER\27[0m\27[92m", 1, true))
     for _, position in ipairs({"2;1", "2;79", "25;117", "26;1", "26;79", "49;117"}) do
         assert(frame:find("\27[" .. position .. "H", 1, true))
     end
