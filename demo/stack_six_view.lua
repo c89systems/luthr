@@ -3,6 +3,7 @@ local ansi = "\27["
 local reset = ansi .. "0m"
 local border = ansi .. "38;5;244m"
 local highlight = ansi .. "1;38;5;159m"
+local counter_color = ansi .. "1;38;5;222m"
 local player_colors = {ansi .. "1;38;5;229m", ansi .. "1;38;5;183m"}
 local lead_badge = ansi .. "1;38;5;16;48;5;159m LEADS "
 local sent_color = ansi .. "1;38;5;120m"
@@ -146,25 +147,40 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
     local stats = display.scheduler
     local title = display.threaded and "LUTHR SCHEDULER" or "LUA SCHEDULER"
     local rows = {edge("┌", title, "┐", width)}
-    local function line(value, accent)
-        local text = " " .. value:sub(1, width - 3)
-        rows[#rows + 1] = border .. "│" .. (accent or reset) .. text
-            .. string.rep(" ", width - 2 - #text) .. reset .. border .. "│" .. reset
+    local function line(...)
+        local text, remaining = border .. "│ ", width - 3
+        for i = 1, select("#", ...), 2 do
+            local value, accent = select(i, ...)
+            value = value:sub(1, remaining)
+            text = text .. (accent or reset) .. value
+            remaining = remaining - #value
+        end
+        rows[#rows + 1] = text .. reset .. string.rep(" ", remaining) .. border .. "│" .. reset
     end
-    if display.threaded then line("1 shared Lua VM", highlight) end
-    line(("UI frames %d"):format(display.heartbeat))
+    local function metric(label, value, short_label)
+        value = tostring(value)
+        if short_label and #label + #value > width - 3 then label = short_label end
+        line(label, reset, value, counter_color)
+    end
+    if display.threaded then line("1", counter_color, " shared Lua VM", highlight) end
+    metric("UI frames ", display.heartbeat)
     if stats then
         line("M:N TASKS / THREADS")
-        line(("%d tasks / %d workers"):format(stats.tasks, stats.workers))
-        line(("Lua slots     %d/%d"):format(stats.running, stats.slots))
-        line(("Native permits %d/%d"):format(stats.native_active, stats.native_limit))
-        line(("Runnable      %d"):format(stats.runnable))
-        if stats.affinity_cpus then line(("Affinity CPUs %d"):format(stats.affinity_cpus)) end
-        if stats.online_cpus then line(("Online CPUs   %d"):format(stats.online_cpus)) end
-        if stats.cpu_capacity_milli > 0 then
-            line(("CPU capacity  %.2f"):format(stats.cpu_capacity_milli / 1000))
+        local tasks, workers = tostring(stats.tasks), tostring(stats.workers)
+        if #(tasks .. " tasks / " .. workers .. " workers") <= width - 3 then
+            line(tasks, counter_color, " tasks / ", reset, workers, counter_color, " workers", reset)
+        else
+            line(tasks, counter_color, " / ", reset, workers, counter_color)
         end
-        line("")
+        metric("Lua slots     ", ("%d/%d"):format(stats.running, stats.slots), "Lua slots ")
+        metric("Native permits ", ("%d/%d"):format(stats.native_active, stats.native_limit), "Native ")
+        metric("Runnable      ", stats.runnable, "Runnable ")
+        if stats.affinity_cpus then metric("Affinity CPUs ", stats.affinity_cpus) end
+        if stats.online_cpus then metric("Online CPUs   ", stats.online_cpus) end
+        if stats.cpu_capacity_milli > 0 then
+            metric("CPU capacity  ", ("%.2f"):format(stats.cpu_capacity_milli / 1000))
+        end
+        line()
         line("LAST PLAYER SAMPLE")
         line("GAME    W  CPU STATE")
         local cpus, samples = {}, 0
@@ -174,16 +190,17 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
             if cpu and not cpus[cpu] then cpus[cpu], samples = true, samples + 1 end
             local match, seat = (id + 1) // 2, 2 - id % 2
             local waiting = not display.winners[match] and unresponsive(frame, display.now)
-            line(("%02d/P%d %3s %4s %s"):format(match, seat, worker or "--", cpu or "--",
-                waiting and "WAIT" or ""), waiting and warning or nil)
+            line(("%02d/P%d "):format(match, seat), waiting and warning or reset,
+                ("%3s %4s"):format(worker or "--", cpu or "--"), counter_color,
+                waiting and " WAIT" or "", warning)
         end
-        line(("Sampled CPUs  %d"):format(samples))
+        metric("Sampled CPUs  ", samples)
     elseif display.threaded then
         line("Stats unavailable")
     else
-        line("1 VM thread")
-        line(("%d live coroutines"):format(8 - 2 * display.completed))
-        line("")
+        line("1", counter_color, " VM thread", reset)
+        line(tostring(8 - 2 * display.completed), counter_color, " live coroutines", reset)
+        line()
         line("One runs per resume")
         line("Blocking TCP reads")
         line("pause the whole VM")

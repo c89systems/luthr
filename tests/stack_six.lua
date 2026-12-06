@@ -389,6 +389,47 @@ do
     assert(writes[10]:find("\27[25;39H\27[91m└─ \27[1;91mROUND 33  TOPPED OUT\27[0m\27[91m", 1, true))
 end
 
+do
+    local screen <close> = View.terminal(output, compact, Game)
+    local frames = {View.snapshot(game), snapshot, snapshot, snapshot,
+        snapshot, snapshot, snapshot, snapshot}
+    frames[1].placement = {worker = 12, cpu = 0}
+    frames[1].waiting_since = 1
+    local stats = {tasks = 2, workers = 12, running = 0, slots = 8, native_active = 0,
+        native_limit = 9992, runnable = 0, affinity_cpus = 8, cpu_capacity_milli = 8000}
+    local display = {mode = "LUTHR WORKER THREADS", winners = {}, completed = 0, latency = 0,
+        now = 2, threaded = true, heartbeat = 8911, scheduler = stats}
+    local previous, first = {matches = {}}, #writes + 1
+    local number, neutral, warning = "\27[1;38;5;222m", "\27[0m", "\27[1;91m"
+    local function row(frame, text)
+        local column = tostring(compact.sidebar_column)
+        local start = 1
+        while true do
+            local _, body_start = frame:find("\27%[%d+;" .. column .. "H", start)
+            assert(body_start, "missing scheduler row: " .. text)
+            local body_end = frame:find("\27%[%d+;%d+H", body_start + 1)
+            local body = frame:sub(body_start + 1, body_end and body_end - 1 or -1)
+            if visible(body):find(text, 1, true) then
+                assert(utf8.len(visible(body)) == compact.sidebar_width)
+                return body
+            end
+            start = body_start + 1
+        end
+    end
+    View.paint(screen, frames, previous, display)
+    local frame = writes[first]
+    assert(row(frame, "UI frames 8911"):find(neutral .. "UI frames " .. number .. "8911", 1, true))
+    assert(row(frame, "2 tasks / 12 workers"):find(number .. "2" .. neutral .. " tasks / "
+        .. number .. "12" .. neutral .. " workers", 1, true))
+    assert(row(frame, "CPU capacity  8.00"):find(neutral .. "CPU capacity  " .. number .. "8.00", 1, true))
+    assert(row(frame, "01/P1"):find(warning .. "01/P1 " .. number .. " 12    0" .. warning .. " WAIT", 1, true))
+    assert(row(frame, "Sampled CPUs  1"):find(neutral .. "Sampled CPUs  " .. number .. "1", 1, true))
+
+    stats.native_active = 1024
+    View.paint(screen, frames, previous, display)
+    assert(row(writes[first + 1], "Native 1024/9992"):find(number .. "1024/9992", 1, true))
+end
+
 assert(Game.winner({survived = 44}, {survived = 20}) == nil)
 assert(Game.winner({top_out = 43}, {survived = 19}) == nil)
 assert(Game.winner({survived = 20}, {top_out = 43}) == nil)

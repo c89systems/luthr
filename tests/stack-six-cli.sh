@@ -25,6 +25,7 @@ cleanup() {
 trap cleanup EXIT
 
 playing_round=$'ROUND [1-9][0-9]*  \e\\[1;38;5;120m'
+sidebar_number=$'\e\\[1;38;5;222m'
 
 wait_for() {
     local output=$1 marker=$2
@@ -91,8 +92,8 @@ check_overlap() {
     remaining=$second
     if [[ $recovery == later-first ]]; then remaining=$first; fi
     sleep 0.35
-    grep -qE "${red} $first +[1-9][0-9]* +[0-9]+ WAIT" "$output"
-    grep -qE "${red} $second +[1-9][0-9]* +[0-9]+ WAIT" "$output"
+    grep -qE "${red}$first ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
+    grep -qE "${red}$second ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
     before=$(grep -oE "$playing_round" "$output" | wc -l)
     sleep 0.25
     after=$(grep -oE "$playing_round" "$output" | wc -l)
@@ -134,11 +135,11 @@ check_serial_wait "$scratch/upstream"
 grep -qF 'LUTHR WORKER THREADS' "$scratch/luthr"
 grep -qF 'LUA COOPERATIVE COROUTINES' "$scratch/upstream"
 grep -qF 'LUTHR SCHEDULER' "$scratch/luthr"
-grep -qF $'\e[1;38;5;159m 1 shared Lua VM' "$scratch/luthr"
+grep -qF $'\e[1;38;5;222m1\e[1;38;5;159m shared Lua VM' "$scratch/luthr"
 grep -qF 'M:N TASKS / THREADS' "$scratch/luthr"
-grep -qE '01/P1 +[1-9][0-9]* +[0-9]+' "$scratch/luthr"
+grep -qE "01/P1 ${sidebar_number} *[1-9][0-9]* +[0-9]+" "$scratch/luthr"
 grep -qF 'LUA SCHEDULER' "$scratch/upstream"
-grep -qF '1 VM thread' "$scratch/upstream"
+grep -qF $'\e[1;38;5;222m1\e[0m VM thread' "$scratch/upstream"
 for position in $'\e[2;1H' $'\e[26;79H' $'\e[49;117H'; do
     grep -qF "$position" "$scratch/luthr"
 done
