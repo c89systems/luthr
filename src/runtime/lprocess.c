@@ -147,6 +147,17 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   parent = descriptors[mode[0] == 'w'];
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
+#if defined(__APPLE__)
+  /* Darwin sends SIGPIPE to the process, so a thread mask cannot protect
+  ** other threads when a managed write pipe loses its reader. */
+  if (mode[0] == 'w' && fcntl(parent, F_SETNOSIGPIPE, 1) < 0) {
+    failure = errno;
+    close(parent);
+    close(child);
+    errno = failure;
+    return NULL;
+  }
+#endif
   stream = fdopen(parent, mode);
   if (stream == NULL) {
     failure = errno;
