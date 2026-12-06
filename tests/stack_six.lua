@@ -2,6 +2,82 @@ local demo = assert(arg[1])
 local Game = dofile(demo .. "/stack_six_game.lua")
 local View = dofile(demo .. "/stack_six_view.lua")
 
+do
+    local requests = {}
+    local function request(at, player, attack, ack_at, ack)
+        local replies = ack_at and {{at, "LAG\n"}, {ack_at, (ack or "0") .. "\n"}} or {{at, "0\n"}}
+        requests[#requests + 1] = {at = at, player = player, attack = attack, replies = replies}
+    end
+    local function stall(at, player, ack_at, ack, attack_p2, attack_p4)
+        request(at, player, "0", ack_at, ack)
+        request(at + 0.25, 2, attack_p2 or "0")
+        request(at + 0.5, 4, attack_p4 or "0")
+    end
+
+    -- Let the first stall clear normally before starting a continuous stretch at t=6.
+    stall(0, 1, 5)
+    for at = 6, 27, 3 do stall(at, at % 6 == 0 and 1 or 3, at + 5) end
+    stall(30, 1, 35, nil, nil, "2")
+    stall(33, 3, 36, "2", "3")
+    request(35.5, 1, "0", 36, "3")
+    request(35.625, 2, "0")
+    request(35.75, 4, "0")
+    -- Both outstanding replies must flush at t=36 even with no incoming traffic.
+    request(36.25, 5, "0")
+    request(38, 6, "0")
+    request(40.75, 5, "0")
+    request(41, 6, "0", 46)
+    request(46.25, 5, "0")
+
+    local clock, cursor, accepted = 0, 1, 0
+    local peers, listener = {}, {}
+    local function ok() return true end
+    for id = 1, 8 do
+        peers[id] = {setoption = ok, settimeout = ok, close = ok,
+            receive = function(peer)
+                if peer.request then return peer.request.attack end
+                return nil, "closed"
+            end,
+            send = function(peer, value)
+                local reply = table.remove(assert(peer.request).replies, 1)
+                assert(reply and reply[1] == clock and reply[2] == value,
+                    ("unexpected reply to player %d at t=%g: %q"):format(id, clock, value))
+                if #peer.request.replies == 0 then peer.request = nil end
+                return #value
+            end}
+    end
+    listener.settimeout, listener.close = ok, ok
+    listener.getsockname = function() return "127.0.0.1", 12345 end
+    listener.accept = function()
+        accepted = accepted + 1
+        return peers[accepted]
+    end
+    local socket = {
+        bind = function() return listener end,
+        gettime = function() return clock end,
+        select = function(readers, _, timeout)
+            local next_request = requests[cursor]
+            if not next_request then
+                for _, peer in ipairs(readers) do assert(not peer.request, "relay left a reply pending") end
+                return readers
+            end
+            if next_request.at > clock + timeout then
+                clock = clock + timeout
+                return {}, nil, "timeout"
+            end
+            local peer = peers[next_request.player]
+            assert(not peer.request, "relay missed a reply before the next request")
+            clock, cursor, peer.request = next_request.at, cursor + 1, next_request
+            return {peer}
+        end,
+    }
+    local env = setmetatable({arg = {"10000", "42"}, io = {write = ok, flush = ok},
+        require = function(name) assert(name == "socket"); return socket end,
+        math = setmetatable({randomseed = ok, random = function() return 0 end}, {__index = math})}, {__index = _G})
+    assert(loadfile(demo .. "/stack_six_relay.lua", "t", env))()
+    assert(cursor == #requests + 1)
+end
+
 local function occupied(row)
     local _, count = row:gsub("[1-8]", "")
     return count

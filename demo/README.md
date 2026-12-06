@@ -17,7 +17,9 @@ lua demo/stack_six.lua
 The local TCP relay selects from players requesting a reply and delays those
 replies for 5–10 seconds by default. It checks for new stalls on a randomized
 timer as requests arrive. Delays start and end independently, with up to two
-outstanding at a time. On Luthr the waiting players' boards dim and their
+outstanding at a time. After 30 continuous seconds with any reply held, the
+relay releases every held reply and lets play continue without simulated stalls
+for at least five seconds. On Luthr the waiting players' boards dim and their
 scheduler rows show **WAIT** while other players keep completing turns.
 Each board recovers when its own reply arrives. The cooperative Lua display
 freezes during a blocking read, and consecutive waits can look like one

@@ -1,6 +1,7 @@
 local socket = require("socket")
 local latency = assert(tonumber(arg[1])) / 1000
 local cadence = math.min(latency, 5)
+local max_stall_span, stall_cooldown = 30, 5
 math.randomseed(assert(tonumber(arg[2])))
 local listener = assert(socket.bind("127.0.0.1", 0))
 local _, port = listener:getsockname()
@@ -25,25 +26,36 @@ local function reply(peer, message)
 end
 
 local delayed, active_stalls, next_stall, normal_replies = {}, 0, 0, 2
+local stall_deadline, resume_stalls_at = nil, 0
+local function finish_stall(id)
+    delayed[id], active_stalls = nil, active_stalls - 1
+    if active_stalls == 0 then stall_deadline = nil end
+end
+
 while next(ids) do
-    local now, timeout = socket.gettime(), 5
-    for id, wait in pairs(delayed) do
-        if now >= wait.due then
-            reply(peers[id], wait.response)
-            delayed[id], active_stalls = nil, active_stalls - 1
-        else
-            timeout = math.min(timeout, wait.due - now)
-        end
-    end
+    local deadline = stall_deadline or math.huge
+    for _, wait in pairs(delayed) do deadline = math.min(deadline, wait.due) end
     local readers = {}
     for peer in pairs(ids) do readers[#readers + 1] = peer end
+    local timeout = math.max(0, math.min(5, deadline - socket.gettime()))
     local ready, _, err = socket.select(readers, nil, timeout)
     assert(not err or err == "timeout", err)
+
+    local now = socket.gettime()
+    local cutoff = stall_deadline and now >= stall_deadline
+    for id, wait in pairs(delayed) do
+        if cutoff or now >= wait.due then
+            reply(peers[id], wait.response)
+            finish_stall(id)
+        end
+    end
+    if cutoff then resume_stalls_at = socket.gettime() + stall_cooldown end
+
     local target
     -- Sample from connections with traffic, and let healthy replies through
     -- between stalls even when a blocking reader resumes after the timer.
     if latency > 0 and active_stalls < 2 and normal_replies >= 2
-            and #ready > 0 and socket.gettime() >= next_stall then
+            and #ready > 0 and now >= next_stall and now >= resume_stalls_at then
         target = ready[1 + math.floor(math.random() * #ready)]
     end
     for _, peer in ipairs(ready) do
@@ -58,10 +70,11 @@ while next(ids) do
             local response = ("%d\n"):format(incoming[id])
             incoming[id] = 0
             local now = socket.gettime()
-            if peer == target then
+            if peer == target and (not stall_deadline or now < stall_deadline) then
                 local duration = latency * (0.5 + 0.5 * math.random())
                 -- Arm the next stall independently of when this reply is released.
                 next_stall = now + cadence * (0.15 + 0.9 * math.random())
+                stall_deadline = stall_deadline or now + max_stall_span
                 delayed[id], active_stalls = {response = response, due = now + duration}, active_stalls + 1
                 normal_replies = 0
                 reply(peer, "LAG\n")
@@ -73,7 +86,7 @@ while next(ids) do
             local id = ids[peer]
             ids[peer], peers[id], partial[peer] = nil, nil, nil
             peer:close()
-            if delayed[id] then delayed[id], active_stalls = nil, active_stalls - 1 end
+            if delayed[id] then finish_stall(id) end
         else
             assert(failure == "timeout" and #prefix < 32, failure)
             partial[peer] = prefix
