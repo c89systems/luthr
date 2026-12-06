@@ -60,13 +60,34 @@ stop_demo() {
 }
 
 check_overlap() {
-    local seed=$1 output=$2 first=$3 second=$4 paired=$5 remaining=$6
-    local before after
+    local seed=$1 output=$2 recovery=$3
+    local before after first second left right remaining first_label paired_label
+    local single_pattern='MATCH (0[1-4]) / PLAYER ([12]) WAITING FOR TCP REPLY'
+    local paired_pattern='M(0[1-4])/P([12]) \+ M(0[1-4])/P([12]) WAITING FOR TCP'
     local red=$'\e\\[1;91m'
     COLUMNS=174 LINES=49 "$interpreter" "$demo" --seed "$seed" \
         --tick-ms 1 --latency-ms 2200 >"$output" 2>"$output.err" &
     job=$!
-    wait_for "$output" "$paired"
+    wait_for "$output" '[ 2 SIMULATED NETWORK STALLS ]'
+    first_label=$(awk 'match($0, /MATCH 0[1-4] \/ PLAYER [12] WAITING FOR TCP REPLY/) {
+        print substr($0, RSTART, RLENGTH); exit
+    }' "$output")
+    paired_label=$(awk 'match($0, /M0[1-4]\/P[12] \+ M0[1-4]\/P[12] WAITING FOR TCP/) {
+        print substr($0, RSTART, RLENGTH); exit
+    }' "$output")
+    [[ $first_label =~ $single_pattern ]]
+    first="${BASH_REMATCH[1]}/P${BASH_REMATCH[2]}"
+    [[ $paired_label =~ $paired_pattern ]]
+    left="${BASH_REMATCH[1]}/P${BASH_REMATCH[2]}"
+    right="${BASH_REMATCH[3]}/P${BASH_REMATCH[4]}"
+    if [[ $first == "$left" ]]; then
+        second=$right
+    else
+        test "$first" = "$right"
+        second=$left
+    fi
+    remaining=$second
+    if [[ $recovery == later-first ]]; then remaining=$first; fi
     sleep 0.35
     grep -qE "${red} $first +[1-9][0-9]* +[0-9]+ WAIT" "$output"
     grep -qE "${red} $second +[1-9][0-9]* +[0-9]+ WAIT" "$output"
@@ -74,7 +95,7 @@ check_overlap() {
     sleep 0.25
     after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
     test "$after" -gt "$before"
-    wait_for_recovery "$output" "$remaining"
+    wait_for_recovery "$output" "MATCH ${remaining%/*} / PLAYER ${remaining##*/P} WAITING FOR TCP REPLY"
     stop_demo "$output"
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
@@ -82,23 +103,27 @@ check_overlap() {
     done
 }
 
-check_overlap 21 "$scratch/luthr" '01/P1' '04/P1' \
-    'M01/P1 + M04/P1 WAITING FOR TCP' 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
-check_overlap 85 "$scratch/luthr-first-recovers-last" '04/P1' '03/P2' \
-    'M03/P2 + M04/P1 WAITING FOR TCP' 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
+check_overlap 21 "$scratch/luthr" earlier-first
+check_overlap 85 "$scratch/luthr-first-recovers-last" later-first
 
 check_serial_wait() {
     local output=$1 before after
     COLUMNS=213 LINES=59 "$upstream" "$demo" --seed 21 \
         --tick-ms 1 --latency-ms 2200 >"$output" 2>"$output.err" &
     job=$!
-    wait_for "$output" 'MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY'
+    wait_for "$output" '[ SIMULATED NETWORK STALL ]'
     sleep 0.10
     before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
     sleep 0.50
     after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
     test "$after" -eq "$before"
-    wait_for "$output" 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
+    local stalls=0
+    for ((attempt=0; attempt<300; attempt++)); do
+        stalls=$(awk '{n += gsub(/\[ SIMULATED NETWORK STALL \]/, "")} END {print n + 0}' "$output")
+        if ((stalls >= 2)); then break; fi
+        sleep .02
+    done
+    test "$stalls" -ge 2
     stop_demo "$output"
     if grep -qF -e '[ 2 SIMULATED NETWORK STALLS ]' -e 'UNRESPONSIVE' "$output"; then return 1; fi
 }

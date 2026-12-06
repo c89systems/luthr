@@ -8,11 +8,11 @@ Stack Six | Four falling-block versus matches (minimum 148×49)
 Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
   --seed N        Seed piece bags, player decisions, and stall targets (default: 42)
-  --latency-ms N  Set the maximum random stall duration (default: 5000, 0 disables)
+  --latency-ms N  Set the maximum random stall duration (default: 10000, 0 disables)
   --tick-ms N     Set animation frame duration (default: 25)
 ]]
 
-local options = {seed = 42, ["latency-ms"] = 5000, ["tick-ms"] = 25}
+local options = {seed = 42, ["latency-ms"] = 10000, ["tick-ms"] = 25}
 local limits = {seed = {0, 1000000000},
     ["latency-ms"] = {0, 10000}, ["tick-ms"] = {0, 1000}}
 for i = 1, #arg, 2 do
