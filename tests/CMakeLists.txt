@@ -1417,7 +1417,7 @@ set_tests_properties(stack_six_game PROPERTIES LABELS unit TIMEOUT 45)
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   add_test(NAME stack_six_cli COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/stack-six-cli.sh"
     "$<TARGET_FILE:luthr>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
-    "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli")
+    "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli" "$<TARGET_FILE:upstream_lua>")
   set_tests_properties(stack_six_cli PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
 endif()
 

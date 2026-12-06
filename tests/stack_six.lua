@@ -108,12 +108,24 @@ game = Game.new(3)
 local move = assert(game:choose(5))
 local snapshot = View.snapshot(game, 5, move, 1)
 assert(#snapshot.colors == Game.width * Game.height)
-local panel = View.panel(Game, 1, snapshot)
+local too_small, min_columns, min_rows = View.layout(Game, 99, 50)
+assert(not too_small and min_columns == 100 and min_rows == 50)
+assert(not View.layout(Game, 100, 49))
+local layout = assert(View.layout(Game, 100, 50))
+local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel.rows == 24)
 assert(visible(table.concat(panel.rows)):find("·", 1, true))
 for _, row in ipairs(panel.rows) do
     assert(utf8.len(visible(row)) == 32)
 end
+local wide = assert(View.layout(Game, 213, 59))
+local tall = assert(View.layout(Game, 213, 100))
+assert(wide.width == 42 and wide.height == 24)
+assert(tall.width == 62 and tall.height == 46)
+local tall_panel = View.panel(Game, 1, snapshot, tall)
+assert(#tall_panel.rows == tall.height)
+assert(utf8.len(visible(tall_panel.rows[2])) == tall.width)
+assert(tall_panel.rows[2] == tall_panel.rows[3])
 
 local writes = {}
 local output = {
@@ -121,15 +133,15 @@ local output = {
     flush = function() return true end,
 }
 do
-    local screen <close> = View.terminal(output)
+    local screen <close> = View.terminal(output, layout)
     local frames = {panel, panel, panel, panel, panel, panel}
     local previous = {}
-    View.paint(screen, frames, previous)
+    View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
     assert(#writes == 1)
     for _, position in ipairs({"2;1", "2;35", "2;69", "27;1", "27;35", "27;69", "50;69"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
     end
-    View.paint(screen, frames, previous)
+    View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
     assert(#writes == 1, "unchanged panels were repainted")
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
