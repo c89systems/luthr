@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+make=$1
+requested=$2
+config=$3
+jobs=$4
+lifecycle=$5
+default_target=$6
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+fail() { printf 'luthr install: %s\n' "$*" >&2; exit 1; }
+
+machine=$(uname -m)
+case "$(uname -s):$machine" in
+    Linux:x86_64|Linux:aarch64|Linux:arm64|Linux:armv7l|Linux:armv8l)
+        case "$machine" in
+            arm64) arch=aarch64 ;;
+            armv*l) arch=armhf ;;
+            *) arch=$machine ;;
+        esac
+        word_bits=$(getconf LONG_BIT)
+        if [[ "$arch" == aarch64 && "$word_bits" == 32 ]]; then arch=armhf; fi
+        if [[ $(getconf GNU_LIBC_VERSION 2>/dev/null || true) == glibc\ * ]]; then
+            libc=gnu
+        elif [[ $(ldd --version 2>&1 || true) == *musl* ]]; then
+            libc=musl
+        else
+            fail 'could not identify the host Linux libc'
+        fi
+        if [[ "$arch" == armhf ]]; then
+            case "$libc" in
+                gnu) loader=ld-linux-armhf.so.3 ;;
+                musl) loader=ld-musl-armhf.so.1 ;;
+            esac
+            [[ -f "/lib/$loader" ]] || fail 'the ARM host requires the hard-float ABI'
+        elif [[ "$word_bits" != 64 ]]; then
+            fail "$arch requires a 64-bit userspace"
+        fi
+        target=$arch-linux-$libc
+        toolchain=$PWD/cmake/toolchains/bootlin.cmake ;;
+    Darwin:arm64)
+        target=arm64-apple-darwin
+        toolchain=$PWD/cmake/toolchains/darwin.cmake ;;
+    *) fail "$(uname -s) $machine has no Luthr runtime backend" ;;
+esac
+
+case "$requested" in
+    auto|native|"$target") ;;
+    *) fail "TARGET=$requested cannot run on $target. Use make stage-install for a cross-target SDK." ;;
+esac
+
+if [[ -z ${PREFIX:-} ]]; then
+    if (( EUID == 0 )); then PREFIX=/usr/local
+    else PREFIX=${HOME:?set HOME or PREFIX}/.local
+    fi
+fi
+[[ "$PREFIX" == /* ]] || fail 'PREFIX must be an absolute path'
+[[ -z ${DESTDIR:-} || "$DESTDIR" == /* ]] || fail 'DESTDIR must be an absolute path'
+
+for name in BINDIR LIBDIR INCLUDEDIR DATADIR; do
+    if [[ ${!name} == /* ]]; then
+        base=${PREFIX%/}/
+        [[ ${!name} == "$base"* ]] || fail "$name must be inside PREFIX to keep the SDK relocatable"
+        printf -v "$name" '%s' "${!name#"$base"}"
+    fi
+done
+
+compiler_args=()
+build_dir=$PWD/build/$target/$config
+if [[ "$target" == "$default_target" ]]; then build_dir=$PWD/build/$config; fi
+if [[ "$BINDIR:$LIBDIR:$INCLUDEDIR:$DATADIR" != bin:lib:include:share ]]; then
+    build_dir=$PWD/build/local-install/$target/$config
+fi
+if [[ "$target" == *-linux-* ]]; then
+    resolver=$lifecycle/cpkt-toolchains.sh
+    status=missing
+    if [[ "$requested" != native && -x "$resolver" ]]; then
+        description=$("$resolver" discover "$target")
+        status=$(sed -n 's/^status=//p' <<<"$description")
+    fi
+    case "$status" in
+        ready) ;;
+        missing)
+            compiler=$(command -v "${CC:-cc}") || fail 'a native C compiler is required for the local fallback'
+            toolchain=$PWD/cmake/toolchains/native-linux.cmake
+            build_dir=$PWD/build/local-install/$target/native-$config
+            compiler_args=(LUTHR_NATIVE_COMPILER="$compiler")
+            printf 'Luthr local install uses native %s for %s\n' "$compiler" "$target" ;;
+        *) fail "unexpected toolchain discovery result for $target: $status" ;;
+    esac
+fi
+
+printf 'Installing %s SDK under %s%s\n' "$target" "${DESTDIR:-}" "$PREFIX"
+"$make" configure TARGET="$target" CONFIG="$config" BUILD_DIR="$build_dir" \
+    TOOLCHAIN="$toolchain" BUILD_TESTING=OFF TEST_RUNNER= \
+    BINDIR="$BINDIR" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" DATADIR="$DATADIR" \
+    "${compiler_args[@]}"
+cmake --build "$build_dir" --parallel "$jobs" --target luthr luthrc
+cmake --install "$build_dir" --prefix "$PREFIX"

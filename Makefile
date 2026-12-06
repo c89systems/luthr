@@ -4,14 +4,22 @@ SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 override ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DEFAULT_TARGET := x86_64-linux-gnu
+INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
+INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
-CONFIG ?= $(if $(filter package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),release,debug)
+CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
 PERFORMANCE_GATE ?= $(if $(TEST_RUNNER),OFF,$(if $(and $(filter test,$(MAKECMDGOALS)),$(filter release,$(CONFIG)),$(filter x86_64-linux-gnu x86_64-linux-musl,$(TARGET))),ON,OFF))
 BUILD_TESTING ?= ON
 LIFECYCLE_SCRIPTS_DIR ?= $(HOME)/.codex/skills/pkt-systems-cmake-lifecycle/scripts
+BINDIR ?= $(or $(bindir),bin)
+LIBDIR ?= $(or $(libdir),lib)
+INCLUDEDIR ?= $(or $(includedir),include)
+DATADIR ?= $(or $(datadir),$(datarootdir),share)
+PREFIX ?= $(prefix)
+export PREFIX DESTDIR BINDIR LIBDIR INCLUDEDIR DATADIR
 TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc
 ifneq ($(filter $(TEST_TARGETS),$(MAKECMDGOALS)),)
 ifneq ($(BUILD_TESTING),ON)
@@ -42,7 +50,7 @@ RACE_FALLBACK_DIR := $(BUILD_ROOT)debug
 RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
-.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
+.PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install stage-install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
 help:
 	@printf '%s\n' \
 	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
@@ -63,7 +71,9 @@ help:
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
 	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \
 	  'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.' \
-	  'make install: stage the selected SDK under build/install/' \
+	  'make install: install the host SDK in ~/.local (user) or /usr/local (root)' \
+	  '  Overrides: PREFIX, DESTDIR, BINDIR, LIBDIR, INCLUDEDIR, DATADIR, TARGET=native' \
+	  'make stage-install: stage the selected SDK under build/install/' \
 	  'make package: build and verify the selected SDK archive under build/packages/' \
 	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
 	  'make release-matrix CANDIDATE_VERSION=0.0.1: test and package all seven targets locally' \
@@ -78,7 +88,7 @@ prepare:
 	cmake -P "$(ROOT)/cmake/LuaReference.cmake"
 configure:
 	cmake "-Dbuild_dir=$(BUILD_DIR)" -P "$(ROOT)/cmake/OwnedPaths.cmake"
-	cmake -S "$(ROOT)" -B "$(BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(TOOLCHAIN)" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DLUTHR_CANDIDATE_VERSION="$(CANDIDATE_VERSION)" -DBUILD_TESTING="$(BUILD_TESTING)" -DLUTHR_THREAD_SANITIZER=OFF -DCMAKE_CROSSCOMPILING_EMULATOR="$(TEST_RUNNER)" -DLUTHR_PERFORMANCE_GATE="$(PERFORMANCE_GATE)"
+	cmake -S "$(ROOT)" -B "$(BUILD_DIR)" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$(TOOLCHAIN)" -DCPKT_LIFECYCLE_SCRIPTS_DIR="$(LIFECYCLE_SCRIPTS_DIR)" -DLUTHR_TARGET="$(TARGET)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" -DLUTHR_CANDIDATE_VERSION="$(CANDIDATE_VERSION)" -DBUILD_TESTING="$(BUILD_TESTING)" -DLUTHR_THREAD_SANITIZER=OFF -DCMAKE_CROSSCOMPILING_EMULATOR="$(TEST_RUNNER)" -DLUTHR_PERFORMANCE_GATE="$(PERFORMANCE_GATE)" -DCMAKE_INSTALL_BINDIR="$$BINDIR" -DCMAKE_INSTALL_LIBDIR="$$LIBDIR" -DCMAKE_INSTALL_INCLUDEDIR="$$INCLUDEDIR" -DCMAKE_INSTALL_DATADIR="$$DATADIR"
 build: configure
 	cmake --build "$(BUILD_DIR)" --parallel "$(JOBS)"
 unit: configure
@@ -110,7 +120,9 @@ racecheck:
 # Keep this panic/longjmp case under Helgrind; do not suppress its race checks.
 	ctest --test-dir "$(RACE_FALLBACK_DIR)" -T MemCheck -R '^cross_api_foreign_error$$' --overwrite 'MemoryCheckCommandOptions=--tool=helgrind --error-exitcode=1 --history-level=approx --fair-sched=yes' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 	ctest --test-dir "$(RACE_BUILD_DIR)" -L parallel -E '^cross_api_foreign_error$$' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
-install: build
+install:
+	bash "$(ROOT)/tools/install.sh" "$(INSTALL_MAKE)" "$(INSTALL_TARGET)" "$(CONFIG)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(DEFAULT_TARGET)"
+stage-install: build
 	cmake "-Dbuild_dir=$(BUILD_DIR)" "-Dsdk_dir=$(ROOT)/build/install/$(TARGET)/$(CONFIG)" -P "$(ROOT)/cmake/StageSdk.cmake"
 package: configure
 	cmake --build "$(BUILD_DIR)" --target package_sdk --parallel "$(JOBS)"

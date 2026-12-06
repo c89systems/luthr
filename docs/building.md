@@ -55,7 +55,7 @@ make test CONFIG=release
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl CONFIG=release
-make install TARGET=arm64-apple-darwin CONFIG=release
+make stage-install TARGET=arm64-apple-darwin CONFIG=release
 
 make format-check
 make memcheck
@@ -175,11 +175,25 @@ overhead; neither timing breakdown nor collector choice alone proves causality.
 ## SDK installation
 
 ```sh
-make install CONFIG=release
-make install TARGET=x86_64-linux-musl CONFIG=release
+make install
+make install PREFIX=/opt/luthr
+make install DESTDIR="$PWD/build/install-check" PREFIX=/usr/local
+make stage-install TARGET=x86_64-linux-musl CONFIG=release
 ```
 
-SDKs are staged under `build/install/<target>/<config>/`. Each contains static/shared
+`make install` builds the host Release SDK and installs under `~/.local` for
+regular users and `/usr/local` for root. `CONFIG`, `PREFIX`, and `DESTDIR`
+select the build configuration, install prefix, and optional staging root.
+Use `BINDIR`, `LIBDIR`, `INCLUDEDIR`, and `DATADIR` for directories inside
+the prefix. Their defaults are `bin`, `lib`, `include`, and `share`.
+
+The installer selects the matching pinned Linux toolchain when it is prepared.
+If the collection is missing, it announces a native build using `${CC:-cc}`
+for the same host ABI. `TARGET=native` explicitly selects the system compiler.
+Apple Silicon uses the active macOS SDK. The host needs a Luthr runtime backend.
+
+`make stage-install` builds a selected target SDK and stages it under
+`build/install/<target>/<config>/`. Each SDK contains static/shared
 libraries, native and C89 headers, the interpreter/compiler, CMake/pkg-config
 metadata, documentation and license notices. Installed consumers use a matching
 target toolchain and libc. See the root [README](../README.md#embed-luthr) for

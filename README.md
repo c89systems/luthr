@@ -67,9 +67,9 @@ variables, script arguments, and bytecode inspection.
 
 ## Embed Luthr
 
-Run `make install CONFIG=release` to stage the SDK in
-`build/install/x86_64-linux-gnu/release/`, or extract the SDK archive for your
-target. The archive includes `luthr`, `luthrc`, both library variants, headers,
+Run `make install` to install the host SDK in `~/.local` as a user or
+`/usr/local` as root. `make stage-install CONFIG=release` stages an SDK in
+the checkout. The SDK includes `luthr`, `luthrc`, both library variants, headers,
 and build metadata. Build the embedding application with a matching target
 and libc. CMake exports `luthr::shared` and `luthr::static`. The pkg-config
 package is `luthr`.
