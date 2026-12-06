@@ -24,37 +24,53 @@ cleanup() {
 }
 trap cleanup EXIT
 
+wait_for() {
+    local output=$1 marker=$2
+    for ((attempt=0; attempt<300; attempt++)); do
+        if grep -qF "$marker" "$output"; then return; fi
+        sleep 0.02
+    done
+    grep -qF "$marker" "$output"
+}
+
+stop_demo() {
+    local output=$1 status=0
+    kill -INT -- "-$job"
+    wait "$job" || status=$?
+    job=
+    [[ "$status" -eq 130 || "$status" -eq 1 ]]
+    grep -qF $'\e[?25h\e[?1049l' "$output"
+}
+
 check_wait() {
     local client=$1 columns=$2 lines=$3 output=$4
     local before after
-    local wait_row=$'\e[26;1H\e[38;5;244m└─ \e[1;38;5;159mNETWORK WAIT'
+    local dim_row=$'\e[26;1H\e[38;5;244m└─ \e[2;38;5;250mUNRESPONSIVE'
     COLUMNS=$columns LINES=$lines "$client" "$demo" \
-        --pieces 16 --tick-ms 1 --latency-ms 2000 >"$output" &
+        --tick-ms 1 --latency-ms 1800 >"$output" 2>"$output.err" &
     job=$!
-    for ((attempt=0; attempt<200; attempt++)); do
-        if grep -qF "$wait_row" "$output"; then break; fi
-        sleep 0.02
-    done
-    grep -qF "$wait_row" "$output"
+    wait_for "$output" 'SIMULATED TCP LAG   M01 P1 REPLY PENDING'
+    if [[ "$client" == "$interpreter" ]]; then
+        wait_for "$output" "$dim_row"
+    else
+        sleep 0.10
+    fi
     # Count acknowledged turns while match 1 player 1 is blocked.
-    sleep 0.10
     before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
-    sleep 0.55
+    sleep 0.50
     after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
     if [[ "$client" == "$interpreter" ]]; then
         test "$after" -gt "$before"
     else
         test "$after" -eq "$before"
+        if grep -qF 'UNRESPONSIVE' "$output"; then return 1; fi
     fi
-    wait "$job"
-    job=
+    wait_for "$output" 'SIMULATED TCP LAG   M01 P2 REPLY PENDING'
+    stop_demo "$output"
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
         grep -qF "MATCH 0$match" "$output"
     done
-    test "$(grep -oE 'Match [1-4]  P1 [0-9]+ pts .*P2 [0-9]+ pts .*(WINS / P[12] LOSES|DRAW)' "$output" | wc -l)" -eq 4
-    grep -qE 'Match [1-4].*[1-9][0-9]* received' "$output"
-    grep -qF $'\e[?1049l' "$output"
 }
 
 check_wait "$interpreter" 148 53 "$scratch/luthr"
@@ -65,23 +81,26 @@ for position in $'\e[2;1H' $'\e[2;99H' $'\e[53;147H'; do
     grep -qF "$position" "$scratch/upstream"
 done
 
+check_results() {
+    local client=$1 output=$2
+    COLUMNS=148 LINES=53 "$client" "$demo" --tick-ms 0 --latency-ms 0 \
+        >"$output" 2>"$output.err" &
+    job=$!
+    wait_for "$output" 'ALL MATCHES COMPLETE   CTRL-C TO EXIT'
+    test "$(grep -oE 'MATCH 0[1-4] +/ +P[12] WINS / P[12] LOSES' "$output" | wc -l)" -eq 4
+    test "$(grep -oF 'TOPPED OUT' "$output" | wc -l)" -eq 4
+    test "$(grep -oF 'WINNER' "$output" | wc -l)" -eq 4
+    grep -qE 'ACK  \+[0-9]{2} / -(0[1-9]|[1-9][0-9])' "$output"
+    sleep 0.25
+    if grep -qF $'\e[?1049l' "$output"; then return 1; fi
+    stop_demo "$output"
+}
+
+check_results "$interpreter" "$scratch/luthr-results"
+check_results "$upstream" "$scratch/upstream-results"
+
 status=0
 COLUMNS=147 LINES=53 "$upstream" "$demo" >"$scratch/too-small" 2>"$scratch/size-error" || status=$?
 test "$status" -eq 2
 test ! -s "$scratch/too-small"
 grep -qF 'requires at least 148 columns and 53 rows (detected 147x53)' "$scratch/size-error"
-
-COLUMNS=148 LINES=53 "$interpreter" "$demo" >"$scratch/interrupted" 2>"$scratch/error" &
-job=$!
-for ((attempt=0; attempt<100; attempt++)); do
-    if grep -qF 'STACK SIX' "$scratch/interrupted"; then break; fi
-    sleep 0.02
-done
-grep -qF 'STACK SIX' "$scratch/interrupted"
-kill -INT -- "-$job"
-status=0
-wait "$job" || status=$?
-job=
-[[ "$status" -eq 130 || "$status" -eq 1 ]]
-grep -qF 'interrupted!' "$scratch/error"
-grep -qF $'\e[?25h\e[?1049l' "$scratch/interrupted"

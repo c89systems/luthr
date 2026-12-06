@@ -314,4 +314,9 @@ function Game:garbage(count)
     return true
 end
 
+function Game.winner(left_out, right_out)
+    if left_out and (not right_out or left_out <= right_out) then return 2 end
+    if right_out then return 1 end
+end
+
 return Game

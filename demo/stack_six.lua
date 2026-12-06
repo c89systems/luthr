@@ -5,16 +5,15 @@ local View = dofile(directory .. "stack_six_view.lua")
 local usage = [[
 Stack Six | Four falling-block versus matches (minimum 148×53)
 
-Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--pieces N] [--latency-ms N] [--tick-ms N]
+Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
   --seed N        Reproduce the piece bags and player decisions (default: 42)
-  --pieces N      End each player's round after N placements (default: 16)
-  --latency-ms N  Delay the first reply to match 1 player 1 (default: 6500)
+  --latency-ms N  Delay replies on rotating connections (default: 6500, 0 disables)
   --tick-ms N     Set animation frame duration (default: 25)
 ]]
 
-local options = {seed = 42, pieces = 16, ["latency-ms"] = 6500, ["tick-ms"] = 25}
-local limits = {seed = {0, 1000000000}, pieces = {1, 99},
+local options = {seed = 42, ["latency-ms"] = 6500, ["tick-ms"] = 25}
+local limits = {seed = {0, 1000000000},
     ["latency-ms"] = {0, 10000}, ["tick-ms"] = {0, 1000}}
 for i = 1, #arg, 2 do
     if arg[i] == "--help" then io.write(usage); return end
@@ -64,13 +63,18 @@ local function play(game, bag, peer, publish, step)
     local function wait_frames(count)
         for _ = 1, count do step() end
     end
+    local function top_out()
+        local snapshot = View.snapshot(game)
+        snapshot.top_out = socket.gettime()
+        publish(snapshot)
+    end
 
     wait_frames(math.floor(game:random() * 8))
-    while game.moves < options.pieces do
+    while true do
         local piece = bag:draw()
         local pose = game:spawn(piece)
         if not pose then
-            publish(View.snapshot(game, nil, nil, nil, "TOPPED OUT"))
+            top_out()
             return
         end
         local function animate()
@@ -97,33 +101,44 @@ local function play(game, bag, peer, publish, step)
         publish(View.snapshot(game))
         wait_frames(cleared > 0 and 10 or 4)
 
-        local attack = cleared
-        assert(peer:send(("%d %d\n"):format(game.moves, attack)))
-        publish(View.snapshot(game, nil, nil, nil, "NETWORK WAIT"))
-        step()
-        local incoming = assert(math.tointeger(assert(peer:receive("*l"))), "invalid match reply")
+        assert(peer:send(("%d\n"):format(cleared)))
+        local pending = View.snapshot(game)
+        pending.waiting_since = socket.gettime()
+        publish(pending)
+        local reply = assert(peer:receive("*l"))
+        if reply == "LAG" then
+            local delayed = View.snapshot(game)
+            delayed.waiting_since, delayed.lag = pending.waiting_since, true
+            publish(delayed)
+            step()
+            reply = assert(peer:receive("*l"))
+        end
+        local incoming = assert(math.tointeger(reply), "invalid match reply")
         game.confirmed = game.moves
-        game.sent = (game.sent or 0) + attack
+        game.sent = (game.sent or 0) + cleared
         game.received = (game.received or 0) + incoming
         if not game:garbage(incoming) then
-            publish(View.snapshot(game, nil, nil, nil, "TOPPED OUT"))
+            top_out()
             return
         end
+        publish(View.snapshot(game))
     end
-    publish(View.snapshot(game, nil, nil, nil, "FINISHED"))
 end
 
 local function start_threaded(game, bag, peer, publish)
     local ticks, updates = coroutine.channel(1), coroutine.channel(2)
+    local stopped = {}
     local ready, failure = false, nil
     coroutine.spawn(function()
         local ok, err = pcall(play, game, bag, peer, function(snapshot)
             updates:send(snapshot)
         end, function()
             ready = true
-            ticks:recv()
+            local _, open = ticks:recv()
+            if not open then error(stopped, 0) end
         end)
-        if not ok then failure = err end
+        peer:close()
+        if not ok and err ~= stopped then failure = err end
         updates:close()
     end)
     coroutine.spawn(function()
@@ -133,25 +148,38 @@ local function start_threaded(game, bag, peer, publish)
             publish(snapshot)
         end
     end)
-    return function()
+    local function advance()
         if failure then error(failure, 0) end
         if ready then
             ready = false
             ticks:send(true)
         end
     end
+    return {advance = advance, stop = function() ticks:close() end}
 end
 
 local function start_cooperative(game, bag, peer, publish)
     local worker = coroutine.create(play)
-    return function()
+    local function advance()
         local ok, err = coroutine.resume(worker, game, bag, peer, publish, coroutine.yield)
         if not ok then error(err, 0) end
     end
+    local function stop()
+        coroutine.close(worker)
+        peer:close()
+    end
+    return {advance = advance, stop = stop}
 end
 
 local function quote(argument)
     return "'" .. argument:gsub("'", "'\\''") .. "'"
+end
+
+local function stop(player)
+    if player.stop then
+        player.stop()
+        player.stop = nil
+    end
 end
 
 local function run()
@@ -162,7 +190,7 @@ local function run()
     local relay <close> = assert(io.popen(command))
     local port = assert(math.tointeger(relay:read("l")), "match relay failed to start")
     local peers <close> = setmetatable({}, {__close = function(open)
-        for _, peer in ipairs(open) do peer:close() end
+        for _, peer in pairs(open) do peer:close() end
     end})
     for id = 1, 8 do
         local peer = assert(socket.tcp())
@@ -172,42 +200,49 @@ local function run()
         assert(peer:setoption("tcp-nodelay", true))
     end
 
-    local terminal <close> = View.terminal(io.stdout, layout)
+    local players <close> = setmetatable({}, {__close = function(open)
+        for _, player in ipairs(open) do stop(player) end
+    end})
+    local terminal <close> = View.terminal(io.stdout, layout, Game)
     local threaded = type(coroutine.spawn) == "function" and type(coroutine.channel) == "function"
     local start = threaded and start_threaded or start_cooperative
     local mode = threaded and "LUTHR WORKER THREADS" or "LUA COOPERATIVE COROUTINES"
-    local frames, advances, previous = {}, {}, {matches = {}}
-    for id, peer in ipairs(peers) do
-        local match, seat = (id + 1) // 2, 2 - id % 2
+    local frames, previous = {}, {matches = {}}
+    local display = {mode = mode, latency = options["latency-ms"], winners = {}, completed = 0}
+    for id = 1, 8 do
+        local match = (id + 1) // 2
         local game = Game.new(options.seed + 104729 * id)
         local bag = Game.new(options.seed + 104729 * match)
-        frames[id] = View.panel(Game, seat, View.snapshot(game), layout)
-        advances[id] = start(game, bag, peer, function(snapshot)
-            frames[id] = View.panel(Game, seat, snapshot, layout)
+        frames[id] = View.snapshot(game)
+        players[id] = start(game, bag, peers[id], function(snapshot)
+            if not display.winners[match] then frames[id] = snapshot end
         end)
+        peers[id] = nil
     end
     local tick = options["tick-ms"]
     while true do
-        local done = 0
-        for id, advance in ipairs(advances) do
-            if frames[id].done then done = done + 1 else advance() end
+        for match = 1, 4 do
+            if not display.winners[match] then
+                local left = 2 * match - 1
+                local winner = Game.winner(frames[left].top_out, frames[left + 1].top_out)
+                if winner then
+                    display.winners[match] = winner
+                    display.completed = display.completed + 1
+                    stop(players[left])
+                    stop(players[left + 1])
+                else
+                    players[left].advance()
+                    if not frames[left].top_out then players[left + 1].advance() end
+                end
+            end
         end
-        View.paint(terminal, frames, previous, mode)
-        if done == #advances then
-            if tick > 0 then socket.sleep(math.min(tick * 80, 2000) / 1000) end
-            return frames
-        end
-        if tick > 0 then
-            if threaded then os.sleep(tick) else socket.sleep(tick / 1000) end
+        display.now = socket.gettime()
+        View.paint(terminal, frames, previous, display)
+        local delay = display.completed == 4 and 100 or tick
+        if delay > 0 then
+            if threaded then os.sleep(delay) else socket.sleep(delay / 1000) end
         end
     end
 end
 
-local frames = run()
-for match = 1, 4 do
-    local left, right = frames[2 * match - 1], frames[2 * match]
-    print(("Match %d  P1 %d pts (%d drops, %d sent, %d received)  "
-        .. "P2 %d pts (%d drops, %d sent, %d received)  %s"):format(match,
-        left.score, left.moves, left.sent, left.received, right.score, right.moves,
-        right.sent, right.received, View.result(left, right)))
-end
+run()

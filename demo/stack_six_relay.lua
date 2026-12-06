@@ -6,12 +6,12 @@ assert(io.write(port, "\n"))
 assert(io.flush())
 
 listener:settimeout(4)
-local ids, incoming, partial = {}, {}, {}
+local ids, peers, incoming, partial = {}, {}, {}, {}
 for id = 1, 8 do
     local peer = assert(listener:accept())
     assert(peer:setoption("tcp-nodelay", true))
     assert(peer:settimeout(0))
-    ids[peer], incoming[id] = id, 0
+    ids[peer], peers[id], incoming[id] = id, peer, 0
 end
 listener:close()
 
@@ -22,7 +22,17 @@ local function reply(peer, message)
     if not sent and err ~= "closed" then error(err, 0) end
 end
 
-local delayed
+local delayed, target, next_stall = nil, 1, 0
+local function next_target()
+    for offset = 1, 8 do
+        local id = (target - 1 + offset) % 8 + 1
+        if peers[id] then
+            target = id
+            return
+        end
+    end
+end
+
 while next(ids) do
     local timeout = delayed and math.max(0, delayed.due - socket.gettime()) or 5
     local readers = {}
@@ -33,28 +43,36 @@ while next(ids) do
         local line, failure, prefix = peer:receive("*l", partial[peer])
         if line then
             partial[peer] = nil
-            local turn, attack = line:match("^(%d+) ([0-4])$")
-            assert(turn, "invalid move received")
+            local attack = assert(tonumber(line:match("^([0-4])$")), "invalid attack received")
             local id = ids[peer]
             local opponent = id % 2 == 1 and id + 1 or id - 1
-            incoming[opponent] = incoming[opponent] + tonumber(attack)
+            incoming[opponent] = incoming[opponent] + attack
             local response = ("%d\n"):format(incoming[id])
             incoming[id] = 0
-            if id == 1 and tonumber(turn) == 1 and latency > 0 then
-                delayed = {peer = peer, message = response, due = socket.gettime() + latency}
+            local now = socket.gettime()
+            if latency > 0 and not delayed and id == target and now >= next_stall then
+                reply(peer, "LAG\n")
+                delayed = {peer = peer, message = response, due = now + latency}
             else
                 reply(peer, response)
             end
         elseif failure == "closed" then
-            ids[peer], partial[peer] = nil, nil
+            local id = ids[peer]
+            ids[peer], peers[id], partial[peer] = nil, nil, nil
             peer:close()
+            if id == target then
+                delayed = nil
+                next_target()
+            end
         else
             assert(failure == "timeout" and #prefix < 32, failure)
             partial[peer] = prefix
         end
     end
     if delayed and socket.gettime() >= delayed.due then
-        if ids[delayed.peer] then reply(delayed.peer, delayed.message) end
+        reply(delayed.peer, delayed.message)
         delayed = nil
+        next_stall = socket.gettime() + latency / 2
+        next_target()
     end
 end

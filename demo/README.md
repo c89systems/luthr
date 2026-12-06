@@ -13,19 +13,16 @@ build/release/luthr demo/stack_six.lua
 lua demo/stack_six.lua
 ```
 
-The game starts a local TCP relay for the matches. It delays the first reply
-to player 1 in match 1 by 6.5 seconds. The waiting board shows
-**NETWORK WAIT**. On Luthr, the other players keep receiving replies and
-playing. The cooperative Lua display pauses while the blocking receive is
-in progress.
+The local TCP relay repeatedly delays replies by 6.5 seconds, rotating
+through active players. The top banner names the player waiting for the
+simulated network delay. On Luthr, that board dims and says **UNRESPONSIVE**
+while other players keep completing turns. The cooperative Lua display
+freezes with the pending reply shown in the banner.
 
-Each match header shows the lead and the final result. A top-out loses
-against a surviving opponent. If both top out, the player who placed more
-pieces wins. Score breaks ties, and equal results produce a draw.
-The footer shows acknowledged turns and garbage
-rows sent and received. The terminal prints the final scores when the four
-matches finish.
+Each match ends when a player tops out. Its header and boards show the winner
+and the player who topped out. The footer tracks acknowledged turns and garbage
+rows sent and received during play. The final screen stays open until Ctrl-C.
 
 Resize the terminal before launching. Set both `COLUMNS` and `LINES` when
 redirecting output. Ctrl-C restores the terminal. Use `--help` for seed,
-round length, latency, and animation controls.
+latency, and animation controls.

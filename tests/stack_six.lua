@@ -158,9 +158,9 @@ assert(not too_small and min_columns == 148 and min_rows == 53)
 assert(not View.layout(Game, 148, 52))
 local layout = assert(View.layout(Game, 148, 53))
 local panel = View.panel(Game, 1, snapshot, layout)
-assert(#panel.rows == 24)
-assert(visible(table.concat(panel.rows)):find("·", 1, true))
-for _, row in ipairs(panel.rows) do
+assert(#panel == 24)
+assert(visible(table.concat(panel)):find("·", 1, true))
+for _, row in ipairs(panel) do
     assert(utf8.len(visible(row)) == 32)
 end
 local wide = assert(View.layout(Game, 213, 59))
@@ -168,9 +168,9 @@ local tall = assert(View.layout(Game, 268, 100))
 assert(wide.width == 42 and wide.height == 24)
 assert(tall.width == 62 and tall.height == 46)
 local tall_panel = View.panel(Game, 1, snapshot, tall)
-assert(#tall_panel.rows == tall.height)
-assert(utf8.len(visible(tall_panel.rows[2])) == tall.width)
-assert(tall_panel.rows[2] == tall_panel.rows[3])
+assert(#tall_panel == tall.height)
+assert(utf8.len(visible(tall_panel[2])) == tall.width)
+assert(tall_panel[2] == tall_panel[3])
 
 local writes = {}
 local output = {
@@ -178,26 +178,43 @@ local output = {
     flush = function() return true end,
 }
 do
-    local screen <close> = View.terminal(output, layout)
-    local frames = {panel, panel, panel, panel, panel, panel, panel, panel}
+    local screen <close> = View.terminal(output, layout, Game)
+    local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
     local previous = {matches = {}}
-    View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
+    local display = {mode = "LUTHR WORKER THREADS", winners = {}, completed = 0, latency = 6500, now = 1}
+    View.paint(screen, frames, previous, display)
     assert(#writes == 1)
     for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "29;1", "29;79", "53;117"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
     end
     for match = 1, 4 do
-        assert(writes[1]:find(("MATCH %02d   /   TIED"):format(match), 1, true))
+        assert(writes[1]:find(("MATCH %02d   /   SCORES TIED"):format(match), 1, true))
     end
-    View.paint(screen, frames, previous, "LUA COOPERATIVE COROUTINES")
+    assert(writes[1]:find("SIMULATED TCP LAG", 1, true))
+    View.paint(screen, frames, previous, display)
     assert(#writes == 1, "unchanged panels were repainted")
+
+    frames[1] = View.snapshot(game)
+    frames[1].waiting_since, frames[1].lag = 1, true
+    View.paint(screen, frames, previous, display)
+    assert(writes[2]:find("M01 P1 REPLY PENDING", 1, true))
+    assert(writes[2]:find("NETWORK WAIT", 1, true))
+    display.now = 1.4
+    View.paint(screen, frames, previous, display)
+    assert(writes[3]:find("UNRESPONSIVE", 1, true))
+    assert(writes[3]:find("\27[48;5;232m", 1, true))
+    assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
+    frames[1] = snapshot
+    View.paint(screen, frames, previous, display)
+    assert(writes[4]:find("\27[48;5;234m", 1, true))
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
-assert(writes[2]:find("\27[?1049l", 1, true))
+assert(writes[5]:find("\27[?1049l", 1, true))
 
-assert(View.result({score = 2}, {score = 1}) == "P1 LEADS")
-assert(View.result({score = 2}, {score = 2}) == "TIED")
-assert(View.result({score = 2, done = true}, {score = 2, done = true}) == "DRAW")
-assert(View.result({score = 2, done = true}, {score = 1, done = true}) == "P1 WINS / P2 LOSES")
-assert(View.result({score = 2, topped = true, done = true},
-    {score = 1, topped = false, done = true}) == "P2 WINS / P1 LOSES")
+assert(Game.winner(nil, nil) == nil)
+assert(Game.winner(1, nil) == 2)
+assert(Game.winner(nil, 1) == 1)
+assert(Game.winner(1, 2) == 2 and Game.winner(2, 1) == 1)
+assert(View.result({score = 2}, {score = 1}) == "P1 SCORE LEAD")
+assert(View.result({score = 2}, {score = 2}) == "SCORES TIED")
+assert(View.result({score = 2}, {score = 1}, 2) == "P2 WINS / P1 LOSES")
