@@ -14,6 +14,7 @@
 enum { SC_READY, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION };
+enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
   FIRST_SERIAL_SLICE_NS = 250 * 1000,
@@ -219,7 +220,8 @@ static LuaScheduledTask **preferretained (LuaScheduledTask **link,
   return &before_best->next;
 }
 
-static LuaScheduledTask *takefor (LuaExecutionSlot *slot, LuaCarrier *carrier) {
+static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
+                                      LuaCarrier *carrier) {
   LuaScheduledTask **link = &slot->head, *previous = NULL;
   int stopped = luaW_stopped(&carrier->scheduler->global->world);
   while (*link != NULL) {
@@ -242,6 +244,8 @@ static LuaScheduledTask *takefor (LuaExecutionSlot *slot, LuaCarrier *carrier) {
       task->next = NULL;
       slot->count--;
       slot->retained -= retainedwork(task);
+      if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
+        slot->ordinary_turns++;
       lua_assert(slot->retained <= slot->count);
       return task;
     }
@@ -249,6 +253,25 @@ static LuaScheduledTask *takefor (LuaExecutionSlot *slot, LuaCarrier *carrier) {
     link = &task->next;
   }
   return NULL;
+}
+
+/* Broadcast continuations have no carrier affinity or pending native
+** admission. They share the slot with ordinary work, with a bounded number
+** of ordinary dispatches between turns when both queues have work. */
+static LuaScheduledTask *takefor (LuaExecutionSlot *slot, LuaCarrier *carrier,
+                                 int *broadcast) {
+  LuaScheduledTask *task = NULL;
+  int canbroadcast = slot->broadcast_head != NULL && serving(carrier);
+  *broadcast = 0;
+  if (!canbroadcast || slot->ordinary_turns < ORDINARY_TURNS)
+    task = takeordinary(slot, carrier);
+  if (task == NULL && canbroadcast) {
+    task = take(&slot->broadcast_head, &slot->broadcast_tail);
+    task->turn = slot->continuation != NULL ? TURN_PEER : TURN_NORMAL;
+    slot->ordinary_turns = 0;
+    *broadcast = 1;
+  }
+  return task;
 }
 
 /* Caller retains scheduler.mutex on host/wake/publication paths. Queue
@@ -292,29 +315,34 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
     LuaExecutionSlot *peer = &s->slots[peer_index];
     LuaScheduledTask *head = NULL, *tail = NULL;
     unsigned count, moved = 0, retained = 0;
+    int broadcast;
     if (peer_index == index) continue;
     luaX_checksync(pthread_mutex_lock(&peer->mutex));
     count = peer->count / 2 + peer->count % 2;
     if (count > 8) count = 8;
-    while (moved < count) {
-      task = takefor(peer, carrier);
-      if (task == NULL) break;
-      append(&head, &tail, task);
-      moved++;
-      retained += retainedwork(task);
+    task = takefor(peer, carrier, &broadcast);
+    /* A stolen broadcast wake runs directly. Keep the remaining broadcast
+    ** waiters on their original queue, including across repeated steals. */
+    if (task != NULL && !broadcast) {
+      while (moved + 1 < count && peer->ordinary_turns < ORDINARY_TURNS) {
+        LuaScheduledTask *extra = takeordinary(peer, carrier);
+        if (extra == NULL) break;
+        append(&head, &tail, extra);
+        moved++;
+        retained += retainedwork(extra);
+      }
     }
     luaX_checksync(pthread_mutex_unlock(&peer->mutex));
-    task = take(&head, &tail);
     if (task != NULL) {
-      luaX_checksync(pthread_mutex_lock(&local->mutex));
       if (head != NULL) {
+        luaX_checksync(pthread_mutex_lock(&local->mutex));
         if (local->tail != NULL) local->tail->next = head;
         else local->head = head;
         local->tail = tail;
-        local->count += moved - 1;
-        local->retained += retained - retainedwork(task);
+        local->count += moved;
+        local->retained += retained;
+        luaX_checksync(pthread_mutex_unlock(&local->mutex));
       }
-      luaX_checksync(pthread_mutex_unlock(&local->mutex));
       carrier->steal_cursor = (peer_index + 1) % s->config.slots;
       return task;
     }
@@ -331,6 +359,7 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
                                     LuaCarrier *carrier) {
   LuaExecutionSlot *local = &s->slots[index];
   LuaScheduledTask *task;
+  int broadcast;
   enum { LOCAL_DISPATCH_BURST = 61 };
   if (s->config.slots > 1 &&
       ++carrier->local_dispatches == LOCAL_DISPATCH_BURST) {
@@ -339,7 +368,7 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
     if (task != NULL) return task;
   }
   luaX_checksync(pthread_mutex_lock(&local->mutex));
-  task = takefor(local, carrier);
+  task = takefor(local, carrier, &broadcast);
   luaX_checksync(pthread_mutex_unlock(&local->mutex));
   return task != NULL ? task : stealwork(s, index, carrier);
 }
@@ -426,17 +455,21 @@ static void releaseownedslot (LuaExecutionSlot *slot, LuaScheduledTask *task) {
   __atomic_store_n(&slot->owner, NULL, __ATOMIC_SEQ_CST);
 }
 
-void luaSC_releaseslot (LuaScheduledTask *task) {
+static int releaseslot (LuaScheduledTask *task) {
   LuaExecutionSlot *slot = task->slot;
   int managed = task->fiber.execution.allocation_cache != NULL;
   LuaStackWord offer = task->stack_offer;
-  if (slot == NULL) return;
+  if (slot == NULL) return 0;
   bindslot(task, NULL);
   task->stack_offer = 0;
-  if (offer != 0 && !takeoffer(task, offer)) return;
+  if (offer != 0 && !takeoffer(task, offer)) return 0;
   if (managed || offer != 0) releaseownedslot(slot, task);
-  else if (!changeslot(slot, nativeowner(task), NULL)) return;
-  slotreturned(task->scheduler);
+  else if (!changeslot(slot, nativeowner(task), NULL)) return 0;
+  return 1;
+}
+
+void luaSC_releaseslot (LuaScheduledTask *task) {
+  if (releaseslot(task)) slotreturned(task->scheduler);
 }
 
 static void withdrawslot (LuaScheduledTask *task) {
@@ -870,6 +903,7 @@ static int haswork (LuaScheduler *s, LuaCarrier *carrier) {
     LuaScheduledTask *task;
     int found = 0;
     luaX_checksync(pthread_mutex_lock(&slot->mutex));
+    found = slot->broadcast_head != NULL && (carrier == NULL || serving(carrier));
     for (task = slot->head; task != NULL && !found; task = task->next) {
       if (carrier != NULL) found = runnableon(task, carrier, stopped);
       else for (j = 0; j < luaSC_workercount(s); j++)
@@ -1138,8 +1172,9 @@ static void resourcewait (LuaExecution *execution, pthread_mutex_t *mutex,
                           LuaWaiter *waiter) {
   LuaScheduledTask *task = execution->context;
   LuaScheduler *s = task->scheduler;
-  luaSC_releaseslot(task);
+  int returned;
   lock(s);
+  returned = releaseslot(task);
   lua_assert(task->waiter == NULL);
   task->waiter = waiter;
   task->notified = task->published = 0;
@@ -1148,17 +1183,18 @@ static void resourcewait (LuaExecution *execution, pthread_mutex_t *mutex,
   ** run before context publication; only the outgoing carrier can then queue
   ** the task, after saving its complete context. */
   luaX_checksync(pthread_mutex_unlock(mutex));
+  if (returned) wakecapacity(s);
   if (task->external) {
     while (!task->notified) changed(s);
+    task->waiter = NULL;
+    unlock(s);
   }
   else {
     unlock(s);
     pause(task, SC_RESOURCE);
-    lock(s);
-    lua_assert(task->notified);
+    /* A queued resume has already retired the scheduler's waiter record. */
+    lua_assert(task->notified && task->waiter == NULL);
   }
-  task->waiter = NULL;
-  unlock(s);
 }
 
 l_sinline LuaScheduledTask *readywaiter (LuaScheduler *s, LuaWaiter *waiter) {
@@ -1168,6 +1204,7 @@ l_sinline LuaScheduledTask *readywaiter (LuaScheduler *s, LuaWaiter *waiter) {
   if (task->external) return NULL;
   if (task->published) {
     task->published = 0;
+    task->waiter = NULL;
     return task;
   }
   task->early_wakes++;
@@ -1191,15 +1228,22 @@ typedef struct LuaWakeRun {
   unsigned count, retained, native;
 } LuaWakeRun;
 
-static void publishwakes (LuaScheduler *s, LuaWakeRun *run) {
+static void publishwakes (LuaScheduler *s, LuaWakeRun *run, int broadcast) {
   LuaExecutionSlot *slot = run->slot;
   LuaScheduledTask *task;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
-  if (slot->tail != NULL) slot->tail->next = run->head;
-  else slot->head = run->head;
-  slot->tail = run->tail;
-  slot->count += run->count;
-  slot->retained += run->retained;
+  if (broadcast) {
+    if (slot->broadcast_tail != NULL) slot->broadcast_tail->next = run->head;
+    else slot->broadcast_head = run->head;
+    slot->broadcast_tail = run->tail;
+  }
+  else {
+    if (slot->tail != NULL) slot->tail->next = run->head;
+    else slot->head = run->head;
+    slot->tail = run->tail;
+    slot->count += run->count;
+    slot->retained += run->retained;
+  }
   if (run->native != 0)
     __atomic_fetch_add(&s->native_runnable, run->native, __ATOMIC_RELEASE);
   __atomic_fetch_add(&s->runnable, run->count, __ATOMIC_SEQ_CST);
@@ -1211,24 +1255,38 @@ static void publishwakes (LuaScheduler *s, LuaWakeRun *run) {
   run->count = run->retained = run->native = 0;
 }
 
-LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter) {
+static int largebroadcast (LuaScheduler *s, LuaWaiter *waiter) {
+  unsigned count;
+  for (count = 0; count < LARGE_BROADCAST; count++, waiter = waiter->next)
+    if (waiter == NULL || waiter->execution == NULL ||
+        waiter->execution->scheduler != s) return 0;
+  return 1;
+}
+
+LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter, int closed) {
   enum { WAKE_RUNS = 8 };
   LuaWakeRun runs[WAKE_RUNS] = {0};
   LuaScheduler *s = waiter->execution->scheduler;
   unsigned i;
+  int broadcast;
   lock(s);
+  broadcast = closed && largebroadcast(s, waiter);
   do {
     LuaWaiter *next = waiter->next;
     LuaScheduledTask *ready;
     lua_assert(waiter->execution->wake == resourcewake);
     waiter->link = NULL;
     ready = readywaiter(s, waiter);
-    if (ready != NULL) {
+    if (ready != NULL && broadcast &&
+        (ready->native_pending ||
+         __atomic_load_n(&ready->affinity, __ATOMIC_ACQUIRE) != NULL))
+      enqueue(s, ready);
+    else if (ready != NULL) {
       LuaExecutionSlot *slot = &s->slots[ready->home];
       LuaWakeRun *run = &runs[ready->home % WAKE_RUNS];
       lua_assert(ready->slot == NULL && ready->fiber.execution.allocation_cache == NULL);
       /* Flush collisions so stack usage stays bounded at any worker count. */
-      if (run->count != 0 && run->slot != slot) publishwakes(s, run);
+      if (run->count != 0 && run->slot != slot) publishwakes(s, run, broadcast);
       run->slot = slot;
       append(&run->head, &run->tail, ready);
       run->count++;
@@ -1239,7 +1297,7 @@ LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter) {
   } while (waiter != NULL && waiter->execution != NULL &&
            waiter->execution->scheduler == s);
   for (i = 0; i < WAKE_RUNS; i++)
-    if (runs[i].count != 0) publishwakes(s, &runs[i]);
+    if (runs[i].count != 0) publishwakes(s, &runs[i], broadcast);
   notify(s);
   unlock(s);
   return waiter;
@@ -1524,6 +1582,7 @@ static void *carrierentry (void *argument) {
     lock(s);
     if (task->reason == SC_RESOURCE) {
       if (task->notified) {
+        task->waiter = NULL;
         enqueue(s, task);
         __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
       }

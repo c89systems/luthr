@@ -387,7 +387,7 @@ void luaQ_interrupt (LuaStopWait *wait) {
   luaX_checksync(pthread_mutex_unlock(wait->mutex));
 }
 
-void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
+static void wake (pthread_cond_t *changed, LuaWaiter **waiters, int closed) {
   LuaWaiter *waiter = *waiters;
   if (waiter == NULL) return;
   *waiters = NULL;
@@ -397,7 +397,7 @@ void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
     if (next != NULL && waiter->execution != NULL && next->execution != NULL &&
         waiter->execution->scheduler != NULL &&
         waiter->execution->scheduler == next->execution->scheduler) {
-      waiter = luaSC_wakewaiters(waiter);
+      waiter = luaSC_wakewaiters(waiter, closed);
       continue;
     }
     waiter->link = NULL;
@@ -405,4 +405,12 @@ void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
       waiter->execution->wake(waiter->execution, waiter);
     waiter = next;
   }
+}
+
+void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
+  wake(changed, waiters, 0);
+}
+
+void luaQ_wakeclosed (pthread_cond_t *changed, LuaWaiter **waiters) {
+  wake(changed, waiters, 1);
 }

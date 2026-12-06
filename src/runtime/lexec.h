@@ -208,5 +208,6 @@ LUAI_FUNC void luaQ_wakewaiter (LuaWaiter *waiter);
 /* Called with a request-side borrow; no world mutex remains held. */
 LUAI_FUNC void luaQ_interrupt (LuaStopWait *wait);
 LUAI_FUNC void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters);
+LUAI_FUNC void luaQ_wakeclosed (pthread_cond_t *changed, LuaWaiter **waiters);
 
 #endif

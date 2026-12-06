@@ -30,6 +30,8 @@ struct LuaExecutionSlot {
   lua_State *collector;  /* pinned until carriers have joined */
   LuaExecution collector_execution;  /* bounded, non-parking payload work */
   LuaScheduledTask *continuation;  /* at most one preferential resumption */
+  LuaScheduledTask *broadcast_head, *broadcast_tail;
+  unsigned ordinary_turns;  /* dispatches since servicing a pending broadcast */
 };
 
 struct LuaScheduledTask {
@@ -170,7 +172,7 @@ LUAI_FUNC void luaSC_notifygc (global_State *);
 LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
-LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *);
+LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
 LUAI_FUNC void luaSC_collectidle (LuaCarrier *, LuaExecutionSlot *);
 
 #endif

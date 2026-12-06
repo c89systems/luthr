@@ -282,7 +282,7 @@ static int closepipe (lua_State *L, int finalizing) {
       discard(L, &access);
     }
     else if (pipe->rendezvous) discard(L, &access);
-    luaQ_wake(&pipe->changed, &pipe->waiters);
+    luaQ_wakeclosed(&pipe->changed, &pipe->waiters);
     /* Reuse retirement so explicit finalization and real GC obey one path. */
     pipe->calls++;
     retire(L, &access);

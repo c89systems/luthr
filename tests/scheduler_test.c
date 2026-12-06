@@ -928,6 +928,86 @@ static void wake_waiters(struct fixture *f) {
   finish(f);
 }
 
+static int hold_broadcast_slot(lua_State *L) {
+  struct fixture *f = fixture;
+  (void)L;
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_entered = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  while (!f->native_release)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  return 0;
+}
+
+static int pinned_broadcast_wait(lua_State *L) {
+  LuaCarrierPin pin = {0};
+  pthread_t carrier = pthread_self();
+  require(luaQ_pincarrier(&pin) == LUA_OK);
+  lua_call(L, 1, 0);
+  require(luaQ_pinowner(&pin) && pthread_equal(pthread_self(), carrier));
+  luaQ_unpincarrier(&pin);
+  return 0;
+}
+
+static void broadcast_fairness(struct fixture *f) {
+  int shutdown;
+  init(f, 1);
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "hold_broadcast_slot", hold_broadcast_slot);
+  managed(f->main, "pinned_broadcast_wait", pinned_broadcast_wait);
+  require(
+      luaL_dostring(
+          f->main,
+          "local spawn, channel = coroutine.spawn, coroutine.channel; "
+          "ready, gate, peer, events = channel(97), channel(), channel(1), "
+          "channel(129); "
+          "local function receive(i) ready:send(true); "
+          "  local _, open=gate:recv(); assert(not open); events:send(i) end; "
+          "for i=1,95 do spawn(receive, i) end; "
+          "spawn(pinned_broadcast_wait, receive, 96); "
+          "spawn(function() ready:send(true); assert(peer:recv()); "
+          "events:send(0) end); "
+          "for i=1,97 do assert(ready:recv()) end") == LUA_OK);
+
+  /* Hold the only Lua slot while queuing a broadcast followed by both kinds
+   * of ordinary work. The observed dispatch order is independent of timing. */
+  submit(f, 0, "hold_broadcast_slot(); return 42", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+
+  require(luaL_dostring(f->main, "gate:close(); peer:send(true); "
+                                 "for i=97,128 do coroutine.spawn(function() "
+                                 "events:send(i) end) end") == LUA_OK);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+
+  require(collect(f, 0, LUA_OK) == 42);
+  require(luaL_dostring(
+              f->main,
+              "local seen, bulk, ordinary = {}, 0, 0; "
+              "local early_spawn, early_peer = false, false; "
+              "for i=1,129 do local id = events:recv(); "
+              "  assert(id>=0 and id<=128 and not seen[id]); seen[id]=true; "
+              "  if id>=1 and id<=95 then bulk=bulk+1; assert(ordinary<33 or "
+              "bulk>1); "
+              "  elseif id~=96 then ordinary=ordinary+1; "
+              "    if bulk<95 then "
+              "      if id==0 then early_peer=true else early_spawn=true end "
+              "    end "
+              "  end "
+              "end; assert(early_spawn and early_peer and ordinary==33 and "
+              "bulk==95)") == LUA_OK);
+  shutdown = luaSC_shutdown(&f->scheduler);
+  require(shutdown == LUA_OK || shutdown == LUA_TK_PENDING);
+  luaSC_drainspawned(&f->scheduler);
+  finish(f);
+}
+
 static int park_at_stop(lua_State *L) {
   LuaWorld *world = &G(L)->world;
   mark_running(L);
@@ -4346,6 +4426,8 @@ int main(int argc, char **argv) {
     wake_before_publication(f, 1);
   else if (strcmp(argv[1], "wake_waiters") == 0)
     wake_waiters(f);
+  else if (strcmp(argv[1], "broadcast_fairness") == 0)
+    broadcast_fairness(f);
   else if (strcmp(argv[1], "stopped_dispatch") == 0)
     stopped_dispatch(f);
   else if (strcmp(argv[1], "trace_pause_retains_collector") == 0)
