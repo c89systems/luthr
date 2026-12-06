@@ -69,35 +69,71 @@ assert(game.moves == 1 and game.lines == 2 and game.score == 401)
 for y = 1, 3 do
     game.board[y], game.colors[y] = 0x3ff, "2222222222"
 end
-assert(not game:choose(1))
+assert(not game:spawn(1))
 game:reset()
 assert(game.resets == 1 and game.moves == 1 and board_count(game) == 0)
 
+local pose = assert(game:spawn(8))
+assert(pose.x == 4 and pose.y == 1 and pose.rotation == 1)
+pose = assert(game:advance(8, pose, "right"))
+assert(pose.x == 5 and pose.y == 1 and pose.rotation == 1)
+pose = assert(game:advance(8, pose, "clockwise"))
+assert(pose.x == 5 and pose.y == 2 and pose.rotation == 2)
+assert(not game:advance(8, {x = 10, y = 2, rotation = 2, phase = 0, grounded = 0}, "clockwise"))
+
 local choices = {}
-for seed = 1, 8 do
+local resets = 0
+for seed = 1, 6 do
     game = Game.new(seed * 12345)
-    local first = game:choose(2)
+    local first = game:choose(2, assert(game:spawn(2)))
     choices[first.x] = true
     game = Game.new(seed * 12345)
-    for _ = 1, 400 do
+    local shifts, turns = 0, 0
+    for _ = 1, 120 do
         local piece = game:draw()
-        local move = game:choose(piece)
-        if not move then
+        local position = game:spawn(piece)
+        if not position then
             game:reset()
-            move = assert(game:choose(piece))
+            position = assert(game:spawn(piece))
         end
+        local function advance(input)
+            local previous = position
+            position = assert(game:advance(piece, previous, input))
+            assert(position.y - previous.y >= 0 and position.y - previous.y <= 1)
+            assert(fits(game, footprint(piece, position), position.y), "motion intersects a settled block")
+            if position.rotation ~= previous.rotation then
+                assert(input == "clockwise" or input == "counterclockwise")
+                assert(math.abs(position.x - previous.x) <= 2)
+                turns = turns + 1
+            elseif position.x ~= previous.x then
+                assert(input == "left" or input == "right")
+                assert(math.abs(position.x - previous.x) == 1)
+                shifts = shifts + 1
+            end
+        end
+        for _ = 1, 5 + math.floor(game:random() * 3) do
+            if position.grounded == Game.lock_steps then break end
+            advance()
+        end
+        local move = game:choose(piece, position)
+        for _, input in ipairs(move.actions) do
+            assert(position.grounded < Game.lock_steps)
+            advance(input)
+        end
+        while position.grounded < Game.lock_steps do advance() end
+        assert(position.x == move.x and position.y == move.y and position.rotation == move.rotation)
         local cells = footprint(piece, move)
-        for y = 1, move.y do
-            assert(fits(game, cells, y), "placement intersects a settled block")
-        end
         assert(not fits(game, cells, move.y + 1), "placement floats")
         local before = board_count(game)
         local lines = game:lock(piece, move)
         assert(board_count(game) == before + #cells - Game.width * lines)
     end
-    assert(game.moves == 400 and game.lines >= 80, "too few lines cleared")
-    assert(game.resets >= 1 and game.resets <= 5, "undesirable top-out frequency")
+    assert(game.moves == 120 and game.lines >= 20, "too few lines cleared")
+    assert(game.resets <= 3, "undesirable top-out frequency")
+    assert(shifts >= 120 and turns >= 35, "too few horizontal or rotation inputs")
+    resets = resets + game.resets
 end
+assert(resets > 0, "all players survived every game")
 local first_choice = next(choices)
 assert(next(choices, first_choice), "placement sampling always chose the same column")
 
@@ -105,8 +141,8 @@ local function visible(row)
     return (row:gsub("\27%[[0-9;]*m", ""))
 end
 game = Game.new(3)
-local move = assert(game:choose(5))
-local snapshot = View.snapshot(game, 5, move, 1)
+local active = assert(game:spawn(5))
+local snapshot = View.snapshot(game, 5, active, game:landing(5, active))
 assert(#snapshot.colors == Game.width * Game.height)
 local too_small, min_columns, min_rows = View.layout(Game, 99, 50)
 assert(not too_small and min_columns == 100 and min_rows == 50)

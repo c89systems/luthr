@@ -1419,6 +1419,10 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
     "$<TARGET_FILE:luthr>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
     "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli" "$<TARGET_FILE:upstream_lua>")
   set_tests_properties(stack_six_cli PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
+  add_test(NAME stack_six_feed COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/stack-six-feed.sh"
+    "$<TARGET_FILE:luthr>" "$<TARGET_FILE:upstream_lua>"
+    "${PROJECT_SOURCE_DIR}/demo/stack_six_feed.sh" "${CMAKE_CURRENT_BINARY_DIR}/stack-six-feed")
+  set_tests_properties(stack_six_feed PROPERTIES LABELS "e2e;runtime" TIMEOUT 20)
 endif()
 
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)

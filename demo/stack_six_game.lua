@@ -40,7 +40,10 @@ for i, shape in ipairs({
     pieces[i] = rotations(shape)
 end
 
-local Game = {width = width, height = height, pieces = pieces}
+local lock_steps = 4
+local inputs = {"left", "right", "clockwise", "counterclockwise", "wait"}
+local kicks = {0, -1, 1, -2, 2}
+local Game = {width = width, height = height, pieces = pieces, lock_steps = lock_steps}
 Game.__index = Game
 
 local function clear(game)
@@ -77,27 +80,64 @@ function Game:draw()
     return table.remove(bag)
 end
 
-local function fits(board, rows, shift, y)
-    if y + #rows - 1 > height then
+local function fits(board, turn, x, y)
+    local rows = turn.rows
+    if x < 1 or x + turn.width - 1 > width or y + #rows - 1 > height then
         return false
     end
     for i, mask in ipairs(rows) do
-        if board[y + i - 1] & (mask << shift) ~= 0 then
+        if board[y + i - 1] & (mask << (x - 1)) ~= 0 then
             return false
         end
     end
     return true
 end
 
-local function landing(board, rows, shift)
-    if not fits(board, rows, shift, 1) then
-        return nil
-    end
-    local y = 1
-    while fits(board, rows, shift, y + 1) do
+local function landing(board, turn, x, y)
+    while fits(board, turn, x, y + 1) do
         y = y + 1
     end
     return y
+end
+
+function Game:spawn(piece)
+    local turn = pieces[piece][1]
+    local x = (width - turn.width) // 2 + 1
+    if fits(self.board, turn, x, 1) then
+        return {x = x, y = 1, rotation = 1, phase = 0, grounded = 0}
+    end
+end
+
+function Game:landing(piece, pose)
+    return landing(self.board, pieces[piece][pose.rotation], pose.x, pose.y)
+end
+
+-- Apply one control input followed by the regular gravity clock.
+function Game:advance(piece, pose, input)
+    local turns = pieces[piece]
+    local x, y, rotation = pose.x, pose.y, pose.rotation
+    if input == "left" or input == "right" then
+        x = x + (input == "left" and -1 or 1)
+        if not fits(self.board, turns[rotation], x, y) then return nil end
+    elseif input == "clockwise" or input == "counterclockwise" then
+        if #turns == 1 then return nil end
+        local direction = input == "clockwise" and 1 or -1
+        rotation = (rotation - 1 + direction) % #turns + 1
+        local placed = false
+        for _, kick in ipairs(kicks) do
+            if fits(self.board, turns[rotation], x + kick, y) then
+                x, placed = x + kick, true
+                break
+            end
+        end
+        if not placed then return nil end
+    end
+    local phase = 1 - pose.phase
+    if phase == 0 and fits(self.board, turns[rotation], x, y + 1) then
+        y = y + 1
+    end
+    local grounded = fits(self.board, turns[rotation], x, y + 1) and 0 or pose.grounded + 1
+    return {x = x, y = y, rotation = rotation, phase = phase, grounded = grounded}
 end
 
 -- Compact occupied rows toward the floor. Apply the same move to both layers.
@@ -151,27 +191,64 @@ local function evaluate(board, clears)
         - 0.22 * peak - 0.21 * risk * risk
 end
 
-function Game:choose(piece)
-    local candidates, trial = {}, {}
-    for rotation, turn in ipairs(pieces[piece]) do
-        for x = 1, width + 1 - turn.width do
-            local y = landing(self.board, turn.rows, x - 1)
-            if y then
-                table.move(self.board, 1, height, 1, trial)
-                for dy, mask in ipairs(turn.rows) do
-                    local row = y + dy - 1
-                    trial[row] = trial[row] | (mask << (x - 1))
+local function position_key(x, y, rotation)
+    return ((rotation - 1) * width + x - 1) * height + y
+end
+
+local function state_key(pose)
+    return (position_key(pose.x, pose.y, pose.rotation) * (lock_steps + 1)
+        + pose.grounded) * 2 + pose.phase
+end
+
+local function score_landing(game, trial, turn, x, y)
+    table.move(game.board, 1, height, 1, trial)
+    for dy, mask in ipairs(turn.rows) do
+        local row = y + dy - 1
+        trial[row] = trial[row] | (mask << (x - 1))
+    end
+    return evaluate(trial, collapse(trial))
+end
+
+local function with_actions(candidate)
+    local actions = {}
+    local node = candidate.node
+    while node.parent do
+        actions[node.depth] = node.input
+        node = node.parent
+    end
+    return {x = candidate.x, y = candidate.y, rotation = candidate.rotation, actions = actions}
+end
+
+function Game:choose(piece, start)
+    local candidates, trial, landings = {}, {}, {}
+    local queue = {{pose = start, depth = 0}}
+    local seen = {[state_key(start)] = true}
+    local index = 1
+    -- Search through a bounded sequence of inputs. At each position, score
+    -- the landing reached by releasing the controls and letting gravity run.
+    while index <= #queue do
+        local node = queue[index]
+        index = index + 1
+        local pose = node.pose
+        local turn = pieces[piece][pose.rotation]
+        local y = landing(self.board, turn, pose.x, pose.y)
+        local key = position_key(pose.x, y, pose.rotation)
+        if not landings[key] then
+            candidates[#candidates + 1] = {x = pose.x, y = y, rotation = pose.rotation,
+                value = score_landing(self, trial, turn, pose.x, y),
+                order = #candidates + 1, node = node}
+            landings[key] = true
+        end
+        if pose.grounded < lock_steps and node.depth < width + 2 then
+            for _, input in ipairs(inputs) do
+                local next_pose = self:advance(piece, pose, input)
+                if next_pose and not seen[state_key(next_pose)] then
+                    seen[state_key(next_pose)] = true
+                    queue[#queue + 1] = {pose = next_pose, depth = node.depth + 1,
+                        parent = node, input = input}
                 end
-                local clears = collapse(trial)
-                candidates[#candidates + 1] = {
-                    x = x, y = y, rotation = rotation,
-                    value = evaluate(trial, clears), order = #candidates + 1,
-                }
             end
         end
-    end
-    if #candidates == 0 then
-        return nil
     end
     table.sort(candidates, function(a, b)
         if a.value == b.value then
@@ -192,10 +269,10 @@ function Game:choose(piece)
     local choice = self:random() * total
     for i = 1, shortlist do
         if choice < candidates[i].cutoff then
-            return candidates[i]
+            return with_actions(candidates[i])
         end
     end
-    return candidates[1]
+    return with_actions(candidates[1])
 end
 
 function Game:lock(piece, move)

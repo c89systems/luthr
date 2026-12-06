@@ -36,9 +36,9 @@ function View.layout(game, columns, rows)
         styles = styles, ghost = ansi .. "38;5;246;48;5;236m" .. marker}
 end
 
-function View.snapshot(game, piece, move, y)
+function View.snapshot(game, piece, pose, landing, waiting)
     return {moves = game.moves, lines = game.lines, score = game.score,
-        resets = game.resets, piece = piece, move = move, y = y,
+        resets = game.resets, piece = piece, pose = pose, landing = landing, waiting = waiting,
         colors = table.concat(game.colors)}
 end
 
@@ -54,8 +54,8 @@ end
 
 function View.panel(game, id, snapshot, layout)
     local moves, lines, score, resets = snapshot.moves, snapshot.lines, snapshot.score, snapshot.resets
-    local piece, move, y, offset = snapshot.piece, snapshot.move, snapshot.y, 1
-    local turn = move and game.pieces[piece][move.rotation]
+    local piece, pose, offset = snapshot.piece, snapshot.pose, 1
+    local turn = pose and game.pieces[piece][pose.rotation]
     local width, styles = layout.width, layout.styles
     local rows = {edge("┌", ("%02d   %06d PTS   %04d LN"):format(id,
         math.min(score, 999999), math.min(lines, 9999)), "┐", width)}
@@ -63,9 +63,9 @@ function View.panel(game, id, snapshot, layout)
         local cells = {border .. "│"}
         for col = 1, game.width do
             local color = snapshot.colors:byte(offset) - string.byte("0")
-            if turn and contains(turn, col - move.x, row - y) then
+            if turn and contains(turn, col - pose.x, row - pose.y) then
                 cells[col + 1] = styles[piece + #palette]
-            elseif turn and contains(turn, col - move.x, row - move.y) then
+            elseif turn and contains(turn, col - pose.x, row - snapshot.landing) then
                 cells[col + 1] = layout.ghost
             else
                 cells[col + 1] = styles[color]
@@ -78,8 +78,8 @@ function View.panel(game, id, snapshot, layout)
             rows[#rows + 1] = rendered
         end
     end
-    local footer = ("%05d DROPS   %03d RESETS"):format(
-        math.min(moves, 99999), math.min(resets, 999))
+    local footer = snapshot.waiting and "WAITING FOR PIECES" or
+        ("%05d DROPS   %03d RESETS"):format(math.min(moves, 99999), math.min(resets, 999))
     rows[#rows + 1] = edge("└", footer, "┘", width)
     return {rows = rows, moves = moves, lines = lines, score = score, resets = resets}
 end
