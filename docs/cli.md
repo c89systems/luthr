@@ -1,8 +1,9 @@
 # Command line
 
 `luthr` and `luthrc` are command-line compatible with Lua 5.5.1's `lua` and
-`luac`. Both accept source or compatible Lua 5.5.1 bytecode. `-v` reports the
-Lua baseline. Use the SDK package metadata for the Luthr release version.
+`luac`. Both accept source or compatible Lua 5.5.1 bytecode. The `luthr`
+REPL banner and `luthr -v` report the Luthr version followed by the Lua
+baseline. `luthrc -v` reports the Lua baseline.
 A staged SDK includes the commands under `bin/`. The examples below assume
 that directory is on `PATH`. [Build and install](building.md)
 

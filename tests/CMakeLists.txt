@@ -1380,10 +1380,15 @@ endif()
 luthr_test_program(luthr_test_host "${PROJECT_SOURCE_DIR}/src/runtime/lua.c")
 target_sources(luthr_test_host PRIVATE "${PROJECT_SOURCE_DIR}/src/lua_tasks.c")
 set_target_properties(luthr_test_host PROPERTIES C_STANDARD 99)
-target_compile_definitions(luthr_test_host PRIVATE ${luthr_os_define} ${luthr_cli_define})
+target_compile_definitions(luthr_test_host PRIVATE
+  ${luthr_os_define} ${luthr_cli_define} LUTHR_VERSION="${PROJECT_VERSION}")
 target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
+add_test(NAME interpreter_version COMMAND "${CMAKE_COMMAND}"
+  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Dversion=${PROJECT_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterVersion.cmake")
+set_tests_properties(interpreter_version PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
 set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")

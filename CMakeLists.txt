@@ -200,7 +200,8 @@ set_property(TARGET luthr_shared APPEND PROPERTY LINK_DEPENDS
   "${export_map}")
 
 add_executable(luthr src/runtime/lua.c src/lua_tasks.c)
-target_compile_definitions(luthr PRIVATE ${luthr_os_define} ${luthr_cli_define})
+target_compile_definitions(luthr PRIVATE
+  ${luthr_os_define} ${luthr_cli_define} LUTHR_VERSION="${PROJECT_VERSION}")
 file(RELATIVE_PATH luthr_cli_library_path
   "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
 set_target_properties(luthr PROPERTIES
