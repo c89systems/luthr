@@ -12,6 +12,7 @@
 #include <time.h>
 
 enum { SC_READY, SC_CONTINUE, SC_RESOURCE, SC_DONE };
+enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
@@ -25,9 +26,11 @@ enum {
 };
 
 static uint64_t monotonicns (void);
+static void *carrierentry (void *argument);
 static void wakework (LuaScheduler *s, int all);
 static void wakecollectors (LuaScheduler *s);
 static void dropcachednative (LuaScheduledTask *task, int handoff);
+static void returnnative (LuaScheduledTask *task, int handoff);
 
 enum { NATIVE_SLOT_TAG = 1, TASK_SLOT_TAG = 2, SLOT_TAGS = 3 };
 _Static_assert(_Alignof(LuaScheduledTask) > SLOT_TAGS &&
@@ -122,16 +125,35 @@ static int preferwriter (const LuaScheduledTask *task, const LuaCarrier *candida
     monotonicns() < task->write_deadline;
 }
 
+static int nativecarrier (const LuaScheduledTask *task, const LuaCarrier *carrier) {
+  LuaScheduledTask *reserved = __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE);
+  return reserved == NULL || reserved == task;
+}
+
+static int nativeroute (const LuaScheduledTask *task) {
+  const LuaScheduler *s = task->scheduler;
+  const LuaCarrier *affinity = __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE);
+  unsigned i, started = luaSC_workercount(s);
+  if (affinity != NULL) return nativecarrier(task, affinity);
+  for (i = 0; i < started; i++)
+    if (nativecarrier(task, &s->carriers[i])) return 1;
+  return 0;
+}
+
 static int eligible (LuaScheduledTask *task, LuaCarrier *carrier) {
   LuaCarrier *affinity = __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE);
-  LuaScheduledTask *reserved;
   if (affinity != NULL && affinity != carrier) return 0;
   if (task->write_carrier != NULL && affinity == NULL &&
       task->reason == SC_READY && !task->native_pending &&
       !__atomic_load_n(&task->root.stop_requested, __ATOMIC_RELAXED) &&
       preferwriter(task, carrier)) return 0;
-  reserved = __atomic_load_n(&carrier->reserved, __ATOMIC_ACQUIRE);
-  return !task->native_pending || reserved == NULL || reserved == task;
+  /* Resume an admission on a managed slot to resolve an exhausted route.
+  ** No foreign activation can start on the reserved carrier. */
+  return !task->native_pending || nativecarrier(task, carrier) ||
+    (affinity == NULL &&
+     ((task->native_routing == ROUTE_RECHECK && !nativeroute(task)) ||
+      (task->native_routing == ROUTE_STOP_ONLY &&
+       __atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))));
 }
 
 static int runnableon (LuaScheduledTask *task, LuaCarrier *carrier, int stopped) {
@@ -561,9 +583,61 @@ unsigned luaSC_nativeactive (const LuaScheduler *s) {
   return cast_uint(__atomic_load_n(&s->native, __ATOMIC_ACQUIRE) / NATIVE_PERMIT);
 }
 
+static unsigned backednative (const LuaScheduler *s) {
+  unsigned spare = luaSC_workercount(s) - s->config.slots;
+  return spare < s->config.native_limit ? spare : s->config.native_limit;
+}
+
+static int startcarrier (LuaScheduler *s, unsigned index) {
+  LuaCarrier *carrier = &s->carriers[index];
+  return pthread_create(&carrier->thread, NULL, carrierentry, carrier);
+}
+
+static int growcarrier (LuaScheduler *s, LuaScheduledTask *route) {
+  unsigned started;
+  int status;
+  lock(s);
+  while (s->creating && !s->closed) changed(s);
+  started = luaSC_workercount(s);
+  if (route != NULL ? nativeroute(route)
+                    : luaSC_nativeactive(s) < backednative(s)) status = 0;
+  else if (s->closed) status = ECANCELED;
+  else if (started == s->config.carriers ||
+           (route == NULL && backednative(s) == s->config.native_limit))
+    status = route != NULL ? NATIVE_NO_ROUTE : 0;
+  else {
+    s->creating = 1;
+    unlock(s);
+    status = startcarrier(s, started);
+    lock(s);
+    if (status == 0)
+      __atomic_store_n(&s->created, started + 1, __ATOMIC_RELEASE);
+    s->creating = 0;
+    notify(s);
+    if (s->closed) status = ECANCELED;
+  }
+  unlock(s);
+  return status;
+}
+
+/* No opaque frames exist yet. Yield the managed slot while creating or
+** waiting for the publication of a new carrier. */
+static int provision (lua_State *L, LuaScheduledTask *task, int route, int detached) {
+  LuaExecution *execution = &task->fiber.execution;
+  LuaWorldScope scope = {0};
+  int status, owns = !detached && execution->managed_depth != 0;
+  if (owns) scope = luaW_detach(L);
+  luaSC_releaseslot(task);
+  status = growcarrier(task->scheduler, route ? task : NULL);
+  luaSC_entermanaged(execution);
+  if (owns) luaW_attach(L, scope);
+  return status;
+}
+
 static int trynative (LuaScheduler *s) {
   uint64_t state = __atomic_load_n(&s->native, __ATOMIC_SEQ_CST);
-  while (state / NATIVE_PERMIT < s->config.native_limit) {
+  unsigned limit = backednative(s);
+  while (state / NATIVE_PERMIT < limit) {
     if (__atomic_compare_exchange_n(&s->native, &state, state + NATIVE_PERMIT, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
       unsigned admitted = cast_uint(state / NATIVE_PERMIT) + 1;
@@ -598,7 +672,7 @@ static LuaWaiter *selectnative (LuaScheduler *s, int transfer) {
   else {
     if (__atomic_load_n(&s->native, __ATOMIC_SEQ_CST) / NATIVE_PERMIT +
         __atomic_load_n(&s->native_notices, __ATOMIC_SEQ_CST) >=
-          s->config.native_limit) return NULL;
+          backednative(s)) return NULL;
     __atomic_fetch_add(&s->native_notices, 1, __ATOMIC_SEQ_CST);
     task->native_notified = 1;
   }
@@ -607,26 +681,34 @@ static LuaWaiter *selectnative (LuaScheduler *s, int transfer) {
   return waiter;
 }
 
-static int awaitnative (lua_State *L, LuaScheduledTask *task) {
+static int awaitnative (lua_State *L, LuaScheduledTask *task, int detached) {
   LuaScheduler *s = task->scheduler;
   LuaWaiter *handoff = NULL, *notice;
-  int stopped = 0;
+  int status = 0, growth_open = 1;
   luaX_checksync(pthread_mutex_lock(&s->native_mutex));
   /* Publish the queue bit before the final capacity check. A returning
   ** permit either precedes that check or will take this mutex to grant it. */
-  while (!__atomic_load_n(&task->native, __ATOMIC_RELAXED) && !stopped) {
+  while (!__atomic_load_n(&task->native, __ATOMIC_RELAXED) && status == 0) {
     __atomic_fetch_or(&s->native, NATIVE_WAITING, __ATOMIC_SEQ_CST);
     if (trynative(s)) {
       __atomic_store_n(&task->native, 1, __ATOMIC_RELAXED);
       break;
     }
-    stopped = luaQ_waitstopfifo(L, &s->native_mutex, &s->native_waiters);
+    if (growth_open && backednative(s) < s->config.native_limit) {
+      clearnativequeue(s);
+      luaX_checksync(pthread_mutex_unlock(&s->native_mutex));
+      status = provision(L, task, 0, detached);
+      luaX_checksync(pthread_mutex_lock(&s->native_mutex));
+      if (status == ECANCELED) { growth_open = 0; status = 0; }
+      continue;
+    }
+    if (luaQ_waitstopfifo(L, &s->native_mutex, &s->native_waiters)) status = ECANCELED;
     if (task->native_notified) {
       task->native_notified = 0;
       __atomic_fetch_sub(&s->native_notices, 1, __ATOMIC_SEQ_CST);
     }
   }
-  if (stopped && __atomic_load_n(&task->native, __ATOMIC_RELAXED)) {
+  if (status != 0 && __atomic_load_n(&task->native, __ATOMIC_RELAXED)) {
     __atomic_store_n(&task->native, 0, __ATOMIC_RELAXED);
     handoff = selectnative(s, 1);  /* cancellation raced with a direct grant */
     if (handoff == NULL)
@@ -639,7 +721,7 @@ static int awaitnative (lua_State *L, LuaScheduledTask *task) {
   luaX_checksync(pthread_mutex_unlock(&s->native_mutex));
   if (handoff != NULL) luaQ_wakewaiter(handoff);
   if (notice != NULL) luaQ_wakewaiter(notice);
-  return !stopped;
+  return status;
 }
 
 static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
@@ -647,28 +729,42 @@ static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
   LuaScheduledTask *task = execution->context;
   LuaScheduler *s = task->scheduler;
   LuaWorldScope depth = {0};
-  int detached = 0, managed = execution->managed_depth != 0;
+  int stoppable = L->close_active == 0 && L->errorJmp != NULL &&
+                  L->errorJmp == execution->protected;
+  int detached = 0, status = 0, managed = execution->managed_depth != 0;
   task->native_pending = 1;
-  if (!eligible(task, task->carrier)) {
+  task->native_routing = ROUTE_RECHECK;
+ retryroute:
+  while (!nativecarrier(task, task->carrier)) {
     lua_assert(execution->pin_depth == 0);
-    if (managed) depth = luaW_detach(L);
-    pause(task, SC_READY);
-    /* Reattachment itself can park for collection. Keep the routing constraint
-    ** through that boundary and every later native-admission wait. */
-    if (managed) luaW_attach(L, depth);
-  }
-  if (trynative(s))
-    __atomic_store_n(&task->native, 1, __ATOMIC_RELAXED);
-  else {
-    if (managed) {
-      depth = luaW_detach(L);  /* no foreign activation exists yet */
-      detached = 1;
+    if (!nativeroute(task)) {
+      status = luaSC_workercount(s) == s->config.carriers ? NATIVE_NO_ROUTE
+                                                        : provision(L, task, 1, detached);
+      if (status == 0) continue;
+      if (status != NATIVE_NO_ROUTE && status != ECANCELED) goto failed;
+      /* With every route reserved, wait for a pin owner to release its
+      ** carrier. A stopped admission can still unwind on this carrier. */
+      if (stoppable && __atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))
+        goto failed;
+      task->native_routing = stoppable ? ROUTE_STOP_ONLY : 0;
     }
-    if (!awaitnative(L, task)) {
-      if (managed) luaW_attach(L, depth);
-      else lua_lock(L);
-      luaTK_checkstop(L);  /* the admission wait has retired every borrow */
-      abort();
+    if (managed && !detached) { depth = luaW_detach(L); detached = 1; }
+    pause(task, SC_READY);
+    task->native_routing = ROUTE_RECHECK;
+    if (stoppable && __atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))
+      goto failed;
+  }
+  if (!__atomic_load_n(&task->native, __ATOMIC_RELAXED)) {
+    if (trynative(s))
+      __atomic_store_n(&task->native, 1, __ATOMIC_RELAXED);
+    else {
+      if (managed && !detached) { depth = luaW_detach(L); detached = 1; }
+      status = awaitnative(L, task, detached);
+      if (status != 0) goto failed;
+      if (!nativecarrier(task, task->carrier)) {
+        returnnative(task, 0);
+        goto retryroute;
+      }
     }
   }
   if (!pincarrier(execution)) abort();
@@ -684,8 +780,20 @@ static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
   }
   /* Admission still owns this grant if reattachment parks for GC. */
   if (detached) luaW_attach(L, depth);
-  task->native_pending = 0;
+  task->native_pending = task->native_routing = 0;
+  if (l_unlikely(luaTK_hasstops(L))) {
+    if (!managed) lua_lock(L);
+    luaTK_checkstop(L);
+    if (!managed) lua_unlock(L);
+  }
   if (!managed) luaSC_releaseslot(task); /* trusted hook/adapter now enters opaque C */
+  return;
+ failed:
+  task->native_pending = task->native_routing = 0;
+  if (detached) luaW_attach(L, depth);
+  else if (!managed) lua_lock(L);
+  luaTK_checkstop(L);
+  luaD_throw(L, LUA_ERRMEM);
 }
 
 void luaSC_enternative (LuaScheduledTask *task, lua_State *L) {
@@ -714,7 +822,7 @@ static void returnnative (LuaScheduledTask *task, int handoff) {
     if (previous & NATIVE_WAITING) {
       if (previous / NATIVE_PERMIT +
           __atomic_load_n(&s->native_notices, __ATOMIC_SEQ_CST) <=
-            s->config.native_limit) {
+            backednative(s)) {
         luaX_checksync(pthread_mutex_lock(&s->native_mutex));
         waiter = selectnative(s, 0);
         clearnativequeue(s);
@@ -746,7 +854,7 @@ static void dropcachednative (LuaScheduledTask *task, int handoff) {
 void luaSC_restorenative (LuaExecution *execution) {
   LuaScheduledTask *task = execution->context;
   if (execution->native_depth == 0) {
-    task->native_pending = 0;
+    task->native_pending = task->native_routing = 0;
     dropcachednative(task, 1);
   }
 }
@@ -764,7 +872,7 @@ static int haswork (LuaScheduler *s, LuaCarrier *carrier) {
     luaX_checksync(pthread_mutex_lock(&slot->mutex));
     for (task = slot->head; task != NULL && !found; task = task->next) {
       if (carrier != NULL) found = runnableon(task, carrier, stopped);
-      else for (j = 0; j < s->config.carriers; j++)
+      else for (j = 0; j < luaSC_workercount(s); j++)
         if (runnableon(task, &s->carriers[j], stopped)) { found = 1; break; }
     }
     luaX_checksync(pthread_mutex_unlock(&slot->mutex));
@@ -1360,6 +1468,10 @@ static void *carrierentry (void *argument) {
   LuaCarrier *carrier = argument;
   LuaScheduler *s = carrier->scheduler;
   LuaScheduledTask *next = NULL;
+  unsigned index = cast_uint(carrier - s->carriers);
+  lock(s);
+  while (index >= luaSC_workercount(s)) changed(s);
+  unlock(s);
   for (;;) {
     LuaScheduledTask *task = next;
     LuaExecutionSlot *collector = NULL;
@@ -1561,7 +1673,13 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     }
     if (status == 0) {
       for (i = 0; i < config->carriers; i++) {
-        status = inittimedcond(&s->carriers[i].changed);
+        LuaCarrier *carrier = &s->carriers[i];
+        carrier->scheduler = s;
+        carrier->cursor = i % config->slots;
+        /* One spare watches recallable offers. Additional carriers are only
+        ** needed while tasks can occupy host threads in native code. */
+        carrier->standby = i > config->slots;
+        status = inittimedcond(&carrier->changed);
         if (status != 0) break;
         initialized_carriers++;
       }
@@ -1601,24 +1719,21 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
   }
   luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
   lua_unlock(L);
-  for (i = 0; i < config->carriers; i++) {
-    LuaCarrier *carrier = &s->carriers[i];
-    carrier->scheduler = s;
-    carrier->cursor = i % config->slots;
-    /* One spare watches recallable offers. Additional carriers are only
-    ** needed while tasks can occupy host threads in native code. */
-    carrier->standby = i > config->slots;
-    status = pthread_create(&carrier->thread, NULL, carrierentry, carrier);
+  for (i = 0; i <= config->slots; i++) {
+    status = startcarrier(s, i);
     if (status != 0) break;
-    s->created++;
+    lock(s);
+    __atomic_store_n(&s->created, i + 1, __ATOMIC_RELEASE);
+    notify(s);
+    unlock(s);
   }
   if (status != 0) {
     lock(s);
     s->stopping = 1;
     notify(s);
     unlock(s);
-    while (s->created != 0)
-      luaX_checksync(pthread_join(s->carriers[--s->created].thread, NULL));
+    while (i != 0)
+      luaX_checksync(pthread_join(s->carriers[--i].thread, NULL));
     freeengine(L, s);
     return status;
   }
@@ -1774,6 +1889,7 @@ int luaSC_shutdown (LuaScheduler *s) {
   if (!s->ready) return EINVAL;
   lock(s);
   s->closed = 1;
+  notify(s);
   unlock(s);
   status = luaTK_shutdown(s->global);
   lock(s);
@@ -1884,14 +2000,14 @@ int luaSC_destroy (lua_State *L, LuaScheduler *s) {
   unsigned i;
   if (!s->ready || G(L) != s->global || luaQ_current() != NULL) return EINVAL;
   lock(s);
-  if (s->tasks != NULL || s->detached != 0 || s->callbacks_active != 0) {
+  if (s->tasks != NULL || s->detached != 0 || s->callbacks_active != 0 || s->creating) {
     unlock(s);
     return EBUSY;
   }
   s->closed = s->stopping = 1;
   notify(s);
   unlock(s);
-  for (i = 0; i < s->created; i++)
+  for (i = 0; i < luaSC_workercount(s); i++)
     luaX_checksync(pthread_join(s->carriers[i].thread, NULL));
   freeengine(L, s);
   return 0;

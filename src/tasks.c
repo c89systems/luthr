@@ -178,8 +178,13 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   if (automatic == 0)
     automatic = 1;
   selected.slots = requested.parallelism ? requested.parallelism : automatic;
-  selected.native_limit =
-      requested.native_limit ? requested.native_limit : selected.slots;
+  selected.native_limit = requested.native_limit;
+  if (selected.native_limit == 0) {
+    selected.native_limit = selected.slots > 64 ? selected.slots : 64;
+    if (requested.carrier_limit > selected.slots &&
+        selected.native_limit > requested.carrier_limit - selected.slots)
+      selected.native_limit = requested.carrier_limit - selected.slots;
+  }
   if (selected.native_limit > UINT_MAX - selected.slots) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ARG;
@@ -347,6 +352,7 @@ static void setcounter(lua_State *L, const char *name, lua_Integer value) {
 static int task_snapshot(lua_State *L) {
   luthr_lua_scheduler_stats stats;
   LuaScheduler *engine;
+  unsigned workers;
   /* Hold a VM participation lease while sampling the published scheduler.
    * Destruction withdraws it with the world stopped. Build the Lua table
    * after releasing the lease so allocation can participate in collection. */
@@ -358,11 +364,13 @@ static int task_snapshot(lua_State *L) {
     return 1;
   }
   luthr_lua_scheduler_snapshot((luthr_lua_scheduler *)engine, &stats);
+  workers = luaSC_workercount(engine);
   lua_unlock(L);
-  lua_createtable(L, 0, 9);
+  lua_createtable(L, 0, 10);
   setcounter(L, "tasks", stats.tasks);
   setcounter(L, "runnable", stats.runnable);
-  setcounter(L, "workers", stats.carrier_limit);
+  setcounter(L, "workers", workers);
+  setcounter(L, "worker_limit", stats.carrier_limit);
   setcounter(L, "slots", stats.parallelism);
   setcounter(L, "running", stats.running);
   setcounter(L, "native_active", stats.native_active);

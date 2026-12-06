@@ -27,10 +27,10 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   check(luthr_lua_runtime_new(&runtime));
   check(luthr_lua_runtime_openlibs(runtime));
-  if (argc == 5 && strcmp(argv[4], "single") == 0) {
+  if (argc == 5 && strcmp(argv[4], "automatic") != 0) {
     luthr_lua_scheduler_config config = {0};
     config.parallelism = 1;
-    config.native_limit = 1;
+    config.native_limit = strcmp(argv[4], "growth") == 0 ? 3 : 1;
     check(luthr_lua_scheduler_new(luthr_lua_runtime_state(runtime), &config,
                                   &scheduler));
   }

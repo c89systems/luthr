@@ -17,16 +17,18 @@ typedef struct luthr_lua_callback luthr_lua_callback;
 /* Carrier affinity for a native resource or activation. */
 typedef struct luthr_lua_carrier_pin luthr_lua_carrier_pin;
 
-/* Zero fields select automatic sizing. Explicit carrier limits must cover
- * parallelism plus native_limit. Provider callback threads are host-owned;
+/* Zero fields select automatic sizing. The carrier limit must cover
+ * parallelism plus native_limit. Workers are started as needed up to that
+ * ceiling. Provider callback threads are host-owned;
  * callback_limit separately bounds their admitted entries. */
 typedef struct luthr_lua_scheduler_config {
   /* Managed execution slots. Zero uses detected CPU capacity, capped at eight.
    */
   unsigned parallelism;
-  /* Total carriers. Zero uses parallelism plus native_limit. */
+  /* Carrier ceiling. Zero uses parallelism plus native_limit. */
   unsigned carrier_limit;
-  /* Concurrent native calls. Zero uses the selected parallelism. */
+  /* Concurrent native calls. Zero uses at least 64 or the selected parallelism
+   * if larger, capped by the spare capacity of an explicit carrier limit. */
   unsigned native_limit;
   /* Concurrent outer entries from provider threads. Zero uses parallelism. */
   unsigned callback_limit;

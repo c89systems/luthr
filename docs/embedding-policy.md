@@ -26,14 +26,16 @@ or VM.
 | Field | Default when zero |
 | --- | --- |
 | `parallelism` | Detected CPU capacity, rounded up and capped at eight slots |
-| `native_limit` | The selected number of managed slots |
+| `native_limit` | The greater of 64 and the managed width, capped by the spare capacity of an explicit `carrier_limit` |
 | `carrier_limit` | Managed slots plus native permits |
 | `callback_limit` | The selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
 
 CPU capacity uses affinity and visible quotas on Linux and online CPUs on macOS.
-Set explicit limits for a host with a fixed execution budget. An explicit
-carrier limit must cover both the managed slots and the native permits.
+The scheduler starts one worker per managed slot plus one spare. Blocking
+native calls grow the live pool as needed up to `carrier_limit`. The scheduler
+reuses started workers until shutdown. An explicit carrier limit must cover
+both the managed slots and the native permits.
 
 `luthr_lua_task_wait()` and `luthr_lua_task_poll()` return `OK` when an outcome
 is ready. Read `result.status` for the task outcome and `result.lua_status`

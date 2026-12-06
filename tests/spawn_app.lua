@@ -126,10 +126,49 @@ local function commands()
     os.remove(captured)
 end
 
+local function worker_growth()
+    local tasks = require("luthr.tasks")
+    local ready = channel(1)
+    spawn(function() ready:send(42) end)
+    assert(ready:recv() == 42)
+    local initial = assert(tasks.snapshot())
+    assert(initial.workers == initial.slots + 1 and initial.native_active == 0)
+    local calls = math.min(initial.native_limit, initial.slots + 2)
+    assert(calls > 1)
+    local release = scratch .. ".workers-release"
+    os.remove(release)
+    local command = "while [ ! -f " .. quote(release) .. " ]; do sleep 0.02; done; printf 'ready\\n'"
+    local finished = channel(calls)
+    for _ = 1, calls do
+        spawn(function()
+            local pipe <close> = assert(io.popen(command))
+            assert(pipe:read("l") == "ready")
+            assert(pipe:close())
+            finished:send(true)
+        end)
+    end
+    local deadline = os.time() + 8
+    local busy = tasks.snapshot()
+    while busy.native_active < calls do
+        assert(os.time() < deadline, "native calls did not occupy their permits")
+        os.sleep(1)
+        busy = tasks.snapshot()
+    end
+    assert(busy.workers == initial.slots + calls and busy.workers <= busy.worker_limit)
+    spawn(function() ready:send(6 * 7) end)
+    assert(ready:recv() == 42 and tasks.snapshot().native_active == calls)
+    assert(io.open(release, "w")):close()
+    for _ = 1, calls do assert(finished:recv()) end
+    assert(tasks.snapshot().workers == busy.workers)
+    os.remove(release)
+end
+
 if mode == "channels" then
     channels()
 elseif mode == "commands" then
     commands()
+elseif mode == "worker_growth" then
+    worker_growth()
 elseif mode == "start" then
     trigger, completed = channel(), channel()
     spawn(function() completed:send(trigger:recv()) end)

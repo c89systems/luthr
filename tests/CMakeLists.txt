@@ -113,7 +113,8 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_named_fields_without_slot native_hash_constructor_without_slot native_pointer_lookup_without_slot native_compiled_callback_without_slot native_compiled_table_callback_without_slot native_protected_branch_without_slot native_protected_trampoline_without_slot
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc
-    parked cancel_parked idle_notifications native_recall_after_idle standby_carriers idle_affinity metadata_progress
+    parked cancel_parked idle_notifications native_recall_after_idle standby_carriers
+    worker_creation_failure worker_creation_shutdown idle_affinity metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
@@ -156,7 +157,7 @@ target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${lut
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
 target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=pthread_mutex_unlock -Wl,--wrap=luaCT_pause -Wl,--wrap=luaW_detach)
-foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
+foreach(case IN ITEMS affinity affinity_cancel native_route_cancel opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
     callback_dispatch callback_release_window native_standby native_wake_single native_wake_batch
     standby_lua_queue stream
@@ -1395,11 +1396,15 @@ set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
 luthr_test_program(spawn_sdk_test spawn_sdk_test.c)
 luthr_c89(spawn_sdk_test)
 target_link_libraries(spawn_sdk_test PRIVATE luthr_shared)
-foreach(case IN ITEMS channels commands)
+foreach(case IN ITEMS channels commands worker_growth)
+  set(spawn_sizing single)
+  if(case STREQUAL "worker_growth")
+    set(spawn_sizing growth)
+  endif()
   add_test(NAME spawn_cli_${case} COMMAND luthr_test_host "${spawn_app}" ${case}
     "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}")
   add_test(NAME spawn_sdk_${case} COMMAND spawn_sdk_test "${spawn_app}" ${case}
-    "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" single)
+    "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${spawn_sizing})
   set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
     PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 30)
 endforeach()

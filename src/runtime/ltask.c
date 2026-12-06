@@ -6,6 +6,7 @@
 #include "lapi.h"
 #include "ldo.h"
 #include "lgc.h"
+#include "lscheduler.h"
 #include "ltask.h"
 #include "lprocess.h"
 
@@ -94,6 +95,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
     requeststop(task);
     wait = task->stop_wait;
     if (wait != NULL) wait->observers++;
+    else luaSC_worldresumed(task->global);
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
@@ -134,6 +136,7 @@ int luaTK_shutdown (global_State *global) {
     }
   }
   *tail = NULL;
+  luaSC_worldresumed(global);
   if (waits != NULL) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     /* Observer borrows retain these stack records across task collection. */

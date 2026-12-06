@@ -52,7 +52,7 @@ struct LuaScheduledTask {
   int nargs, reason, notified, published;
   int complete;  /* atomic; carrier has returned from the fiber */
   int native;  /* atomic permit grant, held through both active use and reuse */
-  int native_pending, native_notified, external;
+  int native_pending, native_routing, native_notified, external;
   lu_byte turn;  /* queue position at dispatch */
   uint64_t native_deadline;  /* expiry after the first contended Lua poll */
   uint64_t minor_deadline;  /* owner's initial slice for an explicit minor */
@@ -108,7 +108,9 @@ struct LuaScheduler {
   unsigned callbacks_active, callbacks_peak;
   unsigned submitted;
   unsigned detached;  /* scheduler mutex; includes completion cleanup */
-  unsigned created, next_home;
+  unsigned created;  /* atomic; contiguous published carrier prefix */
+  unsigned next_home;
+  int creating;  /* scheduler mutex; one carrier creation in flight */
   unsigned gc_active;  /* scheduler mutex; leave capacity for a phase driver */
   int closed, stopping, ready;
   int vm_owned;  /* installed lazily by the shared runtime */
@@ -121,8 +123,12 @@ l_sinline int luaSC_complete (const LuaScheduledTask *task) {
   return __atomic_load_n(&task->complete, __ATOMIC_SEQ_CST);
 }
 
-/* Explicit private limits until final workload sizing. carriers must cover
-** slots + native_limit. Records are initially zeroed. The VM, engine and task
+l_sinline unsigned luaSC_workercount (const LuaScheduler *s) {
+  return __atomic_load_n(&s->created, __ATOMIC_ACQUIRE);
+}
+
+/* The carrier limit covers slots + native_limit. Records are initially
+** zeroed and started on demand after the initial workers. The VM, engine and task
 ** records outlive every entered call. Init and destroy are host operations.
 ** Managed callers can submit detached work to their own engine. Native calls
 ** keep their physical stack; queued tasks never own a carrier. */
