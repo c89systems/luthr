@@ -100,7 +100,7 @@ endif()
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
-  -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=mmap
+  -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=pthread_join -Wl,--wrap=mmap
   -Wl,--wrap=mprotect -Wl,--wrap=munmap "-Wl,--wrap=${scheduler_clock_gettime}" -Wl,--wrap=luaC_endtask
   -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaM_allocscheduler)
 foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters broadcast_fairness stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
@@ -116,7 +116,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc
     parked cancel_parked idle_notifications native_recall_after_idle standby_carriers
-    worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity metadata_progress
+    worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing

@@ -36,6 +36,8 @@ struct fixture {
   unsigned started, seen[TASKS];
   unsigned waiting, native_entered, native_release;
   int hold_creation, creation_entered, release_creation;
+  pthread_t destroyer, retired_worker;
+  unsigned observe_reap, retired_joins, teardown_joins;
   unsigned admission_pause, admission_paused, admission_release;
   unsigned hold_grant_attach, grant_attach_seen, grant_attach_release;
   int admission_fifo, cancel_grant;
@@ -287,6 +289,28 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
   return fail_at(&fail_carrier)
              ? EAGAIN
              : __real_pthread_create(thread, attributes, entry, argument);
+}
+
+int __real_pthread_join(pthread_t, void **);
+int __wrap_pthread_join(pthread_t thread, void **result) {
+  struct fixture *f = fixture;
+  if (f != NULL && __atomic_load_n(&f->observe_reap, __ATOMIC_ACQUIRE)) {
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    if (!pthread_equal(pthread_self(), f->destroyer)) {
+      require(pthread_equal(thread, f->retired_worker));
+      require(++f->retired_joins == 1);
+      require(pthread_cond_broadcast(&f->changed) == 0);
+      while (f->teardown_joins == 0)
+        require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+    } else {
+      if (f->teardown_joins == 0)
+        require(!pthread_equal(thread, f->retired_worker));
+      require(++f->teardown_joins <= 2);
+      require(pthread_cond_broadcast(&f->changed) == 0);
+    }
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+  }
+  return __real_pthread_join(thread, result);
 }
 
 int __real_pthread_mutex_lock(pthread_mutex_t *);
@@ -3384,10 +3408,13 @@ static void idle_affinity(struct fixture *f) {
       while (*link != required)
         link = &(*link)->idle_next;
       *link = required->idle_next;
+      if (*link != NULL)
+        (*link)->idle_link = link;
       required->idle_next = NULL;
-      for (link = &s->idle; *link != NULL; link = &(*link)->idle_next) {
+      for (; *link != NULL; link = &(*link)->idle_next) {
       }
       *link = required;
+      required->idle_link = link;
       require(s->idle != required && f->tasks[0].affinity == required);
       require(pthread_mutex_unlock(&s->mutex) == 0);
       break;
@@ -3405,6 +3432,36 @@ static void idle_affinity(struct fixture *f) {
   require(collect(f, 0, LUA_OK) == 77);
   finish(f);
   observe_idle = 0;
+}
+
+static void destroy_while_reaping(struct fixture *f) {
+  LuaScheduler *s = &f->scheduler;
+  initlimits(f, 1, 2);
+  lua_pushcfunction(f->main, block_binding);
+  lua_setglobal(f->main, "block_binding");
+  submit(f, 0, "return block_binding()", 0);
+  submit(f, 1, "return block_binding()", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (f->native_entered < 2)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 0, LUA_OK) == 500500);
+  require(collect(f, 1, LUA_OK) == 500500);
+
+  require(luaSC_workercount(s) == 3);
+  f->destroyer = pthread_self();
+  f->retired_worker = luaSC_carrier(s, 2)->thread;
+  __atomic_store_n(&f->observe_reap, 1, __ATOMIC_RELEASE);
+  require(luaSC_setcarrierlimit(s, 2) == 0);
+  /* Hold the reaper until destruction begins joining its live workers. */
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (f->retired_joins == 0)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  finish(f);
+  require(f->retired_joins == 1 && f->teardown_joins == 2);
 }
 
 static void startup_failures(struct fixture *f) {
@@ -4658,6 +4715,8 @@ int main(int argc, char **argv) {
     native_worker_creation(f, 1, 0);
   else if (strcmp(argv[1], "idle_affinity") == 0)
     idle_affinity(f);
+  else if (strcmp(argv[1], "destroy_while_reaping") == 0)
+    destroy_while_reaping(f);
   else if (strcmp(argv[1], "callback_progress") == 0)
     callback_progress(f, 0);
   else if (strcmp(argv[1], "timed_callback_progress") == 0)

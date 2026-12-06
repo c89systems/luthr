@@ -2283,6 +2283,9 @@ int luaSC_destroy (lua_State *L, LuaScheduler *s) {
   s->closed = s->stopping = 1;
   notify(s);
   unlock(s);
+  /* Stopping freezes the live prefix. A reaper runs on one of those workers
+  ** and clears s->retiring before it exits. Inspect the remaining retirement
+  ** only after every possible reaper has joined. */
   for (i = 0; i < luaSC_workercount(s); i++)
     joincarrier(luaSC_carrier(s, i));
   if (s->retiring != NULL) joincarrier(s->retiring);
