@@ -1,8 +1,4 @@
-if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND LUTHR_TARGET MATCHES "-linux-gnu$")
-  add_library(debug_worker_stack OBJECT debug_worker_stack_init.c)
-  luthr_c89(debug_worker_stack)
-  target_link_libraries(debug_worker_stack PRIVATE Threads::Threads)
-endif()
+include(DebugWorkerStack.cmake)
 
 function(luthr_test_program name source)
   add_executable(${name} ${source})
@@ -1398,8 +1394,12 @@ add_test(NAME interpreter_version COMMAND "${CMAKE_COMMAND}"
   "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${interpreter_runner}"
   "-Dversion=${PROJECT_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterVersion.cmake")
 set_tests_properties(interpreter_version PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+set(cli_test_target luthr)
+if(TARGET debug_worker_stack)
+  set(cli_test_target luthr_test_host)
+endif()
 add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
-  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${interpreter_runner}"
+  "-Dinterpreter=$<TARGET_FILE:${cli_test_target}>" "-Drunner=${interpreter_runner}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterThreadLimit.cmake")
 set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
@@ -1429,7 +1429,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   foreach(case IN ITEMS shutdown write_shutdown execute_shutdown process_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
-      ${interpreter_runner} "$<TARGET_FILE:luthr>")
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
     add_test(NAME spawn_sdk_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${case} "$<TARGET_FILE:spawn_sdk_test>")
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
@@ -1441,9 +1441,9 @@ add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR
 set_tests_properties(stack_six_game PROPERTIES LABELS unit TIMEOUT 45)
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   add_test(NAME stack_six_cli COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/stack-six-cli.sh"
-    "$<TARGET_FILE:luthr>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
+    "$<TARGET_FILE:${cli_test_target}>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
     "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli" "$<TARGET_FILE:upstream_lua>")
-  set_tests_properties(stack_six_cli PROPERTIES LABELS "e2e;runtime" SKIP_RETURN_CODE 77 TIMEOUT 30)
+  set_tests_properties(stack_six_cli PROPERTIES LABELS demo_network TIMEOUT 30)
 endif()
 
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
@@ -1464,12 +1464,13 @@ set_tests_properties(bytecode_execute PROPERTIES FIXTURES_REQUIRED bytecode LABE
 add_subdirectory(e2e)
 
 add_test(NAME stage_sdk COMMAND "${CMAKE_COMMAND}"
-  "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Ddoc_dir=${CMAKE_INSTALL_DATADIR}/luthr"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/StageSdk.cmake")
+  "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsdk_dir=${PROJECT_BINARY_DIR}/sdk"
+  -P "${PROJECT_SOURCE_DIR}/cmake/StageSdk.cmake")
 set_tests_properties(stage_sdk PROPERTIES FIXTURES_SETUP sdk LABELS install TIMEOUT 20)
 add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
   "-Dconfig_dir=${luthr_config_dir}" "-Dpkgconfig_dir=${luthr_pkgconfig_dir}"
+  "-Ddoc_dir=${CMAKE_INSTALL_DATADIR}/luthr"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"

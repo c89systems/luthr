@@ -109,6 +109,14 @@ fixture adjustments for both runtimes. The suite exercises CLI, native modules,
 and I/O, and the portable locale test compares actual libc behavior.
 [Source provenance and fixture adjustments](lua-source.md#official-compatibility-inputs)
 
+To run the optional Stack Six TCP demo check, install LuaSocket for both test
+interpreters, build the native Debug configuration, and select its CTest label.
+
+```sh
+ctest --test-dir build/debug -L '^demo_network$' \
+  --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+```
+
 GNU Debug test processes use 128 KiB default worker stacks with guards and the
 glibc stack cache disabled. Explicit stack requests and main-thread limits are
 preserved. Native tests verify guard faults. QEMU user mode verifies worker
@@ -254,9 +262,10 @@ The binary manifest lands in `build/packages/`.
 `make prerelease` adds formatting and native Debug tests.
 `make prerelease-hardening` runs native x86_64 GNU memory and race checks and
 the full ARM suites with performance benchmarks under QEMU.
-The **Apple Silicon diagnostics** workflow runs native correctness and upstream
-Lua performance checks on manual dispatch. Linux diagnostics and release
-verification use the local matrix, including osxcross for the Darwin package.
+The **Apple Silicon diagnostics** workflow runs native correctness, extracted
+SDK checks, and upstream Lua performance checks on manual dispatch. Linux
+diagnostics and release verification use the local matrix, including osxcross
+for the Darwin package.
 
 `make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default

@@ -8,7 +8,7 @@ upstream=$4
 for client in "$interpreter" "$upstream"; do
     if ! "$client" -e 'require("socket")' >/dev/null 2>&1; then
         printf 'Stack Six requires LuaSocket for %s.\n' "$client"
-        exit 77
+        exit 1
     fi
 done
 mkdir -p "$scratch"

@@ -4,6 +4,10 @@ if(NOT DEFINED sdk_dir)
   set(sdk_dir "${build_dir}/relocated-sdk")
   file(REMOVE_RECURSE "${sdk_dir}")
   file(RENAME "${build_dir}/sdk" "${sdk_dir}")
+  include("${source_dir}/cmake/CheckSdkDocs.cmake")
+  luthr_check_sdk_docs("${sdk_dir}/${doc_dir}")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files
+    "${source_dir}/NOTICES" "${sdk_dir}/${doc_dir}/NOTICES" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env
