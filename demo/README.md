@@ -13,10 +13,8 @@ make build CONFIG=release
 build/release/luthr demo/stack_six.lua
 ```
 
-Ctrl-C restores the terminal. `--seed 42` repeats the moves and `--pieces 40`
-prints the scores after a finite session. Use `--block-board 1` to hold
-board 1 in a three-second shell read after its twelfth drop. Watch the other
-boards continue during `WAITING FOR I/O`. `--tick-ms` sets animation speed.
+Ctrl-C restores the terminal. `--seed 42` repeats the moves, `--pieces 40`
+prints the scores after a finite session, and `--tick-ms` sets animation speed.
 
 Each board has a player and renderer started with `coroutine.spawn`. Buffered
 channels carry board snapshots as Lua tables. The main script composites

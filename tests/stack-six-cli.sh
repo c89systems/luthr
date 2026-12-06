@@ -11,11 +11,6 @@ test "$(grep -oE 'Board [1-6]  40 drops  [1-9][0-9]* lines  [0-9]+ resets' "$scr
 grep -qF '6 PLAYERS' "$scratch/finished"
 grep -qF $'\e[?1049l' "$scratch/finished"
 
-"$interpreter" "$demo" --block-board 1 --seed 42 --pieces 40 --tick-ms 0 >"$scratch/blocked"
-grep -qF 'WAITING FOR I/O' "$scratch/blocked"
-summary='Board [1-6]  [0-9]+ drops  [0-9]+ lines  [0-9]+ resets  [0-9]+ pts'
-diff <(grep -oE "$summary" "$scratch/blocked") <(grep -oE "$summary" "$scratch/finished")
-
 # Reset SIGINT inherited from Bash's asynchronous launch before running Lua.
 set -m
 "$interpreter" "$demo" --seed 42 >"$scratch/interrupted" 2>"$scratch/error" &

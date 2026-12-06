@@ -14,10 +14,10 @@ for i, color in ipairs(palette) do
     styles[i + #palette] = background .. ansi .. "38;5;16m · "
 end
 
-function View.snapshot(game, piece, move, y, waiting)
+function View.snapshot(game, piece, move, y)
     return {moves = game.moves, lines = game.lines, score = game.score,
         resets = game.resets, piece = piece, move = move, y = y,
-        waiting = waiting, colors = table.concat(game.colors)}
+        colors = table.concat(game.colors)}
 end
 
 local function edge(left, title, right, width)
@@ -53,8 +53,8 @@ function View.panel(game, id, snapshot)
         cells[game.width + 2] = reset .. border .. "│" .. reset
         rows[row + 1] = table.concat(cells)
     end
-    local footer = snapshot.waiting and "WAITING FOR I/O" or
-        ("%05d DROPS   %03d RESETS"):format(math.min(moves, 99999), math.min(resets, 999))
+    local footer = ("%05d DROPS   %03d RESETS"):format(
+        math.min(moves, 99999), math.min(resets, 999))
     rows[game.height + 2] = edge("└", footer, "┘", width)
     return {rows = rows, moves = moves, lines = lines, score = score, resets = resets}
 end

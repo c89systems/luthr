@@ -5,16 +5,15 @@ local View = dofile(directory .. "stack_six_view.lua")
 local usage = [[
 Stack Six | Six computer players in a 3×2 ANSI display (100×50)
 
-Usage: luthr demo/stack_six.lua [--seed N] [--pieces N] [--block-board N] [--tick-ms N]
+Usage: luthr demo/stack_six.lua [--seed N] [--pieces N] [--tick-ms N]
 
   --seed N      Reproduce a session's moves and piece sequences
   --pieces N    Stop after N placements on each board (default: play until Ctrl-C)
-  --block-board N  Block player N in a three-second shell read after 12 drops
   --tick-ms N   Set animation tick in milliseconds (default: 40)
 ]]
 
-local options = {seed = os.time(), pieces = math.huge, ["block-board"] = 0, ["tick-ms"] = 40}
-local limits = {seed = math.maxinteger, pieces = 1000000, ["block-board"] = 6, ["tick-ms"] = 1000}
+local options = {seed = os.time(), pieces = math.huge, ["tick-ms"] = 40}
+local limits = {seed = math.maxinteger, pieces = 1000000, ["tick-ms"] = 1000}
 local i = 1
 while i <= #arg do
     if arg[i] == "--help" then
@@ -43,11 +42,6 @@ local function play(game, id, ticks, clock_ready, updates, limit)
         step()
     end
     while game.moves < limit do
-        if id == options["block-board"] and game.moves == 12 then
-            updates:send(View.snapshot(game, nil, nil, nil, true))
-            local pipe <close> = assert(io.popen("sleep 3; printf 'continue\\n'"))
-            assert(pipe:read("l") == "continue")
-        end
         local piece = game:draw()
         local move = game:choose(piece)
         if not move then
