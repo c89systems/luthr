@@ -162,7 +162,7 @@ threads exit on shutdown.
 
 Override the sweep endpoints with `LUTHR_SCALE_SLOTS` (up to 998),
 `LUTHR_SCALE_TASKS` (default 8192), `LUTHR_SCALE_COROUTINES` (default 16384), and
-`LUTHR_SCALE_THREADS` (default 256, maximum 1000 total OS threads in the process).
+`LUTHR_SCALE_THREADS` (default 256, maximum 10,000 total OS threads in the process).
 Slot widths beyond detected capacity test oversubscription. Results under
 `benchmarks/scale/` include `knees.csv`, `scaling.csv`, `threads.jsonl`, and raw
 samples. Workload throughput includes host submission, completion, and final

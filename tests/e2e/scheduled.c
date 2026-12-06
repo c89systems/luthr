@@ -35,7 +35,7 @@ struct memory {
   uint64_t live, peak;
 };
 struct resident {
-  uint64_t rss, hwm, threads;
+  uint64_t rss, hwm, threads, virtual_size;
 };
 struct job {
   lua_State *state;
@@ -65,6 +65,7 @@ static struct resident resident(void) {
           sizeof(task));
   require(getrusage(RUSAGE_SELF, &usage) == 0);
   result.rss = task.pti_resident_size / 1024;
+  result.virtual_size = task.pti_virtual_size / 1024;
   result.hwm = (uint64_t)usage.ru_maxrss / 1024;
   result.threads = (uint64_t)task.pti_threadnum;
 #else
@@ -75,6 +76,8 @@ static struct resident resident(void) {
     if (sscanf(line, "VmRSS: %" SCNu64 " kB", &result.rss) == 1)
       continue;
     if (sscanf(line, "VmHWM: %" SCNu64 " kB", &result.hwm) == 1)
+      continue;
+    if (sscanf(line, "VmSize: %" SCNu64 " kB", &result.virtual_size) == 1)
       continue;
     (void)sscanf(line, "Threads: %" SCNu64, &result.threads);
   }
@@ -221,10 +224,10 @@ static int thread_capacity(const char *slots_arg, const char *ceiling_arg) {
   const struct timespec tick = {0, 1000000};
 
   if (!number(slots_arg, 1, 998, &slots) ||
-      !number(ceiling_arg, 1, 1000, &ceiling) ||
+      !number(ceiling_arg, 1, 10000, &ceiling) ||
       base.threads + slots >= ceiling) {
     fputs("thread-capacity requires room for the host, Lua slots and a native "
-          "worker (maximum 1000 OS threads)\n",
+          "worker (maximum 10000 OS threads)\n",
           stderr);
     return 2;
   }
@@ -316,6 +319,7 @@ static int thread_capacity(const char *slots_arg, const char *ceiling_arg) {
   field("lua_probe_ns", probe_ns);
   field("rss_kib", peak.rss);
   field("rss_hwm_kib", peak.hwm);
+  field("virtual_kib", peak.virtual_size);
   field("final_threads", final.threads);
   puts("}");
   return 0;
