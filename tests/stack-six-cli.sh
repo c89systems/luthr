@@ -45,11 +45,12 @@ stop_demo() {
 check_wait() {
     local client=$1 columns=$2 lines=$3 output=$4
     local before after
-    local dim_row=$'\e[26;1H\e[38;5;244m└─ \e[2;38;5;250mUNRESPONSIVE'
+    local dim_row=$'\e[25;1H\e[38;5;244m└─ \e[2;38;5;250mUNRESPONSIVE'
     COLUMNS=$columns LINES=$lines "$client" "$demo" \
         --tick-ms 1 --latency-ms 1800 >"$output" 2>"$output.err" &
     job=$!
-    wait_for "$output" 'SIMULATED TCP LAG   M01 P1 REPLY PENDING'
+    local alert=$'\e[1;5;91m[ SIMULATED NETWORK STALL ]\e[0m\e[1;91m'
+    wait_for "$output" "${alert}  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
     if [[ "$client" == "$interpreter" ]]; then
         wait_for "$output" "$dim_row"
     else
@@ -65,7 +66,7 @@ check_wait() {
         test "$after" -eq "$before"
         if grep -qF 'UNRESPONSIVE' "$output"; then return 1; fi
     fi
-    wait_for "$output" 'SIMULATED TCP LAG   M01 P2 REPLY PENDING'
+    wait_for "$output" "${alert}  MATCH 01 / PLAYER 2 WAITING FOR TCP REPLY"
     stop_demo "$output"
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
@@ -73,10 +74,13 @@ check_wait() {
     done
 }
 
-check_wait "$interpreter" 148 53 "$scratch/luthr"
+check_wait "$interpreter" 174 49 "$scratch/luthr"
 check_wait "$upstream" 213 59 "$scratch/upstream"
 grep -qF 'LUTHR WORKER THREADS' "$scratch/luthr"
 grep -qF 'LUA COOPERATIVE COROUTINES' "$scratch/upstream"
+for position in $'\e[2;1H' $'\e[26;79H' $'\e[49;117H'; do
+    grep -qF "$position" "$scratch/luthr"
+done
 for position in $'\e[2;1H' $'\e[2;99H' $'\e[53;147H'; do
     grep -qF "$position" "$scratch/upstream"
 done
@@ -100,7 +104,7 @@ check_results "$interpreter" "$scratch/luthr-results"
 check_results "$upstream" "$scratch/upstream-results"
 
 status=0
-COLUMNS=147 LINES=53 "$upstream" "$demo" >"$scratch/too-small" 2>"$scratch/size-error" || status=$?
+COLUMNS=174 LINES=48 "$upstream" "$demo" >"$scratch/too-small" 2>"$scratch/size-error" || status=$?
 test "$status" -eq 2
 test ! -s "$scratch/too-small"
-grep -qF 'requires at least 148 columns and 53 rows (detected 147x53)' "$scratch/size-error"
+grep -qF 'requires at least 148 columns and 49 rows (detected 174x48)' "$scratch/size-error"

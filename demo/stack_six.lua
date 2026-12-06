@@ -3,7 +3,7 @@ local Game = dofile(directory .. "stack_six_game.lua")
 local View = dofile(directory .. "stack_six_view.lua")
 
 local usage = [[
-Stack Six | Four falling-block versus matches (minimum 148×53)
+Stack Six | Four falling-block versus matches (minimum 148×49)
 
 Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 

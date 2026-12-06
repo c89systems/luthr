@@ -4,6 +4,8 @@ local reset = ansi .. "0m"
 local border = ansi .. "38;5;244m"
 local highlight = ansi .. "1;38;5;159m"
 local dim_highlight = ansi .. "2;38;5;250m"
+local warning = ansi .. "1;91m"
+local blinking_warning = ansi .. "1;5;91m"
 local screen = ansi .. "?1049h" .. ansi .. "?25l" .. ansi .. "2J"
 local restore = reset .. ansi .. "?25h" .. ansi .. "?1049l"
 local palette = {39, 220, 42, 208, 171, 197, 45, 99, 240}
@@ -11,11 +13,14 @@ local pair_gap, match_gap, row_gap = 6, 8, 2
 
 function View.layout(game, columns, rows)
     local reserved_columns = 8 + 2 * pair_gap + match_gap
-    local reserved_rows = 7 + row_gap
+    local minimum_rows = 5 + 2 * game.height
+    local compact = rows < minimum_rows + 2 + row_gap
+    local match_spacing = compact and 0 or row_gap
+    local reserved_rows = compact and 5 or 7 + row_gap
     local columns_per_cell = (columns - reserved_columns) // (game.width * 4)
     local rows_per_cell = (rows - reserved_rows) // (game.height * 2)
     if columns_per_cell < 3 or rows_per_cell < 1 then
-        return nil, reserved_columns + 12 * game.width, reserved_rows + 2 * game.height
+        return nil, reserved_columns + 12 * game.width, minimum_rows
     end
 
     -- Keep cells roughly square in a terminal with narrow characters.
@@ -32,7 +37,8 @@ function View.layout(game, columns, rows)
     end
     local width = game.width * columns_per_cell + 2
     return {width = width, match_width = 2 * width + pair_gap,
-        height = game.height * rows_per_cell + 2, cell_rows = rows_per_cell,
+        height = game.height * rows_per_cell + (compact and 1 or 2), cell_rows = rows_per_cell,
+        compact = compact, match_spacing = match_spacing,
         styles = styles, ghost = ansi .. "38;5;246;48;5;236m" .. marker,
         dim_empty = ansi .. "48;5;232m" .. blank, dim_block = ansi .. "48;5;239m" .. blank}
 end
@@ -59,8 +65,11 @@ function View.panel(game, id, snapshot, layout, status, dim)
     local turn = pose and game.pieces[piece][pose.rotation]
     local width, styles = layout.width, layout.styles
     local accent = dim and dim_highlight or highlight
-    local rows = {edge("┌", ("P%d   %06d PTS   %04d LN"):format(id,
-        math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, accent)}
+    local rows = {}
+    if not layout.compact then
+        rows[1] = edge("┌", ("P%d   %06d PTS   %04d LN"):format(id,
+            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, accent)
+    end
     for row = 1, game.height do
         local cells = {border .. "│"}
         for col = 1, game.width do
@@ -115,21 +124,28 @@ function View.paint(terminal, frames, previous, display)
         terminal.entered = true
         writes[1] = screen
     end
-    local title = "STACK SIX    /    4 VERSUS MATCHES    /    " .. display.mode
+    local title = highlight .. "STACK SIX    /    4 VERSUS MATCHES    /    " .. display.mode
     if display.completed == 4 then
         title = title .. "    /    ALL MATCHES COMPLETE   CTRL-C TO EXIT"
     elseif display.latency > 0 then
-        title = title .. "    /    SIMULATED TCP LAG"
+        local stalled_match, stalled_seat
         for id, frame in ipairs(frames) do
             local match, seat = (id + 1) // 2, 2 - id % 2
             if frame.lag and not display.winners[match] then
-                title = title .. ("   M%02d P%d REPLY PENDING"):format(match, seat)
+                stalled_match, stalled_seat = match, seat
                 break
             end
         end
+        if stalled_match then
+            title = blinking_warning .. "[ SIMULATED NETWORK STALL ]" .. reset .. warning
+                .. ("  MATCH %02d / PLAYER %d WAITING FOR TCP REPLY"):format(stalled_match, stalled_seat)
+                .. reset .. "  /  " .. title
+        else
+            title = title .. "    /    NETWORK STALL SIMULATION ON"
+        end
     end
     if title ~= previous.title then
-        writes[#writes + 1] = position(1, 1) .. ansi .. "2K" .. highlight .. title .. reset
+        writes[#writes + 1] = position(1, 1) .. ansi .. "2K" .. title .. reset
         previous.title = title
     end
     local layout = terminal.layout
@@ -137,9 +153,13 @@ function View.paint(terminal, frames, previous, display)
         local left = 2 * match - 1
         local winner = display.winners[match]
         local column = 1 + ((match - 1) % 2) * (layout.match_width + match_gap)
-        local first = 2 + ((match - 1) // 2) * (layout.height + 1 + row_gap)
+        local first = 2 + ((match - 1) // 2) * (layout.height + 1 + layout.match_spacing)
         local label = ("MATCH %02d   /   %s"):format(match,
             View.result(frames[left], frames[left + 1], winner))
+        if layout.compact then
+            label = label .. ("   P1 %06d  P2 %06d PTS"):format(math.min(frames[left].score, 999999),
+                math.min(frames[left + 1].score, 999999))
+        end
         if label ~= previous.matches[match] then
             writes[#writes + 1] = position(first, column) .. edge("╔", label, "╗", layout.match_width)
             if not previous.matches[match] then

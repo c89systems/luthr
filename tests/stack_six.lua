@@ -153,10 +153,13 @@ game = Game.new(3)
 local active = assert(game:spawn(5))
 local snapshot = View.snapshot(game, 5, active, game:landing(5, active))
 assert(#snapshot.colors == Game.width * Game.height)
-local too_small, min_columns, min_rows = View.layout(Game, 147, 53)
-assert(not too_small and min_columns == 148 and min_rows == 53)
-assert(not View.layout(Game, 148, 52))
+local too_small, min_columns, min_rows = View.layout(Game, 147, 49)
+assert(not too_small and min_columns == 148 and min_rows == 49)
+assert(not View.layout(Game, 174, 48))
+local compact = assert(View.layout(Game, 174, 49))
+assert(compact.compact and compact.height == Game.height + 1 and compact.match_spacing == 0)
 local layout = assert(View.layout(Game, 148, 53))
+assert(not layout.compact)
 local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel == 24)
 assert(visible(table.concat(panel)):find("·", 1, true))
@@ -181,7 +184,7 @@ do
     local screen <close> = View.terminal(output, layout, Game)
     local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
     local previous = {matches = {}}
-    local display = {mode = "LUTHR WORKER THREADS", winners = {}, completed = 0, latency = 6500, now = 1}
+    local display = {mode = "LUA COOPERATIVE COROUTINES", winners = {}, completed = 0, latency = 6500, now = 1}
     View.paint(screen, frames, previous, display)
     assert(#writes == 1)
     for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "29;1", "29;79", "53;117"}) do
@@ -190,14 +193,17 @@ do
     for match = 1, 4 do
         assert(writes[1]:find(("MATCH %02d   /   SCORES TIED"):format(match), 1, true))
     end
-    assert(writes[1]:find("SIMULATED TCP LAG", 1, true))
+    assert(writes[1]:find("NETWORK STALL SIMULATION ON", 1, true))
     View.paint(screen, frames, previous, display)
     assert(#writes == 1, "unchanged panels were repainted")
 
     frames[1] = View.snapshot(game)
     frames[1].waiting_since, frames[1].lag = 1, true
     View.paint(screen, frames, previous, display)
-    assert(writes[2]:find("M01 P1 REPLY PENDING", 1, true))
+    local alert = "\27[1;5;91m[ SIMULATED NETWORK STALL ]\27[0m\27[1;91m"
+    local target = "  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
+    assert(writes[2]:find("\27[1;1H\27[2K" .. alert .. target .. "\27[0m", 1, true))
+    assert(#visible(writes[2]:match("^\27%[1;1H\27%[2K(.-)\27%[%d+;%d+H")) <= 148)
     assert(writes[2]:find("NETWORK WAIT", 1, true))
     display.now = 1.4
     View.paint(screen, frames, previous, display)
@@ -207,9 +213,25 @@ do
     frames[1] = snapshot
     View.paint(screen, frames, previous, display)
     assert(writes[4]:find("\27[48;5;234m", 1, true))
+    assert(writes[4]:find("NETWORK STALL SIMULATION ON", 1, true))
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
 assert(writes[5]:find("\27[?1049l", 1, true))
+do
+    local screen <close> = View.terminal(output, compact, Game)
+    local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
+    View.paint(screen, frames, {matches = {}}, {
+        mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
+    })
+    local frame = writes[6]
+    assert(frame:find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
+    for _, position in ipairs({"2;1", "2;79", "25;117", "26;1", "26;79", "49;117"}) do
+        assert(frame:find("\27[" .. position .. "H", 1, true))
+    end
+    for row in frame:gmatch("\27%[(%d+);%d+H") do
+        assert(tonumber(row) <= 49)
+    end
+end
 
 assert(Game.winner(nil, nil) == nil)
 assert(Game.winner(1, nil) == 2)
