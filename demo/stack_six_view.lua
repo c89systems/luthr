@@ -151,6 +151,7 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
         rows[#rows + 1] = border .. "│" .. (accent or reset) .. text
             .. string.rep(" ", width - 2 - #text) .. reset .. border .. "│" .. reset
     end
+    if display.threaded then line("1 shared Lua VM", highlight) end
     line(("UI frames %d"):format(display.heartbeat))
     if stats then
         line("M:N TASKS / THREADS")
