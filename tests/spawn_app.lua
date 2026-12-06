@@ -77,6 +77,44 @@ local function channels()
     collectgarbage("collect")
 end
 
+local function parked_gc()
+    local snapshot = require("luthr.tasks").snapshot
+    local count = 256
+    for _, collector in ipairs({"incremental", "generational"}) do
+        collectgarbage(collector)
+        local ready, output = channel(count), channel(count)
+        local release = {channel(), channel()}
+        for i = 1, count do
+            spawn(function()
+                local payload = {{id = i}, {id = i * 2}}
+                ready:send(true)
+                local _, open = release[i % 2 + 1]:recv()
+                assert(not open and payload[2].id == 2 * payload[1].id)
+                output:send(payload[1].id)
+            end)
+        end
+        for _ = 1, count do assert(ready:recv()) end
+        while true do
+            local state = snapshot()
+            if state.tasks == count and state.runnable == 0 and state.running == 0 then break end
+            os.sleep(1)
+        end
+        collectgarbage("collect")
+
+        -- Allow one group to finish while another collection keeps the other roots live.
+        release[1]:close()
+        collectgarbage("collect")
+        release[2]:close()
+        local seen = {}
+        for _ = 1, count do
+            local id = output:recv()
+            assert(id >= 1 and id <= count and not seen[id])
+            seen[id] = true
+        end
+        while snapshot().tasks ~= 0 do os.sleep(1) end
+    end
+end
+
 local function commands()
     local release = scratch .. ".release"
     os.remove(release)
@@ -169,6 +207,8 @@ elseif mode == "commands" then
     commands()
 elseif mode == "worker_growth" then
     worker_growth()
+elseif mode == "parked_gc" then
+    parked_gc()
 elseif mode == "start" then
     trigger, completed = channel(), channel()
     spawn(function() completed:send(trigger:recv()) end)

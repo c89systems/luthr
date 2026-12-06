@@ -14,6 +14,8 @@ enum { LUA_TASK_UNUSED, LUA_TASK_ADMITTED, LUA_TASK_RUNNING, LUA_TASK_RETURNED,
 typedef struct LuaTaskRoot {
   struct LuaTaskRoot *next;
   struct LuaTaskRoot **link;
+  struct LuaTaskRoot *seal_next;  /* pending full-GC requests, world.mutex */
+  struct LuaTaskRoot **seal_link;
   struct global_State *global;
   lua_State *thread;
   LuaExecution *execution;

@@ -432,10 +432,17 @@ void luaC_sealtasks (lua_State *L) {
 
 void luaC_retireseal (lua_State *L) {
   global_State *g = G(L);
+  LuaTaskRoot *task;
   if (__atomic_load_n(&L->task_seal_requested, __ATOMIC_RELAXED) == 0) return;
+  task = L->task_owner;
+  lua_assert(task != NULL && task->seal_link != NULL);
+  if (g->seal_cursor == task) g->seal_cursor = task->seal_next;
+  *task->seal_link = task->seal_next;
+  if (task->seal_next != NULL) task->seal_next->seal_link = task->seal_link;
+  task->seal_next = NULL;
+  task->seal_link = NULL;
   __atomic_store_n(&L->task_seal_requested, 0, __ATOMIC_RELAXED);
-  lua_assert(g->seals_pending != 0);
-  if (--g->seals_pending == 0)
+  if (g->seal_pending == NULL)
     luaQ_wake(&g->world.changed, &g->world.waiters);
 }
 
@@ -465,47 +472,55 @@ void __attribute__((cold)) luaC_preparefull (lua_State *L) {
   LuaTaskRoot *task;
   lua_assert(luaW_ownsheap(L) && L->world_depth == 0);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  lua_assert(g->seals_pending == 0);
+  lua_assert(g->seal_pending == NULL && g->seal_cursor == NULL);
   __atomic_fetch_or(&world->control, LUA_WORLD_SEAL_NURSERIES, __ATOMIC_SEQ_CST);
   for (task = g->tasks; task != NULL; task = task->next) {
     lua_State *thread = task->thread;
     if (thread->task_owner == task) {
+      task->seal_next = g->seal_pending;
+      task->seal_link = &g->seal_pending;
+      if (task->seal_next != NULL) task->seal_next->seal_link = &task->seal_next;
+      g->seal_pending = task;
       __atomic_store_n(&thread->task_seal_requested, 1, __ATOMIC_RELEASE);
-      g->seals_pending++;
     }
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   luaC_pollseal(L);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  while (g->seals_pending != 0) {
-    lua_State *idle[8];
-    unsigned count = 0, i;
-    for (task = g->tasks; task != NULL; task = task->next) {
-      lua_State *thread = task->thread;
-      int reservation;
-      if (__atomic_load_n(&thread->task_seal_requested, __ATOMIC_RELAXED) == 0)
-        continue;
-      reservation = __atomic_load_n(&thread->root_waiting, __ATOMIC_RELAXED)
-        ? 2 : luaX_tryreserve(thread);
-      if (reservation == 2) {
-        sealtask(L, thread);
-        luaC_retireseal(thread);
-        break;  /* bound the work under the world mutex */
+  while (g->seal_pending != NULL) {
+    int released = 0;
+    g->seal_cursor = g->seal_pending;
+    while (g->seal_cursor != NULL) {
+      lua_State *idle[8];
+      unsigned count = 0, i;
+      while ((task = g->seal_cursor) != NULL) {
+        lua_State *thread = task->thread;
+        int reservation = __atomic_load_n(&thread->root_waiting, __ATOMIC_RELAXED)
+          ? 2 : luaX_tryreserve(thread);
+        g->seal_cursor = task->seal_next;
+        if (reservation == 2) {
+          sealtask(L, thread);
+          luaC_retireseal(thread);
+          break;  /* bound the work under the world mutex */
+        }
+        if (reservation == 1) {
+          idle[count++] = thread;
+          if (count == sizeof(idle) / sizeof(idle[0])) break;
+        }
       }
-      if (reservation == 1) {
-        idle[count++] = thread;
-        if (count == sizeof(idle) / sizeof(idle[0])) break;
+      if (count != 0 || task != NULL) {
+        luaX_checksync(pthread_mutex_unlock(&world->mutex));
+        for (i = 0; i < count; i++) {
+          sealowned(L, idle[i]);
+          luaX_endreserve(idle[i], 1);
+        }
+        luaX_checksync(pthread_mutex_lock(&world->mutex));
+        released = 1;
       }
     }
-    if (count != 0 || task != NULL) {
-      luaX_checksync(pthread_mutex_unlock(&world->mutex));
-      for (i = 0; i < count; i++) {
-        sealowned(L, idle[i]);
-        luaX_endreserve(idle[i], 1);
-      }
-      luaX_checksync(pthread_mutex_lock(&world->mutex));
-    }
-    else if (g->seals_pending != 0) {
+    /* A skipped owner may have withdrawn while the mutex was released.
+    ** Retry only outstanding requests before sleeping on a stable pass. */
+    if (!released && g->seal_pending != NULL) {
       L->native_depth++;
       luaW_deactivate(L);
       luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);

@@ -65,7 +65,7 @@ int luaW_init (global_State *g) {
 #endif
   world->entry_waiting = 0;
   world->stop_slots = 0;
-  g->seals_pending = 0;
+  g->seal_pending = g->seal_cursor = NULL;
   world->rendezvous_cursor = NULL;
   world->heap_depth = 0;
   world->heap_owner.token = world->collector.token = NULL;
@@ -144,7 +144,7 @@ void luaW_destroy (global_State *g) {
              world->participants == NULL && world->rendezvous_cursor == NULL &&
              !luaW_heapheld(world) && world->waiters == NULL &&
              world->resume_waiters == NULL && world->rendezvous_waiters == NULL &&
-             g->seals_pending == 0 &&
+             g->seal_pending == NULL && g->seal_cursor == NULL &&
              !(luaW_control(world) & (LUA_WORLD_ARM_TRACE | LUA_WORLD_SEAL_NURSERIES)) &&
              g->phase_waiters == NULL && g->minor_waiters == NULL &&
              g->trace_waiters == NULL &&

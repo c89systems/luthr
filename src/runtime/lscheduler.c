@@ -1427,13 +1427,18 @@ static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
 }
 
 static void retirespawned (LuaScheduler *s, LuaScheduledTask *task) {
-  lua_State *host = mainthread(s->global);
+  lua_State *thread = task->root.thread;
   int status, results;
+  /* Hand the registered root over to retirement before collecting the task.
+  ** Carriers must not wait on the host's stack: the host may need them to
+  ** resume other tasks that are entering the world after a GC stop. */
+  __atomic_fetch_add(&thread->operation_roots, 1, __ATOMIC_RELEASE);
   if (luaSC_collect(NULL, task, &status, &results) != LUA_OK) abort();
-  lua_lock(host);
-  luaCP_release(host, task->policy);
-  luaM_freescheduler(host, task, sizeof(*task));
-  lua_unlock(host);
+  lua_lock(thread);
+  luaCP_release(thread, task->policy);
+  luaM_freescheduler(thread, task, sizeof(*task));
+  lua_unlock(thread);
+  __atomic_fetch_sub(&thread->operation_roots, 1, __ATOMIC_RELEASE);
   lock(s);
   s->detached--;
   notify(s);

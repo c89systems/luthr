@@ -470,7 +470,7 @@ struct lua_State {
   struct LuaCoroutineScope *operation;  /* atomic claim on the target */
   struct LuaTaskRoot *task_owner;  /* persistent scheduled-task reservation */
   unsigned owned_operations;  /* atomic outgoing scopes */
-  unsigned operation_roots;  /* atomic incoming scopes, including recovery */
+  unsigned operation_roots;  /* atomic coroutine-operation and retirement roots */
   unsigned resume_active;
   unsigned close_active;  /* nesting depth, including recursive self-close */
   LuaStackGate stack_gate;
@@ -708,7 +708,8 @@ typedef struct global_State {
   l_mem GCmajorminor;  /* auxiliary counter to control major-minor shifts */
   stringtable strt[LUA_STRING_SHARDS];  /* independently owned intern partitions */
   unsigned shrink_strings;  /* atomic request from a retiring intern shard */
-  unsigned seals_pending;  /* world.mutex, acknowledgements before full GC */
+  struct LuaTaskRoot *seal_pending;  /* world.mutex, awaiting acknowledgement */
+  struct LuaTaskRoot *seal_cursor;  /* world.mutex, unchecked pending suffix */
   TValue l_registry;
   uint64_t registry_sequence;
   TValue nilvalue;  /* a nil value */
