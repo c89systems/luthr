@@ -7,8 +7,8 @@ A staged SDK includes the commands under `bin/`. The examples below assume
 that directory is on `PATH`. [Build and install](building.md)
 
 The interpreter opens the Lua standard libraries and runs the requested
-chunk. Scripts can load `luthr.tasks` to run Lua functions on Luthr workers.
-Embedding hosts can submit coroutines through the C SDK.
+chunk. `coroutine.spawn` and `coroutine.channel` are available in the
+CLI and in embedded VMs that open the coroutine library.
 [Embedding and execution policy](embedding-policy.md)
 
 ## Run a script
@@ -66,7 +66,44 @@ taking precedence. For example, `LUA_PATH='./modules/?.lua;;'` searches
 startup file or code and uses the built-in module paths. Native modules use
 the Lua 5.5 C API and must match the runtime's target and ABI.
 
-## Parallel tasks
+## Spawn and channels
+
+```lua
+local output = coroutine.channel(2)
+
+coroutine.spawn(function()
+  local pipe <close> = assert(io.popen("printf 'hello from a shell child\\n'"))
+  output:send(assert(pipe:read("l")))
+  output:close()
+end)
+
+while true do
+  local message, received = output:recv()
+  if not received then break end
+  print(message)
+end
+```
+
+`coroutine.spawn(fn, ...)` schedules an independent call in the same VM.
+Returning from a Lua call leaves its spawned work alive. Closing the VM
+cancels remaining work and retires active native calls before freeing the
+VM. Uncaught errors from spawned functions are reported through Lua's
+warning facility. Lua's ordinary coroutine operations retain their
+synchronous yield and resume semantics.
+
+`coroutine.channel([capacity])` creates a FIFO for Lua values. A capacity of
+zero pairs sends and receives directly. A positive capacity counts queued
+values. `send(value)` waits for space or a receiver. `recv()` returns the
+value and `true`, or `nil, false` after `close()` and drain. A table received
+through a channel is shared by reference.
+
+Inside spawned work, `os.execute` and `io.popen` use runtime-owned POSIX
+process groups. Shutdown stops the shell and descendants that stay in its
+group. Luthr reaps the direct child and preserves shell exit status.
+`os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
+VM shutdown.
+
+## Explicit task groups
 
 ```lua
 local tasks = require("luthr.tasks")
@@ -90,9 +127,10 @@ tasks.run({
 `tasks.run(functions[, workers])` starts a group of zero-argument functions
 in separate coroutines in the same VM. Call it from the CLI's main Lua
 thread. Omit `workers` or pass `0` to use the detected CPU capacity. The
-call returns after every task exits and discards task return values. An
-error cancels the group and is raised on the caller after cleanup. Ctrl-C
-requests cancellation at runtime boundaries.
+call returns after every submitted function exits and discards its return
+values. Work started by `coroutine.spawn` belongs to the VM and can outlive
+the group. An error in a submitted function cancels the group and is raised
+on the caller after cleanup. Ctrl-C requests cancellation at runtime boundaries.
 
 `tasks.pipe([capacity])` creates a bounded FIFO with 1 to 64 chunk slots
 and defaults to one. Each chunk is a string of up to 1024 bytes. `send`

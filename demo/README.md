@@ -13,14 +13,12 @@ make build CONFIG=release
 build/release/luthr demo/stack_six.lua
 ```
 
-Ctrl-C restores the terminal. Use `--workers 4` to request four worker
-slots, `--seed 42` to repeat the moves, or `--pieces 40` to run a finite
-session and print the final scores. `--tick-ms` controls animation speed.
-Run with `--help` for the full options.
+Ctrl-C restores the terminal. `--seed 42` repeats the moves and `--pieces 40`
+prints the scores after a finite session. Use `--block-board 1` to hold
+board 1 in a three-second shell read after its twelfth drop. Watch the other
+boards continue during `WAITING FOR I/O`. `--tick-ms` sets animation speed.
 
-The program starts 13 Lua tasks in one VM. Each board has a player and a
-renderer, and the compositor paints their latest frames. Bounded Luthr
-pipes deliver board snapshots. The header shows the configured worker
-slots and the highest sampled occupancy during the run. With multiple
-worker slots, Luthr can execute the Lua placement searches simultaneously
-on separate OS threads. [Lua task API](../docs/cli.md#parallel-tasks)
+Each board has a player and renderer started with `coroutine.spawn`. Buffered
+channels carry board snapshots as Lua tables. The main script composites
+the latest frames and writes them to the terminal. Luthr schedules the
+players and renderers across OS threads in a single VM. [Spawn and channels](../docs/cli.md#spawn-and-channels)

@@ -648,6 +648,7 @@ typedef struct global_State {
   LuaTableWriter table_writers[LUA_TABLE_WRITERS];
   pthread_mutex_t hash_wait_mutex[LUA_HASH_WAIT_SHARDS];
   struct LuaScheduler *scheduler;
+  struct LuaProcess *spawn_processes;  /* world.mutex; unreaped owned commands */
   struct LuaAllocPage *allocation_pages[LUA_ALLOC_POOLS];  /* pool mutex */
   struct LuaAllocPage *allocation_dirty;  /* atomic changed-page queue */
   struct LuaAllocPage *allocation_pending;  /* mutex-claimed finite page job */
@@ -664,6 +665,7 @@ typedef struct global_State {
   lua_Hook managed_hook;  /* runtime-owned accounting dispatcher, if any */
   struct LuaCallback *callbacks;  /* registered native roots, metadata-owned */
   struct Table *pipe_meta;  /* immutable shared chunk-pipe metatable */
+  struct Table *channel_meta;  /* immutable shared value-channel metatable */
   LuaObjectLock metatable_access[LUA_NUMTYPES];
   LuaObjectLock registry_access;
   LuaObjectLock warning_access;

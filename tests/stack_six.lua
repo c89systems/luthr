@@ -106,10 +106,10 @@ local function visible(row)
 end
 game = Game.new(3)
 local move = assert(game:choose(5))
-local chunk = View.snapshot(game, 2, 5, move, 1)
-assert(#chunk <= 1024)
-local panel = View.panel(Game, 1, chunk)
-assert(panel.peak == 2 and #panel.rows == 24)
+local snapshot = View.snapshot(game, 5, move, 1)
+assert(#snapshot.colors == Game.width * Game.height)
+local panel = View.panel(Game, 1, snapshot)
+assert(#panel.rows == 24)
 assert(visible(table.concat(panel.rows)):find("·", 1, true))
 for _, row in ipairs(panel.rows) do
     assert(utf8.len(visible(row)) == 32)
@@ -124,12 +124,12 @@ do
     local screen <close> = View.terminal(output)
     local frames = {panel, panel, panel, panel, panel, panel}
     local previous = {}
-    View.paint(screen, frames, previous, 2, 2)
+    View.paint(screen, frames, previous)
     assert(#writes == 1)
     for _, position in ipairs({"2;1", "2;35", "2;69", "27;1", "27;35", "27;69", "50;69"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
     end
-    View.paint(screen, frames, previous, 2, 2)
+    View.paint(screen, frames, previous)
     assert(#writes == 1, "unchanged panels were repainted")
 end
 assert(writes[1]:find("\27[?1049h", 1, true))

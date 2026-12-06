@@ -8,6 +8,7 @@
 #include <lmem.h>
 #include <lpipe.h>
 #include <lscheduler.h>
+#include <lspawn.h>
 #include <luthr/tasks.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,9 +131,35 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   if (config != NULL)
     requested = *config;
+  selected.quantum_polls = requested.quantum_instructions
+                               ? (requested.quantum_instructions - 1) / 1024 + 1
+                               : 0;
   L = mainthread(G(L));
   if (luaTK_admissionclosed(G(L)))
     return LUTHR_LUA_RUNTIME_ERR_STATE;
+  {
+    LuaScheduler *existing =
+        __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+    if (existing != NULL && existing->vm_owned) {
+      LuaSchedulerConfig *current = &existing->config;
+      if ((!requested.parallelism || requested.parallelism == current->slots) &&
+          (!requested.native_limit ||
+           requested.native_limit == current->native_limit) &&
+          (!requested.carrier_limit ||
+           requested.carrier_limit == current->carriers) &&
+          (!requested.callback_limit ||
+           requested.callback_limit == current->callback_limit) &&
+          (!selected.quantum_polls ||
+           selected.quantum_polls == current->quantum_polls)) {
+        existing->vm_owned = 0;
+        *out = (luthr_lua_scheduler *)existing;
+        return LUTHR_LUA_RUNTIME_OK;
+      }
+      if (luthr_lua_scheduler_free((luthr_lua_scheduler *)existing) !=
+          LUTHR_LUA_RUNTIME_OK)
+        return LUTHR_LUA_RUNTIME_BUSY;
+    }
+  }
   scheduler = allocate(L, sizeof(*scheduler));
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
@@ -162,9 +189,6 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
                           : selected.slots + selected.native_limit;
   selected.callback_limit =
       requested.callback_limit ? requested.callback_limit : selected.slots;
-  selected.quantum_polls = requested.quantum_instructions
-                               ? (requested.quantum_instructions - 1) / 1024 + 1
-                               : 0;
   if (open_completion(scheduler->completion) != 0) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
@@ -184,6 +208,38 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     luthr_policy_set_factory(L, default_policy, NULL);
   *out = scheduler;
   return LUTHR_LUA_RUNTIME_OK;
+}
+
+int luaSP_spawn(lua_State *L, lua_State *child, int nargs) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  if (engine == NULL) {
+    luthr_lua_scheduler *scheduler;
+    luthr_lua_runtime_status status =
+        luthr_lua_scheduler_new(L, NULL, &scheduler);
+    if (status != LUTHR_LUA_RUNTIME_OK)
+      return status == LUTHR_LUA_RUNTIME_ERR_ALLOC ? ENOMEM : ESHUTDOWN;
+    engine = &scheduler->engine;
+    engine->vm_owned = 1;
+  }
+  return luaSC_spawn(L, engine, child, nargs);
+}
+
+int luaSP_hostbusy(lua_State *L) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  LuaExecution *execution = luaQ_current();
+  return engine != NULL &&
+         (!engine->vm_owned ||
+          (execution != NULL && execution->scheduler == engine));
+}
+
+void luaSP_close(lua_State *L) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  if (engine != NULL && engine->vm_owned) {
+    luthr_lua_scheduler *scheduler = (luthr_lua_scheduler *)engine;
+    luaSC_shutdown(engine);
+    if (luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
+      abort();
+  }
 }
 
 int luthr_lua_scheduler_fd(const luthr_lua_scheduler *scheduler) {
@@ -229,11 +285,22 @@ luthr_lua_scheduler_free(luthr_lua_scheduler *scheduler) {
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   if (scheduler->handles != 0 || scheduler->registrations != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
+  luaSC_drainspawned(&scheduler->engine);
   L = scheduler->host;
   if (luaSC_destroy(L, &scheduler->engine) != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
   close_completion(scheduler->completion);
   release(L, scheduler, sizeof(*scheduler));
+  return LUTHR_LUA_RUNTIME_OK;
+}
+
+luthr_lua_runtime_status
+luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *scheduler) {
+  if (scheduler == NULL || luaQ_current() != NULL)
+    return LUTHR_LUA_RUNTIME_ERR_ARG;
+  if (scheduler->handles != 0 || scheduler->registrations != 0)
+    return LUTHR_LUA_RUNTIME_BUSY;
+  scheduler->engine.vm_owned = 1;
   return LUTHR_LUA_RUNTIME_OK;
 }
 luthr_lua_runtime_status
@@ -256,7 +323,7 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.native_active = luaSC_nativeactive(engine);
   check(pthread_mutex_lock(&engine->mutex));
   snapshot.callbacks_active = engine->callbacks_active;
-  snapshot.tasks = scheduler->handles;
+  snapshot.tasks = scheduler->handles + engine->detached;
   for (task = engine->tasks; task != NULL; task = task->registered_next) {
     if (luaSC_complete(task))
       snapshot.finished++;

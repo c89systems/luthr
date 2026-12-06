@@ -1070,7 +1070,9 @@ static void markglobalroots (global_State *g) {
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   {
     Table *pipe = __atomic_load_n(&g->pipe_meta, __ATOMIC_ACQUIRE);
+    Table *channel = __atomic_load_n(&g->channel_meta, __ATOMIC_ACQUIRE);
     markobjectN(g, pipe);
+    markobjectN(g, channel);
   }
   for (i=0; i < LUA_NUMTYPES; i++) {
     Table *mt = __atomic_load_n(&g->mt[i], __ATOMIC_ACQUIRE);

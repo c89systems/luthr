@@ -56,3 +56,16 @@ assert(not ok and failure == reason)
 assert(parked:stats().waiting_receivers == 0)
 assert(tasks.workers() == 0)
 tasks.run({function() assert(tasks.workers() == 1) end}, 1)
+
+-- A background child is owned by the VM when its explicit task group ends.
+local trigger, reply = coroutine.channel(), coroutine.channel()
+tasks.run({function()
+    coroutine.spawn(function() reply:send(trigger:recv()) end)
+end}, 1)
+trigger:send(42)
+assert(reply:recv() == 42)
+
+local during, after = coroutine.channel(), coroutine.channel()
+coroutine.spawn(function() after:send(during:recv()) end)
+tasks.run({function() during:send(17) end})
+assert(after:recv() == 17)

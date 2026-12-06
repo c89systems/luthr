@@ -107,9 +107,11 @@ struct LuaScheduler {
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
   unsigned submitted;
+  unsigned detached;  /* scheduler mutex; includes completion cleanup */
   unsigned created, next_home;
   unsigned gc_active;  /* scheduler mutex; leave capacity for a phase driver */
   int closed, stopping, ready;
+  int vm_owned;  /* installed lazily by the shared runtime */
   void (*completed)(void *);
   void *completion_context;
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
@@ -121,9 +123,9 @@ l_sinline int luaSC_complete (const LuaScheduledTask *task) {
 
 /* Explicit private limits until final workload sizing. carriers must cover
 ** slots + native_limit. Records are initially zeroed. The VM, engine and task
-** records outlive every entered call. Init/submit/destroy are host operations,
-** outside managed executions and with no state gate held. Native calls keep
-** their physical stack; queued tasks never own a carrier. */
+** records outlive every entered call. Init and destroy are host operations.
+** Managed callers can submit detached work to their own engine. Native calls
+** keep their physical stack; queued tasks never own a carrier. */
 LUAI_FUNC int luaSC_init (lua_State *, LuaScheduler *, const LuaSchedulerConfig *);
 LUAI_FUNC unsigned luaSC_nativeactive (const LuaScheduler *);
 LUAI_FUNC void luaSC_entermanaged (LuaExecution *);
@@ -137,6 +139,8 @@ LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
 LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
+LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int);
+LUAI_FUNC void luaSC_drainspawned (LuaScheduler *);
 /* Completion is acknowledged only after the final outgoing context is saved.
 ** Waiting doesn't join an opaque native activation or discard its outcome. */
 LUAI_FUNC void luaSC_wait (LuaScheduledTask *);

@@ -9,6 +9,7 @@
 #include <lauxlib.h>
 #include <lcontrol.h>
 #include <lexec.h>
+#include <lspawn.h>
 #include <lua.h>
 #include <lualib.h>
 
@@ -1184,8 +1185,7 @@ void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
 
   if (runtime == NULL || in_trace(runtime) ||
       policy_load(runtime->active_calls) != 0 ||
-      (runtime->state != NULL && __atomic_load_n(&G(runtime->state)->scheduler,
-                                                 __ATOMIC_ACQUIRE) != NULL)) {
+      (runtime->state != NULL && luaSP_hostbusy(runtime->state))) {
     return;
   }
   allocator = runtime->allocator;
@@ -1195,6 +1195,7 @@ void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
     LuaPolicy *policy;
     LuaPolicyScope scope;
     luthr_lua_task_options options;
+    luaSP_close(runtime->state);
     runtime_options(runtime, NULL, &options);
     policy = runtime->destruction_policy;
     luthr_policy_reset(policy, &options);

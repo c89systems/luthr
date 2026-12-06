@@ -40,6 +40,8 @@
 #include "llex.h"
 #include "lmem.h"
 #include "lmempage.h"
+#include "lscheduler.h"
+#include "lspawn.h"
 #include "lstate.h"
 #include "ltablestorage.h"
 #include "lstring.h"
@@ -768,6 +770,8 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->managed_hook = NULL;
   g->callbacks = NULL;
   g->pipe_meta = NULL;
+  g->channel_meta = NULL;
+  g->spawn_processes = NULL;
   memset(g->package_keys, 0, sizeof(g->package_keys));
   memset(g->date_keys, 0, sizeof(g->date_keys));
   memset(g->date_fields, 0, sizeof(g->date_fields));
@@ -852,6 +856,8 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
 
 LUA_API void lua_close (lua_State *L) {
   L = mainthread(G(L));  /* only the main thread can be closed */
+  luaSP_close(L);
+  luaTK_shutdown(G(L));  /* Finalizers cannot start new background work. */
   lua_lock(L);
   lua_assert(G(L)->scheduler == NULL);  /* retire carriers before the VM */
   close_state(L, 1);

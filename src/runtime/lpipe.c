@@ -1,9 +1,10 @@
-/* Bounded, task-aware chunk transport. See Copyright Notice in lua.h */
+/* Bounded, task-aware pipes and value channels. See Copyright Notice in lua.h */
 #define lpipe_c
 #define LUA_CORE
 #include "lprefix.h"
 
 #include <string.h>
+#include <limits.h>
 #include "lapi.h"
 #include "laccess.h"
 #include "lauxlib.h"
@@ -14,6 +15,10 @@
 #include "ltask.h"
 
 static const char identity;
+typedef struct Delivery {
+  int received;
+} Delivery;
+
 typedef struct Pipe {
   const void *identity;
   pthread_mutex_t mutex;
@@ -22,7 +27,8 @@ typedef struct Pipe {
   unsigned capacity, head, count, calls, sending, receiving;
   size_t bytes, peak;
   lua_Unsigned sent, received;
-  int ready, closed, finalizing;
+  Delivery *pending;  /* sender's live stack record during a rendezvous */
+  int ready, closed, finalizing, values, rendezvous;
 } Pipe;
 
 typedef struct Access {
@@ -34,30 +40,34 @@ typedef struct Access {
 /* Object and metadata ownership precede the physical transport mutex. No Lua
 ** API, allocation or scheduler park runs while that mutex remains acquired. */
 static Pipe *enter (lua_State *L, Access *access, Udata *owner) {
+  Table *pipe, *channel;
   lua_lock(L);
   if (owner == NULL) {
     if (L->top.p <= L->ci->func.p + 1 ||
         !ttisfulluserdata(s2v(L->ci->func.p + 1))) {
       lua_unlock(L);
-      luaL_argerror(L, 1, "chunk pipe expected");
+      luaL_argerror(L, 1, "pipe or channel expected");
     }
     owner = uvalue(s2v(L->ci->func.p + 1));
   }
   luaA_begin(L, obj2gco(owner), &access->object);
-  if (owner->metatable != __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE) ||
-      owner->len != sizeof(Pipe) ||
-      owner->nuvalue == 0 || owner->nuvalue > LUA_PIPE_SLOTS_MAX) {
+  pipe = __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE);
+  channel = __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE);
+  if (owner->metatable == NULL ||
+      (owner->metatable != pipe && owner->metatable != channel) ||
+      owner->len != sizeof(Pipe) || owner->nuvalue == 0) {
     luaA_end(L, &access->object);
     lua_unlock(L);
-    luaL_argerror(L, 1, "chunk pipe expected");
+    luaL_argerror(L, 1, "pipe or channel expected");
   }
   access->owner = owner;
   access->pipe = cast(Pipe *, getudatamem(owner));
   if (access->pipe->identity != &identity ||
-      access->pipe->capacity != owner->nuvalue) {
+      access->pipe->capacity != owner->nuvalue ||
+      access->pipe->values != (owner->metatable == channel)) {
     luaA_end(L, &access->object);
     lua_unlock(L);
-    luaL_argerror(L, 1, "chunk pipe expected");
+    luaL_argerror(L, 1, "pipe or channel expected");
   }
   if (access->pipe->ready)
     luaX_checksync(pthread_mutex_lock(&access->pipe->mutex));
@@ -79,6 +89,7 @@ static void discard (lua_State *L, Access *access) {
   }
   access->pipe->head = access->pipe->count = 0;
   access->pipe->bytes = 0;
+  access->pipe->pending = NULL;
 }
 
 /* The object lock prevents new admission between the last lease and mutex
@@ -97,7 +108,8 @@ static void retire (lua_State *L, Access *access) {
   leave(L, access);
 }
 
-static int waitforchange (lua_State *L, Access *access, unsigned *waiting) {
+static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
+                          const Delivery *delivery) {
   Pipe *pipe = access->pipe;
   LuaWorldScope scope;
   int sending = waiting == &pipe->sending;
@@ -112,7 +124,8 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting) {
   luaX_checksync(pthread_mutex_lock(&pipe->mutex));
   /* A peer can make progress before we register a waiter. Recheck the
   ** predicate under the same mutex so its wake cannot be lost. */
-  if (!pipe->closed && (sending ? pipe->count == pipe->capacity : pipe->count == 0))
+  if (!pipe->closed && (delivery != NULL ? !delivery->received :
+      sending ? pipe->count == pipe->capacity : pipe->count == 0))
     stopped = luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters);
   (*waiting)--;
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
@@ -120,29 +133,40 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting) {
   return stopped;
 }
 
-static int sendchunk (lua_State *L) {
-  size_t size;
+static int send (lua_State *L, int values) {
+  size_t size = 0;
   Access access;
   Udata *owner;
   Pipe *pipe;
-  luaL_checklstring(L, 2, &size);
-  luaL_argcheck(L, size <= LUA_PIPE_CHUNK_MAX, 2, "chunk exceeds 1024 bytes");
+  if (values) {
+    luaL_checkany(L, 2);
+    lua_lock(L);
+    luaA_sharevalue(L, s2v(L->ci->func.p + 2));
+    lua_unlock(L);
+  }
+  else {
+    luaL_checklstring(L, 2, &size);
+    luaL_argcheck(L, size <= LUA_PIPE_CHUNK_MAX, 2, "chunk exceeds 1024 bytes");
+  }
   pipe = enter(L, &access, NULL);
   owner = access.owner;
-  if (!pipe->ready) {
+  if (!pipe->ready || pipe->values != values) {
+    int mismatch = pipe->values != values;
     leave(L, &access);
-    return luaL_error(L, "pipe is closed");
+    return luaL_error(L, mismatch ? "wrong transport for send" : "send on closed pipe or channel");
   }
   pipe->calls++;
   for (;;) {
     if (pipe->closed) {
       retire(L, &access);
-      return luaL_error(L, "pipe is closed");
+      return luaL_error(L, values ? "send on closed channel" : "pipe is closed");
     }
     if (pipe->count < pipe->capacity) {
       const TValue *chunk = s2v(L->ci->func.p + 2);
       unsigned slot = (pipe->head + pipe->count) % pipe->capacity;
-      lua_assert(ttisstring(chunk) && tsslen(tsvalue(chunk)) == size);
+      Delivery delivery = {0};
+      int stopped = 0;
+      lua_assert(values || (ttisstring(chunk) && tsslen(tsvalue(chunk)) == size));
       luaC_prewrite(L, &owner->uv[slot].uv, chunk);
       luaA_store(L, &owner->uv[slot].uv, chunk);
       luaC_barrier(L, owner, chunk);
@@ -150,12 +174,28 @@ static int sendchunk (lua_State *L) {
       pipe->bytes += size;
       if (pipe->peak < pipe->bytes) pipe->peak = pipe->bytes;
       pipe->sent += size;
+      if (pipe->rendezvous) pipe->pending = &delivery;
       luaQ_wake(&pipe->changed, &pipe->waiters);
-      retire(L, &access);
+      while (pipe->rendezvous && !delivery.received && !pipe->closed) {
+        stopped = waitforchange(L, &access, &pipe->sending, &delivery);
+        pipe = enter(L, &access, owner);
+        if (stopped) break;
+      }
+      if (pipe->pending == &delivery) {
+        discard(L, &access);
+        luaQ_wake(&pipe->changed, &pipe->waiters);
+      }
+      {
+        int sent = !pipe->rendezvous || delivery.received;
+        retire(L, &access);
+        if (stopped) { lua_lock(L); luaTK_throwstop(L); }
+        if (!sent) return luaL_error(L, "send on closed channel");
+      }
+      if (values) return 0;
       lua_pushinteger(L, cast(lua_Integer, size));
       return 1;
     }
-    int stopped = waitforchange(L, &access, &pipe->sending);
+    int stopped = waitforchange(L, &access, &pipe->sending, NULL);
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready); /* This operation still owns its admission. */
     if (stopped) {
@@ -165,23 +205,27 @@ static int sendchunk (lua_State *L) {
     }
   }
 }
+static int sendchunk (lua_State *L) { return send(L, 0); }
+static int sendvalue (lua_State *L) { return send(L, 1); }
 
-static int receivechunk (lua_State *L) {
+static int receivemethod (lua_State *L) {
   Access access;
   Pipe *pipe = enter(L, &access, NULL);
+  int values = pipe->values;
   Udata *owner = access.owner;
   if (!pipe->ready) {
     leave(L, &access);
     lua_pushnil(L);
-    return 1;
+    if (values) lua_pushboolean(L, 0);
+    return 1 + values;
   }
   pipe->calls++;
   for (;;) {
     if (pipe->count != 0) {
       TValue *chunk = &owner->uv[pipe->head].uv;
-      size_t size;
-      if (!ttisstring(chunk) || (size = tsslen(tsvalue(chunk))) > LUA_PIPE_CHUNK_MAX ||
-          size > pipe->bytes) {
+      size_t size = 0;
+      if (!values && (!ttisstring(chunk) ||
+          (size = tsslen(tsvalue(chunk))) > LUA_PIPE_CHUNK_MAX || size > pipe->bytes)) {
         discard(L, &access);
         pipe->closed = 1;
         luaQ_wake(&pipe->changed, &pipe->waiters);
@@ -198,16 +242,22 @@ static int receivechunk (lua_State *L) {
       pipe->count--;
       pipe->bytes -= size;
       pipe->received += size;
+      if (pipe->pending != NULL) {
+        pipe->pending->received = 1;
+        pipe->pending = NULL;
+      }
       luaQ_wake(&pipe->changed, &pipe->waiters);
       retire(L, &access);
-      return 1;
+      if (values) lua_pushboolean(L, 1);
+      return 1 + values;
     }
     if (pipe->closed) {
       retire(L, &access);
       lua_pushnil(L);
-      return 1;
+      if (values) lua_pushboolean(L, 0);
+      return 1 + values;
     }
-    int stopped = waitforchange(L, &access, &pipe->receiving);
+    int stopped = waitforchange(L, &access, &pipe->receiving, NULL);
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready);
     if (stopped) {
@@ -222,11 +272,16 @@ static int closepipe (lua_State *L, int finalizing) {
   Access access;
   Pipe *pipe = enter(L, &access, NULL);
   if (pipe->ready) {
+    if (!finalizing && pipe->closed && pipe->values) {
+      leave(L, &access);
+      return luaL_error(L, "close of closed channel");
+    }
     pipe->closed = 1;
     if (finalizing) {
       pipe->finalizing = 1;
       discard(L, &access);
     }
+    else if (pipe->rendezvous) discard(L, &access);
     luaQ_wake(&pipe->changed, &pipe->waiters);
     /* Reuse retirement so explicit finalization and real GC obey one path. */
     pipe->calls++;
@@ -263,10 +318,11 @@ static int stats (lua_State *L) {
   return 1;
 }
 
-static void metatable (lua_State *L) {
+static void metatable (lua_State *L, int values) {
   Table *shared;
+  Table **cache = values ? &G(L)->channel_meta : &G(L)->pipe_meta;
   lua_lock(L);
-  shared = __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE);
+  shared = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
   if (shared != NULL) {
     sethvalue2s(L, L->top.p, shared);
     api_incr_top(L);
@@ -276,40 +332,40 @@ static void metatable (lua_State *L) {
   lua_unlock(L);
   lua_newtable(L);
   lua_pushvalue(L, -1); lua_setfield(L, -2, "__index");
-  luaQ_pushmanaged(L, sendchunk, 0); lua_setfield(L, -2, "send");
-  luaQ_pushmanaged(L, receivechunk, 0); lua_setfield(L, -2, "recv");
+  luaQ_pushmanaged(L, values ? sendvalue : sendchunk, 0); lua_setfield(L, -2, "send");
+  luaQ_pushmanaged(L, receivemethod, 0); lua_setfield(L, -2, "recv");
   luaQ_pushmanaged(L, closemethod, 0); lua_setfield(L, -2, "close");
-  luaQ_pushmanaged(L, stats, 0); lua_setfield(L, -2, "stats");
+  if (!values) { luaQ_pushmanaged(L, stats, 0); lua_setfield(L, -2, "stats"); }
   luaQ_pushmanaged(L, finalize, 0); lua_setfield(L, -2, "__gc");
-  lua_pushliteral(L, "luthr.chunk_pipe"); lua_setfield(L, -2, "__name");
+  lua_pushstring(L, values ? "luthr.channel" : "luthr.chunk_pipe");
+  lua_setfield(L, -2, "__name");
   lua_pushboolean(L, 0); lua_setfield(L, -2, "__metatable");
   lua_lock(L);
   luaA_share(L, obj2gco(hvalue(s2v(L->top.p - 1))));
   shared = NULL;
-  if (!__atomic_compare_exchange_n(&G(L)->pipe_meta, &shared,
+  if (!__atomic_compare_exchange_n(cache, &shared,
         hvalue(s2v(L->top.p - 1)), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     sethvalue2s(L, L->top.p - 1, shared);
   lua_unlock(L);
 }
 
-void luaP_newpipe (lua_State *L, unsigned slots) {
+static void newpipe (lua_State *L, unsigned slots, int values, int rendezvous) {
   Pipe *pipe;
   Udata *owner;
   Table *mt;
   TValue value;
-  if (slots == 0) slots = 1;
-  if (slots > LUA_PIPE_SLOTS_MAX)
-    luaL_error(L, "pipe capacity exceeds 64 chunks");
   if (!lua_checkstack(L, 8)) {
     lua_lock(L);
     luaM_error(L);
   }
-  metatable(L);
+  metatable(L, values);
   mt = cast(Table *, lua_topointer(L, -1));
   pipe = cast(Pipe *, lua_newuserdatauv(L, sizeof(Pipe), slots));
   memset(pipe, 0, sizeof(*pipe));
   pipe->identity = &identity;
   pipe->capacity = slots;
+  pipe->values = values;
+  pipe->rendezvous = rendezvous;
   if (pthread_mutex_init(&pipe->mutex, NULL) != 0) {
     lua_lock(L); luaM_error(L);
   }
@@ -325,4 +381,18 @@ void luaP_newpipe (lua_State *L, unsigned slots) {
   setobjs2s(L, L->top.p - 2, L->top.p - 1);
   L->top.p--;
   lua_unlock(L);
+}
+
+void luaP_newpipe (lua_State *L, unsigned slots) {
+  if (slots > LUA_PIPE_SLOTS_MAX)
+    luaL_error(L, "pipe capacity exceeds 64 chunks");
+  newpipe(L, slots != 0 ? slots : 1, 0, 0);
+}
+
+int luaP_newchannel (lua_State *L) {
+  lua_Integer capacity = luaL_optinteger(L, 1, 0);
+  luaL_argcheck(L, capacity >= 0 && capacity <= USHRT_MAX, 1,
+                "channel capacity out of range");
+  newpipe(L, capacity != 0 ? cast_uint(capacity) : 1, 1, capacity == 0);
+  return 1;
 }

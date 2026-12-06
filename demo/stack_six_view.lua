@@ -1,5 +1,4 @@
 local View = {}
-local format = "<I4I4I4I4BBBBBB"
 local ansi = "\27["
 local reset = ansi .. "0m"
 local border = ansi .. "38;5;244m"
@@ -15,10 +14,10 @@ for i, color in ipairs(palette) do
     styles[i + #palette] = background .. ansi .. "38;5;16m · "
 end
 
-function View.snapshot(game, peak, piece, move, y)
-    return string.pack(format, game.moves, game.lines, game.score, game.resets,
-        peak, piece or 0, move and move.rotation or 0, move and move.x or 0,
-        y or 0, move and move.y or 0) .. table.concat(game.colors)
+function View.snapshot(game, piece, move, y, waiting)
+    return {moves = game.moves, lines = game.lines, score = game.score,
+        resets = game.resets, piece = piece, move = move, y = y,
+        waiting = waiting, colors = table.concat(game.colors)}
 end
 
 local function edge(left, title, right, width)
@@ -32,19 +31,19 @@ local function contains(turn, dx, dy)
 end
 
 function View.panel(game, id, snapshot)
-    local moves, lines, score, resets, peak, piece, rotation, x, y, landing, offset =
-        string.unpack(format, snapshot)
-    local turn = piece > 0 and game.pieces[piece][rotation]
+    local moves, lines, score, resets = snapshot.moves, snapshot.lines, snapshot.score, snapshot.resets
+    local piece, move, y, offset = snapshot.piece, snapshot.move, snapshot.y, 1
+    local turn = move and game.pieces[piece][move.rotation]
     local width = game.width * 3 + 2
     local rows = {edge("┌", ("%02d   %06d PTS   %04d LN"):format(id,
         math.min(score, 999999), math.min(lines, 9999)), "┐", width)}
     for row = 1, game.height do
         local cells = {border .. "│"}
         for col = 1, game.width do
-            local color = snapshot:byte(offset) - string.byte("0")
-            if turn and contains(turn, col - x, row - y) then
+            local color = snapshot.colors:byte(offset) - string.byte("0")
+            if turn and contains(turn, col - move.x, row - y) then
                 cells[col + 1] = styles[piece + #palette]
-            elseif turn and contains(turn, col - x, row - landing) then
+            elseif turn and contains(turn, col - move.x, row - move.y) then
                 cells[col + 1] = ghost
             else
                 cells[col + 1] = styles[color]
@@ -54,9 +53,10 @@ function View.panel(game, id, snapshot)
         cells[game.width + 2] = reset .. border .. "│" .. reset
         rows[row + 1] = table.concat(cells)
     end
-    rows[game.height + 2] = edge("└", ("%05d DROPS   %03d RESETS"):format(
-        math.min(moves, 99999), math.min(resets, 999)), "┘", width)
-    return {rows = rows, moves = moves, lines = lines, score = score, resets = resets, peak = peak}
+    local footer = snapshot.waiting and "WAITING FOR I/O" or
+        ("%05d DROPS   %03d RESETS"):format(math.min(moves, 99999), math.min(resets, 999))
+    rows[game.height + 2] = edge("└", footer, "┘", width)
+    return {rows = rows, moves = moves, lines = lines, score = score, resets = resets}
 end
 
 function View.terminal(output)
@@ -74,14 +74,13 @@ local function position(row, column)
     return ansi .. row .. ";" .. column .. "H"
 end
 
-function View.paint(terminal, frames, previous, workers, peak)
+function View.paint(terminal, frames, previous)
     local writes = {}
     if not terminal.entered then
         terminal.entered = true
         writes[1] = screen
     end
-    local title = ("STACK SIX    /    13 LUA TASKS    /    %d WORKER SLOT%s    /    %d PEAK ACTIVE")
-        :format(workers, workers == 1 and "" or "S", peak)
+    local title = "STACK SIX    /    6 PLAYERS    /    6 RENDERERS"
     if title ~= previous.title then
         writes[#writes + 1] = position(1, 1) .. ansi .. "2K" .. highlight .. title .. reset
         previous.title = title

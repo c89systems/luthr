@@ -1,0 +1,172 @@
+/* POSIX shell processes owned by the VM. See Copyright Notice in lua.h */
+#define _GNU_SOURCE
+#define lprocess_c
+#define LUA_CORE
+#include "lprefix.h"
+
+#include "lua.h"
+#include "lprocess.h"
+
+#if defined(LUA_USE_POSIX)
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ltask.h"
+
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#define processenvironment (*_NSGetEnviron())
+#else
+extern char **environ;
+#define processenvironment environ
+#endif
+
+int luaPR_managed (void) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task = execution == NULL ? NULL :
+    __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  return task != NULL && task->detached;
+}
+
+static void stop (LuaProcess *process) {
+  /* The unreaped leader reserves the group ID until it is unregistered. */
+  kill(-process->pid, SIGKILL);
+}
+
+void luaPR_stop (global_State *g) {
+  LuaProcess *process;
+  for (process = g->spawn_processes; process != NULL; process = process->next)
+    stop(process);
+}
+
+static int start (lua_State *L, LuaProcess *process, const char *command,
+                  posix_spawn_file_actions_t *actions) {
+  global_State *g = G(L);
+  posix_spawnattr_t attributes;
+  char *args[] = {"sh", "-c", cast(char *, command), NULL};
+  int failure = posix_spawnattr_init(&attributes);
+  if (failure != 0) return failure;
+  failure = posix_spawnattr_setpgroup(&attributes, 0);
+  if (failure == 0)
+    failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+  if (failure == 0)
+    failure = posix_spawn(&process->pid, "/bin/sh", actions, &attributes,
+                          args, processenvironment);
+  posix_spawnattr_destroy(&attributes);
+  if (failure != 0) return failure;
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  process->next = g->spawn_processes;
+  process->link = &g->spawn_processes;
+  if (process->next != NULL) process->next->link = &process->next;
+  g->spawn_processes = process;
+  if (g->task_admission_closed) stop(process);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  return 0;
+}
+
+int luaPR_wait (lua_State *L, LuaProcess *process) {
+  LuaWorld *world = &G(L)->world;
+  siginfo_t info;
+  int observed, failure, status;
+  pid_t waited;
+  do {
+    observed = waitid(P_PID, cast(id_t, process->pid), &info, WEXITED | WNOWAIT);
+  } while (observed < 0 && errno == EINTR);
+  failure = errno;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  *process->link = process->next;
+  if (process->next != NULL) process->next->link = process->link;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  if (observed < 0) { errno = failure; return -1; }
+  do { waited = waitpid(process->pid, &status, 0); }
+  while (waited < 0 && errno == EINTR);
+  return waited < 0 ? -1 : status;
+}
+
+int luaPR_execute (lua_State *L, const char *command) {
+  LuaProcess process;
+  int failure = start(L, &process, command, NULL);
+  if (failure != 0) { errno = failure; return -1; }
+  return luaPR_wait(L, &process);
+}
+
+void luaPR_blockpipe (LuaPipeSignal *signal) {
+  sigset_t set, pending;
+  int saved = errno;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  luaX_checksync(pthread_sigmask(SIG_BLOCK, &set, &signal->previous));
+  signal->restore = !sigismember(&signal->previous, SIGPIPE);
+  if (sigpending(&pending) < 0) abort();
+  signal->pending = sigismember(&pending, SIGPIPE);
+  errno = saved;
+}
+
+void luaPR_restorepipe (const LuaPipeSignal *signal, int broken) {
+  int saved = errno;
+  if (signal->restore) {
+    sigset_t pending;
+    if (broken && saved == EPIPE && !signal->pending) {
+      if (sigpending(&pending) < 0) abort();
+      if (sigismember(&pending, SIGPIPE)) {
+        sigset_t set;
+        int caught;
+        sigemptyset(&set);
+        sigaddset(&set, SIGPIPE);
+        luaX_checksync(sigwait(&set, &caught));
+      }
+    }
+    luaX_checksync(pthread_sigmask(SIG_SETMASK, &signal->previous, NULL));
+  }
+  errno = saved;
+}
+
+FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
+                 const char *mode) {
+  posix_spawn_file_actions_t actions;
+  int descriptors[2], parent, child, target, failure;
+  FILE *stream;
+#if defined(__linux__)
+  if (pipe2(descriptors, O_CLOEXEC) < 0) return NULL;
+#else
+  if (pipe(descriptors) < 0) return NULL;
+  if (fcntl(descriptors[0], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) < 0) {
+    failure = errno;
+    close(descriptors[0]);
+    close(descriptors[1]);
+    errno = failure;
+    return NULL;
+  }
+#endif
+  parent = descriptors[mode[0] == 'w'];
+  child = descriptors[mode[0] == 'r'];
+  target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
+  stream = fdopen(parent, mode);
+  if (stream == NULL) {
+    failure = errno;
+    close(parent);
+  }
+  else {
+    failure = posix_spawn_file_actions_init(&actions);
+    if (failure == 0) {
+      failure = posix_spawn_file_actions_adddup2(&actions, child, target);
+      if (failure == 0 && child != target)
+        failure = posix_spawn_file_actions_addclose(&actions, child);
+      if (failure == 0 && parent != target)
+        failure = posix_spawn_file_actions_addclose(&actions, parent);
+      if (failure == 0) failure = start(L, process, command, &actions);
+      posix_spawn_file_actions_destroy(&actions);
+    }
+    if (failure != 0) { fclose(stream); stream = NULL; }
+  }
+  close(child);
+  errno = failure;
+  return stream;
+}
+#endif

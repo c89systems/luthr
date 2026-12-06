@@ -69,8 +69,9 @@ typedef struct luthr_lua_scheduler_stats {
   unsigned long quota_milli_cpus;
 } luthr_lua_scheduler_stats;
 
-/* Create the scheduler for the supplied state's VM. NULL config selects the
- * automatic defaults. A VM can have one scheduler at a time.
+/* Acquire the scheduler for the supplied state's VM. A compatible runtime-owned
+ * scheduler transfers to the host. Otherwise NULL config selects automatic
+ * defaults for a new scheduler. A VM can have one scheduler at a time.
  *
  * Call from the host, outside Lua execution. Serialize scheduler creation,
  * stack preparation, and collection on the same receiver. Poll, wait, and
@@ -81,9 +82,17 @@ luthr_lua_runtime_status
 luthr_lua_scheduler_new(luthr_lua_state *, const luthr_lua_scheduler_config *,
                         luthr_lua_scheduler **);
 
-/* Free a quiescent scheduler and close its completion descriptor. BUSY
- * leaves it live while task handles, registrations, or active work remain. */
+/* Free a quiescent scheduler and close its completion descriptor. After
+ * shutdown, the runtime retires its cancelled coroutine.spawn work here.
+ * BUSY leaves the scheduler live while host handles, registrations, or
+ * other active work remain. */
 luthr_lua_runtime_status luthr_lua_scheduler_free(luthr_lua_scheduler *);
+
+/* Relinquish this scheduler to its VM. Host handles and registrations must
+ * already be retired. Detached Lua work keeps running until VM shutdown.
+ * Success invalidates the borrowed host pointer. */
+luthr_lua_runtime_status
+luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *);
 
 /* Permanently close task admission for the VM and request cancellation.
  * PENDING means work must still retire. The host can wait and collect before

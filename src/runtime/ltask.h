@@ -22,6 +22,7 @@ typedef struct LuaTaskRoot {
   int phase;
   int status;
   int results;
+  int detached;  /* runtime-owned Lua invocation */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* world mutex; claims at most one shutdown notice */

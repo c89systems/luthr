@@ -20,6 +20,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lprocess.h"
 #include "lapi.h"
 #include "lbuiltin.h"
 #include "lexec.h"
@@ -119,6 +120,9 @@
 #if defined(LUA_USE_POSIX)	/* { */
 
 #include <unistd.h>
+#include <limits.h>
+#include "lstate.h"
+#include "ltask.h"
 
 #define LUA_TMPNAMBUFSIZE	32
 
@@ -158,7 +162,11 @@ static int os_execute (lua_State *L) {
   const char *cmd = luaL_optstring(L, 1, NULL);
   int stat;
   errno = 0;
-  stat = l_system(cmd);
+#if defined(LUA_USE_POSIX)
+  if (cmd != NULL && luaPR_managed()) stat = luaPR_execute(L, cmd);
+  else
+#endif
+    stat = l_system(cmd);
   if (cmd != NULL)
     return luaL_execresult(L, stat);
   else {
@@ -166,6 +174,32 @@ static int os_execute (lua_State *L) {
     return 1;
   }
 }
+
+#if defined(LUA_USE_POSIX)
+static int os_sleep (lua_State *L) {
+  lua_Integer ms = luaL_checkinteger(L, 1);
+  LuaWorld *world = &G(L)->world;
+  struct timespec until;
+  int status = 0;
+  luaL_argcheck(L, ms >= 0 && ms <= INT_MAX, 1, "invalid milliseconds");
+  if (ms == 0) return 0;
+  if (clock_gettime(CLOCK_REALTIME, &until) != 0)
+    return luaL_error(L, "cannot read the clock");
+  until.tv_sec += ms / 1000;
+  until.tv_nsec += (ms % 1000) * 1000000;
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_sec++;
+    until.tv_nsec -= 1000000000;
+  }
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  while (status == 0 && !G(L)->task_admission_closed)
+    status = pthread_cond_timedwait(&world->changed, &world->mutex, &until);
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  if (status != 0 && status != ETIMEDOUT)
+    return luaL_error(L, "sleep failed");
+  return 0;
+}
+#endif
 
 
 static int os_remove (lua_State *L) {
@@ -539,6 +573,11 @@ static int os_exit (lua_State *L) {
     status = (lua_toboolean(L, 1) ? EXIT_SUCCESS : EXIT_FAILURE);
   else
     status = (int)luaL_optinteger(L, 1, EXIT_SUCCESS);
+#if defined(LUA_USE_POSIX)
+  /* A detached invocation can exit the process but cannot close its own VM. */
+  if (luaPR_managed()) luaTK_shutdown(G(L));
+  else
+#endif
   if (lua_toboolean(L, 2))
     lua_close(L);
   if (L) exit(status);  /* 'if' to avoid warnings for unreachable 'return' */
@@ -550,6 +589,9 @@ static const luaL_Reg syslib[] = {
   {"clock",     os_clock},
   {"date",      os_date},
   {"execute",   os_execute},
+#if defined(LUA_USE_POSIX)
+  {"sleep",     os_sleep},
+#endif
   {"exit",      os_exit},
   {"getenv",    os_getenv},
   {"remove",    os_remove},

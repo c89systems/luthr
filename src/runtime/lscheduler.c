@@ -1137,6 +1137,11 @@ LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter) {
   return waiter;
 }
 
+static void warnspawn (lua_State *L, void *unused) {
+  UNUSED(unused);
+  luaE_warnerror(L, "coroutine.spawn");
+}
+
 static void taskentry (void *argument) {
   LuaScheduledTask *task = argument;
   int status, results, nargs = task->nargs;
@@ -1151,6 +1156,16 @@ static void taskentry (void *argument) {
     }
   } while (status == LUA_YIELD);
   if (luaTK_finish(&task->root, &status, &results) != LUA_OK) abort();
+  if (task->root.detached && status != LUA_OK &&
+      !__atomic_load_n(&task->root.stop_delivered, __ATOMIC_ACQUIRE)) {
+    lua_State *L = task->root.thread;
+    ptrdiff_t top;
+    lua_lock(L);
+    top = savestack(L, L->top.p);
+    luaD_rawrunprotected(L, warnspawn, NULL);
+    L->top.p = restorestack(L, top);
+    lua_unlock(L);
+  }
   /* Completion frees capacity immediately, including when the notified
   ** contender is still saving its context. */
   dropcachednative(task, 0);
@@ -1303,8 +1318,22 @@ static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
   }
 }
 
+static void retirespawned (LuaScheduler *s, LuaScheduledTask *task) {
+  lua_State *host = mainthread(s->global);
+  int status, results;
+  if (luaSC_collect(NULL, task, &status, &results) != LUA_OK) abort();
+  lua_lock(host);
+  luaCP_release(host, task->policy);
+  luaM_freescheduler(host, task, sizeof(*task));
+  lua_unlock(host);
+  lock(s);
+  s->detached--;
+  notify(s);
+  unlock(s);
+}
+
 static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
-                                           LuaScheduledTask *finished) {
+                                           LuaScheduledTask *finished, int reuse) {
   LuaScheduler *s = carrier->scheduler;
   LuaExecutionSlot *slot = finished->slot;
   if (slot != NULL) {
@@ -1313,7 +1342,7 @@ static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
     lua_assert(finished->stack_offer == 0 &&
                finished->fiber.execution.allocation_cache == &slot->allocation);
     bindslot(finished, NULL);
-    if (__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 &&
+    if (reuse && __atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 &&
         __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0) {
       next = localwork(s, index, carrier);
       if (next != NULL) {
@@ -1369,8 +1398,10 @@ static void *carrierentry (void *argument) {
     luaCT_resume(&task->fiber, &carrier->context);
     lua_assert(luaQ_current() == NULL);
     if (task->reason == SC_DONE) {
-      next = takefinishedslot(carrier, task);
+      int detached = task->root.detached;
+      next = takefinishedslot(carrier, task, !detached);
       publishcomplete(s, task);
+      if (detached) retirespawned(s, task);
       continue;
     }
     lock(s);
@@ -1615,9 +1646,11 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
                    int nargs) {
   LuaFiberStack stack = {0};
   LuaExecution *execution;
+  LuaExecution *caller = luaQ_current();
   int status;
   if (!s->ready || task->scheduler != NULL || s->global != G(L) ||
-      luaQ_current() != NULL || nargs < 0) return EINVAL;
+      (caller != NULL && (!task->root.detached || caller->scheduler != s)) ||
+      nargs < 0) return EINVAL;
   lock(s);
   if (s->closed) {
     unlock(s);
@@ -1646,10 +1679,43 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
   s->tasks = task;
   s->submitted++;
+  if (task->root.detached) s->detached++;
   enqueue(s, task);
   notify(s);
   unlock(s);
   return LUA_OK;
+}
+
+int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs) {
+  LuaScheduledTask *task;
+  LuaWorldScope scope = luaW_suspendapi();
+  int status;
+  lua_lock(L);
+  task = luaM_allocscheduler(L, sizeof(*task));
+  lua_unlock(L);
+  if (task == NULL) status = ENOMEM;
+  else {
+    memset(task, 0, sizeof(*task));
+    task->root.detached = 1;
+    if (s->global->policy_factory != NULL &&
+        !s->global->policy_factory(child, NULL, s->global->policy_context,
+                                    &task->policy)) status = ENOMEM;
+    else status = luaSC_submit(s, task, child, nargs);
+    if (status != 0) {
+      lua_lock(L);
+      luaCP_release(L, task->policy);
+      luaM_freescheduler(L, task, sizeof(*task));
+      lua_unlock(L);
+    }
+  }
+  luaW_restoreapi(scope);
+  return status;
+}
+
+void luaSC_drainspawned (LuaScheduler *s) {
+  lock(s);
+  while (s->closed && s->detached != 0) changed(s);
+  unlock(s);
 }
 
 void luaSC_waituntil (LuaScheduledTask *task, const struct timespec *deadline) {
@@ -1818,7 +1884,7 @@ int luaSC_destroy (lua_State *L, LuaScheduler *s) {
   unsigned i;
   if (!s->ready || G(L) != s->global || luaQ_current() != NULL) return EINVAL;
   lock(s);
-  if (s->tasks != NULL || s->callbacks_active != 0) {
+  if (s->tasks != NULL || s->detached != 0 || s->callbacks_active != 0) {
     unlock(s);
     return EBUSY;
   }

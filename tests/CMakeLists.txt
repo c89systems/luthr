@@ -1386,6 +1386,31 @@ add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/i
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
+luthr_test_program(spawn_sdk_test spawn_sdk_test.c)
+luthr_c89(spawn_sdk_test)
+target_link_libraries(spawn_sdk_test PRIVATE luthr_shared)
+foreach(case IN ITEMS channels commands)
+  add_test(NAME spawn_cli_${case} COMMAND luthr_test_host "${spawn_app}" ${case}
+    "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}")
+  add_test(NAME spawn_sdk_${case} COMMAND spawn_sdk_test "${spawn_app}" ${case}
+    "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" single)
+  set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
+    PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 30)
+endforeach()
+add_test(NAME spawn_sdk_lifetime COMMAND spawn_sdk_test "${spawn_app}" start
+  "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-lifetime" automatic)
+set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown process_exit)
+    add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case} "$<TARGET_FILE:luthr>")
+    add_test(NAME spawn_sdk_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${case} "$<TARGET_FILE:spawn_sdk_test>")
+    set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
+      PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
+endif()
 add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/stack_six.lua"
   "${PROJECT_SOURCE_DIR}/demo")
 set_tests_properties(stack_six_game PROPERTIES LABELS unit TIMEOUT 45)

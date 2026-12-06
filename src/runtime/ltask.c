@@ -7,6 +7,7 @@
 #include "ldo.h"
 #include "lgc.h"
 #include "ltask.h"
+#include "lprocess.h"
 
 static void notifywait (LuaWorld *world, LuaStopWait *wait) {
   if (wait == NULL) return;
@@ -117,6 +118,10 @@ int luaTK_shutdown (global_State *global) {
   int status;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   global->task_admission_closed = 1;
+  luaX_checksync(pthread_cond_broadcast(&world->changed));
+#if defined(LUA_USE_POSIX)
+  luaPR_stop(global);
+#endif
   for (task = global->tasks; task != NULL; task = task->next) {
     LuaStopWait *wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)

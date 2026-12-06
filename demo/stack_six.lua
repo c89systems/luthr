@@ -1,4 +1,3 @@
-local tasks = require("luthr.tasks")
 local directory = arg[0]:match("^(.*[/\\])") or ""
 local Game = dofile(directory .. "stack_six_game.lua")
 local View = dofile(directory .. "stack_six_view.lua")
@@ -6,16 +5,16 @@ local View = dofile(directory .. "stack_six_view.lua")
 local usage = [[
 Stack Six | Six computer players in a 3×2 ANSI display (100×50)
 
-Usage: luthr demo/stack_six.lua [--seed N] [--pieces N] [--workers N] [--tick-ms N]
+Usage: luthr demo/stack_six.lua [--seed N] [--pieces N] [--block-board N] [--tick-ms N]
 
   --seed N      Reproduce a session's moves and piece sequences
   --pieces N    Stop after N placements on each board (default: play until Ctrl-C)
-  --workers N   Set Luthr worker slots (default: detected CPU capacity)
+  --block-board N  Block player N in a three-second shell read after 12 drops
   --tick-ms N   Set animation tick in milliseconds (default: 40)
 ]]
 
-local options = {seed = os.time(), pieces = math.huge, workers = 0, ["tick-ms"] = 40}
-local limits = {seed = math.maxinteger, pieces = 1000000, workers = 64, ["tick-ms"] = 1000}
+local options = {seed = os.time(), pieces = math.huge, ["block-board"] = 0, ["tick-ms"] = 40}
+local limits = {seed = math.maxinteger, pieces = 1000000, ["block-board"] = 6, ["tick-ms"] = 1000}
 local i = 1
 while i <= #arg do
     if arg[i] == "--help" then
@@ -33,34 +32,41 @@ while i <= #arg do
     i = i + 2
 end
 
-local function play(game, ticks, updates, limit)
-    local peak = 0
-    updates:send(View.snapshot(game, peak))
-    for _ = 1, math.floor(game:random() * 8) do
+local function play(game, id, ticks, clock_ready, updates, limit)
+    local function step()
+        clock_ready[id] = true
         ticks:recv()
     end
+
+    updates:send(View.snapshot(game))
+    for _ = 1, math.floor(game:random() * 8) do
+        step()
+    end
     while game.moves < limit do
+        if id == options["block-board"] and game.moves == 12 then
+            updates:send(View.snapshot(game, nil, nil, nil, true))
+            local pipe <close> = assert(io.popen("sleep 3; printf 'continue\\n'"))
+            assert(pipe:read("l") == "continue")
+        end
         local piece = game:draw()
         local move = game:choose(piece)
-        local _, active = tasks.workers()
-        peak = math.max(peak, active)
         if not move then
             for _ = 1, 8 do
-                ticks:recv()
+                step()
             end
             game:reset()
             move = assert(game:choose(piece))
         end
         local y = 1
         while y < move.y do
-            updates:send(View.snapshot(game, peak, piece, move, y))
-            ticks:recv()
+            updates:send(View.snapshot(game, piece, move, y))
+            step()
             y = math.min(y + (y < 4 and 1 or 2), move.y)
         end
         local cleared = game:lock(piece, move)
-        updates:send(View.snapshot(game, peak))
+        updates:send(View.snapshot(game))
         for _ = 1, cleared > 0 and 4 or 1 do
-            ticks:recv()
+            step()
         end
     end
     updates:close()
@@ -78,52 +84,43 @@ local function render(id, updates, frames)
     end
     -- Publish completion with an immutable reference to the final panel.
     frames[id] = {rows = panel.rows, moves = panel.moves, lines = panel.lines,
-        score = panel.score, resets = panel.resets, peak = panel.peak, done = true}
+        score = panel.score, resets = panel.resets, done = true}
 end
 
-local function composite(terminal, frames, clocks, delay)
-    local shown, previous, peak = {}, {}, 0
+local function composite(terminal, frames, clocks, clock_ready, delay)
+    local shown, previous = {}, {}
     while true do
         local done = 0
-        local slots, active = tasks.workers()
-        peak = math.max(peak, active)
         for id, ticks in ipairs(clocks) do
             local panel = frames[id]
             shown[id] = panel
-            if panel then
-                peak = math.max(peak, panel.peak)
-            end
             if panel and panel.done then
                 done = done + 1
-            elseif ticks:stats().buffered_bytes == 0 then
-                -- Each clock has one sender. A slow board can skip ticks.
-                ticks:send(".")
+            elseif clock_ready[id] then
+                -- A player requests one tick only after consuming the last.
+                clock_ready[id] = false
+                ticks:send(true)
             end
         end
-        View.paint(terminal, shown, previous, slots, peak)
+        View.paint(terminal, shown, previous)
         if done == #clocks then
             return
         end
-        if delay == 0 then
-            coroutine.yield()
-        else
-            tasks.sleep(delay)
-        end
+        os.sleep(delay)
     end
 end
 
 local function run()
     local terminal <close> = View.terminal(io.stdout)
-    local jobs, frames, clocks = {}, {}, {}
+    local frames, clocks, clock_ready = {}, {}, {}
     for id = 1, 6 do
-        local ticks, updates = tasks.pipe(), tasks.pipe(2)
+        local ticks, updates = coroutine.channel(1), coroutine.channel(2)
         local game = Game.new(options.seed + 104729 * id)
         clocks[id] = ticks
-        jobs[#jobs + 1] = function() play(game, ticks, updates, options.pieces) end
-        jobs[#jobs + 1] = function() render(id, updates, frames) end
+        coroutine.spawn(play, game, id, ticks, clock_ready, updates, options.pieces)
+        coroutine.spawn(render, id, updates, frames)
     end
-    jobs[#jobs + 1] = function() composite(terminal, frames, clocks, options["tick-ms"]) end
-    tasks.run(jobs, options.workers)
+    composite(terminal, frames, clocks, clock_ready, options["tick-ms"])
     return frames
 end
 

@@ -142,7 +142,8 @@ static int run(lua_State *L) {
   has_task_error = failed != NULL;
   if (has_task_error)
     status = retire(failed, L);
-  if (luthr_lua_scheduler_free(active) != LUTHR_LUA_RUNTIME_OK)
+  if (luthr_lua_scheduler_free(active) != LUTHR_LUA_RUNTIME_OK &&
+      luthr_lua_scheduler_release_to_vm(active) != LUTHR_LUA_RUNTIME_OK)
     abort();
   active = NULL;
   __atomic_store_n(&running, 0, __ATOMIC_RELAXED);

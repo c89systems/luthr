@@ -1,0 +1,179 @@
+local mode, scratch = arg[1], arg[2]
+local spawn, channel = coroutine.spawn, coroutine.channel
+
+local function quote(path)
+    return "'" .. path:gsub("'", "'\\''") .. "'"
+end
+
+local function channels()
+    local ordinary = coroutine.create(function(input)
+        return coroutine.yield(input + 1)
+    end)
+    assert(coroutine.status(ordinary) == "suspended")
+    local ok, value = coroutine.resume(ordinary, 40)
+    assert(ok and value == 41)
+    ok, value = coroutine.resume(ordinary, 42)
+    assert(ok and value == 42 and coroutine.status(ordinary) == "dead")
+
+    assert(not pcall(channel, -1))
+    assert(not pcall(channel, 65536))
+    local queue, filled = channel(5), channel()
+    local sixth_sent = false
+    spawn(function()
+        for i = 1, 5 do queue:send({number = i}) end
+        filled:send(true)
+        queue:send(nil)
+        sixth_sent = true
+        queue:close()
+    end)
+    assert(filled:recv())
+    os.sleep(15)
+    assert(not sixth_sent)
+    for i = 1, 5 do
+        local item, received = queue:recv()
+        assert(received and item.number == i)
+    end
+    local item, received = queue:recv()
+    assert(item == nil and received)
+    item, received = queue:recv()
+    assert(item == nil and not received and sixth_sent)
+    assert(not pcall(queue.send, queue, 1))
+    assert(not pcall(queue.close, queue))
+
+    local output, started = channel(), channel()
+    local handed_off = false
+    spawn(function(fn, argument)
+        spawn(function()
+            started:send(true)
+            output:send(fn(argument))
+            handed_off = true
+            output:close()
+        end)
+    end, function(n) return n + 2 end, 40)
+    assert(started:recv())
+    os.sleep(15)
+    assert(not handed_off)
+    assert(output:recv() == 42)
+    item, received = output:recv()
+    assert(item == nil and not received and handed_off)
+
+    local mailbox = channel(8)
+    for i = 1, 160 do
+        spawn(function(n) mailbox:send({n, tostring(n)}) end, i)
+    end
+    local seen = {}
+    for _ = 1, 160 do
+        local pair = assert(mailbox:recv())
+        assert(pair[2] == tostring(pair[1]) and not seen[pair[1]])
+        seen[pair[1]] = true
+    end
+    collectgarbage("collect")
+end
+
+local function commands()
+    local release = scratch .. ".release"
+    os.remove(release)
+    local output, started = channel(), channel()
+    local command = "printf 'ready\\n'; while [ ! -f " .. quote(release) ..
+        " ]; do sleep 0.01; done; (printf 'from a child\\n'); exit 7"
+    spawn(function()
+        local pipe <close> = assert(io.popen(command))
+        assert(pipe:read("l") == "ready")
+        started:send(true)
+        local text = assert(pipe:read("l"))
+        local ok, kind, status = pipe:close()
+        output:send({text = text, ok = ok, kind = kind, status = status})
+    end)
+    assert(started:recv())
+    -- This work must complete while the first worker is held in file:read.
+    local peer = channel()
+    spawn(function()
+        local sum = 0
+        for i = 1, 100000 do sum = sum + i end
+        peer:send(sum)
+    end)
+    assert(peer:recv() == 5000050000)
+    assert(io.open(release, "w")):close()
+    local result = assert(output:recv())
+    assert(result.text == "from a child" and not result.ok and result.kind == "exit" and result.status == 7)
+    os.remove(release)
+
+    spawn(function()
+        local ok, kind, status = os.execute("(exit 23) & wait $!")
+        output:send({ok, kind, status})
+    end)
+    result = assert(output:recv())
+    assert(result[1] == nil and result[2] == "exit" and result[3] == 23)
+
+    local captured = scratch .. ".captured"
+    spawn(function()
+        local pipe <close> = assert(io.popen("cat > " .. quote(captured), "w"))
+        assert(pipe:write("through stdin"))
+        assert(pipe:close())
+        output:send(true)
+    end)
+    assert(output:recv())
+    local file <close> = assert(io.open(captured))
+    assert(file:read("a") == "through stdin")
+    file:close()
+    os.remove(captured)
+end
+
+if mode == "channels" then
+    channels()
+elseif mode == "commands" then
+    commands()
+elseif mode == "start" then
+    trigger, completed = channel(), channel()
+    spawn(function() completed:send(trigger:recv()) end)
+elseif mode == "continue" then
+    trigger:send(42)
+    assert(completed:recv() == 42)
+elseif mode == "shutdown" then
+    local ready, unread = channel(), channel()
+    spawn(function()
+        local path = quote(scratch .. ".escaped")
+        local child = "(sleep 1; printf escaped > " .. path .. ") & printf 'ready\\n'; wait"
+        local pipe <close> = assert(io.popen(child))
+        assert(pipe:read("l") == "ready")
+        ready:send(true)
+        pipe:read("a")
+    end)
+    assert(ready:recv())
+    spawn(function() unread:send(true) end)
+    spawn(function() os.sleep(60000) end)
+elseif mode == "write_shutdown" then
+    local ready, unread = channel(), channel()
+    spawn(function()
+        local path = quote(scratch .. ".escaped")
+        local child = "(sleep 1; printf escaped > " .. path .. ") & wait"
+        local pipe <close> = assert(io.popen(child, "w"))
+        assert(pipe:setvbuf("full", 8192))
+        assert(pipe:write("pending output"))
+        ready:send(true)
+        unread:recv()
+    end)
+    assert(ready:recv())
+elseif mode == "execute_shutdown" then
+    local marker = scratch .. ".running"
+    os.remove(marker)
+    spawn(function()
+        local child = "(sleep 1; printf escaped > " .. quote(scratch .. ".escaped") ..
+            ") & printf running > " .. quote(marker) .. "; wait"
+        os.execute(child)
+    end)
+    while true do
+        local file = io.open(marker)
+        if file then
+            file:close()
+            break
+        end
+        os.sleep(1)
+    end
+    os.remove(marker)
+elseif mode == "process_exit" then
+    spawn(function() os.exit(23, true) end)
+    channel():recv()
+else
+    error("unknown spawn application mode: " .. tostring(mode))
+end

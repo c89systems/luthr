@@ -221,8 +221,10 @@ luthr_lua_runtime_status luthr_lua_runtime_new_with_allocator(
  *
  * Passing NULL is allowed. Any stored error string, registered preload chunks,
  * and Lua-state memory are released through the runtime allocator.
- * Close schedulers and retire task/callback handles first. A live scheduler or
- * entered host invocation keeps the runtime owned; free then does nothing.
+ * Runtime-owned spawned work is cancelled and retired during close. Release
+ * explicitly created schedulers and their task/callback handles first. An
+ * explicit scheduler or entered host invocation keeps the runtime owned;
+ * free then does nothing.
  */
 void luthr_lua_runtime_free(luthr_lua_runtime *runtime);
 

@@ -11,6 +11,7 @@
 
 
 #include <stdlib.h>
+#include <errno.h>
 
 #include "lua.h"
 
@@ -29,6 +30,8 @@
 #include "lcontrol.h"
 #include "lcoroscope.h"
 #include "lroots.h"
+#include "lspawn.h"
+#include "lpipe.h"
 
 
 static lua_State *getco (lua_State *L) {
@@ -272,6 +275,27 @@ int luaB_cocreate (lua_State *L) {
   return 1;
 }
 
+static int cospawn (lua_State *L) {
+  lua_State *child;
+  LuaWorldScope scope;
+  int status, count = lua_gettop(L);
+  luaL_checktype(L, 1, LUA_TFUNCTION);
+  child = lua_newthread(L);
+  lua_insert(L, 1);  /* Keep the new coroutine rooted during admission. */
+  scope = luaW_suspendapi();
+  if (lua_checkstack(child, count)) {
+    lua_xmove(L, child, count);
+    status = luaSP_spawn(L, child, count - 1);
+  }
+  else status = ENOMEM;
+  luaW_restoreapi(scope);
+  if (status == ENOMEM)
+    return luaL_error(L, "cannot allocate spawned coroutine");
+  if (status != 0)
+    return luaL_error(L, "cannot start spawned coroutine");
+  return 0;
+}
+
 
 int luaB_cowrap (lua_State *L) {
   luaB_cocreate(L);
@@ -372,6 +396,8 @@ int luaB_close (lua_State *L) {
 
 static const luaL_Reg co_funcs[] = {
   {"create", luaB_cocreate},
+  {"spawn", cospawn},
+  {"channel", luaP_newchannel},
   {"resume", luaB_coresume},
   {"running", luaB_corunning},
   {"status", luaB_costatus},
