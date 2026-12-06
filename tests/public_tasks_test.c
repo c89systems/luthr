@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define require(c)                                                             \
   do {                                                                         \
@@ -822,6 +823,102 @@ static void independent_native_limits(struct fixture *f) {
   }
 }
 
+static void thread_limit(struct fixture *f) {
+  luthr_lua_scheduler_stats stats;
+  luthr_lua_task_result result;
+  const struct timespec delay = {0, 1000000};
+  unsigned i;
+  init(f, 0);
+  execute(f, "tasks = require('luthr.tasks')");
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 2) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 5) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 3) ==
+          LUTHR_LUA_RUNTIME_OK);
+  submit(f, 0, "return block()", NULL);
+  submit(f, 1, "return block()", NULL);
+  lock(f);
+  while (f->entered == 0)
+    change(f);
+  unlock(f);
+  require(luthr_lua_task_wait(f->tasks[1], 20, &result) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  lock(f);
+  require(f->entered == 1);
+  unlock(f);
+  submit(f, 2,
+         "assert(tasks.thread_limit() == 3); "
+         "assert(tasks.thread_limit(4) == 4)",
+         NULL);
+  (void)await(f, 2, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 2);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  unlock(f);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 3) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(stats.carrier_limit == 3 && stats.native_limit == 1 &&
+          stats.native_active == 2);
+  require(luthr_lua_process_set_thread_limit(3) == LUTHR_LUA_RUNTIME_BUSY);
+  release_block(f);
+  for (i = 0; i < 2; i++) {
+    (void)await(f, i, LUTHR_LUA_RUNTIME_OK);
+    discard(f, i);
+  }
+  /* The process budget is released only after the surplus pthread joins. */
+  for (i = 0; i < 2000; i++) {
+    luthr_lua_runtime_status status = luthr_lua_process_set_thread_limit(3);
+    if (status == LUTHR_LUA_RUNTIME_OK)
+      break;
+    require(status == LUTHR_LUA_RUNTIME_BUSY);
+    nanosleep(&delay, NULL);
+  }
+  require(i < 2000);
+  require(luthr_lua_process_set_thread_limit(4) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 4) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lock(f);
+  f->entered = f->release = 0;
+  unlock(f);
+  submit(f, 0, "return block()", NULL);
+  submit(f, 1, "return block()", NULL);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  unlock(f);
+  release_block(f);
+  for (i = 0; i < 2; i++) {
+    (void)await(f, i, LUTHR_LUA_RUNTIME_OK);
+    discard(f, i);
+  }
+  finish(f);
+}
+
+static void process_thread_limit(struct fixture *f) {
+  luthr_lua_runtime *runtime;
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_scheduler_config config = {0};
+  require(luthr_lua_process_thread_limit() == 10000);
+  require(luthr_lua_process_set_thread_limit(1) == LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_process_set_thread_limit(4) == LUTHR_LUA_RUNTIME_OK);
+  init(f, 0);
+  require(luthr_lua_runtime_new(&runtime) == LUTHR_LUA_RUNTIME_OK);
+  config.parallelism = 1;
+  config.carrier_limit = 2;
+  require(luthr_lua_scheduler_new(luthr_lua_runtime_state(runtime), &config,
+                                  &scheduler) == LUTHR_LUA_RUNTIME_ERR_ALLOC);
+  require(scheduler == NULL);
+  finish(f);
+  require(luthr_lua_scheduler_new(luthr_lua_runtime_state(runtime), &config,
+                                  &scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_runtime_free(runtime);
+}
+
 static void load_error(struct fixture *f) {
   int i;
   init(f, 0);
@@ -1009,6 +1106,10 @@ int main(int argc, char **argv) {
     automatic(f);
   else if (strcmp(argv[1], "independent_native_limits") == 0)
     independent_native_limits(f);
+  else if (strcmp(argv[1], "thread_limit") == 0)
+    thread_limit(f);
+  else if (strcmp(argv[1], "process_thread_limit") == 0)
+    process_thread_limit(f);
   else if (strcmp(argv[1], "load_error") == 0)
     load_error(f);
   else if (strcmp(argv[1], "preload_registration") == 0)

@@ -37,7 +37,8 @@ luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown replacement
     callback callback_budget callback_default_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
-    automatic independent_native_limits load_error preload_registration raw_vm)
+    automatic independent_native_limits thread_limit process_thread_limit
+    load_error preload_registration raw_vm)
   add_test(NAME public_tasks_${case} COMMAND public_tasks_test ${case})
   set_tests_properties(public_tasks_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -64,7 +65,8 @@ endforeach()
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)
 target_link_libraries(public_tasks_shared PRIVATE luthr_shared)
-foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limits raw_vm discard_oom preload_registration)
+foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limits
+    thread_limit process_thread_limit raw_vm discard_oom preload_registration)
   add_test(NAME public_tasks_shared_${case} COMMAND public_tasks_shared ${case})
   set_tests_properties(public_tasks_shared_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -100,7 +102,7 @@ target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
   -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=mmap
   -Wl,--wrap=mprotect -Wl,--wrap=munmap "-Wl,--wrap=${scheduler_clock_gettime}" -Wl,--wrap=luaC_endtask
-  -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr)
+  -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaM_allocscheduler)
 foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters broadcast_fairness stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
     native native_reentry native_coroutine_progress shutdown shutdown_parked yield native_yield_arguments warning_fragments saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
     native_accounting_count native_accounting_arm
@@ -114,7 +116,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc
     parked cancel_parked idle_notifications native_recall_after_idle standby_carriers
-    worker_creation_failure worker_creation_shutdown idle_affinity metadata_progress
+    worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
@@ -1386,10 +1388,20 @@ target_compile_definitions(luthr_test_host PRIVATE
 target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
+set(interpreter_runner ${CMAKE_CROSSCOMPILING_EMULATOR})
+if(NOT interpreter_runner AND LUTHR_TARGET STREQUAL "x86_64-linux-musl")
+  # The shipped executable uses a system interpreter. A GNU workstation can
+  # launch it with the same pinned loader as the local bytecode compiler.
+  set(interpreter_runner ${LUTHR_COMPILER_LAUNCH})
+endif()
 add_test(NAME interpreter_version COMMAND "${CMAKE_COMMAND}"
-  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${interpreter_runner}"
   "-Dversion=${PROJECT_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterVersion.cmake")
 set_tests_properties(interpreter_version PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
+  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${interpreter_runner}"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterThreadLimit.cmake")
+set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
 set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
@@ -1416,7 +1428,8 @@ set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck"
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   foreach(case IN ITEMS shutdown write_shutdown execute_shutdown process_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
-      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case} "$<TARGET_FILE:luthr>")
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:luthr>")
     add_test(NAME spawn_sdk_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${case} "$<TARGET_FILE:spawn_sdk_test>")
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}

@@ -752,6 +752,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   L->next = NULL;
   incnny(L);  /* main thread is always non yieldable */
   g->scheduler = NULL;
+  g->scheduler_thread_limit = 0;
   g->policy_factory = NULL;
   g->policy_context = NULL;
   g->slot_caches = NULL;

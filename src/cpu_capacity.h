@@ -15,7 +15,7 @@ struct luthr_capacity {
 #if defined(__linux__)
   cpu_set_t affinity;
 #endif
-  unsigned cpus;
+  unsigned cpus, cores;
   enum luthr_quota status;
   uint64_t quota_us, period_us, effective_milli;
 };
@@ -23,6 +23,7 @@ struct luthr_capacity {
 /* Paths are injectable for ordinary cgroup fixtures. No files are changed. */
 int luthr_capacity_read(struct luthr_capacity *, const char *groups,
                         const char *mounts);
+unsigned luthr_capacity_slots(const struct luthr_capacity *);
 const char *luthr_quota_name(enum luthr_quota);
 
 #endif

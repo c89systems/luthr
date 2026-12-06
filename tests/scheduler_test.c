@@ -64,11 +64,20 @@ static __thread int measuring_scheduler;
 static __thread unsigned engine_locks, queue_locks;
 static unsigned poll_locks, poll_calls;
 static int fail_mutex = -1, fail_condition = -1, fail_carrier = -1;
+static unsigned fail_carrier_block;
 static int fail_mapping, fail_protection;
 static unsigned live_stacks;
 static int observe_idle;
 static int observe_trace_pause;
 static pthread_t idle_host;
+
+void *__real_luaM_allocscheduler(lua_State *, size_t);
+void *__wrap_luaM_allocscheduler(lua_State *L, size_t size) {
+  if (size == LUA_CARRIER_BLOCK * sizeof(LuaCarrier) &&
+      __atomic_exchange_n(&fail_carrier_block, 0, __ATOMIC_RELAXED))
+    return NULL;
+  return __real_luaM_allocscheduler(L, size);
+}
 
 __typeof__(luaH_readshortstr) __real_luaH_readshortstr;
 int __wrap_luaH_readshortstr(global_State *g, lua_State *L, Table *table,
@@ -340,13 +349,13 @@ void __wrap_luaX_poll(lua_State *L) {
       !f->hash_checked && isLua(L->ci) && execution->native_depth == 0) {
     LuaScheduledTask *task = execution->context;
     LuaScheduler *s = &f->scheduler;
-    unsigned index = task->carrier == &s->carriers[0] ? 1 : 0;
+    unsigned index = task->carrier->index == 0 ? 1 : 0;
     const void *cell = (void *)(uintptr_t)((index + s->config.slots) * 64);
     for (unsigned i = 0; i < 3; i++)
       luaSC_hashconflict(L, cell);
     require(task->write_carrier == NULL);
     luaSC_hashconflict(L, cell);
-    require(task->write_move && task->write_carrier == &s->carriers[index]);
+    require(task->write_move && task->write_carrier->index == index);
     route = task->write_carrier;
     if (f->hash_expiry) {
       route = f->tasks[0].carrier;
@@ -436,7 +445,11 @@ void __wrap_luaCT_pause(LuaFiber *fiber) {
 }
 
 static void initlimits(struct fixture *f, unsigned slots, unsigned native) {
-  LuaSchedulerConfig config = {slots, slots + native, native, 1, 1};
+  LuaSchedulerConfig config = {.slots = slots,
+                               .carriers = slots + native,
+                               .native_limit = native,
+                               .quantum_polls = 1,
+                               .callback_limit = 1};
   fixture = f;
   f->main = luaL_newstate();
   require(f->main != NULL);
@@ -837,7 +850,7 @@ static void native_reentry(struct fixture *f) {
   luaSC_wait(&f->tasks[0]);
   require(pthread_mutex_unlock(&f->scheduler.native_mutex) == 0);
   require(collect(f, 0, LUA_OK) == 1999000);
-  require(f->scheduler.native_peak == 1 && f->scheduler.native == 0);
+  require(f->scheduler.native_peak == 1 && (uint32_t)f->scheduler.native == 0);
   require(f->scheduler.reentry_waiting == 0);
   finish(f);
 }
@@ -1243,7 +1256,7 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
     require(collect(f, 0, LUA_OK) == 500500);
   else
     (void)collect(f, 0, shutdown ? LUA_ERRRUN : LUA_OK);
-  require(f->scheduler.native == 0);
+  require((uint32_t)f->scheduler.native == 0);
   if (shutdown)
     require(luaSC_shutdown(&f->scheduler) == LUA_OK);
   finish(f);
@@ -2633,7 +2646,7 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
   if (!cancel)
     require(collect(f, 1, LUA_OK) == 500500);
   require(f->native_entered == (cancel ? 1u : 2u));
-  require(s->native_waiters.head == NULL && s->native == 0);
+  require(s->native_waiters.head == NULL && (uint32_t)s->native == 0);
   finish(f);
 }
 
@@ -2803,7 +2816,7 @@ static void native_fifo(struct fixture *f, int mode) {
           f->seen[1] == (cancel_grant ? 0u : 2u + (unsigned)competitive));
   require(f->seen[2] == 3u + (unsigned)competitive - (unsigned)cancel_grant &&
           f->seen[3] == 4u + (unsigned)competitive - (unsigned)cancel_grant);
-  require(s->native == 0 && s->native_waiters.head == NULL &&
+  require((uint32_t)s->native == 0 && s->native_waiters.head == NULL &&
           s->native_notices == 0 && s->native_peak == (competitive ? 2u : 1u));
   finish(f);
 }
@@ -2869,7 +2882,7 @@ static void native_burst(struct fixture *f, int polling, unsigned slots) {
   require(collect(f, 0, LUA_OK) == 77 && f->tasks[0].parks == !polling);
   require(collect(f, 1, LUA_OK) == 1);
   require(f->seen[0] == 1 && f->seen[4] == 2 && f->seen[1] == 3);
-  require(s->native == 0 && s->native_waiters.head == NULL &&
+  require((uint32_t)s->native == 0 && s->native_waiters.head == NULL &&
           s->native_peak == 1);
   finish(f);
 }
@@ -2916,7 +2929,7 @@ static void native_lease(struct fixture *f, int continuous, unsigned permits) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
     require(collect(f, 5, LUA_OK) == 66);
   }
-  require(s->native == 0 && s->native_waiters.head == NULL &&
+  require((uint32_t)s->native == 0 && s->native_waiters.head == NULL &&
           s->native_peak == permits);
   finish(f);
 }
@@ -3245,7 +3258,7 @@ static void native_recall_after_idle(struct fixture *f) {
 
 static int current_carrier(lua_State *L) {
   LuaScheduledTask *task = luaQ_current()->context;
-  lua_pushinteger(L, task->carrier - task->scheduler->carriers);
+  lua_pushinteger(L, task->carrier->index);
   return 1;
 }
 
@@ -3283,9 +3296,11 @@ static void standby_carriers(struct fixture *f) {
   finish(f);
 }
 
-static void native_worker_creation(struct fixture *f, int shutdown) {
+static void native_worker_creation(struct fixture *f, int shutdown,
+                                   int block_failure) {
   LuaScheduler *s = &f->scheduler;
-  initlimits(f, 2, 2);
+  unsigned initial = block_failure ? LUA_CARRIER_BLOCK : 3;
+  initlimits(f, initial - 1, 2);
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
@@ -3296,6 +3311,8 @@ static void native_worker_creation(struct fixture *f, int shutdown) {
 
   if (shutdown)
     f->hold_creation = 1;
+  else if (block_failure)
+    __atomic_store_n(&fail_carrier_block, 1, __ATOMIC_RELAXED);
   else
     fail_carrier = 0;
   submit(f, 1, "return block_binding()", 0);
@@ -3305,7 +3322,7 @@ static void native_worker_creation(struct fixture *f, int shutdown) {
       require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
     f->shutting_down = 1;
     require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(luaSC_workercount(s) == 3 && luaSC_nativeactive(s) == 1);
+    require(luaSC_workercount(s) == initial && luaSC_nativeactive(s) == 1);
     submit(f, 2, "return 42", 0);
     require(collect(f, 2, LUA_OK) == 42);
     require(luaSC_shutdown(s) == LUA_TK_PENDING);
@@ -3315,10 +3332,10 @@ static void native_worker_creation(struct fixture *f, int shutdown) {
     require(pthread_cond_broadcast(&f->changed) == 0);
     require(pthread_mutex_unlock(&f->mutex) == 0);
     (void)collect(f, 1, LUA_ERRRUN);
-    require(luaSC_workercount(s) == 4 && luaSC_nativeactive(s) == 1);
+    require(luaSC_workercount(s) == initial + 1 && luaSC_nativeactive(s) == 1);
   } else {
     (void)collect(f, 1, LUA_ERRMEM);
-    require(luaSC_workercount(s) == 3 && luaSC_nativeactive(s) == 1);
+    require(luaSC_workercount(s) == initial && luaSC_nativeactive(s) == 1);
     submit(f, 2, "return block_binding()", 0);
   }
 
@@ -3328,7 +3345,7 @@ static void native_worker_creation(struct fixture *f, int shutdown) {
   else {
     while (f->native_entered != 2)
       require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-    require(luaSC_workercount(s) == 4 && luaSC_nativeactive(s) == 2);
+    require(luaSC_workercount(s) == initial + 1 && luaSC_nativeactive(s) == 2);
   }
   f->native_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
@@ -3358,7 +3375,7 @@ static void idle_affinity(struct fixture *f) {
     require(pthread_mutex_unlock(&f->idle_mutex) == 0);
     require(pthread_mutex_lock(&s->mutex) == 0);
     for (i = 0; i < s->config.carriers; i++)
-      if (!s->carriers[i].sleeping)
+      if (luaSC_carrier(s, i)->idle_link == NULL)
         break;
     if (i == s->config.carriers) {
       LuaCarrier *required = f->tasks[0].carrier;
@@ -3391,7 +3408,11 @@ static void idle_affinity(struct fixture *f) {
 }
 
 static void startup_failures(struct fixture *f) {
-  LuaSchedulerConfig config = {2, 3, 1, 1, 1};
+  LuaSchedulerConfig config = {.slots = 2,
+                               .carriers = 3,
+                               .native_limit = 1,
+                               .quantum_polls = 1,
+                               .callback_limit = 1};
   LuaScheduler other = {0};
   unsigned i;
   fixture = f;
@@ -4630,9 +4651,11 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "standby_carriers") == 0)
     standby_carriers(f);
   else if (strcmp(argv[1], "worker_creation_failure") == 0)
-    native_worker_creation(f, 0);
+    native_worker_creation(f, 0, 0);
+  else if (strcmp(argv[1], "worker_block_failure") == 0)
+    native_worker_creation(f, 0, 1);
   else if (strcmp(argv[1], "worker_creation_shutdown") == 0)
-    native_worker_creation(f, 1);
+    native_worker_creation(f, 1, 0);
   else if (strcmp(argv[1], "idle_affinity") == 0)
     idle_affinity(f);
   else if (strcmp(argv[1], "callback_progress") == 0)

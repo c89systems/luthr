@@ -67,6 +67,19 @@ taking precedence. For example, `LUA_PATH='./modules/?.lua;;'` searches
 startup file or code and uses the built-in module paths. Native modules use
 the Lua 5.5 C API and must match the runtime's target and ABI.
 
+Set the process-wide worker ceiling with `--max-threads N` or
+`LUTHR_MAX_THREADS`. The default is 10,000 Luthr-owned workers. A command-line
+value takes precedence, and `-E` skips the environment setting.
+
+```sh
+luthr --max-threads 256 app.lua
+LUTHR_MAX_THREADS=64 luthr app.lua
+```
+
+The scheduler sizes its Lua execution slots at startup from visible CPU cores
+and any CPU quota. It starts one worker per slot plus one spare and provisions
+additional workers when native calls or carrier pins hold the existing workers.
+
 ## Spawn and channels
 
 ```lua
@@ -152,9 +165,15 @@ online CPUs.
 `tasks.current()` samples the calling thread's logical CPU and, inside a
 scheduled coroutine, its one-based Luthr worker number. A CPU sample describes
 where the caller was executing at that instant. Its next invocation may run on
-another worker or CPU. Embedded Lua can use these two diagnostic calls through
+another worker or CPU. Embedded Lua can use these diagnostics through
 `require("luthr.tasks")` when the selected libraries include coroutines and
 package loading.
+
+`tasks.thread_limit()` reports the VM worker limit. Pass a number to change it
+within the configured ceiling. Before the scheduler starts, a low limit also
+constrains automatic slot sizing. After startup, the limit must leave one
+worker beyond the selected Lua slots. Lowering it lets active native calls
+and affinity pins finish before the excess workers retire.
 
 ## Compile and inspect bytecode
 

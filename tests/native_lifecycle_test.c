@@ -168,7 +168,11 @@ static void *allocate(void *context, void *block, size_t old, size_t size) {
 }
 
 static void init(struct fixture *f) {
-  LuaSchedulerConfig config = {1, 3, 2, 1, 1};
+  LuaSchedulerConfig config = {.slots = 1,
+                               .carriers = 3,
+                               .native_limit = 2,
+                               .quantum_polls = 1,
+                               .callback_limit = 1};
   active = f;
   f->main = lua_newstate(allocate, f, 42);
   require(f->main != NULL);

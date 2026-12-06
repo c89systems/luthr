@@ -30,25 +30,27 @@ that supply that state to the runtime.
 
 ## Capacity and admission
 
-- Keep `parallelism` and callback admission unchanged. Automatic managed width
-  still follows detected CPU capacity and caps at eight. Queued CPU work shares
-  the configured slots through the current dispatch and preemption paths.
-- The automatic native limit is `max(64, parallelism)`. When the carrier limit
-  is explicit and the native limit is automatic, cap the result at
-  `carrier_limit - parallelism`. Preserve a nonzero native limit and reject
-  configurations with no space for a native worker, insufficient space for an
-  explicit native limit, or integer overflow. An automatic carrier limit is
-  `parallelism + native_limit`. Zero-valued fields still accept the current
-  configuration when a compatible VM-owned scheduler transfers to an embedder.
-- Allocate stable carrier records under the configured ceiling. Start one worker
-  per managed slot and one spare. Launch more workers only when native admission
-  would exceed the already provisioned spare capacity, or when carrier pins
-  leave a pending native call without an eligible worker. Retain the started
-  workers for reuse until scheduler shutdown. CPU-only scheduling uses the
-  existing fast paths and adds no workers.
-- Use `min(native_limit, started_workers - parallelism)` for fresh grants and
-  waiter notices. A direct handoff transfers an already-counted grant, and a
-  cached grant remains backed across reentry, collection and reuse. A pending
+- Size automatic managed width from visible cores and CPU quota. An explicit
+  `parallelism` can select other widths within the worker budget. Preserve a
+  spare worker for native admission. Callback admission defaults to the
+  managed width.
+- Share a default budget of 10,000 Luthr-owned workers across the process.
+  Reserve capacity before creating a worker and release it after joining.
+  An explicit `carrier_limit` bounds one VM. Automatic native admission can
+  use the spare capacity of that VM up to the process budget.
+- Allocate stable carrier blocks on demand. Start one worker per managed slot
+  and one spare. Grow only when native admission needs more capacity or carrier
+  pins leave a pending call without a route. CPU-only work shares the fixed
+  number of Lua slots.
+- A VM can change its limit within the configured ceiling. Publish backed
+  capacity and outstanding grants in one admission word. A reduction prevents
+  new grants above the target while active grants drain. Retire surplus carriers
+  from the tail of the live prefix when idle and join each before reusing its
+  record.
+- Bound fresh grants and waiter notices by the native limit, the live worker
+  count and the current carrier target. A direct handoff transfers a counted
+  grant while it remains within that capacity. Cached grants stay backed
+  across reentry, collection and reuse. A pending
   native task needs an eligible route before entering C. A new standby worker
   can serve that route when the active native count is zero. A queued task can
   resume on an available managed slot to resolve a lost route, return an
@@ -71,9 +73,9 @@ prefix, release the reservation, and wake contenders. Admissions recheck
 capacity and routing after publication. The existing native wait and handoff
 protocol governs already-backed permits.
 
-A failed expansion produces a protected `LUA_ERRMEM` for the request that
-attempted creation, which maps to the SDK allocation error. Restore its execution
-scope and clear its admission state before raising. A deliverable cancellation
+A process-budget or OS creation failure produces a protected `LUA_ERRMEM` for
+the request that attempted expansion, which maps to the SDK allocation error.
+Restore its execution scope and clear its admission state before raising. A deliverable cancellation
 takes precedence. A failed creation contributes no grant or worker, and the next
 request can retry. Initialization failure joins the started prefix and frees its
 records.
@@ -93,9 +95,10 @@ may require its provider or OS operation to return before cleanup finishes.
 
 Existing coroutine semantics, the single shared heap, stack affinity for opaque
 frames, callback nesting, and explicit resource pins retain their behavior. The
-C89 configuration and statistics layouts stay intact. The SDK's `carrier_limit`
-continues to describe the configured ceiling. Lua `tasks.snapshot()` reports the
-started worker count in `workers` and the ceiling in `worker_limit`.
+C89 configuration and statistics layouts stay intact. The SDK configuration's
+`carrier_limit` sets the VM ceiling. SDK statistics and Lua
+`tasks.snapshot().worker_limit` report the current target. `workers` is the
+number of live workers. It can exceed the target while native work drains.
 `tasks.workers()` continues to return managed slots. `native_active` includes
 outstanding cached grants. Worker routing inspects the live prefix.
 

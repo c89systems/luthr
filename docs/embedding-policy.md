@@ -25,17 +25,28 @@ or VM.
 
 | Field | Default when zero |
 | --- | --- |
-| `parallelism` | Detected CPU capacity, rounded up and capped at eight slots |
-| `native_limit` | The greater of 64 and the managed width, capped by the spare capacity of an explicit `carrier_limit` |
-| `carrier_limit` | Managed slots plus native permits |
+| `parallelism` | Visible physical cores subject to the CPU quota rounded up. Falls back to visible logical CPUs when core topology is unavailable. |
+| `native_limit` | Carrier ceiling minus managed slots |
+| `carrier_limit` | Process worker limit. An explicit `native_limit` alone selects managed slots plus native permits. |
 | `callback_limit` | The selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
 
-CPU capacity uses affinity and visible quotas on Linux and online CPUs on macOS.
+Linux uses affinity and visible quotas. macOS uses the system core count.
 The scheduler starts one worker per managed slot plus one spare. Blocking
-native calls grow the live pool as needed up to `carrier_limit`. The scheduler
-reuses started workers until shutdown. An explicit carrier limit must cover
-both the managed slots and the native permits.
+native calls grow the live pool as needed. An explicit carrier ceiling must
+cover the managed slots and native permits.
+
+`luthr_lua_process_set_thread_limit()` configures the shared worker budget
+for all VMs in the process. The default is 10,000 Luthr-owned workers. A
+reduction below existing reservations returns `BUSY`. The interpreter sets
+this budget from `--max-threads` or `LUTHR_MAX_THREADS`. An embedding host
+sets it through the SDK.
+
+`luthr_lua_scheduler_set_thread_limit()` and Lua's
+`require("luthr.tasks").thread_limit([N])` control one scheduler within the
+configured ceiling. Excess workers retire at idle boundaries, retaining
+stack affinity for active native frames and pins. The scheduler reports an
+allocation error if shared capacity or the OS prevents worker creation.
 
 `luthr_lua_task_wait()` and `luthr_lua_task_poll()` return `OK` when an outcome
 is ready. Read `result.status` for the task outcome and `result.lua_status`

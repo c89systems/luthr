@@ -6,6 +6,20 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+unsigned luthr_capacity_slots(const struct luthr_capacity *capacity) {
+  unsigned slots = capacity->cores != 0 ? capacity->cores : capacity->cpus;
+  if (capacity->status == LUTHR_QUOTA_LIMITED) {
+    uint64_t quota = capacity->quota_us / capacity->period_us +
+                     (capacity->quota_us % capacity->period_us != 0);
+    if (quota < slots)
+      slots = (unsigned)quota;
+  }
+  return slots != 0 ? slots : 1;
+}
 
 const char *luthr_quota_name(enum luthr_quota status) {
   return status == LUTHR_QUOTA_LIMITED     ? "limited"
@@ -225,6 +239,32 @@ static int read_mount_quotas(struct luthr_capacity *capacity, const char *file,
   return result;
 }
 
+static unsigned affinity_cores(const cpu_set_t *affinity) {
+  cpu_set_t cores;
+  CPU_ZERO(&cores);
+  for (unsigned cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+    char path[96];
+    FILE *file;
+    unsigned first;
+    int read;
+    if (!CPU_ISSET(cpu, affinity))
+      continue;
+    snprintf(path, sizeof(path),
+             "/sys/devices/system/cpu/cpu%u/topology/core_cpus_list", cpu);
+    file = fopen(path, "r");
+    if (file == NULL)
+      return 0;
+    /* Each SMT sibling reports the same list, including offline or masked
+     * siblings when present. Its first CPU identifies the physical core. */
+    read = fscanf(file, "%u", &first);
+    fclose(file);
+    if (read != 1 || first >= CPU_SETSIZE)
+      return 0;
+    CPU_SET(first, &cores);
+  }
+  return (unsigned)CPU_COUNT(&cores);
+}
+
 int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
                         const char *mounts) {
   char *group;
@@ -236,6 +276,8 @@ int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
   capacity->cpus = (unsigned)CPU_COUNT(&capacity->affinity);
   if (capacity->cpus == 0)
     return -1;
+  capacity->cores =
+      capacity->cpus == 1 ? 1 : affinity_cores(&capacity->affinity);
   group = group_path(groups, &version);
   if (group != NULL && group[0] == '/' && strstr(group, "/../") == NULL &&
       strcmp(group, "/..") != 0 &&
@@ -264,6 +306,15 @@ int luthr_capacity_read(struct luthr_capacity *capacity, const char *groups,
   if (cpus <= 0)
     return -1;
   capacity->cpus = (unsigned)cpus;
+#if defined(__APPLE__)
+  {
+    unsigned cores;
+    size_t size = sizeof(cores);
+    if (sysctlbyname("hw.physicalcpu", &cores, &size, NULL, 0) == 0 &&
+        size == sizeof(cores) && cores <= capacity->cpus)
+      capacity->cores = cores;
+  }
+#endif
   capacity->status = LUTHR_QUOTA_UNLIMITED;
   capacity->effective_milli = (uint64_t)cpus * 1000;
   return 0;

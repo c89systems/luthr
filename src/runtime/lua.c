@@ -9,6 +9,7 @@
 #include "lprefix.h"
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "llimits.h"
+#include <luthr/tasks.h>
 #include "../lua_tasks.h"
 
 
@@ -105,6 +107,7 @@ static void print_usage (const char *badoption) {
   "  -v        show version information\n"
   "  -E        ignore environment variables\n"
   "  -W        turn warnings on\n"
+  "  --max-threads N  set the worker ceiling (default: 10000)\n"
   "  --        stop handling options\n"
   "  -         stop handling options and execute stdin\n"
   ,
@@ -295,7 +298,7 @@ static int handle_script (lua_State *L, char **argv) {
 ** argument.  Otherwise, 'first' is -1 if there is no program name,
 ** 0 if there is no script name, or the index of the script name.
 */
-static int collectargs (char **argv, int *first) {
+static int collectargs (char **argv, int *first, const char **threads) {
   int args = 0;
   int i;
   if (argv[0] != NULL) {  /* is there a program name? */
@@ -312,8 +315,16 @@ static int collectargs (char **argv, int *first) {
         return args;  /* stop handling options */
     switch (argv[i][1]) {  /* else check option */
       case '-':  /* '--' */
-        if (argv[i][2] != '\0')  /* extra characters after '--'? */
-          return has_error;  /* invalid option */
+        if (strcmp(argv[i], "--max-threads") == 0) {
+          if (argv[i + 1] == NULL || argv[i + 1][0] == '-') return has_error;
+          *threads = argv[++i];
+          break;
+        }
+        if (strncmp(argv[i], "--max-threads=", 14) == 0) {
+          *threads = argv[i] + 14;
+          break;
+        }
+        if (argv[i][2] != '\0') return has_error;
         /* if there is a script name, it comes after '--' */
         *first = (argv[i + 1] != NULL) ? i + 1 : 0;
         return args;
@@ -365,6 +376,9 @@ static int runargs (lua_State *L, char **argv, int n) {
     int option = argv[i][1];
     lua_assert(argv[i][0] == '-');  /* already checked */
     switch (option) {
+      case '-':
+        if (strcmp(argv[i], "--max-threads") == 0) i++;
+        break;
       case 'e':  case 'l': {
         int status;
         char *extra = argv[i] + 2;  /* both options need an argument */
@@ -391,6 +405,17 @@ static char *(*l_getenv)(const char *name);
 static char *no_getenv (const char *name) {
   UNUSED(name);
   return NULL;
+}
+
+static int setthreadlimit (const char *value) {
+  char *end;
+  unsigned long limit;
+  if (value == NULL) return 1;
+  if (*value < '0' || *value > '9') return 0;
+  errno = 0;
+  limit = strtoul(value, &end, 10);
+  return errno == 0 && *end == '\0' && limit >= 2 && limit <= INT_MAX &&
+    luthr_lua_process_set_thread_limit(cast_uint(limit)) == LUTHR_LUA_RUNTIME_OK;
 }
 
 
@@ -765,8 +790,9 @@ static void doREPL (lua_State *L) {
 static int pmain (lua_State *L) {
   int argc = (int)lua_tointeger(L, 1);
   char **argv = (char **)lua_touserdata(L, 2);
+  const char *threads = NULL;
   int script;
-  int args = collectargs(argv, &script);
+  int args = collectargs(argv, &script, &threads);
   int optlim = (script > 0) ? script : argc; /* first argv not an option */
   luaL_checkversion(L);  /* check that interpreter has correct version */
   if (args == has_error) {  /* bad arg? */
@@ -782,6 +808,10 @@ static int pmain (lua_State *L) {
   }
   else
     l_getenv = &getenv;
+  if (!setthreadlimit(threads != NULL ? threads : l_getenv("LUTHR_MAX_THREADS"))) {
+    l_message(progname, "thread limit must be an integer between 2 and INT_MAX");
+    return 0;
+  }
   luai_openlibs(L);  /* open standard libraries */
   luthr_cli_preload_tasks(L);
   createargtable(L, argv, argc, script);  /* create table 'arg' */

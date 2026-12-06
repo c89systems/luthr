@@ -180,7 +180,11 @@ int main(int argc, char **argv) {
   LuaScheduler scheduler = {0};
   LuaScheduledTask task = {0};
   LuaScheduledTask native_tasks[2] = {0};
-  LuaSchedulerConfig config = {2, 3, 1, 1, 1};
+  LuaSchedulerConfig config = {.slots = 2,
+                               .carriers = 3,
+                               .native_limit = 1,
+                               .quantum_polls = 1,
+                               .callback_limit = 1};
   pthread_t collector, pauser;
   struct timespec deadline;
   int status, results, single, stopped, pause, blocked, coroutine;
