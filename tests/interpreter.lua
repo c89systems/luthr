@@ -29,5 +29,22 @@ local long_keys = function()
 end
 assert(long_keys() == 42)
 assert(assert(load(string.dump(long_keys)))() == 42)
+collectgarbage("generational")
+local retained = {}
+for pass = 1, 4 do
+  local file <close> = assert(io.tmpfile())
+  for i = 1, 2048 do assert(file:write("line-", i, "\n")) end
+  assert(file:seek("set"))
+  local i = 0
+  for line in file:lines() do
+    i = i + 1
+    assert(line == "line-" .. i)
+    if i % 23 == 0 then
+      if pass == 1 then retained[i] = line else assert(retained[i] == line) end
+    end
+  end
+  assert(i == 2048)
+  collectgarbage("step")
+end
 collectgarbage("collect")
 print("interpreter behavior: passed")
