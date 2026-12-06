@@ -33,10 +33,16 @@ wait_for() {
     grep -qF "$marker" "$output"
 }
 
-wait_for_rounds() {
-    local output=$1
+wait_for_recovery() {
+    local output=$1 remaining=$2
     for ((attempt=0; attempt<300; attempt++)); do
-        if [[ $(awk -F 'NETWORK STALL SIMULATION ON' '{n += NF - 1} END {print n + 0}' "$output") -ge 3 ]]; then
+        if awk -v remaining="$remaining" '
+            {
+                overlap = index($0, "[ 2 SIMULATED NETWORK STALLS ]")
+                if (overlap && index(substr($0, overlap), remaining)) found = 1
+            }
+            END { exit !found }
+        ' "$output"; then
             return
         fi
         sleep 0.02
@@ -53,50 +59,51 @@ stop_demo() {
     grep -qF $'\e[?25h\e[?1049l' "$output"
 }
 
-check_wait() {
-    local client=$1 columns=$2 lines=$3 output=$4
+check_overlap() {
+    local seed=$1 output=$2 first=$3 second=$4 paired=$5 remaining=$6
     local before after
-    local dim_row=$'\e[25;1H\e[38;5;244m└─ \e[2;38;5;250mUNRESPONSIVE'
-    local paired='[ 2 SIMULATED NETWORK STALLS ]'
     local red=$'\e\\[1;91m'
-    COLUMNS=$columns LINES=$lines "$client" "$demo" \
-        --tick-ms 1 --latency-ms 1800 >"$output" 2>"$output.err" &
+    COLUMNS=174 LINES=49 "$interpreter" "$demo" --seed "$seed" \
+        --tick-ms 1 --latency-ms 2200 >"$output" 2>"$output.err" &
     job=$!
-    local alert=$'\e[1;5;91m[ SIMULATED NETWORK STALL ]\e[0m\e[1;91m'
-    if [[ "$client" == "$interpreter" ]]; then
-        wait_for "$output" "$paired"
-        wait_for "$output" "$dim_row"
-        grep -qE "${red} 01/P1 +[1-9][0-9]* +[0-9]+ WAIT" "$output"
-    else
-        wait_for "$output" "${alert}  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
-        sleep 0.10
-    fi
-    # Count acknowledged turns while match 1 player 1 is blocked.
+    wait_for "$output" "$paired"
+    sleep 0.35
+    grep -qE "${red} $first +[1-9][0-9]* +[0-9]+ WAIT" "$output"
+    grep -qE "${red} $second +[1-9][0-9]* +[0-9]+ WAIT" "$output"
     before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
-    sleep 0.50
+    sleep 0.25
     after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
-    if [[ "$client" == "$interpreter" ]]; then
-        test "$after" -gt "$before"
-    else
-        test "$after" -eq "$before"
-    fi
-    wait_for_rounds "$output"
+    test "$after" -gt "$before"
+    wait_for_recovery "$output" "$remaining"
     stop_demo "$output"
-    if [[ "$client" == "$interpreter" ]]; then
-        test "$(grep -oF "$paired" "$output" | wc -l)" -eq 1
-        grep -qE "${red} 0[2-4]/P[12] +[1-9][0-9]* +[0-9]+ WAIT" "$output"
-    else
-        test "$(grep -oF '[ SIMULATED NETWORK STALL ]' "$output" | wc -l)" -eq 2
-        if grep -qF -e "$paired" -e 'UNRESPONSIVE' "$output"; then return 1; fi
-    fi
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
         grep -qF "MATCH 0$match" "$output"
     done
 }
 
-check_wait "$interpreter" 174 49 "$scratch/luthr"
-check_wait "$upstream" 213 59 "$scratch/upstream"
+check_overlap 21 "$scratch/luthr" '01/P1' '04/P1' \
+    'M01/P1 + M04/P1 WAITING FOR TCP' 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
+check_overlap 85 "$scratch/luthr-first-recovers-last" '04/P1' '03/P2' \
+    'M03/P2 + M04/P1 WAITING FOR TCP' 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
+
+check_serial_wait() {
+    local output=$1 before after
+    COLUMNS=213 LINES=59 "$upstream" "$demo" --seed 21 \
+        --tick-ms 1 --latency-ms 2200 >"$output" 2>"$output.err" &
+    job=$!
+    wait_for "$output" 'MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY'
+    sleep 0.10
+    before=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    sleep 0.50
+    after=$(grep -oE '[0-9]{2} ACK' "$output" | wc -l)
+    test "$after" -eq "$before"
+    wait_for "$output" 'MATCH 04 / PLAYER 1 WAITING FOR TCP REPLY'
+    stop_demo "$output"
+    if grep -qF -e '[ 2 SIMULATED NETWORK STALLS ]' -e 'UNRESPONSIVE' "$output"; then return 1; fi
+}
+
+check_serial_wait "$scratch/upstream"
 grep -qF 'LUTHR WORKER THREADS' "$scratch/luthr"
 grep -qF 'LUA COOPERATIVE COROUTINES' "$scratch/upstream"
 grep -qF 'LUTHR SCHEDULER' "$scratch/luthr"
@@ -112,14 +119,16 @@ for position in $'\e[2;1H' $'\e[2;99H' $'\e[53;147H'; do
 done
 
 check_results() {
-    local client=$1 output=$2
+    local client=$1 output=$2 wins draws
     COLUMNS=148 LINES=53 "$client" "$demo" --tick-ms 0 --latency-ms 0 \
         >"$output" 2>"$output.err" &
     job=$!
     wait_for "$output" 'ALL MATCHES COMPLETE   CTRL-C TO EXIT'
-    test "$(grep -oE 'MATCH 0[1-4] +/ +P[12] WINS / P[12] LOSES' "$output" | wc -l)" -eq 4
-    test "$(grep -oF 'TOPPED OUT' "$output" | wc -l)" -eq 4
-    test "$(grep -oF 'WINNER' "$output" | wc -l)" -eq 4
+    wins=$( { grep -oE 'MATCH 0[1-4] +/ +P[12] WINS / P[12] LOSES' "$output" || true; } | wc -l)
+    draws=$( { grep -oE 'MATCH 0[1-4] +/ +DRAW' "$output" || true; } | wc -l)
+    test "$((wins + draws))" -eq 4
+    test "$(grep -oE 'TOPPED OUT R[1-9][0-9]*' "$output" | wc -l)" -ge "$((wins + 2 * draws))"
+    test "$( { grep -oF 'WINNER' "$output" || true; } | wc -l)" -eq "$wins"
     grep -qE 'ACK  \+[0-9]{2} / -(0[1-9]|[1-9][0-9])' "$output"
     sleep 0.25
     if grep -qF $'\e[?1049l' "$output"; then return 1; fi

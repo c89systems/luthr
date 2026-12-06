@@ -314,9 +314,15 @@ function Game:garbage(count)
     return true
 end
 
-function Game.winner(left_out, right_out)
-    if left_out and (not right_out or left_out <= right_out) then return 2 end
-    if right_out then return 1 end
+-- A live player still has a chance to equal or pass a toppled opponent's round.
+-- Zero means both players topped out on the same round. Nil means keep playing.
+function Game.winner(left, right)
+    if left.top_out and right.top_out then
+        if left.top_out == right.top_out then return 0 end
+        return left.top_out > right.top_out and 1 or 2
+    end
+    if left.top_out and right.survived >= left.top_out then return 2 end
+    if right.top_out and left.survived >= right.top_out then return 1 end
 end
 
 return Game

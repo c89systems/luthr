@@ -48,7 +48,7 @@ function View.layout(game, columns, rows)
 end
 
 function View.snapshot(game, piece, pose, landing)
-    return {moves = game.moves, lines = game.lines, score = game.score,
+    return {moves = game.moves, lines = game.lines, score = game.score, survived = game.survived or 0,
         confirmed = game.confirmed or 0, sent = game.sent or 0, received = game.received or 0,
         piece = piece, pose = pose, landing = landing,
         colors = table.concat(game.colors)}
@@ -102,7 +102,10 @@ function View.panel(game, id, snapshot, layout, status, dim)
 end
 
 function View.result(left, right, winner)
+    if winner == 0 then return "DRAW" end
     if winner then return ("P%d WINS / P%d LOSES"):format(winner, 3 - winner) end
+    if left.top_out then return ("P1 OUT R%d / P2 AT R%d"):format(left.top_out, right.survived + 1) end
+    if right.top_out then return ("P2 OUT R%d / P1 AT R%d"):format(right.top_out, left.survived + 1) end
     if left.score == right.score then return "SCORES TIED" end
     return ("P%d SCORE LEAD"):format(left.score > right.score and 1 or 2)
 end
@@ -243,8 +246,10 @@ function View.paint(terminal, frames, previous, display)
             local snapshot, last = frames[id], previous[id]
             local seat = id - left + 1
             local status, dim
-            if winner then
-                status = winner == seat and "WINNER" or "TOPPED OUT"
+            if winner == seat then
+                status = "WINNER"
+            elseif snapshot.top_out then
+                status = ("TOPPED OUT R%d"):format(snapshot.top_out)
             elseif unresponsive(snapshot, display.now) then
                 status, dim = "UNRESPONSIVE", true
             elseif snapshot.lag then

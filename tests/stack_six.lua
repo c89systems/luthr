@@ -241,10 +241,17 @@ do
     end
 end
 
-assert(Game.winner(nil, nil) == nil)
-assert(Game.winner(1, nil) == 2)
-assert(Game.winner(nil, 1) == 1)
-assert(Game.winner(1, 2) == 2 and Game.winner(2, 1) == 1)
+assert(Game.winner({survived = 44}, {survived = 20}) == nil)
+assert(Game.winner({top_out = 43}, {survived = 19}) == nil)
+assert(Game.winner({survived = 20}, {top_out = 43}) == nil)
+assert(Game.winner({top_out = 26}, {survived = 25}) == nil)
+assert(Game.winner({top_out = 26}, {survived = 26}) == 2)
+assert(Game.winner({survived = 26}, {top_out = 26}) == 1)
+assert(Game.winner({top_out = 43}, {top_out = 44}) == 2)
+assert(Game.winner({top_out = 43}, {top_out = 38}) == 1)
+assert(Game.winner({top_out = 43}, {top_out = 43}) == 0)
 assert(View.result({score = 2}, {score = 1}) == "P1 SCORE LEAD")
 assert(View.result({score = 2}, {score = 2}) == "SCORES TIED")
+assert(View.result({top_out = 43}, {survived = 19}) == "P1 OUT R43 / P2 AT R20")
+assert(View.result({top_out = 43}, {top_out = 43}, 0) == "DRAW")
 assert(View.result({score = 2}, {score = 1}, 2) == "P2 WINS / P1 LOSES")

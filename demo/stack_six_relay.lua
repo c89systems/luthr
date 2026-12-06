@@ -23,19 +23,28 @@ local function reply(peer, message)
     if not sent and err ~= "closed" then error(err, 0) end
 end
 
-local delayed, target, next_stall = {}, 1, 0
-local deadline, second, paired = nil, nil, true
+local delayed, active_stalls, next_stall = {}, 0, 0
 
-local function choose_target(except_match)
+local function choose_target()
     local candidates = {}
     for id = 1, 8 do
-        if peers[id] and (id + 1) // 2 ~= except_match then candidates[#candidates + 1] = id end
+        if peers[id] and not delayed[id] then candidates[#candidates + 1] = id end
     end
     if #candidates > 0 then return candidates[math.random(#candidates)] end
 end
 
+local target = latency > 0 and choose_target() or nil
 while next(ids) do
-    local timeout = deadline and math.max(0, deadline - socket.gettime()) or 5
+    local now, timeout = socket.gettime(), 5
+    for id, wait in pairs(delayed) do
+        if now >= wait.due then
+            reply(peers[id], wait.response)
+            delayed[id], active_stalls = nil, active_stalls - 1
+        else
+            timeout = math.min(timeout, wait.due - now)
+        end
+    end
+    if not target and latency > 0 then target = choose_target() end
     local readers = {}
     for peer in pairs(ids) do readers[#readers + 1] = peer end
     local ready, _, err = socket.select(readers, nil, timeout)
@@ -46,21 +55,19 @@ while next(ids) do
             partial[peer] = nil
             local attack = assert(tonumber(line:match("^([0-4])$")), "invalid attack received")
             local id = ids[peer]
+            assert(not delayed[id], "request arrived before its previous reply")
             local opponent = id % 2 == 1 and id + 1 or id - 1
-            incoming[opponent] = incoming[opponent] + attack
+            if peers[opponent] then incoming[opponent] = incoming[opponent] + attack end
             local response = ("%d\n"):format(incoming[id])
             incoming[id] = 0
             local now = socket.gettime()
-            if latency > 0 and not deadline and id == target and now >= next_stall then
-                deadline = now + latency
-                second = paired and choose_target((id + 1) // 2) or nil
-                paired = not paired
+            if id == target and active_stalls < 2 and now >= next_stall then
+                local duration = latency * (0.2 + 0.8 * math.random())
+                -- Arm the next stall independently of when this reply is released.
+                next_stall = now + latency * (0.25 + 1.5 * math.random())
+                delayed[id], active_stalls = {response = response, due = now + duration}, active_stalls + 1
+                target = choose_target()
                 reply(peer, "LAG\n")
-                delayed[id] = response
-            elseif id == second and delayed[target] and now + latency / 4 < deadline then
-                -- Share the primary deadline so a paired round uses the same cooldown.
-                reply(peer, "LAG\n")
-                delayed[id], second = response, nil
             else
                 reply(peer, response)
             end
@@ -68,21 +75,11 @@ while next(ids) do
             local id = ids[peer]
             ids[peer], peers[id], partial[peer] = nil, nil, nil
             peer:close()
-            delayed[id] = nil
-            if id == target and not deadline then
-                target = choose_target()
-            elseif id == second then
-                second = choose_target((target + 1) // 2)
-            end
+            if delayed[id] then delayed[id], active_stalls = nil, active_stalls - 1 end
+            if id == target then target = choose_target() end
         else
             assert(failure == "timeout" and #prefix < 32, failure)
             partial[peer] = prefix
         end
-    end
-    if deadline and (socket.gettime() >= deadline or not next(delayed)) then
-        for id, response in pairs(delayed) do reply(peers[id], response) end
-        delayed, deadline, second = {}, nil, nil
-        next_stall = socket.gettime() + latency / 2
-        target = choose_target((target + 1) // 2) or choose_target()
     end
 end

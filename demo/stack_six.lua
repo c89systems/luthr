@@ -8,11 +8,11 @@ Stack Six | Four falling-block versus matches (minimum 148×49)
 Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
   --seed N        Seed piece bags, player decisions, and stall targets (default: 42)
-  --latency-ms N  Set the primary stall duration (default: 6500, 0 disables)
+  --latency-ms N  Set the maximum random stall duration (default: 5000, 0 disables)
   --tick-ms N     Set animation frame duration (default: 25)
 ]]
 
-local options = {seed = 42, ["latency-ms"] = 6500, ["tick-ms"] = 25}
+local options = {seed = 42, ["latency-ms"] = 5000, ["tick-ms"] = 25}
 local limits = {seed = {0, 1000000000},
     ["latency-ms"] = {0, 10000}, ["tick-ms"] = {0, 1000}}
 for i = 1, #arg, 2 do
@@ -63,9 +63,9 @@ local function play(game, bag, peer, publish, step, cooperative)
     local function wait_frames(count)
         for _ = 1, count do step() end
     end
-    local function top_out()
+    local function top_out(round)
         local snapshot = View.snapshot(game)
-        snapshot.top_out = socket.gettime()
+        snapshot.top_out = round
         publish(snapshot)
     end
 
@@ -74,7 +74,7 @@ local function play(game, bag, peer, publish, step, cooperative)
         local piece = bag:draw()
         local pose = game:spawn(piece)
         if not pose then
-            top_out()
+            top_out(game.moves + 1)
             return
         end
         local function animate()
@@ -118,10 +118,12 @@ local function play(game, bag, peer, publish, step, cooperative)
         game.sent = (game.sent or 0) + cleared
         game.received = (game.received or 0) + incoming
         if not game:garbage(incoming) then
-            top_out()
+            top_out(game.moves)
             return
         end
+        game.survived = game.moves
         publish(View.snapshot(game))
+        step()
     end
 end
 
@@ -164,6 +166,7 @@ local function start_cooperative(game, bag, peer, publish)
     local function advance()
         local ok, err = coroutine.resume(worker, game, bag, peer, publish, coroutine.yield, true)
         if not ok then error(err, 0) end
+        if coroutine.status(worker) == "dead" then peer:close() end
     end
     local function stop()
         coroutine.close(worker)
@@ -213,7 +216,7 @@ local function run()
     end
     local start = threaded and start_threaded or start_cooperative
     local mode = threaded and "LUTHR WORKER THREADS" or "LUA COOPERATIVE COROUTINES"
-    local frames, previous = {}, {matches = {}}
+    local frames, visible, previous = {}, {}, {matches = {}}
     local display = {mode = mode, threaded = threaded, latency = options["latency-ms"],
         winners = {}, completed = 0}
     for id = 1, 8 do
@@ -232,15 +235,13 @@ local function run()
         for match = 1, 4 do
             if not display.winners[match] then
                 local left = 2 * match - 1
-                local winner = Game.winner(frames[left].top_out, frames[left + 1].top_out)
+                visible[left], visible[left + 1] = frames[left], frames[left + 1]
+                local winner = Game.winner(visible[left], visible[left + 1])
                 if winner then
                     display.winners[match] = winner
                     display.completed = display.completed + 1
                     stop(players[left])
                     stop(players[left + 1])
-                else
-                    players[left].advance()
-                    if not frames[left].top_out then players[left + 1].advance() end
                 end
             end
         end
@@ -251,7 +252,12 @@ local function run()
             if diagnostics then display.scheduler = diagnostics.snapshot() end
             next_sample = display.now + 0.15
         end
-        View.paint(terminal, frames, previous, display)
+        View.paint(terminal, visible, previous, display)
+        for id, player in ipairs(players) do
+            if not display.winners[(id + 1) // 2] and not visible[id].top_out then
+                player.advance()
+            end
+        end
         local delay = display.completed == 4 and 100 or tick
         if delay > 0 then
             if threaded then os.sleep(delay) else socket.sleep(delay / 1000) end

@@ -14,21 +14,24 @@ build/release/luthr demo/stack_six.lua
 lua demo/stack_six.lua
 ```
 
-The local TCP relay repeats 6.5-second stalls, choosing new players at random
-after the first stall. Every other stall can delay a second reply in a different
-match during the same interval. A bright-red warning names the waiting players
-and blinks on terminals that support it.
-On Luthr, their boards dim and the scheduler marks their rows **WAIT** while
-other players keep completing turns. The cooperative Lua display freezes
-with the first pending reply shown in the banner.
+The local TCP relay selects random players and delays their replies for
+1–5 seconds by default. Delays start and end independently, with up to two
+outstanding at a time. On Luthr the waiting players' boards dim and their
+scheduler rows show **WAIT** while other players keep completing turns.
+Each board recovers when its own reply arrives. The cooperative Lua display
+freezes during a blocking read, and consecutive waits can look like one
+longer pause. A bright-red warning names the waiting players and blinks on
+terminals that support it.
 
 When the terminal has room on the right, the scheduler panel shows VM frame
 progress and task and worker counts. Luthr also shows the last observed worker
 and logical CPU for each player. A sample can change as a coroutine moves.
 
-Each match ends when a player tops out. Its header and boards show the winner
-and the player who topped out. The footer tracks acknowledged turns and garbage
-rows sent and received during play. The final screen stays open until Ctrl-C.
+When a player tops out, the opponent wins by surviving that round. A player
+behind in rounds keeps playing until they reach it or top out. If both top
+out in the same round, the match is a draw. The footer tracks acknowledged
+turns and garbage rows sent and received during play. The final screen stays
+open until Ctrl-C.
 
 Resize the terminal before launching. Set both `COLUMNS` and `LINES` when
 redirecting output. Ctrl-C restores the terminal. Use `--help` for seed,
