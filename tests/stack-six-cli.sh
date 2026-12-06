@@ -99,7 +99,7 @@ check_overlap() {
     stop_demo "$output"
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
-        grep -qF "MATCH 0$match" "$output"
+        grep -qF $'\e[1;38;5;159m'"M0$match"$'\e[0m' "$output"
     done
 }
 
@@ -139,7 +139,7 @@ grep -qF '1 VM thread' "$scratch/upstream"
 for position in $'\e[2;1H' $'\e[26;79H' $'\e[49;117H'; do
     grep -qF "$position" "$scratch/luthr"
 done
-for position in $'\e[2;1H' $'\e[2;99H' $'\e[53;147H'; do
+for position in $'\e[2;1H' $'\e[2;99H' $'\e[51;147H'; do
     grep -qF "$position" "$scratch/upstream"
 done
 
@@ -149,13 +149,13 @@ check_results() {
         >"$output" 2>"$output.err" &
     job=$!
     wait_for "$output" 'ALL MATCHES COMPLETE   CTRL-C TO EXIT'
-    wins=$( { grep -oE 'MATCH 0[1-4] +/ +P[12] WINS / P[12] LOSES' "$output" || true; } | wc -l)
-    draws=$( { grep -oE 'MATCH 0[1-4] +/ +DRAW' "$output" || true; } | wc -l)
-    test "$((wins + draws))" -eq 4
     local loss=$'\e\\[91m└─ \e\\[1;91mTOPPED OUT R[1-9][0-9]*'
     local winner=$'\e[92m└─ \e[1;5;92mWINNER\e[0m\e[92m'
+    wins=$( { grep -oF "$winner" "$output" || true; } | wc -l)
+    draws=$( { grep -oF $'\e[1;38;5;159mDRAW\e[0m' "$output" || true; } | wc -l)
+    test "$((wins + draws))" -eq 4
     test "$(grep -oE "$loss" "$output" | wc -l)" -ge "$((wins + 2 * draws))"
-    test "$( { grep -oF "$winner" "$output" || true; } | wc -l)" -eq "$wins"
+    grep -qE $'P[12]  [1-9][0-9]* pts  \e\\[1;38;5;16;48;5;159m LEADS \e\\[0m' "$output"
     grep -qE $'ACK  \e\\[1;38;5;120m\\+[0-9]{2}\e\\[1;38;5;159m / \e\\[1;38;5;215m-(0[1-9]|[1-9][0-9])' "$output"
     sleep 0.25
     if grep -qF $'\e[?1049l' "$output"; then return 1; fi

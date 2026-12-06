@@ -244,9 +244,9 @@ local too_small, min_columns, min_rows = View.layout(Game, 147, 49)
 assert(not too_small and min_columns == 148 and min_rows == 49)
 assert(not View.layout(Game, 174, 48))
 local compact = assert(View.layout(Game, 174, 49))
-assert(compact.compact and compact.height == Game.height + 1 and compact.match_spacing == 0)
+assert(compact.height == Game.height + 2 and compact.match_spacing == 0)
 local layout = assert(View.layout(Game, 148, 53))
-assert(not layout.compact)
+assert(layout.match_spacing == 2)
 local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel == 24)
 assert(panel[1]:find("\27[1;38;5;229mP1", 1, true))
@@ -271,9 +271,9 @@ local output = {
     flush = function() return true end,
 }
 
-local function check_match_heading(frame, width, left, right)
-    local heading = visible(assert(frame:match("\27%[2;1H(.-)\27%[%d+;%d+H")))
-    assert(heading:sub(1, #left) == left and heading:sub(-#right) == right)
+local function check_score(frame, column, width, expected)
+    local heading = visible(assert(frame:match("\27%[2;" .. column .. "H(.-)\27%[%d+;%d+H")))
+    assert(heading:find("┌─ " .. expected, 1, true) == 1 and heading:sub(-#"┐") == "┐")
     assert(utf8.len(heading) == width)
 end
 
@@ -292,13 +292,14 @@ do
     local display = {mode = "LUA COOPERATIVE COROUTINES", winners = {}, completed = 0, latency = 6500, now = 1}
     View.paint(screen, frames, previous, display)
     assert(#writes == 1)
-    for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "29;1", "29;79", "53;117"}) do
+    for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "28;1", "28;79", "51;117"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
     end
-    check_match_heading(writes[1], layout.match_width, "─", "─")
-    check_versus_positions(writes[1], {"14;35", "14;113", "41;35", "41;113"})
+    check_score(writes[1], 1, layout.width, "P1  0 pts")
+    check_score(writes[1], 39, layout.width, "P2  0 pts")
+    check_versus_positions(writes[1], {"13;35", "13;113", "39;35", "39;113"})
     for match = 1, 4 do
-        assert(writes[1]:find(("MATCH %02d   /   SCORES TIED"):format(match), 1, true))
+        assert(writes[1]:find(("\27[1;38;5;159mM%02d\27[0m"):format(match), 1, true))
     end
     assert(writes[1]:find("NETWORK STALL SIMULATION ON", 1, true))
     View.paint(screen, frames, previous, display)
@@ -316,7 +317,7 @@ do
     View.paint(screen, frames, previous, display)
     assert(writes[3]:find("\27[1;91mUNRESPONSIVE\27[0m\27[38;5;244m", 1, true))
     assert(writes[3]:find("\27[48;5;232m", 1, true))
-    assert(not writes[3]:find("\27[4;39H", 1, true), "dimmed the opponent")
+    assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
 
     frames[3] = View.snapshot(game)
     frames[3].waiting_since, frames[3].lag = 1, true
@@ -335,26 +336,53 @@ assert(writes[6]:find("\27[?1049l", 1, true))
 do
     local screen <close> = View.terminal(output, compact, Game)
     local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
-    frames[1] = View.snapshot(game)
-    frames[1].top_out = 33
-    View.paint(screen, frames, {matches = {}}, {
-        mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
-    })
+    local previous = {matches = {}}
+    local display = {mode = "LUTHR WORKER THREADS", winners = {}, completed = 0, latency = 0, now = 1}
+    View.paint(screen, frames, previous, display)
     local frame = writes[7]
-    check_match_heading(frame, compact.match_width, "┌", "┐")
+    check_score(frame, 1, compact.width, "P1  0 pts")
+    check_score(frame, 39, compact.width, "P2  0 pts")
     check_versus_positions(frame, {"13;35", "13;113", "37;35", "37;113"})
-    assert(visible(frame):find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
-    assert(frame:find("\27[1;38;5;229mP1 000000  \27[1;38;5;183mP2 000000\27[1;38;5;159m PTS", 1, true))
-    assert(frame:find("\27[3;1H\27[91m│", 1, true))
-    assert(frame:find("\27[3;39H\27[92m│", 1, true))
-    assert(frame:find("\27[25;1H\27[91m└─ \27[1;91mTOPPED OUT R33\27[0m\27[91m", 1, true))
-    assert(frame:find("\27[25;39H\27[92m└─ \27[1;5;92mWINNER\27[0m\27[92m", 1, true))
+    assert(frame:find("\27[14;34H\27[1;38;5;159mTIED\27[0m", 1, true))
     for _, position in ipairs({"2;1", "2;79", "25;117", "26;1", "26;79", "49;117"}) do
         assert(frame:find("\27[" .. position .. "H", 1, true))
     end
     for row in frame:gmatch("\27%[(%d+);%d+H") do
         assert(tonumber(row) <= 49)
     end
+
+    local badge = "\27[1;38;5;16;48;5;159m LEADS \27[0m"
+    frames[1] = View.snapshot(game)
+    frames[1].score = 615
+    View.paint(screen, frames, previous, display)
+    assert(writes[8]:find("\27[1;38;5;229mP1  615 pts  " .. badge, 1, true))
+    assert(writes[8]:find("\27[14;34H\27[1;38;5;159m    \27[0m", 1, true))
+
+    frames[2] = View.snapshot(game)
+    frames[2].score = 920
+    View.paint(screen, frames, previous, display)
+    frame = writes[9]
+    assert(frame:find("\27[1;38;5;229mP1  615 pts\27[0m", 1, true), "old lead badge persisted")
+    assert(frame:find("\27[1;38;5;183mP2  920 pts  " .. badge, 1, true))
+
+    frames[2] = View.snapshot(game)
+    frames[2].score, frames[2].top_out = 920, 33
+    View.paint(screen, frames, previous, display)
+    assert(writes[10]:find("P1  615 pts  \27[1;38;5;159mR1/33\27[0m", 1, true))
+    assert(not writes[10]:find(badge, 1, true))
+
+    frames[1] = View.snapshot(game)
+    frames[1].score, frames[1].survived = 615, 33
+    frames[3], frames[4] = View.snapshot(game), View.snapshot(game)
+    frames[3].top_out, frames[4].top_out = 24, 24
+    display.winners[1], display.winners[2], display.completed = 1, 0, 2
+    View.paint(screen, frames, previous, display)
+    frame = writes[11]
+    assert(frame:find("\27[3;1H\27[92m│", 1, true))
+    assert(frame:find("\27[25;1H\27[92m└─ \27[1;5;92mWINNER\27[0m\27[92m", 1, true))
+    assert(frame:find("\27[14;112H\27[1;38;5;159mDRAW\27[0m", 1, true))
+    assert(writes[10]:find("\27[3;39H\27[91m│", 1, true))
+    assert(writes[10]:find("\27[25;39H\27[91m└─ \27[1;91mTOPPED OUT R33\27[0m\27[91m", 1, true))
 end
 
 assert(Game.winner({survived = 44}, {survived = 20}) == nil)
@@ -366,8 +394,3 @@ assert(Game.winner({survived = 26}, {top_out = 26}) == 1)
 assert(Game.winner({top_out = 43}, {top_out = 44}) == 2)
 assert(Game.winner({top_out = 43}, {top_out = 38}) == 1)
 assert(Game.winner({top_out = 43}, {top_out = 43}) == 0)
-assert(View.result({score = 2}, {score = 1}) == "P1 SCORE LEAD")
-assert(View.result({score = 2}, {score = 2}) == "SCORES TIED")
-assert(View.result({top_out = 43}, {survived = 19}) == "P1 OUT R43 / P2 AT R20")
-assert(View.result({top_out = 43}, {top_out = 43}, 0) == "DRAW")
-assert(View.result({score = 2}, {score = 1}, 2) == "P2 WINS / P1 LOSES")

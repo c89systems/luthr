@@ -6,8 +6,9 @@ at their own pace. Both players choose legal placements, rotate and shift the fa
 piece, and send one garbage row to their rival for every line they clear.
 
 Run from the checkout with LuaSocket installed for Lua 5.5 and a UTF-8 terminal
-of at least 148 columns by 49 rows. The compact layout puts both scores
-in the shared match header. Use the same entrypoint on either runtime.
+of at least 148 columns by 49 rows. Each board shows its own score, with a
+**LEADS** badge next to the higher score while both players are in play. Use
+the same entrypoint on either runtime.
 
 ```sh
 build/release/luthr demo/stack_six.lua

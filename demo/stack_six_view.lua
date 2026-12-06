@@ -4,6 +4,7 @@ local reset = ansi .. "0m"
 local border = ansi .. "38;5;244m"
 local highlight = ansi .. "1;38;5;159m"
 local player_colors = {ansi .. "1;38;5;229m", ansi .. "1;38;5;183m"}
+local lead_badge = ansi .. "1;38;5;16;48;5;159m LEADS "
 local sent_color = ansi .. "1;38;5;120m"
 local received_color = ansi .. "1;38;5;215m"
 local dim_highlight = ansi .. "2;38;5;250m"
@@ -20,9 +21,8 @@ local pair_gap, match_gap, row_gap = 6, 8, 2
 function View.layout(game, columns, rows)
     local reserved_columns = 8 + 2 * pair_gap + match_gap
     local minimum_rows = 5 + 2 * game.height
-    local compact = rows < minimum_rows + 2 + row_gap
-    local match_spacing = compact and 0 or row_gap
-    local reserved_rows = compact and 5 or 7 + row_gap
+    local match_spacing = rows >= minimum_rows + row_gap and row_gap or 0
+    local reserved_rows = 5 + match_spacing
     local columns_per_cell = (columns - reserved_columns) // (game.width * 4)
     local rows_per_cell = (rows - reserved_rows) // (game.height * 2)
     if columns_per_cell < 3 or rows_per_cell < 1 then
@@ -46,15 +46,14 @@ function View.layout(game, columns, rows)
     local grid_width = 2 * match_width + match_gap
     local sidebar_width = columns - grid_width - 2
     return {width = width, match_width = match_width,
-        height = game.height * rows_per_cell + (compact and 1 or 2), cell_rows = rows_per_cell,
-        compact = compact, match_spacing = match_spacing,
+        height = game.height * rows_per_cell + 2, cell_rows = rows_per_cell, match_spacing = match_spacing,
         sidebar_column = grid_width + 3, sidebar_width = sidebar_width >= 22 and sidebar_width or nil,
         styles = styles, ghost = ansi .. "38;5;246;48;5;236m" .. marker,
         dim_empty = ansi .. "48;5;232m" .. blank, dim_block = ansi .. "48;5;239m" .. blank}
 end
 
 function View.snapshot(game, piece, pose, landing)
-    return {moves = game.moves, lines = game.lines, score = game.score, survived = game.survived or 0,
+    return {moves = game.moves, score = game.score, survived = game.survived or 0,
         confirmed = game.confirmed or 0, sent = game.sent or 0, received = game.received or 0,
         piece = piece, pose = pose, landing = landing,
         colors = table.concat(game.colors)}
@@ -72,7 +71,7 @@ local function contains(turn, dx, dy)
         and (turn.rows[dy + 1] & (1 << dx)) ~= 0
 end
 
-function View.panel(game, id, snapshot, layout, status, dim, won)
+function View.panel(game, id, snapshot, layout, status, dim, won, badge)
     local piece, pose, offset = snapshot.piece, snapshot.pose, 1
     local turn = pose and game.pieces[piece][pose.rotation]
     local width, styles = layout.width, layout.styles
@@ -84,12 +83,10 @@ function View.panel(game, id, snapshot, layout, status, dim, won)
     elseif snapshot.lag or dim then
         footer_accent = warning
     end
-    local rows = {}
-    if not layout.compact then
-        local score_color = dim and dim_highlight or player_colors[id]
-        rows[1] = edge("┌", ("P%d   %06d PTS   %04d LN"):format(id,
-            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, score_color, frame)
-    end
+    local score = ("P%d  %d pts"):format(id, math.min(snapshot.score, 999999))
+    if badge then score = score .. "  " .. badge end
+    local score_color = dim and dim_highlight or player_colors[id]
+    local rows = {edge("┌", score, "┐", width, score_color, frame)}
     for row = 1, game.height do
         local cells = {frame .. "│"}
         for col = 1, game.width do
@@ -115,15 +112,6 @@ function View.panel(game, id, snapshot, layout, status, dim, won)
         sent_color, math.min(snapshot.sent, 99), highlight, received_color, math.min(snapshot.received, 99))
     rows[#rows + 1] = edge("└", footer, "┘", width, footer_accent or accent, frame)
     return rows
-end
-
-function View.result(left, right, winner)
-    if winner == 0 then return "DRAW" end
-    if winner then return ("P%d WINS / P%d LOSES"):format(winner, 3 - winner) end
-    if left.top_out then return ("P1 OUT R%d / P2 AT R%d"):format(left.top_out, right.survived + 1) end
-    if right.top_out then return ("P2 OUT R%d / P1 AT R%d"):format(right.top_out, left.survived + 1) end
-    if left.score == right.score then return "SCORES TIED" end
-    return ("P%d SCORE LEAD"):format(left.score > right.score and 1 or 2)
 end
 
 function View.terminal(output, layout, game)
@@ -242,26 +230,28 @@ function View.paint(terminal, frames, previous, display)
     for match = 1, 4 do
         local left = 2 * match - 1
         local winner = display.winners[match]
+        local p1, p2 = frames[left], frames[left + 1]
         local column = 1 + ((match - 1) % 2) * (layout.match_width + match_gap)
-        local first = 2 + ((match - 1) // 2) * (layout.height + 1 + layout.match_spacing)
-        local label = ("MATCH %02d   /   %s"):format(match,
-            View.result(frames[left], frames[left + 1], winner))
-        if layout.compact then
-            label = label .. ("   %sP1 %06d  %sP2 %06d%s PTS"):format(
-                player_colors[1], math.min(frames[left].score, 999999),
-                player_colors[2], math.min(frames[left + 1].score, 999999), highlight)
+        local first = 2 + ((match - 1) // 2) * (layout.height + layout.match_spacing)
+        local middle, gap_column = first + layout.height // 2 - 1, column + layout.width
+        local leader, marker = nil, "    "
+        if winner == 0 then
+            marker = "DRAW"
+        elseif not winner and not p1.top_out and not p2.top_out then
+            if p1.score == p2.score then
+                marker = "TIED"
+            else
+                leader = p1.score > p2.score and 1 or 2
+            end
         end
-        if label ~= previous.matches[match] then
-            local left_edge, right_edge = "─", "─"
-            if layout.compact then
-                left_edge, right_edge = "┌", "┐"
-            end
-            writes[#writes + 1] = position(first, column) .. edge(left_edge, label, right_edge, layout.match_width)
-            if not previous.matches[match] then
-                writes[#writes + 1] = position(first + layout.height // 2, column + layout.width + (pair_gap - 2) // 2)
-                    .. highlight .. "VS" .. reset
-            end
-            previous.matches[match] = label
+        local last_marker = previous.matches[match]
+        if not last_marker then
+            writes[#writes + 1] = position(first, gap_column + 1) .. highlight .. ("M%02d"):format(match) .. reset
+            writes[#writes + 1] = position(middle, gap_column + 2) .. highlight .. "VS" .. reset
+        end
+        if marker ~= last_marker then
+            writes[#writes + 1] = position(middle + 1, gap_column + 1) .. highlight .. marker .. reset
+            previous.matches[match] = marker
         end
         for id = left, left + 1 do
             local snapshot, last = frames[id], previous[id]
@@ -276,15 +266,22 @@ function View.paint(terminal, frames, previous, display)
             elseif snapshot.lag then
                 status = "NETWORK WAIT"
             end
-            if not last or last.snapshot ~= snapshot or last.status ~= status then
-                local rows = View.panel(terminal.game, seat, snapshot, layout, status, dim, winner == seat)
+            local badge
+            local opponent = seat == 1 and p2 or p1
+            if leader == seat then
+                badge = lead_badge
+            elseif not winner and opponent.top_out then
+                badge = highlight .. ("R%d/%d"):format(snapshot.survived + 1, opponent.top_out)
+            end
+            if not last or last.snapshot ~= snapshot or last.status ~= status or last.badge ~= badge then
+                local rows = View.panel(terminal.game, seat, snapshot, layout, status, dim, winner == seat, badge)
                 local board_column = column + (id - left) * (layout.width + pair_gap)
                 for i, row in ipairs(rows) do
                     if last == nil or row ~= last.rows[i] then
-                        writes[#writes + 1] = position(first + i, board_column) .. row
+                        writes[#writes + 1] = position(first + i - 1, board_column) .. row
                     end
                 end
-                previous[id] = {snapshot = snapshot, status = status, rows = rows}
+                previous[id] = {snapshot = snapshot, status = status, badge = badge, rows = rows}
             end
         end
     end
