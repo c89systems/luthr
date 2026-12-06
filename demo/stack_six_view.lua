@@ -122,6 +122,10 @@ local function position(row, column)
     return ansi .. row .. ";" .. column .. "H"
 end
 
+local function unresponsive(frame, now)
+    return frame.waiting_since and now - frame.waiting_since >= 0.3
+end
+
 local function paint_sidebar(terminal, frames, previous, display, writes)
     local layout = terminal.layout
     local width = layout.sidebar_width
@@ -129,10 +133,10 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
     local stats = display.scheduler
     local title = display.threaded and "LUTHR SCHEDULER" or "LUA SCHEDULER"
     local rows = {edge("┌", title, "┐", width)}
-    local function line(value)
+    local function line(value, accent)
         local text = " " .. value:sub(1, width - 3)
-        rows[#rows + 1] = border .. "│" .. reset .. text .. string.rep(" ", width - 2 - #text)
-            .. border .. "│" .. reset
+        rows[#rows + 1] = border .. "│" .. (accent or reset) .. text
+            .. string.rep(" ", width - 2 - #text) .. reset .. border .. "│" .. reset
     end
     line(("UI frames %d"):format(display.heartbeat))
     if stats then
@@ -148,14 +152,16 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
         end
         line("")
         line("LAST PLAYER SAMPLE")
-        line("GAME   WORKER  CPU")
+        line("GAME    W  CPU STATE")
         local cpus, samples = {}, 0
         for id, frame in ipairs(frames) do
             local sample = frame.placement
             local worker, cpu = sample and sample.worker, sample and sample.cpu
             if cpu and not cpus[cpu] then cpus[cpu], samples = true, samples + 1 end
             local match, seat = (id + 1) // 2, 2 - id % 2
-            line(("%02d/P%d  %6s %4s"):format(match, seat, worker or "--", cpu or "--"))
+            local waiting = not display.winners[match] and unresponsive(frame, display.now)
+            line(("%02d/P%d %3s %4s %s"):format(match, seat, worker or "--", cpu or "--",
+                waiting and "WAIT" or ""), waiting and warning or nil)
         end
         line(("Sampled CPUs  %d"):format(samples))
     elseif display.threaded then
@@ -188,17 +194,22 @@ function View.paint(terminal, frames, previous, display)
     if display.completed == 4 then
         title = title .. "    /    ALL MATCHES COMPLETE   CTRL-C TO EXIT"
     elseif display.latency > 0 then
-        local stalled_match, stalled_seat
+        local stalled = {}
         for id, frame in ipairs(frames) do
             local match, seat = (id + 1) // 2, 2 - id % 2
             if frame.lag and not display.winners[match] then
-                stalled_match, stalled_seat = match, seat
-                break
+                stalled[#stalled + 1] = {match, seat}
             end
         end
-        if stalled_match then
-            title = blinking_warning .. "[ SIMULATED NETWORK STALL ]" .. reset .. warning
-                .. ("  MATCH %02d / PLAYER %d WAITING FOR TCP REPLY"):format(stalled_match, stalled_seat)
+        if #stalled > 0 then
+            local label, detail = "[ SIMULATED NETWORK STALL ]",
+                ("  MATCH %02d / PLAYER %d WAITING FOR TCP REPLY"):format(table.unpack(stalled[1]))
+            if #stalled == 2 then
+                label = "[ 2 SIMULATED NETWORK STALLS ]"
+                detail = ("  M%02d/P%d + M%02d/P%d WAITING FOR TCP"):format(stalled[1][1], stalled[1][2],
+                    stalled[2][1], stalled[2][2])
+            end
+            title = blinking_warning .. label .. reset .. warning .. detail
                 .. reset .. "  /  " .. title
         else
             title = title .. "    /    NETWORK STALL SIMULATION ON"
@@ -234,7 +245,7 @@ function View.paint(terminal, frames, previous, display)
             local status, dim
             if winner then
                 status = winner == seat and "WINNER" or "TOPPED OUT"
-            elseif snapshot.waiting_since and display.now - snapshot.waiting_since >= 0.3 then
+            elseif unresponsive(snapshot, display.now) then
                 status, dim = "UNRESPONSIVE", true
             elseif snapshot.lag then
                 status = "NETWORK WAIT"

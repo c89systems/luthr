@@ -14,12 +14,13 @@ build/release/luthr demo/stack_six.lua
 lua demo/stack_six.lua
 ```
 
-The local TCP relay repeatedly delays replies by 6.5 seconds, rotating
-through active players. A bright-red **SIMULATED NETWORK STALL** banner
-names the player waiting for a TCP reply. The warning label blinks on
-terminals that support it. On Luthr, that board dims and says **UNRESPONSIVE**
-while other players keep completing turns. The cooperative Lua display
-freezes with the pending reply shown in the banner.
+The local TCP relay repeats 6.5-second stalls, choosing new players at random
+after the first stall. Every other stall can delay a second reply in a different
+match during the same interval. A bright-red warning names the waiting players
+and blinks on terminals that support it.
+On Luthr, their boards dim and the scheduler marks their rows **WAIT** while
+other players keep completing turns. The cooperative Lua display freezes
+with the first pending reply shown in the banner.
 
 When the terminal has room on the right, the scheduler panel shows VM frame
 progress and task and worker counts. Luthr also shows the last observed worker

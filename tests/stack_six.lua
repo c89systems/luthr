@@ -210,20 +210,28 @@ do
     assert(writes[3]:find("UNRESPONSIVE", 1, true))
     assert(writes[3]:find("\27[48;5;232m", 1, true))
     assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
-    frames[1] = snapshot
+
+    frames[3] = View.snapshot(game)
+    frames[3].waiting_since, frames[3].lag = 1, true
     View.paint(screen, frames, previous, display)
-    assert(writes[4]:find("\27[48;5;234m", 1, true))
-    assert(writes[4]:find("NETWORK STALL SIMULATION ON", 1, true))
+    assert(writes[4]:find("[ 2 SIMULATED NETWORK STALLS ]", 1, true))
+    assert(writes[4]:find("M01/P1 + M02/P1 WAITING FOR TCP", 1, true))
+    assert(writes[4]:find("UNRESPONSIVE", 1, true))
+    assert(#visible(writes[4]:match("^\27%[1;1H\27%[2K(.-)\27%[%d+;%d+H")) <= 148)
+    frames[1], frames[3] = snapshot, snapshot
+    View.paint(screen, frames, previous, display)
+    assert(writes[5]:find("\27[48;5;234m", 1, true))
+    assert(writes[5]:find("NETWORK STALL SIMULATION ON", 1, true))
 end
 assert(writes[1]:find("\27[?1049h", 1, true))
-assert(writes[5]:find("\27[?1049l", 1, true))
+assert(writes[6]:find("\27[?1049l", 1, true))
 do
     local screen <close> = View.terminal(output, compact, Game)
     local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
     View.paint(screen, frames, {matches = {}}, {
         mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
     })
-    local frame = writes[6]
+    local frame = writes[7]
     assert(frame:find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
     for _, position in ipairs({"2;1", "2;79", "25;117", "26;1", "26;79", "49;117"}) do
         assert(frame:find("\27[" .. position .. "H", 1, true))

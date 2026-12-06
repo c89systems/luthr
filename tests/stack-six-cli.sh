@@ -33,6 +33,17 @@ wait_for() {
     grep -qF "$marker" "$output"
 }
 
+wait_for_rounds() {
+    local output=$1
+    for ((attempt=0; attempt<300; attempt++)); do
+        if [[ $(awk -F 'NETWORK STALL SIMULATION ON' '{n += NF - 1} END {print n + 0}' "$output") -ge 3 ]]; then
+            return
+        fi
+        sleep 0.02
+    done
+    return 1
+}
+
 stop_demo() {
     local output=$1 status=0
     kill -INT -- "-$job"
@@ -46,14 +57,18 @@ check_wait() {
     local client=$1 columns=$2 lines=$3 output=$4
     local before after
     local dim_row=$'\e[25;1H\e[38;5;244m└─ \e[2;38;5;250mUNRESPONSIVE'
+    local paired='[ 2 SIMULATED NETWORK STALLS ]'
+    local red=$'\e\\[1;91m'
     COLUMNS=$columns LINES=$lines "$client" "$demo" \
         --tick-ms 1 --latency-ms 1800 >"$output" 2>"$output.err" &
     job=$!
     local alert=$'\e[1;5;91m[ SIMULATED NETWORK STALL ]\e[0m\e[1;91m'
-    wait_for "$output" "${alert}  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
     if [[ "$client" == "$interpreter" ]]; then
+        wait_for "$output" "$paired"
         wait_for "$output" "$dim_row"
+        grep -qE "${red} 01/P1 +[1-9][0-9]* +[0-9]+ WAIT" "$output"
     else
+        wait_for "$output" "${alert}  MATCH 01 / PLAYER 1 WAITING FOR TCP REPLY"
         sleep 0.10
     fi
     # Count acknowledged turns while match 1 player 1 is blocked.
@@ -64,10 +79,16 @@ check_wait() {
         test "$after" -gt "$before"
     else
         test "$after" -eq "$before"
-        if grep -qF 'UNRESPONSIVE' "$output"; then return 1; fi
     fi
-    wait_for "$output" "${alert}  MATCH 01 / PLAYER 2 WAITING FOR TCP REPLY"
+    wait_for_rounds "$output"
     stop_demo "$output"
+    if [[ "$client" == "$interpreter" ]]; then
+        test "$(grep -oF "$paired" "$output" | wc -l)" -eq 1
+        grep -qE "${red} 0[2-4]/P[12] +[1-9][0-9]* +[0-9]+ WAIT" "$output"
+    else
+        test "$(grep -oF '[ SIMULATED NETWORK STALL ]' "$output" | wc -l)" -eq 2
+        if grep -qF -e "$paired" -e 'UNRESPONSIVE' "$output"; then return 1; fi
+    fi
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
         grep -qF "MATCH 0$match" "$output"

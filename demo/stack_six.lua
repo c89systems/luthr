@@ -7,8 +7,8 @@ Stack Six | Four falling-block versus matches (minimum 148×49)
 
 Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
-  --seed N        Reproduce the piece bags and player decisions (default: 42)
-  --latency-ms N  Delay replies on rotating connections (default: 6500, 0 disables)
+  --seed N        Seed piece bags, player decisions, and stall targets (default: 42)
+  --latency-ms N  Set the primary stall duration (default: 6500, 0 disables)
   --tick-ms N     Set animation frame duration (default: 25)
 ]]
 
@@ -59,7 +59,7 @@ if not loaded then
     os.exit(2)
 end
 
-local function play(game, bag, peer, publish, step)
+local function play(game, bag, peer, publish, step, cooperative)
     local function wait_frames(count)
         for _ = 1, count do step() end
     end
@@ -110,7 +110,7 @@ local function play(game, bag, peer, publish, step)
             local delayed = View.snapshot(game)
             delayed.waiting_since, delayed.lag = pending.waiting_since, true
             publish(delayed)
-            step()
+            if cooperative then step() end
             reply = assert(peer:receive("*l"))
         end
         local incoming = assert(math.tointeger(reply), "invalid match reply")
@@ -162,7 +162,7 @@ end
 local function start_cooperative(game, bag, peer, publish)
     local worker = coroutine.create(play)
     local function advance()
-        local ok, err = coroutine.resume(worker, game, bag, peer, publish, coroutine.yield)
+        local ok, err = coroutine.resume(worker, game, bag, peer, publish, coroutine.yield, true)
         if not ok then error(err, 0) end
     end
     local function stop()
@@ -186,8 +186,8 @@ end
 local function run()
     local index = -1
     while arg[index - 1] do index = index - 1 end
-    local command = ("exec %s %s %d"):format(quote(assert(arg[index])),
-        quote(directory .. "stack_six_relay.lua"), options["latency-ms"])
+    local command = ("exec %s %s %d %d"):format(quote(assert(arg[index])),
+        quote(directory .. "stack_six_relay.lua"), options["latency-ms"], options.seed)
     local relay <close> = assert(io.popen(command))
     local port = assert(math.tointeger(relay:read("l")), "match relay failed to start")
     local peers <close> = setmetatable({}, {__close = function(open)
