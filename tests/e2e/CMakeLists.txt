@@ -338,6 +338,30 @@ add_test(NAME gc_serial_mixed_records_pacing COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(gc_serial_mixed_records_pacing PROPERTIES
   LABELS "runtime;parallel;benchmark" TIMEOUT 120)
 endif()
+set(scale_arguments "-Dluthr=$<TARGET_FILE:scheduled_luthr>"
+  "-Dlibrary=$<TARGET_FILE:luthr_shared>"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" "-Drunner=${benchmark_runner}"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}")
+set(scale_dependencies scheduled_luthr)
+if(TARGET scheduled_gc_profile)
+  list(APPEND scale_arguments "-Dcontrol=$<TARGET_FILE:scheduled_gc_control>"
+    "-Dprofile=$<TARGET_FILE:scheduled_gc_profile>")
+  list(APPEND scale_dependencies scheduled_gc_control scheduled_gc_profile)
+endif()
+add_custom_target(benchmark_scale
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${scale_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/scale"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScale.cmake"
+  DEPENDS ${scale_dependencies} VERBATIM USES_TERMINAL)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME lua_scale_smoke COMMAND "${CMAKE_COMMAND}" ${scale_arguments}
+    -DLUTHR_SCALE_SLOTS=2 -DLUTHR_SCALE_TASKS=8 -DLUTHR_SCALE_COROUTINES=8
+    -DLUTHR_SCALE_THREADS=5 -Dsamples=1 -Dwork_divisor=256 -Drequire_thread_fill=ON
+    "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/scale-smoke"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScale.cmake")
+  set_tests_properties(lua_scale_smoke PROPERTIES LABELS "runtime;benchmark" TIMEOUT 40)
+endif()
 add_custom_target(benchmark_scheduler
   COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
     "${CMAKE_COMMAND}" ${scheduled_arguments}

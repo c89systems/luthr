@@ -130,6 +130,7 @@ make benchmark
 make benchmark-parallel
 make benchmark-scheduler
 make benchmark-gc
+make benchmark-scale
 make test CONFIG=release
 ```
 
@@ -148,6 +149,24 @@ work, completion latency, carrier limits and allocator/RSS observations.
 Drivers validate results and retain raw samples and summaries under
 `benchmarks/` inside the build directory. Interpret results with the recorded
 affinity, CPU quota, and configuration.
+
+`make benchmark-scale` sweeps Lua slots up to the process's detected CPU capacity
+with fixed work per trial. It reports the smallest width within 5% of the fastest
+tested result for CPU, allocation, and shared-table workloads in both collectors.
+The allocation sweep includes an automatic-GC-stopped control and, where linker
+probes are available, collector and coordination timings from a separate build.
+The task and coroutine sweeps measure batch throughput, latency, and memory as
+the population grows. The native sweep holds opaque C calls simultaneously,
+checks that Lua can run while the calls are held, and verifies that the worker
+threads exit on shutdown.
+
+Override the sweep endpoints with `LUTHR_SCALE_SLOTS` (up to 998),
+`LUTHR_SCALE_TASKS` (default 8192), `LUTHR_SCALE_COROUTINES` (default 16384), and
+`LUTHR_SCALE_THREADS` (default 256, maximum 1000 total OS threads in the process).
+Slot widths beyond detected capacity test oversubscription. Results under
+`benchmarks/scale/` include `knees.csv`, `scaling.csv`, `threads.jsonl`, and raw
+samples. Workload throughput includes host submission, completion, and final
+collection. Execution and cleanup times are reported separately.
 
 `PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
 use paired wall-time samples with incremental and generational GC. The

@@ -17,6 +17,7 @@
 #ifdef LUTHR_BENCH_SCHEDULER
 #include <luthr/tasks.h>
 #include <poll.h>
+#include <pthread.h>
 #endif
 #ifdef LUTHR_BENCH_GC_PROBE
 #include "gc_probe.h"
@@ -189,6 +190,138 @@ static void capacity(const struct luthr_capacity *cpus) {
   printf(",\"quota_status\":\"%s\"", luthr_quota_name(cpus->status));
 }
 
+#ifdef LUTHR_BENCH_SCHEDULER
+static pthread_mutex_t hold_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hold_changed = PTHREAD_COND_INITIALIZER;
+static unsigned held;
+static int released_hold;
+
+static int hold_native(lua_State *L) {
+  (void)L;
+  require(pthread_mutex_lock(&hold_lock) == 0);
+  held++;
+  while (!released_hold)
+    require(pthread_cond_wait(&hold_changed, &hold_lock) == 0);
+  require(pthread_mutex_unlock(&hold_lock) == 0);
+  return 0;
+}
+
+static int thread_capacity(const char *slots_arg, const char *ceiling_arg) {
+  struct resident base = resident(), initial, peak, final;
+  unsigned slots, ceiling, target, started, completed = 0,
+                                            allocation_errors = 0;
+  uint64_t start, fill, probe_ns;
+  luthr_lua_scheduler_config config = {0};
+  luthr_lua_scheduler_stats stats;
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task_result result;
+  luthr_lua_task **calls, *probe;
+  lua_State *L, *check;
+  int progress;
+  const struct timespec tick = {0, 1000000};
+
+  if (!number(slots_arg, 1, 998, &slots) ||
+      !number(ceiling_arg, 1, 1000, &ceiling) ||
+      base.threads + slots >= ceiling) {
+    fputs("thread-capacity requires room for the host, Lua slots and a native "
+          "worker (maximum 1000 OS threads)\n",
+          stderr);
+    return 2;
+  }
+  target = ceiling - (unsigned)base.threads - slots;
+  calls = calloc(target + 1, sizeof(*calls));
+  L = luaL_newstate();
+  require(calls != NULL && L != NULL && lua_checkstack(L, (int)target + 3));
+  config.parallelism = slots;
+  config.native_limit = target;
+  require(luthr_lua_scheduler_new(L, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  initial = resident();
+  check = lua_newthread(L);
+  require(luaL_loadstring(check, "return 6 * 7") == LUA_OK);
+  start = now(CLOCK_MONOTONIC);
+  for (unsigned i = 0; i <= target; ++i) {
+    lua_State *thread = lua_newthread(L);
+    lua_pushcfunction(thread, hold_native);
+    require(luthr_lua_task_submit(scheduler, thread, 0, NULL, &calls[i]) ==
+            LUTHR_LUA_RUNTIME_OK);
+  }
+  do {
+    require(pthread_mutex_lock(&hold_lock) == 0);
+    started = held;
+    require(pthread_mutex_unlock(&hold_lock) == 0);
+    require(luthr_lua_scheduler_snapshot(scheduler, &stats) ==
+            LUTHR_LUA_RUNTIME_OK);
+    if (started == target || stats.finished != 0)
+      break;
+    nanosleep(&tick, NULL);
+  } while (now(CLOCK_MONOTONIC) - start < UINT64_C(10000000000));
+  fill = now(CLOCK_MONOTONIC) - start;
+  peak = resident();
+  require(peak.threads <= ceiling && started <= target);
+
+  start = now(CLOCK_MONOTONIC);
+  require(luthr_lua_task_submit(scheduler, check, 0, NULL, &probe) ==
+          LUTHR_LUA_RUNTIME_OK);
+  progress =
+      luthr_lua_task_wait(probe, 1000, &result) == LUTHR_LUA_RUNTIME_OK &&
+      result.status == LUTHR_LUA_RUNTIME_OK;
+  probe_ns = now(CLOCK_MONOTONIC) - start;
+
+  require(pthread_mutex_lock(&hold_lock) == 0);
+  released_hold = 1;
+  require(pthread_cond_broadcast(&hold_changed) == 0);
+  require(pthread_mutex_unlock(&hold_lock) == 0);
+  require(luthr_lua_task_wait(probe, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_collect(probe, L, &result) == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK && result.result_count == 1 &&
+          lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  require(luthr_lua_task_free(probe) == LUTHR_LUA_RUNTIME_OK);
+  for (unsigned i = 0; i <= target; ++i) {
+    require(luthr_lua_task_wait(calls[i], 5000, &result) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(luthr_lua_task_collect(calls[i], NULL, &result) ==
+            LUTHR_LUA_RUNTIME_OK);
+    if (result.lua_status == LUA_ERRMEM)
+      allocation_errors++;
+    else {
+      require(result.status == LUTHR_LUA_RUNTIME_OK);
+      completed++;
+    }
+    require(luthr_lua_task_free(calls[i]) == LUTHR_LUA_RUNTIME_OK);
+  }
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  lua_close(L);
+  free(calls);
+  /* The kernel can clear pthread_join's TID before removing the /proc entry. */
+  start = now(CLOCK_MONOTONIC);
+  while ((final = resident()).threads != base.threads &&
+         now(CLOCK_MONOTONIC) - start < UINT64_C(1000000000))
+    nanosleep(&tick, NULL);
+  printf("{\"status\":\"%s\"", allocation_errors != 0 ? "allocation_limit"
+                               : started != target    ? "fill_timeout"
+                               : !progress            ? "lua_progress_timeout"
+                                                      : "ok");
+  field("slots", slots);
+  field("requested_threads", ceiling);
+  field("host_threads", base.threads);
+  field("initial_threads", initial.threads);
+  field("held_threads", peak.threads);
+  field("held_native", started);
+  field("native_limit", target);
+  field("completed", completed);
+  field("allocation_errors", allocation_errors);
+  field("fill_ns", fill);
+  field("lua_probe_ns", probe_ns);
+  field("rss_kib", peak.rss);
+  field("rss_hwm_kib", peak.hwm);
+  field("final_threads", final.threads);
+  puts("}");
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   struct luthr_capacity cpus;
   struct memory memory = {0};
@@ -208,6 +341,8 @@ int main(int argc, char **argv) {
   luthr_lua_scheduler *scheduler;
   luthr_lua_scheduler_config config = {0};
   luthr_lua_scheduler_stats stats;
+  if (argc == 4 && strcmp(argv[1], "--thread-capacity") == 0)
+    return thread_capacity(argv[2], argv[3]);
 #endif
   require(luthr_capacity_read(&cpus, "/proc/self/cgroup",
                               "/proc/self/mountinfo") == 0);
@@ -236,8 +371,9 @@ int main(int argc, char **argv) {
     else
       valid_options = 0;
   }
-  if (argc < 11 || !valid_options || !number(argv[4], 0, 64, &slots) ||
-      !number(argv[5], 0, 64, &native) || !number(argv[6], 1, 4096, &tasks) ||
+  if (argc < 11 || !valid_options || !number(argv[4], 0, 998, &slots) ||
+      !number(argv[5], 0, 64, &native) || !number(argv[6], 1, 65536, &tasks) ||
+      (slots > 64 && (native == 0 || slots + native >= 1000)) ||
       !number(argv[7], 1, 1000000, &iterations) ||
       !number(argv[8], 1, 1000, &samples) ||
       !number(argv[9], 0, 1000, &warmups) ||
@@ -254,6 +390,12 @@ int main(int argc, char **argv) {
 #ifndef LUTHR_BENCH_SCHEDULER
   if (slots != 1 || native != 0) {
     fputs("serial host requires slots=1 and native_limit=0\n", stderr);
+    return 2;
+  }
+#else
+  if (slots > 64 && resident().threads + slots + native > 1000) {
+    fputs("requested slots and native capacity exceed 1000 OS threads\n",
+          stderr);
     return 2;
   }
 #endif

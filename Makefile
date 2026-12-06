@@ -7,7 +7,7 @@ DEFAULT_TARGET := x86_64-linux-gnu
 INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
-CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc,$(MAKECMDGOALS)),release,debug)
+CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale,$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
@@ -20,7 +20,7 @@ INCLUDEDIR ?= $(or $(includedir),include)
 DATADIR ?= $(or $(datadir),$(datarootdir),share)
 PREFIX ?= $(prefix)
 export PREFIX DESTDIR BINDIR LIBDIR INCLUDEDIR DATADIR
-TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc
+TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale
 ifneq ($(filter $(TEST_TARGETS),$(MAKECMDGOALS)),)
 ifneq ($(BUILD_TESTING),ON)
 $(error $(filter $(TEST_TARGETS),$(MAKECMDGOALS)) requires BUILD_TESTING=ON)
@@ -51,6 +51,7 @@ RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
 .PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install stage-install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
+.PHONY: benchmark-scale
 help:
 	@printf '%s\n' \
 	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
@@ -68,6 +69,7 @@ help:
 	  'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' \
 	  'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' \
 	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
+	  'make benchmark-scale: Lua slots, task and coroutine population, and blocking thread capacity' \
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
 	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \
 	  'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.' \
@@ -108,6 +110,8 @@ benchmark-pslog: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_pslog --parallel "$(JOBS)"
 benchmark-gc: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_gc --parallel "$(JOBS)"
+benchmark-scale: configure
+	cmake --build "$(BUILD_DIR)" --target benchmark_scale --parallel "$(JOBS)"
 memcheck: build
 	ctest --test-dir "$(BUILD_DIR)" -T MemCheck -L memcheck --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 racecheck:
