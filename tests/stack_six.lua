@@ -173,6 +173,9 @@ local layout = assert(View.layout(Game, 148, 53))
 assert(not layout.compact)
 local panel = View.panel(Game, 1, snapshot, layout)
 assert(#panel == 24)
+assert(panel[1]:find("\27[1;38;5;229mP1", 1, true))
+assert(panel[#panel]:find("\27[1;38;5;159m00 ACK  \27[1;38;5;120m+00\27[1;38;5;159m / \27[1;38;5;215m-00",
+    1, true))
 assert(visible(table.concat(panel)):find("·", 1, true))
 for _, row in ipairs(panel) do
     assert(utf8.len(visible(row)) == 32)
@@ -245,7 +248,8 @@ do
         mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
     })
     local frame = writes[7]
-    assert(frame:find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
+    assert(visible(frame):find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
+    assert(frame:find("\27[1;38;5;229mP1 000000  \27[1;38;5;183mP2 000000\27[1;38;5;159m PTS", 1, true))
     assert(frame:find("\27[3;1H\27[91m│", 1, true))
     assert(frame:find("\27[3;39H\27[92m│", 1, true))
     assert(frame:find("\27[25;1H\27[91m└─ \27[1;91mTOPPED OUT R33\27[0m\27[91m", 1, true))

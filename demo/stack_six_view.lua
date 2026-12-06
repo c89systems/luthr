@@ -3,6 +3,9 @@ local ansi = "\27["
 local reset = ansi .. "0m"
 local border = ansi .. "38;5;244m"
 local highlight = ansi .. "1;38;5;159m"
+local player_colors = {ansi .. "1;38;5;229m", ansi .. "1;38;5;183m"}
+local sent_color = ansi .. "1;38;5;120m"
+local received_color = ansi .. "1;38;5;215m"
 local dim_highlight = ansi .. "2;38;5;250m"
 local warning = ansi .. "1;91m"
 local blinking_warning = ansi .. "1;5;91m"
@@ -59,8 +62,9 @@ end
 
 local function edge(left, title, right, width, accent, frame)
     frame = frame or border
+    local text_width = #(title:gsub("\27%[[0-9;]*m", ""))
     return frame .. left .. "─ " .. (accent or highlight) .. title .. reset .. frame .. " "
-        .. string.rep("─", width - #title - 5) .. right .. reset
+        .. string.rep("─", width - text_width - 5) .. right .. reset
 end
 
 local function contains(turn, dx, dy)
@@ -82,8 +86,9 @@ function View.panel(game, id, snapshot, layout, status, dim, won)
     end
     local rows = {}
     if not layout.compact then
+        local score_color = dim and dim_highlight or player_colors[id]
         rows[1] = edge("┌", ("P%d   %06d PTS   %04d LN"):format(id,
-            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, accent, frame)
+            math.min(snapshot.score, 999999), math.min(snapshot.lines, 9999)), "┐", width, score_color, frame)
     end
     for row = 1, game.height do
         local cells = {frame .. "│"}
@@ -106,8 +111,8 @@ function View.panel(game, id, snapshot, layout, status, dim, won)
             rows[#rows + 1] = rendered
         end
     end
-    local footer = status or ("%02d ACK  +%02d / -%02d"):format(math.min(snapshot.confirmed, 999),
-        math.min(snapshot.sent, 99), math.min(snapshot.received, 99))
+    local footer = status or ("%02d ACK  %s+%02d%s / %s-%02d"):format(math.min(snapshot.confirmed, 999),
+        sent_color, math.min(snapshot.sent, 99), highlight, received_color, math.min(snapshot.received, 99))
     rows[#rows + 1] = edge("└", footer, "┘", width, footer_accent or accent, frame)
     return rows
 end
@@ -242,8 +247,9 @@ function View.paint(terminal, frames, previous, display)
         local label = ("MATCH %02d   /   %s"):format(match,
             View.result(frames[left], frames[left + 1], winner))
         if layout.compact then
-            label = label .. ("   P1 %06d  P2 %06d PTS"):format(math.min(frames[left].score, 999999),
-                math.min(frames[left + 1].score, 999999))
+            label = label .. ("   %sP1 %06d  %sP2 %06d%s PTS"):format(
+                player_colors[1], math.min(frames[left].score, 999999),
+                player_colors[2], math.min(frames[left + 1].score, 999999), highlight)
         end
         if label ~= previous.matches[match] then
             writes[#writes + 1] = position(first, column) .. edge("╔", label, "╗", layout.match_width)

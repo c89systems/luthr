@@ -156,7 +156,7 @@ check_results() {
     local winner=$'\e[92m└─ \e[1;5;92mWINNER\e[0m\e[92m'
     test "$(grep -oE "$loss" "$output" | wc -l)" -ge "$((wins + 2 * draws))"
     test "$( { grep -oF "$winner" "$output" || true; } | wc -l)" -eq "$wins"
-    grep -qE 'ACK  \+[0-9]{2} / -(0[1-9]|[1-9][0-9])' "$output"
+    grep -qE $'ACK  \e\\[1;38;5;120m\\+[0-9]{2}\e\\[1;38;5;159m / \e\\[1;38;5;215m-(0[1-9]|[1-9][0-9])' "$output"
     sleep 0.25
     if grep -qF $'\e[?1049l' "$output"; then return 1; fi
     stop_demo "$output"
