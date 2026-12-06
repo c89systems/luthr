@@ -20,6 +20,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "llimits.h"
+#include "../lua_tasks.h"
 
 
 #if !defined(LUA_PROGNAME)
@@ -83,7 +84,8 @@ static void lstop (lua_State *L, lua_Debug *ar) {
 static void laction (int i) {
   int flag = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
   setsignal(i, SIG_DFL); /* if another SIGINT happens, terminate process */
-  lua_sethook(globalL, lstop, flag, 1);
+  if (!luthr_cli_interrupt_tasks())
+    lua_sethook(globalL, lstop, flag, 1);
 }
 
 
@@ -164,6 +166,7 @@ static int docall (lua_State *L, int narg, int nres) {
   lua_pushcfunction(L, msghandler);  /* push message handler */
   lua_insert(L, base);  /* put it under function and args */
   globalL = L;  /* to be available to 'laction' */
+  luthr_cli_reset_interrupt();
   setsignal(SIGINT, laction);  /* set C-signal handler */
   status = lua_pcall(L, narg, nres, base);
   setsignal(SIGINT, SIG_DFL); /* reset C-signal handler */
@@ -778,6 +781,7 @@ static int pmain (lua_State *L) {
   else
     l_getenv = &getenv;
   luai_openlibs(L);  /* open standard libraries */
+  luthr_cli_preload_tasks(L);
   createargtable(L, argv, argc, script);  /* create table 'arg' */
   lua_gc(L, LUA_GCRESTART);  /* start GC... */
   lua_gc(L, LUA_GCGEN);  /* ...in generational mode */

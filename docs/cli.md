@@ -7,8 +7,9 @@ A staged SDK includes the commands under `bin/`. The examples below assume
 that directory is on `PATH`. [Build and install](building.md)
 
 The interpreter opens the Lua standard libraries and runs the requested
-chunk. Embedding hosts submit coroutines to a Luthr scheduler when they need
-parallel Lua execution. [Embedding and execution policy](embedding-policy.md)
+chunk. Scripts can load `luthr.tasks` to run Lua functions on Luthr workers.
+Embedding hosts can submit coroutines through the C SDK.
+[Embedding and execution policy](embedding-policy.md)
 
 ## Run a script
 
@@ -64,6 +65,44 @@ taking precedence. For example, `LUA_PATH='./modules/?.lua;;'` searches
 `./modules` first and includes the default paths at `;;`. `-E` skips the
 startup file or code and uses the built-in module paths. Native modules use
 the Lua 5.5 C API and must match the runtime's target and ABI.
+
+## Parallel tasks
+
+```lua
+local tasks = require("luthr.tasks")
+local messages = tasks.pipe(2)
+
+tasks.run({
+  function()
+    messages:send("hello from a Luthr worker")
+    messages:close()
+  end,
+  function()
+    while true do
+      local message = messages:recv()
+      if message == nil then break end
+      print(message)
+    end
+  end,
+}, 2)
+```
+
+`tasks.run(functions[, workers])` starts a group of zero-argument functions
+in separate coroutines in the same VM. Call it from the CLI's main Lua
+thread. Omit `workers` or pass `0` to use the detected CPU capacity. The
+call returns after every task exits and discards task return values. An
+error cancels the group and is raised on the caller after cleanup. Ctrl-C
+requests cancellation at runtime boundaries.
+
+`tasks.pipe([capacity])` creates a bounded FIFO with 1 to 64 chunk slots
+and defaults to one. Each chunk is a string of up to 1024 bytes. `send`
+waits for room, `recv` waits for data, and `close` lets readers drain the
+pipe before `recv` returns `nil`. `stats` reports buffer and waiter counts.
+
+`tasks.sleep(ms)` suspends the calling task in a native call for an integer
+duration from 0 to 1000 milliseconds. `tasks.workers()` returns the group's
+configured worker slots and currently occupied slots, or two zeros outside
+a group.
 
 ## Compile and inspect bytecode
 

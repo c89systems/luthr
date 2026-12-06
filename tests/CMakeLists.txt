@@ -1378,11 +1378,23 @@ if(TARGET debug_worker_stack)
 endif()
 
 luthr_test_program(luthr_test_host "${PROJECT_SOURCE_DIR}/src/runtime/lua.c")
+target_sources(luthr_test_host PRIVATE "${PROJECT_SOURCE_DIR}/src/lua_tasks.c")
 set_target_properties(luthr_test_host PROPERTIES C_STANDARD 99)
 target_compile_definitions(luthr_test_host PRIVATE ${luthr_os_define} ${luthr_cli_define})
 target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
+add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
+set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/stack_six.lua"
+  "${PROJECT_SOURCE_DIR}/demo")
+set_tests_properties(stack_six_game PROPERTIES LABELS unit TIMEOUT 45)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME stack_six_cli COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/stack-six-cli.sh"
+    "$<TARGET_FILE:luthr>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
+    "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli")
+  set_tests_properties(stack_six_cli PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
+endif()
 
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
   add_test(NAME libedit_redirected_prompts COMMAND "${CMAKE_COMMAND}"
@@ -1429,7 +1441,7 @@ add_custom_target(qemu_smoke_build DEPENDS luthr luthrc lua_facade_static lua_fa
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
 
 # Deliberately small implementation sample. Full suites remain final gates.
-add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared
+add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
 if(NOT APPLE)

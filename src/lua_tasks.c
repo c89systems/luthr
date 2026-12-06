@@ -1,0 +1,205 @@
+#define _POSIX_C_SOURCE 200809L
+#include "lua_tasks.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
+
+#include <lauxlib.h>
+#include <luthr/tasks.h>
+
+struct job {
+  lua_State *thread;
+  luthr_lua_task *task;
+};
+
+/* The CLI has one main Lua state. Workers borrow its scheduler until joined. */
+static luthr_lua_scheduler *active;
+static sig_atomic_t running, interrupted;
+
+void luthr_cli_reset_interrupt(void) {
+  __atomic_store_n(&interrupted, 0, __ATOMIC_RELAXED);
+}
+
+int luthr_cli_interrupt_tasks(void) {
+  __atomic_store_n(&interrupted, 1, __ATOMIC_RELAXED);
+  return __atomic_load_n(&running, __ATOMIC_RELAXED);
+}
+
+static luthr_lua_runtime_status retire(luthr_lua_task *task, lua_State *L) {
+  luthr_lua_task_result result;
+  luthr_lua_runtime_status status = luthr_lua_task_collect(task, L, &result);
+  if (status != LUTHR_LUA_RUNTIME_OK && L != NULL) {
+    /* A receiver stack allocation can fail. The outcome still needs disposal.
+     */
+    if (luthr_lua_task_collect(task, NULL, &result) != LUTHR_LUA_RUNTIME_OK)
+      abort();
+  } else if (status != LUTHR_LUA_RUNTIME_OK)
+    abort();
+  if (luthr_lua_task_free(task) != LUTHR_LUA_RUNTIME_OK)
+    abort();
+  return status;
+}
+
+static int run(lua_State *L) {
+  luthr_lua_scheduler_config config = {0};
+  luthr_lua_task *failed = NULL;
+  luthr_lua_runtime_status status;
+  struct pollfd completion;
+  struct job *jobs;
+  lua_Integer workers, count;
+  size_t pending;
+  int has_task_error;
+  int main = lua_pushthread(L);
+  lua_pop(L, 1);
+  luaL_argcheck(L, main, 1, "run must be called on the main Lua thread");
+  luaL_checktype(L, 1, LUA_TTABLE);
+  workers = luaL_optinteger(L, 2, 0);
+  luaL_argcheck(L, workers >= 0 && workers <= UINT_MAX / 2, 2,
+                "invalid worker count");
+  count = lua_rawlen(L, 1);
+  luaL_argcheck(L,
+                count > 0 && count <= INT_MAX &&
+                    (lua_Unsigned)count <= (size_t)-1 / sizeof(*jobs),
+                1, "expected a nonempty array of functions");
+  jobs = lua_newuserdatauv(L, (size_t)count * sizeof(*jobs), 0);
+  lua_createtable(L, (int)count, 0);
+  /* Do all throwing stack preparation before admitting the first task. */
+  for (lua_Integer i = 0; i < count; i++) {
+    lua_State *thread = lua_newthread(L);
+    lua_rawseti(L, -2, i + 1);
+    lua_rawgeti(L, 1, i + 1);
+    luaL_argcheck(L, lua_isfunction(L, -1), 1,
+                  "expected an array of functions");
+    lua_xmove(L, thread, 1);
+    jobs[i] = (struct job){thread, NULL};
+  }
+
+  config.parallelism = (unsigned)workers;
+  __atomic_store_n(&running, 1, __ATOMIC_RELAXED);
+  status = luthr_lua_scheduler_new(L, &config, &active);
+  if (status != LUTHR_LUA_RUNTIME_OK) {
+    __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
+    return luaL_error(L, "luthr scheduler: %s",
+                      luthr_lua_runtime_status_string(status));
+  }
+  completion = (struct pollfd){luthr_lua_scheduler_fd(active), POLLIN, 0};
+  pending = 0;
+  for (lua_Integer i = 0; i < count && status == LUTHR_LUA_RUNTIME_OK &&
+                          !__atomic_load_n(&interrupted, __ATOMIC_RELAXED);
+       i++) {
+    status =
+        luthr_lua_task_submit(active, jobs[i].thread, 0, NULL, &jobs[i].task);
+    if (status == LUTHR_LUA_RUNTIME_OK)
+      pending++;
+  }
+  while (pending != 0 && status == LUTHR_LUA_RUNTIME_OK && failed == NULL &&
+         !__atomic_load_n(&interrupted, __ATOMIC_RELAXED)) {
+    for (lua_Integer i = 0; i < count; i++) {
+      luthr_lua_task_result result;
+      if (jobs[i].task == NULL)
+        continue;
+      status = luthr_lua_task_poll(jobs[i].task, &result);
+      if (status == LUTHR_LUA_RUNTIME_PENDING) {
+        status = LUTHR_LUA_RUNTIME_OK;
+        continue;
+      }
+      if (status != LUTHR_LUA_RUNTIME_OK)
+        break;
+      if (result.status != LUTHR_LUA_RUNTIME_OK) {
+        failed = jobs[i].task;
+        break;
+      }
+      retire(jobs[i].task, NULL);
+      jobs[i].task = NULL;
+      pending--;
+    }
+    if (pending != 0 && status == LUTHR_LUA_RUNTIME_OK && failed == NULL) {
+      /* SIGINT can arrive on a worker, so periodically check its flag. */
+      int ready = poll(&completion, 1, 50);
+      if (ready > 0)
+        status = luthr_lua_scheduler_drain(active);
+      else if (ready < 0 && errno != EINTR)
+        status = LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+    }
+  }
+
+  for (lua_Integer i = 0; i < count; i++)
+    if (jobs[i].task != NULL && jobs[i].task != failed)
+      luthr_lua_task_cancel(jobs[i].task);
+  for (lua_Integer i = 0; i < count; i++) {
+    luthr_lua_task_result result;
+    if (jobs[i].task != NULL && jobs[i].task != failed) {
+      if (luthr_lua_task_wait(jobs[i].task, -1, &result) !=
+          LUTHR_LUA_RUNTIME_OK)
+        abort();
+      retire(jobs[i].task, NULL);
+    }
+  }
+  has_task_error = failed != NULL;
+  if (has_task_error)
+    status = retire(failed, L);
+  if (luthr_lua_scheduler_free(active) != LUTHR_LUA_RUNTIME_OK)
+    abort();
+  active = NULL;
+  __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
+  if (__atomic_load_n(&interrupted, __ATOMIC_RELAXED))
+    return luaL_error(L, "interrupted!");
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return luaL_error(L, "luthr tasks: %s",
+                      luthr_lua_runtime_status_string(status));
+  if (has_task_error)
+    return lua_error(L);
+  return 0;
+}
+
+static int pipe_new(lua_State *L) {
+  lua_Integer capacity = luaL_optinteger(L, 1, 1);
+  luaL_argcheck(L, capacity >= 1 && capacity <= 64, 1,
+                "expected 1 to 64 chunks");
+  luthr_lua_pipe_new(L, (unsigned)capacity);
+  return 1;
+}
+
+static int sleep_ms(lua_State *L) {
+  lua_Integer ms = luaL_checkinteger(L, 1);
+  struct timespec delay;
+  luaL_argcheck(L, ms >= 0 && ms <= 1000, 1, "expected 0 to 1000 milliseconds");
+  delay = (struct timespec){ms / 1000, (ms % 1000) * 1000000};
+  while (nanosleep(&delay, &delay) != 0) {
+    if (errno != EINTR)
+      return luaL_error(L, "luthr sleep failed");
+    if (__atomic_load_n(&interrupted, __ATOMIC_RELAXED))
+      break;
+  }
+  return 0;
+}
+
+static int workers(lua_State *L) {
+  luthr_lua_scheduler_stats stats = {0};
+  if (active != NULL)
+    luthr_lua_scheduler_snapshot(active, &stats);
+  lua_pushinteger(L, stats.parallelism);
+  lua_pushinteger(L, stats.running);
+  return 2;
+}
+
+static int open_tasks(lua_State *L) {
+  static const luaL_Reg functions[] = {{"run", run},
+                                       {"pipe", pipe_new},
+                                       {"sleep", sleep_ms},
+                                       {"workers", workers},
+                                       {NULL, NULL}};
+  luaL_newlib(L, functions);
+  return 1;
+}
+
+void luthr_cli_preload_tasks(lua_State *L) {
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  lua_pushcfunction(L, open_tasks);
+  lua_setfield(L, -2, "luthr.tasks");
+  lua_pop(L, 1);
+}
