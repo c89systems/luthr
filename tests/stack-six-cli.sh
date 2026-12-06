@@ -78,6 +78,11 @@ check_wait "$interpreter" 174 49 "$scratch/luthr"
 check_wait "$upstream" 213 59 "$scratch/upstream"
 grep -qF 'LUTHR WORKER THREADS' "$scratch/luthr"
 grep -qF 'LUA COOPERATIVE COROUTINES' "$scratch/upstream"
+grep -qF 'LUTHR SCHEDULER' "$scratch/luthr"
+grep -qF 'M:N TASKS / THREADS' "$scratch/luthr"
+grep -qE '01/P1 +[1-9][0-9]* +[0-9]+' "$scratch/luthr"
+grep -qF 'LUA SCHEDULER' "$scratch/upstream"
+grep -qF '1 VM thread' "$scratch/upstream"
 for position in $'\e[2;1H' $'\e[26;79H' $'\e[49;117H'; do
     grep -qF "$position" "$scratch/luthr"
 done

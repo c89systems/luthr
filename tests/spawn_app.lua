@@ -6,6 +6,8 @@ local function quote(path)
 end
 
 local function channels()
+    local tasks = require("luthr.tasks")
+    assert(tasks.current().worker == nil)
     local ordinary = coroutine.create(function(input)
         return coroutine.yield(input + 1)
     end)
@@ -20,6 +22,11 @@ local function channels()
     local queue, filled = channel(5), channel()
     local sixth_sent = false
     spawn(function()
+        local stats, here = assert(tasks.snapshot()), tasks.current()
+        assert(stats.tasks >= 1 and stats.slots >= 1 and stats.workers >= stats.slots)
+        assert(stats.running <= stats.slots and stats.native_active <= stats.native_limit)
+        assert(here.worker >= 1 and here.worker <= stats.workers)
+        assert(here.cpu == nil or math.type(here.cpu) == "integer" and here.cpu >= 0)
         for i = 1, 5 do queue:send({number = i}) end
         filled:send(true)
         queue:send(nil)

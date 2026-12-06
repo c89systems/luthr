@@ -125,12 +125,13 @@ local function play(game, bag, peer, publish, step)
     end
 end
 
-local function start_threaded(game, bag, peer, publish)
+local function start_threaded(game, bag, peer, publish, diagnostics)
     local ticks, updates = coroutine.channel(1), coroutine.channel(2)
     local stopped = {}
     local ready, failure = false, nil
     coroutine.spawn(function()
         local ok, err = pcall(play, game, bag, peer, function(snapshot)
+            if diagnostics then snapshot.placement = diagnostics.current() end
             updates:send(snapshot)
         end, function()
             ready = true
@@ -205,10 +206,16 @@ local function run()
     end})
     local terminal <close> = View.terminal(io.stdout, layout, Game)
     local threaded = type(coroutine.spawn) == "function" and type(coroutine.channel) == "function"
+    local diagnostics
+    if layout.sidebar_width and threaded then
+        local loaded, tasks = pcall(require, "luthr.tasks")
+        if loaded and tasks.snapshot and tasks.current then diagnostics = tasks end
+    end
     local start = threaded and start_threaded or start_cooperative
     local mode = threaded and "LUTHR WORKER THREADS" or "LUA COOPERATIVE COROUTINES"
     local frames, previous = {}, {matches = {}}
-    local display = {mode = mode, latency = options["latency-ms"], winners = {}, completed = 0}
+    local display = {mode = mode, threaded = threaded, latency = options["latency-ms"],
+        winners = {}, completed = 0}
     for id = 1, 8 do
         local match = (id + 1) // 2
         local game = Game.new(options.seed + 104729 * id)
@@ -216,10 +223,11 @@ local function run()
         frames[id] = View.snapshot(game)
         players[id] = start(game, bag, peers[id], function(snapshot)
             if not display.winners[match] then frames[id] = snapshot end
-        end)
+        end, diagnostics)
         peers[id] = nil
     end
     local tick = options["tick-ms"]
+    local ticks, next_sample = 0, 0
     while true do
         for match = 1, 4 do
             if not display.winners[match] then
@@ -237,6 +245,12 @@ local function run()
             end
         end
         display.now = socket.gettime()
+        ticks = ticks + 1
+        if layout.sidebar_width and display.now >= next_sample then
+            display.heartbeat = ticks
+            if diagnostics then display.scheduler = diagnostics.snapshot() end
+            next_sample = display.now + 0.15
+        end
         View.paint(terminal, frames, previous, display)
         local delay = display.completed == 4 and 100 or tick
         if delay > 0 then

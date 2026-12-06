@@ -36,9 +36,13 @@ function View.layout(game, columns, rows)
         styles[i + #palette] = background .. ansi .. "38;5;16m" .. marker
     end
     local width = game.width * columns_per_cell + 2
-    return {width = width, match_width = 2 * width + pair_gap,
+    local match_width = 2 * width + pair_gap
+    local grid_width = 2 * match_width + match_gap
+    local sidebar_width = columns - grid_width - 2
+    return {width = width, match_width = match_width,
         height = game.height * rows_per_cell + (compact and 1 or 2), cell_rows = rows_per_cell,
         compact = compact, match_spacing = match_spacing,
+        sidebar_column = grid_width + 3, sidebar_width = sidebar_width >= 22 and sidebar_width or nil,
         styles = styles, ghost = ansi .. "38;5;246;48;5;236m" .. marker,
         dim_empty = ansi .. "48;5;232m" .. blank, dim_block = ansi .. "48;5;239m" .. blank}
 end
@@ -118,6 +122,62 @@ local function position(row, column)
     return ansi .. row .. ";" .. column .. "H"
 end
 
+local function paint_sidebar(terminal, frames, previous, display, writes)
+    local layout = terminal.layout
+    local width = layout.sidebar_width
+    if not width or not display.heartbeat then return end
+    local stats = display.scheduler
+    local title = display.threaded and "LUTHR SCHEDULER" or "LUA SCHEDULER"
+    local rows = {edge("┌", title, "┐", width)}
+    local function line(value)
+        local text = " " .. value:sub(1, width - 3)
+        rows[#rows + 1] = border .. "│" .. reset .. text .. string.rep(" ", width - 2 - #text)
+            .. border .. "│" .. reset
+    end
+    line(("UI frames %d"):format(display.heartbeat))
+    if stats then
+        line("M:N TASKS / THREADS")
+        line(("%d tasks / %d workers"):format(stats.tasks, stats.workers))
+        line(("Lua slots     %d/%d"):format(stats.running, stats.slots))
+        line(("Native permits %d/%d"):format(stats.native_active, stats.native_limit))
+        line(("Runnable      %d"):format(stats.runnable))
+        if stats.affinity_cpus then line(("Affinity CPUs %d"):format(stats.affinity_cpus)) end
+        if stats.online_cpus then line(("Online CPUs   %d"):format(stats.online_cpus)) end
+        if stats.cpu_capacity_milli > 0 then
+            line(("CPU capacity  %.2f"):format(stats.cpu_capacity_milli / 1000))
+        end
+        line("")
+        line("LAST PLAYER SAMPLE")
+        line("GAME   WORKER  CPU")
+        local cpus, samples = {}, 0
+        for id, frame in ipairs(frames) do
+            local sample = frame.placement
+            local worker, cpu = sample and sample.worker, sample and sample.cpu
+            if cpu and not cpus[cpu] then cpus[cpu], samples = true, samples + 1 end
+            local match, seat = (id + 1) // 2, 2 - id % 2
+            line(("%02d/P%d  %6s %4s"):format(match, seat, worker or "--", cpu or "--"))
+        end
+        line(("Sampled CPUs  %d"):format(samples))
+    elseif display.threaded then
+        line("Stats unavailable")
+    else
+        line("1 VM thread")
+        line(("%d live coroutines"):format(8 - 2 * display.completed))
+        line("")
+        line("One runs per resume")
+        line("Blocking TCP reads")
+        line("pause the whole VM")
+    end
+    rows[#rows + 1] = border .. "└" .. string.rep("─", width - 2) .. "┘" .. reset
+    local last = previous.sidebar or {}
+    for row, text in ipairs(rows) do
+        if text ~= last[row] then
+            writes[#writes + 1] = position(row + 1, layout.sidebar_column) .. text
+        end
+    end
+    previous.sidebar = rows
+end
+
 function View.paint(terminal, frames, previous, display)
     local writes = {}
     if not terminal.entered then
@@ -191,6 +251,7 @@ function View.paint(terminal, frames, previous, display)
             end
         end
     end
+    paint_sidebar(terminal, frames, previous, display, writes)
     if #writes > 0 then
         assert(terminal.output:write(table.concat(writes)))
         assert(terminal.output:flush())

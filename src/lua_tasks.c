@@ -194,13 +194,16 @@ static int open_tasks(lua_State *L) {
                                        {"sleep", sleep_ms},
                                        {"workers", workers},
                                        {NULL, NULL}};
-  luaL_newlib(L, functions);
+  lua_pushvalue(L, lua_upvalueindex(1));
+  lua_call(L, 0, 1);
+  luaL_setfuncs(L, functions, 0);
   return 1;
 }
 
 void luthr_cli_preload_tasks(lua_State *L) {
   luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
-  lua_pushcfunction(L, open_tasks);
+  lua_getfield(L, -1, "luthr.tasks");
+  lua_pushcclosure(L, open_tasks, 1);
   lua_setfield(L, -2, "luthr.tasks");
   lua_pop(L, 1);
 }

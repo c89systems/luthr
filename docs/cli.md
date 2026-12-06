@@ -143,6 +143,19 @@ duration from 0 to 1000 milliseconds. `tasks.workers()` returns the group's
 configured worker slots and currently occupied slots, or two zeros outside
 a group.
 
+`tasks.snapshot()` samples the current VM's scheduler, including task and
+runnable counts, worker threads, occupied Lua slots, native permits, and
+effective CPU capacity in thousandths of a CPU. It returns `nil` before the
+scheduler starts. Linux reports the startup affinity count. macOS reports
+online CPUs.
+
+`tasks.current()` samples the calling thread's logical CPU and, inside a
+scheduled coroutine, its one-based Luthr worker number. A CPU sample describes
+where the caller was executing at that instant. Its next invocation may run on
+another worker or CPU. Embedded Lua can use these two diagnostic calls through
+`require("luthr.tasks")` when the selected libraries include coroutines and
+package loading.
+
 ## Compile and inspect bytecode
 
 ```sh
