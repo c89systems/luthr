@@ -1,4 +1,4 @@
-# Native diagnostics and local installs use the host compiler and libc.
+# Host compiler for the explicit local install on an incompatible Bootlin host.
 set(LUTHR_TARGET "" CACHE STRING "Selected native Linux target")
 if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" OR
    NOT LUTHR_TARGET MATCHES "^(x86_64|aarch64|armhf)-linux-(gnu|musl)$")
@@ -14,8 +14,9 @@ endif()
 
 if(NOT "$ENV{LUTHR_NATIVE_COMPILER}" STREQUAL "")
   set(LUTHR_NATIVE_COMPILER "$ENV{LUTHR_NATIVE_COMPILER}" CACHE FILEPATH "Native C compiler" FORCE)
-else()
-  find_program(LUTHR_NATIVE_COMPILER NAMES gcc-15 gcc REQUIRED)
+endif()
+if(NOT IS_ABSOLUTE "${LUTHR_NATIVE_COMPILER}" OR NOT EXISTS "${LUTHR_NATIVE_COMPILER}")
+  message(FATAL_ERROR "Use make install TARGET=native to select the local C compiler.")
 endif()
 execute_process(COMMAND "${LUTHR_NATIVE_COMPILER}" -dumpmachine
   OUTPUT_VARIABLE native_triple OUTPUT_STRIP_TRAILING_WHITESPACE

@@ -73,13 +73,12 @@ make test TARGET=aarch64-linux-gnu CONFIG=release \
 
 Use `qemu-arm` for ARMhf. The lifecycle toolchain resolver reports the
 sysroot on its `sysroot=` line. Apple Silicon correctness and performance
-checks run natively in the dedicated GitHub Actions workflow.
+checks can run on a Mac or through the manually dispatched GitHub Actions workflow.
 
 `make unit` builds the affected products and runs a short, non-exhaustive unit
 selection. `make test` builds and runs the selected target's CTest suite.
-Cleanup scope, version resolution, and toolchain selection are checked once in
-the native x86_64 GNU Debug suite. Select an existing test directly for a focused
-check:
+The native x86_64 GNU Debug suite also checks version resolution. Select an
+existing test directly for a focused check:
 
 ```sh
 ctest --test-dir build/debug -R '^public_tasks_' \
@@ -206,10 +205,11 @@ select the build configuration, install prefix, and optional staging root.
 Use `BINDIR`, `LIBDIR`, `INCLUDEDIR`, and `DATADIR` for directories inside
 the prefix. Their defaults are `bin`, `lib`, `include`, and `share`.
 
-The installer selects the matching pinned Linux toolchain when it is prepared.
-If the collection is missing, it announces a native build using `${CC:-cc}`
-for the same host ABI. `TARGET=native` explicitly selects the system compiler.
-Apple Silicon uses the active macOS SDK. The host needs a Luthr runtime backend.
+Linux installs use the pinned Bootlin collection for the host ABI.
+Provision it with `make prepare TARGET=<host-target>`. `make install TARGET=native`
+also prefers the pin and uses `${CC:-cc}` on Linux hosts that cannot run the
+pinned tools. This fallback is for local installs. Apple Silicon uses the
+active macOS SDK. The host needs a Luthr runtime backend.
 
 `make stage-install` builds a selected target SDK and stages it under
 `build/install/<target>/<config>/`. Each SDK contains static/shared
@@ -254,11 +254,9 @@ The binary manifest lands in `build/packages/`.
 `make prerelease` adds formatting and native Debug tests.
 `make prerelease-hardening` runs native x86_64 GNU memory and race checks and
 the full ARM suites with performance benchmarks under QEMU.
-The **Full runtime diagnostics** workflow runs correctness checks and upstream
-Lua performance gates on Linux and Apple Silicon for development. It supports
-authorized pushes to `feature/luthr` and manual dispatch once its workflow file
-exists on the default branch. Release verification uses the local matrix,
-including osxcross for the Darwin package.
+The **Apple Silicon diagnostics** workflow runs native correctness and upstream
+Lua performance checks on manual dispatch. Linux diagnostics and release
+verification use the local matrix, including osxcross for the Darwin package.
 
 `make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default

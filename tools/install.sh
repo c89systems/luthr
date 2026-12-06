@@ -66,23 +66,27 @@ for name in BINDIR LIBDIR INCLUDEDIR DATADIR; do
     fi
 done
 
-compiler_args=()
 build_dir=$PWD/build/$target/$config
 if [[ "$target" == "$default_target" ]]; then build_dir=$PWD/build/$config; fi
 if [[ "$BINDIR:$LIBDIR:$INCLUDEDIR:$DATADIR" != bin:lib:include:share ]]; then
     build_dir=$PWD/build/local-install/$target/$config
 fi
-if [[ "$target" == *-linux-* ]]; then
-    resolver=$lifecycle/cpkt-toolchains.sh
+compiler_args=()
+# The pinned Bootlin programs run on x86_64 with the GNU ELF loader. Explicit
+# native installs can use a host compiler on other Linux hosts. A ready pin
+# still wins if the host can execute it, for example through binfmt.
+if [[ "$requested" == native && "$target" == *-linux-* ]] &&
+   [[ "$machine" != x86_64 || "$libc" != gnu || ! -x /lib64/ld-linux-x86-64.so.2 ]]; then
     status=missing
-    if [[ "$requested" != native && -x "$resolver" ]]; then
+    resolver=$lifecycle/cpkt-toolchains.sh
+    if [[ -x "$resolver" ]]; then
         description=$("$resolver" discover "$target")
         status=$(sed -n 's/^status=//p' <<<"$description")
     fi
     case "$status" in
         ready) ;;
         missing)
-            compiler=$(command -v "${CC:-cc}") || fail 'a native C compiler is required for the local fallback'
+            compiler=$(command -v "${CC:-cc}") || fail 'a native C compiler is required for this host'
             toolchain=$PWD/cmake/toolchains/native-linux.cmake
             build_dir=$PWD/build/local-install/$target/native-$config
             compiler_args=(LUTHR_NATIVE_COMPILER="$compiler")
@@ -90,7 +94,6 @@ if [[ "$target" == *-linux-* ]]; then
         *) fail "unexpected toolchain discovery result for $target: $status" ;;
     esac
 fi
-
 printf 'Installing %s SDK under %s%s\n' "$target" "${DESTDIR:-}" "$PREFIX"
 "$make" configure TARGET="$target" CONFIG="$config" BUILD_DIR="$build_dir" \
     TOOLCHAIN="$toolchain" BUILD_TESTING=OFF TEST_RUNNER= \

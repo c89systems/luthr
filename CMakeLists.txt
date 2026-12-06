@@ -62,6 +62,9 @@ else()
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(CTest)
+if(LUTHR_NATIVE_LINUX_READY AND BUILD_TESTING)
+  message(FATAL_ERROR "Linux tests require a pinned Bootlin collection.")
+endif()
 include(cmake/LocalRuntime.cmake)
 option(LUTHR_THREAD_SANITIZER "Instrument GNU runtime and tests for race checking" OFF)
 if(LUTHR_THREAD_SANITIZER)
@@ -247,11 +250,13 @@ file(RELATIVE_PATH luthr_pkgconfig_prefix "/${luthr_pkgconfig_dir}" "/")
 configure_file(cmake/luthr.pc.in "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" DESTINATION "${luthr_pkgconfig_dir}")
 
-configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
-add_custom_target(package_sdk
-  COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_BINARY_DIR}/PackageSdk.cmake"
-  DEPENDS luthr luthrc luthr_static luthr_shared
-  USES_TERMINAL VERBATIM)
+if(NOT LUTHR_NATIVE_LINUX_READY)
+  configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
+  add_custom_target(package_sdk
+    COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_BINARY_DIR}/PackageSdk.cmake"
+    DEPENDS luthr luthrc luthr_static luthr_shared
+    USES_TERMINAL VERBATIM)
+endif()
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

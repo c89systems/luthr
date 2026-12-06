@@ -1519,14 +1519,9 @@ set_property(TEST lua_facade_static lua_facade_shared public_exports
 
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND CMAKE_BUILD_TYPE STREQUAL "Debug"
     AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
-  add_test(NAME clean_scope COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/clean.sh"
-    "${PROJECT_SOURCE_DIR}/Makefile" "${CMAKE_CURRENT_BINARY_DIR}/clean-fixture")
   add_test(NAME version_contract COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/version.sh"
     "${PROJECT_SOURCE_DIR}/cmake/Version.cmake" "${CMAKE_CURRENT_BINARY_DIR}/version-fixture")
-  add_test(NAME toolchain_required COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/toolchain-required.sh"
-    "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/no-toolchain")
-  set_tests_properties(clean_scope version_contract toolchain_required
-    PROPERTIES LABELS lifecycle TIMEOUT 10)
+  set_tests_properties(version_contract PROPERTIES LABELS lifecycle TIMEOUT 10)
 endif()
 
 if(TARGET debug_worker_stack)

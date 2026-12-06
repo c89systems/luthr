@@ -75,6 +75,7 @@ help:
 	  'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.' \
 	  'make install: install the host SDK in ~/.local (user) or /usr/local (root)' \
 	  '  Overrides: PREFIX, DESTDIR, BINDIR, LIBDIR, INCLUDEDIR, DATADIR, TARGET=native' \
+	  '  TARGET=native prefers the matching pin and permits a host compiler on unsupported Bootlin hosts.' \
 	  'make stage-install: stage the selected SDK under build/install/' \
 	  'make package: build and verify the selected SDK archive under build/packages/' \
 	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
