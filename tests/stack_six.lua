@@ -3,7 +3,7 @@ local Game = dofile(demo .. "/stack_six_game.lua")
 local View = dofile(demo .. "/stack_six_view.lua")
 
 local function occupied(row)
-    local _, count = row:gsub("[1-9]", "")
+    local _, count = row:gsub("[1-8]", "")
     return count
 end
 
@@ -46,6 +46,17 @@ local function fits(game, cells, top)
     return true
 end
 
+local spawn_rows = {"15", "3,3", "2,7", "1,7", "4,7", "6,3", "3,6"}
+local turn_counts = {2, 1, 4, 4, 4, 2, 2}
+assert(#Game.pieces == #spawn_rows)
+for piece, turns in ipairs(Game.pieces) do
+    assert(table.concat(turns[1].rows, ",") == spawn_rows[piece])
+    assert(#turns == turn_counts[piece])
+    for rotation in ipairs(turns) do
+        assert(#footprint(piece, {x = 1, rotation = rotation}) == 4)
+    end
+end
+
 local bag = Game.new(42)
 local twin = Game.new(42)
 for _ = 1, 8 do
@@ -77,18 +88,18 @@ local attacked = Game.new(6)
 attacked:lock(2, {rotation = 1, x = 1, y = bottom - 1})
 assert(attacked:garbage(2))
 assert(board_count(attacked) == 22)
-assert(attacked.colors[bottom]:match("^9*09*$"))
+assert(attacked.colors[bottom]:match("^8*08*$"))
 assert(attacked.colors[bottom - 2] == "2200000000")
 attacked.board[1], attacked.colors[1] = 1, "1000000000"
 assert(not attacked:garbage(1))
 
-local pose = assert(game:spawn(8))
+local pose = assert(game:spawn(1))
 assert(pose.x == 4 and pose.y == 1 and pose.rotation == 1)
-pose = assert(game:advance(8, pose, "right"))
+pose = assert(game:advance(1, pose, "right"))
 assert(pose.x == 5 and pose.y == 1 and pose.rotation == 1)
-pose = assert(game:advance(8, pose, "clockwise"))
+pose = assert(game:advance(1, pose, "clockwise"))
 assert(pose.x == 5 and pose.y == 2 and pose.rotation == 2)
-assert(not game:advance(8, {x = 10, y = 2, rotation = 2, phase = 0, grounded = 0}, "clockwise"))
+assert(not game:advance(1, {x = 10, y = 2, rotation = 2, phase = 0, grounded = 0}, "clockwise"))
 
 local choices = {}
 local resets = 0

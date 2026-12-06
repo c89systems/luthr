@@ -1,8 +1,8 @@
 # Stack Six
 
 Four matches share a terminal in a 2×2 grid. Each match has two AI players
-side by side. They draw the same shuffled pieces and advance at their own
-pace. Both players choose legal placements, rotate and shift the falling
+side by side. They draw from the same shuffled seven-tetromino bag and advance
+at their own pace. Both players choose legal placements, rotate and shift the falling
 piece, and send one garbage row to their rival for every line they clear.
 
 Run from the checkout with LuaSocket installed for Lua 5.5 and a UTF-8 terminal

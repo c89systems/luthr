@@ -34,12 +34,18 @@ end
 
 local pieces = {}
 for i, shape in ipairs({
-    {"###"}, {"##", "##"}, {"#.", "##"}, {"#..", "###"},
-    {"##.", ".##"}, {".#.", "###", ".#."}, {"#.#", "###"}, {"####"},
+    {"####"},         -- I
+    {"##", "##"},     -- O
+    {".#.", "###"},   -- T
+    {"#..", "###"},   -- J
+    {"..#", "###"},   -- L
+    {".##", "##."},   -- S
+    {"##.", ".##"},   -- Z
 }) do
     pieces[i] = rotations(shape)
 end
 
+local garbage_color = tostring(#pieces + 1)
 local lock_steps = 4
 local inputs = {"left", "right", "clockwise", "counterclockwise", "wait"}
 local kicks = {0, -1, 1, -2, 2}
@@ -309,7 +315,8 @@ function Game:garbage(count)
         table.move(self.board, 2, height, 1)
         table.move(self.colors, 2, height, 1)
         self.board[height] = full ~ (1 << (hole - 1))
-        self.colors[height] = string.rep("9", hole - 1) .. "0" .. string.rep("9", width - hole)
+        self.colors[height] = string.rep(garbage_color, hole - 1) .. "0"
+            .. string.rep(garbage_color, width - hole)
     end
     return true
 end

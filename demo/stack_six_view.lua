@@ -11,7 +11,7 @@ local loser_border = ansi .. "91m"
 local blinking_winner = ansi .. "1;5;92m"
 local screen = ansi .. "?1049h" .. ansi .. "?25l" .. ansi .. "2J"
 local restore = reset .. ansi .. "?25h" .. ansi .. "?1049l"
-local palette = {39, 220, 42, 208, 171, 197, 45, 99, 240}
+local palette = {45, 220, 129, 27, 208, 42, 196, 240}
 local pair_gap, match_gap, row_gap = 6, 8, 2
 
 function View.layout(game, columns, rows)
