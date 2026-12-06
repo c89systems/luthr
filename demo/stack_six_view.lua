@@ -252,9 +252,13 @@ function View.paint(terminal, frames, previous, display)
                 player_colors[2], math.min(frames[left + 1].score, 999999), highlight)
         end
         if label ~= previous.matches[match] then
-            writes[#writes + 1] = position(first, column) .. edge("╔", label, "╗", layout.match_width)
+            local left_edge, right_edge = "─", "─"
+            if layout.compact then
+                left_edge, right_edge = "┌", "┐"
+            end
+            writes[#writes + 1] = position(first, column) .. edge(left_edge, label, right_edge, layout.match_width)
             if not previous.matches[match] then
-                writes[#writes + 1] = position(first + 1, column + layout.width + 2)
+                writes[#writes + 1] = position(first + layout.height // 2, column + layout.width + (pair_gap - 2) // 2)
                     .. highlight .. "VS" .. reset
             end
             previous.matches[match] = label

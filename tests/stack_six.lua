@@ -194,6 +194,21 @@ local output = {
     write = function(_, bytes) writes[#writes + 1] = bytes; return true end,
     flush = function() return true end,
 }
+
+local function check_match_heading(frame, width, left, right)
+    local heading = visible(assert(frame:match("\27%[2;1H(.-)\27%[%d+;%d+H")))
+    assert(heading:sub(1, #left) == left and heading:sub(-#right) == right)
+    assert(utf8.len(heading) == width)
+end
+
+local function check_versus_positions(frame, positions)
+    for _, position in ipairs(positions) do
+        assert(frame:find("\27[" .. position .. "H\27[1;38;5;159mVS\27[0m", 1, true))
+    end
+    local _, count = frame:gsub("\27%[1;38;5;159mVS\27%[0m", "")
+    assert(count == #positions)
+end
+
 do
     local screen <close> = View.terminal(output, layout, Game)
     local frames = {snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot, snapshot}
@@ -204,6 +219,8 @@ do
     for _, position in ipairs({"2;1", "2;79", "3;39", "3;117", "29;1", "29;79", "53;117"}) do
         assert(writes[1]:find("\27[" .. position .. "H", 1, true))
     end
+    check_match_heading(writes[1], layout.match_width, "─", "─")
+    check_versus_positions(writes[1], {"14;35", "14;113", "41;35", "41;113"})
     for match = 1, 4 do
         assert(writes[1]:find(("MATCH %02d   /   SCORES TIED"):format(match), 1, true))
     end
@@ -223,7 +240,7 @@ do
     View.paint(screen, frames, previous, display)
     assert(writes[3]:find("\27[1;91mUNRESPONSIVE\27[0m\27[38;5;244m", 1, true))
     assert(writes[3]:find("\27[48;5;232m", 1, true))
-    assert(not writes[3]:find("\27[3;39H", 1, true), "dimmed the opponent")
+    assert(not writes[3]:find("\27[4;39H", 1, true), "dimmed the opponent")
 
     frames[3] = View.snapshot(game)
     frames[3].waiting_since, frames[3].lag = 1, true
@@ -248,6 +265,8 @@ do
         mode = "LUTHR WORKER THREADS", winners = {2}, completed = 1, latency = 0, now = 1,
     })
     local frame = writes[7]
+    check_match_heading(frame, compact.match_width, "┌", "┐")
+    check_versus_positions(frame, {"13;35", "13;113", "37;35", "37;113"})
     assert(visible(frame):find("MATCH 01   /   P2 WINS / P1 LOSES   P1 000000  P2 000000 PTS", 1, true))
     assert(frame:find("\27[1;38;5;229mP1 000000  \27[1;38;5;183mP2 000000\27[1;38;5;159m PTS", 1, true))
     assert(frame:find("\27[3;1H\27[91m│", 1, true))
