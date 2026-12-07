@@ -257,8 +257,10 @@ void luthr_lua_runtime_set_warning_callback(
  * Replaces the optional line observer. NULL removes it and ignores context.
  *
  * Observes main-thread and coroutine execution, including Lua finalizers during
- * collection and destruction. Keep callback/context alive until removal or
- * runtime destruction completes. Source identifiers retain Lua's @/= prefixes;
+ * collection and destruction. Keep callback/context alive until a host setter
+ * replaces or removes the observer, or runtime destruction completes. A host
+ * setter revokes inherited observers and waits for their in-flight events.
+ * Source identifiers retain Lua's @/= prefixes;
  * use source_size rather than assuming source text has no embedded NUL bytes.
  * Native C execution and chunks without line information emit no line events.
  *
@@ -266,9 +268,11 @@ void luthr_lua_runtime_set_warning_callback(
  * Install or remove the observer between host operations. Changes from warning
  * callbacks or C module openers during execution/destruction return ERR_ARG.
  * Within a trace callback, this setter and read-only operations are allowed;
- * replacement/removal takes effect on the next event. Other operations on this
- * runtime return ERR_ARG, or do nothing for void functions, without changing
- * its error. Do not access its Lua state through another API from the callback.
+ * replacement/removal takes effect on the next event without joining callbacks.
+ * Reclaim retired observer storage after a setter outside trace callbacks or
+ * after destruction. Other operations on this runtime return ERR_ARG, or do
+ * nothing for void functions, without changing its error. Do not access its
+ * Lua state through another API from the callback.
  * Serialize facade host operations on its main state. Task policies snapshot
  * defaults independently; trace observers in distinct tasks can overlap.
  * Callback failures must be recorded in caller-owned context and handled after

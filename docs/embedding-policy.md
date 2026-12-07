@@ -64,6 +64,12 @@ or unrestricted defaults for a raw VM. Explicit zero fields disable limits;
 a NULL trace callback disables observation. Callback and context storage remain
 caller-owned for the lifetime of the invocation or registration.
 
+Replacing or removing the facade's observer revokes its use by existing tasks
+that inherited it. A host setter waits for retired observer calls to return,
+after which their context can be reclaimed. A setter called by an observer
+changes the registration without waiting for in-flight calls. Use a later
+host setter or runtime destruction before reclaiming that context.
+
 An instruction budget belongs to one invocation and follows its nested
 coroutines and same-carrier callbacks across yields. It is not reset by a yield
 or shared as a mutable VM-wide task budget. Registered foreign callbacks use

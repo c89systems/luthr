@@ -50,8 +50,7 @@ struct luthr_lua_runtime {
   void *context;
   luthr_lua_runtime_warning_fn warning_callback;
   void *warning_context;
-  luthr_lua_runtime_trace_fn trace_callback;
-  void *trace_context;
+  LuthrTraceDefaults trace_defaults;
   int active_calls;
   int closing;
   struct luthr_lua_runtime_chunk *chunks;
@@ -151,6 +150,7 @@ static int in_trace(luthr_lua_runtime *runtime) {
 }
 
 static void policy_destroy(luthr_lua_runtime *runtime) {
+  policy_check(pthread_cond_destroy(&runtime->trace_defaults.changed));
   policy_check(pthread_mutex_destroy(&runtime->module_mutex));
   policy_check(pthread_mutex_destroy(&runtime->allocator_mutex));
   policy_check(pthread_mutex_destroy(&runtime->policy_mutex));
@@ -550,28 +550,36 @@ static int luthr_lua_runtime_error_to_string(lua_State *state) {
   return 1;
 }
 
-static void runtime_options(luthr_lua_runtime *runtime, const void *settings,
-                            luthr_lua_task_options *options) {
-  if (settings != NULL)
+static uint64_t runtime_options(luthr_lua_runtime *runtime,
+                                const void *settings,
+                                luthr_lua_task_options *options) {
+  uint64_t revision;
+  if (settings != NULL) {
     *options = *(const luthr_lua_task_options *)settings;
-  else {
-    memset(options, 0, sizeof(*options));
-    policy_check(pthread_mutex_lock(&runtime->policy_mutex));
-    options->instruction_limit =
-        (unsigned long)policy_load(runtime->instruction_limit);
-    options->context = runtime->context;
-    options->trace = runtime->trace_callback;
-    options->trace_context = runtime->trace_context;
-    policy_check(pthread_mutex_unlock(&runtime->policy_mutex));
+    return 0;
   }
+  memset(options, 0, sizeof(*options));
+  policy_check(pthread_mutex_lock(&runtime->policy_mutex));
+  options->instruction_limit =
+      (unsigned long)policy_load(runtime->instruction_limit);
+  options->context = runtime->context;
+  options->trace = runtime->trace_defaults.callback;
+  revision = runtime->trace_defaults.revision;
+  policy_check(pthread_mutex_unlock(&runtime->policy_mutex));
+  return revision;
 }
 static LuaPolicy *runtime_policy(lua_State *state, const void *settings,
                                  void *owner) {
   luthr_lua_runtime *runtime;
   luthr_lua_task_options options;
+  LuaPolicy *policy;
+  uint64_t revision;
   runtime = (luthr_lua_runtime *)owner;
-  runtime_options(runtime, settings, &options);
-  return luthr_policy_new(state, &options, runtime);
+  revision = runtime_options(runtime, settings, &options);
+  policy = luthr_policy_new(state, &options, runtime);
+  if (policy != NULL)
+    luthr_policy_bind_trace(policy, &runtime->trace_defaults, revision);
+  return policy;
 }
 static int runtime_policy_factory(lua_State *state, const void *settings,
                                   void *owner, LuaPolicy **policy) {
@@ -1131,6 +1139,15 @@ luthr_lua_runtime_status luthr_lua_runtime_new_with_allocator(
     luthr_lua_runtime_allocator_free(&allocator, runtime, sizeof(*runtime));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
   }
+  if (pthread_cond_init(&runtime->trace_defaults.changed, NULL) != 0) {
+    policy_check(pthread_mutex_destroy(&runtime->module_mutex));
+    policy_check(pthread_mutex_destroy(&runtime->allocator_mutex));
+    policy_check(pthread_mutex_destroy(&runtime->policy_mutex));
+    luthr_lua_runtime_allocator_free(&allocator, runtime, sizeof(*runtime));
+    return LUTHR_LUA_RUNTIME_ERR_ALLOC;
+  }
+  runtime->trace_defaults.mutex = &runtime->policy_mutex;
+  runtime->trace_defaults.revision = 1;
 
   runtime->allocator.mutex = &runtime->allocator_mutex;
   if (allocator.config.alloc_fn == luthr_lua_runtime_default_alloc &&
@@ -1195,9 +1212,11 @@ void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
     LuaPolicy *policy;
     LuaPolicyScope scope;
     luthr_lua_task_options options;
+    uint64_t revision;
     luaSP_close(runtime->state);
-    runtime_options(runtime, NULL, &options);
+    revision = runtime_options(runtime, NULL, &options);
     policy = runtime->destruction_policy;
+    luthr_policy_bind_trace(policy, &runtime->trace_defaults, revision);
     luthr_policy_reset(policy, &options);
     runtime->closing = 1;
     if (policy != NULL) {
@@ -1254,18 +1273,17 @@ luthr_lua_runtime_status
 luthr_lua_runtime_set_trace_callback(luthr_lua_runtime *runtime,
                                      luthr_lua_runtime_trace_fn callback,
                                      void *context) {
+  uint64_t revision;
   if (runtime == NULL || runtime->state == NULL || runtime->closing ||
       (policy_load(runtime->active_calls) && !in_trace(runtime))) {
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   }
-  policy_check(pthread_mutex_lock(&runtime->policy_mutex));
-  runtime->trace_callback = callback;
-  runtime->trace_context = callback != NULL ? context : NULL;
-  policy_check(pthread_mutex_unlock(&runtime->policy_mutex));
+  revision =
+      luthr_policy_replace_trace(&runtime->trace_defaults, callback, context);
   /* During observation, keep the active thread's instruction count intact.
    * The dispatcher sees replacement/removal on its next line event. */
   if (luthr_policy_tracing(runtime)) {
-    luthr_policy_trace(luthr_policy_current(runtime), callback, context);
+    luthr_policy_trace(luthr_policy_current(runtime), callback, revision);
   }
   return LUTHR_LUA_RUNTIME_OK;
 }

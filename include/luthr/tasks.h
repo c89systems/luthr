@@ -37,7 +37,8 @@ typedef struct luthr_lua_scheduler_config {
 } luthr_lua_scheduler_config;
 
 /* NULL options snapshot the owning facade's defaults, or unrestricted defaults
- * for a raw Lua VM. A supplied record is copied: zero disables instruction
+ * for a raw Lua VM. Replacing the facade observer revokes inherited tracing.
+ * A supplied record is copied: zero disables instruction
  * limits, NULL disables tracing. Contexts remain caller-owned until completion.
  * The budget follows nested coroutines/callbacks and never resets on a yield.
  */

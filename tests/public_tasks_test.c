@@ -413,6 +413,72 @@ static void traces(struct fixture *f, int blocked) {
   finish(f);
 }
 
+static void revoked_default_trace(struct fixture *f) {
+  unsigned prior;
+  init(f, 0);
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[0]) == LUTHR_LUA_RUNTIME_OK);
+  execute(f, "trace_done=coroutine.channel(1); coroutine.spawn(function()\n"
+             "block()\n"
+             "local n=0\n"
+             "for i=1,100 do n=n+i end\n"
+             "trace_done:send(n)\n"
+             "end)");
+  submit(f, 0, "block()\nlocal n=0\nfor i=1,100 do n=n+i end\nreturn n", NULL);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  prior = f->contexts[0].traces;
+  require(prior >= 2);
+  unlock(f);
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[1]) == LUTHR_LUA_RUNTIME_OK);
+  release_block(f);
+  execute(f, "assert(trace_done:recv()==5050)");
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+  lock(f);
+  require(f->contexts[1].traces == 0);
+  unlock(f);
+  submit(f, 0, "return 42", NULL);
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+  require(f->contexts[1].traces > 0);
+  require(luthr_lua_scheduler_release_to_vm(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
+  finish(f);
+  require(f->contexts[0].traces == prior);
+}
+
+static void *release_delayed(void *data) {
+  const struct timespec interval = {0, 100000000};
+  nanosleep(&interval, NULL);
+  release_block(data);
+  return NULL;
+}
+
+static void active_default_trace(struct fixture *f) {
+  pthread_t thread;
+  init(f, 0);
+  f->contexts[0].block = 1;
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[0]) == LUTHR_LUA_RUNTIME_OK);
+  submit(f, 0, "local n=0\nfor i=1,100 do n=n+i end\nreturn n", NULL);
+  entered(f);
+  require(pthread_create(&thread, NULL, release_delayed, f) == 0);
+  require(luthr_lua_runtime_set_trace_callback(f->runtime, NULL, NULL) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lock(f);
+  require(f->release);
+  unlock(f);
+  require(pthread_join(thread, NULL) == 0);
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  require(f->contexts[0].traces == 1);
+  discard(f, 0);
+  finish(f);
+}
+
 static void defaults(struct fixture *f) {
   init(f, 0);
   require(luthr_lua_runtime_set_instruction_limit(f->runtime, 800) ==
@@ -1095,6 +1161,10 @@ int main(int argc, char **argv) {
     traces(f, 0);
   else if (strcmp(argv[1], "blocked_trace") == 0)
     traces(f, 1);
+  else if (strcmp(argv[1], "revoked_default_trace") == 0)
+    revoked_default_trace(f);
+  else if (strcmp(argv[1], "active_default_trace") == 0)
+    active_default_trace(f);
   else if (strcmp(argv[1], "defaults") == 0)
     defaults(f);
   else if (strcmp(argv[1], "nested") == 0)
