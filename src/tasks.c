@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lcli.h>
 #include <limits.h>
 #include <lmem.h>
 #include <lpipe.h>
@@ -609,6 +610,15 @@ static luthr_lua_task_result outcome(luthr_lua_task *task) {
   check(pthread_mutex_unlock(&world->mutex));
   return result;
 }
+luthr_lua_task *luthr_cli_group_failure(luthr_lua_scheduler *scheduler) {
+  LuaScheduler *engine = &scheduler->engine;
+  luthr_lua_task *failed;
+  check(pthread_mutex_lock(&engine->mutex));
+  failed = (luthr_lua_task *)engine->cli_failure;
+  check(pthread_mutex_unlock(&engine->mutex));
+  return failed;
+}
+
 luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
                                              luthr_lua_task_result *out) {
   if (task == NULL || out == NULL)

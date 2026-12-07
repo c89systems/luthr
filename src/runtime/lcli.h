@@ -21,4 +21,10 @@ LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
 ** and receives the requested exit code if the call returns nonzero. */
 LUA_API int luthr_cli_group_exit_status (lua_State *L, int *status);
 
+struct luthr_lua_scheduler;
+struct luthr_lua_task;
+/* The first group task to fail is recorded before its error cleanup. */
+LUA_API struct luthr_lua_task *luthr_cli_group_failure (
+    struct luthr_lua_scheduler *scheduler);
+
 #endif

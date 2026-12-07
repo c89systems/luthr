@@ -19,6 +19,9 @@ local function channels()
 
     assert(not pcall(channel, -1))
     assert(not pcall(channel, 65536))
+    local accepted, err = pcall(channel, 32767)
+    assert(not accepted and err:find("channel capacity out of range", 1, true))
+    assert(channel(32766):close())
     local queue, filled = channel(5), channel()
     local sixth_sent = false
     spawn(function()
@@ -496,14 +499,18 @@ elseif mode == "group_exit" or mode == "group_exit_spawned" then
     end})
     tasks.run({
         function()
-            local cleanup <close> = setmetatable({}, {__close = function()
-                cleanup_thread = coroutine.running()
-                ready:send(true)
-                local ok, err = pcall(empty.recv, empty)
-                assert(not ok and err:find("channel wait cancelled", 1, true))
-                cleanup_finished = true
-            end})
-            error("start peer cleanup")
+            local suspended = coroutine.create(function()
+                local cleanup <close> = setmetatable({}, {__close = function()
+                    cleanup_thread = coroutine.running()
+                    ready:send(true)
+                    local ok, err = pcall(empty.recv, empty)
+                    assert(not ok and err:find("channel wait cancelled", 1, true))
+                    cleanup_finished = true
+                end})
+                coroutine.yield()
+            end)
+            assert(coroutine.resume(suspended))
+            assert(coroutine.close(suspended))
         end,
         function()
             assert(ready:recv())

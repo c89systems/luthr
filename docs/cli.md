@@ -167,8 +167,9 @@ in separate coroutines in the same VM. Call it from the CLI's main Lua
 thread. Omit `workers` or pass `0` to use the detected CPU capacity. The
 call returns after every submitted function exits and discards its return
 values. Work started by `coroutine.spawn` belongs to the VM and can outlive
-the group. An error in a submitted function cancels the group and is raised
-on the caller after cleanup. Ctrl-C requests cancellation at runtime boundaries.
+the group. The first task failure starts peer cancellation before its cleanup
+finishes. The caller receives the error after cleanup. Ctrl-C requests
+cancellation at runtime boundaries.
 Cancellation wakes sleeps and channel waits during cleanup and terminates shell
 commands currently running through a group task's `os.execute`. A protected
 call can catch the interrupt and start another group.

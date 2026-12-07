@@ -113,14 +113,13 @@ ok, failure = pcall(tasks.run, {
 }, 2)
 assert(not ok and failure == reason)
 
--- A peer's cleanup can be parked when the group fails.
+-- The first failing task can itself be parked during cleanup.
 local empty = coroutine.channel()
 for _, wait in ipairs({empty.recv, os.sleep}) do
-    local cleanup_thread, cleanup_finished
+    local cleanup_finished
     ok, failure = pcall(tasks.run, {
         function()
             local cleanup <close> = setmetatable({}, {__close = function()
-                cleanup_thread = coroutine.running()
                 if wait == os.sleep then
                     os.sleep(60000)
                 else
@@ -129,20 +128,33 @@ for _, wait in ipairs({empty.recv, os.sleep}) do
                 end
                 cleanup_finished = true
             end})
-            error("start peer cleanup")
-        end,
-        function()
-            while true do
-                local frame = cleanup_thread and debug.getinfo(cleanup_thread, 0, "f")
-                if frame and frame.func == wait then break end
-                coroutine.yield()
-            end
             error(reason, 0)
         end,
-    }, 2)
+    }, 1)
     assert(not ok and failure == reason and cleanup_finished)
 end
 tasks.run({function() assert(tasks.workers() == 1) end}, 1)
+
+-- A failing job can depend on a sibling's cleanup completing.
+local entered, cleaned = coroutine.channel(1), coroutine.channel(1)
+local first_cleanup_finished
+ok, failure = pcall(tasks.run, {
+    function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            first_cleanup_finished = cleaned:recv()
+        end})
+        assert(entered:recv())
+        error(reason, 0)
+    end,
+    function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            cleaned:send(true)
+        end})
+        entered:send(true)
+        os.sleep(60000)
+    end,
+}, 2)
+assert(not ok and failure == reason and first_cleanup_finished)
 
 -- A background child is owned by the VM when its explicit task group ends.
 local trigger, reply = coroutine.channel(), coroutine.channel()

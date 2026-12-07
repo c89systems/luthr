@@ -418,7 +418,7 @@ void luaP_newpipe (lua_State *L, unsigned slots) {
 
 int luaP_newchannel (lua_State *L) {
   lua_Integer capacity = luaL_optinteger(L, 1, 0);
-  luaL_argcheck(L, capacity >= 0 && capacity <= USHRT_MAX, 1,
+  luaL_argcheck(L, capacity >= 0 && capacity < SHRT_MAX, 1,
                 "channel capacity out of range");
   newpipe(L, capacity != 0 ? cast_uint(capacity) : 1, 1, capacity == 0);
   return 1;

@@ -116,6 +116,9 @@ static int run(lua_State *L) {
   }
   while (pending != 0 && status == LUTHR_LUA_RUNTIME_OK && failed == NULL &&
          !__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED)) {
+    failed = luthr_cli_group_failure(scheduler);
+    if (failed != NULL)
+      break;
     for (lua_Integer i = 0; i < count; i++) {
       luthr_lua_task_result result;
       if (jobs[i].task == NULL)
@@ -128,7 +131,9 @@ static int run(lua_State *L) {
       if (status != LUTHR_LUA_RUNTIME_OK)
         break;
       if (result.status != LUTHR_LUA_RUNTIME_OK) {
-        failed = jobs[i].task;
+        failed = luthr_cli_group_failure(scheduler);
+        if (failed == NULL)
+          failed = jobs[i].task;
         break;
       }
       retire(jobs[i].task, NULL);
@@ -158,8 +163,15 @@ static int run(lua_State *L) {
     }
   }
   has_task_error = failed != NULL;
-  if (has_task_error)
+  if (has_task_error) {
+    luthr_lua_task_result result;
+    /* Peers have finished cleanup. Release any wait still held by the
+     * failing task without replacing its pending error. */
+    luthr_lua_task_cancel(failed);
+    if (luthr_lua_task_wait(failed, -1, &result) != LUTHR_LUA_RUNTIME_OK)
+      abort();
     status = retire(failed, L);
+  }
   publish_scheduler(NULL);
   if (luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK &&
       luthr_lua_scheduler_release_to_vm(scheduler) != LUTHR_LUA_RUNTIME_OK)
