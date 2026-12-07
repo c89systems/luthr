@@ -1275,7 +1275,9 @@ luthr_lua_runtime_set_trace_callback(luthr_lua_runtime *runtime,
                                      void *context) {
   uint64_t revision;
   if (runtime == NULL || runtime->state == NULL || runtime->closing ||
-      (policy_load(runtime->active_calls) && !in_trace(runtime))) {
+      (!luthr_policy_tracing(runtime) &&
+       (policy_load(runtime->active_calls) ||
+        luthr_policy_current(runtime) != NULL))) {
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   }
   revision =

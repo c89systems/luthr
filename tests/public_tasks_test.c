@@ -32,6 +32,7 @@ struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   unsigned entered, release;
+  luthr_lua_runtime_status warning_trace_status;
   size_t live, allocations;
   unsigned failing, failed;
   size_t fail_size;
@@ -476,6 +477,33 @@ static void active_default_trace(struct fixture *f) {
   (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
   require(f->contexts[0].traces == 1);
   discard(f, 0);
+  finish(f);
+}
+
+static void warning_set_trace(void *data, const char *message, int more) {
+  struct fixture *f = data;
+  require(strcmp(message, "from a detached task") == 0 && !more);
+  f->warning_trace_status =
+      luthr_lua_runtime_set_trace_callback(f->runtime, NULL, NULL);
+}
+
+static void detached_warning_trace(struct fixture *f) {
+  const unsigned char code[] =
+      "warning_ready=coroutine.channel(1); warning_done=coroutine.channel(1);"
+      "coroutine.spawn(function()"
+      "  warning_ready:recv(); warn('from a detached task');"
+      "  warning_done:send(true)"
+      "end)";
+  init(f, 0);
+  luthr_lua_runtime_set_warning_callback(f->runtime, warning_set_trace, f);
+  require(luthr_lua_runtime_run_buffer(f->runtime, code, sizeof(code) - 1,
+                                       "=detached-warning", 0, NULL,
+                                       0) == LUTHR_LUA_RUNTIME_OK);
+  execute(f, "warning_ready:send(true); assert(warning_done:recv())");
+  require(f->warning_trace_status == LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_release_to_vm(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
   finish(f);
 }
 
@@ -1165,6 +1193,8 @@ int main(int argc, char **argv) {
     revoked_default_trace(f);
   else if (strcmp(argv[1], "active_default_trace") == 0)
     active_default_trace(f);
+  else if (strcmp(argv[1], "detached_warning_trace") == 0)
+    detached_warning_trace(f);
   else if (strcmp(argv[1], "defaults") == 0)
     defaults(f);
   else if (strcmp(argv[1], "nested") == 0)
