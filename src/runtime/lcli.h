@@ -17,5 +17,8 @@ static inline int luthr_cli_take_interrupt (LuthrCliInterrupt *interrupt) {
 /* Set by the interpreter before running any user code. */
 LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
                                          LuthrCliInterrupt *interrupt);
+/* NULL begins a CLI group. A status pointer ends it after task retirement
+** and receives the requested exit code if the call returns nonzero. */
+LUA_API int luthr_cli_group_exit_status (lua_State *L, int *status);
 
 #endif

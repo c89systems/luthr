@@ -1442,7 +1442,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
       PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
-  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous interrupt_sleep interrupt_group)
+  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous interrupt_sleep interrupt_group group_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")

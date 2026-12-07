@@ -55,10 +55,19 @@ if [[ "$mode" == interrupt_* ]]; then
 fi
 
 rm -f -- "$scratch.escaped"
+if [[ "$mode" == group_exit ]]; then
+    rm -f -- "$scratch.closed"
+    trap 'rm -f -- "$scratch.closed"' EXIT
+fi
 status=0
 "$@" "$script" "$mode" "$scratch" || status=$?
 if [[ "$mode" == process_exit ]]; then
     test "$status" -eq 23
+    exit
+fi
+if [[ "$mode" == group_exit ]]; then
+    test "$status" -eq 23
+    test -f "$scratch.closed"
     exit
 fi
 if [[ "$status" -ne 0 ]]; then

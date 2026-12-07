@@ -66,7 +66,7 @@ static int run(lua_State *L) {
   struct job *jobs;
   lua_Integer workers, count;
   size_t pending;
-  int has_task_error;
+  int has_task_error, exit_status;
   int main = lua_pushthread(L);
   lua_pop(L, 1);
   luaL_argcheck(L, main, 1, "run must be called on the main Lua thread");
@@ -101,6 +101,7 @@ static int run(lua_State *L) {
     return luaL_error(L, "luthr scheduler: %s",
                       luthr_lua_runtime_status_string(status));
   }
+  luthr_cli_group_exit_status(L, NULL);
   publish_scheduler(scheduler);
   completion = (struct pollfd){luthr_lua_scheduler_fd(scheduler), POLLIN, 0};
   pending = 0;
@@ -164,6 +165,10 @@ static int run(lua_State *L) {
       luthr_lua_scheduler_release_to_vm(scheduler) != LUTHR_LUA_RUNTIME_OK)
     abort();
   __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
+  if (luthr_cli_group_exit_status(L, &exit_status)) {
+    lua_close(L);
+    exit(exit_status);
+  }
   check_interrupt(L);
   if (status != LUTHR_LUA_RUNTIME_OK)
     return luaL_error(L, "luthr tasks: %s",

@@ -782,6 +782,7 @@ typedef struct global_State {
   uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */
   TString *debug_keys[LUA_DEBUG_KEYS];  /* published when debug opens */
   struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
+  int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
 } global_State;
 
 

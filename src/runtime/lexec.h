@@ -203,6 +203,8 @@ LUAI_FUNC void luaQ_wait (lua_State *L, pthread_mutex_t *mutex,
 LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter **waiters);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
+/* Returns only if there is no CLI group owner to close the VM. */
+LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);
 LUAI_FUNC int luaQ_sleep (lua_State *L, int milliseconds);
 /* Only for a rendezvous that can release every waiter without scheduling a
 ** continuation. The carrier sleeps with its existing execution slot. */

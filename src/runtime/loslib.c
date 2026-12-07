@@ -551,16 +551,25 @@ static int os_setlocale (lua_State *L) {
 
 static int os_exit (lua_State *L) {
   int status;
+  int close = lua_toboolean(L, 2);
   if (lua_isboolean(L, 1))
     status = (lua_toboolean(L, 1) ? EXIT_SUCCESS : EXIT_FAILURE);
   else
     status = (int)luaL_optinteger(L, 1, EXIT_SUCCESS);
 #if defined(LUA_USE_POSIX)
-  /* A detached invocation can exit the process but cannot close its own VM. */
-  if (luaPR_managed()) luaTK_shutdown(G(L));
-  else
+  {
+    LuaExecution *execution = luaQ_current();
+    if (execution != NULL && execution->scheduler != NULL) {
+      /* Workers cannot close their scheduler. The CLI owner can close an
+      ** explicit group once it has collected all of the task handles. */
+      if (close && G(L)->cli_interrupt != NULL && !luaPR_managed())
+        luaQ_requestcliexit(L, status);
+      luaTK_shutdown(G(L));
+      exit(status);
+    }
+  }
 #endif
-  if (lua_toboolean(L, 2))
+  if (close)
     lua_close(L);
   if (L) exit(status);  /* 'if' to avoid warnings for unreachable 'return' */
   return 0;

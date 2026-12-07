@@ -313,6 +313,13 @@ elseif mode == "command_complete" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "group_exit" then
+    local tasks = require("luthr.tasks")
+    group_exit_guard = setmetatable({}, {__gc = function()
+        assert(io.open(scratch .. ".closed", "w")):close()
+    end})
+    tasks.run({function() os.exit(23, true) end}, 1)
+    error("task group returned after os.exit")
 elseif mode == "broken_write_pipe" then
     local ready, flushed, done = channel(1), channel(1), channel(1)
     local marker = scratch .. ".closed-stdin"

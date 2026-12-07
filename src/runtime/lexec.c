@@ -18,6 +18,36 @@ LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
   G(L)->cli_interrupt = interrupt;
 }
 
+LUA_API int luthr_cli_group_exit_status (lua_State *L, int *status) {
+  global_State *g = G(L);
+  int requested = 0;
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  g->cli_group_active = (status == NULL);
+  if (status != NULL && g->cli_exit_requested) {
+    *status = g->cli_exit_status;
+    requested = 1;
+  }
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  return requested;
+}
+
+void luaQ_requestcliexit (lua_State *L, int status) {
+  global_State *g = G(L);
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  if (!g->cli_group_active) {
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+    return;
+  }
+  if (!g->cli_exit_requested) {
+    g->cli_exit_status = status;
+    g->cli_exit_requested = 1;
+  }
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaTK_shutdown(g);
+  lua_lock(L);
+  luaTK_throwstop(L);
+}
+
 int luaQ_initmonotoniccond (pthread_cond_t *condition) {
 #if defined(__APPLE__)
   return pthread_cond_init(condition, NULL);
