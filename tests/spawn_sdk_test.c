@@ -42,10 +42,7 @@ int main(int argc, char **argv) {
     run(runtime, argv[1], args);
   }
   if (scheduler != NULL) {
-    luthr_lua_runtime_status status = luthr_lua_scheduler_shutdown(scheduler);
-    if (status != LUTHR_LUA_RUNTIME_PENDING)
-      check(status);
-    check(luthr_lua_scheduler_free(scheduler));
+    check(luthr_lua_scheduler_release_to_vm(scheduler));
   }
   luthr_lua_runtime_free(runtime);
   return EXIT_SUCCESS;

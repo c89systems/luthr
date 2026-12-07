@@ -248,6 +248,7 @@ void luaSP_close(lua_State *L) {
   if (engine != NULL && engine->vm_owned) {
     luthr_lua_scheduler *scheduler = (luthr_lua_scheduler *)engine;
     luaSC_shutdown(engine);
+    luaSC_drainspawned(engine);
     if (luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
       abort();
   }
@@ -297,7 +298,6 @@ luthr_lua_scheduler_free(luthr_lua_scheduler *scheduler) {
   if (__atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) != 0 ||
       scheduler->registrations != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
-  luaSC_drainspawned(&scheduler->engine);
   L = scheduler->host;
   if (luaSC_destroy(L, &scheduler->engine) != 0)
     return LUTHR_LUA_RUNTIME_BUSY;

@@ -466,6 +466,27 @@ static void scheduler_replacement(struct fixture *f) {
   require(f->scheduler == NULL && f->failing == 1);
   finish(f);
 }
+
+static void detached_shutdown(struct fixture *f) {
+  luthr_lua_runtime_status status;
+  const struct timespec interval = {0, 1000000};
+  unsigned attempts = 0;
+  init(f, 0);
+  execute(f, "coroutine.spawn(block)");
+  entered(f);
+  require(luthr_lua_scheduler_shutdown(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_BUSY);
+  release_block(f);
+  do {
+    status = luthr_lua_scheduler_free(f->scheduler);
+    if (status == LUTHR_LUA_RUNTIME_BUSY)
+      nanosleep(&interval, NULL);
+  } while (status == LUTHR_LUA_RUNTIME_BUSY && ++attempts < 5000);
+  require(status == LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
+  finish(f);
+}
 static void nested_test(struct fixture *f) {
   luthr_lua_task_options options;
   init(f, 0);
@@ -1080,6 +1101,8 @@ int main(int argc, char **argv) {
     nested_test(f);
   else if (strcmp(argv[1], "shutdown") == 0)
     shutdown_test(f);
+  else if (strcmp(argv[1], "detached_shutdown") == 0)
+    detached_shutdown(f);
   else if (strcmp(argv[1], "replacement") == 0)
     scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)

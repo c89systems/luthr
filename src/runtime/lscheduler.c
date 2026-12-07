@@ -2139,7 +2139,7 @@ int luaSC_shutdown (LuaScheduler *s) {
   unlock(s);
   status = luaTK_shutdown(s->global);
   lock(s);
-  if (s->callbacks_active != 0) status = LUA_TK_PENDING;
+  if (s->detached != 0 || s->callbacks_active != 0) status = LUA_TK_PENDING;
   unlock(s);
   return status;
 }

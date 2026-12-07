@@ -84,10 +84,9 @@ luthr_lua_runtime_status
 luthr_lua_scheduler_new(luthr_lua_state *, const luthr_lua_scheduler_config *,
                         luthr_lua_scheduler **);
 
-/* Free a quiescent scheduler and close its completion descriptor. After
- * shutdown, the runtime retires its cancelled coroutine.spawn work here.
- * BUSY leaves the scheduler live while host handles, registrations, or
- * other active work remain. */
+/* Free a quiescent scheduler and close its completion descriptor. BUSY
+ * leaves the scheduler live while host handles, registrations, or detached
+ * work remain. Retry after the work retires. */
 luthr_lua_runtime_status luthr_lua_scheduler_free(luthr_lua_scheduler *);
 
 /* Relinquish this scheduler to its VM. Host handles and registrations must
