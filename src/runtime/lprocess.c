@@ -35,6 +35,30 @@ int luaPR_managed (void) {
   return task != NULL && task->detached;
 }
 
+/* Ordinary and managed streams share a process. Seal ordinary descriptors
+** before a later managed spawn can inherit them. */
+FILE *luaPR_popen (const char *command, const char *mode) {
+#if defined(__linux__)
+  return popen(command, mode[0] == 'r' ? "re" : "we");
+#elif defined(__APPLE__)
+  FILE *stream;
+  int failure = 0;
+  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+  stream = popen(command, mode);
+  if (stream == NULL) failure = errno;
+  else if (fcntl(fileno(stream), F_SETFD, FD_CLOEXEC) < 0) failure = errno;
+  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+  if (failure != 0) {
+    if (stream != NULL) pclose(stream);
+    errno = failure;
+    return NULL;
+  }
+  return stream;
+#else
+  return popen(command, mode);
+#endif
+}
+
 static void stop (LuaProcess *process) {
   /* The unreaped leader reserves the group ID until it is unregistered. */
   kill(-process->pid, SIGKILL);

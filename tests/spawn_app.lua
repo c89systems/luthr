@@ -162,6 +162,23 @@ local function commands()
     assert(file:read("a") == "through stdin")
     file:close()
     os.remove(captured)
+
+    -- A later managed command must not keep an ordinary writer alive.
+    local ordinary <close> = assert(io.popen("cat > /dev/null", "w"))
+    spawn(function()
+        local peer_pipe <close> = assert(io.popen(command))
+        assert(peer_pipe:read("l") == "ready")
+        started:send(true)
+        assert(peer_pipe:read("l") == "from a child")
+        local _, kind, status = peer_pipe:close()
+        assert(kind == "exit" and status == 7)
+        output:send(true)
+    end)
+    assert(started:recv())
+    assert(ordinary:close())
+    assert(io.open(release, "w")):close()
+    assert(output:recv())
+    os.remove(release)
 end
 
 local function worker_growth()

@@ -23,6 +23,7 @@ typedef struct LuaPipeSignal {
 struct global_State;
 LUAI_FUNC int luaPR_managed (void);
 LUAI_FUNC int luaPR_execute (lua_State *, const char *);
+LUAI_FUNC FILE *luaPR_popen (const char *, const char *);
 LUAI_FUNC FILE *luaPR_open (lua_State *, LuaProcess *, const char *, const char *);
 LUAI_FUNC int luaPR_wait (lua_State *, LuaProcess *);
 /* Guard one stdio operation on the current native thread. */
