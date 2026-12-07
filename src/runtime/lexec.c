@@ -411,12 +411,13 @@ void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mute
 
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
-                       const struct timespec *deadline, int *status) {
+                       const struct timespec *deadline, int *status,
+                       int channel) {
   LuaExecution *execution = luaQ_current();
   LuaTaskRoot *task;
   LuaWorld *world;
   LuaStopWait wait;
-  int same, eligible, stopped;
+  int same, eligible, stopped, closed;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
@@ -430,18 +431,23 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
       execution->protected == NULL && execution->native_depth == 0 &&
       execution->managed_depth == 0 &&
       luaE_getnativestackcontext()->coroutine_scopes == NULL));
-  if (!eligible) {
+  if (!eligible && !channel) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     goto ordinary;
   }
-  if (__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE)) {
+  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  closed = channel &&
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+  if (stopped || closed) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    return 1;
+    return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
   }
   lua_assert(task->stop_wait == NULL);
   wait.mutex = mutex;
   wait.changed = changed;
   wait.observers = 0;
+  wait.close_only = !eligible;
+  task->shutdown_notified = 0;
   task->stop_wait = &wait;
   linkwaiter(&wait.waiter,
     deadline == NULL && execution->wait != NULL && execution->wake != NULL
@@ -463,13 +469,18 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   ** resource lease remains live until the last borrower has retired. */
   while (wait.observers != 0)
     luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
-  stopped = __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  closed = channel &&
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_lock(mutex));
   }
-  return stopped;
+  if (stopped) return LUA_CHANNEL_STOPPED;
+  return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
  ordinary:
+  if (channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE))
+    return LUA_CHANNEL_CANCELLED;
   if (deadline != NULL) {
     LuaWaiter waiter;
     linkwaiter(&waiter, NULL, waiters, NULL);
@@ -487,11 +498,18 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
 
 int luaQ_waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                     LuaWaiter **waiters) {
-  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL);
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 0);
 }
 
 int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
-  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL);
+  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 0);
+}
+
+int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
+                      pthread_cond_t *changed, LuaWaiter **waiters) {
+  /* Close handlers must be able to leave a wait without another injected
+  ** task stop interrupting the rest of the unwind. */
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1);
 }
 
 int luaQ_sleep (lua_State *L, int milliseconds) {
@@ -510,7 +528,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
                         &deadline, &status);
     else
       stopped = waitstop(L, &world->mutex, &world->changed, &world->waiters,
-                         NULL, &deadline, &status);
+                         NULL, &deadline, &status, 0);
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (stopped) {

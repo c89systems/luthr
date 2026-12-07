@@ -93,7 +93,8 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING) {
     requeststop(task);
-    wait = task->stop_wait;
+    if (task->stop_wait != NULL && !task->stop_wait->close_only)
+      wait = task->stop_wait;
     if (wait != NULL) wait->observers++;
     else luaSC_worldresumed(task->global);
     status = LUA_OK;
@@ -118,7 +119,9 @@ int luaTK_shutdown (global_State *global) {
   LuaStopWait *waits = NULL;
   LuaStopWait **tail = &waits;
   int status;
+  int closing;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
+  closing = __atomic_load_n(&global->task_vm_closing, __ATOMIC_ACQUIRE);
   global->task_admission_closed = 1;
   luaX_checksync(pthread_cond_broadcast(&world->changed));
 #if defined(LUA_USE_POSIX)
@@ -128,7 +131,8 @@ int luaTK_shutdown (global_State *global) {
     LuaStopWait *wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);
-    if (!task->shutdown_notified && wait != NULL) {
+    if (!task->shutdown_notified && wait != NULL &&
+        (!wait->close_only || closing)) {
       task->shutdown_notified = 1;
       wait->observers++;
       *tail = wait;

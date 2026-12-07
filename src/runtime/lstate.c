@@ -788,6 +788,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->cli_group_active = 0;
   g->cli_exit_requested = 0;
   g->cli_exit_status = 0;
+  g->task_vm_closing = 0;
   g->task_stops = 0;
   g->operation_error = NULL;
   g->gcstate = GCSpause;

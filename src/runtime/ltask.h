@@ -27,7 +27,7 @@ typedef struct LuaTaskRoot {
   int detached;  /* runtime-owned Lua invocation */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
-  int shutdown_notified;  /* world mutex; claims at most one shutdown notice */
+  int shutdown_notified;  /* world mutex; one notice for the current stop_wait */
 } LuaTaskRoot;
 
 l_sinline int luaTK_hasstops (lua_State *L) {

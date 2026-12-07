@@ -783,6 +783,7 @@ typedef struct global_State {
   TString *debug_keys[LUA_DEBUG_KEYS];  /* published when debug opens */
   struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
   int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
+  int task_vm_closing;  /* atomic, set before retiring VM-owned tasks */
 } global_State;
 
 

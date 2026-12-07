@@ -139,6 +139,7 @@ typedef struct LuaStopWait {
   pthread_mutex_t *mutex;
   pthread_cond_t *changed;
   unsigned observers;  /* owning task's world mutex */
+  int close_only;  /* a cleanup wait can continue until VM destruction */
 } LuaStopWait;
 
 LUAI_FUNC LuaExecution *luaQ_current (void);
@@ -202,6 +203,9 @@ LUAI_FUNC void luaQ_wait (lua_State *L, pthread_mutex_t *mutex,
                           pthread_cond_t *changed, LuaWaiter **waiters);
 LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter **waiters);
+enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED };
+LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
+                                pthread_cond_t *changed, LuaWaiter **waiters);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
 /* Returns only if there is no CLI group owner to close the VM. */
 LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);

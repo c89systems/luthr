@@ -245,6 +245,7 @@ int luaSP_hostbusy(lua_State *L) {
 
 void luaSP_close(lua_State *L) {
   LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&G(L)->task_vm_closing, 1, __ATOMIC_RELEASE);
   if (engine != NULL && engine->vm_owned) {
     luthr_lua_scheduler *scheduler = (luthr_lua_scheduler *)engine;
     luaSC_shutdown(engine);

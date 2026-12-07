@@ -820,7 +820,7 @@ set_target_properties(stop_wait_test PROPERTIES C_STANDARD 99)
 target_compile_options(stop_wait_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(stop_wait_test PRIVATE luthr_static)
 target_link_options(stop_wait_test PRIVATE -Wl,--wrap=pthread_cond_wait
-  -Wl,--wrap=luaQ_waitstop -Wl,--wrap=luaQ_interrupt)
+  -Wl,--wrap=luaQ_waitstop -Wl,--wrap=luaQ_waitchannel -Wl,--wrap=luaQ_interrupt)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS recv send await driver pinned cleanup prestop prestop_send peer peer_head
@@ -1434,7 +1434,8 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(spawn_sdk_${setting} PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
   endforeach()
   foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete
-      command_complete_reader command_complete_writer process_exit main_exit)
+      command_complete_reader command_complete_writer process_exit main_exit
+      cleanup_wait blocked_cleanup_wait)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")

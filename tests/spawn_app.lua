@@ -382,6 +382,37 @@ elseif mode == "command_complete_reader" then
         done:send(true)
     end)
     assert(done:recv())
+elseif mode == "cleanup_wait" or mode == "blocked_cleanup_wait" then
+    local marker = scratch .. ".closed"
+    local ready = channel(1)
+    local blocked_cleanup = mode == "blocked_cleanup_wait"
+    local empty = channel()
+    local cleanup_thread
+    spawn(function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            local ok, err
+            if blocked_cleanup then
+                cleanup_thread = coroutine.running()
+                ready:send(true)
+                ok, err = pcall(empty.recv, empty)
+            else
+                ok, err = pcall(empty.send, empty, true)
+            end
+            assert(not ok and err:find("channel wait cancelled", 1, true))
+            assert(io.open(marker, "w")):close()
+        end})
+        if blocked_cleanup then error("start cleanup") end
+        ready:send(true)
+        os.sleep(60000)
+    end)
+    assert(ready:recv())
+    if blocked_cleanup then
+        while true do
+            local frame = debug.getinfo(cleanup_thread, 0, "f")
+            if frame and frame.func == empty.recv then break end
+            os.sleep(1)
+        end
+    end
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()

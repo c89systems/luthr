@@ -15,7 +15,7 @@
 #include "ltask.h"
 
 static const char identity;
-enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_INTERRUPTED, WAIT_EOF };
+enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_CANCELLED, WAIT_INTERRUPTED, WAIT_EOF };
 typedef struct Delivery {
   int received;
 } Delivery;
@@ -127,12 +127,17 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   ** predicate under the same mutex so its wake cannot be lost. */
   if (!pipe->closed && (delivery != NULL ? !delivery->received :
       sending ? pipe->count == pipe->capacity : pipe->count == 0)) {
-    if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL) {
+    if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL &&
+        !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE)) {
       if (luaQ_waitcli(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
         result = WAIT_INTERRUPTED;
     }
-    else if (luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
-      result = WAIT_STOPPED;
+    else {
+      int waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
+                                    &pipe->waiters);
+      if (waited == LUA_CHANNEL_STOPPED) result = WAIT_STOPPED;
+      else if (waited == LUA_CHANNEL_CANCELLED) result = WAIT_CANCELLED;
+    }
   }
   (*waiting)--;
   /* The active call keeps the mutex alive until this decrement. A drained
@@ -151,6 +156,7 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
 
 static l_noret waitfailure (lua_State *L, int result) {
   if (result == WAIT_INTERRUPTED) luaQ_cliinterrupt(L);
+  if (result == WAIT_CANCELLED) luaL_error(L, "channel wait cancelled");
   lua_lock(L);
   luaTK_throwstop(L);
 }
