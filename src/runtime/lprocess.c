@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "lapi.h"
+#include "lmem.h"
 #include "ltask.h"
 
 /* Immediate exit and managed spawn serialize through registration. On Darwin
@@ -26,6 +28,7 @@
 static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <sys/acl.h>
 #define processenvironment (*_NSGetEnviron())
 #else
 extern char **environ;
@@ -184,7 +187,7 @@ static int waitshell (LuaProcess *process, siginfo_t *info, int options) {
   }
 }
 
-int luaPR_wait (lua_State *L, LuaProcess *process) {
+static int waitprocess (lua_State *L, LuaProcess *process) {
   LuaWorld *world = &G(L)->world;
   siginfo_t info;
   int observed, failure, status;
@@ -206,15 +209,45 @@ int luaPR_wait (lua_State *L, LuaProcess *process) {
   return status;
 }
 
+static int closeprocess (lua_State *L, LuaProcess *process) {
+  int failure = fclose(process->stream) == 0 ? 0 : errno;
+  int status = waitprocess(L, process);
+  if (status == -1) return -1;
+  errno = failure;
+  return failure == 0 ? status : -1;
+}
+
+int luaPR_close (lua_State *L, LuaProcess *process) {
+  int status = closeprocess(L, process);
+  int failure = errno;
+  lua_lock(L);
+  luaM_free(L, process);
+  lua_unlock(L);
+  errno = failure;
+  return status;
+}
+
+void luaPR_closeall (lua_State *L) {
+  LuaProcess *process;
+  /* The scheduler has retired and Lua has run its finalizers. Surviving
+  ** pipe records own their streams even if a finalizer never closed them. */
+  while ((process = G(L)->spawn_processes) != NULL) {
+    lua_assert(process->stream != NULL);
+    closeprocess(L, process);
+    luaM_free(L, process);
+  }
+}
+
 int luaPR_execute (lua_State *L, const char *command, int *status) {
   LuaProcess process;
   LuaTaskRoot *task = currenttask();
   int failure;
   if (task == NULL || task->global != G(L) || task->linger ||
       (!task->detached && !task->cli_group)) return 0;
+  process.stream = NULL;
   process.waiter_task = task->cli_group ? task : NULL;
   failure = start(L, &process, command, NULL);
-  if (failure == 0) *status = luaPR_wait(L, &process);
+  if (failure == 0) *status = waitprocess(L, &process);
   else { errno = failure; *status = -1; }
   return 1;
 }
@@ -408,6 +441,30 @@ static FILE *openstream (LuaProcess *process, const char *mode) {
 }
 #endif
 
+#if defined(__APPLE__)
+static int pipedirectory (int directory) {
+  struct stat info;
+  acl_t acl;
+  acl_entry_t entry;
+  acl_tag_t tag;
+  int result;
+  if (fstat(directory, &info) < 0) return errno;
+  if ((info.st_uid != geteuid() && info.st_uid != 0) ||
+      ((info.st_mode & (S_IWGRP | S_IWOTH)) && !(info.st_mode & S_ISVTX)))
+    return EACCES;
+  /* Extended grants can override the protection inferred from mode bits. */
+  acl = acl_get_fd_np(directory, ACL_TYPE_EXTENDED);
+  if (acl == NULL) return errno == ENOENT ? 0 : errno;
+  result = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+  while (result == 0 &&
+         acl_get_tag_type(entry, &tag) == 0 && tag == ACL_EXTENDED_DENY)
+    result = acl_get_entry(acl, ACL_NEXT_ENTRY, &entry);
+  result = result < 0 && errno == EINVAL ? 0 : EACCES;
+  acl_free(acl);
+  return result;
+}
+#endif
+
 static int openpipe (int descriptors[2]) {
 #if defined(__linux__)
   return pipe2(descriptors, O_CLOEXEC) < 0 ? errno : 0;
@@ -420,6 +477,11 @@ static int openpipe (int descriptors[2]) {
   if (temporary == NULL || *temporary == '\0') temporary = "/tmp";
   directory = open(temporary, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (directory < 0) return errno;
+  failure = pipedirectory(directory);
+  if (failure != 0) {
+    close(directory);
+    return failure;
+  }
   /* Open both endpoints with close-on-exec before allowing a shell to see
   ** them. Restore the owner's bits without changing the process umask. */
   for (attempt = 0; ; attempt++) {
@@ -452,11 +514,10 @@ static int openpipe (int descriptors[2]) {
 #endif
 }
 
-FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
-                 const char *mode) {
+static FILE *openprocess (lua_State *L, LuaProcess *process,
+                          const char *command, const char *mode) {
   posix_spawn_file_actions_t actions;
   int descriptors[2], parent, child, target, failure;
-  FILE *stream;
   failure = openpipe(descriptors);
   if (failure != 0) { errno = failure; return NULL; }
   parent = descriptors[mode[0] == 'w'];
@@ -476,9 +537,9 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   process->descriptor = parent;
   process->shell_exited = 0;
   process->check_at = 0;
-  stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
-           openstream(process, mode);
-  if (stream == NULL) {
+  process->stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
+                      openstream(process, mode);
+  if (process->stream == NULL) {
     failure = errno;
     close(parent);
   }
@@ -493,10 +554,26 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
       if (failure == 0) failure = start(L, process, command, &actions);
       posix_spawn_file_actions_destroy(&actions);
     }
-    if (failure != 0) { fclose(stream); stream = NULL; }
+    if (failure != 0) fclose(process->stream);
   }
   close(child);
   errno = failure;
-  return stream;
+  return failure == 0 ? process->stream : NULL;
+}
+
+LuaProcess *luaPR_open (lua_State *L, const char *command, const char *mode) {
+  LuaProcess *process;
+  int failure;
+  lua_lock(L);
+  process = luaM_realloc_(L, NULL, 0, sizeof(*process));
+  lua_unlock(L);
+  if (process == NULL) { errno = ENOMEM; return NULL; }
+  if (openprocess(L, process, command, mode) != NULL) return process;
+  failure = errno;
+  lua_lock(L);
+  luaM_free(L, process);
+  lua_unlock(L);
+  errno = failure;
+  return NULL;
 }
 #endif

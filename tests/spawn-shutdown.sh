@@ -84,6 +84,10 @@ if [[ "$mode" == linger ]]; then
 fi
 
 rm -f -- "$scratch.escaped"
+if [[ "$mode" == abandoned_pipe ]]; then
+    rm -f -- "$scratch"
+    trap 'rm -f -- "$scratch"' EXIT
+fi
 if [[ "$mode" == group_exit* || "$mode" == main_exit || "$mode" == main_close || "$mode" == *cleanup_wait ]]; then
     rm -f -- "$scratch.closed"
     trap 'rm -f -- "$scratch.closed"' EXIT

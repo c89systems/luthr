@@ -450,27 +450,22 @@ static int io_pclose (lua_State *L) {
 #if defined(LUA_USE_POSIX)
 typedef struct LuaProcessStream {
   LStream stream;
-  LuaProcess process;
+  LuaProcess *process;
 } LuaProcessStream;
 
 static int io_spawnpclose (lua_State *L) {
   LuaProcessStream *p = cast(LuaProcessStream *, tolstream(L));
-  int failure, status;
-  failure = fclose(p->stream.f) == 0 ? 0 : errno;
-  status = luaPR_wait(L, &p->process);
-  if (status != -1 && failure != 0) {
-    errno = failure;
-    status = -1;
-  }
-  return luaL_execresult(L, status);
+  return luaL_execresult(L, luaPR_close(L, p->process));
 }
 
 static int io_spawnpopen (lua_State *L, const char *command, const char *mode) {
   LuaProcessStream *p = lua_newuserdatauv(L, sizeof(*p), 0);
   p->stream.closef = NULL;
   luaL_setmetatable(L, LUA_FILEHANDLE);
-  p->stream.f = luaPR_open(L, &p->process, command, mode);
-  if (p->stream.f == NULL) return luaL_fileresult(L, 0, command);
+  p->stream.f = NULL;
+  p->process = luaPR_open(L, command, mode);
+  if (p->process == NULL) return luaL_fileresult(L, 0, command);
+  p->stream.f = p->process->stream;
   p->stream.closef = &io_spawnpclose;
   return 1;
 }

@@ -40,6 +40,7 @@
 #include "llex.h"
 #include "lmem.h"
 #include "lmempage.h"
+#include "lprocess.h"
 #include "lscheduler.h"
 #include "lspawn.h"
 #include "lstate.h"
@@ -525,6 +526,9 @@ static void close_state (lua_State *L, int owns_gate) {
     luaW_restore(L, depth, L->native_depth);
     L->top.p = L->stack.p + 1;  /* empty the stack to run finalizers */
     luaC_freeallobjects(L);  /* collect all objects */
+#if defined(LUA_USE_POSIX)
+    luaPR_closeall(L);
+#endif
     luai_userstateclose(L);
   }
   for (i = 0; i < LUA_STRING_SHARDS; i++)

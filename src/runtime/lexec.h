@@ -167,6 +167,7 @@ LUAI_FUNC void luaQ_leavemanaged (LuaExecution *execution);
 /* Native admission can precede stack ownership. The caller supplies either
 ** its bound execution or the ambient driver; L may be NULL at that boundary. */
 LUAI_FUNC void luaQ_beginnative (lua_State *L, LuaExecution *execution);
+LUAI_FUNC int luaQ_cancelcleanupwait (lua_State *L, int record);
 LUAI_FUNC void luaQ_endnative (lua_State *L, LuaExecution *execution);
 LUAI_FUNC void luaQ_restorenative (LuaExecution *execution, lua_State *L,
                                   unsigned depth);

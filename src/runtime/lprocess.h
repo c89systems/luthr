@@ -14,6 +14,7 @@ struct LuaTaskRoot;
 typedef struct LuaProcess {
   struct LuaProcess *next, **link;
   struct LuaTaskRoot *waiter_task;  /* synchronous CLI group command */
+  FILE *stream;  /* non-NULL for VM-owned pipe records */
   pid_t pid;
   int descriptor;
   int shell_exited;
@@ -27,8 +28,9 @@ LUAI_FUNC l_noret luaPR_exit (lua_State *, int);
 /* Returns whether the current task owns the command. */
 LUAI_FUNC int luaPR_execute (lua_State *, const char *, int *);
 LUAI_FUNC FILE *luaPR_popen (const char *, const char *);
-LUAI_FUNC FILE *luaPR_open (lua_State *, LuaProcess *, const char *, const char *);
-LUAI_FUNC int luaPR_wait (lua_State *, LuaProcess *);
+LUAI_FUNC LuaProcess *luaPR_open (lua_State *, const char *, const char *);
+LUAI_FUNC int luaPR_close (lua_State *, LuaProcess *);
+LUAI_FUNC void luaPR_closeall (lua_State *);
 /* Caller holds world.mutex; PID reservations are still live. */
 LUAI_FUNC void luaPR_stop (struct global_State *);
 LUAI_FUNC void luaPR_stopowner (struct LuaTaskRoot *);

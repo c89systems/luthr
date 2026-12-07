@@ -335,6 +335,48 @@ elseif mode == "execute_shutdown" then
         os.sleep(1)
     end
     os.remove(marker)
+elseif mode == "abandoned_pipe" then
+    local pids = channel(1)
+    spawn(function()
+        local escape = quote(scratch .. ".escaped")
+        local pipe = assert(io.popen("(sleep 1; : > " .. escape ..
+            ") & printf '%s\\n' \"$$\"; wait"))
+        local pid = assert(pipe:read("n"))
+        debug.setmetatable(pipe, nil)
+        pids:send(pid)
+    end)
+    local pid = assert(pids:recv())
+    local output <close> = assert(io.open(scratch, "w"))
+    assert(output:write(pid, "\n"))
+    collectgarbage("collect")
+    collectgarbage("collect")
+elseif mode == "cleanup_with_detached_shell" then
+    local tasks = require("luthr.tasks")
+    local release = quote(scratch .. ".release")
+    local done = channel(1)
+    os.remove(scratch .. ".release")
+    spawn(function()
+        local ok = os.execute("n=0; until [ -f " .. release ..
+            " ] || [ \"$n\" -ge 400 ]; do sleep 0.02; n=$((n+1)); done")
+        done:send(ok)
+    end)
+    while tasks.snapshot().native_active == 0 do os.sleep(1) end
+    local reason, cleaned = {}, false
+    local ok, err = pcall(tasks.run, {function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            os.sleep(60000)
+            local ran, message = os.execute("exit 0")
+            assert(not ran and message ~= "exit" and message ~= "signal")
+            cleaned = true
+        end})
+        error(reason, 0)
+    end}, 1)
+    assert(not ok and err == reason and cleaned)
+    local still_running = tasks.snapshot().native_active
+    assert(io.open(scratch .. ".release", "w")):close()
+    assert(done:recv())
+    os.remove(scratch .. ".release")
+    assert(still_running == 1, "cleanup waited for the detached shell")
 elseif mode == "cleanup_at_ceiling" or mode == "shell_cleanup_at_ceiling" then
     local tasks = require("luthr.tasks")
     local ready, empty, peer_done = channel(1), channel(), channel(1)
@@ -699,6 +741,22 @@ elseif mode == "interrupt_pending" then
     end}, 1)
 elseif mode == "system_signals" then
     assert(os.execute(": > " .. quote(scratch) .. "; sleep 0.2"))
+elseif mode == "pipe_tmpdir" then
+    local result = channel(1)
+    spawn(function()
+        local ok, err = pcall(function()
+            local pipe, message = io.popen("printf ok")
+            if scratch == "allowed" then
+                assert(pipe, message)
+                assert(pipe:read("a") == "ok" and pipe:close())
+            else
+                assert(pipe == nil and type(message) == "string")
+            end
+        end)
+        result:send({ok, err})
+    end)
+    local outcome = result:recv()
+    assert(outcome[1], outcome[2])
 elseif mode == "pipe_umask" then
     local result = channel(1)
     spawn(function()

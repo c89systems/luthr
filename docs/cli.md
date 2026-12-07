@@ -127,7 +127,9 @@ ordinary terminal behavior.
 Managed pipes expose a buffered C stream whose underlying
 descriptor is private. Use stream operations from C bindings.
 On Darwin, Luthr opens managed FIFO endpoints in `TMPDIR` or `/tmp` and
-unlinks the FIFO before starting the shell.
+unlinks the FIFO before starting the shell. Use a directory owned by the
+effective user or root. A group- or world-writable directory needs the sticky
+bit, and a directory with extended ACL grants is rejected.
 Before starting a managed command that reads buffered output, call
 `file:flush()` or close the stream that produced it. Managed `io.popen` leaves
 other tasks' buffered streams alone.

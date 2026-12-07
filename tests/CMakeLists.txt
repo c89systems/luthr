@@ -1435,6 +1435,9 @@ if(APPLE)
   add_test(NAME spawn_sdk_pipe_umask COMMAND spawn_sdk_test "${spawn_app}"
     pipe_umask "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-pipe-umask")
   set_tests_properties(spawn_sdk_pipe_umask PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  add_test(NAME spawn_sdk_pipe_tmpdir COMMAND spawn_sdk_test "${spawn_app}"
+    pipe_tmpdir "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-pipe-tmpdir.XXXXXX")
+  set_tests_properties(spawn_sdk_pipe_tmpdir PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   set_tests_properties(spawn_cli_commands spawn_sdk_commands spawn_sdk_pipe_umask
     PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
 endif()
@@ -1444,7 +1447,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
       "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${setting}" "${setting}")
     set_tests_properties(spawn_sdk_${setting} PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
   endforeach()
-  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete linger
+  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete linger abandoned_pipe
       command_complete_reader command_complete_writer process_exit main_exit
       cleanup_wait blocked_cleanup_wait)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
@@ -1458,9 +1461,11 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   # A regular file as TMPDIR catches a lingering pipe entering Darwin's FIFO path.
   set_tests_properties(spawn_cli_linger spawn_sdk_linger
     PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
-  foreach(case IN ITEMS cleanup_at_ceiling shell_cleanup_at_ceiling failure_stops_submissions)
+  foreach(case IN ITEMS cleanup_at_ceiling shell_cleanup_at_ceiling
+      cleanup_with_detached_shell failure_stops_submissions)
     add_test(NAME spawn_cli_${case} COMMAND ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>"
-      --max-threads 2 "${spawn_app}" ${case})
+      --max-threads 2 "${spawn_app}" ${case}
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}")
     set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
   foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous

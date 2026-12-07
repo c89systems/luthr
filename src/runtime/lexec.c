@@ -422,6 +422,23 @@ l_sinline int cleanupcancelled (LuaTaskRoot *task, int cleanup, int channel) {
     __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
 }
 
+int luaQ_cancelcleanupwait (lua_State *L, int record) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task;
+  LuaWorld *world;
+  int cancelled;
+  if (execution == NULL) return 0;
+  task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  if (task == NULL || task->global != G(L) || !task->cli_group) return 0;
+  world = &task->global->world;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  cancelled = cleanupcancelled(task, 1, 0);
+  if (cancelled && record)
+    task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  return cancelled;
+}
+
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,

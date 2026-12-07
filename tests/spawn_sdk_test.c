@@ -1,9 +1,14 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <luthr/tasks.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <sys/stat.h>
@@ -80,6 +85,24 @@ static void run_system_signals(luthr_lua_runtime *runtime, const char *path,
     }
   }
 }
+
+static void run_pipe_tmpdir(luthr_lua_runtime *runtime, const char *path,
+                            char *directory) {
+  const char *args[] = {"pipe_tmpdir", "allowed"};
+  if (mkdtemp(directory) == NULL || setenv("TMPDIR", directory, 1) != 0)
+    exit(EXIT_FAILURE);
+  run(runtime, path, args);
+  if (chmod(directory, 0777) != 0)
+    exit(EXIT_FAILURE);
+  args[1] = "denied";
+  run(runtime, path, args);
+  if (chmod(directory, S_ISVTX | 0777) != 0)
+    exit(EXIT_FAILURE);
+  args[1] = "allowed";
+  run(runtime, path, args);
+  if (rmdir(directory) != 0)
+    exit(EXIT_FAILURE);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -118,6 +141,8 @@ int main(int argc, char **argv) {
 #if defined(__APPLE__)
   if (strcmp(args[0], "system_signals") == 0)
     run_system_signals(runtime, argv[1], args);
+  else if (strcmp(args[0], "pipe_tmpdir") == 0)
+    run_pipe_tmpdir(runtime, argv[1], argv[3]);
   else if (strcmp(args[0], "pipe_umask") == 0) {
     mode_t previous = umask(S_IRWXU);
     run(runtime, argv[1], args);
@@ -133,6 +158,20 @@ int main(int argc, char **argv) {
     check(luthr_lua_scheduler_release_to_vm(scheduler));
   }
   luthr_lua_runtime_free(runtime);
+  if (strcmp(args[0], "abandoned_pipe") == 0) {
+    FILE *pidfile = fopen(args[1], "r");
+    long pid;
+    int fields;
+    if (pidfile == NULL)
+      return EXIT_FAILURE;
+    fields = fscanf(pidfile, "%ld", &pid);
+    if (fclose(pidfile) != 0 || fields != 1 || pid <= 0 || (pid_t)pid != pid)
+      return EXIT_FAILURE;
+    if (waitpid((pid_t)pid, NULL, WNOHANG) != -1 || errno != ECHILD) {
+      fprintf(stderr, "managed pipe shell remained waitable after VM close\n");
+      return EXIT_FAILURE;
+    }
+  }
   if (autoreap && sigaction(SIGCHLD, &original, NULL) != 0)
     return EXIT_FAILURE;
   return EXIT_SUCCESS;
