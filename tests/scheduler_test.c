@@ -71,7 +71,6 @@ static int fail_mapping, fail_protection;
 static unsigned live_stacks;
 static int observe_idle;
 static int observe_trace_pause;
-static pthread_t idle_host;
 
 void *__real_luaM_allocscheduler(lua_State *, size_t);
 void *__wrap_luaM_allocscheduler(lua_State *L, size_t size) {
@@ -188,11 +187,23 @@ void __wrap_luaQ_wait(lua_State *L, pthread_mutex_t *mutex,
   __real_luaQ_wait(L, mutex, changed, waiters);
 }
 
+/* The scheduler mutex protects publication. A new worker can wait before its
+ * pthread is published, and that startup wait does not count as idle. */
+static int published_carrier(LuaScheduler *scheduler) {
+  pthread_t self = pthread_self();
+  unsigned workers = luaSC_workercount(scheduler);
+  for (unsigned i = 0; i < workers; i++) {
+    if (pthread_equal(self, luaSC_carrier(scheduler, i)->thread))
+      return 1;
+  }
+  return 0;
+}
+
 int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
 int __wrap_pthread_cond_wait(pthread_cond_t *condition,
                              pthread_mutex_t *mutex) {
   if (observe_idle && mutex == &fixture->scheduler.mutex &&
-      !pthread_equal(pthread_self(), idle_host)) {
+      published_carrier(&fixture->scheduler)) {
     require(pthread_mutex_lock(&fixture->idle_mutex) == 0);
     fixture->idle_entries++;
     if (condition == &fixture->scheduler.changed)
@@ -3206,7 +3217,6 @@ static void *backing(void *context, void *block, size_t old, size_t size) {
 static void idle_notifications(struct fixture *f) {
   unsigned i;
   observe_idle = 1;
-  idle_host = pthread_self();
   init(f, 4);
   require(pthread_mutex_lock(&f->idle_mutex) == 0);
   while (f->idle_entries < f->scheduler.created)
@@ -3239,7 +3249,6 @@ static int managed_then_native(lua_State *L) {
 static void native_recall_after_idle(struct fixture *f) {
   unsigned idle_entries;
   observe_idle = 1;
-  idle_host = pthread_self();
   init(f, 1);
   lua_gc(f->main, LUA_GCSTOP);
   managed(f->main, "managed_then_native", managed_then_native);
@@ -3385,7 +3394,6 @@ static void idle_affinity(struct fixture *f) {
   LuaScheduler *s = &f->scheduler;
   unsigned observed, i;
   observe_idle = 1;
-  idle_host = pthread_self();
   init(f, 4);
   managed(f->main, "pinned_wait", pinned_wait);
   submit(f, 0, "return pinned_wait()", 0);
