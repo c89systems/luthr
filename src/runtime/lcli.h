@@ -10,8 +10,12 @@ typedef struct LuthrCliInterrupt {
   lua_Hook hook;
 } LuthrCliInterrupt;
 
+static inline int luthr_cli_take_interrupt (LuthrCliInterrupt *interrupt) {
+  return __atomic_exchange_n(&interrupt->requested, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
 /* Set by the interpreter before running any user code. */
 LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
-                                         const LuthrCliInterrupt *interrupt);
+                                         LuthrCliInterrupt *interrupt);
 
 #endif

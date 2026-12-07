@@ -14,7 +14,7 @@
 #include <stdlib.h>
 
 LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
-                                         const LuthrCliInterrupt *interrupt) {
+                                         LuthrCliInterrupt *interrupt) {
   G(L)->cli_interrupt = interrupt;
 }
 
@@ -282,6 +282,7 @@ static int hostinterrupted (lua_State *L) {
 }
 
 void luaQ_cliinterrupt (lua_State *L) {
+  luthr_cli_take_interrupt(G(L)->cli_interrupt);
   lua_sethook(mainthread(G(L)), NULL, 0, 0);
   luaL_error(L, "interrupted!");
   abort();

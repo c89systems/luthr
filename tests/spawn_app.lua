@@ -313,6 +313,21 @@ elseif mode == "command_complete" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "interrupt_group" then
+    local tasks = require("luthr.tasks")
+    local closed = false
+    local ok, err = pcall(tasks.run, {function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            closed = true
+        end})
+        assert(io.open(scratch .. ".ready", "w")):close()
+        os.sleep(60000)
+    end}, 1)
+    assert(not ok and err:find("interrupted!", 1, true) and closed)
+    local completed = false
+    tasks.run({function() completed = true end}, 1)
+    assert(completed)
+    print("next group completed")
 elseif mode:match("^interrupt_") then
     local main = coroutine.running()
     local mailbox = channel(mode == "interrupt_send" and 1 or 0)

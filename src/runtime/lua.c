@@ -73,7 +73,8 @@ static void setsignal (int sig, void (*handler)(int)) {
 static void lstop (lua_State *L, lua_Debug *ar) {
   (void)ar;  /* unused arg. */
   lua_sethook(L, NULL, 0, 0);  /* reset hook */
-  luaL_error(L, "interrupted!");
+  if (luthr_cli_take_interrupt(&luthr_cli_interrupt))
+    luaL_error(L, "interrupted!");
 }
 
 LuthrCliInterrupt luthr_cli_interrupt = {0, lstop};
@@ -88,9 +89,9 @@ LuthrCliInterrupt luthr_cli_interrupt = {0, lstop};
 static void laction (int i) {
   int flag = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
   setsignal(i, SIG_DFL); /* if another SIGINT happens, terminate process */
+  __atomic_store_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_RELEASE);
   if (!luthr_cli_tasks_running())
     lua_sethook(globalL, lstop, flag, 1);
-  __atomic_store_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_RELEASE);
 }
 
 

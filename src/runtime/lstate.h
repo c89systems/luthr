@@ -781,7 +781,7 @@ typedef struct global_State {
   TString *date_keys[LUA_DATE_FIELDS];  /* published when os opens */
   uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */
   TString *debug_keys[LUA_DEBUG_KEYS];  /* published when debug opens */
-  const struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
+  struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
 } global_State;
 
 

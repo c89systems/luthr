@@ -147,6 +147,7 @@ call returns after every submitted function exits and discards its return
 values. Work started by `coroutine.spawn` belongs to the VM and can outlive
 the group. An error in a submitted function cancels the group and is raised
 on the caller after cleanup. Ctrl-C requests cancellation at runtime boundaries.
+A protected call can catch the interrupt and start another group.
 
 `tasks.pipe([capacity])` creates a bounded FIFO with 1 to 64 chunk slots
 and defaults to one. Each chunk is a string of up to 1024 bytes. `send`

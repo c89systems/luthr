@@ -34,6 +34,14 @@ int luthr_cli_tasks_running(void) {
   return __atomic_load_n(&running, __ATOMIC_RELAXED);
 }
 
+static void check_interrupt(lua_State *L) {
+  if (luthr_cli_take_interrupt(&luthr_cli_interrupt)) {
+    if (lua_gethook(L) == luthr_cli_interrupt.hook)
+      lua_sethook(L, NULL, 0, 0);
+    luaL_error(L, "interrupted!");
+  }
+}
+
 static luthr_lua_runtime_status retire(luthr_lua_task *task, lua_State *L) {
   luthr_lua_task_result result;
   luthr_lua_runtime_status status = luthr_lua_task_collect(task, L, &result);
@@ -89,6 +97,7 @@ static int run(lua_State *L) {
   status = luthr_lua_scheduler_new(L, &config, &scheduler);
   if (status != LUTHR_LUA_RUNTIME_OK) {
     __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
+    check_interrupt(L);
     return luaL_error(L, "luthr scheduler: %s",
                       luthr_lua_runtime_status_string(status));
   }
@@ -155,8 +164,7 @@ static int run(lua_State *L) {
       luthr_lua_scheduler_release_to_vm(scheduler) != LUTHR_LUA_RUNTIME_OK)
     abort();
   __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
-  if (__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED))
-    return luaL_error(L, "interrupted!");
+  check_interrupt(L);
   if (status != LUTHR_LUA_RUNTIME_OK)
     return luaL_error(L, "luthr tasks: %s",
                       luthr_lua_runtime_status_string(status));
