@@ -566,10 +566,10 @@ static int os_exit (lua_State *L) {
       ** explicit group once it has collected all of the task handles. */
       if (close && G(L)->cli_interrupt != NULL && !luaPR_managed())
         luaQ_requestcliexit(L, status);
-      luaTK_shutdown(G(L));
-      exit(status);
+      luaPR_exit(L, status);
     }
   }
+  if (!close) luaPR_exit(L, status);
 #endif
   if (close)
     lua_close(L);

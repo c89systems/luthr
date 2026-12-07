@@ -19,11 +19,12 @@
 
 #include "ltask.h"
 
+/* Immediate exit and managed spawn serialize through registration. On Darwin
+** the same mutex protects pipe setup from ordinary launches. */
+static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #define processenvironment (*_NSGetEnviron())
-/* A managed spawn must not see a pipe between creation and FD_CLOEXEC. */
-static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
 #else
 extern char **environ;
@@ -72,20 +73,24 @@ void luaPR_stop (global_State *g) {
     stop(process);
 }
 
+void luaPR_exit (lua_State *L, int status) {
+  global_State *g = G(L);
+  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  g->task_admission_closed = 1;
+  luaPR_stop(g);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+  exit(status);
+}
+
+/* Caller holds spawn_mutex. */
 static int launch (pid_t *pid, const char *command,
                    posix_spawn_file_actions_t *actions,
                    posix_spawnattr_t *attributes) {
   char *args[] = {"sh", "-c", cast(char *, command), NULL};
-  int failure;
-#if defined(__APPLE__)
-  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
-#endif
-  failure = posix_spawn(pid, "/bin/sh", actions, attributes, args,
-                        processenvironment);
-#if defined(__APPLE__)
-  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
-#endif
-  return failure;
+  return posix_spawn(pid, "/bin/sh", actions, attributes, args,
+                     processenvironment);
 }
 
 #if defined(__APPLE__)
@@ -127,7 +132,9 @@ int luaPR_system (const char *command) {
     failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK |
                                                    POSIX_SPAWN_SETSIGDEF);
   if (failure == 0) {
+    luaX_checksync(pthread_mutex_lock(&spawn_mutex));
     failure = launch(&pid, command, NULL, &attributes);
+    luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
     if (failure == 0) {
       do { waited = waitpid(pid, &status, 0); }
       while (waited < 0 && errno == EINTR);
@@ -163,18 +170,23 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
   failure = posix_spawnattr_setpgroup(&attributes, 0);
   if (failure == 0)
     failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-  if (failure == 0)
-    failure = launch(&process->pid, command, actions, &attributes);
+  if (failure == 0) {
+    luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+    if (luaTK_admissionclosed(g)) failure = ECANCELED;
+    else failure = launch(&process->pid, command, actions, &attributes);
+    if (failure == 0) {
+      luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+      process->next = g->spawn_processes;
+      process->link = &g->spawn_processes;
+      if (process->next != NULL) process->next->link = &process->next;
+      g->spawn_processes = process;
+      if (g->task_admission_closed) stop(process);
+      luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+    }
+    luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+  }
   posix_spawnattr_destroy(&attributes);
-  if (failure != 0) return failure;
-  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
-  process->next = g->spawn_processes;
-  process->link = &g->spawn_processes;
-  if (process->next != NULL) process->next->link = &process->next;
-  g->spawn_processes = process;
-  if (g->task_admission_closed) stop(process);
-  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
-  return 0;
+  return failure;
 }
 
 int luaPR_wait (lua_State *L, LuaProcess *process) {

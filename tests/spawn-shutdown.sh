@@ -55,7 +55,7 @@ if [[ "$mode" == interrupt_* ]]; then
 fi
 
 rm -f -- "$scratch.escaped"
-if [[ "$mode" == group_exit ]]; then
+if [[ "$mode" == group_exit || "$mode" == main_exit ]]; then
     rm -f -- "$scratch.closed"
     trap 'rm -f -- "$scratch.closed"' EXIT
 fi
@@ -69,6 +69,11 @@ if [[ "$mode" == group_exit ]]; then
     test "$status" -eq 23
     test -f "$scratch.closed"
     exit
+fi
+if [[ "$mode" == main_exit ]]; then
+    test "$status" -eq 23
+    test ! -e "$scratch.closed"
+    status=0
 fi
 if [[ "$status" -ne 0 ]]; then
     printf 'Spawned-process test %s exited with status %d\n' "$mode" "$status" >&2

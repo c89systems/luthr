@@ -367,6 +367,20 @@ elseif mode == "command_complete_writer" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "main_exit" then
+    local ready = channel(1)
+    local marker = quote(scratch .. ".escaped")
+    main_exit_guard = setmetatable({}, {__gc = function()
+        assert(io.open(scratch .. ".closed", "w")):close()
+    end})
+    spawn(function()
+        local reader <close> = assert(io.popen("printf 'ready\\n'; sleep 1; : > " .. marker))
+        assert(reader:read("l") == "ready")
+        ready:send(true)
+        reader:read("a")
+    end)
+    assert(ready:recv())
+    os.exit(23)
 elseif mode == "group_exit" then
     local tasks = require("luthr.tasks")
     group_exit_guard = setmetatable({}, {__gc = function()

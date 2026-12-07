@@ -17,6 +17,7 @@ typedef struct LuaProcess {
 
 struct global_State;
 LUAI_FUNC int luaPR_managed (void);
+LUAI_FUNC l_noret luaPR_exit (lua_State *, int);
 LUAI_FUNC int luaPR_execute (lua_State *, const char *);
 #if defined(__APPLE__)
 LUAI_FUNC int luaPR_system (const char *);
