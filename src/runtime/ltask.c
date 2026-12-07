@@ -6,6 +6,7 @@
 #include "lapi.h"
 #include "ldo.h"
 #include "lgc.h"
+#include "lroots.h"
 #include "lscheduler.h"
 #include "ltask.h"
 #include "lprocess.h"
@@ -97,7 +98,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
                                task->phase == LUA_TASK_FINISHING);
   if (running || cleanup) {
     if (running) requeststop(task);
-    if (cleanup) task->cleanup_cancelled = 1;
+    if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
 #if defined(LUA_USE_POSIX)
     if (task->cli_group) luaPR_stopowner(task);
 #endif
@@ -281,7 +282,8 @@ int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
 int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
   lua_State *L;
   LuaWorld *world;
-  int valid;
+  LuaNativeRoot original;
+  int valid, keep_error, original_status;
   if (task->global == NULL || status == NULL || results == NULL ||
       *status < LUA_OK || *status > LUA_ERRERR || *status == LUA_YIELD ||
       *results < 0 || !driver(task))
@@ -306,10 +308,29 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
     else luaC_sealtask(L);
   }
   if (valid) luaC_freetaskroots(L);
+  original_status = *status;
+  keep_error = valid && original_status != LUA_OK && task->cli_group;
+  if (keep_error) {
+    luaR_pushroot(L, &original);
+    luaR_setroot(L, &original, s2v(L->top.p - 1));
+  }
   lua_unlock(L);
   if (!valid) return LUA_TK_INVALID;
   if (*status != LUA_OK) {
     *status = lua_closethread(L, NULL);
+    if (keep_error) {
+      int cancelled;
+      lua_lock(L);
+      luaX_checksync(pthread_mutex_lock(&world->mutex));
+      cancelled = task->cleanup_cancelled & LUA_TASK_CLEANUP_WAIT_CANCELLED;
+      luaX_checksync(pthread_mutex_unlock(&world->mutex));
+      if (cancelled && *status != LUA_OK) {
+        setobj2s(L, L->top.p - 1, &original.value);
+        *status = original_status;
+      }
+      luaR_poproot(L, &original);
+      lua_unlock(L);
+    }
     *results = *status == LUA_OK ? 0 : 1;
   }
   luaX_checksync(pthread_mutex_lock(&world->mutex));

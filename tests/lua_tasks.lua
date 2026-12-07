@@ -156,6 +156,32 @@ ok, failure = pcall(tasks.run, {
 }, 2)
 assert(not ok and failure == reason and first_cleanup_finished)
 
+-- A controller-cancelled channel wait preserves the task's original error.
+ok, failure = pcall(tasks.run, {function()
+    local collect <close> = setmetatable({}, {__close = function() collectgarbage("collect") end})
+    local cleanup <close> = setmetatable({}, {__close = function() empty:recv() end})
+    error({marker = "original error"}, 0)
+end}, 1)
+assert(not ok and type(failure) == "table" and failure.marker == "original error")
+
+-- A Lua error from ordinary cleanup is still returned to the caller.
+local cleanup_error = {}
+ok, failure = pcall(tasks.run, {function()
+    local cleanup <close> = setmetatable({}, {__close = function() error(cleanup_error, 0) end})
+    error(reason, 0)
+end}, 1)
+assert(not ok and failure == cleanup_error)
+
+-- A failed group can leave a spawned child on the scheduler reused by the next group.
+local wake_child, child_done = coroutine.channel(), coroutine.channel()
+ok, failure = pcall(tasks.run, {function()
+    coroutine.spawn(function() child_done:send(wake_child:recv()) end)
+    error(reason, 0)
+end}, 1)
+assert(not ok and failure == reason)
+tasks.run({function() wake_child:send(17) end}, 1)
+assert(child_done:recv() == 17)
+
 -- A background child is owned by the VM when its explicit task group ends.
 local trigger, reply = coroutine.channel(), coroutine.channel()
 tasks.run({function()

@@ -690,6 +690,12 @@ luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *task) {
   if (!__atomic_load_n(&task->collected, __ATOMIC_ACQUIRE))
     return LUTHR_LUA_RUNTIME_BUSY;
   scheduler = task->scheduler;
+  if (task->task.root.cli_group) {
+    check(pthread_mutex_lock(&scheduler->engine.mutex));
+    if (scheduler->engine.cli_failure == &task->task)
+      scheduler->engine.cli_failure = NULL;
+    check(pthread_mutex_unlock(&scheduler->engine.mutex));
+  }
   lua_lock(scheduler->host);
   luaCP_release(scheduler->host, task->task.policy);
   luaM_freescheduler(scheduler->host, task, sizeof(*task));

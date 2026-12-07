@@ -412,6 +412,17 @@ void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mute
   unlinkwaiter(&waiter);
 }
 
+/* Called under the world mutex before releasing a cancelled wait. */
+l_sinline int cleanupcancelled (LuaTaskRoot *task, int cleanup, int channel) {
+  if (cleanup && task->cleanup_cancelled) {
+    if (channel && task->phase == LUA_TASK_FINISHING)
+      task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+    return 1;
+  }
+  return channel &&
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+}
+
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,
@@ -440,8 +451,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
     goto ordinary;
   }
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = (cleanup && task->cleanup_cancelled) ||
-    (channel && __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
+  closed = cleanupcancelled(task, cleanup, channel);
   if (stopped || closed) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
@@ -474,8 +484,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   while (wait.observers != 0)
     luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = (cleanup && task->cleanup_cancelled) ||
-    (channel && __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
+  closed = cleanupcancelled(task, cleanup, channel);
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_lock(mutex));
