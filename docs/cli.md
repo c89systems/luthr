@@ -117,7 +117,7 @@ process groups. Luthr stops remaining processes in the group at command
 completion or pipe close and during VM shutdown. Luthr reaps the shell and
 preserves its exit status.
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
-VM shutdown.
+task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
 
 ## Explicit task groups
 

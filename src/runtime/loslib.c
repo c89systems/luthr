@@ -178,26 +178,8 @@ static int os_execute (lua_State *L) {
 #if defined(LUA_USE_POSIX)
 static int os_sleep (lua_State *L) {
   lua_Integer ms = luaL_checkinteger(L, 1);
-  LuaWorld *world = &G(L)->world;
-  struct timespec until;
-  int status = 0;
   luaL_argcheck(L, ms >= 0 && ms <= INT_MAX, 1, "invalid milliseconds");
-  if (ms == 0) return 0;
-  if (clock_gettime(CLOCK_MONOTONIC, &until) != 0)
-    return luaL_error(L, "cannot read the clock");
-  until.tv_sec += ms / 1000;
-  until.tv_nsec += (ms % 1000) * 1000000;
-  if (until.tv_nsec >= 1000000000) {
-    until.tv_sec++;
-    until.tv_nsec -= 1000000000;
-  }
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
-  while (status == 0 && !G(L)->task_admission_closed)
-    status = luaQ_timedwait(&world->changed, &world->mutex, &until);
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  if (status != 0 && status != ETIMEDOUT)
-    return luaL_error(L, "sleep failed");
-  return 0;
+  return luaQ_sleep(L, cast_int(ms));
 }
 #endif
 

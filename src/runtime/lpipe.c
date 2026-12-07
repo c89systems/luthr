@@ -150,10 +150,7 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
 }
 
 static l_noret waitfailure (lua_State *L, int result) {
-  if (result == WAIT_INTERRUPTED) {
-    lua_sethook(mainthread(G(L)), NULL, 0, 0);
-    luaL_error(L, "interrupted!");
-  }
+  if (result == WAIT_INTERRUPTED) luaQ_cliinterrupt(L);
   lua_lock(L);
   luaTK_throwstop(L);
 }

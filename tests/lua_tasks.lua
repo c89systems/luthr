@@ -94,6 +94,25 @@ assert(parked:stats().waiting_receivers == 0)
 assert(tasks.workers() == 0)
 tasks.run({function() assert(tasks.workers() == 1) end}, 1)
 
+-- A group error interrupts a sibling in a timed native wait.
+local sleeper
+ok, failure = pcall(tasks.run, {
+    function()
+        sleeper = coroutine.running()
+        os.sleep(60000)
+        error("sleep returned before cancellation")
+    end,
+    function()
+        while true do
+            local frame = sleeper and debug.getinfo(sleeper, 0, "f")
+            if frame and frame.func == os.sleep then break end
+            coroutine.yield()
+        end
+        error(reason, 0)
+    end,
+}, 2)
+assert(not ok and failure == reason)
+
 -- A background child is owned by the VM when its explicit task group ends.
 local trigger, reply = coroutine.channel(), coroutine.channel()
 tasks.run({function()

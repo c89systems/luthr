@@ -296,11 +296,12 @@ elseif mode == "command_complete" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
-elseif mode == "interrupt_recv" or mode == "interrupt_send" or mode == "interrupt_rendezvous" then
+elseif mode:match("^interrupt_") then
     local main = coroutine.running()
     local mailbox = channel(mode == "interrupt_send" and 1 or 0)
     if mode == "interrupt_send" then mailbox:send("full") end
-    local waiting = mode == "interrupt_recv" and mailbox.recv or mailbox.send
+    local waiting = mode == "interrupt_sleep" and os.sleep or
+        (mode == "interrupt_recv" and mailbox.recv or mailbox.send)
     local cleanup <close> = setmetatable({}, {__close = function()
         io.stderr:write("closed after interrupt\n")
     end})
@@ -312,7 +313,7 @@ elseif mode == "interrupt_recv" or mode == "interrupt_send" or mode == "interrup
         end
         assert(io.open(scratch .. ".ready", "w")):close()
     end)
-    waiting(mailbox, "message")
+    if waiting == os.sleep then waiting(60000) else waiting(mailbox, "message") end
 else
     error("unknown spawn application mode: " .. tostring(mode))
 end
