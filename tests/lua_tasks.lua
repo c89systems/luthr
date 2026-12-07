@@ -106,3 +106,28 @@ local during, after = coroutine.channel(), coroutine.channel()
 coroutine.spawn(function() after:send(during:recv()) end)
 tasks.run({function() during:send(17) end})
 assert(after:recv() == 17)
+
+-- A VM-owned coroutine can sample each explicit group's lifetime.
+local sample, observed = coroutine.channel(), coroutine.channel()
+coroutine.spawn(function()
+    for _ = 1, 3 do
+        sample:recv()
+        observed:send({tasks.workers()})
+    end
+end)
+local function counts()
+    sample:send(true)
+    return table.unpack((observed:recv()))
+end
+do
+    local slots, running = counts()
+    assert(slots == 0 and running == 0)
+end
+tasks.run({function()
+    local slots, running = counts()
+    assert(slots >= 1 and running >= 0 and running <= slots)
+end})
+do
+    local slots, running = counts()
+    assert(slots == 0 and running == 0)
+end

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <time.h>
@@ -16,9 +17,18 @@ struct job {
   luthr_lua_task *task;
 };
 
-/* The CLI has one main Lua state. Workers borrow its scheduler until joined. */
+/* Protect a snapshot's scheduler borrow until the main thread clears it. */
+static pthread_mutex_t active_mutex = PTHREAD_MUTEX_INITIALIZER;
 static luthr_lua_scheduler *active;
 static sig_atomic_t running, interrupted;
+
+static void publish_scheduler(luthr_lua_scheduler *scheduler) {
+  if (pthread_mutex_lock(&active_mutex) != 0)
+    abort();
+  active = scheduler;
+  if (pthread_mutex_unlock(&active_mutex) != 0)
+    abort();
+}
 
 void luthr_cli_reset_interrupt(void) {
   __atomic_store_n(&interrupted, 0, __ATOMIC_RELAXED);
@@ -46,6 +56,7 @@ static luthr_lua_runtime_status retire(luthr_lua_task *task, lua_State *L) {
 
 static int run(lua_State *L) {
   luthr_lua_scheduler_config config = {0};
+  luthr_lua_scheduler *scheduler;
   luthr_lua_task *failed = NULL;
   luthr_lua_runtime_status status;
   struct pollfd completion;
@@ -80,19 +91,20 @@ static int run(lua_State *L) {
 
   config.parallelism = (unsigned)workers;
   __atomic_store_n(&running, 1, __ATOMIC_RELAXED);
-  status = luthr_lua_scheduler_new(L, &config, &active);
+  status = luthr_lua_scheduler_new(L, &config, &scheduler);
   if (status != LUTHR_LUA_RUNTIME_OK) {
     __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
     return luaL_error(L, "luthr scheduler: %s",
                       luthr_lua_runtime_status_string(status));
   }
-  completion = (struct pollfd){luthr_lua_scheduler_fd(active), POLLIN, 0};
+  publish_scheduler(scheduler);
+  completion = (struct pollfd){luthr_lua_scheduler_fd(scheduler), POLLIN, 0};
   pending = 0;
   for (lua_Integer i = 0; i < count && status == LUTHR_LUA_RUNTIME_OK &&
                           !__atomic_load_n(&interrupted, __ATOMIC_RELAXED);
        i++) {
-    status =
-        luthr_lua_task_submit(active, jobs[i].thread, 0, NULL, &jobs[i].task);
+    status = luthr_lua_task_submit(scheduler, jobs[i].thread, 0, NULL,
+                                   &jobs[i].task);
     if (status == LUTHR_LUA_RUNTIME_OK)
       pending++;
   }
@@ -121,7 +133,7 @@ static int run(lua_State *L) {
       /* SIGINT can arrive on a worker, so periodically check its flag. */
       int ready = poll(&completion, 1, 50);
       if (ready > 0)
-        status = luthr_lua_scheduler_drain(active);
+        status = luthr_lua_scheduler_drain(scheduler);
       else if (ready < 0 && errno != EINTR)
         status = LUTHR_LUA_RUNTIME_ERR_RUNTIME;
     }
@@ -142,10 +154,10 @@ static int run(lua_State *L) {
   has_task_error = failed != NULL;
   if (has_task_error)
     status = retire(failed, L);
-  if (luthr_lua_scheduler_free(active) != LUTHR_LUA_RUNTIME_OK &&
-      luthr_lua_scheduler_release_to_vm(active) != LUTHR_LUA_RUNTIME_OK)
+  publish_scheduler(NULL);
+  if (luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK &&
+      luthr_lua_scheduler_release_to_vm(scheduler) != LUTHR_LUA_RUNTIME_OK)
     abort();
-  active = NULL;
   __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
   if (__atomic_load_n(&interrupted, __ATOMIC_RELAXED))
     return luaL_error(L, "interrupted!");
@@ -181,8 +193,12 @@ static int sleep_ms(lua_State *L) {
 
 static int workers(lua_State *L) {
   luthr_lua_scheduler_stats stats = {0};
+  if (pthread_mutex_lock(&active_mutex) != 0)
+    abort();
   if (active != NULL)
     luthr_lua_scheduler_snapshot(active, &stats);
+  if (pthread_mutex_unlock(&active_mutex) != 0)
+    abort();
   lua_pushinteger(L, stats.parallelism);
   lua_pushinteger(L, stats.running);
   return 2;
