@@ -12,7 +12,7 @@
 typedef struct LuaProcess {
   struct LuaProcess *next, **link;
   pid_t pid;
-  int writer;
+  int descriptor;
 } LuaProcess;
 
 struct global_State;

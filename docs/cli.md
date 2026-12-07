@@ -120,7 +120,7 @@ Embedders must leave these children for Luthr to reap and must keep
 `SIGCHLD` out of auto-reap mode for their lifetime. New managed commands
 fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
 Immediate `os.exit()` stops the VM's managed commands before exiting.
-Managed write pipes expose a buffered C stream whose underlying
+Managed pipes expose a buffered C stream whose underlying
 descriptor is private. Use stream operations from C bindings.
 Before starting a managed command that reads buffered output, call
 `file:flush()` or close the stream that produced it. Managed `io.popen` leaves

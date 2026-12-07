@@ -256,10 +256,10 @@ static void restorepipe (const LuaPipeSignal *signal, int broken) {
 }
 #endif
 
-/* A descendant can retain stdin after the shell exits. While the pipe is
-** full, check the still-unreaped shell before waiting for more capacity. */
-static int waitwriter (LuaProcess *process) {
-  struct pollfd writer = {process->writer, POLLOUT, 0};
+/* During backpressure or a read with no data, observe the shell without
+** releasing its process-group reservation. */
+static int waitpipe (LuaProcess *process, short events) {
+  struct pollfd pipe = {process->descriptor, events, 0};
   for (;;) {
     siginfo_t info = {0};
     int observed = waitid(P_PID, cast(id_t, process->pid), &info,
@@ -269,12 +269,32 @@ static int waitwriter (LuaProcess *process) {
       return -1;
     }
     if (info.si_pid != 0) {
-      errno = EPIPE;
-      return -1;
+      stop(process);
+      return 1;
     }
-    observed = poll(&writer, 1, 50);
+    observed = poll(&pipe, 1, 50);
     if (observed > 0) return 0;
     if (observed < 0 && errno != EINTR) return -1;
+  }
+}
+
+static int wouldblock (void) {
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
+static ssize_t readpipe (void *cookie, char *buffer, size_t length) {
+  LuaProcess *process = cookie;
+  int draining = 0;
+  for (;;) {
+    ssize_t result = read(process->descriptor, buffer, length);
+    if (result >= 0) return result;
+    if (errno == EINTR) continue;
+    if (!wouldblock()) return -1;
+    /* Bytes already queued remain readable after the group is stopped.
+    ** A descriptor held elsewhere should no longer delay end of input. */
+    if (draining) return 0;
+    draining = waitpipe(process, POLLIN);
+    if (draining < 0) return -1;
   }
 }
 
@@ -292,15 +312,18 @@ static ssize_t writepipe (void *cookie, const char *buffer, size_t length) {
   blockpipe(&signal);
 #endif
   while (written < length) {
-    result = write(process->writer, buffer + written, length - written);
+    result = write(process->descriptor, buffer + written, length - written);
     if (result > 0) {
       written += cast(size_t, result);
       continue;
     }
     if (result == 0) break;
     if (errno == EINTR) continue;
-    if ((errno == EAGAIN || errno == EWOULDBLOCK) && waitwriter(process) == 0)
-      continue;
+    if (wouldblock()) {
+      int waited = waitpipe(process, POLLOUT);
+      if (waited == 0) continue;
+      if (waited > 0) errno = EPIPE;
+    }
     break;
   }
 #if defined(__linux__)
@@ -314,7 +337,7 @@ static ssize_t writepipe (void *cookie, const char *buffer, size_t length) {
 }
 
 static int closepipe (void *cookie) {
-  return close(cast(LuaProcess *, cookie)->writer);
+  return close(cast(LuaProcess *, cookie)->descriptor);
 }
 
 #if defined(__linux__)
@@ -326,13 +349,17 @@ static int seekpipe (void *cookie, off_t *offset, int whence) {
   return -1;
 }
 
-static FILE *openwriter (LuaProcess *process, const char *mode) {
-  static const cookie_io_functions_t callbacks = {
-    NULL, writepipe, seekpipe, closepipe
-  };
+static FILE *openstream (LuaProcess *process, const char *mode) {
+  cookie_io_functions_t callbacks = {NULL, NULL, seekpipe, closepipe};
+  if (mode[0] == 'r') callbacks.read = readpipe;
+  else callbacks.write = writepipe;
   return fopencookie(process, mode, callbacks);
 }
 #else
+static int readcookie (void *cookie, char *buffer, int length) {
+  return cast_int(readpipe(cookie, buffer, cast_sizet(length)));
+}
+
 static int writecookie (void *cookie, const char *buffer, int length) {
   return cast_int(writepipe(cookie, buffer, cast_sizet(length)));
 }
@@ -345,10 +372,10 @@ static fpos_t seekpipe (void *cookie, fpos_t offset, int whence) {
   return cast(fpos_t, -1);
 }
 
-static FILE *openwriter (LuaProcess *process, const char *mode) {
-  UNUSED(mode);
+static FILE *openstream (LuaProcess *process, const char *mode) {
+  if (mode[0] == 'r') return funopen(process, readcookie, NULL, seekpipe, closepipe);
   /* Darwin's descriptor flag protects other threads too. */
-  if (fcntl(process->writer, F_SETNOSIGPIPE, 1) < 0) return NULL;
+  if (fcntl(process->descriptor, F_SETNOSIGPIPE, 1) < 0) return NULL;
   return funopen(process, NULL, writecookie, seekpipe, closepipe);
 }
 #endif
@@ -381,13 +408,9 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   parent = descriptors[mode[0] == 'w'];
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
-  if (mode[0] == 'w') {
-    process->writer = parent;
-    stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
-             openwriter(process, mode);
-  }
-  else
-    stream = fdopen(parent, mode);
+  process->descriptor = parent;
+  stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
+           openstream(process, mode);
   if (stream == NULL) {
     failure = errno;
     close(parent);

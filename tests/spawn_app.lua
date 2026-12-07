@@ -364,6 +364,24 @@ elseif mode == "command_complete_writer" then
         done:send(true)
     end)
     assert(done:recv())
+elseif mode == "command_complete_reader" then
+    local done = channel(1)
+    local marker = quote(scratch .. ".escaped")
+    local command = "printf 'shell output\\n'; (sleep 1; : > " .. marker ..
+        "; printf 'descendant output\\n') & exit 7"
+    spawn(function()
+        local stream <close> = assert(io.popen(command))
+        assert(stream:read("a") == "shell output\n")
+        local ok, kind, status = stream:close()
+        assert(not ok and kind == "exit" and status == 7)
+        local lines <close> = assert(io.popen(command))
+        local next_line = lines:lines()
+        assert(next_line() == "shell output" and next_line() == nil)
+        ok, kind, status = lines:close()
+        assert(not ok and kind == "exit" and status == 7)
+        done:send(true)
+    end)
+    assert(done:recv())
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
