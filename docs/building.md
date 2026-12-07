@@ -217,7 +217,8 @@ Local installs build under `build/local-install/` and preserve the test configur
 Linux installs use the pinned Bootlin collection for the host ABI.
 Provision it with `make prepare TARGET=<host-target>`. `make install TARGET=native`
 also prefers the pin and uses `${CC:-cc}` on Linux hosts that cannot run the
-pinned tools. This fallback is for local installs. Apple Silicon uses the
+pinned tools or their SDK. Linux installs check the interpreter and compiler
+against the host libc before writing the destination. Apple Silicon uses the
 active macOS SDK. The host needs a Luthr runtime backend.
 
 `make stage-install` builds a selected target SDK and stages it under

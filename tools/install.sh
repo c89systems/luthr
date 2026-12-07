@@ -69,6 +69,15 @@ done
 # its install directories match those of the normal test build.
 build_dir=$PWD/build/local-install/$target/$config
 compiler_args=()
+select_native() {
+    local compiler
+    compiler=$(command -v "${CC:-cc}") || fail 'a native C compiler is required for this host'
+    toolchain=$PWD/cmake/toolchains/native-linux.cmake
+    build_dir=$PWD/build/local-install/$target/native-$config
+    compiler_args=(LUTHR_NATIVE_COMPILER="$compiler")
+    printf 'Luthr local install uses native %s for %s\n' "$compiler" "$target"
+}
+
 # The pinned Bootlin programs run on x86_64 with the GNU ELF loader. Explicit
 # native installs can use a host compiler on other Linux hosts. A ready pin
 # still wins if the host can execute it, for example through binfmt.
@@ -82,19 +91,38 @@ if [[ "$requested" == native && "$target" == *-linux-* ]] &&
     fi
     case "$status" in
         ready) ;;
-        missing)
-            compiler=$(command -v "${CC:-cc}") || fail 'a native C compiler is required for this host'
-            toolchain=$PWD/cmake/toolchains/native-linux.cmake
-            build_dir=$PWD/build/local-install/$target/native-$config
-            compiler_args=(LUTHR_NATIVE_COMPILER="$compiler")
-            printf 'Luthr local install uses native %s for %s\n' "$compiler" "$target" ;;
+        missing) select_native ;;
         *) fail "unexpected toolchain discovery result for $target: $status" ;;
     esac
 fi
+build_product() {
+    "$make" configure TARGET="$target" CONFIG="$config" BUILD_DIR="$build_dir" \
+        TOOLCHAIN="$toolchain" BUILD_TESTING=OFF TEST_RUNNER= \
+        BINDIR="$BINDIR" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" DATADIR="$DATADIR" \
+        "${compiler_args[@]}" &&
+        cmake --build "$build_dir" --parallel "$jobs" --target luthr luthrc
+}
+
+check_host_runtime() {
+    # Shipped binaries use the host ELF interpreter. Their build RPATH
+    # locates the SDK library and does not include the compiler's sysroot.
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD -u LD_AUDIT LD_BIND_NOW=1 "$build_dir/luthr" -E -v &&
+        env -u LD_LIBRARY_PATH -u LD_PRELOAD -u LD_AUDIT LD_BIND_NOW=1 "$build_dir/luthrc" -v
+}
+
+build_product
+if [[ "$target" == *-linux-* ]] && ! diagnostic=$(check_host_runtime 2>&1); then
+    printf '%s\n' "$diagnostic" >&2
+    if [[ "$requested" != native ]]; then
+        fail 'the SDK cannot run against the host libc. Try make install TARGET=native or use a compatible host libc.'
+    fi
+    if (( ${#compiler_args[@]} != 0 )); then
+        fail 'the native build cannot run against the host libc'
+    fi
+    select_native
+    build_product
+    check_host_runtime || fail 'the native build cannot run against the host libc'
+fi
+
 printf 'Installing %s SDK under %s%s\n' "$target" "${DESTDIR:-}" "$PREFIX"
-"$make" configure TARGET="$target" CONFIG="$config" BUILD_DIR="$build_dir" \
-    TOOLCHAIN="$toolchain" BUILD_TESTING=OFF TEST_RUNNER= \
-    BINDIR="$BINDIR" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" DATADIR="$DATADIR" \
-    "${compiler_args[@]}"
-cmake --build "$build_dir" --parallel "$jobs" --target luthr luthrc
 cmake --install "$build_dir" --prefix "$PREFIX"
