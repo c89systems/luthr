@@ -265,9 +265,9 @@ The binary manifest lands in `build/packages/`.
 `make prerelease-hardening` runs native x86_64 GNU memory and race checks and
 the full ARM suites with performance benchmarks under QEMU.
 The **Apple Silicon diagnostics** workflow runs native correctness, extracted
-SDK checks, and upstream Lua performance checks on manual dispatch. Linux
-diagnostics and release verification use the local matrix, including osxcross
-for the Darwin package.
+SDK checks, and upstream Lua performance checks on branch pushes and manual
+dispatch. Linux diagnostics and release verification use the local matrix,
+including osxcross for the Darwin package.
 
 `make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default

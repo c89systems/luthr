@@ -1,6 +1,9 @@
 name: Apple Silicon diagnostics
 
 on:
+  push:
+    branches:
+      - '**'
   workflow_dispatch:
 
 permissions:
