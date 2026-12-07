@@ -11,5 +11,6 @@ enum { LUA_PIPE_CHUNK_MAX = 1024, LUA_PIPE_SLOTS_MAX = 64 };
 ** chunks before EOF; finalization aborts queued data and defers mutex retirement
 ** until entered operations finish. Registration is not a public SDK contract. */
 LUAI_FUNC void luaP_newpipe (lua_State *L, unsigned slots);
+LUAI_FUNC int luaP_newchannel (lua_State *L);
 
 #endif

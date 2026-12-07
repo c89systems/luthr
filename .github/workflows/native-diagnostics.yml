@@ -1,8 +1,9 @@
-name: Full runtime diagnostics
+name: Apple Silicon diagnostics
 
 on:
   push:
-    branches: [feature/luthr]
+    branches:
+      - '**'
   workflow_dispatch:
 
 permissions:
@@ -13,9 +14,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  linux:
-    uses: ./.github/workflows/linux-diagnostics.yml
-
   darwin:
     name: Apple Silicon
     runs-on: macos-15
@@ -23,6 +21,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       MACOSX_DEPLOYMENT_TARGET: '15.0'
+      LIFECYCLE_SCRIPTS_DIR: ${{ github.workspace }}/tools/lifecycle
       BUILD_DIR: build/arm64-apple-darwin/release
     defaults:
       run:
@@ -35,7 +34,7 @@ jobs:
 
       - name: Select native tools
         run: |
-          brew install bash ninja pkgconf readline
+          brew install bash gnu-tar ninja pkgconf readline
           printf '%s\n' "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
           printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
           printf 'LUTHR_REFERENCE_READLINE=%s/lib/libreadline.dylib\n' \
@@ -44,6 +43,7 @@ jobs:
       - name: Build native diagnostic binaries
         id: build
         run: |
+          bash "$LIFECYCLE_SCRIPTS_DIR/require-host-bash.sh"
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           sw_vers
@@ -51,11 +51,15 @@ jobs:
           make prepare TARGET=arm64-apple-darwin
           make build TARGET=arm64-apple-darwin CONFIG=release JOBS=3 PERFORMANCE_GATE=ON
 
-      - name: Run correctness and relocated SDK checks
+      - name: Run correctness checks
         run: |
-          ctest --test-dir "$BUILD_DIR" -LE '^performance_gate$' \
+          ctest --test-dir "$BUILD_DIR" -LE '^(demo_network|install|performance_gate)$' \
             --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
             --output-junit "$PWD/$BUILD_DIR/correctness.xml"
+
+      - name: Verify the native SDK and relocated consumers
+        run: |
+          make package TARGET=arm64-apple-darwin CONFIG=release JOBS=3 PERFORMANCE_GATE=ON
 
       - name: Run upstream and multicore performance gates
         id: performance

@@ -1,14 +1,16 @@
 # Command line
 
 `luthr` and `luthrc` are command-line compatible with Lua 5.5.1's `lua` and
-`luac`. Both accept source or compatible Lua 5.5.1 bytecode. `-v` reports the
-Lua baseline. Use the SDK package metadata for the Luthr release version.
+`luac`. Both accept source or compatible Lua 5.5.1 bytecode. The `luthr`
+REPL banner and `luthr -v` report the Luthr version followed by the Lua
+baseline. `luthrc -v` reports the Lua baseline.
 A staged SDK includes the commands under `bin/`. The examples below assume
 that directory is on `PATH`. [Build and install](building.md)
 
 The interpreter opens the Lua standard libraries and runs the requested
-chunk. Embedding hosts submit coroutines to a Luthr scheduler when they need
-parallel Lua execution. [Embedding and execution policy](embedding-policy.md)
+chunk. `coroutine.spawn` and `coroutine.channel` are available in the
+CLI and in embedded VMs that open the coroutine library.
+[Embedding and execution policy](embedding-policy.md)
 
 ## Run a script
 
@@ -64,6 +66,163 @@ taking precedence. For example, `LUA_PATH='./modules/?.lua;;'` searches
 `./modules` first and includes the default paths at `;;`. `-E` skips the
 startup file or code and uses the built-in module paths. Native modules use
 the Lua 5.5 C API and must match the runtime's target and ABI.
+
+Set the process-wide worker ceiling with `--max-threads N` or
+`LUTHR_MAX_THREADS`. The default is 10,000 Luthr-owned workers. A command-line
+value takes precedence, and `-E` skips the environment setting.
+
+```sh
+luthr --max-threads 256 app.lua
+LUTHR_MAX_THREADS=64 luthr app.lua
+```
+
+The scheduler sizes its Lua slots once at startup. Automatic sizing uses
+visible physical cores, or logical CPUs when core topology is unavailable.
+A CPU quota can reduce that count, rounded up to a whole slot. A lower
+startup worker ceiling can reduce it further to leave room for a spare.
+The scheduler starts one worker per slot plus one spare and provisions
+additional workers when native calls or carrier pins hold existing workers.
+
+## Spawn and channels
+
+```lua
+local output = coroutine.channel(2)
+
+coroutine.spawn(function()
+  local pipe <close> = assert(io.popen("printf 'hello from a shell child\\n'"))
+  output:send(assert(pipe:read("l")))
+  output:close()
+end)
+
+while true do
+  local message, received = output:recv()
+  if not received then break end
+  print(message)
+end
+```
+
+`coroutine.spawn(fn, ...)` schedules an independent call in the same VM.
+Returning from a Lua call leaves its spawned work alive. Closing the VM
+cancels remaining work and retires active native calls before freeing the
+VM. Uncaught errors from spawned functions are reported through Lua's
+warning facility. Lua's ordinary coroutine operations retain their
+synchronous yield and resume semantics.
+
+`coroutine.channel([capacity])` creates a FIFO for Lua values. A capacity of
+zero pairs sends and receives directly. A positive capacity counts queued
+values. `send(value)` waits for space or a receiver. `recv()` returns the
+value and `true`, or `nil, false` after `close()` and drain. A table received
+through a channel is shared by reference. Ctrl-C interrupts a channel wait
+on the interpreter's main thread. A channel operation that would wait during
+VM destruction raises a Lua error so cleanup can continue.
+
+By default, `os.execute` and `io.popen` inside spawned work use runtime-owned
+POSIX process groups. Luthr stops remaining processes in the group at command
+completion or pipe close and during VM shutdown. Luthr reaps the shell and
+preserves its exit status. Managed commands require waitable children.
+Embedders must leave these children for Luthr to reap and must keep
+`SIGCHLD` out of auto-reap mode for their lifetime. New managed commands
+fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
+Immediate `os.exit()` stops the VM's managed commands before exiting.
+For managed commands, a stop from terminal input or output ends the command
+with an I/O error. Feed input through a pipe or select `linger = true` for
+ordinary terminal behavior.
+Managed pipes expose a buffered C stream whose underlying
+descriptor is private. Use stream operations from C bindings.
+On Darwin, Luthr opens managed FIFO endpoints in `TMPDIR` or `/tmp` and
+unlinks the FIFO before starting the shell. Use a directory owned by the
+effective user or root. A group- or world-writable directory needs the sticky
+bit, and a directory with extended ACL grants is rejected.
+Before starting a managed command that reads buffered output, call
+`file:flush()` or close the stream that produced it. Managed `io.popen` leaves
+other tasks' buffered streams alone.
+
+`coroutine.spawn({linger = true}, fn, ...)` uses the ordinary Lua libc
+paths for `os.execute` and `io.popen` in that task. The option defaults to
+false and accepts the integers `0` and `1` as aliases. Luthr leaves those
+subprocesses to libc, so they can outlive the VM. Active calls and pipe
+closes still follow libc's blocking behavior.
+
+`os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
+task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
+
+## Explicit task groups
+
+```lua
+local tasks = require("luthr.tasks")
+local messages = tasks.pipe(2)
+
+tasks.run({
+  function()
+    messages:send("hello from a Luthr worker")
+    messages:close()
+  end,
+  function()
+    while true do
+      local message = messages:recv()
+      if message == nil then break end
+      print(message)
+    end
+  end,
+}, 2)
+```
+
+`tasks.run(functions[, workers])` starts a group of zero-argument functions
+in separate coroutines in the same VM. Call it from the CLI's main Lua
+thread. Omit `workers` or pass `0` to use the detected CPU capacity. The
+call returns after every submitted function exits and discards its return
+values. Work started by `coroutine.spawn` belongs to the VM and can outlive
+the group. The first task failure closes group admission and starts peer
+cancellation before its cleanup finishes. The caller receives the error
+after cleanup. If the runner cancels a wait in that cleanup, it preserves the
+original error. Ctrl-C requests cancellation at runtime boundaries.
+Cancellation wakes sleeps and channel waits during cleanup and terminates shell
+commands currently running through a group task's `os.execute`. Managed shell
+commands requested during failed cleanup return a cancellation error. A protected
+call can catch the interrupt and start another group.
+When a group task or a coroutine it spawned calls `os.exit(status, true)`,
+the interpreter retires the group, closes the VM on the main thread, and exits
+with that status. A spawned coroutine outside an active CLI group uses
+immediate process exit. For finalizer execution in that case, call
+`os.exit(status, true)` on the main thread.
+
+`tasks.pipe([capacity])` creates a bounded FIFO with 1 to 64 chunk slots
+and defaults to one. Each chunk is a string of up to 1024 bytes. `send`
+waits for room, `recv` waits for data, and `close` lets readers drain the
+pipe before `recv` returns `nil`. `stats` reports buffer and waiter counts.
+
+`tasks.sleep(ms)` suspends the calling task in a native call for an integer
+duration from 0 to 1000 milliseconds. `tasks.workers()` returns the group's
+configured worker slots and currently occupied slots, or two zeros outside
+a group.
+
+`tasks.snapshot()` samples the current VM's scheduler and returns `nil`
+before the scheduler starts. The fields are sampled separately and can change
+while the snapshot is being collected.
+
+| Field | Meaning |
+| --- | --- |
+| `tasks` | Task records held by the scheduler or host |
+| `runnable` | Tasks queued for dispatch |
+| `running`, `slots` | Occupied Lua slots and the startup slot count |
+| `workers`, `worker_limit` | Started workers and the current worker ceiling |
+| `native_active`, `native_limit` | Outstanding native permits, including cached grants, and the current permit ceiling |
+| `cpu_capacity_milli` | Effective startup CPU capacity in thousandths of a CPU. Zero means unknown. |
+| `affinity_cpus`, `online_cpus` | Startup affinity count on Linux or online logical CPUs on macOS |
+
+`tasks.current()` samples the calling thread's logical CPU and, inside a
+scheduled coroutine, its one-based Luthr worker number. A CPU sample describes
+where the caller was executing at that instant. Its next invocation may run on
+another worker or CPU. Embedded Lua can use these diagnostics through
+`require("luthr.tasks")` when the selected libraries include coroutines and
+package loading.
+
+`tasks.thread_limit()` reports the VM worker limit. Pass a number to change it
+within the configured ceiling. Before the scheduler starts, a low limit also
+constrains automatic slot sizing. After startup, the limit must leave one
+worker beyond the selected Lua slots. A Lua setting survives the end of a
+task group. Lowering it lets active native calls
+and affinity pins finish before the excess workers retire.
 
 ## Compile and inspect bytecode
 

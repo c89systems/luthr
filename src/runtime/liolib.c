@@ -33,6 +33,7 @@
 #include "lcall.h"
 #include "ldebug.h"
 #include "llimits.h"
+#include "lprocess.h"
 #include "lstackapi.h"
 #include "ltask.h"
 #include "lualib.h"
@@ -76,7 +77,7 @@ static int l_checkmode (const char *mode) {
 
 #if defined(LUA_USE_POSIX)	/* { */
 
-#define l_popen(L,c,m)		(fflush(NULL), popen(c,m))
+#define l_popen(L,c,m)		(fflush(NULL), luaPR_popen(c,m))
 #define l_pclose(L,file)	(pclose(file))
 
 #elif defined(LUA_USE_WINDOWS)	/* }{ */
@@ -235,7 +236,8 @@ luaAT_entry(static, FILE *, borrowfile,
   lease->object = object;
   context->file_leases = lease;
   /* Test the live close function after reserving the stream. */
-  if (l_likely(!isclosed(stream) && stream->f != NULL)) return stream->f;
+  if (l_likely(__atomic_load_n(&stream->closef, __ATOMIC_ACQUIRE) != NULL &&
+               stream->f != NULL)) return stream->f;
   releasefile(lease);
   return NULL;
 }
@@ -445,12 +447,42 @@ static int io_pclose (lua_State *L) {
   return luaL_execresult(L, l_pclose(L, p->f));
 }
 
+#if defined(LUA_USE_POSIX)
+typedef struct LuaProcessStream {
+  LStream stream;
+  LuaProcess *process;
+} LuaProcessStream;
+
+static int io_spawnpclose (lua_State *L) {
+  LuaProcessStream *p = cast(LuaProcessStream *, tolstream(L));
+  return luaL_execresult(L, luaPR_close(L, p->process));
+}
+
+static int io_spawnpopen (lua_State *L, const char *command, const char *mode) {
+  LuaProcessStream *p = lua_newuserdatauv(L, sizeof(*p), 0);
+  p->stream.closef = NULL;
+  luaL_setmetatable(L, LUA_FILEHANDLE);
+  p->stream.f = NULL;
+  p->process = luaPR_open(L, command, mode);
+  if (p->process == NULL) return luaL_fileresult(L, 0, command);
+  p->stream.f = p->process->stream;
+  p->stream.closef = &io_spawnpclose;
+  return 1;
+}
+#endif
+
 
 static int io_popen (lua_State *L) {
   const char *filename = luaL_checkstring(L, 1);
   const char *mode = luaL_optstring(L, 2, "r");
-  LStream *p = newprefile(L);
+  LStream *p;
   luaL_argcheck(L, l_checkmodep(mode), 2, "invalid mode");
+#if defined(LUA_USE_POSIX)
+  /* A spawned launch must not wait for unrelated writers across the VM.
+  ** Flush the inputs a command needs before opening its managed pipe. */
+  if (luaPR_managedpipe(L)) return io_spawnpopen(L, filename, mode);
+#endif
+  p = newprefile(L);
   errno = 0;
   p->f = l_popen(L, filename, mode);
   p->closef = &io_pclose;
@@ -1291,8 +1323,10 @@ static int aux_flush (lua_State *L, int index) {
   LuaNativeRoot root;
   LuaFileLease lease;
   FILE *f = openlease(L, index, &root, &lease);
+  int result;
   errno = 0;
-  return finishlease(L, &root, &lease, luaL_fileresult(L, fflush(f) == 0, NULL));
+  result = fflush(f);
+  return finishlease(L, &root, &lease, luaL_fileresult(L, result == 0, NULL));
 }
 
 

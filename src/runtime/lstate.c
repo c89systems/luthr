@@ -33,6 +33,7 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lcallback.h"
+#include "lcli.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"
@@ -40,6 +41,9 @@
 #include "llex.h"
 #include "lmem.h"
 #include "lmempage.h"
+#include "lprocess.h"
+#include "lscheduler.h"
+#include "lspawn.h"
 #include "lstate.h"
 #include "ltablestorage.h"
 #include "lstring.h"
@@ -523,6 +527,9 @@ static void close_state (lua_State *L, int owns_gate) {
     luaW_restore(L, depth, L->native_depth);
     L->top.p = L->stack.p + 1;  /* empty the stack to run finalizers */
     luaC_freeallobjects(L);  /* collect all objects */
+#if defined(LUA_USE_POSIX)
+    luaPR_closeall(L);
+#endif
     luai_userstateclose(L);
   }
   for (i = 0; i < LUA_STRING_SHARDS; i++)
@@ -562,8 +569,13 @@ static void buildthread (lua_State *L, void *context) {
   if (thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
+    lua_Hook hook = gethook(L);
+    const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
     luaCP_bind(thread, L->policy);
-    lua_sethook(thread, gethook(L), gethookmask(L), getbasehookcount(L));
+    /* Only the interpreter thread should consume its private interrupt. */
+    if (interrupt != NULL && hook == interrupt->hook)
+      hook = NULL;
+    lua_sethook(thread, hook, gethookmask(L), getbasehookcount(L));
   }
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
@@ -750,6 +762,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   L->next = NULL;
   incnny(L);  /* main thread is always non yieldable */
   g->scheduler = NULL;
+  g->scheduler_thread_limit = 0;
   g->policy_factory = NULL;
   g->policy_context = NULL;
   g->slot_caches = NULL;
@@ -768,6 +781,8 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->managed_hook = NULL;
   g->callbacks = NULL;
   g->pipe_meta = NULL;
+  g->channel_meta = NULL;
+  g->spawn_processes = NULL;
   memset(g->package_keys, 0, sizeof(g->package_keys));
   memset(g->date_keys, 0, sizeof(g->date_keys));
   memset(g->date_fields, 0, sizeof(g->date_fields));
@@ -779,6 +794,11 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   luaA_initlock(&g->callbacks_access);
   g->tasks = NULL;
   g->task_admission_closed = 0;
+  g->cli_interrupt = NULL;
+  g->cli_group_active = 0;
+  g->cli_exit_requested = 0;
+  g->cli_exit_status = 0;
+  g->task_vm_closing = 0;
   g->task_stops = 0;
   g->operation_error = NULL;
   g->gcstate = GCSpause;
@@ -852,6 +872,8 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud, unsigned seed) {
 
 LUA_API void lua_close (lua_State *L) {
   L = mainthread(G(L));  /* only the main thread can be closed */
+  luaSP_close(L);
+  luaTK_shutdown(G(L));  /* Finalizers cannot start new background work. */
   lua_lock(L);
   lua_assert(G(L)->scheduler == NULL);  /* retire carriers before the VM */
   close_state(L, 1);

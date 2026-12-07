@@ -7,12 +7,23 @@
 #include "lpolicy.h"
 #include <pthread.h>
 #include <stdint.h>
+#include <time.h>
 
 struct lua_longjmp;
 struct LuaWaiter;
 struct LuaTaskRoot;
 struct NativeStackContext;
 typedef struct LuaCallScope LuaCallScope;
+
+/* Condition variables with elapsed-time deadlines. On Linux the timed wait
+** must use the caller's time ABI, including armhf's time64 callers. */
+LUAI_FUNC int luaQ_initmonotoniccond (pthread_cond_t *condition);
+#if defined(__APPLE__)
+LUAI_FUNC int luaQ_timedwait (pthread_cond_t *condition, pthread_mutex_t *mutex,
+                            const struct timespec *deadline);
+#else
+#define luaQ_timedwait pthread_cond_timedwait
+#endif
 
 /* An attached runtime C activation owns its state across API calls. The
 ** record lives on the logical execution's retained C stack. */
@@ -128,6 +139,7 @@ typedef struct LuaStopWait {
   pthread_mutex_t *mutex;
   pthread_cond_t *changed;
   unsigned observers;  /* owning task's world mutex */
+  int close_only;  /* a cleanup wait can continue until VM destruction */
 } LuaStopWait;
 
 LUAI_FUNC LuaExecution *luaQ_current (void);
@@ -155,6 +167,7 @@ LUAI_FUNC void luaQ_leavemanaged (LuaExecution *execution);
 /* Native admission can precede stack ownership. The caller supplies either
 ** its bound execution or the ambient driver; L may be NULL at that boundary. */
 LUAI_FUNC void luaQ_beginnative (lua_State *L, LuaExecution *execution);
+LUAI_FUNC int luaQ_cancelcleanupwait (lua_State *L, int record);
 LUAI_FUNC void luaQ_endnative (lua_State *L, LuaExecution *execution);
 LUAI_FUNC void luaQ_restorenative (LuaExecution *execution, lua_State *L,
                                   unsigned depth);
@@ -189,6 +202,15 @@ LUAI_FUNC void *luaQ_ownertoken (void);
 ** A wake with no registrations is a no-op. */
 LUAI_FUNC void luaQ_wait (lua_State *L, pthread_mutex_t *mutex,
                           pthread_cond_t *changed, LuaWaiter **waiters);
+LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
+                            pthread_cond_t *changed, LuaWaiter **waiters);
+enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED };
+LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
+                                pthread_cond_t *changed, LuaWaiter **waiters);
+LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
+/* Returns only if there is no CLI group owner to close the VM. */
+LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);
+LUAI_FUNC int luaQ_sleep (lua_State *L, int milliseconds);
 /* Only for a rendezvous that can release every waiter without scheduling a
 ** continuation. The carrier sleeps with its existing execution slot. */
 LUAI_FUNC void luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mutex,
@@ -208,5 +230,6 @@ LUAI_FUNC void luaQ_wakewaiter (LuaWaiter *waiter);
 /* Called with a request-side borrow; no world mutex remains held. */
 LUAI_FUNC void luaQ_interrupt (LuaStopWait *wait);
 LUAI_FUNC void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters);
+LUAI_FUNC void luaQ_wakeclosed (pthread_cond_t *changed, LuaWaiter **waiters);
 
 #endif

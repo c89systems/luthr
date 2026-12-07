@@ -894,7 +894,8 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
       !ttisthread(&closure->upvalue[0])) return NULL;
   co = thvalue(&closure->upvalue[0]);
   if (co == L) return NULL;
-  lua_assert(GET_OPCODE(*edge) == OP_TFORLOOP && GETARG_A(*edge) == control);
+  lua_assert(GET_OPCODE(*edge) == OP_TFORLOOP &&
+             cast_uint(GETARG_A(*edge)) == control);
   words = GETARG_Bx(*edge);
   if (words < 3 || words > PORTABLE_LOOP_OPS * 2 + 2 ||
       words > cast_uint(edge + 1 - p->code)) return NULL;

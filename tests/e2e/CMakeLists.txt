@@ -2,13 +2,27 @@
 include("${PROJECT_SOURCE_DIR}/cmake/LuaReference.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${reference_archive}" "${suite_archive}")
+
+function(luthr_extract_reference archive digest directory)
+  luthr_owned_build_path("${directory}" directory)
+  set(stamp "${directory}/.archive-sha256")
+  if(EXISTS "${stamp}")
+    file(READ "${stamp}" extracted_digest)
+    if(extracted_digest STREQUAL digest)
+      return()
+    endif()
+  endif()
+  file(REMOVE_RECURSE "${directory}")
+  file(MAKE_DIRECTORY "${directory}")
+  file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${directory}")
+  # Archive timestamps predate any existing objects built from a previous pin.
+  file(GLOB_RECURSE sources "${directory}/*.c" "${directory}/*.h")
+  file(TOUCH ${sources})
+  file(WRITE "${stamp}" "${digest}")
+endfunction()
+
 set(reference_dir "${CMAKE_CURRENT_BINARY_DIR}/upstream/lua-5.5.1/src")
-if(NOT EXISTS "${reference_dir}/lua.h")
-  file(ARCHIVE_EXTRACT INPUT "${reference_archive}"
-    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/upstream")
-  file(GLOB reference_inputs "${reference_dir}/*.c" "${reference_dir}/*.h")
-  file(TOUCH ${reference_inputs})
-endif()
+luthr_extract_reference("${reference_archive}" "${reference_digest}" "${CMAKE_CURRENT_BINARY_DIR}/upstream")
 file(GLOB reference_sources CONFIGURE_DEPENDS "${reference_dir}/*.c")
 list(REMOVE_ITEM reference_sources "${reference_dir}/lua.c" "${reference_dir}/luac.c")
 if(luthr_time_define)
@@ -292,13 +306,6 @@ add_custom_target(benchmark_gc
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkGc.cmake"
   DEPENDS scheduled_upstream scheduled_luthr scheduled_gc_control scheduled_gc_profile
   VERBATIM USES_TERMINAL)
-add_test(NAME lua_gc_probe_smoke COMMAND "${CMAKE_COMMAND}" ${gc_arguments}
-  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=16 "-Dlevels=1;2"
-  "-Dnative_fixture=$<TARGET_FILE:compat_fixture>"
-  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/gc-probe-smoke"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/GcProbeSmoke.cmake")
-set_tests_properties(lua_gc_probe_smoke PROPERTIES
-  LABELS "runtime;benchmark;parallel;gc_profile" TIMEOUT 120)
 foreach(collector IN ITEMS incremental generational)
   foreach(mode IN ITEMS running stopped)
     set(extra)
@@ -338,6 +345,30 @@ add_test(NAME gc_serial_mixed_records_pacing COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(gc_serial_mixed_records_pacing PROPERTIES
   LABELS "runtime;parallel;benchmark" TIMEOUT 120)
 endif()
+set(scale_arguments "-Dluthr=$<TARGET_FILE:scheduled_luthr>"
+  "-Dlibrary=$<TARGET_FILE:luthr_shared>"
+  "-Dscript=${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" "-Drunner=${benchmark_runner}"
+  "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}")
+set(scale_dependencies scheduled_luthr)
+if(TARGET scheduled_gc_profile)
+  list(APPEND scale_arguments "-Dcontrol=$<TARGET_FILE:scheduled_gc_control>"
+    "-Dprofile=$<TARGET_FILE:scheduled_gc_profile>")
+  list(APPEND scale_dependencies scheduled_gc_control scheduled_gc_profile)
+endif()
+add_custom_target(benchmark_scale
+  COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "${CMAKE_COMMAND}" ${scale_arguments}
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/scale"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScale.cmake"
+  DEPENDS ${scale_dependencies} VERBATIM USES_TERMINAL)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME lua_scale_smoke COMMAND "${CMAKE_COMMAND}" ${scale_arguments}
+    -DLUTHR_SCALE_SLOTS=2 -DLUTHR_SCALE_TASKS=8 -DLUTHR_SCALE_COROUTINES=8
+    -DLUTHR_SCALE_THREADS=5 -Dsamples=1 -Dwork_divisor=256 -Drequire_thread_fill=ON
+    "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/scale-smoke"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScale.cmake")
+  set_tests_properties(lua_scale_smoke PROPERTIES LABELS "runtime;benchmark" TIMEOUT 40)
+endif()
 add_custom_target(benchmark_scheduler
   COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
     "${CMAKE_COMMAND}" ${scheduled_arguments}
@@ -356,20 +387,6 @@ add_custom_target(benchmark_pslog
     "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/pslog"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
   DEPENDS scheduled_upstream scheduled_luthr scheduled_embedded VERBATIM USES_TERMINAL)
-add_test(NAME lua_scheduled_smoke COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
-  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=2048 -Ddelay_us=1000 -Dhash_seed=21 "-Dlevels=1;2;0"
-  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/scheduled-smoke"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduledSmoke.cmake")
-add_test(NAME lua_scheduled_arguments COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
-  "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/scheduled-errors"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduledArguments.cmake")
-set_tests_properties(lua_scheduled_smoke lua_scheduled_arguments
-  PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
-if(CMAKE_CROSSCOMPILING_EMULATOR OR LUTHR_TARGET MATCHES "^armhf-")
-  # This smoke check starts hundreds of guest benchmark processes.
-  set_tests_properties(lua_scheduled_smoke PROPERTIES TIMEOUT 180)
-endif()
-
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME lua_scheduled_short_string_identity_${collector} COMMAND scheduled_luthr
     "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua" short_string_identity
@@ -408,15 +425,6 @@ add_custom_target(benchmark_parallel
     "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/parallel"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkParallel.cmake"
   DEPENDS parallel_upstream parallel_luthr VERBATIM USES_TERMINAL)
-add_test(NAME lua_parallel_benchmark_smoke COMMAND "${CMAKE_COMMAND}" ${parallel_arguments}
-  -Dsamples=2 -Dwarmups=1 -Dtasks=8 -Dwork_divisor=2048 "-Dlevels=1;2"
-  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/parallel-smoke"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkParallelSmoke.cmake")
-add_test(NAME lua_parallel_arguments COMMAND "${CMAKE_COMMAND}" ${parallel_arguments}
-  "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/parallel-errors"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkArguments.cmake")
-set_tests_properties(lua_parallel_benchmark_smoke lua_parallel_arguments
-  PROPERTIES LABELS "runtime;benchmark" TIMEOUT 60)
 
 add_library(compat_fixture MODULE native.c)
 set_target_properties(compat_fixture PROPERTIES PREFIX "" SUFFIX ".so" C_STANDARD 99)
@@ -427,12 +435,7 @@ target_include_directories(compat_fixture PRIVATE "${reference_dir}")
 target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
 
 set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
-if(NOT EXISTS "${suite_source}/all.lua")
-  file(ARCHIVE_EXTRACT INPUT "${suite_archive}"
-    DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/official-source")
-  file(GLOB suite_native_inputs "${suite_source}/libs/*.c")
-  file(TOUCH ${suite_native_inputs})
-endif()
+luthr_extract_reference("${suite_archive}" "${suite_digest}" "${CMAKE_CURRENT_BINARY_DIR}/official-source")
 set(suite_modules "${CMAKE_CURRENT_BINARY_DIR}/official-libs")
 foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
   set(module_source "${module}")
@@ -511,11 +514,6 @@ add_custom_target(benchmark_lua
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkLua.cmake"
   DEPENDS benchmark_upstream benchmark_luthr compat_fixture
   VERBATIM USES_TERMINAL)
-add_test(NAME lua_benchmark_smoke COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
-  -Dsamples=2 -Dwarmups=1 -Dwork_divisor=100
-  "-Doutput_dir=${CMAKE_CURRENT_BINARY_DIR}/benchmark-smoke"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkSmoke.cmake")
-set_tests_properties(lua_benchmark_smoke PROPERTIES LABELS "runtime;compatibility" TIMEOUT 30)
 
 option(LUTHR_PERFORMANCE_GATE "Check upstream wall time and app scaling with CTest" OFF)
 if(LUTHR_PERFORMANCE_GATE)

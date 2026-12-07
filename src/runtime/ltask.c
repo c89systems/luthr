@@ -6,7 +6,10 @@
 #include "lapi.h"
 #include "ldo.h"
 #include "lgc.h"
+#include "lroots.h"
+#include "lscheduler.h"
 #include "ltask.h"
+#include "lprocess.h"
 
 static void notifywait (LuaWorld *world, LuaStopWait *wait) {
   if (wait == NULL) return;
@@ -85,19 +88,43 @@ void luaTK_endcallback (LuaTaskRoot *task) {
 int luaTK_requeststop (LuaTaskRoot *task) {
   LuaWorld *world;
   LuaStopWait *wait = NULL;
+  int running, cleanup;
   int status = LUA_TK_INVALID;
   if (task->global == NULL) return status;
   world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING) {
-    requeststop(task);
-    wait = task->stop_wait;
+  running = task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING;
+  cleanup = task->cli_group && (running || task->phase == LUA_TASK_RETURNED ||
+                               task->phase == LUA_TASK_FINISHING);
+  if (running || cleanup) {
+    if (running) requeststop(task);
+    if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
+#if defined(LUA_USE_POSIX)
+    if (task->cli_group) luaPR_stopowner(task);
+#endif
+    if (task->stop_wait != NULL && (!task->stop_wait->close_only || cleanup))
+      wait = task->stop_wait;
     if (wait != NULL) wait->observers++;
+    else luaSC_worldresumed(task->global);
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   notifywait(world, wait);
   return status;
+}
+
+/* The channel rechecked its state and is about to report cancellation. */
+void luaTK_cancelledwait (lua_State *L) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task = execution == NULL ? NULL :
+    __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  LuaWorld *world = &G(L)->world;
+  if (task == NULL || task->global != G(L)) return;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  if (task->phase == LUA_TASK_FINISHING &&
+      (task->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED))
+    task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
 int luaTK_admissionclosed (global_State *global) {
@@ -115,13 +142,20 @@ int luaTK_shutdown (global_State *global) {
   LuaStopWait *waits = NULL;
   LuaStopWait **tail = &waits;
   int status;
+  int closing;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
+  closing = __atomic_load_n(&global->task_vm_closing, __ATOMIC_ACQUIRE);
   global->task_admission_closed = 1;
+  luaX_checksync(pthread_cond_broadcast(&world->changed));
+#if defined(LUA_USE_POSIX)
+  luaPR_stop(global);
+#endif
   for (task = global->tasks; task != NULL; task = task->next) {
     LuaStopWait *wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);
-    if (!task->shutdown_notified && wait != NULL) {
+    if (!task->shutdown_notified && wait != NULL &&
+        (!wait->close_only || closing)) {
       task->shutdown_notified = 1;
       wait->observers++;
       *tail = wait;
@@ -129,6 +163,7 @@ int luaTK_shutdown (global_State *global) {
     }
   }
   *tail = NULL;
+  luaSC_worldresumed(global);
   if (waits != NULL) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     /* Observer borrows retain these stack records across task collection. */
@@ -226,6 +261,7 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     ** handshake still prevents stack snapshots. The caller can drop its
     ** stack reference as soon as this root is published. */
     luaC_traceobject(L, obj2gco(L));
+    task->cli_group = !task->detached && G(L)->cli_group_active;
     registertask(L, task, execution, LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
@@ -234,6 +270,16 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   lua_unlock(L);
   return status;
+}
+
+void luaTK_unadmit (LuaTaskRoot *task) {
+  LuaWorld *world = &task->global->world;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  lua_assert(task->phase == LUA_TASK_ADMITTED && task->stop_wait == NULL);
+  retirestop(task);
+  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
+  unregistertask(task);
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
 int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
@@ -260,7 +306,8 @@ int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
 int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
   lua_State *L;
   LuaWorld *world;
-  int valid;
+  LuaNativeRoot original;
+  int valid, keep_error, original_status;
   if (task->global == NULL || status == NULL || results == NULL ||
       *status < LUA_OK || *status > LUA_ERRERR || *status == LUA_YIELD ||
       *results < 0 || !driver(task))
@@ -285,10 +332,29 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
     else luaC_sealtask(L);
   }
   if (valid) luaC_freetaskroots(L);
+  original_status = *status;
+  keep_error = valid && original_status != LUA_OK && task->cli_group;
+  if (keep_error) {
+    luaR_pushroot(L, &original);
+    luaR_setroot(L, &original, s2v(L->top.p - 1));
+  }
   lua_unlock(L);
   if (!valid) return LUA_TK_INVALID;
   if (*status != LUA_OK) {
     *status = lua_closethread(L, NULL);
+    if (keep_error) {
+      int cancelled;
+      lua_lock(L);
+      luaX_checksync(pthread_mutex_lock(&world->mutex));
+      cancelled = task->cleanup_cancelled & LUA_TASK_CLEANUP_WAIT_CANCELLED;
+      luaX_checksync(pthread_mutex_unlock(&world->mutex));
+      if (cancelled && *status != LUA_OK) {
+        setobj2s(L, L->top.p - 1, &original.value);
+        *status = original_status;
+      }
+      luaR_poproot(L, &original);
+      lua_unlock(L);
+    }
     *results = *status == LUA_OK ? 0 : 1;
   }
   luaX_checksync(pthread_mutex_lock(&world->mutex));

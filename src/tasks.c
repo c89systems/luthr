@@ -4,10 +4,12 @@
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lcli.h>
 #include <limits.h>
 #include <lmem.h>
 #include <lpipe.h>
 #include <lscheduler.h>
+#include <lspawn.h>
 #include <luthr/tasks.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,10 +120,10 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
                         const luthr_lua_scheduler_config *config,
                         luthr_lua_scheduler **out) {
   luthr_lua_scheduler_config requested = {0};
-  LuaSchedulerConfig selected;
+  LuaSchedulerConfig selected = {0};
   luthr_lua_scheduler *scheduler;
   lua_State *L = (lua_State *)state;
-  unsigned automatic;
+  unsigned automatic, process_limit;
   int status;
   if (out == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
@@ -130,9 +132,35 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   if (config != NULL)
     requested = *config;
+  selected.quantum_polls = requested.quantum_instructions
+                               ? (requested.quantum_instructions - 1) / 1024 + 1
+                               : 0;
   L = mainthread(G(L));
   if (luaTK_admissionclosed(G(L)))
     return LUTHR_LUA_RUNTIME_ERR_STATE;
+  {
+    LuaScheduler *existing =
+        __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+    if (existing != NULL && existing->vm_owned) {
+      LuaSchedulerConfig *current = &existing->config;
+      if ((!requested.parallelism || requested.parallelism == current->slots) &&
+          (!requested.native_limit ||
+           requested.native_limit == current->native_limit) &&
+          (!requested.carrier_limit ||
+           requested.carrier_limit == current->carriers) &&
+          (!requested.callback_limit ||
+           requested.callback_limit == current->callback_limit) &&
+          (!selected.quantum_polls ||
+           selected.quantum_polls == current->quantum_polls)) {
+        existing->vm_owned = 0;
+        *out = (luthr_lua_scheduler *)existing;
+        return LUTHR_LUA_RUNTIME_OK;
+      }
+      if (luthr_lua_scheduler_free((luthr_lua_scheduler *)existing) !=
+          LUTHR_LUA_RUNTIME_OK)
+        return LUTHR_LUA_RUNTIME_BUSY;
+    }
+  }
   scheduler = allocate(L, sizeof(*scheduler));
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
@@ -140,31 +168,40 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   if (luthr_capacity_read(&scheduler->capacity, "/proc/self/cgroup",
                           "/proc/self/mountinfo") != 0)
     scheduler->capacity.cpus = 1;
-  automatic =
-      scheduler->capacity.effective_milli != 0
-          ? (unsigned)((scheduler->capacity.effective_milli + 999) / 1000)
-          : scheduler->capacity.cpus;
-  /* Candidate automatic sizing is constrained by affinity/quota. Final
-   * integrated workload measurements govern tuning of this private ceiling. */
-  if (automatic > 8)
-    automatic = 8;
-  if (automatic == 0)
-    automatic = 1;
-  selected.slots = requested.parallelism ? requested.parallelism : automatic;
-  selected.native_limit =
-      requested.native_limit ? requested.native_limit : selected.slots;
-  if (selected.native_limit > UINT_MAX - selected.slots) {
+  process_limit = luaSC_threadlimit();
+  check(pthread_mutex_lock(&G(L)->world.mutex));
+  selected.startup_limit =
+      __atomic_load_n(&G(L)->scheduler_thread_limit, __ATOMIC_ACQUIRE);
+  check(pthread_mutex_unlock(&G(L)->world.mutex));
+  selected.carriers =
+      requested.carrier_limit ? requested.carrier_limit : process_limit;
+  if (selected.carriers < 2 || selected.carriers > process_limit) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   }
-  selected.carriers = requested.carrier_limit
-                          ? requested.carrier_limit
-                          : selected.slots + selected.native_limit;
+  selected.carrier_target = selected.startup_limit;
+  if (selected.carrier_target == 0 ||
+      selected.carrier_target > selected.carriers)
+    selected.carrier_target = selected.carriers;
+  automatic = luthr_capacity_slots(&scheduler->capacity);
+  if (automatic >= selected.carrier_target)
+    automatic = selected.carrier_target - 1;
+  selected.slots = requested.parallelism ? requested.parallelism : automatic;
+  if (selected.slots >= selected.carrier_target ||
+      requested.native_limit > selected.carriers - selected.slots) {
+    release(L, scheduler, sizeof(*scheduler));
+    return LUTHR_LUA_RUNTIME_ERR_ARG;
+  }
+  selected.native_limit = requested.native_limit;
+  if (selected.native_limit == 0)
+    selected.native_limit = selected.carriers - selected.slots;
+  else if (requested.carrier_limit == 0) {
+    selected.carriers = selected.slots + selected.native_limit;
+    if (selected.carrier_target > selected.carriers)
+      selected.carrier_target = selected.carriers;
+  }
   selected.callback_limit =
       requested.callback_limit ? requested.callback_limit : selected.slots;
-  selected.quantum_polls = requested.quantum_instructions
-                               ? (requested.quantum_instructions - 1) / 1024 + 1
-                               : 0;
   if (open_completion(scheduler->completion) != 0) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;
@@ -184,6 +221,40 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     luthr_policy_set_factory(L, default_policy, NULL);
   *out = scheduler;
   return LUTHR_LUA_RUNTIME_OK;
+}
+
+int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  if (engine == NULL) {
+    luthr_lua_scheduler *scheduler;
+    luthr_lua_runtime_status status =
+        luthr_lua_scheduler_new(L, NULL, &scheduler);
+    if (status != LUTHR_LUA_RUNTIME_OK)
+      return status == LUTHR_LUA_RUNTIME_ERR_ALLOC ? ENOMEM : ESHUTDOWN;
+    engine = &scheduler->engine;
+    engine->vm_owned = 1;
+  }
+  return luaSC_spawn(L, engine, child, nargs, linger);
+}
+
+int luaSP_hostbusy(lua_State *L) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  LuaExecution *execution = luaQ_current();
+  return engine != NULL &&
+         (!engine->vm_owned ||
+          (execution != NULL && execution->scheduler == engine));
+}
+
+void luaSP_close(lua_State *L) {
+  LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&G(L)->task_vm_closing, 1, __ATOMIC_RELEASE);
+  if (engine != NULL && engine->vm_owned) {
+    luthr_lua_scheduler *scheduler = (luthr_lua_scheduler *)engine;
+    luaSC_shutdown(engine);
+    luaSC_drainspawned(engine);
+    if (luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
+      abort();
+  }
 }
 
 int luthr_lua_scheduler_fd(const luthr_lua_scheduler *scheduler) {
@@ -227,13 +298,25 @@ luthr_lua_scheduler_free(luthr_lua_scheduler *scheduler) {
     return LUTHR_LUA_RUNTIME_OK;
   if (luaQ_current() != NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
-  if (scheduler->handles != 0 || scheduler->registrations != 0)
+  if (__atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) != 0 ||
+      scheduler->registrations != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
   L = scheduler->host;
   if (luaSC_destroy(L, &scheduler->engine) != 0)
     return LUTHR_LUA_RUNTIME_BUSY;
   close_completion(scheduler->completion);
   release(L, scheduler, sizeof(*scheduler));
+  return LUTHR_LUA_RUNTIME_OK;
+}
+
+luthr_lua_runtime_status
+luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *scheduler) {
+  if (scheduler == NULL || luaQ_current() != NULL)
+    return LUTHR_LUA_RUNTIME_ERR_ARG;
+  if (__atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) != 0 ||
+      scheduler->registrations != 0)
+    return LUTHR_LUA_RUNTIME_BUSY;
+  scheduler->engine.vm_owned = 1;
   return LUTHR_LUA_RUNTIME_OK;
 }
 luthr_lua_runtime_status
@@ -246,8 +329,10 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   engine = &scheduler->engine;
   snapshot.parallelism = engine->config.slots;
-  snapshot.carrier_limit = engine->config.carriers;
-  snapshot.native_limit = engine->config.native_limit;
+  snapshot.carrier_limit = luaSC_carrierlimit(engine);
+  snapshot.native_limit = snapshot.carrier_limit - snapshot.parallelism;
+  if (snapshot.native_limit > engine->config.native_limit)
+    snapshot.native_limit = engine->config.native_limit;
   snapshot.callback_limit = engine->config.callback_limit;
   snapshot.affinity_cpus = scheduler->capacity.cpus;
   snapshot.quota_milli_cpus =
@@ -256,7 +341,8 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.native_active = luaSC_nativeactive(engine);
   check(pthread_mutex_lock(&engine->mutex));
   snapshot.callbacks_active = engine->callbacks_active;
-  snapshot.tasks = scheduler->handles;
+  snapshot.tasks =
+      __atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) + engine->detached;
   for (task = engine->tasks; task != NULL; task = task->registered_next) {
     if (luaSC_complete(task))
       snapshot.finished++;
@@ -267,6 +353,152 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
       snapshot.running++;
   *out = snapshot;
   return LUTHR_LUA_RUNTIME_OK;
+}
+
+unsigned luthr_lua_process_thread_limit(void) { return luaSC_threadlimit(); }
+
+luthr_lua_runtime_status luthr_lua_process_set_thread_limit(unsigned limit) {
+  int status = luaSC_setthreadlimit(limit);
+  return status == 0       ? LUTHR_LUA_RUNTIME_OK
+         : status == EBUSY ? LUTHR_LUA_RUNTIME_BUSY
+                           : LUTHR_LUA_RUNTIME_ERR_ARG;
+}
+
+luthr_lua_runtime_status
+luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *scheduler,
+                                     unsigned limit) {
+  int status;
+  if (scheduler == NULL)
+    return LUTHR_LUA_RUNTIME_ERR_ARG;
+  status = luaSC_setcarrierlimit(&scheduler->engine, limit, 0);
+  return status == 0           ? LUTHR_LUA_RUNTIME_OK
+         : status == ECANCELED ? LUTHR_LUA_RUNTIME_ERR_CLOSED
+                               : LUTHR_LUA_RUNTIME_ERR_ARG;
+}
+
+static void setcounter(lua_State *L, const char *name, lua_Integer value) {
+  lua_pushinteger(L, value);
+  lua_setfield(L, -2, name);
+}
+
+static int task_snapshot(lua_State *L) {
+  luthr_lua_scheduler_stats stats;
+  LuaScheduler *engine;
+  unsigned workers;
+  /* Hold a VM participation lease while sampling the published scheduler.
+   * Destruction withdraws it with the world stopped. Build the Lua table
+   * after releasing the lease so allocation can participate in collection. */
+  lua_lock(L);
+  engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
+  if (engine == NULL || !__atomic_load_n(&engine->ready, __ATOMIC_ACQUIRE)) {
+    lua_unlock(L);
+    lua_pushnil(L);
+    return 1;
+  }
+  luthr_lua_scheduler_snapshot((luthr_lua_scheduler *)engine, &stats);
+  workers = luaSC_workercount(engine);
+  lua_unlock(L);
+  lua_createtable(L, 0, 10);
+  setcounter(L, "tasks", stats.tasks);
+  setcounter(L, "runnable", stats.runnable);
+  setcounter(L, "workers", workers);
+  setcounter(L, "worker_limit", stats.carrier_limit);
+  setcounter(L, "slots", stats.parallelism);
+  setcounter(L, "running", stats.running);
+  setcounter(L, "native_active", stats.native_active);
+  setcounter(L, "native_limit", stats.native_limit);
+  setcounter(L, "cpu_capacity_milli", stats.quota_milli_cpus);
+#if defined(__linux__)
+  setcounter(L, "affinity_cpus", stats.affinity_cpus);
+#elif defined(__APPLE__)
+  setcounter(L, "online_cpus", stats.affinity_cpus);
+#endif
+  return 1;
+}
+
+static int task_current(lua_State *L) {
+  LuaExecution *execution = luaQ_current();
+  unsigned worker = 0;
+  int cpu = -1;
+  if (execution != NULL && execution->scheduler != NULL &&
+      execution->scheduler->global == G(L)) {
+    LuaScheduledTask *task = execution->context;
+    if (task != NULL && task->carrier != NULL)
+      worker = task->carrier->index + 1;
+  }
+#if defined(__linux__)
+  cpu = sched_getcpu();
+#elif defined(__APPLE__) && defined(__aarch64__)
+  /* macOS 15+ on Apple Silicon publishes the logical CPU in bits 0–11
+   * of TPIDR_EL0. This is a sample, not a thread or affinity identifier. */
+  uint64_t processor;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(processor));
+  cpu = (int)(processor & UINT64_C(0xfff));
+#endif
+  lua_createtable(L, 0, 2);
+  if (worker != 0)
+    setcounter(L, "worker", worker);
+  if (cpu >= 0)
+    setcounter(L, "cpu", cpu);
+  return 1;
+}
+
+static int task_thread_limit(lua_State *L) {
+  int set = !lua_isnoneornil(L, 1);
+  lua_Integer value = set ? luaL_checkinteger(L, 1) : 0;
+  unsigned limit, process_limit;
+  int status = 0;
+  global_State *g = G(L);
+  LuaScheduler *engine;
+  luaL_argcheck(L, !set || (value >= 2 && value <= INT_MAX), 1,
+                "expected a thread limit between 2 and INT_MAX");
+  lua_lock(L);
+  check(pthread_mutex_lock(&g->world.mutex));
+  engine = __atomic_load_n(&g->scheduler, __ATOMIC_ACQUIRE);
+  if (engine == NULL) {
+    process_limit = luaSC_threadlimit();
+    if (set) {
+      if (value > process_limit)
+        status = EINVAL;
+      else
+        __atomic_store_n(&g->scheduler_thread_limit, (unsigned)value,
+                         __ATOMIC_RELEASE);
+    }
+    limit = __atomic_load_n(&g->scheduler_thread_limit, __ATOMIC_ACQUIRE);
+    if (limit == 0 || limit > process_limit)
+      limit = process_limit;
+  } else if (!__atomic_load_n(&engine->ready, __ATOMIC_ACQUIRE)) {
+    status = EBUSY;
+    limit = 0;
+  } else {
+    limit = luaSC_carrierlimit(engine);
+  }
+  check(pthread_mutex_unlock(&g->world.mutex));
+  if (engine != NULL && set && status == 0) {
+    status = luaSC_setcarrierlimit(engine, (unsigned)value, 1);
+    limit = (unsigned)value;
+  }
+  lua_unlock(L);
+  if (status == EINVAL)
+    return luaL_argerror(
+        L, 1, "outside the configured thread limit or Lua slot budget");
+  if (status != 0)
+    return luaL_error(L, "luthr scheduler is unavailable");
+  lua_pushinteger(L, limit);
+  return 1;
+}
+
+int luaSP_opentasks(lua_State *L) {
+  static const luaL_Reg functions[] = {{"snapshot", task_snapshot},
+                                       {"current", task_current},
+                                       {"thread_limit", task_thread_limit},
+                                       {NULL, NULL}};
+  luaL_newlibtable(L, functions);
+  for (const luaL_Reg *entry = functions; entry->name != NULL; ++entry) {
+    luaQ_pushmanaged(L, entry->func, 0);
+    lua_setfield(L, -2, entry->name);
+  }
+  return 1;
 }
 
 luthr_lua_runtime_status
@@ -298,13 +530,15 @@ luthr_lua_task_submit(luthr_lua_scheduler *scheduler, luthr_lua_state *thread,
     luaCP_release(scheduler->host, policy);
     lua_unlock(scheduler->host);
     release(scheduler->host, task, sizeof(*task));
+    if (status == ECANCELED)
+      return LUTHR_LUA_RUNTIME_CANCELLED;
     return status == ESHUTDOWN ? LUTHR_LUA_RUNTIME_ERR_CLOSED
            : status == LUA_TK_INVALID || status == EINVAL
                ? LUTHR_LUA_RUNTIME_ERR_ARG
                : LUTHR_LUA_RUNTIME_ERR_ALLOC;
   }
   check(pthread_mutex_lock(&scheduler->engine.mutex));
-  scheduler->handles++;
+  __atomic_fetch_add(&scheduler->handles, 1, __ATOMIC_RELAXED);
   check(pthread_mutex_unlock(&scheduler->engine.mutex));
   *out = task;
   return LUTHR_LUA_RUNTIME_OK;
@@ -380,6 +614,11 @@ static luthr_lua_task_result outcome(luthr_lua_task *task) {
   check(pthread_mutex_unlock(&world->mutex));
   return result;
 }
+luthr_lua_task *luthr_cli_group_failure(luthr_lua_scheduler *scheduler) {
+  return (luthr_lua_task *)__atomic_load_n(&scheduler->engine.cli_failure,
+                                           __ATOMIC_ACQUIRE);
+}
+
 luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
                                              luthr_lua_task_result *out) {
   if (task == NULL || out == NULL)
@@ -451,12 +690,17 @@ luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *task) {
   if (!__atomic_load_n(&task->collected, __ATOMIC_ACQUIRE))
     return LUTHR_LUA_RUNTIME_BUSY;
   scheduler = task->scheduler;
+  if (task->task.root.cli_group) {
+    LuaScheduledTask *expected = &task->task;
+    __atomic_compare_exchange_n(&scheduler->engine.cli_failure, &expected, NULL,
+                                0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  }
   lua_lock(scheduler->host);
   luaCP_release(scheduler->host, task->task.policy);
   luaM_freescheduler(scheduler->host, task, sizeof(*task));
   lua_unlock(scheduler->host);
   check(pthread_mutex_lock(&scheduler->engine.mutex));
-  scheduler->handles--;
+  __atomic_fetch_sub(&scheduler->handles, 1, __ATOMIC_RELAXED);
   check(pthread_mutex_unlock(&scheduler->engine.mutex));
   return LUTHR_LUA_RUNTIME_OK;
 }

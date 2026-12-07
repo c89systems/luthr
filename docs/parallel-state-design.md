@@ -32,10 +32,13 @@ and suspension.
 
 Carriers draw tasks from slot-local queues and steal runnable work from peers.
 Safepoints serve fairness, collector requests, cancellation, and instruction
-budgets. Park and wake operations coordinate readiness with context
-publication. A resumed task carries its state and ownership to the selected
-carrier.
+budgets. A carrier can hand its slot to another runnable task at a safepoint
+while peer carriers continue executing. Park and wake operations coordinate
+readiness with context publication. A resumed task carries its state and
+ownership to the selected carrier.
 
+The managed slot count is fixed at startup. The OS worker pool grows when
+native admission needs capacity, up to the configured worker limit.
 Native admission is bounded separately from managed slots. The runtime
 publishes the arguments and roots of an eligible C call before releasing
 managed capacity. Another carrier can then run Lua in that slot while the

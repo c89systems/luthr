@@ -14,6 +14,8 @@ enum { LUA_TASK_UNUSED, LUA_TASK_ADMITTED, LUA_TASK_RUNNING, LUA_TASK_RETURNED,
 typedef struct LuaTaskRoot {
   struct LuaTaskRoot *next;
   struct LuaTaskRoot **link;
+  struct LuaTaskRoot *seal_next;  /* pending full-GC requests, world.mutex */
+  struct LuaTaskRoot **seal_link;
   struct global_State *global;
   lua_State *thread;
   LuaExecution *execution;
@@ -22,10 +24,19 @@ typedef struct LuaTaskRoot {
   int phase;
   int status;
   int results;
+  int detached;  /* runtime-owned Lua invocation */
+  int linger;  /* use libc's shell process lifetime */
+  int cli_group;  /* belongs to the active CLI tasks.run call */
+  unsigned cleanup_cancelled;  /* world mutex; CLI group cancellation flags */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
-  int shutdown_notified;  /* world mutex; claims at most one shutdown notice */
+  int shutdown_notified;  /* world mutex; one notice for the current stop_wait */
 } LuaTaskRoot;
+
+enum {
+  LUA_TASK_CLEANUP_REQUESTED = 1,
+  LUA_TASK_CLEANUP_WAIT_CANCELLED = 2
+};
 
 l_sinline int luaTK_hasstops (lua_State *L) {
   return __atomic_load_n(&G(L)->task_stops, __ATOMIC_ACQUIRE) != 0;
@@ -55,6 +66,8 @@ l_sinline LuaTaskRoot *luaTK_pendingstop (lua_State *L) {
 ** No allocation or function/result copying is needed. */
 LUAI_FUNC int luaTK_admit (lua_State *L, LuaTaskRoot *task,
                            LuaExecution *execution);
+/* Retract an admission whose driver has never been published. */
+LUAI_FUNC void luaTK_unadmit (LuaTaskRoot *task);
 /* A registered foreign callback participates in the same cancellation/root
 ** registry, without owning the callback coroutine's resume/close interface.
 ** Begin under state ownership inside its protected invocation. End after the
@@ -82,10 +95,11 @@ LUAI_FUNC int luaTK_collect (lua_State *L, LuaTaskRoot *task,
 LUAI_FUNC int luaTK_await (lua_State *L, LuaTaskRoot *task,
                            int *status, int *results);
 /* Private feasibility boundary. Publish a record to requesters only after
-** successful admission. Requests accepted only while admitted/running;
-** repeated requests are idempotent. No state gate, allocation or native join.
+** successful admission. CLI groups can also cancel waits during cleanup.
+** Repeated requests are idempotent. No state gate, allocation or native join.
 ** Owned registered waits are notified; this never acknowledges native completion. */
 LUAI_FUNC int luaTK_requeststop (LuaTaskRoot *task);
+LUAI_FUNC void luaTK_cancelledwait (lua_State *L);
 /* Private, irreversible VM task-admission gate. Requests stop for every
 ** admitted/running task, then notifies owned waits without retaining the world
 ** mutex across resource locks. No state gate, allocation, task join, or result

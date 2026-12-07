@@ -428,6 +428,9 @@ static void shared_close_read(struct fixture *test) {
   require(sem_init(&test->resume_read, 0, 0) == 0);
   require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
           LUTHR_LUA_RUNTIME_OK);
+  /* The test parks inside a bounded read probe. Keep automatic collection
+   * from waiting for that probe while the host submits the closer. */
+  lua_gc(state, LUA_GCSTOP);
   __atomic_store_n(&test->wait_for_buffered_read, 1, __ATOMIC_RELEASE);
   require(luthr_lua_task_submit_buffer(
               scheduler, buffered ? buffered_work : read_work,
@@ -450,6 +453,7 @@ static void shared_close_read(struct fixture *test) {
   require(luthr_lua_task_wait(closer, 50, &result) ==
           LUTHR_LUA_RUNTIME_PENDING);
   require(sem_post(&test->resume_read) == 0);
+  lua_gc(state, LUA_GCRESTART);
   require(luthr_lua_task_wait(closer, 5000, &result) == LUTHR_LUA_RUNTIME_OK);
   require(result.status == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_task_collect(closer, NULL, &result) ==

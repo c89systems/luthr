@@ -20,8 +20,10 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lprocess.h"
 #include "lapi.h"
 #include "lbuiltin.h"
+#include "lcall.h"
 #include "lexec.h"
 #include "lgc.h"
 #include "llimits.h"
@@ -119,6 +121,9 @@
 #if defined(LUA_USE_POSIX)	/* { */
 
 #include <unistd.h>
+#include <limits.h>
+#include "lstate.h"
+#include "ltask.h"
 
 #define LUA_TMPNAMBUFSIZE	32
 
@@ -157,8 +162,26 @@
 static int os_execute (lua_State *L) {
   const char *cmd = luaL_optstring(L, 1, NULL);
   int stat;
+#if defined(LUA_USE_POSIX)
+  LuaCallScope scope;
+  int failure;
+  /* The native permit itself may be occupied by an unrelated shell. */
+  if (cmd != NULL && luaQ_cancelcleanupwait(L, 1)) {
+    errno = ECANCELED;
+    return luaL_execresult(L, -1);
+  }
+  luaQ_begincall(L, 0, &scope);
+  luaQ_entercall(L, &scope);
+  errno = 0;
+  if (cmd == NULL || !luaPR_execute(L, cmd, &stat))
+    stat = l_system(cmd);
+  failure = errno;
+  luaQ_leavecall(L, &scope);
+  errno = failure;
+#else
   errno = 0;
   stat = l_system(cmd);
+#endif
   if (cmd != NULL)
     return luaL_execresult(L, stat);
   else {
@@ -166,6 +189,21 @@ static int os_execute (lua_State *L) {
     return 1;
   }
 }
+
+#if defined(LUA_USE_POSIX)
+static int os_sleep (lua_State *L) {
+  lua_Integer ms = luaL_checkinteger(L, 1);
+  LuaCallScope scope;
+  int result;
+  luaL_argcheck(L, ms >= 0 && ms <= INT_MAX, 1, "invalid milliseconds");
+  if (luaQ_cancelcleanupwait(L, 0)) return 0;
+  luaQ_begincall(L, 0, &scope);
+  luaQ_entercall(L, &scope);
+  result = luaQ_sleep(L, cast_int(ms));
+  luaQ_leavecall(L, &scope);
+  return result;
+}
+#endif
 
 
 static int os_remove (lua_State *L) {
@@ -535,12 +573,29 @@ static int os_setlocale (lua_State *L) {
 
 static int os_exit (lua_State *L) {
   int status;
+  int close = lua_toboolean(L, 2);
   if (lua_isboolean(L, 1))
     status = (lua_toboolean(L, 1) ? EXIT_SUCCESS : EXIT_FAILURE);
   else
     status = (int)luaL_optinteger(L, 1, EXIT_SUCCESS);
-  if (lua_toboolean(L, 2))
+#if defined(LUA_USE_POSIX)
+  {
+    LuaExecution *execution = luaQ_current();
+    if (execution != NULL && execution->scheduler != NULL) {
+      /* Workers cannot close their scheduler. The CLI owner can close an
+      ** explicit group once it has collected all of the task handles. */
+      if (close && G(L)->cli_interrupt != NULL)
+        luaQ_requestcliexit(L, status);
+      luaPR_exit(L, status);
+    }
+  }
+  if (!close) luaPR_exit(L, status);
+#endif
+  if (close) {
+    /* Closing the VM retires this call permanently. */
+    (void)luaW_suspendapi();
     lua_close(L);
+  }
   if (L) exit(status);  /* 'if' to avoid warnings for unreachable 'return' */
   return 0;
 }
@@ -549,8 +604,9 @@ static int os_exit (lua_State *L) {
 static const luaL_Reg syslib[] = {
   {"clock",     os_clock},
   {"date",      os_date},
+#if !defined(LUA_USE_POSIX)
   {"execute",   os_execute},
-  {"exit",      os_exit},
+#endif
   {"getenv",    os_getenv},
   {"remove",    os_remove},
   {"rename",    os_rename},
@@ -573,8 +629,16 @@ LUAMOD_API int luaopen_os (lua_State *L) {
   luaH_planfields(G(L)->date_keys, G(L)->date_fields[1], LUA_DATE_FIELDS);
   lua_unlock(L);
   luaL_newlib(L, syslib);
+#if defined(LUA_USE_POSIX)
+  luaQ_pushmanaged(L, os_execute, 0);
+  lua_setfield(L, -2, "execute");
+  luaQ_pushmanaged(L, os_sleep, 0);
+  lua_setfield(L, -2, "sleep");
+#endif
   luaQ_pushmanaged(L, luaB_osdifftime, 0);
   lua_setfield(L, -2, "difftime");
+  luaQ_pushmanaged(L, os_exit, 0);
+  lua_setfield(L, -2, "exit");
   return 1;
 }
 

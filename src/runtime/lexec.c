@@ -4,11 +4,85 @@
 #include "lprefix.h"
 #include "lapi.h"
 #include "laccess.h"
+#include "lauxlib.h"
+#include "lcli.h"
 #include "lexec.h"
 #include "lscheduler.h"
 #include "lstate.h"
 #include "ltask.h"
+#include <errno.h>
 #include <stdlib.h>
+
+LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
+                                         LuthrCliInterrupt *interrupt) {
+  G(L)->cli_interrupt = interrupt;
+}
+
+LUA_API int luthr_cli_group_exit_status (lua_State *L, int *status) {
+  global_State *g = G(L);
+  int requested = 0;
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  g->cli_group_active = (status == NULL);
+  if (status != NULL && g->cli_exit_requested) {
+    *status = g->cli_exit_status;
+    requested = 1;
+  }
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  return requested;
+}
+
+void luaQ_requestcliexit (lua_State *L, int status) {
+  global_State *g = G(L);
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  if (!g->cli_group_active) {
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+    return;
+  }
+  if (!g->cli_exit_requested) {
+    g->cli_exit_status = status;
+    g->cli_exit_requested = 1;
+  }
+  __atomic_store_n(&g->task_vm_closing, 1, __ATOMIC_RELEASE);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaTK_shutdown(g);
+  lua_lock(L);
+  if (luaTK_pendingstop(L) != NULL) luaTK_throwstop(L);
+  lua_unlock(L);
+  luaL_error(L, "VM exit requested");
+}
+
+int luaQ_initmonotoniccond (pthread_cond_t *condition) {
+#if defined(__APPLE__)
+  return pthread_cond_init(condition, NULL);
+#else
+  pthread_condattr_t attributes;
+  int status = pthread_condattr_init(&attributes);
+  if (status == 0) {
+    status = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+    if (status == 0) status = pthread_cond_init(condition, &attributes);
+    luaX_checksync(pthread_condattr_destroy(&attributes));
+  }
+  return status;
+#endif
+}
+
+#if defined(__APPLE__)
+int luaQ_timedwait (pthread_cond_t *condition, pthread_mutex_t *mutex,
+                    const struct timespec *deadline) {
+  struct timespec now, remaining;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno;
+  if (deadline->tv_sec < now.tv_sec ||
+      (deadline->tv_sec == now.tv_sec && deadline->tv_nsec <= now.tv_nsec))
+    return ETIMEDOUT;
+  remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+  remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+  if (remaining.tv_nsec < 0) {
+    remaining.tv_sec--;
+    remaining.tv_nsec += 1000000000;
+  }
+  return pthread_cond_timedwait_relative_np(condition, mutex, &remaining);
+}
+#endif
 
 LuaExecution *luaQ_current (void) {
   return luaE_getnativestackcontext()->execution;
@@ -234,6 +308,63 @@ static void unlinkwaiter (LuaWaiter *waiter) {
   }
 }
 
+static int hostinterrupted (lua_State *L) {
+  const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
+  return __atomic_load_n(&interrupt->requested, __ATOMIC_ACQUIRE) != 0 &&
+         lua_gethook(mainthread(G(L))) == interrupt->hook;
+}
+
+void luaQ_cliinterrupt (lua_State *L) {
+  luthr_cli_take_interrupt(G(L)->cli_interrupt);
+  lua_sethook(mainthread(G(L)), NULL, 0, 0);
+  luaL_error(L, "interrupted!");
+  abort();
+}
+
+static void addmilliseconds (struct timespec *time, int milliseconds) {
+  time->tv_sec += milliseconds / 1000;
+  time->tv_nsec += (milliseconds % 1000) * 1000000;
+  if (time->tv_nsec >= 1000000000) {
+    time->tv_sec++;
+    time->tv_nsec -= 1000000000;
+  }
+}
+
+static int waitdeadline (pthread_mutex_t *mutex, pthread_cond_t *changed,
+                         LuaWaiter *waiter, const struct timespec *deadline) {
+  int status = luaQ_timedwait(changed, mutex, deadline);
+  unlinkwaiter(waiter);
+  return status;
+}
+
+/* A signal handler cannot notify a pthread condition. While the CLI is
+** parked, periodically check the same interrupt used by its Lua hook. */
+static int waitcli (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                    LuaWaiter **waiters, const struct timespec *limit,
+                    int *status) {
+  struct timespec tick;
+  const struct timespec *deadline = &tick;
+  LuaWaiter waiter;
+  if (hostinterrupted(L)) return 1;
+  if (clock_gettime(CLOCK_MONOTONIC, &tick) != 0) luaX_checksync(errno);
+  addmilliseconds(&tick, 50);
+  if (limit != NULL && (limit->tv_sec < tick.tv_sec ||
+      (limit->tv_sec == tick.tv_sec && limit->tv_nsec <= tick.tv_nsec)))
+    deadline = limit;
+  linkwaiter(&waiter, NULL, waiters, NULL);
+  *status = waitdeadline(mutex, changed, &waiter, deadline);
+  if (*status == ETIMEDOUT && deadline != limit) *status = 0;
+  return hostinterrupted(L);
+}
+
+int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                  LuaWaiter **waiters) {
+  int status = 0;
+  int interrupted = waitcli(L, mutex, changed, waiters, NULL, &status);
+  luaX_checksync(status);
+  return interrupted;
+}
+
 static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter *waiter) {
   LuaExecution *execution = luaQ_current();
@@ -281,13 +412,42 @@ void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mute
   unlinkwaiter(&waiter);
 }
 
-static int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
-                     LuaWaiter **waiters, LuaWaitQueue *queue) {
+/* Called under the world mutex before releasing a cancelled wait. */
+l_sinline int cleanupcancelled (LuaTaskRoot *task, int cleanup, int channel) {
+  /* A failed CLI task must release its native permit before joining peers. */
+  if (!channel)
+    return cleanup && ((task->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED) ||
+                       task->phase == LUA_TASK_FINISHING);
+  return (task->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED) ||
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+}
+
+int luaQ_cancelcleanupwait (lua_State *L, int record) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task;
+  LuaWorld *world;
+  int cancelled;
+  if (execution == NULL) return 0;
+  task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  if (task == NULL || task->global != G(L) || !task->cli_group) return 0;
+  world = &task->global->world;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  cancelled = cleanupcancelled(task, 1, 0);
+  if (cancelled && record)
+    task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  return cancelled;
+}
+
+l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                       LuaWaiter **waiters, LuaWaitQueue *queue,
+                       const struct timespec *deadline, int *status,
+                       int channel) {
   LuaExecution *execution = luaQ_current();
   LuaTaskRoot *task;
   LuaWorld *world;
   LuaStopWait wait;
-  int same, eligible, stopped;
+  int same, eligible, cleanup, stopped, closed;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
@@ -301,24 +461,32 @@ static int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *chang
       execution->protected == NULL && execution->native_depth == 0 &&
       execution->managed_depth == 0 &&
       luaE_getnativestackcontext()->coroutine_scopes == NULL));
-  if (!eligible) {
+  cleanup = channel || (deadline != NULL && task->cli_group);
+  if (!eligible && !cleanup) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     goto ordinary;
   }
-  if (__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE)) {
+  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  closed = cleanupcancelled(task, cleanup, channel);
+  if (stopped || closed) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    return 1;
+    return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
   }
   lua_assert(task->stop_wait == NULL);
   wait.mutex = mutex;
   wait.changed = changed;
   wait.observers = 0;
+  wait.close_only = !eligible;
+  task->shutdown_notified = 0;
   task->stop_wait = &wait;
   linkwaiter(&wait.waiter,
-    execution->wait != NULL && execution->wake != NULL ? execution : NULL,
+    deadline == NULL && execution->wait != NULL && execution->wake != NULL
+      ? execution : NULL,
     waiters, queue);
   if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  waitregistered(L, mutex, changed, &wait.waiter);
+  if (deadline != NULL)
+    *status = waitdeadline(mutex, changed, &wait.waiter, deadline);
+  else waitregistered(L, mutex, changed, &wait.waiter);
   if (!same) luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(task->stop_wait == &wait);
   task->stop_wait = NULL;
@@ -331,14 +499,23 @@ static int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *chang
   ** resource lease remains live until the last borrower has retired. */
   while (wait.observers != 0)
     luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
-  stopped = __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  closed = cleanupcancelled(task, cleanup, channel);
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_lock(mutex));
   }
-  return stopped;
+  if (stopped) return LUA_CHANNEL_STOPPED;
+  return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
  ordinary:
-  if (queue == NULL)
+  if (channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE))
+    return LUA_CHANNEL_CANCELLED;
+  if (deadline != NULL) {
+    LuaWaiter waiter;
+    linkwaiter(&waiter, NULL, waiters, NULL);
+    *status = waitdeadline(mutex, changed, &waiter, deadline);
+  }
+  else if (queue == NULL)
     luaQ_wait(L, mutex, changed, waiters);
   else {
     LuaWaiter waiter;
@@ -350,11 +527,46 @@ static int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *chang
 
 int luaQ_waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                     LuaWaiter **waiters) {
-  return waitstop(L, mutex, changed, waiters, NULL);
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 0);
 }
 
 int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
-  return waitstop(L, mutex, NULL, &queue->head, queue);
+  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 0);
+}
+
+int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
+                      pthread_cond_t *changed, LuaWaiter **waiters) {
+  /* Close handlers must be able to leave a wait without another injected
+  ** task stop interrupting the rest of the unwind. */
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1);
+}
+
+int luaQ_sleep (lua_State *L, int milliseconds) {
+  LuaWorld *world = &G(L)->world;
+  int cli = G(L)->cli_interrupt != NULL && luaQ_current() == NULL;
+  struct timespec deadline;
+  int stopped = 0, status = 0;
+  if (milliseconds == 0) return 0;
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+    return luaL_error(L, "cannot read the clock");
+  addmilliseconds(&deadline, milliseconds);
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  while (status == 0 && !stopped && !G(L)->task_admission_closed) {
+    if (cli)
+      stopped = waitcli(L, &world->mutex, &world->changed, &world->waiters,
+                        &deadline, &status);
+    else
+      stopped = waitstop(L, &world->mutex, &world->changed, &world->waiters,
+                         NULL, &deadline, &status, 0);
+  }
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  if (stopped == LUA_CHANNEL_STOPPED) {
+    if (cli) luaQ_cliinterrupt(L);
+    lua_lock(L);
+    luaTK_throwstop(L);
+  }
+  if (status != 0 && status != ETIMEDOUT) return luaL_error(L, "sleep failed");
+  return 0;
 }
 
 void luaQ_takewaiter (LuaWaiter *waiter) {
@@ -387,7 +599,7 @@ void luaQ_interrupt (LuaStopWait *wait) {
   luaX_checksync(pthread_mutex_unlock(wait->mutex));
 }
 
-void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
+static void wake (pthread_cond_t *changed, LuaWaiter **waiters, int closed) {
   LuaWaiter *waiter = *waiters;
   if (waiter == NULL) return;
   *waiters = NULL;
@@ -397,7 +609,7 @@ void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
     if (next != NULL && waiter->execution != NULL && next->execution != NULL &&
         waiter->execution->scheduler != NULL &&
         waiter->execution->scheduler == next->execution->scheduler) {
-      waiter = luaSC_wakewaiters(waiter);
+      waiter = luaSC_wakewaiters(waiter, closed);
       continue;
     }
     waiter->link = NULL;
@@ -405,4 +617,12 @@ void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
       waiter->execution->wake(waiter->execution, waiter);
     waiter = next;
   }
+}
+
+void luaQ_wake (pthread_cond_t *changed, LuaWaiter **waiters) {
+  wake(changed, waiters, 0);
+}
+
+void luaQ_wakeclosed (pthread_cond_t *changed, LuaWaiter **waiters) {
+  wake(changed, waiters, 1);
 }

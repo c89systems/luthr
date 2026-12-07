@@ -14,9 +14,20 @@
 
 int main(int argc, char **argv) {
   struct bench_capacity capacity;
+  struct bench_capacity wide = {.cpus = 128, .cores = 32};
   cpu_set_t original, selected;
   unsigned original_count;
   require(argc == 6);
+  require(luthr_capacity_slots(&wide) == 32);
+  wide.status = BENCH_QUOTA_LIMITED;
+  wide.quota_us = 100000;
+  wide.period_us = 100000;
+  require(luthr_capacity_slots(&wide) == 1);
+  wide.quota_us = 275000;
+  require(luthr_capacity_slots(&wide) == 3);
+  wide.status = BENCH_QUOTA_UNKNOWN;
+  wide.cores = 0;
+  require(luthr_capacity_slots(&wide) == 128);
   require(bench_capacity_read(&capacity, argv[1], argv[2]) == 0);
   require(strcmp(bench_quota_name(capacity.status), argv[3]) == 0);
   original = capacity.affinity;
@@ -39,6 +50,7 @@ int main(int argc, char **argv) {
   require(sched_setaffinity(0, sizeof(selected), &selected) == 0);
   require(bench_capacity_read(&capacity, argv[1], argv[2]) == 0);
   require(capacity.cpus == 1 && CPU_COUNT(&capacity.affinity) == 1);
+  require(luthr_capacity_slots(&capacity) == 1);
   require(capacity.effective_milli <= 1000);
   require(strcmp(bench_quota_name(capacity.status), argv[3]) == 0);
   require(sched_setaffinity(0, sizeof(original), &original) == 0);

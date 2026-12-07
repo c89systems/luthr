@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define require(c)                                                             \
   do {                                                                         \
@@ -31,6 +32,7 @@ struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   unsigned entered, release;
+  luthr_lua_runtime_status warning_trace_status;
   size_t live, allocations;
   unsigned failing, failed;
   size_t fail_size;
@@ -412,6 +414,99 @@ static void traces(struct fixture *f, int blocked) {
   finish(f);
 }
 
+static void revoked_default_trace(struct fixture *f) {
+  unsigned prior;
+  init(f, 0);
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[0]) == LUTHR_LUA_RUNTIME_OK);
+  execute(f, "trace_done=coroutine.channel(1); coroutine.spawn(function()\n"
+             "block()\n"
+             "local n=0\n"
+             "for i=1,100 do n=n+i end\n"
+             "trace_done:send(n)\n"
+             "end)");
+  submit(f, 0, "block()\nlocal n=0\nfor i=1,100 do n=n+i end\nreturn n", NULL);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  prior = f->contexts[0].traces;
+  require(prior >= 2);
+  unlock(f);
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[1]) == LUTHR_LUA_RUNTIME_OK);
+  release_block(f);
+  execute(f, "assert(trace_done:recv()==5050)");
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+  lock(f);
+  require(f->contexts[1].traces == 0);
+  unlock(f);
+  submit(f, 0, "return 42", NULL);
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+  require(f->contexts[1].traces > 0);
+  require(luthr_lua_scheduler_release_to_vm(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
+  finish(f);
+  require(f->contexts[0].traces == prior);
+}
+
+static void *release_delayed(void *data) {
+  const struct timespec interval = {0, 100000000};
+  nanosleep(&interval, NULL);
+  release_block(data);
+  return NULL;
+}
+
+static void active_default_trace(struct fixture *f) {
+  pthread_t thread;
+  init(f, 0);
+  f->contexts[0].block = 1;
+  require(luthr_lua_runtime_set_trace_callback(
+              f->runtime, trace, &f->contexts[0]) == LUTHR_LUA_RUNTIME_OK);
+  submit(f, 0, "local n=0\nfor i=1,100 do n=n+i end\nreturn n", NULL);
+  entered(f);
+  require(pthread_create(&thread, NULL, release_delayed, f) == 0);
+  require(luthr_lua_runtime_set_trace_callback(f->runtime, NULL, NULL) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lock(f);
+  require(f->release);
+  unlock(f);
+  require(pthread_join(thread, NULL) == 0);
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  require(f->contexts[0].traces == 1);
+  discard(f, 0);
+  finish(f);
+}
+
+static void warning_set_trace(void *data, const char *message, int more) {
+  struct fixture *f = data;
+  require(strcmp(message, "from a detached task") == 0 && !more);
+  f->warning_trace_status =
+      luthr_lua_runtime_set_trace_callback(f->runtime, NULL, NULL);
+}
+
+static void detached_warning_trace(struct fixture *f) {
+  const unsigned char code[] =
+      "warning_ready=coroutine.channel(1); warning_done=coroutine.channel(1);"
+      "coroutine.spawn(function()"
+      "  warning_ready:recv(); warn('from a detached task');"
+      "  warning_done:send(true)"
+      "end)";
+  init(f, 0);
+  luthr_lua_runtime_set_warning_callback(f->runtime, warning_set_trace, f);
+  require(luthr_lua_runtime_run_buffer(f->runtime, code, sizeof(code) - 1,
+                                       "=detached-warning", 0, NULL,
+                                       0) == LUTHR_LUA_RUNTIME_OK);
+  execute(f, "warning_ready:send(true); assert(warning_done:recv())");
+  require(f->warning_trace_status == LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_release_to_vm(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
+  finish(f);
+}
+
 static void defaults(struct fixture *f) {
   init(f, 0);
   require(luthr_lua_runtime_set_instruction_limit(f->runtime, 800) ==
@@ -463,6 +558,27 @@ static void scheduler_replacement(struct fixture *f) {
   require(luthr_lua_scheduler_new(f->state, NULL, &f->scheduler) ==
           LUTHR_LUA_RUNTIME_ERR_STATE);
   require(f->scheduler == NULL && f->failing == 1);
+  finish(f);
+}
+
+static void detached_shutdown(struct fixture *f) {
+  luthr_lua_runtime_status status;
+  const struct timespec interval = {0, 1000000};
+  unsigned attempts = 0;
+  init(f, 0);
+  execute(f, "coroutine.spawn(block)");
+  entered(f);
+  require(luthr_lua_scheduler_shutdown(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_BUSY);
+  release_block(f);
+  do {
+    status = luthr_lua_scheduler_free(f->scheduler);
+    if (status == LUTHR_LUA_RUNTIME_BUSY)
+      nanosleep(&interval, NULL);
+  } while (status == LUTHR_LUA_RUNTIME_BUSY && ++attempts < 5000);
+  require(status == LUTHR_LUA_RUNTIME_OK);
+  f->scheduler = NULL;
   finish(f);
 }
 static void nested_test(struct fixture *f) {
@@ -822,6 +938,102 @@ static void independent_native_limits(struct fixture *f) {
   }
 }
 
+static void thread_limit(struct fixture *f) {
+  luthr_lua_scheduler_stats stats;
+  luthr_lua_task_result result;
+  const struct timespec delay = {0, 1000000};
+  unsigned i;
+  init(f, 0);
+  execute(f, "tasks = require('luthr.tasks')");
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 2) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 5) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 3) ==
+          LUTHR_LUA_RUNTIME_OK);
+  submit(f, 0, "return block()", NULL);
+  submit(f, 1, "return block()", NULL);
+  lock(f);
+  while (f->entered == 0)
+    change(f);
+  unlock(f);
+  require(luthr_lua_task_wait(f->tasks[1], 20, &result) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  lock(f);
+  require(f->entered == 1);
+  unlock(f);
+  submit(f, 2,
+         "assert(tasks.thread_limit() == 3); "
+         "assert(tasks.thread_limit(4) == 4)",
+         NULL);
+  (void)await(f, 2, LUTHR_LUA_RUNTIME_OK);
+  discard(f, 2);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  unlock(f);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 3) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(stats.carrier_limit == 3 && stats.native_limit == 1 &&
+          stats.native_active == 2);
+  require(luthr_lua_process_set_thread_limit(3) == LUTHR_LUA_RUNTIME_BUSY);
+  release_block(f);
+  for (i = 0; i < 2; i++) {
+    (void)await(f, i, LUTHR_LUA_RUNTIME_OK);
+    discard(f, i);
+  }
+  /* The process budget is released only after the surplus pthread joins. */
+  for (i = 0; i < 2000; i++) {
+    luthr_lua_runtime_status status = luthr_lua_process_set_thread_limit(3);
+    if (status == LUTHR_LUA_RUNTIME_OK)
+      break;
+    require(status == LUTHR_LUA_RUNTIME_BUSY);
+    nanosleep(&delay, NULL);
+  }
+  require(i < 2000);
+  require(luthr_lua_process_set_thread_limit(4) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 4) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lock(f);
+  f->entered = f->release = 0;
+  unlock(f);
+  submit(f, 0, "return block()", NULL);
+  submit(f, 1, "return block()", NULL);
+  lock(f);
+  while (f->entered < 2)
+    change(f);
+  unlock(f);
+  release_block(f);
+  for (i = 0; i < 2; i++) {
+    (void)await(f, i, LUTHR_LUA_RUNTIME_OK);
+    discard(f, i);
+  }
+  finish(f);
+}
+
+static void process_thread_limit(struct fixture *f) {
+  luthr_lua_runtime *runtime;
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_scheduler_config config = {0};
+  require(luthr_lua_process_thread_limit() == 10000);
+  require(luthr_lua_process_set_thread_limit(1) == LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_process_set_thread_limit(4) == LUTHR_LUA_RUNTIME_OK);
+  init(f, 0);
+  require(luthr_lua_runtime_new(&runtime) == LUTHR_LUA_RUNTIME_OK);
+  config.parallelism = 1;
+  config.carrier_limit = 2;
+  require(luthr_lua_scheduler_new(luthr_lua_runtime_state(runtime), &config,
+                                  &scheduler) == LUTHR_LUA_RUNTIME_ERR_ALLOC);
+  require(scheduler == NULL);
+  finish(f);
+  require(luthr_lua_scheduler_new(luthr_lua_runtime_state(runtime), &config,
+                                  &scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_runtime_free(runtime);
+}
+
 static void load_error(struct fixture *f) {
   int i;
   init(f, 0);
@@ -977,12 +1189,20 @@ int main(int argc, char **argv) {
     traces(f, 0);
   else if (strcmp(argv[1], "blocked_trace") == 0)
     traces(f, 1);
+  else if (strcmp(argv[1], "revoked_default_trace") == 0)
+    revoked_default_trace(f);
+  else if (strcmp(argv[1], "active_default_trace") == 0)
+    active_default_trace(f);
+  else if (strcmp(argv[1], "detached_warning_trace") == 0)
+    detached_warning_trace(f);
   else if (strcmp(argv[1], "defaults") == 0)
     defaults(f);
   else if (strcmp(argv[1], "nested") == 0)
     nested_test(f);
   else if (strcmp(argv[1], "shutdown") == 0)
     shutdown_test(f);
+  else if (strcmp(argv[1], "detached_shutdown") == 0)
+    detached_shutdown(f);
   else if (strcmp(argv[1], "replacement") == 0)
     scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)
@@ -1009,6 +1229,10 @@ int main(int argc, char **argv) {
     automatic(f);
   else if (strcmp(argv[1], "independent_native_limits") == 0)
     independent_native_limits(f);
+  else if (strcmp(argv[1], "thread_limit") == 0)
+    thread_limit(f);
+  else if (strcmp(argv[1], "process_thread_limit") == 0)
+    process_thread_limit(f);
   else if (strcmp(argv[1], "load_error") == 0)
     load_error(f);
   else if (strcmp(argv[1], "preload_registration") == 0)

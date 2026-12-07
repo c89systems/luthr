@@ -17,16 +17,18 @@ typedef struct luthr_lua_callback luthr_lua_callback;
 /* Carrier affinity for a native resource or activation. */
 typedef struct luthr_lua_carrier_pin luthr_lua_carrier_pin;
 
-/* Zero fields select automatic sizing. Explicit carrier limits must cover
- * parallelism plus native_limit. Provider callback threads are host-owned;
+/* Zero fields select automatic sizing. The carrier ceiling must cover
+ * parallelism plus native_limit. Workers start as needed, within the shared
+ * process worker budget. Provider callback threads are host-owned;
  * callback_limit separately bounds their admitted entries. */
 typedef struct luthr_lua_scheduler_config {
-  /* Managed execution slots. Zero uses detected CPU capacity, capped at eight.
-   */
+  /* Managed execution slots. Zero uses visible cores and the CPU quota. */
   unsigned parallelism;
-  /* Total carriers. Zero uses parallelism plus native_limit. */
+  /* Carrier ceiling. Zero uses the process limit or, with an explicit
+   * native_limit, parallelism plus native_limit. */
   unsigned carrier_limit;
-  /* Concurrent native calls. Zero uses the selected parallelism. */
+  /* Concurrent native calls. Zero uses the carrier ceiling minus parallelism.
+   */
   unsigned native_limit;
   /* Concurrent outer entries from provider threads. Zero uses parallelism. */
   unsigned callback_limit;
@@ -35,7 +37,8 @@ typedef struct luthr_lua_scheduler_config {
 } luthr_lua_scheduler_config;
 
 /* NULL options snapshot the owning facade's defaults, or unrestricted defaults
- * for a raw Lua VM. A supplied record is copied: zero disables instruction
+ * for a raw Lua VM. Replacing the facade observer revokes inherited tracing.
+ * A supplied record is copied: zero disables instruction
  * limits, NULL disables tracing. Contexts remain caller-owned until completion.
  * The budget follows nested coroutines/callbacks and never resets on a yield.
  */
@@ -69,8 +72,9 @@ typedef struct luthr_lua_scheduler_stats {
   unsigned long quota_milli_cpus;
 } luthr_lua_scheduler_stats;
 
-/* Create the scheduler for the supplied state's VM. NULL config selects the
- * automatic defaults. A VM can have one scheduler at a time.
+/* Acquire the scheduler for the supplied state's VM. A compatible runtime-owned
+ * scheduler transfers to the host. Otherwise NULL config selects automatic
+ * defaults for a new scheduler. A VM can have one scheduler at a time.
  *
  * Call from the host, outside Lua execution. Serialize scheduler creation,
  * stack preparation, and collection on the same receiver. Poll, wait, and
@@ -82,8 +86,15 @@ luthr_lua_scheduler_new(luthr_lua_state *, const luthr_lua_scheduler_config *,
                         luthr_lua_scheduler **);
 
 /* Free a quiescent scheduler and close its completion descriptor. BUSY
- * leaves it live while task handles, registrations, or active work remain. */
+ * leaves the scheduler live while host handles, registrations, or detached
+ * work remain. Retry after the work retires. */
 luthr_lua_runtime_status luthr_lua_scheduler_free(luthr_lua_scheduler *);
+
+/* Relinquish this scheduler to its VM. Host handles and registrations must
+ * already be retired. Detached Lua work keeps running until VM shutdown.
+ * Success invalidates the borrowed host pointer. */
+luthr_lua_runtime_status
+luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *);
 
 /* Permanently close task admission for the VM and request cancellation.
  * PENDING means work must still retire. The host can wait and collect before
@@ -95,6 +106,18 @@ luthr_lua_runtime_status luthr_lua_scheduler_shutdown(luthr_lua_scheduler *);
 luthr_lua_runtime_status
 luthr_lua_scheduler_snapshot(luthr_lua_scheduler *,
                              luthr_lua_scheduler_stats *);
+
+/* Access the shared budget for Luthr-owned workers. The default is 10000.
+ * The setter returns BUSY if reservations already exceed the requested limit.
+ * The main application thread and foreign callback threads are host-owned. */
+unsigned luthr_lua_process_thread_limit(void);
+luthr_lua_runtime_status luthr_lua_process_set_thread_limit(unsigned);
+
+/* Set an engine's worker limit within its configured ceiling, reserving at
+ * least one worker beyond its Lua slots. Lowering the limit retires surplus
+ * workers as they become idle. Native frames and pins keep their workers. */
+luthr_lua_runtime_status
+luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *, unsigned);
 
 /* Borrow the nonblocking completion descriptor for readability polling.
  * Returns -1 for a NULL scheduler. The scheduler owns and closes it. */

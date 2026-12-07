@@ -55,7 +55,7 @@ make test CONFIG=release
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl CONFIG=release
-make install TARGET=arm64-apple-darwin CONFIG=release
+make stage-install TARGET=arm64-apple-darwin CONFIG=release
 
 make format-check
 make memcheck
@@ -73,13 +73,12 @@ make test TARGET=aarch64-linux-gnu CONFIG=release \
 
 Use `qemu-arm` for ARMhf. The lifecycle toolchain resolver reports the
 sysroot on its `sysroot=` line. Apple Silicon correctness and performance
-checks run natively in the dedicated GitHub Actions workflow.
+checks can run on a Mac or through the GitHub Actions diagnostics workflow.
 
 `make unit` builds the affected products and runs a short, non-exhaustive unit
 selection. `make test` builds and runs the selected target's CTest suite.
-Cleanup scope, version resolution, and toolchain selection are checked once in
-the native x86_64 GNU Debug suite. Select an existing test directly for a focused
-check:
+The native x86_64 GNU Debug suite also checks version resolution. Select an
+existing test directly for a focused check:
 
 ```sh
 ctest --test-dir build/debug -R '^public_tasks_' \
@@ -110,6 +109,14 @@ fixture adjustments for both runtimes. The suite exercises CLI, native modules,
 and I/O, and the portable locale test compares actual libc behavior.
 [Source provenance and fixture adjustments](lua-source.md#official-compatibility-inputs)
 
+To run the optional Stack Six TCP demo check, install LuaSocket for both test
+interpreters, build the native Debug configuration, and select its CTest label.
+
+```sh
+ctest --test-dir build/debug -L '^demo_network$' \
+  --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+```
+
 GNU Debug test processes use 128 KiB default worker stacks with guards and the
 glibc stack cache disabled. Explicit stack requests and main-thread limits are
 preserved. Native tests verify guard faults. QEMU user mode verifies worker
@@ -130,6 +137,7 @@ make benchmark
 make benchmark-parallel
 make benchmark-scheduler
 make benchmark-gc
+make benchmark-scale
 make test CONFIG=release
 ```
 
@@ -148,6 +156,24 @@ work, completion latency, carrier limits and allocator/RSS observations.
 Drivers validate results and retain raw samples and summaries under
 `benchmarks/` inside the build directory. Interpret results with the recorded
 affinity, CPU quota, and configuration.
+
+`make benchmark-scale` sweeps Lua slots up to the process's detected CPU capacity
+with fixed work per trial. It reports the smallest width within 5% of the fastest
+tested result for CPU, allocation, and shared-table workloads in both collectors.
+The allocation sweep includes an automatic-GC-stopped control and, where linker
+probes are available, collector and coordination timings from a separate build.
+The task and coroutine sweeps measure batch throughput, latency, and memory as
+the population grows. The native sweep holds opaque C calls simultaneously,
+checks that Lua can run while the calls are held, and verifies that the worker
+threads exit on shutdown.
+
+Override the sweep endpoints with `LUTHR_SCALE_SLOTS` (up to 998),
+`LUTHR_SCALE_TASKS` (default 8192), `LUTHR_SCALE_COROUTINES` (default 16384), and
+`LUTHR_SCALE_THREADS` (default 256, maximum 10,000 total OS threads in the process).
+Slot widths beyond detected capacity test oversubscription. Results under
+`benchmarks/scale/` include `knees.csv`, `scaling.csv`, `threads.jsonl`, and raw
+samples. Workload throughput includes host submission, completion, and final
+collection. Execution and cleanup times are reported separately.
 
 `PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
 use paired wall-time samples with incremental and generational GC. The
@@ -175,11 +201,28 @@ overhead; neither timing breakdown nor collector choice alone proves causality.
 ## SDK installation
 
 ```sh
-make install CONFIG=release
-make install TARGET=x86_64-linux-musl CONFIG=release
+make install
+make install PREFIX=/opt/luthr
+make install DESTDIR="$PWD/build/install-check" PREFIX=/usr/local
+make stage-install TARGET=x86_64-linux-musl CONFIG=release
 ```
 
-SDKs are staged under `build/install/<target>/<config>/`. Each contains static/shared
+`make install` builds the host Release SDK and installs under `~/.local` for
+regular users and `/usr/local` for root. `CONFIG`, `PREFIX`, and `DESTDIR`
+select the build configuration, install prefix, and optional staging root.
+Use `BINDIR`, `LIBDIR`, `INCLUDEDIR`, and `DATADIR` for directories inside
+the prefix. Their defaults are `bin`, `lib`, `include`, and `share`.
+Local installs build under `build/local-install/` and preserve the test configuration.
+
+Linux installs use the pinned Bootlin collection for the host ABI.
+Provision it with `make prepare TARGET=<host-target>`. `make install TARGET=native`
+also prefers the pin and uses `${CC:-cc}` on Linux hosts that cannot run the
+pinned tools or their SDK. Linux installs check the interpreter and compiler
+against the host libc before writing the destination. Apple Silicon uses the
+active macOS SDK. The host needs a Luthr runtime backend.
+
+`make stage-install` builds a selected target SDK and stages it under
+`build/install/<target>/<config>/`. Each SDK contains static/shared
 libraries, native and C89 headers, the interpreter/compiler, CMake/pkg-config
 metadata, documentation and license notices. Installed consumers use a matching
 target toolchain and libc. See the root [README](../README.md#embed-luthr) for
@@ -198,7 +241,7 @@ cover the installed tools and the checks for shipped artifacts.
 ## Binary packages
 
 ```sh
-make package TARGET=x86_64-linux-gnu CANDIDATE_VERSION=0.0.1
+make package TARGET=x86_64-linux-gnu CANDIDATE_VERSION=0.0.2
 ```
 
 `make package` produces `luthr-<version>-<target>.tar.gz` and its SHA-256
@@ -213,18 +256,17 @@ uses `TEST_RUNNER` when set, or selects QEMU for ARM. Apple Silicon packages
 built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
 floor, and consumer link checks. Consumer execution requires a macOS host.
 
-Run `make release-matrix CANDIDATE_VERSION=0.0.1` to exercise the seven-target
+Run `make release-matrix CANDIDATE_VERSION=0.0.2` to exercise the seven-target
 matrix locally. It runs the x86_64 Release suites with performance gates, ARM
 unit and end-to-end smoke tests under QEMU, and extracted SDK verification.
 The binary manifest lands in `build/packages/`.
-`make package-verify CANDIDATE_VERSION=0.0.1` rechecks that inventory.
+`make package-verify CANDIDATE_VERSION=0.0.2` rechecks that inventory.
 `make prerelease` adds formatting and native Debug tests.
 `make prerelease-hardening` runs native x86_64 GNU memory and race checks and
 the full ARM suites with performance benchmarks under QEMU.
-The **Full runtime diagnostics** workflow runs correctness checks and upstream
-Lua performance gates on Linux and Apple Silicon for development. It supports
-authorized pushes to `feature/luthr` and manual dispatch once its workflow file
-exists on the default branch. Release verification uses the local matrix,
+The **Apple Silicon diagnostics** workflow runs native correctness, extracted
+SDK checks, and upstream Lua performance checks on branch pushes and manual
+dispatch. Linux diagnostics and release verification use the local matrix,
 including osxcross for the Darwin package.
 
 `make release` runs the clean local release gate on the x86_64 Linux

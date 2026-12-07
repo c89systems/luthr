@@ -4,13 +4,14 @@
 #include <laccess.h>
 #include <lauxlib.h>
 #include <lcallback.h>
+#include <lcli.h>
 #include <ldo.h>
 #include <lgc.h>
 #include <lpipe.h>
 #include <ltable.h>
 #include <ltask.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
+#include <luthr/tasks.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -3293,12 +3294,84 @@ static int exercise_affinity(const char *name) {
   free(pool);
   return 0;
 }
+static void interrupt_hook(lua_State *thread, lua_Debug *frame) {
+  (void)thread;
+  (void)frame;
+}
+
+static void check_interrupt_hook(lua_State *L) {
+  LuthrCliInterrupt interrupt = {1, interrupt_hook};
+  lua_State *child;
+  luthr_cli_set_interrupt_state(L, &interrupt);
+  lua_sethook(L, interrupt_hook, LUA_MASKCOUNT, 1);
+  child = lua_newthread(L);
+  require(lua_gethook(child) == NULL && lua_gethook(L) == interrupt_hook);
+  lua_pop(L, 1);
+  luthr_cli_set_interrupt_state(L, NULL);
+  child = lua_newthread(L);
+  require(lua_gethook(child) == interrupt_hook && lua_gethookcount(child) == 1);
+  lua_pop(L, 1);
+  lua_sethook(L, NULL, 0, 0);
+}
+
+static int exercise_cli_group(void) {
+  static const unsigned char failure[] = "error('group failure', 0)";
+  static const unsigned char success[] = "return 42";
+  luthr_lua_runtime *runtime;
+  luthr_lua_scheduler_config config = {.parallelism = 1};
+  luthr_lua_scheduler_stats stats = {0};
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_task *first, *late;
+  luthr_lua_task_result result;
+  const char *message;
+  lua_State *L;
+  int exit_status;
+
+  check(luthr_lua_runtime_new(&runtime));
+  check(luthr_lua_runtime_openlibs(runtime));
+  L = luthr_lua_runtime_state(runtime);
+  check_interrupt_hook(L);
+  check(luthr_lua_scheduler_new(L, &config, &scheduler));
+  luthr_cli_group_exit_status(L, NULL);
+  check(luthr_lua_task_submit_buffer(scheduler, failure, sizeof(failure) - 1,
+                                     NULL, NULL, &first));
+  check(luthr_lua_task_wait(first, 2000, &result));
+  require(luthr_cli_group_failure(scheduler) == first);
+  require(luthr_lua_task_submit_buffer(scheduler, success, sizeof(success) - 1,
+                                       NULL, NULL,
+                                       &late) == LUTHR_LUA_RUNTIME_CANCELLED);
+  require(late == NULL);
+  check(luthr_lua_scheduler_snapshot(scheduler, &stats));
+  require(stats.tasks == 1 && stats.finished == 1);
+  check(luthr_lua_task_collect(first, L, &result));
+  message = lua_tostring(L, -1);
+  require(message != NULL && strcmp(message, "group failure") == 0);
+  lua_pop(L, 1);
+  check(luthr_lua_task_free(first));
+  luthr_cli_group_exit_status(L, &exit_status);
+
+  luthr_cli_group_exit_status(L, NULL);
+  check(luthr_lua_task_submit_buffer(scheduler, success, sizeof(success) - 1,
+                                     NULL, NULL, &late));
+  check(luthr_lua_task_wait(late, 2000, &result));
+  check(luthr_lua_task_collect(late, L, &result));
+  require(result.status == LUTHR_LUA_RUNTIME_OK && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  check(luthr_lua_task_free(late));
+  luthr_cli_group_exit_status(L, &exit_status);
+  check(luthr_lua_scheduler_free(scheduler));
+  luthr_lua_runtime_free(runtime);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   struct pool *pool;
   pthread_t workers[WORKERS];
   int id, generational;
   static const unsigned char capture[] = "require('fixture')";
   require(argc == 2 || argc == 3);
+  if (strcmp(argv[1], "cli_group") == 0)
+    return exercise_cli_group();
   if (strncmp(argv[1], "affinity_", 9) == 0)
     return exercise_affinity(argv[1]);
   if (strncmp(argv[1], "stop_", 5) == 0)

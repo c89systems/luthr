@@ -17,11 +17,15 @@ typedef struct LuaSchedulerConfig {
   unsigned native_limit;
   unsigned quantum_polls;  /* zero selects an elapsed-time slice */
   unsigned callback_limit;
+  unsigned carrier_target;  /* zero uses the configured ceiling */
+  unsigned startup_limit;  /* validates an unstarted VM's configuration */
 } LuaSchedulerConfig;
 
 struct LuaExecutionSlot {
   void *owner;  /* atomic allocation-cache permission and task identity */
   LuaStackWord stack_offer;  /* encoded slot identity for combined withdrawals */
+  unsigned offers;  /* advanced by the slot owner before a native offer */
+  unsigned sampled_offers;  /* last value observed by the slot watcher */
   pthread_mutex_t mutex;
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
@@ -30,7 +34,14 @@ struct LuaExecutionSlot {
   lua_State *collector;  /* pinned until carriers have joined */
   LuaExecution collector_execution;  /* bounded, non-parking payload work */
   LuaScheduledTask *continuation;  /* at most one preferential resumption */
+  LuaScheduledTask *broadcast_head, *broadcast_tail;
+  unsigned ordinary_turns;  /* dispatches since servicing a pending broadcast */
 };
+
+l_sinline void luaSC_noteoffer (LuaExecutionSlot *slot) {
+  unsigned offers = __atomic_load_n(&slot->offers, __ATOMIC_RELAXED);
+  __atomic_store_n(&slot->offers, offers + 1, __ATOMIC_RELEASE);
+}
 
 struct LuaScheduledTask {
   LuaFiber fiber;
@@ -52,7 +63,7 @@ struct LuaScheduledTask {
   int nargs, reason, notified, published;
   int complete;  /* atomic; carrier has returned from the fiber */
   int native;  /* atomic permit grant, held through both active use and reuse */
-  int native_pending, native_notified, external;
+  int native_pending, native_routing, native_notified, external;
   lu_byte turn;  /* queue position at dispatch */
   uint64_t native_deadline;  /* expiry after the first contended Lua poll */
   uint64_t minor_deadline;  /* owner's initial slice for an explicit minor */
@@ -74,12 +85,17 @@ struct LuaCarrier {
   LuaScheduledTask *reserved;  /* atomic; unrelated work must not enter C here */
   pthread_cond_t changed;
   LuaCarrier *idle_next;  /* scheduler mutex; unselected sleepers only */
-  int sleeping, standby;
-  unsigned cursor;
+  LuaCarrier **idle_link;
+  int standby;
+  unsigned index, cursor;
   unsigned local_dispatches, steal_cursor;  /* carrier-local fairness state */
 };
 
-enum { LUA_SCHEDULER_IDLE_STACKS = 8 };
+enum {
+  LUA_SCHEDULER_IDLE_STACKS = 8,
+  LUA_CARRIER_BLOCK = 32,
+  LUA_DEFAULT_THREAD_LIMIT = 10000
+};
 
 struct LuaScheduler {
   global_State *global;
@@ -89,10 +105,13 @@ struct LuaScheduler {
   pthread_cond_t reentry_changed;
   pthread_mutex_t native_mutex;
   LuaWaitQueue native_waiters;
-  uint64_t native;  /* atomic permit count above the low queue bit */
+  uint64_t native;  /* atomic capacity, permit count and queue bit */
   unsigned native_notices, native_peak;
   LuaExecutionSlot *slots;
-  LuaCarrier *carriers;
+  LuaCarrier **carriers;  /* stable blocks, published with the live prefix */
+  LuaCarrier *retiring;  /* scheduler mutex; removed from dispatch until joined */
+  unsigned carrier_limit;  /* atomic target in [slots + 1, config.carriers] */
+  int joining;
   LuaCarrier *idle, *standby;  /* scheduler mutex; ordinary and reserve sleepers */
   LuaCarrier *slot_watcher;  /* scheduler mutex; at most one timed sleeper */
   LuaScheduledTask *tasks;
@@ -107,24 +126,45 @@ struct LuaScheduler {
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
   unsigned submitted;
-  unsigned created, next_home;
+  unsigned detached;  /* scheduler mutex; includes completion cleanup */
+  unsigned created;  /* atomic; contiguous published carrier prefix */
+  unsigned initialized_carriers;  /* creation owner; records are retained */
+  unsigned next_home;
+  int creating;  /* scheduler mutex; one carrier creation in flight */
   unsigned gc_active;  /* scheduler mutex; leave capacity for a phase driver */
   int closed, stopping, ready;
+  int vm_owned;  /* installed lazily by the shared runtime */
   void (*completed)(void *);
   void *completion_context;
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
+  LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
 };
 
 l_sinline int luaSC_complete (const LuaScheduledTask *task) {
   return __atomic_load_n(&task->complete, __ATOMIC_SEQ_CST);
 }
 
-/* Explicit private limits until final workload sizing. carriers must cover
-** slots + native_limit. Records are initially zeroed. The VM, engine and task
-** records outlive every entered call. Init/submit/destroy are host operations,
-** outside managed executions and with no state gate held. Native calls keep
-** their physical stack; queued tasks never own a carrier. */
+l_sinline unsigned luaSC_workercount (const LuaScheduler *s) {
+  return __atomic_load_n(&s->created, __ATOMIC_ACQUIRE);
+}
+
+l_sinline LuaCarrier *luaSC_carrier (const LuaScheduler *s, unsigned index) {
+  return &s->carriers[index / LUA_CARRIER_BLOCK][index % LUA_CARRIER_BLOCK];
+}
+
+l_sinline unsigned luaSC_carrierlimit (const LuaScheduler *s) {
+  return __atomic_load_n(&s->carrier_limit, __ATOMIC_ACQUIRE);
+}
+
+/* The carrier limit covers slots + native_limit. Records are initially
+** allocated and started on demand after the initial workers. The VM, engine and task
+** records outlive every entered call. Init and destroy are host operations.
+** Managed callers can submit detached work to their own engine. Native calls
+** keep their physical stack; queued tasks never own a carrier. */
 LUAI_FUNC int luaSC_init (lua_State *, LuaScheduler *, const LuaSchedulerConfig *);
+LUAI_FUNC unsigned luaSC_threadlimit (void);
+LUAI_FUNC int luaSC_setthreadlimit (unsigned);
+LUAI_FUNC int luaSC_setcarrierlimit (LuaScheduler *, unsigned, int);
 LUAI_FUNC unsigned luaSC_nativeactive (const LuaScheduler *);
 LUAI_FUNC void luaSC_entermanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leavemanaged (LuaExecution *);
@@ -137,6 +177,8 @@ LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
 LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
+LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int, int);
+LUAI_FUNC void luaSC_drainspawned (LuaScheduler *);
 /* Completion is acknowledged only after the final outgoing context is saved.
 ** Waiting doesn't join an opaque native activation or discard its outcome. */
 LUAI_FUNC void luaSC_wait (LuaScheduledTask *);
@@ -160,7 +202,7 @@ LUAI_FUNC void luaSC_notifygc (global_State *);
 LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
-LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *);
+LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
 LUAI_FUNC void luaSC_collectidle (LuaCarrier *, LuaExecutionSlot *);
 
 #endif

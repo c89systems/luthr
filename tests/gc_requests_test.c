@@ -96,10 +96,9 @@ int __wrap_luaW_trycollectenter(lua_State *L) {
 
 void __real_luaW_waitcollector(lua_State *, int);
 void __wrap_luaW_waitcollector(lua_State *L, int reason) {
-  if (role != 0 &&
-      (reason == LUA_WAIT_START ||
-       (reason == LUA_WAIT_TRACE &&
-        __atomic_load_n(&G(L)->trace_advance, __ATOMIC_ACQUIRE)))) {
+  /* The follower may wait for trace work before the other helper claims the
+   * metadata transition. Both orders exercise the same handoff. */
+  if (role != 0 && (reason == LUA_WAIT_START || reason == LUA_WAIT_TRACE)) {
     require(pthread_mutex_lock(&fixture.mutex) == 0);
     if (reason == LUA_WAIT_START)
       fixture.startup_waits++;

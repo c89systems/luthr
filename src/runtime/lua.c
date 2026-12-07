@@ -9,6 +9,7 @@
 #include "lprefix.h"
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "llimits.h"
+#include <luthr/tasks.h>
+#include "../lua_tasks.h"
 
 
 #if !defined(LUA_PROGNAME)
@@ -70,8 +73,11 @@ static void setsignal (int sig, void (*handler)(int)) {
 static void lstop (lua_State *L, lua_Debug *ar) {
   (void)ar;  /* unused arg. */
   lua_sethook(L, NULL, 0, 0);  /* reset hook */
-  luaL_error(L, "interrupted!");
+  if (luthr_cli_take_interrupt(&luthr_cli_interrupt))
+    luaL_error(L, "interrupted!");
 }
+
+LuthrCliInterrupt luthr_cli_interrupt = {0, lstop};
 
 
 /*
@@ -82,8 +88,14 @@ static void lstop (lua_State *L, lua_Debug *ar) {
 */
 static void laction (int i) {
   int flag = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
-  setsignal(i, SIG_DFL); /* if another SIGINT happens, terminate process */
-  lua_sethook(globalL, lstop, flag, 1);
+  if (__atomic_exchange_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_ACQ_REL)) {
+    /* A second signal during cancellation still terminates the process. */
+    setsignal(i, SIG_DFL);
+    raise(i);
+    return;
+  }
+  if (!luthr_cli_tasks_running())
+    lua_sethook(globalL, lstop, flag, 1);
 }
 
 
@@ -103,6 +115,7 @@ static void print_usage (const char *badoption) {
   "  -v        show version information\n"
   "  -E        ignore environment variables\n"
   "  -W        turn warnings on\n"
+  "  --max-threads N  set the worker ceiling (default: 10000)\n"
   "  --        stop handling options\n"
   "  -         stop handling options and execute stdin\n"
   ,
@@ -164,6 +177,7 @@ static int docall (lua_State *L, int narg, int nres) {
   lua_pushcfunction(L, msghandler);  /* push message handler */
   lua_insert(L, base);  /* put it under function and args */
   globalL = L;  /* to be available to 'laction' */
+  __atomic_store_n(&luthr_cli_interrupt.requested, 0, __ATOMIC_RELAXED);
   setsignal(SIGINT, laction);  /* set C-signal handler */
   status = lua_pcall(L, narg, nres, base);
   setsignal(SIGINT, SIG_DFL); /* reset C-signal handler */
@@ -173,7 +187,9 @@ static int docall (lua_State *L, int narg, int nres) {
 
 
 static void print_version (void) {
-  lua_writestring(LUA_COPYRIGHT, strlen(LUA_COPYRIGHT));
+  static const char banner[] =
+    "Luthr " LUTHR_VERSION " Copyright (C) 2026 C89 Systems AB. " LUA_COPYRIGHT;
+  lua_writestring(banner, sizeof(banner) - 1);
   lua_writeline();
 }
 
@@ -290,7 +306,7 @@ static int handle_script (lua_State *L, char **argv) {
 ** argument.  Otherwise, 'first' is -1 if there is no program name,
 ** 0 if there is no script name, or the index of the script name.
 */
-static int collectargs (char **argv, int *first) {
+static int collectargs (char **argv, int *first, const char **threads) {
   int args = 0;
   int i;
   if (argv[0] != NULL) {  /* is there a program name? */
@@ -307,8 +323,16 @@ static int collectargs (char **argv, int *first) {
         return args;  /* stop handling options */
     switch (argv[i][1]) {  /* else check option */
       case '-':  /* '--' */
-        if (argv[i][2] != '\0')  /* extra characters after '--'? */
-          return has_error;  /* invalid option */
+        if (strcmp(argv[i], "--max-threads") == 0) {
+          if (argv[i + 1] == NULL || argv[i + 1][0] == '-') return has_error;
+          *threads = argv[++i];
+          break;
+        }
+        if (strncmp(argv[i], "--max-threads=", 14) == 0) {
+          *threads = argv[i] + 14;
+          break;
+        }
+        if (argv[i][2] != '\0') return has_error;
         /* if there is a script name, it comes after '--' */
         *first = (argv[i + 1] != NULL) ? i + 1 : 0;
         return args;
@@ -360,6 +384,9 @@ static int runargs (lua_State *L, char **argv, int n) {
     int option = argv[i][1];
     lua_assert(argv[i][0] == '-');  /* already checked */
     switch (option) {
+      case '-':
+        if (strcmp(argv[i], "--max-threads") == 0) i++;
+        break;
       case 'e':  case 'l': {
         int status;
         char *extra = argv[i] + 2;  /* both options need an argument */
@@ -386,6 +413,17 @@ static char *(*l_getenv)(const char *name);
 static char *no_getenv (const char *name) {
   UNUSED(name);
   return NULL;
+}
+
+static int setthreadlimit (const char *value) {
+  char *end;
+  unsigned long limit;
+  if (value == NULL) return 1;
+  if (*value < '0' || *value > '9') return 0;
+  errno = 0;
+  limit = strtoul(value, &end, 10);
+  return errno == 0 && *end == '\0' && limit >= 2 && limit <= INT_MAX &&
+    luthr_lua_process_set_thread_limit(cast_uint(limit)) == LUTHR_LUA_RUNTIME_OK;
 }
 
 
@@ -760,8 +798,9 @@ static void doREPL (lua_State *L) {
 static int pmain (lua_State *L) {
   int argc = (int)lua_tointeger(L, 1);
   char **argv = (char **)lua_touserdata(L, 2);
+  const char *threads = NULL;
   int script;
-  int args = collectargs(argv, &script);
+  int args = collectargs(argv, &script, &threads);
   int optlim = (script > 0) ? script : argc; /* first argv not an option */
   luaL_checkversion(L);  /* check that interpreter has correct version */
   if (args == has_error) {  /* bad arg? */
@@ -777,7 +816,13 @@ static int pmain (lua_State *L) {
   }
   else
     l_getenv = &getenv;
+  if (!setthreadlimit(threads != NULL ? threads : l_getenv("LUTHR_MAX_THREADS"))) {
+    l_message(progname, "thread limit must be an integer between 2 and INT_MAX");
+    return 0;
+  }
+  luthr_cli_set_interrupt_state(L, &luthr_cli_interrupt);
   luai_openlibs(L);  /* open standard libraries */
+  luthr_cli_preload_tasks(L);
   createargtable(L, argv, argc, script);  /* create table 'arg' */
   lua_gc(L, LUA_GCRESTART);  /* start GC... */
   lua_gc(L, LUA_GCGEN);  /* ...in generational mode */

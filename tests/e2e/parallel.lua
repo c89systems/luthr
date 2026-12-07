@@ -47,6 +47,29 @@ local workloads={
     for i=1,n do sum=sum+i end
     return sum
   end,
+  scalar_mix=function()
+    local value=1
+    for i=1,n do value=(value*1664525+i)&0x7fffffff end
+    return value+1
+  end,
+  coroutine_population=function()
+    local function park(value) return coroutine.yield(value) end
+    local coroutines={}
+    for i=1,n do
+      local thread=coroutine.create(park)
+      local ok,value=coroutine.resume(thread,i)
+      assert(ok and value==i and coroutine.status(thread)=='suspended')
+      coroutines[i]=thread
+    end
+    local sum=0
+    for i=1,n do
+      local thread=coroutines[i]
+      local ok,value=coroutine.resume(thread,i)
+      assert(ok and value==i and coroutine.status(thread)=='dead')
+      sum=sum+value
+    end
+    return sum
+  end,
   short_string_identity=function(id)
     local retained, sum={},0
     local running=collectgarbage('isrunning')
@@ -342,6 +365,7 @@ elseif native_add or native_identity or native_scalar then
   end
 end
 local work=assert(workloads[kind],'unknown workload')
+if kind=='scalar_mix' then total=work() end
 if kind=='independent_tables' or kind=='array_records' then total=total*3 end
 if kind=='mixed_records' then total=total*2 end
 if kind=='shared_reads' or kind=='shared_named_reads' or kind=='small_shared_arrays' then total=n end

@@ -470,7 +470,7 @@ struct lua_State {
   struct LuaCoroutineScope *operation;  /* atomic claim on the target */
   struct LuaTaskRoot *task_owner;  /* persistent scheduled-task reservation */
   unsigned owned_operations;  /* atomic outgoing scopes */
-  unsigned operation_roots;  /* atomic incoming scopes, including recovery */
+  unsigned operation_roots;  /* atomic coroutine-operation and retirement roots */
   unsigned resume_active;
   unsigned close_active;  /* nesting depth, including recursive self-close */
   LuaStackGate stack_gate;
@@ -648,6 +648,8 @@ typedef struct global_State {
   LuaTableWriter table_writers[LUA_TABLE_WRITERS];
   pthread_mutex_t hash_wait_mutex[LUA_HASH_WAIT_SHARDS];
   struct LuaScheduler *scheduler;
+  unsigned scheduler_thread_limit;  /* atomic; Lua override for later schedulers */
+  struct LuaProcess *spawn_processes;  /* world.mutex; unreaped owned commands */
   struct LuaAllocPage *allocation_pages[LUA_ALLOC_POOLS];  /* pool mutex */
   struct LuaAllocPage *allocation_dirty;  /* atomic changed-page queue */
   struct LuaAllocPage *allocation_pending;  /* mutex-claimed finite page job */
@@ -664,6 +666,7 @@ typedef struct global_State {
   lua_Hook managed_hook;  /* runtime-owned accounting dispatcher, if any */
   struct LuaCallback *callbacks;  /* registered native roots, metadata-owned */
   struct Table *pipe_meta;  /* immutable shared chunk-pipe metatable */
+  struct Table *channel_meta;  /* immutable shared value-channel metatable */
   LuaObjectLock metatable_access[LUA_NUMTYPES];
   LuaObjectLock registry_access;
   LuaObjectLock warning_access;
@@ -706,7 +709,8 @@ typedef struct global_State {
   l_mem GCmajorminor;  /* auxiliary counter to control major-minor shifts */
   stringtable strt[LUA_STRING_SHARDS];  /* independently owned intern partitions */
   unsigned shrink_strings;  /* atomic request from a retiring intern shard */
-  unsigned seals_pending;  /* world.mutex, acknowledgements before full GC */
+  struct LuaTaskRoot *seal_pending;  /* world.mutex, awaiting acknowledgement */
+  struct LuaTaskRoot *seal_cursor;  /* world.mutex, unchecked pending suffix */
   TValue l_registry;
   uint64_t registry_sequence;
   TValue nilvalue;  /* a nil value */
@@ -777,6 +781,9 @@ typedef struct global_State {
   TString *date_keys[LUA_DATE_FIELDS];  /* published when os opens */
   uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */
   TString *debug_keys[LUA_DEBUG_KEYS];  /* published when debug opens */
+  struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
+  int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
+  int task_vm_closing;  /* atomic, set before retiring VM-owned tasks */
 } global_State;
 
 

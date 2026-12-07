@@ -13,7 +13,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
   execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
     OUTPUT_VARIABLE darwin_sdk OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
-  foreach(tool IN ITEMS clang ar ranlib strip nm)
+  foreach(tool IN ITEMS clang ar ranlib strip nm otool)
     execute_process(COMMAND xcrun --sdk macosx --find "${tool}"
       OUTPUT_VARIABLE darwin_${tool} OUTPUT_STRIP_TRAILING_WHITESPACE
       COMMAND_ERROR_IS_FATAL ANY)
@@ -23,25 +23,24 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
 else()
   set(CMAKE_SYSTEM_NAME Darwin)
   set(CMAKE_SYSTEM_PROCESSOR arm64)
+  if(NOT CPKT_LIFECYCLE_SCRIPTS_DIR OR
+      NOT EXISTS "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-toolchains.sh")
+    message(FATAL_ERROR "Set CPKT_LIFECYCLE_SCRIPTS_DIR to the activated lifecycle skill's scripts directory")
+  endif()
   execute_process(
     COMMAND "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-toolchains.sh" discover arm64-apple-darwin
     RESULT_VARIABLE result OUTPUT_VARIABLE description ERROR_VARIABLE error)
   if(NOT result EQUAL 0 OR NOT description MATCHES "(^|[\r\n])status=ready([\r\n]|$)")
     message(FATAL_ERROR "Pinned Darwin toolchain unavailable. Run make prepare TARGET=arm64-apple-darwin.\n${description}${error}")
   endif()
-  foreach(key IN ITEMS root prefix cc ld ar ranlib strip nm)
+  foreach(key IN ITEMS root prefix sysroot cc ld ar ranlib strip nm otool)
     string(REGEX MATCH "(^|[\r\n])${key}=([^\r\n]+)" match "${description}")
     if(NOT match)
       message(FATAL_ERROR "Darwin resolver did not report ${key}")
     endif()
     set(darwin_${key} "${CMAKE_MATCH_2}")
   endforeach()
-  execute_process(COMMAND "${darwin_root}/bin/${darwin_prefix}-osxcross-conf"
-    RESULT_VARIABLE result OUTPUT_VARIABLE configuration ERROR_VARIABLE error)
-  if(NOT result EQUAL 0 OR NOT configuration MATCHES "(^|\n)export OSXCROSS_SDK=\"([^\"]+)\"")
-    message(FATAL_ERROR "Cannot resolve the selected osxcross SDK.\n${error}")
-  endif()
-  file(REAL_PATH "${CMAKE_MATCH_2}" darwin_sdk)
+  set(darwin_sdk "${darwin_sysroot}")
   set(CMAKE_LINKER "${darwin_ld}" CACHE FILEPATH "Target linker")
   set(CMAKE_INSTALL_NAME_TOOL "${darwin_root}/bin/${darwin_prefix}-install_name_tool"
     CACHE FILEPATH "Target install name tool")
@@ -60,6 +59,7 @@ foreach(key IN ITEMS ar ranlib strip nm)
   string(TOUPPER "${key}" upper)
   set(CMAKE_${upper} "${darwin_${key}}" CACHE FILEPATH "Target ${key}")
 endforeach()
+set(LUTHR_DARWIN_OTOOL "${darwin_otool}")
 list(PREPEND CMAKE_FIND_ROOT_PATH "${CMAKE_OSX_SYSROOT}")
 list(REMOVE_DUPLICATES CMAKE_FIND_ROOT_PATH)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

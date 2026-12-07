@@ -34,9 +34,10 @@ upvalue cells. Write barriers record references for the collector. Collection
 phase transitions coordinate root publication and weak reference processing.
 
 The host sets separate limits for managed parallelism, carriers, native calls
-and callbacks. The SDK provides registered foreign-thread callbacks, explicit
-carrier pinning for native resources, tracing and bounded chunk pipes with
-backpressure.
+and callbacks. By default, the scheduler fixes Lua parallelism at startup
+using the available CPU capacity and adds OS workers as native calls need them.
+The SDK provides registered foreign-thread callbacks, explicit carrier pinning
+for native resources, tracing and bounded chunk pipes with backpressure.
 
 ## Command line
 
@@ -65,11 +66,17 @@ Run `"$bin/luthr"` in a terminal to start the interactive interpreter. Use
 input. The [command-line guide](docs/cli.md) covers module loading, startup
 variables, script arguments, and bytecode inspection.
 
+Use [`coroutine.spawn` and `coroutine.channel`](docs/cli.md#spawn-and-channels)
+to run independent Lua functions in one VM and pass values between them.
+The source checkout includes Stack Six under `demo/`. Its live scheduler
+panel shows how players waiting on TCP replies share a VM with players that
+are still running. See `demo/README.md` for setup.
+
 ## Embed Luthr
 
-Run `make install CONFIG=release` to stage the SDK in
-`build/install/x86_64-linux-gnu/release/`, or extract the SDK archive for your
-target. The archive includes `luthr`, `luthrc`, both library variants, headers,
+Run `make install` to install the host SDK in `~/.local` as a user or
+`/usr/local` as root. `make stage-install CONFIG=release` stages an SDK in
+the checkout. The SDK includes `luthr`, `luthrc`, both library variants, headers,
 and build metadata. Build the embedding application with a matching target
 and libc. CMake exports `luthr::shared` and `luthr::static`. The pkg-config
 package is `luthr`.

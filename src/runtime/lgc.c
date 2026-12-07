@@ -1070,7 +1070,9 @@ static void markglobalroots (global_State *g) {
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   {
     Table *pipe = __atomic_load_n(&g->pipe_meta, __ATOMIC_ACQUIRE);
+    Table *channel = __atomic_load_n(&g->channel_meta, __ATOMIC_ACQUIRE);
     markobjectN(g, pipe);
+    markobjectN(g, channel);
   }
   for (i=0; i < LUA_NUMTYPES; i++) {
     Table *mt = __atomic_load_n(&g->mt[i], __ATOMIC_ACQUIRE);
@@ -2888,6 +2890,25 @@ typedef struct LuaSweepReturns {
   unsigned count;
 } LuaSweepReturns;
 
+static void returnswept (lua_State *L, LuaSweepWork *work, LuaAllocPage *page,
+                         LuaSweepReturns *returned) {
+  if (returned->count == 0) return;
+  luaM_freeobjectbatch(L, page, returned->first, returned->last,
+                        returned->count, returned->bytes, 0);
+  work->freed += returned->bytes;
+  *returned = (LuaSweepReturns){0};
+}
+
+l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
+                            LuaAllocBlock *block, l_mem bytes) {
+  __atomic_store_n(&block->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
+  block->block.link.next = returned->first;
+  if (returned->first == NULL) returned->last = block;
+  returned->first = block;
+  returned->bytes += bytes;
+  returned->count++;
+}
+
 l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
                                      LuaSweepReturns *returned,
                                      LuaAllocBlock *block, uintptr_t birth) {
@@ -2900,13 +2921,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
       isdead(G(L), object)) {
     lua_assert(!tofinalize(object));
     lua_assert(object->tt != LUA_VLNGSTR || gco2ts(object)->shrlen >= LSTRREG);
-    returned->bytes += luaC_objsize(object);
-    __atomic_store_n(&block->block.page, cast(uintptr_t, work->page),
-                     __ATOMIC_RELAXED);
-    block->block.link.next = returned->first;
-    returned->first = block;
-    if (returned->last == NULL) returned->last = block;
-    returned->count++;
+    appendswept(returned, work->page, block, luaC_objsize(object));
   }
   else sweepslot(L, work, block, header);
   return 1;
@@ -3011,11 +3026,7 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
       }
       work->count = count;
     }
-    if (returned.count != 0) {
-      luaM_freeobjectbatch(L, page, returned.first, returned.last,
-                          returned.count, returned.bytes, 0);
-      work->freed += returned.bytes;
-    }
+    returnswept(L, work, page, &returned);
   }
   else {
     GCObject *object = work->next;
@@ -3027,7 +3038,11 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
     }
     if (work->next == NULL) work->count = 0;
   }
+}
+
+static void settlesweep (lua_State *L, LuaSweepWork *work) {
   if (work->freed != 0) {
+    global_State *g = G(L);
     /* Freeing a slot already credits heap debt. Settle the frozen cohort's
     ** estimate before publishing the batch, alongside deferred retirement. */
     if (!(g->gcstp & GCSTPCLS))
@@ -3040,8 +3055,11 @@ luaAT_entry(, void, luaC_scansweep,
             (lua_State *L, LuaSweepWork *work), (L, work)) {
   global_State *g = G(L);
   GCObject *object = work->next;
+  LuaSweepReturns returned = {0};
+  LuaAllocPage *stringpage = NULL;
   if (work->paged) {
     sweep_page_batch(L, work);
+    settlesweep(L, work);
     return;
   }
   if (work->phase == SWEEP_GRAY) {
@@ -3070,7 +3088,28 @@ luaAT_entry(, void, luaC_scansweep,
       work->threads = object;
       continue;
     }
-    result = luaC_sweepobject(L, object, work->kind, work);
+    /* A pooled short string needs only a weak-index unlink before its
+    ** storage can go back to the page. Return adjacent blocks together,
+    ** using the same accounting as a page sweep. Host frees remain deferred. */
+    if (object->tt == LUA_VSHRSTR && isdead(g, object)) {
+      LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
+      LuaAllocPage *page = luaMP_page(block);
+      if (page != NULL) {
+        TString *string = gco2ts(object);
+        result = luaS_tryretire(L, string);
+        if (result == SWEEP_RETIRED) {
+          if (page != stringpage) {
+            returnswept(L, work, stringpage, &returned);
+            stringpage = page;
+          }
+          appendswept(&returned, page, block, sizestrshr(tsslen(string)));
+        }
+        else if (result == SWEEP_LIVE)
+          result = luaC_sweepobject(L, object, work->kind, work);
+      }
+      else result = luaC_sweepobject(L, object, work->kind, work);
+    }
+    else result = luaC_sweepobject(L, object, work->kind, work);
     if (result == SWEEP_RETRY) {
       *work->tail = next;
       if (work->phase == SWEEP_THREADS) {
@@ -3091,6 +3130,8 @@ luaAT_entry(, void, luaC_scansweep,
       if (result == SWEEP_WATCH) queuework(&work->watch, object);
     }
   }
+  returnswept(L, work, stringpage, &returned);
+  settlesweep(L, work);
 }
 
 void luaC_endsweep (lua_State *L) {

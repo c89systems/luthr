@@ -11,6 +11,7 @@
 
 
 #include <stdlib.h>
+#include <errno.h>
 
 #include "lua.h"
 
@@ -29,6 +30,8 @@
 #include "lcontrol.h"
 #include "lcoroscope.h"
 #include "lroots.h"
+#include "lspawn.h"
+#include "lpipe.h"
 
 
 static lua_State *getco (lua_State *L) {
@@ -272,6 +275,46 @@ int luaB_cocreate (lua_State *L) {
   return 1;
 }
 
+static int cospawn (lua_State *L) {
+  lua_State *child;
+  LuaWorldScope scope;
+  int status, count, linger = 0;
+  if (lua_istable(L, 1)) {
+    int type;
+    lua_pushliteral(L, "linger");
+    type = lua_rawget(L, 1);
+    if (type == LUA_TBOOLEAN)
+      linger = lua_toboolean(L, -1);
+    else if (lua_isinteger(L, -1)) {
+      lua_Integer value = lua_tointeger(L, -1);
+      luaL_argcheck(L, value == 0 || value == 1, 1,
+                      "linger must be a boolean or 0 or 1");
+      linger = cast_int(value);
+    }
+    else luaL_argcheck(L, type == LUA_TNIL, 1,
+                        "linger must be a boolean or 0 or 1");
+    lua_pop(L, 1);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_remove(L, 1);
+  }
+  else luaL_checktype(L, 1, LUA_TFUNCTION);
+  count = lua_gettop(L);
+  child = lua_newthread(L);
+  lua_insert(L, 1);  /* Keep the new coroutine rooted during admission. */
+  scope = luaW_suspendapi();
+  if (lua_checkstack(child, count)) {
+    lua_xmove(L, child, count);
+    status = luaSP_spawn(L, child, count - 1, linger);
+  }
+  else status = ENOMEM;
+  luaW_restoreapi(scope);
+  if (status == ENOMEM)
+    return luaL_error(L, "cannot allocate spawned coroutine");
+  if (status != 0)
+    return luaL_error(L, "cannot start spawned coroutine");
+  return 0;
+}
+
 
 int luaB_cowrap (lua_State *L) {
   luaB_cocreate(L);
@@ -372,6 +415,8 @@ int luaB_close (lua_State *L) {
 
 static const luaL_Reg co_funcs[] = {
   {"create", luaB_cocreate},
+  {"spawn", cospawn},
+  {"channel", luaP_newchannel},
   {"resume", luaB_coresume},
   {"running", luaB_corunning},
   {"status", luaB_costatus},
@@ -386,7 +431,16 @@ static const luaL_Reg co_funcs[] = {
 
 LUAMOD_API int luaopen_coroutine (lua_State *L) {
   const luaL_Reg *entry;
+  int preload;
   luaL_checkversion(L);
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  preload = lua_getfield(L, -1, "luthr.tasks");
+  lua_pop(L, 1);
+  if (preload == LUA_TNIL) {
+    lua_pushcfunction(L, luaSP_opentasks);
+    lua_setfield(L, -2, "luthr.tasks");
+  }
+  lua_pop(L, 1);
   luaL_newlibtable(L, co_funcs);
   for (entry = co_funcs; entry->name != NULL; ++entry) {
     luaQ_pushmanaged(L, entry->func, 0);

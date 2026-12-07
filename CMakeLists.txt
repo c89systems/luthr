@@ -29,13 +29,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_INSTALL_LIBDIR lib CACHE STRING "Library directory")
 include(GNUInstallDirs)
 include(cmake/StageSdk.cmake)
-set(sdk_destinations "${luthr_sdk_destinations_begin}")
 foreach(kind IN LISTS luthr_sdk_dirs)
   luthr_check_sdk_destination("${kind}" "${CMAKE_INSTALL_${kind}}")
-  string(APPEND sdk_destinations "# ${kind}=${CMAKE_INSTALL_${kind}}\n")
 endforeach()
-# Keep the validated destinations with the install rules generated from them.
-install(CODE "${sdk_destinations}${luthr_sdk_destinations_end}")
 include(CMakePackageConfigHelpers)
 set(MEMORYCHECK_COMMAND_OPTIONS "--error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --show-leak-kinds=definite,indirect --fair-sched=yes")
 find_package(Threads REQUIRED)
@@ -46,7 +42,9 @@ if(LUTHR_ARCH STREQUAL "x86_64")
     configure_file("${VALGRIND_CLIENT_INCLUDE_DIR}/${header}"
       "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client/${header}" COPYONLY)
   endforeach()
-  set(luthr_tls_option -mtls-dialect=gnu2)
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set(luthr_tls_option -mtls-dialect=gnu2)
+  endif()
   set(luthr_context x86_64)
   set(luthr_codegen ljit_x86_64)
   set(luthr_native_loops ON)
@@ -60,6 +58,9 @@ else()
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(CTest)
+if(LUTHR_NATIVE_LINUX_READY AND BUILD_TESTING)
+  message(FATAL_ERROR "Linux tests require a pinned Bootlin collection.")
+endif()
 include(cmake/LocalRuntime.cmake)
 option(LUTHR_THREAD_SANITIZER "Instrument GNU runtime and tests for race checking" OFF)
 if(LUTHR_THREAD_SANITIZER)
@@ -115,7 +116,7 @@ add_custom_target(luthr_facade_header DEPENDS "${facade_header}")
 # Keep dispatch and native paths together ahead of collector and scheduler policy.
 set(lua_sources
   laccess lallocator lapi lbarrier lcallback lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
-  ljit ${luthr_codegen} ljit_portable lpacer lparser lpipe lpolicy lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
+  ljit ${luthr_codegen} ljit_portable lpacer lparser lpipe lpolicy lprocess lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
   ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
@@ -197,8 +198,9 @@ target_link_options(luthr_shared PRIVATE
 set_property(TARGET luthr_shared APPEND PROPERTY LINK_DEPENDS
   "${export_map}")
 
-add_executable(luthr src/runtime/lua.c)
-target_compile_definitions(luthr PRIVATE ${luthr_os_define} ${luthr_cli_define})
+add_executable(luthr src/runtime/lua.c src/lua_tasks.c)
+target_compile_definitions(luthr PRIVATE
+  ${luthr_os_define} ${luthr_cli_define} LUTHR_VERSION="${PROJECT_VERSION}")
 file(RELATIVE_PATH luthr_cli_library_path
   "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
 set_target_properties(luthr PROPERTIES
@@ -244,11 +246,13 @@ file(RELATIVE_PATH luthr_pkgconfig_prefix "/${luthr_pkgconfig_dir}" "/")
 configure_file(cmake/luthr.pc.in "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/luthr.pc" DESTINATION "${luthr_pkgconfig_dir}")
 
-configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
-add_custom_target(package_sdk
-  COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_BINARY_DIR}/PackageSdk.cmake"
-  DEPENDS luthr luthrc luthr_static luthr_shared
-  USES_TERMINAL VERBATIM)
+if(NOT LUTHR_NATIVE_LINUX_READY)
+  configure_file(cmake/PackageSdk.cmake.in "${PROJECT_BINARY_DIR}/PackageSdk.cmake" @ONLY)
+  add_custom_target(package_sdk
+    COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_BINARY_DIR}/PackageSdk.cmake"
+    DEPENDS luthr luthrc luthr_static luthr_shared
+    USES_TERMINAL VERBATIM)
+endif()
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

@@ -62,7 +62,8 @@ int __wrap_pthread_cond_wait(pthread_cond_t *condition,
     int registered;
     if (!same)
       require(pthread_mutex_lock(&world->mutex) == 0);
-    registered = active->tasks[id].stop_wait != NULL;
+    registered = active->tasks[id].stop_wait != NULL &&
+                 !active->tasks[id].stop_wait->close_only;
     if (!same)
       require(pthread_mutex_unlock(&world->mutex) == 0);
     lock(active);
@@ -77,10 +78,7 @@ int __wrap_pthread_cond_wait(pthread_cond_t *condition,
   }
   return __real_pthread_cond_wait(condition, mutex);
 }
-int __real_luaQ_waitstop(lua_State *, pthread_mutex_t *, pthread_cond_t *,
-                         LuaWaiter **);
-int __wrap_luaQ_waitstop(lua_State *state, pthread_mutex_t *mutex,
-                         pthread_cond_t *changed, LuaWaiter **waiters) {
+static void pause_before_wait(void) {
   if (strstr(active->mode, "prestop") &&
       luaQ_current() == &active->executions[0]) {
     lock(active);
@@ -90,7 +88,20 @@ int __wrap_luaQ_waitstop(lua_State *state, pthread_mutex_t *mutex,
       waitfor(active);
     unlock(active);
   }
+}
+int __real_luaQ_waitstop(lua_State *, pthread_mutex_t *, pthread_cond_t *,
+                         LuaWaiter **);
+int __wrap_luaQ_waitstop(lua_State *state, pthread_mutex_t *mutex,
+                         pthread_cond_t *changed, LuaWaiter **waiters) {
+  pause_before_wait();
   return __real_luaQ_waitstop(state, mutex, changed, waiters);
+}
+int __real_luaQ_waitchannel(lua_State *, pthread_mutex_t *, pthread_cond_t *,
+                            LuaWaiter **);
+int __wrap_luaQ_waitchannel(lua_State *state, pthread_mutex_t *mutex,
+                            pthread_cond_t *changed, LuaWaiter **waiters) {
+  pause_before_wait();
+  return __real_luaQ_waitchannel(state, mutex, changed, waiters);
 }
 void __real_luaQ_interrupt(LuaStopWait *);
 void __wrap_luaQ_interrupt(LuaStopWait *wait) {

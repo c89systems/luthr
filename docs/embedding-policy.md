@@ -21,19 +21,40 @@ a host stack. If receiver stack growth fails, the outcome remains available
 for retry. Free task handles after collection and before freeing the scheduler
 or VM.
 
+The VM creates a scheduler on demand for `coroutine.spawn`. A host can
+acquire a compatible runtime-owned scheduler with
+`luthr_lua_scheduler_new()`. Once host handles and registrations are
+retired, `luthr_lua_scheduler_release_to_vm()` gives ownership back to the
+VM and invalidates the host's scheduler pointer. Detached work can keep
+running until VM shutdown cancels and retires it.
+
 ## Scheduler configuration
 
 | Field | Default when zero |
 | --- | --- |
-| `parallelism` | Detected CPU capacity, rounded up and capped at eight slots |
-| `native_limit` | The selected number of managed slots |
-| `carrier_limit` | Managed slots plus native permits |
+| `parallelism` | Visible physical cores, or visible logical CPUs if core topology is unavailable. Limited by the CPU quota rounded up and the startup worker ceiling minus one. |
+| `native_limit` | Carrier ceiling minus managed slots |
+| `carrier_limit` | Process worker limit. An explicit `native_limit` alone selects managed slots plus native permits. |
 | `callback_limit` | The selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
 
-CPU capacity uses affinity and visible quotas on Linux and online CPUs on macOS.
-Set explicit limits for a host with a fixed execution budget. An explicit
-carrier limit must cover both the managed slots and the native permits.
+Linux uses affinity and visible quotas. macOS uses the system core count.
+The slot count stays fixed for the scheduler's lifetime. The scheduler starts
+one worker per managed slot plus one spare. Blocking native calls grow the
+live pool as needed. An explicit carrier ceiling must cover the managed slots
+and native permits.
+
+`luthr_lua_process_set_thread_limit()` configures the shared worker budget
+for all VMs in the process. The default is 10,000 Luthr-owned workers. A
+reduction below existing reservations returns `BUSY`. The interpreter sets
+this budget from `--max-threads` or `LUTHR_MAX_THREADS`. An embedding host
+sets it through the SDK.
+
+`luthr_lua_scheduler_set_thread_limit()` and Lua's
+`require("luthr.tasks").thread_limit([N])` control one scheduler within the
+configured ceiling. Excess workers retire at idle boundaries, retaining
+stack affinity for active native frames and pins. The scheduler reports an
+allocation error if shared capacity or the OS prevents worker creation.
 
 `luthr_lua_task_wait()` and `luthr_lua_task_poll()` return `OK` when an outcome
 is ready. Read `result.status` for the task outcome and `result.lua_status`
@@ -50,6 +71,12 @@ Task options are copied at submission. NULL options snapshot facade defaults,
 or unrestricted defaults for a raw VM. Explicit zero fields disable limits;
 a NULL trace callback disables observation. Callback and context storage remain
 caller-owned for the lifetime of the invocation or registration.
+
+Replacing or removing the facade's observer revokes its use by existing tasks
+that inherited it. A host setter waits for retired observer calls to return,
+after which their context can be reclaimed. A setter called by an observer
+changes the registration without waiting for in-flight calls. Use a later
+host setter or runtime destruction before reclaiming that context.
 
 An instruction budget belongs to one invocation and follows its nested
 coroutines and same-carrier callbacks across yields. It is not reset by a yield

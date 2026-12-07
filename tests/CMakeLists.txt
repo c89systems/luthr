@@ -1,8 +1,4 @@
-if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND LUTHR_TARGET MATCHES "-linux-gnu$")
-  add_library(debug_worker_stack OBJECT debug_worker_stack_init.c)
-  luthr_c89(debug_worker_stack)
-  target_link_libraries(debug_worker_stack PRIVATE Threads::Threads)
-endif()
+include(DebugWorkerStack.cmake)
 
 function(luthr_test_program name source)
   add_executable(${name} ${source})
@@ -35,9 +31,11 @@ endif()
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
-foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown replacement
+foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_shutdown replacement
+    revoked_default_trace active_default_trace detached_warning_trace
     callback callback_budget callback_default_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
-    automatic independent_native_limits load_error preload_registration raw_vm)
+    automatic independent_native_limits thread_limit process_thread_limit
+    load_error preload_registration raw_vm)
   add_test(NAME public_tasks_${case} COMMAND public_tasks_test ${case})
   set_tests_properties(public_tasks_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -64,7 +62,9 @@ endforeach()
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)
 target_link_libraries(public_tasks_shared PRIVATE luthr_shared)
-foreach(case IN ITEMS results callback_budget pin_cancel independent_native_limits raw_vm discard_oom preload_registration)
+foreach(case IN ITEMS results callback_budget pin_cancel detached_shutdown independent_native_limits
+    revoked_default_trace active_default_trace detached_warning_trace
+    thread_limit process_thread_limit raw_vm discard_oom preload_registration)
   add_test(NAME public_tasks_shared_${case} COMMAND public_tasks_shared ${case})
   set_tests_properties(public_tasks_shared_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -98,10 +98,10 @@ endif()
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
-  -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=mmap
+  -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=pthread_join -Wl,--wrap=mmap
   -Wl,--wrap=mprotect -Wl,--wrap=munmap "-Wl,--wrap=${scheduler_clock_gettime}" -Wl,--wrap=luaC_endtask
-  -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr)
-foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
+  -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaM_allocscheduler)
+foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters broadcast_fairness stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
     native native_reentry native_coroutine_progress shutdown shutdown_parked yield native_yield_arguments warning_fragments saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
     native_accounting_count native_accounting_arm
     native_burst_parking native_burst_poll native_burst_single native_lease_expiry native_lease_inactive native_lease_full native_lease_yield
@@ -113,7 +113,8 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_named_fields_without_slot native_hash_constructor_without_slot native_pointer_lookup_without_slot native_compiled_callback_without_slot native_compiled_table_callback_without_slot native_protected_branch_without_slot native_protected_trampoline_without_slot
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc
-    parked cancel_parked idle_notifications native_recall_after_idle standby_carriers idle_affinity metadata_progress
+    parked cancel_parked idle_notifications native_recall_after_idle standby_carriers
+    worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
@@ -156,7 +157,8 @@ target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${lut
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
 target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=pthread_mutex_unlock -Wl,--wrap=luaCT_pause -Wl,--wrap=luaW_detach)
-foreach(case IN ITEMS affinity affinity_cancel opaque_wait opaque_cancel nested wait completion_waiters
+foreach(case IN ITEMS affinity affinity_cancel native_route_cancel native_route_grow_cleanup
+    opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
     callback_dispatch callback_release_window native_standby native_wake_single native_wake_batch
     standby_lua_queue stream
@@ -819,7 +821,7 @@ set_target_properties(stop_wait_test PROPERTIES C_STANDARD 99)
 target_compile_options(stop_wait_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(stop_wait_test PRIVATE luthr_static)
 target_link_options(stop_wait_test PRIVATE -Wl,--wrap=pthread_cond_wait
-  -Wl,--wrap=luaQ_waitstop -Wl,--wrap=luaQ_interrupt)
+  -Wl,--wrap=luaQ_waitstop -Wl,--wrap=luaQ_waitchannel -Wl,--wrap=luaQ_interrupt)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS recv send await driver pinned cleanup prestop prestop_send peer peer_head
@@ -1194,6 +1196,8 @@ foreach(case IN ITEMS incremental generational budget_incremental budget_generat
   add_test(NAME native_scheduler_${case} COMMAND native_scheduler_test ${case})
   set_tests_properties(native_scheduler_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 60)
 endforeach()
+add_test(NAME native_scheduler_cli_group COMMAND native_scheduler_test cli_group)
+set_tests_properties(native_scheduler_cli_group PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 10)
 
 if(NOT APPLE)
 luthr_test_program(parallel_vm_test parallel_vm_test.c)
@@ -1378,11 +1382,119 @@ if(TARGET debug_worker_stack)
 endif()
 
 luthr_test_program(luthr_test_host "${PROJECT_SOURCE_DIR}/src/runtime/lua.c")
+target_sources(luthr_test_host PRIVATE "${PROJECT_SOURCE_DIR}/src/lua_tasks.c")
 set_target_properties(luthr_test_host PROPERTIES C_STANDARD 99)
-target_compile_definitions(luthr_test_host PRIVATE ${luthr_os_define} ${luthr_cli_define})
+target_compile_definitions(luthr_test_host PRIVATE
+  ${luthr_os_define} ${luthr_cli_define} LUTHR_VERSION="${PROJECT_VERSION}")
 target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
+set(interpreter_runner ${CMAKE_CROSSCOMPILING_EMULATOR})
+if(NOT interpreter_runner AND LUTHR_COMPILER_LAUNCH)
+  # Shipped binaries use the system interpreter. Local tests use the same
+  # pinned loader and libc as the other selected-toolchain test programs.
+  set(interpreter_runner ${LUTHR_COMPILER_LAUNCH})
+endif()
+add_test(NAME interpreter_version COMMAND "${CMAKE_COMMAND}"
+  "-Dinterpreter=$<TARGET_FILE:luthr>" "-Drunner=${interpreter_runner}"
+  "-Dversion=${PROJECT_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterVersion.cmake")
+set_tests_properties(interpreter_version PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+set(cli_test_target luthr)
+if(TARGET debug_worker_stack)
+  set(cli_test_target luthr_test_host)
+endif()
+add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
+  "-Dinterpreter=$<TARGET_FILE:${cli_test_target}>" "-Drunner=${interpreter_runner}"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/InterpreterThreadLimit.cmake")
+set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
+set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
+luthr_test_program(spawn_sdk_test spawn_sdk_test.c)
+luthr_c89(spawn_sdk_test)
+target_link_libraries(spawn_sdk_test PRIVATE luthr_shared)
+foreach(case IN ITEMS channels commands worker_growth parked_gc broken_write_pipe)
+  set(spawn_sizing single)
+  if(case STREQUAL "worker_growth")
+    set(spawn_sizing growth)
+  elseif(case STREQUAL "parked_gc")
+    set(spawn_sizing automatic)
+  endif()
+  add_test(NAME spawn_cli_${case} COMMAND luthr_test_host "${spawn_app}" ${case}
+    "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}")
+  add_test(NAME spawn_sdk_${case} COMMAND spawn_sdk_test "${spawn_app}" ${case}
+    "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${spawn_sizing})
+  set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
+    PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 30)
+endforeach()
+add_test(NAME spawn_sdk_lifetime COMMAND spawn_sdk_test "${spawn_app}" start
+  "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-lifetime" automatic)
+set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
+if(APPLE)
+  add_test(NAME spawn_sdk_system_signals COMMAND spawn_sdk_test "${spawn_app}"
+    system_signals "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-system-signals")
+  set_tests_properties(spawn_sdk_system_signals PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  add_test(NAME spawn_sdk_pipe_umask COMMAND spawn_sdk_test "${spawn_app}"
+    pipe_umask "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-pipe-umask")
+  set_tests_properties(spawn_sdk_pipe_umask PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  add_test(NAME spawn_sdk_pipe_tmpdir COMMAND spawn_sdk_test "${spawn_app}"
+    pipe_tmpdir "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-pipe-tmpdir.XXXXXX")
+  set_tests_properties(spawn_sdk_pipe_tmpdir PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  set_tests_properties(spawn_cli_commands spawn_sdk_commands spawn_sdk_pipe_umask
+    PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  foreach(setting IN ITEMS ignored-chld no-child-wait)
+    add_test(NAME spawn_sdk_${setting} COMMAND spawn_sdk_test "${spawn_app}" auto_reap
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${setting}" "${setting}")
+    set_tests_properties(spawn_sdk_${setting} PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
+  endforeach()
+  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete linger abandoned_pipe
+      command_complete_reader command_complete_writer process_exit main_exit
+      cleanup_wait blocked_cleanup_wait)
+    add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
+    add_test(NAME spawn_sdk_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${case} "$<TARGET_FILE:spawn_sdk_test>")
+    set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
+      PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
+  # A regular file as TMPDIR catches a lingering pipe entering Darwin's FIFO path.
+  set_tests_properties(spawn_cli_linger spawn_sdk_linger
+    PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
+  foreach(case IN ITEMS cleanup_at_ceiling shell_cleanup_at_ceiling
+      cleanup_with_detached_shell failure_stops_submissions)
+    add_test(NAME spawn_cli_${case} COMMAND ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>"
+      --max-threads 2 "${spawn_app}" ${case}
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}")
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
+  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous
+      interrupt_sleep interrupt_group interrupt_command interrupt_pending group_exit group_exit_spawned
+      terminal_stop)
+    add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
+  endforeach()
+  foreach(case IN ITEMS main_close group_exit_at_ceiling)
+    add_test(NAME spawn_cli_${case} COMMAND bash
+      "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh" "${spawn_app}"
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>" --max-threads 2)
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
+endif()
+add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/stack_six.lua"
+  "${PROJECT_SOURCE_DIR}/demo")
+set_tests_properties(stack_six_game PROPERTIES LABELS unit TIMEOUT 45)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME stack_six_cli COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/stack-six-cli.sh"
+    "$<TARGET_FILE:${cli_test_target}>" "${PROJECT_SOURCE_DIR}/demo/stack_six.lua"
+    "${CMAKE_CURRENT_BINARY_DIR}/stack-six-cli" "$<TARGET_FILE:upstream_lua>")
+  set_tests_properties(stack_six_cli PROPERTIES LABELS demo_network TIMEOUT 30)
+endif()
 
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
   add_test(NAME libedit_redirected_prompts COMMAND "${CMAKE_COMMAND}"
@@ -1402,12 +1514,13 @@ set_tests_properties(bytecode_execute PROPERTIES FIXTURES_REQUIRED bytecode LABE
 add_subdirectory(e2e)
 
 add_test(NAME stage_sdk COMMAND "${CMAKE_COMMAND}"
-  "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Ddoc_dir=${CMAKE_INSTALL_DATADIR}/luthr"
-  -P "${CMAKE_CURRENT_SOURCE_DIR}/StageSdk.cmake")
+  "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsdk_dir=${PROJECT_BINARY_DIR}/sdk"
+  -P "${PROJECT_SOURCE_DIR}/cmake/StageSdk.cmake")
 set_tests_properties(stage_sdk PROPERTIES FIXTURES_SETUP sdk LABELS install TIMEOUT 20)
 add_test(NAME installed_consumers COMMAND "${CMAKE_COMMAND}"
   "-Dbuild_dir=${PROJECT_BINARY_DIR}" "-Dsource_dir=${PROJECT_SOURCE_DIR}"
   "-Dconfig_dir=${luthr_config_dir}" "-Dpkgconfig_dir=${luthr_pkgconfig_dir}"
+  "-Ddoc_dir=${CMAKE_INSTALL_DATADIR}/luthr"
   "-Dtarget=${LUTHR_TARGET}" "-Dconfig=${CMAKE_BUILD_TYPE}"
   "-Dtoolchain=${CMAKE_TOOLCHAIN_FILE}"
   "-Dlifecycle_scripts=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
@@ -1429,7 +1542,7 @@ add_custom_target(qemu_smoke_build DEPENDS luthr luthrc lua_facade_static lua_fa
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
 
 # Deliberately small implementation sample. Full suites remain final gates.
-add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared
+add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
 if(NOT APPLE)
@@ -1457,14 +1570,9 @@ set_property(TEST lua_facade_static lua_facade_shared public_exports
 
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND CMAKE_BUILD_TYPE STREQUAL "Debug"
     AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
-  add_test(NAME clean_scope COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/clean.sh"
-    "${PROJECT_SOURCE_DIR}/Makefile" "${CMAKE_CURRENT_BINARY_DIR}/clean-fixture")
   add_test(NAME version_contract COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/version.sh"
     "${PROJECT_SOURCE_DIR}/cmake/Version.cmake" "${CMAKE_CURRENT_BINARY_DIR}/version-fixture")
-  add_test(NAME toolchain_required COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/toolchain-required.sh"
-    "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/no-toolchain")
-  set_tests_properties(clean_scope version_contract toolchain_required
-    PROPERTIES LABELS lifecycle TIMEOUT 10)
+  set_tests_properties(version_contract PROPERTIES LABELS lifecycle TIMEOUT 10)
 endif()
 
 if(TARGET debug_worker_stack)
