@@ -1459,7 +1459,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   set_tests_properties(spawn_cli_linger spawn_sdk_linger
     PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
   foreach(case IN ITEMS cleanup_at_ceiling shell_cleanup_at_ceiling failure_stops_submissions)
-    add_test(NAME spawn_cli_${case} COMMAND "${cli_test_target}"
+    add_test(NAME spawn_cli_${case} COMMAND ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>"
       --max-threads 2 "${spawn_app}" ${case})
     set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
@@ -1470,6 +1470,13 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
     set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
+  endforeach()
+  foreach(case IN ITEMS main_close group_exit_at_ceiling)
+    add_test(NAME spawn_cli_${case} COMMAND bash
+      "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh" "${spawn_app}"
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>" --max-threads 2)
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
 endif()
 add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/stack_six.lua"

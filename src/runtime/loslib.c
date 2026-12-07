@@ -568,8 +568,11 @@ static int os_exit (lua_State *L) {
   }
   if (!close) luaPR_exit(L, status);
 #endif
-  if (close)
+  if (close) {
+    /* Closing the VM retires this call permanently. */
+    (void)luaW_suspendapi();
     lua_close(L);
+  }
   if (L) exit(status);  /* 'if' to avoid warnings for unreachable 'return' */
   return 0;
 }
@@ -582,7 +585,6 @@ static const luaL_Reg syslib[] = {
 #if defined(LUA_USE_POSIX)
   {"sleep",     os_sleep},
 #endif
-  {"exit",      os_exit},
   {"getenv",    os_getenv},
   {"remove",    os_remove},
   {"rename",    os_rename},
@@ -607,6 +609,8 @@ LUAMOD_API int luaopen_os (lua_State *L) {
   luaL_newlib(L, syslib);
   luaQ_pushmanaged(L, luaB_osdifftime, 0);
   lua_setfield(L, -2, "difftime");
+  luaQ_pushmanaged(L, os_exit, 0);
+  lua_setfield(L, -2, "exit");
   return 1;
 }
 

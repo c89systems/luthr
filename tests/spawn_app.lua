@@ -522,7 +522,7 @@ elseif mode == "cleanup_wait" or mode == "blocked_cleanup_wait" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
-elseif mode == "main_exit" then
+elseif mode == "main_exit" or mode == "main_close" then
     local ready = channel(1)
     local marker = quote(scratch .. ".escaped")
     main_exit_guard = setmetatable({}, {__gc = function()
@@ -535,7 +535,25 @@ elseif mode == "main_exit" then
         reader:read("a")
     end)
     assert(ready:recv())
-    os.exit(23)
+    os.exit(23, mode == "main_close")
+elseif mode == "group_exit_at_ceiling" then
+    local tasks = require("luthr.tasks")
+    local ready = channel(1)
+    group_exit_guard = setmetatable({}, {__gc = function()
+        assert(io.open(scratch .. ".closed", "w")):close()
+    end})
+    tasks.run({
+        function()
+            ready:send(true)
+            os.execute("sleep 1; : > " .. quote(scratch .. ".escaped"))
+        end,
+        function()
+            assert(ready:recv())
+            while tasks.snapshot().native_active == 0 do coroutine.yield() end
+            os.exit(23, true)
+        end,
+    }, 1)
+    error("task group returned after os.exit")
 elseif mode == "group_exit" or mode == "group_exit_spawned" then
     local tasks = require("luthr.tasks")
     local ready, empty = channel(1), channel()
