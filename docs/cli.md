@@ -119,6 +119,8 @@ preserves its exit status. Managed commands require waitable children.
 Embedders must leave these children for Luthr to reap and must keep
 `SIGCHLD` out of auto-reap mode for their lifetime. New managed commands
 fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
+On Linux, managed write pipes expose a buffered C stream whose underlying
+descriptor is private. Use stream operations from C bindings.
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
 task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
 

@@ -313,6 +313,44 @@ elseif mode == "command_complete" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "broken_write_pipe" then
+    local ready, flushed, done = channel(1), channel(1), channel(1)
+    local marker = scratch .. ".closed-stdin"
+    local command = "exec 0<&-; : > " .. quote(marker)
+    spawn(function()
+        for _, flush in ipairs({"buffer mode", "all streams", "this stream", "close"}) do
+            os.remove(marker)
+            local file <close> = assert(io.popen(command, "w"))
+            assert(file:setvbuf("full"))
+            while true do
+                local notice = io.open(marker)
+                if notice then notice:close(); break end
+                os.sleep(1)
+            end
+            assert(file:write("pending output"))
+            if flush == "buffer mode" then
+                -- Some libc implementations flush on a mode change.
+                file:setvbuf("no")
+            elseif flush == "all streams" then
+                ready:send(true)
+                assert(flushed:recv())
+            elseif flush == "this stream" then
+                local ok, message, code = file:flush()
+                assert(not ok and type(message) == "string" and type(code) == "number")
+            end
+            local ok, message, code = file:close()
+            if flush == "close" then
+                assert(not ok and type(message) == "string" and type(code) == "number")
+            end
+        end
+        os.remove(marker)
+        done:send(true)
+    end)
+    assert(ready:recv())
+    local reader <close> = assert(io.popen("printf ordinary"))
+    assert(reader:read("a") == "ordinary" and reader:close())
+    flushed:send(true)
+    assert(done:recv())
 elseif mode == "auto_reap" then
     local marker = scratch .. ".launched"
     os.remove(marker)

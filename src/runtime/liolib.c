@@ -193,7 +193,6 @@ typedef struct LuaFileLease {
   NativeStackContext *context;
   lua_State *thread;
   Udata *object;
-  lua_CFunction close;
 } LuaFileLease;
 
 
@@ -237,8 +236,8 @@ luaAT_entry(static, FILE *, borrowfile,
   lease->object = object;
   context->file_leases = lease;
   /* Test the live close function after reserving the stream. */
-  lease->close = __atomic_load_n(&stream->closef, __ATOMIC_ACQUIRE);
-  if (l_likely(lease->close != NULL && stream->f != NULL)) return stream->f;
+  if (l_likely(__atomic_load_n(&stream->closef, __ATOMIC_ACQUIRE) != NULL &&
+               stream->f != NULL)) return stream->f;
   releasefile(lease);
   return NULL;
 }
@@ -456,11 +455,8 @@ typedef struct LuaProcessStream {
 
 static int io_spawnpclose (lua_State *L) {
   LuaProcessStream *p = cast(LuaProcessStream *, tolstream(L));
-  LuaPipeSignal signal;
   int failure, status;
-  luaPR_blockpipe(&signal);
   failure = fclose(p->stream.f) == 0 ? 0 : errno;
-  luaPR_restorepipe(&signal, failure != 0);
   status = luaPR_wait(L, &p->process);
   if (status != -1 && failure != 0) {
     errno = failure;
@@ -1160,14 +1156,9 @@ static int writeerror (lua_State *L, size_t written) {
 }
 
 
-static int g_write (lua_State *L, FILE *f, const LuaFileLease *lease, int arg) {
+static int g_write (lua_State *L, FILE *f, int arg) {
   int nargs = lua_gettop(L) - arg;
   size_t totalbytes = 0;  /* total number of bytes written */
-#if defined(LUA_USE_POSIX)
-  int managed = lease->close == io_spawnpclose;
-#else
-  UNUSED(lease);
-#endif
   errno = 0;
   for (; nargs--; arg++) {  /* for each argument */
     char buff[LUA_N2SBUFFSZ];
@@ -1180,16 +1171,7 @@ static int g_write (lua_State *L, FILE *f, const LuaFileLease *lease, int arg) {
     }
     else  /* must be a string */
       s = luaL_checklstring(L, arg, &len);
-#if defined(LUA_USE_POSIX)
-    if (managed) {
-      LuaPipeSignal signal;
-      luaPR_blockpipe(&signal);
-      numbytes = fwrite(s, 1, len, f);
-      luaPR_restorepipe(&signal, numbytes < len || ferror(f));
-    }
-    else
-#endif
-      numbytes = fwrite(s, sizeof(char), len, f);
+    numbytes = fwrite(s, sizeof(char), len, f);
     totalbytes += numbytes;
     if (numbytes < len) return writeerror(L, totalbytes);
   }
@@ -1202,7 +1184,7 @@ static int io_write (lua_State *L) {
   LuaFileLease lease;
   int index = getiofile(L, IO_OUTPUT);
   FILE *f = openlease(L, index, &root, &lease);
-  return finishlease(L, &root, &lease, g_write(L, f, &lease, 1));
+  return finishlease(L, &root, &lease, g_write(L, f, 1));
 }
 
 
@@ -1299,7 +1281,7 @@ int f_write (lua_State *L) {
   }
   f = openlease(L, 1, &root, &lease);
   luaL_pushrooted(L, &root);  /* push file at the stack top (to be returned) */
-  return finishlease(L, &root, &lease, g_write(L, f, &lease, 2));
+  return finishlease(L, &root, &lease, g_write(L, f, 2));
 }
 
 
@@ -1346,16 +1328,7 @@ static int aux_flush (lua_State *L, int index) {
   FILE *f = openlease(L, index, &root, &lease);
   int result;
   errno = 0;
-#if defined(LUA_USE_POSIX)
-  if (lease.close == io_spawnpclose) {
-    LuaPipeSignal signal;
-    luaPR_blockpipe(&signal);
-    result = fflush(f);
-    luaPR_restorepipe(&signal, result != 0);
-  }
-  else
-#endif
-    result = fflush(f);
+  result = fflush(f);
   return finishlease(L, &root, &lease, luaL_fileresult(L, result == 0, NULL));
 }
 
