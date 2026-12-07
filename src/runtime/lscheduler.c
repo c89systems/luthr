@@ -1475,8 +1475,12 @@ static void taskentry (void *argument) {
   if (status != LUA_OK && task->root.cli_group) {
     LuaScheduler *s = task->scheduler;
     LuaScheduledTask *expected = NULL;
-    if (__atomic_compare_exchange_n(&s->cli_failure, &expected, task, 0,
-          __ATOMIC_RELEASE, __ATOMIC_RELAXED) && s->completed != NULL)
+    int first;
+    lock(s);
+    first = __atomic_compare_exchange_n(&s->cli_failure, &expected, task, 0,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    unlock(s);
+    if (first && s->completed != NULL)
       s->completed(s->completion_context);
   }
   if (luaTK_finish(&task->root, &status, &results) != LUA_OK) abort();
@@ -2041,6 +2045,14 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     return status;
   }
   lock(s);
+  /* Failure publication and enqueue share this admission boundary. */
+  if (task->root.cli_group &&
+      __atomic_load_n(&s->cli_failure, __ATOMIC_RELAXED) != NULL) {
+    unlock(s);
+    luaTK_unadmit(&task->root);
+    luaCT_unmap(luaCT_release(&task->fiber));
+    return ECANCELED;
+  }
   task->scheduler = s;
   task->nargs = nargs;
   task->home = s->next_home++ % s->config.slots;

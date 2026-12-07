@@ -12,6 +12,7 @@
 #include "lgc.h"
 #include "lmem.h"
 #include "lpipe.h"
+#include "lroots.h"
 #include "ltask.h"
 
 static const char identity;
@@ -36,21 +37,22 @@ typedef struct Access {
   Udata *owner;
   Pipe *pipe;
   LuaObjectScope object;
+  LuaNativeRoot owner_root, value_root;
+  unsigned roots;
 } Access;
 
 /* Object and metadata ownership precede the physical transport mutex. No Lua
 ** API, allocation or scheduler park runs while that mutex remains acquired. */
-static Pipe *enter (lua_State *L, Access *access, Udata *owner) {
+static Pipe *enter (lua_State *L, Access *access) {
   Table *pipe, *channel;
+  Udata *owner;
   lua_lock(L);
-  if (owner == NULL) {
-    if (L->top.p <= L->ci->func.p + 1 ||
-        !ttisfulluserdata(s2v(L->ci->func.p + 1))) {
-      lua_unlock(L);
-      luaL_argerror(L, 1, "pipe or channel expected");
-    }
-    owner = uvalue(s2v(L->ci->func.p + 1));
+  if (L->top.p <= L->ci->func.p + 1 ||
+      !ttisfulluserdata(s2v(L->ci->func.p + 1))) {
+    lua_unlock(L);
+    luaL_argerror(L, 1, "pipe or channel expected");
   }
+  owner = uvalue(s2v(L->ci->func.p + 1));
   luaA_begin(L, obj2gco(owner), &access->object);
   pipe = __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE);
   channel = __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE);
@@ -63,6 +65,7 @@ static Pipe *enter (lua_State *L, Access *access, Udata *owner) {
   }
   access->owner = owner;
   access->pipe = cast(Pipe *, getudatamem(owner));
+  access->roots = 0;
   if (access->pipe->identity != &identity ||
       access->pipe->capacity != owner->nuvalue ||
       access->pipe->values != (owner->metatable == channel)) {
@@ -75,10 +78,16 @@ static Pipe *enter (lua_State *L, Access *access, Udata *owner) {
   return access->pipe;
 }
 
+static void releasewaitroots (lua_State *L, Access *access) {
+  if (access->roots == 2) luaR_poproot(L, &access->value_root);
+  if (access->roots != 0) luaR_poproot(L, &access->owner_root);
+}
+
 static void leave (lua_State *L, Access *access) {
   if (access->pipe->ready)
     luaX_checksync(pthread_mutex_unlock(&access->pipe->mutex));
   luaA_end(L, &access->object);
+  releasewaitroots(L, access);
   lua_unlock(L);
 }
 
@@ -116,9 +125,20 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   int sending = waiting == &pipe->sending;
   int result = WAIT_CHANGED;
   (*waiting)++;
-  /* Withdrawal can reclaim and park. The active call and rooted argument
-  ** retain the transport while we release its mutex around that boundary. */
   luaA_end(L, &access->object);
+  if (access->roots == 0) {
+    StkId args = L->ci->func.p + 1;
+    /* A parked call owns its validated arguments across any stack edits. */
+    luaR_pushroot(L, &access->owner_root);
+    luaR_copyroot(L, &access->owner_root, s2v(args));
+    if (sending) {
+      luaR_pushroot(L, &access->value_root);
+      luaR_copyroot(L, &access->value_root, s2v(args + 1));
+    }
+    access->roots = 1 + sending;
+  }
+  /* Withdrawal can reclaim and park. The active call and native root
+  ** retain the transport while we release its mutex around that boundary. */
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   scope = luaW_suspendapi();
   if (scope.api_region == NULL) lua_unlock(L);
@@ -155,6 +175,19 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   }
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   luaW_restoreapi(scope);
+  lua_lock(L);
+  if (result != WAIT_EOF) {
+    /* A rooted, admitted call keeps the validated transport alive. A
+    ** metatable change affects new calls, including a new invocation of
+    ** this method, but cannot interrupt the retirement of this lease. */
+    luaA_begin(L, obj2gco(access->owner), &access->object);
+    lua_assert(pipe->ready && pipe->calls != 0);
+    luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+  }
+  else {
+    releasewaitroots(L, access);
+    lua_unlock(L);
+  }
   return result;
 }
 
@@ -183,7 +216,7 @@ static int send (lua_State *L, int values) {
     luaL_checklstring(L, 2, &size);
     luaL_argcheck(L, size <= LUA_PIPE_CHUNK_MAX, 2, "chunk exceeds 1024 bytes");
   }
-  pipe = enter(L, &access, NULL);
+  pipe = enter(L, &access);
   owner = access.owner;
   if (!pipe->ready || pipe->values != values) {
     int mismatch = pipe->values != values;
@@ -197,7 +230,8 @@ static int send (lua_State *L, int values) {
       return luaL_error(L, values ? "send on closed channel" : "pipe is closed");
     }
     if (pipe->count < pipe->capacity) {
-      const TValue *chunk = s2v(L->ci->func.p + 2);
+      const TValue *chunk = access.roots == 2 ? &access.value_root.value :
+                                               s2v(L->ci->func.p + 2);
       unsigned slot = (pipe->head + pipe->count) % pipe->capacity;
       Delivery delivery = {0};
       int waited = WAIT_CHANGED;
@@ -213,9 +247,11 @@ static int send (lua_State *L, int values) {
       luaQ_wake(&pipe->changed, &pipe->waiters);
       while (pipe->rendezvous && !delivery.received && !pipe->closed) {
         waited = waitforchange(L, &access, &pipe->sending, &delivery);
-        pipe = enter(L, &access, owner);
         if (waited != WAIT_CHANGED) break;
       }
+      /* Commit delivery or withdraw the offer under one transport lock.
+      ** A peer may have taken the offer while the sender reacquired it. */
+      if (delivery.received) waited = WAIT_CHANGED;
       if (pipe->pending == &delivery) {
         discard(L, &access);
         luaQ_wake(&pipe->changed, &pipe->waiters);
@@ -231,8 +267,6 @@ static int send (lua_State *L, int values) {
       return 1;
     }
     int waited = waitforchange(L, &access, &pipe->sending, NULL);
-    pipe = enter(L, &access, owner);
-    lua_assert(pipe->ready); /* This operation still owns its admission. */
     if (waited != WAIT_CHANGED) {
       retire(L, &access);
       waitfailure(L, waited);
@@ -244,7 +278,7 @@ static int sendvalue (lua_State *L) { return send(L, 1); }
 
 static int receivemethod (lua_State *L) {
   Access access;
-  Pipe *pipe = enter(L, &access, NULL);
+  Pipe *pipe = enter(L, &access);
   int values = pipe->values;
   Udata *owner = access.owner;
   if (!pipe->ready) {
@@ -289,8 +323,6 @@ static int receivemethod (lua_State *L) {
     }
     int result = waitforchange(L, &access, &pipe->receiving, NULL);
     if (result == WAIT_EOF) break;
-    pipe = enter(L, &access, owner);
-    lua_assert(pipe->ready);
     if (result != WAIT_CHANGED) {
       retire(L, &access);
       waitfailure(L, result);
@@ -304,7 +336,7 @@ static int receivemethod (lua_State *L) {
 
 static int closepipe (lua_State *L, int finalizing) {
   Access access;
-  Pipe *pipe = enter(L, &access, NULL);
+  Pipe *pipe = enter(L, &access);
   if (pipe->ready) {
     if (!finalizing && pipe->closed && pipe->values) {
       leave(L, &access);
@@ -330,7 +362,7 @@ static int finalize (lua_State *L) { return closepipe(L, 1); }
 
 static int stats (lua_State *L) {
   Access access;
-  Pipe *pipe = enter(L, &access, NULL);
+  Pipe *pipe = enter(L, &access);
   unsigned capacity = pipe->capacity, sending = pipe->sending, receiving = pipe->receiving;
   size_t bytes = pipe->bytes, peak = pipe->peak;
   lua_Unsigned sent = pipe->sent, received = pipe->received;

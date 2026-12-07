@@ -272,6 +272,16 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
   return status;
 }
 
+void luaTK_unadmit (LuaTaskRoot *task) {
+  LuaWorld *world = &task->global->world;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  lua_assert(task->phase == LUA_TASK_ADMITTED && task->stop_wait == NULL);
+  retirestop(task);
+  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
+  unregistertask(task);
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+}
+
 int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
   LuaWorld *world;
   int status;

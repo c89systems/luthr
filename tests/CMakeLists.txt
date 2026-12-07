@@ -1196,6 +1196,8 @@ foreach(case IN ITEMS incremental generational budget_incremental budget_generat
   add_test(NAME native_scheduler_${case} COMMAND native_scheduler_test ${case})
   set_tests_properties(native_scheduler_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 60)
 endforeach()
+add_test(NAME native_scheduler_cli_group COMMAND native_scheduler_test cli_group)
+set_tests_properties(native_scheduler_cli_group PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 10)
 
 if(NOT APPLE)
 luthr_test_program(parallel_vm_test parallel_vm_test.c)

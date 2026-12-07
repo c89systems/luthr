@@ -33,6 +33,7 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lcallback.h"
+#include "lcli.h"
 #include "ldebug.h"
 #include "ldo.h"
 #include "lfunc.h"
@@ -568,8 +569,13 @@ static void buildthread (lua_State *L, void *context) {
   if (thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
+    lua_Hook hook = gethook(L);
+    const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
     luaCP_bind(thread, L->policy);
-    lua_sethook(thread, gethook(L), gethookmask(L), getbasehookcount(L));
+    /* Only the interpreter thread should consume its private interrupt. */
+    if (interrupt != NULL && hook == interrupt->hook)
+      hook = NULL;
+    lua_sethook(thread, hook, gethookmask(L), getbasehookcount(L));
   }
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);

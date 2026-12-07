@@ -530,6 +530,8 @@ luthr_lua_task_submit(luthr_lua_scheduler *scheduler, luthr_lua_state *thread,
     luaCP_release(scheduler->host, policy);
     lua_unlock(scheduler->host);
     release(scheduler->host, task, sizeof(*task));
+    if (status == ECANCELED)
+      return LUTHR_LUA_RUNTIME_CANCELLED;
     return status == ESHUTDOWN ? LUTHR_LUA_RUNTIME_ERR_CLOSED
            : status == LUA_TK_INVALID || status == EINVAL
                ? LUTHR_LUA_RUNTIME_ERR_ARG

@@ -67,6 +67,24 @@ local function channels()
     item, received = output:recv()
     assert(item == nil and not received and handed_off)
 
+    local closing, ready, outcome = channel(), channel(1), channel(1)
+    spawn(function()
+        ready:send(true)
+        local sent, message = pcall(closing.send, closing, "undelivered")
+        outcome:send({sent, message})
+    end)
+    assert(ready:recv())
+    while true do
+        local state = tasks.snapshot()
+        if state.runnable == 0 and state.running == 0 then break end
+        os.sleep(1)
+    end
+    assert(closing:close())
+    local result = outcome:recv()
+    assert(not result[1] and result[2]:find("send on closed channel", 1, true))
+    item, received = closing:recv()
+    assert(item == nil and not received)
+
     local mailbox = channel(8)
     for i = 1, 160 do
         spawn(function(n) mailbox:send({n, tostring(n)}) end, i)

@@ -66,6 +66,8 @@ l_sinline LuaTaskRoot *luaTK_pendingstop (lua_State *L) {
 ** No allocation or function/result copying is needed. */
 LUAI_FUNC int luaTK_admit (lua_State *L, LuaTaskRoot *task,
                            LuaExecution *execution);
+/* Retract an admission whose driver has never been published. */
+LUAI_FUNC void luaTK_unadmit (LuaTaskRoot *task);
 /* A registered foreign callback participates in the same cancellation/root
 ** registry, without owning the callback coroutine's resume/close interface.
 ** Begin under state ownership inside its protected invocation. End after the

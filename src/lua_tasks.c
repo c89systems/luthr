@@ -114,6 +114,13 @@ static int run(lua_State *L) {
       break;
     status = luthr_lua_task_submit(scheduler, jobs[i].thread, 0, NULL,
                                    &jobs[i].task);
+    if (status == LUTHR_LUA_RUNTIME_CANCELLED) {
+      failed = luthr_cli_group_failure(scheduler);
+      if (failed == NULL)
+        abort();
+      status = LUTHR_LUA_RUNTIME_OK;
+      break;
+    }
     if (status == LUTHR_LUA_RUNTIME_OK)
       pending++;
   }
