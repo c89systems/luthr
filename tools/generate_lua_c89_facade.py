@@ -1020,6 +1020,8 @@ def main() -> int:
     write_generated_text(args.source, source(items), encoding="utf-8")
     symbols = {item[1] for item in items}
     symbols.add("lua_ident")
+    # The shipped interpreter links to the VM's private interrupt interface.
+    symbols.add("luthr_cli_set_interrupt_state")
     symbols.update(re.findall(
         r"^LUTHR_LUA_API\b[^;{}]*?\b(luthr_lua_[A-Za-z0-9_]+)\s*\(",
         strip_comments(facade), flags=re.MULTILINE))

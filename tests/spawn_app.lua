@@ -275,9 +275,44 @@ elseif mode == "execute_shutdown" then
         os.sleep(1)
     end
     os.remove(marker)
+elseif mode == "command_complete" then
+    local done, exit = channel(), channel()
+    local marker = quote(scratch .. ".escaped")
+    local command = "(sleep 1; printf escaped > " .. marker .. ") </dev/null >/dev/null 2>&1 & exit 7"
+    spawn(function()
+        local ok, kind, status = os.execute(command)
+        assert(not ok and kind == "exit" and status == 7)
+        local file <close> = assert(io.popen(command, "w"))
+        ok, kind, status = file:close()
+        assert(not ok and kind == "exit" and status == 7)
+        done:send(true)
+        exit:recv()
+    end)
+    assert(done:recv())
+    -- Keep the VM open beyond the descendant's delay.
+    os.sleep(1100)
+    assert(io.open(scratch .. ".escaped") == nil)
+    exit:send(true)
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "interrupt_recv" or mode == "interrupt_send" or mode == "interrupt_rendezvous" then
+    local main = coroutine.running()
+    local mailbox = channel(mode == "interrupt_send" and 1 or 0)
+    if mode == "interrupt_send" then mailbox:send("full") end
+    local waiting = mode == "interrupt_recv" and mailbox.recv or mailbox.send
+    local cleanup <close> = setmetatable({}, {__close = function()
+        io.stderr:write("closed after interrupt\n")
+    end})
+    spawn(function()
+        while true do
+            local frame = debug.getinfo(main, 0, "f")
+            if frame and frame.func == waiting then break end
+            os.sleep(1)
+        end
+        assert(io.open(scratch .. ".ready", "w")):close()
+    end)
+    waiting(mailbox, "message")
 else
     error("unknown spawn application mode: " .. tostring(mode))
 end

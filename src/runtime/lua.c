@@ -76,6 +76,8 @@ static void lstop (lua_State *L, lua_Debug *ar) {
   luaL_error(L, "interrupted!");
 }
 
+LuthrCliInterrupt luthr_cli_interrupt = {0, lstop};
+
 
 /*
 ** Function to be called at a C signal. Because a C signal cannot
@@ -86,8 +88,9 @@ static void lstop (lua_State *L, lua_Debug *ar) {
 static void laction (int i) {
   int flag = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
   setsignal(i, SIG_DFL); /* if another SIGINT happens, terminate process */
-  if (!luthr_cli_interrupt_tasks())
+  if (!luthr_cli_tasks_running())
     lua_sethook(globalL, lstop, flag, 1);
+  __atomic_store_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_RELEASE);
 }
 
 
@@ -169,7 +172,7 @@ static int docall (lua_State *L, int narg, int nres) {
   lua_pushcfunction(L, msghandler);  /* push message handler */
   lua_insert(L, base);  /* put it under function and args */
   globalL = L;  /* to be available to 'laction' */
-  luthr_cli_reset_interrupt();
+  __atomic_store_n(&luthr_cli_interrupt.requested, 0, __ATOMIC_RELAXED);
   setsignal(SIGINT, laction);  /* set C-signal handler */
   status = lua_pcall(L, narg, nres, base);
   setsignal(SIGINT, SIG_DFL); /* reset C-signal handler */
@@ -812,6 +815,7 @@ static int pmain (lua_State *L) {
     l_message(progname, "thread limit must be an integer between 2 and INT_MAX");
     return 0;
   }
+  luthr_cli_set_interrupt_state(L, &luthr_cli_interrupt);
   luai_openlibs(L);  /* open standard libraries */
   luthr_cli_preload_tasks(L);
   createargtable(L, argv, argc, script);  /* create table 'arg' */

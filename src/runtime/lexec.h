@@ -200,6 +200,8 @@ LUAI_FUNC void *luaQ_ownertoken (void);
 ** A wake with no registrations is a no-op. */
 LUAI_FUNC void luaQ_wait (lua_State *L, pthread_mutex_t *mutex,
                           pthread_cond_t *changed, LuaWaiter **waiters);
+LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
+                            pthread_cond_t *changed, LuaWaiter **waiters);
 /* Only for a rendezvous that can release every waiter without scheduling a
 ** continuation. The carrier sleeps with its existing execution slot. */
 LUAI_FUNC void luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mutex,

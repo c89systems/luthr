@@ -784,6 +784,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   luaA_initlock(&g->callbacks_access);
   g->tasks = NULL;
   g->task_admission_closed = 0;
+  g->cli_interrupt = NULL;
   g->task_stops = 0;
   g->operation_error = NULL;
   g->gcstate = GCSpause;

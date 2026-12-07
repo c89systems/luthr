@@ -20,7 +20,7 @@ struct job {
 /* Protect a snapshot's scheduler borrow until the main thread clears it. */
 static pthread_mutex_t active_mutex = PTHREAD_MUTEX_INITIALIZER;
 static luthr_lua_scheduler *active;
-static sig_atomic_t running, interrupted;
+static sig_atomic_t running;
 
 static void publish_scheduler(luthr_lua_scheduler *scheduler) {
   if (pthread_mutex_lock(&active_mutex) != 0)
@@ -30,12 +30,7 @@ static void publish_scheduler(luthr_lua_scheduler *scheduler) {
     abort();
 }
 
-void luthr_cli_reset_interrupt(void) {
-  __atomic_store_n(&interrupted, 0, __ATOMIC_RELAXED);
-}
-
-int luthr_cli_interrupt_tasks(void) {
-  __atomic_store_n(&interrupted, 1, __ATOMIC_RELAXED);
+int luthr_cli_tasks_running(void) {
   return __atomic_load_n(&running, __ATOMIC_RELAXED);
 }
 
@@ -100,8 +95,9 @@ static int run(lua_State *L) {
   publish_scheduler(scheduler);
   completion = (struct pollfd){luthr_lua_scheduler_fd(scheduler), POLLIN, 0};
   pending = 0;
-  for (lua_Integer i = 0; i < count && status == LUTHR_LUA_RUNTIME_OK &&
-                          !__atomic_load_n(&interrupted, __ATOMIC_RELAXED);
+  for (lua_Integer i = 0;
+       i < count && status == LUTHR_LUA_RUNTIME_OK &&
+       !__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED);
        i++) {
     status = luthr_lua_task_submit(scheduler, jobs[i].thread, 0, NULL,
                                    &jobs[i].task);
@@ -109,7 +105,7 @@ static int run(lua_State *L) {
       pending++;
   }
   while (pending != 0 && status == LUTHR_LUA_RUNTIME_OK && failed == NULL &&
-         !__atomic_load_n(&interrupted, __ATOMIC_RELAXED)) {
+         !__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED)) {
     for (lua_Integer i = 0; i < count; i++) {
       luthr_lua_task_result result;
       if (jobs[i].task == NULL)
@@ -159,7 +155,7 @@ static int run(lua_State *L) {
       luthr_lua_scheduler_release_to_vm(scheduler) != LUTHR_LUA_RUNTIME_OK)
     abort();
   __atomic_store_n(&running, 0, __ATOMIC_RELAXED);
-  if (__atomic_load_n(&interrupted, __ATOMIC_RELAXED))
+  if (__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED))
     return luaL_error(L, "interrupted!");
   if (status != LUTHR_LUA_RUNTIME_OK)
     return luaL_error(L, "luthr tasks: %s",
@@ -185,7 +181,7 @@ static int sleep_ms(lua_State *L) {
   while (nanosleep(&delay, &delay) != 0) {
     if (errno != EINTR)
       return luaL_error(L, "luthr sleep failed");
-    if (__atomic_load_n(&interrupted, __ATOMIC_RELAXED))
+    if (__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED))
       break;
   }
   return 0;

@@ -88,6 +88,9 @@ int luaPR_wait (lua_State *L, LuaProcess *process) {
   } while (observed < 0 && errno == EINTR);
   failure = errno;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
+  /* The shell may have returned with background jobs still in its group.
+  ** End the group while the unreaped leader still reserves its identity. */
+  if (observed == 0) stop(process);
   *process->link = process->next;
   if (process->next != NULL) process->next->link = process->link;
   luaX_checksync(pthread_mutex_unlock(&world->mutex));

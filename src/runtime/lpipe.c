@@ -15,7 +15,7 @@
 #include "ltask.h"
 
 static const char identity;
-enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_EOF };
+enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_INTERRUPTED, WAIT_EOF };
 typedef struct Delivery {
   int received;
 } Delivery;
@@ -126,9 +126,14 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   /* A peer can make progress before we register a waiter. Recheck the
   ** predicate under the same mutex so its wake cannot be lost. */
   if (!pipe->closed && (delivery != NULL ? !delivery->received :
-      sending ? pipe->count == pipe->capacity : pipe->count == 0) &&
-      luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
-    result = WAIT_STOPPED;
+      sending ? pipe->count == pipe->capacity : pipe->count == 0)) {
+    if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL) {
+      if (luaQ_waitcli(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
+        result = WAIT_INTERRUPTED;
+    }
+    else if (luaQ_waitstop(L, &pipe->mutex, &pipe->changed, &pipe->waiters))
+      result = WAIT_STOPPED;
+  }
   (*waiting)--;
   /* The active call keeps the mutex alive until this decrement. A drained
   ** close needs no object access on return. Leave the last retirement of
@@ -142,6 +147,15 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   luaW_restoreapi(scope);
   return result;
+}
+
+static l_noret waitfailure (lua_State *L, int result) {
+  if (result == WAIT_INTERRUPTED) {
+    lua_sethook(mainthread(G(L)), NULL, 0, 0);
+    luaL_error(L, "interrupted!");
+  }
+  lua_lock(L);
+  luaTK_throwstop(L);
 }
 
 static int send (lua_State *L, int values) {
@@ -176,7 +190,7 @@ static int send (lua_State *L, int values) {
       const TValue *chunk = s2v(L->ci->func.p + 2);
       unsigned slot = (pipe->head + pipe->count) % pipe->capacity;
       Delivery delivery = {0};
-      int stopped = 0;
+      int waited = WAIT_CHANGED;
       lua_assert(values || (ttisstring(chunk) && tsslen(tsvalue(chunk)) == size));
       luaC_prewrite(L, &owner->uv[slot].uv, chunk);
       luaA_store(L, &owner->uv[slot].uv, chunk);
@@ -188,9 +202,9 @@ static int send (lua_State *L, int values) {
       if (pipe->rendezvous) pipe->pending = &delivery;
       luaQ_wake(&pipe->changed, &pipe->waiters);
       while (pipe->rendezvous && !delivery.received && !pipe->closed) {
-        stopped = waitforchange(L, &access, &pipe->sending, &delivery) == WAIT_STOPPED;
+        waited = waitforchange(L, &access, &pipe->sending, &delivery);
         pipe = enter(L, &access, owner);
-        if (stopped) break;
+        if (waited != WAIT_CHANGED) break;
       }
       if (pipe->pending == &delivery) {
         discard(L, &access);
@@ -199,20 +213,19 @@ static int send (lua_State *L, int values) {
       {
         int sent = !pipe->rendezvous || delivery.received;
         retire(L, &access);
-        if (stopped) { lua_lock(L); luaTK_throwstop(L); }
+        if (waited != WAIT_CHANGED) waitfailure(L, waited);
         if (!sent) return luaL_error(L, "send on closed channel");
       }
       if (values) return 0;
       lua_pushinteger(L, cast(lua_Integer, size));
       return 1;
     }
-    int stopped = waitforchange(L, &access, &pipe->sending, NULL) == WAIT_STOPPED;
+    int waited = waitforchange(L, &access, &pipe->sending, NULL);
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready); /* This operation still owns its admission. */
-    if (stopped) {
+    if (waited != WAIT_CHANGED) {
       retire(L, &access);
-      lua_lock(L);
-      luaTK_throwstop(L);
+      waitfailure(L, waited);
     }
   }
 }
@@ -268,10 +281,9 @@ static int receivemethod (lua_State *L) {
     if (result == WAIT_EOF) break;
     pipe = enter(L, &access, owner);
     lua_assert(pipe->ready);
-    if (result == WAIT_STOPPED) {
+    if (result != WAIT_CHANGED) {
       retire(L, &access);
-      lua_lock(L);
-      luaTK_throwstop(L);
+      waitfailure(L, result);
     }
   }
  eof:
@@ -381,7 +393,7 @@ static void newpipe (lua_State *L, unsigned slots, int values, int rendezvous) {
   if (pthread_mutex_init(&pipe->mutex, NULL) != 0) {
     lua_lock(L); luaM_error(L);
   }
-  if (pthread_cond_init(&pipe->changed, NULL) != 0) {
+  if (luaQ_initmonotoniccond(&pipe->changed) != 0) {
     luaX_checksync(pthread_mutex_destroy(&pipe->mutex));
     lua_lock(L); luaM_error(L);
   }

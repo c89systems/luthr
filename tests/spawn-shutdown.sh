@@ -5,6 +5,51 @@ script=$1
 scratch=$2
 mode=$3
 shift 3
+if [[ "$mode" == interrupt_* ]]; then
+    ready=$scratch.ready
+    output=$scratch.output
+    rm -f -- "$ready" "$output"
+    "$@" "$script" "$mode" "$scratch" >"$output" 2>&1 &
+    child=$!
+    cleanup() {
+        if [[ -n "$child" ]]; then
+            kill -KILL "$child" 2>/dev/null || true
+            wait "$child" 2>/dev/null || true
+        fi
+        rm -f -- "$ready" "$output"
+    }
+    trap cleanup EXIT
+    deadline=$((SECONDS + 4))
+    while [[ ! -e "$ready" ]]; do
+        if (( SECONDS >= deadline )) || ! kill -0 "$child" 2>/dev/null; then
+            cat "$output" >&2
+            printf 'Interpreter did not enter %s\n' "$mode" >&2
+            exit 1
+        fi
+        sleep 0.01
+    done
+    kill -INT "$child"
+    deadline=$((SECONDS + 4))
+    while kill -0 "$child" 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            cat "$output" >&2
+            printf 'Interpreter did not finish %s after SIGINT\n' "$mode" >&2
+            exit 1
+        fi
+        sleep 0.01
+    done
+    status=0
+    wait "$child" || status=$?
+    child=
+    if [[ "$status" -ne 1 ]] || ! grep -Fq 'interrupted!' "$output" ||
+        ! grep -Fq 'closed after interrupt' "$output"; then
+        cat "$output" >&2
+        printf 'Interpreter exited %s with status %d\n' "$mode" "$status" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
 rm -f -- "$scratch.escaped"
 status=0
 "$@" "$script" "$mode" "$scratch" || status=$?

@@ -109,11 +109,13 @@ synchronous yield and resume semantics.
 zero pairs sends and receives directly. A positive capacity counts queued
 values. `send(value)` waits for space or a receiver. `recv()` returns the
 value and `true`, or `nil, false` after `close()` and drain. A table received
-through a channel is shared by reference.
+through a channel is shared by reference. Ctrl-C interrupts a channel wait
+on the interpreter's main thread.
 
 Inside spawned work, `os.execute` and `io.popen` use runtime-owned POSIX
-process groups. Shutdown stops the shell and descendants that stay in its
-group. Luthr reaps the direct child and preserves shell exit status.
+process groups. Luthr stops remaining processes in the group at command
+completion or pipe close and during VM shutdown. Luthr reaps the shell and
+preserves its exit status.
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
 VM shutdown.
 

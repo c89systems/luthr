@@ -1426,7 +1426,7 @@ add_test(NAME spawn_sdk_lifetime COMMAND spawn_sdk_test "${spawn_app}" start
   "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-lifetime" automatic)
 set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
-  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown process_exit)
+  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete process_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
@@ -1434,6 +1434,12 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${case}" ${case} "$<TARGET_FILE:spawn_sdk_test>")
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
       PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
+  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous)
+    add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
+      "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
+      ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 15)
   endforeach()
 endif()
 add_test(NAME stack_six_game COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/stack_six.lua"

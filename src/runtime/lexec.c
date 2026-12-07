@@ -4,12 +4,18 @@
 #include "lprefix.h"
 #include "lapi.h"
 #include "laccess.h"
+#include "lcli.h"
 #include "lexec.h"
 #include "lscheduler.h"
 #include "lstate.h"
 #include "ltask.h"
 #include <errno.h>
 #include <stdlib.h>
+
+LUA_API void luthr_cli_set_interrupt_state (lua_State *L,
+                                         const LuthrCliInterrupt *interrupt) {
+  G(L)->cli_interrupt = interrupt;
+}
 
 int luaQ_initmonotoniccond (pthread_cond_t *condition) {
 #if defined(__APPLE__)
@@ -266,6 +272,33 @@ static void unlinkwaiter (LuaWaiter *waiter) {
     else if (waiter->queue != NULL) waiter->queue->tail = waiter->link;
     waiter->link = NULL;
   }
+}
+
+static int hostinterrupted (lua_State *L) {
+  const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
+  return __atomic_load_n(&interrupt->requested, __ATOMIC_ACQUIRE) != 0 &&
+         lua_gethook(mainthread(G(L))) == interrupt->hook;
+}
+
+/* A signal handler cannot notify a pthread condition. While the CLI is
+** parked, periodically check the same interrupt used by its Lua hook. */
+int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
+                  LuaWaiter **waiters) {
+  struct timespec deadline;
+  LuaWaiter waiter;
+  int status;
+  if (hostinterrupted(L)) return 1;
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) luaX_checksync(errno);
+  deadline.tv_nsec += 50 * 1000 * 1000;
+  if (deadline.tv_nsec >= 1000000000) {
+    deadline.tv_sec++;
+    deadline.tv_nsec -= 1000000000;
+  }
+  linkwaiter(&waiter, NULL, waiters, NULL);
+  status = luaQ_timedwait(changed, mutex, &deadline);
+  if (status != ETIMEDOUT) luaX_checksync(status);
+  unlinkwaiter(&waiter);
+  return hostinterrupted(L);
 }
 
 static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
