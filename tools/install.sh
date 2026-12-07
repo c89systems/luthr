@@ -78,11 +78,9 @@ select_native() {
     printf 'Luthr local install uses native %s for %s\n' "$compiler" "$target"
 }
 
-# The pinned Bootlin programs run on x86_64 with the GNU ELF loader. Explicit
-# native installs can use a host compiler on other Linux hosts. A ready pin
-# still wins if the host can execute it, for example through binfmt.
-if [[ "$requested" == native && "$target" == *-linux-* ]] &&
-   [[ "$machine" != x86_64 || "$libc" != gnu || ! -x /lib64/ld-linux-x86-64.so.2 ]]; then
+# An explicit native install prefers a usable pin. Loader presence alone
+# does not establish that the compiler can run against the host libc.
+if [[ "$requested" == native && "$target" == *-linux-* ]]; then
     status=missing
     resolver=$lifecycle/cpkt-toolchains.sh
     if [[ -x "$resolver" ]]; then
@@ -90,7 +88,13 @@ if [[ "$requested" == native && "$target" == *-linux-* ]] &&
         status=$(sed -n 's/^status=//p' <<<"$description")
     fi
     case "$status" in
-        ready) ;;
+        ready)
+            pinned_compiler=$(sed -n 's/^cc=//p' <<<"$description")
+            [[ -x "$pinned_compiler" ]] || fail "toolchain discovery did not report a compiler for $target"
+            if ! diagnostic=$("$pinned_compiler" -E -x c - </dev/null 2>&1); then
+                printf '%s\n' "$diagnostic" >&2
+                select_native
+            fi ;;
         missing) select_native ;;
         *) fail "unexpected toolchain discovery result for $target: $status" ;;
     esac
