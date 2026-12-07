@@ -1387,9 +1387,9 @@ target_link_libraries(luthr_test_host PRIVATE luthr_shared)
 add_test(NAME interpreter COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/interpreter.lua")
 set_tests_properties(interpreter PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 set(interpreter_runner ${CMAKE_CROSSCOMPILING_EMULATOR})
-if(NOT interpreter_runner AND LUTHR_TARGET STREQUAL "x86_64-linux-musl")
-  # The shipped executable uses a system interpreter. A GNU workstation can
-  # launch it with the same pinned loader as the local bytecode compiler.
+if(NOT interpreter_runner AND LUTHR_COMPILER_LAUNCH)
+  # Shipped binaries use the system interpreter. Local tests use the same
+  # pinned loader and libc as the other selected-toolchain test programs.
   set(interpreter_runner ${LUTHR_COMPILER_LAUNCH})
 endif()
 add_test(NAME interpreter_version COMMAND "${CMAKE_COMMAND}"
