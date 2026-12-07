@@ -199,6 +199,24 @@ local function worker_growth()
     for _ = 1, calls do assert(finished:recv()) end
     assert(tasks.snapshot().workers == busy.workers)
     os.remove(release)
+
+    -- Closing a writer must deliver EOF while a separate command is live.
+    spawn(function()
+        local pipe <close> = assert(io.popen(command))
+        assert(pipe:read("l") == "ready")
+        assert(pipe:close())
+        finished:send("reader")
+    end)
+    spawn(function()
+        local pipe <close> = assert(io.popen("cat > /dev/null", "w"))
+        assert(pipe:write("through stdin"))
+        assert(pipe:close())
+        finished:send("writer")
+    end)
+    assert(finished:recv() == "writer")
+    assert(io.open(release, "w")):close()
+    assert(finished:recv() == "reader")
+    os.remove(release)
 end
 
 if mode == "channels" then

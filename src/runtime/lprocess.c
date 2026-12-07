@@ -21,6 +21,8 @@
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #define processenvironment (*_NSGetEnviron())
+/* A managed spawn must not see a pipe between creation and FD_CLOEXEC. */
+static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 #else
 extern char **environ;
 #define processenvironment environ
@@ -54,9 +56,16 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
   failure = posix_spawnattr_setpgroup(&attributes, 0);
   if (failure == 0)
     failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-  if (failure == 0)
+  if (failure == 0) {
+#if defined(__APPLE__)
+    luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+#endif
     failure = posix_spawn(&process->pid, "/bin/sh", actions, &attributes,
                           args, processenvironment);
+#if defined(__APPLE__)
+    luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+#endif
+  }
   posix_spawnattr_destroy(&attributes);
   if (failure != 0) return failure;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
@@ -126,24 +135,31 @@ void luaPR_restorepipe (const LuaPipeSignal *signal, int broken) {
   errno = saved;
 }
 
+static int openpipe (int descriptors[2]) {
+#if defined(__linux__)
+  return pipe2(descriptors, O_CLOEXEC) < 0 ? errno : 0;
+#else
+  int failure = 0;
+  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+  if (pipe(descriptors) < 0) failure = errno;
+  else if (fcntl(descriptors[0], F_SETFD, FD_CLOEXEC) < 0 ||
+           fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) < 0) {
+    failure = errno;
+    close(descriptors[0]);
+    close(descriptors[1]);
+  }
+  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+  return failure;
+#endif
+}
+
 FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
                  const char *mode) {
   posix_spawn_file_actions_t actions;
   int descriptors[2], parent, child, target, failure;
   FILE *stream;
-#if defined(__linux__)
-  if (pipe2(descriptors, O_CLOEXEC) < 0) return NULL;
-#else
-  if (pipe(descriptors) < 0) return NULL;
-  if (fcntl(descriptors[0], F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) < 0) {
-    failure = errno;
-    close(descriptors[0]);
-    close(descriptors[1]);
-    errno = failure;
-    return NULL;
-  }
-#endif
+  failure = openpipe(descriptors);
+  if (failure != 0) { errno = failure; return NULL; }
   parent = descriptors[mode[0] == 'w'];
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
