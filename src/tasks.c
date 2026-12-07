@@ -170,7 +170,8 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     scheduler->capacity.cpus = 1;
   process_limit = luaSC_threadlimit();
   check(pthread_mutex_lock(&G(L)->world.mutex));
-  selected.startup_limit = G(L)->scheduler_thread_limit;
+  selected.startup_limit =
+      __atomic_load_n(&G(L)->scheduler_thread_limit, __ATOMIC_ACQUIRE);
   check(pthread_mutex_unlock(&G(L)->world.mutex));
   selected.carriers =
       requested.carrier_limit ? requested.carrier_limit : process_limit;
@@ -369,7 +370,7 @@ luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *scheduler,
   int status;
   if (scheduler == NULL)
     return LUTHR_LUA_RUNTIME_ERR_ARG;
-  status = luaSC_setcarrierlimit(&scheduler->engine, limit);
+  status = luaSC_setcarrierlimit(&scheduler->engine, limit, 0);
   return status == 0           ? LUTHR_LUA_RUNTIME_OK
          : status == ECANCELED ? LUTHR_LUA_RUNTIME_ERR_CLOSED
                                : LUTHR_LUA_RUNTIME_ERR_ARG;
@@ -460,9 +461,10 @@ static int task_thread_limit(lua_State *L) {
       if (value > process_limit)
         status = EINVAL;
       else
-        g->scheduler_thread_limit = (unsigned)value;
+        __atomic_store_n(&g->scheduler_thread_limit, (unsigned)value,
+                         __ATOMIC_RELEASE);
     }
-    limit = g->scheduler_thread_limit;
+    limit = __atomic_load_n(&g->scheduler_thread_limit, __ATOMIC_ACQUIRE);
     if (limit == 0 || limit > process_limit)
       limit = process_limit;
   } else if (!__atomic_load_n(&engine->ready, __ATOMIC_ACQUIRE)) {
@@ -473,7 +475,7 @@ static int task_thread_limit(lua_State *L) {
   }
   check(pthread_mutex_unlock(&g->world.mutex));
   if (engine != NULL && set && status == 0) {
-    status = luaSC_setcarrierlimit(engine, (unsigned)value);
+    status = luaSC_setcarrierlimit(engine, (unsigned)value, 1);
     limit = (unsigned)value;
   }
   lua_unlock(L);

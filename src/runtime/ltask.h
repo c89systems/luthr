@@ -97,6 +97,7 @@ LUAI_FUNC int luaTK_await (lua_State *L, LuaTaskRoot *task,
 ** Repeated requests are idempotent. No state gate, allocation or native join.
 ** Owned registered waits are notified; this never acknowledges native completion. */
 LUAI_FUNC int luaTK_requeststop (LuaTaskRoot *task);
+LUAI_FUNC void luaTK_cancelledwait (lua_State *L);
 /* Private, irreversible VM task-admission gate. Requests stop for every
 ** admitted/running task, then notifies owned waits without retaining the world
 ** mutex across resource locks. No state gate, allocation, task join, or result

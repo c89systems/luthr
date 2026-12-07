@@ -3462,7 +3462,7 @@ static void destroy_while_reaping(struct fixture *f) {
   f->destroyer = pthread_self();
   f->retired_worker = luaSC_carrier(s, 2)->thread;
   __atomic_store_n(&f->observe_reap, 1, __ATOMIC_RELEASE);
-  require(luaSC_setcarrierlimit(s, 2) == 0);
+  require(luaSC_setcarrierlimit(s, 2, 0) == 0);
   /* Hold the reaper until destruction begins joining its live workers. */
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (f->retired_joins == 0)

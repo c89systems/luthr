@@ -335,9 +335,9 @@ elseif mode == "execute_shutdown" then
         os.sleep(1)
     end
     os.remove(marker)
-elseif mode == "cleanup_at_ceiling" then
+elseif mode == "cleanup_at_ceiling" or mode == "shell_cleanup_at_ceiling" then
     local tasks = require("luthr.tasks")
-    local ready, empty = channel(1), channel()
+    local ready, empty, peer_done = channel(1), channel(), channel(1)
     local reason, peer_closed, failed_closed = {}
     local ok, err = pcall(tasks.run, {
         function()
@@ -346,14 +346,21 @@ elseif mode == "cleanup_at_ceiling" then
                 for i = 1, 10000000 do total = total + i end
                 os.sleep(1)
                 peer_closed = total > 0
+                peer_done:send(true)
             end})
             ready:send(true)
             empty:recv()
         end,
         function()
             local cleanup <close> = setmetatable({}, {__close = function()
-                os.sleep(60000)
-                failed_closed = true
+                if mode == "shell_cleanup_at_ceiling" then
+                    local executed, message, code = os.execute("exec sleep 20")
+                    assert(not executed and message ~= "exit" and
+                        message ~= "signal" and type(code) == "number")
+                else
+                    os.sleep(60000)
+                end
+                failed_closed = peer_done:recv()
             end})
             assert(ready:recv())
             error(reason, 0)

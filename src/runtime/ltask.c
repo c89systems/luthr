@@ -113,6 +113,20 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   return status;
 }
 
+/* The channel rechecked its state and is about to report cancellation. */
+void luaTK_cancelledwait (lua_State *L) {
+  LuaExecution *execution = luaQ_current();
+  LuaTaskRoot *task = execution == NULL ? NULL :
+    __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+  LuaWorld *world = &G(L)->world;
+  if (task == NULL || task->global != G(L)) return;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  if (task->phase == LUA_TASK_FINISHING &&
+      (task->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED))
+    task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+}
+
 int luaTK_admissionclosed (global_State *global) {
   LuaWorld *world = &global->world;
   int closed;

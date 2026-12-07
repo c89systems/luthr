@@ -136,7 +136,11 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
       int waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
                                     &pipe->waiters);
       if (waited == LUA_CHANNEL_STOPPED) result = WAIT_STOPPED;
-      else if (waited == LUA_CHANNEL_CANCELLED) result = WAIT_CANCELLED;
+      /* Cleanup cancellation can race a peer's final delivery. */
+      else if (waited == LUA_CHANNEL_CANCELLED &&
+               (delivery != NULL ? !delivery->received :
+                                   sending || pipe->count == 0))
+        result = WAIT_CANCELLED;
     }
   }
   (*waiting)--;
@@ -156,7 +160,10 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
 
 static l_noret waitfailure (lua_State *L, int result) {
   if (result == WAIT_INTERRUPTED) luaQ_cliinterrupt(L);
-  if (result == WAIT_CANCELLED) luaL_error(L, "channel wait cancelled");
+  if (result == WAIT_CANCELLED) {
+    luaTK_cancelledwait(L);
+    luaL_error(L, "channel wait cancelled");
+  }
   lua_lock(L);
   luaTK_throwstop(L);
 }

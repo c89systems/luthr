@@ -169,10 +169,11 @@ call returns after every submitted function exits and discards its return
 values. Work started by `coroutine.spawn` belongs to the VM and can outlive
 the group. The first task failure starts peer cancellation before its cleanup
 finishes. The caller receives the error after cleanup. If the runner cancels a
-channel wait in that cleanup, it preserves the original error. Ctrl-C
+wait in that cleanup, it preserves the original error. Ctrl-C
 requests cancellation at runtime boundaries.
 Cancellation wakes sleeps and channel waits during cleanup and terminates shell
-commands currently running through a group task's `os.execute`. A protected
+commands currently running through a group task's `os.execute`. Managed shell
+commands requested during failed cleanup return a cancellation error. A protected
 call can catch the interrupt and start another group.
 When a group task or a coroutine it spawned calls `os.exit(status, true)`,
 the interpreter retires the group, closes the VM on the main thread, and exits
@@ -206,7 +207,8 @@ package loading.
 `tasks.thread_limit()` reports the VM worker limit. Pass a number to change it
 within the configured ceiling. Before the scheduler starts, a low limit also
 constrains automatic slot sizing. After startup, the limit must leave one
-worker beyond the selected Lua slots. Lowering it lets active native calls
+worker beyond the selected Lua slots. A Lua setting survives the end of a
+task group. Lowering it lets active native calls
 and affinity pins finish before the excess workers retire.
 
 ## Compile and inspect bytecode

@@ -166,11 +166,10 @@ static int eligible (LuaScheduledTask *task, LuaCarrier *carrier) {
   ** No foreign activation can start on the reserved carrier. */
   return !task->native_pending || nativecarrier(task, carrier) ||
     (affinity == NULL &&
-     ((task->native_routing == ROUTE_RECHECK && !nativeroute(task)) ||
-      (task->native_routing == ROUTE_STOP_ONLY &&
-       (__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE) ||
-        luaSC_workercount(task->scheduler) <
-          luaSC_carrierlimit(task->scheduler)))));
+     (task->native_routing == ROUTE_RECHECK ? !nativeroute(task) :
+      (luaSC_workercount(task->scheduler) < luaSC_carrierlimit(task->scheduler) ||
+       (task->native_routing == ROUTE_STOP_ONLY &&
+        __atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE)))));
 }
 
 static int runnableon (LuaScheduledTask *task, LuaCarrier *carrier, int stopped) {
@@ -805,13 +804,15 @@ static void clearnativequeue (LuaScheduler *s) {
                       __ATOMIC_SEQ_CST);
 }
 
-int luaSC_setcarrierlimit (LuaScheduler *s, unsigned limit) {
+int luaSC_setcarrierlimit (LuaScheduler *s, unsigned limit, int remember) {
   unsigned old;
   if (limit <= s->config.slots || limit > s->config.carriers) return EINVAL;
   lock(s);
   if (s->closed) { unlock(s); return ECANCELED; }
   old = luaSC_carrierlimit(s);
   __atomic_store_n(&s->carrier_limit, limit, __ATOMIC_RELEASE);
+  if (remember)
+    __atomic_store_n(&s->global->scheduler_thread_limit, limit, __ATOMIC_RELEASE);
   publishcapacity(s, luaSC_workercount(s));
   if (limit < old) kickretirement(s);
   if (limit > old) wakework(s, 1);
@@ -1913,7 +1914,8 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     LuaScheduler *expected = NULL;
     luaX_checksync(pthread_mutex_lock(&g->world.mutex));
     if (g->task_admission_closed) status = ECANCELED;
-    else if (g->scheduler_thread_limit != config->startup_limit) status = EBUSY;
+    else if (__atomic_load_n(&g->scheduler_thread_limit, __ATOMIC_ACQUIRE) !=
+             config->startup_limit) status = EBUSY;
     else if (!__atomic_compare_exchange_n(&g->scheduler, &expected, s, 0,
               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) status = EBUSY;
     luaX_checksync(pthread_mutex_unlock(&g->world.mutex));

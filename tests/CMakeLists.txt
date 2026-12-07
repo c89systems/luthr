@@ -157,7 +157,8 @@ target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${lut
 target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
 target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=pthread_mutex_unlock -Wl,--wrap=luaCT_pause -Wl,--wrap=luaW_detach)
-foreach(case IN ITEMS affinity affinity_cancel native_route_cancel opaque_wait opaque_cancel nested wait completion_waiters
+foreach(case IN ITEMS affinity affinity_cancel native_route_cancel native_route_grow_cleanup
+    opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
     callback_dispatch callback_release_window native_standby native_wake_single native_wake_batch
     standby_lua_queue stream
@@ -1457,7 +1458,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   # A regular file as TMPDIR catches a lingering pipe entering Darwin's FIFO path.
   set_tests_properties(spawn_cli_linger spawn_sdk_linger
     PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
-  foreach(case IN ITEMS cleanup_at_ceiling failure_stops_submissions)
+  foreach(case IN ITEMS cleanup_at_ceiling shell_cleanup_at_ceiling failure_stops_submissions)
     add_test(NAME spawn_cli_${case} COMMAND "${cli_test_target}"
       --max-threads 2 "${spawn_app}" ${case})
     set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)

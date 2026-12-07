@@ -1,5 +1,10 @@
 local tasks = require("luthr.tasks")
 assert(tasks.workers() == 0)
+local initial_limit = tasks.thread_limit()
+tasks.run({function() assert(tasks.thread_limit(2) == 2) end}, 1)
+assert(tasks.thread_limit() == 2)
+tasks.run({function() assert(tasks.thread_limit() == 2) end}, 1)
+assert(tasks.thread_limit(initial_limit) == initial_limit)
 assert(not pcall(tasks.pipe, 65))
 assert(not pcall(tasks.sleep, -1))
 

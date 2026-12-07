@@ -107,9 +107,15 @@ static int launch (pid_t *pid, const char *command,
 
 /* Caller holds world.mutex. */
 static int stopped (global_State *g, LuaProcess *process) {
+  LuaTaskRoot *waiter = process->waiter_task;
+  if (waiter != NULL && waiter->phase == LUA_TASK_FINISHING) {
+    /* A shell wait here could occupy the permit a peer needs to unwind. */
+    waiter->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
+    return 1;
+  }
   return g->task_admission_closed ||
-         (process->waiter_task != NULL &&
-          process->waiter_task->cleanup_cancelled);
+         (waiter != NULL &&
+          (waiter->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED));
 }
 
 static int start (lua_State *L, LuaProcess *process, const char *command,

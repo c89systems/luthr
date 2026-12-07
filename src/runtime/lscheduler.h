@@ -164,7 +164,7 @@ l_sinline unsigned luaSC_carrierlimit (const LuaScheduler *s) {
 LUAI_FUNC int luaSC_init (lua_State *, LuaScheduler *, const LuaSchedulerConfig *);
 LUAI_FUNC unsigned luaSC_threadlimit (void);
 LUAI_FUNC int luaSC_setthreadlimit (unsigned);
-LUAI_FUNC int luaSC_setcarrierlimit (LuaScheduler *, unsigned);
+LUAI_FUNC int luaSC_setcarrierlimit (LuaScheduler *, unsigned, int);
 LUAI_FUNC unsigned luaSC_nativeactive (const LuaScheduler *);
 LUAI_FUNC void luaSC_entermanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leavemanaged (LuaExecution *);

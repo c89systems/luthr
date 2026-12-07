@@ -648,7 +648,7 @@ typedef struct global_State {
   LuaTableWriter table_writers[LUA_TABLE_WRITERS];
   pthread_mutex_t hash_wait_mutex[LUA_HASH_WAIT_SHARDS];
   struct LuaScheduler *scheduler;
-  unsigned scheduler_thread_limit;  /* world.mutex; initial Lua override */
+  unsigned scheduler_thread_limit;  /* atomic; Lua override for later schedulers */
   struct LuaProcess *spawn_processes;  /* world.mutex; unreaped owned commands */
   struct LuaAllocPage *allocation_pages[LUA_ALLOC_POOLS];  /* pool mutex */
   struct LuaAllocPage *allocation_dirty;  /* atomic changed-page queue */

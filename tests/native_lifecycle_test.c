@@ -167,10 +167,11 @@ static void *allocate(void *context, void *block, size_t old, size_t size) {
   return replacement;
 }
 
-static void init(struct fixture *f) {
+static void init_with_max(struct fixture *f, unsigned max_workers) {
   LuaSchedulerConfig config = {.slots = 1,
-                               .carriers = 3,
-                               .native_limit = 2,
+                               .carriers = max_workers,
+                               .carrier_target = 3,
+                               .native_limit = max_workers - 1,
                                .quantum_polls = 1,
                                .callback_limit = 1};
   active = f;
@@ -183,6 +184,8 @@ static void init(struct fixture *f) {
   luaP_newpipe(f->main, 1);
   lua_setglobal(f->main, "event");
 }
+
+static void init(struct fixture *f) { init_with_max(f, 3); }
 
 static void execute(lua_State *L, const char *source) {
   int status = luaL_loadstring(L, source);
@@ -236,7 +239,7 @@ static void queued(struct fixture *f, unsigned i) {
     LuaScheduledTask *task;
     require(pthread_mutex_lock(&s->slots[0].mutex) == 0);
     for (task = s->slots[0].head; task != NULL; task = task->next)
-      if (task == &f->tasks[i])
+      if (task == &f->tasks[i] && task->native_pending)
         found = 1;
     require(pthread_mutex_unlock(&s->slots[0].mutex) == 0);
     if (!found)
@@ -359,11 +362,11 @@ static int pinned_call(lua_State *L) {
   return 1;
 }
 
-enum affinity_cancel { NO_CANCEL, CANCEL_OWNER, CANCEL_PROBE };
+enum affinity_cancel { NO_CANCEL, CANCEL_OWNER, CANCEL_PROBE, GROW_CLEANUP };
 
 static void affinity(struct fixture *f, enum affinity_cancel cancel,
                      int opaque) {
-  init(f);
+  init_with_max(f, cancel == GROW_CLEANUP ? 4 : 3);
   if (opaque)
     foreign(f, "pinned", pinned_call);
   else
@@ -395,13 +398,24 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
            0);
     require(collect(f, 3, LUA_OK) == 42);
     require(f->cpu_on_reserved == 1);
-    submit(f, 4, "return probe()", 0);
+    if (cancel == GROW_CLEANUP)
+      submit(f, 4,
+             "local close <close> = setmetatable({}, "
+             "{__close=function() probe() end}); error(42,0)",
+             0);
+    else
+      submit(f, 4, "return probe()", 0);
     queued(f, 4);
     require(f->probes == 0); /* the only idle carrier owns the pin */
     if (cancel == CANCEL_PROBE) {
       require(luaTK_requeststop(&f->tasks[4].root) == LUA_OK);
       (void)collect(f, 4, LUA_ERRRUN);
       require(f->probes == 0 && luaSC_nativeactive(&f->scheduler) == 2);
+    }
+    if (cancel == GROW_CLEANUP) {
+      require(luaSC_setcarrierlimit(&f->scheduler, 4, 0) == 0);
+      require(collect(f, 4, LUA_ERRRUN) == 42);
+      require(f->probes == 1 && luaSC_workercount(&f->scheduler) == 4);
     }
   }
   if (cancel == CANCEL_OWNER)
@@ -414,7 +428,7 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
   require(collect(f, 1, LUA_OK) == 100);
   if (!opaque) {
     require(collect(f, 2, LUA_OK) == 101);
-    if (cancel != CANCEL_PROBE) {
+    if (cancel != CANCEL_PROBE && cancel != GROW_CLEANUP) {
       require(collect(f, 4, LUA_OK) == 42);
       require(f->probes == 1);
     }
@@ -1151,6 +1165,8 @@ int main(int argc, char **argv) {
     affinity(f, CANCEL_OWNER, 0);
   else if (strcmp(argv[1], "native_route_cancel") == 0)
     affinity(f, CANCEL_PROBE, 0);
+  else if (strcmp(argv[1], "native_route_grow_cleanup") == 0)
+    affinity(f, GROW_CLEANUP, 0);
   else if (strcmp(argv[1], "opaque_wait") == 0)
     affinity(f, NO_CANCEL, 1);
   else if (strcmp(argv[1], "opaque_cancel") == 0)
