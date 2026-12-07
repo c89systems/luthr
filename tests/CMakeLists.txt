@@ -1454,6 +1454,9 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
       PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
+  # A regular file as TMPDIR catches a lingering pipe entering Darwin's FIFO path.
+  set_tests_properties(spawn_cli_linger spawn_sdk_linger
+    PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
   foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous
       interrupt_sleep interrupt_group interrupt_command group_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
