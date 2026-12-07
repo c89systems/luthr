@@ -6,7 +6,6 @@ requested=$2
 config=$3
 jobs=$4
 lifecycle=$5
-default_target=$6
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 fail() { printf 'luthr install: %s\n' "$*" >&2; exit 1; }
@@ -66,11 +65,9 @@ for name in BINDIR LIBDIR INCLUDEDIR DATADIR; do
     fi
 done
 
-build_dir=$PWD/build/$target/$config
-if [[ "$target" == "$default_target" ]]; then build_dir=$PWD/build/$config; fi
-if [[ "$BINDIR:$LIBDIR:$INCLUDEDIR:$DATADIR" != bin:lib:include:share ]]; then
-    build_dir=$PWD/build/local-install/$target/$config
-fi
+# The product-only configuration uses its own build state, including when
+# its install directories match those of the normal test build.
+build_dir=$PWD/build/local-install/$target/$config
 compiler_args=()
 # The pinned Bootlin programs run on x86_64 with the GNU ELF loader. Explicit
 # native installs can use a host compiler on other Linux hosts. A ready pin

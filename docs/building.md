@@ -212,6 +212,7 @@ regular users and `/usr/local` for root. `CONFIG`, `PREFIX`, and `DESTDIR`
 select the build configuration, install prefix, and optional staging root.
 Use `BINDIR`, `LIBDIR`, `INCLUDEDIR`, and `DATADIR` for directories inside
 the prefix. Their defaults are `bin`, `lib`, `include`, and `share`.
+Local installs build under `build/local-install/` and preserve the test configuration.
 
 Linux installs use the pinned Bootlin collection for the host ABI.
 Provision it with `make prepare TARGET=<host-target>`. `make install TARGET=native`

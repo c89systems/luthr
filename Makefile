@@ -126,7 +126,7 @@ racecheck:
 	ctest --test-dir "$(RACE_FALLBACK_DIR)" -T MemCheck -R '^cross_api_foreign_error$$' --overwrite 'MemoryCheckCommandOptions=--tool=helgrind --error-exitcode=1 --history-level=approx --fair-sched=yes' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 	ctest --test-dir "$(RACE_BUILD_DIR)" -L parallel -E '^cross_api_foreign_error$$' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 install:
-	bash "$(ROOT)/tools/install.sh" "$(INSTALL_MAKE)" "$(INSTALL_TARGET)" "$(CONFIG)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(DEFAULT_TARGET)"
+	bash "$(ROOT)/tools/install.sh" "$(INSTALL_MAKE)" "$(INSTALL_TARGET)" "$(CONFIG)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)"
 stage-install: build
 	cmake "-Dbuild_dir=$(BUILD_DIR)" "-Dsdk_dir=$(ROOT)/build/install/$(TARGET)/$(CONFIG)" -P "$(ROOT)/cmake/StageSdk.cmake"
 package: configure
