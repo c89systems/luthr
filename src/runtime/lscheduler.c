@@ -2047,7 +2047,8 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   return LUA_OK;
 }
 
-int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs) {
+int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
+                  int linger) {
   LuaScheduledTask *task;
   LuaWorldScope scope = luaW_suspendapi();
   int status;
@@ -2058,6 +2059,7 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs) {
   else {
     memset(task, 0, sizeof(*task));
     task->root.detached = 1;
+    task->root.linger = linger;
     if (s->global->policy_factory != NULL &&
         !s->global->policy_factory(child, NULL, s->global->policy_context,
                                     &task->policy)) status = ENOMEM;

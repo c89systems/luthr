@@ -221,7 +221,7 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-int luaSP_spawn(lua_State *L, lua_State *child, int nargs) {
+int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
   LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
   if (engine == NULL) {
     luthr_lua_scheduler *scheduler;
@@ -232,7 +232,7 @@ int luaSP_spawn(lua_State *L, lua_State *child, int nargs) {
     engine = &scheduler->engine;
     engine->vm_owned = 1;
   }
-  return luaSC_spawn(L, engine, child, nargs);
+  return luaSC_spawn(L, engine, child, nargs, linger);
 }
 
 int luaSP_hostbusy(lua_State *L) {

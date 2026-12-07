@@ -278,14 +278,33 @@ int luaB_cocreate (lua_State *L) {
 static int cospawn (lua_State *L) {
   lua_State *child;
   LuaWorldScope scope;
-  int status, count = lua_gettop(L);
-  luaL_checktype(L, 1, LUA_TFUNCTION);
+  int status, count, linger = 0;
+  if (lua_istable(L, 1)) {
+    int type;
+    lua_pushliteral(L, "linger");
+    type = lua_rawget(L, 1);
+    if (type == LUA_TBOOLEAN)
+      linger = lua_toboolean(L, -1);
+    else if (lua_isinteger(L, -1)) {
+      lua_Integer value = lua_tointeger(L, -1);
+      luaL_argcheck(L, value == 0 || value == 1, 1,
+                      "linger must be a boolean or 0 or 1");
+      linger = cast_int(value);
+    }
+    else luaL_argcheck(L, type == LUA_TNIL, 1,
+                        "linger must be a boolean or 0 or 1");
+    lua_pop(L, 1);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_remove(L, 1);
+  }
+  else luaL_checktype(L, 1, LUA_TFUNCTION);
+  count = lua_gettop(L);
   child = lua_newthread(L);
   lua_insert(L, 1);  /* Keep the new coroutine rooted during admission. */
   scope = luaW_suspendapi();
   if (lua_checkstack(child, count)) {
     lua_xmove(L, child, count);
-    status = luaSP_spawn(L, child, count - 1);
+    status = luaSP_spawn(L, child, count - 1, linger);
   }
   else status = ENOMEM;
   luaW_restoreapi(scope);

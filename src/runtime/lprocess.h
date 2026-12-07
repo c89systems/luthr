@@ -21,7 +21,8 @@ typedef struct LuaProcess {
 } LuaProcess;
 
 struct global_State;
-LUAI_FUNC int luaPR_managed (void);
+LUAI_FUNC int luaPR_spawned (void);
+LUAI_FUNC int luaPR_managedpipe (lua_State *);
 LUAI_FUNC l_noret luaPR_exit (lua_State *, int);
 /* Returns whether the current task owns the command. */
 LUAI_FUNC int luaPR_execute (lua_State *, const char *, int *);

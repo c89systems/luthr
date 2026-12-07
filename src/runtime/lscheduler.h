@@ -176,7 +176,7 @@ LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
 LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
-LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int);
+LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int, int);
 LUAI_FUNC void luaSC_drainspawned (LuaScheduler *);
 /* Completion is acknowledged only after the final outgoing context is saved.
 ** Waiting doesn't join an opaque native activation or discard its outcome. */

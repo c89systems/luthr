@@ -332,6 +332,46 @@ elseif mode == "execute_shutdown" then
         os.sleep(1)
     end
     os.remove(marker)
+elseif mode == "linger" then
+    local release = quote(scratch .. ".release")
+    local function command(label)
+        return "(n=0; while [ ! -f " .. release ..
+            " ] && [ \"$n\" -lt 200 ]; do sleep 0.02; n=$((n+1)); done; [ -f " ..
+            release .. " ] && : > " .. quote(scratch .. "." .. label) ..
+            ") </dev/null >/dev/null 2>&1 & printf ok; exit 7"
+    end
+    local done = channel()
+    local function execute(label, empty, expected)
+        assert(empty == nil and expected == 7)
+        local ok, kind, status = os.execute("exec >/dev/null; " .. command(label))
+        assert(not ok and kind == "exit" and status == expected)
+        done:send(true)
+    end
+    assert(not pcall(spawn, {linger = 2}, execute))
+    assert(not pcall(spawn, {linger = "false"}, execute))
+    assert(not pcall(spawn, {linger = true}))
+    spawn({linger = true}, execute, "execute", nil, 7)
+    assert(done:recv())
+    spawn({linger = 1}, function()
+        local file <close> = assert(io.popen(command("popen")))
+        assert(file:read("a") == "ok")
+        local ok, kind, status = file:close()
+        assert(not ok and kind == "exit" and status == 7)
+        done:send(true)
+    end)
+    assert(done:recv())
+    spawn({linger = false}, execute, "false", nil, 7)
+    assert(done:recv())
+    spawn({linger = 0}, execute, "zero", nil, 7)
+    assert(done:recv())
+    local ready = scratch .. ".ready"
+    spawn({linger = true}, os.execute, ": > " .. quote(ready) ..
+        "; sleep 0.25; : > " .. quote(scratch .. ".waited"))
+    while true do
+        local file = io.open(ready)
+        if file then file:close(); break end
+        os.sleep(1)
+    end
 elseif mode == "command_complete" then
     local done, exit = channel(), channel()
     local marker = quote(scratch .. ".escaped")

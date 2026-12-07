@@ -485,7 +485,7 @@ static int io_popen (lua_State *L) {
 #if defined(LUA_USE_POSIX)
   /* A spawned launch must not wait for unrelated writers across the VM.
   ** Flush the inputs a command needs before opening its managed pipe. */
-  if (luaPR_managed()) return io_spawnpopen(L, filename, mode);
+  if (luaPR_managedpipe(L)) return io_spawnpopen(L, filename, mode);
 #endif
   p = newprefile(L);
   errno = 0;

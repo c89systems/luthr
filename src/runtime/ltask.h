@@ -25,6 +25,7 @@ typedef struct LuaTaskRoot {
   int status;
   int results;
   int detached;  /* runtime-owned Lua invocation */
+  int linger;  /* use libc's shell process lifetime */
   int cli_group;  /* belongs to the active CLI tasks.run call */
   int cleanup_cancelled;  /* world mutex; CLI group is abandoning the task */
   int stop_requested;  /* atomic, sticky until the record is retired */

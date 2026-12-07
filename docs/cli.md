@@ -113,8 +113,8 @@ through a channel is shared by reference. Ctrl-C interrupts a channel wait
 on the interpreter's main thread. A channel operation that would wait during
 VM destruction raises a Lua error so cleanup can continue.
 
-Inside spawned work, `os.execute` and `io.popen` use runtime-owned POSIX
-process groups. Luthr stops remaining processes in the group at command
+By default, `os.execute` and `io.popen` inside spawned work use runtime-owned
+POSIX process groups. Luthr stops remaining processes in the group at command
 completion or pipe close and during VM shutdown. Luthr reaps the shell and
 preserves its exit status. Managed commands require waitable children.
 Embedders must leave these children for Luthr to reap and must keep
@@ -128,6 +128,13 @@ unlinks the FIFO before starting the shell.
 Before starting a managed command that reads buffered output, call
 `file:flush()` or close the stream that produced it. Managed `io.popen` leaves
 other tasks' buffered streams alone.
+
+`coroutine.spawn({linger = true}, fn, ...)` uses the ordinary Lua libc
+paths for `os.execute` and `io.popen` in that task. The option defaults to
+false and accepts the integers `0` and `1` as aliases. Luthr leaves those
+subprocesses to libc, so they can outlive the VM. Active calls and pipe
+closes still follow libc's blocking behavior.
+
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
 task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
 

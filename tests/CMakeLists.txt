@@ -1443,7 +1443,7 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
       "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${setting}" "${setting}")
     set_tests_properties(spawn_sdk_${setting} PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
   endforeach()
-  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete
+  foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete linger
       command_complete_reader command_complete_writer process_exit main_exit
       cleanup_wait blocked_cleanup_wait)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"

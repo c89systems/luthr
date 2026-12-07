@@ -38,9 +38,14 @@ static LuaTaskRoot *currenttask (void) {
     __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
 }
 
-int luaPR_managed (void) {
+int luaPR_spawned (void) {
   LuaTaskRoot *task = currenttask();
   return task != NULL && task->detached;
+}
+
+int luaPR_managedpipe (lua_State *L) {
+  LuaTaskRoot *task = currenttask();
+  return task != NULL && task->global == G(L) && task->detached && !task->linger;
 }
 
 /* Ordinary and managed streams share a process. Seal ordinary descriptors
@@ -175,7 +180,7 @@ int luaPR_execute (lua_State *L, const char *command, int *status) {
   LuaProcess process;
   LuaTaskRoot *task = currenttask();
   int failure;
-  if (task == NULL || task->global != G(L) ||
+  if (task == NULL || task->global != G(L) || task->linger ||
       (!task->detached && !task->cli_group)) return 0;
   process.waiter_task = task->cli_group ? task : NULL;
   failure = start(L, &process, command, NULL);

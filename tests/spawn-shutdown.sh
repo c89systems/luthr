@@ -54,6 +54,26 @@ if [[ "$mode" == interrupt_* ]]; then
     exit 0
 fi
 
+if [[ "$mode" == linger ]]; then
+    cleanup_linger() {
+        rm -f -- "$scratch.release" "$scratch.execute" "$scratch.popen" \
+            "$scratch.false" "$scratch.zero" "$scratch.ready" "$scratch.waited"
+    }
+    cleanup_linger
+    trap cleanup_linger EXIT
+    "$@" "$script" "$mode" "$scratch"
+    test -f "$scratch.waited"
+    touch "$scratch.release"
+    deadline=$((SECONDS + 3))
+    until [[ -f "$scratch.execute" && -f "$scratch.popen" ]] || (( SECONDS >= deadline )); do
+        sleep 0.01
+    done
+    [[ -f "$scratch.execute" && -f "$scratch.popen" ]]
+    sleep 0.1
+    [[ ! -e "$scratch.false" && ! -e "$scratch.zero" ]]
+    exit
+fi
+
 rm -f -- "$scratch.escaped"
 if [[ "$mode" == group_exit || "$mode" == main_exit || "$mode" == *cleanup_wait ]]; then
     rm -f -- "$scratch.closed"
