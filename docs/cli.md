@@ -121,6 +121,9 @@ Embedders must leave these children for Luthr to reap and must keep
 fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
 On Linux, managed write pipes expose a buffered C stream whose underlying
 descriptor is private. Use stream operations from C bindings.
+Before starting a managed command that reads buffered output, call
+`file:flush()` or close the stream that produced it. Managed `io.popen` leaves
+other tasks' buffered streams alone.
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
 task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
 

@@ -179,6 +179,24 @@ local function commands()
     assert(io.open(release, "w")):close()
     assert(output:recv())
     os.remove(release)
+
+    local buffered = scratch .. ".buffered"
+    local writer <close> = assert(io.open(buffered, "w"))
+    assert(writer:setvbuf("full"))
+    assert(writer:write("command input"))
+    local function read_buffered()
+        local reader <close> = assert(io.popen("cat " .. quote(buffered)))
+        local contents = assert(reader:read("a"))
+        assert(reader:close())
+        output:send(contents)
+    end
+    spawn(read_buffered)
+    assert(output:recv() == "")
+    assert(writer:flush())
+    spawn(read_buffered)
+    assert(output:recv() == "command input")
+    assert(writer:close())
+    os.remove(buffered)
 end
 
 local function worker_growth()
