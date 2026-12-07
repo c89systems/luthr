@@ -152,6 +152,8 @@
 #if defined(LUA_USE_IOS)
 /* Despite claiming to be ISO C, iOS does not implement 'system'. */
 #define l_system(cmd) ((cmd) == NULL ? 0 : -1)
+#elif defined(__APPLE__) && defined(LUA_USE_POSIX)
+#define l_system(cmd)  ((cmd) == NULL ? system(NULL) : luaPR_system(cmd))
 #else
 #define l_system(cmd)	system(cmd)  /* default definition */
 #endif

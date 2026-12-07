@@ -197,6 +197,28 @@ local function commands()
     assert(output:recv() == "command input")
     assert(writer:close())
     os.remove(buffered)
+
+    -- Waiting for an ordinary shell leaves managed command admission open.
+    local launch = scratch .. ".launch"
+    local replied = scratch .. ".replied"
+    os.remove(launch)
+    os.remove(replied)
+    spawn(function()
+        while true do
+            local notice = io.open(launch)
+            if notice then notice:close(); break end
+            os.sleep(1)
+        end
+        local reader <close> = assert(io.popen("printf reply > " .. quote(replied)))
+        assert(reader:close())
+        output:send(true)
+    end)
+    assert(os.execute(": > " .. quote(launch) ..
+        "; for tick in 1 2 3 4 5 6 7 8 9 10; do [ -f " .. quote(replied) ..
+        " ] && exit 0; sleep 0.1; done; exit 1"))
+    assert(output:recv())
+    os.remove(launch)
+    os.remove(replied)
 end
 
 local function worker_growth()

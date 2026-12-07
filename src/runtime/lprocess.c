@@ -24,6 +24,7 @@
 #define processenvironment (*_NSGetEnviron())
 /* A managed spawn must not see a pipe between creation and FD_CLOEXEC. */
 static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
 #else
 extern char **environ;
 #define processenvironment environ
@@ -71,12 +72,87 @@ void luaPR_stop (global_State *g) {
     stop(process);
 }
 
+static int launch (pid_t *pid, const char *command,
+                   posix_spawn_file_actions_t *actions,
+                   posix_spawnattr_t *attributes) {
+  char *args[] = {"sh", "-c", cast(char *, command), NULL};
+  int failure;
+#if defined(__APPLE__)
+  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
+#endif
+  failure = posix_spawn(pid, "/bin/sh", actions, attributes, args,
+                        processenvironment);
+#if defined(__APPLE__)
+  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+#endif
+  return failure;
+}
+
+#if defined(__APPLE__)
+/* The Darwin libc system call holds its signal dispositions until the command
+** returns. Protect pipe creation only at launch, so managed commands can
+** continue to start while an ordinary command waits. */
+int luaPR_system (const char *command) {
+  static const int signals[] = {SIGINT, SIGQUIT};
+  struct sigaction ignore = {0}, previous[2];
+  sigset_t defaults, blocked, previous_mask;
+  posix_spawnattr_t attributes;
+  int failure = posix_spawnattr_init(&attributes);
+  int changed = 0, masked = 0, status = -1;
+  pid_t pid, waited;
+  if (failure != 0) { errno = failure; return -1; }
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  sigemptyset(&defaults);
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGCHLD);
+  luaX_checksync(pthread_mutex_lock(&system_mutex));
+  for (; changed < 2; changed++) {
+    if (sigaction(signals[changed], &ignore, &previous[changed]) < 0) {
+      failure = errno;
+      break;
+    }
+    if (previous[changed].sa_handler != SIG_IGN)
+      sigaddset(&defaults, signals[changed]);
+  }
+  if (failure == 0) {
+    failure = pthread_sigmask(SIG_BLOCK, &blocked, &previous_mask);
+    masked = (failure == 0);
+  }
+  if (failure == 0)
+    failure = posix_spawnattr_setsigmask(&attributes, &previous_mask);
+  if (failure == 0)
+    failure = posix_spawnattr_setsigdefault(&attributes, &defaults);
+  if (failure == 0)
+    failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK |
+                                                   POSIX_SPAWN_SETSIGDEF);
+  if (failure == 0) {
+    failure = launch(&pid, command, NULL, &attributes);
+    if (failure == 0) {
+      do { waited = waitpid(pid, &status, 0); }
+      while (waited < 0 && errno == EINTR);
+      if (waited < 0) { failure = errno; status = -1; }
+    }
+    else if (failure != ENOMEM && failure != EAGAIN)
+      status = 127 << 8;  /* system's shell-launch failure status */
+  }
+  posix_spawnattr_destroy(&attributes);
+  while (changed > 0) {
+    changed--;
+    sigaction(signals[changed], &previous[changed], NULL);
+  }
+  if (masked) luaX_checksync(pthread_sigmask(SIG_SETMASK, &previous_mask, NULL));
+  luaX_checksync(pthread_mutex_unlock(&system_mutex));
+  errno = failure;
+  return status;
+}
+#endif
+
 static int start (lua_State *L, LuaProcess *process, const char *command,
                   posix_spawn_file_actions_t *actions) {
   global_State *g = G(L);
   posix_spawnattr_t attributes;
   struct sigaction disposition;
-  char *args[] = {"sh", "-c", cast(char *, command), NULL};
   int failure;
   /* Group identity is reserved by a waitable child until we reap it. */
   if (sigaction(SIGCHLD, NULL, &disposition) < 0) return errno;
@@ -87,16 +163,8 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
   failure = posix_spawnattr_setpgroup(&attributes, 0);
   if (failure == 0)
     failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-  if (failure == 0) {
-#if defined(__APPLE__)
-    luaX_checksync(pthread_mutex_lock(&spawn_mutex));
-#endif
-    failure = posix_spawn(&process->pid, "/bin/sh", actions, &attributes,
-                          args, processenvironment);
-#if defined(__APPLE__)
-    luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
-#endif
-  }
+  if (failure == 0)
+    failure = launch(&process->pid, command, actions, &attributes);
   posix_spawnattr_destroy(&attributes);
   if (failure != 0) return failure;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
