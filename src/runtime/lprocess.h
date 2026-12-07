@@ -15,7 +15,7 @@ typedef struct LuaProcess {
   pid_t pid;
   int descriptor;
   int shell_exited;
-  uint64_t read_check_at;
+  uint64_t check_at;
 } LuaProcess;
 
 struct global_State;

@@ -290,23 +290,23 @@ static int wouldblock (void) {
   return errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-/* Observe completion even if descendants keep the pipe continuously readable.
-** Check at stream refill boundaries and bound waitid calls during bulk I/O. */
-static int checkinput (LuaProcess *process) {
+/* Observe completion even if descendants keep I/O continuously ready.
+** Bound waitid calls during bulk reads and writes. */
+static int checkpipe (LuaProcess *process) {
   struct timespec time;
   uint64_t now;
   if (process->shell_exited) return 1;
   if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return checkshell(process);
   now = cast(uint64_t, time.tv_sec) * UINT64_C(1000000000) +
         cast(uint64_t, time.tv_nsec);
-  if (now < process->read_check_at) return 0;
-  process->read_check_at = now + UINT64_C(1000000) * PIPE_CHECK_MS;
+  if (now < process->check_at) return 0;
+  process->check_at = now + UINT64_C(1000000) * PIPE_CHECK_MS;
   return checkshell(process);
 }
 
 static ssize_t readpipe (void *cookie, char *buffer, size_t length) {
   LuaProcess *process = cookie;
-  int draining = checkinput(process);
+  int draining = checkpipe(process);
   if (draining < 0) return -1;
   for (;;) {
     ssize_t result = read(process->descriptor, buffer, length);
@@ -335,6 +335,12 @@ static ssize_t writepipe (void *cookie, const char *buffer, size_t length) {
   blockpipe(&signal);
 #endif
   while (written < length) {
+    int observed = checkpipe(process);
+    if (observed != 0) {
+      if (observed > 0) errno = EPIPE;
+      result = -1;
+      break;
+    }
     result = write(process->descriptor, buffer + written, length - written);
     if (result > 0) {
       written += cast(size_t, result);
@@ -433,7 +439,7 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
   process->descriptor = parent;
   process->shell_exited = 0;
-  process->read_check_at = 0;
+  process->check_at = 0;
   stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
            openstream(process, mode);
   if (stream == NULL) {

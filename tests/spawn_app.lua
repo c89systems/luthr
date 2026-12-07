@@ -361,6 +361,13 @@ elseif mode == "command_complete_writer" then
         local ok, reason, code = writer:close()
         assert(not ok and type(reason) == "string" and type(code) == "number")
         if wrote and reason == "exit" then assert(code == 7) end
+        local draining <close> = assert(io.popen("exec 3<&0; cat <&3 >/dev/null & exit 7", "w"))
+        assert(draining:setvbuf("no"))
+        os.sleep(100)
+        local accepted, message, write_error = draining:write("late input")
+        assert(not accepted and type(message) == "string" and type(write_error) == "number")
+        ok, reason, code = draining:close()
+        assert(not ok and reason == "exit" and code == 7)
         done:send(true)
     end)
     assert(done:recv())
