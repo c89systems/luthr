@@ -414,13 +414,16 @@ void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mute
 
 /* Called under the world mutex before releasing a cancelled wait. */
 l_sinline int cleanupcancelled (LuaTaskRoot *task, int cleanup, int channel) {
-  if (cleanup && task->cleanup_cancelled) {
-    if (channel && task->phase == LUA_TASK_FINISHING)
+  /* A failed CLI task must release its native permit before joining peers. */
+  if (!channel)
+    return cleanup && (task->cleanup_cancelled ||
+                       task->phase == LUA_TASK_FINISHING);
+  if (task->cleanup_cancelled) {
+    if (task->phase == LUA_TASK_FINISHING)
       task->cleanup_cancelled |= LUA_TASK_CLEANUP_WAIT_CANCELLED;
     return 1;
   }
-  return channel &&
-    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
 }
 
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,

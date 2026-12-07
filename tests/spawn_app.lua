@@ -335,6 +335,31 @@ elseif mode == "execute_shutdown" then
         os.sleep(1)
     end
     os.remove(marker)
+elseif mode == "cleanup_at_ceiling" then
+    local tasks = require("luthr.tasks")
+    local ready, empty = channel(1), channel()
+    local reason, peer_closed, failed_closed = {}
+    local ok, err = pcall(tasks.run, {
+        function()
+            local cleanup <close> = setmetatable({}, {__close = function()
+                local total = 0
+                for i = 1, 10000000 do total = total + i end
+                os.sleep(1)
+                peer_closed = total > 0
+            end})
+            ready:send(true)
+            empty:recv()
+        end,
+        function()
+            local cleanup <close> = setmetatable({}, {__close = function()
+                os.sleep(60000)
+                failed_closed = true
+            end})
+            assert(ready:recv())
+            error(reason, 0)
+        end,
+    }, 1)
+    assert(not ok and err == reason and peer_closed and failed_closed)
 elseif mode == "linger" then
     local release = quote(scratch .. ".release")
     local function command(label)
