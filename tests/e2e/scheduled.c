@@ -302,10 +302,10 @@ static int thread_capacity(const char *slots_arg, const char *ceiling_arg) {
   while ((final = resident()).threads != base.threads &&
          now(CLOCK_MONOTONIC) - start < UINT64_C(1000000000))
     nanosleep(&tick, NULL);
-  printf("{\"status\":\"%s\"", allocation_errors != 0 ? "allocation_limit"
-                               : started != target    ? "fill_timeout"
-                               : !progress            ? "lua_progress_timeout"
-                                                      : "ok");
+  printf("{\"status\":\"%s\"", !progress                ? "lua_progress_timeout"
+                               : allocation_errors != 0 ? "allocation_limit"
+                               : started != target      ? "fill_timeout"
+                                                        : "ok");
   field("slots", slots);
   field("requested_threads", ceiling);
   field("host_threads", base.threads);
