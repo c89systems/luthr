@@ -1427,6 +1427,13 @@ endforeach()
 add_test(NAME spawn_sdk_lifetime COMMAND spawn_sdk_test "${spawn_app}" start
   "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-lifetime" automatic)
 set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
+if(APPLE)
+  add_test(NAME spawn_sdk_system_signals COMMAND spawn_sdk_test "${spawn_app}"
+    system_signals "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-system-signals")
+  set_tests_properties(spawn_sdk_system_signals PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  set_tests_properties(spawn_cli_commands spawn_sdk_commands
+    PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   foreach(setting IN ITEMS ignored-chld no-child-wait)
     add_test(NAME spawn_sdk_${setting} COMMAND spawn_sdk_test "${spawn_app}" auto_reap

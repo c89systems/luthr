@@ -4,6 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 static void check(luthr_lua_runtime_status status) {
   if (status != LUTHR_LUA_RUNTIME_OK) {
@@ -20,6 +25,61 @@ static void run(luthr_lua_runtime *runtime, const char *path,
     fprintf(stderr, "%s\n", luthr_lua_runtime_error(runtime));
   check(status);
 }
+
+#if defined(__APPLE__)
+struct system_call {
+  const char *ready;
+  int result;
+};
+
+static void *native_system(void *data) {
+  struct system_call *call = data;
+  const struct timespec interval = {0, 1000000};
+  unsigned attempt;
+  for (attempt = 0; attempt < 4000; attempt++) {
+    if (access(call->ready, F_OK) == 0) {
+      call->result = system("sleep 0.5");
+      break;
+    }
+    nanosleep(&interval, NULL);
+  }
+  return NULL;
+}
+
+static void signal_handler(int signal) { (void)signal; }
+
+static void run_system_signals(luthr_lua_runtime *runtime, const char *path,
+                               const char *const *args) {
+  struct sigaction action = {0}, previous[2], current;
+  struct system_call call;
+  const int signals[] = {SIGINT, SIGQUIT};
+  unsigned i;
+  pthread_t thread;
+  call.ready = args[1];
+  call.result = -1;
+  unlink(call.ready);
+  action.sa_handler = signal_handler;
+  sigemptyset(&action.sa_mask);
+  for (i = 0; i < 2; i++)
+    if (sigaction(signals[i], &action, &previous[i]) != 0)
+      exit(EXIT_FAILURE);
+  if (pthread_create(&thread, NULL, native_system, &call) != 0)
+    exit(EXIT_FAILURE);
+  run(runtime, path, args);
+  if (pthread_join(thread, NULL) != 0 || call.result != 0)
+    exit(EXIT_FAILURE);
+  unlink(call.ready);
+  for (i = 0; i < 2; i++) {
+    if (sigaction(signals[i], NULL, &current) != 0 ||
+        current.sa_handler != signal_handler ||
+        sigaction(signals[i], &previous[i], NULL) != 0) {
+      fprintf(stderr, "system changed the disposition of signal %d\n",
+              signals[i]);
+      exit(EXIT_FAILURE);
+    }
+  }
+}
+#endif
 
 int main(int argc, char **argv) {
   luthr_lua_runtime *runtime;
@@ -54,7 +114,12 @@ int main(int argc, char **argv) {
   }
   args[0] = argv[2];
   args[1] = argv[3];
-  run(runtime, argv[1], args);
+#if defined(__APPLE__)
+  if (strcmp(args[0], "system_signals") == 0)
+    run_system_signals(runtime, argv[1], args);
+  else
+#endif
+    run(runtime, argv[1], args);
   if (strcmp(args[0], "start") == 0) {
     args[0] = "continue";
     run(runtime, argv[1], args);

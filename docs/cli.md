@@ -123,6 +123,8 @@ fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
 Immediate `os.exit()` stops the VM's managed commands before exiting.
 Managed pipes expose a buffered C stream whose underlying
 descriptor is private. Use stream operations from C bindings.
+On Darwin, Luthr opens managed FIFO endpoints in `TMPDIR` or `/tmp` and
+unlinks the FIFO before starting the shell.
 Before starting a managed command that reads buffered output, call
 `file:flush()` or close the stream that produced it. Managed `io.popen` leaves
 other tasks' buffered streams alone.

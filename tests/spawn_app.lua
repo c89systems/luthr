@@ -545,6 +545,8 @@ elseif mode == "interrupt_group" then
     tasks.run({function() completed = true end}, 1)
     assert(completed)
     print("next group completed")
+elseif mode == "system_signals" then
+    assert(os.execute(": > " .. quote(scratch) .. "; sleep 0.2"))
 elseif mode:match("^interrupt_") then
     local main = coroutine.running()
     local mailbox = channel(mode == "interrupt_send" and 1 or 0)

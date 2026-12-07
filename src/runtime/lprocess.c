@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,12 +22,11 @@
 #include "ltask.h"
 
 /* Immediate exit and managed spawn serialize through registration. On Darwin
-** the same mutex protects pipe setup from ordinary launches. */
+** the same mutex seals ordinary popen descriptors before managed launches. */
 static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #define processenvironment (*_NSGetEnviron())
-static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
 #else
 extern char **environ;
 #define processenvironment environ
@@ -93,68 +93,6 @@ static int launch (pid_t *pid, const char *command,
   return posix_spawn(pid, "/bin/sh", actions, attributes, args,
                      processenvironment);
 }
-
-#if defined(__APPLE__)
-/* The Darwin libc system call holds its signal dispositions until the command
-** returns. Protect pipe creation only at launch, so managed commands can
-** continue to start while an ordinary command waits. */
-int luaPR_system (const char *command) {
-  static const int signals[] = {SIGINT, SIGQUIT};
-  struct sigaction ignore = {0}, previous[2];
-  sigset_t defaults, blocked, previous_mask;
-  posix_spawnattr_t attributes;
-  int failure = posix_spawnattr_init(&attributes);
-  int changed = 0, masked = 0, status = -1;
-  pid_t pid, waited;
-  if (failure != 0) { errno = failure; return -1; }
-  ignore.sa_handler = SIG_IGN;
-  sigemptyset(&ignore.sa_mask);
-  sigemptyset(&defaults);
-  sigemptyset(&blocked);
-  sigaddset(&blocked, SIGCHLD);
-  luaX_checksync(pthread_mutex_lock(&system_mutex));
-  for (; changed < 2; changed++) {
-    if (sigaction(signals[changed], &ignore, &previous[changed]) < 0) {
-      failure = errno;
-      break;
-    }
-    if (previous[changed].sa_handler != SIG_IGN)
-      sigaddset(&defaults, signals[changed]);
-  }
-  if (failure == 0) {
-    failure = pthread_sigmask(SIG_BLOCK, &blocked, &previous_mask);
-    masked = (failure == 0);
-  }
-  if (failure == 0)
-    failure = posix_spawnattr_setsigmask(&attributes, &previous_mask);
-  if (failure == 0)
-    failure = posix_spawnattr_setsigdefault(&attributes, &defaults);
-  if (failure == 0)
-    failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK |
-                                                   POSIX_SPAWN_SETSIGDEF);
-  if (failure == 0) {
-    luaX_checksync(pthread_mutex_lock(&spawn_mutex));
-    failure = launch(&pid, command, NULL, &attributes);
-    luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
-    if (failure == 0) {
-      do { waited = waitpid(pid, &status, 0); }
-      while (waited < 0 && errno == EINTR);
-      if (waited < 0) { failure = errno; status = -1; }
-    }
-    else if (failure != ENOMEM && failure != EAGAIN)
-      status = 127 << 8;  /* system's shell-launch failure status */
-  }
-  posix_spawnattr_destroy(&attributes);
-  while (changed > 0) {
-    changed--;
-    sigaction(signals[changed], &previous[changed], NULL);
-  }
-  if (masked) luaX_checksync(pthread_sigmask(SIG_SETMASK, &previous_mask, NULL));
-  luaX_checksync(pthread_mutex_unlock(&system_mutex));
-  errno = failure;
-  return status;
-}
-#endif
 
 static int start (lua_State *L, LuaProcess *process, const char *command,
                   posix_spawn_file_actions_t *actions) {
@@ -413,16 +351,37 @@ static int openpipe (int descriptors[2]) {
 #if defined(__linux__)
   return pipe2(descriptors, O_CLOEXEC) < 0 ? errno : 0;
 #else
+  const char *temporary = getenv("TMPDIR");
+  char name[sizeof("luthr-pipe-0123456789abcdef")];
+  int directory, attempt;
   int failure = 0;
-  luaX_checksync(pthread_mutex_lock(&spawn_mutex));
-  if (pipe(descriptors) < 0) failure = errno;
-  else if (fcntl(descriptors[0], F_SETFD, FD_CLOEXEC) < 0 ||
-           fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) < 0) {
-    failure = errno;
-    close(descriptors[0]);
-    close(descriptors[1]);
+  const int flags = O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
+  if (temporary == NULL || *temporary == '\0') temporary = "/tmp";
+  directory = open(temporary, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory < 0) return errno;
+  /* Open both endpoints with close-on-exec before allowing a shell to see
+  ** them. The FIFO name is only needed during these two opens. */
+  for (attempt = 0; ; attempt++) {
+    snprintf(name, sizeof(name), "luthr-pipe-%08x%08x",
+             cast_uint(arc4random()), cast_uint(arc4random()));
+    if (mkfifoat(directory, name, S_IRUSR | S_IWUSR) == 0) break;
+    if (errno != EEXIST || attempt == 7) {
+      failure = errno;
+      close(directory);
+      return failure;
+    }
   }
-  luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
+  descriptors[0] = openat(directory, name, O_RDONLY | flags);
+  descriptors[1] = -1;
+  if (descriptors[0] >= 0)
+    descriptors[1] = openat(directory, name, O_WRONLY | flags);
+  if (descriptors[0] < 0 || descriptors[1] < 0) failure = errno;
+  if (unlinkat(directory, name, 0) < 0 && failure == 0) failure = errno;
+  close(directory);
+  if (failure != 0) {
+    if (descriptors[0] >= 0) close(descriptors[0]);
+    if (descriptors[1] >= 0) close(descriptors[1]);
+  }
   return failure;
 #endif
 }
@@ -437,6 +396,16 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   parent = descriptors[mode[0] == 'w'];
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
+#if defined(__APPLE__)
+  /* FIFO opening uses nonblocking mode to connect the two endpoints. */
+  if (fcntl(child, F_SETFL, 0) < 0) {
+    failure = errno;
+    close(parent);
+    close(child);
+    errno = failure;
+    return NULL;
+  }
+#endif
   process->descriptor = parent;
   process->shell_exited = 0;
   process->check_at = 0;

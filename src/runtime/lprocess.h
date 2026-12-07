@@ -22,9 +22,6 @@ struct global_State;
 LUAI_FUNC int luaPR_managed (void);
 LUAI_FUNC l_noret luaPR_exit (lua_State *, int);
 LUAI_FUNC int luaPR_execute (lua_State *, const char *);
-#if defined(__APPLE__)
-LUAI_FUNC int luaPR_system (const char *);
-#endif
 LUAI_FUNC FILE *luaPR_popen (const char *, const char *);
 LUAI_FUNC FILE *luaPR_open (lua_State *, LuaProcess *, const char *, const char *);
 LUAI_FUNC int luaPR_wait (lua_State *, LuaProcess *);
