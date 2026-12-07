@@ -12,9 +12,7 @@
 typedef struct LuaProcess {
   struct LuaProcess *next, **link;
   pid_t pid;
-#if defined(__linux__)
   int writer;
-#endif
 } LuaProcess;
 
 struct global_State;

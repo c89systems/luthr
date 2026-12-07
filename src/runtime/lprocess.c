@@ -10,6 +10,7 @@
 #if defined(LUA_USE_POSIX)
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -173,29 +174,70 @@ static void restorepipe (const LuaPipeSignal *signal, int broken) {
   }
   errno = saved;
 }
+#endif
+
+/* A descendant can retain stdin after the shell exits. While the pipe is
+** full, check the still-unreaped shell before waiting for more capacity. */
+static int waitwriter (LuaProcess *process) {
+  struct pollfd writer = {process->writer, POLLOUT, 0};
+  for (;;) {
+    siginfo_t info = {0};
+    int observed = waitid(P_PID, cast(id_t, process->pid), &info,
+                          WEXITED | WNOWAIT | WNOHANG);
+    if (observed < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (info.si_pid != 0) {
+      errno = EPIPE;
+      return -1;
+    }
+    observed = poll(&writer, 1, 50);
+    if (observed > 0) return 0;
+    if (observed < 0 && errno != EINTR) return -1;
+  }
+}
 
 /* Protect the actual pipe write so libc's implicit and process-wide
 ** flushes use the same signal handling as explicit Lua operations. */
 static ssize_t writepipe (void *cookie, const char *buffer, size_t length) {
+  LuaProcess *process = cookie;
+#if defined(__linux__)
   LuaPipeSignal signal;
-  int descriptor = *cast(int *, cookie);
+#endif
   size_t written = 0;
   ssize_t result = 0;
   if (length == 0) return 0;
+#if defined(__linux__)
   blockpipe(&signal);
+#endif
   while (written < length) {
-    result = write(descriptor, buffer + written, length - written);
-    if (result > 0) written += cast(size_t, result);
-    else if (result == 0 || errno != EINTR) break;
+    result = write(process->writer, buffer + written, length - written);
+    if (result > 0) {
+      written += cast(size_t, result);
+      continue;
+    }
+    if (result == 0) break;
+    if (errno == EINTR) continue;
+    if ((errno == EAGAIN || errno == EWOULDBLOCK) && waitwriter(process) == 0)
+      continue;
+    break;
   }
+#if defined(__linux__)
   restorepipe(&signal, result < 0);
+#endif
 #if !defined(__GLIBC__)
-  /* Musl uses a negative result to set the stream's error indicator. */
+  /* Musl and Darwin use a negative result to mark a stream error. */
   if (result < 0) return -1;
 #endif
   return cast(ssize_t, written);
 }
 
+static int closepipe (void *cookie) {
+  return close(cast(LuaProcess *, cookie)->writer);
+}
+
+#if defined(__linux__)
 static int seekpipe (void *cookie, off_t *offset, int whence) {
   UNUSED(cookie);
   UNUSED(offset);
@@ -204,8 +246,30 @@ static int seekpipe (void *cookie, off_t *offset, int whence) {
   return -1;
 }
 
-static int closepipe (void *cookie) {
-  return close(*cast(int *, cookie));
+static FILE *openwriter (LuaProcess *process, const char *mode) {
+  static const cookie_io_functions_t callbacks = {
+    NULL, writepipe, seekpipe, closepipe
+  };
+  return fopencookie(process, mode, callbacks);
+}
+#else
+static int writecookie (void *cookie, const char *buffer, int length) {
+  return cast_int(writepipe(cookie, buffer, cast_sizet(length)));
+}
+
+static fpos_t seekpipe (void *cookie, fpos_t offset, int whence) {
+  UNUSED(cookie);
+  UNUSED(offset);
+  UNUSED(whence);
+  errno = ESPIPE;
+  return cast(fpos_t, -1);
+}
+
+static FILE *openwriter (LuaProcess *process, const char *mode) {
+  UNUSED(mode);
+  /* Darwin's descriptor flag protects other threads too. */
+  if (fcntl(process->writer, F_SETNOSIGPIPE, 1) < 0) return NULL;
+  return funopen(process, NULL, writecookie, seekpipe, closepipe);
 }
 #endif
 
@@ -237,27 +301,12 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   parent = descriptors[mode[0] == 'w'];
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
-#if defined(__APPLE__)
-  /* Darwin sends SIGPIPE to the process, so a thread mask cannot protect
-  ** other threads when a managed write pipe loses its reader. */
-  if (mode[0] == 'w' && fcntl(parent, F_SETNOSIGPIPE, 1) < 0) {
-    failure = errno;
-    close(parent);
-    close(child);
-    errno = failure;
-    return NULL;
-  }
-#endif
-#if defined(__linux__)
   if (mode[0] == 'w') {
-    static const cookie_io_functions_t callbacks = {
-      NULL, writepipe, seekpipe, closepipe
-    };
     process->writer = parent;
-    stream = fopencookie(&process->writer, mode, callbacks);
+    stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
+             openwriter(process, mode);
   }
   else
-#endif
     stream = fdopen(parent, mode);
   if (stream == NULL) {
     failure = errno;

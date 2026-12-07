@@ -328,6 +328,20 @@ elseif mode == "command_complete" then
     os.sleep(1100)
     assert(io.open(scratch .. ".escaped") == nil)
     exit:send(true)
+elseif mode == "command_complete_writer" then
+    local done = channel(1)
+    local marker = quote(scratch .. ".escaped")
+    local command = "exec 3<&0; (sleep 1; printf escaped > " .. marker ..
+        ") <&3 >/dev/null 2>&1 & exit 7"
+    spawn(function()
+        local writer <close> = assert(io.popen(command, "w"))
+        local wrote = writer:write(("pending input\n"):rep(65536))
+        local ok, reason, code = writer:close()
+        assert(not ok and type(reason) == "string" and type(code) == "number")
+        if wrote and reason == "exit" then assert(code == 7) end
+        done:send(true)
+    end)
+    assert(done:recv())
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
