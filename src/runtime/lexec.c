@@ -42,6 +42,7 @@ void luaQ_requestcliexit (lua_State *L, int status) {
     g->cli_exit_status = status;
     g->cli_exit_requested = 1;
   }
+  __atomic_store_n(&g->task_vm_closing, 1, __ATOMIC_RELEASE);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   luaTK_shutdown(g);
   lua_lock(L);

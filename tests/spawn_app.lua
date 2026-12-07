@@ -441,10 +441,33 @@ elseif mode == "main_exit" then
     os.exit(23)
 elseif mode == "group_exit" then
     local tasks = require("luthr.tasks")
+    local ready, empty = channel(1), channel()
+    local cleanup_thread, cleanup_finished
     group_exit_guard = setmetatable({}, {__gc = function()
+        assert(cleanup_finished)
         assert(io.open(scratch .. ".closed", "w")):close()
     end})
-    tasks.run({function() os.exit(23, true) end}, 1)
+    tasks.run({
+        function()
+            local cleanup <close> = setmetatable({}, {__close = function()
+                cleanup_thread = coroutine.running()
+                ready:send(true)
+                local ok, err = pcall(empty.recv, empty)
+                assert(not ok and err:find("channel wait cancelled", 1, true))
+                cleanup_finished = true
+            end})
+            error("start peer cleanup")
+        end,
+        function()
+            assert(ready:recv())
+            while true do
+                local frame = debug.getinfo(cleanup_thread, 0, "f")
+                if frame and frame.func == empty.recv then break end
+                os.sleep(1)
+            end
+            os.exit(23, true)
+        end,
+    }, 2)
     error("task group returned after os.exit")
 elseif mode == "broken_write_pipe" then
     local ready, flushed, done = channel(1), channel(1), channel(1)
