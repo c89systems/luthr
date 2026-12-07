@@ -109,6 +109,9 @@ static int run(lua_State *L) {
        i < count && status == LUTHR_LUA_RUNTIME_OK &&
        !__atomic_load_n(&luthr_cli_interrupt.requested, __ATOMIC_RELAXED);
        i++) {
+    failed = luthr_cli_group_failure(scheduler);
+    if (failed != NULL)
+      break;
     status = luthr_lua_task_submit(scheduler, jobs[i].thread, 0, NULL,
                                    &jobs[i].task);
     if (status == LUTHR_LUA_RUNTIME_OK)

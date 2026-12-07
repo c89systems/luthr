@@ -611,12 +611,8 @@ static luthr_lua_task_result outcome(luthr_lua_task *task) {
   return result;
 }
 luthr_lua_task *luthr_cli_group_failure(luthr_lua_scheduler *scheduler) {
-  LuaScheduler *engine = &scheduler->engine;
-  luthr_lua_task *failed;
-  check(pthread_mutex_lock(&engine->mutex));
-  failed = (luthr_lua_task *)engine->cli_failure;
-  check(pthread_mutex_unlock(&engine->mutex));
-  return failed;
+  return (luthr_lua_task *)__atomic_load_n(&scheduler->engine.cli_failure,
+                                           __ATOMIC_ACQUIRE);
 }
 
 luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
@@ -691,10 +687,9 @@ luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *task) {
     return LUTHR_LUA_RUNTIME_BUSY;
   scheduler = task->scheduler;
   if (task->task.root.cli_group) {
-    check(pthread_mutex_lock(&scheduler->engine.mutex));
-    if (scheduler->engine.cli_failure == &task->task)
-      scheduler->engine.cli_failure = NULL;
-    check(pthread_mutex_unlock(&scheduler->engine.mutex));
+    LuaScheduledTask *expected = &task->task;
+    __atomic_compare_exchange_n(&scheduler->engine.cli_failure, &expected, NULL,
+                                0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
   }
   lua_lock(scheduler->host);
   luaCP_release(scheduler->host, task->task.policy);

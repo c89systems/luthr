@@ -137,7 +137,7 @@ struct LuaScheduler {
   void (*completed)(void *);
   void *completion_context;
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
-  LuaScheduledTask *cli_failure;  /* first CLI task error, scheduler mutex */
+  LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
 };
 
 l_sinline int luaSC_complete (const LuaScheduledTask *task) {

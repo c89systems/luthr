@@ -360,6 +360,21 @@ elseif mode == "cleanup_at_ceiling" then
         end,
     }, 1)
     assert(not ok and err == reason and peer_closed and failed_closed)
+elseif mode == "failure_stops_submissions" then
+    local tasks = require("luthr.tasks")
+    local reason, empty = {}, channel()
+    local cleanup_started, last_started
+    local jobs = {function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            cleanup_started = true
+            empty:recv()
+        end})
+        error(reason, 0)
+    end}
+    for i = 2, 3999 do jobs[i] = function() end end
+    jobs[4000] = function() last_started = cleanup_started end
+    local ok, err = pcall(tasks.run, jobs, 1)
+    assert(not ok and err == reason and cleanup_started and not last_started)
 elseif mode == "linger" then
     local release = quote(scratch .. ".release")
     local function command(label)
@@ -627,23 +642,36 @@ elseif mode == "auto_reap" then
     assert(io.open(marker) == nil)
 elseif mode == "interrupt_group" or mode == "interrupt_command" then
     local tasks = require("luthr.tasks")
-    local closed = false
-    local ok, err = pcall(tasks.run, {function()
-        local cleanup <close> = setmetatable({}, {__close = function()
-            closed = true
-        end})
-        if mode == "interrupt_command" then
-            os.execute(": > " .. quote(scratch .. ".ready") .. "; exec sleep 6")
-        else
-            assert(io.open(scratch .. ".ready", "w")):close()
-            os.sleep(60000)
-        end
-    end}, 1)
-    assert(not ok and err:find("interrupted!", 1, true) and closed)
+    for round = 1, mode == "interrupt_group" and 2 or 1 do
+        local ready = scratch .. (round == 1 and ".ready" or ".ready2")
+        local closed = false
+        local ok, err = pcall(tasks.run, {function()
+            local cleanup <close> = setmetatable({}, {__close = function()
+                closed = true
+            end})
+            if mode == "interrupt_command" then
+                os.execute(": > " .. quote(ready) .. "; exec sleep 6")
+            else
+                assert(io.open(ready, "w")):close()
+                os.sleep(60000)
+            end
+        end}, 1)
+        assert(not ok and err:find("interrupted!", 1, true) and closed)
+    end
     local completed = false
     tasks.run({function() completed = true end}, 1)
     assert(completed)
     print("next group completed")
+elseif mode == "interrupt_pending" then
+    local tasks = require("luthr.tasks")
+    tasks.run({function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            assert(io.open(scratch .. ".ready2", "w")):close()
+            while true do end
+        end})
+        assert(io.open(scratch .. ".ready", "w")):close()
+        os.sleep(60000)
+    end}, 1)
 elseif mode == "system_signals" then
     assert(os.execute(": > " .. quote(scratch) .. "; sleep 0.2"))
 elseif mode == "pipe_umask" then

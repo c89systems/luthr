@@ -1457,11 +1457,13 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   # A regular file as TMPDIR catches a lingering pipe entering Darwin's FIFO path.
   set_tests_properties(spawn_cli_linger spawn_sdk_linger
     PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
-  add_test(NAME spawn_cli_cleanup_at_ceiling COMMAND "${cli_test_target}"
-    --max-threads 2 "${spawn_app}" cleanup_at_ceiling)
-  set_tests_properties(spawn_cli_cleanup_at_ceiling PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  foreach(case IN ITEMS cleanup_at_ceiling failure_stops_submissions)
+    add_test(NAME spawn_cli_${case} COMMAND "${cli_test_target}"
+      --max-threads 2 "${spawn_app}" ${case})
+    set_tests_properties(spawn_cli_${case} PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  endforeach()
   foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous
-      interrupt_sleep interrupt_group interrupt_command group_exit group_exit_spawned
+      interrupt_sleep interrupt_group interrupt_command interrupt_pending group_exit group_exit_spawned
       terminal_stop)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}

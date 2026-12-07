@@ -1473,12 +1473,10 @@ static void taskentry (void *argument) {
   } while (status == LUA_YIELD);
   if (status != LUA_OK && task->root.cli_group) {
     LuaScheduler *s = task->scheduler;
-    lock(s);
-    if (s->cli_failure == NULL) {
-      s->cli_failure = task;
-      if (s->completed != NULL) s->completed(s->completion_context);
-    }
-    unlock(s);
+    LuaScheduledTask *expected = NULL;
+    if (__atomic_compare_exchange_n(&s->cli_failure, &expected, task, 0,
+          __ATOMIC_RELEASE, __ATOMIC_RELAXED) && s->completed != NULL)
+      s->completed(s->completion_context);
   }
   if (luaTK_finish(&task->root, &status, &results) != LUA_OK) abort();
   if (task->root.detached && status != LUA_OK &&

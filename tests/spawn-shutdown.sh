@@ -6,9 +6,12 @@ scratch=$2
 mode=$3
 shift 3
 if [[ "$mode" == interrupt_* ]]; then
-    ready=$scratch.ready
+    ready_files=("$scratch.ready")
+    if [[ "$mode" == interrupt_group || "$mode" == interrupt_pending ]]; then
+        ready_files+=("$scratch.ready2")
+    fi
     output=$scratch.output
-    rm -f -- "$ready" "$output"
+    rm -f -- "${ready_files[@]}" "$output"
     "$@" "$script" "$mode" "$scratch" >"$output" 2>&1 &
     child=$!
     cleanup() {
@@ -16,19 +19,21 @@ if [[ "$mode" == interrupt_* ]]; then
             kill -KILL "$child" 2>/dev/null || true
             wait "$child" 2>/dev/null || true
         fi
-        rm -f -- "$ready" "$output"
+        rm -f -- "${ready_files[@]}" "$output"
     }
     trap cleanup EXIT
-    deadline=$((SECONDS + 4))
-    while [[ ! -e "$ready" ]]; do
-        if (( SECONDS >= deadline )) || ! kill -0 "$child" 2>/dev/null; then
-            cat "$output" >&2
-            printf 'Interpreter did not enter %s\n' "$mode" >&2
-            exit 1
-        fi
-        sleep 0.01
+    for ready in "${ready_files[@]}"; do
+        deadline=$((SECONDS + 4))
+        while [[ ! -e "$ready" ]]; do
+            if (( SECONDS >= deadline )) || ! kill -0 "$child" 2>/dev/null; then
+                cat "$output" >&2
+                printf 'Interpreter did not reach %s\n' "$ready" >&2
+                exit 1
+            fi
+            sleep 0.01
+        done
+        kill -INT "$child"
     done
-    kill -INT "$child"
     deadline=$((SECONDS + 4))
     while kill -0 "$child" 2>/dev/null; do
         if (( SECONDS >= deadline )); then
@@ -41,6 +46,10 @@ if [[ "$mode" == interrupt_* ]]; then
     status=0
     wait "$child" || status=$?
     child=
+    if [[ "$mode" == interrupt_pending ]]; then
+        test "$status" -eq 130
+        exit
+    fi
     if [[ ( "$mode" == interrupt_group || "$mode" == interrupt_command ) && "$status" -eq 0 ]] &&
         grep -Fq 'next group completed' "$output"; then
         exit 0

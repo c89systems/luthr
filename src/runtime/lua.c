@@ -88,8 +88,12 @@ LuthrCliInterrupt luthr_cli_interrupt = {0, lstop};
 */
 static void laction (int i) {
   int flag = LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
-  setsignal(i, SIG_DFL); /* if another SIGINT happens, terminate process */
-  __atomic_store_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_RELEASE);
+  if (__atomic_exchange_n(&luthr_cli_interrupt.requested, 1, __ATOMIC_ACQ_REL)) {
+    /* A second signal during cancellation still terminates the process. */
+    setsignal(i, SIG_DFL);
+    raise(i);
+    return;
+  }
   if (!luthr_cli_tasks_running())
     lua_sethook(globalL, lstop, flag, 1);
 }
