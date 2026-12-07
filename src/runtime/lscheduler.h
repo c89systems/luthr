@@ -24,6 +24,8 @@ typedef struct LuaSchedulerConfig {
 struct LuaExecutionSlot {
   void *owner;  /* atomic allocation-cache permission and task identity */
   LuaStackWord stack_offer;  /* encoded slot identity for combined withdrawals */
+  unsigned offers;  /* advanced by the slot owner before a native offer */
+  unsigned sampled_offers;  /* last value observed by the slot watcher */
   pthread_mutex_t mutex;
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
@@ -35,6 +37,11 @@ struct LuaExecutionSlot {
   LuaScheduledTask *broadcast_head, *broadcast_tail;
   unsigned ordinary_turns;  /* dispatches since servicing a pending broadcast */
 };
+
+l_sinline void luaSC_noteoffer (LuaExecutionSlot *slot) {
+  unsigned offers = __atomic_load_n(&slot->offers, __ATOMIC_RELAXED);
+  __atomic_store_n(&slot->offers, offers + 1, __ATOMIC_RELEASE);
+}
 
 struct LuaScheduledTask {
   LuaFiber fiber;

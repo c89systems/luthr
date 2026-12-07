@@ -518,6 +518,7 @@ static void withdrawslot (LuaScheduledTask *task) {
   /* The remembered slot can be claimed by another task. Any allocator
   ** borrow ends before the owner word makes that slot recallable. */
   task->fiber.execution.allocation_cache = NULL;
+  luaSC_noteoffer(slot);
   __atomic_store_n(&slot->owner, nativeowner(task), __ATOMIC_SEQ_CST);
   /* A reentry registered before publication may already be asleep. A later
   ** reentry can see and claim the reservation in its final slot scan. */
@@ -1593,8 +1594,13 @@ static void pollcapacity (LuaScheduler *s) {
   for (i = 0; i < s->config.slots; i++) {
     LuaExecutionSlot *slot = &s->slots[i];
     void *owner = __atomic_load_n(&slot->owner, __ATOMIC_ACQUIRE);
+    unsigned offers = __atomic_load_n(&slot->offers, __ATOMIC_ACQUIRE);
     if (owner == NULL) available = 1;
-    else if (recallslot(slot, owner, NULL)) released++;
+    /* A recently refreshed offer indicates progress through native calls.
+    ** Keep it with its owner until a watcher interval passes without one. */
+    else if (offers == slot->sampled_offers && recallslot(slot, owner, NULL))
+      released++;
+    if (offers != slot->sampled_offers) slot->sampled_offers = offers;
   }
   /* A carrier preference can expire while a free slot is already idle. */
   if (available || released != 0) wakework(s, released > 1);

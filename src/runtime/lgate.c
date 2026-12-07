@@ -355,6 +355,7 @@ l_sinline void publishoffer (lua_State *L, NativeStackContext *context,
   task->stack_offer = offer;
   execution->allocation_cache = NULL;
   execution->managed_depth = 0;
+  luaSC_noteoffer(task->slot);
   luaX_releaseto(L, cast(uintptr_t, context) | LUA_GATE_MANAGED, offer);
   /* A waiter that scanned before the combined withdrawal must be woken. */
   if (__atomic_load_n(&task->scheduler->reentry_waiting, __ATOMIC_SEQ_CST) != 0)
