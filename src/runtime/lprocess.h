@@ -6,6 +6,7 @@
 #include "llimits.h"
 
 #if defined(LUA_USE_POSIX)
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
 
@@ -13,6 +14,8 @@ typedef struct LuaProcess {
   struct LuaProcess *next, **link;
   pid_t pid;
   int descriptor;
+  int shell_exited;
+  uint64_t read_check_at;
 } LuaProcess;
 
 struct global_State;

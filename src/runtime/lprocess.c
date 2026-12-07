@@ -15,6 +15,7 @@
 #include <spawn.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ltask.h"
@@ -256,23 +257,30 @@ static void restorepipe (const LuaPipeSignal *signal, int broken) {
 }
 #endif
 
-/* During backpressure or a read with no data, observe the shell without
-** releasing its process-group reservation. */
+enum { PIPE_CHECK_MS = 50 };
+
+/* Preserve the process-group reservation until close collects the status. */
+static int checkshell (LuaProcess *process) {
+  siginfo_t info = {0};
+  int observed;
+  if (process->shell_exited) return 1;
+  do {
+    observed = waitid(P_PID, cast(id_t, process->pid), &info,
+                      WEXITED | WNOWAIT | WNOHANG);
+  } while (observed < 0 && errno == EINTR);
+  if (observed < 0) return -1;
+  if (info.si_pid == 0) return 0;
+  stop(process);
+  process->shell_exited = 1;
+  return 1;
+}
+
 static int waitpipe (LuaProcess *process, short events) {
   struct pollfd pipe = {process->descriptor, events, 0};
   for (;;) {
-    siginfo_t info = {0};
-    int observed = waitid(P_PID, cast(id_t, process->pid), &info,
-                          WEXITED | WNOWAIT | WNOHANG);
-    if (observed < 0) {
-      if (errno == EINTR) continue;
-      return -1;
-    }
-    if (info.si_pid != 0) {
-      stop(process);
-      return 1;
-    }
-    observed = poll(&pipe, 1, 50);
+    int observed = checkshell(process);
+    if (observed != 0) return observed;
+    observed = poll(&pipe, 1, PIPE_CHECK_MS);
     if (observed > 0) return 0;
     if (observed < 0 && errno != EINTR) return -1;
   }
@@ -282,9 +290,24 @@ static int wouldblock (void) {
   return errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
+/* Observe completion even if descendants keep the pipe continuously readable.
+** Check at stream refill boundaries and bound waitid calls during bulk I/O. */
+static int checkinput (LuaProcess *process) {
+  struct timespec time;
+  uint64_t now;
+  if (process->shell_exited) return 1;
+  if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return checkshell(process);
+  now = cast(uint64_t, time.tv_sec) * UINT64_C(1000000000) +
+        cast(uint64_t, time.tv_nsec);
+  if (now < process->read_check_at) return 0;
+  process->read_check_at = now + UINT64_C(1000000) * PIPE_CHECK_MS;
+  return checkshell(process);
+}
+
 static ssize_t readpipe (void *cookie, char *buffer, size_t length) {
   LuaProcess *process = cookie;
-  int draining = 0;
+  int draining = checkinput(process);
+  if (draining < 0) return -1;
   for (;;) {
     ssize_t result = read(process->descriptor, buffer, length);
     if (result >= 0) return result;
@@ -409,6 +432,8 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
   child = descriptors[mode[0] == 'r'];
   target = mode[0] == 'r' ? STDOUT_FILENO : STDIN_FILENO;
   process->descriptor = parent;
+  process->shell_exited = 0;
+  process->read_check_at = 0;
   stream = fcntl(parent, F_SETFL, O_NONBLOCK) < 0 ? NULL :
            openstream(process, mode);
   if (stream == NULL) {
