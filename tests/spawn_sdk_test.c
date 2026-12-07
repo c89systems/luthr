@@ -6,6 +6,7 @@
 #include <string.h>
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -117,7 +118,11 @@ int main(int argc, char **argv) {
 #if defined(__APPLE__)
   if (strcmp(args[0], "system_signals") == 0)
     run_system_signals(runtime, argv[1], args);
-  else
+  else if (strcmp(args[0], "pipe_umask") == 0) {
+    mode_t previous = umask(S_IRWXU);
+    run(runtime, argv[1], args);
+    umask(previous);
+  } else
 #endif
     run(runtime, argv[1], args);
   if (strcmp(args[0], "start") == 0) {

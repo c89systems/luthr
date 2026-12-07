@@ -437,8 +437,8 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
     goto ordinary;
   }
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = channel &&
-    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+  closed = channel && (task->cleanup_cancelled ||
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
   if (stopped || closed) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
@@ -471,8 +471,8 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   while (wait.observers != 0)
     luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = channel &&
-    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE);
+  closed = channel && (task->cleanup_cancelled ||
+    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_lock(mutex));

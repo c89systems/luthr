@@ -1431,7 +1431,10 @@ if(APPLE)
   add_test(NAME spawn_sdk_system_signals COMMAND spawn_sdk_test "${spawn_app}"
     system_signals "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-system-signals")
   set_tests_properties(spawn_sdk_system_signals PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
-  set_tests_properties(spawn_cli_commands spawn_sdk_commands
+  add_test(NAME spawn_sdk_pipe_umask COMMAND spawn_sdk_test "${spawn_app}"
+    pipe_umask "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-pipe-umask")
+  set_tests_properties(spawn_sdk_pipe_umask PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
+  set_tests_properties(spawn_cli_commands spawn_sdk_commands spawn_sdk_pipe_umask
     PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
@@ -1451,7 +1454,8 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(spawn_cli_${case} spawn_sdk_${case}
       PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
   endforeach()
-  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous interrupt_sleep interrupt_group group_exit)
+  foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous
+      interrupt_sleep interrupt_group interrupt_command group_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")

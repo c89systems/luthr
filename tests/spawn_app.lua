@@ -530,15 +530,19 @@ elseif mode == "auto_reap" then
     assert(outcome[1] and outcome[2] and type(outcome[3]) == "number" and
         outcome[3] == outcome[4])
     assert(io.open(marker) == nil)
-elseif mode == "interrupt_group" then
+elseif mode == "interrupt_group" or mode == "interrupt_command" then
     local tasks = require("luthr.tasks")
     local closed = false
     local ok, err = pcall(tasks.run, {function()
         local cleanup <close> = setmetatable({}, {__close = function()
             closed = true
         end})
-        assert(io.open(scratch .. ".ready", "w")):close()
-        os.sleep(60000)
+        if mode == "interrupt_command" then
+            os.execute(": > " .. quote(scratch .. ".ready") .. "; exec sleep 6")
+        else
+            assert(io.open(scratch .. ".ready", "w")):close()
+            os.sleep(60000)
+        end
     end}, 1)
     assert(not ok and err:find("interrupted!", 1, true) and closed)
     local completed = false
@@ -547,6 +551,19 @@ elseif mode == "interrupt_group" then
     print("next group completed")
 elseif mode == "system_signals" then
     assert(os.execute(": > " .. quote(scratch) .. "; sleep 0.2"))
+elseif mode == "pipe_umask" then
+    local result = channel(1)
+    spawn(function()
+        local ok, err = pcall(function()
+            local input <close> = assert(io.popen("printf ok"))
+            assert(input:read("a") == "ok" and input:close())
+            local output <close> = assert(io.popen("cat >/dev/null", "w"))
+            assert(output:write("ok") and output:close())
+        end)
+        result:send({ok, err})
+    end)
+    local outcome = assert(result:recv())
+    assert(outcome[1], outcome[2])
 elseif mode:match("^interrupt_") then
     local main = coroutine.running()
     local mailbox = channel(mode == "interrupt_send" and 1 or 0)

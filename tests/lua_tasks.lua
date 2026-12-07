@@ -113,6 +113,30 @@ ok, failure = pcall(tasks.run, {
 }, 2)
 assert(not ok and failure == reason)
 
+-- A peer's cleanup can be parked when the group fails.
+local empty, cleanup_thread, cleanup_finished = coroutine.channel()
+ok, failure = pcall(tasks.run, {
+    function()
+        local cleanup <close> = setmetatable({}, {__close = function()
+            cleanup_thread = coroutine.running()
+            local received, err = pcall(empty.recv, empty)
+            assert(not received and err:find("channel wait cancelled", 1, true))
+            cleanup_finished = true
+        end})
+        error("start peer cleanup")
+    end,
+    function()
+        while true do
+            local frame = cleanup_thread and debug.getinfo(cleanup_thread, 0, "f")
+            if frame and frame.func == empty.recv then break end
+            coroutine.yield()
+        end
+        error(reason, 0)
+    end,
+}, 2)
+assert(not ok and failure == reason and cleanup_finished)
+tasks.run({function() assert(tasks.workers() == 1) end}, 1)
+
 -- A background child is owned by the VM when its explicit task group ends.
 local trigger, reply = coroutine.channel(), coroutine.channel()
 tasks.run({function()

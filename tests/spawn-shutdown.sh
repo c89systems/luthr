@@ -41,7 +41,7 @@ if [[ "$mode" == interrupt_* ]]; then
     status=0
     wait "$child" || status=$?
     child=
-    if [[ "$mode" == interrupt_group && "$status" -eq 0 ]] &&
+    if [[ ( "$mode" == interrupt_group || "$mode" == interrupt_command ) && "$status" -eq 0 ]] &&
         grep -Fq 'next group completed' "$output"; then
         exit 0
     fi

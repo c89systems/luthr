@@ -32,10 +32,14 @@ extern char **environ;
 #define processenvironment environ
 #endif
 
-int luaPR_managed (void) {
+static LuaTaskRoot *currenttask (void) {
   LuaExecution *execution = luaQ_current();
-  LuaTaskRoot *task = execution == NULL ? NULL :
+  return execution == NULL ? NULL :
     __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
+}
+
+int luaPR_managed (void) {
+  LuaTaskRoot *task = currenttask();
   return task != NULL && task->detached;
 }
 
@@ -74,6 +78,13 @@ void luaPR_stop (global_State *g) {
     stop(process);
 }
 
+void luaPR_stopowner (LuaTaskRoot *task) {
+  LuaProcess *process;
+  for (process = task->global->spawn_processes; process != NULL;
+       process = process->next)
+    if (process->waiter_task == task) stop(process);
+}
+
 void luaPR_exit (lua_State *L, int status) {
   global_State *g = G(L);
   luaX_checksync(pthread_mutex_lock(&spawn_mutex));
@@ -94,6 +105,13 @@ static int launch (pid_t *pid, const char *command,
                      processenvironment);
 }
 
+/* Caller holds world.mutex. */
+static int stopped (global_State *g, LuaProcess *process) {
+  return g->task_admission_closed ||
+         (process->waiter_task != NULL &&
+          process->waiter_task->cleanup_cancelled);
+}
+
 static int start (lua_State *L, LuaProcess *process, const char *command,
                   posix_spawn_file_actions_t *actions) {
   global_State *g = G(L);
@@ -111,15 +129,18 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
     failure = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
   if (failure == 0) {
     luaX_checksync(pthread_mutex_lock(&spawn_mutex));
-    if (luaTK_admissionclosed(g)) failure = ECANCELED;
-    else failure = launch(&process->pid, command, actions, &attributes);
+    luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+    if (stopped(g, process)) failure = ECANCELED;
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+    if (failure == 0)
+      failure = launch(&process->pid, command, actions, &attributes);
     if (failure == 0) {
       luaX_checksync(pthread_mutex_lock(&g->world.mutex));
       process->next = g->spawn_processes;
       process->link = &g->spawn_processes;
       if (process->next != NULL) process->next->link = &process->next;
       g->spawn_processes = process;
-      if (g->task_admission_closed) stop(process);
+      if (stopped(g, process)) stop(process);
       luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
     }
     luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
@@ -150,11 +171,17 @@ int luaPR_wait (lua_State *L, LuaProcess *process) {
   return waited < 0 ? -1 : status;
 }
 
-int luaPR_execute (lua_State *L, const char *command) {
+int luaPR_execute (lua_State *L, const char *command, int *status) {
   LuaProcess process;
-  int failure = start(L, &process, command, NULL);
-  if (failure != 0) { errno = failure; return -1; }
-  return luaPR_wait(L, &process);
+  LuaTaskRoot *task = currenttask();
+  int failure;
+  if (task == NULL || task->global != G(L) ||
+      (!task->detached && !task->cli_group)) return 0;
+  process.waiter_task = task->cli_group ? task : NULL;
+  failure = start(L, &process, command, NULL);
+  if (failure == 0) *status = luaPR_wait(L, &process);
+  else { errno = failure; *status = -1; }
+  return 1;
 }
 
 #if defined(__linux__)
@@ -360,7 +387,7 @@ static int openpipe (int descriptors[2]) {
   directory = open(temporary, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (directory < 0) return errno;
   /* Open both endpoints with close-on-exec before allowing a shell to see
-  ** them. The FIFO name is only needed during these two opens. */
+  ** them. Restore the owner's bits without changing the process umask. */
   for (attempt = 0; ; attempt++) {
     snprintf(name, sizeof(name), "luthr-pipe-%08x%08x",
              cast_uint(arc4random()), cast_uint(arc4random()));
@@ -371,11 +398,16 @@ static int openpipe (int descriptors[2]) {
       return failure;
     }
   }
-  descriptors[0] = openat(directory, name, O_RDONLY | flags);
+  descriptors[0] = -1;
   descriptors[1] = -1;
-  if (descriptors[0] >= 0)
-    descriptors[1] = openat(directory, name, O_WRONLY | flags);
-  if (descriptors[0] < 0 || descriptors[1] < 0) failure = errno;
+  if (fchmodat(directory, name, S_IRUSR | S_IWUSR, AT_SYMLINK_NOFOLLOW) < 0)
+    failure = errno;
+  else {
+    descriptors[0] = openat(directory, name, O_RDONLY | flags);
+    if (descriptors[0] >= 0)
+      descriptors[1] = openat(directory, name, O_WRONLY | flags);
+    if (descriptors[0] < 0 || descriptors[1] < 0) failure = errno;
+  }
   if (unlinkat(directory, name, 0) < 0 && failure == 0) failure = errno;
   close(directory);
   if (failure != 0) {
@@ -406,6 +438,7 @@ FILE *luaPR_open (lua_State *L, LuaProcess *process, const char *command,
     return NULL;
   }
 #endif
+  process->waiter_task = NULL;
   process->descriptor = parent;
   process->shell_exited = 0;
   process->check_at = 0;

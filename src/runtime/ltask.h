@@ -25,6 +25,8 @@ typedef struct LuaTaskRoot {
   int status;
   int results;
   int detached;  /* runtime-owned Lua invocation */
+  int cli_group;  /* belongs to the active CLI tasks.run call */
+  int cleanup_cancelled;  /* world mutex; CLI group is abandoning the task */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* world mutex; one notice for the current stop_wait */
@@ -85,8 +87,8 @@ LUAI_FUNC int luaTK_collect (lua_State *L, LuaTaskRoot *task,
 LUAI_FUNC int luaTK_await (lua_State *L, LuaTaskRoot *task,
                            int *status, int *results);
 /* Private feasibility boundary. Publish a record to requesters only after
-** successful admission. Requests accepted only while admitted/running;
-** repeated requests are idempotent. No state gate, allocation or native join.
+** successful admission. CLI groups can also cancel waits during cleanup.
+** Repeated requests are idempotent. No state gate, allocation or native join.
 ** Owned registered waits are notified; this never acknowledges native completion. */
 LUAI_FUNC int luaTK_requeststop (LuaTaskRoot *task);
 /* Private, irreversible VM task-admission gate. Requests stop for every

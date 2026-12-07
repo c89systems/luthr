@@ -163,8 +163,7 @@ static int os_execute (lua_State *L) {
   int stat;
   errno = 0;
 #if defined(LUA_USE_POSIX)
-  if (cmd != NULL && luaPR_managed()) stat = luaPR_execute(L, cmd);
-  else
+  if (cmd == NULL || !luaPR_execute(L, cmd, &stat))
 #endif
     stat = l_system(cmd);
   if (cmd != NULL)

@@ -87,13 +87,21 @@ void luaTK_endcallback (LuaTaskRoot *task) {
 int luaTK_requeststop (LuaTaskRoot *task) {
   LuaWorld *world;
   LuaStopWait *wait = NULL;
+  int running, cleanup;
   int status = LUA_TK_INVALID;
   if (task->global == NULL) return status;
   world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING) {
-    requeststop(task);
-    if (task->stop_wait != NULL && !task->stop_wait->close_only)
+  running = task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING;
+  cleanup = task->cli_group && (running || task->phase == LUA_TASK_RETURNED ||
+                               task->phase == LUA_TASK_FINISHING);
+  if (running || cleanup) {
+    if (running) requeststop(task);
+    if (cleanup) task->cleanup_cancelled = 1;
+#if defined(LUA_USE_POSIX)
+    if (task->cli_group) luaPR_stopowner(task);
+#endif
+    if (task->stop_wait != NULL && (!task->stop_wait->close_only || cleanup))
       wait = task->stop_wait;
     if (wait != NULL) wait->observers++;
     else luaSC_worldresumed(task->global);
@@ -238,6 +246,7 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     ** handshake still prevents stack snapshots. The caller can drop its
     ** stack reference as soon as this root is published. */
     luaC_traceobject(L, obj2gco(L));
+    task->cli_group = !task->detached && G(L)->cli_group_active;
     registertask(L, task, execution, LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
