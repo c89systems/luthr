@@ -6331,7 +6331,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
                           borrow, NULL);
 }
 
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__)
 /* Admission retains the node allocation while this reader samples a short
 ** collision chain. A payload published into an empty slot is ordered by
 ** the value tag. Acquiring each sampled component ensures a reader that
@@ -6888,9 +6888,9 @@ LUA_AARCH64_RCPC_TARGET int luaH_trygetsharedshortstr_ordered (
 #endif
 #endif
 
-/* Read the primary bucket of a flat, unsplit image in one pass. A version
-** check validates the sampled key and value. Active marking needs the
-** general read barrier and weak-table checks before publishing a value. */
+/* Probe a flat, unsplit image with a bounded read. A version check validates
+** the sampled key and value. Active marking needs the general read barrier
+** and weak-table checks before publishing a value. */
 luaAT_sharedentry(int, luaH_trygetsharedshortstr,
             (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
             (L, t, key, res, tag)) {
@@ -6902,7 +6902,7 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
   lua_assert(strisinterned(key));
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
-#if defined(__arm__) && UINTPTR_MAX == UINT32_MAX
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__)
     TValue value;
     if (readflatshort(t, nodes, key, layout, &value) && !luaC_tracing(L)) {
       *tag = luaH_hashvalue(&value, res);
