@@ -17,11 +17,11 @@ typedef struct LuaProcess {
   pid_t pid;
   int descriptor;
   int shell_exited;
+  int terminal_blocked;
   uint64_t check_at;
 } LuaProcess;
 
 struct global_State;
-LUAI_FUNC int luaPR_spawned (void);
 LUAI_FUNC int luaPR_managedpipe (lua_State *);
 LUAI_FUNC l_noret luaPR_exit (lua_State *, int);
 /* Returns whether the current task owns the command. */

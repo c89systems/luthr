@@ -486,7 +486,7 @@ elseif mode == "main_exit" then
     end)
     assert(ready:recv())
     os.exit(23)
-elseif mode == "group_exit" then
+elseif mode == "group_exit" or mode == "group_exit_spawned" then
     local tasks = require("luthr.tasks")
     local ready, empty = channel(1), channel()
     local cleanup_thread, cleanup_finished
@@ -512,10 +512,33 @@ elseif mode == "group_exit" then
                 if frame and frame.func == empty.recv then break end
                 os.sleep(1)
             end
-            os.exit(23, true)
+            if mode == "group_exit_spawned" then
+                spawn(os.exit, 23, true)
+                empty:recv()
+            else
+                os.exit(23, true)
+            end
         end,
     }, 2)
     error("task group returned after os.exit")
+elseif mode == "terminal_stop" then
+    local tasks = require("luthr.tasks")
+    local function expect_io_error(ok, message, code)
+        assert(not ok and type(message) == "string" and
+            message ~= "exit" and message ~= "signal" and type(code) == "number")
+    end
+    tasks.run({function()
+        -- SIGTTIN is the stop delivered for a background terminal read.
+        expect_io_error(os.execute("kill -TTIN $$; exit 97"))
+    end}, 1)
+    local done = channel()
+    spawn(function()
+        local pipe <close> = assert(io.popen("kill -TTIN $$; exit 97"))
+        expect_io_error(pipe:read("a"))
+        expect_io_error(pipe:close())
+        done:send(true)
+    end)
+    assert(done:recv())
 elseif mode == "broken_write_pipe" then
     local ready, flushed, done = channel(1), channel(1), channel(1)
     local marker = scratch .. ".closed-stdin"

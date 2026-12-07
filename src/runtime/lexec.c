@@ -46,7 +46,9 @@ void luaQ_requestcliexit (lua_State *L, int status) {
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   luaTK_shutdown(g);
   lua_lock(L);
-  luaTK_throwstop(L);
+  if (luaTK_pendingstop(L) != NULL) luaTK_throwstop(L);
+  lua_unlock(L);
+  luaL_error(L, "VM exit requested");
 }
 
 int luaQ_initmonotoniccond (pthread_cond_t *condition) {

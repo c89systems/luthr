@@ -561,7 +561,7 @@ static int os_exit (lua_State *L) {
     if (execution != NULL && execution->scheduler != NULL) {
       /* Workers cannot close their scheduler. The CLI owner can close an
       ** explicit group once it has collected all of the task handles. */
-      if (close && G(L)->cli_interrupt != NULL && !luaPR_spawned())
+      if (close && G(L)->cli_interrupt != NULL)
         luaQ_requestcliexit(L, status);
       luaPR_exit(L, status);
     }

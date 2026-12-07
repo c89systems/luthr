@@ -1458,7 +1458,8 @@ if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   set_tests_properties(spawn_cli_linger spawn_sdk_linger
     PROPERTIES ENVIRONMENT "TMPDIR=${spawn_app}")
   foreach(case IN ITEMS interrupt_recv interrupt_send interrupt_rendezvous
-      interrupt_sleep interrupt_group interrupt_command group_exit)
+      interrupt_sleep interrupt_group interrupt_command group_exit group_exit_spawned
+      terminal_stop)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}
       ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>")

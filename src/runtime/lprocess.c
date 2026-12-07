@@ -38,11 +38,6 @@ static LuaTaskRoot *currenttask (void) {
     __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
 }
 
-int luaPR_spawned (void) {
-  LuaTaskRoot *task = currenttask();
-  return task != NULL && task->detached;
-}
-
 int luaPR_managedpipe (lua_State *L) {
   LuaTaskRoot *task = currenttask();
   return task != NULL && task->global == G(L) && task->detached && !task->linger;
@@ -123,6 +118,7 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
   posix_spawnattr_t attributes;
   struct sigaction disposition;
   int failure;
+  process->terminal_blocked = 0;
   /* Group identity is reserved by a waitable child until we reap it. */
   if (sigaction(SIGCHLD, NULL, &disposition) < 0) return errno;
   if (disposition.sa_handler == SIG_IGN ||
@@ -154,14 +150,40 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
   return failure;
 }
 
+static int childnotice (LuaProcess *process, siginfo_t *info, int options) {
+  int observed;
+  info->si_pid = 0;
+  do {
+    observed = waitid(P_PID, cast(id_t, process->pid), info, options);
+  } while (observed < 0 && errno == EINTR);
+  return observed;
+}
+
+/* Preserve the leader until collection, including when a background
+** process group is stopped by an attempt to use the controlling terminal. */
+static int waitshell (LuaProcess *process, siginfo_t *info, int options) {
+  for (;;) {
+    int observed = childnotice(process, info, options | WEXITED | WNOWAIT |
+      (process->terminal_blocked ? 0 : WSTOPPED));
+    if (observed < 0 || info->si_pid == 0 || info->si_code != CLD_STOPPED)
+      return observed;
+    if (info->si_status != SIGTTIN && info->si_status != SIGTTOU) {
+      /* Consume ordinary stop notices so a paused job can later resume. */
+      if (childnotice(process, info, WSTOPPED | WNOHANG) < 0) return -1;
+      if (info->si_pid == 0 ||
+          (info->si_status != SIGTTIN && info->si_status != SIGTTOU)) continue;
+    }
+    process->terminal_blocked = 1;
+    stop(process);
+  }
+}
+
 int luaPR_wait (lua_State *L, LuaProcess *process) {
   LuaWorld *world = &G(L)->world;
   siginfo_t info;
   int observed, failure, status;
   pid_t waited;
-  do {
-    observed = waitid(P_PID, cast(id_t, process->pid), &info, WEXITED | WNOWAIT);
-  } while (observed < 0 && errno == EINTR);
+  observed = waitshell(process, &info, 0);
   failure = errno;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   /* The shell may have returned with background jobs still in its group.
@@ -173,7 +195,9 @@ int luaPR_wait (lua_State *L, LuaProcess *process) {
   if (observed < 0) { errno = failure; return -1; }
   do { waited = waitpid(process->pid, &status, 0); }
   while (waited < 0 && errno == EINTR);
-  return waited < 0 ? -1 : status;
+  if (waited < 0) return -1;
+  if (process->terminal_blocked) { errno = EIO; return -1; }
+  return status;
 }
 
 int luaPR_execute (lua_State *L, const char *command, int *status) {
@@ -231,14 +255,12 @@ enum { PIPE_CHECK_MS = 50 };
 
 /* Preserve the process-group reservation until close collects the status. */
 static int checkshell (LuaProcess *process) {
-  siginfo_t info = {0};
+  siginfo_t info;
   int observed;
   if (process->shell_exited) return 1;
-  do {
-    observed = waitid(P_PID, cast(id_t, process->pid), &info,
-                      WEXITED | WNOWAIT | WNOHANG);
-  } while (observed < 0 && errno == EINTR);
+  observed = waitshell(process, &info, WNOHANG);
   if (observed < 0) return -1;
+  if (process->terminal_blocked) { errno = EIO; return -1; }
   if (info.si_pid == 0) return 0;
   stop(process);
   process->shell_exited = 1;
@@ -265,6 +287,7 @@ static int wouldblock (void) {
 static int checkpipe (LuaProcess *process) {
   struct timespec time;
   uint64_t now;
+  if (process->terminal_blocked) { errno = EIO; return -1; }
   if (process->shell_exited) return 1;
   if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return checkshell(process);
   now = cast(uint64_t, time.tv_sec) * UINT64_C(1000000000) +

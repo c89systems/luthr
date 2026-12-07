@@ -75,7 +75,7 @@ if [[ "$mode" == linger ]]; then
 fi
 
 rm -f -- "$scratch.escaped"
-if [[ "$mode" == group_exit || "$mode" == main_exit || "$mode" == *cleanup_wait ]]; then
+if [[ "$mode" == group_exit* || "$mode" == main_exit || "$mode" == *cleanup_wait ]]; then
     rm -f -- "$scratch.closed"
     trap 'rm -f -- "$scratch.closed"' EXIT
 fi
@@ -85,9 +85,13 @@ if [[ "$mode" == process_exit ]]; then
     test "$status" -eq 23
     exit
 fi
-if [[ "$mode" == group_exit ]]; then
+if [[ "$mode" == group_exit* ]]; then
     test "$status" -eq 23
     test -f "$scratch.closed"
+    exit
+fi
+if [[ "$mode" == terminal_stop ]]; then
+    test "$status" -eq 0
     exit
 fi
 if [[ "$mode" == *cleanup_wait ]]; then

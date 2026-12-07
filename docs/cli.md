@@ -121,6 +121,9 @@ Embedders must leave these children for Luthr to reap and must keep
 `SIGCHLD` out of auto-reap mode for their lifetime. New managed commands
 fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
 Immediate `os.exit()` stops the VM's managed commands before exiting.
+For managed commands, a stop from terminal input or output ends the command
+with an I/O error. Feed input through a pipe or select `linger = true` for
+ordinary terminal behavior.
 Managed pipes expose a buffered C stream whose underlying
 descriptor is private. Use stream operations from C bindings.
 On Darwin, Luthr opens managed FIFO endpoints in `TMPDIR` or `/tmp` and
@@ -169,8 +172,11 @@ on the caller after cleanup. Ctrl-C requests cancellation at runtime boundaries.
 Cancellation wakes sleeps and channel waits during cleanup and terminates shell
 commands currently running through a group task's `os.execute`. A protected
 call can catch the interrupt and start another group.
-When a group task calls `os.exit(status, true)`, the interpreter retires the
-group, closes the VM on the main thread, and exits with that status.
+When a group task or a coroutine it spawned calls `os.exit(status, true)`,
+the interpreter retires the group, closes the VM on the main thread, and exits
+with that status. A spawned coroutine outside an active CLI group uses
+immediate process exit. For finalizer execution in that case, call
+`os.exit(status, true)` on the main thread.
 
 `tasks.pipe([capacity])` creates a bounded FIFO with 1 to 64 chunk slots
 and defaults to one. Each chunk is a string of up to 1024 bytes. `send`
