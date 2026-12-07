@@ -418,7 +418,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   LuaTaskRoot *task;
   LuaWorld *world;
   LuaStopWait wait;
-  int same, eligible, stopped, closed;
+  int same, eligible, cleanup, stopped, closed;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
@@ -432,13 +432,14 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
       execution->protected == NULL && execution->native_depth == 0 &&
       execution->managed_depth == 0 &&
       luaE_getnativestackcontext()->coroutine_scopes == NULL));
-  if (!eligible && !channel) {
+  cleanup = channel || (deadline != NULL && task->cli_group);
+  if (!eligible && !cleanup) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     goto ordinary;
   }
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = channel && (task->cleanup_cancelled ||
-    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
+  closed = (cleanup && task->cleanup_cancelled) ||
+    (channel && __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
   if (stopped || closed) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
@@ -471,8 +472,8 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   while (wait.observers != 0)
     luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
   stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = channel && (task->cleanup_cancelled ||
-    __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
+  closed = (cleanup && task->cleanup_cancelled) ||
+    (channel && __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE));
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_lock(mutex));
@@ -532,7 +533,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
                          NULL, &deadline, &status, 0);
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  if (stopped) {
+  if (stopped == LUA_CHANNEL_STOPPED) {
     if (cli) luaQ_cliinterrupt(L);
     lua_lock(L);
     luaTK_throwstop(L);
