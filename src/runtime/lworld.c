@@ -86,7 +86,7 @@ int luaW_init (global_State *g) {
   status = pthread_mutex_init(&world->mutex, NULL);
   if (status != 0)
     return status;
-  status = pthread_cond_init(&world->changed, NULL);
+  status = luaQ_initmonotoniccond(&world->changed);
   if (status != 0) {
     luaX_checksync(pthread_mutex_destroy(&world->mutex));
     return status;

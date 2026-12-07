@@ -33,7 +33,6 @@ static void wakecollectors (LuaScheduler *s);
 static void dropcachednative (LuaScheduledTask *task, int handoff);
 static void returnnative (LuaScheduledTask *task, int handoff);
 static void kickretirement (LuaScheduler *s);
-static int inittimedcond (pthread_cond_t *cond);
 
 /* Reservations cover initialization, startup, and join. A provider's own
 ** threads are outside this budget. Only worker lifecycle operations touch it. */
@@ -113,26 +112,6 @@ static void notify (LuaScheduler *s) {
 }
 static void changed (LuaScheduler *s) {
   luaX_checksync(pthread_cond_wait(&s->changed, &s->mutex));
-}
-
-static int timedwait (pthread_cond_t *cond, pthread_mutex_t *mutex,
-                      const struct timespec *deadline) {
-#if defined(__APPLE__)
-  struct timespec now, remaining;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno;
-  if (deadline->tv_sec < now.tv_sec ||
-      (deadline->tv_sec == now.tv_sec && deadline->tv_nsec <= now.tv_nsec))
-    return ETIMEDOUT;
-  remaining.tv_sec = deadline->tv_sec - now.tv_sec;
-  remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
-  if (remaining.tv_nsec < 0) {
-    remaining.tv_sec--;
-    remaining.tv_nsec += 1000000000;
-  }
-  return pthread_cond_timedwait_relative_np(cond, mutex, &remaining);
-#else
-  return pthread_cond_timedwait(cond, mutex, deadline);
-#endif
 }
 
 static void append (LuaScheduledTask **head, LuaScheduledTask **tail,
@@ -704,7 +683,7 @@ static int preparecarrier (LuaScheduler *s, unsigned index) {
   carrier->index = index;
   carrier->cursor = index % s->config.slots;
   carrier->standby = index > s->config.slots;
-  status = inittimedcond(&carrier->changed);
+  status = luaQ_initmonotoniccond(&carrier->changed);
   if (status == 0) s->initialized_carriers++;
   return status;
 }
@@ -1629,7 +1608,7 @@ static void waitforwork (LuaCarrier *carrier) {
         until.tv_sec++;
       }
       s->slot_watcher = carrier;
-      status = timedwait(&carrier->changed, &s->mutex, &until);
+      status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
         if (carrier->idle_link != NULL && needslots(s)) pollcapacity(s);
       }
@@ -1883,21 +1862,6 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
   destroywaits(s);
 }
 
-static int inittimedcond (pthread_cond_t *cond) {
-#if defined(__APPLE__)
-  return pthread_cond_init(cond, NULL);
-#else
-  pthread_condattr_t attributes;
-  int status = pthread_condattr_init(&attributes);
-  if (status == 0) {
-    status = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-    if (status == 0) status = pthread_cond_init(cond, &attributes);
-    luaX_checksync(pthread_condattr_destroy(&attributes));
-  }
-  return status;
-#endif
-}
-
 int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config) {
   unsigned i, initialized = 0;
   size_t directories;
@@ -1918,7 +1882,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
   s->global = G(L);
   status = pthread_mutex_init(&s->mutex, NULL);
   if (status != 0) return status;
-  status = inittimedcond(&s->changed);
+  status = luaQ_initmonotoniccond(&s->changed);
   if (status != 0) {
     luaX_checksync(pthread_mutex_destroy(&s->mutex));
     return status;
@@ -2125,7 +2089,7 @@ void luaSC_waituntil (LuaScheduledTask *task, const struct timespec *deadline) {
   while (!luaSC_complete(task) && status != ETIMEDOUT) {
     if (deadline == NULL) changed(s);
     else {
-      status = timedwait(&s->changed, &s->mutex, deadline);
+      status = luaQ_timedwait(&s->changed, &s->mutex, deadline);
       if (status != ETIMEDOUT) luaX_checksync(status);
     }
   }

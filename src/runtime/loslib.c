@@ -183,7 +183,7 @@ static int os_sleep (lua_State *L) {
   int status = 0;
   luaL_argcheck(L, ms >= 0 && ms <= INT_MAX, 1, "invalid milliseconds");
   if (ms == 0) return 0;
-  if (clock_gettime(CLOCK_REALTIME, &until) != 0)
+  if (clock_gettime(CLOCK_MONOTONIC, &until) != 0)
     return luaL_error(L, "cannot read the clock");
   until.tv_sec += ms / 1000;
   until.tv_nsec += (ms % 1000) * 1000000;
@@ -193,7 +193,7 @@ static int os_sleep (lua_State *L) {
   }
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   while (status == 0 && !G(L)->task_admission_closed)
-    status = pthread_cond_timedwait(&world->changed, &world->mutex, &until);
+    status = luaQ_timedwait(&world->changed, &world->mutex, &until);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (status != 0 && status != ETIMEDOUT)
     return luaL_error(L, "sleep failed");

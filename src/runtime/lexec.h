@@ -7,12 +7,23 @@
 #include "lpolicy.h"
 #include <pthread.h>
 #include <stdint.h>
+#include <time.h>
 
 struct lua_longjmp;
 struct LuaWaiter;
 struct LuaTaskRoot;
 struct NativeStackContext;
 typedef struct LuaCallScope LuaCallScope;
+
+/* Condition variables with elapsed-time deadlines. On Linux the timed wait
+** must use the caller's time ABI, including armhf's time64 callers. */
+LUAI_FUNC int luaQ_initmonotoniccond (pthread_cond_t *condition);
+#if defined(__APPLE__)
+LUAI_FUNC int luaQ_timedwait (pthread_cond_t *condition, pthread_mutex_t *mutex,
+                            const struct timespec *deadline);
+#else
+#define luaQ_timedwait pthread_cond_timedwait
+#endif
 
 /* An attached runtime C activation owns its state across API calls. The
 ** record lives on the logical execution's retained C stack. */

@@ -8,7 +8,41 @@
 #include "lscheduler.h"
 #include "lstate.h"
 #include "ltask.h"
+#include <errno.h>
 #include <stdlib.h>
+
+int luaQ_initmonotoniccond (pthread_cond_t *condition) {
+#if defined(__APPLE__)
+  return pthread_cond_init(condition, NULL);
+#else
+  pthread_condattr_t attributes;
+  int status = pthread_condattr_init(&attributes);
+  if (status == 0) {
+    status = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+    if (status == 0) status = pthread_cond_init(condition, &attributes);
+    luaX_checksync(pthread_condattr_destroy(&attributes));
+  }
+  return status;
+#endif
+}
+
+#if defined(__APPLE__)
+int luaQ_timedwait (pthread_cond_t *condition, pthread_mutex_t *mutex,
+                    const struct timespec *deadline) {
+  struct timespec now, remaining;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno;
+  if (deadline->tv_sec < now.tv_sec ||
+      (deadline->tv_sec == now.tv_sec && deadline->tv_nsec <= now.tv_nsec))
+    return ETIMEDOUT;
+  remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+  remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+  if (remaining.tv_nsec < 0) {
+    remaining.tv_sec--;
+    remaining.tv_nsec += 1000000000;
+  }
+  return pthread_cond_timedwait_relative_np(condition, mutex, &remaining);
+}
+#endif
 
 LuaExecution *luaQ_current (void) {
   return luaE_getnativestackcontext()->execution;
