@@ -1428,6 +1428,11 @@ add_test(NAME spawn_sdk_lifetime COMMAND spawn_sdk_test "${spawn_app}" start
   "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-lifetime" automatic)
 set_tests_properties(spawn_sdk_lifetime PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  foreach(setting IN ITEMS ignored-chld no-child-wait)
+    add_test(NAME spawn_sdk_${setting} COMMAND spawn_sdk_test "${spawn_app}" auto_reap
+      "${CMAKE_CURRENT_BINARY_DIR}/spawn-sdk-${setting}" "${setting}")
+    set_tests_properties(spawn_sdk_${setting} PROPERTIES LABELS "e2e;runtime;memcheck" TIMEOUT 10)
+  endforeach()
   foreach(case IN ITEMS shutdown write_shutdown execute_shutdown command_complete process_exit)
     add_test(NAME spawn_cli_${case} COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/spawn-shutdown.sh"
       "${spawn_app}" "${CMAKE_CURRENT_BINARY_DIR}/spawn-cli-${case}" ${case}

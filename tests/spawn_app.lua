@@ -313,6 +313,22 @@ elseif mode == "command_complete" then
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
     channel():recv()
+elseif mode == "auto_reap" then
+    local marker = scratch .. ".launched"
+    os.remove(marker)
+    local command = ": > " .. quote(marker)
+    local result = channel(1)
+    spawn(function()
+        local executed, execute_error, execute_errno = os.execute(command)
+        local pipe <close>, pipe_error, pipe_errno = io.popen(command)
+        result:send({executed == nil and pipe == nil,
+            type(execute_error) == "string" and type(pipe_error) == "string",
+            execute_errno, pipe_errno})
+    end)
+    local outcome = assert(result:recv())
+    assert(outcome[1] and outcome[2] and type(outcome[3]) == "number" and
+        outcome[3] == outcome[4])
+    assert(io.open(marker) == nil)
 elseif mode == "interrupt_group" then
     local tasks = require("luthr.tasks")
     local closed = false

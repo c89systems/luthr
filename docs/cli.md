@@ -115,7 +115,10 @@ on the interpreter's main thread.
 Inside spawned work, `os.execute` and `io.popen` use runtime-owned POSIX
 process groups. Luthr stops remaining processes in the group at command
 completion or pipe close and during VM shutdown. Luthr reaps the shell and
-preserves its exit status.
+preserves its exit status. Managed commands require waitable children.
+Embedders must leave these children for Luthr to reap and must keep
+`SIGCHLD` out of auto-reap mode for their lifetime. New managed commands
+fail to start when `SIGCHLD` is set to `SIG_IGN` or `SA_NOCLDWAIT`.
 `os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
 task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
 

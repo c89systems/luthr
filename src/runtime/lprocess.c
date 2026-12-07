@@ -74,8 +74,14 @@ static int start (lua_State *L, LuaProcess *process, const char *command,
                   posix_spawn_file_actions_t *actions) {
   global_State *g = G(L);
   posix_spawnattr_t attributes;
+  struct sigaction disposition;
   char *args[] = {"sh", "-c", cast(char *, command), NULL};
-  int failure = posix_spawnattr_init(&attributes);
+  int failure;
+  /* Group identity is reserved by a waitable child until we reap it. */
+  if (sigaction(SIGCHLD, NULL, &disposition) < 0) return errno;
+  if (disposition.sa_handler == SIG_IGN ||
+      (disposition.sa_flags & SA_NOCLDWAIT)) return ECHILD;
+  failure = posix_spawnattr_init(&attributes);
   if (failure != 0) return failure;
   failure = posix_spawnattr_setpgroup(&attributes, 0);
   if (failure == 0)
