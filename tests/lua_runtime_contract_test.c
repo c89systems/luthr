@@ -143,6 +143,7 @@ static const struct runtime_case cases[] = {
     {"preload_lua_upvalues", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"preload_c_upvalues", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"preload_c_allocation", "", 0, LUTHR_LUA_RUNTIME_OK},
+    {"preload_builtin_metamethods", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"reopen_resume_limit", "", 0, LUTHR_LUA_RUNTIME_ERR_LIMIT},
     {"reopen_wrap_limit", "", 0, LUTHR_LUA_RUNTIME_ERR_LIMIT},
     {"reopen_library_identity", "", 0, LUTHR_LUA_RUNTIME_OK},
@@ -282,6 +283,37 @@ exercise_preload_upvalues(luthr_lua_runtime *runtime, int c_module) {
       "debug.setupvalue(tamper_loader,1,saved); assert(tamper_loader()==true)");
   return status == LUTHR_LUA_RUNTIME_OK
              ? run_text(runtime, "assert(require('tamper_c')==true)")
+             : status;
+}
+
+static luthr_lua_runtime_status
+exercise_builtin_preload(luthr_lua_runtime *runtime) {
+  luthr_lua_runtime_status status = run_text(
+      runtime,
+      "local preload = package.preload; rawset(preload, 'luthr', nil); "
+      "local function unexpected() error('preload metamethod invoked') end; "
+      "setmetatable(preload, {__index = unexpected, __newindex = unexpected}); "
+      "package.loaded.package = nil");
+  if (status == LUTHR_LUA_RUNTIME_OK) {
+    status =
+        luthr_lua_runtime_open_libs(runtime, LUTHR_LUA_RUNTIME_LIB_PACKAGE);
+  }
+  if (status == LUTHR_LUA_RUNTIME_OK) {
+    status = run_text(
+        runtime, "assert(require('luthr').random_bytes(0) == ''); "
+                 "preload_override = function() return 'override' end; "
+                 "rawset(package.preload, 'luthr', preload_override); "
+                 "package.loaded.luthr = nil; package.loaded.package = nil");
+  }
+  if (status == LUTHR_LUA_RUNTIME_OK) {
+    status =
+        luthr_lua_runtime_open_libs(runtime, LUTHR_LUA_RUNTIME_LIB_PACKAGE);
+  }
+  return status == LUTHR_LUA_RUNTIME_OK
+             ? run_text(
+                   runtime,
+                   "assert(rawget(package.preload, 'luthr') == "
+                   "preload_override); assert(require('luthr') == 'override')")
              : status;
 }
 
@@ -559,6 +591,9 @@ static int exercise(const struct runtime_case *item, int observed) {
     } else {
       status = LUTHR_LUA_RUNTIME_ERR_RUNTIME;
     }
+  } else if (status == LUTHR_LUA_RUNTIME_OK &&
+             strcmp(item->name, "preload_builtin_metamethods") == 0) {
+    status = exercise_builtin_preload(runtime);
   } else if (status == LUTHR_LUA_RUNTIME_OK &&
              strncmp(item->name, "coroutine_close_", 16) == 0) {
     status = exercise_coroutine_close(runtime, item->name);

@@ -1345,7 +1345,8 @@ foreach(linkage IN ITEMS static shared)
       protected_yields yielded_protected_limit upvalue_limit existing_wrap_limit
       native_upvalues shared_resume_budget shared_wrap_budget error_conversion_oom
       numeric_error preload_registration preload_arguments preload_lua_upvalues
-      preload_c_upvalues preload_c_allocation reopen_resume_limit reopen_wrap_limit
+      preload_c_upvalues preload_c_allocation preload_builtin_metamethods
+      reopen_resume_limit reopen_wrap_limit
       reopen_library_identity construction_failure)
     add_test(NAME lua_contract_${linkage}_${case} COMMAND lua_contract_${linkage} ${case})
     set_tests_properties(lua_contract_${linkage}_${case}
@@ -1409,6 +1410,17 @@ add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
+set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  luthr_test_program(lua_random_os_test lua_random_os_test.c)
+  set_target_properties(lua_random_os_test PROPERTIES C_STANDARD 99)
+  target_compile_options(lua_random_os_test PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(lua_random_os_test PRIVATE luthr_static)
+  target_link_options(lua_random_os_test PRIVATE -Wl,--wrap=getrandom)
+  add_test(NAME lua_random_os COMMAND lua_random_os_test)
+  set_tests_properties(lua_random_os PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 10)
+endif()
 set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
 luthr_test_program(spawn_sdk_test spawn_sdk_test.c)
 luthr_c89(spawn_sdk_test)
@@ -1545,6 +1557,10 @@ add_custom_target(qemu_smoke_build DEPENDS luthr luthrc lua_facade_static lua_fa
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
+if(TARGET lua_random_os_test)
+  add_dependencies(qemu_smoke_build lua_random_os_test)
+  add_dependencies(unit_build lua_random_os_test)
+endif()
 if(NOT APPLE)
 add_dependencies(unit_build execution_wait_test
   capture_cells_test closure_cache_test execution_context_test api_region_test stack_admission_test gc_admission_test value_api_test table_read_test memory_publication_test

@@ -117,7 +117,7 @@ add_custom_target(luthr_facade_header DEPENDS "${facade_header}")
 set(lua_sources
   laccess lallocator lapi lbarrier lcallback lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
   ljit ${luthr_codegen} ljit_portable lpacer lparser lpipe lpolicy lprocess lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
-  ldblib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
+  ldblib lluthrlib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lscheduler ltableiter liolib lregistry)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

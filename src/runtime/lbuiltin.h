@@ -44,6 +44,7 @@ LUAI_FUNC int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
                                  const Instruction *field);
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_require (lua_State *L);
+LUAI_FUNC int luaB_openluthr (lua_State *L);
 enum { LUA_REQUIRE_HIT = -2 };  /* result on caller's stack, no new frame */
 LUAI_FUNC int luaB_tryrequire (lua_State *L, StkId func, unsigned status);
 

@@ -83,6 +83,46 @@ startup worker ceiling can reduce it further to leave room for a spare.
 The scheduler starts one worker per slot plus one spare and provisions
 additional workers when native calls or carrier pins hold existing workers.
 
+## Secure randomness
+
+`require("luthr")` provides access to the OS cryptographic random generator.
+The module is built in and is available whenever the Lua package library is
+open, including in embedded VMs.
+
+```lua
+local luthr = require("luthr")
+
+luthr.wait_random_ready() -- optional startup check for early boot
+local roll = luthr.random(1, 6)
+local token = luthr.random_bytes(32)
+```
+
+| Call | Result |
+| --- | --- |
+| `luthr.random()` | A uniform float in `[0, 1)` |
+| `luthr.random(n)`, with positive `n` | A uniform integer from `1` through `n` |
+| `luthr.random(m, n)` | A uniform integer from `m` through `n`, inclusive |
+| `luthr.random(0)` | An integer with every bit randomized |
+| `luthr.random_bytes(n)` | A Lua string of exactly `n` raw bytes, which may contain zero bytes |
+| `luthr.wait_random_ready()` | Waits for the OS generator to become ready and returns no values |
+
+`luthr.random` accepts the same arguments as `math.random`. An empty interval is
+an error. `luthr.random_bytes` requires a nonnegative integer length and returns
+the empty string for zero.
+
+Linux uses `getrandom` with `GRND_NONBLOCK`. macOS uses the kernel generator
+through `getentropy`. The two generation functions raise a Lua error if the
+OS cannot supply bytes immediately. Use `math.random` and `math.randomseed`
+when you need reproducible sequences.
+
+On Linux, call `luthr.wait_random_ready()` before generating keys or tokens
+during early boot. It returns immediately if the generator is ready. If the
+generator is still initializing, the call releases the current Lua execution
+slot and holds a native worker while it waits in the kernel. When the kernel
+call returns, Luthr delivers any pending task cancellation before reporting a
+syscall failure. On macOS, the function reads and discards one byte with
+`getentropy` in the current Lua slot. OS failures raise a Lua error.
+
 ## Spawn and channels
 
 ```lua

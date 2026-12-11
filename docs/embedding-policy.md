@@ -8,6 +8,12 @@ caps, module registration, warnings and default invocation policy.
 `<luthr/lua.h>` or the scheduler API in `<luthr/tasks.h>`. Native bindings use
 the ordinary Lua headers.
 
+Opening the package library makes the built-in `require("luthr")` module
+available. With selective library loading, include
+`LUTHR_LUA_RUNTIME_LIB_PACKAGE` through the facade or `LUA_LOADLIBK` through
+the native Lua API. An explicit `package.preload.luthr` entry takes precedence.
+[Secure randomness](cli.md#secure-randomness)
+
 Serialize synchronous host operations on a runtime handle. Scheduler creation,
 stack preparation and result collection on the same receiver are also
 host-serialized. Task poll, wait and cancel operations may run from other host
@@ -120,6 +126,10 @@ does not forcibly interrupt arbitrary native C. Shutdown stops admission and
 requests task cancellation; pending native activations must still unwind.
 Observe completion, collect outcomes and retire registrations before freeing
 the scheduler. A pending result is not proof that cleanup has completed.
+
+During Linux early boot, `luthr.wait_random_ready()` can wait in the kernel.
+A scheduled task releases its Lua slot during the wait. In a synchronous
+host invocation, the calling thread waits until the syscall returns.
 
 Bounded pipes expose Lua `send`, `recv`, `close`, and `stats` methods. A chunk
 is at most 1024 bytes. Zero configured capacity selects one slot. `send` waits

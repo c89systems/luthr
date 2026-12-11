@@ -1056,6 +1056,7 @@ static void createsearcherstable (lua_State *L) {
 
 
 LUAMOD_API int luaopen_package (lua_State *L) {
+  int preloaded;
   initpackagekeys(L);
   luaL_getsubtable(L, LUA_REGISTRYINDEX, CLIBS);  /* create CLIBS table */
   lua_pop(L, 1);  /* will not use it now */
@@ -1073,6 +1074,14 @@ LUAMOD_API int luaopen_package (lua_State *L) {
   lua_setfield(L, -2, "loaded");
   /* set field 'preload' */
   luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  lua_pushliteral(L, "luthr");
+  preloaded = lua_rawget(L, -2);
+  lua_pop(L, 1);
+  if (preloaded == LUA_TNIL) {
+    lua_pushliteral(L, "luthr");
+    luaQ_pushmanaged(L, luaB_openluthr, 0);
+    lua_rawset(L, -3);
+  }
   lua_setfield(L, -2, "preload");
   lua_pushglobaltable(L);
   lua_pushvalue(L, -2);  /* set 'package' as upvalue for next lib */
