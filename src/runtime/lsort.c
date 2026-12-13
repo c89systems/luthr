@@ -203,10 +203,15 @@ static LuaScheduler *scheduler (lua_State *L) {
 
 static void dispatch (lua_State *L, Sort *sort, LuaScheduler *s, unsigned count) {
   LuaNativeRoot records;
+  const uintptr_t mask = _Alignof(LuaWorker) - 1;
+  void *storage;
   LuaWorker *workers;
   unsigned i;
   luaL_checkstack(L, cast_int(count) + 8, "sort workers");
-  workers = lua_newuserdatauv(L, count * sizeof(*workers), 0);
+  /* Stack gate tags require stronger alignment than userdata provides
+  ** (256 bytes on ARMhf). Keep the original userdata rooted through join. */
+  storage = lua_newuserdatauv(L, count * sizeof(*workers) + mask, 0);
+  workers = cast(LuaWorker *, (cast(uintptr_t, storage) + mask) & ~mask);
   memset(workers, 0, count * sizeof(*workers));
   roottop(L, &records);
   for (i = 0; i < count; i++) {

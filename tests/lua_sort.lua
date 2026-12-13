@@ -147,5 +147,21 @@ l.sort_by(t, function(x)
     return -x
 end)
 debug.sethook()
+-- A main-thread key callback also runs through the worker stack gates
+-- once hooks are removed. Exercise both ends of a full pair of runs.
+assert(t[1] == n and t[n] == 1)
+t = sequence(n)
+local first, last
+l.sort_by(t, function(x)
+    if x == n then first = coroutine.running() end
+    if x == 1 then last = coroutine.running() end
+    return -x
+end)
+assert(first and last and t[1] == n and t[n] == 1)
+if tasks.snapshot().slots > 1 then
+    assert(first ~= main and last ~= main and first ~= last)
+else
+    assert(first == main and last == main)
+end
 l.sort(t)
 for i = 1, n do assert(t[i] == i) end
