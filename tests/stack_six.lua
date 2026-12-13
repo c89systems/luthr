@@ -243,6 +243,14 @@ assert(#snapshot.colors == Game.width * Game.height)
 local too_small, min_columns, min_rows = View.layout(Game, 147, 49)
 assert(not too_small and min_columns == 148 and min_rows == 49)
 assert(not View.layout(Game, 174, 48))
+assert(not View.layout(Game, 145, 54))
+assert(not View.layout(Game, 146, 53))
+local narrow = assert(View.layout(Game, 146, 54))
+assert(narrow.footer_row == 50 and narrow.grid_width == 146 and not narrow.sidebar_width)
+assert(View.layout(Game, 171, 54).footer_row)
+assert(View.layout(Game, 172, 54).sidebar_width)
+assert(View.layout(Game, 172, 64).footer_row)
+assert(View.layout(Game, 188, 49).sidebar_width)
 local compact = assert(View.layout(Game, 174, 49))
 assert(compact.height == Game.height + 2 and compact.match_spacing == 0)
 local layout = assert(View.layout(Game, 148, 53))
@@ -428,6 +436,51 @@ do
     stats.native_active = 1024
     View.paint(screen, frames, previous, display)
     assert(row(writes[first + 1], "Native 1024/9992"):find(number .. "1024/9992", 1, true))
+end
+
+do
+    local screen <close> = View.terminal(output, narrow, Game)
+    local frames = {}
+    for id = 1, 8 do
+        frames[id] = View.snapshot(game)
+        frames[id].placement = {worker = id, cpu = id % 4}
+    end
+    frames[1].waiting_since, frames[1].lag, frames[8].lag = 1, true, true
+    local stats = {tasks = 16, workers = 12, running = 1, slots = 8, native_active = 1024,
+        native_limit = 9992, runnable = 3, online_cpus = 8, cpu_capacity_milli = 8000}
+    local display = {mode = "LUTHR WORKER THREADS", winners = {}, completed = 0, latency = 6500,
+        now = 2, threaded = true, heartbeat = 123456789, scheduler = stats}
+    local previous = {matches = {}}
+    local function paint()
+        View.paint(screen, frames, previous, display)
+        local frame = visible(writes[#writes]):gsub("\27%[2K", "")
+        for r, c, body in frame:gmatch("\27%[(%d+);(%d+)H([^\27]*)") do
+            assert(tonumber(r) <= 54 and tonumber(c) - 1 + utf8.len(body) <= 146, body)
+            if tonumber(r) >= 50 then assert(c == "1" and utf8.len(body) == 146) end
+        end
+        return frame
+    end
+    local frame = paint()
+    for _, text in ipairs({"\27[49;115H", "\27[54;1H", "2 SIMULATED NETWORK STALLS", "LUTHR SCHEDULER",
+        "16 tasks / 12 workers", "Lua slots 1/8", "Native permits 1024/9992", "Runnable 3",
+        "Online CPUs 8", "CPU capacity 8.00", "Sampled CPUs 4", "01/P1   1    1 WAIT"}) do
+        assert(frame:find(text, 1, true), text)
+    end
+    for id = 1, 8 do
+        local seat = ("%.2d/P%d %3d %4d"):format((id + 1) // 2, 2 - id % 2, id, id % 4)
+        assert(frame:find(seat, 1, true), seat)
+    end
+    local count = #writes
+    View.paint(screen, frames, previous, display)
+    assert(#writes == count)
+    stats.native_active, frames[1].waiting_since = 0, nil
+    frame = paint()
+    assert(frame:find("Native permits 0/9992", 1, true) and not frame:find("1 WAIT", 1, true))
+    display.scheduler = nil
+    assert(paint():find("Stats unavailable", 1, true))
+    display.threaded, display.mode = false, "LUA COOPERATIVE COROUTINES"
+    frame = paint()
+    assert(frame:find("LUA SCHEDULER", 1, true) and frame:find("8 live coroutines", 1, true))
 end
 
 assert(Game.winner({survived = 44}, {survived = 20}) == nil)

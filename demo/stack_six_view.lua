@@ -17,18 +17,29 @@ local blinking_winner = ansi .. "1;5;92m"
 local screen = ansi .. "?1049h" .. ansi .. "?25l" .. ansi .. "2J"
 local restore = reset .. ansi .. "?25h" .. ansi .. "?1049l"
 local palette = {45, 220, 129, 27, 208, 42, 196, 240}
-local pair_gap, match_gap, row_gap = 6, 8, 2
+local pair_gap, row_gap = 6, 2
+local sidebar_min, footer_rows = 22, 5
 
 function View.layout(game, columns, rows)
-    local reserved_columns = 8 + 2 * pair_gap + match_gap
+    local boards = 8 + 2 * pair_gap + 12 * game.width
+    local wide, narrow = boards + 8, boards + 6
     local minimum_rows = 5 + 2 * game.height
-    local match_spacing = rows >= minimum_rows + row_gap and row_gap or 0
-    local reserved_rows = 5 + match_spacing
-    local columns_per_cell = (columns - reserved_columns) // (game.width * 4)
-    local rows_per_cell = (rows - reserved_rows) // (game.height * 2)
-    if columns_per_cell < 3 or rows_per_cell < 1 then
-        return nil, reserved_columns + 12 * game.width, minimum_rows
+    local tall_rows = minimum_rows + footer_rows
+    local side_columns = wide + 2 + sidebar_min
+    -- Compare terminal proportions only when both stats panels fit.
+    local bottom = columns >= narrow and rows >= tall_rows and
+        (columns < side_columns or columns / rows < (narrow / tall_rows + side_columns / minimum_rows) / 2)
+    if not bottom and (columns < wide or rows < minimum_rows) then
+        return nil, wide, minimum_rows, narrow, tall_rows
     end
+    local side = not bottom and columns >= side_columns
+    local match_gap = columns < wide and 6 or 8
+    local board_rows = rows - (bottom and footer_rows or 0)
+    local match_spacing = board_rows >= minimum_rows + row_gap and row_gap or 0
+    local reserved_columns = 8 + 2 * pair_gap + match_gap
+    if side then reserved_columns = reserved_columns + 2 + sidebar_min end
+    local columns_per_cell = (columns - reserved_columns) // (game.width * 4)
+    local rows_per_cell = (board_rows - 5 - match_spacing) // (game.height * 2)
 
     -- Keep cells roughly square in a terminal with narrow characters.
     rows_per_cell = math.min(rows_per_cell, columns_per_cell // 3)
@@ -45,10 +56,11 @@ function View.layout(game, columns, rows)
     local width = game.width * columns_per_cell + 2
     local match_width = 2 * width + pair_gap
     local grid_width = 2 * match_width + match_gap
-    local sidebar_width = columns - grid_width - 2
-    return {width = width, match_width = match_width,
-        height = game.height * rows_per_cell + 2, cell_rows = rows_per_cell, match_spacing = match_spacing,
-        sidebar_column = grid_width + 3, sidebar_width = sidebar_width >= 22 and sidebar_width or nil,
+    local height = game.height * rows_per_cell + 2
+    return {width = width, match_width = match_width, match_gap = match_gap,
+        height = height, cell_rows = rows_per_cell, match_spacing = match_spacing,
+        sidebar_column = grid_width + 3, sidebar_width = side and columns - grid_width - 2 or nil,
+        footer_row = bottom and 2 + 2 * height + match_spacing or nil, grid_width = grid_width,
         styles = styles, ghost = ansi .. "38;5;246;48;5;236m" .. marker,
         dim_empty = ansi .. "48;5;232m" .. blank, dim_block = ansi .. "48;5;239m" .. blank}
 end
@@ -140,22 +152,89 @@ local function unresponsive(frame, now)
     return frame.waiting_since and now - frame.waiting_since >= 0.3
 end
 
-local function paint_sidebar(terminal, frames, previous, display, writes)
-    local layout = terminal.layout
-    local width = layout.sidebar_width
-    if not width or not display.heartbeat then return end
+-- Pad the visible text before joining fields so shorter updates erase old values.
+local function field(remaining, ...)
+    local text = ""
+    for i = 1, select("#", ...), 2 do
+        local value, accent = select(i, ...)
+        value = value:sub(1, remaining)
+        text = text .. (accent or reset) .. value
+        remaining = remaining - #value
+    end
+    return text .. reset .. string.rep(" ", remaining)
+end
+
+local function player_sample(width, id, frame, display)
+    local sample = frame.placement
+    local worker, cpu = sample and sample.worker, sample and sample.cpu
+    local match, seat = (id + 1) // 2, 2 - id % 2
+    local waiting = not display.winners[match] and unresponsive(frame, display.now)
+    return field(width, ("%02d/P%d "):format(match, seat), waiting and warning or reset,
+        ("%3s %4s"):format(worker or "--", cpu or "--"), counter_color,
+        waiting and " WAIT" or "", warning)
+end
+
+local function framed(text)
+    return border .. "│ " .. text .. border .. "│" .. reset
+end
+
+local function bottom_edge(width)
+    return border .. "└" .. string.rep("─", width - 2) .. "┘" .. reset
+end
+
+local function footer(width, title, frames, display, samples)
     local stats = display.scheduler
-    local title = display.threaded and "LUTHR SCHEDULER" or "LUA SCHEDULER"
+    local sample_width = 21
+    local players = 4 * sample_width + 3
+    local scheduler = stats and width - players or width
+    local heading = title .. (display.threaded and "  1 shared Lua VM" or "")
+    local progress = "  UI frames "
+    if #heading + #progress + #tostring(display.heartbeat) > scheduler - 5 then heading = title end
+    heading = heading .. progress .. counter_color .. display.heartbeat
+    if not stats then
+        local message = display.threaded and "Stats unavailable" or
+            ("1 VM thread    %d live coroutines    One runs per resume    Blocking TCP reads pause the whole VM")
+                :format(8 - 2 * display.completed)
+        local blank = framed(field(width - 3))
+        return {edge("┌", heading, "┐", width), blank, framed(field(width - 3, message)), blank, bottom_edge(width)}
+    end
+
+    -- One sample column per match, with the two seats directly above each other.
+    local column = (scheduler - 3) // 2
+    local rows = {edge("┌", heading, "┐", scheduler) ..
+        edge("┌", "LAST PLAYER SAMPLE    Sampled CPUs " .. counter_color .. samples, "┐", players)}
+    local function metric(label, value)
+        return field(scheduler - 3 - column, label, reset, tostring(value), counter_color)
+    end
+    local capacity = stats.cpu_capacity_milli > 0 and ("%.2f"):format(stats.cpu_capacity_milli / 1000) or "--"
+    local info = {
+        field(column, tostring(stats.tasks), counter_color, " tasks / ", reset,
+            tostring(stats.workers), counter_color, " workers", reset) ..
+            metric("Lua slots ", ("%d/%d"):format(stats.running, stats.slots)),
+        field(column, "Runnable ", reset, tostring(stats.runnable), counter_color) ..
+            metric("Native permits ", ("%d/%d"):format(stats.native_active, stats.native_limit)),
+        field(column, stats.affinity_cpus and "Affinity CPUs " or "Online CPUs ", reset,
+            tostring(stats.affinity_cpus or stats.online_cpus or "--"), counter_color) ..
+            metric("CPU capacity ", capacity),
+    }
+    for seat = 0, 2 do
+        local cells = {}
+        for match = 1, 4 do
+            local id = 2 * (match - 1) + seat
+            cells[match] = seat == 0 and field(sample_width, "GAME    W  CPU STATE", highlight)
+                or player_sample(sample_width, id, frames[id], display)
+        end
+        rows[#rows + 1] = framed(info[seat + 1]) .. framed(table.concat(cells))
+    end
+    rows[#rows + 1] = bottom_edge(scheduler) .. bottom_edge(players)
+    return rows
+end
+
+local function sidebar(width, title, frames, display, samples)
+    local stats = display.scheduler
     local rows = {edge("┌", title, "┐", width)}
     local function line(...)
-        local text, remaining = border .. "│ ", width - 3
-        for i = 1, select("#", ...), 2 do
-            local value, accent = select(i, ...)
-            value = value:sub(1, remaining)
-            text = text .. (accent or reset) .. value
-            remaining = remaining - #value
-        end
-        rows[#rows + 1] = text .. reset .. string.rep(" ", remaining) .. border .. "│" .. reset
+        rows[#rows + 1] = framed(field(width - 3, ...))
     end
     local function metric(label, value, short_label)
         value = tostring(value)
@@ -183,16 +262,8 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
         line()
         line("LAST PLAYER SAMPLE")
         line("GAME    W  CPU STATE")
-        local cpus, samples = {}, 0
         for id, frame in ipairs(frames) do
-            local sample = frame.placement
-            local worker, cpu = sample and sample.worker, sample and sample.cpu
-            if cpu and not cpus[cpu] then cpus[cpu], samples = true, samples + 1 end
-            local match, seat = (id + 1) // 2, 2 - id % 2
-            local waiting = not display.winners[match] and unresponsive(frame, display.now)
-            line(("%02d/P%d "):format(match, seat), waiting and warning or reset,
-                ("%3s %4s"):format(worker or "--", cpu or "--"), counter_color,
-                waiting and " WAIT" or "", warning)
+            rows[#rows + 1] = framed(player_sample(width - 3, id, frame, display))
         end
         metric("Sampled CPUs  ", samples)
     elseif display.threaded then
@@ -205,14 +276,33 @@ local function paint_sidebar(terminal, frames, previous, display, writes)
         line("Blocking TCP reads")
         line("pause the whole VM")
     end
-    rows[#rows + 1] = border .. "└" .. string.rep("─", width - 2) .. "┘" .. reset
-    local last = previous.sidebar or {}
+    rows[#rows + 1] = bottom_edge(width)
+    return rows
+end
+
+local function paint_stats(layout, frames, previous, display, writes)
+    if not display.heartbeat then return end
+    local cpus, samples = {}, 0
+    for _, frame in ipairs(frames) do
+        local cpu = frame.placement and frame.placement.cpu
+        if cpu and not cpus[cpu] then cpus[cpu], samples = true, samples + 1 end
+    end
+    local title = display.threaded and "LUTHR SCHEDULER" or "LUA SCHEDULER"
+    local rows, first, column
+    if layout.footer_row then
+        first, column = layout.footer_row, 1
+        rows = footer(layout.grid_width, title, frames, display, samples)
+    elseif layout.sidebar_width then
+        first, column = 2, layout.sidebar_column
+        rows = sidebar(layout.sidebar_width, title, frames, display, samples)
+    else return end
+    local last = previous.stats or {}
     for row, text in ipairs(rows) do
         if text ~= last[row] then
-            writes[#writes + 1] = position(row + 1, layout.sidebar_column) .. text
+            writes[#writes + 1] = position(first + row - 1, column) .. text
         end
     end
-    previous.sidebar = rows
+    previous.stats = rows
 end
 
 function View.paint(terminal, frames, previous, display)
@@ -255,7 +345,7 @@ function View.paint(terminal, frames, previous, display)
         local left = 2 * match - 1
         local winner = display.winners[match]
         local p1, p2 = frames[left], frames[left + 1]
-        local column = 1 + ((match - 1) % 2) * (layout.match_width + match_gap)
+        local column = 1 + ((match - 1) % 2) * (layout.match_width + layout.match_gap)
         local first = 2 + ((match - 1) // 2) * (layout.height + layout.match_spacing)
         local middle, gap_column = first + layout.height // 2 - 1, column + layout.width
         local leader, marker = nil, "    "
@@ -309,7 +399,7 @@ function View.paint(terminal, frames, previous, display)
             end
         end
     end
-    paint_sidebar(terminal, frames, previous, display, writes)
+    paint_stats(terminal.layout, frames, previous, display, writes)
     if #writes > 0 then
         assert(terminal.output:write(table.concat(writes)))
         assert(terminal.output:flush())

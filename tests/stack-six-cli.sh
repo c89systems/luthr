@@ -68,7 +68,7 @@ check_overlap() {
     local single_pattern='MATCH (0[1-4]) / PLAYER ([12]) WAITING FOR TCP REPLY'
     local paired_pattern='M(0[1-4])/P([12]) \+ M(0[1-4])/P([12]) WAITING FOR TCP'
     local red=$'\e\\[1;91m'
-    COLUMNS=174 LINES=49 "$interpreter" "$demo" --seed "$seed" \
+    COLUMNS=$4 LINES=$5 "$interpreter" "$demo" --seed "$seed" \
         --tick-ms 1 --latency-ms 2200 >"$output" 2>"$output.err" &
     job=$!
     wait_for "$output" '[ 2 SIMULATED NETWORK STALLS ]'
@@ -106,8 +106,11 @@ check_overlap() {
     done
 }
 
-check_overlap 21 "$scratch/luthr" earlier-first
-check_overlap 85 "$scratch/luthr-first-recovers-last" later-first
+check_overlap 21 "$scratch/luthr" earlier-first 174 49
+check_overlap 85 "$scratch/luthr-first-recovers-last" later-first 146 54
+for label in 'LUTHR SCHEDULER' 'Lua slots' 'Native permits' 'Runnable' 'Sampled CPUs' $'\e[54;1H'; do
+    grep -qF "$label" "$scratch/luthr-first-recovers-last"
+done
 
 check_serial_wait() {
     local output=$1 before after
@@ -149,7 +152,7 @@ done
 
 check_results() {
     local client=$1 output=$2 wins draws
-    COLUMNS=148 LINES=53 "$client" "$demo" --tick-ms 0 --latency-ms 0 \
+    COLUMNS=$3 LINES=$4 "$client" "$demo" --tick-ms 0 --latency-ms 0 \
         >"$output" 2>"$output.err" &
     job=$!
     wait_for "$output" 'ALL MATCHES COMPLETE   CTRL-C TO EXIT'
@@ -166,11 +169,13 @@ check_results() {
     stop_demo "$output"
 }
 
-check_results "$interpreter" "$scratch/luthr-results"
-check_results "$upstream" "$scratch/upstream-results"
+check_results "$interpreter" "$scratch/luthr-results" 148 53
+check_results "$upstream" "$scratch/upstream-results" 146 54
+grep -qF 'LUA SCHEDULER' "$scratch/upstream-results"
+grep -qF '0 live coroutines' "$scratch/upstream-results"
 
 status=0
 COLUMNS=174 LINES=48 "$upstream" "$demo" >"$scratch/too-small" 2>"$scratch/size-error" || status=$?
 test "$status" -eq 2
 test ! -s "$scratch/too-small"
-grep -qF 'requires at least 148 columns and 49 rows (detected 174x48)' "$scratch/size-error"
+grep -qF 'requires at least 148 columns and 49 rows or 146 columns and 54 rows (detected 174x48)' "$scratch/size-error"
