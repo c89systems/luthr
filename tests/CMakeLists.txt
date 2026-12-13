@@ -1412,6 +1412,11 @@ add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
 add_test(NAME lua_sort COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort.lua")
 set_tests_properties(lua_sort PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
+foreach(case IN ITEMS sibling failure shell spawn linger)
+  add_test(NAME lua_sort_cancel_${case} COMMAND luthr_test_host
+    "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_cancel.lua" ${case} "${CMAKE_CURRENT_BINARY_DIR}/sort-${case}")
+  set_tests_properties(lua_sort_cancel_${case} PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+endforeach()
 add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
 set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

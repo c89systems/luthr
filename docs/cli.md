@@ -119,9 +119,12 @@ on the caller. Do not rely on any particular worker count for progress.
 
 The caller waits for all workers. A callback error stops sibling work and
 propagates before the sort writes back to the list. Cancellation also
-requests a stop for workers. A blocking native callback may delay return
-until it finishes. Final writeback is interruptible and can leave a partially
-updated list if cancelled.
+requests a stop for workers. During error cleanup, workers skip sleeps
+and cancel channel operations that would block. Workers inherit the caller's
+`os.execute` policy. Stopping a worker terminates its managed shell command,
+while `linger = true` retains libc behavior. Other blocking native calls may
+delay return until they finish. Final writeback is interruptible and can leave
+a partially updated list if cancelled.
 
 To compare median wall times with Lua 5.5.1, run `make build CONFIG=release`
 and `python3 tools/benchmark-sort.py` from the checkout. Slot count zero in

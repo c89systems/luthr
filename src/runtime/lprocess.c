@@ -242,10 +242,9 @@ int luaPR_execute (lua_State *L, const char *command, int *status) {
   LuaProcess process;
   LuaTaskRoot *task = currenttask();
   int failure;
-  if (task == NULL || task->global != G(L) || task->linger ||
-      (!task->detached && !task->cli_group)) return 0;
+  if (task == NULL || task->global != G(L) || !task->managed_shell) return 0;
   process.stream = NULL;
-  process.waiter_task = task->cli_group ? task : NULL;
+  process.waiter_task = luaTK_scoped(task) ? task : NULL;
   failure = start(L, &process, command, NULL);
   if (failure == 0) *status = waitprocess(L, &process);
   else { errno = failure; *status = -1; }

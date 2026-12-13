@@ -2195,6 +2195,9 @@ void *luaSC_workerdata (lua_State *L, unsigned *index) {
 
 void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
                        unsigned count, void *data) {
+  LuaExecution *caller = luaQ_current();
+  LuaTaskRoot *parent = caller == NULL ? NULL :
+    __atomic_load_n(&caller->task, __ATOMIC_ACQUIRE);
   LuaJoin join = {0};
   LuaWorldScope scope;
   unsigned i, started;
@@ -2213,6 +2216,7 @@ void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
   for (started = 0; started < count; started++) {
     LuaWorker *worker = workers + started;
     worker->task.root.joined = 1;
+    worker->task.root.managed_shell = parent != NULL && parent->managed_shell;
     worker->join = &join;
     if (luaSC_submit(s, &worker->task, worker->thread, 0) != LUA_OK)
       break;

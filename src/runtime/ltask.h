@@ -28,7 +28,8 @@ typedef struct LuaTaskRoot {
   int linger;  /* use libc's shell process lifetime */
   lu_byte joined;  /* scoped worker, owned by a waiting caller */
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
-  unsigned cleanup_cancelled;  /* world mutex; CLI group cancellation flags */
+  lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
+  unsigned cleanup_cancelled;  /* world mutex; scoped cancellation flags */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* world mutex; one notice for the current stop_wait */
@@ -38,6 +39,12 @@ enum {
   LUA_TASK_CLEANUP_REQUESTED = 1,
   LUA_TASK_CLEANUP_WAIT_CANCELLED = 2
 };
+
+/* The caller waits for these tasks even after a failure. Only direct CLI
+** jobs publish failures to the group controller. */
+l_sinline int luaTK_scoped (const LuaTaskRoot *task) {
+  return task->cli_group || task->joined;
+}
 
 l_sinline int luaTK_hasstops (lua_State *L) {
   return __atomic_load_n(&G(L)->task_stops, __ATOMIC_ACQUIRE) != 0;
@@ -96,7 +103,7 @@ LUAI_FUNC int luaTK_collect (lua_State *L, LuaTaskRoot *task,
 LUAI_FUNC int luaTK_await (lua_State *L, LuaTaskRoot *task,
                            int *status, int *results);
 /* Private feasibility boundary. Publish a record to requesters only after
-** successful admission. CLI groups can also cancel waits during cleanup.
+** successful admission. Scoped tasks can also cancel waits during cleanup.
 ** Repeated requests are idempotent. No state gate, allocation or native join.
 ** Owned registered waits are notified; this never acknowledges native completion. */
 LUAI_FUNC int luaTK_requeststop (LuaTaskRoot *task);
