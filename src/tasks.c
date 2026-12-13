@@ -223,7 +223,7 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
   return LUTHR_LUA_RUNTIME_OK;
 }
 
-int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
+int luaSP_scheduler(lua_State *L, LuaScheduler **out) {
   LuaScheduler *engine = __atomic_load_n(&G(L)->scheduler, __ATOMIC_ACQUIRE);
   if (engine == NULL) {
     luthr_lua_scheduler *scheduler;
@@ -234,6 +234,15 @@ int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
     engine = &scheduler->engine;
     engine->vm_owned = 1;
   }
+  *out = engine;
+  return 0;
+}
+
+int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
+  LuaScheduler *engine;
+  int status = luaSP_scheduler(L, &engine);
+  if (status != 0)
+    return status;
   return luaSC_spawn(L, engine, child, nargs, linger);
 }
 
@@ -344,7 +353,9 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.tasks =
       __atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) + engine->detached;
   for (task = engine->tasks; task != NULL; task = task->registered_next) {
-    if (luaSC_complete(task))
+    if (task->root.joined)
+      snapshot.tasks++;
+    else if (luaSC_complete(task))
       snapshot.finished++;
   }
   check(pthread_mutex_unlock(&engine->mutex));

@@ -414,7 +414,7 @@ void __attribute__((cold)) luaQ_waitcarrier (lua_State *L, pthread_mutex_t *mute
 
 /* Called under the world mutex before releasing a cancelled wait. */
 l_sinline int cleanupcancelled (LuaTaskRoot *task, int cleanup, int channel) {
-  /* A failed CLI task must release its native permit before joining peers. */
+  /* A failed scoped task must release its native permit before joining peers. */
   if (!channel)
     return cleanup && ((task->cleanup_cancelled & LUA_TASK_CLEANUP_REQUESTED) ||
                        task->phase == LUA_TASK_FINISHING);
@@ -429,7 +429,7 @@ int luaQ_cancelcleanupwait (lua_State *L, int record) {
   int cancelled;
   if (execution == NULL) return 0;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
-  if (task == NULL || task->global != G(L) || !task->cli_group) return 0;
+  if (task == NULL || task->global != G(L) || !luaTK_scoped(task)) return 0;
   world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   cancelled = cleanupcancelled(task, 1, 0);
@@ -461,7 +461,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
       execution->protected == NULL && execution->native_depth == 0 &&
       execution->managed_depth == 0 &&
       luaE_getnativestackcontext()->coroutine_scopes == NULL));
-  cleanup = channel || (deadline != NULL && task->cli_group);
+  cleanup = channel || (deadline != NULL && luaTK_scoped(task));
   if (!eligible && !cleanup) {
     if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
     goto ordinary;

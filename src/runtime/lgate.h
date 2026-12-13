@@ -266,6 +266,7 @@ LUAI_FUNC int luaX_callenter (lua_State *L, int nargs, int nresults,
 ** and 2 means this execution already owns the target. The collector remains
 ** admitted on its own state throughout a reservation. */
 LUAI_FUNC int luaX_tryreserve (lua_State *target);
+LUAI_FUNC int luaX_trytracestack (lua_State *target);
 LUAI_FUNC void luaX_endreserve (lua_State *target, int reservation);
 LUAI_FUNC void luaX_lockpair (lua_State *first, lua_State *second);
 LUAI_FUNC void luaX_unlockpair (lua_State *first, lua_State *second);

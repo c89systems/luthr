@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lstate.h>
@@ -7,6 +8,7 @@
 #include <luthr/lua_runtime.h>
 #include <luthr/tasks.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +35,7 @@ struct fixture {
   sem_t reading;
   int wait_for_buffered_read;
   sem_t resume_read;
-  int wait_for_write;
+  int wait_for_write, borrow_write;
   sem_t writing, resume_write;
   pthread_t carrier;
 };
@@ -60,10 +62,28 @@ int __wrap_fclose(FILE *file) {
   __atomic_add_fetch(&active->closed, 1, __ATOMIC_RELAXED);
   return __real_fclose(file);
 }
+int __real_luaA_cachedregistryfield(lua_State *, const char *, TValue *);
+int __wrap_luaA_cachedregistryfield(lua_State *state, const char *name,
+                                    TValue *value) {
+  int found = __real_luaA_cachedregistryfield(state, name, value);
+  if (active->borrow_write && active->writer == state &&
+      luaX_nativebusy(
+          __atomic_load_n(&state->stack_gate.native_state, __ATOMIC_ACQUIRE)) &&
+      strcmp(name, LUA_FILEHANDLE) == 0) {
+    /* Hold the short claim until the borrower has published its context. */
+    active->borrow_write = 0;
+    require(sem_post(&active->writing) == 0);
+    while (!luaX_boundcontext(state))
+      sched_yield();
+  }
+  return found;
+}
 size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
   if (__atomic_load_n(&active->wait_for_write, __ATOMIC_RELAXED) > 0 &&
       __atomic_sub_fetch(&active->wait_for_write, 1, __ATOMIC_ACQ_REL) == 0) {
     int status;
+    require(!active->borrow_write);
+    require(luaE_getnativestackcontext()->file_leases != NULL);
     require(sem_post(&active->writing) == 0);
     do {
       status = sem_wait(&active->resume_write);
@@ -264,6 +284,7 @@ static void blocked_write(struct fixture *test) {
       "methods.write=function(self) return write(self,'updated!') end; "
       "return 99";
   int loop = strstr(test->mode, "loop") != NULL;
+  int borrow = strstr(test->mode, "borrow") != NULL;
   const char *expected = loop ? "write-42write-42updated!" : "write-42";
   size_t length = strlen(expected);
   luthr_lua_scheduler_config config = {.parallelism = 1, .native_limit = 1};
@@ -281,6 +302,7 @@ static void blocked_write(struct fixture *test) {
   lua_setglobal(state, "pipe_path");
   lua_pushcfunction(state, capture_writer);
   lua_setglobal(state, "capture_writer");
+  test->borrow_write = borrow;
   require(sem_init(&test->writing, 0, 0) == 0);
   require(sem_init(&test->resume_write, 0, 0) == 0);
   require(luthr_lua_scheduler_new(state, &config, &scheduler) ==
@@ -292,6 +314,13 @@ static void blocked_write(struct fixture *test) {
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 5;
   require(sem_timedwait(&test->writing, &deadline) == 0);
+  if (borrow) {
+    int reservation = luaX_tryreserve(test->writer);
+    require(reservation == 1);
+    require(sem_timedwait(&test->writing, &deadline) == 0);
+    require(luaE_getnativestackcontext()->file_leases == NULL);
+    luaX_endreserve(test->writer, reservation);
+  }
   require(close(descriptors[1]) == 0);
   require(luthr_lua_task_submit_buffer(
               scheduler, loop ? rebind_work : peer_work,

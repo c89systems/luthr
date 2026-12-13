@@ -5,8 +5,17 @@ side by side. They draw from the same shuffled seven-tetromino bag and advance
 at their own pace. Both players choose legal placements, rotate and shift the falling
 piece, and send one garbage row to their rival for every line they clear.
 
-Run from the checkout with LuaSocket installed for Lua 5.5 and a UTF-8 terminal
-of at least 148 columns by 49 rows. Each board shows its own score, with a
+Run from the checkout with LuaSocket installed for Lua 5.5 and a UTF-8 terminal.
+Stack Six reads the terminal size at startup and chooses the closest layout
+that fits. When both fit, it compares the ratio of columns to rows.
+
+| Minimum terminal size | Scheduler stats |
+| --- | --- |
+| 146 columns × 54 rows | Below the boards, with one player-sample column per match |
+| 172 columns × 49 rows | To the right of the boards |
+
+If neither stats panel fits, the boards alone still fit at 148×49.
+Each board shows its own score, with a
 **LEADS** badge next to the higher score while both players are in play. Use
 the same entrypoint on either runtime.
 
@@ -27,7 +36,7 @@ freezes during a blocking read, and consecutive waits can look like one
 longer pause. A bright-red warning names the waiting players and blinks on
 terminals that support it.
 
-When the terminal has room on the right, the scheduler panel samples VM frame
+In either layout, the scheduler panel samples VM frame
 progress and scheduler activity roughly every 150 ms. **Lua slots** shows
 occupied slots out of the VM's fixed startup count. **Native permits** shows
 held permits out of the current native limit. A player waiting in a socket

@@ -715,6 +715,7 @@ LUA_API int lua_closethread (lua_State *L, lua_State *from) {
     return LUA_ERRRUN;
   }
   L->close_active++;
+  if (L == from && L->close_active == 1) luaSC_workerselfclose(L);
   L->nCcalls = calls;
   status = luaE_resetthread(L, L->status);
   L->close_active--;

@@ -181,6 +181,16 @@ one-worker limit is 1.30× upstream for every case, with a warning at 1.25× or
 above. The ledger and event-report apps must also run faster with two workers
 than with one. The build directory contains reports under `benchmarks/performance-gate/`.
 
+On a shared host, the detected CPU count and quota describe capacity.
+Neither guarantees CPU time, and setting affinity does not reserve CPUs.
+For each two-worker app sample, the log reports process CPU time divided by
+wall time. A value near 2 means the process used two CPUs on average. A value
+near 1 can reflect host contention, time spent waiting, or serialized work.
+Compare `apps/samples.csv` with scheduling data from the same interval.
+On Linux, increases in the cgroup's `cpu.pressure` counter for `some` mean
+at least one runnable task in the group had to wait for CPU time. That task
+could belong to another process. Only wall times determine the timing verdict.
+
 The GC diagnostic compares pristine upstream, the shared library, an unwrapped
 static control and a linker-wrapped static probe. It uses the same production
 objects and does not change the collector. Raw samples, medians and input hashes

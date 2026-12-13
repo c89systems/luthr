@@ -474,7 +474,7 @@ target_link_options(gc_tracing_test PRIVATE -Wl,--wrap=luaQ_poll
   -Wl,--wrap=luaA_tryscan -Wl,--wrap=luaC_tracebatch -Wl,--wrap=luaW_stop
   -Wl,--wrap=luaM_malloc_ -Wl,--wrap=luaM_allocstack -Wl,--wrap=luaC_scanstrong
   -Wl,--wrap=luaW_waitcollector -Wl,--wrap=luaX_valueenterslow)
-foreach(case IN ITEMS array hash userdata metatable cclosure capture stack stack_bounded stack_wait_snapshot stack_wait_release stack_wait_offer stack_wait_reopen stack_wait_collect stack_wait_park busy parser closure_builder thread_builder thread_builder_error weakvalues weakkeys weakarray resurrected_weak weak_retry weak_stamp_wrap intern cache
+foreach(case IN ITEMS array hash userdata metatable cclosure capture stack stack_bounded stack_wait_snapshot stack_wait_release stack_wait_fifo stack_wait_fifo_offer stack_wait_offer stack_wait_reopen stack_wait_collect stack_wait_park busy parser closure_builder thread_builder thread_builder_error weakvalues weakkeys weakarray resurrected_weak weak_retry weak_stamp_wrap intern cache
     concurrent_incremental concurrent_generational concurrent_minor emergency_incremental emergency_minor emergency_string_cache help_incremental help_minor help_to_generational help_to_incremental ephemerons parallel_mark parallel_ephemerons parallel_weakvalues
     capture_read userdata_read metatable_read cclosure_read native_shared_field
     weaken_array_after_read weaken_hash_after_read page_frontier)
@@ -867,7 +867,7 @@ target_compile_options(file_library_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(file_library_test PRIVATE luthr_static)
 target_link_options(file_library_test PRIVATE
   -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=fclose -Wl,--wrap=flockfile
-  -Wl,--wrap=ftrylockfile -Wl,--wrap=fwrite)
+  -Wl,--wrap=ftrylockfile -Wl,--wrap=fwrite -Wl,--wrap=luaA_cachedregistryfield)
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND NOT TARGET debug_worker_stack)
   target_compile_definitions(file_library_test PRIVATE LUTHR_TEST_SMALL_NATIVE_STACK)
 endif()
@@ -885,7 +885,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-foreach(case IN ITEMS lines write write_loop)
+foreach(case IN ITEMS lines write write_loop write_borrow)
   foreach(gc IN ITEMS incremental generational)
     add_test(NAME file_library_blocked_${case}_${gc}
       COMMAND file_library_test blocked_${case}_${gc} "${CMAKE_CURRENT_BINARY_DIR}")
@@ -1410,6 +1410,22 @@ add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+add_test(NAME lua_sort COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort.lua")
+set_tests_properties(lua_sort PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
+add_test(NAME lua_sort_finalizer COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_finalizer.lua")
+set_tests_properties(lua_sort_finalizer PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
+add_test(NAME lua_sort_close COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_close.lua")
+set_tests_properties(lua_sort_close PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
+foreach(case IN ITEMS reentry cleanup self_close_cleanup pipe_spawn pipe_linger pipe_group)
+  add_test(NAME lua_sort_native_${case} COMMAND luthr_test_host
+    "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_native.lua" ${case})
+  set_tests_properties(lua_sort_native_${case} PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+endforeach()
+foreach(case IN ITEMS sibling failure shell spawn linger)
+  add_test(NAME lua_sort_cancel_${case} COMMAND luthr_test_host
+    "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_cancel.lua" ${case} "${CMAKE_CURRENT_BINARY_DIR}/sort-${case}")
+  set_tests_properties(lua_sort_cancel_${case} PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+endforeach()
 add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
 set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -3,7 +3,8 @@ local Game = dofile(directory .. "stack_six_game.lua")
 local View = dofile(directory .. "stack_six_view.lua")
 
 local usage = [[
-Stack Six | Four falling-block versus matches (minimum 148×49)
+Stack Six | Four falling-block versus matches (146×54 or 148×49 minimum)
+Stats appear below the boards at 146×54 or alongside them at 172×49.
 
 Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
@@ -46,10 +47,10 @@ if not columns then
     io.stderr:write("stack-six: cannot determine the terminal size. Set COLUMNS and LINES.\n")
     os.exit(2)
 end
-local layout, min_columns, min_rows = View.layout(Game, columns, rows)
+local layout, min_columns, min_rows, narrow_columns, tall_rows = View.layout(Game, columns, rows)
 if not layout then
-    io.stderr:write(("stack-six: requires at least %d columns and %d rows (detected %dx%d)\n")
-        :format(min_columns, min_rows, columns, rows))
+    io.stderr:write(("stack-six: requires at least %d columns and %d rows or %d columns and %d rows (detected %dx%d)\n")
+        :format(min_columns, min_rows, narrow_columns, tall_rows, columns, rows))
     os.exit(2)
 end
 
@@ -209,7 +210,8 @@ local function run()
     local terminal <close> = View.terminal(io.stdout, layout, Game)
     local threaded = type(coroutine.spawn) == "function" and type(coroutine.channel) == "function"
     local diagnostics
-    if layout.sidebar_width and threaded then
+    local show_stats = layout.sidebar_width or layout.footer_row
+    if show_stats and threaded then
         local loaded, tasks = pcall(require, "luthr.tasks")
         if loaded and tasks.snapshot and tasks.current then diagnostics = tasks end
     end
@@ -246,7 +248,7 @@ local function run()
         end
         display.now = socket.gettime()
         ticks = ticks + 1
-        if layout.sidebar_width and display.now >= next_sample then
+        if show_stats and display.now >= next_sample then
             display.heartbeat = ticks
             if diagnostics then display.scheduler = diagnostics.snapshot() end
             next_sample = display.now + 0.15

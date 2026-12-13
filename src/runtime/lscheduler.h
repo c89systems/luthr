@@ -177,6 +177,18 @@ LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
 LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
+typedef struct LuaWorker {
+  LuaScheduledTask task;  /* first, for dispatch and completion */
+  lua_State *thread;
+  struct LuaJoin *join;
+} LuaWorker;
+
+/* Prebuilt workers take no arguments and return one completion marker.
+** The caller roots their stacks and zeroed records through collection. */
+LUAI_FUNC void luaSC_runworkers (lua_State *, LuaScheduler *, LuaWorker *,
+                                  unsigned, void *);
+LUAI_FUNC void *luaSC_workerdata (lua_State *, unsigned *);
+LUAI_FUNC void luaSC_workerselfclose (lua_State *);
 LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int, int);
 LUAI_FUNC void luaSC_drainspawned (LuaScheduler *);
 /* Completion is acknowledged only after the final outgoing context is saved.

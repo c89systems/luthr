@@ -188,7 +188,7 @@ static int docall (lua_State *L, int narg, int nres) {
 
 static void print_version (void) {
   static const char banner[] =
-    "Luthr " LUTHR_VERSION " Copyright (C) 2026 C89 Systems AB. " LUA_COPYRIGHT;
+    "Luthr " LUTHR_VERSION " Copyright (C) 2026 C89 Systems AB\n" LUA_COPYRIGHT;
   lua_writestring(banner, sizeof(banner) - 1);
   lua_writeline();
 }

@@ -1250,7 +1250,9 @@ int f_write (lua_State *L) {
       /* Retain the result's existing strong edge under the same claim. */
       luaR_pushroot(L, &root);
       luaR_copyroot(L, &root, s2v(L->top.p - 1));
-      f = borrowfile(L, owner, &lease, luaX_context(L));
+      /* A borrower can bind its context while waiting for this short
+      ** claim to end. The lease belongs to the writing carrier. */
+      f = borrowfile(L, owner, &lease, luaE_getnativestackcontext());
       if (f == NULL) luaR_poproot(L, &root);
     }
     luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);

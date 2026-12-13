@@ -94,13 +94,13 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   running = task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING;
-  cleanup = task->cli_group && (running || task->phase == LUA_TASK_RETURNED ||
-                               task->phase == LUA_TASK_FINISHING);
+  cleanup = luaTK_scoped(task) && (running || task->phase == LUA_TASK_RETURNED ||
+                                   task->phase == LUA_TASK_FINISHING);
   if (running || cleanup) {
     if (running) requeststop(task);
     if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
 #if defined(LUA_USE_POSIX)
-    if (task->cli_group) luaPR_stopowner(task);
+    if (cleanup && task->managed_shell) luaPR_stopowner(task);
 #endif
     if (task->stop_wait != NULL && (!task->stop_wait->close_only || cleanup))
       wait = task->stop_wait;
@@ -261,7 +261,9 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     ** handshake still prevents stack snapshots. The caller can drop its
     ** stack reference as soon as this root is published. */
     luaC_traceobject(L, obj2gco(L));
-    task->cli_group = !task->detached && G(L)->cli_group_active;
+    task->cli_group = !task->detached && !task->joined && G(L)->cli_group_active;
+    if (!task->joined)
+      task->managed_shell = task->cli_group || task->managed_pipe;
     registertask(L, task, execution, LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
@@ -325,7 +327,12 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
           L->top.p - (L->ci->func.p + 1) >= *results;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   valid = valid && __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) == 0;
-  if (valid) task->phase = LUA_TASK_FINISHING;
+  if (valid) {
+    task->phase = LUA_TASK_FINISHING;
+    /* Cleanup can start before the caller handles the failure notice. */
+    if (task->joined && *status != LUA_OK)
+      task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
+  }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (valid && luaC_hastaskheap(L)) {
     if (*status == LUA_OK) luaC_endtask(L);
@@ -333,7 +340,7 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
   }
   if (valid) luaC_freetaskroots(L);
   original_status = *status;
-  keep_error = valid && original_status != LUA_OK && task->cli_group;
+  keep_error = valid && original_status != LUA_OK && luaTK_scoped(task);
   if (keep_error) {
     luaR_pushroot(L, &original);
     luaR_setroot(L, &original, s2v(L->top.p - 1));
