@@ -201,8 +201,9 @@ static LuaScheduler *scheduler (lua_State *L) {
   return s;
 }
 
-static void dispatch (lua_State *L, Sort *sort, LuaScheduler *s, unsigned count) {
+static void dispatch (lua_State *L, Sort *sort, unsigned count) {
   LuaNativeRoot records;
+  LuaScheduler *s;
   const uintptr_t mask = _Alignof(LuaWorker) - 1;
   void *storage;
   LuaWorker *workers;
@@ -222,18 +223,26 @@ static void dispatch (lua_State *L, Sort *sort, LuaScheduler *s, unsigned count)
     lua_xmove(L, workers[i].thread, 1);
     luaW_restoreapi(scope);
   }
-  luaSC_runworkers(L, s, workers, count, sort);
+  /* Allocations can run a finalizer whose task group replaces or frees
+  ** the idle VM scheduler. Resolve it after preparation for every batch.
+  ** If capacity shrank, preserve the existing run boundaries locally. */
+  s = scheduler(L);
+  if (s != NULL && s->config.slots >= count)
+    luaSC_runworkers(L, s, workers, count, sort);
+  else {
+    for (i = 0; i < count; i++) run(L, sort, i);
+  }
   lua_pop(L, cast_int(count));
   lua_lock(L);
   luaR_poproot(L, &records);
   lua_unlock(L);
 }
 
-static void parallel (lua_State *L, Sort *sort, LuaScheduler *s, unsigned count) {
-  dispatch(L, sort, s, count);
+static void parallel (lua_State *L, Sort *sort, unsigned count) {
+  dispatch(L, sort, count);
   for (sort->width = sort->chunk; sort->width < sort->count; sort->width *= 2) {
     unsigned *swap;
-    dispatch(L, sort, s, count);
+    dispatch(L, sort, count);
     swap = sort->order; sort->order = sort->scratch; sort->scratch = swap;
   }
 }
@@ -243,7 +252,6 @@ static int sortlist (lua_State *L, int by) {
   LuaNativeRoot target;
   unsigned n, i, work = 0, workers = 1;
   lua_Unsigned len;
-  LuaScheduler *s = NULL;
   size_t stride = (by ? 2 : 1) * sizeof(TValue) + 2 * sizeof(unsigned);
   luaL_checktype(L, 1, LUA_TTABLE);
   if (by || !lua_isnoneornil(L, 2)) luaL_checktype(L, 2, LUA_TFUNCTION);
@@ -256,9 +264,11 @@ static int sortlist (lua_State *L, int by) {
   sort.width = 0;
   sort.by = by;
   sort.custom = !by && !lua_isnil(L, 2);
-  if (n >= 2 * MIN_RUN) s = scheduler(L);
-  if (s != NULL)
-    workers = minimum(s->config.slots, minimum(n / MIN_RUN, MAX_WORKERS));
+  if (n >= 2 * MIN_RUN) {
+    LuaScheduler *s = scheduler(L);
+    if (s != NULL)
+      workers = minimum(s->config.slots, minimum(n / MIN_RUN, MAX_WORKERS));
+  }
   sort.chunk = (n + workers - 1) / workers;
   sort.values = lua_newuserdatauv(L, stride * n, 0);
   roottop(L, &sort.storage);
@@ -285,7 +295,7 @@ static int sortlist (lua_State *L, int by) {
     luaA_sharevalue(L, &sort.valuesroot.value);
   }
   lua_unlock(L);
-  if (workers > 1) parallel(L, &sort, s, workers);
+  if (workers > 1) parallel(L, &sort, workers);
   else run(L, &sort, 0);
   lua_lock(L);
   luaTK_checkstop(L);
