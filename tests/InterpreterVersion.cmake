@@ -1,4 +1,6 @@
-set(banner "Luthr ${version} Copyright (C) 2026 C89 Systems AB. Lua 5.5.1 Copyright (C) 1994-2026 Lua.org, PUC-Rio\n")
+string(CONCAT banner
+  "Luthr ${version} Copyright (C) 2026 C89 Systems AB\n"
+  "Lua 5.5.1 Copyright (C) 1994-2026 Lua.org, PUC-Rio\n")
 
 execute_process(COMMAND ${runner} "${interpreter}" -E -v
   RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
