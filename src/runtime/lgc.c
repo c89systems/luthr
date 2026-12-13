@@ -1701,7 +1701,7 @@ static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
     lua_State *thread = gco2th(o);
     if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) !=
         luaC_traceepoch(g)) {
-      int reservation = quiescent ? 2 : luaX_tryreserve(thread);
+      int reservation = quiescent ? 2 : luaX_trytracestack(thread);
       if (reservation == 0) {
         if (!luaC_snapshotparked(L, thread)) return 0;
       }
@@ -1978,14 +1978,14 @@ void luaC_readytrace (global_State *g) {
 
 /* Check admission hints without borrowing any stack storage. The scan still
 ** acquires the gate or world.mutex before reading a stack. An offered slot
-** leaves the stack available to a collector. */
+** and a queued handoff both leave an unowned stack available to a collector. */
 static int stackready (global_State *g, GCObject *object) {
   lua_State *thread = gco2th(object);
   return __atomic_load_n(&thread->trace_snapshot, __ATOMIC_SEQ_CST) ==
            luaC_traceepoch(g) ||
          __atomic_load_n(&thread->root_waiting, __ATOMIC_SEQ_CST) ||
          (__atomic_load_n(&thread->stack_gate.word, __ATOMIC_SEQ_CST) &
-          ~(LUA_GATE_OFFER_MASK | LUA_GATE_DORMANT)) == 0;
+          ~(LUA_GATE_OFFER_MASK | LUA_GATE_DORMANT | LUA_GATE_WAITING)) == 0;
 }
 
 static void finishstackqueue (global_State *g) {

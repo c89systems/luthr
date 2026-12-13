@@ -309,6 +309,25 @@ l_noipa int luaX_tryreserve (lua_State *target) {
   return luaX_gateowner(expected) == context ? 2 : 0;
 }
 
+/* The FIFO head may still be waiting for a Lua slot. A root snapshot can
+** borrow an idle stack without consuming the handoff or its slot offer.
+** Race the head's claim atomically. Normal release wakes it if we win. */
+int luaX_trytracestack (lua_State *target) {
+  LuaStackGate *gate = &target->stack_gate;
+  int reservation = luaX_tryreserve(target);
+  if (reservation == 0) {
+    LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_RELAXED);
+    if ((word & ~(LUA_GATE_OFFER_MASK | LUA_GATE_DORMANT)) == LUA_GATE_WAITING &&
+        __atomic_compare_exchange_n(&gate->word, &word,
+            word | cast(uintptr_t, luaQ_ownertoken()), 0,
+            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+      luaX_claimstack(gate);
+      return 1;
+    }
+  }
+  return reservation;
+}
+
 void luaX_endreserve (lua_State *target, int reservation) {
   if (reservation == 1) {
     /* A gate reserved before tentative admission can already be active. */
