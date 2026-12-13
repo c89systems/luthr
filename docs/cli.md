@@ -83,6 +83,51 @@ startup worker ceiling can reduce it further to leave room for a spare.
 The scheduler starts one worker per slot plus one spare and provisions
 additional workers when native calls or carrier pins hold existing workers.
 
+## Parallel sorting
+
+```lua
+local luthr = require("luthr")
+local numbers = {8, 3, 5, 1}
+luthr.sort(numbers)                              -- ascending
+luthr.sort(numbers, function(a, b) return a > b end)
+
+local users = {{name = "Zoe"}, {name = "Ana"}, {name = "ANA"}}
+luthr.sort_by(users, function(user) return user.name:lower() end)
+assert(users[1].name == "Ana" and users[2].name == "ANA")
+```
+
+Both functions reorder a dense table in place, preserve the original order of
+ties and return no values. They use raw indices from 1 through `rawlen(list)`
+and leave other fields alone. Lua's `table.sort` is unchanged.
+
+- `luthr.sort(list [, less])` uses Lua's `<` by default. A comparator must
+  return true when its first argument belongs before its second.
+- `luthr.sort_by(list, key)` calls `key(value)` once per element on success
+  and compares the first results with `<`. This avoids recomputing expensive
+  keys on every comparison.
+
+Use a consistent strict weak ordering. Callbacks and comparison metamethods
+can run concurrently on different coroutines, in any order. Keep them
+independent, avoid unsynchronized writes to shared state and do not yield.
+Give the sort exclusive access to the list until it returns.
+
+The implementation takes a snapshot, sorts ranges and merges them using
+linear temporary space. Large lists use the VM scheduler, with at most
+one worker per Lua slot, up to 32 workers. Lists below 16,384 elements,
+single-slot schedulers and calls with an active policy or debug hook run
+on the caller. Do not rely on any particular worker count for progress.
+
+The caller waits for all workers. A callback error stops sibling work and
+propagates before the sort writes back to the list. Cancellation also
+requests a stop for workers. A blocking native callback may delay return
+until it finishes. Final writeback is interruptible and can leave a partially
+updated list if cancelled.
+
+To compare median wall times with Lua 5.5.1, run `make build CONFIG=release`
+and `python3 tools/benchmark-sort.py` from the checkout. Slot count zero in
+the output identifies upstream Lua. The key workload compares cached keys
+with a Lua comparator computing the same keys on each comparison.
+
 ## Secure randomness
 
 `require("luthr")` provides access to the OS cryptographic random generator.

@@ -261,7 +261,7 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     ** handshake still prevents stack snapshots. The caller can drop its
     ** stack reference as soon as this root is published. */
     luaC_traceobject(L, obj2gco(L));
-    task->cli_group = !task->detached && G(L)->cli_group_active;
+    task->cli_group = !task->detached && !task->joined && G(L)->cli_group_active;
     registertask(L, task, execution, LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;

@@ -3,6 +3,7 @@
 #include "lprefix.h"
 #include "lscheduler.h"
 #include "lapi.h"
+#include "lauxlib.h"
 #include "ldo.h"
 #include "lmem.h"
 #include "lgc.h"
@@ -1664,7 +1665,28 @@ static int leavecarrier (LuaScheduler *s, LuaCarrier *carrier) {
   return 1;
 }
 
+typedef struct LuaJoin {
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  LuaWaiter *waiters;
+  LuaWorker *workers;
+  LuaScheduledTask *failed;
+  unsigned finished;
+  void *data;
+} LuaJoin;
+
 static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
+  if (task->root.joined) {
+    LuaJoin *join = cast(LuaWorker *, task)->join;
+    luaX_checksync(pthread_mutex_lock(&join->mutex));
+    if (task->root.status != LUA_OK && join->failed == NULL)
+      join->failed = task;
+    __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
+    join->finished++;
+    luaQ_wake(&join->changed, &join->waiters);
+    luaX_checksync(pthread_mutex_unlock(&join->mutex));
+    return;
+  }
   /* Final publication transfers the task record to its collector. Only the
   ** scheduler remains live on this carrier after the store. */
   __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
@@ -2023,7 +2045,8 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   LuaExecution *caller = luaQ_current();
   int status;
   if (!s->ready || task->scheduler != NULL || s->global != G(L) ||
-      (caller != NULL && (!task->root.detached || caller->scheduler != s)) ||
+      (caller != NULL && ((!task->root.detached && !task->root.joined) ||
+                          caller->scheduler != s)) ||
       nargs < 0) return EINVAL;
   lock(s);
   if (s->closed) {
@@ -2128,7 +2151,8 @@ int luaSC_collect (lua_State *L, LuaScheduledTask *task,
                     int *status, int *results) {
   LuaScheduler *s = task->scheduler;
   int result;
-  if (s == NULL || luaQ_current() != NULL) return LUA_TK_INVALID;
+  if (s == NULL || (luaQ_current() != NULL && !task->root.joined))
+    return LUA_TK_INVALID;
   /* Slot recall holds this mutex while inspecting an incomplete task's
   ** Lua root. Wait for that inspection before removing the root. */
   lock(s);
@@ -2151,6 +2175,84 @@ int luaSC_collect (lua_State *L, LuaScheduledTask *task,
     if (stack.mapping != NULL) luaCT_unmap(stack);
   }
   return result;
+}
+
+/* Worker entry points can be observed through debug.getinfo. Only the
+** scheduler's initial call may borrow the parent's native state. */
+void *luaSC_workerdata (lua_State *L, unsigned *index) {
+  LuaExecution *execution = luaQ_current();
+  if (execution != NULL && execution->poll == poll &&
+      L->ci->previous == &L->base_ci) {
+    LuaScheduledTask *task = execution->context;
+    if (task->root.joined && task->root.thread == L) {
+      LuaWorker *worker = cast(LuaWorker *, task);
+      *index = cast_uint(worker - worker->join->workers);
+      return worker->join->data;
+    }
+  }
+  return NULL;
+}
+
+void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
+                       unsigned count, void *data) {
+  LuaJoin join = {0};
+  LuaWorldScope scope;
+  unsigned i, started;
+  int stopped = 0, interrupted = 0;
+  join.workers = workers;
+  join.data = data;
+  if (pthread_mutex_init(&join.mutex, NULL) != 0)
+    luaL_error(L, "cannot initialize worker lock");
+  if (luaQ_initmonotoniccond(&join.changed) != 0) {
+    luaX_checksync(pthread_mutex_destroy(&join.mutex));
+    luaL_error(L, "cannot initialize worker wait");
+  }
+  /* No throwing operations from admission until the last worker retires.
+  ** Release the caller's slot while waiting, including on the error path. */
+  scope = luaW_suspendapi();
+  for (started = 0; started < count; started++) {
+    LuaWorker *worker = workers + started;
+    worker->task.root.joined = 1;
+    worker->join = &join;
+    if (luaSC_submit(s, &worker->task, worker->thread, 0) != LUA_OK)
+      break;
+  }
+  luaX_checksync(pthread_mutex_lock(&join.mutex));
+  while (join.finished < started && started == count && join.failed == NULL &&
+         !stopped && !interrupted) {
+    if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL)
+      interrupted = luaQ_waitcli(L, &join.mutex, &join.changed, &join.waiters);
+    else
+      stopped = luaQ_waitchannel(L, &join.mutex, &join.changed, &join.waiters);
+  }
+  if (join.finished < started) {
+    luaX_checksync(pthread_mutex_unlock(&join.mutex));
+    for (i = 0; i < started; i++)
+      luaTK_requeststop(&workers[i].task.root);
+    luaX_checksync(pthread_mutex_lock(&join.mutex));
+    while (join.finished < started)
+      luaQ_wait(L, &join.mutex, &join.changed, &join.waiters);
+  }
+  luaX_checksync(pthread_mutex_unlock(&join.mutex));
+  for (i = 0; i < started; i++) {
+    int status, results;
+    lua_State *receiver = join.failed == &workers[i].task ? L : NULL;
+    if (luaSC_collect(receiver, &workers[i].task, &status, &results) != LUA_OK)
+      abort();  /* parent reserved the single error slot before admission */
+  }
+  luaX_checksync(pthread_cond_destroy(&join.changed));
+  luaX_checksync(pthread_mutex_destroy(&join.mutex));
+  luaW_restoreapi(scope);
+  if (interrupted) luaQ_cliinterrupt(L);
+  if (stopped == LUA_CHANNEL_CANCELLED) {
+    luaTK_cancelledwait(L);
+    luaL_error(L, "worker wait cancelled");
+  }
+  lua_lock(L);
+  luaTK_checkstop(L);
+  lua_unlock(L);
+  if (started != count) luaL_error(L, "cannot start sort worker");
+  if (join.failed != NULL) lua_error(L);
 }
 
 int luaSC_shutdown (LuaScheduler *s) {

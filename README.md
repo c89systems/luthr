@@ -67,7 +67,9 @@ input. The [command-line guide](docs/cli.md) covers module loading, startup
 variables, script arguments, and bytecode inspection.
 
 Use [`require("luthr")`](docs/cli.md#secure-randomness) for cryptographically
-secure numbers and byte strings.
+secure numbers and byte strings. The same module provides
+[stable parallel sorting](docs/cli.md#parallel-sorting) with `luthr.sort`
+and `luthr.sort_by`.
 
 Use [`coroutine.spawn` and `coroutine.channel`](docs/cli.md#spawn-and-channels)
 to run independent Lua functions in one VM and pass values between them.

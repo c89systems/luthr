@@ -1410,6 +1410,8 @@ add_test(NAME interpreter_thread_limit COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TIMEOUT 10)
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
+add_test(NAME lua_sort COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort.lua")
+set_tests_properties(lua_sort PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
 add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
 set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

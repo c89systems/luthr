@@ -12,7 +12,8 @@ Opening the package library makes the built-in `require("luthr")` module
 available. With selective library loading, include
 `LUTHR_LUA_RUNTIME_LIB_PACKAGE` through the facade or `LUA_LOADLIBK` through
 the native Lua API. An explicit `package.preload.luthr` entry takes precedence.
-[Secure randomness](cli.md#secure-randomness)
+See [parallel sorting](cli.md#parallel-sorting) and
+[secure randomness](cli.md#secure-randomness).
 
 Serialize synchronous host operations on a runtime handle. Scheduler creation,
 stack preparation and result collection on the same receiver are also
@@ -27,7 +28,10 @@ a host stack. If receiver stack growth fails, the outcome remains available
 for retry. Free task handles after collection and before freeing the scheduler
 or VM.
 
-The VM creates a scheduler on demand for `coroutine.spawn`. A host can
+The VM creates a scheduler on demand for `coroutine.spawn` and large parallel
+sorts. Sort workers are scoped to the call and produce no host task handles
+or completion events. A sort with an invocation policy or debug hook runs
+on its caller so callbacks retain the same controls. A host can
 acquire a compatible runtime-owned scheduler with
 `luthr_lua_scheduler_new()`. Once host handles and registrations are
 retired, `luthr_lua_scheduler_release_to_vm()` gives ownership back to the

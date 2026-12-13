@@ -154,6 +154,8 @@ static int luthr_randombytes (lua_State *L) {
 
 int luaB_openluthr (lua_State *L) {
   static const luaL_Reg funcs[] = {
+    {"sort", luaB_sort},
+    {"sort_by", luaB_sortby},
     {"random", luthr_random},
     {"random_bytes", luthr_randombytes},
     {"wait_random_ready", luthr_waitrandomready},
