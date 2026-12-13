@@ -263,7 +263,7 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     luaC_traceobject(L, obj2gco(L));
     task->cli_group = !task->detached && !task->joined && G(L)->cli_group_active;
     if (!task->joined)
-      task->managed_shell = task->cli_group || (task->detached && !task->linger);
+      task->managed_shell = task->cli_group || task->managed_pipe;
     registertask(L, task, execution, LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
@@ -329,8 +329,7 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
   valid = valid && __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) == 0;
   if (valid) {
     task->phase = LUA_TASK_FINISHING;
-    /* A join learns of failure only after cleanup. The first failing worker
-    ** must be able to unwind without waiting for a stop from its caller. */
+    /* Cleanup can start before the caller handles the failure notice. */
     if (task->joined && *status != LUA_OK)
       task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
   }

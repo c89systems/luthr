@@ -1460,6 +1460,28 @@ static void warnspawn (lua_State *L, void *unused) {
   luaE_warnerror(L, "coroutine.spawn");
 }
 
+typedef struct LuaJoin {
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  LuaWaiter *waiters;
+  LuaWorker *workers;
+  LuaScheduledTask *failed;
+  unsigned finished;
+  void *data;
+} LuaJoin;
+
+/* Failure and retirement are separate notifications. Cleanup may need a
+** native permit held by a sibling that only the waiting caller can stop. */
+static void failworker (LuaScheduledTask *task) {
+  LuaJoin *join = cast(LuaWorker *, task)->join;
+  luaX_checksync(pthread_mutex_lock(&join->mutex));
+  if (join->failed == NULL) {
+    join->failed = task;
+    luaQ_wake(&join->changed, &join->waiters);
+  }
+  luaX_checksync(pthread_mutex_unlock(&join->mutex));
+}
+
 static void taskentry (void *argument) {
   LuaScheduledTask *task = argument;
   int status, results, nargs = task->nargs;
@@ -1473,7 +1495,8 @@ static void taskentry (void *argument) {
       pause(task, SC_READY);
     }
   } while (status == LUA_YIELD);
-  if (status != LUA_OK && task->root.cli_group) {
+  if (status != LUA_OK && task->root.joined) failworker(task);
+  else if (status != LUA_OK && task->root.cli_group) {
     LuaScheduler *s = task->scheduler;
     LuaScheduledTask *expected = NULL;
     int first;
@@ -1665,22 +1688,10 @@ static int leavecarrier (LuaScheduler *s, LuaCarrier *carrier) {
   return 1;
 }
 
-typedef struct LuaJoin {
-  pthread_mutex_t mutex;
-  pthread_cond_t changed;
-  LuaWaiter *waiters;
-  LuaWorker *workers;
-  LuaScheduledTask *failed;
-  unsigned finished;
-  void *data;
-} LuaJoin;
-
 static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
   if (task->root.joined) {
     LuaJoin *join = cast(LuaWorker *, task)->join;
     luaX_checksync(pthread_mutex_lock(&join->mutex));
-    if (task->root.status != LUA_OK && join->failed == NULL)
-      join->failed = task;
     __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
     join->finished++;
     luaQ_wake(&join->changed, &join->waiters);
@@ -2103,7 +2114,7 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
   else {
     memset(task, 0, sizeof(*task));
     task->root.detached = 1;
-    task->root.linger = linger;
+    task->root.managed_pipe = !linger;
     if (s->global->policy_factory != NULL &&
         !s->global->policy_factory(child, NULL, s->global->policy_context,
                                     &task->policy)) status = ENOMEM;
@@ -2217,6 +2228,7 @@ void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
     LuaWorker *worker = workers + started;
     worker->task.root.joined = 1;
     worker->task.root.managed_shell = parent != NULL && parent->managed_shell;
+    worker->task.root.managed_pipe = parent != NULL && parent->managed_pipe;
     worker->join = &join;
     if (luaSC_submit(s, &worker->task, worker->thread, 0) != LUA_OK)
       break;

@@ -115,16 +115,22 @@ The implementation takes a snapshot, sorts ranges and merges them using
 linear temporary space. Large lists use the VM scheduler, with at most
 one worker per Lua slot, up to 32 workers. Lists below 16,384 elements,
 single-slot schedulers and calls with an active policy or debug hook run
-on the caller. Do not rely on any particular worker count for progress.
+on the caller. A sort invoked through a native frame that retains a permit
+also runs on the caller, so callbacks can reuse that permit. Do not rely
+on any particular worker count for progress.
 
-The caller waits for all workers. A callback error stops sibling work and
-propagates before the sort writes back to the list. Cancellation also
-requests a stop for workers. During error cleanup, workers skip sleeps
-and cancel channel operations that would block. Workers inherit the caller's
-`os.execute` policy. Stopping a worker terminates its managed shell command,
-while `linger = true` retains libc behavior. Other blocking native calls may
-delay return until they finish. Final writeback is interruptible and can leave
-a partially updated list if cancelled.
+The caller waits for all workers. A failing worker signals the caller before
+running cleanup so the caller can stop siblings that hold native permits.
+Callback errors propagate before the sort writes back to the list. Cancelling
+a sort also requests a stop for its workers. During error cleanup, workers
+skip sleeps and cancel channel operations that would block.
+
+Workers inherit the caller's `os.execute` and `io.popen` policies. Stopping
+a worker terminates its managed `os.execute` command. Managed pipes retain
+their usual close and VM shutdown behavior. Spawned callers with
+`linger = true` retain libc behavior. Other
+blocking native calls may delay return until they finish. Cancellation during
+final writeback can leave a partially updated list.
 
 To compare median wall times with Lua 5.5.1, run `make build CONFIG=release`
 and `python3 tools/benchmark-sort.py` from the checkout. Slot count zero in

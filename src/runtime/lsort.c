@@ -191,7 +191,10 @@ static LuaScheduler *scheduler (lua_State *L) {
   LuaWorldScope scope;
   /* Keep per-invocation controls on their original execution. */
   if (L->policy != NULL || lua_gethook(L) != NULL) return NULL;
-  if (execution != NULL) return execution->scheduler;
+  /* Re-entry through an opaque native frame retains a permit that a
+  ** worker may need. Nested native calls on this execution reuse it. */
+  if (execution != NULL)
+    return execution->native_depth == 0 ? execution->scheduler : NULL;
   scope = luaW_suspendapi();
   if (luaSP_scheduler(L, &s) != 0) s = NULL;
   luaW_restoreapi(scope);

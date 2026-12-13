@@ -43,7 +43,7 @@ static LuaTaskRoot *currenttask (void) {
 
 int luaPR_managedpipe (lua_State *L) {
   LuaTaskRoot *task = currenttask();
-  return task != NULL && task->global == G(L) && task->detached && !task->linger;
+  return task != NULL && task->global == G(L) && task->managed_pipe;
 }
 
 /* Ordinary and managed streams share a process. Seal ordinary descriptors

@@ -25,7 +25,7 @@ typedef struct LuaTaskRoot {
   int status;
   int results;
   int detached;  /* runtime-owned Lua invocation */
-  int linger;  /* use libc's shell process lifetime */
+  int managed_pipe;  /* io.popen ownership inherited by joined workers */
   lu_byte joined;  /* scoped worker, owned by a waiting caller */
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
   lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
