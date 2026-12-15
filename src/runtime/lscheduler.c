@@ -332,16 +332,17 @@ static void enqueue (LuaScheduler *s, LuaScheduledTask *task) {
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
 }
 
-/* Fresh local work is unpinned and needs no native permit. Publish before
-** checking capacity: either a free slot is visible here or its return will
+/* Fresh children and unpinned resource continuations need no native permit.
+** Publish before checking capacity. Either a free slot is visible or its return will
 ** observe runnable work. The first publication also starts a slot watcher.
 ** A thief may retire the task as soon as the slot mutex is released. */
-static void enqueuechild (LuaScheduler *s, LuaScheduledTask *task) {
+static void enqueuelocal (LuaScheduler *s, LuaScheduledTask *task) {
   LuaExecutionSlot *slot = &s->slots[task->home];
   unsigned prior, i;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   prior = queueordinary(s, slot, task);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+  if (__atomic_load_n(&s->searching, __ATOMIC_SEQ_CST) == 0) return;
   if (prior != 0 && luaSC_nativeactive(s) == 0) {
     for (i = 0; i < s->config.slots; i++)
       if (__atomic_load_n(&s->slots[i].owner, __ATOMIC_SEQ_CST) == NULL) break;
@@ -570,10 +571,11 @@ static void pause (LuaScheduledTask *task, int reason) {
   lua_assert(execution->native_depth == 0 || affinity != NULL);
   UNUSED(affinity);
   dropcachednative(task, 1);
-  /* After a terminal return, the carrier can pass a managed slot directly
-  ** to its next task. A native offer still uses the ordinary release path. */
+  /* A carrier can pass managed capacity to its next task after a return
+  ** or park. Native offers still use the ordinary release path. */
   if (reason != SC_CONTINUE &&
-      (reason != SC_DONE || execution->allocation_cache == NULL ||
+      ((reason != SC_DONE && reason != SC_RESOURCE) ||
+       execution->allocation_cache == NULL ||
        task->stack_offer != 0))
     luaSC_releaseslot(task);
   task->reason = reason;
@@ -1357,49 +1359,81 @@ static void resourcewait (LuaExecution *execution, pthread_mutex_t *mutex,
                           LuaWaiter *waiter) {
   LuaScheduledTask *task = execution->context;
   LuaScheduler *s = task->scheduler;
-  int returned;
-  lock(s);
-  returned = releaseslot(task);
-  lua_assert(task->waiter == NULL);
+  /* Observers of a host or joined record may wait for its slot before the
+  ** context is saved. Metadata and native waits have the same dependency. */
+  int local = task->root.detached && !task->external &&
+    mutex != &s->global->world.mutex && execution->allocation_cache != NULL &&
+    execution->native_depth == 0 && !task->native_pending && task->stack_offer == 0 &&
+    !__atomic_load_n(&task->native, __ATOMIC_RELAXED) &&
+    __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL;
+  if (!local) lock(s);
+  lua_assert(task->waiter == NULL &&
+             __atomic_load_n(&task->published, __ATOMIC_RELAXED) == 0);
   task->waiter = waiter;
-  task->notified = task->published = 0;
+  task->notified = 0;
   task->parks++;
   /* Registration is visible before the predicate is released. A notifier may
   ** run before context publication; only the outgoing carrier can then queue
   ** the task, after saving its complete context. */
-  luaX_checksync(pthread_mutex_unlock(mutex));
-  if (returned) wakecapacity(s);
-  if (task->external) {
-    while (!task->notified) changed(s);
-    task->waiter = NULL;
+  if (!local) {
+    int returned = releaseslot(task);
+    luaX_checksync(pthread_mutex_unlock(mutex));
+    if (returned) wakecapacity(s);
+    if (task->external) {
+      while (!task->notified) changed(s);
+      task->waiter = NULL;
+    }
     unlock(s);
   }
-  else {
-    unlock(s);
+  else luaX_checksync(pthread_mutex_unlock(mutex));
+  if (!task->external) {
     pause(task, SC_RESOURCE);
     /* A queued resume has already retired the scheduler's waiter record. */
     lua_assert(task->notified && task->waiter == NULL);
   }
 }
 
+/* The predicate lock gives a wait exactly one notifier. The second side
+** to arrive owns the saved context. Neither side may follow the record
+** after handing it off, even to inspect the task's home queue. */
+enum { CONTEXT_SAVED = 1, WAKE_PENDING = 2 };
+
 l_sinline LuaScheduledTask *readywaiter (LuaScheduler *s, LuaWaiter *waiter) {
   LuaScheduledTask *task = waiter->execution->context;
   lua_assert(task->waiter == waiter && !task->notified);
   task->notified = 1;
   if (task->external) return NULL;
-  if (task->published) {
-    task->published = 0;
-    task->waiter = NULL;
-    return task;
+  if (__atomic_load_n(&task->published, __ATOMIC_ACQUIRE) != CONTEXT_SAVED) {
+    __atomic_fetch_add(&s->pending_ready, 1, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&task->published, WAKE_PENDING,
+                            __ATOMIC_ACQ_REL) == 0) return NULL;
+    __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
   }
-  task->early_wakes++;
-  __atomic_fetch_add(&s->pending_ready, 1, __ATOMIC_RELEASE);
-  return NULL;
+  __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
+  task->waiter = NULL;
+  return task;
+}
+
+static void enqueueawake (LuaScheduler *s, LuaScheduledTask *task) {
+  if (!task->native_pending &&
+      __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL)
+    enqueuelocal(s, task);
+  else {
+    lock(s);
+    enqueue(s, task);
+    unlock(s);
+  }
 }
 
 static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
   LuaScheduler *s = execution->scheduler;
   LuaScheduledTask *ready;
+  /* Host-owned records also publish changes to observers of s->changed. */
+  if (cast(LuaScheduledTask *, execution->context)->root.detached) {
+    ready = readywaiter(s, waiter);
+    if (ready != NULL) enqueueawake(s, ready);
+    return;
+  }
   lock(s);
   ready = readywaiter(s, waiter);
   if (ready != NULL) enqueue(s, ready);
@@ -1576,7 +1610,7 @@ static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
 static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
   LuaScheduler *s = carrier->scheduler;
   unsigned i;
-  if (__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) == 0) return NULL;
+  if (__atomic_load_n(&s->runnable, __ATOMIC_SEQ_CST) == 0) return NULL;
   if (__atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) != 0) return NULL;
   /* An ineligible carrier sleeps without repeatedly reserving/releasing a
   ** slot and waking its peers solely because pinned work exists elsewhere. */
@@ -1797,8 +1831,15 @@ static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
         return next;
       }
     }
-    releaseownedslot(slot, finished);
-    slotreturned(s);
+    if (reuse && finished->reason == SC_DONE && finished->root.detached) {
+      /* Keep the cache exclusively on this carrier even when there is no
+      ** successor. Remove the task identity before collecting its root. */
+      __atomic_store_n(&slot->owner, carrier, __ATOMIC_SEQ_CST);
+    }
+    else {
+      releaseownedslot(slot, finished);
+      slotreturned(s);
+    }
   }
   return NULL;
 }
@@ -1820,11 +1861,14 @@ static void *carrierentry (void *argument) {
       while (!s->stopping) {
         reapcarrier(s);
         if (s->stopping || leavecarrier(s, carrier)) { unlock(s); return NULL; }
+        /* Register before the final queue check. A publisher that misses
+        ** this registration is visible to dispatch before we can sleep. */
+        __atomic_fetch_add(&s->searching, 1, __ATOMIC_SEQ_CST);
         task = dispatch(carrier, 1);
-        if (task != NULL) break;
-        collector = dispatchcollector(carrier);
-        if (collector != NULL) break;
-        waitforwork(carrier);
+        if (task == NULL) collector = dispatchcollector(carrier);
+        if (task == NULL && collector == NULL) waitforwork(carrier);
+        __atomic_fetch_sub(&s->searching, 1, __ATOMIC_SEQ_CST);
+        if (task != NULL || collector != NULL) break;
       }
       if (s->stopping) { unlock(s); return NULL; }
       unlock(s);
@@ -1859,21 +1903,38 @@ static void *carrierentry (void *argument) {
       ** slot on when collection can finish without entering the VM. */
       int reuse = !detached || (task->policy == NULL && task->root.results == 0 &&
                   task->slot != NULL && task->slot->idle_spawn_count < LOCAL_SPAWNS);
+      LuaExecutionSlot *cache = detached && reuse ? task->slot : NULL;
       next = takefinishedslot(carrier, task, reuse);
       publishcomplete(s, task);
-      if (detached) retirespawned(s, task, next != NULL ? next->slot : NULL);
+      if (detached) retirespawned(s, task, cache);
+      if (cache != NULL && next == NULL) {
+        lua_assert(__atomic_load_n(&cache->owner, __ATOMIC_RELAXED) == carrier);
+        __atomic_store_n(&cache->owner, NULL, __ATOMIC_SEQ_CST);
+        slotreturned(s);
+      }
+      continue;
+    }
+    if (task->reason == SC_RESOURCE) {
+      int observed = !task->root.detached;
+      next = takefinishedslot(carrier, task, 1);
+      if (observed) lock(s);
+      if (__atomic_exchange_n(&task->published, CONTEXT_SAVED,
+                              __ATOMIC_ACQ_REL) == WAKE_PENDING) {
+        __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
+        task->early_wakes++;
+        task->waiter = NULL;
+        if (observed) enqueue(s, task);
+        else enqueueawake(s, task);
+        __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
+      }
+      if (observed) {
+        notify(s);
+        unlock(s);
+      }
       continue;
     }
     lock(s);
-    if (task->reason == SC_RESOURCE) {
-      if (task->notified) {
-        task->waiter = NULL;
-        enqueue(s, task);
-        __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
-      }
-      else task->published = 1;
-    }
-    else if (task->reason == SC_CONTINUE) {
+    if (task->reason == SC_CONTINUE) {
       LuaExecutionSlot *slot = task->slot;
       bindslot(task, NULL);
       enqueue(s, task);
@@ -2178,7 +2239,7 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   __atomic_fetch_add(&s->submitted, 1, __ATOMIC_RELAXED);
   if (task->reason == SC_CHILD) {
     if (locked) unlock(s);
-    enqueuechild(s, task);
+    enqueuelocal(s, task);
   }
   else {
     task->home = s->next_home++ % s->config.slots;

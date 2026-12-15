@@ -931,6 +931,45 @@ static void wake_before_publication(struct fixture *f, int generational) {
   finish(f);
 }
 
+static void detached_wake(struct fixture *f, int early) {
+  LuaScheduler *s = &f->scheduler;
+  LuaScheduledTask *child;
+  init(f, 1);
+  s->config.quantum_polls = 0;
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "event_wait", event_wait);
+  f->pause_hold = early;
+  submit(f, 0,
+         "done=coroutine.channel(1); coroutine.spawn(function() "
+         "done:send(event_wait()) end); return 42",
+         0);
+  require(collect(f, 0, LUA_OK) == 42);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->waiting || (early && !f->pause_seen))
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(f->waiters != NULL && f->waiters->next == NULL);
+  child = f->waiters->execution->context;
+  require(child->root.detached);
+  /* The predicate keeps this record alive until we send the only wake. */
+  if (!early)
+    while (!__atomic_load_n(&child->published, __ATOMIC_ACQUIRE))
+      sched_yield();
+  f->native_release = 1;
+  luaQ_wake(&f->changed, &f->waiters);
+  if (early) {
+    require(__atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE) == 1);
+    f->pause_release = 1;
+    require(pthread_cond_broadcast(&f->changed) == 0);
+  }
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  submit(f, 1, "return (done:recv())", 0);
+  require(collect(f, 1, LUA_OK) == 77);
+  while (luaSC_spawns(s) != 0)
+    sched_yield();
+  require(__atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE) == 0);
+  finish(f);
+}
+
 static void wake_waiters(struct fixture *f) {
   enum { WAITING_TASKS = 7 };
   LuaScheduler *s = &f->scheduler;
@@ -4580,6 +4619,10 @@ int main(int argc, char **argv) {
     wake_before_publication(f, 1);
   else if (strcmp(argv[1], "wake_waiters") == 0)
     wake_waiters(f);
+  else if (strcmp(argv[1], "detached_early_wake") == 0)
+    detached_wake(f, 1);
+  else if (strcmp(argv[1], "detached_saved_wake") == 0)
+    detached_wake(f, 0);
   else if (strcmp(argv[1], "broadcast_fairness") == 0)
     broadcast_fairness(f);
   else if (strcmp(argv[1], "stopped_dispatch") == 0)

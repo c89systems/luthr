@@ -64,7 +64,8 @@ struct LuaScheduledTask {
   unsigned home, polls;
   unsigned dispatches, handoffs, migrations, parks, early_wakes;
   int native_used;  /* an outer native call returned since the last Lua poll */
-  int nargs, reason, notified, published;
+  int nargs, reason, notified;
+  int published;  /* atomic handoff between the carrier and the notifier */
   int complete;  /* atomic; carrier has returned from the fiber */
   int native;  /* atomic permit grant, held through both active use and reuse */
   int native_pending, native_routing, native_notified, external;
@@ -123,6 +124,7 @@ struct LuaScheduler {
   unsigned runnable;  /* atomic; no-request polls only read this word */
   unsigned native_runnable;  /* atomic; queued work awaiting native admission */
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
+  unsigned searching;  /* atomic carriers in the final dispatch check or asleep */
   unsigned reentry_waiting;  /* atomic native-return/callback progress request */
   unsigned external_yields;  /* atomic fairness request from provider threads */
   unsigned handoff_epoch;  /* atomic; peer dispatch while a provider yields */
