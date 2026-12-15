@@ -1205,9 +1205,6 @@ void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
       (runtime->state != NULL && luaSP_hostbusy(runtime->state))) {
     return;
   }
-  allocator = runtime->allocator;
-  allocator.mutex = NULL;
-
   if (runtime->state != NULL) {
     LuaPolicy *policy;
     LuaPolicyScope scope;
@@ -1241,6 +1238,10 @@ void luthr_lua_runtime_free(luthr_lua_runtime *runtime) {
   luthr_lua_runtime_allocator_free(
       &runtime->allocator, runtime->last_error,
       runtime->last_error != NULL ? strlen(runtime->last_error) + 1 : 0);
+  /* Detached workers can still update allocator accounting until
+   * luaSP_close has drained and joined them. */
+  allocator = runtime->allocator;
+  allocator.mutex = NULL;
   policy_destroy(runtime);
   luthr_lua_runtime_allocator_free(&allocator, runtime, sizeof(*runtime));
 }
