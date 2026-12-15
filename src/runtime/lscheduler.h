@@ -30,6 +30,8 @@ struct LuaExecutionSlot {
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
   unsigned recent_turns;  /* local dispatches bypassing the oldest peer */
+  LuaScheduledTask *idle_spawns;  /* guarded stack and record, slot owner only */
+  unsigned idle_spawn_count;
   LuaAllocationCache allocation;
   LuaSlotAllocPages stack_pages;
   lua_State *collector;  /* pinned until carriers have joined */
@@ -115,7 +117,7 @@ struct LuaScheduler {
   int joining;
   LuaCarrier *idle, *standby;  /* scheduler mutex; ordinary and reserve sleepers */
   LuaCarrier *slot_watcher;  /* scheduler mutex; at most one timed sleeper */
-  LuaScheduledTask *tasks;
+  LuaScheduledTask *tasks;  /* host and joined records, scheduler mutex */
   LuaFiberStack idle_stacks[LUA_SCHEDULER_IDLE_STACKS];
   unsigned idle_stack_count;  /* scheduler mutex */
   unsigned runnable;  /* atomic; no-request polls only read this word */
@@ -126,8 +128,8 @@ struct LuaScheduler {
   unsigned handoff_epoch;  /* atomic; peer dispatch while a provider yields */
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
-  unsigned submitted;
-  unsigned detached;  /* scheduler mutex; includes completion cleanup */
+  unsigned submitted;  /* atomic */
+  uint64_t detached;  /* atomic: outstanding (low), completed (high) */
   unsigned created;  /* atomic; contiguous published carrier prefix */
   unsigned initialized_carriers;  /* creation owner; records are retained */
   unsigned next_home;
@@ -140,6 +142,10 @@ struct LuaScheduler {
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
   LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
 };
+
+l_sinline uint64_t luaSC_spawns (const LuaScheduler *s) {
+  return __atomic_load_n(&s->detached, __ATOMIC_SEQ_CST);
+}
 
 l_sinline int luaSC_complete (const LuaScheduledTask *task) {
   return __atomic_load_n(&task->complete, __ATOMIC_SEQ_CST);

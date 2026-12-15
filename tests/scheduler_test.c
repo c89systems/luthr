@@ -3246,6 +3246,43 @@ static int managed_then_native(lua_State *L) {
   return 1;
 }
 
+static int spawn_record(lua_State *L) {
+  LuaScheduledTask *task = luaQ_current()->context;
+  require(task->root.detached && task->root.thread == L);
+  require(!luaSC_complete(task));
+  lua_pushlightuserdata(L, task);
+  return 1;
+}
+
+static void local_spawn_cache(struct fixture *f) {
+  init(f, 1);
+  f->scheduler.config.quantum_polls = 0;
+  managed(f->main, "spawn_record", spawn_record);
+  submit(f, 0,
+         "local c, threads, records = coroutine.channel(), {}, {} "
+         "local function child(i) "
+         "  threads[i] = coroutine.running(); c:send(spawn_record()) "
+         "end "
+         "for i=1,64 do "
+         "  coroutine.spawn(child, i); records[c:recv()] = true "
+         "end "
+         "collectgarbage('collect') "
+         "local seen, count = {}, 0 "
+         "for i=1,64 do "
+         "  local t = threads[i]; assert(not seen[t]); seen[t] = true "
+         "  assert(coroutine.status(t) == 'dead') "
+         "end "
+         "for _ in pairs(records) do count = count + 1 end "
+         "return count",
+         0);
+  lua_Integer records = collect(f, 0, LUA_OK);
+  require(records > 0 && records < 64);
+  require(f->scheduler.slots[0].idle_spawn_count > 0);
+  require(luaSC_spawns(&f->scheduler) == 0);
+  require(f->scheduler.submitted == 65);
+  finish(f);
+}
+
 static void native_recall_after_idle(struct fixture *f) {
   unsigned idle_entries;
   observe_idle = 1;
@@ -4711,6 +4748,8 @@ int main(int argc, char **argv) {
     startup_failures(f);
   else if (strcmp(argv[1], "idle_notifications") == 0)
     idle_notifications(f);
+  else if (strcmp(argv[1], "local_spawn_cache") == 0)
+    local_spawn_cache(f);
   else if (strcmp(argv[1], "native_recall_after_idle") == 0)
     native_recall_after_idle(f);
   else if (strcmp(argv[1], "standby_carriers") == 0)

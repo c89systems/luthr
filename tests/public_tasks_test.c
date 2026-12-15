@@ -561,6 +561,46 @@ static void scheduler_replacement(struct fixture *f) {
   finish(f);
 }
 
+static void detached_counts(struct fixture *f) {
+  const struct timespec interval = {0, 1000000};
+  luthr_lua_scheduler_stats stats;
+  unsigned pass, attempt;
+  init(f, 0);
+  for (pass = 0; pass < 2; pass++) {
+    execute(f, "local ready, gate = coroutine.channel(), coroutine.channel() "
+               "release_gate = gate "
+               "coroutine.spawn(function() "
+               "  for i=1,128 do coroutine.spawn(function() "
+               "    ready:send(i); gate:recv(); if i%2==0 then return i end "
+               "  end) end "
+               "  gate:recv() "
+               "end) "
+               "for i=1,128 do assert(ready:recv()) end");
+    require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(stats.tasks == 129 && stats.finished == 0);
+    require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_BUSY);
+    if (pass == 0)
+      execute(f, "release_gate:close()");
+    else {
+      luthr_lua_runtime_status status =
+          luthr_lua_scheduler_shutdown(f->scheduler);
+      require(status == LUTHR_LUA_RUNTIME_PENDING ||
+              status == LUTHR_LUA_RUNTIME_OK);
+    }
+    for (attempt = 0; stats.tasks != 0; attempt++) {
+      unsigned previous = stats.tasks;
+      require(attempt < 5000);
+      require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+              LUTHR_LUA_RUNTIME_OK);
+      require(stats.finished <= stats.tasks && stats.tasks <= previous);
+      if (stats.tasks == previous)
+        nanosleep(&interval, NULL);
+    }
+  }
+  finish(f);
+}
+
 static void detached_shutdown(struct fixture *f) {
   luthr_lua_runtime_status status;
   const struct timespec interval = {0, 1000000};
@@ -1201,6 +1241,8 @@ int main(int argc, char **argv) {
     nested_test(f);
   else if (strcmp(argv[1], "shutdown") == 0)
     shutdown_test(f);
+  else if (strcmp(argv[1], "detached_counts") == 0)
+    detached_counts(f);
   else if (strcmp(argv[1], "detached_shutdown") == 0)
     detached_shutdown(f);
   else if (strcmp(argv[1], "replacement") == 0)

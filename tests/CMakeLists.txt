@@ -31,7 +31,7 @@ endif()
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
-foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_shutdown replacement
+foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown replacement
     revoked_default_trace active_default_trace detached_warning_trace
     callback callback_budget callback_default_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit
@@ -113,7 +113,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_named_fields_without_slot native_hash_constructor_without_slot native_pointer_lookup_without_slot native_compiled_callback_without_slot native_compiled_table_callback_without_slot native_protected_branch_without_slot native_protected_trampoline_without_slot
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc
-    parked cancel_parked idle_notifications native_recall_after_idle standby_carriers
+    parked cancel_parked idle_notifications local_spawn_cache native_recall_after_idle standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
     timed_metadata_progress timed_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry

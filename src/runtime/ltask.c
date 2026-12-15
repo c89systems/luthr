@@ -389,18 +389,25 @@ static int collect (lua_State *L, LuaTaskRoot *task, int *status, int *results) 
     count = task->results;
     result = LUA_OK;
   }
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  if (result != LUA_OK) return result;
-  if (L != NULL && !lua_checkstack(L, count)) {
-    luaX_checksync(pthread_mutex_lock(&world->mutex));
-    task->phase = LUA_TASK_FINISHED;
-    luaQ_wake(&world->changed, &task->waiters);
+  if (result != LUA_OK) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    return LUA_TK_STACK;
+    return result;
   }
-  if (L == NULL) lua_pop(task->thread, count);
-  else lua_xmove(task->thread, L, count);
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  /* Empty detached returns need no stack admission. The scheduler can
+  ** retain managed capacity across this nonblocking retirement. */
+  if (count != 0 || L != NULL) {
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    if (L != NULL && !lua_checkstack(L, count)) {
+      luaX_checksync(pthread_mutex_lock(&world->mutex));
+      task->phase = LUA_TASK_FINISHED;
+      luaQ_wake(&world->changed, &task->waiters);
+      luaX_checksync(pthread_mutex_unlock(&world->mutex));
+      return LUA_TK_STACK;
+    }
+    if (L == NULL) lua_pop(task->thread, count);
+    else lua_xmove(task->thread, L, count);
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+  }
   luaC_retireseal(task->thread);
   __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
   unregistertask(task);

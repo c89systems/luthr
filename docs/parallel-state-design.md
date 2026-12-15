@@ -37,6 +37,14 @@ while peer carriers continue executing. Park and wake operations coordinate
 readiness with context publication. A resumed task carries its state and
 ownership to the selected carrier.
 
+An execution slot is the scheduler's logical processor. It owns a run queue,
+allocation caches, and space for up to eight retired spawn records with their
+guarded stacks. A carrier borrows this state while it holds the slot. Each
+spawn gets a fresh Lua coroutine and execution context. Other carriers can
+steal queued work, while only the slot owner can reuse its retired records.
+Nested spawns start on the parent's queue. A dispatch count and a time limit
+bound how long newer work can bypass the oldest eligible task.
+
 The managed slot count is fixed at startup. The OS worker pool grows when
 native admission needs capacity, up to the configured worker limit.
 Native admission is bounded separately from managed slots. The runtime

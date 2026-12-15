@@ -350,8 +350,10 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.native_active = luaSC_nativeactive(engine);
   check(pthread_mutex_lock(&engine->mutex));
   snapshot.callbacks_active = engine->callbacks_active;
+  uint64_t spawns = luaSC_spawns(engine);
   snapshot.tasks =
-      __atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) + engine->detached;
+      __atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) + (uint32_t)spawns;
+  snapshot.finished = (unsigned)(spawns >> 32);
   for (task = engine->tasks; task != NULL; task = task->registered_next) {
     if (task->root.joined)
       snapshot.tasks++;
