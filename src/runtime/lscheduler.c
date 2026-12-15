@@ -2253,7 +2253,7 @@ void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
     if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL)
       interrupted = luaQ_waitcli(L, &join.mutex, &join.changed, &join.waiters);
     else
-      stopped = luaQ_waitchannel(L, &join.mutex, &join.changed, &join.waiters);
+      stopped = luaQ_waitchannel(L, &join.mutex, &join.changed, &join.waiters, NULL);
   }
   if (join.finished < started) {
     luaX_checksync(pthread_mutex_unlock(&join.mutex));

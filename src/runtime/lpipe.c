@@ -16,7 +16,8 @@
 #include "ltask.h"
 
 static const char identity;
-enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_CANCELLED, WAIT_INTERRUPTED, WAIT_EOF };
+enum { WAIT_CHANGED, WAIT_STOPPED, WAIT_CANCELLED, WAIT_INTERRUPTED, WAIT_EOF,
+       WAIT_DELIVERED };
 typedef struct Delivery {
   int received;
 } Delivery;
@@ -153,9 +154,17 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
         result = WAIT_INTERRUPTED;
     }
     else {
-      int waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
-                                    &pipe->waiters);
-      if (waited == LUA_CHANNEL_STOPPED) result = WAIT_STOPPED;
+      TValue *receiver = !sending && pipe->rendezvous
+                         ? &access->value_root.value : NULL;
+      int waited;
+      if (receiver != NULL) setempty(receiver);
+      waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
+                                &pipe->waiters, receiver);
+      /* The transfer committed under the mutex before a subsequent close
+      ** or cancellation. A nil message is distinct from an empty receipt. */
+      if (receiver != NULL && !checktag(receiver, LUA_VEMPTY))
+        result = WAIT_DELIVERED;
+      else if (waited == LUA_CHANNEL_STOPPED) result = WAIT_STOPPED;
       /* Cleanup cancellation can race a peer's final delivery. */
       else if (waited == LUA_CHANNEL_CANCELLED &&
                (delivery != NULL ? !delivery->received :
@@ -201,6 +210,22 @@ static l_noret waitfailure (lua_State *L, int result) {
   luaTK_throwstop(L);
 }
 
+/* A linked task owns its parked call's storage until it reacquires the
+** transport mutex. Only noncollectable values can live there without a GC
+** root. Contended waits keep the usual wake and selection protocol. */
+static int handoff (lua_State *L, Pipe *pipe, const TValue *value) {
+  LuaWaiter *peer = pipe->waiters;
+  LuaTaskRoot *task;
+  if (peer == NULL || peer->next != NULL || peer->receiver == NULL ||
+      iscollectable(value)) return 0;
+  task = __atomic_load_n(&peer->execution->task, __ATOMIC_ACQUIRE);
+  if (__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE)) return 0;
+  setobj(L, peer->receiver, value);
+  luaQ_wake(&pipe->changed, &pipe->waiters);
+  return 1;
+}
+
 static int send (lua_State *L, int values) {
   size_t size = 0;
   Access access;
@@ -236,6 +261,10 @@ static int send (lua_State *L, int values) {
       Delivery delivery = {0};
       int waited = WAIT_CHANGED;
       lua_assert(values || (ttisstring(chunk) && tsslen(tsvalue(chunk)) == size));
+      if (pipe->rendezvous && handoff(L, pipe, chunk)) {
+        retire(L, &access);
+        return 0;
+      }
       luaC_prewrite(L, &owner->uv[slot].uv, chunk);
       luaA_store(L, &owner->uv[slot].uv, chunk);
       luaC_barrier(L, owner, chunk);
@@ -323,6 +352,13 @@ static int receivemethod (lua_State *L) {
     }
     int result = waitforchange(L, &access, &pipe->receiving, NULL);
     if (result == WAIT_EOF) break;
+    if (result == WAIT_DELIVERED) {
+      setobj2s(L, L->top.p, &access.value_root.value);
+      api_incr_top(L);
+      retire(L, &access);
+      lua_pushboolean(L, 1);
+      return 2;
+    }
     if (result != WAIT_CHANGED) {
       retire(L, &access);
       waitfailure(L, result);

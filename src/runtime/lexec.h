@@ -11,6 +11,7 @@
 
 struct lua_longjmp;
 struct LuaWaiter;
+struct TValue;
 struct LuaTaskRoot;
 struct NativeStackContext;
 typedef struct LuaCallScope LuaCallScope;
@@ -127,6 +128,7 @@ typedef struct LuaWaiter {
   struct LuaWaiter **link;  /* predicate mutex; NULL after notification */
   struct LuaWaitQueue *queue;  /* set for FIFO waits */
   LuaExecution *execution;
+  struct TValue *receiver;  /* unrooted scalar destination while linked */
 } LuaWaiter;
 
 typedef struct LuaWaitQueue {
@@ -207,7 +209,8 @@ LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter **waiters);
 enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED };
 LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
-                                pthread_cond_t *changed, LuaWaiter **waiters);
+                                pthread_cond_t *changed, LuaWaiter **waiters,
+                                struct TValue *receiver);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
 /* Returns only if there is no CLI group owner to close the VM. */
 LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);

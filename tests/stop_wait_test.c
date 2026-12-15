@@ -97,11 +97,12 @@ int __wrap_luaQ_waitstop(lua_State *state, pthread_mutex_t *mutex,
   return __real_luaQ_waitstop(state, mutex, changed, waiters);
 }
 int __real_luaQ_waitchannel(lua_State *, pthread_mutex_t *, pthread_cond_t *,
-                            LuaWaiter **);
+                            LuaWaiter **, TValue *);
 int __wrap_luaQ_waitchannel(lua_State *state, pthread_mutex_t *mutex,
-                            pthread_cond_t *changed, LuaWaiter **waiters) {
+                            pthread_cond_t *changed, LuaWaiter **waiters,
+                            TValue *receiver) {
   pause_before_wait();
-  return __real_luaQ_waitchannel(state, mutex, changed, waiters);
+  return __real_luaQ_waitchannel(state, mutex, changed, waiters, receiver);
 }
 void __real_luaQ_interrupt(LuaStopWait *);
 void __wrap_luaQ_interrupt(LuaStopWait *wait) {

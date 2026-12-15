@@ -67,6 +67,34 @@ local function channels()
     item, received = output:recv()
     assert(item == nil and not received and handed_off)
 
+    -- With one slot the parent can park before its child runs. A close or
+    -- finalizer immediately after a successful send must preserve the pair.
+    local checked = channel()
+    spawn(function()
+        local shared = {}
+        local messages = table.pack(nil, false, true, 0, -123, 1.25, print,
+                                    shared, "string", function() end)
+        for i = 1, messages.n do
+            for pass = 1, 2 do
+                local pair = channel()
+                spawn(function(ch, message, finalize)
+                    ch:send(message)
+                    if finalize then
+                        debug.getmetatable(ch).__gc(ch)
+                    else
+                        ch:close()
+                    end
+                end, pair, messages[i], pass == 2)
+                local value, ok = pair:recv()
+                assert(ok and rawequal(value, messages[i]))
+                local eof, more = pair:recv()
+                assert(eof == nil and not more)
+            end
+        end
+        checked:send(true)
+    end)
+    assert(checked:recv())
+
     local closing, ready, outcome = channel(), channel(1), channel(1)
     spawn(function()
         ready:send(true)

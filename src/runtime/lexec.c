@@ -285,6 +285,7 @@ static void linkwaiter (LuaWaiter *waiter, LuaExecution *execution,
                         LuaWaiter **waiters, LuaWaitQueue *queue) {
   waiter->execution = execution;
   waiter->queue = queue;
+  waiter->receiver = NULL;
   if (queue != NULL) {
     lua_assert(execution != NULL);
     waiter->next = NULL;
@@ -442,12 +443,12 @@ int luaQ_cancelcleanupwait (lua_State *L, int record) {
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,
-                       int channel) {
+                       int channel, TValue *receiver) {
   LuaExecution *execution = luaQ_current();
   LuaTaskRoot *task;
   LuaWorld *world;
   LuaStopWait wait;
-  int same, eligible, cleanup, stopped, closed;
+  int same, eligible, cleanup, stopped, closed, borrowed;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
@@ -483,6 +484,8 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
     deadline == NULL && execution->wait != NULL && execution->wake != NULL
       ? execution : NULL,
     waiters, queue);
+  if (eligible && wait.waiter.execution != NULL)
+    wait.waiter.receiver = receiver;
   if (!same) luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (deadline != NULL)
     *status = waitdeadline(mutex, changed, &wait.waiter, deadline);
@@ -490,7 +493,8 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   if (!same) luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(task->stop_wait == &wait);
   task->stop_wait = NULL;
-  if (!same) {
+  borrowed = !same && wait.observers != 0;
+  if (borrowed) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     luaX_checksync(pthread_mutex_unlock(mutex));
     luaX_checksync(pthread_mutex_lock(&world->mutex));
@@ -503,7 +507,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   closed = cleanupcancelled(task, cleanup, channel);
   if (!same) {
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    luaX_checksync(pthread_mutex_lock(mutex));
+    if (borrowed) luaX_checksync(pthread_mutex_lock(mutex));
   }
   if (stopped) return LUA_CHANNEL_STOPPED;
   return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
@@ -527,18 +531,19 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
 
 int luaQ_waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                     LuaWaiter **waiters) {
-  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 0);
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 0, NULL);
 }
 
 int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
-  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 0);
+  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 0, NULL);
 }
 
 int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
-                      pthread_cond_t *changed, LuaWaiter **waiters) {
+                      pthread_cond_t *changed, LuaWaiter **waiters,
+                      TValue *receiver) {
   /* Close handlers must be able to leave a wait without another injected
   ** task stop interrupting the rest of the unwind. */
-  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1);
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1, receiver);
 }
 
 int luaQ_sleep (lua_State *L, int milliseconds) {
@@ -557,7 +562,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
                         &deadline, &status);
     else
       stopped = waitstop(L, &world->mutex, &world->changed, &world->waiters,
-                         NULL, &deadline, &status, 0);
+                         NULL, &deadline, &status, 0, NULL);
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (stopped == LUA_CHANNEL_STOPPED) {
