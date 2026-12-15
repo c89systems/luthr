@@ -545,6 +545,7 @@ struct lua_State {
   struct LuaAllocPage *task_alloc_pages[LUA_ALLOC_BINS + LUA_ALLOC_USERDATA_BINS];
   size_t task_page_bytes;
   LuaNurseryTrace task_trace;
+  CallInfo frames[2];  /* first activation and its first nested call */
 };
 
 

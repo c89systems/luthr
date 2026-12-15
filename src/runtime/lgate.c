@@ -1104,8 +1104,20 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
   lua_assert(owner != other && owner->admission == &owner->participation &&
              owner->stack_peer == NULL);
   /* The suspended caller is enrolled. Never wait in reverse gate order. */
-  if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST))
-    return 0;
+  if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST)) {
+    LuaWorld *world = &G(owner)->world;
+    int joined;
+    if (expected != LUA_GATE_DORMANT) return 0;
+    /* A first resume can enroll the child without withdrawing the caller.
+    ** Never wait for a stop here: the caller still owns an active gate. */
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+    joined = !luaW_stopped(world) &&
+      __atomic_compare_exchange_n(&gate->word, &expected, cast(uintptr_t, context),
+                                  0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    if (joined) luaW_enroll(other);
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+    if (!joined) return 0;
+  }
   luaX_claimstack(gate);
   lua_assert(other->admission == &other->participation && other->stack_peer == NULL);
   owner->stack_peer = other;

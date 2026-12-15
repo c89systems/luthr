@@ -80,6 +80,25 @@ local workloads={
     assert(sum==n*(n+1)//2)
     return sum
   end,
+  skynet_serial=function()
+    -- Serial Skynet follows atemerev/skynet's LuaJIT traversal. Each resume
+    -- obtains one yield before the next sibling is created.
+    local create,resume,yield=coroutine.create,coroutine.resume,coroutine.yield
+    function skynet(first,size)
+      if size==1 then return yield(first) end
+      local step,total=size/10,0
+      for i=0,9 do
+        local ok,value=resume(create(skynet),first+i*step,step)
+        if not ok then error(value,0) end
+        total=total+value
+      end
+      return yield(total)
+    end
+    local ok,total=resume(create(skynet),0,1000000)
+    assert(ok,total)
+    assert(total==499999500000)
+    return total
+  end,
   protected_calls=function()
     local n=count(20000)
     local function read(value)

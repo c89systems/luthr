@@ -146,7 +146,10 @@ Native x86_64 Release tests enforce the upstream wall-time and multicore
 scaling gates for GNU and musl.
 
 The serial benchmark compares identical Lua workloads on pristine Lua and
-Luthr. It prints a table of median wall-time ratios for both collectors and
+Luthr. Its `skynet_serial` case follows the [upstream Lua traversal](https://github.com/atemerev/skynet/blob/master/luajit/skynet.lua).
+Each parent creates and resumes one child at a time and takes its first yield.
+The ten-way tree has a million leaves and must return 499999500000.
+The benchmark prints a table of median wall-time ratios for both collectors and
 saves `comparison.txt`, `samples.csv`, `summary.csv` and `metadata.json` under
 `benchmarks/lua/` inside the build directory. A ratio above 1 means Luthr takes
 longer; CPU-time medians are retained in the CSV summary. `CONFIG` can override
@@ -182,8 +185,9 @@ collection. Execution and cleanup times are reported separately.
 
 `PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
 use paired wall-time samples with incremental and generational GC. The
-one-worker limit is 1.30× upstream for every case, with a warning at 1.25× or
-above. The ledger and event-report apps must also run faster with two workers
+median paired wall-time ratio for `skynet_serial` must be below 1.00× upstream
+in each collector mode. Other one-worker cases retain the 1.30× limit and
+warn at 1.25× or above. The ledger and event-report apps must also run faster with two workers
 than with one. The build directory contains reports under `benchmarks/performance-gate/`.
 
 On a shared host, the detected CPU count and quota describe capacity.

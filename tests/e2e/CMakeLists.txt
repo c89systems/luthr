@@ -556,7 +556,8 @@ if(LUTHR_PERFORMANCE_GATE)
   endif()
 endif()
 
-foreach(case IN ITEMS language native files_modules metatables diagnostics coroutine_close hooks locale coroutine_pipeline)
+foreach(case IN ITEMS language native files_modules metatables diagnostics coroutine_close hooks locale
+    coroutine_pipeline first_resume)
   foreach(collector IN ITEMS incremental generational)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/direct")
     add_test(NAME lua_e2e_${case}_${collector} COMMAND luthr_test_host

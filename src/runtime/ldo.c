@@ -1132,7 +1132,7 @@ l_sinline int precallmanaged (lua_State *L, StkId func, unsigned status) {
 ** Prepare a function for a tail call, building its call info on top
 ** of the current call info. 'narg1' is the number of arguments plus 1
 ** (so that it includes the function itself). Return the number of
-** results, if it was a C function, or -1 for a Lua function.
+** results for a C function, -1 for a Lua function, or -2 on suspension.
 */
 int luaD_pretailcall (lua_State *L, CallInfo *ci, StkId func,
                                     int narg1, int delta) {
@@ -1148,6 +1148,11 @@ int luaD_pretailcall (lua_State *L, CallInfo *ci, StkId func,
     case LUA_VLCF:
       return luaD_precallC(L, func, status, fvalue(s2v(func)), 0);
     case LUA_VMCF:
+#if !defined(HARDSTACKTESTS)
+      if (checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_YIELD &&
+          trysuspend(L, func, L->top.p, status, NULL))
+        return -2;
+#endif
       return precallmanaged(L, func, status);
     case LUA_VLCL: {  /* Lua function */
       Proto *p = clLvalue(s2v(func))->p;

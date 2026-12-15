@@ -85,29 +85,39 @@ void luaE_setdebt (global_State *g, l_mem debt) {
 }
 
 /* Keep active frames at stable addresses, including their debug handles and
-** continuations. The first block covers a finalizer and its nested call.
-** Subsequent blocks share the largest small frame-pool size class. */
+** continuations. Two frames live with the thread. Additional blocks
+** share the largest small frame-pool size class. */
 typedef struct LuaCallBlock {
   struct LuaCallBlock *previous;
   unsigned count;
   CallInfo frames[];
 } LuaCallBlock;
 
-enum { FIRST_CALL_FRAMES = 2, CALL_BLOCK_FRAMES = 6 };
+enum { CALL_BLOCK_FRAMES = 6 };
 #define callblockbytes(n) \
   (offsetof(LuaCallBlock, frames) + (n) * sizeof(CallInfo))
-#define CALL_CACHE_BYTES \
-  (callblockbytes(FIRST_CALL_FRAMES) + callblockbytes(CALL_BLOCK_FRAMES))
+#define CALL_CACHE_BYTES callblockbytes(CALL_BLOCK_FRAMES)
 
 _Static_assert(callblockbytes(CALL_BLOCK_FRAMES) <= LUA_ALLOC_MAX,
                "call blocks must use the dedicated frame pool");
 
+static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
+  unsigned i;
+  for (i = 0; i < count; i++) {
+    CallInfo *ci = &frames[i];
+    previous->next = ci;
+    ci->previous = previous;
+    ci->u.l.trap = 0;
+    previous = ci;
+  }
+  previous->next = NULL;
+}
+
 CallInfo *luaE_extendCI (lua_State *L, int err) {
-  unsigned count = L->call_blocks == NULL ? FIRST_CALL_FRAMES : CALL_BLOCK_FRAMES;
+  unsigned count = CALL_BLOCK_FRAMES;
   size_t bytes = callblockbytes(count);
   LuaCallBlock *block = cast(LuaCallBlock *, luaM_allocframes(L, bytes));
   CallInfo *previous;
-  unsigned i;
   if (l_unlikely(block == NULL)) {
     if (err)
       luaM_error(L);  /* raise the error */
@@ -116,16 +126,9 @@ CallInfo *luaE_extendCI (lua_State *L, int err) {
   /* Allocation may service a collection. Find the retained tail after it. */
   block->previous = L->call_blocks;
   block->count = count;
-  previous = block->previous == NULL ? &L->base_ci
+  previous = block->previous == NULL ? &L->frames[1]
     : &block->previous->frames[block->previous->count - 1];
-  for (i = 0; i < count; i++) {
-    CallInfo *ci = &block->frames[i];
-    previous->next = ci;
-    ci->previous = previous;
-    ci->u.l.trap = 0;
-    previous = ci;
-  }
-  previous->next = NULL;
+  linkframes(previous, block->frames, count);
   L->call_blocks = block;
   L->call_bytes += bytes;
   return L->ci->next;
@@ -481,7 +484,8 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->status = LUA_OK;
   L->errfunc = 0;
   L->oldpc = 0;
-  L->base_ci.previous = L->base_ci.next = NULL;
+  L->base_ci.previous = NULL;
+  linkframes(&L->base_ci, L->frames, 2);
   luaX_initgate(&L->stack_gate, dormant);
 }
 

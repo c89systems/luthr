@@ -114,6 +114,8 @@ LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
 LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
 #endif
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
+LUAI_FUNC const Instruction *luaJ_tryfirstresume (lua_State *L, StkId create,
+                                                  const Instruction *pc);
 LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
                                              const Instruction *call,
                                              CClosure *closure);

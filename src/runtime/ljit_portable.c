@@ -3,6 +3,7 @@
 #include "lprefix.h"
 
 #include "lbuiltin.h"
+#include "lcontrol.h"
 #include "ldebug.h"
 #include "lgate.h"
 #include "ljit.h"
@@ -743,6 +744,192 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   return 0;
 }
 #endif
+
+/* Run a bounded read-only slice up to a call or return. A set live bit
+** means that the scratch register is initialized and safe to read. The
+** caller's argument slice may write only above the prospective handle. */
+static const Instruction *resumeslice (lua_State *L, LClosure *closure,
+    const Instruction *pc, TValue *regs, unsigned first, unsigned *ticks) {
+  const Proto *p = closure->p;
+  const Instruction *end = p->code + p->sizecode;
+  unsigned inputs = first ? first - 1 : p->numparams;
+  uint32_t live = (UINT32_C(1) << inputs) - 1;
+#define islive(r) ((r) < p->maxstacksize && (live & (UINT32_C(1) << (r))))
+  while (pc < end && ++*ticks <= LUA_NATIVE_CALL_WORDS) {
+    Instruction ins = *pc++;
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    unsigned c = getarg(ins, POS_C, SIZE_C), j;
+    TValue *dst;
+    if (a >= p->maxstacksize) return NULL;
+    if (op == OP_CALL || op == OP_TAILCALL ||
+        op == OP_RETURN || op == OP_RETURN0 || op == OP_RETURN1) {
+      unsigned from = a, count;
+      if (first) {
+        /* Only the real resume can consume the unavailable handle. Both
+        ** function and handle slots must be overwritten by its results. */
+        if (op != OP_CALL || a + 2 != first || b < 2 || c < 3 ||
+            a + c - 1 > p->maxstacksize) return NULL;
+        from = first;
+        count = b - 2;
+      }
+      else if (op == OP_CALL || op == OP_TAILCALL) {
+        if (!islive(a) || !checktag(&regs[a], LUA_VBCF) ||
+            bcfindex(&regs[a]) != LUA_LEAF_YIELD || b == 0) return NULL;
+        from++;
+        count = b - 1;
+      }
+      else if (op == OP_RETURN) {
+        if (b == 0 || TESTARG_k(ins)) return NULL;
+        count = b - 1;
+      }
+      else count = op == OP_RETURN1;
+      if (from + count > p->maxstacksize) return NULL;
+      for (j = 0; j < count; j++) {
+        if (!islive(from + j) || iscollectable(&regs[from + j])) return NULL;
+        setobj(L, &regs[j], &regs[from + j]);
+      }
+      return pc - 1;
+    }
+    if (a < first) return NULL;
+    dst = &regs[a];
+    switch (op) {
+      case OP_MOVE:
+        if (!islive(b)) return NULL;
+        setobj(L, dst, &regs[b]);
+        break;
+      case OP_LOADI: setivalue(dst, GETARG_sBx(ins)); break;
+      case OP_LOADF: setfltvalue(dst, cast_num(GETARG_sBx(ins))); break;
+      case OP_LOADFALSE: setbfvalue(dst); break;
+      case OP_LOADTRUE: setbtvalue(dst); break;
+      case OP_LOADNIL:
+        if (a + b >= p->maxstacksize) return NULL;
+        for (j = a; j <= a + b; j++) {
+          setnilvalue(&regs[j]);
+          live |= UINT32_C(1) << j;
+        }
+        break;
+      case OP_LOADK:
+        if (GETARG_Bx(ins) >= p->sizek) return NULL;
+        setobj(L, dst, &p->k[GETARG_Bx(ins)]);
+        break;
+      case OP_GETUPVAL:
+        if (b >= cast_uint(p->sizeupvalues) ||
+            !readcapture(L, closure, dst, b)) return NULL;
+        break;
+      case OP_GETTABUP:
+        if (b >= cast_uint(p->sizeupvalues) || c >= cast_uint(p->sizek) ||
+            !ttisshrstring(&p->k[c]) || !readcapturedfield(L, closure, dst, ins))
+          return NULL;
+        break;
+      case OP_GETFIELD:
+        if (!islive(b) || c >= cast_uint(p->sizek) || !ttisshrstring(&p->k[c]) ||
+            !getfield(L, dst, &regs[b], &p->k[c])) return NULL;
+        break;
+      case OP_ADDI:
+      case OP_ADDK: case OP_SUBK: case OP_MULK:
+      case OP_ADD: case OP_SUB: case OP_MUL: {
+        TValue imm;
+        const TValue *right;
+        int arith;
+        if (!islive(b) || pc >= end) return NULL;
+        if (op == OP_ADDI) {
+          setivalue(&imm, GETARG_sC(ins));
+          right = &imm;
+          arith = LUA_OPADD;
+        }
+        else if (op <= OP_MULK) {
+          if (c >= cast_uint(p->sizek)) return NULL;
+          right = &p->k[c];
+          arith = LUA_OPADD + (op - OP_ADDK);
+        }
+        else {
+          if (!islive(c)) return NULL;
+          right = &regs[c];
+          arith = LUA_OPADD + (op - OP_ADD);
+        }
+        if (!luaO_rawarith(L, arith, &regs[b], right, dst)) return NULL;
+        pc++;  /* no arithmetic metamethod */
+        break;
+      }
+      case OP_EQI: case OP_TEST: {
+        int condition, imm = GETARG_sB(ins);
+        if (!islive(a) || pc >= end || GET_OPCODE(*pc) != OP_JMP) return NULL;
+        if (op == OP_TEST) condition = !l_isfalse(dst);
+        else if (ttisinteger(dst)) condition = ivalue(dst) == imm;
+        else condition = ttisfloat(dst) && luai_numeq(fltvalue(dst), cast_num(imm));
+        if (condition == GETARG_k(ins)) {
+          int jump = GETARG_sJ(*pc);
+          if (jump < 0 || jump >= end - pc) return NULL;
+          pc += jump;
+        }
+        pc++;
+        continue;
+      }
+      default: return NULL;
+    }
+    live |= UINT32_C(1) << a;
+  }
+#undef islive
+  return NULL;
+}
+
+/* A thread passed directly to resume need not be materialized if neither
+** the argument expressions nor the first activation can expose it. Any side
+** exit leaves the original create and its operands intact. Neither slice
+** crosses a safepoint. During tracing only scalars are committed. */
+static const Instruction * __attribute__((noinline)) firstactivation (
+    lua_State *L, StkId create, const Instruction *pc) {
+  TValue regs[PORTABLE_REGISTERS];
+  StkId base = L->ci->func.p + 1;
+  unsigned slot = cast_uint(create - base), j, ticks = 0, nargs, wanted, count;
+  LClosure *caller = ci_func(L->ci), *child = clLvalue(s2v(create + 1));
+  const Proto *p = child->p;
+  const Instruction *resume, *finish;
+  if (caller->p->maxstacksize > PORTABLE_REGISTERS ||
+      slot + 1 >= caller->p->maxstacksize || isvararg(p) ||
+      p->maxstacksize > PORTABLE_REGISTERS ||
+      p->numparams >= PORTABLE_REGISTERS) return NULL;
+  for (j = 0; j < slot; j++) {
+    setobj(L, &regs[j], s2v(base + j));
+  }
+  resume = resumeslice(L, caller, pc, regs, slot + 1, &ticks);
+  if (resume == NULL) return NULL;
+  nargs = GETARG_B(*resume) - 2;
+  wanted = GETARG_C(*resume) - 2;
+  if (L->stack_last.p - (create + 1 + nargs) <= LUA_MINSTACK) return NULL;
+  for (j = nargs; j < p->numparams; j++) setnilvalue(&regs[j]);
+  finish = resumeslice(L, child, p->code, regs, 0, &ticks);
+  if (finish == NULL || L->poll_remaining <= ticks || gethookmask(L) ||
+      L->ci->u.l.trap || luaTK_hasstops(L)) return NULL;
+  count = GET_OPCODE(*finish) == OP_RETURN0 ? 0 :
+          GET_OPCODE(*finish) == OP_RETURN1 ? 1 : GETARG_B(*finish) - 1;
+  setbtvalue(s2v(create - 1));
+  for (j = 0; j < wanted; j++) {
+    if (j < count) { setobj2s(L, create + j, &regs[j]); }
+    else setnilvalue2s(create + j);
+  }
+  L->top.p = create + wanted;
+  L->poll_remaining -= ticks;
+  return resume + 1;
+}
+
+const Instruction *luaJ_tryfirstresume (lua_State *L, StkId create,
+                                         const Instruction *pc) {
+  NativeStackContext *context;
+  if (!checktag(s2v(create - 1), LUA_VMCF) ||
+      fvalue(s2v(create - 1)) != luaB_coresume ||
+      !ttisLclosure(s2v(create + 1)) || L->ci->u.l.captures != 0 ||
+      gethookmask(L) || L->policy != NULL || L->state_poll != NULL ||
+      luaTK_hasstops(L) || luaW_ownsheap(L) ||
+      L->stack_last.p - L->top.p <= LUA_MINSTACK ||
+      getCcalls(L) >= LUAI_MAXCCALLS - 2) return NULL;
+  context = luaX_boundcontext(L);
+  if (luaX_contextpolicy(context) != NULL ||
+      (context->execution != NULL && context->execution->native_restore != NULL) ||
+      luaD_nativeposition() <= luaD_nativelimit(context) + 4096) return NULL;
+  return firstactivation(L, create, pc);
+}
 
 typedef struct YieldLoop {
   CallInfo *caller;

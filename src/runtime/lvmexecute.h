@@ -468,6 +468,17 @@
         L->top.p = ra + b;
         savepc(ci);  /* in case of errors */
 #if !VM_CAPTURE && !defined(HARDSTACKTESTS)
+#if !defined(luai_userstatethread) && !defined(luai_userstatefree) && \
+    !defined(luai_userstateresume) && !defined(luai_userstateyield)
+        if (checktag(s2v(ra), LUA_VMCF) && fvalue(s2v(ra)) == luaB_cocreate &&
+            b == 2 && nresults == 1 && ra > base && !trap) {
+          const Instruction *next = luaJ_tryfirstresume(L, ra, pc);
+          if (next != NULL) {
+            pc = next;
+            vmbreak;
+          }
+        }
+#endif
         /* Enter a Lua closure directly when its arguments and frame fit. */
         if (ttisLclosure(s2v(ra))) {
           LClosure *closure = clLvalue(s2v(ra));
@@ -526,7 +537,9 @@
           lua_assert(L->tbclist.p < base);  /* no pending tbc variables */
           lua_assert(base == ci->func.p + 1);
         }
-        if ((n = luaD_pretailcall(L, ci, ra, b, delta)) < 0)  /* Lua function? */
+        n = luaD_pretailcall(L, ci, ra, b, delta);
+        if (n == -2) vmsuspend;  /* resume at the following return */
+        if (n < 0)  /* Lua function? */
           goto startfunc;  /* execute the callee */
         else {  /* C function? */
           ci->func.p -= delta;  /* restore 'func' (if vararg) */

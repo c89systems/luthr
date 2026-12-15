@@ -62,19 +62,21 @@ static void finishresume (lua_State *L, lua_State *co, LuaApiRegion *region,
   }
 }
 
+enum { CO_RESUME, CO_WRAP, CO_PRIVATE_WRAP };
+
 /*
 ** Resumes a reserved coroutine. Returns the number of results for non-error
 ** cases, -1 for errors, or -2 when another operation owns the target.
 */
 static int resumepair (lua_State *L, lua_State *co, int narg,
                        LuaCoroutineScope *scope, LuaApiRegion *region,
-                       LuaWorldScope suspended, int privatewrapper) {
+                       LuaWorldScope suspended, int mode) {
   int status, nres;
   l_uint32 calls = getCcalls(L);
   /* The caller's private C closure roots the child for a paired resume.
   ** Publish independent roots before a transfer that can park, before
   ** dropping the caller's gate, or before running error recovery. */
-  int root = !privatewrapper || co->status != LUA_YIELD ||
+  int root = mode != CO_PRIVATE_WRAP || co->status != LUA_YIELD ||
              calls >= LUAI_MAXCCALLS ||
              co->stack_last.p - co->top.p <= narg ||
              (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
@@ -114,6 +116,12 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
       lua_pushliteral(L, "too many results to resume");
       return -1;  /* error flag */
     }
+    /* The reservation includes the status slot. Place it before the
+    ** transferred values so even a large yield needs only one pass. */
+    if (mode == CO_RESUME) {
+      setbtvalue(s2v(L->top.p));
+      L->top.p++;
+    }
     luaA_move(co, L, nres, scope);
     finishresume(L, co, region, suspended);
     return nres;
@@ -127,7 +135,7 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
 }
 
 static int auxresume (lua_State *L, lua_State *co, int narg,
-                      LuaCoroutineScope *scope) {
+                      LuaCoroutineScope *scope, int mode) {
   NativeStackContext *context = luaE_getnativestackcontext();
   LuaApiRegion *region = context->api_region;
   LuaWorldScope suspended = {0};
@@ -142,14 +150,25 @@ static int auxresume (lua_State *L, lua_State *co, int narg,
     region = NULL;
     luaX_lockpair(L, co);
   }
-  return resumepair(L, co, narg, scope, region, suspended, 0);
+  return resumepair(L, co, narg, scope, region, suspended, mode);
 }
 
 
 int luaB_coresume (lua_State *L) {
-  lua_State *co = getco(L);
+  lua_State *co;
+  StkId arg;
   LuaCoroutineScope scope;
-  int r = auxresume(L, co, lua_gettop(L) - 1, &scope);
+  int nargs, r;
+  lua_lock(L);
+  arg = L->ci->func.p + 1;
+  if (l_unlikely(arg >= L->top.p || !ttisthread(s2v(arg)))) {
+    lua_unlock(L);
+    return luaL_typeerror(L, 1, "thread");
+  }
+  co = thvalue(s2v(arg));
+  nargs = cast_int(L->top.p - (arg + 1));
+  lua_unlock(L);
+  r = auxresume(L, co, nargs, &scope, CO_RESUME);
   if (r == -2) {
     lua_pushboolean(L, 0);
     lua_pushliteral(L, "cannot resume non-suspended coroutine");
@@ -161,11 +180,7 @@ int luaB_coresume (lua_State *L) {
     lua_insert(L, -2);
     return 2;  /* return false + error message */
   }
-  else {
-    lua_pushboolean(L, 1);
-    lua_insert(L, -(r + 1));
-    return r + 1;  /* return true + 'resume' returns */
-  }
+  return r + 1;
 }
 
 
@@ -216,7 +231,7 @@ int luaB_auxwrap (lua_State *L) {
   co = thvalue(value);
   narg = cast_int(L->top.p - (L->ci->func.p + 1));
   lua_unlock(L);
-  nres = auxresume(L, co, narg, &scope);
+  nres = auxresume(L, co, narg, &scope, CO_WRAP);
   nres = wrapresult(L, co, nres, &scope);
   return luaL_rootresult(L, &target, 1, nres);
 }
@@ -255,7 +270,7 @@ int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
   luaD_initframe(L, caller->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &call);
   call.context->api_region = NULL;
-  nres = resumepair(L, co, nargs, &operation, &call.api, suspended, 1);
+  nres = resumepair(L, co, nargs, &operation, &call.api, suspended, CO_PRIVATE_WRAP);
   nres = wrapresult(L, co, nres, &operation);
   luaQ_leavecall(L, &call);
   return nres;
