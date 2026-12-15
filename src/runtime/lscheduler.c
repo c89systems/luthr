@@ -357,7 +357,7 @@ static void enqueuechild (LuaScheduler *s, LuaScheduledTask *task) {
 ** Never hold two local-queue mutexes together. Detached batches remain rooted
 ** by the engine's admitted task registry. */
 static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
-                                    LuaCarrier *carrier) {
+                                    LuaCarrier *carrier, int idle) {
   LuaExecutionSlot *local = &s->slots[index];
   LuaScheduledTask *task;
   unsigned i;
@@ -372,9 +372,9 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
     count = peer->count / 2 + peer->count % 2;
     if (count > 8) count = 8;
     task = takefor(peer, carrier, &broadcast, 0);
-    /* A stolen broadcast wake runs directly. Keep the remaining broadcast
-    ** waiters on their original queue, including across repeated steals. */
-    if (task != NULL && !broadcast) {
+    /* A periodic peer turn runs one task. Only replenish an empty local
+    ** queue in batches. Broadcast waiters always stay on their home queue. */
+    if (idle && task != NULL && !broadcast) {
       while (moved + 1 < count && peer->ordinary_turns < ORDINARY_TURNS) {
         LuaScheduledTask *extra = takeordinary(peer, carrier, 0);
         if (extra == NULL) break;
@@ -413,13 +413,13 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
   if (s->config.slots > 1 &&
       ++carrier->local_dispatches == LOCAL_DISPATCH_BURST) {
     carrier->local_dispatches = 0;
-    task = stealwork(s, index, carrier);
+    task = stealwork(s, index, carrier, 0);
     if (task != NULL) return task;
   }
   luaX_checksync(pthread_mutex_lock(&local->mutex));
   task = takefor(local, carrier, &broadcast, 1);
   luaX_checksync(pthread_mutex_unlock(&local->mutex));
-  return task != NULL ? task : stealwork(s, index, carrier);
+  return task != NULL ? task : stealwork(s, index, carrier, 1);
 }
 
 static void bindslot (LuaScheduledTask *task, LuaExecutionSlot *slot) {
