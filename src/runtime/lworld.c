@@ -216,15 +216,14 @@ static void unlinkpublisher (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&shard->mutex));
 }
 
-void luaW_unregister (lua_State *L) {
+void luaW_unenroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
   lua_assert(__atomic_load_n(&L->owned_operations, __ATOMIC_RELAXED) == 0 &&
              __atomic_load_n(&L->operation_roots, __ATOMIC_RELAXED) == 0 &&
              __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
+  lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
   luaM_publishwithdrawn(L);
-  unlinkpublisher(L);
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
 #if defined(__linux__)
   lua_assert(__atomic_load_n(&participant->file_probe, __ATOMIC_RELAXED) == NULL);
@@ -239,6 +238,13 @@ void luaW_unregister (lua_State *L) {
     world->rendezvous_cursor = participant->next;
     notifyrendezvous(G(L), NULL);
   }
+}
+
+void luaW_unregister (lua_State *L) {
+  LuaWorld *world = &G(L)->world;
+  unlinkpublisher(L);
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  luaW_unenroll(L);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 

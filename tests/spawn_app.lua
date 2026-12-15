@@ -151,23 +151,25 @@ local function parked_gc()
     for _, collector in ipairs({"incremental", "generational"}) do
         collectgarbage(collector)
         local ready, output = channel(count), channel(count)
+        local workers = setmetatable({}, {__mode = "v"})
         local release = {channel(), channel()}
         for i = 1, count do
             spawn(function()
                 local payload = {{id = i}, {id = i * 2}}
-                ready:send(true)
+                ready:send((coroutine.running()))
                 local _, open = release[i % 2 + 1]:recv()
                 assert(not open and payload[2].id == 2 * payload[1].id)
                 output:send(payload[1].id)
             end)
         end
-        for _ = 1, count do assert(ready:recv()) end
+        for i = 1, count do workers[i] = assert(ready:recv()) end
         while true do
             local state = snapshot()
             if state.tasks == count and state.runnable == 0 and state.running == 0 then break end
             os.sleep(1)
         end
         collectgarbage("collect")
+        for i = 1, count do assert(type(workers[i]) == "thread") end
 
         -- Allow one group to finish while another collection keeps the other roots live.
         release[1]:close()
@@ -180,6 +182,9 @@ local function parked_gc()
             seen[id] = true
         end
         while snapshot().tasks ~= 0 do os.sleep(1) end
+        collectgarbage("collect")
+        collectgarbage("collect")
+        assert(next(workers) == nil)
     end
 end
 

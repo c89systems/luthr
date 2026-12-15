@@ -132,6 +132,8 @@ LUAI_FUNC void luaW_destroy (struct global_State *g);
 LUAI_FUNC void luaW_register (lua_State *L);
 /* First entry holds an inactive reservation and world.mutex. */
 LUAI_FUNC void luaW_enroll (lua_State *L);
+/* The caller holds world.mutex and has retired the publisher link. */
+LUAI_FUNC void luaW_unenroll (lua_State *L);
 LUAI_FUNC void luaW_unregister (lua_State *L);
 /* Enroll the owner of a nonempty allocation or table-retirement batch. */
 LUAI_FUNC void luaW_trackpublisher (lua_State *L);

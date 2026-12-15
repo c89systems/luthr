@@ -202,20 +202,30 @@ int luaC_tryretire (lua_State *L, GCObject *o) {
   else if (o->tt == LUA_VTHREAD) {
     lua_State *thread = gco2th(o);
     int reservation = luaX_tryreserve(thread);
-    int busy;
+    int busy, unlinked = 0;
     if (reservation == 0) return SWEEP_RETRY;
     if (!(__atomic_load_n(&thread->stack_gate.word, __ATOMIC_RELAXED) &
           LUA_GATE_DORMANT)) {
       luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
       busy = thread->native_depth != 0 || thread->reclaim_registered ||
              thread->reclaim_workers != 0;
+      /* Most scheduled threads allocated through a slot. If they have
+      ** nothing to release or transfer, remove the participation record
+      ** under the same lock that establishes the absence of borrowers. */
+      if (!busy && thread->openupval == NULL &&
+          thread->allocation.used_pools == 0 && luaC_retired(thread) == NULL &&
+          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL) {
+        luaW_unenroll(thread);
+        unlinked = 1;
+      }
       luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
-      if (busy || !luaF_dropupvals(thread, 0)) {
+      if (busy || (!unlinked && !luaF_dropupvals(thread, 0))) {
         luaX_endreserve(thread, reservation);
         return SWEEP_RETRY;
       }
     }
-    retirethreadlinks(L, thread);
+    if (!unlinked) retirethreadlinks(L, thread);
+    else if (thread->reclaim_pages) L->reclaim_pages = 1;
     luaX_endreserve(thread, reservation);
   }
   retirestorage(L, o);
