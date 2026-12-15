@@ -486,9 +486,12 @@ static int exercise_stack_cache(void) {
   lua_State *L = luaL_newstate();
   if (L == NULL)
     abort();
+  check(!lua_checkstack(L, BATCH + 1));
   check(luaSC_init(L, &scheduler, &config));
   for (unsigned round = 0; round < 2; ++round) {
-    LuaScheduledTask tasks[BATCH] = {0};
+    LuaScheduledTask *tasks =
+        test_aligned_calloc(_Alignof(LuaScheduledTask), BATCH * sizeof(*tasks));
+    check(tasks == NULL);
     unsigned count = round == 0 ? BATCH : LUA_SCHEDULER_IDLE_STACKS;
     for (unsigned i = 0; i < count; ++i) {
       lua_State *thread = lua_newthread(L);
@@ -512,6 +515,7 @@ static int exercise_stack_cache(void) {
       check(lua_tointeger(L, -1) != round * BATCH + i);
       lua_pop(L, 1);
     }
+    free(tasks);
     check(scheduler.idle_stack_count != LUA_SCHEDULER_IDLE_STACKS);
     lua_settop(L, 0);
     lua_gc(L, LUA_GCCOLLECT);

@@ -29,6 +29,7 @@ struct LuaExecutionSlot {
   pthread_mutex_t mutex;
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
+  unsigned recent_turns;  /* local dispatches bypassing the oldest peer */
   LuaAllocationCache allocation;
   LuaSlotAllocPages stack_pages;
   lua_State *collector;  /* pinned until carriers have joined */
@@ -48,7 +49,7 @@ struct LuaScheduledTask {
   LuaTaskRoot root;
   LuaPolicy *policy;
   LuaScheduler *scheduler;
-  LuaScheduledTask *next;  /* local runnable queue, never more than one */
+  LuaScheduledTask *next, *previous;  /* local runnable queue */
   LuaScheduledTask *registered_next;
   LuaScheduledTask **registered_link;
   LuaExecutionSlot *slot;  /* active slot or the last native offer */
@@ -92,7 +93,7 @@ struct LuaCarrier {
 };
 
 enum {
-  LUA_SCHEDULER_IDLE_STACKS = 8,
+  LUA_SCHEDULER_IDLE_STACKS = 64,
   LUA_CARRIER_BLOCK = 32,
   LUA_DEFAULT_THREAD_LIMIT = 10000
 };

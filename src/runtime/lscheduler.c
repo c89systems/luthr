@@ -22,7 +22,8 @@ enum {
   SERIAL_SLICE_NS = 10 * 1000 * 1000,
   RETAINED_SERIAL_SLICE_NS = 40 * 1000 * 1000,
   RETAINED_HEAP_BYTES = 128 * 1024,
-  RETAINED_QUEUE_DELAY_NS = 20 * 1000 * 1000,
+  QUEUE_DELAY_NS = 20 * 1000 * 1000,
+  RECENT_BURST = 256,
   RETAINED_QUEUE_LOOKAHEAD = 16,
   NATIVE_SLOT_CHECK_NS = 100 * 1000
 };
@@ -115,22 +116,22 @@ static void changed (LuaScheduler *s) {
   luaX_checksync(pthread_cond_wait(&s->changed, &s->mutex));
 }
 
-static void append (LuaScheduledTask **head, LuaScheduledTask **tail,
-                    LuaScheduledTask *task) {
-  lua_assert(task->next == NULL);
-  if (*tail != NULL) (*tail)->next = task;
-  else *head = task;
-  *tail = task;
+static void appendrun (LuaScheduledTask **head, LuaScheduledTask **tail,
+                       LuaScheduledTask *first, LuaScheduledTask *last) {
+  lua_assert(first->previous == NULL && last->next == NULL);
+  first->previous = *tail;
+  if (*tail != NULL) (*tail)->next = first;
+  else *head = first;
+  *tail = last;
 }
 
 static LuaScheduledTask *take (LuaScheduledTask **head,
-                               LuaScheduledTask **tail) {
-  LuaScheduledTask *task = *head;
-  if (task != NULL) {
-    *head = task->next;
-    if (*head == NULL) *tail = NULL;
-    task->next = NULL;
-  }
+                               LuaScheduledTask **tail, LuaScheduledTask *task) {
+  if (task->previous != NULL) task->previous->next = task->next;
+  else *head = task->next;
+  if (task->next != NULL) task->next->previous = task->previous;
+  else *tail = task->previous;
+  task->previous = task->next = NULL;
   return task;
 }
 
@@ -210,79 +211,83 @@ l_sinline unsigned retainedwork (const LuaScheduledTask *task) {
   return task->ready_live >= RETAINED_HEAP_BYTES;
 }
 
-/* Resume a larger resident graph before opening another working set.
-** The queue owns the samples while tasks are parked. A skipped head keeps
-** its deadline across steals, and resource or pinned heads take precedence. */
-static LuaScheduledTask **preferretained (LuaScheduledTask **link,
-    LuaScheduledTask **previous, LuaCarrier *carrier, int stopped) {
-  LuaScheduledTask *first = *link, *prior = first, *best = first;
-  LuaScheduledTask *before_best = NULL;
+/* A skipped head keeps its deadline across steals and queue changes. */
+static int canbypass (LuaScheduledTask *first) {
+  uint64_t now = monotonicns();
+  if (first->ready_deadline == 0)
+    first->ready_deadline = now + QUEUE_DELAY_NS;
+  return now < first->ready_deadline;
+}
+
+/* Resume a larger resident graph before opening another working set. */
+static LuaScheduledTask *preferretained (LuaScheduledTask *first,
+    LuaCarrier *carrier, int stopped) {
+  LuaScheduledTask *prior = first, *best = first;
   unsigned remaining = RETAINED_QUEUE_LOOKAHEAD;
-  uint64_t now;
   for (; prior->next != NULL && remaining-- != 0; prior = prior->next) {
     LuaScheduledTask *candidate = prior->next;
     if (candidate->ready_live > best->ready_live &&
         runnableon(candidate, carrier, stopped)) {
-      before_best = prior;
       best = candidate;
     }
   }
-  if (best->ready_live - first->ready_live < RETAINED_HEAP_BYTES) return link;
-  now = monotonicns();
-  if (first->ready_deadline == 0)
-    first->ready_deadline = now + RETAINED_QUEUE_DELAY_NS;
-  if (now >= first->ready_deadline) return link;
-  *previous = before_best;
-  return &before_best->next;
+  if (best->ready_live - first->ready_live < RETAINED_HEAP_BYTES) return first;
+  return canbypass(first) ? best : first;
 }
 
 static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
-                                      LuaCarrier *carrier) {
-  LuaScheduledTask **link = &slot->head, *previous = NULL;
+                                      LuaCarrier *carrier, int local) {
+  LuaScheduledTask *task = slot->head, *tail = slot->tail;
   int stopped = luaW_stopped(&carrier->scheduler->global->world);
-  while (*link != NULL) {
-    LuaScheduledTask *task = *link;
-    if (runnableon(task, carrier, stopped)) {
-      if (slot->retained != 0 && task->next != NULL &&
-          task->reason != SC_RESOURCE &&
-          __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
-          !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE)) {
-        link = preferretained(link, &previous, carrier, stopped);
-        task = *link;
-      }
-      *link = task->next;
-      if (slot->tail == task) slot->tail = previous;
-      if (slot->continuation == task) {
-        slot->continuation = NULL;
-        task->turn = TURN_CONTINUATION;
-      }
-      else task->turn = slot->continuation != NULL ? TURN_PEER : TURN_NORMAL;
-      task->next = NULL;
-      slot->count--;
-      slot->retained -= retainedwork(task);
-      if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
-        slot->ordinary_turns++;
-      lua_assert(slot->retained <= slot->count);
-      return task;
-    }
-    previous = task;
-    link = &task->next;
+  /* Finish nested spawns and their handoffs while their stacks are hot.
+  ** Thieves take older branches. Force a FIFO turn even when fresh children
+  ** keep arriving. Pinned and native heads keep their place. */
+  if (local && slot->count > 1 && slot->recent_turns < RECENT_BURST &&
+      slot->continuation == NULL && slot->retained == 0 &&
+      task->root.detached && tail->root.detached &&
+      (tail->dispatches == 0 || tail->reason == SC_RESOURCE) &&
+      !task->native_pending &&
+      __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
+      !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE) &&
+      runnableon(tail, carrier, stopped) && canbypass(task)) {
+    task = tail;
+    slot->recent_turns++;
   }
-  return NULL;
+  else {
+    while (task != NULL && !runnableon(task, carrier, stopped)) task = task->next;
+    if (task == NULL) return NULL;
+    if (slot->retained != 0 && task->next != NULL &&
+        task->reason != SC_RESOURCE &&
+        __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
+        !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))
+      task = preferretained(task, carrier, stopped);
+    slot->recent_turns = 0;
+  }
+  if (slot->continuation == task) {
+    slot->continuation = NULL;
+    task->turn = TURN_CONTINUATION;
+  }
+  else task->turn = slot->continuation != NULL ? TURN_PEER : TURN_NORMAL;
+  slot->count--;
+  slot->retained -= retainedwork(task);
+  if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
+    slot->ordinary_turns++;
+  lua_assert(slot->retained <= slot->count);
+  return take(&slot->head, &slot->tail, task);
 }
 
 /* Broadcast continuations have no carrier affinity or pending native
 ** admission. They share the slot with ordinary work, with a bounded number
 ** of ordinary dispatches between turns when both queues have work. */
 static LuaScheduledTask *takefor (LuaExecutionSlot *slot, LuaCarrier *carrier,
-                                 int *broadcast) {
+                                 int *broadcast, int local) {
   LuaScheduledTask *task = NULL;
   int canbroadcast = slot->broadcast_head != NULL && serving(carrier);
   *broadcast = 0;
   if (!canbroadcast || slot->ordinary_turns < ORDINARY_TURNS)
-    task = takeordinary(slot, carrier);
+    task = takeordinary(slot, carrier, local);
   if (task == NULL && canbroadcast) {
-    task = take(&slot->broadcast_head, &slot->broadcast_tail);
+    task = take(&slot->broadcast_head, &slot->broadcast_tail, slot->broadcast_head);
     task->turn = slot->continuation != NULL ? TURN_PEER : TURN_NORMAL;
     slot->ordinary_turns = 0;
     *broadcast = 1;
@@ -304,11 +309,13 @@ static void enqueue (LuaScheduler *s, LuaScheduledTask *task) {
     ** first FIFO peer, whose dispatch will select the shorter peer slice. */
     lua_assert(task->next == NULL);
     task->next = *link;
+    task->previous = slot->head;
+    if (task->next != NULL) task->next->previous = task;
     *link = task;
     if (task->next == NULL) slot->tail = task;
     slot->continuation = task;
   }
-  else append(&slot->head, &slot->tail, task);
+  else appendrun(&slot->head, &slot->tail, task, task);
   slot->count++;
   slot->retained += retainedwork(task);
   if (task->native_pending)
@@ -336,14 +343,14 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
     luaX_checksync(pthread_mutex_lock(&peer->mutex));
     count = peer->count / 2 + peer->count % 2;
     if (count > 8) count = 8;
-    task = takefor(peer, carrier, &broadcast);
+    task = takefor(peer, carrier, &broadcast, 0);
     /* A stolen broadcast wake runs directly. Keep the remaining broadcast
     ** waiters on their original queue, including across repeated steals. */
     if (task != NULL && !broadcast) {
       while (moved + 1 < count && peer->ordinary_turns < ORDINARY_TURNS) {
-        LuaScheduledTask *extra = takeordinary(peer, carrier);
+        LuaScheduledTask *extra = takeordinary(peer, carrier, 0);
         if (extra == NULL) break;
-        append(&head, &tail, extra);
+        appendrun(&head, &tail, extra, extra);
         moved++;
         retained += retainedwork(extra);
       }
@@ -352,9 +359,7 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
     if (task != NULL) {
       if (head != NULL) {
         luaX_checksync(pthread_mutex_lock(&local->mutex));
-        if (local->tail != NULL) local->tail->next = head;
-        else local->head = head;
-        local->tail = tail;
+        appendrun(&local->head, &local->tail, head, tail);
         local->count += moved;
         local->retained += retained;
         luaX_checksync(pthread_mutex_unlock(&local->mutex));
@@ -384,7 +389,7 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
     if (task != NULL) return task;
   }
   luaX_checksync(pthread_mutex_lock(&local->mutex));
-  task = takefor(local, carrier, &broadcast);
+  task = takefor(local, carrier, &broadcast, 1);
   luaX_checksync(pthread_mutex_unlock(&local->mutex));
   return task != NULL ? task : stealwork(s, index, carrier);
 }
@@ -1385,14 +1390,10 @@ static void publishwakes (LuaScheduler *s, LuaWakeRun *run, int broadcast) {
   LuaScheduledTask *task;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   if (broadcast) {
-    if (slot->broadcast_tail != NULL) slot->broadcast_tail->next = run->head;
-    else slot->broadcast_head = run->head;
-    slot->broadcast_tail = run->tail;
+    appendrun(&slot->broadcast_head, &slot->broadcast_tail, run->head, run->tail);
   }
   else {
-    if (slot->tail != NULL) slot->tail->next = run->head;
-    else slot->head = run->head;
-    slot->tail = run->tail;
+    appendrun(&slot->head, &slot->tail, run->head, run->tail);
     slot->count += run->count;
     slot->retained += run->retained;
   }
@@ -1440,7 +1441,7 @@ LuaWaiter *luaSC_wakewaiters (LuaWaiter *waiter, int closed) {
       /* Flush collisions so stack usage stays bounded at any worker count. */
       if (run->count != 0 && run->slot != slot) publishwakes(s, run, broadcast);
       run->slot = slot;
-      append(&run->head, &run->tail, ready);
+      appendrun(&run->head, &run->tail, ready, ready);
       run->count++;
       run->retained += retainedwork(ready);
       run->native += ready->native_pending != 0;
@@ -2090,7 +2091,9 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   }
   task->scheduler = s;
   task->nargs = nargs;
-  task->home = s->next_home++ % s->config.slots;
+  if (task->root.detached && caller != NULL && caller->poll == poll)
+    task->home = cast(LuaScheduledTask *, caller->context)->home;
+  else task->home = s->next_home++ % s->config.slots;
   task->registered_next = s->tasks;
   task->registered_link = &s->tasks;
   if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
