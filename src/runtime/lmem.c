@@ -331,6 +331,19 @@ void luaM_destroypools (lua_State *L) {
   }
 }
 
+/* Only the cache owner attaches pages. Keep the bit through abandonment and
+** collector borrows: release must still synchronize with the pool before
+** retiring a cache that could have been visible to a reclaimer. */
+static void attachpage (LuaAllocationCache *cache, unsigned pool,
+                        LuaAllocPage *page) {
+  _Static_assert(LUA_ALLOC_TOTAL_POOLS + LUA_ALLOC_USERDATA_BINS <= 64,
+                 "allocation pool mask too small");
+  lua_assert(page->owner == NULL && *cachepage(cache, pool) == NULL);
+  cache->used_pools |= UINT64_C(1) << pool;
+  page->owner = cache;
+  *cachepage(cache, pool) = page;
+}
+
 static void releasecachepage (global_State *g, LuaAllocationCache *cache,
                               unsigned pool) {
   LuaAllocPage **link = cachepage(cache, pool);
@@ -348,13 +361,12 @@ static void releasecachepage (global_State *g, LuaAllocationCache *cache,
 
 void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
   global_State *g = G(L);
-  unsigned i;
-  unsigned end = cache->slot_pages != NULL ? LUA_ALLOC_TOTAL_POOLS
-                                           : LUA_ALLOC_POOLS;
-  for (i = 0; i < end; i++) releasecachepage(g, cache, i);
-  if (udatacache(cache) != NULL && udatapools(g) != NULL)
-    for (i = 0; i < LUA_ALLOC_USERDATA_BINS; i++)
-      releasecachepage(g, cache, LUA_ALLOC_USERDATA_POOL + i);
+  uint64_t pools = cache->used_pools;
+  while (pools != 0) {
+    releasecachepage(g, cache, cast_uint(__builtin_ctzll(pools)));
+    pools &= pools - 1;
+  }
+  cache->used_pools = 0;
 }
 
 static LuaAllocBlock *takeblock (LuaAllocPage *page) {
@@ -959,9 +971,7 @@ static LuaAllocPage *availablepage (lua_State *L, unsigned pool) {
     if (page->available_next != NULL)
       page->available_next->available_previous = poolavailable(g, pool);
     page->available_previous = NULL;
-    lua_assert(page->owner == NULL && *cachepage(cache, pool) == NULL);
-    page->owner = cache;
-    *cachepage(cache, pool) = page;
+    attachpage(cache, pool, page);
   }
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
   return page;
@@ -1066,9 +1076,7 @@ static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
   page->previous = poolpages(g, pool);
   if (page->next != NULL) page->next->previous = &page->next;
   *poolpages(g, pool) = page;
-  lua_assert(*cachepage(cache, pool) == NULL);
-  page->owner = cache;
-  *cachepage(cache, pool) = page;
+  attachpage(cache, pool, page);
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
   return page;
 }

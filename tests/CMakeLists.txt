@@ -373,9 +373,9 @@ set_target_properties(page_ownership_test PROPERTIES C_STANDARD 99)
 target_compile_options(page_ownership_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(page_ownership_test PRIVATE luthr_static)
 target_link_options(page_ownership_test PRIVATE -Wl,--wrap=luaW_heapenter
-  -Wl,--wrap=luaAL_enter
+  -Wl,--wrap=luaAL_enter -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop)
-foreach(case IN ITEMS retained pressure coroutine_cache coroutine_cache_unwind busy_cache
+foreach(case IN ITEMS retained pressure coroutine_cache coroutine_cache_unwind busy_cache sparse_release
     remote_returns growth_handoff growth_epoch assist_rebind boundary credit overlap helpers unwind finite)
   add_test(NAME page_ownership_${case} COMMAND page_ownership_test ${case})
   set_tests_properties(page_ownership_${case} PROPERTIES

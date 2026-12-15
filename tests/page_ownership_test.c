@@ -36,6 +36,14 @@ static LuaExecution *rebind_execution;
 static LuaAllocationCache *rebind_cache;
 static CallInfo *rebind_frame;
 
+static __thread unsigned counting_locks, locks;
+int __real_pthread_mutex_lock(pthread_mutex_t *);
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+  if (counting_locks)
+    locks++;
+  return __real_pthread_mutex_lock(mutex);
+}
+
 void __real_luaW_stop(lua_State *);
 void __wrap_luaW_stop(lua_State *L) {
   if (measured)
@@ -387,6 +395,31 @@ static void remote_returns(lua_State *L) {
   free(test.blocks);
 }
 
+static void sparse_release(lua_State *L) {
+  lua_State *worker = lua_newthread(L);
+  lua_lock(worker);
+  for (int i = 0; i < 2; i++) {
+    void *block;
+    LuaAllocPage *page;
+    locks = 0;
+    counting_locks = 1;
+    luaM_releasecache(worker, &worker->allocation);
+    counting_locks = 0;
+    require(locks == 0);
+    block = luaM_malloc_(worker, 128, 0);
+    page = pageof(block);
+    require(page->owner == &worker->allocation);
+    counting_locks = 1;
+    luaM_releasecache(worker, &worker->allocation);
+    counting_locks = 0;
+    require(locks == 1 && page->owner == NULL);
+    luaM_free_(worker, block, 128);
+    luaM_reclaimpages(worker);
+  }
+  lua_unlock(worker);
+  lua_pop(L, 1);
+}
+
 static void growth_handoff(lua_State *L, int collect) {
   LuaAllocationCache cache = {0};
   LuaExecution execution = {0};
@@ -616,6 +649,8 @@ int main(int argc, char **argv) {
     busy_cache(L, &f);
   else if (strcmp(argv[1], "remote_returns") == 0)
     remote_returns(L);
+  else if (strcmp(argv[1], "sparse_release") == 0)
+    sparse_release(L);
   else if (strcmp(argv[1], "growth_handoff") == 0 ||
            strcmp(argv[1], "growth_epoch") == 0)
     growth_handoff(L, strcmp(argv[1], "growth_epoch") == 0);

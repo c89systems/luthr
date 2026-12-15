@@ -68,6 +68,7 @@ typedef struct LuaAllocationCache {
   void (*returned)(void *);  /* notify an idle slot after a collector borrows it */
   void *context;
   struct LuaAllocPage *pages[LUA_ALLOC_POOLS];
+  uint64_t used_pools;  /* pools attached since the last cache release */
   unsigned char growth[LUA_ALLOC_POOLS];  /* backing-size history survives handoffs */
   uint64_t growth_epoch;  /* a collection invalidates stale capacity demand */
   LuaSlotAllocPages *slot_pages;  /* allocated with a scheduler slot */
