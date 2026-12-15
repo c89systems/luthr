@@ -73,9 +73,9 @@ and `luthr.sort_by`.
 
 Use [`coroutine.spawn` and `coroutine.channel`](docs/cli.md#spawn-and-channels)
 to run independent Lua functions in one VM and pass values between them.
-The source checkout includes Stack Six under `demo/`. Its live scheduler
+The source checkout includes Stack Six under `demo/stack_six/`. Its live scheduler
 panel shows how players waiting on TCP replies share a VM with players that
-are still running. See `demo/README.md` for setup.
+are still running. See `demo/stack_six/README.md` for setup.
 
 ## Embed Luthr
 

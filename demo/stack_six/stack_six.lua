@@ -6,7 +6,7 @@ local usage = [[
 Stack Six | Four falling-block versus matches (146×54 or 148×49 minimum)
 Stats appear below the boards at 146×54 or alongside them at 172×49.
 
-Usage: {luthr | lua} demo/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
+Usage: {luthr | lua} demo/stack_six/stack_six.lua [--seed N] [--latency-ms N] [--tick-ms N]
 
   --seed N        Seed piece bags, player decisions, and stall targets (default: 42)
   --latency-ms N  Set the maximum random stall duration (default: 10000, 0 disables)
