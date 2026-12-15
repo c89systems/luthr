@@ -12,7 +12,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { SC_READY, SC_CONTINUE, SC_RESOURCE, SC_DONE };
+enum { SC_READY, SC_CHILD, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
@@ -242,13 +242,12 @@ static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
                                       LuaCarrier *carrier, int local) {
   LuaScheduledTask *task = slot->head, *tail = slot->tail;
   int stopped = luaW_stopped(&carrier->scheduler->global->world);
-  /* Finish nested spawns and their handoffs while their stacks are hot.
+  /* Finish nested work and resource handoffs while their stacks are hot.
   ** Thieves take older branches. Force a FIFO turn even when fresh children
   ** keep arriving. Pinned and native heads keep their place. */
   if (local && slot->count > 1 && slot->recent_turns < RECENT_BURST &&
       slot->continuation == NULL && slot->retained == 0 &&
-      task->root.detached && tail->root.detached &&
-      (tail->dispatches == 0 || tail->reason == SC_RESOURCE) &&
+      (tail->reason == SC_CHILD || tail->reason == SC_RESOURCE) &&
       !task->native_pending &&
       __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
       !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE) &&
@@ -354,7 +353,7 @@ static void enqueuechild (LuaScheduler *s, LuaScheduledTask *task) {
 }
 
 /* Exchange at most eight queued tasks with a peer, rotating the first peer.
-** Never hold two local-queue mutexes together. Detached batches remain rooted
+** Never hold two local-queue mutexes together. Queued batches remain rooted
 ** by the engine's admitted task registry. */
 static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
                                     LuaCarrier *carrier, int idle) {
@@ -362,7 +361,7 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
   LuaScheduledTask *task;
   unsigned i;
   for (i = 0; i < s->config.slots; i++) {
-    unsigned peer_index = (carrier->steal_cursor + i) % s->config.slots;
+    unsigned peer_index = (local->steal_cursor + i) % s->config.slots;
     LuaExecutionSlot *peer = &s->slots[peer_index];
     LuaScheduledTask *head = NULL, *tail = NULL;
     unsigned count, moved = 0, retained = 0;
@@ -392,7 +391,7 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
         local->retained += retained;
         luaX_checksync(pthread_mutex_unlock(&local->mutex));
       }
-      carrier->steal_cursor = (peer_index + 1) % s->config.slots;
+      local->steal_cursor = (peer_index + 1) % s->config.slots;
       return task;
     }
   }
@@ -401,7 +400,8 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
 
 /* Periodically prefer peer work even when the local queue stays nonempty.
 ** A yielding local workload must not monopolize the available carriers while
-** eligible work waits on a busy peer. The counter and cursor are carrier-local.
+** eligible work waits on a busy peer. The slot keeps its position across
+** carrier changes, including native calls and managed reentry.
 ** Like Go's periodic global-queue check, this bounds a local scheduling burst
 ** without adding an engine-wide transaction to ordinary dispatch. */
 static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
@@ -411,8 +411,8 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
   int broadcast;
   enum { LOCAL_DISPATCH_BURST = 61 };
   if (s->config.slots > 1 &&
-      ++carrier->local_dispatches == LOCAL_DISPATCH_BURST) {
-    carrier->local_dispatches = 0;
+      ++local->local_dispatches == LOCAL_DISPATCH_BURST) {
+    local->local_dispatches = 0;
     task = stealwork(s, index, carrier, 0);
     if (task != NULL) return task;
   }
@@ -2117,7 +2117,7 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   LuaFiberStack stack = {0};
   LuaExecution *execution;
   LuaExecution *caller = luaQ_current();
-  int status;
+  int status, locked;
   if (!s->ready || task->scheduler != NULL || s->global != G(L) ||
       (caller != NULL && ((!task->root.detached && !task->root.joined) ||
                           caller->scheduler != s)) ||
@@ -2146,43 +2146,46 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     luaCT_unmap(luaCT_release(&task->fiber));
     return status;
   }
-  if (task->root.detached) {
-    task->scheduler = s;
-    task->nargs = nargs;
-    __atomic_fetch_add(&s->submitted, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&s->detached, 1, __ATOMIC_SEQ_CST);
-    if (caller != NULL && caller->poll == poll) {
-      task->home = cast(LuaScheduledTask *, caller->context)->home;
-      enqueuechild(s, task);
-    }
-    else {
-      lock(s);
-      task->home = s->next_home++ % s->config.slots;
-      enqueue(s, task);
-      unlock(s);
-    }
-    return LUA_OK;
+  /* Work created on a processor starts there. External submissions have
+  ** no processor and enter the queues in round-robin order. */
+  if (caller != NULL && caller->poll == poll && caller->allocation_cache != NULL) {
+    LuaExecutionSlot *slot = cast(LuaScheduledTask *, caller->context)->slot;
+    lua_assert(!task->root.cli_group && caller->allocation_cache == &slot->allocation);
+    task->home = cast_uint(slot - s->slots);
+    task->reason = SC_CHILD;
   }
-  lock(s);
-  /* Failure publication and enqueue share this admission boundary. */
-  if (task->root.cli_group &&
-      __atomic_load_n(&s->cli_failure, __ATOMIC_RELAXED) != NULL) {
-    unlock(s);
-    luaTK_unadmit(&task->root);
-    luaCT_unmap(luaCT_release(&task->fiber));
-    return ECANCELED;
+  /* Register completion ownership before publishing runnable work. */
+  locked = task->reason != SC_CHILD || !task->root.detached;
+  if (locked) lock(s);
+  if (task->root.detached)
+    __atomic_fetch_add(&s->detached, 1, __ATOMIC_SEQ_CST);
+  else {
+    /* Failure publication and enqueue share this admission boundary. */
+    if (task->root.cli_group &&
+        __atomic_load_n(&s->cli_failure, __ATOMIC_RELAXED) != NULL) {
+      unlock(s);
+      luaTK_unadmit(&task->root);
+      luaCT_unmap(luaCT_release(&task->fiber));
+      return ECANCELED;
+    }
+    task->registered_next = s->tasks;
+    task->registered_link = &s->tasks;
+    if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
+    s->tasks = task;
   }
   task->scheduler = s;
   task->nargs = nargs;
-  task->home = s->next_home++ % s->config.slots;
-  task->registered_next = s->tasks;
-  task->registered_link = &s->tasks;
-  if (s->tasks != NULL) s->tasks->registered_link = &task->registered_next;
-  s->tasks = task;
   __atomic_fetch_add(&s->submitted, 1, __ATOMIC_RELAXED);
-  enqueue(s, task);
-  notify(s);
-  unlock(s);
+  if (task->reason == SC_CHILD) {
+    if (locked) unlock(s);
+    enqueuechild(s, task);
+  }
+  else {
+    task->home = s->next_home++ % s->config.slots;
+    enqueue(s, task);
+    notify(s);
+    unlock(s);
+  }
   return LUA_OK;
 }
 

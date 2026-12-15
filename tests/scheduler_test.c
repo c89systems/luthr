@@ -3254,6 +3254,37 @@ static int spawn_record(lua_State *L) {
   return 1;
 }
 
+static int join_children(lua_State *L) {
+  LuaWorker children[2] = {0};
+  for (int i = 0; i < 2; i++) {
+    children[i].thread = lua_newthread(L);
+    LuaWorldScope scope = luaW_suspendapi();
+    require(luaL_loadstring(children[i].thread,
+                            i == 0 ? "order = order*10+1; return 1"
+                                   : "order = order*10+2; return 1") == LUA_OK);
+    luaW_restoreapi(scope);
+  }
+  luaSC_runworkers(L, &fixture->scheduler, children, 2, NULL);
+  return 0;
+}
+
+static void local_children(struct fixture *f) {
+  init(f, 1);
+  f->scheduler.config.quantum_polls = 0;
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "join_children", join_children);
+  /* The host task holds the only processor until the join. The two newer
+   * children get the same local order as the earlier detached child. */
+  submit(f, 0,
+         "order=0; local done=coroutine.channel(1); "
+         "coroutine.spawn(function() order=order*10+3; done:send(true) end); "
+         "join_children(); done:recv(); return order",
+         0);
+  require(collect(f, 0, LUA_OK) == 213);
+  require(f->scheduler.submitted == 4 && luaSC_spawns(&f->scheduler) == 0);
+  finish(f);
+}
+
 static void local_spawn_cache(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
@@ -4750,6 +4781,8 @@ int main(int argc, char **argv) {
     idle_notifications(f);
   else if (strcmp(argv[1], "local_spawn_cache") == 0)
     local_spawn_cache(f);
+  else if (strcmp(argv[1], "local_children") == 0)
+    local_children(f);
   else if (strcmp(argv[1], "native_recall_after_idle") == 0)
     native_recall_after_idle(f);
   else if (strcmp(argv[1], "standby_carriers") == 0)

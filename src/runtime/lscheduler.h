@@ -30,6 +30,7 @@ struct LuaExecutionSlot {
   LuaScheduledTask *head, *tail;
   unsigned count, retained;  /* retained counts queued tasks with large heaps */
   unsigned recent_turns;  /* local dispatches bypassing the oldest peer */
+  unsigned local_dispatches, steal_cursor;  /* slot owner only */
   LuaScheduledTask *idle_spawns;  /* guarded stack and record, slot owner only */
   unsigned idle_spawn_count;
   LuaAllocationCache allocation;
@@ -91,7 +92,6 @@ struct LuaCarrier {
   LuaCarrier **idle_link;
   int standby;
   unsigned index, cursor;
-  unsigned local_dispatches, steal_cursor;  /* carrier-local fairness state */
 };
 
 enum {
