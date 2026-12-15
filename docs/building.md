@@ -138,6 +138,7 @@ make benchmark-parallel
 make benchmark-scheduler
 make benchmark-gc
 make benchmark-scale
+make benchmark-skynet SKYNET_LEAVES=10000
 make test CONFIG=release
 ```
 
@@ -156,6 +157,10 @@ work, completion latency, carrier limits and allocator/RSS observations.
 Drivers validate results and retain raw samples and summaries under
 `benchmarks/` inside the build directory. Interpret results with the recorded
 affinity, CPU quota, and configuration.
+
+`make benchmark-skynet` runs the headless Skynet benchmark in `demo/skynet/`
+on native Linux. The full workload schedules 1,111,111 tasks. Start with
+10,000 leaves to check resource usage. Go, .NET and Rust are opt-in comparisons.
 
 `make benchmark-scale` sweeps Lua slots up to the process's detected CPU capacity
 with fixed work per trial. It reports the smallest width within 5% of the fastest

@@ -434,6 +434,23 @@ endif()
 target_include_directories(compat_fixture PRIVATE "${reference_dir}")
 target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
 
+set(skynet_dir "${PROJECT_SOURCE_DIR}/demo/skynet")
+foreach(case IN ITEMS "1;10;0" "100;10;4950" "1000;2;499500" "10000;10;49995000")
+  list(GET case 0 leaves)
+  list(GET case 1 batch)
+  list(GET case 2 expected)
+  add_test(NAME skynet_${leaves} COMMAND ${cli_test_target} -W --max-threads 2
+    "${skynet_dir}/luthr/skynet.lua" ${leaves} 1 ${batch} "$<TARGET_FILE:compat_fixture>")
+  set_tests_properties(skynet_${leaves} PROPERTIES LABELS "runtime;benchmark;parallel"
+    PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
+endforeach()
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_custom_target(benchmark_skynet
+    COMMAND bash "${skynet_dir}/run.sh" "$<TARGET_FILE:luthr>"
+      "$<TARGET_FILE:compat_fixture>" "${PROJECT_BINARY_DIR}/benchmarks/skynet"
+    DEPENDS luthr compat_fixture VERBATIM USES_TERMINAL)
+endif()
+
 set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
 luthr_extract_reference("${suite_archive}" "${suite_digest}" "${CMAKE_CURRENT_BINARY_DIR}/official-source")
 set(suite_modules "${CMAKE_CURRENT_BINARY_DIR}/official-libs")
