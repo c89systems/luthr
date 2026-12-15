@@ -27,6 +27,7 @@ struct luthr_lua_scheduler {
   unsigned handles;
   unsigned registrations;
   int completion[2];
+  int notice_pending;
   struct luthr_capacity capacity;
 };
 struct luthr_lua_task {
@@ -97,6 +98,9 @@ static void completed(void *context) {
   uint64_t notice = 1;
 #endif
   ssize_t count;
+  /* Publish every outcome, including those covered by a pending write. */
+  if (__atomic_exchange_n(&scheduler->notice_pending, 1, __ATOMIC_RELEASE))
+    return;
   do {
     count = write(scheduler->completion[1], &notice, sizeof(notice));
   } while (count < 0 && errno == EINTR);
@@ -283,14 +287,17 @@ luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler) {
     count = read(scheduler->completion[0], &notices, sizeof(notices));
 #if defined(__APPLE__)
   } while (count > 0 || (count < 0 && errno == EINTR));
-  return count < 0 && errno == EAGAIN ? LUTHR_LUA_RUNTIME_OK
-                                      : LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+  if (count >= 0 || errno != EAGAIN)
+    return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
 #else
   } while (count < 0 && errno == EINTR);
-  return count == sizeof(notices) || (count < 0 && errno == EAGAIN)
-             ? LUTHR_LUA_RUNTIME_OK
-             : LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+  if (count != sizeof(notices) && !(count < 0 && errno == EAGAIN))
+    return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
 #endif
+  /* Rearm after reading. Earlier completions are visible to the caller's
+   * following poll, later ones must arrange another descriptor wake. */
+  __atomic_exchange_n(&scheduler->notice_pending, 0, __ATOMIC_ACQ_REL);
+  return LUTHR_LUA_RUNTIME_OK;
 }
 luthr_lua_runtime_status
 luthr_lua_scheduler_shutdown(luthr_lua_scheduler *scheduler) {

@@ -564,8 +564,11 @@ static void scheduler_replacement(struct fixture *f) {
 static void detached_counts(struct fixture *f) {
   const struct timespec interval = {0, 1000000};
   luthr_lua_scheduler_stats stats;
+  struct pollfd descriptor;
   unsigned pass, attempt;
   init(f, 0);
+  descriptor.fd = luthr_lua_scheduler_fd(f->scheduler);
+  descriptor.events = POLLIN;
   for (pass = 0; pass < 2; pass++) {
     execute(f, "local ready, gate = coroutine.channel(), coroutine.channel() "
                "release_gate = gate "
@@ -597,6 +600,10 @@ static void detached_counts(struct fixture *f) {
       if (stats.tasks == previous)
         nanosleep(&interval, NULL);
     }
+    /* Each burst wakes the host, including the first one after a drain. */
+    require(poll(&descriptor, 1, 0) == 1 && (descriptor.revents & POLLIN));
+    require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+    require(poll(&descriptor, 1, 0) == 0);
   }
   finish(f);
 }
