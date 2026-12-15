@@ -445,6 +445,11 @@ foreach(case IN ITEMS "1;10;0" "100;10;4950" "1000;2;499500" "10000;10;49995000"
     PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
 endforeach()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+    add_test(NAME skynet_python3
+      COMMAND "${Python3_EXECUTABLE}" -E -s -B "${skynet_dir}/python3/test_skynet.py")
+    set_tests_properties(skynet_python3 PROPERTIES LABELS "benchmark" TIMEOUT 60)
+  endif()
   add_custom_target(benchmark_skynet
     COMMAND bash "${skynet_dir}/run.sh" "$<TARGET_FILE:luthr>"
       "$<TARGET_FILE:compat_fixture>" "${PROJECT_BINARY_DIR}/benchmarks/skynet"

@@ -43,8 +43,8 @@ for width in "${widths[@]}"; do
 done
 for runtime in "${runtimes[@]}"; do
     case $runtime in
-        luthr|go|dotnet|rust) ;;
-        *) fail "unknown runtime $runtime (use luthr, go, dotnet or rust)" ;;
+        luthr|go|dotnet|rust|python3) ;;
+        *) fail "unknown runtime $runtime (use luthr, go, dotnet, rust or python3)" ;;
     esac
     [[ ! -v seen[$runtime] ]] || fail "duplicate runtime $runtime"
     seen[$runtime]=1
@@ -64,7 +64,7 @@ export CARGO_HOME="$out/cargo"
     echo "warmup_leaves=1000 timeout_s=$limit"
     if git rev-parse --verify HEAD 2>/dev/null; then git status --short; fi
     sha256sum "$luthr" "$clock" run.sh luthr/skynet.lua go/main.go dotnet/Program.cs \
-        dotnet/Skynet.csproj rust/src/main.rs rust/Cargo.toml rust/Cargo.lock
+        dotnet/Skynet.csproj rust/src/main.rs rust/Cargo.toml rust/Cargo.lock python3/skynet.py
     for runtime in "${runtimes[@]}"; do
         case $runtime in
             luthr) "$luthr" -v ;;
@@ -78,6 +78,13 @@ export CARGO_HOME="$out/cargo"
                 rustc --version
                 cargo build --locked --release --jobs 1 --manifest-path rust/Cargo.toml \
                     --target-dir "$out/rust" ;;
+            python3)
+                command -v python3 >/dev/null || fail "missing python3 (need 3.11+)"
+                python3 -I -B -c 'import sys
+if sys.version_info < (3, 11):
+    sys.exit("Skynet requires Python 3.11+ for asyncio.TaskGroup")
+print(sys.implementation.name, sys.version)
+print("asyncio_event_loops=1")' ;;
         esac
     done
 } | tee "$run/environment.txt"
@@ -99,6 +106,7 @@ for width in "${widths[@]}"; do
                 go) cmd=("$out/skynet-go" "${args[@]}") ;;
                 dotnet) cmd=(dotnet "$out/dotnet/bin/Skynet/release/Skynet.dll" "${args[@]}") ;;
                 rust) cmd=("$out/rust/release/skynet" "${args[@]}") ;;
+                python3) cmd=(python3 -I -B python3/skynet.py "${args[@]}") ;;
             esac
             base="$run/$runtime-$width-$sample"
             status=0

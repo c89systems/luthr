@@ -5,19 +5,19 @@ one and two CPUs on the same host.
 
 ```sh
 make benchmark-skynet SKYNET_LEAVES=10000 SKYNET_SLOTS='1 2'
-make benchmark-skynet SKYNET_RUNTIMES='luthr go dotnet rust'
+make benchmark-skynet SKYNET_RUNTIMES='luthr go dotnet rust python3'
 ```
 
 The first command needs Luthr's build prerequisites, Bash, GNU time at
 `/usr/bin/time`, GNU timeout and taskset. The second runs the full million
-leaves with optional Go (1.22+), .NET 10 SDK and stable Rust/Cargo. Cargo
-fetches the locked Tokio and Flume dependencies on the first run. Only
-selected runtimes build. These tools are independent of normal Luthr builds.
+leaves with optional Go (1.22+), .NET 10 SDK, stable Rust/Cargo and
+Python 3.11+ (standard library only). Cargo fetches the locked Tokio and
+Flume dependencies on the first run. Only selected runtimes build.
 
 | Make variable | Default | Meaning |
 | --- | --- | --- |
-| `SKYNET_RUNTIMES` | `luthr` | Space-separated selection from `luthr go dotnet rust` |
-| `SKYNET_SLOTS` | Luthr startup slots | Space-separated scheduler widths, each pinned to the first N allowed logical CPUs |
+| `SKYNET_RUNTIMES` | `luthr` | Space-separated selection from `luthr go dotnet rust python3` |
+| `SKYNET_SLOTS` | Luthr startup slots | Space-separated CPU budgets, each pinned to the first N allowed logical CPUs |
 | `SKYNET_LEAVES` | `1000000` | Power of ten from 1 through 1,000,000 |
 | `SKYNET_BATCH` | `10` | Children launched together at the root, one of 1, 2, 5 or 10 |
 | `SKYNET_SAMPLES` | `3` | Fresh processes per runtime and width |
@@ -39,11 +39,17 @@ At one million leaves the values are 1,111,111 and 499,999,500,000.
 | Go | goroutines | unbuffered channel | `GOMAXPROCS` |
 | .NET 10 | `Task.Run` | `Channel.CreateBounded<long>(0)` | ThreadPool min/max worker threads |
 | Rust | Tokio multi-thread runtime | `flume::bounded(0)` with async send/receive | Tokio worker threads |
+| Python 3 | `asyncio.TaskGroup.create_task` | Single-receiver channel with a future per blocked sender | One event loop at every CPU budget |
 
 A width sets the compute budget. Runtime helper threads, GC and scheduling
 policies can differ. The CPU mask applies to the whole process. On hosts
 with SMT or CPU quotas Luthr may expose fewer slots. The sample fails if
 the requested count cannot be verified.
+
+Python checks the process CPU mask. Increasing the mask leaves the event
+loop single-threaded. A sender hands its value directly to a waiting
+receiver or waits for the receiver to acknowledge it. Python's
+`asyncio.Queue(0)` would allow unbounded buffering.
 
 ## Memory pressure
 
@@ -57,7 +63,7 @@ schedules the same number of tasks and checks the same sum, but changes
 peak concurrency. Compare only rows with matching root batch sizes.
 
 ```sh
-make benchmark-skynet SKYNET_RUNTIMES='luthr go dotnet rust' SKYNET_BATCH=2 SKYNET_SLOTS='1 2'
+make benchmark-skynet SKYNET_RUNTIMES='luthr go dotnet rust python3' SKYNET_BATCH=2 SKYNET_SLOTS='1 2'
 ```
 
 ## Timing and results
@@ -85,6 +91,28 @@ and a median workload time only when all samples passed.
   reply, nonzero exit or timeout fails the benchmark after the remaining
   samples finish. Failed rows have no workload timing or throughput.
 
+## Python 3 comparison
+
+```sh
+make benchmark-skynet SKYNET_RUNTIMES='luthr python3' SKYNET_SLOTS='1 8'
+```
+
+[Paired samples](python3/samples.tsv) from 2026-12-15 on an eight-CPU Linux
+AMD EPYC-Rome-v5 guest used Luthr Release at `098b7f6` and CPython 3.14.4 with the
+GIL enabled. All 12 standard Skynet 1M runs returned 499,999,500,000.
+Each row reports medians over three fresh processes.
+
+| CPUs allowed | Runtime | Workload seconds | Peak RSS (MiB) |
+| ---: | --- | ---: | ---: |
+| 1 | Luthr | 11.176 | 269 |
+| 1 | Python 3 | 11.235 | 1,768 |
+| 8 | Luthr | 19.813 | 946 |
+| 8 | Python 3 | 10.962 | 1,768 |
+
+The one-CPU times overlapped. With eight CPUs available, Python's single
+event loop finished sooner in every pair. Luthr used less peak memory in
+every pair. These runs used a later Luthr runtime than the first measurements
+below.
 
 ## First measurements
 
