@@ -951,9 +951,8 @@ LUAI_FUNC TStatus luaE_resetthread (lua_State *L, TStatus status);
 LUAI_FUNC lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed,
                                     size_t budget);
 /* State ownership and a protected allocation boundary are required.
-** A nonzero entry names a function on the parent's stack. */
-LUAI_FUNC lua_State *luaE_newthread (lua_State *L, int collector,
-                                     ptrdiff_t entry);
+** Copy 'entries' values starting at argument one into the fresh frame. */
+LUAI_FUNC lua_State *luaE_newthread (lua_State *L, int collector, int entries);
 
 
 #endif

@@ -17,6 +17,25 @@ local function channels()
     ok, value = coroutine.resume(ordinary, 42)
     assert(ok and value == 42 and coroutine.status(ordinary) == "dead")
 
+    -- Check the initial frame on both sides of the base stack capacity.
+    -- Keep the arguments live through a collection using only the child.
+    local function inspect_args(gate, reply, ...)
+        gate:recv()
+        reply:send(table.pack(...))
+    end
+    for _, n in ipairs({0, 1, 17, 18, 36, 37, 38, 256, 4096}) do
+        local gate, reply = channel(), channel()
+        local args = {}
+        for i = 1, n - 1 do args[i] = {i} end
+        spawn(inspect_args, gate, reply, table.unpack(args, 1, n))
+        args = nil
+        collectgarbage("collect")
+        gate:send(true)
+        local received = reply:recv()
+        assert(received.n == n and received[n] == nil)
+        for i = 1, n - 1 do assert(received[i][1] == i) end
+    end
+
     assert(not pcall(channel, -1))
     assert(not pcall(channel, 65536))
     local accepted, err = pcall(channel, 32767)

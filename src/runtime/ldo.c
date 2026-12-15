@@ -490,6 +490,18 @@ int luaD_reallocstack (lua_State *L, int newsize, int raiseerror) {
   return resizestack(L, L, newsize, raiseerror);
 }
 
+static int growthsize (int size, int needed) {
+  int grown = size + (size >> 1);
+  if (grown > MAXSTACK) grown = MAXSTACK;
+  return needed > grown ? needed : grown;
+}
+
+/* Size a new frame as if lua_checkstack had grown its basic stack. */
+int luaD_initialstack (lua_State *L, int entries) {
+  if (entries >= MAXSTACK) luaG_runerror(L, "stack overflow");
+  return growthsize(BASIC_STACK_SIZE, entries + 1);
+}
+
 
 /*
 ** Try to grow the stack by at least 'n' elements. When 'raiseerror'
@@ -507,12 +519,8 @@ int luaD_growstack (lua_State *L, int n, int raiseerror) {
     return 0;  /* if not 'raiseerror', just signal it */
   }
   else if (n < MAXSTACK) {  /* avoids arithmetic overflows */
-    int newsize = size + (size >> 1);  /* tentative new size (size * 1.5) */
     int needed = cast_int(L->top.p - L->stack.p) + n;
-    if (newsize > MAXSTACK)  /* cannot cross the limit */
-      newsize = MAXSTACK;
-    if (newsize < needed)  /* but must respect what was asked for */
-      newsize = needed;
+    int newsize = growthsize(size, needed);
     if (l_likely(newsize <= MAXSTACK))
       return luaD_reallocstack(L, newsize, raiseerror);
   }

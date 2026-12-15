@@ -304,19 +304,23 @@ static void resetCI (lua_State *L) {
 }
 
 
-static void stack_init (lua_State *L1, lua_State *L) {
+static void stack_init (lua_State *L1, lua_State *L, int entries) {
   int i;
+  int size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
+                                            : luaD_initialstack(L, entries);
   /* initialize stack array */
   L1->stack.p = cast(StkId, luaM_allocstack(L,
-    (BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(StackValue), 1));
+    (size + EXTRA_STACK) * sizeof(StackValue), 1));
   if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
   L1->tbclist.p = L1->stack.p;
-  for (i = 0; i < BASIC_STACK_SIZE + EXTRA_STACK; i++)
+  for (i = 0; i < size + EXTRA_STACK; i++)
     setnilvalue2s(L1->stack.p + i);  /* erase new stack */
-  L1->stack_last.p = L1->stack.p + BASIC_STACK_SIZE;
+  L1->stack_last.p = L1->stack.p + size;
+  if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
   /* initialize first ci */
   resetCI(L1);
   L1->top.p = L1->stack.p + 1;  /* +1 for 'function' entry */
+  if (entries > LUA_MINSTACK) L1->ci->top.p = L1->top.p + entries;
 }
 
 
@@ -359,7 +363,7 @@ static void init_registry (lua_State *L, global_State *g) {
 static void f_luaopen (lua_State *L, void *ud) {
   global_State *g = G(L);
   UNUSED(ud);
-  stack_init(L, L);  /* init stack */
+  stack_init(L, L, 0);  /* init stack */
   init_registry(L, g);
   luaS_init(L);
   luaX_init(L);
@@ -559,13 +563,13 @@ static void close_state (lua_State *L, int owns_gate) {
 
 typedef struct NewThread {
   lua_State *thread;
-  ptrdiff_t entry;
+  int entries;
 } NewThread;
 
 static void buildthread (lua_State *L, void *context) {
   NewThread *build = cast(NewThread *, context);
   lua_State *thread = build->thread;
-  if (build->entry == 0) luaW_register(thread);
+  if (build->entries == 0) luaW_register(thread);
   if (thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
@@ -580,16 +584,16 @@ static void buildthread (lua_State *L, void *context) {
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
   luai_userstatethread(L, thread);
-  stack_init(thread, L);
-  if (build->entry != 0) {
-    StkId function = restorestack(L, build->entry);
-    luaC_tracevalue(L, s2v(function));
-    setobjs2s(thread, thread->top.p, function);
+  stack_init(thread, L, build->entries);
+  for (int i = 1; i <= build->entries; i++) {
+    StkId source = L->ci->func.p + i;
+    if (iscollectable(s2v(source))) luaC_tracevalue(L, s2v(source));
+    setobjs2s(thread, thread->top.p, source);
     thread->top.p++;
   }
 }
 
-lua_State *luaE_newthread (lua_State *L, int collector, ptrdiff_t entry) {
+lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
   global_State *g = G(L);
   GCObject *o;
   lua_State *L1;
@@ -599,14 +603,18 @@ lua_State *luaE_newthread (lua_State *L, int collector, ptrdiff_t entry) {
   luaC_checkGC(L);
   /* Promotion may wait for a weak cutoff. Do it while the parent is the
   ** only stack involved, before reserving the child's unadmitted gate. */
-  if (entry != 0) luaA_sharevalue(L, s2v(restorestack(L, entry)));
+  lua_assert(entries >= 0 && entries <= L->top.p - (L->ci->func.p + 1));
+  for (int i = 1; i <= entries; i++) {
+    StkId source = L->ci->func.p + i;
+    if (iscollectable(s2v(source))) luaA_sharevalue(L, s2v(source));
+  }
   /* create new thread */
   o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(LX), offsetof(LX, l));
   L1 = gco2th(o);
   /* anchor it on L stack */
   setthvalue2s(L, L->top.p, L1);
   api_incr_top(L);
-  preinit_thread(L1, g, entry != 0);
+  preinit_thread(L1, g, entries != 0);
   /* No safepoint has exposed this fresh gate. Retain it while stack allocation
   ** can park the parent, so a concurrent scanner cannot read partial bounds.
   ** The parent supplies participation; the child must not add an active entry
@@ -617,7 +625,7 @@ lua_State *luaE_newthread (lua_State *L, int collector, ptrdiff_t entry) {
   ** stack allocation can expose this context to a concurrent scanner. */
   L1->participation.collector = collector;
   build.thread = L1;
-  build.entry = entry;
+  build.entries = entries;
   status = luaD_rawrunprotected(L, buildthread, &build);
   if (status != LUA_OK && collector) {
     luaX_checksync(pthread_mutex_lock(&g->world.mutex));

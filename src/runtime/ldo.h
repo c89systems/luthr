@@ -185,6 +185,7 @@ LUAI_FUNC void luaD_rebindexecution (LuaExecution *execution);
 LUAI_FUNC void luaD_releaseoperations (lua_State *L);
 LUAI_FUNC int luaD_canselfclose (lua_State *L);
 LUAI_FUNC int luaD_growstack (lua_State *L, int n, int raiseerror);
+LUAI_FUNC int luaD_initialstack (lua_State *L, int entries);
 /* Caller owns the stack. This checks capacity and free frames without parking. */
 LUAI_FUNC int luaD_cantrimstack (lua_State *L);
 LUAI_FUNC void luaD_shrinkstack (lua_State *L, lua_State *owner);

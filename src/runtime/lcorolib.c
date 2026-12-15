@@ -270,7 +270,7 @@ int luaB_cocreate (lua_State *L) {
     lua_unlock(L);
     return luaL_typeerror(L, 1, "function");
   }
-  luaE_newthread(L, 0, savestack(L, function));
+  luaE_newthread(L, 0, 1);
   lua_unlock(L);
   return 1;
 }
@@ -298,15 +298,16 @@ static int cospawn (lua_State *L) {
     lua_remove(L, 1);
   }
   else luaL_checktype(L, 1, LUA_TFUNCTION);
-  count = lua_gettop(L);
-  child = lua_newthread(L);
-  lua_insert(L, 1);  /* Keep the new coroutine rooted during admission. */
+  lua_lock(L);
+  count = cast_int(L->top.p - (L->ci->func.p + 1));
+  api_checkpop(L, count);
+  child = luaE_newthread(L, 0, count);
+  /* The child now holds the arguments. Keep it rooted through admission. */
+  setobjs2s(L, L->ci->func.p + 1, L->top.p - 1);
+  L->top.p -= count;
+  lua_unlock(L);
   scope = luaW_suspendapi();
-  if (lua_checkstack(child, count)) {
-    lua_xmove(L, child, count);
-    status = luaSP_spawn(L, child, count - 1, linger);
-  }
-  else status = ENOMEM;
+  status = luaSP_spawn(L, child, count - 1, linger);
   luaW_restoreapi(scope);
   if (status == ENOMEM)
     return luaL_error(L, "cannot allocate spawned coroutine");
