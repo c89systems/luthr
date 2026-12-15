@@ -575,8 +575,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
 }
 
 void luaQ_takewaiter (LuaWaiter *waiter) {
-  lua_assert(waiter->link != NULL && waiter->queue != NULL &&
-             waiter->execution != NULL);
+  lua_assert(waiter->link != NULL && waiter->execution != NULL);
   unlinkwaiter(waiter);
 }
 

@@ -370,6 +370,7 @@ l_sinline unsigned luaH_cachedborder (lua_State *L, Table *table, int nometa) {
 }
 
 LUAI_FUNC LuaTableWriter *luaH_claimwriter (lua_State *, Table *, const void *, uint64_t);
+LUAI_FUNC LuaTableWriter *luaH_borrowlayout (lua_State *, Table *, const void *, uint64_t);
 LUAI_FUNC int luaH_beginsplit (Table *, LuaTableWriter *, Value *, uint64_t);
 LUAI_FUNC void luaH_releasewriter (lua_State *, Table *, LuaTableWriter *);
 /* One grants admission, zero rejects the layout, and minus one means busy. */

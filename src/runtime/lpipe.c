@@ -44,10 +44,9 @@ typedef struct Access {
 
 /* Object and metadata ownership precede the physical transport mutex. No Lua
 ** API, allocation or scheduler park runs while that mutex remains acquired. */
-static Pipe *enter (lua_State *L, Access *access) {
+static Pipe *enterlocked (lua_State *L, Access *access) {
   Table *pipe, *channel;
   Udata *owner;
-  lua_lock(L);
   if (L->top.p <= L->ci->func.p + 1 ||
       !ttisfulluserdata(s2v(L->ci->func.p + 1))) {
     lua_unlock(L);
@@ -77,6 +76,11 @@ static Pipe *enter (lua_State *L, Access *access) {
   if (access->pipe->ready)
     luaX_checksync(pthread_mutex_lock(&access->pipe->mutex));
   return access->pipe;
+}
+
+static Pipe *enter (lua_State *L, Access *access) {
+  lua_lock(L);
+  return enterlocked(L, access);
 }
 
 static void releasewaitroots (lua_State *L, Access *access) {
@@ -124,7 +128,7 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   Pipe *pipe = access->pipe;
   LuaWorldScope scope;
   int sending = waiting == &pipe->sending;
-  int result = WAIT_CHANGED;
+  int result = WAIT_CHANGED, retired = 0;
   (*waiting)++;
   luaA_end(L, &access->object);
   if (access->roots == 0) {
@@ -173,29 +177,35 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
     }
   }
   (*waiting)--;
-  /* The active call keeps the mutex alive until this decrement. A drained
-  ** close needs no object access on return. Leave the last retirement of
-  ** a finalizing pipe to retire(), which holds the object gate as well. */
-  if (result == WAIT_CHANGED && !sending && pipe->closed && pipe->count == 0 &&
-      !pipe->finalizing) {
+  /* A delivered scalar already belongs to this receiver. Neither it nor a
+  ** drained close needs another transport lookup. Only retire() may destroy
+  ** the mutex of a finalizing pipe, under the object gate. */
+  if (!pipe->finalizing && (result == WAIT_DELIVERED ||
+      (result == WAIT_CHANGED && !sending && pipe->closed && pipe->count == 0))) {
     lua_assert(pipe->calls != 0);
     pipe->calls--;
-    result = WAIT_EOF;
+    retired = 1;
+    if (result == WAIT_CHANGED) result = WAIT_EOF;
   }
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   luaW_restoreapi(scope);
   lua_lock(L);
-  if (result != WAIT_EOF) {
-    /* A rooted, admitted call keeps the validated transport alive. A
-    ** metatable change affects new calls, including a new invocation of
-    ** this method, but cannot interrupt the retirement of this lease. */
+  if (result == WAIT_DELIVERED) {
+    setobj2s(L, L->top.p, &access->value_root.value);
+    api_incr_top(L);
+    setbtvalue(s2v(L->top.p));
+    api_incr_top(L);
+  }
+  if (retired) {
+    releasewaitroots(L, access);
+    lua_unlock(L);
+  }
+  else {
+    /* A metatable change affects new calls but cannot invalidate this lease. */
     luaA_begin(L, obj2gco(access->owner), &access->object);
     lua_assert(pipe->ready && pipe->calls != 0);
     luaX_checksync(pthread_mutex_lock(&pipe->mutex));
-  }
-  else {
-    releasewaitroots(L, access);
-    lua_unlock(L);
+    if (result == WAIT_DELIVERED) retire(L, access);
   }
   return result;
 }
@@ -222,7 +232,8 @@ static int handoff (lua_State *L, Pipe *pipe, const TValue *value) {
   if (__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE)) return 0;
   setobj(L, peer->receiver, value);
-  luaQ_wake(&pipe->changed, &pipe->waiters);
+  luaQ_takewaiter(peer);
+  luaQ_wakewaiter(peer);
   return 1;
 }
 
@@ -232,16 +243,19 @@ static int send (lua_State *L, int values) {
   Udata *owner;
   Pipe *pipe;
   if (values) {
-    luaL_checkany(L, 2);
     lua_lock(L);
+    if (L->top.p <= L->ci->func.p + 2) {
+      lua_unlock(L);
+      return luaL_argerror(L, 2, "value expected");
+    }
     luaA_sharevalue(L, s2v(L->ci->func.p + 2));
-    lua_unlock(L);
+    pipe = enterlocked(L, &access);
   }
   else {
     luaL_checklstring(L, 2, &size);
     luaL_argcheck(L, size <= LUA_PIPE_CHUNK_MAX, 2, "chunk exceeds 1024 bytes");
+    pipe = enter(L, &access);
   }
-  pipe = enter(L, &access);
   owner = access.owner;
   if (!pipe->ready || pipe->values != values) {
     int mismatch = pipe->values != values;
@@ -352,13 +366,7 @@ static int receivemethod (lua_State *L) {
     }
     int result = waitforchange(L, &access, &pipe->receiving, NULL);
     if (result == WAIT_EOF) break;
-    if (result == WAIT_DELIVERED) {
-      setobj2s(L, L->top.p, &access.value_root.value);
-      api_incr_top(L);
-      retire(L, &access);
-      lua_pushboolean(L, 1);
-      return 2;
-    }
+    if (result == WAIT_DELIVERED) return 2;
     if (result != WAIT_CHANGED) {
       retire(L, &access);
       waitfailure(L, result);
@@ -479,7 +487,8 @@ static void newpipe (lua_State *L, unsigned slots, int values, int rendezvous) {
   owner = cast(Udata *, cast_charp(pipe) - udatamemoffset(slots));
   lua_lock(L);
   setuvalue(L, &value, owner);
-  luaA_setmetatable(L, &value, mt); /* All following operations are allocation-free. */
+  if (!luaA_bindprivateuserdata(L, owner, mt))
+    luaA_setmetatable(L, &value, mt);
   setobjs2s(L, L->top.p - 2, L->top.p - 1);
   L->top.p--;
   lua_unlock(L);

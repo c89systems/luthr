@@ -332,7 +332,7 @@ int luaA_bindprivateuserdata (lua_State *L, Udata *userdata, Table *mt) {
     luaA_begin(L, owner, &receiver);
   }
   layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
-  lane = (layout & 1) ? NULL : luaH_claimwriter(L, mt, owner, layout);
+  lane = (layout & 1) ? NULL : luaH_borrowlayout(L, mt, owner, layout);
   ready = lane != NULL && luaH_readshortstr(g, L, mt, g->tmname[TM_GC], &method) &&
           (leaf || shared || ttisnil(&method));
   if (ready) {

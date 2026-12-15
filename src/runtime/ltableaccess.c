@@ -204,9 +204,8 @@ void luaH_syncatomic (Table *table) {
 }
 
 l_sinline LuaTableWriter *tryclaimwriter (lua_State *L, Table *table,
-                                          const void *slot, uint64_t layout,
+                                          unsigned index, uint64_t layout,
                                           LuaPartNotice *notice) {
-  unsigned index = luaH_writerindex(slot);
   unsigned group = index / LUA_TABLE_WRITERS_PER_GROUP;
   LuaTableWriter *writer = &G(L)->table_writers[index];
   Table *empty = NULL;
@@ -226,9 +225,29 @@ l_sinline LuaTableWriter *tryclaimwriter (lua_State *L, Table *table,
 LuaTableWriter *luaH_claimwriter (lua_State *L, Table *table, const void *slot,
                                   uint64_t layout) {
   LuaPartNotice notice = {0};
-  LuaTableWriter *writer = tryclaimwriter(L, table, slot, layout, &notice);
+  LuaTableWriter *writer = tryclaimwriter(L, table, luaH_writerindex(slot),
+                                         layout, &notice);
   if (notice.flags != 0) luaH_notifypart(L, &notice);
   return writer;
+}
+
+/* A layout borrow never writes an element, so it can use any free row.
+** Probe a bounded number on collision. Writers of actual values must use
+** the exact row their concurrent readers check. */
+LuaTableWriter *luaH_borrowlayout (lua_State *L, Table *table,
+                                    const void *owner, uint64_t layout) {
+  LuaPartNotice notice = {0};
+  unsigned start = luaH_writerindex(owner), i;
+  for (i = 0; i < 4; i++) {
+    unsigned row = (start + i) & (LUA_TABLE_WRITERS - 1);
+    LuaTableWriter *writer = tryclaimwriter(L, table, row, layout, &notice);
+    if (writer != NULL) return writer;
+    if (notice.flags != 0) {
+      luaH_notifypart(L, &notice);
+      break;
+    }
+  }
+  return NULL;
 }
 
 int luaH_beginsplit (Table *table, LuaTableWriter *writer, Value *slot,

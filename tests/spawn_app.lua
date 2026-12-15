@@ -42,6 +42,8 @@ local function channels()
     assert(not accepted and err:find("channel capacity out of range", 1, true))
     assert(channel(32766):close())
     local queue, filled = channel(5), channel()
+    accepted, err = pcall(queue.send, queue)
+    assert(not accepted and err:find("value expected", 1, true))
     local sixth_sent = false
     spawn(function()
         local stats, here = assert(tasks.snapshot()), tasks.current()
@@ -113,6 +115,36 @@ local function channels()
         checked:send(true)
     end)
     assert(checked:recv())
+
+    -- Concurrent constructors share the channel metatable. Each pair must
+    -- retain its own messages and finalizer across a collection.
+    local pairs_done = channel(16)
+    for worker = 1, 16 do
+        spawn(function(id)
+            for i = 1, 16 do
+                local pair = channel()
+                spawn(function(ch, n)
+                    ch:send(n)
+                    ch:send(nil)
+                    ch:close()
+                end, pair, id * 100 + i)
+                local value, ok = pair:recv()
+                assert(ok and value == id * 100 + i)
+                if i == 8 then collectgarbage("collect") end
+                value, ok = pair:recv()
+                assert(ok and value == nil)
+                value, ok = pair:recv()
+                assert(not ok and value == nil)
+            end
+            pairs_done:send(id)
+        end, worker)
+    end
+    local completed = {}
+    for _ = 1, 16 do
+        local id = pairs_done:recv()
+        assert(id >= 1 and id <= 16 and not completed[id])
+        completed[id] = true
+    end
 
     local closing, ready, outcome = channel(), channel(1), channel(1)
     spawn(function()
