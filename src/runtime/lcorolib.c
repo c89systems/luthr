@@ -291,6 +291,7 @@ int luaB_cocreate (lua_State *L) {
 }
 
 static int cospawn (lua_State *L) {
+  LuaNativeRoot anchor;
   lua_State *child;
   LuaWorldScope scope;
   int status, count, linger = 0;
@@ -316,14 +317,19 @@ static int cospawn (lua_State *L) {
   lua_lock(L);
   count = cast_int(L->top.p - (L->ci->func.p + 1));
   api_checkpop(L, count);
-  child = luaE_newthread(L, 0, count);
-  /* The child now holds the arguments. Keep it rooted through admission. */
-  setobjs2s(L, L->ci->func.p + 1, L->top.p - 1);
+  luaR_pushroot(L, &anchor);
+  child = luaE_spawnthread(L, count, linger, &anchor);
   L->top.p -= count;
+  if (child == NULL) status = 0;
+  else {
+    lua_unlock(L);
+    scope = luaW_suspendapi();
+    status = luaSP_spawn(L, child, count - 1, linger);
+    luaW_restoreapi(scope);
+    lua_lock(L);
+  }
+  luaR_poproot(L, &anchor);
   lua_unlock(L);
-  scope = luaW_suspendapi();
-  status = luaSP_spawn(L, child, count - 1, linger);
-  luaW_restoreapi(scope);
   if (status == ENOMEM)
     return luaL_error(L, "cannot allocate spawned coroutine");
   if (status != 0)

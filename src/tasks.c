@@ -242,6 +242,10 @@ int luaSP_scheduler(lua_State *L, LuaScheduler **out) {
   return 0;
 }
 
+int luaSP_defaultpolicy(lua_State *L) {
+  return G(L)->policy_factory == NULL || G(L)->policy_factory == default_policy;
+}
+
 int luaSP_spawn(lua_State *L, lua_State *child, int nargs, int linger) {
   LuaScheduler *engine;
   int status = luaSP_scheduler(L, &engine);

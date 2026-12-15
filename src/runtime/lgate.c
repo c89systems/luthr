@@ -646,6 +646,7 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   if (l_unlikely(luaC_barriernotice(G(L))))
     luaC_notifybarriers(G(L));
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
+  L->private_spawn = 0;
   luaW_publishnativearguments(L, func);
   prefernativecarrier(L);
   L->native_depth = 1;

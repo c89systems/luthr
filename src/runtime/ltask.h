@@ -24,8 +24,9 @@ typedef struct LuaTaskRoot {
   int phase;
   int status;
   int results;
-  int detached;  /* runtime-owned Lua invocation */
-  int managed_pipe;  /* io.popen ownership inherited by joined workers */
+  lu_byte reusable;  /* success with no externally observable coroutine */
+  lu_byte detached;  /* runtime-owned Lua invocation */
+  lu_byte managed_pipe;  /* io.popen ownership inherited by joined workers */
   lu_byte joined;  /* scoped worker, owned by a waiting caller */
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
   lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
@@ -89,6 +90,8 @@ l_sinline LuaTaskRoot *luaTK_pendingstop (lua_State *L) {
 ** Admission uses a fresh/yielded child owned by the embedding caller. The VM
 ** outlives every operation, and the caller retains a Lua root until admission.
 ** No allocation or function/result copying is needed. */
+LUAI_FUNC int luaTK_readmit (lua_State *parent, lua_State *, LuaTaskRoot *,
+                             LuaExecution *);
 LUAI_FUNC int luaTK_admit (lua_State *L, LuaTaskRoot *task,
                            LuaExecution *execution);
 /* Retract an admission whose driver has never been published. */

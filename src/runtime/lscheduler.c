@@ -1571,7 +1571,8 @@ static void taskentry (void *argument) {
     if (first && s->completed != NULL)
       s->completed(s->completion_context);
   }
-  if (luaTK_finish(&task->root, &status, &results) != LUA_OK) abort();
+  if ((!task->root.detached || status != LUA_OK) &&
+      luaTK_finish(&task->root, &status, &results) != LUA_OK) abort();
   if (task->root.detached && status != LUA_OK &&
       !__atomic_load_n(&task->root.stop_delivered, __ATOMIC_ACQUIRE)) {
     lua_State *L = task->root.thread;
@@ -1788,6 +1789,16 @@ static void endspawn (LuaScheduler *s, uint64_t decrement) {
     lock(s);
     notify(s);
     unlock(s);
+  }
+}
+
+/* An idle record owns a participant root only if its last invocation
+** left a private, reusable stack. Drop it before overwriting the record. */
+static void unpinspawn (LuaScheduledTask *task) {
+  lua_State *thread = task->root.thread;
+  if (thread != NULL) {
+    task->root.thread = NULL;
+    __atomic_fetch_sub(&thread->operation_roots, 1, __ATOMIC_RELEASE);
   }
 }
 
@@ -2013,6 +2024,7 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
       LuaScheduledTask *task = slot->idle_spawns;
       slot->idle_spawns = task->next;
       slot->idle_spawn_count--;
+      unpinspawn(task);
       luaCT_unmap(task->fiber.stack);
       luaM_freescheduler(L, task, sizeof(*task));
     }
@@ -2173,8 +2185,8 @@ static void configureexecution (LuaScheduler *s, LuaScheduledTask *task) {
   task->polls = s->config.quantum_polls;
 }
 
-int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
-                   int nargs) {
+static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
+                   int nargs, lua_State *parent) {
   LuaFiberStack stack = {0};
   LuaExecution *execution;
   LuaExecution *caller = luaQ_current();
@@ -2207,10 +2219,18 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
   }
   /* Admission may wait for GC. The VM owns every root before publication. */
-  status = luaTK_admit(L, &task->root, execution);
+  status = parent != NULL ? luaTK_readmit(parent, L, &task->root, execution)
+                          : luaTK_admit(L, &task->root, execution);
   if (status != LUA_OK) {
-    luaCT_unmap(luaCT_release(&task->fiber));
+    stack = luaCT_release(&task->fiber);
+    if (parent == NULL) luaCT_unmap(stack);
+    else task->fiber.stack = stack;
     return status;
+  }
+  if (parent != NULL) {
+    /* Transfer the pin to the registry before publishing runnable work. */
+    __atomic_fetch_sub(&L->operation_roots, 1, __ATOMIC_RELEASE);
+    luaX_endreserve(L, 1);
   }
   /* Work created on a processor starts there. External submissions have
   ** no processor and enter the queues in round-robin order. */
@@ -2255,6 +2275,47 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   return LUA_OK;
 }
 
+int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
+                  int nargs) {
+  return submit(s, task, L, nargs, NULL);
+}
+
+/* Arguments have already been promoted. From reservation until enqueue
+** there are no allocations or suspension points. A collector borrowing
+** the child gate wins immediately and we construct a fresh thread. */
+int luaSC_tryspawn (lua_State *L, int entries, int linger) {
+  LuaExecution *caller = luaQ_current();
+  LuaExecutionSlot *slot;
+  LuaScheduledTask *task;
+  LuaFiberStack stack;
+  lua_State *child;
+  if (caller == NULL || caller->poll != poll || caller->allocation_cache == NULL ||
+      caller->scheduler->global != G(L)) return 0;
+  slot = cast(LuaScheduledTask *, caller->context)->slot;
+  task = slot->idle_spawns;
+  if (task == NULL || (child = task->root.thread) == NULL ||
+      luaX_tryreserve(child) != 1) return 0;
+  lua_assert(child->private_spawn && child->ci == &child->base_ci &&
+             child->top.p == child->stack.p + 1 && child->openupval == NULL &&
+             child->stack_last.p - child->top.p >= entries);
+  luaE_resetspawn(L, child, entries);
+  slot->idle_spawns = task->next;
+  slot->idle_spawn_count--;
+  stack = task->fiber.stack;
+  memset(task, 0, sizeof(*task));
+  task->fiber.stack = stack;
+  task->root.detached = 1;
+  task->root.managed_pipe = !linger;
+  if (submit(caller->scheduler, task, child, entries - 1, L) == LUA_OK) return 1;
+  child->top.p = child->stack.p + 1;
+  task->root.thread = child;
+  task->next = slot->idle_spawns;
+  slot->idle_spawns = task;
+  slot->idle_spawn_count++;
+  luaX_endreserve(child, 1);
+  return 0;
+}
+
 int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
                   int linger) {
   LuaScheduledTask *task = NULL;
@@ -2273,6 +2334,7 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
       slot->idle_spawns = task->next;
       slot->idle_spawn_count--;
       stack = task->fiber.stack;
+      unpinspawn(task);
     }
   }
   if (task == NULL) {
@@ -2342,7 +2404,10 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
   result = luaSC_complete(task) ? LUA_OK : LUA_TK_PENDING;
   unlock(s);
   if (result != LUA_OK) return result;
+  if (local != NULL && task->root.reusable)
+    __atomic_fetch_add(&task->root.thread->operation_roots, 1, __ATOMIC_RELEASE);
   result = luaTK_collect(L, &task->root, status, results);
+  if (local != NULL && !task->root.reusable) task->root.thread = NULL;
   if (result == LUA_OK) {
     LuaFiberStack stack = luaCT_release(&task->fiber);
     if (local != NULL) {

@@ -181,6 +181,7 @@ void luaQ_leavemanaged (LuaExecution *execution) {
 }
 
 void luaQ_beginnative (lua_State *L, LuaExecution *execution) {
+  L->private_spawn = 0;  /* opaque code can retain the state pointer */
   if (execution != NULL) {
     checkcarrier(execution);
     /* Admission runs before the foreign activation exists. */

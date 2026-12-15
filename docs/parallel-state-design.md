@@ -40,8 +40,12 @@ ownership to the selected carrier.
 An execution slot is the scheduler's logical processor. It owns a run queue,
 allocation caches, and space for up to eight retired spawn records with their
 guarded stacks. A carrier borrows this state while it holds the slot. Each
-spawn gets a fresh Lua coroutine and execution context. Other carriers can
-steal queued work, while only the slot owner can reuse its retired records.
+spawn gets a fresh execution context and an independent coroutine identity.
+The slot may retain a small private Lua stack after a successful empty return.
+Publishing the thread, invoking opaque native code, or running a debug hook
+precludes reuse. The collector sees a continuous root from admission through
+retirement and while cached. Other carriers can steal queued work, while only
+the slot owner can reuse its retired records.
 Work submitted from a running processor starts on its queue. Submissions
 from outside the processors enter queues in round-robin order. All tasks
 use the same dispatch rules regardless of who collects the result. A local
@@ -49,6 +53,10 @@ child or resource handoff can run ahead of older work, subject to a dispatch
 count and a time limit. The processor retains its peer rotation and dispatch
 count when carriers change. A periodic peer turn takes one task. An idle
 processor can steal a batch.
+
+Detached task roots are grouped by admitting processor within each VM.
+A task keeps that group across steals and resumptions. Collection and shutdown
+take the world mutex followed by all groups in index order for a complete scan.
 
 The managed slot count is fixed at startup. The OS worker pool grows when
 native admission needs capacity, up to the configured worker limit.

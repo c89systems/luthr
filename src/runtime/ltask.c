@@ -3,7 +3,9 @@
 #define LUA_CORE
 #include "lprefix.h"
 
+#include <stdlib.h>
 #include "lapi.h"
+#include "ldebug.h"
 #include "ldo.h"
 #include "lgc.h"
 #include "lroots.h"
@@ -250,7 +252,10 @@ static int driverstopped (lua_State *L) {
   return stopped;
 }
 
-int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
+/* A private cached child already has its gate reserved. The spawning
+** parent supplies participation and barriers until the new root is live. */
+static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
+                  lua_State *parent) {
   pthread_mutex_t *control = luaTK_control(G(L), task);
   int status = LUA_TK_INVALID;
   if (task->phase != LUA_TASK_UNUSED || execution == NULL ||
@@ -258,7 +263,7 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
       execution->pin_depth != 0 ||
       execution->protected != NULL || execution->trusted != NULL)
     return status;
-  lua_lock(L);
+  if (parent == NULL) lua_lock(L);
   luaX_checksync(pthread_mutex_lock(control));
   if (!G(L)->task_admission_closed &&
       L != mainthread(G(L)) && L->task_owner == NULL &&
@@ -274,13 +279,13 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     if (!__atomic_compare_exchange_n(&execution->task, &expected, task, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       luaX_checksync(pthread_mutex_unlock(control));
-      lua_unlock(L);
+      if (parent == NULL) lua_unlock(L);
       return LUA_TK_INVALID;
     }
     /* Initial root discovery can precede this admission while the mark
     ** handshake still prevents stack snapshots. The caller can drop its
     ** stack reference as soon as this root is published. */
-    luaC_traceobject(L, obj2gco(L));
+    luaC_traceobject(parent != NULL ? parent : L, obj2gco(L));
     task->cli_group = !task->detached && !task->joined && G(L)->cli_group_active;
     if (!task->joined)
       task->managed_shell = task->cli_group || task->managed_pipe;
@@ -290,8 +295,18 @@ int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(control));
-  lua_unlock(L);
+  if (parent == NULL) lua_unlock(L);
   return status;
+}
+
+int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
+  return admit(L, task, execution, NULL);
+}
+
+int luaTK_readmit (lua_State *parent, lua_State *L, LuaTaskRoot *task,
+                   LuaExecution *execution) {
+  lua_assert(task->detached && L->private_spawn && G(parent) == G(L));
+  return admit(L, task, execution, parent);
 }
 
 void luaTK_unadmit (LuaTaskRoot *task) {
@@ -302,6 +317,35 @@ void luaTK_unadmit (LuaTaskRoot *task) {
   __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
   unregistertask(task);
   luaX_checksync(pthread_mutex_unlock(control));
+}
+
+static int returned (lua_State *L, int status, int results) {
+  return L->status == status && L->resume_active == 0 && L->close_active == 0 &&
+         L->errorJmp == NULL && L->native_depth == 0 &&
+         L->top.p - (L->ci->func.p + 1) >= results &&
+         __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) == 0;
+}
+
+/* A detached task has a single driver and no observer of intermediate
+** results. Finish successful calls while still owning the resume gate.
+** Errors follow the normal close path, including self-close and warnings. */
+static int resumedetached (LuaTaskRoot *task, int nargs, int *results) {
+  lua_State *L = task->thread;
+  int status;
+  lua_lock(L);
+  status = luaD_resume(L, 0, nargs, results);
+  if (status == LUA_OK) {
+    if (!returned(L, status, *results)) abort();
+    if (luaC_hastaskheap(L)) luaC_endtask(L);
+    luaC_freetaskroots(L);
+    task->reusable = L->private_spawn && *results == 0 && !gethookmask(L) &&
+      L->policy == NULL && L->ci == &L->base_ci && L->top.p == L->stack.p + 1 &&
+      L->openupval == NULL && L->tbclist.p == L->stack.p &&
+      L->native_roots == NULL && L->call_bytes <= LUA_ALLOC_MAX &&
+      L->stack_last.p - L->stack.p <= 4 * BASIC_STACK_SIZE;
+  }
+  lua_unlock(L);
+  return status;
 }
 
 int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
@@ -315,11 +359,14 @@ int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
   if (status == LUA_OK) task->phase = LUA_TASK_RUNNING;
   luaX_checksync(pthread_mutex_unlock(control));
   if (status != LUA_OK) return status;
-  status = lua_resume(task->thread, NULL, nargs, results);
+  status = task->detached ? resumedetached(task, nargs, results)
+                          : lua_resume(task->thread, NULL, nargs, results);
   luaX_checksync(pthread_mutex_lock(control));
   task->status = status;
   task->results = *results;
-  task->phase = status == LUA_YIELD ? LUA_TASK_ADMITTED : LUA_TASK_RETURNED;
+  task->phase = status == LUA_YIELD ? LUA_TASK_ADMITTED :
+                task->detached && status == LUA_OK ? LUA_TASK_FINISHED :
+                LUA_TASK_RETURNED;
   if (status != LUA_YIELD) retirestop(task);
   luaX_checksync(pthread_mutex_unlock(control));
   return status;
@@ -342,11 +389,8 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
   if (!valid) return LUA_TK_INVALID;
   L = task->thread;
   lua_lock(L);
-  valid = L->status == *status && L->resume_active == 0 && L->close_active == 0 &&
-          L->errorJmp == NULL && L->native_depth == 0 &&
-          L->top.p - (L->ci->func.p + 1) >= *results;
   luaX_checksync(pthread_mutex_lock(control));
-  valid = valid && __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) == 0;
+  valid = returned(L, *status, *results);
   if (valid) {
     task->phase = LUA_TASK_FINISHING;
     /* Cleanup can start before the caller handles the failure notice. */

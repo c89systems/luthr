@@ -3324,6 +3324,43 @@ static void local_children(struct fixture *f) {
   finish(f);
 }
 
+/* Only this internal probe can observe an otherwise private stack address.
+ * The same probe installed as an opaque extension must prohibit reuse. */
+static int stack_identity(lua_State *L) {
+  lua_pushlightuserdata(L, L);
+  return 1;
+}
+
+static void private_spawn_cache(struct fixture *f) {
+  init(f, 1);
+  f->scheduler.config.quantum_polls = 0;
+  lua_gc(f->main, LUA_GCSTOP); /* exclude address recycling by the allocator */
+  managed(f->main, "private_key", stack_identity);
+  lua_pushcfunction(f->main, stack_identity);
+  lua_setglobal(f->main, "native_key");
+  submit(f, 0,
+         "local c = coroutine.channel() "
+         "local function child(key) c:send(key()) end "
+         "local function run(key) "
+         "  local seen, count = {}, 0 "
+         "  for i=1,64 do "
+         "    coroutine.spawn(child, key) "
+         "    seen[assert(c:recv())] = true "
+         "  end "
+         "  for _ in pairs(seen) do count = count + 1 end "
+         "  return count "
+         "end "
+         "local private = run(private_key) "
+         "assert(run(native_key) == 64) "
+         "return private",
+         0);
+  lua_Integer stacks = collect(f, 0, LUA_OK);
+  require(stacks > 0 && stacks < 64);
+  lua_gc(f->main, LUA_GCRESTART);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  finish(f);
+}
+
 static void local_spawn_cache(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
@@ -4822,6 +4859,8 @@ int main(int argc, char **argv) {
     startup_failures(f);
   else if (strcmp(argv[1], "idle_notifications") == 0)
     idle_notifications(f);
+  else if (strcmp(argv[1], "private_spawn_cache") == 0)
+    private_spawn_cache(f);
   else if (strcmp(argv[1], "local_spawn_cache") == 0)
     local_spawn_cache(f);
   else if (strcmp(argv[1], "local_children") == 0)

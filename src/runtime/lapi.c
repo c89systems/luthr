@@ -1214,6 +1214,7 @@ LUA_API void lua_pushlightuserdata (lua_State *L, void *p) {
 LUA_API int lua_pushthread (lua_State *L) {
   int ismain;
   uintptr_t owner = luaX_valueenter(L, 1);
+  L->private_spawn = 0;  /* coroutine.running or an embedding reference */
   setthvalue(L, s2v(L->top.p), L);
   api_incr_top(L);
   ismain = mainthread(G(L)) == L;

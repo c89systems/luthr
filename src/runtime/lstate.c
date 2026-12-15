@@ -67,6 +67,11 @@
 #define luai_userstateclose(L)		((void)L)
 #endif
 
+#if !defined(luai_userstatethread) && !defined(luai_userstatefree) && \
+    !defined(luai_userstateresume) && !defined(luai_userstateyield)
+#define LUA_PRIVATE_SPAWN
+#endif
+
 #if !defined(luai_userstatethread)
 #define luai_userstatethread(L,L1)	((void)L)
 #endif
@@ -416,6 +421,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->task_string = NULL;
   L->task_trace = (LuaNurseryTrace){0};
   L->task_mark_scan = 0;
+  L->private_spawn = 0;
   L->task_old_objects = NULL;
   L->task_remembered = obj2gco(L);
   L->task_old_bytes = 0;
@@ -570,6 +576,15 @@ typedef struct NewThread {
   int entries;
 } NewThread;
 
+static void copyentries (lua_State *L, lua_State *thread, int entries) {
+  for (int i = 1; i <= entries; i++) {
+    StkId source = L->ci->func.p + i;
+    if (iscollectable(s2v(source))) luaC_tracevalue(L, s2v(source));
+    setobjs2s(thread, thread->top.p, source);
+    thread->top.p++;
+  }
+}
+
 static void buildthread (lua_State *L, void *context) {
   NewThread *build = cast(NewThread *, context);
   lua_State *thread = build->thread;
@@ -589,21 +604,10 @@ static void buildthread (lua_State *L, void *context) {
          LUA_EXTRASPACE);
   luai_userstatethread(L, thread);
   stack_init(thread, L, build->entries);
-  for (int i = 1; i <= build->entries; i++) {
-    StkId source = L->ci->func.p + i;
-    if (iscollectable(s2v(source))) luaC_tracevalue(L, s2v(source));
-    setobjs2s(thread, thread->top.p, source);
-    thread->top.p++;
-  }
+  copyentries(L, thread, build->entries);
 }
 
-lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
-  global_State *g = G(L);
-  GCObject *o;
-  lua_State *L1;
-  NewThread build;
-  int reservation;
-  TStatus status;
+static void preparethread (lua_State *L, int entries) {
   luaC_checkGC(L);
   /* Promotion may wait for a weak cutoff. Do it while the parent is the
   ** only stack involved, before reserving the child's unadmitted gate. */
@@ -612,12 +616,28 @@ lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
     StkId source = L->ci->func.p + i;
     if (iscollectable(s2v(source))) luaA_sharevalue(L, s2v(source));
   }
+}
+
+/* A child in a native root cannot become visible through the parent's
+** temporary stack slots while admission waits for GC or scheduler startup. */
+static lua_State *newthread (lua_State *L, int collector, int entries,
+                             LuaNativeRoot *anchor) {
+  global_State *g = G(L);
+  GCObject *o;
+  lua_State *L1;
+  NewThread build;
+  int reservation;
+  TStatus status;
   /* create new thread */
   o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(LX), offsetof(LX, l));
   L1 = gco2th(o);
-  /* anchor it on L stack */
-  setthvalue2s(L, L->top.p, L1);
-  api_incr_top(L);
+  if (anchor != NULL) {
+    setthvalue(L, &anchor->value, L1);
+  }
+  else {
+    setthvalue2s(L, L->top.p, L1);
+    api_incr_top(L);
+  }
   preinit_thread(L1, g, entries != 0);
   /* No safepoint has exposed this fresh gate. Retain it while stack allocation
   ** can park the parent, so a concurrent scanner cannot read partial bounds.
@@ -641,6 +661,42 @@ lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
   return L1;
 }
 
+
+lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
+  preparethread(L, entries);
+  return newthread(L, collector, entries, NULL);
+}
+
+lua_State *luaE_spawnthread (lua_State *L, int entries, int linger,
+                             LuaNativeRoot *anchor) {
+  int reusable = 0;
+  lua_State *child;
+  preparethread(L, entries);
+#if defined(LUA_PRIVATE_SPAWN)
+  reusable = L->policy == NULL && !gethookmask(L) && luaSP_defaultpolicy(L);
+  if (reusable && entries <= LUA_MINSTACK && luaSC_tryspawn(L, entries, linger))
+    return NULL;  /* admitted directly from the processor's cache */
+#else
+  UNUSED(linger);
+#endif
+  child = newthread(L, 0, entries, anchor);
+  child->private_spawn = reusable;
+  return child;
+}
+
+/* The caller holds a reservation on a private, completed stack. Preserve
+** its GC bookkeeping, and start a fresh invocation with the main extraspace. */
+void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
+  resetCI(thread);
+  thread->nCcalls = 0;
+  thread->oldpc = 0;
+  thread->allowhook = 1;
+  thread->poll_remaining = 1024;
+  lua_sethook(thread, NULL, 0, getbasehookcount(L));
+  memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
+         LUA_EXTRASPACE);
+  copyentries(L, thread, entries);
+}
 
 LUA_API lua_State *lua_newthread (lua_State *L) {
   lua_State *thread;

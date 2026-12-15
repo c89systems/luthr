@@ -613,6 +613,7 @@ void luaD_hook (lua_State *L, int event, int line,
     ptrdiff_t top = savestack(L, L->top.p);  /* preserve original 'top' */
     ptrdiff_t ci_top = savestack(L, ci->top.p);  /* idem for 'ci->top' */
     lua_Debug ar;
+    L->private_spawn = 0;
     if (!owned) luaQ_begincall(L, luahook || luaQ_ismanagedhook(L, hook), &call);
     ar.event = event;
     ar.currentline = line;

@@ -534,6 +534,7 @@ struct lua_State {
   lu_byte task_nursery_pending;
   lu_byte task_seal_requested;  /* atomic request, retired under world.mutex */
   uint16_t task_root_inline_index[2 * LUA_TASK_INLINE_ROOTS];
+  lu_byte private_spawn;  /* cleared permanently on observable identity */
   lu_byte task_mark_scan;  /* active mature scan, zero when idle */
   GCObject *task_old_objects;  /* first survivor in task_objects */
   GCObject *task_remembered;  /* young targets, terminated by this thread */
@@ -961,6 +962,8 @@ LUAI_FUNC lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed,
                                     size_t budget);
 /* State ownership and a protected allocation boundary are required.
 ** Copy 'entries' values starting at argument one into the fresh frame. */
+LUAI_FUNC lua_State *luaE_spawnthread (lua_State *, int, int, LuaNativeRoot *);
+LUAI_FUNC void luaE_resetspawn (lua_State *, lua_State *, int);
 LUAI_FUNC lua_State *luaE_newthread (lua_State *L, int collector, int entries);
 
 
