@@ -1057,6 +1057,7 @@ static void markglobalroots (global_State *g) {
   LuaTaskRoot *task;
   LuaParticipation *participant;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  luaTK_lockroots(g);
   for (participant = g->world.participants; participant != NULL;
        participant = participant->next) {
     lua_State *thread = participant->thread;
@@ -1065,8 +1066,9 @@ static void markglobalroots (global_State *g) {
         __atomic_load_n(&thread->operation_roots, __ATOMIC_ACQUIRE) != 0)
       markobject(g, thread);
   }
-  for (task = g->tasks; task != NULL; task = task->next)
+  luaTK_eachroot(g, task)
     markobject(g, task->thread);
+  luaTK_unlockroots(g);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   {
     Table *pipe = __atomic_load_n(&g->pipe_meta, __ATOMIC_ACQUIRE);

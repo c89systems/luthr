@@ -115,12 +115,25 @@ int luaW_init (global_State *g) {
     if (status != 0) {
       while (i-- > 0)
         luaX_checksync(pthread_mutex_destroy(&g->hash_wait_mutex[i]));
-      for (i = 0; i < LUA_PUBLISH_SHARDS; i++)
-        luaX_checksync(pthread_mutex_destroy(&g->publishers[i].mutex));
-      goto failed_trace;
+      goto failed_publishers;
+    }
+  }
+  for (i = 0; i < LUA_TASK_SHARDS; i++) {
+    g->detached[i].head = NULL;
+    status = pthread_mutex_init(&g->detached[i].mutex, NULL);
+    if (status != 0) {
+      while (i-- > 0)
+        luaX_checksync(pthread_mutex_destroy(&g->detached[i].mutex));
+      goto failed_hash;
     }
   }
   return 0;
+ failed_hash:
+  for (i = 0; i < LUA_HASH_WAIT_SHARDS; i++)
+    luaX_checksync(pthread_mutex_destroy(&g->hash_wait_mutex[i]));
+ failed_publishers:
+  for (i = 0; i < LUA_PUBLISH_SHARDS; i++)
+    luaX_checksync(pthread_mutex_destroy(&g->publishers[i].mutex));
  failed_trace:
   luaX_checksync(pthread_cond_destroy(&g->trace_changed));
  failed_trace_mutex:
@@ -153,6 +166,10 @@ void luaW_destroy (global_State *g) {
              world->storage_workers == 0 && world->storage_scanners == 0 &&
              world->storage_scan_waiters == 0 &&
              world->storage_retired == NULL && world->storage_pending == NULL);
+  for (i = 0; i < LUA_TASK_SHARDS; i++) {
+    lua_assert(g->detached[i].head == NULL);
+    luaX_checksync(pthread_mutex_destroy(&g->detached[i].mutex));
+  }
   for (i = 0; i < LUA_HASH_WAIT_SHARDS; i++)
     luaX_checksync(pthread_mutex_destroy(&g->hash_wait_mutex[i]));
   for (i = 0; i < LUA_PUBLISH_SHARDS; i++) {

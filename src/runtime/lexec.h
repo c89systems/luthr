@@ -141,7 +141,7 @@ typedef struct LuaStopWait {
   struct LuaStopWait *shutdown_next;  /* private to the shutdown borrower */
   pthread_mutex_t *mutex;
   pthread_cond_t *changed;
-  unsigned observers;  /* owning task's world mutex */
+  unsigned observers;  /* atomic borrows, last release wakes world.changed */
   int close_only;  /* a cleanup wait can continue until VM destruction */
 } LuaStopWait;
 

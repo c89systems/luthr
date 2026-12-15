@@ -20,7 +20,7 @@ typedef struct LuaTaskRoot {
   lua_State *thread;
   LuaExecution *execution;
   LuaWaiter *waiters;
-  LuaStopWait *stop_wait;  /* world mutex; node outlives every borrowed notice */
+  LuaStopWait *stop_wait;  /* task control lock; retained through every borrow */
   int phase;
   int status;
   int results;
@@ -29,11 +29,28 @@ typedef struct LuaTaskRoot {
   lu_byte joined;  /* scoped worker, owned by a waiting caller */
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
   lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
+  lu_byte shard;  /* fixed at admission even when a detached task migrates */
   unsigned cleanup_cancelled;  /* world mutex; scoped cancellation flags */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
-  int shutdown_notified;  /* world mutex; one notice for the current stop_wait */
+  int shutdown_notified;  /* one notice for the current stop_wait */
 } LuaTaskRoot;
+
+/* Host waiters share world.changed. Detached records have one driver and
+** no host waiters. Their home shard owns admission, state and retirement. */
+l_sinline pthread_mutex_t *luaTK_control (global_State *g, const LuaTaskRoot *task) {
+  return task->detached ? &g->detached[task->shard].mutex : &g->world.mutex;
+}
+
+/* A global scan holds world.mutex first, then all shards in index order.
+** This also covers transfers between task roots and participant pins. */
+LUAI_FUNC void luaTK_lockroots (global_State *g);
+LUAI_FUNC void luaTK_unlockroots (global_State *g);
+
+#define luaTK_eachroot(g,t) \
+  for (unsigned shard_ = 0; shard_ <= LUA_TASK_SHARDS; shard_++) \
+    for ((t) = shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->detached[shard_].head; \
+         (t) != NULL; (t) = (t)->next)
 
 enum {
   LUA_TASK_CLEANUP_REQUESTED = 1,
@@ -67,8 +84,8 @@ l_sinline LuaTaskRoot *luaTK_pendingstop (lua_State *L) {
 
 /* The record and execution are initially zeroed and outlive all entered calls,
 ** including collection. Immutable global/thread/execution pointers remain as
-** identities after collection; phase/outcome/list links/waiters use the world
-** mutex.
+** identities after collection. The task control lock protects the phase,
+** outcome, list links and waiters.
 ** Admission uses a fresh/yielded child owned by the embedding caller. The VM
 ** outlives every operation, and the caller retains a Lua root until admission.
 ** No allocation or function/result copying is needed. */

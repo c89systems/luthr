@@ -2201,6 +2201,11 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   if (status != 0) return status;
   configureexecution(s, task);
   execution = &task->fiber.execution;
+  if (task->root.detached && caller != NULL && caller->poll == poll &&
+      caller->allocation_cache != NULL) {
+    LuaExecutionSlot *slot = cast(LuaScheduledTask *, caller->context)->slot;
+    task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
+  }
   /* Admission may wait for GC. The VM owns every root before publication. */
   status = luaTK_admit(L, &task->root, execution);
   if (status != LUA_OK) {

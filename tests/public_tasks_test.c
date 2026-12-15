@@ -608,6 +608,49 @@ static void detached_counts(struct fixture *f) {
   finish(f);
 }
 
+static void detached_vms(struct fixture *f) {
+  struct fixture peer;
+  const struct timespec delay = {0, 1000000};
+  luthr_lua_scheduler_stats stats;
+  luthr_lua_runtime_status status;
+  unsigned attempt;
+  memset(&peer, 0, sizeof(peer));
+  init(f, 0);
+  init(&peer, 0);
+  execute(&peer, "local ready=coroutine.channel(16); gate=coroutine.channel(); "
+                 "results=coroutine.channel(16); "
+                 "for i=1,16 do coroutine.spawn(function() "
+                 "  coroutine.spawn(function() "
+                 "    local payload={i}; ready:send(true); gate:recv(); "
+                 "    results:send(payload[1]) "
+                 "  end) "
+                 "end) end "
+                 "for i=1,16 do assert(ready:recv()) end");
+  execute(f, "local ready=coroutine.channel(); coroutine.spawn(function() "
+             "  ready:send(true); os.sleep(60000) "
+             "end); assert(ready:recv()); collectgarbage('collect')");
+  for (attempt = 0;; attempt++) {
+    status = luthr_lua_scheduler_shutdown(f->scheduler);
+    if (status == LUTHR_LUA_RUNTIME_OK)
+      break;
+    require(status == LUTHR_LUA_RUNTIME_PENDING && attempt < 5000);
+    nanosleep(&delay, NULL);
+  }
+  finish(f);
+  execute(&peer, "collectgarbage('collect'); gate:close(); local seen={} "
+                 "for i=1,16 do local n=results:recv(); "
+                 "assert(n>=1 and n<=16 and not seen[n]); seen[n]=true end");
+  for (attempt = 0;; attempt++) {
+    require(luthr_lua_scheduler_snapshot(peer.scheduler, &stats) ==
+            LUTHR_LUA_RUNTIME_OK);
+    if (stats.tasks == 0)
+      break;
+    require(attempt < 5000);
+    nanosleep(&delay, NULL);
+  }
+  finish(&peer);
+}
+
 static void detached_shutdown(struct fixture *f) {
   luthr_lua_runtime_status status;
   const struct timespec interval = {0, 1000000};
@@ -1252,6 +1295,8 @@ int main(int argc, char **argv) {
     detached_counts(f);
   else if (strcmp(argv[1], "detached_shutdown") == 0)
     detached_shutdown(f);
+  else if (strcmp(argv[1], "detached_vms") == 0)
+    detached_vms(f);
   else if (strcmp(argv[1], "replacement") == 0)
     scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)

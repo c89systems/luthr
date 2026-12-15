@@ -644,6 +644,13 @@ typedef struct LuaPublishShard {
   lua_State *head;
 } LuaPublishShard;
 
+#define LUA_TASK_SHARDS 16
+typedef struct LuaTaskShard {
+  pthread_mutex_t mutex;
+  struct LuaTaskRoot *head;
+  char padding[64];  /* keep adjacent mutexes on distinct cache lines */
+} LuaTaskShard;
+
 typedef struct global_State {
   LuaWorld world;
   LuaTableWriter table_writers[LUA_TABLE_WRITERS];
@@ -674,8 +681,9 @@ typedef struct global_State {
   LuaObjectLock warning_dispatch;
   LuaObjectLock panic_access;
   LuaObjectLock callbacks_access;
-  struct LuaTaskRoot *tasks;  /* persistent scheduled-task roots */
-  int task_admission_closed;  /* sticky, world-mutex-owned shutdown gate */
+  struct LuaTaskRoot *tasks;  /* host, callback and joined roots, world mutex */
+  LuaTaskShard detached[LUA_TASK_SHARDS];
+  int task_admission_closed;  /* writers hold world and all task shards */
   unsigned task_stops;  /* atomic count of admitted/running tasks with a stop */
   TString *operation_error;
   l_mem GCbytes;  /* atomic charged storage, including pending destruction */

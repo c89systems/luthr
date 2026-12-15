@@ -92,7 +92,9 @@ void luaPR_exit (lua_State *L, int status) {
   global_State *g = G(L);
   luaX_checksync(pthread_mutex_lock(&spawn_mutex));
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  luaTK_lockroots(g);
   g->task_admission_closed = 1;
+  luaTK_unlockroots(g);
   luaPR_stop(g);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   luaX_checksync(pthread_mutex_unlock(&spawn_mutex));
