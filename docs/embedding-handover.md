@@ -29,32 +29,15 @@ comparable implementations. Never require Lua code to opt into faster
 scheduling, silently pool a still-observable coroutine, remove hooks or
 substitute a protected call for the fresh lifecycle in the scorecard.
 
-## Recover the exact branch
+## Check the starting revision
 
-The branch was **22 commits ahead of its remote before this handover**.
-A checkout of the remote alone can miss the work. Use the transferred
-local history. The optional Git bundle contains this branch and the
-lightweight `v0.0.4` tag with their history. It omits ignored files,
-build outputs, external toolchains and profiler binaries. No push was made.
-
-For an existing repository with the bundle available, inspect the worktree
-first. The example assumes a clean, already checked-out feature branch.
-A divergent history needs inspection before proceeding. Leave any
-separately transferred stash files intact.
+Start from the feature branch with its Git history and the local
+`stash/haproxy.md`. All benchmark sources and archived results are
+committed. The physical machine starts without a `build/` directory.
+Run these checks from the repository root.
 
 ```sh
 git status -sb
-git branch --show-current
-git bundle verify "$BUNDLE"
-git fetch "$BUNDLE" refs/heads/feature/skynet-and-metropolis
-git merge --ff-only FETCH_HEAD
-git fetch "$BUNDLE" refs/tags/v0.0.4:refs/tags/v0.0.4
-```
-
-If the history has already been transferred, skip the import. Verify it
-with these checks from the repository root.
-
-```sh
 test "$(git branch --show-current)" = feature/skynet-and-metropolis
 git merge-base --is-ancestor 4b05518c20efc166c416a3cb0c1186cfbb76994e HEAD
 git rev-parse 'v0.0.4^{commit}' cfa5674 ab4903c
@@ -74,8 +57,7 @@ test -r stash/haproxy.md
 | `8ba352f`, `4b05518` | Matched results and follow-up native profiles with rejected experiments |
 
 There was no ownership prototype or uncommitted runtime patch at the
-pause. Do not copy the old machine's build tree. It contained experimental
-variants and absolute paths.
+pause. Rebuild all binaries locally from source.
 
 ## Evidence to read first
 
@@ -149,8 +131,8 @@ hashes and git status. Select equal CPU masks including comparable cores
 on hybrid machines. Avoid tuning governor, kernel settings or the host.
 
 On a prepared native x86-64 GNU Linux machine, run from the project root.
-The following assumes a new checkout and a fresh `build/handoff` directory.
-These are reproduction instructions, not results from the physical host.
+The commands create the build directories and generate fresh binaries
+for the physical host.
 
 ```sh
 set -e
