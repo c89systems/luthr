@@ -407,6 +407,8 @@ LUAI_FUNC int luaH_tryclaimpart (lua_State *, Table *, LuaHashPart *,
                                 uint64_t, LuaPartNotice *);
 LUAI_FUNC void luaH_openpart (Table *, LuaHashPart *, LuaPartNotice *);
 LUAI_FUNC void luaH_notifypart (lua_State *, const LuaPartNotice *);
+LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);
+LUAI_FUNC int luaH_probeindex (global_State *, Table *, lua_Integer, TValue *);
 LUAI_FUNC int luaH_readref (global_State *, Table *, lua_Integer, TValue *);
 LUAI_FUNC int luaH_tryref (lua_State *, Table *, const TValue *, LuaPartNotice *);
 LUAI_FUNC int luaH_tryunref (lua_State *, Table *, int, LuaPartNotice *);

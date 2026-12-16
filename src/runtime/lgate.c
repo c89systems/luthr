@@ -974,6 +974,9 @@ luaAT_entry(l_noipa, int, luaX_callenter,
     if (status != NULL && (execution == NULL ||
         (execution->managed_depth == 0 && execution->scheduler != NULL &&
          execution->trusted == NULL))) {
+      if (execution == NULL &&
+          luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL &&
+          luaD_tryreadcall(L, context, nargs, nresults, NULL)) return 1;
       bounded = luaX_tryobserve(L, 0);
       if (bounded && luaD_trynativepcall(L, context, nargs, nresults, status))
         return 1;

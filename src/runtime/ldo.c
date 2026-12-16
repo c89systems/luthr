@@ -2217,10 +2217,144 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
   return APIstatus(status);
 }
 
+#if !defined(HARDSTACKTESTS)
+/* No world admission or C frame is needed for a bounded, nonthrowing
+** sequence of reads. The storage ticket retains sampled values. Until
+** commit, a guard failure can restart with the original stack and hooks. */
+static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
+  StkId func;
+  LClosure *cl;
+  const Proto *p;
+  TValue slots[LUA_SCALAR_REGISTERS];
+  unsigned ticks, count, first, pc;
+  int mask;
+  if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
+      L->task_owner != NULL || L->state_poll != NULL || L->policy != NULL ||
+      L->openupval != NULL || L->tbclist.p != L->stack.p ||
+      L->resume_active || L->close_active || L->errorJmp != NULL ||
+      L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
+      luaTK_hasstops(L) ||
+      L->ci->next == NULL || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      (wanted != LUA_MULTRET && cast_uint(wanted) > LUA_SCALAR_REGISTERS))
+    return 0;
+  if (nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
+  func = L->top.p - nargs - 1;
+  if (!ttisLclosure(s2v(func))) return 0;
+  cl = clLvalue(s2v(func));
+  p = cl->p;
+  ticks = p->read_ticks;
+  if (ticks == 0 || p->sizeupvalues != cl->nupvalues ||
+      nargs != p->numparams || L->poll_remaining <= ticks ||
+      L->stack_last.p - L->top.p <= p->maxstacksize) return 0;
+  mask = gethookmask(L);
+  if (mask & ~LUA_MASKCOUNT) return 0;
+  if (resumed == NULL) {
+    api_checkpop(L, nargs + 1);
+    api_checkresults(L, nargs, wanted);
+  }
+  for (int j = 0; j < nargs; ++j) slots[j] = *s2v(func + 1 + j);
+  for (pc = 0; pc < ticks; ++pc) {
+    Instruction i = p->code[pc];
+    OpCode op = GET_OPCODE(i);
+    unsigned a = GETARG_A(i);
+    TValue receiver;
+    switch (op) {
+      case OP_MOVE: slots[a] = slots[GETARG_B(i)]; break;
+      case OP_LOADK: slots[a] = p->k[GETARG_Bx(i)]; break;
+      case OP_LOADI: setivalue(slots + a, GETARG_sBx(i)); break;
+      case OP_LOADF: setfltvalue(slots + a, cast_num(GETARG_sBx(i))); break;
+      case OP_LOADFALSE: setbfvalue(slots + a); break;
+      case OP_LOADTRUE: setbtvalue(slots + a); break;
+      case OP_GETUPVAL: case OP_GETTABUP: {
+        UpVal *uv = luaF_capturecell(cl, GETARG_B(i));
+        if (luaF_localupval(L, uv)) receiver = *luaF_privateslot(L, uv);
+        else if (!luaF_tryloadshared(uv, &receiver)) return 0;
+        if (op == OP_GETUPVAL) {
+          slots[a] = receiver;
+          break;
+        }
+        goto lookup;
+      }
+      case OP_GETI: case OP_GETTABLE: case OP_GETFIELD:
+        receiver = slots[GETARG_B(i)];
+       lookup: {
+        Table *table;
+        const TValue *key;
+        unsigned c = GETARG_C(i);
+        if (!ttistable(&receiver)) return 0;
+        table = hvalue(&receiver);
+        if (!(luaA_tableowner(table) & LUA_OBJECT_SHARED)) return 0;
+        key = op == OP_GETTABLE ? slots + c : NULL;
+        if (op == OP_GETI || (key != NULL && ttisinteger(key))) {
+          lua_Integer index = key == NULL ? c : ivalue(key);
+          if (!luaH_probeindex(G(L), table, index, slots + a)) return 0;
+        }
+        else {
+          if (key == NULL) key = p->k + c;
+          if (!ttisshrstring(key) || !strisinterned(tsvalue(key)) ||
+              !luaH_probeshort(G(L), table, tsvalue(key), slots + a)) return 0;
+        }
+        break;
+      }
+      case OP_RETURN: case OP_RETURN0: case OP_RETURN1:
+        first = a;
+        count = op == OP_RETURN ? GETARG_B(i) - 1 : op == OP_RETURN1;
+        goto commit;
+      default: return 0;
+    }
+  }
+  return 0;
+ commit:
+  if (gethookmask(L) != mask) return 0;
+  if (mask != 0) {
+    /* Never cross a hook event. A concurrent reset must win or cause
+    ** ordinary dispatch with no charge for the discarded probe. */
+    unsigned old = __atomic_load_n(&L->hookcount, __ATOMIC_SEQ_CST);
+    if (old <= ticks ||
+        !__atomic_compare_exchange_n(&L->hookcount, &old, old - ticks, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+      return 0;
+  }
+  luaX_invalidatearguments(&L->stack_gate);
+  int results = wanted == LUA_MULTRET ? cast_int(count) : wanted;
+  for (int j = 0; j < results; ++j) {
+    if (cast_uint(j) < count) { setobj2s(L, func + j, slots + first + j); }
+    else setnilvalue2s(func + j);
+  }
+  L->top.p = func + results;
+  L->poll_remaining -= ticks;
+  if (resumed != NULL) {
+    L->nCcalls = 1;
+    *resumed = cast_int(L->top.p - L->ci->func.p) - 1;
+    if (L->host_cache) luaE_returnhostcache(L);
+  }
+  else adjustresults(L, wanted);
+  return 1;
+}
+
+int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
+                      int nargs, int wanted, int *resumed) {
+  int done;
+  if (context->execution != NULL || context->api_region != NULL ||
+      luaX_contextpolicy(context) != NULL || context->limit == 0 ||
+      luaD_nativeposition() <= context->limit ||
+      !luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                              LUA_WORLD_ARM_TRACE)) return 0;
+  done = readcall(L, nargs, wanted, resumed);
+  luaX_leavesharedread(L);
+  return done;
+}
+#endif
+
 LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
                         int *nresults) {
   l_uint32 calls = luaX_parentcalls(from);
   int status;
+#if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
+  if (from == NULL && luaD_tryreadcall(L, luaE_getnativestackcontext(),
+                                        nargs, LUA_MULTRET, nresults))
+    return LUA_OK;
+#endif
   lua_lock(L);
   status = luaD_resume(L, calls, nargs, nresults);
   if (L->host_cache && !L->resume_active && L->native_depth == 0)

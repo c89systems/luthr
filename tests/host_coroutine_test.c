@@ -100,11 +100,91 @@ static void *parallel(void *arg) {
   return NULL;
 }
 
+static unsigned events, returned;
+
+static void observe(lua_State *L, lua_Debug *ar) {
+  require(lua_getinfo(L, "l", ar));
+  events = (events * 131u + (unsigned)ar->currentline) * 17u +
+           (unsigned)ar->event + 1u;
+  if (ar->event == LUA_HOOKRET)
+    ++returned;
+}
+
+static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
+  lua_State *co = lua_newthread(L);
+  events = 0;
+  returned = 0;
+  lua_sethook(co, observe,
+              interval ? LUA_MASKCOUNT : LUA_MASKCALL | LUA_MASKRET, interval);
+  lua_pushcfunction(co, identity);
+  for (int i = 0; i < 36; ++i) {
+    int wanted = i % 3 == 0 ? LUA_MULTRET : i % 3 == 1 ? 1 : 7;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+    lua_pushstring(co, i % 2 ? "two" : "one");
+    /* An explicit error handler always takes the ordinary protected path. */
+    require(lua_pcall(co, 1, wanted, full) == LUA_OK);
+    require(lua_gettop(co) == 1 + (wanted == LUA_MULTRET ? 5 : wanted));
+    require(lua_tointeger(co, 2) == (i % 2 ? 19 : 23));
+    if (wanted != 1) {
+      require(lua_tointeger(co, 3) == 61);
+      require(lua_toboolean(co, 4));
+      require(!strcmp(lua_tostring(co, 5), "literal"));
+      require(!strcmp(lua_tostring(co, 6), i % 2 ? "two" : "one"));
+      if (wanted == 7)
+        require(lua_isnil(co, 7) && lua_isnil(co, 8));
+    }
+    lua_settop(co, 1);
+  }
+  if (!interval)
+    require(returned == 36);
+  lua_settop(co, 0);
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_pushstring(co, "two");
+  int n;
+  require(lua_resume(co, full ? L : NULL, 1, &n) == LUA_OK && n == 5);
+  require(lua_tointeger(co, 1) == 19 && lua_tointeger(co, 2) == 61);
+  lua_sethook(co, NULL, 0, 0);
+  lua_pop(L, 1);
+  return events;
+}
+
+static void check_reads(lua_State *L) {
+  require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
+                           "return function(k)\n"
+                           " local a = t.items[k]\n"
+                           " return a, t[1], true, 'literal', k\n"
+                           "end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 48; ++i) {
+    unsigned expected = run_reads(L, ref, i, 1);
+    require(expected && run_reads(L, ref, i, 0) == expected);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  /* On a miss, the metamethod must run exactly once and keep its error. */
+  require(luaL_dostring(L, "local seen = 0\n"
+                           "local t = setmetatable({key = 42}, {__index = "
+                           "function() seen = seen + 1; error(seen, 0) end})\n"
+                           "return function(k) return t[k] end") == LUA_OK);
+  ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 1; i <= 32; ++i) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    lua_pushstring(L, "key");
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 42);
+    lua_pop(L, 1);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    lua_pushinteger(L, i);
+    require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN && lua_tointeger(L, -1) == i);
+    lua_pop(L, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  check_reads(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
     if (i == 16 || i == 32)

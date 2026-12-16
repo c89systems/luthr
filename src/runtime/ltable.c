@@ -6229,12 +6229,13 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
     global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
     lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
-    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow, unsigned *slot) {
+    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow, unsigned *slot,
+    unsigned limit) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
                                                : hashmod(size, hash);
   unsigned steps;
-  for (steps = 0; steps < size; steps++) {
+  for (steps = 0; steps < size && steps < limit; steps++) {
     Node *node = nodes + index;
     int next;
     if (samehashkey(node, key, keytag)) {
@@ -6298,7 +6299,7 @@ l_sinline int __attribute__((always_inline)) readshortpartition (
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   if (!readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                         key->hash, result, tag, layout, part, revision, 0, NULL,
-                        NULL, NULL)) return 0;
+                        NULL, NULL, UINT_MAX)) return 0;
   if (field != NULL && !tagisempty(*tag))
     saveregistrybinding(g, table, part, layout, revision, result, field);
   return 1;
@@ -6316,7 +6317,7 @@ static int __attribute__((noinline)) readshortcells (
     lu_byte *tag, uint64_t layout, LuaNamedBorrow *borrow) {
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow,
-                          NULL);
+                          NULL, UINT_MAX);
 }
 
 l_sinline int __attribute__((always_inline)) readshortimage (
@@ -6367,7 +6368,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
     return readshortcells(g, table, nodes, key, result, tag, sequence, borrow);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, result, tag, sequence, NULL, 0, 0, NULL,
-                          borrow, NULL);
+                          borrow, NULL, UINT_MAX);
 }
 
 /* Admission retains the node allocation while this reader samples a short
@@ -6398,6 +6399,40 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
     if (index >= size) break;
   }
   return 0;
+}
+
+/* A short storage ticket cannot wait for a writer or walk a collision
+** chain of arbitrary length. A miss may need a Lua metamethod. */
+int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  LuaHashDirectory *dir;
+  LuaHashPart *part = NULL;
+  uint64_t revision = 0;
+  lu_byte tag;
+  if ((layout & 1) || luaH_recordshape(nodes) != 0) return 0;
+  dir = luaH_hashdir(nodes);
+  if (dir != NULL) {
+    part = luaH_part(dir, distributedpart(key->hash));
+    revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+    if (revision & 1) return 0;
+    nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
+  }
+  else if (!(layout & LUA_TABLE_SPLIT_VALUES))
+    return readflatshort(table, nodes, key, layout, value);
+  return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
+                          key->hash, value, &tag, layout, part, revision,
+                          part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag);
+}
+
+int luaH_probeindex (global_State *g, Table *table, lua_Integer key,
+                     TValue *value) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Value *array = luaH_readarray(table);
+  unsigned i = retainedarrayindex(array, key);
+  return i != 0 && !(layout & (1 | LUA_TABLE_INTEGER_ARRAY)) &&
+    luaH_readvalue(g, array - i, arraytag(array, i - 1), value, layout) &&
+    luaH_samelayout(table, layout) && !isempty(value);
 }
 
 /* A userdata metatable often serves as its own __index table. Validate both
@@ -6794,7 +6829,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   if (part == NULL && L->strcache != NULL)
     hint = &L->strcache->pointer;
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision, 0, hint, NULL, NULL))
+                        res, &tag, sequence, part, revision, 0, hint, NULL, NULL, UINT_MAX))
     return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
@@ -7024,7 +7059,7 @@ luaAT_entry(, int, luaH_trygetshortslot,
   }
   if (!availableread(L, t, layout) ||
       !readidentityhash(G(L), t, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                       key->hash, res, tag, layout, NULL, 0, 1, NULL, NULL, hint))
+                       key->hash, res, tag, layout, NULL, 0, 1, NULL, NULL, hint, UINT_MAX))
     return 0;
   *tag = finishsharedread(L, t, res, *tag, layout);
   return 1;

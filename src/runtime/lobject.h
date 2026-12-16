@@ -674,6 +674,7 @@ typedef struct Proto {
   lu_byte scalar_ticks;  /* longest successful bounded scalar path */
   int16_t scalar_scale;  /* optional single-integer-argument transform */
   uint16_t scalar_mask;  /* side-effect-free instructions in that body */
+  lu_byte read_ticks;  /* verified straight-line read body, including return */
   int sizeupvalues;  /* size of 'upvalues' */
   int sizek;  /* size of 'k' */
   int sizecode;

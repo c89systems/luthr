@@ -588,6 +588,65 @@ static int capturedoperand (Proto *p, int pc, int reg) {
   }
 }
 
+/* Validate straight-line, read-only functions before publishing a prototype.
+** All reads must be from initialized registers. A dynamic miss, including
+** a possible metamethod, discards the scratch frame without observable work. */
+static lu_byte readlength (const Proto *p) {
+  unsigned live;
+  int pc;
+  if (isvararg(p) || p->maxstacksize > LUA_SCALAR_REGISTERS ||
+      p->numparams > p->maxstacksize || p->sizecode > LUA_SCALAR_CODE_LIMIT)
+    return 0;
+  live = (1u << p->numparams) - 1;
+  for (pc = 0; pc < p->sizecode; ++pc) {
+    Instruction i = p->code[pc];
+    unsigned a = GETARG_A(i);
+#define initialized(r) ((r) < p->maxstacksize && (live & (1u << (r))))
+    switch (GET_OPCODE(i)) {
+      case OP_LOADI: case OP_LOADF: case OP_LOADFALSE: case OP_LOADTRUE:
+        break;
+      case OP_LOADK:
+        if (GETARG_Bx(i) >= p->sizek) return 0;
+        break;
+      case OP_MOVE: case OP_GETI:
+        if (!initialized(GETARG_B(i))) return 0;
+        break;
+      case OP_GETTABLE:
+        if (!initialized(GETARG_B(i)) || !initialized(GETARG_C(i))) return 0;
+        break;
+      case OP_GETUPVAL: case OP_GETTABUP:
+        if (GETARG_B(i) >= p->sizeupvalues) return 0;
+        if (GET_OPCODE(i) == OP_GETUPVAL) break;
+        goto constantkey;
+      case OP_GETFIELD:
+        if (!initialized(GETARG_B(i))) return 0;
+       constantkey:
+        if (GETARG_C(i) >= p->sizek || !ttisshrstring(&p->k[GETARG_C(i)]))
+          return 0;
+        break;
+      case OP_RETURN0:
+        return cast_byte(pc + 1);
+      case OP_RETURN1:
+        return initialized(a) ? cast_byte(pc + 1) : 0;
+      case OP_RETURN: {
+        int count = GETARG_B(i) - 1;
+        if (count < 0 || TESTARG_k(i) || GETARG_C(i) != 0 ||
+            a + count > p->maxstacksize) return 0;
+        while (count-- > 0) {
+          if (!initialized(a)) return 0;
+          ++a;
+        }
+        return cast_byte(pc + 1);
+      }
+      default: return 0;
+    }
+#undef initialized
+    if (a >= p->maxstacksize) return 0;
+    live |= 1u << a;
+  }
+  return 0;
+}
+
 static void scalarjoin (unsigned *live, lu_byte *depth, unsigned written,
                          lu_byte ticks) {
   if (*depth == 0) *live = written;
@@ -1108,7 +1167,10 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
       }
     }
   }
-  if (count == 0) lowerscalar(p);
+  if (count == 0) {
+    lowerscalar(p);
+    p->read_ticks = readlength(p);
+  }
   scalaraffine(p);
 #if LUA_SCALAR_MOD_GUARDS
   scalarmodguard(p);
@@ -1152,6 +1214,7 @@ static Proto *newproto (lua_State *L, int instructions) {
   f->numparams = 0;
   f->flag = instructions != 0 ? PF_INLINE_CODE : 0;
   f->maxstacksize = 0;
+  f->read_ticks = 0;
   f->scalar_ticks = 0;
   f->scalar_scale = 0;
   f->scalar_mask = 0;
