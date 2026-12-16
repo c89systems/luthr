@@ -287,7 +287,7 @@ static void linkwaiter (LuaWaiter *waiter, LuaExecution *execution,
                         LuaWaiter **waiters, LuaWaitQueue *queue) {
   waiter->execution = execution;
   waiter->queue = queue;
-  waiter->receiver = NULL;
+  waiter->transfer = NULL;
   if (queue != NULL) {
     lua_assert(execution != NULL);
     waiter->next = NULL;
@@ -369,9 +369,9 @@ int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
 }
 
 /* A scheduler wake publishes the receipt before the continuation resumes.
-** A matched receiver has no remaining right to access the transport. */
+** A matched peer has no remaining right to access the transport. */
 l_sinline int delivered (const LuaWaiter *waiter) {
-  return waiter->receiver != NULL && !checktag(waiter->receiver, LUA_VEMPTY);
+  return waiter->transfer != NULL && waiter->transfer->committed;
 }
 
 static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
@@ -457,7 +457,7 @@ int luaQ_cancelcleanupwait (lua_State *L, int record) {
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,
-                       int channel, TValue *receiver) {
+                       int channel, LuaChannelTransfer *transfer) {
   LuaExecution *execution = luaQ_current();
   LuaTaskRoot *task;
   LuaWorld *world;
@@ -503,7 +503,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
       ? execution : NULL,
     waiters, queue);
   if (eligible && wait.waiter.execution != NULL)
-    wait.waiter.receiver = receiver;
+    wait.waiter.transfer = transfer;
   if (!same) luaX_checksync(pthread_mutex_unlock(control));
   if (deadline != NULL)
     *status = waitdeadline(mutex, changed, &wait.waiter, deadline);
@@ -559,15 +559,17 @@ int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue
 }
 
 int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
-                      pthread_cond_t *changed, LuaWaiter **waiters,
-                      TValue *receiver) {
+                      pthread_cond_t *changed, LuaWaiter **waiters) {
   /* Close handlers must be able to leave a wait without another injected
   ** task stop interrupting the rest of the unwind. */
-  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1, receiver);
+  return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1, NULL);
 }
 
-int luaQ_waitspace (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
-  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 1, NULL);
+int luaQ_waittransfer (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue,
+                       TValue *slot) {
+  LuaChannelTransfer transfer = {slot, 0};
+  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 1,
+                  slot != NULL ? &transfer : NULL);
 }
 
 int luaQ_sleep (lua_State *L, int milliseconds) {
@@ -601,7 +603,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
 /* Under the predicate mutex, close stop registration before committing a
 ** delivery. An existing borrower still needs the mutex, so in that case
 ** leave both registration and lease retirement with the waiting call. */
-int luaQ_claimreceiver (lua_State *L, LuaWaiter *waiter) {
+int luaQ_claimtransfer (lua_State *L, LuaWaiter *waiter) {
   LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
   pthread_mutex_t *control = luaTK_waitcontrol(G(L), task);
   int claimed;

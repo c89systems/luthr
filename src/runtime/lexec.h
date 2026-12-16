@@ -124,12 +124,17 @@ typedef struct LuaOwner {
   void *token;
 } LuaOwner;
 
+typedef struct LuaChannelTransfer {
+  struct TValue *slot;  /* scalar source or destination owned by the parked call */
+  int committed;  /* published by scheduler wake, including for nil messages */
+} LuaChannelTransfer;
+
 typedef struct LuaWaiter {
   struct LuaWaiter *next;
   struct LuaWaiter **link;  /* predicate mutex; NULL after notification */
   struct LuaWaitQueue *queue;  /* set for FIFO waits */
   LuaExecution *execution;
-  struct TValue *receiver;  /* unrooted scalar destination while linked */
+  LuaChannelTransfer *transfer;
 } LuaWaiter;
 
 typedef struct LuaWaitQueue {
@@ -210,15 +215,12 @@ LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter **waiters);
 enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED,
        LUA_CHANNEL_DELIVERED };
+LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
+                                pthread_cond_t *changed, LuaWaiter **waiters);
 /* A delivered scalar has already retired the resource lease. Only that
 ** outcome returns without the predicate mutex. */
-LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
-                                pthread_cond_t *changed, LuaWaiter **waiters,
-                                struct TValue *receiver);
-/* Scheduled senders waiting for capacity retain channel cancellation
-** semantics. A consumer selects one sender, close releases the queue. */
-LUAI_FUNC int luaQ_waitspace (lua_State *L, pthread_mutex_t *mutex,
-                              LuaWaitQueue *queue);
+LUAI_FUNC int luaQ_waittransfer (lua_State *L, pthread_mutex_t *mutex,
+                                 LuaWaitQueue *queue, struct TValue *slot);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
 /* Returns only if there is no CLI group owner to close the VM. */
 LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);
@@ -238,7 +240,7 @@ LUAI_FUNC int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex,
 /* Selection under the resource mutex transfers the only right to wake.
 ** The scheduler keeps the selected waiter alive until wake is called. */
 LUAI_FUNC void luaQ_takewaiter (LuaWaiter *waiter);
-LUAI_FUNC int luaQ_claimreceiver (lua_State *L, LuaWaiter *waiter);
+LUAI_FUNC int luaQ_claimtransfer (lua_State *L, LuaWaiter *waiter);
 LUAI_FUNC void luaQ_wakewaiter (LuaWaiter *waiter);
 /* Called with a request-side borrow; no world mutex remains held. */
 LUAI_FUNC void luaQ_interrupt (LuaStopWait *wait);

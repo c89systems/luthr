@@ -230,7 +230,7 @@ LUAI_FUNC void luaSC_restorenative (LuaExecution *);
 LUAI_FUNC int luaSC_trymanaged (LuaExecution *);
 /* Caller owns world.mutex and has volunteered to complete a new minor. */
 LUAI_FUNC void luaSC_leadminor (lua_State *L);
-LUAI_FUNC void luaSC_hashconflict (lua_State *L, const void *cell);
+LUAI_FUNC void luaSC_writeconflict (lua_State *L, const void *cell);
 LUAI_FUNC int luaSC_submit (LuaScheduler *, LuaScheduledTask *, lua_State *, int);
 typedef struct LuaWorker {
   LuaScheduledTask task;  /* first, for dispatch and completion */

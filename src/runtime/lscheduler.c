@@ -1453,10 +1453,10 @@ static void poll (LuaExecution *execution, lua_State *L) {
   luaW_attach(L, depth);
 }
 
-/* Repeated CAS losses on one key indicate cache-line contention. Move
+/* Repeated conflicts on one hash cell or channel indicate contention. Move
 ** the next Lua quantum toward a shared carrier and let resource and
 ** native continuations retain their ordinary eligibility. */
-void luaSC_hashconflict (lua_State *L, const void *cell) {
+void luaSC_writeconflict (lua_State *L, const void *cell) {
   LuaExecution *execution = luaX_execution(L);
   LuaScheduledTask *task;
   LuaScheduler *s;
@@ -2898,7 +2898,7 @@ void luaSC_runworkers (lua_State *L, LuaScheduler *s, LuaWorker *workers,
     if (G(L)->cli_interrupt != NULL && luaQ_current() == NULL)
       interrupted = luaQ_waitcli(L, &join.mutex, &join.changed, &join.waiters);
     else
-      stopped = luaQ_waitchannel(L, &join.mutex, &join.changed, &join.waiters, NULL);
+      stopped = luaQ_waitchannel(L, &join.mutex, &join.changed, &join.waiters);
   }
   if (join.finished < started) {
     luaX_checksync(pthread_mutex_unlock(&join.mutex));

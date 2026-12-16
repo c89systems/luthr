@@ -76,6 +76,46 @@ for capacity = 0, 1 do
     assert(count == rounds)
 end
 
+-- Exercise both queues on one ring. Interleave scalar handoffs with
+-- rooted messages, force wraparound and drain after the last send.
+for _, capacity in ipairs({1, 7, 64}) do
+    local q, sent, chunks = channel(capacity), channel(workers), channel(workers)
+    for i = 1, workers do
+        spawn(function()
+            local values = {}
+            while true do
+                local v, ok = q:recv()
+                if not ok then break end
+                values[#values+1] = type(v) == "table" and v[1] or v
+            end
+            chunks:send(values)
+        end)
+        spawn(function(base)
+            for step = 1, rounds do
+                local ticket = base + step
+                if step % 17 == 0 then q:send({ticket})
+                else q:send(ticket) end
+            end
+            sent:send(true)
+        end, (i-1)*rounds)
+    end
+    for _ = 1, workers do assert(sent:recv()) end
+    q:close()
+    local tickets = {}
+    for _ = 1, workers do
+        local batch, ok = chunks:recv()
+        assert(ok)
+        local last = {}
+        for _, v in ipairs(batch) do
+            local producer = (v-1)//rounds
+            assert(v > 0 and v <= workers*rounds and not tickets[v])
+            assert(not last[producer] or last[producer] < v)
+            last[producer], tickets[v] = v, true
+        end
+    end
+    for i = 1, workers*rounds do assert(tickets[i]) end
+end
+
 -- Wait until every sender is parked. A receive releases one position,
 -- while close and explicit finalization must release all remaining calls.
 local tasks = require("luthr.tasks")

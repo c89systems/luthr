@@ -4963,7 +4963,7 @@ l_sinline int __attribute__((always_inline)) replacepublishedhash (
       return 1;
     }
     if ((old & LUA_HASH_CELL_EPOCH) == epoch)
-      luaSC_hashconflict(L, cell);
+      luaSC_writeconflict(L, cell);
   }
   return 0;
 }
@@ -5009,7 +5009,7 @@ l_sinline LUA_ARM_INLINE int storeshortcell (lua_State *L, Table *table, Node *n
       return 1;
     }
     if ((old & LUA_HASH_CELL_EPOCH) == epoch)
-      luaSC_hashconflict(L, cell);
+      luaSC_writeconflict(L, cell);
   }
   return 0;
 }

@@ -387,9 +387,9 @@ void __wrap_luaX_poll(lua_State *L) {
     unsigned index = task->carrier->index == 0 ? 1 : 0;
     const void *cell = (void *)(uintptr_t)((index + s->config.slots) * 64);
     for (unsigned i = 0; i < 3; i++)
-      luaSC_hashconflict(L, cell);
+      luaSC_writeconflict(L, cell);
     require(task->write_carrier == NULL);
-    luaSC_hashconflict(L, cell);
+    luaSC_writeconflict(L, cell);
     require(task->write_move && task->write_carrier->index == index);
     route = task->write_carrier;
     if (f->hash_expiry) {
