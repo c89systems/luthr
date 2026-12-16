@@ -2462,6 +2462,34 @@ static void check_native_calls(lua_State *L) {
           field_calls == 700 && field_ticks != 0);
 }
 
+static void check_first_resume_loop(lua_State *L) {
+  require(luaL_dostring(L,
+                        "local create,resume=coroutine.create,coroutine.resume "
+                        "local function twice(i) return i*2 end "
+                        "return function() local sum=0 "
+                        "for i=1,700 do "
+                        "  local ok,n=resume(create(twice),i) "
+                        "  if not ok then error(n) end "
+                        "  sum=sum+n "
+                        "end return sum end") == LUA_OK);
+  const LClosure *loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  require(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 490700);
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+  /* With collection stopped, allocating a thread for every scalar first
+   * resume would retain at least one lua_State per iteration. */
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  int before = lua_gc(L, LUA_GCCOUNT);
+  require(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 490700);
+  int growth = lua_gc(L, LUA_GCCOUNT) - before;
+  lua_gc(L, LUA_GCRESTART);
+  require(growth < (int)(700 * sizeof(lua_State) / 1024));
+  lua_pop(L, 1);
+}
+
 static void check_lua_calls(lua_State *L) {
   const LClosure *loop, *callee;
   require(
@@ -2837,6 +2865,7 @@ int main(int argc, char **argv) {
              strcmp(argv[1], "lua_calls_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "lua_calls_incremental") == 0 ? LUA_GCINC
                                                             : LUA_GCGEN);
+    check_first_resume_loop(L);
     check_lua_calls(L);
   } else if (strcmp(argv[1], "native_results_incremental") == 0 ||
              strcmp(argv[1], "native_results_generational") == 0) {

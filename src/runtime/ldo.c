@@ -1540,6 +1540,10 @@ static int tryloopmanaged (LuaLoopFrame *frame, StkId func, StkId top,
                            const Instruction *at) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
+  /* The VM can evaluate an immediate first resume across several opcodes.
+  ** Leave the create call intact until it has checked that sequence. */
+  if (GETARG_C(*at) == 2 && top - func == 2 &&
+      fvalue(s2v(func)) == luaB_cocreate) return 0;
   if (frame->detached != NULL || gethookmask(L) || caller->u.l.trap ||
       L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) ||
       caller->u.l.captures != 0 || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
