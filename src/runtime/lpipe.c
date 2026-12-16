@@ -23,17 +23,25 @@ typedef struct Delivery {
   int received;
 } Delivery;
 
+typedef struct PipeStats {
+  size_t bytes, peak;
+  lua_Unsigned sent, received;
+} PipeStats;
+
 typedef struct Pipe {
   const void *identity;
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   LuaWaiter *waiters;
   unsigned capacity, head, count, calls, sending, receiving;
-  size_t bytes, peak;
-  lua_Unsigned sent, received;
   Delivery *pending;  /* sender's live stack record during a rendezvous */
-  int ready, closed, finalizing, values, rendezvous;
+  lu_byte ready, closed, finalizing, values, rendezvous;
+  PipeStats stats[];  /* chunk pipes alone track byte counts */
 } Pipe;
+
+static size_t pipesize (int values) {
+  return sizeof(Pipe) + (values ? 0 : sizeof(PipeStats));
+}
 
 typedef struct Access {
   Udata *owner;
@@ -51,7 +59,8 @@ static Pipe *checkedpipe (lua_State *L, Udata *owner) {
   if (owner->metatable == NULL ||
       (owner->metatable != channel &&
        owner->metatable != __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE)) ||
-      owner->len != sizeof(Pipe) || owner->nuvalue == 0) return NULL;
+      owner->nuvalue == 0 ||
+      owner->len != pipesize(owner->metatable == channel)) return NULL;
   pipe = cast(Pipe *, getudatamem(owner));
   if (pipe->identity != &identity || pipe->capacity != owner->nuvalue ||
       pipe->values != (owner->metatable == channel)) return NULL;
@@ -105,7 +114,7 @@ static void discard (lua_State *L, Access *access) {
     __atomic_store_n(&access->owner->uv[i].uv.tt_, LUA_VNIL, __ATOMIC_RELEASE);
   }
   access->pipe->head = access->pipe->count = 0;
-  access->pipe->bytes = 0;
+  if (!access->pipe->values) access->pipe->stats->bytes = 0;
   access->pipe->pending = NULL;
 }
 
@@ -249,7 +258,7 @@ int luaB_trysend (lua_State *L, StkId func) {
   if (L->top.p - func < 3 || !ttisfulluserdata(s2v(func + 1)) ||
       iscollectable(s2v(func + 2))) return 0;
   owner = uvalue(s2v(func + 1));
-  if (owner->nuvalue != 1 || owner->len != sizeof(Pipe)) return 0;
+  if (owner->nuvalue != 1 || owner->len != pipesize(1)) return 0;
   luaC_tracepointer(L, obj2gco(owner));
   held = luaA_tryscan(L, obj2gco(owner));
   if (!held) return 0;
@@ -310,9 +319,12 @@ static int send (lua_State *L, int values) {
       luaA_store(L, &owner->uv[slot].uv, chunk);
       luaC_barrier(L, owner, chunk);
       pipe->count++;
-      pipe->bytes += size;
-      if (pipe->peak < pipe->bytes) pipe->peak = pipe->bytes;
-      pipe->sent += size;
+      if (!values) {
+        PipeStats *stats = pipe->stats;
+        stats->bytes += size;
+        if (stats->peak < stats->bytes) stats->peak = stats->bytes;
+        stats->sent += size;
+      }
       if (pipe->rendezvous) pipe->pending = &delivery;
       luaQ_wake(&pipe->changed, &pipe->waiters);
       while (pipe->rendezvous && !delivery.received && !pipe->closed) {
@@ -361,7 +373,8 @@ static int receivemethod (lua_State *L) {
       TValue *chunk = &owner->uv[pipe->head].uv;
       size_t size = 0;
       if (!values && (!ttisstring(chunk) ||
-          (size = tsslen(tsvalue(chunk))) > LUA_PIPE_CHUNK_MAX || size > pipe->bytes)) {
+          (size = tsslen(tsvalue(chunk))) > LUA_PIPE_CHUNK_MAX ||
+          size > pipe->stats->bytes)) {
         discard(L, &access);
         pipe->closed = 1;
         luaQ_wake(&pipe->changed, &pipe->waiters);
@@ -376,8 +389,10 @@ static int receivemethod (lua_State *L) {
       __atomic_store_n(&chunk->tt_, LUA_VNIL, __ATOMIC_RELEASE);
       pipe->head = (pipe->head + 1) % pipe->capacity;
       pipe->count--;
-      pipe->bytes -= size;
-      pipe->received += size;
+      if (!values) {
+        pipe->stats->bytes -= size;
+        pipe->stats->received += size;
+      }
       if (pipe->pending != NULL) {
         pipe->pending->received = 1;
         pipe->pending = NULL;
@@ -435,18 +450,18 @@ static int stats (lua_State *L) {
   Access access;
   Pipe *pipe = enter(L, &access);
   unsigned capacity = pipe->capacity, sending = pipe->sending, receiving = pipe->receiving;
-  size_t bytes = pipe->bytes, peak = pipe->peak;
-  lua_Unsigned sent = pipe->sent, received = pipe->received;
+  /* Lua can call the pipe method with a channel as its receiver. */
+  PipeStats measured = pipe->values ? (PipeStats){0} : *pipe->stats;
   int closed = pipe->closed, ready = pipe->ready;
   leave(L, &access);
   lua_createtable(L, 0, 9);
 #define FIELD(name, value) \
   lua_pushinteger(L, cast(lua_Integer, (value))); lua_setfield(L, -2, (name))
   FIELD("capacity", capacity);
-  FIELD("buffered_bytes", bytes);
-  FIELD("peak_bytes", peak);
-  FIELD("sent_bytes", sent);
-  FIELD("received_bytes", received);
+  FIELD("buffered_bytes", measured.bytes);
+  FIELD("peak_bytes", measured.peak);
+  FIELD("sent_bytes", measured.sent);
+  FIELD("received_bytes", measured.received);
   FIELD("waiting_senders", sending);
   FIELD("waiting_receivers", receiving);
 #undef FIELD
@@ -487,6 +502,7 @@ static void metatable (lua_State *L, int values) {
 }
 
 static void newpipe (lua_State *L, unsigned slots, int values, int rendezvous) {
+  size_t size = pipesize(values);
   Pipe *pipe;
   Udata *owner;
   Table *mt;
@@ -497,8 +513,8 @@ static void newpipe (lua_State *L, unsigned slots, int values, int rendezvous) {
   }
   metatable(L, values);
   mt = cast(Table *, lua_topointer(L, -1));
-  pipe = cast(Pipe *, lua_newuserdatauv(L, sizeof(Pipe), slots));
-  memset(pipe, 0, sizeof(*pipe));
+  pipe = cast(Pipe *, lua_newuserdatauv(L, size, slots));
+  memset(pipe, 0, size);
   pipe->identity = &identity;
   pipe->capacity = slots;
   pipe->values = values;

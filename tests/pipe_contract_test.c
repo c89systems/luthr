@@ -254,6 +254,31 @@ static void managed_identity(lua_State *state, int generational) {
   lua_settop(state, 0);
   require(pthread_barrier_destroy(&start) == 0);
 }
+static void channel_storage(lua_State *state) {
+  require(luaL_dostring(state, "return pipe(1), coroutine.channel(1), "
+                               "coroutine.channel(0)") == LUA_OK);
+  require(lua_rawlen(state, -1) == lua_rawlen(state, -2));
+  require(lua_rawlen(state, -2) < lua_rawlen(state, -3));
+  lua_setglobal(state, "sync");
+  lua_setglobal(state, "buffer");
+  lua_setglobal(state, "chunks");
+  execute(state,
+          "local stats=chunks.stats; chunks:send('abc'); buffer:send('xyz'); "
+          "collectgarbage('collect'); "
+          "for _,c in ipairs{sync, buffer} do "
+          "  local t=stats(c); assert(t.ready and not t.closed); "
+          "  assert(t.sent_bytes==0 and t.received_bytes==0 and "
+          "         t.buffered_bytes==0 and t.peak_bytes==0); "
+          "  local mt=debug.getmetatable(c); "
+          "  debug.setmetatable(c,debug.getmetatable(chunks)); "
+          "  assert(not pcall(stats,c)); debug.setmetatable(c,mt); "
+          "  c:close(); if c==buffer then assert(c:recv()=='xyz') end; "
+          "  local v,ok=c:recv(); assert(v==nil and ok==false); "
+          "  mt.__gc(c); assert(not stats(c).ready) "
+          "end; "
+          "assert(stats(chunks).buffered_bytes==3); "
+          "assert(chunks:recv()=='abc' and stats(chunks).received_bytes==3)");
+}
 static void *run(void *context) {
   struct fixture *test = context;
   lua_State *state = lua_newstate(allocate, test, 0);
@@ -269,7 +294,8 @@ static void *run(void *context) {
     managed_identity(state, strstr(test->mode, "generational") != NULL);
   else if (strcmp(test->mode, "managed") == 0)
     managed_contract(state);
-  else if (strcmp(test->mode, "contract") == 0)
+  else if (strcmp(test->mode, "contract") == 0) {
+    channel_storage(state);
     execute(
         state,
         "for _,n in ipairs({0,1,64}) do local p=pipe(n); "
@@ -288,7 +314,7 @@ static void *run(void *context) {
         "assert(getmetatable(p)==false); local mt=debug.getmetatable(p); "
         "mt.__gc(p); mt.__gc(p); assert(p:recv()==nil); "
         "assert(not p:stats().ready and not pcall(p.send,p,'a'))");
-  else if (strcmp(test->mode, "transfer_oom") == 0)
+  } else if (strcmp(test->mode, "transfer_oom") == 0)
     execute(
         state,
         "local p=pipe(); local s=string.rep('a',1024); "
