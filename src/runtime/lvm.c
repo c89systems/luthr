@@ -1590,7 +1590,7 @@ luaAT_entry(static __attribute__((noinline)), void, createtable,
       keys = site->keys;
       /* Placement only. Ownership and metamethods still follow the store. */
       if (site->projection == 0 && site->operand != NO_REG &&
-          L->task_owner != NULL && !L->task_nursery_closed &&
+          L->task_owner != NULL && L->task_nursery == LUA_NURSERY_OPEN &&
           ci->u.l.captures == 0) {
         const TValue *receiver = s2v(ci->func.p + 1 + site->operand);
         if (ttistable(receiver) &&

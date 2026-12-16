@@ -303,8 +303,12 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     registertask(L, task, execution,
                  task->detached ? LUA_TASK_RUNNING : LUA_TASK_ADMITTED);
     if (L->host_cache) luaE_returnhostpages(L);
+    lua_assert(!luaC_hastaskheap(L) && L->task_root_count == 0 &&
+               L->task_root_capacity == LUA_TASK_INLINE_ROOTS);
+    L->task_roots = task->roots;
+    L->task_root_index = task->root_index;
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
-    L->task_nursery_closed = 0;
+    L->task_nursery = LUA_NURSERY_OPEN;
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(control));
@@ -322,12 +326,21 @@ int luaTK_readmit (lua_State *parent, lua_State *L, LuaTaskRoot *task,
   return admit(L, task, execution, parent);
 }
 
+static void releaseowner (lua_State *thread) {
+  lua_assert(!luaC_hastaskheap(thread) && thread->task_root_count == 0 &&
+             thread->task_root_capacity == LUA_TASK_INLINE_ROOTS);
+  thread->task_roots = NULL;
+  thread->task_root_index = NULL;
+  __atomic_store_n(&thread->task_owner, NULL, __ATOMIC_RELEASE);
+}
+
 void luaTK_unadmit (LuaTaskRoot *task) {
   pthread_mutex_t *control = luaTK_control(task->global, task);
   luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->phase == LUA_TASK_ADMITTED && task->stop_wait == NULL);
   retirestop(task);
-  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
+  task->thread->task_nursery = LUA_NURSERY_INACTIVE;
+  releaseowner(task->thread);
   unregistertask(task);
   luaX_checksync(pthread_mutex_unlock(control));
 }
@@ -504,7 +517,7 @@ static int collect (lua_State *L, LuaTaskRoot *task, int *status, int *results) 
     sealing = 1;
   }
   luaC_retireseal(task->thread);
-  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELEASE);
+  releaseowner(task->thread);
   unregistertask(task);
   luaQ_wake(&world->changed, &task->waiters);
   luaX_checksync(pthread_mutex_unlock(control));

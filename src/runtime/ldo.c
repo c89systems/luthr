@@ -2330,6 +2330,11 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
     if (L->host_cache) luaE_returnhostcache(L);
   }
   else adjustresults(L, wanted);
+  /* Base frames can publish self-contained observations of committed
+  ** results. The actual values remain on the ordinary, traced stack. */
+  for (int j = 0; j < results && j < LUA_HOST_RESULTS; j++)
+    __atomic_store_n(&L->stack_gate.results[j],
+                     luaW_packargument(s2v(L->top.p - 1 - j)), __ATOMIC_RELEASE);
   return 1;
 }
 

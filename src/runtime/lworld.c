@@ -266,18 +266,33 @@ void luaW_unregister (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
-void luaW_trackpublisher (lua_State *L) {
-  LuaPublishShard *shard;
-  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL) return;
-  shard = publishershard(L);
-  luaX_checksync(pthread_mutex_lock(&shard->mutex));
+static void linkpublisher (LuaPublishShard *shard, lua_State *L) {
   L->publish_next = shard->head;
   if (L->publish_next != NULL)
     __atomic_store_n(&L->publish_next->publish_previous, &L->publish_next,
                      __ATOMIC_RELAXED);
   __atomic_store_n(&L->publish_previous, &shard->head, __ATOMIC_RELAXED);
   shard->head = L;
+}
+
+void luaW_trackpublisher (lua_State *L) {
+  LuaPublishShard *shard;
+  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL) return;
+  shard = publishershard(L);
+  luaX_checksync(pthread_mutex_lock(&shard->mutex));
+  linkpublisher(shard, L);
   luaX_checksync(pthread_mutex_unlock(&shard->mutex));
+}
+
+/* A bounded allocation holds a stack ticket which the collector must
+** join before draining publishers. It cannot wait for the shard. */
+int luaW_trytrackpublisher (lua_State *L) {
+  LuaPublishShard *shard = publishershard(L);
+  lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
+  if (pthread_mutex_trylock(&shard->mutex) != 0) return 0;
+  linkpublisher(shard, L);
+  luaX_checksync(pthread_mutex_unlock(&shard->mutex));
+  return 1;
 }
 
 unsigned luaW_activecount (LuaWorld *world) {

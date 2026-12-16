@@ -78,6 +78,11 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
 
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
+  unsigned result = ~cast_uint(idx);
+  if (result < LUA_HOST_RESULTS) {
+    uint64_t view = __atomic_load_n(&L->stack_gate.results[result], __ATOMIC_ACQUIRE);
+    if (view != 0) return view;
+  }
 #if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
   if (slot < LUA_NATIVE_ARGUMENTS) {
     uint64_t argument = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
@@ -147,9 +152,19 @@ l_sinline LUA_ARM_INLINE void luaX_invalidatearguments (LuaStackGate *gate) {
   }
 }
 
+/* Even an append changes the meaning of negative indices. Retire results
+** on every stack claim, including claims which preserve native arguments. */
+l_sinline void luaX_clearresults (LuaStackGate *gate) {
+  if (__atomic_load_n(&gate->results[0], __ATOMIC_RELAXED)) {
+    for (unsigned i = 0; i < LUA_HOST_RESULTS; i++)
+      __atomic_store_n(&gate->results[i], 0, __ATOMIC_RELEASE);
+  }
+}
+
 /* After reserving the gate, retire the view before touching stack slots. */
 l_sinline LUA_ARM_INLINE void luaX_claimstack (LuaStackGate *gate) {
   luaX_joinvalues(gate);
+  luaX_clearresults(gate);
   luaX_clearframeview(gate);
   luaX_invalidatearguments(gate);
 }
@@ -203,7 +218,10 @@ l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requ
   ** join it. A claim observing the subsequent gate release sees the
   ** active carrier preference and yields to it. */
   carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_ACQUIRE);
-  if (carrier == NULL) return 1;
+  if (carrier == NULL) {
+    luaX_clearresults(&L->stack_gate);
+    return 1;
+  }
   if (!luaX_isnativecarrier(carrier)) return 0;
   /* The current carrier owns this ticket and the published observations.
   ** A full borrower joins the ticket before changing either. */

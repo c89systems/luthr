@@ -137,6 +137,7 @@ LUAI_FUNC void luaW_unenroll (lua_State *L);
 LUAI_FUNC void luaW_unregister (lua_State *L);
 /* Enroll the owner of a nonempty allocation or table-retirement batch. */
 LUAI_FUNC void luaW_trackpublisher (lua_State *L);
+LUAI_FUNC int luaW_trytrackpublisher (lua_State *L);
 /* Caller holds world.mutex or has exclusive/quiescent VM ownership. */
 LUAI_FUNC unsigned luaW_activecount (LuaWorld *world);
 /* Admission records are local to a coroutine, not managed execution permits.

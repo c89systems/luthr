@@ -501,7 +501,7 @@ static TString *initshort (lua_State *L, void *memory, const char *str,
 
 static void publishshort (lua_State *L, stringtable *tb, TString *ts) {
   __atomic_fetch_add(&tb->nuse, 1, __ATOMIC_RELAXED);
-  luaC_publishobjects(L, obj2gco(ts), obj2gco(ts));
+  luaC_publishshort(L, obj2gco(ts));
 }
 
 l_sinline void *cachedshortmemory (lua_State *L, size_t size) {
@@ -509,7 +509,10 @@ l_sinline void *cachedshortmemory (lua_State *L, size_t size) {
   UNUSED(L); UNUSED(size);
   return NULL;
 #else
-  return luaM_trycachedbytes(L, size);
+  /* Do not enroll a new sweep page while holding an intern bucket. */
+  void *memory = luaM_trycachedobject(L, size);
+  if (memory != NULL) L->gc_check_pending = 1;
+  return memory;
 #endif
 }
 

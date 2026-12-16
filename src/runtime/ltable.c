@@ -2206,7 +2206,8 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
   Table *table;
   Value *values;
   if (!shared && L->task_owner != NULL) {
-    if (!luaC_trytasklayout(L, shape)) return NULL;
+    if (L->task_nursery != LUA_NURSERY_OPEN || !luaC_trytasklayout(L, shape))
+      return NULL;
     object = luaC_trytasktable(L, size, 0);
   }
   else object = luaC_trycachedtable(L, size);

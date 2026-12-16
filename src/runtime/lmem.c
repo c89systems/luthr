@@ -28,6 +28,7 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "ltable.h"
+#include "ltask.h"
 
 
 
@@ -1176,16 +1177,16 @@ void luaM_trimtaskpages (lua_State *L) {
   while ((page = *link) != NULL) {
     unsigned pool = taskpageindex(page->pool);
     lua_assert(!page->task_dirty);
-    if (page->used == 0 && page != L->task_alloc_pages[pool]) {
+    if (page->used == 0 && page != L->task_owner->pages[pool]) {
       *link = page->next;
       L->task_page_bytes -= page->bytes;
       page->next = discard;
       discard = page;
     }
     else {
-      LuaAllocPage *current = L->task_alloc_pages[pool];
+      LuaAllocPage *current = L->task_owner->pages[pool];
       if (taskpageavailable(page) && !taskpageavailable(current))
-        L->task_alloc_pages[pool] = page;
+        L->task_owner->pages[pool] = page;
       link = &page->next;
     }
   }
@@ -1236,7 +1237,7 @@ l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
 static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
                           unsigned pool, int refill, int bitmap) {
   unsigned index = taskpageindex(pool);
-  LuaAllocPage *page = L->task_alloc_pages[index];
+  LuaAllocPage *page = L->task_owner->pages[index];
   if (!taskpageavailable(page)) {
     size_t slotbytes = sizeof(LuaAllocBlock) + blockbytes +
       slotmetadata(blockbytes, pool);
@@ -1268,7 +1269,7 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));
     page->next = L->task_pages;
     page->previous = NULL;
-    L->task_pages = L->task_alloc_pages[index] = page;
+    L->task_pages = L->task_owner->pages[index] = page;
     L->task_page_bytes += bytes;
   }
   return taketaskslot(L, page, size, bitmap);
@@ -1318,7 +1319,7 @@ unsigned luaM_trytasktablerun (lua_State *L, size_t size, unsigned count,
                                LuaTableRun *run) {
   unsigned pool = size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
                                                : luaMP_sizeclass(size);
-  LuaAllocPage *page = L->task_alloc_pages[taskpageindex(pool)];
+  LuaAllocPage *page = L->task_owner->pages[taskpageindex(pool)];
   if (!taskpageavailable(page)) return 0;
   count = taketablerun(page, count, run);
   luaMP_setrange(page->trace_slots, run->first, count);

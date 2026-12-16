@@ -43,7 +43,7 @@ enum {
 };
 
 enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
-enum { LUA_NATIVE_ARGUMENTS = 8 };
+enum { LUA_NATIVE_ARGUMENTS = 8, LUA_HOST_RESULTS = 2 };
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
        LUA_NATIVE_FRAME_SHIFT = 2 };
 enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
@@ -108,6 +108,7 @@ typedef struct LuaStackGate {
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
   LuaStackWord values;  /* bounded API scope or idle append carrier */
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
+  uint64_t results[LUA_HOST_RESULTS];  /* top-relative host observations */
   void *native_carrier;  /* published and retired by this native activation */
 #if defined(__arm__)
   uint64_t result_view;  /* observed only while native_state announces it */

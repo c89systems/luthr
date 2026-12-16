@@ -38,7 +38,7 @@ typedef struct LuaWorldScope {
   unsigned heap;
   LuaApiRegion *api_region;  /* detached activation, restored only on attach */
 } LuaWorldScope;
-#define LUA_ALLOC_TABLE_POOL 11  /* bare tables with page-local first cells */
+#define LUA_ALLOC_TABLE_POOL 12  /* bare tables with page-local first cells */
 #define LUA_ALLOC_BINS (LUA_ALLOC_TABLE_POOL + 1)
 #define LUA_ALLOC_HOST_THREAD_POOL (2 * LUA_ALLOC_BINS)
 #define LUA_ALLOC_POOLS (LUA_ALLOC_HOST_THREAD_POOL + 1)

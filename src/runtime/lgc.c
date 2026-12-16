@@ -314,6 +314,16 @@ luaAT_entry(static, void, publishslot,
   luaMP_publishslot(L, page, epoch + 1);
 }
 
+/* Bootstrap strings can still move to fixedgc. Once initialization ends,
+** the page itself enumerates interned strings, even for task allocators. */
+void luaC_publishshort (lua_State *L, GCObject *o) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  if (page != NULL && completestate(G(L)))
+    publishslot(L, block, page);
+  else luaC_publishobjects(L, o, o);
+}
+
 void luaC_publishtaskuserdata (lua_State *L, GCObject *object) {
   LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
   LuaAllocPage *page = luaMP_page(block);
@@ -500,16 +510,16 @@ luaAT_entry(, GCObject *, luaC_newtable,
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
 }
 
-/* A registered publisher may extend its allocation batch under a stack
-** ticket. Enrollment, page refills and GC assistance require admission. */
+/* Start or extend an allocation batch under a stack ticket. Contended
+** enrollment, page refills and GC assistance require admission. */
 GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
 #if !defined(HARDMEMTESTS)
   GCObject *o;
-  if (!L->host_cache ||
-      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL ||
-      luaC_needassist(L) || luaC_cyclepressure(L) ||
+  if (!L->host_cache || luaC_needassist(L) || luaC_cyclepressure(L) ||
       (luaC_sweeping(L) ? L->trace_debt >= LUA_GC_ASSIST_BYTES
                          : luaC_needstep(L))) return NULL;
+  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
+      !luaW_trytrackpublisher(L)) return NULL;
   o = luaM_tryhostobject(L, size, tt == LUA_VTABLE);
   if (o != NULL) {
     o->tt = tt;
@@ -2930,15 +2940,17 @@ int luaC_sweepgray (GCObject *o) {
   return keep;
 }
 
+static void retryslot (LuaSweepWork *work, GCObject *object) {
+  if (work->retry == NULL) work->retry_tail = luaC_alloclink(object);
+  luaC_allocnext(object) = work->retry;
+  work->retry = object;
+}
+
 static void sweepslot (lua_State *L, LuaSweepWork *work, LuaAllocBlock *block,
                        uintptr_t header) {
   GCObject *object = cast(GCObject *, block + 1);
   int result = luaC_sweepobject(L, object, work->kind, work);
-  if (result == SWEEP_RETRY) {
-    if (work->retry == NULL) work->retry_tail = luaC_alloclink(object);
-    luaC_allocnext(object) = work->retry;
-    work->retry = object;
-  }
+  if (result == SWEEP_RETRY) retryslot(work, object);
   else if (result != SWEEP_RETIRED) {
     if (!isold(object))
       luaMP_young(luaMP_pageof(header), G(L)->sweep_plan.epoch + 1);
@@ -2968,6 +2980,7 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
     if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
         (work->kind == SWEEP_YOUNG && isold(object)) ||
         !iswhite(g, object)) return 0;
+    if (object->tt == LUA_VSHRSTR) return 0;  /* must unlink weak bucket */
     if (object->tt == LUA_VTABLE) {
       Table *table = gco2t(object);
       size = luaH_pooledsize(table);
@@ -3033,8 +3046,27 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
   if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
       (work->kind == SWEEP_YOUNG && isold(object)))
     return 0;
-  if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
-      isdead(G(L), object)) {
+  if (object->tt == LUA_VSHRSTR) {
+    /* A lookup can revive a white string until the bucket is claimed.
+    ** Only batch the return after unlinking. A busy bucket leaves the
+    ** slot allocated for the ordinary page retry pass. */
+    if (isdead(G(L), object)) {
+      TString *str = gco2ts(object);
+      int result = luaS_tryretire(L, str);
+      if (result == SWEEP_RETIRED) {
+        appendswept(returned, work->page, block, sizestrshr(tsslen(str)));
+        return 1;
+      }
+      if (result == SWEEP_RETRY) {
+        retryslot(work, object);
+        return 1;
+      }
+    }
+    if (work->kind != SWEEP_MAJOR || (header & LUA_BLOCK_BIRTH))
+      sweepslot(L, work, block, header);
+  }
+  else if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
+           isdead(G(L), object)) {
     lua_assert(!tofinalize(object));
     lua_assert(object->tt != LUA_VLNGSTR || gco2ts(object)->shrlen >= LSTRREG);
     appendswept(returned, work->page, block, luaC_objsize(object));
@@ -3171,8 +3203,6 @@ luaAT_entry(, void, luaC_scansweep,
             (lua_State *L, LuaSweepWork *work), (L, work)) {
   global_State *g = G(L);
   GCObject *object = work->next;
-  LuaSweepReturns returned = {0};
-  LuaAllocPage *stringpage = NULL;
   if (work->paged) {
     sweep_page_batch(L, work);
     settlesweep(L, work);
@@ -3204,30 +3234,7 @@ luaAT_entry(, void, luaC_scansweep,
       work->threads = object;
       continue;
     }
-    /* A pooled short string needs only a weak-index unlink before its
-    ** storage can go back to the page. Return adjacent blocks together,
-    ** using the same accounting as a page sweep. Host frees remain deferred. */
-    if (object->tt == LUA_VSHRSTR && isdead(g, object)) {
-      LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
-      LuaAllocPage *page = luaMP_page(block);
-      if (page != NULL) {
-        TString *string = gco2ts(object);
-        result = luaS_tryretire(L, string);
-        if (result == SWEEP_RETIRED) {
-          if (page != stringpage) {
-            returnswept(L, work, stringpage, &returned);
-            stringpage = page;
-          }
-          appendswept(&returned, page, block, sizestrshr(tsslen(string)));
-        }
-        else if (result == SWEEP_LIVE)
-          result = luaC_sweepobject(L, object, work->kind, work);
-      }
-      else result = luaC_sweepobject(L, object, work->kind, work);
-    }
-    else if (object->tt == LUA_VSHRSTR && work->kind == SWEEP_MAJOR)
-      result = SWEEP_LIVE;  /* already checked its mark above */
-    else result = luaC_sweepobject(L, object, work->kind, work);
+    result = luaC_sweepobject(L, object, work->kind, work);
     if (result == SWEEP_RETRY) {
       *work->tail = next;
       if (work->phase == SWEEP_THREADS) {
@@ -3248,7 +3255,6 @@ luaAT_entry(, void, luaC_scansweep,
       if (result == SWEEP_WATCH) queuework(&work->watch, object);
     }
   }
-  returnswept(L, work, stringpage, &returned);
   settlesweep(L, work);
 }
 

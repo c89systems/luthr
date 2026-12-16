@@ -37,6 +37,11 @@ typedef struct LuaTaskRoot {
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* one notice for the current stop_wait */
   pthread_mutex_t wait_mutex;
+  /* Only an admitted task can open a private nursery. Its page directory
+  ** and small root set live until collection of this task, across yields. */
+  uintptr_t roots[LUA_TASK_INLINE_ROOTS];
+  uint16_t root_index[2 * LUA_TASK_INLINE_ROOTS];
+  struct LuaAllocPage *pages[LUA_ALLOC_BINS + LUA_ALLOC_USERDATA_BINS];
 } LuaTaskRoot;
 
 /* Host waiters share world.changed. Detached records have one driver and

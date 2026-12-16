@@ -1661,15 +1661,15 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   Table *t;
 #if !defined(HARDMEMTESTS)
   if (localheap(L, 0)) {
-    /* This is a private cache hit with no backing allocation to pace. A
-    ** registered publisher lets a stop settle its batched byte accounting.
-    ** Leave refills and any GC assistance to the ordinary path. */
+    /* Host allocations handle pacing and publisher enrollment together
+    ** in luaC_tryhostobject. A task may only extend an existing batch. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
-        __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
-        !luaC_needassist(L) && !luaC_cyclepressure(L) &&
-        (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
-          : (!luaC_needstep(L) ||
-             __atomic_load_n(&G(L)->gcstep_pending, __ATOMIC_RELAXED)))) {
+        (L->host_cache ||
+         (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
+          !luaC_needassist(L) && !luaC_cyclepressure(L) &&
+          (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
+            : (!luaC_needstep(L) ||
+               __atomic_load_n(&G(L)->gcstep_pending, __ATOMIC_RELAXED)))))) {
       t = luaH_trycachedtable(L,
         asize == 0 && hsize == 0 ? NATIVE_SMALL_ARRAY : asize, hsize);
       if (t != NULL) {

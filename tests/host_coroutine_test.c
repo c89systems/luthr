@@ -148,6 +148,90 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   return events;
 }
 
+static void check_mixed_tables(lua_State *L) {
+  for (int n = 1; n <= 6; n++) {
+    for (int fields = 4; fields <= 9; fields++) {
+      lua_State *co = lua_newthread(L);
+      lua_createtable(co, n, fields);
+      for (int i = 1; i <= n; i++) {
+        lua_pushinteger(co, i);
+        lua_rawseti(co, 1, i);
+      }
+      for (int i = 1; i <= fields; i++) {
+        lua_pushfstring(co, "field%d", i);
+        lua_pushinteger(co, -i);
+        lua_rawset(co, 1);
+      }
+      lua_gc(L, LUA_GCCOLLECT);
+      /* Force both parts to grow and retain the original layout's values. */
+      for (int i = n + 1; i <= 64; i++) {
+        lua_pushinteger(co, i);
+        lua_rawseti(co, 1, i);
+      }
+      for (int i = fields + 1; i <= 64; i++) {
+        lua_pushfstring(co, "field%d", i);
+        lua_pushinteger(co, -i);
+        lua_rawset(co, 1);
+      }
+      lua_gc(L, LUA_GCCOLLECT);
+      for (int i = 1; i <= 64; i++) {
+        require(lua_rawgeti(co, 1, i) == LUA_TNUMBER);
+        require(lua_tointeger(co, -1) == i);
+        lua_pushfstring(co, "field%d", i);
+        require(lua_rawget(co, 1) == LUA_TNUMBER);
+        require(lua_tointeger(co, -1) == -i);
+        lua_pop(co, 2);
+      }
+      lua_pop(L, 1);
+      lua_gc(L, LUA_GCCOLLECT);
+    }
+  }
+}
+
+static void *replace_results(void *arg) {
+  lua_State *co = arg;
+  require(lua_tointeger(co, -2) == -73);
+  require(!strcmp(lua_tostring(co, -1), "original"));
+  lua_rotate(co, -2, 1);
+  lua_pushliteral(co, "other");
+  lua_replace(co, -2);
+  return NULL;
+}
+
+static void check_results(lua_State *L) {
+  require(luaL_dostring(L, "return function(x,y) return x,y end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_State *co = lua_newthread(L);
+  for (int i = 0; i < 128; i++) {
+    size_t n;
+    lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+    lua_pushinteger(co, i % 2 ? LUA_MAXINTEGER : -73);
+    lua_pushlstring(co, "x\0y", 3);
+    require(lua_pcall(co, 2, LUA_MULTRET, 0) == LUA_OK);
+    require(lua_isinteger(co, -2));
+    require(lua_tointeger(co, -2) == (i % 2 ? LUA_MAXINTEGER : -73));
+    const char *text = lua_tolstring(co, -1, &n);
+    require(text && n == 3 && !memcmp(text, "x\0y", n));
+    lua_pushboolean(co, 0);
+    require(!lua_toboolean(co, -1) && lua_type(co, -2) == LUA_TSTRING);
+    lua_settop(co, 0);
+  }
+  lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+  lua_pushinteger(co, -73);
+  lua_pushliteral(co, "original");
+  int results;
+  require(lua_resume(co, NULL, 2, &results) == LUA_OK && results == 2);
+  pthread_t worker;
+  require(!pthread_create(&worker, NULL, replace_results, co));
+  require(!pthread_join(worker, NULL));
+  require(!strcmp(lua_tostring(co, -2), "original"));
+  require(!strcmp(lua_tostring(co, -1), "other"));
+  lua_gc(L, LUA_GCCOLLECT);
+  require(!strcmp(lua_tostring(co, -1), "other"));
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+}
+
 static void check_reads(lua_State *L) {
   require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
                            "return function(k)\n"
@@ -315,7 +399,9 @@ int main(int argc, char **argv) {
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_storage(L);
+  check_mixed_tables(L);
   check_reads(L);
+  check_results(L);
   check_reentry(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {

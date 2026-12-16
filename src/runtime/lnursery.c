@@ -122,11 +122,14 @@ l_sinline unsigned rootlimit (const lua_State *L) {
 
 void luaC_freetaskroots (lua_State *L) {
   size_t size = luaC_taskrootbytes(L);
+  /* Error cleanup may execute arbitrary Lua and poll after the task has
+  ** returned. It must not reopen a nursery that is about to lose its owner. */
+  L->task_nursery = LUA_NURSERY_INACTIVE;
   lua_assert(L->task_root_count == 0);
   if (size != 0) {
     uintptr_t *roots = luaC_taskrootallocation(L);
-    L->task_roots = L->task_root_inline;
-    L->task_root_index = L->task_root_inline_index;
+    L->task_roots = L->task_owner->roots;
+    L->task_root_index = L->task_owner->root_index;
     L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
     indexroots(L);
     luaM_free_(L, roots, size);
@@ -180,7 +183,7 @@ static int taskspace (const lua_State *L, size_t bytes) {
 }
 
 static int nurseryopen (lua_State *L) {
-  return !L->task_nursery_closed && !gethookmask(L) && gcrunning(G(L));
+  return L->task_nursery == LUA_NURSERY_OPEN && !gethookmask(L) && gcrunning(G(L));
 }
 
 int luaC_tasktableeligible (lua_State *L, size_t bytes) {
@@ -285,7 +288,7 @@ int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
 static LuaAllocPage *detachtaskpages (lua_State *thread) {
   LuaAllocPage *pages = thread->task_pages;
   thread->task_pages = thread->task_young_pages = NULL;
-  memset(thread->task_alloc_pages, 0, sizeof(thread->task_alloc_pages));
+  memset(thread->task_owner->pages, 0, sizeof(thread->task_owner->pages));
   thread->task_page_bytes = 0;
   return pages;
 }
@@ -412,7 +415,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
   thread->task_unpaged_bytes = 0;
   clearroots(thread);
   thread->task_nursery_bytes = 0;
-  thread->task_nursery_closed = 1;
+  thread->task_nursery = LUA_NURSERY_SEALED;
 }
 
 void luaC_sealtask (lua_State *L) {
@@ -830,7 +833,7 @@ void luaC_endtask (lua_State *L) {
   L->task_unpaged_bytes = 0;
   clearroots(L);
   L->task_nursery_bytes = 0;
-  L->task_nursery_closed = 1;
+  L->task_nursery = LUA_NURSERY_SEALED;
   freeset(L, o, 1);
   discardtaskpages(L, pages);
   luaM_flushdebt(L);

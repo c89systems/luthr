@@ -181,6 +181,47 @@ static void mature_page(lua_State *state) {
   require(lua_tointeger(state, -1) == 43);
 }
 
+static unsigned interned(lua_State *state) {
+  unsigned count = 0;
+  for (unsigned i = 0; i < LUA_STRING_SHARDS; ++i)
+    count += G(state)->strt[i].nuse;
+  return count;
+}
+
+static void mature_string_page(lua_State *state) {
+  lua_gc(state, LUA_GCGEN);
+  lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+  const char *key = lua_pushliteral(state, "retained interned key");
+  GCObject *root = (GCObject *)lua_topointer(state, -1);
+  watched_page = luaMP_page((LuaAllocBlock *)root - 1);
+  require(watched_page != NULL);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(getage(root) == G_OLD);
+  page_visits = 0;
+  minor(state);
+  require(page_visits == 0);
+
+  watched_page = NULL;
+  unsigned before = interned(state);
+  for (unsigned pass = 0; pass < 3; pass++) {
+    for (unsigned i = 0; i < 2048; i++) {
+      char text[32];
+      int n = snprintf(text, sizeof(text), "temporary%c%u", 0, i);
+      lua_pushlstring(state, text, n);
+      lua_pop(state, 1);
+    }
+    require(interned(state) == before + 2048);
+    minor(state);
+    require(interned(state) == before);
+  }
+  require(lua_pushliteral(state, "retained interned key") == key);
+  require(lua_rawequal(state, 1, 2));
+  lua_pushliteral(state, "released interned key");
+  lua_gc(state, LUA_GCCOLLECT);
+  require(strcmp(lua_tostring(state, 3), "released interned key") == 0);
+  require(lua_pushliteral(state, "retained interned key") == key);
+}
+
 static void mature_userdata_page(lua_State *state, size_t size) {
   lua_gc(state, LUA_GCGEN);
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
@@ -335,6 +376,8 @@ int main(int argc, char **argv) {
     modes(state);
   else if (strcmp(argv[1], "mature_page") == 0)
     mature_page(state);
+  else if (strcmp(argv[1], "mature_string_page") == 0)
+    mature_string_page(state);
   else if (strcmp(argv[1], "mature_userdata_page") == 0)
     mature_userdata_page(state, sizeof(int));
   else if (strcmp(argv[1], "mature_medium_userdata_page") == 0) {

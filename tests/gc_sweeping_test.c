@@ -113,7 +113,7 @@ void __real_luaC_scansweep(lua_State *, LuaSweepWork *);
 void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   struct fixture *test = fixture;
   GCObject *object;
-  int candidate = work->page != NULL && test != NULL && test->revive == NULL;
+  int candidate = 0;
   if (work->page != NULL) {
     size_t stride = sizeof(LuaAllocBlock) + work->page->blockbytes;
     size_t cells = (luaMP_slotend(work->page) - LUA_ALLOC_PAGE_HEADER) / stride;
@@ -122,6 +122,10 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
       sweep_limit = cells;
     if (test != NULL && work->page == test->birth_page)
       test->birth_sweeps++;
+    if (test != NULL)
+      candidate =
+          test->revive == NULL ||
+          work->page == luaMP_page((const LuaAllocBlock *)test->revive - 1);
   }
   for (object = work->next; object != NULL;
        object = work->phase == SWEEP_GRAY ? *luaC_graylink(object)

@@ -416,6 +416,7 @@ typedef union LuaAllocationDebt {
 
 #define LUA_TASK_INLINE_ROOTS 32u
 #define LUA_TASK_DIRECT_ROOTS 256u
+enum { LUA_NURSERY_INACTIVE, LUA_NURSERY_OPEN, LUA_NURSERY_SEALED };
 
 typedef struct LuaRootSnapshot {
   CommonHeader;
@@ -524,19 +525,17 @@ struct lua_State {
   TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;
   unsigned task_finalizable;
-  uintptr_t task_root_inline[LUA_TASK_INLINE_ROOTS];
   size_t task_nursery_bytes;
   size_t task_live_bytes;
   size_t task_nursery_limit;
   unsigned task_root_count;
-  int task_nursery_closed;
+  int task_nursery;
   uint64_t withdrawn_debt;  /* bounded accounting retained across opaque C */
   uintptr_t *task_roots;  /* dense outgoing roots for shared snapshots */
   uint16_t *task_root_index;  /* hash slots contain dense indices plus one */
   unsigned task_root_capacity;
   lu_byte task_nursery_pending;
   lu_byte task_seal_requested;  /* atomic request, retired under world.mutex */
-  uint16_t task_root_inline_index[2 * LUA_TASK_INLINE_ROOTS];
   lu_byte private_spawn;  /* cleared permanently on observable identity */
   lu_byte task_mark_scan;  /* active mature scan, zero when idle */
   GCObject *task_old_objects;  /* first survivor in task_objects */
@@ -546,7 +545,6 @@ struct lua_State {
   unsigned task_unpaged_bytes;  /* headers and inline payload on task_objects */
   struct LuaAllocPage *task_pages;
   struct LuaAllocPage *task_young_pages;
-  struct LuaAllocPage *task_alloc_pages[LUA_ALLOC_BINS + LUA_ALLOC_USERDATA_BINS];
   size_t task_page_bytes;
   LuaNurseryTrace task_trace;
   CallInfo frames[2];  /* first activation and its first nested call */

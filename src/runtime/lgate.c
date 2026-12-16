@@ -142,6 +142,7 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->native_carrier = NULL;
   gate->native_state = 0;
   gate->values = 0;
+  for (i = 0; i < LUA_HOST_RESULTS; i++) gate->results[i] = 0;
 #if defined(__arm__)
   gate->result_view = 0;
 #endif
@@ -546,7 +547,7 @@ l_sinline uint64_t argumentshortstring (TString *string) {
   return argumentstring(getshrstr(string), string->shrlen, LUA_VSHRSTR);
 }
 
-static uint64_t argumentvalue (const TValue *value) {
+uint64_t luaW_packargument (const TValue *value) {
   int tag = ttypetag(value);
   switch (tag) {
     case LUA_VUSERDATA: return luaX_packuserdata(uvalue(value));
@@ -568,16 +569,12 @@ static uint64_t argumentvalue (const TValue *value) {
   return LUA_ARGUMENT_TAG(tag);
 }
 
-__attribute__((cold)) uint64_t luaW_packargument (const TValue *value) {
-  return argumentvalue(value);
-}
-
 void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
                                     unsigned dynamic) {
   lua_assert(dynamic != 0 && (dynamic >> LUA_NATIVE_ARGUMENTS) == 0);
   do {
     unsigned slot = cast_uint(__builtin_ctz(dynamic));
-    __atomic_store_n(&gate->arguments[slot], argumentvalue(s2v(arguments + slot)),
+    __atomic_store_n(&gate->arguments[slot], luaW_packargument(s2v(arguments + slot)),
                      __ATOMIC_RELEASE);
     dynamic &= dynamic - 1;
   } while (dynamic != 0);
@@ -600,7 +597,7 @@ luaAT_entry(, void, luaW_publishnativearguments,
   }
 #endif
   for (i = 0; i < limit; i++)
-    __atomic_store_n(&L->stack_gate.arguments[i], argumentvalue(s2v(args + i)),
+    __atomic_store_n(&L->stack_gate.arguments[i], luaW_packargument(s2v(args + i)),
                      __ATOMIC_RELEASE);
 }
 
@@ -1212,9 +1209,9 @@ void luaX_poll (lua_State *L) {
   /* A promotion closes only the current cohort. Retry after a Lua poll
   ** amortizes repeated escapes without disabling private allocation for
   ** the rest of a long-running task. */
-  if (l_unlikely(L->task_nursery_closed) &&
+  if (l_unlikely(L->task_nursery == LUA_NURSERY_SEALED) &&
       L->task_owner != NULL && L->native_depth == 0 && isLua(L->ci)) {
     lua_assert(!luaC_hastaskheap(L));
-    L->task_nursery_closed = 0;
+    L->task_nursery = LUA_NURSERY_OPEN;
   }
 }

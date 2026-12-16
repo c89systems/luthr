@@ -95,9 +95,27 @@ for _, finalize_while_waiting in ipairs({false, true}) do
     assert(closing:recv() == nil)
 end
 
+-- Cleanup can execute through multiple polls after the task has returned.
+-- Its allocations must outlive the retiring task when they escape.
+local reason = {}
+local retained
+local success, original = pcall(tasks.run, {function()
+    local cleanup <close> = setmetatable({}, {__close = function()
+        local rows = {}
+        for i = 1, 4096 do rows[i] = {value=i} end
+        retained = rows
+        for i = 1, 4096 do rows = {value=i} end
+        assert(rows.value == 4096)
+    end})
+    error(reason, 0)
+end}, 1)
+assert(not success and original == reason)
+collectgarbage("collect")
+for i = 1, 4096 do assert(retained[i].value == i) end
+retained = nil
+
 -- An error cancels a parked sibling and preserves the original error value.
 local parked, started = tasks.pipe(), tasks.pipe()
-local reason = {}
 local ok, failure = pcall(tasks.run, {
     function() started:send("ready"); parked:recv() end,
     function() assert(started:recv() == "ready"); error(reason, 0) end,

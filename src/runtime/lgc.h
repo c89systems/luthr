@@ -690,6 +690,7 @@ LUAI_FUNC GCObject *luaC_trycachedtable (lua_State *L, size_t size);
 LUAI_FUNC GCObject *luaC_newresultstring (lua_State *L, size_t size);
 LUAI_FUNC GCObject *luaC_tryresultstring (lua_State *L, size_t size);
 LUAI_FUNC void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail);
+LUAI_FUNC void luaC_publishshort (lua_State *L, GCObject *o);
 LUAI_FUNC void luaC_syncbarrier (lua_State *L, GCObject *o, GCObject *v);
 /* Collector-only: participants have finished all claimed publications. */
 LUAI_FUNC void luaC_drainbarriers (lua_State *L);
