@@ -8,5 +8,8 @@
     <Compile Include="../../big/dotnet/Big.cs" />
     <Compile Include="../../thread_ring/dotnet/ThreadRing.cs" />
     <Compile Include="../../ping_pong/dotnet/PingPong.cs" />
+    <Compile Include="../../bounded_buffer/dotnet/BoundedBuffer.cs" />
+    <Compile Include="../../snapshot/dotnet/Snapshot.cs" />
+    <Compile Include="../../mandelbrot/dotnet/Mandelbrot.cs" />
   </ItemGroup>
 </Project>

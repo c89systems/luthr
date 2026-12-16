@@ -102,7 +102,8 @@ class Runner(unittest.TestCase):
 
     def invoke(self, script, binary, code=0, **options):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("BENCH_", "SKYNET_", "BIG_", "THREAD_RING_", "PING_PONG_"))}
+               if not k.startswith(("BENCH_", "SKYNET_", "BIG_", "THREAD_RING_", "PING_PONG_",
+                                 "SNAPSHOT_", "BOUNDED_BUFFER_", "MANDELBROT_"))}
         env.update(BENCH_SLOTS="1", BENCH_SAMPLES="2")
         env.update(options)
         result = subprocess.run(
@@ -115,17 +116,23 @@ class Runner(unittest.TestCase):
     def test_suite(self):
         self.invoke("common/suite.sh", LUTHR, BENCH_RUNTIMES="luthr python3",
                     SKYNET_LEAVES="100", BIG_ACTORS="17", BIG_ROUNDS="65",
-                    THREAD_RING_ACTORS="7", THREAD_RING_HOPS="23", PING_PONG_ROUNDS="37")
+                    THREAD_RING_ACTORS="7", THREAD_RING_HOPS="23", PING_PONG_ROUNDS="37",
+                    BOUNDED_BUFFER_PAIRS="4", BOUNDED_BUFFER_ITEMS="65",
+                    SNAPSHOT_READERS="2", SNAPSHOT_UPDATES="2", MANDELBROT_SIZE="32")
         for name, field, result, units in [
             ("skynet", "sum", 4950, 111), ("big", "ticket_sum", 611065, 2210),
             ("thread_ring", "winner", 3, 23), ("ping_pong", "echoes", 37, 74),
+            ("bounded_buffer", "ticket_sum", 33930, 260),
+            ("snapshot", "key_sum", 536903680, 65536),
+            ("mandelbrot", "weighted_iterations", 667940, 1024),
         ]:
             with self.subTest(name=name):
                 (path,) = (self.root / "results" / name).glob("*/samples.tsv")
                 rows = table(path)
                 self.assertEqual([r["runtime"] for r in rows],
                                  ["luthr", "python3", "python3", "luthr"])
-                metric = "tasks" if name == "skynet" else "messages"
+                metric = {"skynet": "tasks", "snapshot": "lookups", "bounded_buffer": "items",
+                          "mandelbrot": "pixels"}.get(name, "messages")
                 for r in rows:
                     self.assertEqual(int(r[field]), result)
                     self.assertEqual(r["status"], "0")
@@ -146,7 +153,7 @@ class Runner(unittest.TestCase):
                     self.assertEqual(row["completed"], "2")
                     if name != "skynet":
                         self.assertEqual(row["p95_ms"], "-")
-                        self.assertAlmostEqual(float(row["messages_per_s"]), units * 1e9 / median, delta=0.5)
+                        self.assertAlmostEqual(float(row[metric + "_per_s"]), units * 1e9 / median, delta=0.5)
                     if name == "ping_pong":
                         self.assertAlmostEqual(float(row["ns_per_round_trip"]), median / 37, delta=0.001)
                     if name == "thread_ring":
@@ -157,6 +164,8 @@ class Runner(unittest.TestCase):
             ("big", "BIG_ACTORS", "1"), ("big", "BIG_ROUNDS", "10000001"),
             ("thread_ring", "THREAD_RING_HOPS", "0"), ("thread_ring", "THREAD_RING_ACTORS", "1"),
             ("ping_pong", "PING_PONG_ROUNDS", "01"), ("ping_pong", "BENCH_SLOTS", "1 1"),
+            ("bounded_buffer", "BOUNDED_BUFFER_PAIRS", "1024"),
+            ("snapshot", "SNAPSHOT_READERS", "1"), ("mandelbrot", "MANDELBROT_SIZE", "42"),
             ("skynet", "SKYNET_BATCH", "3"), ("skynet", "BENCH_RUNTIMES", "go go"),
         ]:
             with self.subTest(key=key):

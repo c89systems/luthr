@@ -1,4 +1,4 @@
-# Build only selected runtimes. The three messaging workloads share binaries.
+# Build only selected runtimes. The workloads other than Skynet share binaries.
 export GOCACHE="$build/go-cache" GOTOOLCHAIN=local GOTELEMETRY=off
 export DOTNET_CLI_HOME="$build/dotnet-home" DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_NOLOGO=1
@@ -17,7 +17,7 @@ mkdir -p "$build"
         sha256sum "${luthr%/*}/libluthr.so.0"
     fi
     if [[ $src == common ]]; then
-        sha256sum {big,thread_ring,ping_pong}/{luthr/*.lua,go/*.go,dotnet/*.cs,rust/*.rs,python3/*.py}
+        sha256sum {big,thread_ring,ping_pong,bounded_buffer,snapshot,mandelbrot}/{luthr/*.lua,go/*.go,dotnet/*.cs,rust/*.rs,python3/*.py}
     fi
     for runtime in "${runtimes[@]}"; do
         case $runtime in

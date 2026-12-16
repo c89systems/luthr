@@ -73,8 +73,8 @@ and `luthr.sort_by`.
 
 Use [`coroutine.spawn` and `coroutine.channel`](docs/cli.md#spawn-and-channels)
 to run independent Lua functions in one VM and pass values between them.
-The source checkout includes Skynet, Big, Thread Ring and Ping Pong for
-Luthr, Go, C#/.NET, Rust and Python 3. Run all four with `make benchmark-suite`
+The source checkout includes seven headless benchmarks for
+Luthr, Go, C#/.NET, Rust and Python 3. Run them with `make benchmark-suite`
 on native Linux. See `demo/README.md` for the cross-language settings.
 The Stack Six panel shows how players waiting on TCP replies share a VM with players that
 are still running. See `demo/stack_six/README.md` for setup.

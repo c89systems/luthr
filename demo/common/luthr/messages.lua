@@ -16,10 +16,13 @@ local function spawn(fn, ...)
     coroutine.spawn(worker, fn, ...)
 end
 
-local warmup = assert(({big=10, thread_ring=31, ping_pong=2})[name])
+local warmup = assert(({
+    big={10, 1000}, thread_ring={31, 1000}, ping_pong={2, 1000},
+    bounded_buffer={2, 1000}, snapshot={2, 2}, mandelbrot={32, 128},
+})[name])
 local root = assert(arg[0]:match("^(.*)common/luthr/messages%.lua$"))
 local run = assert(loadfile(root .. name .. "/luthr/" .. name .. ".lua"))(spawn, clock)
-run(warmup, 1000)
+run(warmup[1], warmup[2])
 local actual = tasks.snapshot().slots
 assert(actual == slots, ("requested %d slots, got %d"):format(slots, actual))
 print(run(actors, iterations))

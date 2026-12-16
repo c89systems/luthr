@@ -116,6 +116,6 @@ for width in "${widths[@]}"; do
 done
 # Never report a survivor-only median.
 tail -n +2 "$table" | sort -k5,5n -k1,1 -k10,10n | \
-    awk -v workload="$workload" -v units="$units" -v steps="$steps" -f common/summary.awk | \
+    awk -v rate_label="$rate_label" -v workload="$workload" -v units="$units" -v steps="$steps" -f common/summary.awk | \
     tee "$run/summary.tsv"
 exit "$failed"

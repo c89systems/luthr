@@ -1,7 +1,7 @@
 # Input sorted by width, runtime and workload nanoseconds.
 BEGIN {
     printf "runtime\tslots\tcompleted\tattempted\tmedian_ms"
-    if (workload != "skynet") printf "\tmessages_per_s\tp95_ms"
+    if (workload != "skynet") printf "\t%s\tp95_ms", rate_label
     if (workload == "thread_ring") printf "\tns_per_hop"
     if (workload == "ping_pong") printf "\tns_per_round_trip"
     print ""
