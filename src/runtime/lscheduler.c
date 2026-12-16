@@ -1875,7 +1875,7 @@ static LuaScheduledTask *trimspawns (LuaExecutionSlot *slot) {
 ** another. Transfer the private root pin with the guarded mapping and
 ** retired record. Serialize mapping misses outside the scheduler locks. */
 static LuaScheduledTask *poolspawns (LuaScheduler *s, LuaScheduledTask *batch) {
-  unsigned limit = s->config.slots < MAX_SPARES / SPARES_PER_SLOT
+  unsigned limit = s->config.slots <= MAX_SPARES / SPARES_PER_SLOT
                  ? s->config.slots * SPARES_PER_SLOT : MAX_SPARES;
   luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
   while (batch != NULL && s->spare_count < limit) {
