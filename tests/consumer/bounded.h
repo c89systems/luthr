@@ -1,0 +1,143 @@
+/* Compile the same host contract against each installed API. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef USE_FACADE
+#include <luthr/lua.h>
+typedef luthr_lua_state State;
+typedef luthr_lua_debug Debug;
+#define api(name) luthr_lua_##name
+#define aux(name) luthr_lua_l_##name
+#define code(name) LUTHR_LUA_##name
+#define zero_key luthr_lua_integer_make(0, 0)
+#else
+#ifdef __cplusplus
+#include <lua.hpp>
+#else
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
+#endif
+typedef lua_State State;
+typedef lua_Debug Debug;
+#define api(name) lua_##name
+#define aux(name) luaL_##name
+#define code(name) LUA_##name
+#define zero_key 0
+#endif
+
+#define check(expr)                                                            \
+  do {                                                                         \
+    if (!(expr)) {                                                             \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);               \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
+#define HEAP_LIMIT (4UL * 1024 * 1024)
+
+struct budget {
+  size_t live;
+  unsigned rejected;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static void *bounded_alloc(void *user, void *ptr, size_t old, size_t size) {
+  struct budget *budget = (struct budget *)user;
+  void *next;
+  if (!ptr)
+    old = 0; /* Lua can pass an object tag for a new allocation. */
+  check(old <= budget->live);
+  if (!size) {
+    budget->live -= old;
+    free(ptr);
+    return NULL;
+  }
+  if (size > HEAP_LIMIT - (budget->live - old)) {
+    budget->rejected++;
+    return NULL;
+  }
+  next = realloc(ptr, size);
+  if (next)
+    budget->live = budget->live - old + size;
+  return next;
+}
+
+static int oversized(State *L) {
+  api(newuserdatauv)(L, HEAP_LIMIT + 1, 0);
+  return 1;
+}
+
+static void interrupt(State *L, Debug *record) {
+  check(record->event == code(HOOKCOUNT));
+  api(sethook)(L, NULL, 0, 0);
+  aux(error)(L, "host instruction limit");
+}
+
+static int read_path(State *L) {
+  const char *path;
+  api(rawgeti)(L, 1, zero_key);
+  path = (const char *)api(touserdata)(L, -1);
+  check(path != NULL);
+  api(pushstring)(L, path);
+  return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+static void exercise(State *L, struct budget *budget) {
+  unsigned i;
+  check(L != NULL);
+  aux(openlibs)(L);
+  check(!budget->rejected);
+  api(pushcfunction)(L, oversized);
+  check(api(pcall)(L, 0, 0, 0) == code(ERRMEM));
+  check(budget->rejected && api(gettop)(L) == 1);
+  api(pop)(L, 1);
+
+  check(aux(loadstring)(L, "while true do end") == code(OK));
+  api(sethook)(L, interrupt, code(MASKCOUNT), 100);
+  check(api(pcall)(L, 0, 0, 0) == code(ERRRUN));
+  check(strstr(api(tostring)(L, -1), "host instruction limit") != NULL);
+  api(pop)(L, 1);
+
+  check(aux(newmetatable)(L, "host.fetch"));
+  api(pushcfunction)(L, read_path);
+  api(setfield)(L, -2, "path");
+  api(pushvalue)(L, -1);
+  api(setfield)(L, -2, "__index");
+  api(pop)(L, 1);
+
+  for (i = 0; i < 32; i++) {
+    State *co = api(newthread)(L);
+    int ref = aux(ref)(L, code(REGISTRYINDEX));
+    int n = 0;
+    char *data;
+    check(aux(loadstring)(
+              co, "local txn = ...; local self = coroutine.running(); "
+                  "coroutine.yield(txn.fetch:path()); collectgarbage(); "
+                  "assert(self == coroutine.running() and self ~= previous); "
+                  "previous = self; return txn.fetch:path()") == code(OK));
+    api(newtable)(co);
+    api(pushstring)(co, "fetch");
+    api(newtable)(co);
+    data = (char *)api(newuserdatauv)(co, sizeof("/42"), 0);
+    memcpy(data, "/42", sizeof("/42"));
+    api(rawseti)(co, -2, zero_key);
+    aux(setmetatable)(co, "host.fetch");
+    api(rawset)(co, -3);
+    check(api(resume)(co, L, 1, &n) == code(YIELD));
+    check(n == 1 && strcmp(api(tostring)(co, -1), "/42") == 0);
+    api(pop)(co, 1);
+    check(api(resume)(co, L, 0, &n) == code(OK));
+    check(n == 1 && strcmp(api(tostring)(co, -1), "/42") == 0);
+    api(pop)(co, 1);
+    aux(unref)(L, code(REGISTRYINDEX), ref);
+    check(api(gettop)(L) == 0);
+  }
+}

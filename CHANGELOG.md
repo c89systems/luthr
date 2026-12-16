@@ -4,6 +4,8 @@
 
 ### Added
 
+- Installed C and C++ hosts exercise both embedding APIs under memory
+  and instruction limits with static and shared libraries.
 - Standalone C embedding benchmarks for policy lookup, transaction
   construction, concurrent callbacks and snapshot publication.
 - Headless Skynet, Big, Thread Ring, Ping Pong, Bounded Buffer, Snapshot

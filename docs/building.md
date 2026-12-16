@@ -256,9 +256,13 @@ metadata, documentation and license notices. Installed consumers use a matching
 target toolchain and libc. See the root [README](../README.md#embed-luthr) for
 a complete embedding example and CMake linkage.
 
-The full suite installs and relocates an SDK, then builds and runs strict C89
-consumers through both CMake and pkg-config with static/shared linkage. It also
-loads a native module and checks public exports and installed documentation links.
+`make test` installs and relocates the SDK, then builds and runs strict C89
+consumers through CMake and pkg-config with static and shared linkage. C and
+C++ hosts exercise the C89 facade and the Lua 5.5 API with a capped allocator
+and an instruction hook. They check recovery from errors, coroutine identity
+across yields and collection, and memory release on close. Cross builds for
+macOS compile the C hosts. The suite also loads a native module and checks
+public exports and installed documentation links.
 
 The installed `luthr` interpreter resolves `libluthr` relative to its own
 location. `luthrc` links the static library. SDK test binaries use the

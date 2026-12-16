@@ -95,7 +95,7 @@ help:
 	  'make prerelease-hardening: run full Linux suites, performance gates, memory and race checks' \
 	  'make lifecycle-version-contract: validate the signed, tagged default-branch revision' \
 	  'make release: verify the signed release locally and assemble final tarballs under dist/' \
-	  'make format / format-check: format or check SDK and test C sources' \
+	  'make format / format-check: format or check SDK and test C and C++ sources' \
 	  'make clean: remove local build/, dist/ and .cache/'
 prepare:
 	if [[ "$(TARGET)" != arm64-apple-darwin || "$$(uname -s)" != Darwin ]]; then "$(LIFECYCLE_SCRIPTS_DIR)/cpkt-toolchains.sh" ensure "$(TARGET)"; fi
@@ -165,8 +165,8 @@ release:
 	bash "$(ROOT)/tools/release.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)"
 # Runtime sources retain Lua's formatting; format the SDK and tests here.
 format:
-	cd "$(ROOT)" && rg --files src include tests -g '*.[ch]' -g '!src/runtime/**' -0 | xargs -0 clang-format -i
+	cd "$(ROOT)" && rg --files src include tests -g '*.[ch]' -g '*.cpp' -g '!src/runtime/**' -0 | xargs -0 clang-format -i
 format-check:
-	cd "$(ROOT)" && rg --files src include tests -g '*.[ch]' -g '!src/runtime/**' -0 | xargs -0 clang-format --dry-run --Werror
+	cd "$(ROOT)" && rg --files src include tests -g '*.[ch]' -g '*.cpp' -g '!src/runtime/**' -0 | xargs -0 clang-format --dry-run --Werror
 clean:
 	rm -rf -- "$(ROOT)/build" "$(ROOT)/dist" "$(ROOT)/.cache"
