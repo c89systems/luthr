@@ -293,6 +293,30 @@ static void check_serial(lua_State *L) {
   }
   require(executable_requests == 1);
   lua_settop(L, 0);
+  /* Cover repeated budget exits, including descending loops and the
+   * final iteration at the integer limit. Use a count hook as a reference. */
+  require(luaL_dostring(L,
+                        "local function sum(first,last,step,total) "
+                        "  for i=first,last,step do total=total+i end "
+                        "  return total end "
+                        "assert(sum(1,10000,1,0)==50005000) "
+                        "assert(sum(1,10000,-1,7)==7) "
+                        "local n=math.maxinteger "
+                        "assert(sum(n-2,n,1,0)==n-5) "
+                        "local initial=setmetatable({}, {__add=function(_,v) "
+                        "  assert(v==10000); return v end}) "
+                        "local actual=sum(10000,-9,-3,initial) "
+                        "local ticks=0 "
+                        "debug.sethook(function() ticks=ticks+1 end,'',31) "
+                        "local expected=sum(10000,-9,-3,0) "
+                        "debug.sethook() "
+                        "assert(actual==expected and ticks>10) "
+                        "return sum") == LUA_OK);
+  const LClosure *sum = lua_topointer(L, -1);
+  require(sum != NULL && sum->p->sizeloops == 1);
+  if (!deny_execute)
+    require(sum->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
   require(G(L)->native_loop_bytes == 0);
 }

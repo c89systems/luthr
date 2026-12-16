@@ -1126,23 +1126,35 @@ static void checkintegerloop (Emitter *e, unsigned control) {
   }
 }
 
+static void loadcontrol (Emitter *e, unsigned control) {
+  emit(e, 0x4d, 0x8b, 0x9d);  /* mov r11, [r13 + count] */
+  word(e, slot(control));
+  emit(e, 0x4d, 0x8b, 0x95);  /* mov r10, [r13 + index] */
+  word(e, slot(control + 2));
+}
+
 static void backedge (Emitter *e, unsigned control, unsigned words,
-                      unsigned char *loop) {
+                      unsigned char *loop, int keepcontrol) {
   unsigned char *more, *again;
-  checkintegerloop(e, control);
+  if (!keepcontrol) {
+    checkintegerloop(e, control);
+    loadcontrol(e, control);
+  }
   charge(e);
-  loadvalue(e, control);
-  emit(e, 0x48, 0x85, 0xc0);  /* test rax, rax */
+  emit(e, 0x4d, 0x85, 0xdb);  /* test r11, r11 */
   more = branch(e, NOT_EQUAL);
   opcodepc(e, words);
   exitif(e, 0);
   linkbranch(e, more, e->next);
-  emit(e, 0x48, 0xff, 0xc8);  /* dec rax */
-  storevalue(e, control);
-  loadvalue(e, control + 2);
-  emit(e, 0x49, 0x03, 0x85);  /* add rax, [r13 + step] */
+  /* Publish both slots on every iteration, including before hook and
+  ** budget exits. Reentry always starts from the current Lua stack. */
+  emit(e, 0x49, 0xff, 0xcb);  /* dec r11 */
+  emit(e, 0x4d, 0x89, 0x9d);  /* mov [r13 + count], r11 */
+  word(e, slot(control));
+  emit(e, 0x4d, 0x03, 0x95);  /* add r10, [r13 + step] */
   word(e, slot(control + 1));
-  storevalue(e, control + 2);
+  emit(e, 0x4d, 0x89, 0x95);  /* mov [r13 + index], r10 */
+  word(e, slot(control + 2));
   again = branch(e, 0);
   linkbranch(e, again, loop);
 }
@@ -1253,13 +1265,15 @@ static void moveorload (Emitter *e, const Proto *p, Instruction ins) {
 }
 
 
-#if !defined(HARDSTACKTESTS)
-static int argumentsetup (OpCode op) {
+/* These operations use only stack operands and constants. Their emitted
+** code preserves r10/r11 and exits before calling a metamethod. */
+static int localoperation (OpCode op) {
   return op == OP_MOVE || op == OP_LOADK || op == OP_LOADI ||
          op == OP_LOADF || op == OP_LOADTRUE || op == OP_LOADFALSE ||
          (op >= OP_ADDI && op <= OP_MMBINK);
 }
 
+#if !defined(HARDSTACKTESTS)
 static uintptr_t literalargument (const Proto *p, Instruction ins) {
   TValue value;
   switch (GET_OPCODE(ins)) {
@@ -1284,7 +1298,7 @@ static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
   unsigned limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
   unsigned char *skip, *entry;
   if (limit < 3) return 0;
-  while (first != 0 && argumentsetup(GET_OPCODE(body[first - 1]))) --first;
+  while (first != 0 && localoperation(GET_OPCODE(body[first - 1]))) --first;
   if (pc - first < 3) return 0;
   for (i = 0; i < first; ++i) {
     if (GET_OPCODE(body[i]) == OP_JMP) {
@@ -1380,7 +1394,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned char *positions[LUA_LOOP_MAX_WORDS] = {NULL};
   NativeJump jumps[LUA_LOOP_MAX_WORDS];
   unsigned njumps = 0, array_site = 0, capture_site = 0;
-  int array_writes = 0, can_park = 0;
+  int array_writes = 0, can_park = 0, keepcontrol = 1;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
   _Static_assert(LUA_LOOP_MAX_WORDS <= 64, "the failed claims fit the site mask");
@@ -1392,6 +1406,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     if (op == OP_GETTABUP) ++e.capture_borrows;
     array_writes |= op == OP_SETTABLE;
     can_park |= !boundedloopop(op);
+    keepcontrol &= localoperation(op);
   }
   e.iteration_budget = !can_park;
   if (can_park) e.integer_reads = 0;
@@ -1400,6 +1415,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   entryframe(&e);
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
+  /* Loop validation excludes writes to all three control slots. Only
+  ** carry their values across a body that cannot call out or park. */
+  if (keepcontrol) loadcontrol(&e, control);
   loop = e.next;
   opcodepc(&e, 0);
   checkhooks(&e);
@@ -1414,7 +1432,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     beginstep(&e, pc);
     switch (op) {
       case OP_FORLOOP:
-        backedge(&e, control, site->words, loop);
+        backedge(&e, control, site->words, loop, keepcontrol);
         continue;
       case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
       case OP_LOADTRUE: case OP_LOADFALSE:
