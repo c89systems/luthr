@@ -443,7 +443,9 @@ void luaC_retireseal (lua_State *L) {
   if (task->seal_next != NULL) task->seal_next->seal_link = task->seal_link;
   task->seal_next = NULL;
   task->seal_link = NULL;
-  __atomic_store_n(&L->task_seal_requested, 0, __ATOMIC_RELAXED);
+  /* A detached collector can now retire the record under just its
+  ** shard lock. Publish completion of all accesses to the seal links. */
+  __atomic_store_n(&L->task_seal_requested, 0, __ATOMIC_RELEASE);
   if (g->seal_pending == NULL)
     luaQ_wake(&g->world.changed, &g->world.waiters);
 }

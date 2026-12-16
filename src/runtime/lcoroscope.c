@@ -25,7 +25,7 @@ int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope,
   int available;
   lua_assert(G(L) == G(co));
   lua_assert(L->native_depth != 0);  /* caller's C activation */
-  available = co->task_owner == NULL &&
+  available = __atomic_load_n(&co->task_owner, __ATOMIC_ACQUIRE) == NULL &&
               __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) == NULL &&
               co->resume_active == 0 && co->close_active == 0 &&
               co->callback_active == 0 &&
@@ -97,7 +97,7 @@ int luaO_status (lua_State *L, lua_State *co) {
   int status;
   if (L == co) return LUA_CO_RUNNING;
   lua_lock(co);
-  if (co->task_owner != NULL ||
+  if (__atomic_load_n(&co->task_owner, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL || co->resume_active ||
       co->close_active || co->callback_active)
     status = LUA_CO_NORMAL;

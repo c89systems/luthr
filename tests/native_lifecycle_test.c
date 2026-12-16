@@ -117,7 +117,7 @@ int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
       while (!f->peer_started)
         change(f);
       /* The peer still owns the slot. Another task remains runnable. */
-      require(__atomic_load_n(&f->scheduler.runnable, __ATOMIC_ACQUIRE) == 1);
+      require(luaSC_runnable(&f->scheduler) == 1);
       require(__atomic_load_n(&f->scheduler.handoff_epoch, __ATOMIC_SEQ_CST) !=
               f->release_epoch);
       unlock(f);

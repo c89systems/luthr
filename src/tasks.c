@@ -357,7 +357,7 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.affinity_cpus = scheduler->capacity.cpus;
   snapshot.quota_milli_cpus =
       (unsigned long)scheduler->capacity.effective_milli;
-  snapshot.runnable = __atomic_load_n(&engine->runnable, __ATOMIC_ACQUIRE);
+  snapshot.runnable = luaSC_runnable(engine);
   snapshot.native_active = luaSC_nativeactive(engine);
   check(pthread_mutex_lock(&engine->mutex));
   snapshot.callbacks_active = engine->callbacks_active;

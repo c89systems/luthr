@@ -289,7 +289,10 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     task->cli_group = !task->detached && !task->joined && G(L)->cli_group_active;
     if (!task->joined)
       task->managed_shell = task->cli_group || task->managed_pipe;
-    registertask(L, task, execution, LUA_TASK_ADMITTED);
+    /* Detached work is permanently bound to its scheduler driver,
+    ** including the intervals between voluntary Lua yields. */
+    registertask(L, task, execution,
+                 task->detached ? LUA_TASK_RUNNING : LUA_TASK_ADMITTED);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
     status = LUA_OK;
@@ -354,13 +357,19 @@ int luaTK_resume (LuaTaskRoot *task, int nargs, int *results) {
   if (task->global == NULL || results == NULL || nargs < 0 || !driver(task))
     return LUA_TK_INVALID;
   control = luaTK_control(task->global, task);
-  luaX_checksync(pthread_mutex_lock(control));
-  status = task->phase == LUA_TASK_ADMITTED ? LUA_OK : LUA_TK_INVALID;
-  if (status == LUA_OK) task->phase = LUA_TASK_RUNNING;
-  luaX_checksync(pthread_mutex_unlock(control));
-  if (status != LUA_OK) return status;
-  status = task->detached ? resumedetached(task, nargs, results)
-                          : lua_resume(task->thread, NULL, nargs, results);
+  if (task->detached) {
+    lua_assert(task->phase == LUA_TASK_RUNNING);
+    status = resumedetached(task, nargs, results);
+    if (status == LUA_YIELD) return status;
+  }
+  else {
+    luaX_checksync(pthread_mutex_lock(control));
+    status = task->phase == LUA_TASK_ADMITTED ? LUA_OK : LUA_TK_INVALID;
+    if (status == LUA_OK) task->phase = LUA_TASK_RUNNING;
+    luaX_checksync(pthread_mutex_unlock(control));
+    if (status != LUA_OK) return status;
+    status = lua_resume(task->thread, NULL, nargs, results);
+  }
   luaX_checksync(pthread_mutex_lock(control));
   task->status = status;
   task->results = *results;
@@ -485,7 +494,7 @@ static int collect (lua_State *L, LuaTaskRoot *task, int *status, int *results) 
     sealing = 1;
   }
   luaC_retireseal(task->thread);
-  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELAXED);
+  __atomic_store_n(&task->thread->task_owner, NULL, __ATOMIC_RELEASE);
   unregistertask(task);
   luaQ_wake(&world->changed, &task->waiters);
   luaX_checksync(pthread_mutex_unlock(control));

@@ -451,7 +451,7 @@ void __wrap_luaX_poll(lua_State *L) {
       require(pthread_cond_broadcast(&fixture->changed) == 0);
       require(pthread_mutex_unlock(&fixture->mutex) == 0);
       require(pthread_mutex_lock(&s->mutex) == 0);
-      while (__atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) == 0)
+      while (luaSC_runnable(s) == 0)
         require(pthread_cond_wait(&s->changed, &s->mutex) == 0);
       require(pthread_mutex_unlock(&s->mutex) == 0);
     } else
@@ -654,8 +654,7 @@ static int mark_running(lua_State *L) {
 enum { SLICE_PEERS = 3 };
 
 static void wait_slice_peers(lua_State *L) {
-  while (__atomic_load_n(&fixture->scheduler.runnable, __ATOMIC_ACQUIRE) <
-         SLICE_PEERS)
+  while (luaSC_runnable(&fixture->scheduler) < SLICE_PEERS)
     luaX_pollrequests(L);
 }
 
@@ -774,7 +773,8 @@ static void fairness(struct fixture *f, unsigned slots, int generational) {
     handoffs += f->tasks[i].handoffs;
   }
   require(f->started == TASKS && handoffs != 0);
-  require(f->scheduler.submitted == TASKS && f->scheduler.tasks == NULL);
+  require(luaSC_submitted(&f->scheduler) == TASKS &&
+          f->scheduler.tasks == NULL);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(f->finalized == TASKS);
   finish(f);
@@ -3320,7 +3320,8 @@ static void local_children(struct fixture *f) {
          "join_children(); done:recv(); return order",
          0);
   require(collect(f, 0, LUA_OK) == 213);
-  require(f->scheduler.submitted == 4 && luaSC_spawns(&f->scheduler) == 0);
+  require(luaSC_submitted(&f->scheduler) == 4 &&
+          luaSC_spawns(&f->scheduler) == 0);
   finish(f);
 }
 
@@ -3361,6 +3362,32 @@ static void private_spawn_cache(struct fixture *f) {
   finish(f);
 }
 
+static void spawn_bursts(struct fixture *f) {
+  init(f, 1);
+  f->scheduler.config.quantum_polls = 0;
+  submit(f, 0,
+         "local function child(c, n) c:send(n) end "
+         "local function burst(n) "
+         "  local c, seen = coroutine.channel(n), {} "
+         "  for i=1,n do coroutine.spawn(child, c, i) end "
+         "  for i=1,n do "
+         "    local k = c:recv() "
+         "    assert(k>=1 and k<=n and not seen[k]); seen[k]=true "
+         "  end "
+         "end "
+         "burst(768); collectgarbage('collect'); burst(768); return 42",
+         0);
+  require(collect(f, 0, LUA_OK) == 42);
+  require(luaSC_submitted(&f->scheduler) == 1537);
+  for (int i = 0; luaSC_spawns(&f->scheduler) != 0; i++) {
+    require(i < 5000);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  require(luaSC_runnable(&f->scheduler) == 0);
+  require(f->scheduler.spare_count > 0);
+  finish(f);
+}
+
 static void local_spawn_cache(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
@@ -3386,7 +3413,7 @@ static void local_spawn_cache(struct fixture *f) {
   require(records > 0 && records < 64);
   require(f->scheduler.slots[0].idle_spawn_count > 0);
   require(luaSC_spawns(&f->scheduler) == 0);
-  require(f->scheduler.submitted == 65);
+  require(luaSC_submitted(&f->scheduler) == 65);
   finish(f);
 }
 
@@ -4861,6 +4888,8 @@ int main(int argc, char **argv) {
     idle_notifications(f);
   else if (strcmp(argv[1], "private_spawn_cache") == 0)
     private_spawn_cache(f);
+  else if (strcmp(argv[1], "spawn_bursts") == 0)
+    spawn_bursts(f);
   else if (strcmp(argv[1], "local_spawn_cache") == 0)
     local_spawn_cache(f);
   else if (strcmp(argv[1], "local_children") == 0)

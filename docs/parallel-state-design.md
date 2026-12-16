@@ -38,9 +38,13 @@ readiness with context publication. A resumed task carries its state and
 ownership to the selected carrier.
 
 An execution slot is the scheduler's logical processor. It owns a run queue,
-allocation caches, and space for up to eight retired spawn records with their
-guarded stacks. A carrier borrows this state while it holds the slot. Each
-spawn gets a fresh execution context and an independent coroutine identity.
+allocation caches, and up to 96 retired spawn records with guarded stacks.
+At capacity, a processor moves 32 records to a shared reserve and releases
+any excess. The reserve grows on demand to 512 records per processor, capped
+at 4096 per VM on 64-bit platforms and 256 on 32-bit platforms. Mapping a
+new stack can fail synchronously before admission. A carrier borrows local
+state while holding the slot. Each spawn gets a fresh execution context and
+an independent coroutine identity.
 The slot may retain a small private Lua stack after a successful empty return.
 Publishing the thread, invoking opaque native code, or running a debug hook
 precludes reuse. The collector sees a continuous root from admission through
@@ -51,8 +55,9 @@ from outside the processors enter queues in round-robin order. All tasks
 use the same dispatch rules regardless of who collects the result. A local
 child or resource handoff can run ahead of older work, subject to a dispatch
 count and a time limit. The processor retains its peer rotation and dispatch
-count when carriers change. A periodic peer turn takes one task. An idle
-processor can steal a batch.
+count when carriers change. Periodic peer turns prioritize queues whose owners
+have stopped dispatching. An idle processor searches all peers and can steal
+a batch.
 
 Detached task roots are grouped by admitting processor within each VM.
 A task keeps that group across steals and resumptions. Collection and shutdown

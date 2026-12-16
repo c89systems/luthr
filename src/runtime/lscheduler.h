@@ -39,7 +39,17 @@ struct LuaExecutionSlot {
   LuaExecution collector_execution;  /* bounded, non-parking payload work */
   LuaScheduledTask *continuation;  /* at most one preferential resumption */
   LuaScheduledTask *broadcast_head, *broadcast_tail;
+  /* Credit stays at the enqueue slot until dispatch, including steals. */
+  unsigned runnable;
+  uint64_t submitted;  /* monotonic publication generation */
+  uint64_t detached;  /* atomic outstanding (low), completed (high) */
+  uint64_t progress;  /* recent dispatch time sampled by the owner */
   unsigned ordinary_turns;  /* dispatches since servicing a pending broadcast */
+  /* Local publishers read this hint on every enqueue. Isolate it from
+  ** the owner identity, queue mutations and dispatch counters. */
+  char padding[64];
+  unsigned busy;
+  char tail_padding[64];
 };
 
 l_sinline void luaSC_noteoffer (LuaExecutionSlot *slot) {
@@ -121,7 +131,9 @@ struct LuaScheduler {
   LuaScheduledTask *tasks;  /* host and joined records, scheduler mutex */
   LuaFiberStack idle_stacks[LUA_SCHEDULER_IDLE_STACKS];
   unsigned idle_stack_count;  /* scheduler mutex */
-  unsigned runnable;  /* atomic; no-request polls only read this word */
+  unsigned ready_slots;  /* atomic count of slots with runnable credits */
+  unsigned recalling;  /* scheduler mutex owner inspecting a slot's task */
+  unsigned waking;  /* a local publisher has committed to checking sleepers */
   unsigned native_runnable;  /* atomic; queued work awaiting native admission */
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned searching;  /* atomic carriers in the final dispatch check or asleep */
@@ -130,8 +142,9 @@ struct LuaScheduler {
   unsigned handoff_epoch;  /* atomic; peer dispatch while a provider yields */
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
-  unsigned submitted;  /* atomic */
-  uint64_t detached;  /* atomic: outstanding (low), completed (high) */
+  pthread_mutex_t stack_mutex;  /* cold mapping and surplus records only */
+  LuaScheduledTask *spare;
+  unsigned spare_count;
   unsigned created;  /* atomic; contiguous published carrier prefix */
   unsigned initialized_carriers;  /* creation owner; records are retained */
   unsigned next_home;
@@ -145,8 +158,32 @@ struct LuaScheduler {
   LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
 };
 
+l_sinline unsigned luaSC_runnable (const LuaScheduler *s) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < s->config.slots; i++)
+    n += __atomic_load_n(&s->slots[i].runnable, __ATOMIC_ACQUIRE);
+  return n;
+}
+
+l_sinline uint64_t luaSC_submitted (const LuaScheduler *s) {
+  uint64_t n = 0;
+  for (unsigned i = 0; i < s->config.slots; i++)
+    n += __atomic_load_n(&s->slots[i].submitted, __ATOMIC_SEQ_CST);
+  return n;
+}
+
+/* A parent on a later slot can publish into a slot already scanned and
+** then retire. Verify the publication generation around an empty scan
+** before permitting drain or destruction. Nonempty statistics are samples. */
 l_sinline uint64_t luaSC_spawns (const LuaScheduler *s) {
-  return __atomic_load_n(&s->detached, __ATOMIC_SEQ_CST);
+  uint64_t before, n;
+  do {
+    before = luaSC_submitted(s);
+    n = 0;
+    for (unsigned i = 0; i < s->config.slots; i++)
+      n += __atomic_load_n(&s->slots[i].detached, __ATOMIC_SEQ_CST);
+  } while (n == 0 && before != luaSC_submitted(s));
+  return n;
 }
 
 l_sinline int luaSC_complete (const LuaScheduledTask *task) {

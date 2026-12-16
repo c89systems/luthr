@@ -24,7 +24,7 @@ void luaSC_collectidle (LuaCarrier *carrier, LuaExecutionSlot *slot) {
       else worked = luaC_sweeppayload(L, LUA_TRACE_BATCH);
       if (worked == 0 ||
           luaW_stopped(&s->global->world) ||
-          __atomic_load_n(&s->runnable, __ATOMIC_ACQUIRE) != 0 ||
+          __atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) != 0 ||
           __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) != 0) break;
     }
     luaC_leavegc(L, &frame);
