@@ -18,16 +18,6 @@ boundaries below are specific to this suite.
 | [`make benchmark-snapshot`](snapshot/README.md) | 8 readers, 32 publications, 4,194,304 lookups | What does reading a changing shared policy cost? |
 | [`make benchmark-mandelbrot`](mandelbrot/README.md) | 512 rows, 262,144 pixels | How well does uneven computational work scale? |
 
-The [native Linux comparison](results/2026-12-16-native/README.md)
-covers automatic sizing from one to twelve slots, channel contention,
-shared embedding workloads and hardware counters.
-
-Compare the [one- and eight-CPU baseline](results/2026-12-16/README.md)
-with the [channel handoff results](results/2026-12-16-handoffs/README.md).
-Both include raw samples for all five runtimes.
-
-The [embedding and scheduler results](results/2026-12-16-embedding/README.md)
-cover all seven workloads, including Snapshot, Bounded Buffer and Mandelbrot.
 Use [`make benchmark-embed`](../docs/embedding-benchmark.md) to measure C
 host entry, transaction construction and shared policy refresh separately.
 
@@ -83,7 +73,7 @@ the timed interval. The other workloads wait for every actor to report
 ready before starting the monotonic clock. Setup, shutdown and final
 checks also appear in whole-process time.
 
-## Evidence
+## Output files and units
 
 Each invocation prints a unique directory under
 `build/release/benchmarks/<workload>/`. Copy it before cleaning.

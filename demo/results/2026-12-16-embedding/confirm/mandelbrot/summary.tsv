@@ -1,7 +1,0 @@
-runtime	slots	completed	attempted	median_ms	pixels_per_s	p95_ms
-go	1	5	5	29.345181	8933119	-
-luthr	1	5	5	765.212320	342577	-
-rust	1	5	5	32.904433	7966829	-
-go	8	5	5	4.081110	64233505	-
-luthr	8	5	5	106.223064	2467863	-
-rust	8	5	5	4.392214	59683795	-

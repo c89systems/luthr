@@ -1,0 +1,25 @@
+# Changelog
+
+## Unreleased
+
+### Added
+
+- Standalone C embedding benchmarks for policy lookup, transaction
+  construction, concurrent callbacks and snapshot publication.
+- Headless Skynet, Big, Thread Ring, Ping Pong, Bounded Buffer, Snapshot
+  and Mandelbrot comparisons across Luthr, Go, Rust, C# and Python.
+
+### Changed
+
+- The scheduler uses local task queues, steals work from peers and gives
+  tasks contending on one channel or table cell a temporary preference
+  for the same worker.
+- Channels can transfer scalar values directly to queued receivers and
+  refill a full buffer from a queued sender as the receiver drains it.
+- The runtime keeps private allocation buffers on scheduled tasks, pools
+  host coroutine storage and sweeps interned short strings by page.
+
+### Fixed
+
+- Automatic parallelism counts available logical CPUs, including SMT
+  siblings, subject to CPU quotas and worker limits.

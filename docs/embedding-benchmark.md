@@ -17,22 +17,7 @@ Set `EMBED_RELEASE` and/or `EMBED_BASELINE` to **absolute paths** to locally
 built, ABI-compatible Luthr shared libraries to include those revisions.
 Use the same toolchain, configuration and compiler options. The runner
 loads each library into the same Luthr host binary and checks where
-`lua_resume` resolved. Use a checkout prepared for testing. To build
-the tagged reference under the ignored build directory from the local tag, run the following commands.
-
-```sh
-mkdir -p build/embed/v004
-git archive v0.0.4 -o build/embed/v004.tar
-tar -xf build/embed/v004.tar -C build/embed/v004
-(
-    cd build/embed/v004
-    printf '0.0.4\n' > VERSION
-    sha256sum VERSION > RELEASE_MANIFEST
-    make configure CONFIG=release BUILD_TESTING=OFF
-    cmake --build build/release --target luthr_shared --parallel 1
-)
-EMBED_RELEASE="$PWD/build/embed/v004/build/release/libluthr.so.0" make benchmark-embed
-```
+`lua_resume` resolved. See the [build guide](building.md) for prerequisites.
 
 The runner rotates launch order across fresh processes and pins the
 entire process to a common mask. `EMBED_SAMPLES` defaults to 5 and
@@ -86,7 +71,7 @@ in its result, the requested key and monotonicity on that reader. A final
 lookup per reader must see generation four. Independent VMs have no
 shared publication and are omitted here.
 
-## Evidence
+## Output files and units
 
 Each run creates a directory under `build/release/benchmarks/embed/`.
 `metadata.json` records hashes, compiler, config, sample count and affinity.

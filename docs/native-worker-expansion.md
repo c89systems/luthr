@@ -5,28 +5,13 @@ bounded pool of OS workers. Workers can be added as native calls tie up existing
 ones. A worker in an opaque C call stays on its OS thread, and another worker can
 use the managed slot it left. The CLI and embedded SDK use the same scheduler.
 
-## Evidence and scope
-
-At `d44b799`, 16 CPU-bound coroutines occupied eight Lua slots with eight more
-queued. Eight opaque LuaSocket calls filled the native budget, and independent
-Lua still ran. A ninth opaque call waited. That revision tied native admission
-to CPU parallelism and provisioned the entire worker pool at startup.
-The two existing x86_64 GNU Release upstream gates passed on that revision.
-The largest one-worker wall-time ratios were 1.222× for the standalone suite
-and 1.148× for the application suite.
-
-Go separates execution rights (`P`) from OS workers (`M`). It reuses an idle
-worker and starts one on demand when a blocked or locked worker leaves an
-execution right available. The Linux concurrency-managed workqueue uses the same
-principle of maintaining enough active workers to cover sleeping ones. Luthr
-already has a boundary where it identifies an opaque call before entering it.
-That boundary can provision enough workers to keep the managed lanes usable.
+## Native call boundary
 
 Worker compensation applies to sockets, files, pipes, subprocess waits and
 other opaque calls at the native boundary. Existing modules such as LuaSocket
 use the same ABI and blocking calls. Their descriptor and continuation remain
-inside the module. Go's readiness poller is a separate technique for libraries
-that supply that state to the runtime.
+inside the module. The scheduler checks worker capacity before entering the
+call so another worker can run Lua while the caller blocks.
 
 ## Capacity and admission
 

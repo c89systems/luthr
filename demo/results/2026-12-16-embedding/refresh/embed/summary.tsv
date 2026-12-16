@@ -1,9 +1,0 @@
-case	runtime	operation	mode	readers	routes	varied	updates	metered	collector	successes	requests_s	mean_ns	p50_ns	p99_ns	cpu_ns_per_call	wait_ns_per_call	allocs_per_call	bytes_per_call	swept_per_call
-1	baseline	lookup	registered	1	16384	1	0	0	generational	20	580891.035	1459.611	1300.0	2330.5	1774.15	0.0	-	-	-
-1	luthr	lookup	registered	1	16384	1	0	0	generational	20	577186.697	1456.83	1264.5	2470.0	1771.687	0.0	-	-	-
-2	baseline	lookup	registered	2	16384	1	0	0	generational	20	212476.43	8993.482	2835.0	84856.0	6143.093	0.0	-	-	-
-2	luthr	lookup	registered	2	16384	1	0	0	generational	20	206271.752	9266.001	2865.0	91391.0	6319.836	0.0	-	-	-
-3	baseline	lookup	per-thread	3	16384	1	0	0	generational	20	441952.557	6286.091	5405.5	27850.5	6446.672	0.0	-	-	-
-3	luthr	lookup	per-thread	3	16384	1	0	0	generational	20	617553.869	4181.684	3445.5	22085.0	4426.873	0.0	-	-	-
-4	baseline	lookup	per-thread	3	16384	1	4	0	generational	20	475647.462	5745.023	3290.0	37055.0	5800.545	0.0	-	-	-
-4	luthr	lookup	per-thread	3	16384	1	4	0	generational	20	460634.684	5983.481	3145.0	41906.0	5943.019	0.0	-	-	-

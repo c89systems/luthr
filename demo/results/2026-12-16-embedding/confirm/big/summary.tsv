@@ -1,7 +1,0 @@
-runtime	slots	completed	attempted	median_ms	messages_per_s	p95_ms
-go	1	5	5	447.100342	4473269	-
-luthr	1	5	5	1133.327652	1764715	-
-rust	1	5	5	311.660469	6417240	-
-go	8	5	5	226.060398	8847193	-
-luthr	8	5	5	421.178154	4748584	-
-rust	8	5	5	192.698418	10378912	-

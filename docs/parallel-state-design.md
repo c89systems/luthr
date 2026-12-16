@@ -21,6 +21,11 @@ coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
 
+After a guarded host read completes, the VM can publish compact descriptions
+of the top two results for C API queries at indices `-1` and `-2`. The Lua
+stack keeps the values alive. A stack claim invalidates the descriptions
+before mutation, including a push that changes both relative indices.
+
 A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
 captured register reads and writes through cell-aware paths where needed.
@@ -66,6 +71,18 @@ count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
 
+Scheduled channel senders and receivers wait in separate FIFO queues.
+Under the channel lock, a sender can deliver a scalar to a waiting receiver.
+A receiver taking the head of a full buffer can refill that slot from a
+waiting sender. The runtime claims the peer's wait before committing the
+transfer and wakes it after removing the wait. Values that require garbage
+collection stay rooted through the ordinary channel operations.
+
+Repeated conflicts on the same channel or table cell give the contending
+tasks a temporary preference for the same carrier. This leaves other
+slots available to unrelated work. Native calls and pinned tasks retain
+their carrier constraints.
+
 Detached task roots are grouped by admitting processor within each VM.
 A task keeps that group across steals and resumptions. Collection and shutdown
 take the world mutex followed by all groups in index order for a complete scan.
@@ -92,6 +109,14 @@ remote return keeps its page live until the notice is claimed. Reclamation
 processes bounded page batches and retires storage once readers and owners
 have released it. The public allocator accounts for the physical backing
 storage, including pooled pages.
+
+The task root owns the private allocation nursery across suspension and
+resumption. Ordinary host coroutines carry no nursery buffers. A task
+closes its nursery before running cleanup that can reenter Lua.
+
+The collector sweeps pooled short strings by page. Before reusing a dead
+string's slot, it removes the string from the weak intern table. A busy
+bucket defers reclamation until a later sweep attempt.
 
 The collector uses concurrent mark-and-sweep in incremental and generational
 modes. Pointer barriers publish gray objects to tracing queues. Bounded

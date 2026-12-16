@@ -18,4 +18,4 @@ control traffic. The coordinator checks the sum and sum of squares against
 the integers 1 through N. These checks detect many delivery errors but
 cannot prove that every distinct ticket arrived exactly once.
 
-See [shared settings and measurements](../README.md).
+See [shared settings and timing rules](../README.md).

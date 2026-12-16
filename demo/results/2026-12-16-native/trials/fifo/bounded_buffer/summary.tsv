@@ -1,5 +1,0 @@
-runtime	slots	completed	attempted	median_ms	items_per_s	p95_ms
-luthr	1	5	5	46.540731	11265143	-
-luthr	2	5	5	77.272168	6784953	-
-luthr	4	5	5	99.100282	5290479	-
-luthr	6	5	5	139.406555	3760856	-

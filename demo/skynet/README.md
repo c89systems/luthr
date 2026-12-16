@@ -43,9 +43,9 @@ At one million leaves the values are 1,111,111 and 499,999,500,000.
 | Python 3 | `asyncio.TaskGroup.create_task` | Single-receiver channel with a future per blocked sender | One event loop at every CPU budget |
 
 A width sets the compute budget. Runtime helper threads, GC and scheduling
-policies can differ. The CPU mask applies to the whole process. On hosts
-with SMT or CPU quotas Luthr may expose fewer slots. The sample fails if
-the requested count cannot be verified.
+policies can differ. The CPU mask applies to the whole process. Luthr counts
+logical CPUs, including SMT siblings. A CPU quota can reduce the available
+slots. The sample fails if the requested count cannot be verified.
 
 Python checks the process CPU mask. Increasing the mask leaves the event
 loop single-threaded. A sender hands its value directly to a waiting
@@ -67,7 +67,7 @@ peak concurrency. Compare only rows with matching root batch sizes.
 make benchmark-skynet SKYNET_RUNTIMES='luthr go dotnet rust python3' SKYNET_BATCH=2 SKYNET_SLOTS='1 2'
 ```
 
-## Timing and results
+## Timing and output files
 
 Each sample starts a new process and first verifies a 1,000-leaf warmup.
 The measured interval starts immediately before scheduling the root and
@@ -91,56 +91,3 @@ and a median workload time only when all samples passed.
 - `status` is zero only for a successful exit and verified sum. An invalid
   reply, nonzero exit or timeout fails the benchmark after the remaining
   samples finish. Failed rows have no workload timing or throughput.
-
-## Python 3 comparison
-
-```sh
-make benchmark-skynet SKYNET_RUNTIMES='luthr python3' SKYNET_SLOTS='1 8'
-```
-
-[Paired samples](python3/samples.tsv) from 2026-12-15 on an eight-CPU Linux
-AMD EPYC-Rome-v5 guest used Luthr Release at `098b7f6` and CPython 3.14.4 with the
-GIL enabled. All 12 standard Skynet 1M runs returned 499,999,500,000.
-Each row reports medians over three fresh processes.
-
-| CPUs allowed | Runtime | Workload seconds | Peak RSS (MiB) |
-| ---: | --- | ---: | ---: |
-| 1 | Luthr | 11.176 | 269 |
-| 1 | Python 3 | 11.235 | 1,768 |
-| 8 | Luthr | 19.813 | 946 |
-| 8 | Python 3 | 10.962 | 1,768 |
-
-The one-CPU times overlapped. With eight CPUs available, Python's single
-event loop finished sooner in every pair. Luthr used less peak memory in
-every pair. These runs used a later Luthr runtime than the first measurements
-below.
-
-## First measurements
-
-[Raw samples](samples.tsv) from 2026-12-15 on a Linux x86_64 AMD EPYC-Rome-v5
-guest with eight logical CPUs. These used a Release build from the Luthr
-runtime at `ae4723a`, Go 1.27.2, .NET SDK 10.0.116 (runtime 10.0.16) and
-rustc 1.100.1 with Tokio 1.54.2 and Flume 0.12.0. The first column identifies
-the original invocation. Sample numbering restarts in each invocation.
-
-Standard Skynet 1M on CPUs 0–7 included one trial from `wide` and two from
-`repeat`. Each process had a 120-second timeout. Times exclude warmup.
-
-| Runtime | Completed | Median seconds over all three trials |
-| --- | ---: | ---: |
-| Luthr | 1/3 | — |
-| Go | 3/3 | 0.280 |
-| .NET | 3/3 | 1.287 |
-| Rust | 3/3 | 0.419 |
-
-Luthr's successful eight-slot trial took 46.42 seconds. One repeat failed to
-allocate a coroutine and the other timed out. At one and two slots the
-standard run failed allocation, and at four it timed out. A separate
-one-slot diagnostic reached 1,048,578 memory mappings on a host with
-`vm.max_map_count=1048576`. The timeouts have no confirmed cause.
-
-With root batches of two, all four runtimes completed a million leaves
-at both one and two slots. These are single trials. The 10,000-leaf sweep
-used three samples per width at full fan-out. The `full` invocation used
-a 75-second timeout, `wide` and `repeat` used 120 seconds, and `batch2`
-and `sweep` used 180 seconds.

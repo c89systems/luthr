@@ -1,1 +1,0 @@
-{"lua":"5.5.1","target":"x86_64-linux-gnu","config":"Release","compiler":"GNU 15.3.0","started_utc":"2026-12-16T19:38:02Z","samples":5,"warmups":2,"work_divisor":1,"hash_seed":0,"ratio":"luthr/upstream","wall_statistic":"median of paired wall ratios","timing_unit":"ns","timing":"includes final collection","gate_target_reference_cpu_ns":50000000}
