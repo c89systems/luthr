@@ -2331,12 +2331,26 @@ static void configureexecution (LuaScheduler *s, LuaScheduledTask *task) {
   task->polls = s->config.quantum_polls;
 }
 
-static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
-                   int nargs, lua_State *parent) {
+/* The slot owner has already admitted a detached child. Publish both
+** counters before making it available to thieves. */
+static void publishchild (LuaScheduler *s, LuaScheduledTask *task,
+                          LuaExecutionSlot *slot, int nargs) {
+  LuaExecutionSlot *shard = &s->slots[task->root.shard];
+  task->scheduler = s;
+  task->home = cast_uint(slot - s->slots);
+  task->nargs = nargs;
+  task->reason = SC_CHILD;
+  __atomic_fetch_add(&shard->detached, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(&shard->submitted, 1, __ATOMIC_SEQ_CST);
+  enqueuelocal(s, task);
+}
+
+int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
+                  int nargs) {
   LuaFiberStack stack = {0};
   LuaExecution *execution;
   LuaExecution *caller = luaQ_current();
-  int status, locked;
+  int status;
   if (!s->ready || task->scheduler != NULL || s->global != G(L) ||
       (caller != NULL && ((!task->root.detached && !task->root.joined) ||
                           caller->scheduler != s)) ||
@@ -2373,30 +2387,25 @@ static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
   }
   /* Admission may wait for GC. The VM owns every root before publication. */
-  status = parent != NULL ? luaTK_readmit(parent, L, &task->root, execution)
-                          : luaTK_admit(L, &task->root, execution);
+  status = luaTK_admit(L, &task->root, execution);
   if (status != LUA_OK) {
-    stack = luaCT_release(&task->fiber);
-    if (parent == NULL) luaCT_unmap(stack);
-    else task->fiber.stack = stack;
+    luaCT_unmap(luaCT_release(&task->fiber));
     return status;
-  }
-  if (parent != NULL) {
-    /* Transfer the pin to the registry before publishing runnable work. */
-    __atomic_fetch_sub(&L->operation_roots, 1, __ATOMIC_RELEASE);
-    luaX_endreserve(L, 1);
   }
   /* Work created on a processor starts there. External submissions have
   ** no processor and enter the queues in round-robin order. */
   if (caller != NULL && caller->poll == poll && caller->allocation_cache != NULL) {
     LuaExecutionSlot *slot = cast(LuaScheduledTask *, caller->context)->slot;
     lua_assert(!task->root.cli_group && caller->allocation_cache == &slot->allocation);
+    if (task->root.detached) {
+      publishchild(s, task, slot, nargs);
+      return LUA_OK;
+    }
     task->home = cast_uint(slot - s->slots);
     task->reason = SC_CHILD;
   }
   /* Register completion ownership before publishing runnable work. */
-  locked = task->reason != SC_CHILD || !task->root.detached;
-  if (locked) lock(s);
+  lock(s);
   if (task->root.detached)
     __atomic_fetch_add(&s->slots[task->root.shard].detached, 1, __ATOMIC_SEQ_CST);
   else {
@@ -2417,7 +2426,7 @@ static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   task->nargs = nargs;
   __atomic_fetch_add(&s->slots[task->root.shard].submitted, 1, __ATOMIC_SEQ_CST);
   if (task->reason == SC_CHILD) {
-    if (locked) unlock(s);
+    unlock(s);
     enqueuelocal(s, task);
   }
   else {
@@ -2427,11 +2436,6 @@ static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     unlock(s);
   }
   return LUA_OK;
-}
-
-int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
-                  int nargs) {
-  return submit(s, task, L, nargs, NULL);
 }
 
 /* The shared reserve serves short bursts. Keep most of it available
@@ -2478,15 +2482,17 @@ static void resetspawn (LuaScheduledTask *task, LuaFiberStack stack, int linger)
 ** the child gate wins immediately and we construct a fresh thread. */
 int luaSC_tryspawn (lua_State *L, int entries, int linger) {
   LuaExecution *caller = luaQ_current();
+  LuaScheduler *s;
   LuaExecutionSlot *slot;
   LuaScheduledTask *task;
   LuaFiberStack stack;
   lua_State *child;
   if (caller == NULL || caller->poll != poll || caller->allocation_cache == NULL ||
       caller->scheduler->global != G(L)) return 0;
+  s = caller->scheduler;
+  if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) return 0;
   slot = cast(LuaScheduledTask *, caller->context)->slot;
-  if (slot->idle_spawns == NULL && hasspares(caller->scheduler))
-    refillspawns(caller->scheduler, slot);
+  if (slot->idle_spawns == NULL && hasspares(s)) refillspawns(s, slot);
   task = slot->idle_spawns;
   if (task == NULL || (child = task->root.thread) == NULL ||
       luaX_tryreserve(child) != 1) return 0;
@@ -2498,7 +2504,20 @@ int luaSC_tryspawn (lua_State *L, int entries, int linger) {
   slot->idle_spawn_count--;
   stack = task->fiber.stack;
   resetspawn(task, stack, linger);
-  if (submit(caller->scheduler, task, child, entries - 1, L) == LUA_OK) return 1;
+  /* The record already owns a guarded stack. Readmission runs under
+  ** the parent's participation and cannot transfer the current slot. */
+  if (luaCT_create(&task->fiber, stack, taskentry, task) == 0) {
+    configureexecution(s, task);
+    task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
+    if (luaTK_readmit(L, child, &task->root, &task->fiber.execution) == LUA_OK) {
+      /* Transfer the pin to the registry before publishing runnable work. */
+      __atomic_fetch_sub(&child->operation_roots, 1, __ATOMIC_RELEASE);
+      luaX_endreserve(child, 1);
+      publishchild(s, task, slot, entries - 1);
+      return 1;
+    }
+    task->fiber.stack = luaCT_release(&task->fiber);
+  }
   child->top.p = child->stack.p + 1;
   task->root.thread = child;
   task->next = slot->idle_spawns;

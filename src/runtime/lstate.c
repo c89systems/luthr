@@ -617,7 +617,15 @@ static void preparethread (lua_State *L, int entries) {
   lua_assert(entries >= 0 && entries <= L->top.p - (L->ci->func.p + 1));
   for (int i = 1; i <= entries; i++) {
     StkId source = L->ci->func.p + i;
-    if (iscollectable(s2v(source))) luaA_sharevalue(L, s2v(source));
+    if (iscollectable(s2v(source))) {
+      GCObject *object = gcvalue(s2v(source));
+      uintptr_t *sharing = luaA_sharing(object);
+      /* A previously published argument needs no further graph walk.
+      ** Objects without a sharing word may still require promotion. */
+      if (sharing == NULL ||
+          !(__atomic_load_n(sharing, __ATOMIC_ACQUIRE) & LUA_OBJECT_SHARED))
+        luaA_share(L, object);
+    }
   }
 }
 

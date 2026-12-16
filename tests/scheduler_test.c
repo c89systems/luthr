@@ -3370,11 +3370,25 @@ static void private_spawn_cache(struct fixture *f) {
          "  coroutine.spawn(change) "
          "  assert(c:recv() == count and swap_count(0) == count) "
          "end "
+         /* Exercise cached admission with both a shared argument and
+          * a newly published graph, including a cycle between them. */
+         "local shared = {} "
+         "local function publish(old, new, i) "
+         "  assert(new.owner == old and new.i == i) "
+         "  old.current = new "
+         "  c:send(i) "
+         "end "
+         "for i=1,64 do "
+         "  local new = {owner=shared, i=i} "
+         "  coroutine.spawn(publish, shared, new, i) "
+         "  assert(c:recv() == i and shared.current == new) "
+         "end "
          "assert(run(native_key) == 64) "
          "return private",
          0);
   lua_Integer stacks = collect(f, 0, LUA_OK);
   require(stacks > 0 && stacks < 64);
+  require(luaSC_submitted(&f->scheduler) == 1 + 4 * 64);
   lua_gc(f->main, LUA_GCRESTART);
   lua_gc(f->main, LUA_GCCOLLECT);
   finish(f);
