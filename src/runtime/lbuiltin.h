@@ -44,7 +44,8 @@ LUAI_FUNC int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
                                  const Instruction *field);
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_sendvalue (lua_State *L);
-LUAI_FUNC int luaB_trysend (lua_State *L, StkId func);
+LUAI_FUNC int luaB_receivemethod (lua_State *L);
+LUAI_FUNC int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending);
 LUAI_FUNC int luaB_require (lua_State *L);
 LUAI_FUNC int luaB_sort (lua_State *L);
 LUAI_FUNC int luaB_sortby (lua_State *L);

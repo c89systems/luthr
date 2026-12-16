@@ -368,10 +368,16 @@ int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
   return interrupted;
 }
 
+/* A scheduler wake publishes the receipt before the continuation resumes.
+** A matched receiver has no remaining right to access the transport. */
+l_sinline int delivered (const LuaWaiter *waiter) {
+  return waiter->receiver != NULL && !checktag(waiter->receiver, LUA_VEMPTY);
+}
+
 static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter *waiter) {
-  LuaExecution *execution = luaQ_current();
-  if (waiter->execution != NULL) {
+  LuaExecution *execution = waiter->execution;
+  if (execution != NULL) {
     unsigned depth = execution->managed_depth;
     execution->managed_depth = 0;
     if (depth != 0 && execution->managed_leave != NULL)
@@ -388,7 +394,7 @@ static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
       else
         execution->managed_depth = depth;
     }
-    luaX_checksync(pthread_mutex_lock(mutex));
+    if (!delivered(waiter)) luaX_checksync(pthread_mutex_lock(mutex));
   }
   else {
     while (waiter->link != NULL)
@@ -502,6 +508,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   if (deadline != NULL)
     *status = waitdeadline(mutex, changed, &wait.waiter, deadline);
   else waitregistered(L, mutex, changed, &wait.waiter);
+  if (delivered(&wait.waiter)) return LUA_CHANNEL_DELIVERED;
   if (!same) luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->stop_wait == &wait);
   task->stop_wait = NULL;
@@ -585,6 +592,23 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
   }
   if (status != 0 && status != ETIMEDOUT) return luaL_error(L, "sleep failed");
   return 0;
+}
+
+/* Under the predicate mutex, close stop registration before committing a
+** delivery. An existing borrower still needs the mutex, so in that case
+** leave both registration and lease retirement with the waiting call. */
+int luaQ_claimreceiver (lua_State *L, LuaWaiter *waiter) {
+  LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
+  pthread_mutex_t *control = luaTK_control(G(L), task);
+  int claimed;
+  luaX_checksync(pthread_mutex_lock(control));
+  lua_assert(task->stop_wait != NULL && &task->stop_wait->waiter == waiter);
+  claimed = !__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&task->stop_wait->observers, __ATOMIC_ACQUIRE);
+  if (claimed) task->stop_wait = NULL;
+  luaX_checksync(pthread_mutex_unlock(control));
+  return claimed;
 }
 
 void luaQ_takewaiter (LuaWaiter *waiter) {

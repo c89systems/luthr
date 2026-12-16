@@ -891,15 +891,19 @@ luaAT_entry(, int, luaD_precallC,
 #if !defined(HARDSTACKTESTS)
   n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
-  else if (managed && f == luaB_sendvalue && isLua(L->ci) &&
+  else if (managed && (f == luaB_sendvalue || f == luaB_receivemethod) &&
+           isLua(L->ci) &&
            !gethookmask(L) && !capturesfrom(L, func) && L->policy == NULL &&
            !luaTK_hasstops(L) && !luaW_ownsheap(L) && L->ci->next != NULL &&
-           L->stack_last.p - L->top.p > LUA_MINSTACK && luaB_trysend(L, func)) {
-    /* Delivery is committed. Never retry the call after waking the receiver. */
-    n = 0;
-    moveresults(L, func, n, status & CIST_NRESULTS);
-    checkreturn(L);
-    goto finished;
+           L->stack_last.p - L->top.p > LUA_MINSTACK &&
+           (n = luaB_trychannel(L, func, status, f == luaB_sendvalue)) >= 0) {
+    /* A suspended call installed a real C frame. Complete that frame
+    ** below using its live stack offsets, hook mask and captures. */
+    if (isLua(L->ci)) {
+      moveresults(L, func, n, status & CIST_NRESULTS);
+      checkreturn(L);
+      goto finished;
+    }
   }
   else if (managed && f == luaB_auxwrap) {
     n = luaB_tryauxwrap(L, func, status);

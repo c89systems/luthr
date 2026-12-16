@@ -45,6 +45,8 @@ struct LuaExecutionSlot {
   uint64_t detached;  /* atomic outstanding (low), completed (high) */
   uint64_t progress;  /* recent dispatch time sampled by the owner */
   unsigned ordinary_turns;  /* dispatches since servicing a pending broadcast */
+  LuaScheduledTask *successor;  /* slot owner only, sampled by diagnostics */
+  unsigned successor_polls, successor_turns;
   /* Local publishers read this hint on every enqueue. Isolate it from
   ** the owner identity, queue mutations and dispatch counters. */
   char padding[64];
@@ -163,8 +165,10 @@ struct LuaScheduler {
 
 l_sinline unsigned luaSC_runnable (const LuaScheduler *s) {
   unsigned n = 0;
-  for (unsigned i = 0; i < s->config.slots; i++)
+  for (unsigned i = 0; i < s->config.slots; i++) {
     n += __atomic_load_n(&s->slots[i].runnable, __ATOMIC_ACQUIRE);
+    n += __atomic_load_n(&s->slots[i].successor, __ATOMIC_RELAXED) != NULL;
+  }
   return n;
 }
 
@@ -266,6 +270,7 @@ LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
 LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
+LUAI_FUNC void luaSC_wakechannel (lua_State *, LuaWaiter *);
 LUAI_FUNC void luaSC_collectidle (LuaCarrier *, LuaExecutionSlot *);
 
 #endif

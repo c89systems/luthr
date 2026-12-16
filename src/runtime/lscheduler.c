@@ -16,6 +16,7 @@ enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
+enum { SUCCESSOR_BURST = 7 };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
   FIRST_SERIAL_SLICE_NS = 250 * 1000,
@@ -410,6 +411,23 @@ static void enqueuelocal (LuaScheduler *s, LuaScheduledTask *task) {
   unlock(s);
 }
 
+/* A channel peer can inherit this slot at the next suspension. Bound the
+** reservation to the next full poll interval. Publish sooner if the owner
+** enters native code or releases capacity. Only the owner moves the peer. */
+l_sinline LuaScheduledTask *takesuccessor (LuaExecutionSlot *slot) {
+  LuaScheduledTask *peer = __atomic_load_n(&slot->successor, __ATOMIC_RELAXED);
+  if (peer != NULL)
+    __atomic_store_n(&slot->successor, NULL, __ATOMIC_RELAXED);
+  return peer;
+}
+
+l_sinline void publishsuccessor (LuaScheduledTask *task) {
+  if (task->fiber.execution.allocation_cache != NULL) {
+    LuaScheduledTask *peer = takesuccessor(task->slot);
+    if (peer != NULL) enqueuelocal(task->scheduler, peer);
+  }
+}
+
 /* Exchange at most eight queued tasks with a peer, rotating the first peer.
 ** Never hold two local-queue mutexes together. Queued batches remain rooted
 ** by the engine's admitted task registry. */
@@ -583,6 +601,16 @@ static int releaseslot (LuaScheduledTask *task) {
   int managed = task->fiber.execution.allocation_cache != NULL;
   LuaStackWord offer = task->stack_offer;
   if (slot == NULL) return 0;
+  if (managed) {
+    /* A resource wait can hold the engine mutex here. The caller wakes
+    ** eligible carriers after the capacity return. */
+    LuaScheduledTask *peer = takesuccessor(slot);
+    if (peer != NULL) {
+      luaX_checksync(pthread_mutex_lock(&slot->mutex));
+      queueordinary(task->scheduler, slot, peer);
+      luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+    }
+  }
   bindslot(task, NULL);
   task->stack_offer = 0;
   if (offer != 0 && !takeoffer(task, offer)) return 0;
@@ -640,6 +668,7 @@ static void unpincarrier (LuaExecution *execution) {
 
 static void pause (LuaScheduledTask *task, int reason) {
   LuaExecution *execution = &task->fiber.execution;
+  LuaCarrier *origin = task->carrier;
   LuaCarrier *affinity = __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE);
   lua_assert(!task->external && execution->managed_depth == 0);
   lua_assert(execution->native_depth == 0 || affinity != NULL);
@@ -654,7 +683,12 @@ static void pause (LuaScheduledTask *task, int reason) {
     luaSC_releaseslot(task);
   task->reason = reason;
   luaCT_pause(&task->fiber);
-  if (execution->native_depth == 0) luaD_rebindexecution(execution);
+  if (execution->native_depth == 0) {
+    /* A standby record can be retired and started on another pthread.
+    ** Base carriers keep their identity throughout the engine lifetime. */
+    if (origin != task->carrier || origin->standby)
+      luaD_rebindexecution(execution);
+  }
   else lua_assert(task->carrier == affinity);  /* opaque frames never migrate */
 }
 
@@ -1089,6 +1123,7 @@ void luaSC_enternative (LuaScheduledTask *task, lua_State *L) {
   LuaExecution *execution = &task->fiber.execution;
   lua_assert(execution->native_depth == 0);
   lua_assert(!task->native_pending);
+  publishsuccessor(task);
   if (__atomic_load_n(&task->native, __ATOMIC_RELAXED) == 0)
     enternewnative(execution, L);
   else if (execution->managed_depth == 0) luaSC_releaseslot(task);
@@ -1313,6 +1348,12 @@ static void poll (LuaExecution *execution, lua_State *L) {
   int reason = SC_READY;
   int move = 0;
   unsigned publishing, reentry, epoch = 0;
+  /* The first timer poll can fall between a send and the very next
+  ** instruction. Allow one complete interval before advertising work. */
+  if (execution->allocation_cache != NULL &&
+      __atomic_load_n(&task->slot->successor, __ATOMIC_RELAXED) != NULL &&
+      (!timed || task->slot->successor_polls++ != 0))
+    publishsuccessor(task);
   if (!serial && L == task->root.thread)
     task->ready_live = L->task_live_bytes;
   pollnative(task, L);
@@ -1377,6 +1418,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
     }
   }
   task->slice_deadline = 0;
+  publishsuccessor(task);
   if (task->external) {
     /* Detaching can release the slot. Register before either release path. */
     epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
@@ -1513,6 +1555,39 @@ static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
   if (ready != NULL) enqueue(s, ready);
   notify(s);
   unlock(s);
+}
+
+/* Only a single selected channel waiter can borrow the caller's next
+** dispatch. Early notifications still belong to the outgoing carrier.
+** Keep host notifications, native reservations and routing on their
+** normal paths. A second publication exposes work for other processors. */
+void luaSC_wakechannel (lua_State *L, LuaWaiter *waiter) {
+  LuaExecution *sender = luaX_execution(L);
+  LuaExecution *receiver = waiter->execution;
+  if (sender != NULL && sender->wait == resourcewait &&
+      receiver->wake == resourcewake && sender->scheduler == receiver->scheduler &&
+      sender->allocation_cache != NULL && sender->native_depth == 0 &&
+      sender->pin_depth == 0 &&
+      cast(LuaScheduledTask *, receiver->context)->root.detached) {
+    LuaScheduledTask *owner = sender->context;
+    LuaScheduler *s = owner->scheduler;
+    LuaExecutionSlot *slot = owner->slot;
+    LuaScheduledTask *peer = readywaiter(s, waiter);
+    if (peer == NULL) return;
+    if (!peer->native_pending &&
+        __atomic_load_n(&peer->affinity, __ATOMIC_ACQUIRE) == NULL) {
+      peer->home = cast_uint(slot - s->slots);
+      if (owner->root.detached && !owner->native_pending &&
+          __atomic_load_n(&owner->native, __ATOMIC_RELAXED) == 0 &&
+          __atomic_load_n(&slot->successor, __ATOMIC_RELAXED) == NULL) {
+        slot->successor_polls = 0;
+        __atomic_store_n(&slot->successor, peer, __ATOMIC_RELAXED);
+        return;
+      }
+    }
+    enqueueawake(s, peer);
+  }
+  else luaQ_wakewaiter(waiter);
 }
 
 typedef struct LuaWakeRun {
@@ -1668,20 +1743,26 @@ static void taskentry (void *argument) {
   abort();
 }
 
-static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
+l_sinline void assignslot (LuaCarrier *carrier, LuaScheduledTask *task,
                              LuaExecutionSlot *slot, unsigned index) {
   LuaScheduler *s = carrier->scheduler;
   unsigned cursor = index + 1 == s->config.slots ? 0 : index + 1;
-  if (task->native_pending)
-    __atomic_fetch_sub(&s->native_runnable, 1, __ATOMIC_RELEASE);
-  if (__atomic_fetch_sub(&s->slots[task->home].runnable, 1, __ATOMIC_SEQ_CST) == 1)
-    __atomic_fetch_sub(&s->ready_slots, 1, __ATOMIC_SEQ_CST);
   __atomic_store_n(&slot->owner, taskowner(task), __ATOMIC_SEQ_CST);
   bindslot(task, slot);
   task->slice_deadline = 0;
   task->ready_deadline = 0;
   task->home = index;
   if (carrier->cursor != cursor) carrier->cursor = cursor;
+}
+
+static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
+                             LuaExecutionSlot *slot, unsigned index) {
+  LuaScheduler *s = carrier->scheduler;
+  if (task->native_pending)
+    __atomic_fetch_sub(&s->native_runnable, 1, __ATOMIC_RELEASE);
+  if (__atomic_fetch_sub(&s->slots[task->home].runnable, 1, __ATOMIC_SEQ_CST) == 1)
+    __atomic_fetch_sub(&s->ready_slots, 1, __ATOMIC_SEQ_CST);
+  assignslot(carrier, task, slot, index);
 }
 
 static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
@@ -1954,6 +2035,21 @@ static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
     lua_assert(finished->stack_offer == 0 &&
                finished->fiber.execution.allocation_cache == &slot->allocation);
     bindslot(finished, NULL);
+    next = takesuccessor(slot);
+    if (next != NULL) {
+      /* Bound competing handoffs before returning to ordinary selection,
+      ** including its FIFO, broadcast and peer-processor fairness checks. */
+      if (reuse && serving(carrier) &&
+          (__atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) == 0 ||
+           slot->successor_turns++ < SUCCESSOR_BURST) &&
+          __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0) {
+        next->turn = TURN_NORMAL;
+        assignslot(carrier, next, slot, index);
+        return next;
+      }
+      enqueuelocal(s, next);
+    }
+    slot->successor_turns = 0;
     if (reuse && __atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) != 0 &&
         __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0) {
       next = localwork(s, index, carrier);
@@ -2386,6 +2482,13 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     LuaExecutionSlot *slot = cast(LuaScheduledTask *, caller->context)->slot;
     task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
   }
+  else if (task->root.detached) {
+    /* A host has no current slot. Spread stop registration over the
+    ** same processors that receive its initial dispatches. */
+    task->home = __atomic_fetch_add(&s->next_home, 1, __ATOMIC_RELAXED)
+                 % s->config.slots;
+    task->root.shard = cast_byte(task->home % LUA_TASK_SHARDS);
+  }
   /* Admission may wait for GC. The VM owns every root before publication. */
   status = luaTK_admit(L, &task->root, execution);
   if (status != LUA_OK) {
@@ -2430,7 +2533,9 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     enqueuelocal(s, task);
   }
   else {
-    task->home = s->next_home++ % s->config.slots;
+    if (!task->root.detached)
+      task->home = __atomic_fetch_add(&s->next_home, 1, __ATOMIC_RELAXED)
+                   % s->config.slots;
     enqueue(s, task);
     notify(s);
     unlock(s);

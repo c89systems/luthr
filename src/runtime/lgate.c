@@ -431,6 +431,28 @@ void luaX_unlockstate (lua_State *L) {
   unlockstate(L, luaQ_ownertoken(), 0, 0);
 }
 
+/* A managed waiter holds a predicate mutex. Withdraw in place only when
+** the gate release needs no reclamation, heap transition or scheduler
+** admission. Preserve the usual gate and world notifications. */
+int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope) {
+  NativeStackContext *context = luaX_context(L);
+  LuaExecution *execution = context->execution;
+  if (execution == NULL || execution->scheduler == NULL ||
+      execution->native_depth != 0 || execution->managed_depth != 1 ||
+      context->api_region == NULL || context->api_region->state != L ||
+      luaW_ownsheap(L) || L->resume_with_parent || L->stack_peer != NULL ||
+      L->storage_retired != NULL || luaC_retired(L) != NULL || L->reclaim_pages ||
+      L->allocation_debt.pending != 0 || L->reclaim_credit != 0 ||
+      __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0 ||
+      luaC_barriernotice(G(L))) return 0;
+  lua_assert(L->admission == &L->participation && L->native_depth != 0);
+  *scope = (LuaWorldScope){.api_region = context->api_region};
+  context->api_region = NULL;
+  release(L, context, LUA_GATE_MANAGED);
+  luaQ_leavemanaged(execution);
+  return 1;
+}
+
 /* Leaving managed execution retains the stack as a root. The owner is
 ** already in the gate; resolve the current carrier only on reentry. */
 LuaWorldScope luaW_detach (lua_State *L) {

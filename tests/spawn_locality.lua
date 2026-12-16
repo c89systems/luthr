@@ -67,3 +67,74 @@ spawn(function()
     result:send(true)
 end)
 assert(result:recv())
+
+-- The sender keeps executing Lua after a match. Its receiver must still
+-- get the sole slot at a poll, before the sender parks or returns.
+for capacity = 0, 1 do
+    spawn(function()
+        local inbox, done = channel(capacity), channel()
+        local received = false
+        spawn(function()
+            inbox:send(nil)
+            while not received do end
+            done:send(true)
+        end)
+        local value, ok, extra = inbox:recv()
+        assert(value == nil and ok and extra == nil)
+        received = true
+        assert(done:recv())
+        result:send(true)
+    end)
+    assert(result:recv())
+end
+
+-- A long chain of matches must share the slot with older work. Check
+-- ordering, buffered delivery and result adjustment across a collection.
+spawn(function()
+    local left, right, finished = channel(), channel(2), channel()
+    local other = false
+    spawn(function() other = true end)
+    spawn(function()
+        for i = 1, 2000 do
+            local value, ok = left:recv()
+            assert(ok and value == i)
+            if i == 500 then collectgarbage("collect") end
+            right:send(i)
+            right:send(false)
+        end
+        finished:send(true)
+    end)
+    for i = 1, 2000 do
+        left:send(i)
+        local value, ok = right:recv()
+        assert(ok and value == i)
+        assert(right:recv() == false)
+    end
+    assert(other and finished:recv())
+    result:send(true)
+end)
+assert(result:recv())
+
+-- The receive frame can be inspected and hooked even when the channel
+-- method was saved before it blocked.
+spawn(function()
+    local inbox = channel(1)
+    local recv, calls, returns = inbox.recv, 0, 0
+    spawn(function()
+        inbox:send(17)
+        inbox:close()
+    end)
+    debug.sethook(function(event)
+        if debug.getinfo(2, "f").func == recv then
+            if event == "call" then calls = calls + 1 end
+            if event == "return" then returns = returns + 1 end
+        end
+    end, "cr")
+    local value, ok = recv(inbox)
+    debug.sethook()
+    assert(ok and value == 17 and calls == 1 and returns == 1)
+    value, ok = recv(inbox)
+    assert(value == nil and not ok)
+    result:send(true)
+end)
+assert(result:recv())

@@ -207,7 +207,10 @@ LUAI_FUNC void luaQ_wait (lua_State *L, pthread_mutex_t *mutex,
                           pthread_cond_t *changed, LuaWaiter **waiters);
 LUAI_FUNC int luaQ_waitcli (lua_State *L, pthread_mutex_t *mutex,
                             pthread_cond_t *changed, LuaWaiter **waiters);
-enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED };
+enum { LUA_CHANNEL_READY, LUA_CHANNEL_STOPPED, LUA_CHANNEL_CANCELLED,
+       LUA_CHANNEL_DELIVERED };
+/* A delivered scalar has already retired the resource lease. Only that
+** outcome returns without the predicate mutex. */
 LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
                                 pthread_cond_t *changed, LuaWaiter **waiters,
                                 struct TValue *receiver);
@@ -230,6 +233,7 @@ LUAI_FUNC int luaQ_waitstopfifo (lua_State *L, pthread_mutex_t *mutex,
 /* Selection under the resource mutex transfers the only right to wake.
 ** The scheduler keeps the selected waiter alive until wake is called. */
 LUAI_FUNC void luaQ_takewaiter (LuaWaiter *waiter);
+LUAI_FUNC int luaQ_claimreceiver (lua_State *L, LuaWaiter *waiter);
 LUAI_FUNC void luaQ_wakewaiter (LuaWaiter *waiter);
 /* Called with a request-side borrow; no world mutex remains held. */
 LUAI_FUNC void luaQ_interrupt (LuaStopWait *wait);

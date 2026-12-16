@@ -1442,6 +1442,9 @@ set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
 add_test(NAME spawn_locality COMMAND luthr_test_host --max-threads 2
   "${CMAKE_CURRENT_SOURCE_DIR}/spawn_locality.lua")
 set_tests_properties(spawn_locality PROPERTIES LABELS "runtime;parallel" TIMEOUT 60)
+add_test(NAME channel_handoff COMMAND luthr_test_host
+  "${CMAKE_CURRENT_SOURCE_DIR}/channel_handoff.lua")
+set_tests_properties(channel_handoff PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 60)
 luthr_test_program(spawn_sdk_test spawn_sdk_test.c)
 luthr_c89(spawn_sdk_test)
 target_link_libraries(spawn_sdk_test PRIVATE luthr_shared)
