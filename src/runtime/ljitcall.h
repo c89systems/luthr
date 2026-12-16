@@ -36,11 +36,15 @@ l_sinline unsigned captureaddwords (const Proto *p, unsigned pc, int registers) 
   return words;
 }
 
-/* Keep the lookup inline in Darwin's bounded callbacks and coroutine loops. */
-static LUA_ARM_FORCE_INLINE
-#if LUA_PORTABLE_FLOAT_PLAN
-inline __attribute__((always_inline))
+/* Keep the complete capture and lookup chain inline in the bounded
+** interpreter. Its yield loop repeats the chain for every value. */
+#if defined(ljit_portable_c)
+#define LUA_CAPTURE_INLINE inline __attribute__((always_inline))
+#else
+#define LUA_CAPTURE_INLINE LUA_ARM_FORCE_INLINE
 #endif
+
+static LUA_CAPTURE_INLINE
 int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key) {
   TValue result;
   lu_byte tag;
@@ -52,7 +56,7 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
   return 1;
 }
 
-static LUA_ARM_FORCE_INLINE int readcapture (lua_State *L, LClosure *closure,
+static LUA_CAPTURE_INLINE int readcapture (lua_State *L, LClosure *closure,
                         TValue *result, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
   if (!luaF_localupval(L, cell))
@@ -61,12 +65,14 @@ static LUA_ARM_FORCE_INLINE int readcapture (lua_State *L, LClosure *closure,
   return 1;
 }
 
-static LUA_ARM_FORCE_INLINE int readcapturedfield (lua_State *L, LClosure *closure,
+static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure,
                               TValue *result, Instruction ins) {
   TValue receiver;
   return readcapture(L, closure, &receiver, GETARG_B(ins)) &&
          getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
 }
+
+#undef LUA_CAPTURE_INLINE
 
 /* Preserve the original EQ for metamethods and long string comparisons. */
 static int comparevalues (const TValue *left, const TValue *right) {

@@ -1,4 +1,5 @@
 /* Bounded callback execution using ordinary executable text. See lua.h. */
+#define ljit_portable_c
 #define LUA_CORE
 #include "lprefix.h"
 
@@ -931,12 +932,19 @@ const Instruction *luaJ_tryfirstresume (lua_State *L, StkId create,
   return firstactivation(L, create, pc);
 }
 
+typedef struct YieldOp {
+  Instruction ins;
+  lu_byte dst, src, op, scratch;
+} YieldOp;
+
 typedef struct YieldLoop {
   CallInfo *caller;
   LClosure *closure;
   StkId base;
   const Instruction *edge;
   unsigned words, loop, function, args;
+  uint32_t written;
+  YieldOp body[PORTABLE_LOOP_OPS];
 } YieldLoop;
 
 /* The suspended frames retain their layout while the pair is reserved. */
@@ -965,7 +973,45 @@ static int yieldloopplan (lua_State *L, CallInfo *yielded, YieldLoop *plan) {
       base + function != yielded->func.p ||
       L->stack_last.p - (base + function + args) <= LUA_MINSTACK)
     return 0;
-  *plan = (YieldLoop){caller, closure, base, edge, words, loop, function, args};
+  /* Validate immutable register flow once for the whole reservation.
+  ** Only values and interruption checks must be repeated at each yield. */
+  YieldOp *op = plan->body;
+  uint32_t written = UINT32_C(1) << (loop + 2);
+  for (const Instruction *pc = edge + 1 - words; pc < edge - 1; pc++) {
+    Instruction ins = *pc;
+    unsigned dst = GETARG_A(ins), src = getarg(ins, POS_B, SIZE_B);
+    if (dst < function || dst >= p->maxstacksize) return 0;
+    switch (GET_OPCODE(ins)) {
+      case OP_GETUPVAL: case OP_GETTABUP:
+        if (src >= cast_uint(p->sizeupvalues)) return 0;
+        break;
+      case OP_MOVE: case OP_GETFIELD:
+        if (src >= p->maxstacksize || src == loop || src == loop + 1 ||
+            (src >= function && !(written & (UINT32_C(1) << src)))) return 0;
+        break;
+      case OP_LOADI: break;
+      default: return 0;
+    }
+    if ((GET_OPCODE(ins) == OP_GETTABUP || GET_OPCODE(ins) == OP_GETFIELD) &&
+        (GETARG_C(ins) >= p->sizek || !ttisshrstring(&p->k[GETARG_C(ins)])))
+      return 0;
+    /* The loop index and destinations already written by this body
+    ** live in scratch. The other inputs still belong to the Lua frame. */
+    *op++ = (YieldOp){ins, cast_byte(dst), cast_byte(src), cast_byte(GET_OPCODE(ins)),
+                      src >= function || src == loop + 2};
+    written |= UINT32_C(1) << dst;
+  }
+  for (unsigned i = function; i < function + args; i++)
+    if (!(written & (UINT32_C(1) << i))) return 0;
+  plan->caller = caller;
+  plan->closure = closure;
+  plan->base = base;
+  plan->edge = edge;
+  plan->words = words;
+  plan->loop = loop;
+  plan->function = function;
+  plan->args = args;
+  plan->written = written;
   return 1;
 }
 
@@ -974,12 +1020,12 @@ static int resumeyieldloop (lua_State *L, CallInfo *yielded,
                             const YieldLoop *plan) {
   LClosure *closure = plan->closure;
   const Proto *p = closure->p;
-  const Instruction *edge = plan->edge, *pc;
+  const Instruction *edge = plan->edge;
   StkId base = plan->base;
   const TValue *count, *step, *index;
   TValue regs[PORTABLE_REGISTERS];
-  uint32_t written, changed;
-  unsigned loop = plan->loop, function = plan->function, args = plan->args, i;
+  uint32_t changed;
+  unsigned loop = plan->loop, function = plan->function, args = plan->args;
   lua_assert(L->ci == yielded && yielded->previous == plan->caller &&
              plan->caller->u.l.savedpc == edge && yielded->func.p == base + function);
   if (L->poll_remaining <= plan->words) return 0;
@@ -990,55 +1036,39 @@ static int resumeyieldloop (lua_State *L, CallInfo *yielded,
       !ttisinteger(step) || !ttisinteger(index))
     return 0;
   setivalue(&regs[loop + 2], intop(+, ivalue(index), ivalue(step)));
-  written = UINT32_C(1) << (loop + 2);
-  for (pc = edge + 1 - plan->words; pc < edge - 1; pc++) {
-    Instruction ins = *pc;
-    unsigned dst = GETARG_A(ins), src = getarg(ins, POS_B, SIZE_B);
-    uint32_t bit;
-    const TValue *value = NULL;
-    if (dst < function || dst >= p->maxstacksize) return 0;
-    bit = UINT32_C(1) << dst;
-    switch (GET_OPCODE(ins)) {
+  for (const YieldOp *op = plan->body; op < plan->body + (plan->words - 2); op++) {
+    Instruction ins = op->ins;
+    unsigned dst = op->dst, src = op->src;
+    const TValue *value;
+    switch (op->op) {
       case OP_GETUPVAL:
-        if (src >= cast_uint(p->sizeupvalues) ||
-            !readcapture(L, closure, &regs[dst], src))
-          return 0;
+        if (!readcapture(L, closure, &regs[dst], src)) return 0;
         break;
       case OP_GETTABUP:
-        if (src >= cast_uint(p->sizeupvalues) || GETARG_C(ins) >= p->sizek ||
-            !ttisshrstring(p->k + GETARG_C(ins)) ||
-            !readcapturedfield(L, closure, &regs[dst], ins)) return 0;
+        if (!readcapturedfield(L, closure, &regs[dst], ins)) return 0;
         break;
-      case OP_MOVE:
-      case OP_GETFIELD:
-        if (src >= p->maxstacksize || src == loop || src == loop + 1) return 0;
-        if (written & (UINT32_C(1) << src)) value = &regs[src];
-        else if (src < function) value = s2v(base + src);
-        else return 0;
-        if (GET_OPCODE(ins) == OP_MOVE) {
+      case OP_MOVE: case OP_GETFIELD:
+        value = op->scratch ? &regs[src] : s2v(base + src);
+        if (op->op == OP_MOVE) {
           setobj(L, &regs[dst], value);
         }
-        else if (GETARG_C(ins) >= p->sizek || !ttisshrstring(p->k + GETARG_C(ins)) ||
-                 !getfield(L, &regs[dst], value, p->k + GETARG_C(ins))) return 0;
+        else if (!getfield(L, &regs[dst], value, &p->k[GETARG_C(ins)])) return 0;
         break;
       case OP_LOADI:
         setivalue(&regs[dst], GETARG_sBx(ins));
         break;
       default: return 0;
     }
-    written |= bit;
   }
-  for (i = function; i < function + args; i++)
-    if (!(written & (UINT32_C(1) << i))) return 0;
   if (!checktag(&regs[function], LUA_VBCF) ||
       bcfindex(&regs[function]) != LUA_LEAF_YIELD || gethookmask(L) ||
       luaTK_hasstops(L) || luaC_tracing(L)) return 0;
-  for (changed = written; changed != 0; changed &= changed - 1)
+  for (changed = plan->written; changed != 0; changed &= changed - 1)
     if (iscollectable(&regs[__builtin_ctz(changed)])) return 0;
 
   /* The next suspension reuses the same C CallInfo and saved back edge.
   ** Resume arguments are discarded by the original zero-result call. */
-  for (changed = written; changed != 0; changed &= changed - 1) {
+  for (changed = plan->written; changed != 0; changed &= changed - 1) {
     unsigned reg = __builtin_ctz(changed);
     setobj2s(L, base + reg, &regs[reg]);
   }

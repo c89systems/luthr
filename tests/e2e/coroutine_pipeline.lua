@@ -217,4 +217,27 @@ sum, squares = fold(until_nil, closer, 0)
 assert(sum == 45150 and squares == 300 * 301 * 601 // 6 and closed == 4)
 assert(until_nil() == 301)
 
+-- Reuse the same loop with a live local, a captured field, a loop index
+-- and a constant. Changing the captured field must affect the next resume.
+do
+  local source = {value = 7}
+  local function values()
+    local fixed = 13
+    for i = 601, 1, -1 do
+      coroutine.yield(i, fixed, source.value, 17)
+    end
+  end
+  local next_value = coroutine.wrap(values)
+  for n = 601, 1, -1 do
+    local i, fixed, value, constant = next_value()
+    assert(i == n and fixed == 13 and value == source.value and constant == 17)
+    source.value = n == 401 and marker or n
+  end
+  assert(next_value() == nil)
+  source.value = 33
+  local total = 0
+  for i in coroutine.wrap(values) do total = total + i end
+  assert(total == 601 * 602 // 2)
+end
+
 print('coroutine pipeline: thirty nested wrapped coroutines passed')

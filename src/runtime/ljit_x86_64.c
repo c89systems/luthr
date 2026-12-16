@@ -326,7 +326,7 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   if (frame->detached != NULL || gethookmask(L) ||
       luaTK_hasstops(L) || L->policy != NULL ||
       luaC_tracing(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-      !luaA_tryindex(L, hvalue(receiver), key, &result, &method, &tag, 1) ||
+      !luaH_indexmethod(L, hvalue(receiver), &method) ||
       !ttisLclosure(&method))
     return 0;
   closure = clLvalue(&method);
@@ -341,9 +341,10 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   if (address <= LUA_LOOP_UNAVAILABLE) return 0;
   luaC_tracevalue(L, &method);
   /* No helper can park. The scratch registers are above the live frame. */
-  for (slot = base; slot < base + p->maxstacksize; slot++) setnilvalue2s(slot);
-  if (p->numparams > 0) setobj2s(L, base, receiver);
-  if (p->numparams > 1) setobj2s(L, base + 1, key);
+  slot = base;
+  if (p->numparams > 0) { setobj2s(L, slot, receiver); slot++; }
+  if (p->numparams > 1) { setobj2s(L, slot, key); slot++; }
+  for (; slot < base + p->maxstacksize; slot++) setnilvalue2s(slot);
   resume = cast(LuaCallCode, address)(L, base, closure);
   ret = p->code[resume];
   if (!gethookmask(L) && !frame->call->u.l.trap && !luaTK_hasstops(L)) {

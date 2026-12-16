@@ -102,11 +102,25 @@ l_sinline int luaH_trygetint (lua_State *L, Table *table, lua_Integer key,
   return 1;
 }
 
+/* Raw lookup in a private table. The caller handles marking and misses. */
+l_sinline lu_byte luaH_localshort (Table *table, TString *key, TValue *result) {
+  Node *nodes = table->node;
+  LuaRecordShape keys;
+  lua_assert(luaH_hashdir(nodes) == NULL);
+  keys = luaH_recordshape(nodes);
+  if (keys != 0) {
+    unsigned index = luaH_recordindex(keys, key);
+    return index < luaH_recordcount(keys)
+      ? luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index,
+                              luaH_recordtag(table->arraydata, index), result)
+      : LUA_VABSTKEY;
+  }
+  return luaH_hashvalue(luaH_shortslot(luaH_shortposition(nodes, key), key),
+                         result);
+}
+
 l_sinline LUA_ARM_INLINE int luaH_trygetshortmode (lua_State *L, Table *table,
                     TString *key, TValue *result, lu_byte *tag, int ordered) {
-  Node *nodes;
-  LuaRecordShape keys;
-  lu_byte found;
   if (!luaA_localtable(L, table)) {
 #if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
     if (ordered) return luaH_trygetsharedshortstr_ordered(L, table, key, result, tag);
@@ -115,20 +129,24 @@ l_sinline LUA_ARM_INLINE int luaH_trygetshortmode (lua_State *L, Table *table,
 #endif
     return luaH_trygetsharedshortstr(L, table, key, result, tag);
   }
-  nodes = table->node;
-  lua_assert(luaH_hashdir(nodes) == NULL);
-  keys = luaH_recordshape(nodes);
-  if (keys != 0) {
-    unsigned index = luaH_recordindex(keys, key);
-    found = index < luaH_recordcount(keys)
-      ? luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index,
-                              luaH_recordtag(table->arraydata, index), result)
-      : LUA_VABSTKEY;
+  *tag = luaH_privatevalue(L, table, result, luaH_localshort(table, key, result));
+  return 1;
+}
+
+/* A private receiver cannot gain a missing key or change metatables while
+** we own its stack. Resolve the current __index with raw lookup semantics. */
+l_sinline int luaH_indexmethod (lua_State *L, Table *table, TValue *method) {
+  Table *mt;
+  if (!luaA_localtable(L, table) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
+  mt = table->metatable;
+  if (mt == NULL) setnilvalue(method);
+  else if (!luaC_tracing(L) && luaA_localtable(L, mt) &&
+           !(__atomic_load_n(&mt->sequence, __ATOMIC_RELAXED) & 1)) {
+    lu_byte tag = luaH_localshort(mt, G(L)->tmname[TM_INDEX], method);
+    if (tagisempty(tag)) setnilvalue(method);
   }
-  else
-    found = luaH_hashvalue(luaH_shortslot(luaH_shortposition(nodes, key), key),
-                           result);
-  *tag = luaH_privatevalue(L, table, result, found);
+  else return luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_INDEX], method);
   return 1;
 }
 

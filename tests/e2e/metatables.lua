@@ -491,4 +491,16 @@ do
   assert(total==256*255 and last==first and calls==256)
   assert(first.value==511 and second.value==512)
 end
+-- Looking up __index itself is always raw, even on a metatable that
+-- supplies missing fields through another metatable.
+do
+  local methods = setmetatable({}, {__index = function() error("indirect lookup") end})
+  local object = setmetatable({}, methods)
+  for i = 1, 512 do
+    if i == 129 then methods.__index = function() return false end end
+    if i == 385 then methods.__index = nil end
+    if i >= 129 and i < 385 then assert(object.missing == false)
+    else assert(object.missing == nil) end
+  end
+end
 print('metatables: hits, misses, writes, replacement, cache, GC, mixed keys, self/pair ownership, errors passed')

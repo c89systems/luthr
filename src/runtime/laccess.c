@@ -554,7 +554,6 @@ void luaA_metafield (lua_State *L, const TValue *object, TString *key,
 
 int luaA_tryindex (lua_State *L, Table *table, const TValue *key,
                     TValue *result, TValue *method, lu_byte *tag, int miss) {
-  Table *mt;
   if (!miss) {
     if (!luaH_tryget(L, table, key, result, tag)) return 0;
     if (*tag != LUA_VABSTKEY) {
@@ -562,14 +561,7 @@ int luaA_tryindex (lua_State *L, Table *table, const TValue *key,
       return 1;
     }
   }
-  /* The receiver cannot gain this key or switch metatables while the
-  ** current execution owns its stack. Only the method needs validation. */
-  if (!luaA_localtable(L, table) ||
-      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
-  mt = table->metatable;
-  if (mt == NULL) setnilvalue(method);
-  else if (!luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_INDEX], method))
-    return 0;
+  if (!luaH_indexmethod(L, table, method)) return 0;
   if (ttisnil(method)) {
     setnilvalue(result);
     *tag = LUA_VNIL;
