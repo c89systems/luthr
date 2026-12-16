@@ -447,7 +447,9 @@ static int shared_leaf_arming(lua_State *state) {
   writer = lua_newthread(state);
   lua_pushvalue(state, 1);
   lua_xmove(state, writer, 1);
-  lua_newtable(writer);
+  /* Warm the same one-slot allocation class as the bare rows below.
+   * An unhinted host table can reserve separate inline hash space. */
+  lua_createtable(writer, 1, 0);
   lua_gc(state, LUA_GCRESTART);
   arming_writer = writer;
   require(pthread_create(&thread, NULL, write_arming_rows, writer) == 0);
