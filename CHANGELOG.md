@@ -21,6 +21,8 @@
 - Coroutines allocate private page directories on demand. The collector
   returns dead inline stacks in batches and paces sweep work against
   the remaining heap allowance.
+- Custom allocators can reuse two swept object pages between automatic
+  collections. Full collections and allocator changes release the reserve.
 
 ### Fixed
 

@@ -460,6 +460,47 @@ static void spare_pressure(void) {
   lua_close(L);
 }
 
+static size_t populate_spares(lua_State *L) {
+  for (int i = 0; i < 2000; i++) {
+    fill_tables(L);
+    size_t bytes = G(L)->allocation_spare_bytes;
+    require(bytes <= 2 * G(L)->allocation_page_target);
+    if (bytes != 0)
+      return bytes;
+  }
+  require(0);
+  return 0;
+}
+
+static void custom_spares(void) {
+  struct allocator host = {0};
+  lua_State *L = lua_newstate(allocate, &host, 0);
+  require(L != NULL);
+  lua_gc(L, LUA_GCGEN);
+  advice_mode = ADVICE_REJECT;
+  require(luaL_loadstring(L, "local n=0; for i=1,128 do "
+                             "local v={i,k=i}; n=n+v.k end; return n==8256") ==
+          LUA_OK);
+  populate_spares(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->allocation_spare_bytes == 0);
+  populate_spares(L);
+  lua_lock(L);
+  luaC_fullgc(L, 1);
+  lua_unlock(L);
+  require(G(L)->allocation_spare_bytes == 0);
+  size_t saved = populate_spares(L);
+  size_t before = host.live;
+  unsigned calls = 0;
+  lua_setallocf(L, replacement_allocator, &calls);
+  require(host.live + saved <= before && calls == 0);
+  require(G(L)->allocation_spare_bytes == 0);
+  lua_setallocf(L, allocate, &host);
+  populate_spares(L);
+  lua_close(L);
+  require(host.live == 0 && discard_bytes == 0);
+}
+
 static void sweep_enrollment(void) {
   lua_State *L = luaL_newstate();
   require(L != NULL);
@@ -497,6 +538,10 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "spare_pressure") == 0) {
     spare_pressure();
+    return 0;
+  }
+  if (strcmp(argv[1], "custom_spares") == 0) {
+    custom_spares();
     return 0;
   }
   if (strcmp(argv[1], "remote_returns") == 0) {

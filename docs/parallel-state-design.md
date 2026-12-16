@@ -115,6 +115,11 @@ execution slot's cache or borrow the VM's host cache when available. They
 allocate a private directory on the first pooled allocation that needs one.
 Probing a cache or returning storage never creates a directory.
 
+With a custom allocator the VM can retain up to two full, empty object
+pages for reuse between automatic cycles. These pages remain charged to
+the allocator. Full collection, emergency collection, allocator replacement
+and shutdown release the reserve through the allocator that provided it.
+
 The task root owns the private allocation nursery across suspension and
 resumption. Ordinary host coroutines carry no nursery buffers. A task
 closes its nursery before running cleanup that can reenter Lua.

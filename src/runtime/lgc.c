@@ -4292,6 +4292,7 @@ static uint64_t startfullcycle (lua_State *L) {
   luaC_preparefull(L);
   luaW_stop(L);
   luaW_heapleave(L);
+  if (g->allocator.function != luaAL_builtin) luaM_drainsparepages(L);
   if (luaC_kind(g) == KGC_GENMINOR) {
     minor2inc(g, KGC_INC);
     finish = TRACE_GENERATIONAL;
@@ -4397,6 +4398,7 @@ void luaC_fullgc (lua_State *L, int isemergency) {
   if (!isemergency && g->trace_interrupt != interrupted && luaC_hasfinalizers(g))
     luaC_runfinalizers(L);
   if (!isemergency) trimstacks(L);
+  if (g->allocator.function != luaAL_builtin) luaM_drainsparepages(L);
   luaW_start(L);
   if (!L->reclaiming && L->world_depth == 0 &&
       (luaC_retired(L) != NULL || L->reclaim_pages))

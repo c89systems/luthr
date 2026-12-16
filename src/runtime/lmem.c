@@ -564,19 +564,28 @@ static int adviseunused (LuaAllocPage *page) {
 /* The caller has already detached the page from every allocation and sweep
 ** cursor. A refill builds a fresh image even if the OS kept the old bytes. */
 static int keepsparepage (global_State *g, LuaAllocPage *page) {
-  size_t bytes;
+  size_t bytes, limit = ALLOC_SPARE_LIMIT;
   unsigned pool = page->pool;
   LuaAllocPage **head, ***tail;
   int discard;
   if (!objectpool(pool) || page->bytes != LUA_ALLOC_PAGE_MAX ||
-      g->allocator.function != luaAL_builtin || g->gcemergency ||
-      (g->gcstp & GCSTPCLS)) return 0;
+      g->gcemergency || (g->gcstp & GCSTPCLS)) return 0;
+  /* Custom allocators can return physical pages to the OS on every free.
+  ** Reuse at most two pages across automatic cycles. Never advise foreign
+  ** storage or rebuild the reserve during an explicit full collection. */
+  if (g->allocator.function != luaAL_builtin) {
+    if (__atomic_load_n(&g->full_trace_epoch, __ATOMIC_ACQUIRE) ==
+        luaC_traceepoch(g)) return 0;
+    limit = 2 * g->allocation_page_target;
+    if (limit < page->bytes) return 0;
+  }
   bytes = __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED);
   do {
-    if (bytes > ALLOC_SPARE_LIMIT - page->bytes) return 0;
+    if (bytes > limit - page->bytes) return 0;
   } while (!__atomic_compare_exchange_n(&g->allocation_spare_bytes, &bytes,
               bytes + page->bytes, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-  discard = bytes >= ALLOC_SPARE_RESIDENT;
+  discard = g->allocator.function == luaAL_builtin &&
+            bytes >= ALLOC_SPARE_RESIDENT;
   if (discard && !adviseunused(page)) {
     __atomic_fetch_sub(&g->allocation_spare_bytes, page->bytes, __ATOMIC_RELAXED);
     return 0;
@@ -624,6 +633,7 @@ void luaM_drainsparepages (lua_State *L) {
   global_State *g = G(L);
   unsigned i, pools = luaMP_sweepcount(g);
   lua_assert(!completestate(g) || luaW_iscollector(L));
+  if (g->allocation_spare_bytes == 0) return;
   for (i = 0; i < pools; i++) {
     unsigned pool = luaMP_sweeppool(i);
     LuaAllocPage **head = sparehead(g, pool);
@@ -632,8 +642,8 @@ void luaM_drainsparepages (lua_State *L) {
     *sparetail(g, pool) = head;
     while (page != NULL) {
       LuaAllocPage *next = page->next;
-      luaAL_builtin(NULL, luaMP_backing(page),
-                    page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+      callfrealloc(L, luaMP_backing(page),
+                   page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
       page = next;
     }
   }
