@@ -593,8 +593,9 @@ static void slotreturned (LuaScheduler *s) {
 
 static void releaseownedslot (LuaExecutionSlot *slot, LuaScheduledTask *task) {
   lua_assert(__atomic_load_n(&slot->owner, __ATOMIC_RELAXED) == taskowner(task));
-  UNUSED(task);
-  __atomic_store_n(&slot->busy, 0, __ATOMIC_SEQ_CST);
+  /* Only dispatched carriers set this hint. Providers acquire an idle
+  ** slot directly, or recall one whose busy bit has already been cleared. */
+  if (!task->external) __atomic_store_n(&slot->busy, 0, __ATOMIC_SEQ_CST);
   __atomic_store_n(&slot->owner, NULL, __ATOMIC_SEQ_CST);
 }
 
@@ -2936,12 +2937,13 @@ int luaSC_shutdown (LuaScheduler *s) {
   int status;
   if (!s->ready) return EINVAL;
   lock(s);
+  __atomic_fetch_or(&s->callbacks, UINT64_C(1) << 32, __ATOMIC_SEQ_CST);
   __atomic_store_n(&s->closed, 1, __ATOMIC_SEQ_CST);
   notify(s);
   unlock(s);
   status = luaTK_shutdown(s->global);
   lock(s);
-  if (luaSC_spawns(s) != 0 || s->callbacks_active != 0) status = LUA_TK_PENDING;
+  if (luaSC_spawns(s) != 0 || luaSC_callbacks(s) != 0) status = LUA_TK_PENDING;
   unlock(s);
   return status;
 }
@@ -2974,6 +2976,44 @@ static void callbackoutcome (LuaCallbackOutcome *out, int status,
   }
 }
 
+/* Closing and admission compete on one word. An admitted provider is
+** counted until its root, policy and any capacity loans are retired.
+** Nested entries share the outer admission and cancellation scope. */
+static int admitcallback (LuaScheduler *s, LuaCallback *callback,
+                          LuaScheduledTask *task) {
+  uint64_t active = __atomic_load_n(&s->callbacks, __ATOMIC_RELAXED);
+  unsigned peak, home;
+  do {
+    if (active >> 32) return LUA_CB_REVOKED;
+    if (active >= s->config.callback_limit) return LUA_CB_CAPACITY;
+  } while (!__atomic_compare_exchange_n(&s->callbacks, &active, active + 1,
+                                        1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+  peak = __atomic_load_n(&s->callbacks_peak, __ATOMIC_RELAXED);
+  while (peak <= active &&
+         !__atomic_compare_exchange_n(&s->callbacks_peak, &peak,
+           cast_uint(active + 1), 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+  /* One probe origin per registration. Other slots remain available. */
+  home = __atomic_load_n(&callback->home, __ATOMIC_RELAXED);
+  if (home == 0) {
+    unsigned candidate = 1 + __atomic_fetch_add(&s->next_home, 1,
+                                      __ATOMIC_RELAXED) % s->config.slots;
+    if (__atomic_compare_exchange_n(&callback->home, &home, candidate, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      home = candidate;
+  }
+  task->home = (home - 1) % s->config.slots;
+  task->root.shard = cast_byte(task->home % LUA_TASK_SHARDS);
+  return LUA_OK;
+}
+
+static void finishcallback (LuaScheduler *s) {
+  lua_assert(luaSC_callbacks(s) != 0);
+  __atomic_fetch_sub(&s->callbacks, 1, __ATOMIC_SEQ_CST);
+  /* The provider retains the registration through this notification.
+  ** No scheduler condition predicate waits on the callback count. */
+  if (s->completed != NULL) s->completed(s->completion_context);
+}
+
 int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
                     void (*invoke)(lua_State *, void *), void *context,
                     char *error, size_t error_size, LuaCallbackOutcome *out) {
@@ -2985,43 +3025,22 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
       (error_size != 0 && error == NULL)) return LUA_CB_INVALID;
   if (error_size != 0) error[0] = '\0';
   if (current != NULL && current->scheduler != s) return LUA_CB_INVALID;
-  lock(s);
-  if (s->closed) status = LUA_CB_REVOKED;
-  else if (current == NULL && s->callbacks_active == s->config.callback_limit)
-    status = LUA_CB_CAPACITY;
-  else {
-    status = LUA_OK;
-    if (current == NULL) {
-      /* Registrations share no stack. Spread their first slot probes just
-      ** as for host-submitted tasks. This is only a starting position;
-      ** tryslot still searches all slots and honors queued reentries. */
-      if (callback->home == 0)
-        callback->home = 1 + __atomic_fetch_add(&s->next_home, 1, __ATOMIC_RELAXED)
-                               % s->config.slots;
-      call.task.home = (callback->home - 1) % s->config.slots;
-      s->callbacks_active++;
-      if (s->callbacks_active > s->callbacks_peak)
-        s->callbacks_peak = s->callbacks_active;
-    }
-  }
-  unlock(s);
-  if (status != LUA_OK) return status;
   if (current != NULL) {
+    if (__atomic_load_n(&s->callbacks, __ATOMIC_ACQUIRE) >> 32)
+      return LUA_CB_REVOKED;
     status = luaCB_call(callback, NULL, invoke, context, error, error_size);
     callbackoutcome(out, status, current);
     return status;
   }
+  status = admitcallback(s, callback, &call.task);
+  if (status != LUA_OK) return status;
   configureexecution(s, &call.task);
   call.task.scheduler = s;
   call.task.external = 1;
   if (s->global->policy_factory != NULL) {
     if (!s->global->policy_factory(mainthread(s->global), callback->policy_settings,
                                   s->global->policy_context, &call.task.policy)) {
-      lock(s);
-      s->callbacks_active--;
-      if (s->completed != NULL) s->completed(s->completion_context);
-      notify(s);
-      unlock(s);
+      finishcallback(s);
       callbackoutcome(out, LUA_ERRMEM, NULL);
       return LUA_ERRMEM;
     }
@@ -3042,12 +3061,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   }
   lua_assert(call.task.slot == NULL && call.task.waiter == NULL &&
              call.task.fiber.execution.allocation_cache == NULL);
-  lock(s);
-  lua_assert(s->callbacks_active != 0);
-  s->callbacks_active--;
-  if (s->completed != NULL) s->completed(s->completion_context);
-  notify(s);
-  unlock(s);
+  finishcallback(s);
   return status;
 }
 
@@ -3055,10 +3069,11 @@ int luaSC_destroy (lua_State *L, LuaScheduler *s) {
   unsigned i;
   if (!s->ready || G(L) != s->global || luaQ_current() != NULL) return EINVAL;
   lock(s);
-  if (s->tasks != NULL || luaSC_spawns(s) != 0 || s->callbacks_active != 0 || s->creating) {
+  if (s->tasks != NULL || luaSC_spawns(s) != 0 || luaSC_callbacks(s) != 0 || s->creating) {
     unlock(s);
     return EBUSY;
   }
+  __atomic_fetch_or(&s->callbacks, UINT64_C(1) << 32, __ATOMIC_SEQ_CST);
   __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
   s->stopping = 1;
   notify(s);

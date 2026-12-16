@@ -17,6 +17,8 @@
 - The scheduler uses local task queues, steals work from peers and gives
   tasks contending on one channel or table cell a temporary preference
   for the same worker.
+- Concurrent callback registrations share an atomic admission limit and
+  distribute their active roots across the VM's task shards.
 - Channels can transfer scalar values directly to queued receivers and
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools

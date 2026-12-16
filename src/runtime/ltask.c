@@ -15,12 +15,12 @@
 
 void luaTK_lockroots (global_State *g) {
   for (unsigned i = 0; i < LUA_TASK_SHARDS; i++)
-    luaX_checksync(pthread_mutex_lock(&g->detached[i].mutex));
+    luaX_checksync(pthread_mutex_lock(&g->task_shards[i].mutex));
 }
 
 void luaTK_unlockroots (global_State *g) {
   for (unsigned i = LUA_TASK_SHARDS; i > 0; i--)
-    luaX_checksync(pthread_mutex_unlock(&g->detached[i - 1].mutex));
+    luaX_checksync(pthread_mutex_unlock(&g->task_shards[i - 1].mutex));
 }
 
 static void notifywait (LuaWorld *world, LuaStopWait *wait) {
@@ -42,7 +42,8 @@ static void registertask (lua_State *L, LuaTaskRoot *task,
   task->phase = phase;
   task->private_wait = task->detached &&
                        pthread_mutex_init(&task->wait_mutex, NULL) == 0;
-  task->link = task->detached ? &G(L)->detached[task->shard].head : &G(L)->tasks;
+  task->link = task->detached || task->callback
+    ? &G(L)->task_shards[task->shard].head : &G(L)->tasks;
   task->next = *task->link;
   if (task->next != NULL) task->next->link = &task->next;
   *task->link = task;
@@ -75,10 +76,12 @@ static void unregistertask (LuaTaskRoot *task) {
 
 void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
                           LuaExecution *execution) {
-  LuaWorld *world = &G(L)->world;
+  pthread_mutex_t *control;
+  task->callback = 1;
+  control = luaTK_control(G(L), task);
   lua_assert(task->phase == LUA_TASK_UNUSED && execution == luaQ_current() &&
     L->errorJmp != NULL && L->errorJmp == execution->protected);
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  luaX_checksync(pthread_mutex_lock(control));
   lua_assert(__atomic_load_n(&execution->task, __ATOMIC_RELAXED) == NULL);
   __atomic_store_n(&execution->task, task, __ATOMIC_RELEASE);
   registertask(L, task, execution, LUA_TASK_RUNNING);
@@ -86,19 +89,19 @@ void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
   ** protected boundary after the admission gate closes. It must still unwind
   ** through its own carrier, with a live cancellation/root record. */
   if (G(L)->task_admission_closed) requeststop(task);
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  luaX_checksync(pthread_mutex_unlock(control));
 }
 
 void luaTK_endcallback (LuaTaskRoot *task) {
-  LuaWorld *world;
+  pthread_mutex_t *control;
   if (task->phase == LUA_TASK_UNUSED) return;
-  world = &task->global->world;
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  control = luaTK_control(task->global, task);
+  luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->phase == LUA_TASK_RUNNING && task->stop_wait == NULL &&
     task->execution->protected == NULL && task->execution->pin_depth == 0);
   retirestop(task);
   unregistertask(task);
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  luaX_checksync(pthread_mutex_unlock(control));
 }
 
 int luaTK_requeststop (LuaTaskRoot *task) {
@@ -109,7 +112,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   if (task->global == NULL) return status;
   world = &task->global->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  if (task->detached)
+  if (task->detached || task->callback)
     luaX_checksync(pthread_mutex_lock(luaTK_control(task->global, task)));
   running = task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING;
   cleanup = luaTK_scoped(task) && (running || task->phase == LUA_TASK_RETURNED ||
@@ -127,7 +130,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
     if (task->private_wait) luaX_checksync(pthread_mutex_unlock(&task->wait_mutex));
     status = LUA_OK;
   }
-  if (task->detached)
+  if (task->detached || task->callback)
     luaX_checksync(pthread_mutex_unlock(luaTK_control(task->global, task)));
   if (status == LUA_OK && wait == NULL) luaSC_worldresumed(task->global);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
@@ -204,7 +207,7 @@ int luaTK_shutdown (global_State *global) {
   status = global->tasks == NULL ? LUA_OK : LUA_TK_PENDING;
   luaTK_lockroots(global);
   for (unsigned i = 0; i < LUA_TASK_SHARDS; i++)
-    if (global->detached[i].head != NULL) status = LUA_TK_PENDING;
+    if (global->task_shards[i].head != NULL) status = LUA_TK_PENDING;
   luaTK_unlockroots(global);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   return status;

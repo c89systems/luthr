@@ -701,8 +701,8 @@ typedef struct global_State {
   LuaObjectLock warning_dispatch;
   LuaObjectLock panic_access;
   LuaObjectLock callbacks_access;
-  struct LuaTaskRoot *tasks;  /* host, callback and joined roots, world mutex */
-  LuaTaskShard detached[LUA_TASK_SHARDS];
+  struct LuaTaskRoot *tasks;  /* host and joined roots, world mutex */
+  LuaTaskShard task_shards[LUA_TASK_SHARDS];
   int task_admission_closed;  /* writers hold world and all task shards */
   unsigned task_stops;  /* atomic count of admitted/running tasks with a stop */
   TString *operation_error;

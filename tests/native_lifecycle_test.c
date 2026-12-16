@@ -254,7 +254,7 @@ static void release_blockers(struct fixture *f) {
   unlock(f);
 }
 static void finish(struct fixture *f) {
-  require(f->scheduler.callbacks_active == 0);
+  require(luaSC_callbacks(&f->scheduler) == 0);
   require(luaSC_destroy(f->main, &f->scheduler) == 0);
   require(f->main->l_G->tasks == NULL);
   lua_close(f->main);
@@ -591,7 +591,7 @@ static void callbacks(struct fixture *f, const char *mode) {
     require(f->callback_status == LUA_ERRMEM && f->fail_allocations == 0);
   } else
     require(f->callback_status == LUA_OK && f->callback_value == 42);
-  require(f->scheduler.callbacks_active == 0 &&
+  require(luaSC_callbacks(&f->scheduler) == 0 &&
           f->scheduler.callbacks_peak == 1);
   require(f->scheduler.native_peak == 2 && f->scheduler.created == 3);
   luaCB_revoke(&f->callback);

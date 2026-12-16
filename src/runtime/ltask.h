@@ -31,6 +31,7 @@ typedef struct LuaTaskRoot {
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
   lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
   lu_byte shard;  /* fixed at admission even when a detached task migrates */
+  lu_byte callback;  /* synchronous provider invocation */
   lu_byte private_wait;
   unsigned cleanup_cancelled;  /* world mutex; scoped cancellation flags */
   int stop_requested;  /* atomic, sticky until the record is retired */
@@ -44,10 +45,11 @@ typedef struct LuaTaskRoot {
   struct LuaAllocPage *pages[LUA_ALLOC_BINS + LUA_ALLOC_USERDATA_BINS];
 } LuaTaskRoot;
 
-/* Host waiters share world.changed. Detached records have one driver and
+/* Host waiters share world.changed. Callbacks and detached tasks have
 ** no host waiters. Their home shard owns admission, state and retirement. */
 l_sinline pthread_mutex_t *luaTK_control (global_State *g, const LuaTaskRoot *task) {
-  return task->detached ? &g->detached[task->shard].mutex : &g->world.mutex;
+  return task->detached || task->callback
+    ? &g->task_shards[task->shard].mutex : &g->world.mutex;
 }
 
 /* A detached task has a single driver. Its waits compete only with stop
@@ -64,7 +66,7 @@ LUAI_FUNC void luaTK_unlockroots (global_State *g);
 
 #define luaTK_eachroot(g,t) \
   for (unsigned shard_ = 0; shard_ <= LUA_TASK_SHARDS; shard_++) \
-    for ((t) = shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->detached[shard_].head; \
+    for ((t) = shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->task_shards[shard_].head; \
          (t) != NULL; (t) = (t)->next)
 
 enum {

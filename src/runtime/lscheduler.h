@@ -147,7 +147,6 @@ struct LuaScheduler {
   unsigned external_yields;  /* atomic fairness request from provider threads */
   unsigned handoff_epoch;  /* atomic; peer dispatch while a provider yields */
   unsigned completion_waiters;  /* atomic; host wait registration */
-  unsigned callbacks_active, callbacks_peak;
   pthread_mutex_t stack_mutex;  /* cold mapping and surplus records only */
   LuaStackReserve stack_reserve;  /* stack_mutex, detached mapping misses */
   LuaScheduledTask *spare;
@@ -163,7 +162,13 @@ struct LuaScheduler {
   void *completion_context;
   LuaExecution *minor_driver;  /* atomic; driver still using its first slice */
   LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
+  uint64_t callbacks;  /* atomic, low word active, high word admission closed */
+  unsigned callbacks_peak;
 };
+
+l_sinline unsigned luaSC_callbacks (const LuaScheduler *s) {
+  return cast_uint(__atomic_load_n(&s->callbacks, __ATOMIC_SEQ_CST));
+}
 
 l_sinline unsigned luaSC_runnable (const LuaScheduler *s) {
   unsigned n = 0;

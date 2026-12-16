@@ -857,6 +857,74 @@ static void callbacks(struct fixture *f, int mode) {
   finish(f);
 }
 
+struct registered_call {
+  luthr_lua_callback *callback;
+  struct invocation request;
+};
+
+static void *registered_provider(void *data) {
+  struct registered_call *call = data;
+  struct invocation *req = &call->request;
+  req->status =
+      luthr_lua_callback_call(call->callback, marshal, req, &req->lua_status,
+                              req->error, sizeof(req->error));
+  return NULL;
+}
+
+static void callback_admission(struct fixture *f) {
+  struct registered_call calls[3];
+  pthread_t threads[2];
+  struct pollfd descriptor;
+  luthr_lua_scheduler_stats stats;
+  unsigned i;
+  init(f, 0);
+  memset(calls, 0, sizeof(calls));
+  for (i = 0; i < 3; i++) {
+    require(luthr_lua_l_loadstring(f->state, "return block()") == LUTHR_LUA_OK);
+    require(luthr_lua_callback_new(f->scheduler, f->state, 1, NULL,
+                                   &calls[i].callback) == LUTHR_LUA_RUNTIME_OK);
+    luthr_lua_pop(f->state, 1);
+  }
+  for (i = 0; i < 2; i++)
+    require(pthread_create(&threads[i], NULL, registered_provider, &calls[i]) ==
+            0);
+  lock(f);
+  while (f->entered != 2)
+    change(f);
+  unlock(f);
+  require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(stats.callbacks_active == 2 && stats.callback_limit == 2);
+  registered_provider(&calls[2]);
+  require(calls[2].request.status == LUTHR_LUA_RUNTIME_BUSY);
+  execute(f, "collectgarbage('collect')");
+  require(luthr_lua_scheduler_shutdown(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  registered_provider(&calls[2]);
+  require(calls[2].request.status == LUTHR_LUA_RUNTIME_ERR_CLOSED);
+  require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  release_block(f);
+  for (i = 0; i < 2; i++) {
+    require(pthread_join(threads[i], NULL) == 0);
+    require(calls[i].request.status == LUTHR_LUA_RUNTIME_CANCELLED);
+  }
+  descriptor.fd = luthr_lua_scheduler_fd(f->scheduler);
+  descriptor.events = POLLIN;
+  descriptor.revents = 0;
+  require(poll(&descriptor, 1, 1000) == 1 && (descriptor.revents & POLLIN));
+  require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(stats.callbacks_active == 0);
+  require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  for (i = 0; i < 3; i++) {
+    require(luthr_lua_callback_revoke(calls[i].callback) ==
+            LUTHR_LUA_RUNTIME_OK);
+    require(luthr_lua_callback_free(calls[i].callback) == LUTHR_LUA_RUNTIME_OK);
+  }
+  finish(f);
+}
+
 static void *default_callback_invocations(void *data) {
   struct fixture *f = data;
   struct invocation call;
@@ -1389,6 +1457,8 @@ int main(int argc, char **argv) {
     callback_default_budget(f);
   else if (strcmp(argv[1], "callback_shutdown") == 0)
     callbacks(f, 2);
+  else if (strcmp(argv[1], "callback_admission") == 0)
+    callback_admission(f);
   else if (strcmp(argv[1], "callback_oom") == 0)
     callbacks(f, 4);
   else if (strcmp(argv[1], "pin") == 0)

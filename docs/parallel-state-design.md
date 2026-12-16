@@ -99,6 +99,11 @@ native resource's create, use, and close operations on the same carrier.
 The native entry protocol preserves stack bounds and protected error handling.
 Registered foreign calls enter through their own callback scope. Revocation
 closes admission, and entered calls retain their context until they unwind.
+One atomic word records whether the scheduler accepts callbacks and how many
+outer entries it has admitted. Nested calls retain the outer task. Each
+registration has a preferred slot for the initial probe. Its callback roots
+use the corresponding task shard even if execution moves to another slot.
+Shutdown and collection lock all shards in order to see every active root.
 The scheduler reports task completion through an event descriptor on Linux
 and a nonblocking pipe on macOS. [Embedding and execution policy](embedding-policy.md)
 

@@ -101,7 +101,7 @@ static void completed(void *context) {
   /* A burst can share a descriptor write without exchanging the same word
    * on every carrier. Task completion, CLI failure and detached counts are
    * published before this check in the same sequential order as the drain
-   * and the host's next poll. Callback counts use the scheduler mutex. */
+   * and the host's next poll. */
   if (__atomic_load_n(&scheduler->notice_pending, __ATOMIC_SEQ_CST) ||
       __atomic_exchange_n(&scheduler->notice_pending, 1, __ATOMIC_SEQ_CST))
     return;
@@ -364,7 +364,7 @@ luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
   snapshot.runnable = luaSC_runnable(engine);
   snapshot.native_active = luaSC_nativeactive(engine);
   check(pthread_mutex_lock(&engine->mutex));
-  snapshot.callbacks_active = engine->callbacks_active;
+  snapshot.callbacks_active = luaSC_callbacks(engine);
   uint64_t spawns = luaSC_spawns(engine);
   snapshot.tasks =
       __atomic_load_n(&scheduler->handles, __ATOMIC_RELAXED) + (uint32_t)spawns;
