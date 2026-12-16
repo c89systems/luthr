@@ -1610,7 +1610,7 @@ static void taskentry (void *argument) {
     int first;
     lock(s);
     first = __atomic_compare_exchange_n(&s->cli_failure, &expected, task, 0,
-                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
     unlock(s);
     if (first && s->completed != NULL)
       s->completed(s->completion_context);
@@ -1814,7 +1814,7 @@ static void publishcomplete (LuaScheduler *s, LuaScheduledTask *task) {
   /* Final publication transfers the task record to its collector. Only the
   ** scheduler remains live on this carrier after the store. */
   if (task->root.detached)
-    __atomic_fetch_add(&s->slots[task->root.shard].detached, SPAWN_FINISHED, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->slots[task->root.shard].detached, SPAWN_FINISHED, __ATOMIC_SEQ_CST);
   __atomic_store_n(&task->complete, 1, __ATOMIC_SEQ_CST);
   if (s->completed != NULL) s->completed(s->completion_context);
   /* A waiter registers before its final predicate check. It either sees

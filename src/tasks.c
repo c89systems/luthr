@@ -98,8 +98,12 @@ static void completed(void *context) {
   uint64_t notice = 1;
 #endif
   ssize_t count;
-  /* Publish every outcome, including those covered by a pending write. */
-  if (__atomic_exchange_n(&scheduler->notice_pending, 1, __ATOMIC_RELEASE))
+  /* A burst can share a descriptor write without exchanging the same word
+   * on every carrier. Task completion, CLI failure and detached counts are
+   * published before this check in the same sequential order as the drain
+   * and the host's next poll. Callback counts use the scheduler mutex. */
+  if (__atomic_load_n(&scheduler->notice_pending, __ATOMIC_SEQ_CST) ||
+      __atomic_exchange_n(&scheduler->notice_pending, 1, __ATOMIC_SEQ_CST))
     return;
   do {
     count = write(scheduler->completion[1], &notice, sizeof(notice));
@@ -300,7 +304,7 @@ luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler) {
 #endif
   /* Rearm after reading. Earlier completions are visible to the caller's
    * following poll, later ones must arrange another descriptor wake. */
-  __atomic_exchange_n(&scheduler->notice_pending, 0, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&scheduler->notice_pending, 0, __ATOMIC_SEQ_CST);
   return LUTHR_LUA_RUNTIME_OK;
 }
 luthr_lua_runtime_status
@@ -640,7 +644,7 @@ static luthr_lua_task_result outcome(luthr_lua_task *task) {
 }
 luthr_lua_task *luthr_cli_group_failure(luthr_lua_scheduler *scheduler) {
   return (luthr_lua_task *)__atomic_load_n(&scheduler->engine.cli_failure,
-                                           __ATOMIC_ACQUIRE);
+                                           __ATOMIC_SEQ_CST);
 }
 
 luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,

@@ -260,6 +260,42 @@ static void entered(struct fixture *f) {
   unlock(f);
 }
 
+/* A host drains once and polls every handle. If it misses a completion
+ * racing the drain, the descriptor must become readable again. */
+static void notifications(struct fixture *f) {
+  struct pollfd descriptor;
+  unsigned pass, i;
+  init(f, 0);
+  descriptor.fd = luthr_lua_scheduler_fd(f->scheduler);
+  descriptor.events = POLLIN;
+  for (pass = 0; pass < 32; pass++) {
+    unsigned pending = 4;
+    execute(f, "gate = coroutine.channel()");
+    for (i = 0; i < 4; i++)
+      submit(f, i, "gate:recv(); coroutine.yield(); return 42", NULL);
+    execute(f, "gate:close()");
+    while (pending != 0) {
+      require(poll(&descriptor, 1, 5000) == 1 && (descriptor.revents & POLLIN));
+      require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+      for (i = 0; i < 4; i++) {
+        luthr_lua_task_result result;
+        luthr_lua_runtime_status status;
+        if (f->tasks[i] == NULL)
+          continue;
+        status = luthr_lua_task_poll(f->tasks[i], &result);
+        if (status == LUTHR_LUA_RUNTIME_PENDING)
+          continue;
+        require(status == LUTHR_LUA_RUNTIME_OK);
+        require(result.status == LUTHR_LUA_RUNTIME_OK &&
+                result.result_count == 1);
+        discard(f, i);
+        pending--;
+      }
+    }
+  }
+  finish(f);
+}
+
 static void results(struct fixture *f) {
   luthr_lua_task_result result;
   struct pollfd descriptor;
@@ -1267,6 +1303,8 @@ int main(int argc, char **argv) {
   require(argc == 2 && f != NULL);
   if (strcmp(argv[1], "results") == 0)
     results(f);
+  else if (strcmp(argv[1], "notifications") == 0)
+    notifications(f);
   else if (strcmp(argv[1], "prepared") == 0)
     prepared(f);
   else if (strcmp(argv[1], "parallel_load") == 0)

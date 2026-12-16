@@ -31,7 +31,7 @@ endif()
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
-foreach(case IN ITEMS results prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
+foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace
     callback callback_budget callback_default_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit
@@ -62,7 +62,7 @@ endforeach()
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)
 target_link_libraries(public_tasks_shared PRIVATE luthr_shared)
-foreach(case IN ITEMS results callback_budget pin_cancel detached_shutdown independent_native_limits
+foreach(case IN ITEMS results notifications callback_budget pin_cancel detached_shutdown independent_native_limits
     revoked_default_trace active_default_trace detached_warning_trace
     thread_limit process_thread_limit raw_vm discard_oom preload_registration)
   add_test(NAME public_tasks_shared_${case} COMMAND public_tasks_shared ${case})
