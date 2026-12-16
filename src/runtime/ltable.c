@@ -1975,10 +1975,14 @@ l_sinline void inittable (Table *t, size_t bytes, uintptr_t sharing) {
 l_sinline Table *newtable (lua_State *L, size_t bytes, int tasklocal,
                             int cached) {
   size_t size = sizeof(Table) + bytes;
-  GCObject *o = cached ? luaC_trytasktable(L, size, 0)
-                       : luaC_newtable(L, size, tasklocal);
+  GCObject *o;
   Table *t;
-  if (cached && o == NULL) return NULL;
+  if (cached) {
+    o = L->host_cache ? luaC_tryhostobject(L, size, LUA_VTABLE)
+                      : luaC_trytasktable(L, size, 0);
+    if (o == NULL) return NULL;
+  }
+  else o = luaC_newtable(L, size, tasklocal);
   t = gco2t(o);
   inittable(t, bytes, cast(uintptr_t, L));
   return t;
@@ -4548,6 +4552,28 @@ static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
   return !(layout & 1) && luaH_tryclaimpart(L, table, part, layout, notice);
 }
 
+/* The storage ticket retains the directory and its blocks. A reference
+** occupies one partition cell. Validate the same versions as readslot,
+** leaving holes, conversions and any concurrent edits to the full lookup. */
+int luaH_readref (global_State *g, Table *table, lua_Integer key, TValue *value) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  LuaHashDirectory *dir;
+  LuaHashPart *part;
+  unsigned index = partarrayindex(key);
+  uint64_t revision;
+  Value *block;
+  if ((layout & 1) || index == 0 || (dir = referencedirectory(table)) == NULL)
+    return 0;
+  part = luaH_part(dir, integerpart(key));
+  revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+  if (revision & 1) return 0;
+  index--;
+  block = luaH_partslot(__atomic_load_n(&part->array, __ATOMIC_ACQUIRE), &index);
+  if (block == NULL || luaH_partinteger(block)) return 0;
+  luaH_readvalue(g, arrayval(block, index), arraytag(block, index), value, 0);
+  return samepartversion(table, layout, part, revision) && !isempty(value);
+}
+
 int luaH_tryref (lua_State *L, Table *table, const TValue *value,
                   LuaPartNotice *notice) {
   LuaHashDirectory *dir = referencedirectory(table);
@@ -5471,15 +5497,28 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
 /* A C call with a bounded stack claim can fill its private table without
 ** taking a managed slot. Retain both edges first, and let the managed path
 ** handle refills, metatables and layout changes. */
-int luaH_trytasksetshort (lua_State *L, Table *t, uint64_t state,
+int luaH_trylocalsetshort (lua_State *L, Table *t, uint64_t state,
                           const TValue *key, TValue *value, int raw) {
   Node *nodes = t->node;
   enum { MAX_NATIVE_HASH_NODES = 16 };
-  lua_assert(ttisshrstring(key) && luaC_tasktablestate(t, state));
+  lua_assert(ttisshrstring(key));
   if (gettableflags(t) & LUA_TABLE_STRING_INDEX) return 0;
   if (luaH_recordshape(nodes) == 0 &&
       (luaH_hashdir(nodes) != NULL ||
        nodesteps(nodes) > MAX_NATIVE_HASH_NODES)) return 0;
+  if (state == 0) {
+    /* A host construction table has ordinary GC edges. Its shared
+    ** metatable can change independently of the private receiver. */
+    Table *mt = t->metatable;
+    if (!raw && mt != NULL) {
+      TValue method;
+      if (!(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
+          !luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_NEWINDEX], &method) ||
+          !ttisnil(&method)) return 0;
+    }
+    return tryprivatewrite(L, t, key, value, 1, 0);
+  }
+  lua_assert(luaC_tasktablestate(t, state));
   if (!luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
   if (iscollectable(value) &&
       !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;

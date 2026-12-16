@@ -240,6 +240,7 @@ void luaW_unenroll (lua_State *L) {
              __atomic_load_n(&L->operation_roots, __ATOMIC_RELAXED) == 0 &&
              __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
   lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
+  if (L->host_cache) luaE_returnhostcache(L);
   luaM_publishwithdrawn(L);
   lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
 #if defined(__linux__)

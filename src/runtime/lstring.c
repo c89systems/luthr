@@ -247,6 +247,7 @@ void luaS_clearcache (global_State *g) {
   if (l_unlikely(++g->strcache_epoch == 0)) {
     LuaParticipation *participant;
     g->strcache_epoch = 1;
+    if (g->host_strings != NULL) g->host_strings->epoch = 0;
     for (participant = g->world.participants; participant != NULL;
          participant = participant->next) {
       LuaStringCache *cache = participant->thread->strcache;
@@ -860,7 +861,9 @@ Udata *luaS_trytaskudata (lua_State *L, size_t s, unsigned short nuvalue) {
   GCObject *object;
   lua_assert(nuvalue <= 1);
   if (s > LUA_ALLOC_USERDATA_MAX - udatamemoffset(nuvalue)) return NULL;
-  object = luaC_trytaskuserdata(L, sizeudata(nuvalue, s), 0);
+  object = L->host_cache
+    ? luaC_tryhostobject(L, sizeudata(nuvalue, s), LUA_VUSERDATA)
+    : luaC_trytaskuserdata(L, sizeudata(nuvalue, s), 0);
   return object != NULL ? inituserdata(L, object, s, nuvalue) : NULL;
 }
 

@@ -2223,6 +2223,8 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   int status;
   lua_lock(L);
   status = luaD_resume(L, calls, nargs, nresults);
+  if (L->host_cache && !L->resume_active && L->native_depth == 0)
+    luaE_returnhostcache(L);
   lua_unlock(L);
   return status;
 }

@@ -453,6 +453,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   memset(&L->allocation, 0, sizeof(L->allocation));
   L->allocation.global = g;
   L->allocation.thread = L;
+  L->host_cache = 0;
   L->strcache = NULL;
   L->require_slot = 0;
   L->preload_slot = 0;
@@ -518,6 +519,8 @@ static void freestrcache (lua_State *L, LuaStringCache *cache) {
 void luaE_trimstringcaches (lua_State *L) {
   LuaParticipation *part;
   lua_assert(luaW_iscollector(L));
+  freestrcache(L, G(L)->host_strings);
+  G(L)->host_strings = NULL;
   for (part = G(L)->world.participants; part != NULL; part = part->next) {
     lua_State *thread = part->thread;
     LuaStringCache *cache = thread->strcache;
@@ -552,11 +555,14 @@ static void close_state (lua_State *L, int owns_gate) {
   for (i = 0; i < LUA_STRING_SHARDS; i++)
     luaS_freeindex(L, g->strt[i].index);
   freestack(L, L);
+  freestrcache(L, g->host_strings);
   freestrcache(L, L->strcache);
   luaCP_bind(L, NULL);
   luaHS_reclaim(L, LUAHS_DRAIN);
   luaM_reclaimpages(L);
   if (L->allocation.userdata != NULL) luaM_free(L, L->allocation.userdata);
+  if (g->host_allocation.userdata != NULL)
+    luaM_free(L, g->host_allocation.userdata);
   luaM_destroypools(L);
   lua_assert(gettotalbytes(g) == sizeof(global_State) &&
              getgcbytes(g) == sizeof(global_State) && g->GCretired == 0);
@@ -608,6 +614,40 @@ static void buildthread (lua_State *L, void *context) {
   luai_userstatethread(L, thread);
   stack_init(thread, L, build->entries);
   copyentries(L, thread, build->entries);
+  if (build->entries == 0 && !thread->participation.collector &&
+      thread->strcache == NULL && luaX_execution(L) == NULL) {
+    global_State *g = G(L);
+    void *idle = NULL;
+    /* A native coroutine can outlive its creating carrier. Lend the
+    ** cache to the stack itself, using the same nonblocking permission
+    ** protocol as a scheduler slot. Overlapping calls use private pages. */
+    if (__atomic_compare_exchange_n(&g->host_permission, &idle, thread, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&thread->host_cache, 1, __ATOMIC_RELAXED);
+      thread->strcache = g->host_strings;
+      g->host_strings = NULL;
+    }
+  }
+}
+
+/* The stack gate protects the borrower. A completed host call may still
+** have reachable results or a suspended continuation. Transfer only the
+** cache, never its live allocations or any stack-relative observations. */
+void luaE_returnhostcache (lua_State *L) {
+  global_State *g = G(L);
+  LuaStringCache *cache = L->strcache;
+  lua_assert(L->host_cache && g->host_strings == NULL);
+  if (cache != NULL) {
+    cache->native_string_epoch = cache->pointer.epoch = 0;
+    cache->chunks[0].epoch = cache->chunks[1].epoch = 0;
+#if LUA_MATCH_CACHE_SIZE
+    memset(cache->matches, 0, sizeof(cache->matches));
+#endif
+    L->strcache = NULL;
+    g->host_strings = cache;
+  }
+  __atomic_store_n(&L->host_cache, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g->host_permission, NULL, __ATOMIC_RELEASE);
 }
 
 static void preparethread (lua_State *L, int entries) {
@@ -852,6 +892,11 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->scheduler_thread_limit = 0;
   g->policy_factory = NULL;
   g->policy_context = NULL;
+  memset(&g->host_allocation, 0, sizeof(g->host_allocation));
+  g->host_allocation.global = g;
+  g->host_allocation.permission = &g->host_permission;
+  g->host_permission = NULL;
+  g->host_strings = NULL;
   g->slot_caches = NULL;
   g->warnf = NULL;
   g->ud_warn = NULL;

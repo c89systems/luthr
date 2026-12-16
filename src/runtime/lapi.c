@@ -1513,13 +1513,14 @@ LUA_API int lua_rawget (lua_State *L, int idx) {
   return result;
 }
 
-/* A bounded claim protects this scheduled stack and its unpublished nursery
+/* A bounded claim protects this stack and its unpublished nursery
 ** even when another execution has recalled its managed slot. Readers, sealing
 ** and trace arming join the claim before borrowing the stack. */
 l_sinline int localheap (lua_State *L, int idx) {
   LuaStackWord gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
   return !ispseudo(idx) && (gate & ~LUA_GATE_OFFER_MASK) == 0 &&
-    (gate != 0 || __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL) &&
+    (gate != 0 || __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
+     __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
     luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                            LUA_WORLD_ARM_TRACE);
 }
@@ -1532,7 +1533,17 @@ l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
     return NULL;
   *state = luaC_tablestate(t);
-  return luaC_tasktablestate(t, *state) ? t : NULL;
+  if (luaC_tasktablestate(t, *state)) return t;
+  /* A young construction table has no generational barrier and retains
+  ** its own nursery edges. Refuse borrowed layouts and task graphs. */
+  if (L->host_cache && !luaC_hastaskheap(L) && luaC_nurserytable(L, t) &&
+      getage(t) == G_NEW &&
+      !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
+      t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t)) {
+    *state = 0;
+    return t;
+  }
+  return NULL;
 }
 
 l_sinline Table *localarray (lua_State *L, int idx, lua_Integer key,
@@ -1547,6 +1558,20 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
   Table *t;
   lu_byte tag;
   int result;
+  if (idx == LUA_REGISTRYINDEX && n > LUA_RIDX_LAST &&
+      luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                              LUA_WORLD_ARM_TRACE)) {
+    TValue registry, value;
+    if (luaA_tryregistry(G(L), &registry) && ttistable(&registry) &&
+        luaH_readref(G(L), hvalue(&registry), n, &value)) {
+      setobj2s(L, L->top.p, &value);
+      api_incr_top(L);
+      result = ttype(&value);
+      luaX_leavesharedread(L);
+      return result;
+    }
+    luaX_leavesharedread(L);
+  }
   if (localheap(L, idx)) {
     uint64_t state;
     t = localarray(L, idx, n, &state);
@@ -1784,7 +1809,12 @@ LUA_API void lua_settable (lua_State *L, int idx) {
 
 LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
   LuaNativeRoot indexed;
-  if (localheap(L, idx)) {
+  if (!ispseudo(idx) &&
+      (__atomic_load_n(&L->host_cache, __ATOMIC_RELAXED) ||
+       __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL) &&
+      luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                              LUA_WORLD_ARM_TRACE)) {
+    luaX_invalidatearguments(&L->stack_gate);
     uint64_t state;
     Table *t = localtable(L, idx, &state);
     if (t != NULL) {
@@ -1793,14 +1823,14 @@ LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
         TValue key;
         api_checkpop(L, 1);
         setsvalue(L, &key, name);
-        if (luaH_trytasksetshort(L, t, state, &key, s2v(L->top.p - 1), 0)) {
+        if (luaH_trylocalsetshort(L, t, state, &key, s2v(L->top.p - 1), 0)) {
           L->top.p--;
-          luaX_leavebounded(L);
+          luaX_leavesharedread(L);
           return;
         }
       }
     }
-    luaX_leavebounded(L);
+    luaX_leavesharedread(L);
   }
   lua_lock(L);
   auxsetstr(L, luaA_indexvalue(L, idx, &indexed), k);
@@ -1843,7 +1873,7 @@ LUA_API void lua_rawset (lua_State *L, int idx) {
     Table *t = localtable(L, idx, &state);
     api_checkpop(L, 2);
     if (t != NULL && ttisshrstring(s2v(L->top.p - 2)) &&
-        luaH_trytasksetshort(L, t, state, s2v(L->top.p - 2),
+        luaH_trylocalsetshort(L, t, state, s2v(L->top.p - 2),
                             s2v(L->top.p - 1), 1)) {
       L->top.p -= 2;
       luaX_leavebounded(L);
@@ -1871,7 +1901,8 @@ LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
     t = localarray(L, idx, n, &state);
     if (t != NULL) {
       TValue *value = s2v(L->top.p - 1);
-      if (!iscollectable(value) || luaC_trytaskedge(L, t, state, gcvalue(value))) {
+      if (state == 0 || !iscollectable(value) ||
+          luaC_trytaskedge(L, t, state, gcvalue(value))) {
         obj2arr(t, cast_uint(n - 1), value);
         L->top.p--;
         luaX_leavebounded(L);
@@ -1918,15 +1949,36 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
 }
 
 
+/* The first binding of a private, young table needs no publication.
+** Observe __gc under the storage ticket. Registration and any change
+** to an existing binding still take the ordered object scopes. */
+static int bindnewtable (lua_State *L, Table *t, Table *mt) {
+  TValue method;
+  if (t == NULL || t->metatable != NULL ||
+      !(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
+      !luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_GC], &method) ||
+      !ttisnil(&method) || luaH_hashdir(t->node) != NULL) return 0;
+  luaH_storemetatable(L, t, mt);
+  return 1;
+}
+
 void luaA_setnamedmeta (lua_State *L, const char *name) {
   TValue value;
-  if (__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL &&
+  if ((__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
+       __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
     int bound = !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
                 ttisfulluserdata(s2v(L->top.p - 1)) &&
                 luaA_readregistryfield(L, name, &value) && ttistable(&value) &&
                 luaC_trybindtaskmeta(L, uvalue(s2v(L->top.p - 1)), hvalue(&value));
+    if (L->host_cache && !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
+        ttistable(s2v(L->top.p - 1)) &&
+        luaA_readregistryfield(L, name, &value) && ttistable(&value)) {
+      uint64_t state;
+      Table *t = localtable(L, -1, &state);
+      bound = t != NULL && state == 0 && bindnewtable(L, t, hvalue(&value));
+    }
     luaX_leavesharedread(L);
     if (bound) return;
   }
@@ -2383,7 +2435,8 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
   Udata *u;
   void *result;
   if (cast_uint(nuvalue) <= 1 && size <= LUA_ALLOC_USERDATA_MAX &&
-      __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL &&
+      (__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
+       __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
       !(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
         ~LUA_GATE_OFFER_MASK) &&
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |

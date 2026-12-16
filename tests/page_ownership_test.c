@@ -395,29 +395,35 @@ static void remote_returns(lua_State *L) {
   free(test.blocks);
 }
 
-static void sparse_release(lua_State *L) {
-  lua_State *worker = lua_newthread(L);
+static void check_sparse_release(lua_State *worker, LuaAllocationCache *cache) {
   lua_lock(worker);
   for (int i = 0; i < 2; i++) {
     void *block;
     LuaAllocPage *page;
     locks = 0;
     counting_locks = 1;
-    luaM_releasecache(worker, &worker->allocation);
+    luaM_releasecache(worker, cache);
     counting_locks = 0;
     require(locks == 0);
     block = luaM_malloc_(worker, 128, 0);
     page = pageof(block);
-    require(page->owner == &worker->allocation);
+    require(page->owner == cache);
     counting_locks = 1;
-    luaM_releasecache(worker, &worker->allocation);
+    luaM_releasecache(worker, cache);
     counting_locks = 0;
     require(locks == 1 && page->owner == NULL);
     luaM_free_(worker, block, 128);
     luaM_reclaimpages(worker);
   }
   lua_unlock(worker);
-  lua_pop(L, 1);
+}
+
+static void sparse_release(lua_State *L) {
+  lua_State *first = lua_newthread(L);
+  lua_State *second = lua_newthread(L);
+  check_sparse_release(first, &G(L)->host_allocation);
+  check_sparse_release(second, &second->allocation);
+  lua_pop(L, 2);
 }
 
 static void growth_handoff(lua_State *L, int collect) {

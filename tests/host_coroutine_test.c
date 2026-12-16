@@ -1,0 +1,148 @@
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define require(c)                                                             \
+  do {                                                                         \
+    if (!(c)) {                                                                \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
+
+static unsigned finalized, writes;
+
+static int finalize(lua_State *L) {
+  require(lua_rawgeti(L, 1, 1) == LUA_TUSERDATA);
+  require(lua_rawlen(L, -1) == 12);
+  finalized++;
+  return 0;
+}
+
+static int redirect(lua_State *L) {
+  require(!strcmp(lua_tostring(L, 2), "value"));
+  lua_pushvalue(L, 3);
+  lua_rawseti(L, 1, 2);
+  writes++;
+  return 0;
+}
+
+static int identity(lua_State *L) { return lua_gettop(L); }
+
+static void construct(lua_State *L, int number) {
+  lua_createtable(L, 1, 2);
+  unsigned char *p = lua_newuserdatauv(L, 12, 0);
+  *p = number;
+  lua_rawseti(L, -2, 1);
+  luaL_setmetatable(L, "sample");
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, number);
+  lua_rawseti(L, -2, 1);
+  lua_setfield(L, -2, "value");
+}
+
+static void check_result(lua_State *L, int number, int redirected) {
+  require(lua_rawgeti(L, -1, 1) == LUA_TUSERDATA);
+  require(*(unsigned char *)lua_touserdata(L, -1) == (unsigned char)number);
+  lua_pop(L, 1);
+  if (redirected) {
+    require(lua_getfield(L, -1, "value") == LUA_TNIL);
+    lua_pop(L, 1);
+    require(lua_rawgeti(L, -1, 2) == LUA_TTABLE);
+  } else
+    require(lua_getfield(L, -1, "value") == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == number);
+  lua_pop(L, 2);
+}
+
+static void replace(lua_State *L, int intercept) {
+  lua_createtable(L, 0, 2);
+  if (intercept) {
+    lua_pushcfunction(L, redirect);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushcfunction(L, finalize);
+    lua_setfield(L, -2, "__gc");
+  }
+  lua_setfield(L, LUA_REGISTRYINDEX, "sample");
+}
+
+static void exercise(lua_State *parent, int i, int intercept) {
+  lua_State *child = lua_newthread(parent);
+  int ref = luaL_ref(parent, LUA_REGISTRYINDEX);
+  int results;
+  require(lua_rawgeti(parent, LUA_REGISTRYINDEX, ref) == LUA_TTHREAD);
+  require(lua_tothread(parent, -1) == child);
+  lua_pop(parent, 1);
+  lua_pushcfunction(child, identity);
+  lua_pushstring(child, "shared name");
+  construct(child, i);
+  construct(child, i + 1);
+  require(lua_resume(child, NULL, 3, &results) == LUA_OK && results == 3);
+  /* Keep the objects alive beyond resume, including through a collection. */
+  if (i % 17 == 0)
+    lua_gc(parent, LUA_GCCOLLECT);
+  check_result(child, i + 1, intercept);
+  lua_pop(child, 1);
+  check_result(child, i, intercept);
+  require(!strcmp(lua_tostring(child, 1), "shared name"));
+  luaL_unref(parent, LUA_REGISTRYINDEX, ref);
+}
+
+static void *parallel(void *arg) {
+  lua_State *parent = arg;
+  for (int i = 0; i < 128; ++i)
+    exercise(parent, i, 0);
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  lua_State *L = luaL_newstate();
+  require(argc == 2 && L != NULL);
+  luaL_openlibs(L);
+  lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  replace(L, 0);
+  for (int i = 0; i < 64; ++i) {
+    if (i == 16 || i == 32)
+      replace(L, i == 16);
+    exercise(L, i, i >= 16 && i < 32);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(writes == 32 && finalized == 32);
+
+  /* Leave a continuation and a large userdata on the first stack while a
+   * second one allocates. The first must survive collection and reentry. */
+  int n;
+  lua_State *co = lua_newthread(L);
+  require(luaL_loadstring(co, "local x = ...; coroutine.yield(x); return x") ==
+          LUA_OK);
+  void *p = lua_newuserdatauv(co, 900, 0);
+  require(lua_resume(co, NULL, 1, &n) == LUA_YIELD && n == 1);
+  require(lua_touserdata(co, -1) == p);
+  lua_pop(co, 1);
+  exercise(L, 0, 0);
+  require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
+  require(lua_touserdata(co, -1) == p);
+  lua_pop(L, 1);
+
+  /* A never-resumed child must also release its cache when swept. */
+  lua_pushstring(lua_newthread(L), "unused");
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *other = lua_newthread(L);
+  require(luaL_loadstring(other, "error('expected')") == LUA_OK);
+  require(lua_resume(other, NULL, 0, &n) == LUA_ERRRUN);
+  require(lua_closethread(other, NULL) == LUA_ERRRUN);
+  pthread_t worker;
+  require(!pthread_create(&worker, NULL, parallel, other));
+  parallel(L);
+  require(!pthread_join(worker, NULL));
+  lua_close(L);
+  require(writes == 32 && finalized == 32);
+  return 0;
+}

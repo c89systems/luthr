@@ -242,6 +242,16 @@ foreach(case IN ITEMS managed_incremental managed_generational foreign_increment
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
+luthr_test_program(host_coroutine_test host_coroutine_test.c)
+set_target_properties(host_coroutine_test PROPERTIES C_STANDARD 99)
+target_compile_options(host_coroutine_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(host_coroutine_test PRIVATE luthr_static Threads::Threads)
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME host_coroutine_${collector} COMMAND host_coroutine_test ${collector})
+  set_tests_properties(host_coroutine_${collector} PROPERTIES
+    LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
+endforeach()
+
 luthr_test_program(value_api_test value_api_test.c)
 set_target_properties(value_api_test PROPERTIES C_STANDARD 99)
 target_compile_options(value_api_test PRIVATE -Wall -Wextra -Werror)
@@ -1585,7 +1595,7 @@ if(TARGET lua_random_os_test)
   add_dependencies(unit_build lua_random_os_test)
 endif()
 if(NOT APPLE)
-add_dependencies(unit_build execution_wait_test
+add_dependencies(unit_build execution_wait_test host_coroutine_test
   capture_cells_test closure_cache_test execution_context_test api_region_test stack_admission_test gc_admission_test value_api_test table_read_test memory_publication_test
   allocation_pool_test allocator_admission_test allocator_interposition_test page_ownership_test gc_pacing_test gc_controller_test
   gc_barriers_test gc_availability_test gc_scheduler_test gc_directory_test gc_requests_test gc_reclamation_test gc_tracing_test finalizer_work_test

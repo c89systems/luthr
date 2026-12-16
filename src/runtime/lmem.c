@@ -390,7 +390,7 @@ static LuaAllocationCache *allocationcache (lua_State *L) {
     LuaAllocationCache *cache = execution->allocation_cache;
     if (cache != NULL && cache->global == G(L)) return cache;
   }
-  return &L->allocation;
+  return L->host_cache ? &G(L)->host_allocation : &L->allocation;
 }
 
 static void offerpage (global_State *g, LuaAllocPage *page);
@@ -697,6 +697,7 @@ static void reclaimpages (lua_State *L, int complete) {
       LuaParticipation *participant;
       LuaAllocationCache *cache;
       luaM_drainsparepages(L);
+      luaM_releasecache(L, &g->host_allocation);
       for (participant = g->world.participants; participant != NULL;
            participant = participant->next)
         luaM_releasecache(L, &participant->thread->allocation);
@@ -1564,6 +1565,25 @@ l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
   block = takeblock(page);
   lua_assert(block != NULL);
   account(L, -cast(l_mem, size));
+  return block + 1;
+}
+
+/* The stack ticket retains this lease. Do not resolve a managed execution
+** here: a gate owner may already be waiting for our ticket to drain. */
+void *luaM_tryhostobject (lua_State *L, size_t size, int table) {
+  LuaAllocPage *page;
+  LuaAllocBlock *block;
+  unsigned pool;
+  lua_assert(L->host_cache);
+  if (size > LUA_ALLOC_MAX) return NULL;
+  pool = table && size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
+                                               : luaMP_sizeclass(size);
+  page = G(L)->host_allocation.pages[pool];
+  if (page == NULL || !luaMP_haslocal(page) ||
+      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
+  block = takeblock(page);
+  lua_assert(block != NULL);
+  accountowned(L, -cast(l_mem, size), 0, 1);
   return block + 1;
 }
 

@@ -517,6 +517,7 @@ struct lua_State {
   unsigned preload_slot;
   LuaRegistryBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   LuaAllocationCache allocation;
+  lu_byte host_cache;  /* owns the VM's reusable native allocation cache */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
   TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;
@@ -673,6 +674,9 @@ typedef struct global_State {
   pthread_mutex_t allocation_mutex[LUA_ALLOC_POOLS];
   struct LuaAllocPage *allocation_available[LUA_ALLOC_POOLS];
   LuaAllocationCache *slot_caches;
+  LuaAllocationCache host_allocation;
+  void *host_permission;
+  LuaStringCache *host_strings;  /* idle weak entries, never a GC root */
   LuaAllocator allocator;
   size_t native_loop_bytes;  /* atomic budget for generated code and alignment */
   lua_Hook managed_hook;  /* runtime-owned accounting dispatcher, if any */
@@ -886,6 +890,7 @@ l_sinline l_mem luaP_debt (const global_State *g) {
 
 LUAI_FUNC void luaE_setdebt (global_State *g, l_mem debt);
 LUAI_FUNC void luaE_freethread (lua_State *L, lua_State *L1);
+LUAI_FUNC void luaE_returnhostcache (lua_State *L);
 LUAI_FUNC void luaE_retirethread (lua_State *L, lua_State *thread);
 LUAI_FUNC void luaE_trimstringcaches (lua_State *L);
 LUAI_FUNC lu_mem luaE_threadsize (lua_State *L);

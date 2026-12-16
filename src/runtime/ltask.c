@@ -302,6 +302,7 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     ** including the intervals between voluntary Lua yields. */
     registertask(L, task, execution,
                  task->detached ? LUA_TASK_RUNNING : LUA_TASK_ADMITTED);
+    if (L->host_cache) luaE_returnhostcache(L);
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery_closed = 0;
     status = LUA_OK;

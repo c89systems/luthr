@@ -500,6 +500,37 @@ luaAT_entry(, GCObject *, luaC_newtable,
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
 }
 
+/* A registered publisher may extend its allocation batch under a stack
+** ticket. Enrollment, page refills and GC assistance require admission. */
+GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
+#if !defined(HARDMEMTESTS)
+  GCObject *o;
+  if (!L->host_cache ||
+      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL ||
+      luaC_needassist(L) || luaC_cyclepressure(L) ||
+      (luaC_sweeping(L) ? L->trace_debt >= LUA_GC_ASSIST_BYTES
+                         : luaC_needstep(L))) return NULL;
+  o = luaM_tryhostobject(L, size, tt == LUA_VTABLE);
+  if (o != NULL) {
+    o->tt = tt;
+    o->next = NULL;
+    setmarked(o, luaC_newmark(G(L)));
+    if (tt == LUA_VTABLE) publishnewtable(L, o, 0);
+    else {
+      LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
+      lua_assert(tt == LUA_VUSERDATA);
+      gco2u(o)->task_flags = 0;
+      publishslot(L, block, luaMP_page(block));
+    }
+    L->gc_check_pending = 1;
+  }
+  return o;
+#else
+  UNUSED(L); UNUSED(size); UNUSED(tt);
+  return NULL;
+#endif
+}
+
 GCObject *luaC_trycachedtable (lua_State *L, size_t size) {
 #if !defined(HARDMEMTESTS)
   GCObject *o = luaM_trycachedobject(L, size);
