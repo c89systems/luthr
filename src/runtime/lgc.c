@@ -830,6 +830,20 @@ l_sinline LUA_ARM_INLINE int markscalar (LuaTraceWork *work, Table *table, unsig
   return stampleaf(work, table, state, marked, 1);
 }
 
+l_sinline void markstring (LuaTraceWork *work, GCObject *object,
+                            unsigned state, lu_byte marked) {
+  do {
+    lu_byte stamp = luaC_stamp(state, marked);
+    lua_assert(!testbit(marked, QUEUEDBIT));
+    if (__atomic_compare_exchange_n(&object->marked, &marked, stamp, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      work->claims++;
+      work->marked += luaS_size(gco2ts(object));
+      return;
+    }
+  } while (luaC_unmarked(state, marked));
+}
+
 #if LUA_ARM_VARIANTS
 luaAT_entry(static __attribute__((noinline)), void, markwork,
             (LuaTraceWork *work, GCObject *object), (work, object)) {
@@ -856,14 +870,16 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
     work->marked += sizeof(Table) + luaH_inlinebytes(gco2t(object));
     return;
   }
+  /* Immutable strings have no gray work or link to publish. The winner
+  ** stamps the leaf directly and accounts its bytes in this trace batch. */
+  if (novariant(object->tt) == LUA_TSTRING) {
+    markstring(work, object, state, marked);
+    return;
+  }
   if (!claimwhite(state, object, marked)) return;
   work->claims++;
-  if (novariant(object->tt) == LUA_TSTRING) {
-    work->marked += luaC_objsize(object);
-    nw2black(object);
-  }
-  else if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
-           leaflayout(work->global, gco2t(object), &keys)) {
+  if (object->tt == LUA_VTABLE && work->phase == TRACE_MARK &&
+      leaflayout(work->global, gco2t(object), &keys)) {
     if (keys != 0 && keys != work->record_shape) {
       markwork(work, luaH_recordobject(keys));
       work->record_shape = keys;
@@ -1044,7 +1060,17 @@ void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
     markpageleaves(work, objects, count);
     return;
   }
-  for (i = 0; i < count; i++) markwork(work, objects[i]);
+  /* A batch retains its mark epoch. Interned strings never belong to
+  ** a task nursery and cannot have a deferred page stamp. */
+  unsigned state = luaC_markstate(work->global);
+  for (i = 0; i < count; i++) {
+    GCObject *object = objects[i];
+    if (object->tt == LUA_VSHRSTR) {
+      lu_byte marked = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
+      if (luaC_unmarked(state, marked)) markstring(work, object, state, marked);
+    }
+    else markwork(work, object);
+  }
 }
 
 /* Retain link ownership until both age consumption and the remembered-list
@@ -3199,6 +3225,8 @@ luaAT_entry(, void, luaC_scansweep,
       }
       else result = luaC_sweepobject(L, object, work->kind, work);
     }
+    else if (object->tt == LUA_VSHRSTR && work->kind == SWEEP_MAJOR)
+      result = SWEEP_LIVE;  /* already checked its mark above */
     else result = luaC_sweepobject(L, object, work->kind, work);
     if (result == SWEEP_RETRY) {
       *work->tail = next;
