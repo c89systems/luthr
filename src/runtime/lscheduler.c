@@ -12,9 +12,9 @@
 #include <string.h>
 #include <time.h>
 
-enum { SC_READY, SC_CHILD, SC_CONTINUE, SC_RESOURCE, SC_DONE };
+enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
-enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION };
+enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
@@ -261,7 +261,8 @@ static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
   ** keep arriving. Pinned and native heads keep their place. */
   if (local && task != tail && slot->count > 1 && slot->recent_turns < RECENT_BURST &&
       slot->continuation == NULL && slot->retained == 0 &&
-      (tail->reason == SC_CHILD || tail->reason == SC_RESOURCE) &&
+      (tail->reason == SC_CHILD || tail->reason == SC_RESOURCE ||
+       tail->reason == SC_PRODUCER) &&
       !task->native_pending &&
       __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
       !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE) &&
@@ -283,7 +284,16 @@ static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
     slot->continuation = NULL;
     task->turn = TURN_CONTINUATION;
   }
-  else task->turn = slot->continuation != NULL ? TURN_PEER : TURN_NORMAL;
+  else if (slot->continuation != NULL) task->turn = TURN_PEER;
+  /* A FIFO turn can open a second tree of work above an unfinished one.
+  ** When a batch is already queued, give each new child a chance to run
+  ** before its producer adds more. An idle thief or a wait ends this preference. */
+  else if (local && task->root.detached &&
+           (task->reason == SC_PRODUCER ||
+            (task == slot->head && task->reason == SC_CHILD &&
+             slot->count >= SPAWN_BATCH)))
+    task->turn = TURN_PRODUCER;
+  else task->turn = TURN_NORMAL;
   slot->count--;
   slot->retained -= retainedwork(task);
   if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
@@ -617,7 +627,7 @@ static void pause (LuaScheduledTask *task, int reason) {
   dropcachednative(task, 1);
   /* A carrier can pass managed capacity to its next task after a return
   ** or park. Native offers still use the ordinary release path. */
-  if (reason != SC_CONTINUE &&
+  if (reason != SC_CONTINUE && reason != SC_PRODUCER &&
       ((reason != SC_DONE && reason != SC_RESOURCE) ||
        execution->allocation_cache == NULL ||
        task->stack_offer != 0))
@@ -2017,6 +2027,13 @@ static void *carrierentry (void *argument) {
       }
       continue;
     }
+    if (task->reason == SC_PRODUCER) {
+      /* Select before requeueing the parent. The usual dispatch rules
+      ** still give older work, broadcasts and other processors their turn. */
+      next = takefinishedslot(carrier, task, 1);
+      enqueuelocal(s, task);
+      continue;
+    }
     if (task->reason == SC_RESOURCE) {
       int observed = !task->root.detached;
       next = takefinishedslot(carrier, task, 1);
@@ -2507,6 +2524,25 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
   }
   luaW_restoreapi(scope);
   return status;
+}
+
+/* The child is independently admitted and runnable. Only the outer managed
+** spawn call can hand off here, after the temporary child root is gone. */
+void luaSC_afterspawn (lua_State *L) {
+  LuaExecution *execution = luaX_execution(L);
+  LuaScheduledTask *task;
+  LuaWorldScope scope;
+  if (execution == NULL || execution->poll != poll) return;
+  task = execution->context;
+  if (task->turn != TURN_PRODUCER || task->root.thread != L ||
+      execution->managed_depth != 1 || execution->allocation_cache == NULL ||
+      execution->native_depth != 0 || execution->pin_depth != 0 ||
+      L->native_depth != 1 || L->object_scopes != NULL || luaW_ownsheap(L))
+    return;
+  scope = luaW_detach(L);
+  task->handoffs++;
+  pause(task, SC_PRODUCER);
+  luaW_attach(L, scope);
 }
 
 void luaSC_drainspawned (LuaScheduler *s) {

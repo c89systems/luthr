@@ -236,6 +236,7 @@ LUAI_FUNC void luaSC_runworkers (lua_State *, LuaScheduler *, LuaWorker *,
 LUAI_FUNC void *luaSC_workerdata (lua_State *, unsigned *);
 LUAI_FUNC void luaSC_workerselfclose (lua_State *);
 LUAI_FUNC int luaSC_tryspawn (lua_State *, int, int);
+LUAI_FUNC void luaSC_afterspawn (lua_State *);
 LUAI_FUNC int luaSC_spawn (lua_State *, LuaScheduler *, lua_State *, int, int);
 LUAI_FUNC void luaSC_drainspawned (LuaScheduler *);
 /* Completion is acknowledged only after the final outgoing context is saved.

@@ -30,6 +30,7 @@
 #include "lcontrol.h"
 #include "lcoroscope.h"
 #include "lroots.h"
+#include "lscheduler.h"
 #include "lspawn.h"
 #include "lpipe.h"
 
@@ -329,6 +330,7 @@ static int cospawn (lua_State *L) {
     lua_lock(L);
   }
   luaR_poproot(L, &anchor);
+  if (status == 0) luaSC_afterspawn(L);
   lua_unlock(L);
   if (status == ENOMEM)
     return luaL_error(L, "cannot allocate spawned coroutine");

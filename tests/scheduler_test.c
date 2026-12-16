@@ -3362,6 +3362,44 @@ static void private_spawn_cache(struct fixture *f) {
   finish(f);
 }
 
+static void await_spawn_retirement(struct fixture *f) {
+  for (int i = 0; luaSC_spawns(&f->scheduler) != 0; i++) {
+    require(i < 5000);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  require(luaSC_runnable(&f->scheduler) == 0);
+}
+
+static void spawn_handoff(struct fixture *f) {
+  init(f, 1);
+  f->scheduler.config.quantum_polls = 1000000;
+  lua_gc(f->main, LUA_GCSTOP);
+  /* Keep the producer at the head behind a burst of local dispatches.
+   * Its children must get service before it finishes submitting the burst.
+   * Use a buffered channel so a send never forces the handoff itself. */
+  submit(f, 0,
+         "local done, results = coroutine.channel(1), coroutine.channel(128) "
+         "local rest, peers, children = coroutine.channel(1), 0, 0 "
+         "local function peer() peers=peers+1; "
+         "  if peers==384 then rest:send(true) end end "
+         "local function child(i) children=children+1; results:send(i) end "
+         "coroutine.spawn(function() "
+         "  local started=peers "
+         "  for i=1,128 do coroutine.spawn(child,i) end "
+         "  done:send(started<=256 and children>0) "
+         "end) "
+         "for i=1,384 do coroutine.spawn(peer) end "
+         "local ok=done:recv(); local seen={} "
+         "for i=1,128 do local k=results:recv(); "
+         "  assert(k>=1 and k<=128 and not seen[k]); seen[k]=true end "
+         "assert(rest:recv()); return ok and children or 0",
+         0);
+  require(collect(f, 0, LUA_OK) == 128);
+  require(luaSC_submitted(&f->scheduler) == 514);
+  await_spawn_retirement(f);
+  finish(f);
+}
+
 static void spawn_bursts(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
@@ -3379,11 +3417,7 @@ static void spawn_bursts(struct fixture *f) {
          0);
   require(collect(f, 0, LUA_OK) == 42);
   require(luaSC_submitted(&f->scheduler) == 1537);
-  for (int i = 0; luaSC_spawns(&f->scheduler) != 0; i++) {
-    require(i < 5000);
-    nanosleep(&(struct timespec){0, 1000000}, NULL);
-  }
-  require(luaSC_runnable(&f->scheduler) == 0);
+  await_spawn_retirement(f);
   require(f->scheduler.spare_count > 0);
   finish(f);
 }
@@ -4890,6 +4924,8 @@ int main(int argc, char **argv) {
     private_spawn_cache(f);
   else if (strcmp(argv[1], "spawn_bursts") == 0)
     spawn_bursts(f);
+  else if (strcmp(argv[1], "spawn_handoff") == 0)
+    spawn_handoff(f);
   else if (strcmp(argv[1], "local_spawn_cache") == 0)
     local_spawn_cache(f);
   else if (strcmp(argv[1], "local_children") == 0)
