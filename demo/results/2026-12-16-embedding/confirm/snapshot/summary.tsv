@@ -1,0 +1,7 @@
+runtime	slots	completed	attempted	median_ms	lookups_per_s	p95_ms
+go	1	5	5	14.579829	287678545	-
+luthr	1	5	5	601.691331	6970857	-
+rust	1	5	5	49.837022	84160406	-
+go	8	5	5	8.837189	474619701	-
+luthr	8	5	5	140.405944	29872695	-
+rust	8	5	5	233.707120	17946839	-

@@ -22,6 +22,11 @@ Compare the [one- and eight-CPU baseline](results/2026-12-16/README.md)
 with the [channel handoff results](results/2026-12-16-handoffs/README.md).
 Both include raw samples for all five runtimes.
 
+The [embedding and scheduler results](results/2026-12-16-embedding/README.md)
+cover all seven workloads, including Snapshot, Bounded Buffer and Mandelbrot.
+Use [`make benchmark-embed`](../docs/embedding-benchmark.md) to measure C
+host entry, transaction construction and shared policy refresh separately.
+
 From a [prepared checkout](../docs/building.md), try a small Luthr run first.
 Then select the installed comparison runtimes. Five samples give each runtime
 one turn in each launch position.
