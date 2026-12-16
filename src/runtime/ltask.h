@@ -20,7 +20,7 @@ typedef struct LuaTaskRoot {
   lua_State *thread;
   LuaExecution *execution;
   LuaWaiter *waiters;
-  LuaStopWait *stop_wait;  /* task control lock; retained through every borrow */
+  LuaStopWait *stop_wait;  /* wait control lock; retained through every borrow */
   int phase;
   int status;
   int results;
@@ -31,16 +31,25 @@ typedef struct LuaTaskRoot {
   lu_byte cli_group;  /* belongs to the active CLI tasks.run call */
   lu_byte managed_shell;  /* os.execute ownership inherited by joined workers */
   lu_byte shard;  /* fixed at admission even when a detached task migrates */
+  lu_byte private_wait;
   unsigned cleanup_cancelled;  /* world mutex; scoped cancellation flags */
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* one notice for the current stop_wait */
+  pthread_mutex_t wait_mutex;
 } LuaTaskRoot;
 
 /* Host waiters share world.changed. Detached records have one driver and
 ** no host waiters. Their home shard owns admission, state and retirement. */
 l_sinline pthread_mutex_t *luaTK_control (global_State *g, const LuaTaskRoot *task) {
   return task->detached ? &g->detached[task->shard].mutex : &g->world.mutex;
+}
+
+/* A detached task has a single driver. Its waits compete only with stop
+** observers, independently of other tasks admitted on the same shard.
+** Observers nest this lock inside world and shard, in that order. */
+l_sinline pthread_mutex_t *luaTK_waitcontrol (global_State *g, LuaTaskRoot *task) {
+  return task->private_wait ? &task->wait_mutex : luaTK_control(g, task);
 }
 
 /* A global scan holds world.mutex first, then all shards in index order.

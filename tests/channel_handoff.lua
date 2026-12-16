@@ -75,3 +75,48 @@ for capacity = 0, 1 do
     end
     assert(count == rounds)
 end
+
+-- Wait until every sender is parked. A receive releases one position,
+-- while close and explicit finalization must release all remaining calls.
+local tasks = require("luthr.tasks")
+for capacity = 0, 1 do
+    for mode = 1, 3 do
+        local inbox, started, outcomes = channel(capacity), channel(workers), channel(workers)
+        if capacity == 1 then inbox:send(0) end
+        for i = 1, workers do
+            spawn(function(ticket)
+                started:send(true)
+                local ok, err = pcall(inbox.send, inbox, ticket)
+                assert(ok or err:find("send on closed channel", 1, true))
+                outcomes:send(ok and ticket or -ticket)
+            end, i)
+        end
+        for i = 1, workers do assert(started:recv()) end
+        while true do
+            local stats = tasks.snapshot()
+            if stats.running == 0 and stats.runnable == 0 then break end
+            os.sleep(1)
+        end
+        local accepted = {}
+        if mode == 1 then
+            if capacity == 1 then assert(inbox:recv() == 0) end
+            for i = 1, workers do
+                local ticket, ok = inbox:recv()
+                assert(ok and not accepted[ticket])
+                accepted[ticket] = true
+            end
+        end
+        if mode == 3 then debug.getmetatable(inbox).__gc(inbox)
+        else inbox:close() end
+        if mode == 2 and capacity == 1 then assert(inbox:recv() == 0) end
+        local value, more = inbox:recv()
+        assert(value == nil and not more)
+        local finished = {}
+        for i = 1, workers do
+            local ticket = outcomes:recv()
+            assert((mode == 1 and accepted[ticket]) or (mode ~= 1 and ticket < 0))
+            assert(not finished[ticket])
+            finished[ticket] = true
+        end
+    end
+end

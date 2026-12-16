@@ -35,6 +35,7 @@ typedef struct Pipe {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   LuaWaiter *waiters;
+  LuaWaitQueue space;  /* scheduled channel senders without an offer */
   unsigned capacity, head, count, calls, sending, receiving;
   Delivery *pending;  /* sender's live stack record during a rendezvous */
   lu_byte ready, closed, finalizing, values, rendezvous;
@@ -137,7 +138,8 @@ static void retire (lua_State *L, Access *access) {
   lua_assert(pipe->ready && pipe->calls != 0);
   pipe->calls--;
   if (pipe->calls == 0 && pipe->finalizing) {
-    lua_assert(pipe->waiters == NULL && pipe->sending == 0 && pipe->receiving == 0);
+    lua_assert(pipe->waiters == NULL && pipe->space.head == NULL &&
+               pipe->sending == 0 && pipe->receiving == 0);
     pipe->ready = 0;
     luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
     luaX_checksync(pthread_cond_destroy(&pipe->changed));
@@ -188,8 +190,12 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
                          ? &access->value_root.value : NULL;
       int waited;
       if (receiver != NULL) setempty(receiver);
-      waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
-                                &pipe->waiters, receiver);
+      if (pipe->values && sending && delivery == NULL && execution != NULL &&
+          execution->wait != NULL && execution->wake != NULL)
+        waited = luaQ_waitspace(L, &pipe->mutex, &pipe->space);
+      else
+        waited = luaQ_waitchannel(L, &pipe->mutex, &pipe->changed,
+                                  &pipe->waiters, receiver);
       /* The transfer committed under the mutex before a subsequent close
       ** or cancellation. A nil message is distinct from an empty receipt. */
       if (waited == LUA_CHANNEL_DELIVERED) {
@@ -275,6 +281,16 @@ static void wakepeer (lua_State *L, Pipe *pipe) {
   else luaQ_wake(&pipe->changed, &pipe->waiters);
 }
 
+/* A free slot permits one more offer. If the selected sender cancels
+** or matches a receiver directly, pass the opportunity along. */
+static void wakespace (lua_State *L, Pipe *pipe) {
+  LuaWaiter *sender = pipe->space.head;
+  if (sender != NULL && !pipe->closed && pipe->count < pipe->capacity) {
+    luaQ_takewaiter(sender);
+    luaSC_wakechannel(L, sender);
+  }
+}
+
 static void consume (lua_State *L, Pipe *pipe, TValue *chunk) {
   luaC_tracevalue(L, chunk);
   __atomic_store_n(&chunk->tt_, LUA_VNIL, __ATOMIC_RELEASE);
@@ -285,6 +301,7 @@ static void consume (lua_State *L, Pipe *pipe, TValue *chunk) {
     pipe->pending = NULL;
   }
   wakepeer(L, pipe);
+  wakespace(L, pipe);
 }
 
 static void storechunk (lua_State *L, Udata *owner, Pipe *pipe,
@@ -317,6 +334,7 @@ static int sendlocked (lua_State *L, Access *access, int values, size_t size) {
       int waited = WAIT_CHANGED;
       lua_assert(values || (ttisstring(chunk) && tsslen(tsvalue(chunk)) == size));
       if (values && pipe->count == 0 && handoff(L, pipe, chunk)) {
+        wakespace(L, pipe);
         retire(L, access);
         return 0;
       }
@@ -339,6 +357,7 @@ static int sendlocked (lua_State *L, Access *access, int values, size_t size) {
       if (delivery.received) waited = WAIT_CHANGED;
       if (pipe->pending == &delivery) {
         discard(L, access);
+        wakespace(L, pipe);
         luaQ_wake(&pipe->changed, &pipe->waiters);
       }
       {
@@ -353,6 +372,7 @@ static int sendlocked (lua_State *L, Access *access, int values, size_t size) {
     }
     int waited = waitforchange(L, access, &pipe->sending, NULL);
     if (waited != WAIT_CHANGED) {
+      wakespace(L, pipe);
       retire(L, access);
       waitfailure(L, waited);
     }
@@ -525,6 +545,8 @@ static int closepipe (lua_State *L, int finalizing) {
     }
     else if (pipe->rendezvous) discard(L, &access);
     luaQ_wakeclosed(&pipe->changed, &pipe->waiters);
+    pipe->space.tail = NULL;
+    luaQ_wakeclosed(&pipe->changed, &pipe->space.head);
     /* Reuse retirement so explicit finalization and real GC obey one path. */
     pipe->calls++;
     retire(L, &access);

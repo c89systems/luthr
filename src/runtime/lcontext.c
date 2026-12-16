@@ -190,6 +190,18 @@ void luaCT_resume(LuaFiber *fiber, LuaContext *caller) {
   (void)luaE_setnativestackcontext(previous);
 }
 
+/* Transfer the return route as well as the execution context. The next
+ * pause returns directly to the carrier, regardless of chain length. */
+void luaCT_transfer(LuaFiber *from, LuaFiber *to) {
+  to->caller = from->caller;
+  (void)luaE_setnativestackcontext(&to->native);
+#if defined(__SANITIZE_THREAD__)
+  to->sanitizer_caller = from->sanitizer_caller;
+  __tsan_switch_to_fiber(to->sanitizer_context, 0);
+#endif
+  luaCT_switch(&from->context, &to->context);
+}
+
 void luaCT_pause(LuaFiber *fiber) {
   /* No carrier/TLS address may be used after returning on another carrier. */
 #if defined(__SANITIZE_THREAD__)

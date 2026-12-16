@@ -57,6 +57,7 @@ LUAI_FUNC void luaCT_freereserve (LuaStackReserve *);
 LUAI_FUNC LuaFiberStack luaCT_release (LuaFiber *);
 LUAI_FUNC void luaCT_unmap (LuaFiberStack);
 LUAI_FUNC void luaCT_resume (LuaFiber *, LuaContext *);
+LUAI_FUNC void luaCT_transfer (LuaFiber *, LuaFiber *);
 LUAI_FUNC void luaCT_pause (LuaFiber *);
 LUAI_FUNC void luaCT_switch (LuaContext *, const LuaContext *);
 LUAI_FUNC void luaCT_boot (void);

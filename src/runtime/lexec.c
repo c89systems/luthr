@@ -468,10 +468,10 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
   world = &task->global->world;
-  /* Stop requesters hold the world mutex and the task control lock.
+  /* Stop requesters hold the world mutex and the wait control lock.
   ** A wait on the world itself already excludes both kinds of request. */
   same = mutex == &world->mutex;
-  control = same ? mutex : luaTK_control(G(L), task);
+  control = same ? mutex : luaTK_waitcontrol(G(L), task);
   if (!same) luaX_checksync(pthread_mutex_lock(control));
   eligible = L->close_active == 0 &&
     ((task->phase == LUA_TASK_RUNNING && L->errorJmp != NULL &&
@@ -566,6 +566,10 @@ int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
   return waitstop(L, mutex, changed, waiters, NULL, NULL, NULL, 1, receiver);
 }
 
+int luaQ_waitspace (lua_State *L, pthread_mutex_t *mutex, LuaWaitQueue *queue) {
+  return waitstop(L, mutex, NULL, &queue->head, queue, NULL, NULL, 1, NULL);
+}
+
 int luaQ_sleep (lua_State *L, int milliseconds) {
   LuaWorld *world = &G(L)->world;
   int cli = G(L)->cli_interrupt != NULL && luaQ_current() == NULL;
@@ -599,7 +603,7 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
 ** leave both registration and lease retirement with the waiting call. */
 int luaQ_claimreceiver (lua_State *L, LuaWaiter *waiter) {
   LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
-  pthread_mutex_t *control = luaTK_control(G(L), task);
+  pthread_mutex_t *control = luaTK_waitcontrol(G(L), task);
   int claimed;
   luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->stop_wait != NULL && &task->stop_wait->waiter == waiter);

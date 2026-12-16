@@ -644,6 +644,48 @@ static void detached_counts(struct fixture *f) {
   finish(f);
 }
 
+static void detached_channel_shutdown(struct fixture *f) {
+  const struct timespec delay = {0, 1000000};
+  luthr_lua_runtime_status status;
+  luthr_lua_scheduler_stats stats;
+  unsigned attempt;
+  init(f, 0);
+  /* Shutdown must drain both queued senders and a pair transferring
+   * directly. Keep the queue full until every sender has retired. */
+  execute(f, "full=coroutine.channel(1); full:send(0) "
+             "local ready=coroutine.channel() "
+             "for i=1,32 do coroutine.spawn(function() "
+             "  ready:send(i); full:send(i) "
+             "end) end "
+             "for i=1,32 do assert(ready:recv()) end");
+  execute(f, "local a,b,ready=coroutine.channel(),coroutine.channel(),"
+             "coroutine.channel() "
+             "coroutine.spawn(function() "
+             "  while true do a:send(1); assert(b:recv()==2) end "
+             "end) "
+             "coroutine.spawn(function() "
+             "  for i=1,64 do assert(a:recv()==1); b:send(2) end "
+             "  ready:send(true) "
+             "  while true do assert(a:recv()==1); b:send(2) end "
+             "end) "
+             "assert(ready:recv())");
+  require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(stats.tasks == 34);
+  status = luthr_lua_scheduler_shutdown(f->scheduler);
+  require(status == LUTHR_LUA_RUNTIME_OK ||
+          status == LUTHR_LUA_RUNTIME_PENDING);
+  for (attempt = 0;; attempt++) {
+    require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+            LUTHR_LUA_RUNTIME_OK);
+    if (stats.tasks == 0)
+      break;
+    require(attempt < 5000);
+    nanosleep(&delay, NULL);
+  }
+  finish(f);
+}
+
 static void detached_vms(struct fixture *f) {
   struct fixture peer;
   const struct timespec delay = {0, 1000000};
@@ -1331,6 +1373,8 @@ int main(int argc, char **argv) {
     shutdown_test(f);
   else if (strcmp(argv[1], "detached_counts") == 0)
     detached_counts(f);
+  else if (strcmp(argv[1], "detached_channel_shutdown") == 0)
+    detached_channel_shutdown(f);
   else if (strcmp(argv[1], "detached_shutdown") == 0)
     detached_shutdown(f);
   else if (strcmp(argv[1], "detached_vms") == 0)

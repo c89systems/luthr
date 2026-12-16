@@ -102,6 +102,8 @@ struct LuaCarrier {
   int standby;
   unsigned index, cursor;
   LuaContext context;
+  LuaScheduledTask *active;  /* task that will return to this context */
+  LuaScheduledTask *outgoing;  /* predecessor awaiting context publication */
   NativeStackContext collector_context;  /* this carrier's OS stack bounds */
   LuaScheduledTask *reserved;  /* atomic; unrelated work must not enter C here */
   pthread_cond_t changed;

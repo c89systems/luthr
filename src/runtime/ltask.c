@@ -40,6 +40,8 @@ static void registertask (lua_State *L, LuaTaskRoot *task,
   task->thread = L;
   task->execution = execution;
   task->phase = phase;
+  task->private_wait = task->detached &&
+                       pthread_mutex_init(&task->wait_mutex, NULL) == 0;
   task->link = task->detached ? &G(L)->detached[task->shard].head : &G(L)->tasks;
   task->next = *task->link;
   if (task->next != NULL) task->next->link = &task->next;
@@ -61,6 +63,8 @@ static void retirestop (LuaTaskRoot *task) {
 }
 
 static void unregistertask (LuaTaskRoot *task) {
+  if (task->private_wait)
+    luaX_checksync(pthread_mutex_destroy(&task->wait_mutex));
   *task->link = task->next;
   if (task->next != NULL) task->next->link = task->link;
   task->next = NULL;
@@ -111,6 +115,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   cleanup = luaTK_scoped(task) && (running || task->phase == LUA_TASK_RETURNED ||
                                    task->phase == LUA_TASK_FINISHING);
   if (running || cleanup) {
+    if (task->private_wait) luaX_checksync(pthread_mutex_lock(&task->wait_mutex));
     if (running) requeststop(task);
     if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
 #if defined(LUA_USE_POSIX)
@@ -119,6 +124,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
     if (task->stop_wait != NULL && (!task->stop_wait->close_only || cleanup))
       wait = task->stop_wait;
     if (wait != NULL) __atomic_fetch_add(&wait->observers, 1, __ATOMIC_RELAXED);
+    if (task->private_wait) luaX_checksync(pthread_mutex_unlock(&task->wait_mutex));
     status = LUA_OK;
   }
   if (task->detached)
@@ -168,7 +174,9 @@ int luaTK_shutdown (global_State *global) {
   luaPR_stop(global);
 #endif
   luaTK_eachroot(global, task) {
-    LuaStopWait *wait = task->stop_wait;
+    LuaStopWait *wait;
+    if (task->private_wait) luaX_checksync(pthread_mutex_lock(&task->wait_mutex));
+    wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);
     if (!task->shutdown_notified && wait != NULL &&
@@ -178,6 +186,7 @@ int luaTK_shutdown (global_State *global) {
       *tail = wait;
       tail = &wait->shutdown_next;
     }
+    if (task->private_wait) luaX_checksync(pthread_mutex_unlock(&task->wait_mutex));
   }
   luaTK_unlockroots(global);
   *tail = NULL;

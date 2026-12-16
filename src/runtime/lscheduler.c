@@ -41,6 +41,8 @@ static void wakecollectors (LuaScheduler *s);
 static void dropcachednative (LuaScheduledTask *task, int handoff);
 static void returnnative (LuaScheduledTask *task, int handoff);
 static void kickretirement (LuaScheduler *s);
+static int transfer (LuaScheduledTask *task, LuaCarrier *carrier);
+static void publishpark (LuaScheduler *s, LuaScheduledTask *task, int observed);
 static int collecttask (lua_State *L, LuaScheduledTask *task,
                         int *status, int *results, LuaExecutionSlot *local);
 
@@ -682,7 +684,8 @@ static void pause (LuaScheduledTask *task, int reason) {
        task->stack_offer != 0))
     luaSC_releaseslot(task);
   task->reason = reason;
-  luaCT_pause(&task->fiber);
+  if (reason != SC_RESOURCE || !transfer(task, origin))
+    luaCT_pause(&task->fiber);
   if (execution->native_depth == 0) {
     /* A standby record can be retired and started on another pthread.
     ** Base carriers keep their identity throughout the engine lifetime. */
@@ -690,6 +693,13 @@ static void pause (LuaScheduledTask *task, int reason) {
       luaD_rebindexecution(execution);
   }
   else lua_assert(task->carrier == affinity);  /* opaque frames never migrate */
+  if (reason == SC_RESOURCE && task->carrier->outgoing != NULL) {
+    /* The transfer has now saved the complete predecessor stack. This
+    ** carrier may differ from the one on which we originally parked. */
+    LuaScheduledTask *saved = task->carrier->outgoing;
+    task->carrier->outgoing = NULL;
+    publishpark(task->scheduler, saved, 0);
+  }
 }
 
 static int tryslot (LuaScheduledTask *task, int reclaim) {
@@ -1541,6 +1551,25 @@ static void enqueueawake (LuaScheduler *s, LuaScheduledTask *task) {
   }
 }
 
+/* Both the carrier stack and a resumed peer can finish publication.
+** Only the regular carrier path handles host or joined records. */
+static void publishpark (LuaScheduler *s, LuaScheduledTask *task, int observed) {
+  if (observed) lock(s);
+  if (__atomic_exchange_n(&task->published, CONTEXT_SAVED,
+                          __ATOMIC_ACQ_REL) == WAKE_PENDING) {
+    __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
+    task->early_wakes++;
+    task->waiter = NULL;
+    if (observed) enqueue(s, task);
+    else enqueueawake(s, task);
+    __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
+  }
+  if (observed) {
+    notify(s);
+    unlock(s);
+  }
+}
+
 static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
   LuaScheduler *s = execution->scheduler;
   LuaScheduledTask *ready;
@@ -2025,6 +2054,47 @@ static void retirespawned (LuaScheduler *s, LuaScheduledTask *task,
   endspawn(s, shard, 1);
 }
 
+l_sinline void startdispatch (LuaCarrier *carrier, LuaScheduledTask *task) {
+  if (task->carrier != NULL && task->carrier != carrier) task->migrations++;
+  task->carrier = carrier;
+  task->dispatches++;
+  if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
+  carrier->active = task;
+}
+
+/* Bound competing handoffs before returning to ordinary selection,
+** including its FIFO, broadcast and peer-processor fairness checks. */
+l_sinline int candelegate (LuaScheduler *s, LuaExecutionSlot *slot) {
+  return __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0 &&
+         (__atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) == 0 ||
+          slot->successor_turns++ < SUCCESSOR_BURST);
+}
+
+/* Both tasks are detached, unpinned resource continuations. Transfer
+** the slot without visiting the carrier stack. The receiver publishes
+** the saved context before doing any work, including another transfer. */
+static int transfer (LuaScheduledTask *task, LuaCarrier *carrier) {
+  LuaScheduler *s = task->scheduler;
+  LuaExecutionSlot *slot = task->slot;
+  LuaScheduledTask *peer;
+  if (slot == NULL || carrier->standby ||
+      __atomic_load_n(&slot->successor, __ATOMIC_RELAXED) == NULL ||
+      __atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0 ||
+      !candelegate(s, slot)) return 0;
+  peer = takesuccessor(slot);
+  lua_assert(task->root.detached && peer->root.detached &&
+             peer->reason == SC_RESOURCE && carrier->outgoing == NULL &&
+             task->stack_offer == 0 && !peer->native_pending &&
+             task->fiber.execution.allocation_cache == &slot->allocation);
+  bindslot(task, NULL);
+  peer->turn = TURN_NORMAL;
+  assignslot(carrier, peer, slot, peer->home);
+  startdispatch(carrier, peer);
+  carrier->outgoing = task;
+  luaCT_transfer(&task->fiber, &peer->fiber);
+  return 1;
+}
+
 static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
                                            LuaScheduledTask *finished, int reuse) {
   LuaScheduler *s = carrier->scheduler;
@@ -2037,12 +2107,7 @@ static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
     bindslot(finished, NULL);
     next = takesuccessor(slot);
     if (next != NULL) {
-      /* Bound competing handoffs before returning to ordinary selection,
-      ** including its FIFO, broadcast and peer-processor fairness checks. */
-      if (reuse && serving(carrier) &&
-          (__atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) == 0 ||
-           slot->successor_turns++ < SUCCESSOR_BURST) &&
-          __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0) {
+      if (reuse && serving(carrier) && candelegate(s, slot)) {
         next->turn = TURN_NORMAL;
         assignslot(carrier, next, slot, index);
         return next;
@@ -2110,10 +2175,7 @@ static void *carrierentry (void *argument) {
       unlock(s);
       continue;
     }
-    if (task->carrier != NULL && task->carrier != carrier) task->migrations++;
-    task->carrier = carrier;
-    task->dispatches++;
-    if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
+    startdispatch(carrier, task);
     /* A provider can reclaim its slot as soon as the queued peer dispatches.
     ** The peer may block in native code before it yields or completes. */
     if (__atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0) {
@@ -2123,7 +2185,10 @@ static void *carrierentry (void *argument) {
       unlock(s);
     }
     luaCT_resume(&task->fiber, &carrier->context);
-    lua_assert(luaQ_current() == NULL);
+    /* The original task may already have resumed elsewhere and retired. */
+    task = carrier->active;
+    carrier->active = NULL;
+    lua_assert(luaQ_current() == NULL && carrier->outgoing == NULL);
     if (task->reason == SC_DONE) {
       int detached = task->root.detached;
       /* Retiring a result or policy can need capacity. Only pass the
@@ -2155,20 +2220,7 @@ static void *carrierentry (void *argument) {
     if (task->reason == SC_RESOURCE) {
       int observed = !task->root.detached;
       next = takefinishedslot(carrier, task, 1);
-      if (observed) lock(s);
-      if (__atomic_exchange_n(&task->published, CONTEXT_SAVED,
-                              __ATOMIC_ACQ_REL) == WAKE_PENDING) {
-        __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
-        task->early_wakes++;
-        task->waiter = NULL;
-        if (observed) enqueue(s, task);
-        else enqueueawake(s, task);
-        __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
-      }
-      if (observed) {
-        notify(s);
-        unlock(s);
-      }
+      publishpark(s, task, observed);
       continue;
     }
     lock(s);

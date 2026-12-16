@@ -32,7 +32,7 @@ luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
-    revoked_default_trace active_default_trace detached_warning_trace
+    revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown
     callback callback_budget callback_default_budget callback_shutdown callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit
     load_error preload_registration raw_vm)
