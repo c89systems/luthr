@@ -133,20 +133,25 @@ l_sinline LUA_ARM_INLINE int luaH_trygetshortmode (lua_State *L, Table *table,
   return 1;
 }
 
-/* A private receiver cannot gain a missing key or change metatables while
-** we own its stack. Resolve the current __index with raw lookup semantics. */
-l_sinline int luaH_indexmethod (lua_State *L, Table *table, TValue *method) {
-  Table *mt;
-  if (!luaA_localtable(L, table) ||
-      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
-  mt = table->metatable;
-  if (mt == NULL) setnilvalue(method);
-  else if (!luaC_tracing(L) && luaA_localtable(L, mt) &&
-           !(__atomic_load_n(&mt->sequence, __ATOMIC_RELAXED) & 1)) {
+/* A private receiver can still have a shared metatable. Resolve its current
+** __index with raw lookup semantics on every miss. */
+l_sinline int luaH_readindex (lua_State *L, Table *mt, TValue *method) {
+  if (!luaC_tracing(L) && luaA_localtable(L, mt) &&
+      !(__atomic_load_n(&mt->sequence, __ATOMIC_RELAXED) & 1)) {
     lu_byte tag = luaH_localshort(mt, G(L)->tmname[TM_INDEX], method);
     if (tagisempty(tag)) setnilvalue(method);
   }
   else return luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_INDEX], method);
+  return 1;
+}
+
+/* A private receiver cannot gain a missing key or change metatables while
+** we own its stack. */
+l_sinline int luaH_indexmethod (lua_State *L, Table *table, TValue *method) {
+  if (!luaA_localtable(L, table) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
+  if (table->metatable != NULL) return luaH_readindex(L, table->metatable, method);
+  setnilvalue(method);
   return 1;
 }
 

@@ -320,18 +320,29 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   uintptr_t address;
   unsigned budget, resume;
   Instruction ret;
-  if (!ttistable(receiver) ||
-      !luaH_trygetshortstr(L, hvalue(receiver), tsvalue(key), &result, &tag))
-    return 0;
-  if (!luaV_needsindex(tag)) {
+  Table *table, *mt;
+  if (!ttistable(receiver)) return 0;
+  table = hvalue(receiver);
+  /* No safepoint separates a private field miss from the metatable read.
+  ** Shared or traced fields still use the ordinary validated lookup. */
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      luaC_tracing(L))
+    return getfield(L, dst, receiver, key);
+  tag = luaH_localshort(table, tsvalue(key), &result);
+  if (!tagisempty(tag)) {
     setobj(L, dst, &result);
+    return 1;
+  }
+  mt = __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE);
+  if (mt == NULL) {
+    setnilvalue(dst);
     return 1;
   }
   if (frame->detached != NULL || gethookmask(L) ||
       luaTK_hasstops(L) || L->policy != NULL ||
-      luaC_tracing(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-      !luaH_indexmethod(L, hvalue(receiver), &method) ||
-      !ttisLclosure(&method))
+      getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
+      !luaH_readindex(L, mt, &method) || !ttisLclosure(&method))
     return 0;
   closure = clLvalue(&method);
   p = closure->p;
