@@ -143,6 +143,7 @@ struct LuaScheduler {
   unsigned completion_waiters;  /* atomic; host wait registration */
   unsigned callbacks_active, callbacks_peak;
   pthread_mutex_t stack_mutex;  /* cold mapping and surplus records only */
+  LuaStackReserve stack_reserve;  /* stack_mutex, detached mapping misses */
   LuaScheduledTask *spare;
   unsigned spare_count;
   unsigned created;  /* atomic; contiguous published carrier prefix */

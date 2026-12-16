@@ -41,10 +41,17 @@ An execution slot is the scheduler's logical processor. It owns a run queue,
 allocation caches, and up to 96 retired spawn records with guarded stacks.
 At capacity, a processor moves 32 records to a shared reserve and releases
 any excess. The reserve grows on demand to 512 records per processor, capped
-at 4096 per VM on 64-bit platforms and 256 on 32-bit platforms. Mapping a
-new stack can fail synchronously before admission. A carrier borrows local
-state while holding the slot. Each spawn gets a fresh execution context and
-an independent coroutine identity.
+at 4096 per VM on 64-bit platforms and 256 on 32-bit platforms.
+
+When a detached task needs a new native stack, the scheduler maps up to
+16 stacks together. Each stack has its own guard page at each end and can
+be released independently. The scheduler releases any unused part of the
+mapping at shutdown. If a batch cannot be mapped or protected, the scheduler
+discards it and switches to individual mappings. Allocation can still fail
+synchronously before admission.
+
+A carrier borrows local state while holding the slot. Each spawn gets a
+fresh execution context and an independent coroutine identity.
 The slot may retain a small private Lua stack after a successful empty return.
 Publishing the thread, invoking opaque native code, or running a debug hook
 precludes reuse. The collector sees a continuous root from admission through

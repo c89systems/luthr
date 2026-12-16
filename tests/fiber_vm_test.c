@@ -443,24 +443,41 @@ static int exercise_vm(int generational) {
   return failed;
 }
 
+static char *expected_guard;
+
+static void guard_fault(int number, siginfo_t *info, void *context) {
+  (void)context;
+  if (info->si_addr != __atomic_load_n(&expected_guard, __ATOMIC_RELAXED))
+    _exit(78);
+#if defined(__APPLE__)
+  if (number == SIGBUS)
+    _exit(77);
+#endif
+  _exit(number == SIGSEGV ? 77 : 78);
+}
+
 static void check_guards(const LuaFiber *fiber) {
   for (int side = 0; side < 2; ++side) {
     pid_t child = fork();
     int status;
     if (child == 0) {
-      volatile char *guard =
+      struct sigaction action = {0};
+      char *guard =
           side ? fiber->stack.base + fiber->stack.size : fiber->stack.base - 1;
-      *guard = 1;
+      __atomic_store_n(&expected_guard, guard, __ATOMIC_RELAXED);
+      action.sa_sigaction = guard_fault;
+      action.sa_flags = SA_SIGINFO;
+      if (sigemptyset(&action.sa_mask) || sigaction(SIGSEGV, &action, NULL))
+        _exit(79);
+#if defined(__APPLE__)
+      if (sigaction(SIGBUS, &action, NULL))
+        _exit(79);
+#endif
+      *(volatile char *)guard = 1;
       _exit(0);
     }
     if (child < 0 || waitpid(child, &status, 0) != child ||
-        !WIFSIGNALED(status))
-      abort();
-#if defined(__APPLE__)
-    if (WTERMSIG(status) == SIGBUS)
-      continue;
-#endif
-    if (WTERMSIG(status) != SIGSEGV)
+        !WIFEXITED(status) || WEXITSTATUS(status) != 77)
       abort();
   }
 }
@@ -475,6 +492,22 @@ static int exercise_guards(void) {
   check(luaCT_create(&fiber, stack, NULL, NULL));
   check_guards(&fiber);
   test_fiber_destroy(&fiber);
+  /* The first, middle and last issued stacks must retain independent guard
+   * pages even after the unused suffix and a neighbour have been unmapped. */
+  LuaStackReserve reserve = {0};
+  LuaFiber issued[3];
+  for (unsigned i = 0; i < 3; ++i) {
+    stack = luaCT_takestack(&reserve);
+    check(stack.mapping == NULL);
+    check(luaCT_create(&issued[i], stack, NULL, NULL));
+    check_guards(&issued[i]);
+  }
+  luaCT_freereserve(&reserve);
+  test_fiber_destroy(&issued[1]);
+  check_guards(&issued[0]);
+  check_guards(&issued[2]);
+  test_fiber_destroy(&issued[0]);
+  test_fiber_destroy(&issued[2]);
   return 0;
 }
 

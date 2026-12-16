@@ -1878,11 +1878,12 @@ static LuaScheduledTask *poolspawns (LuaScheduler *s, LuaScheduledTask *batch) {
   unsigned limit = s->config.slots <= MAX_SPARES / SPARES_PER_SLOT
                  ? s->config.slots * SPARES_PER_SLOT : MAX_SPARES;
   luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
-  while (batch != NULL && s->spare_count < limit) {
+  while (batch != NULL &&
+         __atomic_load_n(&s->spare_count, __ATOMIC_RELAXED) < limit) {
     LuaScheduledTask *next = batch->next;
     batch->next = s->spare;
     s->spare = batch;
-    s->spare_count++;
+    __atomic_fetch_add(&s->spare_count, 1, __ATOMIC_RELAXED);
     batch = next;
   }
   luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
@@ -2119,6 +2120,7 @@ static void freecarriers (lua_State *L, LuaScheduler *s) {
 
 static void freeengine (lua_State *L, LuaScheduler *s) {
   unsigned i;
+  luaCT_freereserve(&s->stack_reserve);
   while (s->idle_stack_count != 0)
     luaCT_unmap(s->idle_stacks[--s->idle_stack_count]);
   lua_lock(L);
@@ -2332,7 +2334,13 @@ static int submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
       stack = s->idle_stacks[--s->idle_stack_count];
     unlock(s);
   }
-  if (stack.mapping == NULL) luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
+  if (stack.mapping == NULL) {
+    luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
+    if (task->root.detached) stack = luaCT_takestack(&s->stack_reserve);
+    /* A reserved mapping belongs exclusively to this task. Fault in its
+    ** initial frame outside the lock. Serialize only individual map misses. */
+    if (stack.mapping != NULL) luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
+  }
   status = luaCT_create(&task->fiber, stack, taskentry, task);
   if (stack.mapping == NULL) luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
   if (status != 0) return status;
@@ -2411,9 +2419,15 @@ static LuaScheduledTask *takespare (LuaScheduler *s) {
   LuaScheduledTask *task = s->spare;
   if (task != NULL) {
     s->spare = task->next;
-    s->spare_count--;
+    __atomic_fetch_sub(&s->spare_count, 1, __ATOMIC_RELAXED);
   }
   return task;
+}
+
+/* A stale miss just creates a fresh record. Never wait behind a cold map
+** to inspect an empty reserve. The list itself stays under stack_mutex. */
+static int hasspares (LuaScheduler *s) {
+  return __atomic_load_n(&s->spare_count, __ATOMIC_RELAXED) != 0;
 }
 
 static void refillspawns (LuaScheduler *s, LuaExecutionSlot *slot) {
@@ -2450,7 +2464,8 @@ int luaSC_tryspawn (lua_State *L, int entries, int linger) {
   if (caller == NULL || caller->poll != poll || caller->allocation_cache == NULL ||
       caller->scheduler->global != G(L)) return 0;
   slot = cast(LuaScheduledTask *, caller->context)->slot;
-  if (slot->idle_spawns == NULL) refillspawns(caller->scheduler, slot);
+  if (slot->idle_spawns == NULL && hasspares(caller->scheduler))
+    refillspawns(caller->scheduler, slot);
   task = slot->idle_spawns;
   if (task == NULL || (child = task->root.thread) == NULL ||
       luaX_tryreserve(child) != 1) return 0;
@@ -2493,7 +2508,7 @@ int luaSC_spawn (lua_State *L, LuaScheduler *s, lua_State *child, int nargs,
       unpinspawn(task);
     }
   }
-  if (task == NULL) {
+  if (task == NULL && hasspares(s)) {
     luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
     task = takespare(s);
     luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));

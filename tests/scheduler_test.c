@@ -68,7 +68,8 @@ static unsigned poll_locks, poll_calls;
 static int fail_mutex = -1, fail_condition = -1, fail_carrier = -1;
 static unsigned fail_carrier_block;
 static int fail_mapping, fail_protection;
-static unsigned live_stacks;
+/* One mapping can be released as several independent stacks and a suffix. */
+static size_t live_mapping_bytes;
 static int observe_idle;
 static int observe_trace_pause;
 
@@ -241,13 +242,12 @@ void *__wrap_mmap(void *address, size_t size, int protection, int flags, int fd,
   }
   mapping = __real_mmap(address, size, protection, flags, fd, offset);
   if (mapping != MAP_FAILED)
-    __atomic_fetch_add(&live_stacks, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&live_mapping_bytes, size, __ATOMIC_RELAXED);
   return mapping;
 }
 int __real_mprotect(void *, size_t, int);
 int __wrap_mprotect(void *address, size_t size, int protection) {
-  if (fail_protection) {
-    fail_protection = 0;
+  if (fail_protection && --fail_protection == 0) {
     errno = ENOMEM;
     return -1;
   }
@@ -257,7 +257,7 @@ int __real_munmap(void *, size_t);
 int __wrap_munmap(void *address, size_t size) {
   int status = __real_munmap(address, size);
   if (status == 0)
-    __atomic_fetch_sub(&live_stacks, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&live_mapping_bytes, size, __ATOMIC_RELAXED);
   return status;
 }
 
@@ -3722,11 +3722,28 @@ static void startup_failures(struct fixture *f) {
     require(luaL_loadstring(L, "return 42") == LUA_OK);
     fail_mapping = 1;
     require(luaSC_submit(&f->scheduler, &f->tasks[0], L, 0) == ENOMEM);
-    require(live_stacks == 0 && f->tasks[0].root.phase == LUA_TASK_UNUSED);
+    require(live_mapping_bytes == 0 &&
+            f->tasks[0].root.phase == LUA_TASK_UNUSED);
     fail_protection = 1;
     require(luaSC_submit(&f->scheduler, &f->tasks[0], L, 0) == ENOMEM);
-    require(live_stacks == 0 && f->tasks[0].root.phase == LUA_TASK_UNUSED);
+    require(live_mapping_bytes == 0 &&
+            f->tasks[0].root.phase == LUA_TASK_UNUSED);
     lua_pop(f->main, 1);
+  }
+  {
+    LuaStackReserve reserve = {0};
+    LuaFiber fiber;
+    LuaFiberStack stack;
+    /* Failure after the first stack must discard the entire reservation
+     * and still allow a single guarded stack to be allocated. */
+    fail_protection = 2;
+    stack = luaCT_takestack(&reserve);
+    require(!fail_protection && !stack.mapping && !reserve.remaining &&
+            live_mapping_bytes == 0);
+    require(luaCT_create(&fiber, stack, NULL, NULL) == 0);
+    luaCT_unmap(luaCT_release(&fiber));
+    luaCT_freereserve(&reserve);
+    require(live_mapping_bytes == 0);
   }
   submit(f, 0, "return 42", 0);
   require(collect(f, 0, LUA_OK) == 42);
@@ -5028,7 +5045,7 @@ int main(int argc, char **argv) {
     native_accounting(f, 1);
   else
     abort();
-  require(live_stacks == 0);
+  require(live_mapping_bytes == 0);
   free(f);
   return 0;
 }

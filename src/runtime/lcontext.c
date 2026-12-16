@@ -40,30 +40,71 @@ _Static_assert(offsetof(LuaContext, r4_r11) == 0 &&
                offsetof(LuaContext, fpscr) == 104, "AAPCS32 context layout");
 #endif
 
-static int mapstack(LuaFiberStack *stack) {
+enum { STACK_BYTES = 128U * 1024U, STACK_BATCH = 16 };
+
+/* Keep a guard page on each side of every stack, including at the boundary
+ * between two neighbours. Issue nothing until the whole batch is protected.
+ * Each issued range can then be released independently. */
+static int mapstacks(LuaStackReserve *reserve, unsigned count) {
   long page = sysconf(_SC_PAGESIZE);
-  if (page <= 0)
+  size_t stride, bytes;
+  char *mapping;
+  if (page <= 0 || STACK_BYTES % page != 0)
     return EINVAL;
-  stack->size = 128U * 1024U;
-  stack->mapping_size = stack->size + 2U * (size_t)page;
-  stack->mapping = mmap(NULL, stack->mapping_size, PROT_NONE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (stack->mapping == MAP_FAILED)
+  stride = STACK_BYTES + 2U * (size_t)page;
+  bytes = count * stride;
+  mapping = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapping == MAP_FAILED)
     return errno;
-  stack->base = (char *)stack->mapping + page;
-  if (mprotect(stack->base, stack->size, PROT_READ | PROT_WRITE) != 0) {
-    int error = errno;
-    luaCT_unmap(*stack);
-    return error;
+  for (unsigned i = 0; i < count; ++i) {
+    char *base = mapping + i * stride + page;
+    if (mprotect(base, STACK_BYTES, PROT_READ | PROT_WRITE) != 0) {
+      int error = errno;
+      if (munmap(mapping, bytes) != 0)
+        abort();
+      return error;
+    }
   }
+  reserve->next = mapping;
+  reserve->stride = stride;
+  reserve->remaining = count;
   return 0;
+}
+
+static LuaFiberStack takestack(LuaStackReserve *reserve) {
+  LuaFiberStack stack;
+  stack.mapping = reserve->next;
+  stack.mapping_size = reserve->stride;
+  stack.base = reserve->next + (reserve->stride - STACK_BYTES) / 2;
+  stack.size = STACK_BYTES;
+  reserve->next += reserve->stride;
+  reserve->remaining--;
+  return stack;
+}
+
+LuaFiberStack luaCT_takestack(LuaStackReserve *reserve) {
+  if (reserve->remaining == 0 &&
+      (reserve->unavailable || mapstacks(reserve, STACK_BATCH) != 0)) {
+    reserve->unavailable = 1;
+    return (LuaFiberStack){0}; /* retry with one stack in luaCT_create */
+  }
+  return takestack(reserve);
+}
+
+void luaCT_freereserve(LuaStackReserve *reserve) {
+  if (reserve->remaining != 0 &&
+      munmap(reserve->next, reserve->remaining * reserve->stride) != 0)
+    abort();
+  *reserve = (LuaStackReserve){0};
 }
 
 int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
                  void *argument) {
   if (stack.mapping == NULL) {
-    int status = mapstack(&stack);
+    LuaStackReserve single = {0};
+    int status = mapstacks(&single, 1);
     if (status != 0) return status;
+    stack = takestack(&single);
   }
   /* A mapping can outlive several tasks. Each entry starts with its own
    * registers, native-stack metadata and sanitizer identity. */

@@ -28,6 +28,14 @@ typedef struct LuaFiberStack {
   size_t size;
 } LuaFiberStack;
 
+/* A scheduler owns the unissued suffix of a guarded mapping. */
+typedef struct LuaStackReserve {
+  char *next;
+  size_t stride;
+  unsigned remaining;
+  int unavailable;
+} LuaStackReserve;
+
 typedef struct LuaFiber {
   LuaContext context;
   LuaContext *caller;
@@ -44,6 +52,8 @@ typedef struct LuaFiber {
 } LuaFiber;
 
 LUAI_FUNC int luaCT_create (LuaFiber *, LuaFiberStack, void (*)(void *), void *);
+LUAI_FUNC LuaFiberStack luaCT_takestack (LuaStackReserve *);
+LUAI_FUNC void luaCT_freereserve (LuaStackReserve *);
 LUAI_FUNC LuaFiberStack luaCT_release (LuaFiber *);
 LUAI_FUNC void luaCT_unmap (LuaFiberStack);
 LUAI_FUNC void luaCT_resume (LuaFiber *, LuaContext *);
