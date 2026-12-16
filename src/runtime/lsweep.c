@@ -162,7 +162,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
     }
   }
   if (plan->phase == SWEEP_THREADS && plan->threads != NULL)
-    take(work, &plan->threads, NULL, NULL, limit, 0);
+    luaC_takethreads(L, work, &plan->threads, limit);
   while (plan->phase == SWEEP_GRAY && work->count == 0) {
     if (plan->gray_index == 4) {
       if (plan->busy == 0 && work->count == 0) plan->phase = SWEEP_DONE;

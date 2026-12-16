@@ -17,6 +17,8 @@
 
 - The main stack publishes inline host coroutines without locking the
   participant list. Scanners enroll pending coroutines in batches.
+- Sweep workers detach idle, unreachable host stacks during the batch
+  claim and use the page's stable mark stamp to identify major-GC survivors.
 - `make test` defaults to Release and runs smoke tests and basic native
   performance checks. Full Linux suites and extended performance gates
   run in `make prerelease-hardening`. Demo benchmarks run separately.

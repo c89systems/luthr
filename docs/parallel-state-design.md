@@ -160,9 +160,12 @@ while probing up to eight entries for a matching short string. It roots a
 match on the stack before releasing the table. Marking, sweeping, an expired
 cache or an unsuccessful probe sends the caller through ordinary interning.
 
-The collector sweeps pooled short strings by page. Before reusing a dead
-string's slot, it removes the string from the weak intern table. A busy
-bucket defers reclamation until a later sweep attempt.
+During a major sweep, a worker's page claim keeps the current mark stamp
+stable. The worker can count a published slot with that stamp as live
+without inspecting its outgoing references or changing its age. Slots
+with pending birth flags use the ordinary sweep checks. Before reusing a
+dead short string's slot, the worker rechecks the string under its intern
+bucket lock. A busy bucket defers reclamation until a later sweep attempt.
 
 The collector uses concurrent mark-and-sweep in incremental and generational
 modes. Pointer barriers publish gray objects to tracing queues. Bounded
@@ -178,10 +181,12 @@ an allocation that owes sweep work pays for one batch and carries the
 remaining debt forward. At the goal it pays its full share. The hard
 limit requires completion.
 
-After sweeping upvalues, a worker can detach a batch of dead host stacks
-under one lock. Each stack needs an exclusive reservation and must own no
-auxiliary storage. The worker releases the reservations and returns blocks
-to their pages outside the lock. Other stacks follow ordinary retirement.
+After sweeping upvalues, a worker claims a bounded batch of unreachable
+threads under the world mutex. It unlinks idle inline host stacks during
+that walk and returns their blocks outside the mutex. A private allocation
+cache can lend its owner's gate independently of the participant list.
+Stacks with such a cache, other auxiliary storage or outstanding claims
+follow ordinary retirement under a stack reservation.
 
 Major marking uses rotating stamps. Young marking has separate state and
 uses remembered references from older objects. Sweep workers classify

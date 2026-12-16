@@ -169,7 +169,7 @@ void luaC_retireobject (lua_State *L, GCObject *o) {
   retirestorage(L, o);
 }
 
-/* Both checks require the stack reservation and the world mutex. */
+/* Both checks require exclusive stack access and the world mutex. */
 static int busythread (lua_State *thread) {
   return thread->native_depth != 0 || thread->reclaim_registered ||
          thread->reclaim_workers != 0;
@@ -180,57 +180,49 @@ static int unencumbered (lua_State *thread) {
          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL;
 }
 
-/* Upvalue retirement has completed. Claim idle host stacks without
-** waiting on any other gate, then detach the batch in one critical section.
-** Never join a values ticket, release a gate or return storage while holding
-** the world mutex. The caller releases each returned reservation before
-** recycling its block. Leave complex stacks to ordinary retirement. */
-GCObject *luaC_detachhostthreads (lua_State *L, LuaSweepWork *work) {
-  GCObject *reserved = NULL, *ready = NULL, *other = NULL;
-  GCObject **link = &work->next;
-  LuaWorld *world = &G(L)->world;
-  if (luaW_iscollector(L)) return NULL;
-  while (*link != NULL) {
-    GCObject *o = *link;
+/* Only unreachable threads enter this phase, after all upvalue work has
+** finished. The world mutex excludes new participant and reclaimer borrows.
+** A private allocation cache can still lend its owner's gate independently,
+** so leave those stacks and any outstanding reservations to normal retirement. */
+static int detachable (lua_State *thread) {
+  LuaStackGate *gate = &thread->stack_gate;
+  return thread->inline_stack &&
+         __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) == 0 &&
+         __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE) == 0 &&
+         luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
+         thread->allocation == NULL && !busythread(thread) &&
+         unencumbered(thread) && luaE_inlinestack(thread, thread->stack.p) &&
+         thread->policy == NULL && thread->call_blocks == NULL &&
+         thread->strcache == NULL && luaC_taskrootbytes(thread) == 0 &&
+         gate->native_state == 0 && !gate->arguments[0] && !gate->arguments[1];
+}
+
+/* Claim and unlink in one bounded walk. Only the sweep worker can see a
+** detached stack. It returns storage after releasing the world mutex. */
+void luaC_takethreads (lua_State *L, LuaSweepWork *work, GCObject **source,
+                       unsigned limit) {
+  GCObject **tail = &work->next, **detached = &work->detached;
+  GCObject *o = *source;
+  int exclusive = luaW_iscollector(L);
+  while (o != NULL && work->count < limit) {
+    GCObject **link = luaC_alloclink(o);
     lua_State *thread = gco2th(o);
     lua_assert(isdead(G(L), o));
-    if (thread->inline_stack && luaX_tryreserve(thread) == 1) {
-      *link = luaC_allocnext(o);
-      luaC_allocnext(o) = reserved;
-      reserved = o;
-    }
-    else link = luaC_alloclink(o);
-  }
-  if (reserved == NULL) return NULL;
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
-  while (reserved != NULL) {
-    GCObject *o = reserved;
-    lua_State *thread = gco2th(o);
-    reserved = luaC_allocnext(o);
-    if (!busythread(thread) && unencumbered(thread) &&
-        thread->allocation == NULL &&
-        luaE_inlinestack(thread, thread->stack.p) && thread->policy == NULL &&
-        thread->call_blocks == NULL && thread->strcache == NULL &&
-        luaC_taskrootbytes(thread) == 0) {
+    work->count++;
+    if (!exclusive && detachable(thread)) {
       luaW_unenroll(thread);
       if (thread->reclaim_pages) L->reclaim_pages = 1;
-      luaC_allocnext(o) = ready;
-      ready = o;
+      *detached = o;
+      detached = link;
     }
     else {
-      luaC_allocnext(o) = other;
-      other = o;
+      *tail = o;
+      tail = link;
     }
+    o = *link;
   }
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  while (other != NULL) {
-    GCObject *o = other;
-    other = luaC_allocnext(o);
-    luaX_endreserve(gco2th(o), 1);
-    luaC_allocnext(o) = work->next;
-    work->next = o;
-  }
-  return ready;
+  *source = o;
+  *tail = *detached = NULL;
 }
 
 /* A busy shared index or stack binding is retried, never waited on while a

@@ -474,8 +474,14 @@ static void check_storage(lua_State *L) {
       lua_gc(L, LUA_GCCOLLECT);
   }
   /* Recycle unreachable inline stacks across automatic cycles while the
-   * original children remain reachable only through the table. */
+   * original children remain reachable only through the table. Interleave
+   * grown stacks and suspended frames with captured locals in each batch. */
   memset(lua_getextraspace(L), 0x5a, sizeof(saved));
+  require(luaL_dostring(L, "return function(x) "
+                           "coroutine.yield(function() return x end) end") ==
+          LUA_OK);
+  int suspend = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_createtable(L, 256, 0);
   lua_createtable(L, 256, 0);
   lua_createtable(L, 0, 1);
   lua_pushliteral(L, "v");
@@ -486,10 +492,30 @@ static void check_storage(lua_State *L) {
     require(lua_gettop(co) == 0 && lua_gethook(co) == NULL);
     require(
         !memcmp(lua_getextraspace(L), lua_getextraspace(co), sizeof(saved)));
-    lua_pushinteger(co, -i);
+    if (i % 16 == 0) {
+      int n;
+      require(lua_rawgeti(co, LUA_REGISTRYINDEX, suspend) == LUA_TFUNCTION);
+      lua_pushinteger(co, -i);
+      require(lua_resume(co, L, 1, &n) == LUA_YIELD && n == 1);
+      lua_xmove(co, L, 1);
+      lua_rawseti(L, -4, 1 + i / 16);
+    } else {
+      if (i % 16 == 1)
+        require(lua_checkstack(co, 512));
+      lua_pushinteger(co, -i);
+    }
     lua_rawseti(L, -2, 1 + i % 256);
   }
   memcpy(lua_getextraspace(L), saved, sizeof(saved));
+  luaL_unref(L, LUA_REGISTRYINDEX, suspend);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 256; ++i) {
+    require(lua_rawgeti(L, -2, i + 1) == LUA_TFUNCTION);
+    require(lua_pcall(L, 0, 1, 0) == LUA_OK);
+    require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == -16 * i);
+    lua_pop(L, 1);
+  }
+  lua_remove(L, -2);
   lua_gc(L, LUA_GCCOLLECT);
   lua_pushnil(L);
   require(lua_next(L, -2) == 0);

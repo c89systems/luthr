@@ -3042,7 +3042,7 @@ l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
 ** hooks. Detached stacks own no auxiliary storage. Return adjacent blocks
 ** from each page together, as for the other pooled sweep records. */
 static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
-  GCObject *ready = luaC_detachhostthreads(L, work);
+  GCObject *ready = work->detached;
   LuaSweepReturns returned = {0};
   LuaAllocPage *page = NULL;
   while (ready != NULL) {
@@ -3053,7 +3053,6 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
     ready = luaC_allocnext(ready);
     lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
     lua_assert(owner != NULL && owner->pool == LUA_ALLOC_HOST_THREAD_POOL);
-    luaX_endreserve(thread, 1);
     luaX_destroygate(&thread->stack_gate);
     if (owner != page) {
       returnswept(L, work, page, &returned);
@@ -3193,11 +3192,28 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
       work->count = sweepleafpage(L, work, &returned, marks, birth);
     else {
       unsigned count = 0;
+      unsigned stamp = work->kind == SWEEP_MAJOR
+                       ? luaC_markstate(g) & MAJORBITS : 0;
+      int young = 0;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
         LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
+        /* Our claim pins the mark stamp. A major sweep neither ages nor
+        ** rewrites a survivor. Only inspect a published slot with no birth
+        ** flags, and keep the ordinary recheck for possible resurrection. */
+        if (stamp && luaMP_header(block) ==
+                     (cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE)) {
+          GCObject *o = cast(GCObject *, block + 1);
+          lu_byte marked = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
+          if ((marked & MAJORBITS) == stamp) {
+            young |= o->tt != LUA_VSHRSTR && (marked & AGEBITS) <= G_SURVIVAL_CLEAN;
+            count++;
+            continue;
+          }
+        }
         count += sweeppagedslot(L, work, &returned, block, birth);
       }
+      if (young) luaMP_young(page, g->sweep_plan.epoch + 1);
       work->count = count;
     }
     returnswept(L, work, page, &returned);
