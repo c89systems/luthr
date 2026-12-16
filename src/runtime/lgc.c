@@ -3829,7 +3829,16 @@ static void runstep (lua_State *L, l_mem debt, int concurrent, int user) {
   luaC_entergc(L, &frame);
   lua_assert(!g->gcemergency);
   luai_tracegc(L, 1);  /* for internal debugging */
-  if (L->world_depth == 0 || luaC_kind(g) == KGC_GENMINOR)
+  if (L->world_depth == 0 && luaC_state(g) == GCScallfin) {
+    /* The sweep has already published the queue. Metadata ownership
+    ** serializes step accounting. drainfinalizers releases it around the
+    ** callbacks and singlestep rechecks the epoch after reacquiring it. */
+    lua_assert(concurrent && !user && luaW_ownsheap(L));
+    finishrequest(g);
+    incstep(L, g, debt, concurrent);
+    luaW_heapleave(L);
+  }
+  else if (L->world_depth == 0 || luaC_kind(g) == KGC_GENMINOR)
     reclaim = markstep(L, debt, concurrent, user);
   else {
     incstep(L, g, debt, concurrent);
@@ -3945,7 +3954,9 @@ void luaC_step (lua_State *L) {
     luaW_heapleave(L);
     return;
   }
-  preparestep(L, automatic);
+  /* An automatic finalizer slice needs no new root rendezvous. */
+  if (!automatic || luaC_state(g) != GCScallfin)
+    preparestep(L, automatic);
   if (automatic && L->world_depth != 0)
     finishrequest(g);  /* followers wait for the world to resume */
   debt = automatic ? luaE_getdebt(g) : 0;

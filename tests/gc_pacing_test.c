@@ -7,6 +7,7 @@
 #include <lstate.h>
 #include <ltable.h>
 #include <lualib.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,6 +163,75 @@ static l_mem progress(l_mem debt, enum step_mode mode) {
   require(length == 10000 && lua_isnil(L, -1));
   lua_close(L);
   return reclaimed;
+}
+
+enum { FINALIZERS = 512 };
+static unsigned remaining;
+static lua_State *peer;
+
+static void *collect_peer(void *argument) {
+  require(lua_gc(argument, LUA_GCCOLLECT) == 0);
+  return NULL;
+}
+
+static int finalize_slice(lua_State *L) {
+  unsigned *id = lua_touserdata(L, 1);
+  require(id != NULL && *id == remaining && remaining != 0);
+  remaining--;
+  if (peer != NULL && remaining == FINALIZERS - 1) {
+    pthread_t thread;
+    /* A callback cannot request its own collection. Another execution
+     * can finish the interrupted cycle before the original slice returns. */
+    require(lua_gc(L, LUA_GCCOLLECT) == -1);
+    require(pthread_create(&thread, NULL, collect_peer, peer) == 0);
+    require(pthread_join(thread, NULL) == 0);
+    require(remaining == 0);
+  }
+  return 0;
+}
+
+static void finalizer_slices(int nested) {
+  lua_State *L = luaL_newstate();
+  unsigned i, before, calls = 0;
+  require(L != NULL);
+  lua_gc(L, LUA_GCINC);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPMUL, 100);
+  lua_newtable(L);
+  lua_pushcfunction(L, finalize_slice);
+  lua_setfield(L, 1, "__gc");
+  remaining = FINALIZERS;
+  peer = nested ? lua_newthread(L) : NULL;
+  for (i = 1; i <= FINALIZERS; i++) {
+    unsigned *id = lua_newuserdatauv(L, sizeof(*id), 0);
+    *id = i;
+    lua_pushvalue(L, 1);
+    lua_setmetatable(L, -2);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCRESTART);
+  lua_lock(L);
+  luaE_setdebt(G(L), 0);
+  luaC_step(L);
+  luaC_waittrace(L);
+  luaC_waitsweep(L);
+  require(luaC_state(G(L)) == GCScallfin && remaining == FINALIZERS);
+  before = stops;
+  while (remaining != 0) {
+    unsigned prior = remaining;
+    luaE_setdebt(G(L), 0);
+    luaC_step(L);
+    calls++;
+    require(remaining < prior && !luaW_ownsheap(L) && !luaC_ingc(L));
+    require(L->world_depth == 0 && !G(L)->gcstep_pending);
+  }
+  require(luaC_state(G(L)) == GCSpause && !luaC_hasfinalizers(G(L)));
+  if (!nested)
+    require(calls > 1 && stops == before);
+  lua_unlock(L);
+  lua_close(L);
 }
 
 static void interrupted_assist(lua_State *L, void *unused) {
@@ -1012,6 +1082,11 @@ static void leaf_publication(int generational) {
 int main(int argc, char **argv) {
   l_mem basic, overdue;
   require(argc == 2);
+  if (strcmp(argv[1], "finalizer_slices") == 0 ||
+      strcmp(argv[1], "finalizer_reentry") == 0) {
+    finalizer_slices(strcmp(argv[1], "finalizer_reentry") == 0);
+    return 0;
+  }
   if (strncmp(argv[1], "table_growth_", 13) == 0) {
     table_growth(strstr(argv[1], "generational") != NULL,
                  strstr(argv[1], "stopped") != NULL);
