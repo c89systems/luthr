@@ -43,6 +43,8 @@ enum { LUA_DATE_RETURNED_TABLE = 1, LUA_DATE_RETURNED_FIELD = 2 };
 LUAI_FUNC int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
                                  const Instruction *field);
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
+LUAI_FUNC int luaB_sendvalue (lua_State *L);
+LUAI_FUNC int luaB_trysend (lua_State *L, StkId func);
 LUAI_FUNC int luaB_require (lua_State *L);
 LUAI_FUNC int luaB_sort (lua_State *L);
 LUAI_FUNC int luaB_sortby (lua_State *L);

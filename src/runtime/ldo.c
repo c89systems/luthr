@@ -882,6 +882,16 @@ luaAT_entry(, int, luaD_precallC,
 #if !defined(HARDSTACKTESTS)
   n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
+  else if (managed && f == luaB_sendvalue && isLua(L->ci) &&
+           !gethookmask(L) && !capturesfrom(L, func) && L->policy == NULL &&
+           !luaTK_hasstops(L) && !luaW_ownsheap(L) && L->ci->next != NULL &&
+           L->stack_last.p - L->top.p > LUA_MINSTACK && luaB_trysend(L, func)) {
+    /* Delivery is committed. Never retry the call after waking the receiver. */
+    n = 0;
+    moveresults(L, func, n, status & CIST_NRESULTS);
+    checkreturn(L);
+    goto finished;
+  }
   else if (managed && f == luaB_auxwrap) {
     n = luaB_tryauxwrap(L, func, status);
     if (n >= 0 && isLuacode(L->ci)) {

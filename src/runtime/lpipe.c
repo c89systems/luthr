@@ -8,6 +8,7 @@
 #include "lapi.h"
 #include "laccess.h"
 #include "lauxlib.h"
+#include "lbuiltin.h"
 #include "ldo.h"
 #include "lgc.h"
 #include "lmem.h"
@@ -44,8 +45,20 @@ typedef struct Access {
 
 /* Object and metadata ownership precede the physical transport mutex. No Lua
 ** API, allocation or scheduler park runs while that mutex remains acquired. */
+static Pipe *checkedpipe (lua_State *L, Udata *owner) {
+  Table *channel = __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE);
+  Pipe *pipe;
+  if (owner->metatable == NULL ||
+      (owner->metatable != channel &&
+       owner->metatable != __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE)) ||
+      owner->len != sizeof(Pipe) || owner->nuvalue == 0) return NULL;
+  pipe = cast(Pipe *, getudatamem(owner));
+  if (pipe->identity != &identity || pipe->capacity != owner->nuvalue ||
+      pipe->values != (owner->metatable == channel)) return NULL;
+  return pipe;
+}
+
 static Pipe *enterlocked (lua_State *L, Access *access) {
-  Table *pipe, *channel;
   Udata *owner;
   if (L->top.p <= L->ci->func.p + 1 ||
       !ttisfulluserdata(s2v(L->ci->func.p + 1))) {
@@ -54,21 +67,10 @@ static Pipe *enterlocked (lua_State *L, Access *access) {
   }
   owner = uvalue(s2v(L->ci->func.p + 1));
   luaA_begin(L, obj2gco(owner), &access->object);
-  pipe = __atomic_load_n(&G(L)->pipe_meta, __ATOMIC_ACQUIRE);
-  channel = __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE);
-  if (owner->metatable == NULL ||
-      (owner->metatable != pipe && owner->metatable != channel) ||
-      owner->len != sizeof(Pipe) || owner->nuvalue == 0) {
-    luaA_end(L, &access->object);
-    lua_unlock(L);
-    luaL_argerror(L, 1, "pipe or channel expected");
-  }
   access->owner = owner;
-  access->pipe = cast(Pipe *, getudatamem(owner));
+  access->pipe = checkedpipe(L, owner);
   access->roots = 0;
-  if (access->pipe->identity != &identity ||
-      access->pipe->capacity != owner->nuvalue ||
-      access->pipe->values != (owner->metatable == channel)) {
+  if (access->pipe == NULL) {
     luaA_end(L, &access->object);
     lua_unlock(L);
     luaL_argerror(L, 1, "pipe or channel expected");
@@ -237,6 +239,31 @@ static int handoff (lua_State *L, Pipe *pipe, const TValue *value) {
   return 1;
 }
 
+/* The caller's stack retains the arguments throughout this non-parking
+** attempt. The object reservation protects admission and mutex lifetime.
+** Leave all errors, waits and collectable value transfers to send(). */
+int luaB_trysend (lua_State *L, StkId func) {
+  Udata *owner;
+  Pipe *pipe;
+  int held, sent = 0;
+  if (L->top.p - func < 3 || !ttisfulluserdata(s2v(func + 1)) ||
+      iscollectable(s2v(func + 2))) return 0;
+  owner = uvalue(s2v(func + 1));
+  if (owner->nuvalue != 1 || owner->len != sizeof(Pipe)) return 0;
+  luaC_tracepointer(L, obj2gco(owner));
+  held = luaA_tryscan(L, obj2gco(owner));
+  if (!held) return 0;
+  pipe = checkedpipe(L, owner);
+  if (pipe != NULL && pipe->ready && pipe->values && pipe->rendezvous) {
+    luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+    if (!pipe->closed && pipe->count == 0)
+      sent = handoff(L, pipe, s2v(func + 2));
+    luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+  }
+  luaA_endscan(L, obj2gco(owner), held);
+  return sent;
+}
+
 static int send (lua_State *L, int values) {
   size_t size = 0;
   Access access;
@@ -317,7 +344,7 @@ static int send (lua_State *L, int values) {
   }
 }
 static int sendchunk (lua_State *L) { return send(L, 0); }
-static int sendvalue (lua_State *L) { return send(L, 1); }
+int luaB_sendvalue (lua_State *L) { return send(L, 1); }
 
 static int receivemethod (lua_State *L) {
   Access access;
@@ -442,7 +469,7 @@ static void metatable (lua_State *L, int values) {
   lua_unlock(L);
   lua_newtable(L);
   lua_pushvalue(L, -1); lua_setfield(L, -2, "__index");
-  luaQ_pushmanaged(L, values ? sendvalue : sendchunk, 0); lua_setfield(L, -2, "send");
+  luaQ_pushmanaged(L, values ? luaB_sendvalue : sendchunk, 0); lua_setfield(L, -2, "send");
   luaQ_pushmanaged(L, receivemethod, 0); lua_setfield(L, -2, "recv");
   luaQ_pushmanaged(L, closemethod, 0); lua_setfield(L, -2, "close");
   if (!values) { luaQ_pushmanaged(L, stats, 0); lua_setfield(L, -2, "stats"); }

@@ -36,3 +36,34 @@ spawn(function()
     spawn(chain, 0)
 end)
 assert(result:recv() < 1024)
+
+-- A receiver already waiting on the only slot allows an immediate handoff.
+-- Calls must still adjust results, and hooks must see the real send frame.
+spawn(function()
+    local pair = channel()
+    spawn(function(ch)
+        local send = ch.send
+        local a, b = send(ch, 11, "ignored")
+        assert(a == nil and b == nil)
+        assert(select("#", ch:send(false)) == 0)
+        local calls, returns = 0, 0
+        debug.sethook(function(event)
+            if debug.getinfo(2, "f").func == send then
+                if event == "call" then calls = calls + 1 end
+                if event == "return" then returns = returns + 1 end
+            end
+        end, "cr")
+        ch:send(nil)
+        debug.sethook()
+        assert(calls == 1 and returns == 1)
+        ch:close()
+    end, pair)
+    assert(pair:recv() == 11)
+    assert(pair:recv() == false)
+    local value, ok = pair:recv()
+    assert(value == nil and ok)
+    value, ok = pair:recv()
+    assert(value == nil and not ok)
+    result:send(true)
+end)
+assert(result:recv())
