@@ -15,6 +15,9 @@
 
 ### Changed
 
+- New objects initialize their GC marks before publication with a single
+  store. Writes to small private host tables reuse the stack's ownership
+  and age checks while the nursery remains private.
 - Repeated host reads of an integer registry reference can reuse its
   validated slot location while observing the current Lua value.
 - Instruction hooks keep their countdown on the executing coroutine.

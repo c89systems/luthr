@@ -424,7 +424,7 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
   o = luaM_trytasktable(L, size, refill);
   if (o != NULL) {
     int owned;
-    setmarked(o, LUA_TASK_PAGE_MARK);
+    luaC_initmark(o, LUA_TASK_PAGE_MARK);
     o->tt = LUA_VTABLE;
     o->next = NULL;
     owned = luaC_taskallocate(L, o, size);
@@ -460,7 +460,7 @@ static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
   }
   p = cast_charp(luaM_newobject(L, novariant(tt), sz));
   o = cast(GCObject *, p + offset);
-  setmarked(o, luaC_newmark(g));
+  luaC_initmark(o, luaC_newmark(g));
   o->tt = tt;
   o->next = NULL;
   if (tt == LUA_VLNGSTR) gco2ts(o)->extra = 0;
@@ -524,7 +524,7 @@ GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
   if (o != NULL) {
     o->tt = tt;
     o->next = NULL;
-    setmarked(o, luaC_newmark(G(L)));
+    luaC_initmark(o, luaC_newmark(G(L)));
     if (tt == LUA_VTABLE) publishnewtable(L, o, 0);
     else {
       LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
@@ -545,7 +545,7 @@ GCObject *luaC_trycachedtable (lua_State *L, size_t size) {
 #if !defined(HARDMEMTESTS)
   GCObject *o = luaM_trycachedobject(L, size);
   if (o != NULL) {
-    setmarked(o, luaC_newmark(G(L)));
+    luaC_initmark(o, luaC_newmark(G(L)));
     o->tt = LUA_VTABLE;
     o->next = NULL;
     publishnewtable(L, o, luaW_iscollector(L));
@@ -575,7 +575,7 @@ GCObject *luaC_tryresultstring (lua_State *L, size_t size) {
     LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
     object->tt = LUA_VLNGSTR;
     object->next = NULL;
-    setmarked(object, luaC_newmark(G(L)));
+    luaC_initmark(object, luaC_newmark(G(L)));
     gco2ts(object)->extra = 0;
     publishslot(L, block, luaMP_page(block));
     L->gc_check_pending = 1;
@@ -594,7 +594,7 @@ GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill) {
   if (object == NULL) return NULL;
   object->tt = LUA_VUSERDATA;
   object->next = NULL;
-  setmarked(object, luaC_newmark(G(L)));
+  luaC_initmark(object, luaC_newmark(G(L)));
   owned = luaC_taskallocate(L, object, size);
   lua_assert(owned);
   UNUSED(owned);

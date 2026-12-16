@@ -599,6 +599,11 @@ static void *collect_children(void *data) {
 static void check_concurrent_creation(lua_State *L) {
   struct collection_run run = {lua_newthread(L), 0, 0};
   pthread_t thread;
+  int results;
+  /* Complete the collector's first call so new children can borrow the
+   * host cache while the sibling collects. */
+  lua_pushcfunction(run.collector, identity);
+  require(lua_resume(run.collector, L, 0, &results) == LUA_OK && results == 0);
   require(!pthread_create(&thread, NULL, collect_children, &run));
   while (!__atomic_load_n(&run.started, __ATOMIC_ACQUIRE))
     sched_yield();
@@ -606,11 +611,18 @@ static void check_concurrent_creation(lua_State *L) {
     lua_State *child = lua_newthread(L);
     int n, ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_pushcfunction(child, identity);
+    lua_createtable(child, 0, 2);
+    lua_createtable(child, 0, 1);
+    lua_pushliteral(child, "payload");
     *(int *)lua_newuserdatauv(child, sizeof(int), 0) = i;
+    lua_rawset(child, -3);
+    lua_setfield(child, -2, "record");
     require(lua_resume(child, L, 1, &n) == LUA_OK && n == 1);
     require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TTHREAD);
     require(lua_tothread(L, -1) == child);
-    require(*(int *)lua_touserdata(child, 1) == i);
+    require(lua_getfield(child, 1, "record") == LUA_TTABLE);
+    require(lua_getfield(child, 2, "payload") == LUA_TUSERDATA);
+    require(*(int *)lua_touserdata(child, 3) == i);
     lua_pop(L, 1);
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }

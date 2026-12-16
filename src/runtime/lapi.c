@@ -1563,7 +1563,7 @@ l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
   if (luaC_tasktablestate(t, *state)) return t;
   /* A young construction table has no generational barrier and retains
   ** its own nursery edges. Refuse borrowed layouts and task graphs. */
-  if (L->host_cache && !luaC_hastaskheap(L) && luaC_nurserytable(L, t) &&
+  if (L->host_cache && !luaC_hastaskheap(L) && luaC_nurserystate(L, *state) &&
       getage(t) == G_NEW &&
       !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
       t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t)) {

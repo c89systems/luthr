@@ -492,7 +492,7 @@ static TString *initshort (lua_State *L, void *memory, const char *str,
   object->tt = LUA_VSHRSTR;
   result = gco2ts(object);
   object->next = NULL;
-  setmarked(object, luaC_newmark(G(L)));
+  luaC_initmark(object, luaC_newmark(G(L)));
   result->hash = hash;
   result->extra = 0;
   copyshrstr(result, str, len);

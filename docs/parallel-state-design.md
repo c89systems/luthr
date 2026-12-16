@@ -141,6 +141,10 @@ execution slot's cache or borrow the VM's host cache when available. They
 allocate a private directory on the first pooled allocation that needs one.
 Probing a cache or returning storage never creates a directory.
 
+The allocating stack initializes a new object's mark before publishing
+its slot or list link. The initial mark needs only an atomic store.
+Updates to a published mark still synchronize with collector activity.
+
 An eligible host coroutine can borrow the VM's allocation and string caches
 again while preparing tables or userdata for another call. Each completed
 resume returns the loan. A yield releases the allocation pages and leaves
@@ -153,6 +157,13 @@ integer writes outside the array while a stack claim protects their
 storage. When the hash grows beyond one entry without an array resize,
 it reserves at least eight slots. Explicit capacity hints still determine
 the initial layout.
+
+While a stack claim excludes tracing and nursery publication, a host
+coroutine can fill a small private table in its current nursery without
+recording each field in the collector's write barrier. The receiver must
+still be new, have a stable layout and belong to that stack. Named writes
+check the shared metatable for `__newindex`. A task with a private heap
+retains its key and value references separately before committing a write.
 
 With a custom allocator the VM can retain up to two full, empty object
 pages for reuse between automatic cycles. These pages remain charged to

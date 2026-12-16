@@ -5531,19 +5531,24 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
       (luaH_hashdir(nodes) != NULL ||
        nodesteps(nodes) > MAX_NATIVE_HASH_NODES)) return 0;
   if (state == 0) {
-    /* A host construction table has ordinary GC edges. Its shared
-    ** metatable can change independently of the private receiver. */
+    /* localtable proved a new receiver in this stack's nursery, outside
+    ** tracing and without a borrowed layout. The ticket excludes trace
+    ** arming and publication, just as for an array write in lua_rawseti.
+    ** The shared metatable can still change independently. */
     Table *mt = t->metatable;
+    lua_assert(luaC_nurserytable(L, t) && getage(t) == G_NEW);
     if (!raw && mt != NULL) {
       if (!(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
           !luaH_absentshort(mt, G(L)->tmname[TM_NEWINDEX])) return 0;
     }
-    return tryprivatewrite(L, t, key, value, 1, 0);
+    raw = 1;
   }
-  lua_assert(luaC_tasktablestate(t, state));
-  if (!luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
-  if (iscollectable(value) &&
-      !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;
+  else {
+    lua_assert(luaC_tasktablestate(t, state));
+    if (!luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
+    if (iscollectable(value) &&
+        !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;
+  }
   if (!privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));

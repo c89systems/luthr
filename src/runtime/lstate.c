@@ -809,8 +809,8 @@ static lua_State *hostthread (lua_State *L, int bounded) {
   NewThread build;
   if (storage == NULL) return NULL;
   thread = &storage->body.l;
-  setmarked(thread, luaC_newmark(g));
   thread->tt = LUA_VTHREAD;
+  luaC_initmark(obj2gco(thread), luaC_newmark(g));
   thread->next = NULL;
   preinit_thread(thread, g, 0);
   thread->inline_stack = 1;

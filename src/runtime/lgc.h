@@ -237,6 +237,12 @@ l_sinline lu_byte luaC_peekmarked (const GCObject *o) {
   lu_byte mark = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
   return l_unlikely(mark == LUA_TASK_PAGE_MARK) ? luaC_peekpagemark(o) : mark;
 }
+/* A new object's mark precedes publication of its slot or list link.
+** The allocating stack owns it exclusively until that publication. */
+l_sinline void luaC_initmark (GCObject *o, lu_byte mark) {
+  __atomic_store_n(&o->marked, mark, __ATOMIC_RELAXED);
+}
+
 /* Diagnostic reads can run outside metadata ownership. An exchange also
 ** makes these atomic writes visible to Helgrind's instruction-level model. */
 #define setmarked(x,m) \
@@ -597,10 +603,14 @@ l_sinline int luaC_strongtable (global_State *g, Table *table) {
   return __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL;
 }
 
+l_sinline int luaC_nurserystate (lua_State *L, uint64_t state) {
+  return (state & ~cast(uint64_t, NURSERY_ROOT | NURSERY_LIVE)) ==
+         L->nursery_epoch;
+}
+
 l_sinline int luaC_nurserytable (lua_State *L, Table *t) {
   return __atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) == cast(uintptr_t, L) &&
-         (luaC_tablestate(t) & ~cast(uint64_t, NURSERY_ROOT | NURSERY_LIVE)) ==
-           L->nursery_epoch;
+         luaC_nurserystate(L, luaC_tablestate(t));
 }
 
 /* Remember incoming edges from objects that survive independently of this

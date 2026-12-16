@@ -244,7 +244,7 @@ GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
   if (object == NULL) return NULL;
   object->tt = LUA_VLNGSTR;
   object->next = NULL;
-  setmarked(object, luaC_newmark(G(L)));
+  luaC_initmark(object, luaC_newmark(G(L)));
   gco2ts(object)->extra = LSTR_TASK | LSTR_TASKPAGE;
   L->task_string = gco2ts(object);
   if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
