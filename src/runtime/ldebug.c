@@ -121,9 +121,11 @@ LUA_API void lua_sethook (lua_State *L, lua_Hook func, int mask, int count) {
     mask = 0;
     func = NULL;
   }
-  __atomic_store_n(&L->hook, func, __ATOMIC_SEQ_CST);
-  __atomic_store_n(&L->basehookcount, count, __ATOMIC_SEQ_CST);
-  resethookcount(L);
+  /* Publish the fields before the mask. Only that final store needs to
+  ** order the configuration against the dispatcher's mask poll. */
+  __atomic_store_n(&L->hook, func, __ATOMIC_RELEASE);
+  __atomic_store_n(&L->basehookcount, count, __ATOMIC_RELEASE);
+  __atomic_store_n(&L->hookcount, cast_uint(getbasehookcount(L)), __ATOMIC_RELEASE);
   __atomic_store_n(&L->hookmask, cast_byte(mask), __ATOMIC_SEQ_CST);
 }
 

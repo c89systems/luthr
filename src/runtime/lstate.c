@@ -979,6 +979,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->host_allocation.global = g;
   g->host_allocation.permission = &g->host_permission;
   g->host_permission = NULL;
+  memset(g->host_registry, 0, sizeof(g->host_registry));
   g->host_strings = NULL;
   g->slot_caches = NULL;
   g->warnf = NULL;

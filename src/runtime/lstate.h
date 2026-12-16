@@ -149,6 +149,7 @@ struct lua_longjmp;  /* defined in ldo.c */
 
 enum { LUA_FIELD_HINTS = 8 };
 enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
+enum { LUA_HOST_REGISTRY_FIELDS = 16 };
 enum { LUA_LEAF_RESULTS = 4 };
 
 #if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || \
@@ -687,6 +688,7 @@ typedef struct global_State {
   LuaAllocationCache *slot_caches;
   LuaAllocationCache host_allocation;
   void *host_permission;
+  LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS];
   LuaStringCache *host_strings;  /* idle weak entries, never a GC root */
   LuaAllocator allocator;
   size_t native_loop_bytes;  /* atomic budget for generated code and alignment */

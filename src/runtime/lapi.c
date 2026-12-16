@@ -1953,11 +1953,10 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
 ** Observe __gc under the storage ticket. Registration and any change
 ** to an existing binding still take the ordered object scopes. */
 static int bindnewtable (lua_State *L, Table *t, Table *mt) {
-  TValue method;
   if (t == NULL || t->metatable != NULL ||
       !(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
-      !luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_GC], &method) ||
-      !ttisnil(&method) || luaH_hashdir(t->node) != NULL) return 0;
+      !luaH_absentshort(mt, G(L)->tmname[TM_GC]) ||
+      luaH_hashdir(t->node) != NULL) return 0;
   luaH_storemetatable(L, t, mt);
   return 1;
 }

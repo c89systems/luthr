@@ -5511,10 +5511,8 @@ int luaH_trylocalsetshort (lua_State *L, Table *t, uint64_t state,
     ** metatable can change independently of the private receiver. */
     Table *mt = t->metatable;
     if (!raw && mt != NULL) {
-      TValue method;
       if (!(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
-          !luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_NEWINDEX], &method) ||
-          !ttisnil(&method)) return 0;
+          !luaH_absentshort(mt, G(L)->tmname[TM_NEWINDEX])) return 0;
     }
     return tryprivatewrite(L, t, key, value, 1, 0);
   }
@@ -6397,6 +6395,27 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
     if (next == 0) break;
     index += cast_uint(next);
     if (index >= size) break;
+  }
+  return 0;
+}
+
+/* Under a storage ticket, prove absence from a flat hash by inspecting
+** only the key chain. Even a matching tombstone takes the ordinary path.
+** A shared writer must change the layout to add a key to this chain. */
+int luaH_absentshort (Table *table, TString *key) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  unsigned i, size;
+  if ((layout & 1) || luaH_recordshape(nodes) || luaH_hashdir(nodes)) return 0;
+  size = nodesteps(nodes);
+  i = lmod(key->hash, size);
+  for (unsigned steps = 0; steps < 4 && i < size; ++steps) {
+    Node *node = nodes + i;
+    int next;
+    if (samehashkey(node, obj2gco(key), ctb(LUA_VSHRSTR))) return 0;
+    next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
+    if (!next) return luaH_samelayout(table, layout);
+    i += cast_uint(next);
   }
   return 0;
 }
