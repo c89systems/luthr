@@ -79,7 +79,7 @@ static void retirethreadlinks (lua_State *L, lua_State *thread) {
                  thread->publish_previous == NULL);
       return;
     }
-    luaM_releasecache(L, &thread->allocation);
+    luaM_releasecache(L, thread->allocation);
     luaF_dropupvals(thread, 1);
     luaW_unregister(thread);
     if (thread->reclaim_pages) L->reclaim_pages = 1;
@@ -169,6 +169,70 @@ void luaC_retireobject (lua_State *L, GCObject *o) {
   retirestorage(L, o);
 }
 
+/* Both checks require the stack reservation and the world mutex. */
+static int busythread (lua_State *thread) {
+  return thread->native_depth != 0 || thread->reclaim_registered ||
+         thread->reclaim_workers != 0;
+}
+
+static int unencumbered (lua_State *thread) {
+  return thread->openupval == NULL && luaC_retired(thread) == NULL &&
+         __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL;
+}
+
+/* Upvalue retirement has completed. Claim idle host stacks without
+** waiting on any other gate, then detach the batch in one critical section.
+** Never join a values ticket, release a gate or return storage while holding
+** the world mutex. The caller releases each returned reservation before
+** recycling its block. Leave complex stacks to ordinary retirement. */
+GCObject *luaC_detachhostthreads (lua_State *L, LuaSweepWork *work) {
+  GCObject *reserved = NULL, *ready = NULL, *other = NULL;
+  GCObject **link = &work->next;
+  LuaWorld *world = &G(L)->world;
+  if (luaW_iscollector(L)) return NULL;
+  while (*link != NULL) {
+    GCObject *o = *link;
+    lua_State *thread = gco2th(o);
+    lua_assert(isdead(G(L), o));
+    if (thread->inline_stack && luaX_tryreserve(thread) == 1) {
+      *link = luaC_allocnext(o);
+      luaC_allocnext(o) = reserved;
+      reserved = o;
+    }
+    else link = luaC_alloclink(o);
+  }
+  if (reserved == NULL) return NULL;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  while (reserved != NULL) {
+    GCObject *o = reserved;
+    lua_State *thread = gco2th(o);
+    reserved = luaC_allocnext(o);
+    if (!busythread(thread) && unencumbered(thread) &&
+        thread->allocation == NULL &&
+        luaE_inlinestack(thread, thread->stack.p) && thread->policy == NULL &&
+        thread->call_blocks == NULL && thread->strcache == NULL &&
+        luaC_taskrootbytes(thread) == 0) {
+      luaW_unenroll(thread);
+      if (thread->reclaim_pages) L->reclaim_pages = 1;
+      luaC_allocnext(o) = ready;
+      ready = o;
+    }
+    else {
+      luaC_allocnext(o) = other;
+      other = o;
+    }
+  }
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  while (other != NULL) {
+    GCObject *o = other;
+    other = luaC_allocnext(o);
+    luaX_endreserve(gco2th(o), 1);
+    luaC_allocnext(o) = work->next;
+    work->next = o;
+  }
+  return ready;
+}
+
 /* A busy shared index or stack binding is retried, never waited on while a
 ** batch owns private objects. Threads are processed after every upvalue batch,
 ** so an open cell can safely reserve its owner's still-allocated gate. */
@@ -207,14 +271,12 @@ int luaC_tryretire (lua_State *L, GCObject *o) {
     if (!(__atomic_load_n(&thread->stack_gate.word, __ATOMIC_RELAXED) &
           LUA_GATE_DORMANT)) {
       luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
-      busy = thread->native_depth != 0 || thread->reclaim_registered ||
-             thread->reclaim_workers != 0;
+      busy = busythread(thread);
       /* Most scheduled threads allocated through a slot. If they have
       ** nothing to release or transfer, remove the participation record
       ** under the same lock that establishes the absence of borrowers. */
-      if (!busy && thread->openupval == NULL &&
-          thread->allocation.used_pools == 0 && luaC_retired(thread) == NULL &&
-          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL) {
+      if (!busy && unencumbered(thread) &&
+          (thread->allocation == NULL || thread->allocation->used_pools == 0)) {
         luaW_unenroll(thread);
         unlinked = 1;
       }

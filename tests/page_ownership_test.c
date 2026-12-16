@@ -25,7 +25,7 @@ struct fixture {
   lua_State *main;
   void *held;
   size_t live, cap;
-  unsigned denied, entered, release, stopped, help;
+  unsigned denied, deny_growth, entered, release, stopped, help;
 };
 static struct fixture *active;
 static __thread unsigned interrupt, handoff;
@@ -127,7 +127,8 @@ static void *allocate(void *context, void *pointer, size_t old, size_t size) {
     f->live -= old;
     return NULL;
   }
-  if (f->cap != 0 && size > f->cap - (f->live - old)) {
+  if ((f->deny_growth && size > old) ||
+      (f->cap != 0 && size > f->cap - (f->live - old))) {
     f->denied++;
     return NULL;
   }
@@ -203,6 +204,48 @@ static void pressure(lua_State *L, struct fixture *f) {
   lua_unlock(L);
 }
 
+static void private_cache(lua_State *L, struct fixture *f) {
+  lua_State *first = lua_newthread(L), *second = lua_newthread(L);
+  lua_lock(L);
+  void *foreign = luaM_malloc_(L, 128, 0);
+  lua_unlock(L);
+
+  /* Returning another owner's block and probing the local pools require
+     no backing admission, even with no room to grow the heap. */
+  lua_lock(second);
+  f->deny_growth = 1;
+  measured = 1;
+  luaM_free_(second, foreign, 128);
+  require(luaM_trycachedbytes(second, 128) == NULL);
+  require(luaM_trycachedobject(second, 64) == NULL);
+  measured = 0;
+  require(f->denied == 0 && admissions == 0);
+  require(luaM_realloc_(second, NULL, 0, 128) == NULL);
+  require(f->denied != 0 && second->allocation == NULL);
+  f->deny_growth = 0;
+  lua_unlock(second);
+
+  /* A failed first allocation leaves both coroutines usable. Exercise
+     the auxiliary userdata pools before either stack is retired. */
+  for (int i = 0; i < 2; i++) {
+    lua_State *co = i ? second : first;
+    unsigned char *data = lua_newuserdatauv(co, 1024, 1);
+    memset(data, i + 1, 1024);
+    lua_pushinteger(co, 42 + i);
+    require(lua_setiuservalue(co, 1, 1));
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 2; i++) {
+    lua_State *co = i ? second : first;
+    unsigned char *data = lua_touserdata(co, 1);
+    require(data && data[0] == i + 1 && data[1023] == i + 1);
+    require(lua_getiuservalue(co, 1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(co, -1) == 42 + i);
+  }
+  lua_pop(L, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void coroutine_cache(lua_State *L, int unwind) {
   LuaExecution execution = {0};
   LuaTaskRoot task = {0};
@@ -223,7 +266,7 @@ static void coroutine_cache(lua_State *L, int unwind) {
   lua_lock(first);
   a = luaM_malloc_(first, 128, 0);
   page = pageof(a);
-  require(page->owner == &first->allocation);
+  require(page->owner == first->allocation);
   if (unwind) {
     void *replacement;
     execution.poll = throw_poll;
@@ -236,13 +279,13 @@ static void coroutine_cache(lua_State *L, int unwind) {
   lua_unlock(first);
   lua_lock(second);
   b = luaM_malloc_(second, 128, 0);
-  require(pageof(b)->owner == &second->allocation);
+  require(pageof(b)->owner == second->allocation);
   lua_unlock(second);
   status = luaTK_resume(&task, 0, &results);
   require(status == LUA_OK && results == 1);
   require(luaTK_finish(&task, &status, &results) == LUA_OK);
   require(luaTK_collect(L, &task, &status, &results) == LUA_OK);
-  require(page->owner == &first->allocation && execution.task == NULL);
+  require(page->owner == first->allocation && execution.task == NULL);
   lua_lock(L);
   luaM_free_(L, a, 128);
   luaM_free_(L, b, 128);
@@ -306,7 +349,7 @@ static void busy_cache(lua_State *L, struct fixture *f) {
   measured = 1;
   luaM_reclaimpages(L);
   measured = 0;
-  require(stops == 0 && test.page->owner == &worker->allocation);
+  require(stops == 0 && test.page->owner == worker->allocation);
   lua_unlock(L);
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->release = 1;
@@ -317,7 +360,7 @@ static void busy_cache(lua_State *L, struct fixture *f) {
   measured = 1;
   luaM_reclaimpages(L);
   measured = 0;
-  require(stops == 0 && worker->allocation.pages[pool] == NULL);
+  require(stops == 0 && worker->allocation->pages[pool] == NULL);
   lua_unlock(L);
   context.execution = &test.execution;
   previous = luaE_setnativestackcontext(&context);
@@ -412,7 +455,9 @@ static void check_sparse_release(lua_State *worker, LuaAllocationCache *cache) {
     require(locks == 0);
     block = luaM_malloc_(worker, 128, 0);
     page = pageof(block);
-    require(page->owner == cache);
+    if (cache == NULL)
+      cache = worker->allocation;
+    require(cache != NULL && page->owner == cache);
     counting_locks = 1;
     luaM_releasecache(worker, cache);
     counting_locks = 0;
@@ -427,7 +472,7 @@ static void sparse_release(lua_State *L) {
   lua_State *first = lua_newthread(L);
   lua_State *second = lua_newthread(L);
   check_sparse_release(first, &G(L)->host_allocation);
-  check_sparse_release(second, &second->allocation);
+  check_sparse_release(second, second->allocation);
   lua_pop(L, 2);
 }
 
@@ -651,6 +696,8 @@ int main(int argc, char **argv) {
   lua_gc(L, LUA_GCCOLLECT);
   if (strcmp(argv[1], "retained") == 0)
     retained(L, &f);
+  else if (strcmp(argv[1], "private_cache") == 0)
+    private_cache(L, &f);
   else if (strcmp(argv[1], "pressure") == 0)
     pressure(L, &f);
   else if (strcmp(argv[1], "coroutine_cache") == 0 ||

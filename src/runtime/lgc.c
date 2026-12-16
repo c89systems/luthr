@@ -3038,6 +3038,32 @@ l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
   returned->count++;
 }
 
+/* An inline host stack is only constructed in builds without user state
+** hooks. Detached stacks own no auxiliary storage. Return adjacent blocks
+** from each page together, as for the other pooled sweep records. */
+static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
+  GCObject *ready = luaC_detachhostthreads(L, work);
+  LuaSweepReturns returned = {0};
+  LuaAllocPage *page = NULL;
+  while (ready != NULL) {
+    lua_State *thread = gco2th(ready);
+    LX *body = cast(LX *, cast_charp(thread) - offsetof(LX, l));
+    LuaAllocBlock *block = cast(LuaAllocBlock *, body) - 1;
+    LuaAllocPage *owner = luaMP_page(block);
+    ready = luaC_allocnext(ready);
+    lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
+    lua_assert(owner != NULL && owner->pool == LUA_ALLOC_HOST_THREAD_POOL);
+    luaX_endreserve(thread, 1);
+    luaX_destroygate(&thread->stack_gate);
+    if (owner != page) {
+      returnswept(L, work, page, &returned);
+      page = owner;
+    }
+    appendswept(&returned, page, block, sizeof(LuaHostThread));
+  }
+  returnswept(L, work, page, &returned);
+}
+
 l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
                                      LuaSweepReturns *returned,
                                      LuaAllocBlock *block, uintptr_t birth) {
@@ -3221,7 +3247,8 @@ luaAT_entry(, void, luaC_scansweep,
     }
     return;
   }
-  work->live = object;
+  if (work->phase == SWEEP_THREADS) sweephostthreads(L, work);
+  work->live = work->next;
   work->tail = &work->live;
   while ((object = *work->tail) != NULL) {
     GCObject *next = luaC_allocnext(object);
@@ -3700,7 +3727,7 @@ static void assistsweep (lua_State *L, int allocating) {
     /* The shared allowance applies to sweeping as well as marking. A worker
     ** with little local debt must help finish an overdue cohort before its
     ** next allocation; concurrent helpers retain ordinary batch ownership. */
-    lu_mem due = pressure || budget == 1 ? budget : luaP_budget(L, budget);
+    lu_mem due = pressure || budget == 1 ? budget : luaP_sweepbudget(L, budget);
     lu_mem worked = pressure || due != 0 ? sweepwork(L, due, pressure) : 0;
     if (!pressure && due == 0) L->trace_debt = 0;
     L->trace_debt = worked >= L->trace_debt ? 0 : L->trace_debt - worked;

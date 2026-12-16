@@ -518,7 +518,7 @@ struct lua_State {
   unsigned require_slot;  /* one-based bucket hint for the loaded table */
   unsigned preload_slot;
   LuaRegistryBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
-  LuaAllocationCache allocation;
+  LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
   lu_byte inline_stack;  /* initial stack lives in the thread allocation */
   lu_byte host_cache;  /* owns the VM's reusable native allocation cache */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
@@ -684,6 +684,7 @@ typedef struct global_State {
   pthread_mutex_t allocation_mutex[LUA_ALLOC_POOLS];
   struct LuaAllocPage *allocation_available[LUA_ALLOC_POOLS];
   LuaAllocationCache *slot_caches;
+  LuaAllocationCache main_allocation;
   LuaAllocationCache host_allocation;
   void *host_permission;
   LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS];

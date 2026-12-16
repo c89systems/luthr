@@ -378,7 +378,27 @@ static void check_storage(lua_State *L) {
     if (i % 32 == 0)
       lua_gc(L, LUA_GCCOLLECT);
   }
+  /* Recycle unreachable inline stacks across automatic cycles while the
+   * original children remain reachable only through the table. */
+  memset(lua_getextraspace(L), 0x5a, sizeof(saved));
+  lua_createtable(L, 256, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, -2);
+  for (int i = 0; i < 4096; ++i) {
+    lua_State *co = lua_newthread(L);
+    require(lua_gettop(co) == 0 && lua_gethook(co) == NULL);
+    require(
+        !memcmp(lua_getextraspace(L), lua_getextraspace(co), sizeof(saved)));
+    lua_pushinteger(co, -i);
+    lua_rawseti(L, -2, 1 + i % 256);
+  }
   memcpy(lua_getextraspace(L), saved, sizeof(saved));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushnil(L);
+  require(lua_next(L, -2) == 0);
+  lua_pop(L, 1);
   /* The table remains the only root after each registry reference is freed. */
   for (int i = 1; i <= 256; ++i) {
     require(lua_rawgeti(L, -1, i) == LUA_TTHREAD);

@@ -18,6 +18,9 @@
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools
   host coroutine storage and sweeps interned short strings by page.
+- Coroutines allocate private page directories on demand. The collector
+  returns dead inline stacks in batches and paces sweep work against
+  the remaining heap allowance.
 
 ### Fixed
 

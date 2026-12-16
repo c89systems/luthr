@@ -157,7 +157,7 @@ static void native_memory(lua_State *state) {
   require(large[0] == 0xa5 && large[127] == 0xa5);
   luaM_free_(state, small, 128);
   luaM_free_(state, large, 128);
-  luaM_releasecache(state, &state->allocation);
+  luaM_releasecache(state, state->allocation);
   luaM_reclaimpages(state);
   forbid_metadata = 0;
   lua_unlock(state);

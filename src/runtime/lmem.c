@@ -362,7 +362,9 @@ static void releasecachepage (global_State *g, LuaAllocationCache *cache,
 
 void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
   global_State *g = G(L);
-  uint64_t pools = cache->used_pools;
+  uint64_t pools;
+  if (cache == NULL) return;
+  pools = cache->used_pools;
   while (pools != 0) {
     releasecachepage(g, cache, cast_uint(__builtin_ctzll(pools)));
     pools &= pools - 1;
@@ -391,7 +393,12 @@ static LuaAllocationCache *allocationcache (lua_State *L) {
     LuaAllocationCache *cache = execution->allocation_cache;
     if (cache != NULL && cache->global == G(L)) return cache;
   }
-  return L->host_cache ? &G(L)->host_allocation : &L->allocation;
+  return L->host_cache ? &G(L)->host_allocation : L->allocation;
+}
+
+static int hasslotpages (lua_State *L) {
+  LuaAllocationCache *cache = allocationcache(L);
+  return cache != NULL && cache->slot_pages != NULL;
 }
 
 static void offerpage (global_State *g, LuaAllocPage *page);
@@ -701,7 +708,7 @@ static void reclaimpages (lua_State *L, int complete) {
       luaM_releasecache(L, &g->host_allocation);
       for (participant = g->world.participants; participant != NULL;
            participant = participant->next)
-        luaM_releasecache(L, &participant->thread->allocation);
+        luaM_releasecache(L, participant->thread->allocation);
       for (cache = g->slot_caches; cache != NULL; cache = cache->next)
         luaM_releasecache(L, cache);
     }
@@ -834,7 +841,8 @@ l_sinline void returnpooled (lua_State *L, LuaAllocPage *page,
   LuaAllocationCache *cache = allocationcache(L);
   /* The allocation consumer's lease protects its local list. Empty pages
   ** still notify reclamation so idle caches release their backing storage. */
-  if ((page->pool < LUA_ALLOC_POOLS || cache->slot_pages != NULL) &&
+  if (cache != NULL &&
+      (page->pool < LUA_ALLOC_POOLS || cache->slot_pages != NULL) &&
       *cachepage(cache, page->pool) == page) {
     lua_assert(page->owner == cache && page->used >= count);
     page->used -= count;
@@ -1539,10 +1547,36 @@ void *luaM_tryalloc (lua_State *L, size_t size) {
   return allocatebacking(L, size, 0, 0);
 }
 
+/* Most coroutines always allocate through a scheduler slot or the VM's
+** host lease. Only an unserved allocation needs a private page directory.
+** Backing admission can park, so recheck the owner before installing it.
+** Freeing, probing a cached block and final teardown never create a cache. */
+static LuaAllocationCache *newcache (lua_State *L, int emergency) {
+  LuaAllocationCache *cache = cast(LuaAllocationCache *,
+    allocatebacking(L, sizeof(LuaAllocationCache), 0, emergency));
+  if (cache == NULL) return NULL;
+  if (allocationcache(L) != NULL) {
+    luaM_free(L, cache);
+    return allocationcache(L);
+  }
+  memset(cache, 0, sizeof(*cache));
+  cache->global = G(L);
+  cache->thread = L;
+  L->allocation = cache;
+  return cache;
+}
+
 static void *allocatepooled (lua_State *L, size_t size, unsigned blockbytes,
                              unsigned pool, int emergency) {
-  LuaAllocPage *page = *cachepage(allocationcache(L), pool);
-  LuaAllocBlock *block = page != NULL ? takeblock(page) : NULL;
+  LuaAllocationCache *cache = allocationcache(L);
+  LuaAllocPage *page;
+  LuaAllocBlock *block;
+  if (l_unlikely(cache == NULL)) {
+    cache = newcache(L, emergency);
+    if (cache == NULL) return NULL;
+  }
+  page = *cachepage(cache, pool);
+  block = page != NULL ? takeblock(page) : NULL;
   lua_assert(size <= blockbytes ||
              (pool == LUA_ALLOC_TABLE_POOL && size == LUA_TABLE_BARE_BYTES));
   if (block == NULL) {
@@ -1556,10 +1590,13 @@ static void *allocatepooled (lua_State *L, size_t size, unsigned blockbytes,
 }
 
 l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
+  LuaAllocationCache *cache;
   LuaAllocPage *page;
   LuaAllocBlock *block;
   if (size > LUA_ALLOC_MAX) return NULL;
-  page = *cachepage(allocationcache(L), luaMP_sizeclass(size));
+  cache = allocationcache(L);
+  if (cache == NULL) return NULL;
+  page = *cachepage(cache, luaMP_sizeclass(size));
   if (page == NULL || !luaMP_haslocal(page) ||
       (collectable && __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0))
     return NULL;
@@ -1583,7 +1620,7 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
     unsigned bytes = cast_uint(((size + width - 1) / width) * width);
     return cast(LuaHostThread *, allocatepooled(L, size, bytes, pool, 0));
   }
-  page = L->allocation.pages[pool];
+  page = L->allocation->pages[pool];
   if (page == NULL || !luaMP_haslocal(page)) return NULL;
   block = takeblock(page);
   lua_assert(block != NULL);
@@ -1625,7 +1662,10 @@ unsigned luaM_trycachedtablerun (lua_State *L, size_t size, unsigned count,
                                  LuaTableRun *run) {
   unsigned pool = size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
                                                : luaMP_sizeclass(size);
-  LuaAllocPage *page = *cachepage(allocationcache(L), pool);
+  LuaAllocationCache *cache = allocationcache(L);
+  LuaAllocPage *page;
+  if (cache == NULL) return 0;
+  page = *cachepage(cache, pool);
   if (page == NULL || !luaMP_haslocal(page) ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0)
     return 0;
@@ -1644,7 +1684,7 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
     return allocatepooled(L, size, cast_uint(luaMP_binbytes(bin)),
                           bin + poolbase, emergency);
   }
-  if (tag == LUA_TTHREAD && allocationcache(L)->slot_pages != NULL) {
+  if (tag == LUA_TTHREAD && hasslotpages(L)) {
     /* Coroutine records have one uniform layout. Unlike host-side creation,
     ** managed creation can amortize these pages across all tasks on a slot. */
     size_t width = sizeof(LuaAllocBlock);
@@ -1658,7 +1698,7 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
   ** shared table growth. Reuse the slot's raw pool for this backing size. */
   if (tag == 0 && poolbase == 0 &&
       size == luaH_partblockbytes(LUA_PART_BLOCK_SIZE) &&
-      allocationcache(L)->slot_pages != NULL) {
+      hasslotpages(L)) {
     size_t alignment = _Alignof(LuaAllocBlock);
     unsigned width = cast_uint((size + alignment - 1) & ~(alignment - 1));
     void *block = allocatepooled(L, size, width, LUA_ALLOC_ARRAY_POOL, 0);
@@ -1741,6 +1781,7 @@ static int prepareudatapools (lua_State *L) {
     }
   }
   cache = allocationcache(L);
+  if (cache == NULL && (cache = newcache(L, 0)) == NULL) return 0;
   if (udatacache(cache) == NULL) {
     LuaUserdataCache *pages = cast(LuaUserdataCache *,
                                     luaM_tryalloc(L, sizeof(LuaUserdataCache)));
@@ -1776,7 +1817,8 @@ void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill) {
 
 static void *allocudata (lua_State *L, size_t size) {
   unsigned bin = udatasizeclass(size);
-  if ((udatapools(G(L)) == NULL || udatacache(allocationcache(L)) == NULL) &&
+  LuaAllocationCache *cache = allocationcache(L);
+  if ((udatapools(G(L)) == NULL || cache == NULL || udatacache(cache) == NULL) &&
       !prepareudatapools(L)) return NULL;
   /* An embedding allocator may accept the object but reject a page. */
   return allocatepooled(L, size, userdata_sizes[bin], LUA_ALLOC_USERDATA_POOL + bin, 0);
@@ -1806,7 +1848,7 @@ void *luaM_allocstack (lua_State *L, size_t size, int emergency) {
   static const unsigned short sizes[LUA_ALLOC_STACK_CLASSES] =
     {768, 1152, 1664, 2560, 3840, 6144};
   if (size > LUA_ALLOC_MAX && size <= sizes[LUA_ALLOC_STACK_CLASSES - 1] &&
-      allocationcache(L)->slot_pages != NULL) {
+      hasslotpages(L)) {
     unsigned i = 0;
     void *block;
     while (sizes[i] < size) i++;

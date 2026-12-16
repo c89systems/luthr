@@ -110,6 +110,11 @@ processes bounded page batches and retires storage once readers and owners
 have released it. The public allocator accounts for the physical backing
 storage, including pooled pages.
 
+The main thread owns a page directory. Other coroutines use the current
+execution slot's cache or borrow the VM's host cache when available. They
+allocate a private directory on the first pooled allocation that needs one.
+Probing a cache or returning storage never creates a directory.
+
 The task root owns the private allocation nursery across suspension and
 resumption. Ordinary host coroutines carry no nursery buffers. A task
 closes its nursery before running cleanup that can reenter Lua.
@@ -124,6 +129,18 @@ marking and sweeping slices can run alongside application workers, with
 allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
+
+For a single active mutator, the default growth allowance covers at least
+two assist batches. The VM's page budget limits this minimum. A shorter
+explicit collection interval disables the minimum. Below the heap goal,
+an allocation that owes sweep work pays for one batch and carries the
+remaining debt forward. At the goal it pays its full share. The hard
+limit requires completion.
+
+After sweeping upvalues, a worker can detach a batch of dead host stacks
+under one lock. Each stack needs an exclusive reservation and must own no
+auxiliary storage. The worker releases the reservations and returns blocks
+to their pages outside the lock. Other stacks follow ordinary retirement.
 
 Major marking uses rotating stamps. Young marking has separate state and
 uses remembered references from older objects. Sweep workers classify

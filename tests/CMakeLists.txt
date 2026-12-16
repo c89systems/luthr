@@ -309,7 +309,7 @@ luthr_test_program(gc_controller_test gc_controller_test.c)
 set_target_properties(gc_controller_test PROPERTIES C_STANDARD 99)
 target_compile_options(gc_controller_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_controller_test PRIVATE luthr_static)
-foreach(case IN ITEMS controller gate pair withdrawal)
+foreach(case IN ITEMS controller gate pair withdrawal single_incremental single_generational)
   add_test(NAME gc_controller_${case} COMMAND gc_controller_test ${case})
   set_tests_properties(gc_controller_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
@@ -326,7 +326,7 @@ foreach(case IN ITEMS overdue explicit overflow fast finalizer_slices finalizer_
     persistent_generational refresh_incremental refresh_generational
     managed_function_incremental managed_function_generational
     leaf_publication_incremental leaf_publication_generational
-    sweep_pressure sweep_poll_pressure sweep_credit cohort_promotion marking_edges born_black_incremental born_black_generational
+    sweep_pressure sweep_poll_pressure sweep_credit sweep_slice cohort_promotion marking_edges born_black_incremental born_black_generational
     borrowed_incremental borrowed_generational bounded_incremental
     bounded_generational idle_incremental idle_generational
     pressure_incremental pressure_generational unavailable_incremental
@@ -386,7 +386,7 @@ target_link_libraries(page_ownership_test PRIVATE luthr_static)
 target_link_options(page_ownership_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaAL_enter -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop)
-foreach(case IN ITEMS retained pressure coroutine_cache coroutine_cache_unwind busy_cache sparse_release
+foreach(case IN ITEMS retained pressure private_cache coroutine_cache coroutine_cache_unwind busy_cache sparse_release
     remote_returns growth_handoff growth_epoch assist_rebind boundary credit overlap helpers unwind finite)
   add_test(NAME page_ownership_${case} COMMAND page_ownership_test ${case})
   set_tests_properties(page_ownership_${case} PROPERTIES

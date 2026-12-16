@@ -451,9 +451,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->reclaim_credit = 0;
   L->publish_next = NULL;
   L->publish_previous = NULL;
-  memset(&L->allocation, 0, sizeof(L->allocation));
-  L->allocation.global = g;
-  L->allocation.thread = L;
+  L->allocation = NULL;
   L->host_cache = 0;
   L->inline_stack = 0;
   L->strcache = NULL;
@@ -511,7 +509,10 @@ lu_mem luaE_threadsize (lua_State *L) {
   if (L->stack.p != NULL && !luaE_inlinestack(L, L->stack.p))
     sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
   if (L->strcache != NULL) sz += sizeof(*L->strcache);
-  if (L->allocation.userdata != NULL) sz += sizeof(*L->allocation.userdata);
+  if (L->allocation != NULL) {
+    sz += sizeof(*L->allocation);
+    if (L->allocation->userdata != NULL) sz += sizeof(*L->allocation->userdata);
+  }
   return sz;
 }
 
@@ -566,7 +567,7 @@ static void close_state (lua_State *L, int owns_gate) {
   luaCP_bind(L, NULL);
   luaHS_reclaim(L, LUAHS_DRAIN);
   luaM_reclaimpages(L);
-  if (L->allocation.userdata != NULL) luaM_free(L, L->allocation.userdata);
+  if (L->allocation->userdata != NULL) luaM_free(L, L->allocation->userdata);
   if (g->host_allocation.userdata != NULL)
     luaM_free(L, g->host_allocation.userdata);
   luaM_destroypools(L);
@@ -864,9 +865,12 @@ void luaE_retirethread (lua_State *L, lua_State *thread) {
                      cast_sizet(stacksize(thread) + EXTRA_STACK));
   if (thread->strcache != NULL)
     luaM_retire_(L, thread->strcache, sizeof(*thread->strcache));
-  if (thread->allocation.userdata != NULL)
-    luaM_retire_(L, thread->allocation.userdata,
-                 sizeof(*thread->allocation.userdata));
+  if (thread->allocation != NULL) {
+    if (thread->allocation->userdata != NULL)
+      luaM_retire_(L, thread->allocation->userdata,
+                   sizeof(*thread->allocation->userdata));
+    luaM_retire_(L, thread->allocation, sizeof(*thread->allocation));
+  }
   if (luaC_taskrootbytes(thread) != 0)
     luaM_retire_(L, luaC_taskrootallocation(thread), luaC_taskrootbytes(thread));
   luaM_retire_(L, fromstate(thread), threadbytes(thread));
@@ -881,7 +885,10 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
   luai_userstatefree(L, L1);
   freestack(L, L1);
   freestrcache(L, L1->strcache);
-  if (L1->allocation.userdata != NULL) luaM_free(L, L1->allocation.userdata);
+  if (L1->allocation != NULL) {
+    if (L1->allocation->userdata != NULL) luaM_free(L, L1->allocation->userdata);
+    luaM_free(L, L1->allocation);
+  }
   if (luaC_taskrootbytes(L1) != 0)
     luaM_free_(L, luaC_taskrootallocation(L1), luaC_taskrootbytes(L1));
   {
@@ -959,6 +966,10 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->young_work = LUA_YOUNG_SURVIVOR;
   g->native_loop_bytes = 0;
   preinit_thread(L, g, 0);
+  L->allocation = &g->main_allocation;
+  memset(L->allocation, 0, sizeof(*L->allocation));
+  L->allocation->global = g;
+  L->allocation->thread = L;
   if (luaW_init(g) != 0) {
     luaX_destroygate(&L->stack_gate);
     luaAL_destroy(&g->allocator);

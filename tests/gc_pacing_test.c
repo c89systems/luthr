@@ -27,6 +27,7 @@ enum step_mode {
   FULL,
   SWEEP_PRESSURE,
   SWEEP_CREDIT,
+  SWEEP_SLICE,
   SWEEP_POLL_PRESSURE
 };
 static unsigned unavailable_batches, scan_batches, sweep_batches;
@@ -121,7 +122,23 @@ static l_mem progress(l_mem debt, enum step_mode mode) {
   luaC_waittrace(L);
   require(G(L)->gcstate == GCSswpallgc);
   luaE_setdebt(G(L), debt);
-  if (mode == SWEEP_CREDIT) {
+  if (mode == SWEEP_SLICE) {
+    unsigned before = sweep_batches;
+    LuaGCPacer *p = &G(L)->pacer;
+    p->start = 0;
+    p->goal = getgcbytes(G(L)) + LUA_GC_ASSIST_BYTES;
+    p->hard = MAX_LMEM;
+    p->expected = MAX_LMEM;
+    p->work = 0;
+    L->trace_debt = 2 * LUA_GC_ASSIST_BYTES;
+    luaC_checkGC(L);
+    require(luaC_sweeping(L) && sweep_batches == before + 1);
+    require(L->trace_debt >= LUA_GC_ASSIST_BYTES);
+    before = sweep_batches;
+    p->goal = getgcbytes(G(L));
+    luaC_checkGC(L);
+    require(sweep_batches > before + 1);
+  } else if (mode == SWEEP_CREDIT) {
     unsigned before = sweep_batches;
     /* Other helpers paid the proportional work at this allocation point.
      * Work-quota debt must not bypass the shared credit on the next check. */
@@ -1114,6 +1131,10 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "sweep_poll_pressure") == 0) {
     require(progress(0, SWEEP_POLL_PRESSURE) > 0);
+    return 0;
+  }
+  if (strcmp(argv[1], "sweep_slice") == 0) {
+    require(progress(0, SWEEP_SLICE) > 0);
     return 0;
   }
   if (strcmp(argv[1], "sweep_credit") == 0) {

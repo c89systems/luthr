@@ -1,5 +1,6 @@
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lgc.h>
 #include <lmem.h>
 #include <lpacer.h>
 #include <lstate.h>
@@ -93,6 +94,38 @@ static void controller(lua_State *L) {
   lua_unlock(L);
 }
 
+static void single_owner(lua_State *L, int minor) {
+  global_State *g = G(L);
+  int param = minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
+  lua_gc(L, minor ? LUA_GCGEN : LUA_GCINC);
+  lua_lock(L);
+  luaW_stop(L);
+  LuaGCPacer saved = g->pacer;
+  l_mem step = g->GCstep;
+  size_t page = g->allocation_page_target;
+  lu_byte setting = g->gcparams[param];
+  require(setting > 1);
+  for (size_t batch = LUA_GC_ASSIST_BYTES; batch >= 4096; batch /= 4) {
+    g->allocation_page_target = batch;
+    for (int shorter = 0; shorter <= 1; shorter++) {
+      g->gcparams[param] = setting - shorter;
+      g->pacer.goal = g->GCcyclelive;
+      g->pacer.parallelism = 1;
+      luaP_idle(g);
+      l_mem growth = shorter ? 0 : (l_mem)(2 * batch);
+      require(g->pacer.goal == g->GCcyclelive + growth);
+      require(g->pacer.hard == g->GCcyclelive + 2 * growth);
+      require(g->pacer.parallelism == 0);
+    }
+  }
+  g->pacer = saved;
+  g->GCstep = step;
+  g->gcparams[param] = setting;
+  g->allocation_page_target = page;
+  luaW_start(L);
+  lua_unlock(L);
+}
+
 static void publication(lua_State *L, const char *kind) {
   lua_State *peer = lua_newthread(L);
   void *first, *second = NULL;
@@ -142,6 +175,10 @@ int main(int argc, char **argv) {
   lua_gc(L, LUA_GCSTOP);
   if (strcmp(argv[1], "controller") == 0)
     controller(L);
+  else if (strcmp(argv[1], "single_incremental") == 0)
+    single_owner(L, 0);
+  else if (strcmp(argv[1], "single_generational") == 0)
+    single_owner(L, 1);
   else
     publication(L, argv[1]);
   lua_close(L);

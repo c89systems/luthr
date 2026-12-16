@@ -40,11 +40,18 @@ void luaP_idle (global_State *g) {
     window = workers > cast(lu_mem, MAX_LMEM) / (8 * LUA_GC_ASSIST_BYTES)
       ? MAX_LMEM : cast(l_mem, workers * (8 * LUA_GC_ASSIST_BYTES));
   }
-  /* A serial scheduler still pays the fixed cost of each cycle. Reserve
-  ** two assist batches without extending the window for queued tasks. */
-  else if (p->parallelism == 1 &&
-           __atomic_load_n(&g->scheduler, __ATOMIC_ACQUIRE) != NULL)
-    window = 2 * LUA_GC_ASSIST_BYTES;
+  /* A single mutator pays the same fixed cycle costs with or without a
+  ** scheduler. Reserve two assist batches, scaled down with the VM's
+  ** page budget. Respect shorter explicit intervals. */
+  else if (p->parallelism == 1) {
+    int minor = luaC_kind(g) == KGC_GENMINOR;
+    lu_byte setting = g->gcparams[minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE];
+    if (setting >= luaO_codeparam(minor ? LUAI_GENMINORMUL : LUAI_GCPAUSE)) {
+      size_t batch = g->allocation_page_target;
+      if (batch > LUA_GC_ASSIST_BYTES) batch = LUA_GC_ASSIST_BYTES;
+      window = 2 * cast(l_mem, batch);
+    }
+  }
   if (window != 0 && g->gcparams[luaC_kind(g) == KGC_GENMINOR
                                 ? LUA_GCPMINORMUL : LUA_GCPPAUSE] != 0) {
     l_mem minimum = add(g->GCcyclelive, window);
@@ -56,9 +63,8 @@ void luaP_idle (global_State *g) {
   l_mem available = p->goal > floor ? p->goal - floor : 0;
   /* Bound the trigger to 45/64 .. 61/64 of the growth allowance. Starting
   ** almost immediately after the last cycle keeps allocation black forever;
-  ** starting at the goal leaves no ordinary concurrent runway. Keep Lua's
-  ** heap allowances, including small embedded heaps, rather than reserving a
-  ** fixed process-sized minimum. Quotient/remainder arithmetic cannot wrap. */
+  ** starting at the goal leaves no ordinary concurrent runway. Compute the
+  ** bounds from the adjusted allowance without overflowing. */
   l_mem minimum = (available / 64) * 3 + ((available % 64) * 3) / 64;
   l_mem maximum = (available / 64) * 19 + ((available % 64) * 19) / 64;
   if (p->work != 0) p->previous = p->work;
@@ -114,7 +120,7 @@ void luaP_spend (global_State *g, l_mem bytes) {
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 }
 
-lu_mem luaP_budget (lua_State *L, lu_mem requested) {
+static lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
   global_State *g = G(L);
   LuaGCPacer *p = &g->pacer;
   l_mem bytes = getgcbytes(g);
@@ -138,7 +144,19 @@ lu_mem luaP_budget (lua_State *L, lu_mem requested) {
     target = cast(lu_mem, fraction * p->expected);
   }
   if (target <= done) return 0;  /* other helpers already paid this allocation */
+  /* A single sweep record can own a coroutine or a page of objects.
+  ** Return to the mutator after one batch while below the soft goal.
+  ** Leave unpaid debt for the next assist and pay in full at the goal. */
+  if (sweeping && bytes < goal) return 1;
   target -= done;
   if (requested < LUA_GC_ASSIST_BYTES) requested = LUA_GC_ASSIST_BYTES;
   return target < requested ? target : requested;
+}
+
+lu_mem luaP_budget (lua_State *L, lu_mem requested) {
+  return budget(L, requested, 0);
+}
+
+lu_mem luaP_sweepbudget (lua_State *L, lu_mem requested) {
+  return budget(L, requested, 1);
 }
