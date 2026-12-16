@@ -4562,23 +4562,38 @@ static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
 /* The storage ticket retains the directory and its blocks. A reference
 ** occupies one partition cell. Validate the same versions as readslot,
 ** leaving holes, conversions and any concurrent edits to the full lookup. */
-int luaH_readref (global_State *g, Table *table, lua_Integer key, TValue *value) {
-  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+int luaH_readref (lua_State *L, lua_Integer key, TValue *value) {
+  global_State *g = G(L);
+  LuaRegistryReference *hint = L->host_cache ? &g->host_reference : NULL;
+  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
+  Table *table;
+  TValue registry;
   LuaHashDirectory *dir;
   LuaHashPart *part;
-  unsigned index = partarrayindex(key);
-  uint64_t revision;
+  unsigned index;
+  uint64_t layout, revision, blocks;
   Value *block;
+  if (binding & 1) return 0;
+  if (!luaA_tryregistry(g, &registry) || !ttistable(&registry)) return 0;
+  table = hvalue(&registry);
+  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  index = partarrayindex(key);
   if ((layout & 1) || index == 0 || (dir = referencedirectory(table)) == NULL)
     return 0;
   part = luaH_part(dir, integerpart(key));
   revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
   if (revision & 1) return 0;
+  blocks = __atomic_load_n(&part->block_version, __ATOMIC_ACQUIRE);
   index--;
   block = luaH_partslot(__atomic_load_n(&part->array, __ATOMIC_ACQUIRE), &index);
   if (block == NULL || luaH_partinteger(block)) return 0;
   luaH_readvalue(g, arrayval(block, index), arraytag(block, index), value, 0);
-  return samepartversion(table, layout, part, revision) && !isempty(value);
+  if (!samepartversion(table, layout, part, revision) || isempty(value)) return 0;
+  if (hint != NULL &&
+      __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) == binding)
+    *hint = (LuaRegistryReference){key, binding, layout, blocks, table, part,
+                                   arrayval(block, index), arraytag(block, index)};
+  return 1;
 }
 
 int luaH_tryref (lua_State *L, Table *table, const TValue *value,

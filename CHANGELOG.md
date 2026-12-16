@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Repeated host reads of an integer registry reference can reuse its
+  validated slot location while observing the current Lua value.
 - Instruction hooks keep their countdown on the executing coroutine.
   Other threads and signal handlers can request a new interval without
   modifying the live countdown.

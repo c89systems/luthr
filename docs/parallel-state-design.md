@@ -34,6 +34,14 @@ depth and releases the parent before entering the child. A parent with
 zero C depth permits the same guarded reads as a null parent. A pending
 hook event or a suspended child requires ordinary execution.
 
+The stack borrowing the VM's host cache can remember the location of
+one integer registry reference. Under a storage ticket, `lua_rawgeti`
+checks the registry binding, table layout and block version before
+following the cached pointers. It reads the tag and payload on every
+lookup and verifies that the partition stayed stable. This lets a host
+replace a value with another of the same type without invalidating the
+location. Other stacks can read the registry independently.
+
 After a guarded host read completes, the VM can publish compact descriptions
 of the top two results for C API queries at indices `-1` and `-2`. The Lua
 stack keeps the values alive. A stack claim invalidates the descriptions

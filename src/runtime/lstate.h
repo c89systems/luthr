@@ -171,6 +171,15 @@ typedef struct LuaRegistryField {
   char name[LUA_REGISTRY_NAME_BYTES];
 } LuaRegistryField;
 
+typedef struct LuaRegistryReference {
+  lua_Integer key;
+  uint64_t binding, layout, block_version;
+  Table *table;
+  const struct LuaHashPart *part;
+  const Value *payload;
+  const lu_byte *tag;
+} LuaRegistryReference;
+
 typedef struct LuaPointerRead {
   uintptr_t table, key;
   const struct LuaTableWriter *writer;  /* stable for the lifetime of the VM */
@@ -689,6 +698,7 @@ typedef struct global_State {
   LuaAllocationCache host_allocation;
   void *host_permission;
   LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS];
+  LuaRegistryReference host_reference;
   LuaStringCache *host_strings;  /* idle weak entries, never a GC root */
   LuaAllocator allocator;
   size_t native_loop_bytes;  /* atomic budget for generated code and alignment */

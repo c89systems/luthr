@@ -1580,17 +1580,32 @@ l_sinline Table *localarray (lua_State *L, int idx, lua_Integer key,
 }
 
 
-LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
+static __attribute__((noinline)) int rawgetilocked (
+    lua_State *L, int idx, lua_Integer n) {
   LuaNativeRoot indexed;
+  Table *t;
+  lu_byte tag;
+  int result;
+  lua_lock(L);
+  t = gettable(L, idx, &indexed);
+  luaH_fastgeti(t, n, s2v(L->top.p), tag);
+  result = finishrawget(L, tag);
+  luaR_poproot(L, &indexed);
+  lua_unlock(L);
+  return result;
+}
+
+
+LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
   Table *t;
   lu_byte tag;
   int result;
   if (idx == LUA_REGISTRYINDEX && n > LUA_RIDX_LAST &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
-    TValue registry, value;
-    if (luaA_tryregistry(G(L), &registry) && ttistable(&registry) &&
-        luaH_readref(G(L), hvalue(&registry), n, &value)) {
+    TValue value;
+    if ((L->host_cache && luaH_cachedref(G(L), n, &value)) ||
+        luaH_readref(L, n, &value)) {
       setobj2s(L, L->top.p, &value);
       api_incr_top(L);
       result = ttype(&value);
@@ -1612,13 +1627,7 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
     }
     luaX_leavebounded(L);
   }
-  lua_lock(L);
-  t = gettable(L, idx, &indexed);
-  luaH_fastgeti(t, n, s2v(L->top.p), tag);
-  result = finishrawget(L, tag);
-  luaR_poproot(L, &indexed);
-  lua_unlock(L);
-  return result;
+  return rawgetilocked(L, idx, n);
 }
 
 

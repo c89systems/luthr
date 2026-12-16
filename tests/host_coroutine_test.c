@@ -326,6 +326,53 @@ static void check_resumes(lua_State *L, int ref) {
   lua_pop(L, 1);
 }
 
+static void check_ref_value(lua_State *co, int ref, int expected) {
+  for (int i = 0; i < 2; ++i) {
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+    require(lua_isinteger(co, -1) && lua_tointeger(co, -1) == expected);
+    lua_pop(co, 1);
+  }
+}
+
+static void check_reference_changes(lua_State *L) {
+  int extra[128];
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(L, 42);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  check_ref_value(co, ref, 42);
+  /* Grow the directory around the reference, then replace its contents
+   * without changing the type. */
+  for (int i = 0; i < 128; ++i) {
+    lua_pushinteger(L, i);
+    extra[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+  }
+  lua_pushinteger(L, 73);
+  lua_rawseti(L, LUA_REGISTRYINDEX, ref);
+  lua_gc(L, LUA_GCCOLLECT);
+  check_ref_value(co, ref, 73);
+
+  lua_pushvalue(L, LUA_REGISTRYINDEX);
+  lua_newtable(L);
+  lua_pushinteger(L, 19);
+  lua_rawseti(L, -2, ref);
+  lua_replace(L, LUA_REGISTRYINDEX);
+  check_ref_value(co, ref, 19);
+  lua_replace(L, LUA_REGISTRYINDEX);
+  check_ref_value(co, ref, 73);
+
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_pushliteral(L, "replacement");
+  int next = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, next) == LUA_TSTRING);
+  require(!strcmp(lua_tostring(co, -1), "replacement"));
+  lua_pop(co, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, next);
+  for (int i = 0; i < 128; ++i)
+    luaL_unref(L, LUA_REGISTRYINDEX, extra[i]);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void check_reads(lua_State *L) {
   require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
                            "return function(k)\n"
@@ -578,6 +625,7 @@ int main(int argc, char **argv) {
   check_refill_failure();
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  check_reference_changes(L);
   check_storage(L);
   check_concurrent_creation(L);
   check_sparse_keys(L);

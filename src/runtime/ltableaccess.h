@@ -410,7 +410,31 @@ LUAI_FUNC void luaH_notifypart (lua_State *, const LuaPartNotice *);
 LUAI_FUNC int luaH_absentshort (Table *, TString *);
 LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);
 LUAI_FUNC int luaH_probeindex (global_State *, Table *, lua_Integer, TValue *);
-LUAI_FUNC int luaH_readref (global_State *, Table *, lua_Integer, TValue *);
+
+/* The host borrower has exclusive use of this hint. The storage ticket
+** retains a matching registry and its blocks through the read. Array
+** growth preserves published slots. Same-type writes need not advance
+** a version, so always read the current value from the slot. */
+l_sinline int luaH_cachedref (global_State *g, lua_Integer key, TValue *value) {
+  const LuaRegistryReference *hint = &g->host_reference;
+  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
+  if (hint->key == key && hint->binding == binding &&
+      luaH_samelayout(hint->table, hint->layout)) {
+    const LuaHashPart *part = hint->part;
+    uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+    if (revision & 1) return 0;
+    if (__atomic_load_n(&part->block_version, __ATOMIC_ACQUIRE) ==
+        hint->block_version) {
+      luaH_readvalue(g, hint->payload, hint->tag, value, 0);
+      return luaH_samelayout(hint->table, hint->layout) &&
+             __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) == revision &&
+             !isempty(value);
+    }
+  }
+  return 0;
+}
+
+LUAI_FUNC int luaH_readref (lua_State *, lua_Integer, TValue *);
 LUAI_FUNC int luaH_tryref (lua_State *, Table *, const TValue *, LuaPartNotice *);
 LUAI_FUNC int luaH_tryunref (lua_State *, Table *, int, LuaPartNotice *);
 LUAI_FUNC void luaH_waitpart (lua_State *, LuaHashPart *);
