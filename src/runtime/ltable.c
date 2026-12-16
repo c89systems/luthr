@@ -6331,7 +6331,6 @@ l_sinline int __attribute__((always_inline)) readshortimage (
                           borrow, NULL);
 }
 
-#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__)
 /* Admission retains the node allocation while this reader samples a short
 ** collision chain. A payload published into an empty slot is ordered by
 ** the value tag. Acquiring each sampled component ensures a reader that
@@ -6361,7 +6360,36 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
   }
   return 0;
 }
-#endif
+
+/* A userdata metatable often serves as its own __index table. Validate both
+** reads against the same flat image and the receiver's binding. Neither a
+** node address nor a method survives the lookup as a cached assumption. */
+int luaH_readselfmethod (lua_State *L, Udata *object, TString *key,
+                         TValue *result) {
+  uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
+  Table *mt;
+  uint64_t layout;
+  Node *nodes;
+  TValue index, method;
+  if ((version & 1) || !strisinterned(key)) return 0;
+  mt = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
+  if (mt == NULL) return 0;
+  layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
+  if ((layout & LUA_TABLE_SPLIT_VALUES) || !availableread(L, mt, layout))
+    return 0;
+  nodes = __atomic_load_n(&mt->node, __ATOMIC_ACQUIRE);
+  if (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))
+    return 0;
+  if (!readflatshort(mt, nodes, G(L)->tmname[TM_INDEX], layout, &index) ||
+      !ttistable(&index) || gcvalue(&index) != obj2gco(mt) ||
+      !readflatshort(mt, nodes, key, layout, &method) || !ttislcf(&method) ||
+      __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) != version)
+    return 0;
+  /* The metatable is already retained by the receiver. Only return a
+  ** noncollectable value, including during concurrent marking. */
+  setobj(L, result, &method);
+  return 1;
+}
 
 l_sinline LUA_ARM_INLINE int readshortslot (global_State *g, lua_State *L, Table *table,
                              TString *key, TValue *result, lu_byte *tag,

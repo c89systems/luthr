@@ -289,13 +289,17 @@ static int getself (lua_State *L, StkId dst, StkId receiver,
   lu_byte tag;
   if (ttistable(object)) table = hvalue(object);
   else {
-    if (!ttisfulluserdata(object) || luaC_tracing(L) ||
+    if (!ttisfulluserdata(object)) return 0;
+    if (luaH_readselfmethod(L, uvalue(object), tsvalue(key), &method))
+      goto found;
+    if (luaC_tracing(L) ||
         !luaA_readobjectfield(L, object, G(L)->tmname[TM_INDEX], &index) ||
         !ttistable(&index)) return 0;
     table = hvalue(&index);
   }
   if (!luaH_trygetshortstr(L, table, tsvalue(key), &method, &tag) ||
-      luaV_needsindex(tag) || !checktag(&method, LUA_VLCF)) return 0;
+      luaV_needsindex(tag) || !ttislcf(&method)) return 0;
+ found:
   setobj2s(L, dst + 1, object);
   setobj2s(L, dst, &method);
   return 1;

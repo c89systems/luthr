@@ -1647,7 +1647,7 @@ static void check_native_methods(lua_State *L) {
   lua_setfield(L, -2, "step");
   require(luaSC_init(L, &scheduler, &config) == 0);
 
-  for (int mode = 0; mode < 3; mode++) {
+  for (int mode = 0; mode < 4; mode++) {
     LuaScheduledTask task = {0};
     lua_State *child = lua_newthread(L);
     int status, results;
@@ -1656,6 +1656,15 @@ static void check_native_methods(lua_State *L) {
       lua_pushcfunction(L, method_lookup);
       lua_setfield(L, -2, "__index");
       lua_pop(L, 1);
+    } else if (mode == 3) {
+      /* Replace both the binding and the method, then let first_method
+       * redirect __index to a different table during the compiled loop. */
+      lua_newtable(L);
+      luaQ_pushmanaged(L, first_method, 0);
+      lua_setfield(L, -2, "step");
+      lua_pushvalue(L, -1);
+      lua_setfield(L, -2, "__index");
+      require(lua_setmetatable(L, 2));
     }
     method_calls = 0;
     lua_pushvalue(L, 1);
@@ -1666,7 +1675,8 @@ static void check_native_methods(lua_State *L) {
     luaSC_wait(&task);
     require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
     require(status == LUA_OK && results == 1 && method_calls == 600);
-    require(lua_tointeger(L, -1) == (mode == 0 ? 1800 - 257 : 1800));
+    require(lua_tointeger(L, -1) ==
+            (mode == 0 || mode == 3 ? 1800 - 257 : 1800));
     require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
     lua_pop(L, 1);
   }
@@ -2191,7 +2201,14 @@ static int consume_loop_results(lua_State *L) {
   return 2;
 }
 
-static void check_native_results(lua_State *L) {
+static void push_loop_callback(lua_State *L, lua_CFunction fn, int managed) {
+  if (managed)
+    luaQ_pushmanaged(L, fn, 0);
+  else
+    lua_pushcfunction(L, fn);
+}
+
+static void check_loop_results(lua_State *L, int managed) {
   static const int widths[] = {0, 1, 3, LUA_MINSTACK + 5};
   static const lua_Integer series = 600 * 601 / 2;
   const LClosure *loop;
@@ -2217,7 +2234,7 @@ static void check_native_results(lua_State *L) {
       lua_Integer expected = series + 1200 * width;
       result_calls = 0;
       lua_pushvalue(L, 1);
-      lua_pushcfunction(L, produce_loop_results);
+      push_loop_callback(L, produce_loop_results, managed);
       if (consumer == 1) {
         require(luaL_dostring(L, "return function(i,...) "
                                  "local n = select('#',...) "
@@ -2234,7 +2251,7 @@ static void check_native_results(lua_State *L) {
         lua_pushnil(L);
         expected = series + (width >= 2 ? 1200 : 0);
       } else {
-        lua_pushcfunction(L, consume_loop_results);
+        push_loop_callback(L, consume_loop_results, managed);
       }
       lua_pushboolean(L, consumer != 3);
       lua_pushinteger(L, width);
@@ -2248,8 +2265,8 @@ static void check_native_results(lua_State *L) {
   child = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, child, 1);
-  lua_pushcfunction(child, produce_loop_results);
-  lua_pushcfunction(child, consume_loop_results);
+  push_loop_callback(child, produce_loop_results, managed);
+  push_loop_callback(child, consume_loop_results, managed);
   lua_pushboolean(child, 1);
   lua_pushinteger(child, -2);
   result_calls = 0;
@@ -2269,12 +2286,18 @@ static void check_native_results(lua_State *L) {
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
   lua_pushvalue(L, -1);
-  lua_pushcfunction(L, produce_loop_results);
+  push_loop_callback(L, produce_loop_results, managed);
   result_calls = 0;
   require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
   require(result_calls == 401 && lua_isstring(L, -1));
   require(strstr(lua_tostring(L, -1), "native result rejected") != NULL);
   require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+}
+
+static void check_native_results(lua_State *L) {
+  check_loop_results(L, 0);
+  lua_settop(L, 0);
+  check_loop_results(L, 1);
 }
 
 static int produce_native_string(lua_State *L) {
@@ -2338,6 +2361,18 @@ static void check_native_string_pages(lua_State *L, int scheduled) {
   lua_settop(L, sink - 1);
   if (scheduled)
     require(luaSC_destroy(L, &scheduler) == 0);
+}
+
+static int install_loop_hook(lua_State *L) {
+  require(luaL_checkinteger(L, 1) == (lua_Integer)++field_calls);
+  if (field_calls == 257) {
+    lua_Debug caller;
+    require(lua_getstack(L, 1, &caller));
+    require(lua_getinfo(L, "l", &caller) && caller.currentline == 3);
+    require(lua_checkstack(L, 2048));
+    lua_sethook(L, count_field_instructions, LUA_MASKCOUNT, 1);
+  }
+  return 0;
 }
 
 static void check_native_calls(lua_State *L) {
@@ -2411,6 +2446,20 @@ static void check_native_calls(lua_State *L) {
     require(lua_pcall(L, 2, 0, 0) == LUA_OK);
     require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   }
+
+  require(luaL_dostring(L, "return function(call)\n"
+                           "for i=1,700 do\n"
+                           "  call(i)\n"
+                           "end end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  luaQ_pushmanaged(L, install_loop_hook, 0);
+  field_ticks = field_calls = 0;
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  lua_sethook(L, NULL, 0, 0);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE &&
+          field_calls == 700 && field_ticks != 0);
 }
 
 static void check_lua_calls(lua_State *L) {

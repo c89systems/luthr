@@ -1533,6 +1533,31 @@ static int tryloopyield (LuaLoopFrame *frame, StkId func, StkId top,
   return -1;
 }
 
+/* An attached loop already owns the VM stack. Publish the exact CALL site
+** before entering a managed builtin, which can park, relocate the stack or
+** unwind. Once the call returns, a side exit must resume after it. */
+static int tryloopmanaged (LuaLoopFrame *frame, StkId func, StkId top,
+                           const Instruction *at) {
+  lua_State *L = frame->thread;
+  CallInfo *caller = frame->call;
+  if (frame->detached != NULL || gethookmask(L) || caller->u.l.trap ||
+      L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) ||
+      caller->u.l.captures != 0 || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      luaD_nativeposition() <= luaD_nativelimit(luaX_context(L))) return 0;
+  --L->poll_remaining;
+  caller->u.l.rootpc = at;
+  caller->u.l.savedpc = at + 1;
+  L->top.p = top;
+  precallmanaged(L, func, GETARG_C(*at));
+  lua_assert(L->ci == caller);
+  frame->base = caller->func.p + 1;
+  if (gethookmask(L) || caller->u.l.trap || caller->u.l.captures != 0 ||
+      L->policy != NULL || luaTK_hasstops(L) || L->task_nursery_pending)
+    return -1;
+  clearloopregisters(L, caller);
+  return 1;
+}
+
 luaAT_entry(, int, luaD_tryloopcall,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
@@ -1542,6 +1567,7 @@ luaAT_entry(, int, luaD_tryloopcall,
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL &&
              GETARG_B(*at) != 0 && GETARG_C(*at) == 1);
   if (ttisLclosure(s2v(func))) return tryloopclosure(frame, func, top, at);
+  if (checktag(s2v(func), LUA_VMCF)) return tryloopmanaged(frame, func, top, at);
   if (!checktag(s2v(func), LUA_VLCF)) {
     if (checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_YIELD)
       return tryloopyield(frame, func, top, at);
@@ -1595,6 +1621,7 @@ luaAT_entry(, int, luaD_tryloopresults,
     --L->poll_remaining;
     return 1;
   }
+  if (checktag(s2v(func), LUA_VMCF)) return tryloopmanaged(frame, func, top, at);
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;

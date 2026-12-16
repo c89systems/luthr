@@ -19,10 +19,10 @@ luaAT_entry(__attribute__((noinline)), int, luaJ_readloopmethod,
             (lua_State *L, StkId dst, const TValue *receiver, const TValue *key),
             (L, dst, receiver, key)) {
   TValue index, method;
-  if (!ttisfulluserdata(receiver) ||
-      !luaA_readobjectfield(L, receiver, G(L)->tmname[TM_INDEX], &index) ||
-      !getfield(L, &method, &index, key) ||
-      !checktag(&method, LUA_VLCF)) return 0;
+  if (!ttisfulluserdata(receiver)) return 0;
+  if (!luaH_readselfmethod(L, uvalue(receiver), tsvalue(key), &method) &&
+      (!luaA_readobjectfield(L, receiver, G(L)->tmname[TM_INDEX], &index) ||
+       !getfield(L, &method, &index, key) || !ttislcf(&method))) return 0;
   setobj2s(L, dst + 1, receiver);
   setobj2s(L, dst, &method);
   return 1;
