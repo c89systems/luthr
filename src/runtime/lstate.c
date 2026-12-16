@@ -487,6 +487,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->errorJmp = NULL;
   L->hook = NULL;
   L->hookmask = 0;
+  L->hook_reset = 0;
   L->basehookcount = 0;
   L->allowhook = 1;
   L->hookcount = 0;
@@ -787,7 +788,7 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
   if (getbasehookcount(thread) != count || gethook(thread) != NULL ||
       gethookmask(thread) != 0)
     lua_sethook(thread, NULL, 0, count);
-  else if (__atomic_load_n(&thread->hookcount, __ATOMIC_SEQ_CST) != cast_uint(count))
+  else if (thread->hookcount != cast_uint(count))
     resethookcount(thread);
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);

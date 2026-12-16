@@ -1773,6 +1773,26 @@ static int __attribute__((noinline)) trystringrangecall (
 #define haslocalcaptures(ci) \
   (VM_CAPTURE && (ci)->u.l.captures != 0)
 
+/* Poll the asynchronous mask at every traced instruction. A pure count
+** interval needs no debugger entry until its last instruction. */
+l_sinline int traceinstruction (lua_State *L, CallInfo *ci, const Instruction *pc) {
+  int mask = gethookmask(L);
+  int due = 0;
+  /* A poll can refresh the trap before vararg setup initializes the frame. */
+  if (GET_OPCODE(*pc) == OP_VARARGPREP) return 0;
+  if (!(mask & (LUA_MASKLINE | LUA_MASKCOUNT))) {
+    ci->u.l.trap = 0;
+    return 0;
+  }
+  ci->u.l.savedpc = pc + 1;
+  if (mask & LUA_MASKCOUNT) {
+    L->hookcount = luaG_hookremaining(L) - 1u;
+    due = L->hookcount == 0;
+  }
+  if (due || (mask & LUA_MASKLINE)) luaG_tracehook(L, mask, due);
+  return 1;
+}
+
 /* fetch an instruction and prepare its execution */
 #define vmfetch()	{ \
   ip = NULL; \
@@ -1789,7 +1809,7 @@ static int __attribute__((noinline)) trystringrangecall (
   } \
   if (l_unlikely(trap)) {  /* stack reallocation or hooks? */ \
     ci->u.l.rootpc = NULL; \
-    trap = luaG_traceexec(L, pc);  /* handle hooks */ \
+    trap = traceinstruction(L, ci, pc);  /* handle hooks */ \
     updatebase(ci);  /* correct stack */ \
   } \
   ip = pc; \

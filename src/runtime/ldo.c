@@ -2042,7 +2042,7 @@ static void resume (lua_State *L, void *ud) {
     L->status = LUA_OK;  /* mark that it is running (again) */
     luaD_checknativestack(L);
     if (isLua(ci)) {  /* yielded inside a hook? */
-      /* undo increment made by 'luaG_traceexec': instruction was not
+      /* undo the instruction fetch increment: instruction was not
          executed yet */
       lua_assert(ci->callstatus & CIST_HOOKYIELD);
       ci->u.l.savedpc--;
@@ -2308,13 +2308,11 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
  commit:
   if (gethookmask(L) != mask) return 0;
   if (mask != 0) {
-    /* Never cross a hook event. A concurrent reset must win or cause
-    ** ordinary dispatch with no charge for the discarded probe. */
-    unsigned old = __atomic_load_n(&L->hookcount, __ATOMIC_SEQ_CST);
-    if (old <= ticks ||
-        !__atomic_compare_exchange_n(&L->hookcount, &old, old - ticks, 0,
-                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-      return 0;
+    /* A later reset stays pending. Never cross an event or charge for
+    ** a discarded probe. */
+    unsigned old = luaG_hookremaining(L);
+    if (old <= ticks || gethookmask(L) != mask) return 0;
+    L->hookcount = old - ticks;
   }
   luaX_invalidatearguments(&L->stack_gate);
   int results = wanted == LUA_MULTRET ? cast_int(count) : wanted;

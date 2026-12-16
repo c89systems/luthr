@@ -109,6 +109,7 @@ static int getcurrentline (CallInfo *ci) {
 _Static_assert(__atomic_always_lock_free(sizeof(lua_Hook), 0),
                "hook pointers must be lock-free");
 _Static_assert(__atomic_always_lock_free(sizeof(int), 0) &&
+               __atomic_always_lock_free(sizeof(lu_byte), 0) &&
                __atomic_always_lock_free(sizeof(unsigned), 0) &&
                __atomic_always_lock_free(sizeof(l_signalT), 0),
                "hook counters and masks must be lock-free");
@@ -121,12 +122,12 @@ LUA_API void lua_sethook (lua_State *L, lua_Hook func, int mask, int count) {
     mask = 0;
     func = NULL;
   }
-  /* Publish the fields before the mask. Only that final store needs to
-  ** order the configuration against the dispatcher's mask poll. */
+  /* The mask publishes the configuration to dispatch. An already active
+  ** count hook can also observe the reset directly, even for the same mask. */
   __atomic_store_n(&L->hook, func, __ATOMIC_RELEASE);
   __atomic_store_n(&L->basehookcount, count, __ATOMIC_RELEASE);
-  __atomic_store_n(&L->hookcount, cast_uint(getbasehookcount(L)), __ATOMIC_RELEASE);
-  __atomic_store_n(&L->hookmask, cast_byte(mask), __ATOMIC_SEQ_CST);
+  __atomic_store_n(&L->hook_reset, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&L->hookmask, cast_byte(mask), __ATOMIC_RELEASE);
 }
 
 
@@ -953,8 +954,7 @@ int luaG_tracecall (lua_State *L) {
 
 
 /*
-** Traces the execution of a Lua function. Called before the execution
-** of each opcode, when debug is on. 'L->oldpc' stores the last
+** Deliver a count event or check the current line. 'L->oldpc' stores the last
 ** instruction traced, to detect line changes. When entering a new
 ** function, 'npci' will be zero and will test as a new line whatever
 ** the value of 'oldpc'.  Some exceptional conditions may return to
@@ -964,30 +964,15 @@ int luaG_tracecall (lua_State *L) {
 ** This function is not "Protected" when called, so it should correct
 ** 'L->top.p' before calling anything that can run the GC.
 */
-int luaG_traceexec (lua_State *L, const Instruction *pc) {
+void luaG_tracehook (lua_State *L, int mask, int counthook) {
   CallInfo *ci = L->ci;
-  lu_byte mask = cast_byte(gethookmask(L));
+  const Instruction *pc = ci->u.l.savedpc;
   const Proto *p = ci_func(ci)->p;
-  int counthook;
-  /* A VM poll can refresh the trap before vararg setup. As at ordinary
-  ** entry, defer hooks until that setup has initialized the activation. */
-  if (GET_OPCODE(*pc) == OP_VARARGPREP)
-    return 0;
-  if (!(mask & (LUA_MASKLINE | LUA_MASKCOUNT))) {  /* no hooks? */
-    ci->u.l.trap = 0;  /* don't need to stop again */
-    return 0;  /* turn off 'trap' */
-  }
-  pc++;  /* reference is always next instruction */
-  ci->u.l.savedpc = pc;  /* save 'pc' */
-  counthook = (mask & LUA_MASKCOUNT) &&
-    (__atomic_fetch_sub(&L->hookcount, 1u, __ATOMIC_SEQ_CST) == 1u);
   if (counthook)
-    resethookcount(L);  /* reset count */
-  else if (!(mask & LUA_MASKLINE))
-    return 1;  /* no line hook and count != 0; nothing to be done now */
+    resethookcount(L);
   if (ci->callstatus & CIST_HOOKYIELD) {  /* hook yielded last time? */
     ci->callstatus &= ~CIST_HOOKYIELD;  /* erase mark */
-    return 1;  /* do not call hook again (VM yielded, so it did not move) */
+    return;  /* do not call hook again (VM yielded, so it did not move) */
   }
   if (!luaP_isIT(*(ci->u.l.savedpc - 1)))  /* top not being used? */
     L->top.p = ci->top.p;  /* correct top */
@@ -1005,11 +990,14 @@ int luaG_traceexec (lua_State *L, const Instruction *pc) {
     L->oldpc = npci;  /* 'pc' of last call to line hook */
   }
   if (L->status == LUA_YIELD) {  /* did hook yield? */
-    if (counthook)
-      __atomic_store_n(&L->hookcount, 1u, __ATOMIC_SEQ_CST);
+    if (counthook) {
+      /* A yielding hook may have installed a new interval. Replay this
+      ** instruction before counting down that interval. */
+      luaG_hookremaining(L);
+      L->hookcount = 1u;
+    }
     ci->callstatus |= CIST_HOOKYIELD;  /* mark that it yielded */
     luaD_throw(L, LUA_YIELD);
   }
-  return 1;  /* keep 'trap' on */
 }
 

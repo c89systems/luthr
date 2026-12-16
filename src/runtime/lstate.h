@@ -441,6 +441,7 @@ struct lua_State {
   lu_byte allowhook;
   TStatus status;
   lu_byte gc_check_pending;  /* allocation pending a safepoint check */
+  lu_byte hook_reset;  /* asynchronous request to reload the count interval */
   StackPointer top;  /* first free slot in the stack */
   struct global_State *l_G;
   CallInfo *ci;  /* call info for current function */
@@ -458,7 +459,7 @@ struct lua_State {
   size_t call_bytes;
   struct LuaCallBlock *call_blocks;  /* newest block first */
   int basehookcount;
-  unsigned hookcount;
+  unsigned hookcount;  /* remaining instructions, owned by the stack */
   l_signalT hookmask;
   struct {  /* info about transferred values (for call/return hooks) */
     int ftransfer;  /* offset of first value transferred */

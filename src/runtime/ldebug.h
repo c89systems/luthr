@@ -22,9 +22,18 @@
 #define gethookmask(L) __atomic_load_n(&(L)->hookmask, __ATOMIC_SEQ_CST)
 #define getbasehookcount(L) \
   __atomic_load_n(&(L)->basehookcount, __ATOMIC_SEQ_CST)
-#define resethookcount(L) \
-  __atomic_store_n(&(L)->hookcount, cast_uint(getbasehookcount(L)), \
-                   __ATOMIC_SEQ_CST)
+#define resethookcount(L) ((L)->hookcount = cast_uint(getbasehookcount(L)))
+
+/* Only the executing stack spends instructions. Take the reset before
+** reading the interval so a concurrent setter either supplies this count
+** or leaves a request for the next instruction. */
+l_sinline unsigned luaG_hookremaining (lua_State *L) {
+  if (l_unlikely(__atomic_load_n(&L->hook_reset, __ATOMIC_ACQUIRE))) {
+    __atomic_exchange_n(&L->hook_reset, 0, __ATOMIC_ACQUIRE);
+    resethookcount(L);
+  }
+  return L->hookcount;
+}
 
 /*
 ** mark for entries in 'lineinfo' array that has absolute information in
@@ -78,7 +87,7 @@ LUAI_FUNC l_noret luaG_runerror (lua_State *L, const char *fmt, ...);
 LUAI_FUNC const char *luaG_addinfo (lua_State *L, const char *msg,
                                                   TString *src, int line);
 LUAI_FUNC l_noret luaG_errormsg (lua_State *L);
-LUAI_FUNC int luaG_traceexec (lua_State *L, const Instruction *pc);
+LUAI_FUNC void luaG_tracehook (lua_State *L, int mask, int counthook);
 LUAI_FUNC int luaG_tracecall (lua_State *L);
 
 

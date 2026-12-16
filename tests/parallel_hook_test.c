@@ -343,6 +343,73 @@ static int first_lua_hooks(struct fixture *fixture) {
   return failed;
 }
 
+static void call_counter_target(lua_State *state) {
+  lua_pushvalue(state, -1);
+  if (lua_pcall(state, 0, 1, 0) != LUA_OK || lua_tointeger(state, -1) != 42)
+    abort();
+  lua_pop(state, 1);
+}
+
+static void *reset_interval(void *user) {
+  struct fixture *fixture = user;
+  for (int i = 0; i < 32; ++i) {
+    rendezvous(&fixture->managed);
+    lua_sethook(fixture->actors[0].state, hook_a, LUA_MASKCOUNT,
+                (int)fixture->steps + 1);
+    rendezvous(&fixture->managed);
+  }
+  return NULL;
+}
+
+static void reset_and_yield(lua_State *state, lua_Debug *record) {
+  if (record->event != LUA_HOOKCOUNT)
+    abort();
+  lua_sethook(state, hook_b, LUA_MASKCOUNT, (int)active_fixture->steps - 1);
+  (void)lua_yield(state, 0);
+}
+
+static void check_count_reset(struct fixture *fixture, lua_State *state) {
+  pthread_t setter;
+  int results;
+  if (luaL_dostring(state, "return function() local x=21; return x+x end") !=
+      LUA_OK)
+    abort();
+  unsigned before = fixture->calls[0];
+  lua_sethook(state, hook_a, LUA_MASKCOUNT, 1);
+  call_counter_target(state);
+  fixture->steps = fixture->calls[0] - before;
+  if (fixture->steps < 3)
+    abort();
+
+  /* Even an identical installation on a different carrier starts a full
+   * interval. Only the call without a reset should reach the next event. */
+  before = fixture->calls[0];
+  check(pthread_create(&setter, NULL, reset_interval, fixture));
+  for (int i = 0; i < 32; ++i) {
+    rendezvous(&fixture->managed);
+    rendezvous(&fixture->managed);
+    call_counter_target(state);
+    if (fixture->calls[0] != before)
+      abort();
+  }
+  check(pthread_join(setter, NULL));
+  call_counter_target(state);
+  if (fixture->calls[0] != before + 1)
+    abort();
+
+  /* Replaying the interrupted instruction must leave the replacement
+   * interval intact. Its first event belongs on the last instruction. */
+  lua_sethook(state, reset_and_yield, LUA_MASKCOUNT, 1);
+  if (lua_resume(state, NULL, 0, &results) != LUA_YIELD || results != 0 ||
+      fixture->calls[1] != 0)
+    abort();
+  if (lua_resume(state, NULL, 0, &results) != LUA_OK || results != 1 ||
+      lua_tointeger(state, -1) != 42 || fixture->calls[1] != 1)
+    abort();
+  lua_sethook(state, NULL, 0, 0);
+  lua_pop(state, 1);
+}
+
 static void *run_counts(void *user) {
   static const int counts[] = {0, -1, INT_MIN, 17};
   struct fixture *fixture = user;
@@ -374,6 +441,7 @@ static void *run_counts(void *user) {
   lua_sethook(parent, NULL, LUA_MASKCOUNT, 1);
   if (lua_gethook(parent) != NULL || lua_gethookmask(parent) != 0)
     abort();
+  check_count_reset(fixture, parent);
   return NULL;
 }
 

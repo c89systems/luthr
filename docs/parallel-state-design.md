@@ -200,6 +200,13 @@ The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
 their original instruction locations for hooks, errors, and fallback.
 
+The executing coroutine owns its remaining instruction count. A hook
+installation publishes the interval and a reset request, even when the
+mask and interval are unchanged. The interpreter checks for a reset before
+decrementing the count. It enters the debugger when the count expires or
+line tracking is enabled. A guarded read may charge a batch only when
+every instruction precedes the next hook event.
+
 On x86_64 Linux the JIT emits machine code for eligible loops and callback
 bodies. Linux AArch64 emits native code for eligible call bodies and call loops
 and batches guarded numeric loops through the portable executor. ARMhf uses

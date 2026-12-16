@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Instruction hooks keep their countdown on the executing coroutine.
+  Other threads and signal handlers can request a new interval without
+  modifying the live countdown.
 - The main stack publishes inline host coroutines without locking the
   participant list. Scanners enroll pending coroutines in batches.
 - Sweep workers detach idle, unreachable host stacks during the batch
