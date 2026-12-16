@@ -3332,11 +3332,20 @@ static int stack_identity(lua_State *L) {
   return 1;
 }
 
+static int swap_hook_count(lua_State *L) {
+  int previous = lua_gethookcount(L);
+  require(lua_gethook(L) == NULL && lua_gethookmask(L) == 0);
+  lua_sethook(L, NULL, 0, (int)luaL_checkinteger(L, 1));
+  lua_pushinteger(L, previous);
+  return 1;
+}
+
 static void private_spawn_cache(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
   lua_gc(f->main, LUA_GCSTOP); /* exclude address recycling by the allocator */
   managed(f->main, "private_key", stack_identity);
+  managed(f->main, "swap_count", swap_hook_count);
   lua_pushcfunction(f->main, stack_identity);
   lua_setglobal(f->main, "native_key");
   submit(f, 0,
@@ -3352,6 +3361,15 @@ static void private_spawn_cache(struct fixture *f) {
          "  return count "
          "end "
          "local private = run(private_key) "
+         /* A cached child inherits the new parent's disabled hook count.
+          * Its own changes must not affect its parent or its next use. */
+         "local function change() c:send(swap_count(37)) end "
+         "for i=1,64 do "
+         "  local count = i%2 == 0 and 37 or i "
+         "  swap_count(count) "
+         "  coroutine.spawn(change) "
+         "  assert(c:recv() == count and swap_count(0) == count) "
+         "end "
          "assert(run(native_key) == 64) "
          "return private",
          0);

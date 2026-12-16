@@ -821,15 +821,16 @@ l_sinline int managedCfunction (const TValue *function) {
          (ttisCclosure(function) && clCvalue(function)->managed);
 }
 
-static int __attribute__((noinline)) callCwithscope (lua_State *L, StkId func,
+l_sinline __attribute__((always_inline)) int callbody (lua_State *L, StkId func,
                          unsigned status, lua_CFunction f, int managed) {
   int n;  /* number of returns */
   LuaCallScope call;
   CallInfo *ci;
   ptrdiff_t function;
-  function = savestack(L, func);
+  /* Only foreign admission may park before the frame is built. */
+  if (!managed) function = savestack(L, func);
   luaQ_begincall(L, managed, &call);
-  func = restorestack(L, function);
+  if (!managed) func = restorestack(L, function);
   checkstackp(L, LUA_MINSTACK, func);  /* ensure minimum stack size */
   L->ci = ci = prepCallInfo(L, func, status | CIST_C,
                                L->top.p + LUA_MINSTACK);
@@ -844,6 +845,14 @@ static int __attribute__((noinline)) callCwithscope (lua_State *L, StkId func,
   lua_assert(L->ci == ci);
   UNUSED(ci);
   return n;
+}
+
+/* Specialize the scope transitions, keeping the scope off the native
+** stack of calls that can enter through an existing frame. */
+static int __attribute__((noinline)) callCwithscope (lua_State *L, StkId func,
+                         unsigned status, lua_CFunction f, int managed) {
+  if (managed) return callbody(L, func, status, f, 1);
+  return callbody(L, func, status, f, 0);
 }
 
 /* The builtin yield has no native body to unwind. Keep its CallInfo so

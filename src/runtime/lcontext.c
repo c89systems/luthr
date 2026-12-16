@@ -4,7 +4,6 @@
 #include "lcontext.h"
 #include <errno.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(LUA_USE_VALGRIND)
@@ -108,19 +107,26 @@ int luaCT_create(LuaFiber *fiber, LuaFiberStack stack, void (*entry)(void *),
   }
   /* A mapping can outlive several tasks. Each entry starts with its own
    * registers, native-stack metadata and sanitizer identity. */
-  memset(fiber, 0, sizeof(*fiber));
+  fiber->context = (LuaContext){0};
+  fiber->caller = NULL;
+  fiber->native = (NativeStackContext){0};
+  fiber->execution = (LuaExecution){0};
+  fiber->valgrind_stack = 0;
   fiber->stack = stack;
   fiber->entry = entry;
   fiber->argument = argument;
   fiber->native.limit = (uintptr_t)stack.base + 32768U;
   fiber->native.execution = &fiber->execution;
 #if defined(LUA_USE_VALGRIND)
-  VALGRIND_MAKE_MEM_UNDEFINED(stack.base, stack.size);
-  fiber->valgrind_stack =
-      VALGRIND_STACK_REGISTER(stack.base, stack.base + stack.size);
+  if (RUNNING_ON_VALGRIND) {
+    VALGRIND_MAKE_MEM_UNDEFINED(stack.base, stack.size);
+    fiber->valgrind_stack =
+        VALGRIND_STACK_REGISTER(stack.base, stack.base + stack.size);
+  }
 #endif
 #if defined(__SANITIZE_THREAD__)
   fiber->sanitizer_context = __tsan_create_fiber(0);
+  fiber->sanitizer_caller = NULL;
 #endif
 #if defined(__x86_64__)
   uintptr_t *start = (uintptr_t *)(stack.base + stack.size - 16U);
@@ -153,8 +159,10 @@ LuaFiberStack luaCT_release(LuaFiber *fiber) {
       fiber->native.warning_scopes != NULL)
     abort();
 #if defined(LUA_USE_VALGRIND)
-  VALGRIND_STACK_DEREGISTER(fiber->valgrind_stack);
-  VALGRIND_MAKE_MEM_NOACCESS(stack.base, stack.size);
+  if (RUNNING_ON_VALGRIND) {
+    VALGRIND_STACK_DEREGISTER(fiber->valgrind_stack);
+    VALGRIND_MAKE_MEM_NOACCESS(stack.base, stack.size);
+  }
 #endif
 #if defined(__SANITIZE_THREAD__)
   __tsan_destroy_fiber(fiber->sanitizer_context);

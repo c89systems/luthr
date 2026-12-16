@@ -794,7 +794,7 @@ LuaWorldScope luaW_suspendapi (void) {
   if (context->api_region != NULL) {
     lua_State *L = context->api_region->state;
     lua_assert(L->native_depth != 0);
-    scope = luaW_suspend(L);
+    if (luaW_ownsheap(L)) scope = luaW_suspend(L);
     scope.api_region = context->api_region;
     context->api_region = NULL;
     luaX_unlockstate(L);
@@ -806,7 +806,9 @@ void luaW_restoreapi (LuaWorldScope scope) {
   if (scope.api_region != NULL) {
     lua_State *L = scope.api_region->state;
     luaX_lockstate(L);
-    luaW_restore(L, scope, L->native_depth);
+    lua_assert(L->native_depth != 0);
+    if (scope.heap != 0 || scope.collection != 0 || luaW_ownsheap(L))
+      luaW_restore(L, scope, L->native_depth);
     luaX_context(L)->api_region = scope.api_region;
   }
 }

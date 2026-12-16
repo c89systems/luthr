@@ -690,12 +690,19 @@ lua_State *luaE_spawnthread (lua_State *L, int entries, int linger,
 /* The caller holds a reservation on a private, completed stack. Preserve
 ** its GC bookkeeping, and start a fresh invocation with the main extraspace. */
 void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
+  int count = getbasehookcount(L);
   resetCI(thread);
   thread->nCcalls = 0;
   thread->oldpc = 0;
   thread->allowhook = 1;
   thread->poll_remaining = 1024;
-  lua_sethook(thread, NULL, 0, getbasehookcount(L));
+  /* The private thread is reserved and has no active hook. Most spawns
+  ** inherit the same disabled hook and count as the previous invocation. */
+  if (getbasehookcount(thread) != count || gethook(thread) != NULL ||
+      gethookmask(thread) != 0)
+    lua_sethook(thread, NULL, 0, count);
+  else if (__atomic_load_n(&thread->hookcount, __ATOMIC_SEQ_CST) != cast_uint(count))
+    resethookcount(thread);
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
   copyentries(L, thread, entries);

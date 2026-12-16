@@ -95,14 +95,16 @@ struct LuaScheduledTask {
 struct LuaCarrier {
   LuaScheduler *scheduler;
   pthread_t thread;
+  /* Group the cursor with its own saved context to avoid sharing a
+  ** cache line with the next carrier's dispatch state. */
+  int standby;
+  unsigned index, cursor;
   LuaContext context;
   NativeStackContext collector_context;  /* this carrier's OS stack bounds */
   LuaScheduledTask *reserved;  /* atomic; unrelated work must not enter C here */
   pthread_cond_t changed;
   LuaCarrier *idle_next;  /* scheduler mutex; unselected sleepers only */
   LuaCarrier **idle_link;
-  int standby;
-  unsigned index, cursor;
 };
 
 enum {

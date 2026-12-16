@@ -291,11 +291,8 @@ int luaB_cocreate (lua_State *L) {
   return 1;
 }
 
-static int cospawn (lua_State *L) {
-  LuaNativeRoot anchor;
-  lua_State *child;
-  LuaWorldScope scope;
-  int status, count, linger = 0;
+static int spawnoptions (lua_State *L) {
+  int linger = 0;
   if (lua_istable(L, 1)) {
     int type;
     lua_pushliteral(L, "linger");
@@ -315,7 +312,20 @@ static int cospawn (lua_State *L) {
     lua_remove(L, 1);
   }
   else luaL_checktype(L, 1, LUA_TFUNCTION);
+  return linger;
+}
+
+static int cospawn (lua_State *L) {
+  LuaNativeRoot anchor;
+  lua_State *child;
+  LuaWorldScope scope;
+  int status, count, linger = 0;
   lua_lock(L);
+  if (L->top.p <= L->ci->func.p + 1 || !ttisfunction(s2v(L->ci->func.p + 1))) {
+    lua_unlock(L);
+    linger = spawnoptions(L);
+    lua_lock(L);
+  }
   count = cast_int(L->top.p - (L->ci->func.p + 1));
   api_checkpop(L, count);
   luaR_pushroot(L, &anchor);

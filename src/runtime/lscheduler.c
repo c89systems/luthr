@@ -242,13 +242,17 @@ static LuaScheduledTask *preferretained (LuaScheduledTask *first,
   return canbypass(first) ? best : first;
 }
 
-static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
-                                      LuaCarrier *carrier, int local) {
-  LuaScheduledTask *task = slot->head, *tail = slot->tail;
-  int stopped = luaW_stopped(&carrier->scheduler->global->world);
+/* Finish nested work and resource handoffs while their stacks are hot.
+** Thieves take older branches. A pinned, native or stopped head keeps
+** its place, as does a peer whose dispatch or time limit has expired. */
+l_sinline LuaScheduledTask *recentwork (LuaExecutionSlot *slot,
+                                        LuaCarrier *carrier, int stopped) {
+  LuaScheduledTask *first = slot->head, *tail = slot->tail;
+  if (slot->count < 2 || slot->recent_turns >= RECENT_BURST ||
+      slot->continuation != NULL || slot->retained != 0) return NULL;
   /* A yielding peer at the back must not force a FIFO drain of every
   ** older branch. Look behind a bounded number of ordinary yields. */
-  if (local && tail != NULL) {
+  if (tail->reason == SC_READY) {
     unsigned n = RETAINED_QUEUE_LOOKAHEAD;
     while (tail->previous != NULL && n-- != 0 && tail->reason == SC_READY &&
            !tail->native_pending &&
@@ -256,30 +260,37 @@ static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
            !__atomic_load_n(&tail->root.stop_requested, __ATOMIC_ACQUIRE))
       tail = tail->previous;
   }
-  /* Finish nested work and resource handoffs while their stacks are hot.
-  ** Thieves take older branches. Force a FIFO turn even when fresh children
-  ** keep arriving. Pinned and native heads keep their place. */
-  if (local && task != tail && slot->count > 1 && slot->recent_turns < RECENT_BURST &&
-      slot->continuation == NULL && slot->retained == 0 &&
-      (tail->reason == SC_CHILD || tail->reason == SC_RESOURCE ||
-       tail->reason == SC_PRODUCER) &&
-      !task->native_pending &&
+  if (first == tail || (tail->reason != SC_CHILD &&
+      tail->reason != SC_RESOURCE && tail->reason != SC_PRODUCER) ||
+      first->native_pending ||
+      __atomic_load_n(&first->affinity, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&first->root.stop_requested, __ATOMIC_ACQUIRE) ||
+      (stopped && tail->reason != SC_RESOURCE))
+    return NULL;
+  /* Only ordinary yields carry a writer preference. For these other
+  ** turns an unpinned task needs no routing check on a regular carrier. */
+  if ((tail->native_pending || carrier->standby ||
+       __atomic_load_n(&tail->affinity, __ATOMIC_ACQUIRE) != NULL) &&
+      !runnableon(tail, carrier, stopped))
+    return NULL;
+  if (!canbypass(first)) return NULL;
+  slot->recent_turns++;
+  tail->turn = tail->reason == SC_PRODUCER && tail->root.detached
+             ? TURN_PRODUCER : TURN_NORMAL;
+  return tail;
+}
+
+static __attribute__((noinline)) LuaScheduledTask *firstwork (
+    LuaExecutionSlot *slot, LuaCarrier *carrier, int stopped, int local) {
+  LuaScheduledTask *task = slot->head;
+  while (task != NULL && !runnableon(task, carrier, stopped)) task = task->next;
+  if (task == NULL) return NULL;
+  if (slot->retained != 0 && task->next != NULL &&
+      task->reason != SC_RESOURCE &&
       __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
-      !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE) &&
-      runnableon(tail, carrier, stopped) && canbypass(task)) {
-    task = tail;
-    slot->recent_turns++;
-  }
-  else {
-    while (task != NULL && !runnableon(task, carrier, stopped)) task = task->next;
-    if (task == NULL) return NULL;
-    if (slot->retained != 0 && task->next != NULL &&
-        task->reason != SC_RESOURCE &&
-        __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) == NULL &&
-        !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))
-      task = preferretained(task, carrier, stopped);
-    slot->recent_turns = 0;
-  }
+      !__atomic_load_n(&task->root.stop_requested, __ATOMIC_ACQUIRE))
+    task = preferretained(task, carrier, stopped);
+  slot->recent_turns = 0;
   if (slot->continuation == task) {
     slot->continuation = NULL;
     task->turn = TURN_CONTINUATION;
@@ -294,6 +305,15 @@ static LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
              slot->count >= SPAWN_BATCH)))
     task->turn = TURN_PRODUCER;
   else task->turn = TURN_NORMAL;
+  return task;
+}
+
+l_sinline LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
+                                         LuaCarrier *carrier, int local) {
+  int stopped = luaW_stopped(&carrier->scheduler->global->world);
+  LuaScheduledTask *task = local ? recentwork(slot, carrier, stopped) : NULL;
+  if (task == NULL) task = firstwork(slot, carrier, stopped, local);
+  if (task == NULL) return NULL;
   slot->count--;
   slot->retained -= retainedwork(task);
   if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
@@ -1651,6 +1671,7 @@ static void taskentry (void *argument) {
 static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
                              LuaExecutionSlot *slot, unsigned index) {
   LuaScheduler *s = carrier->scheduler;
+  unsigned cursor = index + 1 == s->config.slots ? 0 : index + 1;
   if (task->native_pending)
     __atomic_fetch_sub(&s->native_runnable, 1, __ATOMIC_RELEASE);
   if (__atomic_fetch_sub(&s->slots[task->home].runnable, 1, __ATOMIC_SEQ_CST) == 1)
@@ -1660,7 +1681,7 @@ static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
   task->slice_deadline = 0;
   task->ready_deadline = 0;
   task->home = index;
-  carrier->cursor = (index + 1) % s->config.slots;
+  if (carrier->cursor != cursor) carrier->cursor = cursor;
 }
 
 static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {

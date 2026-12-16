@@ -377,11 +377,17 @@ static void waitregistered (lua_State *L, pthread_mutex_t *mutex,
     if (depth != 0 && execution->managed_leave != NULL)
       execution->managed_leave(execution);
     execution->wait(execution, mutex, waiter);
-    luaQ_entermanaged(L, execution);
-    if (depth == 0)
-      luaQ_leavemanaged(execution);  /* An opaque native resource needs no VM permit. */
-    else
-      execution->managed_depth = depth;
+    /* A scheduler dispatch already granted the slot. A withdrawn call
+    ** reenters the VM only after retiring its resource wait. */
+    if (depth != 0 || execution->scheduler == NULL ||
+        execution->allocation_cache == NULL || execution->native_depth != 0 ||
+        execution->pin_depth != 0) {
+      luaQ_entermanaged(L, execution);
+      if (depth == 0)
+        luaQ_leavemanaged(execution);  /* An opaque wait needs no VM permit. */
+      else
+        execution->managed_depth = depth;
+    }
     luaX_checksync(pthread_mutex_lock(mutex));
   }
   else {
