@@ -7,7 +7,8 @@ DEFAULT_TARGET := x86_64-linux-gnu
 INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
-CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale benchmark-skynet,$(MAKECMDGOALS)),release,debug)
+DEMO_BENCHMARKS := benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-suite
+CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
@@ -20,7 +21,7 @@ INCLUDEDIR ?= $(or $(includedir),include)
 DATADIR ?= $(or $(datadir),$(datarootdir),share)
 PREFIX ?= $(prefix)
 export PREFIX DESTDIR BINDIR LIBDIR INCLUDEDIR DATADIR
-TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale benchmark-skynet
+TEST_TARGETS := unit test memcheck racecheck benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS)
 ifneq ($(filter $(TEST_TARGETS),$(MAKECMDGOALS)),)
 ifneq ($(BUILD_TESTING),ON)
 $(error $(filter $(TEST_TARGETS),$(MAKECMDGOALS)) requires BUILD_TESTING=ON)
@@ -51,7 +52,7 @@ RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
 .PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install stage-install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
-.PHONY: benchmark-scale benchmark-skynet
+.PHONY: benchmark-scale $(DEMO_BENCHMARKS)
 help:
 	@printf '%s\n' \
 	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
@@ -71,6 +72,11 @@ help:
 	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
 	  'make benchmark-scale: Lua slots, task and coroutine population, and blocking thread capacity' \
 	  'make benchmark-skynet: recursive task and channel benchmark (native Linux)' \
+	  'make benchmark-big: many-to-many actor messaging (native Linux)' \
+	  'make benchmark-thread-ring: single-token handoffs (native Linux)' \
+	  'make benchmark-ping-pong: two-task round trips (native Linux)' \
+	  'make benchmark-suite: run all four demos serially (native Linux)' \
+	  '  BENCH_RUNTIMES="luthr go dotnet rust python3" BENCH_SLOTS="1 2" BENCH_SAMPLES=3' \
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
 	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \
 	  'LIFECYCLE_SCRIPTS_DIR selects the activated lifecycle skill scripts.' \
@@ -114,8 +120,8 @@ benchmark-gc: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_gc --parallel "$(JOBS)"
 benchmark-scale: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_scale --parallel "$(JOBS)"
-benchmark-skynet: configure
-	cmake --build "$(BUILD_DIR)" --target benchmark_skynet --parallel "$(JOBS)"
+$(DEMO_BENCHMARKS): configure
+	cmake --build "$(BUILD_DIR)" --target $(subst -,_,$@) --parallel "$(JOBS)"
 memcheck: build
 	ctest --test-dir "$(BUILD_DIR)" -T MemCheck -L memcheck --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 racecheck:

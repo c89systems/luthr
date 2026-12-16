@@ -1,5 +1,6 @@
 # Skynet
 
+See the [shared comparison settings](../README.md) for suite-wide options.
 Run from the checkout on native Linux. Start with a small tree and compare
 one and two CPUs on the same host.
 

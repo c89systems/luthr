@@ -1,37 +1,14 @@
 """Skynet on one asyncio event loop within the runner's CPU mask."""
 
 import asyncio
-from collections import deque
 import os
+from pathlib import Path
 import sys
 from time import perf_counter_ns
 
 
-class Rendezvous:
-    """Zero-capacity channel with many senders and a single receiver."""
-
-    __slots__ = ("receiver", "senders")
-
-    def __init__(self):
-        self.receiver = None
-        self.senders = deque()
-
-    async def send(self, value):
-        if self.receiver is not None:
-            receiver, self.receiver = self.receiver, None
-            receiver.set_result(value)
-            return
-        accepted = asyncio.get_running_loop().create_future()
-        self.senders.append((value, accepted))
-        await accepted
-
-    async def recv(self):
-        if self.senders:
-            value, accepted = self.senders.popleft()
-            accepted.set_result(None)
-            return value
-        self.receiver = asyncio.get_running_loop().create_future()
-        return await self.receiver
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from common.python3.rendezvous import Rendezvous
 
 
 async def node(group, parent, first, size, width):
