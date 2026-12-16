@@ -1,0 +1,13 @@
+runtime	slots	completed	attempted	median_ms
+go	1	3	3	515.604069
+luthr	1	3	3	660.493347
+rust	1	3	3	552.031353
+go	2	3	3	353.403919
+luthr	2	3	3	393.495896
+rust	2	3	3	453.602264
+go	4	3	3	235.383400
+luthr	4	3	3	193.660550
+rust	4	3	3	263.041867
+go	6	3	3	192.917801
+luthr	6	3	3	129.080232
+rust	6	3	3	192.249262

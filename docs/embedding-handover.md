@@ -1,5 +1,27 @@
 # Luthr embedding performance handover · 2026-12-16
 
+## Native Linux follow-up
+
+The [native results](../demo/results/2026-12-16-native/README.md) cover
+automatic sizing (`c6e8113`), coroutine storage, allocation and GC
+(`72dfc89`), and channel handoff and scheduling (`d0d0d94`). All seven
+demos ran unchanged from one to twelve slots. Hardware counters worked.
+The new runtime improved every serial embedding median over `6077974`.
+**Lua 5.5.1 still wins all 20.** Some p99s regressed.
+
+Start further comparisons from `d0d0d94`. Keep the fresh lifecycle and
+the shared-state controls separate. The [service profiles](../demo/results/2026-12-16-native/service.tsv)
+point to coroutine creation, registry traffic and eager argument construction.
+Revoking biased stack ownership at first foreign entry did not pay off.
+With twelve readers, independent VMs reached 12.01 million lookups/s
+against 3.13 million for separate registrations on a shared VM. The
+[wider run](../demo/results/2026-12-16-native/wide/summary.tsv) also shows
+the drop in shared throughput from one to two readers.
+
+## Original guest handover
+
+The following instructions record the starting point before the move.
+
 **Paused for a move from a Proxmox guest to physical hardware.**
 Continue on `feature/skynet-and-metropolis`. Steps 1 and 2 have landed.
 Step 3 improved all 20 serial embedding comparisons against the starting

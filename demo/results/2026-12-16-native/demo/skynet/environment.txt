@@ -1,0 +1,26 @@
+Linux 7.3.0-11-generic x86_64
+model name	: AMD Ryzen 5 7600 6-Core Processor
+max_map_count=1048576
+warmup_leaves=1000 timeout_s=180
+d0d0d94e0607d7bbbd583d50f18bf9ebfd74a85d
+aea4c0fca0da10766a1ebd1ecfc6456582b71f657372e58be037bdcfae26b054  build/release/luthr
+a188c5cd7ff6c8f4818e0b07a0afcae86be3534c1b63ba1b305ed1d41f05caa4  build/release/tests/e2e/compat_fixture.so
+d115fd83e9e287577c493c4685056557dfd2150b291927c2f829e000db24a8ef  common/run.sh
+6c92e267c7475366b7107b98cd21658316e71fff0e8b5bf8b6a58c0673629343  common/build.sh
+3218aaaadb3d017b7b927a19491725f77470be188bd0462bbfd5a68aa16eb8b3  common/summary.awk
+df2720bcb8d334a492918c4baef3c5b8535687c0a444a987c3c5723882a5c789  common/python3/rendezvous.py
+69dfeeb9d0188cc163f4431c5956af6155a8212264c6551a3c3ed3f82fc97129  go.mod
+1e7ac16996797273211284746cbee7c3b241eb763dbc680b3b18498f9c70a8ac  skynet/go/main.go
+47d9ff19e9efe4154da80fd2a62ef48aca61e3a54a1c9b9b14b078c583c07cc1  skynet/dotnet/Program.cs
+76475d84167cb0df7201466b760de6b1e82a70af7b07d5a259e8be3a9b48a7f6  skynet/dotnet/Skynet.csproj
+d2b14f02a88332b867a47b1e97ac0902e00d3158782e5c98d092f83d51369a67  skynet/rust/Cargo.toml
+214bd8707c51eb8bfc3130c579ea2f41f1874ee049fbe0f800e59db107138ad7  skynet/rust/Cargo.lock
+aad63dcf8c6a10e563d013caa5ffe1dccfc2f46e4331779c288d168b51cf6f8f  skynet/rust/src/main.rs
+72ec9fc9698c10f138bd1ef1df8f004ec111015f445a97fb21478a231f627dd4  skynet/luthr/skynet.lua
+7b1bebc977f428de55379929169a4f6d5b147841c59e6c3147d42c4a62bfbaa3  skynet/python3/skynet.py
+3920677426b3575efdeec909fe6bea83a58141a304572de0a5f546700dc9993e  skynet/run.sh
+bde883965659d0a6d4067f2dcd774193e72eb46ac8be2263cb977993fe591f49  build/release/libluthr.so.0
+Luthr 0.0.0 Copyright (C) 2026 C89 Systems AB
+Lua 5.5.1 Copyright (C) 1994-2026 Lua.org, PUC-Rio
+go version go1.27.4 linux/amd64
+rustc 1.100.1 (20ddd0171 2026-11-25)

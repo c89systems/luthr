@@ -1,0 +1,11 @@
+runtime	slots	completed	attempted	median_ms
+dotnet	1	1	1	1690.715500
+go	1	1	1	543.895748
+luthr	1	1	1	677.759129
+python3	1	1	1	11714.451353
+rust	1	1	1	573.715918
+dotnet	12	1	1	593.229500
+go	12	1	1	172.253014
+luthr	12	1	1	110.295587
+python3	12	1	1	11817.562195
+rust	12	1	1	138.764082
