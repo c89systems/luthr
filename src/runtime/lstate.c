@@ -44,6 +44,7 @@
 #include "lprocess.h"
 #include "lscheduler.h"
 #include "lspawn.h"
+#include "lstackapi.h"
 #include "lstate.h"
 #include "ltablestorage.h"
 #include "lstring.h"
@@ -320,8 +321,9 @@ static void stack_init (lua_State *L1, lua_State *L, int entries) {
   int size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
                                             : luaD_initialstack(L, entries);
   /* initialize stack array */
-  L1->stack.p = cast(StkId, luaM_allocstack(L,
-    (size + EXTRA_STACK) * sizeof(StackValue), 1));
+  if (!L1->inline_stack)
+    L1->stack.p = cast(StkId, luaM_allocstack(L,
+      (size + EXTRA_STACK) * sizeof(StackValue), 1));
   if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
   L1->tbclist.p = L1->stack.p;
   for (i = 0; i < size + EXTRA_STACK; i++)
@@ -342,7 +344,8 @@ static void freestack (lua_State *owner, lua_State *L) {
   while (L->call_blocks != NULL) freecallblock(owner, L);
   lua_assert(L->call_bytes == 0);
   /* free stack */
-  luaM_freearray(owner, L->stack.p, cast_sizet(stacksize(L) + EXTRA_STACK));
+  if (!luaE_inlinestack(L, L->stack.p))
+    luaM_freearray(owner, L->stack.p, cast_sizet(stacksize(L) + EXTRA_STACK));
 }
 
 
@@ -454,6 +457,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->allocation.global = g;
   L->allocation.thread = L;
   L->host_cache = 0;
+  L->inline_stack = 0;
   L->strcache = NULL;
   L->require_slot = 0;
   L->preload_slot = 0;
@@ -489,7 +493,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->hookmask = 0;
   L->basehookcount = 0;
   L->allowhook = 1;
-  resethookcount(L);
+  L->hookcount = 0;
   L->openupval = NULL;
   L->status = LUA_OK;
   L->errfunc = 0;
@@ -500,9 +504,13 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
 }
 
 
+static size_t threadbytes (lua_State *L) {
+  return L->inline_stack ? sizeof(LuaHostThread) : sizeof(LX);
+}
+
 lu_mem luaE_threadsize (lua_State *L) {
-  lu_mem sz = cast(lu_mem, sizeof(LX)) + L->call_bytes + luaC_taskrootbytes(L);
-  if (L->stack.p != NULL)
+  lu_mem sz = cast(lu_mem, threadbytes(L)) + L->call_bytes + luaC_taskrootbytes(L);
+  if (L->stack.p != NULL && !luaE_inlinestack(L, L->stack.p))
     sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
   if (L->strcache != NULL) sz += sizeof(*L->strcache);
   if (L->allocation.userdata != NULL) sz += sizeof(*L->allocation.userdata);
@@ -597,7 +605,7 @@ static void copyentries (lua_State *L, lua_State *thread, int entries) {
 static void buildthread (lua_State *L, void *context) {
   NewThread *build = cast(NewThread *, context);
   lua_State *thread = build->thread;
-  if (build->entries == 0) luaW_register(thread);
+  if (build->entries == 0 && !thread->inline_stack) luaW_register(thread);
   if (thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
@@ -607,7 +615,14 @@ static void buildthread (lua_State *L, void *context) {
     /* Only the interpreter thread should consume its private interrupt. */
     if (interrupt != NULL && hook == interrupt->hook)
       hook = NULL;
-    lua_sethook(thread, hook, gethookmask(L), getbasehookcount(L));
+    if (thread->inline_stack) {  /* still private, no asynchronous observers */
+      int mask = gethookmask(L);
+      thread->hookmask = hook == NULL ? 0 : cast_byte(mask);
+      thread->hook = mask == 0 ? NULL : hook;
+      thread->basehookcount = getbasehookcount(L);
+      thread->hookcount = cast_uint(thread->basehookcount);
+    }
+    else lua_sethook(thread, hook, gethookmask(L), getbasehookcount(L));
   }
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
@@ -615,7 +630,7 @@ static void buildthread (lua_State *L, void *context) {
   stack_init(thread, L, build->entries);
   copyentries(L, thread, build->entries);
   if (build->entries == 0 && !thread->participation.collector &&
-      thread->strcache == NULL && luaX_execution(L) == NULL) {
+      thread->strcache == NULL && (thread->inline_stack || luaX_execution(L) == NULL)) {
     global_State *g = G(L);
     void *idle = NULL;
     /* A native coroutine can outlive its creating carrier. Lend the
@@ -756,10 +771,78 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
   copyentries(L, thread, entries);
 }
 
+#if defined(LUA_PRIVATE_SPAWN) && !defined(HARDMEMTESTS) && !defined(HARDSTACKTESTS)
+#define LUA_HOST_STACK
+
+/* Complete the infallible part of construction before exposing a gate.
+** The parent remains admitted or holds a bounded claim throughout. With
+** no user initialization and no second allocation there is no safepoint
+** between taking the block and publishing the new stack. */
+static lua_State *hostthread (lua_State *L, int bounded) {
+  global_State *g = G(L);
+  LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
+  lua_State *thread;
+  NewThread build;
+  if (storage == NULL) return NULL;
+  thread = &storage->body.l;
+  setmarked(thread, luaC_newmark(g));
+  thread->tt = LUA_VTHREAD;
+  thread->next = NULL;
+  preinit_thread(thread, g, 0);
+  thread->inline_stack = 1;
+  thread->stack.p = storage->stack;
+  build.thread = thread;
+  build.entries = 0;
+  buildthread(L, &build);
+  if (bounded) luaW_enroll(thread);
+  else luaW_register(thread);
+  luaC_publishobjects(L, obj2gco(thread), obj2gco(thread));
+  setthvalue2s(L, L->top.p, thread);
+  api_incr_top(L);
+  return thread;
+}
+
+static lua_State *tryhostthread (lua_State *L) {
+  NativeStackContext *context = luaE_getnativestackcontext();
+  lua_State *thread = NULL;
+  if (context->execution != NULL || context->api_region != NULL ||
+      luaX_contextpolicy(context) != NULL ||
+      luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL ||
+      !luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                               LUA_WORLD_ARM_TRACE)) return NULL;
+  /* An existing publisher can extend its chain without taking a shard
+  ** lock. Never wait for enrollment while holding a short stack claim. */
+  if (L->ci == &L->base_ci && L->policy == NULL && !L->reclaiming &&
+      !L->native_depth && !L->world_depth &&
+      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
+      !luaC_needassist(L) && !luaC_cyclepressure(L) &&
+      (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
+                         : !luaC_needstep(L)) &&
+      pthread_mutex_trylock(&G(L)->world.mutex) == 0) {
+    thread = hostthread(L, 1);
+    luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
+  }
+  luaX_leavebounded(L);
+  return thread;
+}
+#endif
+
 LUA_API lua_State *lua_newthread (lua_State *L) {
   lua_State *thread;
+#if defined(LUA_HOST_STACK)
+  if (L == mainthread(G(L)) && (thread = tryhostthread(L)) != NULL)
+    return thread;
+#endif
   lua_lock(L);
-  thread = luaE_newthread(L, 0, 0);
+  preparethread(L, 0);
+#if defined(LUA_HOST_STACK)
+  if (L == mainthread(G(L)) && L->ci == &L->base_ci && !L->native_depth &&
+      luaX_execution(L) == NULL && !luaW_iscollector(L))
+    thread = hostthread(L, 0);
+  else
+#endif
+    thread = NULL;
+  if (thread == NULL) thread = newthread(L, 0, 0, NULL);
   lua_unlock(L);
   return thread;
 }
@@ -770,7 +853,7 @@ void luaE_retirethread (lua_State *L, lua_State *thread) {
   lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
   for (block = thread->call_blocks; block != NULL; block = block->previous)
     luaM_retire_(L, block, callblockbytes(block->count));
-  if (thread->stack.p != NULL)
+  if (thread->stack.p != NULL && !luaE_inlinestack(thread, thread->stack.p))
     luaM_retirearray(L, thread->stack.p,
                      cast_sizet(stacksize(thread) + EXTRA_STACK));
   if (thread->strcache != NULL)
@@ -780,7 +863,7 @@ void luaE_retirethread (lua_State *L, lua_State *thread) {
                  sizeof(*thread->allocation.userdata));
   if (luaC_taskrootbytes(thread) != 0)
     luaM_retire_(L, luaC_taskrootallocation(thread), luaC_taskrootbytes(thread));
-  luaM_retire_(L, fromstate(thread), sizeof(LX));
+  luaM_retire_(L, fromstate(thread), threadbytes(thread));
 }
 
 void luaE_freethread (lua_State *L, lua_State *L1) {
@@ -802,7 +885,7 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
   }
   luaX_destroygate(&L1->stack_gate);
   lua_assert(L1->participation.previous == NULL);
-  luaM_free(L, l);
+  luaM_free_(L, l, threadbytes(L1));
 }
 
 

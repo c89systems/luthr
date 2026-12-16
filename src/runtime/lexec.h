@@ -40,7 +40,8 @@ typedef struct LuaWorldScope {
 } LuaWorldScope;
 #define LUA_ALLOC_TABLE_POOL 11  /* bare tables with page-local first cells */
 #define LUA_ALLOC_BINS (LUA_ALLOC_TABLE_POOL + 1)
-#define LUA_ALLOC_POOLS (2 * LUA_ALLOC_BINS)
+#define LUA_ALLOC_HOST_THREAD_POOL (2 * LUA_ALLOC_BINS)
+#define LUA_ALLOC_POOLS (LUA_ALLOC_HOST_THREAD_POOL + 1)
 /* Ordinary objects, call frames, coroutine records, stacks and array blocks. */
 #define LUA_ALLOC_THREAD_POOL LUA_ALLOC_POOLS
 #define LUA_ALLOC_STACK_POOL (LUA_ALLOC_THREAD_POOL + 1)

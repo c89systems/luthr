@@ -136,6 +136,8 @@ LUAI_FUNC void *luaM_resizecontrol (lua_State *L, void *block, size_t osize,
 /* Optional exact-size storage, without an emergency collection on failure. */
 LUAI_FUNC void *luaM_tryalloc (lua_State *L, size_t size);
 /* Bounded allocation from an admitted owner's enrolled page. */
+struct LuaHostThread;
+LUAI_FUNC struct LuaHostThread *luaM_tryhostthread (lua_State *L, int refill);
 LUAI_FUNC void *luaM_tryhostobject (lua_State *L, size_t size, int table);
 LUAI_FUNC void *luaM_trycachedobject (lua_State *L, size_t size);
 /* Bounded allocation for backing bytes, with no collector header. */

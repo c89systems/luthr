@@ -1568,6 +1568,28 @@ l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
   return block + 1;
 }
 
+/* Host threads retain their ordinary GC list links. Only the backing
+** allocation is pooled, including the first stack. A bounded request must
+** already own a local block and may neither refill nor drain returns. */
+LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
+  size_t size = sizeof(LuaHostThread);
+  unsigned pool = LUA_ALLOC_HOST_THREAD_POOL;
+  LuaAllocPage *page;
+  LuaAllocBlock *block;
+  lua_assert(L == mainthread(G(L)) && !L->host_cache);
+  if (refill) {
+    size_t width = sizeof(LuaAllocBlock);
+    unsigned bytes = cast_uint(((size + width - 1) / width) * width);
+    return cast(LuaHostThread *, allocatepooled(L, size, bytes, pool, 0));
+  }
+  page = L->allocation.pages[pool];
+  if (page == NULL || !luaMP_haslocal(page)) return NULL;
+  block = takeblock(page);
+  lua_assert(block != NULL);
+  accountowned(L, -cast(l_mem, size), 0, 1);
+  return cast(LuaHostThread *, block + 1);
+}
+
 /* The stack ticket retains this lease. Do not resolve a managed execution
 ** here: a gate owner may already be waiting for our ticket to drain. */
 void *luaM_tryhostobject (lua_State *L, size_t size, int table) {

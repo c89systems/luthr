@@ -517,6 +517,7 @@ struct lua_State {
   unsigned preload_slot;
   LuaRegistryBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   LuaAllocationCache allocation;
+  lu_byte inline_stack;  /* initial stack lives in the thread allocation */
   lu_byte host_cache;  /* owns the VM's reusable native allocation cache */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
   TString *task_string;  /* last private string, invalidated by local sweep */
@@ -558,6 +559,16 @@ typedef struct LX {
   lu_byte extra_[LUA_EXTRASPACE];
   lua_State l;
 } LX;
+
+typedef struct LuaHostThread {
+  LX body;
+  StackValue stack[BASIC_STACK_SIZE + EXTRA_STACK];
+} LuaHostThread;
+
+l_sinline int luaE_inlinestack (lua_State *L, StkId stack) {
+  return L->inline_stack &&
+    stack == cast(LuaHostThread *, cast_charp(L) - offsetof(LX, l))->stack;
+}
 
 
 /*

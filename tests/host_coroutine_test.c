@@ -179,11 +179,79 @@ static void check_reads(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
+static void *fail_once(void *ud, void *ptr, size_t old, size_t size) {
+  int *fail = ud;
+  if (*fail && !ptr && size) {
+    *fail = 0;
+    return NULL;
+  }
+  return luaL_alloc(NULL, ptr, old, size);
+}
+
+static void check_refill_failure(void) {
+  int fail = 0;
+  lua_State *L = lua_newstate(fail_once, &fail, 0);
+  require(L != NULL);
+  lua_gc(L, LUA_GCSTOP);
+  fail = 1;
+  lua_State *co = lua_newthread(L);
+  require(!fail && co == lua_tothread(L, -1));
+  lua_pushcfunction(co, identity);
+  lua_pushinteger(co, 42);
+  int n;
+  require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+  require(lua_tointeger(co, 1) == 42);
+  lua_close(L);
+}
+
+static void check_storage(lua_State *L) {
+  unsigned char saved[LUA_EXTRASPACE];
+  memcpy(saved, lua_getextraspace(L), sizeof(saved));
+  lua_createtable(L, 256, 0);
+  for (int i = 1; i <= 256; ++i) {
+    memset(lua_getextraspace(L), i, sizeof(saved));
+    lua_sethook(L, observe, LUA_MASKCOUNT, 500 + i);
+    lua_State *co = lua_newthread(L);
+    lua_sethook(L, NULL, 0, 0);
+    require(lua_gethook(co) == observe && lua_gethookcount(co) == 500 + i);
+    require(lua_gethookmask(co) == LUA_MASKCOUNT);
+    require(lua_status(co) == LUA_OK && lua_gettop(co) == 0);
+    require(
+        !memcmp(lua_getextraspace(L), lua_getextraspace(co), sizeof(saved)));
+    lua_sethook(co, NULL, 0, 0);
+    lua_pushinteger(co, i);
+    if (i % 3 == 0) {
+      require(lua_checkstack(co, 500));
+      require(lua_checkstack(co, 4096));
+    }
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TTHREAD);
+    lua_rawseti(L, -2, i);
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    if (i % 32 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+  }
+  memcpy(lua_getextraspace(L), saved, sizeof(saved));
+  /* The table remains the only root after each registry reference is freed. */
+  for (int i = 1; i <= 256; ++i) {
+    require(lua_rawgeti(L, -1, i) == LUA_TTHREAD);
+    lua_State *co = lua_tothread(L, -1);
+    require(lua_gettop(co) == 1 && lua_tointeger(co, 1) == i);
+    require(*(unsigned char *)lua_getextraspace(co) == (unsigned char)i);
+    require(lua_closethread(co, NULL) == LUA_OK && lua_gettop(co) == 0);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
+  check_refill_failure();
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  check_storage(L);
   check_reads(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
