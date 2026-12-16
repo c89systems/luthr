@@ -232,6 +232,66 @@ static void check_results(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
+static void check_reused_arguments(lua_State *L) {
+  lua_State *first = lua_newthread(L);
+  lua_State *second = lua_newthread(L);
+  for (int i = 0; i < 128; i++) {
+    lua_State *a = i % 2 ? first : second;
+    lua_State *b = i % 2 ? second : first;
+    int n;
+    lua_pushcfunction(a, identity);
+    lua_newtable(a);
+    *(int *)lua_newuserdatauv(a, sizeof(int), 0) = i;
+    lua_rawseti(a, -2, 0);
+    /* A second stack can allocate and finish while a still owns its
+     * arguments. Keep both sets of results alive across collection. */
+    lua_pushcfunction(b, identity);
+    *(int *)lua_newuserdatauv(b, sizeof(int), 0) = ~i;
+    require(lua_resume(b, L, 1, &n) == LUA_OK && n == 1);
+    require(lua_resume(a, L, 1, &n) == LUA_OK && n == 1);
+    if (i % 8 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+    require(lua_rawgeti(a, 1, 0) == LUA_TUSERDATA);
+    require(*(int *)lua_touserdata(a, -1) == i);
+    require(*(int *)lua_touserdata(b, -1) == ~i);
+    lua_pop(a, 2);
+    lua_pop(b, 1);
+  }
+  lua_pop(L, 2);
+}
+
+static void interrupt_read(lua_State *co, lua_Debug *ar) {
+  require(ar->event == LUA_HOOKCOUNT);
+  lua_sethook(co, NULL, 0, 0);
+  (void)lua_yield(co, 0);
+}
+
+static void check_resumes(lua_State *L, int ref) {
+  lua_State *co = lua_newthread(L);
+  int top = lua_gettop(L);
+  for (int i = 0; i < 64; ++i) {
+    int interrupt = i % 4 == 2, n;
+    const char *key = i % 2 ? "two" : "one";
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+    lua_pushstring(co, key);
+    lua_sethook(co, interrupt_read, LUA_MASKCOUNT, interrupt ? 1 : 10000);
+    int status = lua_resume(co, L, 1, &n);
+    if (interrupt) {
+      require(status == LUA_YIELD && n == 0);
+      lua_gc(L, LUA_GCCOLLECT);
+      status = lua_resume(co, L, 0, &n);
+    }
+    require(status == LUA_OK && n == 5 && lua_gettop(co) == 5);
+    require(lua_tointeger(co, 1) == (i % 2 ? 19 : 23));
+    require(lua_tointeger(co, 2) == 61 && lua_toboolean(co, 3));
+    require(!strcmp(lua_tostring(co, 4), "literal"));
+    require(!strcmp(lua_tostring(co, 5), key));
+    lua_pop(co, n);
+    require(lua_gettop(L) == top && lua_tothread(L, -1) == co);
+  }
+  lua_pop(L, 1);
+}
+
 static void check_reads(lua_State *L) {
   require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
                            "return function(k)\n"
@@ -243,6 +303,7 @@ static void check_reads(lua_State *L) {
     unsigned expected = run_reads(L, ref, i, 1);
     require(expected && run_reads(L, ref, i, 0) == expected);
   }
+  check_resumes(L, ref);
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
   /* On a miss, the metamethod must run exactly once and keep its error. */
   require(luaL_dostring(L, "local seen = 0\n"
@@ -420,6 +481,7 @@ int main(int argc, char **argv) {
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_storage(L);
   check_mixed_tables(L);
+  check_reused_arguments(L);
   check_reads(L);
   check_results(L);
   check_reentry(L);

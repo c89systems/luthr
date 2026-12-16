@@ -2357,8 +2357,10 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   l_uint32 calls = luaX_parentcalls(from);
   int status;
 #if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
-  if (from == NULL && luaD_tryreadcall(L, luaE_getnativestackcontext(),
-                                        nargs, LUA_MULTRET, nresults))
+  /* The read path commits a C depth of one. An idle parent supplies the
+  ** same starting depth as a host that omitted the parent. */
+  if (calls == 0 && luaD_tryreadcall(L, luaE_getnativestackcontext(),
+                                     nargs, LUA_MULTRET, nresults))
     return LUA_OK;
 #endif
   lua_lock(L);

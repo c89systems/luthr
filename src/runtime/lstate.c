@@ -601,6 +601,33 @@ static void copyentries (lua_State *L, lua_State *thread, int entries) {
   }
 }
 
+/* A native coroutine can outlive its creating carrier. Lend the cache
+** to the stack itself. Overlapping calls use private pages. */
+static void lendhostcache (lua_State *L) {
+  global_State *g = G(L);
+  void *idle = NULL;
+  lua_assert(!L->host_cache && L->strcache == NULL);
+  if (__atomic_compare_exchange_n(&g->host_permission, &idle, L, 0,
+                                  __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    __atomic_store_n(&L->host_cache, 1, __ATOMIC_RELAXED);
+    L->strcache = g->host_strings;
+    g->host_strings = NULL;
+  }
+}
+
+/* A completed coroutine may receive another function and arguments.
+** Reborrow on demand without replacing a private cache or interfering
+** with a suspended call, callback registration or managed activation. */
+void luaE_reborrowhostcache (lua_State *L) {
+  lua_assert(L->inline_stack && !L->host_cache);
+  if (L->strcache == NULL && L->ci == &L->base_ci &&
+      L->status == LUA_OK && !L->native_depth && !L->resume_active &&
+      !L->close_active && !L->reclaiming && L->errorJmp == NULL &&
+      L->task_owner == NULL && L->callback_owner == NULL && L->policy == NULL &&
+      luaX_execution(L) == NULL && !luaW_iscollector(L))
+    lendhostcache(L);
+}
+
 static void buildthread (lua_State *L, void *context) {
   NewThread *build = cast(NewThread *, context);
   lua_State *thread = build->thread;
@@ -630,19 +657,8 @@ static void buildthread (lua_State *L, void *context) {
   copyentries(L, thread, build->entries);
   /* Only a top-level host stack may borrow. A protected builder can
   ** be preparing a long-lived callback registration or scheduler task. */
-  if (thread->inline_stack && L->errorJmp == NULL) {
-    global_State *g = G(L);
-    void *idle = NULL;
-    /* A native coroutine can outlive its creating carrier. Lend the
-    ** cache to the stack itself, using the same nonblocking permission
-    ** protocol as a scheduler slot. Overlapping calls use private pages. */
-    if (__atomic_compare_exchange_n(&g->host_permission, &idle, thread, 0,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      __atomic_store_n(&thread->host_cache, 1, __ATOMIC_RELAXED);
-      thread->strcache = g->host_strings;
-      g->host_strings = NULL;
-    }
-  }
+  if (thread->inline_stack && L->errorJmp == NULL)
+    lendhostcache(thread);
 }
 
 /* The stack gate protects the borrower. A completed host call may still

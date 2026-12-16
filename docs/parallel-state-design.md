@@ -21,6 +21,11 @@ coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
 
+When a host passes a parent to `lua_resume`, the VM samples its C call
+depth and releases the parent before entering the child. A parent with
+zero C depth permits the same guarded reads as a null parent. A pending
+hook event or a suspended child requires ordinary execution.
+
 After a guarded host read completes, the VM can publish compact descriptions
 of the top two results for C API queries at indices `-1` and `-2`. The Lua
 stack keeps the values alive. A stack claim invalidates the descriptions
@@ -119,6 +124,12 @@ The main thread owns a page directory. Other coroutines use the current
 execution slot's cache or borrow the VM's host cache when available. They
 allocate a private directory on the first pooled allocation that needs one.
 Probing a cache or returning storage never creates a directory.
+
+An eligible host coroutine can borrow the VM's allocation and string caches
+again while preparing tables or userdata for another call. Each completed
+resume returns the loan. A yield releases the allocation pages and leaves
+the string cache with the suspended stack. Overlapping borrowers use private
+storage when the VM cache is busy.
 
 With a custom allocator the VM can retain up to two full, empty object
 pages for reuse between automatic cycles. These pages remain charged to

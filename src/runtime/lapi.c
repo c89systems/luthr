@@ -1710,6 +1710,7 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   }
 #endif
   lua_lock(L);
+  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
   if (asize == 0 && hsize == 0 && !isLua(L->ci) && L->task_owner != NULL &&
       L->native_depth != 0 && luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))
     asize = NATIVE_SMALL_ARRAY;
@@ -2479,6 +2480,7 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
     luaX_leavebounded(L);
   }
   lua_lock(L);
+  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
   api_check(L, 0 <= nuvalue && nuvalue < SHRT_MAX, "invalid value");
   u = luaS_newudata(L, size, cast(unsigned short, nuvalue));
   setuvalue(L, s2v(L->top.p), u);

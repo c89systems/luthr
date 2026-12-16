@@ -25,6 +25,8 @@
   distribute their active roots across the VM's task shards.
 - Native string pushes can reuse interned short strings when a host fills
   the same buffer with different keys.
+- Host coroutines can reuse allocation caches across successive resumes and
+  run guarded reads when the supplied parent has zero C call depth.
 - Channels can transfer scalar values directly to queued receivers and
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools

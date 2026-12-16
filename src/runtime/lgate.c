@@ -1154,6 +1154,13 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
 l_uint32 luaX_parentcalls (lua_State *from) {
   l_uint32 calls = 0;
   if (from != NULL) {
+    /* A resumer supplies only its C depth. Release its stack claim before
+    ** competing for the child, including when both use the same heap. */
+    if (luaX_tryobserve(from, 0)) {
+      calls = getCcalls(from);
+      luaX_leavebounded(from);
+      return calls;
+    }
     luaX_lockstate(from);
     calls = getCcalls(from);
     luaX_unlockstate(from);

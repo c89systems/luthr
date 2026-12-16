@@ -902,6 +902,7 @@ l_sinline l_mem luaP_debt (const global_State *g) {
 
 LUAI_FUNC void luaE_setdebt (global_State *g, l_mem debt);
 LUAI_FUNC void luaE_freethread (lua_State *L, lua_State *L1);
+LUAI_FUNC void luaE_reborrowhostcache (lua_State *L);
 LUAI_FUNC void luaE_returnhostcache (lua_State *L);
 LUAI_FUNC void luaE_returnhostpages (lua_State *L);
 LUAI_FUNC void luaE_retirethread (lua_State *L, lua_State *thread);
