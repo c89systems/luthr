@@ -817,8 +817,7 @@ static lua_State *hostthread (lua_State *L, int bounded) {
   build.thread = thread;
   build.entries = 0;
   buildthread(L, &build);
-  if (bounded) luaW_enroll(thread);
-  else luaW_register(thread);
+  luaW_publishhost(thread);
   luaC_publishobjects(L, obj2gco(thread), obj2gco(thread));
   setthvalue2s(L, L->top.p, thread);
   api_incr_top(L);
@@ -834,16 +833,14 @@ static lua_State *tryhostthread (lua_State *L) {
       !luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                LUA_WORLD_ARM_TRACE)) return NULL;
   /* An existing publisher can extend its chain without taking a shard
-  ** lock. Never wait for enrollment while holding a short stack claim. */
+  ** lock. Child publication cannot block on the world mutex. */
   if (L->ci == &L->base_ci && L->policy == NULL && !L->reclaiming &&
       !L->native_depth && !L->world_depth &&
       __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
       !luaC_needassist(L) && !luaC_cyclepressure(L) &&
       (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
-                         : !luaC_needstep(L)) &&
-      pthread_mutex_trylock(&G(L)->world.mutex) == 0) {
+                         : !luaC_needstep(L))) {
     thread = hostthread(L, 1);
-    luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
   }
   luaX_leavebounded(L);
   return thread;

@@ -164,7 +164,7 @@ static uint64_t minimum (LuaWorld *world, int collector_only,
 #if UINTPTR_MAX == UINT32_MAX
   lua_assert(collector_only || (luaW_control(world) & LUA_WORLD_STORAGE_CLOSED));
 #endif
-  for (participant = world->participants; participant != NULL;
+  for (participant = luaW_participants(world); participant != NULL;
        participant = participant->next) {
     if (collector_only) {
       uint64_t scan = __atomic_load_n(&participant->storage_scan,

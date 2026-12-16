@@ -335,7 +335,7 @@ static void joinfileprobes (lua_State *L, Udata *object) {
     LuaParticipation *part;
     int busy;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
-    for (part = world->participants; part != NULL; part = part->next)
+    for (part = luaW_participants(world); part != NULL; part = part->next)
       if (__atomic_load_n(&part->file_probe, __ATOMIC_ACQUIRE) == object) break;
     busy = part != NULL;
     luaX_checksync(pthread_mutex_unlock(&world->mutex));

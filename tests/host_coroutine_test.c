@@ -2,6 +2,7 @@
 #include <lua.h>
 #include <lualib.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -506,6 +507,45 @@ static void check_storage(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+/* Race first entry and registry publication with collections on a sibling.
+ * The parent keeps the collector and the current child rooted independently. */
+struct collection_run {
+  lua_State *collector;
+  unsigned started, finished;
+};
+
+static void *collect_children(void *data) {
+  struct collection_run *run = data;
+  __atomic_store_n(&run->started, 1, __ATOMIC_RELEASE);
+  do {
+    lua_gc(run->collector, LUA_GCCOLLECT);
+  } while (!__atomic_load_n(&run->finished, __ATOMIC_ACQUIRE));
+  return NULL;
+}
+
+static void check_concurrent_creation(lua_State *L) {
+  struct collection_run run = {lua_newthread(L), 0, 0};
+  pthread_t thread;
+  require(!pthread_create(&thread, NULL, collect_children, &run));
+  while (!__atomic_load_n(&run.started, __ATOMIC_ACQUIRE))
+    sched_yield();
+  for (int i = 0; i < 512; i++) {
+    lua_State *child = lua_newthread(L);
+    int n, ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_pushcfunction(child, identity);
+    *(int *)lua_newuserdatauv(child, sizeof(int), 0) = i;
+    require(lua_resume(child, L, 1, &n) == LUA_OK && n == 1);
+    require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TTHREAD);
+    require(lua_tothread(L, -1) == child);
+    require(*(int *)lua_touserdata(child, 1) == i);
+    lua_pop(L, 1);
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  }
+  __atomic_store_n(&run.finished, 1, __ATOMIC_RELEASE);
+  require(!pthread_join(thread, NULL));
+  lua_pop(L, 1);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
@@ -513,6 +553,7 @@ int main(int argc, char **argv) {
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_storage(L);
+  check_concurrent_creation(L);
   check_sparse_keys(L);
   check_mixed_tables(L);
   check_reused_arguments(L);

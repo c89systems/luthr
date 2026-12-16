@@ -63,6 +63,7 @@ typedef struct LuaWorld {
   struct LuaHeapWaiter *heap_head;
   struct LuaHeapWaiter **heap_tail;
   LuaParticipation *participants;
+  LuaParticipation *incoming;  /* main stack publishes, world.mutex drains */
   lua_State *reclaimers;  /* atomic head; list/work ownership uses mutex */
   uint64_t work_epoch;
   uint64_t arm_epoch;  /* atomic epoch published before the arm request */
@@ -130,6 +131,10 @@ l_sinline LUA_ARM_INLINE uint64_t luaW_epochat (const LuaWorld *world,
 LUAI_FUNC int luaW_init (struct global_State *g);
 LUAI_FUNC void luaW_destroy (struct global_State *g);
 LUAI_FUNC void luaW_register (lua_State *L);
+/* Only the main stack can publish a completed inline child this way. */
+LUAI_FUNC void luaW_publishhost (lua_State *L);
+/* Join completed publications before scanning under world.mutex. */
+LUAI_FUNC LuaParticipation *luaW_participants (LuaWorld *world);
 /* First entry holds an inactive reservation and world.mutex. */
 LUAI_FUNC void luaW_enroll (lua_State *L);
 /* The caller holds world.mutex and has retired the publisher link. */

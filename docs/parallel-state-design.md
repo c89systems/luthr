@@ -21,6 +21,14 @@ coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
 
+The main stack can construct a host coroutine with an inline stack and
+publish its participation record before returning the child. The main
+stack gate serializes these publications. Under the world mutex, a scanner
+takes the pending list as a batch and links it into the participant list.
+A stop request precedes the scan. After joining the main stack, the
+collector takes any children published during the stop before inspecting
+the quiescent heap.
+
 When a host passes a parent to `lua_resume`, the VM samples its C call
 depth and releases the parent before entering the child. A parent with
 zero C depth permits the same guarded reads as a null parent. A pending

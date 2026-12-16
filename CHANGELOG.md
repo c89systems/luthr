@@ -15,6 +15,8 @@
 
 ### Changed
 
+- The main stack publishes inline host coroutines without locking the
+  participant list. Scanners enroll pending coroutines in batches.
 - `make test` defaults to Release and runs smoke tests and basic native
   performance checks. Full Linux suites and extended performance gates
   run in `make prerelease-hardening`. Demo benchmarks run separately.

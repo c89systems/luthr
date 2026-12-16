@@ -70,6 +70,7 @@ int luaW_init (global_State *g) {
   world->heap_depth = 0;
   world->heap_owner.token = world->collector.token = NULL;
   world->participants = NULL;
+  world->incoming = NULL;
   world->reclaimers = NULL;
   world->work_epoch = 0;
   world->arm_epoch = 0;
@@ -154,7 +155,8 @@ void luaW_destroy (global_State *g) {
   LuaWorld *world = &g->world;
   int i;
   lua_assert(!luaW_stopped(world) && world->entry_waiting == 0 &&
-             world->participants == NULL && world->rendezvous_cursor == NULL &&
+             world->participants == NULL && world->incoming == NULL &&
+             world->rendezvous_cursor == NULL &&
              !luaW_heapheld(world) && world->waiters == NULL &&
              world->resume_waiters == NULL && world->rendezvous_waiters == NULL &&
              g->seal_pending == NULL && g->seal_cursor == NULL &&
@@ -183,6 +185,41 @@ void luaW_destroy (global_State *g) {
   luaX_checksync(pthread_cond_destroy(&world->resumed));
   luaX_checksync(pthread_cond_destroy(&world->changed));
   luaX_checksync(pthread_mutex_destroy(&world->mutex));
+}
+
+/* The main stack serializes producers. The only possible interference
+** is a consumer taking the whole chain, so at most one retry is needed.
+** Publish before a child can claim its gate or observe a storage epoch. */
+void luaW_publishhost (lua_State *L) {
+  LuaWorld *world = &G(L)->world;
+  LuaParticipation *part = &L->participation;
+  LuaParticipation *head = __atomic_load_n(&world->incoming, __ATOMIC_RELAXED);
+  lua_assert(L->inline_stack && part->previous == NULL);
+  part->trace_armed = luaW_armepoch(world);
+  part->next = head;
+  if (!__atomic_compare_exchange_n(&world->incoming, &head, part, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    lua_assert(head == NULL);
+    part->next = NULL;
+    __atomic_store_n(&world->incoming, part, __ATOMIC_SEQ_CST);
+  }
+}
+
+LuaParticipation *luaW_participants (LuaWorld *world) {
+  if (__atomic_load_n(&world->incoming, __ATOMIC_SEQ_CST) != NULL) {
+    LuaParticipation *part = __atomic_exchange_n(&world->incoming, NULL,
+                                                 __ATOMIC_SEQ_CST);
+    LuaParticipation *old = world->participants;
+    world->participants = part;
+    part->previous = &world->participants;
+    while (part->next != NULL) {
+      part->next->previous = &part->next;
+      part = part->next;
+    }
+    part->next = old;
+    if (old != NULL) old->previous = &part->next;
+  }
+  return world->participants;
 }
 
 void luaW_enroll (lua_State *L) {
@@ -236,6 +273,8 @@ static void unlinkpublisher (lua_State *L) {
 void luaW_unenroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
+  if (L->inline_stack && participant->previous == NULL)
+    luaW_participants(world);
   lua_assert(__atomic_load_n(&L->owned_operations, __ATOMIC_RELAXED) == 0 &&
              __atomic_load_n(&L->operation_roots, __ATOMIC_RELAXED) == 0 &&
              __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
@@ -298,7 +337,7 @@ int luaW_trytrackpublisher (lua_State *L) {
 unsigned luaW_activecount (LuaWorld *world) {
   LuaParticipation *participant;
   unsigned active = 0;
-  for (participant = world->participants; participant != NULL;
+  for (participant = luaW_participants(world); participant != NULL;
        participant = participant->next)
     active += luaW_active(participant);
   return active;
@@ -401,9 +440,9 @@ void luaW_armtrace (lua_State *L) {
   lua_assert(luaW_ownsheap(L) && L->world_depth == 0);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(world->rendezvous_cursor == NULL);
-  world->rendezvous_cursor = world->participants;
   __atomic_store_n(&world->arm_epoch, luaC_traceepoch(G(L)), __ATOMIC_RELEASE);
   __atomic_fetch_or(&world->control, LUA_WORLD_ARM_TRACE, __ATOMIC_SEQ_CST);
+  world->rendezvous_cursor = luaW_participants(world);
   acknowledge(L);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
@@ -543,7 +582,7 @@ void luaW_stop (lua_State *L) {
     int fenced = 0;
     unsigned active = 0;
     lua_assert(world->rendezvous_cursor == NULL);
-    for (participant = world->participants; participant != NULL;
+    for (participant = luaW_participants(world); participant != NULL;
          participant = participant->next) {
       fenced = luaX_joinvaluesfenced(&participant->thread->stack_gate, fenced);
       if (luaW_active(participant)) {
@@ -562,6 +601,9 @@ void luaW_stop (lua_State *L) {
     else
       luaQ_wait(L, &world->mutex, &world->rendezvous, &world->rendezvous_waiters);
   }
+  /* The first scan joined the main stack, including any constructor
+  ** racing the stop. Late children cannot enter until the restart. */
+  luaW_participants(world);
   L->world_depth = 1;
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   luaC_publish(L);

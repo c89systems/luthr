@@ -1125,7 +1125,7 @@ static void markglobalroots (global_State *g) {
   LuaParticipation *participant;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   luaTK_lockroots(g);
-  for (participant = g->world.participants; participant != NULL;
+  for (participant = luaW_participants(&g->world); participant != NULL;
        participant = participant->next) {
     lua_State *thread = participant->thread;
     if (participant->collector ||
@@ -2415,7 +2415,7 @@ static void trimstacks (lua_State *L) {
     return;
   scope = luaW_suspend(L);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  participant = world->participants;
+  participant = luaW_participants(world);
   while (participant != NULL) {
     lua_State *thread = participant->thread;
     int reservation = 0, trim = 0;
