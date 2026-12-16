@@ -15,7 +15,9 @@ boundaries below are specific to this suite.
 | [`make benchmark-thread-ring`](thread_ring/README.md) | 503 actors, 1 million hops | What does moving one token between tasks cost? |
 | [`make benchmark-ping-pong`](ping_pong/README.md) | 2 actors, 500,000 round trips | How quickly can a pair exchange a request and reply? |
 
-See the [one- and eight-CPU baseline with raw samples](results/2026-12-16/README.md).
+Compare the [one- and eight-CPU baseline](results/2026-12-16/README.md)
+with the [channel handoff results](results/2026-12-16-handoffs/README.md).
+Both include raw samples for all five runtimes.
 
 From a [prepared checkout](../docs/building.md), try a small Luthr run first.
 Then select the installed comparison runtimes. Five samples give each runtime
