@@ -17,6 +17,11 @@ if(LUTHR_THREAD_SANITIZER)
     "-Dprogram=$<TARGET_FILE:race_detector_test>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/ExpectRace.cmake")
   set_tests_properties(race_detector PROPERTIES LABELS "parallel;unit" TIMEOUT 25)
+  luthr_test_program(synchronous_consumer consumer/synchronous.c)
+  set_target_properties(synchronous_consumer PROPERTIES C_STANDARD 99 C_EXTENSIONS NO)
+  target_link_libraries(synchronous_consumer PRIVATE luthr_shared Threads::Threads)
+  add_test(NAME synchronous_consumer COMMAND synchronous_consumer)
+  set_tests_properties(synchronous_consumer PROPERTIES LABELS "parallel" TIMEOUT 20)
 endif()
 
 if(NOT APPLE)

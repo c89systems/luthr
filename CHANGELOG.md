@@ -6,6 +6,8 @@
 
 - Installed C and C++ hosts exercise both embedding APIs under memory
   and instruction limits with static and shared libraries.
+- A Linux host checks concurrent synchronous callbacks with per-stream CPU
+  limits and recovery from errors, timeouts and attempted yields.
 - Standalone C embedding benchmarks for policy lookup, transaction
   construction, concurrent callbacks and snapshot publication.
 - Headless Skynet, Big, Thread Ring, Ping Pong, Bounded Buffer, Snapshot

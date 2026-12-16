@@ -125,6 +125,20 @@ admission is closed. Nested callbacks on the same carrier share the current
 invocation policy. Foreign entries use the options copied at registration or
 snapshot the runtime defaults at entry when registration used NULL options.
 
+Each registration retains one Lua coroutine. Outer calls on the same
+registration run sequentially, including when its entry limit allows callers
+to queue. Independent registrations can execute the same function concurrently
+on the shared heap. Pass request data through the invoke context and copy out
+results before returning. A handler that needs a distinct coroutine identity
+for each request or must suspend back to the host needs a separate coroutine.
+
+An instruction budget counts VM instructions. A host enforcing a CPU budget
+can use a count hook on an otherwise unrestricted registration to sample
+the calling thread's CPU clock. Keep accumulated CPU time with the request.
+Protect the Lua call so the host can restore the hook and clear borrowed
+request pointers on success and on error. This requires control of the hook
+and does not preempt opaque native work.
+
 Cancellation requests stop at supported boundaries. A timeout or cancellation
 does not forcibly interrupt arbitrary native C. Shutdown stops admission and
 requests task cancellation; pending native activations must still unwind.
