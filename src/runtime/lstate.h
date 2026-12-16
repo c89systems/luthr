@@ -749,6 +749,7 @@ typedef struct global_State {
   GCObject *finobjold1;  /* list of old1 objects with finalizers */
   lua_CFunction panic;  /* to be called in unprotected errors */
   TString *memerrmsg;  /* message for memory-allocation errors */
+  TString *errerrmsg;  /* no string lookup on an exhausted native stack */
   TString *stoperrmsg;  /* fixed task stop delivery; never allocates */
   TString *limiterrmsg;
   LuaPolicyFactory policy_factory;

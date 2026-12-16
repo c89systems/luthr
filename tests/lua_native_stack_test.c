@@ -32,6 +32,12 @@ static const struct stack_case cases[] = {
      "string.gsub('x','x',function() return handler(e) end) end; "
      "local ok,e=xpcall(function() error('original') end,handler); "
      "assert(not ok and tostring(e):find('error in error handling',1,true))"},
+    {"recursive_overflow",
+     "local function f() return string.gsub('x','x',f) end; "
+     "for i=1,2 do "
+     "local ok,e=xpcall(f,f); "
+     "assert(not ok and e=='error in error handling',tostring(e)); "
+     "assert(string.gsub('x','x',function() return 'y' end)=='y') end"},
     {"callback", "local function f() return string.gsub('x','x',f) end; "
                  "local ok,e=pcall(f); assert(not ok); "
                  "assert(tostring(e):find('stack overflow',1,true))"},

@@ -266,7 +266,10 @@ void luaE_nativestackerror (lua_State *L, NativeStackContext *context,
     L->top.p++;
     luaD_throw(L, LUA_ERRRUN);
   }
-  if (position <= context->limit - 24576) {
+  /* A recursive error handler may consume a large C frame between checks.
+  ** Leave half the 32 KiB reserve for that frame and the protected unwind.
+  ** A first entry on a small caller stack still gets a normal error. */
+  if (position <= context->limit - (context->overflow ? 16384 : 24576)) {
     luaD_checkstack(L, LUA_MINSTACK);
     luaD_errerr(L);
   }

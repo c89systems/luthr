@@ -415,7 +415,7 @@ void luaD_releaseoperations (lua_State *L) {
 
 /* raise a stack error while running the message handler */
 l_noret luaD_errerr (lua_State *L) {
-  TString *msg = luaS_newliteral(L, "error in error handling");
+  TString *msg = G(L)->errerrmsg;
   setsvalue2s(L, L->top.p, msg);
   L->top.p++;  /* assume EXTRA_STACK */
   luaD_throw(L, LUA_ERRERR);

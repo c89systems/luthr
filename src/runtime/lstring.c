@@ -342,6 +342,8 @@ void luaS_init (lua_State *L) {
   /* pre-create memory-error message */
   g->memerrmsg = luaS_newliteral(L, MEMERRMSG);
   luaC_fix(L, obj2gco(g->memerrmsg));  /* it should never be collected */
+  g->errerrmsg = luaS_newliteral(L, "error in error handling");
+  luaC_fix(L, obj2gco(g->errerrmsg));
   g->stoperrmsg = luaS_newliteral(L, "task stopped");
   luaC_fix(L, obj2gco(g->stoperrmsg));
   g->limiterrmsg = luaS_newliteral(L, "Lua instruction limit exceeded");
