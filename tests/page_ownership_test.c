@@ -212,7 +212,12 @@ static void coroutine_cache(lua_State *L, int unwind) {
   LuaAllocPage *page;
   int status, results;
   require(luaL_loadstring(first, "return 17") == LUA_OK);
+  lua_pushstring(first, "warmed before admission");
+  lua_pop(first, 1);
+  LuaStringCache *strings = first->strcache;
+  require(strings != NULL);
   require(luaTK_admit(first, &task, &execution) == LUA_OK);
+  require(!first->host_cache && first->strcache == strings);
   context.execution = &execution;
   previous = luaE_setnativestackcontext(&context);
   lua_lock(first);

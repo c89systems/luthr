@@ -629,8 +629,9 @@ static void buildthread (lua_State *L, void *context) {
   luai_userstatethread(L, thread);
   stack_init(thread, L, build->entries);
   copyentries(L, thread, build->entries);
-  if (build->entries == 0 && !thread->participation.collector &&
-      thread->strcache == NULL && (thread->inline_stack || luaX_execution(L) == NULL)) {
+  /* Only a top-level host stack may borrow. A protected builder can
+  ** be preparing a long-lived callback registration or scheduler task. */
+  if (thread->inline_stack && L->errorJmp == NULL) {
     global_State *g = G(L);
     void *idle = NULL;
     /* A native coroutine can outlive its creating carrier. Lend the
@@ -661,8 +662,15 @@ void luaE_returnhostcache (lua_State *L) {
     L->strcache = NULL;
     g->host_strings = cache;
   }
+  luaE_returnhostpages(L);
+}
+
+/* Admission changes the allocation owner, but the live stack keeps the
+** string cache populated while loading its chunk and preparing arguments. */
+void luaE_returnhostpages (lua_State *L) {
+  lua_assert(L->host_cache);
   __atomic_store_n(&L->host_cache, 0, __ATOMIC_RELAXED);
-  __atomic_store_n(&g->host_permission, NULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&G(L)->host_permission, NULL, __ATOMIC_RELEASE);
 }
 
 static void preparethread (lua_State *L, int entries) {
