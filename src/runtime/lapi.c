@@ -1683,8 +1683,9 @@ LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
 LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   unsigned asize = narray > 0 ? cast_uint(narray) : 0;
   unsigned hsize = nrec > 0 ? cast_uint(nrec) : 0;
-  /* A small inline array keeps short native result sequences on one page. */
-  enum { NATIVE_SMALL_ARRAY = 6 };
+  /* Split the small host allocation between a sequence and a hash entry.
+  ** Use the same dimensions for page refills and cached allocations. */
+  enum { NATIVE_SMALL_ARRAY = 6, HOST_ARRAY = 2, HOST_HASH = 1 };
   Table *t;
 #if !defined(HARDMEMTESTS)
   if (localheap(L, 0)) {
@@ -1697,8 +1698,10 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
           (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
             : (!luaC_needstep(L) ||
                __atomic_load_n(&G(L)->gcstep_pending, __ATOMIC_RELAXED)))))) {
-      t = luaH_trycachedtable(L,
-        asize == 0 && hsize == 0 ? NATIVE_SMALL_ARRAY : asize, hsize);
+      if (asize == 0 && hsize == 0)
+        t = L->host_cache ? luaH_trycachedtable(L, HOST_ARRAY, HOST_HASH)
+                          : luaH_trycachedtable(L, NATIVE_SMALL_ARRAY, 0);
+      else t = luaH_trycachedtable(L, asize, hsize);
       if (t != NULL) {
         sethvalue2s(L, L->top.p, t);
         api_incr_top(L);
@@ -1711,9 +1714,15 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
 #endif
   lua_lock(L);
   if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
-  if (asize == 0 && hsize == 0 && !isLua(L->ci) && L->task_owner != NULL &&
-      L->native_depth != 0 && luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))
-    asize = NATIVE_SMALL_ARRAY;
+  if (asize == 0 && hsize == 0 && !isLua(L->ci)) {
+    if (L->host_cache) {
+      asize = HOST_ARRAY;
+      hsize = HOST_HASH;
+    }
+    else if (L->task_owner != NULL && L->native_depth != 0 &&
+             luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))
+      asize = NATIVE_SMALL_ARRAY;
+  }
   t = luaH_new(L, asize, hsize);
   sethvalue2s(L, L->top.p, t);
   api_incr_top(L);
@@ -1851,7 +1860,7 @@ LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
         TValue key;
         api_checkpop(L, 1);
         setsvalue(L, &key, name);
-        if (luaH_trylocalsetshort(L, t, state, &key, s2v(L->top.p - 1), 0)) {
+        if (luaH_trylocalset(L, t, state, &key, s2v(L->top.p - 1), 0)) {
           L->top.p--;
           luaX_leavesharedread(L);
           return;
@@ -1901,8 +1910,8 @@ LUA_API void lua_rawset (lua_State *L, int idx) {
     Table *t = localtable(L, idx, &state);
     api_checkpop(L, 2);
     if (t != NULL && ttisshrstring(s2v(L->top.p - 2)) &&
-        luaH_trylocalsetshort(L, t, state, s2v(L->top.p - 2),
-                            s2v(L->top.p - 1), 1)) {
+        luaH_trylocalset(L, t, state, s2v(L->top.p - 2),
+                         s2v(L->top.p - 1), 1)) {
       L->top.p -= 2;
       luaX_leavebounded(L);
       return;
@@ -1926,12 +1935,21 @@ LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
   if (localheap(L, idx)) {
     uint64_t state;
     api_checkpop(L, 1);
-    t = localarray(L, idx, n, &state);
-    if (t != NULL) {
+    t = localtable(L, idx, &state);
+    if (t != NULL && l_castS2U(n) - 1 < t->asize) {
       TValue *value = s2v(L->top.p - 1);
       if (state == 0 || !iscollectable(value) ||
           luaC_trytaskedge(L, t, state, gcvalue(value))) {
         obj2arr(t, cast_uint(n - 1), value);
+        L->top.p--;
+        luaX_leavebounded(L);
+        return;
+      }
+    }
+    else if (t != NULL && state == 0) {
+      TValue key;
+      setivalue(&key, n);
+      if (luaH_trylocalset(L, t, state, &key, s2v(L->top.p - 1), 1)) {
         L->top.p--;
         luaX_leavebounded(L);
         return;

@@ -27,6 +27,8 @@
   the same buffer with different keys.
 - Host coroutines can reuse allocation caches across successive resumes and
   run guarded reads when the supplied parent has zero C call depth.
+- Host tables created without size hints can store both array and hash keys
+  inline and grow the hash in larger steps during private construction.
 - Channels can transfer scalar values directly to queued receivers and
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools

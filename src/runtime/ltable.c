@@ -1936,6 +1936,12 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
     int packed = asize > t->asize && asize >= LUA_SHARED_INTEGER_ARRAY_MIN &&
       shared &&
       packarraygrowth(t, asize, ek, value);
+    /* Once a private host table outgrows its inline hash, pay for one
+    ** small group instead of repeatedly moving the first few entries. */
+    enum { HOST_HASH_GROUP = 8 };
+    if (!shared && L->host_cache && nsize > 1 && nsize < HOST_HASH_GROUP &&
+        nsize > luaH_nodesize(t->node) && asize == t->asize)
+      nsize = HOST_HASH_GROUP;
     rawresize(L, t, asize, nsize, packed);
   }
 }
@@ -5498,11 +5504,13 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
 /* A C call with a bounded stack claim can fill its private table without
 ** taking a managed slot. Retain both edges first, and let the managed path
 ** handle refills, metatables and layout changes. */
-int luaH_trylocalsetshort (lua_State *L, Table *t, uint64_t state,
-                          const TValue *key, TValue *value, int raw) {
+int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
+                      const TValue *key, TValue *value, int raw) {
   Node *nodes = t->node;
   enum { MAX_NATIVE_HASH_NODES = 16 };
-  lua_assert(ttisshrstring(key));
+  lua_assert(ttisshrstring(key) || ttisinteger(key));
+  if (ttisinteger(key) && (state != 0 || !raw || luaH_recordshape(nodes) != 0))
+    return 0;
   if (gettableflags(t) & LUA_TABLE_STRING_INDEX) return 0;
   if (luaH_recordshape(nodes) == 0 &&
       (luaH_hashdir(nodes) != NULL ||

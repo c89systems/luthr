@@ -131,6 +131,13 @@ resume returns the loan. A yield releases the allocation pages and leaves
 the string cache with the suspended stack. Overlapping borrowers use private
 storage when the VM cache is busy.
 
+With a host cache, a table created without capacity hints starts with
+two array slots and one hash slot. Small private tables can accept raw
+integer writes outside the array while a stack claim protects their
+storage. When the hash grows beyond one entry without an array resize,
+it reserves at least eight slots. Explicit capacity hints still determine
+the initial layout.
+
 With a custom allocator the VM can retain up to two full, empty object
 pages for reuse between automatic cycles. These pages remain charged to
 the allocator. Full collection, emergency collection, allocator replacement

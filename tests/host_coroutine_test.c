@@ -148,6 +148,39 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   return events;
 }
 
+static void check_sparse_keys(lua_State *L) {
+  const lua_Integer keys[] = {0, -1, LUA_MININTEGER, LUA_MAXINTEGER, 1024};
+  for (size_t j = 0; j < sizeof(keys) / sizeof(keys[0]); ++j) {
+    lua_State *co = lua_newthread(L);
+    int n;
+    lua_pushcfunction(co, identity);
+    lua_newtable(co);
+    lua_pushboolean(co, 1);
+    lua_rawseti(co, 2, keys[j]);
+    lua_pushnil(co);
+    lua_rawseti(co, 2, keys[j]);
+    require(lua_rawgeti(co, 2, keys[j]) == LUA_TNIL);
+    lua_pop(co, 1);
+    *(size_t *)lua_newuserdatauv(co, sizeof(size_t), 1) = j;
+    lua_rawseti(co, 2, keys[j]);
+    for (int i = 1; i <= 32; ++i) {
+      lua_pushinteger(co, i);
+      lua_rawseti(co, 2, i);
+      lua_pushfstring(co, "field%d", i);
+      lua_pushinteger(co, -i);
+      lua_rawset(co, 2);
+    }
+    require(lua_resume(co, L, 1, &n) == LUA_OK && n == 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_rawlen(co, 1) == 32);
+    require(lua_rawgeti(co, 1, keys[j]) == LUA_TUSERDATA);
+    require(*(size_t *)lua_touserdata(co, -1) == j);
+    require(lua_getfield(co, 1, "field32") == LUA_TNUMBER);
+    require(lua_tointeger(co, -1) == -32);
+    lua_pop(L, 1);
+  }
+}
+
 static void check_mixed_tables(lua_State *L) {
   for (int n = 1; n <= 6; n++) {
     for (int fields = 4; fields <= 9; fields++) {
@@ -480,6 +513,7 @@ int main(int argc, char **argv) {
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_storage(L);
+  check_sparse_keys(L);
   check_mixed_tables(L);
   check_reused_arguments(L);
   check_reads(L);
