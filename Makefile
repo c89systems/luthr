@@ -7,7 +7,7 @@ DEFAULT_TARGET := x86_64-linux-gnu
 INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
-DEMO_BENCHMARKS := benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-suite
+DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-suite
 CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
@@ -71,6 +71,7 @@ help:
 	  'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' \
 	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
 	  'make benchmark-scale: Lua slots, task and coroutine population, and blocking thread capacity' \
+	  'make benchmark-embed: synchronous C entry, transaction construction and shared callbacks (native Linux)' \
 	  'make benchmark-skynet: recursive task and channel benchmark (native Linux)' \
 	  'make benchmark-big: many-to-many actor messaging (native Linux)' \
 	  'make benchmark-thread-ring: single-token handoffs (native Linux)' \
