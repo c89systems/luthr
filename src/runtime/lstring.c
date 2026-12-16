@@ -649,7 +649,7 @@ l_sinline TString *cachedbytes (const uintptr_t *row, const char *str,
   int j;
   for (j = 0; j < STRCACHE_M; j++) {
     TString *ts = cast(TString *, row[j] & ~cast(uintptr_t, CACHE_BINARY));
-    if (ts != NULL && tsslen(ts) == len && memcmp(getstr(ts), str, len) == 0)
+    if (ts != NULL && tsslen(ts) == len && luaS_samebytes(getstr(ts), str, len))
       return ts;
   }
   return NULL;

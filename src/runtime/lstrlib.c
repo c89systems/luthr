@@ -2926,7 +2926,7 @@ static l_noipa const BinaryPlan *binaryplan (TString *format) {
   BinaryPlan *plan;
   if (len == 0 || len > BINARY_FORMAT_BYTES) return NULL;
   plan = &plans[(len + cast_uchar(text[len / 2])) % 4];
-  if (plan->length != len || memcmp(plan->format, text, len) != 0) {
+  if (plan->length != len || !luaS_samebytes(plan->format, text, len)) {
     Header h;
     const char *next = text;
     int count = 0;

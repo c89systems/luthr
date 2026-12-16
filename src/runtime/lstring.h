@@ -7,6 +7,8 @@
 #ifndef lstring_h
 #define lstring_h
 
+#include <string.h>
+
 #include "lgc.h"
 #include "lobject.h"
 #include "lstate.h"
@@ -30,6 +32,16 @@
 #endif
 
 LUAI_FUNC unsigned luaS_hash (const char *str, size_t len, unsigned seed);
+
+/* Fixed-size comparisons let the compiler inline short cache probes.
+** The ends can overlap, but neither read extends past the input. */
+l_sinline int luaS_samebytes (const char *a, const char *b, size_t len) {
+  if (len >= 4 && len <= 8)
+    return memcmp(a, b, 4) == 0 && memcmp(a + len - 4, b + len - 4, 4) == 0;
+  if (len > 8 && len <= 16)
+    return memcmp(a, b, 8) == 0 && memcmp(a + len - 8, b + len - 8, 8) == 0;
+  return memcmp(a, b, len) == 0;
+}
 
 
 /*

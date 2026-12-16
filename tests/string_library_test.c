@@ -445,6 +445,20 @@ static void *run(void *context) {
         "b==5); "
         "a,b=s.unpack('c0',''); assert(a=='' and b==1); "
         "assert(s.unpack('i16',s.pack('i16',-1))==-1)");
+    /* A space and an x select the same format cache slot. Vary every
+     * position, including the overlap of the two short comparisons. */
+    execute(state, "local s=string; local z=s.char(0); "
+                   "for n=1,41 do "
+                   "local blank=s.rep(' ',n); local zero=s.rep(z,n); "
+                   "local fmt='c'..n; "
+                   "for i=1,n do "
+                   "local pad=s.rep(' ',i-1)..'x'..s.rep(' ',n-i); "
+                   "assert(s.pack(blank)=='' and s.pack(pad)==z); "
+                   "local data=s.rep(z,i-1)..s.char(255)..s.rep(z,n-i); "
+                   "assert(s.unpack(fmt,'!'..zero,2)==zero); "
+                   "local copy,p=s.unpack(fmt,'!'..data,2); "
+                   "assert(copy==data and p==n+2 and s.byte(copy,i)==255) "
+                   "end end");
   } else if (strstr(test->mode, "errors") != NULL)
     execute(
         state,
