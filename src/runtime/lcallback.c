@@ -85,9 +85,11 @@ static int invoke (lua_State *L) {
   call->invoke(L, call->context);
   /* Provider marshalling can itself be opaque work. A stop requested while
   ** it blocks is delivered only after that activation returns on its owner. */
-  lua_lock(L);
-  luaTK_checkstop(L);
-  lua_unlock(L);
+  if (l_unlikely(luaTK_hasstops(L))) {
+    lua_lock(L);
+    luaTK_checkstop(L);
+    lua_unlock(L);
+  }
   return 0;
 }
 
@@ -162,11 +164,13 @@ int luaCB_call (LuaCallback *callback, LuaExecution *execution,
   else {
     if (!nested) {
       callback->entries++;
-      callback->waiters++;
-      luaX_checksync(pthread_cond_broadcast(&callback->changed));
-      while (callback->depth != 0 && !callback->revoked)
-        luaX_checksync(pthread_cond_wait(&callback->changed, &callback->mutex));
-      callback->waiters--;
+      if (callback->depth != 0) {
+        if (++callback->waiters == 1)
+          luaX_checksync(pthread_cond_broadcast(&callback->changed));
+        while (callback->depth != 0 && !callback->revoked)
+          luaX_checksync(pthread_cond_wait(&callback->changed, &callback->mutex));
+        callback->waiters--;
+      }
     }
     if (callback->revoked) {
       callback->entries--;
@@ -195,7 +199,8 @@ int luaCB_call (LuaCallback *callback, LuaExecution *execution,
       if (!nested) callback->entries--;
     }
   }
-  luaX_checksync(pthread_cond_broadcast(&callback->changed));
+  if (callback->waiters != 0 && callback->depth == 0 && !callback->revoked)
+    luaX_checksync(pthread_cond_signal(&callback->changed));
   luaX_checksync(pthread_mutex_unlock(&callback->mutex));
   if (attached) {
     lua_assert(execution->managed_depth == 0 && execution->native_depth == 1 &&

@@ -29,6 +29,7 @@ typedef struct LuaCallback {
   unsigned depth;
   unsigned waiters;
   unsigned limit;
+  unsigned home;  /* one-based search hint for scheduler admission */
   int revoked;
   int ready;
   const void *policy_settings;  /* registration-owned options for foreign entries */

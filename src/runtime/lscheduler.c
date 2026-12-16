@@ -2992,6 +2992,13 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   else {
     status = LUA_OK;
     if (current == NULL) {
+      /* Registrations share no stack. Spread their first slot probes just
+      ** as for host-submitted tasks. This is only a starting position;
+      ** tryslot still searches all slots and honors queued reentries. */
+      if (callback->home == 0)
+        callback->home = 1 + __atomic_fetch_add(&s->next_home, 1, __ATOMIC_RELAXED)
+                               % s->config.slots;
+      call.task.home = (callback->home - 1) % s->config.slots;
       s->callbacks_active++;
       if (s->callbacks_active > s->callbacks_peak)
         s->callbacks_peak = s->callbacks_active;
