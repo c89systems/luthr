@@ -219,7 +219,8 @@ install(FILES src/runtime/lua.h src/runtime/luaconf.h src/runtime/lauxlib.h
   src/runtime/lualib.h src/runtime/lua.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES
   docs/README.md docs/building.md docs/cli.md docs/coroutine-multiplexing-concept.md
-  docs/embedding-policy.md docs/implementation-plan.md docs/lua-source.md
+  docs/embedding-benchmark.md docs/embedding-policy.md docs/implementation-plan.md
+  docs/lua-source.md
   docs/parallel-state-design.md
   DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs)
 install(FILES
