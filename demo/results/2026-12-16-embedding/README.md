@@ -7,6 +7,11 @@ call fell from 15.34 to 4.84 µs, versus 2.97 µs in Lua. With a direct path
 argument the gap was 571 ns. Changing the host contract
 is separate from the runtime improvements reported here.
 
+[Where the time goes](paths/README.md) compares the native call stacks
+and collector costs of Lua and ab4903c. A fresh lookup pays heavily for
+thread preparation. Most of the eager transaction gap persists on a
+reused coroutine.
+
 These measurements reproduce costs identified in a separate integration
 report. The embedding suite runs in a standalone C process. The host uses
 one mutex for a shared VM and contains no HTTP server, network traffic,
@@ -139,12 +144,8 @@ measures just the branch and clock since the reference stays live.
 For fresh lookup the new thread interval had a **200 ns p50** on Luthr,
 far below the 555 ns mean. With incremental GC the corresponding values
 were 315 and 1,974 ns. Entry can pay for earlier allocations, so those
-numbers include debt service. The table and userdata measurements make
-another round of allocator call elimination a lower priority. The most
-useful next experiment is a compact host coroutine with lazily attached
-task state, measuring bytes and retirement work through final GC. It
-must preserve stack identity, hooks, error handling and admission if
-that coroutine later yields or enters the scheduler.
+numbers include debt service. The [follow-up](paths/README.md) measures
+that work independently and tests two smaller coroutine layouts.
 
 ### What would it take to pass?
 
@@ -154,15 +155,8 @@ further 51% reduction for fresh lookup, 39% for eager transactions and
 current median of 820 ns, it would exceed Lua's 547 ns mean. Eager has
 the same problem at 3,600 versus 2,966 ns. Under incremental GC the
 fresh lookup median of 710 ns is already below Lua's 772 ns mean, but
-the mean is 2,320 ns. Those different distributions are why the next
-experiment needs separate checks for thread creation, result handling
-and how much collector work falls on an individual call.
-
-The first useful test of a more compact coroutine is the constant case,
-followed by fresh lookup. Recheck the eager and lazy variants separately
-because both call C from Lua. Hold the allocator, CPU budget, GC settings
-and API work fixed. Count final GC CPU and repeat the identity, reentry,
-hook, cancellation and lifetime tests before judging an improvement.
+the mean is 2,320 ns. Both the common path and intermittent collector
+work need to improve.
 
 ## Shared VM and independent hosts
 
