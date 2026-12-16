@@ -59,6 +59,9 @@ string(APPEND comparison "Workload            Incremental  Generational\n")
 set(lua_benchmark_workloads integers floating_point tables closures strings metamethods
   coroutines skynet_serial protected_calls load_chunks utf8_binary buffered_io math_library
   module_loading calendar debug_hooks allocation_gc native_callbacks streaming)
+if(basic)
+  set(lua_benchmark_workloads tables coroutines allocation_gc native_callbacks)
+endif()
 set(batches 1)
 set(batch_samples "${samples}")
 if(performance_gate)

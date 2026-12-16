@@ -326,10 +326,17 @@ and ownership rules.
 ## Tests and benchmarks
 
 ```sh
-make test CONFIG=release
+make test
+make prerelease-hardening
 make benchmark
 make benchmark-scheduler
 ```
+
+`make test` defaults to Release. It runs fast correctness checks and, on
+native x86_64 Linux, paired performance checks against upstream Lua.
+`make prerelease-hardening` runs the full Linux suites, extended performance
+gates, memory checks and race detection. Run the demos separately with
+`make benchmark-suite`.
 
 `make benchmark` runs the same Lua workloads on Luthr and upstream Lua 5.5.1
 with both collector modes. It prints wall-time ratios and saves samples and

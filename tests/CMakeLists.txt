@@ -1422,11 +1422,11 @@ set_tests_properties(interpreter_thread_limit PROPERTIES LABELS "e2e;runtime" TI
 add_test(NAME lua_tasks COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_tasks.lua")
 set_tests_properties(lua_tasks PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
 add_test(NAME lua_sort COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort.lua")
-set_tests_properties(lua_sort PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
+set_tests_properties(lua_sort PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 120)
 add_test(NAME lua_sort_finalizer COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_finalizer.lua")
-set_tests_properties(lua_sort_finalizer PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 120)
+set_tests_properties(lua_sort_finalizer PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 120)
 add_test(NAME lua_sort_close COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_close.lua")
-set_tests_properties(lua_sort_close PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
+set_tests_properties(lua_sort_close PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 20)
 foreach(case IN ITEMS reentry cleanup self_close_cleanup pipe_spawn pipe_linger pipe_group)
   add_test(NAME lua_sort_native_${case} COMMAND luthr_test_host
     "${CMAKE_CURRENT_SOURCE_DIR}/lua_sort_native.lua" ${case})
@@ -1438,7 +1438,7 @@ foreach(case IN ITEMS sibling failure shell spawn linger)
   set_tests_properties(lua_sort_cancel_${case} PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 20)
 endforeach()
 add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
-set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 20)
+set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   luthr_test_program(lua_random_os_test lua_random_os_test.c)
   set_target_properties(lua_random_os_test PROPERTIES C_STANDARD 99)
@@ -1446,7 +1446,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(lua_random_os_test PRIVATE luthr_static)
   target_link_options(lua_random_os_test PRIVATE -Wl,--wrap=getrandom)
   add_test(NAME lua_random_os COMMAND lua_random_os_test)
-  set_tests_properties(lua_random_os PROPERTIES LABELS "unit;runtime;memcheck;qemu_smoke" TIMEOUT 10)
+  set_tests_properties(lua_random_os PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 10)
 endif()
 set(spawn_app "${CMAKE_CURRENT_SOURCE_DIR}/spawn_app.lua")
 add_test(NAME spawn_locality COMMAND luthr_test_host --max-threads 2
@@ -1581,17 +1581,28 @@ set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_results public_tasks_shared_results public_tasks_parallel_load
   public_tasks_callback public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
-  APPEND PROPERTY LABELS qemu_smoke)
-add_custom_target(qemu_smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared
+  APPEND PROPERTY LABELS smoke)
+add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared
   sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
+if(LUTHR_PERFORMANCE_GATE)
+  add_dependencies(smoke_build benchmark_upstream benchmark_luthr scheduled_embedded)
+endif()
+if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_dependencies(smoke_build host_coroutine_test gc_controller_test gc_pacing_test
+    page_ownership_test scheduled_gc_control scheduled_gc_profile allocation_pool_test
+    embed_luthr embed_upstream)
+  set_property(TEST allocation_pool_custom_spares host_coroutine_incremental host_coroutine_generational
+    gc_controller_single_incremental gc_controller_single_generational
+    gc_pacing_sweep_slice page_ownership_private_cache APPEND PROPERTY LABELS smoke)
+endif()
 
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
 if(TARGET lua_random_os_test)
-  add_dependencies(qemu_smoke_build lua_random_os_test)
+  add_dependencies(smoke_build lua_random_os_test)
   add_dependencies(unit_build lua_random_os_test)
 endif()
 if(NOT APPLE)

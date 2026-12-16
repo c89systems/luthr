@@ -8,7 +8,7 @@ INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
 DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-bounded-buffer benchmark-snapshot benchmark-mandelbrot benchmark-suite
-CONFIG ?= $(if $(filter install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
+CONFIG ?= $(if $(filter test install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
@@ -57,11 +57,11 @@ help:
 	@printf '%s\n' \
 	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
 	  'Linux architectures are x86_64, aarch64 and armhf with gnu or musl.' \
-	  'Package and benchmark targets default to release. Build and test targets default to debug.' \
+	  'Test, package and benchmark targets default to release. Build and unit default to debug.' \
 	  'make prepare: prepare the pinned toolchain and upstream Lua reference inputs' \
 	  'make configure / build: configure or build the selected target' \
 	  'make unit: build and run the short unit suite' \
-	  'make test: run the complete CTest suite, with native x86_64 Release performance gates' \
+	  'make test: run fast correctness checks and native x86_64 Release regression gates' \
 	  'make memcheck: run Valgrind on the native x86_64 GNU build' \
 	  'make racecheck: run native x86_64 GNU race detector checks' \
 	  'make benchmark: upstream/Luthr comparison table, raw samples and medians' \
@@ -92,7 +92,7 @@ help:
 	  'make package-checksums / package-verify: assemble or verify the binary rehearsal manifest' \
 	  'make release-matrix CANDIDATE_VERSION=0.0.1: test and package all seven targets locally' \
 	  'make prerelease: run the warm release matrix and native Debug tests' \
-	  'make prerelease-hardening: run native memory and race checks and full QEMU suites with benchmarks' \
+	  'make prerelease-hardening: run full Linux suites, performance gates, memory and race checks' \
 	  'make lifecycle-version-contract: validate the signed, tagged default-branch revision' \
 	  'make release: verify the signed release locally and assemble final tarballs under dist/' \
 	  'make format / format-check: format or check SDK and test C sources' \
@@ -108,7 +108,8 @@ build: configure
 unit: configure
 	cmake --build "$(BUILD_DIR)" --target unit_build --parallel "$(JOBS)"
 	ctest --test-dir "$(BUILD_DIR)" -L unit --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
-test: build
+test: configure
+	cmake --build "$(BUILD_DIR)" --target smoke_build --parallel "$(JOBS)"
 	cmake "-Dbuild_dir=$(BUILD_DIR)" "-Dperformance_gate=$(PERFORMANCE_GATE)" -P "$(ROOT)/tests/RunTests.cmake"
 benchmark: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_lua --parallel "$(JOBS)"
@@ -137,7 +138,7 @@ racecheck:
 # The pinned libtsan cannot recover libc jump buffers (also fails without Lua).
 # Keep this panic/longjmp case under Helgrind; do not suppress its race checks.
 	ctest --test-dir "$(RACE_FALLBACK_DIR)" -T MemCheck -R '^cross_api_foreign_error$$' --overwrite 'MemoryCheckCommandOptions=--tool=helgrind --error-exitcode=1 --history-level=approx --fair-sched=yes' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
-	ctest --test-dir "$(RACE_BUILD_DIR)" -L parallel -E '^cross_api_foreign_error$$' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+	ctest --test-dir "$(RACE_BUILD_DIR)" -L parallel -LE '^demo_benchmark$$' -E '^cross_api_foreign_error$$' --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 install:
 	bash "$(ROOT)/tools/install.sh" "$(INSTALL_MAKE)" "$(INSTALL_TARGET)" "$(CONFIG)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)"
 stage-install: build
@@ -152,9 +153,11 @@ prerelease: format-check release-matrix
 	$(MAKE) test TARGET=x86_64-linux-gnu CONFIG=debug BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
 prerelease-hardening: format-check
 	$(MAKE) prepare TARGET=x86_64-linux-gnu
+	bash "$(ROOT)/tools/release-matrix.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)" hardening
+	$(MAKE) build TARGET=x86_64-linux-gnu CONFIG=debug BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
+	cmake "-Dbuild_dir=$(ROOT)/build/debug" -Dhardening=ON -P "$(ROOT)/tests/RunTests.cmake"
 	$(MAKE) memcheck TARGET=x86_64-linux-gnu CONFIG=debug BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
 	$(MAKE) racecheck TARGET=x86_64-linux-gnu BUILD_TESTING=ON PERFORMANCE_GATE=OFF TEST_RUNNER=
-	bash "$(ROOT)/tools/release-matrix.sh" "$(RELEASE_MAKE)" "$(JOBS)" "$(LIFECYCLE_SCRIPTS_DIR)" "$(CANDIDATE_VERSION)" hardening
 release-check: lifecycle-version-contract
 lifecycle-version-contract:
 	cmake "-DLUTHR_CANDIDATE_VERSION=$(CANDIDATE_VERSION)" -P "$(ROOT)/cmake/ReleaseCheck.cmake"

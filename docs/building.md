@@ -50,11 +50,11 @@ make prepare
 make build
 make unit
 make test
-make test CONFIG=release
+make test CONFIG=debug
 
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
-make test TARGET=x86_64-linux-musl CONFIG=release
+make test TARGET=x86_64-linux-musl CONFIG=debug
 make stage-install TARGET=arm64-apple-darwin CONFIG=release
 
 make format-check
@@ -75,10 +75,14 @@ Use `qemu-arm` for ARMhf. The lifecycle toolchain resolver reports the
 sysroot on its `sysroot=` line. Apple Silicon correctness and performance
 checks can run on a Mac or through the GitHub Actions diagnostics workflow.
 
-`make unit` builds the affected products and runs a short, non-exhaustive unit
-selection. `make test` builds and runs the selected target's CTest suite.
-The native x86_64 GNU Debug suite also checks version resolution. Select an
-existing test directly for a focused check:
+`make test` defaults to Release and builds the programs for a fast set of
+runtime, ABI, compatibility and installed SDK checks. Native x86_64 Linux
+Release builds also run the basic performance gates. Explicit Debug builds
+retain the correctness and resource checks. Native GNU Debug checks version
+resolution. `make unit` runs a separate unit selection and defaults to Debug.
+
+Use `make build` to build all test programs for a configuration. Select an
+existing test directly for a focused check.
 
 ```sh
 ctest --test-dir build/debug -R '^public_tasks_' \
@@ -142,8 +146,12 @@ make benchmark-skynet SKYNET_LEAVES=10000
 make test CONFIG=release
 ```
 
-Native x86_64 Release tests enforce the upstream wall-time and multicore
-scaling gates for GNU and musl.
+Native x86_64 GNU and musl Release tests compare tables, coroutines, allocation
+and native callbacks with upstream Lua in both collector modes. The basic
+gates take three paired samples after warmup. They also run the ledger and
+event-report applications with shorter iteration counts and check two-worker
+speedup when capacity permits. Results go to `benchmarks/performance-basic/`
+inside the build directory.
 
 The serial benchmark compares identical Lua workloads on pristine Lua and
 Luthr. Its `skynet_serial` case follows the [upstream Lua traversal](https://github.com/atemerev/skynet/blob/master/luajit/skynet.lua).
@@ -183,8 +191,9 @@ Slot widths beyond detected capacity test oversubscription. Results under
 samples. Workload throughput includes host submission, completion, and final
 collection. Execution and cleanup times are reported separately.
 
-`PERFORMANCE_GATE=ON` adds the standalone and app performance tests. Both
-use paired wall-time samples with incremental and generational GC. The
+`make prerelease-hardening` runs the full standalone and application gates
+with five paired samples in each collector mode. These require capacity
+for two workers. The
 median paired wall-time ratio for `skynet_serial` must be below 1.00× upstream
 in each collector mode. Other one-worker cases retain the 1.30× limit and
 warn at 1.25× or above. The ledger and event-report apps must also run faster with two workers
@@ -276,13 +285,17 @@ built on Linux receive Mach-O inspection, including the macOS 15.0 deployment
 floor, and consumer link checks. Consumer execution requires a macOS host.
 
 Run `make release-matrix CANDIDATE_VERSION=0.0.2` to exercise the seven-target
-matrix locally. It runs the x86_64 Release suites with performance gates, ARM
+matrix locally. It runs the x86_64 Release smoke tests and basic gates, ARM
 unit and end-to-end smoke tests under QEMU, and extracted SDK verification.
 The binary manifest lands in `build/packages/`.
 `make package-verify CANDIDATE_VERSION=0.0.2` rechecks that inventory.
-`make prerelease` adds formatting and native Debug tests.
-`make prerelease-hardening` runs native x86_64 GNU memory and race checks and
-the full ARM suites with performance benchmarks under QEMU.
+`make prerelease` adds formatting and native Debug smoke tests.
+`make prerelease-hardening` runs full Release performance gates and
+correctness suites on GNU and musl for native x86_64 and emulated Linux
+ARM, then the native GNU Debug suite, memory checks and race checks.
+Run `make benchmark-suite` separately for the workloads under `demo/`.
+Their correctness checks are available with `ctest -L '^demo_benchmark$'`
+in a fully built test directory.
 The **Apple Silicon diagnostics** workflow runs native correctness, extracted
 SDK checks, and upstream Lua performance checks on branch pushes and manual
 dispatch. Linux diagnostics and release verification use the local matrix,

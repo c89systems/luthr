@@ -112,6 +112,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME "${test}" COMMAND embed_${runtime} "${CMAKE_CURRENT_SOURCE_DIR}/embed.lua"
       "${op}" "${mode}" "${readers}" 1200 64 1 "${updates}" 1 generational)
     set_tests_properties("${test}" PROPERTIES LABELS "runtime;benchmark;memcheck" TIMEOUT 60)
+    if(NOT CMAKE_CROSSCOMPILING_EMULATOR AND NOT runtime STREQUAL "sweep")
+      set_property(TEST "${test}" APPEND PROPERTY LABELS smoke)
+    endif()
     if(runtime STREQUAL "luthr")
       set_property(TEST "${test}" APPEND PROPERTY LABELS parallel)
     endif()
@@ -397,6 +400,10 @@ add_test(NAME gc_serial_mixed_records_pacing COMMAND "${CMAKE_COMMAND}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/GcSerialPacing.cmake")
 set_tests_properties(gc_serial_mixed_records_pacing PROPERTIES
   LABELS "runtime;parallel;benchmark" TIMEOUT 120)
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  set_property(TEST gc_allocation_bound gc_serial_mixed_records_pacing
+    APPEND PROPERTY LABELS smoke)
+endif()
 endif()
 set(scale_arguments "-Dluthr=$<TARGET_FILE:scheduled_luthr>"
   "-Dlibrary=$<TARGET_FILE:luthr_shared>"
@@ -495,7 +502,7 @@ foreach(case IN ITEMS "1;10;0" "100;10;4950" "1000;2;499500" "10000;10;49995000"
   list(GET case 2 expected)
   add_test(NAME skynet_${leaves} COMMAND ${cli_test_target} -W --max-threads 2
     "${skynet_dir}/luthr/skynet.lua" ${leaves} 1 ${batch} "$<TARGET_FILE:compat_fixture>")
-  set_tests_properties(skynet_${leaves} PROPERTIES LABELS "runtime;benchmark;parallel"
+  set_tests_properties(skynet_${leaves} PROPERTIES LABELS "runtime;benchmark;parallel;demo_benchmark"
     PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
 endforeach()
 foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
@@ -511,18 +518,18 @@ foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
   add_test(NAME ${test_name} COMMAND ${cli_test_target} -E -W --max-threads 2
     "${demo_dir}/common/luthr/messages.lua" ${workload} ${actors} 1 ${steps}
     "$<TARGET_FILE:compat_fixture>")
-  set_tests_properties(${test_name} PROPERTIES LABELS "runtime;benchmark;parallel"
+  set_tests_properties(${test_name} PROPERTIES LABELS "runtime;benchmark;parallel;demo_benchmark"
     PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
 endforeach()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
     add_test(NAME skynet_python3
       COMMAND "${Python3_EXECUTABLE}" -E -s -B "${skynet_dir}/python3/test_skynet.py")
-    set_tests_properties(skynet_python3 PROPERTIES LABELS "benchmark" TIMEOUT 60)
+    set_tests_properties(skynet_python3 PROPERTIES LABELS "benchmark;demo_benchmark" TIMEOUT 60)
     add_test(NAME messages_suite COMMAND "${Python3_EXECUTABLE}" -I -B
       "${demo_dir}/common/test_suite.py" "$<TARGET_FILE:${cli_test_target}>"
       "$<TARGET_FILE:compat_fixture>")
-    set_tests_properties(messages_suite PROPERTIES LABELS "benchmark" TIMEOUT 120)
+    set_tests_properties(messages_suite PROPERTIES LABELS "benchmark;demo_benchmark" TIMEOUT 120)
   endif()
   foreach(workload IN ITEMS skynet big thread_ring ping_pong bounded_buffer snapshot mandelbrot)
     add_custom_target(benchmark_${workload}
@@ -580,7 +587,7 @@ include(LuaApplications.cmake)
 foreach(application IN LISTS lua_applications)
   foreach(runtime IN ITEMS upstream luthr)
     set(widths 1)
-    set(labels "runtime;compatibility;application;memcheck;qemu_smoke")
+    set(labels "runtime;compatibility;application;memcheck;smoke")
     if(runtime STREQUAL "luthr")
       list(APPEND widths 4)
       list(APPEND labels parallel)
@@ -619,6 +626,17 @@ add_custom_target(benchmark_lua
 
 option(LUTHR_PERFORMANCE_GATE "Check upstream wall time and app scaling with CTest" OFF)
 if(LUTHR_PERFORMANCE_GATE)
+  add_test(NAME lua_performance_basic COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
+    -Dperformance_gate=ON -Dbasic=ON -Dsamples=3 -Dwarmups=1
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-basic/lua"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkLua.cmake")
+  add_test(NAME lua_app_performance_basic COMMAND "${CMAKE_COMMAND}" ${scheduled_arguments}
+    -Dperformance_gate=ON -Dbasic=ON -Dsamples=3 -Dwarmups=1 -Dwork_divisor=8
+    "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-basic/apps"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake")
+  set_tests_properties(lua_performance_basic lua_app_performance_basic
+    PROPERTIES LABELS "performance_basic" RUN_SERIAL TRUE TIMEOUT 180
+    ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
   add_test(NAME lua_performance_gate COMMAND "${CMAKE_COMMAND}" ${benchmark_arguments}
     -Dperformance_gate=ON
     "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/performance-gate/lua"
@@ -645,7 +663,7 @@ foreach(case IN ITEMS language native files_modules metatables diagnostics corou
       "${CMAKE_CURRENT_SOURCE_DIR}/${case}.lua" "${collector}"
       "${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/direct")
     set_tests_properties(lua_e2e_${case}_${collector}
-      PROPERTIES LABELS "runtime;compatibility;memcheck;qemu_smoke" TIMEOUT 30)
+      PROPERTIES LABELS "runtime;compatibility;memcheck;smoke" TIMEOUT 30)
     add_test(NAME lua_compat_${case}_${collector} COMMAND "${CMAKE_COMMAND}"
       "-Dupstream=$<TARGET_FILE:upstream_lua>" "-Dluthr=$<TARGET_FILE:luthr_test_host>"
       "-Dupstream_compiler=$<TARGET_FILE:upstream_luac>"
@@ -657,7 +675,7 @@ foreach(case IN ITEMS language native files_modules metatables diagnostics corou
       "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/${case}-${collector}/comparison"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/CompareLua.cmake")
     set_tests_properties(lua_compat_${case}_${collector}
-      PROPERTIES LABELS "runtime;compatibility;qemu_smoke" TIMEOUT 30)
+      PROPERTIES LABELS "runtime;compatibility;smoke" TIMEOUT 30)
   endforeach()
 endforeach()
 

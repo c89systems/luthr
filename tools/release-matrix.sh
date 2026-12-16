@@ -22,10 +22,11 @@ if [[ $mode == release ]]; then
 fi
 mapfile -t targets < cmake/ReleaseTargets.txt
 for target in "${targets[@]}"; do
-  if [[ $mode == hardening && $target != armhf-* && $target != aarch64-* ]]; then
+  if [[ $mode == hardening && $target == arm64-apple-darwin ]]; then
     continue
   fi
   printf '\n== %s ==\n' "$target"
+  started=$SECONDS
   if [[ $target == arm64-apple-darwin ]]; then
     run_make package TARGET="$target" CONFIG=release BUILD_TESTING=OFF TEST_RUNNER=
     continue
@@ -52,23 +53,22 @@ for target in "${targets[@]}"; do
   release_dir="build/$target/release"
   [[ $target != x86_64-linux-gnu ]] || release_dir=build/release
   performance=ON
+  hardening=ON
   build_args=()
-  if [[ -n $runner && $mode == release ]]; then
-    performance=OFF
-    build_args=(--target qemu_smoke_build)
+  if [[ $mode == release ]]; then
+    hardening=OFF
+    build_args=(--target smoke_build)
+    if [[ -n $runner ]]; then performance=OFF; fi
   fi
   options=(TARGET="$target" CONFIG=release BUILD_TESTING=ON PERFORMANCE_GATE="$performance" TEST_RUNNER="$runner")
   run_make configure "${options[@]}"
   cmake --build "$release_dir" --parallel "$jobs" "${build_args[@]}"
-  if [[ $performance == ON ]]; then
-    cmake "-Dbuild_dir=$release_dir" -Dperformance_gate=ON -Drelease_matrix=ON -P tests/RunTests.cmake
-  else
-    ctest --test-dir "$release_dir" -L '^qemu_smoke$' \
-      --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
-  fi
+  cmake "-Dbuild_dir=$release_dir" "-Dperformance_gate=$performance" \
+    "-Dhardening=$hardening" -Drelease_matrix=ON -P tests/RunTests.cmake
   if [[ $mode == release ]]; then
     cmake --build "$release_dir" --target package_sdk --parallel "$jobs"
   fi
+  printf 'Completed %s in %ds\n' "$target" "$((SECONDS - started))"
 done
 if [[ $mode == release ]]; then
   run_make package-checksums

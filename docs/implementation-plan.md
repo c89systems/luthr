@@ -14,12 +14,13 @@ The [build guide](building.md) gives the commands for the checks below.
 | Performance | At most 1.30× upstream one-worker wall time in each enabled gate, with warnings at 1.25× or above and a required two-worker app speedup |
 | Artifacts | Interpreter, bytecode compiler, static/shared libraries, headers, public exports, relocatable CMake and pkg-config metadata, and installed consumers |
 
-The local release matrix runs native x86_64 Release suites with performance
-gates and Linux ARM runtime smoke tests under QEMU. It verifies the extracted
+The local release matrix runs smoke tests with basic performance gates on
+native x86_64 and Linux ARM smoke tests under QEMU. It verifies the extracted
 SDK artifacts for all targets, including the Darwin archive built with osxcross.
-Use `make prerelease` for a warm rehearsal with native GNU Debug tests and
-`make prerelease-hardening` for the additional native memory and race checks
-and the full ARM QEMU suites with performance gates.
+Use `make prerelease` for a warm rehearsal with native GNU Debug smoke tests
+and `make prerelease-hardening` for full Linux suites and performance gates,
+including ARM under QEMU, plus native memory and race checks. The demo
+benchmarks run separately.
 
 Report which CPU and runner produced each timing. The optional GitHub Actions
 workflow supplies native Apple Silicon correctness, consumer, and performance
