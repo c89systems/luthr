@@ -587,6 +587,9 @@ typedef struct LuaTracePlan {
   GCObject **finalizer_tail;
   GCObject *finalizer_new;
   GCObject **finalizer_newtail;
+  LuaTraceList displaced;  /* registrations outside descending ticket order */
+  GCObject **finalizer_cursor;  /* last insertion, then the merge position */
+  uint64_t penultimate;  /* ticket before the last insertion */
   LuaFinalizerOrder finalizer_order;
   uint64_t round_changes;
   uint64_t clear_changes;

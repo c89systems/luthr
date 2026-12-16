@@ -1222,6 +1222,10 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
   g->trace_plan.finalizer_tail = NULL;
   g->trace_plan.finalizer_new = NULL;
   g->trace_plan.finalizer_newtail = &g->trace_plan.finalizer_new;
+  g->trace_plan.displaced.head = NULL;
+  g->trace_plan.displaced.tail = &g->trace_plan.displaced.head;
+  g->trace_plan.finalizer_cursor = &g->trace_plan.finalizer_new;
+  g->trace_plan.penultimate = 0;
   g->trace_plan.finalizer_order = (LuaFinalizerOrder){0};
   g->trace_plan.base_marked = g->GCmarked;
   __atomic_store_n(&g->trace_plan.phase, TRACE_INIT, __ATOMIC_RELAXED);
@@ -1969,7 +1973,7 @@ static void sortfinalizers (GCObject **head, GCObject ***tail, int task) {
 void luaC_readytrace (global_State *g) {
   LuaTracePlan *plan = &g->trace_plan;
   unsigned ready = g->gray != NULL || luaC_pagetracepending(g) || plan->next != NULL ||
-    plan->pending != NULL || plan->finalizer_order.unordered ||
+    plan->pending != NULL || plan->displaced.head != NULL ||
     (plan->finalizers != NULL &&
       (plan->phase == TRACE_FINALIZERS || !iswhite(g, *plan->finalizers)));
   __atomic_store_n(&g->trace_workers, ready, __ATOMIC_RELEASE);
@@ -2057,6 +2061,61 @@ static int markfinalizerleaf (global_State *g, GCObject *object) {
   return 1;
 }
 
+/* Registration usually publishes in reverse ticket order. Keep that run
+** intact. If a delayed publication would cut the run short, replace just
+** its last element when the new ticket fits there. Only displaced objects
+** need radix passes. Both lists retain the ordinary finalizer links. */
+static void selectfinalizer (LuaTracePlan *plan, GCObject *object) {
+  GCObject *last = *plan->finalizer_cursor;
+  uint64_t stamp = *finalizerstamp(object);
+  object->next = NULL;
+  if (last == NULL || stamp < *finalizerstamp(last)) {
+    if (last != NULL) plan->penultimate = *finalizerstamp(last);
+    plan->finalizer_cursor = plan->finalizer_newtail;
+    *plan->finalizer_newtail = object;
+    plan->finalizer_newtail = &object->next;
+    return;
+  }
+  if (plan->penultimate == 0 || stamp < plan->penultimate) {
+    *plan->finalizer_cursor = object;
+    plan->finalizer_newtail = &object->next;
+    object = last;
+  }
+  *plan->displaced.tail = object;
+  plan->displaced.tail = &object->next;
+  observefinalizer(&plan->finalizer_order, object);
+}
+
+/* Finish sorting the displaced registrations, then merge by descending
+** ticket. Each comparison consumes one item of the same trace budget. */
+static unsigned mergefinalizers (LuaTracePlan *plan, unsigned limit) {
+  LuaTraceList *other = &plan->displaced;
+  unsigned work = 0;
+  if (plan->finalizer_order.unordered)
+    work = orderfinalizers(&plan->finalizer_order, &other->head,
+                            &other->tail, limit, 0);
+  while (work < limit && other->head != NULL) {
+    GCObject *current = *plan->finalizer_cursor;
+    GCObject *next = other->head;
+    work++;
+    if (current == NULL) {
+      *plan->finalizer_newtail = next;
+      plan->finalizer_newtail = other->tail;
+      other->head = NULL;
+      break;
+    }
+    if (*finalizerstamp(current) > *finalizerstamp(next))
+      plan->finalizer_cursor = &current->next;
+    else {
+      other->head = next->next;
+      next->next = current;
+      *plan->finalizer_cursor = next;
+      plan->finalizer_cursor = &next->next;
+    }
+  }
+  return work;
+}
+
 static unsigned discoverfinalizers (global_State *g, unsigned limit) {
   LuaTracePlan *plan = &g->trace_plan;
   unsigned count = 0;
@@ -2074,10 +2133,7 @@ static unsigned discoverfinalizers (global_State *g, unsigned limit) {
     else {
       if (object == g->finobjsur) g->finobjsur = object->next;
       *plan->finalizers = object->next;
-      object->next = NULL;
-      *plan->finalizer_newtail = object;
-      plan->finalizer_newtail = &object->next;
-      observefinalizer(&plan->finalizer_order, object);
+      selectfinalizer(plan, object);
       if (markfinalizerleaf(g, object)) continue;
       /* Discover every candidate before tracing their outgoing edges. Doing
       ** so in an earlier batch could hide another unreachable finalizable
@@ -2090,6 +2146,7 @@ static unsigned discoverfinalizers (global_State *g, unsigned limit) {
   }
   if (plan->finalizers != NULL && *plan->finalizers == g->finobjold1)
     plan->finalizers = NULL;
+  if (plan->finalizers == NULL) plan->finalizer_cursor = &plan->finalizer_new;
   if (plan->finalizers == NULL && plan->finalizer_gray != NULL) {
     *plan->finalizer_tail = g->gray;
     g->gray = plan->finalizer_gray;
@@ -2109,11 +2166,11 @@ void luaC_claimtrace (lua_State *L, LuaTraceWork *work, unsigned limit) {
   if (plan->phase == TRACE_PENDING)
     work->scanned += pendingfinalizers(g, limit) * sizeof(GCObject);
   else if (plan->phase == TRACE_FINALIZERS) {
-    unsigned finalized = discoverfinalizers(g, limit);
-    if (plan->finalizers == NULL && plan->finalizer_order.unordered &&
+    unsigned finalized = plan->finalizers != NULL
+                       ? discoverfinalizers(g, limit) : 0;
+    if (plan->finalizers == NULL && plan->displaced.head != NULL &&
         finalized < limit)
-      finalized += orderfinalizers(&plan->finalizer_order, &plan->finalizer_new,
-                                  &plan->finalizer_newtail, limit - finalized, 0);
+      finalized += mergefinalizers(plan, limit - finalized);
     work->scanned += finalized * sizeof(GCObject);
   }
   work->scanned += cast(lu_mem, g->GCmarked - marked);

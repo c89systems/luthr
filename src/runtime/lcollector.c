@@ -74,7 +74,7 @@ static void advanceclosedtrace (lua_State *L) {
     }
     if (plan->next != NULL || plan->deferred != NULL || plan->pending != NULL ||
         (plan->phase == TRACE_FINALIZERS &&
-         (plan->finalizers != NULL || plan->finalizer_order.unordered))) break;
+         (plan->finalizers != NULL || plan->displaced.head != NULL))) break;
     if (continueephemerons(g)) break;
     switch (plan->phase) {
       case TRACE_PENDING:

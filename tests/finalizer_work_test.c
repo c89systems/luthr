@@ -258,27 +258,52 @@ static int ordered_finalizer(lua_State *L) {
   return 0;
 }
 
+/* With GC stopped, simulate producers publishing after other ticket holders.
+ * Reverse pairs for an already ordered second list, reverse fours to require
+ * sorting, and delay the newest of eight past several older registrations. */
+static void reorder_publications(global_State *g, int width) {
+  GCObject *first = g->new_finalizers;
+  GCObject **link = &g->new_finalizers;
+  int j;
+  require(first != NULL);
+  for (j = 1; j < width; j++) {
+    GCObject *next = first->next;
+    require(next != NULL);
+    first->next = next->next;
+    next->next = *link;
+    *link = next;
+    if (width == 8)
+      link = &next->next;
+  }
+  if (first->next == NULL)
+    g->new_finalizers_tail = first;
+}
+
 static void finalize_across_coroutines(lua_State *L, int generational) {
   lua_State *owners[2];
-  int i;
+  int width, i;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
   owners[0] = lua_newthread(L);
   owners[1] = lua_newthread(L);
-  expected_order = 4;
-  for (i = 1; i <= 4; i++) {
-    lua_State *owner = owners[i % 2];
-    lua_newtable(owner);
-    lua_pushinteger(owner, i);
-    lua_setfield(owner, -2, "id");
-    lua_newtable(owner);
-    lua_pushcfunction(owner, ordered_finalizer);
-    lua_setfield(owner, -2, "__gc");
-    require(lua_setmetatable(owner, -2));
-    lua_pop(owner, 1);
+  for (width = 1; width <= 8; width *= 2) {
+    expected_order = 8 * LUA_TRACE_BATCH;
+    for (i = 1; i <= expected_order; i++) {
+      lua_State *owner = owners[i % 2];
+      lua_newtable(owner);
+      lua_pushinteger(owner, i);
+      lua_setfield(owner, -2, "id");
+      lua_newtable(owner);
+      lua_pushcfunction(owner, ordered_finalizer);
+      lua_setfield(owner, -2, "__gc");
+      require(lua_setmetatable(owner, -2));
+      lua_pop(owner, 1);
+      if (width > 1 && i % width == 0)
+        reorder_publications(G(L), width);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    require(expected_order == 0);
   }
-  lua_gc(L, LUA_GCCOLLECT);
-  require(expected_order == 0);
   lua_close(L);
 }
 
