@@ -1045,7 +1045,11 @@ l_sinline unsigned luaH_recordindex (LuaRecordShape shape, const TString *key) {
   unsigned i;
   if (shape & LUA_RECORD_SINGLE) return cast(const void *, names) != key;
   array = cast(const Table *, names);
-  for (i = 0; i < array->asize; i++)
+  if (array->asize == 0 || cast(const void *, getArrVal(array, 0)->gc) == key)
+    return 0;
+  if (array->asize == 1 || cast(const void *, getArrVal(array, 1)->gc) == key)
+    return 1;
+  for (i = 2; i < array->asize; i++)
     if (cast(const void *, getArrVal(array, i)->gc) == key) return i;
   return array->asize;
 }

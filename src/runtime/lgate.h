@@ -49,13 +49,14 @@ enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
 enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 
 #if (defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))) || \
-    (defined(__arm__) && defined(__linux__))
+    ((defined(__arm__) || defined(__x86_64__)) && defined(__linux__))
 #define LUA_CARRIER_STORAGE 1
 #else
 #define LUA_CARRIER_STORAGE 0
 #endif
 
-#if (LUA_ARM_VARIANTS || (defined(__aarch64__) && defined(__linux__))) && \
+#if (LUA_ARM_VARIANTS || ((defined(__aarch64__) || defined(__x86_64__)) && \
+                          defined(__linux__))) && \
     !defined(HARDSTACKTESTS)
 #define LUA_CARRIER_INTEGER_CALLBACKS 1
 #else
@@ -72,7 +73,7 @@ enum { LUA_NATIVE_PAIR_TAG_SHIFT = 24 };
 #define LUA_NATIVE_STORAGE_TAG 3u
 #endif
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
 #define LUA_NATIVE_RESULT_VIEW 1
 #define LUA_NATIVE_STORAGE_TAG (UINT64_C(63) << LUA_ARGUMENT_TAG_SHIFT)
 #define LUA_NATIVE_STORAGE_EPOCH_SHIFT 16

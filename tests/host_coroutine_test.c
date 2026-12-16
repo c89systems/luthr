@@ -179,6 +179,69 @@ static void check_reads(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
+/* Reenter on a native frame. A return observation must be invalidated by
+ * the next write, even if the new value has the same Lua type. */
+static int reenter(lua_State *L) {
+  for (int i = 0; i < 2048; ++i) {
+    size_t size;
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, i);
+    lua_call(L, 1, 1);
+    require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == 3 * i - 2);
+    lua_pop(L, 1);
+    lua_pushvalue(L, 2);
+    lua_pushinteger(L, i);
+    lua_call(L, 1, 1);
+    if (i % 2) {
+      require(lua_type(L, -1) == LUA_TSTRING);
+      const char *value = lua_tolstring(L, -1, &size);
+      require(value && size == 3 && !memcmp(value, "a\0b", 3));
+    } else
+      require(lua_isnil(L, -1));
+    lua_pushliteral(L, "next");
+    lua_replace(L, -2);
+    require(!strcmp(lua_tolstring(L, -1, &size), "next") && size == 4);
+    lua_pop(L, 1);
+    require(lua_gettop(L) == 2);
+  }
+  return 0;
+}
+
+static void check_reentry(lua_State *L) {
+  lua_pushcfunction(L, reenter);
+  require(luaL_dostring(L, "return function(i) return 3*i-2 end, "
+                           "function(i) if i%2 == 1 then return 'a\\0b' end "
+                           "return nil end") == LUA_OK);
+  require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+  require(luaL_dostring(L, "local r = {x=1,y=2,z=3,w=4}\n"
+                           "local function read(k) return r[k] end\n"
+                           "local function write(k,x) r[k]=x end\n"
+                           "return read, write") == LUA_OK);
+  for (int i = 0; i < 256; ++i) {
+    const char *key = (const char *[]){"x", "y", "z", "w"}[i % 4];
+    lua_pushvalue(L, -1);
+    lua_pushstring(L, key);
+    if (i % 3 == 0)
+      lua_pushnil(L);
+    else if (i % 3 == 1)
+      lua_pushinteger(L, LUA_MAXINTEGER - i);
+    else
+      lua_pushstring(L, key);
+    require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+    lua_pushvalue(L, -2);
+    lua_pushstring(L, key);
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    if (i % 3 == 0)
+      require(lua_isnil(L, -1));
+    else if (i % 3 == 1)
+      require(lua_tointeger(L, -1) == LUA_MAXINTEGER - i);
+    else
+      require(!strcmp(lua_tostring(L, -1), key));
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 2);
+}
+
 static void *fail_once(void *ud, void *ptr, size_t old, size_t size) {
   int *fail = ud;
   if (*fail && !ptr && size) {
@@ -253,6 +316,7 @@ int main(int argc, char **argv) {
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_storage(L);
   check_reads(L);
+  check_reentry(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
     if (i == 16 || i == 32)
