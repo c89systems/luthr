@@ -23,6 +23,8 @@
   for the same worker.
 - Concurrent callback registrations share an atomic admission limit and
   distribute their active roots across the VM's task shards.
+- Native string pushes can reuse interned short strings when a host fills
+  the same buffer with different keys.
 - Channels can transfer scalar values directly to queued receivers and
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools

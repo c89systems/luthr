@@ -703,6 +703,41 @@ l_sinline __attribute__((always_inline)) TString *scanshortbucket (
   return NULL;
 }
 
+/* A native buffer can change on every call. Probe its current contents
+** under a storage ticket, which retains the index through concurrent
+** resizes. Only inspect the weak chain outside marking and sweeping.
+** Absence and long chains fall back to ordinary interning. */
+TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
+                           int cstring) {
+  global_State *g = G(L);
+  LuaStringCache *cache = L->strcache;
+  LuaStringIndex *index;
+  stringtable *tb;
+  uintptr_t head;
+  unsigned hash, set;
+  TString *result;
+  int exhausted;
+  if (cache == NULL || cache->epoch != g->strcache_epoch || luaC_sweeping(L))
+    return NULL;
+  if (cstring) {
+    len = 0;
+    while (len <= LUAI_MAXSHORTLEN && str[len] != '\0') len++;
+    if (len > LUAI_MAXSHORTLEN) return NULL;
+  }
+  lua_assert(len <= LUAI_MAXSHORTLEN);
+  if (len <= 1) return luaS_trycachedshort(L, str, len);
+  hash = luaS_hash(str, len, g->seed);
+  tb = stringtableof(g, hash);
+  index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
+  head = __atomic_load_n(bucketfor(index, hash), __ATOMIC_ACQUIRE);
+  result = scanshortbucket(buckethead(head), str, len, hash, 0, &exhausted);
+  if (result != NULL) {
+    set = cstring ? point2uint(str) % STRCACHE_N : shortstringset(str, len);
+    rememberstring(L, set, result, !cstring && memchr(str, 0, len) != NULL);
+  }
+  return result;
+}
+
 /* A managed reader can borrow an interned key through the weak cutoff.
 ** During sweep, claim the bucket before examining its weak chain. */
 luaAT_entry(static, TString *, tryinsertshort,

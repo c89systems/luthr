@@ -129,6 +129,11 @@ The task root owns the private allocation nursery across suspension and
 resumption. Ordinary host coroutines carry no nursery buffers. A task
 closes its nursery before running cleanup that can reenter Lua.
 
+On a native string cache miss, a stack reader can retain the intern table
+while probing up to eight entries for a matching short string. It roots a
+match on the stack before releasing the table. Marking, sweeping, an expired
+cache or an unsuccessful probe sends the caller through ordinary interning.
+
 The collector sweeps pooled short strings by page. Before reusing a dead
 string's slot, it removes the string from the weak intern table. A busy
 bucket defers reclamation until a later sweep attempt.

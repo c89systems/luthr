@@ -324,6 +324,30 @@ static void intern_hits(lua_State *state) {
   measured--;
   require(world_locks == 0);
   watched = NULL;
+
+  /* Vary one source buffer beyond the pointer cache's associativity.
+   * Root the canonical strings on a different stack and include binary keys
+   * with the same prefix. The host must still get the exact original bytes. */
+  {
+    char source[] = "key-0\0suffix";
+    const char *text[10], *binary[10];
+    require(lua_checkstack(state, 20));
+    for (i = 0; i < 10; i++) {
+      source[4] = (char)('0' + i);
+      text[i] = lua_pushstring(state, source);
+      binary[i] = lua_pushlstring(state, source, sizeof(source) - 1);
+      require(binary[i] != text[i]);
+    }
+    entries = 0;
+    for (i = 0; i < 10; i++) {
+      source[4] = (char)('0' + i);
+      require(lua_pushstring(other, source) == text[i]);
+      require(lua_pushlstring(other, source, sizeof(source) - 1) == binary[i]);
+      lua_pop(other, 2);
+    }
+    require(entries == 0);
+    lua_pop(state, 20);
+  }
 }
 
 static void observe_warning(void *context, const char *message,

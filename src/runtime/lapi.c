@@ -1036,6 +1036,28 @@ static __attribute__((noinline)) const char *pushlstringlocked (
   return s;
 }
 
+/* Consume the existing stack claim on a cache miss. Cache hits need no
+** storage epoch. A borrowed string becomes a stack root before withdrawal. */
+static __attribute__((noinline)) const char *pushinterned (
+    lua_State *L, const char *s, size_t len, int cstring, int replacebuffer) {
+  TString *ts;
+  const char *result = NULL;
+  if (!luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                            LUA_WORLD_ARM_TRACE)) {
+    luaX_leavebounded(L);
+    return NULL;
+  }
+  ts = luaS_borrowshort(L, s, len, cstring);
+  if (ts != NULL) {
+    if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
+    setsvalue2s(L, L->top.p - replacebuffer, ts);
+    if (!replacebuffer) api_incr_top(L);
+    result = getstr(ts);
+  }
+  luaX_leavesharedread(L);
+  return result;
+}
+
 /*
 ** Pushes on the stack a string with given length. The canonical empty
 ** string is selected without reading 's' when 'len' is zero.
@@ -1064,7 +1086,11 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       luaX_leavebounded(L);
       return s;
     }
-    luaX_leavebounded(L);
+    if (len <= LUAI_MAXSHORTLEN) {
+      const char *found = pushinterned(L, s, len, 0, replacebuffer);
+      if (found != NULL) return found;
+    }
+    else luaX_leavebounded(L);
   }
   return pushlstringlocked(L, s, len, replacebuffer);
 }
@@ -1106,7 +1132,8 @@ LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
       luaX_leavebounded(L);
       return s;
     }
-    luaX_leavebounded(L);
+    const char *found = pushinterned(L, s, 0, 1, 0);
+    if (found != NULL) return found;
   }
   lua_lock(L);
   if (s == NULL)
