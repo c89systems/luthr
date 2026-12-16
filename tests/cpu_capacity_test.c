@@ -14,24 +14,28 @@
 
 int main(int argc, char **argv) {
   struct bench_capacity capacity;
-  struct bench_capacity wide = {.cpus = 128, .cores = 32};
+  struct bench_capacity wide = {.cpus = 200};
   cpu_set_t original, selected;
   unsigned original_count;
   require(argc == 6);
-  require(luthr_capacity_slots(&wide) == 32);
+  require(luthr_capacity_slots(&wide) == wide.cpus);
   wide.status = BENCH_QUOTA_LIMITED;
   wide.quota_us = 100000;
   wide.period_us = 100000;
   require(luthr_capacity_slots(&wide) == 1);
   wide.quota_us = 275000;
   require(luthr_capacity_slots(&wide) == 3);
+  wide.quota_us = 20100000;
+  require(luthr_capacity_slots(&wide) == wide.cpus);
   wide.status = BENCH_QUOTA_UNKNOWN;
-  wide.cores = 0;
-  require(luthr_capacity_slots(&wide) == 128);
+  require(luthr_capacity_slots(&wide) == wide.cpus);
   require(bench_capacity_read(&capacity, argv[1], argv[2]) == 0);
   require(strcmp(bench_quota_name(capacity.status), argv[3]) == 0);
   original = capacity.affinity;
   original_count = capacity.cpus;
+  require(original_count == (unsigned)CPU_COUNT(&original));
+  if (capacity.status != BENCH_QUOTA_LIMITED)
+    require(luthr_capacity_slots(&capacity) == original_count);
   if (capacity.status == BENCH_QUOTA_LIMITED) {
     require(capacity.quota_us == strtoull(argv[4], NULL, 10));
     require(capacity.period_us == strtoull(argv[5], NULL, 10));

@@ -42,13 +42,13 @@ running until VM shutdown cancels and retires it.
 
 | Field | Default when zero |
 | --- | --- |
-| `parallelism` | Visible physical cores, or visible logical CPUs if core topology is unavailable. Limited by the CPU quota rounded up and the startup worker ceiling minus one. |
+| `parallelism` | Visible logical CPUs, including SMT siblings. Limited by the CPU quota rounded up and the startup worker ceiling minus one. |
 | `native_limit` | Carrier ceiling minus managed slots |
 | `carrier_limit` | Process worker limit. An explicit `native_limit` alone selects managed slots plus native permits. |
 | `callback_limit` | The selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
 
-Linux uses affinity and visible quotas. macOS uses the system core count.
+Linux uses affinity and visible quotas. macOS uses the online logical CPU count.
 The slot count stays fixed for the scheduler's lifetime. The scheduler starts
 one worker per managed slot plus one spare. Blocking native calls grow the
 live pool as needed. An explicit carrier ceiling must cover the managed slots

@@ -22,7 +22,7 @@ typedef struct luthr_lua_carrier_pin luthr_lua_carrier_pin;
  * process worker budget. Provider callback threads are host-owned;
  * callback_limit separately bounds their admitted entries. */
 typedef struct luthr_lua_scheduler_config {
-  /* Managed execution slots. Zero uses visible cores and the CPU quota. */
+  /* Managed slots. Zero uses visible logical CPUs and the CPU quota. */
   unsigned parallelism;
   /* Carrier ceiling. Zero uses the process limit or, with an explicit
    * native_limit, parallelism plus native_limit. */

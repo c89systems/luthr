@@ -30,7 +30,7 @@ that supply that state to the runtime.
 
 ## Capacity and admission
 
-- Size automatic managed width from visible cores and CPU quota. An explicit
+- Size automatic managed width from visible logical CPUs and CPU quota. An explicit
   `parallelism` can select other widths within the worker budget. Preserve a
   spare worker for native admission. Callback admission defaults to the
   managed width.

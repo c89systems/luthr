@@ -15,7 +15,7 @@ struct luthr_capacity {
 #if defined(__linux__)
   cpu_set_t affinity;
 #endif
-  unsigned cpus, cores;
+  unsigned cpus;
   enum luthr_quota status;
   uint64_t quota_us, period_us, effective_milli;
 };

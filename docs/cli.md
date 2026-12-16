@@ -77,7 +77,7 @@ LUTHR_MAX_THREADS=64 luthr app.lua
 ```
 
 The scheduler sizes its Lua slots once at startup. Automatic sizing uses
-visible physical cores, or logical CPUs when core topology is unavailable.
+the logical CPUs available to the process, including SMT siblings.
 A CPU quota can reduce that count, rounded up to a whole slot. A lower
 startup worker ceiling can reduce it further to leave room for a spare.
 The scheduler starts one worker per slot plus one spare and provisions
