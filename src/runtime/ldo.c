@@ -2444,11 +2444,13 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   LuaHostRead *trace = NULL;
   const TValue *output;
   if (frame == NULL) {
+    /* The reader uses scratch registers. Even a base frame with no
+    ** linked successor can accept its explicitly written results. */
     if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
         L->openupval != NULL || L->tbclist.p != L->stack.p ||
         L->resume_active || L->close_active || L->errorJmp != NULL ||
         L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
-        L->ci->next == NULL || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+        getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
         nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
     func = L->top.p - nargs - 1;
     if (!ttisLclosure(s2v(func))) return 0;

@@ -352,6 +352,60 @@ static void interrupt_read(lua_State *co, lua_Debug *ar) {
   (void)lua_yield(co, 0);
 }
 
+static void *first_call(void *arg) {
+  lua_State *co = arg;
+  int n;
+  require(lua_resume(co, NULL, 1, &n) == LUA_YIELD && n == 1);
+  require(lua_tointeger(co, -1) == 23);
+  lua_pop(co, 1);
+  return NULL;
+}
+
+/* Preserve the live prefix across a guarded read, collection and first
+ * frame installation by either a foreign carrier or a Lua caller. */
+static void check_first_entry(lua_State *L) {
+  require(luaL_dostring(L, "return function() return 23 end, function(x) "
+                           "local t = {x}; coroutine.yield(t[1]); "
+                           "return t[1] + 1 end") == LUA_OK);
+  int body = luaL_ref(L, LUA_REGISTRYINDEX);
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int paired = 0; paired <= 1; ++paired) {
+    if (paired)
+      require(luaL_dostring(L, "return coroutine.resume") == LUA_OK);
+    lua_State *co = lua_newthread(L);
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, body) == LUA_TFUNCTION);
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, read) == LUA_TFUNCTION);
+    require(lua_pcall(co, 0, 1, 0) == LUA_OK && lua_gettop(co) == 2);
+    require(lua_checkstack(co, LUA_MINSTACK));
+    lua_settop(co, LUA_MINSTACK + 2);
+    for (int i = 3; i <= LUA_MINSTACK + 2; ++i)
+      require(lua_isnil(co, i));
+    lua_settop(co, 2);
+    if (paired) {
+      /* Keep the coroutine rooted while resume consumes its argument. */
+      lua_pushvalue(L, -1);
+      lua_insert(L, -3);
+      lua_pushinteger(L, lua_tointeger(co, -1));
+      lua_pop(co, 1);
+      require(lua_pcall(L, 2, 2, 0) == LUA_OK);
+      require(lua_toboolean(L, -2) && lua_tointeger(L, -1) == 23);
+      lua_pop(L, 2);
+    } else {
+      pthread_t thread;
+      lua_gc(L, LUA_GCCOLLECT);
+      require(!pthread_create(&thread, NULL, first_call, co));
+      require(!pthread_join(thread, NULL));
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    int n;
+    require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
+    require(lua_tointeger(co, -1) == 24 && lua_tothread(L, -1) == co);
+    lua_pop(L, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, body);
+}
+
 static void check_resumes(lua_State *L, int ref) {
   lua_State *co = lua_newthread(L);
   int top = lua_gettop(L);
@@ -1115,6 +1169,7 @@ int main(int argc, char **argv) {
   check_refill_failure();
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  check_first_entry(L);
   check_repeated_reads(L);
   check_parallel_reads(L);
   check_reference_changes(L);

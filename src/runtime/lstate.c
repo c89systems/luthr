@@ -119,6 +119,19 @@ static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
   previous->next = NULL;
 }
 
+/* A host stack starts with just its C base frame. Bounded API operations
+** write every slot they push and the collector only scans below top.
+** Before a managed call can expose a register window beyond top, fill
+** its unused slots and link both spare frames under the stack gate. */
+void luaE_prepareframes (lua_State *L) {
+  StkId slot;
+  lua_assert(L->inline_stack && L->ci == &L->base_ci &&
+             L->base_ci.next == NULL && L->call_blocks == NULL);
+  for (slot = L->top.p; slot < L->stack_last.p + EXTRA_STACK; slot++)
+    setnilvalue2s(slot);
+  linkframes(&L->base_ci, L->frames, 2);
+}
+
 CallInfo *luaE_extendCI (lua_State *L, int err) {
   unsigned count = CALL_BLOCK_FRAMES;
   size_t bytes = callblockbytes(count);
@@ -326,8 +339,10 @@ l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
     cast(StkId, luaM_allocstack(L, (size + EXTRA_STACK) * sizeof(StackValue), 1));
   if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
   L1->tbclist.p = L1->stack.p;
-  for (i = 0; i < size + EXTRA_STACK; i++)
-    setnilvalue2s(L1->stack.p + i);  /* erase new stack */
+  if (embedded == NULL) {
+    for (i = 0; i < size + EXTRA_STACK; i++)
+      setnilvalue2s(L1->stack.p + i);
+  }
   L1->stack_last.p = L1->stack.p + size;
   if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
   /* initialize first ci */
@@ -394,7 +409,7 @@ static void f_luaopen (lua_State *L, void *ud) {
 ** preinitialize a thread with consistent values without allocating
 ** any memory (to avoid errors)
 */
-static void preinit_thread (lua_State *L, global_State *g, int dormant) {
+static void preinit_thread (lua_State *L, global_State *g, int dormant, int host) {
   G(L) = g;
   L->stack.p = NULL;
   L->ci = NULL;
@@ -443,7 +458,7 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->publish_previous = NULL;
   L->allocation = NULL;
   L->host_cache = 0;
-  L->inline_stack = 0;
+  L->inline_stack = cast_byte(host);
   L->strcache = NULL;
   L->require_slot = 0;
   L->preload_slot = 0;
@@ -485,7 +500,8 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->errfunc = 0;
   L->oldpc = 0;
   L->base_ci.previous = NULL;
-  linkframes(&L->base_ci, L->frames, 2);
+  if (host) L->base_ci.next = NULL;
+  else linkframes(&L->base_ci, L->frames, 2);
   luaX_initgate(&L->stack_gate, dormant);
 }
 
@@ -623,11 +639,9 @@ void luaE_reborrowhostcache (lua_State *L) {
 l_sinline void initthread (lua_State *L, lua_State *thread, int entries,
                             StkId embedded) {
   int inlined = embedded != NULL;
-  if (inlined) {
-    lua_assert(entries == 0 && !thread->participation.collector);
-    thread->inline_stack = 1;
-  }
-  else if (entries == 0) luaW_register(thread);
+  lua_assert(inlined == thread->inline_stack);
+  lua_assert(!inlined || (entries == 0 && !thread->participation.collector));
+  if (!inlined && entries == 0) luaW_register(thread);
   if (!inlined && thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
@@ -728,7 +742,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
     setthvalue2s(L, L->top.p, L1);
     api_incr_top(L);
   }
-  preinit_thread(L1, g, entries != 0);
+  preinit_thread(L1, g, entries != 0, 0);
   /* No safepoint has exposed this fresh gate. Retain it while stack allocation
   ** can park the parent, so a concurrent scanner cannot read partial bounds.
   ** The parent supplies participation; the child must not add an active entry
@@ -813,7 +827,7 @@ static __attribute__((hot)) lua_State *hostthread (lua_State *L, int bounded) {
   thread->tt = LUA_VTHREAD;
   luaC_initmark(obj2gco(thread), luaC_newmark(g));
   thread->next = NULL;
-  preinit_thread(thread, g, 0);
+  preinit_thread(thread, g, 0, 1);
   initthread(L, thread, 0, storage->stack);
   luaW_publishhost(thread);
   /* Both callers already excluded collector ownership. The allocation
@@ -978,7 +992,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->shrink_strings = 0;
   g->young_work = LUA_YOUNG_SURVIVOR;
   g->native_loop_bytes = 0;
-  preinit_thread(L, g, 0);
+  preinit_thread(L, g, 0, 0);
   L->allocation = &g->main_allocation;
   memset(L->allocation, 0, sizeof(*L->allocation));
   L->allocation->global = g;

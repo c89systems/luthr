@@ -29,6 +29,15 @@ A stop request precedes the scan. After joining the main stack, the
 collector takes any children published during the stop before inspecting
 the quiescent heap.
 
+An inline stack starts with its C base frame. Bounded API operations
+initialize each value before advancing the stack top. A guarded read
+uses scratch registers and writes only its results back to the stack.
+The collector scans the live prefix. On the first managed entry, the
+gate owner initializes the remaining slots to nil and links the two
+reserved call frames before dispatch can expose a larger register range.
+This transition also applies when another thread first enters the child
+or a Lua caller resumes it through a paired stack reservation.
+
 When a host passes a parent to `lua_resume`, the VM samples its C call
 depth and releases the parent before entering the child. A parent with
 zero C depth permits the same guarded reads as a null parent. A pending

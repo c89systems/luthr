@@ -339,6 +339,7 @@ void luaX_endreserve (lua_State *target, int reservation) {
 
 static void preparecall (lua_State *L, NativeStackContext *context) {
   LuaPolicy *policy = luaX_contextpolicy(context);
+  if (l_unlikely(L->base_ci.next == NULL)) luaE_prepareframes(L);
   if (policy != NULL || L->policy != NULL) {
     LuaExecution *execution = context->execution;
     if (policy == NULL && execution != NULL && execution->empty_policy == G(L))

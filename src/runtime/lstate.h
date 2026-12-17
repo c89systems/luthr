@@ -933,6 +933,7 @@ LUAI_FUNC void luaE_returnhostpages (lua_State *L);
 LUAI_FUNC void luaE_retirethread (lua_State *L, lua_State *thread);
 LUAI_FUNC void luaE_trimstringcaches (lua_State *L);
 LUAI_FUNC lu_mem luaE_threadsize (lua_State *L);
+LUAI_FUNC void luaE_prepareframes (lua_State *L);
 LUAI_FUNC CallInfo *luaE_extendCI (lua_State *L, int err);
 LUAI_FUNC int luaE_cantrimCI (lua_State *L);
 LUAI_FUNC void luaE_shrinkCI (lua_State *L, lua_State *owner);

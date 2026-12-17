@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Fresh host coroutines defer initializing unused stack slots and spare
+  call frames until their first managed entry.
 - Host coroutines can use a shared metatable's cached absence of `__gc`
   and `__newindex` when constructing private tables. Writes to unrelated
   interned keys preserve these entries under layout ownership.
