@@ -26,7 +26,6 @@ static LuaObjectLock *objectlock (GCObject *object) {
 }
 
 enum { VERSION_ENTER_LOCAL, VERSION_ENTER_SHARED, VERSION_TRY, VERSION_LEAVE };
-enum { ACCESS_OWNED = 1, ACCESS_BORROWED };
 
 static int claimvalues (uint64_t *sequence, int drain) {
   /* Holding the gate closes admission to new scalar transfers. A
@@ -56,8 +55,7 @@ l_sinline int version (GCObject *object, LuaObjectLock *lock, int transition) {
       else {
         unsigned delta = transition == VERSION_LEAVE && object->tt == LUA_VTABLE
                          ? LUA_TABLE_VERSION_STEP - 1 : 1;
-        __atomic_store_n(sequence, __atomic_load_n(sequence, __ATOMIC_RELAXED) +
-                                     delta, __ATOMIC_RELEASE);
+        luaA_advanceversion(sequence, delta);
       }
     }
   }
@@ -65,7 +63,6 @@ l_sinline int version (GCObject *object, LuaObjectLock *lock, int transition) {
 }
 
 static int tryaccess (lua_State *, LuaObjectLock *, GCObject *, int);
-static void unlockwatched (lua_State *, LuaObjectLock *);
 
 static int mutatoraccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
   if (object != NULL && lock == objectlock(object) && luaA_local(L, object)) {
@@ -81,24 +78,12 @@ static int mutatoraccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
   return tryaccess(L, lock, object, VERSION_ENTER_SHARED);
 }
 
-static int tryownership (LuaObjectLock *lock, uintptr_t token) {
-  uintptr_t word = __atomic_load_n(&lock->word, __ATOMIC_SEQ_CST);
-  uintptr_t owner = word & ~LUA_OBJECT_WAITING;
-  lua_assert(!(token & LUA_OBJECT_WAITING));
-  if (owner == token) return ACCESS_BORROWED;
-  if (owner == 0 && __atomic_compare_exchange_n(&lock->word, &word,
-          token | (word & LUA_OBJECT_WAITING), 0, __ATOMIC_SEQ_CST,
-          __ATOMIC_RELAXED))
-    return ACCESS_OWNED;
-  return 0;
-}
-
 static int tryaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
                       int transition) {
-  int held = tryownership(lock, cast(uintptr_t, luaX_token(L)));
+  int held = luaA_tryownership(lock, cast(uintptr_t, luaX_token(L)));
   if (held != ACCESS_OWNED) return held;
   if (!version(object, lock, transition)) {
-    unlockwatched(L, lock);
+    luaA_unlockwatched(L, lock);
     return 0;
   }
   return held;
@@ -114,15 +99,11 @@ int luaA_tryscan (lua_State *L, GCObject *object) {
   return reservation;
 }
 
-static void unlockwatched (lua_State *L, LuaObjectLock *lock) {
-  /* Either the release observes the waiter bit, or the observer's next
-  ** predicate check sees the released ownership. */
-  if (__atomic_exchange_n(&lock->word, 0, __ATOMIC_SEQ_CST) & LUA_OBJECT_WAITING) {
-    LuaWorld *world = &G(L)->world;
-    luaX_checksync(pthread_mutex_lock(&world->mutex));
-    luaQ_wake(&world->changed, &world->waiters);
-    luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  }
+void luaA_notifyaccess (lua_State *L) {
+  LuaWorld *world = &G(L)->world;
+  luaX_checksync(pthread_mutex_lock(&world->mutex));
+  luaQ_wake(&world->changed, &world->waiters);
+  luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
 void luaA_endscan (lua_State *L, GCObject *object, int reservation) {
@@ -130,7 +111,7 @@ void luaA_endscan (lua_State *L, GCObject *object, int reservation) {
   lua_assert(reservation != 0 && luaA_lockowner(lock) == luaX_token(L));
   if (reservation == ACCESS_OWNED) {
     version(object, lock, VERSION_LEAVE);
-    unlockwatched(L, lock);
+    luaA_unlockwatched(L, lock);
   }
 }
 
@@ -219,13 +200,13 @@ void luaA_beginlock (lua_State *L, LuaObjectLock *lock, LuaObjectScope *scope) {
 
 int luaA_begindetached (lua_State *L, LuaObjectLock *lock) {
   uintptr_t token = cast(uintptr_t, luaQ_ownertoken());
-  int held = tryownership(lock, token);
+  int held = luaA_tryownership(lock, token);
   if (!held) {
     LuaWorld *world = &G(L)->world;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
     do {
       luaA_watchlock(lock);
-      held = tryownership(lock, token);
+      held = luaA_tryownership(lock, token);
       if (!held) luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
     } while (!held);
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
@@ -235,7 +216,7 @@ int luaA_begindetached (lua_State *L, LuaObjectLock *lock) {
 
 void luaA_enddetached (lua_State *L, LuaObjectLock *lock) {
   lua_assert(luaA_lockowner(lock) == luaQ_ownertoken());
-  unlockwatched(L, lock);
+  luaA_unlockwatched(L, lock);
 }
 
 static void releasescope (lua_State *L, LuaObjectScope *scope) {
@@ -249,7 +230,7 @@ static void releasescope (lua_State *L, LuaObjectScope *scope) {
     if (object != NULL && scope->lock == objectlock(object) && luaA_local(L, object))
       __atomic_store_n(&scope->lock->word, 0, __ATOMIC_RELEASE);
     else
-      unlockwatched(L, scope->lock);
+      luaA_unlockwatched(L, scope->lock);
   }
 }
 

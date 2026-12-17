@@ -114,6 +114,55 @@ l_sinline int luaA_lockwatched (const LuaObjectLock *lock) {
 ** itself be awaiting collection. Return the reservation to luaA_endscan. */
 LUAI_FUNC int luaA_tryscan (lua_State *L, GCObject *object);
 LUAI_FUNC void luaA_endscan (lua_State *L, GCObject *object, int reservation);
+enum { ACCESS_OWNED = 1, ACCESS_BORROWED };
+
+l_sinline int luaA_tryownership (LuaObjectLock *lock, uintptr_t token) {
+  uintptr_t word = __atomic_load_n(&lock->word, __ATOMIC_SEQ_CST);
+  uintptr_t owner = word & ~LUA_OBJECT_WAITING;
+  lua_assert(!(token & LUA_OBJECT_WAITING));
+  if (owner == token) return ACCESS_BORROWED;
+  if (owner == 0 && __atomic_compare_exchange_n(&lock->word, &word,
+          token | (word & LUA_OBJECT_WAITING), 0, __ATOMIC_SEQ_CST,
+          __ATOMIC_RELAXED))
+    return ACCESS_OWNED;
+  return 0;
+}
+
+LUAI_FUNC void luaA_notifyaccess (lua_State *L);
+
+/* Either the release observes the waiter bit, or the observer's next
+** predicate check sees the released ownership. */
+l_sinline void luaA_unlockwatched (lua_State *L, LuaObjectLock *lock) {
+  if (__atomic_exchange_n(&lock->word, 0, __ATOMIC_SEQ_CST) & LUA_OBJECT_WAITING)
+    luaA_notifyaccess(L);
+}
+
+l_sinline void luaA_advanceversion (uint64_t *sequence, unsigned delta) {
+  __atomic_store_n(sequence, __atomic_load_n(sequence, __ATOMIC_RELAXED) +
+                             delta, __ATOMIC_RELEASE);
+}
+
+/* A single user value has no independent buffer writers. Ownership
+** alone serializes version changes. Multi-slot probes must also join
+** any direct scalar transfer before opening a write interval. */
+l_sinline int luaA_tryuserdata (lua_State *L, Udata *owner) {
+  int held;
+  lua_assert(owner->nuvalue != 0);
+  if (owner->nuvalue != 1) return luaA_tryscan(L, obj2gco(owner));
+  held = luaA_tryownership(&owner->access, cast(uintptr_t, luaX_token(L)));
+  if (held == ACCESS_OWNED) luaA_advanceversion(&owner->sequence, 1);
+  return held;
+}
+
+l_sinline void luaA_enduserdata (lua_State *L, Udata *owner, int held) {
+  lua_assert(held != 0 && owner->nuvalue != 0 &&
+             luaA_lockowner(&owner->access) == luaX_token(L));
+  if (held == ACCESS_OWNED) {
+    luaA_advanceversion(&owner->sequence, 1);
+    luaA_unlockwatched(L, &owner->access);
+  }
+}
+
 /* A VM-owned partition has permanent storage and needs no collectable root. */
 LUAI_FUNC void luaA_beginlock (lua_State *L, LuaObjectLock *lock,
                               LuaObjectScope *scope);

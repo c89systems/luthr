@@ -2,6 +2,34 @@ local spawn, channel = coroutine.spawn, coroutine.channel
 local workers, rounds = 12, 96
 local done = channel()
 
+-- A rendezvous holds its offer in one user value. Inspect it while the
+-- sender is parked and make sure collection and wake preserve identity.
+do
+    local q, ack = channel(0), channel(0)
+    spawn(function()
+        local self = coroutine.running()
+        for i = 1, rounds do
+            q:send(i)
+            assert(ack:recv() == i)
+            assert(coroutine.running() == self)
+        end
+        q:close()
+    end)
+    for i = 1, rounds do
+        while debug.getuservalue(q, 1) == nil do os.sleep(1) end
+        assert(debug.getuservalue(q, 1) == i)
+        local record = {ticket = i}
+        assert(debug.setuservalue(q, record, 1) == q)
+        if i % 16 == 0 then collectgarbage("collect") end
+        local value, more = q:recv()
+        assert(more and value == record and value.ticket == i)
+        assert(debug.getuservalue(q, 1) == nil)
+        ack:send(i)
+    end
+    local value, more = q:recv()
+    assert(value == nil and not more)
+end
+
 -- A scalar transfer and an ordinary userdata writer share the same slots.
 -- Only the first position can be replaced. The other positions must
 -- retain their values and the ring must still drain after close.

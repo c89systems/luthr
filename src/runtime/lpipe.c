@@ -103,7 +103,7 @@ static Pipe *enter (lua_State *L, Access *access) {
 
 static void endaccess (lua_State *L, Access *access) {
   if (access->reservation != 0) {
-    luaA_endscan(L, obj2gco(access->owner), access->reservation);
+    luaA_enduserdata(L, access->owner, access->reservation);
     access->reservation = 0;
   }
   else luaA_end(L, &access->object);
@@ -583,14 +583,14 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   luaC_tracepointer(L, obj2gco(owner));
   if (owner->nuvalue > 1 && (n = trybuffer(L, func, owner, sending)) >= 0)
     return n;
-  held = luaA_tryscan(L, obj2gco(owner));
+  held = luaA_tryuserdata(L, owner);
   if (!held) {
     luaSC_writeconflict(L, owner);
     /* Brief contention is common between withdrawal and a peer send.
     ** Bound retries before falling back to the ordinary object wait. */
     for (unsigned retry = 0; retry < 32 && !held; ++retry) {
       lua_spinpause();
-      held = luaA_tryscan(L, obj2gco(owner));
+      held = luaA_tryuserdata(L, owner);
     }
     if (!held) return -1;
   }
@@ -625,7 +625,7 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
     }
   }
-  luaA_endscan(L, obj2gco(owner), held);
+  luaA_enduserdata(L, owner, held);
   return n;
 }
 

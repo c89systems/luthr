@@ -128,6 +128,12 @@ while peer carriers continue executing. Park and wake operations coordinate
 readiness with context publication. A resumed task carries its state and
 ownership to the selected carrier.
 
+When dispatch has assigned a slot, an unpinned task returning from a wait
+can claim a free stack gate directly. It still joins outstanding stack
+accesses, checks collector requests and the storage epoch, and applies
+the current execution policy. A busy gate or a queued predecessor sends
+the task through ordinary admission.
+
 An execution slot is the scheduler's logical processor. It owns a run queue,
 allocation caches, and up to 96 retired spawn records with guarded stacks.
 At capacity, a processor moves 32 records to a shared reserve and releases
@@ -156,6 +162,10 @@ count and a time limit. The processor retains its peer rotation and dispatch
 count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
+
+Rendezvous channels and single-slot buffers use the object gate to
+serialize writers. An owning call advances the userdata version on entry
+and exit. A nested call borrows the existing write interval.
 
 Channels with multiple buffer slots can transfer a scalar by claiming the
 userdata's even version and making it odd. The transfer requires a free

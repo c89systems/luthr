@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Scheduled tasks can reclaim an idle stack directly after a wait.
+  Channel calls use the userdata gate directly for single-slot storage.
 - Minor collections can spread expensive sweeps across allocations
   when a single mutator would reach the heap goal before its first assist.
 - Fresh host coroutines defer initializing unused stack slots and spare

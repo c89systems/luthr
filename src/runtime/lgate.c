@@ -362,9 +362,39 @@ static void lockstate (lua_State *L, NativeStackContext *context) {
   luaW_enter(L);
 }
 
+/* A caller with capacity can reclaim a free gate. Publish the claim
+** before checking for collector requests, just like any managed entry. */
+l_sinline LUA_ARM_INLINE int tryresume (lua_State *L, NativeStackContext *context) {
+  LuaStackWord expected = 0;
+  if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
+        cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
+        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+    LuaWorld *world = &G(L)->world;
+    LuaWorldControl control = luaW_control(world);
+    luaX_claimstack(&L->stack_gate);
+    if (l_unlikely((control & (LUA_WORLD_REQUESTS | LUA_MARK_ACTIVE)) ||
+        __atomic_load_n(&L->admission->storage_epoch, __ATOMIC_RELAXED) !=
+          luaW_epochat(world, control)))
+      luaW_enter(L);
+    preparecall(L, context);
+    return 1;
+  }
+  return 0;
+}
+
 l_noipa void luaX_lockstate (lua_State *L) {
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
+  LuaExecution *execution = context->execution;
+  /* Dispatch has already assigned a slot to an unpinned continuation.
+  ** A borrowed stack or queued predecessor still needs ordinary entry. */
+  if (execution != NULL && execution->scheduler != NULL &&
+      execution->managed_depth == 0 && execution->pin_depth == 0 &&
+      execution->native_depth == 0 && execution->allocation_cache != NULL) {
+    execution->managed_depth = 1;
+    if (tryresume(L, context)) return;
+    execution->managed_depth = 0;
+  }
   lockstate(L, context);
   preparecall(L, context);
 }
@@ -620,25 +650,6 @@ void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
   else luaW_publishnativearguments(L, func);
 }
 
-/* Ordinary embedders can reclaim a free gate directly. The claim is visible
-** before checking for collector requests, just like any managed entry. */
-l_sinline LUA_ARM_INLINE void resumehostcall (lua_State *L, NativeStackContext *context) {
-  LuaStackWord expected = 0;
-  if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
-        cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
-        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-    LuaWorld *world = &G(L)->world;
-    LuaWorldControl control = luaW_control(world);
-    luaX_claimstack(&L->stack_gate);
-    if (l_unlikely((control & (LUA_WORLD_REQUESTS | LUA_MARK_ACTIVE)) ||
-        __atomic_load_n(&L->admission->storage_epoch, __ATOMIC_RELAXED) !=
-          luaW_epochat(world, control)))
-      luaW_enter(L);
-    preparecall(L, context);
-  }
-  else attachstack(L, context);
-}
-
 /* A reusable frame with no inherited heap or API scope can be published
 ** before dispatch. A scheduled call must already have a pinned permit. */
 luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
@@ -696,8 +707,7 @@ luaAT_entry(, void, luaW_finishnativeframe,
             (lua_State *L, NativeStackContext *context), (L, context)) {
   LuaExecution *execution = context->execution;
   lua_assert(context == luaQ_ownertoken());
-  if (execution == NULL) resumehostcall(L, context);
-  else attachstack(L, context);
+  if (execution != NULL || !tryresume(L, context)) attachstack(L, context);
   if (__atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context)
     luaW_restore(L, (LuaWorldScope){0}, L->native_depth);
   lua_assert(context->api_region == NULL && L->native_depth == 1);
