@@ -119,6 +119,21 @@ void luaP_begin (global_State *g) {
   __atomic_store_n(&p->nursery_scans, 0, __ATOMIC_RELAXED);
 }
 
+/* A full allocation quota can cross the soft goal before the first
+** sweep assist. Estimate the remaining work from the previous cycle
+** minus this trace. When it exceeds the trace itself, spread it across
+** assists while there is reserve. Decide once, before workers can add
+** sweep credit. Neither the goal nor the hard deadline moves. */
+void luaP_minorsweep (global_State *g) {
+  LuaGCPacer *p = &g->pacer;
+  if (p->parallelism == 1 && p->sweep_slack == 0 &&
+      p->goal > p->start && p->goal - p->start < LUA_GC_ASSIST_BYTES &&
+      p->work < p->previous && p->previous - p->work > p->work &&
+      g->gcparams[LUA_GCPMINORMUL] >= luaO_codeparam(LUAI_GENMINORMUL) &&
+      luaM_sparelimit(g) > 2 * LUA_GC_ASSIST_BYTES)
+    __atomic_store_n(&p->sweep_slack, 2 * LUA_GC_ASSIST_BYTES, __ATOMIC_RELAXED);
+}
+
 void luaP_work (global_State *g, lu_mem work) {
   lu_mem current = __atomic_load_n(&g->pacer.work, __ATOMIC_RELAXED);
   lu_mem next;

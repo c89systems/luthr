@@ -8,7 +8,7 @@
 struct global_State;
 typedef struct LuaGCPacer {
   l_mem goal;  /* soft target, independent of explicit step work quotas */
-  l_mem sweep_slack;  /* extra single-batch runway for a small recycling heap */
+  l_mem sweep_slack;  /* extra bytes of growth with single-batch assists */
   l_mem hard;  /* atomic logical byte limit for forced completion */
   l_mem start;
   lu_mem expected;
@@ -21,6 +21,7 @@ typedef struct LuaGCPacer {
 LUAI_FUNC void luaP_init (struct global_State *g);
 LUAI_FUNC void luaP_idle (struct global_State *g);
 LUAI_FUNC void luaP_begin (struct global_State *g);
+LUAI_FUNC void luaP_minorsweep (struct global_State *g);
 /* Completed batches publish credit before releasing their participation. */
 LUAI_FUNC void luaP_work (struct global_State *g, lu_mem work);
 LUAI_FUNC lu_mem luaP_budget (lua_State *L, lu_mem requested);

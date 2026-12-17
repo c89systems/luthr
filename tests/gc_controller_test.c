@@ -98,6 +98,50 @@ static void *forward(void *ud, void *ptr, size_t old, size_t size) {
   return luaL_alloc(ud, ptr, old, size);
 }
 
+static void minor_assists(lua_State *L, int custom) {
+  global_State *g = G(L);
+  LuaGCPacer *p = &g->pacer;
+  const l_mem quota = LUA_GC_ASSIST_BYTES;
+  l_mem used = getgcbytes(g);
+  lu_byte setting = g->gcparams[LUA_GCPMINORMUL];
+  p->start = used;
+  p->goal = used + quota;
+  p->hard = used + 4 * quota;
+  p->sweep_slack = 0;
+  p->expected = quota * 2;
+  p->work = quota / 4;
+  p->previous = quota;
+  p->parallelism = 1;
+  __atomic_store_n(&g->GCused, used + quota, __ATOMIC_RELAXED);
+  /* Full runway, multiple mutators, shorter intervals and light sweeps
+   * must each leave the full payment in force. */
+  luaP_minorsweep(g);
+  require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
+  p->goal--;
+  p->parallelism = 2;
+  luaP_minorsweep(g);
+  require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
+  p->parallelism = 1;
+  g->gcparams[LUA_GCPMINORMUL] = setting - 1;
+  luaP_minorsweep(g);
+  require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
+  g->gcparams[LUA_GCPMINORMUL] = setting;
+  p->previous = 2 * p->work;
+  luaP_minorsweep(g);
+  require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
+  p->previous++;
+  luaP_minorsweep(g);
+  require(p->goal == used + quota - 1 && p->hard == used + 4 * quota);
+  require(luaP_sweepbudget(L, quota) == (custom ? (lu_mem)quota : 1));
+  luaP_work(g, quota / 2);
+  require(luaP_sweepbudget(L, quota) == (custom ? (lu_mem)quota : 1));
+  __atomic_store_n(&g->GCused, p->goal + 2 * quota, __ATOMIC_RELAXED);
+  require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
+  __atomic_store_n(&g->GCused, p->hard, __ATOMIC_RELAXED);
+  require(luaC_cyclepressure(L));
+  __atomic_store_n(&g->GCused, used, __ATOMIC_RELAXED);
+}
+
 static void single_owner(lua_State *L, int minor, int custom) {
   global_State *g = G(L);
   int param = minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
@@ -157,6 +201,8 @@ static void single_owner(lua_State *L, int minor, int custom) {
   g->pacer.parallelism = 1;
   luaP_idle(g);
   require(g->pacer.goal == used + 2 * LUA_GC_ASSIST_BYTES);
+  if (minor)
+    minor_assists(L, custom);
   g->GCcyclelive = live;
   g->pacer = saved;
   g->GCstep = step;

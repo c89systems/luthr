@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Minor collections can spread expensive sweeps across allocations
+  when a single mutator would reach the heap goal before its first assist.
 - Fresh host coroutines defer initializing unused stack slots and spare
   call frames until their first managed entry.
 - Host coroutines can use a shared metatable's cached absence of `__gc`

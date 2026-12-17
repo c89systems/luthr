@@ -358,12 +358,21 @@ pacer recalculates the allowance after each cycle.
 
 Below the heap goal, an allocation that owes sweep work pays for one
 batch and carries the remaining debt forward. When the larger minimum
-raised the goal, the pacer measures progress from allocation since the
-snapshot, adding back bytes already reclaimed from that snapshot. This
-keeps one productive sweep batch from postponing work on the remaining
-pages. In that case the one-batch limit extends two batches past the
-goal. Beyond that point an allocator with a full quota pays its full
-share. Pressure checks always use net occupancy. At or above the goal
+raised the goal, the one-batch limit extends two batches past it.
+
+A minor collection can also extend the limit by two full assist quotas
+if a single mutator could cross the goal with its first quota. At the
+end of tracing, the pacer estimates the remaining work by subtracting
+this trace from the previous cycle's total. This second rule applies
+only if the estimate exceeds the trace cost, the allocator's reserve
+exceeds two quotas and the host has not shortened the minor interval.
+The heap targets stay fixed.
+
+With either extension, the pacer measures progress from allocation since
+the snapshot, adding back bytes already reclaimed from that snapshot.
+This keeps one productive sweep batch from postponing work on the
+remaining pages. Beyond the extension an allocator with a full quota pays
+its full share. Pressure checks always use net occupancy. At or above the goal
 and within one assist batch of the hard limit, a short-lived coroutine
 with little local debt can help with one batch after checking credit
 from other workers. The hard limit requires completion.

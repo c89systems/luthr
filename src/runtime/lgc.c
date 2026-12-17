@@ -2909,7 +2909,7 @@ static int checkminormajor (global_State *g) {
 }
 
 static void finishyoung (lua_State *L, global_State *g, l_mem marked) {
-  UNUSED(g);
+  luaP_minorsweep(g);
   luaC_beginsweep(L, SWEEP_YOUNG, marked);
 }
 
