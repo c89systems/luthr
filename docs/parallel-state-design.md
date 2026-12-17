@@ -253,6 +253,16 @@ participation record when the storage epoch is unchanged and no collector
 work or request requires attention. Otherwise it enters through the
 ordinary collector admission path.
 
+On a protected host call, the read probe can identify a Lua closure
+without a read or scalar plan. The caller then goes straight to managed
+admission, joining the usual stack queue and collector protocol. It reloads
+the function from the stack after entry.
+
+Inside C, a raw integer read of a private table can use a short stack
+claim for an ordinary array slot or a small hash. The claim excludes
+trace arming and collection. Shared tables, changing layouts and larger
+hash searches use normal managed access.
+
 Each registration retains a first coroutine and records its owning VM.
 The scheduler checks that identity on the registration so a provider
 does not read the stack header another provider is updating. Higher
@@ -516,6 +526,13 @@ handles the instruction that triggers a hook. Between calls the executor
 holds a short stack claim, so another task can reclaim the managed slot
 while C runs. A change to line, call or return hooks ends this execution
 path and restores ordinary dispatch.
+
+The same executor handles straight-line sequences of at least four
+fixed-arity calls separated only by register moves, constants and upvalue
+reads. Lowering checks register bounds and result counts once, excluding
+functions with captured locals. Each call checks its current target and
+publishes a real C frame. A change to a Lua callee resumes ordinary
+dispatch at that call, preserving the results of preceding calls.
 
 On x86_64 Linux the JIT emits machine code for eligible loops and callback
 bodies. Linux AArch64 emits native code for eligible call bodies and call loops

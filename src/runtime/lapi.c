@@ -1626,6 +1626,19 @@ static __attribute__((noinline)) int rawgetilocked (
   return result;
 }
 
+/* Private reads need no nursery write barrier. Keep the claim bounded
+** even on a miss, and never follow a shared or transitioning layout. */
+l_sinline Table *readablearray (lua_State *L, int idx, lua_Integer n) {
+  const TValue *obj = index2addr(L, idx);
+  Table *t;
+  if (!ttistable(obj) || isLua(L->ci)) return NULL;
+  t = hvalue(obj);
+  if (!luaA_localtable(L, t) ||
+      (__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) &
+       (1 | LUA_TABLE_INTEGER_ARRAY))) return NULL;
+  return l_castS2U(n) - 1 < t->asize || luaH_smallhash(t->node) ? t : NULL;
+}
+
 
 LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
   Table *t;
@@ -1645,24 +1658,27 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
     }
     luaX_leavesharedread(L);
   }
-  if (localheap(L, idx, 0)) {
-    uint64_t state;
-    t = localtable(L, idx, &state);
-    if (t != NULL && (l_castS2U(n) - 1 < t->asize || luaH_smallhash(t->node))) {
+  if (!ispseudo(idx)) {
+    unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
+    int carrier = luaX_trycarrier(L, requests);
+    if (!carrier && !luaX_tryobserve(L, requests)) return rawgetilocked(L, idx, n);
+    t = readablearray(L, idx, n);
+    if (t != NULL) {
       unsigned i = luaH_indexin(n, t->asize);
       tag = i != 0 ? luaH_arrayvalue(t, i - 1, s2v(L->top.p))
                    : luaH_getinthash(t, n, s2v(L->top.p));
       result = finishrawget(L, tag);
-      /* Keep the userdata rooted in its new slot. A following observer
-      ** can read the payload address until the next stack claim. */
+      /* Publishing the rooted payload also retires a carrier claim.
+      ** Do not touch the stack after the release store. */
       if (ttisfulluserdata(s2v(L->top.p - 1))) {
         Udata *u = uvalue(s2v(L->top.p - 1));
         luaX_setresults(&L->stack_gate, luaX_packuserdata(u), 0);
+        if (carrier) return result;
       }
-      luaX_leavebounded(L);
+      luaX_leaveboundedvalue(L, carrier ? LUA_VALUE_NATIVE : LUA_VALUE_BOUNDED);
       return result;
     }
-    luaX_leavebounded(L);
+    luaX_leaveboundedvalue(L, carrier ? LUA_VALUE_NATIVE : LUA_VALUE_BOUNDED);
   }
   return rawgetilocked(L, idx, n);
 }

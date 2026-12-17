@@ -262,8 +262,11 @@ LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      uintptr_t field);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC unsigned luaJ_countloop (LuaLoopFrame *frame);
+LUAI_FUNC void luaJ_lowersequences (Proto *p);
+LUAI_FUNC unsigned luaJ_runsequence (lua_State *L, CallInfo *ci,
+                                     const Instruction *entry, int mask);
 LUAI_FUNC int luaD_countedcall (LuaLoopFrame *frame, StkId func, unsigned offset);
-LUAI_FUNC void luaD_leaveloopstack (LuaLoopFrame *frame);
+LUAI_FUNC void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume);
 LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
                                unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,

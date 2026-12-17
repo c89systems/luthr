@@ -1350,8 +1350,17 @@ l_sinline LUA_ARM_INLINE void leaveloopstack (LuaLoopFrame *frame) {
   else luaX_leavesharedread(L);
 }
 
-void luaD_leaveloopstack (LuaLoopFrame *frame) {
+/* Restore live registers and the next instruction before releasing the
+** short stack claim. An open CALL keeps its result top. */
+void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
+  lua_State *L = frame->thread;
+  CallInfo *ci = frame->call;
+  if (!luaP_isIT(frame->entry[resume])) L->top.p = ci->top.p;
+  ci->u.l.rootpc = NULL;
+  ci->u.l.savedpc = frame->entry + resume;
   leaveloopstack(frame);
+  luaW_finishnativeframe(L, frame->detached);
+  frame->base = ci->func.p + 1;
 }
 
 /* Loops that only touch registers, captures and immutable data join the
@@ -1434,13 +1443,16 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       int observe = frame->stack_ticket ||
         luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
       LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
-      if (pair != 0) {
-        lua_assert(__atomic_load_n(&gate->arguments[0], __ATOMIC_RELAXED) == 0);
+      if (pair != 0 || argtop == func + 1)
+#else
+      if (argtop == func + 1)
+#endif
+      {
+        /* No separate argument observations to publish. */
+        lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
         luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
       }
-      else
-#endif
-      luaW_publishloopframe(L, func, status, publish);
+      else luaW_publishloopframe(L, func, status, publish);
 #if defined(__arm__)
       if (observe) {
         /* loopcallcontext checked physical capacity. The new C frame
@@ -1509,10 +1521,11 @@ luaAT_entry(, int, luaD_countedcall,
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  --L->hookcount;
+  /* The interpreter already charged the entry word. */
+  if (offset != 0) --L->hookcount;
   done = callloopnative(frame, context, func, top, at, GETARG_C(*at), 0,
                         NULL, 0, 1);
-  if (!done) ++L->hookcount;
+  if (!done && offset != 0) ++L->hookcount;
   return done;
 }
 
@@ -2493,7 +2506,10 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   cl = clLvalue(s2v(func));
   p = cl->p;
   ticks = p->read_ticks;
-  if (ticks == 0 || p->sizeupvalues != cl->nupvalues ||
+  if (ticks == 0)
+    return frame == NULL && resumed == NULL && !p->scalar_ticks
+      ? LUA_READ_MANAGED : 0;
+  if (p->sizeupvalues != cl->nupvalues ||
       nargs != p->numparams || L->poll_remaining <= ticks ||
       L->stack_last.p - L->top.p <= p->maxstacksize ||
       L->task_owner != NULL || L->state_poll != NULL || L->policy != NULL ||
@@ -2619,7 +2635,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
   /* The read path commits a C depth of one. An idle parent supplies the
   ** same starting depth as a host that omitted the parent. */
   if (calls == 0 && luaD_tryreadcall(L, luaE_getnativestackcontext(),
-                                     nargs, LUA_MULTRET, nresults))
+                                     nargs, LUA_MULTRET, nresults) > 0)
     return LUA_OK;
 #endif
   return resumemanaged(L, calls, nargs, nresults);

@@ -387,14 +387,7 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #endif
       resume = native(&frame);
 #if !defined(HARDSTACKTESTS)
-      if (frame.detached != NULL) {
-        if (!luaP_isIT(ip[resume])) L->top.p = ci->top.p;
-        ci->u.l.rootpc = NULL;  /* uncaptured registers are roots */
-        ci->u.l.savedpc = ip + resume;
-        luaD_leaveloopstack(&frame);
-        luaW_finishnativeframe(L, frame.detached);
-        frame.base = ci->func.p + 1;
-      }
+      if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);
       if (l_unlikely(frame.call != ci)) {
         if (L->status == LUA_YIELD) vmsuspend;
         ci = frame.call;
@@ -412,6 +405,22 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     vmbreak;
    ordinaryloop:
     goto *(&&L_cells + disptab[site->fallback]);
+  }
+  vmcase(LUA_NATIVE_SEQUENCE) {
+#if !defined(HARDSTACKTESTS)
+    int mask = gethookmask(L);
+    if (checktag(s2v(RA(i)), LUA_VLCF) &&
+        ((!mask && !trap) || (mask == LUA_MASKCOUNT && trap))) {
+      unsigned resume = luaJ_runsequence(L, ci, ip, mask);
+      if (resume != 0) {
+        pc = ip + resume;
+        updatebase(ci);
+        updatetrap(ci);
+        continue;
+      }
+    }
+#endif
+    directdispatch(OP_CALL);
   }
   vmcase(LUA_CALL_FUNCTION_FIELD) {
 #if !defined(HARDSTACKTESTS)

@@ -1182,6 +1182,9 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
 #endif
   lowerrecords(L, p);
   luaJ_lower(L, p);
+#if !defined(HARDSTACKTESTS)
+  if (count == 0) luaJ_lowersequences(p);
+#endif
   luaV_linkdispatch(p);
 }
 

@@ -1021,8 +1021,17 @@ luaAT_entry(l_noipa, int, luaX_callenter,
         (execution->managed_depth == 0 && execution->scheduler != NULL &&
          execution->trusted == NULL))) {
       if (execution == NULL &&
-          luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL &&
-          luaD_tryreadcall(L, context, nargs, nresults, NULL)) return 1;
+          luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL) {
+        int result = luaD_tryreadcall(L, context, nargs, nresults, NULL);
+        if (result > 0) return 1;
+        /* A Lua closure without a read or scalar plan needs the VM.
+        ** Skip probing for a native trampoline and a scalar body. The
+        ** protected caller reloads the actual callee under the gate. */
+        if (result == LUA_READ_MANAGED) {
+          attachstack(L, context);
+          return 0;
+        }
+      }
       bounded = luaX_tryobserve(L, 0);
       if (bounded && luaD_trynativepcall(L, context, nargs, nresults, status))
         return 1;

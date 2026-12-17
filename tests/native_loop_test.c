@@ -2484,7 +2484,7 @@ static void count_native_hook(lua_State *L, lua_Debug *ar) {
     return;
   require(lua_getinfo(L, "l", ar));
   require(counted.ticks < 4096);
-  counted.events[counted.ticks++] = counted.calls * 100 + ar->currentline;
+  counted.events[counted.ticks++] = counted.calls * 1000 + ar->currentline;
   if (counted.ticks == 5)
     lua_yield(L, 0);
 }
@@ -2552,6 +2552,48 @@ static int zero_arg_step(lua_State *L) {
   require(lua_gettop(L) == 0);
   lua_pushinteger(L, 42);
   return 1;
+}
+
+static int sequence_step(lua_State *L) {
+  int step = (int)luaL_checkinteger(L, 1);
+  if (step == -1)
+    return luaL_error(L, "sequence stopped");
+  lua_pushinteger(L, step + 1);
+  return 1;
+}
+
+static void check_call_sequence(lua_State *L) {
+  luaL_Buffer source;
+  luaL_buffinit(L, &source);
+  luaL_addstring(&source, "local f=...; local x\n");
+  for (int i = 1; i <= 600; ++i) {
+    char line[32];
+    snprintf(line, sizeof(line), "x=f(%d)\n", i);
+    luaL_addstring(&source, line);
+  }
+  luaL_addstring(&source, "return x");
+  luaL_pushresult(&source);
+  check_counted_calls(L, lua_tostring(L, -1), 7);
+  lua_pop(L, 1);
+
+  /* The second target can change. Resume at that call with the first
+   * result intact, including after an error on the previous invocation. */
+  require(luaL_dostring(L,
+                        "return function(f,g,n) "
+                        "local x=f(n); local y=g(x); "
+                        "local z=f(y); local w=f(z); return w end") == LUA_OK);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, sequence_step);
+  lua_pushcfunction(L, sequence_step);
+  lua_pushinteger(L, -2);
+  require(lua_pcall(L, 3, 1, 0) == LUA_ERRRUN);
+  require(strstr(lua_tostring(L, -1), "sequence stopped") != NULL);
+  lua_pop(L, 1);
+  lua_pushcfunction(L, sequence_step);
+  require(luaL_dostring(L, "return function(n) return 2*n end") == LUA_OK);
+  lua_pushinteger(L, 19);
+  require(lua_pcall(L, 3, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
 }
 
 static void check_native_calls(lua_State *L) {
@@ -2658,6 +2700,7 @@ static void check_native_calls(lua_State *L) {
                       "local f=...; local x=0\nfor i=1,300 do\n"
                       "  f(x+1)\n  x=f(x+2)\nend\nreturn x",
                       1);
+  check_call_sequence(L);
 }
 
 static void check_first_resume_loop(lua_State *L) {

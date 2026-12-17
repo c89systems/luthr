@@ -2425,6 +2425,24 @@ static int counted_loop_without_slot(lua_State *L) {
   return call_loop_without_managed_slot(L);
 }
 
+static int sequence_without_slot(lua_State *L) {
+  if (lua_gettop(L) == 0) {
+    lua_sethook(L, loop_count_hook, LUA_MASKCOUNT, 100);
+    return 0;
+  }
+  if (lua_istable(L, 1)) {
+    blocked_leaf(L);
+    require(lua_rawgeti(L, 1, 0) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 51);
+    return 1;
+  }
+  lua_Integer value = luaL_checkinteger(L, 1);
+  if (value == 51)
+    native_operation_done();
+  lua_pushinteger(L, value + 1);
+  return 1;
+}
+
 static int collect_after_native_operation(lua_State *L) {
   wait_for_native_operation(L);
   require(lua_gc(L, LUA_GCCOLLECT) == 0);
@@ -4882,6 +4900,12 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "native_pointer_lookup_without_slot") == 0)
     native_operation_without_slot(f, read_native_pointer_keys,
                                   "return native_table_operation({51})[1]", 0);
+  else if (strcmp(argv[1], "native_sequence_without_slot") == 0)
+    native_operation_without_slot(
+        f, sequence_without_slot,
+        "local step=native_table_operation; step(); local row={[0]=51}; "
+        "local v=step(row); v=step(v); v=step(v); v=step(v); return v-3",
+        0);
   else if (strcmp(argv[1], "native_compiled_callback_without_slot") == 0)
     native_operation_without_slot(f, call_without_managed_slot,
                                   "local value=0; local function add(delta) "

@@ -30,16 +30,66 @@ luaAT_entry(__attribute__((noinline)), int, luaJ_readloopmethod,
 #endif
 
 #if !defined(HARDSTACKTESTS)
+/* Use the same boundary at lowering and execution. The initial opcode
+** range covers register moves, constant loads and capture reads. Check
+** individual encodings once in sequenceword before linking the suffix. */
+l_sinline int sequenceop (OpCode op) {
+  return op <= OP_GETUPVAL || op == OP_CALL;
+}
+
+l_sinline int sequenceword (const Proto *p, Instruction ins) {
+  int a = GETARG_A(ins);
+  if (a >= p->maxstacksize) return 0;
+  switch (GET_OPCODE(ins)) {
+    case OP_MOVE: return GETARG_B(ins) < p->maxstacksize;
+    case OP_GETUPVAL: return GETARG_B(ins) < p->sizeupvalues;
+    case OP_LOADK: return GETARG_Bx(ins) < p->sizek;
+    case OP_LOADI: case OP_LOADF: case OP_LOADTRUE: case OP_LOADFALSE:
+      return 1;
+    case OP_CALL:
+      return GETARG_B(ins) && a + GETARG_B(ins) <= p->maxstacksize &&
+             GETARG_C(ins) && GETARG_C(ins) <= LUA_MINSTACK + 1 &&
+             a + GETARG_C(ins) <= p->maxstacksize + 1;
+    default: return 0;
+  }
+}
+
+/* Validate the entire suffix once. It must end at a VM instruction and
+** cannot cross an open call, an oversized frame or an invalid operand.
+** Short sequences stay in the VM to avoid the cost of a new frame. */
+void luaJ_lowersequences (Proto *p) {
+  enum { MIN_SEQUENCE_CALLS = 4 };
+  int valid = 0, later = 0;
+  for (int pc = p->sizecode - 1; pc >= 0; --pc) {
+    Instruction ins = p->code[pc];
+    OpCode op = GET_OPCODE(ins);
+    if (!sequenceop(op)) {
+      valid = 1;
+      later = 0;
+    }
+    else if (!sequenceword(p, ins)) valid = 0;
+    else if (valid && op == OP_CALL) {
+      if (later >= MIN_SEQUENCE_CALLS - 1 && p->dispatch[pc].opcode == OP_CALL) {
+        p->dispatch[pc].opcode = LUA_NATIVE_SEQUENCE;
+        /* A paired MOVE would jump straight to the ordinary CALL. */
+        if (pc && p->dispatch[pc - 1].opcode == LUA_PAIR_OP_MOVE_OP_CALL)
+          p->dispatch[pc - 1].opcode = OP_MOVE;
+      }
+      ++later;
+    }
+  }
+}
+
 /* Lua registers are the live image at every side exit. The shared native
 ** call machinery publishes each C frame and reclaims the short ticket
 ** after it returns. A C call can move the stack, so never retain a slot
 ** address across it. */
 l_sinline __attribute__((always_inline)) unsigned nativecallloop (
-    LuaLoopFrame *frame, int counted) {
+    LuaLoopFrame *frame, int counted, int sequence) {
   lua_State *L = frame->thread;
   LClosure *closure = frame->closure;
   Proto *p = closure->p;
-  unsigned offset = counted ? 1 : 0;
+  unsigned offset = counted && !sequence ? 1 : 0;
   if (frame->call->u.l.captures != 0 || L->policy != NULL ||
       luaTK_hasstops(L) || luaC_tracing(L)) return offset;
   while (L->poll_remaining > 1) {
@@ -47,10 +97,12 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
     OpCode op = GET_OPCODE(ins);
     StkId base = frame->base, dst;
     unsigned words = 1;
+    if (sequence && !sequenceop(op)) return offset;
     /* A jump has no A register. Leave control flow and due hooks to
     ** the ordinary VM without charging the instruction twice. */
     if (counted && (op == OP_JMP || gethookmask(L) != LUA_MASKCOUNT ||
-                    luaG_hookremaining(L) <= 1)) return offset;
+                    ((!sequence || offset) && luaG_hookremaining(L) <= 1)))
+      return offset;
     dst = base + GETARG_A(ins);
     /* Forwarding arguments mostly moves registers. Keep that operation
     ** out of the indirect dispatch for the rest of the body. */
@@ -95,6 +147,7 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
 #endif
       case OP_CALL: {
         int completed;
+        if (sequence && !checktag(s2v(dst), LUA_VLCF)) return offset;
         if (counted) completed = luaD_countedcall(frame, dst, offset);
         else {
           if (gethookmask(L)) return offset;
@@ -140,13 +193,27 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
         offset = 0;
         continue;
       }
-      default: lua_assert(counted); return offset;
+      default: lua_assert(counted || sequence); return offset;
     }
     if (counted) --L->hookcount;
     --L->poll_remaining;
     offset += words;
   }
   return offset;
+}
+
+luaAT_entry(, unsigned, luaJ_runsequence,
+            (lua_State *L, CallInfo *ci, const Instruction *entry, int mask),
+            (L, ci, entry, mask)) {
+  LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
+                         .closure = ci_func(ci), .entry = entry,
+                         .bounded = 1, .stack_only = 1 };
+  unsigned resume;
+  ++L->poll_remaining;  /* the first CALL will charge its own poll */
+  resume = nativecallloop(&frame, mask != 0, 1);
+  if (resume == 0) --L->poll_remaining;  /* dispatch the original CALL */
+  if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);
+  return resume;
 }
 
 /* The VM charged the first MOVE to the hook and refunded its poll
@@ -156,12 +223,12 @@ luaAT_entry(, unsigned, luaJ_countloop, (LuaLoopFrame *frame), (frame)) {
   Instruction i = *frame->entry;
   --L->poll_remaining;
   setobjs2s(L, frame->base + GETARG_A(i), frame->base + GETARG_B(i));
-  return nativecallloop(frame, 1);
+  return nativecallloop(frame, 1, 0);
 }
 
 #if LUA_PORTABLE_NATIVE_LOOPS
 luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
-  return nativecallloop(frame, 0);
+  return nativecallloop(frame, 0, 0);
 }
 #endif
 #endif
