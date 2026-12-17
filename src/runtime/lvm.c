@@ -1603,7 +1603,8 @@ luaAT_entry(static __attribute__((noinline)), void, createtable,
   table = keys != 0 ? luaH_newrecord(L, keys, tasklocal)
                       : luaH_newtable(L, array, hash, tasklocal);
   sethvalue2s(L, L->top.p - 1, table);
-  if (luaC_hastaskheap(L) && L->task_nursery_bytes >= L->task_nursery_limit)
+  if (luaC_hastaskheap(L) &&
+      L->task_owner->heap.nursery_bytes >= L->task_owner->heap.nursery_limit)
     luaC_taskstep(L);
   luaC_condGC(L, (void)0, (void)0);
   luaX_pollrequests(L);

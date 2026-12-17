@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Coroutines share package registry hints within a VM. Private nursery
+  bookkeeping lives with the scheduled task, and the allocator can reuse
+  empty host coroutine pages within its existing reserve.
 - Guarded Lua calls from C validate adjacent array reads from the same
   table together, retaining individual slot checks and hook accounting.
 - New objects initialize their GC marks before publication with a single

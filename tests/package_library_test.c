@@ -134,8 +134,9 @@ static void coroutine_cache(lua_State *state) {
   lua_xmove(state, child, 1);
   require(lua_resume(child, NULL, 0, &results) == LUA_YIELD && results == 0);
   require(child->strcache == NULL && child->require_slot != 0);
-  require(child->package_registry[LUA_PACKAGE_LOADED].partition_version !=
-          NULL);
+  const LuaPackageBinding *cache =
+      &G(child)->package_registry[LUA_PACKAGE_LOADED];
+  require(cache->snapshot.partition_version != NULL);
   execute(state, "local r=debug.getregistry(); local loaded=r._LOADED; "
                  "local name='cache_worker'; loaded[name]=nil; "
                  "r._PRELOAD[name]=function() "
@@ -401,6 +402,33 @@ static void parallel(struct fixture *test) {
   lua_getfield(state, -1, "parallel");
   require(lua_topointer(state, -1) == values[0] ||
           lua_topointer(state, -1) == values[1]);
+  lua_settop(state, 0);
+  /* Both stacks can refresh the same hint. A completed replacement must
+   * be visible to both, including after the previous table is collected. */
+  execute(state, "function read_changes(writer) "
+                 "  local r=debug.getregistry(); local good=true "
+                 "  for i=1,64 do "
+                 "    if writer then r._LOADED={changing={value=i}}; "
+                 "      if i%8==0 then collectgarbage('collect') end "
+                 "    end "
+                 "    join_loader(); "
+                 "    local module=require('changing'); "
+                 "    good=module.value==i and good; "
+                 "    join_loader() "
+                 "  end; return good end");
+  for (int i = 0; i < 2; ++i) {
+    actors[i].state = lua_newthread(state);
+    require(luaL_loadstring(actors[i].state,
+                            i ? "return read_changes(true)"
+                              : "return read_changes(false)") == LUA_OK);
+  }
+  for (int i = 0; i < 2; ++i)
+    require(pthread_create(&workers[i], NULL, load_parallel, &actors[i]) == 0);
+  for (int i = 0; i < 2; ++i) {
+    require(pthread_join(workers[i], NULL) == 0);
+    require(actors[i].status == LUA_OK && actors[i].results == 1);
+    require(lua_toboolean(actors[i].state, 1));
+  }
   lua_settop(state, 0);
   require(pthread_barrier_destroy(&test->rendezvous) == 0);
 }

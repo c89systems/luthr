@@ -1347,7 +1347,8 @@ static void pollnative (LuaScheduledTask *task, lua_State *L) {
 ** Count its current cohort so a growing job keeps its continuation turn. */
 l_sinline size_t taskfootprint (lua_State *L, LuaScheduledTask *task) {
   if (L->task_owner != &task->root) return 0;
-  return L->task_mark_scan != 0 ? L->task_live_bytes : L->task_old_bytes;
+  return L->task_mark_scan != 0 ? task->root.heap.live_bytes
+                                : task->root.heap.old_bytes;
 }
 
 static void poll (LuaExecution *execution, lua_State *L) {
@@ -1366,7 +1367,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
       (!timed || task->slot->successor_polls++ != 0))
     publishsuccessor(task);
   if (!serial && L == task->root.thread)
-    task->ready_live = L->task_live_bytes;
+    task->ready_live = task->root.heap.live_bytes;
   pollnative(task, L);
   if (!timed && --task->polls != 0) return;
   task->polls = s->config.quantum_polls;

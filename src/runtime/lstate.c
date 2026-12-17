@@ -425,21 +425,11 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->nursery_tables = 0;
   L->task_objects = NULL;
   L->task_string = NULL;
-  L->task_trace = (LuaNurseryTrace){0};
   L->task_mark_scan = 0;
   L->private_spawn = 0;
-  L->task_old_objects = NULL;
-  L->task_remembered = obj2gco(L);
-  L->task_old_bytes = 0;
-  L->task_minor_budget = 0;
-  L->task_unpaged_bytes = 0;
-  L->task_pages = L->task_young_pages = NULL;
-  L->task_page_bytes = 0;
-  L->task_nursery_bytes = L->task_nursery_limit = 0;
-  L->task_live_bytes = 0;
+  L->task_pages = NULL;
   L->task_root_count = 0;
   L->task_roots = NULL;
-  L->task_root_index = NULL;
   L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
   L->task_nursery_pending = 0;
   L->task_nursery = LUA_NURSERY_INACTIVE;
@@ -457,7 +447,6 @@ static void preinit_thread (lua_State *L, global_State *g, int dormant) {
   L->strcache = NULL;
   L->require_slot = 0;
   L->preload_slot = 0;
-  memset(L->package_registry, 0, sizeof(L->package_registry));
   L->participation.next = NULL;
   L->participation.previous = NULL;
   L->participation.thread = L;
@@ -1031,6 +1020,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->pipe_meta = NULL;
   g->channel_meta = NULL;
   g->spawn_processes = NULL;
+  memset(g->package_registry, 0, sizeof(g->package_registry));
   memset(g->package_keys, 0, sizeof(g->package_keys));
   memset(g->date_keys, 0, sizeof(g->date_keys));
   memset(g->date_fields, 0, sizeof(g->date_fields));

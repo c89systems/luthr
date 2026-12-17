@@ -255,18 +255,28 @@ LuaAllocPage **luaMP_sweepcursor (global_State *g, unsigned pool) {
     : &udatapools(g)->cursor[pool - LUA_ALLOC_USERDATA_POOL];
 }
 
-l_sinline int objectpool (unsigned pool) {
-  return pool < LUA_ALLOC_BINS || pool >= LUA_ALLOC_USERDATA_POOL;
+l_sinline int sparepool (unsigned pool) {
+  return pool < LUA_ALLOC_BINS || pool == LUA_ALLOC_HOST_THREAD_POOL ||
+         pool >= LUA_ALLOC_USERDATA_POOL;
+}
+
+/* The last built-in bin holds empty inline host stacks. They do not
+** belong in the page sweep directory used by objects and userdata. */
+l_sinline unsigned spareindex (unsigned pool) {
+  lua_assert(pool < LUA_ALLOC_BINS || pool == LUA_ALLOC_HOST_THREAD_POOL);
+  return pool == LUA_ALLOC_HOST_THREAD_POOL ? LUA_ALLOC_BINS : pool;
 }
 
 l_sinline LuaAllocPage **sparehead (global_State *g, unsigned pool) {
-  return pool < LUA_ALLOC_BINS ? &g->allocation_spare[pool]
-    : &udatapools(g)->spare[pool - LUA_ALLOC_USERDATA_POOL];
+  return pool >= LUA_ALLOC_USERDATA_POOL
+    ? &udatapools(g)->spare[pool - LUA_ALLOC_USERDATA_POOL]
+    : &g->allocation_spare[spareindex(pool)];
 }
 
 l_sinline LuaAllocPage ***sparetail (global_State *g, unsigned pool) {
-  return pool < LUA_ALLOC_BINS ? &g->allocation_spare_tail[pool]
-    : &udatapools(g)->spare_tail[pool - LUA_ALLOC_USERDATA_POOL];
+  return pool >= LUA_ALLOC_USERDATA_POOL
+    ? &udatapools(g)->spare_tail[pool - LUA_ALLOC_USERDATA_POOL]
+    : &g->allocation_spare_tail[spareindex(pool)];
 }
 
 pthread_mutex_t *luaMP_sweepmutex (global_State *g, unsigned pool) {
@@ -287,7 +297,7 @@ int luaM_initpools (lua_State *L, size_t budget) {
   g->allocation_dirty = g->allocation_pending = NULL;
   g->allocation_retired = g->allocation_returning = NULL;
   memset(g->allocation_spare, 0, sizeof(g->allocation_spare));
-  for (i = 0; i < LUA_ALLOC_BINS; i++)
+  for (i = 0; i <= LUA_ALLOC_BINS; i++)
     g->allocation_spare_tail[i] = &g->allocation_spare[i];
   g->allocation_spare_bytes = 0;
   g->allocation_return_epoch = 0;
@@ -568,7 +578,7 @@ static int keepsparepage (global_State *g, LuaAllocPage *page) {
   unsigned pool = page->pool;
   LuaAllocPage **head, ***tail;
   int discard;
-  if (!objectpool(pool) || page->bytes != LUA_ALLOC_PAGE_MAX ||
+  if (!sparepool(pool) || page->bytes != LUA_ALLOC_PAGE_MAX ||
       g->gcemergency || (g->gcstp & GCSTPCLS)) return 0;
   /* Custom allocators can return physical pages to the OS on every free.
   ** Reuse at most two pages across automatic cycles. Never advise foreign
@@ -634,8 +644,8 @@ void luaM_drainsparepages (lua_State *L) {
   unsigned i, pools = luaMP_sweepcount(g);
   lua_assert(!completestate(g) || luaW_iscollector(L));
   if (g->allocation_spare_bytes == 0) return;
-  for (i = 0; i < pools; i++) {
-    unsigned pool = luaMP_sweeppool(i);
+  for (i = 0; i <= pools; i++) {
+    unsigned pool = i == pools ? LUA_ALLOC_HOST_THREAD_POOL : luaMP_sweeppool(i);
     LuaAllocPage **head = sparehead(g, pool);
     LuaAllocPage *page = *head;
     *head = NULL;
@@ -693,9 +703,9 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     *page->previous = page->next;
     if (page->next != NULL) page->next->previous = page->previous;
     luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
-    /* Keep complete cohorts from large table allocations. Ordinary empty
-    ** pools release their backing as before, including small-object churn. */
-    if (!swept || !keepsparepage(g, page))
+    /* Host stacks are swept individually. Their page reaches the same
+    ** detached state through the last block return, outside page sweep. */
+    if ((!swept && pool != LUA_ALLOC_HOST_THREAD_POOL) || !keepsparepage(g, page))
       callfrealloc(L, luaMP_backing(page),
                    page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   }
@@ -1000,7 +1010,7 @@ static LuaAllocPage *availablepage (lua_State *L, unsigned pool) {
 static LuaAllocPage *takesparepage (global_State *g, unsigned pool) {
   LuaAllocPage *page;
   LuaAllocPage **head;
-  if (!objectpool(pool) ||
+  if (!sparepool(pool) ||
       __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED) == 0)
     return NULL;
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
@@ -1197,7 +1207,7 @@ void luaM_trimtaskpages (lua_State *L) {
     lua_assert(!page->task_dirty);
     if (page->used == 0 && page != L->task_owner->pages[pool]) {
       *link = page->next;
-      L->task_page_bytes -= page->bytes;
+      L->task_owner->heap.page_bytes -= page->bytes;
       page->next = discard;
       discard = page;
     }
@@ -1220,8 +1230,8 @@ l_sinline void chargetaskslots (lua_State *L, LuaAllocPage *page, size_t bytes,
                                  unsigned count, int bitmap) {
   if (bitmap && !page->task_dirty) {
     page->task_dirty = 1;
-    page->dirty_next = L->task_young_pages;
-    L->task_young_pages = page;
+    page->dirty_next = L->task_owner->heap.young_pages;
+    L->task_owner->heap.young_pages = page;
   }
   page->used += count;
   page->task_bytes += bytes;
@@ -1288,7 +1298,7 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     page->next = L->task_pages;
     page->previous = NULL;
     L->task_pages = L->task_owner->pages[index] = page;
-    L->task_page_bytes += bytes;
+    L->task_owner->heap.page_bytes += bytes;
   }
   return taketaskslot(L, page, size, bitmap);
 }

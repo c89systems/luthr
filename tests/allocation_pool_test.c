@@ -472,6 +472,35 @@ static size_t populate_spares(lua_State *L) {
   return 0;
 }
 
+static void host_spares(void) {
+  struct allocator host = {0};
+  lua_State *L = lua_newstate(allocate, &host, 0);
+  require(L != NULL);
+  lua_gc(L, LUA_GCGEN);
+  /* The first stack stays reachable while its siblings turn over. */
+  lua_State *first = lua_newthread(L);
+  lua_pushinteger(first, 42);
+  for (int i = 0; i < 10000 && !G(L)->allocation_spare_bytes; ++i) {
+    lua_State *child = lua_newthread(L);
+    require(child != first && lua_gettop(child) == 0);
+    lua_pop(L, 1);
+  }
+  size_t saved = G(L)->allocation_spare_bytes;
+  require(saved > 0 && saved <= 2 * G(L)->allocation_page_target);
+  /* With collection stopped the reserve can only shrink. */
+  lua_gc(L, LUA_GCSTOP);
+  for (int i = 0; i < 512 && G(L)->allocation_spare_bytes; ++i) {
+    lua_State *child = lua_newthread(L);
+    require(child != first && lua_gettop(child) == 0);
+    lua_pop(L, 1);
+  }
+  require(G(L)->allocation_spare_bytes == 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->allocation_spare_bytes == 0 && lua_tointeger(first, 1) == 42);
+  lua_close(L);
+  require(host.live == 0);
+}
+
 static void custom_spares(void) {
   struct allocator host = {0};
   lua_State *L = lua_newstate(allocate, &host, 0);
@@ -542,6 +571,7 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "custom_spares") == 0) {
     custom_spares();
+    host_spares();
     return 0;
   }
   if (strcmp(argv[1], "remote_returns") == 0) {

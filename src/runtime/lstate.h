@@ -166,6 +166,11 @@ typedef struct LuaRegistryBinding {
   TValue value;
 } LuaRegistryBinding;
 
+typedef struct LuaPackageBinding {
+  uint64_t sequence;
+  LuaRegistryBinding snapshot;
+} LuaPackageBinding;
+
 typedef struct LuaRegistryField {
   LuaRegistryBinding snapshot;
   char name[LUA_REGISTRY_NAME_BYTES];
@@ -439,12 +444,6 @@ typedef struct LuaRootSnapshot {
 
 #define luaC_rootsnapshotbytes(n) (sizeof(LuaRootSnapshot) + (n) * sizeof(uintptr_t))
 
-typedef struct LuaNurseryTrace {
-  GCObject *gray;
-  Table *table;  /* partially scanned table, under the task's gate */
-  size_t offset;
-} LuaNurseryTrace;
-
 struct lua_State {
   CommonHeader;
   lu_byte allowhook;
@@ -527,7 +526,6 @@ struct lua_State {
   LuaStringCache *strcache;  /* weak API string cache, allocated on first use */
   unsigned require_slot;  /* one-based bucket hint for the loaded table */
   unsigned preload_slot;
-  LuaRegistryBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
   lu_byte inline_stack;  /* initial stack lives in the thread allocation */
   lu_byte host_cache;  /* owns the VM's reusable native allocation cache */
@@ -535,28 +533,16 @@ struct lua_State {
   TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;
   unsigned task_finalizable;
-  size_t task_nursery_bytes;
-  size_t task_live_bytes;
-  size_t task_nursery_limit;
   unsigned task_root_count;
   int task_nursery;
   uint64_t withdrawn_debt;  /* bounded accounting retained across opaque C */
   uintptr_t *task_roots;  /* dense outgoing roots for shared snapshots */
-  uint16_t *task_root_index;  /* hash slots contain dense indices plus one */
   unsigned task_root_capacity;
   lu_byte task_nursery_pending;
   lu_byte task_seal_requested;  /* atomic request, retired under world.mutex */
   lu_byte private_spawn;  /* cleared permanently on observable identity */
   lu_byte task_mark_scan;  /* active mature scan, zero when idle */
-  GCObject *task_old_objects;  /* first survivor in task_objects */
-  GCObject *task_remembered;  /* young targets, terminated by this thread */
-  size_t task_old_bytes;
-  unsigned task_minor_budget;
-  unsigned task_unpaged_bytes;  /* headers and inline payload on task_objects */
   struct LuaAllocPage *task_pages;
-  struct LuaAllocPage *task_young_pages;
-  size_t task_page_bytes;
-  LuaNurseryTrace task_trace;
   CallInfo frames[2];  /* first activation and its first nested call */
 };
 
@@ -810,14 +796,15 @@ typedef struct global_State {
   pthread_mutex_t slot_allocation_mutex[LUA_ALLOC_SLOT_POOLS];
   struct LuaAllocPage *slot_allocation_pages[LUA_ALLOC_SLOT_POOLS];
   struct LuaAllocPage *slot_allocation_available[LUA_ALLOC_SLOT_POOLS];
-  struct LuaAllocPage *allocation_spare[LUA_ALLOC_BINS];  /* detached pages */
-  struct LuaAllocPage **allocation_spare_tail[LUA_ALLOC_BINS];
+  struct LuaAllocPage *allocation_spare[LUA_ALLOC_BINS + 1];  /* last bin: host stacks */
+  struct LuaAllocPage **allocation_spare_tail[LUA_ALLOC_BINS + 1];
   size_t allocation_spare_bytes;
   size_t allocation_page_target;  /* preferred maximum from the backing budget */
   struct LuaAllocPage *trace_page_incoming;  /* atomic producer stack */
   struct LuaAllocPage *trace_pages;  /* imported under trace_mutex */
   struct LuaAllocPage *sweep_pages[LUA_ALLOC_BINS];  /* pool mutex */
   struct LuaUserdataPools *userdata_pools;  /* published on first medium allocation */
+  LuaPackageBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   TString *package_keys[LUA_PACKAGE_KEYS];  /* published when package opens */
   TString *date_keys[LUA_DATE_FIELDS];  /* published when os opens */
   uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */

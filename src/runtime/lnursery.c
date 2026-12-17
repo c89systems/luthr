@@ -39,7 +39,7 @@ static void visitnursery (lua_State *L, GCObject *object, GCObject **gray,
 l_sinline uint16_t *rootslot (lua_State *L, uintptr_t root) {
   unsigned mask = L->task_root_capacity * 2 - 1;
   unsigned slot = cast_uint((root >> 3) ^ (root >> 17)) & mask;
-  uint16_t *index = L->task_root_index;
+  uint16_t *index = L->task_owner->heap.root_index;
   while (index[slot] != 0 &&
          (L->task_roots[index[slot] - 1] & ~LUA_TASK_ROOT_FLAGS) != root)
     slot = (slot + 1) & mask;
@@ -48,14 +48,14 @@ l_sinline uint16_t *rootslot (lua_State *L, uintptr_t root) {
 
 static void indexroots (lua_State *L) {
   unsigned i;
-  memset(L->task_root_index, 0,
-         L->task_root_capacity * 2 * sizeof(*L->task_root_index));
+  memset(L->task_owner->heap.root_index, 0,
+         L->task_root_capacity * 2 * sizeof(*L->task_owner->heap.root_index));
   for (i = 0; i < L->task_root_count; i++)
     *rootslot(L, cast(uintptr_t, luaC_taskrootat(L, i))) = cast(uint16_t, i + 1);
 }
 
 static void clearroots (lua_State *L) {
-  L->task_trace = (LuaNurseryTrace){0};
+  L->task_owner->heap.trace = (LuaNurseryTrace){0};
   L->task_mark_scan = 0;
   L->task_nursery_pending = 0;
   if (L->task_root_count > L->task_root_capacity / 32) {
@@ -104,7 +104,7 @@ static int growroots (lua_State *L) {
   oldsize = luaC_taskrootbytes(L);
   memcpy(roots, L->task_roots, L->task_root_count * sizeof(*roots));
   L->task_roots = roots;
-  L->task_root_index = cast(uint16_t *, roots + capacity);
+  L->task_owner->heap.root_index = cast(uint16_t *, roots + capacity);
   L->task_root_capacity = capacity;
   indexroots(L);
   if (oldsize != 0) luaM_free_(L, old, oldsize);
@@ -115,7 +115,8 @@ static int growroots (lua_State *L) {
 ** while it decides whether the directory needs to grow. */
 l_sinline unsigned rootlimit (const lua_State *L) {
   unsigned capacity = L->task_root_capacity;
-  if (L->task_old_bytes >= TASK_MATURE_START && capacity < TASK_NURSERY_ROOT_MAX)
+  if (L->task_owner->heap.old_bytes >= TASK_MATURE_START &&
+      capacity < TASK_NURSERY_ROOT_MAX)
     return capacity - capacity / 8;
   return capacity - 1;
 }
@@ -125,11 +126,12 @@ void luaC_freetaskroots (lua_State *L) {
   /* Error cleanup may execute arbitrary Lua and poll after the task has
   ** returned. It must not reopen a nursery that is about to lose its owner. */
   L->task_nursery = LUA_NURSERY_INACTIVE;
+  L->task_nursery_pending = 0;
   lua_assert(L->task_root_count == 0);
   if (size != 0) {
     uintptr_t *roots = luaC_taskrootallocation(L);
     L->task_roots = L->task_owner->roots;
-    L->task_root_index = L->task_owner->root_index;
+    L->task_owner->heap.root_index = L->task_owner->root_index;
     L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
     indexroots(L);
     luaM_free_(L, roots, size);
@@ -137,8 +139,8 @@ void luaC_freetaskroots (lua_State *L) {
 }
 
 static void taskresize (lua_State *L, l_mem change) {
-  lua_assert(change >= 0 || cast(size_t, -change) <= L->task_live_bytes);
-  L->task_live_bytes += change;
+  lua_assert(change >= 0 || cast(size_t, -change) <= L->task_owner->heap.live_bytes);
+  L->task_owner->heap.live_bytes += change;
   luaM_privatebytes(L, change);
 }
 
@@ -159,22 +161,23 @@ l_sinline int tasktableold (const Table *table, uint64_t state) {
 }
 
 void luaC_taskresize (lua_State *L, Table *t, l_mem change) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
   lua_assert(luaC_tasktable(t));
-  if (L->task_trace.table == t) L->task_trace.offset = 0;
+  if (heap->trace.table == t) heap->trace.offset = 0;
   if (tasktableold(t, luaC_tablestate(t))) {
-    lua_assert(change >= 0 || cast(size_t, -change) <= L->task_old_bytes);
-    L->task_old_bytes += change;
+    lua_assert(change >= 0 || cast(size_t, -change) <= heap->old_bytes);
+    heap->old_bytes += change;
   }
   taskresize(L, change);
 }
 
 static size_t taskcapacity (const lua_State *L) {
-  return L->task_old_bytes >= TASK_MATURE_START
+  return L->task_owner->heap.old_bytes >= TASK_MATURE_START
     ? TASK_MATURE_BYTES + TASK_YOUNG_BYTES : TASK_NURSERY_BYTES;
 }
 
 static int taskspace (const lua_State *L, size_t bytes) {
-  size_t used = L->task_nursery_bytes;
+  size_t used = L->task_owner->heap.nursery_bytes;
   size_t capacity;
   if (used < TASK_NURSERY_BYTES && bytes <= TASK_NURSERY_BYTES - used)
     return 1;
@@ -191,11 +194,12 @@ int luaC_tasktableeligible (lua_State *L, size_t bytes) {
 }
 
 l_sinline unsigned tasktablebatch (lua_State *L, size_t size, unsigned count) {
-  size_t used = L->task_nursery_bytes;
+  if (!nurseryopen(L)) return 0;
+  size_t used = L->task_owner->heap.nursery_bytes;
   size_t capacity = taskcapacity(L);
-  size_t limit = used != 0 ? L->task_nursery_limit : TASK_NURSERY_START;
+  size_t limit = used != 0 ? L->task_owner->heap.nursery_limit : TASK_NURSERY_START;
   size_t room, until_poll;
-  if (!nurseryopen(L) || used >= capacity || used >= limit) return 0;
+  if (used >= capacity || used >= limit) return 0;
   room = (capacity - used) / size;
   until_poll = (limit - used - 1) / size + 1;
   if (room > until_poll) room = until_poll;
@@ -207,15 +211,17 @@ l_sinline unsigned tasktablebatch (lua_State *L, size_t size, unsigned count) {
 int luaC_taskpagefits (lua_State *L, size_t bytes) {
   size_t capacity = taskcapacity(L);
   size_t limit = capacity + capacity / 4;
-  return L->task_page_bytes <= limit &&
-         bytes <= limit - L->task_page_bytes;
+  return L->task_owner->heap.page_bytes <= limit &&
+         bytes <= limit - L->task_owner->heap.page_bytes;
 }
 
 static void charge (lua_State *L, size_t bytes) {
-  L->task_nursery_bytes += bytes;
+  LuaTaskHeap *heap = &L->task_owner->heap;
+  if (heap->nursery_bytes == 0) heap->nursery_limit = TASK_NURSERY_START;
+  heap->nursery_bytes += bytes;
   /* A C API allocation has no NEWTABLE instruction to check the budget.
   ** Let the next Lua poll collect after the native roots are restored. */
-  if (L->task_nursery_bytes >= L->task_nursery_limit) {
+  if (heap->nursery_bytes >= heap->nursery_limit) {
     L->task_nursery_pending = 1;
     L->poll_remaining = 1;
   }
@@ -229,9 +235,8 @@ unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
   count = luaM_trytasktablerun(L, size, count, run);
   if (count == 0) return 0;
   bytes = size * count;
-  if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
   charge(L, bytes);
-  L->task_live_bytes += bytes;
+  L->task_owner->heap.live_bytes += bytes;
   return count;
 }
 
@@ -247,9 +252,8 @@ GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
   luaC_initmark(object, luaC_newmark(G(L)));
   gco2ts(object)->extra = LSTR_TASK | LSTR_TASKPAGE;
   L->task_string = gco2ts(object);
-  if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
   charge(L, size);
-  L->task_live_bytes += size;
+  L->task_owner->heap.live_bytes += size;
   return object;
 }
 
@@ -260,12 +264,11 @@ int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
   if (!page) {
     if (!nurseryopen(L)) return 0;
     if (!taskspace(L, bytes) ||
-        bytes > TASK_UNPAGED_BYTES - L->task_unpaged_bytes) {
+        bytes > TASK_UNPAGED_BYTES - L->task_owner->heap.unpaged_bytes) {
       luaC_sealtask(L);
       return 0;
     }
   }
-  if (L->task_nursery_bytes == 0) L->task_nursery_limit = TASK_NURSERY_START;
   if (table)
     gco2t(o)->gcstate = page ? LUA_TASK_PAGE_STATE : NURSERY_TAG | NURSERY_TASK;
   else if (o->tt == LUA_VUSERDATA) gco2u(o)->task_flags = TASK_UDATA;
@@ -277,19 +280,19 @@ int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
   if (!page || !table) {
     luaC_allocnext(o) = L->task_objects;
     L->task_objects = o;
-    if (!page) L->task_unpaged_bytes += cast_uint(bytes);
+    if (!page) L->task_owner->heap.unpaged_bytes += cast_uint(bytes);
   }
   charge(L, bytes);
-  if (page) L->task_live_bytes += bytes;  /* already charged as private */
+  if (page) L->task_owner->heap.live_bytes += bytes;  /* already charged as private */
   else taskresize(L, cast(l_mem, bytes));
   return 1;
 }
 
 static LuaAllocPage *detachtaskpages (lua_State *thread) {
   LuaAllocPage *pages = thread->task_pages;
-  thread->task_pages = thread->task_young_pages = NULL;
+  thread->task_pages = thread->task_owner->heap.young_pages = NULL;
   memset(thread->task_owner->pages, 0, sizeof(thread->task_owner->pages));
-  thread->task_page_bytes = 0;
+  thread->task_owner->heap.page_bytes = 0;
   return pages;
 }
 
@@ -337,9 +340,10 @@ static void sealtask (lua_State *L, lua_State *thread) {
   lu_byte mark;
   unsigned i;
   if (!luaC_hastaskheap(thread)) return;
+  LuaTaskHeap *heap = &thread->task_owner->heap;
   luaC_noteyoung(g);
-  luaM_privatebytes(L, -cast(l_mem, thread->task_live_bytes));
-  thread->task_live_bytes = 0;
+  luaM_privatebytes(L, -cast(l_mem, heap->live_bytes));
+  heap->live_bytes = 0;
   /* Arming can rotate the stamp during the transfer. A single stamp makes
   ** the whole cohort black in this trace or visible from its roots in the
   ** next one. A black parent must never hide a child with the old stamp. */
@@ -357,7 +361,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
     }
     luaC_traceobject(L, root);
   }
-  for (o = thread->task_remembered; o != obj2gco(thread); o = next) {
+  for (o = heap->remembered; o != obj2gco(thread); o = next) {
     next = o->next;
     o->next = NULL;
   }
@@ -408,13 +412,13 @@ static void sealtask (lua_State *L, lua_State *thread) {
   sealtaskpages(L, thread, mark, epoch);
   thread->task_objects = NULL;
   thread->task_string = NULL;
-  thread->task_old_objects = NULL;
-  thread->task_remembered = obj2gco(thread);
-  thread->task_old_bytes = 0;
-  thread->task_minor_budget = 0;
-  thread->task_unpaged_bytes = 0;
+  heap->old_objects = NULL;
+  heap->remembered = obj2gco(thread);
+  heap->old_bytes = 0;
+  heap->minor_budget = 0;
+  heap->unpaged_bytes = 0;
   clearroots(thread);
-  thread->task_nursery_bytes = 0;
+  heap->nursery_bytes = 0;
   thread->task_nursery = LUA_NURSERY_SEALED;
 }
 
@@ -563,8 +567,8 @@ static void remembertarget (lua_State *L, GCObject *value) {
     else old = (flags & LSTR_TASKOLD) != 0;
   }
   if (old) return;
-  value->next = L->task_remembered;
-  L->task_remembered = value;
+  value->next = L->task_owner->heap.remembered;
+  L->task_owner->heap.remembered = value;
 }
 
 /* The range can count untouched rows as live without tracing them. Once
@@ -670,7 +674,8 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
     luaC_settablestate(table, state | NURSERY_TASK_EDGES);
   if (luaC_taskobject(value)) {
     if (l_unlikely(L->task_mark_scan != 0))
-      visitnursery(L, value, &L->task_trace.gray, cast(NurseryScan, L->task_mark_scan));
+      visitnursery(L, value, &L->task_owner->heap.trace.gray,
+                   cast(NurseryScan, L->task_mark_scan));
     else if (tasktableold(table, state)) remembertarget(L, value);
   }
   else if (!tryretaintaskroot(L, value, 0)) return 0;
@@ -719,15 +724,16 @@ void luaC_taskbacking (lua_State *L, Table *table, size_t bytes) {
 }
 
 static void pacenursery (lua_State *L, size_t live) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
   global_State *g = G(L);
-  size_t dead = L->task_live_bytes - live;
-  lua_assert(L->task_old_bytes <= L->task_live_bytes);
-  size_t young = L->task_live_bytes - L->task_old_bytes;
+  size_t dead = heap->live_bytes - live;
+  lua_assert(heap->old_bytes <= heap->live_bytes);
+  size_t young = heap->live_bytes - heap->old_bytes;
   /* The private heap governs its own live bytes. Charge a fraction of local
   ** allocation or reclamation to keep shared weak references and finalizers
   ** progressing even in programs which mostly use private objects. */
   size_t work = young > dead ? young : dead;
-  L->task_live_bytes = live;
+  heap->live_bytes = live;
   if (work != 0 && gcrunning(g) && !luaC_tracing(L) && !luaC_sweeping(L))
     luaP_spend(g, cast(l_mem, work / 16 + 1));
 }
@@ -802,6 +808,7 @@ static void discardtaskpages (lua_State *L, LuaAllocPage *page) {
 }
 
 void luaC_endtask (lua_State *L) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
   StkId slot;
   GCObject *o;
   LuaAllocPage *pages;
@@ -826,13 +833,13 @@ void luaC_endtask (lua_State *L) {
   pacenursery(L, 0);
   L->task_objects = NULL;
   L->task_string = NULL;
-  L->task_old_objects = NULL;
-  L->task_remembered = obj2gco(L);
-  L->task_old_bytes = 0;
-  L->task_minor_budget = 0;
-  L->task_unpaged_bytes = 0;
+  heap->old_objects = NULL;
+  heap->remembered = obj2gco(L);
+  heap->old_bytes = 0;
+  heap->minor_budget = 0;
+  heap->unpaged_bytes = 0;
   clearroots(L);
-  L->task_nursery_bytes = 0;
+  heap->nursery_bytes = 0;
   L->task_nursery = LUA_NURSERY_SEALED;
   freeset(L, o, 1);
   discardtaskpages(L, pages);
@@ -929,13 +936,14 @@ l_sinline void visitnursery (lua_State *L, GCObject *object, GCObject **gray,
 /* In-place insertion may move an unscanned pair behind the cursor. Unlike
 ** backing replacement, it can preserve progress by visiting just that pair. */
 void luaC_taskrelocate (lua_State *L, const Node *base, const Node *slot) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
   NurseryScan scan = cast(NurseryScan, L->task_mark_scan);
   lua_assert(scan == NURSERY_TASK_FULL || scan == NURSERY_TASK_ROOTS);
-  if (L->task_trace.table->node != base) return;
+  if (heap->trace.table == NULL || heap->trace.table->node != base) return;
   if (nurseryedge(keytt(slot), scan))
-    visitnursery(L, gckey(slot), &L->task_trace.gray, scan);
+    visitnursery(L, gckey(slot), &heap->trace.gray, scan);
   if (nurseryedge(rawtt(gval(slot)), scan))
-    visitnursery(L, gcvalue(gval(slot)), &L->task_trace.gray, scan);
+    visitnursery(L, gcvalue(gval(slot)), &heap->trace.gray, scan);
 }
 
 /* Keep immutable layouts and interned strings until the bounded directory
@@ -965,14 +973,14 @@ static void markstack (lua_State *L, GCObject **gray, NurseryScan scan) {
 
 static void seednursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan) {
   if (scan != NURSERY_CONSTRUCTION) {
-    GCObject *o = L->task_remembered;
+    GCObject *o = L->task_owner->heap.remembered;
     while (o != obj2gco(L)) {
       GCObject *next = o->next;
       o->next = NULL;
       if (scan == NURSERY_TASK_YOUNG) marknursery(L, o, &trace->gray, scan);
       o = next;
     }
-    L->task_remembered = obj2gco(L);
+    L->task_owner->heap.remembered = obj2gco(L);
   }
   markstack(L, &trace->gray, scan);
 }
@@ -1135,9 +1143,9 @@ static void tracenursery (lua_State *L, GCObject *gray, NurseryScan scan) {
 ** admission. The outstanding slots pin their allocation page. */
 static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
   int young = scan == NURSERY_TASK_YOUNG;
-  LuaAllocPage *page = young ? L->task_young_pages : L->task_pages;
+  LuaAllocPage *page = young ? L->task_owner->heap.young_pages : L->task_pages;
   size_t reclaimed = 0;
-  L->task_young_pages = NULL;
+  L->task_owner->heap.young_pages = NULL;
   while (page != NULL) {
     LuaAllocPage *next = young ? page->dirty_next : page->next;
     LuaTaskPageBits *bits = luaMP_taskbits(page);
@@ -1211,7 +1219,8 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
 
 static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
   int task = scan != NURSERY_CONSTRUCTION;
-  GCObject *end = scan == NURSERY_TASK_YOUNG ? L->task_old_objects : NULL;
+  GCObject *end = scan == NURSERY_TASK_YOUNG
+    ? L->task_owner->heap.old_objects : NULL;
   GCObject *dead = NULL, *o, *finalizing = NULL;
   GCObject **finalizers = &L->task_finalizers;
   GCObject **finalizing_tail = &finalizing;
@@ -1286,8 +1295,8 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
         LuaAllocPage *page = luaMP_page(cast(LuaAllocBlock *, o) - 1);
         if (page == NULL ||
             !luaMP_taskprivate(page)) {
-          lua_assert(bytes <= L->task_unpaged_bytes);
-          L->task_unpaged_bytes -= cast_uint(bytes);
+          lua_assert(bytes <= L->task_owner->heap.unpaged_bytes);
+          L->task_owner->heap.unpaged_bytes -= cast_uint(bytes);
         }
       }
     }
@@ -1306,13 +1315,13 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
     *finalizers = NULL;
   }
   if (task) {
-    lua_assert(reclaimed <= L->task_live_bytes);
-    bytes = L->task_live_bytes - reclaimed;
+    lua_assert(reclaimed <= L->task_owner->heap.live_bytes);
+    bytes = L->task_owner->heap.live_bytes - reclaimed;
     if (scan >= NURSERY_TASK_FULL)
       prunetaskroots(L, scan == NURSERY_TASK_ROOTS || bytes == 0);
     pacenursery(L, bytes);
-    L->task_old_objects = L->task_objects;
-    L->task_old_bytes = bytes - finalizing_bytes;
+    L->task_owner->heap.old_objects = L->task_objects;
+    L->task_owner->heap.old_bytes = bytes - finalizing_bytes;
     if (finalizing != NULL) {
       *finalizing_tail = L->task_objects;
       L->task_objects = finalizing;
@@ -1353,24 +1362,25 @@ void luaC_finishtasknursery (lua_State *L, void *argument) {
   ** Visit them before finalizing the unreachable remainder of its cohort. */
   tracenursery(L, NULL, NURSERY_TASK_FULL);
   live = sweepnursery(L, &L->task_objects, NURSERY_TASK_FULL);
-  if (luaC_hastaskheap(L)) L->task_nursery_bytes = live;
+  if (luaC_hastaskheap(L)) L->task_owner->heap.nursery_bytes = live;
   luaC_runtaskfinalizers(L);
 }
 
 void luaC_taskstep (lua_State *L) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
   size_t live, young_bytes;
   NurseryScan scan;
   L->task_nursery_pending = 0;
   if (!cansteptask(L)) {
-    L->task_nursery_limit = taskcapacity(L) + 1;
+    heap->nursery_limit = taskcapacity(L) + 1;
     /* A Lua callback can hit the poll while its opaque C caller is live.
     ** Keep the request for an enclosing Lua frame that can trace the heap. */
     L->task_nursery_pending = L->task_mark_scan != 0 || L->native_depth != 0;
     return;
   }
-  if (L->task_old_bytes < TASK_NURSERY_START / 2 &&
+  if (heap->old_bytes < TASK_NURSERY_START / 2 &&
       L->task_root_count >= rootlimit(L) &&
-      L->task_nursery_bytes < L->task_nursery_limit &&
+      heap->nursery_bytes < heap->nursery_limit &&
       growroots(L)) return;
   /* If insertions consumed the reserve, extend it without restarting the
   ** current trace or discarding the live bits discovered so far. */
@@ -1387,35 +1397,35 @@ void luaC_taskstep (lua_State *L) {
   }
 #endif
   /* Charge each young interval to a budget fixed by the last full scan. */
-  lua_assert(L->task_nursery_bytes >= L->task_old_bytes);
-  young_bytes = L->task_nursery_bytes - L->task_old_bytes;
+  lua_assert(heap->nursery_bytes >= heap->old_bytes);
+  young_bytes = heap->nursery_bytes - heap->old_bytes;
   if (L->task_mark_scan != 0) scan = cast(NurseryScan, L->task_mark_scan);
   else if (L->task_root_count >= rootlimit(L)) scan = NURSERY_TASK_ROOTS;
-  else if (L->task_old_bytes >= TASK_NURSERY_START / 2 &&
-           L->task_nursery_bytes < taskcapacity(L) - TASK_YOUNG_BYTES &&
-           young_bytes < L->task_minor_budget)
+  else if (heap->old_bytes >= TASK_NURSERY_START / 2 &&
+           heap->nursery_bytes < taskcapacity(L) - TASK_YOUNG_BYTES &&
+           young_bytes < heap->minor_budget)
     scan = NURSERY_TASK_YOUNG;
   else scan = NURSERY_TASK_FULL;
   if (L->task_mark_scan != 0 ||
-      (scan >= NURSERY_TASK_FULL && L->task_old_bytes >= TASK_MATURE_START)) {
+      (scan >= NURSERY_TASK_FULL && heap->old_bytes >= TASK_MATURE_START)) {
     size_t limit = taskcapacity(L) - TASK_YOUNG_BYTES;
-    if (L->task_nursery_bytes >= limit) {
+    if (heap->nursery_bytes >= limit) {
       /* Keep the same space bound if application allocation outruns a mark. */
       luaC_sealtask(L);
       return;
     }
     if (L->task_mark_scan == 0) {
       L->task_mark_scan = cast_byte(scan);
-      L->task_nursery_limit = limit;
-      seednursery(L, &L->task_trace, scan);
+      heap->nursery_limit = limit;
+      seednursery(L, &heap->trace, scan);
     }
-    if (drainnursery(L, &L->task_trace, scan, TASK_MARK_BUDGET)) {
+    if (drainnursery(L, &heap->trace, scan, TASK_MARK_BUDGET)) {
       /* Values can move from a heap edge to a register during the trace.
       ** The insertion barrier covers table writes and this closes the stack. */
-      markstack(L, &L->task_trace.gray, scan);
-      if (L->task_trace.gray == NULL) {
+      markstack(L, &heap->trace.gray, scan);
+      if (heap->trace.gray == NULL) {
         L->task_mark_scan = 0;
-        L->task_trace = (LuaNurseryTrace){0};
+        heap->trace = (LuaNurseryTrace){0};
       }
     }
     if (L->task_mark_scan != 0) {
@@ -1427,25 +1437,25 @@ void luaC_taskstep (lua_State *L) {
   live = sweepnursery(L, &L->task_objects, scan);
   if (luaC_hastaskheap(L)) {
     if (scan == NURSERY_TASK_YOUNG)
-      L->task_minor_budget -= cast_uint(young_bytes);
+      heap->minor_budget -= cast_uint(young_bytes);
     else
-      L->task_minor_budget = cast_uint(live > TASK_NURSERY_BYTES
+      heap->minor_budget = cast_uint(live > TASK_NURSERY_BYTES
         ? live : TASK_NURSERY_BYTES);
-    lua_assert(L->task_live_bytes == live);
-    L->task_nursery_bytes = live;
+    lua_assert(heap->live_bytes == live);
+    heap->nursery_bytes = live;
     if (live >= TASK_MATURE_START) {
       if (live >= TASK_MATURE_BYTES) luaC_sealtask(L);
       else {
-        L->task_nursery_limit = live + TASK_YOUNG_BYTES;
-        if (L->task_nursery_limit > TASK_MATURE_BYTES)
-          L->task_nursery_limit = TASK_MATURE_BYTES;
+        heap->nursery_limit = live + TASK_YOUNG_BYTES;
+        if (heap->nursery_limit > TASK_MATURE_BYTES)
+          heap->nursery_limit = TASK_MATURE_BYTES;
       }
     }
     else {
-      L->task_nursery_limit = TASK_NURSERY_START +
+      heap->nursery_limit = TASK_NURSERY_START +
         (live < TASK_NURSERY_START / 2 ? live * 2 : live);
-      if (L->task_nursery_limit > TASK_NURSERY_BYTES - TASK_NURSERY_START)
-        L->task_nursery_limit = TASK_NURSERY_BYTES - TASK_NURSERY_START;
+      if (heap->nursery_limit > TASK_NURSERY_BYTES - TASK_NURSERY_START)
+        heap->nursery_limit = TASK_NURSERY_BYTES - TASK_NURSERY_START;
     }
     if (luaC_hastaskheap(L) && L->task_root_count >= rootlimit(L)) growroots(L);
   }

@@ -584,6 +584,33 @@ static void *run(void *context) {
     require(status == LUA_OK && results == 1 &&
             lua_tointeger(test->main, -1) == 42);
   }
+  /* A host can retain the coroutine after the task record is gone.
+   * Exercise separate admissions and keep the first escaped graph live. */
+  lua_settop(test->main, 0);
+  lua_State *child = lua_newthread(test->main);
+  for (int i = 0; i < 2; ++i) {
+    LuaTaskRoot task = {0};
+    require(luaL_loadstring(child, "local graph = {} "
+                                   "for i=1,512 do graph[i]={value=i} end "
+                                   "coroutine.yield(1); "
+                                   "graph[42].value = graph[512].value + 1; "
+                                   "return graph") == LUA_OK);
+    require(luaTK_admit(child, &task, &test->executions[0]) == LUA_OK);
+    drive(&task);
+    require(luaTK_collect(test->main, &task, &status, &results) == LUA_OK);
+    require(status == LUA_OK && results == 1 && lua_gettop(child) == 0);
+    require(lua_istable(test->main, -1));
+  }
+  collect_gc();
+  require(!lua_rawequal(test->main, 2, 3));
+  for (int i = 2; i <= 3; ++i) {
+    require(lua_rawgeti(test->main, i, 42) == LUA_TTABLE);
+    require(lua_getfield(test->main, -1, "value") == LUA_TNUMBER);
+    require(lua_tointeger(test->main, -1) == 513);
+    lua_pop(test->main, 2);
+  }
+  require(luaL_dostring(child, "return ({answer=42}).answer") == LUA_OK);
+  require(lua_tointeger(child, -1) == 42);
   require(G(test->main)->tasks == NULL);
   if (facade)
     luthr_lua_runtime_free(test->runtime);

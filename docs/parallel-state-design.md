@@ -50,6 +50,13 @@ lookup and verifies that the partition stayed stable. This lets a host
 replace a value with another of the same type without invalidating the
 location. Other stacks can read the registry independently.
 
+The VM shares one weak binding hint for each of `_LOADED` and `_PRELOAD`.
+Readers copy a hint under its sequence counter before following any
+pointers. Managed admission retains storage while readers check the
+registry binding, layout and partition revision. A miss reads the actual
+registry. Only a reader that can still claim the sampled sequence may
+publish a replacement. Concurrent readers can proceed without waiting.
+
 After a guarded host read completes, the VM can publish compact descriptions
 of the top two results for C API queries at indices `-1` and `-2`. The Lua
 stack keeps the values alive. A stack claim invalidates the descriptions
@@ -173,14 +180,19 @@ still be new, have a stable layout and belong to that stack. Named writes
 check the shared metatable for `__newindex`. A task with a private heap
 retains its key and value references separately before committing a write.
 
-With a custom allocator the VM can retain up to two full, empty object
-pages for reuse between automatic cycles. These pages remain charged to
+Empty pages of inline host coroutines enter the reuse pool after the
+last block returns and the allocator unlinks the page. A refill rebuilds
+the page and initializes every new coroutine with its own identity.
+With a custom allocator the VM can retain up to two full-sized empty
+pages in total between automatic cycles. These pages remain charged to
 the allocator. Full collection, emergency collection, allocator replacement
 and shutdown release the reserve through the allocator that provided it.
 
 The task root owns the private allocation nursery across suspension and
-resumption. Ordinary host coroutines carry no nursery buffers. A task
-closes its nursery before running cleanup that can reenter Lua.
+resumption, including its accounting, incremental trace, remembered list
+and root index. The coroutine retains the root directory for shared
+tracing. A task closes its nursery before running cleanup that can reenter
+Lua. A later admission of the same coroutine starts with a new nursery.
 
 On a native string cache miss, a stack reader can retain the intern table
 while probing up to eight entries for a matching short string. It roots a

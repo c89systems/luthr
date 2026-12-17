@@ -11,6 +11,29 @@ enum { LUA_TASK_UNUSED, LUA_TASK_ADMITTED, LUA_TASK_RUNNING, LUA_TASK_RETURNED,
        LUA_TASK_FINISHING,
        LUA_TASK_FINISHED, LUA_TASK_COLLECTING, LUA_TASK_COLLECTED };
 
+typedef struct LuaNurseryTrace {
+  GCObject *gray;
+  Table *table;  /* partially scanned table, under the task's gate */
+  size_t offset;
+} LuaNurseryTrace;
+
+/* This state belongs to one admission, including all of its yields.
+** The coroutine keeps its root directory visible to shared tracing. */
+typedef struct LuaTaskHeap {
+  size_t nursery_bytes;
+  size_t live_bytes;
+  size_t nursery_limit;
+  uint16_t *root_index;  /* hash slots contain dense indices plus one */
+  GCObject *old_objects;  /* first survivor in task_objects */
+  GCObject *remembered;  /* young targets, terminated by the owning thread */
+  size_t old_bytes;
+  unsigned minor_budget;
+  unsigned unpaged_bytes;  /* headers and inline payload on task_objects */
+  struct LuaAllocPage *young_pages;
+  size_t page_bytes;
+  LuaNurseryTrace trace;
+} LuaTaskHeap;
+
 typedef struct LuaTaskRoot {
   struct LuaTaskRoot *next;
   struct LuaTaskRoot **link;
@@ -40,6 +63,7 @@ typedef struct LuaTaskRoot {
   pthread_mutex_t wait_mutex;
   /* Only an admitted task can open a private nursery. Its page directory
   ** and small root set live until collection of this task, across yields. */
+  LuaTaskHeap heap;
   uintptr_t roots[LUA_TASK_INLINE_ROOTS];
   uint16_t root_index[2 * LUA_TASK_INLINE_ROOTS];
   struct LuaAllocPage *pages[LUA_ALLOC_BINS + LUA_ALLOC_USERDATA_BINS];

@@ -2558,7 +2558,7 @@ static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value
         if (keyiscollectable(mp)) luaC_traceobject(L, gckey(mp));
         luaC_tracevalue(L, gval(mp));
       }
-      if (L != NULL && L->task_trace.table != NULL)
+      if (L != NULL && L->task_mark_scan != 0)
         luaC_taskrelocate(L, nodes, mp);
       /* yes; move colliding node into free position */
       while (othern + gnext(othern) != mp)  /* find previous */
@@ -7165,7 +7165,7 @@ luaAT_entry(, int, luaH_trysetshortslotread,
 }
 
 /* Package keys are permanently interned. A successful probe can seed a
-** coroutine's cache directly from the versioned registry partition. */
+** binding hint directly from the versioned registry partition. */
 luaAT_entry(, int, luaH_readregistrykey,
     (lua_State *L, Table *t, TString *key, TValue *result, LuaRegistryBinding *field),
     (L, t, key, result, field)) {

@@ -309,7 +309,8 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     lua_assert(!luaC_hastaskheap(L) && L->task_root_count == 0 &&
                L->task_root_capacity == LUA_TASK_INLINE_ROOTS);
     L->task_roots = task->roots;
-    L->task_root_index = task->root_index;
+    task->heap = (LuaTaskHeap){.remembered = obj2gco(L),
+                               .root_index = task->root_index};
     __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
     L->task_nursery = LUA_NURSERY_OPEN;
     status = LUA_OK;
@@ -331,9 +332,9 @@ int luaTK_readmit (lua_State *parent, lua_State *L, LuaTaskRoot *task,
 
 static void releaseowner (lua_State *thread) {
   lua_assert(!luaC_hastaskheap(thread) && thread->task_root_count == 0 &&
-             thread->task_root_capacity == LUA_TASK_INLINE_ROOTS);
+             thread->task_root_capacity == LUA_TASK_INLINE_ROOTS &&
+             thread->task_mark_scan == 0 && !thread->task_nursery_pending);
   thread->task_roots = NULL;
-  thread->task_root_index = NULL;
   __atomic_store_n(&thread->task_owner, NULL, __ATOMIC_RELEASE);
 }
 
