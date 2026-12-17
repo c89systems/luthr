@@ -30,7 +30,8 @@ typedef struct luthr_lua_scheduler_config {
   /* Concurrent native calls. Zero uses the carrier ceiling minus parallelism.
    */
   unsigned native_limit;
-  /* Concurrent outer entries from provider threads. Zero uses parallelism. */
+  /* Concurrent outer entries from provider threads. Zero uses twice the
+   * selected parallelism. Native callbacks can overlap even with one slot. */
   unsigned callback_limit;
   /* Instructions per scheduling slice. Zero uses an elapsed-time slice. */
   unsigned quantum_instructions;

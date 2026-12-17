@@ -184,9 +184,9 @@ static void execute(struct fixture *f, const char *source) {
   require(luthr_lua_l_dostring(f->state, source) == LUTHR_LUA_OK);
   luthr_lua_settop(f->state, 0);
 }
-static void init(struct fixture *f, int automatic) {
+static void init_config(struct fixture *f,
+                        const luthr_lua_scheduler_config *config) {
   luthr_lua_runtime_allocator_config allocator;
-  luthr_lua_scheduler_config config;
   memset(&allocator, 0, sizeof(allocator));
   allocator.user = f;
   allocator.alloc_fn = allocate;
@@ -207,14 +207,18 @@ static void init(struct fixture *f, int automatic) {
   luthr_lua_register(f->state, "context_id", context_id);
   luthr_lua_register(f->state, "allocate_big", big_allocation);
   luthr_lua_register(f->state, "resume_raw", resume_raw);
+  require(luthr_lua_scheduler_new(f->state, config, &f->scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+}
+static void init(struct fixture *f, int automatic) {
+  luthr_lua_scheduler_config config;
   memset(&config, 0, sizeof(config));
   config.parallelism = 2;
   config.carrier_limit = 4;
   config.native_limit = 2;
   config.callback_limit = 2;
   config.quantum_instructions = 1024;
-  require(luthr_lua_scheduler_new(f->state, automatic ? NULL : &config,
-                                  &f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  init_config(f, automatic ? NULL : &config);
 }
 static void finish(struct fixture *f) {
   require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
@@ -879,13 +883,20 @@ static void *registered_provider(void *data) {
   return NULL;
 }
 
-static void callback_admission(struct fixture *f, int shared) {
+static void callback_admission(struct fixture *f, int shared, int one_slot) {
   struct registered_call calls[3];
   pthread_t threads[2];
   struct pollfd descriptor;
   luthr_lua_scheduler_stats stats;
   unsigned i;
-  init(f, 0);
+  if (one_slot) {
+    luthr_lua_scheduler_config config;
+    memset(&config, 0, sizeof(config));
+    config.parallelism = 1;
+    config.native_limit = 2;
+    init_config(f, &config);
+  } else
+    init(f, 0);
   memset(calls, 0, sizeof(calls));
   for (i = 0; i < (shared ? 1U : 3U); i++) {
     require(luthr_lua_l_loadstring(f->state, "return block()") == LUTHR_LUA_OK);
@@ -895,9 +906,22 @@ static void callback_admission(struct fixture *f, int shared) {
   }
   if (shared)
     calls[1].callback = calls[2].callback = calls[0].callback;
-  for (i = 0; i < 2; i++)
+  for (i = 0; i < 2; i++) {
+    if (one_slot && i == 1) {
+      struct registered_call retry;
+      memset(&retry, 0, sizeof(retry));
+      retry.callback = calls[0].callback;
+      lock(f);
+      while (f->entered != 1)
+        change(f);
+      unlock(f);
+      /* Scheduler capacity cannot override the registration's limit. */
+      registered_provider(&retry);
+      require(retry.request.status == LUTHR_LUA_RUNTIME_BUSY);
+    }
     require(pthread_create(&threads[i], NULL, registered_provider, &calls[i]) ==
             0);
+  }
   lock(f);
   while (f->entered != 2)
     change(f);
@@ -905,6 +929,7 @@ static void callback_admission(struct fixture *f, int shared) {
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
   require(stats.callbacks_active == 2 && stats.callback_limit == 2);
+  require(stats.parallelism == (one_slot ? 1U : 2U));
   registered_provider(&calls[2]);
   require(calls[2].request.status == LUTHR_LUA_RUNTIME_BUSY);
   execute(f, "collectgarbage('collect')");
@@ -1085,6 +1110,7 @@ static void automatic(struct fixture *f) {
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
   require(stats.parallelism != 0 && stats.parallelism <= stats.affinity_cpus);
+  require(stats.callback_limit == 2 * stats.parallelism);
   require(stats.carrier_limit >= stats.parallelism + stats.native_limit);
   if (stats.quota_milli_cpus != 0)
     require(stats.parallelism <= (stats.quota_milli_cpus + 999) / 1000);
@@ -1482,9 +1508,11 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "callback_shutdown") == 0)
     callbacks(f, 2);
   else if (strcmp(argv[1], "callback_admission") == 0)
-    callback_admission(f, 0);
+    callback_admission(f, 0, 0);
+  else if (strcmp(argv[1], "callback_automatic") == 0)
+    callback_admission(f, 0, 1);
   else if (strcmp(argv[1], "callback_shared") == 0)
-    callback_admission(f, 1);
+    callback_admission(f, 1, 0);
   else if (strcmp(argv[1], "callback_oom") == 0)
     callbacks(f, 4);
   else if (strcmp(argv[1], "pin") == 0)

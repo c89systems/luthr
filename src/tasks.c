@@ -207,8 +207,11 @@ luthr_lua_scheduler_new(luthr_lua_state *state,
     if (selected.carrier_target > selected.carriers)
       selected.carrier_target = selected.carriers;
   }
+  /* Providers retain admission while outside Lua. Allow another caller
+   * per slot to make progress while they marshal or wait in native code.
+   * Slots are strictly below the process thread limit (at most INT_MAX). */
   selected.callback_limit =
-      requested.callback_limit ? requested.callback_limit : selected.slots;
+      requested.callback_limit ? requested.callback_limit : 2u * selected.slots;
   if (open_completion(scheduler->completion) != 0) {
     release(L, scheduler, sizeof(*scheduler));
     return LUTHR_LUA_RUNTIME_ERR_ALLOC;

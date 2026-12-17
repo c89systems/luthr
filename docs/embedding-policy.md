@@ -45,7 +45,7 @@ running until VM shutdown cancels and retires it.
 | `parallelism` | Visible logical CPUs, including SMT siblings. Limited by the CPU quota rounded up and the startup worker ceiling minus one. |
 | `native_limit` | Carrier ceiling minus managed slots |
 | `carrier_limit` | Process worker limit. An explicit `native_limit` alone selects managed slots plus native permits. |
-| `callback_limit` | The selected number of managed slots |
+| `callback_limit` | Twice the selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
 
 Linux uses affinity and visible quotas. macOS uses the online logical CPU count.
@@ -130,8 +130,13 @@ call at a time. With a larger limit, concurrent callers of one registration
 can run the same closure on separate coroutines in the same VM. The runtime
 adds stacks on demand and retains them until the registration is freed.
 The scheduler's callback limit bounds outer foreign calls across registrations.
-Managed parallelism bounds how many can run Lua at once. A host mutex held
-across entry still serializes those calls.
+By default, the scheduler admits two outer calls per managed slot. A provider
+keeps its admission while marshalling or waiting in native code. A second
+provider can use the available slot during that time. Even with one slot,
+native code can overlap. Set `callback_limit` to one if all outer callbacks
+on this scheduler must be serialized. Managed parallelism still bounds how
+many calls can run Lua at once. A host mutex held across entry still
+serializes those calls.
 
 An outer scheduled callback can allocate temporary tables, strings and
 userdata in a private part of the VM heap. References to shared objects

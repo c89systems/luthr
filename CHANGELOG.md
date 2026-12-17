@@ -15,6 +15,10 @@
 
 ### Changed
 
+- Automatic scheduler sizing now admits up to two outer callbacks per
+  managed slot. Native code can overlap even with one slot. Set
+  `callback_limit` to one to serialize outer calls across registrations.
+  Explicit limits and managed parallelism are unchanged.
 - A callback registration with an entry limit above one now runs overlapping
   calls on separate reusable coroutines in the same VM. Hosts that rely on
   serialization must use zero or one and handle `BUSY`. Nested owner calls
