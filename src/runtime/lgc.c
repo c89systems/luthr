@@ -1360,7 +1360,9 @@ static void marknativeframes (global_State *g) {
     markobject(g, reclaimer);  /* shared queues outlive a suspended driver */
   for (callback = g->callbacks; callback != NULL; callback = callback->next) {
     markvalue(g, &callback->function);
-    markobject(g, callback->thread);
+    if (callback->builder != NULL) markobject(g, callback->builder);
+    for (LuaCallbackSlot *slot = &callback->first; slot != NULL; slot = slot->next)
+      markobject(g, slot->thread);
     markobject(g, callback->close_error);
   }
 }

@@ -39,7 +39,6 @@ struct luthr_lua_callback {
   LuaCallback callback;
   luthr_lua_scheduler *scheduler;
   luthr_lua_task_options options;
-  unsigned entered;
 };
 struct luthr_lua_carrier_pin {
   LuaCarrierPin pin;
@@ -817,10 +816,8 @@ luthr_lua_callback_call(luthr_lua_callback *callback,
   if (callback == NULL || invoke == NULL || (error_size != 0 && error == NULL))
     return LUTHR_LUA_RUNTIME_ERR_ARG;
   scheduler = callback->scheduler;
-  __atomic_fetch_add(&callback->entered, 1, __ATOMIC_ACQ_REL);
   status = luaSC_callback(&scheduler->engine, &callback->callback,
                           invoke_callback, &call, error, error_size, &outcome);
-  __atomic_fetch_sub(&callback->entered, 1, __ATOMIC_ACQ_REL);
   if (status < 0)
     return status == LUA_CB_REVOKED    ? LUTHR_LUA_RUNTIME_ERR_CLOSED
            : status == LUA_CB_CAPACITY ? LUTHR_LUA_RUNTIME_BUSY
@@ -847,10 +844,9 @@ luthr_lua_runtime_status luthr_lua_callback_free(luthr_lua_callback *callback) {
   int status;
   if (callback == NULL)
     return LUTHR_LUA_RUNTIME_OK;
-  if (__atomic_load_n(&callback->entered, __ATOMIC_ACQUIRE) != 0)
-    return LUTHR_LUA_RUNTIME_BUSY;
   if (luaQ_current() != NULL)
-    return LUTHR_LUA_RUNTIME_ERR_ARG;
+    return luaCB_busy(&callback->callback) ? LUTHR_LUA_RUNTIME_BUSY
+                                           : LUTHR_LUA_RUNTIME_ERR_ARG;
   scheduler = callback->scheduler;
   status = luaCB_destroy(scheduler->host, &callback->callback);
   if (status != LUA_OK)

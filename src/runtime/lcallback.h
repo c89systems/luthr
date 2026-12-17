@@ -15,26 +15,32 @@ enum {
   LUA_CB_INVALID = -4
 };
 
+/* Only the holder runs the stack. The owner token identifies same-execution
+** recursion. A provider hint only influences the first probe. */
+typedef struct LuaCallbackSlot {
+  lua_State *thread;
+  struct LuaCallbackSlot *next;
+  /* The allocator need not provide cache-line alignment. Keep lease
+  ** traffic away from adjacent slots and shared registration metadata. */
+  char padding[64];
+  LuaExecution *owner;
+  uint64_t lease;  /* odd while in use, advances on every reservation */
+  unsigned index;
+  char tail_padding[64];
+} LuaCallbackSlot;
+
 typedef struct LuaCallback {
   struct LuaCallback *next;
   struct LuaCallback **previous;
-  lua_State *thread;
   TValue function;
   TString *close_error;
-  pthread_mutex_t mutex;
-  pthread_cond_t changed;
-  LuaOwner owner;
-  pthread_t carrier;
-  unsigned entries;
-  unsigned depth;
-  unsigned waiters;
-  unsigned passes;
-  struct CallbackWaiter *tail;
-  unsigned limit;
-  unsigned home;  /* one-based search hint for scheduler admission */
-  int revoked;
+  LuaCallbackSlot first;
+  lua_State *builder;  /* private stack for protected growth under its gate */
+  uint64_t stamp;  /* unique identity for provider-local hints */
+  unsigned limit, home;
   int ready;
   const void *policy_settings;  /* registration-owned options for foreign entries */
+  uint64_t admission;  /* extra stacks reserved or published, plus closure bit */
 } LuaCallback;
 
 /* The function on top is retained without consumption. Zero selects one
@@ -48,12 +54,38 @@ LUAI_FUNC int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit);
 ** An adapter must contain foreign exceptions and non-Lua nonlocal exits.
 ** A foreign caller supplies a quiescent execution with scheduler hooks; an
 ** already attached caller supplies NULL or its current execution. */
-LUAI_FUNC int luaCB_call (LuaCallback *callback, LuaExecution *execution,
-                         void (*invoke)(lua_State *, void *), void *context,
-                         char *error, size_t error_size);
+typedef struct LuaCallbackEntry {
+  LuaCallback *callback;
+  LuaCallbackSlot *slot;
+  int nested;
+} LuaCallbackEntry;
+
+LUAI_FUNC int luaCB_enter (LuaCallback *callback, LuaExecution *current,
+                           LuaCallbackEntry *entry);
+LUAI_FUNC void luaCB_leave (LuaCallbackEntry *entry);
+LUAI_FUNC int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
+                            void (*invoke)(lua_State *, void *), void *context,
+                            char *error, size_t error_size);
+
+/* Unscheduled drivers hold the registration just for the protected call.
+** The scheduler extends the same lease across policy and task cleanup. */
+l_sinline int luaCB_call (LuaCallback *callback, LuaExecution *execution,
+                          void (*invoke)(lua_State *, void *), void *context,
+                          char *error, size_t error_size) {
+  LuaCallbackEntry entry;
+  int status;
+  if (error_size && error != NULL) error[0] = '\0';
+  status = luaCB_enter(callback, luaQ_current(), &entry);
+  if (status == LUA_OK) {
+    status = luaCB_invoke(&entry, execution, invoke, context, error, error_size);
+    luaCB_leave(&entry);
+  }
+  return status;
+}
 LUAI_FUNC void luaCB_revoke (LuaCallback *callback);
+LUAI_FUNC int luaCB_busy (LuaCallback *callback);
 /* Call only after the provider has acknowledged that no future entry can start.
-** An active/queued call returns PENDING without waiting or dropping roots. */
+** An admitted call returns PENDING without waiting or dropping roots. */
 LUAI_FUNC int luaCB_destroy (lua_State *L, LuaCallback *callback);
 
 #endif

@@ -633,10 +633,10 @@ static void callback_fairness(struct fixture *f, int opaque) {
   foreign(f, "call_registered", call_registered);
   register_callback(f,
                     "local n=0; while not ready.value do n=n+1 end; return 42");
-  lua_lock(f->callback.thread);
-  f->callback.thread->state_poll = cpu_poll;
-  f->callback.thread->state_poll_context = f;
-  lua_unlock(f->callback.thread);
+  lua_lock(f->callback.first.thread);
+  f->callback.first.thread->state_poll = cpu_poll;
+  f->callback.first.thread->state_poll_context = f;
+  lua_unlock(f->callback.first.thread);
   submit(f, 0, "return block(...)", 0);
   if (!opaque)
     submit(f, 1, "return block(...)", 1);
@@ -695,10 +695,10 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   execute(f->main, "ready={}");
   foreign(f, "block", block);
   register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.thread);
-  f->callback.thread->state_poll = cpu_poll;
-  f->callback.thread->state_poll_context = f;
-  lua_unlock(f->callback.thread);
+  lua_lock(f->callback.first.thread);
+  f->callback.first.thread->state_poll = cpu_poll;
+  f->callback.first.thread->state_poll_context = f;
+  lua_unlock(f->callback.first.thread);
   if (verify_handoff) {
     managed(f, "await_handoff", await_handoff);
     submit(f, 1, "event:recv(); return 42", 0);
@@ -760,10 +760,10 @@ static void standby_lua_queue(struct fixture *f) {
   f->hold_poll = 1;
   execute(f->main, "ready={}");
   register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.thread);
-  f->callback.thread->state_poll = cpu_poll;
-  f->callback.thread->state_poll_context = f;
-  lua_unlock(f->callback.thread);
+  lua_lock(f->callback.first.thread);
+  f->callback.first.thread->state_poll = cpu_poll;
+  f->callback.first.thread->state_poll_context = f;
+  lua_unlock(f->callback.first.thread);
   require(pthread_create(&thread, NULL, provider, f) == 0);
   lock(f);
   while (!f->cpu_ready)
@@ -868,10 +868,10 @@ static void native_wakes(struct fixture *f, unsigned count) {
   require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0);
   f->hold_poll = 1;
   register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.thread);
-  f->callback.thread->state_poll = cpu_poll;
-  f->callback.thread->state_poll_context = f;
-  lua_unlock(f->callback.thread);
+  lua_lock(f->callback.first.thread);
+  f->callback.first.thread->state_poll = cpu_poll;
+  f->callback.first.thread->state_poll_context = f;
+  lua_unlock(f->callback.first.thread);
   require(pthread_create(&thread, NULL, provider, f) == 0);
   lock(f);
   while (!f->cpu_ready)

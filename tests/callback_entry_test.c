@@ -1,11 +1,10 @@
-#include <errno.h>
 #include <lauxlib.h>
 #include <lcallback.h>
 #include <ldo.h>
+#include <limits.h>
 #include <lstate.h>
 #include <lualib.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +17,8 @@ struct fixture {
   const char *mode;
 };
 static struct fixture *active;
-static int sync_failure;
 static int message_failure;
-static int fail_bounds, fail_conditions;
+static int fail_bounds;
 
 #define require(condition)                                                     \
   do {                                                                         \
@@ -29,8 +27,6 @@ static int fail_bounds, fail_conditions;
       abort();                                                                 \
     }                                                                          \
   } while (0)
-int __real_pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);
-int __real_pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);
 uintptr_t __real_luaE_initnativestack(void);
 uintptr_t __wrap_luaE_initnativestack(void) {
   return fail_bounds ? UINTPTR_MAX : __real_luaE_initnativestack();
@@ -46,24 +42,6 @@ TString *__wrap_luaS_newlstr(lua_State *state, const char *text,
     luaD_throw(state, LUA_ERRMEM);
   }
   return __real_luaS_newlstr(state, text, length);
-}
-int __wrap_pthread_mutex_init(pthread_mutex_t *mutex,
-                              const pthread_mutexattr_t *attributes) {
-  if (sync_failure == 1) {
-    sync_failure = 0;
-    return ENOMEM;
-  }
-  return __real_pthread_mutex_init(mutex, attributes);
-}
-int __wrap_pthread_cond_init(pthread_cond_t *condition,
-                             const pthread_condattr_t *attributes) {
-  if (fail_conditions)
-    return ENOMEM;
-  if (sync_failure == 2) {
-    sync_failure = 0;
-    return ENOMEM;
-  }
-  return __real_pthread_cond_init(condition, attributes);
 }
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
   struct fixture *fixture = context;
@@ -199,9 +177,7 @@ static void call(struct fixture *fixture, int argument, int expected,
     require(result == 42);
   require(execution.native_depth == 0 && execution.managed_depth == 0 &&
           execution.protected == NULL && luaQ_current() == NULL);
-  require(luaX_boundcontext(fixture->callbacks[0].thread) == NULL);
-  require(fixture->callbacks[0].entries == 0 &&
-          fixture->callbacks[0].depth == 0);
+  require(luaX_boundcontext(fixture->callbacks[0].first.thread) == NULL);
 }
 /* A fresh provider must discover its own bounds. A failed discovery can
  * retry, and subsequent calls on that stack survive a failed OS query. */
@@ -218,87 +194,113 @@ static void *check_bounds(void *context) {
 }
 
 enum { PROVIDERS = 6 };
-struct queue {
-  pthread_t threads[PROVIDERS];
-  unsigned tickets[PROVIDERS], next;
-  int revoked;
+struct group {
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  unsigned entered;
+  int release;
 };
 struct request {
-  struct queue *queue;
-  unsigned ticket;
-  int status;
+  struct group *group;
+  lua_State *state;
+  int ticket, status;
 };
 
-static void queued_invoke(lua_State *state, void *context) {
+static void nested_invoke(lua_State *state, void *context) {
   struct request *request = context;
-  struct queue *queue = request->queue;
-  int value = (int)request->ticket + 10;
-  require(state == active->callbacks[1].thread);
-  require(queue->next < PROVIDERS);
-  queue->tickets[queue->next++] = request->ticket;
+  int value = request->ticket;
+  require(state == request->state);
   marshal(state, &value);
-  require(value == (int)request->ticket + 52);
+  require(value == request->ticket + 42);
+}
+
+static void concurrent_invoke(lua_State *state, void *context) {
+  struct request *request = context;
+  struct group *group = request->group;
+  request->state = state;
+  require(luaCB_call(&active->callbacks[1], NULL, nested_invoke, request, NULL,
+                     0) == LUA_OK);
+  require(pthread_mutex_lock(&group->mutex) == 0);
+  group->entered++;
+  require(pthread_cond_broadcast(&group->changed) == 0);
+  while (!group->release)
+    require(pthread_cond_wait(&group->changed, &group->mutex) == 0);
+  require(pthread_mutex_unlock(&group->mutex) == 0);
+  nested_invoke(state, request);
 }
 
 static void *provider(void *context) {
   struct request *request = context;
   LuaExecution execution = {0};
-  request->status = luaCB_call(&active->callbacks[1], &execution, queued_invoke,
-                               request, NULL, 0);
+  request->status = luaCB_call(&active->callbacks[1], &execution,
+                               concurrent_invoke, request, NULL, 0);
   return NULL;
 }
 
-/* Keep the first invocation live until the other providers have queued in
- * a known order. A revoked queue must drain even while this owner blocks. */
-static void queue_all(lua_State *state, void *context) {
-  struct request *requests = context;
-  struct queue *queue = requests->queue;
-  LuaCallback *callback = &active->callbacks[1];
-  unsigned i;
-  for (i = 0; i < PROVIDERS; i++) {
-    unsigned waiting;
-    require(pthread_create(&queue->threads[i], NULL, provider, &requests[i]) ==
-            0);
-    do {
-      sched_yield();
-      require(pthread_mutex_lock(&callback->mutex) == 0);
-      waiting = callback->waiters;
-      require(pthread_mutex_unlock(&callback->mutex) == 0);
-    } while (waiting != i + 1);
-  }
-  if (queue->revoked) {
-    luaCB_revoke(callback);
-    for (i = 0; i < PROVIDERS; i++)
-      require(pthread_join(queue->threads[i], NULL) == 0);
-    require(luaCB_destroy(state, callback) == LUA_CB_PENDING);
-  }
-}
-
-static void check_queue(struct fixture *fixture) {
-  struct queue queue = {0};
+static void check_overlap(struct fixture *fixture) {
+  struct group group = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0,
+                        0};
   struct request requests[PROVIDERS];
+  pthread_t providers[PROVIDERS];
   LuaExecution execution = {0};
   LuaCallback *callback = &fixture->callbacks[1];
-  unsigned i;
-  require(luaCB_init(fixture->state, callback, PROVIDERS + 1) == LUA_OK);
-  queue.revoked = strcmp(fixture->mode, "queue_revoke") == 0;
-  fail_conditions = strcmp(fixture->mode, "queue_fallback") == 0;
-  for (i = 0; i < PROVIDERS; i++)
-    requests[i] = (struct request){&queue, i, LUA_CB_INVALID};
-  require(luaCB_call(callback, &execution, queue_all, requests, NULL, 0) ==
-          LUA_OK);
-  if (!queue.revoked)
-    for (i = 0; i < PROVIDERS; i++)
-      require(pthread_join(queue.threads[i], NULL) == 0);
-  fail_conditions = 0;
-  require(queue.next == (queue.revoked ? 0 : PROVIDERS));
+  unsigned i, j;
+  int value = 20;
+  int fail = strcmp(fixture->mode, "overlap_oom") == 0;
+  unsigned limit = fail ? UINT_MAX : PROVIDERS;
+  require(luaCB_init(fixture->state, callback, limit) == LUA_OK);
   for (i = 0; i < PROVIDERS; i++) {
-    require(requests[i].status == (queue.revoked ? LUA_CB_REVOKED : LUA_OK));
-    if (!queue.revoked)
-      require(queue.tickets[i] == i);
+    requests[i] = (struct request){&group, NULL, (int)i + 10, LUA_CB_INVALID};
+    if (i == 1 && fail) {
+      require(pthread_mutex_lock(&group.mutex) == 0);
+      while (!group.entered)
+        require(pthread_cond_wait(&group.changed, &group.mutex) == 0);
+      require(pthread_mutex_unlock(&group.mutex) == 0);
+      fixture->fail_at = fixture->allocations + 1;
+      fixture->remaining = ~0U;
+      require(luaCB_call(callback, &execution, marshal, &value, NULL, 0) ==
+              LUA_ERRMEM);
+      fixture->remaining = 0;
+    }
+    require(pthread_create(&providers[i], NULL, provider, &requests[i]) == 0);
   }
+  require(pthread_mutex_lock(&group.mutex) == 0);
+  while (group.entered < PROVIDERS)
+    require(pthread_cond_wait(&group.changed, &group.mutex) == 0);
+  require(pthread_mutex_unlock(&group.mutex) == 0);
+  for (i = 0; i < PROVIDERS; i++)
+    for (j = 0; j < i; j++)
+      require(requests[i].state != requests[j].state);
+  if (!fail)
+    require(luaCB_call(callback, &execution, marshal, &value, NULL, 0) ==
+            LUA_CB_CAPACITY);
+  (void)lua_gc(fixture->state, LUA_GCCOLLECT);
   luaCB_revoke(callback);
+  require(luaCB_destroy(fixture->state, callback) == LUA_CB_PENDING);
+  require(luaCB_call(callback, &execution, marshal, &value, NULL, 0) ==
+          LUA_CB_REVOKED);
+  require(pthread_mutex_lock(&group.mutex) == 0);
+  group.release = 1;
+  require(pthread_cond_broadcast(&group.changed) == 0);
+  require(pthread_mutex_unlock(&group.mutex) == 0);
+  for (i = 0; i < PROVIDERS; i++) {
+    require(pthread_join(providers[i], NULL) == 0);
+    require(requests[i].status == LUA_OK);
+  }
   require(luaCB_destroy(fixture->state, callback) == LUA_OK);
+  require(pthread_cond_destroy(&group.changed) == 0);
+  require(pthread_mutex_destroy(&group.mutex) == 0);
+  /* Reuse the registration address after its old stack roots are freed. */
+  for (i = 0; i < 3; i++) {
+    require(luaCB_init(fixture->state, callback, limit) == LUA_OK);
+    value = 20;
+    require(luaCB_call(callback, &execution, marshal, &value, NULL, 0) ==
+            LUA_OK);
+    require(value == 62);
+    luaCB_revoke(callback);
+    require(luaCB_destroy(fixture->state, callback) == LUA_OK);
+    (void)lua_gc(fixture->state, LUA_GCCOLLECT);
+  }
 }
 
 static void *run(void *context) {
@@ -324,16 +326,11 @@ static void *run(void *context) {
   closure(fixture);
   if (strstr(fixture->mode, "generational") != NULL)
     (void)lua_gc(state, LUA_GCGEN);
-  if (strcmp(fixture->mode, "mutex") == 0 ||
-      strcmp(fixture->mode, "condition") == 0) {
-    sync_failure = strcmp(fixture->mode, "mutex") == 0 ? 1 : 2;
-    require(luaCB_init(state, &fixture->callbacks[0], 0) == LUA_ERRMEM);
-    require(sync_failure == 0 && G(state)->callbacks == NULL);
-  } else if (strcmp(fixture->mode, "create_oom_message") == 0) {
+  if (strcmp(fixture->mode, "create_oom_message") == 0) {
     message_failure = 1;
     require(luaCB_init(state, &fixture->callbacks[0], 0) == LUA_ERRMEM);
     require(message_failure == 0 && G(state)->callbacks == NULL);
-    require(fixture->callbacks[0].thread == NULL &&
+    require(fixture->callbacks[0].first.thread == NULL &&
             fixture->callbacks[0].close_error == NULL);
   } else if (strncmp(fixture->mode, "create_oom", 10) == 0) {
     fixture->fail_at =
@@ -366,8 +363,8 @@ static void *run(void *context) {
     (void)lua_gc(state, LUA_GCCOLLECT);
     require(fixture->finalized == 0);
   } else {
-    if (strncmp(fixture->mode, "queue", 5) == 0)
-      check_queue(fixture);
+    if (strncmp(fixture->mode, "overlap", 7) == 0)
+      check_overlap(fixture);
     if (strcmp(fixture->mode, "bounds") == 0) {
       pthread_t provider_thread;
       for (i = 0; i < 2; i++) {

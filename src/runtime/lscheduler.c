@@ -2980,10 +2980,9 @@ static void callbackoutcome (LuaCallbackOutcome *out, int status,
 /* Closing and admission compete on one word. An admitted provider is
 ** counted until its root, policy and any capacity loans are retired.
 ** Nested entries share the outer admission and cancellation scope. */
-static int admitcallback (LuaScheduler *s, LuaCallback *callback,
-                          LuaScheduledTask *task) {
+static int admitcallback (LuaScheduler *s) {
   uint64_t active = __atomic_load_n(&s->callbacks, __ATOMIC_RELAXED);
-  unsigned peak, home;
+  unsigned peak;
   do {
     if (active >> 32) return LUA_CB_REVOKED;
     if (active >= s->config.callback_limit) return LUA_CB_CAPACITY;
@@ -2993,8 +2992,17 @@ static int admitcallback (LuaScheduler *s, LuaCallback *callback,
   while (peak <= active &&
          !__atomic_compare_exchange_n(&s->callbacks_peak, &peak,
            cast_uint(active + 1), 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-  /* One probe origin per registration. Other slots remain available. */
-  home = __atomic_load_n(&callback->home, __ATOMIC_RELAXED);
+  return LUA_OK;
+}
+
+/* Spread a registration's stacks across consecutive probe origins.
+** A second registration arriving during growth must not create persistent
+** collisions between two stacks of the first one. */
+void luaSC_callbackhome (LuaExecution *execution, LuaCallbackEntry *entry) {
+  LuaScheduledTask *task = execution->context;
+  LuaScheduler *s = execution->scheduler;
+  LuaCallback *callback = entry->callback;
+  unsigned home = __atomic_load_n(&callback->home, __ATOMIC_RELAXED);
   if (home == 0) {
     unsigned candidate = 1 + __atomic_fetch_add(&s->next_home, 1,
                                       __ATOMIC_RELAXED) % s->config.slots;
@@ -3002,9 +3010,8 @@ static int admitcallback (LuaScheduler *s, LuaCallback *callback,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       home = candidate;
   }
-  task->home = (home - 1) % s->config.slots;
+  task->home = (home - 1 + entry->slot->index) % s->config.slots;
   task->root.shard = cast_byte(task->home % LUA_TASK_SHARDS);
-  return LUA_OK;
 }
 
 static void finishcallback (LuaScheduler *s) {
@@ -3020,21 +3027,28 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
                     char *error, size_t error_size, LuaCallbackOutcome *out) {
   LuaExecution *current = luaQ_current();
   ExternalInvocation call = {0};
+  LuaCallbackEntry entry;
   int status;
-  if (!s->ready || callback == NULL || callback->thread == NULL ||
-      G(callback->thread) != s->global || invoke == NULL ||
+  if (!s->ready || callback == NULL || callback->first.thread == NULL ||
+      G(callback->first.thread) != s->global || invoke == NULL ||
       (error_size != 0 && error == NULL)) return LUA_CB_INVALID;
   if (error_size != 0) error[0] = '\0';
   if (current != NULL && current->scheduler != s) return LUA_CB_INVALID;
+  if (__atomic_load_n(&s->callbacks, __ATOMIC_ACQUIRE) >> 32)
+    return LUA_CB_REVOKED;
+  status = luaCB_enter(callback, current, &entry);
+  if (status != LUA_OK) return status;
   if (current != NULL) {
-    if (__atomic_load_n(&s->callbacks, __ATOMIC_ACQUIRE) >> 32)
-      return LUA_CB_REVOKED;
-    status = luaCB_call(callback, NULL, invoke, context, error, error_size);
+    status = luaCB_invoke(&entry, NULL, invoke, context, error, error_size);
     callbackoutcome(out, status, current);
+    luaCB_leave(&entry);
     return status;
   }
-  status = admitcallback(s, callback, &call.task);
-  if (status != LUA_OK) return status;
+  status = admitcallback(s);
+  if (status != LUA_OK) {
+    luaCB_leave(&entry);
+    return status;
+  }
   configureexecution(s, &call.task);
   call.task.scheduler = s;
   call.task.external = 1;
@@ -3042,6 +3056,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
     if (!s->global->policy_factory(mainthread(s->global), callback->policy_settings,
                                   s->global->policy_context, &call.task.policy)) {
       finishcallback(s);
+      luaCB_leave(&entry);
       callbackoutcome(out, LUA_ERRMEM, NULL);
       return LUA_ERRMEM;
     }
@@ -3049,7 +3064,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   }
   call.invoke = invoke;
   call.context = context;
-  status = luaCB_call(callback, &call.task.fiber.execution,
+  status = luaCB_invoke(&entry, &call.task.fiber.execution,
                      externalinvoke, &call, error, error_size);
   callbackoutcome(out, status, &call.task.fiber.execution);
   luaTK_endcallback(&call.task.root);
@@ -3063,6 +3078,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   lua_assert(call.task.slot == NULL && call.task.waiter == NULL &&
              call.task.fiber.execution.allocation_cache == NULL);
   finishcallback(s);
+  luaCB_leave(&entry);
   return status;
 }
 

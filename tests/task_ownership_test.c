@@ -455,7 +455,7 @@ static void *run(void *context) {
   require(luaCB_init(test->main, &callback, 0) == LUA_OK);
   require(luaCB_call(&callback, &test->executions[0], callback_invoke, NULL,
                      NULL, 0) == LUA_CB_INVALID);
-  require(luaTK_admit(callback.thread, &other, &test->executions[0]) ==
+  require(luaTK_admit(callback.first.thread, &other, &test->executions[0]) ==
           LUA_TK_INVALID);
   luaCB_revoke(&callback);
   require(luaCB_destroy(test->main, &callback) == LUA_OK);

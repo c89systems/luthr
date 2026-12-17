@@ -38,7 +38,7 @@ luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown
-    callback callback_budget callback_default_budget callback_shutdown callback_admission
+    callback callback_budget callback_default_budget callback_shutdown callback_admission callback_shared
     callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit
     load_error preload_registration raw_vm)
@@ -1112,10 +1112,10 @@ set_target_properties(callback_entry_test PROPERTIES C_STANDARD 99)
 target_compile_options(callback_entry_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(callback_entry_test PRIVATE luthr_static)
 target_link_options(callback_entry_test PRIVATE
-  -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_cond_init
   -Wl,--wrap=luaS_newlstr -Wl,--wrap=luaE_initnativestack)
-foreach(case IN ITEMS mutex condition create_oom create_oom_stack create_oom_message invoke_oom
-    roots_incremental roots_generational errors reserve bounds queue queue_fallback queue_revoke)
+foreach(case IN ITEMS create_oom create_oom_stack create_oom_message invoke_oom
+    roots_incremental roots_generational errors reserve bounds
+    overlap_incremental overlap_generational overlap_oom)
   add_test(NAME callback_entry_${case} COMMAND callback_entry_test ${case})
   set_tests_properties(callback_entry_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 30)
 endforeach()
@@ -1586,7 +1586,7 @@ set_tests_properties(public_exports PROPERTIES LABELS abi TIMEOUT 10)
 
 set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_results public_tasks_shared_results public_tasks_parallel_load
-  public_tasks_callback public_tasks_callback_admission public_tasks_independent_native_limits
+  public_tasks_callback public_tasks_callback_admission public_tasks_callback_shared public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)
 add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared

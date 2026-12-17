@@ -125,12 +125,23 @@ admission is closed. Nested callbacks on the same carrier share the current
 invocation policy. Foreign entries use the options copied at registration or
 snapshot the runtime defaults at entry when registration used NULL options.
 
-Each registration retains one Lua coroutine. Outer calls on the same
-registration run sequentially, including when its entry limit allows callers
-to queue. Independent registrations can execute the same function concurrently
-on the shared heap. Pass request data through the invoke context and copy out
-results before returning. A handler that needs a distinct coroutine identity
-for each request or must suspend back to the host needs a separate coroutine.
+Zero or one for `entry_limit` retains one coroutine and admits one outer
+call at a time. With a larger limit, concurrent callers of one registration
+can run the same closure on separate coroutines in the same VM. The runtime
+adds stacks on demand and retains them until the registration is freed.
+The scheduler's callback limit bounds outer foreign calls across registrations.
+Managed parallelism bounds how many can run Lua at once. A host mutex held
+across entry still serializes those calls.
+
+Nested calls to the same registration from the same execution reuse its
+stack and admission, even at capacity. Separate outer calls have no affinity
+to a particular coroutine or provider thread. Pass request data through the
+invoke context and copy out results before returning. Restore hooks and
+clear borrowed pointers before returning a stack to the runtime. Protect
+shared host data and multi-step updates to shared Lua state when necessary.
+For handlers relying on exclusive access through this registration, use
+a limit of one and handle `BUSY`. A handler that needs a fresh identity
+per request or must suspend back to the host needs a separate coroutine.
 
 An instruction budget counts VM instructions. A host enforcing a CPU budget
 can use a count hook on an otherwise unrestricted registration to sample

@@ -59,8 +59,9 @@ The Luthr idle control creates a scheduler but uses the same host mutex.
 Two Luthr-only SDK cases register the same non-yielding function once
 for all readers or once per reader on one shared VM. These calls use the
 SDK's protected callback boundary and copy out plain data. They exclude
-transaction objects and host hooks. Increasing admission capacity on one
-registration still leaves its outer calls serialized.
+transaction objects and host hooks. The single registration admits up to
+the reader count and grows its set of coroutine stacks on demand. The
+per-reader case measures the same shared-heap work with separate registrations.
 
 In refresh cases, one additional provider thread builds four new immutable
 snapshots. The first reader signals it every quarter of its workload,

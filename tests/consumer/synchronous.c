@@ -21,9 +21,9 @@
 
 struct provider {
   luthr_lua_callback *callback;
-  lua_State *stack;
+  lua_State *stack, *first;
   pthread_barrier_t *barrier;
-  int id;
+  int id, shared;
 };
 
 struct stream {
@@ -72,11 +72,12 @@ static void invoke(lua_State *L, void *data) {
   int status;
   check(!lua_gethook(L));
   check(!memcmp(lua_getextraspace(L), &empty, sizeof(empty)));
-  if (!p->stack) {
-    p->stack = L;
+  if (!p->first) {
+    p->first = L;
     rendezvous(p); /* Both providers must be inside the protected boundary. */
   }
-  check(p->stack == L);
+  check(p->shared || p->first == L);
+  p->stack = L;
   lua_pushstring(L, s->action);
   lua_pushinteger(L, p->id);
   memcpy(lua_getextraspace(L), &s, sizeof(s));
@@ -123,7 +124,7 @@ static void *run(void *data) {
   return NULL;
 }
 
-int main(void) {
+static void run_host(int shared) {
   lua_State *L = luaL_newstate();
   struct stream *empty = NULL;
   luthr_lua_scheduler_config config = {0};
@@ -149,18 +150,22 @@ int main(void) {
   for (int i = 0; i < 2; i++) {
     providers[i].id = i + 1;
     providers[i].barrier = &barrier;
-    check(
-        luthr_lua_callback_new(scheduler, L, 1, NULL, &providers[i].callback) ==
-        LUTHR_LUA_RUNTIME_OK);
+    providers[i].shared = shared;
+    if (shared && i)
+      providers[i].callback = providers[0].callback;
+    else
+      check(luthr_lua_callback_new(scheduler, L, shared ? 2 : 1, NULL,
+                                   &providers[i].callback) ==
+            LUTHR_LUA_RUNTIME_OK);
   }
   lua_pop(L, 1);
   for (int i = 0; i < 2; i++)
     check(!pthread_create(&threads[i], NULL, run, &providers[i]));
   for (int i = 0; i < 2; i++)
     check(!pthread_join(threads[i], NULL));
-  check(providers[0].stack != providers[1].stack);
+  check(providers[0].first != providers[1].first);
   check(!pthread_barrier_destroy(&barrier));
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < (shared ? 1 : 2); i++) {
     check(luthr_lua_callback_revoke(providers[i].callback) ==
           LUTHR_LUA_RUNTIME_OK);
     check(luthr_lua_callback_free(providers[i].callback) ==
@@ -168,5 +173,10 @@ int main(void) {
   }
   check(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
   lua_close(L);
+}
+
+int main(void) {
+  run_host(0);
+  run_host(1);
   return 0;
 }

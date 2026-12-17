@@ -227,20 +227,26 @@ closes admission, and entered calls retain their context until they unwind.
 Successful native stack discovery carries back to the provider's original
 stack context. Each invocation keeps its own overflow recovery state.
 
-One registration serializes outer calls on its retained coroutine. Queued
-providers form a FIFO under the registration mutex. A release notifies the
-head. If private condition initialization fails, providers share the
-registration condition and recheck queue position on wakeup.
-New arrivals can acquire the free coroutine while the head wakes,
-up to 32 times per head. If the head wakes during another call, it reserves
-the next turn, polls briefly outside the mutex and then parks if necessary.
-Revocation detaches the queue and wakes all providers. Nested calls by the
-owner share its admission without entering the queue.
+Each registration retains a first coroutine. Higher limits allow concurrent
+outer calls on additional stacks. A provider tries its last stack first,
+using a non-reused registration identifier to reject stale hints. An atomic
+lease grants exclusive use through task cleanup. A recursive call finds
+the stack owned by its current execution and shares the lease.
+
+If no stack is free, the provider reserves growth against the entry limit
+before scheduler admission. A private builder stack and its FIFO stack gate
+protect initialization without borrowing any host's active stack. Failed
+growth returns its reservation. At capacity, repeated scans of lease
+generations detect exchanges during the scan. A full registration returns
+`BUSY`. Revocation closes growth and new leases. After provider acknowledgment,
+free checks both unpublished reservations and active leases before dropping
+the registration's GC roots.
 
 One atomic word records whether the scheduler accepts callbacks and how many
 outer entries it has admitted. Nested calls retain the outer task. Each
-registration has a preferred slot for the initial probe. Its callback roots
-use the corresponding task shard even if execution moves to another slot.
+registration distributes its stacks across consecutive preferred slots for
+the initial probe. Callback roots use the corresponding task shard even
+if execution moves to another slot.
 Shutdown and collection lock all shards in order to see every active root.
 The scheduler reports task completion through an event descriptor on Linux
 and a nonblocking pipe on macOS. [Embedding and execution policy](embedding-policy.md)

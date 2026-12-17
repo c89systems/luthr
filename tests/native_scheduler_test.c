@@ -979,7 +979,7 @@ static int callback_gate(lua_State *state) {
   long carrier = carrierid();
   int marker = native_marker;
   require(payload != NULL && *payload == 12345U);
-  if (id == 0) {
+  if (id == 0 || id == 1) {
     lock(pool);
     test->entered++;
     signal_change(pool);
@@ -1128,12 +1128,10 @@ static int exercise_callback(const char *name) {
     wait_change(pool);
   unlock(pool);
   check(pthread_create(&providers[1], NULL, foreign_entry, &test->actors[1]));
-  check(pthread_mutex_lock(&test->registration.mutex));
-  while (test->registration.waiters == 0)
-    check(pthread_cond_wait(&test->registration.changed,
-                            &test->registration.mutex));
-  require(test->registration.entries == 2 && test->registration.depth == 1);
-  check(pthread_mutex_unlock(&test->registration.mutex));
+  lock(pool);
+  while (test->entered != 2)
+    wait_change(pool);
+  unlock(pool);
   init_foreign(&probe, pool, &test->registration, 8);
   require(luaCB_call(probe.registration, &probe.task.fiber.execution,
                      callback_marshal, &probe, probe.error,
@@ -1150,8 +1148,6 @@ static int exercise_callback(const char *name) {
   if (revoke) {
     luaCB_revoke(&test->registration);
     require(luaCB_destroy(pool->main, &test->registration) == LUA_CB_PENDING);
-    check(pthread_join(providers[1], NULL));
-    require(test->actors[1].status == LUA_CB_REVOKED);
     require(luaCB_call(probe.registration, &probe.task.fiber.execution,
                        callback_marshal, &probe, probe.error,
                        sizeof(probe.error)) == LUA_CB_REVOKED);
@@ -1164,10 +1160,9 @@ static int exercise_callback(const char *name) {
   unlock(pool);
   check(pthread_join(providers[0], NULL));
   require(test->actors[0].status == LUA_OK && test->actors[0].result == 500500);
+  check(pthread_join(providers[1], NULL));
+  require(test->actors[1].status == LUA_OK && test->actors[1].result == 500501);
   if (!revoke) {
-    check(pthread_join(providers[1], NULL));
-    require(test->actors[1].status == LUA_OK &&
-            test->actors[1].result == 500501);
     for (id = 0; id < 2; ++id) {
       init_foreign(&probe, pool, &test->registration, id == 0 ? 2 : 7);
       (void)foreign_entry(
@@ -1176,7 +1171,7 @@ static int exercise_callback(const char *name) {
     }
     luaCB_revoke(&test->registration);
   }
-  require(luaX_boundcontext(test->registration.thread) == NULL);
+  require(luaX_boundcontext(test->registration.first.thread) == NULL);
   require(luaCB_destroy(pool->main, &test->registration) == LUA_OK);
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->finalized ==

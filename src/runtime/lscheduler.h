@@ -267,6 +267,7 @@ typedef struct LuaCallbackOutcome {
 ** entries have a separate bounded admission count; their provider owns the
 ** physical thread. Nested attached calls retain the enclosing task identity.
 ** Registration and provider acknowledgment still use luaCB's lifetime rules. */
+LUAI_FUNC void luaSC_callbackhome (LuaExecution *execution, LuaCallbackEntry *entry);
 LUAI_FUNC int luaSC_callback (LuaScheduler *, LuaCallback *,
   void (*)(lua_State *, void *), void *, char *, size_t, LuaCallbackOutcome *);
 /* Requires collected outcomes and no concurrent host calls. */
