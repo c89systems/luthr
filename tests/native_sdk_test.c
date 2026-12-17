@@ -150,6 +150,81 @@ static int callback_returns(lua_State *L, luthr_lua_scheduler *scheduler) {
   return 0;
 }
 
+/* Exercise unhinted tables on both a borrowed host stack and a registered
+ * provider. Keep the userdata reachable only through its integer key. */
+static void build_tables(lua_State *L, void *data) {
+  const lua_Integer keys[] = {0, 1, -3, 2, LUA_MAXINTEGER, 6, LUA_MININTEGER};
+  int function = lua_gettop(L);
+  int *failed = data;
+  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+    lua_Integer key = keys[i];
+    lua_pushvalue(L, function);
+    lua_newtable(L);
+    lua_pushnil(L);
+    lua_rawseti(L, -2, 1);
+    if (lua_rawgeti(L, -1, key) != LUA_TNIL)
+      return;
+    lua_pop(L, 1);
+    if (key < 0) {
+      lua_pushinteger(L, 17);
+      lua_setfield(L, -2, "field");
+    }
+    unsigned char *p = lua_newuserdatauv(L, 1, 0);
+    *p = (unsigned char)i;
+    lua_rawseti(L, -2, key);
+    if (lua_rawgeti(L, -1, key) != LUA_TUSERDATA || lua_touserdata(L, -1) != p)
+      return;
+    lua_pop(L, 1);
+    if (key >= 0) {
+      lua_pushinteger(L, 17);
+      lua_setfield(L, -2, "field");
+    }
+    lua_pushinteger(L, key);
+    lua_call(L, 2, 2);
+    if (lua_tointeger(L, -1) != 17)
+      return;
+    lua_pop(L, 1);
+    for (int j = 1; j <= 64; ++j) {
+      if (j == key)
+        continue;
+      lua_pushinteger(L, j);
+      lua_rawseti(L, -2, j);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    if (lua_rawlen(L, -1) != 64 || lua_rawgeti(L, -1, key) != LUA_TUSERDATA ||
+        lua_touserdata(L, -1) != p || *p != i)
+      return;
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_rawseti(L, -2, key);
+    if (lua_rawgeti(L, -1, key) != LUA_TNIL)
+      return;
+    lua_pop(L, 2);
+  }
+  *failed = 0;
+}
+
+static int callback_tables(lua_State *L, luthr_lua_scheduler *scheduler) {
+  luthr_lua_callback *callback;
+  lua_State *host = lua_newthread(L);
+  char error[128];
+  int failed = 1;
+  if (luaL_loadstring(host, "local t,k=...; if t[k] then return t,t.field end"))
+    return 16;
+  build_tables(host, &failed);
+  if (failed || luthr_lua_callback_new(scheduler, host, 1, NULL, &callback) !=
+                    LUTHR_LUA_RUNTIME_OK)
+    return 17;
+  lua_pop(L, 1);
+  failed = 1;
+  if (luthr_lua_callback_call(callback, build_tables, &failed, NULL, error,
+                              sizeof(error)) != LUTHR_LUA_RUNTIME_OK ||
+      failed || luthr_lua_callback_revoke(callback) != LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_callback_free(callback) != LUTHR_LUA_RUNTIME_OK)
+    return 18;
+  return 0;
+}
+
 static int exercise_result(lua_State *L) {
   const char expected[] =
       "a long immutable string returned from a Lua callback";
@@ -316,6 +391,8 @@ int main(int argc, char **argv) {
       status = callback_pages(L, scheduler);
     else if (strcmp(argv[2], "returns") == 0)
       status = callback_returns(L, scheduler);
+    else if (strcmp(argv[2], "tables") == 0)
+      status = callback_tables(L, scheduler);
     if (status || luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
       return status ? status : 6;
     lua_close(L);

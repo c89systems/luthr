@@ -2273,6 +2273,27 @@ static void __attribute__((noinline)) initfreshhash (lua_State *L, Table *t,
   luaR_poproot(L, &root);
 }
 
+/* Native constructors without hints reserve inline space. Leave it unused
+** until a private store supplies the first key. The collector sees an
+** ordinary empty table in the meantime. */
+enum { HOST_ARRAY = 2, TASK_ARRAY = 6, HOST_BYTES = 2 * sizeof(Node) };
+
+Table *luaH_newnative (lua_State *L, int cached) {
+  size_t bytes = L->host_cache ? HOST_BYTES : arraypayload(TASK_ARRAY);
+  Table *t = newtable(L, bytes, 1, cached);
+  if (t != NULL) t->node = cast(Node *, &luaH_dummynode);
+  return t;
+}
+
+l_sinline Value *initinlinearray (Table *t, unsigned asize) {
+  Value *array = t->inline_bytes == LUA_TABLE_FIRST_BYTES
+    ? luaH_firstarray(t) : cast(Value *, t + 1) + asize;
+  arraycapacity(array) = asize;
+  luaH_setarrayhint(array, asize / 2u);
+  memset(arraytag(array, 0), LUA_VEMPTY, asize);
+  return array;
+}
+
 l_sinline Table *createtable (lua_State *L, unsigned asize, unsigned hsize,
                                int tasklocal, int cached) {
   const size_t limit = LUA_TABLE_INLINE_LIMIT - sizeof(Table);
@@ -2301,13 +2322,8 @@ l_sinline Table *createtable (lua_State *L, unsigned asize, unsigned hsize,
   if (bytes != 0) {
     char *storage = cast_charp(t + 1);
     if (asize != 0) {
-      Value *array = bytes == LUA_TABLE_FIRST_BYTES
-        ? luaH_firstarray(t) : cast(Value *, storage) + asize;
-      t->arraydata = cast(uintptr_t, array);
+      t->arraydata = cast(uintptr_t, initinlinearray(t, asize));
       t->asize = asize;
-      arraycapacity(luaH_array(t)) = asize;
-      luaH_setarrayhint(luaH_array(t), asize / 2u);
-      memset(getArrTag(t, 0), LUA_VEMPTY, asize);
     }
     t->node = initnodes(storage + arraybytes, lsize, 0);
   }
@@ -5533,20 +5549,48 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
   return done;
 }
 
+/* Only install a first image. No old backing can be borrowed or require
+** retirement. Publish the layout before the ordinary private store. */
+static void firstnativekey (Table *t, const TValue *key) {
+  char *storage = cast_charp(t + 1);
+  unsigned count;
+  int array;
+  _Static_assert(HOST_ARRAY * (sizeof(Value) + 1) + LUA_ARRAY_HEADER_BYTES
+                   <= sizeof(Node), "host array fits alongside a hash slot");
+  if (t->inline_bytes == HOST_BYTES) count = HOST_ARRAY;
+  else if (t->inline_bytes == arraypayload(TASK_ARRAY)) count = TASK_ARRAY;
+  else return;
+  if (!virginarray(t, 0) || t->arraydata != 0) return;
+  array = ttisinteger(key) && luaH_indexin(ivalue(key), count);
+  if (!array && t->inline_bytes < nodebytes(1)) return;
+  __atomic_store_n(&t->sequence, 1, __ATOMIC_RELEASE);
+  if (array) {
+    Value *slots = initinlinearray(t, count);
+    if (count == HOST_ARRAY) {
+      Node *node = initnodes(storage + sizeof(Node), 0, 0);
+      __atomic_store_n(&t->node, node, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&t->arraydata, cast(uintptr_t, slots), __ATOMIC_RELEASE);
+    __atomic_store_n(&t->asize, count, __ATOMIC_RELEASE);
+  }
+  else {
+    Node *nodes = initnodes(storage, 1, 0);
+    __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&t->sequence, LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);
+}
+
 /* A C call with a bounded stack claim can fill its private table without
 ** taking a managed slot. Retain both edges first, and let the managed path
 ** handle refills, metatables and layout changes. */
 int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
                       const TValue *key, TValue *value, int raw) {
   Node *nodes = t->node;
-  enum { MAX_NATIVE_HASH_NODES = 16 };
   lua_assert(ttisshrstring(key) || ttisinteger(key));
-  if (ttisinteger(key) && (state != 0 || !raw || luaH_recordshape(nodes) != 0))
+  if (ttisinteger(key) && (!raw || luaH_recordshape(nodes) != 0))
     return 0;
   if (gettableflags(t) & LUA_TABLE_STRING_INDEX) return 0;
-  if (luaH_recordshape(nodes) == 0 &&
-      (luaH_hashdir(nodes) != NULL ||
-       nodesteps(nodes) > MAX_NATIVE_HASH_NODES)) return 0;
+  if (luaH_recordshape(nodes) == 0 && !luaH_smallhash(nodes)) return 0;
   if (!raw && t->metatable != NULL) {
     if (!luaH_absentmethod(L, t->metatable, TM_NEWINDEX)) return 0;
     raw = 1;
@@ -5561,10 +5605,11 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
   }
   else {
     lua_assert(luaC_tasktablestate(t, state));
-    if (!luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
+    if (iscollectable(key) && !luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
     if (iscollectable(value) &&
         !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;
   }
+  if (nodes == &luaH_dummynode && !ttisnil(value)) firstnativekey(t, key);
   if (!privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));

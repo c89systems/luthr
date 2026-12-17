@@ -43,6 +43,12 @@ LUAI_FUNC int luaH_trysetshortslotread (lua_State *, Table *, TString *,
 LUAI_FUNC int luaH_readsharedpointer (lua_State *, Table *, void *, TValue *);
 LUAI_FUNC lu_byte luaH_getinthash (Table *, lua_Integer, TValue *);
 
+/* Bound the chain walk while the native caller holds a stack ticket. */
+l_sinline int luaH_smallhash (const Node *nodes) {
+  enum { MAX_NATIVE_HASH_NODES = 16 };
+  return luaH_hashdir(nodes) == NULL && luaH_nodesize(nodes) <= MAX_NATIVE_HASH_NODES;
+}
+
 l_sinline unsigned luaH_indexin (lua_Integer key, unsigned limit) {
   return (l_castS2U(key) - 1u < limit) ? cast_uint(key) : 0;
 }

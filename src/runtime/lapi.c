@@ -1602,20 +1602,14 @@ l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
     return NULL;
   *state = luaC_tablestate(t);
-  if (luaC_tasktablestate(t, *state)) return t;
+  if (luaC_tasktablestate(t, *state))
+    return (__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) ? NULL : t;
   if (newhosttable(L, t, *state)) {
     *state = 0;
     return t;
   }
   return NULL;
 }
-
-l_sinline Table *localarray (lua_State *L, int idx, lua_Integer key,
-                              uint64_t *state) {
-  Table *t = localtable(L, idx, state);
-  return t != NULL && l_castS2U(key) - 1 < t->asize ? t : NULL;
-}
-
 
 static __attribute__((noinline)) int rawgetilocked (
     lua_State *L, int idx, lua_Integer n) {
@@ -1653,11 +1647,11 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
   }
   if (localheap(L, idx, 0)) {
     uint64_t state;
-    t = localarray(L, idx, n, &state);
-    if (t != NULL) {
-      unsigned i = cast_uint(n - 1);
-      tag = *getArrTag(t, i);
-      if (!tagisempty(tag)) farr2val(t, i, tag, s2v(L->top.p));
+    t = localtable(L, idx, &state);
+    if (t != NULL && (l_castS2U(n) - 1 < t->asize || luaH_smallhash(t->node))) {
+      unsigned i = luaH_indexin(n, t->asize);
+      tag = i != 0 ? luaH_arrayvalue(t, i - 1, s2v(L->top.p))
+                   : luaH_getinthash(t, n, s2v(L->top.p));
       result = finishrawget(L, tag);
       luaX_leavebounded(L);
       return result;
@@ -1729,9 +1723,6 @@ LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
 LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   unsigned asize = narray > 0 ? cast_uint(narray) : 0;
   unsigned hsize = nrec > 0 ? cast_uint(nrec) : 0;
-  /* Split the small host allocation between a sequence and a hash entry.
-  ** Use the same dimensions for page refills and cached allocations. */
-  enum { NATIVE_SMALL_ARRAY = 6, HOST_ARRAY = 2, HOST_HASH = 1 };
   Table *t;
 #if !defined(HARDMEMTESTS)
   if (localheap(L, 0, 0)) {
@@ -1739,10 +1730,8 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
     if (!isLua(L->ci) && !L->task_nursery_pending &&
         (L->host_cache || (L->task_owner != NULL && luaC_canallocate(L, 1) &&
                            allocationbatch(L)))) {
-      if (asize == 0 && hsize == 0)
-        t = L->host_cache ? luaH_trycachedtable(L, HOST_ARRAY, HOST_HASH)
-                          : luaH_trycachedtable(L, NATIVE_SMALL_ARRAY, 0);
-      else t = luaH_trycachedtable(L, asize, hsize);
+      t = asize == 0 && hsize == 0 ? luaH_newnative(L, 1)
+                                   : luaH_trycachedtable(L, asize, hsize);
       if (t != NULL) {
         sethvalue2s(L, L->top.p, t);
         api_incr_top(L);
@@ -1755,16 +1744,11 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
 #endif
   lua_lock(L);
   if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
-  if (asize == 0 && hsize == 0 && !isLua(L->ci)) {
-    if (L->host_cache) {
-      asize = HOST_ARRAY;
-      hsize = HOST_HASH;
-    }
-    else if (L->task_owner != NULL && L->native_depth != 0 &&
-             luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))
-      asize = NATIVE_SMALL_ARRAY;
-  }
-  t = luaH_new(L, asize, hsize);
+  if (asize == 0 && hsize == 0 && !isLua(L->ci) &&
+      (L->host_cache || (L->task_owner != NULL && L->native_depth != 0 &&
+                         luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))))
+    t = luaH_newnative(L, 0);
+  else t = luaH_new(L, asize, hsize);
   sethvalue2s(L, L->top.p, t);
   api_incr_top(L);
   luaC_checkGC(L);
@@ -1986,7 +1970,7 @@ LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
         return;
       }
     }
-    else if (t != NULL && state == 0) {
+    else if (t != NULL) {
       TValue key;
       setivalue(&key, n);
       if (luaH_trylocalset(L, t, state, &key, s2v(L->top.p - 1), 1)) {

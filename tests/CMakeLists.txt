@@ -63,7 +63,7 @@ foreach(collector IN ITEMS incremental generational)
   add_test(NAME native_sdk_stack_${collector} COMMAND native_sdk_test ${collector})
   set_tests_properties(native_sdk_stack_${collector}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
-  foreach(case IN ITEMS pages returns)
+  foreach(case IN ITEMS pages returns tables)
     add_test(NAME native_sdk_${case}_${collector} COMMAND native_sdk_test ${collector} ${case})
     set_tests_properties(native_sdk_${case}_${collector}
       PROPERTIES LABELS "smoke;unit;runtime;memcheck" TIMEOUT 10)

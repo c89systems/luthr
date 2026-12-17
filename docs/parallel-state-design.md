@@ -310,12 +310,19 @@ resume returns the loan. A yield releases the allocation pages and leaves
 the string cache with the suspended stack. Overlapping borrowers use private
 storage when the VM cache is busy.
 
-With a host cache, a table created without capacity hints starts with
-two array slots and one hash slot. Small private tables can accept raw
-integer writes outside the array while a stack claim protects their
-storage. When the hash grows beyond one entry without an array resize,
-it reserves at least eight slots. Explicit capacity hints still determine
-the initial layout.
+For a native table created without capacity hints, the host cache or
+task nursery reserves inline space and leaves the table empty. The first
+eligible private store chooses the layout. A positive integer that fits
+the initial array selects two array slots and one hash slot on a host
+stack, or six array slots in a task. A short string or another integer
+selects two hash slots. A nil store leaves the choice open. Explicit
+capacity hints still determine the initial layout.
+
+The stack claim protects raw integer reads and writes in a private
+array or a flat hash of at most sixteen nodes. A task retains collectable
+values before insertion. A borrowed layout, a shared table or a resize
+requires ordinary managed access. When a private host hash outgrows its
+initial slots without an array resize, it reserves at least eight slots.
 
 A host coroutine borrows the VM's allocation cache under its stack
 gate. The lease follows the coroutine across OS threads. A bounded
