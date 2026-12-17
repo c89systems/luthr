@@ -44,8 +44,10 @@ enum {
 
 enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
 enum { LUA_NATIVE_ARGUMENTS = 8, LUA_HOST_RESULTS = 2 };
+/* Keep the result marker above frame depths and below the ARM argument
+** and result tags. A new native claim consumes it in the same store. */
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
-       LUA_NATIVE_FRAME_SHIFT = 2 };
+       LUA_NATIVE_FRAME_SHIFT = 2, LUA_NATIVE_RESULTS = 1u << 29 };
 enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 
 #if (defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))) || \
@@ -179,22 +181,17 @@ l_sinline LUA_ARM_INLINE void luaX_clearframeview (LuaStackGate *gate) {
 
 l_sinline LUA_ARM_INLINE void luaX_setframeview (LuaStackGate *gate,
                                                   unsigned depth) {
-#if defined(__arm__)
-  if (depth >= LUA_NATIVE_ARGUMENT_PAIR >> LUA_NATIVE_FRAME_SHIFT) depth = 0;
-#endif
+  if (depth >= LUA_NATIVE_RESULTS >> LUA_NATIVE_FRAME_SHIFT) depth = 0;
   __atomic_store_n(&gate->native_state, depth << LUA_NATIVE_FRAME_SHIFT,
                    __ATOMIC_RELEASE);
 }
 
 l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
   LuaNativeState view = __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE);
-#if LUA_NATIVE_RESULT_VIEW
-  if (view > UINT32_MAX) return 0;
-#elif defined(__arm__)
-  if (view == LUA_NATIVE_RESULT) return 0;
+#if defined(__arm__)
   if (view & LUA_NATIVE_ARGUMENT_PAIR) return 3;
 #endif
-  return cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
+  return view >= LUA_NATIVE_RESULTS ? 0 : cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
 }
 
 l_sinline LUA_ARM_INLINE void luaX_endnativevalues (LuaStackGate *gate) {

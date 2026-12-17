@@ -105,12 +105,16 @@ registry binding, layout and partition revision. A miss reads the actual
 registry. Only a reader that can still claim the sampled sequence may
 publish a replacement. Concurrent readers can proceed without waiting.
 
-After a guarded host read or a successful `lua_resume` back to the base
-frame, the VM can publish compact descriptions of the top two results
-for C API queries at indices `-1` and `-2`. The Lua stack keeps the values
-alive. Another host thread can read these descriptions. A stack claim
-invalidates them before mutation, including a push that changes both
-relative indices.
+After a guarded host read, a successful `lua_resume` back to the base
+frame or a successful fixed-result `lua_call` or `lua_pcall` into Lua,
+the VM can publish compact descriptions of the top two results for C API
+queries at indices `-1` and `-2`. The Lua stack keeps the values alive.
+The caller publishes both positions, clearing any absent second result,
+before marking them available in the stack gate. A reader on any thread
+checks the marker before and after reading one position. The next stack
+claim consumes the marker before mutation, including a push that changes
+both relative indices. Attached runtime code that can edit slots directly
+does not publish a result view on return to C.
 
 A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
@@ -242,6 +246,12 @@ keeps its callback admission and stack lease throughout. The slot identifies
 the leased Lua thread so recall never needs to inspect a foreign C stack.
 The final unlock returns capacity and the provider waits for any outstanding
 recall to finish before releasing the lease.
+
+After reclaiming the stack and slot, the caller joins outstanding stack
+readers and checks the collector control word. It can reuse its current
+participation record when the storage epoch is unchanged and no collector
+work or request requires attention. Otherwise it enters through the
+ordinary collector admission path.
 
 Each registration retains a first coroutine and records its owning VM.
 The scheduler checks that identity on the registration so a provider

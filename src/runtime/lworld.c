@@ -884,6 +884,6 @@ void luaW_restoreapi (LuaWorldScope scope) {
     lua_assert(L->native_depth != 0);
     if (scope.heap != 0 || scope.collection != 0 || luaW_ownsheap(L))
       luaW_restore(L, scope, L->native_depth);
-    luaX_context(L)->api_region = scope.api_region;
+    luaX_boundcontext(L)->api_region = scope.api_region;
   }
 }

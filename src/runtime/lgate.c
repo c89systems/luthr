@@ -155,7 +155,8 @@ void luaX_destroygate (LuaStackGate *gate) {
     return;
 #endif
   lua_assert((gate->word == 0 || gate->word == LUA_GATE_DORMANT) &&
-             gate->head == NULL && gate->values == 0 && gate->native_state == 0 &&
+             gate->head == NULL && gate->values == 0 &&
+             (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
              gate->native_carrier == NULL &&
              gate->arguments[0] == 0 && gate->arguments[1] == 0 &&
              gate->tail == &gate->head);
@@ -362,6 +363,18 @@ static void lockstate (lua_State *L, NativeStackContext *context) {
   luaW_enter(L);
 }
 
+/* A native activation returns to the same participation record. After
+** claiming the gate, only a new epoch or a pending collector request
+** requires another admission handshake. */
+l_sinline void reenterworld (lua_State *L) {
+  LuaWorld *world = &G(L)->world;
+  LuaWorldControl control = luaW_control(world);
+  if (l_unlikely((control & (LUA_WORLD_REQUESTS | LUA_MARK_ACTIVE)) ||
+      __atomic_load_n(&L->admission->storage_epoch, __ATOMIC_RELAXED) !=
+        luaW_epochat(world, control)))
+    luaW_enter(L);
+}
+
 /* A caller with capacity can reclaim a free gate. Publish the claim
 ** before checking for collector requests, just like any managed entry. */
 l_sinline LUA_ARM_INLINE int tryresume (lua_State *L, NativeStackContext *context) {
@@ -369,13 +382,8 @@ l_sinline LUA_ARM_INLINE int tryresume (lua_State *L, NativeStackContext *contex
   if (__atomic_compare_exchange_n(&L->stack_gate.word, &expected,
         cast(uintptr_t, context) | LUA_GATE_MANAGED, 0,
         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-    LuaWorld *world = &G(L)->world;
-    LuaWorldControl control = luaW_control(world);
     luaX_claimstack(&L->stack_gate);
-    if (l_unlikely((control & (LUA_WORLD_REQUESTS | LUA_MARK_ACTIVE)) ||
-        __atomic_load_n(&L->admission->storage_epoch, __ATOMIC_RELAXED) !=
-          luaW_epochat(world, control)))
-      luaW_enter(L);
+    reenterworld(L);
     preparecall(L, context);
     return 1;
   }
@@ -474,12 +482,15 @@ void luaX_unlockstate (lua_State *L) {
 ** the gate release needs no reclamation, heap transition or scheduler
 ** admission. Preserve the usual gate and world notifications. */
 int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope) {
-  NativeStackContext *context = luaX_context(L);
-  LuaExecution *execution = context->execution;
+  NativeStackContext *context = luaX_boundcontext(L);
+  LuaExecution *execution;
+  if (context == NULL) return 0;
+  execution = context->execution;
   if (execution == NULL || execution->scheduler == NULL ||
       execution->native_depth != 0 || execution->managed_depth != 1 ||
       context->api_region == NULL || context->api_region->state != L ||
-      luaW_ownsheap(L) || L->resume_with_parent || L->stack_peer != NULL ||
+      __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context ||
+      L->resume_with_parent || L->stack_peer != NULL ||
       L->storage_retired != NULL || luaC_retired(L) != NULL || L->reclaim_pages ||
       L->allocation_debt.pending != 0 || L->reclaim_credit != 0 ||
       __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0 ||
@@ -488,7 +499,9 @@ int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope) {
   *scope = (LuaWorldScope){.api_region = context->api_region};
   context->api_region = NULL;
   release(L, context, LUA_GATE_MANAGED);
-  luaQ_leavemanaged(execution);
+  /* This is the scheduler's sole managed level, outside a native call.
+  ** Leaving it does not surrender the slot. */
+  execution->managed_depth = 0;
   return 1;
 }
 
@@ -543,7 +556,7 @@ l_sinline int reclaimstack (lua_State *L, NativeStackContext *context,
   task->stack_offer = 0;
   execution->allocation_cache = &task->slot->allocation;
   execution->managed_depth = 1;
-  luaW_enter(L);
+  reenterworld(L);
   return 1;
 }
 
@@ -607,12 +620,13 @@ uint64_t luaW_packargument (const TValue *value) {
   return LUA_ARGUMENT_TAG(tag);
 }
 
-/* Base frames can publish self-contained observations of committed
-** results. The actual values remain on the ordinary, traced stack. */
+/* Keep the actual values on the traced stack. */
 void luaW_publishresults (lua_State *L, int results) {
-  for (int j = 0; j < results && j < LUA_HOST_RESULTS; j++)
-    __atomic_store_n(&L->stack_gate.results[j],
-                     luaW_packargument(s2v(L->top.p - 1 - j)), __ATOMIC_RELEASE);
+  if (results > 0) {
+    uint64_t top = luaW_packargument(s2v(L->top.p - 1));
+    uint64_t second = results > 1 ? luaW_packargument(s2v(L->top.p - 2)) : 0;
+    luaX_setresults(&L->stack_gate, top, second);
+  }
 }
 
 void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
@@ -982,7 +996,11 @@ luaAT_entry(l_noipa, int, luaX_callenter,
           entry = LUA_CALL_STORAGE_CLAIM;
       }
 #endif
-      if (entry == 0) entry = luaX_tryobserveframe(L, requests);
+      if (entry == 0) {
+        LuaNativeState previous;
+        if (luaX_tryobservation(L, requests, &previous))
+          entry = previous == LUA_NATIVE_FRESH_STRING ? 1 | LUA_NATIVE_FRESH_STRING : 1;
+      }
       bounded = entry != 0;
       if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry))
         return 1;

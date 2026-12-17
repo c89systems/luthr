@@ -2141,6 +2141,21 @@ LUA_API int lua_setiuservalue (lua_State *L, int idx, int n) {
 */
 
 
+/* Keep fixed results available to the native caller until the next
+** stack claim. An attached runtime frame can change slots directly. */
+l_sinline void publishcallresults (lua_State *L, int nresults) {
+#if !defined(HARDSTACKTESTS)
+  void *carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED);
+  if (nresults > 0 && !isLua(L->ci) && L->openupval == NULL &&
+      L->top.p - L->ci->func.p > nresults && L->tbclist.p == L->stack.p &&
+      (carrier == NULL || luaX_isnativecarrier(carrier)) &&
+      luaX_boundcontext(L)->api_region == NULL)
+    luaW_publishresults(L, nresults);
+#else
+  UNUSED(L); UNUSED(nresults);
+#endif
+}
+
 LUA_API void lua_callk (lua_State *L, int nargs, int nresults,
                         lua_KContext ctx, lua_KFunction k) {
   StkId func;
@@ -2162,6 +2177,7 @@ LUA_API void lua_callk (lua_State *L, int nargs, int nresults,
   else  /* no continuation or no yieldable */
     luaD_callnoyield(L, func, nresults);  /* just do the call */
   adjustresults(L, nresults);
+  publishcallresults(L, nresults);
   lua_unlock(L);
 }
 
@@ -2242,6 +2258,7 @@ LUA_API int lua_pcallk (lua_State *L, int nargs, int nresults, int errfunc,
   }
   else lua_lock(L);
   status = luaA_pcall(L, nargs, nresults, errfunc, ctx, k, 1);
+  if (status == LUA_OK) publishcallresults(L, nresults);
   lua_unlock(L);
   return APIstatus(status);
 }

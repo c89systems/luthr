@@ -79,9 +79,15 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
   unsigned result = ~cast_uint(idx);
-  if (result < LUA_HOST_RESULTS) {
+  /* The marker covers both slots. If another return replaces it, its
+  ** release stores also publish complete, independent observations. */
+  if (result < LUA_HOST_RESULTS &&
+      __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE) ==
+        LUA_NATIVE_RESULTS) {
     uint64_t view = __atomic_load_n(&L->stack_gate.results[result], __ATOMIC_ACQUIRE);
-    if (view != 0) return view;
+    if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
+        LUA_NATIVE_RESULTS)
+      return view;
   }
 #if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
   if (slot < LUA_NATIVE_ARGUMENTS) {
@@ -152,19 +158,18 @@ l_sinline LUA_ARM_INLINE void luaX_invalidatearguments (LuaStackGate *gate) {
   }
 }
 
-/* Even an append changes the meaning of negative indices. Retire results
-** on every stack claim, including claims which preserve native arguments. */
-l_sinline void luaX_clearresults (LuaStackGate *gate) {
-  if (__atomic_load_n(&gate->results[0], __ATOMIC_RELAXED)) {
-    for (unsigned i = 0; i < LUA_HOST_RESULTS; i++)
-      __atomic_store_n(&gate->results[i], 0, __ATOMIC_RELEASE);
-  }
+/* A native ticket replaces the result marker on entry. Publish both
+** positions before the marker, including the absent second result. */
+l_sinline void luaX_setresults (LuaStackGate *gate, uint64_t top, uint64_t second) {
+  _Static_assert(LUA_HOST_RESULTS == 2, "two top-relative observations");
+  __atomic_store_n(&gate->results[0], top, __ATOMIC_RELEASE);
+  __atomic_store_n(&gate->results[1], second, __ATOMIC_RELEASE);
+  __atomic_store_n(&gate->native_state, LUA_NATIVE_RESULTS, __ATOMIC_RELEASE);
 }
 
 /* After reserving the gate, retire the view before touching stack slots. */
 l_sinline LUA_ARM_INLINE void luaX_claimstack (LuaStackGate *gate) {
   luaX_joinvalues(gate);
-  luaX_clearresults(gate);
   luaX_clearframeview(gate);
   luaX_invalidatearguments(gate);
 }
@@ -210,30 +215,24 @@ l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requ
   return 0;
 }
 
-l_sinline LUA_ARM_INLINE unsigned luaX_boundedready (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_boundedready (lua_State *L, unsigned requests,
+                                                LuaNativeState *previous) {
   void *carrier;
-  LuaNativeState state;
   if (!luaX_boundedstackready(L, requests)) return 0;
   /* If the ordinary claim preceded publication the full installer must
   ** join it. A claim observing the subsequent gate release sees the
   ** active carrier preference and yields to it. */
   carrier = luaX_nativecarrier(&L->stack_gate, __ATOMIC_ACQUIRE);
-  if (carrier == NULL) {
-    luaX_clearresults(&L->stack_gate);
-    return 1;
-  }
-  if (!luaX_isnativecarrier(carrier)) return 0;
-  /* The current carrier owns this ticket and the published observations.
-  ** A full borrower joins the ticket before changing either. */
-  state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
-  lua_assert(!luaX_nativestorage(state));
-  if (state > LUA_NATIVE_BUSY)
-    __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
-#if LUA_NATIVE_RESULT_VIEW
-  return state == LUA_NATIVE_FRESH_STRING ? 1 | LUA_NATIVE_FRESH_STRING : 1;
-#else
-  return 1 | (state & LUA_NATIVE_FRESH_STRING);
-#endif
+  if (carrier != NULL && !luaX_isnativecarrier(carrier)) return 0;
+  /* Only the preferred carrier, if any, can make a speculative native
+  ** claim. We own the observations until the values ticket is released.
+  ** Only a caller consuming a fresh-string proof needs the previous view. */
+  lua_assert(!luaX_nativebusy(__atomic_load_n(&L->stack_gate.native_state,
+                                              __ATOMIC_RELAXED)));
+  if (previous != NULL)
+    *previous = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED);
+  __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
+  return 1;
 }
 
 /* ARMhf readers use a native-width claim. A reclamation batch closes
@@ -269,17 +268,16 @@ l_sinline LUA_ARM_INLINE int luaX_claimvalues (LuaStackGate *gate, LuaStackWord 
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
-l_sinline LUA_ARM_INLINE unsigned luaX_tryobserveframe (lua_State *L, unsigned requests) {
-  unsigned state;
+l_sinline LUA_ARM_INLINE int luaX_tryobservation (lua_State *L, unsigned requests,
+                                                  LuaNativeState *previous) {
   if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
-  state = luaX_boundedready(L, requests);
-  if (l_likely(state != 0)) return state;
+  if (l_likely(luaX_boundedready(L, requests, previous))) return 1;
   luaX_leavebounded(L);
   return 0;
 }
 
 l_sinline LUA_ARM_INLINE int luaX_tryobserve (lua_State *L, unsigned requests) {
-  return luaX_tryobserveframe(L, requests) != 0;
+  return luaX_tryobservation(L, requests, NULL);
 }
 
 l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
@@ -314,7 +312,7 @@ l_sinline __attribute__((always_inline)) int luaX_trysharedticket (
   requests |= LUA_WORLD_STORAGE_CLOSED;
   if (control & requests) return 0;
   if (!luaX_claimvalues(&L->stack_gate, sharedticket(control) | flags)) return 0;
-  if (l_likely(luaX_boundedready(L, requests))) return 1;
+  if (l_likely(luaX_boundedready(L, requests, NULL))) return 1;
   luaX_leavesharedread(L);
   return 0;
 }

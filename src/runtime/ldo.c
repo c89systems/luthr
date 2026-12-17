@@ -2544,14 +2544,8 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   }
   else adjustresults(L, wanted);
   if (trace == NULL) luaW_publishresults(L, results);
-  else {
-    _Static_assert(LUA_HOST_RESULTS == 2, "one or two cached results");
-    __atomic_store_n(&L->stack_gate.results[0], trace->packed[count - 1],
-                     __ATOMIC_RELEASE);
-    if (count == 2)
-      __atomic_store_n(&L->stack_gate.results[1], trace->packed[0],
-                       __ATOMIC_RELEASE);
-  }
+  else luaX_setresults(&L->stack_gate, trace->packed[count - 1],
+                       count == 2 ? trace->packed[0] : 0);
   if (resumed != NULL && L->host_cache) luaE_returnhostcache(L);
   return 1;
 }

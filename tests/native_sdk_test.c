@@ -68,6 +68,88 @@ static void *append_result_probe(void *data) {
   return NULL;
 }
 
+static void *read_pair(void *data) {
+  lua_State *L = data;
+  size_t len;
+  const char *text = lua_tolstring(L, -1, &len);
+  if (!text || len != 3 || memcmp(text, "a\0b", 3) || lua_tointeger(L, -2) != 4)
+    return data;
+  return append_result_probe(L);
+}
+
+/* Check negative indices before any operation that could reacquire the
+ * stack. Both direct hosts and registered providers use this sequence. */
+static void check_returns(lua_State *L, void *data) {
+  int function = lua_gettop(L);
+  int *failed = data;
+  for (int i = 1; i <= 16; ++i) {
+    size_t length;
+    lua_pushvalue(L, function);
+    lua_pushinteger(L, i);
+    if (i % 2 == 0) {
+      if (lua_pcall(L, 1, 2, 0) != LUA_OK)
+        return;
+    } else
+      lua_call(L, 1, 2);
+    if (!lua_isinteger(L, -2) || lua_tointeger(L, -2) != i)
+      return;
+    const char *text = lua_tolstring(L, -1, &length);
+    if (!text || length != 3 || memcmp(text, "a\0b", 3))
+      return;
+    if (i == 4) {
+      pthread_t writer;
+      void *failure;
+      if (pthread_create(&writer, NULL, read_pair, L) ||
+          pthread_join(writer, &failure) || failure)
+        return;
+    } else {
+      if (i == 8)
+        lua_gc(L, LUA_GCCOLLECT);
+      lua_pushinteger(L, 42);
+    }
+    if (lua_tointeger(L, -1) != 42 || lua_type(L, -2) != LUA_TSTRING)
+      return;
+    lua_pop(L, 3);
+    lua_pushvalue(L, function);
+    lua_pushinteger(L, -i);
+    if (lua_pcall(L, 1, 1, 0) || lua_tointeger(L, -1) != -i ||
+        lua_type(L, -2) != LUA_TFUNCTION)
+      return;
+    lua_copy(L, -2, -1);
+    if (lua_type(L, -1) != LUA_TFUNCTION)
+      return;
+    lua_pop(L, 1);
+  }
+  lua_pushvalue(L, function);
+  lua_pushinteger(L, 0);
+  if (lua_pcall(L, 1, 2, 0) != LUA_ERRRUN || lua_type(L, -1) != LUA_TSTRING ||
+      lua_type(L, -2) != LUA_TFUNCTION)
+    return;
+  lua_pop(L, 1);
+  *failed = 0;
+}
+
+static int callback_returns(lua_State *L, luthr_lua_scheduler *scheduler) {
+  luthr_lua_callback *callback;
+  char error[128];
+  int failed = 1;
+  if (luaL_loadstring(L, "local n=...; if n==0 then return n() end; "
+                         "return n, 'a\\0b'"))
+    return 13;
+  check_returns(L, &failed);
+  if (failed || luthr_lua_callback_new(scheduler, L, 1, NULL, &callback) !=
+                    LUTHR_LUA_RUNTIME_OK)
+    return 14;
+  lua_pop(L, 1);
+  failed = 1;
+  if (luthr_lua_callback_call(callback, check_returns, &failed, NULL, error,
+                              sizeof(error)) != LUTHR_LUA_RUNTIME_OK ||
+      failed || luthr_lua_callback_revoke(callback) != LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_callback_free(callback) != LUTHR_LUA_RUNTIME_OK)
+    return 15;
+  return 0;
+}
+
 static int exercise_result(lua_State *L) {
   const char expected[] =
       "a long immutable string returned from a Lua callback";
@@ -228,8 +310,12 @@ int main(int argc, char **argv) {
   lua_setglobal(L, "native_binding");
   if (luthr_lua_scheduler_new(L, &config, &scheduler) != LUTHR_LUA_RUNTIME_OK)
     return 2;
-  if (argc == 3 && strcmp(argv[2], "pages") == 0) {
-    int status = callback_pages(L, scheduler);
+  if (argc == 3) {
+    int status = 7;
+    if (strcmp(argv[2], "pages") == 0)
+      status = callback_pages(L, scheduler);
+    else if (strcmp(argv[2], "returns") == 0)
+      status = callback_returns(L, scheduler);
     if (status || luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
       return status ? status : 6;
     lua_close(L);

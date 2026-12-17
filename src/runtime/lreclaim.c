@@ -193,7 +193,8 @@ static int detachable (lua_State *thread) {
          unencumbered(thread) && luaE_inlinestack(thread, thread->stack.p) &&
          thread->policy == NULL && thread->call_blocks == NULL &&
          thread->strcache == NULL && luaC_taskrootbytes(thread) == 0 &&
-         gate->native_state == 0 && !gate->arguments[0] && !gate->arguments[1];
+         (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
+         !gate->arguments[0] && !gate->arguments[1];
 }
 
 /* With no outstanding sweep claims, no upvalue worker can be between
