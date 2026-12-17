@@ -158,6 +158,7 @@ static void build_tables(lua_State *L, void *data) {
   int *failed = data;
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
     lua_Integer key = keys[i];
+    int field_first = key == -3;
     lua_pushvalue(L, function);
     lua_newtable(L);
     lua_pushnil(L);
@@ -165,17 +166,27 @@ static void build_tables(lua_State *L, void *data) {
     if (lua_rawgeti(L, -1, key) != LUA_TNIL)
       return;
     lua_pop(L, 1);
-    if (key < 0) {
+    if (field_first) {
       lua_pushinteger(L, 17);
       lua_setfield(L, -2, "field");
     }
     unsigned char *p = lua_newuserdatauv(L, 1, 0);
     *p = (unsigned char)i;
     lua_rawseti(L, -2, key);
-    if (lua_rawgeti(L, -1, key) != LUA_TUSERDATA || lua_touserdata(L, -1) != p)
+    if (lua_rawgeti(L, -1, key) != LUA_TUSERDATA ||
+        lua_touserdata(L, -1) != p || lua_type(L, -1) != LUA_TUSERDATA)
+      return;
+    lua_copy(L, -2, -1);
+    if (lua_touserdata(L, -1) != NULL || !lua_rawequal(L, -1, -2))
       return;
     lua_pop(L, 1);
-    if (key >= 0) {
+    /* A second integer may collide in the first hash or grow the table. */
+    lua_pushinteger(L, 19);
+    lua_rawseti(L, -2, 8);
+    if (lua_rawgeti(L, -1, 8) != LUA_TNUMBER || lua_tointeger(L, -1) != 19)
+      return;
+    lua_pop(L, 1);
+    if (!field_first) {
       lua_pushinteger(L, 17);
       lua_setfield(L, -2, "field");
     }

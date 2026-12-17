@@ -2542,6 +2542,13 @@ static Node *getfreepos (Node *nodes) {
 
 
 
+l_sinline void fillnode (Node *node, const TValue *key, TValue *value) {
+  lua_assert(isempty(gval(node)));
+  setnodekey(node, key);
+  setobj2t(cast(lua_State *, 0), gval(node), value);
+}
+
+
 /*
 ** Inserts a new key into a hash table; first, check whether key's main
 ** position is free. If not, check whether colliding node is in its main
@@ -2593,9 +2600,7 @@ static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value
       mp = f;
     }
   }
-  setnodekey(mp, key);
-  lua_assert(isempty(gval(mp)));
-  setobj2t(cast(lua_State *, 0), gval(mp), value);
+  fillnode(mp, key, value);
   return 1;
 }
 
@@ -5549,22 +5554,21 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
   return done;
 }
 
-/* Only install a first image. No old backing can be borrowed or require
-** retirement. Publish the layout before the ordinary private store. */
-static void firstnativekey (Table *t, const TValue *key) {
+/* The caller retained both edges. Install the first entry while building
+** the layout, before publishing its version. A fresh hash has no collisions. */
+static int firstnativekey (Table *t, const TValue *key, TValue *value) {
   char *storage = cast_charp(t + 1);
-  unsigned count;
-  int array;
+  unsigned count, index;
   _Static_assert(HOST_ARRAY * (sizeof(Value) + 1) + LUA_ARRAY_HEADER_BYTES
                    <= sizeof(Node), "host array fits alongside a hash slot");
   if (t->inline_bytes == HOST_BYTES) count = HOST_ARRAY;
   else if (t->inline_bytes == arraypayload(TASK_ARRAY)) count = TASK_ARRAY;
-  else return;
-  if (!virginarray(t, 0) || t->arraydata != 0) return;
-  array = ttisinteger(key) && luaH_indexin(ivalue(key), count);
-  if (!array && t->inline_bytes < nodebytes(1)) return;
+  else return 0;
+  if (!virginarray(t, 0) || t->arraydata != 0) return 0;
+  index = ttisinteger(key) ? luaH_indexin(ivalue(key), count) : 0;
+  if (index == 0 && t->inline_bytes < nodebytes(1)) return 0;
   __atomic_store_n(&t->sequence, 1, __ATOMIC_RELEASE);
-  if (array) {
+  if (index != 0) {
     Value *slots = initinlinearray(t, count);
     if (count == HOST_ARRAY) {
       Node *node = initnodes(storage + sizeof(Node), 0, 0);
@@ -5572,12 +5576,15 @@ static void firstnativekey (Table *t, const TValue *key) {
     }
     __atomic_store_n(&t->arraydata, cast(uintptr_t, slots), __ATOMIC_RELEASE);
     __atomic_store_n(&t->asize, count, __ATOMIC_RELEASE);
+    obj2arr(t, index - 1, value);
   }
   else {
     Node *nodes = initnodes(storage, 1, 0);
+    fillnode(mainpositionTV(nodes, key), key, value);
     __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
   }
   __atomic_store_n(&t->sequence, LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);
+  return 1;
 }
 
 /* A C call with a bounded stack claim can fill its private table without
@@ -5586,6 +5593,7 @@ static void firstnativekey (Table *t, const TValue *key) {
 int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
                       const TValue *key, TValue *value, int raw) {
   Node *nodes = t->node;
+  int stored;
   lua_assert(ttisshrstring(key) || ttisinteger(key));
   if (ttisinteger(key) && (!raw || luaH_recordshape(nodes) != 0))
     return 0;
@@ -5609,8 +5617,8 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
     if (iscollectable(value) &&
         !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;
   }
-  if (nodes == &luaH_dummynode && !ttisnil(value)) firstnativekey(t, key);
-  if (!privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
+  stored = nodes == &luaH_dummynode && !ttisnil(value) && firstnativekey(t, key, value);
+  if (!stored && !privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
   return 1;

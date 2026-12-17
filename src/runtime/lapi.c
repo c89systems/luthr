@@ -1653,6 +1653,12 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
       tag = i != 0 ? luaH_arrayvalue(t, i - 1, s2v(L->top.p))
                    : luaH_getinthash(t, n, s2v(L->top.p));
       result = finishrawget(L, tag);
+      /* Keep the userdata rooted in its new slot. A following observer
+      ** can read the payload address until the next stack claim. */
+      if (ttisfulluserdata(s2v(L->top.p - 1))) {
+        Udata *u = uvalue(s2v(L->top.p - 1));
+        luaX_setresults(&L->stack_gate, luaX_packuserdata(u), 0);
+      }
       luaX_leavebounded(L);
       return result;
     }
