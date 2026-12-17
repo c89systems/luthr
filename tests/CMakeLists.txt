@@ -167,7 +167,7 @@ target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
 foreach(case IN ITEMS affinity affinity_cancel native_route_cancel native_route_grow_cleanup
     opaque_wait opaque_cancel nested wait completion_waiters
     shutdown revoke marshal_error oom late retained_slot foreign_fairness opaque_fairness
-    callback_dispatch callback_release_window native_standby native_wake_single native_wake_batch
+    callback_identity callback_dispatch callback_release_window native_standby native_wake_single native_wake_batch
     standby_lua_queue stream
     stream_cancel stream_shutdown coroutine_allocations
     protected_incremental protected_generational protected_cancel)

@@ -227,11 +227,14 @@ closes admission, and entered calls retain their context until they unwind.
 Successful native stack discovery carries back to the provider's original
 stack context. Each invocation keeps its own overflow recovery state.
 
-Each registration retains a first coroutine. Higher limits allow concurrent
-outer calls on additional stacks. A provider tries its last stack first,
-using a non-reused registration identifier to reject stale hints. An atomic
-lease grants exclusive use through task cleanup. A recursive call finds
-the stack owned by its current execution and shares the lease.
+Each registration retains a first coroutine and records its owning VM.
+The scheduler checks that identity on the registration so a provider
+does not read the stack header another provider is updating. Higher
+limits allow concurrent outer calls on additional stacks. A provider tries
+its last stack first, using a non-reused registration identifier to reject
+stale hints. An atomic lease grants exclusive use through task cleanup.
+A recursive call finds the stack owned by its current execution and
+shares the lease.
 
 If no stack is free, the provider reserves growth against the entry limit
 before scheduler admission. A private builder stack and its FIFO stack gate

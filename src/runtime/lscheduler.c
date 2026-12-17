@@ -3012,9 +3012,10 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   LuaScheduledTask task = {0};
   LuaCallbackEntry entry;
   int status;
-  if (!s->ready || callback == NULL || callback->first.thread == NULL ||
-      G(callback->first.thread) != s->global || invoke == NULL ||
-      (error_size != 0 && error == NULL)) return LUA_CB_INVALID;
+  /* The first stack's global pointer can share a cache line with its top.
+  ** Validate membership without touching another provider's live stack. */
+  if (!s->ready || callback == NULL || callback->global != s->global ||
+      invoke == NULL || (error_size != 0 && error == NULL)) return LUA_CB_INVALID;
   if (error_size != 0) error[0] = '\0';
   if (current != NULL && current->scheduler != s) return LUA_CB_INVALID;
   if (__atomic_load_n(&s->callbacks, __ATOMIC_ACQUIRE) >> 32)

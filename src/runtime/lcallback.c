@@ -68,7 +68,7 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
     __atomic_store_n(&callback->first.thread->callback_owner, callback,
                      __ATOMIC_RELAXED);
     callback->stamp = newstamp();
-    callback->ready = 1;
+    callback->global = G(L);
     luaA_end(L, &access);
   }
   else {
@@ -395,9 +395,9 @@ int luaCB_destroy (lua_State *L, LuaCallback *callback) {
   LuaObjectScope access;
   uint64_t admission = __atomic_load_n(&callback->admission, __ATOMIC_ACQUIRE);
   if (luaCB_busy(callback)) return LUA_CB_PENDING;
-  if (!(admission & CALLBACK_CLOSED) || !callback->ready ||
-      G(L) != G(callback->first.thread)) return LUA_CB_INVALID;
-  callback->ready = 0;
+  if (!(admission & CALLBACK_CLOSED) || callback->global != G(L))
+    return LUA_CB_INVALID;
+  callback->global = NULL;
   /* Retain every root until its stack no longer references the registration. */
   for (slot = &callback->first; slot != NULL; slot = slot->next) {
     luaX_lockpair(L, slot->thread);

@@ -519,6 +519,30 @@ static void *provider(void *context) {
   return NULL;
 }
 
+static void callback_identity(struct fixture *f) {
+  lua_State *other = luaL_newstate();
+  require(other != NULL);
+  init(f);
+  require(luaL_loadstring(other, "return 13") == LUA_OK);
+  require(luaCB_init(other, &f->callback, 2) == LUA_OK);
+  provider(f);
+  require(f->callback_status == LUA_CB_INVALID && f->callback_value == 0);
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_CB_INVALID);
+  require(luaCB_destroy(other, &f->callback) == LUA_OK);
+  lua_close(other);
+
+  /* Reuse the same registration storage in this scheduler's VM. */
+  register_callback(f, "return 42");
+  provider(f);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  provider(f);
+  require(f->callback_status == LUA_CB_INVALID);
+  finish(f);
+}
+
 static void callbacks(struct fixture *f, const char *mode) {
   pthread_t thread;
   int wait = strcmp(mode, "wait") == 0 || strcmp(mode, "shutdown") == 0 ||
@@ -1175,6 +1199,8 @@ int main(int argc, char **argv) {
     callback_fairness(f, 0);
   else if (strcmp(argv[1], "opaque_fairness") == 0)
     callback_fairness(f, 1);
+  else if (strcmp(argv[1], "callback_identity") == 0)
+    callback_identity(f);
   else if (strcmp(argv[1], "callback_dispatch") == 0)
     callback_dispatch(f, 0);
   else if (strcmp(argv[1], "callback_release_window") == 0)

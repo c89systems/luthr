@@ -39,7 +39,7 @@ typedef struct LuaCallback {
   lua_State *builder;  /* private stack for protected growth under its gate */
   uint64_t stamp;  /* unique identity for provider-local hints */
   unsigned limit, home;
-  int ready;
+  struct global_State *global;  /* immutable from registration to teardown */
   const void *policy_settings;  /* registration-owned options for foreign entries */
   uint64_t admission;  /* extra stacks reserved or published, plus closure bit */
 } LuaCallback;

@@ -23,6 +23,8 @@
   calls on separate reusable coroutines in the same VM. Hosts that rely on
   serialization must use zero or one and handle `BUSY`. Nested owner calls
   retain their coroutine and admission.
+- Concurrent providers validate VM identity on the registration, avoiding
+  contention with the first coroutine's stack updates.
 - Registered callbacks can fill new private tables and bind a named
   metatable without reacquiring a managed slot for each field.
 - Scheduled callbacks now allocate temporary objects in a private part of
