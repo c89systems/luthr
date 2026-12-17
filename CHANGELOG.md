@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Short concatenations of integers and strings build the result directly
+  without interning intermediate decimal strings.
 - Registered callbacks reuse native stack bounds on each provider and
   give queued callers an ordered handoff with bounded bypass.
 - Buffered channels with multiple slots can transfer scalar values under

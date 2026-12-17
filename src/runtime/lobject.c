@@ -442,25 +442,57 @@ static int tostringbuffFloat (lua_Number n, char *buff) {
   return len;
 }
 
-/* Write a decimal integer and its terminator into a LUA_N2SBUFFSZ buffer.
+/* Prepend digits to a buffer with LUA_N2SBUFFSZ bytes free before 'end'.
 ** Negate in unsigned arithmetic so LUA_MININTEGER needs no special case. */
-unsigned luaO_todecimal (char *buff, lua_Unsigned n, int negative) {
-  char digits[LUA_N2SBUFFSZ];
-  char *end = digits + sizeof(digits) - 1;
-  char *first = end;
-  unsigned len;
+l_sinline char *prependdecimal (char *end, lua_Unsigned n, int negative) {
   if (negative) n = 0u - n;
-  *end = '\0';
   do {
-    *--first = cast_char('0' + n % 10);
+    *--end = cast_char('0' + n % 10);
     n /= 10;
   } while (n != 0);
-  if (negative) *--first = '-';
-  len = cast_uint(end - first);
-  memcpy(buff, first, len + 1);
+  if (negative) *--end = '-';
+  return end;
+}
+
+/* Write a decimal integer and its terminator into a LUA_N2SBUFFSZ buffer. */
+unsigned luaO_todecimal (char *buff, lua_Unsigned n, int negative) {
+  char digits[LUA_N2SBUFFSZ];
+  char *end = digits + sizeof(digits);
+  char *first = prependdecimal(end, n, negative);
+  unsigned len = cast_uint(end - first);
+  memcpy(buff, first, len);
+  buff[len] = '\0';
   return len;
 }
 
+
+/* Build a short result without interning the decimal spelling of each
+** integer. Leave every operand untouched until the result is ready so
+** the general path can still handle coercion and metamethods in order.
+** Grow backwards so digits go directly to their final positions. The
+** extra prefix holds one conversion even at the short-string limit. */
+TString *luaO_tryshortconcat (lua_State *L, int total) {
+  char buff[LUAI_MAXSHORTLEN + LUA_N2SBUFFSZ];
+  char *end = buff + sizeof(buff);
+  char *start = end;
+  char *limit = end - LUAI_MAXSHORTLEN;
+  for (int i = 1; i <= total; i++) {
+    const TValue *value = s2v(L->top.p - i);
+    if (ttisshrstring(value)) {
+      TString *str = tsvalue(value);
+      if (str->shrlen > start - limit) return NULL;
+      start -= str->shrlen;
+      memcpy(start, getshrstr(str), cast_sizet(str->shrlen));
+    }
+    else if (cvt2str(value) && ttisinteger(value)) {
+      lua_Integer n = ivalue(value);
+      start = prependdecimal(start, l_castS2U(n), n < 0);
+      if (start < limit) return NULL;
+    }
+    else return NULL;
+  }
+  return luaS_newlstr(L, start, cast_sizet(end - start));
+}
 
 /*
 ** Convert a number object to a string, adding it to a buffer.

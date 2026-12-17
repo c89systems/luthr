@@ -777,6 +777,16 @@ static void copy2buff (StkId top, int n, char *buff) {
 void luaV_concat (lua_State *L, int total) {
   if (total == 1)
     return;  /* "all" values already concatenated */
+  /* Keep the empty-string shortcuts for a pair of existing strings. */
+  if (total > 2 || ttisinteger(s2v(L->top.p - 1)) ||
+                   ttisinteger(s2v(L->top.p - 2))) {
+    TString *result = luaO_tryshortconcat(L, total);
+    if (result != NULL) {
+      L->top.p -= total - 1;
+      setsvalue2s(L, L->top.p - 1, result);
+      return;
+    }
+  }
   do {
     StkId top = L->top.p;
     int n = 2;  /* number of elements handled in this pass (at least 2) */

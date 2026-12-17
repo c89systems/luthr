@@ -339,6 +339,42 @@ static void slice(struct fixture *test) {
   }
 }
 
+static void concat(lua_State *state) {
+  const char expected[] = "pre\0-1203!";
+  size_t len;
+  const char *result;
+  lua_pushliteral(state, "below");
+  lua_pushlstring(state, "pre\0", 4);
+  lua_pushinteger(state, -12);
+  lua_pushinteger(state, 0);
+  lua_pushinteger(state, 3);
+  lua_pushliteral(state, "!");
+  lua_concat(state, 5);
+  require(lua_gettop(state) == 2 && !strcmp(lua_tostring(state, 1), "below"));
+  result = lua_tolstring(state, 2, &len);
+  require(result && len == sizeof(expected) - 1 &&
+          !memcmp(result, expected, sizeof(expected)));
+  lua_pop(state, 2);
+  execute(state,
+          "local lo,hi=math.mininteger,math.maxinteger; "
+          "local function join(a,b,c) return a..b..c end; "
+          "for _,n in ipairs{0,-1,9,10,-100,hi,lo} do "
+          "  for i=0,42 do "
+          "    local pad=('a'):rep(i); local s=tostring(n); "
+          "    assert(join(n,pad,'')==s..pad); "
+          "    assert(join(pad,n,n)==pad..s..s); "
+          "    assert(join(n,'\\0',n)==s..'\\0'..s) "
+          "  end "
+          "end; "
+          "assert(join(1.0,2,3)=='1.023'); "
+          "local t=setmetatable({},{__concat=function(a,b) "
+          "  assert(type(a)=='table' and b=='-123'); "
+          "  return coroutine.yield(b) end}); "
+          "local co=coroutine.wrap(function() return 7 .. t .. -12 .. 3 end); "
+          "assert(co()=='-123' and co('ok')=='7ok'); "
+          "assert(not pcall(join,{},2,3))");
+}
+
 static void *run(void *context) {
   struct fixture *test = context;
   lua_State *state;
@@ -368,7 +404,9 @@ static void *run(void *context) {
     (void)lua_gc(state, LUA_GCGEN);
   lua_pushcfunction(state, reopen);
   lua_setglobal(state, "reopen");
-  if (strstr(test->mode, "semantics") != NULL) {
+  if (strstr(test->mode, "concat") != NULL)
+    concat(state);
+  else if (strstr(test->mode, "semantics") != NULL) {
     lua_pushinteger(state, (lua_Integer)(2 * sizeof(long) + sizeof(size_t)));
     lua_setglobal(state, "native_pack_size");
     execute(

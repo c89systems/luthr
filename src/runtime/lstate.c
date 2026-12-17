@@ -801,8 +801,10 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
 /* Complete the infallible part of construction before exposing a gate.
 ** The parent remains admitted or holds a bounded claim throughout. With
 ** no user initialization and no second allocation there is no safepoint
-** between taking the block and publishing the new stack. */
-static lua_State *hostthread (lua_State *L, int bounded) {
+** between taking the block and publishing the new stack. Mark both
+** the constructor and its caller hot so the compiler can specialize
+** the bounded case without forcing inlining on every target. */
+static __attribute__((hot)) lua_State *hostthread (lua_State *L, int bounded) {
   global_State *g = G(L);
   LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
   lua_State *thread;
@@ -845,7 +847,7 @@ static lua_State *tryhostthread (lua_State *L) {
 }
 #endif
 
-LUA_API lua_State *lua_newthread (lua_State *L) {
+LUA_API __attribute__((hot)) lua_State *lua_newthread (lua_State *L) {
   lua_State *thread;
 #if defined(LUA_HOST_STACK)
   if (L == mainthread(G(L)) && (thread = tryhostthread(L)) != NULL)
