@@ -253,6 +253,20 @@ or contention during publisher enrollment sends the caller through
 managed admission. Only that path can drain remote returns or refill
 the page during allocation.
 
+A stack with a pending allocation or table retirement batch joins a
+publisher list. The stack gate serializes producers on that stack.
+Each producer prepares its own link and atomically prepends it to a
+shard. A bounded caller makes one attempt and falls back to managed
+admission on contention. A managed caller retries with the new head.
+The stopped collector takes each list after joining the producers.
+
+Removing one stack before the next collection takes the shard mutex.
+Other stacks can still prepend during removal. If the stack has no
+known predecessor, removal first tries to replace the head atomically.
+On a mismatch the remover follows the observed chain, recording
+predecessors for subsequent removals. New producers leave that chain
+intact and never dereference a sampled head.
+
 While a stack claim excludes tracing and nursery publication, a host
 coroutine can fill a small private table in its current nursery without
 recording each field in the collector's write barrier. The receiver must

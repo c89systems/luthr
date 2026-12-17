@@ -984,6 +984,46 @@ static void check_allocation_handoff(lua_State *L) {
   lua_pop(L, 1);
 }
 
+static int yield_record(lua_State *co) { return lua_yield(co, 1); }
+
+static void push_record(lua_State *co, int value) {
+  lua_createtable(co, 1, 0);
+  *(int *)lua_newuserdatauv(co, sizeof(int), 0) = value;
+  lua_rawseti(co, -2, 1);
+}
+
+static void check_record(lua_State *co, int value) {
+  require(lua_rawgeti(co, -1, 1) == LUA_TUSERDATA);
+  require(*(int *)lua_touserdata(co, -1) == value);
+  lua_pop(co, 1);
+}
+
+/* Collect while one stack is suspended and another has borrowed the
+ * pages. Alternate direct results and a capture on the GC object list. */
+static void check_suspended_publication(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 8; i++) {
+    int n;
+    lua_State *first = lua_newthread(L);
+    lua_pushcfunction(first, yield_record);
+    push_record(first, i);
+    if (i % 2)
+      lua_pushcclosure(first, identity, 1);
+    require(lua_resume(first, L, 1, &n) == LUA_YIELD && n == 1);
+    lua_State *second = lua_newthread(L);
+    lua_pushcfunction(second, identity);
+    push_record(second, ~i);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_resume(second, L, 1, &n) == LUA_OK && n == 1);
+    check_record(second, ~i);
+    require(lua_resume(first, L, 1, &n) == LUA_OK && n == 1);
+    if (i % 2)
+      require(lua_getupvalue(first, -1, 1) != NULL);
+    check_record(first, i);
+    lua_pop(L, 2);
+  }
+}
+
 /* Race first entry and registry publication with collections on a sibling.
  * The parent keeps the collector and the current child rooted independently. */
 struct collection_run {
@@ -1047,6 +1087,7 @@ int main(int argc, char **argv) {
   check_reference_handoff(L);
   check_storage(L);
   check_allocation_handoff(L);
+  check_suspended_publication(L);
   check_concurrent_creation(L);
   check_sparse_keys(L);
   check_mixed_tables(L);

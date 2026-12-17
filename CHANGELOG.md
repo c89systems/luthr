@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Coroutines register pending allocation and table retirement batches
+  with an atomic list insertion. Only individual removals lock the shard.
 - Host coroutines allocate tables and userdata from local page slots
   and publish their collector headers in a single step.
 - Native string pushes reuse short strings across changes of buffer address

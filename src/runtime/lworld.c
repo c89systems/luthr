@@ -263,7 +263,25 @@ static void unlinkpublisher (lua_State *L) {
   previous = __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED);
   lua_assert(previous != NULL && L->new_objects == NULL && L->new_tables == NULL &&
              L->storage_retired == NULL);
+  /* The shard address means that the predecessor is still unknown.
+  ** Only prepends can race the removal lock, so the chain observed
+  ** after a failed head removal stays intact. Remember each link on
+  ** the way down to avoid scanning that prefix on later removals. */
+  if (previous == &shard->head) {
+    lua_State *head = L;
+    if (__atomic_compare_exchange_n(&shard->head, &head, L->publish_next,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      goto detached;
+    previous = &head->publish_next;
+    while (*previous != L) {
+      lua_State *next = *previous;
+      lua_assert(next != NULL);
+      __atomic_store_n(&next->publish_previous, previous, __ATOMIC_RELAXED);
+      previous = &next->publish_next;
+    }
+  }
   *previous = L->publish_next;
+ detached:
   if (L->publish_next != NULL)
     __atomic_store_n(&L->publish_next->publish_previous, previous, __ATOMIC_RELAXED);
   __atomic_store_n(&L->publish_previous, NULL, __ATOMIC_RELAXED);
@@ -305,33 +323,32 @@ void luaW_unregister (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
-static void linkpublisher (LuaPublishShard *shard, lua_State *L) {
-  L->publish_next = shard->head;
-  if (L->publish_next != NULL)
-    __atomic_store_n(&L->publish_next->publish_previous, &L->publish_next,
-                     __ATOMIC_RELAXED);
+/* Each stack has one producer. Publish its link in one step, without
+** touching the sampled head. A stop joins all producers before taking
+** the whole chain. Only individual removals need the shard mutex. */
+static int linkpublisher (lua_State *L, int bounded) {
+  LuaPublishShard *shard = publishershard(L);
+  lua_State *head = __atomic_load_n(&shard->head, __ATOMIC_RELAXED);
   __atomic_store_n(&L->publish_previous, &shard->head, __ATOMIC_RELAXED);
-  shard->head = L;
+  do {
+    L->publish_next = head;
+    if (__atomic_compare_exchange_n(&shard->head, &head, L, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      return 1;
+  } while (!bounded);
+  L->publish_next = NULL;
+  __atomic_store_n(&L->publish_previous, NULL, __ATOMIC_RELAXED);
+  return 0;
 }
 
 void luaW_trackpublisher (lua_State *L) {
-  LuaPublishShard *shard;
-  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL) return;
-  shard = publishershard(L);
-  luaX_checksync(pthread_mutex_lock(&shard->mutex));
-  linkpublisher(shard, L);
-  luaX_checksync(pthread_mutex_unlock(&shard->mutex));
+  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL)
+    linkpublisher(L, 0);
 }
 
-/* A bounded allocation holds a stack ticket which the collector must
-** join before draining publishers. It cannot wait for the shard. */
 int luaW_trytrackpublisher (lua_State *L) {
-  LuaPublishShard *shard = publishershard(L);
   lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
-  if (pthread_mutex_trylock(&shard->mutex) != 0) return 0;
-  linkpublisher(shard, L);
-  luaX_checksync(pthread_mutex_unlock(&shard->mutex));
-  return 1;
+  return linkpublisher(L, 1);
 }
 
 unsigned luaW_activecount (LuaWorld *world) {

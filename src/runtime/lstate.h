@@ -542,7 +542,7 @@ struct lua_State {
   LuaAllocationDebt allocation_debt;
   l_mem reclaim_credit;  /* freed bytes do not replenish allocation pacing */
   struct lua_State *publish_next;
-  struct lua_State **publish_previous;  /* atomic membership, shard owns links */
+  struct lua_State **publish_previous;  /* NULL, possible head, or known backlink */
   LuaStringCache *strcache;  /* weak API string cache, allocated on first use */
   unsigned require_slot;  /* one-based bucket hint for the loaded table */
   unsigned preload_slot;
@@ -674,8 +674,8 @@ typedef struct LuaTableWriter {
 #define LUA_PUBLISH_SHARDS 8
 #define LUA_HASH_WAIT_SHARDS 16
 typedef struct LuaPublishShard {
-  pthread_mutex_t mutex;
-  lua_State *head;
+  pthread_mutex_t mutex;  /* individual removals */
+  lua_State *head;  /* atomic prepend, drained during a stop */
 } LuaPublishShard;
 
 #define LUA_TASK_SHARDS 16

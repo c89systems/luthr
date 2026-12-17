@@ -65,6 +65,78 @@ void __wrap_luaD_shrinkstack(lua_State *L, lua_State *owner) {
   __real_luaD_shrinkstack(L, owner);
 }
 
+enum { PUBLISH_GROUP = 8 * LUA_PUBLISH_SHARDS };
+
+struct batch_writer {
+  lua_State **stacks;
+  pthread_barrier_t *start;
+};
+
+static void publish_table(lua_State *co, int i) {
+  lua_createtable(co, 1, 0);
+  lua_pushinteger(co, i);
+  lua_rawseti(co, -2, 1);
+}
+
+static void *add_publishers(void *data) {
+  struct batch_writer *writer = data;
+  pthread_barrier_wait(writer->start);
+  for (int i = 3 * PUBLISH_GROUP; i < 4 * PUBLISH_GROUP; i++)
+    publish_table(writer->stacks[i], i);
+  return NULL;
+}
+
+static void recycle_publisher(lua_State *co) {
+  int claim = luaX_tryreserve(co);
+  require(claim == 1);
+  luaW_unregister(co);
+  luaW_register(co);
+  luaX_endreserve(co, claim);
+}
+
+/* Retire empty batches from the middle and head of a shard while
+ * another producer adds tables. Reuse the removed stacks before the
+ * stop so a stale link or a lost suffix cannot pass unnoticed. */
+static void remove_publishers(lua_State *L) {
+  lua_State *stacks[4 * PUBLISH_GROUP];
+  pthread_barrier_t start;
+  struct batch_writer writer = {stacks, &start};
+  pthread_t worker;
+  require(lua_checkstack(L, 4 * PUBLISH_GROUP));
+  for (int i = 0; i < 4 * PUBLISH_GROUP; i++)
+    stacks[i] = lua_newthread(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 3 * PUBLISH_GROUP; i++) {
+    if (i / PUBLISH_GROUP == 1)
+      publish_table(stacks[i], i);
+    else {
+      lua_lock(stacks[i]);
+      require(luaW_trytrackpublisher(stacks[i]));
+      lua_unlock(stacks[i]);
+    }
+  }
+  require(!pthread_barrier_init(&start, NULL, 2));
+  require(!pthread_create(&worker, NULL, add_publishers, &writer));
+  pthread_barrier_wait(&start);
+  lua_lock(L);
+  for (int i = 0; i < PUBLISH_GROUP; i++)
+    recycle_publisher(stacks[i]);
+  for (int i = 3 * PUBLISH_GROUP - 1; i >= 2 * PUBLISH_GROUP; i--)
+    recycle_publisher(stacks[i]);
+  lua_unlock(L);
+  require(!pthread_join(worker, NULL));
+  require(!pthread_barrier_destroy(&start));
+  for (int i = 0; i < 3 * PUBLISH_GROUP; i++)
+    if (i / PUBLISH_GROUP != 1)
+      publish_table(stacks[i], i);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 4 * PUBLISH_GROUP; i++) {
+    require(stacks[i]->new_tables == NULL);
+    require(lua_rawgeti(stacks[i], 1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(stacks[i], -1) == i);
+  }
+}
+
 static void publish_batches(lua_State *L, int generational) {
   Table *table;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
@@ -108,6 +180,7 @@ static void publish_batches(lua_State *L, int generational) {
           lua_tointeger(first_publisher, -1) == 42);
   require(lua_rawgeti(second_publisher, 1, 1) == LUA_TNUMBER &&
           lua_tointeger(second_publisher, -1) == 43);
+  remove_publishers(L);
   lua_close(L);
 }
 
