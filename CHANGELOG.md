@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Registered callbacks reuse native stack bounds on each provider and
+  give queued callers an ordered handoff with bounded bypass.
 - Buffered channels with multiple slots can transfer scalar values under
   the userdata version counter when no call has released the gate to wait.
 - On x86_64 Linux, hot integer `while` loops can run in native registers

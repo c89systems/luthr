@@ -28,6 +28,8 @@ typedef struct LuaCallback {
   unsigned entries;
   unsigned depth;
   unsigned waiters;
+  unsigned passes;
+  struct CallbackWaiter *tail;
   unsigned limit;
   unsigned home;  /* one-based search hint for scheduler admission */
   int revoked;

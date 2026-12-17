@@ -205,6 +205,19 @@ native resource's create, use, and close operations on the same carrier.
 The native entry protocol preserves stack bounds and protected error handling.
 Registered foreign calls enter through their own callback scope. Revocation
 closes admission, and entered calls retain their context until they unwind.
+Successful native stack discovery carries back to the provider's original
+stack context. Each invocation keeps its own overflow recovery state.
+
+One registration serializes outer calls on its retained coroutine. Queued
+providers form a FIFO under the registration mutex. A release notifies the
+head. If private condition initialization fails, providers share the
+registration condition and recheck queue position on wakeup.
+New arrivals can acquire the free coroutine while the head wakes,
+up to 32 times per head. If the head wakes during another call, it reserves
+the next turn, polls briefly outside the mutex and then parks if necessary.
+Revocation detaches the queue and wakes all providers. Nested calls by the
+owner share its admission without entering the queue.
+
 One atomic word records whether the scheduler accepts callbacks and how many
 outer entries it has admitted. Nested calls retain the outer task. Each
 registration has a preferred slot for the initial probe. Its callback roots
