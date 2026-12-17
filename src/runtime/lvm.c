@@ -295,7 +295,7 @@ static lu_byte finishget (lua_State *L, const TValue *t, TValue *key,
       luaH_readselfmethod(L, uvalue(t), tsvalue(key), s2v(val)))
     return rawtt(s2v(val));
   if (ttistable(t)) {
-    knownmethod = luaA_tryindex(L, hvalue(t), key, s2v(val), &firstmethod,
+    knownmethod = luaH_tryindex(L, hvalue(t), key, s2v(val), &firstmethod,
                                 &tag, miss);
     if (knownmethod && ttisnil(&firstmethod)) return tag;
   }

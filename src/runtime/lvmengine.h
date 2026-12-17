@@ -75,11 +75,24 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
   int trap;
 #include "ljumptab.h"
   if (ci == NULL) return disptab;
+#if !defined(HARDSTACKTESTS)
+  /* Host entry already had a chance to probe the function. Only try
+  ** again when dispatch installs a new frame or replaces a tail frame. */
+  cl = ci_func(ci);
+  p = cl->p;
+  goto enterframe;
+#endif
  startfunc:
   cl = ci_func(ci);
   p = cl->p;
 #if !defined(HARDSTACKTESTS)
  startclosure:
+  if (l_unlikely(p->read_ticks != 0) && (!p->scalar_ticks || gethookmask(L)) &&
+      L->task_owner == NULL && luaD_tryreadframe(L, ci)) {
+    trap = gethookmask(L);
+    goto fast_ret;
+  }
+ enterframe:
 #endif
   if (l_unlikely(luaTK_hasstops(L))) luaTK_deliverstop(L);
   trap = gethookmask(L);

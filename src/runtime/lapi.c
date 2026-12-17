@@ -1407,7 +1407,7 @@ l_sinline Table *gettable (lua_State *L, int idx, LuaNativeRoot *indexed) {
   return hvalue(t);
 }
 
-l_sinline __attribute__((always_inline)) Table *tryregistryreferences (
+static __attribute__((noinline)) Table *tryregistryreferences (
     lua_State *L) {
   TValue registry;
   if (!luaX_trysharedticket(L, LUA_WORLD_ARM_TRACE,
@@ -1424,7 +1424,7 @@ l_sinline __attribute__((always_inline)) Table *tryregistryreferences (
   return NULL;
 }
 
-l_sinline __attribute__((always_inline)) void finishregistryreference (
+static __attribute__((noinline)) void finishregistryreference (
     lua_State *L, Table *table, const LuaPartNotice *notice) {
   if (notice->flags != 0) {
     sethvalue2s(L, L->top.p, table);

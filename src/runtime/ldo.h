@@ -136,8 +136,10 @@ LUAI_FUNC void luaW_publishloopframe (lua_State *L, StkId func,
                                      LuaArgumentPublisher publish);
 LUAI_FUNC void luaW_publishnativearguments (lua_State *L, StkId func);
 LUAI_FUNC uint64_t luaW_packargument (const TValue *value);
+LUAI_FUNC void luaW_publishresults (lua_State *L, int results);
 LUAI_FUNC void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
                                              unsigned dynamic);
+LUAI_FUNC int luaD_tryreadframe (lua_State *, CallInfo *);
 LUAI_FUNC int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
                                 int nargs, int wanted, int *resumed);
 LUAI_FUNC int luaD_trynativepcall (lua_State *L, NativeStackContext *context,

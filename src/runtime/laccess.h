@@ -175,11 +175,6 @@ LUAI_FUNC int luaA_readtypefield (lua_State *L, int type, TString *key,
                                   TValue *result);
 LUAI_FUNC int luaA_readobjectfield (lua_State *L, const TValue *object,
                                    TString *key, TValue *result);
-/* Complete a raw hit or resolve an owned receiver's __index without a wait.
-** A known miss was observed under this same uninterrupted stack admission. */
-LUAI_FUNC int luaA_tryindex (lua_State *L, Table *table, const TValue *key,
-                             TValue *result, TValue *method, lu_byte *tag,
-                             int miss);
 /* Keys and assigned values must remain rooted across ownership waits. */
 LUAI_FUNC lu_byte luaA_index (lua_State *L, Table *table, const TValue *key,
                              TValue *result, LuaNativeRoot *method);

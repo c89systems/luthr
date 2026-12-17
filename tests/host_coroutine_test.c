@@ -111,12 +111,22 @@ static void observe(lua_State *L, lua_Debug *ar) {
     ++returned;
 }
 
+/* Return hooks keep the ordinary VM active even after a nested call.
+ * Compare only count events, including the exact source line. */
+static void observe_count(lua_State *L, lua_Debug *ar) {
+  if (ar->event == LUA_HOOKCOUNT)
+    observe(L, ar);
+}
+
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_State *co = lua_newthread(L);
   events = 0;
   returned = 0;
-  lua_sethook(co, observe,
-              interval ? LUA_MASKCOUNT : LUA_MASKCALL | LUA_MASKRET, interval);
+  if (interval)
+    lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                interval);
+  else
+    lua_sethook(co, observe, LUA_MASKCALL | LUA_MASKRET, 0);
   lua_pushcfunction(co, identity);
   for (int i = 0; i < 36; ++i) {
     int wanted = i % 3 == 0 ? LUA_MULTRET : i % 3 == 1 ? 1 : 7;
@@ -250,18 +260,26 @@ static void check_results(lua_State *L) {
     require(!lua_toboolean(co, -1) && lua_type(co, -2) == LUA_TSTRING);
     lua_settop(co, 0);
   }
-  lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
-  lua_pushinteger(co, -73);
-  lua_pushliteral(co, "original");
-  int results;
-  require(lua_resume(co, NULL, 2, &results) == LUA_OK && results == 2);
-  pthread_t worker;
-  require(!pthread_create(&worker, NULL, replace_results, co));
-  require(!pthread_join(worker, NULL));
-  require(!strcmp(lua_tostring(co, -2), "original"));
-  require(!strcmp(lua_tostring(co, -1), "other"));
-  lua_gc(L, LUA_GCCOLLECT);
-  require(!strcmp(lua_tostring(co, -1), "other"));
+  /* Exercise both a guarded return and a complete native activation.
+   * Another host thread can consume the results and replace them. */
+  for (int native = 0; native <= 1; native++) {
+    if (native)
+      lua_pushcfunction(co, identity);
+    else
+      lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+    lua_pushinteger(co, -73);
+    lua_pushliteral(co, "original");
+    int results;
+    require(lua_resume(co, NULL, 2, &results) == LUA_OK && results == 2);
+    pthread_t worker;
+    require(!pthread_create(&worker, NULL, replace_results, co));
+    require(!pthread_join(worker, NULL));
+    require(!strcmp(lua_tostring(co, -2), "original"));
+    require(!strcmp(lua_tostring(co, -1), "other"));
+    lua_gc(L, LUA_GCCOLLECT);
+    require(!strcmp(lua_tostring(co, -1), "other"));
+    lua_pop(co, 2);
+  }
   lua_pop(L, 1);
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
@@ -472,6 +490,67 @@ static void check_array_reads(lua_State *L) {
     lua_pop(L, 3);
   }
   lua_pop(L, 1);
+}
+
+static void check_read_frames(lua_State *L) {
+  require(luaL_dostring(L,
+                        "local t = {items = {one = 23, two = 19}, 61}\n"
+                        "local function read(k)\n"
+                        " local a = t.items[k]\n"
+                        " return a, t[1], true, 'literal', k\n"
+                        "end\n"
+                        "local function nested(k)\n"
+                        " local a,b,c,d,e = read(k)\n"
+                        " return a,b,c,d,e\n"
+                        "end\n"
+                        "return nested, function(k, ...) return read(k) end") ==
+          LUA_OK);
+  for (int j = 0; j < 2; j++) {
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    for (int i = 1; i <= 32; ++i) {
+      unsigned expected = run_reads(L, ref, i, 1);
+      require(expected && run_reads(L, ref, i, 0) == expected);
+    }
+    for (int i = 1; i <= 20; i++) {
+      lua_State *co = lua_newthread(L);
+      int n;
+      lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+      lua_pushliteral(co, "two");
+      lua_sethook(co, interrupt_read, LUA_MASKCOUNT, i);
+      int status = lua_resume(co, L, 1, &n);
+      if (status == LUA_YIELD) {
+        require(n == 0);
+        lua_gc(L, LUA_GCCOLLECT);
+        status = lua_resume(co, L, 0, &n);
+      }
+      require(status == LUA_OK && n == 5 && lua_gettop(co) == 5);
+      require(lua_tointeger(co, 1) == 19 && lua_tointeger(co, 2) == 61);
+      require(!strcmp(lua_tostring(co, 5), "two"));
+      lua_pop(L, 1);
+    }
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  }
+  /* A failed second lookup must recover the original arguments. The
+   * metamethod yields once and the caller receives the resumed value. */
+  require(luaL_dostring(
+              L,
+              "local t = {items = setmetatable({}, {__index = function(_, k)\n"
+              " return coroutine.yield(k) end})}\n"
+              "local function read(k) return t.items[k] end\n"
+              "return function(k) return read(k) end") == LUA_OK);
+  lua_State *co = lua_newthread(L);
+  lua_pushvalue(L, -2);
+  lua_xmove(L, co, 1);
+  lua_pushliteral(co, "missing");
+  int n;
+  require(lua_resume(co, L, 1, &n) == LUA_YIELD && n == 1);
+  require(!strcmp(lua_tostring(co, -1), "missing"));
+  lua_pop(co, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushinteger(co, 37);
+  require(lua_resume(co, L, 1, &n) == LUA_OK && n == 1);
+  require(lua_tointeger(co, -1) == 37);
+  lua_pop(L, 2);
 }
 
 static void check_reads(lua_State *L) {
@@ -746,6 +825,7 @@ int main(int argc, char **argv) {
   check_mixed_tables(L);
   check_reused_arguments(L);
   check_reads(L);
+  check_read_frames(L);
   check_array_reads(L);
   check_results(L);
   check_reentry(L);

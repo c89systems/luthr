@@ -569,6 +569,14 @@ uint64_t luaW_packargument (const TValue *value) {
   return LUA_ARGUMENT_TAG(tag);
 }
 
+/* Base frames can publish self-contained observations of committed
+** results. The actual values remain on the ordinary, traced stack. */
+void luaW_publishresults (lua_State *L, int results) {
+  for (int j = 0; j < results && j < LUA_HOST_RESULTS; j++)
+    __atomic_store_n(&L->stack_gate.results[j],
+                     luaW_packargument(s2v(L->top.p - 1 - j)), __ATOMIC_RELEASE);
+}
+
 void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
                                     unsigned dynamic) {
   lua_assert(dynamic != 0 && (dynamic >> LUA_NATIVE_ARGUMENTS) == 0);

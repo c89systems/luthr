@@ -15,6 +15,9 @@
 
 ### Changed
 
+- The VM can execute verified read-only functions in nested and tail calls
+  under the caller's existing admission. Successful coroutine resumes can
+  publish the top two results for direct C API queries.
 - Bounded main-stack registry operations use one claim for the stack
   and its reference partition. Siblings can still release those references.
 - Buffered channels can complete under the existing object gate when

@@ -552,31 +552,13 @@ void luaA_metafield (lua_State *L, const TValue *object, TString *key,
   luaR_poproot(L, &owner);
 }
 
-int luaA_tryindex (lua_State *L, Table *table, const TValue *key,
-                    TValue *result, TValue *method, lu_byte *tag, int miss) {
-  if (!miss) {
-    if (!luaH_tryget(L, table, key, result, tag)) return 0;
-    if (*tag != LUA_VABSTKEY) {
-      setnilvalue(method);
-      return 1;
-    }
-  }
-  if (!luaH_indexmethod(L, table, method)) return 0;
-  if (ttisnil(method)) {
-    setnilvalue(result);
-    *tag = LUA_VNIL;
-  }
-  else *tag = LUA_VABSTKEY;
-  return 1;
-}
-
 lu_byte luaA_index (lua_State *L, Table *table, const TValue *key,
                     TValue *result, LuaNativeRoot *method) {
   LuaNativeRoot owner, metatable;
   LuaObjectScope first, second;
   lu_byte tag;
   int count;
-  if (luaA_tryindex(L, table, key, result, &method->value, &tag, 0)) {
+  if (luaH_tryindex(L, table, key, result, &method->value, &tag, 0)) {
     luaC_tracevalue(L, &method->value);
     return tag;
   }

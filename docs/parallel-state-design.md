@@ -34,11 +34,18 @@ depth and releases the parent before entering the child. A parent with
 zero C depth permits the same guarded reads as a null parent. A pending
 hook event or a suspended child requires ordinary execution.
 
+The VM also tries the guarded reader at the first instruction of a
+verified Lua function, including after a tail call. The installed frame
+already holds the stack and keeps shared storage live. The reader runs
+in scratch registers and commits only if the entire body fits before
+the next poll or count hook. Line, call and return hooks, open captures
+in the result area and resumed hook frames require ordinary dispatch.
+
 During a guarded call, consecutive integer reads from the same table
 register can share a layout check. The first index may be dynamic and
 subsequent indices must be constants. Each slot still has its own bounds
 and value checks. Writing to the receiver register ends the group.
-The storage ticket retains the array until validation. A miss or layout
+For a direct host read, a storage ticket retains the array. A miss or layout
 change discards the scratch values and restarts ordinary execution with
 the original stack and hook count.
 
@@ -73,10 +80,12 @@ registry binding, layout and partition revision. A miss reads the actual
 registry. Only a reader that can still claim the sampled sequence may
 publish a replacement. Concurrent readers can proceed without waiting.
 
-After a guarded host read completes, the VM can publish compact descriptions
-of the top two results for C API queries at indices `-1` and `-2`. The Lua
-stack keeps the values alive. A stack claim invalidates the descriptions
-before mutation, including a push that changes both relative indices.
+After a guarded host read or a successful `lua_resume` back to the base
+frame, the VM can publish compact descriptions of the top two results
+for C API queries at indices `-1` and `-2`. The Lua stack keeps the values
+alive. Another host thread can read these descriptions. A stack claim
+invalidates them before mutation, including a push that changes both
+relative indices.
 
 A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes

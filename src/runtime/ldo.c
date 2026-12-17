@@ -2217,37 +2217,51 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
 }
 
 #if !defined(HARDSTACKTESTS)
-/* No world admission or C frame is needed for a bounded, nonthrowing
-** sequence of reads. The storage ticket retains sampled values. Until
-** commit, a guard failure can restart with the original stack and hooks. */
-static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
+/* A storage ticket or an admitted Lua frame retains sampled values.
+** Until commit, a guard failure leaves the stack and hook budget intact.
+** Only the host path needs base-frame checks and result publication. */
+static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
+                     CallInfo *frame) {
   StkId func;
   LClosure *cl;
   const Proto *p;
   TValue slots[LUA_SCALAR_REGISTERS];
   unsigned ticks, count, first, pc;
   int mask;
-  if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
-      L->task_owner != NULL || L->state_poll != NULL || L->policy != NULL ||
-      L->openupval != NULL || L->tbclist.p != L->stack.p ||
-      L->resume_active || L->close_active || L->errorJmp != NULL ||
-      L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
-      luaTK_hasstops(L) ||
-      L->ci->next == NULL || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-      (wanted != LUA_MULTRET && cast_uint(wanted) > LUA_SCALAR_REGISTERS))
-    return 0;
-  if (nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
-  func = L->top.p - nargs - 1;
-  if (!ttisLclosure(s2v(func))) return 0;
+  if (frame == NULL) {
+    if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
+        L->openupval != NULL || L->tbclist.p != L->stack.p ||
+        L->resume_active || L->close_active || L->errorJmp != NULL ||
+        L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
+        L->ci->next == NULL || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+        nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
+    func = L->top.p - nargs - 1;
+    if (!ttisLclosure(s2v(func))) return 0;
+  }
+  else {
+    func = frame->func.p;
+    /* A resumed hook can still name the first instruction. Its frame
+    ** and any open captures must go through ordinary dispatch. */
+    if (frame->u.l.savedpc != ci_func(frame)->p->code ||
+        (frame->callstatus & ~(CIST_NRESULTS | CIST_FRESH | CIST_TAIL)) ||
+        capturesfrom(L, func) ||
+        (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                       LUA_WORLD_ARM_TRACE))) return 0;
+    nargs = cast_int(L->top.p - func) - 1;
+  }
   cl = clLvalue(s2v(func));
   p = cl->p;
   ticks = p->read_ticks;
   if (ticks == 0 || p->sizeupvalues != cl->nupvalues ||
       nargs != p->numparams || L->poll_remaining <= ticks ||
-      L->stack_last.p - L->top.p <= p->maxstacksize) return 0;
+      L->stack_last.p - L->top.p <= p->maxstacksize ||
+      L->task_owner != NULL || L->state_poll != NULL || L->policy != NULL ||
+      luaTK_hasstops(L) ||
+      (wanted != LUA_MULTRET && cast_uint(wanted) > LUA_SCALAR_REGISTERS))
+    return 0;
   mask = gethookmask(L);
   if (mask & ~LUA_MASKCOUNT) return 0;
-  if (resumed == NULL) {
+  if (frame == NULL && resumed == NULL) {
     api_checkpop(L, nargs + 1);
     api_checkresults(L, nargs, wanted);
   }
@@ -2329,7 +2343,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
     if (old <= ticks || gethookmask(L) != mask) return 0;
     L->hookcount = old - ticks;
   }
-  luaX_invalidatearguments(&L->stack_gate);
+  if (frame == NULL) luaX_invalidatearguments(&L->stack_gate);
   int results = wanted == LUA_MULTRET ? cast_int(count) : wanted;
   for (int j = 0; j < results; ++j) {
     if (cast_uint(j) < count) { setobj2s(L, func + j, slots + first + j); }
@@ -2337,18 +2351,26 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
   }
   L->top.p = func + results;
   L->poll_remaining -= ticks;
+  if (frame != NULL) {
+    /* Count-only dispatch advances oldpc at call and return. */
+    L->ci = frame->previous;
+    if (mask)
+      L->oldpc = isLua(L->ci) ? pcRel(L->ci->u.l.savedpc, ci_func(L->ci)->p) : 0;
+    checkreturn(L);
+    return 1;
+  }
   if (resumed != NULL) {
     L->nCcalls = 1;
     *resumed = cast_int(L->top.p - L->ci->func.p) - 1;
     if (L->host_cache) luaE_returnhostcache(L);
   }
   else adjustresults(L, wanted);
-  /* Base frames can publish self-contained observations of committed
-  ** results. The actual values remain on the ordinary, traced stack. */
-  for (int j = 0; j < results && j < LUA_HOST_RESULTS; j++)
-    __atomic_store_n(&L->stack_gate.results[j],
-                     luaW_packargument(s2v(L->top.p - 1 - j)), __ATOMIC_RELEASE);
+  luaW_publishresults(L, results);
   return 1;
+}
+
+int luaD_tryreadframe (lua_State *L, CallInfo *ci) {
+  return readcall(L, 0, get_nresults(ci->callstatus), NULL, ci);
 }
 
 int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
@@ -2359,16 +2381,35 @@ int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
       luaD_nativeposition() <= context->limit ||
       !luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) return 0;
-  done = readcall(L, nargs, wanted, resumed);
+  done = readcall(L, nargs, wanted, resumed, NULL);
   luaX_leavesharedread(L);
   return done;
 }
 #endif
 
+static __attribute__((noinline)) int resumemanaged (lua_State *L,
+                              l_uint32 calls, int nargs, int *nresults) {
+  int status;
+  lua_lock(L);
+  status = luaD_resume(L, calls, nargs, nresults);
+  if (L->host_cache && !L->resume_active && L->native_depth == 0) {
+    if (status == LUA_YIELD) luaE_returnhostpages(L);
+    else luaE_returnhostcache(L);
+  }
+#if !defined(HARDSTACKTESTS)
+  if (status == LUA_OK && *nresults > 0 && L->ci == &L->base_ci &&
+      !L->native_depth && L->openupval == NULL && L->tbclist.p == L->stack.p &&
+      luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL &&
+      luaX_boundcontext(L)->api_region == NULL)
+    luaW_publishresults(L, *nresults);
+#endif
+  lua_unlock(L);
+  return status;
+}
+
 LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
                         int *nresults) {
-  l_uint32 calls = luaX_parentcalls(from);
-  int status;
+  l_uint32 calls = from == NULL ? 0 : luaX_parentcalls(from);
 #if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
   /* The read path commits a C depth of one. An idle parent supplies the
   ** same starting depth as a host that omitted the parent. */
@@ -2376,14 +2417,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
                                      nargs, LUA_MULTRET, nresults))
     return LUA_OK;
 #endif
-  lua_lock(L);
-  status = luaD_resume(L, calls, nargs, nresults);
-  if (L->host_cache && !L->resume_active && L->native_depth == 0) {
-    if (status == LUA_YIELD) luaE_returnhostpages(L);
-    else luaE_returnhostcache(L);
-  }
-  lua_unlock(L);
-  return status;
+  return resumemanaged(L, calls, nargs, nresults);
 }
 
 LUA_API int lua_isyieldable (lua_State *L) {

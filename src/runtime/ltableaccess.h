@@ -176,6 +176,27 @@ l_sinline int luaH_tryget (lua_State *L, Table *table, const TValue *key,
   return luaH_trygetkey(L, table, key, result, tag);
 }
 
+/* Complete a raw hit or resolve an owned receiver's __index without a wait.
+** A known miss was observed under this same uninterrupted stack admission. */
+l_sinline int luaH_tryindex (lua_State *L, Table *table, const TValue *key,
+                              TValue *result, TValue *method, lu_byte *tag,
+                              int miss) {
+  if (!miss) {
+    if (!luaH_tryget(L, table, key, result, tag)) return 0;
+    if (*tag != LUA_VABSTKEY) {
+      setnilvalue(method);
+      return 1;
+    }
+  }
+  if (!luaH_indexmethod(L, table, method)) return 0;
+  if (ttisnil(method)) {
+    setnilvalue(result);
+    *tag = LUA_VNIL;
+  }
+  else *tag = LUA_VABSTKEY;
+  return 1;
+}
+
 l_sinline unsigned luaH_writerindex (const void *slot) {
   uintptr_t address = cast(uintptr_t, slot);
   return cast_uint((address >> 3) ^ (address >> 12)) & (LUA_TABLE_WRITERS - 1);

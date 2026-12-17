@@ -151,7 +151,7 @@ static int fieldloopread (lua_State *L, FieldLoopStep *step) {
     if (bindfieldmethod(L, step, table))
       return luaT_tryTMres(L, &step->method, object, key, cast(StkId, step->dst));
 #endif
-    if (!luaA_tryindex(L, table, key, &result, &method, &tag, 1)) return 0;
+    if (!luaH_tryindex(L, table, key, &result, &method, &tag, 1)) return 0;
     if (ttistable(&method)) {
       luaC_tracevalue(L, &method);
       if (!luaH_trygetshortstr(L, hvalue(&method), tsvalue(key), &result, &tag) ||
