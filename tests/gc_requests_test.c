@@ -780,6 +780,80 @@ static unsigned string_slots(lua_State *L) {
   return count;
 }
 
+enum { INTERN_COUNT = 4096, INTERN_WORKERS = 3 };
+struct intern_worker {
+  lua_State *thread;
+  unsigned offset;
+};
+
+static size_t intern_key(char *key, unsigned id) {
+  int n =
+      snprintf(key, 17, "%c%03x%.*s", 0, id, (int)(id % 13), "abcdefghijkl");
+  require(n >= 4 && n <= 16);
+  return (size_t)n;
+}
+
+static void *build_strings(void *context) {
+  struct intern_worker *worker = context;
+  lua_State *L = worker->thread;
+  char key[17];
+  lua_createtable(L, INTERN_COUNT, 0);
+  require(!pthread_mutex_lock(&fixture.mutex));
+  fixture.done++;
+  require(!pthread_cond_broadcast(&fixture.changed));
+  while (fixture.done < INTERN_WORKERS)
+    require(!pthread_cond_wait(&fixture.changed, &fixture.mutex));
+  require(!pthread_mutex_unlock(&fixture.mutex));
+  for (unsigned i = 0; i < INTERN_COUNT; ++i) {
+    unsigned id = (i + worker->offset) % INTERN_COUNT;
+    /* Reuse one buffer and vary the bytes after an embedded zero. */
+    size_t length = intern_key(key, id);
+    lua_pushlstring(L, key, length);
+    lua_rawseti(L, 1, id + 1);
+    if (i == INTERN_COUNT / 2)
+      lua_gc(L, LUA_GCCOLLECT);
+  }
+  return NULL;
+}
+
+/* Concurrent insertion, growth and weak sweep must leave exactly one
+ * identity per live string, even after the index shrinks and grows again. */
+static void intern_resize(lua_State *L, int collector) {
+  pthread_t threads[INTERN_WORKERS];
+  struct intern_worker workers[INTERN_WORKERS];
+  lua_gc(L, collector);
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    fixture.done = 0;
+    for (unsigned j = 0; j < INTERN_WORKERS; ++j) {
+      workers[j].thread = lua_newthread(L);
+      workers[j].offset = j * INTERN_COUNT / INTERN_WORKERS;
+    }
+    for (unsigned j = 0; j < INTERN_WORKERS; ++j)
+      require(!pthread_create(&threads[j], NULL, build_strings, &workers[j]));
+    for (unsigned j = 0; j < INTERN_WORKERS; ++j)
+      require(!pthread_join(threads[j], NULL));
+    lua_gc(L, LUA_GCCOLLECT);
+    unsigned grown = string_slots(L);
+    require(grown >= INTERN_COUNT);
+    for (unsigned i = 1; i <= INTERN_COUNT; ++i) {
+      char key[17];
+      size_t length = intern_key(key, i - 1);
+      const char *canonical = lua_pushlstring(L, key, length);
+      require(lua_rawlen(L, -1) == length && !memcmp(canonical, key, length));
+      for (unsigned j = 0; j < INTERN_WORKERS; ++j) {
+        lua_State *T = workers[j].thread;
+        require(lua_rawgeti(T, 1, i) == LUA_TSTRING);
+        require(lua_tostring(T, -1) == canonical);
+        lua_pop(T, 1);
+      }
+      lua_pop(L, 1);
+    }
+    lua_pop(L, INTERN_WORKERS);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(string_slots(L) < grown / 4);
+  }
+}
+
 static void sweep_string_index(lua_State *L, int generational) {
   unsigned i, grown, shrunk;
   char name[32];
@@ -1002,6 +1076,13 @@ int main(int argc, char **argv) {
   if (strcmp(argv[1], "reachable_finalizers") == 0 ||
       strcmp(argv[1], "late_finalizer") == 0) {
     reachable_finalizers(L, strcmp(argv[1], "late_finalizer") == 0);
+    goto done;
+  }
+  if (strcmp(argv[1], "intern_resize_incremental") == 0 ||
+      strcmp(argv[1], "intern_resize_generational") == 0) {
+    intern_resize(L, strcmp(argv[1], "intern_resize_incremental") == 0
+                         ? LUA_GCINC
+                         : LUA_GCGEN);
     goto done;
   }
   if (strcmp(argv[1], "shrink_strings") == 0 ||

@@ -23,6 +23,41 @@ l_sinline LuaAllocBlock *luaM_reservelocal (LuaAllocPage *page) {
   return head;
 }
 
+l_sinline LuaAllocBlock *luaM_localblock (LuaAllocPage *page) {
+  LuaAllocBlock *head = luaM_reservelocal(page);
+  if (head != NULL)
+    __atomic_store_n(&head->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
+  return head;
+}
+
+l_sinline LuaAllocationCache *luaM_localcache (lua_State *L) {
+  LuaExecution *execution = luaX_execution(L);
+  if (execution != NULL) {
+    LuaAllocationCache *cache = execution->allocation_cache;
+    if (cache != NULL && cache->global == G(L)) return cache;
+  }
+  return L->host_cache ? &G(L)->host_allocation : L->allocation;
+}
+
+/* The caller must charge a successful reservation before leaving its
+** lease. Collectable slots require an already enrolled page, since a
+** caller may be holding an intern bucket and cannot wait for enrollment. */
+l_sinline void *luaM_cachedslot (lua_State *L, size_t size, int collectable) {
+  LuaAllocationCache *cache;
+  LuaAllocPage *page;
+  LuaAllocBlock *block;
+  if (size > LUA_ALLOC_MAX) return NULL;
+  cache = luaM_localcache(L);
+  if (cache == NULL) return NULL;
+  page = cache->pages[luaMP_sizeclass(size)];
+  if (page == NULL ||
+      (collectable && __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0))
+    return NULL;
+  block = luaM_localblock(page);
+  if (block == NULL) return NULL;
+  return block + 1;
+}
+
 /* The local counters are strictly within the batch limit on entry.
 ** A small allocation can only cross their lower bounds. */
 l_sinline void luaM_chargelocal (lua_State *L, size_t size) {

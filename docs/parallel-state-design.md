@@ -368,6 +368,14 @@ revives a matching dead string before releasing the bucket. The reader
 roots the result on its stack before releasing the ticket. An unsuccessful
 probe falls back to ordinary interning.
 
+Each string shard holds its bucket count alongside the current index
+pointer. A probe computes its offset from that count and checks it against
+the retained index before reading the bucket. Resizing publishes the new
+index first. A mismatch sends readers and insertions through the ordinary
+path and defers sweep retirement for a retry. A bucket owner can reserve a
+local slot only from a page already enrolled for sweeping. Page refills and
+enrollment take place outside the bucket claim.
+
 During a major sweep, a worker's page claim keeps the current mark stamp
 stable. The worker can count a published slot with that stamp as live
 without inspecting its outgoing references or changing its age. Slots

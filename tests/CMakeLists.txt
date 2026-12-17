@@ -459,6 +459,7 @@ target_link_options(gc_requests_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaD_tryscalarcall -Wl,--wrap=luaC_endsweep)
 foreach(case IN ITEMS incremental generational explicit explicit_trace_slice stopped phase_incremental phase_generational
     overdue_incremental overdue_generational overdue_stopped shrink_strings shrink_strings_generational
+    intern_resize_incremental intern_resize_generational
     reachable_finalizers late_finalizer
     handoff_trace_incremental handoff_trace_generational handoff_sweep_incremental handoff_sweep_generational
     full_incremental full_generational

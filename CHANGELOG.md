@@ -27,6 +27,9 @@
 - Shared collection now follows the busiest slot's private allocation
   turnover. C-only callback loops help finish active collections, and
   registered stacks cache more named registry bindings.
+- Short string interning reads the bucket count directly from its shard
+  and charges cached allocations on the calling stack. The collector
+  prefetches upcoming object headers when marking batches of references.
 - Scheduled tasks can reclaim an idle stack directly after a wait.
   Channel calls use the userdata gate directly for single-slot storage.
 - Minor collections can spread expensive sweeps across allocations

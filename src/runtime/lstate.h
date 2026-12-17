@@ -289,6 +289,7 @@ typedef struct stringtable {
   LuaObjectLock access;
   LuaStringIndex *index;
   unsigned nuse;
+  unsigned capacity;
 } stringtable;
 
 #define LUA_STRING_SHARDS 32
