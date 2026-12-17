@@ -212,6 +212,49 @@ static void single_owner(lua_State *L, int minor, int custom) {
   lua_unlock(L);
 }
 
+/* Start from a serial collection and introduce a second busy slot. */
+static void private_turnover(lua_State *L) {
+  global_State *g = G(L);
+  NativeStackContext native = *luaE_getnativestackcontext(), *previous;
+  LuaExecution execution = {0};
+  LuaAllocationCache cache = {0};
+  LuaSlotAllocPages first = {0}, second = {0};
+  const l_mem unit = LUA_GC_ASSIST_BYTES;
+  lua_gc(L, LUA_GCGEN);
+  native.execution = &execution;
+  execution.allocation_cache = &cache;
+  cache.global = g;
+  for (int shorter = 0; shorter <= 1; shorter++) {
+    lua_gc(L, LUA_GCCOLLECT);
+    previous = luaE_setnativestackcontext(&native);
+    lua_lock(L);
+    LuaGCPacer saved = g->pacer;
+    l_mem live = g->GCcyclelive, step = g->GCstep;
+    g->GCcyclelive = 6 * unit;
+    g->pacer.goal = 8 * unit;
+    g->gcparams[LUA_GCPMINORMUL] -= shorter;
+    luaE_setdebt(g, 2 * unit);
+    cache.slot_pages = &first;
+    luaP_nursery(L, unit);
+    require(luaE_getdebt(g) == unit);
+    luaP_spend(g, 1);
+    cache.slot_pages = &second;
+    luaP_nursery(L, 2 * unit);
+    require(luaE_getdebt(g) == (shorter ? -1 : unit - 1));
+    /* The allowance is capped at the live base even with two slots.
+     * More private work must eventually trigger a shared step. */
+    luaP_nursery(L, 4 * unit);
+    require(luaE_getdebt(g) == (shorter ? -4 * unit - 1 : -1));
+    require(g->pacer.hard == saved.hard && g->pacer.goal == 8 * unit);
+    g->gcparams[LUA_GCPMINORMUL] += shorter;
+    g->GCstep = step;
+    g->pacer = saved;
+    g->GCcyclelive = live;
+    lua_unlock(L);
+    luaE_setnativestackcontext(previous);
+  }
+}
+
 static void publication(lua_State *L, const char *kind) {
   lua_State *peer = lua_newthread(L);
   void *first, *second = NULL;
@@ -261,6 +304,8 @@ int main(int argc, char **argv) {
   lua_gc(L, LUA_GCSTOP);
   if (strcmp(argv[1], "controller") == 0)
     controller(L);
+  else if (strcmp(argv[1], "private_turnover") == 0)
+    private_turnover(L);
   else if (strcmp(argv[1], "single_incremental") == 0 ||
            strcmp(argv[1], "single_generational") == 0) {
     int minor = strcmp(argv[1], "single_generational") == 0;

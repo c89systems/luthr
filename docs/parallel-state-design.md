@@ -349,8 +349,17 @@ Private collection and task completion advance the shared collector so
 weak references and finalizers can progress even with little shared
 allocation. Each scheduler slot accumulates a charge for private turnover.
 At each work quantum the slot contributes only the increase over the
-largest charge already reported by any slot in this collection cycle.
-An execution without a slot contributes its charge directly. Shared
+largest adjusted charge already reported in this collection cycle.
+An execution without a slot contributes its charge directly.
+
+A serial initialization can leave the collector with a short interval
+when many slots subsequently begin allocating. Each slot counts once
+when it first reports a full quantum in the cycle. At the default or
+longer interval, private turnover gets the same minimum window as a
+collection observing that many mutators, capped at the live heap size.
+Only the difference above the existing growth allowance is deducted
+from each slot's cumulative charge. This cannot refund earlier charges
+or postpone an already due collection. Shared
 allocation, explicit steps and the hard heap threshold keep their own
 accounting. A scheduled callback stack also polls marking or sweeping
 every 1,024 outer provider calls, including when the provider never

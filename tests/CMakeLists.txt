@@ -316,7 +316,7 @@ luthr_test_program(gc_controller_test gc_controller_test.c)
 set_target_properties(gc_controller_test PROPERTIES C_STANDARD 99)
 target_compile_options(gc_controller_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_controller_test PRIVATE luthr_static)
-foreach(case IN ITEMS controller gate pair withdrawal single_incremental single_generational)
+foreach(case IN ITEMS controller gate pair withdrawal private_turnover single_incremental single_generational)
   add_test(NAME gc_controller_${case} COMMAND gc_controller_test ${case})
   set_tests_properties(gc_controller_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
@@ -1601,7 +1601,7 @@ if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     page_ownership_test scheduled_gc_control scheduled_gc_profile allocation_pool_test
     embed_luthr embed_upstream)
   set_property(TEST allocation_pool_custom_spares host_coroutine_incremental host_coroutine_generational
-    gc_controller_single_incremental gc_controller_single_generational
+    gc_controller_single_incremental gc_controller_single_generational gc_controller_private_turnover
     gc_pacing_sweep_slice page_ownership_private_cache APPEND PROPERTY LABELS smoke)
 endif()
 

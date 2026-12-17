@@ -25,6 +25,8 @@
   retain their coroutine and admission.
 - Concurrent providers validate VM identity on the registration, avoiding
   contention with the first coroutine's stack updates.
+- Shared collection pacing accounts for slots that start recycling private
+  objects after serial initialization, without raising the shared heap limit.
 - Registered callbacks can fill new private tables and bind a named
   metatable without reacquiring a managed slot for each field.
 - Scheduled callbacks now allocate temporary objects in a private part of

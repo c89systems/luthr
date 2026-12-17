@@ -48,22 +48,28 @@ static l_mem recyclewindow (global_State *g, l_mem batch) {
   return freed > room / 2 ? room : 2 * freed;
 }
 
+static int atleastdefaultinterval (global_State *g) {
+  int minor = luaC_kind(g) == KGC_GENMINOR;
+  lu_byte setting = g->gcparams[minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE];
+  return setting >= luaO_codeparam(minor ? LUAI_GENMINORMUL : LUAI_GCPAUSE);
+}
+
+static l_mem parallelwindow (unsigned slots) {
+  lu_mem workers = slots - 1;
+  return workers > cast(lu_mem, MAX_LMEM) / (8 * LUA_GC_ASSIST_BYTES)
+    ? MAX_LMEM : cast(l_mem, workers * (8 * LUA_GC_ASSIST_BYTES));
+}
+
 void luaP_idle (global_State *g) {
   LuaGCPacer *p = &g->pacer;
   l_mem bytes = getgcbytes(g);
   l_mem window = 0, slack = 0;
-  if (p->parallelism > 1) {
-    lu_mem workers = p->parallelism - 1;
-    window = workers > cast(lu_mem, MAX_LMEM) / (8 * LUA_GC_ASSIST_BYTES)
-      ? MAX_LMEM : cast(l_mem, workers * (8 * LUA_GC_ASSIST_BYTES));
-  }
+  if (p->parallelism > 1) window = parallelwindow(p->parallelism);
   /* A single mutator pays the same fixed cycle costs with or without a
   ** scheduler. Scale the minimum with the VM's page budget and respect
   ** shorter explicit intervals. */
   else if (p->parallelism == 1) {
-    int minor = luaC_kind(g) == KGC_GENMINOR;
-    lu_byte setting = g->gcparams[minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE];
-    if (setting >= luaO_codeparam(minor ? LUAI_GENMINORMUL : LUAI_GCPAUSE)) {
+    if (atleastdefaultinterval(g)) {
       size_t batch = g->allocation_page_target;
       if (batch > LUA_GC_ASSIST_BYTES) batch = LUA_GC_ASSIST_BYTES;
       window = recyclewindow(g, cast(l_mem, batch));
@@ -101,6 +107,7 @@ void luaP_init (global_State *g) {
   LuaGCPacer *p = &g->pacer;
   p->hard = p->start = 0;
   p->expected = p->work = p->previous = 0;
+  p->nursery_slots = 0;
   p->nursery_scans = 0;
   p->nursery_spent = 0;
   p->parallelism = 0;
@@ -118,6 +125,7 @@ void luaP_begin (global_State *g) {
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;
   __atomic_store_n(&p->nursery_spent, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&p->nursery_slots, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&p->nursery_scans, 0, __ATOMIC_RELAXED);
 }
 
@@ -157,6 +165,20 @@ void luaP_spend (global_State *g, l_mem bytes) {
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 }
 
+/* The last stop may have seen only a serial initializer. Apply the same
+** parallel window to private work as slots start contributing, capped
+** at one live heap. Discount only the part above the current allowance.
+** Never refund published work or extend the shared heap trigger. */
+static l_mem nurserycredit (global_State *g, unsigned slots) {
+  l_mem live, goal, window;
+  if (slots < 2 || !atleastdefaultinterval(g)) return 0;
+  live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
+  goal = __atomic_load_n(&g->pacer.goal, __ATOMIC_RELAXED);
+  window = parallelwindow(slots);
+  if (window > live) window = live;
+  return goal > live && goal - live < window ? window - (goal - live) : 0;
+}
+
 /* Private turnover is a progress signal for shared weak edges and
 ** finalizers. Pace it by the busiest slot since the last collection.
 ** Concurrent nurseries reclaim their own garbage, so adding their work
@@ -178,6 +200,10 @@ void luaP_nursery (lua_State *L, l_mem bytes) {
     after = slot->nursery_spend = add(before, bytes);
     /* Publish on crossing a work quantum, under the current slot lease. */
     if (before / LUA_GC_ASSIST_BYTES == after / LUA_GC_ASSIST_BYTES) return;
+    unsigned slots = before < LUA_GC_ASSIST_BYTES
+      ? __atomic_add_fetch(&g->pacer.nursery_slots, 1, __ATOMIC_RELAXED)
+      : __atomic_load_n(&g->pacer.nursery_slots, __ATOMIC_RELAXED);
+    after -= nurserycredit(g, slots);
     spent = __atomic_load_n(&g->pacer.nursery_spent, __ATOMIC_RELAXED);
     do {
       if (spent >= after) return;
