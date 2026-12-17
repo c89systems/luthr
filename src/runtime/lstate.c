@@ -405,15 +405,27 @@ static void f_luaopen (lua_State *L, void *ud) {
 }
 
 
+/* Small fixed-size blocks let the compiler use ordinary stores for
+** these short ranges, even when the thread is only pointer-aligned. */
+l_sinline void clearstate (lua_State *L, size_t start, size_t end) {
+  while (end - start >= 64) {
+    memset(cast_charp(L) + start, 0, 64);
+    start += 64;
+  }
+  memset(cast_charp(L) + start, 0, end - start);
+}
+
+
 /*
 ** preinitialize a thread with consistent values without allocating
 ** any memory (to avoid errors)
 */
-static void preinit_thread (lua_State *L, global_State *g, int dormant, int host) {
-  /* Preserve the allocation header. Clear the mutable state as a single
-  ** range, leaving the inline call frames untouched until linked. */
-  memset(cast_charp(L) + offsetof(lua_State, allowhook), 0,
-         offsetof(lua_State, frames) - offsetof(lua_State, allowhook));
+l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant, int host) {
+  /* Preserve the allocation header. The gate has its own initializer,
+  ** and the inline frames are initialized when they are linked. */
+  clearstate(L, offsetof(lua_State, allowhook), offsetof(lua_State, stack_gate));
+  clearstate(L, offsetof(lua_State, stack_gate) + sizeof(L->stack_gate),
+             offsetof(lua_State, frames));
   G(L) = g;
   L->allowhook = 1;
   L->status = LUA_OK;
@@ -738,10 +750,10 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
 /* Complete the infallible part of construction before exposing a gate.
 ** The parent remains admitted or holds a bounded claim throughout. With
 ** no user initialization and no second allocation there is no safepoint
-** between taking the block and publishing the new stack. Mark both
-** the constructor and its caller hot so the compiler can specialize
-** the bounded case without forcing inlining on every target. */
-static __attribute__((hot)) lua_State *hostthread (lua_State *L, int bounded) {
+** between taking the block and publishing the new stack. Keep
+** one copy of the constructor for bounded and refill entries. */
+static __attribute__((hot, noinline)) lua_State *hostthread (lua_State *L,
+                                                           int bounded) {
   global_State *g = G(L);
   LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
   lua_State *thread;

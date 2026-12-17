@@ -30,6 +30,8 @@
 - Short string interning reads the bucket count directly from its shard
   and charges cached allocations on the calling stack. The collector
   prefetches upcoming object headers when marking batches of references.
+- New coroutines initialize their stack gate once. Host entries share
+  one constructor for cached and newly allocated stacks.
 - Scheduled tasks can reclaim an idle stack directly after a wait.
   Channel calls use the userdata gate directly for single-slot storage.
 - Minor collections can spread expensive sweeps across allocations
