@@ -185,6 +185,25 @@ typedef struct LuaRegistryReference {
   const lu_byte *tag;
 } LuaRegistryReference;
 
+/* Only the holder of host_permission can record or validate a read.
+** No table backing addresses survive withdrawal of a storage ticket. */
+enum { LUA_READ_ARGS = 2, LUA_READ_INPUTS = 6 };
+typedef struct LuaReadInput {
+  Table *table;  /* NULL for a capture */
+  TString *key;  /* NULL for an integer index */
+  unsigned index;  /* capture number or one-based array or hash position */
+  TValue value;
+} LuaReadInput;
+
+typedef struct LuaHostRead {
+  LClosure *closure;
+  lu_byte inputs, results, skip;
+  lu_byte parameter, destination;
+  TValue args[LUA_READ_ARGS], output[LUA_HOST_RESULTS];
+  uint64_t packed[LUA_HOST_RESULTS];
+  LuaReadInput input[LUA_READ_INPUTS];
+} LuaHostRead;
+
 typedef struct LuaPointerRead {
   uintptr_t table, key;
   const struct LuaTableWriter *writer;  /* stable for the lifetime of the VM */
@@ -812,6 +831,7 @@ typedef struct global_State {
   struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
   int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
   int task_vm_closing;  /* atomic, set before retiring VM-owned tasks */
+  LuaHostRead host_read;
 } global_State;
 
 

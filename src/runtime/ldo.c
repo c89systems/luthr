@@ -2217,6 +2217,218 @@ int luaD_resume (lua_State *L, l_uint32 calls, int nargs, int *nresults) {
 }
 
 #if !defined(HARDSTACKTESTS)
+/* A read body has no branches. Matching every input in program order
+** therefore proves the same result. Revisit mutable cells even when a
+** table's layout is unchanged: same-tag assignments can be in place. */
+l_sinline int recordable (const TValue *v) {
+  return ttisinteger(v) || (ttistable(v) && !luaC_tasktable(hvalue(v))) ||
+         (ttisshrstring(v) && strisinterned(tsvalue(v)));
+}
+
+l_sinline int sameinput (const TValue *v, const TValue *expected) {
+  return rawtt(v) == rawtt(expected) &&
+         (ttisinteger(expected) ? ivalue(v) == ivalue(expected)
+                                : gcvalue(v) == gcvalue(expected));
+}
+
+/* An argument used only as the final lookup key can vary independently
+** of the prefix. The load must feed a result directly. */
+static void findparameter (LuaHostRead *trace, const Proto *p,
+                           unsigned first, unsigned count) {
+  unsigned end = p->read_ticks;
+  trace->parameter = 0;
+  if (end < 2 || GET_OPCODE(p->code[end - 2]) != OP_GETTABLE) return;
+  Instruction load = p->code[end - 2];
+  unsigned key = GETARG_C(load);
+  unsigned dest = GETARG_A(load);
+  if (key >= p->numparams || key == GETARG_B(load) ||
+      dest - first >= count || (key != dest && key - first < count)) return;
+  for (unsigned j = 0; j < end - 2; ++j) {
+    Instruction i = p->code[j];
+    if (GETARG_A(i) == key) return;
+    switch (GET_OPCODE(i)) {
+      case OP_GETTABLE:
+        if (cast_uint(GETARG_C(i)) == key) return;
+        /* FALLTHROUGH */
+      case OP_MOVE: case OP_GETI: case OP_GETFIELD:
+        if (GETARG_B(i) == key) return;
+        break;
+      default: break;
+    }
+  }
+  trace->parameter = key + 1;
+  trace->destination = dest - first;
+}
+
+static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
+                        StkId args, int nargs) {
+  unsigned inputs = trace->inputs;
+  const TValue *key = NULL;
+  if (trace->closure != cl) return 0;
+  for (int j = 0; j < nargs; j++) {
+    if (sameinput(s2v(args + j), trace->args + j)) continue;
+    if (cast_uint(j + 1) != trace->parameter) return 0;
+    key = s2v(args + j);
+    if (!ttisshrstring(key) || !strisinterned(tsvalue(key))) return 0;
+    --inputs;
+  }
+  for (unsigned j = 0; j < inputs; j++) {
+    LuaReadInput *in = trace->input + j;
+    Table *t = in->table;
+    TValue v;
+    if (t == NULL) {
+      UpVal *uv = luaF_capturecell(cl, in->index);
+      if (luaF_localupval(L, uv) || !luaF_tryloadshared(uv, &v)) return 0;
+    }
+    else if (!luaH_checkslot(t, in->key, in->index, &v)) return 0;
+    if (!sameinput(&v, &in->value)) return 0;
+  }
+  if (key != NULL) {
+    LuaReadInput *in = trace->input + inputs;
+    TValue v;
+    int slot = luaH_probeshort(G(L), in->table, tsvalue(key), &v);
+    if (slot <= 0 || !recordable(&v)) return 0;
+    in->key = tsvalue(key);
+    in->index = cast_uint(slot);
+    in->value = v;
+    trace->args[trace->parameter - 1] = *key;
+    trace->output[trace->destination] = v;
+    trace->packed[trace->destination] = luaW_packargument(&v);
+  }
+  return 1;
+}
+
+static LuaHostRead *recordinput (LuaHostRead *trace, Table *table,
+                                 TString *key, unsigned index, TValue *v) {
+  /* Adjacent array reads can still be awaiting layout validation.
+  ** Copy only the bits until the entire body has succeeded. */
+  if (trace->inputs == LUA_READ_INPUTS) return NULL;
+  lua_assert(table == NULL || index != 0);
+  trace->input[trace->inputs++] = (LuaReadInput){table, key, index, *v};
+  return trace;
+}
+
+static LuaHostRead *startrecord (LuaHostRead *trace, StkId args, int nargs) {
+  /* Leave a sampling interval after a failed prediction. Stable inputs
+  ** can keep using a successful observation without any writes. */
+  trace->skip = 63;
+  trace->inputs = 0;
+  for (int j = 0; j < nargs; j++) {
+    if (!recordable(s2v(args + j))) return NULL;
+    trace->args[j] = *s2v(args + j);
+  }
+  return trace;
+}
+
+static void finishrecord (LuaHostRead *trace, LClosure *cl, TValue *values,
+                          unsigned first, unsigned count) {
+  for (unsigned j = 0; j < trace->inputs; ++j)
+    if (!recordable(&trace->input[j].value)) return;
+  findparameter(trace, cl->p, first, count);
+  trace->results = count;
+  for (unsigned j = 0; j < count; ++j) {
+    trace->output[j] = values[j];
+    trace->packed[j] = luaW_packargument(values + j);
+  }
+  trace->closure = cl;
+}
+
+typedef struct ReadRange {
+  const TValue *first;  /* NULL on a miss */
+  int count;
+} ReadRange;
+
+/* Keep the scratch interpreter off the validated path. A failed
+** instruction leaves the entire function for ordinary dispatch. */
+static __attribute__((noinline)) ReadRange runreads (
+    lua_State *L, LClosure *cl, StkId args, TValue *slots, LuaHostRead *trace) {
+  const Proto *p = cl->p;
+  unsigned first, count, pc;
+  for (int j = 0; j < p->numparams; ++j) slots[j] = *s2v(args + j);
+  for (pc = 0; pc < p->read_ticks; ++pc) {
+    Instruction i = p->code[pc];
+    OpCode op = GET_OPCODE(i);
+    unsigned a = GETARG_A(i);
+    TValue receiver;
+    switch (op) {
+      case OP_MOVE: slots[a] = slots[GETARG_B(i)]; break;
+      case OP_LOADK: slots[a] = p->k[GETARG_Bx(i)]; break;
+      case OP_LOADI: setivalue(slots + a, GETARG_sBx(i)); break;
+      case OP_LOADF: setfltvalue(slots + a, cast_num(GETARG_sBx(i))); break;
+      case OP_LOADFALSE: setbfvalue(slots + a); break;
+      case OP_LOADTRUE: setbtvalue(slots + a); break;
+      case OP_GETUPVAL: case OP_GETTABUP: {
+        UpVal *uv = luaF_capturecell(cl, GETARG_B(i));
+        if (luaF_localupval(L, uv)) receiver = *luaF_privateslot(L, uv);
+        else if (!luaF_tryloadshared(uv, &receiver)) goto miss;
+        if (trace)
+          trace = recordinput(trace, NULL, NULL, GETARG_B(i), &receiver);
+        if (op == OP_GETUPVAL) {
+          slots[a] = receiver;
+          break;
+        }
+        goto lookup;
+      }
+      case OP_GETI: case OP_GETTABLE: case OP_GETFIELD:
+        receiver = slots[GETARG_B(i)];
+       lookup: {
+        Table *table;
+        const TValue *key;
+        unsigned c = GETARG_C(i);
+        if (!ttistable(&receiver)) goto miss;
+        table = hvalue(&receiver);
+        if (!(luaA_tableowner(table) & LUA_OBJECT_SHARED)) goto miss;
+        key = op == OP_GETTABLE ? slots + c : NULL;
+        if (op == OP_GETI || (key != NULL && ttisinteger(key))) {
+          unsigned base = GETARG_B(i);
+          lua_Integer index = key == NULL ? c : ivalue(key);
+          uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+          Value *array = luaH_readarray(table);
+          if (array == NULL || (layout & (1 | LUA_TABLE_INTEGER_ARRAY))) goto miss;
+          /* Retain one image across adjacent constant-index reads. Stop
+          ** when a destination overwrites the receiver. The verified body
+          ** ends in a return, so every read has a successor. */
+          for (;;) {
+            if (!luaH_probeindex(G(L), array, layout, index, slots + a))
+              goto miss;
+            if (trace)
+              trace = recordinput(trace, table, NULL, cast_uint(index), slots + a);
+            if (a == base) break;
+            i = p->code[pc + 1];
+            if (GET_OPCODE(i) != OP_GETI || GETARG_B(i) != base) break;
+            ++pc;
+            a = GETARG_A(i);
+            index = GETARG_C(i);
+          }
+          if (!luaH_samelayout(table, layout)) goto miss;
+        }
+        else {
+          int slot;
+          TString *name;
+          if (key == NULL) key = p->k + c;
+          if (!ttisshrstring(key) || !strisinterned(tsvalue(key))) goto miss;
+          name = tsvalue(key);  /* the destination can replace the key */
+          slot = luaH_probeshort(G(L), table, name, slots + a);
+          if (!slot) goto miss;
+          if (trace)
+            trace = slot < 0 ? NULL : recordinput(trace, table, name,
+                                                 cast_uint(slot), slots + a);
+        }
+        break;
+      }
+      case OP_RETURN: case OP_RETURN0: case OP_RETURN1:
+        first = a;
+        count = op == OP_RETURN ? GETARG_B(i) - 1 : op == OP_RETURN1;
+        if (trace && count <= LUA_HOST_RESULTS && count != 0)
+          finishrecord(trace, cl, slots + first, first, count);
+        return (ReadRange){count ? slots + first : slots, cast_int(count)};
+      default: goto miss;
+    }
+  }
+ miss:
+  return (ReadRange){NULL, 0};
+}
+
 /* A storage ticket or an admitted Lua frame retains sampled values.
 ** Until commit, a guard failure leaves the stack and hook budget intact.
 ** Only the host path needs base-frame checks and result publication. */
@@ -2226,8 +2438,11 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   LClosure *cl;
   const Proto *p;
   TValue slots[LUA_SCALAR_REGISTERS];
-  unsigned ticks, count, first, pc;
+  unsigned ticks;
+  int count;
   int mask;
+  LuaHostRead *trace = NULL;
+  const TValue *output;
   if (frame == NULL) {
     if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
         L->openupval != NULL || L->tbclist.p != L->stack.p ||
@@ -2265,75 +2480,29 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     api_checkpop(L, nargs + 1);
     api_checkresults(L, nargs, wanted);
   }
-  for (int j = 0; j < nargs; ++j) slots[j] = *s2v(func + 1 + j);
-  for (pc = 0; pc < ticks; ++pc) {
-    Instruction i = p->code[pc];
-    OpCode op = GET_OPCODE(i);
-    unsigned a = GETARG_A(i);
-    TValue receiver;
-    switch (op) {
-      case OP_MOVE: slots[a] = slots[GETARG_B(i)]; break;
-      case OP_LOADK: slots[a] = p->k[GETARG_Bx(i)]; break;
-      case OP_LOADI: setivalue(slots + a, GETARG_sBx(i)); break;
-      case OP_LOADF: setfltvalue(slots + a, cast_num(GETARG_sBx(i))); break;
-      case OP_LOADFALSE: setbfvalue(slots + a); break;
-      case OP_LOADTRUE: setbtvalue(slots + a); break;
-      case OP_GETUPVAL: case OP_GETTABUP: {
-        UpVal *uv = luaF_capturecell(cl, GETARG_B(i));
-        if (luaF_localupval(L, uv)) receiver = *luaF_privateslot(L, uv);
-        else if (!luaF_tryloadshared(uv, &receiver)) return 0;
-        if (op == OP_GETUPVAL) {
-          slots[a] = receiver;
-          break;
-        }
-        goto lookup;
-      }
-      case OP_GETI: case OP_GETTABLE: case OP_GETFIELD:
-        receiver = slots[GETARG_B(i)];
-       lookup: {
-        Table *table;
-        const TValue *key;
-        unsigned c = GETARG_C(i);
-        if (!ttistable(&receiver)) return 0;
-        table = hvalue(&receiver);
-        if (!(luaA_tableowner(table) & LUA_OBJECT_SHARED)) return 0;
-        key = op == OP_GETTABLE ? slots + c : NULL;
-        if (op == OP_GETI || (key != NULL && ttisinteger(key))) {
-          unsigned base = GETARG_B(i);
-          lua_Integer index = key == NULL ? c : ivalue(key);
-          uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-          Value *array = luaH_readarray(table);
-          if (array == NULL || (layout & (1 | LUA_TABLE_INTEGER_ARRAY))) return 0;
-          /* Retain one image across adjacent constant-index reads. Stop
-          ** when a destination overwrites the receiver. The verified body
-          ** ends in a return, so every read has a successor. */
-          for (;;) {
-            if (!luaH_probeindex(G(L), array, layout, index, slots + a))
-              return 0;
-            if (a == base) break;
-            i = p->code[pc + 1];
-            if (GET_OPCODE(i) != OP_GETI || GETARG_B(i) != base) break;
-            ++pc;
-            a = GETARG_A(i);
-            index = GETARG_C(i);
-          }
-          if (!luaH_samelayout(table, layout)) return 0;
-        }
-        else {
-          if (key == NULL) key = p->k + c;
-          if (!ttisshrstring(key) || !strisinterned(tsvalue(key)) ||
-              !luaH_probeshort(G(L), table, tsvalue(key), slots + a)) return 0;
-        }
-        break;
-      }
-      case OP_RETURN: case OP_RETURN0: case OP_RETURN1:
-        first = a;
-        count = op == OP_RETURN ? GETARG_B(i) - 1 : op == OP_RETURN1;
+  if (L->host_cache && nargs <= LUA_READ_ARGS) {
+    trace = &G(L)->host_read;
+    if (trace->closure != NULL) {
+      if (matchinputs(L, trace, cl, func + 1, nargs)) {
+        count = cast_int(trace->results);
+        output = trace->output;
         goto commit;
-      default: return 0;
+      }
+      trace->closure = NULL;
     }
+    if (trace->skip != 0) {
+      trace->skip--;
+      trace = NULL;
+    }
+    else trace = startrecord(trace, func + 1, nargs);
   }
-  return 0;
+  {
+    ReadRange range = runreads(L, cl, func + 1, slots, trace);
+    if (range.first == NULL) return 0;
+    count = range.count;
+    output = range.first;
+    trace = NULL;
+  }
  commit:
   if (gethookmask(L) != mask) return 0;
   if (mask != 0) {
@@ -2344,10 +2513,18 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     L->hookcount = old - ticks;
   }
   if (frame == NULL) luaX_invalidatearguments(&L->stack_gate);
-  int results = wanted == LUA_MULTRET ? cast_int(count) : wanted;
-  for (int j = 0; j < results; ++j) {
-    if (cast_uint(j) < count) { setobj2s(L, func + j, slots + first + j); }
-    else setnilvalue2s(func + j);
+  int results = wanted == LUA_MULTRET ? count : wanted;
+  if (trace != NULL && results == count) {
+    lua_assert(count == 1 || count == 2);
+    setobj2s(L, func, output);
+    if (count == 2) setobj2s(L, func + 1, output + 1);
+  }
+  else {
+    trace = NULL;
+    for (int j = 0; j < results; ++j) {
+      if (j < count) { setobj2s(L, func + j, output + j); }
+      else setnilvalue2s(func + j);
+    }
   }
   L->top.p = func + results;
   L->poll_remaining -= ticks;
@@ -2362,10 +2539,18 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   if (resumed != NULL) {
     L->nCcalls = 1;
     *resumed = cast_int(L->top.p - L->ci->func.p) - 1;
-    if (L->host_cache) luaE_returnhostcache(L);
   }
   else adjustresults(L, wanted);
-  luaW_publishresults(L, results);
+  if (trace == NULL) luaW_publishresults(L, results);
+  else {
+    _Static_assert(LUA_HOST_RESULTS == 2, "one or two cached results");
+    __atomic_store_n(&L->stack_gate.results[0], trace->packed[count - 1],
+                     __ATOMIC_RELEASE);
+    if (count == 2)
+      __atomic_store_n(&L->stack_gate.results[1], trace->packed[0],
+                       __ATOMIC_RELEASE);
+  }
+  if (resumed != NULL && L->host_cache) luaE_returnhostcache(L);
   return 1;
 }
 

@@ -449,7 +449,44 @@ LUAI_FUNC int luaH_tryclaimpart (lua_State *, Table *, LuaHashPart *,
 LUAI_FUNC void luaH_openpart (Table *, LuaHashPart *, LuaPartNotice *);
 LUAI_FUNC void luaH_notifypart (lua_State *, const LuaPartNotice *);
 LUAI_FUNC int luaH_absentshort (Table *, TString *);
+/* A positive result is a one-based flat slot. Other hits return -1
+** and zero means the lookup needs ordinary dispatch. */
 LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);
+
+/* The value tag orders insertion into a tombstone. The caller retains
+** this flat image and validates its layout after sampling the payload. */
+l_sinline int luaH_readflatnode (const Node *node, TString *key, TValue *v) {
+  if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) != ctb(LUA_VSHRSTR))
+    return 0;
+  v->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
+  if (isempty(v) ||
+      __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) != obj2gco(key))
+    return 0;
+  __atomic_load(&node->u.value_, &v->value_, __ATOMIC_ACQUIRE);
+  return 1;
+}
+
+/* A prediction is an index, never a borrowed address. Recheck the
+** current size, key and value even after a successful prediction. */
+l_sinline int luaH_checkslot (Table *table, TString *key, unsigned index,
+                             TValue *v) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if (layout & (1 | LUA_TABLE_SPLIT_VALUES)) return 0;
+  if (key != NULL) {
+    const Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    if ((cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
+        index > twoto(nodes->u.lsize) ||
+        !luaH_readflatnode(nodes + (index - 1), key, v)) return 0;
+  }
+  else {
+    Value *array = luaH_readarray(table);
+    if (!array || (layout & LUA_TABLE_INTEGER_ARRAY) ||
+        index > arraycapacity(array)) return 0;
+    v->tt_ = __atomic_load_n(arraytag(array, index - 1), __ATOMIC_ACQUIRE);
+    __atomic_load(array - index, &v->value_, __ATOMIC_ACQUIRE);
+  }
+  return luaH_samelayout(table, layout);
+}
 
 /* The host borrower has exclusive use of this hint. The storage ticket
 ** retains a matching registry and its blocks through the read. Array

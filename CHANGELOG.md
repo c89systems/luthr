@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Repeated host calls to short read-only Lua functions can reuse results
+  after checking the arguments, captures and table entries against live
+  values. The checks follow the coroutine across host thread handoffs.
 - The VM can execute verified read-only functions in nested and tail calls
   under the caller's existing admission. Successful coroutine resumes can
   publish the top two results for direct C API queries.

@@ -553,6 +553,191 @@ static void check_read_frames(lua_State *L) {
   lua_pop(L, 2);
 }
 
+static void read_pair(lua_State *co, int ref, const char *key, int number,
+                      const char *text, int wanted) {
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_pushstring(co, key);
+  require(lua_pcall(co, 1, wanted, 0) == LUA_OK);
+  require(lua_gettop(co) == (wanted == LUA_MULTRET ? 2 : wanted));
+  if (wanted != 0) {
+    int first = wanted == LUA_MULTRET ? -2 : -wanted;
+    require(lua_isinteger(co, first) && lua_tointeger(co, first) == number);
+    if (first < -1)
+      require(!strcmp(lua_tostring(co, first + 1), text));
+  }
+  if (wanted > 2)
+    require(lua_isnil(co, -1));
+  lua_settop(co, 0);
+}
+
+static void *read_after_handoff(void *arg) {
+  lua_State *co = arg;
+  int ref = (int)lua_tointeger(co, 1);
+  lua_pop(co, 1);
+  read_pair(co, ref, "one", 17, "red", 2);
+  return NULL;
+}
+
+static void check_repeated_reads(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaL_dostring(
+              L, "local row = {17, one='red', two='blue'}\n"
+                 "local function read(k) return row[1],row[k] end\n"
+                 "local function edit(step)\n"
+                 " if step==1 then row[1]=23; row.one='green'\n"
+                 " elseif step==2 then\n"
+                 "  for i=2,1024 do row[i]=i; row['x'..i]=i end\n"
+                 "  row.one='blue'\n"
+                 " elseif step==3 then row={29,one='gold'}\n"
+                 " else row.one=nil; setmetatable(row,{__index=function()\n"
+                 "  error('gone',0) end}) end\n"
+                 "end\n"
+                 "return read,edit") == LUA_OK);
+  int edit = luaL_ref(L, LUA_REGISTRYINDEX);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_State *co = lua_newthread(L);
+  const char *colors[] = {"red", "green", "blue", "gold"};
+  int values[] = {17, 23, 23, 29};
+  for (int step = 0; step < 4; ++step) {
+    for (int i = 0; i < 96; ++i)
+      read_pair(co, ref, "one", values[step], colors[step],
+                (int[]){2, 1, LUA_MULTRET, 0, 3}[i % 5]);
+    if (step == 0) {
+      unsigned ordinary = 0;
+      for (int full = 1; full >= 0; --full) {
+        events = 0;
+        lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                    11);
+        for (int i = 0; i < 96; ++i)
+          read_pair(co, ref, "one", 17, "red", 2);
+        if (full)
+          ordinary = events;
+        else
+          require(events && events == ordinary);
+      }
+      lua_sethook(co, NULL, 0, 0);
+      pthread_t worker;
+      lua_pushinteger(co, ref);
+      require(!pthread_create(&worker, NULL, read_after_handoff, co));
+      require(!pthread_join(worker, NULL));
+      for (int i = 0; i < 96; ++i) {
+        read_pair(co, ref, "two", 17, "blue", LUA_MULTRET);
+        read_pair(co, ref, "one", 17, "red", 2);
+      }
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, edit);
+    lua_pushinteger(L, step + 1);
+    require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  }
+  lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+  lua_pushliteral(co, "one");
+  require(lua_pcall(co, 1, 2, 0) == LUA_ERRRUN);
+  require(!strcmp(lua_tostring(co, -1), "gone"));
+  lua_pop(co, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  luaL_unref(L, LUA_REGISTRYINDEX, edit);
+
+  /* The result of GETTABLE can replace the temporary holding its key. */
+  require(luaL_dostring(L, "return function(t) return t[t.key] end,"
+                           "{key='one',one=42,two=43}") == LUA_OK);
+  int table = luaL_ref(L, LUA_REGISTRYINDEX);
+  ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 192; ++i) {
+    lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+    lua_rawgeti(co, LUA_REGISTRYINDEX, table);
+    if (i == 96) {
+      lua_pushliteral(co, "two");
+      lua_setfield(co, -2, "key");
+    }
+    require(lua_pcall(co, 1, 1, 0) == LUA_OK);
+    require(lua_tointeger(co, -1) == (i < 96 ? 42 : 43));
+    lua_pop(co, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, table);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+
+  /* The first result depends on the same key as the second one. */
+  require(luaL_dostring(L,
+                        "local a,b={x=1,y=2},{x='red',y='blue'}\n"
+                        "return function(k) return a[k],b[k] end") == LUA_OK);
+  ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 96; ++i) {
+    read_pair(co, ref, "x", 1, "red", 2);
+    read_pair(co, ref, "y", 2, "blue", 2);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+
+  /* A retained lookup must not keep an otherwise dead table alive. */
+  lua_gc(L, LUA_GCSTOP);
+  require(
+      luaL_dostring(L, "local v={}; local weak=setmetatable({v},{__mode='v'})\n"
+                       "return function() return weak[1] end") == LUA_OK);
+  ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 96; ++i) {
+    lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+    require(lua_pcall(co, 0, 1, 0) == LUA_OK && lua_istable(co, -1));
+    lua_pop(co, 1);
+  }
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+  require(lua_pcall(co, 0, 1, 0) == LUA_OK && lua_isnil(co, -1));
+  lua_pop(co, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_pop(L, 1);
+}
+
+struct updates {
+  lua_State *L;
+  int ref, ready;
+};
+
+static void *publish_rows(void *arg) {
+  struct updates *run = arg;
+  lua_State *L = run->L;
+  while (!__atomic_load_n(&run->ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  for (int i = 1; i <= 256; i++) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, run->ref);
+    lua_pushinteger(L, i);
+    require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+    if (i % 64 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+  }
+  return NULL;
+}
+
+static void check_parallel_reads(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaL_dostring(
+              L,
+              "local t={row={0, value=1}}\n"
+              "local function read() local r=t.row; return r[1],r.value end\n"
+              "return read, function(i) t.row={i, value=i+1} end") == LUA_OK);
+  struct updates run = {L, luaL_ref(L, LUA_REGISTRYINDEX), 0};
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_State *co = lua_newthread(L);
+  pthread_t writer;
+  require(!pthread_create(&writer, NULL, publish_rows, &run));
+  for (int i = 0; i < 4096; ++i) {
+    if (i == 128)
+      __atomic_store_n(&run.ready, 1, __ATOMIC_RELEASE);
+    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+    require(lua_pcall(co, 0, 2, 0) == LUA_OK);
+    lua_Integer n = lua_tointeger(co, -2);
+    require(n >= 0 && n <= 256 && lua_tointeger(co, -1) == n + 1);
+    lua_pop(co, 2);
+  }
+  require(!pthread_join(writer, NULL));
+  lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+  require(lua_pcall(co, 0, 2, 0) == LUA_OK);
+  require(lua_tointeger(co, -2) == 256 && lua_tointeger(co, -1) == 257);
+  lua_pop(co, 2);
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
+}
+
 static void check_reads(lua_State *L) {
   require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
                            "return function(k)\n"
@@ -817,6 +1002,8 @@ int main(int argc, char **argv) {
   check_refill_failure();
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  check_repeated_reads(L);
+  check_parallel_reads(L);
   check_reference_changes(L);
   check_reference_handoff(L);
   check_storage(L);

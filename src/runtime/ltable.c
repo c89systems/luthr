@@ -6441,16 +6441,9 @@ l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *
   for (step = 0; step < 4; ++step) {
     const Node *node = nodes + index;
     int next;
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
-      value->tt_ = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
-      if (!isempty(value)) {
-        if (__atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) == obj2gco(key)) {
-          __atomic_load(&node->u.value_, &value->value_, __ATOMIC_ACQUIRE);
-          return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
-                                  layout);
-        }
-      }
-    }
+    if (luaH_readflatnode(node, key, value))
+      return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
+                              layout) ? cast_int(index + 1) : 0;
     next = __atomic_load_n(&node->u.next, __ATOMIC_RELAXED);
     if (next == 0) break;
     index += cast_uint(next);
@@ -6490,7 +6483,8 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
   uint64_t revision = 0;
   lu_byte tag;
   LuaRecordShape keys = luaH_recordshape(nodes);
-  if (keys != 0) return readplainrecord(g, table, keys, key, value, &tag, layout);
+  if (keys != 0)
+    return readplainrecord(g, table, keys, key, value, &tag, layout) ? -1 : 0;
   if (layout & 1) return 0;
   dir = luaH_hashdir(nodes);
   if (dir != NULL) {
@@ -6503,7 +6497,7 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
     return readflatshort(table, nodes, key, layout, value);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, value, &tag, layout, part, revision,
-                          part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag);
+                          part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag) ? -1 : 0;
 }
 
 /* A userdata metatable often serves as its own __index table. Validate both

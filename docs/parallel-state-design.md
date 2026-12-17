@@ -49,8 +49,24 @@ For a direct host read, a storage ticket retains the array. A miss or layout
 change discards the scratch values and restarts ordinary execution with
 the original stack and hook count.
 
-The stack borrowing the VM's host cache can remember the location of
-one integer registry reference. Under a storage ticket, `lua_rawgeti`
+The stack borrowing the VM's host cache can remember one completed
+straight-line read. To reuse its results, the reader matches the closure
+and arguments, then reads each capture and table entry again in program
+order. If an argument serves only as the key of a final lookup that
+feeds a result directly, the reader can accept a different short string
+and perform that lookup with the new key after validating the prefix.
+A table prediction holds an index into the array or flat hash,
+never a pointer into its storage. The reader checks the current layout,
+bounds, hash key, value type and payload. A mismatch discards the
+prediction and delays the next recording attempt. The usual poll and
+hook limits apply even on a match.
+
+The observation belongs to the VM and follows the host cache across
+stack handoffs. It adds no GC roots. The collector clears it while the
+world is stopped at the end of tracing, before sweep can reuse addresses.
+
+The borrower can also remember the location of one integer registry
+reference. Under a storage ticket, `lua_rawgeti`
 checks the registry binding, table layout and block version before
 following the cached pointers. It reads the tag and payload on every
 lookup and verifies that the partition stayed stable. This lets a host

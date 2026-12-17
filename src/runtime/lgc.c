@@ -3554,6 +3554,12 @@ void luaC_finishtrace (lua_State *L) {
   unsigned finish = g->trace_plan.finish;
   l_mem marked = g->trace_plan.base_marked;
   lua_assert(L->world_depth != 0 && luaC_tracing(L));
+  /* The host read observations are weak. Expire them at the stopped
+  ** cutoff, before sweep can recycle any sampled object. */
+  if (g->host_read.closure != NULL) {
+    g->host_read.closure = NULL;
+    g->host_read.skip = 0;
+  }
   luaS_clearcache(g);
   /* A previous cycle's callbacks may still be running. Publish this cohort
   ** only after its reachability and weak decisions are complete. */

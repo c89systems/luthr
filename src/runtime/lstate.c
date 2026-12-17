@@ -1009,6 +1009,8 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->host_permission = NULL;
   memset(g->host_registry, 0, sizeof(g->host_registry));
   g->host_reference.key = 0;
+  g->host_read.closure = NULL;
+  g->host_read.skip = 0;
   g->host_strings = NULL;
   g->slot_caches = NULL;
   g->warnf = NULL;
