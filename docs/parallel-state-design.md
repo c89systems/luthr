@@ -148,11 +148,19 @@ count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
 
-The object gate serializes entry to a channel. A buffered operation that
-can finish immediately needs only that gate when no call has released it
-to wait. A waiter sets a flag before releasing the gate. While the flag
-is set, new operations also take the transport mutex. Only a holder of
-both locks can clear the flag after the last outstanding call retires.
+Channels with multiple buffer slots can transfer a scalar by claiming the
+userdata's even version and making it odd. The transfer requires a free
+object gate and no outstanding wait lease. It only changes a scalar slot,
+the ring indices and the caller's stack. Publishing the next even version
+releases the buffer. A failed probe leaves the message and stack untouched.
+
+An ordinary shared writer takes the object gate first, then claims the
+same version on multi-slot userdata. This closes admission while it waits
+for an in-flight scalar transfer to finish. A scanner can defer instead.
+Transfers that need GC barriers, a wakeup or a wait use ordinary access.
+A waiter sets the lease flag before releasing the gate. While the flag is
+set, new operations also take the transport mutex. Only a holder of both
+locks can clear the flag after the last outstanding call retires.
 Rendezvous, close and finalization always take the mutex on a live channel.
 
 Scheduled channel senders and receivers wait in separate FIFO queues.

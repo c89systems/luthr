@@ -2,6 +2,44 @@ local spawn, channel = coroutine.spawn, coroutine.channel
 local workers, rounds = 12, 96
 local done = channel()
 
+-- A scalar transfer and an ordinary userdata writer share the same slots.
+-- Only the first position can be replaced. The other positions must
+-- retain their values and the ring must still drain after close.
+do
+    local q, start, finished = channel(3), channel(), channel()
+    local record = {marker = 17}
+    spawn(function()
+        start:send(true)
+        for i = 1, rounds * 8 do
+            assert(debug.setuservalue(q, record, 1) == q)
+            local v, present = debug.getuservalue(q, 1)
+            assert(present and (v == nil or v == record or math.type(v) == "integer"))
+            if i % rounds == 0 then collectgarbage("step") end
+        end
+        finished:send(true)
+    end)
+    assert(start:recv())
+    for i = 1, rounds * 8 do
+        q:send(i)
+        q:send(false)
+        q:send(-i)
+        local v, more = q:recv()
+        assert(more and (v == i or (v == record and v.marker == 17)))
+        assert(q:recv() == false and q:recv() == -i)
+    end
+    assert(finished:recv())
+    q:send(1)
+    assert(debug.setuservalue(q, record, 1) == q)
+    q:send(nil)
+    q:send(3)
+    q:close()
+    assert(q:recv() == record)
+    local v, more = q:recv()
+    assert(v == nil and more and q:recv() == 3)
+    v, more = q:recv()
+    assert(v == nil and not more)
+end
+
 -- Wrap a partially drained buffer at a non-power-of-two capacity.
 -- Cross the full and empty boundaries with a peer, then reuse the buffer
 -- after the peer has returned. A nil message must survive both handoffs.

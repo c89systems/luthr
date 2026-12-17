@@ -25,14 +25,30 @@ static LuaObjectLock *objectlock (GCObject *object) {
   }
 }
 
-enum { VERSION_ENTER_LOCAL, VERSION_ENTER_SHARED, VERSION_LEAVE };
+enum { VERSION_ENTER_LOCAL, VERSION_ENTER_SHARED, VERSION_TRY, VERSION_LEAVE };
 enum { ACCESS_OWNED = 1, ACCESS_BORROWED };
 
-l_sinline void version (GCObject *object, LuaObjectLock *lock, int transition) {
+static int claimvalues (uint64_t *sequence, int drain) {
+  /* Holding the gate closes admission to new scalar transfers. A
+  ** transfer that already sampled the free gate can still win the
+  ** sequence. It never waits, calls Lua or takes another lock. Only
+  ** ordinary owners drain it. Scanners must be able to defer. */
+  while (__atomic_fetch_or(sequence, 1, __ATOMIC_ACQ_REL) & 1) {
+    if (!drain) return 0;
+    do { lua_spinpause(); }
+    while (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) & 1);
+  }
+  return 1;
+}
+
+l_sinline int version (GCObject *object, LuaObjectLock *lock, int transition) {
   if (object != NULL && lock == objectlock(object)) {
     uint64_t *sequence = luaA_sequence(object);
     if (sequence != NULL) {
-      if (transition == VERSION_ENTER_SHARED && object->tt == LUA_VTABLE) {
+      int shared = transition == VERSION_ENTER_SHARED || transition == VERSION_TRY;
+      if (shared && object->tt == LUA_VUSERDATA && gco2u(object)->nuvalue > 1)
+        return claimvalues(sequence, transition != VERSION_TRY);
+      if (shared && object->tt == LUA_VTABLE) {
         /* Preserve a first writer's advertisement if it published before
         ** our layout admission closed. The drain uses the resulting flag. */
         __atomic_fetch_or(sequence, 1, __ATOMIC_RELEASE);
@@ -45,9 +61,11 @@ l_sinline void version (GCObject *object, LuaObjectLock *lock, int transition) {
       }
     }
   }
+  return 1;
 }
 
-static int tryaccess (lua_State *, LuaObjectLock *, GCObject *);
+static int tryaccess (lua_State *, LuaObjectLock *, GCObject *, int);
+static void unlockwatched (lua_State *, LuaObjectLock *);
 
 static int mutatoraccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
   if (object != NULL && lock == objectlock(object) && luaA_local(L, object)) {
@@ -60,7 +78,7 @@ static int mutatoraccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
     version(object, lock, VERSION_ENTER_LOCAL);
     return ACCESS_OWNED;
   }
-  return tryaccess(L, lock, object);
+  return tryaccess(L, lock, object, VERSION_ENTER_SHARED);
 }
 
 static int tryownership (LuaObjectLock *lock, uintptr_t token) {
@@ -75,14 +93,19 @@ static int tryownership (LuaObjectLock *lock, uintptr_t token) {
   return 0;
 }
 
-static int tryaccess (lua_State *L, LuaObjectLock *lock, GCObject *object) {
+static int tryaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
+                      int transition) {
   int held = tryownership(lock, cast(uintptr_t, luaX_token(L)));
-  if (held == ACCESS_OWNED) version(object, lock, VERSION_ENTER_SHARED);
+  if (held != ACCESS_OWNED) return held;
+  if (!version(object, lock, transition)) {
+    unlockwatched(L, lock);
+    return 0;
+  }
   return held;
 }
 
 int luaA_tryscan (lua_State *L, GCObject *object) {
-  int reservation = tryaccess(L, objectlock(object), object);
+  int reservation = tryaccess(L, objectlock(object), object, VERSION_TRY);
   if (reservation == ACCESS_OWNED && object->tt == LUA_VTABLE &&
       !luaH_quiescewriters(L, gco2t(object), 0)) {
     luaA_endscan(L, object, reservation);
@@ -134,7 +157,8 @@ static void beginaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
       if (l_unlikely(L->resume_with_parent)) luaX_releaseparent(L);
       luaX_checksync(pthread_mutex_lock(&world->mutex));
       luaA_watchlock(lock);
-      if (luaW_stopped(world) || !(scope->held = tryaccess(L, lock, object))) {
+      if (luaW_stopped(world) ||
+          !(scope->held = tryaccess(L, lock, object, VERSION_ENTER_SHARED))) {
         /* Never acquire an unrelated object behind metadata ownership. */
         lua_assert(!luaW_ownsheap(L));
         lua_assert(luaW_active(L->admission) != 0);
@@ -145,7 +169,7 @@ static void beginaccess (lua_State *L, LuaObjectLock *lock, GCObject *object,
         for (;;) {
           luaW_waitresume(L);
           luaA_watchlock(lock);
-          scope->held = tryaccess(L, lock, object);
+          scope->held = tryaccess(L, lock, object, VERSION_ENTER_SHARED);
           if (scope->held) break;
           luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
         }

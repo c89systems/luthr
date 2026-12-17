@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Buffered channels with multiple slots can transfer scalar values under
+  the userdata version counter when no call has released the gate to wait.
 - On x86_64 Linux, hot integer `while` loops can run in native registers
   with guarded reads of captured variables and Lua floor division.
 - Single-mutator VMs can space out collections when a small heap repeatedly

@@ -338,13 +338,18 @@ static void consume (lua_State *L, Pipe *pipe, TValue *chunk) {
   wakespace(L, pipe);
 }
 
-static void storechunk (lua_State *L, Udata *owner, Pipe *pipe,
-                        const TValue *chunk) {
+static TValue *tailslot (Udata *owner, Pipe *pipe) {
   /* Both terms are below capacity, which is bounded by SHRT_MAX. */
   unsigned slot = pipe->head + pipe->count;
   if (slot >= pipe->capacity) slot -= pipe->capacity;
-  luaC_prewrite(L, &owner->uv[slot].uv, chunk);
-  luaA_store(L, &owner->uv[slot].uv, chunk);
+  return &owner->uv[slot].uv;
+}
+
+static void storechunk (lua_State *L, Udata *owner, Pipe *pipe,
+                        const TValue *chunk) {
+  TValue *slot = tailslot(owner, pipe);
+  luaC_prewrite(L, slot, chunk);
+  luaA_store(L, slot, chunk);
   luaC_barrier(L, owner, chunk);
   pipe->count++;
   wakedata(L, pipe);
@@ -519,6 +524,51 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   return n;
 }
 
+static void pushreceipt (lua_State *L, const TValue *chunk) {
+  setobj2s(L, L->top.p, chunk);
+  L->top.p++;
+  setbtvalue(s2v(L->top.p));
+  L->top.p++;
+}
+
+/* Multi-slot userdata writers claim the same odd sequence in tryaccess.
+** A direct writer must finish without waiting or touching collector edges.
+** The transport is private to the writer only while no wait lease exists.
+** An unsuccessful probe leaves both the channel and Lua stack unchanged. */
+static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
+  int n = -1;
+  uint64_t before = __atomic_load_n(&owner->sequence, __ATOMIC_RELAXED);
+  if ((before & 1) || __atomic_load_n(&owner->access.word, __ATOMIC_ACQUIRE) ||
+      !__atomic_compare_exchange_n(&owner->sequence, &before, before + 1, 0,
+          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return -1;
+  Pipe *pipe = checkedpipe(L, owner);
+  if (pipe != NULL && pipe->ready && !pipe->leased && pipe->values &&
+      !pipe->rendezvous) {
+    lua_assert(pipe->calls == 0);
+    if (sending && !pipe->closed && pipe->count < pipe->capacity) {
+      TValue *slot = tailslot(owner, pipe);
+      if (!iscollectable(slot)) {
+        luaA_store(L, slot, s2v(func + 2));
+        pipe->count++;
+        n = 0;
+      }
+    }
+    else if (!sending && pipe->count != 0) {
+      TValue *chunk = &owner->uv[pipe->head].uv;
+      if (!iscollectable(chunk)) {
+        pushreceipt(L, chunk);
+        __atomic_store_n(&chunk->tt_, LUA_VNIL, __ATOMIC_RELEASE);
+        if (++pipe->head == pipe->capacity) pipe->head = 0;
+        pipe->count--;
+        n = 2;
+      }
+    }
+  }
+  __atomic_store_n(&owner->sequence, before + 2, __ATOMIC_RELEASE);
+  return n;
+}
+
 /* Use the caller's admission for scalar sends and channel reads. A miss
 ** before admission returns -1. After admission the call runs exactly once,
 ** transferring the reservation to channelbody if it needs to wait. */
@@ -531,6 +581,8 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   owner = uvalue(s2v(func + 1));
   if (owner->nuvalue == 0 || owner->len != pipesize(1)) return -1;
   luaC_tracepointer(L, obj2gco(owner));
+  if (owner->nuvalue > 1 && (n = trybuffer(L, func, owner, sending)) >= 0)
+    return n;
   held = luaA_tryscan(L, obj2gco(owner));
   if (!held) {
     luaSC_writeconflict(L, owner);
@@ -554,10 +606,7 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       n = 0;
     else if (!sending && pipe->count != 0) {
       TValue *chunk = &owner->uv[pipe->head].uv;
-      setobj2s(L, L->top.p, chunk);
-      L->top.p++;
-      setbtvalue(s2v(L->top.p));
-      L->top.p++;
+      pushreceipt(L, chunk);
       consume(L, pipe, chunk);
       n = 2;
     }
