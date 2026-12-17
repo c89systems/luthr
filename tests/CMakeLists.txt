@@ -63,6 +63,9 @@ foreach(collector IN ITEMS incremental generational)
   add_test(NAME native_sdk_stack_${collector} COMMAND native_sdk_test ${collector})
   set_tests_properties(native_sdk_stack_${collector}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
+  add_test(NAME native_sdk_pages_${collector} COMMAND native_sdk_test ${collector} pages)
+  set_tests_properties(native_sdk_pages_${collector}
+    PROPERTIES LABELS "smoke;unit;runtime;memcheck" TIMEOUT 10)
 endforeach()
 
 luthr_test_program(public_tasks_shared public_tasks_test.c)
@@ -1590,7 +1593,7 @@ set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_callback public_tasks_callback_admission public_tasks_callback_automatic public_tasks_callback_yield public_tasks_callback_handoff public_tasks_callback_shared public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)
-add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared
+add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared native_sdk_test
   sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
 if(LUTHR_PERFORMANCE_GATE)

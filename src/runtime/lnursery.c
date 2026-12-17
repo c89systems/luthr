@@ -227,6 +227,12 @@ static void charge (lua_State *L, size_t bytes) {
   }
 }
 
+/* The page allocator has already accounted for these private bytes. */
+l_sinline void chargepage (lua_State *L, size_t bytes) {
+  charge(L, bytes);
+  L->task_owner->heap.live_bytes += bytes;
+}
+
 unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
                                LuaTableRun *run) {
   size_t bytes;
@@ -235,8 +241,7 @@ unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
   count = luaM_trytasktablerun(L, size, count, run);
   if (count == 0) return 0;
   bytes = size * count;
-  charge(L, bytes);
-  L->task_owner->heap.live_bytes += bytes;
+  chargepage(L, bytes);
   return count;
 }
 
@@ -252,39 +257,65 @@ GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
   luaC_initmark(object, luaC_newmark(G(L)));
   gco2ts(object)->extra = LSTR_TASK | LSTR_TASKPAGE;
   L->task_string = gco2ts(object);
-  charge(L, size);
-  L->task_owner->heap.live_bytes += size;
+  chargepage(L, size);
   return object;
 }
 
+/* Tables live in the page bitmap. Userdata also need the linked sweep
+** for finalization and publication, even in a table size class. */
+GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
+  GCObject *object;
+  if (L->task_owner == NULL || !nurseryopen(L) || !taskspace(L, size) ||
+      (refill && luaW_iscollector(L))) return NULL;
+  object = luaM_trytasktable(L, size, refill);
+  if (object == NULL) return NULL;
+  luaC_initmark(object, LUA_TASK_PAGE_MARK);
+  object->tt = LUA_VTABLE;
+  object->next = NULL;
+  gco2t(object)->gcstate = LUA_TASK_PAGE_STATE;
+  chargepage(L, size);
+  return object;
+}
+
+GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill) {
+  GCObject *object;
+  if (size > LUA_ALLOC_USERDATA_MAX || L->task_owner == NULL ||
+      !nurseryopen(L) || !taskspace(L, size) ||
+      (refill && luaW_iscollector(L))) return NULL;
+  object = luaM_trytaskuserdata(L, size, refill);
+  if (object == NULL) return NULL;
+  object->tt = LUA_VUSERDATA;
+  object->next = NULL;
+  luaC_initmark(object, luaC_newmark(G(L)));
+  gco2u(object)->task_flags = TASK_UDATA;
+  luaC_allocnext(object) = L->task_objects;
+  L->task_objects = object;
+  chargepage(L, size);
+  return object;
+}
+
+/* Objects allocated outside private pages require individual retirement. */
 int luaC_taskallocate (lua_State *L, GCObject *o, size_t bytes) {
-  int table = o->tt == LUA_VTABLE;
-  LuaAllocPage *allocation = luaMP_page(cast(LuaAllocBlock *, o) - 1);
-  int page = allocation != NULL && luaMP_taskprivate(allocation);
-  if (!page) {
-    if (!nurseryopen(L)) return 0;
-    if (!taskspace(L, bytes) ||
-        bytes > TASK_UNPAGED_BYTES - L->task_owner->heap.unpaged_bytes) {
-      luaC_sealtask(L);
-      return 0;
-    }
+  LuaTaskHeap *heap = &L->task_owner->heap;
+  lua_assert(luaMP_page(cast(LuaAllocBlock *, o) - 1) == NULL ||
+             !luaMP_taskprivate(luaMP_page(cast(LuaAllocBlock *, o) - 1)));
+  if (!nurseryopen(L)) return 0;
+  if (!taskspace(L, bytes) || bytes > TASK_UNPAGED_BYTES - heap->unpaged_bytes) {
+    luaC_sealtask(L);
+    return 0;
   }
-  if (table)
-    gco2t(o)->gcstate = page ? LUA_TASK_PAGE_STATE : NURSERY_TAG | NURSERY_TASK;
+  if (o->tt == LUA_VTABLE)
+    gco2t(o)->gcstate = NURSERY_TAG | NURSERY_TASK;
   else if (o->tt == LUA_VUSERDATA) gco2u(o)->task_flags = TASK_UDATA;
   else {
-    lua_assert(!page);
     gco2ts(o)->extra = LSTR_TASK;
     L->task_string = gco2ts(o);
   }
-  if (!page || !table) {
-    luaC_allocnext(o) = L->task_objects;
-    L->task_objects = o;
-    if (!page) L->task_owner->heap.unpaged_bytes += cast_uint(bytes);
-  }
+  luaC_allocnext(o) = L->task_objects;
+  L->task_objects = o;
+  heap->unpaged_bytes += cast_uint(bytes);
   charge(L, bytes);
-  if (page) L->task_owner->heap.live_bytes += bytes;  /* already charged as private */
-  else taskresize(L, cast(l_mem, bytes));
+  taskresize(L, cast(l_mem, bytes));
   return 1;
 }
 
@@ -829,7 +860,9 @@ void luaC_endtask (lua_State *L) {
   for (; slot < L->stack_last.p + EXTRA_STACK; slot++) setnilvalue2s(slot);
   for (i = 0; i < L->task_root_count; i++)
     luaC_traceobject(L, luaC_taskrootat(L, i));
-  o = L->task_objects;
+  /* When all linked objects are private userdata the pages already own
+  ** their full byte charge. Discard them without rebuilding free lists. */
+  o = heap->unpaged_bytes != 0 ? L->task_objects : NULL;
   pages = detachtaskpages(L);
   pacenursery(L, 0);
   L->task_objects = NULL;

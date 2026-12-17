@@ -1167,7 +1167,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
 }
 
 /* A dead cohort can give its initial page backing to the next task on
-** this managed slot. Only the backing size survives the transfer. */
+** this managed slot. A matching size class can reuse the page layout. */
 #define INITIAL_TASK_PAGE (LUA_ALLOC_PAGE_MAX / 8)
 static LuaSlotAllocPages *privatecache (lua_State *L) {
   LuaAllocationCache *cache;
@@ -1303,51 +1303,92 @@ l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
   return block + 1;
 }
 
-static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
-                          unsigned pool, int refill, int bitmap) {
+static __attribute__((noinline)) LuaAllocPage *refilltaskpage (
+    lua_State *L, size_t size, unsigned blockbytes, unsigned pool,
+    int refill, int bitmap, LuaAllocPage *page) {
+  size_t slotbytes = sizeof(LuaAllocBlock) + blockbytes +
+    slotmetadata(blockbytes, pool);
+  size_t header = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits);
+  size_t bytes, minimum = header + 2 * slotbytes;
+  if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
+  if (!refill && (page != NULL || L->task_owner->heap.spare == NULL))
+    return NULL;
+  bytes = page == NULL ? INITIAL_TASK_PAGE : page->bytes * 2;
+  bytes = limitpage(G(L), bytes, minimum);
+  if (bitmap && bytes > header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS)
+    bytes = header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS;
+  if (!luaC_taskpagefits(L, bytes)) {
+    if (refill) luaC_sealtask(L);
+    return NULL;
+  }
+  /* Swept pages have left every shared cursor. The same backing can
+  ** hold a fresh private page without entering the allocator. */
+  if (bytes == INITIAL_TASK_PAGE && L->task_owner->heap.spare != NULL) {
+    page = L->task_owner->heap.spare;
+    L->task_owner->heap.spare = page->next;
+  }
+  else {
+    if (!refill) return NULL;
+    page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
+  }
+  if (page == NULL) {
+    page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+    if (page == NULL) return NULL;
+    /* Backing admission may have transferred the previous cohort. */
+    if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
+      callfrealloc(L, luaMP_backing(page), bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+      return NULL;
+    }
+  }
+  preparepage(page, blockbytes, pool, bytes, L);
+  memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));
+  return page;
+}
+
+/* A detached page of the requested class already has the right layout.
+** Only the prefix allocated by its previous owner can carry slot marks. */
+l_sinline void resetprivate (lua_State *L, LuaAllocPage *page) {
+  LuaTaskPageBits *bits = luaMP_taskbits(page);
+  uint64_t *marks = luaMP_leafmarks(page);
+  unsigned i, words = (page->virgin + 63) / 64;
+  lua_assert(luaMP_taskprivate(page) && page->owner == NULL &&
+             page->remote == 0 && page->trace_pending == 0);
+  lua_assert(words <= LUA_PAGE_TRACE_WORDS);
+  for (i = 0; i < words; i++) {
+    page->trace_slots[i] = 0;
+    bits->live[i] = bits->young[i] = bits->remembered[i] = 0;
+    if (marks != NULL) marks[i] = 0;
+  }
+  page->task_owner = cast(uintptr_t, L) | LUA_PAGE_TASK_PRIVATE;
+  page->task_backing = page->task_listed = page->task_dirty = 0;
+  page->local = NULL;
+  page->dirty_next = NULL;
+  page->used = page->virgin = 0;
+  page->task_bytes = 0;
+}
+
+l_sinline void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
+                             unsigned pool, int refill, int bitmap) {
   unsigned index = taskpageindex(pool);
   LuaAllocPage *page = L->task_owner->pages[index];
   if (!taskpageavailable(page)) {
-    size_t slotbytes = sizeof(LuaAllocBlock) + blockbytes +
-      slotmetadata(blockbytes, pool);
-    size_t header = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits);
-    size_t bytes, minimum = header + 2 * slotbytes;
-    if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
-    if (!refill && (page != NULL || L->task_owner->heap.spare == NULL))
-      return NULL;
-    bytes = page == NULL ? INITIAL_TASK_PAGE : page->bytes * 2;
-    bytes = limitpage(G(L), bytes, minimum);
-    if (bitmap && bytes > header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS)
-      bytes = header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS;
-    if (!luaC_taskpagefits(L, bytes)) {
-      if (refill) luaC_sealtask(L);
-      return NULL;
-    }
-    /* Swept pages have left every shared cursor. The same backing can
-    ** hold a fresh private page without entering the allocator. */
-    if (bytes == INITIAL_TASK_PAGE && L->task_owner->heap.spare != NULL) {
-      page = L->task_owner->heap.spare;
-      L->task_owner->heap.spare = page->next;
+    LuaTaskHeap *heap = &L->task_owner->heap;
+    LuaAllocPage *spare = heap->spare;
+    if (page == NULL && spare != NULL && spare->pool == pool &&
+        luaC_taskpagefits(L, INITIAL_TASK_PAGE)) {
+      lua_assert(spare->blockbytes == blockbytes && spare->bytes == INITIAL_TASK_PAGE);
+      page = spare;
+      heap->spare = page->next;
+      resetprivate(L, page);
     }
     else {
-      if (!refill) return NULL;
-      page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
-    }
-    if (page == NULL) {
-      page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+      page = refilltaskpage(L, size, blockbytes, pool, refill, bitmap, page);
       if (page == NULL) return NULL;
-      /* Backing admission may have transferred the previous cohort. */
-      if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
-        callfrealloc(L, luaMP_backing(page), bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
-        return NULL;
-      }
     }
-    preparepage(page, blockbytes, pool, bytes, L);
-    memset(luaMP_taskbits(page), 0, sizeof(LuaTaskPageBits));
     page->next = L->task_pages;
     page->previous = NULL;
     L->task_pages = L->task_owner->pages[index] = page;
-    L->task_owner->heap.page_bytes += bytes;
+    heap->page_bytes += page->bytes;
   }
   return taketaskslot(L, page, size, bitmap);
 }

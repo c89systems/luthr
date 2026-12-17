@@ -410,23 +410,6 @@ void luaC_linkcachedtablerun (lua_State *L, Table *owner,
   L->gc_check_pending = 1;
 }
 
-GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
-  GCObject *o;
-  if (L->task_owner == NULL || !luaC_tasktableeligible(L, size) ||
-      (refill && luaW_iscollector(L))) return NULL;
-  o = luaM_trytasktable(L, size, refill);
-  if (o != NULL) {
-    int owned;
-    luaC_initmark(o, LUA_TASK_PAGE_MARK);
-    o->tt = LUA_VTABLE;
-    o->next = NULL;
-    owned = luaC_taskallocate(L, o, size);
-    lua_assert(owned);
-    UNUSED(owned);
-  }
-  return o;
-}
-
 /* Enroll an ordinary table in the same nursery and sweep protocol whether
 ** the allocator used an existing slot or had to refill the size class. */
 l_sinline void linknewtable (lua_State *L, GCObject *o) {
@@ -588,23 +571,6 @@ GCObject *luaC_tryresultstring (lua_State *L, size_t size) {
     L->gc_check_pending = 1;
   }
 #endif
-  return object;
-}
-
-GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill) {
-  GCObject *object;
-  int owned;
-  if (size > LUA_ALLOC_USERDATA_MAX || L->task_owner == NULL ||
-      (refill && luaW_iscollector(L)) || !luaC_tasktableeligible(L, size))
-    return NULL;
-  object = luaM_trytaskuserdata(L, size, refill);
-  if (object == NULL) return NULL;
-  object->tt = LUA_VUSERDATA;
-  object->next = NULL;
-  luaC_initmark(object, luaC_newmark(G(L)));
-  owned = luaC_taskallocate(L, object, size);
-  lua_assert(owned);
-  UNUSED(owned);
   return object;
 }
 

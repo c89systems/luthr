@@ -108,6 +108,88 @@ static int exercise_result(lua_State *L) {
   return 0;
 }
 
+/* Change the bytes at one name address, including names with the same
+ * prefix. Check the metatable actually installed on each fresh table. */
+static void build_rows(lua_State *L, void *data) {
+  int round = *(int *)data;
+  int count = round % 2 == 0 ? 80 : 7;
+  char name[] = "row.0";
+  lua_createtable(L, 0, 0);
+  for (int i = 1; i <= count; i++) {
+    int id = i % 4;
+    size_t size = round % 4 == 3 ? 1024 : 16;
+    name[4] = (char)('0' + id);
+    lua_createtable(L, 1, round % 3);
+    unsigned char *p = lua_newuserdatauv(L, size, 1);
+    p[0] = (unsigned char)round;
+    p[size - 1] = (unsigned char)i;
+    if (lua_getiuservalue(L, -1, 1) != LUA_TNIL)
+      luaL_error(L, "stale user value");
+    lua_pop(L, 1);
+    lua_pushinteger(L, i);
+    lua_setiuservalue(L, -2, 1);
+    lua_rawseti(L, -2, 1);
+    luaL_setmetatable(L, name);
+    lua_getfield(L, -1, "id");
+    if (lua_tointeger(L, -1) != 4 * (round / 8) + id + 1)
+      luaL_error(L, "stale registry binding");
+    lua_pop(L, 1);
+    lua_rawseti(L, -2, i);
+  }
+  lua_pushinteger(L, round);
+  lua_call(L, 2, 0);
+}
+
+static int callback_pages(lua_State *L, luthr_lua_scheduler *scheduler) {
+  luthr_lua_callback *callback;
+  char error[128];
+  if (luaL_loadstring(L, "local rows,n=...; if n==6 then saved=rows end") ||
+      luthr_lua_callback_new(scheduler, L, 1, NULL, &callback) !=
+          LUTHR_LUA_RUNTIME_OK)
+    return 8;
+  lua_pop(L, 1);
+  for (int round = 0; round < 24; round++) {
+    if (round % 8 == 0) {
+      char name[] = "row.0";
+      for (int id = 0; id < 4; id++) {
+        name[4] = (char)('0' + id);
+        lua_newtable(L);
+        lua_pushinteger(L, 4 * (round / 8) + id + 1);
+        lua_setfield(L, -2, "id");
+        lua_pushvalue(L, -1);
+        lua_setfield(L, -2, "__index");
+        lua_setfield(L, LUA_REGISTRYINDEX, name);
+      }
+      lua_gc(L, LUA_GCCOLLECT);
+    }
+    if (luthr_lua_callback_call(callback, build_rows, &round, NULL, error,
+                                sizeof(error)) != LUTHR_LUA_RUNTIME_OK) {
+      fprintf(stderr, "callback round %d failed: %s\n", round, error);
+      return 9;
+    }
+  }
+  if (luthr_lua_callback_revoke(callback) != LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_callback_free(callback) != LUTHR_LUA_RUNTIME_OK)
+    return 10;
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_getglobal(L, "saved");
+  for (int i = 1; i <= 80; i++) {
+    lua_rawgeti(L, -1, i);
+    lua_getfield(L, -1, "id");
+    if (lua_tointeger(L, -1) != i % 4 + 1)
+      return 11;
+    lua_pop(L, 1);
+    lua_rawgeti(L, -1, 1);
+    unsigned char *p = lua_touserdata(L, -1);
+    if (!p || lua_rawlen(L, -1) != 16 || p[0] != 6 || p[15] != i ||
+        lua_getiuservalue(L, -1, 1) != LUA_TNUMBER || lua_tointeger(L, -1) != i)
+      return 12;
+    lua_pop(L, 3);
+  }
+  lua_pop(L, 1);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   luthr_lua_scheduler *scheduler;
@@ -123,13 +205,15 @@ int main(int argc, char **argv) {
   lua_CFunction binding = native_binding;
   if (L == NULL)
     return 1;
-  if (argc == 2) {
+  if (argc >= 2) {
     binding = exercise_stack;
     lua_pushcfunction(L, exercise_result);
     lua_setglobal(L, "exercise_result");
     if (strcmp(argv[1], "generational") == 0)
       lua_gc(L, LUA_GCGEN);
-    else if (strcmp(argv[1], "incremental") != 0) {
+    else if (strcmp(argv[1], "incremental") == 0)
+      lua_gc(L, LUA_GCINC);
+    else {
       lua_close(L);
       return 7;
     }
@@ -144,6 +228,13 @@ int main(int argc, char **argv) {
   lua_setglobal(L, "native_binding");
   if (luthr_lua_scheduler_new(L, &config, &scheduler) != LUTHR_LUA_RUNTIME_OK)
     return 2;
+  if (argc == 3 && strcmp(argv[2], "pages") == 0) {
+    int status = callback_pages(L, scheduler);
+    if (status || luthr_lua_scheduler_free(scheduler) != LUTHR_LUA_RUNTIME_OK)
+      return status ? status : 6;
+    lua_close(L);
+    return 0;
+  }
   if (luthr_lua_task_submit_buffer(scheduler, source, sizeof(source) - 1,
                                    "=native-sdk", &options,
                                    &task) != LUTHR_LUA_RUNTIME_OK)

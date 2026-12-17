@@ -337,14 +337,22 @@ coroutine or active callback can fill a small private table in its nursery
 without recording each field in the collector's write barrier. The receiver
 must still be new, have a stable layout and belong to that stack. Named writes
 check the shared metatable for `__newindex`. The first named metatable
-binding checks for `__gc`. Callback allocations still require a managed slot.
-A task with a private heap retains its key and value references separately
-before committing a write.
+binding checks for `__gc`. A task with a private heap retains its key and
+value references separately before committing a write.
+
+An admitted callback can allocate from its private page reserve under a
+stack claim. Replenishing the reserve requires a managed slot. A detached
+page of the same size class keeps its layout. The next owner clears the
+allocation cursors and the marks covering previously used slots. When a
+task can discard its nursery and all its objects occupy private pages,
+the allocator retires the objects and their byte charges by page. Tables
+with separate backing still release it before the page returns.
 
 When a registered callback first needs a native string cache, its stack
 gets the same capacity for named registry bindings as a host stack.
 Ordinary coroutines retain a smaller cache. The address of a C name
-selects a candidate. Reuse requires matching the name's current bytes,
+selects a candidate. On a name collision a registry read can probe up to
+three adjacent entries. Reuse requires matching the name's current bytes,
 the registry binding, the table layout and the partition revision.
 
 Empty pages of inline host coroutines enter the reuse pool after the

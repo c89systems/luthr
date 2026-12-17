@@ -51,9 +51,31 @@ int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
 
 static int __attribute__((noinline)) registryfieldmiss (
     lua_State *L, const char *name, TValue *result, LuaRegistryField *field,
-    uint64_t binding) {
+    uint64_t binding, int collision) {
   TValue registry;
   size_t len = 0;
+  /* Probe a bounded cluster only when a different name occupies the
+  ** primary hint. A stale binding for the requested name is refreshed
+  ** in place. Each candidate requires the same versions as a direct hit. */
+  if (collision) {
+    LuaRegistryField *base = L->host_cache ? G(L)->host_registry
+                                           : luaE_registryfields(L->strcache);
+    unsigned mask = L->host_cache ? LUA_HOST_REGISTRY_FIELDS - 1
+                                  : L->strcache->registry_mask;
+    unsigned index = cast_uint(field - base);
+    enum { PROBES = 4 };
+    _Static_assert(cast_uint(PROBES) <= LUA_REGISTRY_FIELDS &&
+                   cast_uint(PROBES) <= LUA_HOST_REGISTRY_FIELDS,
+                   "bounded registry probe");
+    for (unsigned i = 1; i < PROBES; i++) {
+      field = base + ((index + i) & mask);
+      if (field->snapshot.partition_version == NULL) break;
+      if (field->name[0] == name[0] && strcmp(field->name, name) == 0) {
+        if (cachedbinding(G(L), &field->snapshot, binding, result)) return 1;
+        break;
+      }
+    }
+  }
   if (!luaA_tryregistry(G(L), &registry) || !ttistable(&registry)) return 0;
   while (len <= LUAI_MAXSHORTLEN && name[len] != '\0') len++;
   if (len > LUAI_MAXSHORTLEN) return 0;
@@ -69,8 +91,12 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
   global_State *g = G(L);
   LuaRegistryField *field = registryhint(L, name);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  if (cachedregistryfield(g, field, name, binding, result)) return 1;
-  return registryfieldmiss(L, name, result, field, binding);
+  if (field != NULL && field->snapshot.partition_version != NULL) {
+    if (strcmp(field->name, name) != 0)
+      return registryfieldmiss(L, name, result, field, binding, 1);
+    if (cachedbinding(g, &field->snapshot, binding, result)) return 1;
+  }
+  return registryfieldmiss(L, name, result, field, binding, 0);
 }
 
 /* A package name has one registry binding per VM. Copy the weak hint
