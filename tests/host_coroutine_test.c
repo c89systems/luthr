@@ -945,6 +945,45 @@ static void check_storage(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+/* Hand an unresumed stack to another thread midway through construction.
+ * The stack is the only root for the chain during collection. */
+enum { CHAIN_BATCH = 768 };
+
+static void *extend_chain(void *arg) {
+  lua_State *co = arg;
+  int start = lua_isnil(co, -1) ? 0 : CHAIN_BATCH;
+  for (int i = start; i < start + CHAIN_BATCH; i++) {
+    lua_createtable(co, 2, 0);
+    *(int *)lua_newuserdatauv(co, sizeof(int), 0) = i;
+    lua_rawseti(co, -2, 1);
+    lua_pushvalue(co, -2);
+    lua_rawseti(co, -2, 2);
+    lua_replace(co, -2);
+  }
+  return NULL;
+}
+
+static void check_allocation_handoff(lua_State *L) {
+  lua_State *co = lua_newthread(L);
+  pthread_t worker;
+  lua_pushnil(co);
+  for (int pass = 0; pass < 2; pass++) {
+    extend_chain(co);
+    require(!pthread_create(&worker, NULL, extend_chain, co));
+    require(!pthread_join(worker, NULL));
+    lua_gc(L, LUA_GCCOLLECT);
+    for (int i = 2 * CHAIN_BATCH - 1; i >= 0; i--) {
+      require(lua_rawgeti(co, -1, 1) == LUA_TUSERDATA);
+      require(*(int *)lua_touserdata(co, -1) == i);
+      lua_pop(co, 1);
+      require(lua_rawgeti(co, -1, 2) == (i ? LUA_TTABLE : LUA_TNIL));
+      lua_replace(co, -2);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pop(L, 1);
+}
+
 /* Race first entry and registry publication with collections on a sibling.
  * The parent keeps the collector and the current child rooted independently. */
 struct collection_run {
@@ -1007,6 +1046,7 @@ int main(int argc, char **argv) {
   check_reference_changes(L);
   check_reference_handoff(L);
   check_storage(L);
+  check_allocation_handoff(L);
   check_concurrent_creation(L);
   check_sparse_keys(L);
   check_mixed_tables(L);

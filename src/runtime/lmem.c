@@ -24,7 +24,7 @@
 #include "ldo.h"
 #include "lgc.h"
 #include "lmem.h"
-#include "lmempage.h"
+#include "lmemlocal.h"
 #include "lobject.h"
 #include "lstate.h"
 #include "ltable.h"
@@ -70,8 +70,6 @@
 
 
 #define firsttry(L,block,os,ns)    callfrealloc(L, block, os, ns)
-
-#define DEBT_BATCH 65536
 
 static void accountassist (lua_State *L, l_mem change) {
   LuaWorld *world = &G(L)->world;
@@ -134,7 +132,7 @@ void luaM_privatebytes (lua_State *L, l_mem change) {
   /* Each transfer is bounded by the size of one task nursery. */
   lua_assert(debt >= INT32_MIN && debt <= INT32_MAX);
   L->allocation_debt.batch.shared = cast(int32_t, debt);
-  if (debt >= DEBT_BATCH || debt <= -DEBT_BATCH)
+  if (debt >= LUA_DEBT_BATCH || debt <= -LUA_DEBT_BATCH)
     luaM_flushdebt(L);
 }
 
@@ -160,8 +158,8 @@ void luaM_withdrawdebt (lua_State *L) {
   do {
     next.batch.total = previous.batch.total + local.batch.total;
     next.batch.shared = previous.batch.shared + local.batch.shared;
-    if (next.batch.total >= DEBT_BATCH || next.batch.total <= -DEBT_BATCH ||
-        next.batch.shared >= DEBT_BATCH || next.batch.shared <= -DEBT_BATCH) {
+    if (next.batch.total >= LUA_DEBT_BATCH || next.batch.total <= -LUA_DEBT_BATCH ||
+        next.batch.shared >= LUA_DEBT_BATCH || next.batch.shared <= -LUA_DEBT_BATCH) {
       luaM_flushdebt(L);
       return;
     }
@@ -173,7 +171,7 @@ void luaM_withdrawdebt (lua_State *L) {
 }
 
 static void accountowned (lua_State *L, l_mem change, int exclusive, int shared) {
-  if (exclusive || change >= DEBT_BATCH || change <= -DEBT_BATCH) {
+  if (exclusive || change >= LUA_DEBT_BATCH || change <= -LUA_DEBT_BATCH) {
     luaM_flushdebt(L);
     if (shared && !exclusive) accountassist(L, change);
     __atomic_fetch_sub(&G(L)->GCbytes, change, __ATOMIC_RELAXED);
@@ -185,8 +183,8 @@ static void accountowned (lua_State *L, l_mem change, int exclusive, int shared)
     if (shared) debt += cast(int32_t, change);
     L->allocation_debt.batch.total = total;
     L->allocation_debt.batch.shared = debt;
-    if (total >= DEBT_BATCH || total <= -DEBT_BATCH ||
-        debt >= DEBT_BATCH || debt <= -DEBT_BATCH)
+    if (total >= LUA_DEBT_BATCH || total <= -LUA_DEBT_BATCH ||
+        debt >= LUA_DEBT_BATCH || debt <= -LUA_DEBT_BATCH)
       luaM_flushdebt(L);
   }
 }
@@ -382,19 +380,16 @@ void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
   cache->used_pools = 0;
 }
 
-static LuaAllocBlock *takeblock (LuaAllocPage *page) {
-  LuaAllocBlock *head;
-  if (page->virgin < page->capacity)
-    head = luaMP_slotblock(page, page->virgin++);
-  else {
-    if (page->local == NULL) luaMP_collectpage(page);
-    head = page->local;
-    if (head == NULL) return NULL;
-    page->local = head->block.link.next;
-  }
-  page->used++;
-  __atomic_store_n(&head->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
+l_sinline LuaAllocBlock *trylocalblock (LuaAllocPage *page) {
+  LuaAllocBlock *head = luaM_reservelocal(page);
+  if (head != NULL)
+    __atomic_store_n(&head->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
   return head;
+}
+
+static LuaAllocBlock *takeblock (LuaAllocPage *page) {
+  if (!luaMP_haslocal(page)) luaMP_collectpage(page);
+  return trylocalblock(page);
 }
 
 static LuaAllocationCache *allocationcache (lua_State *L) {
@@ -919,14 +914,14 @@ l_sinline void freememory (lua_State *L, void *block, size_t osize, int shared) 
   if (retired) {
     /* Logical retirement already paid this storage's pacing credit. Physical
     ** return changes charged/pending bytes only, without a collector phase. */
-    if (osize >= DEBT_BATCH) {
+    if (osize >= LUA_DEBT_BATCH) {
       luaM_flushdebt(L);
       __atomic_fetch_sub(&G(L)->GCretired, cast(l_mem, osize), __ATOMIC_RELAXED);
       __atomic_fetch_sub(&G(L)->GCbytes, cast(l_mem, osize), __ATOMIC_RELAXED);
     }
     else {
       L->reclaim_credit += cast(l_mem, osize);
-      if (L->reclaim_credit >= DEBT_BATCH) luaM_flushdebt(L);
+      if (L->reclaim_credit >= LUA_DEBT_BATCH) luaM_flushdebt(L);
     }
   }
   else accountowned(L, cast(l_mem, osize), exclusive, shared);
@@ -1617,11 +1612,11 @@ l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
   cache = allocationcache(L);
   if (cache == NULL) return NULL;
   page = *cachepage(cache, luaMP_sizeclass(size));
-  if (page == NULL || !luaMP_haslocal(page) ||
+  if (page == NULL ||
       (collectable && __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0))
     return NULL;
-  block = takeblock(page);
-  lua_assert(block != NULL);
+  block = trylocalblock(page);
+  if (block == NULL) return NULL;
   account(L, -cast(l_mem, size));
   return block + 1;
 }
@@ -1641,30 +1636,11 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
     return cast(LuaHostThread *, allocatepooled(L, size, bytes, pool, 0));
   }
   page = L->allocation->pages[pool];
-  if (page == NULL || !luaMP_haslocal(page)) return NULL;
-  block = takeblock(page);
-  lua_assert(block != NULL);
+  if (page == NULL) return NULL;
+  block = trylocalblock(page);
+  if (block == NULL) return NULL;
   accountowned(L, -cast(l_mem, size), 0, 1);
   return cast(LuaHostThread *, block + 1);
-}
-
-/* The stack ticket retains this lease. Do not resolve a managed execution
-** here: a gate owner may already be waiting for our ticket to drain. */
-void *luaM_tryhostobject (lua_State *L, size_t size, int table) {
-  LuaAllocPage *page;
-  LuaAllocBlock *block;
-  unsigned pool;
-  lua_assert(L->host_cache);
-  if (size > LUA_ALLOC_MAX) return NULL;
-  pool = table && size == LUA_TABLE_BARE_BYTES ? LUA_ALLOC_TABLE_POOL
-                                               : luaMP_sizeclass(size);
-  page = G(L)->host_allocation.pages[pool];
-  if (page == NULL || !luaMP_haslocal(page) ||
-      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
-  block = takeblock(page);
-  lua_assert(block != NULL);
-  accountowned(L, -cast(l_mem, size), 0, 1);
-  return block + 1;
 }
 
 void *luaM_trycachedobject (lua_State *L, size_t size) {

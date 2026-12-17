@@ -24,7 +24,7 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lmem.h"
-#include "lmempage.h"
+#include "lmemlocal.h"
 #include "lobject.h"
 #include "lstate.h"
 #include "lroots.h"
@@ -429,14 +429,19 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
 
 /* Enroll an ordinary table in the same nursery and sweep protocol whether
 ** the allocator used an existing slot or had to refill the size class. */
+l_sinline void linknewtable (lua_State *L, GCObject *o) {
+  gco2t(o)->gcstate = L->nursery_epoch;
+  luaC_allocnext(o) = L->new_tables;
+  L->new_tables = o;
+  L->nursery_tables++;
+}
+
 l_sinline void publishnewtable (lua_State *L, GCObject *o, int collector) {
   LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
-  gco2t(o)->gcstate = collector ? 0 : L->nursery_epoch;
-  if (!collector) {
+  if (collector) gco2t(o)->gcstate = 0;
+  else {
     if (L->new_tables == NULL) luaW_trackpublisher(L);
-    luaC_allocnext(o) = L->new_tables;
-    L->new_tables = o;
-    L->nursery_tables++;
+    linknewtable(L, o);
   }
   publishslot(L, block, luaMP_page(block));
 }
@@ -508,23 +513,34 @@ luaAT_entry(, GCObject *, luaC_newtable,
 GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
 #if !defined(HARDMEMTESTS)
   GCObject *o;
-  if (!L->host_cache || !luaC_canallocate(L, 0)) return NULL;
+  LuaAllocBlock *block;
+  LuaAllocPage *page;
+  unsigned pool;
+  if (!L->host_cache || size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0))
+    return NULL;
+  /* The ticket retains the host cache lease. Never resolve a managed
+  ** execution here. Its gate owner may be waiting for this ticket. */
+  pool = tt == LUA_VTABLE && size == LUA_TABLE_BARE_BYTES
+         ? LUA_ALLOC_TABLE_POOL : luaMP_sizeclass(size);
+  page = G(L)->host_allocation.pages[pool];
+  if (page == NULL ||
+      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
   if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
       !luaW_trytrackpublisher(L)) return NULL;
-  o = luaM_tryhostobject(L, size, tt == LUA_VTABLE);
-  if (o != NULL) {
-    o->tt = tt;
-    o->next = NULL;
-    luaC_initmark(o, luaC_newmark(G(L)));
-    if (tt == LUA_VTABLE) publishnewtable(L, o, 0);
-    else {
-      LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
-      lua_assert(tt == LUA_VUSERDATA);
-      gco2u(o)->task_flags = 0;
-      publishslot(L, block, luaMP_page(block));
-    }
-    L->gc_check_pending = 1;
+  block = luaM_reservelocal(page);
+  if (block == NULL) return NULL;
+  luaM_chargelocal(L, size);
+  o = cast(GCObject *, block + 1);
+  o->tt = tt;
+  o->next = NULL;
+  luaC_initmark(o, luaC_newmark(G(L)));
+  if (tt == LUA_VTABLE) linknewtable(L, o);
+  else {
+    lua_assert(tt == LUA_VUSERDATA);
+    gco2u(o)->task_flags = 0;
   }
+  publishslot(L, block, page);
+  L->gc_check_pending = 1;
   return o;
 #else
   UNUSED(L); UNUSED(size); UNUSED(tt);

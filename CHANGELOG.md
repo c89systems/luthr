@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Host coroutines allocate tables and userdata from local page slots
+  and publish their collector headers in a single step.
 - Native string pushes reuse short strings across changes of buffer address
   and can recover an interned string during concurrent sweep.
 - Detached tasks register interruptible waits in an atomic slot. A

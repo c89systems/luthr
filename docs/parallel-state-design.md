@@ -242,6 +242,17 @@ storage. When the hash grows beyond one entry without an array resize,
 it reserves at least eight slots. Explicit capacity hints still determine
 the initial layout.
 
+A host coroutine borrows the VM's allocation cache under its stack
+gate. The lease follows the coroutine across OS threads. A bounded
+stack claim can take an unused slot or a local return from a page
+already known to the collector. For tables and userdata the allocator
+charges the stack's byte counters and publishes the slot with its
+final page and sweep flags in one release store. The claim protects
+initialization through the stack push. A page miss, pending GC work
+or contention during publisher enrollment sends the caller through
+managed admission. Only that path can drain remote returns or refill
+the page during allocation.
+
 While a stack claim excludes tracing and nursery publication, a host
 coroutine can fill a small private table in its current nursery without
 recording each field in the collector's write barrier. The receiver must
