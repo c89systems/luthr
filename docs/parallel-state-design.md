@@ -317,15 +317,26 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
-For a single active mutator, the default growth allowance covers at least
-two assist batches. The VM's page budget limits this minimum. A shorter
-explicit collection interval disables the minimum. Below the heap goal,
-an allocation that owes sweep work pays for one batch and carries the
-remaining debt forward. At the goal it pays its full share. When the
-heap has reached the goal and is within one assist batch of the hard
-limit, even a short-lived coroutine with little local debt can help.
-It checks credit from other workers and pays at most one batch per
-assist. The hard limit requires completion.
+With one active mutator, the default growth allowance covers at least
+two assist batches. The VM's page budget limits the batch size. A shorter
+explicit collection interval disables this minimum. When the last sweep
+reclaimed more than one batch, the pacer can allow twice the reclaimed
+bytes for growth. The live base and this larger allowance must fit within
+both the allocator's empty-page reserve limit and eight batches. A custom
+allocator has a two-page reserve, so it keeps the original minimum. The
+pacer recalculates the allowance after each cycle.
+
+Below the heap goal, an allocation that owes sweep work pays for one
+batch and carries the remaining debt forward. When the larger minimum
+raised the goal, the pacer measures progress from allocation since the
+snapshot, adding back bytes already reclaimed from that snapshot. This
+keeps one productive sweep batch from postponing work on the remaining
+pages. In that case the one-batch limit extends two batches past the
+goal. Beyond that point an allocator with a full quota pays its full
+share. Pressure checks always use net occupancy. At or above the goal
+and within one assist batch of the hard limit, a short-lived coroutine
+with little local debt can help with one batch after checking credit
+from other workers. The hard limit requires completion.
 
 When a sweep worker claims a batch under the world mutex and no other
 batch is outstanding, it can unlink unreachable idle inline host stacks

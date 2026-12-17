@@ -30,14 +30,14 @@ static void controller(lua_State *L) {
   g->pacer.goal = bytes + 64 * 65536;
   g->pacer.work = 0;
   luaP_idle(g);
-  require(g->pacer.trigger > bytes && g->pacer.trigger < g->pacer.goal);
-  require(luaE_getdebt(g) == g->pacer.trigger - bytes);
+  require(g->GCstep > bytes && g->GCstep < g->pacer.goal);
+  require(luaE_getdebt(g) == g->GCstep - bytes);
   luaP_work(g, MAX_LMEM);
   luaP_work(g, MAX_LMEM);
   require(g->pacer.work == (lu_mem)MAX_LMEM);
   luaP_idle(g);
-  require(g->pacer.trigger >= bytes + 45 * 65536);
-  require(g->pacer.trigger <= bytes + 61 * 65536);
+  require(g->GCstep >= bytes + 45 * 65536);
+  require(g->GCstep <= bytes + 61 * 65536);
   require(g->pacer.goal == bytes + 64 * 65536);
   g->pacer.parallelism = 8;
   g->pacer.goal = bytes;
@@ -47,7 +47,7 @@ static void controller(lua_State *L) {
   /* A later single-owner cycle need not retain a former parallel window. */
   g->pacer.goal = bytes;
   luaP_idle(g);
-  require(g->pacer.trigger == bytes && luaE_getdebt(g) == 0);
+  require(g->GCstep == bytes && luaE_getdebt(g) == 0);
   g->pacer.goal = 0;
   {
     lu_byte pause = g->gcparams[LUA_GCPPAUSE];
@@ -58,7 +58,7 @@ static void controller(lua_State *L) {
     g->gcparams[LUA_GCPPAUSE] = pause;
   }
   luaP_idle(g);
-  require(g->pacer.trigger == 0 && luaE_getdebt(g) == 0);
+  require(g->pacer.goal == 0 && g->GCstep == bytes && luaE_getdebt(g) == 0);
   g->pacer.goal = MAX_LMEM;
   luaP_begin(g);
   require(g->pacer.hard == MAX_LMEM && luaP_debt(g) == MAX_LMEM - bytes);
@@ -94,7 +94,11 @@ static void controller(lua_State *L) {
   lua_unlock(L);
 }
 
-static void single_owner(lua_State *L, int minor) {
+static void *forward(void *ud, void *ptr, size_t old, size_t size) {
+  return luaL_alloc(ud, ptr, old, size);
+}
+
+static void single_owner(lua_State *L, int minor, int custom) {
   global_State *g = G(L);
   int param = minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
   lua_gc(L, minor ? LUA_GCGEN : LUA_GCINC);
@@ -102,6 +106,7 @@ static void single_owner(lua_State *L, int minor) {
   luaW_stop(L);
   LuaGCPacer saved = g->pacer;
   l_mem step = g->GCstep;
+  l_mem live = g->GCcyclelive;
   size_t page = g->allocation_page_target;
   lu_byte setting = g->gcparams[param];
   require(setting > 1);
@@ -109,15 +114,50 @@ static void single_owner(lua_State *L, int minor) {
     g->allocation_page_target = batch;
     for (int shorter = 0; shorter <= 1; shorter++) {
       g->gcparams[param] = setting - shorter;
-      g->pacer.goal = g->GCcyclelive;
-      g->pacer.parallelism = 1;
-      luaP_idle(g);
-      l_mem growth = shorter ? 0 : (l_mem)(2 * batch);
-      require(g->pacer.goal == g->GCcyclelive + growth);
-      require(g->pacer.hard == g->GCcyclelive + 2 * growth);
-      require(g->pacer.parallelism == 0);
+      for (int reclaimed = 0; reclaimed <= 5; reclaimed++) {
+        l_mem unit = (l_mem)batch;
+        g->GCcyclelive = unit;
+        g->pacer.start = (1 + reclaimed) * unit;
+        g->pacer.goal = unit;
+        g->pacer.parallelism = 1;
+        luaP_idle(g);
+        l_mem growth = shorter ? 0 : 2 * unit;
+        if (!shorter && !custom && reclaimed > 1)
+          growth = reclaimed >= 4 ? 7 * unit : 2 * reclaimed * unit;
+        require(g->pacer.goal == unit + growth);
+        require(g->pacer.hard == unit + 2 * growth);
+        require(g->pacer.parallelism == 0);
+      }
     }
   }
+  g->gcparams[param] = setting;
+  g->allocation_page_target = LUA_GC_ASSIST_BYTES;
+  g->GCcyclelive = getgcbytes(g);
+  g->pacer.start = g->GCcyclelive + 2 * LUA_GC_ASSIST_BYTES;
+  g->pacer.goal = g->GCcyclelive;
+  g->pacer.parallelism = 1;
+  luaP_idle(g);
+  luaP_begin(g);
+  /* One batch freed more than the mutator allocated. Only a VM with
+   * extra reserve should keep paying for outstanding page work. */
+  g->pacer.expected = 65536;
+  g->GCcyclelive -= 1024;
+  require(luaP_sweepbudget(L, 65536) == (custom ? 0 : 1));
+  require(luaP_budget(L, 65536) == 0);
+  g->GCcyclelive += 1024;
+  l_mem used = getgcbytes(g);
+  __atomic_store_n(&g->GCused, g->pacer.goal, __ATOMIC_RELAXED);
+  require(luaP_sweepbudget(L, 65536) == (custom ? g->pacer.expected : 1));
+  __atomic_store_n(&g->GCused, g->pacer.goal + 2 * LUA_GC_ASSIST_BYTES,
+                   __ATOMIC_RELAXED);
+  require(luaP_sweepbudget(L, 65536) == 65536);
+  __atomic_store_n(&g->GCused, used, __ATOMIC_RELAXED);
+  /* Sustained survival restores the original two-batch minimum. */
+  g->pacer.goal = g->GCcyclelive;
+  g->pacer.parallelism = 1;
+  luaP_idle(g);
+  require(g->pacer.goal == used + 2 * LUA_GC_ASSIST_BYTES);
+  g->GCcyclelive = live;
   g->pacer = saved;
   g->GCstep = step;
   g->gcparams[param] = setting;
@@ -175,11 +215,16 @@ int main(int argc, char **argv) {
   lua_gc(L, LUA_GCSTOP);
   if (strcmp(argv[1], "controller") == 0)
     controller(L);
-  else if (strcmp(argv[1], "single_incremental") == 0)
-    single_owner(L, 0);
-  else if (strcmp(argv[1], "single_generational") == 0)
-    single_owner(L, 1);
-  else
+  else if (strcmp(argv[1], "single_incremental") == 0 ||
+           strcmp(argv[1], "single_generational") == 0) {
+    int minor = strcmp(argv[1], "single_generational") == 0;
+    single_owner(L, minor, 0);
+    lua_State *other = lua_newstate(forward, NULL, 0);
+    require(other != NULL);
+    lua_gc(other, LUA_GCSTOP);
+    single_owner(other, minor, 1);
+    lua_close(other);
+  } else
     publication(L, argv[1]);
   lua_close(L);
   return 0;

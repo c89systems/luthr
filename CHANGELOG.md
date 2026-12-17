@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Single-mutator VMs can space out collections when a small heap repeatedly
+  frees short-lived objects. The pacer accounts for allocator reserve limits
+  and spreads sweep work across allocations.
 - Coroutines register pending allocation and table retirement batches
   with an atomic list insertion. Only individual removals lock the shard.
 - Host coroutines allocate tables and userdata from local page slots

@@ -566,10 +566,15 @@ static int adviseunused (LuaAllocPage *page) {
 #endif
 }
 
+size_t luaM_sparelimit (const global_State *g) {
+  return g->allocator.function == luaAL_builtin ? ALLOC_SPARE_LIMIT
+                                              : 2 * g->allocation_page_target;
+}
+
 /* The caller has already detached the page from every allocation and sweep
 ** cursor. A refill builds a fresh image even if the OS kept the old bytes. */
 static int keepsparepage (global_State *g, LuaAllocPage *page) {
-  size_t bytes, limit = ALLOC_SPARE_LIMIT;
+  size_t bytes, limit = luaM_sparelimit(g);
   unsigned pool = page->pool;
   LuaAllocPage **head, ***tail;
   int discard;
@@ -581,7 +586,6 @@ static int keepsparepage (global_State *g, LuaAllocPage *page) {
   if (g->allocator.function != luaAL_builtin) {
     if (__atomic_load_n(&g->full_trace_epoch, __ATOMIC_ACQUIRE) ==
         luaC_traceepoch(g)) return 0;
-    limit = 2 * g->allocation_page_target;
     if (limit < page->bytes) return 0;
   }
   bytes = __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED);

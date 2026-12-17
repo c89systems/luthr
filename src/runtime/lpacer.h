@@ -8,7 +8,7 @@
 struct global_State;
 typedef struct LuaGCPacer {
   l_mem goal;  /* soft target, independent of explicit step work quotas */
-  l_mem trigger;
+  l_mem sweep_slack;  /* extra single-batch runway for a small recycling heap */
   l_mem hard;  /* atomic logical byte limit for forced completion */
   l_mem start;
   lu_mem expected;

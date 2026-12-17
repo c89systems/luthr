@@ -5,6 +5,7 @@
 
 #include "lpacer.h"
 #include "lgc.h"
+#include "lmem.h"
 #include "lstate.h"
 
 static l_mem add (l_mem a, l_mem b) {
@@ -31,25 +32,42 @@ static l_mem runway (global_State *g, lu_mem work) {
   return add((bytes / m) << e, ((bytes % m) << e) / m);
 }
 
+/* Amortize repeated root scans when a small heap recycles most of its
+** allocation interval. Allow two cohorts at the last observed turnover,
+** capped by one worker's window and the allocator's empty-page reserve.
+** Count the live base against the cap. A growing graph loses the extra
+** allowance without carrying a high-water mark to later cycles. */
+static l_mem recyclewindow (global_State *g, l_mem batch) {
+  l_mem live = g->GCcyclelive;
+  l_mem freed = g->pacer.start > live ? g->pacer.start - live : 0;
+  l_mem limit = cast(l_mem, luaM_sparelimit(g));
+  l_mem room;
+  if (limit > 8 * batch) limit = 8 * batch;
+  room = limit - live;
+  if (freed <= batch || room <= 2 * batch) return 2 * batch;
+  return freed > room / 2 ? room : 2 * freed;
+}
+
 void luaP_idle (global_State *g) {
   LuaGCPacer *p = &g->pacer;
   l_mem bytes = getgcbytes(g);
-  l_mem window = 0;
+  l_mem window = 0, slack = 0;
   if (p->parallelism > 1) {
     lu_mem workers = p->parallelism - 1;
     window = workers > cast(lu_mem, MAX_LMEM) / (8 * LUA_GC_ASSIST_BYTES)
       ? MAX_LMEM : cast(l_mem, workers * (8 * LUA_GC_ASSIST_BYTES));
   }
   /* A single mutator pays the same fixed cycle costs with or without a
-  ** scheduler. Reserve two assist batches, scaled down with the VM's
-  ** page budget. Respect shorter explicit intervals. */
+  ** scheduler. Scale the minimum with the VM's page budget and respect
+  ** shorter explicit intervals. */
   else if (p->parallelism == 1) {
     int minor = luaC_kind(g) == KGC_GENMINOR;
     lu_byte setting = g->gcparams[minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE];
     if (setting >= luaO_codeparam(minor ? LUAI_GENMINORMUL : LUAI_GCPAUSE)) {
       size_t batch = g->allocation_page_target;
       if (batch > LUA_GC_ASSIST_BYTES) batch = LUA_GC_ASSIST_BYTES;
-      window = 2 * cast(l_mem, batch);
+      window = recyclewindow(g, cast(l_mem, batch));
+      if (window > 2 * cast(l_mem, batch)) slack = 2 * cast(l_mem, batch);
     }
   }
   if (window != 0 && g->gcparams[luaC_kind(g) == KGC_GENMINOR
@@ -57,7 +75,9 @@ void luaP_idle (global_State *g) {
     l_mem minimum = add(g->GCcyclelive, window);
     if (p->goal < minimum)
       __atomic_store_n(&p->goal, minimum, __ATOMIC_RELAXED);
+    else slack = 0;
   }
+  __atomic_store_n(&p->sweep_slack, slack, __ATOMIC_RELAXED);
   l_mem headroom = runway(g, p->work);
   l_mem floor = g->GCcyclelive;
   l_mem available = p->goal > floor ? p->goal - floor : 0;
@@ -70,16 +90,16 @@ void luaP_idle (global_State *g) {
   if (p->work != 0) p->previous = p->work;
   if (headroom < minimum) headroom = minimum;
   if (headroom > maximum) headroom = maximum;
-  p->trigger = p->goal - headroom;
+  l_mem trigger = p->goal - headroom;
   deadline(g);
-  __atomic_store_n(&g->GCstep, p->trigger > bytes ? p->trigger : bytes,
+  __atomic_store_n(&g->GCstep, trigger > bytes ? trigger : bytes,
                    __ATOMIC_RELAXED);
   p->parallelism = 0;  /* the next completed cycle observes its own demand */
 }
 
 void luaP_init (global_State *g) {
   LuaGCPacer *p = &g->pacer;
-  p->trigger = p->hard = p->start = 0;
+  p->hard = p->start = 0;
   p->expected = p->work = p->previous = 0;
   p->nursery_scans = 0;
   p->parallelism = 0;
@@ -120,7 +140,7 @@ void luaP_spend (global_State *g, l_mem bytes) {
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
 }
 
-static lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
+static __attribute__((noinline)) lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
   global_State *g = G(L);
   LuaGCPacer *p = &g->pacer;
   l_mem bytes = getgcbytes(g);
@@ -135,6 +155,16 @@ static lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
       ? MAX_LMEM : bytes + cast(l_mem, pending);
   }
   else bytes = debt < bytes ? bytes - debt : 0;
+  /* A single return can cover the entire trigger-to-goal distance on
+  ** a recycling heap. Measure allocation since the snapshot for progress,
+  ** but use net occupancy for pressure. Otherwise every return can cancel
+  ** the next assist while pages from the same cohort still need sweeping. */
+  l_mem used = bytes;
+  l_mem slack = sweeping ? __atomic_load_n(&p->sweep_slack, __ATOMIC_RELAXED) : 0;
+  if (slack != 0) {
+    l_mem live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
+    if (p->start > live) bytes = add(bytes, p->start - live);
+  }
   if (distance == 0 || bytes >= goal) target = p->expected;
   else if (bytes <= p->start) target = 0;
   else {
@@ -145,10 +175,10 @@ static lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
   }
   if (target <= done) return 0;  /* other helpers already paid this allocation */
   /* A single sweep record can own a coroutine or a page of objects.
-  ** Return to the mutator after one batch while below the soft goal.
-  ** Leave unpaid debt for the next assist and pay in full at the goal.
-  ** A helper without a full quota only owes a single batch. */
-  if (sweeping && (requested == 1 || bytes < goal)) return 1;
+  ** Keep assists to one batch through the soft goal plus any recycling
+  ** allowance. The caller still forces completion at the hard limit. */
+  if (sweeping && (requested == 1 || used < add(goal, slack)))
+    return 1;
   target -= done;
   if (requested < LUA_GC_ASSIST_BYTES) requested = LUA_GC_ASSIST_BYTES;
   return target < requested ? target : requested;

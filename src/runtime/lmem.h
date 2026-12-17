@@ -13,6 +13,7 @@
 #include "llimits.h"
 #include "lua.h"
 
+struct global_State;
 struct LuaAllocPage;
 struct LuaAllocationCache;
 union LuaAllocBlock;
@@ -42,6 +43,7 @@ LUAI_FUNC void luaM_releasecache (lua_State *L, struct LuaAllocationCache *cache
 /* Drain a finite changed-page snapshot without stopping mutators. Idle caches
 ** lend ownership; active caches retain their pending notices. */
 LUAI_FUNC void luaM_reclaimpages (lua_State *L);
+LUAI_FUNC size_t luaM_sparelimit (const struct global_State *g);
 /* Exclusive teardown, allocator replacement, or allocation pressure. */
 LUAI_FUNC void luaM_drainsparepages (lua_State *L);
 /* The sweep claim proved that every slot on this unowned page is dead. */
