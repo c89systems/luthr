@@ -15,6 +15,8 @@
 
 ### Changed
 
+- On x86_64 Linux, hot integer `while` loops can run in native registers
+  with guarded reads of captured variables and Lua floor division.
 - Single-mutator VMs can space out collections when a small heap repeatedly
   frees short-lived objects. The pacer accounts for allocator reserve limits
   and spreads sweep work across allocations.

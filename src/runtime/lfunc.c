@@ -206,6 +206,8 @@ void luaF_writecell (lua_State *L, UpVal *uv, const TValue *value) {
 }
 
 void luaF_publishupval (lua_State *L, UpVal *uv) {
+  /* Use the same single-word representation as subsequent integer writes.
+  ** The promoter itself follows any outgoing managed edge after publication. */
   if (upisopen(uv)) {
     StkId slot = uplevel(uv);
     StkId frame = slot - uv->reg - 1;
@@ -213,9 +215,12 @@ void luaF_publishupval (lua_State *L, UpVal *uv) {
     lua_assert(luaF_localupval(L, uv) && uv->owner == L);
     while (ci->func.p != frame) ci = ci->previous;
     lua_assert(isLua(ci));
-    luaF_writecell(L, uv, s2v(slot));
+    if (ttisinteger(s2v(slot))) luaF_writecapture(L, uv, s2v(slot));
+    else luaF_writecell(L, uv, s2v(slot));
     ci->u.l.captures |= luaF_capturebit(uv->reg);
   }
+  else if (ttisinteger(&uv->value))
+    luaF_writecapture(L, uv, &uv->value);
 }
 
 void luaF_writeupval (lua_State *L, UpVal *uv, const TValue *value) {

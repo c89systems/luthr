@@ -331,8 +331,10 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       ** allocator. Retry the batch at the next back edge. */
       if (retry) goto ordinaryloop;
     }
-    control = GETARG_A(ip[site->words - 1]);
-    if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
+    if (site->flags != LUA_LOOP_WHILE) {
+      control = GETARG_A(ip[site->words - 1]);
+      if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
+    }
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
 #if LUA_AARCH64_NATIVE_LOOPS
     /* A forwarding loop can batch a private capture or compile a C call.

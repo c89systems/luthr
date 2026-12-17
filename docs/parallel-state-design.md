@@ -381,3 +381,17 @@ portable numeric and callback execution. Apple Silicon uses portable
 specializations including floating-point loop plans and guarded callback
 traces. Guarded execution returns to the interpreter when types, binding
 identity, or runtime admission require the general path.
+
+On x86_64 Linux a conditional loop with a single integer path can keep
+up to eight destinations in machine registers. The compiler checks the
+types of incoming stack values once and excludes slots that may be bound
+by nested closures. Each read of an outer variable resolves the current
+binding and validates its value. Shared integers use a single atomic word
+from initial publication when representable.
+
+The loop checks hooks and the remaining instruction budget before every
+iteration. A failed guard restores the stack and resumes at the original
+instruction. An already evaluated comparison resumes on its selected edge.
+Before the first back edge only destinations already assigned need to be
+restored. Later exits restore every destination, including values carried
+over from the preceding iteration.

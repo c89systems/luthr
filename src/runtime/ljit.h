@@ -72,7 +72,8 @@ enum {
   LUA_LOOP_INTEGERS = 1u << 8, LUA_LOOP_FLOATS = 1u << 9,
   LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
   LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
-  LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13
+  LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13,
+  LUA_LOOP_WHILE = 1u << 14
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
 #if !defined(HARDSTACKTESTS) && \
@@ -266,6 +267,7 @@ LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
 #endif
+LUAI_FUNC int luaJ_integertrace (const Proto *p, int start, int end);
 LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);
 LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,

@@ -264,6 +264,68 @@ static void run(lua_State *L, lua_Integer n) {
   lua_pop(L, 1);
 }
 
+static void check_integer_trace(lua_State *L) {
+  /* The count hook forces ordinary dispatch in the reference run. Exercise
+   * both an early exit before the first back edge and repeated poll exits. */
+  const char *program =
+      "local divisor=4 "
+      "local function reduce(x,n,stop) "
+      "  local i,total=0,0 "
+      "  while i<n do "
+      "    local v=x+i "
+      "    if i>=stop then break end "
+      "    local q=v//divisor "
+      "    total=total+q*7-(v//8); i=i+1 "
+      "  end return total,i end "
+      "local ticks=0 "
+      "local function compare(x,n,stop) "
+      "  local a,b=reduce(x,n,stop) "
+      "  debug.sethook(function() ticks=ticks+1 end,'',29) "
+      "  local c,d=reduce(x,n,stop) "
+      "  debug.sethook() "
+      "  assert(a==c and b==d and math.type(a)==math.type(c)) "
+      "end "
+      "compare(-91,20000,20000) "
+      "assert(ticks>100) "
+      "for _,d in ipairs{1,2,16,3,-7,-1,math.mininteger,math.maxinteger,2.5} "
+      "do "
+      "  divisor=d "
+      "  compare(math.mininteger,120,0); compare(-35,120,1) "
+      "  compare(math.maxinteger,1024,701); compare(-40,120,121) "
+      "  compare(-40,0,1); compare(3.5,23,10) "
+      "end "
+      "divisor=0; local ok,msg=pcall(reduce,2,3,3) "
+      "assert(not ok and msg:match('zero')) "
+      "local calls=0 "
+      "divisor=setmetatable({},{__idiv=function(v) "
+      "  calls=calls+1; coroutine.yield(v); return v end}) "
+      "local co=coroutine.create(function() return reduce(1,2,2) end) "
+      "for i=1,2 do local ok,v=coroutine.resume(co); assert(ok and v==i) end "
+      "local ok,total,i=coroutine.resume(co) "
+      "assert(ok and total==21 and i==2 and calls==2) "
+      "local alt=16; debug.upvaluejoin(reduce,1,function() return alt end,1) "
+      "collectgarbage(); compare(-500,1000,994) "
+      "local function descend(x) "
+      "  local a,b=1,2 "
+      "  while x>0 do a,b=b,-a; x=x-1 end return a,b end "
+      "local a,b=descend(10001); assert(a==2 and b==-1) "
+      "local count,total=0,0 "
+      "while count<128 do count=count+1; total=total+128 end "
+      "assert(count==128 and total==16384) "
+      "return reduce,descend";
+  require(luaL_dostring(L, program) == LUA_OK);
+  for (int i = 1; i <= 2; i++) {
+    const LClosure *closure = lua_topointer(L, i);
+    require(closure && closure->p->sizeloops == 1);
+    const LuaLoopSite *site = closure->p->loops;
+    require(deny_execute ? site->entry == LUA_LOOP_UNAVAILABLE
+                         : site->entry > LUA_LOOP_UNAVAILABLE);
+  }
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->native_loop_bytes == 0);
+}
+
 static void check_serial(lua_State *L) {
   const Proto *proto = load_loop(L);
   run(L, 700);
@@ -2787,16 +2849,46 @@ static void check_native_capture_race(lua_State *L, int joining) {
       "    end "
       "  end; return 51 "
       "end, read";
+  static const char trace_script[] =
+      "local value,other=41,41.0 "
+      "local function read(n) "
+      "  local i=0 "
+      "  while i<n do "
+      "    if value~=41 then break end "
+      "    i=i+1 "
+      "  end return i "
+      "end "
+      "local function original() return value end "
+      "local function alternate() return other end "
+      "assert(read(400)==400) "
+      "return function(reader) "
+      "  start_capture_race() "
+      "  if reader then assert(read(50000)==50000) "
+      "  else "
+      "    for i=1,2000 do "
+      "      value=41.0; debug.upvaluejoin(read,1,alternate,1) "
+      "      value=41; debug.upvaluejoin(read,1,original,1) "
+      "    end "
+      "  end return 51 "
+      "end, read";
+  const char *script = joining == 2 ? trace_script
+                       : joining    ? joining_script
+                                    : writing_script;
   require(pthread_barrier_init(&capture_start, NULL, 3) == 0);
   lua_pushcfunction(L, start_capture_race);
   lua_setglobal(L, "start_capture_race");
   lua_pushcfunction(L, call_many);
   lua_setglobal(L, "call_many");
-  require(luaL_dostring(L, joining ? joining_script : writing_script) ==
-          LUA_OK);
+  require(luaL_dostring(L, script) == LUA_OK);
   callback = lua_topointer(L, 2);
-  require(callback != NULL && callback->p->nativecall != NULL);
-  require(callback->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  require(callback != NULL);
+  if (joining == 2) {
+    require(callback->p->sizeloops == 1);
+    require(callback->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  } else {
+    require(callback->p->nativecall != NULL);
+    require(callback->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  }
   require(luaSC_init(L, &scheduler, &config) == 0);
   for (unsigned i = 0; i < 2; i++) {
     lua_State *child = lua_newthread(L);
@@ -2817,6 +2909,7 @@ static void check_native_capture_race(lua_State *L, int joining) {
   }
   require(luaSC_destroy(L, &scheduler) == 0);
   require(pthread_barrier_destroy(&capture_start) == 0);
+  lua_settop(L, 0);
 }
 
 int main(int argc, char **argv) {
@@ -2892,6 +2985,7 @@ int main(int argc, char **argv) {
                   : LUA_GCGEN);
     check_native_capture_values(L);
     check_native_capture_race(L, 1);
+    check_native_capture_race(L, 2);
   } else if (strcmp(argv[1], "native_calls") == 0) {
     check_native_calls(L);
     check_native_argument_values(L, 1);
@@ -2915,8 +3009,10 @@ int main(int argc, char **argv) {
     lua_gc(L, strcmp(argv[1], "native_methods_incremental") == 0 ? LUA_GCINC
                                                                  : LUA_GCGEN);
     check_native_methods(L);
-  } else
+  } else {
     check_serial(L);
+    check_integer_trace(L);
+  }
   lua_close(L);
   return 0;
 }

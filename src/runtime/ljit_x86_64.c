@@ -758,15 +758,23 @@ static void indexarg (Emitter *e, unsigned reg, unsigned value) {
 
 /* rax holds the cell. x86 loads provide the acquire ordering of
 ** luaF_tryloadshared. Only commit rdx/r8b after validating both words. */
-static void loadwidecapture (Emitter *e) {
+static void loadwidecapture (Emitter *e, int integer) {
   emit(e, 0x48, 0x8b, 0x88);  /* mov rcx, [rax + sequence] */
   word(e, offsetof(UpVal, sequence));
   emit(e, 0xf6, 0xc1, LUA_CELL_WRITING);
   exitif(e, NOT_EQUAL);
   emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + payload] */
   word(e, offsetof(UpVal, value) + offsetof(TValue, value_));
-  emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
-  word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
+  if (integer) {
+    emit(e, 0x80, 0xb8);
+    word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
+    emit(e, LUA_VNUMINT);
+    exitif(e, NOT_EQUAL);
+  }
+  else {
+    emit(e, 0x44, 0x0f, 0xb6, 0x80);  /* movzx r8d, byte [rax + tag] */
+    word(e, offsetof(UpVal, value) + offsetof(TValue, tt_));
+  }
   emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + integer], 0 */
   word(e, offsetof(UpVal, integer));
   emit(e, 0);
@@ -774,6 +782,54 @@ static void loadwidecapture (Emitter *e) {
   emit(e, 0x48, 0x39, 0x88);  /* cmp [rax + sequence], rcx */
   word(e, offsetof(UpVal, sequence));
   exitif(e, NOT_EQUAL);
+}
+
+/* The activation owns private slots and retains the live binding under its
+** bounded claim. A shared read that races a wide store resumes at GETUPVAL. */
+static void loadcapture (Emitter *e, int integer) {
+  unsigned char *local, *wide, *open, *privatevalue, *integer_done, *wide_done;
+  emit(e, 0x4c, 0x39, 0xb0);  /* cmp [rax + sharing], r14 */
+  word(e, offsetof(UpVal, sharing));
+  local = branch(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + packed integer] */
+  word(e, offsetof(UpVal, integer));
+  emit(e, 0x48, 0x85, 0xd2);  /* test rdx, rdx */
+  wide = branch(e, EQUAL);
+  emit(e, 0x48, 0x0f, 0xba, 0xfa, 63);  /* btc rdx, 63 */
+  if (!integer) emit(e, 0x41, 0xb0, LUA_VNUMINT);  /* mov r8b, integer tag */
+  integer_done = branch(e, 0);
+  linkbranch(e, wide, e->next);
+  loadwidecapture(e, integer);
+  wide_done = branch(e, 0);
+  linkbranch(e, local, e->next);
+  emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + owner], 0 */
+  word(e, offsetof(UpVal, owner));
+  emit(e, 0);
+  open = branch(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8d, 0x80);  /* lea rax, [rax + value] */
+  word(e, offsetof(UpVal, value));
+  privatevalue = branch(e, 0);
+  linkbranch(e, open, e->next);
+  emit(e, 0x48, 0x8b, 0x80);  /* mov rax, [rax + level] */
+  word(e, offsetof(UpVal, level));
+  emit(e, 0x49, 0x03, 0x86);  /* add rax, [r14 + stack] */
+  word(e, offsetof(lua_State, stack.p));
+  linkbranch(e, privatevalue, e->next);
+  emit(e, 0x48, 0x8b, 0x10);  /* mov rdx, [rax + payload] */
+  _Static_assert(offsetof(TValue, value_) == 0, "payload at slot start");
+  if (integer) {
+    emit(e, 0x80, 0x78, offsetof(TValue, tt_), LUA_VNUMINT);
+    exitif(e, NOT_EQUAL);
+  }
+  else emit(e, 0x44, 0x0f, 0xb6, 0x40, offsetof(TValue, tt_));
+  linkbranch(e, integer_done, e->next);
+  linkbranch(e, wide_done, e->next);
+}
+
+static void readstackcapture (Emitter *e, unsigned index, int integer) {
+  emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [r12 + upval] */
+  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  loadcapture(e, integer);
 }
 
 static void storecapture (Emitter *e, unsigned a) {
@@ -795,14 +851,7 @@ void readupval (Emitter *e, unsigned a, unsigned b) {
   word(e, offsetof(LuaLoopFrame, closure));
   emit(e, 0x48, 0x8b, 0x80);        /* mov rax, [rax + upval] */
   word(e, offsetof(LClosure, upvals) + b * sizeof(UpVal *));
-  emit(e, 0x4c, 0x39, 0xb0);        /* cmp [rax + sharing], thread */
-  word(e, offsetof(UpVal, sharing));
-  exitif(e, EQUAL);
-  emit(e, 0x48, 0x83, 0xb8);        /* cmp qword [rax + integer], 0 */
-  word(e, offsetof(UpVal, integer));
-  emit(e, 0);
-  exitif(e, NOT_EQUAL);
-  loadwidecapture(e);
+  loadcapture(e, 0);
   storecapture(e, a);
   done = branch(e, 0);
   while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
@@ -1395,6 +1444,8 @@ static const LuaRecordSite * recordprefix (const Proto *p, int start,
   return record;
 }
 
+#include "ljit_trace_x86_64.h"
+
 __attribute__((cold, section(".text.luthr_codegen")))
 int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                unsigned char *code, size_t capacity) {
@@ -1409,6 +1460,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
   _Static_assert(LUA_LOOP_MAX_WORDS <= 64, "the failed claims fit the site mask");
+  if (site->flags == LUA_LOOP_WHILE) return emittrace(&e, p, site);
   for (pc = 0; pc < last; pc++) {
     OpCode op = GET_OPCODE(body[pc]);
     if (op == OP_SETFIELD || op == OP_SETTABLE) e.table_writes = 1;
@@ -1631,47 +1683,6 @@ static void sharedcapture (Emitter *e, unsigned index) {
   exitif(e, NOT_EQUAL);
 }
 
-/* The activation owns private slots and retains the live binding under its
-** bounded claim. A shared read that races a wide store resumes at GETUPVAL. */
-static void readstackcapture (Emitter *e, unsigned dst, unsigned index) {
-  unsigned char *local, *wide, *open, *privatevalue, *integer_done, *wide_done;
-  emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [r12 + upval] */
-  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
-  emit(e, 0x4c, 0x39, 0xb0);  /* cmp [rax + sharing], r14 */
-  word(e, offsetof(UpVal, sharing));
-  local = branch(e, EQUAL);
-  emit(e, 0x48, 0x8b, 0x90);  /* mov rdx, [rax + packed integer] */
-  word(e, offsetof(UpVal, integer));
-  emit(e, 0x48, 0x85, 0xd2);  /* test rdx, rdx */
-  wide = branch(e, EQUAL);
-  emit(e, 0x48, 0x0f, 0xba, 0xfa, 63);  /* btc rdx, 63 */
-  emit(e, 0x41, 0xb0, LUA_VNUMINT);  /* mov r8b, integer tag */
-  integer_done = branch(e, 0);
-  linkbranch(e, wide, e->next);
-  loadwidecapture(e);
-  wide_done = branch(e, 0);
-  linkbranch(e, local, e->next);
-  emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + owner], 0 */
-  word(e, offsetof(UpVal, owner));
-  emit(e, 0);
-  open = branch(e, NOT_EQUAL);
-  emit(e, 0x48, 0x8d, 0x80);  /* lea rax, [rax + value] */
-  word(e, offsetof(UpVal, value));
-  privatevalue = branch(e, 0);
-  linkbranch(e, open, e->next);
-  emit(e, 0x48, 0x8b, 0x80);  /* mov rax, [rax + level] */
-  word(e, offsetof(UpVal, level));
-  emit(e, 0x49, 0x03, 0x86);  /* add rax, [r14 + stack] */
-  word(e, offsetof(lua_State, stack.p));
-  linkbranch(e, privatevalue, e->next);
-  emit(e, 0x48, 0x8b, 0x10);  /* mov rdx, [rax + payload] */
-  _Static_assert(offsetof(TValue, value_) == 0, "payload at slot start");
-  emit(e, 0x44, 0x0f, 0xb6, 0x40, offsetof(TValue, tt_));
-  linkbranch(e, integer_done, e->next);
-  linkbranch(e, wide_done, e->next);
-  storecapture(e, dst);
-}
-
 static void loadstringlength (Emitter *e, unsigned source) {
   unsigned char *is_short;
   emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* movzx edx, byte [r13 + tag] */
@@ -1774,7 +1785,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         continue;
       case OP_GETUPVAL:
         captureadd(&e, p, pc, jumps, &njumps);
-        readstackcapture(&e, a, b);
+        readstackcapture(&e, b, 0);
+        storecapture(&e, a);
         break;
       case OP_SETUPVAL: case OP_GETTABUP:
         emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */

@@ -197,6 +197,18 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
   uint64_t entries = 0, targets = 0, openinputs = 0;
+#if NATIVE_LOOPS
+  if (GET_OPCODE(branch) == OP_JMP && end + 1 < p->sizecode) {
+    span = -GETARG_sJ(branch);
+    if (span < JIT_MIN_WORDS || span > LUA_LOOP_MAX_WORDS || span > end + 1)
+      return -1;
+    start = end + 1 - span;
+    if (!luaJ_integertrace(p, start, end)) return -1;
+    if (flags != NULL) *flags = LUA_LOOP_WHILE;
+    if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
+    return start;
+  }
+#endif
   if (GET_OPCODE(branch) != OP_FORLOOP || end + 1 >= p->sizecode) return -1;
   span = GETARG_Bx(branch);
   if (span < 2 || span > LUA_LOOP_MAX_WORDS || span > end + 1)
