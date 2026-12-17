@@ -25,6 +25,8 @@
   retain their coroutine and admission.
 - Concurrent providers validate VM identity on the registration, avoiding
   contention with the first coroutine's stack updates.
+- Registered callbacks reuse available native call frames when entering
+  C on the provider thread, including nested calls from Lua.
 - Shared collection pacing accounts for slots that start recycling private
   objects after serial initialization, without raising the shared heap limit.
 - Registered callbacks can fill new private tables and bind a named

@@ -960,6 +960,58 @@ static void callback_admission(struct fixture *f, int shared, int one_slot) {
   finish(f);
 }
 
+/* Both providers must be able to enter opaque C with one managed slot.
+ * Collect while each child is suspended, then test the protected boundary
+ * and reuse both callback stacks after errors. */
+static void callback_yield(struct fixture *f) {
+  luthr_lua_scheduler_config config;
+  struct invocation calls[2];
+  pthread_t threads[2];
+  int round, i;
+  memset(&config, 0, sizeof(config));
+  config.parallelism = 1;
+  init_config(f, &config);
+  require(luthr_lua_l_loadstring(
+              f->state,
+              "local id=...; local co=coroutine.create(function() "
+              "local n=coroutine.yield(id); return n+id end); "
+              "local ok,v=coroutine.resume(co); assert(ok and v==id); "
+              "local n=block(); ok,v=coroutine.resume(co,n); "
+              "assert(ok and v==42+id); "
+              "if id<2 then coroutine.yield() end; return v") == LUTHR_LUA_OK);
+  require(luthr_lua_callback_new(f->scheduler, f->state, 2, NULL,
+                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_pop(f->state, 1);
+  for (round = 0; round < 2; round++) {
+    f->entered = f->release = 0;
+    memset(calls, 0, sizeof(calls));
+    for (i = 0; i < 2; i++) {
+      calls[i].fixture = f;
+      calls[i].argument = round * 2 + i;
+      require(pthread_create(&threads[i], NULL, provider, &calls[i]) == 0);
+    }
+    lock(f);
+    while (f->entered != 2)
+      change(f);
+    unlock(f);
+    execute(f, "collectgarbage('collect')");
+    release_block(f);
+    for (i = 0; i < 2; i++) {
+      require(pthread_join(threads[i], NULL) == 0);
+      if (round == 0)
+        require(calls[i].status == LUTHR_LUA_RUNTIME_ERR_RUNTIME &&
+                calls[i].lua_status == LUTHR_LUA_ERRRUN &&
+                strstr(calls[i].error, "yield") != NULL);
+      else
+        require(calls[i].status == LUTHR_LUA_RUNTIME_OK &&
+                calls[i].value == 42 + calls[i].argument);
+    }
+  }
+  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  finish(f);
+}
+
 static void *default_callback_invocations(void *data) {
   struct fixture *f = data;
   struct invocation call;
@@ -1509,6 +1561,8 @@ int main(int argc, char **argv) {
     callbacks(f, 2);
   else if (strcmp(argv[1], "callback_admission") == 0)
     callback_admission(f, 0, 0);
+  else if (strcmp(argv[1], "callback_yield") == 0)
+    callback_yield(f);
   else if (strcmp(argv[1], "callback_automatic") == 0)
     callback_admission(f, 0, 1);
   else if (strcmp(argv[1], "callback_shared") == 0)

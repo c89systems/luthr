@@ -38,7 +38,7 @@ luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown
-    callback callback_budget callback_default_budget callback_shutdown callback_admission callback_automatic callback_shared
+    callback callback_budget callback_default_budget callback_shutdown callback_admission callback_automatic callback_yield callback_shared
     callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit
     load_error preload_registration raw_vm)
@@ -68,7 +68,7 @@ endforeach()
 luthr_test_program(public_tasks_shared public_tasks_test.c)
 luthr_c89(public_tasks_shared)
 target_link_libraries(public_tasks_shared PRIVATE luthr_shared)
-foreach(case IN ITEMS results notifications callback_budget callback_automatic pin_cancel detached_shutdown independent_native_limits
+foreach(case IN ITEMS results notifications callback_budget callback_automatic callback_yield pin_cancel detached_shutdown independent_native_limits
     revoked_default_trace active_default_trace detached_warning_trace
     thread_limit process_thread_limit raw_vm discard_oom preload_registration)
   add_test(NAME public_tasks_shared_${case} COMMAND public_tasks_shared ${case})
@@ -1587,7 +1587,7 @@ set_tests_properties(public_exports PROPERTIES LABELS abi TIMEOUT 10)
 
 set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_results public_tasks_shared_results public_tasks_parallel_load
-  public_tasks_callback public_tasks_callback_admission public_tasks_callback_automatic public_tasks_callback_shared public_tasks_independent_native_limits
+  public_tasks_callback public_tasks_callback_admission public_tasks_callback_automatic public_tasks_callback_yield public_tasks_callback_shared public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)
 add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared

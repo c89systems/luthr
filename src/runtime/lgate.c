@@ -651,7 +651,8 @@ void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
 }
 
 /* A reusable frame with no inherited heap or API scope can be published
-** before dispatch. A scheduled call must already have a pinned permit. */
+** before dispatch. A worker needs a pinned permit. An external provider
+** already owns its native thread for the entire protected callback. */
 luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
             (lua_State *L, StkId func, unsigned status), (L, func, status)) {
   NativeStackContext *context = luaX_boundcontext(L);
@@ -661,19 +662,22 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   LuaStackWord offer = 0;
   if (context->api_region != NULL || ci == NULL ||
       L->stack_last.p - L->top.p <= LUA_MINSTACK ||
-      L->native_depth != 0 || L->world_depth != 0 ||
-      L->object_scopes != NULL)
+      L->world_depth != 0 || L->object_scopes != NULL ||
+      L->resume_with_parent || (L->native_depth != 0 && execution == NULL))
     return NULL;
   if (execution != NULL) {
     if (execution->scheduler == NULL || execution->managed_depth != 1 ||
-        execution->native_depth != 0 || execution->trusted != NULL ||
-        execution->allocation_cache == NULL)
+        execution->trusted != NULL || execution->allocation_cache == NULL)
       return NULL;
     task = execution->context;
-    if (task->root.thread != L || task->external || task->native_pending ||
-        !__atomic_load_n(&task->native, __ATOMIC_RELAXED) ||
-        (offer = task->slot->stack_offer) == 0)
-      return NULL;
+    if (task->root.thread != L || task->native_pending) return NULL;
+    if (task->external) {
+      if (execution->native_depth == 0 || !L->callback_active ||
+          execution->pin_depth != 0) return NULL;
+    }
+    else if (L->native_depth != 0 || execution->native_depth != 0 ||
+             !__atomic_load_n(&task->native, __ATOMIC_RELAXED) ||
+             (offer = task->slot->stack_offer) == 0) return NULL;
   }
   if (L->storage_retired != NULL || luaC_retired(L) != NULL ||
       L->reclaim_pages ||
@@ -687,12 +691,18 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   L->private_spawn = 0;
   luaW_publishnativearguments(L, func);
-  prefernativecarrier(L);
-  L->native_depth = 1;
+  if (L->native_depth == 0) prefernativecarrier(L);
+  L->native_depth++;
   if (task != NULL) {
     if (L->allocation_debt.pending != 0) luaM_withdrawdebt(L);
-    execution->native_depth = 1;
-    publishoffer(L, context, execution, task, offer);
+    execution->native_depth++;
+    if (task->external) {
+      /* A provider can block indefinitely. Return the slot outright and
+      ** retain its callback admission and stack lease through reentry. */
+      release(L, context, LUA_GATE_MANAGED);
+      luaQ_leavemanaged(execution);
+    }
+    else publishoffer(L, context, execution, task, offer);
   }
   else {
     if (L->allocation_debt.pending != 0 ||
@@ -710,15 +720,9 @@ luaAT_entry(, void, luaW_finishnativeframe,
   if (execution != NULL || !tryresume(L, context)) attachstack(L, context);
   if (__atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context)
     luaW_restore(L, (LuaWorldScope){0}, L->native_depth);
-  lua_assert(context->api_region == NULL && L->native_depth == 1);
-  luaX_endnativevalues(&L->stack_gate);
-  L->native_depth = 0;
-  if (execution != NULL) {
-    LuaScheduledTask *task = execution->context;
-    lua_assert(execution->native_depth == 1);
-    execution->native_depth = 0;
-    task->native_used = 1;
-  }
+  lua_assert(context->api_region == NULL && L->native_depth != 0);
+  if (--L->native_depth == 0) luaX_endnativevalues(&L->stack_gate);
+  if (execution != NULL) luaQ_endnative(L, execution);
 }
 #endif
 

@@ -227,6 +227,14 @@ closes admission, and entered calls retain their context until they unwind.
 Successful native stack discovery carries back to the provider's original
 stack context. Each invocation keeps its own overflow recovery state.
 
+When a provider already owns the native thread, a call into C on its
+registered stack can reuse an available C frame. The runtime publishes
+the arguments, releases the managed slot and keeps the callback admission
+and stack lease. Nested returns unwind one native level at a time. Only
+the outermost return clears the stack's preferred native thread. Calls
+that need a call hook, a larger stack or a suspended API scope use the
+ordinary C call path.
+
 Each registration retains a first coroutine and records its owning VM.
 The scheduler checks that identity on the registration so a provider
 does not read the stack header another provider is updating. Higher
