@@ -17,8 +17,8 @@ call so another worker can run Lua while the caller blocks.
 
 - Size automatic managed width from visible logical CPUs and CPU quota. An explicit
   `parallelism` can select other widths within the worker budget. Preserve a
-  spare worker for native admission. Callback admission defaults to the
-  managed width.
+  spare worker for native admission. Callback admission defaults to twice
+  the managed width.
 - Share a default budget of 10,000 Luthr-owned workers across the process.
   Reserve capacity before creating a worker and release it after joining.
   An explicit `carrier_limit` bounds one VM. Automatic native admission can

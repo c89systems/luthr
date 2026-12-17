@@ -126,6 +126,30 @@ static void protectedinvoke (lua_State *L, void *context) {
   setfvalue(s2v(L->top.p++), invoke);
   setpvalue(s2v(L->top.p++), call);
   setobj2s(L, L->top.p++, &call->callback->function);
+#if !defined(HARDSTACKTESTS)
+  /* Build invoke's stack, including its working copy of the function,
+  ** before publishing the frame. The provider can start marshalling
+  ** without rediscovering its context through the detached C API.
+  ** Keep the trampoline for hooks, stack growth and nested calls. */
+  if (call->root != NULL && getCcalls(L) < LUAI_MAXCCALLS - 1 &&
+      L->stack_last.p - L->top.p > LUA_MINSTACK + 1) {
+    NativeStackContext *native;
+    luaD_checknativestack(L);
+    setobj2s(L, L->top.p++, &call->callback->function);
+    L->nCcalls += nyci;
+    native = luaW_trynativeframe(L, function, 1);
+    if (native != NULL) {
+      call->invoke(L, call->context);
+      luaW_finishnativeframe(L, native);
+      if (l_unlikely(luaTK_hasstops(L))) luaTK_checkstop(L);
+      luaD_poscall(L, L->ci, 0);
+      L->nCcalls -= nyci;
+      return;
+    }
+    L->nCcalls -= nyci;
+    --L->top.p;
+  }
+#endif
   luaD_callnoyield(L, function, 0);
 }
 

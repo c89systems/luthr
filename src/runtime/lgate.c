@@ -408,8 +408,12 @@ l_sinline void publishoffer (lua_State *L, NativeStackContext *context,
   execution->managed_depth = 0;
   luaSC_noteoffer(task->slot);
   luaX_releaseto(L, cast(uintptr_t, context) | LUA_GATE_MANAGED, offer);
-  /* A waiter that scanned before the combined withdrawal must be woken. */
-  if (__atomic_load_n(&task->scheduler->reentry_waiting, __ATOMIC_SEQ_CST) != 0)
+  /* A waiter can have scanned before publication. Providers have no
+  ** worker watching them on a single slot, so service queued work too. */
+  if (__atomic_load_n(&task->scheduler->reentry_waiting, __ATOMIC_SEQ_CST) != 0 ||
+      (task->external &&
+       (__atomic_load_n(&task->scheduler->ready_slots, __ATOMIC_SEQ_CST) != 0 ||
+        (task->scheduler->config.slots > 1 && luaC_workerready(task->scheduler->global)))))
     luaSC_releaseslot(task);
 }
 
@@ -423,7 +427,10 @@ static int offerstack (lua_State *L, NativeStackContext *context,
        execution->native_depth <= execution->trusted->native_depth))
     return 0;
   task = execution->context;
-  if (task->external || task->root.thread != L || task->slot->stack_offer == 0)
+  /* The final unlock retires the provider's lease. Never leave a slot
+  ** pointing into the registration once that activation is gone. */
+  if (task->root.thread != L || task->slot->stack_offer == 0 ||
+      (task->external && !L->callback_active))
     return 0;
   publishoffer(L, context, execution, task, task->slot->stack_offer);
   return 1;
@@ -670,14 +677,14 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
         execution->trusted != NULL || execution->allocation_cache == NULL)
       return NULL;
     task = execution->context;
-    if (task->root.thread != L || task->native_pending) return NULL;
+    if (task->root.thread != L || task->native_pending ||
+        (offer = task->slot->stack_offer) == 0) return NULL;
     if (task->external) {
       if (execution->native_depth == 0 || !L->callback_active ||
           execution->pin_depth != 0) return NULL;
     }
     else if (L->native_depth != 0 || execution->native_depth != 0 ||
-             !__atomic_load_n(&task->native, __ATOMIC_RELAXED) ||
-             (offer = task->slot->stack_offer) == 0) return NULL;
+             !__atomic_load_n(&task->native, __ATOMIC_RELAXED)) return NULL;
   }
   if (L->storage_retired != NULL || luaC_retired(L) != NULL ||
       L->reclaim_pages ||
@@ -696,13 +703,7 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   if (task != NULL) {
     if (L->allocation_debt.pending != 0) luaM_withdrawdebt(L);
     execution->native_depth++;
-    if (task->external) {
-      /* A provider can block indefinitely. Return the slot outright and
-      ** retain its callback admission and stack lease through reentry. */
-      release(L, context, LUA_GATE_MANAGED);
-      luaQ_leavemanaged(execution);
-    }
-    else publishoffer(L, context, execution, task, offer);
+    publishoffer(L, context, execution, task, offer);
   }
   else {
     if (L->allocation_debt.pending != 0 ||
@@ -957,6 +958,13 @@ luaAT_entry(l_noipa, int, luaX_callenter,
 #endif
   if (context->api_region == NULL &&
       (execution == NULL || execution->native_depth != 0)) {
+    /* For a regular call, claim the offered slot and enter the world in
+    ** one step. A missed claim still gets the ordinary scalar probe. */
+    if (execution != NULL && status == NULL && !context->compiled_reentry &&
+        !context->scalar_reentry && reclaimstack(L, context, 0)) {
+      preparecall(L, context);
+      return 0;
+    }
     if (status == NULL && context->compiled_reentry) {
       unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
       unsigned entry = 0;

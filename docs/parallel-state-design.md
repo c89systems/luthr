@@ -227,13 +227,21 @@ closes admission, and entered calls retain their context until they unwind.
 Successful native stack discovery carries back to the provider's original
 stack context. Each invocation keeps its own overflow recovery state.
 
-When a provider already owns the native thread, a call into C on its
-registered stack can reuse an available C frame. The runtime publishes
-the arguments, releases the managed slot and keeps the callback admission
-and stack lease. Nested returns unwind one native level at a time. Only
-the outermost return clears the stack's preferred native thread. Calls
-that need a call hook, a larger stack or a suspended API scope use the
-ordinary C call path.
+The protected outer entry can prepare a reusable C frame with the registered
+function already on top. The provider starts marshalling on its own thread.
+Calls that need a call hook, a larger stack or a suspended API scope use
+the ordinary C call path. Nested returns unwind one native level at a time.
+Only the outermost return clears the stack's preferred native thread.
+
+On withdrawal into C, the runtime publishes the arguments and can encode
+the managed slot in the registered stack's gate. Reentry can atomically
+claim the stack and slot together. A competing native return, worker or
+collector can claim the slot by clearing its code in the gate. Workers
+check provider offers before sleeping, even on a single slot. The provider
+keeps its callback admission and stack lease throughout. The slot identifies
+the leased Lua thread so recall never needs to inspect a foreign C stack.
+The final unlock returns capacity and the provider waits for any outstanding
+recall to finish before releasing the lease.
 
 Each registration retains a first coroutine and records its owning VM.
 The scheduler checks that identity on the registration so a provider

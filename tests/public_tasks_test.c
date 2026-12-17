@@ -1012,6 +1012,64 @@ static void callback_yield(struct fixture *f) {
   finish(f);
 }
 
+static void blocked_marshal(luthr_lua_state *L, void *data) {
+  struct invocation *call = data;
+  require(!luthr_lua_isyieldable(L) && luthr_lua_isfunction(L, -1));
+  if (!call->argument)
+    luthr_lua_pop(L, block_in(L, call->fixture));
+  luthr_lua_call(L, 0, 2);
+  if (call->argument)
+    luthr_lua_pop(L, block_in(L, call->fixture));
+  call->value = (int)integer(L, -2);
+  luthr_lua_toclose(L, -1);
+}
+
+static void *blocked_provider(void *data) {
+  struct invocation *call = data;
+  call->status = luthr_lua_callback_call(
+      call->fixture->callback, blocked_marshal, call, &call->lua_status,
+      call->error, sizeof(call->error));
+  return NULL;
+}
+
+/* Queue work only after the provider has stopped in opaque C. No other
+ * managed slot or native return can rescue the worker. Exercise both
+ * directions of the call and retain its results across collection. */
+static void callback_handoff(struct fixture *f) {
+  luthr_lua_scheduler_config config;
+  struct invocation call;
+  pthread_t thread;
+  int round;
+  memset(&config, 0, sizeof(config));
+  config.parallelism = config.callback_limit = 1;
+  init_config(f, &config);
+  execute(f, "closed=0");
+  require(luthr_lua_l_loadstring(
+              f->state, "return 42, setmetatable({}, {__close=function() "
+                        "closed=closed+1 end})") == LUTHR_LUA_OK);
+  require(luthr_lua_callback_new(f->scheduler, f->state, 1, NULL,
+                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_pop(f->state, 1);
+  for (round = 0; round < 2; round++) {
+    f->entered = f->release = 0;
+    memset(&call, 0, sizeof(call));
+    call.fixture = f;
+    call.argument = round;
+    require(pthread_create(&thread, NULL, blocked_provider, &call) == 0);
+    entered(f);
+    submit(f, 0, "collectgarbage('collect'); return 1", NULL);
+    require(await(f, 0, LUTHR_LUA_RUNTIME_OK).result_count == 1);
+    discard(f, 0);
+    release_block(f);
+    require(pthread_join(thread, NULL) == 0);
+    require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
+  }
+  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  execute(f, "collectgarbage('collect'); assert(closed==2)");
+  finish(f);
+}
+
 static void *default_callback_invocations(void *data) {
   struct fixture *f = data;
   struct invocation call;
@@ -1563,6 +1621,8 @@ int main(int argc, char **argv) {
     callback_admission(f, 0, 0);
   else if (strcmp(argv[1], "callback_yield") == 0)
     callback_yield(f);
+  else if (strcmp(argv[1], "callback_handoff") == 0)
+    callback_handoff(f);
   else if (strcmp(argv[1], "callback_automatic") == 0)
     callback_admission(f, 0, 1);
   else if (strcmp(argv[1], "callback_shared") == 0)

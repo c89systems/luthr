@@ -78,8 +78,11 @@ static void releasethread (void) {
   __atomic_fetch_sub(&thread_budget, 1, __ATOMIC_RELEASE);
 }
 
-enum { NATIVE_SLOT_TAG = 1, TASK_SLOT_TAG = 2, SLOT_TAGS = 3 };
+enum {
+  NATIVE_SLOT_TAG = 1, TASK_SLOT_TAG = 2, PROVIDER_SLOT_TAG = 3, SLOT_TAGS = 3
+};
 _Static_assert(_Alignof(LuaScheduledTask) > SLOT_TAGS &&
+               _Alignof(lua_State) > SLOT_TAGS &&
                _Alignof(LuaCarrier) > SLOT_TAGS &&
                _Alignof(LuaExecution) > SLOT_TAGS &&
                _Alignof(NativeStackContext) > SLOT_TAGS,
@@ -512,9 +515,17 @@ static void bindslot (LuaScheduledTask *task, LuaExecutionSlot *slot) {
   task->fiber.execution.allocation_cache = slot != NULL ? &slot->allocation : NULL;
 }
 
+static void *workerowner (LuaScheduledTask *task) {
+  lua_assert(!task->external);
+  return cast(void *, cast(uintptr_t, task) | TASK_SLOT_TAG);
+}
+
 static void *taskowner (LuaScheduledTask *task) {
-  return task->external ? cast(void *, task)
-         : cast(void *, cast(uintptr_t, task) | TASK_SLOT_TAG);
+  if (!task->external) return workerowner(task);
+  /* Provider tasks live on foreign stacks. Only expose the leased Lua
+  ** thread to recall. During stack construction there is no lease yet. */
+  if (task->root.thread == NULL) return task;
+  return cast(void *, cast(uintptr_t, task->root.thread) | PROVIDER_SLOT_TAG);
 }
 
 /* A nested coroutine or an unencoded slot offers capacity here instead of
@@ -528,8 +539,8 @@ static int changeslot (LuaExecutionSlot *slot, void *previous, void *next) {
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
-static int takeoffer (LuaScheduledTask *task, LuaStackWord offer) {
-  LuaStackGate *gate = &task->root.thread->stack_gate;
+static int takeoffer (lua_State *L, LuaStackWord offer) {
+  LuaStackGate *gate = &L->stack_gate;
   LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST);
   do {
     if ((word & LUA_GATE_OFFER_MASK) != offer) return 0;
@@ -538,21 +549,28 @@ static int takeoffer (LuaScheduledTask *task, LuaStackWord offer) {
   return 1;
 }
 
-/* Callers hold the scheduler mutex. The task record cannot disappear and
-** an incomplete task still owns its root. The gate identifies this slot,
-** even if the task released and later acquired capacity while we looked. */
+/* Under the scheduler mutex the recall flag protects either a scheduled
+** task's root or a provider's stack lease until the last gate access.
+** The gate identifies this slot even if the owner changed in between. */
 static int recallslot (LuaScheduler *s, LuaExecutionSlot *slot, void *owner,
                        void *next) {
   uintptr_t tagged = cast(uintptr_t, owner);
-  if (tagged & NATIVE_SLOT_TAG) return changeslot(slot, owner, next);
-  if ((tagged & TASK_SLOT_TAG) && slot->stack_offer != 0) {
-    LuaScheduledTask *task = cast(LuaScheduledTask *, tagged & ~cast(uintptr_t, SLOT_TAGS));
-    int taken;
+  if ((tagged & SLOT_TAGS) == NATIVE_SLOT_TAG) return changeslot(slot, owner, next);
+  if (((tagged & SLOT_TAGS) == TASK_SLOT_TAG ||
+       (tagged & SLOT_TAGS) == PROVIDER_SLOT_TAG) && slot->stack_offer != 0) {
+    void *record = cast(void *, tagged & ~cast(uintptr_t, SLOT_TAGS));
+    int taken = 0;
     /* Announce the borrow, then revalidate identity before dereferencing.
     ** Retirement either observes the borrow or has removed this owner. */
     __atomic_store_n(&s->recalling, 1, __ATOMIC_SEQ_CST);
-    taken = __atomic_load_n(&slot->owner, __ATOMIC_SEQ_CST) == owner &&
-            !luaSC_complete(task) && takeoffer(task, slot->stack_offer);
+    if (__atomic_load_n(&slot->owner, __ATOMIC_SEQ_CST) == owner) {
+      if ((tagged & SLOT_TAGS) == PROVIDER_SLOT_TAG)
+        taken = takeoffer(record, slot->stack_offer);
+      else {
+        LuaScheduledTask *task = record;
+        taken = !luaSC_complete(task) && takeoffer(task->root.thread, slot->stack_offer);
+      }
+    }
     if (taken) {
       __atomic_store_n(&slot->busy, 0, __ATOMIC_SEQ_CST);
       __atomic_store_n(&slot->owner, next, __ATOMIC_SEQ_CST);
@@ -561,6 +579,15 @@ static int recallslot (LuaScheduler *s, LuaExecutionSlot *slot, void *owner,
     return taken;
   }
   return 0;
+}
+
+/* After withdrawing the owner, join any recall that could still see
+** its address before releasing the task root or callback stack. */
+static void finishrecall (LuaScheduler *s) {
+  if (__atomic_load_n(&s->recalling, __ATOMIC_SEQ_CST)) {
+    lock(s);
+    unlock(s);
+  }
 }
 
 /* A slot has become available. Give a blocked native return first access.
@@ -616,7 +643,7 @@ static int releaseslot (LuaScheduledTask *task) {
   }
   bindslot(task, NULL);
   task->stack_offer = 0;
-  if (offer != 0 && !takeoffer(task, offer)) return 0;
+  if (offer != 0 && !takeoffer(task->root.thread, offer)) return 0;
   if (managed || offer != 0) releaseownedslot(slot, task);
   else if (!changeslot(slot, nativeowner(task), NULL)) return 0;
   return 1;
@@ -725,7 +752,7 @@ static int reclaimoffer (LuaExecution *execution) {
   LuaStackWord offer = task->stack_offer;
   if (slot == NULL) return 0;
   task->stack_offer = 0;
-  if (offer != 0 ? !takeoffer(task, offer)
+  if (offer != 0 ? !takeoffer(task->root.thread, offer)
                  : !changeslot(slot, nativeowner(task), taskowner(task))) return 0;
   execution->allocation_cache = &slot->allocation;
   return 1;
@@ -1778,7 +1805,7 @@ l_sinline void assignslot (LuaCarrier *carrier, LuaScheduledTask *task,
                              LuaExecutionSlot *slot, unsigned index) {
   LuaScheduler *s = carrier->scheduler;
   unsigned cursor = index + 1 == s->config.slots ? 0 : index + 1;
-  __atomic_store_n(&slot->owner, taskowner(task), __ATOMIC_SEQ_CST);
+  __atomic_store_n(&slot->owner, workerowner(task), __ATOMIC_SEQ_CST);
   bindslot(task, slot);
   task->slice_deadline = 0;
   task->ready_deadline = 0;
@@ -1796,6 +1823,18 @@ static void binddispatched (LuaCarrier *carrier, LuaScheduledTask *task,
   assignslot(carrier, task, slot, index);
 }
 
+/* The locked scan is the last chance before sleeping. A provider can
+** stay outside Lua indefinitely, even with no worker native permits.
+** Take its offer immediately. Worker offers keep their grace period. */
+static int claimdispatchslot (LuaScheduler *s, LuaExecutionSlot *slot,
+                              void *next, int locked) {
+  void *owner = NULL;
+  if (__atomic_compare_exchange_n(&slot->owner, &owner, next, 0,
+                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 1;
+  return locked && (cast(uintptr_t, owner) & SLOT_TAGS) == PROVIDER_SLOT_TAG &&
+         recallslot(s, slot, owner, next);
+}
+
 static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
   LuaScheduler *s = carrier->scheduler;
   unsigned i;
@@ -1807,13 +1846,9 @@ static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
   for (i = 0; i < s->config.slots; i++) {
     unsigned index = (carrier->cursor + i) % s->config.slots;
     LuaExecutionSlot *slot = &s->slots[index];
-    void *expected = NULL;
     LuaScheduledTask *task;
-    /* The carrier address is a temporary reservation, never dereferenced as
-    ** a task. No managed operation starts until bindslot replaces it. */
-    if (!__atomic_compare_exchange_n(&slot->owner, &expected,
-          cast(LuaScheduledTask *, carrier), 0,
-          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+    /* The carrier address is a temporary reservation until bindslot. */
+    if (!claimdispatchslot(s, slot, carrier, locked)) continue;
     task = localwork(s, index, carrier);
     if (task == NULL) {
       __atomic_store_n(&slot->owner, NULL, __ATOMIC_SEQ_CST);
@@ -1839,9 +1874,7 @@ static LuaExecutionSlot *dispatchcollector (LuaCarrier *carrier) {
   if (!serving(carrier) || !collectorready(s)) return NULL;
   for (i = 0; i < s->config.slots; i++) {
     LuaExecutionSlot *slot = &s->slots[(carrier->cursor + i) % s->config.slots];
-    void *expected = NULL;
-    if (__atomic_compare_exchange_n(&slot->owner, &expected,
-          &slot->collector_execution, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    if (claimdispatchslot(s, slot, &slot->collector_execution, 1)) {
       s->gc_active++;
       return slot;
     }
@@ -2796,10 +2829,7 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
   /* Slot recall holds this mutex while inspecting an incomplete task's
   ** Lua root. Wait for that inspection before removing the root. */
   if (!luaSC_complete(task)) return LUA_TK_PENDING;
-  if (__atomic_load_n(&s->recalling, __ATOMIC_SEQ_CST)) {
-    lock(s);
-    unlock(s);
-  }
+  finishrecall(s);
   if (local != NULL && task->root.reusable)
     __atomic_fetch_add(&task->root.thread->operation_roots, 1, __ATOMIC_RELEASE);
   result = luaTK_collect(L, &task->root, status, results);
@@ -2993,6 +3023,9 @@ void luaSC_callbackhome (LuaExecution *execution, LuaCallbackEntry *entry) {
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       home = candidate;
   }
+  /* Fix the owner identity before the first managed slot acquisition. */
+  lua_assert(task->slot == NULL);
+  task->root.thread = entry->slot->thread;
   task->home = (home - 1 + entry->slot->index) % s->config.slots;
   task->root.shard = cast_byte(task->home % LUA_TASK_SHARDS);
 }
@@ -3059,6 +3092,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   }
   lua_assert(task.slot == NULL && task.waiter == NULL &&
              task.fiber.execution.allocation_cache == NULL);
+  finishrecall(s);
   finishcallback(s);
   luaCB_leave(&entry);
   return status;

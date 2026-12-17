@@ -138,6 +138,13 @@ on this scheduler must be serialized. Managed parallelism still bounds how
 many calls can run Lua at once. A host mutex held across entry still
 serializes those calls.
 
+When a provider enters native code, it keeps its callback stack. The
+scheduler can offer its managed slot for reuse through the stack's ownership
+word. A short native call can then reclaim both in one atomic operation.
+Another provider, a queued Lua task or a collector can take the slot while
+the first provider is still in C. In that case the returning provider waits
+for managed capacity before continuing Lua on its original stack.
+
 An outer scheduled callback can allocate temporary tables, strings and
 userdata in a private part of the VM heap. References to shared objects
 remain visible to the collector. Publishing a private object transfers its
