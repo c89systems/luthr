@@ -1407,22 +1407,25 @@ l_sinline Table *gettable (lua_State *L, int idx, LuaNativeRoot *indexed) {
   return hvalue(t);
 }
 
-static Table *tryregistryreferences (lua_State *L) {
+l_sinline __attribute__((always_inline)) Table *tryregistryreferences (
+    lua_State *L) {
   TValue registry;
-  if (!luaX_trysharedaccess(L, LUA_WORLD_ARM_TRACE))
+  if (!luaX_trysharedticket(L, LUA_WORLD_ARM_TRACE,
+                            L == mainthread(G(L)) ? LUA_GATE_VALUES : 0))
     return NULL;
   luaX_invalidatearguments(&L->stack_gate);
   /* Keep an extra slot available to retain the directory through a wake
   ** after withdrawing the storage ticket. */
   if (!isLua(L->ci) && L->top.p < L->ci->top.p &&
-      luaA_tryregistry(G(L), &registry) && ttistable(&registry))
+      luaA_readslot(&G(L)->registry_sequence, &G(L)->l_registry, &registry) &&
+      ttistable(&registry))
     return hvalue(&registry);
   luaX_leavesharedread(L);
   return NULL;
 }
 
-static void finishregistryreference (lua_State *L, Table *table,
-                                      const LuaPartNotice *notice) {
+l_sinline __attribute__((always_inline)) void finishregistryreference (
+    lua_State *L, Table *table, const LuaPartNotice *notice) {
   if (notice->flags != 0) {
     sethvalue2s(L, L->top.p, table);
     api_incr_top(L);
@@ -1437,25 +1440,13 @@ static void finishregistryreference (lua_State *L, Table *table,
   }
 }
 
-int luaA_ref (lua_State *L, int idx) {
+static __attribute__((noinline)) int reflocked (lua_State *L, int idx) {
   LuaNativeRoot value, indexed;
   LuaObjectScope scope;
   Table *table;
   TValue link;
   lua_Integer head = 0;
   int ref;
-  if (idx == LUA_REGISTRYINDEX && (table = tryregistryreferences(L)) != NULL) {
-    LuaPartNotice notice = {0};
-    const TValue *value;
-    int nil;
-    api_checkpop(L, 1);
-    value = s2v(L->top.p - 1);
-    nil = ttisnil(value);
-    ref = nil ? 0 : luaH_tryref(L, table, value, &notice);
-    if (nil || ref != 0) L->top.p--;
-    finishregistryreference(L, table, &notice);
-    if (nil || ref != 0) return ref;
-  }
   lua_lock(L);
   api_checkpop(L, 1);
   if (ttisnil(s2v(L->top.p - 1))) {
@@ -1496,17 +1487,29 @@ int luaA_ref (lua_State *L, int idx) {
   return ref;
 }
 
-void luaA_unref (lua_State *L, int idx, int ref) {
+int luaA_ref (lua_State *L, int idx) {
+  Table *table;
+  int ref;
+  if (idx == LUA_REGISTRYINDEX && (table = tryregistryreferences(L)) != NULL) {
+    LuaPartNotice notice = {0};
+    const TValue *value;
+    int nil;
+    api_checkpop(L, 1);
+    value = s2v(L->top.p - 1);
+    nil = ttisnil(value);
+    ref = nil ? 0 : luaH_tryref(L, table, value, &notice);
+    if (nil || ref != 0) L->top.p--;
+    finishregistryreference(L, table, &notice);
+    if (nil || ref != 0) return ref;
+  }
+  return reflocked(L, idx);
+}
+
+static __attribute__((noinline)) void unreflocked (lua_State *L, int idx, int ref) {
   LuaNativeRoot indexed;
   LuaObjectScope scope;
   Table *table;
   TValue head;
-  if (idx == LUA_REGISTRYINDEX && (table = tryregistryreferences(L)) != NULL) {
-    LuaPartNotice notice = {0};
-    int released = luaH_tryunref(L, table, ref, &notice);
-    finishregistryreference(L, table, &notice);
-    if (released) return;
-  }
   lua_lock(L);
   table = gettable(L, idx, &indexed);
   if (!luaH_unref(L, table, ref)) {
@@ -1521,6 +1524,17 @@ void luaA_unref (lua_State *L, int idx, int ref) {
   }
   luaR_poproot(L, &indexed);
   lua_unlock(L);
+}
+
+void luaA_unref (lua_State *L, int idx, int ref) {
+  Table *table;
+  if (idx == LUA_REGISTRYINDEX && (table = tryregistryreferences(L)) != NULL) {
+    LuaPartNotice notice = {0};
+    int released = luaH_tryunref(L, table, ref, &notice);
+    finishregistryreference(L, table, &notice);
+    if (released) return;
+  }
+  unreflocked(L, idx, ref);
 }
 
 

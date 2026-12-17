@@ -4477,9 +4477,9 @@ static void endreferences (lua_State *L, Table *table, LuaHashPart *part,
 
 /* Return zero when the caller must prepare more storage without the claim.
 ** Released slots keep their next local index in the table's integer cell. */
-static int assignreference (lua_State *L, Table *table, LuaHashPart *part,
-                             unsigned lane, const TValue *value,
-                             LuaHashGrowth *growth, LuaPartSize *needed) {
+l_sinline __attribute__((always_inline)) int assignreference (
+    lua_State *L, Table *table, LuaHashPart *part, unsigned lane,
+    const TValue *value, LuaHashGrowth *growth, LuaPartSize *needed) {
   unsigned rank = part->reffree != 0 ? part->reffree : part->refend + 1;
   lua_Integer key = luaH_indexfrompart(lane, rank);
   unsigned capacity = luaH_partcapacity(part->array);
@@ -4487,6 +4487,7 @@ static int assignreference (lua_State *L, Table *table, LuaHashPart *part,
   Value *block;
   if (key > INT_MAX || key > MAXASIZE) return -1;
   if (rank > capacity) {
+    if (needed == NULL) return 0;
     unsigned next = capacity == 0 ? 4 : capacity * 2;
     *needed = (LuaPartSize){next, capacity, LUA_PART_KEEP_HASH, 0, 0, 0, 0};
     if (growth == NULL || growth->size.array != next || !currentblocks(part, growth))
@@ -4513,7 +4514,7 @@ int luaH_ref (lua_State *L, Table *table, TValue *value) {
   int result, partition;
   if (dir == NULL) return 0;
   luaA_sharevalue(L, value);
-  lane = referencelane(L);
+  lane = L == mainthread(G(L)) ? LUA_MAIN_REFS : referencelane(L);
   part = luaH_part(dir, lane);
   partition = beginreferences(L, table, part, &scope);
   result = assignreference(L, table, part, lane, value, NULL, &needed);
@@ -4586,21 +4587,36 @@ int luaH_readref (lua_State *L, lua_Integer key, TValue *value) {
   return 1;
 }
 
+/* The SC main stack claim precedes both owner observations. A conflicting
+** ordinary writer checks that claim after acquiring its own gate. */
+l_sinline int mainreference (lua_State *L, Table *table, LuaHashPart *part) {
+  lua_assert(luaH_mainrefs(G(L)));
+  return !(__atomic_load_n(&part->gate, __ATOMIC_SEQ_CST) & LUA_HASH_WRITING) &&
+         luaA_lockowner(&table->access) == NULL &&
+         luaH_sharedwriteallowed(L, table) &&
+         !(__atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) & 1);
+}
+
 int luaH_tryref (lua_State *L, Table *table, const TValue *value,
                   LuaPartNotice *notice) {
   LuaHashDirectory *dir = referencedirectory(table);
   unsigned offer, lane;
   LuaHashPart *part;
-  LuaPartSize needed;
   int result;
   if (dir == NULL || !published(value) ||
       (iscollectable(value) && luaC_taskobject(gcvalue(value)))) return 0;
+  if (L == mainthread(G(L))) {
+    part = luaH_part(dir, LUA_MAIN_REFS);
+    if (!mainreference(L, table, part)) return 0;
+    result = assignreference(L, table, part, LUA_MAIN_REFS, value, NULL, NULL);
+    return result > 0 ? result : 0;
+  }
   offer = cast_uint((__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
                      LUA_GATE_OFFER_MASK) >> LUA_GATE_OFFER_SHIFT);
   lane = offer != 0 ? 1 + (offer - 1) % (LUA_HASH_PARTS - 1) : referencelane(L);
   part = luaH_part(dir, lane);
   if (!tryreferencepart(L, table, part, notice)) return 0;
-  result = assignreference(L, table, part, lane, value, NULL, &needed);
+  result = assignreference(L, table, part, lane, value, NULL, NULL);
   luaH_openpart(table, part, notice);
   return result > 0 ? result : 0;
 }
@@ -4612,6 +4628,11 @@ int luaH_tryunref (lua_State *L, Table *table, int ref, LuaPartNotice *notice) {
   if (dir == NULL) return 0;
   if (ref <= LUA_RIDX_LAST || (rank = partarrayindex(ref)) == 0) return 1;
   part = luaH_part(dir, integerpart(ref));
+  if (L == mainthread(G(L)) && part == luaH_part(dir, LUA_MAIN_REFS)) {
+    if (!mainreference(L, table, part)) return 0;
+    releasereference(L, table, part, rank);
+    return 1;
+  }
   if (!tryreferencepart(L, table, part, notice)) return 0;
   releasereference(L, table, part, rank);
   luaH_openpart(table, part, notice);

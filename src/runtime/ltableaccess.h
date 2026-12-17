@@ -406,6 +406,16 @@ LUAI_FUNC LuaTableWriter *luaH_claimwriter (lua_State *, Table *, const void *, 
 LUAI_FUNC LuaTableWriter *luaH_borrowlayout (lua_State *, Table *, const void *, uint64_t);
 LUAI_FUNC int luaH_beginsplit (Table *, LuaTableWriter *, Value *, uint64_t);
 LUAI_FUNC void luaH_releasewriter (lua_State *, Table *, LuaTableWriter *);
+/* Only registry transactions combine the stack and shared ticket bits.
+** The last array lane is outside the set used by string hash writes. */
+enum { LUA_MAIN_REFS = LUA_ARRAY_SHARDS };
+_Static_assert(LUA_ARRAY_SHARDS > LUA_HASH_SHARDS, "separate reference lane");
+l_sinline int luaH_mainrefs (global_State *g) {
+  unsigned mask = LUA_GATE_VALUES | LUA_GATE_SHARED_READ;
+  return (__atomic_load_n(&mainthread(g)->stack_gate.values,
+                          __ATOMIC_SEQ_CST) & mask) == mask;
+}
+
 /* One grants admission, zero rejects the layout, and minus one means busy. */
 LUAI_FUNC int luaH_claimpart (lua_State *, Table *, LuaHashPart *, uint64_t);
 LUAI_FUNC void luaH_releasepart (lua_State *, Table *, LuaHashPart *);

@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Bounded main-stack registry operations use one claim for the stack
+  and its reference partition. Siblings can still release those references.
 - Buffered channels can complete under the existing object gate when
   no waiter has released it. The VM dispatches managed light C functions
   directly through the C call path.

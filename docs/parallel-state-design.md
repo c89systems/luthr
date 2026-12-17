@@ -50,6 +50,22 @@ lookup and verifies that the partition stayed stable. This lets a host
 replace a value with another of the same type without invalidating the
 location. Other stacks can read the registry independently.
 
+The main stack allocates registry references in the last array partition,
+outside the string hash partitions. For bounded `luaL_ref` and `luaL_unref`
+operations, it publishes both the values and shared-read bits in one stack
+claim. That claim also reserves the main partition once the caller has
+checked that neither a partition writer nor a layout owner is present.
+Ordinary writers check the main claim after taking the partition gate.
+The sequentially consistent claim and checks ensure that at least one
+side sees the conflict. A layout owner closes admission before waiting
+for an earlier claim to finish. A collector can defer that scan.
+
+The bounded writer retains the storage ticket through the value update,
+partition version changes and GC barriers. It releases the ticket before
+any wake, allocation or retry. A sibling returning a reference uses the
+partition gate. The reservation belongs to the Lua stack, so a different
+host thread can take it on the next call.
+
 The VM shares one weak binding hint for each of `_LOADED` and `_PRELOAD`.
 Readers copy a hint under its sequence counter before following any
 pointers. Managed admission retains storage while readers check the

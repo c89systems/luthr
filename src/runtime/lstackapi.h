@@ -305,17 +305,22 @@ l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
 
 /* A reader publishes its claim before checking whether admission is closed.
 ** A reclaimer either sees that claim or orders the reader after withdrawal. */
-l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
+l_sinline __attribute__((always_inline)) int luaX_trysharedticket (
+    lua_State *L, unsigned requests, LuaStackWord flags) {
   LuaWorldControl control;
   if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
       ~LUA_GATE_OFFER_MASK) return 0;
   control = luaW_control(&G(L)->world);
   requests |= LUA_WORLD_STORAGE_CLOSED;
   if (control & requests) return 0;
-  if (!luaX_claimvalues(&L->stack_gate, sharedticket(control))) return 0;
+  if (!luaX_claimvalues(&L->stack_gate, sharedticket(control) | flags)) return 0;
   if (l_likely(luaX_boundedready(L, requests))) return 1;
   luaX_leavesharedread(L);
   return 0;
+}
+
+l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
+  return luaX_trysharedticket(L, requests, 0);
 }
 
 l_sinline int luaX_trysharedread (lua_State *L) {

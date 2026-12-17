@@ -373,6 +373,58 @@ static void check_reference_changes(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+/* A sibling can return references to the main stack's free list while
+ * the main stack consumes it. Change the layout during the handoff too. */
+enum { reference_count = 1024 };
+struct reference_run {
+  lua_State *sibling;
+  int refs[reference_count];
+  unsigned ready;
+};
+
+static void *return_references(void *data) {
+  struct reference_run *run = data;
+  lua_State *L = run->sibling;
+  __atomic_store_n(&run->ready, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < reference_count; i++) {
+    int ref = run->refs[i];
+    require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == -i);
+    lua_pop(L, 1);
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    if (i % 32 == 0) {
+      lua_newtable(L);
+      lua_setmetatable(L, LUA_REGISTRYINDEX);
+    }
+  }
+  lua_pushnil(L);
+  lua_setmetatable(L, LUA_REGISTRYINDEX);
+  return NULL;
+}
+
+static void check_reference_handoff(lua_State *L) {
+  struct reference_run run = {lua_newthread(L), {0}, 0};
+  pthread_t worker;
+  int live[reference_count];
+  for (int i = 0; i < reference_count; i++) {
+    lua_pushinteger(L, -i);
+    run.refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+  }
+  require(!pthread_create(&worker, NULL, return_references, &run));
+  while (!__atomic_load_n(&run.ready, __ATOMIC_ACQUIRE))
+    sched_yield();
+  for (int i = 0; i < reference_count; i++) {
+    lua_pushinteger(L, i + 1);
+    live[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+  }
+  require(!pthread_join(worker, NULL));
+  for (int i = 0; i < reference_count; i++) {
+    check_ref_value(run.sibling, live[i], i + 1);
+    luaL_unref(L, LUA_REGISTRYINDEX, live[i]);
+  }
+  lua_pop(L, 1);
+}
+
 static void check_array_reads(lua_State *L) {
   require(luaL_dostring(L, "local row = {61, true, 'literal', one=23, two=19}\n"
                            "return function(k)\n"
@@ -687,6 +739,7 @@ int main(int argc, char **argv) {
   luaL_openlibs(L);
   lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
   check_reference_changes(L);
+  check_reference_handoff(L);
   check_storage(L);
   check_concurrent_creation(L);
   check_sparse_keys(L);

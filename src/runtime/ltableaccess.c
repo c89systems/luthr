@@ -1,6 +1,7 @@
 /* Bounded visible writers, separate from layout ownership. See lua.h. */
 #define LUA_CORE
 #include "lprefix.h"
+#include <sched.h>
 #include "laccess.h"
 #include "ltableaccess.h"
 #include "ldo.h"
@@ -81,7 +82,11 @@ void luaH_releasepart (lua_State *L, Table *table, LuaHashPart *part) {
 
 /* Either the layout owner sees this claim or we see the closed layout
 ** before modifying storage. The directory is fixed for this table. */
-l_sinline int validpart (lua_State *L, Table *table, uint64_t layout) {
+l_sinline int validpart (lua_State *L, Table *table, LuaHashPart *part,
+                          uint64_t layout) {
+  Node *image = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if (luaH_isrefdir(image) && part == luaH_part(luaH_hashdir(image), LUA_MAIN_REFS) &&
+      luaH_mainrefs(G(L))) return 0;
   return luaA_lockowner(&table->access) == NULL && luaH_strongaccess(L, table) &&
     ((__atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) ^ layout) &
      ~cast(uint64_t, LUA_TABLE_WRITER_FLAGS)) == 0;
@@ -94,7 +99,7 @@ int luaH_tryclaimpart (lua_State *L, Table *table, LuaHashPart *part,
       !__atomic_compare_exchange_n(&part->gate, &gate,
           gate | LUA_HASH_WRITING, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
     return 0;
-  if (validpart(L, table, layout)) return 1;
+  if (validpart(L, table, part, layout)) return 1;
   luaH_openpart(table, part, notice);
   return 0;
 }
@@ -113,7 +118,7 @@ int luaH_claimpart (lua_State *L, Table *table, LuaHashPart *part,
     if (spins == 32 || luaW_stopped(&G(L)->world)) return -1;
     lua_spinpause();
   }
-  if (!validpart(L, table, layout)) {
+  if (!validpart(L, table, part, layout)) {
     luaH_releasepart(L, table, part);
     return 0;
   }
@@ -264,6 +269,14 @@ int luaH_beginsplit (Table *table, LuaTableWriter *writer, Value *slot,
 int luaH_quiescewriters (lua_State *L, Table *table, int wait) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_RELAXED);
   lua_assert(layout & 1);
+  /* Layout ownership closes entry. A prior main-stack transaction cannot
+  ** park or take another claim and finishes before releasing its ticket. */
+  if (luaH_isrefdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE))) {
+    while (luaH_mainrefs(G(L))) {
+      if (!wait) return 0;
+      sched_yield();
+    }
+  }
   if (active(G(L), table, NULL)) {
     if (!wait) return 0;
     luaH_waitwriters(L, table, NULL);
