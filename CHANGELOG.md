@@ -15,6 +15,8 @@
 
 ### Changed
 
+- The collector can reclaim idle host coroutine stacks during the first
+  sweep pass when they have no open captures and no other batch is active.
 - Repeated host calls to short read-only Lua functions can reuse results
   after checking the arguments, captures and table entries against live
   values. The checks follow the coroutine across host thread handoffs.

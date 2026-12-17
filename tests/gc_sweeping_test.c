@@ -34,7 +34,7 @@ static struct fixture {
   unsigned kind, helpers, scanned, freed;
   unsigned birth_sweeps;
   unsigned boundaries;
-  int entered, release, emergency, finished, unwind, unwound, boundary;
+  int entered, release, emergency, finished, unwind, unwound, boundary, threads;
 } *fixture;
 
 static lua_State *arming_writer;
@@ -130,9 +130,10 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   for (object = work->next; object != NULL;
        object = work->phase == SWEEP_GRAY ? *luaC_graylink(object)
                                           : luaC_allocnext(object))
-    candidate |= test != NULL && test->revive != NULL
-                     ? object == test->revive
-                     : object->tt == LUA_VTABLE;
+    candidate |=
+        test != NULL && test->revive != NULL
+            ? object == test->revive
+            : object->tt == (test && test->threads ? LUA_VTHREAD : LUA_VTABLE);
   if (test != NULL && !test->boundary && state == test->collector &&
       work->kind == test->kind && work->phase == SWEEP_OBJECTS && candidate) {
     require(pthread_mutex_lock(&test->mutex) == 0);
@@ -471,12 +472,45 @@ static int shared_leaf_arming(lua_State *state) {
   return 0;
 }
 
+/* Mix unreachable host stacks with suspended stacks whose open cells
+ * either escape to the parent or die with the stack. Keep some coroutines
+ * directly reachable so their identity and continuation can be checked. */
+static void host_stacks(lua_State *L) {
+  execute(L, "weak=setmetatable({}, {__mode='v'}); kept={}; readers={}; "
+             "function suspend(n) local x=n; "
+             "coroutine.yield(function() return x end); return x+1 end");
+  for (int i = 1; i <= 256; i++) {
+    lua_State *co = lua_newthread(L);
+    if (i % 4 != 0) {
+      int n;
+      require(lua_getglobal(co, "suspend") == LUA_TFUNCTION);
+      lua_pushinteger(co, i);
+      require(lua_resume(co, L, 1, &n) == LUA_YIELD && n == 1);
+      if (i % 4 == 1) {
+        lua_getglobal(L, "readers");
+        lua_xmove(co, L, 1);
+        lua_rawseti(L, -2, i);
+        lua_pop(L, 1);
+      } else if (i % 4 == 2) {
+        lua_getglobal(L, "kept");
+        lua_pushvalue(L, -2);
+        lua_rawseti(L, -2, i);
+        lua_pop(L, 1);
+      }
+    }
+    lua_getglobal(L, "weak");
+    lua_insert(L, -2);
+    lua_rawseti(L, -2, i);
+    lua_pop(L, 1);
+  }
+}
+
 int main(int argc, char **argv) {
   struct fixture test = {0};
   lua_State *state = luaL_newstate();
   pthread_t collector, finisher;
   unsigned i;
-  int generational, white, threads;
+  int generational, white;
   require(argc == 2 && state != NULL);
   if (strcmp(argv[1], "boundary") == 0)
     return boundary(state);
@@ -494,7 +528,7 @@ int main(int argc, char **argv) {
   test.emergency = strstr(argv[1], "emergency") != NULL;
   test.unwind = strcmp(argv[1], "unwind") == 0;
   white = strstr(argv[1], "white") != NULL;
-  threads = strstr(argv[1], "threads") != NULL;
+  test.threads = strstr(argv[1], "threads") != NULL;
   generational = test.kind == SWEEP_YOUNG;
   require(pthread_mutex_init(&test.mutex, NULL) == 0);
   require(pthread_cond_init(&test.changed, NULL) == 0);
@@ -530,11 +564,13 @@ int main(int argc, char **argv) {
     lua_pushexternalstring(state, text, 64, release_string, &test);
     lua_pop(state, 1);
   }
-  if (threads)
+  if (test.threads) {
     execute(state,
             "captures={}; for i=1,128 do local co=coroutine.create("
             "function() local x={i}; captures[i]=function() return x end; "
             "coroutine.yield() end); assert(coroutine.resume(co)) end");
+    host_stacks(state);
+  }
   test.collector = lua_newthread(state);
   test.worker = lua_newthread(state);
   test.finisher = lua_newthread(state);
@@ -619,6 +655,14 @@ int main(int argc, char **argv) {
   execute(state, "for i=1,4096 do assert(rows[i][1]==i) end; "
                  "if captures then for i=1,128 do assert(captures[i]()[1]==i) "
                  "end end; assert(progress.value==20000)");
+  if (test.threads) {
+    execute(state,
+            "for i=1,256 do "
+            "if i%4==1 then assert(readers[i]()==i) "
+            "elseif i%4==2 then assert(weak[i]==kept[i]); "
+            "local ok,v=coroutine.resume(kept[i]); assert(ok and v==i+1) "
+            "else assert(weak[i]==nil) end end");
+  }
   if (test.revive != NULL) {
     require(lua_getglobal(state, "revived") == LUA_TSTRING);
     require(lua_topointer(state, -1) == test.revive);

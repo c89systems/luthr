@@ -107,12 +107,9 @@ void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked) {
 
 /* world.mutex protects claims and short list publication. A batch remains
 ** admitted until all of its objects and discoveries have been returned. */
-static void take (LuaSweepWork *work, GCObject **source, GCObject *limit,
-                  GCObject *middle, unsigned count, int gray) {
+static void take (LuaSweepWork *work, GCObject **source, unsigned count, int gray) {
   GCObject *first = *source, *object = first, **tail = NULL;
-  while (object != limit && work->count < count) {
-    lua_assert(object != NULL);
-    if (object == middle && work->count != 0) break;
+  while (object != NULL && work->count < count) {
     tail = gray ? luaC_graylink(object) : luaC_alloclink(object);
     object = *tail;
     work->count++;
@@ -132,19 +129,20 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
   if (plan->phase == SWEEP_OBJECTS && plan->next == plan->limit) {
     takepage(g, work, limit);
     if (work->count == 0 && plan->page_retry != NULL)
-      take(work, &plan->page_retry, NULL, NULL, limit, 0);
+      take(work, &plan->page_retry, limit, 0);
     work->paged = work->count != 0;
   }
   if (work->count == 0 && plan->next == plan->limit && plan->retry[0] == NULL &&
       plan->retry[1] == NULL && plan->busy == 0 &&
       plan->phase == SWEEP_OBJECTS)
     plan->phase = SWEEP_THREADS;
-  if (plan->phase == SWEEP_THREADS && plan->threads == NULL && plan->busy == 0) {
+  if (plan->phase == SWEEP_THREADS && plan->threads == NULL &&
+      plan->pending.detached == NULL && plan->busy == 0) {
     luaC_drainbarriers(L);
-    plan->gray[0] = g->grayagain; g->grayagain = NULL;
-    plan->gray[1] = g->weak; g->weak = NULL;
-    plan->gray[2] = g->allweak; g->allweak = NULL;
-    plan->gray[3] = g->ephemeron; g->ephemeron = NULL;
+    plan->pending.gray[0] = g->grayagain; g->grayagain = NULL;
+    plan->pending.gray[1] = g->weak; g->weak = NULL;
+    plan->pending.gray[2] = g->allweak; g->allweak = NULL;
+    plan->pending.gray[3] = g->ephemeron; g->ephemeron = NULL;
     plan->phase = plan->kind == SWEEP_MAJOR ? SWEEP_DONE : SWEEP_GRAY;
   }
   work->kind = plan->kind;
@@ -152,27 +150,41 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
   if (plan->phase == SWEEP_OBJECTS && plan->next != plan->limit) {
     if (plan->next == plan->middle) plan->region = 1;
     work->region = plan->region;
-    take(work, &plan->next, plan->limit,
-         plan->region == 0 ? plan->middle : NULL, limit, 0);
+    luaC_takeobjects(L, work, &plan->next, plan->limit,
+                     plan->region == 0 ? plan->middle : NULL, limit);
+    /* Keep one bounded batch of stack storage until page work finishes.
+    ** Returning it now can credit an entire allocation interval at the
+    ** transition and postpone every outstanding page until the next trigger. */
+    if (plan->next == plan->limit && work->detached != NULL) {
+      plan->pending.detached = work->detached;
+      work->detached = NULL;
+    }
   }
   for (region = 0; region < 2 && work->count == 0; region++) {
     if (plan->phase == SWEEP_OBJECTS && plan->retry[region] != NULL) {
       work->region = region;
-      take(work, &plan->retry[region], NULL, NULL, limit, 0);
+      take(work, &plan->retry[region], limit, 0);
     }
   }
-  if (plan->phase == SWEEP_THREADS && plan->threads != NULL)
-    luaC_takethreads(L, work, &plan->threads, limit);
+  if (plan->phase == SWEEP_THREADS) {
+    if (plan->pending.detached != NULL) {
+      take(work, &plan->pending.detached, limit, 0);
+      work->detached = work->next;
+      work->next = NULL;
+    }
+    else if (plan->threads != NULL)
+      luaC_takeobjects(L, work, &plan->threads, NULL, NULL, limit);
+  }
   while (plan->phase == SWEEP_GRAY && work->count == 0) {
     if (plan->gray_index == 4) {
       if (plan->busy == 0 && work->count == 0) plan->phase = SWEEP_DONE;
       break;
     }
-    if (plan->gray[plan->gray_index] == NULL) {
+    if (plan->pending.gray[plan->gray_index] == NULL) {
       plan->gray_index++;
       continue;
     }
-    take(work, &plan->gray[plan->gray_index], NULL, NULL, limit, 1);
+    take(work, &plan->pending.gray[plan->gray_index], limit, 1);
   }
   if (work->count != 0) plan->busy++;
   __atomic_store_n(&g->sweep_workers, luaC_sweepready(g), __ATOMIC_RELEASE);

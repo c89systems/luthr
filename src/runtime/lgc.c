@@ -3260,7 +3260,7 @@ luaAT_entry(, void, luaC_scansweep,
     }
     return;
   }
-  if (work->phase == SWEEP_THREADS) sweephostthreads(L, work);
+  if (work->detached != NULL) sweephostthreads(L, work);
   work->live = work->next;
   work->tail = &work->live;
   while ((object = *work->tail) != NULL) {

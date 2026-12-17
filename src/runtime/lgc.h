@@ -718,9 +718,9 @@ LUAI_FUNC void luaC_runfinalizers (lua_State *L);
 l_sinline int luaC_hasfinalizers (global_State *g) {
   return __atomic_load_n(&g->tobefnz, __ATOMIC_ACQUIRE) != 0;
 }
-/* Claim unreachable threads under world.mutex after the object phase. */
-LUAI_FUNC void luaC_takethreads (lua_State *, LuaSweepWork *, GCObject **,
-                                unsigned limit);
+/* Claim allocation lists and detach idle host stacks under world.mutex. */
+LUAI_FUNC void luaC_takeobjects (lua_State *, LuaSweepWork *, GCObject **,
+                                GCObject *limit, GCObject *middle, unsigned count);
 LUAI_FUNC int luaC_tryretire (lua_State *L, GCObject *object);
 /* Publish a complete private batch while holding world.mutex. */
 LUAI_FUNC void luaC_publishretired (lua_State *L, LuaGCFrame *frame);

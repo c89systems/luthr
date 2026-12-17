@@ -278,12 +278,22 @@ limit, even a short-lived coroutine with little local debt can help.
 It checks credit from other workers and pays at most one batch per
 assist. The hard limit requires completion.
 
-After sweeping upvalues, a worker claims a bounded batch of unreachable
-threads under the world mutex. It unlinks idle inline host stacks during
-that walk and returns their blocks outside the mutex. A private allocation
-cache can lend its owner's gate independently of the participant list.
-Stacks with such a cache, other auxiliary storage or outstanding claims
-follow ordinary retirement under a stack reservation.
+When a sweep worker claims a batch under the world mutex and no other
+batch is outstanding, it can unlink unreachable idle inline host stacks
+with no open upvalues in the same pass. No other worker can be partway
+through unlinking a capture from its owner. Remaining unreachable stacks
+wait until the upvalue batches finish, then undergo the same eligibility
+checks.
+
+Workers return detached blocks outside the mutex. The collector holds
+back the detached stacks from the final allocation batch until the
+pooled pages have been swept. This keeps the credit from that batch
+from delaying the remaining page work. The collector reuses the space
+for the pending list head when it starts scanning remembered objects.
+
+A private allocation cache can lend its owner's gate independently of the
+participant list. Stacks with such a cache, other auxiliary storage or
+outstanding claims follow ordinary retirement under a stack reservation.
 
 Major marking uses rotating stamps. Young marking has separate state and
 uses remembered references from older objects. Sweep workers classify

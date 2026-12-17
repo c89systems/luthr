@@ -180,14 +180,13 @@ static int unencumbered (lua_State *thread) {
          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL;
 }
 
-/* Only unreachable threads enter this phase, after all upvalue work has
-** finished. The world mutex excludes new participant and reclaimer borrows.
+/* The world mutex excludes new participant and reclaimer borrows.
 ** A private allocation cache can still lend its owner's gate independently,
 ** so leave those stacks and any outstanding reservations to normal retirement. */
 static int detachable (lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
-  return thread->inline_stack &&
-         __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) == 0 &&
+  lua_assert(thread->inline_stack);
+  return __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) == 0 &&
          __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE) == 0 &&
          luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
          thread->allocation == NULL && !busythread(thread) &&
@@ -197,37 +196,45 @@ static int detachable (lua_State *thread) {
          gate->native_state == 0 && !gate->arguments[0] && !gate->arguments[1];
 }
 
-/* Claim and unlink in one bounded walk. Only the sweep worker can see a
-** detached stack. It returns storage after releasing the world mutex. */
-void luaC_takethreads (lua_State *L, LuaSweepWork *work, GCObject **source,
-                       unsigned limit) {
+/* With no outstanding sweep claims, no upvalue worker can be between
+** reading the owner and unlinking its cell. An unreachable idle stack
+** with an empty open list can then leave in the first pass. Otherwise
+** defer the decision until every upvalue batch has returned. */
+void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
+                       GCObject *limit, GCObject *middle, unsigned count) {
   GCObject **tail = &work->next, **detached = &work->detached;
-  GCObject *o = *source;
-  int exclusive = luaW_iscollector(L);
-  while (o != NULL && work->count < limit) {
+  unsigned state = luaC_markstate(G(L));  /* stable throughout sweep */
+  int threads = work->phase == SWEEP_THREADS;
+  int detach = (threads || G(L)->sweep_plan.busy == 0) && !luaW_iscollector(L);
+  lua_assert(!(state & LUA_MARK_ACTIVE));
+  *tail = *source;
+  while (*tail != limit && work->count < count) {
+    GCObject *o = *tail;
+    lua_assert(o != NULL);
+    if (o == middle && work->count != 0) break;
     GCObject **link = luaC_alloclink(o);
-    lua_State *thread = gco2th(o);
-    lua_assert(isdead(G(L), o));
+    lua_assert(!threads || (o->tt == LUA_VTHREAD && isdead(G(L), o)));
     work->count++;
-    if (!exclusive && detachable(thread)) {
+    if (detach && o->tt == LUA_VTHREAD && gco2th(o)->inline_stack &&
+        (threads || luaC_unmarked(state, luaC_peekmarked(o))) &&
+        detachable(gco2th(o))) {
+      lua_State *thread = gco2th(o);
+      lua_assert(isdead(G(L), o));
       luaW_unenroll(thread);
       if (thread->reclaim_pages) L->reclaim_pages = 1;
+      *tail = *link;
       *detached = o;
       detached = link;
     }
-    else {
-      *tail = o;
-      tail = link;
-    }
-    o = *link;
+    else tail = link;
   }
-  *source = o;
+  *source = *tail;
   *tail = *detached = NULL;
 }
 
 /* A busy shared index or stack binding is retried, never waited on while a
-** batch owns private objects. Threads are processed after every upvalue batch,
-** so an open cell can safely reserve its owner's still-allocated gate. */
+** batch owns private objects. Stacks with open cells survive the object
+** phase so each cell can safely reserve its owner's gate. */
 int luaC_tryretire (lua_State *L, GCObject *o) {
   if (luaW_iscollector(L)) {
     luaC_retireobject(L, o);
