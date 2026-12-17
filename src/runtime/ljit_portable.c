@@ -29,27 +29,35 @@ luaAT_entry(__attribute__((noinline)), int, luaJ_readloopmethod,
 }
 #endif
 
-#if LUA_PORTABLE_NATIVE_LOOPS
+#if !defined(HARDSTACKTESTS)
 /* Lua registers are the live image at every side exit. The shared native
 ** call machinery publishes each C frame and reclaims the short ticket
 ** after it returns. A C call can move the stack, so never retain a slot
 ** address across it. */
-luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
+l_sinline __attribute__((always_inline)) unsigned nativecallloop (
+    LuaLoopFrame *frame, int counted) {
   lua_State *L = frame->thread;
   LClosure *closure = frame->closure;
   Proto *p = closure->p;
-  unsigned offset = 0;
+  unsigned offset = counted ? 1 : 0;
   if (frame->call->u.l.captures != 0 || L->policy != NULL ||
-      luaTK_hasstops(L) || luaC_tracing(L)) return 0;
+      luaTK_hasstops(L) || luaC_tracing(L)) return offset;
   while (L->poll_remaining > 1) {
     Instruction ins = frame->entry[offset];
     OpCode op = GET_OPCODE(ins);
-    StkId base = frame->base, dst = base + GETARG_A(ins);
+    StkId base = frame->base, dst;
     unsigned words = 1;
-    switch (op) {
-      case OP_MOVE:
-        setobjs2s(L, dst, base + GETARG_B(ins));
-        break;
+    /* A jump has no A register. Leave control flow and due hooks to
+    ** the ordinary VM without charging the instruction twice. */
+    if (counted && (op == OP_JMP || gethookmask(L) != LUA_MASKCOUNT ||
+                    luaG_hookremaining(L) <= 1)) return offset;
+    dst = base + GETARG_A(ins);
+    /* Forwarding arguments mostly moves registers. Keep that operation
+    ** out of the indirect dispatch for the rest of the body. */
+    if (op == OP_MOVE) {
+      setobjs2s(L, dst, base + GETARG_B(ins));
+    }
+    else switch (op) {
       case OP_LOADI:
         setivalue(s2v(dst), GETARG_sBx(ins));
         break;
@@ -68,6 +76,7 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
       case OP_GETUPVAL:
         if (!readcapture(L, closure, s2v(dst), GETARG_B(ins))) return offset;
         break;
+#if LUA_PORTABLE_NATIVE_LOOPS
       case OP_GETTABUP:
         if (!readcapturedfield(L, closure, s2v(dst), ins)) return offset;
         break;
@@ -80,17 +89,23 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
                                 p->k + GETARG_C(ins))) return offset;
         break;
       case OP_CLOSURE:
+        if (counted) return offset;
         if (!luaV_loopclosure(L, p->p[GETARG_Bx(ins)], dst)) return offset;
         break;
+#endif
       case OP_CALL: {
         int completed;
-        if (gethookmask(L)) return offset;
-        if (GETARG_B(ins) != 0 && GETARG_C(ins) == 1)
-          completed = luaD_tryloopcall(frame, dst, offset, NULL);
-        else completed = luaD_tryloopresults(frame, dst, offset, NULL);
+        if (counted) completed = luaD_countedcall(frame, dst, offset);
+        else {
+          if (gethookmask(L)) return offset;
+          if (GETARG_B(ins) != 0 && GETARG_C(ins) == 1)
+            completed = luaD_tryloopcall(frame, dst, offset, NULL);
+          else completed = luaD_tryloopresults(frame, dst, offset, NULL);
+        }
         if (completed == 0) return offset;
         ++offset;  /* the helper charged the call */
-        if (completed < 0 || gethookmask(L) || frame->call->u.l.captures != 0)
+        if (completed < 0 || (!counted && gethookmask(L)) ||
+            frame->call->u.l.captures != 0)
           return offset;
         continue;
       }
@@ -114,9 +129,10 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
       }
       case OP_FORLOOP: {
         lua_Unsigned count;
-        if (gethookmask(L) || !ttisinteger(s2v(dst)) ||
+        if ((!counted && gethookmask(L)) || !ttisinteger(s2v(dst)) ||
             !ttisinteger(s2v(dst + 1)) || !ttisinteger(s2v(dst + 2))) return offset;
         count = l_castS2U(ivalue(s2v(dst)));
+        if (counted) --L->hookcount;
         --L->poll_remaining;
         if (count == 0) return offset + 1;
         chgivalue(s2v(dst), l_castU2S(count - 1));
@@ -124,13 +140,30 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
         offset = 0;
         continue;
       }
-      default: lua_assert(0); return offset;
+      default: lua_assert(counted); return offset;
     }
+    if (counted) --L->hookcount;
     --L->poll_remaining;
     offset += words;
   }
   return offset;
 }
+
+/* The VM charged the first MOVE to the hook and refunded its poll
+** on entry. Execute that word before checking the next hook boundary. */
+luaAT_entry(, unsigned, luaJ_countloop, (LuaLoopFrame *frame), (frame)) {
+  lua_State *L = frame->thread;
+  Instruction i = *frame->entry;
+  --L->poll_remaining;
+  setobjs2s(L, frame->base + GETARG_A(i), frame->base + GETARG_B(i));
+  return nativecallloop(frame, 1);
+}
+
+#if LUA_PORTABLE_NATIVE_LOOPS
+luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
+  return nativecallloop(frame, 0);
+}
+#endif
 #endif
 
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };

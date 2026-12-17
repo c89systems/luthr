@@ -1401,7 +1401,7 @@ l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId to
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
     StkId argtop, const Instruction *at, unsigned status, int method,
-    LuaArgumentPublisher publish, uintptr_t field) {
+    LuaArgumentPublisher publish, uintptr_t field, int counted) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
@@ -1464,7 +1464,9 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&
         (status != 0 || n <= LUA_MINSTACK) &&
-        !capturesfrom(L, call->func.p) && !gethookmask(L) && !caller->u.l.trap &&
+        !capturesfrom(L, call->func.p) &&
+        (counted ? gethookmask(L) == LUA_MASKCOUNT :
+                   !gethookmask(L) && !caller->u.l.trap) &&
         !luaTK_hasstops(L) && L->policy == NULL &&
         luaX_contextpolicy(context) == NULL && !L->task_nursery_pending &&
         __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) != context) {
@@ -1481,6 +1483,8 @@ l_sinline __attribute__((always_inline)) int callloopnative (
         L->top.p = above;
       }
       else loopcallresults(L, caller, above, n, status);
+      /* Count-only hooks still maintain the return PC for line hooks. */
+      if (counted) L->oldpc = pcRel(caller->u.l.savedpc, frame->closure->p);
       L->ci = caller;
       L->nCcalls -= method;
       frame->base = base;
@@ -1490,6 +1494,26 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     leaveloopstack(frame);
   }
   return finishloopnative(frame, context, at, method, n);
+}
+
+/* A native call can reenter Lua or yield. Commit its count before exposing
+** the C frame. A failed initial withdrawal has executed no user code. */
+luaAT_entry(, int, luaD_countedcall,
+            (LuaLoopFrame *frame, StkId func, unsigned offset),
+            (frame, func, offset)) {
+  lua_State *L = frame->thread;
+  const Instruction *at = frame->entry + offset;
+  StkId top = GETARG_B(*at) ? func + GETARG_B(*at) : L->top.p;
+  NativeStackContext *context;
+  int done;
+  if (!checktag(s2v(func), LUA_VLCF)) return 0;
+  context = loopcallcontext(frame, top);
+  if (context == NULL) return 0;
+  --L->hookcount;
+  done = callloopnative(frame, context, func, top, at, GETARG_C(*at), 0,
+                        NULL, 0, 1);
+  if (!done) ++L->hookcount;
+  return done;
 }
 
 /* Run the same bounded Lua body used for C callbacks. The managed caller
@@ -1591,7 +1615,7 @@ luaAT_entry(, int, luaD_tryloopcall,
   }
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 1, 0, publish, 0);
+  return callloopnative(frame, context, func, top, at, 1, 0, publish, 0, 0);
 }
 
 luaAT_entry(, int, luaD_tryloopresults,
@@ -1641,7 +1665,7 @@ luaAT_entry(, int, luaD_tryloopresults,
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, results, 0, publish, 0);
+  return callloopnative(frame, context, func, top, at, results, 0, publish, 0, 0);
 }
 
 l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
@@ -1836,7 +1860,7 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
       setobj2s(L, func + 1, object);
       setobj2s(L, func + 2, key);
       completed = callloopnative(frame, context, func, func + 3, at, 2, 1,
-                                  NULL, field);
+                                  NULL, field, 0);
       if (completed) return completed;
     }
     if (frame->detached != NULL) return 0;
@@ -2736,7 +2760,8 @@ static __attribute__((noinline)) void f_nativeprotected (lua_State *L, void *ud)
   if (luaX_tryboundedscope(L, 0)) {
     CallInfo *ci = L->ci;
     int wanted = get_nresults(ci->callstatus);
-    if (l_likely(!gethookmask(L) && !(ci->callstatus & CIST_TBC) &&
+    if (l_likely(!(gethookmask(L) & ~LUA_MASKCOUNT) &&
+                  !(ci->callstatus & CIST_TBC) &&
                   !capturesfrom(L, ci->func.p) && L->policy == NULL &&
                   (wanted == LUA_MULTRET ? n : wanted) <= LUA_MINSTACK &&
                   !luaTK_hasstops(L))) {
@@ -2796,7 +2821,9 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
 }
 
 
-/* The caller already has a bounded claim. A rejected call leaves it held. */
+/* The caller already has a bounded claim. A rejected call leaves it held.
+** A C-to-C call consumes no Lua instructions and has no Lua return PC.
+** Reentry into Lua performs its own hook checks. */
 int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
                          int nargs, int nresults, TStatus *status) {
   LuaExecution *execution = context->execution;
@@ -2818,7 +2845,7 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
       L->native_roots != NULL || L->reclaiming || context->overflow ||
       (execution != NULL && execution->native_depth != 1) ||
       luaW_ownsheap(L) || L->object_scopes != NULL || isLua(caller) ||
-      gethookmask(L) || L->policy != NULL ||
+      (gethookmask(L) & ~LUA_MASKCOUNT) || L->policy != NULL ||
       luaX_contextpolicy(context) != NULL || luaTK_hasstops(L) ||
       caller->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK ||
       getCcalls(L) >= LUAI_MAXCCALLS - 1 ||

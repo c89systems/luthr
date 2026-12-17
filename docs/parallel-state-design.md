@@ -509,6 +509,14 @@ decrementing the count. It enters the debugger when the count expires or
 line tracking is enabled. A guarded read may charge a batch only when
 every instruction precedes the next hook event.
 
+With only an instruction-count hook active, eligible stack-only loops
+that call light C functions use the portable executor. It charges each
+instruction before the next callback can observe the count. The VM
+handles the instruction that triggers a hook. Between calls the executor
+holds a short stack claim, so another task can reclaim the managed slot
+while C runs. A change to line, call or return hooks ends this execution
+path and restores ordinary dispatch.
+
 On x86_64 Linux the JIT emits machine code for eligible loops and callback
 bodies. Linux AArch64 emits native code for eligible call bodies and call loops
 and batches guarded numeric loops through the portable executor. ARMhf uses

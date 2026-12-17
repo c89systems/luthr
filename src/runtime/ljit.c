@@ -232,7 +232,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   /* These fused dispatch entries still have independently compilable
   ** bytecode for both operations. */
   if (first != cast_uint(GET_OPCODE(p->code[start])) &&
-      first != LUA_PAIR_OP_MOVE_OP_MOVE &&
+      first != LUA_PAIR_OP_MOVE_OP_MOVE && first != LUA_PAIR_OP_MOVE_OP_CALL &&
       first != LUA_PAIR_OP_GETUPVAL_OP_MOVE &&
       first != LUA_PAIR_OP_GETUPVAL_OP_GETTABLE &&
       first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE &&
@@ -393,7 +393,14 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   /* A forwarding loop only benefits from entering compiled code when its
   ** callee is native. Guard the leading move before entering the loop and
   ** preserve the ordinary paired dispatch when it holds a Lua function. */
-  if (resultcall >= 0 && calls == 1 && !fields && !computes) {
+  if (first == LUA_PAIR_OP_MOVE_OP_CALL) {
+    /* With no arguments the leading move is paired with CALL itself. */
+    if (calls != 1 || targets || fields || computes ||
+        GETARG_A(p->code[start]) != GETARG_A(p->code[start + 1]) ||
+        GETARG_B(p->code[start + 1]) != 1) return -1;
+    loopdispatch = LUA_NATIVE_RESULT_LOOP;
+  }
+  else if (resultcall >= 0 && calls == 1 && !fields && !computes) {
     int callee = GETARG_A(p->code[resultcall]);
     if (targets != 0 || p->dispatch[start].opcode != LUA_PAIR_OP_MOVE_OP_MOVE ||
         GETARG_A(p->code[start]) != callee) return -1;

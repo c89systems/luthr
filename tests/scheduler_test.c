@@ -2409,6 +2409,22 @@ static int call_loop_without_managed_slot(lua_State *L) {
   return 1;
 }
 
+static unsigned loop_events;
+
+static void loop_count_hook(lua_State *L, lua_Debug *ar) {
+  (void)L;
+  require(ar->event == LUA_HOOKCOUNT);
+  ++loop_events;
+}
+
+static int counted_loop_without_slot(lua_State *L) {
+  /* Switch after warmup. No count event is due while the peer holds
+   * the only slot across calls 100 and 101. */
+  if (lua_tointeger(L, 1) == 80)
+    lua_sethook(L, loop_count_hook, LUA_MASKCOUNT, 409);
+  return call_loop_without_managed_slot(L);
+}
+
 static int collect_after_native_operation(lua_State *L) {
   wait_for_native_operation(L);
   require(lua_gc(L, LUA_GCCOLLECT) == 0);
@@ -2460,7 +2476,7 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  if (fn == call_loop_without_managed_slot) {
+  if (fn == call_loop_without_managed_slot || fn == counted_loop_without_slot) {
     const char message[] =
         "foreign stack value retained across a full collection";
     lua_State *target = f->tasks[0].root.thread;
@@ -4908,16 +4924,20 @@ int main(int argc, char **argv) {
         "for i=1,200 do sum=sum+row.amount end; return sum-149",
         strcmp(argv[1], "native_loop_fields_gc") == 0);
   else if (strcmp(argv[1], "native_loop_result_without_slot") == 0 ||
-           strcmp(argv[1], "native_loop_result_gc") == 0)
+           strcmp(argv[1], "native_loop_result_gc") == 0 ||
+           strcmp(argv[1], "native_loop_result_counted") == 0) {
+    int counted = strcmp(argv[1], "native_loop_result_counted") == 0;
     native_operation_without_slot(
-        f, call_loop_without_managed_slot,
+        f, counted ? counted_loop_without_slot : call_loop_without_managed_slot,
         "local function run(call) local last; "
         "for i=1,200 do last=call(i,true) end; return last end; "
         "assert(run(function(i) return i+1 end) == 201); "
         "return run(native_table_operation) == 200 and 51 or 0",
         strcmp(argv[1], "native_loop_result_gc") == 0);
-  else if (strcmp(argv[1], "native_loop_calls_without_slot") == 0 ||
-           strcmp(argv[1], "native_loop_calls_gc") == 0) {
+    if (counted)
+      require(loop_events > 0);
+  } else if (strcmp(argv[1], "native_loop_calls_without_slot") == 0 ||
+             strcmp(argv[1], "native_loop_calls_gc") == 0) {
     int gc = strcmp(argv[1], "native_loop_calls_gc") == 0;
     const char *source =
         gc ? "local call = native_table_operation; local sum=0; "

@@ -2472,6 +2472,88 @@ static int install_loop_hook(lua_State *L) {
   return 0;
 }
 
+/* Compare count-event positions with the same code under a return hook.
+ * The latter always takes ordinary dispatch, including on loop back edges. */
+static struct {
+  int mask, calls, ticks;
+  int events[4096];
+} counted;
+
+static void count_native_hook(lua_State *L, lua_Debug *ar) {
+  if (ar->event != LUA_HOOKCOUNT)
+    return;
+  require(lua_getinfo(L, "l", ar));
+  require(counted.ticks < 4096);
+  counted.events[counted.ticks++] = counted.calls * 100 + ar->currentline;
+  if (counted.ticks == 5)
+    lua_yield(L, 0);
+}
+
+static int count_native_step(lua_State *L) {
+  int n = ++counted.calls;
+  if (lua_gettop(L))
+    require(luaL_checkinteger(L, 1) == n);
+  if (n == 61) {
+    require(lua_checkstack(L, 4096));
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  if (n == 108) {
+    require(luaL_loadstring(L, "return 6 * 7") == LUA_OK);
+    lua_call(L, 0, 1);
+    require(lua_tointeger(L, -1) == 42);
+  }
+  if (n == 171)
+    lua_sethook(L, count_native_hook, counted.mask, 13);
+  if (n == 286)
+    lua_sethook(L, count_native_hook, counted.mask | LUA_MASKRET, 11);
+  if (n == 344)
+    lua_sethook(L, count_native_hook, counted.mask, 23);
+  lua_pushinteger(L, n);
+  if (n == 237)
+    return lua_yield(L, 1);
+  return 1;
+}
+
+static void check_counted_calls(lua_State *L, const char *script,
+                                int interval) {
+  int reference[4096], ticks = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    lua_State *child = lua_newthread(L);
+    int status, results, yields = 0;
+    require(luaL_loadstring(child, script) == LUA_OK);
+    lua_pushcfunction(child, count_native_step);
+    counted.calls = counted.ticks = 0;
+    counted.mask = LUA_MASKCOUNT | (pass ? 0 : LUA_MASKRET);
+    lua_sethook(child, count_native_hook, counted.mask, interval);
+    status = lua_resume(child, L, 1, &results);
+    while (status == LUA_YIELD) {
+      require(++yields <= 2);
+      if (results)
+        require(results == 1 && lua_tointeger(child, -1) == 237);
+      else
+        require(counted.ticks == 5);
+      lua_gc(L, LUA_GCCOLLECT);
+      status = lua_resume(child, L, results, &results);
+    }
+    require(status == LUA_OK && results == 1 && yields == 2);
+    require(counted.calls == 600 && lua_tointeger(child, -1) == 600);
+    if (!pass) {
+      ticks = counted.ticks;
+      memcpy(reference, counted.events, ticks * sizeof(int));
+    } else {
+      require(counted.ticks == ticks);
+      require(memcmp(reference, counted.events, ticks * sizeof(int)) == 0);
+    }
+    lua_pop(L, 1);
+  }
+}
+
+static int zero_arg_step(lua_State *L) {
+  require(lua_gettop(L) == 0);
+  lua_pushinteger(L, 42);
+  return 1;
+}
+
 static void check_native_calls(lua_State *L) {
   static const lua_Integer expected_sum = 700 * 701 / 2;
   const LClosure *closure;
@@ -2557,6 +2639,25 @@ static void check_native_calls(lua_State *L) {
   lua_sethook(L, NULL, 0, 0);
   require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE &&
           field_calls == 700 && field_ticks != 0);
+  require(luaL_loadstring(L, "local function run(f) local x; "
+                             "for i=1,600 do x=f() end; return x end; "
+                             "assert(run(...) == 42); "
+                             "assert(run(function() return 7 end) == 7)") ==
+          LUA_OK);
+  lua_pushcfunction(L, zero_arg_step);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  check_counted_calls(L,
+                      "local f=...; local x\nfor i=1,600 do\n"
+                      "  x=f(i)\nend\nreturn x",
+                      7);
+  check_counted_calls(L,
+                      "local f=...; local x\nfor i=1,600 do\n"
+                      "  x=f()\nend\nreturn x",
+                      1024);
+  check_counted_calls(L,
+                      "local f=...; local x=0\nfor i=1,300 do\n"
+                      "  f(x+1)\n  x=f(x+2)\nend\nreturn x",
+                      1);
 }
 
 static void check_first_resume_loop(lua_State *L) {

@@ -255,6 +255,10 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #include "loppairs.h"
 #undef VM_PAIR
   vmcase(LUA_NATIVE_RESULT_LOOP) {
+    if (GET_OPCODE(*pc) == OP_CALL) {
+      if (checktag(vRB(i), LUA_VLCF)) directdispatch(LUA_NATIVE_LOOP);
+      directdispatch(LUA_PAIR_OP_MOVE_OP_CALL);
+    }
     if (l_unlikely(ttislcf(vRB(i)))) directdispatch(LUA_NATIVE_LOOP);
     VM_PAIR_RUN(OP_MOVE,OP_MOVE)
   }
@@ -309,8 +313,19 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     LuaLoopCode native;
     uintptr_t address;
     unsigned resume, control;
-    if (l_unlikely(trap || gethookmask(L)))
+    if (l_unlikely(trap || gethookmask(L))) {
+#if !defined(HARDSTACKTESTS)
+      /* Fetch already charged the leading move. A count event or a
+      ** change of hooks returns to the VM at the next uncharged word. */
+      if (trap && (site->flags & LUA_LOOP_STACK_ONLY) &&
+          GET_OPCODE(i) == OP_MOVE && checktag(vRB(i), LUA_VLCF) &&
+          gethookmask(L) == LUA_MASKCOUNT && L->hookcount > 1) {
+        native = luaJ_countloop;
+        goto runloop;
+      }
+#endif
       goto ordinaryloop;
+    }
     if (site->flags & LUA_LOOP_METHOD) {
       const TValue *receiver = s2v(base + (site->flags >> LUA_LOOP_METHOD_SHIFT));
       if (!ttistable(receiver) && !ttisfulluserdata(receiver)) goto ordinaryloop;
@@ -355,6 +370,9 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       if (native == NULL || trap || gethookmask(L)) goto ordinaryloop;
     }
     else goto ordinaryloop;
+#if !defined(HARDSTACKTESTS)
+   runloop:
+#endif
     {
       LuaLoopFrame frame = { .thread = L, .call = ci, .base = base,
                              .closure = cl, .entry = ip,
