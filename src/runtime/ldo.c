@@ -2287,8 +2287,25 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed) {
         if (!(luaA_tableowner(table) & LUA_OBJECT_SHARED)) return 0;
         key = op == OP_GETTABLE ? slots + c : NULL;
         if (op == OP_GETI || (key != NULL && ttisinteger(key))) {
+          unsigned base = GETARG_B(i);
           lua_Integer index = key == NULL ? c : ivalue(key);
-          if (!luaH_probeindex(G(L), table, index, slots + a)) return 0;
+          uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+          Value *array = luaH_readarray(table);
+          if (array == NULL || (layout & (1 | LUA_TABLE_INTEGER_ARRAY))) return 0;
+          /* Retain one image across adjacent constant-index reads. Stop
+          ** when a destination overwrites the receiver. The verified body
+          ** ends in a return, so every read has a successor. */
+          for (;;) {
+            if (!luaH_probeindex(G(L), array, layout, index, slots + a))
+              return 0;
+            if (a == base) break;
+            i = p->code[pc + 1];
+            if (GET_OPCODE(i) != OP_GETI || GETARG_B(i) != base) break;
+            ++pc;
+            a = GETARG_A(i);
+            index = GETARG_C(i);
+          }
+          if (!luaH_samelayout(table, layout)) return 0;
         }
         else {
           if (key == NULL) key = p->k + c;

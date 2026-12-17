@@ -6495,16 +6495,6 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
                           part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag);
 }
 
-int luaH_probeindex (global_State *g, Table *table, lua_Integer key,
-                     TValue *value) {
-  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  Value *array = luaH_readarray(table);
-  unsigned i = retainedarrayindex(array, key);
-  return i != 0 && !(layout & (1 | LUA_TABLE_INTEGER_ARRAY)) &&
-    luaH_readvalue(g, array - i, arraytag(array, i - 1), value, layout) &&
-    luaH_samelayout(table, layout) && !isempty(value);
-}
-
 /* A userdata metatable often serves as its own __index table. Validate both
 ** reads against the same flat image and the receiver's binding. Neither a
 ** node address nor a method survives the lookup as a cached assumption. */

@@ -220,6 +220,16 @@ l_sinline int luaH_readvalue (global_State *g, const Value *payload,
   return luaH_samerow(writer, before);
 }
 
+/* The storage ticket retains the array and its bound. The caller must
+** validate the layout before consuming any of the sampled values. */
+l_sinline int luaH_probeindex (global_State *g, Value *array, uint64_t layout,
+                               lua_Integer index, TValue *value) {
+  unsigned k = luaH_indexin(index, arraycapacity(array));
+  return k != 0 &&
+    luaH_readvalue(g, array - k, arraytag(array, k - 1), value, layout) &&
+    !isempty(value);
+}
+
 /* The low seven bits are a Lua tag. Zero leaves the ordinary node
 ** authoritative. A 45-bit body holds an eight-byte-aligned 48-bit address.
 ** The upper twelve bits carry a revision that closes the cell on saturation. */
@@ -409,7 +419,6 @@ LUAI_FUNC void luaH_openpart (Table *, LuaHashPart *, LuaPartNotice *);
 LUAI_FUNC void luaH_notifypart (lua_State *, const LuaPartNotice *);
 LUAI_FUNC int luaH_absentshort (Table *, TString *);
 LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);
-LUAI_FUNC int luaH_probeindex (global_State *, Table *, lua_Integer, TValue *);
 
 /* The host borrower has exclusive use of this hint. The storage ticket
 ** retains a matching registry and its blocks through the read. Array

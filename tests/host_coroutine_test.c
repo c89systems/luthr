@@ -373,6 +373,55 @@ static void check_reference_changes(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+static void check_array_reads(lua_State *L) {
+  require(luaL_dostring(L, "local row = {61, true, 'literal', one=23, two=19}\n"
+                           "return function(k)\n"
+                           " local t = row\n"
+                           " return t[k], t[1], t[2], t[3], k\n"
+                           "end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 1; i <= 16; ++i) {
+    unsigned expected = run_reads(L, ref, i, 1);
+    require(expected && run_reads(L, ref, i, 0) == expected);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+
+  /* The third read overwrites the receiver. The next one must follow
+   * the nested table, even though its register number hasn't changed. */
+  require(luaL_dostring(L, "local row = {11, 22, {33, 44}, 55}\n"
+                           "return function(k)\n"
+                           " local t = row\n"
+                           " local a, b = t[k], t[2]\n"
+                           " t = t[3]\n"
+                           " return a, b, t[1], t[2]\n"
+                           "end") == LUA_OK);
+  for (int i = 0; i < 32; ++i) {
+    lua_pushvalue(L, -1);
+    lua_pushinteger(L, i % 2 ? 1 : 4);
+    require(lua_pcall(L, 1, 4, 0) == LUA_OK);
+    require(lua_tointeger(L, -4) == (i % 2 ? 11 : 55));
+    require(lua_tointeger(L, -3) == 22 && lua_tointeger(L, -2) == 33 &&
+            lua_tointeger(L, -1) == 44);
+    lua_pop(L, 4);
+  }
+  lua_pop(L, 1);
+
+  /* A miss after a hit must replay the original call exactly once. */
+  require(luaL_dostring(L, "local n = 0\n"
+                           "local row = setmetatable({12, 34}, {__index = "
+                           "function() n = n + 1; return n end})\n"
+                           "return function() local t = row; "
+                           "return t[1], t[0], t[2] end") == LUA_OK);
+  for (int i = 1; i <= 32; ++i) {
+    lua_pushvalue(L, -1);
+    require(lua_pcall(L, 0, 3, 0) == LUA_OK);
+    require(lua_tointeger(L, -3) == 12 && lua_tointeger(L, -2) == i &&
+            lua_tointeger(L, -1) == 34);
+    lua_pop(L, 3);
+  }
+  lua_pop(L, 1);
+}
+
 static void check_reads(lua_State *L) {
   require(luaL_dostring(L, "local t = {items = {one = 23, two = 19}, 61}\n"
                            "return function(k)\n"
@@ -644,6 +693,7 @@ int main(int argc, char **argv) {
   check_mixed_tables(L);
   check_reused_arguments(L);
   check_reads(L);
+  check_array_reads(L);
   check_results(L);
   check_reentry(L);
   replace(L, 0);

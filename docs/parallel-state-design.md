@@ -34,6 +34,14 @@ depth and releases the parent before entering the child. A parent with
 zero C depth permits the same guarded reads as a null parent. A pending
 hook event or a suspended child requires ordinary execution.
 
+During a guarded call, consecutive integer reads from the same table
+register can share a layout check. The first index may be dynamic and
+subsequent indices must be constants. Each slot still has its own bounds
+and value checks. Writing to the receiver register ends the group.
+The storage ticket retains the array until validation. A miss or layout
+change discards the scratch values and restarts ordinary execution with
+the original stack and hook count.
+
 The stack borrowing the VM's host cache can remember the location of
 one integer registry reference. Under a storage ticket, `lua_rawgeti`
 checks the registry binding, table layout and block version before

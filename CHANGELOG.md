@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Guarded Lua calls from C validate adjacent array reads from the same
+  table together, retaining individual slot checks and hook accounting.
 - New objects initialize their GC marks before publication with a single
   store. Writes to small private host tables reuse the stack's ownership
   and age checks while the nursery remains private.
