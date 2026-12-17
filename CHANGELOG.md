@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Host coroutines can use a shared metatable's cached absence of `__gc`
+  and `__newindex` when constructing private tables. Writes to unrelated
+  interned keys preserve these entries under layout ownership.
 - Short concatenations of integers and strings build the result directly
   without interning intermediate decimal strings.
 - Registered callbacks reuse native stack bounds on each provider and

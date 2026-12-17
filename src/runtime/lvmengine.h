@@ -61,9 +61,9 @@ LUA_VM_TARGET static unsigned LUA_VM_CAPTURED (lua_State *L, Instruction i,
 /* The relative dispatch table requires its labels in the same section.
 ** Keep distinct dispatch sites to preserve each opcode's branch history. */
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, noclone, optimize("no-gcse", "no-crossjumping", "no-reorder-blocks-and-partition")))
+__attribute__((hot, noinline, noclone, optimize("no-gcse", "no-crossjumping", "no-reorder-blocks-and-partition")))
 #else
-__attribute__((noinline))
+__attribute__((hot, noinline))
 #endif
 LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) {
   LClosure *cl;

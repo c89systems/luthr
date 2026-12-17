@@ -94,6 +94,40 @@ static void exercise(lua_State *parent, int i, int intercept) {
   luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 }
 
+/* Mutate one shared metatable in place. A registry hint can stay valid
+ * throughout, including when a deleted method reuses its old slot. */
+static void check_method_changes(lua_State *L) {
+  require(luaL_newmetatable(L, "sample"));
+  for (int i = 0; i < 8; ++i) {
+    int intercept = i % 2;
+    int collect = (i / 2) % 2;
+    unsigned previous_writes = writes, previous_finalized = finalized;
+    if (i) {
+      if (intercept)
+        lua_pushcfunction(L, redirect);
+      else
+        lua_pushnil(L);
+      lua_setfield(L, -2, "__newindex");
+      lua_pushliteral(L, "__gc");
+      if (collect)
+        lua_pushcfunction(L, finalize);
+      else
+        lua_pushnil(L);
+      lua_rawset(L, -3);
+    }
+    lua_pushinteger(L, i);
+    lua_setfield(L, -2, "__other");
+    for (int j = 0; j < 32; ++j)
+      exercise(L, 100 + j, intercept);
+    require(writes == previous_writes + 64 * intercept);
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(finalized == previous_finalized + 64 * collect);
+  }
+  lua_pop(L, 1);
+  finalized = writes = 0;
+}
+
 static void *parallel(void *arg) {
   lua_State *parent = arg;
   for (int i = 0; i < 128; ++i)
@@ -1097,6 +1131,7 @@ int main(int argc, char **argv) {
   check_array_reads(L);
   check_results(L);
   check_reentry(L);
+  check_method_changes(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
     if (i == 16 || i == 32)

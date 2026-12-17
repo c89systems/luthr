@@ -1566,6 +1566,15 @@ l_sinline int localheap (lua_State *L, int idx) {
                            LUA_WORLD_ARM_TRACE);
 }
 
+/* A young construction table has no generational barrier and retains
+** its own nursery edges. Refuse borrowed layouts and task graphs. */
+l_sinline int newhosttable (lua_State *L, Table *t, uint64_t state) {
+  return L->host_cache && !luaC_hastaskheap(L) && luaC_nurserystate(L, state) &&
+      getage(t) == G_NEW &&
+      !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
+      t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t);
+}
+
 l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
   const TValue *v = index2addr(L, idx);
   Table *t;
@@ -1575,12 +1584,7 @@ l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
     return NULL;
   *state = luaC_tablestate(t);
   if (luaC_tasktablestate(t, *state)) return t;
-  /* A young construction table has no generational barrier and retains
-  ** its own nursery edges. Refuse borrowed layouts and task graphs. */
-  if (L->host_cache && !luaC_hastaskheap(L) && luaC_nurserystate(L, *state) &&
-      getage(t) == G_NEW &&
-      !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
-      t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t)) {
+  if (newhosttable(L, t, *state)) {
     *state = 0;
     return t;
   }
@@ -2019,11 +2023,15 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
 ** Observe __gc under the storage ticket. Registration and any change
 ** to an existing binding still take the ordered object scopes. */
 static int bindnewtable (lua_State *L, Table *t, Table *mt) {
-  if (t == NULL || t->metatable != NULL ||
-      !(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
-      !luaH_absentshort(mt, G(L)->tmname[TM_GC]) ||
-      luaH_hashdir(t->node) != NULL) return 0;
-  luaH_storemetatable(L, t, mt);
+  if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      !newhosttable(L, t, luaC_tablestate(t)) || t->metatable != NULL ||
+      !luaH_absentmethod(L, mt, TM_GC) ||
+      luaH_hashdir(t->node) != NULL ||
+      (gettableflags(t) & LUA_TABLE_STRING_INDEX)) return 0;
+  /* newhosttable excluded packed arrays. Without a directory there are
+  ** no integer slots to seal before the first binding. */
+  lua_assert(!luaH_integerarray(t));
+  __atomic_store_n(&t->metatable, mt, __ATOMIC_RELEASE);
   return 1;
 }
 
@@ -2033,16 +2041,14 @@ void luaA_setnamedmeta (lua_State *L, const char *name) {
        __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
-    int bound = !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
-                ttisfulluserdata(s2v(L->top.p - 1)) &&
-                luaA_readregistryfield(L, name, &value) && ttistable(&value) &&
-                luaC_trybindtaskmeta(L, uvalue(s2v(L->top.p - 1)), hvalue(&value));
-    if (L->host_cache && !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
-        ttistable(s2v(L->top.p - 1)) &&
+    int bound = 0;
+    if (!isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
         luaA_readregistryfield(L, name, &value) && ttistable(&value)) {
-      uint64_t state;
-      Table *t = localtable(L, -1, &state);
-      bound = t != NULL && state == 0 && bindnewtable(L, t, hvalue(&value));
+      const TValue *target = s2v(L->top.p - 1);
+      if (ttistable(target))
+        bound = bindnewtable(L, hvalue(target), hvalue(&value));
+      else if (ttisfulluserdata(target))
+        bound = luaC_trybindtaskmeta(L, uvalue(target), hvalue(&value));
     }
     luaX_leavesharedread(L);
     if (bound) return;

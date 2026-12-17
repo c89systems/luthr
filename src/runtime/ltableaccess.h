@@ -449,6 +449,23 @@ LUAI_FUNC int luaH_tryclaimpart (lua_State *, Table *, LuaHashPart *,
 LUAI_FUNC void luaH_openpart (Table *, LuaHashPart *, LuaPartNotice *);
 LUAI_FUNC void luaH_notifypart (lua_State *, const LuaPartNotice *);
 LUAI_FUNC int luaH_absentshort (Table *, TString *);
+
+/* A flat hash adds new keys under layout ownership. Reviving a retired
+** slot first advertises split values. Sample the layout before the
+** absence bit so a completed writer's invalidation is visible. */
+l_sinline int luaH_absentmethod (lua_State *L, Table *mt, unsigned event) {
+  uint64_t layout;
+  lua_assert(event <= TM_EQ);
+  if (!(luaA_tableowner(mt) & LUA_OBJECT_SHARED)) return 0;
+  layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
+  if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      (gettableflags(mt) & (1u << event))) {
+    Node *nodes = __atomic_load_n(&mt->node, __ATOMIC_ACQUIRE);
+    if (!luaH_recordshape(nodes) && !luaH_hashdir(nodes) &&
+        luaH_samelayout(mt, layout)) return 1;
+  }
+  return luaH_absentshort(mt, G(L)->tmname[event]);
+}
 /* A positive result is a one-based flat slot. Other hits return -1
 ** and zero means the lookup needs ordinary dispatch. */
 LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);

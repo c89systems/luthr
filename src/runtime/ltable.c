@@ -2055,6 +2055,7 @@ l_sinline Table *initrow (LuaAllocBlock *block, uintptr_t sharing,
       image |= luaH_recordtagbits(i, LUA_VNUMINT);
     }
     row->node = cast(Node *, plan->keys);
+    row->flags = 0;  /* populated without individual key stores */
     row->arraydata = image;
   }
   return row;
@@ -2220,6 +2221,7 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
   if (object == NULL) return NULL;
   table = gco2t(object);
   inittable(table, bytes, shared ? LUA_OBJECT_SHARED : cast(uintptr_t, L));
+  table->flags = 0;  /* populated without individual key stores */
   table->node = cast(Node *, keys);
   values = luaH_inlinerecordvalues(table);
   for (i = 0; i < count; ++i) {
@@ -5548,10 +5550,7 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
     ** The shared metatable can still change independently. */
     Table *mt = t->metatable;
     lua_assert(luaC_nurserytable(L, t) && getage(t) == G_NEW);
-    if (!raw && mt != NULL) {
-      if (!(luaA_tableowner(mt) & LUA_OBJECT_SHARED) ||
-          !luaH_absentshort(mt, G(L)->tmname[TM_NEWINDEX])) return 0;
-    }
+    if (!raw && mt != NULL && !luaH_absentmethod(L, mt, TM_NEWINDEX)) return 0;
     raw = 1;
   }
   else {
@@ -5963,6 +5962,13 @@ int luaH_setshared (lua_State *L, Table *table, const TValue *key,
   }
 }
 
+/* An interned key can name at most one method. Other string forms can
+** still be normalized by the store, so invalidate those conservatively. */
+static void invalidatekey (lua_State *L, Table *t, const TValue *key) {
+  if (ttisshrstring(key)) invalidatemethod(L, t, tsvalue(key));
+  else invalidateTMcache(t);
+}
+
 /* The ordinary no-metatable insertion needs no second ownership or lookup. */
 int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
                        int raw) {
@@ -5981,7 +5987,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
   keys = luaH_recordshape(t->node);
   if (keys != 0) {
     if (assignrecord(L, t, keys, key, value, raw)) {
-      invalidateTMcache(t);
+      invalidatekey(L, t, key);
       luaC_barrierback(L, obj2gco(t), value);
       return 1;
     }
@@ -5990,7 +5996,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
       rawfinishset(L, t, key, value, HNOTFOUND);  /* raises the key error */
     materializerecord(L, t);
   }
-  invalidateTMcache(t);
+  invalidatekey(L, t, key);
   part = keypart(t, key);
   if (part != NULL) {
     TValue normalized;
@@ -6028,7 +6034,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
     if (!raw && t->metatable != NULL) return 0;
     rawfinishset(L, t, key, value, hres);
   }
-  invalidateTMcache(t);
+  invalidatekey(L, t, key);
   luaC_barrierback(L, obj2gco(t), value);
   return 1;
 }
