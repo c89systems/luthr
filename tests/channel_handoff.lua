@@ -2,6 +2,34 @@ local spawn, channel = coroutine.spawn, coroutine.channel
 local workers, rounds = 12, 96
 local done = channel()
 
+-- Wrap a partially drained buffer at a non-power-of-two capacity.
+-- Cross the full and empty boundaries with a peer, then reuse the buffer
+-- after the peer has returned. A nil message must survive both handoffs.
+do
+    local queue, ack = channel(3), channel()
+    for i = 1, rounds do
+        queue:send(i)
+        queue:send(nil)
+        queue:send(-i)
+        spawn(function(ticket)
+            queue:send(ticket + 1)
+            ack:send(ticket)
+        end, i)
+        assert(queue:recv() == i)
+        assert(ack:recv() == i)
+        local value, more = queue:recv()
+        assert(value == nil and more)
+        assert(queue:recv() == -i and queue:recv() == i + 1)
+        queue:send(false)
+        assert(queue:recv() == false)
+    end
+    queue:close()
+    local ok, err = xpcall(queue.send, tostring, queue, 1)
+    assert(not ok and err:find("closed"))
+    local success, value, more = pcall(queue.recv, queue)
+    assert(success and value == nil and not more)
+end
+
 -- Each receiver can race publication of its saved context. Alternate
 -- direct receipts with rooted objects, and keep both directions live.
 for worker = 1, workers do

@@ -506,8 +506,11 @@
           }
         }
 #endif
-        if (checktag(s2v(ra), LUA_VLCF)) {
-          luaD_precallC(L, ra, GETARG_C(i), fvalue(s2v(ra)), 0);
+        /* Leaf calls have already completed. Both remaining light C
+        ** variants carry the entry directly in the function slot. */
+        if (ttislcf(s2v(ra))) {
+          luaD_precallC(L, ra, GETARG_C(i), fvalue(s2v(ra)),
+                        checktag(s2v(ra), LUA_VMCF));
           updatetrap(ci);
           vmbreak;
         }

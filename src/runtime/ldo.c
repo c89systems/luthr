@@ -883,12 +883,20 @@ static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
 }
 #endif
 
+static int tryvmprotected (lua_State *L, StkId func, unsigned status,
+                            int handler);
+
 /* Opaque and managed C frames share the same ABI and result completion. */
 luaAT_entry(, int, luaD_precallC,
             (lua_State *L, StkId func, unsigned status, lua_CFunction f,
              int managed), (L, func, status, f, managed)) {
   CallInfo *ci;
   int n;
+  if (managed && (f == luaB_pcall || f == luaB_xpcall) &&
+      checktag(s2v(func), LUA_VMCF)) {
+    n = tryvmprotected(L, func, status, f == luaB_xpcall);
+    if (n >= 0) return n;
+  }
 #if !defined(HARDSTACKTESTS)
   n = -1;
   if (f == luaB_getinfo && luaB_trygetinfo(L, func, status)) n = 1;
@@ -1130,9 +1138,6 @@ int luaD_callleaffallback (lua_State *L, StkId func, int wanted) {
   return 0;
 }
 
-static int tryvmprotected (lua_State *L, StkId func, unsigned status,
-                            int handler);
-
 l_sinline int precallmanaged (lua_State *L, StkId func, unsigned status) {
   if (checktag(s2v(func), LUA_VBCF)) {
     int n = luaD_tryleaf(L, func, cast_int(L->top.p - func) - 1,
@@ -1141,13 +1146,6 @@ l_sinline int precallmanaged (lua_State *L, StkId func, unsigned status) {
       luaTK_checkstop(L);
       luaCP_checklimit(L);
       return n;
-    }
-  }
-  else {
-    lua_CFunction f = fvalue(s2v(func));
-    if (f == luaB_pcall || f == luaB_xpcall) {
-      int n = tryvmprotected(L, func, status, f == luaB_xpcall);
-      if (n >= 0) return n;
     }
   }
   return luaD_precallC(L, func, status, fvalue(s2v(func)), 1);

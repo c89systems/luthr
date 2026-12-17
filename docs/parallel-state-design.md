@@ -107,6 +107,13 @@ count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
 
+The object gate serializes entry to a channel. A buffered operation that
+can finish immediately needs only that gate when no call has released it
+to wait. A waiter sets a flag before releasing the gate. While the flag
+is set, new operations also take the transport mutex. Only a holder of
+both locks can clear the flag after the last outstanding call retires.
+Rendezvous, close and finalization always take the mutex on a live channel.
+
 Scheduled channel senders and receivers wait in separate FIFO queues.
 Under the channel lock, a sender can deliver a scalar to a waiting receiver.
 A receiver taking the head of a full buffer can refill that slot from a

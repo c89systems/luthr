@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Buffered channels can complete under the existing object gate when
+  no waiter has released it. The VM dispatches managed light C functions
+  directly through the C call path.
 - Host coroutines initialize their inline stacks directly. Short-lived
   allocators help sweep near the heap limit, and workers return pooled
   table headers in batches that the owner can reclaim in constant time.

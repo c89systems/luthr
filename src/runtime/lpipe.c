@@ -40,6 +40,7 @@ typedef struct Pipe {
   unsigned capacity, head, count, calls, sending, receiving;
   Delivery *pending;  /* sender's live stack record during a rendezvous */
   lu_byte ready, closed, finalizing, values, rendezvous;
+  lu_byte leased;  /* under object access: a call may be outside the gate */
   PipeStats stats[];  /* chunk pipes alone track byte counts */
 } Pipe;
 
@@ -138,6 +139,7 @@ static void retire (lua_State *L, Access *access) {
   Pipe *pipe = access->pipe;
   lua_assert(pipe->ready && pipe->calls != 0);
   pipe->calls--;
+  if (pipe->calls == 0) pipe->leased = 0;
   if (pipe->calls == 0 && pipe->finalizing) {
     lua_assert(pipe->waiters == NULL && pipe->space.head == NULL && pipe->data.head == NULL &&
                pipe->sending == 0 && pipe->receiving == 0);
@@ -157,6 +159,9 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   int sending = waiting == &pipe->sending;
   int result = WAIT_CHANGED, retired = 0;
   (*waiting)++;
+  /* Publish before dropping object access. A waiter may retire under the
+  ** mutex alone, so only a holder of both locks can clear this hint. */
+  pipe->leased = 1;
   endaccess(L, access);
   if (access->roots == 0) {
     StkId args = L->ci->func.p + 1;
@@ -311,7 +316,7 @@ static void wakespace (lua_State *L, Pipe *pipe) {
 static void consume (lua_State *L, Pipe *pipe, TValue *chunk) {
   LuaWaiter *sender = pipe->space.head;
   luaC_tracevalue(L, chunk);
-  pipe->head = (pipe->head + 1) % pipe->capacity;
+  if (++pipe->head == pipe->capacity) pipe->head = 0;
   /* At capacity the retiring head is also the new tail. A parked
   ** scalar sender can fill it before either side leaves the lock. */
   if (sender != NULL && sender->transfer != NULL && !pipe->closed &&
@@ -335,7 +340,9 @@ static void consume (lua_State *L, Pipe *pipe, TValue *chunk) {
 
 static void storechunk (lua_State *L, Udata *owner, Pipe *pipe,
                         const TValue *chunk) {
-  unsigned slot = (pipe->head + pipe->count) % pipe->capacity;
+  /* Both terms are below capacity, which is bounded by SHRT_MAX. */
+  unsigned slot = pipe->head + pipe->count;
+  if (slot >= pipe->capacity) slot -= pipe->capacity;
   luaC_prewrite(L, &owner->uv[slot].uv, chunk);
   luaA_store(L, &owner->uv[slot].uv, chunk);
   luaC_barrier(L, owner, chunk);
@@ -537,8 +544,12 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   }
   pipe = checkedpipe(L, owner);
   if (pipe != NULL && pipe->ready && pipe->values) {
-    luaX_checksync(pthread_mutex_lock(&pipe->mutex));
-    if (sending && !pipe->closed && pipe->count == 0 &&
+    /* The object reservation serializes new entrants. Only a call that
+    ** dropped it to wait can touch the transport independently. */
+    int locked = pipe->rendezvous || pipe->leased;
+    if (locked) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+    lua_assert(locked || pipe->calls == 0);
+    if (locked && sending && !pipe->closed && pipe->count == 0 &&
         handoff(L, pipe, s2v(func + 2)))
       n = 0;
     else if (!sending && pipe->count != 0) {
@@ -556,8 +567,14 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       wakepeer(L, pipe);
       n = 0;
     }
-    else return channelbody(L, func, status, sending, owner, pipe, held);
-    luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+    else {
+      if (!locked) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+      return channelbody(L, func, status, sending, owner, pipe, held);
+    }
+    if (locked) {
+      if (pipe->calls == 0) pipe->leased = 0;
+      luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+    }
   }
   luaA_endscan(L, obj2gco(owner), held);
   return n;
