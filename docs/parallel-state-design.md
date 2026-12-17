@@ -314,11 +314,13 @@ predecessors for subsequent removals. New producers leave that chain
 intact and never dereference a sampled head.
 
 While a stack claim excludes tracing and nursery publication, a host
-coroutine can fill a small private table in its current nursery without
-recording each field in the collector's write barrier. The receiver must
-still be new, have a stable layout and belong to that stack. Named writes
-check the shared metatable for `__newindex`. A task with a private heap
-retains its key and value references separately before committing a write.
+coroutine or active callback can fill a small private table in its nursery
+without recording each field in the collector's write barrier. The receiver
+must still be new, have a stable layout and belong to that stack. Named writes
+check the shared metatable for `__newindex`. The first named metatable
+binding checks for `__gc`. Callback allocations still require a managed slot.
+A task with a private heap retains its key and value references separately
+before committing a write.
 
 Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. A refill rebuilds

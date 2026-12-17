@@ -1554,14 +1554,23 @@ LUA_API int lua_rawget (lua_State *L, int idx) {
   return result;
 }
 
+/* Only a hint before the stack claim. Check actual ownership,
+** nursery membership and trace state under the ticket. A callback can
+** fill a private receiver, but has no allocation cache without a slot. */
+l_sinline int constructionstack (lua_State *L, int writing) {
+  return __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
+         __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED) ||
+         (writing &&
+          __atomic_load_n(&L->callback_owner, __ATOMIC_RELAXED) != NULL);
+}
+
 /* A bounded claim protects this stack and its unpublished nursery
 ** even when another execution has recalled its managed slot. Readers, sealing
 ** and trace arming join the claim before borrowing the stack. */
-l_sinline int localheap (lua_State *L, int idx) {
+l_sinline int localheap (lua_State *L, int idx, int writing) {
   LuaStackWord gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
   return !ispseudo(idx) && (gate & ~LUA_GATE_OFFER_MASK) == 0 &&
-    (gate != 0 || __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
-     __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
+    (gate != 0 || constructionstack(L, writing)) &&
     luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                            LUA_WORLD_ARM_TRACE);
 }
@@ -1569,8 +1578,8 @@ l_sinline int localheap (lua_State *L, int idx) {
 /* A young construction table has no generational barrier and retains
 ** its own nursery edges. Refuse borrowed layouts and task graphs. */
 l_sinline int newhosttable (lua_State *L, Table *t, uint64_t state) {
-  return L->host_cache && !luaC_hastaskheap(L) && luaC_nurserystate(L, state) &&
-      getage(t) == G_NEW &&
+  return (L->host_cache || L->callback_active) && !luaC_hastaskheap(L) &&
+      luaC_nurserystate(L, state) && getage(t) == G_NEW &&
       !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
       t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t);
 }
@@ -1632,7 +1641,7 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
     }
     luaX_leavesharedread(L);
   }
-  if (localheap(L, idx)) {
+  if (localheap(L, idx, 0)) {
     uint64_t state;
     t = localarray(L, idx, n, &state);
     if (t != NULL) {
@@ -1715,7 +1724,7 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   enum { NATIVE_SMALL_ARRAY = 6, HOST_ARRAY = 2, HOST_HASH = 1 };
   Table *t;
 #if !defined(HARDMEMTESTS)
-  if (localheap(L, 0)) {
+  if (localheap(L, 0, 0)) {
     /* Host allocations handle pacing and publisher enrollment together
     ** in luaC_tryhostobject. A task may only extend an existing batch. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
@@ -1871,8 +1880,7 @@ LUA_API void lua_settable (lua_State *L, int idx) {
 LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
   LuaNativeRoot indexed;
   if (!ispseudo(idx) &&
-      (__atomic_load_n(&L->host_cache, __ATOMIC_RELAXED) ||
-       __atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL) &&
+      constructionstack(L, 1) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
     luaX_invalidatearguments(&L->stack_gate);
@@ -1929,7 +1937,7 @@ static void aux_rawset (lua_State *L, int idx, TValue *key, int n) {
 
 
 LUA_API void lua_rawset (lua_State *L, int idx) {
-  if (localheap(L, idx)) {
+  if (localheap(L, idx, 1)) {
     uint64_t state;
     Table *t = localtable(L, idx, &state);
     api_checkpop(L, 2);
@@ -1956,7 +1964,7 @@ LUA_API void lua_rawsetp (lua_State *L, int idx, const void *p) {
 LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
   LuaNativeRoot indexed;
   Table *t;
-  if (localheap(L, idx)) {
+  if (localheap(L, idx, 1)) {
     uint64_t state;
     api_checkpop(L, 1);
     t = localtable(L, idx, &state);
@@ -2037,8 +2045,7 @@ static int bindnewtable (lua_State *L, Table *t, Table *mt) {
 
 void luaA_setnamedmeta (lua_State *L, const char *name) {
   TValue value;
-  if ((__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
-       __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
+  if (constructionstack(L, 1) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
     int bound = 0;

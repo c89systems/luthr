@@ -64,7 +64,8 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
     if (callback->next != NULL)
       callback->next->previous = &callback->next;
     G(L)->callbacks = callback;
-    callback->first.thread->callback_owner = callback;
+    __atomic_store_n(&callback->first.thread->callback_owner, callback,
+                     __ATOMIC_RELAXED);
     callback->stamp = newstamp();
     callback->ready = 1;
     luaA_end(L, &access);
@@ -215,7 +216,7 @@ static void addslot (lua_State *L, void *context) {
   slot = luaM_new(L, LuaCallbackSlot);
   *slot = (LuaCallbackSlot){.thread = thread, .next = more(callback), .lease = 1};
   slot->index = slot->next == NULL ? 1 : slot->next->index + 1;
-  thread->callback_owner = callback;
+  __atomic_store_n(&thread->callback_owner, callback, __ATOMIC_RELAXED);
   __atomic_store_n(&callback->first.next, slot, __ATOMIC_RELEASE);
   entry->slot = slot;
 }
@@ -379,7 +380,7 @@ int luaCB_destroy (lua_State *L, LuaCallback *callback) {
   /* Retain every root until its stack no longer references the registration. */
   for (slot = &callback->first; slot != NULL; slot = slot->next) {
     luaX_lockpair(L, slot->thread);
-    slot->thread->callback_owner = NULL;
+    __atomic_store_n(&slot->thread->callback_owner, NULL, __ATOMIC_RELAXED);
     luaX_unlockpair(L, slot->thread);
   }
   lua_lock(L);

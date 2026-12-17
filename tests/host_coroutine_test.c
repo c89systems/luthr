@@ -1,6 +1,7 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
+#include <luthr/tasks.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -94,9 +95,25 @@ static void exercise(lua_State *parent, int i, int intercept) {
   luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 }
 
+struct construction {
+  int number, intercept;
+};
+
+static void construct_callback(lua_State *L, void *data) {
+  struct construction *c = data;
+  construct(L, c->number);
+  construct(L, c->number + 1);
+  lua_call(L, 2, 2);
+  if (c->number % 17 == 0)
+    lua_gc(L, LUA_GCCOLLECT);
+  check_result(L, c->number + 1, c->intercept);
+  lua_pop(L, 1);
+  check_result(L, c->number, c->intercept);
+}
+
 /* Mutate one shared metatable in place. A registry hint can stay valid
  * throughout, including when a deleted method reuses its old slot. */
-static void check_method_changes(lua_State *L) {
+static void check_method_changes(lua_State *L, luthr_lua_callback *callback) {
   require(luaL_newmetatable(L, "sample"));
   for (int i = 0; i < 8; ++i) {
     int intercept = i % 2;
@@ -117,8 +134,14 @@ static void check_method_changes(lua_State *L) {
     }
     lua_pushinteger(L, i);
     lua_setfield(L, -2, "__other");
-    for (int j = 0; j < 32; ++j)
-      exercise(L, 100 + j, intercept);
+    for (int j = 0; j < 32; ++j) {
+      struct construction c = {100 + j, intercept};
+      if (callback)
+        require(luthr_lua_callback_call(callback, construct_callback, &c, NULL,
+                                        NULL, 0) == LUTHR_LUA_RUNTIME_OK);
+      else
+        exercise(L, c.number, intercept);
+    }
     require(writes == previous_writes + 64 * intercept);
     lua_gc(L, LUA_GCCOLLECT);
     lua_gc(L, LUA_GCCOLLECT);
@@ -126,6 +149,41 @@ static void check_method_changes(lua_State *L) {
   }
   lua_pop(L, 1);
   finalized = writes = 0;
+}
+
+static void *parallel_construction(void *data) {
+  for (int i = 0; i < 128; i++) {
+    struct construction c = {i, 0};
+    require(luthr_lua_callback_call(data, construct_callback, &c, NULL, NULL,
+                                    0) == LUTHR_LUA_RUNTIME_OK);
+  }
+  return NULL;
+}
+
+static void check_callback_tables(int collector) {
+  lua_State *L = luaL_newstate();
+  luthr_lua_scheduler_config config = {0};
+  luthr_lua_scheduler *scheduler;
+  luthr_lua_callback *callback;
+  pthread_t worker;
+  require(L != NULL);
+  lua_gc(L, collector);
+  config.callback_limit = 2;
+  require(luthr_lua_scheduler_new(L, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lua_pushcfunction(L, identity);
+  require(luthr_lua_callback_new(scheduler, L, 2, NULL, &callback) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lua_pop(L, 1);
+  check_method_changes(L, callback);
+  replace(L, 0);
+  require(!pthread_create(&worker, NULL, parallel_construction, callback));
+  parallel_construction(callback);
+  require(!pthread_join(worker, NULL));
+  require(luthr_lua_callback_revoke(callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  lua_close(L);
 }
 
 static void *parallel(void *arg) {
@@ -1168,7 +1226,9 @@ int main(int argc, char **argv) {
   require(argc == 2 && L != NULL);
   check_refill_failure();
   luaL_openlibs(L);
-  lua_gc(L, !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN);
+  int collector = !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN;
+  lua_gc(L, collector);
+  check_callback_tables(collector);
   check_first_entry(L);
   check_repeated_reads(L);
   check_parallel_reads(L);
@@ -1186,7 +1246,7 @@ int main(int argc, char **argv) {
   check_array_reads(L);
   check_results(L);
   check_reentry(L);
-  check_method_changes(L);
+  check_method_changes(L, NULL);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
     if (i == 16 || i == 32)

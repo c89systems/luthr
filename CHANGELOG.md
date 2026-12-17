@@ -19,6 +19,8 @@
   calls on separate reusable coroutines in the same VM. Hosts that rely on
   serialization must use zero or one and handle `BUSY`. Nested owner calls
   retain their coroutine and admission.
+- Registered callbacks can fill new private tables and bind a named
+  metatable without reacquiring a managed slot for each field.
 - Scheduled tasks can reclaim an idle stack directly after a wait.
   Channel calls use the userdata gate directly for single-slot storage.
 - Minor collections can spread expensive sweeps across allocations
