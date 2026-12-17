@@ -133,6 +133,20 @@ The scheduler's callback limit bounds outer foreign calls across registrations.
 Managed parallelism bounds how many can run Lua at once. A host mutex held
 across entry still serializes those calls.
 
+An outer scheduled callback can allocate temporary tables, strings and
+userdata in a private part of the VM heap. References to shared objects
+remain visible to the collector. Publishing a private object transfers its
+allocation group to the shared heap without moving it. Full collection
+coordinates this transfer with active providers. On a successful return
+the runtime can discard unreachable private allocations together after
+restoring the stack. Errors, open upvalues and pending finalizers use
+shared collection when the group cannot be discarded.
+
+With the built-in allocator, each managed slot can retain up to four empty
+8 KiB pages for reuse. An admitted callback can borrow those pages while
+its provider is outside Lua, even if another provider acquires the slot.
+Only empty storage is reused. Separate invocations get fresh Lua objects.
+
 Nested calls to the same registration from the same execution reuse its
 stack and admission, even at capacity. Separate outer calls have no affinity
 to a particular coroutine or provider thread. Pass request data through the

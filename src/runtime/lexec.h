@@ -57,7 +57,11 @@ typedef struct LuaUserdataCache {
   unsigned char growth[LUA_ALLOC_USERDATA_BINS];
 } LuaUserdataCache;
 
+/* Bound spare private backing by the number of execution slots. */
+#define LUA_SLOT_SPARES 4
 typedef struct LuaSlotAllocPages {
+  struct LuaAllocPage *spare;
+  unsigned spare_count;
   struct LuaAllocPage *pages[LUA_ALLOC_SLOT_POOLS];
   unsigned char growth[LUA_ALLOC_SLOT_POOLS];
   LuaUserdataCache userdata;

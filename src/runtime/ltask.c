@@ -71,6 +71,16 @@ static void unregistertask (LuaTaskRoot *task) {
   __atomic_store_n(&task->execution->task, NULL, __ATOMIC_RELEASE);
 }
 
+static void beginheap (lua_State *L, LuaTaskRoot *task) {
+  lua_assert(!luaC_hastaskheap(L) && L->task_root_count == 0 &&
+             L->task_root_capacity == LUA_TASK_INLINE_ROOTS);
+  L->task_roots = task->roots;
+  task->heap = (LuaTaskHeap){.remembered = obj2gco(L),
+                             .root_index = task->root_index};
+  __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
+  L->task_nursery = LUA_NURSERY_OPEN;
+}
+
 void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
                           LuaExecution *execution) {
   pthread_mutex_t *control;
@@ -82,22 +92,12 @@ void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
   lua_assert(__atomic_load_n(&execution->task, __ATOMIC_RELAXED) == NULL);
   __atomic_store_n(&execution->task, task, __ATOMIC_RELEASE);
   registertask(L, task, execution, LUA_TASK_RUNNING);
+  beginheap(L, task);
+  luaM_borrowprivate(L);
   /* An entry admitted by the scheduler before shutdown can reach this
   ** protected boundary after the admission gate closes. It must still unwind
   ** through its own carrier, with a live cancellation/root record. */
   if (G(L)->task_admission_closed) requeststop(task);
-  luaX_checksync(pthread_mutex_unlock(control));
-}
-
-void luaTK_endcallback (LuaTaskRoot *task) {
-  pthread_mutex_t *control;
-  if (task->phase == LUA_TASK_UNUSED) return;
-  control = luaTK_control(task->global, task);
-  luaX_checksync(pthread_mutex_lock(control));
-  lua_assert(task->phase == LUA_TASK_RUNNING && task->stop_wait == NULL &&
-    task->execution->protected == NULL && task->execution->pin_depth == 0);
-  retirestop(task);
-  unregistertask(task);
   luaX_checksync(pthread_mutex_unlock(control));
 }
 
@@ -316,13 +316,7 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     registertask(L, task, execution,
                  task->detached ? LUA_TASK_RUNNING : LUA_TASK_ADMITTED);
     if (L->host_cache) luaE_returnhostpages(L);
-    lua_assert(!luaC_hastaskheap(L) && L->task_root_count == 0 &&
-               L->task_root_capacity == LUA_TASK_INLINE_ROOTS);
-    L->task_roots = task->roots;
-    task->heap = (LuaTaskHeap){.remembered = obj2gco(L),
-                               .root_index = task->root_index};
-    __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
-    L->task_nursery = LUA_NURSERY_OPEN;
+    beginheap(L, task);
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(control));
@@ -346,6 +340,32 @@ static void releaseowner (lua_State *thread) {
              thread->task_mark_scan == 0 && !thread->task_nursery_pending);
   thread->task_roots = NULL;
   __atomic_store_n(&thread->task_owner, NULL, __ATOMIC_RELEASE);
+}
+
+/* The provider owns the stack until the protected call has restored
+** its original top. Retire the nursery before the stack gate is released.
+** Seal requests are linked under the root shard, retired under world. */
+void luaTK_endcallback (lua_State *L, LuaTaskRoot *task, int status) {
+  pthread_mutex_t *control = luaTK_control(G(L), task);
+  lua_assert(task->callback && task->thread == L && L->task_owner == task);
+  if (luaC_hastaskheap(L)) {
+    if (status == LUA_OK) luaC_endtask(L);
+    else luaC_sealtask(L);
+  }
+  luaM_returnprivate(L);
+  luaC_freetaskroots(L);
+  for (;;) {
+    luaX_checksync(pthread_mutex_lock(control));
+    if (!__atomic_load_n(&L->task_seal_requested, __ATOMIC_ACQUIRE)) break;
+    luaX_checksync(pthread_mutex_unlock(control));
+    luaC_pollseal(L);
+  }
+  lua_assert(task->phase == LUA_TASK_RUNNING && task->stop_wait == NULL &&
+    task->execution->protected == NULL && task->execution->pin_depth == 0);
+  releaseowner(L);
+  retirestop(task);
+  unregistertask(task);
+  luaX_checksync(pthread_mutex_unlock(control));
 }
 
 void luaTK_unadmit (LuaTaskRoot *task) {

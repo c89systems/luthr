@@ -797,7 +797,8 @@ static void discardtaskpages (lua_State *L, LuaAllocPage *page) {
         while (slots != 0) {
           unsigned index = word * 64 + cast_uint(__builtin_ctzll(slots));
           LuaAllocBlock *block = luaMP_slotblock(page, index);
-          luaH_freeparts(L, cast(Table *, block + 1), 1);
+          GCObject *object = cast(GCObject *, block + 1);
+          if (object->tt == LUA_VTABLE) luaH_freeparts(L, gco2t(object), 1);
           slots &= slots - 1;
         }
       }
@@ -1171,7 +1172,10 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
       retired[word] = slots;
       if (slots != 0 && leafmarks != NULL) leafmarks[word] &= ~slots;
     }
-    if (remaining == 0 && !page->task_backing && page->used != 0) {
+    /* Small userdata share these size classes. Their liveness is
+    ** resolved separately by the linked-object sweep. */
+    if (remaining == 0 && !page->task_backing && !page->task_listed &&
+        page->used != 0) {
       reclaimed += luaM_resetemptypage(L, page);
       page = next;
       continue;

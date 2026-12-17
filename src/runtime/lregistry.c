@@ -15,14 +15,11 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   LuaStringCache *cache = L->strcache;
   uintptr_t address = cast(uintptr_t, name);
   /* Short literals often share an aligned word. Keep the low address
-  ** bits and use the VM's larger directory only for its exclusive borrower.
-  ** A hint still requires the complete name and all three versions. */
-  if (L->host_cache) {
-    unsigned index = cast_uint(address ^ (address >> 8)) % LUA_HOST_REGISTRY_FIELDS;
-    return &G(L)->host_registry[index];
-  }
-  unsigned set = cast_uint((address >> 3) ^ (address >> 13)) % LUA_REGISTRY_FIELDS;
-  return cache != NULL ? &cache->registry[set] : NULL;
+  ** bits. A hint still requires the complete name and all three versions. */
+  unsigned hash = cast_uint(address ^ (address >> 8));
+  if (L->host_cache)
+    return &G(L)->host_registry[hash % LUA_HOST_REGISTRY_FIELDS];
+  return cache != NULL ? &cache->registry[hash % LUA_REGISTRY_FIELDS] : NULL;
 }
 
 /* Check the binding before borrowing the directory. It lives with the table,

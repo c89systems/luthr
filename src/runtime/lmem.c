@@ -368,10 +368,20 @@ static void releasecachepage (global_State *g, LuaAllocationCache *cache,
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
 }
 
+static void drainprivate (lua_State *L, LuaSlotAllocPages *slot) {
+  while (slot->spare != NULL) {
+    LuaAllocPage *page = slot->spare;
+    slot->spare = page->next;
+    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+  }
+  slot->spare_count = 0;
+}
+
 void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
   global_State *g = G(L);
   uint64_t pools;
   if (cache == NULL) return;
+  if (cache->slot_pages != NULL) drainprivate(L, cache->slot_pages);
   pools = cache->used_pools;
   while (pools != 0) {
     releasecachepage(g, cache, cast_uint(__builtin_ctzll(pools)));
@@ -642,6 +652,8 @@ void luaM_drainsparepages (lua_State *L) {
   global_State *g = G(L);
   unsigned i, pools = luaMP_sweepcount(g);
   lua_assert(!completestate(g) || luaW_iscollector(L));
+  for (LuaAllocationCache *cache = g->slot_caches; cache != NULL; cache = cache->next)
+    if (cache->slot_pages != NULL) drainprivate(L, cache->slot_pages);
   if (g->allocation_spare_bytes == 0) return;
   for (i = 0; i <= pools; i++) {
     unsigned pool = i == pools ? LUA_ALLOC_HOST_THREAD_POOL : luaMP_sweeppool(i);
@@ -1068,7 +1080,7 @@ static void preparepage (LuaAllocPage *page,
   memset(page->trace_slots, 0, sizeof(page->trace_slots));
   page->trace_pending = 0;
   page->task_owner = task == NULL ? 0 : cast(uintptr_t, task) | LUA_PAGE_TASK_PRIVATE;
-  page->task_backing = page->task_dirty = 0;
+  page->task_backing = page->task_listed = page->task_dirty = 0;
   page->virgin = 0;
   page->capacity = slots;
   page->slot_end = cast_uint(LUA_ALLOC_PAGE_HEADER) + slots * stride;
@@ -1170,11 +1182,57 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
 }
 
+/* A dead cohort can give its initial page backing to the next task on
+** this managed slot. Only the backing size survives the transfer. */
+#define INITIAL_TASK_PAGE (LUA_ALLOC_PAGE_MAX / 8)
+static LuaSlotAllocPages *privatecache (lua_State *L) {
+  LuaAllocationCache *cache;
+  if (G(L)->allocator.function != luaAL_builtin || luaW_iscollector(L))
+    return NULL;
+  cache = allocationcache(L);
+  return cache != NULL ? cache->slot_pages : NULL;
+}
+
+/* A native provider can lose its scheduler slot between two allocations.
+** Transfer empty backing once under managed admission. Bounded claims
+** thereafter touch only the stack's own reserve. */
+void luaM_borrowprivate (lua_State *L) {
+  LuaSlotAllocPages *slot = privatecache(L);
+  if (slot != NULL && slot->spare != NULL) {
+    L->task_owner->heap.spare = slot->spare;
+    slot->spare = NULL;
+    slot->spare_count = 0;
+  }
+}
+
+static void returnprivate (lua_State *L, LuaAllocPage *page) {
+  LuaSlotAllocPages *slot = privatecache(L);
+  if (slot != NULL && slot->spare_count < LUA_SLOT_SPARES) {
+    page->next = slot->spare;
+    slot->spare = page;
+    slot->spare_count++;
+  }
+  else
+    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+}
+
+void luaM_returnprivate (lua_State *L) {
+  LuaTaskHeap *heap = &L->task_owner->heap;
+  while (heap->spare != NULL) {
+    LuaAllocPage *page = heap->spare;
+    heap->spare = page->next;
+    returnprivate(L, page);
+  }
+}
+
 /* The page has no external readers and has been unlinked from the task. */
 void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   size_t bytes = page->task_bytes;
   lua_assert(luaMP_taskprivate(page));
-  callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+  if (page->bytes == INITIAL_TASK_PAGE && L->callback_active)
+    returnprivate(L, page);
+  else
+    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }
 
@@ -1271,18 +1329,26 @@ static void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     size_t header = LUA_ALLOC_PAGE_HEADER + sizeof(LuaTaskPageBits);
     size_t bytes, minimum = header + 2 * slotbytes;
     if (pool == LUA_ALLOC_TABLE_POOL) minimum += sizeof(uint64_t);
-    if (!refill) return NULL;
-    bytes = page == NULL ? LUA_ALLOC_PAGE_MAX / 8 : page->bytes * 2;
+    if (!refill && (page != NULL || L->task_owner->heap.spare == NULL))
+      return NULL;
+    bytes = page == NULL ? INITIAL_TASK_PAGE : page->bytes * 2;
     bytes = limitpage(G(L), bytes, minimum);
     if (bitmap && bytes > header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS)
       bytes = header + slotbytes * 64 * LUA_PAGE_TRACE_WORDS;
     if (!luaC_taskpagefits(L, bytes)) {
-      luaC_sealtask(L);
+      if (refill) luaC_sealtask(L);
       return NULL;
     }
     /* Swept pages have left every shared cursor. The same backing can
     ** hold a fresh private page without entering the allocator. */
-    page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
+    if (bytes == INITIAL_TASK_PAGE && L->task_owner->heap.spare != NULL) {
+      page = L->task_owner->heap.spare;
+      L->task_owner->heap.spare = page->next;
+    }
+    else {
+      if (!refill) return NULL;
+      page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
+    }
     if (page == NULL) {
       page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
       if (page == NULL) return NULL;
@@ -1807,7 +1873,19 @@ static unsigned udatasizeclass (size_t size) {
 
 void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill) {
   unsigned bin;
-  if (size <= LUA_ALLOC_MAX) return NULL;
+  if (size <= LUA_ALLOC_MAX) {
+    unsigned pool;
+    /* Only callback admissions can reuse initial pages between calls.
+    ** A small isolated object in a scheduled task otherwise pins an
+    ** entire page when published. Keep using the slot's shared pool. */
+    if (!L->task_owner->callback) return NULL;
+    pool = luaMP_sizeclass(size);
+    void *slot = trytaskpage(L, size, cast_uint(luaMP_binbytes(pool)), pool,
+                            refill, 0);
+    if (slot != NULL)
+      luaMP_page(cast(LuaAllocBlock *, slot) - 1)->task_listed = 1;
+    return slot;
+  }
   if (udatapools(G(L)) == NULL && (!refill || !prepareudatapools(L))) return NULL;
   if (!luaC_tasktableeligible(L, size)) return NULL;
   bin = udatasizeclass(size);

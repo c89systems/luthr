@@ -160,6 +160,145 @@ static void *parallel_construction(void *data) {
   return NULL;
 }
 
+static void save_graph(lua_State *L, void *data) {
+  int number = *(int *)data;
+  construct(L, number);
+  lua_call(L, 1, 1);
+  check_result(L, number, 0);
+  /* A reference stored by the host outlives this provider's stack. */
+  lua_setfield(L, LUA_REGISTRYINDEX, "retained");
+}
+
+static void fail_construction(lua_State *L, void *data) {
+  construct(L, *(int *)data);
+  luaL_error(L, "abandoned graph");
+}
+
+static void weak_graph(lua_State *L, void *data) {
+  int late = *(int *)data;
+  lua_createtable(L, 1, 0);
+  luaL_setmetatable(L, "weak");
+  lua_createtable(L, 1, 0);
+  lua_rawseti(L, -2, 1);
+  if (late) {
+    luaL_getmetatable(L, "weak");
+    lua_pushliteral(L, "v");
+    lua_setfield(L, -2, "__mode");
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNIL);
+}
+
+static unsigned userdata_finalized;
+
+static int finalize_userdata(lua_State *L) {
+  require(lua_rawlen(L, 1) == 32);
+  require(*(unsigned char *)lua_touserdata(L, 1) == 73);
+  userdata_finalized++;
+  return 0;
+}
+
+static void finalizable_graph(lua_State *L, void *data) {
+  (void)data;
+  unsigned char *p = lua_newuserdatauv(L, 32, 0);
+  *p = 73;
+  luaL_setmetatable(L, "finalizable");
+}
+
+static void check_callback_lifetime(lua_State *L,
+                                    luthr_lua_callback *callback) {
+  int number = 91, status;
+  char error[80];
+  require(luthr_lua_callback_call(callback, save_graph, &number, NULL, NULL,
+                                  0) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_call(callback, fail_construction, &number, &status,
+                                  error, sizeof(error)) ==
+          LUTHR_LUA_RUNTIME_ERR_RUNTIME);
+  require(status == LUA_ERRRUN && strstr(error, "abandoned graph"));
+  require(luaL_newmetatable(L, "weak"));
+  lua_pop(L, 1);
+  for (int late = 1; late >= 0; --late)
+    require(luthr_lua_callback_call(callback, weak_graph, &late, NULL, NULL,
+                                    0) == LUTHR_LUA_RUNTIME_OK);
+  require(luaL_newmetatable(L, "finalizable"));
+  lua_pushcfunction(L, finalize_userdata);
+  lua_setfield(L, -2, "__gc");
+  lua_pop(L, 1);
+  userdata_finalized = 0;
+  for (int i = 0; i < 16; ++i)
+    require(luthr_lua_callback_call(callback, finalizable_graph, NULL, NULL,
+                                    NULL, 0) == LUTHR_LUA_RUNTIME_OK);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(userdata_finalized == 16);
+  require(lua_getfield(L, LUA_REGISTRYINDEX, "retained") == LUA_TTABLE);
+  check_result(L, number, 0);
+  require(lua_getmetatable(L, -1));
+  luaL_getmetatable(L, "sample");
+  require(lua_rawequal(L, -1, -2));
+  lua_pop(L, 3);
+}
+
+struct parked_provider {
+  luthr_lua_callback *callback;
+  int phase;
+  int kind;
+};
+
+static void park_with_object(lua_State *L, void *data) {
+  struct parked_provider *provider = data;
+  unsigned char *p = NULL;
+  const char *str = NULL;
+  if (provider->kind == LUA_TUSERDATA) {
+    p = lua_newuserdatauv(L, 32, 0);
+    *p = 31;
+  } else if (provider->kind == LUA_TSTRING) {
+    char buffer[96];
+    memset(buffer, 'q', sizeof(buffer));
+    str = lua_pushlstring(L, buffer, sizeof(buffer));
+  } else {
+    lua_createtable(L, 1, 0);
+  }
+  if (provider->phase == 0) {
+    __atomic_store_n(&provider->phase, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&provider->phase, __ATOMIC_ACQUIRE) != 2)
+      sched_yield();
+  }
+  require(lua_type(L, -1) == provider->kind);
+  if (p)
+    require(p == lua_touserdata(L, -1) && *p == 31);
+  if (str)
+    require(str == lua_tostring(L, -1) && str[95] == 'q');
+}
+
+static void *park_provider(void *data) {
+  struct parked_provider *provider = data;
+  require(luthr_lua_callback_call(provider->callback, park_with_object,
+                                  provider, NULL, NULL,
+                                  0) == LUTHR_LUA_RUNTIME_OK);
+  return NULL;
+}
+
+/* Warm the allocator, then start with one object on an idle callback stack.
+ * The collector must see the allocation while the provider stays in C. */
+static void check_parked_provider(lua_State *L, luthr_lua_callback *callback) {
+  const int kinds[] = {LUA_TUSERDATA, LUA_TSTRING, LUA_TTABLE};
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(*kinds); ++i) {
+    struct parked_provider provider = {callback, -1, kinds[i]};
+    pthread_t worker;
+    park_provider(&provider);
+    lua_gc(L, LUA_GCCOLLECT);
+    provider.phase = 0;
+    require(!pthread_create(&worker, NULL, park_provider, &provider));
+    while (!__atomic_load_n(&provider.phase, __ATOMIC_ACQUIRE))
+      sched_yield();
+    lua_gc(L, LUA_GCCOLLECT);
+    __atomic_store_n(&provider.phase, 2, __ATOMIC_RELEASE);
+    require(!pthread_join(worker, NULL));
+  }
+}
+
 static void check_callback_tables(int collector) {
   lua_State *L = luaL_newstate();
   luthr_lua_scheduler_config config = {0};
@@ -177,6 +316,8 @@ static void check_callback_tables(int collector) {
   lua_pop(L, 1);
   check_method_changes(L, callback);
   replace(L, 0);
+  check_callback_lifetime(L, callback);
+  check_parked_provider(L, callback);
   require(!pthread_create(&worker, NULL, parallel_construction, callback));
   parallel_construction(callback);
   require(!pthread_join(worker, NULL));

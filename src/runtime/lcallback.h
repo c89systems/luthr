@@ -64,6 +64,7 @@ LUAI_FUNC int luaCB_enter (LuaCallback *callback, LuaExecution *current,
                            LuaCallbackEntry *entry);
 LUAI_FUNC void luaCB_leave (LuaCallbackEntry *entry);
 LUAI_FUNC int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
+                            struct LuaTaskRoot *root,
                             void (*invoke)(lua_State *, void *), void *context,
                             char *error, size_t error_size);
 
@@ -77,7 +78,7 @@ l_sinline int luaCB_call (LuaCallback *callback, LuaExecution *execution,
   if (error_size && error != NULL) error[0] = '\0';
   status = luaCB_enter(callback, luaQ_current(), &entry);
   if (status == LUA_OK) {
-    status = luaCB_invoke(&entry, execution, invoke, context, error, error_size);
+    status = luaCB_invoke(&entry, execution, NULL, invoke, context, error, error_size);
     luaCB_leave(&entry);
   }
   return status;

@@ -2213,7 +2213,8 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
   Table *table;
   Value *values;
   if (!shared && L->task_owner != NULL) {
-    if (L->task_nursery != LUA_NURSERY_OPEN || !luaC_trytasklayout(L, shape))
+    if (L->task_nursery != LUA_NURSERY_OPEN || !luaC_hastaskheap(L) ||
+        !luaC_trytasklayout(L, shape))
       return NULL;
     object = luaC_trytasktable(L, size, 0);
   }
@@ -5463,7 +5464,10 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
     TString *name = tsvalue(key);
     Node *position = luaH_shortposition(nodes, name);
     const TValue *slot = luaH_shortslot(position, name);
-    if (isempty(slot) && !raw && table->metatable != NULL) return 0;
+    /* The receiver is private. A validated absence of __newindex
+    ** lets the owner insert without acquiring the shared metatable. */
+    if (isempty(slot) && !raw && table->metatable != NULL &&
+        !luaH_absentmethod(L, table->metatable, TM_NEWINDEX)) return 0;
     if (isabstkey(slot)) {
       if (ttisnil(value)) return 1;
       if (!insertat(L, table->node, key, value, position)) return 0;
@@ -5543,14 +5547,16 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
   if (luaH_recordshape(nodes) == 0 &&
       (luaH_hashdir(nodes) != NULL ||
        nodesteps(nodes) > MAX_NATIVE_HASH_NODES)) return 0;
+  if (!raw && t->metatable != NULL) {
+    if (!luaH_absentmethod(L, t->metatable, TM_NEWINDEX)) return 0;
+    raw = 1;
+  }
   if (state == 0) {
     /* localtable proved a new receiver in this stack's nursery, outside
     ** tracing and without a borrowed layout. The ticket excludes trace
     ** arming and publication, just as for an array write in lua_rawseti.
     ** The shared metatable can still change independently. */
-    Table *mt = t->metatable;
     lua_assert(luaC_nurserytable(L, t) && getage(t) == G_NEW);
-    if (!raw && mt != NULL && !luaH_absentmethod(L, mt, TM_NEWINDEX)) return 0;
     raw = 1;
   }
   else {

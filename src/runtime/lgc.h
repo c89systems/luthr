@@ -615,7 +615,10 @@ l_sinline unsigned luaC_weakmode (uint64_t state) {
 l_sinline int luaC_strongtable (global_State *g, Table *table) {
   uint64_t state = luaC_tablestate(table);
   if (luaC_weakvalid(g, state)) return luaC_weakmode(state) == 0;
-  return __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL;
+  /* A private task table has no shared weak cutoff. Its outgoing
+  ** directory retains the referents until collection or publication. */
+  return __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL ||
+         luaC_tasktablestate(table, state);
 }
 
 l_sinline int luaC_nurserystate (lua_State *L, uint64_t state) {

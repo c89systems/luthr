@@ -1058,6 +1058,15 @@ static __attribute__((noinline)) const char *pushinterned (
   return result;
 }
 
+/* A native provider may remain outside Lua after any allocation. The
+** collector flushes local debt through the publisher list, including
+** allocations from an empty page borrowed at callback entry. A bounded
+** ticket can only start a new batch if enrollment succeeds immediately. */
+l_sinline int allocationbatch (lua_State *L) {
+  return __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL ||
+         luaW_trytrackpublisher(L);
+}
+
 /*
 ** Pushes on the stack a string with given length. The canonical empty
 ** string is selected without reading 's' when 'len' is zero.
@@ -1071,7 +1080,8 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE)) {
     int fresh = 0;
     ts = len <= LUAI_MAXSHORTLEN ? luaS_trycachedshort(L, s, len)
-         : !isLua(L->ci) ? luaS_trylongstr(L, s, len, &fresh) : NULL;
+         : !isLua(L->ci) && allocationbatch(L)
+           ? luaS_trylongstr(L, s, len, &fresh) : NULL;
     if (ts != NULL) {
       if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
       setsvalue2s(L, L->top.p - replacebuffer, ts);
@@ -1725,12 +1735,10 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   Table *t;
 #if !defined(HARDMEMTESTS)
   if (localheap(L, 0, 0)) {
-    /* Host allocations handle pacing and publisher enrollment together
-    ** in luaC_tryhostobject. A task may only extend an existing batch. */
+    /* Host allocations handle pacing and enrollment in luaC_tryhostobject. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
-        (L->host_cache ||
-         (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
-          luaC_canallocate(L, 1)))) {
+        (L->host_cache || (L->task_owner != NULL && luaC_canallocate(L, 1) &&
+                           allocationbatch(L)))) {
       if (asize == 0 && hsize == 0)
         t = L->host_cache ? luaH_trycachedtable(L, HOST_ARRAY, HOST_HASH)
                           : luaH_trycachedtable(L, NATIVE_SMALL_ARRAY, 0);
@@ -1999,6 +2007,27 @@ LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
 }
 
 
+/* A task's private table can refer to an ordinary shared metatable via
+** its outgoing root directory, including under a managed tracing barrier.
+** Fall back for weak modes, finalizers and layouts needing publication. */
+static int bindtasktable (lua_State *L, Table *t, Table *mt) {
+  uint64_t state, layout;
+  if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
+    return 0;
+  state = luaC_tablestate(t);
+  layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
+  if (!luaC_tasktablestate(t, state) || (layout & 1) ||
+      t->metatable != NULL || luaH_recordshape(t->node) != 0 ||
+      luaH_hashdir(t->node) != NULL || luaH_integerarray(t) ||
+      (__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) ||
+      (gettableflags(t) & LUA_TABLE_STRING_INDEX) ||
+      !luaH_absentmethod(L, mt, TM_GC) || !luaH_absentmethod(L, mt, TM_MODE) ||
+      !luaH_samelayout(mt, layout) ||
+      !luaC_trytaskedge(L, t, state, obj2gco(mt))) return 0;
+  __atomic_store_n(&t->metatable, mt, __ATOMIC_RELEASE);
+  return 1;
+}
+
 static void setmetatableowned (lua_State *L, int objindex) {
   LuaNativeRoot indexed;
   TValue *obj;
@@ -2011,8 +2040,9 @@ static void setmetatableowned (lua_State *L, int objindex) {
     api_check(L, ttistable(s2v(L->top.p - 1)), "table expected");
     mt = hvalue(s2v(L->top.p - 1));
   }
-  if (!(mt != NULL && ttisfulluserdata(obj) &&
-        luaA_bindprivateuserdata(L, uvalue(obj), mt)))
+  if (mt == NULL ||
+      !(ttisfulluserdata(obj) ? luaA_bindprivateuserdata(L, uvalue(obj), mt)
+        : ttistable(obj) && L->callback_active && bindtasktable(L, hvalue(obj), mt)))
     luaA_setmetatable(L, obj, mt);
   L->top.p--;
   luaR_poproot(L, &indexed);
@@ -2031,13 +2061,12 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
 ** Observe __gc under the storage ticket. Registration and any change
 ** to an existing binding still take the ordered object scopes. */
 static int bindnewtable (lua_State *L, Table *t, Table *mt) {
+  if (L->callback_active && luaC_hastaskheap(L)) return bindtasktable(L, t, mt);
   if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
       !newhosttable(L, t, luaC_tablestate(t)) || t->metatable != NULL ||
       !luaH_absentmethod(L, mt, TM_GC) ||
       luaH_hashdir(t->node) != NULL ||
       (gettableflags(t) & LUA_TABLE_STRING_INDEX)) return 0;
-  /* newhosttable excluded packed arrays. Without a directory there are
-  ** no integer slots to seal before the first binding. */
   lua_assert(!luaH_integerarray(t));
   __atomic_store_n(&t->metatable, mt, __ATOMIC_RELEASE);
   return 1;
@@ -2519,8 +2548,8 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
         ~LUA_GATE_OFFER_MASK) &&
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                          LUA_WORLD_ARM_TRACE)) {
-    u = !isLua(L->ci) ? luaS_trytaskudata(L, size, cast(unsigned short, nuvalue))
-                     : NULL;
+    u = !isLua(L->ci) && (L->host_cache || allocationbatch(L))
+      ? luaS_trytaskudata(L, size, cast(unsigned short, nuvalue)) : NULL;
     if (u != NULL) {
       setuvalue(L, s2v(L->top.p), u);
       api_incr_top(L);

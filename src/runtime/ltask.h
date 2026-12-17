@@ -31,6 +31,7 @@ typedef struct LuaTaskHeap {
   unsigned unpaged_bytes;  /* headers and inline payload on task_objects */
   struct LuaAllocPage *young_pages;
   size_t page_bytes;
+  struct LuaAllocPage *spare;  /* raw backing borrowed during a callback */
   LuaNurseryTrace trace;
 } LuaTaskHeap;
 
@@ -133,7 +134,7 @@ LUAI_FUNC void luaTK_unadmit (LuaTaskRoot *task);
 ** Begin under state ownership inside its protected invocation. End after the
 ** protected boundary has returned and every wait/notice borrow has retired. */
 LUAI_FUNC void luaTK_begincallback (lua_State *, LuaTaskRoot *, LuaExecution *);
-LUAI_FUNC void luaTK_endcallback (LuaTaskRoot *);
+LUAI_FUNC void luaTK_endcallback (lua_State *, LuaTaskRoot *, int status);
 /* Only the task's quiescent driver may resume/finish. Negative results describe
 ** admission, never a Lua error on the protected target. Raw embedding API
 ** sequences still require owner serialization. */

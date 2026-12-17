@@ -49,8 +49,9 @@ struct LuaAllocPage {
   unsigned trace_scale;  /* reciprocal of the slot stride in 16-bit units */
   size_t task_bytes;  /* payload of allocated slots while task-owned */
   uintptr_t task_owner;  /* Lua state and its private nursery bit */
-  unsigned task_backing;
-  unsigned task_dirty;
+  lu_byte task_backing;
+  lu_byte task_listed;  /* userdata tracked by task_objects, outside the bitmap */
+  lu_byte task_dirty;
   unsigned virgin;  /* next slot outside the recycled free list */
   unsigned capacity;  /* number of allocation slots */
   unsigned slot_end;  /* slot metadata follows the allocation slots */
@@ -193,6 +194,8 @@ LUAI_FUNC void *luaM_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill);
 LUAI_FUNC void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page,
                                  uint64_t epoch, lu_byte mark);
+LUAI_FUNC void luaM_borrowprivate (lua_State *L);
+LUAI_FUNC void luaM_returnprivate (lua_State *L);
 LUAI_FUNC void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page);
 LUAI_FUNC size_t luaM_resetemptypage (lua_State *L, LuaAllocPage *page);
 LUAI_FUNC void luaM_trimtaskpages (lua_State *L);

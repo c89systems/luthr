@@ -128,6 +128,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   foreach(mode IN ITEMS idle registered per-thread)
     embed_case(luthr lookup ${mode} 3 3)
   endforeach()
+  embed_case(luthr eager registered 3 3)
+  embed_case(luthr lazy registered 3 3)
   embed_case(sweep eager fresh 1 0)
   if(NOT CMAKE_CROSSCOMPILING_EMULATOR AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT LUTHR_THREAD_SANITIZER)
     add_test(NAME embed_runner COMMAND "${Python3_EXECUTABLE}" -I -B

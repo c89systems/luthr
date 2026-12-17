@@ -410,98 +410,21 @@ static void f_luaopen (lua_State *L, void *ud) {
 ** any memory (to avoid errors)
 */
 static void preinit_thread (lua_State *L, global_State *g, int dormant, int host) {
+  /* Preserve the allocation header. Clear the mutable state as a single
+  ** range, leaving the inline call frames untouched until linked. */
+  memset(cast_charp(L) + offsetof(lua_State, allowhook), 0,
+         offsetof(lua_State, frames) - offsetof(lua_State, allowhook));
   G(L) = g;
-  L->stack.p = NULL;
-  L->ci = NULL;
-  L->call_bytes = 0;
-  L->call_blocks = NULL;
-  L->nCcalls = 0;
-  L->native_roots = NULL;
-  L->sharing_roots = NULL;
-  L->policy = NULL;
-  L->trace_snapshot = 0;
-  L->trace_trimmed = 0;
-  L->trace_bytes = 0;
-  L->building_protos = NULL;
-  L->retired = L->retired_tail = NULL;
-  L->reclaiming = L->reclaim_pages = 0;
-  L->storage_retired = L->storage_tail = NULL;
-  L->storage_bytes = 0;
-  L->reclaim_next = NULL;
-  L->reclaim_workers = 0;
-  L->reclaim_registered = 0;
-  L->assist_debt = 0;
-  L->trace_debt = 0;
-  L->assist_epoch = 0;
-  L->gc_check_pending = 0;
-  L->new_objects = L->new_objects_tail = NULL;
-  L->new_tables = NULL;
-  L->nursery_epoch = NURSERY_TAG;
-  L->nursery_tables = 0;
-  L->task_objects = NULL;
-  L->task_string = NULL;
-  L->task_mark_scan = 0;
-  L->private_spawn = 0;
-  L->task_pages = NULL;
-  L->task_root_count = 0;
-  L->task_roots = NULL;
-  L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
-  L->task_nursery_pending = 0;
-  L->task_nursery = LUA_NURSERY_INACTIVE;
-  L->task_finalizers = NULL;
-  L->task_finalizable = 0;
-  L->task_seal_requested = 0;
-  L->allocation_debt.pending = 0;
-  L->withdrawn_debt = 0;
-  L->reclaim_credit = 0;
-  L->publish_next = NULL;
-  L->publish_previous = NULL;
-  L->allocation = NULL;
-  L->host_cache = 0;
-  L->inline_stack = cast_byte(host);
-  L->strcache = NULL;
-  L->require_slot = 0;
-  L->preload_slot = 0;
-  L->participation.next = NULL;
-  L->participation.previous = NULL;
-  L->participation.thread = L;
-  L->participation.collector = 0;
-  L->participation.storage_epoch = 0;
-  L->participation.storage_scan = 0;
-  L->participation.trace_armed = 0;
-#if defined(__linux__)
-  L->participation.file_probe = NULL;
-#endif
-  L->admission = &L->participation;
-  L->callback_owner = NULL;
-  L->callback_active = 0;
-  L->operation = NULL;
-  L->task_owner = NULL;
-  L->owned_operations = L->operation_roots = L->resume_active = L->close_active = 0;
-  L->state_poll = NULL;
-  L->state_poll_context = NULL;
-  L->poll_remaining = 1024;
-  L->native_depth = L->world_depth = 0;
-  L->heap_waiting = 0;
-  L->object_waiting = 0;
-  L->root_waiting = 0;
-  L->stack_peer = NULL;
-  L->resume_with_parent = 0;
-  L->object_scopes = NULL;
-  L->errorJmp = NULL;
-  L->hook = NULL;
-  L->hookmask = 0;
-  L->hook_reset = 0;
-  L->basehookcount = 0;
   L->allowhook = 1;
-  L->hookcount = 0;
-  L->openupval = NULL;
   L->status = LUA_OK;
-  L->errfunc = 0;
-  L->oldpc = 0;
-  L->base_ci.previous = NULL;
-  if (host) L->base_ci.next = NULL;
-  else linkframes(&L->base_ci, L->frames, 2);
+  L->nursery_epoch = NURSERY_TAG;
+  L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
+  L->task_nursery = LUA_NURSERY_INACTIVE;
+  L->inline_stack = cast_byte(host);
+  L->participation.thread = L;
+  L->admission = &L->participation;
+  L->poll_remaining = 1024;
+  if (!host) linkframes(&L->base_ci, L->frames, 2);
   luaX_initgate(&L->stack_gate, dormant);
 }
 

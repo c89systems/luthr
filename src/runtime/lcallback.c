@@ -82,6 +82,7 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
 }
 
 struct Invocation {
+  LuaTaskRoot *root;
   LuaCallback *callback;
   void (*invoke)(lua_State *, void *);
   void *context;
@@ -104,6 +105,12 @@ static int invoke (lua_State *L) {
 static void protectedinvoke (lua_State *L, void *context) {
   struct Invocation *call = cast(struct Invocation *, context);
   StkId function;
+  /* Admit the provider under this protected stack claim. The first
+  ** native call can then withdraw directly into its private nursery. */
+  if (call->root != NULL) {
+    luaTK_begincallback(L, call->root, luaQ_current());
+    luaTK_checkstop(L);
+  }
   luaD_checkstack(L, 3);
   function = L->top.p;
   setfvalue(s2v(L->top.p++), invoke);
@@ -277,6 +284,7 @@ void luaCB_leave (LuaCallbackEntry *entry) {
 }
 
 int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
+                 LuaTaskRoot *root,
                  void (*function)(lua_State *, void *), void *context,
                  char *error, size_t error_size) {
   LuaExecution *current = luaQ_current();
@@ -324,6 +332,7 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
   if (current == NULL && execution->scheduler != NULL)
     luaSC_callbackhome(execution, entry);
   L = slot->thread;
+  call.root = root;
   call.callback = callback;
   call.invoke = function;
   call.context = context;
@@ -334,6 +343,7 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
   if (status != LUA_OK)
     copyerror(L, error, error_size);
   L->top.p = restorestack(L, top);
+  if (root != NULL) luaTK_endcallback(L, root, status);
   L->callback_active--;
   lua_unlock(L);
  done:

@@ -2949,26 +2949,9 @@ int luaSC_shutdown (LuaScheduler *s) {
   return status;
 }
 
-typedef struct ExternalInvocation {
-  LuaScheduledTask task;
-  void (*invoke)(lua_State *, void *);
-  void *context;
-} ExternalInvocation;
-
-static void externalinvoke (lua_State *L, void *context) {
-  ExternalInvocation *call = context;
-  lua_lock(L);
-  luaTK_begincallback(L, &call->task.root, &call->task.fiber.execution);
-  luaTK_checkstop(L);
-  lua_unlock(L);
-  call->invoke(L, call->context);
-}
-
 static void callbackoutcome (LuaCallbackOutcome *out, int status,
-                              LuaExecution *execution) {
+                              LuaExecution *execution, LuaTaskRoot *root) {
   if (out != NULL && status >= 0) {
-    LuaTaskRoot *root = execution != NULL
-      ? __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE) : NULL;
     out->lua_status = status;
     out->exhausted = execution != NULL && execution->policy != NULL &&
       __atomic_load_n(&execution->policy->exhausted, __ATOMIC_ACQUIRE);
@@ -3026,7 +3009,7 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
                     void (*invoke)(lua_State *, void *), void *context,
                     char *error, size_t error_size, LuaCallbackOutcome *out) {
   LuaExecution *current = luaQ_current();
-  ExternalInvocation call = {0};
+  LuaScheduledTask task = {0};
   LuaCallbackEntry entry;
   int status;
   if (!s->ready || callback == NULL || callback->first.thread == NULL ||
@@ -3039,8 +3022,9 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
   status = luaCB_enter(callback, current, &entry);
   if (status != LUA_OK) return status;
   if (current != NULL) {
-    status = luaCB_invoke(&entry, NULL, invoke, context, error, error_size);
-    callbackoutcome(out, status, current);
+    status = luaCB_invoke(&entry, NULL, NULL, invoke, context, error, error_size);
+    callbackoutcome(out, status, current,
+                    __atomic_load_n(&current->task, __ATOMIC_ACQUIRE));
     luaCB_leave(&entry);
     return status;
   }
@@ -3049,34 +3033,31 @@ int luaSC_callback (LuaScheduler *s, LuaCallback *callback,
     luaCB_leave(&entry);
     return status;
   }
-  configureexecution(s, &call.task);
-  call.task.scheduler = s;
-  call.task.external = 1;
+  configureexecution(s, &task);
+  task.scheduler = s;
+  task.external = 1;
   if (s->global->policy_factory != NULL) {
     if (!s->global->policy_factory(mainthread(s->global), callback->policy_settings,
-                                  s->global->policy_context, &call.task.policy)) {
+                                  s->global->policy_context, &task.policy)) {
       finishcallback(s);
       luaCB_leave(&entry);
-      callbackoutcome(out, LUA_ERRMEM, NULL);
+      callbackoutcome(out, LUA_ERRMEM, NULL, NULL);
       return LUA_ERRMEM;
     }
-    call.task.fiber.execution.policy = call.task.policy;
+    task.fiber.execution.policy = task.policy;
   }
-  call.invoke = invoke;
-  call.context = context;
-  status = luaCB_invoke(&entry, &call.task.fiber.execution,
-                     externalinvoke, &call, error, error_size);
-  callbackoutcome(out, status, &call.task.fiber.execution);
-  luaTK_endcallback(&call.task.root);
-  if (call.task.policy != NULL) {
+  status = luaCB_invoke(&entry, &task.fiber.execution, &task.root,
+                        invoke, context, error, error_size);
+  callbackoutcome(out, status, &task.fiber.execution, &task.root);
+  if (task.policy != NULL) {
     lua_State *L = mainthread(s->global);
-    __atomic_store_n(&call.task.policy->active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&task.policy->active, 0, __ATOMIC_RELEASE);
     lua_lock(L);
-    luaCP_release(L, call.task.policy);
+    luaCP_release(L, task.policy);
     lua_unlock(L);
   }
-  lua_assert(call.task.slot == NULL && call.task.waiter == NULL &&
-             call.task.fiber.execution.allocation_cache == NULL);
+  lua_assert(task.slot == NULL && task.waiter == NULL &&
+             task.fiber.execution.allocation_cache == NULL);
   finishcallback(s);
   luaCB_leave(&entry);
   return status;
