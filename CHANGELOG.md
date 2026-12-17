@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Native string pushes reuse short strings across changes of buffer address
+  and can recover an interned string during concurrent sweep.
 - Detached tasks register interruptible waits in an atomic slot. A
   channel peer can claim delivery without taking a second mutex.
 - The collector can reclaim idle host coroutine stacks during the first

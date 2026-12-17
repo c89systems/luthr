@@ -263,10 +263,20 @@ and root index. The coroutine retains the root directory for shared
 tracing. A task closes its nursery before running cleanup that can reenter
 Lua. A later admission of the same coroutine starts with a new nursery.
 
-On a native string cache miss, a stack reader can retain the intern table
-while probing up to eight entries for a matching short string. It roots a
-match on the stack before releasing the table. Marking, sweeping, an expired
-cache or an unsuccessful probe sends the caller through ordinary interning.
+When a short C string first fills an empty address row from the intern
+table, the weak native string cache remembers it as a candidate for other
+empty rows. A reader checks the cache epoch and compares the current bytes,
+including the terminator. A hit fills the new row for later field access.
+Long strings and strings with embedded zeros are excluded. Changing the
+contents of a fixed buffer leaves the candidate alone.
+
+A stack claim alone can serve a cache hit. On a miss outside marking,
+the caller can upgrade that claim to retain the intern table and probe
+up to eight entries, including after cache expiry.
+During sweep it first tries to claim the bucket used by retirement and
+revives a matching dead string before releasing the bucket. The reader
+roots the result on its stack before releasing the ticket. An unsuccessful
+probe falls back to ordinary interning.
 
 During a major sweep, a worker's page claim keeps the current mark stamp
 stable. The worker can count a published slot with that stamp as live

@@ -612,6 +612,12 @@ l_sinline unsigned shortstringset (const char *str, size_t len) {
           cast_byte(str[len / 2]) * 7u + cast_byte(str[len - 1])) % STRCACHE_N;
 }
 
+l_sinline void resetentries (LuaStringCache *cache, uint64_t epoch) {
+  memset(cache->entries, 0, sizeof(cache->entries));
+  cache->recent = NULL;
+  cache->epoch = epoch;
+}
+
 static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
   LuaStringCache *cache = L->strcache;
   if (l_unlikely(cache == NULL)) {
@@ -628,10 +634,8 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
 #endif
     L->strcache = cache;
   }
-  if (l_unlikely(cache->epoch != G(L)->strcache_epoch)) {
-    memset(cache->entries, 0, sizeof(cache->entries));
-    cache->epoch = G(L)->strcache_epoch;
-  }
+  if (l_unlikely(cache->epoch != G(L)->strcache_epoch))
+    resetentries(cache, G(L)->strcache_epoch);
   return cache->entries[set];
 }
 
@@ -689,15 +693,19 @@ TString *luaS_cachelstr (lua_State *L, const char *str, size_t len) {
 }
 
 l_sinline __attribute__((always_inline)) TString *scanshortbucket (
-    TString *entry, const char *str, size_t len, unsigned hash, int owned,
-    int *exhausted) {
+    TString *entry, const char *str, size_t len, unsigned hash,
+    global_State *sweep, int *exhausted) {
   unsigned step;
   for (step = 0; entry != NULL && step < 8; step++) {
-    if (matches(entry, str, len, hash)) return entry;
+    if (matches(entry, str, len, hash)) {
+      if (sweep != NULL && isdead(sweep, entry))
+        luaC_revive(sweep, obj2gco(entry));
+      return entry;
+    }
     /* A claimed bucket excludes rehash and unlink. An optimistic reader
     ** may follow a newly published link and must acquire its payload. */
-    entry = owned ? entry->u.hnext
-                  : __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
+    entry = sweep != NULL ? entry->u.hnext
+                          : __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
   }
   *exhausted = entry == NULL;
   return NULL;
@@ -705,20 +713,19 @@ l_sinline __attribute__((always_inline)) TString *scanshortbucket (
 
 /* A native buffer can change on every call. Probe its current contents
 ** under a storage ticket, which retains the index through concurrent
-** resizes. Only inspect the weak chain outside marking and sweeping.
-** Absence and long chains fall back to ordinary interning. */
+** resizes. During sweep, use the same bucket claim as retirement, so
+** a weak entry cannot disappear between comparison and revival. */
 TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
                            int cstring) {
   global_State *g = G(L);
   LuaStringCache *cache = L->strcache;
   LuaStringIndex *index;
   stringtable *tb;
-  uintptr_t head;
+  uintptr_t *bucket, head;
   unsigned hash, set;
   TString *result;
-  int exhausted;
-  if (cache == NULL || cache->epoch != g->strcache_epoch || luaC_sweeping(L))
-    return NULL;
+  int exhausted, sweeping;
+  if (cache == NULL) return NULL;
   if (cstring) {
     len = 0;
     while (len <= LUAI_MAXSHORTLEN && str[len] != '\0') len++;
@@ -728,11 +735,25 @@ TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
   if (len <= 1) return luaS_trycachedshort(L, str, len);
   hash = luaS_hash(str, len, g->seed);
   tb = stringtableof(g, hash);
+  /* Sample before loading the head. Sweep may end during the probe. */
+  sweeping = luaC_sweeping(L);
   index = __atomic_load_n(&tb->index, __ATOMIC_ACQUIRE);
-  head = __atomic_load_n(bucketfor(index, hash), __ATOMIC_ACQUIRE);
-  result = scanshortbucket(buckethead(head), str, len, hash, 0, &exhausted);
+  bucket = bucketfor(index, hash);
+  head = __atomic_load_n(bucket, __ATOMIC_ACQUIRE);
+  if (sweeping) {
+    if (!claimbucket(bucket, head)) return NULL;
+    result = scanshortbucket(buckethead(head), str, len, hash, g, &exhausted);
+    __atomic_store_n(bucket, head, __ATOMIC_RELEASE);
+  }
+  else result = scanshortbucket(buckethead(head), str, len, hash, NULL, &exhausted);
   if (result != NULL) {
+    if (cache->epoch != g->strcache_epoch)
+      resetentries(cache, g->strcache_epoch);
     set = cstring ? point2uint(str) % STRCACHE_N : shortstringset(str, len);
+    /* A new row suggests the source has moved. Overwriting the candidate
+    ** on every mutation of a fixed buffer would require another cache
+    ** line transfer without improving hits at that address. */
+    if (cstring && cache->entries[set][0] == 0) cache->recent = result;
     rememberstring(L, set, result, !cstring && memchr(str, 0, len) != NULL);
   }
   return result;
@@ -756,11 +777,10 @@ luaAT_entry(static, TString *, tryinsertshort,
   head = buckethead(observed);
   if (sweeping) {
     if (!claimbucket(bucket, observed)) return NULL;
-    result = scanshortbucket(head, str, len, hash, 1, &exhausted);
-    if (result != NULL && isdead(G(L), result)) luaC_revive(G(L), obj2gco(result));
+    result = scanshortbucket(head, str, len, hash, G(L), &exhausted);
   }
   else {
-    result = scanshortbucket(head, str, len, hash, 0, &exhausted);
+    result = scanshortbucket(head, str, len, hash, NULL, &exhausted);
     if (result != NULL) {
       luaC_tracepointer(L, result);
       return result;
@@ -848,10 +868,19 @@ TString *luaS_trycachedname (lua_State *L, const char *str) {
 
 TString *luaS_trycachedcstring (lua_State *L, const char *str) {
   const LuaStringCache *cache = L->strcache;
-  /* A match stops at the cached terminator even if the input is longer. */
+  TString *result;
+  unsigned set;
   if (cache == NULL || cache->epoch != G(L)->strcache_epoch) return NULL;
-  return cachedname(cache->entries[point2uint(str) % STRCACHE_N], str, 0,
-                    LUA_NATIVE_WORK_SLICE);
+  set = point2uint(str) % STRCACHE_N;
+  result = cachedname(cache->entries[set], str, 0, LUA_NATIVE_WORK_SLICE);
+  if (result != NULL || cache->entries[set][0] != 0) return result;
+  /* Native callers can present the same string at a new address. Never
+  ** admit a binary result or a long string to the content shortcut.
+  ** Warm the address row too, for later field access on the same stack. */
+  result = cache->recent;
+  if (result == NULL || strcmp(str, getshrstr(result)) != 0) return NULL;
+  rememberstring(L, set, result, 0);
+  return result;
 }
 
 TString *luaS_new (lua_State *L, const char *str) {

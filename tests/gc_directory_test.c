@@ -171,6 +171,40 @@ static void check_cached_spans(lua_State *L, lua_State *owner) {
   lua_pop(owner, 1);
 }
 
+/* Keep the original value rooted as its bytes move between native
+ * buffers. Reusing the same address for a new value must always see the
+ * current bytes, including when a previous value was binary. */
+static void check_moving_names(lua_State *L, lua_State *owner) {
+  char source[] = "customer-000";
+  char copy[sizeof(source)];
+  const char *original = lua_pushstring(owner, source);
+  require(lua_pushstring(owner, source) == original);
+  lua_pop(owner, 1);
+  for (int i = 0; i < 32; ++i) {
+    char *current = i % 2 ? source : copy;
+    size_t len;
+    memcpy(current, original, sizeof(source));
+    require(lua_pushstring(owner, current) == original);
+    lua_pop(owner, 1);
+    current[9] = '1';
+    require(strcmp(lua_pushstring(owner, current), "customer-100") == 0);
+    require(!lua_rawequal(owner, -1, -2));
+    lua_pop(owner, 1);
+    current[9] = '\0';
+    lua_pushlstring(owner, current, sizeof(source) - 1);
+    require(strcmp(lua_pushstring(owner, current), "customer-") == 0);
+    require(!lua_rawequal(owner, -1, -2));
+    require(lua_tolstring(owner, -1, &len) != NULL && len == 9);
+    lua_pop(owner, 2);
+    if (i % 8 == 3)
+      lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pop(owner, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(strcmp(lua_pushstring(owner, "customer-"), "customer-") == 0);
+  lua_pop(owner, 1);
+}
+
 static void check_cached_results(lua_State *L, lua_State *owner) {
   static const char sources[][8] = {"0aQ\0xd1", "0aR\0xd1", "2aQ\0xd3"};
   static const char reversed[] = "dx\0Qa";
@@ -271,6 +305,7 @@ static void invalidate_string_cache(int generational) {
   require(strcmp(lua_pushstring(owner, source), source) == 0);
   lua_pop(owner, 1);
   check_cached_spans(L, owner);
+  check_moving_names(L, owner);
   check_cached_results(L, owner);
   lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);

@@ -587,9 +587,19 @@ int main(int argc, char **argv) {
     require(pthread_cond_wait(&test.changed, &test.mutex) == 0);
   require(pthread_mutex_unlock(&test.mutex) == 0);
   if (test.revive != NULL) {
+    char buffer[] = "sweep resurrection sentinel";
     require(isdead(G(state), (GCObject *)test.revive));
-    lua_pushliteral(state, "sweep resurrection sentinel");
+    lua_pushstring(state, buffer);
     require(lua_topointer(state, -1) == test.revive);
+    /* Both input conventions must find the same revived object while
+     * retirement is still paused, even after the host reuses its buffer. */
+    buffer[0] = 'S';
+    lua_pushstring(state, buffer);
+    require(!lua_rawequal(state, -1, -2));
+    lua_pop(state, 1);
+    lua_pushliteral(state, "sweep resurrection sentinel");
+    require(lua_rawequal(state, -1, -2));
+    lua_pop(state, 1);
     lua_setglobal(state, "revived");
   }
   if (white) {

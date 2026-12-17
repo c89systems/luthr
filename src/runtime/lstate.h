@@ -255,6 +255,7 @@ typedef struct LuaStringCache {
 #endif
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */
+  TString *recent;  /* short C string from a new address row, weak under epoch */
 } LuaStringCache;
 
 
