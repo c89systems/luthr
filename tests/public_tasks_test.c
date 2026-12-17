@@ -646,15 +646,16 @@ static void detached_counts(struct fixture *f) {
 
 static void detached_channel_shutdown(struct fixture *f) {
   const struct timespec delay = {0, 1000000};
-  luthr_lua_runtime_status status;
   luthr_lua_scheduler_stats stats;
   unsigned attempt;
   init(f, 0);
   /* Shutdown must drain both queued senders and a pair transferring
    * directly. Keep the queue full until every sender has retired. */
   execute(f, "full=coroutine.channel(1); full:send(0) "
-             "local ready=coroutine.channel() "
+             "cleaned=coroutine.channel(); local ready=coroutine.channel() "
              "for i=1,32 do coroutine.spawn(function() "
+             "  local token <close> = setmetatable({}, { "
+             "    __close=function() cleaned:send(i) end }) "
              "  ready:send(i); full:send(i) "
              "end) end "
              "for i=1,32 do assert(ready:recv()) end");
@@ -672,9 +673,16 @@ static void detached_channel_shutdown(struct fixture *f) {
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
   require(stats.tasks == 34);
-  status = luthr_lua_scheduler_shutdown(f->scheduler);
-  require(status == LUTHR_LUA_RUNTIME_OK ||
-          status == LUTHR_LUA_RUNTIME_PENDING);
+  /* A stopped sender registers a new wait during cleanup. Repeated stop
+   * must leave this wait alive and each final message must arrive once. */
+  require(luthr_lua_scheduler_shutdown(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  require(luthr_lua_scheduler_shutdown(f->scheduler) ==
+          LUTHR_LUA_RUNTIME_PENDING);
+  execute(f, "local seen={} "
+             "for i=1,32 do local n=cleaned:recv() "
+             "  assert(n>=1 and n<=32 and not seen[n]); seen[n]=true end "
+             "full:close(); assert(full:recv()==0); assert(full:recv()==nil)");
   for (attempt = 0;; attempt++) {
     require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
             LUTHR_LUA_RUNTIME_OK);

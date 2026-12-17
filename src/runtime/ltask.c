@@ -40,8 +40,7 @@ static void registertask (lua_State *L, LuaTaskRoot *task,
   task->thread = L;
   task->execution = execution;
   task->phase = phase;
-  task->private_wait = task->detached &&
-                       pthread_mutex_init(&task->wait_mutex, NULL) == 0;
+  task->offered = NULL;
   task->link = task->detached || task->callback
     ? &G(L)->task_shards[task->shard].head : &G(L)->tasks;
   task->next = *task->link;
@@ -64,8 +63,6 @@ static void retirestop (LuaTaskRoot *task) {
 }
 
 static void unregistertask (LuaTaskRoot *task) {
-  if (task->private_wait)
-    luaX_checksync(pthread_mutex_destroy(&task->wait_mutex));
   *task->link = task->next;
   if (task->next != NULL) task->next->link = task->link;
   task->next = NULL;
@@ -104,6 +101,21 @@ void luaTK_endcallback (LuaTaskRoot *task) {
   luaX_checksync(pthread_mutex_unlock(control));
 }
 
+/* Under world and shard, permanently close the single-driver slot before
+** publishing stop. Either a peer already committed delivery, or we inherit
+** the live wait and all subsequent registration uses the control lock. */
+static void takewait (LuaTaskRoot *task) {
+  static LuaStopWait closed;
+  if (task->detached) {
+    LuaStopWait *wait = __atomic_exchange_n(&task->offered, &closed,
+                                             __ATOMIC_ACQ_REL);
+    if (wait != NULL && wait != &closed) {
+      lua_assert(task->stop_wait == NULL);
+      task->stop_wait = wait;
+    }
+  }
+}
+
 int luaTK_requeststop (LuaTaskRoot *task) {
   LuaWorld *world;
   LuaStopWait *wait = NULL;
@@ -118,7 +130,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   cleanup = luaTK_scoped(task) && (running || task->phase == LUA_TASK_RETURNED ||
                                    task->phase == LUA_TASK_FINISHING);
   if (running || cleanup) {
-    if (task->private_wait) luaX_checksync(pthread_mutex_lock(&task->wait_mutex));
+    takewait(task);
     if (running) requeststop(task);
     if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
 #if defined(LUA_USE_POSIX)
@@ -127,7 +139,6 @@ int luaTK_requeststop (LuaTaskRoot *task) {
     if (task->stop_wait != NULL && (!task->stop_wait->close_only || cleanup))
       wait = task->stop_wait;
     if (wait != NULL) __atomic_fetch_add(&wait->observers, 1, __ATOMIC_RELAXED);
-    if (task->private_wait) luaX_checksync(pthread_mutex_unlock(&task->wait_mutex));
     status = LUA_OK;
   }
   if (task->detached || task->callback)
@@ -178,7 +189,7 @@ int luaTK_shutdown (global_State *global) {
 #endif
   luaTK_eachroot(global, task) {
     LuaStopWait *wait;
-    if (task->private_wait) luaX_checksync(pthread_mutex_lock(&task->wait_mutex));
+    takewait(task);
     wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);
@@ -189,7 +200,6 @@ int luaTK_shutdown (global_State *global) {
       *tail = wait;
       tail = &wait->shutdown_next;
     }
-    if (task->private_wait) luaX_checksync(pthread_mutex_unlock(&task->wait_mutex));
   }
   luaTK_unlockroots(global);
   *tail = NULL;

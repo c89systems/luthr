@@ -162,6 +162,20 @@ waiting sender. The runtime claims the peer's wait before committing the
 transfer and wakes it after removing the wait. Values that require garbage
 collection stay rooted through the ordinary channel operations.
 
+A detached task publishes an interruptible wait in an atomic slot while
+holding the resource mutex. A channel peer can claim the record with one
+compare-and-exchange before transferring a value. A normal wake lets
+the task withdraw its own record. The resource mutex protects queue
+links in either case.
+
+A stop request takes the world and task group locks, closes the slot for
+the rest of the task's lifetime and takes ownership of any wait still in
+it. This happens before the stop flag is set. If a peer already claimed
+the record, delivery completes. Otherwise the task waits for any stop
+observers to release the record before leaving the wait. Cleanup waits
+use the task group lock and can continue during scheduler shutdown.
+A wait on the world mutex itself already excludes stop requests.
+
 Repeated conflicts on the same channel or table cell give the contending
 tasks a temporary preference for the same carrier. This leaves other
 slots available to unrelated work. Native calls and pinned tasks retain

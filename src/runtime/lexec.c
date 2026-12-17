@@ -454,6 +454,14 @@ int luaQ_cancelcleanupwait (lua_State *L, int record) {
   return cancelled;
 }
 
+/* The predicate lock protects the waiter links. A stop observer can
+** borrow the stack record only after taking it out of the atomic slot.
+** If the exchange fails, the shard protects the rest of its lifetime. */
+l_sinline int retractwait (LuaTaskRoot *task, LuaStopWait *wait) {
+  return __atomic_compare_exchange_n(&task->offered, &wait, NULL, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,
@@ -463,16 +471,14 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   LuaWorld *world;
   pthread_mutex_t *control;
   LuaStopWait wait;
-  int same, eligible, cleanup, stopped, closed, borrowed;
+  int same, eligible, cleanup, stopped, closed, borrowed, offered = 0;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
   world = &task->global->world;
-  /* Stop requesters hold the world mutex and the wait control lock.
-  ** A wait on the world itself already excludes both kinds of request. */
+  /* Only the driver changes phase while executing a wait. */
   same = mutex == &world->mutex;
-  control = same ? mutex : luaTK_waitcontrol(G(L), task);
-  if (!same) luaX_checksync(pthread_mutex_lock(control));
+  control = same ? mutex : luaTK_control(G(L), task);
   eligible = L->close_active == 0 &&
     ((task->phase == LUA_TASK_RUNNING && L->errorJmp != NULL &&
       L->errorJmp == execution->protected) ||
@@ -481,34 +487,46 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
       execution->managed_depth == 0 &&
       luaE_getnativestackcontext()->coroutine_scopes == NULL));
   cleanup = channel || (deadline != NULL && luaTK_scoped(task));
-  if (!eligible && !cleanup) {
-    if (!same) luaX_checksync(pthread_mutex_unlock(control));
-    goto ordinary;
-  }
-  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = cleanupcancelled(task, cleanup, channel);
-  if (stopped || closed) {
-    if (!same) luaX_checksync(pthread_mutex_unlock(control));
-    return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
-  }
-  lua_assert(task->stop_wait == NULL);
+  if (!eligible && !cleanup) goto ordinary;
   wait.mutex = mutex;
   wait.changed = changed;
   wait.observers = 0;
   wait.close_only = !eligible;
-  task->shutdown_notified = 0;
-  task->stop_wait = &wait;
+  /* A detached driver owns its registration until the first stop. The
+  ** observer locks the predicate before touching the links, so the record
+  ** can be published before we enqueue. Cleanup waits use the shard. */
+  if (task->detached && eligible && !same &&
+      !(channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE))) {
+    LuaStopWait *empty = NULL;
+    offered = __atomic_compare_exchange_n(&task->offered, &empty, &wait, 0,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  }
+  if (!offered) {
+    if (!same) luaX_checksync(pthread_mutex_lock(control));
+    stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+    closed = cleanupcancelled(task, cleanup, channel);
+    if (stopped || closed) {
+      if (!same) luaX_checksync(pthread_mutex_unlock(control));
+      return stopped ? LUA_CHANNEL_STOPPED : LUA_CHANNEL_CANCELLED;
+    }
+    lua_assert(task->stop_wait == NULL);
+    task->shutdown_notified = 0;
+    task->stop_wait = &wait;
+    if (!same) luaX_checksync(pthread_mutex_unlock(control));
+  }
   linkwaiter(&wait.waiter,
     deadline == NULL && execution->wait != NULL && execution->wake != NULL
       ? execution : NULL,
     waiters, queue);
   if (eligible && wait.waiter.execution != NULL)
     wait.waiter.transfer = transfer;
-  if (!same) luaX_checksync(pthread_mutex_unlock(control));
   if (deadline != NULL)
     *status = waitdeadline(mutex, changed, &wait.waiter, deadline);
   else waitregistered(L, mutex, changed, &wait.waiter);
   if (delivered(&wait.waiter)) return LUA_CHANNEL_DELIVERED;
+  if (offered && retractwait(task, &wait))
+    return channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE)
+           ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
   if (!same) luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->stop_wait == &wait);
   task->stop_wait = NULL;
@@ -605,8 +623,13 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
 ** leave both registration and lease retirement with the waiting call. */
 int luaQ_claimtransfer (lua_State *L, LuaWaiter *waiter) {
   LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
-  pthread_mutex_t *control = luaTK_waitcontrol(G(L), task);
+  pthread_mutex_t *control = luaTK_control(G(L), task);
   int claimed;
+  if (task->detached) {
+    /* LuaWaiter is the first member of the registered LuaStopWait. */
+    return !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
+           retractwait(task, cast(LuaStopWait *, waiter));
+  }
   luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->stop_wait != NULL && &task->stop_wait->waiter == waiter);
   claimed = !__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) &&

@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Detached tasks register interruptible waits in an atomic slot. A
+  channel peer can claim delivery without taking a second mutex.
 - The collector can reclaim idle host coroutine stacks during the first
   sweep pass when they have no open captures and no other batch is active.
 - Repeated host calls to short read-only Lua functions can reuse results
