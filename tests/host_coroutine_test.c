@@ -195,7 +195,7 @@ static unsigned userdata_finalized;
 static int finalize_userdata(lua_State *L) {
   require(lua_rawlen(L, 1) == 32);
   require(*(unsigned char *)lua_touserdata(L, 1) == 73);
-  userdata_finalized++;
+  __atomic_fetch_add(&userdata_finalized, 1, __ATOMIC_RELAXED);
   return 0;
 }
 
@@ -204,6 +204,28 @@ static void finalizable_graph(lua_State *L, void *data) {
   unsigned char *p = lua_newuserdatauv(L, 32, 0);
   *p = 73;
   luaL_setmetatable(L, "finalizable");
+}
+
+/* No shared growth or explicit GC step after dropping the last
+ * reference. Short-lived providers must still drive shared collection. */
+static void discard_graph(lua_State *L, void *data) {
+  (void)data;
+  for (int i = 0; i < 16; ++i)
+    lua_createtable(L, 1, 0);
+}
+
+static void check_callback_pacing(lua_State *L, luthr_lua_callback *callback) {
+  lua_gc(L, LUA_GCCOLLECT);
+  __atomic_store_n(&userdata_finalized, 0, __ATOMIC_RELAXED);
+  finalizable_graph(L, NULL);
+  lua_pop(L, 1);
+  require(__atomic_load_n(&userdata_finalized, __ATOMIC_RELAXED) == 0);
+  for (int i = 0;
+       i < 16384 && __atomic_load_n(&userdata_finalized, __ATOMIC_RELAXED) == 0;
+       ++i)
+    require(luthr_lua_callback_call(callback, discard_graph, NULL, NULL, NULL,
+                                    0) == LUTHR_LUA_RUNTIME_OK);
+  require(__atomic_load_n(&userdata_finalized, __ATOMIC_RELAXED) == 1);
 }
 
 static void check_callback_lifetime(lua_State *L,
@@ -225,13 +247,13 @@ static void check_callback_lifetime(lua_State *L,
   lua_pushcfunction(L, finalize_userdata);
   lua_setfield(L, -2, "__gc");
   lua_pop(L, 1);
-  userdata_finalized = 0;
+  __atomic_store_n(&userdata_finalized, 0, __ATOMIC_RELAXED);
   for (int i = 0; i < 16; ++i)
     require(luthr_lua_callback_call(callback, finalizable_graph, NULL, NULL,
                                     NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCCOLLECT);
-  require(userdata_finalized == 16);
+  require(__atomic_load_n(&userdata_finalized, __ATOMIC_RELAXED) == 16);
   require(lua_getfield(L, LUA_REGISTRYINDEX, "retained") == LUA_TTABLE);
   check_result(L, number, 0);
   require(lua_getmetatable(L, -1));
@@ -317,6 +339,7 @@ static void check_callback_tables(int collector) {
   check_method_changes(L, callback);
   replace(L, 0);
   check_callback_lifetime(L, callback);
+  check_callback_pacing(L, callback);
   check_parked_provider(L, callback);
   require(!pthread_create(&worker, NULL, parallel_construction, callback));
   parallel_construction(callback);

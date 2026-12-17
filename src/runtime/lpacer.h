@@ -11,6 +11,7 @@ typedef struct LuaGCPacer {
   l_mem sweep_slack;  /* extra bytes of growth with single-batch assists */
   l_mem hard;  /* atomic logical byte limit for forced completion */
   l_mem start;
+  l_mem nursery_spent;  /* atomic maximum private charge across slots */
   lu_mem expected;
   lu_mem work;  /* atomic shared credit: scans and sweeps already completed */
   lu_mem previous;
@@ -26,6 +27,7 @@ LUAI_FUNC void luaP_minorsweep (struct global_State *g);
 LUAI_FUNC void luaP_work (struct global_State *g, lu_mem work);
 LUAI_FUNC lu_mem luaP_budget (lua_State *L, lu_mem requested);
 LUAI_FUNC lu_mem luaP_sweepbudget (lua_State *L, lu_mem requested);
+LUAI_FUNC void luaP_nursery (lua_State *L, l_mem bytes);
 LUAI_FUNC void luaP_spend (struct global_State *g, l_mem bytes);
 
 #endif

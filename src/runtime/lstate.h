@@ -247,7 +247,6 @@ typedef struct LuaStringCache {
   uint64_t epoch;
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
-  LuaRegistryField registry[LUA_REGISTRY_FIELDS];
   LuaPointerRead pointer;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
 #if LUA_MATCH_CACHE_SIZE
@@ -256,7 +255,21 @@ typedef struct LuaStringCache {
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared string whose last reference was consumed */
   TString *recent;  /* short C string from a new address row, weak under epoch */
+  unsigned registry_mask;
 } LuaStringCache;
+
+/* A variable number of named binding hints follows the cache header. */
+l_sinline LuaRegistryField *luaE_registryfields (LuaStringCache *cache) {
+  return cast(LuaRegistryField *, cache + 1);
+}
+
+l_sinline size_t luaE_stringcachebytes (unsigned fields) {
+  return sizeof(LuaStringCache) + fields * sizeof(LuaRegistryField);
+}
+
+l_sinline size_t luaE_cachesize (const LuaStringCache *cache) {
+  return luaE_stringcachebytes(cache->registry_mask + 1);
+}
 
 
 #define BASIC_STACK_SIZE        (2*LUA_MINSTACK)

@@ -19,7 +19,7 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   unsigned hash = cast_uint(address ^ (address >> 8));
   if (L->host_cache)
     return &G(L)->host_registry[hash % LUA_HOST_REGISTRY_FIELDS];
-  return cache != NULL ? &cache->registry[hash % LUA_REGISTRY_FIELDS] : NULL;
+  return cache != NULL ? luaE_registryfields(cache) + (hash & cache->registry_mask) : NULL;
 }
 
 /* Check the binding before borrowing the directory. It lives with the table,

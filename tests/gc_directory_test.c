@@ -198,8 +198,8 @@ static void *startup_alloc(void *argument, void *old, size_t old_size,
     free(old);
     return NULL;
   }
-  if (test->deny_cache &&
-      size == sizeof(LuaStringCache) + sizeof(LuaAllocBlock)) {
+  if (test->deny_cache && size == luaE_stringcachebytes(LUA_REGISTRY_FIELDS) +
+                                      sizeof(LuaAllocBlock)) {
     test->denied_cache++;
     return NULL;
   }
@@ -354,7 +354,8 @@ static void invalidate_string_cache(int generational) {
     const char *value = lua_pushstring(owner, source);
     require(strcmp(value, source) == 0);
     require(owner->strcache != NULL &&
-            luaE_threadsize(owner) == initial_size + sizeof(LuaStringCache));
+            luaE_threadsize(owner) ==
+                initial_size + luaE_stringcachebytes(LUA_REGISTRY_FIELDS));
     size_t len;
     require(lua_tolstring(owner, -1, &len) == value &&
             len == sizeof(source) - 1);

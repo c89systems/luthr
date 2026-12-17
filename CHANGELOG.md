@@ -24,6 +24,9 @@
 - Scheduled callbacks now allocate temporary objects in a private part of
   the shared heap and reclaim them together on return. Scheduler slots
   reuse empty pages with the built-in allocator.
+- Shared collection now follows the busiest slot's private allocation
+  turnover. C-only callback loops help finish active collections, and
+  registered stacks cache more named registry bindings.
 - Scheduled tasks can reclaim an idle stack directly after a wait.
   Channel calls use the userdata gate directly for single-slot storage.
 - Minor collections can spread expensive sweeps across allocations

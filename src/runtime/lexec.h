@@ -62,6 +62,8 @@ typedef struct LuaUserdataCache {
 typedef struct LuaSlotAllocPages {
   struct LuaAllocPage *spare;
   unsigned spare_count;
+  uint64_t nursery_epoch;
+  l_mem nursery_spend;  /* private turnover charge in this epoch */
   struct LuaAllocPage *pages[LUA_ALLOC_SLOT_POOLS];
   unsigned char growth[LUA_ALLOC_SLOT_POOLS];
   LuaUserdataCache userdata;

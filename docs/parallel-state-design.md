@@ -322,6 +322,12 @@ binding checks for `__gc`. Callback allocations still require a managed slot.
 A task with a private heap retains its key and value references separately
 before committing a write.
 
+When a registered callback first needs a native string cache, its stack
+gets the same capacity for named registry bindings as a host stack.
+Ordinary coroutines retain a smaller cache. The address of a C name
+selects a candidate. Reuse requires matching the name's current bytes,
+the registry binding, the table layout and the partition revision.
+
 Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. A refill rebuilds
 the page and initializes every new coroutine with its own identity.
@@ -335,6 +341,17 @@ resumption, including its accounting, incremental trace, remembered list
 and root index. The coroutine retains the root directory for shared
 tracing. A task closes its nursery before running cleanup that can reenter
 Lua. A later admission of the same coroutine starts with a new nursery.
+
+Private collection and task completion advance the shared collector so
+weak references and finalizers can progress even with little shared
+allocation. Each scheduler slot accumulates a charge for private turnover.
+At each work quantum the slot contributes only the increase over the
+largest charge already reported by any slot in this collection cycle.
+An execution without a slot contributes its charge directly. Shared
+allocation, explicit steps and the hard heap threshold keep their own
+accounting. A scheduled callback stack also polls marking or sweeping
+every 1,024 outer provider calls, including when the provider never
+executes Lua bytecode.
 
 When a short C string first fills an empty address row from the intern
 table, the weak native string cache remembers it as a candidate for other

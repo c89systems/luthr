@@ -26,6 +26,7 @@ typedef struct LuaCallbackSlot {
   LuaExecution *owner;
   uint64_t lease;  /* odd while in use, advances on every reservation */
   unsigned index;
+  unsigned gc_calls;  /* provider calls since the last collection poll */
   char tail_padding[64];
 } LuaCallbackSlot;
 

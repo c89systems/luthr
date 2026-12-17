@@ -8,6 +8,7 @@
 #include "laccess.h"
 #include "lcallback.h"
 #include "ldo.h"
+#include "lgc.h"
 #include "lstate.h"
 #include "lscheduler.h"
 #include "lmem.h"
@@ -83,6 +84,7 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
 
 struct Invocation {
   LuaTaskRoot *root;
+  LuaCallbackSlot *slot;
   LuaCallback *callback;
   void (*invoke)(lua_State *, void *);
   void *context;
@@ -110,6 +112,14 @@ static void protectedinvoke (lua_State *L, void *context) {
   if (call->root != NULL) {
     luaTK_begincallback(L, call->root, luaQ_current());
     luaTK_checkstop(L);
+    /* A provider can create and discard private objects without ever
+    ** executing a Lua instruction or accumulating shared allocation debt.
+    ** Give active collection the same bounded work as a bytecode poll. */
+    if (l_unlikely(++call->slot->gc_calls == LUA_NATIVE_WORK_SLICE)) {
+      call->slot->gc_calls = 0;
+      if (luaC_tracing(L)) luaC_polltrace(L);
+      else if (luaC_sweeping(L)) luaC_pollsweep(L);
+    }
   }
   luaD_checkstack(L, 3);
   function = L->top.p;
@@ -333,6 +343,7 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
     luaSC_callbackhome(execution, entry);
   L = slot->thread;
   call.root = root;
+  call.slot = slot;
   call.callback = callback;
   call.invoke = function;
   call.context = context;

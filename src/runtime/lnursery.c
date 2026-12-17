@@ -735,7 +735,7 @@ static void pacenursery (lua_State *L, size_t live) {
   size_t work = young > dead ? young : dead;
   heap->live_bytes = live;
   if (work != 0 && gcrunning(g) && !luaC_tracing(L) && !luaC_sweeping(L))
-    luaP_spend(g, cast(l_mem, work / 16 + 1));
+    luaP_nursery(L, cast(l_mem, work / 16 + 1));
 }
 
 /* Task-private headers never enter shared sweep. Return contiguous

@@ -437,7 +437,7 @@ lu_mem luaE_threadsize (lua_State *L) {
   lu_mem sz = cast(lu_mem, threadbytes(L)) + L->call_bytes + luaC_taskrootbytes(L);
   if (L->stack.p != NULL && !luaE_inlinestack(L, L->stack.p))
     sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
-  if (L->strcache != NULL) sz += sizeof(*L->strcache);
+  if (L->strcache != NULL) sz += luaE_cachesize(L->strcache);
   if (L->allocation != NULL) {
     sz += sizeof(*L->allocation);
     if (L->allocation->userdata != NULL) sz += sizeof(*L->allocation->userdata);
@@ -447,7 +447,7 @@ lu_mem luaE_threadsize (lua_State *L) {
 
 
 static void freestrcache (lua_State *L, LuaStringCache *cache) {
-  if (cache != NULL) luaM_free(L, cache);
+  if (cache != NULL) luaM_freemem(L, cache, luaE_cachesize(cache));
 }
 
 /* The emergency collector has joined managed owners and bounded readers.
@@ -814,7 +814,7 @@ void luaE_retirethread (lua_State *L, lua_State *thread) {
     luaM_retirearray(L, thread->stack.p,
                      cast_sizet(stacksize(thread) + EXTRA_STACK));
   if (thread->strcache != NULL)
-    luaM_retire_(L, thread->strcache, sizeof(*thread->strcache));
+    luaM_retire_(L, thread->strcache, luaE_cachesize(thread->strcache));
   if (thread->allocation != NULL) {
     if (thread->allocation->userdata != NULL)
       luaM_retire_(L, thread->allocation->userdata,

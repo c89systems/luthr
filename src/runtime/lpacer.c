@@ -102,6 +102,7 @@ void luaP_init (global_State *g) {
   p->hard = p->start = 0;
   p->expected = p->work = p->previous = 0;
   p->nursery_scans = 0;
+  p->nursery_spent = 0;
   p->parallelism = 0;
   p->goal = cast(l_mem, sizeof(global_State));
   luaP_idle(g);
@@ -116,6 +117,7 @@ void luaP_begin (global_State *g) {
   p->expected = cast(lu_mem, add(p->start, p->start));
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;
+  __atomic_store_n(&p->nursery_spent, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&p->nursery_scans, 0, __ATOMIC_RELAXED);
 }
 
@@ -153,6 +155,37 @@ void luaP_spend (global_State *g, l_mem bytes) {
     next = step < minimum + bytes ? minimum : step - bytes;
   } while (!__atomic_compare_exchange_n(&g->GCstep, &step, next, 0,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+
+/* Private turnover is a progress signal for shared weak edges and
+** finalizers. Pace it by the busiest slot since the last collection.
+** Concurrent nurseries reclaim their own garbage, so adding their work
+** would shorten the shared interval each time another slot joined.
+** Shared growth and explicit GC requests retain their full charge. */
+void luaP_nursery (lua_State *L, l_mem bytes) {
+  global_State *g = G(L);
+  LuaExecution *execution = luaX_execution(L);
+  LuaAllocationCache *cache = execution != NULL ? execution->allocation_cache : NULL;
+  if (cache != NULL && cache->global == g && cache->slot_pages != NULL) {
+    LuaSlotAllocPages *slot = cache->slot_pages;
+    uint64_t epoch = __atomic_load_n(&g->world.work_epoch, __ATOMIC_ACQUIRE);
+    l_mem before, after, spent;
+    if (slot->nursery_epoch != epoch) {
+      slot->nursery_epoch = epoch;
+      slot->nursery_spend = 0;
+    }
+    before = slot->nursery_spend;
+    after = slot->nursery_spend = add(before, bytes);
+    /* Publish on crossing a work quantum, under the current slot lease. */
+    if (before / LUA_GC_ASSIST_BYTES == after / LUA_GC_ASSIST_BYTES) return;
+    spent = __atomic_load_n(&g->pacer.nursery_spent, __ATOMIC_RELAXED);
+    do {
+      if (spent >= after) return;
+    } while (!__atomic_compare_exchange_n(&g->pacer.nursery_spent, &spent, after,
+                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    bytes = after - spent;
+  }
+  luaP_spend(g, bytes);
 }
 
 static __attribute__((noinline)) lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
