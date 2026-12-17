@@ -282,14 +282,14 @@ struct return_wave {
   unsigned ready, returned;
 };
 
-static void return_batch(struct return_wave *wave) {
+static void return_batch(struct return_wave *wave, unsigned limit) {
   unsigned start = 0;
   while (start < BORROWED) {
     LuaAllocBlock *first = (LuaAllocBlock *)wave->blocks[start] - 1;
     LuaAllocBlock *last = first;
     LuaAllocPage *page = luaMP_page(first);
     unsigned end = start + 1;
-    for (; end < BORROWED; end++) {
+    for (; end < BORROWED && end - start < limit; end++) {
       LuaAllocBlock *next = (LuaAllocBlock *)wave->blocks[end] - 1;
       if (luaMP_page(next) != page)
         break;
@@ -318,7 +318,9 @@ static void *return_remote(void *context) {
       for (i = 0; i < BORROWED; i++)
         luaM_free_(wave->state, wave->blocks[i], BYTES);
     } else {
-      return_batch(wave);
+      /* Mix whole-page runs with several batches and a single trailing
+       * return on the same page while the owner is allocating. */
+      return_batch(wave, round % 4 == 1 ? BORROWED : 3);
     }
     lua_unlock(wave->state);
     require(pthread_mutex_lock(&wave->mutex) == 0);

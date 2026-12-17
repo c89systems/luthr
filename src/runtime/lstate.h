@@ -886,10 +886,13 @@ l_sinline l_mem luaM_shareddebt (const lua_State *L) {
   return cast(l_mem, L->allocation_debt.batch.shared) + withdrawn.batch.shared;
 }
 
-l_sinline l_mem luaE_getdebt (const global_State *g) {
+l_sinline l_mem luaE_stepdebt (const global_State *g, l_mem used) {
   l_mem step = __atomic_load_n(&g->GCstep, __ATOMIC_RELAXED);
-  l_mem used = getgcbytes(g);
   return step < used - MAX_LMEM ? -MAX_LMEM : step - used;
+}
+
+l_sinline l_mem luaE_getdebt (const global_State *g) {
+  return luaE_stepdebt(g, getgcbytes(g));
 }
 
 l_sinline l_mem luaP_debt (const global_State *g) {

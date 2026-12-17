@@ -1251,7 +1251,6 @@ LUAI_FUNC lu_mem luaH_size (const Table *owner, const Table *layout);
 ** pooled. Returning those blocks cannot enter the host allocator. */
 LUAI_FUNC size_t luaH_pooledsize (Table *t);
 LUAI_FUNC void luaH_freeparts (lua_State *L, Table *t, int private);
-LUAI_FUNC l_mem luaH_freepooled (lua_State *L, Table *t);
 LUAI_FUNC void luaH_free (lua_State *L, Table *t);
 LUAI_FUNC void luaH_retire (lua_State *L, Table *t);
 LUAI_FUNC int luaH_next (lua_State *L, Table *t, StkId key);

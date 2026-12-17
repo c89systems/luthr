@@ -185,6 +185,21 @@ void __wrap_luaM_free_(lua_State *state, void *memory, size_t bytes) {
     __atomic_fetch_add(&returned, 1, __ATOMIC_RELAXED);
   __real_luaM_free_(state, memory, bytes);
 }
+void __real_luaM_freeobjectbatch(lua_State *, LuaAllocPage *, LuaAllocBlock *,
+                                 LuaAllocBlock *, unsigned, l_mem, int);
+void __wrap_luaM_freeobjectbatch(lua_State *state, LuaAllocPage *page,
+                                 LuaAllocBlock *first, LuaAllocBlock *last,
+                                 unsigned count, l_mem bytes, int private) {
+  LuaAllocBlock *block = first;
+  for (unsigned i = 0; i < count; i++) {
+    require(block != NULL && (block == last) == (i + 1 == count));
+    if (block + 1 == watched)
+      __atomic_fetch_add(&returned, 1, __ATOMIC_RELAXED);
+    if (block != last)
+      block = block->block.link.next;
+  }
+  __real_luaM_freeobjectbatch(state, page, first, last, count, bytes, private);
+}
 int __real_luaS_eqstr(TString *, TString *);
 int __wrap_luaS_eqstr(TString *a, TString *b) {
   if (reading && b == fixture->first) {

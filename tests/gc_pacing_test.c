@@ -135,7 +135,26 @@ static l_mem progress(l_mem debt, enum step_mode mode) {
     require(luaC_sweeping(L) && sweep_batches == before + 1);
     require(L->trace_debt >= LUA_GC_ASSIST_BYTES);
     before = sweep_batches;
+    /* A fresh allocator has no individual work quota. With less than an
+     * allocation batch left it should still spread the sweep over calls,
+     * but only after hitting the soft target and exhausting shared credit. */
+    luaM_flushdebt(L);
+    L->trace_debt = 0;
+    p->hard = getgcbytes(G(L)) + LUA_GC_ASSIST_BYTES / 2;
+    p->goal = p->hard;
+    luaC_checkGC(L);
+    require(sweep_batches == before);
     p->goal = getgcbytes(G(L));
+    p->expected = p->work;
+    luaC_checkGC(L);
+    require(sweep_batches == before);
+    p->expected = MAX_LMEM;
+    luaC_checkGC(L);
+    require(luaC_sweeping(L) && sweep_batches == before + 1);
+    before = sweep_batches;
+    p->hard = MAX_LMEM;
+    p->goal = getgcbytes(G(L));
+    L->trace_debt = 2 * LUA_GC_ASSIST_BYTES;
     luaC_checkGC(L);
     require(sweep_batches > before + 1);
   } else if (mode == SWEEP_CREDIT) {

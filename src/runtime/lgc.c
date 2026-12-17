@@ -281,21 +281,14 @@ void luaC_fix (lua_State *L, GCObject *o) {
 static void publishobjects (lua_State *L, GCObject *head, GCObject *tail,
                             GCObject **link, int collector) {
   global_State *g = G(L);
-  luaC_noteyoung(g);
   if (collector) {
+    luaC_noteyoung(g);
     *link = g->allgc;
     if (luaC_sweeping(L) && g->sweep_plan.append == &g->allgc)
       g->sweep_plan.append = link;
     g->allgc = head;
   }
-  else {
-    *link = L->new_objects;
-    if (L->new_objects == NULL) {
-      luaW_trackpublisher(L);
-      L->new_objects_tail = tail;
-    }
-    L->new_objects = head;
-  }
+  else luaC_linkobjects(L, head, tail, link);
 }
 
 void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail) {
@@ -515,9 +508,7 @@ luaAT_entry(, GCObject *, luaC_newtable,
 GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
 #if !defined(HARDMEMTESTS)
   GCObject *o;
-  if (!L->host_cache || luaC_needassist(L) || luaC_cyclepressure(L) ||
-      (luaC_sweeping(L) ? L->trace_debt >= LUA_GC_ASSIST_BYTES
-                         : luaC_needstep(L))) return NULL;
+  if (!L->host_cache || !luaC_canallocate(L, 0)) return NULL;
   if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
       !luaW_trytrackpublisher(L)) return NULL;
   o = luaM_tryhostobject(L, size, tt == LUA_VTABLE);
@@ -2466,16 +2457,7 @@ luaAT_entry(, int, luaC_sweepobject,
   l_mem bytes = 0;
   int watching, promoted;
   if (isdead(g, o)) {
-    int retired;
-    if (o->tt == LUA_VTABLE) {
-      (void)getmarked(o);  /* detach the slot before the allocator can reuse it */
-      l_mem size = luaH_freepooled(L, gco2t(o));
-      if (size != 0) {
-        work->freed += size;
-        return SWEEP_RETIRED;
-      }
-    }
-    retired = luaC_tryretire(L, o);
+    int retired = luaC_tryretire(L, o);
     if (retired != SWEEP_LIVE) return retired;
   }
   if (kind == SWEEP_MAJOR) return SWEEP_LIVE;
@@ -3089,6 +3071,21 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
     }
     if (work->kind != SWEEP_MAJOR || (header & LUA_BLOCK_BIRTH))
       sweepslot(L, work, block, header);
+  }
+  else if (object->tt == LUA_VTABLE && isdead(G(L), object)) {
+    Table *table = gco2t(object);
+    size_t size, bytes;
+    (void)getmarked(object);  /* detach before the allocator can reuse the slot */
+    size = luaH_pooledsize(table);
+    if (size == 0) sweepslot(L, work, block, header);
+    else {
+      bytes = sizeof(*table) + luaH_inlinebytes(table);
+      if (size != bytes) {
+        luaH_freeparts(L, table, 0);
+        work->freed += cast(l_mem, size - bytes);
+      }
+      appendswept(returned, work->page, block, cast(l_mem, bytes));
+    }
   }
   else if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
            isdead(G(L), object)) {
@@ -3743,7 +3740,7 @@ static void assistsweep (lua_State *L, int allocating) {
     /* The shared allowance applies to sweeping as well as marking. A worker
     ** with little local debt must help finish an overdue cohort before its
     ** next allocation; concurrent helpers retain ordinary batch ownership. */
-    lu_mem due = pressure || budget == 1 ? budget : luaP_sweepbudget(L, budget);
+    lu_mem due = pressure || !allocating ? budget : luaP_sweepbudget(L, budget);
     lu_mem worked = pressure || due != 0 ? sweepwork(L, due, pressure) : 0;
     if (!pressure && due == 0) L->trace_debt = 0;
     L->trace_debt = worked >= L->trace_debt ? 0 : L->trace_debt - worked;

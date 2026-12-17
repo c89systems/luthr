@@ -871,7 +871,7 @@ l_sinline void returnpooled (lua_State *L, LuaAllocPage *page,
     if (page->used == 0) luaMP_notify(G(L), page);
   }
   else if (count == 1) luaMP_return(G(L), first);
-  else luaMP_returnbatch(G(L), page, first, last);
+  else luaMP_returnbatch(G(L), page, first, last, count);
 }
 
 void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
@@ -1425,7 +1425,7 @@ static LuaAllocPage *reusecache (lua_State *L, unsigned pool, size_t minimum,
   if (luaC_traceepoch(G(L)) != epoch) *bytes = minimum;
   if (page != NULL) {
     size_t grown;
-    if (luaMP_haslocal(page) || luaMP_remote(page) != NULL) return page;
+    if (luaMP_haslocal(page) || luaMP_hasremote(page)) return page;
     grown = limitpage(G(L), page->bytes * 2, minimum);
     if (grown > *bytes) *bytes = grown;
     abandonpage(L, pool);

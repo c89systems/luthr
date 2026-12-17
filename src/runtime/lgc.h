@@ -467,6 +467,21 @@ static inline void luaC_revive (global_State *g, GCObject *o) {
     (luaE_getdebt(G(L)) <= -luaM_shareddebt(L))
 
 #define LUA_GC_ASSIST_BYTES 65536
+
+/* Short-lived allocators may never accumulate a full work quota. When
+** the next allocation batch could force completion, let them help one
+** batch at a time. Include unpublished growth before taking a fast path. */
+l_sinline int luaC_sweepdue (const lua_State *L) {
+  l_mem used = getgcbytes(G(L));
+  l_mem pending = -luaM_shareddebt(L);
+  const LuaGCPacer *p = &G(L)->pacer;
+  l_mem remaining = __atomic_load_n(&p->hard, __ATOMIC_RELAXED) - used;
+  return L->trace_debt >= LUA_GC_ASSIST_BYTES ||
+         (remaining <= LUA_GC_ASSIST_BYTES + pending &&
+          (remaining <= pending ||
+           __atomic_load_n(&p->goal, __ATOMIC_RELAXED) - used <= pending));
+}
+
 #define luaC_retired(L) __atomic_load_n(&(L)->retired, __ATOMIC_ACQUIRE)
 #define luaC_hasreclaimers(L) \
     (__atomic_load_n(&G(L)->world.reclaimers, __ATOMIC_ACQUIRE) != NULL)
@@ -482,7 +497,7 @@ static inline void luaC_revive (global_State *g, GCObject *o) {
 #define luaC_condGC(L,pre,pos) \
     { if (!luaC_ingc(L)) { \
       if (luaC_sweeping(L) && gcrunning(G(L)) && \
-          ((L)->trace_debt >= LUA_GC_ASSIST_BYTES || luaC_cyclepressure(L))) \
+          luaC_sweepdue(L)) \
         { pre; luaC_assistsweep(L); pos; } \
       else if (luaC_needtraceassist(L)) { pre; luaC_assisttrace(L); pos; } \
       else { \
@@ -671,6 +686,22 @@ enum { SWEEP_OBJECTS, SWEEP_THREADS, SWEEP_GRAY, SWEEP_DONE };
 enum { SWEEP_RETRY, SWEEP_LIVE, SWEEP_RETIRED, SWEEP_WATCH };
 #define luaC_sweeping(L) \
   __atomic_load_n(&G(L)->sweep_plan.active, __ATOMIC_ACQUIRE)
+
+/* A bounded allocation cannot enter the collector. Compare the step
+** threshold and pressure limit against the same snapshot of local debt. */
+l_sinline int luaC_canallocate (lua_State *L, int allowpending) {
+  global_State *g = G(L);
+  l_mem used, pending;
+  if (luaC_needassist(L)) return 0;
+  if (luaC_sweeping(L)) return !luaC_sweepdue(L);
+  used = getgcbytes(g);
+  pending = -luaM_shareddebt(L);
+  if (__atomic_load_n(&g->pacer.hard, __ATOMIC_RELAXED) - used <= pending)
+    return 0;
+  return luaE_stepdebt(g, used) > pending ||
+         (allowpending && __atomic_load_n(&g->gcstep_pending, __ATOMIC_RELAXED));
+}
+
 LUAI_FUNC void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked);
 LUAI_FUNC int luaC_sweepready (global_State *g);
 LUAI_FUNC lu_mem luaC_sweepbatch (lua_State *L, unsigned limit, int complete);
@@ -702,6 +733,17 @@ LUAI_FUNC GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt);
 LUAI_FUNC GCObject *luaC_trycachedtable (lua_State *L, size_t size);
 LUAI_FUNC GCObject *luaC_newresultstring (lua_State *L, size_t size);
 LUAI_FUNC GCObject *luaC_tryresultstring (lua_State *L, size_t size);
+/* A mutator keeps its own allocation list until the next publication. */
+l_sinline void luaC_linkobjects (lua_State *L, GCObject *head, GCObject *tail,
+                                  GCObject **link) {
+  luaC_noteyoung(G(L));
+  *link = L->new_objects;
+  if (L->new_objects == NULL) {
+    luaW_trackpublisher(L);
+    L->new_objects_tail = tail;
+  }
+  L->new_objects = head;
+}
 LUAI_FUNC void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail);
 LUAI_FUNC void luaC_publishshort (lua_State *L, GCObject *o);
 LUAI_FUNC void luaC_syncbarrier (lua_State *L, GCObject *o, GCObject *v);

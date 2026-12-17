@@ -2429,16 +2429,6 @@ size_t luaH_pooledsize (Table *t) {
   return size;
 }
 
-l_mem luaH_freepooled (lua_State *L, Table *t) {
-  size_t size = luaH_pooledsize(t);
-  size_t header = sizeof(*t) + luaH_inlinebytes(t);
-  lua_assert(luaMP_page(cast(LuaAllocBlock *, t) - 1) != NULL);
-  if (size == 0) return 0;
-  if (size != header) luaH_freeparts(L, t, 0);
-  luaM_freemem(L, t, header);
-  return cast(l_mem, size);
-}
-
 void luaH_retire (lua_State *L, Table *t) {
   unsigned i, parts = luaH_hashparts(t);
   LuaRecordStorage *backing = luaH_recordbacking(t->arraydata);

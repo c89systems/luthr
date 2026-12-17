@@ -146,8 +146,9 @@ static lu_mem budget (lua_State *L, lu_mem requested, int sweeping) {
   if (target <= done) return 0;  /* other helpers already paid this allocation */
   /* A single sweep record can own a coroutine or a page of objects.
   ** Return to the mutator after one batch while below the soft goal.
-  ** Leave unpaid debt for the next assist and pay in full at the goal. */
-  if (sweeping && bytes < goal) return 1;
+  ** Leave unpaid debt for the next assist and pay in full at the goal.
+  ** A helper without a full quota only owes a single batch. */
+  if (sweeping && (requested == 1 || bytes < goal)) return 1;
   target -= done;
   if (requested < LUA_GC_ASSIST_BYTES) requested = LUA_GC_ASSIST_BYTES;
   return target < requested ? target : requested;

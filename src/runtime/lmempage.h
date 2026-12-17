@@ -35,7 +35,7 @@ struct LuaAllocPage {
   LuaAllocPage *dirty_next;  /* uniquely published notification/retirement link */
   struct LuaAllocationCache *owner;  /* pool mutex protects cache association */
   LuaAllocBlock *local;  /* sole allocation owner, or a borrowed cache lease */
-  uintptr_t remote;  /* atomic returned blocks, with notification ownership bit */
+  uint64_t remote;  /* atomic head and tail offsets, count and notice bit */
   LuaAllocBlock *notified;  /* first return stays allocated until its notice is claimed */
   size_t bytes;
   uint64_t sweep_epoch;  /* zero until first collectable object */
@@ -162,9 +162,9 @@ l_sinline LuaTaskPageBits *luaMP_taskbits (LuaAllocPage *page) {
                                 sizeof(LuaTaskPageBits));
 }
 
-#define LUA_PAGE_NOTIFIED cast(uintptr_t, 1)
-#define luaMP_remote(page) cast(LuaAllocBlock *, \
-  __atomic_load_n(&(page)->remote, __ATOMIC_ACQUIRE) & ~LUA_PAGE_NOTIFIED)
+#define LUA_PAGE_NOTIFIED (UINT64_C(1) << 63)
+#define luaMP_hasremote(page) \
+  ((__atomic_load_n(&(page)->remote, __ATOMIC_ACQUIRE) & ~LUA_PAGE_NOTIFIED) != 0)
 
 typedef struct LuaCacheBorrow {
   void **permission;
@@ -178,7 +178,8 @@ LUAI_FUNC void luaMP_notify (struct global_State *g, LuaAllocPage *page);
 LUAI_FUNC void luaMP_publish (struct global_State *g, LuaAllocPage *page);
 LUAI_FUNC void luaMP_return (struct global_State *g, LuaAllocBlock *block);
 LUAI_FUNC void luaMP_returnbatch (struct global_State *g, LuaAllocPage *page,
-                                LuaAllocBlock *first, LuaAllocBlock *last);
+                                LuaAllocBlock *first, LuaAllocBlock *last,
+                                 unsigned count);
 LUAI_FUNC void luaM_freeobjectbatch (lua_State *L, LuaAllocPage *page,
                                   LuaAllocBlock *first, LuaAllocBlock *last,
                                     unsigned count, l_mem bytes, int private);

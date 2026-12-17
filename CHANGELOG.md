@@ -15,6 +15,9 @@
 
 ### Changed
 
+- Host coroutines initialize their inline stacks directly. Short-lived
+  allocators help sweep near the heap limit, and workers return pooled
+  table headers in batches that the owner can reclaim in constant time.
 - Coroutines share package registry hints within a VM. Private nursery
   bookkeeping lives with the scheduled task, and the allocator can reuse
   empty host coroutine pages within its existing reserve.

@@ -145,11 +145,18 @@ and a nonblocking pipe on macOS. [Embedding and execution policy](embedding-poli
 
 ## Allocation and garbage collection
 
-Owner-local caches allocate from pages and batch remote returns. A first
-remote return keeps its page live until the notice is claimed. Reclamation
-processes bounded page batches and retires storage once readers and owners
-have released it. The public allocator accounts for the physical backing
-storage, including pooled pages.
+Owner-local caches allocate from pages and batch remote returns. A page
+stores the first and last block offsets, count and notification bit in
+one atomic word. The owner can detach the list and splice it into its free
+list without traversing it. The first return that claims the notification
+stays outside that count and pins the page until the owner takes the notice.
+The public allocator accounts for the backing storage, including pooled
+pages.
+
+On a partially live page, a sweep worker returns dead pooled table
+headers in the same batch as other reclaimed slots. It frees separate
+pooled buffers before publishing the list. Tables whose buffers require
+the host allocator still go through deferred reclamation.
 
 The main thread owns a page directory. Other coroutines use the current
 execution slot's cache or borrow the VM's host cache when available. They
@@ -217,8 +224,11 @@ For a single active mutator, the default growth allowance covers at least
 two assist batches. The VM's page budget limits this minimum. A shorter
 explicit collection interval disables the minimum. Below the heap goal,
 an allocation that owes sweep work pays for one batch and carries the
-remaining debt forward. At the goal it pays its full share. The hard
-limit requires completion.
+remaining debt forward. At the goal it pays its full share. When the
+heap has reached the goal and is within one assist batch of the hard
+limit, even a short-lived coroutine with little local debt can help.
+It checks credit from other workers and pays at most one batch per
+assist. The hard limit requires completion.
 
 After sweeping upvalues, a worker claims a bounded batch of unreachable
 threads under the world mutex. It unlinks idle inline host stacks during

@@ -1703,10 +1703,7 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
     if (!isLua(L->ci) && !L->task_nursery_pending &&
         (L->host_cache ||
          (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
-          !luaC_needassist(L) && !luaC_cyclepressure(L) &&
-          (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
-            : (!luaC_needstep(L) ||
-               __atomic_load_n(&G(L)->gcstep_pending, __ATOMIC_RELAXED)))))) {
+          luaC_canallocate(L, 1)))) {
       if (asize == 0 && hsize == 0)
         t = L->host_cache ? luaH_trycachedtable(L, HOST_ARRAY, HOST_HASH)
                           : luaH_trycachedtable(L, NATIVE_SMALL_ARRAY, 0);

@@ -316,14 +316,14 @@ static void resetCI (lua_State *L) {
 }
 
 
-static void stack_init (lua_State *L1, lua_State *L, int entries) {
+l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
+                            StkId embedded) {
   int i;
   int size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
                                             : luaD_initialstack(L, entries);
   /* initialize stack array */
-  if (!L1->inline_stack)
-    L1->stack.p = cast(StkId, luaM_allocstack(L,
-      (size + EXTRA_STACK) * sizeof(StackValue), 1));
+  L1->stack.p = embedded != NULL ? embedded :
+    cast(StkId, luaM_allocstack(L, (size + EXTRA_STACK) * sizeof(StackValue), 1));
   if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
   L1->tbclist.p = L1->stack.p;
   for (i = 0; i < size + EXTRA_STACK; i++)
@@ -377,7 +377,7 @@ static void init_registry (lua_State *L, global_State *g) {
 static void f_luaopen (lua_State *L, void *ud) {
   global_State *g = G(L);
   UNUSED(ud);
-  stack_init(L, L, 0);  /* init stack */
+  stack_init(L, L, 0, NULL);  /* init stack */
   init_registry(L, g);
   luaS_init(L);
   luaX_init(L);
@@ -618,20 +618,26 @@ void luaE_reborrowhostcache (lua_State *L) {
     lendhostcache(L);
 }
 
-static void buildthread (lua_State *L, void *context) {
-  NewThread *build = cast(NewThread *, context);
-  lua_State *thread = build->thread;
-  if (build->entries == 0 && !thread->inline_stack) luaW_register(thread);
-  if (thread->participation.collector)
+/* Keep the protected builder and the single-allocation path on the same
+** initialization rules. Only the latter already owns an unpublished stack. */
+l_sinline void initthread (lua_State *L, lua_State *thread, int entries,
+                            StkId embedded) {
+  int inlined = embedded != NULL;
+  if (inlined) {
+    lua_assert(entries == 0 && !thread->participation.collector);
+    thread->inline_stack = 1;
+  }
+  else if (entries == 0) luaW_register(thread);
+  if (!inlined && thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
     lua_Hook hook = gethook(L);
     const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
-    luaCP_bind(thread, L->policy);
+    if (!inlined || L->policy != NULL) luaCP_bind(thread, L->policy);
     /* Only the interpreter thread should consume its private interrupt. */
     if (interrupt != NULL && hook == interrupt->hook)
       hook = NULL;
-    if (thread->inline_stack) {  /* still private, no asynchronous observers */
+    if (inlined) {  /* still private, no asynchronous observers */
       int mask = gethookmask(L);
       thread->hookmask = hook == NULL ? 0 : cast_byte(mask);
       thread->hook = mask == 0 ? NULL : hook;
@@ -643,12 +649,17 @@ static void buildthread (lua_State *L, void *context) {
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
   luai_userstatethread(L, thread);
-  stack_init(thread, L, build->entries);
-  copyentries(L, thread, build->entries);
+  stack_init(thread, L, entries, embedded);
+  copyentries(L, thread, entries);
   /* Only a top-level host stack may borrow. A protected builder can
   ** be preparing a long-lived callback registration or scheduler task. */
-  if (thread->inline_stack && L->errorJmp == NULL)
+  if (inlined && L->errorJmp == NULL)
     lendhostcache(thread);
+}
+
+static void buildthread (lua_State *L, void *context) {
+  NewThread *build = cast(NewThread *, context);
+  initthread(L, build->thread, build->entries, NULL);
 }
 
 /* The stack gate protects the borrower. A completed host call may still
@@ -795,20 +806,19 @@ static lua_State *hostthread (lua_State *L, int bounded) {
   global_State *g = G(L);
   LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
   lua_State *thread;
-  NewThread build;
   if (storage == NULL) return NULL;
   thread = &storage->body.l;
   thread->tt = LUA_VTHREAD;
   luaC_initmark(obj2gco(thread), luaC_newmark(g));
   thread->next = NULL;
   preinit_thread(thread, g, 0);
-  thread->inline_stack = 1;
-  thread->stack.p = storage->stack;
-  build.thread = thread;
-  build.entries = 0;
-  buildthread(L, &build);
+  initthread(L, thread, 0, storage->stack);
   luaW_publishhost(thread);
-  luaC_publishobjects(L, obj2gco(thread), obj2gco(thread));
+  /* Both callers already excluded collector ownership. The allocation
+  ** prefix belongs to the whole host stack, including its extraspace. */
+  lua_assert(!luaW_iscollector(L));
+  luaC_linkobjects(L, obj2gco(thread), obj2gco(thread),
+                   &(cast(LuaAllocBlock *, storage) - 1)->block.link.object);
   setthvalue2s(L, L->top.p, thread);
   api_incr_top(L);
   return thread;
@@ -827,9 +837,7 @@ static lua_State *tryhostthread (lua_State *L) {
   if (L->ci == &L->base_ci && L->policy == NULL && !L->reclaiming &&
       !L->native_depth && !L->world_depth &&
       __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
-      !luaC_needassist(L) && !luaC_cyclepressure(L) &&
-      (luaC_sweeping(L) ? L->trace_debt < LUA_GC_ASSIST_BYTES
-                         : !luaC_needstep(L))) {
+      luaC_canallocate(L, 0)) {
     thread = hostthread(L, 1);
   }
   luaX_leavebounded(L);

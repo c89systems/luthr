@@ -26,22 +26,31 @@ void luaMP_initpage (lua_State *L, LuaAllocPage *page) {
   if (!leaves) page->virgin = page->capacity;
 }
 
+/* A block is strictly inside its page. Two byte offsets leave room for
+** the count and the independent notification bit in one publication. */
+_Static_assert(LUA_ALLOC_PAGE_MAX <= UINT16_MAX + 1u, "page offsets fit");
+
+l_sinline LuaAllocBlock *atblock (LuaAllocPage *page, uint16_t offset) {
+  return cast(LuaAllocBlock *, cast_charp(page) + offset);
+}
+
+l_sinline uint64_t blockoffset (LuaAllocPage *page, LuaAllocBlock *block) {
+  uintptr_t offset = cast(uintptr_t, block) - cast(uintptr_t, page);
+  lua_assert(offset != 0 && offset < LUA_ALLOC_PAGE_MAX);
+  return offset;
+}
+
 void luaMP_collectpage (LuaAllocPage *page) {
-  uintptr_t old = __atomic_load_n(&page->remote, __ATOMIC_ACQUIRE);
+  uint64_t old = __atomic_load_n(&page->remote, __ATOMIC_ACQUIRE);
   LuaAllocBlock *head, *tail;
-  unsigned returned = 0;
+  unsigned returned;
   do {
-    head = cast(LuaAllocBlock *, old & ~LUA_PAGE_NOTIFIED);
-    if (head == NULL) return;
+    if (!(old & ~LUA_PAGE_NOTIFIED)) return;
   } while (!__atomic_compare_exchange_n(&page->remote, &old,
               old & LUA_PAGE_NOTIFIED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-  tail = head;
-  if (head == NULL) return;
-  for (;;) {
-    returned++;
-    if (tail->block.link.next == NULL) break;
-    tail = tail->block.link.next;
-  }
+  head = atblock(page, cast(uint16_t, old));
+  tail = atblock(page, cast(uint16_t, old >> 16));
+  returned = cast_uint((old & ~LUA_PAGE_NOTIFIED) >> 32);
   lua_assert(page->used >= returned);
   page->used -= returned;
   tail->block.link.next = page->local;
@@ -61,7 +70,7 @@ void luaMP_publish (global_State *g, LuaAllocPage *page) {
 }
 
 void luaMP_notify (global_State *g, LuaAllocPage *page) {
-  uintptr_t old = __atomic_load_n(&page->remote, __ATOMIC_RELAXED);
+  uint64_t old = __atomic_load_n(&page->remote, __ATOMIC_RELAXED);
   do {
     if (old & LUA_PAGE_NOTIFIED) return;
   } while (!__atomic_compare_exchange_n(&page->remote, &old,
@@ -71,40 +80,42 @@ void luaMP_notify (global_State *g, LuaAllocPage *page) {
 }
 
 l_sinline void returnblocks (global_State *g, LuaAllocPage *page,
-                              LuaAllocBlock *first, LuaAllocBlock *last) {
+                              LuaAllocBlock *first, LuaAllocBlock *last,
+                              unsigned count) {
   LuaAllocBlock *rest = first == last ? NULL : first->block.link.next;
-  uintptr_t old = __atomic_load_n(&page->remote, __ATOMIC_RELAXED);
+  uint64_t old = __atomic_load_n(&page->remote, __ATOMIC_RELAXED);
   for (;;) {
-    if (!(old & LUA_PAGE_NOTIFIED)) {
-      uintptr_t next = old;
-      if (rest != NULL) {
-        last->block.link.next = cast(LuaAllocBlock *, old);
-        next = cast(uintptr_t, rest);
-      }
-      if (__atomic_compare_exchange_n(&page->remote, &old,
-            next | LUA_PAGE_NOTIFIED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    int notify = !(old & LUA_PAGE_NOTIFIED);
+    LuaAllocBlock *head = notify ? rest : first;
+    uint64_t next = old | LUA_PAGE_NOTIFIED;
+    if (head != NULL) {
+      /* Prepend our list. Only an empty destination needs a new tail.
+      ** The notification's held block stays outside the returned count. */
+      uint16_t previous = cast(uint16_t, old);
+      last->block.link.next = previous ? atblock(page, previous) : NULL;
+      if (!previous) next |= blockoffset(page, last) << 16;
+      next = (next & ~UINT64_C(0xffff)) | blockoffset(page, head);
+      next += cast(uint64_t, count - notify) << 32;
+    }
+    if (__atomic_compare_exchange_n(&page->remote, &old, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      if (notify) {
         page->notified = first;
         luaMP_publish(g, page);
-        return; /* never touch page after publishing the lifetime pin */
       }
-    }
-    else {
-      last->block.link.next = cast(LuaAllocBlock *, old & ~LUA_PAGE_NOTIFIED);
-      if (__atomic_compare_exchange_n(&page->remote, &old,
-            cast(uintptr_t, first) | LUA_PAGE_NOTIFIED, 0,
-            __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        return; /* ordinary remote publication is also the last page access */
+      return;  /* publication is the last page access */
     }
   }
 }
 
 void luaMP_return (global_State *g, LuaAllocBlock *block) {
-  returnblocks(g, luaMP_page(block), block, block);
+  returnblocks(g, luaMP_page(block), block, block, 1);
 }
 
 void luaMP_returnbatch (global_State *g, LuaAllocPage *page,
-                        LuaAllocBlock *first, LuaAllocBlock *last) {
-  returnblocks(g, page, first, last);
+                        LuaAllocBlock *first, LuaAllocBlock *last,
+                        unsigned count) {
+  returnblocks(g, page, first, last, count);
 }
 
 void luaMP_resetnotice (LuaAllocPage *page) {

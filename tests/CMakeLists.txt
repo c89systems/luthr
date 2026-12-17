@@ -278,6 +278,7 @@ set_target_properties(table_read_test PROPERTIES C_STANDARD 99)
 target_compile_options(table_read_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(table_read_test PRIVATE luthr_static)
 target_link_options(table_read_test PRIVATE -Wl,--wrap=luaA_begin
+  -Wl,--wrap=luaM_freeobjectbatch
   -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=luaS_eqstr -Wl,--wrap=luaM_free_
   -Wl,--wrap=luaA_metafield -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaA_index
   -Wl,--wrap=luaH_trygetsharedshortstr -Wl,--wrap=luaH_get
