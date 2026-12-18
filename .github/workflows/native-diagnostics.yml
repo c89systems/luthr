@@ -106,7 +106,7 @@ jobs:
 
       - name: Run correctness checks
         run: |
-          ctest --test-dir "$BUILD_DIR" -LE '^(demo_network|install|performance_gate)$' \
+          ctest --test-dir "$BUILD_DIR" -LE '^(demo_network|install|performance_basic|performance_gate)$' \
             --parallel 1 --stop-on-failure --output-on-failure --no-tests=error \
             --output-junit "$PWD/$BUILD_DIR/correctness.xml"
 
@@ -117,8 +117,10 @@ jobs:
       - name: Run upstream and multicore performance gates
         id: performance
         run: |
-          ctest --test-dir "$BUILD_DIR" -L '^performance_gate$' \
-            --parallel 1 --stop-on-failure --verbose --no-tests=error \
+          # Finish the full runs even if a basic check fails, so profiling
+          # can use both the Lua and application reports.
+          ctest --test-dir "$BUILD_DIR" -L '^(performance_basic|performance_gate)$' \
+            --parallel 1 --verbose --no-tests=error \
             --output-junit "$PWD/$BUILD_DIR/performance.xml"
 
       - name: Sample Lua workloads that miss the upstream gate
@@ -187,6 +189,7 @@ jobs:
           path: |
             ${{ env.BUILD_DIR }}/correctness.xml
             ${{ env.BUILD_DIR }}/performance.xml
+            ${{ env.BUILD_DIR }}/benchmarks/performance-basic
             ${{ env.BUILD_DIR }}/benchmarks/performance-gate
             ${{ env.BUILD_DIR }}/tests/e2e/official-*/*.log
             ${{ env.BUILD_DIR }}/profiles/*.txt
