@@ -302,10 +302,12 @@ ARM, then the native GNU Debug suite, memory checks and race checks.
 Run `make benchmark-suite` separately for the workloads under `demo/`.
 Their correctness checks are available with `ctest -L '^demo_benchmark$'`
 in a fully built test directory.
-The **Apple Silicon diagnostics** workflow runs native correctness, extracted
-SDK checks, and upstream Lua performance checks on branch pushes and manual
-dispatch. Linux diagnostics and release verification use the local matrix,
-including osxcross for the Darwin package.
+The **ARM diagnostics** workflow compares generated and portable read loops
+on Linux AArch64 and Apple Silicon. The Linux runner uses its distribution
+compilers for this diagnostic. It times ARMhf only when it can run AArch32
+directly. Otherwise it checks ARMhf correctness under QEMU. The Apple job
+also checks native correctness, the extracted SDK and upstream Lua performance.
+The release matrix uses the pinned Linux toolchains and osxcross for Darwin.
 
 `make release` runs the clean local release gate on the x86_64 Linux
 workstation with the prepared toolchains and QEMU. It requires a clean default
