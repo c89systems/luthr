@@ -952,12 +952,12 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
 /* A short greedy pattern can try its first path without recursive calls.
 ** The plan never contains pointers into a Lua string or locale tables. */
 enum { PLAN_BYTES = 64, PLAN_STEPS = 16, PLAN_CACHE = 8 };
-enum { PLAN_BYTE, PLAN_STAR, PLAN_PLUS, PLAN_END,
+enum { PLAN_BYTE, PLAN_LITERAL, PLAN_STAR, PLAN_PLUS, PLAN_END,
        PLAN_OPEN, PLAN_CLOSE, PLAN_POSITION };
 
 typedef struct PatternPlan {
   unsigned char count, captures;
-  struct { unsigned char op, start; } step[PLAN_STEPS];
+  struct { unsigned char op, start, length; } step[PLAN_STEPS];
 } PatternPlan;
 
 static void compilepattern (PatternPlan *plan, const char *p, size_t len) {
@@ -1004,6 +1004,17 @@ static void compilepattern (PatternPlan *plan, const char *p, size_t len) {
       if (p[i] == '+') { op = PLAN_PLUS; i++; }
       else if (p[i] == '*') { op = PLAN_STAR; i++; }
       else if (p[i] == '?' || p[i] == '-') return;
+    }
+    /* Merge only after parsing the suffix. In "abc+" the repetition
+    ** belongs to the final byte alone. */
+    if (op == PLAN_BYTE && p[start] != '.' && p[start] != L_ESC &&
+        p[start] != '[') {
+      if (count != 0 && plan->step[count - 1].op == PLAN_LITERAL) {
+        plan->step[count - 1].length++;
+        continue;
+      }
+      op = PLAN_LITERAL;
+      plan->step[count].length = 1;
     }
     plan->step[count].op = cast_byte(op);
     plan->step[count].start = cast_byte(start);
@@ -1053,6 +1064,13 @@ static const char *runplan (MatchState *ms, const char *s, const char *p,
     unsigned start = plan->step[i].start;
     unsigned op = plan->step[i].op;
     switch (op) {
+      case PLAN_LITERAL: {
+        size_t len = plan->step[i].length;
+        if (len > ct_diff2sz(ms->src_end - cursor) ||
+            memcmp(cursor, p + start, len) != 0) return NULL;
+        cursor += len;
+        break;
+      }
       case PLAN_BYTE:
         if (cursor == ms->src_end || planatomend(cursor, 1, p + start) == cursor)
           return NULL;
@@ -1259,21 +1277,21 @@ static int findresult (MatchState *ms, LuaNativeRoot *roots,
 }
 
 /* These non-polling paths consume each subject byte at most once, with
-** up to PLAN_STEPS extra tests in an anchored match. */
+** up to PLAN_STEPS extra tests at the first possible match position. */
 enum { PATTERN_SHORT_SUBJECT = LUA_NATIVE_WORK_SLICE / 4 };
 
-static int scananchored (MatchState *ms, lua_State *L, StkId func,
+static int scanprefix (MatchState *ms, lua_State *L, StkId func,
                           const char **end) {
   const char *s, *p;
   size_t ls, lp;
-  int retry;
+  int retry, anchored;
   PatternPlan plan;
   if (!ttisstring(s2v(func + 1)) || !ttisstring(s2v(func + 2))) return 0;
   s = getlstr(tsvalue(s2v(func + 1)), ls);
   p = getlstr(tsvalue(s2v(func + 2)), lp);
-  if (ls > PATTERN_SHORT_SUBJECT || lp == 0 || *p != '^') return 0;
-  p++;
-  lp--;
+  if (ls > PATTERN_SHORT_SUBJECT || lp == 0) return 0;
+  anchored = *p == '^';
+  if (anchored) { p++; lp--; }
   patternplan(&plan, p, lp);
   if (plan.count == 0) return 0;
   ms->L = L;
@@ -1281,8 +1299,9 @@ static int scananchored (MatchState *ms, lua_State *L, StkId func,
   ms->src_end = s + ls;
   ms->work = 0;
   *end = runplan(ms, s, p, &plan, &retry);
-  /* A shorter greedy repetition may permit a later atom to match. */
-  return *end != NULL || !retry;
+  /* The first success is final. A miss can still require backtracking
+  ** or a search from a later position in the subject. */
+  return *end != NULL || (anchored && !retry);
 }
 
 #if LUA_MATCH_CACHE_SIZE
@@ -1326,9 +1345,9 @@ int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
       return cast_int(memo->count);
     }
   }
-  if (!scananchored(&ms, L, func, &end)) return -1;
+  if (!scanprefix(&ms, L, func, &end)) return -1;
 #else
-  if (nargs != 2 || !scananchored(&ms, L, func, &end)) return -1;
+  if (nargs != 2 || !scanprefix(&ms, L, func, &end)) return -1;
 #endif
   if (end == NULL) {
 #if defined(LUA_FAILISFALSE)
@@ -1384,7 +1403,7 @@ int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
   return count + positions;
 }
 
-static int tryanchoredmatch (lua_State *L, int find) {
+static int tryprefixmatch (lua_State *L, int find) {
   StkId func = L->ci->func.p;
   const char *end;
   int count, results;
@@ -1392,7 +1411,7 @@ static int tryanchoredmatch (lua_State *L, int find) {
   LuaNativeRoot subject;
   if (L->top.p - func != 3 || L->ci->top.p - L->top.p < PLAN_STEPS + 2 ||
       l_unlikely(luaD_nativeposition() <= luaD_nativelimit(luaX_context(L))) ||
-      !scananchored(&ms, L, func, &end)) return 0;
+      !scanprefix(&ms, L, func, &end)) return 0;
   if (end == NULL)
     return pushfindresult(&ms, NULL, NULL, find, 0);
   count = countcaptures(&ms, find ? NULL : ms.src_init);
@@ -1410,7 +1429,7 @@ static int str_find_aux (lua_State *L, int find) {
   const char *s, *p;
   int plain, results;
   lua_lock(L);
-  results = tryanchoredmatch(L, find);
+  results = tryprefixmatch(L, find);
   if (results != 0) {
     lua_unlock(L);
     return results;

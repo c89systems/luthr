@@ -31,7 +31,8 @@ l_sinline LUA_ARM_INLINE int cachedbinding (global_State *g, const LuaRegistryBi
       !luaH_samelayout(field->table, field->layout) ||
       __atomic_load_n(field->partition_version, __ATOMIC_ACQUIRE) != field->revision ||
       __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) != binding) return 0;
-  *result = field->value;
+  result->value_ = field->value.value_;
+  result->tt_ = field->value.tt_;
   return 1;
 }
 
@@ -102,8 +103,8 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
 /* A package name has one registry binding per VM. Copy the weak hint
 ** before following either pointer. Its sequence protects the copy, while
 ** the registry and partition versions protect the referenced objects. */
-l_sinline int readpackage (const LuaPackageBinding *cache, uint64_t sequence,
-                           LuaRegistryBinding *field) {
+l_sinline LUA_ARM_INLINE int readpackage (const LuaPackageBinding *cache,
+                                         uint64_t sequence, LuaRegistryBinding *field) {
   const LuaRegistryBinding *src = &cache->snapshot;
   if (sequence & 1) return 0;
   field->partition_version = __atomic_load_n(&src->partition_version,
@@ -138,6 +139,23 @@ static void publishpackage (LuaPackageBinding *cache, uint64_t sequence,
   __atomic_store_n(&cache->sequence, sequence + 2, __ATOMIC_RELEASE);
 }
 
+/* Keep the addressable snapshot used to refresh the hint off the hit path. */
+static int __attribute__((noinline)) refreshpackage (
+    lua_State *L, unsigned key, TValue *result, uint64_t binding, uint64_t sequence) {
+  global_State *g = G(L);
+  LuaRegistryBinding field;
+  TValue registry;
+  field.partition_version = NULL;
+  field.binding = binding;
+  if (!luaA_tryregistry(g, &registry) || !ttistable(&registry) ||
+      !luaH_readregistrykey(L, hvalue(&registry),
+                            __atomic_load_n(&g->package_keys[key], __ATOMIC_ACQUIRE),
+                            result, &field)) return 0;
+  if (field.partition_version != NULL)
+    publishpackage(&g->package_registry[key], sequence, &field);
+  return 1;
+}
+
 luaAT_entry(, int, luaA_readpackageregistry,
             (lua_State *L, unsigned key, TValue *result), (L, key, result)) {
   global_State *g = G(L);
@@ -145,19 +163,11 @@ luaAT_entry(, int, luaA_readpackageregistry,
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
   uint64_t sequence = __atomic_load_n(&cache->sequence, __ATOMIC_ACQUIRE);
   LuaRegistryBinding field;
-  TValue registry;
   lua_assert(key < LUA_PACKAGE_REGISTRY_KEYS);
   if (readpackage(cache, sequence, &field) &&
       cachedbinding(g, &field, binding, result)) {
     luaC_tracevalue(L, result);
     return 1;
   }
-  field.partition_version = NULL;
-  field.binding = binding;
-  if (!luaA_tryregistry(g, &registry) || !ttistable(&registry) ||
-      !luaH_readregistrykey(L, hvalue(&registry),
-                            __atomic_load_n(&g->package_keys[key], __ATOMIC_ACQUIRE),
-                            result, &field)) return 0;
-  if (field.partition_version != NULL) publishpackage(cache, sequence, &field);
-  return 1;
+  return refreshpackage(L, key, result, binding, sequence);
 }

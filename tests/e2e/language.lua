@@ -883,6 +883,33 @@ do
 end
 equal(string.match('(a(b)c)','%b()'),'(a(b)c)')
 do
+  -- The leftmost match wins, even when its greedy capture must backtrack.
+  local pattern = 'packet\0(%d+)7()'
+  local first = 'packet\x001237'
+  local later = 'packet\x00457'
+  for pass=1,2 do
+    local a, b, payload = (first .. later):find('packet\0(%d+)')
+    equal(a,1)
+    equal(b,#first)
+    equal(payload,'1237')
+    local digits, after = (first .. later):match(pattern)
+    equal(digits,'123')
+    equal(after,#first+1)
+    local start, stop, value, pos = ('skip' .. later):find(pattern)
+    equal(start,5)
+    equal(stop,4+#later)
+    equal(value,'45')
+    equal(pos,stop+1)
+    equal(('skip' .. later):match('^' .. pattern),nil)
+    equal(('packet'):match(pattern),nil)
+    equal(('prefixxx!'):match('prefix+'),'prefixxx')
+    equal(('prefix!'):match('prefix*'),'prefix')
+    equal(('pre!'):match('prefix*'),nil)
+    equal(('prefix+'):match('prefix%+'),'prefix+')
+    collectgarbage('collect')
+  end
+end
+do
   local left, right = ('aaaa'):match('^(a*)(a+)$')
   equal(left,'aaa')
   equal(right,'a')

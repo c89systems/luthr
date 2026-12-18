@@ -7056,7 +7056,7 @@ int readsharedshortstr (
   return 1;
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_RCPC)
 /* A first insertion publishes its payload through the tag. A writer that
 ** reuses a slot changes the layout before publishing either component. */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -7130,7 +7130,7 @@ LUA_AARCH64_RCPC_TARGET int luaH_trygetsharedshortstr_ordered (
 luaAT_sharedentry(int, luaH_trygetsharedshortstr,
             (lua_State *L, Table *t, TString *key, TValue *res, lu_byte *tag),
             (L, t, key, res, tag)) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_RCPC)
   return readarm64shortstr(L, t, key, res, tag, 0);
 #else
   uint64_t layout = __atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE);
@@ -7141,7 +7141,10 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
       readplainrecord(G(L), t, keys, key, res, tag, layout)) return 1;
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
-#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__)
+#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__) || \
+    (defined(__aarch64__) && defined(__ARM_FEATURE_RCPC))
+    /* A baseline with RCpc can acquire each component directly, including
+    ** in collision chains, without a pair of load barriers per probe. */
     TValue value;
     if (readflatshort(t, nodes, key, layout, &value) && !luaC_tracing(L)) {
       *tag = luaH_hashvalue(&value, res);

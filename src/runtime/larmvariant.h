@@ -14,8 +14,10 @@
 #define LUA_ARM_VARIANTS 0
 #endif
 
-#if defined(__linux__) && defined(__aarch64__) && defined(__GNUC__) && \
-    __GNUC__ >= 13 && !defined(__clang__) && !defined(__SANITIZE_THREAD__)
+/* Only generic AArch64 builds need runtime selection of RCpc loads. */
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ARM_FEATURE_RCPC) && \
+    defined(__GNUC__) && __GNUC__ >= 13 && !defined(__clang__) && \
+    !defined(__SANITIZE_THREAD__)
 #define LUA_AARCH64_RCPC 1
 #define LUA_AARCH64_RCPC_TARGET \
   __attribute__((target("+rcpc"), noinline))
