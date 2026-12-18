@@ -503,14 +503,20 @@ target_compile_options(compat_fixture PRIVATE -Wall -Wextra -Werror)
 
 set(demo_dir "${PROJECT_SOURCE_DIR}/demo")
 set(skynet_dir "${demo_dir}/skynet")
+function(add_demo_case name expected)
+  # PASS_REGULAR_EXPRESSION would ignore a nonzero exit after printing the result.
+  add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_demo.py" ${expected}
+    ${interpreter_runner} "$<TARGET_FILE:${cli_test_target}>" ${ARGN} "$<TARGET_FILE:compat_fixture>")
+  set_tests_properties(${name} PROPERTIES LABELS "runtime;benchmark;parallel;demo_benchmark" TIMEOUT 60)
+endfunction()
+
 foreach(case IN ITEMS "1;10;0" "100;10;4950" "1000;2;499500" "10000;10;49995000")
   list(GET case 0 leaves)
   list(GET case 1 batch)
   list(GET case 2 expected)
-  add_test(NAME skynet_${leaves} COMMAND ${cli_test_target} -W --max-threads 2
-    "${skynet_dir}/luthr/skynet.lua" ${leaves} 1 ${batch} "$<TARGET_FILE:compat_fixture>")
-  set_tests_properties(skynet_${leaves} PROPERTIES LABELS "runtime;benchmark;parallel;demo_benchmark"
-    PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
+  add_demo_case(skynet_${leaves} ${expected} -W --max-threads 2
+    "${skynet_dir}/luthr/skynet.lua" ${leaves} 1 ${batch})
 endforeach()
 foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
     "thread_ring;503;1;2" "thread_ring;7;7;1" "thread_ring;7;23;3"
@@ -521,12 +527,8 @@ foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
   list(GET case 1 actors)
   list(GET case 2 steps)
   list(GET case 3 expected)
-  set(test_name "messages_${workload}_${actors}_${steps}")
-  add_test(NAME ${test_name} COMMAND ${cli_test_target} -E -W --max-threads 2
-    "${demo_dir}/common/luthr/messages.lua" ${workload} ${actors} 1 ${steps}
-    "$<TARGET_FILE:compat_fixture>")
-  set_tests_properties(${test_name} PROPERTIES LABELS "runtime;benchmark;parallel;demo_benchmark"
-    PASS_REGULAR_EXPRESSION "^${expected}[\t][1-9][0-9]*" TIMEOUT 60)
+  add_demo_case(messages_${workload}_${actors}_${steps} ${expected} -E -W --max-threads 2
+    "${demo_dir}/common/luthr/messages.lua" ${workload} ${actors} 1 ${steps})
 endforeach()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
