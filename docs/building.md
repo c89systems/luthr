@@ -260,8 +260,10 @@ a complete embedding example and CMake linkage.
 consumers through CMake and pkg-config with static and shared linkage. C and
 C++ hosts exercise the C89 facade and the Lua 5.5 API with a capped allocator
 and an instruction hook. They check recovery from errors, coroutine identity
-across yields and collection, and memory release on close. Cross builds for
-macOS compile the C hosts. The suite also loads a native module and checks
+across yields and collection, and memory release on close. A synchronous
+host checks overlapping callbacks, shared state and per-stream CPU limits.
+Cross builds for macOS compile and link the C and C++ hosts.
+The suite also loads a native module and checks
 public exports and installed documentation links.
 
 The installed `luthr` interpreter resolves `libluthr` relative to its own

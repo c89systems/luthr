@@ -19,10 +19,16 @@
     }                                                                          \
   } while (0)
 
+struct barrier {
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  unsigned arrivals;
+};
+
 struct provider {
   luthr_lua_callback *callback;
   lua_State *stack, *first;
-  pthread_barrier_t *barrier;
+  struct barrier *barrier;
   int id, shared;
 };
 
@@ -61,8 +67,17 @@ static void deadline(lua_State *L, lua_Debug *ar) {
 }
 
 static void rendezvous(struct provider *p) {
-  int rc = pthread_barrier_wait(p->barrier);
-  check(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+  struct barrier *b = p->barrier;
+  check(!pthread_mutex_lock(&b->mutex));
+  /* Each consecutive pair completes a round. A fast provider can enter
+   * the next round before the previous waiter reacquires the mutex. */
+  unsigned arrival = ++b->arrivals;
+  if (arrival % 2 == 0)
+    check(!pthread_cond_broadcast(&b->changed));
+  else
+    while (b->arrivals == arrival)
+      check(!pthread_cond_wait(&b->changed, &b->mutex));
+  check(!pthread_mutex_unlock(&b->mutex));
 }
 
 static void invoke(lua_State *L, void *data) {
@@ -130,7 +145,8 @@ static void run_host(int shared) {
   luthr_lua_scheduler_config config = {0};
   luthr_lua_scheduler *scheduler;
   struct provider providers[2] = {0};
-  pthread_barrier_t barrier;
+  struct barrier barrier = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER,
+                            0};
   pthread_t threads[2];
   check(L && sizeof(empty) <= LUA_EXTRASPACE);
   memcpy(lua_getextraspace(L), &empty, sizeof(empty));
@@ -146,7 +162,6 @@ static void run_host(int shared) {
   config.callback_limit = 2;
   check(luthr_lua_scheduler_new(L, &config, &scheduler) ==
         LUTHR_LUA_RUNTIME_OK);
-  check(!pthread_barrier_init(&barrier, NULL, 2));
   for (int i = 0; i < 2; i++) {
     providers[i].id = i + 1;
     providers[i].barrier = &barrier;
@@ -164,7 +179,8 @@ static void run_host(int shared) {
   for (int i = 0; i < 2; i++)
     check(!pthread_join(threads[i], NULL));
   check(providers[0].first != providers[1].first);
-  check(!pthread_barrier_destroy(&barrier));
+  check(!pthread_cond_destroy(&barrier.changed));
+  check(!pthread_mutex_destroy(&barrier.mutex));
   for (int i = 0; i < (shared ? 1 : 2); i++) {
     check(luthr_lua_callback_revoke(providers[i].callback) ==
           LUTHR_LUA_RUNTIME_OK);
