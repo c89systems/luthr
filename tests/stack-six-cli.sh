@@ -26,6 +26,7 @@ trap cleanup EXIT
 
 playing_round=$'ROUND [1-9][0-9]*  \e\\[1;38;5;120m'
 sidebar_number=$'\e\\[1;38;5;222m'
+single_pattern='MATCH (0[1-4]) / PLAYER ([12]) WAITING FOR TCP REPLY'
 
 wait_for() {
     local output=$1 marker=$2
@@ -38,18 +39,36 @@ wait_for() {
 
 wait_for_recovery() {
     local output=$1 remaining=$2
+    # The terminal emits changed rows only. A fixed sampling interval can
+    # fall between two turns. Check the entire first overlap, stopping at
+    # the next title so a recovering player cannot count as progress.
     for ((attempt=0; attempt<300; attempt++)); do
-        if awk -v remaining="$remaining" '
+        if LC_ALL=C playing="$playing_round" awk -v remaining="$remaining" -v single="$single_pattern" '
             {
                 overlap = index($0, "[ 2 SIMULATED NETWORK STALLS ]")
-                if (overlap && index(substr($0, overlap), remaining)) found = 1
+                if (!overlap) next
+                pair = substr($0, overlap)
+                end = index(pair, "\033[1;1H")
+                if (!end) next
+                recovery = substr(pair, end)
+                if (!match(recovery, single)) next
+                observed = substr(recovery, RSTART, RLENGTH)
+                progress = substr(pair, 1, end - 1) ~ ENVIRON["playing"]
             }
-            END { exit !found }
+            END {
+                if (!observed) exit 1
+                if (observed != remaining) print "Expected " remaining ", saw " observed
+                if (!progress) print "No playing round appeared while both TCP replies were delayed"
+                if (observed != remaining || !progress) exit 2
+            }
         ' "$output"; then
             return
+        elif [[ $? != 1 ]]; then
+            return 1
         fi
         sleep 0.02
     done
+    printf 'Timed out waiting for %s in %s\n' "$remaining" "$output" >&2
     return 1
 }
 
@@ -64,8 +83,7 @@ stop_demo() {
 
 check_overlap() {
     local seed=$1 output=$2 recovery=$3
-    local before after first second left right remaining first_label paired_label
-    local single_pattern='MATCH (0[1-4]) / PLAYER ([12]) WAITING FOR TCP REPLY'
+    local first second left right remaining first_label paired_label
     local paired_pattern='M(0[1-4])/P([12]) \+ M(0[1-4])/P([12]) WAITING FOR TCP'
     local red=$'\e\\[1;91m'
     COLUMNS=$4 LINES=$5 "$interpreter" "$demo" --seed "$seed" \
@@ -91,15 +109,10 @@ check_overlap() {
     fi
     remaining=$second
     if [[ $recovery == later-first ]]; then remaining=$first; fi
-    sleep 0.35
-    grep -qE "${red}$first ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
-    grep -qE "${red}$second ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
-    before=$(grep -oE "$playing_round" "$output" | wc -l)
-    sleep 0.25
-    after=$(grep -oE "$playing_round" "$output" | wc -l)
-    test "$after" -gt "$before"
     wait_for_recovery "$output" "MATCH ${remaining%/*} / PLAYER ${remaining##*/P} WAITING FOR TCP REPLY"
     stop_demo "$output"
+    grep -qE "${red}$first ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
+    grep -qE "${red}$second ${sidebar_number} *[1-9][0-9]* +[0-9]+${red} WAIT" "$output"
     grep -qF '4 VERSUS MATCHES' "$output"
     for match in 1 2 3 4; do
         grep -qF $'\e[1;38;5;159m'"M0$match"$'\e[0m' "$output"
