@@ -201,7 +201,10 @@ l_sinline LUA_ARM_INLINE void luaX_leavebounded (lua_State *L) {
 /* A full gate joins this claim before touching the stack. A C frame
 ** whose roots have been published can rearrange them and read strong
 ** fields. Lua register shadows can still require a read barrier. */
-l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requests) {
+/* Keep the request mask visible at the control-word check. A caller that
+** excludes marking cannot need the snapshot check below. */
+l_sinline __attribute__((always_inline)) int luaX_boundedstackready (
+    lua_State *L, unsigned requests) {
   if (l_likely((__atomic_load_n(&L->stack_gate.word, __ATOMIC_SEQ_CST) &
                 ~LUA_GATE_OFFER_MASK) == 0)) {
     uint64_t control = luaW_control(&G(L)->world);
@@ -215,8 +218,8 @@ l_sinline LUA_ARM_INLINE int luaX_boundedstackready (lua_State *L, unsigned requ
   return 0;
 }
 
-l_sinline LUA_ARM_INLINE int luaX_boundedready (lua_State *L, unsigned requests,
-                                                LuaNativeState *previous) {
+l_sinline __attribute__((always_inline)) int luaX_boundedready (
+    lua_State *L, unsigned requests, LuaNativeState *previous) {
   void *carrier;
   if (!luaX_boundedstackready(L, requests)) return 0;
   /* If the ordinary claim preceded publication the full installer must
@@ -317,7 +320,8 @@ l_sinline __attribute__((always_inline)) int luaX_trysharedticket (
   return 0;
 }
 
-l_sinline int luaX_trysharedaccess (lua_State *L, unsigned requests) {
+l_sinline __attribute__((always_inline)) int luaX_trysharedaccess (
+    lua_State *L, unsigned requests) {
   return luaX_trysharedticket(L, requests, 0);
 }
 
@@ -424,7 +428,9 @@ l_sinline void luaX_valueleave (lua_State *L, uintptr_t owner) {
   else if (owner != 0) luaX_valueleaveslow(L, owner);
 }
 
-l_sinline LUA_ARM_INLINE void luaX_leaveboundedvalue (lua_State *L, uintptr_t owner) {
+/* A known bounded owner needs only the matching release store. */
+l_sinline __attribute__((always_inline)) void luaX_leaveboundedvalue (
+    lua_State *L, uintptr_t owner) {
   if (owner == LUA_VALUE_NATIVE)
     __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
   else if (l_likely(owner == LUA_VALUE_BOUNDED)) luaX_leavebounded(L);

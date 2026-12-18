@@ -1039,7 +1039,7 @@ static __attribute__((noinline)) const char *pushlstringlocked (
 /* Consume the existing stack claim on a cache miss. Cache hits need no
 ** storage epoch. A borrowed string becomes a stack root before withdrawal. */
 static __attribute__((noinline)) const char *pushinterned (
-    lua_State *L, const char *s, size_t len, int cstring, int replacebuffer) {
+    lua_State *L, const char *s, size_t len, int replacebuffer) {
   TString *ts;
   const char *result = NULL;
   if (!luaX_retainstorage(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
@@ -1047,7 +1047,7 @@ static __attribute__((noinline)) const char *pushinterned (
     luaX_leavebounded(L);
     return NULL;
   }
-  ts = luaS_borrowshort(L, s, len, cstring);
+  ts = luaS_borrowshort(L, s, len, 0);
   if (ts != NULL) {
     if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
     setsvalue2s(L, L->top.p - replacebuffer, ts);
@@ -1097,7 +1097,7 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       return s;
     }
     if (len <= LUAI_MAXSHORTLEN) {
-      const char *found = pushinterned(L, s, len, 0, replacebuffer);
+      const char *found = pushinterned(L, s, len, replacebuffer);
       if (found != NULL) return found;
     }
     else luaX_leavebounded(L);
@@ -1131,19 +1131,18 @@ LUA_API const char *lua_pushexternalstring (lua_State *L,
 
 
 LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
-  if (s != NULL &&
-      !(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
-        ~LUA_GATE_OFFER_MASK) && luaX_tryobserve(L, LUA_MARK_ACTIVE)) {
-    TString *ts = luaS_trycachedcstring(L, s);
+  /* One ticket covers the weak cache and a possible intern-table probe.
+  ** Root a hit before releasing it, including a string revived in sweep. */
+  if (s != NULL && luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                          LUA_WORLD_ARM_TRACE)) {
+    TString *ts = luaS_borrowcstring(L, s);
     if (ts != NULL) {
       setsvalue2s(L, L->top.p, ts);
       api_incr_top(L);
       s = getstr(ts);
-      luaX_leavebounded(L);
-      return s;
     }
-    const char *found = pushinterned(L, s, 0, 1, 0);
-    if (found != NULL) return found;
+    luaX_leavesharedread(L);
+    if (ts != NULL) return s;
   }
   lua_lock(L);
   if (s == NULL)
