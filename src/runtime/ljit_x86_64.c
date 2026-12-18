@@ -1141,6 +1141,12 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         charge(&e);
         jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
         continue;
+      case OP_CLOSURE:
+        emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+        immediate(&e, 6, cast(uintptr_t, p->p[GETARG_Bx(ins)]));
+        argument(&e, 2, a);
+        call(&e, cast(uintptr_t, luaV_loopclosure), 1);
+        break;
       case OP_UNM:
         negate(&e, a, b);
         break;

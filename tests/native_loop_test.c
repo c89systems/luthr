@@ -326,6 +326,24 @@ static void check_integer_trace(lua_State *L) {
   require(G(L)->native_loop_bytes == 0);
 }
 
+static void check_closure_loop(lua_State *L) {
+  require(luaL_dostring(L, "return function(n) local f, s = nil, 0 "
+                           "for i=1,n do f=function() return 7 end s=s+i end "
+                           "return s+f() end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, -1);
+  require(closure && closure->p->sizeloops == 1);
+  for (int i = 0; i < 2; ++i) {
+    lua_pushvalue(L, -1);
+    lua_pushinteger(L, 512);
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    require(lua_tointeger(L, -1) == 131335);
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  require((closure->p->loops[0].codesize != 0) == !deny_execute);
+  lua_pop(L, 1);
+}
+
 static void check_serial(lua_State *L) {
   const Proto *proto = load_loop(L);
   run(L, 700);
@@ -3012,6 +3030,7 @@ int main(int argc, char **argv) {
   } else {
     check_serial(L);
     check_integer_trace(L);
+    check_closure_loop(L);
   }
   lua_close(L);
   return 0;

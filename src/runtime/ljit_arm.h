@@ -8,7 +8,12 @@ static int nativecallready (const LuaLoopFrame *frame) {
          !luaTK_hasstops(L) && !luaC_tracing(L);
 }
 
-#include "ljit_arm_read.h"
+static void readcall (Emitter *e, uintptr_t target) {
+  call(e, target);
+  compare(e, 0, 0);
+  branch(e, EQ, EXIT_LABEL);
+}
+
 #include "ljit_arm_batch.h"
 
 /* In ARM traces the live stack slots themselves are the exit map.
@@ -37,7 +42,7 @@ static void arithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) 
       compare(e, TAGREG, LUA_VNUMINT);
       right = jump(e, NE);
     }
-    integerarithmetic(e, p, ins, op);
+    integerarithmetic(e, p, ins, op, 1);
     done = jump(e, ALWAYS);
     if (!linkbranch(e, left, e->count) ||
         (registers && !linkbranch(e, right, e->count))) return;
@@ -136,7 +141,7 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
       ++*at;
       break;
     case OP_IDIVK: case OP_MODK:
-      integerarithmetic(e, p, ins, op);
+      integerarithmetic(e, p, ins, op, 0);
       ++*at;
       break;
     case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET:
@@ -153,6 +158,8 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
   charge(e);
   return 1;
 }
+
+#include "ljit_arm_read.h"
 
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
@@ -248,7 +255,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
       case OP_LOADI: case OP_MOVE: moveorload(e, p, ins, op); break;
       case OP_GETUPVAL: captureload(e, a, b); break;
       case OP_UNM: negate(e, a, b); break;
-      default: integerarithmetic(e, p, ins, op); break;
+      default: integerarithmetic(e, p, ins, op, 0); break;
     }
     charge(e);
   }

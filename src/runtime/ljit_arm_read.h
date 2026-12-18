@@ -16,14 +16,8 @@ static int scanliteral (lua_State *L, TValue *dst, const TValue *receiver,
   return scanindex(L, dst, receiver, &key, hint);
 }
 
-static void readcall (Emitter *e, uintptr_t target) {
-  call(e, target);
-  compare(e, 0, 0);
-  branch(e, EQ, EXIT_LABEL);
-}
-
 static int emitread (const Proto *p, const LuaLoopSite *site,
-                                        unsigned char *code, size_t capacity) {
+                     unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;
   unsigned fields = 0, pc;
@@ -44,18 +38,6 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       branch(&e, LS, EXIT_LABEL);
     }
     switch (op) {
-      case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
-        moveorload(&e, p, ins, op);
-        break;
-      case OP_LOADFALSE: case OP_LOADTRUE:
-        tag(&e, a, op == OP_LOADFALSE ? LUA_VFALSE : LUA_VTRUE);
-        break;
-      case OP_GETUPVAL:
-        captureload(&e, a, GETARG_B(ins));
-        break;
-      case OP_GETTABUP:
-        capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
-        break;
       case OP_GETFIELD: case OP_GETTABLE: case OP_GETI: {
         unsigned b = GETARG_B(ins), c = GETARG_C(ins);
         move(&e, 0, THREAD);
@@ -75,11 +57,9 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
         }
         break;
       }
-      case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
-      case OP_ADDK: case OP_SUBK: case OP_MULK:
       case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
       case OP_BANDK: case OP_BORK: case OP_BXORK: case OP_IDIVK:
-        integerarithmetic(&e, p, ins, op);
+        integerarithmetic(&e, p, ins, op, 0);
         pc++;  /* skip the metamethod instruction */
         break;
       case OP_EQ: case OP_LT: case OP_LE: {
@@ -93,16 +73,15 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
                cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
         continue;
       }
-      case OP_JMP:
-        charge(&e);
-        branch(&e, ALWAYS, cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins)));
-        continue;
       case OP_FORLOOP:
         loopedge(&e, a, site->words);
         continue;
-      default:
-        /* An unsupported instruction can be on a skipped forward edge. */
+      case OP_CALL:
+        /* A cold edge may call out. Drop all hints before the call. */
         branch(&e, ALWAYS, EXIT_LABEL);
+        continue;
+      default:
+        if (!basic(&e, p, body, &pc)) return 0;
         continue;
     }
     charge(&e);

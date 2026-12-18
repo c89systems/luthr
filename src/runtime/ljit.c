@@ -259,14 +259,12 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
         break;
-#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
       case OP_CLOSURE: {
         int child = GETARG_Bx(ins);
         readonly = 0;
         if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return -1;
         break;
       }
-#endif
       case OP_MOVE: case OP_UNM:
         if (GETARG_B(ins) >= p->maxstacksize) return -1;
         computes |= op == OP_UNM;

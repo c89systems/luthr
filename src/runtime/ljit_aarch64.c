@@ -210,9 +210,10 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
     if (!linkbranch(e, misses[--count], e->count)) return;
 }
 
-static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
+static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins,
+                               OpCode op, int checked) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
-  guardtag(e, b, LUA_VNUMINT);
+  if (!checked) guardtag(e, b, LUA_VNUMINT);
   loadvalue(e, 10, b);
   if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
   else {
@@ -227,7 +228,7 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
       immediate(e, 11, l_castS2U(ivalue(constant)));
     }
     else {
-      guardtag(e, c, LUA_VNUMINT);
+      if (!checked) guardtag(e, c, LUA_VNUMINT);
       loadvalue(e, 11, c);
     }
     if (op == OP_SUB || op == OP_SUBK)

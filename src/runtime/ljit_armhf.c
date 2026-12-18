@@ -160,9 +160,10 @@ static void addpair (Emitter *e) {
   emit(e, 0xe0a11003);  /* adc r1,r1,r3 */
 }
 
-static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
+static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins,
+                               OpCode op, int checked) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
-  guardtag(e, b, LUA_VNUMINT);
+  if (!checked) guardtag(e, b, LUA_VNUMINT);
   loadvalue(e, 0, b);
   if (op == OP_ADDI) pair(e, 2, l_castS2U(GETARG_sC(ins)));
   else {
@@ -174,7 +175,7 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
       pair(e, 2, l_castS2U(ivalue(value)));
     }
     else {
-      guardtag(e, c, LUA_VNUMINT);
+      if (!checked) guardtag(e, c, LUA_VNUMINT);
       loadvalue(e, 2, c);
     }
   }

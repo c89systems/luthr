@@ -155,6 +155,16 @@ typedef struct {
 } Case;
 
 static const Case cases[] = {
+    {"closure",
+     "return function(n) local f,s=nil,0 for i=1,n do "
+     "f=function() return 7 end s=s+i end return s+f() end",
+     0},
+    {"mixed read",
+     "return function(n) local row={x=1.5} local sum,one=0.0,1 "
+     "for i=1,n do local v=(i & 7)%3 "
+     "local sign=(v==one and -v or v) "
+     "sum=sum+row.x*sign end return sum end",
+     0},
     {"integer",
      "return function(n) local s=0 for i=1,n do s=s+i end return s end", 0},
     {"float",
@@ -219,6 +229,8 @@ static LuaLoopSite *loadcase(lua_State *L, const Case *test, int reference,
   if (test->callback) {
     site->captureadds = luaJ_portableincrements(p);
     site->entry = (uintptr_t)luaJ_portablecall;
+  } else if (site->flags == LUA_LOOP_READ) {
+    site->entry = (uintptr_t)luaJ_readloop;
   } else if (site->flags && !(site->flags & ~LUA_LOOP_NUMERIC)) {
 #if LUA_PORTABLE_FLOAT_PLAN
     luaX_lockstate(L);

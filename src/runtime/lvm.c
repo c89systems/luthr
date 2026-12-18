@@ -979,7 +979,7 @@ static LUA_ARM_FORCE_INLINE LClosure *cachedclosure (lua_State *L, Proto *p) {
   }
   return NULL;
 }
-#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+
 luaAT_entry(, int, luaV_loopclosure,
             (lua_State *L, Proto *p, StkId dst), (L, p, dst)) {
   LClosure *closure = cachedclosure(L, p);
@@ -987,7 +987,7 @@ luaAT_entry(, int, luaV_loopclosure,
   setclLvalue2s(L, dst, closure);
   return 1;
 }
-#endif
+
 /* Allocate a closure and initialize its captures. */
 static void pushclosure (lua_State *L, Proto *p, LClosure *enclosing, StkId base,
                          StkId ra) {
