@@ -178,9 +178,15 @@ runtime's managed ownership protocol. Explicit carrier pins let binding authors
 keep create/use/close operations on the required thread; they do not make a
 foreign library reentrant.
 
-Foreign callbacks are registered with bounded entry capacity. Revoke a
-registration to prevent new calls, obtain provider acknowledgment, then free it
-after entered calls retire. The invoke function marshals and calls through Lua
+Foreign callbacks are registered with bounded entry capacity. Revoke the
+registration, then obtain provider acknowledgment that no further caller
+can start using the handle. This includes providers holding a copy of the
+handle who have yet to enter the API. Acknowledge only after synchronizing
+with those providers. Joining the provider threads is one way to do this.
+`luthr_lua_callback_free()` returns `BUSY` while a caller is attempting
+admission, executing or cleaning up. Retry after those calls return.
+
+The invoke function marshals and calls through Lua
 inside a protected boundary and cannot yield across the provider boundary.
 Calls return `BUSY` when an entry limit is exhausted and `ERR_CLOSED` when
 admission is closed. Nested callbacks on the same carrier share the current

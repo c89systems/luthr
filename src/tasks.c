@@ -35,7 +35,15 @@ struct luthr_lua_task {
   luthr_lua_scheduler *scheduler;
   int collected;
 };
+/* Fixed spacing keeps the first registration access independent of any
+ * registration metadata. More than 16 providers can share the counters. */
+enum { CALLBACK_STRIPES = 16 };
+struct callback_stripe {
+  unsigned count;
+  char padding[64 - sizeof(unsigned)];
+};
 struct luthr_lua_callback {
+  struct callback_stripe entries[CALLBACK_STRIPES];
   LuaCallback callback;
   luthr_lua_scheduler *scheduler;
   luthr_lua_task_options options;
@@ -810,6 +818,16 @@ static void invoke_callback(lua_State *L, void *context) {
   struct callback_call *call = context;
   call->invoke((luthr_lua_state *)L, call->context);
 }
+/* Spread writes from persistent providers. The index is only a locality
+ * hint. Collisions and nested calls share the same atomic count. */
+static unsigned callback_stripe(void) {
+  static unsigned next;
+  static __thread unsigned stripe;
+  if (!stripe)
+    stripe =
+        __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % CALLBACK_STRIPES + 1;
+  return stripe - 1;
+}
 luthr_lua_runtime_status
 luthr_lua_callback_call(luthr_lua_callback *callback,
                         luthr_lua_callback_invoke_fn invoke, void *context,
@@ -817,12 +835,18 @@ luthr_lua_callback_call(luthr_lua_callback *callback,
   LuaCallbackOutcome outcome = {0};
   struct callback_call call = {invoke, context};
   luthr_lua_scheduler *scheduler;
+  unsigned *entered;
   int status;
   if (callback == NULL || invoke == NULL || (error_size != 0 && error == NULL))
     return LUTHR_LUA_RUNTIME_ERR_ARG;
+  /* Protect admission itself, before reading the registration. A provider
+   * probing for a free stack has neither a lease nor a growth reservation. */
+  entered = &callback->entries[callback_stripe()].count;
+  __atomic_fetch_add(entered, 1, __ATOMIC_ACQ_REL);
   scheduler = callback->scheduler;
   status = luaSC_callback(&scheduler->engine, &callback->callback,
                           invoke_callback, &call, error, error_size, &outcome);
+  __atomic_fetch_sub(entered, 1, __ATOMIC_RELEASE);
   if (status < 0)
     return status == LUA_CB_REVOKED    ? LUTHR_LUA_RUNTIME_ERR_CLOSED
            : status == LUA_CB_CAPACITY ? LUTHR_LUA_RUNTIME_BUSY
@@ -849,9 +873,13 @@ luthr_lua_runtime_status luthr_lua_callback_free(luthr_lua_callback *callback) {
   int status;
   if (callback == NULL)
     return LUTHR_LUA_RUNTIME_OK;
+  /* The provider has stopped new entries. Each earlier call stays in
+   * one stripe through its last access, including rejected admissions. */
+  for (unsigned i = 0; i < CALLBACK_STRIPES; ++i)
+    if (__atomic_load_n(&callback->entries[i].count, __ATOMIC_ACQUIRE) != 0)
+      return LUTHR_LUA_RUNTIME_BUSY;
   if (luaQ_current() != NULL)
-    return luaCB_busy(&callback->callback) ? LUTHR_LUA_RUNTIME_BUSY
-                                           : LUTHR_LUA_RUNTIME_ERR_ARG;
+    return LUTHR_LUA_RUNTIME_ERR_ARG;
   scheduler = callback->scheduler;
   status = luaCB_destroy(scheduler->host, &callback->callback);
   if (status != LUA_OK)

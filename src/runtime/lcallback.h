@@ -85,7 +85,6 @@ l_sinline int luaCB_call (LuaCallback *callback, LuaExecution *execution,
   return status;
 }
 LUAI_FUNC void luaCB_revoke (LuaCallback *callback);
-LUAI_FUNC int luaCB_busy (LuaCallback *callback);
 /* Call only after the provider has acknowledged that no future entry can start.
 ** An admitted call returns PENDING without waiting or dropping roots. */
 LUAI_FUNC int luaCB_destroy (lua_State *L, LuaCallback *callback);

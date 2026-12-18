@@ -217,8 +217,9 @@ luthr_lua_runtime_status luthr_lua_callback_call(luthr_lua_callback *,
 /* Prevent new callback admission while previously entered calls retire. */
 luthr_lua_runtime_status luthr_lua_callback_revoke(luthr_lua_callback *);
 
-/* Free a revoked registration after the provider acknowledges revocation.
- * BUSY leaves the registration live until entered calls retire. */
+/* Free a revoked registration after the provider acknowledges that no
+ * further caller can start using it. BUSY leaves it live while a call is
+ * attempting admission, running or cleaning up. Retry after it returns. */
 luthr_lua_runtime_status luthr_lua_callback_free(luthr_lua_callback *);
 
 /* Binding-author resource scopes. Create the pin before the native resource,

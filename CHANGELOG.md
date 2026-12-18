@@ -133,6 +133,8 @@
 
 ### Fixed
 
+- Callback registrations stay live while a provider is attempting admission,
+  including the interval before it acquires a coroutine stack.
 - Compiled loops now pass the correct boolean to C callbacks when a Lua
   comparison evaluates to false.
 - Automatic parallelism counts available logical CPUs, including SMT

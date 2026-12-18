@@ -402,7 +402,7 @@ void luaCB_revoke (LuaCallback *callback) {
   __atomic_fetch_or(&callback->admission, CALLBACK_CLOSED, __ATOMIC_SEQ_CST);
 }
 
-int luaCB_busy (LuaCallback *callback) {
+static int busy (LuaCallback *callback) {
   LuaCallbackSlot *slot;
   uint64_t admission = __atomic_load_n(&callback->admission, __ATOMIC_ACQUIRE);
   unsigned extra = 0;
@@ -418,7 +418,7 @@ int luaCB_destroy (lua_State *L, LuaCallback *callback) {
   LuaCallbackSlot *slot;
   LuaObjectScope access;
   uint64_t admission = __atomic_load_n(&callback->admission, __ATOMIC_ACQUIRE);
-  if (luaCB_busy(callback)) return LUA_CB_PENDING;
+  if (busy(callback)) return LUA_CB_PENDING;
   if (!(admission & CALLBACK_CLOSED) || callback->global != G(L))
     return LUA_CB_INVALID;
   callback->global = NULL;

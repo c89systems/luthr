@@ -37,8 +37,11 @@ luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
 if(NOT APPLE)
-  target_compile_definitions(public_tasks_test PRIVATE LUTHR_TEST_DRAIN_READ)
-  target_link_options(public_tasks_test PRIVATE -Wl,--wrap=read)
+  target_compile_definitions(public_tasks_test PRIVATE LUTHR_TEST_DRAIN_READ LUTHR_TEST_CALLBACK_ENTRY)
+  target_link_options(public_tasks_test PRIVATE -Wl,--wrap=read -Wl,--wrap=luaCB_enter)
+  add_test(NAME public_tasks_callback_retirement COMMAND public_tasks_test callback_retirement)
+  set_tests_properties(public_tasks_callback_retirement PROPERTIES
+    LABELS "smoke;unit;runtime;parallel;memcheck" TIMEOUT 20)
 endif()
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown

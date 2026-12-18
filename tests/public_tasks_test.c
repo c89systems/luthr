@@ -847,6 +847,57 @@ static void *provider(void *data) {
                                          sizeof(call->error));
   return NULL;
 }
+
+#ifdef LUTHR_TEST_CALLBACK_ENTRY
+/* Hold a provider after the scheduler has validated the registration but
+ * before the provider has a stack lease or a growth reservation. */
+struct LuaCallback;
+struct LuaExecution;
+struct LuaCallbackEntry;
+static int pause_entry;
+int __real_luaCB_enter(struct LuaCallback *, struct LuaExecution *,
+                       struct LuaCallbackEntry *);
+int __wrap_luaCB_enter(struct LuaCallback *callback,
+                       struct LuaExecution *current,
+                       struct LuaCallbackEntry *entry) {
+  if (pause_entry) {
+    lock(active);
+    active->entered++;
+    signal_change(active);
+    while (!active->release)
+      change(active);
+    unlock(active);
+  }
+  return __real_luaCB_enter(callback, current, entry);
+}
+
+static void callback_retirement(struct fixture *f) {
+  struct invocation call;
+  pthread_t thread;
+  init(f, 0);
+  require(luthr_lua_l_loadstring(f->state, "return 42") == LUTHR_LUA_OK);
+  require(luthr_lua_callback_new(f->scheduler, f->state, 2, NULL,
+                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_pop(f->state, 1);
+  memset(&call, 0, sizeof(call));
+  call.fixture = f;
+  /* Retire one provider before a different thread starts admission. */
+  provider(&call);
+  require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
+  call.value = 0;
+  pause_entry = 1;
+  require(pthread_create(&thread, NULL, provider, &call) == 0);
+  entered(f);
+  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_BUSY);
+  release_block(f);
+  require(pthread_join(thread, NULL) == 0);
+  require(call.status == LUTHR_LUA_RUNTIME_ERR_CLOSED && call.value == 0);
+  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  finish(f);
+}
+#endif
+
 static int recurse(luthr_lua_state *L) {
   struct invocation call;
   memset(&call, 0, sizeof(call));
@@ -1664,6 +1715,10 @@ int main(int argc, char **argv) {
     scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)
     callbacks(f, 0);
+#ifdef LUTHR_TEST_CALLBACK_ENTRY
+  else if (strcmp(argv[1], "callback_retirement") == 0)
+    callback_retirement(f);
+#endif
   else if (strcmp(argv[1], "callback_budget") == 0)
     callbacks(f, 1);
   else if (strcmp(argv[1], "callback_default_budget") == 0)

@@ -314,9 +314,15 @@ before scheduler admission. A private builder stack and its FIFO stack gate
 protect initialization without borrowing any host's active stack. Failed
 growth returns its reservation. At capacity, repeated scans of lease
 generations detect exchanges during the scan. A full registration returns
-`BUSY`. Revocation closes growth and new leases. After provider acknowledgment,
-free checks both unpublished reservations and active leases before dropping
-the registration's GC roots.
+`BUSY`. Revocation closes growth and new leases.
+
+The SDK protects the registration before reading its scheduler or probing
+for a lease. Each call increments one of 16 counters spaced 64 bytes apart
+and decrements that same counter after its last access. A thread-local
+index distributes writes across providers. Sharing a counter is safe and
+does not limit concurrency. After [provider acknowledgment](embedding-policy.md),
+free checks all counters, unpublished reservations and active leases before
+dropping the registration's GC roots.
 
 One atomic word records whether the scheduler accepts callbacks and how many
 outer entries it has admitted. Nested calls retain the outer task. Each
