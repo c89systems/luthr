@@ -278,6 +278,45 @@ static void checkcase(lua_State *L, const Case *test, int timed, int denied) {
   require(G(L)->native_loop_bytes == 0);
 }
 
+/* Check the poll boundary, wrapped counters, long steps, and rebinding
+ * of an indexed operand against the same code under a count hook. */
+static void boundaries(lua_State *L) {
+  const char *checks =
+      "local function run(first,limit,step,s) "
+      " for i=first,limit,step do s=s+i*7-3 end return s end "
+      "local function fraction(first,limit,step,s) "
+      " for i=first,limit,step do s=s+i*0.25-1.0 end return s end "
+      "local function compare(f,a,b,d,v) "
+      " local x=f(a,b,d,v) "
+      " debug.sethook(function() end,'',19) "
+      " local y=f(a,b,d,v) debug.sethook() "
+      " assert(x==y and math.type(x)==math.type(y)) end "
+      "for _,n in ipairs{513,3,4,127,128,129,255,256,257,16385} do "
+      " compare(run,n,1,-1,math.maxinteger) "
+      " compare(run,math.mininteger,math.mininteger+n,1,1) "
+      " compare(fraction,0,n,1,-0.5) "
+      " compare(fraction,0x7ffffff0,0x7ffffff0+n,1,0.0) "
+      " compare(fraction,-0x80000000,-0x80000000-n,-1,0.0) "
+      " compare(fraction,0,n<<34,1<<34,0.0) "
+      "end "
+      "local function update(t,k,n) "
+      " for i=1,n do t[k]=t[k]+i end return t[k] end "
+      "local t={1,2} "
+      "assert(update(t,1,512)==131329 and update(t,2,512)==131330) "
+      "assert(update({x=3},'x',512)==131331) "
+      "local writes=0 "
+      "local proxy=setmetatable({},{__index=function() return 1 end,"
+      " __newindex=function(_,k,v) writes=writes+1 assert(v==writes+1) end}) "
+      "assert(update(proxy,1,512)==1 and writes==512) "
+      "local k=1 local r={1,1} "
+      "for i=1,512 do r[k]=r[k]+i k=3-k end "
+      "assert(r[1]==65537 and r[2]==65793)";
+  if (luaL_dostring(L, checks) != LUA_OK) {
+    fprintf(stderr, "%s\n", lua_tostring(L, -1));
+    abort();
+  }
+}
+
 int main(int argc, char **argv) {
   int timed = argc == 2 && !strcmp(argv[1], "--measure");
   int denied = argc == 2 && !strcmp(argv[1], "--deny");
@@ -318,6 +357,7 @@ int main(int argc, char **argv) {
   require(G(L)->native_loop_bytes == 0);
   for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
     checkcase(L, &cases[i], timed, denied);
+  boundaries(L);
   lua_close(L);
   return 0;
 }

@@ -9,6 +9,7 @@ static int nativecallready (const LuaLoopFrame *frame) {
 }
 
 #include "ljit_arm_read.h"
+#include "ljit_arm_batch.h"
 
 /* In ARM traces the live stack slots themselves are the exit map.
 ** The verifier tracks up to eight distinct destinations, as on x86. */
@@ -541,7 +542,14 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   if (site->flags == LUA_LOOP_WHILE) {
     if (!emittrace(&e, p, site)) return 0;
   }
-  else if (!emitfor(&e, p, site, plan)) return 0;
+  else {
+    Batch b = {0};
+    if (planbatch(&b, p, p->code + site->pc, site->words)) {
+      if (b.integer) batchversion(&e, &b, site->words, 0);
+      if (b.floating) batchversion(&e, &b, site->words, 1);
+    }
+    if (!emitfor(&e, p, site, plan)) return 0;
+  }
   e.labels[EXIT_LABEL] = e.count;
   if (plan.stores) {
     move(&e, 0, THREAD);

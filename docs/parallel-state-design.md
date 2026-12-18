@@ -550,6 +550,15 @@ compilation or denied executable mapping selects an available portable
 executor or ordinary VM dispatch. On ARM, private capture increments and
 eligible callback traces can also use bounded shortcuts.
 
+For straight-line arithmetic the ARM backends can keep six Lua registers
+and the loop index in machine registers for up to 128 iterations. The
+executor reserves the whole batch against the current poll budget.
+It validates input types and can retain one existing private integer
+field or array cell when the receiver and key remain unchanged. No call,
+allocation or safepoint separates the first update and the final stores.
+A failed entry guard selects the general compiled loop. ARMhf checks that
+an index fits signed 32-bit conversion throughout a floating-point batch.
+
 Read-only numeric `for` loops can combine field and array lookups with
 integer comparisons, bitwise operations and floor division. The emitters
 and the portable executor reserve enough polling budget for
