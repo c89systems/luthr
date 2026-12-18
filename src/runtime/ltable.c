@@ -154,6 +154,7 @@ l_sinline unsigned hashint (unsigned size, lua_Integer i, int partitioned) {
     return foldint(bits, size);
   }
   if (i < 0) return foldint(ui, size);
+  if (size <= 2) return 0;  /* hashmod divides by one */
   if (ui <= cast_uint(INT_MAX)) return hashmod(size, cast_uint(ui));
   return cast_uint(hashmod(size, ui));
 }
@@ -901,7 +902,7 @@ static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
 ** comparison ensures that the shift in the second one does not
 ** overflow.
 */
-static Node *initnodes (char *storage, int lsize, int flags) {
+l_sinline Node *initnodes (char *storage, int lsize, int flags) {
   Node *base;
   if (lsize < 0) {  /* no elements to hash part? */
     base = cast(Node *, &luaH_dummynode);
@@ -5580,7 +5581,10 @@ static int firstnativekey (Table *t, const TValue *key, TValue *value) {
   }
   else {
     Node *nodes = initnodes(storage, 1, 0);
-    fillnode(mainpositionTV(nodes, key), key, value);
+    /* A native store supplies only integer and short string keys. */
+    unsigned slot = ttisinteger(key) ? hashint(2, ivalue(key), 0)
+                                     : lmod(tsvalue(key)->hash, 2);
+    fillnode(nodes + slot, key, value);
     __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
   }
   __atomic_store_n(&t->sequence, LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);

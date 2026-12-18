@@ -281,12 +281,47 @@ static void shared_length(lua_State *state, int generational) {
   require(lua_rawlen(reader.state, 1) == 0);
 }
 
+static void first_native_keys(lua_State *state) {
+  const lua_Integer keys[] = {0, -1, LUA_MININTEGER, LUA_MAXINTEGER};
+  for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+    for (int first = 0; first < 2; ++first) {
+      lua_newtable(state);
+      for (int j = 0; j < 2; ++j) {
+        if (j == first) {
+          lua_pushinteger(state, 17);
+          lua_rawseti(state, -2, keys[i]);
+        } else {
+          lua_pushliteral(state, "key");
+          lua_pushinteger(state, 23);
+          lua_rawset(state, -3);
+        }
+      }
+      for (int pass = 0; pass < 2; ++pass) {
+        require(lua_rawgeti(state, -1, keys[i]) == LUA_TNUMBER);
+        require(lua_tointeger(state, -1) == 17);
+        lua_pop(state, 1);
+        require(lua_getfield(state, -1, "key") == LUA_TNUMBER);
+        require(lua_tointeger(state, -1) == 23);
+        lua_pop(state, 1);
+        if (!pass) {
+          for (int k = 1; k <= 32; ++k) {
+            lua_pushinteger(state, k);
+            lua_rawseti(state, -2, k);
+          }
+        }
+      }
+      lua_pop(state, 1);
+    }
+  }
+}
+
 static void fast(lua_State *state) {
   Table *table;
   TValue key, value, result;
   TString *name;
   uint64_t sequence;
   unsigned i;
+  first_native_keys(state);
   lua_newtable(state);
   lua_pushinteger(state, 42);
   lua_rawseti(state, 1, 1);
@@ -690,10 +725,66 @@ static void index_miss(lua_State *state) {
   finished_index = NULL;
 }
 
+static int yield_index(lua_State *state) {
+  require(lua_gettop(state) == 2 && lua_istable(state, 1));
+  require(lua_checkstack(state, 2048));
+  return lua_yield(state, 1);
+}
+
+static int resumed_method(lua_State *state) {
+  require(lua_gettop(state) == 1 && lua_istable(state, 1));
+  require(lua_rawgeti(state, 1, 0) == LUA_TNUMBER);
+  return 1;
+}
+
+static int new_method(lua_State *state) {
+  require(lua_gettop(state) == 1 && lua_istable(state, 1));
+  lua_pushinteger(state, 99);
+  return 1;
+}
+
+static void suspended_index(lua_State *state) {
+  lua_State *children[2];
+  int results;
+  lua_newtable(state);
+  lua_pushcfunction(state, yield_index);
+  lua_setfield(state, 1, "__index");
+  for (int i = 0; i < 2; ++i) {
+    lua_State *child = children[i] = lua_newthread(state);
+    require(luaL_loadstring(child, "local t=...; local function call(x) "
+                                   "return x:answer() end; "
+                                   "return call(t), call(t)") == LUA_OK);
+    lua_newtable(child);
+    lua_pushinteger(child, 40 + i);
+    lua_rawseti(child, -2, 0);
+    lua_pushvalue(state, 1);
+    lua_xmove(state, child, 1);
+    require(lua_setmetatable(child, -2));
+    require(lua_resume(child, NULL, 1, &results) == LUA_YIELD && results == 1);
+    require(strcmp(luaL_checkstring(child, -1), "answer") == 0);
+    lua_pop(child, 1);
+  }
+  /* Resume in reverse order. Only the next SELF sees the new binding. */
+  lua_newtable(state);
+  lua_pushcfunction(state, new_method);
+  lua_setfield(state, -2, "answer");
+  lua_setfield(state, 1, "__index");
+  lua_gc(state, LUA_GCCOLLECT);
+  for (int i = 1; i >= 0; --i) {
+    lua_State *child = children[i];
+    lua_pushcfunction(child, resumed_method);
+    require(lua_resume(child, NULL, 1, &results) == LUA_OK && results == 2);
+    require(lua_tointeger(child, -2) == 40 + i);
+    require(lua_tointeger(child, -1) == 99);
+  }
+  lua_settop(state, 0);
+}
+
 static void private_inherited_read(lua_State *state) {
   lua_State *writer;
   Table *receiver, *metatable;
   uint64_t receiver_version, metatable_version;
+  suspended_index(state);
   lua_gc(state, LUA_GCSTOP);
   lua_newtable(state);
   lua_newtable(state);

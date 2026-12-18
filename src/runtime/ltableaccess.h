@@ -153,9 +153,13 @@ l_sinline int luaH_readindex (lua_State *L, Table *mt, TValue *method) {
 
 /* A private receiver cannot gain a missing key or change metatables while
 ** we own its stack. */
+l_sinline int luaH_privateindex (lua_State *L, Table *table) {
+  return luaA_localtable(L, table) &&
+         !(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
+}
+
 l_sinline int luaH_indexmethod (lua_State *L, Table *table, TValue *method) {
-  if (!luaA_localtable(L, table) ||
-      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1)) return 0;
+  if (!luaH_privateindex(L, table)) return 0;
   if (table->metatable != NULL) return luaH_readindex(L, table->metatable, method);
   setnilvalue(method);
   return 1;

@@ -363,6 +363,29 @@ lu_byte luaV_finishget (lua_State *L, const TValue *t, TValue *key,
 static void __attribute__((noinline)) finishvmget (lua_State *L,
     const TValue *receiver, TValue *key, StkId result, unsigned upvalue,
     int retry) {
+  /* The raw miss is still valid for a private receiver. Probe the current
+  ** __index and at most one inherited field under the same admission.
+  ** Neither probe can park. Keep speculative values off the stack because
+  ** the destination can alias the receiver or key. */
+  if (!retry && ttistable(receiver) && ttisshrstring(key) &&
+      luaH_privateindex(L, hvalue(receiver)) && !luaC_tracing(L)) {
+    Table *mt = hvalue(receiver)->metatable;
+    TValue method, field;
+    if (mt != NULL &&
+        (luaH_privateindex(L, mt)
+          ? !tagisempty(luaH_localshort(mt, G(L)->tmname[TM_INDEX], &method))
+          : luaH_probeshort(G(L), mt, G(L)->tmname[TM_INDEX], &method))) {
+      if (ttisfunction(&method)) {
+        luaT_callTMres(L, &method, receiver, key, result);
+        return;
+      }
+      if (ttistable(&method) &&
+          luaH_probeshort(G(L), hvalue(&method), tsvalue(key), &field)) {
+        setobj2s(L, result, &field);
+        return;
+      }
+    }
+  }
   if (retry) {
     LuaNativeRoot object, index;
     ptrdiff_t offset = savestack(L, result);
