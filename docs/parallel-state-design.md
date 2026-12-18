@@ -545,8 +545,8 @@ one final reduction. Guarded execution returns to the interpreter when
 types, binding identity, or runtime admission require the general path.
 
 Read-only numeric `for` loops can combine field and array lookups with
-integer comparisons, bitwise operations and floor division. The x86_64
-Linux emitter and the portable executor reserve enough polling budget for
+integer comparisons, bitwise operations and floor division. The emitters
+and the portable executor reserve enough polling budget for
 one iteration and charge the instructions actually executed. They read
 the current binding and table contents at each lookup. Compact records
 validate their layout after sampling the field. Dense integer arrays
@@ -564,6 +564,22 @@ Changing the receiver, splitting a field into separate tag and payload
 updates, or moving the storage invalidates the corresponding fast path.
 The executor discards all hints on exit, including a return to the VM
 for a scheduler poll. No hint retains a Lua value across lookups.
+
+Linux AArch64, Linux ARMhf and Apple Silicon compile hot read loops.
+The ARM emitters share control flow and use the same validated table and
+capture readers as the portable executor. AArch64 uses signed division
+with a floor correction. ARMhf uses register pairs for 64-bit arithmetic
+and calls the runtime for division after guarding the divisor. A failed
+compilation or denied executable mapping selects the portable executor.
+
+On Apple Silicon the runtime shares one 2 MiB `MAP_JIT` region across
+states, with 128 slots. A write callback emits into a reserved slot, and
+the runtime invalidates the instruction cache before publishing its entry.
+The last freed slot releases the mapping. Hardened applications need
+[Apple's JIT entitlement](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
+to use native code. Hosts enforcing a JIT callback allowlist must load
+Luthr before the allowlist freezes. The host controls entitlements and
+the freeze point.
 
 On x86_64 Linux a conditional loop with a single integer path can keep
 up to eight destinations in machine registers. The compiler checks the

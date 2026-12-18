@@ -172,7 +172,7 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
 #undef LUA_CAPTURE_INLINE
 
 /* Preserve the original EQ for metamethods and long string comparisons. */
-static int comparevalues (const TValue *left, const TValue *right) {
+l_sinline int comparevalues (const TValue *left, const TValue *right) {
   if ((ttistable(left) && ttistable(right)) ||
       (ttisfulluserdata(left) && ttisfulluserdata(right)))
     return gcvalue(left) == gcvalue(right) ? 1 : -1;
@@ -185,7 +185,7 @@ static int comparevalues (const TValue *left, const TValue *right) {
   return luaV_rawequalobj(left, right);
 }
 
-static LUA_ARM_FORCE_INLINE int writecapture (lua_State *L, LClosure *closure,
+l_sinline LUA_ARM_INLINE int writecapture (lua_State *L, LClosure *closure,
                          const TValue *value, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
   uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);

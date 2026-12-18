@@ -385,6 +385,10 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       if ((site->flags & LUA_LOOP_NATIVE_CALLS) && native != luaJ_captureloop)
         __asm__ volatile ("isb" ::: "memory");
 #endif
+#if LUA_ARM_READ_JIT
+      if (site->flags == LUA_LOOP_READ && native != luaJ_readloop)
+        __asm__ volatile ("isb" ::: "memory");
+#endif
       resume = native(&frame);
 #if !defined(HARDSTACKTESTS)
       if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);

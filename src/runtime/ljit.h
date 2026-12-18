@@ -34,8 +34,13 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_AARCH64_NATIVE_LOOPS 0
 #endif
-/* ARM targets without the Linux AArch64 emitter execute the same guarded
-** calls in C. No executable mapping is needed on Apple Silicon. */
+/* ARM read loops use generated code independently of callback lowering.
+** The portable executor remains available when executable memory is denied. */
+#if LUA_PORTABLE_INTEGER_LOOPS && !defined(HARDSTACKTESTS) && !defined(__arm64e__)
+#define LUA_ARM_READ_JIT 1
+#else
+#define LUA_ARM_READ_JIT 0
+#endif
 #if LUA_PORTABLE_INTEGER_LOOPS && !LUA_AARCH64_NATIVE_LOOPS && !defined(HARDSTACKTESTS)
 #define LUA_PORTABLE_NATIVE_LOOPS 1
 #else
@@ -271,6 +276,13 @@ LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
 #endif
 LUAI_FUNC int luaJ_integertrace (const Proto *p, int start, int end);
+#if LUA_ARM_READ_JIT
+LUAI_FUNC int luaJ_emitread (const Proto *, const LuaLoopSite *, unsigned char *, size_t);
+#if defined(__APPLE__)
+LUAI_FUNC uintptr_t luaJ_publishread (const Proto *, LuaLoopSite *);
+LUAI_FUNC void luaJ_releaseread (void *);
+#endif
+#endif
 LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);
 LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,

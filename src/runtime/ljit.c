@@ -726,7 +726,8 @@ void luaJ_lower (lua_State *L, Proto *p) {
       .fallback = p->dispatch[start].opcode
     };
     if (!NATIVE_LOOPS && flags == LUA_LOOP_READ)
-      sites[count - 1].entry = cast(uintptr_t, luaJ_readloop);
+      sites[count - 1].entry = LUA_ARM_READ_JIT ? LUA_LOOP_COLD
+                                               : cast(uintptr_t, luaJ_readloop);
 #if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
     if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
 #if LUA_PORTABLE_FLOAT_PLAN
@@ -778,7 +779,7 @@ LuaLoopSite *luaJ_loopat (const Proto *p, int pc) {
 }
 
 
-#if NATIVE_CALLS
+#if NATIVE_CALLS || LUA_ARM_READ_JIT
 #if defined(__aarch64__) && defined(__linux__)
 static pthread_once_t sync_core_once = PTHREAD_ONCE_INIT;
 static int sync_core_supported;
@@ -798,6 +799,15 @@ static int synccompiledcode (void) {
 }
 #endif
 
+#if defined(__APPLE__)
+/* Apple JIT storage belongs to a bounded executable arena. It is
+** distinct from the allocator-backed portable numeric plans. */
+static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
+  UNUSED(L);
+  return site->flags == LUA_LOOP_READ ? luaJ_publishread(p, site)
+                                      : LUA_LOOP_UNAVAILABLE;
+}
+#else
 static int reservebytes (global_State *g, size_t bytes) {
   size_t capacity = __atomic_load_n(&g->native_loop_bytes, __ATOMIC_RELAXED);
   do {
@@ -807,6 +817,23 @@ static int reservebytes (global_State *g, size_t bytes) {
   return 1;
 }
 
+
+static int emitcode (const Proto *p, const LuaLoopSite *site,
+                     unsigned char *code, size_t codesize) {
+#if LUA_ARM_READ_JIT
+  if (site->flags == LUA_LOOP_READ)
+    return luaJ_emitread(p, site, code, codesize);
+#endif
+#if NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+  if (site != p->nativecall && !(site->flags & LUA_CALL_MANAGED))
+    return luaJ_emit(p, site, code, codesize);
+#endif
+#if NATIVE_CALLS
+  return luaJ_emitcall(p, code, codesize);
+#else
+  return 0;
+#endif
+}
 
 /* Only whole pages within the allocator's payload become executable. Both
 ** edge fragments, including any allocator metadata, stay writable. */
@@ -837,14 +864,7 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   if (allocation != NULL) {
     address = cast(uintptr_t, allocation);
     code = allocation + (page - address % page) % page;
-    int emitted;
-#if NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
-    if (site != p->nativecall && !(site->flags & LUA_CALL_MANAGED))
-      emitted = luaJ_emit(p, site, code, codesize);
-    else
-#endif
-      emitted = luaJ_emitcall(p, code, codesize);
-    if (emitted) {
+    if (emitcode(p, site, code, codesize)) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
 #if defined(__aarch64__) && defined(__linux__)
@@ -863,7 +883,7 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   __atomic_fetch_sub(&G(L)->native_loop_bytes, bytes, __ATOMIC_RELAXED);
   return LUA_LOOP_UNAVAILABLE;
 }
-
+#endif
 
 uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
   uintptr_t code = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
@@ -879,6 +899,10 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
       code = compile(L, p, site);
       if (code > LUA_LOOP_UNAVAILABLE)
         __atomic_fetch_add(&p->loopbytes, site->allocsize, __ATOMIC_RELAXED);
+#if LUA_ARM_READ_JIT
+      else if (site->flags == LUA_LOOP_READ)
+        code = cast(uintptr_t, luaJ_readloop);
+#endif
       errno = saved;
       __atomic_store_n(&site->entry, code, __ATOMIC_RELEASE);
     }
@@ -902,6 +926,12 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t b
     uintptr_t code = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
     lua_assert(code != LUA_LOOP_BUILDING);  /* a compiling frame keeps its Proto live */
     if (code <= LUA_LOOP_UNAVAILABLE || site->allocation == NULL) continue;
+#if defined(__APPLE__) && LUA_ARM_READ_JIT
+    if (site->flags == LUA_LOOP_READ) {
+      if (!retire) luaJ_releaseread(site->allocation);
+      continue;
+    }
+#endif
     if (retire) luaM_retire_(L, site->allocation, site->allocsize);
     else {
 #if !LUA_PORTABLE_FLOAT_PLAN
