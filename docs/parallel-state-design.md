@@ -536,11 +536,13 @@ dispatch at that call, preserving the results of preceding calls.
 
 On x86_64 Linux the JIT emits machine code for eligible loops and callback
 bodies. Linux AArch64 emits native code for eligible call bodies and call loops
-and batches guarded numeric loops through the portable executor. ARMhf uses
-portable numeric and callback execution. Apple Silicon uses portable
-specializations including floating-point loop plans and guarded callback
-traces. Guarded execution returns to the interpreter when types, binding
-identity, or runtime admission require the general path.
+and batches guarded numeric loops through the portable executor. ARMhf and
+Apple Silicon use the portable executor for bounded C calls, integer loops,
+updates to private captured integers and guarded callback traces. Apple
+Silicon binds arithmetic plans when loading a prototype. Integer batches run
+in order. Tiled floating-point loops require independent lanes and can have
+one final reduction. Guarded execution returns to the interpreter when
+types, binding identity, or runtime admission require the general path.
 
 On x86_64 Linux a conditional loop with a single integer path can keep
 up to eight destinations in machine registers. The compiler checks the

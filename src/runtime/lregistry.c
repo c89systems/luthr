@@ -122,6 +122,7 @@ l_sinline int readpackage (const LuaPackageBinding *cache, uint64_t sequence,
 static void publishpackage (LuaPackageBinding *cache, uint64_t sequence,
                             const LuaRegistryBinding *field) {
   LuaRegistryBinding *dst = &cache->snapshot;
+  Value payload = field->value.value_;
   if ((sequence & 1) ||
       !__atomic_compare_exchange_n(&cache->sequence, &sequence, sequence + 1,
                                     0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -132,7 +133,7 @@ static void publishpackage (LuaPackageBinding *cache, uint64_t sequence,
   __atomic_store_n(&dst->binding, field->binding, __ATOMIC_RELEASE);
   __atomic_store_n(&dst->layout, field->layout, __ATOMIC_RELEASE);
   __atomic_store_n(&dst->revision, field->revision, __ATOMIC_RELEASE);
-  __atomic_store(&dst->value.value_, &field->value.value_, __ATOMIC_RELEASE);
+  __atomic_store(&dst->value.value_, &payload, __ATOMIC_RELEASE);
   __atomic_store_n(&dst->value.tt_, field->value.tt_, __ATOMIC_RELEASE);
   __atomic_store_n(&cache->sequence, sequence + 2, __ATOMIC_RELEASE);
 }

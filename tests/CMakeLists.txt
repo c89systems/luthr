@@ -53,6 +53,16 @@ target_link_libraries(sdk_consumer_smoke PRIVATE luthr_shared)
 add_test(NAME sdk_consumer_smoke COMMAND sdk_consumer_smoke)
 set_tests_properties(sdk_consumer_smoke PROPERTIES LABELS "unit;facade;memcheck" TIMEOUT 10)
 
+luthr_test_program(native_dispatch_test native_dispatch_test.c)
+set_target_properties(native_dispatch_test PROPERTIES C_STANDARD 99)
+target_compile_options(native_dispatch_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(native_dispatch_test PRIVATE luthr_shared)
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME native_dispatch_${collector} COMMAND native_dispatch_test ${collector})
+  set_tests_properties(native_dispatch_${collector}
+    PROPERTIES LABELS "smoke;unit;runtime;parallel;memcheck" TIMEOUT 20)
+endforeach()
+
 luthr_test_program(native_sdk_test native_sdk_test.c)
 set_target_properties(native_sdk_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_sdk_test PRIVATE -Wall -Wextra -Werror)
@@ -1595,7 +1605,7 @@ set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_callback public_tasks_callback_admission public_tasks_callback_automatic public_tasks_callback_yield public_tasks_callback_handoff public_tasks_callback_shared public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)
-add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared native_sdk_test
+add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared native_sdk_test native_dispatch_test
   sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
 if(LUTHR_PERFORMANCE_GATE)
@@ -1613,7 +1623,7 @@ endif()
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test
-  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test)
+  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test native_dispatch_test)
 if(TARGET lua_random_os_test)
   add_dependencies(smoke_build lua_random_os_test)
   add_dependencies(unit_build lua_random_os_test)

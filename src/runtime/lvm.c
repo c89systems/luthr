@@ -1405,7 +1405,7 @@ void luaV_finishOp (lua_State *L) {
 */
 
 
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__))
+#if defined(__arm__) || defined(__aarch64__)
 /* A numeric builtin with one result can write it in the caller's frame
 ** without allocating the general leaf result buffer or moving results. */
 l_sinline int tryunaryresult (lua_State *L, StkId func, int nargs, int wanted) {

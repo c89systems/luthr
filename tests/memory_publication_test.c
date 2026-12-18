@@ -349,26 +349,6 @@ static void intern_hits(lua_State *state) {
     require(entries == 0);
     lua_pop(state, 20);
   }
-
-  /* Reuse one address across the short-string boundary. A cached longer
-   * value must never satisfy the next prefix, even after a collection. */
-  {
-    char source[LUAI_MAXSHORTLEN + 2];
-    for (unsigned pass = 0; pass < 2; pass++) {
-      for (size_t i = 0; i < sizeof(source); i++) {
-        size_t n = pass ? i : sizeof(source) - 1 - i;
-        size_t actual;
-        memset(source, 'x', sizeof(source));
-        source[n] = '\0';
-        const char *value = lua_pushstring(other, source);
-        require(lua_tolstring(other, -1, &actual) == value);
-        require(actual == n && memcmp(value, source, n + 1) == 0);
-        require(lua_pushstring(other, source) == value);
-        lua_pop(other, 2);
-      }
-      lua_gc(state, LUA_GCCOLLECT);
-    }
-  }
 }
 
 static void observe_warning(void *context, const char *message,

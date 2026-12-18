@@ -445,7 +445,7 @@
           b = cast_int(L->top.p - ra);
         readrange(ra, b);
         if (checktag(s2v(ra), LUA_VBCF)) {
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__))
+#if defined(__arm__) || defined(__aarch64__)
           int direct = tryunaryresult(L, ra, b - 1, nresults);
 #else
           int direct = 0;

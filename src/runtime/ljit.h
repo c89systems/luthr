@@ -24,20 +24,22 @@ enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
 enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts */
 enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+#if defined(__aarch64__) || defined(__arm__)
 #define LUA_PORTABLE_INTEGER_LOOPS 1
 #else
 #define LUA_PORTABLE_INTEGER_LOOPS 0
-#endif
-#if defined(__arm__) && LUA_PORTABLE_INTEGER_LOOPS && !defined(HARDSTACKTESTS)
-#define LUA_PORTABLE_NATIVE_LOOPS 1
-#else
-#define LUA_PORTABLE_NATIVE_LOOPS 0
 #endif
 #if defined(__aarch64__) && defined(__linux__) && !defined(HARDSTACKTESTS)
 #define LUA_AARCH64_NATIVE_LOOPS 1
 #else
 #define LUA_AARCH64_NATIVE_LOOPS 0
+#endif
+/* ARM targets without the Linux AArch64 emitter execute the same guarded
+** calls in C. No executable mapping is needed on Apple Silicon. */
+#if LUA_PORTABLE_INTEGER_LOOPS && !LUA_AARCH64_NATIVE_LOOPS && !defined(HARDSTACKTESTS)
+#define LUA_PORTABLE_NATIVE_LOOPS 1
+#else
+#define LUA_PORTABLE_NATIVE_LOOPS 0
 #endif
 #if defined(__APPLE__) && defined(__aarch64__) && LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE
 #define LUA_PORTABLE_FLOAT_PLAN 1
@@ -76,12 +78,7 @@ enum {
   LUA_LOOP_WHILE = 1u << 14
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
-#if !defined(HARDSTACKTESTS) && \
-    (LUA_PORTABLE_NATIVE_LOOPS || (defined(__APPLE__) && defined(__aarch64__)))
-#define LUA_PRIVATE_CALL_TRACE 1
-#else
-#define LUA_PRIVATE_CALL_TRACE 0
-#endif
+#define LUA_PRIVATE_CALL_TRACE LUA_PORTABLE_NATIVE_LOOPS
 #if LUA_PRIVATE_CALL_TRACE
 enum { LUA_TRACE_NODES = 8, LUA_TRACE_ARGS = 4, LUA_TRACE_CAPTURES = 8,
        LUA_TRACE_REGISTERS = 8 };

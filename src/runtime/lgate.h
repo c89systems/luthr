@@ -57,8 +57,7 @@ enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 #define LUA_CARRIER_STORAGE 0
 #endif
 
-#if (LUA_ARM_VARIANTS || ((defined(__aarch64__) || defined(__x86_64__)) && \
-                          defined(__linux__))) && \
+#if LUA_CARRIER_STORAGE && (LUA_ARM_VARIANTS || !defined(__arm__)) && \
     !defined(HARDSTACKTESTS)
 #define LUA_CARRIER_INTEGER_CALLBACKS 1
 #else

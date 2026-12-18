@@ -2278,17 +2278,17 @@ static void findparameter (LuaHostRead *trace, const Proto *p,
   Instruction load = p->code[end - 2];
   unsigned key = GETARG_C(load);
   unsigned dest = GETARG_A(load);
-  if (key >= p->numparams || key == GETARG_B(load) ||
+  if (key >= p->numparams || key == cast_uint(GETARG_B(load)) ||
       dest - first >= count || (key != dest && key - first < count)) return;
   for (unsigned j = 0; j < end - 2; ++j) {
     Instruction i = p->code[j];
-    if (GETARG_A(i) == key) return;
+    if (cast_uint(GETARG_A(i)) == key) return;
     switch (GET_OPCODE(i)) {
       case OP_GETTABLE:
         if (cast_uint(GETARG_C(i)) == key) return;
         /* FALLTHROUGH */
       case OP_MOVE: case OP_GETI: case OP_GETFIELD:
-        if (GETARG_B(i) == key) return;
+        if (cast_uint(GETARG_B(i)) == key) return;
         break;
       default: break;
     }
@@ -2432,7 +2432,7 @@ static __attribute__((noinline)) ReadRange runreads (
               trace = recordinput(trace, table, NULL, cast_uint(index), slots + a);
             if (a == base) break;
             i = p->code[pc + 1];
-            if (GET_OPCODE(i) != OP_GETI || GETARG_B(i) != base) break;
+            if (GET_OPCODE(i) != OP_GETI || cast_uint(GETARG_B(i)) != base) break;
             ++pc;
             a = GETARG_A(i);
             index = GETARG_C(i);

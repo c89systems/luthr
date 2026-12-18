@@ -346,12 +346,6 @@ static unsigned loopplan (const Proto *p, const Instruction *body,
     plan->writes |= UINT32_C(1) << dst;
     plan->ops[plan->count++] = (NumericLoopOp){code, dst, left, right, constant};
   }
-#if LUA_PORTABLE_FLOAT_PLAN
-  /* A constant float operand or result must rule out integer arithmetic.
-  ** Leave type-polymorphic loops on the ordinary dispatch path. */
-  if (flags != LUA_LOOP_FLOATS || body != end || plan->count == 0 ||
-      !floatloopindependent(plan)) return 0;
-#endif
   return body == end && plan->count != 0 ? flags : 0;
 }
 
@@ -359,9 +353,16 @@ static unsigned loopplan (const Proto *p, const Instruction *body,
 static unsigned numericloopplan (const Proto *p, const Instruction *body,
                                  unsigned words, NumericLoop *plan) {
   const Instruction *end = body + words - 1;
-  unsigned control = GETARG_A(*end);
+  unsigned control = GETARG_A(*end), flags;
   if (control + 2 >= PORTABLE_REGISTERS) return 0;
-  return loopplan(p, body, end, control + 2, UINT32_C(3) << control, plan);
+  flags = loopplan(p, body, end, control + 2, UINT32_C(3) << control, plan);
+#if LUA_PORTABLE_FLOAT_PLAN
+  /* Only tile proven float bodies with independent lanes. Integer batches
+  ** execute in order and validate all live inputs before writing registers. */
+  if (flags != LUA_LOOP_FLOATS || !floatloopindependent(plan))
+    flags &= LUA_LOOP_INTEGERS;
+#endif
+  return flags;
 }
 
 unsigned luaJ_numericloopflags (const Proto *p, const Instruction *body,
@@ -594,7 +595,7 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
 #if LUA_PORTABLE_FLOAT_PLAN
   if (l_unlikely(luaD_nativeposition() <= luaD_nativelimit(luaX_context(L))))
     return 0;
-  flags = LUA_LOOP_FLOATS;
+  flags = site->flags;
 #else
   flags = numericloopplan(p, frame->entry, site->words, &localplan);
   if (flags == 0) return 0;
@@ -751,7 +752,7 @@ static int captureloopplan (const Proto *p, const Instruction *body,
   if (words < 3 || p->maxstacksize > PORTABLE_REGISTERS ||
       GET_OPCODE(*call) != OP_CALL || GETARG_C(*call) != 1 ||
       GETARG_B(*call) == 0 || function <= control + 2 ||
-      GETARG_A(*body) != function || source >= control) return 0;
+      cast_uint(GETARG_A(*body)) != function || source >= control) return 0;
   hidden = (UINT32_C(3) << control) | (UINT32_C(1) << function) |
            (UINT32_C(1) << source);
   if (body + 1 == call) {
@@ -825,8 +826,8 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   add = callee->code[1];
   right = PORTABLE_REGISTERS;
   if (GET_OPCODE(add) == OP_ADD) {
-    unsigned target = GETARG_A(callee->code[0]);
-    unsigned input = GETARG_B(add) == target ? GETARG_C(add) : GETARG_B(add);
+    int target = GETARG_A(callee->code[0]);
+    int input = GETARG_B(add) == target ? GETARG_C(add) : GETARG_B(add);
     right = input == target ? reg : function + 1 + input;
     plan.live |= (UINT32_C(1) << right) & ~plan.writes;
   }
@@ -1313,8 +1314,8 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
   }
 #if LUA_PORTABLE_INTEGER_LOOPS
   else if (!write_intermediates && GET_OPCODE(pc[1]) == OP_ADD) {
-    unsigned reg = GETARG_A(pc[0]);
-    unsigned input = GETARG_B(pc[1]) == reg ? GETARG_C(pc[1]) : GETARG_B(pc[1]);
+    int reg = GETARG_A(pc[0]);
+    int input = GETARG_B(pc[1]) == reg ? GETARG_C(pc[1]) : GETARG_B(pc[1]);
     const TValue *source = s2v(base + input);
     if (input == reg) operand = value;
     else {
@@ -1340,7 +1341,7 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
 #if LUA_PORTABLE_INTEGER_LOOPS
 int luaJ_iscaptureadd (const Proto *p) {
   Instruction add;
-  unsigned target, input;
+  int target, input;
   if (p->sizecode != 5 || GET_OPCODE(p->code[0]) != OP_GETUPVAL ||
       captureaddwords(p, 0, 1) != 4) return 0;
   add = p->code[1];
