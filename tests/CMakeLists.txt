@@ -36,6 +36,10 @@ endif()
 luthr_test_program(public_tasks_test public_tasks_test.c)
 luthr_c89(public_tasks_test)
 target_link_libraries(public_tasks_test PRIVATE luthr_static)
+if(NOT APPLE)
+  target_compile_definitions(public_tasks_test PRIVATE LUTHR_TEST_DRAIN_READ)
+  target_link_options(public_tasks_test PRIVATE -Wl,--wrap=read)
+endif()
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown
     callback callback_budget callback_default_budget callback_shutdown callback_admission callback_automatic callback_yield callback_shared
@@ -1595,6 +1599,7 @@ set_tests_properties(public_exports PROPERTIES LABELS abi TIMEOUT 10)
 
 set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   public_tasks_results public_tasks_shared_results public_tasks_parallel_load
+  public_tasks_notifications public_tasks_shared_notifications
   public_tasks_callback public_tasks_callback_admission public_tasks_callback_automatic public_tasks_callback_yield public_tasks_callback_handoff public_tasks_callback_shared public_tasks_independent_native_limits
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)

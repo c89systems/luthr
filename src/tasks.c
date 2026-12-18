@@ -304,8 +304,10 @@ luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler) {
   if (count != sizeof(notices) && !(count < 0 && errno == EAGAIN))
     return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
 #endif
-  /* Rearm after reading. Earlier completions are visible to the caller's
-   * following poll, later ones must arrange another descriptor wake. */
+  /* Rearm after reading. A producer that sees the old pending bit has
+   * already published task->complete. In the sequentially consistent
+   * order that store precedes this reset and the host's next task poll.
+   * A producer after the reset must arrange or share a new wakeup. */
   __atomic_store_n(&scheduler->notice_pending, 0, __ATOMIC_SEQ_CST);
   return LUTHR_LUA_RUNTIME_OK;
 }

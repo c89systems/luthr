@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef LUTHR_TEST_DRAIN_READ
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 #define require(c)                                                             \
   do {                                                                         \
@@ -264,6 +268,52 @@ static void entered(struct fixture *f) {
   unlock(f);
 }
 
+#ifdef LUTHR_TEST_DRAIN_READ
+/* Complete a second task after the kernel consumes the notification, but
+ * before drain can rearm it. Only the host reads the scheduler descriptor. */
+static int drain_fd = -1;
+ssize_t __real_read(int fd, void *buffer, size_t size);
+ssize_t __wrap_read(int fd, void *buffer, size_t size) {
+  ssize_t count = __real_read(fd, buffer, size);
+  if (count > 0 && fd == __atomic_load_n(&drain_fd, __ATOMIC_ACQUIRE)) {
+    int saved = errno;
+    __atomic_store_n(&drain_fd, -1, __ATOMIC_RELEASE);
+    release_block(active);
+    await(active, 1, LUTHR_LUA_RUNTIME_OK);
+    errno = saved;
+  }
+  return count;
+}
+
+static void drain_window(struct fixture *f, struct pollfd *descriptor) {
+  luthr_lua_task_result result;
+  luthr_lua_runtime_status status;
+  unsigned i;
+  submit(f, 1, "return block()", NULL);
+  entered(f);
+  submit(f, 0, "return 42", NULL);
+  require(poll(descriptor, 1, 5000) == 1 && (descriptor->revents & POLLIN));
+  __atomic_store_n(&drain_fd, descriptor->fd, __ATOMIC_RELEASE);
+  require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+  require(__atomic_load_n(&drain_fd, __ATOMIC_ACQUIRE) == -1);
+  for (i = 0; i < 2; i++) {
+    require(luthr_lua_task_poll(f->tasks[i], &result) == LUTHR_LUA_RUNTIME_OK);
+    require(result.status == LUTHR_LUA_RUNTIME_OK && result.result_count == 1);
+    discard(f, i);
+  }
+  /* The following completion must wake a host that has finished polling. */
+  submit(f, 0, "return 43", NULL);
+  do {
+    require(poll(descriptor, 1, 5000) == 1 && (descriptor->revents & POLLIN));
+    require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
+    status = luthr_lua_task_poll(f->tasks[0], &result);
+  } while (status == LUTHR_LUA_RUNTIME_PENDING);
+  require(status == LUTHR_LUA_RUNTIME_OK);
+  require(result.status == LUTHR_LUA_RUNTIME_OK);
+  discard(f, 0);
+}
+#endif
+
 /* A host drains once and polls every handle. If it misses a completion
  * racing the drain, the descriptor must become readable again. */
 static void notifications(struct fixture *f) {
@@ -272,6 +322,9 @@ static void notifications(struct fixture *f) {
   init(f, 0);
   descriptor.fd = luthr_lua_scheduler_fd(f->scheduler);
   descriptor.events = POLLIN;
+#ifdef LUTHR_TEST_DRAIN_READ
+  drain_window(f, &descriptor);
+#endif
   for (pass = 0; pass < 32; pass++) {
     unsigned pending = 4;
     execute(f, "gate = coroutine.channel()");

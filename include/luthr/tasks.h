@@ -33,7 +33,8 @@ typedef struct luthr_lua_scheduler_config {
   /* Concurrent outer entries from provider threads. Zero uses twice the
    * selected parallelism. Native callbacks can overlap even with one slot. */
   unsigned callback_limit;
-  /* Instructions per scheduling slice. Zero uses an elapsed-time slice. */
+  /* Scheduling slice rounded up to 1024-instruction polling intervals.
+   * Zero uses elapsed time. Use instruction_limit for a hard budget. */
   unsigned quantum_instructions;
 } luthr_lua_scheduler_config;
 
@@ -124,9 +125,10 @@ luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *, unsigned);
  * Returns -1 for a NULL scheduler. The scheduler owns and closes it. */
 int luthr_lua_scheduler_fd(const luthr_lua_scheduler *);
 
-/* Drain completion notifications without consuming task outcomes. Follow
- * with poll and collect on the task handles. Several tasks may be ready for
- * a single notification. */
+/* Drain and rearm without consuming outcomes. After each drain, poll every
+ * outstanding task before waiting on the descriptor again. A completion
+ * during drain can share the wakeup just consumed. A wakeup can also have
+ * no remaining task result. Use this function instead of reading the fd. */
 luthr_lua_runtime_status luthr_lua_scheduler_drain(luthr_lua_scheduler *);
 
 /* Adopt a fresh/yielded child with its function and nargs already on its stack.
