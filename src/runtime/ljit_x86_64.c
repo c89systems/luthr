@@ -885,7 +885,10 @@ static __attribute__((noinline, cold, section(".text.luthr_codegen")))
 unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
                                      unsigned key, unsigned value, int write,
                                      const TValue *constant) {
-  unsigned borrow = arrayborrowoffset(site);
+  unsigned borrow = e->scan ? offsetof(LuaScanCache, dense) : arrayborrowoffset(site);
+  _Static_assert(offsetof(LuaScanArray, layout) == offsetof(LuaArrayBorrow, layout) &&
+                 offsetof(LuaScanArray, first) == offsetof(LuaArrayBorrow, first),
+                 "shared borrow offsets");
   unsigned char *misses[11], **miss = misses, *admitted = NULL, *linear, *done;
   _Static_assert(sizeof(Value) == 8, "packed cells are addressed by qword");
   _Static_assert(LUA_ARRAY_LANES == 8, "the packed prefix swaps two three-bit fields");
@@ -908,11 +911,19 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   *miss++ = branch(e, NOT_EQUAL);
   emit(e, 0x49, 0x8b, 0x95);  /* mov rdx, [r13 + key] */
   word(e, slot(key));
-  emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.index] */
-  word(e, borrow + offsetof(LuaArrayBorrow, index));
-  emit(e, 0x48, 0x29, 0xca);  /* sub rdx, rcx */
-  emit(e, 0x0f, 0xb7, 0x8c, 0x24);  /* movzx ecx, word [rsp + borrow.size] */
-  word(e, borrow + offsetof(LuaArrayBorrow, size));
+  if (e->scan) {
+    emit(e, 0x48, 0xff, 0xca);  /* dec rdx */
+    emit(e, 0x8b, 0x8c, 0x24);
+    word(e, borrow + offsetof(LuaScanArray, size));
+    emit(e, 0x83, 0xe1, 0x100 - LUA_ARRAY_STRIPE);  /* complete stripes only */
+  }
+  else {
+    emit(e, 0x8b, 0x8c, 0x24);  /* mov ecx, [rsp + borrow.index] */
+    word(e, borrow + offsetof(LuaArrayBorrow, index));
+    emit(e, 0x48, 0x29, 0xca);  /* sub rdx, rcx */
+    emit(e, 0x0f, 0xb7, 0x8c, 0x24);  /* movzx ecx, word [rsp + borrow.size] */
+    word(e, borrow + offsetof(LuaArrayBorrow, size));
+  }
   emit(e, 0x48, 0x39, 0xca);  /* cmp rdx, rcx */
   *miss++ = branch(e, ABOVE_EQUAL);
   emit(e, 0x48, 0x8b, 0x8e);  /* mov rcx, [rsi + sequence] */
@@ -944,16 +955,27 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   }
   if (admitted != NULL) linkbranch(e, admitted, e->next);
 
-  emit(e, 0x80, 0xbc, 0x24);  /* cmp byte [rsp + borrow.transposed], 0 */
-  word(e, borrow + offsetof(LuaArrayBorrow, transposed));
-  emit(e, 0);
-  linear = branch(e, EQUAL);
-  emit(e, 0x89, 0xd1,         /* mov ecx, edx */
-          0x83, 0xe2, 7,      /* and edx, 7 */
-          0xc1, 0xe2, 3,      /* shl edx, 3 */
-          0xc1, 0xe9, 3,      /* shr ecx, 3 */
-          0x09, 0xca);        /* or edx, ecx */
-  linkbranch(e, linear, e->next);
+  if (e->scan) {
+    /* Exchange the low two groups of three bits, keeping the stripe number. */
+    emit(e, 0x89, 0xd1,         /* mov ecx, edx */
+            0xc1, 0xe9, 3,      /* shr ecx, 3 */
+            0x31, 0xd1,         /* xor ecx, edx */
+            0x83, 0xe1, 7,      /* and ecx, 7 */
+            0x6b, 0xc9, 9,      /* imul ecx, ecx, 9 */
+            0x31, 0xca);        /* xor edx, ecx */
+  }
+  else {
+    emit(e, 0x80, 0xbc, 0x24);  /* cmp byte [rsp + borrow.transposed], 0 */
+    word(e, borrow + offsetof(LuaArrayBorrow, transposed));
+    emit(e, 0);
+    linear = branch(e, EQUAL);
+    emit(e, 0x89, 0xd1,         /* mov ecx, edx */
+            0x83, 0xe2, 7,      /* and edx, 7 */
+            0xc1, 0xe2, 3,      /* shl edx, 3 */
+            0xc1, 0xe9, 3,      /* shr ecx, 3 */
+            0x09, 0xca);        /* or edx, ecx */
+    linkbranch(e, linear, e->next);
+  }
   emit(e, 0x48, 0x8b, 0xbc, 0x24);  /* mov rdi, [rsp + borrow.first] */
   word(e, borrow + offsetof(LuaArrayBorrow, first));
   emit(e, 0x48, 0xf7, 0xda);  /* neg rdx */
@@ -1001,10 +1023,58 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   return done;
 }
 
+/* A native site has its own hint, so the constant key is implicit.
+** Validate the layout after sampling the live cell. Packed integers
+** carry a tag in the word, even if the table layout is unchanged. */
+static unsigned char *scanrecord (Emitter *e, unsigned site,
+                                  unsigned receiver, unsigned dst) {
+  unsigned offset = offsetof(LuaScanCache, fields) + site * sizeof(LuaRecordBorrow);
+  unsigned char *misses[4], *plain, *done;
+  _Static_assert(sizeof(Value) == 8, "eight-byte record payloads");
+  _Static_assert(LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
+                 "packed integer test must reject frozen cells");
+  comparetag(e, receiver, ctb(LUA_VTABLE));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x4d, 0x8b, 0x95);  /* r10 = receiver */
+  word(e, slot(receiver));
+  emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* r8 = hint */
+  word(e, offset);
+  emit(e, 0x4d, 0x3b, 0x10);  /* cmp r10, [r8] */
+  misses[0] = branch(e, NOT_EQUAL);
+  emit(e, 0x41, 0x8b, 0x48, offsetof(LuaRecordBorrow, index));
+  emit(e, 0x49, 0x8b, 0x84, 0xca);  /* rax = inline payload */
+  word(e, sizeof(Table));
+  emit(e, 0x49, 0x8b, 0x92);
+  word(e, offsetof(Table, sequence));
+  emit(e, 0x49, 0x33, 0x50, offsetof(LuaRecordBorrow, layout));
+  emit(e, 0x48, 0xf7, 0xc2);
+  word(e, ~cast_uint(LUA_TABLE_WRITER_GROUP_MASK));
+  misses[1] = branch(e, NOT_EQUAL);
+  emit(e, 0x41, 0x0f, 0xb6, 0x48, offsetof(LuaRecordBorrow, kind));
+  emit(e, 0x80, 0xf9, LUA_RECORD_FLOAT);
+  misses[2] = branch(e, EQUAL);
+  emit(e, 0x80, 0xf9, LUA_RECORD_PACKED);
+  plain = branch(e, NOT_EQUAL);
+  emit(e, 0x3c, LUA_VNUMINT);  /* cmp al, integer */
+  misses[3] = branch(e, NOT_EQUAL);
+  /* Undo the 56-bit bias and sign-extend, as in luaH_unpackrecord. */
+  emit(e, 0x48, 0x0f, 0xba, 0xf8, 63, 0x48, 0xc1, 0xf8, 8);  /* btc; sar */
+  emit(e, 0xb1, LUA_VNUMINT);
+  linkbranch(e, plain, e->next);
+  storevalue(e, dst);
+  emit(e, 0x41, 0x88, 0x8d);  /* mov [r13 + tag], cl */
+  word(e, tagoffset(dst));
+  done = branch(e, 0);
+  for (unsigned i = 0; i < 4; i++) linkbranch(e, misses[i], e->next);
+  return done;
+}
+
 static void readtable (Emitter *e, const Proto *p, OpCode op,
                        unsigned a, unsigned b, unsigned c, unsigned site) {
-  unsigned char *done = op == OP_GETTABLE && e->table_writes
+  unsigned char *done = op == OP_GETTABLE && (e->table_writes || e->scan)
     ? borrowedindex(e, site, b, c, a, 0, NULL) : NULL;
+  if (op == OP_GETFIELD && site < LUA_SCAN_FIELDS)
+    done = scanrecord(e, site, b, a);
   switch (op) {
     case OP_GETUPVAL:
       readupval(e, a, b);
@@ -1027,7 +1097,8 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       argument(e, 2, b);          /* rdx = receiver */
       if (op == OP_GETFIELD) {
         immediate(e, 1, cast(uintptr_t, &p->k[c]));
-        call(e, cast(uintptr_t, scanfield), 1);
+        if (site < LUA_SCAN_FIELDS) call(e, cast(uintptr_t, scanfield), 1);
+        else call(e, cast(uintptr_t, getfield), 1);
       }
       else if (op == OP_GETI) {
         indexarg(e, 1, c);
@@ -1041,7 +1112,12 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
           else emit(e, 0x45, 0x31, 0xc9);  /* xor r9d, r9d */
           call(e, cast(uintptr_t, getloopindex), 1);
         }
-        else call(e, cast(uintptr_t, e->scan ? scanindex : gettable), 1);
+        else if (e->scan) {
+          emit(e, 0x4c, 0x8d, 0x84, 0x24);
+          word(e, offsetof(LuaScanCache, dense));
+          call(e, cast(uintptr_t, scanindex), 1);
+        }
+        else call(e, cast(uintptr_t, gettable), 1);
       }
   }
   if (done != NULL) linkbranch(e, done, e->next);
@@ -1224,6 +1300,11 @@ static void preserveregisters (Emitter *e) {
   emit(e, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
 }
 
+static unsigned framebytes (const Emitter *e) {
+  if (e->scan) return sizeof(LuaScanCache);
+  return captureborrowoffset(e, e->capture_borrows);
+}
+
 static void entryframe (Emitter *e) {
   preserveregisters(e);
   _Static_assert(offsetof(LoopBorrows, hash) == 0 &&
@@ -1231,9 +1312,22 @@ static void entryframe (Emitter *e) {
                    sizeof(LuaArrayBorrow) % 16 == 0 &&
                    sizeof(LuaCapturedField) % 16 == 0,
                  "the borrow record must keep call alignment");
-  if (e->table_writes || e->integer_reads || e->capture_borrows != 0) {
+  if (framebytes(e)) {
     emit(e, 0x48, 0x81, 0xec);  /* sub rsp, size */
-    word(e, captureborrowoffset(e, e->capture_borrows));
+    word(e, framebytes(e));
+    if (e->scan) {
+      _Static_assert(offsetof(LuaScanCache, fields) == 0 &&
+                     offsetof(LuaRecordBorrow, table) == 0 &&
+                     offsetof(LuaScanArray, table) == 0 &&
+                     sizeof(LuaScanCache) % 16 == 0, "aligned scan hints");
+      emit(e, 0x31, 0xc0);
+      for (unsigned i = 0; i < LUA_SCAN_FIELDS; i++) {
+        emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + hint.table], rax */
+        word(e, i * sizeof(LuaRecordBorrow));
+      }
+      emit(e, 0x48, 0x89, 0x84, 0x24);
+      word(e, offsetof(LuaScanCache, dense));
+    }
     forgettableborrows(e);
     for (unsigned i = 0; i < e->capture_borrows; i++) {
       _Static_assert(offsetof(LuaCapturedField, cell) == 0,
@@ -1275,9 +1369,9 @@ void leaveframe (Emitter *e) {
     linkbranch(e, unclaimed, e->next);
   }
   emit(e, 0x89, 0xd8);  /* eax = exit PC offset */
-  if (e->table_writes || e->integer_reads || e->capture_borrows != 0) {
+  if (framebytes(e)) {
     emit(e, 0x48, 0x81, 0xc4);  /* add rsp, size */
-    word(e, captureborrowoffset(e, e->capture_borrows));
+    word(e, framebytes(e));
   }
   emit(e, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
 }
@@ -1484,7 +1578,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned char *loop;
   unsigned char *positions[LUA_LOOP_MAX_WORDS] = {NULL};
   NativeJump jumps[LUA_LOOP_MAX_WORDS];
-  unsigned njumps = 0, array_site = 0, capture_site = 0;
+  unsigned njumps = 0, array_site = 0, capture_site = 0, field_site = 0;
   int array_writes = 0, can_park = 0, keepcontrol = 1;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
@@ -1503,11 +1597,21 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   e.scan = site->flags == LUA_LOOP_READ;
   e.iteration_budget = !can_park || e.scan;
   if (can_park || e.scan) e.integer_reads = 0;
-  if (can_park) e.capture_borrows = 0;
+  if (can_park || e.scan) e.capture_borrows = 0;
   e.array_batch = array_writes && !can_park;
   entryframe(&e);
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
+  if (e.scan) {
+    /* Starting a trace requires quiescence. The scan cannot park or
+    ** call user code between this test and its next poll. */
+    emit(&e, 0x49, 0x8b, 0x8e);
+    word(&e, offsetof(lua_State, l_G));
+    emit(&e, 0x48, 0xf7, 0x81);
+    word(&e, offsetof(global_State, world) + offsetof(LuaWorld, control));
+    word(&e, LUA_MARK_ACTIVE);
+    exitif(&e, NOT_EQUAL);
+  }
   /* Loop validation excludes writes to all three control slots. Only
   ** carry their values across a body that cannot call out or park. */
   if (keepcontrol) loadcontrol(&e, control);
@@ -1541,7 +1645,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         break;
       case OP_GETFIELD:
         if (e.scan) {
-          readtable(&e, p, op, a, b, c, 0);
+          readtable(&e, p, op, a, b, c, field_site++);
           break;
         }
         readfield(&e, p, pc, a, b, c);

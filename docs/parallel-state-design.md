@@ -556,6 +556,15 @@ is no implicit freeze or atomic snapshot across separate Lua operations.
 A call, metamethod or failed guard resumes ordinary execution at the
 unexecuted instruction with prior results in the Lua stack.
 
+While a read loop holds uninterrupted access to storage, it can reuse up
+to four field positions and one dense integer array prefix. These hints
+live on the executor stack. Each field hint identifies a receiver, key,
+layout and storage kind. A packed cell still supplies its own value tag.
+Changing the receiver, splitting a field into separate tag and payload
+updates, or moving the storage invalidates the corresponding fast path.
+The executor discards all hints on exit, including a return to the VM
+for a scheduler poll. No hint retains a Lua value across lookups.
+
 On x86_64 Linux a conditional loop with a single integer path can keep
 up to eight destinations in machine registers. The compiler checks the
 types of incoming stack values once and excludes slots that may be bound

@@ -56,29 +56,64 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
   return 1;
 }
 
-/* A scan can read compact shared storage directly until its next poll.
-** A publication may change even during a scan. Validate each layout and
-** sample the live payload, never retain a value across instructions. */
-l_sinline int scanfield (lua_State *L, TValue *dst,
-                         const TValue *receiver, const TValue *key) {
+/* A hint lives only until the scan leaves admission. The receiver and key
+** identify a field, while the layout protects its position and storage
+** kind. Even on a hit, read the live cell before validating the layout. */
+enum { LUA_SCAN_FIELDS = 4 };
+
+l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
+                         const TValue *key, LuaRecordBorrow *hint) {
   Table *table;
   if (!ttistable(receiver)) return 0;
   table = hvalue(receiver);
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED &&
-      !luaC_tracing(L)) {
-    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-    LuaRecordShape keys = luaH_recordshape(nodes);
-    lu_byte tag;
-    if (keys && luaH_readplainrecord(G(L), table, keys, tsvalue(key), dst,
-                                     &tag, layout))
-      return !luaV_needsindex(tag);
+  if (!luaC_tracing(L)) {
+    if (hint->table == table && hint->key == tsvalue(key)) {
+      const Value *cell = luaH_inlinerecordvalues(table) + hint->index;
+      TValue value;
+      __atomic_load(cell, &value.value_, __ATOMIC_ACQUIRE);
+      if (luaH_samelayout(table, hint->layout)) {
+        lu_byte kind = hint->kind;
+        if (luaH_recordinline(kind)) {
+          uint64_t bits = val_(&value).bits;
+          if (bits == LUA_RECORD_FROZEN) return 0;
+          luaH_unpackinlinerecord(kind, bits, &value);
+          if (isempty(&value)) return 0;
+        }
+        else settt_(&value, kind);
+        setobj(L, dst, &value);
+        return 1;
+      }
+    }
+    if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED) {
+      uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+      Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+      LuaRecordShape keys = luaH_recordshape(nodes);
+      lu_byte tag;
+      if (keys && luaH_readplainrecord(G(L), table, keys, tsvalue(key), dst,
+                                       &tag, layout, hint))
+        return 1;
+    }
   }
   return getfield(L, dst, receiver, key);
 }
 
-l_sinline int scanindex (lua_State *L, TValue *dst,
-                         const TValue *receiver, const TValue *key) {
+/* The prefix may span many stripes. Keep its full capacity and
+** validate the layout before sampling a cell. Any retired cell is
+** frozen, including when a writer switches to general Lua values. */
+typedef struct LuaScanArray {
+  Table *table;
+  Value *first;
+  uint64_t layout;
+  unsigned size;
+} LuaScanArray;
+
+typedef struct LuaScanCache {
+  LuaRecordBorrow fields[LUA_SCAN_FIELDS];
+  LuaScanArray dense;
+} LuaScanCache;
+
+l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
+                         const TValue *key, LuaScanArray *hint) {
   Table *table;
   TValue result;
   lu_byte tag;
@@ -86,21 +121,32 @@ l_sinline int scanindex (lua_State *L, TValue *dst,
   if (!ttistable(receiver) || !ttisinteger(key)) return 0;
   table = hvalue(receiver);
   index = ivalue(key);
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED &&
-      !luaC_tracing(L)) {
-    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-    if ((layout & (1 | LUA_TABLE_INTEGER_ARRAY)) == LUA_TABLE_INTEGER_ARRAY) {
-      Value *array = luaH_readarray(table);
-      lua_Unsigned offset = l_castS2U(index) - 1;
-      if (offset < luaH_arraycapacity(array) && luaH_samelayout(table, layout)) {
-        lua_Integer n = luaH_partintload(luaH_integercell(array, cast_uint(offset)));
-        if (luaH_arrayintpresent(n)) {
-          setivalue(dst, n);
-          return 1;
-        }
+  if (!luaC_tracing(L)) {
+    lua_Unsigned offset = l_castS2U(index) - 1;
+    if (hint->table != table || !luaH_samelayout(table, hint->layout)) {
+      uint64_t layout;
+      Value *array;
+      unsigned size;
+      if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+        goto slow;
+      layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+      if ((layout & (1 | LUA_TABLE_INTEGER_ARRAY)) != LUA_TABLE_INTEGER_ARRAY)
+        goto slow;
+      array = luaH_readarray(table);
+      size = luaH_arraycapacity(array);
+      if (!size || !luaH_samelayout(table, layout)) goto slow;
+      *hint = (LuaScanArray){table, arrayval(array, 0), layout, size};
+    }
+    if (offset < hint->size) {
+      Value *cell = luaH_integercell(hint->first + 1, cast_uint(offset));
+      lua_Integer n = luaH_partintload(cell);
+      if (luaH_arrayintpresent(n)) {
+        setivalue(dst, n);
+        return 1;
       }
     }
   }
+ slow:
   if (!luaH_trygetint(L, table, index, &result, &tag) || luaV_needsindex(tag))
     return 0;
   setobj(L, dst, &result);

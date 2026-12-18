@@ -386,12 +386,24 @@ l_sinline int luaH_readrecord (global_State *g, Table *table, uintptr_t image,
   return luaH_readsplitrecord(g, table, backing, index, tag, value, layout);
 }
 
+/* Valid only within one uninterrupted storage admission. A shared
+** writer changes the layout or sets SPLIT_VALUES before changing a
+** field's storage kind. Packed values still have a live tag in the cell. */
+typedef struct LuaRecordBorrow {
+  Table *table;
+  TString *key;
+  uint64_t layout;
+  unsigned index;
+  lu_byte kind;
+} LuaRecordBorrow;
+
 /* Uncontended compact records have inline tags and payloads. Validate
 ** the layout after sampling them. Leave split, wide, frozen and absent
 ** fields to the general reader. */
 l_sinline int luaH_readplainrecord (global_State *g, Table *table,
                                    LuaRecordShape keys, TString *key,
-                                   TValue *result, lu_byte *tag, uint64_t layout) {
+                                   TValue *result, lu_byte *tag, uint64_t layout,
+                                   LuaRecordBorrow *borrow) {
   unsigned i;
   uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
   TValue value;
@@ -402,6 +414,8 @@ l_sinline int luaH_readplainrecord (global_State *g, Table *table,
   if (i >= luaH_recordcount(keys)) return 0;
   if (!luaH_readrecord(g, table, image, i, &value, layout) || isempty(&value) ||
       !luaH_samelayout(table, layout)) return 0;
+  if (borrow != NULL)
+    *borrow = (LuaRecordBorrow){table, key, layout, i, luaH_recordtag(image, i)};
   *tag = luaH_hashvalue(&value, result);
   return 1;
 }

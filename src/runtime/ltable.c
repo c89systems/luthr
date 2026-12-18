@@ -6533,7 +6533,7 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
   lu_byte tag;
   LuaRecordShape keys = luaH_recordshape(nodes);
   if (keys != 0)
-    return luaH_readplainrecord(g, table, keys, key, value, &tag, layout) ? -1 : 0;
+    return luaH_readplainrecord(g, table, keys, key, value, &tag, layout, NULL) ? -1 : 0;
   if (layout & 1) return 0;
   dir = luaH_hashdir(nodes);
   if (dir != NULL) {
@@ -7118,7 +7118,7 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
   lua_assert(strisinterned(key));
   LuaRecordShape keys = luaH_recordshape(nodes);
   if (keys != 0 && !luaC_tracing(L) &&
-      luaH_readplainrecord(G(L), t, keys, key, res, tag, layout)) return 1;
+      luaH_readplainrecord(G(L), t, keys, key, res, tag, layout, NULL)) return 1;
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
 #if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__) || \
