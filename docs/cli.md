@@ -67,8 +67,9 @@ taking precedence. For example, `LUA_PATH='./modules/?.lua;;'` searches
 startup file or code and uses the built-in module paths. Native modules use
 the Lua 5.5 C API and must match the runtime's target and ABI.
 
-Set the process-wide worker ceiling with `--max-threads N` or
-`LUTHR_MAX_THREADS`. The default is 10,000 Luthr-owned workers. A command-line
+Set the process-wide worker ceiling with `--max-threads N`,
+`--max-threads=N` or `LUTHR_MAX_THREADS`. Valid values range from 2 to
+`INT_MAX`. The default is 10,000 Luthr-owned workers. A command-line
 value takes precedence, and `-E` skips the environment setting.
 
 ```sh
@@ -204,9 +205,10 @@ VM. Uncaught errors from spawned functions are reported through Lua's
 warning facility. Lua's ordinary coroutine operations retain their
 synchronous yield and resume semantics.
 
-`coroutine.channel([capacity])` creates a FIFO for Lua values. A capacity of
-zero pairs sends and receives directly. A positive capacity counts queued
-values. `send(value)` waits for space or a receiver. `recv()` returns the
+`coroutine.channel([capacity])` creates a FIFO for Lua values. Omitting
+capacity or passing zero pairs sends and receives directly. A positive
+capacity up to 32,766 counts queued values. `send(value)` waits for space
+or a receiver. `recv()` returns the
 value and `true`, or `nil, false` after `close()` and drain. A table received
 through a channel is shared by reference. Ctrl-C interrupts a channel wait
 on the interpreter's main thread. A channel operation that would wait during
@@ -239,10 +241,17 @@ false and accepts the integers `0` and `1` as aliases. Luthr leaves those
 subprocesses to libc, so they can outlive the VM. Active calls and pipe
 closes still follow libc's blocking behavior.
 
-`os.sleep(ms)` pauses for an integer number of milliseconds and wakes on
-task cancellation, VM shutdown, or Ctrl-C on the interpreter's main thread.
+`os.sleep(ms)` accepts an integer from zero through `INT_MAX`
+milliseconds. It wakes on task cancellation, VM shutdown, or Ctrl-C on
+the interpreter's main thread.
 
 ## Explicit task groups
+
+Opening the coroutine and package libraries gives embedded Lua access
+to `require("luthr.tasks")` for `snapshot`, `current` and `thread_limit`.
+The standalone interpreter adds `run`, `pipe`, `sleep` and `workers`.
+An embedding host can submit [SDK tasks](embedding-policy.md) or use
+`coroutine.spawn` and `coroutine.channel` directly.
 
 ```lua
 local tasks = require("luthr.tasks")
@@ -260,15 +269,19 @@ tasks.run({
       print(message)
     end
   end,
-}, 2)
+})
 ```
 
 `tasks.run(functions[, workers])` starts a group of zero-argument functions
 in separate coroutines in the same VM. Call it from the CLI's main Lua
-thread. Omit `workers` or pass `0` to use the detected CPU capacity. The
-call returns after every submitted function exits and discards its return
-values. Work started by `coroutine.spawn` belongs to the VM and can outlive
-the group. The first task failure closes group admission and starts peer
+thread. Omit `workers` or pass `0` to reuse an existing VM scheduler or
+size a new one automatically. An explicit width must match the current
+slot count while spawned work is still active. Otherwise the group cannot
+replace the scheduler and reports `resources still active`.
+
+The call returns after every submitted function exits and discards its
+return values. Work started by `coroutine.spawn` belongs to the VM and
+can outlive the group. The first task failure closes group admission and starts peer
 cancellation before its cleanup finishes. The caller receives the error
 after cleanup. If the runner cancels a wait in that cleanup, it preserves the
 original error. Ctrl-C requests cancellation at runtime boundaries.
@@ -306,12 +319,10 @@ while the snapshot is being collected.
 | `cpu_capacity_milli` | Effective startup CPU capacity in thousandths of a CPU. Zero means unknown. |
 | `affinity_cpus`, `online_cpus` | Startup affinity count on Linux or online logical CPUs on macOS |
 
-`tasks.current()` samples the calling thread's logical CPU and, inside a
-scheduled coroutine, its one-based Luthr worker number. A CPU sample describes
-where the caller was executing at that instant. Its next invocation may run on
-another worker or CPU. Embedded Lua can use these diagnostics through
-`require("luthr.tasks")` when the selected libraries include coroutines and
-package loading.
+`tasks.current()` returns a table. Its `cpu` field is present when the
+runtime can sample the calling thread's logical CPU. Its one-based
+`worker` field is present on a scheduler worker. The next sample can
+report a different worker or CPU.
 
 `tasks.thread_limit()` reports the VM worker limit. Pass a number to change it
 within the configured ceiling. Before the scheduler starts, a low limit also

@@ -219,10 +219,10 @@ install(FILES "${facade_header}" include/luthr/lua_runtime.h include/luthr/tasks
 install(FILES src/runtime/lua.h src/runtime/luaconf.h src/runtime/lauxlib.h
   src/runtime/lualib.h src/runtime/lua.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES
-  docs/README.md docs/building.md docs/cli.md docs/coroutine-multiplexing-concept.md
-  docs/embedding-benchmark.md docs/embedding-policy.md docs/implementation-plan.md
-  docs/lua-source.md
-  docs/parallel-state-design.md
+  docs/README.md docs/building.md docs/cli.md
+  docs/embedding-benchmark.md docs/embedding-example.md docs/embedding-policy.md
+  docs/lua-source.md docs/native-worker-expansion.md docs/parallel-state-design.md
+  docs/release-verification.md docs/review-exceptions.md docs/runtime-contract.md
   DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs)
 install(FILES
   docs/lua/OSIApproved.png docs/lua/README docs/lua/contents.html docs/lua/index.css

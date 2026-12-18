@@ -3,7 +3,22 @@
 Luthr runs Lua coroutines concurrently over one heap. The scheduler
 multiplexes tasks across OS threads, and the VM coordinates object access,
 collector participation, and native reentry through explicit ownership
-boundaries. [Runtime specification](coroutine-multiplexing-concept.md)
+boundaries. [Runtime specification](runtime-contract.md)
+
+## Source map
+
+The public Luthr headers live in `include/luthr/`. The SDK entry points in
+`src/` connect the host to the Lua core in `src/runtime/`. Start with the
+following files when tracing an operation through the source checkout.
+
+| Operation | Entry points in `src/` | Implementation in `src/runtime/` |
+| --- | --- | --- |
+| Start the interpreter or compile a chunk | `lua_tasks.c` for CLI task groups | `lua.c`, `luac.c`, `lparser.c`, `lcode.c`, `ldump.c` |
+| Call Lua from a host | `lua_runtime.c`, `policy.c` | `lapi.c`, `ldo.c`, `lpolicy.c`, `lgate.c` |
+| [Schedule tasks and callbacks](#scheduling-and-native-execution) | `tasks.c`, `cpu_capacity.c` | `lcorolib.c`, `lscheduler.c`, `ltask.c`, `lcallback.c`, `lcontext.c` |
+| [Share values](#ownership) | | `laccess.c`, `lsharing.c`, `ltableaccess.c`, `ltablestorage.c`, `lregistry.c` |
+| [Allocate and collect](#allocation-and-garbage-collection) | | `lmem.c`, `lmempage.c`, `lworld.c`, `lcollector.c`, `lpacer.c`, `lsweep.c` |
+| [Execute bytecode and native code](#vm-and-code-generation) | | `lvm.c`, `lvmexecute.h`, `ljit.c`, `ljit_*.c` |
 
 ## Ownership
 
@@ -20,6 +35,8 @@ one Lua thread. An admitted task retains exclusive execution of its own
 coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
+
+### Host coroutines and guarded reads
 
 The main stack can construct a host coroutine with an inline stack and
 publish its participation record before returning the child. The main
@@ -74,6 +91,8 @@ The observation belongs to the VM and follows the host cache across
 stack handoffs. It adds no GC roots. The collector clears it while the
 world is stopped at the end of tracing, before sweep can reuse addresses.
 
+### Registry references and binding caches
+
 The borrower can also remember the location of one integer registry
 reference. Under a storage ticket, `lua_rawgeti`
 checks the registry binding, table layout and block version before
@@ -105,6 +124,15 @@ registry binding, layout and partition revision. A miss reads the actual
 registry. Only a reader that can still claim the sampled sequence may
 publish a replacement. Concurrent readers can proceed without waiting.
 
+Named registry reads can also use a stack's cache of binding snapshots.
+The address of the supplied name selects a starting slot. Both native and
+managed readers probe up to four slots and compare the complete name.
+They validate the registry binding, table layout and partition revision.
+A native stack claim can reuse an existing snapshot. Refreshing one
+requires shared read access to the registry storage.
+
+### Returning results and sharing captures
+
 After a guarded host read, a successful `lua_resume` back to the base
 frame or a successful fixed-result `lua_call` or `lua_pcall` into Lua,
 the VM can publish compact descriptions of the top two results for C API
@@ -124,6 +152,9 @@ Root publication retains the cells and live operands across stack movement
 and suspension.
 
 ## Scheduling and native execution
+
+See [native workers](native-worker-expansion.md) for the distinction
+between a managed execution slot, a worker thread and a native permit.
 
 Carriers draw tasks from slot-local queues and steal runnable work from peers.
 Safepoints serve fairness, collector requests, cancellation, and instruction
@@ -166,6 +197,8 @@ count and a time limit. The processor retains its peer rotation and dispatch
 count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
+
+### Channels and interruptible waits
 
 Rendezvous channels and single-slot buffers use the object gate to
 serialize writers. An owning call advances the userdata version on entry
@@ -216,6 +249,8 @@ Detached task roots are grouped by admitting processor within each VM.
 A task keeps that group across steals and resumptions. Collection and shutdown
 take the world mutex followed by all groups in index order for a complete scan.
 
+### Native calls and slot handoff
+
 The managed slot count is fixed at startup. The OS worker pool grows when
 native admission needs capacity, up to the configured worker limit.
 Native admission is bounded separately from managed slots. The runtime
@@ -263,6 +298,8 @@ claim for an ordinary array slot or a small hash. The claim excludes
 trace arming and collection. Shared tables, changing layouts and larger
 hash searches use normal managed access.
 
+### Callback admission and revocation
+
 Each registration retains a first coroutine and records its owning VM.
 The scheduler checks that identity on the registration so a provider
 does not read the stack header another provider is updating. Higher
@@ -287,8 +324,21 @@ registration distributes its stacks across consecutive preferred slots for
 the initial probe. Callback roots use the corresponding task shard even
 if execution moves to another slot.
 Shutdown and collection lock all shards in order to see every active root.
-The scheduler reports task completion through an event descriptor on Linux
-and a nonblocking pipe on macOS. [Embedding and execution policy](embedding-policy.md)
+
+### Completion notifications
+
+The scheduler coalesces notifications through an `eventfd` on Linux and
+a nonblocking pipe on macOS. A worker publishes the task outcome before
+checking the pending bit. The first worker to set the bit writes the
+descriptor. The host drains the descriptor, clears the bit and then
+[polls all outstanding tasks](embedding-policy.md#task-completion-and-event-loops).
+
+The completion flag and pending bit use sequentially consistent atomics.
+If a worker observes the old pending bit during the drain, its completion
+store precedes the reset and the subsequent task poll. If the poll still
+sees a pending task, that task's later completion must set the bit or
+share a new notification. Clearing the bit before reading could consume
+the new notification while leaving the bit set.
 
 ## Allocation and garbage collection
 
@@ -390,6 +440,8 @@ pages in total between automatic cycles. These pages remain charged to
 the allocator. Full collection, emergency collection, allocator replacement
 and shutdown release the reserve through the allocator that provided it.
 
+### Nursery lifetime and allocation charges
+
 The task root owns the private allocation nursery across suspension and
 resumption, including its accounting, incremental trace, remembered list
 and root index. The coroutine retains the root directory for shared
@@ -416,6 +468,8 @@ accounting. A scheduled callback stack also polls marking or sweeping
 every 1,024 outer provider calls, including when the provider never
 executes Lua bytecode.
 
+### Interned strings
+
 When a short C string first fills an empty address row from the intern
 table, the weak native string cache remembers it as a candidate for other
 empty rows. A reader checks the cache epoch and compares the current bytes,
@@ -438,6 +492,8 @@ index first. A mismatch sends readers and insertions through the ordinary
 path and defers sweep retirement for a retry. A bucket owner can reserve a
 local slot only from a page already enrolled for sweeping. Page refills and
 enrollment take place outside the bucket claim.
+
+### Collector pacing and sweep
 
 During a major sweep, a worker's page claim keeps the current mark stamp
 stable. The worker can count a published slot with that stamp as live
@@ -512,6 +568,21 @@ The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
 their original instruction locations for hooks, errors, and fallback.
 
+During prototype preparation the VM identifies eligible sites and
+records their original bytecode positions. A cold site has a warmup
+threshold of 64 hits. The hit count is approximate under contention.
+One execution claims compilation while others can continue interpreting.
+The compiler publishes the entry only after the code is ready to run.
+An unavailable site can continue with a portable executor or VM dispatch.
+The code belongs to the prototype and is shared by its closures.
+
+On Linux, each VM reserves at most 2 MiB for native code allocations,
+including alignment space. Only complete pages within an allocation
+switch to read and execute permissions. The allocator's metadata stays
+writable. Apple Silicon uses the shared arena described below.
+
+### Instruction counts and hooks
+
 The executing coroutine owns its remaining instruction count. A hook
 installation publishes the interval and a reset request, even when the
 mask and interval are unchanged. The interpreter checks for a reset before
@@ -533,6 +604,8 @@ reads. Lowering checks register bounds and result counts once, excluding
 functions with captured locals. Each call checks its current target and
 publishes a real C frame. A change to a Lua callee resumes ordinary
 dispatch at that call, preserving the results of preceding calls.
+
+### Native backends
 
 Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
 callback bodies, numeric and table loops, conditional integer traces and
@@ -558,6 +631,8 @@ field or array cell when the receiver and key remain unchanged. No call,
 allocation or safepoint separates the first update and the final stores.
 A failed entry guard selects the general compiled loop. ARMhf checks that
 an index fits signed 32-bit conversion throughout a floating-point batch.
+
+### Shared reads in loops
 
 Read-only numeric `for` loops can combine field and array lookups with
 integer comparisons, bitwise operations and floor division. The emitters
@@ -585,6 +660,8 @@ capture readers as the portable executor. AArch64 uses signed division
 with a floor correction. ARMhf uses register pairs for 64-bit arithmetic
 and calls the runtime for division after guarding the divisor.
 
+### Executable memory on Apple Silicon
+
 On Apple Silicon the runtime shares one 2 MiB `MAP_JIT` region across
 states, with 128 slots. A write callback emits into a reserved slot.
 Where macOS lacks per-thread JIT write protection, the runtime switches
@@ -595,6 +672,8 @@ The last freed slot releases the mapping. Hardened applications need
 to use native code. Hosts enforcing a JIT callback allowlist must load
 Luthr before the allowlist freezes. The host controls entitlements and
 the freeze point.
+
+### Conditional traces and guard exits
 
 ARM conditional traces write the live Lua slots after each operation.
 On x86_64 Linux a conditional loop with a single integer path can keep

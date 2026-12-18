@@ -11,23 +11,24 @@
 
 Linux builds use pinned toolchains for the chosen CPU and libc. Darwin builds
 use the selected osxcross SDK on Linux or the active Xcode SDK on macOS.
-Set `LIFECYCLE_SCRIPTS_DIR` to the `pkt-systems-cmake-lifecycle` skill's
-`scripts/` directory when needed. The default is
-`~/.codex/skills/pkt-systems-cmake-lifecycle/scripts`.
+The pinned toolchain resolver is `cpkt-toolchains.sh`. Set
+`LIFECYCLE_SCRIPTS_DIR` to the directory containing it if the lifecycle
+scripts are outside `~/.codex/skills/pkt-systems-cmake-lifecycle/scripts`.
 
 Required host tools are Bash 4.4+, Make, CMake 3.25+, Ninja, Python 3, pkg-config,
-ripgrep and clang-format. x86_64 Linux also uses Valgrind client headers.
-Python runs the C89 interface generator. Configure copies the Valgrind
-headers into the build tree for x86_64 target compilation.
+ripgrep and clang-format. The SDK consumer checks compile C and C++.
+x86_64 Linux also uses Valgrind client headers.
+Python runs the C89 interface generator and selected benchmark drivers.
+Configure copies the Valgrind headers into the x86_64 build tree.
 On the x86_64 Linux workstation, run `make prepare` and `make build` before
 opening the checkout in clangd. The normal Debug build generates the C89 Lua
 header and publishes `build/debug/compile_commands.json`. Clangd locates that
 database through `.clangd` when checking implementation files and public headers.
 
-`make prepare` acquires the selected toolchain and checksum-pinned upstream Lua
-source/test archives. Configure and build only discover prepared inputs.
-Reference sources are extracted into the build tree; product sources are the
-checked-in files under `src/`.
+`make prepare` acquires the selected pinned toolchain and checksum-pinned
+upstream Lua source and test archives. On native macOS it uses the active
+SDK. Configure and build discover prepared inputs. Reference sources are
+extracted into the build tree. Product sources live under `src/`.
 
 Lua archives use the shared cpkt dependency cache at `$XDG_CACHE_HOME/cpkt/deps`
 or `$HOME/.cache/cpkt/deps`. Set `CPKT_DEPENDENCY_CACHE` to select an owned
@@ -38,28 +39,32 @@ path, which takes precedence over the environment.
 ## Build and test
 
 `TARGET`, `CONFIG` (`debug` or `release`) and `JOBS` select the build. The
-defaults are `x86_64-linux-gnu`, `debug`, and one build job. Benchmark targets
-and `make package` default to `release`. The default target builds in
+default target is `x86_64-linux-gnu` and the default job count is one.
+Build, unit and stage-install default to Debug. Test, install, package
+and benchmark targets default to Release. The default target builds in
 `build/debug` or `build/release`. Other targets use `build/<target>/<config>`.
 Run operations serially, keeping sources
 and prepared tools stable until each operation finishes.
 
 ```sh
-make
+make help
 make prepare
 make build
-make unit
 make test
+make unit
 make test CONFIG=debug
+make format-check
+```
 
+Prepare each additional target before building it. For example, on the
+Linux build host run
+
+```sh
 make prepare TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl
 make test TARGET=x86_64-linux-musl CONFIG=debug
+make prepare TARGET=arm64-apple-darwin
 make stage-install TARGET=arm64-apple-darwin CONFIG=release
-
-make format-check
-make memcheck
-make racecheck
 ```
 
 For local Linux ARM tests, set `TEST_RUNNER` to a semicolon-separated QEMU
@@ -81,12 +86,14 @@ Release builds also run the basic performance gates. Explicit Debug builds
 retain the correctness and resource checks. Native GNU Debug checks version
 resolution. `make unit` runs a separate unit selection and defaults to Debug.
 
-Use `make build` to build all test programs for a configuration. Select an
-existing test directly for a focused check.
+Use `make build` to build all test programs for a configuration. To check
+the public scheduler API or a single notification protocol directly, use
 
 ```sh
 ctest --test-dir build/debug -R '^public_tasks_' \
   --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
+ctest --test-dir build/debug -R '^public_tasks_(shared_)?notifications$' \
+  --parallel 1 --output-on-failure --no-tests=error
 ```
 
 The format targets check SDK and test code; `src/runtime/` retains Lua's source
@@ -140,10 +147,10 @@ panic/longjmp test runs under Helgrind to cover the libc jump-buffer path.
 make benchmark
 make benchmark-parallel
 make benchmark-scheduler
+make benchmark-embed
 make benchmark-gc
 make benchmark-scale
 make benchmark-skynet SKYNET_LEAVES=10000
-make test CONFIG=release
 ```
 
 Native x86_64 GNU and musl Release tests compare tables, coroutines, allocation
@@ -169,9 +176,17 @@ Drivers validate results and retain raw samples and summaries under
 `benchmarks/` inside the build directory. Interpret results with the recorded
 affinity, CPU quota, and configuration.
 
+`make benchmark-embed` compares [synchronous policy lookups](embedding-benchmark.md)
+on native Linux. It measures transaction construction, coroutine reuse
+and concurrent registered callbacks separately. The optional
+`make benchmark-native` and `make benchmark-pslog` targets require LoneJSON
+and libpslog respectively, discoverable through `LUA_PATH` and `LUA_CPATH`.
+
 `make benchmark-skynet` runs the headless Skynet benchmark in `demo/skynet/`
 on native Linux. The full workload schedules 1,111,111 tasks. Start with
-10,000 leaves to check resource usage. Go, .NET and Rust are opt-in comparisons.
+10,000 leaves to check resource usage. Go, .NET, Rust and Python 3 are
+opt-in comparisons. See `demo/README.md` in the checkout for the other
+workloads, runtime prerequisites and settings.
 
 `make benchmark-scale` sweeps Lua slots up to the process's detected CPU capacity
 with fixed work per trial. It reports the smallest width within 5% of the fastest
@@ -191,13 +206,14 @@ Slot widths beyond detected capacity test oversubscription. Results under
 samples. Workload throughput includes host submission, completion, and final
 collection. Execution and cleanup times are reported separately.
 
-`make prerelease-hardening` runs the full standalone and application gates
-with five paired samples in each collector mode. These require capacity
-for two workers. The
-median paired wall-time ratio for `skynet_serial` must be below 1.00× upstream
-in each collector mode. Other one-worker cases retain the 1.30× limit and
-warn at 1.25× or above. The ledger and event-report apps must also run faster with two workers
-than with one. The build directory contains reports under `benchmarks/performance-gate/`.
+Both basic and full gates warn at 1.25× upstream one-worker wall time
+and fail above 1.30×. The optional `make prerelease-hardening` runs the
+full standalone and application gates with five paired samples per
+collector. These require capacity for two workers. The full gate also
+requires the median paired ratio for `skynet_serial` to be below 1.00×
+in each collector mode. The ledger and event-report apps must run faster
+with two workers than with one. Full reports go under
+`benchmarks/performance-gate/` in the build directory.
 
 On a shared host, the detected CPU count and quota describe capacity.
 Neither guarantees CPU time, and setting affinity does not reserve CPUs.
@@ -212,7 +228,7 @@ could belong to another process. Only wall times determine the timing verdict.
 The GC diagnostic compares pristine upstream, the shared library, an unwrapped
 static control and a linker-wrapped static probe. It uses the same production
 objects and does not change the collector. Raw samples, medians and input hashes
-are saved under `build/<target>/<config>/benchmarks/gc/`. The workloads separate
+are saved under `benchmarks/gc/` in the build directory. The workloads separate
 integer work, live tables and short-lived allocations at 1/2/4/8 managed slots.
 Both collectors run with automatic collection enabled and stopped. The stopped
 control measures remaining barriers and metadata coordination; it is not a
@@ -253,8 +269,8 @@ active macOS SDK. The host needs a Luthr runtime backend.
 `build/install/<target>/<config>/`. Each SDK contains static/shared
 libraries, native and C89 headers, the interpreter/compiler, CMake/pkg-config
 metadata, documentation and license notices. Installed consumers use a matching
-target toolchain and libc. See the root [README](../README.md#embed-luthr) for
-a complete embedding example and CMake linkage.
+target toolchain and libc. The [equipment monitor](embedding-example.md)
+shows the C and Lua sources and CMake linkage for a complete application.
 
 `make test` installs and relocates the SDK, then builds and runs strict C89
 consumers through CMake and pkg-config with static and shared linkage. C and
@@ -269,7 +285,7 @@ public exports and installed documentation links.
 The installed `luthr` interpreter resolves `libluthr` relative to its own
 location. `luthrc` links the static library. SDK test binaries use the
 selected toolchain's loader or an emulator where needed.
-[Command-line examples](cli.md) and [release verification](implementation-plan.md)
+[Command-line examples](cli.md) and [release verification](release-verification.md)
 cover the installed tools and the checks for shipped artifacts.
 
 ## Binary packages
@@ -300,7 +316,8 @@ The binary manifest lands in `build/packages/`.
 correctness suites on GNU and musl for native x86_64 and emulated Linux
 ARM, then the native GNU Debug suite, memory checks and race checks.
 Run `make benchmark-suite` separately for the workloads under `demo/`.
-Their correctness checks are available with `ctest -L '^demo_benchmark$'`
+Their correctness checks are available with
+`ctest --test-dir build/release -L '^demo_benchmark$' --parallel 1`
 in a fully built test directory.
 The **ARM diagnostics** workflow checks generated callbacks, argument
 publication, conditional traces and numeric, table, read and call loops.

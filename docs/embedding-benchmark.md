@@ -20,8 +20,9 @@ loads each library into the same Luthr host binary and checks where
 `lua_resume` resolved. See the [build guide](building.md) for prerequisites.
 
 The runner rotates launch order across fresh processes and pins the
-entire process to a common mask. `EMBED_SAMPLES` defaults to 5 and
-`EMBED_CALLS` to 50,000 per reader. `EMBED_SUITE` selects `all` (default),
+entire process to a common mask for each case. `EMBED_SAMPLES` accepts
+1 to 999 samples (default 5) and `EMBED_CALLS` accepts 4 to 10,000,000
+calls per reader (default 50,000). `EMBED_SUITE` selects `all` (default),
 `serial`, `concurrent` or `memory`. Each reader performs 1,000 untimed
 warmups before a full collection. Both runtimes use seed zero,
 `luaL_alloc` and the selected collector. Each VM preloads its own policy.
@@ -44,24 +45,35 @@ finishes before the hook fires.
 | lazy | Transaction and on-demand creation of the accessed fetch field |
 
 Both transaction forms call a C method to retrieve the path. Only the
-synthetic fetch field has behavior. The **reuse** control keeps a rooted
-coroutine, reinstalls the hook and uses a protected non-yielding call.
+synthetic fetch field has behavior. The **reuse** control runs only the
+lookup operation. It keeps a rooted coroutine, reinstalls the hook and
+uses `lua_pcall` in place of `lua_resume`.
 These handlers never expose the executing coroutine. This control does
 not establish that arbitrary yielding or stateful handlers can be reused.
 
 ## Host concurrency
 
-One to three readers share the same mask of up to three CPUs. Workers
-start together and perform deterministic varied-key lookups. The eager
-control uses /42. The shared host owns a mutex across the entire call.
-The separate control has a fresh context and independent VM per reader.
-The Luthr idle control creates a scheduler but uses the same host mutex.
-Two Luthr-only SDK cases register the same non-yielding function once
+The runner takes the first three CPUs in the allowed affinity set, or
+all available CPUs if fewer. It varies the reader count from one up to
+that CPU count. All varied-key lookups use this whole mask, including
+the one-reader case. The refresh and fixed-key eager controls run only
+at the maximum reader count. The eager control uses `/42`.
+
+The shared host holds a mutex across the call whenever multiple readers
+or a writer use the VM. The separate control creates a fresh coroutine
+per call in an independent VM per reader. The Luthr idle control creates
+a scheduler and follows the shared host's locking rules.
+
+Two Luthr-only SDK cases register the lookup function once
 for all readers or once per reader on one shared VM. These calls use the
 SDK's protected callback boundary and copy out plain data. They exclude
 transaction objects and host hooks. The single registration admits up to
 the reader count and grows its set of coroutine stacks on demand. The
 per-reader case measures the same shared-heap work with separate registrations.
+The host sets scheduler parallelism and each registration's entry limit
+to the reader count. It allows one more outer callback than readers.
+These cases measure explicit limits. See the [embedding guide](embedding-policy.md)
+for automatic sizing.
 
 In refresh cases, one additional provider thread builds four new immutable
 snapshots. The first reader signals it every quarter of its workload,

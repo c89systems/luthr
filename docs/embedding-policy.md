@@ -8,6 +8,41 @@ caps, module registration, warnings and default invocation policy.
 `<luthr/lua.h>` or the scheduler API in `<luthr/tasks.h>`. Native bindings use
 the ordinary Lua headers.
 
+### A synchronous C89 host
+
+This program opens the standard libraries, runs a Lua buffer and releases
+the VM. Link it with `luthr::shared` or `luthr::static` as shown in the
+[equipment monitor](embedding-example.md).
+
+```c
+#include <luthr/lua_runtime.h>
+#include <stdio.h>
+
+int main(void) {
+  static const unsigned char code[] = "print(6 * 7)";
+  luthr_lua_runtime *runtime = NULL;
+  luthr_lua_runtime_status status = luthr_lua_runtime_new(&runtime);
+  if (status != LUTHR_LUA_RUNTIME_OK) {
+    fprintf(stderr, "%s\n", luthr_lua_runtime_status_string(status));
+    return 1;
+  }
+  status = luthr_lua_runtime_run_buffer(runtime, code, sizeof(code) - 1,
+                                        "=example", 0, NULL,
+                                        LUTHR_LUA_RUNTIME_OPEN_LIBS);
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    fprintf(stderr, "%s\n", luthr_lua_runtime_error(runtime));
+  luthr_lua_runtime_free(runtime);
+  return status != LUTHR_LUA_RUNTIME_OK;
+}
+```
+
+File and buffer runs replace the global `arg` table and discard script
+return values. Globals and loaded modules persist between runs. To work
+with values directly, borrow the main state and use the Lua stack API.
+Release the runtime through its owner. Do not close the borrowed state.
+
+### Libraries and ownership
+
 Opening the package library makes the built-in `require("luthr")` module
 available. With selective library loading, include
 `LUTHR_LUA_RUNTIME_LIB_PACKAGE` through the facade or `LUA_LOADLIBK` through
@@ -38,6 +73,14 @@ retired, `luthr_lua_scheduler_release_to_vm()` gives ownership back to the
 VM and invalidates the host's scheduler pointer. Detached work can keep
 running until VM shutdown cancels and retires it.
 
+Use `luthr_lua_task_submit()` to hand the scheduler a prepared coroutine
+and arguments. A scheduled Lua yield hands off execution and discards
+intermediate values. Use ordinary `lua_resume` when the host needs to
+inspect a yield or provide values at the next resume. The convenience
+function `luthr_lua_task_submit_buffer()` loads a chunk without replacing
+the shared `arg` table. A protected load failure leaves the Lua error
+on the host stack.
+
 ## Scheduler configuration
 
 | Field | Default when zero |
@@ -47,6 +90,10 @@ running until VM shutdown cancels and retires it.
 | `carrier_limit` | Process worker limit. An explicit `native_limit` alone selects managed slots plus native permits. |
 | `callback_limit` | Twice the selected number of managed slots |
 | `quantum_instructions` | An elapsed-time scheduling slice checked at safepoints |
+
+A nonzero scheduling quantum rounds up to a multiple of 1,024 VM
+instructions. It controls when tasks can hand off. Use the invocation's
+`instruction_limit` to stop work that exceeds a budget.
 
 Linux uses affinity and visible quotas. macOS uses the online logical CPU count.
 The slot count stays fixed for the scheduler's lifetime. The scheduler starts
@@ -66,13 +113,28 @@ configured ceiling. Excess workers retire at idle boundaries, retaining
 stack affinity for active native frames and pins. The scheduler reports an
 allocation error if shared capacity or the OS prevents worker creation.
 
+## Task completion and event loops
+
 `luthr_lua_task_wait()` and `luthr_lua_task_poll()` return `OK` when an outcome
 is ready. Read `result.status` for the task outcome and `result.lua_status`
 for the Lua status. Wait accepts milliseconds, with zero for a poll and a
 negative value for an indefinite wait. `PENDING` leaves the result record
-unchanged. Register the scheduler's borrowed descriptor for readability, then
-call `luthr_lua_scheduler_drain()` before polling and collecting ready tasks.
-Notifications can coalesce. The scheduler closes the descriptor when freed.
+unchanged.
+
+For an event loop, register the borrowed descriptor from
+`luthr_lua_scheduler_fd()` for readability. Have one dispatcher handle
+notifications for the scheduler.
+
+1. On readability, call `luthr_lua_scheduler_drain()` and check its status.
+   A direct `read()` bypasses rearming and can prevent future wakeups.
+2. Call `luthr_lua_task_poll()` on **every outstanding handle**. A task
+   that finishes during the drain can share the wakeup just consumed.
+3. Collect each ready outcome and free its handle after successful
+   collection. Wait for readability again only after finishing the scan.
+
+The descriptor signals a change. Several tasks can finish on one wakeup,
+and a wakeup can have no remaining result, for example after a synchronous
+wait and collection. The scheduler closes the descriptor when freed.
 
 ## Invocation policy
 
@@ -180,14 +242,17 @@ Cancellation requests stop at supported boundaries. A timeout or cancellation
 does not forcibly interrupt arbitrary native C. Shutdown stops admission and
 requests task cancellation; pending native activations must still unwind.
 Observe completion, collect outcomes and retire registrations before freeing
-the scheduler. A pending result is not proof that cleanup has completed.
+the scheduler. Explicit shutdown permanently closes task admission for
+that VM. To end a group and allow future submissions, free a quiescent
+scheduler without shutting down the VM.
 
 During Linux early boot, `luthr.wait_random_ready()` can wait in the kernel.
 A scheduled task releases its Lua slot during the wait. In a synchronous
 host invocation, the calling thread waits until the syscall returns.
 
 Bounded pipes expose Lua `send`, `recv`, `close`, and `stats` methods. A chunk
-is at most 1024 bytes. Zero configured capacity selects one slot. `send` waits
+is at most 1024 bytes. `luthr_lua_pipe_new()` accepts up to 64 chunk slots.
+Zero selects one slot. `send` waits
 for space and returns the byte count. `recv` waits for a chunk and returns
 `nil` after the pipe is closed and drained. Close wakes pending operations,
 and further sends raise a Lua error. Create pipes inside a protected Lua

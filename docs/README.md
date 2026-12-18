@@ -1,11 +1,22 @@
-# Documentation
+# Luthr documentation
 
-- [Command line](cli.md) covers running Lua, loading modules, and compiling bytecode.
-- [Build and test](building.md) covers supported targets, benchmarks, and SDK installation.
-- [Embedding policy](embedding-policy.md) covers invocation limits, tracing, task ownership, and cleanup.
-- [Embedding benchmark](embedding-benchmark.md) measures synchronous C entry, transaction construction and shared policy lookups.
-- [Runtime specification](coroutine-multiplexing-concept.md) defines observable behavior and compatibility.
-- [Runtime architecture](parallel-state-design.md) describes the shared heap, scheduler, and native boundaries.
-- [Release verification](implementation-plan.md) lists the evidence for qualifying build artifacts.
-- [Source provenance](lua-source.md) records the Lua baseline, checksums, and license notices.
-- [Lua manual](lua/manual.html) is the upstream language, standard-library, and native C API reference.
+## Run or embed Lua
+
+- [Command line and Lua extensions](cli.md) covers the interpreter, bytecode compiler, channels, task groups, sorting and randomness.
+- [Equipment monitor](embedding-example.md) builds a C host that runs blocking native calls and Lua tasks in one VM.
+- [Embedding and execution policy](embedding-policy.md) covers both C interfaces, ownership, scheduling, callbacks, budgets and shutdown.
+- [Lua 5.5 manual](lua/manual.html) describes the upstream language, standard libraries and Lua C API.
+
+## Understand the runtime
+
+- [Runtime contract](runtime-contract.md) explains what stays synchronous, what can run concurrently and what the application must coordinate.
+- [Runtime architecture](parallel-state-design.md) describes the shared heap, stack ownership, scheduler, collector and native code generation.
+- [Native workers](native-worker-expansion.md) explains blocking calls, worker growth, affinity and retirement.
+- [Compatibility exceptions](review-exceptions.md) records the managed process and VM shutdown behavior.
+
+## Build, measure and distribute
+
+- [Building and testing](building.md) lists targets, prerequisites, commands, benchmarks and SDK installation steps.
+- [Embedding benchmark](embedding-benchmark.md) describes the standalone C hosts and how to interpret their measurements.
+- [Release verification](release-verification.md) distinguishes routine checks, release rehearsal, optional hardening and artifact verification.
+- [Lua source provenance](lua-source.md) records archive checksums, test inputs and licensing.

@@ -58,6 +58,11 @@ the locked dependencies on first use. The runtime entry points in
 [`common/`](common/) share setup across six workloads.
 Skynet retains its own implementations and warmup.
 
+The C# projects target `net10.0`. Verify both the SDK and the
+`Microsoft.NETCore.App 10.x` runtime with `dotnet --list-sdks` and
+`dotnet --list-runtimes`. A newer SDK can compile the programs even
+when the runtime needed to launch them is missing.
+
 | Runtime | Scheduled actor | Mailbox | Compute budget |
 | --- | --- | --- | --- |
 | Luthr | `coroutine.spawn` | `coroutine.channel` | Verify N managed slots with `--max-threads N+1` |

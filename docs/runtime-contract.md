@@ -4,7 +4,9 @@
 
 Luthr preserves the observable behavior of Lua 5.5.1 for sequential programs.
 The compatibility contract covers the language, standard libraries,
-interpreter and compiler options, portable bytecode, and the public Lua C API.
+interpreter and compiler options, compatible binary chunks, and the public Lua C API.
+Binary chunks require matching byte order, instruction size and numeric
+representation. Generated machine code stays in the VM and never enters a dump.
 Native modules use the Lua ABI for the selected target and numeric
 configuration. The C89 facade exposes the same Lua API under
 `luthr_lua_*` names, with two-word representations for exact 64-bit integers.
@@ -12,8 +14,8 @@ configuration. The C89 facade exposes the same Lua API under
 Values and identity, lexical scope and mutable captures, metatables, protected
 calls, coroutines, debug hooks, weak tables, finalizers, and close handlers follow
 Lua semantics. The incremental and generational GC controls are available through
-the standard interfaces. The runtime compares portable scripts, binary chunks
-and native modules with the checksum-pinned Lua reference. [Lua source provenance](lua-source.md)
+the standard interfaces. The compatibility suite compares portable scripts,
+binary chunks and native modules with the [pinned Lua reference](lua-source.md).
 
 ## Parallel execution
 
@@ -21,7 +23,17 @@ A scheduler admits multiple coroutines in one VM. Tasks share the heap and
 ordinary Lua object identity. Independent tasks can execute Lua simultaneously
 on separate cores, including table access, capture mutation, allocation, and
 collector activity. Multi-step operations on shared state require application
-coordination.
+coordination. For example, two tasks can read the same value of `t.count`
+before either writes back `t.count + 1`. A single task receiving updates
+through a channel can own that counter.
+
+| Entry | Execution and yield behavior |
+| --- | --- |
+| Ordinary calls and `coroutine.resume` | Run synchronously. An explicit yield returns values to the resumer. |
+| `coroutine.spawn` | Schedule independent work in the VM. No host task handle is created. |
+| SDK task submission | Transfer a coroutine to the scheduler. A yield gives other tasks a turn and discards intermediate values. The host collects the final outcome. |
+| Registered callback | Invoke synchronously on the provider thread. Independent outer entries can overlap up to both admission limits. Yielding across the provider boundary is an error. |
+| CLI `luthr.tasks.run` | Wait for the submitted group, discard normal results and propagate the first failure after cleanup. |
 
 A task owns its coroutine's frames, roots, errors, hooks, and execution policy.
 An execution slot grants managed execution capacity and holds local runtime
@@ -59,7 +71,8 @@ Instruction budgets and tracing belong to the invocation. Cancellation takes
 effect at runtime boundaries. Native code must return before its retained
 activation and roots can retire. Shutdown closes admission and requests task
 cancellation. Completed outcomes stay rooted until the host collects or
-discards them.
+discards them. See [compatibility exceptions](review-exceptions.md) for
+managed process I/O and process exit from spawned work.
 
 The chunk pipe transfers bounded strings incrementally and parks producers or
 consumers when capacity or data is unavailable. Chunk ownership survives

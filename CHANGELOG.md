@@ -4,6 +4,10 @@
 
 ### Added
 
+- Linux AArch64, Linux ARMhf and Apple Silicon now generate native code for
+  eligible callback bodies, numeric and table loops, conditional traces
+  and calls. Portable execution remains available when the host restricts
+  executable memory.
 - Installed C and C++ hosts exercise both embedding APIs under memory
   and instruction limits with static and shared libraries.
 - A Linux host checks concurrent synchronous callbacks with per-stream CPU
