@@ -1152,6 +1152,27 @@ static void registry_field_snapshots(lua_State *L) {
   name[sizeof(name) - 2] = 'a';
   check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
 
+  /* The same address selects the same primary hint. Native callers must
+     be able to borrow either binding, but never a replaced value. */
+  name[sizeof(name) - 2] = 'b';
+  check_registry_field(reader.child, name, 91);
+  require(luaX_trysharedread(reader.child));
+  TValue cached;
+  require(luaA_cachedregistryfield(reader.child, name, &cached));
+  require(ttistable(&cached));
+  Table *second = hvalue(&cached);
+  name[sizeof(name) - 2] = 'a';
+  require(luaA_cachedregistryfield(reader.child, name, &cached));
+  require(ttistable(&cached) && hvalue(&cached) != second);
+  luaX_leavesharedread(reader.child);
+  name[sizeof(name) - 2] = 'b';
+  write_registry_field(L, name, 92);
+  require(luaX_trysharedread(reader.child));
+  require(!luaA_cachedregistryfield(reader.child, name, &cached));
+  luaX_leavesharedread(reader.child);
+  check_registry_field(reader.child, name, 92);
+  name[sizeof(name) - 2] = 'a';
+
   /* Table-valued entries may become weak and then disappear. */
   lua_newtable(L);
   lua_pushliteral(L, "v");

@@ -36,23 +36,9 @@ l_sinline LUA_ARM_INLINE int cachedbinding (global_State *g, const LuaRegistryBi
   return 1;
 }
 
-l_sinline int cachedregistryfield (global_State *g, const LuaRegistryField *field,
-                                   const char *name, uint64_t binding,
-                                   TValue *result) {
-  return field != NULL && field->snapshot.partition_version != NULL &&
-         strcmp(field->name, name) == 0 &&
-         cachedbinding(g, &field->snapshot, binding, result);
-}
-
-int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
-  global_State *g = G(L);
-  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  return cachedregistryfield(g, registryhint(L, name), name, binding, result);
-}
-
 static int __attribute__((noinline)) registryfieldmiss (
     lua_State *L, const char *name, TValue *result, LuaRegistryField *field,
-    uint64_t binding, int collision) {
+    uint64_t binding, int collision, int refresh) {
   TValue registry;
   size_t len = 0;
   /* Probe a bounded cluster only when a different name occupies the
@@ -77,6 +63,8 @@ static int __attribute__((noinline)) registryfieldmiss (
       }
     }
   }
+  /* A carrier can validate a snapshot but cannot borrow new storage. */
+  if (!refresh) return 0;
   if (!luaA_tryregistry(G(L), &registry) || !ttistable(&registry)) return 0;
   while (len <= LUAI_MAXSHORTLEN && name[len] != '\0') len++;
   if (len > LUAI_MAXSHORTLEN) return 0;
@@ -88,16 +76,27 @@ static int __attribute__((noinline)) registryfieldmiss (
   return luaH_readsharedname(L, hvalue(&registry), name, len, result, field);
 }
 
-int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
+/* Search the same bounded cluster under either claim. Otherwise a
+** displaced but valid binding forces every native call to reenter. */
+l_sinline int readregistryfield (lua_State *L, const char *name, TValue *result,
+                                 int refresh) {
   global_State *g = G(L);
   LuaRegistryField *field = registryhint(L, name);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
   if (field != NULL && field->snapshot.partition_version != NULL) {
     if (strcmp(field->name, name) != 0)
-      return registryfieldmiss(L, name, result, field, binding, 1);
+      return registryfieldmiss(L, name, result, field, binding, 1, refresh);
     if (cachedbinding(g, &field->snapshot, binding, result)) return 1;
   }
-  return registryfieldmiss(L, name, result, field, binding, 0);
+  return refresh && registryfieldmiss(L, name, result, field, binding, 0, 1);
+}
+
+int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
+  return readregistryfield(L, name, result, 0);
+}
+
+int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
+  return readregistryfield(L, name, result, 1);
 }
 
 /* A package name has one registry binding per VM. Copy the weak hint
