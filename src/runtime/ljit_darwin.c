@@ -8,6 +8,7 @@
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* A hardened process can have just one MAP_JIT mapping. Share it across
 ** states, keep the metadata outside executable storage and return it when
@@ -50,21 +51,38 @@ static void release (unsigned slot) {
 uintptr_t luaJ_publishread (const Proto *p, LuaLoopSite *site) {
   WriteRequest request = {p, site, 0};
   uintptr_t result = LUA_LOOP_UNAVAILABLE;
-  if (!pthread_jit_write_protect_supported_np() || pending != NULL) return result;
+  int perthread = pthread_jit_write_protect_supported_np();
+  unsigned char *code;
+  if (pending != NULL) return result;
   pthread_mutex_lock(&arena_lock);
   if (arena == NULL) {
-    void *base = mmap(NULL, SLOTS * SLOT_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    int prot = PROT_READ | PROT_WRITE;
+    void *base;
+    if (perthread) prot |= PROT_EXEC;
+    else {
+      long page = sysconf(_SC_PAGESIZE);
+      if (page <= 0 || SLOT_BYTES % page != 0) goto done;
+    }
+    base = mmap(NULL, SLOTS * SLOT_BYTES, prot,
+                MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (base == MAP_FAILED) goto done;
     arena = base;
   }
   if (live == SLOTS) goto done;
   while (used[request.slot]) request.slot++;
+  code = arena + request.slot * SLOT_BYTES;
   used[request.slot] = 1;
   live++;
+  /* Without per-thread protection the callback is an ordinary call.
+  ** Only change permissions on whole, unoccupied pages. Reused slots
+  ** may still be executable from their last publication. */
+  if (!perthread && mprotect(code, SLOT_BYTES, PROT_READ | PROT_WRITE) != 0) {
+    release(request.slot);
+    goto done;
+  }
   pending = &request;
-  if (pthread_jit_write_with_callback_np(writecode, &request)) {
-    unsigned char *code = arena + request.slot * SLOT_BYTES;
+  if (pthread_jit_write_with_callback_np(writecode, &request) &&
+      (perthread || mprotect(code, SLOT_BYTES, PROT_READ | PROT_EXEC) == 0)) {
     sys_icache_invalidate(code, SLOT_BYTES);
     site->allocation = code;
     site->codesize = SLOT_BYTES;

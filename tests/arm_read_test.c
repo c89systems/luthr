@@ -11,6 +11,10 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
+
 #define require(x)                                                             \
   do {                                                                         \
     if (!(x)) {                                                                \
@@ -111,14 +115,7 @@ static void compare(lua_State *L, LuaLoopSite *site, int timed) {
          samples, count, portable * 1000, jit * 1000, portable / jit);
 }
 
-int main(int argc, char **argv) {
-  int timed = argc == 2 && !strcmp(argv[1], "--measure");
-  int denied = argc == 2 && !strcmp(argv[1], "--deny");
-#if defined(__linux__)
-  deny = denied;
-#else
-  require(!denied);
-#endif
+static lua_State *warmup(LuaLoopSite **loop) {
   lua_State *L = luaL_newstate();
   require(L != NULL);
   luaL_openlibs(L);
@@ -132,6 +129,22 @@ int main(int argc, char **argv) {
   require(site->flags == LUA_LOOP_READ);
   lua_gc(L, LUA_GCCOLLECT);
   run(L, 4096, 17);
+  *loop = site;
+  return L;
+}
+
+int main(int argc, char **argv) {
+  int timed = argc == 2 && !strcmp(argv[1], "--measure");
+  int denied = argc == 2 && !strcmp(argv[1], "--deny");
+#if defined(__linux__)
+  deny = denied;
+#else
+  require(!denied);
+  fprintf(stderr, "Apple JIT protection: %s\n",
+          pthread_jit_write_protect_supported_np() ? "per-thread" : "per-page");
+#endif
+  LuaLoopSite *site;
+  lua_State *L = warmup(&site);
 #if defined(__linux__)
   require(attempts == 1);
 #endif
@@ -142,6 +155,18 @@ int main(int argc, char **argv) {
             site->entry > (uintptr_t)LUA_LOOP_UNAVAILABLE);
     require(site->entry != (uintptr_t)luaJ_readloop);
   }
+#if defined(__APPLE__)
+  /* Recycle code pages while the original entry remains callable. */
+  lua_Integer expected = run(L, 8192, 17);
+  for (int i = 0; i < 2; ++i) {
+    LuaLoopSite *other;
+    lua_State *second = warmup(&other);
+    require(other->allocation && other->allocation != site->allocation);
+    require(run(second, 8192, 17) == expected);
+    lua_close(second);
+    require(run(L, 8192, 17) == expected);
+  }
+#endif
   compare(L, site, timed);
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);

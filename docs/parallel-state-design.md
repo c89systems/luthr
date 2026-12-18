@@ -573,8 +573,10 @@ and calls the runtime for division after guarding the divisor. A failed
 compilation or denied executable mapping selects the portable executor.
 
 On Apple Silicon the runtime shares one 2 MiB `MAP_JIT` region across
-states, with 128 slots. A write callback emits into a reserved slot, and
-the runtime invalidates the instruction cache before publishing its entry.
+states, with 128 slots. A write callback emits into a reserved slot.
+Where macOS lacks per-thread JIT write protection, the runtime switches
+only that slot's pages from writable to executable. It invalidates the
+instruction cache before publishing the entry.
 The last freed slot releases the mapping. Hardened applications need
 [Apple's JIT entitlement](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
 to use native code. Hosts enforcing a JIT callback allowlist must load
