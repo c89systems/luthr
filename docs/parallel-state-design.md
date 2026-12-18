@@ -611,8 +611,10 @@ Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
 callback bodies, numeric and table loops, conditional integer traces and
 loops that invoke Lua and C functions. They share the bytecode verifier,
 table access and writer protocols, conditional trace planner and argument
-analysis. An argument publisher can embed known literal observations and
-publish the remaining arguments from the live stack. ARMhf uses aligned
+analysis. An argument publisher can embed literals whose loads execute
+on every path to the call. When a comparison writes either `false` or
+`true` to the same register, the publisher reads the live stack tag
+directly. That tag encodes the complete boolean value. ARMhf uses aligned
 64-bit exclusive stores for these observations.
 
 The ARM backends share control flow and emit native integer and

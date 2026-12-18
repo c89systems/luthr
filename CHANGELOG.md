@@ -133,5 +133,7 @@
 
 ### Fixed
 
+- Compiled loops now pass the correct boolean to C callbacks when a Lua
+  comparison evaluates to false.
 - Automatic parallelism counts available logical CPUs, including SMT
   siblings, subject to CPU quotas and worker limits.

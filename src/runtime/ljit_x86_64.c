@@ -1022,7 +1022,13 @@ static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
   emit(e, 0xf3, 0x0f, 0x1e, 0xfa);  /* endbr64 */
   for (i = 0; i < limit; ++i) {
     if ((dynamic >> i) & 1u) continue;
-    immediate(e, 0, literals[i]);
+    if (literals[i] == ARGUMENT_LIVE_TAG) {
+      emit(e, 0x0f, 0xb6, 0x86);  /* movzx eax, byte [rsi + tag] */
+      word(e, tagoffset(i));
+      emit(e, 0xff, 0xc0);  /* inc eax */
+      emit(e, 0x48, 0xc1, 0xe0, LUA_ARGUMENT_TAG_SHIFT);  /* shl rax */
+    }
+    else immediate(e, 0, literals[i]);
     emit(e, 0x48, 0x89, 0x87);  /* release store to [rdi + argument offset] */
     word(e, offsetof(LuaStackGate, arguments) + i * sizeof(uintptr_t));
   }

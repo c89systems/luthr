@@ -6,6 +6,10 @@ static int localoperation (OpCode op) {
 }
 
 #if !defined(HARDSTACKTESTS)
+/* Packed values always have a nonzero high tag. Zero requests full
+** dynamic packing. This marker requests just the live stack tag. */
+enum { ARGUMENT_LIVE_TAG = 1 };
+
 static uint64_t literalargument (const Proto *p, Instruction ins) {
   TValue value;
   switch (GET_OPCODE(ins)) {
@@ -20,8 +24,7 @@ static uint64_t literalargument (const Proto *p, Instruction ins) {
 }
 
 /* A publisher runs with the ordinary stack ticket after installing the
-** C frame. Literal words come from its live prototype. An incoming jump
-** cuts off the knowledge before its target, including any skipped loads. */
+** C frame. Only loads after the last incoming branch can supply literals. */
 static int planarguments (const Proto *p, uint64_t *values, unsigned *mask,
     const Instruction *body, unsigned pc, unsigned base, unsigned count) {
   uint64_t literals[MAXARG_A + 1] = {0};
@@ -35,6 +38,14 @@ static int planarguments (const Proto *p, uint64_t *values, unsigned *mask,
       unsigned target = cast_uint(cast_int(i) + 1 + GETARG_sJ(body[i]));
       if (target > first && target <= pc) first = target;
     }
+  }
+  /* LFALSESKIP ends the backward scan and can skip the first load.
+  ** If both paths write the same boolean slot, its tag is the whole value. */
+  if (first > 0 && first < pc && GET_OPCODE(body[first - 1]) == OP_LFALSESKIP) {
+    int reg = GETARG_A(body[first - 1]);
+    if (GET_OPCODE(body[first]) == OP_LOADTRUE && GETARG_A(body[first]) == reg)
+      literals[reg] = ARGUMENT_LIVE_TAG;
+    ++first;
   }
   for (i = first; i < pc; ++i) {
     Instruction setup = body[i];

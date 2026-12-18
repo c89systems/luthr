@@ -1,6 +1,5 @@
 /* Shared AArch64 and A32 lowering. See lua.h. */
 #include "ljit_table.h"
-#include "ljit_arguments.h"
 
 static int nativecallready (const LuaLoopFrame *frame) {
   lua_State *L = frame->thread;

@@ -397,13 +397,21 @@ static void scratch (Emitter *e, unsigned dst, unsigned offset) {
   addoffset(e, dst, 13, offset + 8);
 }
 
+#include "ljit_arguments.h"
+
 static void publisher (Emitter *e, uint64_t *values, unsigned mask, unsigned n) {
   _Static_assert(offsetof(LuaStackGate, arguments) % 8 == 0, "aligned observations");
   emit(e, 0xe92d0030);  /* push {r4,r5} */
   for (unsigned i = 0; i < n; ++i) {
     if (mask & (1u << i)) continue;
     addoffset(e, 12, 0, offsetof(LuaStackGate, arguments) + i * sizeof(uint64_t));
-    pair(e, 2, values[i]);
+    if (values[i] == ARGUMENT_LIVE_TAG) {
+      immediate(e, 2, 0);
+      memory(e, 0xe5d00000, 3, 1, slot(i) + offsetof(TValue, tt_));
+      addoffset(e, 3, 3, 1);
+      emit(e, 0xe1a03003 | ((LUA_ARGUMENT_TAG_SHIFT - 32) << 7));  /* lsl r3,r3 */
+    }
+    else pair(e, 2, values[i]);
     emit(e, 0xf57ff05b);  /* dmb ish */
     emit(e, 0xe1bc4f9f);  /* ldrexd r4,r5,[ip] */
     emit(e, 0xe1ac4f92);  /* strexd r4,r2,r3,[ip] */

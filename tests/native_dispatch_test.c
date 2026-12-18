@@ -251,7 +251,30 @@ static void check_call_sequence(lua_State *L) {
   lua_pop(L, 1);
 }
 
+static int check_boolean_argument(lua_State *L) {
+  int value = lua_toboolean(L, 1);
+  require(lua_isboolean(L, 1) && lua_isboolean(L, 2));
+  require(value == lua_toboolean(L, 2));
+  require(lua_tointeger(L, 3) == 1);
+  if (lua_gettop(L) != 3)
+    require(lua_gettop(L) == 5 && lua_tointeger(L, 4) == 2 &&
+            lua_tointeger(L, 5) == 3);
+  return 0;
+}
+
 static void check_calls(lua_State *L) {
+  /* Exercise both outcomes at the same hot call sites, with the comparison
+   * in different slots, a short fallback call and a literal-only suffix. */
+  require(luaL_loadstring(
+              L, "local f=...; local function run(m,n,expected) "
+                 "for i=1,600 do f(m==n,expected,1,2,3) end "
+                 "for i=1,600 do f(expected,m==n,1,2,3) end "
+                 "for i=1,600 do f(m==n,expected,1) end end "
+                 "run(2,-1,false); run(2,2,true); run(2,-1,false); "
+                 "local m,n=2,-1; for i=1,600 do f(m==n,false,1,2,3) end") ==
+          LUA_OK);
+  lua_pushcfunction(L, check_boolean_argument);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
   require(luaL_loadstring(L, "local function run(f) local x; "
                              "for i=1,600 do x=f() end; return x end; "
                              "assert(run(...) == 42); "
