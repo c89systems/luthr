@@ -1,10 +1,10 @@
-/* Apple Silicon executable storage for bounded read loops. See lua.h. */
+/* Apple Silicon executable storage for guarded loops and callbacks. See lua.h. */
 #define LUA_CORE
 #include "lprefix.h"
 
 #include "ljit.h"
 
-#if LUA_ARM_READ_JIT
+#if LUA_ARM_JIT
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -34,9 +34,10 @@ static int writecode (void *context) {
   const WriteRequest *request = pending;
   pending = NULL;
   if (request == NULL || request != context || request->slot >= SLOTS ||
-      !used[request->slot] || request->site->flags != LUA_LOOP_READ)
+      !used[request->slot] ||
+      __atomic_load_n(&request->site->entry, __ATOMIC_RELAXED) != LUA_LOOP_BUILDING)
     return 0;
-  return luaJ_emitread(request->proto, request->site,
+  return luaJ_emitcode(request->proto, request->site,
                        arena + request->slot * SLOT_BYTES, SLOT_BYTES);
 }
 PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(writecode);
@@ -48,7 +49,7 @@ static void release (unsigned slot) {
     arena = NULL;
 }
 
-uintptr_t luaJ_publishread (const Proto *p, LuaLoopSite *site) {
+uintptr_t luaJ_publishcode (const Proto *p, LuaLoopSite *site) {
   WriteRequest request = {p, site, 0};
   uintptr_t result = LUA_LOOP_UNAVAILABLE;
   int perthread = pthread_jit_write_protect_supported_np();
@@ -95,7 +96,7 @@ uintptr_t luaJ_publishread (const Proto *p, LuaLoopSite *site) {
   return result;
 }
 
-void luaJ_releaseread (void *code) {
+void luaJ_releasecode (void *code) {
   pthread_mutex_lock(&arena_lock);
   release(cast_uint((cast(unsigned char *, code) - arena) / SLOT_BYTES));
   pthread_mutex_unlock(&arena_lock);

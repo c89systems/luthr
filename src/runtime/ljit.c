@@ -21,16 +21,10 @@
 #include "lopcodes.h"
 #include "ltable.h"
 
-#if defined(__x86_64__) && defined(__linux__)
-#define NATIVE_LOOPS 1
+#if (defined(__x86_64__) && defined(__linux__)) || LUA_ARM_JIT
+#define NATIVE_CODE 1
 #else
-#define NATIVE_LOOPS 0
-#endif
-
-#if NATIVE_LOOPS || (defined(__aarch64__) && defined(__linux__))
-#define NATIVE_CALLS 1
-#else
-#define NATIVE_CALLS 0
+#define NATIVE_CODE 0
 #endif
 
 enum {
@@ -203,7 +197,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
   uint64_t entries = 0, targets = 0, openinputs = 0;
-#if NATIVE_LOOPS
+#if NATIVE_CODE
   if (GET_OPCODE(branch) == OP_JMP && end + 1 < p->sizecode) {
     span = -GETARG_sJ(branch);
     if (span < JIT_MIN_WORDS || span > LUA_LOOP_MAX_WORDS || span > end + 1)
@@ -433,7 +427,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       if (GETARG_A(p->code[pc]) == callee) return -1;
     loopdispatch = LUA_NATIVE_RESULT_LOOP;
   }
-  if (!NATIVE_LOOPS || flags != NULL) {
+  if (LUA_PORTABLE_INTEGER_LOOPS || flags != NULL) {
     unsigned plan;
     if (flags == NULL) flags = &plan;
     *flags = 0;
@@ -452,14 +446,10 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     }
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
-    if (!NATIVE_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
-#if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
-#if LUA_PORTABLE_NUMERIC_LOOPS
-      *flags = luaJ_numericloopflags(p, p->code + start, span);
-#else
-      *flags = 0;
-#endif
+    if (LUA_PORTABLE_INTEGER_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
 #if LUA_PORTABLE_INTEGER_LOOPS
+      unsigned general = *flags;
+      *flags = luaJ_numericloopflags(p, p->code + start, span);
 #if defined(__arm__) && !defined(HARDMEMTESTS)
       if (*flags == 0 && first == OP_NEWTABLE &&
           luaJ_literalloopvalid(p, p->code + start, span))
@@ -470,7 +460,6 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           GET_OPCODE(p->code[start]) == OP_MOVE &&
           luaJ_captureloopvalid(p, p->code + start, span))
         *flags = LUA_LOOP_CAPTURE;
-#endif
 #endif
 #if LUA_PORTABLE_FIELD_LOOPS
       if (*flags == 0 && fields && luaJ_fieldloopvalid(p->code + start, span))
@@ -483,7 +472,14 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         *flags |= LUA_LOOP_BOUNDED | LUA_LOOP_NATIVE_CALLS |
           (storage ? 0 : LUA_LOOP_STACK_ONLY);
 #endif
-      if (*flags == 0) return -1;
+      if (*flags == 0) {
+        if (!LUA_ARM_JIT) return -1;
+        *flags = general;
+      }
+      else if (general & LUA_LOOP_METHOD)
+        *flags = general;  /* receiver occupies the high byte */
+      else if (*flags == LUA_LOOP_FIELDS)
+        *flags |= general & LUA_LOOP_BOUNDED;
 #else
       return -1;
 #endif
@@ -655,6 +651,47 @@ static unsigned callslotmasks (const Proto *p, uint32_t *masks) {
 #endif
 
 
+#if LUA_PORTABLE_INTEGER_LOOPS
+static uintptr_t portablecallback (const Proto *p, LuaLoopSite *site) {
+  site->captureadds = luaJ_portableincrements(p);
+#if LUA_ARM_VARIANTS
+  if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED))
+    return cast(uintptr_t, luaJ_portablecall_ordered);
+#endif
+  return cast(uintptr_t, luaJ_portablecall);
+}
+
+/* The portable plans use the same validated site. Bind a numeric plan
+** only after code generation has declined the site. */
+static uintptr_t portableloop (lua_State *L, Proto *p, LuaLoopSite *site) {
+  unsigned flags = site->flags;
+  UNUSED(L); UNUSED(p);
+  if (flags == LUA_LOOP_READ) return cast(uintptr_t, luaJ_readloop);
+  if (flags & LUA_LOOP_METHOD) {
+#if LUA_PORTABLE_NATIVE_LOOPS
+    if (nativecallloopvalid(p, site->pc, site->pc + cast_int(site->words) - 1))
+      return cast(uintptr_t, luaJ_nativecallloop);
+#endif
+    return LUA_LOOP_UNAVAILABLE;
+  }
+  if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
+#if LUA_PORTABLE_FLOAT_PLAN
+    if (!luaJ_bindnumeric(L, p, site)) return LUA_LOOP_UNAVAILABLE;
+#endif
+    return cast(uintptr_t, luaJ_numericloop);
+  }
+  if (flags & LUA_LOOP_FIELDS) return cast(uintptr_t, luaJ_fieldloop);
+#if defined(__arm__)
+  if (flags == LUA_LOOP_LITERAL) return cast(uintptr_t, luaJ_literalloop);
+#endif
+  if (flags & LUA_LOOP_CAPTURE) return cast(uintptr_t, luaJ_captureloop);
+#if LUA_PORTABLE_NATIVE_LOOPS
+  if (flags & LUA_LOOP_NATIVE_CALLS) return cast(uintptr_t, luaJ_nativecallloop);
+#endif
+  return LUA_LOOP_UNAVAILABLE;
+}
+#endif
+
 void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
@@ -688,23 +725,15 @@ void luaJ_lower (lua_State *L, Proto *p) {
         memcpy(cast(void *, luaJ_calltraceplan(sites)), &trace, sizeof(trace));
 #endif
 #endif
-#if !NATIVE_LOOPS
-      if (!NATIVE_CALLS || (flags & LUA_CALL_MANAGED)) {
-#if LUA_ARM_VARIANTS
-        if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED))
-          sites->entry = cast(uintptr_t, luaJ_portablecall_ordered);
-        else
-#endif
-        sites->entry = cast(uintptr_t, luaJ_portablecall);
-        sites->captureadds = luaJ_portableincrements(p);
-      }
+#if !NATIVE_CODE
+      sites->entry = portablecallback(p, sites);
 #endif
       if (flags & LUA_CALL_MANAGED) {
         p->loops = sites;
         p->sizeloops = 1;
       }
       else p->nativecall = sites;
-      if (NATIVE_LOOPS || (flags & LUA_CALL_MANAGED))
+      if (NATIVE_CODE || (flags & LUA_CALL_MANAGED))
         p->dispatch[0].opcode = LUA_NATIVE_BODY;
     }
     return;
@@ -721,42 +750,13 @@ void luaJ_lower (lua_State *L, Proto *p) {
     if (start < 0) continue;
     sites[count++] = (LuaLoopSite){
       .pc = start, .words = cast_uint(pc - start + 1),
-      .entry = NATIVE_LOOPS ? LUA_LOOP_COLD : LUA_LOOP_UNAVAILABLE,
+      .entry = NATIVE_CODE ? LUA_LOOP_COLD : LUA_LOOP_UNAVAILABLE,
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
-    if (!NATIVE_LOOPS && flags == LUA_LOOP_READ)
-      sites[count - 1].entry = LUA_ARM_READ_JIT ? LUA_LOOP_COLD
-                                               : cast(uintptr_t, luaJ_readloop);
-#if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
-    if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
-#if LUA_PORTABLE_FLOAT_PLAN
-      if (!luaJ_bindnumeric(L, p, &sites[count - 1])) continue;
-#elif LUA_PORTABLE_NUMERIC_LOOPS
-      sites[count - 1].entry = cast(uintptr_t, luaJ_numericloop);
-#endif
-    }
-#if LUA_PORTABLE_FIELD_LOOPS
-    else if (flags == LUA_LOOP_FIELDS)
-      sites[count - 1].entry = cast(uintptr_t, luaJ_fieldloop);
-#endif
-#if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
-    else if (flags == LUA_LOOP_LITERAL)
-      sites[count - 1].entry = cast(uintptr_t, luaJ_literalloop);
-#endif
 #if LUA_PORTABLE_INTEGER_LOOPS
-    else if ((flags & LUA_LOOP_CAPTURE) &&
-             !(LUA_AARCH64_NATIVE_LOOPS && (flags & LUA_LOOP_NATIVE_CALLS)))
-      sites[count - 1].entry = cast(uintptr_t, luaJ_captureloop);
-#endif
-#if LUA_PORTABLE_NATIVE_LOOPS
-    else if (flags & LUA_LOOP_NATIVE_CALLS)
-      sites[count - 1].entry = cast(uintptr_t, luaJ_nativecallloop);
-#endif
-#if LUA_AARCH64_NATIVE_LOOPS
-    else if (flags & LUA_LOOP_NATIVE_CALLS)
-      sites[count - 1].entry = LUA_LOOP_COLD;
-#endif
+    if (!LUA_ARM_JIT || flags == LUA_LOOP_LITERAL)
+      sites[count - 1].entry = portableloop(L, p, &sites[count - 1]);
 #endif
     p->dispatch[start].opcode = dispatch;
   }
@@ -779,7 +779,7 @@ LuaLoopSite *luaJ_loopat (const Proto *p, int pc) {
 }
 
 
-#if NATIVE_CALLS || LUA_ARM_READ_JIT
+#if NATIVE_CODE
 #if defined(__aarch64__) && defined(__linux__)
 static pthread_once_t sync_core_once = PTHREAD_ONCE_INIT;
 static int sync_core_supported;
@@ -804,8 +804,7 @@ static int synccompiledcode (void) {
 ** distinct from the allocator-backed portable numeric plans. */
 static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   UNUSED(L);
-  return site->flags == LUA_LOOP_READ ? luaJ_publishread(p, site)
-                                      : LUA_LOOP_UNAVAILABLE;
+  return luaJ_publishcode(p, site);
 }
 #else
 static int reservebytes (global_State *g, size_t bytes) {
@@ -815,24 +814,6 @@ static int reservebytes (global_State *g, size_t bytes) {
   } while (!__atomic_compare_exchange_n(&g->native_loop_bytes, &capacity,
              capacity + bytes, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   return 1;
-}
-
-
-static int emitcode (const Proto *p, const LuaLoopSite *site,
-                     unsigned char *code, size_t codesize) {
-#if LUA_ARM_READ_JIT
-  if (site->flags == LUA_LOOP_READ)
-    return luaJ_emitread(p, site, code, codesize);
-#endif
-#if NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
-  if (site != p->nativecall && !(site->flags & LUA_CALL_MANAGED))
-    return luaJ_emit(p, site, code, codesize);
-#endif
-#if NATIVE_CALLS
-  return luaJ_emitcall(p, code, codesize);
-#else
-  return 0;
-#endif
 }
 
 /* Only whole pages within the allocator's payload become executable. Both
@@ -851,8 +832,8 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     switch (op) {
       case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;
       case OP_GETFIELD: case OP_GETUPVAL: estimate += 176; break;
-#if LUA_AARCH64_NATIVE_LOOPS
-      case OP_CALL: estimate += 160; break;  /* call and resume guards */
+#if LUA_ARM_JIT
+      case OP_CALL: estimate += 192; break;  /* call and resume guards */
 #endif
       default: estimate += 112; break;
     }
@@ -864,12 +845,12 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   if (allocation != NULL) {
     address = cast(uintptr_t, allocation);
     code = allocation + (page - address % page) % page;
-    if (emitcode(p, site, code, codesize)) {
+    if (luaJ_emitcode(p, site, code, codesize)) {
       __builtin___clear_cache(cast_charp(code), cast_charp(code + codesize));
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
 #if defined(__aarch64__) && defined(__linux__)
         /* Loop entries keep the fallback opcode in this field. */
-        if (site == p->nativecall)
+        if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
           site->synced = cast(unsigned short, synccompiledcode());
 #endif
         site->allocation = allocation;
@@ -899,9 +880,10 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
       code = compile(L, p, site);
       if (code > LUA_LOOP_UNAVAILABLE)
         __atomic_fetch_add(&p->loopbytes, site->allocsize, __ATOMIC_RELAXED);
-#if LUA_ARM_READ_JIT
-      else if (site->flags == LUA_LOOP_READ)
-        code = cast(uintptr_t, luaJ_readloop);
+#if LUA_ARM_JIT
+      else if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
+        code = portablecallback(p, site);
+      else code = portableloop(L, p, site);
 #endif
       errno = saved;
       __atomic_store_n(&site->entry, code, __ATOMIC_RELEASE);
@@ -926,9 +908,9 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t b
     uintptr_t code = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
     lua_assert(code != LUA_LOOP_BUILDING);  /* a compiling frame keeps its Proto live */
     if (code <= LUA_LOOP_UNAVAILABLE || site->allocation == NULL) continue;
-#if defined(__APPLE__) && LUA_ARM_READ_JIT
-    if (site->flags == LUA_LOOP_READ) {
-      if (!retire) luaJ_releaseread(site->allocation);
+#if defined(__APPLE__) && LUA_ARM_JIT
+    if (site->codesize != 0) {
+      if (!retire) luaJ_releasecode(site->allocation);
       continue;
     }
 #endif

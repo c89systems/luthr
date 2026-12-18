@@ -144,7 +144,7 @@ static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
   setobj2s(L, base, p1);
   setobj2s(L, base + 1, p2);
   luaJ_initcallslots(p, site, base, base + p->maxstacksize);
-  exit = p->code[cast(LuaCallCode, body)(L, base, closure)];
+  exit = p->code[luaJ_runcall(body, site, L, base, closure)];
   op = GET_OPCODE(exit);
   if ((op == OP_RETURN0 || op == OP_RETURN1) &&
       !gethookmask(L) && !luaTK_hasstops(L)) {

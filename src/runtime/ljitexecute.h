@@ -16,8 +16,12 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
     [OP_RETURN0] = &&exit, [OP_RETURN1] = &&exit
   };
   const Proto *p = closure->p;
+#if LUA_PORTABLE_INTEGER_LOOPS
   const LuaLoopSite *site = p->nativecall != NULL ? p->nativecall : p->loops;
   const uint32_t increments = site->captureadds;
+#else
+  const uint32_t increments = 0;
+#endif
   const Instruction *pc = p->code;
   unsigned budget = L->poll_remaining;
   Instruction ins;

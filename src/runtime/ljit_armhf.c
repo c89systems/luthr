@@ -5,7 +5,11 @@
 #include <string.h>
 
 #include "ljit.h"
-#if LUA_ARM_READ_JIT
+#if LUA_ARM_JIT
+#include "laccess.h"
+#include "lbuiltin.h"
+#include "ldebug.h"
+#include "lscheduler.h"
 #include "ljitcall.h"
 #include "ltask.h"
 
@@ -147,6 +151,10 @@ static lua_Integer quotient (lua_Integer x, lua_Integer y) {
   return luaV_idiv(NULL, x, y);
 }
 
+static lua_Integer remainderfloor (lua_Integer x, lua_Integer y) {
+  return luaV_mod(NULL, x, y);
+}
+
 static void addpair (Emitter *e) {
   emit(e, 0xe0900002);  /* adds r0,r0,r2 */
   emit(e, 0xe0a11003);  /* adc r1,r1,r3 */
@@ -159,7 +167,7 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
   if (op == OP_ADDI) pair(e, 2, l_castS2U(GETARG_sC(ins)));
   else {
     unsigned c = GETARG_C(ins);
-    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK ||
+    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK || op == OP_MODK ||
         op == OP_BANDK || op == OP_BORK || op == OP_BXORK) {
       const TValue *value = &p->k[c];
       if (!ttisinteger(value)) { branch(e, ALWAYS, EXIT_LABEL); return; }
@@ -182,10 +190,10 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
       emit(e, 0xe021b291);  /* mla r1,r1,r2,r11 */
       move(e, 0, 10);
       break;
-    case OP_IDIV: case OP_IDIVK:
+    case OP_IDIV: case OP_IDIVK: case OP_MODK:
       emit(e, 0xe192c003);  /* orrs r12,r2,r3 */
       branch(e, EQ, EXIT_LABEL);
-      call(e, cast(uintptr_t, quotient));
+      call(e, op == OP_MODK ? cast(uintptr_t, remainderfloor) : cast(uintptr_t, quotient));
       break;
     default: {
       unsigned bits = (op == OP_BAND || op == OP_BANDK) ? 0xe0000000 :
@@ -232,10 +240,134 @@ static void loopedge (Emitter *e, unsigned control, unsigned words) {
   immediate(e, EXIT_PC, words);
 }
 
-static int nativecallready (const LuaLoopFrame *frame) {
-  lua_State *L = frame->thread;
-  return frame->call->u.l.captures == 0 && L->policy == NULL &&
-         !luaTK_hasstops(L) && !luaC_tracing(L);
+enum { TAGREG = 12 };
+
+static void framearg (Emitter *e) {
+  memory(e, 0xe5900000, 0, 13, 4);
+}
+
+static void budget (Emitter *e, int save) {
+  memory(e, save ? 0xe5800000 : 0xe5900000, BUDGET, THREAD,
+         offsetof(lua_State, poll_remaining));
+}
+
+static void callbackframe (Emitter *e) {
+  emit(e, 0xe92d4df0);
+  move(e, THREAD, 0);
+  move(e, BASE, 1);
+  move(e, CLOSURE, 2);
+}
+
+static void callbackexit (Emitter *e) {
+  emit(e, 0xe8bd8df0);
+}
+
+static void loopframe (Emitter *e, unsigned bytes) {
+  emit(e, 0xe92d4df0);
+  immediate(e, 12, bytes + 8);
+  emit(e, 0xe04dd00c);  /* sub sp,sp,ip */
+  memory(e, 0xe5800000, 0, 13, 4);
+  memory(e, 0xe5900000, THREAD, 0, offsetof(LuaLoopFrame, thread));
+  memory(e, 0xe5900000, BASE, 0, offsetof(LuaLoopFrame, base));
+  memory(e, 0xe5900000, CLOSURE, 0, offsetof(LuaLoopFrame, closure));
+  budget(e, 0);
+}
+
+static void returnloop (Emitter *e, unsigned bytes) {
+  budget(e, 1);
+  move(e, 0, EXIT_PC);
+  immediate(e, 12, bytes + 8);
+  emit(e, 0xe08dd00c);  /* add sp,sp,ip */
+  callbackexit(e);
+}
+
+static void reloadframe (Emitter *e) {
+  framearg(e);
+  memory(e, 0xe5900000, BASE, 0, offsetof(LuaLoopFrame, base));
+  memory(e, 0xe5900000, 0, 0, offsetof(LuaLoopFrame, call));
+  memory(e, 0xe5900000, 1, 0, offsetof(CallInfo, u.l.captures));
+  memory(e, 0xe5900000, 2, 0, offsetof(CallInfo, u.l.captures) + 4);
+  emit(e, 0xe1911002);  /* orrs r1,r1,r2 */
+  branch(e, NE, EXIT_LABEL);
+}
+
+static unsigned immediatecompare (Emitter *e, unsigned a, int b, OpCode op) {
+  int reverse = op == OP_GTI || op == OP_LEI;
+  loadvalue(e, reverse ? 2 : 0, a);
+  pair(e, reverse ? 0 : 2, l_castS2U(b));
+  emit(e, 0xe1500002);  /* cmp r0,r2 */
+  if (op == OP_EQI) {
+    emit(e, 0x01510003);  /* cmpeq r1,r3 */
+    return EQ;
+  }
+  emit(e, 0xe0d1c003);  /* sbcs r12,r1,r3 */
+  return op == OP_GEI || op == OP_LEI ? GE : LT;
+}
+
+static void compareequal (Emitter *e, unsigned a, unsigned b) {
+  addoffset(e, 0, BASE, slot(a));
+  addoffset(e, 1, BASE, slot(b));
+  call(e, cast(uintptr_t, comparevalues));
+  compare(e, 0, 0);
+  branch(e, MI, EXIT_LABEL);
+}
+
+static void negate (Emitter *e, unsigned a, unsigned b) {
+  loadvalue(e, 0, b);
+  loadtag(e, b);
+  compare(e, TAGREG, LUA_VNUMINT);
+  unsigned floating = jump(e, NE);
+  emit(e, 0xe2700000);  /* rsbs r0,r0,#0 */
+  emit(e, 0xe2e11000);  /* rsc r1,r1,#0 */
+  unsigned done = jump(e, ALWAYS);
+  if (!linkbranch(e, floating, e->count)) return;
+  guardtag(e, b, LUA_VNUMFLT);
+  emit(e, 0xe2211102);  /* eor r1,r1,#0x80000000 */
+  if (!linkbranch(e, done, e->count)) return;
+  storevalue(e, a);
+  storetag(e, a);
+}
+
+/* VFPv3 has no signed 64-bit conversion. The hard-float ABI returns
+** the converted integer in d0. Load the right operand last, keeping
+** the left in a private spill slot across this helper. */
+static lua_Number tofloat64 (lua_Integer n) { return cast_num(n); }
+
+static void floatoperand (Emitter *e, unsigned dst, unsigned source) {
+  if (dst) emit(e, 0xed2d0b02);  /* vpush {d0} */
+  loadvalue(e, 0, source);
+  loadtag(e, source);
+  compare(e, TAGREG, LUA_VNUMFLT);
+  unsigned integer = jump(e, NE);
+  emit(e, 0xec410b10);  /* vmov d0,r0,r1 */
+  unsigned done = jump(e, ALWAYS);
+  if (!linkbranch(e, integer, e->count)) return;
+  if (dst) {
+    compare(e, TAGREG, LUA_VNUMINT);
+    emit(e, 0x128dd008);  /* addne sp,sp,#8 on guard failure */
+    branch(e, NE, EXIT_LABEL);
+  }
+  else guardtag(e, source, LUA_VNUMINT);
+  call(e, cast(uintptr_t, tofloat64));
+  if (!linkbranch(e, done, e->count)) return;
+  if (dst) {
+    emit(e, 0xeeb01b40);  /* vmov.f64 d1,d0 */
+    emit(e, 0xecbd0b02);  /* vpop {d0} */
+  }
+}
+
+static void floatconstant (Emitter *e, uint64_t bits) {
+  pair(e, 0, bits);
+  emit(e, 0xec410b11);  /* vmov d1,r0,r1 */
+}
+
+static void floatresult (Emitter *e, unsigned a, OpCode op) {
+  emit(e, op == OP_SUB || op == OP_SUBK ? 0xee300b41 :  /* vsub.f64 d0,d0,d1 */
+          op == OP_MUL || op == OP_MULK ? 0xee200b01 :  /* vmul.f64 d0,d0,d1 */
+                                          0xee300b01); /* vadd.f64 d0,d0,d1 */
+  emit(e, 0xec510b10);  /* vmov r0,r1,d0 */
+  storevalue(e, a);
+  tag(e, a, LUA_VNUMFLT);
 }
 
 static void readframe (Emitter *e) {
@@ -260,5 +392,31 @@ static void readexit (Emitter *e) {
   emit(e, 0xe8bd8df0);  /* pop {r4-r8,r10,r11,pc} */
 }
 
-#include "ljit_arm_read.h"
+static void scratch (Emitter *e, unsigned dst, unsigned offset) {
+  addoffset(e, dst, 13, offset + 8);
+}
+
+static void publisher (Emitter *e, uint64_t *values, unsigned mask, unsigned n) {
+  _Static_assert(offsetof(LuaStackGate, arguments) % 8 == 0, "aligned observations");
+  emit(e, 0xe92d0030);  /* push {r4,r5} */
+  for (unsigned i = 0; i < n; ++i) {
+    if (mask & (1u << i)) continue;
+    addoffset(e, 12, 0, offsetof(LuaStackGate, arguments) + i * sizeof(uint64_t));
+    pair(e, 2, values[i]);
+    emit(e, 0xf57ff05b);  /* dmb ish */
+    emit(e, 0xe1bc4f9f);  /* ldrexd r4,r5,[ip] */
+    emit(e, 0xe1ac4f92);  /* strexd r4,r2,r3,[ip] */
+    compare(e, 4, 0);
+    emit(e, 0x1afffffb);  /* bne retry */
+  }
+  emit(e, 0xe8bd0030);  /* pop {r4,r5} */
+  if (mask) {
+    immediate(e, 2, mask);
+    immediate(e, 12, cast(uintptr_t, luaW_publishdynamicarguments));
+    emit(e, 0xe12fff1c);  /* bx ip */
+  }
+  else emit(e, 0xe12fff1e);  /* bx lr */
+}
+
+#include "ljit_arm.h"
 #endif

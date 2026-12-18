@@ -34,12 +34,11 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_AARCH64_NATIVE_LOOPS 0
 #endif
-/* ARM read loops use generated code independently of callback lowering.
-** The portable executor remains available when executable memory is denied. */
+/* arm64e requires authenticated function pointers. */
 #if LUA_PORTABLE_INTEGER_LOOPS && !defined(HARDSTACKTESTS) && !defined(__arm64e__)
-#define LUA_ARM_READ_JIT 1
+#define LUA_ARM_JIT 1
 #else
-#define LUA_ARM_READ_JIT 0
+#define LUA_ARM_JIT 0
 #endif
 #if LUA_PORTABLE_INTEGER_LOOPS && !LUA_AARCH64_NATIVE_LOOPS && !defined(HARDSTACKTESTS)
 #define LUA_PORTABLE_NATIVE_LOOPS 1
@@ -154,10 +153,10 @@ LUAI_FUNC int luaJ_recordfill (const Proto *, const Instruction *, unsigned,
 typedef struct LuaLoopSite {
   int pc;
   unsigned words;
-  union {
-    unsigned hits;
-    uint32_t captureadds;  /* start PCs of portable callback increments */
-  };
+  unsigned hits;
+#if LUA_PORTABLE_INTEGER_LOOPS
+  uint32_t captureadds;  /* separate from concurrent cold entry counts */
+#endif
   unsigned short flags;
   union {
     unsigned short fallback;  /* interpreter dispatch at the loop's entry */
@@ -180,6 +179,9 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
                                   lua_State *L, StkId base, LClosure *closure) {
 #if defined(__aarch64__) && defined(__linux__)
   if (!site->synced) __asm__ volatile ("isb" ::: "memory");
+#elif LUA_ARM_JIT
+  UNUSED(site);
+  __asm__ volatile ("isb" ::: "memory");
 #else
   UNUSED(site);
 #endif
@@ -262,7 +264,7 @@ LUAI_FUNC int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset);
 LUAI_FUNC int luaV_trylooprecord (LuaLoopFrame *, const LuaRecordSite *, unsigned);
 LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      const TValue *key, unsigned offset,
-                                     uintptr_t field);
+                                     uint64_t field);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC unsigned luaJ_countloop (LuaLoopFrame *frame);
 LUAI_FUNC void luaJ_lowersequences (Proto *p);
@@ -276,17 +278,21 @@ LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
 #endif
 LUAI_FUNC int luaJ_integertrace (const Proto *p, int start, int end);
-#if LUA_ARM_READ_JIT
-LUAI_FUNC int luaJ_emitread (const Proto *, const LuaLoopSite *, unsigned char *, size_t);
-#if defined(__APPLE__)
-LUAI_FUNC uintptr_t luaJ_publishread (const Proto *, LuaLoopSite *);
-LUAI_FUNC void luaJ_releaseread (void *);
-#endif
+#if defined(__APPLE__) && LUA_ARM_JIT
+LUAI_FUNC uintptr_t luaJ_publishcode (const Proto *, LuaLoopSite *);
+LUAI_FUNC void luaJ_releasecode (void *);
 #endif
 LUAI_FUNC int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                         unsigned char *code, size_t capacity);
 LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,
                             size_t capacity);
+l_sinline int luaJ_emitcode (const Proto *p, const LuaLoopSite *site,
+                            unsigned char *code, size_t codesize) {
+  if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
+    return luaJ_emitcall(p, code, codesize);
+  return luaJ_emit(p, site, code, codesize);
+}
+
 LUAI_FUNC uint32_t luaJ_portableincrements (const Proto *p);
 LUAI_FUNC unsigned luaJ_portablecall (lua_State *L, StkId base, LClosure *closure);
 #if LUA_ARM_VARIANTS

@@ -4,11 +4,15 @@
 
 #include <string.h>
 
+#include "laccess.h"
 #include "lbuiltin.h"
+#include "ldebug.h"
+#include "lscheduler.h"
 #include "ljit.h"
 #include "ljitcall.h"
 #include "ltask.h"
 
+#if LUA_ARM_JIT
 /* Preserve the thread, register base and closure across C helpers. The
 ** remaining budget and the side-exit instruction live in w22 and w23. */
 enum { THREAD = 19, BASE = 20, CLOSURE = 21, BUDGET = 22, EXIT_PC = 23, FRAME = 24 };
@@ -206,13 +210,6 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
     if (!linkbranch(e, misses[--count], e->count)) return;
 }
 
-static int stringlength (lua_State *L, TValue *dst, const TValue *value) {
-  if (!ttisstring(value)) return 0;
-  setivalue(dst, cast(lua_Integer, tsslen(tsvalue(value))));
-  UNUSED(L);
-  return 1;
-}
-
 static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
   guardtag(e, b, LUA_VNUMINT);
@@ -220,7 +217,7 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
   if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
   else {
     unsigned c = GETARG_C(ins);
-    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK ||
+    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK || op == OP_MODK ||
         op == OP_BANDK || op == OP_BORK || op == OP_BXORK) {
       const TValue *constant = p->k + c;
       if (!ttisinteger(constant)) {
@@ -243,7 +240,7 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
       emit(e, 0xaa0b014a);  /* orr x10,x10,x11 */
     else if (op == OP_BXOR || op == OP_BXORK)
       emit(e, 0xca0b014a);  /* eor x10,x10,x11 */
-    else if (op == OP_IDIV || op == OP_IDIVK) {
+    else if (op == OP_IDIV || op == OP_IDIVK || op == OP_MODK) {
       comparex(e, 11, 31);
       branch(e, EQ, EXIT_LABEL);
       /* SDIV truncates toward zero. Subtract one for a negative,
@@ -253,7 +250,13 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins, OpCo
       emit(e, 0xca0b014e);  /* eor x14,x10,x11 */
       comparex(e, 13, 31);
       emit(e, 0x9a8e03ee);  /* csel x14,xzr,x14,eq */
-      emit(e, 0x8b8efd8a);  /* add x10,x12,x14,asr #63 */
+      if (op == OP_MODK) {
+        /* The verifier requires a positive constant divisor. */
+        comparex(e, 13, 31);
+        emit(e, 0x8b0b01aa);  /* add x10,x13,x11 */
+        emit(e, 0x9a8d414a);  /* csel x10,x10,x13,mi */
+      }
+      else emit(e, 0x8b8efd8a);  /* add x10,x12,x14,asr #63 */
     }
     else
       emit(e, UINT32_C(0x8b0b014a));  /* add x10,x10,x11 */
@@ -320,165 +323,88 @@ static void compareequal (Emitter *e, unsigned a, unsigned b) {
   (void)linkbranch(e, integer_done, e->count);
 }
 
-static void comparebranch (Emitter *e, const Proto *p, Instruction ins,
-                            OpCode op, unsigned pc) {
-  unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
-  unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
-  unsigned condition;
-  checkhooks(e);
-  if (op == OP_EQ) {
-    compareequal(e, a, b);
-    compare(e, 0, GETARG_k(ins));
-    condition = EQ;
-  }
-  else {
-    _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
-    loadtag(e, a);
-    compare(e, 9, op == OP_TEST ? LUA_VFALSE : LUA_VNIL);
-    if (op == OP_TEST) condition = GETARG_k(ins) ? HI : LS;
-    else condition = GETARG_k(ins) ? EQ : NE;
-  }
-  /* SUB without flag updates preserves the result of the comparison. */
-  charge(e);
-  branch(e, condition, target);
+static void callbackframe (Emitter *e) {
+  emit(e, 0xd503245f);  /* bti c */
+  emit(e, 0xa9bd53f3);  /* stp x19,x20,[sp,#-48]! */
+  emit(e, 0xa9015bf5);  /* stp x21,x22,[sp,#16] */
+  emit(e, 0xa9027bf7);  /* stp x23,x30,[sp,#32] */
+  move(e, THREAD, 0);
+  move(e, BASE, 1);
+  move(e, CLOSURE, 2);
 }
 
-__attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
-                                         size_t capacity) {
-  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
-  unsigned pc;
-  _Static_assert(offsetof(TValue, value_) == 0, "payload at slot start");
-  _Static_assert(sizeof(Value) == 8 && sizeof(lua_Integer) == 8,
-                 "AArch64 callback integer and payload width");
-  _Static_assert(offsetof(lua_State, hookmask) <= 4095, "hook mask offset");
-  if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
-  emit(&e, 0xd503245f);  /* bti c, a hint on cores without BTI */
-  emit(&e, 0xa9bd53f3);  /* stp x19,x20,[sp,#-48]! */
-  emit(&e, 0xa9015bf5);  /* stp x21,x22,[sp,#16] */
-  emit(&e, 0xa9027bf7);  /* stp x23,x30,[sp,#32] */
-  move(&e, THREAD, 0);
-  move(&e, BASE, 1);
-  move(&e, CLOSURE, 2);
-  memory(&e, 0xb9400000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
-  for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
-    Instruction ins = p->code[pc];
-    OpCode op = GET_OPCODE(ins);
-    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
-    e.labels[pc] = e.count;
-    immediate(&e, EXIT_PC, pc);
-    switch (op) {
-      case OP_RETURN0: case OP_RETURN1:
-        branch(&e, ALWAYS, EXIT_LABEL);
-        continue;
-      case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
-        moveorload(&e, p, ins, op);
-        break;
-      case OP_LOADNIL:
-        for (; b != 0; b--) storetag(&e, a + b, 31);  /* wzr */
-        storetag(&e, a, 31);
-        break;
-      case OP_LOADFALSE: case OP_LOADTRUE:
-        tag(&e, a, op == OP_LOADFALSE ? LUA_VFALSE : LUA_VTRUE);
-        break;
-      case OP_LFALSESKIP:
-        checkhooks(&e);
-        tag(&e, a, LUA_VFALSE);
-        charge(&e);
-        branch(&e, ALWAYS, pc + 2);
-        continue;
-      case OP_GETUPVAL:
-        captureadd(&e, p, pc);
-        captureload(&e, a, b);
-        break;
-      case OP_SETUPVAL:
-        capture(&e, cast(uintptr_t, writecapture), a, b);
-        break;
-      case OP_GETTABUP:
-        capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
-        break;
-      case OP_CALL:
-        checkhooks(&e);
-        guardtag(&e, a, LUA_VBCF);
-        loadvalue(&e, 9, a);
-        /* Compare all bits of the builtin selector. */
-        emit(&e, UINT32_C(0xf100001f) | (LUA_LEAF_ASSERT << 10) | (9 << 5));
-        branch(&e, NE, EXIT_LABEL);
-        loadtag(&e, a + 1);
-        compare(&e, 9, LUA_VFALSE);
-        branch(&e, LS, EXIT_LABEL);
-        break;
-      case OP_LEN:
-        move(&e, 0, THREAD);
-        addoffset(&e, 1, BASE, slot(a));
-        addoffset(&e, 2, BASE, slot(b));
-        call(&e, cast(uintptr_t, stringlength));
-        compare(&e, 0, 0);
-        branch(&e, EQ, EXIT_LABEL);
-        break;
-      case OP_ADD: case OP_ADDI:
-        integerarithmetic(&e, p, ins, op);
-        pc++;  /* leave a failing guard at the original arithmetic */
-        break;
-      case OP_JMP:
-        checkhooks(&e);
-        charge(&e);
-        branch(&e, ALWAYS, cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins)));
-        continue;
-      case OP_EQ: case OP_EQK: case OP_TEST:
-        if (op == OP_EQK && !ttisnil(&p->k[b])) return 0;
-        comparebranch(&e, p, ins, op, pc);
-        pc++;
-        continue;
-      default:
-        return 0;
-    }
-    charge(&e);
-  }
-  e.labels[EXIT_LABEL] = e.count;
-  memory(&e, 0xb9000000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
-  move(&e, 0, EXIT_PC);
-  emit(&e, 0xa9427bf7);  /* ldp x23,x30,[sp,#32] */
-  emit(&e, 0xa9415bf5);  /* ldp x21,x22,[sp,#16] */
-  emit(&e, 0xa8c353f3);  /* ldp x19,x20,[sp],#48 */
-  emit(&e, 0xd65f03c0);  /* ret */
-  return finishbranches(&e);
+static void callbackexit (Emitter *e) {
+  emit(e, 0xa9427bf7);  /* ldp x23,x30,[sp,#32] */
+  emit(e, 0xa9415bf5);  /* ldp x21,x22,[sp,#16] */
+  emit(e, 0xa8c353f3);  /* ldp x19,x20,[sp],#48 */
+  emit(e, 0xd65f03c0);  /* ret */
 }
 
-#if LUA_AARCH64_NATIVE_LOOPS || LUA_ARM_READ_JIT
-static int nativecallready (const LuaLoopFrame *frame) {
-  lua_State *L = frame->thread;
-  return frame->call->u.l.captures == 0 && L->policy == NULL &&
-         !luaTK_hasstops(L) && !luaC_tracing(L);
-}
+static void framearg (Emitter *e) { move(e, 0, FRAME); }
 
-#if LUA_AARCH64_NATIVE_LOOPS
-/* The common helper publishes the C frame before anything can park. Its
-** return can move the Lua stack, change the budget or enter a new frame. */
-static void loopcall (Emitter *e, Instruction ins, unsigned offset, unsigned words) {
-  int noresults = GETARG_B(ins) != 0 && GETARG_C(ins) == 1;
-  checkhooks(e);
-  memory(e, 0xb9000000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
-  move(e, 0, FRAME);
-  addoffset(e, 1, BASE, slot(GETARG_A(ins)));
-  immediate(e, 2, offset);
-  immediate(e, 3, 0);
-  call(e, cast(uintptr_t, noresults ? luaD_tryloopcall : luaD_tryloopresults));
-  memory(e, 0xb9400000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
-  compare(e, 0, 0);
-  branch(e, EQ, EXIT_LABEL);
-  immediate(e, EXIT_PC, offset + 1);
-  branch(e, MI, EXIT_LABEL);
-  compare(e, BUDGET, words - offset - 1);
-  branch(e, LS, EXIT_LABEL);
-  checkhooks(e);
+static void reloadframe (Emitter *e) {
+  memory(e, 0xf9400000, BASE, FRAME, offsetof(LuaLoopFrame, base), 8);
   memory(e, 0xf9400000, 9, FRAME, offsetof(LuaLoopFrame, call), 8);
   memory(e, 0xf9400000, 9, 9, offsetof(CallInfo, u.l.captures), 8);
   comparex(e, 9, 31);
   branch(e, NE, EXIT_LABEL);
-  memory(e, 0xf9400000, BASE, FRAME, offsetof(LuaLoopFrame, base), 8);
 }
 
-#endif
+static void budget (Emitter *e, int save) {
+  memory(e, save ? 0xb9000000 : 0xb9400000, BUDGET, THREAD,
+         offsetof(lua_State, poll_remaining), 4);
+}
+
+static void negate (Emitter *e, unsigned a, unsigned b) {
+  loadvalue(e, 10, b);
+  loadtag(e, b);
+  compare(e, 9, LUA_VNUMINT);
+  unsigned floating = jump(e, NE);
+  emit(e, 0xcb0a03ea);  /* neg x10,x10 */
+  unsigned done = jump(e, ALWAYS);
+  if (!linkbranch(e, floating, e->count)) return;
+  guardtag(e, b, LUA_VNUMFLT);
+  emit(e, 0xd241014a);  /* eor x10,x10,#(1<<63) */
+  if (!linkbranch(e, done, e->count)) return;
+  storevalue(e, a, 10);
+  storetag(e, a, 9);
+}
+
+static void floatoperand (Emitter *e, unsigned dst, unsigned source) {
+  loadvalue(e, 10, source);
+  loadtag(e, source);
+  compare(e, 9, LUA_VNUMFLT);
+  unsigned integer = jump(e, NE);
+  emit(e, 0x9e670140 | dst);  /* fmov dN,x10 */
+  unsigned done = jump(e, ALWAYS);
+  if (!linkbranch(e, integer, e->count)) return;
+  guardtag(e, source, LUA_VNUMINT);
+  emit(e, 0x9e620140 | dst);  /* scvtf dN,x10 */
+  (void)linkbranch(e, done, e->count);
+}
+
+static void floatconstant (Emitter *e, uint64_t bits) {
+  immediate(e, 10, bits);
+  emit(e, 0x9e670141);  /* fmov d1,x10 */
+}
+
+static void floatresult (Emitter *e, unsigned a, OpCode op) {
+  emit(e, op == OP_SUB || op == OP_SUBK ? 0x1e613800 :  /* fsub d0,d0,d1 */
+          op == OP_MUL || op == OP_MULK ? 0x1e610800 :  /* fmul d0,d0,d1 */
+                                          0x1e612800); /* fadd d0,d0,d1 */
+  memory(e, 0xfd000000, 0, BASE, slot(a), 8);
+  tag(e, a, LUA_VNUMFLT);
+}
+
+static unsigned immediatecompare (Emitter *e, unsigned a, int b, OpCode op) {
+  loadvalue(e, 10, a);
+  immediate(e, 11, l_castS2U(b));
+  comparex(e, 10, 11);
+  return op == OP_EQI ? EQ : op == OP_LTI ? LT : op == OP_LEI ? LE :
+         op == OP_GTI ? GT : GE;
+}
+
+enum { TAGREG = 9 };
 
 static void loopedge (Emitter *e, unsigned control, unsigned words) {
   unsigned done;
@@ -501,12 +427,13 @@ static void loopedge (Emitter *e, unsigned control, unsigned words) {
   immediate(e, EXIT_PC, words);
 }
 
-static void loopframe (Emitter *e) {
+static void loopframe (Emitter *e, unsigned bytes) {
   emit(e, 0xd503245f);  /* bti c */
   emit(e, 0xa9bc53f3);  /* stp x19,x20,[sp,#-64]! */
   emit(e, 0xa9015bf5);  /* stp x21,x22,[sp,#16] */
   emit(e, 0xa90263f7);  /* stp x23,x24,[sp,#32] */
   emit(e, 0xf9001bfe);  /* str x30,[sp,#48] */
+  addimmediate(e, 31, -cast_int(bytes));
   move(e, FRAME, 0);
   memory(e, 0xf9400000, THREAD, FRAME, offsetof(LuaLoopFrame, thread), 8);
   memory(e, 0xf9400000, BASE, FRAME, offsetof(LuaLoopFrame, base), 8);
@@ -514,7 +441,8 @@ static void loopframe (Emitter *e) {
   memory(e, 0xb9400000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
 }
 
-static void returnloop (Emitter *e) {
+static void returnloop (Emitter *e, unsigned bytes) {
+  addimmediate(e, 31, cast_int(bytes));
   memory(e, 0xb9000000, BUDGET, THREAD, offsetof(lua_State, poll_remaining), 4);
   move(e, 0, EXIT_PC);
   emit(e, 0xf9401bfe);  /* ldr x30,[sp,#48] */
@@ -524,11 +452,9 @@ static void returnloop (Emitter *e) {
   emit(e, 0xd65f03c0);  /* ret */
 }
 
-#if LUA_ARM_READ_JIT
 static void readframe (Emitter *e) {
   _Static_assert(sizeof(LuaScanCache) % 16 == 0, "aligned scan stack");
-  loopframe(e);
-  addimmediate(e, 31, -cast_int(sizeof(LuaScanCache)));
+  loopframe(e, sizeof(LuaScanCache));
   addoffset(e, 1, 31, 0);  /* x1 = sp */
 }
 
@@ -544,88 +470,28 @@ static unsigned readcompare (Emitter *e, unsigned a, unsigned b, OpCode op) {
 }
 
 static void readexit (Emitter *e) {
-  addimmediate(e, 31, sizeof(LuaScanCache));
-  returnloop(e);
+  returnloop(e, sizeof(LuaScanCache));
 }
 
-#include "ljit_arm_read.h"
-#endif
+static void scratch (Emitter *e, unsigned dst, unsigned offset) {
+  addoffset(e, dst, 31, offset);
+}
 
-#if LUA_AARCH64_NATIVE_LOOPS
-__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
-                                     unsigned char *code, size_t capacity) {
-  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
-  const Instruction *body = p->code + site->pc;
-  unsigned pc;
-  _Static_assert(sizeof(((CallInfo *)0)->u.l.captures) == 8,
-                 "captured register mask loads a doubleword");
-  if (!(site->flags & LUA_LOOP_NATIVE_CALLS) || site->words > LUA_LOOP_MAX_WORDS)
-    return 0;
-  loopframe(&e);
-  immediate(&e, EXIT_PC, 0);
-  call(&e, cast(uintptr_t, nativecallready));
-  compare(&e, 0, 0);
-  branch(&e, EQ, EXIT_LABEL);
-  for (pc = 0; pc < site->words; pc++) {
-    Instruction ins = body[pc];
-    OpCode op = GET_OPCODE(ins);
-    unsigned a = GETARG_A(ins);
-    e.labels[pc] = e.count;
-    immediate(&e, EXIT_PC, pc);
-    if (pc == 0) {
-      compare(&e, BUDGET, site->words);
-      branch(&e, LS, EXIT_LABEL);
-    }
-    switch (op) {
-      case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
-        moveorload(&e, p, ins, op);
-        break;
-      case OP_LOADFALSE: case OP_LOADTRUE:
-        tag(&e, a, op == OP_LOADFALSE ? LUA_VFALSE : LUA_VTRUE);
-        break;
-      case OP_GETUPVAL:
-        captureload(&e, a, GETARG_B(ins));
-        break;
-      case OP_GETTABUP:
-        capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
-        break;
-      case OP_GETFIELD: case OP_SELF:
-        move(&e, 0, THREAD);
-        addoffset(&e, 1, BASE, slot(a));
-        addoffset(&e, 2, BASE, slot(GETARG_B(ins)));
-        immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
-        call(&e, op == OP_SELF ? cast(uintptr_t, luaJ_readloopmethod)
-                               : cast(uintptr_t, getfield));
-        compare(&e, 0, 0);
-        branch(&e, EQ, EXIT_LABEL);
-        break;
-      case OP_CLOSURE:
-        move(&e, 0, THREAD);
-        immediate(&e, 1, cast(uintptr_t, p->p[GETARG_Bx(ins)]));
-        addoffset(&e, 2, BASE, slot(a));
-        call(&e, cast(uintptr_t, luaV_loopclosure));
-        compare(&e, 0, 0);
-        branch(&e, EQ, EXIT_LABEL);
-        break;
-      case OP_CALL:
-        loopcall(&e, ins, pc, site->words);
-        continue;
-      case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
-      case OP_ADDK: case OP_SUBK: case OP_MULK:
-        integerarithmetic(&e, p, ins, op);
-        pc++;
-        break;
-      case OP_FORLOOP:
-        loopedge(&e, a, site->words);
-        continue;
-      default: return 0;
-    }
-    charge(&e);
+static void publisher (Emitter *e, uint64_t *values, unsigned mask, unsigned n) {
+  emit(e, 0xd503245f);  /* bti c */
+  for (unsigned i = 0; i < n; ++i) {
+    if (mask & (1u << i)) continue;
+    addoffset(e, 9, 0, offsetof(LuaStackGate, arguments) + i * sizeof(uint64_t));
+    immediate(e, 10, values[i]);
+    emit(e, 0xc89ffd2a);  /* stlr x10,[x9] */
   }
-  e.labels[EXIT_LABEL] = e.count;
-  returnloop(&e);
-  return finishbranches(&e);
+  if (mask) {
+    immediate(e, 2, mask);
+    immediate(e, 16, cast(uintptr_t, luaW_publishdynamicarguments));
+    emit(e, 0xd61f0200);  /* br x16 */
+  }
+  else emit(e, 0xd65f03c0);
 }
-#endif
 
+#include "ljit_arm.h"
 #endif

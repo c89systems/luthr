@@ -771,8 +771,7 @@ unsigned luaJ_numericloop (LuaLoopFrame *frame) {
 }
 
 #if LUA_PORTABLE_FLOAT_PLAN
-/* Lowering publishes the plan with the prototype. Guard misses can use the
-** original bytecode immediately, without rebuilding the arithmetic plan. */
+/* Build once before publication of a portable fallback entry. */
 int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site) {
   NumericLoop plan = {0};
   NumericLoop *allocation;
@@ -784,7 +783,6 @@ int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site) {
   site->allocation = allocation;
   site->allocsize = sizeof(plan);
   __atomic_fetch_add(&p->loopbytes, sizeof(plan), __ATOMIC_RELAXED);
-  site->entry = cast(uintptr_t, luaJ_numericloop);
   return 1;
 }
 #endif

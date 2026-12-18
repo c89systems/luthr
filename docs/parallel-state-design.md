@@ -534,15 +534,21 @@ functions with captured locals. Each call checks its current target and
 publishes a real C frame. A change to a Lua callee resumes ordinary
 dispatch at that call, preserving the results of preceding calls.
 
-On x86_64 Linux the JIT emits machine code for eligible loops and callback
-bodies. Linux AArch64 emits native code for eligible call bodies and call loops
-and batches guarded numeric loops through the portable executor. ARMhf and
-Apple Silicon use the portable executor for bounded C calls, integer loops,
-updates to private captured integers and guarded callback traces. Apple
-Silicon binds arithmetic plans when loading a prototype. Integer batches run
-in order. Tiled floating-point loops require independent lanes and can have
-one final reduction. Guarded execution returns to the interpreter when
-types, binding identity, or runtime admission require the general path.
+Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
+callback bodies, numeric and table loops, conditional integer traces and
+loops that invoke Lua and C functions. They share the bytecode verifier,
+table access and writer protocols, conditional trace planner and argument
+analysis. An argument publisher can embed known literal observations and
+publish the remaining arguments from the live stack. ARMhf uses aligned
+64-bit exclusive stores for these observations.
+
+The ARM backends share control flow and emit native integer and
+double-precision arithmetic. A call that can relocate the Lua stack saves
+the instruction budget and reloads the stack base on return. Table hints
+and writer claims survive only within nonparking code. A failed
+compilation or denied executable mapping selects an available portable
+executor or ordinary VM dispatch. On ARM, private capture increments and
+eligible callback traces can also use bounded shortcuts.
 
 Read-only numeric `for` loops can combine field and array lookups with
 integer comparisons, bitwise operations and floor division. The emitters
@@ -565,12 +571,10 @@ updates, or moving the storage invalidates the corresponding fast path.
 The executor discards all hints on exit, including a return to the VM
 for a scheduler poll. No hint retains a Lua value across lookups.
 
-Linux AArch64, Linux ARMhf and Apple Silicon compile hot read loops.
-The ARM emitters share control flow and use the same validated table and
+For shared reads the ARM emitters use the same validated table and
 capture readers as the portable executor. AArch64 uses signed division
 with a floor correction. ARMhf uses register pairs for 64-bit arithmetic
-and calls the runtime for division after guarding the divisor. A failed
-compilation or denied executable mapping selects the portable executor.
+and calls the runtime for division after guarding the divisor.
 
 On Apple Silicon the runtime shares one 2 MiB `MAP_JIT` region across
 states, with 128 slots. A write callback emits into a reserved slot.
@@ -583,6 +587,7 @@ to use native code. Hosts enforcing a JIT callback allowlist must load
 Luthr before the allowlist freezes. The host controls entitlements and
 the freeze point.
 
+ARM conditional traces write the live Lua slots after each operation.
 On x86_64 Linux a conditional loop with a single integer path can keep
 up to eight destinations in machine registers. The compiler checks the
 types of incoming stack values once and excludes slots that may be bound
@@ -593,6 +598,6 @@ from initial publication when representable.
 The loop checks hooks and the remaining instruction budget before every
 iteration. A failed guard restores the stack and resumes at the original
 instruction. An already evaluated comparison resumes on its selected edge.
-Before the first back edge only destinations already assigned need to be
-restored. Later exits restore every destination, including values carried
+On x86_64, exits before the first back edge restore only assigned
+destinations. Later exits restore every destination, including values carried
 over from the preceding iteration.

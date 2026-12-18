@@ -1,0 +1,553 @@
+/* Shared AArch64 and A32 lowering. See lua.h. */
+#include "ljit_table.h"
+#include "ljit_arguments.h"
+
+static int nativecallready (const LuaLoopFrame *frame) {
+  lua_State *L = frame->thread;
+  return frame->call->u.l.captures == 0 && L->policy == NULL &&
+         !luaTK_hasstops(L) && !luaC_tracing(L);
+}
+
+#include "ljit_arm_read.h"
+
+/* In ARM traces the live stack slots themselves are the exit map.
+** The verifier tracks up to eight distinct destinations, as on x86. */
+static const lu_byte traceregs[] = {1, 2, 3, 4, 5, 6, 7, 8};
+static unsigned tracecondition (OpCode op) {
+  return op == OP_LT || op == OP_LE || op == OP_EQ || op == OP_EQI ||
+         op == OP_LTI || op == OP_LEI || op == OP_GTI || op == OP_GEI;
+}
+#include "ljit_trace.h"
+
+/* Use native integer operations when both tags match. Only a float
+** operand takes the second path. Neither path writes before both guards. */
+static void arithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
+  unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+  int registers = op == OP_ADD || op == OP_SUB || op == OP_MUL;
+  const TValue *k = registers || op == OP_ADDI ? NULL : p->k + c;
+  unsigned done = 0;
+  if (k == NULL || ttisinteger(k)) {
+    unsigned left, right = 0;
+    loadtag(e, b);
+    compare(e, TAGREG, LUA_VNUMINT);
+    left = jump(e, NE);
+    if (registers) {
+      loadtag(e, c);
+      compare(e, TAGREG, LUA_VNUMINT);
+      right = jump(e, NE);
+    }
+    integerarithmetic(e, p, ins, op);
+    done = jump(e, ALWAYS);
+    if (!linkbranch(e, left, e->count) ||
+        (registers && !linkbranch(e, right, e->count))) return;
+  }
+  floatoperand(e, 0, b);
+  if (registers) floatoperand(e, 1, c);
+  else {
+    TValue value;
+    lua_Number n = op == OP_ADDI ? cast_num(GETARG_sC(ins)) :
+                   ttisinteger(k) ? cast_num(ivalue(k)) : fltvalue(k);
+    setfltvalue(&value, n);
+    floatconstant(e, val_(&value).bits);
+  }
+  floatresult(e, a, op);
+  if (done) (void)linkbranch(e, done, e->count);
+}
+
+static void conditional (Emitter *e, const Proto *p, const Instruction *body,
+                         unsigned pc) {
+  Instruction ins = body[pc];
+  OpCode op = GET_OPCODE(ins);
+  unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+  unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(body[pc + 1]));
+  checkhooks(e);
+  if (op == OP_TEST || op == OP_TESTSET) {
+    _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
+    loadtag(e, op == OP_TESTSET ? b : a);
+    compare(e, TAGREG, LUA_VFALSE);
+    charge(e);  /* both architectures preserve the comparison flags */
+    if (op == OP_TESTSET) {
+      branch(e, GETARG_k(ins) ? LS : HI, pc + 2);
+      moveorload(e, p, ins, OP_MOVE);
+      branch(e, ALWAYS, target);
+    }
+    else branch(e, GETARG_k(ins) ? HI : LS, target);
+  }
+  else {
+    if (op == OP_EQ) compareequal(e, a, b);
+    else {
+      addoffset(e, 0, BASE, slot(a));
+      immediate(e, 1, cast(uintptr_t, p->k + b));
+      call(e, cast(uintptr_t, comparevalues));
+      compare(e, 0, 0);
+      branch(e, MI, EXIT_LABEL);
+    }
+    compare(e, 0, GETARG_k(ins));
+    charge(e);
+    branch(e, EQ, target);
+  }
+}
+
+static int stringlength (TValue *dst, const TValue *value) {
+  if (!ttisstring(value)) return 0;
+  setivalue(dst, cast(lua_Integer, tsslen(tsvalue(value))));
+  return 1;
+}
+
+static int checkedassert (StkId func) {
+  return checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_ASSERT &&
+         !l_isfalse(s2v(func + 1));
+}
+
+/* Lower the common nonparking operations. A failed operation exits
+** before its charge. Branches charge themselves and consume their JMP. */
+static int basic (Emitter *e, const Proto *p, const Instruction *body,
+                  unsigned *at) {
+  unsigned pc = *at;
+  Instruction ins = body[pc];
+  OpCode op = GET_OPCODE(ins);
+  unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+  switch (op) {
+    case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
+      moveorload(e, p, ins, op);
+      break;
+    case OP_LOADFALSE: case OP_LOADTRUE:
+      tag(e, a, op == OP_LOADFALSE ? LUA_VFALSE : LUA_VTRUE);
+      break;
+    case OP_LFALSESKIP:
+      checkhooks(e);
+      tag(e, a, LUA_VFALSE);
+      charge(e);
+      branch(e, ALWAYS, pc + 2);
+      return 1;
+    case OP_GETUPVAL:
+      captureload(e, a, b);
+      break;
+    case OP_GETTABUP:
+      capture(e, cast(uintptr_t, readcapturedfield), a, ins);
+      break;
+    case OP_UNM:
+      negate(e, a, b);
+      break;
+    case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
+    case OP_ADDK: case OP_SUBK: case OP_MULK:
+      arithmetic(e, p, ins, op);
+      ++*at;
+      break;
+    case OP_IDIVK: case OP_MODK:
+      integerarithmetic(e, p, ins, op);
+      ++*at;
+      break;
+    case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET:
+      conditional(e, p, body, pc);
+      ++*at;
+      return 1;
+    case OP_JMP:
+      checkhooks(e);
+      charge(e);
+      branch(e, ALWAYS, cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins)));
+      return 1;
+    default: return 0;
+  }
+  charge(e);
+  return 1;
+}
+
+__attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
+                                         size_t capacity) {
+  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
+  unsigned pc;
+  if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
+  callbackframe(&e);
+  budget(&e, 0);
+  for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
+    Instruction ins = p->code[pc];
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    e.labels[pc] = e.count;
+    immediate(&e, EXIT_PC, pc);
+    switch (GET_OPCODE(ins)) {
+      case OP_RETURN0: case OP_RETURN1:
+        branch(&e, ALWAYS, EXIT_LABEL);
+        continue;
+      case OP_LOADNIL:
+        for (; b != 0; b--) tag(&e, a + b, LUA_VNIL);
+        tag(&e, a, LUA_VNIL);
+        break;
+#if defined(__aarch64__)
+      case OP_GETUPVAL:
+        captureadd(&e, p, pc);
+        captureload(&e, a, b);
+        break;
+#endif
+      case OP_SETUPVAL:
+        capture(&e, cast(uintptr_t, writecapture), a, b);
+        break;
+      case OP_GETFIELD:
+        move(&e, 0, THREAD);
+        addoffset(&e, 1, BASE, slot(a));
+        addoffset(&e, 2, BASE, slot(b));
+        immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
+        readcall(&e, cast(uintptr_t, getfield));
+        break;
+      case OP_CALL:
+        checkhooks(&e);
+        addoffset(&e, 0, BASE, slot(a));
+        readcall(&e, cast(uintptr_t, checkedassert));
+        break;
+      case OP_LEN:
+        addoffset(&e, 0, BASE, slot(a));
+        addoffset(&e, 1, BASE, slot(b));
+        readcall(&e, cast(uintptr_t, stringlength));
+        break;
+      default:
+        if (!basic(&e, p, p->code, &pc)) return 0;
+        continue;
+    }
+    charge(&e);
+  }
+  e.labels[EXIT_LABEL] = e.count;
+  budget(&e, 1);
+  move(&e, 0, EXIT_PC);
+  callbackexit(&e);
+  return finishbranches(&e);
+}
+
+static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
+  IntegerTrace t = {0};
+  const Instruction *body = p->code + site->pc;
+  if (!plantrace(p, site->pc, site->pc + cast_int(site->words) - 1, &t))
+    return 0;
+  e->labels[0] = e->count;
+  immediate(e, EXIT_PC, 0);
+  checkhooks(e);
+  compare(e, BUDGET, t.count + 1);
+  branch(e, LS, EXIT_LABEL);
+  for (unsigned i = 0; i < t.count; ++i) {
+    unsigned pc = t.pc[i];
+    Instruction ins = body[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    immediate(e, EXIT_PC, pc);
+    if (t.resume[i]) {
+      unsigned condition;
+      guardtag(e, a, LUA_VNUMINT);
+      if (op == OP_LT || op == OP_LE || op == OP_EQ) {
+        guardtag(e, b, LUA_VNUMINT);
+        condition = readcompare(e, a, b, op);
+      }
+      else condition = immediatecompare(e, a, GETARG_sB(ins), op);
+      if (!GETARG_k(ins)) condition ^= 1;
+      if (t.resume[i] == pc + 2) condition ^= 1;
+      immediate(e, EXIT_PC, t.resume[i]);
+      charge(e);
+      branch(e, condition, EXIT_LABEL);
+      continue;
+    }
+    switch (op) {
+      case OP_LOADI: case OP_MOVE: moveorload(e, p, ins, op); break;
+      case OP_GETUPVAL: captureload(e, a, b); break;
+      case OP_UNM: negate(e, a, b); break;
+      default: integerarithmetic(e, p, ins, op); break;
+    }
+    charge(e);
+  }
+  charge(e);  /* backward JMP */
+  branch(e, ALWAYS, 0);
+  return 1;
+}
+
+static int readinteger (lua_State *L, TValue *dst, const TValue *table,
+                        unsigned index) {
+  TValue key;
+  setivalue(&key, index);
+  return gettable(L, dst, table, &key);
+}
+
+/* Both a C index method and a managed read-only body can consume budget.
+** A negative result means the call completed but dispatch must resume. */
+static int loopfield (LuaLoopFrame *frame, unsigned pc) {
+  Instruction ins = frame->entry[pc];
+  const TValue *object = s2v(frame->base + GETARG_B(ins));
+  const TValue *key = frame->closure->p->k + GETARG_C(ins);
+  if (ttisfulluserdata(object))
+    return luaD_loopfieldmethod(frame, object, key, pc, luaW_packargument(key));
+  if (!getfieldormethod(frame, s2v(frame->base + GETARG_A(ins)), object, key))
+    return 0;
+  --frame->thread->poll_remaining;
+  return 1;
+}
+
+/* Only uninterruptible bodies keep table hints or a writer between
+** accesses. All exits from them release any writer before returning. */
+typedef struct BorrowPlan {
+  unsigned arrays, captures, bytes;
+  int stores;
+} BorrowPlan;
+
+static BorrowPlan borrowplan (const Instruction *body, unsigned words) {
+  BorrowPlan plan = {0};
+  for (unsigned pc = 0; pc + 1 < words; ++pc) {
+    OpCode op = GET_OPCODE(body[pc]);
+    if (!boundedloopop(op)) return (BorrowPlan){0};
+    plan.arrays += op == OP_GETTABLE || op == OP_SETTABLE;
+    plan.captures += op == OP_GETTABUP;
+    plan.stores |= op == OP_SETTABLE;
+  }
+  /* Reuse a bounded number of hints. Each hit checks its receiver. */
+  if (plan.arrays > 8) plan.arrays = 8;
+  if (plan.captures > 8) plan.captures = 8;
+  if (plan.arrays || plan.captures)
+    plan.bytes = (sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
+                  plan.captures * sizeof(LuaCapturedField) + 15) & ~15u;
+  return plan;
+}
+
+static int readarray (LuaLoopFrame *frame, unsigned pc, LoopBorrows *borrows,
+                      unsigned site) {
+  Instruction ins = frame->entry[pc];
+  StkId base = frame->base;
+  return getloopindex(frame->thread, s2v(base + GETARG_A(ins)),
+                      s2v(base + GETARG_B(ins)), s2v(base + GETARG_C(ins)),
+                      borrows, borrows->arrays + site);
+}
+
+static int readrow (LuaLoopFrame *frame, unsigned pc) {
+  Instruction ins = frame->entry[pc], field = frame->entry[pc + 1];
+  StkId base = frame->base;
+  return getownedrowfield(frame->thread, s2v(base + GETARG_A(ins)),
+           s2v(base + GETARG_B(ins)), s2v(base + GETARG_C(ins)),
+           tsvalue(frame->closure->p->k + GETARG_C(field)),
+           s2v(base + GETARG_A(field)));
+}
+
+static int readbinding (LuaLoopFrame *frame, unsigned pc, LuaCapturedField *cache) {
+  Instruction ins = frame->entry[pc];
+  return getborrowedtabup(frame, s2v(frame->base + GETARG_A(ins)), GETARG_B(ins),
+                          frame->closure->p->k + GETARG_C(ins), cache);
+}
+
+static int storetable (LuaLoopFrame *frame, unsigned pc, LoopBorrows *borrows,
+                       unsigned site) {
+  Instruction ins = frame->entry[pc];
+  StkId base = frame->base;
+  const Proto *p = frame->closure->p;
+  const TValue *receiver = s2v(base + GETARG_A(ins));
+  TValue *value = TESTARG_k(ins) ? p->k + GETARG_C(ins) : s2v(base + GETARG_C(ins));
+  LuaHashBorrow hash = {0};
+  LuaArrayBorrow array = {0};
+  if (GET_OPCODE(ins) == OP_SETFIELD)
+    return setfield(frame->thread, receiver, p->k + GETARG_B(ins), value,
+                    cast_int(site), borrows ? &borrows->hash : &hash);
+  if (borrows)
+    return setbatchindex(frame->thread, receiver, s2v(base + GETARG_B(ins)),
+                         value, borrows, borrows->arrays + site);
+  return setindex(frame->thread, receiver, s2v(base + GETARG_B(ins)),
+                  value, &hash, &array);
+}
+
+static uintptr_t argumentpublisher (Emitter *e, const Proto *p,
+    const Instruction *body, unsigned pc, unsigned base, unsigned count) {
+  uint64_t literals[LUA_NATIVE_ARGUMENTS];
+  unsigned skip, mask;
+  uintptr_t entry;
+  if (!planarguments(p, literals, &mask, body, pc, base, count)) return 0;
+  skip = jump(e, ALWAYS);
+  entry = cast(uintptr_t, e->code + e->count * sizeof(uint32_t));
+  publisher(e, literals, mask, count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS);
+  if (!linkbranch(e, skip, e->count)) return 0;
+  return entry;
+}
+
+static void resumeafter (Emitter *e, unsigned next, unsigned words) {
+  budget(e, 0);
+  compare(e, 0, 0);
+  branch(e, EQ, EXIT_LABEL);
+  immediate(e, EXIT_PC, next);
+  branch(e, MI, EXIT_LABEL);
+  compare(e, BUDGET, words - next);
+  branch(e, LS, EXIT_LABEL);
+  checkhooks(e);
+  reloadframe(e);
+}
+
+static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
+                    BorrowPlan plan) {
+  unsigned array = 0, binding = 0;
+  const Instruction *body = p->code + site->pc;
+  for (unsigned pc = 0; pc < site->words; pc++) {
+    Instruction ins = body[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
+    unsigned c = getarg(ins, POS_C, SIZE_C);
+    e->labels[pc] = e->count;
+    immediate(e, EXIT_PC, pc);
+    if (pc == 0) {
+      checkhooks(e);
+      compare(e, BUDGET, site->words);
+      branch(e, LS, EXIT_LABEL);
+    }
+    switch (op) {
+      case OP_FORLOOP:
+        loopedge(e, a, site->words);
+        continue;
+      case OP_GETFIELD:
+        checkhooks(e);
+        budget(e, 1);
+        framearg(e);
+        immediate(e, 1, pc);
+        call(e, cast(uintptr_t, loopfield));
+        resumeafter(e, pc + 1, site->words);
+        continue;
+      case OP_GETTABUP:
+        if (!plan.captures) {
+          capture(e, cast(uintptr_t, readcapturedfield), a, ins);
+          break;
+        }
+        framearg(e);
+        immediate(e, 1, pc);
+        scratch(e, 2, sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
+                      (binding++ % plan.captures) * sizeof(LuaCapturedField));
+        readcall(e, cast(uintptr_t, readbinding));
+        break;
+      case OP_GETTABLE:
+        if (plan.arrays) {
+          framearg(e);
+          immediate(e, 1, pc);
+          scratch(e, 2, 0);
+          immediate(e, 3, array++ % plan.arrays);
+          readcall(e, cast(uintptr_t, readarray));
+          break;
+        }
+        if (GET_OPCODE(body[pc + 1]) == OP_GETFIELD &&
+            cast_uint(GETARG_B(body[pc + 1])) == a) {
+          budget(e, 1);
+          framearg(e);
+          immediate(e, 1, pc);
+          call(e, cast(uintptr_t, readrow));
+          budget(e, 0);
+          compare(e, 0, 0);
+          branch(e, NE, pc + 2);
+        }
+        /* FALLTHROUGH */
+      case OP_SELF: case OP_GETI:
+        move(e, 0, THREAD);
+        addoffset(e, 1, BASE, slot(a));
+        addoffset(e, 2, BASE, slot(b));
+        if (op == OP_GETI) immediate(e, 3, c);
+        else if (op == OP_SELF) immediate(e, 3, cast(uintptr_t, p->k + c));
+        else addoffset(e, 3, BASE, slot(c));
+        readcall(e, op == OP_GETI ? cast(uintptr_t, readinteger) :
+                    op == OP_SELF ? cast(uintptr_t, getself) :
+                                    cast(uintptr_t, gettable));
+        break;
+      case OP_SETTABLE: case OP_SETFIELD:
+        budget(e, 1);
+        framearg(e);
+        immediate(e, 1, pc);
+        if (plan.bytes) scratch(e, 2, 0);
+        else immediate(e, 2, 0);
+        if (op == OP_SETFIELD)
+          immediate(e, 3, cast_uint(luaV_recordfield(p, site->pc + cast_int(pc))));
+        else immediate(e, 3, plan.arrays ? array++ % plan.arrays : 0);
+        call(e, cast(uintptr_t, storetable));
+        budget(e, 0);
+        compare(e, 0, 0);
+        branch(e, EQ, EXIT_LABEL);
+        immediate(e, EXIT_PC, pc + 1);
+        compare(e, BUDGET, site->words - pc - 1);
+        branch(e, LS, EXIT_LABEL);
+        continue;
+      case OP_NEWTABLE:
+        if (pc == 0) {
+          unsigned fields;
+          const LuaRecordSite *record = recordprefix(p, site->pc, site->words - 1, &fields);
+          if (record != NULL) {
+            budget(e, 1);
+            framearg(e);
+            immediate(e, 1, cast(uintptr_t, record));
+            immediate(e, 2, fields);
+            call(e, cast(uintptr_t, luaV_trylooprecord));
+            budget(e, 0);
+            compare(e, 0, 0);
+            unsigned miss = jump(e, EQ);
+            immediate(e, EXIT_PC, fields + 2);
+            compare(e, BUDGET, site->words - fields - 2);
+            branch(e, LS, EXIT_LABEL);
+            branch(e, ALWAYS, fields + 2);
+            if (!linkbranch(e, miss, e->count)) return 0;
+            compare(e, BUDGET, site->words);
+            branch(e, LS, EXIT_LABEL);
+          }
+        }
+        charge(e);
+        budget(e, 1);
+        framearg(e);
+        immediate(e, 1, pc);
+        immediate(e, EXIT_PC, pc + 2);
+        call(e, cast(uintptr_t, luaV_loopnewtable));
+        resumeafter(e, pc + 2, site->words);
+        pc++;
+        continue;
+      case OP_CLOSURE:
+        move(e, 0, THREAD);
+        immediate(e, 1, cast(uintptr_t, p->p[GETARG_Bx(ins)]));
+        addoffset(e, 2, BASE, slot(a));
+        readcall(e, cast(uintptr_t, luaV_loopclosure));
+        break;
+      case OP_CALL:
+        checkhooks(e);
+        if (!(site->flags & LUA_LOOP_BOUNDED)) {
+          if (b != 2 || c != 1) return 0;
+          addoffset(e, 0, BASE, slot(a));
+          readcall(e, cast(uintptr_t, checkedassert));
+          break;
+        }
+        budget(e, 1);
+        framearg(e);
+        addoffset(e, 1, BASE, slot(a));
+        immediate(e, 2, pc);
+        immediate(e, 3, b > 3 ? argumentpublisher(e, p, body, pc, a + 1, b - 1) : 0);
+        call(e, b != 0 && c == 1 ? cast(uintptr_t, luaD_tryloopcall)
+                                   : cast(uintptr_t, luaD_tryloopresults));
+        resumeafter(e, pc + 1, site->words);
+        continue;
+      default:
+        if (!basic(e, p, body, &pc)) return 0;
+        continue;
+    }
+    charge(e);
+  }
+  return 1;
+}
+
+__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+                                     unsigned char *code, size_t capacity) {
+  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
+  _Static_assert(sizeof(((CallInfo *)0)->u.l.captures) == 8,
+                 "capture mask loads a doubleword");
+  if (site->words > LUA_LOOP_MAX_WORDS) return 0;
+  if (site->flags == LUA_LOOP_READ) return emitread(p, site, code, capacity);
+  BorrowPlan plan = borrowplan(p->code + site->pc, site->words);
+  loopframe(&e, plan.bytes);
+  if (plan.bytes) {
+    scratch(&e, 0, 0);
+    immediate(&e, 1, 0);
+    immediate(&e, 2, plan.bytes);
+    call(&e, cast(uintptr_t, memset));
+    framearg(&e);
+  }
+  immediate(&e, EXIT_PC, 0);
+  readcall(&e, cast(uintptr_t, nativecallready));
+  if (site->flags == LUA_LOOP_WHILE) {
+    if (!emittrace(&e, p, site)) return 0;
+  }
+  else if (!emitfor(&e, p, site, plan)) return 0;
+  e.labels[EXIT_LABEL] = e.count;
+  if (plan.stores) {
+    move(&e, 0, THREAD);
+    scratch(&e, 1, 0);
+    call(&e, cast(uintptr_t, endindexbatch));
+  }
+  returnloop(&e, plan.bytes);
+  return finishbranches(&e);
+}

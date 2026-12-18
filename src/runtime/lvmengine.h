@@ -296,8 +296,7 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       setnilvalue2s(slot);
     L->top.p = ci->top.p;
     ++L->poll_remaining;  /* the body charges its own instructions */
-    /* AArch64 managed bodies use ordinary executable text. */
-    resume = cast(LuaCallCode, address)(L, base, cl);
+    resume = luaJ_runcall(address, site, L, base, cl);
     updatetrap(ci);
     if (resume == 0 && !trap && !gethookmask(L)) {
       --L->poll_remaining;
@@ -351,10 +350,13 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
     }
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
-#if LUA_AARCH64_NATIVE_LOOPS
+#if LUA_ARM_JIT
     /* A forwarding loop can batch a private capture or compile a C call.
     ** Select from the current callee before entering machine code. */
-    if ((site->flags & LUA_LOOP_CAPTURE) && !ttislcf(vRB(i)))
+    if (!(site->flags & LUA_LOOP_METHOD) &&
+        (site->flags & LUA_LOOP_CAPTURE) && ttisLclosure(vRB(i)) &&
+        clLvalue(vRB(i))->p->nativecall != NULL &&
+        (clLvalue(vRB(i))->p->nativecall->flags & LUA_CALL_CAPTURE_ADD))
       address = cast(uintptr_t, luaJ_captureloop);
 #endif
     if (l_likely(address > LUA_LOOP_UNAVAILABLE)) native = cast(LuaLoopCode, address);
@@ -379,15 +381,9 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
                              .bounded = (site->flags & LUA_LOOP_BOUNDED) != 0,
                              .stack_only = (site->flags & LUA_LOOP_STACK_ONLY) != 0 };
       ++L->poll_remaining;  /* native code charges the already fetched word */
-#if LUA_AARCH64_NATIVE_LOOPS
-      /* The compiler's cache flush precedes publication of the entry.
-      ** Synchronize instruction fetch on this CPU before entering it. */
-      if ((site->flags & LUA_LOOP_NATIVE_CALLS) && native != luaJ_captureloop)
-        __asm__ volatile ("isb" ::: "memory");
-#endif
-#if LUA_ARM_READ_JIT
-      if (site->flags == LUA_LOOP_READ && native != luaJ_readloop)
-        __asm__ volatile ("isb" ::: "memory");
+#if LUA_ARM_JIT
+      /* Pair publication with instruction synchronization on this CPU. */
+      __asm__ volatile ("isb" ::: "memory");
 #endif
       resume = native(&frame);
 #if !defined(HARDSTACKTESTS)

@@ -34,32 +34,32 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ninja-build gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
 
-      - name: Compare AArch64 generated and portable reads
+      - name: Compare AArch64 native code and fallback execution
         run: |
           LUTHR_NATIVE_COMPILER="$(command -v gcc)" make configure TARGET=aarch64-linux-gnu \
             TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake" CONFIG=release BUILD_TESTING=OFF
           dir=build/aarch64-linux-gnu/release
-          cmake --build "$dir" --target arm_read_test --parallel 1
-          "$dir/arm_read_test" --deny
-          "$dir/arm_read_test" --measure
+          cmake --build "$dir" --target arm_jit_test --parallel 1
+          "$dir/arm_jit_test" --deny
+          "$dir/arm_jit_test" --measure
 
       - name: Check ARMhf and time only native AArch32 execution
         run: |
           LUTHR_NATIVE_COMPILER="$(command -v arm-linux-gnueabihf-gcc)" make configure TARGET=armhf-linux-gnu \
             TOOLCHAIN="$PWD/cmake/toolchains/native-linux.cmake" CONFIG=release BUILD_TESTING=OFF
           dir=build/armhf-linux-gnu/release
-          cmake --build "$dir" --target arm_read_test --parallel 1
+          cmake --build "$dir" --target arm_jit_test --parallel 1
           lib=/usr/arm-linux-gnueabihf/lib
           loader="$lib/ld-linux-armhf.so.3"
           test -x "$loader"
           if [[ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]] && "$loader" --help >/dev/null; then
-            "$loader" --library-path "$lib" "$dir/arm_read_test" --deny
-            "$loader" --library-path "$lib" "$dir/arm_read_test" --measure
+            "$loader" --library-path "$lib" "$dir/arm_jit_test" --deny
+            "$loader" --library-path "$lib" "$dir/arm_jit_test" --measure
           else
             echo '::notice::Using QEMU for ARMhf correctness only. No native ARMhf timings.'
             sudo apt-get install -y --no-install-recommends qemu-user
-            qemu-arm -L /usr/arm-linux-gnueabihf "$dir/arm_read_test" --deny
-            qemu-arm -L /usr/arm-linux-gnueabihf "$dir/arm_read_test"
+            qemu-arm -L /usr/arm-linux-gnueabihf "$dir/arm_jit_test" --deny
+            qemu-arm -L /usr/arm-linux-gnueabihf "$dir/arm_jit_test"
           fi
 
   darwin:
@@ -101,8 +101,8 @@ jobs:
           make prepare TARGET=arm64-apple-darwin
           make build TARGET=arm64-apple-darwin CONFIG=release JOBS=3 PERFORMANCE_GATE=ON
 
-      - name: Compare Apple Silicon generated and portable reads
-        run: '"$BUILD_DIR/arm_read_test" --measure'
+      - name: Compare Apple Silicon native code and fallback execution
+        run: '"$BUILD_DIR/arm_jit_test" --measure'
 
       - name: Run correctness checks
         run: |

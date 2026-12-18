@@ -91,7 +91,7 @@ foreach(case IN ITEMS results notifications callback_budget callback_automatic c
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
 
-if(luthr_native_loops)
+if(NOT APPLE)
 luthr_test_program(native_loop_test native_loop_test.c)
 set_target_properties(native_loop_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_loop_test PRIVATE -Wall -Wextra -Werror)
@@ -155,13 +155,6 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_recycled_pages_incremental nursery_recycled_pages_generational
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
-  if(NOT luthr_native_loops AND case MATCHES "^native_loop_")
-    if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-            LUTHR_ARCH MATCHES "^(aarch64|armhf)$" AND
-            case MATCHES "^native_loop_(calls|result)_"))
-      continue()
-    endif()
-  endif()
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})
   set_tests_properties(scheduler_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)

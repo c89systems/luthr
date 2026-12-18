@@ -1410,7 +1410,7 @@ l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId to
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
     StkId argtop, const Instruction *at, unsigned status, int method,
-    LuaArgumentPublisher publish, uintptr_t field, int counted) {
+    LuaArgumentPublisher publish, uint64_t field, int counted) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
@@ -1852,7 +1852,7 @@ static __attribute__((noinline)) int loopfieldfallback (
 ** when the field call completed and a newly installed trap needs dispatch. */
 int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                            const TValue *key, unsigned offset,
-                           uintptr_t field) {
+                           uint64_t field) {
   lua_State *L = frame->thread;
   const Instruction *at = frame->entry + offset;
   lua_CFunction function;

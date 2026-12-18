@@ -302,8 +302,10 @@ ARM, then the native GNU Debug suite, memory checks and race checks.
 Run `make benchmark-suite` separately for the workloads under `demo/`.
 Their correctness checks are available with `ctest -L '^demo_benchmark$'`
 in a fully built test directory.
-The **ARM diagnostics** workflow compares generated and portable read loops
-on Linux AArch64 and Apple Silicon. The Linux runner uses its distribution
+The **ARM diagnostics** workflow checks generated callbacks, argument
+publication, conditional traces and numeric, table, read and call loops.
+It compares results and timings with portable execution or ordinary VM
+dispatch on each host. The Linux runner uses its distribution
 compilers for this diagnostic. It times ARMhf only when it can run AArch32
 directly. Otherwise it checks ARMhf correctness under QEMU. The Apple job
 also checks native correctness, the extracted SDK and upstream Lua performance.

@@ -1,5 +1,6 @@
 /* Fixed-width ARM instruction buffer and branch fixups. See lua.h. */
-enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, GE = 10, LT = 11, GT = 12, LE = 13, ALWAYS = 14 };
+enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, GE = 10, LT = 11,
+       GT = 12, LE = 13, ALWAYS = 14 };
 enum { EXIT_LABEL = LUA_LOOP_MAX_WORDS };
 
 typedef struct Branch {

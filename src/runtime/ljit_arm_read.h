@@ -22,7 +22,7 @@ static void readcall (Emitter *e, uintptr_t target) {
   branch(e, EQ, EXIT_LABEL);
 }
 
-__attribute__((cold)) int luaJ_emitread (const Proto *p, const LuaLoopSite *site,
+static int emitread (const Proto *p, const LuaLoopSite *site,
                                         unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;

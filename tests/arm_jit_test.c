@@ -1,4 +1,4 @@
-/* Exercise shared reads through the normal Lua call boundary. */
+/* Exercise native bodies and loops through the normal Lua call boundary. */
 #include "laccess.h"
 #include "lapi.h"
 #include "lauxlib.h"
@@ -128,9 +128,154 @@ static lua_State *warmup(LuaLoopSite **loop) {
   LuaLoopSite *site = closure->p->loops;
   require(site->flags == LUA_LOOP_READ);
   lua_gc(L, LUA_GCCOLLECT);
+#if defined(__linux__)
+  attempts = 0; /* The fixture construction loop can compile too. */
+#endif
   run(L, 4096, 17);
   *loop = site;
   return L;
+}
+
+/* Compare independent copies so that a fallback plan and native code
+ * never share ownership of the same site. Each body takes the number of
+ * iterations and a C callback, and produces an exactly representable sum. */
+static int checkarguments(lua_State *L) {
+  require(lua_gettop(L) == 5 && lua_isinteger(L, 1));
+  require(lua_tointeger(L, 2) == 17 && lua_toboolean(L, 3));
+  require(strcmp(lua_tostring(L, 4), "literal") == 0);
+  require(lua_tointeger(L, 5) == -73);
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
+typedef struct {
+  const char *name;
+  const char *source;
+  int callback;
+} Case;
+
+static const Case cases[] = {
+    {"integer",
+     "return function(n) local s=0 for i=1,n do s=s+i end return s end", 0},
+    {"float",
+     "return function(n) local s=0.0 for i=1,n do s=s+i*0.5 end return s end",
+     0},
+    {"mixed",
+     "return function(n) local s,x=0.0,1.5 for i=1,n do s=s+x*i-i end return s "
+     "end",
+     0},
+    {"conditional",
+     "return function(n) local i,s=0,0 while i<n do i=i+1 s=s+i end return s "
+     "end",
+     0},
+    {"field",
+     "return function(n) local t={a=0} for i=1,n do t.a=t.a+i end return t.a "
+     "end",
+     0},
+    {"indexed",
+     "return function(n) local t={0} local k=1 for i=1,n do t[k]=t[k]+i end "
+     "return t[k] end",
+     0},
+    {"constructor",
+     "return function(n) local s=0 for i=1,n do local t={a=i,b=9} s=s+t.a end "
+     "return s end",
+     0},
+    {"C calls",
+     "return function(n,f) local s=0 for i=1,n do "
+     "s=s+f(i,17,true,'literal',-73) end return s end",
+     0},
+    {"managed body",
+     "local t={a=7} return function(n) local v=t return v.a*0.5+n end", 1},
+    {"capture body", "local s=0 return function(n) s=s+n return s end", 1},
+};
+
+static lua_Number exercise(lua_State *L, int index, int n, int callback) {
+  lua_Number result = 0;
+  for (int i = 1; i <= (callback ? n : 1); ++i) {
+    lua_pushvalue(L, index);
+    lua_pushinteger(L, callback ? i : n);
+    lua_pushcfunction(L, checkarguments);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
+      fprintf(stderr, "%s\n", lua_tostring(L, -1));
+      abort();
+    }
+    require(lua_isnumber(L, -1));
+    result += lua_tonumber(L, -1);
+    lua_pop(L, 1);
+  }
+  return result;
+}
+
+static LuaLoopSite *loadcase(lua_State *L, const Case *test, int reference,
+                             const char **mode) {
+  require(luaL_dostring(L, test->source) == LUA_OK);
+  const LClosure *closure = lua_topointer(L, -1);
+  Proto *p = closure->p;
+  LuaLoopSite *site = p->nativecall ? p->nativecall : p->loops;
+  require(site && (p->nativecall || p->sizeloops == 1));
+  if (!reference)
+    return site;
+  *mode = "portable";
+  if (test->callback) {
+    site->captureadds = luaJ_portableincrements(p);
+    site->entry = (uintptr_t)luaJ_portablecall;
+  } else if (site->flags && !(site->flags & ~LUA_LOOP_NUMERIC)) {
+#if LUA_PORTABLE_FLOAT_PLAN
+    luaX_lockstate(L);
+    require(luaJ_bindnumeric(L, p, site));
+    luaX_unlockstate(L);
+#endif
+    site->entry = (uintptr_t)luaJ_numericloop;
+  } else if (site->flags & LUA_LOOP_FIELDS) {
+    site->entry = (uintptr_t)luaJ_fieldloop;
+#if LUA_PORTABLE_NATIVE_LOOPS
+  } else if (site->flags & LUA_LOOP_NATIVE_CALLS) {
+    site->entry = (uintptr_t)luaJ_nativecallloop;
+#endif
+  } else {
+    *mode = "VM";
+    site->entry = LUA_LOOP_UNAVAILABLE;
+  }
+  return site;
+}
+
+static void checkcase(lua_State *L, const Case *test, int timed, int denied) {
+  const char *mode = NULL;
+  fprintf(stderr, "Checking %s\n", test->name);
+  loadcase(L, test, 1, &mode);
+  LuaLoopSite *compiled = loadcase(L, test, 0, &mode);
+  require(exercise(L, 1, 512, test->callback) ==
+          exercise(L, 2, 512, test->callback));
+  if (denied) {
+    require(!compiled->codesize && compiled->entry >= LUA_LOOP_UNAVAILABLE);
+  } else {
+    require(compiled->codesize && compiled->allocation &&
+            compiled->entry > LUA_LOOP_UNAVAILABLE);
+  }
+  enum { samples = 9 };
+  double times[2][samples];
+  int count = timed ? (test->callback ? 32768 : 131072) : 1024;
+  for (int i = 0; i < (timed ? samples : 1); ++i) {
+    lua_Number results[2];
+    for (int j = 0; j < 2; ++j) {
+      int which = (i + j) % 2;
+      double start = now();
+      results[which] = exercise(L, which + 1, count, test->callback);
+      times[which][i] = now() - start;
+    }
+    require(results[0] == results[1]);
+  }
+  if (timed) {
+    for (int i = 0; i < 2; ++i)
+      qsort(times[i], samples, sizeof(double), order);
+    double ref = times[0][samples / 2], jit = times[1][samples / 2];
+    printf("%s, %d pairs of %d iterations, %s %.3f ms, JIT %.3f ms, speedup "
+           "%.3fx\n",
+           test->name, samples, count, mode, ref * 1000, jit * 1000, ref / jit);
+  }
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(G(L)->native_loop_bytes == 0);
 }
 
 int main(int argc, char **argv) {
@@ -171,6 +316,8 @@ int main(int argc, char **argv) {
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);
   require(G(L)->native_loop_bytes == 0);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+    checkcase(L, &cases[i], timed, denied);
   lua_close(L);
   return 0;
 }
