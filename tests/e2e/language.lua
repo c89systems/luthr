@@ -7,6 +7,51 @@ equal(7 // 3, 2)
 equal(-7 // 3, -3)
 
 do
+  local function scan(row, divisor, limit)
+    local sum = 0
+    for i = 1, 512 do
+      local value = row.values[i]
+      local q = value // divisor
+      if q < limit then error("low quotient") end
+      sum = sum + (((q | 4) ~ i) & 255)
+    end
+    return sum
+  end
+  local row = {values = {}}
+  local min = math.mininteger
+  for i = 1, 512 do row.values[i] = i - 250 end
+  row.values[1] = min
+  for _, divisor in ipairs({2, -3, -1, min, 3.5}) do
+    local expected = 0
+    for i, v in ipairs(row.values) do
+      expected = expected + ((((v // divisor) | 4) ~ i) & 255)
+    end
+    equal(scan(row, divisor, min), expected)
+  end
+  local ok, err = pcall(scan, row, 0, min)
+  assert(not ok and err:match("zero"))
+  ok, err = pcall(scan, row, 1, 0)
+  assert(not ok and err:match("low quotient"))
+
+  -- Suspend on a miss after warmup. A replacement must be visible to
+  -- the next lookup without replaying the suspended instruction.
+  local expected = scan(row, 2, min)
+  local old = row.values
+  local fresh = {table.unpack(old)}
+  old[321] = nil
+  setmetatable(old, {__index = function(_, k)
+    coroutine.yield(k)
+    return fresh[k]
+  end})
+  local reader = coroutine.wrap(scan)
+  equal(reader(row, 2, min), 321)
+  row.values = fresh
+  old[322] = false
+  collectgarbage("collect")
+  equal(reader(), expected)
+end
+
+do
   local function sum(first, last, step, value)
     for i = first, last, step do value = value + i end
     return value

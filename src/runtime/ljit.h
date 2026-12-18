@@ -75,7 +75,7 @@ enum {
   LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
   LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
   LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13,
-  LUA_LOOP_WHILE = 1u << 14
+  LUA_LOOP_WHILE = 1u << 14, LUA_LOOP_READ = 1u << 15
 };
 enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
 #define LUA_PRIVATE_CALL_TRACE LUA_PORTABLE_NATIVE_LOOPS
@@ -106,6 +106,7 @@ LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, LuaCallTrace *,
                              StkId, TValue *, unsigned *);
 #endif
 
+LUAI_FUNC unsigned luaJ_readloop (LuaLoopFrame *);
 #if LUA_PORTABLE_NUMERIC_LOOPS
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
                                           unsigned);

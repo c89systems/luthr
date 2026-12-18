@@ -25,7 +25,7 @@ typedef struct Emitter {
   unsigned char *exits[384];
   unsigned nexits;
   unsigned array_borrows, capture_borrows;
-  int failed, table_writes, integer_reads, array_batch, iteration_budget;
+  int failed, table_writes, integer_reads, array_batch, iteration_budget, scan;
 } Emitter;
 
 typedef struct LoopBorrows {
@@ -1027,7 +1027,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       argument(e, 2, b);          /* rdx = receiver */
       if (op == OP_GETFIELD) {
         immediate(e, 1, cast(uintptr_t, &p->k[c]));
-        call(e, cast(uintptr_t, getfield), 1);
+        call(e, cast(uintptr_t, scanfield), 1);
       }
       else if (op == OP_GETI) {
         indexarg(e, 1, c);
@@ -1041,7 +1041,7 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
           else emit(e, 0x45, 0x31, 0xc9);  /* xor r9d, r9d */
           call(e, cast(uintptr_t, getloopindex), 1);
         }
-        else call(e, cast(uintptr_t, gettable), 1);
+        else call(e, cast(uintptr_t, e->scan ? scanindex : gettable), 1);
       }
   }
   if (done != NULL) linkbranch(e, done, e->next);
@@ -1446,6 +1446,35 @@ static const LuaRecordSite * recordprefix (const Proto *p, int start,
 
 #include "ljit_trace_x86_64.h"
 
+/* Numeric scan operands are guarded before touching the destination.
+** A float, a user-defined operator or an exceptional divisor returns
+** to the original instruction with both operands still live. */
+static void readintegerop (Emitter *e, const Proto *p, OpCode op,
+                           unsigned a, unsigned b, unsigned c) {
+  int constant = op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
+  comparetag(e, b, LUA_VNUMINT);
+  exitif(e, NOT_EQUAL);
+  if (constant) {
+    if (!ttisinteger(&p->k[c])) { exitif(e, 0); return; }
+    immediate(e, 1, l_castS2U(ivalue(&p->k[c])));
+  }
+  else {
+    comparetag(e, c, LUA_VNUMINT);
+    exitif(e, NOT_EQUAL);
+    emit(e, 0x49, 0x8b, 0x8d);  /* mov rcx, [r13 + payload] */
+    word(e, slot(c));
+  }
+  loadvalue(e, b);
+  if (op == OP_IDIV) tracediv(e);
+  else {
+    unsigned operation = (op == OP_BAND || op == OP_BANDK) ? 0x21 :
+                         (op == OP_BOR || op == OP_BORK) ? 0x09 : 0x31;
+    emit(e, 0x48, operation, 0xc8);  /* and/or/xor rax, rcx */
+  }
+  storevalue(e, a);
+  storetag(e, a, LUA_VNUMINT);
+}
+
 __attribute__((cold, section(".text.luthr_codegen")))
 int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                unsigned char *code, size_t capacity) {
@@ -1471,8 +1500,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     can_park |= !boundedloopop(op);
     keepcontrol &= localoperation(op);
   }
-  e.iteration_budget = !can_park;
-  if (can_park) e.integer_reads = 0;
+  e.scan = site->flags == LUA_LOOP_READ;
+  e.iteration_budget = !can_park || e.scan;
+  if (can_park || e.scan) e.integer_reads = 0;
   if (can_park) e.capture_borrows = 0;
   e.array_batch = array_writes && !can_park;
   entryframe(&e);
@@ -1510,6 +1540,10 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         negate(&e, a, b);
         break;
       case OP_GETFIELD:
+        if (e.scan) {
+          readtable(&e, p, op, a, b, c, 0);
+          break;
+        }
         readfield(&e, p, pc, a, b, c);
         continue;
       case OP_SELF:
@@ -1519,7 +1553,23 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         immediate(&e, 1, cast(uintptr_t, &p->k[c]));
         call(&e, cast(uintptr_t, getself), 1);
         break;
-      case OP_EQ: case OP_EQK: {
+      case OP_LT: case OP_LE: case OP_EQ: case OP_EQK: {
+        if (e.scan && op != OP_EQK) {
+          unsigned condition = tracecondition(op);
+          comparetag(&e, a, LUA_VNUMINT);
+          exitif(&e, NOT_EQUAL);
+          comparetag(&e, b, LUA_VNUMINT);
+          exitif(&e, NOT_EQUAL);
+          charge(&e);
+          loadvalue(&e, a);
+          emit(&e, 0x49, 0x3b, 0x85);  /* cmp rax, [r13 + payload b] */
+          word(&e, slot(b));
+          ++pc;
+          jumps[njumps++] = (NativeJump){
+            branch(&e, GETARG_k(ins) ? condition : condition ^ 1),
+            cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc]))};
+          continue;
+        }
         unsigned char *patch = equalitybranch(&e, p, ins);
         ++pc;  /* the comparison's following JMP */
         jumps[njumps++] = (NativeJump){patch,
@@ -1553,6 +1603,10 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
         uintptr_t publish;
+        if (e.scan) {
+          exitif(&e, 0);
+          continue;
+        }
         if (!(site->flags & LUA_LOOP_BOUNDED)) {
           lua_assert(b == 2 && c == 1);
           emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
@@ -1579,7 +1633,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_GETTABLE: {
         Instruction field = body[pc + 1];
         unsigned char *done = NULL;
-        if (GET_OPCODE(field) == OP_GETFIELD && GETARG_B(field) == a)
+        if (!e.scan &&
+            GET_OPCODE(field) == OP_GETFIELD && GETARG_B(field) == a)
           done = readownedrowfield(&e, p, a, b, c, field);
         readtable(&e, p, op, a, b, c, array_site++);
         if (done == NULL) break;
@@ -1641,6 +1696,11 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         pc++;  /* the helper consumes EXTRAARG */
         continue;
       }
+      case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
+      case OP_BANDK: case OP_BORK: case OP_BXORK:
+        readintegerop(&e, p, op, a, b, c);
+        pc++;
+        break;
       case OP_IDIVK: case OP_MODK:
         divide(&e, op, a, b, l_castS2U(ivalue(&p->k[c])));
         pc++;  /* successful numeric operation skips the metamethod */

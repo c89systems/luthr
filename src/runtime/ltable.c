@@ -6427,26 +6427,6 @@ static int __attribute__((noinline)) readshortcells (
                           NULL, UINT_MAX);
 }
 
-/* Uncontended compact records have inline tags and payloads. Validate
-** the layout after sampling them. Leave split, wide, frozen and absent
-** fields to the general reader. */
-l_sinline int readplainrecord (global_State *g, Table *table, LuaRecordShape keys,
-                               TString *key, TValue *result, lu_byte *tag,
-                               uint64_t layout) {
-  unsigned i;
-  uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
-  TValue value;
-  if ((layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
-      (image & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS)
-    return 0;
-  i = luaH_recordindex(keys, key);
-  if (i >= luaH_recordcount(keys)) return 0;
-  if (!luaH_readrecord(g, table, image, i, &value, layout) || isempty(&value) ||
-      !luaH_samelayout(table, layout)) return 0;
-  *tag = luaH_hashvalue(&value, result);
-  return 1;
-}
-
 l_sinline int __attribute__((always_inline)) readshortimage (
     global_State *g, lua_State *L, Table *table, TString *key, TValue *result,
     lu_byte *tag, uint64_t sequence, Node *nodes, LuaNamedBorrow *borrow) {
@@ -6553,7 +6533,7 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
   lu_byte tag;
   LuaRecordShape keys = luaH_recordshape(nodes);
   if (keys != 0)
-    return readplainrecord(g, table, keys, key, value, &tag, layout) ? -1 : 0;
+    return luaH_readplainrecord(g, table, keys, key, value, &tag, layout) ? -1 : 0;
   if (layout & 1) return 0;
   dir = luaH_hashdir(nodes);
   if (dir != NULL) {
@@ -7138,7 +7118,7 @@ luaAT_sharedentry(int, luaH_trygetsharedshortstr,
   lua_assert(strisinterned(key));
   LuaRecordShape keys = luaH_recordshape(nodes);
   if (keys != 0 && !luaC_tracing(L) &&
-      readplainrecord(G(L), t, keys, key, res, tag, layout)) return 1;
+      luaH_readplainrecord(G(L), t, keys, key, res, tag, layout)) return 1;
   if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
       !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
 #if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || defined(__x86_64__) || \

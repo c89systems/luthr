@@ -233,6 +233,145 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
 #endif
 #endif
 
+/* Run a verified, forward-only read body with a single poll reservation per
+** iteration. All results go directly to the real Lua registers. A failed
+** guard leaves the current instruction uncharged, so a change of receiver,
+** metamethod, numeric type or branch into a call resumes at that instruction. */
+unsigned luaJ_readloop (LuaLoopFrame *frame) {
+  static const void *const handlers[NUM_OPCODES] = {
+    [OP_MOVE] = &&move, [OP_LOADI] = &&loadi, [OP_LOADK] = &&loadk,
+    [OP_GETUPVAL] = &&capture, [OP_GETTABUP] = &&tabup, [OP_GETFIELD] = &&field,
+    [OP_GETTABLE] = &&indexed, [OP_GETI] = &&indexed,
+    [OP_ADD] = &&add, [OP_SUB] = &&sub, [OP_MUL] = &&mul,
+    [OP_ADDI] = &&addi, [OP_ADDK] = &&addk, [OP_SUBK] = &&subk,
+    [OP_MULK] = &&mulk, [OP_BAND] = &&band, [OP_BANDK] = &&bandk,
+    [OP_BOR] = &&bor, [OP_BORK] = &&bork, [OP_BXOR] = &&bxor,
+    [OP_BXORK] = &&bxork, [OP_IDIV] = &&idiv, [OP_IDIVK] = &&idivk,
+    [OP_LT] = &&lt, [OP_LE] = &&le, [OP_EQ] = &&eq,
+    [OP_JMP] = &&jump, [OP_FORLOOP] = &&backedge
+  };
+  lua_State *L = frame->thread;
+  LClosure *closure = frame->closure;
+  const Proto *p = closure->p;
+  StkId base = frame->base;
+  const Instruction *pc = frame->entry;
+  unsigned words = luaJ_loopat(p, cast_int(pc - p->code))->words;
+  StkId loop = base + GETARG_A(pc[words - 1]);
+  unsigned remaining = L->poll_remaining;
+  const TValue *divisor;
+  int condition;
+  Instruction ins;
+  if (frame->call->u.l.captures || L->policy || luaTK_hasstops(L) ||
+      !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 2))) return 0;
+#if LUA_PORTABLE_FLOAT_PLAN
+  if (l_unlikely(luaD_nativeposition() <= luaD_nativelimit(luaX_context(L))))
+    return 0;
+#endif
+
+#define READ_DISPATCH() { const void *handler; ins = *pc; \
+    handler = handlers[GET_OPCODE(ins)]; if (!handler) goto leave; goto *handler; }
+#define NEXT(n) { --remaining; pc += (n); READ_DISPATCH(); }
+#define RA s2v(base + GETARG_A(ins))
+#define RB s2v(base + GETARG_B(ins))
+#define RC s2v(base + GETARG_C(ins))
+#define KC (p->k + GETARG_C(ins))
+ again:
+  if (remaining <= words || gethookmask(L) || luaC_tracing(L)) goto leave;
+  READ_DISPATCH();
+ move:
+  setobj(L, RA, RB);
+  NEXT(1);
+ loadi:
+  setivalue(RA, GETARG_sBx(ins));
+  NEXT(1);
+ loadk:
+  setobj(L, RA, p->k + GETARG_Bx(ins));
+  NEXT(1);
+ capture:
+  if (!readcapture(L, closure, RA, GETARG_B(ins))) goto leave;
+  NEXT(1);
+ tabup:
+  if (!readcapturedfield(L, closure, RA, ins)) goto leave;
+  NEXT(1);
+ field:
+  if (!scanfield(L, RA, RB, KC)) goto leave;
+  NEXT(1);
+ indexed: {
+  if (GET_OPCODE(ins) == OP_GETI) {
+    TValue key;
+    setivalue(&key, GETARG_C(ins));
+    if (!scanindex(L, RA, RB, &key)) goto leave;
+  }
+  else if (!scanindex(L, RA, RB, RC)) goto leave;
+  NEXT(1);
+ }
+ addi:
+  if (!ttisinteger(RB)) goto leave;
+  setivalue(RA, intop(+, ivalue(RB), GETARG_sC(ins)));
+  NEXT(2);
+#define INTEGER(label,op,right) \
+ label: \
+  if (!ttisinteger(RB) || !ttisinteger(right)) goto leave; \
+  setivalue(RA, intop(op, ivalue(RB), ivalue(right))); \
+  NEXT(2)
+  INTEGER(add,+,RC);
+  INTEGER(addk,+,KC);
+  INTEGER(sub,-,RC);
+  INTEGER(subk,-,KC);
+  INTEGER(mul,*,RC);
+  INTEGER(mulk,*,KC);
+  INTEGER(band,&,RC);
+  INTEGER(bandk,&,KC);
+  INTEGER(bor,|,RC);
+  INTEGER(bork,|,KC);
+  INTEGER(bxor,^,RC);
+  INTEGER(bxork,^,KC);
+#undef INTEGER
+ idivk:
+  divisor = KC;
+  goto divide;
+ idiv:
+  divisor = RC;
+ divide:
+  if (!ttisinteger(RB) || !ttisinteger(divisor) || ivalue(divisor) == 0)
+    goto leave;
+  setivalue(RA, luaV_idiv(L, ivalue(RB), ivalue(divisor)));
+  NEXT(2);
+#define COMPARE(label,op) \
+ label: \
+  if (!ttisinteger(RA) || !ttisinteger(RB)) goto leave; \
+  condition = ivalue(RA) op ivalue(RB); \
+  goto conditional
+  COMPARE(lt,<);
+  COMPARE(le,<=);
+  COMPARE(eq,==);
+#undef COMPARE
+ conditional:
+  if (condition == GETARG_k(ins)) NEXT(2 + GETARG_sJ(pc[1]));
+  NEXT(2);
+ jump:
+  NEXT(1 + GETARG_sJ(ins));
+ backedge:
+  --remaining;
+  if (ivalue(s2v(loop)) == 0) {
+    ++pc;
+    goto leave;
+  }
+  chgivalue(s2v(loop), intop(-, ivalue(s2v(loop)), 1));
+  chgivalue(s2v(loop + 2), intop(+, ivalue(s2v(loop + 2)), ivalue(s2v(loop + 1))));
+  pc = frame->entry;
+  goto again;
+ leave:
+  L->poll_remaining = remaining;
+  return cast_uint(pc - frame->entry);
+#undef RA
+#undef RB
+#undef RC
+#undef KC
+#undef NEXT
+#undef READ_DISPATCH
+}
+
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
 _Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,
                "bounded yields must fit the wrapper's reserved space");

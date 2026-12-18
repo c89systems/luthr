@@ -40,10 +40,15 @@ enum {
 };
 
 
+static int bitop (OpCode op) {
+  return op == OP_BAND || op == OP_BOR || op == OP_BXOR;
+}
+
 static int arithmetic (OpCode op) {
   return op == OP_ADDI || op == OP_ADD || op == OP_SUB || op == OP_MUL ||
          op == OP_ADDK || op == OP_SUBK || op == OP_MULK ||
-         op == OP_MODK || op == OP_IDIVK;
+         op == OP_MODK || op == OP_IDIVK || op == OP_IDIV || bitop(op) ||
+         op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
 }
 
 static int validconstant (const Proto *p, int index, int key) {
@@ -193,7 +198,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   Instruction branch = p->code[end];
   int span, start, pc, control, resultcall = -1, receiver = -1;
   unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
-  unsigned storage = 0;
+  unsigned storage = 0, indexed = 0, extended = 0, readonly = 1;
+  int skipto = -1;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
   uint64_t entries = 0, targets = 0, openinputs = 0;
@@ -262,6 +268,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
       case OP_CLOSURE: {
         int child = GETARG_Bx(ins);
+        readonly = 0;
         if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return -1;
         break;
       }
@@ -278,6 +285,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         break;
       case OP_GETFIELD: case OP_GETI: case OP_GETTABLE:
         fields |= op == OP_GETFIELD;
+        indexed |= op != OP_GETFIELD;
         storage = 1;
         stackonly &= op == OP_GETFIELD;
         if (GETARG_B(ins) >= p->maxstacksize ||
@@ -301,6 +309,9 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #if defined(HARDSTACKTESTS)
         return -1;
 #else
+        /* A forward branch may bypass a call. Taking that path through
+        ** the call always returns control to the interpreter. */
+        if (pc >= skipto) readonly = 0;
         if (a <= control + 2 || a + GETARG_B(ins) > p->maxstacksize ||
             a + GETARG_C(ins) > p->maxstacksize + 1 ||
             GETARG_C(ins) > LUA_MINSTACK + 1)
@@ -322,10 +333,12 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         if (GETARG_C(ins) != 1) resultcall = pc;
         break;
 #endif
-      case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET: case OP_JMP: {
+      case OP_LT: case OP_LE: case OP_EQ: case OP_EQK:
+      case OP_TEST: case OP_TESTSET: case OP_JMP: {
         int target;
+        extended |= op == OP_LT || op == OP_LE;
         if (op != OP_JMP) {
-          if (((op == OP_EQ || op == OP_TESTSET) &&
+          if (((op == OP_EQ || op == OP_TESTSET || op == OP_LT || op == OP_LE) &&
                GETARG_B(ins) >= p->maxstacksize) ||
               (op == OP_EQK && !validconstant(p, GETARG_B(ins), 0)) ||
               ++pc >= end || GET_OPCODE(p->code[pc]) != OP_JMP) return -1;
@@ -334,11 +347,13 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         }
         target = pc + 1 + GETARG_sJ(ins);
         if (target <= pc || target > end) return -1;
+        if (target > skipto) skipto = target;
         targets |= UINT64_C(1) << (target - start);
         break;
       }
       case OP_SETFIELD:
       case OP_SETTABLE:
+        readonly = 0;
         stackonly = 0;
         if ((op == OP_SETFIELD ? !validconstant(p, GETARG_B(ins), 1)
                                : GETARG_B(ins) >= p->maxstacksize) ||
@@ -347,6 +362,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           return -1;
         break;
       case OP_NEWTABLE:
+        readonly = 0;
         stackonly = 0;
         if (p->dispatch[pc].opcode != OP_NEWTABLE ||
             pc + 1 >= end || GET_OPCODE(p->code[pc + 1]) != OP_EXTRAARG)
@@ -355,6 +371,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         break;
 #if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
       case OP_SETLIST:
+        readonly = 0;
         stackonly = 0;
         if (a <= control + 2 || GETARG_vB(ins) == 0 ||
             a + GETARG_vB(ins) >= p->maxstacksize || GETARG_vC(ins) != 0 ||
@@ -366,9 +383,11 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         int c;
         if (!arithmetic(op) || GETARG_B(ins) >= p->maxstacksize || pc + 1 >= end)
           return -1;
+        extended |= op == OP_IDIV || bitop(op) ||
+                    op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
         fallback = op == OP_ADDI ? OP_MMBINI :
-                   (op == OP_ADD || op == OP_SUB || op == OP_MUL) ? OP_MMBIN :
-                   OP_MMBINK;
+                   (op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+                    op == OP_IDIV || bitop(op)) ? OP_MMBIN : OP_MMBINK;
         if (GET_OPCODE(p->code[pc + 1]) != fallback) return -1;
         c = GETARG_C(ins);
         if (fallback == OP_MMBIN && c >= p->maxstacksize) return -1;
@@ -388,6 +407,12 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   }
   entries |= UINT64_C(1) << (end - start);  /* the FORLOOP back edge */
   if (targets & (~entries | openinputs)) return -1;
+  if (extended) {
+    if (!readonly || receiver >= 0 || !(fields || indexed)) return -1;
+    if (flags != NULL) *flags = LUA_LOOP_READ;
+    if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
+    return start;
+  }
   if (calls != assertions && !stackonly) return -1;
   if (receiver >= 0 && !methodcalls(p, start, end)) return -1;
   /* A forwarding loop only benefits from entering compiled code when its
@@ -700,6 +725,8 @@ void luaJ_lower (lua_State *L, Proto *p) {
       .flags = cast(unsigned short, flags),
       .fallback = p->dispatch[start].opcode
     };
+    if (!NATIVE_LOOPS && flags == LUA_LOOP_READ)
+      sites[count - 1].entry = cast(uintptr_t, luaJ_readloop);
 #if LUA_PORTABLE_NUMERIC_LOOPS || LUA_PORTABLE_FIELD_LOOPS
     if (flags != 0 && (flags & ~LUA_LOOP_NUMERIC) == 0) {
 #if LUA_PORTABLE_FLOAT_PLAN

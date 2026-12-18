@@ -544,6 +544,18 @@ in order. Tiled floating-point loops require independent lanes and can have
 one final reduction. Guarded execution returns to the interpreter when
 types, binding identity, or runtime admission require the general path.
 
+Read-only numeric `for` loops can combine field and array lookups with
+integer comparisons, bitwise operations and floor division. The x86_64
+Linux emitter and the portable executor reserve enough polling budget for
+one iteration and charge the instructions actually executed. They read
+the current binding and table contents at each lookup. Compact records
+validate their layout after sampling the field. Dense integer arrays
+validate the layout before loading the cell and reject frozen cells.
+Another task can replace a published table or update it in place. There
+is no implicit freeze or atomic snapshot across separate Lua operations.
+A call, metamethod or failed guard resumes ordinary execution at the
+unexecuted instruction with prior results in the Lua stack.
+
 On x86_64 Linux a conditional loop with a single integer path can keep
 up to eight destinations in machine registers. The compiler checks the
 types of incoming stack values once and excludes slots that may be bound

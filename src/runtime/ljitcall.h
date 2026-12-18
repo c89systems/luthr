@@ -56,6 +56,57 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
   return 1;
 }
 
+/* A scan can read compact shared storage directly until its next poll.
+** A publication may change even during a scan. Validate each layout and
+** sample the live payload, never retain a value across instructions. */
+l_sinline int scanfield (lua_State *L, TValue *dst,
+                         const TValue *receiver, const TValue *key) {
+  Table *table;
+  if (!ttistable(receiver)) return 0;
+  table = hvalue(receiver);
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED &&
+      !luaC_tracing(L)) {
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    LuaRecordShape keys = luaH_recordshape(nodes);
+    lu_byte tag;
+    if (keys && luaH_readplainrecord(G(L), table, keys, tsvalue(key), dst,
+                                     &tag, layout))
+      return !luaV_needsindex(tag);
+  }
+  return getfield(L, dst, receiver, key);
+}
+
+l_sinline int scanindex (lua_State *L, TValue *dst,
+                         const TValue *receiver, const TValue *key) {
+  Table *table;
+  TValue result;
+  lu_byte tag;
+  lua_Integer index;
+  if (!ttistable(receiver) || !ttisinteger(key)) return 0;
+  table = hvalue(receiver);
+  index = ivalue(key);
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED &&
+      !luaC_tracing(L)) {
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    if ((layout & (1 | LUA_TABLE_INTEGER_ARRAY)) == LUA_TABLE_INTEGER_ARRAY) {
+      Value *array = luaH_readarray(table);
+      lua_Unsigned offset = l_castS2U(index) - 1;
+      if (offset < luaH_arraycapacity(array) && luaH_samelayout(table, layout)) {
+        lua_Integer n = luaH_partintload(luaH_integercell(array, cast_uint(offset)));
+        if (luaH_arrayintpresent(n)) {
+          setivalue(dst, n);
+          return 1;
+        }
+      }
+    }
+  }
+  if (!luaH_trygetint(L, table, index, &result, &tag) || luaV_needsindex(tag))
+    return 0;
+  setobj(L, dst, &result);
+  return 1;
+}
+
 static LUA_CAPTURE_INLINE int readcapture (lua_State *L, LClosure *closure,
                         TValue *result, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);

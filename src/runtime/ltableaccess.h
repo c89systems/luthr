@@ -386,6 +386,26 @@ l_sinline int luaH_readrecord (global_State *g, Table *table, uintptr_t image,
   return luaH_readsplitrecord(g, table, backing, index, tag, value, layout);
 }
 
+/* Uncontended compact records have inline tags and payloads. Validate
+** the layout after sampling them. Leave split, wide, frozen and absent
+** fields to the general reader. */
+l_sinline int luaH_readplainrecord (global_State *g, Table *table,
+                                   LuaRecordShape keys, TString *key,
+                                   TValue *result, lu_byte *tag, uint64_t layout) {
+  unsigned i;
+  uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+  TValue value;
+  if ((layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
+      (image & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS)
+    return 0;
+  i = luaH_recordindex(keys, key);
+  if (i >= luaH_recordcount(keys)) return 0;
+  if (!luaH_readrecord(g, table, image, i, &value, layout) || isempty(&value) ||
+      !luaH_samelayout(table, layout)) return 0;
+  *tag = luaH_hashvalue(&value, result);
+  return 1;
+}
+
 l_sinline int luaH_strongaccess (lua_State *L, Table *table) {
   return !luaC_tracing(L) || luaC_strongtable(G(L), table);
 }
