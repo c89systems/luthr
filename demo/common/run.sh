@@ -97,10 +97,13 @@ for width in "${widths[@]}"; do
                 timeout -k 5 "$limit" taskset -c "$mask" "${cmd[@]}" \
                 >"$base.out" 2>"$base.err" || status=$?
             answer=- ns=- rate=-
-            result=$(<"$base.out")
-            if ((status == 0)) && [[ $result =~ ^([0-9]+)$'\t'([1-9][0-9]*)$ && ${BASH_REMATCH[1]} == "$expected" ]]; then
+            # Read through EOF to preserve every newline. A successful read
+            # found a NUL delimiter, which is invalid anywhere in the record.
+            result=
+            if ((status == 0)) && ! IFS= read -r -d '' result <"$base.out" &&
+                [[ $result =~ ^"$expected"$'\t'([1-9][0-9]*)$'\n'$ ]]; then
                 answer=$expected
-                ns=${BASH_REMATCH[2]}
+                ns=${BASH_REMATCH[1]}
                 rate=$(( units*1000000000/ns ))
             else
                 if ((status == 0)); then status=invalid; fi

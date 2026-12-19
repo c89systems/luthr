@@ -88,6 +88,10 @@ verified answer, elapsed nanoseconds, rate, process wall time, user and system
 CPU seconds, and peak RSS in KiB. Each sample has raw `.out`, `.err` and
 `.time` files. The first runtime rotates after each round.
 
+Each process must exit successfully and write exactly one line to stdout.
+The line contains the expected answer, a tab, a positive integer duration
+in nanoseconds and a final newline. Send diagnostics to stderr.
+
 `summary.tsv` shows completion counts and median workload time. The messaging
 summaries derive throughput and mean hop or round-trip cost from that median.
 With at least 20 samples, `p95_ms` is the nearest-rank 95th percentile of
