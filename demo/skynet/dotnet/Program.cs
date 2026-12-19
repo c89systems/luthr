@@ -3,25 +3,34 @@ using System.Threading.Channels;
 
 static async Task Node(ChannelWriter<long> parent, long first, long size, int width)
 {
-    if (size == 1)
+    try
     {
-        await parent.WriteAsync(first);
-        return;
-    }
-    var replies = Channel.CreateBounded<long>(0);
-    long step = size / 10;
-    long sum = 0;
-    for (int start = 0; start < 10; start += width)
-    {
-        for (int i = start; i < start + width; i++)
+        if (size == 1)
         {
-            long offset = first + i * step;
-            _ = Task.Run(() => Node(replies.Writer, offset, step, 10));
+            await parent.WriteAsync(first);
+            return;
         }
-        for (int i = 0; i < width; i++)
-            sum += await replies.Reader.ReadAsync();
+        var replies = Channel.CreateBounded<long>(0);
+        long step = size / 10;
+        long sum = 0;
+        for (int start = 0; start < 10; start += width)
+        {
+            for (int i = start; i < start + width; i++)
+            {
+                long offset = first + i * step;
+                _ = Task.Run(() => Node(replies.Writer, offset, step, 10));
+            }
+            for (int i = 0; i < width; i++)
+                sum += await replies.Reader.ReadAsync();
+        }
+        await parent.WriteAsync(sum);
     }
-    await parent.WriteAsync(sum);
+    catch (Exception error)
+    {
+        // The parent waits for a reply and cannot observe a detached task's fault.
+        Console.Error.WriteLine(error);
+        Environment.Exit(1);
+    }
 }
 
 static async Task<(long, long)> Run(long size, int batch)
