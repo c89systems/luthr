@@ -42,6 +42,12 @@ fn main() {
         .worker_threads(slots)
         .build()
         .unwrap();
+    // A detached child that panics leaves its parent waiting for a reply.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(1);
+    }));
     runtime.block_on(async {
         run(1000, batch).await;
         let (sum, ns) = run(leaves, batch).await;
