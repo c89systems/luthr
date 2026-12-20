@@ -319,11 +319,11 @@ void luaA_storeudatameta (Udata *owner, Table *mt) {
 /* The layout scope excludes all writers. A detached metatable may still
 ** carry the flag. Invalidating a newer binding is harmless if it changes
 ** after the identity check. */
-void luaA_invalidatestringindex (lua_State *L, Table *mt) {
+void luaA_invalidatedirectindex (lua_State *L, Table *mt) {
   global_State *g = G(L);
   if (__atomic_load_n(&g->mt[LUA_TSTRING], __ATOMIC_ACQUIRE) == mt)
     __atomic_store_n(&g->string_index, NULL, __ATOMIC_RELEASE);
-  __atomic_fetch_and(&mt->flags, cast_byte(~LUA_TABLE_STRING_INDEX),
+  __atomic_fetch_and(&mt->flags, cast_byte(~LUA_TABLE_DIRECT_INDEX),
                      __ATOMIC_RELEASE);
 }
 
@@ -384,7 +384,7 @@ void luaA_setmetatable (lua_State *L, const TValue *object, Table *mt) {
       TValue field;
       if (luaH_getshortowned(mt, g->tmname[TM_INDEX], &field) == LUA_VTABLE) {
         index = hvalue(&field);
-        __atomic_fetch_or(&mt->flags, LUA_TABLE_STRING_INDEX, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&mt->flags, LUA_TABLE_DIRECT_INDEX, __ATOMIC_RELEASE);
       }
     }
     if (mt != NULL) luaA_share(L, obj2gco(mt));

@@ -2025,7 +2025,7 @@ static int bindtasktable (lua_State *L, Table *t, Table *mt) {
       t->metatable != NULL || luaH_recordshape(t->node) != 0 ||
       luaH_hashdir(t->node) != NULL || luaH_integerarray(t) ||
       (__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) ||
-      (gettableflags(t) & LUA_TABLE_STRING_INDEX) ||
+      (gettableflags(t) & LUA_TABLE_DIRECT_INDEX) ||
       !luaH_absentmethod(L, mt, TM_GC) || !luaH_absentmethod(L, mt, TM_MODE) ||
       !luaH_samelayout(mt, layout) ||
       !luaC_trytaskedge(L, t, state, obj2gco(mt))) return 0;
@@ -2071,7 +2071,7 @@ static int bindnewtable (lua_State *L, Table *t, Table *mt) {
       !newhosttable(L, t, luaC_tablestate(t)) || t->metatable != NULL ||
       !luaH_absentmethod(L, mt, TM_GC) ||
       luaH_hashdir(t->node) != NULL ||
-      (gettableflags(t) & LUA_TABLE_STRING_INDEX)) return 0;
+      (gettableflags(t) & LUA_TABLE_DIRECT_INDEX)) return 0;
   lua_assert(!luaH_integerarray(t));
   __atomic_store_n(&t->metatable, mt, __ATOMIC_RELEASE);
   return 1;

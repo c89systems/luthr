@@ -15,6 +15,7 @@
 #include "lmem.h"
 #include "lpipe.h"
 #include "lroots.h"
+#include "ltable.h"
 #include "lscheduler.h"
 #include "ltask.h"
 
@@ -35,6 +36,7 @@ typedef struct Pipe {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   LuaWaiter *waiters;
+  LuaWaiter *direct;  /* object gate, sole receiver until ordinary admission */
   LuaWaitQueue space;  /* scheduled channel senders without an offer */
   LuaWaitQueue data;  /* scheduled channel receivers */
   unsigned capacity, head, count, calls, sending, receiving;
@@ -73,6 +75,13 @@ static Pipe *checkedpipe (lua_State *L, Udata *owner) {
   return pipe;
 }
 
+/* Once another call joins the transport, direct delivery is no longer
+** exclusive. The FIFO record itself stays linked until claimed or woken. */
+static void locktransport (Pipe *pipe) {
+  pipe->direct = NULL;
+  luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+}
+
 static Pipe *enterlocked (lua_State *L, Access *access) {
   Udata *owner;
   if (L->top.p <= L->ci->func.p + 1 ||
@@ -91,8 +100,7 @@ static Pipe *enterlocked (lua_State *L, Access *access) {
     lua_unlock(L);
     luaL_argerror(L, 1, "pipe or channel expected");
   }
-  if (access->pipe->ready)
-    luaX_checksync(pthread_mutex_lock(&access->pipe->mutex));
+  if (access->pipe->ready) locktransport(access->pipe);
   return access->pipe;
 }
 
@@ -180,7 +188,8 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   rootarguments(L, access, sending);
   /* Pending reclamation or nested calls can park during withdrawal.
   ** Keep the lease but release the predicate across that boundary. */
-  if (!luaX_trywithdraw(L, &scope)) {
+  if (luaX_canwithdraw(L)) luaX_withdraw(L, &scope);
+  else {
     luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
     scope = luaW_suspendapi();
     if (scope.api_region == NULL) lua_unlock(L);
@@ -520,13 +529,59 @@ static void __attribute__((noinline)) yieldreceiver (lua_State *L, Access *acces
   rootarguments(L, access, 0);
   luaSC_yieldbatch(L);
   luaA_begin(L, obj2gco(access->owner), &access->object);
-  if (pipe->ready) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+  if (pipe->ready) locktransport(pipe);
+}
+
+/* The first receiver owns an empty transport under the userdata gate.
+** Install a normal, interruptible FIFO waiter before opening that gate.
+** A stop may claim it immediately. Only a successful transfer can retire
+** our lease without first clearing direct under the gate. */
+static int firstreceiver (lua_State *L, Access *access, LuaExecution *execution) {
+  Pipe *pipe = access->pipe;
+  LuaWorldScope scope;
+  LuaStopWait wait;
+  LuaChannelTransfer transfer = {&access->value_root.value, 0};
+  int result;
+  lua_assert(pipe->calls == 0 && pipe->count == 0 && pipe->data.head == NULL);
+  if (!luaSC_offerreceiver(L, execution, &wait, &pipe->mutex, &pipe->data,
+                           &transfer)) return -1;
+  pipe->direct = &wait.waiter;
+  pipe->calls = pipe->receiving = pipe->leased = 1;
+  rootarguments(L, access, 0);
+  endaccess(L, access);
+  luaX_withdraw(L, &scope);
+  luaSC_parkoffer(execution);
+  if (transfer.committed) {
+    luaW_restoreapi(scope);
+    setobj2s(L, L->top.p, &access->value_root.value);
+    api_incr_top(L);
+    setbtvalue(s2v(L->top.p));
+    api_incr_top(L);
+    releasewaitroots(L, access);
+    return 2;
+  }
+  luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+  result = luaQ_retireoffer(L, &wait);
+  pipe->receiving--;
+  luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+  luaW_restoreapi(scope);
+  luaA_begin(L, obj2gco(access->owner), &access->object);
+  locktransport(pipe);
+  if (result == LUA_CHANNEL_STOPPED ||
+      (result == LUA_CHANNEL_CANCELLED && pipe->count == 0)) {
+    wakedata(L, pipe);
+    retire(L, access);
+    waitfailure(L, result == LUA_CHANNEL_STOPPED ? WAIT_STOPPED : WAIT_CANCELLED);
+  }
+  pipe->calls--;
+  return receivelocked(L, access);
 }
 
 /* The VM has reserved stack space and a spare CallInfo. Install a real
 ** managed frame before a call can suspend, raise or expose its stack. */
 static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
-                 unsigned status, int sending, Udata *owner, Pipe *pipe, int held) {
+                 unsigned status, int sending, Udata *owner, Pipe *pipe,
+                 int held, int locked) {
   LuaCallScope scope;
   Access access;
   int n;
@@ -537,6 +592,16 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   luaQ_begincall(L, 1, &scope);
   luaD_initframe(L, L->ci->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &scope);
+  if (!locked) {
+    LuaExecution *e = scope.context->execution;
+    if (!sending && !pipe->closed && held == ACCESS_OWNED && e != NULL &&
+        e->scheduler != NULL &&
+        (n = firstreceiver(L, &access, e)) >= 0) {
+      luaQ_leavecall(L, &scope);
+      return n;
+    }
+    luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+  }
   if (!sending && l_unlikely(L->wake_count > 1) && held == ACCESS_OWNED &&
       pipe->capacity > 1 && !pipe->closed && !pipe->leased &&
       __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) == 1)
@@ -638,7 +703,21 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
     /* The object reservation serializes new entrants. Only a call that
     ** dropped it to wait can touch the transport independently. */
     int locked = pipe->rendezvous || pipe->leased;
-    if (locked) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+    if (locked) {
+      LuaWaiter *direct = pipe->direct;
+      /* The gate pins this stack record. Claim the stop slot before
+      ** inspecting any link that an interrupt can change under the mutex. */
+      if (direct != NULL && sending && luaQ_claimtransfer(L, direct)) {
+        lua_assert(pipe->data.head == direct && pipe->calls == 1);
+        pipe->direct = NULL;
+        setobj(L, direct->transfer->slot, s2v(func + 2));
+        committransfer(L, pipe, direct, &pipe->receiving);
+        pipe->leased = 0;
+        luaA_enduserdata(L, owner, held);
+        return 0;
+      }
+      locktransport(pipe);
+    }
     lua_assert(locked || pipe->calls == 0);
     if (locked && sending && !pipe->closed && pipe->count == 0 &&
         handoff(L, pipe, s2v(func + 2)))
@@ -656,8 +735,7 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       n = 0;
     }
     else {
-      if (!locked) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
-      return channelbody(L, func, status, sending, owner, pipe, held);
+      return channelbody(L, func, status, sending, owner, pipe, held, locked);
     }
     if (locked) {
       if (pipe->calls == 0) pipe->leased = 0;
@@ -722,6 +800,15 @@ static int stats (lua_State *L) {
   return 1;
 }
 
+static int originalmethod (Table *mt, TValue *key, const char *name,
+                           lua_CFunction method) {
+  TValue value;
+  return ttisshrstring(key) && tsvalue(key)->shrlen == 4 &&
+         memcmp(getstr(tsvalue(key)), name, 4) == 0 &&
+         luaH_getshortowned(mt, tsvalue(key), &value) == LUA_VMCF &&
+         checktag(&value, LUA_VMCF) && fvalue(&value) == method;
+}
+
 static void metatable (lua_State *L, int values) {
   Table *shared;
   Table **cache = values ? &G(L)->channel_meta : &G(L)->pipe_meta;
@@ -744,7 +831,24 @@ static void metatable (lua_State *L, int values) {
   lua_pushstring(L, values ? "luthr.channel" : "luthr.chunk_pipe");
   lua_setfield(L, -2, "__name");
   lua_pushboolean(L, 0); lua_setfield(L, -2, "__metatable");
+  /* Prove the original bindings while the table is private. All writers
+  ** invalidate the direct index before modifying a published binding. */
+  if (values) {
+    lua_pushliteral(L, "send");
+    lua_pushliteral(L, "recv");
+  }
   lua_lock(L);
+  if (values) {
+    Table *mt = hvalue(s2v(L->top.p - 3));
+    TValue index;
+    if (luaA_localtable(L, mt) && mt->metatable == NULL &&
+        luaH_getshortowned(mt, G(L)->tmname[TM_INDEX], &index) == LUA_VTABLE &&
+        hvalue(&index) == mt &&
+        originalmethod(mt, s2v(L->top.p - 2), "send", luaB_sendvalue) &&
+        originalmethod(mt, s2v(L->top.p - 1), "recv", luaB_receivemethod))
+      __atomic_fetch_or(&mt->flags, LUA_TABLE_DIRECT_INDEX, __ATOMIC_RELEASE);
+    L->top.p -= 2;
+  }
   luaA_share(L, obj2gco(hvalue(s2v(L->top.p - 1))));
   shared = NULL;
   if (!__atomic_compare_exchange_n(cache, &shared,

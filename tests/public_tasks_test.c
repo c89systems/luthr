@@ -701,11 +701,31 @@ static void detached_counts(struct fixture *f) {
   finish(f);
 }
 
-static void detached_channel_shutdown(struct fixture *f) {
+static void detached_channel_shutdown(struct fixture *f, int serial) {
   const struct timespec delay = {0, 1000000};
   luthr_lua_scheduler_stats stats;
   unsigned attempt;
-  init(f, 0);
+  if (serial) {
+    luthr_lua_scheduler_config config;
+    memset(&config, 0, sizeof(config));
+    config.parallelism = 1;
+    init_config(f, &config);
+  }
+  else init(f, 0);
+  /* Stop a lone receiver while its channel is still open. */
+  execute(f, "empty=coroutine.channel(1); local ready=coroutine.channel() "
+             "coroutine.spawn(function() "
+             "  local token <close> = setmetatable({}, { "
+             "    __close=function() receiver_cleaned=true end }) "
+             "  ready:send(true); empty:recv() "
+             "end); assert(ready:recv())");
+  for (attempt = 0;; attempt++) {
+    require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
+            LUTHR_LUA_RUNTIME_OK);
+    if (stats.running == 0 && stats.runnable == 0) break;
+    require(attempt < 5000);
+    nanosleep(&delay, NULL);
+  }
   /* Shutdown must drain both queued senders and a pair transferring
    * directly. Keep the queue full until every sender has retired. */
   execute(f, "full=coroutine.channel(1); full:send(0) "
@@ -729,7 +749,7 @@ static void detached_channel_shutdown(struct fixture *f) {
              "assert(ready:recv())");
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
-  require(stats.tasks == 34);
+  require(stats.tasks == 35);
   /* A stopped sender registers a new wait during cleanup. Repeated stop
    * must leave this wait alive and each final message must arrive once. */
   require(luthr_lua_scheduler_shutdown(f->scheduler) ==
@@ -748,6 +768,7 @@ static void detached_channel_shutdown(struct fixture *f) {
     require(attempt < 5000);
     nanosleep(&delay, NULL);
   }
+  execute(f, "assert(receiver_cleaned); empty:close()");
   finish(f);
 }
 
@@ -1706,7 +1727,9 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "detached_counts") == 0)
     detached_counts(f);
   else if (strcmp(argv[1], "detached_channel_shutdown") == 0)
-    detached_channel_shutdown(f);
+    detached_channel_shutdown(f, 0);
+  else if (strcmp(argv[1], "detached_channel_shutdown_serial") == 0)
+    detached_channel_shutdown(f, 1);
   else if (strcmp(argv[1], "detached_shutdown") == 0)
     detached_shutdown(f);
   else if (strcmp(argv[1], "detached_vms") == 0)

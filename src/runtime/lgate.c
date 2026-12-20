@@ -479,10 +479,10 @@ void luaX_unlockstate (lua_State *L) {
   unlockstate(L, luaQ_ownertoken(), 0, 0);
 }
 
-/* A managed waiter holds a predicate mutex. Withdraw in place only when
+/* A managed waiter owns its predicate. Withdraw in place only when
 ** the gate release needs no reclamation, heap transition or scheduler
 ** admission. Preserve the usual gate and world notifications. */
-int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope) {
+int luaX_canwithdraw (lua_State *L) {
   NativeStackContext *context = luaX_boundcontext(L);
   LuaExecution *execution;
   if (context == NULL) return 0;
@@ -497,13 +497,18 @@ int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope) {
       __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0 ||
       luaC_barriernotice(G(L))) return 0;
   lua_assert(L->admission == &L->participation && L->native_depth != 0);
+  return 1;
+}
+
+void luaX_withdraw (lua_State *L, LuaWorldScope *scope) {
+  NativeStackContext *context = luaX_boundcontext(L);
+  LuaExecution *execution = context->execution;
   *scope = (LuaWorldScope){.api_region = context->api_region};
   context->api_region = NULL;
   release(L, context, LUA_GATE_MANAGED);
   /* This is the scheduler's sole managed level, outside a native call.
   ** Leaving it does not surrender the slot. */
   execution->managed_depth = 0;
-  return 1;
 }
 
 /* Leaving managed execution retains the stack as a root. The owner is

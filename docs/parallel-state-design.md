@@ -217,14 +217,29 @@ to ordinary admission after a failed probe.
 An ordinary shared writer takes the object gate first, then claims the
 same version on multi-slot userdata. This closes admission while it waits
 for an in-flight scalar transfer to finish. A scanner can defer instead.
-Transfers that need GC barriers, a wakeup or a wait use ordinary access.
-A waiter sets the lease flag before releasing the gate. While the flag is
-set, new operations also take the transport mutex. Only a holder of both
-locks can clear the flag after the last outstanding call retires.
+Transfers that need GC barriers, a wakeup or a wait use the object gate.
+A waiter sets the lease flag before releasing the gate. New operations
+normally take the transport mutex while the lease is active.
 Rendezvous, close and finalization always take the mutex on a live channel.
 
+A detached task that can withdraw in place can become the first receiver
+on an empty, unleased buffer under the object gate alone. It links its
+FIFO record before publishing the interruptible wait. A scalar sender
+holding the gate can claim the record atomically, deliver the value and
+retire the sole lease without taking the mutex. If a stop wins the claim,
+the sender takes the mutex before inspecting the queue. Any ordinary
+admission, including a second receiver, clears the direct reference under
+the gate. From then on the mutex protects the queue and clearing the
+lease requires both locks.
+
+The VM verifies the channel metatable's self-referencing `__index` and
+original `send` and `recv` methods before publishing it. A method lookup
+can use those bindings directly while the receiver's metatable version
+is stable and the table retains its direct-index flag. A write clears
+the flag before changing the binding, even for a same-tag replacement.
+
 Scheduled channel senders and receivers wait in separate FIFO queues.
-Under the channel lock, a sender can deliver a scalar to a waiting receiver.
+A sender can deliver a scalar to a waiting receiver.
 A receiver taking the head of a full buffer can refill that slot from a
 waiting sender. The runtime claims the peer's wait before committing the
 transfer and wakes it after removing the wait. Values that require garbage
@@ -232,8 +247,7 @@ collection stay rooted through the ordinary channel operations.
 
 A host running Lua can group short, detached continuations after their
 scalar transfers commit. The limit is 32 with multiple execution slots
-and 256 with a single slot. The transfer and FIFO waiter
-selection still happen under the channel mutex. The task registry keeps
+and 256 with a single slot. The task registry keeps
 each continuation rooted. The host publishes the group to the first
 waiter's home queue at a VM poll, before an ordinary C call, before
 pairing stacks or when it leaves managed execution. A full group goes
@@ -248,8 +262,10 @@ The first poll alone can fall immediately after resumption.
 
 With one execution slot, the host also publishes the group before a
 longer or pinned peer enters the queue. An isolated wake uses ordinary
-carrier notification. A worker parking while draining a group can pass
-its slot directly to the next eligible FIFO head. The carrier resumes
+carrier notification. When a group already heads the queue and no native
+call is active, an appended group shares the pending wake. A worker
+parking while draining a group can pass its slot directly to the next
+eligible FIFO head. The carrier resumes
 ordinary selection for competing broadcasts, continuation turns, provider
 yields and native returns.
 
@@ -263,11 +279,10 @@ a 500 microsecond deadline also ends the wait. The host reacquires the
 channel and checks for finalization, data or close before entering the
 ordinary wait path. Worker code always runs on scheduler carriers.
 
-A detached task publishes an interruptible wait in an atomic slot while
-holding the resource mutex. A channel peer can claim the record with one
+A detached task publishes an interruptible wait in an atomic slot under
+the resource mutex or exclusive channel admission. A peer can claim it with one
 compare-and-exchange before transferring a value. A normal wake lets
-the task withdraw its own record. The resource mutex protects queue
-links in either case.
+the task withdraw its own record.
 
 A stop request takes the world and task group locks, closes the slot for
 the rest of the task's lifetime and takes ownership of any wait still in

@@ -211,7 +211,7 @@ LUAI_FUNC void luaA_setmetatable (lua_State *L, const TValue *object, Table *mt)
 LUAI_FUNC int luaA_bindprivateuserdata (lua_State *L, Udata *owner, Table *mt);
 /* Caller owns the userdata and has run the deletion barrier. */
 LUAI_FUNC void luaA_storeudatameta (Udata *owner, Table *mt);
-LUAI_FUNC void luaA_invalidatestringindex (lua_State *L, Table *mt);
+LUAI_FUNC void luaA_invalidatedirectindex (lua_State *L, Table *mt);
 /* Admission retains the published index during a nonparking lookup. */
 l_sinline Table *luaA_stringindex (lua_State *L) {
   return __atomic_load_n(&G(L)->string_index, __ATOMIC_ACQUIRE);

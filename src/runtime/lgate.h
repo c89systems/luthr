@@ -249,7 +249,10 @@ l_sinline LUA_ARM_INLINE void luaX_joinvalues (LuaStackGate *gate) {
 
 LUAI_FUNC void luaX_lockstate (lua_State *L);
 LUAI_FUNC void luaX_unlockstate (lua_State *L);
-LUAI_FUNC int luaX_trywithdraw (lua_State *L, LuaWorldScope *scope);
+/* After a positive check only publish a wait, install roots and release
+** object access before withdrawing. No allocation or reentry in between. */
+LUAI_FUNC int luaX_canwithdraw (lua_State *L);
+LUAI_FUNC void luaX_withdraw (lua_State *L, LuaWorldScope *scope);
 /* A rooted system worker must never park while borrowing managed capacity.
 ** No Lua/native activation or policy is entered by this payload-only scope. */
 LUAI_FUNC int luaX_tryworker (lua_State *L);

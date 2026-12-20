@@ -451,7 +451,7 @@ typedef struct LocalField {
 l_sinline Value *localshortfield (Table *table, TString *name, LocalField *field) {
   Node *nodes = table->node;
   LuaRecordShape keys = luaH_recordshape(nodes);
-  if (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES))
+  if (gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES))
     return NULL;
   if (keys != 0) {
     uintptr_t tags = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);

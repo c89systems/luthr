@@ -45,6 +45,7 @@ if(NOT APPLE)
 endif()
 foreach(case IN ITEMS results notifications prepared parallel_load budget raw_policy traces blocked_trace defaults nested shutdown detached_counts detached_shutdown detached_vms replacement
     revoked_default_trace active_default_trace detached_warning_trace detached_channel_shutdown
+    detached_channel_shutdown_serial
     callback callback_budget callback_default_budget callback_shutdown callback_admission callback_automatic callback_yield callback_shared
     callback_handoff callback_oom pin pin_cancel oom collect_oom discard_oom
     automatic independent_native_limits thread_limit process_thread_limit

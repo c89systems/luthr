@@ -211,7 +211,7 @@ LUAI_FUNC int luaQ_isowner (const LuaOwner *owner);
 /* The active stack context is stable across carrier movement and outlives
 ** every scope held by that execution. */
 LUAI_FUNC void *luaQ_ownertoken (void);
-/* All waits/observers register under the predicate mutex. Ordinary OS-thread
+/* Ordinary waits register under the predicate mutex. Ordinary OS-thread
 ** waits retire registration on return, including spurious/direct POSIX signals;
 ** scheduler waits retire on notification. Callers recheck their predicate.
 ** A wake with no registrations is a no-op. */
@@ -227,6 +227,13 @@ LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
 ** outcome returns without the predicate mutex. */
 LUAI_FUNC int luaQ_waittransfer (lua_State *L, pthread_mutex_t *mutex,
                                  LuaWaitQueue *queue, struct TValue *slot);
+/* A sole channel receiver may register under exclusive object access.
+** A successful claim excludes stop observers. Otherwise retire under
+** the predicate mutex before releasing the record. */
+LUAI_FUNC int luaQ_offertransfer (struct LuaTaskRoot *, LuaStopWait *,
+                                 pthread_mutex_t *, LuaWaitQueue *,
+                                 LuaChannelTransfer *);
+LUAI_FUNC int luaQ_retireoffer (lua_State *, LuaStopWait *);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
 /* Returns only if there is no CLI group owner to close the VM. */
 LUAI_FUNC void luaQ_requestcliexit (lua_State *L, int status);

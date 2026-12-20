@@ -897,8 +897,8 @@ enum {
   LUA_TABLE_WRITER_FLAGS = LUA_TABLE_WRITER_GROUP_MASK | LUA_TABLE_SPLIT_VALUES
 };
 
-/* Retire the direct string index before changing this metatable. */
-#define LUA_TABLE_STRING_INDEX (1u << 7)
+/* Retire direct string or channel lookup before changing this metatable. */
+#define LUA_TABLE_DIRECT_INDEX (1u << 7)
 /* The string library's byte and sub bindings can be used directly. */
 #define LUA_TABLE_STRING_RANGES (1u << 6)
 

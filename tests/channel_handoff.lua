@@ -356,3 +356,63 @@ for capacity = 0, 1 do
         end
     end
 end
+
+-- Joining an existing receiver must preserve FIFO delivery. Close and
+-- explicit finalization must also wake a lone receiver with an empty result.
+for _, capacity in ipairs({1, 3}) do
+    for mode = 1, 4 do
+        local inbox, ready, results = channel(capacity), channel(1), channel(2)
+        local count = mode == 1 and 2 or 1
+        for i = 1, count do
+            spawn(function(id)
+                ready:send(id)
+                local value, more = inbox:recv()
+                results:send({id, value, more})
+            end, i)
+            assert(ready:recv() == i)
+            while true do
+                local stats = tasks.snapshot()
+                if stats.running == 0 and stats.runnable == 0 then break end
+                os.sleep(1)
+            end
+        end
+        collectgarbage("collect")
+        local record = {}
+        if mode == 1 then inbox:send(nil); inbox:send(false)
+        elseif mode == 2 then inbox:send(record)
+        elseif mode == 3 then inbox:close()
+        else debug.getmetatable(inbox).__gc(inbox) end
+        local seen = {}
+        for _ = 1, count do
+            local r = results:recv()
+            assert(not seen[r[1]])
+            seen[r[1]] = true
+            if mode == 1 then
+                assert(r[3] and ((r[1] == 1 and r[2] == nil) or
+                                 (r[1] == 2 and r[2] == false)))
+            elseif mode == 2 then assert(r[3] and r[2] == record)
+            else assert(r[2] == nil and r[3] == false) end
+        end
+    end
+end
+
+-- Replacing one managed C method with another leaves the value tag intact.
+-- Both method calls and field reads must observe edits to the shared table.
+do
+    local q, other = channel(2), channel(1)
+    local mt = debug.getmetatable(q)
+    local send, recv = mt.send, mt.recv
+    for i = 1, rounds do q:send(i); assert(q:recv() == i) end
+    q:send(17)
+    mt.send = recv
+    assert(q:send(23) == 17 and other.send == recv)
+    rawset(mt, "send", send)
+    rawset(mt, "recv", function() return 41 end)
+    assert(other:recv() == 41)
+    mt.recv = recv
+    mt.__index = {send = function(self, n) return self == q and n end}
+    assert(q:send(19) == 19 and other.recv == nil)
+    mt.__index = mt
+    q:send(false)
+    assert(q:recv() == false)
+end

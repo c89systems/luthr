@@ -1696,6 +1696,40 @@ static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
   unlock(s);
 }
 
+/* The gate excludes competing admissions. Make the scheduler record
+** visible before publishing the interruptible wait. The notifier can
+** arrive before pause saves our context, just as in resourcewait. */
+int luaSC_offerreceiver (lua_State *L, LuaExecution *e, LuaStopWait *wait,
+                         pthread_mutex_t *mutex, LuaWaitQueue *queue,
+                         LuaChannelTransfer *transfer) {
+  LuaScheduledTask *task = e->context;
+  if (e->wait != resourcewait || e->wake != resourcewake ||
+      !task->root.detached || task->external || task->root.thread != L ||
+      task->root.phase != LUA_TASK_RUNNING || L->close_active ||
+      L->errorJmp == NULL || L->errorJmp != e->protected ||
+      e->allocation_cache == NULL || e->pin_depth || task->native_pending ||
+      task->stack_offer || __atomic_load_n(&task->native, __ATOMIC_RELAXED) ||
+      __atomic_load_n(&task->affinity, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) ||
+      !luaX_canwithdraw(L)) return 0;
+  lua_assert(task->waiter == NULL && task->root.execution == e &&
+             __atomic_load_n(&task->published, __ATOMIC_RELAXED) == 0);
+  task->waiter = &wait->waiter;
+  task->notified = 0;
+  if (!luaQ_offertransfer(&task->root, wait, mutex, queue, transfer)) {
+    task->waiter = NULL;
+    return 0;
+  }
+  task->parks++;
+  return 1;
+}
+
+void luaSC_parkoffer (LuaExecution *e) {
+  LuaScheduledTask *task = e->context;
+  pause(task, SC_RESOURCE);
+  lua_assert(task->notified && task->waiter == NULL);
+}
+
 /* A host running Lua has no local run queue. Combine short, committed
 ** transfers until the next poll, call, stack handoff or withdrawal. The
 ** admitted task registry keeps every member rooted, even across a GC.
@@ -1705,6 +1739,7 @@ void luaSC_flushwakes (lua_State *L) {
   LuaScheduler *s = first->scheduler;
   LuaExecutionSlot *slot = &s->slots[first->home];
   unsigned prior;
+  int pending;
   /* A lone wake has no following peer to take the slot. Keep ordinary
   ** placement and carrier notification for these individual handoffs. */
   if (s->config.slots == 1 && L->wake_count == 1) {
@@ -1715,6 +1750,10 @@ void luaSC_flushwakes (lua_State *L) {
     return;
   }
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
+  /* On one slot, a queued batch head already has the same eligible
+  ** carriers and a committed wake. Sample under the queue lock before
+  ** appending so its drainer cannot miss the new tail. */
+  pending = s->config.slots == 1 && slot->head != NULL && slot->head->batched;
   appendrun(&slot->head, &slot->tail, first, L->wake_tail);
   slot->count += L->wake_count;
   prior = addready(s, slot, L->wake_count);
@@ -1728,8 +1767,8 @@ void luaSC_flushwakes (lua_State *L) {
   ** A drainer leaving the batch rechecks demand or returns its slot. */
   if (prior && !luaSC_nativeactive(s)) {
     unsigned draining = 0;
-    if (s->config.slots == 1 &&
-        __atomic_load_n(&slot->busy, __ATOMIC_SEQ_CST)) return;
+    if (pending || (s->config.slots == 1 &&
+        __atomic_load_n(&slot->busy, __ATOMIC_SEQ_CST))) return;
     for (unsigned i = 0; i < s->config.slots; i++)
       draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) ==
                   SLOT_DRAINING;

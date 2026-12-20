@@ -537,7 +537,7 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   if (write) {
     emit(e, 0xf6, 0x86);  /* test byte [rsi + table.flags], imm8 */
     word(e, offsetof(Table, flags));
-    emit(e, LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES);
+    emit(e, LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES);
     *miss++ = branch(e, NOT_EQUAL);
   }
   if (admitted != NULL) linkbranch(e, admitted, e->next);

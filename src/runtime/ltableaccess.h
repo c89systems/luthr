@@ -426,7 +426,7 @@ l_sinline int luaH_strongaccess (lua_State *L, Table *table) {
 
 l_sinline LUA_ARM_INLINE int luaH_sharedwriteallowed (lua_State *L, Table *table) {
   return !luaW_stopped(&G(L)->world) &&
-    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) &&
+    !(gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES)) &&
     luaH_strongaccess(L, table);
 }
 

@@ -30,6 +30,7 @@
 #include "lua.h"
 
 #include "ldebug.h"
+#include "lbuiltin.h"
 #include "laccess.h"
 #include "lroots.h"
 #include "ldo.h"
@@ -1399,8 +1400,8 @@ static void sealintegerarray (Table *table, int sealed) {
 
 void luaH_storemetatable (lua_State *L, Table *table, Table *mt) {
   int unseal = mt == NULL && table->metatable != NULL;
-  if (gettableflags(table) & LUA_TABLE_STRING_INDEX)
-    luaA_invalidatestringindex(L, table);
+  if (gettableflags(table) & LUA_TABLE_DIRECT_INDEX)
+    luaA_invalidatedirectindex(L, table);
   if (mt != NULL) {
     if (table->metatable == NULL) sealintegerarray(table, 1);
     sealinthash(table, 1);
@@ -4821,7 +4822,7 @@ l_sinline int virginarray (Table *table, uint64_t sequence) {
     __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE) == 0 &&
     __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) == &luaH_dummynode &&
     __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) == NULL &&
-    !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES));
+    !(gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES));
 }
 
 /* Build the first array image while its layout is reserved. The loop has
@@ -5316,7 +5317,7 @@ luaAT_entry(static __attribute__((noinline)), int, sharedset,
         uint64_t old = __atomic_load_n(&payload->bits, __ATOMIC_ACQUIRE);
         if (next == LUA_RECORD_FROZEN || tagisempty(rawtt(value)) ||
             old == LUA_RECORD_FROZEN || luaH_inlinerecordempty(kind, old) ||
-            (gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) ||
+            (gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES)) ||
             !__atomic_compare_exchange_n(&payload->bits, &old, next, 0,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED))
           return 0;
@@ -5601,7 +5602,7 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
   lua_assert(ttisshrstring(key) || ttisinteger(key));
   if (ttisinteger(key) && (!raw || luaH_recordshape(nodes) != 0))
     return 0;
-  if (gettableflags(t) & LUA_TABLE_STRING_INDEX) return 0;
+  if (gettableflags(t) & LUA_TABLE_DIRECT_INDEX) return 0;
   if (luaH_recordshape(nodes) == 0 && !luaH_smallhash(nodes)) return 0;
   if (!raw && t->metatable != NULL) {
     if (!luaH_absentmethod(L, t->metatable, TM_NEWINDEX)) return 0;
@@ -5758,7 +5759,7 @@ int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
   if (borrow->table == t && borrow->name == name) {
     uint64_t word = luaH_packhash(value, name->hash);
     if (word != 0 && !(gettableflags(t) &
-                      (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES)) &&
+                      (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES)) &&
         !luaW_stopped(&G(L)->world) &&
         (borrow->cell != NULL || resolveloopfield(t, key, borrow))) {
       if (replacepublishedhash(L, t, borrow->cell, name, value, word,
@@ -5938,7 +5939,7 @@ static int __attribute__((noinline)) installarraytail (
   luaA_begin(L, obj2gco(table), &scope);
   if (table->node == &luaH_dummynode && table->asize == prefix &&
       luaH_integerarray(table) && table->metatable == NULL &&
-      !(gettableflags(table) & (LUA_TABLE_STRING_INDEX | LUA_TABLE_STRING_RANGES))) {
+      !(gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES))) {
     if (stripe != NULL) {
       Value *old = luaH_array(table);
       growintegerarray(table, old, prefix, stripe, LUA_ARRAY_STRIPE, 1);
@@ -6038,8 +6039,8 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
   int hres;
   LuaHashPart *part;
   LuaRecordShape keys;
-  if (gettableflags(t) & LUA_TABLE_STRING_INDEX)
-    luaA_invalidatestringindex(L, t);
+  if (gettableflags(t) & LUA_TABLE_DIRECT_INDEX)
+    luaA_invalidatedirectindex(L, t);
   if (gettableflags(t) & LUA_TABLE_STRING_RANGES)
     __atomic_fetch_and(&t->flags, cast_byte(~LUA_TABLE_STRING_RANGES),
                        __ATOMIC_RELEASE);
@@ -6550,8 +6551,9 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
 }
 
 /* A userdata metatable often serves as its own __index table. Validate both
-** reads against the same flat image and the receiver's binding. Neither a
-** node address nor a method survives the lookup as a cached assumption. */
+** reads against the same flat image and the receiver's binding. For the
+** original channel methods the direct-index flag proves both reads until
+** the first write, including a replacement with the same value tag. */
 int luaH_readselfmethod (lua_State *L, Udata *object, TString *key,
                          TValue *result) {
   uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
@@ -6562,6 +6564,19 @@ int luaH_readselfmethod (lua_State *L, Udata *object, TString *key,
   if ((version & 1) || !strisinterned(key)) return 0;
   mt = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
   if (mt == NULL) return 0;
+  if (key->shrlen == 4 &&
+      mt == __atomic_load_n(&G(L)->channel_meta, __ATOMIC_ACQUIRE) &&
+      (gettableflags(mt) & LUA_TABLE_DIRECT_INDEX) &&
+      __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) == version) {
+    if (memcmp(getstr(key), "recv", 4) == 0) {
+      setmcfvalue(result, luaB_receivemethod);
+      return 1;
+    }
+    if (memcmp(getstr(key), "send", 4) == 0) {
+      setmcfvalue(result, luaB_sendvalue);
+      return 1;
+    }
+  }
   layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
   if ((layout & LUA_TABLE_SPLIT_VALUES) || !availableread(L, mt, layout))
     return 0;

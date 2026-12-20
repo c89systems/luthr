@@ -147,6 +147,10 @@
         TValue *rc = KC(i);
         readrange(ra, 2);
         setobj2s(L, ra + 1, rb);
+        if (ttisfulluserdata(rb) && ttisshrstring(rc) &&
+            luaH_readselfmethod(L, uvalue(rb), tsvalue(rc), s2v(ra))) {
+          vmbreak;
+        }
         vmtableget(rb, rc, LUA_VM_READSHORT, tsvalue(rc), 0);
         vmbreak;
       }

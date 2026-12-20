@@ -462,6 +462,65 @@ l_sinline int retractwait (LuaTaskRoot *task, LuaStopWait *wait) {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+static int retirewait (lua_State *L, LuaTaskRoot *task, LuaStopWait *wait,
+                       int same, int eligible, int cleanup, int channel) {
+  LuaWorld *world = &task->global->world;
+  pthread_mutex_t *mutex = wait->mutex;
+  pthread_mutex_t *control = same ? mutex : luaTK_control(task->global, task);
+  int borrowed, stopped, closed;
+  if (!same) luaX_checksync(pthread_mutex_lock(control));
+  lua_assert(task->stop_wait == wait);
+  task->stop_wait = NULL;
+  borrowed = !same && __atomic_load_n(&wait->observers, __ATOMIC_ACQUIRE) != 0;
+  if (borrowed) {
+    luaX_checksync(pthread_mutex_unlock(control));
+    luaX_checksync(pthread_mutex_unlock(mutex));
+    control = &world->mutex;
+    luaX_checksync(pthread_mutex_lock(control));
+  }
+  /* Requesters own a borrow, never a world-to-resource lock nesting. The
+  ** resource lease remains live until the last borrower has retired. */
+  while (__atomic_load_n(&wait->observers, __ATOMIC_ACQUIRE) != 0)
+    luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
+  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
+  closed = cleanupcancelled(task, cleanup, channel);
+  if (!same) {
+    luaX_checksync(pthread_mutex_unlock(control));
+    if (borrowed) luaX_checksync(pthread_mutex_lock(mutex));
+  }
+  if (stopped) return LUA_CHANNEL_STOPPED;
+  return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
+}
+
+/* An exclusive first receiver can link before publishing. A successful
+** publication opens the FIFO to interrupt observers. A failure leaves
+** the queue private, so undo the link and retry under the mutex. */
+int luaQ_offertransfer (LuaTaskRoot *task, LuaStopWait *wait,
+                        pthread_mutex_t *mutex, LuaWaitQueue *queue,
+                        LuaChannelTransfer *transfer) {
+  LuaStopWait *empty = NULL;
+  lua_assert(queue->head == NULL && task->detached);
+  wait->mutex = mutex;
+  wait->changed = NULL;
+  wait->observers = 0;
+  wait->close_only = 0;
+  linkwaiter(&wait->waiter, task->execution, &queue->head, queue);
+  wait->waiter.transfer = transfer;
+  if (__atomic_compare_exchange_n(&task->offered, &empty, wait, 0,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 1;
+  unlinkwaiter(&wait->waiter);
+  return 0;
+}
+
+int luaQ_retireoffer (lua_State *L, LuaStopWait *wait) {
+  LuaTaskRoot *task = __atomic_load_n(&wait->waiter.execution->task,
+                                     __ATOMIC_ACQUIRE);
+  if (retractwait(task, wait))
+    return __atomic_load_n(&task->global->task_vm_closing, __ATOMIC_ACQUIRE)
+         ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
+  return retirewait(L, task, wait, 0, 1, 1, 1);
+}
+
 l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *changed,
                        LuaWaiter **waiters, LuaWaitQueue *queue,
                        const struct timespec *deadline, int *status,
@@ -471,7 +530,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   LuaWorld *world;
   pthread_mutex_t *control;
   LuaStopWait wait;
-  int same, eligible, cleanup, stopped, closed, borrowed, offered = 0;
+  int same, eligible, cleanup, stopped, closed, offered = 0;
   if (execution == NULL) goto ordinary;
   task = __atomic_load_n(&execution->task, __ATOMIC_ACQUIRE);
   if (task == NULL || task->global != G(L)) goto ordinary;
@@ -527,28 +586,7 @@ l_sinline int waitstop (lua_State *L, pthread_mutex_t *mutex, pthread_cond_t *ch
   if (offered && retractwait(task, &wait))
     return channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE)
            ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
-  if (!same) luaX_checksync(pthread_mutex_lock(control));
-  lua_assert(task->stop_wait == &wait);
-  task->stop_wait = NULL;
-  borrowed = !same && __atomic_load_n(&wait.observers, __ATOMIC_ACQUIRE) != 0;
-  if (borrowed) {
-    luaX_checksync(pthread_mutex_unlock(control));
-    luaX_checksync(pthread_mutex_unlock(mutex));
-    control = &world->mutex;
-    luaX_checksync(pthread_mutex_lock(control));
-  }
-  /* Requesters own a borrow, never a world-to-resource lock nesting. The
-  ** resource lease remains live until the last borrower has retired. */
-  while (__atomic_load_n(&wait.observers, __ATOMIC_ACQUIRE) != 0)
-    luaQ_wait(L, &world->mutex, &world->changed, &world->waiters);
-  stopped = eligible && __atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE);
-  closed = cleanupcancelled(task, cleanup, channel);
-  if (!same) {
-    luaX_checksync(pthread_mutex_unlock(control));
-    if (borrowed) luaX_checksync(pthread_mutex_lock(mutex));
-  }
-  if (stopped) return LUA_CHANNEL_STOPPED;
-  return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
+  return retirewait(L, task, &wait, same, eligible, cleanup, channel);
  ordinary:
   if (channel && __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE))
     return LUA_CHANNEL_CANCELLED;
@@ -618,9 +656,9 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
   return 0;
 }
 
-/* Under the predicate mutex, close stop registration before committing a
-** delivery. An existing borrower still needs the mutex, so in that case
-** leave both registration and lease retirement with the waiting call. */
+/* Claim before committing a delivery. With just the object gate, the
+** caller may only attempt a detached offer and must win the atomic
+** claim before touching the FIFO. Other callers hold the mutex. */
 int luaQ_claimtransfer (lua_State *L, LuaWaiter *waiter) {
   LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
   pthread_mutex_t *control = luaTK_control(G(L), task);

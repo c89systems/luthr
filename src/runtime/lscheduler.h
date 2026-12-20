@@ -280,6 +280,12 @@ LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
 LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
+/* Offer only under exclusive channel admission. A successful offer
+** requires in-place withdrawal followed by exactly one park. */
+LUAI_FUNC int luaSC_offerreceiver (lua_State *, LuaExecution *, LuaStopWait *,
+                                 pthread_mutex_t *, LuaWaitQueue *,
+                                 LuaChannelTransfer *);
+LUAI_FUNC void luaSC_parkoffer (LuaExecution *);
 LUAI_FUNC void luaSC_yieldbatch (lua_State *L);
 LUAI_FUNC void luaSC_flushwakes (lua_State *L);
 LUAI_FUNC void luaSC_wakechannel (lua_State *, LuaWaiter *);
