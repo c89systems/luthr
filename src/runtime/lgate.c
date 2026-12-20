@@ -292,6 +292,7 @@ l_noret luaX_badrelease (void) {
 
 static void release (lua_State *L, void *token, uintptr_t active) {
   lua_assert(L->world_depth == 0);
+  if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
   luaX_releasegate(L, cast(uintptr_t, token) | active);
 }
 
@@ -1184,6 +1185,7 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
   LuaStackGate *gate = &other->stack_gate;
   lua_assert(owner != other && owner->admission == &owner->participation &&
              owner->stack_peer == NULL);
+  if (l_unlikely(owner->wake_head != NULL)) luaSC_flushwakes(owner);
   /* The suspended caller is enrolled. Never wait in reverse gate order. */
   if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST)) {
     LuaWorld *world = &G(owner)->world;
@@ -1250,6 +1252,7 @@ luaAT_entry(, void, luaX_pollrequests, (lua_State *L), (L)) {
 }
 
 void luaX_poll (lua_State *L) {
+  if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
   if (l_unlikely(L->resume_with_parent)) luaX_releaseparent(L);
   if (l_unlikely(luaW_control(&G(L)->world) & LUA_WORLD_SEAL_NURSERIES))
     luaC_pollseal(L);

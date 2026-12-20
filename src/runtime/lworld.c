@@ -466,6 +466,7 @@ void luaW_armtrace (lua_State *L) {
 
 void luaW_deactivate (lua_State *L) {
   LuaWorld *world = &G(L)->world;
+  if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
   luaM_publishdebt(L);
   withdraw(L);
   if (luaC_waitingstacks(G(L))) {

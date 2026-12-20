@@ -81,6 +81,8 @@ struct LuaScheduledTask {
   int complete;  /* atomic; carrier has returned from the fiber */
   int native;  /* atomic permit grant, held through both active use and reuse */
   int native_pending, native_routing, native_notified, external;
+  lu_byte short_polls;  /* polls left before treating this turn as long */
+  lu_byte batched;  /* waiting for dispatch from a host wake batch */
   lu_byte turn;  /* queue position at dispatch */
   uint64_t native_deadline;  /* expiry after the first contended Lua poll */
   uint64_t minor_deadline;  /* owner's initial slice for an explicit minor */
@@ -278,6 +280,7 @@ LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
 LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
+LUAI_FUNC void luaSC_flushwakes (lua_State *L);
 LUAI_FUNC void luaSC_wakechannel (lua_State *, LuaWaiter *);
 LUAI_FUNC void luaSC_collectidle (LuaCarrier *, LuaExecutionSlot *);
 

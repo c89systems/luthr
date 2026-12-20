@@ -16,7 +16,8 @@ enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
-enum { SUCCESSOR_BURST = 7 };
+enum { SUCCESSOR_BURST = 7, HOST_WAKE_BATCH = 32 };
+enum { SLOT_BUSY = 1, SLOT_DRAINING };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
   FIRST_SERIAL_SLICE_NS = 250 * 1000,
@@ -397,6 +398,7 @@ static void enqueue (LuaScheduler *s, LuaScheduledTask *task) {
 static void enqueuelocal (LuaScheduler *s, LuaScheduledTask *task) {
   LuaExecutionSlot *slot = &s->slots[task->home];
   unsigned prior, i;
+  int serial = s->config.slots == 1 && task->reason == SC_RESOURCE;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   prior = queueordinary(s, slot, task);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
@@ -412,7 +414,10 @@ static void enqueuelocal (LuaScheduler *s, LuaScheduledTask *task) {
   if (__atomic_exchange_n(&s->waking, 1, __ATOMIC_SEQ_CST)) return;
   lock(s);
   __atomic_store_n(&s->waking, 0, __ATOMIC_SEQ_CST);
-  wakework(s, 0);
+  /* On a single processor a host and its worker can repeatedly preempt
+  ** each other on a resource handoff. Notify both regular carriers in one
+  ** pass on the first arrival rather than signalling them on separate sends. */
+  wakework(s, serial && !prior && !luaSC_nativeactive(s));
   unlock(s);
 }
 
@@ -1157,10 +1162,29 @@ static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
   luaD_throw(L, LUA_ERRMEM);
 }
 
+/* A batch drainer can suppress redundant wakes. Withdraw that promise
+** before entering native code or continuing past a full poll interval.
+** Publication and the final check pair just as they do on slot return. */
+static void longturn (LuaScheduledTask *task) {
+  LuaScheduler *s = task->scheduler;
+  task->short_polls = 0;
+  if (task->fiber.execution.allocation_cache == NULL ||
+      __atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING)
+    return;
+  __atomic_store_n(&task->slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) != 0) {
+    lock(s);
+    /* A large native reserve must not turn a batch into a broadcast. */
+    wakework(s, luaSC_nativeactive(s) == 0);
+    unlock(s);
+  }
+}
+
 void luaSC_enternative (LuaScheduledTask *task, lua_State *L) {
   LuaExecution *execution = &task->fiber.execution;
   lua_assert(execution->native_depth == 0);
   lua_assert(!task->native_pending);
+  if (task->short_polls) longturn(task);
   publishsuccessor(task);
   if (__atomic_load_n(&task->native, __ATOMIC_RELAXED) == 0)
     enternewnative(execution, L);
@@ -1387,6 +1411,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
   int reason = SC_READY;
   int move = 0;
   unsigned publishing, reentry, epoch = 0;
+  if (task->short_polls && --task->short_polls == 0) longturn(task);
   /* The first timer poll can fall between a send and the very next
   ** instruction. Allow one complete interval before advertising work. */
   if (execution->allocation_cache != NULL &&
@@ -1615,6 +1640,43 @@ static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
   unlock(s);
 }
 
+/* A host running Lua has no local run queue. Combine short, committed
+** transfers until the next poll, call, stack handoff or withdrawal. The
+** admitted task registry keeps every member rooted, even across a GC.
+** Publish the entire list before deciding whether to recruit a carrier. */
+void luaSC_flushwakes (lua_State *L) {
+  LuaScheduledTask *first = L->wake_head;
+  LuaScheduler *s = first->scheduler;
+  LuaExecutionSlot *slot = &s->slots[first->home];
+  unsigned prior;
+  luaX_checksync(pthread_mutex_lock(&slot->mutex));
+  appendrun(&slot->head, &slot->tail, first, L->wake_tail);
+  slot->count += L->wake_count;
+  prior = addready(s, slot, L->wake_count);
+  L->wake_head = L->wake_tail = NULL;
+  L->wake_count = 0;
+  luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+  if (__atomic_load_n(&s->searching, __ATOMIC_SEQ_CST) == 0) return;
+  /* Start a watcher on the first publication. Once three carriers are
+  ** draining (or only the host's share of the CPUs remains), let each
+  ** absorb up to two batches before expanding.
+  ** A drainer leaving the batch rechecks demand or returns its slot. */
+  if (prior && !luaSC_nativeactive(s)) {
+    unsigned draining = 0;
+    for (unsigned i = 0; i < s->config.slots; i++)
+      draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) ==
+                  SLOT_DRAINING;
+    if ((draining >= 3 || draining + 1 == s->config.slots) &&
+        luaSC_runnable(s) <= 2 * HOST_WAKE_BATCH * draining)
+      return;
+  }
+  lock(s);
+  /* With only two slots a single sleeping peer can account for half the
+  ** capacity. Let both slots compete for a batch on this small pool. */
+  wakework(s, s->config.slots == 2 && luaSC_nativeactive(s) == 0);
+  unlock(s);
+}
+
 /* Only a single selected channel waiter can borrow the caller's next
 ** dispatch. Early notifications still belong to the outgoing carrier.
 ** Keep host notifications, native reservations and routing on their
@@ -1644,6 +1706,24 @@ void luaSC_wakechannel (lua_State *L, LuaWaiter *waiter) {
       }
     }
     enqueueawake(s, peer);
+  }
+  else if (sender == NULL && receiver->wake == resourcewake &&
+           waiter->transfer != NULL && waiter->transfer->committed &&
+           isLua(L->ci) && L->stack_peer == NULL &&
+           receiver->scheduler->config.slots > 1 &&
+           cast(LuaScheduledTask *, receiver->context)->root.detached) {
+    LuaScheduler *s = receiver->scheduler;
+    LuaScheduledTask *peer = readywaiter(s, waiter);
+    if (peer == NULL) return;
+    if (!peer->short_polls || peer->native_pending || retainedwork(peer) ||
+        __atomic_load_n(&peer->affinity, __ATOMIC_ACQUIRE)) {
+      enqueueawake(s, peer);
+      return;
+    }
+    peer->batched = 1;
+    if (L->wake_head != NULL) peer->home = L->wake_head->home;
+    appendrun(&L->wake_head, &L->wake_tail, peer, peer);
+    if (++L->wake_count == HOST_WAKE_BATCH) luaSC_flushwakes(L);
   }
   else luaQ_wakewaiter(waiter);
 }
@@ -1857,7 +1937,7 @@ static LuaScheduledTask *dispatch (LuaCarrier *carrier, int locked) {
       if (!locked) unlock(s);
       continue;
     }
-    __atomic_store_n(&slot->busy, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
     binddispatched(carrier, task, slot, index);
     return task;
   }
@@ -2093,6 +2173,18 @@ l_sinline void startdispatch (LuaCarrier *carrier, LuaScheduledTask *task) {
   if (task->carrier != NULL && task->carrier != carrier) task->migrations++;
   task->carrier = carrier;
   task->dispatches++;
+  /* A first poll can fall immediately after resumption. Only a second
+  ** poll proves the task used a full interval without parking. */
+  task->short_polls = 2;
+  if (task->batched) {
+    task->batched = 0;
+    if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING)
+      __atomic_store_n(&task->slot->busy, SLOT_DRAINING, __ATOMIC_SEQ_CST);
+  }
+  else if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) == SLOT_DRAINING) {
+    __atomic_store_n(&task->slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
+    slotreturned(task->scheduler);
+  }
   if (l_unlikely(task->write_collisions != 0)) task->write_collisions = 0;
   carrier->active = task;
 }
@@ -2329,6 +2421,7 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
     luaCT_unmap(s->idle_stacks[--s->idle_stack_count]);
   lua_lock(L);
   luaW_stop(L);
+  __atomic_store_n(&G(L)->scheduler_slots, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s->ready, 0, __ATOMIC_RELEASE);
   freecollectors(s);
   while (s->spare != NULL) {
@@ -2494,6 +2587,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     freeengine(L, s);
     return status;
   }
+  __atomic_store_n(&s->global->scheduler_slots, config->slots, __ATOMIC_RELAXED);
   __atomic_store_n(&s->ready, 1, __ATOMIC_RELEASE);
   luaSC_notifygc(G(L));
   return 0;

@@ -210,9 +210,66 @@ for _, capacity in ipairs({1, 7, 64}) do
     for i = 1, workers*rounds do assert(tickets[i]) end
 end
 
+local tasks = require("luthr.tasks")
+
+-- A host may stop sending before a batch fills. The next operation can
+-- be a pure Lua loop, a suspended coroutine, a blocking receive or a GC.
+-- Workers that previously parked quickly can also switch to longer turns.
+do
+    local n = 67
+    local starts, ready, replies, progress = {}, channel(n), channel(n), {}
+    for i = 1, n do
+        starts[i] = channel(1)
+        spawn(function(id, start)
+            ready:send(id)
+            for round = 1, 4 do
+                local v, ok = start:recv()
+                assert(ok and v == round)
+                if round == 2 then
+                    local sum = 0
+                    for j = 1, 4096 do sum = sum + j end
+                    assert(sum == 8390656)
+                elseif round == 3 and id == 1 then
+                    os.sleep(1)
+                end
+                progress[id] = round
+                replies:send(id)
+            end
+        end, i, starts[i])
+    end
+    for _ = 1, n do assert(ready:recv()) end
+    for round = 1, 4 do
+        while true do
+            local stats = tasks.snapshot()
+            if stats.running == 0 and stats.runnable == 0 then break end
+            os.sleep(1)
+        end
+        if round == 1 then
+            starts[1]:send(round)
+            while progress[1] ~= round do end
+            for i = 2, n do starts[i]:send(round) end
+        elseif round == 3 then
+            local co = coroutine.create(function()
+                for i = 1, n do starts[i]:send(round) end
+                coroutine.yield()
+            end)
+            assert(coroutine.resume(co))
+            assert(coroutine.status(co) == "suspended")
+        else
+            for i = 1, n do starts[i]:send(round) end
+            if round == 4 then collectgarbage("collect") end
+        end
+        local received = {}
+        for _ = 1, n do
+            local id = replies:recv()
+            assert(not received[id] and progress[id] == round)
+            received[id] = true
+        end
+    end
+end
+
 -- Wait until every sender is parked. A receive releases one position,
 -- while close and explicit finalization must release all remaining calls.
-local tasks = require("luthr.tasks")
 for capacity = 0, 1 do
     for mode = 1, 3 do
         local inbox, started, outcomes = channel(capacity), channel(workers), channel(workers)

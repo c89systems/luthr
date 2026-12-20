@@ -531,6 +531,8 @@ static void pushreceipt (lua_State *L, const TValue *chunk) {
   L->top.p++;
 }
 
+enum { BUFFER_BUSY = -2 };
+
 /* Multi-slot userdata writers claim the same odd sequence in tryaccess.
 ** A direct writer must finish without waiting or touching collector edges.
 ** The transport is private to the writer only while no wait lease exists.
@@ -541,7 +543,7 @@ static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
   if ((before & 1) || __atomic_load_n(&owner->access.word, __ATOMIC_ACQUIRE) ||
       !__atomic_compare_exchange_n(&owner->sequence, &before, before + 1, 0,
           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-    return -1;
+    return BUFFER_BUSY;
   Pipe *pipe = checkedpipe(L, owner);
   if (pipe != NULL && pipe->ready && !pipe->leased && pipe->values &&
       !pipe->rendezvous) {
@@ -576,16 +578,31 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   Udata *owner;
   Pipe *pipe;
   int held, n = -1;
+  unsigned delay = 1;
   if (L->top.p - func < 2 + sending || !ttisfulluserdata(s2v(func + 1)) ||
       (sending && iscollectable(s2v(func + 2)))) return -1;
   owner = uvalue(s2v(func + 1));
   if (owner->nuvalue == 0 || owner->len != pipesize(1)) return -1;
   luaC_tracepointer(L, obj2gco(owner));
-  if (owner->nuvalue > 1 && (n = trybuffer(L, func, owner, sending)) >= 0)
-    return n;
+  if (owner->nuvalue > 1) {
+    /* Keep short scalar transfers on their sequence instead of closing
+    ** admission to every other writer. Report contention even when a
+    ** retry succeeds so repeated conflicts still guide placement. */
+    while ((n = trybuffer(L, func, owner, sending)) == BUFFER_BUSY) {
+      if (delay > 128 || (delay == 1 &&
+          __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) <= 2)) {
+        n = -1;
+        break;
+      }
+      if (delay == 1) luaSC_writeconflict(L, owner);
+      for (unsigned i = 0; i < delay; i++) lua_spinpause();
+      delay *= 2;
+    }
+    if (n >= 0) return n;
+  }
   held = luaA_tryuserdata(L, owner);
   if (!held) {
-    luaSC_writeconflict(L, owner);
+    if (delay == 1) luaSC_writeconflict(L, owner);
     /* Brief contention is common between withdrawal and a peer send.
     ** Bound retries before falling back to the ordinary object wait. */
     for (unsigned retry = 0; retry < 32 && !held; ++retry) {

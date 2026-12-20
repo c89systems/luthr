@@ -577,6 +577,9 @@ struct lua_State {
   lu_byte private_spawn;  /* cleared permanently on observable identity */
   lu_byte task_mark_scan;  /* active mature scan, zero when idle */
   struct LuaAllocPage *task_pages;
+  /* Host channel continuations, owned by this stack gate until publication. */
+  struct LuaScheduledTask *wake_head, *wake_tail;
+  unsigned wake_count;
   CallInfo frames[2];  /* first activation and its first nested call */
 };
 
@@ -704,6 +707,7 @@ typedef struct global_State {
   LuaTableWriter table_writers[LUA_TABLE_WRITERS];
   pthread_mutex_t hash_wait_mutex[LUA_HASH_WAIT_SHARDS];
   struct LuaScheduler *scheduler;
+  unsigned scheduler_slots;  /* atomic contention hint, no scheduler borrow */
   unsigned scheduler_thread_limit;  /* atomic; Lua override for later schedulers */
   struct LuaProcess *spawn_processes;  /* world.mutex; unreaped owned commands */
   struct LuaAllocPage *allocation_pages[LUA_ALLOC_POOLS];  /* pool mutex */

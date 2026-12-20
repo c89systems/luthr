@@ -189,8 +189,8 @@ Publishing the thread, invoking opaque native code, or running a debug hook
 precludes reuse. The collector sees a continuous root from admission through
 retirement and while cached. Other carriers can steal queued work, while only
 the slot owner can reuse its retired records.
-Work submitted from a running processor starts on its queue. Submissions
-from outside the processors enter queues in round-robin order. All tasks
+Work submitted from a running processor starts on its queue. New tasks
+submitted from outside the processors enter queues in round-robin order. All tasks
 use the same dispatch rules regardless of who collects the result. A local
 child or resource handoff can run ahead of older work, subject to a dispatch
 count and a time limit. The processor retains its peer rotation and dispatch
@@ -209,6 +209,10 @@ userdata's even version and making it odd. The transfer requires a free
 object gate and no outstanding wait lease. It only changes a scalar slot,
 the ring indices and the caller's stack. Publishing the next even version
 releases the buffer. A failed probe leaves the message and stack untouched.
+With more than two execution slots, a caller that encounters contention
+reports the conflict for scheduling and retries with bounded exponential
+backoff before taking ordinary object access. Smaller pools go directly
+to ordinary admission after a failed probe.
 
 An ordinary shared writer takes the object gate first, then claims the
 same version on multi-slot userdata. This closes admission while it waits
@@ -225,6 +229,26 @@ A receiver taking the head of a full buffer can refill that slot from a
 waiting sender. The runtime claims the peer's wait before committing the
 transfer and wakes it after removing the wait. Values that require garbage
 collection stay rooted through the ordinary channel operations.
+
+On a multi-slot VM, a host running Lua can group up to 32 short, detached
+continuations after their scalar transfers commit. This changes when the
+scheduler publishes the continuations. The transfer and FIFO waiter
+selection still happen under the channel mutex. The task registry keeps
+each continuation rooted. The host publishes the group to the first
+waiter's home queue at a VM poll, before an ordinary C call, before
+pairing stacks or when it leaves managed execution. A full group goes
+straight to the queue. Pinned tasks, pending native admissions and tasks
+with large retained heaps keep their usual routing.
+
+One carrier can drain a group while others steal from it. The scheduler
+checks the backlog before waking more idle carriers. A task that enters
+native code or reaches a second poll in the same turn stops counting as a
+short continuation and wakes eligible carriers for outstanding work.
+The first poll alone can fall immediately after resumption.
+With one execution slot, the scheduler publishes each wake immediately.
+When no native permits are in use, the first resource continuation on an
+empty queue can notify both regular carriers in one pass. Only one can
+claim the slot.
 
 A detached task publishes an interruptible wait in an atomic slot while
 holding the resource mutex. A channel peer can claim the record with one

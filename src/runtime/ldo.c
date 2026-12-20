@@ -35,6 +35,7 @@
 #include "lobject.h"
 #include "lopcodes.h"
 #include "lparser.h"
+#include "lscheduler.h"
 #include "lstate.h"
 #include "lstackapi.h"
 #include "lstring.h"
@@ -828,6 +829,7 @@ l_sinline __attribute__((always_inline)) int callbody (lua_State *L, StkId func,
   LuaCallScope call;
   CallInfo *ci;
   ptrdiff_t function;
+  if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
   /* Only foreign admission may park before the frame is built. */
   if (!managed) function = savestack(L, func);
   luaQ_begincall(L, managed, &call);
