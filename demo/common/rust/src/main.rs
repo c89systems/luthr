@@ -1,4 +1,15 @@
 use std::env;
+use std::io::Write;
+
+#[path = "../../../allocation_churn/rust/allocation_churn.rs"]
+mod allocation_churn;
+#[path = "../../../fairness/rust/fairness.rs"]
+mod fairness;
+#[path = "../../../policy_engine/rust/policy_engine.rs"]
+mod policy_engine;
+mod rounds;
+#[path = "../../../wakeup_storm/rust/wakeup_storm.rs"]
+mod wakeup_storm;
 
 #[path = "../../../big/rust/big.rs"]
 mod big;
@@ -32,6 +43,36 @@ fn main() {
         std::process::exit(1);
     }));
     runtime.block_on(async {
+        let timed = match name.as_str() {
+            "policy_engine" => {
+                assert_eq!(policy_engine::run(2, 2).await.0, 20041728);
+                Some(policy_engine::run(n, steps).await)
+            }
+            "fairness" => {
+                assert_eq!(fairness::run(2, 4).await.0, 36);
+                Some(fairness::run(n, steps).await)
+            }
+            "wakeup_storm" => {
+                assert_eq!(wakeup_storm::run(32, 4).await.0, 8256);
+                Some(wakeup_storm::run(n, steps).await)
+            }
+            "allocation_churn" => {
+                assert_eq!(allocation_churn::run(2, 2).await.0, 31494016);
+                Some(allocation_churn::run(n, steps).await)
+            }
+            _ => None,
+        };
+        if let Some((result, elapsed, samples)) = timed {
+            if let Some(path) = env::var_os("BENCH_LATENCY_FILE") {
+                let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+                for ns in samples {
+                    writeln!(file, "{ns}").unwrap();
+                }
+                file.flush().unwrap();
+            }
+            println!("{result}\t{elapsed}");
+            return;
+        }
         let (result, elapsed) = match name.as_str() {
             "big" => {
                 big::run(10, 1000).await;

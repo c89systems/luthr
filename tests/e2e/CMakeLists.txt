@@ -522,7 +522,9 @@ foreach(case IN ITEMS "big;2;1;3" "big;17;65;611065" "big;101;1;5151"
     "thread_ring;503;1;2" "thread_ring;7;7;1" "thread_ring;7;23;3"
     "ping_pong;2;1;1" "ping_pong;2;1000;1000"
     "bounded_buffer;2;1;3" "bounded_buffer;4;65;33930"
-    "snapshot;2;2;536903680" "mandelbrot;32;128;667940")
+    "snapshot;2;2;536903680" "mandelbrot;32;128;667940"
+    "policy_engine;2;2;20041728" "fairness;3;5;120"
+    "wakeup_storm;17;3;1326" "allocation_churn;2;2;31494016")
   list(GET case 0 workload)
   list(GET case 1 actors)
   list(GET case 2 steps)
@@ -540,7 +542,8 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR
       "$<TARGET_FILE:compat_fixture>")
     set_tests_properties(messages_suite PROPERTIES LABELS "benchmark;demo_benchmark" TIMEOUT 120)
   endif()
-  foreach(workload IN ITEMS skynet big thread_ring ping_pong bounded_buffer snapshot mandelbrot)
+  foreach(workload IN ITEMS skynet big thread_ring ping_pong bounded_buffer snapshot mandelbrot
+      policy_engine fairness wakeup_storm allocation_churn)
     add_custom_target(benchmark_${workload}
       COMMAND bash "${demo_dir}/${workload}/run.sh" "$<TARGET_FILE:luthr>"
         "$<TARGET_FILE:compat_fixture>" "${PROJECT_BINARY_DIR}/benchmarks/${workload}"

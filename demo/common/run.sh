@@ -12,6 +12,8 @@ clock=$(realpath "$2")
 out=$(realpath -m "$3")
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 rate_label=messages_per_s
+measure_latency=0
+unset BENCH_LATENCY_FILE
 configure_workload
 
 # A per-workload choice takes precedence over the suite-wide option.
@@ -78,6 +80,9 @@ fi
 source common/build.sh
 
 table="$run/samples.tsv"
+if ((measure_latency)); then
+    printf 'runtime\tslots\tsample\tstatus\trounds\tp50_ns\tp99_ns\tmax_ns\n' >"$run/latency.tsv"
+fi
 printf 'runtime\t%s\tslots\tcpus\tsample\tstatus\t%s\twork_ns\t%s\tprocess_s\tuser_s\tsystem_s\tpeak_kib\n' \
     "$columns" "$result_label" "$rate_label" | tee "$table"
 failed=0
@@ -96,6 +101,7 @@ for width in "${widths[@]}"; do
                 python3) cmd=(python3 -I -B "$src/python3/$program.py" "${args[@]}") ;;
             esac
             base="$run/$runtime-$width-$sample"
+            if ((measure_latency)); then export BENCH_LATENCY_FILE="$base.latency"; fi
             status=0
             /usr/bin/time -q -f '%e\t%U\t%S\t%M' -o "$base.time" \
                 timeout -k 5 "$limit" taskset -c "$mask" "${cmd[@]}" \
@@ -109,9 +115,26 @@ for width in "${widths[@]}"; do
                 answer=$expected
                 ns=${BASH_REMATCH[1]}
                 rate=$(( units*1000000000/ns ))
-            else
-                if ((status == 0)); then status=invalid; fi
-                echo "$title $runtime width=$width sample=$sample failed ($status), see $base.err and $base.out" >&2
+            elif ((status == 0)); then
+                status=invalid
+            fi
+            if ((measure_latency)); then
+                if [[ $status == 0 ]]; then
+                    # Keep raw observations in round order and use nearest ranks.
+                    latency=$(sort -n "$base.latency" | awk -v n="$steps" -v total="$ns" '
+                        !/^[0-9]+$/ || $1 > total {bad=1}
+                        {t[NR]=$1; sum+=$1}
+                        END {
+                            if (bad || NR != n || sum > total) exit 1
+                            printf "%s\t%s\t%s", t[int((n+1)/2)], t[int((99*n+99)/100)], t[n]
+                        }') || status=invalid
+                fi
+                if [[ $status != 0 ]]; then latency=$'-\t-\t-'; fi
+                printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$runtime" "$width" "$sample" "$status" "$steps" "$latency" >>"$run/latency.tsv"
+            fi
+            if [[ $status != 0 ]]; then
+                answer=- ns=- rate=-
+                echo "$title $runtime width=$width sample=$sample failed ($status), see $base.*" >&2
                 head -3 "$base.err" >&2
                 failed=1
             fi

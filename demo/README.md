@@ -2,7 +2,7 @@
 
 ## Concurrency benchmarks
 
-Run the seven headless workloads individually or together on native Linux.
+Run the eleven headless workloads individually or together on native Linux.
 Big, Thread Ring and Ping Pong adapt patterns from the
 [Savina actor benchmark suite](https://soft.vub.ac.be/AGERE14/papers/ageresplash2014_submission_19.pdf).
 Use the same inputs and runner for comparisons. The defaults and timing
@@ -17,6 +17,10 @@ boundaries below are specific to this suite.
 | [`make benchmark-bounded-buffer`](bounded_buffer/README.md) | 8 producers, 8 consumers, 524,288 items | How does a shared queue handle backpressure? |
 | [`make benchmark-snapshot`](snapshot/README.md) | 8 readers, 32 publications, 4,194,304 lookups | What does reading a changing shared policy cost? |
 | [`make benchmark-mandelbrot`](mandelbrot/README.md) | 512 rows, 262,144 pixels | How well does uneven computational work scale? |
+| [`make benchmark-policy-engine`](policy_engine/README.md) | 8 readers, 32 policy replacements, 1,048,576 decisions | How fast can readers check string routes and permissions during updates? |
+| [`make benchmark-fairness`](fairness/README.md) | 12 CPU workers, 256 echo probes | How long does a short request wait behind runnable work? |
+| [`make benchmark-wakeup-storm`](wakeup_storm/README.md) | 2,048 workers, 100 bursts | How quickly can a coordinator release and collect a crowd of workers? |
+| [`make benchmark-allocation-churn`](allocation_churn/README.md) | 8 workers, 1,015,808 tree nodes | How well does short-lived object allocation scale? |
 
 Use [`make benchmark-embed`](../docs/embedding-benchmark.md) to measure C
 host entry, transaction construction and shared policy refresh separately.
@@ -28,7 +32,9 @@ one turn in each launch position.
 ```sh
 make benchmark-suite BENCH_SAMPLES=1 BENCH_SLOTS=1 SKYNET_LEAVES=1000 \
     BIG_ACTORS=10 BIG_ROUNDS=100 THREAD_RING_HOPS=1000 PING_PONG_ROUNDS=1000 \
-    BOUNDED_BUFFER_ITEMS=100 SNAPSHOT_UPDATES=2 MANDELBROT_SIZE=32
+    BOUNDED_BUFFER_ITEMS=100 SNAPSHOT_UPDATES=2 MANDELBROT_SIZE=32 \
+    POLICY_ENGINE_ROUNDS=3 FAIRNESS_ROUNDS=8 WAKEUP_STORM_ROUNDS=5 \
+    ALLOCATION_CHURN_ROUNDS=3
 
 make benchmark-suite BENCH_RUNTIMES='luthr go dotnet rust python3' \
     BENCH_SLOTS='1 2 4 8' BENCH_SAMPLES=5
@@ -48,14 +54,15 @@ and the suite returns a failure after trying the remaining workloads.
 A workload prefix overrides the shared setting. For example,
 `BIG_SAMPLES=5` overrides `BENCH_SAMPLES` for Big alone. The prefixes are
 `SKYNET_`, `BIG_`, `THREAD_RING_`, `PING_PONG_`, `BOUNDED_BUFFER_`,
-`SNAPSHOT_` and `MANDELBROT_`.
+`SNAPSHOT_`, `MANDELBROT_`, `POLICY_ENGINE_`, `FAIRNESS_`, `WAKEUP_STORM_`
+and `ALLOCATION_CHURN_`.
 
 ## Implementations
 
 The runner requires Bash, GNU time at `/usr/bin/time`, `timeout` and
 `taskset`. It builds only the selected comparison programs. Cargo fetches
 the locked dependencies on first use. The runtime entry points in
-[`common/`](common/) share setup across six workloads.
+[`common/`](common/) share setup across ten workloads.
 Skynet retains its own implementations and warmup.
 
 The C# projects target `net10.0`. Verify both the SDK and the
@@ -96,9 +103,37 @@ configured process timeout. Send diagnostics to stderr.
 `summary.tsv` shows completion counts and median workload time. The messaging
 summaries derive throughput and mean hop or round-trip cost from that median.
 With at least 20 samples, `p95_ms` is the nearest-rank 95th percentile of
-**whole timed runs**. There is no per-message clock instrumentation. A timeout,
+**whole timed runs**. A timeout,
 nonzero exit, malformed answer or incorrect result suppresses the series
 statistics. Skynet retains its original TSV columns.
+
+## Round latency
+
+Policy Engine, Fairness, Wakeup Storm and Allocation Churn also record one
+duration per round. To compare all four with one command, adjust the widths
+to the allowed CPU set and run
+
+```sh
+make benchmark-policy-engine benchmark-fairness benchmark-wakeup-storm benchmark-allocation-churn \
+    BENCH_RUNTIMES='luthr go rust dotnet python3' BENCH_SLOTS='1 2 4 6 8 12' BENCH_SAMPLES=5 \
+    POLICY_ENGINE_ROUNDS=128 FAIRNESS_ROUNDS=130 WAKEUP_STORM_ROUNDS=100 ALLOCATION_CHURN_ROUNDS=128
+```
+
+The coordinator waits for every worker to signal readiness before timing.
+Each worker has a private one-slot release channel and replies to a shared
+queue with room for one completion per worker. Each round starts just before
+the first release. It ends when the coordinator collects all replies, except
+for the [fairness probe](fairness/README.md). Every round waits for the full
+barrier before the next release. Throughput includes these barriers.
+
+The runner sets `BENCH_LATENCY_FILE` for each process. After the measured run
+the coordinator writes one nanosecond value per line to `*.latency` in
+round order. The runner checks the count and total against the run duration.
+`latency.tsv` reports nearest-rank p50, p99 and maximum in nanoseconds for
+each process. With fewer than 100 rounds p99 is the maximum. These are batch
+or probe measurements. Dividing a batch percentile by its work count does
+not give a request percentile. Process CPU and peak RSS in `samples.tsv`
+include startup, warmup, measurement and output.
 
 ## Interactive demo
 

@@ -11,5 +11,9 @@
     <Compile Include="../../bounded_buffer/dotnet/BoundedBuffer.cs" />
     <Compile Include="../../snapshot/dotnet/Snapshot.cs" />
     <Compile Include="../../mandelbrot/dotnet/Mandelbrot.cs" />
+    <Compile Include="../../policy_engine/dotnet/PolicyEngine.cs" />
+    <Compile Include="../../fairness/dotnet/Fairness.cs" />
+    <Compile Include="../../wakeup_storm/dotnet/WakeupStorm.cs" />
+    <Compile Include="../../allocation_churn/dotnet/AllocationChurn.cs" />
   </ItemGroup>
 </Project>

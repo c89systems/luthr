@@ -7,7 +7,8 @@ DEFAULT_TARGET := x86_64-linux-gnu
 INSTALL_TARGET := $(if $(filter undefined,$(origin TARGET)),auto,$(TARGET))
 INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
-DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-bounded-buffer benchmark-snapshot benchmark-mandelbrot benchmark-suite
+DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-bounded-buffer benchmark-snapshot benchmark-mandelbrot \
+	benchmark-policy-engine benchmark-fairness benchmark-wakeup-storm benchmark-allocation-churn benchmark-suite
 CONFIG ?= $(if $(filter test install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
@@ -79,7 +80,11 @@ help:
 	  'make benchmark-bounded-buffer: competing producers and consumers (native Linux)' \
 	  'make benchmark-snapshot: versioned shared policy reads and publication (native Linux)' \
 	  'make benchmark-mandelbrot: parallel fixed-point pixel computation (native Linux)' \
-	  'make benchmark-suite: run all seven demos serially (native Linux)' \
+	  'make benchmark-policy-engine: shared tenant routing during policy replacement (native Linux)' \
+	  'make benchmark-fairness: echo latency under CPU load (native Linux)' \
+	  'make benchmark-wakeup-storm: bursts of worker wakeups (native Linux)' \
+	  'make benchmark-allocation-churn: short-lived binary trees (native Linux)' \
+	  'make benchmark-suite: run all eleven demos serially (native Linux)' \
 	  '  BENCH_RUNTIMES="luthr go dotnet rust python3" BENCH_SLOTS="1 2" BENCH_SAMPLES=3' \
 	  'Set TEST_RUNNER for local cross-target tests and PERFORMANCE_GATE=ON to enable timing gates.' \
 	  'LUTHR_BENCH_GC=stopped disables automatic collection during native benchmark execution.' \

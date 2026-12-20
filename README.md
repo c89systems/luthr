@@ -87,7 +87,7 @@ cancellation and shutdown.
 | `make benchmark` | Sequential Lua workloads compared with the pinned upstream runtime |
 | `make benchmark-scheduler` | Task throughput, completion latency and blocking native work |
 | `make benchmark-embed` | [C host entry, policy lookup and concurrent refresh](docs/embedding-benchmark.md) |
-| `make benchmark-suite` | Seven separate concurrency demos on native Linux |
+| `make benchmark-suite` | Eleven concurrency demos on native Linux, including policy replacement, scheduler fairness, wakeup bursts and allocation churn |
 
 The source checkout includes `demo/README.md` for the Luthr, Go, .NET,
 Rust and Python comparisons and `demo/stack_six/README.md` for the interactive

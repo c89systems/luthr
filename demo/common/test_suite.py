@@ -103,7 +103,8 @@ class Runner(unittest.TestCase):
     def invoke(self, script, binary, code=0, **options):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("BENCH_", "SKYNET_", "BIG_", "THREAD_RING_", "PING_PONG_",
-                                 "SNAPSHOT_", "BOUNDED_BUFFER_", "MANDELBROT_"))}
+                                 "SNAPSHOT_", "BOUNDED_BUFFER_", "MANDELBROT_", "POLICY_ENGINE_",
+                                 "FAIRNESS_", "WAKEUP_STORM_", "ALLOCATION_CHURN_"))}
         env.update(BENCH_SLOTS="1", BENCH_SAMPLES="2")
         env.update(options)
         result = subprocess.run(
@@ -118,13 +119,22 @@ class Runner(unittest.TestCase):
                     SKYNET_LEAVES="100", BIG_ACTORS="17", BIG_ROUNDS="65",
                     THREAD_RING_ACTORS="7", THREAD_RING_HOPS="23", PING_PONG_ROUNDS="37",
                     BOUNDED_BUFFER_PAIRS="4", BOUNDED_BUFFER_ITEMS="65",
-                    SNAPSHOT_READERS="2", SNAPSHOT_UPDATES="2", MANDELBROT_SIZE="32")
+                    SNAPSHOT_READERS="2", SNAPSHOT_UPDATES="2", MANDELBROT_SIZE="32",
+                    POLICY_ENGINE_READERS="3", POLICY_ENGINE_ROUNDS="3",
+                    FAIRNESS_WORKERS="3", FAIRNESS_ROUNDS="8",
+                    WAKEUP_STORM_WORKERS="17", WAKEUP_STORM_ROUNDS="101",
+                    ALLOCATION_CHURN_WORKERS="2", ALLOCATION_CHURN_ROUNDS="3")
+        rounds = {"policy_engine": 3, "fairness": 8, "wakeup_storm": 101, "allocation_churn": 3}
         for name, field, result, units in [
             ("skynet", "sum", 4950, 111), ("big", "ticket_sum", 611065, 2210),
             ("thread_ring", "winner", 3, 23), ("ping_pong", "echoes", 37, 74),
             ("bounded_buffer", "ticket_sum", 33930, 260),
             ("snapshot", "key_sum", 536903680, 65536),
             ("mandelbrot", "weighted_iterations", 667940, 1024),
+            ("policy_engine", "decision_sum", 45093888, 36864),
+            ("fairness", "seed_sum", 300, 8),
+            ("wakeup_storm", "ticket_sum", 1717*1718//2, 1717),
+            ("allocation_churn", "node_sum", 11904*11905//2, 11904),
         ]:
             with self.subTest(name=name):
                 (path,) = (self.root / "results" / name).glob("*/samples.tsv")
@@ -132,7 +142,12 @@ class Runner(unittest.TestCase):
                 self.assertEqual([r["runtime"] for r in rows],
                                  ["luthr", "python3", "python3", "luthr"])
                 metric = {"skynet": "tasks", "snapshot": "lookups", "bounded_buffer": "items",
-                          "mandelbrot": "pixels"}.get(name, "messages")
+                          "mandelbrot": "pixels", "policy_engine": "requests",
+                          "fairness": "probes", "wakeup_storm": "wakeups",
+                          "allocation_churn": "nodes"}.get(name, "messages")
+                if name in rounds:
+                    latency = table(path.parent / "latency.tsv")
+                    self.assertEqual(len(latency), len(rows))
                 for r in rows:
                     self.assertEqual(int(r[field]), result)
                     self.assertEqual(r["status"], "0")
@@ -144,6 +159,18 @@ class Runner(unittest.TestCase):
                                      [str(result), r["work_ns"]])
                     self.assertEqual(raw.with_suffix(".time").read_text().split(),
                                      [r[k] for k in ("process_s", "user_s", "system_s", "peak_kib")])
+                    if name in rounds:
+                        values = sorted(map(int, raw.with_suffix(".latency").read_text().splitlines()))
+                        self.assertEqual(len(values), rounds[name])
+                        self.assertGreaterEqual(values[0], 0)
+                        self.assertLessEqual(sum(values), int(r["work_ns"]))
+                        (row,) = [item for item in latency if item["runtime"] == r["runtime"]
+                                  and item["sample"] == r["sample"]]
+                        self.assertEqual(row["status"], "0")
+                        self.assertEqual(int(row["rounds"]), len(values))
+                        self.assertEqual(int(row["p50_ns"]), values[(len(values)-1)//2])
+                        self.assertEqual(int(row["p99_ns"]), values[(99*len(values)-1)//100])
+                        self.assertEqual(int(row["max_ns"]), values[-1])
                 summary = table(path.parent / "summary.tsv")
                 self.assertEqual(len(summary), 2)
                 for row in summary:
@@ -167,6 +194,9 @@ class Runner(unittest.TestCase):
             ("bounded_buffer", "BOUNDED_BUFFER_PAIRS", "1024"),
             ("snapshot", "SNAPSHOT_READERS", "1"), ("mandelbrot", "MANDELBROT_SIZE", "42"),
             ("skynet", "SKYNET_BATCH", "3"), ("skynet", "BENCH_RUNTIMES", "go go"),
+            ("policy_engine", "POLICY_ENGINE_READERS", "1"), ("fairness", "FAIRNESS_ROUNDS", "0"),
+            ("wakeup_storm", "WAKEUP_STORM_WORKERS", "16385"),
+            ("allocation_churn", "ALLOCATION_CHURN_ROUNDS", "10001"),
         ]:
             with self.subTest(key=key):
                 self.invoke(name + "/run.sh", LUTHR, 2, **{key: value})

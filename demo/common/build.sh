@@ -17,7 +17,8 @@ mkdir -p "$build"
         sha256sum "${luthr%/*}/libluthr.so.0"
     fi
     if [[ $src == common ]]; then
-        sha256sum {big,thread_ring,ping_pong,bounded_buffer,snapshot,mandelbrot}/{luthr/*.lua,go/*.go,dotnet/*.cs,rust/*.rs,python3/*.py}
+        sha256sum common/{luthr/rounds.lua,go/rounds/rounds.go,rust/src/rounds.rs,python3/rounds.py}
+        sha256sum {big,thread_ring,ping_pong,bounded_buffer,snapshot,mandelbrot,policy_engine,fairness,wakeup_storm,allocation_churn}/{luthr/*.lua,go/*.go,dotnet/*.cs,rust/*.rs,python3/*.py}
     fi
     for runtime in "${runtimes[@]}"; do
         case $runtime in

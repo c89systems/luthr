@@ -8,6 +8,25 @@ ThreadPool.GetMaxThreads(out _, out int maxIO);
 if (slots < 1 || !ThreadPool.SetMinThreads(slots, minIO) || !ThreadPool.SetMaxThreads(slots, maxIO))
     throw new InvalidOperationException("cannot set ThreadPool width");
 
+(int Warmup, int WarmSteps, long Expected, Func<int, int, Task<Measurement>> Run) timed = args[0] switch
+{
+    "policy_engine" => (2, 2, 20041728, PolicyEngine.Run),
+    "fairness" => (2, 4, 36, Fairness.Run),
+    "wakeup_storm" => (32, 4, 8256, WakeupStorm.Run),
+    "allocation_churn" => (2, 2, 31494016, AllocationChurn.Run),
+    _ => default
+};
+if (timed.Run != null)
+{
+    if ((await timed.Run(timed.Warmup, timed.WarmSteps)).Result != timed.Expected)
+        throw new InvalidOperationException("wrong warmup checksum");
+    var measurement = await timed.Run(actors, steps);
+    if (Environment.GetEnvironmentVariable("BENCH_LATENCY_FILE") is string path)
+        File.WriteAllLines(path, measurement.Samples.Select(ns => ns.ToString()));
+    Console.WriteLine($"{measurement.Result}\t{measurement.Elapsed}");
+    return;
+}
+
 (int Warmup, int WarmSteps, Func<int, int, Task<(long, long)>> Run) benchmark = args[0] switch
 {
     "big" => (10, 1000, Big.Run),
