@@ -230,9 +230,9 @@ waiting sender. The runtime claims the peer's wait before committing the
 transfer and wakes it after removing the wait. Values that require garbage
 collection stay rooted through the ordinary channel operations.
 
-On a multi-slot VM, a host running Lua can group up to 32 short, detached
-continuations after their scalar transfers commit. This changes when the
-scheduler publishes the continuations. The transfer and FIFO waiter
+A host running Lua can group short, detached continuations after their
+scalar transfers commit. The limit is 32 with multiple execution slots
+and 256 with a single slot. The transfer and FIFO waiter
 selection still happen under the channel mutex. The task registry keeps
 each continuation rooted. The host publishes the group to the first
 waiter's home queue at a VM poll, before an ordinary C call, before
@@ -245,10 +245,23 @@ checks the backlog before waking more idle carriers. A task that enters
 native code or reaches a second poll in the same turn stops counting as a
 short continuation and wakes eligible carriers for outstanding work.
 The first poll alone can fall immediately after resumption.
-With one execution slot, the scheduler publishes each wake immediately.
-When no native permits are in use, the first resource continuation on an
-empty queue can notify both regular carriers in one pass. Only one can
-claim the slot.
+
+With one execution slot, the host also publishes the group before a
+longer or pinned peer enters the queue. An isolated wake uses ordinary
+carrier notification. A worker parking while draining a group can pass
+its slot directly to the next eligible FIFO head. The carrier resumes
+ordinary selection for competing broadcasts, continuation turns, provider
+yields and native returns.
+
+When a host with multiple pending wakes finds an empty multi-slot channel
+buffer with no waiters, it can first give the carrier a turn. It roots the
+channel, releases access and publishes the group while leaving managed
+execution. This lets workers fill the buffer without a host wait lease.
+Only one host per VM can take this turn. A carrier signals when it runs
+out of local work or a short turn becomes long. A world notification or
+a 500 microsecond deadline also ends the wait. The host reacquires the
+channel and checks for finalization, data or close before entering the
+ordinary wait path. Worker code always runs on scheduler carriers.
 
 A detached task publishes an interruptible wait in an atomic slot while
 holding the resource mutex. A channel peer can claim the record with one

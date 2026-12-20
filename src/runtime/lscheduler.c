@@ -16,11 +16,13 @@ enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
-enum { SUCCESSOR_BURST = 7, HOST_WAKE_BATCH = 32 };
+enum { SUCCESSOR_BURST = 7, HOST_WAKE_BATCH = 32, SERIAL_WAKE_BATCH = 256 };
+enum { HOST_IDLE, HOST_WAITING, HOST_NOTIFIED };
 enum { SLOT_BUSY = 1, SLOT_DRAINING };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
   FIRST_SERIAL_SLICE_NS = 250 * 1000,
+  HOST_TURN_NS = 500 * 1000,
   SERIAL_SLICE_NS = 10 * 1000 * 1000,
   RETAINED_SERIAL_SLICE_NS = 40 * 1000 * 1000,
   RETAINED_HEAP_BYTES = 128 * 1024,
@@ -257,6 +259,8 @@ l_sinline LuaScheduledTask *recentwork (LuaExecutionSlot *slot,
   LuaScheduledTask *first = slot->head, *tail = slot->tail;
   if (slot->count < 2 || slot->recent_turns >= RECENT_BURST ||
       slot->continuation != NULL || slot->retained != 0) return NULL;
+  /* A single processor can pass the slot down a host batch in FIFO order. */
+  if (first->batched && carrier->scheduler->config.slots == 1) return NULL;
   /* A yielding peer at the back must not force a FIFO drain of every
   ** older branch. Look behind a bounded number of ordinary yields. */
   if (tail->reason == SC_READY) {
@@ -315,18 +319,23 @@ static __attribute__((noinline)) LuaScheduledTask *firstwork (
   return task;
 }
 
-l_sinline LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
-                                         LuaCarrier *carrier, int local) {
-  int stopped = luaW_stopped(&carrier->scheduler->global->world);
-  LuaScheduledTask *task = local ? recentwork(slot, carrier, stopped) : NULL;
-  if (task == NULL) task = firstwork(slot, carrier, stopped, local);
-  if (task == NULL) return NULL;
+l_sinline LuaScheduledTask *dequeueordinary (LuaExecutionSlot *slot,
+                                            LuaScheduledTask *task) {
   slot->count--;
   slot->retained -= retainedwork(task);
   if (slot->broadcast_head != NULL && slot->ordinary_turns < ORDINARY_TURNS)
     slot->ordinary_turns++;
   lua_assert(slot->retained <= slot->count);
   return take(&slot->head, &slot->tail, task);
+}
+
+l_sinline LuaScheduledTask *takeordinary (LuaExecutionSlot *slot,
+                                         LuaCarrier *carrier, int local) {
+  int stopped = luaW_stopped(&carrier->scheduler->global->world);
+  LuaScheduledTask *task = local ? recentwork(slot, carrier, stopped) : NULL;
+  if (task == NULL) task = firstwork(slot, carrier, stopped, local);
+  if (task == NULL) return NULL;
+  return dequeueordinary(slot, task);
 }
 
 /* Broadcast continuations have no carrier affinity or pending native
@@ -1162,6 +1171,52 @@ static void __attribute__((noinline)) enternewnative (LuaExecution *execution,
   luaD_throw(L, LUA_ERRMEM);
 }
 
+static struct timespec deadlineafter (long ns) {
+  struct timespec until;
+  luaX_checksync(clock_gettime(CLOCK_MONOTONIC, &until));
+  until.tv_nsec += ns;
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_nsec -= 1000000000;
+    until.tv_sec++;
+  }
+  return until;
+}
+
+/* Give a single processor a chance to drain short continuations without
+** bouncing between the host and a carrier on every buffered reply. Use
+** VM lifetime storage only. The scheduler and channel can both change
+** during withdrawal. Other hosts continue to ordinary wait registration.
+** A world notification or the deadline ends the wait,
+** even if a worker blocks or needs the host itself to make progress. */
+void luaSC_yieldbatch (lua_State *L) {
+  global_State *g = G(L);
+  LuaWorldScope scope;
+  unsigned idle = HOST_IDLE;
+  if (!__atomic_compare_exchange_n(&g->host_turn, &idle, HOST_WAITING, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    return;
+  scope = luaW_suspendapi();  /* publish the batch and leave managed execution */
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  if (__atomic_load_n(&g->host_turn, __ATOMIC_RELAXED) == HOST_WAITING) {
+    struct timespec until = deadlineafter(HOST_TURN_NS);
+    int status = luaQ_timedwait(&g->world.changed, &g->world.mutex, &until);
+    if (status != ETIMEDOUT) luaX_checksync(status);
+  }
+  __atomic_store_n(&g->host_turn, HOST_IDLE, __ATOMIC_RELEASE);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaW_restoreapi(scope);
+}
+
+static void signalhost (global_State *g) {
+  if (__atomic_load_n(&g->host_turn, __ATOMIC_ACQUIRE) != HOST_WAITING) return;
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  if (__atomic_load_n(&g->host_turn, __ATOMIC_RELAXED) == HOST_WAITING) {
+    __atomic_store_n(&g->host_turn, HOST_NOTIFIED, __ATOMIC_RELEASE);
+    luaX_checksync(pthread_cond_broadcast(&g->world.changed));
+  }
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+}
+
 /* A batch drainer can suppress redundant wakes. Withdraw that promise
 ** before entering native code or continuing past a full poll interval.
 ** Publication and the final check pair just as they do on slot return. */
@@ -1172,6 +1227,7 @@ static void longturn (LuaScheduledTask *task) {
       __atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING)
     return;
   __atomic_store_n(&task->slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
+  if (s->config.slots == 1) signalhost(s->global);
   if (__atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) != 0) {
     lock(s);
     /* A large native reserve must not turn a batch into a broadcast. */
@@ -1649,6 +1705,15 @@ void luaSC_flushwakes (lua_State *L) {
   LuaScheduler *s = first->scheduler;
   LuaExecutionSlot *slot = &s->slots[first->home];
   unsigned prior;
+  /* A lone wake has no following peer to take the slot. Keep ordinary
+  ** placement and carrier notification for these individual handoffs. */
+  if (s->config.slots == 1 && L->wake_count == 1) {
+    L->wake_head = L->wake_tail = NULL;
+    L->wake_count = 0;
+    first->batched = 0;
+    enqueuelocal(s, first);
+    return;
+  }
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   appendrun(&slot->head, &slot->tail, first, L->wake_tail);
   slot->count += L->wake_count;
@@ -1663,6 +1728,8 @@ void luaSC_flushwakes (lua_State *L) {
   ** A drainer leaving the batch rechecks demand or returns its slot. */
   if (prior && !luaSC_nativeactive(s)) {
     unsigned draining = 0;
+    if (s->config.slots == 1 &&
+        __atomic_load_n(&slot->busy, __ATOMIC_SEQ_CST)) return;
     for (unsigned i = 0; i < s->config.slots; i++)
       draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) ==
                   SLOT_DRAINING;
@@ -1710,20 +1777,23 @@ void luaSC_wakechannel (lua_State *L, LuaWaiter *waiter) {
   else if (sender == NULL && receiver->wake == resourcewake &&
            waiter->transfer != NULL && waiter->transfer->committed &&
            isLua(L->ci) && L->stack_peer == NULL &&
-           receiver->scheduler->config.slots > 1 &&
            cast(LuaScheduledTask *, receiver->context)->root.detached) {
     LuaScheduler *s = receiver->scheduler;
     LuaScheduledTask *peer = readywaiter(s, waiter);
     if (peer == NULL) return;
     if (!peer->short_polls || peer->native_pending || retainedwork(peer) ||
         __atomic_load_n(&peer->affinity, __ATOMIC_ACQUIRE)) {
+      /* Publish short peers before a longer turn can take the only slot. */
+      if (s->config.slots == 1 && L->wake_head != NULL) luaSC_flushwakes(L);
       enqueueawake(s, peer);
       return;
     }
     peer->batched = 1;
     if (L->wake_head != NULL) peer->home = L->wake_head->home;
     appendrun(&L->wake_head, &L->wake_tail, peer, peer);
-    if (++L->wake_count == HOST_WAKE_BATCH) luaSC_flushwakes(L);
+    if (++L->wake_count == (s->config.slots == 1 ? SERIAL_WAKE_BATCH
+                                                 : HOST_WAKE_BATCH))
+      luaSC_flushwakes(L);
   }
   else luaQ_wakewaiter(waiter);
 }
@@ -2002,14 +2072,8 @@ static void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      struct timespec until;
+      struct timespec until = deadlineafter(NATIVE_SLOT_CHECK_NS);
       int status;
-      luaX_checksync(clock_gettime(CLOCK_MONOTONIC, &until));
-      until.tv_nsec += NATIVE_SLOT_CHECK_NS;
-      if (until.tv_nsec >= 1000000000) {
-        until.tv_nsec -= 1000000000;
-        until.tv_sec++;
-      }
       s->slot_watcher = carrier;
       status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
@@ -2197,6 +2261,37 @@ l_sinline int candelegate (LuaScheduler *s, LuaExecutionSlot *slot) {
           slot->successor_turns++ < SUCCESSOR_BURST);
 }
 
+/* A single-slot drainer has no thief. Pass its slot to the FIFO head
+** only when ordinary selection would take that same continuation.
+** Leave competing routes, broadcasts and native returns to the carrier. */
+static LuaScheduledTask *takebatchhead (LuaCarrier *carrier,
+                                        LuaScheduledTask *task) {
+  LuaScheduler *s = task->scheduler;
+  LuaExecutionSlot *slot = task->slot;
+  LuaScheduledTask *peer;
+  if (!task->root.detached ||
+      __atomic_load_n(&slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING ||
+      __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE)) return NULL;
+  luaX_checksync(pthread_mutex_lock(&slot->mutex));
+  peer = slot->head;
+  if (peer == NULL || !peer->batched || slot->broadcast_head != NULL ||
+      slot->continuation != NULL) {
+    luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+    return NULL;
+  }
+  /* A batched head is an unpinned resource continuation, eligible
+  ** even during a world stop. No selection or routing scan is needed. */
+  lua_assert(runnableon(peer, carrier, 1) && !retainedwork(peer));
+  slot->recent_turns = 0;
+  peer->turn = TURN_NORMAL;
+  dequeueordinary(slot, peer);
+  luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+  slot->successor_turns = 0;
+  bindslot(task, NULL);
+  binddispatched(carrier, peer, slot, 0);
+  return peer;
+}
+
 /* Both tasks are detached, unpinned resource continuations. Transfer
 ** the slot without visiting the carrier stack. The receiver publishes
 ** the saved context before doing any work, including another transfer. */
@@ -2205,17 +2300,20 @@ static int transfer (LuaScheduledTask *task, LuaCarrier *carrier) {
   LuaExecutionSlot *slot = task->slot;
   LuaScheduledTask *peer;
   if (slot == NULL || carrier->standby ||
-      __atomic_load_n(&slot->successor, __ATOMIC_RELAXED) == NULL ||
-      __atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0 ||
-      !candelegate(s, slot)) return 0;
-  peer = takesuccessor(slot);
+      __atomic_load_n(&s->external_yields, __ATOMIC_SEQ_CST) != 0) return 0;
+  if (__atomic_load_n(&slot->successor, __ATOMIC_RELAXED) != NULL) {
+    if (!candelegate(s, slot)) return 0;
+    peer = takesuccessor(slot);
+    bindslot(task, NULL);
+    peer->turn = TURN_NORMAL;
+    assignslot(carrier, peer, slot, peer->home);
+  }
+  else if (s->config.slots != 1 || (peer = takebatchhead(carrier, task)) == NULL)
+    return 0;
   lua_assert(task->root.detached && peer->root.detached &&
              peer->reason == SC_RESOURCE && carrier->outgoing == NULL &&
              task->stack_offer == 0 && !peer->native_pending &&
-             task->fiber.execution.allocation_cache == &slot->allocation);
-  bindslot(task, NULL);
-  peer->turn = TURN_NORMAL;
-  assignslot(carrier, peer, slot, peer->home);
+             peer->fiber.execution.allocation_cache == &slot->allocation);
   startdispatch(carrier, peer);
   carrier->outgoing = task;
   luaCT_transfer(&task->fiber, &peer->fiber);
@@ -2274,6 +2372,7 @@ static void *carrierentry (void *argument) {
     LuaScheduledTask *task = next;
     LuaExecutionSlot *collector = NULL;
     next = NULL;
+    if (task == NULL && s->config.slots == 1) signalhost(s->global);
     if (task == NULL) task = dispatch(carrier, 0);
     if (task == NULL) {
       lock(s);

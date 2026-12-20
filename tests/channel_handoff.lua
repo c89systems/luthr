@@ -211,6 +211,51 @@ for _, capacity in ipairs({1, 7, 64}) do
 end
 
 local tasks = require("luthr.tasks")
+if arg[1] == "serial" then assert(tasks.snapshot().slots == 1) end
+
+-- A host that has just released several parked workers can encounter
+-- a close, explicit finalizer or full buffer before it registers a wait.
+-- The workers stay live until the host has handled the whole response.
+for mode = 1, 3 do
+    local n = 16
+    local starts, ready, replies, ack = {}, channel(n), channel(3), channel(n)
+    for i = 1, n do
+        starts[i] = channel(1)
+        spawn(function(id, start)
+            ready:send(id)
+            assert(start:recv() == id)
+            if mode == 1 then
+                replies:send(id)
+            elseif id == 1 then
+                if mode == 2 then replies:close()
+                else debug.getmetatable(replies).__gc(replies) end
+            end
+            assert(ack:recv())
+            done:send(id)
+        end, i, starts[i])
+    end
+    for _ = 1, n do assert(ready:recv()) end
+    while true do
+        local stats = tasks.snapshot()
+        if stats.running == 0 and stats.runnable == 0 then break end
+        os.sleep(1)
+    end
+    for i = 1, n do starts[i]:send(i) end
+    local value, more = replies:recv()
+    if mode == 1 then
+        local seen = {}
+        for i = 1, n do
+            assert(more and value >= 1 and value <= n and not seen[value])
+            seen[value] = true
+            if i == 1 then collectgarbage("collect") end
+            if i < n then value, more = replies:recv() end
+        end
+    else
+        assert(value == nil and not more)
+    end
+    for _ = 1, n do ack:send(true) end
+    for _ = 1, n do assert(done:recv()) end
+end
 
 -- A host may stop sending before a batch fills. The next operation can
 -- be a pure Lua loop, a suspended coroutine, a blocking receive or a GC.

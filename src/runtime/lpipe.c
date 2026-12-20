@@ -151,6 +151,20 @@ static void retire (lua_State *L, Access *access) {
   leave(L, access);
 }
 
+l_sinline void rootarguments (lua_State *L, Access *access, int sending) {
+  if (access->roots == 0) {
+    StkId args = L->ci->func.p + 1;
+    /* A parked call owns its validated arguments across any stack edits. */
+    luaR_pushroot(L, &access->owner_root);
+    luaR_copyroot(L, &access->owner_root, s2v(args));
+    if (sending) {
+      luaR_pushroot(L, &access->value_root);
+      luaR_copyroot(L, &access->value_root, s2v(args + 1));
+    }
+    access->roots = 1 + sending;
+  }
+}
+
 static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
                           const Delivery *delivery) {
   Pipe *pipe = access->pipe;
@@ -163,17 +177,7 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
   ** mutex alone, so only a holder of both locks can clear this hint. */
   pipe->leased = 1;
   endaccess(L, access);
-  if (access->roots == 0) {
-    StkId args = L->ci->func.p + 1;
-    /* A parked call owns its validated arguments across any stack edits. */
-    luaR_pushroot(L, &access->owner_root);
-    luaR_copyroot(L, &access->owner_root, s2v(args));
-    if (sending) {
-      luaR_pushroot(L, &access->value_root);
-      luaR_copyroot(L, &access->value_root, s2v(args + 1));
-    }
-    access->roots = 1 + sending;
-  }
+  rootarguments(L, access, sending);
   /* Pending reclamation or nested calls can park during withdrawal.
   ** Keep the lease but release the predicate across that boundary. */
   if (!luaX_trywithdraw(L, &scope)) {
@@ -505,6 +509,20 @@ int luaB_receivemethod (lua_State *L) {
   return receivelocked(L, &access);
 }
 
+/* A host that just released a group of workers can let them fill an
+** empty buffer before registering a wait. Retain the validated owner
+** across stack edits, without a lease or mutex. An explicit finalizer
+** can retire the transport before we reacquire object access. */
+static void __attribute__((noinline)) yieldreceiver (lua_State *L, Access *access) {
+  Pipe *pipe = access->pipe;
+  luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+  endaccess(L, access);
+  rootarguments(L, access, 0);
+  luaSC_yieldbatch(L);
+  luaA_begin(L, obj2gco(access->owner), &access->object);
+  if (pipe->ready) luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+}
+
 /* The VM has reserved stack space and a spare CallInfo. Install a real
 ** managed frame before a call can suspend, raise or expose its stack. */
 static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
@@ -519,6 +537,10 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   luaQ_begincall(L, 1, &scope);
   luaD_initframe(L, L->ci->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &scope);
+  if (!sending && l_unlikely(L->wake_count > 1) && held == ACCESS_OWNED &&
+      pipe->capacity > 1 && !pipe->closed && !pipe->leased &&
+      __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) == 1)
+    yieldreceiver(L, &access);
   n = sending ? sendlocked(L, &access, 1, 0) : receivelocked(L, &access);
   luaQ_leavecall(L, &scope);
   return n;

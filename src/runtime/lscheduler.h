@@ -280,6 +280,7 @@ LUAI_FUNC void luaSC_worldresumed (global_State *);
 /* Wake consecutive waiters belonging to one engine under the predicate lock.
 ** Return the first waiter belonging to a different owner. */
 LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
+LUAI_FUNC void luaSC_yieldbatch (lua_State *L);
 LUAI_FUNC void luaSC_flushwakes (lua_State *L);
 LUAI_FUNC void luaSC_wakechannel (lua_State *, LuaWaiter *);
 LUAI_FUNC void luaSC_collectidle (LuaCarrier *, LuaExecutionSlot *);
