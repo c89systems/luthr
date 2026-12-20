@@ -580,6 +580,7 @@ struct lua_State {
   /* Host channel continuations, owned by this stack gate until publication. */
   struct LuaScheduledTask *wake_head, *wake_tail;
   unsigned wake_count;
+  unsigned wake_burst;  /* saturating host wake count across partial flushes */
   CallInfo frames[2];  /* first activation and its first nested call */
 };
 

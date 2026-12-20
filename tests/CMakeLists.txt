@@ -1478,7 +1478,7 @@ add_test(NAME spawn_locality COMMAND luthr_test_host --max-threads 2
 set_tests_properties(spawn_locality PROPERTIES LABELS "runtime;parallel" TIMEOUT 60)
 add_test(NAME channel_handoff COMMAND luthr_test_host
   "${CMAKE_CURRENT_SOURCE_DIR}/channel_handoff.lua")
-set_tests_properties(channel_handoff PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 60)
+set_tests_properties(channel_handoff PROPERTIES LABELS "runtime;parallel;memcheck;smoke" TIMEOUT 60)
 add_test(NAME channel_handoff_serial COMMAND luthr_test_host --max-threads 2
   "${CMAKE_CURRENT_SOURCE_DIR}/channel_handoff.lua" serial)
 set_tests_properties(channel_handoff_serial PROPERTIES LABELS "runtime;parallel;smoke" TIMEOUT 60)

@@ -59,6 +59,8 @@ l_sinline void luaSC_noteoffer (LuaExecutionSlot *slot) {
   __atomic_store_n(&slot->offers, offers + 1, __ATOMIC_RELEASE);
 }
 
+enum { LUA_SC_BATCH_LOCAL = 1, LUA_SC_BATCH_SHARED };
+
 struct LuaScheduledTask {
   LuaFiber fiber;
   LuaTaskRoot root;
@@ -142,6 +144,7 @@ struct LuaScheduler {
   unsigned ready_slots;  /* atomic count of slots with runnable credits */
   unsigned recalling;  /* scheduler mutex owner inspecting a slot's task */
   unsigned waking;  /* a local publisher has committed to checking sleepers */
+  unsigned spinning;  /* one regular carrier polling after a host batch */
   unsigned native_runnable;  /* atomic; queued work awaiting native admission */
   unsigned pending_ready;  /* atomic notifications awaiting context publication */
   unsigned searching;  /* atomic carriers in the final dispatch check or asleep */

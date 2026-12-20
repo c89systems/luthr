@@ -220,10 +220,10 @@ for an in-flight scalar transfer to finish. A scanner can defer instead.
 Transfers that need GC barriers, a wakeup or a wait use the object gate.
 A waiter sets the lease flag before releasing the gate. New operations
 normally take the transport mutex while the lease is active.
-Rendezvous, close and finalization always take the mutex on a live channel.
+Close and finalization always take the mutex on a live channel.
 
 A detached task that can withdraw in place can become the first receiver
-on an empty, unleased buffer under the object gate alone. It links its
+on an empty, unleased channel under the object gate alone. It links its
 FIFO record before publishing the interruptible wait. A scalar sender
 holding the gate can claim the record atomically, deliver the value and
 retire the sole lease without taking the mutex. If a stop wins the claim,
@@ -231,6 +231,11 @@ the sender takes the mutex before inspecting the queue. Any ordinary
 admission, including a second receiver, clears the direct reference under
 the gate. From then on the mutex protects the queue and clearing the
 lease requires both locks.
+
+On a rendezvous channel a waiting receiver can accept a scalar directly.
+A sender arriving first still takes the mutex, roots its offer in the
+channel and waits for acceptance. The outstanding offer keeps a lease
+until delivery or withdrawal.
 
 The VM verifies the channel metatable's self-referencing `__index` and
 original `send` and `recv` methods before publishing it. A method lookup
@@ -246,36 +251,51 @@ transfer and wakes it after removing the wait. Values that require garbage
 collection stay rooted through the ordinary channel operations.
 
 A host running Lua can group short, detached continuations after their
-scalar transfers commit. The limit is 32 with multiple execution slots
-and 256 with a single slot. The task registry keeps
-each continuation rooted. The host publishes the group to the first
-waiter's home queue at a VM poll, before an ordinary C call, before
-pairing stacks or when it leaves managed execution. A full group goes
-straight to the queue. Pinned tasks, pending native admissions and tasks
-with large retained heaps keep their usual routing.
+scalar transfers commit. The task registry keeps each continuation rooted.
+A group can hold up to 256 tasks. With multiple execution slots, the host
+counts these wakes across VM polls. After 256 wakes it publishes groups of
+up to 32 until a poll finds no pending wakes or the host probes a buffer
+with multiple positions for a receive. Short bursts stay together and
+sustained sends expose more work to other carriers. A full group goes
+straight to the first waiter's home queue. VM polls, ordinary C calls,
+stack handoffs and withdrawal also publish partial groups. Pinned tasks,
+pending native admissions and tasks with large retained heaps keep their
+usual routing.
 
-One carrier can drain a group while others steal from it. The scheduler
-checks the backlog before waking more idle carriers. A task that enters
-native code or reaches a second poll in the same turn stops counting as a
-short continuation and wakes eligible carriers for outstanding work.
-The first poll alone can fall immediately after resumption.
+A carrier can drain a group while others steal from it. A worker parking
+in the group can pass its slot directly to the next eligible FIFO head.
+The queue lock serializes selection with thieves. Direct handoffs count
+toward the periodic peer check every 61 dispatches on a multislot scheduler.
+Competing broadcasts, continuation turns, provider yields and native
+returns go through ordinary selection.
+
+The scheduler checks the backlog before recruiting another carrier.
+Once three carriers are draining groups or only one slot remains, the
+backlog allowed per carrier grows with the number of active drainers,
+up to 256 tasks. This limits competition for a shared reply buffer.
+On multiple slots, one regular carrier can briefly poll for the next
+group after draining a short burst. It releases the slot first and checks for
+work again after clearing the polling flag. The first publication of a
+short group can rely on that check. A carrier entering native code or
+reaching a second poll in the same turn stops counting as a short-task
+worker and wakes eligible carriers for outstanding work. The first poll
+alone can fall immediately after resumption.
 
 With one execution slot, the host also publishes the group before a
 longer or pinned peer enters the queue. An isolated wake uses ordinary
 carrier notification. When a group already heads the queue and no native
-call is active, an appended group shares the pending wake. A worker
-parking while draining a group can pass its slot directly to the next
-eligible FIFO head. The carrier resumes
-ordinary selection for competing broadcasts, continuation turns, provider
-yields and native returns.
+call is active, an appended group shares the pending wake.
 
-When a host with multiple pending wakes finds an empty multi-slot channel
-buffer with no waiters, it can first give the carrier a turn. It roots the
-channel, releases access and publishes the group while leaving managed
-execution. This lets workers fill the buffer without a host wait lease.
-Only one host per VM can take this turn. A carrier signals when it runs
-out of local work or a short turn becomes long. A world notification or
-a 500 microsecond deadline also ends the wait. The host reacquires the
+A host with multiple pending wakes can give workers a turn before it
+waits on an empty channel buffer with multiple positions and no waiters.
+After sustained sends it can also do this on the first receive when the
+buffer is less than half full. The host roots the channel, releases access
+and publishes the group while leaving managed execution. Workers can then
+fill the buffer without a host wait lease. Only one host per VM can take
+this turn. For short groups on multiple slots the host polls briefly
+before sleeping. A carrier can notify it directly during polling or
+signal under the world mutex once it starts sleeping. A world notification
+or a 500 microsecond timeout also ends the sleep. The host reacquires the
 channel and checks for finalization, data or close before entering the
 ordinary wait path. Worker code always runs on scheduler carriers.
 

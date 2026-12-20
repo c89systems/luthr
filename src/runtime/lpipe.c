@@ -518,8 +518,8 @@ int luaB_receivemethod (lua_State *L) {
   return receivelocked(L, &access);
 }
 
-/* A host that just released a group of workers can let them fill an
-** empty buffer before registering a wait. Retain the validated owner
+/* A host that just released a group of workers can let them fill a
+** buffer before registering a wait. Retain the validated owner
 ** across stack edits, without a lease or mutex. An explicit finalizer
 ** can retire the transport before we reacquire object access. */
 static void __attribute__((noinline)) yieldreceiver (lua_State *L, Access *access) {
@@ -603,8 +603,7 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
     luaX_checksync(pthread_mutex_lock(&pipe->mutex));
   }
   if (!sending && l_unlikely(L->wake_count > 1) && held == ACCESS_OWNED &&
-      pipe->capacity > 1 && !pipe->closed && !pipe->leased &&
-      __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) == 1)
+      pipe->capacity > 1 && !pipe->closed && !pipe->leased)
     yieldreceiver(L, &access);
   n = sending ? sendlocked(L, &access, 1, 0) : receivelocked(L, &access);
   luaQ_leavecall(L, &scope);
@@ -658,6 +657,27 @@ static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
   return n;
 }
 
+/* End a burst before probing the buffer. After sustained sends, defer
+** the first receive to the managed frame when a partial buffer would
+** make the host compete with the workers it has just released. */
+static int __attribute__((noinline)) endburst (lua_State *L, StkId func,
+                                               unsigned status, Udata *owner) {
+  L->wake_burst = 0;
+  if (L->wake_count > 1 && L->wake_tail->batched == LUA_SC_BATCH_SHARED) {
+    int held = luaA_tryuserdata(L, owner);
+    if (held) {
+      Pipe *pipe = checkedpipe(L, owner);
+      if (held == ACCESS_OWNED && pipe != NULL && pipe->ready && pipe->values &&
+          !pipe->leased && !pipe->closed && pipe->count * 2 < pipe->capacity) {
+        luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+        return channelbody(L, func, status, 0, owner, pipe, held, 1);
+      }
+      luaA_enduserdata(L, owner, held);
+    }
+  }
+  return -1;
+}
+
 /* Use the caller's admission for scalar sends and channel reads. A miss
 ** before admission returns -1. After admission the call runs exactly once,
 ** transferring the reservation to channelbody if it needs to wait. */
@@ -672,6 +692,10 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   if (owner->nuvalue == 0 || owner->len != pipesize(1)) return -1;
   luaC_tracepointer(L, obj2gco(owner));
   if (owner->nuvalue > 1) {
+    if (!sending && l_unlikely(L->wake_burst != 0)) {
+      n = endburst(L, func, status, owner);
+      if (n >= 0) return n;
+    }
     /* Keep short scalar transfers on their sequence instead of closing
     ** admission to every other writer. Report contention even when a
     ** retry succeeds so repeated conflicts still guide placement. */
@@ -702,7 +726,9 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   if (pipe != NULL && pipe->ready && pipe->values) {
     /* The object reservation serializes new entrants. Only a call that
     ** dropped it to wait can touch the transport independently. */
-    int locked = pipe->rendezvous || pipe->leased;
+    int locked = pipe->leased;
+    lua_assert(locked || !pipe->rendezvous ||
+               (pipe->count == 0 && pipe->pending == NULL));
     if (locked) {
       LuaWaiter *direct = pipe->direct;
       /* The gate pins this stack record. Claim the stop slot before

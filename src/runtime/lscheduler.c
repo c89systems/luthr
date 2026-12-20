@@ -16,9 +16,11 @@ enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
-enum { SUCCESSOR_BURST = 7, HOST_WAKE_BATCH = 32, SERIAL_WAKE_BATCH = 256 };
-enum { HOST_IDLE, HOST_WAITING, HOST_NOTIFIED };
-enum { SLOT_BUSY = 1, SLOT_DRAINING };
+enum { SUCCESSOR_BURST = 7, LOCAL_DISPATCH_BURST = 61 };
+enum { HOST_WAKE_BATCH = 32, LOCAL_WAKE_BATCH = 256 };
+enum { HOST_SPINS = 4096, CARRIER_SPINS = 1536 };
+enum { HOST_IDLE, HOST_POLLING, HOST_WAITING, HOST_NOTIFIED };
+enum { SLOT_BUSY = 1, SLOT_DRAINING, SLOT_STREAM };
 enum {
   DEFAULT_SLICE_NS = 2 * 1000 * 1000,
   FIRST_SERIAL_SLICE_NS = 250 * 1000,
@@ -259,8 +261,8 @@ l_sinline LuaScheduledTask *recentwork (LuaExecutionSlot *slot,
   LuaScheduledTask *first = slot->head, *tail = slot->tail;
   if (slot->count < 2 || slot->recent_turns >= RECENT_BURST ||
       slot->continuation != NULL || slot->retained != 0) return NULL;
-  /* A single processor can pass the slot down a host batch in FIFO order. */
-  if (first->batched && carrier->scheduler->config.slots == 1) return NULL;
+  /* Drain short host continuations in FIFO order, including after steals. */
+  if (first->batched) return NULL;
   /* A yielding peer at the back must not force a FIFO drain of every
   ** older branch. Look behind a bounded number of ordinary yields. */
   if (tail->reason == SC_READY) {
@@ -498,6 +500,14 @@ static LuaScheduledTask *stealwork (LuaScheduler *s, unsigned index,
   return NULL;
 }
 
+/* Direct handoffs consume the same dispatch budget as ordinary turns.
+** Only the slot owner advances it. Other carriers sample progress. */
+l_sinline unsigned localdispatch (LuaExecutionSlot *slot) {
+  if ((slot->local_dispatches & 7) == 0)
+    __atomic_store_n(&slot->progress, monotonicns(), __ATOMIC_RELAXED);
+  return ++slot->local_dispatches;
+}
+
 /* Periodically prefer peer work even when the local queue stays nonempty.
 ** A yielding local workload must not monopolize the available carriers while
 ** eligible work waits on a busy peer. The slot keeps its position across
@@ -509,11 +519,7 @@ static LuaScheduledTask *localwork (LuaScheduler *s, unsigned index,
   LuaExecutionSlot *local = &s->slots[index];
   LuaScheduledTask *task;
   int broadcast;
-  enum { LOCAL_DISPATCH_BURST = 61 };
-  if (s->config.slots > 1 && (local->local_dispatches & 7) == 0)
-    __atomic_store_n(&local->progress, monotonicns(), __ATOMIC_RELAXED);
-  if (s->config.slots > 1 &&
-      ++local->local_dispatches == LOCAL_DISPATCH_BURST) {
+  if (s->config.slots > 1 && localdispatch(local) == LOCAL_DISPATCH_BURST) {
     local->local_dispatches = 0;
     task = stealwork(s, index, carrier, 0);
     if (task != NULL) return task;
@@ -1182,20 +1188,39 @@ static struct timespec deadlineafter (long ns) {
   return until;
 }
 
-/* Give a single processor a chance to drain short continuations without
-** bouncing between the host and a carrier on every buffered reply. Use
-** VM lifetime storage only. The scheduler and channel can both change
-** during withdrawal. Other hosts continue to ordinary wait registration.
-** A world notification or the deadline ends the wait,
-** even if a worker blocks or needs the host itself to make progress. */
+/* Give the carrier a bounded turn before the host competes for buffered
+** replies. Only a short burst with another CPU available merits polling.
+** Publish and withdraw first. The VM outlives the turn, but the scheduler
+** and channel may change while the host is outside managed execution. */
 void luaSC_yieldbatch (lua_State *L) {
   global_State *g = G(L);
   LuaWorldScope scope;
   unsigned idle = HOST_IDLE;
-  if (!__atomic_compare_exchange_n(&g->host_turn, &idle, HOST_WAITING, 0,
+  unsigned state;
+  if (L->wake_tail == NULL) return;
+  state = L->wake_tail->batched == LUA_SC_BATCH_LOCAL &&
+          L->wake_tail->scheduler->config.slots > 1
+        ? HOST_POLLING : HOST_WAITING;
+  if (!__atomic_compare_exchange_n(&g->host_turn, &idle, state, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     return;
-  scope = luaW_suspendapi();  /* publish the batch and leave managed execution */
+  scope = luaW_suspendapi();
+  if (state == HOST_POLLING) {
+    for (unsigned i = 0; i < HOST_SPINS; ++i) {
+      if (__atomic_load_n(&g->host_turn, __ATOMIC_ACQUIRE) != HOST_POLLING)
+        break;
+      lua_spinpause();
+    }
+    /* Either the notifier finished without the mutex or it must take
+    ** the mutex and recheck before signalling a sleeping host. */
+    if (!__atomic_compare_exchange_n(&g->host_turn, &state, HOST_WAITING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      lua_assert(state == HOST_NOTIFIED);
+      __atomic_store_n(&g->host_turn, HOST_IDLE, __ATOMIC_RELEASE);
+      luaW_restoreapi(scope);
+      return;
+    }
+  }
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   if (__atomic_load_n(&g->host_turn, __ATOMIC_RELAXED) == HOST_WAITING) {
     struct timespec until = deadlineafter(HOST_TURN_NS);
@@ -1208,7 +1233,11 @@ void luaSC_yieldbatch (lua_State *L) {
 }
 
 static void signalhost (global_State *g) {
-  if (__atomic_load_n(&g->host_turn, __ATOMIC_ACQUIRE) != HOST_WAITING) return;
+  unsigned state = __atomic_load_n(&g->host_turn, __ATOMIC_ACQUIRE);
+  if (state == HOST_POLLING &&
+      __atomic_compare_exchange_n(&g->host_turn, &state, HOST_NOTIFIED, 0,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+  if (state != HOST_WAITING) return;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   if (__atomic_load_n(&g->host_turn, __ATOMIC_RELAXED) == HOST_WAITING) {
     __atomic_store_n(&g->host_turn, HOST_NOTIFIED, __ATOMIC_RELEASE);
@@ -1224,10 +1253,10 @@ static void longturn (LuaScheduledTask *task) {
   LuaScheduler *s = task->scheduler;
   task->short_polls = 0;
   if (task->fiber.execution.allocation_cache == NULL ||
-      __atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING)
+      __atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) < SLOT_DRAINING)
     return;
   __atomic_store_n(&task->slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
-  if (s->config.slots == 1) signalhost(s->global);
+  signalhost(s->global);
   if (__atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) != 0) {
     lock(s);
     /* A large native reserve must not turn a batch into a broadcast. */
@@ -1739,7 +1768,7 @@ void luaSC_flushwakes (lua_State *L) {
   LuaScheduler *s = first->scheduler;
   LuaExecutionSlot *slot = &s->slots[first->home];
   unsigned prior;
-  int pending;
+  int pending, local = L->wake_tail->batched == LUA_SC_BATCH_LOCAL;
   /* A lone wake has no following peer to take the slot. Keep ordinary
   ** placement and carrier notification for these individual handoffs. */
   if (s->config.slots == 1 && L->wake_count == 1) {
@@ -1761,25 +1790,31 @@ void luaSC_flushwakes (lua_State *L) {
   L->wake_count = 0;
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
   if (__atomic_load_n(&s->searching, __ATOMIC_SEQ_CST) == 0) return;
-  /* Start a watcher on the first publication. Once three carriers are
-  ** draining (or only the host's share of the CPUs remains), let each
-  ** absorb up to two batches before expanding.
-  ** A drainer leaving the batch rechecks demand or returns its slot. */
+  /* A regular carrier polling for another group must recheck the
+  ** queues after dropping its claim. A sustained stream can recruit
+  ** another worker immediately. */
+  if (!prior && local && __atomic_load_n(&s->spinning, __ATOMIC_SEQ_CST)) return;
+  /* Once three carriers are draining, or only the host's share of the
+  ** CPUs remains, give each drainer one extra group per active peer
+  ** before recruiting another. Cap that allowance at one local batch
+  ** so sustained work still scales on large pools. A drainer leaving
+  ** the batch rechecks demand or returns its slot. */
   if (prior && !luaSC_nativeactive(s)) {
     unsigned draining = 0;
     if (pending || (s->config.slots == 1 &&
         __atomic_load_n(&slot->busy, __ATOMIC_SEQ_CST))) return;
     for (unsigned i = 0; i < s->config.slots; i++)
-      draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) ==
+      draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) >=
                   SLOT_DRAINING;
-    if ((draining >= 3 || draining + 1 == s->config.slots) &&
-        luaSC_runnable(s) <= 2 * HOST_WAKE_BATCH * draining)
-      return;
+    if (draining >= 3 || draining + 1 == s->config.slots) {
+      unsigned allowance = HOST_WAKE_BATCH * (draining + 1);
+      if (allowance > LOCAL_WAKE_BATCH) allowance = LOCAL_WAKE_BATCH;
+      if (luaSC_runnable(s) <= allowance * draining) return;
+    }
   }
   lock(s);
-  /* With only two slots a single sleeping peer can account for half the
-  ** capacity. Let both slots compete for a batch on this small pool. */
-  wakework(s, s->config.slots == 2 && luaSC_nativeactive(s) == 0);
+  /* Grow by one eligible carrier per publication. */
+  wakework(s, 0);
   unlock(s);
 }
 
@@ -1827,11 +1862,16 @@ void luaSC_wakechannel (lua_State *L, LuaWaiter *waiter) {
       enqueueawake(s, peer);
       return;
     }
-    peer->batched = 1;
+    /* Count across VM polls, which publish partial groups. A host that
+    ** keeps sending beyond a local group opens work to thieves sooner. */
+    if (s->config.slots > 1 && L->wake_burst < LOCAL_WAKE_BATCH)
+      L->wake_burst++;
+    peer->batched = L->wake_burst == LOCAL_WAKE_BATCH
+                  ? LUA_SC_BATCH_SHARED : LUA_SC_BATCH_LOCAL;
     if (L->wake_head != NULL) peer->home = L->wake_head->home;
     appendrun(&L->wake_head, &L->wake_tail, peer, peer);
-    if (++L->wake_count == (s->config.slots == 1 ? SERIAL_WAKE_BATCH
-                                                 : HOST_WAKE_BATCH))
+    if (++L->wake_count >= (peer->batched == LUA_SC_BATCH_SHARED
+                            ? HOST_WAKE_BATCH : LOCAL_WAKE_BATCH))
       luaSC_flushwakes(L);
   }
   else luaQ_wakewaiter(waiter);
@@ -2280,11 +2320,13 @@ l_sinline void startdispatch (LuaCarrier *carrier, LuaScheduledTask *task) {
   ** poll proves the task used a full interval without parking. */
   task->short_polls = 2;
   if (task->batched) {
+    unsigned state = task->batched == LUA_SC_BATCH_SHARED
+                   ? SLOT_STREAM : SLOT_DRAINING;
     task->batched = 0;
-    if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING)
-      __atomic_store_n(&task->slot->busy, SLOT_DRAINING, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) != state)
+      __atomic_store_n(&task->slot->busy, state, __ATOMIC_SEQ_CST);
   }
-  else if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) == SLOT_DRAINING) {
+  else if (__atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) >= SLOT_DRAINING) {
     __atomic_store_n(&task->slot->busy, SLOT_BUSY, __ATOMIC_SEQ_CST);
     slotreturned(task->scheduler);
   }
@@ -2300,16 +2342,16 @@ l_sinline int candelegate (LuaScheduler *s, LuaExecutionSlot *slot) {
           slot->successor_turns++ < SUCCESSOR_BURST);
 }
 
-/* A single-slot drainer has no thief. Pass its slot to the FIFO head
-** only when ordinary selection would take that same continuation.
+/* Select under the same queue lock as a thief. Pass the slot only
+** when ordinary selection would take the same FIFO continuation.
 ** Leave competing routes, broadcasts and native returns to the carrier. */
 static LuaScheduledTask *takebatchhead (LuaCarrier *carrier,
                                         LuaScheduledTask *task) {
   LuaScheduler *s = task->scheduler;
   LuaExecutionSlot *slot = task->slot;
   LuaScheduledTask *peer;
-  if (!task->root.detached ||
-      __atomic_load_n(&slot->busy, __ATOMIC_RELAXED) != SLOT_DRAINING ||
+  if (!task->root.detached || slot->local_dispatches + 1 >= LOCAL_DISPATCH_BURST ||
+      __atomic_load_n(&slot->busy, __ATOMIC_RELAXED) < SLOT_DRAINING ||
       __atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE)) return NULL;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   peer = slot->head;
@@ -2325,9 +2367,11 @@ static LuaScheduledTask *takebatchhead (LuaCarrier *carrier,
   peer->turn = TURN_NORMAL;
   dequeueordinary(slot, peer);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+  if (s->config.slots > 1) localdispatch(slot);
   slot->successor_turns = 0;
   bindslot(task, NULL);
-  binddispatched(carrier, peer, slot, 0);
+  binddispatched(carrier, peer, slot,
+                 s->config.slots == 1 ? 0 : cast_uint(slot - s->slots));
   return peer;
 }
 
@@ -2347,7 +2391,7 @@ static int transfer (LuaScheduledTask *task, LuaCarrier *carrier) {
     peer->turn = TURN_NORMAL;
     assignslot(carrier, peer, slot, peer->home);
   }
-  else if (s->config.slots != 1 || (peer = takebatchhead(carrier, task)) == NULL)
+  else if ((peer = takebatchhead(carrier, task)) == NULL)
     return 0;
   lua_assert(task->root.detached && peer->root.detached &&
              peer->reason == SC_RESOURCE && carrier->outgoing == NULL &&
@@ -2398,6 +2442,20 @@ static LuaScheduledTask *takefinishedslot (LuaCarrier *carrier,
     }
   }
   return NULL;
+}
+
+/* Keep one recently active carrier near its last queue between short
+** bursts. It holds no slot or lock. Publication precedes the spinner
+** check in flushwakes, and dispatch rechecks demand after we clear it. */
+static void pollbatch (LuaScheduler *s) {
+  unsigned idle = 0;
+  if (!__atomic_compare_exchange_n(&s->spinning, &idle, 1, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+  for (unsigned i = 0; i < CARRIER_SPINS; ++i) {
+    if (__atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE)) break;
+    lua_spinpause();
+  }
+  __atomic_store_n(&s->spinning, 0, __ATOMIC_SEQ_CST);
 }
 
 static void *carrierentry (void *argument) {
@@ -2473,6 +2531,7 @@ static void *carrierentry (void *argument) {
         __atomic_store_n(&cache->owner, NULL, __ATOMIC_SEQ_CST);
         slotreturned(s);
       }
+      if (next == NULL && s->config.slots > 1) signalhost(s->global);
       continue;
     }
     if (task->reason == SC_PRODUCER) {
@@ -2484,8 +2543,16 @@ static void *carrierentry (void *argument) {
     }
     if (task->reason == SC_RESOURCE) {
       int observed = !task->root.detached;
+      unsigned state = s->config.slots > 1 && task->slot != NULL
+                     ? __atomic_load_n(&task->slot->busy, __ATOMIC_RELAXED) : 0;
+      if (state == SLOT_DRAINING)
+        carrier->cursor = cast_uint(task->slot - s->slots);
       next = takefinishedslot(carrier, task, 1);
       publishpark(s, task, observed);
+      if (state >= SLOT_DRAINING && !next) {
+        signalhost(s->global);
+        if (state == SLOT_DRAINING && !carrier->standby) pollbatch(s);
+      }
       continue;
     }
     lock(s);

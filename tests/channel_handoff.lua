@@ -313,6 +313,49 @@ do
     end
 end
 
+-- A long series of wakes crosses multiple VM polls. The host must still
+-- receive the buffered prefix when workers need the host to make progress.
+-- Reuse the same workers for short groups and another sustained burst.
+do
+    local n = 301
+    local starts, ready, replies, resume = {}, channel(n), channel(n + 1), channel(1)
+    for i = 1, n do
+        starts[i] = channel(1)
+        spawn(function(id, start)
+            ready:send(id)
+            while true do
+                local round, more = start:recv()
+                if not more then break end
+                if id == 1 then assert(resume:recv() == round) end
+                replies:send(round * n + id)
+            end
+            done:send(id)
+        end, i, starts[i])
+    end
+    for _ = 1, n do assert(ready:recv()) end
+    for round, count in ipairs({n, 7, 63, n}) do
+        while true do
+            local stats = tasks.snapshot()
+            if stats.running == 0 and stats.runnable == 0 then break end
+            os.sleep(1)
+        end
+        replies:send(nil)
+        for i = 1, count do starts[i]:send(round) end
+        local prefix, more = replies:recv()
+        assert(more and prefix == nil)
+        if round == 1 then collectgarbage("collect") end
+        resume:send(round)
+        local received = {}
+        for _ = 1, count do
+            local id = replies:recv() - round * n
+            assert(id >= 1 and id <= count and not received[id])
+            received[id] = true
+        end
+    end
+    for i = 1, n do starts[i]:close() end
+    for _ = 1, n do assert(done:recv()) end
+end
+
 -- Wait until every sender is parked. A receive releases one position,
 -- while close and explicit finalization must release all remaining calls.
 for capacity = 0, 1 do
@@ -359,7 +402,7 @@ end
 
 -- Joining an existing receiver must preserve FIFO delivery. Close and
 -- explicit finalization must also wake a lone receiver with an empty result.
-for _, capacity in ipairs({1, 3}) do
+for _, capacity in ipairs({0, 1, 3}) do
     for mode = 1, 4 do
         local inbox, ready, results = channel(capacity), channel(1), channel(2)
         local count = mode == 1 and 2 or 1

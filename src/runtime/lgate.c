@@ -1258,6 +1258,7 @@ luaAT_entry(, void, luaX_pollrequests, (lua_State *L), (L)) {
 
 void luaX_poll (lua_State *L) {
   if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
+  else if (l_unlikely(L->wake_burst != 0)) L->wake_burst = 0;
   if (l_unlikely(L->resume_with_parent)) luaX_releaseparent(L);
   if (l_unlikely(luaW_control(&G(L)->world) & LUA_WORLD_SEAL_NURSERIES))
     luaC_pollseal(L);
