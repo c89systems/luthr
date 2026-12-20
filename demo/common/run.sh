@@ -24,6 +24,10 @@ samples=${!samples_var-${BENCH_SAMPLES-3}}
 limit=${!timeout_var-${BENCH_TIMEOUT-180}}
 check_range "$samples_var" "$samples" 1 9999
 check_range "$timeout_var" "$limit" 1 99999
+limit_ns=$(( limit * 1000000000 ))
+# Allow the answer, tab, duration and newline, then probe one extra byte.
+# This bounds the number of digits before Bash evaluates the duration.
+read_limit=$(( ${#expected} + ${#limit_ns} + 3 ))
 if [[ -v $slots_var || -v BENCH_SLOTS ]]; then
     slots=${!slots_var-${BENCH_SLOTS-}}
 else
@@ -97,11 +101,11 @@ for width in "${widths[@]}"; do
                 timeout -k 5 "$limit" taskset -c "$mask" "${cmd[@]}" \
                 >"$base.out" 2>"$base.err" || status=$?
             answer=- ns=- rate=-
-            # Read through EOF to preserve every newline. A successful read
-            # found a NUL delimiter, which is invalid anywhere in the record.
+            # Only EOF is valid. A successful read hit a NUL or the size limit.
             result=
-            if ((status == 0)) && ! IFS= read -r -d '' result <"$base.out" &&
-                [[ $result =~ ^"$expected"$'\t'([1-9][0-9]*)$'\n'$ ]]; then
+            if ((status == 0)) && ! IFS= read -r -d '' -n "$read_limit" result <"$base.out" &&
+                [[ $result =~ ^"$expected"$'\t'([1-9][0-9]*)$'\n'$ ]] &&
+                (( BASH_REMATCH[1] <= limit_ns )); then
                 answer=$expected
                 ns=${BASH_REMATCH[1]}
                 rate=$(( units*1000000000/ns ))

@@ -90,7 +90,8 @@ CPU seconds, and peak RSS in KiB. Each sample has raw `.out`, `.err` and
 
 Each process must exit successfully and write exactly one line to stdout.
 The line contains the expected answer, a tab, a positive integer duration
-in nanoseconds and a final newline. Send diagnostics to stderr.
+in nanoseconds and a final newline. The duration must fit within the
+configured process timeout. Send diagnostics to stderr.
 
 `summary.tsv` shows completion counts and median workload time. The messaging
 summaries derive throughput and mean hop or round-trip cost from that median.
