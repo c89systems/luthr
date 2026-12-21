@@ -292,17 +292,21 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     if (callback != NULL && !isLua(ci->previous))
       luaX_boundcontext(L)->compiled_reentry = 1;
 #endif
-    for (slot = base + p->numparams; slot < ci->top.p; slot++)
-      setnilvalue2s(slot);
     L->top.p = ci->top.p;
     ++L->poll_remaining;  /* the body charges its own instructions */
-    resume = luaJ_runcall(address, site, L, base, cl);
-    /* A recursive guard can leave us inside a child of this same closure.
-    ** The live CallInfo chain is also the interpreter's continuation. */
     if (site->flags == LUA_CALL_RECURSIVE) {
+      /* Generated entry initializes every frame, including the first.
+      ** A guard can leave us in a materialized descendant. */
+      luaJ_synccall(site);
+      resume = luaJ_runrecursive(address, L, base, cl);
       ci = L->ci;
       updatebase(ci);
       L->top.p = ci->top.p;
+    }
+    else {
+      for (slot = base + p->numparams; slot < ci->top.p; slot++)
+        setnilvalue2s(slot);
+      resume = luaJ_runcall(address, site, L, base, cl);
     }
     updatetrap(ci);
     if (resume == 0 && L->poll_remaining > 1 && !trap && !gethookmask(L)) {

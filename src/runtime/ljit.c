@@ -34,6 +34,29 @@ enum {
 };
 
 
+/* Only an exit into a descendant needs an interpreter frame chain. Each
+** reserved child carries the continuation in its parent. Recover the CALL
+** operand before initializing that child, including on a poll exit. */
+unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
+                            LClosure *closure) {
+  const Proto *p = closure->p;
+  LuaRecursiveFrame frame = { .closure = closure, .cursor = L->ci, .thread = L,
+                              .reserve = 1 + p->numparams + p->maxstacksize };
+  unsigned resume = cast(LuaRecursiveCode, code)(L, base, &frame);
+  CallInfo *ci = L->ci;
+  while (ci != frame.cursor) {
+    const Instruction *next = p->code + ci->next->u.continuation;
+    StkId func = base + GETARG_A(next[-1]);
+    ci->u.l.savedpc = next;
+    ci->u.l.rootpc = next - 1;
+    base = func + 1;
+    ci = luaD_initframe(L, ci->next, func, 2, base + p->maxstacksize);
+    luaD_initluaframe(ci, p->code);
+  }
+  return resume;
+}
+
+
 static int bitop (OpCode op) {
   return op == OP_BAND || op == OP_BOR || op == OP_BXOR;
 }
@@ -864,6 +887,8 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   uintptr_t address;
   if (systempage <= 0 || systempage > JIT_CODE_LIMIT) return LUA_LOOP_UNAVAILABLE;
   page = cast_sizet(systempage);
+  if (site->flags == LUA_CALL_RECURSIVE)
+    estimate += 8u * p->maxstacksize;  /* entry nil tags */
   /* Indexed accesses can include guards, an inlined access, and a miss call. */
   for (i = 0; i < site->words; i++) {
     OpCode op = GET_OPCODE(p->code[site->pc + i]);

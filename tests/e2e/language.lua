@@ -53,6 +53,45 @@ do
   equal(resume(43), 1219)
   equal(coroutine.status(thread), 'dead')
 
+  -- A yield in a second child must preserve the first result and each
+  -- caller's locals, including across a collection while suspended.
+  local function sum(row)
+    if row.leaf then return row.value end
+    local left = sum(row.left)
+    return left + sum(row.right)
+  end
+  local tip = {leaf=true, value=4}
+  local branch = {left={leaf=true, value=3}, right=tip}
+  local tree = {left=branch, right={leaf=true, value=5}}
+  for _ = 1, 100 do equal(sum(tree), 12) end
+  tip.value = nil
+  setmetatable(tip, {__index = function(_, key)
+    return coroutine.yield(key)
+  end})
+  thread = coroutine.create(sum)
+  equal(resume(tree), 'value')
+  local rows = {tip, branch, tree}
+  local count = 0
+  for i = 1, 16 do
+    local frame = debug.getinfo(thread, i, 'f')
+    if not frame then break end
+    if frame.func == sum then
+      count = count + 1
+      local name, row = debug.getlocal(thread, i, 1)
+      equal(name, 'row')
+      equal(row, rows[count])
+      if row == branch then
+        local slot, first = debug.getlocal(thread, i, 2)
+        equal(slot, 'left')
+        equal(first, 3)
+      end
+    end
+  end
+  equal(count, 3)
+  collectgarbage('collect')
+  equal(resume(8), 16)
+  equal(coroutine.status(thread), 'dead')
+
   -- Calls can share bytecode while their captured values differ.
   local function make(weight)
     return function(chain, i)

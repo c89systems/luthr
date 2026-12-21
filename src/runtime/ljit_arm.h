@@ -169,12 +169,16 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   unsigned pc;
   if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
   callbackframe(&e);
-  if (recursive) move(&e, CLOSURE, BASE);  /* root base */
   budget(&e, 0);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
     unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
     e.labels[pc] = e.count;
+    if (recursive && pc == 0) {
+      unsigned reg;
+      for (reg = p->numparams; reg < p->maxstacksize; ++reg)
+        tag(&e, reg, LUA_VNIL);
+    }
     immediate(&e, EXIT_PC, pc);
     switch (GET_OPCODE(ins)) {
       case OP_RETURN1:
@@ -203,13 +207,17 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_SETUPVAL:
         capture(&e, cast(uintptr_t, writecapture), a, b);
         break;
-      case OP_GETFIELD:
-        move(&e, 0, THREAD);
+      case OP_GETFIELD: {
+        unsigned k = GETARG_C(ins);
+        int hinted = recursive && k < LUA_RECURSIVE_HINTS;
+        move(&e, 0, hinted ? CLOSURE : THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(b));
-        immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
-        readcall(&e, cast(uintptr_t, getfield));
+        immediate(&e, 3, hinted ? k : cast(uintptr_t, p->k + k));
+        readcall(&e, hinted ? cast(uintptr_t, readlocalfield) :
+                              cast(uintptr_t, getfield));
         break;
+      }
       case OP_NEWTABLE: case OP_SETFIELD:
         budget(&e, 1);
         move(&e, 0, THREAD);
@@ -252,7 +260,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           move(&e, 0, THREAD);
           addoffset(&e, 1, BASE, slot(a));
           move(&e, 2, CLOSURE);
-          immediate(&e, 3, cast(uintptr_t, p->code + pc + 1));
+          immediate(&e, 3, pc + 1);
           readcall(&e, cast(uintptr_t, pushself));
           addoffset(&e, 0, BASE, slot(a + 1));
           move(&e, BASE, 0);

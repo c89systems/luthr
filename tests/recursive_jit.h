@@ -5,7 +5,7 @@
 typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
-  unsigned completed, nested_exit;
+  unsigned completed, nested_exit, cached;
 } RecursiveProbe;
 
 static RecursiveProbe recursion[2];
@@ -13,14 +13,19 @@ static RecursiveProbe recursion[2];
 /* With a single worker, interpose only at entry. More ticks than the entire
  * forward body and a return in the original frame prove that the generated
  * code completed at least one recursive call, including its continuation. */
-static unsigned probe_recursive(lua_State *L, StkId base, LClosure *closure) {
+static unsigned probe_recursive(lua_State *L, StkId base,
+                                LuaRecursiveFrame *frame) {
+  LClosure *closure = frame->closure;
   LuaLoopSite *site = closure->p->loops;
   RecursiveProbe *probe = site == recursion[0].site ? recursion : recursion + 1;
   CallInfo *root = L->ci;
   unsigned ticks = L->poll_remaining;
-  unsigned pc = luaJ_runcall(probe->code, site, L, base, closure);
+  unsigned pc = ((LuaRecursiveCode)probe->code)(L, base, frame);
   require(pc < site->words && ticks >= L->poll_remaining);
-  if (root != L->ci)
+  require(root == L->ci);
+  if (frame->layout[0] && frame->layout[1])
+    probe->cached++;
+  if (root != frame->cursor)
     probe->nested_exit++;
   else if (GET_OPCODE(closure->p->code[pc]) == OP_RETURN1 &&
            ticks - L->poll_remaining > site->words)
@@ -45,6 +50,14 @@ static void check_recursive(lua_State *L, int denied) {
                        " return row.number+fold(row.link) end "
                        "for i=1,100 do assert(fold(build(8))==36) end "
                        "return build,fold,function() "
+                       " local mixed={number=1} "
+                       " for i=2,24 do "
+                       "   if i%2==0 then mixed={link=mixed,number=i} "
+                       "   else mixed={number=i,link=mixed} end "
+                       " end "
+                       " assert(fold(mixed)==300) "
+                       " mixed.link.number=1.5 "
+                       " assert(fold(mixed)==278.5) "
                        " local held "
                        " for i=1,900 do local t=build(19) "
                        "   assert(fold(t)==190) "
@@ -88,6 +101,7 @@ static void check_recursive(lua_State *L, int denied) {
   require(status == LUA_OK && results == 1);
   require(luaSC_destroy(L, &scheduler) == 0);
   if (!denied) {
+    require(recursion[1].cached > 0);
     for (int i = 0; i < 2; ++i) {
       recursion[i].site->entry = recursion[i].code;
       require(recursion[i].completed > 0);

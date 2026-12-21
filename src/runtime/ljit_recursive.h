@@ -2,41 +2,65 @@
 
 #include "lworld.h"
 
-/* The emitter keeps the entry base in its closure register. All descendants
-** use this exact closure, but each GETUPVAL must observe the live cell. */
-static int selfcapture (lua_State *L, StkId root, TValue *dst, unsigned index) {
-  return readcapture(L, clLvalue(s2v(root - 1)), dst, index);
+/* Each GETUPVAL must observe the live cell, even for the self reference. */
+static int selfcapture (lua_State *L, LuaRecursiveFrame *frame, TValue *dst,
+                        unsigned index) {
+  return readcapture(L, frame->closure, dst, index);
 }
 
-/* Never extend either stack here. At a miss the VM still owns the CALL,
-** with its original function and arguments. Only the VM can park. */
-static int pushself (lua_State *L, StkId func, StkId root,
-                     const Instruction *continuation) {
-  CallInfo *ci = L->ci;
-  LClosure *closure = clLvalue(s2v(root - 1));
-  const Proto *p = closure->p;
-  StkId base = func + 1, slot;
-  if (!ttisLclosure(s2v(func)) || clLvalue(s2v(func)) != closure ||
-      ci->next == NULL || L->stack_last.p - (base + p->numparams) <= p->maxstacksize ||
+/* Reserve space without publishing a partial frame. All helpers in this
+** body are nonparking. A miss leaves the original CALL for the VM. */
+static int pushself (lua_State *L, StkId func, LuaRecursiveFrame *frame,
+                     unsigned continuation) {
+  CallInfo *child = frame->cursor->next;
+  if (!ttisLclosure(s2v(func)) || clLvalue(s2v(func)) != frame->closure ||
+      child == NULL || L->stack_last.p - func <= frame->reserve ||
       gethookmask(L) || luaTK_hasstops(L) || luaC_tracing(L))
     return 0;
-  ci->u.l.savedpc = continuation;
-  ci->u.l.rootpc = continuation - 1;
-  ci = luaD_initframe(L, ci->next, func, 2, base + p->maxstacksize);
-  luaD_initluaframe(ci, p->code);
-  for (slot = base + p->numparams; slot < ci->top.p; slot++)
-    setnilvalue2s(slot);
+  child->u.continuation = continuation;
+  frame->cursor = child;
   return 1;
 }
 
-/* Return zero before consuming the outermost RETURN1. Otherwise savedpc
-** names one of the statically enumerated continuations in this body. */
-static unsigned popself (lua_State *L, StkId base, StkId root, StkId result) {
-  if (base == root || gethookmask(L) || luaTK_hasstops(L) || luaC_tracing(L))
+static unsigned popself (lua_State *L, StkId base, LuaRecursiveFrame *frame,
+                         StkId result) {
+  CallInfo *child = frame->cursor;
+  if (child == L->ci || gethookmask(L) || luaTK_hasstops(L) || luaC_tracing(L))
     return 0;
   setobjs2s(L, base - 1, result);
-  L->ci = L->ci->previous;
-  return cast_uint(L->ci->u.l.savedpc - clLvalue(s2v(root - 1))->p->code);
+  frame->cursor = child->previous;
+  return child->u.continuation;
+}
+
+/* The constant slot fixes the key. A private layout fixes its position
+** while this activation is admitted. Tags and values always come from
+** the live receiver, even when it aliases the destination. */
+static int readlocalfield (LuaRecursiveFrame *frame, TValue *dst,
+                           const TValue *receiver, unsigned k) {
+  lua_State *L = frame->thread;
+  Table *table;
+  if (!ttistable(receiver)) return 0;
+  table = hvalue(receiver);
+  if (luaA_localtable(L, table)) {
+    Node *layout = table->node;
+    unsigned index;
+    lu_byte tag;
+    if (layout == frame->layout[k]) index = frame->index[k];
+    else {
+      LuaRecordShape keys = luaH_recordshape(layout);
+      if (!keys) goto general;
+      index = luaH_recordindex(keys, tsvalue(frame->closure->p->k + k));
+      if (index >= luaH_recordcount(keys))
+        return !luaV_needsindex(luaH_privatevalue(L, table, dst, LUA_VABSTKEY));
+      frame->layout[k] = layout;
+      frame->index[k] = cast_byte(index);
+    }
+    tag = luaH_recordtag(table->arraydata, index);
+    luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index, tag, dst);
+    return !luaV_needsindex(luaH_privatevalue(L, table, dst, tag));
+  }
+ general:
+  return getfield(L, dst, receiver, frame->closure->p->k + k);
 }
 
 /* Use existing task pages or, outside tasks, the ordinary allocation

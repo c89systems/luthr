@@ -774,22 +774,33 @@ and compact record constructors. Each call checks the actual closure,
 including when several closures share the same prototype. Hooks, active
 task stops, execution policies and collector tracing keep entry in the VM.
 
-Generated code branches back to its own entry after installing a Lua
-frame in existing stack space. The caller retains the bytecode position
-of the call and its continuation. A child return writes the result in
-the caller's function slot and branches to that continuation. Recursion
-therefore uses one native activation. Entry and return both check that
-the next stretch of code fits the remaining poll budget. Stack growth,
-failed guards and the outermost return resume in the VM with the current
-Lua frames and registers intact.
+Recursion uses one native activation. Each call reserves existing Lua
+stack space and saves a continuation offset in an unused `CallInfo`.
+Generated entry code initializes the temporary registers in each frame.
+A child return writes the result in the caller's function slot and
+branches to the saved continuation. Entry and return both check the
+remaining poll budget.
+
+The VM sees the outer frame while these nonparking operations run. If
+stack growth, a poll or a failed guard requires the interpreter inside
+a child, the runtime walks the reserved entries in order. Each saved
+offset identifies the call instruction, its function slot and the
+parent's resume position. The runtime rebuilds the active frame chain
+before the VM can collect, run hooks or suspend the coroutine.
+
+Field reads using the first four constant slots can remember a private
+record's layout and field position for the duration of this activation.
+Each read checks ownership and layout and reloads the live tag and value.
+Empty fields still check for a metatable. Shared tables and ordinary
+hash tables use the general lookup path.
 
 Constructors draw from open task pages or the ordinary allocation cache
 outside tasks. The allocator retains the layout and initializes absent
 fields before exposing the table. Stores check ownership, key position
 and the live layout and use the normal write barrier. A refill falls
 back at the constructor. A nursery poll after a successful operation
-resumes at the following instruction. These bodies require real frames
-and cannot run as replayable metamethods. If executable memory is
+resumes at the following instruction. These bodies require Lua stack
+space and cannot run as replayable metamethods. If executable memory is
 unavailable the VM interprets the original bytecode on every target.
 
 ### Shared reads in loops

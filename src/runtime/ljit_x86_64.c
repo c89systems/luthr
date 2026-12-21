@@ -1434,8 +1434,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   preserveregisters(&e);
   emit(&e, 0x49, 0x89, 0xfe);  /* r14 = thread */
   emit(&e, 0x49, 0x89, 0xf5);  /* r13 = base */
-  if (recursive) emit(&e, 0x49, 0x89, 0xf4);  /* r12 = root base */
-  else emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure */
+  emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure or recursive frame */
   loadbudget(&e);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
@@ -1443,6 +1442,11 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     unsigned a = GETARG_A(ins);
     unsigned b = getarg(ins, POS_B, SIZE_B), c = getarg(ins, POS_C, SIZE_C);
     labels[pc] = e.next;
+    if (recursive && pc == 0) {
+      unsigned reg;
+      for (reg = p->numparams; reg < p->maxstacksize; ++reg)
+        storetag(&e, reg, LUA_VNIL);
+    }
     opcodepc(&e, pc);
     switch (op) {
       case OP_RETURN1:
@@ -1473,7 +1477,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         continue;
       case OP_GETUPVAL:
         if (recursive) {
-          emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xe6);  /* thread, root */
+          emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xe6);  /* thread, frame */
           argument(&e, 2, a);
           indexarg(&e, 1, b);
           call(&e, cast(uintptr_t, selfcapture), 1);
@@ -1516,8 +1520,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           checkbudget(&e, cast_uint(p->sizecode) + 1);
           emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
           argument(&e, 6, a);
-          emit(&e, 0x4c, 0x89, 0xe2);  /* rdx = root */
-          immediate(&e, 1, cast(uintptr_t, p->code + pc + 1));
+          emit(&e, 0x4c, 0x89, 0xe2);  /* rdx = frame */
+          indexarg(&e, 1, pc + 1);
           call(&e, cast(uintptr_t, pushself), 1);
           emit(&e, 0x49, 0x81, 0xc5);  /* add r13, child offset */
           word(&e, slot(a + 1));
@@ -1540,11 +1544,18 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         exitif(&e, EQUAL);
         break;
       case OP_GETFIELD:
-        emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
         argument(&e, 6, a);          /* rsi = destination */
         argument(&e, 2, b);          /* rdx = receiver */
-        immediate(&e, 1, cast(uintptr_t, &p->k[c]));
-        call(&e, cast(uintptr_t, getfield), 1);
+        if (recursive && c < LUA_RECURSIVE_HINTS) {
+          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+          indexarg(&e, 1, c);
+          call(&e, cast(uintptr_t, readlocalfield), 1);
+        }
+        else {
+          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+          immediate(&e, 1, cast(uintptr_t, &p->k[c]));
+          call(&e, cast(uintptr_t, getfield), 1);
+        }
         break;
       case OP_LEN:
         loadstringlength(&e, b);

@@ -314,6 +314,7 @@ struct CallInfo {
   StackPointer top;  /* top for this function */
   struct CallInfo *previous, *next;  /* dynamic call link */
   union {
+    unsigned continuation;  /* reserved by a native self call */
     struct {  /* only for Lua functions */
       const Instruction *savedpc;
       volatile l_signalT trap;  /* function is tracing lines/counts */

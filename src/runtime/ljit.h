@@ -19,6 +19,22 @@ typedef struct LuaLoopFrame {
 typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);
 typedef unsigned (*LuaCallCode)(lua_State *L, StkId base, LClosure *closure);
 
+/* Nonparking recursion borrows unused CallInfo entries for continuations. */
+enum { LUA_RECURSIVE_HINTS = 4 };
+typedef struct LuaRecursiveFrame {
+  LClosure *closure;
+  CallInfo *cursor;
+  lua_State *thread;
+  int reserve;
+  Node *layout[LUA_RECURSIVE_HINTS];
+  lu_byte index[LUA_RECURSIVE_HINTS];
+} LuaRecursiveFrame;
+
+typedef unsigned (*LuaRecursiveCode)(lua_State *L, StkId base,
+                                     LuaRecursiveFrame *frame);
+LUAI_FUNC unsigned luaJ_runrecursive (uintptr_t code, lua_State *L,
+                                      StkId base, LClosure *closure);
+
 enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
 enum { LUA_LOOP_MAX_WORDS = 64 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
@@ -182,8 +198,7 @@ LUAI_FUNC int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site);
 
 /* If the kernel did not synchronize the executing carrier at publication,
 ** it needs its own context synchronization event after acquiring entry. */
-l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
-                                  lua_State *L, StkId base, LClosure *closure) {
+l_sinline void luaJ_synccall (const LuaLoopSite *site) {
 #if defined(__aarch64__) && defined(__linux__)
   if (!site->synced) __asm__ volatile ("isb" ::: "memory");
 #elif LUA_ARM_JIT
@@ -192,6 +207,12 @@ l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
 #else
   UNUSED(site);
 #endif
+}
+
+l_sinline unsigned luaJ_runcall (uintptr_t code, const LuaLoopSite *site,
+                                  lua_State *L, StkId base, LClosure *closure) {
+  lua_assert(site->flags != LUA_CALL_RECURSIVE);
+  luaJ_synccall(site);
   return cast(LuaCallCode, code)(L, base, closure);
 }
 
