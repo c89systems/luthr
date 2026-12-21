@@ -2186,24 +2186,32 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
   return result_count;
 }
 
+/* A constructor starts with absent keys. Store the complete tag word
+** without touching any payload, including recycled pointer bits. Only
+** positions in the immutable shape are addressable. */
+l_sinline uintptr_t emptyrecordtags (void) {
+  uintptr_t tags = LUA_RECORD_TAGS;
+  unsigned i;
+  for (i = 0; i < LUA_RECORD_MAX_FIELDS; i++)
+    tags |= luaH_recordtagbits(i, LUA_VABSTKEY);
+  return tags;
+}
+
 luaAT_entry(, Table *, luaH_newrecord,
             (lua_State *L, LuaRecordShape keys, int tasklocal),
             (L, keys, tasklocal)) {
-  unsigned i;
-  uintptr_t tags = LUA_RECORD_TAGS;
   Table *t = newtable(L, luaH_recordcount(keys) * sizeof(Value), tasklocal, 0);
   lua_assert(luaH_recordcount(keys) <= LUA_RECORD_MAX_FIELDS);
   t->node = cast(Node *, keys);
-  for (i = 0; i < luaH_recordcount(keys); i++)
-    tags |= luaH_recordtagbits(i, LUA_VABSTKEY);
-  t->arraydata = tags;
+  t->arraydata = emptyrecordtags();
   if (!luaC_tasklayout(L, t, luaH_recordobject(keys)))
     luaC_objbarrier(L, t, luaH_recordobject(keys));
   return t;
 }
 
-/* Initialize the complete scalar layout before publishing the record to a
-** Lua register. Its only GC edge is the immutable constructor shape. */
+/* Initialize the scalar layout before publishing the record to a Lua
+** register. NULL fields leave every key absent for later guarded stores.
+** The only initial GC edge is the immutable constructor shape. */
 Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
                           const TValue *fields, int shared) {
   unsigned count = luaH_recordcount(keys), i;
@@ -2224,30 +2232,33 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
   if (object == NULL) return NULL;
   table = gco2t(object);
   inittable(table, bytes, shared ? LUA_OBJECT_SHARED : cast(uintptr_t, L));
-  table->flags = 0;  /* populated without individual key stores */
   table->node = cast(Node *, keys);
-  values = luaH_inlinerecordvalues(table);
-  for (i = 0; i < count; ++i) {
-    const TValue *field = fields + i;
-    lu_byte tag = rawtt(field);
-    lua_assert(!iscollectable(field));
-    if (ttisnil(field)) tag = LUA_VABSTKEY;
-    else if (shared && ttisfloat(field) &&
-             val_(field).bits < LUA_RECORD_FLOAT_EMPTY) {
-      values[i] = val_(field);
-      tag = LUA_RECORD_FLOAT;
-    }
-    else {
-      uint64_t packed = shared ? luaH_packrecord(field) : LUA_RECORD_FROZEN;
-      if (packed != LUA_RECORD_FROZEN) {
-        values[i].bits = packed;
-        tag = LUA_RECORD_PACKED;
+  if (fields == NULL) table->arraydata = emptyrecordtags();
+  else {
+    table->flags = 0;  /* populated without individual key stores */
+    values = luaH_inlinerecordvalues(table);
+    for (i = 0; i < count; ++i) {
+      const TValue *field = fields + i;
+      lu_byte tag = rawtt(field);
+      lua_assert(!iscollectable(field));
+      if (ttisnil(field)) tag = LUA_VABSTKEY;
+      else if (shared && ttisfloat(field) &&
+               val_(field).bits < LUA_RECORD_FLOAT_EMPTY) {
+        values[i] = val_(field);
+        tag = LUA_RECORD_FLOAT;
       }
-      else values[i] = val_(field);
+      else {
+        uint64_t packed = shared ? luaH_packrecord(field) : LUA_RECORD_FROZEN;
+        if (packed != LUA_RECORD_FROZEN) {
+          values[i].bits = packed;
+          tag = LUA_RECORD_PACKED;
+        }
+        else values[i] = val_(field);
+      }
+      tags |= luaH_recordtagbits(i, tag);
     }
-    tags |= luaH_recordtagbits(i, tag);
+    table->arraydata = tags;
   }
-  table->arraydata = tags;
   if (!luaC_tasktable(table)) luaC_objbarrier(L, table, shape);
   return table;
 }

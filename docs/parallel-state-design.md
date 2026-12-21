@@ -541,6 +541,16 @@ and root index. The coroutine retains the root directory for shared
 tracing. A task closes its nursery before running cleanup that can reenter
 Lua. A later admission of the same coroutine starts with a new nursery.
 
+The first private allocation starts a 128 KiB interval. After an ordinary
+full nursery scan, the collector can trace all survivors again at the
+next allocation threshold. It does this when at most 256 KiB survives,
+or when less than 512 KiB survives and the scan reclaimed at least half
+the charged bytes. For a nonempty heap the next interval then allows
+512 KiB of new allocation. This gives temporary batches time to become
+unreachable and limits how long prior batches can remain in the older
+generation. Larger live sets retain the separate young collection budget.
+Root pressure can trigger an earlier scan.
+
 Private collection and task completion advance the shared collector so
 weak references and finalizers can progress even with little shared
 allocation. Each scheduler slot accumulates a charge for private turnover.
@@ -691,9 +701,12 @@ values in higher registers. It stops at other uses of the table register,
 loops, unconditional jumps and returns.
 
 Tables from that site share immutable field names and store their own
-values inline. Predicted fields start absent, so a skipped assignment
-does not add a key to iteration or suppress a metamethod. A direct store
-checks ownership and the live field name at its predicted position.
+values inline. A single tag word marks all predicted fields absent
+without reading or clearing recycled payloads. A skipped assignment
+therefore leaves the key out of iteration and permits a metamethod on a
+miss. Compiled constructors pass the field name and predicted position
+together in one operand. Each store checks ownership and the live field
+name at that position.
 If the receiver changes, ordinary Lua assignment handles the miss.
 Adding a key outside the layout can convert the same table to dictionary
 storage. The hints are rebuilt when loading bytecode and do not change

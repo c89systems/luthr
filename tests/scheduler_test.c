@@ -4226,6 +4226,39 @@ static void nursery_edges(struct fixture *f, int generational) {
   finish(f);
 }
 
+/* Sample actual charged bytes while a batch and its predecessor's
+ * retained records are live. Do not rely on allocator RSS or timings. */
+static int nursery_charge(lua_State *L) {
+  require(L->task_owner != NULL && luaC_hastaskheap(L));
+  lua_pushinteger(L, (lua_Integer)L->task_owner->heap.nursery_bytes);
+  return 1;
+}
+
+static void nursery_turnover(struct fixture *f, int generational) {
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  managed(f->main, "nursery_charge", nursery_charge);
+  submit(f, 0,
+         "local keep,peak={},0 "
+         "for batch=1,32 do "
+         "  local rows={} "
+         "  for i=1,1600 do rows[i]={id=i,batch=batch} end "
+         "  keep[batch]=rows[batch] "
+         "  if batch>1 then keep[batch-1].next=rows[batch] end "
+         "  local bytes=nursery_charge() "
+         "  if bytes>peak then peak=bytes end "
+         "  assert(rows[1600].batch==batch) "
+         "end "
+         "for i=1,31 do "
+         "  assert(keep[i].id==i and keep[i].next==keep[i+1]) "
+         "end "
+         "return peak",
+         0);
+  lua_Integer peak = collect(f, 0, LUA_OK);
+  require(peak > 0 && peak < 1024 * 1024);
+  finish(f);
+}
+
 static void nursery_survivors(struct fixture *f, int generational) {
   int status, results;
   init(f, 2);
@@ -5071,6 +5104,10 @@ int main(int argc, char **argv) {
     nursery_edges(f, 0);
   else if (strcmp(argv[1], "nursery_edges_generational") == 0)
     nursery_edges(f, 1);
+  else if (strcmp(argv[1], "nursery_turnover_incremental") == 0)
+    nursery_turnover(f, 0);
+  else if (strcmp(argv[1], "nursery_turnover_generational") == 0)
+    nursery_turnover(f, 1);
   else if (strcmp(argv[1], "nursery_survivors_incremental") == 0)
     nursery_survivors(f, 0);
   else if (strcmp(argv[1], "nursery_survivors_generational") == 0)

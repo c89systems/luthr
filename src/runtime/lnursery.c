@@ -1473,8 +1473,17 @@ void luaC_taskstep (lua_State *L) {
   else tracenursery(L, NULL, scan);
   live = sweepnursery(L, &L->task_objects, scan);
   if (luaC_hastaskheap(L)) {
+    /* When the survivors fit in half a young interval, or the full
+    ** trace reclaimed at least half the heap and the survivors fit in
+    ** one interval, retracing them is cheap. Spend that interval once
+    ** instead of promoting short-lived batches at each smaller step.
+    ** The strict young_bytes < minor_budget test makes the next byte
+    ** threshold a full trace. Root pressure can still interrupt early. */
+    int retrace = scan == NURSERY_TASK_FULL && live < TASK_YOUNG_BYTES &&
+                  (live <= TASK_YOUNG_BYTES / 2 || live <= heap->nursery_bytes / 2);
     if (scan == NURSERY_TASK_YOUNG)
       heap->minor_budget -= cast_uint(young_bytes);
+    else if (retrace) heap->minor_budget = TASK_YOUNG_BYTES;
     else
       heap->minor_budget = cast_uint(live > TASK_NURSERY_BYTES
         ? live : TASK_NURSERY_BYTES);
@@ -1488,6 +1497,7 @@ void luaC_taskstep (lua_State *L) {
           heap->nursery_limit = TASK_MATURE_BYTES;
       }
     }
+    else if (retrace) heap->nursery_limit = live + TASK_YOUNG_BYTES;
     else {
       heap->nursery_limit = TASK_NURSERY_START +
         (live < TASK_NURSERY_START / 2 ? live * 2 : live);

@@ -1500,9 +1500,10 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           pc++;  /* EXTRAARG */
         }
         else {
-          emit(&e, 0x4c, 0x89, 0xee);  /* rsi = base */
-          indexarg(&e, 2, ins);
-          indexarg(&e, 1, cast_uint(luaV_recordfield(p, cast_int(pc))));
+          argument(&e, 6, a);
+          immediate(&e, 2, recordoperand(p, cast_int(pc)));
+          if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, p->k + c));
+          else argument(&e, 1, c);
           budgetcall(&e, cast(uintptr_t, storelocalfield), 1);
         }
         /* A nursery poll requested by a committed operation must resume

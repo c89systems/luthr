@@ -42,21 +42,32 @@ static unsigned popself (lua_State *L, StkId base, StkId root, StkId result) {
 /* Use existing task pages or, outside tasks, the ordinary allocation
 ** cache. Refills and shape retention failures resume at NEWTABLE. */
 static int newlocalrecord (lua_State *L, StkId dst, LuaRecordShape keys) {
-  static const TValue empty[LUA_RECORD_MAX_FIELDS] = {0};
   Table *table;
   if (luaW_iscollector(L)) return 0;
-  table = luaH_trynewrecord(L, keys, empty, 0);
+  table = luaH_trynewrecord(L, keys, NULL, 0);
   if (!table) return 0;
   sethvalue2s(L, dst, table);
   return 1;
 }
 
-static int storelocalfield (lua_State *L, StkId base, Instruction ins,
-                            unsigned field) {
-  TValue *receiver = s2v(base + GETARG_A(ins));
-  TValue *k = ci_func(L->ci)->p->k;
-  TValue *value = TESTARG_k(ins) ? k + GETARG_C(ins) : s2v(base + GETARG_C(ins));
-  return ttistable(receiver) &&
-         luaH_trysetrecord(L, hvalue(receiver), tsvalue(k + GETARG_B(ins)),
-                           field, value);
+/* The prototype keeps this interned key alive. Pack its predicted slot
+** into the alignment bits so even A32 can pass the whole store in four
+** registers. The live table must still confirm the key at that slot. */
+enum { RECORD_SLOT_MASK = LUA_RECORD_MAX_FIELDS - 1 };
+_Static_assert(LUA_RECORD_MAX_FIELDS == 4 && _Alignof(TString) >= 4,
+               "two low bits available in a record name");
+
+static uintptr_t recordoperand (const Proto *p, int pc) {
+  unsigned field = cast_uint(luaV_recordfield(p, pc));
+  TString *key = tsvalue(p->k + GETARG_B(p->code[pc]));
+  lua_assert(field <= RECORD_SLOT_MASK);
+  return cast(uintptr_t, key) | field;
+}
+
+static int storelocalfield (lua_State *L, TValue *receiver, uintptr_t operand,
+                            TValue *value) {
+  TString *key = cast(TString *, operand & ~cast(uintptr_t, RECORD_SLOT_MASK));
+  if (!ttistable(receiver)) return 0;
+  return luaH_trysetrecord(L, hvalue(receiver), key, operand & RECORD_SLOT_MASK,
+                           value);
 }

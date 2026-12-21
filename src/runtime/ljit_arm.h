@@ -220,9 +220,11 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           pc++;  /* EXTRAARG */
         }
         else {
-          move(&e, 1, BASE);
-          immediate(&e, 2, ins);
-          immediate(&e, 3, cast_uint(luaV_recordfield(p, cast_int(pc))));
+          unsigned c = GETARG_C(ins);
+          addoffset(&e, 1, BASE, slot(a));
+          immediate(&e, 2, recordoperand(p, cast_int(pc)));
+          if (TESTARG_k(ins)) immediate(&e, 3, cast(uintptr_t, p->k + c));
+          else addoffset(&e, 3, BASE, slot(c));
           call(&e, cast(uintptr_t, storelocalfield));
         }
         budget(&e, 0);
