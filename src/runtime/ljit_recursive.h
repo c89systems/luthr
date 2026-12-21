@@ -42,9 +42,42 @@ static unsigned childbytes (const Proto *p, unsigned a) {
 ** resume labels while lowering. The last label needs no comparison and
 ** a single call site needs no dispatch load at all. */
 typedef struct SelfCalls {
-  unsigned count;
+  unsigned count, entry, resume;
   lu_byte pc[LUA_NATIVE_CALL_WORDS];
 } SelfCalls;
+
+/* A self call or return checks the budget before consuming its own tick.
+** Reserve that tick and the longest path up to the next such check. The
+** shared return stub must cover every possible continuation. The verifier
+** admits only forward branches, so one reverse pass suffices. */
+static JIT_ANALYSIS void selfbudgets (const Proto *p, SelfCalls *calls) {
+  unsigned cost[LUA_NATIVE_CALL_WORDS + 1] = {0};
+  int pc;
+  for (pc = p->sizecode - 1; pc >= 0; --pc) {
+    Instruction ins = p->code[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned next = cost[pc + 1];
+    if (op == OP_CALL) {
+      if (next > calls->resume) calls->resume = next;
+      continue;
+    }
+    if (op == OP_RETURN1 || op == OP_RETURN0) continue;
+    if (testTMode(op)) {
+      unsigned taken = cost[pc + 2 + GETARG_sJ(p->code[pc + 1])];
+      next = cost[pc + 2];
+      if (taken > next) next = taken;
+    }
+    else if (op == OP_JMP) next = cost[pc + 1 + GETARG_sJ(ins)];
+    else if (op == OP_LFALSESKIP) next = cost[pc + 2];
+    else if (op == OP_EXTRAARG || testMMMode(op)) {
+      cost[pc] = next;  /* consumed by its predecessor without a tick */
+      continue;
+    }
+    cost[pc] = next + 1;
+  }
+  calls->entry = cost[0] + 1;
+  calls->resume++;
+}
 
 /* A native read missed its private layout guard. Remember only the slot,
 ** never the tag or payload. No hint outlives the nonparking activation. */

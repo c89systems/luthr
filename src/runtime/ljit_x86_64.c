@@ -1438,8 +1438,8 @@ static unsigned char *tracingmiss (Emitter *e) {
 
 /* The cursor describes only reserved CallInfo entries. Leave it and the
 ** caller's stack untouched until every guard on this edge succeeds. */
-static CODEGEN void checkself (Emitter *e, const Proto *p) {
-  checkbudget(e, cast_uint(p->sizecode) + 1);
+static CODEGEN void checkself (Emitter *e, unsigned ticks) {
+  checkbudget(e, ticks);
   checkhooks(e);
   testtracing(e);
   exitif(e, NOT_EQUAL);
@@ -1450,8 +1450,9 @@ static CODEGEN void checkself (Emitter *e, const Proto *p) {
   emit(e, 0x49, 0x8b, 0x44, 0x24, offsetof(LuaRecursiveFrame, cursor));
 }
 
-static CODEGEN void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc) {
-  checkself(e, p);
+static CODEGEN void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc,
+                              unsigned ticks) {
+  checkself(e, ticks);
   comparetag(e, a, ctb(LUA_VLCL));
   exitif(e, NOT_EQUAL);
   emit(e, 0x49, 0x8b, 0x4c, 0x24, offsetof(LuaRecursiveFrame, closure));
@@ -1476,8 +1477,8 @@ static CODEGEN void pushself (Emitter *e, const Proto *p, unsigned a, unsigned p
 
 /* rsi points at the live result. Copy only the TValue, preserving the
 ** stack slot's close-list delta. The root returns through the VM. */
-static CODEGEN void popself (Emitter *e, const Proto *p, unsigned calls) {
-  checkself(e, p);
+static CODEGEN void popself (Emitter *e, unsigned ticks, unsigned calls) {
+  checkself(e, ticks);
   emit(e, 0x49, 0x39, 0x86);  /* cmp [r14 + ci], rax */
   word(e, offsetof(lua_State, ci));
   exitif(e, EQUAL);
@@ -1724,6 +1725,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   emit(&e, 0x49, 0x89, 0xf5);  /* r13 = base */
   emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure or recursive frame */
   loadbudget(&e);
+  if (recursive) selfbudgets(p, &calls);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
     OpCode op = GET_OPCODE(ins);
@@ -1786,7 +1788,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_CALL:
         if (recursive) {
           calls.pc[calls.count++] = cast_byte(pc);
-          pushself(&e, p, a, pc);
+          pushself(&e, p, a, pc, calls.entry);
           jumps[njumps++] = (NativeJump){branch(&e, 0), 0};
           continue;
         }
@@ -1872,7 +1874,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   if (recursive) {
     unsigned i;
     labels[LUA_NATIVE_CALL_WORDS] = e.next;
-    popself(&e, p, calls.count);
+    popself(&e, calls.resume, calls.count);
     for (i = 0; i < calls.count; i++) {
       unsigned char *next = NULL;
       pc = calls.pc[i];

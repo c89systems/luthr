@@ -783,14 +783,21 @@ integer slot is still empty and the sequence has not changed. A failed
 check resumes at `GETUPVAL` with its destination untouched.
 
 Generated code checks the poll budget, hooks, task stops and collector
-tracing on each recursive call and return. A call also checks closure
-identity, available Lua stack space and the next unused `CallInfo` before
-saving the continuation offset and advancing the frame cursor. It
-initializes temporary registers in the new frame. A child return copies
-the payload and tag into the caller's function slot. With one call site
-it branches directly to the continuation. With several, it selects among
-the compiled return sites using the saved offset. The outermost return
-goes through the VM.
+tracing on each recursive call and return. The compiler walks the forward
+branches in reverse order to bound the number of instructions until the
+next checked call or return. A call reserves its own tick and the longest
+entry path. The shared return code reserves its tick and the longest
+continuation across all call sites. Only executed instructions consume
+ticks. If the bound does not fit, the VM resumes at the uncharged call
+or return and polls at the normal instruction boundary.
+
+A call also checks closure identity, available Lua stack space and the
+next unused `CallInfo` before saving the continuation offset and advancing
+the frame cursor. It initializes temporary registers in the new frame.
+A child return copies the payload and tag into the caller's function slot.
+With one call site it branches directly to the continuation. With several,
+it selects among the compiled return sites using the saved offset. The
+outermost return goes through the VM.
 
 The VM sees the outer frame while these nonparking operations run. If
 stack growth, a poll or a failed guard requires the interpreter inside

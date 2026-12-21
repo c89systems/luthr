@@ -167,8 +167,8 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
 
 /* Call and return share the same admission checks. Keep the return
 ** operand in x3/r3. On success x0/r0 holds the reserved frame cursor. */
-static void checkself (Emitter *e, const Proto *p) {
-  compare(e, BUDGET, cast_uint(p->sizecode) + 1);
+static void checkself (Emitter *e, unsigned ticks) {
+  compare(e, BUDGET, ticks);
   branch(e, LS, EXIT_LABEL);
   checkhooks(e);
   testtracing(e, 0);
@@ -188,8 +188,9 @@ static void checkself (Emitter *e, const Proto *p) {
 }
 
 /* A side exit before the commit leaves the original CALL untouched. */
-static void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc) {
-  checkself(e, p);
+static void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc,
+                      unsigned ticks) {
+  checkself(e, ticks);
   guardtag(e, a, ctb(LUA_VLCL));
 #if defined(__aarch64__)
   loadvalue(e, 1, a);
@@ -232,8 +233,8 @@ static void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc) {
 
 /* The root returns through the interpreter. A child copies only its
 ** value and tag to base[-1] and dispatches its saved bytecode offset. */
-static void popself (Emitter *e, const Proto *p, unsigned calls) {
-  checkself(e, p);
+static void popself (Emitter *e, unsigned ticks, unsigned calls) {
+  checkself(e, ticks);
 #if defined(__aarch64__)
   _Static_assert(sizeof(StackValue) == 16 && offsetof(TValue, tt_) == 8,
                  "return slot offsets");
@@ -275,6 +276,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
   callbackframe(&e);
   budget(&e, 0);
+  if (recursive) selfbudgets(p, &calls);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
     unsigned a = GETARG_A(ins), b = getarg(ins, POS_B, SIZE_B);
@@ -372,7 +374,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_CALL:
         if (recursive) {
           calls.pc[calls.count++] = cast_byte(pc);
-          pushself(&e, p, a, pc);
+          pushself(&e, p, a, pc, calls.entry);
           continue;
         }
         checkhooks(&e);
@@ -393,7 +395,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   if (recursive) {
     unsigned i;
     e.labels[LUA_NATIVE_CALL_WORDS] = e.count;
-    popself(&e, p, calls.count);
+    popself(&e, calls.resume, calls.count);
     for (i = 0; i < calls.count; i++) {
       unsigned next = 0;
       pc = calls.pc[i];
