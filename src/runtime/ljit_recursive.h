@@ -65,10 +65,12 @@ static int readlocalfield (LuaRecursiveFrame *frame, TValue *dst,
 
 /* Use existing task pages or, outside tasks, the ordinary allocation
 ** cache. Refills and shape retention failures resume at NEWTABLE. */
-static int newlocalrecord (lua_State *L, StkId dst, LuaRecordShape keys) {
+static int newlocalrecord (LuaRecursiveFrame *frame, StkId dst, LuaRecordShape keys) {
+  lua_State *L = frame->thread;
   Table *table;
-  if (luaW_iscollector(L)) return 0;
-  table = luaH_trynewrecord(L, keys, NULL, 0);
+  /* Collector ownership is stable until we return to the VM. */
+  if (!frame->retained && luaW_iscollector(L)) return 0;
+  table = luaH_tryemptyrecord(L, keys, &frame->retained);
   if (!table) return 0;
   sethvalue2s(L, dst, table);
   return 1;
@@ -94,4 +96,60 @@ static int storelocalfield (lua_State *L, TValue *receiver, uintptr_t operand,
   if (!ttistable(receiver)) return 0;
   return luaH_trysetrecord(L, hvalue(receiver), key, operand & RECORD_SLOT_MASK,
                            value);
+}
+
+/* Only forward branches can reach a store. A constructor is sufficient
+** when no earlier branch can skip it and no later instruction can replace
+** its register. A self call uses every slot above its function slot. */
+static int freshrecord (const Proto *p, int store) {
+  Instruction ins = p->code[store];
+  int reg = GETARG_A(ins), origin = -1, skip = 0, pc;
+  for (pc = 0; pc < store; pc++) {
+    Instruction i = p->code[pc];
+    OpCode op = GET_OPCODE(i);
+    if (op == OP_JMP || op == OP_LFALSESKIP) {
+      int target = op == OP_JMP ? pc + 1 + GETARG_sJ(i) : pc + 2;
+      if (target > skip) skip = target;
+    }
+    if (testAMode(op)) {
+      int a = GETARG_A(i);
+      if (a == reg)
+        origin = op == OP_NEWTABLE && pc >= skip ? pc : -1;
+      else if (a < reg && (op == OP_CALL ||
+               (op == OP_LOADNIL && a + GETARG_B(i) >= reg)))
+        origin = -1;
+    }
+  }
+  if (origin >= 0) {
+    LuaRecordShape keys = luaF_recordsite(p, origin)->keys;
+    unsigned slot = cast_uint(luaV_recordfield(p, store));
+    return slot < luaH_recordcount(keys) &&
+           luaH_recordname(keys, slot) == tsvalue(p->k + GETARG_B(ins));
+  }
+  return 0;
+}
+
+/* Within a nonparking activation a newly allocated receiver cannot age,
+** gain a metatable or change layout. A young task-to-task edge needs the
+** outgoing-edge bit, but no remembered set entry. Active nursery scans
+** and external referents still go through the full barrier. */
+static int initlocalfield (lua_State *L, TValue *receiver, uintptr_t operand,
+                           TValue *value) {
+  Table *table = hvalue(receiver);
+  unsigned slot = operand & RECORD_SLOT_MASK;
+  lua_assert(luaA_localtable(L, table) && !table->metatable);
+  lua_assert(luaH_recordname(luaH_recordshape(table->node), slot) ==
+             cast(TString *, operand & ~cast(uintptr_t, RECORD_SLOT_MASK)));
+  if (luaC_tracing(L) || ttisnil(value) ||
+      (iscollectable(value) &&
+       (!ttistable(value) || !luaC_tryyounglink(L, table, hvalue(value)))))
+    return storelocalfield(L, receiver, operand, value);
+  luaO_storevalue(luaH_inlinerecordvalues(table) + slot, val_(value));
+  luaH_setrecordtag(&table->arraydata, slot, rawtt(value));
+  return 1;
+}
+
+static uintptr_t recordstore (const Proto *p, int pc) {
+  return freshrecord(p, pc) ? cast(uintptr_t, initlocalfield)
+                            : cast(uintptr_t, storelocalfield);
 }

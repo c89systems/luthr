@@ -220,7 +220,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       }
       case OP_NEWTABLE: case OP_SETFIELD:
         budget(&e, 1);
-        move(&e, 0, THREAD);
+        move(&e, 0, GET_OPCODE(ins) == OP_NEWTABLE ? CLOSURE : THREAD);
         if (GET_OPCODE(ins) == OP_NEWTABLE) {
           addoffset(&e, 1, BASE, slot(a));
           immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
@@ -233,7 +233,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           immediate(&e, 2, recordoperand(p, cast_int(pc)));
           if (TESTARG_k(ins)) immediate(&e, 3, cast(uintptr_t, p->k + c));
           else addoffset(&e, 3, BASE, slot(c));
-          call(&e, cast(uintptr_t, storelocalfield));
+          call(&e, recordstore(p, cast_int(pc)));
         }
         budget(&e, 0);
         compare(&e, 0, 0);

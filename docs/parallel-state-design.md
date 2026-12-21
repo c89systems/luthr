@@ -795,13 +795,27 @@ Empty fields still check for a metatable. Shared tables and ordinary
 hash tables use the general lookup path.
 
 Constructors draw from open task pages or the ordinary allocation cache
-outside tasks. The allocator retains the layout and initializes absent
-fields before exposing the table. Stores check ownership, key position
-and the live layout and use the normal write barrier. A refill falls
-back at the constructor. A nursery poll after a successful operation
-resumes at the following instruction. These bodies require Lua stack
-space and cannot run as replayable metamethods. If executable memory is
-unavailable the VM interprets the original bytecode on every target.
+outside tasks. The allocator marks every field absent before exposing
+the table. The native activation remembers the last layout retained by
+the task's root directory. Reuse requires an open nursery and ends when
+execution returns to the VM.
+
+The compiler can resolve a field store when every path to it allocates
+the same record in the receiver register and no intervening instruction
+can replace that register. It checks the key and slot against the
+constructor layout. A recursive call can overwrite its function slot
+and all higher registers. Unproven stores check the live receiver and
+layout at execution time.
+
+Until the next safepoint the new record cannot age. A link to another
+table in the same task heap marks the record as containing references.
+It needs no remembered-set entry. Active nursery scans, external
+references, nil stores and collector tracing use the general store path.
+A refill falls back at the constructor. A nursery poll after a successful
+operation resumes at the following instruction. These bodies require Lua
+stack space and cannot run as replayable metamethods. If executable
+memory is unavailable the VM interprets the original bytecode on every
+target.
 
 ### Shared reads in loops
 

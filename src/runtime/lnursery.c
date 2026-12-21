@@ -701,8 +701,7 @@ int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
                      GCObject *value) {
   /* Set the edge flag before visiting a possible self-reference. Visiting
   ** can add another bit to this same nursery header. */
-  if (value->tt != LUA_VSHRSTR && !(state & NURSERY_TASK_EDGES))
-    luaC_settablestate(table, state | NURSERY_TASK_EDGES);
+  if (value->tt != LUA_VSHRSTR) luaC_notetaskedges(table, state);
   if (luaC_taskobject(value)) {
     if (l_unlikely(L->task_mark_scan != 0))
       visitnursery(L, value, &L->task_owner->heap.trace.gray,
@@ -721,8 +720,7 @@ void luaC_linktasktablerun (lua_State *L, Table *parent,
   LuaTaskPageBits *bits = luaMP_taskbits(run->page);
   lua_assert(luaC_tasktablestate(parent, state));
   lua_assert(luaMP_taskprivate(run->page) && luaMP_rowowner(run->page) == L);
-  if (!(state & NURSERY_TASK_EDGES))
-    luaC_settablestate(parent, state | NURSERY_TASK_EDGES);
+  luaC_notetaskedges(parent, state);
   if (l_unlikely(L->task_mark_scan != 0))
     luaMP_setrange(bits->live, run->first, run->count);
   else if (tasktableold(parent, state))

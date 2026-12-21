@@ -26,6 +26,7 @@ typedef struct LuaRecursiveFrame {
   CallInfo *cursor;
   lua_State *thread;
   int reserve;
+  LuaRecordShape retained;  /* layout rooted in this task nursery */
   Node *layout[LUA_RECURSIVE_HINTS];
   lu_byte index[LUA_RECURSIVE_HINTS];
 } LuaRecursiveFrame;

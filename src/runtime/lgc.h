@@ -523,6 +523,22 @@ enum {
 
 #define luaC_settablestate(t,v) __atomic_store_n(&(t)->gcstate, (v), __ATOMIC_RELEASE)
 
+l_sinline void luaC_notetaskedges (Table *table, uint64_t state) {
+  if (!(state & NURSERY_TASK_EDGES))
+    luaC_settablestate(table, state | NURSERY_TASK_EDGES);
+}
+
+/* Only for an owner allocated since the last safepoint. It cannot be
+** old, so a link inside the same task heap needs no remembered entry.
+** During a nursery scan the regular barrier must also visit the target. */
+l_sinline int luaC_tryyounglink (lua_State *L, Table *owner, Table *target) {
+  uint64_t state = luaC_tablestate(owner);
+  if (L->task_mark_scan || !luaC_tasktablestate(owner, state) ||
+      !luaC_tasktable(target)) return 0;
+  luaC_notetaskedges(owner, state);
+  return 1;
+}
+
 LUAI_FUNC int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value);
 /* Record an edge from a proven private table without having to seal its heap. */
 LUAI_FUNC int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,

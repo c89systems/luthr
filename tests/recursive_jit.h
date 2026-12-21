@@ -5,10 +5,10 @@
 typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
-  unsigned completed, nested_exit, cached;
+  unsigned completed, nested_exit, cached, retained;
 } RecursiveProbe;
 
-static RecursiveProbe recursion[2];
+static RecursiveProbe recursion[3];
 
 /* With a single worker, interpose only at entry. More ticks than the entire
  * forward body and a return in the original frame prove that the generated
@@ -17,12 +17,17 @@ static unsigned probe_recursive(lua_State *L, StkId base,
                                 LuaRecursiveFrame *frame) {
   LClosure *closure = frame->closure;
   LuaLoopSite *site = closure->p->loops;
-  RecursiveProbe *probe = site == recursion[0].site ? recursion : recursion + 1;
+  RecursiveProbe *probe = recursion;
+  while (probe < recursion + 3 && probe->site != site)
+    probe++;
+  require(probe < recursion + 3);
   CallInfo *root = L->ci;
   unsigned ticks = L->poll_remaining;
   unsigned pc = ((LuaRecursiveCode)probe->code)(L, base, frame);
   require(pc < site->words && ticks >= L->poll_remaining);
   require(root == L->ci);
+  if (frame->retained)
+    probe->retained++;
   if (frame->layout[0] && frame->layout[1])
     probe->cached++;
   if (root != frame->cursor)
@@ -49,7 +54,17 @@ static void check_recursive(lua_State *L, int denied) {
                        " if not row.link then return row.number end "
                        " return row.number+fold(row.link) end "
                        "for i=1,100 do assert(fold(build(8))==36) end "
-                       "return build,fold,function() "
+                       "local function wrap(n, payload) "
+                       " local link={number=n, payload=payload} "
+                       " local row={head=link} "
+                       " if n>0 then row.more=wrap(n-1,payload) end "
+                       " return row end "
+                       "for i=1,100 do assert(wrap(5,nil).head.number==5) end "
+                       "return build,fold,wrap,function() "
+                       " local chain "
+                       " for i=1,100 do chain=wrap(12,fold) end "
+                       " local empty=wrap(2,nil) "
+                       " assert(rawget(empty.more.head,'payload')==nil) "
                        " local mixed={number=1} "
                        " for i=2,24 do "
                        "   if i%2==0 then mixed={link=mixed,number=i} "
@@ -71,6 +86,12 @@ static void check_recursive(lua_State *L, int denied) {
                        "   if i==1 then held=t end "
                        " end "
                        " collectgarbage('collect') "
+                       " for i=12,0,-1 do "
+                       "   assert(chain.head.number==i) "
+                       "   assert(chain.head.payload==fold) "
+                       "   chain=chain.more "
+                       " end "
+                       " assert(chain==nil) "
                        " assert(fold(held)==190) "
                        " assert(held.kind=='row' and held.active==false) "
                        " held.extra=held.link "
@@ -78,7 +99,7 @@ static void check_recursive(lua_State *L, int denied) {
                        " local deep=build(512) "
                        " assert(fold(deep)==131328) "
                        " return held end") == LUA_OK);
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     const LClosure *f = lua_topointer(L, i + 1);
     LuaLoopSite *site = f->p->loops;
     require(site && site->flags == LUA_CALL_RECURSIVE);
@@ -92,7 +113,7 @@ static void check_recursive(lua_State *L, int denied) {
   }
   require(luaSC_init(L, &scheduler, &config) == 0);
   lua_State *child = lua_newthread(L);
-  lua_pushvalue(L, 3);
+  lua_pushvalue(L, 4);
   lua_xmove(L, child, 1);
   require(luaSC_submit(&scheduler, &task, child, 0) == 0);
   lua_pop(L, 1);
@@ -101,16 +122,19 @@ static void check_recursive(lua_State *L, int denied) {
   require(status == LUA_OK && results == 1);
   require(luaSC_destroy(L, &scheduler) == 0);
   if (!denied) {
+    require(recursion[0].retained > 0);
     require(recursion[1].cached > 0);
-    for (int i = 0; i < 2; ++i) {
+    require(recursion[2].retained > 0);
+    for (int i = 0; i < 3; ++i) {
       recursion[i].site->entry = recursion[i].code;
       require(recursion[i].completed > 0);
-      require(recursion[i].nested_exit > 0);
+      if (i < 2)
+        require(recursion[i].nested_exit > 0);
     }
   }
   lua_gc(L, LUA_GCCOLLECT);
   lua_pushvalue(L, 2);
-  lua_pushvalue(L, 4);
+  lua_pushvalue(L, 5);
   require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 190);
   lua_settop(L, 0);
   /* Two continuations with live values across the second call. Rebinding

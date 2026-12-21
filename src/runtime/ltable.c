@@ -2209,23 +2209,21 @@ luaAT_entry(, Table *, luaH_newrecord,
   return t;
 }
 
-/* Initialize the scalar layout before publishing the record to a Lua
-** register. NULL fields leave every key absent for later guarded stores.
-** The only initial GC edge is the immutable constructor shape. */
-Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
-                          const TValue *fields, int shared) {
-  unsigned count = luaH_recordcount(keys), i;
-  size_t bytes = count * sizeof(Value);
+/* Both cached constructors install a complete layout before publishing
+** the table. A task may reuse its layout root until the next safepoint. */
+l_sinline Table *tryrecord (lua_State *L, LuaRecordShape keys, int shared,
+                            LuaRecordShape *retained) {
+  size_t bytes = luaH_recordcount(keys) * sizeof(Value);
   size_t size = sizeof(Table) + bytes;
-  uintptr_t tags = LUA_RECORD_TAGS;
   GCObject *shape = luaH_recordobject(keys);
   GCObject *object;
   Table *table;
-  Value *values;
   if (!shared && L->task_owner != NULL) {
-    if (L->task_nursery != LUA_NURSERY_OPEN || !luaC_hastaskheap(L) ||
-        !luaC_trytasklayout(L, shape))
-      return NULL;
+    if (L->task_nursery != LUA_NURSERY_OPEN || !luaC_hastaskheap(L)) return NULL;
+    if (retained == NULL || *retained != keys) {
+      if (!luaC_trytasklayout(L, shape)) return NULL;
+      if (retained != NULL) *retained = keys;
+    }
     object = luaC_trytasktable(L, size, 0);
   }
   else object = luaC_trycachedtable(L, size);
@@ -2233,33 +2231,50 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
   table = gco2t(object);
   inittable(table, bytes, shared ? LUA_OBJECT_SHARED : cast(uintptr_t, L));
   table->node = cast(Node *, keys);
-  if (fields == NULL) table->arraydata = emptyrecordtags();
-  else {
-    table->flags = 0;  /* populated without individual key stores */
-    values = luaH_inlinerecordvalues(table);
-    for (i = 0; i < count; ++i) {
-      const TValue *field = fields + i;
-      lu_byte tag = rawtt(field);
-      lua_assert(!iscollectable(field));
-      if (ttisnil(field)) tag = LUA_VABSTKEY;
-      else if (shared && ttisfloat(field) &&
-               val_(field).bits < LUA_RECORD_FLOAT_EMPTY) {
-        values[i] = val_(field);
-        tag = LUA_RECORD_FLOAT;
-      }
-      else {
-        uint64_t packed = shared ? luaH_packrecord(field) : LUA_RECORD_FROZEN;
-        if (packed != LUA_RECORD_FROZEN) {
-          values[i].bits = packed;
-          tag = LUA_RECORD_PACKED;
-        }
-        else values[i] = val_(field);
-      }
-      tags |= luaH_recordtagbits(i, tag);
-    }
-    table->arraydata = tags;
+  table->flags = 0;  /* allow constructor stores without individual invalidation */
+  return table;
+}
+
+Table *luaH_tryemptyrecord (lua_State *L, LuaRecordShape keys,
+                            LuaRecordShape *retained) {
+  Table *table = tryrecord(L, keys, 0, retained);
+  if (table != NULL) {
+    table->arraydata = emptyrecordtags();
+    if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
   }
-  if (!luaC_tasktable(table)) luaC_objbarrier(L, table, shape);
+  return table;
+}
+
+Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
+                          const TValue *fields, int shared) {
+  Table *table = tryrecord(L, keys, shared, NULL);
+  unsigned count = luaH_recordcount(keys), i;
+  uintptr_t tags = LUA_RECORD_TAGS;
+  Value *values;
+  if (table == NULL) return NULL;
+  values = luaH_inlinerecordvalues(table);
+  for (i = 0; i < count; ++i) {
+    const TValue *field = fields + i;
+    lu_byte tag = rawtt(field);
+    lua_assert(!iscollectable(field));
+    if (ttisnil(field)) tag = LUA_VABSTKEY;
+    else if (shared && ttisfloat(field) &&
+             val_(field).bits < LUA_RECORD_FLOAT_EMPTY) {
+      values[i] = val_(field);
+      tag = LUA_RECORD_FLOAT;
+    }
+    else {
+      uint64_t packed = shared ? luaH_packrecord(field) : LUA_RECORD_FROZEN;
+      if (packed != LUA_RECORD_FROZEN) {
+        values[i].bits = packed;
+        tag = LUA_RECORD_PACKED;
+      }
+      else values[i] = val_(field);
+    }
+    tags |= luaH_recordtagbits(i, tag);
+  }
+  table->arraydata = tags;
+  if (!luaC_tasktable(table)) luaC_objbarrier(L, table, luaH_recordobject(keys));
   return table;
 }
 

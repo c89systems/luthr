@@ -1237,6 +1237,7 @@ LUAI_FUNC void luaH_planfields (TString *const *, uint16_t *, unsigned);
 LUAI_FUNC Table *luaH_newfields (lua_State *, TString *const *,
                                  const uint16_t *, const TValue *, unsigned);
 LUAI_FUNC Table *luaH_newrecord (lua_State *, LuaRecordShape, int);
+LUAI_FUNC Table *luaH_tryemptyrecord (lua_State *, LuaRecordShape, LuaRecordShape *);
 LUAI_FUNC Table *luaH_trynewrecord (lua_State *, LuaRecordShape, const TValue *, int);
 /* Keep the array and hash in one allocation when the complete layout
 ** fits both a compact size class and the byte-sized payload length. */

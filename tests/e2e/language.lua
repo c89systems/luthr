@@ -92,6 +92,45 @@ do
   equal(resume(8), 16)
   equal(coroutine.status(thread), 'dead')
 
+  -- A suspended constructor can acquire a metatable before its child
+  -- returns. Resume both remaining stores through the live __newindex.
+  local function build(n, source)
+    local row = {number=n}
+    if n > 0 then row.child = build(n-1, source) end
+    row.payload = source.value
+    return row
+  end
+  local source = {value=42}
+  for _ = 1, 100 do equal(build(3, source).child.payload, 42) end
+  source.value = nil
+  setmetatable(source, {__index = function(t, key)
+    rawset(t, key, coroutine.yield(key))
+    return t[key]
+  end})
+  thread = coroutine.create(build)
+  equal(resume(3, source), 'value')
+  local parent
+  for i = 1, 16 do
+    local frame = debug.getinfo(thread, i, 'f')
+    if not frame then break end
+    if frame.func == build then
+      local name, row = debug.getlocal(thread, i, 3)
+      equal(name, 'row')
+      if row.number == 1 then parent = row end
+    end
+  end
+  local writes = {}
+  setmetatable(assert(parent), {__newindex = function(t, key, value)
+    writes[#writes+1] = key
+    rawset(t, key, value)
+  end})
+  collectgarbage('collect')
+  local result = resume(73)
+  equal(result.child.child, parent)
+  equal(parent.child.payload, 73)
+  equal(parent.payload, 73)
+  equal(table.concat(writes, ','), 'child,payload')
+
   -- Calls can share bytecode while their captured values differ.
   local function make(weight)
     return function(chain, i)
