@@ -530,13 +530,12 @@ StkId luaF_close (lua_State *L, StkId level, TStatus status, int yy) {
 }
 
 
-/* Does this instruction access a register which can have a shared cell?
-** Only closure creation can bind registers. Child descriptors therefore give
-** an exact set of possible bindings, independent of a particular invocation.
-** Variable ranges remain conservative; call results use poscall's publication.
+/* Does this instruction access the register? Variable ranges remain
+** conservative. Call results use poscall's publication for shared cells.
 ** The fused generic-for group uses the same base and dispatch family for
 ** all three instructions. Its registers start at that base. */
-static int capturedoperand (Proto *p, int pc, int reg) {
+static int __attribute__((noinline)) usesregister (const Proto *p, int pc,
+                                                   int reg) {
   Instruction i = p->code[pc];
   OpCode op = GET_OPCODE(i);
   int a = GETARG_A(i);
@@ -897,34 +896,42 @@ static int stringrangecallsite (const Proto *p, int pc) {
          (moves == 2 && key->shrlen == 3 && memcmp(getshrstr(key), "sub", 3) == 0);
 }
 
-/* The hints name possible fields. An extra assignment or a different key
-** uses the ordinary dictionary image. Loading and dumping keep Lua code. */
+/* Predict the layout through nearby named stores, including the fallthrough
+** of a forward test. Calls above the receiver can compute field values.
+** Stop at other uses of the register, including reuse for a new object.
+** These are only capacity hints: skipped fields stay absent, every store
+** checks the live layout, and the original instructions remain intact. */
 static unsigned recordfields (const Proto *p, int pc, lu_byte *fields,
                               lu_byte *stores) {
   Instruction insn = p->code[pc];
-  unsigned hash, count = 0, reg;
-  int at;
+  unsigned hash, count = 0;
+  int reg, offset;
   if (GET_OPCODE(insn) != OP_NEWTABLE || TESTARG_k(insn) ||
       GETARG_vC(insn) != 0) return 0;
   hash = cast_uint(GETARG_vB(insn));
-  if (hash == 0 || hash > 3) return 0;
-  hash = 1u << (hash - 1);
-  reg = cast_uint(GETARG_A(insn));
-  for (at = pc + 2; at < p->sizecode && at - pc <= 16; at++) {
-    unsigned op = GET_OPCODE(p->code[at]);
-    if (op == OP_SETFIELD && cast_uint(GETARG_A(p->code[at])) == reg) {
-      unsigned i, key = cast_uint(GETARG_B(p->code[at]));
+  if (hash > 3) return 0;
+  if (hash != 0) hash = 1u << (hash - 1);
+  reg = GETARG_A(insn);
+  for (offset = 2; offset < p->sizecode - pc && offset <= 32; offset++) {
+    Instruction ins = p->code[pc + offset];
+    OpCode op = GET_OPCODE(ins);
+    if (op == OP_SETFIELD && GETARG_A(ins) == reg) {
+      unsigned i, key = cast_uint(GETARG_B(ins));
       if (key >= cast_uint(p->sizek) || !ttisshrstring(&p->k[key])) return 0;
       for (i = 0; i < count; i++)
         if (tsvalue(&p->k[fields[i]]) == tsvalue(&p->k[key])) break;
       if (i == count) {
-        stores[count] = cast_byte(at - pc);
+        stores[count] = cast_byte(offset);
         fields[count++] = cast_byte(key);
+        if (count == LUA_RECORD_MAX_FIELDS) break;
       }
-      if (count == hash) return count;
     }
-    else if (op == OP_NEWTABLE || op == OP_RETURN || op == OP_RETURN0 ||
-             op == OP_RETURN1 || op == OP_TAILCALL || op == OP_JMP)
+    else if (op == OP_JMP) {
+      if (GETARG_sJ(ins) < 0 ||
+          !testTMode(GET_OPCODE(p->code[pc + offset - 1]))) break;
+    }
+    else if ((op >= OP_TAILCALL && op <= OP_TFORLOOP) ||
+             usesregister(p, pc + offset, reg))
       break;
   }
   return count > hash / 2 ? count : 0;
@@ -1141,7 +1148,7 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
     unsigned op = GET_OPCODE(p->code[pc]);
     if (op >= NUM_OPCODES) luaG_runerror(L, "invalid opcode");
     for (r = 0; r < count; r++) {
-      if (capturedoperand(p, pc, registers[r])) {
+      if (usesregister(p, pc, registers[r])) {
         op += NUM_OPCODES;
         break;
       }

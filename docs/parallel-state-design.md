@@ -674,6 +674,24 @@ including alignment space. Only complete pages within an allocation
 switch to read and execute permissions. The allocator's metadata stays
 writable. Apple Silicon uses the shared arena described below.
 
+### Compact table layouts
+
+When preparing a prototype, the VM looks for up to four distinct short
+string fields within 32 instructions of a small table constructor. An
+empty constructor can qualify. The scan follows the fallthrough of
+forward conditional branches and can pass calls that compute field
+values in higher registers. It stops at other uses of the table register,
+loops, unconditional jumps and returns.
+
+Tables from that site share immutable field names and store their own
+values inline. Predicted fields start absent, so a skipped assignment
+does not add a key to iteration or suppress a metamethod. A direct store
+checks ownership and the live field name at its predicted position.
+If the receiver changes, ordinary Lua assignment handles the miss.
+Adding a key outside the layout can convert the same table to dictionary
+storage. The hints are rebuilt when loading bytecode and do not change
+the dumped function.
+
 ### Instruction counts and hooks
 
 The executing coroutine owns its remaining instruction count. A hook

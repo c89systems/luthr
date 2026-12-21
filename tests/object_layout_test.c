@@ -168,6 +168,78 @@ static void record_constructor_hooks(lua_State *L) {
             0);
 }
 
+static void record_later_fields(lua_State *L, lua_State *other) {
+  const Table *full, *partial;
+  LuaRecordShape keys;
+  run_chunk(L,
+            "local function make(flag, child)\n"
+            "  local t = {id=7}\n"
+            "  if flag then\n"
+            "    t.first = child(11)\n"
+            "    t.second = child(13)\n"
+            "  end\n"
+            "  t.ready = false\n"
+            "  return t\n"
+            "end\n"
+            "make = assert(load(string.dump(make, true), nil, 'b'))\n"
+            "local full = make(true, function(n) return {n} end)\n"
+            "local partial = make(false, error)\n"
+            "local n = 0\n"
+            "for k in pairs(partial) do\n"
+            "  assert(k == 'id' or k == 'ready'); n = n+1\n"
+            "end\n"
+            "assert(n == 2 and partial.ready == false)\n"
+            "assert(not pcall(next, partial, 'first'))\n"
+            "local writes = {}\n"
+            "setmetatable(partial, {__index=full, __newindex=writes})\n"
+            "partial.first = 19\n"
+            "assert(writes.first == 19 and rawget(partial,'first') == nil)\n"
+            "assert(partial.first[1] == 11)\n"
+            "return full, partial",
+            2);
+  full = lua_topointer(L, 2);
+  partial = lua_topointer(L, 3);
+  keys = luaH_recordshape(full->node);
+  require(keys != 0 && luaH_recordcount(keys) == 4);
+  require(luaH_recordshape(partial->node) == keys);
+  lua_xmove(L, other, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(other, 2, "second") == LUA_TTABLE);
+  require(lua_rawgeti(other, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(other, -1) == 13);
+  lua_pop(other, 2);
+  lua_pushinteger(other, 23);
+  lua_setfield(other, 1, "extra");
+  require(luaH_recordshape(full->node) == 0);
+  require(lua_getfield(other, 1, "first") == LUA_TTABLE);
+  require(lua_rawgeti(other, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(other, -1) == 11);
+  lua_pop(other, 4);
+
+  /* The value-producing call can replace the receiver before the store. */
+  run_chunk(L,
+            "local function make(value)\n"
+            "  local t = {}\n"
+            "  t.tag = 7\n"
+            "  t.payload = value()\n"
+            "  return t\n"
+            "end\n"
+            "local r = {payload=0, tag=1}\n"
+            "local changed = make(function()\n"
+            "  assert(debug.setlocal(2, 2, r) == 't')\n"
+            "  return 42\n"
+            "end)\n"
+            "assert(changed == r and r.payload == 42 and r.tag == 1)\n"
+            "return make(function() return false end)",
+            1);
+  full = lua_topointer(L, 2);
+  keys = luaH_recordshape(full->node);
+  require(keys != 0 && luaH_recordcount(keys) == 2);
+  require(lua_getfield(L, 2, "payload") == LUA_TBOOLEAN &&
+          !lua_toboolean(L, -1));
+  lua_pop(L, 2);
+}
+
 static void record_publish_child(lua_State *L, lua_State *other) {
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCSTOP);
@@ -214,6 +286,7 @@ static void record_table(lua_State *L, lua_State *other) {
   const Table *record, *second, *metatable;
   LuaRecordShape keys;
   luaL_openlibs(L);
+  record_later_fields(L, other);
   record_publish_child(L, other);
   run_chunk(L,
             "local function check(t) "
