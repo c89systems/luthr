@@ -118,11 +118,19 @@ static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k) {
     e->failed = 1;
 }
 
-/* Release-store the numeric payload, then publish the updated tag word.
-** Return the branch over the helper and its poll-budget synchronization. */
-static unsigned recordnumber (Emitter *e, unsigned a, unsigned c, unsigned field) {
-  unsigned other, trace, done, shift = luaH_recordtagshift(field);
-  unsigned offset = sizeof(Table) + field * sizeof(Value);
+/* A link between two fresh records needs a bound task batch. All other
+** register sources can still take the numeric path. */
+static unsigned recordguard (Emitter *e, unsigned c, int link) {
+  if (link) {
+#if defined(__aarch64__)
+    memory(e, 0xf9400000, 1, CLOSURE, batchoffset(page), 8);
+    comparex(e, 1, 31);
+#else
+    memory(e, 0xe5900000, 1, CLOSURE, batchoffset(page));
+    compare(e, 1, 0);
+#endif
+    return jump(e, EQ);
+  }
   loadtag(e, c);
 #if defined(__aarch64__)
   emit(e, 0x12000d21);  /* and w1,w9,#15 */
@@ -130,10 +138,43 @@ static unsigned recordnumber (Emitter *e, unsigned a, unsigned c, unsigned field
   emit(e, 0xe20c100f);  /* and r1,ip,#15 */
 #endif
   compare(e, 1, LUA_TNUMBER);
-  other = jump(e, NE);
-  trace = tracingmiss(e);
+  return jump(e, NE);
+}
+
+/* Mirror luaC_notetaskedges before publishing a young reference.
+** The receiver is private, but its 64-bit state must remain atomic. */
+static void recordedge (Emitter *e) {
+  _Static_assert(NURSERY_TASK_EDGES == 32, "outgoing task edge bit");
+#if defined(__aarch64__)
+  addoffset(e, 1, 0, offsetof(Table, gcstate));
+  loadacquire(e, 10, 1);
+  emit(e, 0xb27b014a);  /* orr x10,x10,#32 */
+  emit(e, 0xc89ffc2a);  /* stlr x10,[x1] */
+#else
+  addoffset(e, 12, 2, offsetof(Table, gcstate));
+  unsigned retry = e->count;
+  emit(e, 0xe1bc0f9f);  /* ldrexd r0,r1,[ip] */
+  emit(e, 0xe3800020);  /* orr r0,r0,#32 */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  emit(e, 0xe1ac3f90);  /* strexd r3,r0,r1,[ip] */
+  compare(e, 3, 0);
+  if (!linkbranch(e, jump(e, NE), retry)) e->failed = 1;
+#endif
+}
+
+/* Release-store the payload, then publish the updated tag word. */
+static unsigned recordinit (Emitter *e, unsigned a, unsigned c,
+                            const RecordStore *store) {
+  unsigned shift = luaH_recordtagshift(store->field);
+  unsigned offset = sizeof(Table) + store->field * sizeof(Value);
+  unsigned other = recordguard(e, c, store->link);
+  unsigned trace = tracingmiss(e), done;
 #if defined(__aarch64__)
   loadvalue(e, 0, a);
+  if (store->link) {
+    recordedge(e);
+    immediate(e, TAGREG, ctb(LUA_VTABLE));
+  }
   loadvalue(e, 2, c);
   addoffset(e, 1, 0, offset);
   emit(e, 0xc89ffc22);  /* stlr x2,[x1] */
@@ -143,6 +184,7 @@ static unsigned recordnumber (Emitter *e, unsigned a, unsigned c, unsigned field
   emit(e, 0xc89ffc22);  /* stlr x2,[x1] */
 #else
   memory(e, 0xe5900000, 2, BASE, slot(a));
+  if (store->link) recordedge(e);
   addoffset(e, 12, 2, offset);
   loadvalue(e, 0, c);
   emit(e, 0xf57ff05b);  /* dmb ish */

@@ -98,29 +98,53 @@ static int storelocalfield (LuaRecursiveFrame *frame, TValue *receiver,
                            value);
 }
 
-/* Only forward branches can reach a store. A constructor is sufficient
-** when no earlier branch can skip it and no later instruction can replace
-** its register. A self call uses every slot above its function slot. */
-static int freshrecord (const Proto *p, int store) {
-  Instruction ins = p->code[store];
-  int reg = GETARG_A(ins), origin = -1, skip = 0, pc;
-  for (pc = 0; pc < store; pc++) {
+/* Find a single definition that must execute on every path to use.
+** Branches past the use cannot reach it again in a forward-only body.
+** A self call clobbers all registers above its function slot. */
+static JIT_ANALYSIS int registerorigin (const Proto *p, int use, int reg) {
+  int origin = -1, skip = 0, pc;
+  for (pc = 0; pc < use; pc++) {
     Instruction i = p->code[pc];
     OpCode op = GET_OPCODE(i);
     if (op == OP_JMP || op == OP_LFALSESKIP) {
       int target = op == OP_JMP ? pc + 1 + GETARG_sJ(i) : pc + 2;
-      if (target > skip) skip = target;
+      if (target <= use && target > skip) skip = target;
     }
     if (testAMode(op)) {
       int a = GETARG_A(i);
       if (a == reg)
-        origin = op == OP_NEWTABLE && pc >= skip ? pc : -1;
+        origin = pc >= skip ? pc : -1;
       else if (a < reg && (op == OP_CALL ||
                (op == OP_LOADNIL && a + GETARG_B(i) >= reg)))
         origin = -1;
     }
   }
-  if (origin >= 0) {
+  return origin;
+}
+
+/* Only RETURN1 can resume a compiled caller, and every native call
+** checks closure identity. Require a local constructor at every such
+** return. In particular a parameter or a captured table is insufficient. */
+static JIT_ANALYSIS int freshsource (const Proto *p, int store) {
+  int pc, returned = 0;
+  int source = registerorigin(p, store, GETARG_C(p->code[store]));
+  if (source < 0) return 0;
+  if (GET_OPCODE(p->code[source]) == OP_NEWTABLE) return 1;
+  if (GET_OPCODE(p->code[source]) != OP_CALL) return 0;
+  for (pc = 0; pc < p->sizecode; ++pc) {
+    if (GET_OPCODE(p->code[pc]) == OP_RETURN1) {
+      int origin = registerorigin(p, pc, GETARG_A(p->code[pc]));
+      if (origin < 0 || GET_OPCODE(p->code[origin]) != OP_NEWTABLE) return 0;
+      returned = 1;
+    }
+  }
+  return returned;
+}
+
+static JIT_ANALYSIS int freshrecord (const Proto *p, int store) {
+  Instruction ins = p->code[store];
+  int origin = registerorigin(p, store, GETARG_A(ins));
+  if (origin >= 0 && GET_OPCODE(p->code[origin]) == OP_NEWTABLE) {
     LuaRecordShape keys = luaF_recordsite(p, origin)->keys;
     unsigned slot = cast_uint(luaV_recordfield(p, store));
     return slot < luaH_recordcount(keys) &&
@@ -149,19 +173,24 @@ static int initlocalfield (LuaRecursiveFrame *frame, TValue *receiver,
   return 1;
 }
 
-/* Only register sources need a dynamic number guard. Constant operands
-** and stores without a dominating constructor use the helper directly. */
+/* A bound batch proves that these constructors ran on a task with
+** no nursery scan. A publishing barrier closes the batch and a sealed
+** nursery cannot bind another page before the VM regains control. */
 typedef struct RecordStore {
   uintptr_t operand, helper;
-  unsigned number;  /* inline slot, or NO_REG */
+  unsigned field;  /* inline slot, or NO_REG */
+  int link;  /* both endpoints are fresh records */
 } RecordStore;
 
 static RecordStore recordstore (const Proto *p, int pc) {
   RecordStore store = {recordoperand(p, pc), cast(uintptr_t, storelocalfield),
-                       NO_REG};
+                       NO_REG, 0};
   if (freshrecord(p, pc)) {
     store.helper = cast(uintptr_t, initlocalfield);
-    if (!TESTARG_k(p->code[pc])) store.number = store.operand & RECORD_SLOT_MASK;
+    if (!TESTARG_k(p->code[pc])) {
+      store.field = store.operand & RECORD_SLOT_MASK;
+      store.link = freshsource(p, pc);
+    }
   }
   return store;
 }

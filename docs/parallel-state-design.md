@@ -839,18 +839,27 @@ constructor layout. A recursive call can overwrite its function slot
 and all higher registers. Unproven stores check the live receiver and
 layout at execution time.
 
-For a proven fresh record, generated code can initialize a field from
-an integer or float register while tracing is inactive. It publishes
-the payload and then the updated tag word with release ordering. ARMhf
-packs seven bits per field and uses an exclusive store for the 64-bit
-payload. Other values and constant operands use the runtime helper.
+While tracing is inactive, generated code can initialize a fresh
+record from a numeric register or another fresh record. For a reference,
+the compiler must prove that the source comes from a constructor in
+the current activation or a guarded self call whose single-value returns
+all come from local constructors. A branch past the store cannot reach
+it again. A branch around the source definition that reaches the store
+prevents this proof.
 
-Until the next safepoint the new record cannot age. A link to another
-table in the same task heap marks the record as containing references.
-It needs no remembered-set entry. The task barrier can retain an external
-reference in the root directory without closing the batch. A full
-directory, active nursery scans, nil stores and collector tracing use
-the general store path.
+The reference store also requires a bound allocation batch. Both records
+then belong to the same private task heap and the receiver cannot have
+aged. Generated code marks the receiver as containing references before
+storing the payload. It publishes the payload and then the updated tag
+word with release ordering. ARMhf packs seven bits per field and uses
+exclusive stores for the 64-bit collector state and payload.
+
+Other references and constant operands use a runtime helper. A young
+task-to-task link needs no remembered-set entry. The task barrier can
+retain an external reference in the root directory without closing the
+batch. A full directory, active nursery scans, nil stores and collector
+tracing use the general store path.
+
 A refill falls back at the constructor. A nursery poll after a successful
 operation resumes at the following instruction. These bodies require Lua
 stack space and cannot run as replayable metamethods. If executable

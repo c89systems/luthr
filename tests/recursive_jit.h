@@ -1,4 +1,5 @@
 /* Included by both the ARM diagnostics and the native Linux tests. */
+#include "lgc.h"
 #include "lopcodes.h"
 #include "lscheduler.h"
 #include "ltable.h"
@@ -7,10 +8,10 @@ typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
   unsigned completed, nested_exit, cached, retained;
-  unsigned batched, batch_exit;
+  unsigned batched, batch_exit, mixed;
 } RecursiveProbe;
 
-enum { recursive_sites = 4 };
+enum { recursive_sites = 5 };
 static RecursiveProbe recursion[recursive_sites];
 
 /* Walk build(n)'s result before the pending batch is charged. Every row,
@@ -35,6 +36,8 @@ static void check_young_chain(lua_State *L, Table *row, size_t count) {
         next = (Table *)luaH_inlinerecordvalues(row)[i].gc;
       }
     }
+    if (next)
+      require((luaC_tablestate(row) & NURSERY_TASK_EDGES) != 0);
     row = next;
   }
   require(!row);
@@ -84,8 +87,11 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   if (root != frame->cursor)
     probe->nested_exit++;
   else if (GET_OPCODE(closure->p->code[pc]) == OP_RETURN1 &&
-           ticks - L->poll_remaining > site->words)
+           ticks - L->poll_remaining > site->words) {
     probe->completed++;
+    if (probe == &recursion[4] && !ttisnumber(s2v(base + 1)))
+      probe->mixed++;
+  }
   return pc;
 }
 
@@ -160,8 +166,21 @@ static void check_recursive(lua_State *L, int denied) {
                        " if n<=0 then return current end "
                        " local v=relay(n-1) return v end "
                        "for i=1,100 do current=i assert(relay(8)==i) end "
-                       "return build,fold,wrap,relay,function() "
+                       "local function attach(n,v) "
+                       " if n<=0 then return v end "
+                       " local row={n=n} "
+                       " row.child=attach(n-1,v) "
+                       " return row end "
+                       "for i=1,100 do assert(attach(2,i).child.child==i) end "
+                       "return build,fold,wrap,relay,attach,function() "
                        " local marker={} "
+                       " for _,v in ipairs{marker,fold,false,13,-1.25} do "
+                       "   local t "
+                       "   for i=1,64 do t=attach(12,v) end "
+                       "   collectgarbage('collect') "
+                       "   for n=12,1,-1 do assert(t.n==n) t=t.child end "
+                       "   assert(rawequal(t,v)) "
+                       " end "
                        " for i=1,16 do "
                        "   for _,v in ipairs{math.maxinteger,marker,false,"
                        "                     math.mininteger,-3.25,17} do "
@@ -264,6 +283,7 @@ static void check_recursive(lua_State *L, int denied) {
     require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
     require(recursion[2].retained > 0);
+    require(recursion[4].mixed > 0);
     for (int i = 0; i < recursive_sites; ++i) {
       recursion[i].site->entry = recursion[i].code;
       require(recursion[i].completed > 0);

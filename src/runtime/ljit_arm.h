@@ -160,7 +160,9 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
 
 #include "ljit_arm_read.h"
 
+#define JIT_ANALYSIS __attribute__((cold))
 #include "ljit_recursive.h"
+#undef JIT_ANALYSIS
 #include "ljit_arm_record.h"
 
 /* Call and return share the same admission checks. Keep the return
@@ -337,8 +339,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         else {
           unsigned c = GETARG_C(ins);
           RecordStore store = recordstore(p, cast_int(pc));
-          if (store.number != NO_REG)
-            done = recordnumber(&e, a, c, store.number);
+          if (store.field != NO_REG)
+            done = recordinit(&e, a, c, &store);
           budget(&e, 1);
           addoffset(&e, 1, BASE, slot(a));
           move(&e, 0, CLOSURE);  /* recursive frame */

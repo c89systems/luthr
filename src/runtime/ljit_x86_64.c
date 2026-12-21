@@ -1418,7 +1418,10 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
 }
 
+/* Keep compile-time dataflow analysis out of the interpreter and scheduler. */
+#define JIT_ANALYSIS __attribute__((noinline, cold, section(".luthr_analysis")))
 #include "ljit_recursive.h"
+#undef JIT_ANALYSIS
 
 static CODEGEN void testtracing (Emitter *e) {
   emit(e, 0x49, 0x8b, 0x8e);  /* rcx = global */
@@ -1558,17 +1561,32 @@ static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
   linkbranch(e, nil, e->next);
 }
 
-/* Numeric initialization needs no edge barrier. Publish the entire tag
-** word after the payload, as in luaH_setrecordtag. */
-static CODEGEN unsigned char *recordnumber (Emitter *e, unsigned a, unsigned c,
-                                            unsigned field) {
+/* For a proven young link, mark the private receiver before publishing
+** the payload and tag. An aligned x86-64 store provides release ordering. */
+static CODEGEN unsigned char *recordinit (Emitter *e, unsigned a, unsigned c,
+                                          const RecordStore *store) {
+  unsigned field = store->field;
   unsigned char *other, *trace, *done;
-  emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* edx = source tag */
-  word(e, tagoffset(c));
-  emit(e, 0x89, 0xd1, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TNUMBER);
-  other = branch(e, NOT_EQUAL);
+  if (store->link) {
+    emit(e, 0x49, 0x83, 0x7c, 0x24, batchoffset(page), 0);
+    other = branch(e, EQUAL);
+    immediate(e, 2, luaH_recordtagbits(field, ctb(LUA_VTABLE)));
+  }
+  else {
+    emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* edx = source tag */
+    word(e, tagoffset(c));
+    emit(e, 0x89, 0xd1, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TNUMBER);
+    other = branch(e, NOT_EQUAL);
+  }
   trace = tracingmiss(e);
   loadvalue(e, a);
+  if (store->link) {
+    unsigned char *marked;
+    emit(e, 0xf6, 0x40, offsetof(Table, gcstate), NURSERY_TASK_EDGES);
+    marked = branch(e, NOT_EQUAL);
+    emit(e, 0x48, 0x83, 0x48, offsetof(Table, gcstate), NURSERY_TASK_EDGES);
+    linkbranch(e, marked, e->next);
+  }
   emit(e, 0x49, 0x8b, 0x8d);  /* rcx = payload */
   word(e, slot(c));
   emit(e, 0x48, 0x89, 0x88);
@@ -1576,7 +1594,7 @@ static CODEGEN unsigned char *recordnumber (Emitter *e, unsigned a, unsigned c,
   immediate(e, 1, ~luaH_recordtagbits(field, LUA_RECORD_TAG_MASK));
   emit(e, 0x48, 0x23, 0x88);  /* and rcx, [rax + arraydata] */
   word(e, offsetof(Table, arraydata));
-  emit(e, 0x48, 0xc1, 0xe2, luaH_recordtagshift(field));
+  if (!store->link) emit(e, 0x48, 0xc1, 0xe2, luaH_recordtagshift(field));
   emit(e, 0x48, 0x09, 0xd1, 0x48, 0x89, 0x88);
   word(e, offsetof(Table, arraydata));
   done = branch(e, 0);
@@ -1672,8 +1690,8 @@ static CODEGEN unsigned recordwrite (Emitter *e, const Proto *p, unsigned pc) {
   else {
     unsigned c = GETARG_C(ins);
     RecordStore store = recordstore(p, cast_int(pc));
-    if (store.number != NO_REG)
-      done = recordnumber(e, a, c, store.number);
+    if (store.field != NO_REG)
+      done = recordinit(e, a, c, &store);
     argument(e, 6, a);
     emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
     immediate(e, 2, store.operand);
