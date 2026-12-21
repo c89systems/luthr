@@ -42,13 +42,16 @@ static unsigned tracingmiss (Emitter *e) {
 
 /* Read the live tag before touching the payload. On a miss even an
 ** aliased destination must still contain the original receiver. */
-static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k) {
+static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k,
+                        int table) {
   unsigned miss[6], empty, done, nil, i;
   unsigned layout = offsetof(LuaRecursiveFrame, layout) + k * sizeof(Node *);
   unsigned index = offsetof(LuaRecursiveFrame, index) + k;
-  loadtag(e, b);
-  compare(e, TAGREG, ctb(LUA_VTABLE));
-  miss[0] = jump(e, NE);
+  if (!table) {
+    loadtag(e, b);
+    compare(e, TAGREG, ctb(LUA_VTABLE));
+    miss[0] = jump(e, NE);
+  }
   loadvalue(e, 0, b);
   recordacquire(e, 0, offsetof(Table, sharing));
 #if defined(__aarch64__)
@@ -107,7 +110,7 @@ static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k) {
   miss[5] = jump(e, NE);
   tag(e, a, LUA_VNIL);
   nil = jump(e, ALWAYS);
-  for (i = 0; i < sizeof(miss) / sizeof(*miss); i++)
+  for (i = table ? 1 : 0; i < sizeof(miss) / sizeof(*miss); i++)
     if (!linkbranch(e, miss[i], e->count)) return;
   move(e, 0, CLOSURE);
   addoffset(e, 1, BASE, slot(a));
@@ -120,8 +123,8 @@ static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k) {
 
 /* A link between two fresh records needs a bound task batch. All other
 ** register sources can still take the numeric path. */
-static unsigned recordguard (Emitter *e, unsigned c, int link) {
-  if (link) {
+static unsigned recordguard (Emitter *e, unsigned c, RecordSource source) {
+  if (source == RECORD_LINK) {
 #if defined(__aarch64__)
     memory(e, 0xf9400000, 1, CLOSURE, batchoffset(page), 8);
     comparex(e, 1, 31);
@@ -130,6 +133,12 @@ static unsigned recordguard (Emitter *e, unsigned c, int link) {
     compare(e, 1, 0);
 #endif
     return jump(e, EQ);
+  }
+  if (source == RECORD_NUMBER) {
+#if defined(__aarch64__)
+    loadtag(e, c);  /* A32 reloads the tag after publishing the payload. */
+#endif
+    return 0;
   }
   loadtag(e, c);
 #if defined(__aarch64__)
@@ -167,11 +176,11 @@ static unsigned recordinit (Emitter *e, unsigned a, unsigned c,
                             const RecordStore *store) {
   unsigned shift = luaH_recordtagshift(store->field);
   unsigned offset = sizeof(Table) + store->field * sizeof(Value);
-  unsigned other = recordguard(e, c, store->link);
+  unsigned other = recordguard(e, c, store->source);
   unsigned trace = tracingmiss(e), done;
 #if defined(__aarch64__)
   loadvalue(e, 0, a);
-  if (store->link) {
+  if (store->source == RECORD_LINK) {
     recordedge(e);
     immediate(e, TAGREG, ctb(LUA_VTABLE));
   }
@@ -184,7 +193,7 @@ static unsigned recordinit (Emitter *e, unsigned a, unsigned c,
   emit(e, 0xc89ffc22);  /* stlr x2,[x1] */
 #else
   memory(e, 0xe5900000, 2, BASE, slot(a));
-  if (store->link) recordedge(e);
+  if (store->source == RECORD_LINK) recordedge(e);
   addoffset(e, 12, 2, offset);
   loadvalue(e, 0, c);
   emit(e, 0xf57ff05b);  /* dmb ish */
@@ -200,7 +209,8 @@ static unsigned recordinit (Emitter *e, unsigned a, unsigned c,
   memory(e, 0xe5800000, 1, 0, offsetof(Table, arraydata));
 #endif
   done = jump(e, ALWAYS);
-  if (!linkbranch(e, other, e->count) || !linkbranch(e, trace, e->count))
+  if ((other && !linkbranch(e, other, e->count)) ||
+      !linkbranch(e, trace, e->count))
     e->failed = 1;
   return done;
 }

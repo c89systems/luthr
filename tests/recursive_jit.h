@@ -133,9 +133,31 @@ static void check_record_fields(lua_State *L, int denied) {
                            " local v=row.d "
                            " if n>0 then v=read(row,n-1) end "
                            " return v end "
-                           "for i=1,100 do assert(read(fill(4,i),4)==i) end "
-                           "return fill,read") == LUA_OK);
-  for (int i = 1; i <= 2; ++i) {
+                           "local function selectfield(r,take) "
+                           " if take then local first=r.a end "
+                           " if r.b then r=r.next end "
+                           " if not r.c then return r.a end "
+                           " return r.c+selectfield(r.next,take) end "
+                           "local function across(r,child) "
+                           " local a=r.a "
+                           " if child then local v=across(child,nil) end "
+                           " return r.len end "
+                           "local function build(n,v,replace) "
+                           " local row={a=v+1} "
+                           " local b=v+2 if replace then b=replace end "
+                           " row.b=b "
+                           " if n>0 then row.next=build(n-1,v,replace) end "
+                           " return row end "
+                           "local leaf={a=3,b=false,c=nil} "
+                           "local head={a=1,b=false,c=2,next=leaf} "
+                           "collectgarbage('collect') "
+                           "for i=1,100 do assert(read(fill(4,i),4)==i) "
+                           " assert(selectfield(head,true)==5) "
+                           " assert(across(leaf,leaf)==nil) "
+                           " assert(build(2,i,false).next.b==i+2) end "
+                           "return fill,read,selectfield,"
+                           "across,build") == LUA_OK);
+  for (int i = 1; i <= 5; ++i) {
     const LClosure *f = lua_topointer(L, i);
     LuaLoopSite *site = f->p->loops;
     require(site && site->flags == LUA_CALL_RECURSIVE);
@@ -145,7 +167,25 @@ static void check_record_fields(lua_State *L, int denied) {
       require(site->codesize && site->entry > LUA_LOOP_UNAVAILABLE);
   }
   require(luaL_loadstring(
-              L, "local fill,read=... "
+              L, "local fill,read,selectfield,across,build=... "
+                 /* A skipped read and a receiver overwritten by its own
+                  * field must both retain the non-table error path. */
+                 "assert(not pcall(selectfield,42,false)) "
+                 "assert(not pcall(selectfield,{b=0,next=false},true)) "
+                 "assert(selectfield({b='',next={a=7}},true)==7) "
+                 /* String indexing uses __index before the self call.
+                  * Its continuation cannot assume r was a table. */
+                 "assert(across('abc',{})==string.len) "
+                 "local marker={} "
+                 "local t=build(2,1.25,marker) "
+                 "collectgarbage('collect') "
+                 "assert(t.a==2.25 and t.next.b==marker) "
+                 "assert(build(0,math.maxinteger,false).a==math.mininteger) "
+                 "local adds=0 "
+                 "local operand=setmetatable({},{__add=function() "
+                 " adds=adds+1 return marker end}) "
+                 "t=build(1,operand,false) "
+                 "assert(t.a==marker and t.next.b==marker and adds==4) "
                  "assert(read({d='single'},4)=='single') "
                  "assert(read({d=11,b=22,c=33,a=44},4)==11) "
                  "assert(read({a=11,b=22,c=33,x=44},4)==nil) "
@@ -162,9 +202,8 @@ static void check_record_fields(lua_State *L, int denied) {
                  "setmetatable(row,{__index=function(t,k) "
                  " assert(t==row and k=='d') hits=hits+1 return hits end}) "
                  "assert(read(row,4)==5 and hits==5)") == LUA_OK);
-  lua_pushvalue(L, 1);
-  lua_pushvalue(L, 2);
-  require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+  lua_insert(L, 1);
+  require(lua_pcall(L, 5, 0, 0) == LUA_OK);
   lua_settop(L, 0);
 }
 

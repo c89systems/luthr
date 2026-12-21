@@ -826,6 +826,12 @@ Each activation checks ownership, slot bounds and the interned name
 against the incoming layout before using a prediction. All layout
 pointers stay local to the activation.
 
+An earlier field read or constructor can prove that a register holds
+a table on every path to a later read. The compiler then omits the
+second type check. A possible overwrite invalidates this proof, as does
+a call. A resumed caller may have performed its earlier lookup through
+an interpreter metamethod on a non-table value.
+
 On a cache hit, generated code checks ownership, collector tracing and
 layout before loading the live tag. It copies the inline payload only
 for a present field. An absent field yields nil directly if the table
@@ -871,12 +877,17 @@ and all higher registers. Unproven stores check the live receiver and
 layout at execution time.
 
 While tracing is inactive, generated code can initialize a fresh
-record from a numeric register or another fresh record. For a reference,
-the compiler must prove that the source comes from a constructor in
-the current activation or a guarded self call whose single-value returns
-all come from local constructors. A branch past the store cannot reach
-it again. A branch around the source definition that reaches the store
-prevents this proof.
+record from a numeric register or another fresh record. When an
+immediate number load or native arithmetic instruction defines the
+source on every path, the store copies the integer or floating-point
+tag without checking the type again. Arithmetic that needs a metamethod
+returns to the interpreter before the store.
+
+For a reference, the compiler must prove that the source comes from
+a constructor in the current activation or a guarded self call whose
+single-value returns all come from local constructors. A branch past
+the store cannot reach it again. A branch around the source definition
+that reaches the store prevents this proof.
 
 The reference store also requires a bound allocation batch. Both records
 then belong to the same private task heap and the receiver cannot have

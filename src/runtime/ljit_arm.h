@@ -317,7 +317,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_GETFIELD: {
         unsigned k = GETARG_C(ins);
         if (recursive && k < LUA_RECURSIVE_HINTS) {
-          recordread(&e, a, b, k);
+          recordread(&e, a, b, k, registerfacts(p, cast_int(pc), b).table);
           break;
         }
         move(&e, 0, THREAD);

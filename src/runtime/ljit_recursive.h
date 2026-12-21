@@ -131,11 +131,20 @@ static int storelocalfield (LuaRecursiveFrame *frame, TValue *receiver,
                            value);
 }
 
+typedef struct RegisterFacts {
+  int origin;  /* unique defining instruction or -1 */
+  int table;  /* a prior successful read or constructor proves the tag */
+} RegisterFacts;
+
 /* Find a single definition that must execute on every path to use.
 ** Branches past the use cannot reach it again in a forward-only body.
-** A self call clobbers all registers above its function slot. */
-static JIT_ANALYSIS int registerorigin (const Proto *p, int use, int reg) {
-  int origin = -1, skip = 0, pc;
+** A self call clobbers all registers above its function slot. Forget
+** even lower tag proofs at a call: its continuation can be entered
+** from an interpreted caller that used a metamethod. */
+static JIT_ANALYSIS RegisterFacts registerfacts (const Proto *p, int use,
+                                                int reg) {
+  RegisterFacts facts = {-1, 0};
+  int skip = 0, pc;
   for (pc = 0; pc < use; pc++) {
     Instruction i = p->code[pc];
     OpCode op = GET_OPCODE(i);
@@ -143,40 +152,61 @@ static JIT_ANALYSIS int registerorigin (const Proto *p, int use, int reg) {
       int target = op == OP_JMP ? pc + 1 + GETARG_sJ(i) : pc + 2;
       if (target <= use && target > skip) skip = target;
     }
+    if (op == OP_CALL) facts.table = 0;
+    if (op == OP_GETFIELD && GETARG_B(i) == reg && pc >= skip)
+      facts.table = 1;
     if (testAMode(op)) {
       int a = GETARG_A(i);
-      if (a == reg)
-        origin = pc >= skip ? pc : -1;
+      if (a == reg) {
+        facts.origin = pc >= skip ? pc : -1;
+        facts.table = pc >= skip && op == OP_NEWTABLE;
+      }
       else if (a < reg && (op == OP_CALL ||
-               (op == OP_LOADNIL && a + GETARG_B(i) >= reg)))
-        origin = -1;
+               (op == OP_LOADNIL && a + GETARG_B(i) >= reg))) {
+        facts.origin = -1;
+        facts.table = 0;
+      }
     }
   }
-  return origin;
+  return facts;
 }
 
-/* Only RETURN1 can resume a compiled caller, and every native call
+typedef enum RecordSource {
+  RECORD_DYNAMIC, RECORD_NUMBER, RECORD_LINK
+} RecordSource;
+
+/* Numeric operations exit before invoking a metamethod. A constructor
+** never resumes midway through its native body, so the register still
+** holds a number on every native path from that definition to the store.
+** Only RETURN1 can resume a compiled caller, and every native call
 ** checks closure identity. Require a local constructor at every such
 ** return. In particular a parameter or a captured table is insufficient. */
-static JIT_ANALYSIS int freshsource (const Proto *p, int store) {
+static JIT_ANALYSIS RecordSource recordsource (const Proto *p, int store) {
   int pc, returned = 0;
-  int source = registerorigin(p, store, GETARG_C(p->code[store]));
-  if (source < 0) return 0;
-  if (GET_OPCODE(p->code[source]) == OP_NEWTABLE) return 1;
-  if (GET_OPCODE(p->code[source]) != OP_CALL) return 0;
+  int source = registerfacts(p, store, GETARG_C(p->code[store])).origin;
+  if (source < 0) return RECORD_DYNAMIC;
+  switch (GET_OPCODE(p->code[source])) {
+    case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
+    case OP_LOADI: case OP_LOADF:
+      return RECORD_NUMBER;
+    case OP_NEWTABLE: return RECORD_LINK;
+    case OP_CALL: break;
+    default: return RECORD_DYNAMIC;
+  }
   for (pc = 0; pc < p->sizecode; ++pc) {
     if (GET_OPCODE(p->code[pc]) == OP_RETURN1) {
-      int origin = registerorigin(p, pc, GETARG_A(p->code[pc]));
-      if (origin < 0 || GET_OPCODE(p->code[origin]) != OP_NEWTABLE) return 0;
+      int origin = registerfacts(p, pc, GETARG_A(p->code[pc])).origin;
+      if (origin < 0 || GET_OPCODE(p->code[origin]) != OP_NEWTABLE)
+        return RECORD_DYNAMIC;
       returned = 1;
     }
   }
-  return returned;
+  return returned ? RECORD_LINK : RECORD_DYNAMIC;
 }
 
 static JIT_ANALYSIS int freshrecord (const Proto *p, int store) {
   Instruction ins = p->code[store];
-  int origin = registerorigin(p, store, GETARG_A(ins));
+  int origin = registerfacts(p, store, GETARG_A(ins)).origin;
   if (origin >= 0 && GET_OPCODE(p->code[origin]) == OP_NEWTABLE) {
     LuaRecordShape keys = luaF_recordsite(p, origin)->keys;
     unsigned slot = cast_uint(luaV_recordfield(p, store));
@@ -212,17 +242,17 @@ static int initlocalfield (LuaRecursiveFrame *frame, TValue *receiver,
 typedef struct RecordStore {
   uintptr_t operand, helper;
   unsigned field;  /* inline slot, or NO_REG */
-  int link;  /* both endpoints are fresh records */
+  RecordSource source;
 } RecordStore;
 
 static RecordStore recordstore (const Proto *p, int pc) {
   RecordStore store = {recordoperand(p, pc), cast(uintptr_t, storelocalfield),
-                       NO_REG, 0};
+                       NO_REG, RECORD_DYNAMIC};
   if (freshrecord(p, pc)) {
     store.helper = cast(uintptr_t, initlocalfield);
     if (!TESTARG_k(p->code[pc])) {
       store.field = store.operand & RECORD_SLOT_MASK;
-      store.link = freshsource(p, pc);
+      store.source = recordsource(p, pc);
     }
   }
   return store;

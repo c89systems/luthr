@@ -1505,7 +1505,7 @@ static CODEGEN void selfcapture (Emitter *e, unsigned a, unsigned b) {
 /* Private records have inline values and one tag byte per slot. Never
 ** read a missing payload or overwrite an aliased source on a miss. */
 static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
-                               const TValue *key) {
+                               const TValue *key, int table) {
   unsigned char *miss[6], *empty, *done, *nil;
   unsigned i;
   _Static_assert(LUA_RECORD_TAG_WIDTH == 8 && LUA_RECORD_TAG_BASE == 8 &&
@@ -1518,8 +1518,10 @@ static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
     call(e, cast(uintptr_t, getfield), 1);
     return;
   }
-  comparetag(e, b, ctb(LUA_VTABLE));
-  miss[0] = branch(e, NOT_EQUAL);
+  if (!table) {
+    comparetag(e, b, ctb(LUA_VTABLE));
+    miss[0] = branch(e, NOT_EQUAL);
+  }
   loadvalue(e, b);
   emit(e, 0x4c, 0x39, 0xb0);  /* cmp [rax + sharing], r14 */
   word(e, offsetof(Table, sharing));
@@ -1551,7 +1553,7 @@ static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
   miss[5] = branch(e, NOT_EQUAL);
   storetag(e, a, LUA_VNIL);
   nil = branch(e, 0);
-  for (i = 0; i < sizeof(miss) / sizeof(*miss); i++)
+  for (i = table ? 1 : 0; i < sizeof(miss) / sizeof(*miss); i++)
     linkbranch(e, miss[i], e->next);
   emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
   argument(e, 6, a);
@@ -1567,8 +1569,8 @@ static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
 static CODEGEN unsigned char *recordinit (Emitter *e, unsigned a, unsigned c,
                                           const RecordStore *store) {
   unsigned field = store->field;
-  unsigned char *other, *trace, *done;
-  if (store->link) {
+  unsigned char *other = NULL, *trace, *done;
+  if (store->source == RECORD_LINK) {
     emit(e, 0x49, 0x83, 0x7c, 0x24, batchoffset(page), 0);
     other = branch(e, EQUAL);
     immediate(e, 2, luaH_recordtagbits(field, ctb(LUA_VTABLE)));
@@ -1576,12 +1578,14 @@ static CODEGEN unsigned char *recordinit (Emitter *e, unsigned a, unsigned c,
   else {
     emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* edx = source tag */
     word(e, tagoffset(c));
-    emit(e, 0x89, 0xd1, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TNUMBER);
-    other = branch(e, NOT_EQUAL);
+    if (store->source == RECORD_DYNAMIC) {
+      emit(e, 0x89, 0xd1, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TNUMBER);
+      other = branch(e, NOT_EQUAL);
+    }
   }
   trace = tracingmiss(e);
   loadvalue(e, a);
-  if (store->link) {
+  if (store->source == RECORD_LINK) {
     unsigned char *marked;
     emit(e, 0xf6, 0x40, offsetof(Table, gcstate), NURSERY_TASK_EDGES);
     marked = branch(e, NOT_EQUAL);
@@ -1595,11 +1599,12 @@ static CODEGEN unsigned char *recordinit (Emitter *e, unsigned a, unsigned c,
   immediate(e, 1, ~luaH_recordtagbits(field, LUA_RECORD_TAG_MASK));
   emit(e, 0x48, 0x23, 0x88);  /* and rcx, [rax + arraydata] */
   word(e, offsetof(Table, arraydata));
-  if (!store->link) emit(e, 0x48, 0xc1, 0xe2, luaH_recordtagshift(field));
+  if (store->source != RECORD_LINK)
+    emit(e, 0x48, 0xc1, 0xe2, luaH_recordtagshift(field));
   emit(e, 0x48, 0x09, 0xd1, 0x48, 0x89, 0x88);
   word(e, offsetof(Table, arraydata));
   done = branch(e, 0);
-  linkbranch(e, other, e->next);
+  if (other) linkbranch(e, other, e->next);
   linkbranch(e, trace, e->next);
   return done;
 }
@@ -1806,9 +1811,12 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         comparetag(&e, a + 1, LUA_VFALSE);
         exitif(&e, EQUAL);
         break;
-      case OP_GETFIELD:
-        callfield(&e, a, b, c, recursive && c < LUA_RECURSIVE_HINTS ? NULL : p->k + c);
+      case OP_GETFIELD: {
+        int cached = recursive && c < LUA_RECURSIVE_HINTS;
+        callfield(&e, a, b, c, cached ? NULL : p->k + c,
+                  cached && registerfacts(p, cast_int(pc), b).table);
         break;
+      }
       case OP_LEN:
         loadstringlength(&e, b);
         storelength(&e, a);
@@ -1857,13 +1865,10 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_TEST: {
         unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
         checkhooks(&e);
-        unsigned falsy = GETARG_k(ins) ? pc + 2 : target;
+        _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
         charge(&e);
-        comparetag(&e, a, LUA_VNIL);
-        jumps[njumps++] = (NativeJump){branch(&e, EQUAL), falsy};
         comparetag(&e, a, LUA_VFALSE);
-        jumps[njumps++] = (NativeJump){branch(&e, EQUAL), falsy};
-        if (GETARG_k(ins)) jumps[njumps++] = (NativeJump){branch(&e, 0), target};
+        jumps[njumps++] = (NativeJump){branch(&e, BE ^ GETARG_k(ins)), target};
         pc++;
         continue;
       }
