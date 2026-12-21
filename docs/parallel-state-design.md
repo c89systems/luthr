@@ -726,14 +726,14 @@ dispatch at that call, preserving the results of preceding calls.
 ### Native backends
 
 Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
-callback bodies, numeric and table loops, conditional integer traces and
-loops that invoke Lua and C functions. They share the bytecode verifier,
-table access and writer protocols, conditional trace planner and argument
-analysis. An argument publisher can embed literals whose loads execute
-on every path to the call. When a comparison writes either `false` or
-`true` to the same register, the publisher reads the live stack tag
-directly. That tag encodes the complete boolean value. ARMhf uses aligned
-64-bit exclusive stores for these observations.
+callback bodies, recursive functions, numeric and table loops, conditional
+integer traces and loops that invoke Lua and C functions. They share the
+bytecode verifier, table access and writer protocols, conditional trace
+planner and argument analysis. An argument publisher can embed literals
+whose loads execute on every path to the call. When a comparison writes
+either `false` or `true` to the same register, the publisher reads the live
+stack tag directly. That tag encodes the complete boolean value. ARMhf
+uses aligned 64-bit exclusive stores for these observations.
 
 The ARM backends share control flow and emit native integer and
 double-precision arithmetic. A call that can relocate the Lua stack saves
@@ -751,6 +751,33 @@ field or array cell when the receiver and key remain unchanged. No call,
 allocation or safepoint separates the first update and the final stores.
 A failed entry guard selects the general compiled loop. ARMhf checks that
 an index fits signed 32-bit conversion throughout a floating-point batch.
+
+### Recursive functions and record construction
+
+A fixed-arity body of up to 32 bytecode words can qualify when it calls
+a captured function with the same argument count and expects one result.
+The compiler accepts forward branches, guarded arithmetic, field reads
+and compact record constructors. Each call checks the actual closure,
+including when several closures share the same prototype. Hooks, active
+task stops, execution policies and collector tracing keep entry in the VM.
+
+Generated code branches back to its own entry after installing a Lua
+frame in existing stack space. The caller retains the bytecode position
+of the call and its continuation. A child return writes the result in
+the caller's function slot and branches to that continuation. Recursion
+therefore uses one native activation. Entry and return both check that
+the next stretch of code fits the remaining poll budget. Stack growth,
+failed guards and the outermost return resume in the VM with the current
+Lua frames and registers intact.
+
+Constructors draw from open task pages or the ordinary allocation cache
+outside tasks. The allocator retains the layout and initializes absent
+fields before exposing the table. Stores check ownership, key position
+and the live layout and use the normal write barrier. A refill falls
+back at the constructor. A nursery poll after a successful operation
+resumes at the following instruction. These bodies require real frames
+and cannot run as replayable metamethods. If executable memory is
+unavailable the VM interprets the original bytecode on every target.
 
 ### Shared reads in loops
 

@@ -133,7 +133,7 @@ static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
   uintptr_t body;
   Instruction exit;
   OpCode op;
-  if (site == NULL || p->sizeloops != 1 || !(site->flags & LUA_CALL_MANAGED) ||
+  if (site == NULL || p->sizeloops != 1 || !luaJ_replayable(site) ||
       p->numparams != 2 || budget <= site->words || !isLua(L->ci) ||
       L->ci->u.l.trap || gethookmask(L) || L->policy != NULL ||
       luaTK_hasstops(L) || luaC_tracing(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||

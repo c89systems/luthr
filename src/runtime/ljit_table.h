@@ -92,7 +92,7 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   closure = clLvalue(&method);
   p = closure->p;
   site = p->loops;
-  if (site == NULL || !(site->flags & LUA_CALL_MANAGED)) return 0;
+  if (site == NULL || !luaJ_replayable(site)) return 0;
   budget = L->poll_remaining;
   base = frame->call->top.p;
   if (budget <= site->words + 1 || L->stack_last.p - base <= p->maxstacksize)

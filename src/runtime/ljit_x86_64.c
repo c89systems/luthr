@@ -1418,6 +1418,8 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
 }
 
+#include "ljit_recursive.h"
+
 /* The call reserves a whole straight-line body's poll budget. Charge actual
 ** instructions in r15d and publish it when the still-live frame returns.
 ** A detached body cannot publish collectable values outside its frame.
@@ -1425,13 +1427,15 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
   Emitter e = { .next = code, .end = code + capacity };
-  const unsigned char *labels[LUA_NATIVE_CALL_WORDS] = {NULL};
+  const int recursive = p->loops && p->loops->flags == LUA_CALL_RECURSIVE;
+  const unsigned char *labels[LUA_NATIVE_CALL_WORDS + 1] = {NULL};
   NativeJump jumps[3 * LUA_NATIVE_CALL_WORDS];
   unsigned pc, njumps = 0;
   preserveregisters(&e);
   emit(&e, 0x49, 0x89, 0xfe);  /* r14 = thread */
   emit(&e, 0x49, 0x89, 0xf5);  /* r13 = base */
-  emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure */
+  if (recursive) emit(&e, 0x49, 0x89, 0xf4);  /* r12 = root base */
+  else emit(&e, 0x49, 0x89, 0xd4);  /* r12 = closure */
   loadbudget(&e);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
@@ -1441,7 +1445,14 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     labels[pc] = e.next;
     opcodepc(&e, pc);
     switch (op) {
-      case OP_RETURN0: case OP_RETURN1:
+      case OP_RETURN1:
+        if (recursive) {
+          argument(&e, 1, a);  /* rcx = result */
+          jumps[njumps++] = (NativeJump){branch(&e, 0), LUA_NATIVE_CALL_WORDS};
+          continue;
+        }
+        /* FALLTHROUGH */
+      case OP_RETURN0:
         exitif(&e, 0);  /* call completion uses the ordinary Lua result range */
         continue;
       case OP_MOVE: case OP_LOADI: case OP_LOADF: case OP_LOADK:
@@ -1461,6 +1472,13 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
         continue;
       case OP_GETUPVAL:
+        if (recursive) {
+          emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xe6);  /* thread, root */
+          argument(&e, 2, a);
+          indexarg(&e, 1, b);
+          call(&e, cast(uintptr_t, selfcapture), 1);
+          break;
+        }
         captureadd(&e, p, pc, jumps, &njumps);
         readstackcapture(&e, b, 0);
         storecapture(&e, a);
@@ -1473,7 +1491,39 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         call(&e, op == OP_GETTABUP ? cast(uintptr_t, readcapturedfield) :
                                     cast(uintptr_t, writecapture), 1);
         break;
+      case OP_NEWTABLE: case OP_SETFIELD:
+        emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+        if (op == OP_NEWTABLE) {
+          argument(&e, 6, a);
+          immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
+          budgetcall(&e, cast(uintptr_t, newlocalrecord), 1);
+          pc++;  /* EXTRAARG */
+        }
+        else {
+          emit(&e, 0x4c, 0x89, 0xee);  /* rsi = base */
+          indexarg(&e, 2, ins);
+          indexarg(&e, 1, cast_uint(luaV_recordfield(p, cast_int(pc))));
+          budgetcall(&e, cast(uintptr_t, storelocalfield), 1);
+        }
+        /* A nursery poll requested by a committed operation must resume
+        ** after it, with the newly rooted value still in its register. */
+        opcodepc(&e, pc + 1);
+        checkbudget(&e, 1);
+        break;
       case OP_CALL:
+        if (recursive) {
+          checkbudget(&e, cast_uint(p->sizecode) + 1);
+          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+          argument(&e, 6, a);
+          emit(&e, 0x4c, 0x89, 0xe2);  /* rdx = root */
+          immediate(&e, 1, cast(uintptr_t, p->code + pc + 1));
+          call(&e, cast(uintptr_t, pushself), 1);
+          emit(&e, 0x49, 0x81, 0xc5);  /* add r13, child offset */
+          word(&e, slot(a + 1));
+          charge(&e);
+          jumps[njumps++] = (NativeJump){branch(&e, 0), 0};
+          continue;
+        }
         /* One checked argument, no results. Any function or error that
         ** needs an activation resumes at the call with its live operands. */
         checkhooks(&e);
@@ -1520,6 +1570,19 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         jumps[njumps++] = (NativeJump){branch(&e, 0), target};
         continue;
       }
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: {
+        unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
+        checkhooks(&e);
+        comparetag(&e, a, LUA_VNUMINT);
+        exitif(&e, NOT_EQUAL);
+        charge(&e);
+        emit(&e, 0x49, 0x81, 0xbd);  /* cmp qword [r13 + slot], imm32 */
+        word(&e, slot(a));
+        word(&e, cast_uint(GETARG_sB(ins)));
+        jumps[njumps++] = (NativeJump){branch(&e, tracecondition(op) ^ !GETARG_k(ins)), target};
+        pc++;
+        continue;
+      }
       case OP_EQ: case OP_EQK: {
         unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
         checkhooks(&e);
@@ -1543,6 +1606,23 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       default: return 0;
     }
     charge(&e);
+  }
+  if (recursive) {
+    labels[LUA_NATIVE_CALL_WORDS] = e.next;
+    checkbudget(&e, cast_uint(p->sizecode) + 1);
+    emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xee, 0x4c, 0x89, 0xe2);
+    call(&e, cast(uintptr_t, popself), 1);
+    charge(&e);
+    for (pc = 0; pc < cast_uint(p->sizecode); ++pc) {
+      unsigned char *next;
+      if (GET_OPCODE(p->code[pc]) != OP_CALL) continue;
+      emit(&e, 0x83, 0xf8, pc + 1);  /* cmp eax, continuation */
+      next = branch(&e, NOT_EQUAL);
+      emit(&e, 0x49, 0x81, 0xed);  /* sub r13, child offset */
+      word(&e, slot(GETARG_A(p->code[pc]) + 1));
+      linkbranch(&e, branch(&e, 0), labels[pc + 1]);
+      linkbranch(&e, next, e.next);
+    }
   }
   for (pc = 0; pc < njumps; pc++)
     linkbranch(&e, jumps[pc].patch, labels[jumps[pc].target]);

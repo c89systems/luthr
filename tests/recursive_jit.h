@@ -1,0 +1,113 @@
+/* Included by both the ARM diagnostics and the native Linux tests. */
+#include "lopcodes.h"
+#include "lscheduler.h"
+
+typedef struct {
+  LuaLoopSite *site;
+  uintptr_t code;
+  unsigned completed, nested_exit;
+} RecursiveProbe;
+
+static RecursiveProbe recursion[2];
+
+/* With a single worker, interpose only at entry. More ticks than the entire
+ * forward body and a return in the original frame prove that the generated
+ * code completed at least one recursive call, including its continuation. */
+static unsigned probe_recursive(lua_State *L, StkId base, LClosure *closure) {
+  LuaLoopSite *site = closure->p->loops;
+  RecursiveProbe *probe = site == recursion[0].site ? recursion : recursion + 1;
+  CallInfo *root = L->ci;
+  unsigned ticks = L->poll_remaining;
+  unsigned pc = luaJ_runcall(probe->code, site, L, base, closure);
+  require(pc < site->words && ticks >= L->poll_remaining);
+  if (root != L->ci)
+    probe->nested_exit++;
+  else if (GET_OPCODE(closure->p->code[pc]) == OP_RETURN1 &&
+           ticks - L->poll_remaining > site->words)
+    probe->completed++;
+  return pc;
+}
+
+static void check_recursive(lua_State *L, int denied) {
+  LuaSchedulerConfig config = {
+      .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
+  LuaScheduler scheduler = {0};
+  LuaScheduledTask task = {0};
+  int status, results;
+  lua_settop(L, 0);
+  require(luaL_dostring(L, "local function build(n) "
+                           " local row={number=n} "
+                           " if n>0 then row.link=build(n-1) end "
+                           " return row end "
+                           "local function fold(row) "
+                           " if not row.link then return row.number end "
+                           " return row.number+fold(row.link) end "
+                           "for i=1,100 do assert(fold(build(8))==36) end "
+                           "return build,fold,function() "
+                           " local held "
+                           " for i=1,300 do local t=build(19) "
+                           "   assert(fold(t)==190) "
+                           "   if i==1 then held=t end "
+                           " end "
+                           " collectgarbage('collect') "
+                           " assert(fold(held)==190) "
+                           " local deep=build(512) "
+                           " assert(fold(deep)==131328) "
+                           " return held end") == LUA_OK);
+  for (int i = 0; i < 2; ++i) {
+    const LClosure *f = lua_topointer(L, i + 1);
+    LuaLoopSite *site = f->p->loops;
+    require(site && site->flags == LUA_CALL_RECURSIVE);
+    if (denied) {
+      require(site->entry == LUA_LOOP_UNAVAILABLE && !site->allocation);
+    } else {
+      require(site->codesize && site->entry > LUA_LOOP_UNAVAILABLE);
+      recursion[i] = (RecursiveProbe){.site = site, .code = site->entry};
+      site->entry = (uintptr_t)probe_recursive;
+    }
+  }
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  lua_State *child = lua_newthread(L);
+  lua_pushvalue(L, 3);
+  lua_xmove(L, child, 1);
+  require(luaSC_submit(&scheduler, &task, child, 0) == 0);
+  lua_pop(L, 1);
+  luaSC_wait(&task);
+  require(luaSC_collect(L, &task, &status, &results) == LUA_OK);
+  require(status == LUA_OK && results == 1);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  if (!denied) {
+    for (int i = 0; i < 2; ++i) {
+      recursion[i].site->entry = recursion[i].code;
+      require(recursion[i].completed > 0);
+      require(recursion[i].nested_exit > 0);
+    }
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 4);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 190);
+  lua_settop(L, 0);
+  /* Two continuations with live values across the second call. Rebinding
+   * to another instance of the same prototype must exit at the first CALL.
+   * The replacement can suspend, collect and resume after that call. */
+  require(
+      luaL_dostring(
+          L,
+          "local function make(seed) "
+          " local function f(n) "
+          "   if n<=1 then return seed end "
+          "   return f(n-1)+f(n-2) end "
+          " return f,function(other) f=other end end "
+          "local f,bind=make(2) "
+          "for i=1,100 do assert(f(8)==68) end "
+          "local g=make(3) bind(g) assert(f(8)==102) "
+          "local effects=0 "
+          "bind(function(n) effects=effects+1; return coroutine.yield(n) end) "
+          "local co=coroutine.create(f) "
+          "local ok,n=coroutine.resume(co,5) assert(ok and n==4) "
+          "collectgarbage('collect') "
+          "ok,n=coroutine.resume(co,7) assert(ok and n==3) "
+          "ok,n=coroutine.resume(co,8) assert(ok and n==15 and effects==2) "
+          "bind(f) assert(f(8)==68)") == LUA_OK);
+}

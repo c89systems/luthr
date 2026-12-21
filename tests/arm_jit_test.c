@@ -329,6 +329,8 @@ static void boundaries(lua_State *L) {
   }
 }
 
+#include "recursive_jit.h"
+
 int main(int argc, char **argv) {
   int timed = argc == 2 && !strcmp(argv[1], "--measure");
   int denied = argc == 2 && !strcmp(argv[1], "--deny");
@@ -370,6 +372,7 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
     checkcase(L, &cases[i], timed, denied);
   boundaries(L);
+  check_recursive(L, denied);
   lua_close(L);
   return 0;
 }

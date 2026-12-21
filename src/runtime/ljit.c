@@ -490,9 +490,10 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 /* This body never parks in a helper. Every forward target names a real
 ** instruction boundary, so a failed guard can leave a live Lua frame at
 ** that instruction even after earlier assignments took effect. */
-static int callentry (const Proto *p, unsigned *flags) {
+static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *flags) {
   uint32_t entries = 0, targets = 0;
   int pc, last = p->sizecode - 1, writes = 0;
+  int recursive = 0, requiresframe = 0, captured = -1, callbackonly = 0;
   if (last < 4 || last >= LUA_NATIVE_CALL_WORDS ||
       (p->flag & (PF_VAHID | PF_VATAB)) ||
       GET_OPCODE(p->code[last]) != OP_RETURN0) return 0;
@@ -522,10 +523,12 @@ static int callentry (const Proto *p, unsigned *flags) {
         break;
       case OP_GETUPVAL: case OP_SETUPVAL:
         if (b >= p->sizeupvalues) return 0;
+        if (op == OP_GETUPVAL) captured = a;
         writes += op == OP_SETUPVAL;
         break;
       case OP_GETTABUP:
         if (b >= p->sizeupvalues || !validconstant(p, c, 1)) return 0;
+        callbackonly = 1;
         *flags |= LUA_CALL_READS_STORAGE;
         break;
       case OP_GETFIELD:
@@ -533,7 +536,30 @@ static int callentry (const Proto *p, unsigned *flags) {
         *flags |= LUA_CALL_MANAGED | LUA_CALL_READS_STORAGE;
         break;
       case OP_CALL:
-        if (b != 2 || c != 1 || a + 1 >= p->maxstacksize) return 0;
+        /* A captured target is a candidate only. Check closure identity
+        ** at every call, even when two closures have the same prototype. */
+        if (a == captured && b == p->numparams + 1 && c == 2 &&
+            a + b <= p->maxstacksize) recursive = 1;
+        else if (b == 2 && c == 1 && a + 1 < p->maxstacksize) callbackonly = 1;
+        else return 0;
+        captured = -1;
+        break;
+      case OP_NEWTABLE: {
+        const LuaRecordSite *site = luaF_recordsite(p, pc);
+        if (!site || !site->keys || site->projection || site->operand != NO_REG ||
+            pc + 1 >= last || GET_OPCODE(p->code[pc + 1]) != OP_EXTRAARG)
+          return 0;
+        requiresframe = 1;
+        pc++;
+        break;
+      }
+      case OP_SETFIELD:
+        if (p->dispatch[pc].opcode < LUA_SETRECORD_0 ||
+            p->dispatch[pc].opcode > LUA_SETRECORD_3 ||
+            !validconstant(p, b, 1) ||
+            (TESTARG_k(ins) ? !validconstant(p, c, 0) : c >= p->maxstacksize))
+          return 0;
+        requiresframe = 1;
         break;
       case OP_ADD: case OP_ADDI: {
         OpCode fallback = op == OP_ADD ? OP_MMBIN : OP_MMBINI;
@@ -551,6 +577,9 @@ static int callentry (const Proto *p, unsigned *flags) {
         *flags |= LUA_CALL_MANAGED;
         pc++;
         break;
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
+        requiresframe = 1;
+        /* FALLTHROUGH */
       case OP_EQ: case OP_EQK: case OP_TEST: case OP_JMP: {
         int target;
         if (op != OP_JMP) {
@@ -570,6 +599,16 @@ static int callentry (const Proto *p, unsigned *flags) {
       default: return 0;
     }
   }
+  if (recursive) {
+#if NATIVE_CODE && !defined(HARDSTACKTESTS) && !defined(HARDMEMTESTS)
+    if (callbackonly || writes) return 0;
+    *flags = LUA_CALL_RECURSIVE;
+#else
+    UNUSED(callbackonly);
+    return 0;
+#endif
+  }
+  else if (requiresframe) return 0;
   if (*flags & LUA_CALL_MANAGED) {
     if (writes != 0) return 0;
   }
@@ -651,6 +690,7 @@ static unsigned callslotmasks (const Proto *p, uint32_t *masks) {
 
 #if LUA_PORTABLE_INTEGER_LOOPS
 static uintptr_t portablecallback (const Proto *p, LuaLoopSite *site) {
+  if (site->flags == LUA_CALL_RECURSIVE) return LUA_LOOP_UNAVAILABLE;
   site->captureadds = luaJ_portableincrements(p);
 #if LUA_ARM_VARIANTS
   if (__atomic_load_n(&luaAT_v8, __ATOMIC_RELAXED))
@@ -700,7 +740,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #endif
 #if LUA_PORTABLE_CALLBACKS
     uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
-    unsigned init_masks = callslotmasks(p, masks);
+    unsigned init_masks = flags == LUA_CALL_RECURSIVE ? 0 : callslotmasks(p, masks);
     size_t bytes = sizeof(*sites) + init_masks * sizeof(*masks);
 #if LUA_PRIVATE_CALL_TRACE
     LuaCallTrace trace = {0};

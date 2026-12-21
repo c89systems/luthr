@@ -160,12 +160,16 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
 
 #include "ljit_arm_read.h"
 
+#include "ljit_recursive.h"
+
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
+  const int recursive = p->loops && p->loops->flags == LUA_CALL_RECURSIVE;
   unsigned pc;
   if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
   callbackframe(&e);
+  if (recursive) move(&e, CLOSURE, BASE);  /* root base */
   budget(&e, 0);
   for (pc = 0; pc < cast_uint(p->sizecode); pc++) {
     Instruction ins = p->code[pc];
@@ -173,19 +177,29 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     e.labels[pc] = e.count;
     immediate(&e, EXIT_PC, pc);
     switch (GET_OPCODE(ins)) {
-      case OP_RETURN0: case OP_RETURN1:
+      case OP_RETURN1:
+        if (recursive) {
+          addoffset(&e, 3, BASE, slot(a));
+          branch(&e, ALWAYS, LUA_NATIVE_CALL_WORDS);
+          continue;
+        }
+        /* FALLTHROUGH */
+      case OP_RETURN0:
         branch(&e, ALWAYS, EXIT_LABEL);
         continue;
       case OP_LOADNIL:
         for (; b != 0; b--) tag(&e, a + b, LUA_VNIL);
         tag(&e, a, LUA_VNIL);
         break;
-#if defined(__aarch64__)
       case OP_GETUPVAL:
-        captureadd(&e, p, pc);
-        captureload(&e, a, b);
-        break;
+        if (recursive) capture(&e, cast(uintptr_t, selfcapture), a, b);
+        else {
+#if defined(__aarch64__)
+          captureadd(&e, p, pc);
 #endif
+          captureload(&e, a, b);
+        }
+        break;
       case OP_SETUPVAL:
         capture(&e, cast(uintptr_t, writecapture), a, b);
         break;
@@ -196,7 +210,54 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         immediate(&e, 3, cast(uintptr_t, p->k + GETARG_C(ins)));
         readcall(&e, cast(uintptr_t, getfield));
         break;
+      case OP_NEWTABLE: case OP_SETFIELD:
+        budget(&e, 1);
+        move(&e, 0, THREAD);
+        if (GET_OPCODE(ins) == OP_NEWTABLE) {
+          addoffset(&e, 1, BASE, slot(a));
+          immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
+          call(&e, cast(uintptr_t, newlocalrecord));
+          pc++;  /* EXTRAARG */
+        }
+        else {
+          move(&e, 1, BASE);
+          immediate(&e, 2, ins);
+          immediate(&e, 3, cast_uint(luaV_recordfield(p, cast_int(pc))));
+          call(&e, cast(uintptr_t, storelocalfield));
+        }
+        budget(&e, 0);
+        compare(&e, 0, 0);
+        branch(&e, EQ, EXIT_LABEL);
+        immediate(&e, EXIT_PC, pc + 1);  /* committed before a nursery poll */
+        compare(&e, BUDGET, 1);
+        branch(&e, LS, EXIT_LABEL);
+        break;
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: {
+        unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
+        unsigned condition;
+        checkhooks(&e);
+        guardtag(&e, a, LUA_VNUMINT);
+        condition = immediatecompare(&e, a, GETARG_sB(ins), GET_OPCODE(ins));
+        charge(&e);
+        branch(&e, condition ^ !GETARG_k(ins), target);
+        pc++;
+        continue;
+      }
       case OP_CALL:
+        if (recursive) {
+          compare(&e, BUDGET, cast_uint(p->sizecode) + 1);
+          branch(&e, LS, EXIT_LABEL);
+          move(&e, 0, THREAD);
+          addoffset(&e, 1, BASE, slot(a));
+          move(&e, 2, CLOSURE);
+          immediate(&e, 3, cast(uintptr_t, p->code + pc + 1));
+          readcall(&e, cast(uintptr_t, pushself));
+          addoffset(&e, 0, BASE, slot(a + 1));
+          move(&e, BASE, 0);
+          charge(&e);
+          branch(&e, ALWAYS, 0);
+          continue;
+        }
         checkhooks(&e);
         addoffset(&e, 0, BASE, slot(a));
         readcall(&e, cast(uintptr_t, checkedassert));
@@ -211,6 +272,30 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         continue;
     }
     charge(&e);
+  }
+  if (recursive) {
+    e.labels[LUA_NATIVE_CALL_WORDS] = e.count;
+    compare(&e, BUDGET, cast_uint(p->sizecode) + 1);
+    branch(&e, LS, EXIT_LABEL);
+    move(&e, 0, THREAD);
+    move(&e, 1, BASE);
+    move(&e, 2, CLOSURE);
+    readcall(&e, cast(uintptr_t, popself));
+    charge(&e);
+    for (pc = 0; pc < cast_uint(p->sizecode); ++pc) {
+      unsigned next;
+      if (GET_OPCODE(p->code[pc]) != OP_CALL) continue;
+      compare(&e, 0, pc + 1);
+      next = jump(&e, NE);
+      immediate(&e, 1, slot(GETARG_A(p->code[pc]) + 1));
+#if defined(__aarch64__)
+      emit(&e, 0xcb010294);  /* sub x20,x20,x1 */
+#else
+      emit(&e, 0xe0455001);  /* sub r5,r5,r1 */
+#endif
+      branch(&e, ALWAYS, pc + 1);
+      if (!linkbranch(&e, next, e.count)) return 0;
+    }
   }
   e.labels[EXIT_LABEL] = e.count;
   budget(&e, 1);

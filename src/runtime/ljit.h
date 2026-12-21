@@ -69,7 +69,7 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_PORTABLE_CALLBACKS 0
 #endif
-/* Managed call bodies can be replayed because they only read shared state. */
+/* Only read-only managed bodies may run on scratch registers and replay. */
 enum {
   LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
   LUA_LOOP_STACK_ONLY = 8, LUA_LOOP_FILL_TABLES = 16, LUA_LOOP_FILL_INTS = 32,
@@ -81,7 +81,9 @@ enum {
   LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13,
   LUA_LOOP_WHILE = 1u << 14, LUA_LOOP_READ = 1u << 15
 };
-enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9 };
+enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9,
+       LUA_CALL_RECURSIVE = LUA_CALL_MANAGED | (1u << 10) };
+
 #define LUA_PRIVATE_CALL_TRACE LUA_PORTABLE_NATIVE_LOOPS
 #if LUA_PRIVATE_CALL_TRACE
 enum { LUA_TRACE_NODES = 8, LUA_TRACE_ARGS = 4, LUA_TRACE_CAPTURES = 8,
@@ -169,6 +171,10 @@ typedef struct LuaLoopSite {
   size_t allocsize;
   size_t codesize;  /* whole, protected pages within the allocation */
 } LuaLoopSite;
+
+l_sinline int luaJ_replayable (const LuaLoopSite *site) {
+  return (site->flags & LUA_CALL_MANAGED) && site->flags != LUA_CALL_RECURSIVE;
+}
 
 #if LUA_PORTABLE_FLOAT_PLAN
 LUAI_FUNC int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site);
