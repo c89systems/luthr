@@ -1,6 +1,6 @@
 # Luthr
 
-<img align="right" src="logos/luthr-logo-white-on-black.svg" width="190" height="120" alt="Luthr logomark">
+<img align="right" src="logos/luthr-logo-white-on-black.svg" width="200" height="187" alt="Luthr logomark">
 
 Luthr runs Lua 5.5.1 on multiple cores in one virtual machine. Coroutines
 share tables, closures and a garbage-collected heap. Programs can pass a
