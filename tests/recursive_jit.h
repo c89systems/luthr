@@ -172,19 +172,26 @@ static void check_record_fields(lua_State *L, int denied) {
  * two recursive call sites have continuations of different lengths. */
 typedef struct {
   const Instruction *pc[12];
-  unsigned depth, remaining;
+  unsigned depth, remaining, interval;
 } RecursivePoll;
 
 static LuaRecursiveCode poll_entry;
-static unsigned tight_returns;
+static unsigned tight_returns, parent_returns, parent_exits;
 
 static unsigned probe_recursive_poll(lua_State *L, StkId base,
                                      LuaRecursiveFrame *frame) {
   const Proto *p = frame->closure->p;
   unsigned before = L->poll_remaining;
+  int resumed = frame->cursor != L->ci;
   unsigned pc = poll_entry(L, base, frame);
   require(pc < (unsigned)p->sizecode);
   require(L->poll_remaining > 0 && L->poll_remaining <= before);
+  if (resumed) {
+    if (frame->cursor != L->ci)
+      ++parent_exits;
+    else if (GET_OPCODE(p->code[pc]) == OP_RETURN1)
+      ++parent_returns;
+  }
   if (frame->cursor == L->ci && GET_OPCODE(p->code[pc]) == OP_RETURN1 &&
       before - L->poll_remaining > (unsigned)p->sizecode &&
       L->poll_remaining < (unsigned)p->sizecode / 2)
@@ -194,6 +201,11 @@ static unsigned probe_recursive_poll(lua_State *L, StkId base,
 
 static void save_recursive_poll(lua_State *L, void *context) {
   RecursivePoll *sample = context;
+  if (sample->interval) {
+    L->poll_remaining = sample->interval;
+    sample->interval = 0;
+    return;
+  }
   require(sample->depth == 0);
   for (CallInfo *ci = L->ci; isLua(ci); ci = ci->previous) {
     require(sample->depth < 12);
@@ -201,8 +213,9 @@ static void save_recursive_poll(lua_State *L, void *context) {
   }
 }
 
-static RecursivePoll run_recursive_poll(lua_State *L, unsigned ticks) {
-  RecursivePoll sample = {0};
+static RecursivePoll run_recursive_poll(lua_State *L, unsigned ticks,
+                                        unsigned interval) {
+  RecursivePoll sample = {.interval = interval};
   lua_pushvalue(L, 2);
   lua_pushvalue(L, 1);
   L->state_poll = save_recursive_poll;
@@ -235,26 +248,32 @@ static void check_recursive_polls(lua_State *L, int denied) {
                  : entry > LUA_LOOP_UNAVAILABLE);
   if (!denied)
     poll_entry = (LuaRecursiveCode)entry;
-  tight_returns = 0;
+  tight_returns = parent_returns = parent_exits = 0;
   unsigned deepest = 0;
   unsigned saved = L->poll_remaining;
-  for (unsigned ticks = 1; ticks <= 256; ++ticks) {
-    site->entry = LUA_LOOP_UNAVAILABLE;
-    RecursivePoll reference = run_recursive_poll(L, ticks);
-    site->entry = denied ? entry : (uintptr_t)probe_recursive_poll;
-    RecursivePoll actual = run_recursive_poll(L, ticks);
-    require(reference.remaining == actual.remaining);
-    require(reference.depth == actual.depth);
-    for (unsigned i = 0; i < reference.depth; ++i)
-      require(reference.pc[i] == actual.pc[i]);
-    if (actual.depth > deepest)
-      deepest = actual.depth;
-    if (!actual.depth)
-      break;
+  /* Observe either the first poll or a second one during recovery. */
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    unsigned interval = pass ? 30 : 0;
+    for (unsigned ticks = 1; ticks <= 256; ++ticks) {
+      site->entry = LUA_LOOP_UNAVAILABLE;
+      RecursivePoll reference = run_recursive_poll(L, ticks, interval);
+      site->entry = denied ? entry : (uintptr_t)probe_recursive_poll;
+      RecursivePoll actual = run_recursive_poll(L, ticks, interval);
+      require(reference.remaining == actual.remaining);
+      require(reference.depth == actual.depth);
+      for (unsigned i = 0; i < reference.depth; ++i)
+        require(reference.pc[i] == actual.pc[i]);
+      if (actual.depth > deepest)
+        deepest = actual.depth;
+      if (!actual.depth)
+        break;
+    }
   }
   site->entry = entry;
   require(deepest == 6);
   require(denied ? tight_returns == 0 : tight_returns > 0);
+  require(denied ? parent_returns == 0 : parent_returns > 0);
+  require(denied ? parent_exits == 0 : parent_exits > 0);
   L->poll_remaining = saved;
   lua_settop(L, 0);
 }

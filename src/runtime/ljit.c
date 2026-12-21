@@ -32,6 +32,7 @@
 enum {
   JIT_MIN_WORDS = 3,
   JIT_HOT = 64,
+  JIT_MAX_PARENTS = 8,
   JIT_CODE_LIMIT = 2 * 1024 * 1024
 };
 
@@ -89,6 +90,30 @@ static void seedfields (lua_State *L, LuaRecursiveFrame *frame,
   }
 }
 
+/* A side exit can leave ordinary Lua callers waiting for this same
+** closure. Reuse their return sites when a subsequent call goes native.
+** Bound the walk even if the first guard keeps failing in deep recursion.
+** Only ordinary one-result children can be rebuilt by luaD_initframe. */
+static CallInfo *recursiveparents (CallInfo *child, const LClosure *closure) {
+  const Instruction *code = closure->p->code;
+  for (unsigned depth = 0; depth < JIT_MAX_PARENTS; ++depth) {
+    CallInfo *parent = child->previous;
+    const Instruction *next;
+    if (child->callstatus != 2 || child->u.l.captures ||
+        !isLuacode(parent) || parent->u.l.captures ||
+        !ttisLclosure(s2v(parent->func.p)) ||
+        clLvalue(s2v(parent->func.p)) != closure) break;
+    next = parent->u.l.savedpc;
+    if (next == code || parent->u.l.rootpc != next - 1 ||
+        GET_OPCODE(next[-1]) != OP_CALL ||
+        parent->func.p + 1 + GETARG_A(next[-1]) != child->func.p) break;
+    /* The child's own savedpc has already been consumed. */
+    child->u.continuation = cast_uint(next - code);
+    child = parent;
+  }
+  return child;
+}
+
 /* Only an exit into a descendant needs an interpreter frame chain. Each
 ** reserved child carries the continuation in its parent. Recover the CALL
 ** operand before initializing that child, including on a poll exit. */
@@ -101,9 +126,13 @@ unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
     luaC_begintablebatch(L, &frame.batch, p->records->keys);
   if (GET_OPCODE(p->code[0]) == OP_GETFIELD)
     seedfields(L, &frame, p, base);
+  /* Constructors cannot assume records from before a poll are fresh. */
+  if (!p->sizerecords)
+    L->ci = recursiveparents(L->ci, closure);
   unsigned resume = cast(LuaRecursiveCode, code)(L, base, &frame);
   CallInfo *ci = L->ci;
   if (frame.batch.page) luaC_endtablebatch(L, &frame.batch);
+  base = ci->func.p + 1;
   while (ci != frame.cursor) {
     const Instruction *next = p->code + ci->next->u.continuation;
     StkId func = base + GETARG_A(next[-1]);

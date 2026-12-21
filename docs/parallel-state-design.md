@@ -806,6 +806,16 @@ offset identifies the call instruction, its function slot and the
 parent's resume position. The runtime rebuilds the active frame chain
 before the VM can collect, run hooks or suspend the coroutine.
 
+When a later self call enters native code, it can also resume up to eight
+waiting callers of the same closure. The bound limits repeated stack walks
+when a guard keeps failing. Each ordinary one-result child must match the
+caller's saved call instruction and function slot. Frames with captures
+stay in the VM. The runtime converts each matching return site to a native
+continuation and starts execution in the child. A second exit rebuilds the
+remaining frames in the same way as an initial exit. Functions that build
+records skip this optimization because a record allocated before a poll
+may no longer be young or have its original layout.
+
 Field reads using the first four constant slots can remember a private
 record's layout and field position for the duration of this activation.
 If the body starts by reading a parameter's field, the first private
