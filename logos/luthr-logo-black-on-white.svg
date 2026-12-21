@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="804" viewBox="-430 -402 860 804" role="img" aria-label="LUTHR">
+  <title>LUTHR</title>
+  <path fill="#ffffff" d="M-424.26 -290.46 0 -396.54 424.26 -290.46V290.46L0 396.54 -424.26 290.46Z"/>
+  <path fill="none" stroke="#000000" stroke-width="10" stroke-linejoin="round"
+    d="M-424.26 -290.46 0 -396.54 424.26 -290.46V290.46L0 396.54 -424.26 290.46Z M-424.26 -290.46 0 -184.38 424.26 -290.46M0 -184.38V396.54"/>
+  <g fill="#000000">
+    <path transform="matrix(.7071 .1768 0 .9682 -424.26 -290.46)"
+      d="M116 157H192V373H298V443H116Z
+          M314 157H390V331Q390 378 437 378T484 331V157H560V331
+          Q560 449 437 449T314 331Z"/>
+    <path transform="matrix(.7071 -.1768 0 .9682 0 -184.38)" fill-rule="evenodd"
+      d="M40 157H193V227H152V443H81V227H40Z
+          M206 157H273V263H313V157H380V443H313V333H273V443H206Z
+          M396 157H477Q556 157 556 244Q556 299 521 320L560 443H488L462 338V443H396Z
+          M462 220V281H473Q492 281 492 250Q492 220 473 220Z"/>
+  </g>
+</svg>
