@@ -524,7 +524,6 @@ int luaB_receivemethod (lua_State *L) {
 ** can retire the transport before we reacquire object access. */
 static void __attribute__((noinline)) yieldreceiver (lua_State *L, Access *access) {
   Pipe *pipe = access->pipe;
-  luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   endaccess(L, access);
   rootarguments(L, access, 0);
   luaSC_yieldbatch(L);
@@ -577,11 +576,13 @@ static int firstreceiver (lua_State *L, Access *access, LuaExecution *execution)
   return receivelocked(L, access);
 }
 
+enum { CHANNEL_FRESH, CHANNEL_LOCKED, CHANNEL_BATCH };
+
 /* The VM has reserved stack space and a spare CallInfo. Install a real
 ** managed frame before a call can suspend, raise or expose its stack. */
 static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
                  unsigned status, int sending, Udata *owner, Pipe *pipe,
-                 int held, int locked) {
+                 int held, int mode) {
   LuaCallScope scope;
   Access access;
   int n;
@@ -592,7 +593,8 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   luaQ_begincall(L, 1, &scope);
   luaD_initframe(L, L->ci->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &scope);
-  if (!locked) {
+  if (mode == CHANNEL_BATCH) yieldreceiver(L, &access);
+  else if (mode == CHANNEL_FRESH) {
     LuaExecution *e = scope.context->execution;
     if (!sending && !pipe->closed && held == ACCESS_OWNED && e != NULL &&
         e->scheduler != NULL &&
@@ -600,11 +602,11 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
       luaQ_leavecall(L, &scope);
       return n;
     }
-    luaX_checksync(pthread_mutex_lock(&pipe->mutex));
+    if (!sending && L->wake_count > 1 && held == ACCESS_OWNED &&
+        pipe->capacity > 1 && !pipe->closed)
+      yieldreceiver(L, &access);
+    else luaX_checksync(pthread_mutex_lock(&pipe->mutex));
   }
-  if (!sending && l_unlikely(L->wake_count > 1) && held == ACCESS_OWNED &&
-      pipe->capacity > 1 && !pipe->closed && !pipe->leased)
-    yieldreceiver(L, &access);
   n = sending ? sendlocked(L, &access, 1, 0) : receivelocked(L, &access);
   luaQ_leavecall(L, &scope);
   return n;
@@ -657,34 +659,13 @@ static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
   return n;
 }
 
-/* End a burst before probing the buffer. After sustained sends, defer
-** the first receive to the managed frame when a partial buffer would
-** make the host compete with the workers it has just released. */
-static int __attribute__((noinline)) endburst (lua_State *L, StkId func,
-                                               unsigned status, Udata *owner) {
-  L->wake_burst = 0;
-  if (L->wake_count > 1 && L->wake_tail->batched == LUA_SC_BATCH_SHARED) {
-    int held = luaA_tryuserdata(L, owner);
-    if (held) {
-      Pipe *pipe = checkedpipe(L, owner);
-      if (held == ACCESS_OWNED && pipe != NULL && pipe->ready && pipe->values &&
-          !pipe->leased && !pipe->closed && pipe->count * 2 < pipe->capacity) {
-        luaX_checksync(pthread_mutex_lock(&pipe->mutex));
-        return channelbody(L, func, status, 0, owner, pipe, held, 1);
-      }
-      luaA_enduserdata(L, owner, held);
-    }
-  }
-  return -1;
-}
-
 /* Use the caller's admission for scalar sends and channel reads. A miss
 ** before admission returns -1. After admission the call runs exactly once,
 ** transferring the reservation to channelbody if it needs to wait. */
 int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   Udata *owner;
   Pipe *pipe;
-  int held, n = -1;
+  int held, n = -1, burst = 0;
   unsigned delay = 1;
   if (L->top.p - func < 2 + sending || !ttisfulluserdata(s2v(func + 1)) ||
       (sending && iscollectable(s2v(func + 2)))) return -1;
@@ -693,8 +674,11 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   luaC_tracepointer(L, obj2gco(owner));
   if (owner->nuvalue > 1) {
     if (!sending && l_unlikely(L->wake_burst != 0)) {
-      n = endburst(L, func, status, owner);
-      if (n >= 0) return n;
+      /* Count the entire burst, including groups published at polls.
+      ** Reserve once so an active writer gets the usual bounded retry. */
+      burst = L->wake_burst >= LUA_SC_WAKE_BATCH && luaX_execution(L) == NULL;
+      L->wake_burst = 0;
+      if (burst) goto reserve;
     }
     /* Keep short scalar transfers on their sequence instead of closing
     ** admission to every other writer. Report contention even when a
@@ -711,6 +695,7 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
     }
     if (n >= 0) return n;
   }
+ reserve:
   held = luaA_tryuserdata(L, owner);
   if (!held) {
     if (delay == 1) luaSC_writeconflict(L, owner);
@@ -748,6 +733,9 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
     if (locked && sending && !pipe->closed && pipe->count == 0 &&
         handoff(L, pipe, s2v(func + 2)))
       n = 0;
+    else if (burst && !locked && held == ACCESS_OWNED &&
+             !pipe->closed && pipe->count * 2 < pipe->capacity)
+      return channelbody(L, func, status, 0, owner, pipe, held, CHANNEL_BATCH);
     else if (!sending && pipe->count != 0) {
       TValue *chunk = &owner->uv[pipe->head].uv;
       pushreceipt(L, chunk);
@@ -761,7 +749,8 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       n = 0;
     }
     else {
-      return channelbody(L, func, status, sending, owner, pipe, held, locked);
+      return channelbody(L, func, status, sending, owner, pipe, held,
+                         locked ? CHANNEL_LOCKED : CHANNEL_FRESH);
     }
     if (locked) {
       if (pipe->calls == 0) pipe->leased = 0;

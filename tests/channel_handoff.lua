@@ -217,7 +217,7 @@ if arg[1] == "serial" then assert(tasks.snapshot().slots == 1) end
 -- a close, explicit finalizer or full buffer before it registers a wait.
 -- The workers stay live until the host has handled the whole response.
 for mode = 1, 3 do
-    local n = 16
+    local n = mode == 1 and 16 or 65
     local starts, ready, replies, ack = {}, channel(n), channel(3), channel(n)
     for i = 1, n do
         starts[i] = channel(1)
@@ -315,7 +315,8 @@ end
 
 -- A long series of wakes crosses multiple VM polls. The host must still
 -- receive the buffered prefix when workers need the host to make progress.
--- Reuse the same workers for short groups and another sustained burst.
+-- Cross the publication boundaries in both directions. A managed call
+-- can publish the entire group or leave only one last wake for the host.
 do
     local n = 301
     local starts, ready, replies, resume = {}, channel(n), channel(n + 1), channel(1)
@@ -333,16 +334,21 @@ do
         end, i, starts[i])
     end
     for _ = 1, n do assert(ready:recv()) end
-    for round, count in ipairs({n, 7, 63, n}) do
+    for round, count in ipairs({n, 7, 63, 31, 32, 33, 255, 256, 257, n}) do
         while true do
             local stats = tasks.snapshot()
             if stats.running == 0 and stats.runnable == 0 then break end
             os.sleep(1)
         end
-        replies:send(nil)
-        for i = 1, count do starts[i]:send(round) end
+        local marker
+        if round % 2 == 0 then marker = {round} end
+        replies:send(marker)
+        local split = count - round % 3
+        for i = 1, split do starts[i]:send(round) end
+        if round > 3 then tasks.snapshot() end
+        for i = split + 1, count do starts[i]:send(round) end
         local prefix, more = replies:recv()
-        assert(more and prefix == nil)
+        assert(more and prefix == marker)
         if round == 1 then collectgarbage("collect") end
         resume:send(round)
         local received = {}

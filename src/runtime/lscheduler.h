@@ -60,6 +60,7 @@ l_sinline void luaSC_noteoffer (LuaExecutionSlot *slot) {
 }
 
 enum { LUA_SC_BATCH_LOCAL = 1, LUA_SC_BATCH_SHARED };
+enum { LUA_SC_WAKE_BATCH = 32 };  /* one group of a sustained host burst */
 
 struct LuaScheduledTask {
   LuaFiber fiber;

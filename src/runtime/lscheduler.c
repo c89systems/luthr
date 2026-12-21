@@ -17,7 +17,7 @@ enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
 enum { SUCCESSOR_BURST = 7, LOCAL_DISPATCH_BURST = 61 };
-enum { HOST_WAKE_BATCH = 32, LOCAL_WAKE_BATCH = 256 };
+enum { LOCAL_WAKE_BATCH = 256 };
 enum { HOST_SPINS = 4096, CARRIER_SPINS = 1536 };
 enum { HOST_IDLE, HOST_POLLING, HOST_WAITING, HOST_NOTIFIED };
 enum { SLOT_BUSY = 1, SLOT_DRAINING, SLOT_STREAM };
@@ -1197,13 +1197,28 @@ void luaSC_yieldbatch (lua_State *L) {
   LuaWorldScope scope;
   unsigned idle = HOST_IDLE;
   unsigned state;
-  if (L->wake_tail == NULL) return;
-  state = L->wake_tail->batched == LUA_SC_BATCH_LOCAL &&
+  state = L->wake_tail != NULL && L->wake_tail->batched == LUA_SC_BATCH_LOCAL &&
           L->wake_tail->scheduler->config.slots > 1
         ? HOST_POLLING : HOST_WAITING;
   if (!__atomic_compare_exchange_n(&g->host_turn, &idle, state, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     return;
+  /* A poll or full publication can leave no private group. Register
+  ** before checking the published work. The world lock protects the
+  ** scheduler pointer even if the previous group has already retired. */
+  if (L->wake_count <= 1) {
+    LuaScheduler *s;
+    int queued;
+    luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+    s = __atomic_load_n(&g->scheduler, __ATOMIC_ACQUIRE);
+    queued = s != NULL && __atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) &&
+             __atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST);
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+    if (!queued) {
+      __atomic_store_n(&g->host_turn, HOST_IDLE, __ATOMIC_RELEASE);
+      return;
+    }
+  }
   scope = luaW_suspendapi();
   if (state == HOST_POLLING) {
     for (unsigned i = 0; i < HOST_SPINS; ++i) {
@@ -1779,10 +1794,12 @@ void luaSC_flushwakes (lua_State *L) {
     return;
   }
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
-  /* On one slot, a queued batch head already has the same eligible
-  ** carriers and a committed wake. Sample under the queue lock before
-  ** appending so its drainer cannot miss the new tail. */
-  pending = s->config.slots == 1 && slot->head != NULL && slot->head->batched;
+  /* A poll can split a short burst. Share the queued head's wake
+  ** while both groups still fit in a local batch. Sample before
+  ** appending under the queue lock so the drainer sees the new tail. */
+  pending = slot->head != NULL && slot->head->batched &&
+            (s->config.slots == 1 ||
+             (local && slot->count + L->wake_count <= LOCAL_WAKE_BATCH));
   appendrun(&slot->head, &slot->tail, first, L->wake_tail);
   slot->count += L->wake_count;
   prior = addready(s, slot, L->wake_count);
@@ -1806,8 +1823,11 @@ void luaSC_flushwakes (lua_State *L) {
     for (unsigned i = 0; i < s->config.slots; i++)
       draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) >=
                   SLOT_DRAINING;
+    /* One active drainer can also cover a short burst split across
+    ** queues. Preserve ordinary recruitment for larger backlogs. */
+    if (local && draining && luaSC_runnable(s) <= LOCAL_WAKE_BATCH) return;
     if (draining >= 3 || draining + 1 == s->config.slots) {
-      unsigned allowance = HOST_WAKE_BATCH * (draining + 1);
+      unsigned allowance = LUA_SC_WAKE_BATCH * (draining + 1);
       if (allowance > LOCAL_WAKE_BATCH) allowance = LOCAL_WAKE_BATCH;
       if (luaSC_runnable(s) <= allowance * draining) return;
     }
@@ -1871,7 +1891,7 @@ void luaSC_wakechannel (lua_State *L, LuaWaiter *waiter) {
     if (L->wake_head != NULL) peer->home = L->wake_head->home;
     appendrun(&L->wake_head, &L->wake_tail, peer, peer);
     if (++L->wake_count >= (peer->batched == LUA_SC_BATCH_SHARED
-                            ? HOST_WAKE_BATCH : LOCAL_WAKE_BATCH))
+                            ? LUA_SC_WAKE_BATCH : LOCAL_WAKE_BATCH))
       luaSC_flushwakes(L);
   }
   else luaQ_wakewaiter(waiter);

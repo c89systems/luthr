@@ -275,6 +275,11 @@ Competing broadcasts, continuation turns, provider yields and native
 returns go through ordinary selection.
 
 The scheduler checks the backlog before recruiting another carrier.
+When a poll splits a short burst, the next group can share the wake
+of a group already at the head of the same queue if the combined queue
+fits in 256 tasks. An active carrier draining a group can also cover
+short bursts across queues while at most 256 tasks are runnable.
+These checks apply when no native call is active.
 Once three carriers are draining groups or only one slot remains, the
 backlog allowed per carrier grows with the number of active drainers,
 up to 256 tasks. This limits competition for a shared reply buffer.
@@ -293,10 +298,15 @@ call is active, an appended group shares the pending wake.
 
 A host with multiple pending wakes can give workers a turn before it
 waits on an empty channel buffer with multiple positions and no waiters.
-After sustained sends it can also do this on the first receive when the
-buffer is less than half full. The host roots the channel, releases access
-and publishes the group while leaving managed execution. Workers can then
-fill the buffer without a host wait lease. Only one host per VM can take
+After at least 32 wakes on multiple slots, the first receive can also give
+workers a turn when the buffer is less than half full. The host counts
+wakes across partial publications and uses the ordinary bounded retry
+when a writer holds the channel. It releases channel access and keeps
+the channel rooted. If fewer than two wakes remain private, the host
+registers for notification and checks that published work is still queued
+before waiting. Leaving managed execution publishes any remaining group.
+Workers can then fill the buffer without a host wait lease.
+Only one host per VM can take
 this turn. For short groups on multiple slots the host polls briefly
 before sleeping. A carrier can notify it directly during polling or
 signal under the world mutex once it starts sleeping. A world notification
