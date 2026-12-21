@@ -17,6 +17,7 @@
 
 #include "ljit.h"
 #include "lfunc.h"
+#include "lgc.h"
 #include "lmem.h"
 #include "lopcodes.h"
 #include "ltable.h"
@@ -44,6 +45,7 @@ unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
                               .reserve = 1 + p->numparams + p->maxstacksize };
   unsigned resume = cast(LuaRecursiveCode, code)(L, base, &frame);
   CallInfo *ci = L->ci;
+  if (frame.batch.page) luaC_endtablebatch(L, &frame.batch);
   while (ci != frame.cursor) {
     const Instruction *next = p->code + ci->next->u.continuation;
     StkId func = base + GETARG_A(next[-1]);

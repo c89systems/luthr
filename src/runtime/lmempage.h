@@ -112,6 +112,18 @@ typedef struct LuaTableRun {
   unsigned count;
 } LuaTableRun;
 
+/* A nonparking caller takes slots one at a time and charges only the
+** initialized prefix. The limit covers both page space and GC budget. */
+typedef struct LuaTableBatch {
+  LuaAllocPage *page;
+  size_t size;
+  unsigned count, limit;
+  LuaRecordShape retained;  /* layout rooted in this task nursery */
+} LuaTableBatch;
+
+LUAI_FUNC void luaM_chargetasktables (lua_State *, LuaAllocPage *, size_t,
+                                      unsigned);
+
 #define LUA_PAGE_MARK_LANES UINT64_C(0x0101010101010101)
 #define LUA_PAGE_MARK_BIRTH_BIT 6  /* sweep eligibility is in the block header */
 #define LUA_PAGE_MARK_DETACHED_BIT 7
@@ -267,6 +279,31 @@ enum { LUA_PAGE_OPEN, LUA_PAGE_RETURNING, LUA_PAGE_SWEEPING, LUA_PAGE_SWEPT };
 enum { LUA_BLOCK_RETIRED = 1, LUA_BLOCK_COLLECTABLE = 2, LUA_BLOCK_NEW = 4,
        LUA_BLOCK_PARITY = 8, LUA_BLOCK_BIRTH = LUA_BLOCK_NEW | LUA_BLOCK_PARITY,
        LUA_BLOCK_FLAGS = LUA_BLOCK_RETIRED | LUA_BLOCK_COLLECTABLE | LUA_BLOCK_BIRTH };
+
+/* Caller owns the private page and accounts for every slot before
+** releasing it, entering a barrier that can seal it, or polling. */
+l_sinline void *luaMP_taketaskslot (LuaAllocPage *page, int bitmap) {
+  LuaAllocBlock *block = page->local;
+  unsigned slot;
+  lua_assert(luaMP_haslocal(page));
+  if (block != NULL) {
+    page->local = block->block.link.next;
+    slot = luaMP_slotindex(page, block);
+  }
+  else {
+    slot = page->virgin++;
+    block = luaMP_slotblock(page, slot);
+  }
+  __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
+                    __ATOMIC_RELAXED);
+  if (bitmap) {
+    uint64_t bit = UINT64_C(1) << (slot % 64);
+    lua_assert(!(page->trace_slots[slot / 64] & bit));
+    page->trace_slots[slot / 64] |= bit;
+    luaMP_taskbits(page)->young[slot / 64] |= bit;
+  }
+  return block + 1;
+}
 
 /* Preserve the address and size received from the embedder's allocator when
 ** the tagged page pointer needs stronger alignment. */

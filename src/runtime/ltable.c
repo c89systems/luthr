@@ -2235,14 +2235,40 @@ l_sinline Table *tryrecord (lua_State *L, LuaRecordShape keys, int shared,
   return table;
 }
 
-Table *luaH_tryemptyrecord (lua_State *L, LuaRecordShape keys,
-                            LuaRecordShape *retained) {
-  Table *table = tryrecord(L, keys, 0, retained);
-  if (table != NULL) {
-    table->arraydata = emptyrecordtags();
-    if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
-  }
-  return table;
+/* Wait for a repeated layout before binding a page. A different layout
+** closes the batch first. Refills and missing roots resume at NEWTABLE. */
+static __attribute__((noinline)) int startrecord (
+    lua_State *L, StkId dst, LuaRecordShape keys, LuaTableBatch *batch) {
+  Table *table;
+  int repeated = batch->retained == keys;
+  if (batch->page) luaC_endtablebatch(L, batch);
+  if (!batch->retained && luaW_iscollector(L)) return 0;
+  table = tryrecord(L, keys, 0, &batch->retained);
+  if (table == NULL) return 0;
+  table->arraydata = emptyrecordtags();
+  if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
+  else if (repeated)
+    luaC_begintablebatch(L, batch, table, sizeof(Table) + table->inline_bytes);
+  sethvalue2s(L, dst, table);
+  return 1;
+}
+
+int luaH_tryemptyrecord (lua_State *L, StkId dst, LuaRecordShape keys,
+                         LuaTableBatch *batch) {
+  GCObject *object;
+  Table *table;
+  if (!batch->page || batch->retained != keys || gethookmask(L) || !gcrunning(G(L)))
+    return startrecord(L, dst, keys, batch);
+  object = luaMP_taketaskslot(batch->page, 1);
+  luaC_inittasktable(object);
+  table = gco2t(object);
+  inittable(table, batch->size - sizeof(Table), cast(uintptr_t, L));
+  table->node = cast(Node *, keys);
+  table->flags = 0;
+  table->arraydata = emptyrecordtags();
+  sethvalue2s(L, dst, table);
+  if (++batch->count == batch->limit) luaC_endtablebatch(L, batch);
+  return 1;
 }
 
 Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,

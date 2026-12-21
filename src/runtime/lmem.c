@@ -1279,28 +1279,9 @@ l_sinline void chargetaskslots (lua_State *L, LuaAllocPage *page, size_t bytes,
   accountprivate(L, -cast(l_mem, bytes));
 }
 
-l_sinline void *taketaskslot (lua_State *L, LuaAllocPage *page, size_t size,
-                               int bitmap) {
-  LuaAllocBlock *block = page->local;
-  unsigned slot;
-  if (block != NULL) {
-    page->local = block->block.link.next;
-    slot = luaMP_slotindex(page, block);
-  }
-  else {
-    slot = page->virgin++;
-    block = luaMP_slotblock(page, slot);
-  }
-  __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
-                    __ATOMIC_RELAXED);
-  if (bitmap) {
-    uint64_t bit = UINT64_C(1) << (slot % 64);
-    lua_assert(!(page->trace_slots[slot / 64] & bit));
-    page->trace_slots[slot / 64] |= bit;
-    luaMP_taskbits(page)->young[slot / 64] |= bit;
-  }
-  chargetaskslots(L, page, size, 1, bitmap);
-  return block + 1;
+void luaM_chargetasktables (lua_State *L, LuaAllocPage *page, size_t bytes,
+                            unsigned count) {
+  chargetaskslots(L, page, bytes, count, 1);
 }
 
 static __attribute__((noinline)) LuaAllocPage *refilltaskpage (
@@ -1390,7 +1371,9 @@ l_sinline void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
     L->task_pages = L->task_owner->pages[index] = page;
     heap->page_bytes += page->bytes;
   }
-  return taketaskslot(L, page, size, bitmap);
+  void *slot = luaMP_taketaskslot(page, bitmap);
+  chargetaskslots(L, page, size, 1, bitmap);
+  return slot;
 }
 
 void *luaM_trytasktable (lua_State *L, size_t size, int refill) {

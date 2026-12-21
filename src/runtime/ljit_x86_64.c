@@ -1496,16 +1496,17 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                     cast(uintptr_t, writecapture), 1);
         break;
       case OP_NEWTABLE: case OP_SETFIELD:
+        argument(&e, 6, a);
         if (op == OP_NEWTABLE) {
-          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
-          argument(&e, 6, a);
+          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+          emit(&e, 0x49, 0x8d, 0x8c, 0x24);  /* rcx = &frame->batch */
+          word(&e, offsetof(LuaRecursiveFrame, batch));
           immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
-          budgetcall(&e, cast(uintptr_t, newlocalrecord), 1);
+          budgetcall(&e, cast(uintptr_t, luaH_tryemptyrecord), 1);
           pc++;  /* EXTRAARG */
         }
         else {
-          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
-          argument(&e, 6, a);
+          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
           immediate(&e, 2, recordoperand(p, cast_int(pc)));
           if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, p->k + c));
           else argument(&e, 1, c);

@@ -233,6 +233,33 @@ l_sinline void chargepage (lua_State *L, size_t bytes) {
   L->task_owner->heap.live_bytes += bytes;
 }
 
+/* The first table has already charged its slot and retained the layout.
+** The allocating execution owns this page until the next safepoint. */
+void luaC_begintablebatch (lua_State *L, LuaTableBatch *batch, Table *first,
+                           size_t size) {
+  LuaAllocPage *page = luaMP_page(cast(LuaAllocBlock *, first) - 1);
+  unsigned limit;
+  lua_assert(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
+  if (!luaMP_haslocal(page) || L->task_mark_scan) return;
+  limit = tasktablebatch(L, size, page->capacity - page->used);
+  if (limit != 0) {
+    batch->page = page;
+    batch->size = size;
+    batch->count = 0;
+    batch->limit = limit;
+  }
+}
+
+void luaC_endtablebatch (lua_State *L, LuaTableBatch *batch) {
+  lua_assert(luaMP_taskprivate(batch->page) && batch->count <= batch->limit);
+  if (batch->count != 0) {
+    size_t bytes = batch->size * batch->count;
+    luaM_chargetasktables(L, batch->page, bytes, batch->count);
+    chargepage(L, bytes);
+  }
+  batch->page = NULL;
+}
+
 unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
                                LuaTableRun *run) {
   size_t bytes;
@@ -269,10 +296,7 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
       (refill && luaW_iscollector(L))) return NULL;
   object = luaM_trytasktable(L, size, refill);
   if (object == NULL) return NULL;
-  luaC_initmark(object, LUA_TASK_PAGE_MARK);
-  object->tt = LUA_VTABLE;
-  object->next = NULL;
-  gco2t(object)->gcstate = LUA_TASK_PAGE_STATE;
+  luaC_inittasktable(object);
   chargepage(L, size);
   return object;
 }

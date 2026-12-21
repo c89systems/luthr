@@ -63,19 +63,6 @@ static int readlocalfield (LuaRecursiveFrame *frame, TValue *dst,
   return getfield(L, dst, receiver, frame->closure->p->k + k);
 }
 
-/* Use existing task pages or, outside tasks, the ordinary allocation
-** cache. Refills and shape retention failures resume at NEWTABLE. */
-static int newlocalrecord (LuaRecursiveFrame *frame, StkId dst, LuaRecordShape keys) {
-  lua_State *L = frame->thread;
-  Table *table;
-  /* Collector ownership is stable until we return to the VM. */
-  if (!frame->retained && luaW_iscollector(L)) return 0;
-  table = luaH_tryemptyrecord(L, keys, &frame->retained);
-  if (!table) return 0;
-  sethvalue2s(L, dst, table);
-  return 1;
-}
-
 /* The prototype keeps this interned key alive. Pack its predicted slot
 ** into the alignment bits so even A32 can pass the whole store in four
 ** registers. The live table must still confirm the key at that slot. */
@@ -90,9 +77,12 @@ static uintptr_t recordoperand (const Proto *p, int pc) {
   return cast(uintptr_t, key) | field;
 }
 
-static int storelocalfield (lua_State *L, TValue *receiver, uintptr_t operand,
-                            TValue *value) {
+static int storelocalfield (LuaRecursiveFrame *frame, TValue *receiver,
+                            uintptr_t operand, TValue *value) {
+  lua_State *L = frame->thread;
   TString *key = cast(TString *, operand & ~cast(uintptr_t, RECORD_SLOT_MASK));
+  /* A general barrier may publish the task heap. */
+  if (frame->batch.page) luaC_endtablebatch(L, &frame->batch);
   if (!ttistable(receiver)) return 0;
   return luaH_trysetrecord(L, hvalue(receiver), key, operand & RECORD_SLOT_MASK,
                            value);
@@ -131,19 +121,19 @@ static int freshrecord (const Proto *p, int store) {
 
 /* Within a nonparking activation a newly allocated receiver cannot age,
 ** gain a metatable or change layout. A young task-to-task edge needs the
-** outgoing-edge bit, but no remembered set entry. Active nursery scans
-** and external referents still go through the full barrier. */
-static int initlocalfield (lua_State *L, TValue *receiver, uintptr_t operand,
-                           TValue *value) {
+** outgoing-edge bit, but no remembered set entry. A scan or a failed
+** attempt to retain an external root requires the full barrier. */
+static int initlocalfield (LuaRecursiveFrame *frame, TValue *receiver,
+                           uintptr_t operand, TValue *value) {
+  lua_State *L = frame->thread;
   Table *table = hvalue(receiver);
   unsigned slot = operand & RECORD_SLOT_MASK;
   lua_assert(luaA_localtable(L, table) && !table->metatable);
   lua_assert(luaH_recordname(luaH_recordshape(table->node), slot) ==
              cast(TString *, operand & ~cast(uintptr_t, RECORD_SLOT_MASK)));
   if (luaC_tracing(L) || ttisnil(value) ||
-      (iscollectable(value) &&
-       (!ttistable(value) || !luaC_tryyounglink(L, table, hvalue(value)))))
-    return storelocalfield(L, receiver, operand, value);
+      (iscollectable(value) && !luaC_tryyounglink(L, table, value)))
+    return storelocalfield(frame, receiver, operand, value);
   luaO_storevalue(luaH_inlinerecordvalues(table) + slot, val_(value));
   luaH_setrecordtag(&table->arraydata, slot, rawtt(value));
   return 1;

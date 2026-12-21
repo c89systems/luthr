@@ -220,16 +220,17 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       }
       case OP_NEWTABLE: case OP_SETFIELD:
         budget(&e, 1);
-        move(&e, 0, GET_OPCODE(ins) == OP_NEWTABLE ? CLOSURE : THREAD);
+        addoffset(&e, 1, BASE, slot(a));
         if (GET_OPCODE(ins) == OP_NEWTABLE) {
-          addoffset(&e, 1, BASE, slot(a));
+          move(&e, 0, THREAD);
+          addoffset(&e, 3, CLOSURE, offsetof(LuaRecursiveFrame, batch));
           immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
-          call(&e, cast(uintptr_t, newlocalrecord));
+          call(&e, cast(uintptr_t, luaH_tryemptyrecord));
           pc++;  /* EXTRAARG */
         }
         else {
           unsigned c = GETARG_C(ins);
-          addoffset(&e, 1, BASE, slot(a));
+          move(&e, 0, CLOSURE);  /* recursive frame */
           immediate(&e, 2, recordoperand(p, cast_int(pc)));
           if (TESTARG_k(ins)) immediate(&e, 3, cast(uintptr_t, p->k + c));
           else addoffset(&e, 3, BASE, slot(c));

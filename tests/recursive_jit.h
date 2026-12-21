@@ -6,6 +6,7 @@ typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
   unsigned completed, nested_exit, cached, retained;
+  unsigned batched, batch_exit;
 } RecursiveProbe;
 
 static RecursiveProbe recursion[3];
@@ -23,11 +24,28 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   require(probe < recursion + 3);
   CallInfo *root = L->ci;
   unsigned ticks = L->poll_remaining;
+  const LuaTaskHeap *heap = &L->task_owner->heap;
+  size_t before = heap->nursery_bytes;
   unsigned pc = ((LuaRecursiveCode)probe->code)(L, base, frame);
   require(pc < site->words && ticks >= L->poll_remaining);
   require(root == L->ci);
-  if (frame->retained)
+  if (frame->batch.retained)
     probe->retained++;
+  /* build(n) produces exactly n+1 four-field records. Count the slots
+   * already charged and the pending suffix before the VM takes over. */
+  if (probe == recursion && frame->batch.page && frame->batch.count > 0) {
+    size_t size = sizeof(Table) + 4 * sizeof(Value);
+    size_t bytes = heap->nursery_bytes + frame->batch.count * size;
+    require(frame->batch.size == size &&
+            frame->batch.count < frame->batch.limit);
+    require(bytes < heap->nursery_limit);
+    if (frame->cursor != root)
+      probe->batch_exit++;
+    else if (GET_OPCODE(closure->p->code[pc]) == OP_RETURN1) {
+      require(bytes - before == ((size_t)ivalue(s2v(base)) + 1) * size);
+      probe->batched++;
+    }
+  }
   if (frame->layout[0] && frame->layout[1])
     probe->cached++;
   if (root != frame->cursor)
@@ -123,6 +141,8 @@ static void check_recursive(lua_State *L, int denied) {
   require(luaSC_destroy(L, &scheduler) == 0);
   if (!denied) {
     require(recursion[0].retained > 0);
+    require(recursion[0].batched > 0);
+    require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
     require(recursion[2].retained > 0);
     for (int i = 0; i < 3; ++i) {

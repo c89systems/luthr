@@ -3,6 +3,7 @@
 #define ljit_h
 
 #include "ldo.h"
+#include "lmempage.h"
 
 typedef struct LuaLoopFrame {
   lua_State *thread;
@@ -26,7 +27,7 @@ typedef struct LuaRecursiveFrame {
   CallInfo *cursor;
   lua_State *thread;
   int reserve;
-  LuaRecordShape retained;  /* layout rooted in this task nursery */
+  LuaTableBatch batch;
   Node *layout[LUA_RECURSIVE_HINTS];
   lu_byte index[LUA_RECURSIVE_HINTS];
 } LuaRecursiveFrame;

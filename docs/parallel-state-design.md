@@ -800,6 +800,16 @@ the table. The native activation remembers the last layout retained by
 the task's root directory. Reuse requires an open nursery and ends when
 execution returns to the VM.
 
+When a layout repeats, the native activation can keep allocating from
+the current private page. The batch limit is the smaller of the remaining
+page capacity and the number of records allowed through the next nursery
+poll. Each constructor takes one recycled slot or advances the page's
+unused-slot cursor. It marks the slot in both allocation and young-object
+bitmaps immediately. The allocator charges the actual slot count and
+payload bytes together at the limit, on a layout change, before a store
+that can publish the heap, or when native execution ends. A branch that
+skips a constructor consumes no space. Active nursery scans disable batching.
+
 The compiler can resolve a field store when every path to it allocates
 the same record in the receiver register and no intervening instruction
 can replace that register. It checks the key and slot against the
@@ -809,8 +819,10 @@ layout at execution time.
 
 Until the next safepoint the new record cannot age. A link to another
 table in the same task heap marks the record as containing references.
-It needs no remembered-set entry. Active nursery scans, external
-references, nil stores and collector tracing use the general store path.
+It needs no remembered-set entry. The task barrier can retain an external
+reference in the root directory without closing the batch. A full
+directory, active nursery scans, nil stores and collector tracing use
+the general store path.
 A refill falls back at the constructor. A nursery poll after a successful
 operation resumes at the following instruction. These bodies require Lua
 stack space and cannot run as replayable metamethods. If executable

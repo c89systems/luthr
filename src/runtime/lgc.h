@@ -528,25 +528,38 @@ l_sinline void luaC_notetaskedges (Table *table, uint64_t state) {
     luaC_settablestate(table, state | NURSERY_TASK_EDGES);
 }
 
-/* Only for an owner allocated since the last safepoint. It cannot be
-** old, so a link inside the same task heap needs no remembered entry.
-** During a nursery scan the regular barrier must also visit the target. */
-l_sinline int luaC_tryyounglink (lua_State *L, Table *owner, Table *target) {
-  uint64_t state = luaC_tablestate(owner);
-  if (L->task_mark_scan || !luaC_tasktablestate(owner, state) ||
-      !luaC_tasktable(target)) return 0;
-  luaC_notetaskedges(owner, state);
-  return 1;
-}
-
 LUAI_FUNC int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value);
 /* Record an edge from a proven private table without having to seal its heap. */
 LUAI_FUNC int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
                                 GCObject *value);
+
+/* Only for an owner allocated since the last safepoint. It cannot be
+** old, so a link inside the same task heap needs no remembered entry.
+** Retain other references without publishing a partially charged page. */
+l_sinline int luaC_tryyounglink (lua_State *L, Table *owner, const TValue *value) {
+  uint64_t state = luaC_tablestate(owner);
+  if (L->task_mark_scan || !luaC_tasktablestate(owner, state)) return 0;
+  if (!ttistable(value) || !luaC_tasktable(hvalue(value)))
+    return luaC_trytaskedge(L, owner, state, gcvalue(value));
+  luaC_notetaskedges(owner, state);
+  return 1;
+}
+
 LUAI_FUNC int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys);
 LUAI_FUNC int luaC_trytasklayout (lua_State *L, GCObject *keys);
 LUAI_FUNC int luaC_taskallocate (lua_State *L, GCObject *object, size_t bytes);
 LUAI_FUNC GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill);
+LUAI_FUNC void luaC_begintablebatch (lua_State *, LuaTableBatch *, Table *,
+                                     size_t);
+LUAI_FUNC void luaC_endtablebatch (lua_State *, LuaTableBatch *);
+
+l_sinline void luaC_inittasktable (GCObject *object) {
+  luaC_initmark(object, LUA_TASK_PAGE_MARK);
+  object->tt = LUA_VTABLE;
+  object->next = NULL;
+  gco2t(object)->gcstate = LUA_TASK_PAGE_STATE;
+}
+
 LUAI_FUNC unsigned luaC_trytasktablerun (lua_State *, size_t, unsigned,
                                          LuaTableRun *);
 LUAI_FUNC void luaC_linktasktablerun (lua_State *, Table *,
