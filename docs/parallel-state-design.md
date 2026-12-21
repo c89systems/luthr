@@ -774,12 +774,23 @@ and compact record constructors. Each call checks the actual closure,
 including when several closures share the same prototype. Hooks, active
 task stops, execution policies and collector tracing keep entry in the VM.
 
-Recursion uses one native activation. Each call reserves existing Lua
-stack space and saves a continuation offset in an unused `CallInfo`.
-Generated entry code initializes the temporary registers in each frame.
-A child return writes the result in the caller's function slot and
-branches to the saved continuation. Entry and return both check the
-remaining poll budget.
+Recursion uses one native activation. Generated code reloads the current
+upvalue cell at each capture read, including the recursive function
+itself. Private reads follow the open stack slot or closed value. Shared
+reads use the packed integer when present. For other values the reader
+checks the writer bit, reads the payload and tag, then verifies that the
+integer slot is still empty and the sequence has not changed. A failed
+check resumes at `GETUPVAL` with its destination untouched.
+
+Generated code checks the poll budget, hooks, task stops and collector
+tracing on each recursive call and return. A call also checks closure
+identity, available Lua stack space and the next unused `CallInfo` before
+saving the continuation offset and advancing the frame cursor. It
+initializes temporary registers in the new frame. A child return copies
+the payload and tag into the caller's function slot. With one call site
+it branches directly to the continuation. With several, it selects among
+the compiled return sites using the saved offset. The outermost return
+goes through the VM.
 
 The VM sees the outer frame while these nonparking operations run. If
 stack growth, a poll or a failed guard requires the interpreter inside

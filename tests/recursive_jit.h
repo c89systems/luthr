@@ -9,7 +9,8 @@ typedef struct {
   unsigned batched, batch_exit;
 } RecursiveProbe;
 
-static RecursiveProbe recursion[3];
+enum { recursive_sites = 4 };
+static RecursiveProbe recursion[recursive_sites];
 
 /* With a single worker, interpose only at entry. More ticks than the entire
  * forward body and a return in the original frame prove that the generated
@@ -19,9 +20,9 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   LClosure *closure = frame->closure;
   LuaLoopSite *site = closure->p->loops;
   RecursiveProbe *probe = recursion;
-  while (probe < recursion + 3 && probe->site != site)
+  while (probe < recursion + recursive_sites && probe->site != site)
     probe++;
-  require(probe < recursion + 3);
+  require(probe < recursion + recursive_sites);
   CallInfo *root = L->ci;
   unsigned ticks = L->poll_remaining;
   const LuaTaskHeap *heap = &L->task_owner->heap;
@@ -122,7 +123,20 @@ static void check_recursive(lua_State *L, int denied) {
                        " if n>0 then row.more=wrap(n-1,payload) end "
                        " return row end "
                        "for i=1,100 do assert(wrap(5,nil).head.number==5) end "
-                       "return build,fold,wrap,function() "
+                       "local current=1 "
+                       "local function relay(n) "
+                       " if n<=0 then return current end "
+                       " local v=relay(n-1) return v end "
+                       "for i=1,100 do current=i assert(relay(8)==i) end "
+                       "return build,fold,wrap,relay,function() "
+                       " local marker={} "
+                       " for i=1,16 do "
+                       "   for _,v in ipairs{math.maxinteger,marker,false,"
+                       "                     math.mininteger,-3.25,17} do "
+                       "     current=v assert(rawequal(relay(8),v)) "
+                       "   end "
+                       " end "
+                       " current=nil assert(relay(8)==nil) "
                        " local chain "
                        " for i=1,100 do chain=wrap(12,fold) end "
                        " local empty=wrap(2,nil) "
@@ -168,7 +182,7 @@ static void check_recursive(lua_State *L, int denied) {
                        " local deep=build(512) "
                        " assert(fold(deep)==131328) "
                        " return held end") == LUA_OK);
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < recursive_sites; ++i) {
     const LClosure *f = lua_topointer(L, i + 1);
     LuaLoopSite *site = f->p->loops;
     require(site && site->flags == LUA_CALL_RECURSIVE);
@@ -182,7 +196,7 @@ static void check_recursive(lua_State *L, int denied) {
   }
   require(luaSC_init(L, &scheduler, &config) == 0);
   lua_State *child = lua_newthread(L);
-  lua_pushvalue(L, 4);
+  lua_pushvalue(L, recursive_sites + 1);
   lua_xmove(L, child, 1);
   require(luaSC_submit(&scheduler, &task, child, 0) == 0);
   lua_pop(L, 1);
@@ -196,7 +210,7 @@ static void check_recursive(lua_State *L, int denied) {
     require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
     require(recursion[2].retained > 0);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < recursive_sites; ++i) {
       recursion[i].site->entry = recursion[i].code;
       require(recursion[i].completed > 0);
       if (i < 2)
@@ -205,7 +219,7 @@ static void check_recursive(lua_State *L, int denied) {
   }
   lua_gc(L, LUA_GCCOLLECT);
   lua_pushvalue(L, 2);
-  lua_pushvalue(L, 5);
+  lua_pushvalue(L, recursive_sites + 2);
   require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 190);
   lua_settop(L, 0);
   /* Two continuations with live values across the second call. Rebinding

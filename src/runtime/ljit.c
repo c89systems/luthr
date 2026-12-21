@@ -41,8 +41,7 @@ enum {
 unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
                             LClosure *closure) {
   const Proto *p = closure->p;
-  LuaRecursiveFrame frame = { .closure = closure, .cursor = L->ci, .thread = L,
-                              .reserve = 1 + p->numparams + p->maxstacksize };
+  LuaRecursiveFrame frame = { .closure = closure, .cursor = L->ci, .thread = L };
   unsigned resume = cast(LuaRecursiveCode, code)(L, base, &frame);
   CallInfo *ci = L->ci;
   if (frame.batch.page) luaC_endtablebatch(L, &frame.batch);
@@ -894,10 +893,15 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   /* Indexed accesses can include guards, an inlined access, and a miss call. */
   for (i = 0; i < site->words; i++) {
     OpCode op = GET_OPCODE(p->code[site->pc + i]);
-    if (site->flags == LUA_CALL_RECURSIVE &&
-        (op == OP_GETFIELD || op == OP_SETFIELD)) {
-      estimate += 224;  /* private record guards, access and helper */
-      continue;
+    if (site->flags == LUA_CALL_RECURSIVE) {
+      if (op == OP_GETUPVAL) {
+        estimate += 288;  /* private and versioned shared cell reads */
+        continue;
+      }
+      if (op == OP_GETFIELD || op == OP_SETFIELD || op == OP_CALL) {
+        estimate += 224;  /* private records or guarded call and resume */
+        continue;
+      }
     }
     switch (op) {
       case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;

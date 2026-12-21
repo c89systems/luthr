@@ -26,7 +26,6 @@ typedef struct LuaRecursiveFrame {
   LClosure *closure;
   CallInfo *cursor;
   lua_State *thread;
-  int reserve;
   LuaTableBatch batch;
   Node *layout[LUA_RECURSIVE_HINTS];
   lu_byte index[LUA_RECURSIVE_HINTS];

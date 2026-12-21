@@ -21,18 +21,22 @@ static void recordacquire (Emitter *e, unsigned base, unsigned offset) {
 #endif
 }
 
-static unsigned tracingmiss (Emitter *e) {
+static void testtracing (Emitter *e, unsigned global) {
   unsigned offset = offsetof(global_State, world) + offsetof(LuaWorld, control);
   _Static_assert(LUA_MARK_ACTIVE == 512, "trace bit");
 #if defined(__aarch64__)
-  memory(e, 0xf9400000, 1, THREAD, offsetof(lua_State, l_G), 8);
-  recordacquire(e, 1, offset);
+  memory(e, 0xf9400000, global, THREAD, offsetof(lua_State, l_G), 8);
+  recordacquire(e, global, offset);
   emit(e, 0xf277003f);  /* tst x1,#512 */
 #else
-  memory(e, 0xe5900000, 1, THREAD, offsetof(lua_State, l_G));
-  recordacquire(e, 1, offset);
+  memory(e, 0xe5900000, global, THREAD, offsetof(lua_State, l_G));
+  recordacquire(e, global, offset);
   emit(e, 0xe3110c02);  /* tst r1,#512 */
 #endif
+}
+
+static unsigned tracingmiss (Emitter *e) {
+  testtracing(e, 1);
   return jump(e, NE);
 }
 

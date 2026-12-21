@@ -1420,13 +1420,82 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
 
 #include "ljit_recursive.h"
 
-static CODEGEN unsigned char *tracingmiss (Emitter *e) {
+static CODEGEN void testtracing (Emitter *e) {
   emit(e, 0x49, 0x8b, 0x8e);  /* rcx = global */
   word(e, offsetof(lua_State, l_G));
   emit(e, 0x48, 0xf7, 0x81);
   word(e, offsetof(global_State, world) + offsetof(LuaWorld, control));
   word(e, LUA_MARK_ACTIVE);
+}
+
+static unsigned char *tracingmiss (Emitter *e) {
+  testtracing(e);
   return branch(e, NOT_EQUAL);
+}
+
+/* The cursor describes only reserved CallInfo entries. Leave it and the
+** caller's stack untouched until every guard on this edge succeeds. */
+static CODEGEN void checkself (Emitter *e, const Proto *p) {
+  checkbudget(e, cast_uint(p->sizecode) + 1);
+  checkhooks(e);
+  testtracing(e);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x83, 0xb9);  /* cmp dword [rcx + task_stops], 0 */
+  word(e, offsetof(global_State, task_stops));
+  emit(e, 0);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x44, 0x24, offsetof(LuaRecursiveFrame, cursor));
+}
+
+static CODEGEN void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc) {
+  checkself(e, p);
+  comparetag(e, a, ctb(LUA_VLCL));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x4c, 0x24, offsetof(LuaRecursiveFrame, closure));
+  emit(e, 0x49, 0x39, 0x8d);  /* cmp [r13 + func], rcx */
+  word(e, slot(a));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x8e);  /* rcx = stack_last - base in bytes */
+  word(e, offsetof(lua_State, stack_last.p));
+  emit(e, 0x4c, 0x29, 0xe9, 0x48, 0x81, 0xf9);
+  word(e, childbytes(p, a));
+  exitif(e, BE);
+  emit(e, 0x48, 0x8b, 0x40, offsetof(CallInfo, next));
+  emit(e, 0x48, 0x85, 0xc0);
+  exitif(e, EQUAL);
+  emit(e, 0xc7, 0x40, offsetof(CallInfo, u.continuation));
+  word(e, pc + 1);
+  emit(e, 0x49, 0x89, 0x44, 0x24, offsetof(LuaRecursiveFrame, cursor));
+  emit(e, 0x49, 0x81, 0xc5);  /* add r13, child offset */
+  word(e, slot(a + 1));
+  charge(e);
+}
+
+/* rsi points at the live result. Copy only the TValue, preserving the
+** stack slot's close-list delta. The root returns through the VM. */
+static CODEGEN void popself (Emitter *e, const Proto *p, unsigned calls) {
+  checkself(e, p);
+  emit(e, 0x49, 0x39, 0x86);  /* cmp [r14 + ci], rax */
+  word(e, offsetof(lua_State, ci));
+  exitif(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x16, 0x0f, 0xb6, 0x4e, offsetof(TValue, tt_));
+  emit(e, 0x49, 0x89, 0x55, cast_byte(-sizeof(StackValue)));
+  emit(e, 0x41, 0x88, 0x4d, cast_byte(offsetof(TValue, tt_) - sizeof(StackValue)));
+  emit(e, 0x48, 0x8b, 0x48, offsetof(CallInfo, previous));
+  emit(e, 0x49, 0x89, 0x4c, 0x24, offsetof(LuaRecursiveFrame, cursor));
+  if (calls > 1)
+    emit(e, 0x8b, 0x40, offsetof(CallInfo, u.continuation));
+  charge(e);
+}
+
+/* Re-read the live binding. The ordinary capture guards handle private
+** stack slots, closed cells, packed integers and versioned shared values. */
+static CODEGEN void selfcapture (Emitter *e, unsigned a, unsigned b) {
+  emit(e, 0x49, 0x8b, 0x44, 0x24, offsetof(LuaRecursiveFrame, closure));
+  emit(e, 0x48, 0x8b, 0x80);
+  word(e, offsetof(LClosure, upvals) + b * sizeof(UpVal *));
+  loadcapture(e, 0);
+  storecapture(e, a);
 }
 
 /* Private records have inline values and one tag byte per slot. Never
@@ -1559,6 +1628,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
   const int recursive = p->loops && p->loops->flags == LUA_CALL_RECURSIVE;
   const unsigned char *labels[LUA_NATIVE_CALL_WORDS + 1] = {NULL};
   NativeJump jumps[3 * LUA_NATIVE_CALL_WORDS];
+  SelfCalls calls = {0};
   unsigned pc, njumps = 0;
   preserveregisters(&e);
   emit(&e, 0x49, 0x89, 0xfe);  /* r14 = thread */
@@ -1580,7 +1650,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     switch (op) {
       case OP_RETURN1:
         if (recursive) {
-          argument(&e, 1, a);  /* rcx = result */
+          argument(&e, 6, a);  /* rsi = result */
           jumps[njumps++] = (NativeJump){branch(&e, 0), LUA_NATIVE_CALL_WORDS};
           continue;
         }
@@ -1606,10 +1676,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         continue;
       case OP_GETUPVAL:
         if (recursive) {
-          emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xe6);  /* thread, frame */
-          argument(&e, 2, a);
-          indexarg(&e, 1, b);
-          call(&e, cast(uintptr_t, selfcapture), 1);
+          selfcapture(&e, a, b);
           break;
         }
         captureadd(&e, p, pc, jumps, &njumps);
@@ -1629,15 +1696,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         break;
       case OP_CALL:
         if (recursive) {
-          checkbudget(&e, cast_uint(p->sizecode) + 1);
-          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
-          argument(&e, 6, a);
-          emit(&e, 0x4c, 0x89, 0xe2);  /* rdx = frame */
-          indexarg(&e, 1, pc + 1);
-          call(&e, cast(uintptr_t, pushself), 1);
-          emit(&e, 0x49, 0x81, 0xc5);  /* add r13, child offset */
-          word(&e, slot(a + 1));
-          charge(&e);
+          calls.pc[calls.count++] = cast_byte(pc);
+          pushself(&e, p, a, pc);
           jumps[njumps++] = (NativeJump){branch(&e, 0), 0};
           continue;
         }
@@ -1721,20 +1781,20 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     charge(&e);
   }
   if (recursive) {
+    unsigned i;
     labels[LUA_NATIVE_CALL_WORDS] = e.next;
-    checkbudget(&e, cast_uint(p->sizecode) + 1);
-    emit(&e, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xee, 0x4c, 0x89, 0xe2);
-    call(&e, cast(uintptr_t, popself), 1);
-    charge(&e);
-    for (pc = 0; pc < cast_uint(p->sizecode); ++pc) {
-      unsigned char *next;
-      if (GET_OPCODE(p->code[pc]) != OP_CALL) continue;
-      emit(&e, 0x83, 0xf8, pc + 1);  /* cmp eax, continuation */
-      next = branch(&e, NOT_EQUAL);
+    popself(&e, p, calls.count);
+    for (i = 0; i < calls.count; i++) {
+      unsigned char *next = NULL;
+      pc = calls.pc[i];
+      if (i + 1 < calls.count) {
+        emit(&e, 0x83, 0xf8, pc + 1);  /* cmp eax, continuation */
+        next = branch(&e, NOT_EQUAL);
+      }
       emit(&e, 0x49, 0x81, 0xed);  /* sub r13, child offset */
       word(&e, slot(GETARG_A(p->code[pc]) + 1));
       linkbranch(&e, branch(&e, 0), labels[pc + 1]);
-      linkbranch(&e, next, e.next);
+      if (next) linkbranch(&e, next, e.next);
     }
   }
   for (pc = 0; pc < njumps; pc++)

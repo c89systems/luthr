@@ -163,10 +163,112 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
 #include "ljit_recursive.h"
 #include "ljit_arm_record.h"
 
+/* Call and return share the same admission checks. Keep the return
+** operand in x3/r3. On success x0/r0 holds the reserved frame cursor. */
+static void checkself (Emitter *e, const Proto *p) {
+  compare(e, BUDGET, cast_uint(p->sizecode) + 1);
+  branch(e, LS, EXIT_LABEL);
+  checkhooks(e);
+  testtracing(e, 0);
+  branch(e, NE, EXIT_LABEL);
+  immediate(e, 1, offsetof(global_State, task_stops));
+#if defined(__aarch64__)
+  emit(e, 0x8b010001);  /* add x1,x0,x1 */
+  emit(e, 0x88dffc21);  /* ldar w1,[x1] */
+  memory(e, 0xf9400000, 0, CLOSURE, offsetof(LuaRecursiveFrame, cursor), 8);
+#else
+  emit(e, 0xe7901001);  /* ldr r1,[r0,r1] */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  memory(e, 0xe5900000, 0, CLOSURE, offsetof(LuaRecursiveFrame, cursor));
+#endif
+  compare(e, 1, 0);
+  branch(e, NE, EXIT_LABEL);
+}
+
+/* A side exit before the commit leaves the original CALL untouched. */
+static void pushself (Emitter *e, const Proto *p, unsigned a, unsigned pc) {
+  checkself(e, p);
+  guardtag(e, a, ctb(LUA_VLCL));
+#if defined(__aarch64__)
+  loadvalue(e, 1, a);
+  memory(e, 0xf9400000, 2, CLOSURE, offsetof(LuaRecursiveFrame, closure), 8);
+  comparex(e, 1, 2);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, 1, THREAD, offsetof(lua_State, stack_last.p), 8);
+  emit(e, 0xcb140021);  /* sub x1,x1,x20 */
+  immediate(e, 2, childbytes(p, a));
+  comparex(e, 1, 2);
+  branch(e, LS, EXIT_LABEL);
+  memory(e, 0xf9400000, 0, 0, offsetof(CallInfo, next), 8);
+  comparex(e, 0, 31);
+  branch(e, EQ, EXIT_LABEL);
+  immediate(e, 1, pc + 1);
+  memory(e, 0xb9000000, 1, 0, offsetof(CallInfo, u.continuation), 4);
+  memory(e, 0xf9000000, 0, CLOSURE, offsetof(LuaRecursiveFrame, cursor), 8);
+#else
+  memory(e, 0xe5900000, 1, BASE, slot(a));
+  memory(e, 0xe5900000, 2, CLOSURE, offsetof(LuaRecursiveFrame, closure));
+  emit(e, 0xe1510002);  /* cmp r1,r2 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 1, THREAD, offsetof(lua_State, stack_last.p));
+  emit(e, 0xe0411005);  /* sub r1,r1,r5 */
+  immediate(e, 2, childbytes(p, a));
+  emit(e, 0xe1510002);  /* cmp r1,r2 */
+  branch(e, LS, EXIT_LABEL);
+  memory(e, 0xe5900000, 0, 0, offsetof(CallInfo, next));
+  compare(e, 0, 0);
+  branch(e, EQ, EXIT_LABEL);
+  immediate(e, 1, pc + 1);
+  memory(e, 0xe5800000, 1, 0, offsetof(CallInfo, u.continuation));
+  memory(e, 0xe5800000, 0, CLOSURE, offsetof(LuaRecursiveFrame, cursor));
+#endif
+  addoffset(e, 0, BASE, slot(a + 1));
+  move(e, BASE, 0);
+  charge(e);
+  branch(e, ALWAYS, 0);
+}
+
+/* The root returns through the interpreter. A child copies only its
+** value and tag to base[-1] and dispatches its saved bytecode offset. */
+static void popself (Emitter *e, const Proto *p, unsigned calls) {
+  checkself(e, p);
+#if defined(__aarch64__)
+  _Static_assert(sizeof(StackValue) == 16 && offsetof(TValue, tt_) == 8,
+                 "return slot offsets");
+  memory(e, 0xf9400000, 1, THREAD, offsetof(lua_State, ci), 8);
+  comparex(e, 0, 1);
+  branch(e, EQ, EXIT_LABEL);
+  memory(e, 0xf9400000, 1, 3, 0, 8);
+  memory(e, 0x39400000, 2, 3, offsetof(TValue, tt_), 1);
+  emit(e, 0xf81f0281);  /* stur x1,[x20,#-16] */
+  emit(e, 0x381f8282);  /* sturb w2,[x20,#-8] */
+  memory(e, 0xf9400000, 1, 0, offsetof(CallInfo, previous), 8);
+  memory(e, 0xf9000000, 1, CLOSURE, offsetof(LuaRecursiveFrame, cursor), 8);
+  if (calls > 1)
+    memory(e, 0xb9400000, 0, 0, offsetof(CallInfo, u.continuation), 4);
+#else
+  memory(e, 0xe5900000, 1, THREAD, offsetof(lua_State, ci));
+  emit(e, 0xe1500001);  /* cmp r0,r1 */
+  branch(e, EQ, EXIT_LABEL);
+  memory(e, 0xe5900000, 1, 3, 0);
+  memory(e, 0xe5900000, 2, 3, 4);
+  memory(e, 0xe5d00000, 12, 3, offsetof(TValue, tt_));
+  memory(e, 0xe5000000, 1, BASE, sizeof(StackValue));
+  memory(e, 0xe5000000, 2, BASE, sizeof(StackValue) - 4);
+  memory(e, 0xe5400000, 12, BASE, sizeof(StackValue) - offsetof(TValue, tt_));
+  memory(e, 0xe5900000, 1, 0, offsetof(CallInfo, previous));
+  memory(e, 0xe5800000, 1, CLOSURE, offsetof(LuaRecursiveFrame, cursor));
+  if (calls > 1)
+    memory(e, 0xe5900000, 0, 0, offsetof(CallInfo, u.continuation));
+#endif
+  charge(e);
+}
+
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const int recursive = p->loops && p->loops->flags == LUA_CALL_RECURSIVE;
+  SelfCalls calls = {0};
   unsigned pc;
   if (p->sizecode > LUA_NATIVE_CALL_WORDS) return 0;
   callbackframe(&e);
@@ -197,7 +299,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         tag(&e, a, LUA_VNIL);
         break;
       case OP_GETUPVAL:
-        if (recursive) capture(&e, cast(uintptr_t, selfcapture), a, b);
+        if (recursive) selfcapture(&e, a, b);
         else {
 #if defined(__aarch64__)
           captureadd(&e, p, pc);
@@ -267,17 +369,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       }
       case OP_CALL:
         if (recursive) {
-          compare(&e, BUDGET, cast_uint(p->sizecode) + 1);
-          branch(&e, LS, EXIT_LABEL);
-          move(&e, 0, THREAD);
-          addoffset(&e, 1, BASE, slot(a));
-          move(&e, 2, CLOSURE);
-          immediate(&e, 3, pc + 1);
-          readcall(&e, cast(uintptr_t, pushself));
-          addoffset(&e, 0, BASE, slot(a + 1));
-          move(&e, BASE, 0);
-          charge(&e);
-          branch(&e, ALWAYS, 0);
+          calls.pc[calls.count++] = cast_byte(pc);
+          pushself(&e, p, a, pc);
           continue;
         }
         checkhooks(&e);
@@ -296,19 +389,16 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     charge(&e);
   }
   if (recursive) {
+    unsigned i;
     e.labels[LUA_NATIVE_CALL_WORDS] = e.count;
-    compare(&e, BUDGET, cast_uint(p->sizecode) + 1);
-    branch(&e, LS, EXIT_LABEL);
-    move(&e, 0, THREAD);
-    move(&e, 1, BASE);
-    move(&e, 2, CLOSURE);
-    readcall(&e, cast(uintptr_t, popself));
-    charge(&e);
-    for (pc = 0; pc < cast_uint(p->sizecode); ++pc) {
-      unsigned next;
-      if (GET_OPCODE(p->code[pc]) != OP_CALL) continue;
-      compare(&e, 0, pc + 1);
-      next = jump(&e, NE);
+    popself(&e, p, calls.count);
+    for (i = 0; i < calls.count; i++) {
+      unsigned next = 0;
+      pc = calls.pc[i];
+      if (i + 1 < calls.count) {
+        compare(&e, 0, pc + 1);
+        next = jump(&e, NE);
+      }
       immediate(&e, 1, slot(GETARG_A(p->code[pc]) + 1));
 #if defined(__aarch64__)
       emit(&e, 0xcb010294);  /* sub x20,x20,x1 */
@@ -316,7 +406,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       emit(&e, 0xe0455001);  /* sub r5,r5,r1 */
 #endif
       branch(&e, ALWAYS, pc + 1);
-      if (!linkbranch(&e, next, e.count)) return 0;
+      if (next && !linkbranch(&e, next, e.count)) return 0;
     }
   }
   e.labels[EXIT_LABEL] = e.count;

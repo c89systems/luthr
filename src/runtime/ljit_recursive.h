@@ -2,35 +2,22 @@
 
 #include "lworld.h"
 
-/* Each GETUPVAL must observe the live cell, even for the self reference. */
-static int selfcapture (lua_State *L, LuaRecursiveFrame *frame, TValue *dst,
-                        unsigned index) {
-  return readcapture(L, frame->closure, dst, index);
+_Static_assert(sizeof(unsigned) == 4 && LUA_CELL_WRITING == 1,
+               "word-sized continuations and low-bit writer guard");
+
+/* Relative to the parent's base. Leave room for the incoming arguments
+** and the complete child frame, even on a side exit into the interpreter. */
+static unsigned childbytes (const Proto *p, unsigned a) {
+  return slot(a + 1 + p->numparams + p->maxstacksize);
 }
 
-/* Reserve space without publishing a partial frame. All helpers in this
-** body are nonparking. A miss leaves the original CALL for the VM. */
-static int pushself (lua_State *L, StkId func, LuaRecursiveFrame *frame,
-                     unsigned continuation) {
-  CallInfo *child = frame->cursor->next;
-  if (!ttisLclosure(s2v(func)) || clLvalue(s2v(func)) != frame->closure ||
-      child == NULL || L->stack_last.p - func <= frame->reserve ||
-      gethookmask(L) || luaTK_hasstops(L) || luaC_tracing(L))
-    return 0;
-  child->u.continuation = continuation;
-  frame->cursor = child;
-  return 1;
-}
-
-static unsigned popself (lua_State *L, StkId base, LuaRecursiveFrame *frame,
-                         StkId result) {
-  CallInfo *child = frame->cursor;
-  if (child == L->ci || gethookmask(L) || luaTK_hasstops(L) || luaC_tracing(L))
-    return 0;
-  setobjs2s(L, base - 1, result);
-  frame->cursor = child->previous;
-  return child->u.continuation;
-}
+/* Only a CALL in this body can have pushed a child. Collect its real
+** resume labels while lowering. The last label needs no comparison and
+** a single call site needs no dispatch load at all. */
+typedef struct SelfCalls {
+  unsigned count;
+  lu_byte pc[LUA_NATIVE_CALL_WORDS];
+} SelfCalls;
 
 /* A native read missed its private layout guard. Remember only the slot,
 ** never the tag or payload. No hint outlives the nonparking activation. */

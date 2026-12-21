@@ -2889,9 +2889,30 @@ static void check_native_capture_race(lua_State *L, int joining) {
       "    end "
       "  end return 51 "
       "end, read";
-  const char *script = joining == 2 ? trace_script
-                       : joining    ? joining_script
-                                    : writing_script;
+  static const char recursive_script[] =
+      "local value,marker=41,{} "
+      "local function read(n) "
+      "  if n<=0 then return value end "
+      "  local v=read(n-1) return v end "
+      "local function original() return value end "
+      "local function alternate() return marker end "
+      "for i=1,100 do assert(read(6)==41) end "
+      "return function(reader) "
+      "  start_capture_race() "
+      "  if reader then "
+      "    for i=1,4000 do "
+      "      local v=read(6) assert(v==41 or rawequal(v,marker)) "
+      "    end "
+      "  else "
+      "    for i=1,2000 do "
+      "      value=marker debug.upvaluejoin(read,1,alternate,1) "
+      "      value=41 debug.upvaluejoin(read,1,original,1) "
+      "    end "
+      "  end return 51 "
+      "end,read";
+  const char *scripts[] = {writing_script, joining_script, trace_script,
+                           recursive_script};
+  const char *script = scripts[joining];
   require(pthread_barrier_init(&capture_start, NULL, 3) == 0);
   lua_pushcfunction(L, start_capture_race);
   lua_setglobal(L, "start_capture_race");
@@ -2900,8 +2921,10 @@ static void check_native_capture_race(lua_State *L, int joining) {
   require(luaL_dostring(L, script) == LUA_OK);
   callback = lua_topointer(L, 2);
   require(callback != NULL);
-  if (joining == 2) {
+  if (joining >= 2) {
     require(callback->p->sizeloops == 1);
+    if (joining == 3)
+      require(callback->p->loops[0].flags == LUA_CALL_RECURSIVE);
     require(callback->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   } else {
     require(callback->p->nativecall != NULL);
@@ -3006,6 +3029,7 @@ int main(int argc, char **argv) {
     check_native_capture_values(L);
     check_native_capture_race(L, 1);
     check_native_capture_race(L, 2);
+    check_native_capture_race(L, 3);
   } else if (strcmp(argv[1], "native_calls") == 0) {
     check_native_calls(L);
     check_native_argument_values(L, 1);

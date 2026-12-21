@@ -125,6 +125,72 @@ static void captureload (Emitter *e, unsigned reg, unsigned index) {
   capture(e, cast(uintptr_t, readcapture), reg, index);
 }
 
+/* The callback prologue saved LR, so it can retain the current UpVal.
+** LDREXD reads each aligned 64-bit word atomically on ARMv7. */
+static void cellword (Emitter *e, unsigned pairreg, unsigned offset) {
+  addoffset(e, 2, 14, offset);
+  emit(e, 0xe1b20f9f | (pairreg << 12));  /* ldrexd pair,[r2] */
+  emit(e, 0xf57ff01f);  /* clrex */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+}
+
+/* Mirror luaF_tryloadshared. Keep r0:r1 and ip live until the second
+** integer and sequence reads have validated the wide value. */
+static void sharedcapture (Emitter *e) {
+  unsigned packed, done;
+  cellword(e, 0, offsetof(UpVal, integer));
+  emit(e, 0xe1902001);  /* orrs r2,r0,r1 */
+  packed = jump(e, NE);
+  cellword(e, 10, offsetof(UpVal, sequence));
+  emit(e, 0xe31a0001);  /* tst r10,#LUA_CELL_WRITING */
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 0, offsetof(UpVal, value.value_));
+  memory(e, 0xe5d00000, 12, 14, offsetof(UpVal, value.tt_));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  cellword(e, 2, offsetof(UpVal, integer));
+  emit(e, 0xe1922003);  /* orrs r2,r2,r3 */
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 2, offsetof(UpVal, sequence));
+  emit(e, 0xe15a0002);  /* cmp r10,r2 */
+  emit(e, 0x015b0003);  /* cmpeq r11,r3 */
+  branch(e, NE, EXIT_LABEL);
+  done = jump(e, ALWAYS);
+  if (!linkbranch(e, packed, e->count)) return;
+  emit(e, 0xe2211102);  /* eor r1,r1,#0x80000000 */
+  immediate(e, 12, LUA_VNUMINT);
+  (void)linkbranch(e, done, e->count);
+}
+
+static void selfcapture (Emitter *e, unsigned reg, unsigned index) {
+  unsigned shared, closed, copy, done;
+  memory(e, 0xe5900000, 2, CLOSURE, offsetof(LuaRecursiveFrame, closure));
+  memory(e, 0xe5900000, 14, 2, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  memory(e, 0xe5900000, 2, 14, offsetof(UpVal, sharing));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  emit(e, 0xe1520000 | THREAD);
+  shared = jump(e, NE);
+  memory(e, 0xe5900000, 2, 14, offsetof(UpVal, owner));
+  compare(e, 2, 0);
+  closed = jump(e, EQ);
+  memory(e, 0xe5900000, 2, 14, offsetof(UpVal, level));
+  memory(e, 0xe5900000, 3, THREAD, offsetof(lua_State, stack.p));
+  emit(e, 0xe0822003);  /* add r2,r2,r3 */
+  copy = jump(e, ALWAYS);
+  if (!linkbranch(e, closed, e->count)) return;
+  addoffset(e, 2, 14, offsetof(UpVal, value));
+  if (!linkbranch(e, copy, e->count)) return;
+  memory(e, 0xe5900000, 0, 2, 0);
+  memory(e, 0xe5900000, 1, 2, 4);
+  memory(e, 0xe5d00000, 12, 2, offsetof(TValue, tt_));
+  done = jump(e, ALWAYS);
+  if (!linkbranch(e, shared, e->count)) return;
+  sharedcapture(e);
+  if (!linkbranch(e, done, e->count)) return;
+  storevalue(e, reg);
+  storetag(e, reg);
+}
+
 static void moveorload (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
   unsigned a = GETARG_A(ins);
   if (op == OP_MOVE) {

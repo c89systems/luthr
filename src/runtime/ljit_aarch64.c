@@ -116,17 +116,9 @@ static void comparex (Emitter *e, unsigned left, unsigned right) {
   emit(e, UINT32_C(0xeb00001f) | (right << 16) | (left << 5));  /* cmp x */
 }
 
-/* A bounded call owns private stack slots and closed private cells. Shared
-** captures still use the common versioned reader. */
-static void captureload (Emitter *e, unsigned reg, unsigned index) {
-  unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
-  unsigned shared, closed, copy, done;
-  addoffset(e, 9, CLOSURE, binding);
-  loadacquire(e, 9, 9);
-  addoffset(e, 12, 9, offsetof(UpVal, sharing));
-  loadacquire(e, 12, 12);
-  comparex(e, 12, THREAD);
-  shared = jump(e, NE);
+/* x9 is the current cell. A bounded call owns both private slot forms. */
+static void privatecapture (Emitter *e, unsigned reg) {
+  unsigned closed, copy;
   memory(e, 0xf9400000, 10, 9, offsetof(UpVal, owner), 8);
   comparex(e, 10, 31);
   closed = jump(e, EQ);
@@ -141,10 +133,65 @@ static void captureload (Emitter *e, unsigned reg, unsigned index) {
   memory(e, 0x39400000, 13, 10, offsetof(TValue, tt_), 1);
   storevalue(e, reg, 11);
   storetag(e, reg, 13);
+}
+
+static void cellword (Emitter *e, unsigned dst, unsigned offset) {
+  addoffset(e, 2, 9, offset);
+  loadacquire(e, dst, 2);
+}
+
+/* Mirror luaF_tryloadshared. Keep the wide payload and tag in registers
+** until both the integer mode and the sequence have been validated. */
+static void sharedcapture (Emitter *e, unsigned reg) {
+  unsigned packed, done;
+  cellword(e, 11, offsetof(UpVal, integer));
+  comparex(e, 11, 31);
+  packed = jump(e, NE);
+  cellword(e, 10, offsetof(UpVal, sequence));
+  emit(e, 0xf240015f);  /* tst x10,#LUA_CELL_WRITING */
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 11, offsetof(UpVal, value.value_));
+  addoffset(e, 2, 9, offsetof(UpVal, value.tt_));
+  emit(e, 0x08dffc4d);  /* ldarb w13,[x2] */
+  cellword(e, 12, offsetof(UpVal, integer));
+  comparex(e, 12, 31);
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 12, offsetof(UpVal, sequence));
+  comparex(e, 12, 10);
+  branch(e, NE, EXIT_LABEL);
+  done = jump(e, ALWAYS);
+  if (!linkbranch(e, packed, e->count)) return;
+  emit(e, 0xd241016b);  /* eor x11,x11,#LUA_MININTEGER */
+  immediate(e, 13, LUA_VNUMINT);
+  if (!linkbranch(e, done, e->count)) return;
+  storevalue(e, reg, 11);
+  storetag(e, reg, 13);
+}
+
+static void loadbinding (Emitter *e, unsigned reg, unsigned index, int recursive) {
+  unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
+  unsigned shared, done;
+  if (recursive)
+    memory(e, 0xf9400000, 9, CLOSURE, offsetof(LuaRecursiveFrame, closure), 8);
+  addoffset(e, 9, recursive ? 9 : CLOSURE, binding);
+  loadacquire(e, 9, 9);
+  cellword(e, 12, offsetof(UpVal, sharing));
+  comparex(e, 12, THREAD);
+  shared = jump(e, NE);
+  privatecapture(e, reg);
   done = jump(e, ALWAYS);
   if (!linkbranch(e, shared, e->count)) return;
-  capture(e, cast(uintptr_t, readcapture), reg, index);
+  if (recursive) sharedcapture(e, reg);
+  else capture(e, cast(uintptr_t, readcapture), reg, index);
   (void)linkbranch(e, done, e->count);
+}
+
+static void captureload (Emitter *e, unsigned reg, unsigned index) {
+  loadbinding(e, reg, index, 0);
+}
+
+static void selfcapture (Emitter *e, unsigned reg, unsigned index) {
+  loadbinding(e, reg, index, 1);
 }
 
 static void addimmediate (Emitter *e, unsigned reg, int value) {
