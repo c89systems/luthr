@@ -177,8 +177,11 @@ at 4096 per VM on 64-bit platforms and 256 on 32-bit platforms.
 
 When a detached task needs a new native stack, the scheduler maps up to
 16 stacks together. Each stack has its own guard page at each end and can
-be released independently. The scheduler releases any unused part of the
-mapping at shutdown. If a batch cannot be mapped or protected, the scheduler
+be released independently. When trimming the cache or shutting down, the
+scheduler combines consecutive retired stacks that touch in virtual memory
+into one unmap operation. A live stack or an unused part of the reservation
+ends the range. Shutdown also releases the unused part of the reservation.
+If a batch cannot be mapped or protected, the scheduler
 discards it and switches to individual mappings. Allocation can still fail
 synchronously before admission.
 
@@ -264,7 +267,9 @@ usual routing.
 
 A carrier can drain a group while others steal from it. A worker parking
 in the group can pass its slot directly to the next eligible FIFO head.
-The queue lock serializes selection with thieves. Direct handoffs count
+The queue lock serializes selection with thieves. While holding it, the
+worker can prefetch the following queued continuation's stack gate and
+saved context without reserving that continuation. Direct handoffs count
 toward the periodic peer check every 61 dispatches on a multislot scheduler.
 Competing broadcasts, continuation turns, provider yields and native
 returns go through ordinary selection.

@@ -2279,6 +2279,31 @@ static LuaScheduledTask *poolspawns (LuaScheduler *s, LuaScheduledTask *batch) {
   return batch;
 }
 
+/* Retired stacks have already surrendered their sanitizer registrations.
+** Join adjacent mappings in either order, never crossing a live stack or
+** an unissued part of a reserve. No scheduler lock or allocation needed. */
+static void releasespawns (LuaScheduledTask *batch) {
+  LuaFiberStack run;
+  if (batch == NULL) return;
+  run = batch->fiber.stack;
+  unpinspawn(batch);
+  while ((batch = batch->next) != NULL) {
+    LuaFiberStack stack = batch->fiber.stack;
+    uintptr_t start = cast(uintptr_t, run.mapping);
+    uintptr_t next = cast(uintptr_t, stack.mapping);
+    unpinspawn(batch);
+    if (next < start && start - next == stack.mapping_size)
+      run.mapping = stack.mapping;
+    else if (next < start || next - start != run.mapping_size) {
+      luaCT_unmap(run);
+      run = stack;
+      continue;
+    }
+    run.mapping_size += stack.mapping_size;
+  }
+  luaCT_unmap(run);
+}
+
 static void retirespawned (LuaScheduler *s, LuaScheduledTask *task,
                            LuaExecutionSlot *local, LuaScheduledTask *batch) {
   unsigned shard = task->root.shard;
@@ -2295,10 +2320,7 @@ static void retirespawned (LuaScheduler *s, LuaScheduledTask *task,
   __atomic_fetch_add(&thread->operation_roots, 1, __ATOMIC_RELEASE);
   if (luaSC_collect(NULL, task, &status, &results) != LUA_OK) abort();
   if (batch != NULL) batch = poolspawns(s, batch);
-  for (LuaScheduledTask *item = batch; item != NULL; item = item->next) {
-    unpinspawn(item);
-    luaCT_unmap(item->fiber.stack);
-  }
+  releasespawns(batch);
   lua_lock(thread);
   while (batch != NULL) {
     LuaScheduledTask *next = batch->next;
@@ -2365,6 +2387,15 @@ static LuaScheduledTask *takebatchhead (LuaCarrier *carrier,
   lua_assert(runnableon(peer, carrier, 1) && !retainedwork(peer));
   slot->recent_turns = 0;
   peer->turn = TURN_NORMAL;
+  /* The queue lock pins the following continuation. Bring its stack
+  ** gate and saved context into cache while this one runs. */
+  if (peer->next != NULL && peer->next->batched) {
+    LuaScheduledTask *next = peer->next;
+    __builtin_prefetch(&next->root.thread->stack_gate, 1, 3);
+    __builtin_prefetch(next->root.thread, 1, 3);
+    __builtin_prefetch(&next->fiber.context, 0, 3);
+    __builtin_prefetch(&next->fiber.execution, 1, 3);
+  }
   dequeueordinary(slot, peer);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
   if (s->config.slots > 1) localdispatch(slot);
@@ -2629,12 +2660,11 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
   __atomic_store_n(&G(L)->scheduler_slots, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s->ready, 0, __ATOMIC_RELEASE);
   freecollectors(s);
+  releasespawns(s->spare);
   while (s->spare != NULL) {
     LuaScheduledTask *task = s->spare;
     s->spare = task->next;
     s->spare_count--;
-    unpinspawn(task);
-    luaCT_unmap(task->fiber.stack);
     luaM_freescheduler(L, task, sizeof(*task));
   }
   lua_assert(s->spare_count == 0);
@@ -2643,12 +2673,11 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
     LuaExecutionSlot *slot = &s->slots[i];
     /* Carriers have joined and cached stacks have surrendered their
     ** execution contexts and sanitizer registrations. */
+    releasespawns(slot->idle_spawns);
     while (slot->idle_spawns != NULL) {
       LuaScheduledTask *task = slot->idle_spawns;
       slot->idle_spawns = task->next;
       slot->idle_spawn_count--;
-      unpinspawn(task);
-      luaCT_unmap(task->fiber.stack);
       luaM_freescheduler(L, task, sizeof(*task));
     }
     lua_assert(slot->idle_spawn_count == 0);

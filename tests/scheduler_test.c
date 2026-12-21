@@ -3470,12 +3470,24 @@ static void spawn_bursts(struct fixture *f) {
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
   submit(f, 0,
-         "local function child(c, n) c:send(n) end "
+         /* Hold every eighth stack across the retirement of its neighbours.
+          * The first group alone overflows both single-slot caches. */
+         "local function child(c, n, gate) "
+         "  gate:recv() "
+         "  c:send(n) "
+         "end "
          "local function burst(n) "
          "  local c, seen = coroutine.channel(n), {} "
-         "  for i=1,n do coroutine.spawn(child, c, i) end "
+         "  local first, last = coroutine.channel(), coroutine.channel() "
+         "  local cutoff = n-n//8 "
          "  for i=1,n do "
+         "    coroutine.spawn(child, c, i, i%8==0 and last or first) "
+         "  end "
+         "  first:close() "
+         "  for i=1,n do "
+         "    if i==cutoff+1 then collectgarbage('collect'); last:close() end "
          "    local k = c:recv() "
+         "    assert((k%8==0) == (i>cutoff)) "
          "    assert(k>=1 and k<=n and not seen[k]); seen[k]=true "
          "  end "
          "end "
