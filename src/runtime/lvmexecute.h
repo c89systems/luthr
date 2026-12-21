@@ -504,6 +504,14 @@
               L->stack_last.p - L->top.p > fsize) {
             ci = luaD_initframe(L, ci->next, ra, GETARG_C(i), ra + 1 + fsize);
             luaD_initluaframe(ci, callee->code);
+            /* A recursive call still owns a complete frame. Only the
+            ** immutable dispatch state is common to both activations. */
+            if (closure == cl && !luaTK_hasstops(L) && !gethookmask(L)) {
+              base = ra + 1;
+              pc = code;
+              trap = 0;
+              vmbreak;
+            }
             cl = closure;
             p = callee;
             goto startclosure;
@@ -620,6 +628,17 @@
             if (isLua(L->ci) && L->ci->u.l.captures != 0)
               luaF_storelocals(L, base - 1, cast_int(L->top.p - (base - 1)));
           }
+#if !VM_CAPTURE
+          /* Only this return has the callee's dispatch state loaded.
+          ** A guarded read can reach 'ret' without loading it. */
+          if (!(ci->callstatus & CIST_FRESH) && !trap &&
+              ci_func(ci->previous) == cl) {
+            ci = ci->previous;
+            pc = ci->u.l.savedpc;
+            base = ci->func.p + 1;
+            vmbreak;
+          }
+#endif
         }
        ret:  /* return from a Lua function */
         if (ci->callstatus & CIST_FRESH)

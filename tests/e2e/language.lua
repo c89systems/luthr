@@ -7,6 +7,67 @@ equal(7 // 3, 2)
 equal(-7 // 3, -3)
 
 do
+  -- Keep recursive frames visible even when the VM reuses dispatch state.
+  local function walk(node)
+    if node.done then return node.value end
+    local rest = walk(node.child)
+    return node.value + rest
+  end
+  local leaf = {done=true, value=42}
+  local root = leaf
+  for i = 1, 48 do root = {value=i, child=root} end
+  for _ = 1, 64 do equal(walk(root), 1218) end
+  local calls, returns = 0, 0
+  debug.sethook(function(kind)
+    if debug.getinfo(2, 'f').func == walk then
+      if kind == 'call' then calls = calls + 1 end
+      if kind == 'return' then returns = returns + 1 end
+    end
+  end, 'cr')
+  equal(walk(root), 1218)
+  debug.sethook()
+  equal(calls, 49)
+  equal(returns, calls)
+
+  -- Both the test and the return can invoke a yielding __index.
+  leaf.done, leaf.value = nil, nil
+  setmetatable(leaf, {__index = function(_, key)
+    return coroutine.yield(key)
+  end})
+  local thread = coroutine.create(walk)
+  local function resume(...)
+    local ok, value = coroutine.resume(thread, ...)
+    assert(ok, value)
+    return value
+  end
+  equal(resume(root), 'done')
+  local depth = 0
+  for i = 1, 64 do
+    local frame = debug.getinfo(thread, i, 'f')
+    if not frame then break end
+    if frame.func == walk then depth = depth + 1 end
+  end
+  equal(depth, 49)
+  equal(resume(true), 'value')
+  collectgarbage('collect')
+  equal(resume(43), 1219)
+  equal(coroutine.status(thread), 'dead')
+
+  -- Calls can share bytecode while their captured values differ.
+  local function make(weight)
+    return function(chain, i)
+      if i == 0 then return weight end
+      local value, extra = chain[i](chain, i - 1)
+      assert(extra == nil)
+      return weight + value
+    end
+  end
+  local a, b = make(1), make(10)
+  local chain = {a, b, b, a, a}
+  for _ = 1, 32 do equal(a(chain, #chain), 24) end
+end
+
+do
   local function scan(row, divisor, limit)
     local sum = 0
     for i = 1, 512 do

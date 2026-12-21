@@ -661,6 +661,13 @@ The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
 their original instruction locations for hooks, errors, and fallback.
 
+When a Lua function calls the same closure recursively, the interpreter
+can keep its bytecode, constants and dispatch table loaded. Each call
+still gets a distinct frame and saved instruction position. The shortcut
+requires room for the callee and checks for hooks and task stops. A
+single-result return to the same closure can resume directly at the
+caller's saved position.
+
 During prototype preparation the VM identifies eligible sites and
 records their original bytecode positions. A cold site has a warmup
 threshold of 64 hits. The hit count is approximate under contention.
