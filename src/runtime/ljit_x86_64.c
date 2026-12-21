@@ -1585,16 +1585,87 @@ static CODEGEN unsigned char *recordnumber (Emitter *e, unsigned a, unsigned c,
   return done;
 }
 
+/* Keep the shape in rdx for the slow call. No exits between advancing
+** the page cursor and publishing the initialized table on the Lua stack. */
+static CODEGEN unsigned char *recordallocation (Emitter *e, unsigned a,
+                                                LuaRecordShape keys) {
+  unsigned char *miss[5], *done;
+  unsigned i;
+  _Static_assert(batchoffset(retained) < 128 && sizeof(Table) < 128,
+                 "short frame and table offsets");
+  immediate(e, 2, keys);
+  emit(e, 0x49, 0x8b, 0x7c, 0x24, batchoffset(page));  /* rdi = page */
+  emit(e, 0x48, 0x85, 0xff);
+  miss[0] = branch(e, EQUAL);
+  emit(e, 0x49, 0x39, 0x54, 0x24, batchoffset(retained));
+  miss[1] = branch(e, NOT_EQUAL);
+  emit(e, 0x45, 0x8b, 0x44, 0x24, batchoffset(count), 0x41, 0xff, 0xc0);
+  emit(e, 0x45, 0x3b, 0x44, 0x24, batchoffset(limit));
+  miss[2] = branch(e, ABOVE_EQUAL);
+  emit(e, 0x48, 0x83, 0xbf);
+  word(e, offsetof(LuaAllocPage, local));
+  emit(e, 0);
+  miss[3] = branch(e, NOT_EQUAL);
+  checkhooks(e);
+  emit(e, 0x49, 0x8b, 0x86);
+  word(e, offsetof(lua_State, l_G));
+  emit(e, 0x80, 0xb8);
+  word(e, offsetof(global_State, gcstp));
+  emit(e, 0);
+  miss[4] = branch(e, NOT_EQUAL);
+
+  emit(e, 0x8b, 0x8f);  /* ecx = page->virgin++ */
+  word(e, offsetof(LuaAllocPage, virgin));
+  emit(e, 0x8d, 0x41, 1, 0x89, 0x87);
+  word(e, offsetof(LuaAllocPage, virgin));
+  emit(e, 0x69, 0xc1);  /* rax = table */
+  word(e, recordstride(keys));
+  emit(e, 0x48, 0x8d, 0x84, 0x07);
+  word(e, RECORD_FIRST);
+  emit(e, 0x4c, 0x8d, 0x4f, LUA_BLOCK_COLLECTABLE);  /* tagged page */
+  emit(e, 0x4c, 0x89, 0x48, cast_byte(-sizeof(LuaAllocBlock)));
+  /* Use the same word offset and mask for both private bitmaps. */
+  emit(e, 0x41, 0xba);  /* r10 = 1 << (slot % 64) */
+  word(e, 1);
+  emit(e, 0x49, 0xd3, 0xe2, 0xc1, 0xe9, 6);
+  emit(e, 0x4c, 0x09, 0x94, 0xcf);  /* trace_slots[rcx] |= r10 */
+  word(e, offsetof(LuaAllocPage, trace_slots));
+  emit(e, 0x4c, 0x8b, 0x8f);
+  word(e, offsetof(LuaAllocPage, bytes));
+  emit(e, 0x49, 0x01, 0xf9, 0x4d, 0x09, 0x94, 0xc9);
+  word(e, cast_uint(-RECORD_YOUNG));
+
+  emit(e, 0x31, 0xc9, 0x48, 0x89, 0x48, offsetof(Table, next));
+  emit(e, 0xc7, 0x40, offsetof(Table, tt));
+  word(e, recordheader(keys));
+  emit(e, 0x89, 0x48, offsetof(Table, asize));
+  emit(e, 0x4c, 0x89, 0x70, offsetof(Table, sharing));
+  emit(e, 0x48, 0x89, 0x48, offsetof(Table, sequence));
+  emit(e, 0x48, 0x89, 0x48, offsetof(Table, access));
+  emit(e, 0x48, 0x89, 0x48, offsetof(Table, metatable));
+  immediate(e, 1, luaH_emptyrecordtags());
+  emit(e, 0x48, 0x89, 0x48, offsetof(Table, arraydata));
+  emit(e, 0x48, 0x89, 0x50, offsetof(Table, node));
+  emit(e, 0x48, 0xc7, 0x40, offsetof(Table, gcstate));
+  word(e, LUA_TASK_PAGE_STATE);
+  emit(e, 0x45, 0x89, 0x44, 0x24, batchoffset(count));
+  storevalue(e, a);
+  storetag(e, a, ctb(LUA_VTABLE));
+  done = branch(e, 0);
+  for (i = 0; i < 5; i++) linkbranch(e, miss[i], e->next);
+  return done;
+}
+
 static CODEGEN unsigned recordwrite (Emitter *e, const Proto *p, unsigned pc) {
   Instruction ins = p->code[pc];
   unsigned a = GETARG_A(ins);
   unsigned char *done = NULL;
   if (GET_OPCODE(ins) == OP_NEWTABLE) {
+    done = recordallocation(e, a, luaF_recordsite(p, cast_int(pc))->keys);
     argument(e, 6, a);
     emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
     emit(e, 0x49, 0x8d, 0x8c, 0x24);  /* rcx = &frame->batch */
     word(e, offsetof(LuaRecursiveFrame, batch));
-    immediate(e, 2, luaF_recordsite(p, cast_int(pc))->keys);
     budgetcall(e, cast(uintptr_t, luaH_tryemptyrecord), 1);
     pc++;  /* EXTRAARG */
   }

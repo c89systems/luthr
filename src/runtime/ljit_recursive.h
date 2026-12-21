@@ -5,6 +5,33 @@
 _Static_assert(sizeof(unsigned) == 4 && LUA_CELL_WRITING == 1,
                "word-sized continuations and low-bit writer guard");
 
+/* A bound batch owns both its private page and its layout root until
+** the next safepoint. With no recycled slots the remaining limit fits
+** in the virgin suffix. Leave the last slot to luaH_tryemptyrecord so
+** only the helper can charge the batch and request a nursery poll.
+** Both emitters mirror luaMP_taketaskslot and luaC_inittasktable. */
+#define batchoffset(field) offsetof(LuaRecursiveFrame, batch.field)
+#define RECORD_FIRST (LUA_ALLOC_PAGE_HEADER + sizeof(LuaAllocBlock))
+#define RECORD_YOUNG (sizeof(LuaTaskPageBits) - offsetof(LuaTaskPageBits, young))
+
+static unsigned recordstride (LuaRecordShape keys) {
+  size_t size = sizeof(Table) + luaH_recordcount(keys) * sizeof(Value);
+  _Static_assert(LUA_TABLE_FIRST_BYTES % sizeof(Value) != 0 &&
+                 sizeof(Table) + LUA_RECORD_MAX_FIELDS * sizeof(Value) <= LUA_ALLOC_MAX,
+                 "inline records always use a regular size class");
+  return cast_uint(sizeof(LuaAllocBlock) + luaMP_binbytes(luaMP_sizeclass(size)));
+}
+
+static unsigned recordheader (LuaRecordShape keys) {
+  unsigned bytes = cast_uint(luaH_recordcount(keys) * sizeof(Value));
+  _Static_assert(offsetof(Table, marked) == offsetof(Table, tt) + 1 &&
+                 offsetof(Table, flags) == offsetof(Table, tt) + 2 &&
+                 offsetof(Table, inline_bytes) == offsetof(Table, tt) + 3 &&
+                 LUA_RECORD_MAX_FIELDS * sizeof(Value) < LUA_TABLE_LARGE_INLINE,
+                 "little-endian table header with zero constructor flags");
+  return LUA_VTABLE | (LUA_TASK_PAGE_MARK << 8) | (bytes << 24);
+}
+
 /* Relative to the parent's base. Leave room for the incoming arguments
 ** and the complete child frame, even on a side exit into the interpreter. */
 static unsigned childbytes (const Proto *p, unsigned a) {

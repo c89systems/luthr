@@ -326,11 +326,11 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_NEWTABLE: case OP_SETFIELD: {
         unsigned done = 0;
         if (GET_OPCODE(ins) == OP_NEWTABLE) {
+          done = recordallocation(&e, a, luaF_recordsite(p, cast_int(pc))->keys);
           budget(&e, 1);
           addoffset(&e, 1, BASE, slot(a));
           move(&e, 0, THREAD);
           addoffset(&e, 3, CLOSURE, offsetof(LuaRecursiveFrame, batch));
-          immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
           call(&e, cast(uintptr_t, luaH_tryemptyrecord));
           pc++;  /* EXTRAARG */
         }

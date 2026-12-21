@@ -1,6 +1,7 @@
 /* Included by both the ARM diagnostics and the native Linux tests. */
 #include "lopcodes.h"
 #include "lscheduler.h"
+#include "ltable.h"
 
 typedef struct {
   LuaLoopSite *site;
@@ -11,6 +12,33 @@ typedef struct {
 
 enum { recursive_sites = 4 };
 static RecursiveProbe recursion[recursive_sites];
+
+/* Walk build(n)'s result before the pending batch is charged. Every row,
+ * including the leaf, must already be a distinct live young slot. */
+static void check_young_chain(lua_State *L, Table *row, size_t count) {
+  while (count--) {
+    require(row && row->sharing == (uintptr_t)L && !row->metatable);
+    require(row->inline_bytes == 4 * sizeof(Value));
+    LuaAllocBlock *block = (LuaAllocBlock *)row - 1;
+    LuaAllocPage *page = luaMP_page(block);
+    require(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
+    unsigned slot = luaMP_slotindex(page, block);
+    require(slot < page->virgin && page->virgin <= page->capacity);
+    require(luaMP_slotblock(page, slot) == block);
+    uint64_t bit = UINT64_C(1) << (slot % 64);
+    require((page->trace_slots[slot / 64] & bit) != 0);
+    require((luaMP_taskbits(page)->young[slot / 64] & bit) != 0);
+    Table *next = NULL;
+    for (unsigned i = 0; i < 4; ++i) {
+      if (luaH_recordtag(row->arraydata, i) == ctb(LUA_VTABLE)) {
+        require(!next);
+        next = (Table *)luaH_inlinerecordvalues(row)[i].gc;
+      }
+    }
+    row = next;
+  }
+  require(!row);
+}
 
 /* With a single worker, interpose only at entry. More ticks than the entire
  * forward body and a return in the original frame prove that the generated
@@ -43,7 +71,11 @@ static unsigned probe_recursive(lua_State *L, StkId base,
     if (frame->cursor != root)
       probe->batch_exit++;
     else if (GET_OPCODE(closure->p->code[pc]) == OP_RETURN1) {
-      require(bytes - before == ((size_t)ivalue(s2v(base)) + 1) * size);
+      size_t count = (size_t)ivalue(s2v(base)) + 1;
+      require(bytes - before == count * size);
+      StkId result = base + GETARG_A(closure->p->code[pc]);
+      require(ttistable(s2v(result)));
+      check_young_chain(L, hvalue(s2v(result)), count);
       probe->batched++;
     }
   }
@@ -149,6 +181,28 @@ static void check_recursive(lua_State *L, int denied) {
                        " assert(fold(mixed)==300) "
                        " mixed.link.number=1.5 "
                        " assert(fold(mixed)==278.5) "
+                       " local function single(n) "
+                       "   local t={v=n} "
+                       "   if n>0 then t.v=single(n-1) end "
+                       "   return t end "
+                       " local function pair(n) "
+                       "   local t={n=n} "
+                       "   if n>0 then t.v=pair(n-1) end "
+                       "   return t end "
+                       " local function triple(n) "
+                       "   local t={n=n,x=n+1} "
+                       "   if n>0 then t.v=triple(n-1) end "
+                       "   return t end "
+                       " local a,b,c "
+                       " for i=1,100 do "
+                       "   a,b,c=single(35),pair(35),triple(35) "
+                       " end "
+                       " collectgarbage('collect') "
+                       " for i=35,0,-1 do "
+                       "   assert(b.n==i and c.n==i and c.x==i+1) "
+                       "   a,b,c=a.v,b.v,c.v "
+                       " end "
+                       " assert(a==0 and b==nil and c==nil) "
                        " local held "
                        " for i=1,900 do local t=build(19) "
                        "   assert(fold(t)==190) "

@@ -184,6 +184,17 @@ l_sinline uintptr_t luaH_recordtagbits (unsigned index, unsigned tag) {
   return cast(uintptr_t, tag) << luaH_recordtagshift(index);
 }
 
+/* A constructor starts with absent keys. Store the complete tag word
+** without touching any payload, including recycled pointer bits. Only
+** positions in the immutable shape are addressable. */
+l_sinline uintptr_t luaH_emptyrecordtags (void) {
+  uintptr_t tags = LUA_RECORD_TAGS;
+  unsigned i;
+  for (i = 0; i < LUA_RECORD_MAX_FIELDS; i++)
+    tags |= luaH_recordtagbits(i, LUA_VABSTKEY);
+  return tags;
+}
+
 l_sinline lu_byte luaH_recordtag (uintptr_t tags, unsigned index) {
   lu_byte tag = cast_byte((tags >> luaH_recordtagshift(index)) & LUA_RECORD_TAG_MASK);
 #if UINTPTR_MAX == UINT32_MAX

@@ -894,6 +894,10 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   for (i = 0; i < site->words; i++) {
     OpCode op = GET_OPCODE(p->code[site->pc + i]);
     if (site->flags == LUA_CALL_RECURSIVE) {
+      if (op == OP_NEWTABLE) {
+        estimate += 352;  /* task page guards, slot initialization and miss */
+        continue;
+      }
       if (op == OP_GETUPVAL) {
         estimate += 288;  /* private and versioned shared cell reads */
         continue;

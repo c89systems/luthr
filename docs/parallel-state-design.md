@@ -817,12 +817,20 @@ execution returns to the VM.
 When a layout repeats, the native activation can keep allocating from
 the current private page. The batch limit is the smaller of the remaining
 page capacity and the number of records allowed through the next nursery
-poll. Each constructor takes one recycled slot or advances the page's
-unused-slot cursor. It marks the slot in both allocation and young-object
-bitmaps immediately. The allocator charges the actual slot count and
-payload bytes together at the limit, on a layout change, before a store
-that can publish the heap, or when native execution ends. A branch that
-skips a constructor consumes no space. Active nursery scans disable batching.
+poll. Active nursery scans disable batching.
+
+On x86-64, AArch64 and ARMhf, generated code checks that the page is
+bound, the layout still matches, the free list is empty, hooks are off
+and GC is running. It leaves the last slot of the batch to the runtime
+so a poll can be requested at the exact limit. For earlier slots it
+advances the unused-slot cursor, sets the allocation and young-object
+bits and initializes the record before writing the Lua stack register.
+There is no side exit between taking a slot and publishing the record.
+
+The runtime handles recycled slots in free-list order. It charges the
+actual slot count and payload bytes together at the limit, on a layout
+change, before a store that can publish the heap, or when native execution
+ends. A branch that skips a constructor consumes no space.
 
 The compiler can resolve a field store when every path to it allocates
 the same record in the receiver register and no intervening instruction

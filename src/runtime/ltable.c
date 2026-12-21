@@ -2186,24 +2186,13 @@ int luaH_fillnewtables (lua_State *L, Table *table, lua_Integer key,
   return result_count;
 }
 
-/* A constructor starts with absent keys. Store the complete tag word
-** without touching any payload, including recycled pointer bits. Only
-** positions in the immutable shape are addressable. */
-l_sinline uintptr_t emptyrecordtags (void) {
-  uintptr_t tags = LUA_RECORD_TAGS;
-  unsigned i;
-  for (i = 0; i < LUA_RECORD_MAX_FIELDS; i++)
-    tags |= luaH_recordtagbits(i, LUA_VABSTKEY);
-  return tags;
-}
-
 luaAT_entry(, Table *, luaH_newrecord,
             (lua_State *L, LuaRecordShape keys, int tasklocal),
             (L, keys, tasklocal)) {
   Table *t = newtable(L, luaH_recordcount(keys) * sizeof(Value), tasklocal, 0);
   lua_assert(luaH_recordcount(keys) <= LUA_RECORD_MAX_FIELDS);
   t->node = cast(Node *, keys);
-  t->arraydata = emptyrecordtags();
+  t->arraydata = luaH_emptyrecordtags();
   if (!luaC_tasklayout(L, t, luaH_recordobject(keys)))
     luaC_objbarrier(L, t, luaH_recordobject(keys));
   return t;
@@ -2245,7 +2234,7 @@ static __attribute__((noinline)) int startrecord (
   if (!batch->retained && luaW_iscollector(L)) return 0;
   table = tryrecord(L, keys, 0, &batch->retained);
   if (table == NULL) return 0;
-  table->arraydata = emptyrecordtags();
+  table->arraydata = luaH_emptyrecordtags();
   if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
   else if (repeated)
     luaC_begintablebatch(L, batch, table, sizeof(Table) + table->inline_bytes);
@@ -2265,7 +2254,7 @@ int luaH_tryemptyrecord (lua_State *L, StkId dst, LuaRecordShape keys,
   inittable(table, batch->size - sizeof(Table), cast(uintptr_t, L));
   table->node = cast(Node *, keys);
   table->flags = 0;
-  table->arraydata = emptyrecordtags();
+  table->arraydata = luaH_emptyrecordtags();
   sethvalue2s(L, dst, table);
   if (++batch->count == batch->limit) luaC_endtablebatch(L, batch);
   return 1;

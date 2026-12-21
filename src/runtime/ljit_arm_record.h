@@ -162,3 +162,148 @@ static unsigned recordnumber (Emitter *e, unsigned a, unsigned c, unsigned field
     e->failed = 1;
   return done;
 }
+
+/* Page and table fields mix pointers and 32-bit counters on A64. */
+static void recordload (Emitter *e, unsigned dst, unsigned base,
+                        unsigned offset, unsigned size) {
+#if defined(__aarch64__)
+  memory(e, size == 8 ? 0xf9400000 : 0xb9400000, dst, base, offset, size);
+#else
+  if (size != 4) { e->failed = 1; return; }
+  memory(e, 0xe5900000, dst, base, offset);
+#endif
+}
+
+static void recordput (Emitter *e, unsigned src, unsigned base,
+                       unsigned offset, unsigned size) {
+#if defined(__aarch64__)
+  memory(e, size == 8 ? 0xf9000000 : 0xb9000000, src, base, offset, size);
+#else
+  if (size != 4) { e->failed = 1; return; }
+  memory(e, 0xe5800000, src, base, offset);
+#endif
+}
+
+/* The page is private. Index its two bitmaps in 32-bit units on both
+** little-endian targets. x10/r10 addresses the word, x11/r11 is the mask. */
+static void markslot (Emitter *e, unsigned offset) {
+  recordload(e, 12, 10, offset, 4);
+#if defined(__aarch64__)
+  emit(e, 0x2a0b018c);  /* orr w12,w12,w11 */
+#else
+  emit(e, 0xe18cc00b);  /* orr ip,ip,r11 */
+#endif
+  recordput(e, 12, 10, offset, 4);
+}
+
+/* x0/r0 = page, x1/r1 = slot. Keep the shape and next batch count
+** in registers 2 and 3. Return the table address in register 0. */
+static void takevirgin (Emitter *e, LuaRecordShape keys) {
+  recordload(e, 1, 0, offsetof(LuaAllocPage, virgin), 4);
+  addoffset(e, 10, 1, 1);
+  recordput(e, 10, 0, offsetof(LuaAllocPage, virgin), 4);
+  immediate(e, 10, recordstride(keys));
+#if defined(__aarch64__)
+  emit(e, 0x9b0a002e);  /* madd x14,x1,x10,x0 */
+#else
+  emit(e, 0xe02e0a91);  /* mla lr,r1,r10,r0 */
+#endif
+  addoffset(e, 10, 0, LUA_BLOCK_COLLECTABLE);
+  recordput(e, 10, 14, LUA_ALLOC_PAGE_HEADER, sizeof(uintptr_t));
+  immediate(e, 11, 1);
+#if defined(__aarch64__)
+  emit(e, 0x1ac1216b);  /* lsl w11,w11,w1 */
+  emit(e, 0x53057c21);  /* lsr w1,w1,#5 */
+  emit(e, 0x8b21480a);  /* add x10,x0,w1,uxtw #2 */
+#else
+  emit(e, 0xe201a01f);  /* and r10,r1,#31 */
+  emit(e, 0xe1a0ba1b);  /* lsl r11,r11,r10 */
+  emit(e, 0xe1a012a1);  /* lsr r1,r1,#5 */
+  emit(e, 0xe080a101);  /* add r10,r0,r1,lsl #2 */
+#endif
+  markslot(e, offsetof(LuaAllocPage, trace_slots));
+  recordload(e, 1, 0, offsetof(LuaAllocPage, bytes), sizeof(size_t));
+  immediate(e, 12, RECORD_YOUNG);
+#if defined(__aarch64__)
+  emit(e, 0x8b01014a);  /* add x10,x10,x1 */
+  emit(e, 0xcb0c014a);  /* sub x10,x10,x12 */
+#else
+  emit(e, 0xe08aa001);  /* add r10,r10,r1 */
+  emit(e, 0xe04aa00c);  /* sub r10,r10,ip */
+#endif
+  markslot(e, 0);
+  addoffset(e, 0, 14, RECORD_FIRST);
+}
+
+static unsigned recordallocation (Emitter *e, unsigned a, LuaRecordShape keys) {
+  unsigned miss[5], done, i;
+  const unsigned ptr = sizeof(uintptr_t);
+  immediate(e, 2, keys);
+  recordload(e, 0, CLOSURE, batchoffset(page), ptr);
+#if defined(__aarch64__)
+  comparex(e, 0, 31);
+#else
+  compare(e, 0, 0);
+#endif
+  miss[0] = jump(e, EQ);
+  recordload(e, 1, CLOSURE, batchoffset(retained), ptr);
+#if defined(__aarch64__)
+  comparex(e, 1, 2);
+#else
+  emit(e, 0xe1510002);  /* cmp r1,r2 */
+#endif
+  miss[1] = jump(e, NE);
+  recordload(e, 3, CLOSURE, batchoffset(count), 4);
+  recordload(e, 1, CLOSURE, batchoffset(limit), 4);
+  addoffset(e, 3, 3, 1);
+#if defined(__aarch64__)
+  emit(e, 0x6b01007f);  /* cmp w3,w1 */
+#else
+  emit(e, 0xe1530001);  /* cmp r3,r1 */
+#endif
+  miss[2] = jump(e, LO ^ 1);
+  recordload(e, 1, 0, offsetof(LuaAllocPage, local), ptr);
+#if defined(__aarch64__)
+  comparex(e, 1, 31);
+#else
+  compare(e, 1, 0);
+#endif
+  miss[3] = jump(e, NE);
+  checkhooks(e);
+  recordload(e, 1, THREAD, offsetof(lua_State, l_G), ptr);
+  immediate(e, 10, offsetof(global_State, gcstp));
+#if defined(__aarch64__)
+  emit(e, 0x386a6821);  /* ldrb w1,[x1,x10] */
+#else
+  emit(e, 0xe7d1100a);  /* ldrb r1,[r1,r10] */
+#endif
+  compare(e, 1, 0);
+  miss[4] = jump(e, NE);
+
+  takevirgin(e, keys);
+  immediate(e, 1, 0);
+  immediate(e, 10, recordheader(keys));
+  immediate(e, 11, luaH_emptyrecordtags());
+  immediate(e, 12, LUA_TASK_PAGE_STATE);
+  recordput(e, 1, 0, offsetof(Table, next), ptr);
+  recordput(e, 10, 0, offsetof(Table, tt), 4);
+  recordput(e, 1, 0, offsetof(Table, asize), 4);
+  recordput(e, THREAD, 0, offsetof(Table, sharing), ptr);
+  recordput(e, 1, 0, offsetof(Table, sequence), ptr);
+  recordput(e, 1, 0, offsetof(Table, access), ptr);
+  recordput(e, 11, 0, offsetof(Table, arraydata), ptr);
+  recordput(e, 2, 0, offsetof(Table, node), ptr);
+  recordput(e, 1, 0, offsetof(Table, metatable), ptr);
+  recordput(e, 12, 0, offsetof(Table, gcstate), ptr);
+#if !defined(__aarch64__)
+  recordput(e, 1, 0, offsetof(Table, sequence) + 4, 4);
+  recordput(e, 1, 0, offsetof(Table, gcstate) + 4, 4);
+#endif
+  recordput(e, 3, CLOSURE, batchoffset(count), 4);
+  recordput(e, 0, BASE, slot(a), ptr);
+  tag(e, a, ctb(LUA_VTABLE));
+  done = jump(e, ALWAYS);
+  for (i = 0; i < 5; i++)
+    if (!linkbranch(e, miss[i], e->count)) e->failed = 1;
+  return done;
+}
