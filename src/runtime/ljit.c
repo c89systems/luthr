@@ -894,6 +894,11 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   /* Indexed accesses can include guards, an inlined access, and a miss call. */
   for (i = 0; i < site->words; i++) {
     OpCode op = GET_OPCODE(p->code[site->pc + i]);
+    if (site->flags == LUA_CALL_RECURSIVE &&
+        (op == OP_GETFIELD || op == OP_SETFIELD)) {
+      estimate += 224;  /* private record guards, access and helper */
+      continue;
+    }
     switch (op) {
       case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;
       case OP_GETFIELD: case OP_GETUPVAL: estimate += 176; break;

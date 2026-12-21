@@ -56,7 +56,51 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   return pc;
 }
 
+/* Exercise every tag position, including the last packed ARMhf slot.
+ * The same source register alternates between numbers and barrier cases. */
+static void check_record_fields(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(L, "local function fill(n,v) "
+                           " local row={a=n,b=n+1,c=n+2,d=v} "
+                           " if n>0 then local sub=fill(n-1,v) end "
+                           " return row end "
+                           "local function read(row,n) "
+                           " local v=row.d "
+                           " if n>0 then v=read(row,n-1) end "
+                           " return v end "
+                           "for i=1,100 do assert(read(fill(4,i),4)==i) end "
+                           "return fill,read") == LUA_OK);
+  for (int i = 1; i <= 2; ++i) {
+    const LClosure *f = lua_topointer(L, i);
+    LuaLoopSite *site = f->p->loops;
+    require(site && site->flags == LUA_CALL_RECURSIVE);
+    if (denied)
+      require(site->entry == LUA_LOOP_UNAVAILABLE);
+    else
+      require(site->codesize && site->entry > LUA_LOOP_UNAVAILABLE);
+  }
+  require(luaL_loadstring(
+              L, "local fill,read=... "
+                 "for _,v in ipairs{math.maxinteger,1.25,math.mininteger,"
+                 "                  false,assert,{},'string',-3.5} do "
+                 " local row=fill(4,v) "
+                 " assert(row.a==4 and row.b==5 and row.c==6 and row.d==v) "
+                 " assert(read(row,4)==v) "
+                 "end "
+                 "local row=fill(4,nil) "
+                 "assert(read(row,4)==nil) "
+                 "local hits=0 "
+                 "setmetatable(row,{__index=function(t,k) "
+                 " assert(t==row and k=='d') hits=hits+1 return hits end}) "
+                 "assert(read(row,4)==5 and hits==5)") == LUA_OK);
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 2, 0, 0) == LUA_OK);
+  lua_settop(L, 0);
+}
+
 static void check_recursive(lua_State *L, int denied) {
+  check_record_fields(L, denied);
   LuaSchedulerConfig config = {
       .slots = 1, .carriers = 2, .native_limit = 1, .callback_limit = 1};
   LuaScheduler scheduler = {0};
@@ -112,6 +156,13 @@ static void check_recursive(lua_State *L, int denied) {
                        " assert(chain==nil) "
                        " assert(fold(held)==190) "
                        " assert(held.kind=='row' and held.active==false) "
+                       " local tail=held "
+                       " while tail.link do tail=tail.link end "
+                       " local hits=0 "
+                       " setmetatable(tail,{__index=function(t,k) "
+                       "   assert(t==tail and k=='link') "
+                       "   hits=hits+1 return nil end}) "
+                       " assert(fold(held)==190 and hits==1) "
                        " held.extra=held.link "
                        " assert(held.extra.number==18) "
                        " local deep=build(512) "

@@ -32,29 +32,25 @@ static unsigned popself (lua_State *L, StkId base, LuaRecursiveFrame *frame,
   return child->u.continuation;
 }
 
-/* The constant slot fixes the key. A private layout fixes its position
-** while this activation is admitted. Tags and values always come from
-** the live receiver, even when it aliases the destination. */
-static int readlocalfield (LuaRecursiveFrame *frame, TValue *dst,
-                           const TValue *receiver, unsigned k) {
+/* A native read missed its private layout guard. Remember only the slot,
+** never the tag or payload. No hint outlives the nonparking activation. */
+static int recordmiss (LuaRecursiveFrame *frame, TValue *dst,
+                       const TValue *receiver, unsigned k) {
   lua_State *L = frame->thread;
   Table *table;
   if (!ttistable(receiver)) return 0;
   table = hvalue(receiver);
   if (luaA_localtable(L, table)) {
     Node *layout = table->node;
+    LuaRecordShape keys = luaH_recordshape(layout);
     unsigned index;
     lu_byte tag;
-    if (layout == frame->layout[k]) index = frame->index[k];
-    else {
-      LuaRecordShape keys = luaH_recordshape(layout);
-      if (!keys) goto general;
-      index = luaH_recordindex(keys, tsvalue(frame->closure->p->k + k));
-      if (index >= luaH_recordcount(keys))
-        return !luaV_needsindex(luaH_privatevalue(L, table, dst, LUA_VABSTKEY));
-      frame->layout[k] = layout;
-      frame->index[k] = cast_byte(index);
-    }
+    if (!keys) goto general;
+    index = luaH_recordindex(keys, tsvalue(frame->closure->p->k + k));
+    if (index >= luaH_recordcount(keys))
+      return !luaV_needsindex(luaH_privatevalue(L, table, dst, LUA_VABSTKEY));
+    frame->layout[k] = layout;
+    frame->index[k] = cast_byte(index);
     tag = luaH_recordtag(table->arraydata, index);
     luaH_recordlocalvalue(luaH_inlinerecordvalues(table) + index, tag, dst);
     return !luaV_needsindex(luaH_privatevalue(L, table, dst, tag));
@@ -139,7 +135,19 @@ static int initlocalfield (LuaRecursiveFrame *frame, TValue *receiver,
   return 1;
 }
 
-static uintptr_t recordstore (const Proto *p, int pc) {
-  return freshrecord(p, pc) ? cast(uintptr_t, initlocalfield)
-                            : cast(uintptr_t, storelocalfield);
+/* Only register sources need a dynamic number guard. Constant operands
+** and stores without a dominating constructor use the helper directly. */
+typedef struct RecordStore {
+  uintptr_t operand, helper;
+  unsigned number;  /* inline slot, or NO_REG */
+} RecordStore;
+
+static RecordStore recordstore (const Proto *p, int pc) {
+  RecordStore store = {recordoperand(p, pc), cast(uintptr_t, storelocalfield),
+                       NO_REG};
+  if (freshrecord(p, pc)) {
+    store.helper = cast(uintptr_t, initlocalfield);
+    if (!TESTARG_k(p->code[pc])) store.number = store.operand & RECORD_SLOT_MASK;
+  }
+  return store;
 }

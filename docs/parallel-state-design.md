@@ -790,9 +790,12 @@ before the VM can collect, run hooks or suspend the coroutine.
 
 Field reads using the first four constant slots can remember a private
 record's layout and field position for the duration of this activation.
-Each read checks ownership and layout and reloads the live tag and value.
-Empty fields still check for a metatable. Shared tables and ordinary
-hash tables use the general lookup path.
+On a cache hit, generated code checks ownership, collector tracing and
+layout before loading the live tag. It copies the inline payload only
+for a present field. An absent field yields nil directly if the table
+has no metatable. A miss leaves the receiver intact for the runtime
+helper, even when the destination is the same register. The helper
+can cache a different private layout or use general lookup.
 
 Constructors draw from open task pages or the ordinary allocation cache
 outside tasks. The allocator marks every field absent before exposing
@@ -816,6 +819,12 @@ can replace that register. It checks the key and slot against the
 constructor layout. A recursive call can overwrite its function slot
 and all higher registers. Unproven stores check the live receiver and
 layout at execution time.
+
+For a proven fresh record, generated code can initialize a field from
+an integer or float register while tracing is inactive. It publishes
+the payload and then the updated tag word with release ordering. ARMhf
+packs seven bits per field and uses an exclusive store for the 64-bit
+payload. Other values and constant operands use the runtime helper.
 
 Until the next safepoint the new record cannot age. A link to another
 table in the same task heap marks the record as containing references.

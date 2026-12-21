@@ -161,6 +161,7 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
 #include "ljit_arm_read.h"
 
 #include "ljit_recursive.h"
+#include "ljit_arm_record.h"
 
 __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                          size_t capacity) {
@@ -209,19 +210,22 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         break;
       case OP_GETFIELD: {
         unsigned k = GETARG_C(ins);
-        int hinted = recursive && k < LUA_RECURSIVE_HINTS;
-        move(&e, 0, hinted ? CLOSURE : THREAD);
+        if (recursive && k < LUA_RECURSIVE_HINTS) {
+          recordread(&e, a, b, k);
+          break;
+        }
+        move(&e, 0, THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(b));
-        immediate(&e, 3, hinted ? k : cast(uintptr_t, p->k + k));
-        readcall(&e, hinted ? cast(uintptr_t, readlocalfield) :
-                              cast(uintptr_t, getfield));
+        immediate(&e, 3, cast(uintptr_t, p->k + k));
+        readcall(&e, cast(uintptr_t, getfield));
         break;
       }
-      case OP_NEWTABLE: case OP_SETFIELD:
-        budget(&e, 1);
-        addoffset(&e, 1, BASE, slot(a));
+      case OP_NEWTABLE: case OP_SETFIELD: {
+        unsigned done = 0;
         if (GET_OPCODE(ins) == OP_NEWTABLE) {
+          budget(&e, 1);
+          addoffset(&e, 1, BASE, slot(a));
           move(&e, 0, THREAD);
           addoffset(&e, 3, CLOSURE, offsetof(LuaRecursiveFrame, batch));
           immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
@@ -230,11 +234,16 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         }
         else {
           unsigned c = GETARG_C(ins);
+          RecordStore store = recordstore(p, cast_int(pc));
+          if (store.number != NO_REG)
+            done = recordnumber(&e, a, c, store.number);
+          budget(&e, 1);
+          addoffset(&e, 1, BASE, slot(a));
           move(&e, 0, CLOSURE);  /* recursive frame */
-          immediate(&e, 2, recordoperand(p, cast_int(pc)));
+          immediate(&e, 2, store.operand);
           if (TESTARG_k(ins)) immediate(&e, 3, cast(uintptr_t, p->k + c));
           else addoffset(&e, 3, BASE, slot(c));
-          call(&e, recordstore(p, cast_int(pc)));
+          call(&e, store.helper);
         }
         budget(&e, 0);
         compare(&e, 0, 0);
@@ -242,7 +251,9 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         immediate(&e, EXIT_PC, pc + 1);  /* committed before a nursery poll */
         compare(&e, BUDGET, 1);
         branch(&e, LS, EXIT_LABEL);
+        if (done && !linkbranch(&e, done, e.count)) return 0;
         break;
+      }
       case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: {
         unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
         unsigned condition;

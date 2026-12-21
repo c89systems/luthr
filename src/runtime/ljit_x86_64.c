@@ -16,6 +16,9 @@
 #include "ltask.h"
 #include "lvm.h"
 
+/* Keep the growing emitters together, away from hot interpreter code. */
+#define CODEGEN __attribute__((noinline, cold, section(".text.luthr_codegen")))
+
 /* r12 = frame, r13 = Lua registers, r14 = thread, r15d = poll budget,
 ** ebx = side-exit PC.
 ** Generated code uses the interpreter's publication protocol for shared
@@ -322,8 +325,7 @@ static void call (Emitter *e, uintptr_t target, int guarded) {
 
 /* An interpreter helper can charge work, request a poll, or unwind. Both
 ** the helper and any side exit must see the current counter. */
-static __attribute__((noinline, cold, section(".text.luthr_codegen")))
-void budgetcall (Emitter *e, uintptr_t target, int guarded) {
+static CODEGEN void budgetcall (Emitter *e, uintptr_t target, int guarded) {
   savebudget(e);
   call(e, target, 0);
   loadbudget(e);
@@ -426,8 +428,7 @@ static void storecapture (Emitter *e, unsigned a) {
   word(e, tagoffset(a));
 }
 
-static __attribute__((noinline, cold, section(".text.luthr_codegen")))
-void readupval (Emitter *e, unsigned a, unsigned b) {
+static CODEGEN void readupval (Emitter *e, unsigned a, unsigned b) {
   unsigned guards = e->nexits;
   unsigned char *done;
   emit(e, 0x49, 0x83, 0xbc, 0x24);  /* cmp qword [frame + detached], 0 */
@@ -468,7 +469,7 @@ static void arrayborrowarg (Emitter *e, unsigned site) {
 /* Fast hits use the same layout, collector, and sentinel checks as the C
 ** accessor. x86-64 loads provide acquire ordering, and the locked compare
 ** cannot overwrite a cell a concurrent layout change has sealed or frozen. */
-static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+static CODEGEN
 unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
                                      unsigned key, unsigned value, int write,
                                      const TValue *constant) {
@@ -784,7 +785,7 @@ static void writefield (Emitter *e, const Proto *p, int pc,
   budgetcall(e, cast(uintptr_t, setfield), 1);
 }
 
-static __attribute__((noinline, cold, section(".text.luthr_codegen")))
+static CODEGEN
 unsigned char *equalitybranch (Emitter *e, const Proto *p, Instruction ins) {
   unsigned a = GETARG_A(ins), b = GETARG_B(ins);
   OpCode op = GET_OPCODE(ins);
@@ -941,8 +942,7 @@ static void entryframe (Emitter *e) {
   loadbudget(e);
 }
 
-static __attribute__((noinline, cold, section(".text.luthr_codegen")))
-void leaveframe (Emitter *e) {
+static CODEGEN void leaveframe (Emitter *e) {
   savebudget(e);
   if (e->array_batch) {
     unsigned char *unclaimed;
@@ -1420,6 +1420,135 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
 
 #include "ljit_recursive.h"
 
+static CODEGEN unsigned char *tracingmiss (Emitter *e) {
+  emit(e, 0x49, 0x8b, 0x8e);  /* rcx = global */
+  word(e, offsetof(lua_State, l_G));
+  emit(e, 0x48, 0xf7, 0x81);
+  word(e, offsetof(global_State, world) + offsetof(LuaWorld, control));
+  word(e, LUA_MARK_ACTIVE);
+  return branch(e, NOT_EQUAL);
+}
+
+/* Private records have inline values and one tag byte per slot. Never
+** read a missing payload or overwrite an aliased source on a miss. */
+static CODEGEN void callfield (Emitter *e, unsigned a, unsigned b, unsigned k,
+                               const TValue *key) {
+  unsigned char *miss[6], *empty, *done, *nil;
+  unsigned i;
+  _Static_assert(LUA_RECORD_TAG_WIDTH == 8 && LUA_RECORD_TAG_BASE == 8 &&
+                 sizeof(Value) == 8, "indexed record slots");
+  if (key) {
+    argument(e, 6, a);
+    argument(e, 2, b);
+    emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+    immediate(e, 1, cast(uintptr_t, key));
+    call(e, cast(uintptr_t, getfield), 1);
+    return;
+  }
+  comparetag(e, b, ctb(LUA_VTABLE));
+  miss[0] = branch(e, NOT_EQUAL);
+  loadvalue(e, b);
+  emit(e, 0x4c, 0x39, 0xb0);  /* cmp [rax + sharing], r14 */
+  word(e, offsetof(Table, sharing));
+  miss[1] = branch(e, NOT_EQUAL);
+  miss[2] = tracingmiss(e);
+  emit(e, 0x49, 0x8b, 0x8c, 0x24);  /* rcx = frame->layout[k] */
+  word(e, offsetof(LuaRecursiveFrame, layout) + k * sizeof(Node *));
+  emit(e, 0x48, 0x85, 0xc9);
+  miss[3] = branch(e, EQUAL);
+  emit(e, 0x48, 0x39, 0x88);
+  word(e, offsetof(Table, node));
+  miss[4] = branch(e, NOT_EQUAL);
+  emit(e, 0x41, 0x0f, 0xb6, 0x8c, 0x24);  /* ecx = frame->index[k] */
+  word(e, offsetof(LuaRecursiveFrame, index) + k);
+  emit(e, 0x0f, 0xb6, 0x94, 0x08);  /* edx = tag at slot rcx */
+  word(e, offsetof(Table, arraydata) + 1);
+  emit(e, 0xf6, 0xc2, 0x0f);  /* tagisempty */
+  empty = branch(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x84, 0xc8);  /* rax = inline payload */
+  word(e, sizeof(Table));
+  storevalue(e, a);
+  emit(e, 0x41, 0x88, 0x95);  /* mov [r13 + tag], dl */
+  word(e, tagoffset(a));
+  done = branch(e, 0);
+  linkbranch(e, empty, e->next);
+  emit(e, 0x48, 0x83, 0xb8);
+  word(e, offsetof(Table, metatable));
+  emit(e, 0);
+  miss[5] = branch(e, NOT_EQUAL);
+  storetag(e, a, LUA_VNIL);
+  nil = branch(e, 0);
+  for (i = 0; i < sizeof(miss) / sizeof(*miss); i++)
+    linkbranch(e, miss[i], e->next);
+  emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+  argument(e, 6, a);
+  argument(e, 2, b);
+  indexarg(e, 1, k);
+  call(e, cast(uintptr_t, recordmiss), 1);
+  linkbranch(e, done, e->next);
+  linkbranch(e, nil, e->next);
+}
+
+/* Numeric initialization needs no edge barrier. Publish the entire tag
+** word after the payload, as in luaH_setrecordtag. */
+static CODEGEN unsigned char *recordnumber (Emitter *e, unsigned a, unsigned c,
+                                            unsigned field) {
+  unsigned char *other, *trace, *done;
+  emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* edx = source tag */
+  word(e, tagoffset(c));
+  emit(e, 0x89, 0xd1, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TNUMBER);
+  other = branch(e, NOT_EQUAL);
+  trace = tracingmiss(e);
+  loadvalue(e, a);
+  emit(e, 0x49, 0x8b, 0x8d);  /* rcx = payload */
+  word(e, slot(c));
+  emit(e, 0x48, 0x89, 0x88);
+  word(e, sizeof(Table) + field * sizeof(Value));
+  immediate(e, 1, ~luaH_recordtagbits(field, LUA_RECORD_TAG_MASK));
+  emit(e, 0x48, 0x23, 0x88);  /* and rcx, [rax + arraydata] */
+  word(e, offsetof(Table, arraydata));
+  emit(e, 0x48, 0xc1, 0xe2, luaH_recordtagshift(field));
+  emit(e, 0x48, 0x09, 0xd1, 0x48, 0x89, 0x88);
+  word(e, offsetof(Table, arraydata));
+  done = branch(e, 0);
+  linkbranch(e, other, e->next);
+  linkbranch(e, trace, e->next);
+  return done;
+}
+
+static CODEGEN unsigned recordwrite (Emitter *e, const Proto *p, unsigned pc) {
+  Instruction ins = p->code[pc];
+  unsigned a = GETARG_A(ins);
+  unsigned char *done = NULL;
+  if (GET_OPCODE(ins) == OP_NEWTABLE) {
+    argument(e, 6, a);
+    emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
+    emit(e, 0x49, 0x8d, 0x8c, 0x24);  /* rcx = &frame->batch */
+    word(e, offsetof(LuaRecursiveFrame, batch));
+    immediate(e, 2, luaF_recordsite(p, cast_int(pc))->keys);
+    budgetcall(e, cast(uintptr_t, luaH_tryemptyrecord), 1);
+    pc++;  /* EXTRAARG */
+  }
+  else {
+    unsigned c = GETARG_C(ins);
+    RecordStore store = recordstore(p, cast_int(pc));
+    if (store.number != NO_REG)
+      done = recordnumber(e, a, c, store.number);
+    argument(e, 6, a);
+    emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+    immediate(e, 2, store.operand);
+    if (TESTARG_k(ins)) immediate(e, 1, cast(uintptr_t, p->k + c));
+    else argument(e, 1, c);
+    budgetcall(e, store.helper, 1);
+  }
+  /* A nursery poll requested by a committed operation must resume
+  ** after it, with the newly rooted value still in its register. */
+  opcodepc(e, pc + 1);
+  checkbudget(e, 1);
+  if (done) linkbranch(e, done, e->next);
+  return pc;
+}
+
 /* The call reserves a whole straight-line body's poll budget. Charge actual
 ** instructions in r15d and publish it when the still-live frame returns.
 ** A detached body cannot publish collectable values outside its frame.
@@ -1496,26 +1625,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
                                     cast(uintptr_t, writecapture), 1);
         break;
       case OP_NEWTABLE: case OP_SETFIELD:
-        argument(&e, 6, a);
-        if (op == OP_NEWTABLE) {
-          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
-          emit(&e, 0x49, 0x8d, 0x8c, 0x24);  /* rcx = &frame->batch */
-          word(&e, offsetof(LuaRecursiveFrame, batch));
-          immediate(&e, 2, luaF_recordsite(p, cast_int(pc))->keys);
-          budgetcall(&e, cast(uintptr_t, luaH_tryemptyrecord), 1);
-          pc++;  /* EXTRAARG */
-        }
-        else {
-          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
-          immediate(&e, 2, recordoperand(p, cast_int(pc)));
-          if (TESTARG_k(ins)) immediate(&e, 1, cast(uintptr_t, p->k + c));
-          else argument(&e, 1, c);
-          budgetcall(&e, recordstore(p, cast_int(pc)), 1);
-        }
-        /* A nursery poll requested by a committed operation must resume
-        ** after it, with the newly rooted value still in its register. */
-        opcodepc(&e, pc + 1);
-        checkbudget(&e, 1);
+        pc = recordwrite(&e, p, pc);
         break;
       case OP_CALL:
         if (recursive) {
@@ -1546,18 +1656,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         exitif(&e, EQUAL);
         break;
       case OP_GETFIELD:
-        argument(&e, 6, a);          /* rsi = destination */
-        argument(&e, 2, b);          /* rdx = receiver */
-        if (recursive && c < LUA_RECURSIVE_HINTS) {
-          emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
-          indexarg(&e, 1, c);
-          call(&e, cast(uintptr_t, readlocalfield), 1);
-        }
-        else {
-          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
-          immediate(&e, 1, cast(uintptr_t, &p->k[c]));
-          call(&e, cast(uintptr_t, getfield), 1);
-        }
+        callfield(&e, a, b, c, recursive && c < LUA_RECURSIVE_HINTS ? NULL : p->k + c);
         break;
       case OP_LEN:
         loadstringlength(&e, b);
