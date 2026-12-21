@@ -171,7 +171,10 @@ LUAI_FUNC int luaJ_recordfill (const Proto *, const Instruction *, unsigned,
                                struct LuaRecordFill *);
 
 typedef struct LuaLoopSite {
-  int pc;
+  union {
+    int pc;  /* loop entry, unused by recursive bodies */
+    unsigned fields;  /* recursive bodies only: atomic one-based slot hints */
+  };
   unsigned words;
   unsigned hits;
 #if LUA_PORTABLE_INTEGER_LOOPS

@@ -8,7 +8,7 @@ typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
   unsigned completed, nested_exit, cached, retained;
-  unsigned batched, batch_exit, mixed;
+  unsigned batched, batch_exit, mixed, prebound, skipped, seeded;
 } RecursiveProbe;
 
 enum { recursive_sites = 5 };
@@ -58,11 +58,37 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   unsigned ticks = L->poll_remaining;
   const LuaTaskHeap *heap = &L->task_owner->heap;
   size_t before = heap->nursery_bytes;
+  unsigned roots = L->task_root_count;
+  if (frame->batch.page) {
+    require(!L->task_mark_scan && L->task_nursery == LUA_NURSERY_OPEN);
+    require(frame->batch.count == 0 && frame->batch.limit > 0);
+    require(luaMP_rowowner(frame->batch.page) == L);
+    require(frame->batch.retained == closure->p->records->keys);
+    probe->prebound++;
+  }
+  if (probe == &recursion[1] && frame->layout[0] && frame->layout[1]) {
+    Table *row = hvalue(s2v(base));
+    LuaRecordShape keys = luaH_recordshape(row->node);
+    for (unsigned k = 0; k < 2; ++k) {
+      require(frame->layout[k] == row->node);
+      require(frame->index[k] < luaH_recordcount(keys));
+      require(luaH_recordname(keys, frame->index[k]) ==
+              tsvalue(&closure->p->k[k]));
+    }
+    probe->seeded++;
+  }
   unsigned pc = ((LuaRecursiveCode)probe->code)(L, base, frame);
   require(pc < site->words && ticks >= L->poll_remaining);
   require(root == L->ci);
   if (frame->batch.retained)
     probe->retained++;
+  if (probe == &recursion[4] && frame->batch.page && frame->cursor == root &&
+      GET_OPCODE(closure->p->code[pc]) == OP_RETURN1 &&
+      ivalue(s2v(base)) == 0) {
+    require(frame->batch.count == 0 && heap->nursery_bytes == before);
+    require(L->task_root_count == roots);
+    probe->skipped++;
+  }
   /* build(n) produces exactly n+1 four-field records. Count the slots
    * already charged and the pending suffix before the VM takes over. */
   if (probe == recursion && frame->batch.page && frame->batch.count > 0) {
@@ -120,6 +146,10 @@ static void check_record_fields(lua_State *L, int denied) {
   }
   require(luaL_loadstring(
               L, "local fill,read=... "
+                 "assert(read({d='single'},4)=='single') "
+                 "assert(read({d=11,b=22,c=33,a=44},4)==11) "
+                 "assert(read({a=11,b=22,c=33,x=44},4)==nil) "
+                 "collectgarbage('collect') "
                  "for _,v in ipairs{math.maxinteger,1.25,math.mininteger,"
                  "                  false,assert,{},'string',-3.5} do "
                  " local row=fill(4,v) "
@@ -238,6 +268,8 @@ static void check_recursive(lua_State *L, int denied) {
   LuaScheduledTask task = {0};
   int status, results;
   lua_settop(L, 0);
+  /* Active tracing suppresses native entry. Warm all bodies together
+   * after completing the previous collection. */
   require(
       luaL_dostring(L, "local function build(n) "
                        " local row={number=n,kind='row',active=false} "
@@ -246,29 +278,32 @@ static void check_recursive(lua_State *L, int denied) {
                        "local function fold(row) "
                        " if not row.link then return row.number end "
                        " return row.number+fold(row.link) end "
-                       "for i=1,100 do assert(fold(build(8))==36) end "
                        "local function wrap(n, payload) "
                        " local link={number=n, payload=payload} "
                        " local row={head=link} "
                        " if n>0 then row.more=wrap(n-1,payload) end "
                        " return row end "
-                       "for i=1,100 do assert(wrap(5,nil).head.number==5) end "
                        "local current=1 "
                        "local function relay(n) "
                        " if n<=0 then return current end "
                        " local v=relay(n-1) return v end "
-                       "for i=1,100 do current=i assert(relay(8)==i) end "
                        "local function attach(n,v) "
                        " if n<=0 then return v end "
                        " local row={n=n} "
                        " row.child=attach(n-1,v) "
                        " return row end "
-                       "for i=1,100 do assert(attach(2,i).child.child==i) end "
+                       "collectgarbage('collect') "
+                       "for i=1,100 do "
+                       " assert(fold(build(8))==36) "
+                       " assert(wrap(5,nil).head.number==5) "
+                       " current=i assert(relay(8)==i) "
+                       " assert(attach(2,i).child.child==i) end "
                        "return build,fold,wrap,relay,attach,function() "
                        " local marker={} "
                        " for _,v in ipairs{marker,fold,false,13,-1.25} do "
                        "   local t "
-                       "   for i=1,64 do t=attach(12,v) end "
+                       "   for i=1,64 do t=attach(12,v) "
+                       "     assert(rawequal(attach(0,v),v)) end "
                        "   collectgarbage('collect') "
                        "   for n=12,1,-1 do assert(t.n==n) t=t.child end "
                        "   assert(rawequal(t,v)) "
@@ -371,11 +406,14 @@ static void check_recursive(lua_State *L, int denied) {
   require(luaSC_destroy(L, &scheduler) == 0);
   if (!denied) {
     require(recursion[0].retained > 0);
+    require(recursion[0].prebound > 0);
     require(recursion[0].batched > 0);
     require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
+    require(recursion[1].seeded > 0);
     require(recursion[2].retained > 0);
     require(recursion[4].mixed > 0);
+    require(recursion[4].skipped > 0);
     for (int i = 0; i < recursive_sites; ++i) {
       recursion[i].site->entry = recursion[i].code;
       require(recursion[i].completed > 0);

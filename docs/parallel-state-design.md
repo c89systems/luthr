@@ -808,6 +808,14 @@ before the VM can collect, run hooks or suspend the coroutine.
 
 Field reads using the first four constant slots can remember a private
 record's layout and field position for the duration of this activation.
+If the body starts by reading a parameter's field, the first private
+record with matching names can supply slot predictions for later calls.
+The compiled body shares one atomic word of one-based positions across
+tasks. A zero byte means there is no prediction for that constant.
+Each activation checks ownership, slot bounds and the interned name
+against the incoming layout before using a prediction. All layout
+pointers stay local to the activation.
+
 On a cache hit, generated code checks ownership, collector tracing and
 layout before loading the live tag. It copies the inline payload only
 for a present field. An absent field yields nil directly if the table
@@ -821,10 +829,16 @@ the table. The native activation remembers the last layout retained by
 the task's root directory. Reuse requires an open nursery and ends when
 execution returns to the VM.
 
-When a layout repeats, the native activation can keep allocating from
-the current private page. The batch limit is the smaller of the remaining
-page capacity and the number of records allowed through the next nursery
-poll. Active nursery scans disable batching.
+With a single record constructor, native entry can bind a batch before
+the first allocation. It looks up the layout in the task's current root
+directory and the page in the corresponding size class. Both must still
+be present. This lookup adds no root and consumes no slot. Otherwise a
+repeated layout can bind the page after ordinary allocation.
+
+The batch limit is the smaller of the remaining page capacity and the
+number of records allowed through the next nursery poll. Only the last
+record can reach or cross the poll threshold, and the entire record
+must fit in the nursery. Active nursery scans disable batching.
 
 On x86-64, AArch64 and ARMhf, generated code checks that the page is
 bound, the layout still matches, the free list is empty, hooks are off

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "ljit.h"
+#include "laccess.h"
 #include "lfunc.h"
 #include "lgc.h"
 #include "lmem.h"
@@ -35,13 +36,71 @@ enum {
 };
 
 
+/* Keep recursive entry together and out of the hot interpreter
+** and scheduler text, like the x86-64 emitter's analysis routines. */
+#if defined(__x86_64__) && defined(__linux__)
+#define RECORD_ENTRY __attribute__((noinline, section(".luthr_records")))
+#else
+#define RECORD_ENTRY __attribute__((noinline))
+#endif
+
+/* Learn once per body, without retaining any object or bouncing a cache
+** line between tasks using different layouts. Each byte describes one
+** short-string constant. The winner's predictions are never trusted. */
+static RECORD_ENTRY unsigned learnfields (const Proto *p, LuaRecordShape keys) {
+  unsigned fields = 0, expected = 0;
+  int k;
+  _Static_assert(LUA_RECURSIVE_HINTS <= sizeof(fields), "one byte per hint");
+  for (k = 0; k < LUA_RECURSIVE_HINTS && k < p->sizek; ++k) {
+    if (ttisshrstring(p->k + k)) {
+      unsigned index = luaH_recordindex(keys, tsvalue(p->k + k));
+      if (index < luaH_recordcount(keys))
+        fields |= (index + 1) << (8 * k);
+    }
+  }
+  if (fields)
+    __atomic_compare_exchange_n(&p->loops->fields, &expected, fields, 0,
+                                __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  return fields;
+}
+
+/* A leading parameter read can validate several constant names with one
+** ownership check. Generated reads still guard each actual receiver. */
+static void seedfields (lua_State *L, LuaRecursiveFrame *frame,
+                        const Proto *p, StkId base) {
+  int reg = GETARG_B(p->code[0]);
+  Table *table;
+  LuaRecordShape keys;
+  unsigned fields, count, k;
+  if (reg >= p->numparams || !ttistable(s2v(base + reg))) return;
+  table = hvalue(s2v(base + reg));
+  if (!luaA_localtable(L, table)) return;
+  keys = luaH_recordshape(table->node);
+  if (!keys) return;
+  fields = __atomic_load_n(&p->loops->fields, __ATOMIC_RELAXED);
+  if (!fields) fields = learnfields(p, keys);
+  count = luaH_recordcount(keys);
+  for (k = 0; fields; fields >>= 8, k++) {
+    unsigned index = (fields & 255u) - 1;
+    if (index < count && luaH_recordname(keys, index) == tsvalue(p->k + k)) {
+      frame->layout[k] = table->node;
+      frame->index[k] = cast_byte(index);
+    }
+  }
+}
+
 /* Only an exit into a descendant needs an interpreter frame chain. Each
 ** reserved child carries the continuation in its parent. Recover the CALL
 ** operand before initializing that child, including on a poll exit. */
+RECORD_ENTRY
 unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
                             LClosure *closure) {
   const Proto *p = closure->p;
   LuaRecursiveFrame frame = { .closure = closure, .cursor = L->ci, .thread = L };
+  if (p->sizerecords == 1 && p->records->keys && L->task_owner)
+    luaC_begintablebatch(L, &frame.batch, p->records->keys);
+  if (GET_OPCODE(p->code[0]) == OP_GETFIELD)
+    seedfields(L, &frame, p, base);
   unsigned resume = cast(LuaRecursiveCode, code)(L, base, &frame);
   CallInfo *ci = L->ci;
   if (frame.batch.page) luaC_endtablebatch(L, &frame.batch);
@@ -56,6 +115,7 @@ unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
   }
   return resume;
 }
+#undef RECORD_ENTRY
 
 
 static int bitop (OpCode op) {
@@ -891,8 +951,9 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
   if (site->flags == LUA_CALL_RECURSIVE)
     estimate += 8u * p->maxstacksize;  /* entry nil tags */
   /* Indexed accesses can include guards, an inlined access, and a miss call. */
+  int start = site->flags == LUA_CALL_RECURSIVE ? 0 : site->pc;
   for (i = 0; i < site->words; i++) {
-    OpCode op = GET_OPCODE(p->code[site->pc + i]);
+    OpCode op = GET_OPCODE(p->code[start + i]);
     if (site->flags == LUA_CALL_RECURSIVE) {
       if (op == OP_NEWTABLE) {
         estimate += 352;  /* task page guards, slot initialization and miss */

@@ -2237,7 +2237,7 @@ static __attribute__((noinline)) int startrecord (
   table->arraydata = luaH_emptyrecordtags();
   if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
   else if (repeated)
-    luaC_begintablebatch(L, batch, table, sizeof(Table) + table->inline_bytes);
+    luaC_begintablebatch(L, batch, keys);
   sethvalue2s(L, dst, table);
   return 1;
 }

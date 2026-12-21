@@ -549,8 +549,7 @@ LUAI_FUNC int luaC_tasklayout (lua_State *L, Table *table, GCObject *keys);
 LUAI_FUNC int luaC_trytasklayout (lua_State *L, GCObject *keys);
 LUAI_FUNC int luaC_taskallocate (lua_State *L, GCObject *object, size_t bytes);
 LUAI_FUNC GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill);
-LUAI_FUNC void luaC_begintablebatch (lua_State *, LuaTableBatch *, Table *,
-                                     size_t);
+LUAI_FUNC void luaC_begintablebatch (lua_State *, LuaTableBatch *, LuaRecordShape);
 LUAI_FUNC void luaC_endtablebatch (lua_State *, LuaTableBatch *);
 
 l_sinline void luaC_inittasktable (GCObject *object) {

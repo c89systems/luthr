@@ -198,11 +198,13 @@ l_sinline unsigned tasktablebatch (lua_State *L, size_t size, unsigned count) {
   size_t used = L->task_owner->heap.nursery_bytes;
   size_t capacity = taskcapacity(L);
   size_t limit = used != 0 ? L->task_owner->heap.nursery_limit : TASK_NURSERY_START;
-  size_t room, until_poll;
+  size_t room;
   if (used >= capacity || used >= limit) return 0;
+  /* The last slot may reach the poll threshold, but must start below
+  ** it and fit entirely within capacity. Bound bytes before dividing. */
+  if (limit < capacity && size <= capacity - limit)
+    capacity = limit + size - 1;
   room = (capacity - used) / size;
-  until_poll = (limit - used - 1) / size + 1;
-  if (room > until_poll) room = until_poll;
   return count > room ? cast_uint(room) : count;
 }
 
@@ -233,16 +235,27 @@ l_sinline void chargepage (lua_State *L, size_t bytes) {
   L->task_owner->heap.live_bytes += bytes;
 }
 
-/* The first table has already charged its slot and retained the layout.
-** The allocating execution owns this page until the next safepoint. */
-void luaC_begintablebatch (lua_State *L, LuaTableBatch *batch, Table *first,
-                           size_t size) {
-  LuaAllocPage *page = luaMP_page(cast(LuaAllocBlock *, first) - 1);
+/* Reacquire the current page and root at each native entry. A skipped
+** constructor must neither insert a root nor consume a slot. */
+void luaC_begintablebatch (lua_State *L, LuaTableBatch *batch,
+                           LuaRecordShape keys) {
+  size_t size;
+  LuaAllocPage *page;
   unsigned limit;
+  if (L->task_mark_scan || L->task_nursery != LUA_NURSERY_OPEN) return;
+  if (batch->retained != keys) {
+    uint16_t index;
+    if (!L->task_root_count || luaW_iscollector(L)) return;
+    index = *rootslot(L, cast(uintptr_t, luaH_recordobject(keys)));
+    if (!index || !(L->task_roots[index - 1] & LUA_TASK_ROOT_LAYOUT)) return;
+  }
+  size = sizeof(Table) + luaH_recordcount(keys) * sizeof(Value);
+  page = L->task_owner->pages[luaMP_sizeclass(size)];
+  if (!page || !luaMP_haslocal(page)) return;
   lua_assert(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
-  if (!luaMP_haslocal(page) || L->task_mark_scan) return;
   limit = tasktablebatch(L, size, page->capacity - page->used);
   if (limit != 0) {
+    batch->retained = keys;
     batch->page = page;
     batch->size = size;
     batch->count = 0;
