@@ -4335,7 +4335,19 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
       "assert(records[1536].marker==1536); "
       "local row=records[1]; "
       "assert(row[1][row[3]]['key-'..id]==id and row[3][1]==id); "
-      "assert(row[2]==('data-'..id):rep(24)); return row",
+      "assert(row[2]==('data-'..id):rep(24)); "
+      /* Mix interned keys with array growth, tombstones and keys that
+       * must stay in the hash. Only the result keeps the new graph live. */
+      "local map,names={},{}; row[4]=map; "
+      "map[false]=row; map[1.5]=map; map[row]=('long'):rep(32); "
+      "for i=1,2048 do names[i]=next({['slot-'..i]=true}) end; "
+      "for i=1,2048 do "
+      "  map[names[i]]={value=i}; map[i]=i; "
+      "  if i%7==0 then map[names[i]]=nil end "
+      "end; "
+      "for i=7,2048,7 do map[names[i]]=names[i-1] end; "
+      "names=nil; for i=1,8192 do local garbage={i,i+1} end; "
+      "assert(nursery_inspect(map)); return row",
       42);
   luaSC_wait(&f->tasks[0]);
   require(luaSC_collect(L, &f->tasks[0], &status, &results) == LUA_OK);
@@ -4344,7 +4356,14 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(L, "local r=nursery_result; "
                            "assert(r[1][r[3]]['key-42']==42 and r[3][1]==42); "
-                           "assert(r[2]==('data-42'):rep(24))") == LUA_OK);
+                           "assert(r[2]==('data-42'):rep(24)); "
+                           "local t=r[4]; assert(t[false]==r and t[1.5]==t); "
+                           "assert(t[r]==('long'):rep(32)); "
+                           "for i=1,2048 do local v=t['slot-'..i]; "
+                           "  assert(t[i]==i); "
+                           "  if i%7==0 then assert(v=='slot-'..(i-1)) "
+                           "  else assert(v.value==i) end "
+                           "end") == LUA_OK);
   finish(f);
 }
 

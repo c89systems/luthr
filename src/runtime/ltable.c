@@ -217,6 +217,7 @@ l_sinline unsigned nodesteps (const Node *nodes) {
 }
 
 l_sinline Node *mainpositionTV (Node *nodes, const TValue *key) {
+  if (ttisshrstring(key)) return luaH_shortposition(nodes, tsvalue(key));
   return nodes + mainindex(nodes, nodesteps(nodes), key);
 }
 
@@ -998,6 +999,8 @@ static void addhashcells (lua_State *L, Table *table) {
 static void reinserthash (lua_State *L, Table *ot, Table *t) {
   unsigned j;
   unsigned size = sizenode(ot);
+  Node *nodes = t->node;
+  lua_assert(luaH_hashdir(nodes) == NULL);
   for (j = 0; j < size; j++) {
     Node *old = gnode(ot, j);
     if (!isempty(gval(old))) {
@@ -1005,7 +1008,14 @@ static void reinserthash (lua_State *L, Table *ot, Table *t) {
          already present in the table */
       TValue k;
       getnodekey(L, &k, old);
-      newcheckedkey(t, &k, gval(old));
+      /* Only integer keys can migrate to the array. All other keys
+      ** have a reserved slot in this fresh flat hash. */
+      if (ttisinteger(&k)) newcheckedkey(t, &k, gval(old));
+      else {
+        int done = insertkey(NULL, nodes, &k, gval(old));
+        lua_assert(done);
+        UNUSED(done);
+      }
     }
   }
 }
@@ -5497,6 +5507,20 @@ l_sinline int assignrecord (lua_State *L, Table *table, LuaRecordShape keys,
                           &table->arraydata, index, value, raw, luaC_tracing(L));
 }
 
+/* Neither an integer nor an interned key changes the receiver's nursery
+** flags. Both edges can use the same validated state without a safepoint. */
+l_sinline int retaintaskentry (lua_State *L, Table *table, uint64_t state,
+                              const TValue *key, const TValue *value) {
+  lua_assert(luaC_tasktablestate(table, state));
+  lua_assert(ttisshrstring(key) || ttisinteger(key));
+  return (!iscollectable(key) || luaC_trytaskedge(L, table, state, gcvalue(key))) &&
+         (!iscollectable(value) || luaC_trytaskedge(L, table, state, gcvalue(value)));
+}
+
+/* Success with a new short-string key. The caller must retain both
+** edges unless it already did so before entering the store. */
+enum { PRIVATE_NEW_NAME = 2 };
+
 l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
                                TValue *value, int raw, int tracing,
                                int retained) {
@@ -5544,8 +5568,7 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
     if (isabstkey(slot)) {
       if (ttisnil(value)) return 1;
       if (!insertat(L, table->node, key, value, position)) return 0;
-      if (!retained) luaC_barrierback(L, obj2gco(table), key);
-      return 1;
+      return PRIVATE_NEW_NAME;
     }
     /* Replacing a value leaves its key in place. Deletion removes both. */
     if (tracing) {
@@ -5596,14 +5619,22 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
   if (done) {
     settableflags(t, gettableflags(t) &
                      cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
-    luaC_barrierback(L, obj2gco(t), value);
+    if (done == PRIVATE_NEW_NAME) {
+      uint64_t state = luaC_tablestate(t);
+      if (!luaC_tasktablestate(t, state) ||
+          !retaintaskentry(L, t, state, key, value)) {
+        luaC_barrierback(L, obj2gco(t), key);
+        luaC_barrierback(L, obj2gco(t), value);
+      }
+    }
+    else luaC_barrierback(L, obj2gco(t), value);
   }
   /* Failure has not changed any key, value or image. Restore that version;
   ** the rooted fallback will publish the operation's single committed image. */
   if (tracing)
     __atomic_store_n(&t->sequence, sequence + (done ? LUA_TABLE_VERSION_STEP : 0),
                      __ATOMIC_RELEASE);
-  return done;
+  return done != 0;
 }
 
 /* The caller retained both edges. Install the first entry while building
@@ -5666,12 +5697,7 @@ int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
     lua_assert(luaC_nurserytable(L, t) && getage(t) == G_NEW);
     raw = 1;
   }
-  else {
-    lua_assert(luaC_tasktablestate(t, state));
-    if (iscollectable(key) && !luaC_trytaskedge(L, t, state, gcvalue(key))) return 0;
-    if (iscollectable(value) &&
-        !luaC_trytaskedge(L, t, luaC_tablestate(t), gcvalue(value))) return 0;
-  }
+  else if (!retaintaskentry(L, t, state, key, value)) return 0;
   stored = nodes == &luaH_dummynode && !ttisnil(value) && firstnativekey(t, key, value);
   if (!stored && !privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &

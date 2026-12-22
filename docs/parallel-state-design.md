@@ -477,6 +477,17 @@ values before insertion. A borrowed layout, a shared table or a resize
 requires ordinary managed access. When a private host hash outgrows its
 initial slots without an array resize, it reserves at least eight slots.
 
+During flat hash growth, only integer keys need to be checked against
+the resized array. Other live entries move directly into the new hash,
+using the ordinary collision rules. Interned strings carry their hash.
+
+A managed task inserting a new interned key into a private table checks
+the receiver's nursery state once for the key and value. Retaining the
+key can add an outgoing root without changing that state. The value
+still goes through the nursery's reference checks, including tracking
+young objects reachable from older tables. If the nursery cannot retain
+both references, ordinary write barriers handle the committed insertion.
+
 A host coroutine borrows the VM's allocation cache under its stack
 gate. The lease follows the coroutine across OS threads. A bounded
 stack claim can take an unused slot or a local return from a page
