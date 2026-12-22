@@ -120,10 +120,44 @@ static void check_index_pair(lua_State *L, int denied) {
   if (!denied) require(closure->p->loops->allocation);
 }
 
+static void check_scan_arithmetic(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  /* The product wraps to 2 on the third row. The even path jumps to
+   * the final add, bypassing the multiplication on the odd path. */
+  require(luaL_dostring(
+              L, "local data={1,-5,0x5555555555555556,0x100000002} "
+                 "local function scan(n,weight) "
+                 " local t=data; local s=17 "
+                 " for i=0,n-1 do "
+                 "  local v=t[(i&3)+1] "
+                 "  local a=v*3+i; local b=a-weight; local c=a~b "
+                 "  s=(s+(c|v))&65535 "
+                 "  s=s+((i&1)==0 and 5 or v*3+i) "
+                 " end return s end "
+                 "return scan,function() "
+                 " local hits=0 "
+                 " local weight=setmetatable({},{__sub=function(a,b) "
+                 "   hits=hits+1; return a-7 end}) "
+                 " assert(scan(2048,7)==12884931089) "
+                 " assert(scan(2048,7.0)==12884931089) "
+                 " assert(scan(2048,weight)==12884931089 and hits==2048) "
+                 " assert(scan(2048,7)==12884931089) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  require(closure->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(closure->p->loops->allocation);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
   check_record_scan(L, denied);
   check_collision_scan(L, denied);
   check_index_pair(L, denied);
+  check_scan_arithmetic(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
   require(luaL_dostring(

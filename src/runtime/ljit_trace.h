@@ -1,4 +1,4 @@
-/* Shared verifier for a conditional integer path and its side exits.
+/* Shared register planning for integer traces and read loops.
 ** Backends supply the comparison predicates and destination map. See lua.h. */
 typedef struct IntegerTrace {
   lu_byte reg[256], input[256], dest[sizeof(traceregs)];
@@ -8,6 +8,48 @@ typedef struct IntegerTrace {
 
 static void traceinput (IntegerTrace *t, unsigned slot) {
   if (!t->reg[slot]) t->input[slot] = 1;
+}
+
+static void tracedest (IntegerTrace *t, unsigned slot) {
+  if (!t->reg[slot]) {
+    lua_assert(t->slots < sizeof(traceregs));
+    t->reg[slot] = traceregs[t->slots];
+    t->dest[t->slots++] = cast_byte(slot);
+  }
+}
+
+/* Arithmetic opcodes occupy two words each including their fallback. */
+static int blockcandidate (OpCode op, unsigned pc, unsigned end, unsigned words) {
+  return op >= OP_ADDI && op <= OP_BXOR && pc >= end && pc + 4 < words;
+}
+
+/* The read loop verifier checks operands and each following metamethod.
+** Only operations that cannot exit after the integer guards are eligible.
+** The first four registers are scratch on every backend. Leave all scalar
+** entries reachable for noninteger inputs and jumps into the block. */
+static unsigned planblock (const Proto *p, const Instruction *first,
+                           IntegerTrace *t) {
+  for (;;) {
+    Instruction ins = first[2 * t->count];
+    unsigned a = GETARG_A(ins);
+    if (!t->reg[a] && t->slots == 4) break;
+    switch (GET_OPCODE(ins)) {
+      case OP_ADD: case OP_SUB: case OP_MUL:
+      case OP_BAND: case OP_BOR: case OP_BXOR:
+        traceinput(t, GETARG_C(ins));
+        break;
+      case OP_ADDK: case OP_SUBK: case OP_MULK:
+      case OP_BANDK: case OP_BORK: case OP_BXORK:
+        if (!ttisinteger(p->k + GETARG_C(ins))) return t->count;
+        break;
+      case OP_ADDI: break;
+      default: return t->count;
+    }
+    traceinput(t, GETARG_B(ins));
+    tracedest(t, a);
+    t->count++;
+  }
+  return t->count;
 }
 
 static int plantrace (const Proto *p, int start, int end, IntegerTrace *t) {
@@ -76,11 +118,8 @@ static int plantrace (const Proto *p, int start, int end, IntegerTrace *t) {
       }
       default: return 0;
     }
-    if (!t->reg[a]) {
-      if (t->slots == sizeof(traceregs)) return 0;
-      t->reg[a] = traceregs[t->slots];
-      t->dest[t->slots++] = cast_byte(a);
-    }
+    if (!t->reg[a] && t->slots == sizeof(traceregs)) return 0;
+    tracedest(t, a);
     pc++;
   }
   return t->slots != 0;

@@ -37,7 +37,7 @@ static void integerarithmetic (Emitter *e, const Proto *p,
 #endif
   for (unsigned i = 0; i < count; ++i) {
     Instruction ins = first[2 * i];
-    integerstep(e, p, ins, GET_OPCODE(ins), checked);
+    integerstep(e, p, ins, GET_OPCODE(ins), checked, NULL);
   }
   integerresult(e, GETARG_A(*first));
 }

@@ -16,11 +16,46 @@ static int scanliteral (lua_State *L, TValue *dst, const TValue *receiver,
   return scanindex(L, dst, receiver, &key, hint);
 }
 
+static unsigned readblock (Emitter *e, const Proto *p, const Instruction *body,
+                           unsigned pc) {
+  IntegerTrace t = {0};
+  unsigned guards = e->nbranches;
+  if (planblock(p, body + pc, &t) < 2) return 0;
+  for (unsigned i = 0; i < p->maxstacksize; i++) {
+    if (!t.input[i]) continue;
+    guardtag(e, i, LUA_VNUMINT);
+    if (t.reg[i]) {
+      blockload(e, i, 0);
+      blocksave(e, t.reg[i]);
+    }
+  }
+  for (unsigned i = 0; i < t.count; ++i) {
+    Instruction ins = body[pc + 2 * i];
+    unsigned b = GETARG_B(ins);
+    blockload(e, b, t.reg[b]);
+    integerstep(e, p, ins, GET_OPCODE(ins), 1, t.reg);
+    blocksave(e, t.reg[GETARG_A(ins)]);
+  }
+  for (unsigned i = 0; i < t.slots; ++i) {
+    unsigned a = t.dest[i];
+    blockload(e, a, t.reg[a]);
+    integerresult(e, a);
+  }
+  chargesteps(e, t.count);
+  /* A failed entry guard skips the final branch to reach scalar code. */
+  while (e->nbranches > guards) {
+    unsigned at = e->branches[--e->nbranches].position;
+    if (!linkbranch(e, at, e->count + 1)) e->failed = 1;
+  }
+  branch(e, ALWAYS, pc + 2 * t.count);
+  return t.count;
+}
+
 static int emitread (const Proto *p, const LuaLoopSite *site,
                      unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;
-  unsigned pc;
+  unsigned pc, blockend = 0;
   LuaScanKeys keys = {0};
   if (site->flags != LUA_LOOP_READ || site->words > LUA_READ_MAX_WORDS)
     return 0;
@@ -38,6 +73,8 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       compare(&e, BUDGET, site->words);
       branch(&e, LS, EXIT_LABEL);
     }
+    if (blockcandidate(op, pc, blockend, site->words))
+      blockend = pc + 2 * readblock(&e, p, body, pc);
     switch (op) {
       case OP_GETTABUP: {
         unsigned hint = scanslot(keys.captures, LUA_SCAN_CAPTURES, GETARG_C(ins));

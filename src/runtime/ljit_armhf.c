@@ -230,8 +230,19 @@ static void addpair (Emitter *e) {
   emit(e, 0xe0a11003);  /* adc r1,r1,r3 */
 }
 
+/* d1..d4 retain raw 64-bit integers across operations on r0:r1 and
+** r2:r3. No floating-point conversion or call occurs inside the block. */
+static void blockload (Emitter *e, unsigned source, unsigned reg) {
+  if (reg) emit(e, 0xec510b10 | reg);  /* vmov r0,r1,dm */
+  else loadvalue(e, 0, source);
+}
+
+static void blocksave (Emitter *e, unsigned reg) {
+  emit(e, 0xec410b10 | reg);  /* vmov dm,r0,r1 */
+}
+
 static void integerstep (Emitter *e, const Proto *p, Instruction ins,
-                         OpCode op, int checked) {
+                         OpCode op, int checked, const lu_byte *regs) {
   if (op == OP_ADDI) pair(e, 2, l_castS2U(GETARG_sC(ins)));
   else {
     unsigned c = GETARG_C(ins);
@@ -243,7 +254,8 @@ static void integerstep (Emitter *e, const Proto *p, Instruction ins,
     }
     else {
       if (!checked) guardtag(e, c, LUA_VNUMINT);
-      loadvalue(e, 2, c);
+      if (regs && regs[c]) emit(e, 0xec532b10 | regs[c]);  /* vmov r2,r3,dm */
+      else loadvalue(e, 2, c);
     }
   }
   switch (op) {

@@ -1120,6 +1120,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   NativeJump jumps[LUA_READ_MAX_WORDS];
   unsigned njumps = 0, array_site = 0, capture_site = 0;
   LuaScanKeys keys = {0};
+  unsigned blockend = 0;
   int array_writes = 0, can_park = 0, keepcontrol = 1;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
@@ -1168,6 +1169,13 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     unsigned b = getarg(ins, POS_B, SIZE_B), c = getarg(ins, POS_C, SIZE_C);
     positions[pc] = e.next;
     beginstep(&e, pc);
+    if (e.scan && blockcandidate(op, pc, blockend, site->words)) {
+      unsigned steps = readblock(&e, p, body, pc, &jumps[njumps]);
+      if (steps) {
+        njumps++;
+        blockend = pc + 2 * steps;
+      }
+    }
     switch (op) {
       case OP_FORLOOP:
         backedge(&e, control, site->words, loop, keepcontrol);

@@ -98,17 +98,58 @@ static void tracestep (Emitter *e, const IntegerTrace *t, const Proto *p,
     word(e, cast_uint(GETARG_sC(ins)));
   }
   else {
-    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK)
+    if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK ||
+        op == OP_BANDK || op == OP_BORK || op == OP_BXORK)
       immediate(e, 1, l_castS2U(ivalue(p->k + c)));
     else traceload(e, t, 1, c);
     switch (op) {
       case OP_ADD: case OP_ADDK: emit(e, 0x48, 0x01, 0xc8); break;
       case OP_SUB: case OP_SUBK: emit(e, 0x48, 0x29, 0xc8); break;
       case OP_MUL: case OP_MULK: emit(e, 0x48, 0x0f, 0xaf, 0xc1); break;
+      case OP_BAND: case OP_BANDK: emit(e, 0x48, 0x21, 0xc8); break;
+      case OP_BOR: case OP_BORK: emit(e, 0x48, 0x09, 0xc8); break;
+      case OP_BXOR: case OP_BXORK: emit(e, 0x48, 0x31, 0xc8); break;
       default: tracediv(e); break;
     }
   }
   emit(e, 0x48 | (dst >> 3), 0x89, 0xc0 | (dst & 7));  /* mov dst, rax */
+}
+
+static void guardinputs (Emitter *e, const Proto *p, const IntegerTrace *t) {
+  for (unsigned i = 0; i < p->maxstacksize; i++) {
+    if (!t->input[i]) continue;
+    comparetag(e, i, LUA_VNUMINT);
+    exitif(e, NOT_EQUAL);
+    if (t->reg[i]) {
+      unsigned reg = t->reg[i];
+      emit(e, 0x49 | ((reg >> 3) << 2), 0x8b, 0x85 | ((reg & 7) << 3));
+      word(e, slot(i));
+    }
+  }
+}
+
+static void tracespill (Emitter *e, const IntegerTrace *t, unsigned a) {
+  unsigned reg = t->reg[a];
+  emit(e, 0x49 | ((reg >> 3) << 2), 0x89, 0x85 | ((reg & 7) << 3));
+  word(e, slot(a));
+  if (!t->input[a]) storetag(e, a, LUA_VNUMINT);
+}
+
+static CODEGEN unsigned readblock (Emitter *e, const Proto *p,
+                                   const Instruction *body, unsigned pc,
+                                   NativeJump *done) {
+  IntegerTrace t = {0};
+  unsigned guards = e->nexits;
+  if (planblock(p, body + pc, &t) < 2) return 0;
+  guardinputs(e, p, &t);
+  for (unsigned i = 0; i < t.count; ++i)
+    tracestep(e, &t, p, body[pc + 2 * i], i);
+  for (unsigned i = 0; i < t.slots; ++i) tracespill(e, &t, t.dest[i]);
+  emit(e, 0x41, 0x83, 0xef, t.count);  /* sub r15d, completed steps */
+  *done = (NativeJump){branch(e, 0), pc + 2 * t.count};
+  /* Redirect just this block's guards to the scalar entry. */
+  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
+  return t.count;
 }
 
 typedef struct TraceExit {
@@ -127,16 +168,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
   emit(e, 0x55);  /* rbp is available until the common return */
   emit(e, 0x4d, 0x8b, 0xa4, 0x24);  /* r12 = closure */
   word(e, offsetof(LuaLoopFrame, closure));
-  for (unsigned i = 0; i < p->maxstacksize; i++) {
-    if (!t.input[i]) continue;
-    comparetag(e, i, LUA_VNUMINT);
-    exitif(e, NOT_EQUAL);
-    if (t.reg[i]) {
-      unsigned reg = t.reg[i];
-      emit(e, 0x49 | ((reg >> 3) << 2), 0x8b, 0x85 | ((reg & 7) << 3));
-      word(e, slot(i));
-    }
-  }
+  guardinputs(e, p, &t);
   loop = e->next;
   checkbudget(e, t.count + 1);
   checkhooks(e);
@@ -175,11 +207,8 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
     if (x->slots < t.slots) x->full = branch(e, 0);
   }
   for (unsigned i = t.slots; i > 0; i--) {
-    unsigned a = t.dest[i - 1], reg = t.reg[a];
     spill[i] = e->next;
-    emit(e, 0x49 | ((reg >> 3) << 2), 0x89, 0x85 | ((reg & 7) << 3));
-    word(e, slot(a));
-    if (!t.input[a]) storetag(e, a, LUA_VNUMINT);
+    tracespill(e, &t, t.dest[i - 1]);
   }
   spill[0] = e->next;
   for (unsigned i = 0; i < n; i++) {

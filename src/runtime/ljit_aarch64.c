@@ -261,8 +261,18 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
     if (!linkbranch(e, misses[--count], e->count)) return;
 }
 
+/* The read block keeps its four destinations in x1..x4. */
+static void blockload (Emitter *e, unsigned source, unsigned reg) {
+  if (reg) move(e, 10, reg);
+  else loadvalue(e, 10, source);
+}
+
+static void blocksave (Emitter *e, unsigned reg) {
+  move(e, reg, 10);
+}
+
 static void integerstep (Emitter *e, const Proto *p, Instruction ins,
-                         OpCode op, int checked) {
+                         OpCode op, int checked, const lu_byte *regs) {
   if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
   else {
     unsigned c = GETARG_C(ins);
@@ -277,7 +287,8 @@ static void integerstep (Emitter *e, const Proto *p, Instruction ins,
     }
     else {
       if (!checked) guardtag(e, c, LUA_VNUMINT);
-      loadvalue(e, 11, c);
+      if (regs && regs[c]) move(e, 11, regs[c]);
+      else loadvalue(e, 11, c);
     }
     if (op == OP_SUB || op == OP_SUBK)
       emit(e, UINT32_C(0xcb0b014a));  /* sub x10,x10,x11 */

@@ -969,6 +969,16 @@ charges only completed instructions and resumes at the unfinished one.
 A branch directly to the second instruction still uses the key already
 in its register.
 
+Within a native read loop, consecutive additions, subtractions,
+multiplications and bitwise operations can keep up to four destination
+values in machine registers. The compiler checks all incoming integer
+operands before the first operation. It writes the final value of each
+destination back to the Lua stack and charges one tick per operation.
+The sequence ends before a call, branch, division or other operation
+that can exit to the VM. Noninteger inputs and jumps into the middle
+use the ordinary compiled instructions, preserving floating-point
+arithmetic and metamethod dispatch.
+
 While a read loop holds uninterrupted access to storage, it can reuse up
 to four record field positions, two scalar field positions in captured
 tables and one dense integer array prefix. The executor assigns field
