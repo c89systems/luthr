@@ -83,7 +83,7 @@ l_sinline void publishrowpage (lua_State *L, LuaAllocPage *page,
                                 uintptr_t pageowner) {
   if (pageowner != 0) {
     lua_assert((pageowner & ~LUA_PAGE_TASK_PRIVATE) == cast(uintptr_t, L));
-    if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_sealtask(L);
+    if (pageowner & LUA_PAGE_TASK_PRIVATE) luaC_publishtask(L);
     __atomic_store_n(&page->task_owner, 0, __ATOMIC_RELEASE);
   }
 }
@@ -107,7 +107,7 @@ static void enqueue (lua_State *L, GCObject *object, GCObject **pending,
   lua_assert(owner == cast(uintptr_t, L));
   if ((object->tt == LUA_VTABLE && luaC_tasktable(gco2t(object))) ||
       luaC_taskuserdata(object))
-    luaC_sealtask(L);
+    luaC_publishtask(L);
   /* A strong edge keeps the leaf alive without a temporary queue link.
   ** For a weak edge the pending list is also a root across ownership waits. */
   if (strong && object->tt == LUA_VTABLE && shareleaf(L, gco2t(object)))
@@ -203,7 +203,7 @@ void luaA_share (lua_State *L, GCObject *object) {
   if (object == NULL) return;
   initial = luaA_sharing(object);
   if (initial == NULL) {
-    if (luaC_taskstring(object)) luaC_sealtask(L);
+    if (luaC_taskstring(object)) luaC_publishtask(L);
     return;
   }
   owner = __atomic_load_n(initial, __ATOMIC_ACQUIRE);

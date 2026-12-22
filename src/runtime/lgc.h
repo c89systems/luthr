@@ -593,6 +593,7 @@ l_sinline uint64_t luaC_orderfinalizer (global_State *g) {
 LUAI_FUNC int luaC_markfinalizable (lua_State *L, GCObject *object);
 LUAI_FUNC void luaC_transferfinalizer (lua_State *L, GCObject *object);
 LUAI_FUNC void luaC_sealtask (lua_State *L);
+LUAI_FUNC void luaC_publishtask (lua_State *L);
 LUAI_FUNC void luaC_sealtasks (lua_State *L);
 LUAI_FUNC void luaC_preparefull (lua_State *L);
 LUAI_FUNC void luaC_pollseal (lua_State *L);

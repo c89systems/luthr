@@ -4472,6 +4472,33 @@ static void nursery_shared_store(struct fixture *f, int generational) {
   finish(f);
 }
 
+/* A published graph can still be aliased by the writer. Its successor
+ * should start private even when construction resumes immediately. */
+static void nursery_republish(struct fixture *f, int generational) {
+  lua_State *L;
+  init(f, 1);
+  L = f->main;
+  luaL_openlibs(L);
+  lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
+  managed(L, "nursery_inspect", nursery_inspect);
+  require(luaL_dostring(L, "published={}") == LUA_OK);
+  submit(f, 0,
+         "local sink, rows = published, {}; "
+         "for batch=1,4 do "
+         "  for i=1,2400 do rows[i]={id=i, batch=batch} end "
+         "  local alias=rows[1]; sink[batch]=rows; rows={}; "
+         "  assert(nursery_inspect(rows)); "
+         "  alias.id=-batch; assert(sink[batch][1]==alias) "
+         "end; return #sink",
+         0);
+  require(collect(f, 0, LUA_OK) == 4);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaL_dostring(L, "for i=1,4 do local rows=published[i]; "
+                           "assert(rows[1].id==-i and rows[2400].id==2400 "
+                           "and rows[2400].batch==i) end") == LUA_OK);
+  finish(f);
+}
+
 static void nursery_layout_roots(struct fixture *f, int generational) {
   lua_State *L;
   int status, results;
@@ -5132,6 +5159,10 @@ int main(int argc, char **argv) {
     nursery_shared_store(f, 0);
   else if (strcmp(argv[1], "nursery_shared_store_generational") == 0)
     nursery_shared_store(f, 1);
+  else if (strcmp(argv[1], "nursery_republish_incremental") == 0)
+    nursery_republish(f, 0);
+  else if (strcmp(argv[1], "nursery_republish_generational") == 0)
+    nursery_republish(f, 1);
   else if (strcmp(argv[1], "nursery_native_incremental") == 0)
     nursery_native_call(f, 0);
   else if (strcmp(argv[1], "nursery_native_generational") == 0)

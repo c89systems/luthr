@@ -551,6 +551,16 @@ unreachable and limits how long prior batches can remain in the older
 generation. Larger live sets retain the separate young collection budget.
 Root pressure can trigger an earlier scan.
 
+Publishing a task object to another owner transfers the nursery pages
+without moving the objects. The nursery stays closed until a Lua poll
+can reopen it. When Lua publishes at least 128 KiB of charged nursery
+storage outside a native call, the VM requests a poll at the next
+instruction. This lets the next graph's root and its children start in
+the same private nursery. Otherwise a root allocated while the nursery
+is closed can force repeated transfers as the task adds new children.
+Smaller publications wait for the usual poll so frequent escapes share
+its cost.
+
 Private collection and task completion advance the shared collector so
 weak references and finalizers can progress even with little shared
 allocation. Each scheduler slot accumulates a charge for private turnover.

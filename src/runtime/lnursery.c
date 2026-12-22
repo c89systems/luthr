@@ -499,6 +499,16 @@ void luaC_sealtask (lua_State *L) {
   sealtask(L, L);
 }
 
+/* A large publication can finish one graph just before Lua starts another.
+** Poll at the next instruction so the new root and its children can use
+** the same nursery. Small escapes still share the normal poll interval. */
+void luaC_publishtask (lua_State *L) {
+  if (luaC_hastaskheap(L) && L->native_depth == 0 &&
+      L->task_owner->heap.nursery_bytes >= TASK_NURSERY_START)
+    L->poll_remaining = 1;
+  sealtask(L, L);
+}
+
 void luaC_sealtasks (lua_State *L) {
   global_State *g = G(L);
   LuaTaskRoot *task;
