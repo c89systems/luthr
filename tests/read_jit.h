@@ -11,6 +11,23 @@ static unsigned probe_scan(LuaLoopFrame *frame) {
 
 static void check_read_scan(lua_State *L, int denied) {
   lua_settop(L, 0);
+  /* The ninth field exceeds the ARM emitter's eight capture hints. */
+  require(luaL_dostring(
+              L, "local t={a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9} "
+                 "return function(n) local s=0 for j=1,n do "
+                 " s=s+t.a+t.b+t.c+t.d+t.e+t.f+t.g+t.h+t.i "
+                 "end return s end") == LUA_OK);
+  const LClosure *many = lua_topointer(L, 1);
+  require(many && many->p->sizeloops == 1);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 1));
+  luaX_unlockstate(L);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, 2048);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 45 * 2048);
+  if (!denied) require(many->p->loops->allocation);
+  lua_settop(L, 0);
   /* Both edges of the last comparison are beyond the old mask width.
    * The second lookup overwrites its receiver even when a key is absent. */
   require(luaL_dostring(

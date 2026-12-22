@@ -528,7 +528,8 @@ static BorrowPlan borrowplan (const Instruction *body, unsigned words) {
     plan.captures += op == OP_GETTABUP;
     plan.stores |= op == OP_SETTABLE;
   }
-  /* Reuse a bounded number of hints. Each hit checks its receiver. */
+  /* Array hints check the index on every read. A captured field hint
+  ** relies on the key at its instruction, so it needs a dedicated slot. */
   if (plan.arrays > 8) plan.arrays = 8;
   if (plan.captures > 8) plan.captures = 8;
   if (plan.arrays || plan.captures)
@@ -634,14 +635,14 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         resumeafter(e, pc + 1, site->words);
         continue;
       case OP_GETTABUP:
-        if (!plan.captures) {
+        if (binding >= plan.captures) {
           capture(e, cast(uintptr_t, readcapturedfield), a, ins);
           break;
         }
         framearg(e);
         immediate(e, 1, pc);
         scratch(e, 2, sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
-                      (binding++ % plan.captures) * sizeof(LuaCapturedField));
+                      binding++ * sizeof(LuaCapturedField));
         readcall(e, cast(uintptr_t, readbinding));
         break;
       case OP_GETTABLE:
