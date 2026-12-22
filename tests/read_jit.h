@@ -155,6 +155,16 @@ static void check_pair_dispatch(lua_State *L, int denied) {
                  " assert(scan(2048,1)==11+7*2047 and hits==1) "
                  " keys.name=0; values[0]=13 "
                  " assert(scan(2048,'name')==13*2048) "
+                 " keys.name=nil "
+                 " setmetatable(keys,{__index=function(t,k) "
+                 "   assert(t==keys and k=='name'); hits=hits+1 "
+                 "   return coroutine.yield('missing') end}) "
+                 " local co=coroutine.create(scan) "
+                 " local ok,v=coroutine.resume(co,2048,'name') "
+                 " assert(ok and v=='missing' and hits==2) "
+                 " keys.name=1; values.x=9; collectgarbage('collect') "
+                 " ok,v=coroutine.resume(co,'x') "
+                 " assert(ok and v==9+3*2047 and hits==2) "
                  "end") == LUA_OK);
   const LClosure *closure = lua_topointer(L, 1);
   require(closure && closure->p->sizeloops == 1);
@@ -163,7 +173,8 @@ static void check_pair_dispatch(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(closure->p->loops->allocation);
+  if (!denied)
+    require(closure->p->loops->allocation);
 }
 
 static void check_scan_arithmetic(lua_State *L, int denied) {
@@ -262,6 +273,28 @@ static void run_capture_check(lua_State *L, int denied) {
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
   if (!denied)
     require(site->allocation);
+}
+
+/* The paired lookup must not keep either weak value alive across GC. */
+static void check_weak_pair(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(L, "local keys={1,'name'} "
+                           "local values=setmetatable({},{__mode='v'}) "
+                           "local function scan(n) "
+                           " local k,t=keys,values; local sum=0 "
+                           " for i=0,n-1 do "
+                           "  local row=t[k[(i&1)+1]] "
+                           "  if row then sum=sum+row.x end "
+                           " end return sum end "
+                           "return scan,function() "
+                           " local a,b={x=2},{x=5}; values[1],values.name=a,b "
+                           " assert(scan(2048)==7*1024) "
+                           " a=nil; collectgarbage('collect') "
+                           " assert(scan(2048)==5*1024 and values.name==b) "
+                           " b=nil; collectgarbage('collect') "
+                           " assert(scan(2048)==0) "
+                           "end") == LUA_OK);
+  run_capture_check(L, denied);
 }
 
 /* Two captures with the same name must observe independent bindings.
@@ -395,6 +428,7 @@ static void check_read_scan(lua_State *L, int denied) {
   check_collision_scan(L, denied);
   check_index_pair(L, denied);
   check_pair_dispatch(L, denied);
+  check_weak_pair(L, denied);
   check_scan_arithmetic(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */

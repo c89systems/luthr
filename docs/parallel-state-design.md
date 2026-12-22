@@ -997,6 +997,11 @@ only if the same layout has no metatable. Otherwise the VM can run
 `__index` with the original operands. Longer chains, split storage and
 other table layouts use the ordinary lookup path.
 
+Array and short string probes reuse the loop's tracing check. If tracing
+is active at entry, the VM handles the reads. Otherwise the loop cannot
+park or call Lua before it exits, so a new trace must rendezvous with
+this stack before scanning its roots.
+
 When two consecutive `GETTABLE` instructions use the first result as the
 second key, the loop can run both in one helper call. Each lookup checks
 its own receiver and layout. The first result reaches its Lua register
