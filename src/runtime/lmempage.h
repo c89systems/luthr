@@ -119,10 +119,10 @@ typedef struct LuaTableBatch {
   size_t size;
   unsigned count, limit;
   LuaRecordShape retained;  /* layout rooted in this task nursery */
+  LuaAllocBlock *cursor;  /* private virgin run, NULL for recycled slots */
 } LuaTableBatch;
 
-LUAI_FUNC void luaM_chargetasktables (lua_State *, LuaAllocPage *, size_t,
-                                      unsigned);
+LUAI_FUNC void luaM_committasktables (lua_State *, const LuaTableBatch *, size_t);
 
 #define LUA_PAGE_MARK_LANES UINT64_C(0x0101010101010101)
 #define LUA_PAGE_MARK_BIRTH_BIT 6  /* sweep eligibility is in the block header */
@@ -154,14 +154,19 @@ l_sinline unsigned luaMP_countmarks (uint64_t lanes) {
   return cast_uint((lanes * LUA_PAGE_MARK_LANES) >> 56);
 }
 
-l_sinline void luaMP_setrange (uint64_t *bits, unsigned first, unsigned count) {
-  while (count != 0) {
-    unsigned shift = first % 64;
-    unsigned width = 64 - shift;
-    if (width > count) width = count;
-    bits[first / 64] |= (UINT64_MAX >> (64 - width)) << shift;
-    first += width;
-    count -= width;
+l_sinline void luaMP_setrange (uint64_t *bits, uint64_t *also,
+                                unsigned first, unsigned count) {
+  unsigned word = first / 64;
+  unsigned last = first + count - 1;
+  uint64_t mask = UINT64_MAX << (first % 64);
+  lua_assert(count != 0);
+  for (;;) {
+    if (word == last / 64) mask &= UINT64_MAX >> (63 - last % 64);
+    bits[word] |= mask;
+    if (also) also[word] |= mask;
+    if (word == last / 64) break;
+    word++;
+    mask = UINT64_MAX;
   }
 }
 
@@ -280,6 +285,11 @@ enum { LUA_BLOCK_RETIRED = 1, LUA_BLOCK_COLLECTABLE = 2, LUA_BLOCK_NEW = 4,
        LUA_BLOCK_PARITY = 8, LUA_BLOCK_BIRTH = LUA_BLOCK_NEW | LUA_BLOCK_PARITY,
        LUA_BLOCK_FLAGS = LUA_BLOCK_RETIRED | LUA_BLOCK_COLLECTABLE | LUA_BLOCK_BIRTH };
 
+l_sinline void luaMP_inittaskblock (LuaAllocPage *page, LuaAllocBlock *block) {
+  __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
+                    __ATOMIC_RELAXED);
+}
+
 /* Caller owns the private page and accounts for every slot before
 ** releasing it, entering a barrier that can seal it, or polling. */
 l_sinline void *luaMP_taketaskslot (LuaAllocPage *page, int bitmap) {
@@ -294,8 +304,7 @@ l_sinline void *luaMP_taketaskslot (LuaAllocPage *page, int bitmap) {
     slot = page->virgin++;
     block = luaMP_slotblock(page, slot);
   }
-  __atomic_store_n(&block->block.page, cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE,
-                    __ATOMIC_RELAXED);
+  luaMP_inittaskblock(page, block);
   if (bitmap) {
     uint64_t bit = UINT64_C(1) << (slot % 64);
     lua_assert(!(page->trace_slots[slot / 64] & bit));

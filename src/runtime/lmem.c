@@ -1279,9 +1279,21 @@ l_sinline void chargetaskslots (lua_State *L, LuaAllocPage *page, size_t bytes,
   accountprivate(L, -cast(l_mem, bytes));
 }
 
-void luaM_chargetasktables (lua_State *L, LuaAllocPage *page, size_t bytes,
-                            unsigned count) {
-  chargetaskslots(L, page, bytes, count, 1);
+/* Only the nonparking activation can see these tables until it closes
+** the batch. Publish exactly its initialized prefix before charging it.
+** Recycled slots have already been marked individually. */
+void luaM_committasktables (lua_State *L, const LuaTableBatch *batch,
+                            size_t bytes) {
+  LuaAllocPage *page = batch->page;
+  if (batch->cursor) {
+    unsigned first = page->virgin;
+    lua_assert(first + batch->count <= page->capacity);
+    lua_assert(batch->cursor == luaMP_slotblock(page, first + batch->count));
+    luaMP_setrange(page->trace_slots, luaMP_taskbits(page)->young,
+                   first, batch->count);
+    page->virgin += batch->count;
+  }
+  chargetaskslots(L, page, bytes, batch->count, 1);
 }
 
 static __attribute__((noinline)) LuaAllocPage *refilltaskpage (
@@ -1423,10 +1435,10 @@ unsigned luaM_trytasktablerun (lua_State *L, size_t size, unsigned count,
   LuaAllocPage *page = L->task_owner->pages[taskpageindex(pool)];
   if (!taskpageavailable(page)) return 0;
   count = taketablerun(page, count, run);
-  luaMP_setrange(page->trace_slots, run->first, count);
-  luaMP_setrange(luaMP_taskbits(page)->young, run->first, count);
+  luaMP_setrange(page->trace_slots, luaMP_taskbits(page)->young,
+                 run->first, count);
   if (pool == LUA_ALLOC_TABLE_POOL)
-    luaMP_setrange(luaMP_leafmarks(page), run->first, count);
+    luaMP_setrange(luaMP_leafmarks(page), NULL, run->first, count);
   chargetaskslots(L, page, size * count, count, 1);
   return count;
 }

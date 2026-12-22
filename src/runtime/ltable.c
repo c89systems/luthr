@@ -2248,7 +2248,14 @@ int luaH_tryemptyrecord (lua_State *L, StkId dst, LuaRecordShape keys,
   Table *table;
   if (!batch->page || batch->retained != keys || gethookmask(L) || !gcrunning(G(L)))
     return startrecord(L, dst, keys, batch);
-  object = luaMP_taketaskslot(batch->page, 1);
+  if (batch->cursor) {
+    LuaAllocBlock *block = batch->cursor;
+    luaMP_inittaskblock(batch->page, block);
+    batch->cursor = cast(LuaAllocBlock *, cast_charp(block + 1) +
+                                        batch->page->blockbytes);
+    object = cast(GCObject *, block + 1);
+  }
+  else object = luaMP_taketaskslot(batch->page, 1);
   luaC_inittasktable(object);
   table = gco2t(object);
   inittable(table, batch->size - sizeof(Table), cast(uintptr_t, L));

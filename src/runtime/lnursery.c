@@ -253,13 +253,17 @@ void luaC_begintablebatch (lua_State *L, LuaTableBatch *batch,
   page = L->task_owner->pages[luaMP_sizeclass(size)];
   if (!page || !luaMP_haslocal(page)) return;
   lua_assert(luaMP_taskprivate(page) && luaMP_rowowner(page) == L);
-  limit = tasktablebatch(L, size, page->capacity - page->used);
+  /* Use the contiguous suffix first, as in taketablerun. Never mix a
+  ** virgin run and individually marked free-list slots in one batch. */
+  unsigned unused = page->capacity - page->virgin;
+  limit = tasktablebatch(L, size, unused ? unused : page->capacity - page->used);
   if (limit != 0) {
     batch->retained = keys;
     batch->page = page;
     batch->size = size;
     batch->count = 0;
     batch->limit = limit;
+    batch->cursor = unused ? luaMP_slotblock(page, page->virgin) : NULL;
   }
 }
 
@@ -267,10 +271,11 @@ void luaC_endtablebatch (lua_State *L, LuaTableBatch *batch) {
   lua_assert(luaMP_taskprivate(batch->page) && batch->count <= batch->limit);
   if (batch->count != 0) {
     size_t bytes = batch->size * batch->count;
-    luaM_chargetasktables(L, batch->page, bytes, batch->count);
+    luaM_committasktables(L, batch, bytes);
     chargepage(L, bytes);
   }
   batch->page = NULL;
+  batch->cursor = NULL;
 }
 
 unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
@@ -759,9 +764,9 @@ void luaC_linktasktablerun (lua_State *L, Table *parent,
   lua_assert(luaMP_taskprivate(run->page) && luaMP_rowowner(run->page) == L);
   luaC_notetaskedges(parent, state);
   if (l_unlikely(L->task_mark_scan != 0))
-    luaMP_setrange(bits->live, run->first, run->count);
+    luaMP_setrange(bits->live, NULL, run->first, run->count);
   else if (tasktableold(parent, state))
-    luaMP_setrange(bits->remembered, run->first, run->count);
+    luaMP_setrange(bits->remembered, NULL, run->first, run->count);
 }
 
 int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value) {

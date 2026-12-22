@@ -861,23 +861,26 @@ directory and the page in the corresponding size class. Both must still
 be present. This lookup adds no root and consumes no slot. Otherwise a
 repeated layout can bind the page after ordinary allocation.
 
-The batch limit is the smaller of the remaining page capacity and the
-number of records allowed through the next nursery poll. Only the last
-record can reach or cross the poll threshold, and the entire record
-must fit in the nursery. Active nursery scans disable batching.
+The batch takes the unused suffix of the page first. Once that suffix
+is exhausted, a new batch can draw recycled slots in free-list order.
+The batch limit also accounts for the next nursery poll. Only the last
+record can reach or cross the poll threshold, and the entire record must
+fit in the nursery. Active nursery scans disable batching.
 
-On x86-64, AArch64 and ARMhf, generated code checks that the page is
-bound, the layout still matches, the free list is empty, hooks are off
-and GC is running. It leaves the last slot of the batch to the runtime
-so a poll can be requested at the exact limit. For earlier slots it
-advances the unused-slot cursor, sets the allocation and young-object
-bits and initializes the record before writing the Lua stack register.
-There is no side exit between taking a slot and publishing the record.
+On x86-64, AArch64 and ARMhf, generated code checks that the batch has
+a private cursor into unused slots, the layout still matches, hooks are
+off and GC is running. It leaves the last slot to the runtime so a poll
+can be requested at the exact limit. For earlier slots it advances the
+private cursor and initializes the record before writing the Lua stack
+register. There is no side exit between taking a slot and publishing the
+record. Each record has its own identity and can outlive the activation.
 
-The runtime handles recycled slots in free-list order. It charges the
-actual slot count and payload bytes together at the limit, on a layout
-change, before a store that can publish the heap, or when native execution
-ends. A branch that skips a constructor consumes no space.
+The runtime closes the batch at the limit, on a layout change, before a
+store that can publish the heap, or when native execution ends. It sets
+the allocation and young-object bits for the initialized range together,
+advances the page cursor and charges the actual slot count and payload
+bytes. Recycled slots have no contiguous range, so the runtime marks
+each one when taken. A branch that skips a constructor consumes no space.
 
 The compiler can resolve a field store when every path to it allocates
 the same record in the receiver register and no intervening instruction

@@ -539,7 +539,7 @@ LUAI_FUNC int luaC_trytaskedge (lua_State *L, Table *table, uint64_t state,
 l_sinline int luaC_tryyounglink (lua_State *L, Table *owner, const TValue *value) {
   uint64_t state = luaC_tablestate(owner);
   if (L->task_mark_scan || !luaC_tasktablestate(owner, state)) return 0;
-  if (!ttistable(value) || !luaC_tasktable(hvalue(value)))
+  if (!luaC_taskobject(gcvalue(value)))
     return luaC_trytaskedge(L, owner, state, gcvalue(value));
   luaC_notetaskedges(owner, state);
   return 1;

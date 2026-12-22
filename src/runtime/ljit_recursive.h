@@ -5,14 +5,10 @@
 _Static_assert(sizeof(unsigned) == 4 && LUA_CELL_WRITING == 1,
                "word-sized continuations and low-bit writer guard");
 
-/* A bound batch owns both its private page and its layout root until
-** the next safepoint. With no recycled slots the remaining limit fits
-** in the virgin suffix. Leave the last slot to luaH_tryemptyrecord so
-** only the helper can charge the batch and request a nursery poll.
-** Both emitters mirror luaMP_taketaskslot and luaC_inittasktable. */
+/* A native batch owns an uninterrupted run of virgin slots. Advance
+** only the private cursor until the runtime commits the run. The last
+** slot goes through luaH_tryemptyrecord to charge a possible poll. */
 #define batchoffset(field) offsetof(LuaRecursiveFrame, batch.field)
-#define RECORD_FIRST (LUA_ALLOC_PAGE_HEADER + sizeof(LuaAllocBlock))
-#define RECORD_YOUNG (sizeof(LuaTaskPageBits) - offsetof(LuaTaskPageBits, young))
 
 static unsigned recordstride (LuaRecordShape keys) {
   size_t size = sizeof(Table) + luaH_recordcount(keys) * sizeof(Value);

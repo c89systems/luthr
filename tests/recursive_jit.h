@@ -8,14 +8,14 @@ typedef struct {
   LuaLoopSite *site;
   uintptr_t code;
   unsigned completed, nested_exit, cached, retained;
-  unsigned batched, batch_exit, mixed, prebound, skipped, seeded;
+  unsigned batched, contiguous, batch_exit, mixed, prebound, skipped, seeded;
 } RecursiveProbe;
 
 enum { recursive_sites = 5 };
 static RecursiveProbe recursion[recursive_sites];
 
-/* Walk build(n)'s result before the pending batch is charged. Every row,
- * including the leaf, must already be a distinct live young slot. */
+/* Walk build(n)'s result after publication. Every row, including the leaf,
+ * must be a distinct live young slot. */
 static void check_young_chain(lua_State *L, Table *row, size_t count) {
   while (count--) {
     require(row && row->sharing == (uintptr_t)L && !row->metatable);
@@ -104,6 +104,30 @@ static unsigned probe_recursive(lua_State *L, StkId base,
       require(bytes - before == count * size);
       StkId result = base + GETARG_A(closure->p->code[pc]);
       require(ttistable(s2v(result)));
+      LuaAllocPage *page = frame->batch.page;
+      unsigned used = page->used;
+      unsigned end = page->virgin;
+      unsigned pending = frame->batch.count;
+      if (frame->batch.cursor) {
+        end += pending;
+        require(end <= page->capacity);
+        require(frame->batch.cursor == luaMP_slotblock(page, end));
+        for (unsigned i = page->virgin; i < end; ++i) {
+          uint64_t bit = UINT64_C(1) << (i % 64);
+          require(!(page->trace_slots[i / 64] & bit));
+          require(!(luaMP_taskbits(page)->young[i / 64] & bit));
+        }
+        probe->contiguous++;
+      }
+      luaC_endtablebatch(L, &frame->batch);
+      require(!frame->batch.page && !frame->batch.cursor);
+      require(heap->nursery_bytes == bytes && page->used == used + pending);
+      require(page->virgin == end);
+      if (end < page->capacity) {
+        uint64_t bit = UINT64_C(1) << (end % 64);
+        require(!(page->trace_slots[end / 64] & bit));
+        require(!(luaMP_taskbits(page)->young[end / 64] & bit));
+      }
       check_young_chain(L, hvalue(s2v(result)), count);
       probe->batched++;
     }
@@ -522,6 +546,7 @@ static void check_recursive(lua_State *L, int denied) {
     require(recursion[0].retained > 0);
     require(recursion[0].prebound > 0);
     require(recursion[0].batched > 0);
+    require(recursion[0].contiguous > 0);
     require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
     require(recursion[1].seeded > 0);
