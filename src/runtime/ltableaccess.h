@@ -22,9 +22,14 @@ LUAI_FUNC int luaH_trygetsharedshortstr_ordered (lua_State *, Table *, TString *
 #endif
 LUAI_FUNC int luaH_trygetshortslot (lua_State *, Table *, TString *, TValue *,
                                     lu_byte *, unsigned *);
+/* A tagged shape selects an inline field. A flat image selects a node.
+** Both locations expire when the executor drops its storage admission. */
 typedef struct LuaNamedBorrow {
   const Node *nodes;
-  const Node *node;
+  union {
+    const Node *node;
+    struct { lu_byte index, kind; } record;
+  };
   uint64_t layout;
 } LuaNamedBorrow;
 

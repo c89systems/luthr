@@ -736,11 +736,12 @@ static void *change_captured_field(void *thread) {
   return NULL;
 }
 
-enum field_loop { BOUNDED_FIELDS, READ_FIELDS, READ_ROWS };
+enum field_loop { BOUNDED_FIELDS, READ_FIELDS, READ_ROWS, READ_RECORD_REF,
+                  READ_HASH_REF };
 
 static void check_captured_fields(lua_State *L, enum field_loop loop) {
   enum { STEPS = 2048 };
-  for (int mode = 2; mode <= 4; mode++) {
+  for (int mode = 2; mode <= (loop >= READ_RECORD_REF ? 5 : 4); mode++) {
     int results;
     lua_Integer marked;
     pthread_t change;
@@ -771,14 +772,29 @@ static void check_captured_fields(lua_State *L, enum field_loop loop) {
                    "    sum=sum+rows[((i-1)&1)+1].value; seen=seen+marker.on "
                    "  end; return sum,seen "
                    "end; "
+                   "local function references(n) "
+                   "  local sum,seen=0,0; "
+                   "  for i=1,n do "
+                   "    sum=sum+(source.value.x & 7); seen=seen+marker.on "
+                   "  end; return sum,seen "
+                   "end; "
                    "local kind=...; if kind==2 then source=rows[2] end; "
+                   "local nextvalue,grown=2,{x=5}; "
+                   "if kind>=3 then "
+                   "  if kind==3 then source={other=0,value={x=1}} "
+                   "  else source.value={x=1} end; "
+                   "  nextvalue={x=2}; fallback.__index.value={x=3}; "
+                   "  replacement.value={x=4} "
+                   "end; "
                    "local function update(mode) "
-                   "  if mode==2 then source.value=2 "
+                   "  if mode==2 then source.value=nextvalue "
                    "  elseif mode==3 then "
                    "    source.value=nil; setmetatable(source,fallback) "
+                   "  elseif mode==5 then source.extra=1; source.value=grown "
                    "  elseif kind==2 then rows[2]=replacement "
                    "  else source=replacement end; marker.on=1 "
-                   "end; return kind==2 and records or kind==1 and read or scan,"
+                   "end; return kind>=3 and references or kind==2 and records "
+                   "or kind==1 and read or scan,"
                    "update,marker") == LUA_OK);
     lua_pushinteger(L, loop);
     lua_call(L, 1, 3);
@@ -3012,6 +3028,8 @@ int main(int argc, char **argv) {
     check_captured_fields(L, BOUNDED_FIELDS);
     check_captured_fields(L, READ_FIELDS);
     check_captured_fields(L, READ_ROWS);
+    check_captured_fields(L, READ_RECORD_REF);
+    check_captured_fields(L, READ_HASH_REF);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
     check_integer_page(L, INTEGER_READ);

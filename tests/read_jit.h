@@ -176,14 +176,14 @@ static void check_read_scan(lua_State *L, int denied) {
   require(lua_tointeger(L, -1) == 45 * 2048);
   if (!denied) require(many->p->loops->allocation);
   lua_settop(L, 0);
-  /* Repeat names across different receivers and captured tables. Include
-   * overflow keys in both sets and revisit the original key afterwards. */
+  /* The first two captures use the same name in a flat hash and a record.
+   * Include overflow keys in both sets and revisit the original key. */
   require(luaL_dostring(
-              L, "local t,u={},{}; t.x=1; t.y=2; t.z=3; u.x=4; "
+              L, "local t,u={},{x={p=4}}; t.x={p=1}; t.y=2; t.z=3; "
                  "local a,b={x=5,y=6},{x=7,y=8}; local c={z=9,w=10,v=11}; "
                  "return function(n) local s=0; local a,b,c=a,b,c; "
                  " for j=1,n do "
-                 "  s=s+t.x+t.y+t.z+u.x+t.x+a.x+a.y+b.x+b.y+c.z+c.w+c.v+(a.x & 7) "
+                 "  s=s+t.x.p+u.x.p+t.y+t.z+t.x.p+a.x+a.y+b.x+b.y+c.z+c.w+c.v+(a.x & 7) "
                  " end return s end") == LUA_OK);
   const LClosure *mixed = lua_topointer(L, 1);
   require(mixed && mixed->p->sizeloops == 1);

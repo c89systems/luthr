@@ -1719,7 +1719,8 @@ static int __attribute__((noinline)) lookuptraceassert (lua_State *L,
       tagisempty(tag) || !checktag(&builtin, LUA_VBCF) ||
       bcfindex(&builtin) != LUA_LEAF_ASSERT)
     return 0;
-  if (borrow.node != NULL && !(borrow.layout & LUA_TABLE_SPLIT_VALUES))
+  if (borrow.nodes && !luaH_recordshape(borrow.nodes) &&
+      !(borrow.layout & LUA_TABLE_SPLIT_VALUES))
     __atomic_store_n(slot, cast_uint(borrow.node - borrow.nodes) + 1,
                       __ATOMIC_RELAXED);
   return 1;

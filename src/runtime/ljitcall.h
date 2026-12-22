@@ -88,6 +88,20 @@ l_sinline unsigned scanslot (unsigned *keys, unsigned limit, unsigned key) {
   return i;
 }
 
+l_sinline int readinlinefield (Table *table, unsigned index, lu_byte kind,
+                               uint64_t layout, TValue *value) {
+  const Value *cell = luaH_inlinerecordvalues(table) + index;
+  __atomic_load(cell, &value->value_, __ATOMIC_ACQUIRE);
+  if (!luaH_samelayout(table, layout)) return 0;
+  if (luaH_recordinline(kind)) {
+    uint64_t bits = val_(value).bits;
+    if (bits == LUA_RECORD_FROZEN) return 0;
+    luaH_unpackinlinerecord(kind, bits, value);
+  }
+  else settt_(value, kind);
+  return 1;
+}
+
 l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key, LuaRecordBorrow *hint) {
   Table *table;
@@ -95,18 +109,9 @@ l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
   table = hvalue(receiver);
   if (!luaC_tracing(L)) {
     if (hint->table == table) {
-      const Value *cell = luaH_inlinerecordvalues(table) + hint->index;
       TValue value;
-      __atomic_load(cell, &value.value_, __ATOMIC_ACQUIRE);
-      if (luaH_samelayout(table, hint->layout)) {
-        lu_byte kind = hint->kind;
-        if (luaH_recordinline(kind)) {
-          uint64_t bits = val_(&value).bits;
-          if (bits == LUA_RECORD_FROZEN) return 0;
-          luaH_unpackinlinerecord(kind, bits, &value);
-          if (isempty(&value)) return 0;
-        }
-        else settt_(&value, kind);
+      if (readinlinefield(table, hint->index, hint->kind, hint->layout, &value)) {
+        if (isempty(&value)) return 0;
         setobj(L, dst, &value);
         return 1;
       }
@@ -257,8 +262,20 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
          getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
 }
 
+l_sinline int readborrowedfield (lua_State *L, Table *table,
+                                 const LuaNamedBorrow *field, TValue *value) {
+  if (luaH_recordshape(field->nodes))
+    return !luaC_tracing(L) &&
+           readinlinefield(table, field->record.index, field->record.kind,
+                           field->layout, value) && !isempty(value);
+  return luaH_samelayout(table, field->layout) &&
+         luaH_readhashvalue(G(L), field->nodes, field->node, value, field->layout) &&
+         !isempty(value) && (!iscollectable(value) || !luaC_tracing(L)) &&
+         luaH_samelayout(table, field->layout);
+}
+
 /* A bounded burst retains the captured cell and the table image. The
-** binding check loads the operand; the scalar is still read every time.
+** binding check loads the operand; the value is still read every time.
 ** No raw pointer from this cache crosses an admission change. */
 l_sinline int readboundfield (lua_State *L, LClosure *closure, TValue *dst,
                              unsigned index, const TValue *key,
@@ -268,11 +285,7 @@ l_sinline int readboundfield (lua_State *L, LClosure *closure, TValue *dst,
   TString *name = tsvalue(key);
   TValue value, operand;
   if (cache->cell == cell && cache->binding == binding &&
-      luaH_samelayout(cache->table, cache->field.layout) &&
-      luaH_readhashvalue(G(L), cache->field.nodes, cache->field.node, &value,
-                         cache->field.layout) &&
-      !iscollectable(&value) && !isempty(&value) &&
-      luaH_samelayout(cache->table, cache->field.layout)) {
+      readborrowedfield(L, cache->table, &cache->field, &value)) {
     setobj(L, dst, &value);
     return 1;
   }
@@ -284,7 +297,7 @@ l_sinline int readboundfield (lua_State *L, LClosure *closure, TValue *dst,
       !luaH_trygetloophash(L, hvalue(&operand), name, &value, &tag, &field) ||
       luaV_needsindex(tag))
     return 0;
-  if (field.node != NULL && !(binding & LUA_CELL_WRITING) &&
+  if (field.nodes != NULL && !(binding & LUA_CELL_WRITING) &&
       __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
     *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
   setobj(L, dst, &value);

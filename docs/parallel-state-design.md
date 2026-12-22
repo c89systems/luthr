@@ -980,12 +980,17 @@ use the ordinary compiled instructions, preserving floating-point
 arithmetic and metamethod dispatch.
 
 While a read loop holds uninterrupted access to storage, it can reuse up
-to four record field positions, two scalar field positions in captured
+to four record field positions, two named field positions in captured
 tables and one dense integer array prefix. The executor assigns field
 hints by constant key, so repeated reads of the same name can use the
 same slot. Additional names use ordinary lookups. A captured field hit
-requires the same upvalue cell and binding version. The reader checks
-the table layout before and after loading the live scalar.
+requires the same upvalue cell and binding version. A flat hash hint
+identifies a node and checks the layout before and after reading it.
+An inline record hint identifies the field index and storage kind.
+The reader reloads the payload and validates the layout before using it.
+Split or separately backed records use the ordinary lookup. During GC
+tracing, reads of collectable values go through the checked reader so
+weak tables and marking barriers still apply.
 
 These hints live on the executor stack. Records with the same immutable
 field names in the same order can share a field position when they use
