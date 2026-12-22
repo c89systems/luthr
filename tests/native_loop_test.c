@@ -736,7 +736,7 @@ static void *change_captured_field(void *thread) {
   return NULL;
 }
 
-static void check_captured_fields(lua_State *L) {
+static void check_captured_fields(lua_State *L, int read_loop) {
   enum { STEPS = 2048 };
   for (int mode = 2; mode <= 4; mode++) {
     int results;
@@ -745,7 +745,7 @@ static void check_captured_fields(lua_State *L) {
     lua_State *reader, *writer;
     const LClosure *closure;
     lua_settop(L, 0);
-    require(luaL_dostring(
+    require(luaL_loadstring(
                 L, "local source,marker={},{}; source.value=1; marker.on=0; "
                    "local fallback={__index={value=3}}; "
                    "local replacement={value=4}; "
@@ -755,14 +755,23 @@ static void check_captured_fields(lua_State *L) {
                    "    sum=sum+source.value; seen=seen+marker.on "
                    "  end; return sum,seen "
                    "end; "
+                   "local function read(n) "
+                   "  local sum,seen,mask=0,0,{bit=1}; "
+                   "  for i=1,n do "
+                   "    sum=sum+source.value; seen=seen+(marker.on & mask.bit) "
+                   "  end; return sum,seen "
+                   "end; "
                    "local function update(mode) "
                    "  if mode==2 then source.value=2 "
                    "  elseif mode==3 then "
                    "    source.value=nil; setmetatable(source,fallback) "
                    "  else source=replacement end; marker.on=1 "
-                   "end; return scan,update,marker") == LUA_OK);
+                   "end; return ... and read or scan,update,marker") == LUA_OK);
+    lua_pushboolean(L, read_loop);
+    lua_call(L, 1, 3);
     closure = lua_topointer(L, 1);
     require(closure != NULL && closure->p->sizeloops == 1);
+    require((closure->p->loops[0].flags == LUA_LOOP_READ) == read_loop);
     lua_pushvalue(L, 1);
     lua_pushinteger(L, STEPS);
     lua_call(L, 1, 2);
@@ -2984,7 +2993,8 @@ int main(int argc, char **argv) {
     check_shared_hash_loop(L);
     check_shared_reload(L);
     check_record_publication(L);
-    check_captured_fields(L);
+    check_captured_fields(L, 0);
+    check_captured_fields(L, 1);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
     check_integer_page(L, INTEGER_READ);

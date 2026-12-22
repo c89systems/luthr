@@ -696,9 +696,11 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       argument(e, 6, a);          /* rsi = destination */
       indexarg(e, 2, b);          /* edx = upvalue number */
       immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
-      if (e->capture_borrows != 0) {
+      if (e->capture_borrows || (e->scan && site < LUA_SCAN_CAPTURES)) {
         emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* lea r8, [rsp + captured field] */
-        word(e, captureborrowoffset(e, site));
+        word(e, e->scan ? offsetof(LuaScanCache, captures) +
+                          site * sizeof(LuaCapturedField)
+                        : captureborrowoffset(e, site));
         call(e, cast(uintptr_t, getborrowedtabup), 1);
       }
       else call(e, cast(uintptr_t, gettabup), 1);
@@ -939,6 +941,10 @@ static void entryframe (Emitter *e) {
       }
       emit(e, 0x48, 0x89, 0x84, 0x24);
       word(e, offsetof(LuaScanCache, dense));
+      for (unsigned i = 0; i < LUA_SCAN_CAPTURES; i++) {
+        emit(e, 0x48, 0x89, 0x84, 0x24);
+        word(e, offsetof(LuaScanCache, captures) + i * sizeof(LuaCapturedField));
+      }
     }
     forgettableborrows(e);
     for (unsigned i = 0; i < e->capture_borrows; i++) {
@@ -1109,7 +1115,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned char *loop;
   unsigned char *positions[LUA_READ_MAX_WORDS] = {NULL};
   NativeJump jumps[LUA_READ_MAX_WORDS];
-  unsigned njumps = 0, array_site = 0, capture_site = 0, field_site = 0;
+  unsigned njumps = 0, array_site = 0, capture_site = 0;
+  LuaScanKeys keys = {0};
   int array_writes = 0, can_park = 0, keepcontrol = 1;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
@@ -1182,7 +1189,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         break;
       case OP_GETFIELD:
         if (e.scan) {
-          readtable(&e, p, op, a, b, c, field_site++);
+          readtable(&e, p, op, a, b, c, scanslot(keys.fields, LUA_SCAN_FIELDS, c));
           break;
         }
         readfield(&e, p, pc, a, b, c);
@@ -1295,7 +1302,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         continue;
       }
       case OP_GETTABUP:
-        readtable(&e, p, op, a, b, c, capture_site++);
+        readtable(&e, p, op, a, b, c, e.scan
+                  ? scanslot(keys.captures, LUA_SCAN_CAPTURES, c)
+                  : capture_site++);
         break;
       case OP_GETUPVAL: case OP_GETI:
         readtable(&e, p, op, a, b, c, 0);

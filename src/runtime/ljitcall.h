@@ -67,7 +67,26 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
 /* A hint lives only until the scan leaves admission. The receiver and key
 ** identify a field, while the layout protects its position and storage
 ** kind. Even on a hit, read the live cell before validating the layout. */
-enum { LUA_SCAN_FIELDS = 4 };
+enum { LUA_SCAN_FIELDS = 4, LUA_SCAN_CAPTURES = 2 };
+
+/* Each slot belongs to a constant key. The hit guard checks the live
+** receiver or upvalue, so repeated uses of that key can share a slot. */
+typedef struct LuaScanKeys {
+  unsigned fields[LUA_SCAN_FIELDS];
+  unsigned captures[LUA_SCAN_CAPTURES];
+} LuaScanKeys;
+
+l_sinline unsigned scanslot (unsigned *keys, unsigned limit, unsigned key) {
+  unsigned i;
+  for (i = 0; i < limit; i++) {
+    if (keys[i] == key + 1) break;
+    if (keys[i] == 0) {
+      keys[i] = key + 1;
+      break;
+    }
+  }
+  return i;
+}
 
 l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key, LuaRecordBorrow *hint) {
@@ -115,9 +134,17 @@ typedef struct LuaScanArray {
   unsigned size;
 } LuaScanArray;
 
+typedef struct LuaCapturedField {
+  UpVal *cell;
+  uint64_t binding;
+  Table *table;
+  LuaNamedBorrow field;
+} LuaCapturedField;
+
 typedef struct LuaScanCache {
   LuaRecordBorrow fields[LUA_SCAN_FIELDS];
   LuaScanArray dense;
+  LuaCapturedField captures[LUA_SCAN_CAPTURES];
 } LuaScanCache;
 
 l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
@@ -183,6 +210,46 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
   TValue receiver;
   return readcapture(L, closure, &receiver, GETARG_B(ins)) &&
          getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
+}
+
+/* A bounded burst retains the captured cell and the table image. The
+** binding check loads the operand; the scalar is still read every time.
+** No raw pointer from this cache crosses an admission change. */
+l_sinline int readboundfield (lua_State *L, LClosure *closure, TValue *dst,
+                             unsigned index, const TValue *key,
+                             LuaCapturedField *cache) {
+  UpVal *cell = luaF_capturecell(closure, index);
+  uint64_t binding = __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE);
+  TString *name = tsvalue(key);
+  TValue value, operand;
+  if (cache->cell == cell && cache->binding == binding &&
+      luaH_samelayout(cache->table, cache->field.layout) &&
+      luaH_readhashvalue(G(L), cache->field.nodes, cache->field.node, &value,
+                         cache->field.layout) &&
+      !iscollectable(&value) && !isempty(&value) &&
+      luaH_samelayout(cache->table, cache->field.layout)) {
+    setobj(L, dst, &value);
+    return 1;
+  }
+  if (luaF_localupval(L, cell))
+    return getfield(L, dst, luaF_privateslot(L, cell), key);
+  LuaNamedBorrow field = {0};
+  lu_byte tag;
+  if (!luaF_tryloadshared(cell, &operand) || !ttistable(&operand) ||
+      !luaH_trygetloophash(L, hvalue(&operand), name, &value, &tag, &field) ||
+      luaV_needsindex(tag))
+    return 0;
+  if (field.node != NULL && !(binding & LUA_CELL_WRITING) &&
+      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
+    *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
+  setobj(L, dst, &value);
+  return 1;
+}
+
+l_sinline int scanbinding (lua_State *L, LClosure *closure, TValue *dst,
+                           Instruction ins, LuaCapturedField *cache) {
+  return readboundfield(L, closure, dst, GETARG_B(ins),
+                        closure->p->k + GETARG_C(ins), cache);
 }
 
 #undef LUA_CAPTURE_INLINE

@@ -20,7 +20,8 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
                      unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;
-  unsigned fields = 0, pc;
+  unsigned pc;
+  LuaScanKeys keys = {0};
   if (site->flags != LUA_LOOP_READ || site->words > LUA_READ_MAX_WORDS)
     return 0;
   readframe(&e);  /* r0/x0 = frame, r1/x1 = stack-local cache */
@@ -38,15 +39,29 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       branch(&e, LS, EXIT_LABEL);
     }
     switch (op) {
+      case OP_GETTABUP: {
+        unsigned hint = scanslot(keys.captures, LUA_SCAN_CAPTURES, GETARG_C(ins));
+        if (hint < LUA_SCAN_CAPTURES) {
+          readhint(&e, offsetof(LuaScanCache, captures) +
+                       hint * sizeof(LuaCapturedField));
+          capture(&e, cast(uintptr_t, scanbinding), a, ins);
+        }
+        else capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
+        break;
+      }
       case OP_GETFIELD: case OP_GETTABLE: case OP_GETI: {
         unsigned b = GETARG_B(ins), c = GETARG_C(ins);
         move(&e, 0, THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(b));
         if (op == OP_GETFIELD) {
+          unsigned hint = scanslot(keys.fields, LUA_SCAN_FIELDS, c);
           immediate(&e, 3, cast(uintptr_t, p->k + c));
-          readhint(&e, (fields++ % LUA_SCAN_FIELDS) * sizeof(LuaRecordBorrow));
-          readcall(&e, cast(uintptr_t, scanfield));
+          if (hint < LUA_SCAN_FIELDS) {
+            readhint(&e, hint * sizeof(LuaRecordBorrow));
+            readcall(&e, cast(uintptr_t, scanfield));
+          }
+          else readcall(&e, cast(uintptr_t, getfield));
         }
         else {
           if (op == OP_GETI) immediate(&e, 3, c);

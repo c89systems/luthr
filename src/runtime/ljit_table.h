@@ -16,13 +16,6 @@ typedef struct LoopBorrows {
 #endif
 } LoopBorrows;
 
-typedef struct LuaCapturedField {
-  UpVal *cell;
-  uint64_t binding;
-  Table *table;
-  LuaNamedBorrow field;
-} LuaCapturedField;
-
 /* A method hit resolves entirely under the loop's existing stack and
 ** storage claim. Retry misses and function-valued __index in the VM before
 ** writing either destination. */
@@ -231,38 +224,9 @@ static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
   return 1;
 }
 
-/* A bounded burst retains the captured cell and the table image. The
-** binding check loads the operand; the scalar is still read every time.
-** No raw pointer from this cache crosses an admission change. */
 static int getborrowedtabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
                              const TValue *key, LuaCapturedField *cache) {
-  lua_State *L = frame->thread;
-  UpVal *cell = luaF_capturecell(frame->closure, index);
-  uint64_t binding = __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE);
-  TString *name = tsvalue(key);
-  TValue value, operand;
-  if (cache->cell == cell && cache->binding == binding &&
-      luaH_samelayout(cache->table, cache->field.layout) &&
-      luaH_readhashvalue(G(L), cache->field.nodes, cache->field.node, &value,
-                         cache->field.layout) &&
-      !iscollectable(&value) && !isempty(&value) &&
-      luaH_samelayout(cache->table, cache->field.layout)) {
-    setobj(L, dst, &value);
-    return 1;
-  }
-  if (luaF_localupval(L, cell))
-    return getfield(L, dst, luaF_privateslot(L, cell), key);
-  LuaNamedBorrow field = {0};
-  lu_byte tag;
-  if (!luaF_tryloadshared(cell, &operand) || !ttistable(&operand) ||
-      !luaH_trygetloophash(L, hvalue(&operand), name, &value, &tag, &field) ||
-      luaV_needsindex(tag))
-    return 0;
-  if (field.node != NULL && !(binding & LUA_CELL_WRITING) &&
-      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
-    *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
-  setobj(L, dst, &value);
-  return 1;
+  return readboundfield(frame->thread, frame->closure, dst, index, key, cache);
 }
 
 /* A write may request a nursery poll. Charge the instruction first and

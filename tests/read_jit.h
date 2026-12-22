@@ -28,6 +28,27 @@ static void check_read_scan(lua_State *L, int denied) {
   require(lua_tointeger(L, -1) == 45 * 2048);
   if (!denied) require(many->p->loops->allocation);
   lua_settop(L, 0);
+  /* Repeat names across different receivers and captured tables. Include
+   * overflow keys in both sets and revisit the original key afterwards. */
+  require(luaL_dostring(
+              L, "local t,u={},{}; t.x=1; t.y=2; t.z=3; u.x=4; "
+                 "local a,b={x=5,y=6},{x=7,y=8}; local c={z=9,w=10,v=11}; "
+                 "return function(n) local s=0; local a,b,c=a,b,c; "
+                 " for j=1,n do "
+                 "  s=s+t.x+t.y+t.z+u.x+t.x+a.x+a.y+b.x+b.y+c.z+c.w+c.v+(a.x & 7) "
+                 " end return s end") == LUA_OK);
+  const LClosure *mixed = lua_topointer(L, 1);
+  require(mixed && mixed->p->sizeloops == 1);
+  require(mixed->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 1));
+  luaX_unlockstate(L);
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, 2048);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 72 * 2048);
+  if (!denied) require(mixed->p->loops->allocation);
+  lua_settop(L, 0);
   /* Both edges of the last comparison are beyond the old mask width.
    * The second lookup overwrites its receiver even when a key is absent. */
   require(luaL_dostring(

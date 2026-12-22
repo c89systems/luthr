@@ -263,6 +263,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   StkId loop = base + GETARG_A(pc[words - 1]);
   unsigned remaining = L->poll_remaining;
   LuaScanCache hints = {0};
+  LuaScanKeys keys = {0};
   const TValue *divisor;
   int condition;
   Instruction ins;
@@ -308,12 +309,20 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
  capture:
   if (!readcapture(L, closure, RA, GETARG_B(ins))) goto leave;
   NEXT(1);
- tabup:
-  if (!readcapturedfield(L, closure, RA, ins)) goto leave;
+ tabup: {
+  unsigned site = scanslot(keys.captures, LUA_SCAN_CAPTURES, GETARG_C(ins));
+  if (site < LUA_SCAN_CAPTURES) {
+    if (!scanbinding(L, closure, RA, ins, &hints.captures[site])) goto leave;
+  }
+  else if (!readcapturedfield(L, closure, RA, ins)) goto leave;
   NEXT(1);
+ }
  field: {
-  unsigned site = cast_uint(pc - frame->entry) % LUA_SCAN_FIELDS;
-  if (!scanfield(L, RA, RB, KC, &hints.fields[site])) goto leave;
+  unsigned site = scanslot(keys.fields, LUA_SCAN_FIELDS, GETARG_C(ins));
+  if (site < LUA_SCAN_FIELDS) {
+    if (!scanfield(L, RA, RB, KC, &hints.fields[site])) goto leave;
+  }
+  else if (!getfield(L, RA, RB, KC)) goto leave;
   NEXT(1);
  }
  indexed: {

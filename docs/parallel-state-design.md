@@ -955,9 +955,16 @@ call with its operands intact. A metamethod or failed lookup guard likewise
 returns to the VM at the unexecuted instruction.
 
 While a read loop holds uninterrupted access to storage, it can reuse up
-to four field positions and one dense integer array prefix. These hints
-live on the executor stack. Each field hint identifies a receiver, key,
-layout and storage kind. A packed cell still supplies its own value tag.
+to four record field positions, two scalar field positions in captured
+tables and one dense integer array prefix. The executor assigns field
+hints by constant key, so repeated reads of the same name can use the
+same slot. Additional names use ordinary lookups. A captured field hit
+requires the same upvalue cell and binding version. The reader checks
+the table layout before and after loading the live scalar.
+
+These hints live on the executor stack. Each record hint identifies
+a receiver, key, layout and storage kind. A packed cell still supplies
+its own value tag.
 Changing the receiver, splitting a field into separate tag and payload
 updates, or moving the storage invalidates the corresponding fast path.
 The executor discards all hints on exit, including a return to the VM
