@@ -962,11 +962,14 @@ same slot. Additional names use ordinary lookups. A captured field hit
 requires the same upvalue cell and binding version. The reader checks
 the table layout before and after loading the live scalar.
 
-These hints live on the executor stack. Each record hint identifies
-a receiver, key, layout and storage kind. A packed cell still supplies
-its own value tag.
-Changing the receiver, splitting a field into separate tag and payload
-updates, or moving the storage invalidates the corresponding fast path.
+These hints live on the executor stack. Records with the same immutable
+field names in the same order can share a field position when they use
+the same shape. Generated code checks the new receiver's shared status,
+shape and inline tags before loading the payload. It checks that receiver's
+version again before committing the result. On x86-64 a repeated read of
+the original record can reuse the saved version directly. A packed cell
+still supplies its own value tag. Split storage, a frozen cell or a
+version change sends the lookup through the checked reader.
 The executor discards all hints on exit, including a return to the VM
 for a scheduler poll. No hint retains a Lua value across lookups.
 

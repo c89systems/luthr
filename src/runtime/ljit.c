@@ -1006,7 +1006,10 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
     }
     switch (op) {
       case OP_GETTABLE: case OP_SETTABLE: estimate += 256; break;
-      case OP_GETFIELD: case OP_GETUPVAL: estimate += 176; break;
+      case OP_GETFIELD:
+        estimate += site->flags == LUA_LOOP_READ ? 320 : 176;
+        break;
+      case OP_GETUPVAL: estimate += 176; break;
 #if LUA_ARM_JIT
       case OP_CALL: estimate += 192; break;  /* call and resume guards */
 #endif

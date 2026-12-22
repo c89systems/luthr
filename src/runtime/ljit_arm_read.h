@@ -51,15 +51,24 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       }
       case OP_GETFIELD: case OP_GETTABLE: case OP_GETI: {
         unsigned b = GETARG_B(ins), c = GETARG_C(ins);
+        unsigned hint = op == OP_GETFIELD
+          ? scanslot(keys.fields, LUA_SCAN_FIELDS, c) : LUA_SCAN_FIELDS;
+        unsigned done = 0;
+        /* An admission excludes trace startup. A miss reaches the original
+        ** helper before either input register has been overwritten. */
+        _Static_assert(LUA_TABLE_SPLIT_VALUES == 2 && sizeof(Value) == 8 &&
+                       LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
+                       "record layout, payload stride and packed tag");
+        if (hint < LUA_SCAN_FIELDS) done = scanrecord(&e, hint, b, a);
         move(&e, 0, THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(b));
         if (op == OP_GETFIELD) {
-          unsigned hint = scanslot(keys.fields, LUA_SCAN_FIELDS, c);
           immediate(&e, 3, cast(uintptr_t, p->k + c));
           if (hint < LUA_SCAN_FIELDS) {
             readhint(&e, hint * sizeof(LuaRecordBorrow));
             readcall(&e, cast(uintptr_t, scanfield));
+            if (!linkbranch(&e, done, e.count)) return 0;
           }
           else readcall(&e, cast(uintptr_t, getfield));
         }

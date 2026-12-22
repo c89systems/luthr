@@ -64,9 +64,9 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
   return 1;
 }
 
-/* A hint lives only until the scan leaves admission. The receiver and key
-** identify a field, while the layout protects its position and storage
-** kind. Even on a hit, read the live cell before validating the layout. */
+/* Hints live only until the scan leaves storage admission. A record's
+** immutable shape identifies the field position across receivers.
+** Each receiver still supplies its own tags, version and live value. */
 enum { LUA_SCAN_FIELDS = 4, LUA_SCAN_CAPTURES = 2 };
 
 /* Each slot belongs to a constant key. The hit guard checks the live
@@ -94,7 +94,7 @@ l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
   if (!ttistable(receiver)) return 0;
   table = hvalue(receiver);
   if (!luaC_tracing(L)) {
-    if (hint->table == table && hint->key == tsvalue(key)) {
+    if (hint->table == table) {
       const Value *cell = luaH_inlinerecordvalues(table) + hint->index;
       TValue value;
       __atomic_load(cell, &value.value_, __ATOMIC_ACQUIRE);

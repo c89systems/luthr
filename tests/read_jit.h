@@ -9,7 +9,40 @@ static unsigned probe_scan(LuaLoopFrame *frame) {
   return resume;
 }
 
+static void check_record_scan(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local function row(x) return {other=91,value=x} end "
+                 "local rows={row(7),row(-0x80000000000000),"
+                 "            row(0x7fffffffffffff),row(-3)} "
+                 "local function scan(n) "
+                 " local sum=0 "
+                 " for i=1,n do sum=sum+rows[((i-1)&3)+1].value end "
+                 " return sum end "
+                 "return scan,function() "
+                 " assert(scan(2048)==1536) "
+                 " rows[2]=row(-5); rows[3]=row(1.5) "
+                 " assert(scan(2048)==256) "
+                 " rows[3]={value=10,other=2}; rows[2].value=3 "
+                 " assert(scan(2048)==8704) "
+                 " rows[2].value=nil; local hits=0 "
+                 " setmetatable(rows[2],{__index=function(t,k) "
+                 "   assert(t==rows[2] and k=='value'); hits=hits+1; return 5 "
+                 " end}); collectgarbage('collect') "
+                 " assert(scan(2048)==9728 and hits==512) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  require(closure->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(closure->p->loops->allocation);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
+  check_record_scan(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
   require(luaL_dostring(

@@ -386,13 +386,14 @@ l_sinline int luaH_readrecord (global_State *g, Table *table, uintptr_t image,
   return luaH_readsplitrecord(g, table, backing, index, tag, value, layout);
 }
 
-/* Valid only within one uninterrupted storage admission. A shared
-** writer changes the layout or sets SPLIT_VALUES before changing a
-** field's storage kind. Packed values still have a live tag in the cell. */
+/* Each scan slot belongs to one constant key. The immutable shape
+** identifies its position across records, while the tag image identifies
+** the storage kind. Never retain either beyond storage admission. */
 typedef struct LuaRecordBorrow {
   Table *table;
-  TString *key;
+  LuaRecordShape shape;
   uint64_t layout;
+  uintptr_t image;
   unsigned index;
   lu_byte kind;
 } LuaRecordBorrow;
@@ -410,12 +411,16 @@ l_sinline int luaH_readplainrecord (global_State *g, Table *table,
   if ((layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
       (image & (LUA_RECORD_TAGS | LUA_RECORD_BACKING)) != LUA_RECORD_TAGS)
     return 0;
-  i = luaH_recordindex(keys, key);
-  if (i >= luaH_recordcount(keys)) return 0;
+  if (borrow != NULL && borrow->shape == keys) i = borrow->index;
+  else {
+    i = luaH_recordindex(keys, key);
+    if (i >= luaH_recordcount(keys)) return 0;
+  }
   if (!luaH_readrecord(g, table, image, i, &value, layout) || isempty(&value) ||
       !luaH_samelayout(table, layout)) return 0;
   if (borrow != NULL)
-    *borrow = (LuaRecordBorrow){table, key, layout, i, luaH_recordtag(image, i)};
+    *borrow = (LuaRecordBorrow){table, keys, layout, image, i,
+                                luaH_recordtag(image, i)};
   *tag = luaH_hashvalue(&value, result);
   return 1;
 }

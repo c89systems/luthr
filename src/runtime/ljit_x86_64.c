@@ -635,13 +635,14 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   return done;
 }
 
-/* A native site has its own hint, so the constant key is implicit.
-** Validate the layout after sampling the live cell. Packed integers
-** carry a tag in the word, even if the table layout is unchanged. */
+/* Reuse the version on the same receiver. For another shared record
+** require the same immutable field names and inline tags, and take a
+** fresh version. Both paths validate after loading the live payload. */
 static unsigned char *scanrecord (Emitter *e, unsigned site,
                                   unsigned receiver, unsigned dst) {
   unsigned offset = offsetof(LuaScanCache, fields) + site * sizeof(LuaRecordBorrow);
-  unsigned char *misses[4], *plain, *done;
+  unsigned char *misses[8], **miss = misses, *same, *plain, *done;
+  _Static_assert(sizeof(Table) <= 127, "short table displacements");
   _Static_assert(sizeof(Value) == 8, "eight-byte record payloads");
   _Static_assert(LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
                  "packed integer test must reject frozen cells");
@@ -651,24 +652,34 @@ static unsigned char *scanrecord (Emitter *e, unsigned site,
   word(e, slot(receiver));
   emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* r8 = hint */
   word(e, offset);
+  emit(e, 0x49, 0x8b, 0x50, offsetof(LuaRecordBorrow, layout));
   emit(e, 0x4d, 0x3b, 0x10);  /* cmp r10, [r8] */
-  misses[0] = branch(e, NOT_EQUAL);
+  same = branch(e, EQUAL);
+  emit(e, 0x49, 0x83, 0x7a, offsetof(Table, sharing), LUA_OBJECT_SHARED);
+  *miss++ = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x52, offsetof(Table, sequence));  /* rdx = layout */
+  emit(e, 0xf6, 0xc2, 1 | LUA_TABLE_SPLIT_VALUES);
+  *miss++ = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, node));
+  emit(e, 0xa8, LUA_RECORD_TAG);  /* test al, record (reject an empty hint) */
+  *miss++ = branch(e, EQUAL);
+  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, shape));
+  *miss++ = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, arraydata));
+  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, image));
+  *miss++ = branch(e, NOT_EQUAL);
+  linkbranch(e, same, e->next);
   emit(e, 0x41, 0x8b, 0x48, offsetof(LuaRecordBorrow, index));
-  emit(e, 0x49, 0x8b, 0x84, 0xca);  /* rax = inline payload */
-  word(e, sizeof(Table));
-  emit(e, 0x49, 0x8b, 0x92);
-  word(e, offsetof(Table, sequence));
-  emit(e, 0x49, 0x33, 0x50, offsetof(LuaRecordBorrow, layout));
-  emit(e, 0x48, 0xf7, 0xc2);
-  word(e, ~cast_uint(LUA_TABLE_WRITER_GROUP_MASK));
-  misses[1] = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x44, 0xca, sizeof(Table));  /* rax = inline payload */
+  emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
+  *miss++ = branch(e, NOT_EQUAL);
   emit(e, 0x41, 0x0f, 0xb6, 0x48, offsetof(LuaRecordBorrow, kind));
   emit(e, 0x80, 0xf9, LUA_RECORD_FLOAT);
-  misses[2] = branch(e, EQUAL);
+  *miss++ = branch(e, EQUAL);
   emit(e, 0x80, 0xf9, LUA_RECORD_PACKED);
   plain = branch(e, NOT_EQUAL);
   emit(e, 0x3c, LUA_VNUMINT);  /* cmp al, integer */
-  misses[3] = branch(e, NOT_EQUAL);
+  *miss++ = branch(e, NOT_EQUAL);
   /* Undo the 56-bit bias and sign-extend, as in luaH_unpackrecord. */
   emit(e, 0x48, 0x0f, 0xba, 0xf8, 63, 0x48, 0xc1, 0xf8, 8);  /* btc; sar */
   emit(e, 0xb1, LUA_VNUMINT);
@@ -677,7 +688,8 @@ static unsigned char *scanrecord (Emitter *e, unsigned site,
   emit(e, 0x41, 0x88, 0x8d);  /* mov [r13 + tag], cl */
   word(e, tagoffset(dst));
   done = branch(e, 0);
-  for (unsigned i = 0; i < 4; i++) linkbranch(e, misses[i], e->next);
+  for (unsigned char **patch = misses; patch < miss; ++patch)
+    linkbranch(e, *patch, e->next);
   return done;
 }
 
@@ -938,6 +950,8 @@ static void entryframe (Emitter *e) {
       for (unsigned i = 0; i < LUA_SCAN_FIELDS; i++) {
         emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + hint.table], rax */
         word(e, i * sizeof(LuaRecordBorrow));
+        emit(e, 0x48, 0x89, 0x84, 0x24);
+        word(e, i * sizeof(LuaRecordBorrow) + offsetof(LuaRecordBorrow, shape));
       }
       emit(e, 0x48, 0x89, 0x84, 0x24);
       word(e, offsetof(LuaScanCache, dense));

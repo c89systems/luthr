@@ -736,7 +736,9 @@ static void *change_captured_field(void *thread) {
   return NULL;
 }
 
-static void check_captured_fields(lua_State *L, int read_loop) {
+enum field_loop { BOUNDED_FIELDS, READ_FIELDS, READ_ROWS };
+
+static void check_captured_fields(lua_State *L, enum field_loop loop) {
   enum { STEPS = 2048 };
   for (int mode = 2; mode <= 4; mode++) {
     int results;
@@ -761,17 +763,29 @@ static void check_captured_fields(lua_State *L, int read_loop) {
                    "    sum=sum+source.value; seen=seen+(marker.on & mask.bit) "
                    "  end; return sum,seen "
                    "end; "
+                   "local function row() return {extra=0,value=1} end "
+                   "local rows={row(),row()}; "
+                   "local function records(n) "
+                   "  local sum,seen=0,0; "
+                   "  for i=1,n do "
+                   "    sum=sum+rows[((i-1)&1)+1].value; seen=seen+marker.on "
+                   "  end; return sum,seen "
+                   "end; "
+                   "local kind=...; if kind==2 then source=rows[2] end; "
                    "local function update(mode) "
                    "  if mode==2 then source.value=2 "
                    "  elseif mode==3 then "
                    "    source.value=nil; setmetatable(source,fallback) "
+                   "  elseif kind==2 then rows[2]=replacement "
                    "  else source=replacement end; marker.on=1 "
-                   "end; return ... and read or scan,update,marker") == LUA_OK);
-    lua_pushboolean(L, read_loop);
+                   "end; return kind==2 and records or kind==1 and read or scan,"
+                   "update,marker") == LUA_OK);
+    lua_pushinteger(L, loop);
     lua_call(L, 1, 3);
     closure = lua_topointer(L, 1);
     require(closure != NULL && closure->p->sizeloops == 1);
-    require((closure->p->loops[0].flags == LUA_LOOP_READ) == read_loop);
+    require((closure->p->loops[0].flags == LUA_LOOP_READ) ==
+            (loop != BOUNDED_FIELDS));
     lua_pushvalue(L, 1);
     lua_pushinteger(L, STEPS);
     lua_call(L, 1, 2);
@@ -801,7 +815,9 @@ static void check_captured_fields(lua_State *L, int read_loop) {
     marked = lua_tointeger(reader, -1);
     /* The iteration that observes the first marker already read its field. */
     require(marked > 1 && marked <= STEPS);
-    require(lua_tointeger(reader, -2) == STEPS + (marked - 1) * (mode - 1));
+    /* Only the second row changes, on even iterations through STEPS. */
+    lua_Integer changed = loop == READ_ROWS ? marked / 2 : marked - 1;
+    require(lua_tointeger(reader, -2) == STEPS + changed * (mode - 1));
   }
 }
 
@@ -2993,8 +3009,9 @@ int main(int argc, char **argv) {
     check_shared_hash_loop(L);
     check_shared_reload(L);
     check_record_publication(L);
-    check_captured_fields(L, 0);
-    check_captured_fields(L, 1);
+    check_captured_fields(L, BOUNDED_FIELDS);
+    check_captured_fields(L, READ_FIELDS);
+    check_captured_fields(L, READ_ROWS);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
     check_integer_page(L, INTEGER_READ);

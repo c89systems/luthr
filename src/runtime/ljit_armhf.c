@@ -444,6 +444,62 @@ static void floatresult (Emitter *e, unsigned a) {
   tag(e, a, LUA_VNUMFLT);
 }
 
+/* The read frame saves LR. Use it for the receiver and r10:r11 for
+** the opening version. The barrier after the atomic payload load orders
+** the shape, tags and payload before the closing version. */
+static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
+  unsigned misses[8], n = 0, plain, done;
+  unsigned offset = CACHE + hint * sizeof(LuaRecordBorrow);
+  guardtag(e, src, ctb(LUA_VTABLE));
+  memory(e, 0xe5900000, 14, BASE, slot(src));
+  memory(e, 0xe5900000, 12, 14, offsetof(Table, sharing));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  compare(e, 12, LUA_OBJECT_SHARED);
+  misses[n++] = jump(e, NE);
+  cellword(e, 10, offsetof(Table, sequence));
+  emit(e, 0xe31a0003);  /* tst r10,#3 */
+  misses[n++] = jump(e, NE);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, shape));
+  compare(e, 12, 0);
+  misses[n++] = jump(e, EQ);
+  memory(e, 0xe5900000, 3, 14, offsetof(Table, node));
+  emit(e, 0xe15c0003);  /* cmp r12,r3 */
+  misses[n++] = jump(e, NE);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, image));
+  memory(e, 0xe5900000, 3, 14, offsetof(Table, arraydata));
+  emit(e, 0xe15c0003);  /* cmp r12,r3 */
+  misses[n++] = jump(e, NE);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, index));
+  emit(e, 0xe08e218c);  /* add r2,lr,r12,lsl #3 */
+  addoffset(e, 2, 2, sizeof(Table));
+  emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
+  emit(e, 0xf57ff01f);  /* clrex */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  cellword(e, 2, offsetof(Table, sequence));
+  emit(e, 0xe15a0002);  /* cmp r10,r2 */
+  emit(e, 0x015b0003);  /* cmpeq r11,r3 */
+  misses[n++] = jump(e, NE);
+  memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaRecordBorrow, kind));
+  compare(e, 12, LUA_RECORD_FLOAT);
+  misses[n++] = jump(e, EQ);
+  compare(e, 12, LUA_RECORD_PACKED);
+  plain = jump(e, NE);
+  emit(e, 0xe200c0ff);  /* and r12,r0,#255 */
+  compare(e, 12, LUA_VNUMINT);
+  misses[n++] = jump(e, NE);
+  emit(e, 0xe2211102);  /* eor r1,r1,#(1<<31) */
+  emit(e, 0xe1a00420);  /* lsr r0,r0,#8 */
+  emit(e, 0xe1800c01);  /* orr r0,r0,r1,lsl #24 */
+  emit(e, 0xe1a01441);  /* asr r1,r1,#8 */
+  if (!linkbranch(e, plain, e->count)) e->failed = 1;
+  storevalue(e, dst);
+  storetag(e, dst);
+  done = jump(e, ALWAYS);
+  while (n != 0)
+    if (!linkbranch(e, misses[--n], e->count)) e->failed = 1;
+  return done;
+}
+
 static void readframe (Emitter *e) {
   emit(e, 0xe92d4df0);  /* push {r4-r8,r10,r11,lr} */
   emit(e, 0xe24dd000 | STACK_BYTES);

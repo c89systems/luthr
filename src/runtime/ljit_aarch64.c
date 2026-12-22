@@ -507,6 +507,60 @@ static void returnloop (Emitter *e, unsigned bytes) {
   emit(e, 0xd65f03c0);  /* ret */
 }
 
+/* x9 is the shared record, x10 its stack hint and x11 the opening
+** version. Acquire the payload before checking the closing version. */
+static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
+  unsigned misses[8], n = 0, plain, done;
+  guardtag(e, src, ctb(LUA_VTABLE));
+  loadvalue(e, 9, src);
+  addoffset(e, 10, 31, hint * sizeof(LuaRecordBorrow));
+  addoffset(e, 12, 9, offsetof(Table, sharing));
+  loadacquire(e, 12, 12);
+  immediate(e, 13, LUA_OBJECT_SHARED);
+  comparex(e, 12, 13);
+  misses[n++] = jump(e, NE);
+  addoffset(e, 15, 9, offsetof(Table, sequence));
+  loadacquire(e, 11, 15);
+  emit(e, 0xf240057f);  /* tst x11,#3 */
+  misses[n++] = jump(e, NE);
+  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, shape), 8);
+  comparex(e, 12, 31);
+  misses[n++] = jump(e, EQ);
+  addoffset(e, 13, 9, offsetof(Table, node));
+  loadacquire(e, 13, 13);
+  comparex(e, 12, 13);
+  misses[n++] = jump(e, NE);
+  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, image), 8);
+  addoffset(e, 13, 9, offsetof(Table, arraydata));
+  loadacquire(e, 13, 13);
+  comparex(e, 12, 13);
+  misses[n++] = jump(e, NE);
+  memory(e, 0xb9400000, 12, 10, offsetof(LuaRecordBorrow, index), 4);
+  emit(e, 0x8b0c0d2d);  /* add x13,x9,x12,lsl #3 */
+  addoffset(e, 13, 13, sizeof(Table));
+  loadacquire(e, 13, 13);
+  loadacquire(e, 12, 15);
+  comparex(e, 11, 12);
+  misses[n++] = jump(e, NE);
+  memory(e, 0x39400000, 12, 10, offsetof(LuaRecordBorrow, kind), 1);
+  compare(e, 12, LUA_RECORD_FLOAT);
+  misses[n++] = jump(e, EQ);
+  compare(e, 12, LUA_RECORD_PACKED);
+  plain = jump(e, NE);
+  emit(e, 0x12001dac);  /* and w12,w13,#255 */
+  compare(e, 12, LUA_VNUMINT);
+  misses[n++] = jump(e, NE);
+  emit(e, 0xd24101ad);  /* eor x13,x13,#(1<<63) */
+  emit(e, 0x9348fdad);  /* asr x13,x13,#8 */
+  if (!linkbranch(e, plain, e->count)) e->failed = 1;
+  storevalue(e, dst, 13);
+  storetag(e, dst, 12);
+  done = jump(e, ALWAYS);
+  while (n != 0)
+    if (!linkbranch(e, misses[--n], e->count)) e->failed = 1;
+  return done;
+}
+
 static void readframe (Emitter *e) {
   _Static_assert(sizeof(LuaScanCache) % 16 == 0, "aligned scan stack");
   loopframe(e, sizeof(LuaScanCache));
