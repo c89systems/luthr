@@ -532,6 +532,37 @@ l_sinline int luaH_readflatnode (const Node *node, TString *key, TValue *v) {
   return 1;
 }
 
+/* Admission retains the node allocation while this reader samples a short
+** collision chain. A payload published into an empty slot is ordered by
+** the value tag. Acquiring each sampled component ensures a reader that
+** observes a newer layout also observes its preceding reservation.
+** Return a one-based slot on a hit and zero for ordinary dispatch.
+** Indexing can also return -1 for a validated miss without a metatable. */
+l_sinline LUA_ARM_INLINE int luaH_scanflatshort (
+    Table *table, const Node *nodes, TString *key, uint64_t layout,
+    TValue *value, int indexing) {
+  unsigned size = twoto(nodes->u.lsize);
+  unsigned index = lmod(key->hash, size);
+  unsigned step;
+  for (step = 0; step < 4; ++step) {
+    const Node *node = nodes + index;
+    int next;
+    if (luaH_readflatnode(node, key, value))
+      return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
+                              layout) ? cast_int(index + 1) : 0;
+    next = __atomic_load_n(&node->u.next,
+                           indexing ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED);
+    if (!next) {
+      if (indexing && !__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) &&
+          luaH_samelayout(table, layout)) return -1;
+      break;
+    }
+    index += cast_uint(next);
+    if (index >= size) break;
+  }
+  return 0;
+}
+
 /* A prediction is an index, never a borrowed address. Recheck the
 ** current size, key and value even after a successful prediction. */
 l_sinline int luaH_checkslot (Table *table, TString *key, unsigned index,

@@ -6527,27 +6527,9 @@ l_sinline int __attribute__((always_inline)) readshortimage (
                           borrow, NULL, UINT_MAX);
 }
 
-/* Admission retains the node allocation while this reader samples a short
-** collision chain. A payload published into an empty slot is ordered by
-** the value tag. Acquiring each sampled component ensures a reader that
-** observes a newer layout also observes its preceding reservation. */
 l_sinline LUA_ARM_INLINE int readflatshort (Table *table, Node *nodes, TString *key,
                               uint64_t layout, TValue *value) {
-  unsigned size = nodesteps(nodes);
-  unsigned index = lmod(key->hash, size);
-  unsigned step;
-  for (step = 0; step < 4; ++step) {
-    const Node *node = nodes + index;
-    int next;
-    if (luaH_readflatnode(node, key, value))
-      return luaH_equallayout(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED),
-                              layout) ? cast_int(index + 1) : 0;
-    next = __atomic_load_n(&node->u.next, __ATOMIC_RELAXED);
-    if (next == 0) break;
-    index += cast_uint(next);
-    if (index >= size) break;
-  }
-  return 0;
+  return luaH_scanflatshort(table, nodes, key, layout, value, 0);
 }
 
 /* Under a storage ticket, prove absence from a flat hash by inspecting

@@ -41,8 +41,55 @@ static void check_record_scan(lua_State *L, int denied) {
   if (!denied) require(closure->p->loops->allocation);
 }
 
+static void check_collision_scan(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_loadstring(
+              L, "local keys,t=... "
+                 "for i=1,7 do t[keys[i]]=i end "
+                 "local function scan(n) "
+                 " local sum=0 "
+                 " for i=0,n-1 do "
+                 "  local v=t[keys[(i&7)+1]] "
+                 "  if v then sum=sum+v else sum=sum+11 end "
+                 " end return sum end "
+                 "return scan,function() "
+                 " assert(scan(2048)==39*256) "
+                 " local hits=0 "
+                 " setmetatable(t,{__index=function(self,k) "
+                 "   assert(self==t and k==keys[8]); hits=hits+1; return 12 "
+                 " end}) "
+                 " assert(scan(2048)==40*256 and hits==256) "
+                 " setmetatable(t,nil); t[keys[6]]=nil "
+                 " collectgarbage('collect') "
+                 " assert(scan(2048)==44*256) "
+                 " t[keys[6]]=60; assert(scan(2048)==93*256) "
+                 "end") == LUA_OK);
+  /* Five hits collide in bucket zero, beyond the bounded probe. The
+   * other bucket has two hits and a miss within the probe limit. */
+  lua_createtable(L, 8, 0);
+  for (int i = 1, candidate = 0; i <= 8; ++candidate) {
+    require(candidate < 4096);
+    lua_pushfstring(L, "collision-%d", candidate);
+    if ((tsvalue(s2v(L->top.p - 1))->hash & 7u) == (unsigned)(i > 5))
+      lua_rawseti(L, 2, i++);
+    else
+      lua_pop(L, 1);
+  }
+  lua_createtable(L, 0, 8);
+  lua_call(L, 2, 2);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  require(closure->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(closure->p->loops->allocation);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
   check_record_scan(L, denied);
+  check_collision_scan(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
   require(luaL_dostring(

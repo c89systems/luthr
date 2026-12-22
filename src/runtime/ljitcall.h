@@ -147,13 +147,36 @@ typedef struct LuaScanCache {
   LuaCapturedField captures[LUA_SCAN_CAPTURES];
 } LuaScanCache;
 
+l_sinline int scanshort (lua_State *L, TValue *dst, const TValue *receiver,
+                         const TValue *key) {
+  Table *table;
+  if (!ttistable(receiver)) return 0;
+  table = hvalue(receiver);
+  if (!luaC_tracing(L) &&
+      __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED) {
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+        !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
+      TValue value;
+      int slot = luaH_scanflatshort(table, nodes, tsvalue(key), layout, &value, 1);
+      if (slot) {
+        if (slot < 0) setnilvalue(dst);
+        else setobj(L, dst, &value);
+        return 1;
+      }
+    }
+  }
+  return getfield(L, dst, receiver, key);
+}
+
 l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key, LuaScanArray *hint) {
   Table *table;
   TValue result;
   lu_byte tag;
   lua_Integer index;
-  if (ttisshrstring(key)) return getfield(L, dst, receiver, key);
+  if (ttisshrstring(key)) return scanshort(L, dst, receiver, key);
   if (!ttistable(receiver) || !ttisinteger(key)) return 0;
   table = hvalue(receiver);
   index = ivalue(key);

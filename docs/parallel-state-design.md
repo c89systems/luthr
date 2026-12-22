@@ -954,6 +954,13 @@ assertion, a replacement function or another call resumes at the original
 call with its operands intact. A metamethod or failed lookup guard likewise
 returns to the VM at the unexecuted instruction.
 
+For a dynamic short string key, a read loop can probe up to four nodes
+in a shared flat hash while tracing is inactive. A hit uses the live
+value after a layout check. Reaching the end of the chain gives `nil`
+only if the same layout has no metatable. Otherwise the VM can run
+`__index` with the original operands. Longer chains, split storage and
+other table layouts use the ordinary lookup path.
+
 While a read loop holds uninterrupted access to storage, it can reuse up
 to four record field positions, two scalar field positions in captured
 tables and one dense integer array prefix. The executor assigns field
