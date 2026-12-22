@@ -12,6 +12,17 @@
 #include "lmem.h"
 #include "ltask.h"
 
+/* Both reads run under one iteration reservation. Publish the key before
+** reading the second receiver, which can alias that register. Return the
+** number of completed instructions so a guard never replays the first.
+** Each receiver gets its own layout check without competing for the
+** loop's single dense array hint. */
+int luaJ_scanpair (lua_State *L, TValue *key, const TValue *source,
+                   const TValue *index, TValue *dst, const TValue *receiver) {
+  if (!scanindex(L, key, source, index, NULL)) return 0;
+  return 1 + scanindex(L, dst, receiver, key, NULL);
+}
+
 #if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
 /* The bounded loop retains lookup storage across these two reads. The
 ** original SELF handles callable __index values, misses and other receivers. */
@@ -330,6 +341,14 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
     TValue key;
     setivalue(&key, GETARG_C(ins));
     if (!scanindex(L, RA, RB, &key, &hints.dense)) goto leave;
+  }
+  else if (dependentindex(ins, pc[1])) {
+    unsigned completed = luaJ_scanpair(L, RA, RB, RC, s2v(base + GETARG_A(pc[1])),
+                                       s2v(base + GETARG_B(pc[1])));
+    remaining -= completed;
+    pc += completed;
+    if (completed != 2) goto leave;
+    READ_DISPATCH();
   }
   else if (!scanindex(L, RA, RB, RC, &hints.dense)) goto leave;
   NEXT(1);

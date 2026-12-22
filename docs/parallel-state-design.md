@@ -961,6 +961,14 @@ only if the same layout has no metatable. Otherwise the VM can run
 `__index` with the original operands. Longer chains, split storage and
 other table layouts use the ordinary lookup path.
 
+When two consecutive `GETTABLE` instructions use the first result as the
+second key, the loop can run both in one helper call. Each lookup checks
+its own receiver and layout. The first result reaches its Lua register
+before the second lookup starts. If either lookup needs the VM, the loop
+charges only completed instructions and resumes at the unfinished one.
+A branch directly to the second instruction still uses the key already
+in its register.
+
 While a read loop holds uninterrupted access to storage, it can reuse up
 to four record field positions, two scalar field positions in captured
 tables and one dense integer array prefix. The executor assigns field

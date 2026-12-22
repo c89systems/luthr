@@ -289,17 +289,6 @@ static void divide (Emitter *e, OpCode op, unsigned a, unsigned b,
 
 #include "ljit_table.h"
 
-static int getinteger (lua_State *L, TValue *dst, const TValue *table,
-                       lua_Integer key) {
-  TValue result;
-  lu_byte tag;
-  if (!ttistable(table) ||
-      !luaH_trygetint(L, hvalue(table), key, &result, &tag) || luaV_needsindex(tag))
-    return 0;
-  setobj(L, dst, &result);
-  return 1;
-}
-
 static int getupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   if (frame->detached != NULL)
     return readcapture(frame->thread, frame->closure, dst, index);
@@ -1303,6 +1292,23 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_GETTABLE: {
         Instruction field = body[pc + 1];
         unsigned char *done = NULL;
+        if (e.scan && dependentindex(ins, field)) {
+          /* Keep the second instruction as an independent jump target. */
+          emit(&e, 0x4c, 0x89, 0xf7);
+          argument(&e, 6, a);
+          argument(&e, 2, b);
+          argument(&e, 1, c);
+          argument(&e, 8, GETARG_A(field));
+          argument(&e, 9, GETARG_B(field));
+          call(&e, cast(uintptr_t, luaJ_scanpair), 1);
+          charge(&e);
+          opcodepc(&e, pc + 1);
+          emit(&e, 0x83, 0xf8, 2);  /* cmp eax, completed pair */
+          exitif(&e, NOT_EQUAL);
+          charge(&e);
+          jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
+          continue;
+        }
         if (!e.scan &&
             GET_OPCODE(field) == OP_GETFIELD && GETARG_B(field) == a)
           done = readownedrowfield(&e, p, a, b, c, field);

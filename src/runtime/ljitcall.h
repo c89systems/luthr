@@ -170,11 +170,22 @@ l_sinline int scanshort (lua_State *L, TValue *dst, const TValue *receiver,
   return getfield(L, dst, receiver, key);
 }
 
+/* Keep general integer dispatch out of the two inlined array probes. */
+static __attribute__((noinline)) int getinteger (
+    lua_State *L, TValue *dst, const TValue *table, lua_Integer key) {
+  TValue result;
+  lu_byte tag;
+  if (!ttistable(table) ||
+      !luaH_trygetint(L, hvalue(table), key, &result, &tag) || luaV_needsindex(tag))
+    return 0;
+  setobj(L, dst, &result);
+  return 1;
+}
+
 l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key, LuaScanArray *hint) {
   Table *table;
   TValue result;
-  lu_byte tag;
   lua_Integer index;
   if (ttisshrstring(key)) return scanshort(L, dst, receiver, key);
   if (!ttistable(receiver) || !ttisinteger(key)) return 0;
@@ -182,10 +193,15 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
   index = ivalue(key);
   if (!luaC_tracing(L)) {
     lua_Unsigned offset = l_castS2U(index) - 1;
-    if (hint->table != table || !luaH_samelayout(table, hint->layout)) {
+    Value *first;
+    unsigned size;
+    if (hint && hint->table == table && luaH_samelayout(table, hint->layout)) {
+      first = hint->first;
+      size = hint->size;
+    }
+    else {
       uint64_t layout;
       Value *array;
-      unsigned size;
       if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
         goto slow;
       layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
@@ -201,10 +217,11 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
       }
       size = luaH_arraycapacity(array);
       if (!size || !luaH_samelayout(table, layout)) goto slow;
-      *hint = (LuaScanArray){table, arrayval(array, 0), layout, size};
+      first = arrayval(array, 0);
+      if (hint) *hint = (LuaScanArray){table, first, layout, size};
     }
-    if (offset < hint->size) {
-      Value *cell = luaH_integercell(hint->first + 1, cast_uint(offset));
+    if (offset < size) {
+      Value *cell = luaH_integercell(first + 1, cast_uint(offset));
       lua_Integer n = luaH_partintload(cell);
       if (luaH_arrayintpresent(n)) {
         setivalue(dst, n);
@@ -213,11 +230,16 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
     }
   }
  slow:
-  if (!luaH_trygetint(L, table, index, &result, &tag) || luaV_needsindex(tag))
-    return 0;
-  setobj(L, dst, &result);
-  return 1;
+  return getinteger(L, dst, receiver, index);
 }
+
+l_sinline int dependentindex (Instruction first, Instruction second) {
+  return GET_OPCODE(second) == OP_GETTABLE && GETARG_C(second) == GETARG_A(first);
+}
+
+LUAI_FUNC int luaJ_scanpair (lua_State *L, TValue *key, const TValue *source,
+                             const TValue *index, TValue *dst,
+                             const TValue *receiver);
 
 static LUA_CAPTURE_INLINE int readcapture (lua_State *L, LClosure *closure,
                         TValue *result, unsigned index) {

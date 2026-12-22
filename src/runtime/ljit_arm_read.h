@@ -75,6 +75,17 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
         else {
           if (op == OP_GETI) immediate(&e, 3, c);
           else addoffset(&e, 3, BASE, slot(c));
+          if (op == OP_GETTABLE && dependentindex(ins, body[pc + 1])) {
+            readpairargs(&e, body[pc + 1]);
+            readcall(&e, cast(uintptr_t, luaJ_scanpair));
+            charge(&e);
+            immediate(&e, EXIT_PC, pc + 1);
+            compare(&e, 0, 2);
+            branch(&e, NE, EXIT_LABEL);
+            charge(&e);
+            branch(&e, ALWAYS, pc + 2);
+            continue;
+          }
           readhint(&e, offsetof(LuaScanCache, dense));
           readcall(&e, op == OP_GETI ? cast(uintptr_t, scanliteral)
                                       : cast(uintptr_t, scanindex));

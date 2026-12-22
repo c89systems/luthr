@@ -87,9 +87,43 @@ static void check_collision_scan(lua_State *L, int denied) {
   if (!denied) require(closure->p->loops->allocation);
 }
 
+static void check_index_pair(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  /* The first branch jumps straight to the second GETTABLE. On the other
+   * edge the second destination aliases the key from the first lookup. */
+  require(luaL_dostring(
+              L, "local keys={'a',3,'b',1} "
+                 "local values={5,7,9}; values.b=3 "
+                 "local function scan(n) "
+                 " local t,k=values,keys; local s=0 "
+                 " for i=0,n-1 do "
+                 "  local j=(i&3)+1 "
+                 "  s=s+t[j==1 and 2 or k[j]] "
+                 " end return s end "
+                 "return scan,function() "
+                 " assert(scan(2048)==24*512) "
+                 " local first,second=0,0 "
+                 " keys[2]=nil; values.b=nil "
+                 " setmetatable(keys,{__index=function(t,k) "
+                 "   assert(t==keys and k==2); first=first+1; return 1 end}) "
+                 " setmetatable(values,{__index=function(t,k) "
+                 "   assert(t==values and k=='b'); second=second+1; return 11 end}) "
+                 " assert(scan(2048)==28*512 and first==512 and second==512) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  require(closure->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(closure->p->loops->allocation);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
   check_record_scan(L, denied);
   check_collision_scan(L, denied);
+  check_index_pair(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
   require(luaL_dostring(

@@ -571,6 +571,11 @@ static void readhint (Emitter *e, unsigned offset) {
   addoffset(e, 4, 31, offset);
 }
 
+static void readpairargs (Emitter *e, Instruction second) {
+  addoffset(e, 4, BASE, slot(GETARG_A(second)));
+  addoffset(e, 5, BASE, slot(GETARG_B(second)));
+}
+
 static unsigned readcompare (Emitter *e, unsigned a, unsigned b, OpCode op) {
   loadvalue(e, 10, a);
   loadvalue(e, 11, b);

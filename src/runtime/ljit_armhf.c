@@ -17,7 +17,7 @@
 
 /* AAPCS32: preserve r4-r8, r10-r11 and LR. Leave platform register r9
 ** untouched. Value operands use the low/high pairs r0:r1 and r2:r3.
-** The first eight bytes at sp include the outgoing fifth argument. */
+** The first eight bytes at sp hold the fifth and sixth arguments. */
 enum { THREAD = 4, BASE = 5, CLOSURE = 6, BUDGET = 7, EXIT_PC = 8,
        CACHE = 8, STACK_BYTES = CACHE + sizeof(LuaScanCache) };
 _Static_assert(STACK_BYTES < 256 && STACK_BYTES % 8 == 0, "aligned ARM frame");
@@ -513,6 +513,13 @@ static void readframe (Emitter *e) {
 static void readhint (Emitter *e, unsigned offset) {
   addoffset(e, 12, 13, CACHE + offset);
   memory(e, 0xe5800000, 12, 13, 0);
+}
+
+static void readpairargs (Emitter *e, Instruction second) {
+  addoffset(e, 12, BASE, slot(GETARG_A(second)));
+  memory(e, 0xe5800000, 12, 13, 0);
+  addoffset(e, 12, BASE, slot(GETARG_B(second)));
+  memory(e, 0xe5800000, 12, 13, 4);
 }
 
 static void readexit (Emitter *e) {
