@@ -282,7 +282,74 @@ static void check_captured_names(lua_State *L, int denied) {
   if (!denied) require(site->allocation);
 }
 
+/* Exercise both edges of all four signed immediate comparisons. The
+ * assertion must observe a changed builtin even for a truthy argument. */
+static void check_scan_bounds(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local env={assert=assert} "
+                 "local values={math.mininteger,-1,1,math.maxinteger} "
+                 "local function scan(n,flag) "
+                 " local t,check=values,env.assert "
+                 " local sum=0 "
+                 " for i=0,n-1 do "
+                 "  local v=t[(i&3)+1] "
+                 "  check(flag) "
+                 "  if v < -1 then sum=sum+1 end "
+                 "  if v <= -1 then sum=sum+2 end "
+                 "  if v > 1 then sum=sum+4 end "
+                 "  if v >= 1 then sum=sum+8 end "
+                 " end "
+                 " return sum "
+                 "end "
+                 "return scan,function() "
+                 " assert(scan(2048,0)==25*512) "
+                 " assert(scan(2048,'')==25*512) "
+                 "end,function() "
+                 " assert(not pcall(scan,1,false) and not pcall(scan,1,nil)) "
+                 " env.assert=string.len "
+                 " assert(not pcall(scan,1,true)) "
+                 " local hits=0 "
+                 " env.assert=function(x) assert(x==nil); hits=hits+1 "
+                 "  if hits==1 then coroutine.yield('rebound') end end "
+                 " local co=coroutine.create(scan) "
+                 " local ok,v=coroutine.resume(co,16,nil) "
+                 " assert(ok and v=='rebound' and hits==1) "
+                 " ok,v=coroutine.resume(co) "
+                 " assert(ok and v==100 and hits==16) "
+                 " env.assert=assert "
+                 " values[1]=-0.5 "
+                 " assert(scan(4,true)==22) "
+                 " local function compare() hits=hits+1; return false end "
+                 " values[1]=setmetatable({},{__lt=compare,__le=compare}) "
+                 " assert(scan(4,true)==22 and hits==20) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  LuaLoopSite *site = closure->p->loops;
+  require(site->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 3));
+  luaX_unlockstate(L);
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  uintptr_t entry = site->entry;
+  if (!denied)
+    require(site->allocation && entry > LUA_LOOP_UNAVAILABLE);
+  if (entry > LUA_LOOP_UNAVAILABLE) {
+    scan_code = (LuaLoopCode)entry;
+    scan_runs = 0;
+    site->entry = (uintptr_t)probe_scan;
+    lua_pushvalue(L, 2);
+    require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    site->entry = entry;
+    require(scan_runs > 0);
+  }
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
+  check_scan_bounds(L, denied);
   check_captured_names(L, denied);
   check_record_construction(L, denied);
   check_record_scan(L, denied);

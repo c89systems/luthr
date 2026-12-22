@@ -142,8 +142,7 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
           continue;
         }
         checkhooks(&e);
-        addoffset(&e, 0, BASE, slot(a));
-        readcall(&e, cast(uintptr_t, checkedassert));
+        guardassert(&e, a);
         break;
       default:
         if (!basic(&e, p, body, &pc)) return 0;

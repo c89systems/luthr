@@ -230,18 +230,18 @@ int luaJ_recordfill (const Proto *p, const Instruction *body, unsigned words,
   return cost;
 }
 
-static Instruction callsource (const Proto *p, int start, int pc,
-                               Instruction call) {
-  unsigned reg = GETARG_A(call);
+/* Search only for a likely callee. Branches or multi-result writes
+** can change the register, so the emitter still checks the live value. */
+static Instruction lastwrite (const Proto *p, int start, int pc, unsigned reg) {
   while (--pc >= start) {
     Instruction load = p->code[pc];
-    if (cast_uint(GETARG_A(load)) == reg && testAMode(GET_OPCODE(load)))
-      return load;
+    OpCode op = GET_OPCODE(load);
+    if (op >= NUM_OPCODES) break;
+    if (cast_uint(GETARG_A(load)) == reg && testAMode(op)) return load;
   }
-  return call;
+  return 0;
 }
 
-/* The live callee is still checked after any rebinding. */
 static int assertsource (const Proto *p, Instruction load) {
   TString *name;
   unsigned k;
@@ -259,7 +259,7 @@ static int methodcalls (const Proto *p, int start, int end) {
   for (pc = start; pc < end; pc++) {
     Instruction i = p->code[pc], source;
     if (GET_OPCODE(i) != OP_CALL) continue;
-    source = callsource(p, start, pc, i);
+    source = lastwrite(p, start, pc, GETARG_A(i));
     if (GET_OPCODE(source) == OP_SELF && GETARG_B(i) >= 2) methods++;
     else if (GETARG_C(i) != 1 || (GETARG_B(i) != 0 && GETARG_B(i) != 2) ||
              !assertsource(p, source)) return 0;
@@ -436,13 +436,25 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
             (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
              GETARG_B(p->code[pc + 1]) != 0)) return -1;
         calls++;
-        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1 &&
-            assertsource(p, callsource(p, start, pc, ins)))
-          assertions++;
+        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1) {
+          Instruction load = lastwrite(p, start, pc, a);
+          if (assertsource(p, load)) assertions++;
+          else if (readonly && pc >= skipto) {
+            /* Follow one local alias into the code preceding FORPREP.
+            ** Keep this prediction specific to read-only scans. */
+            int from = start > LUA_READ_MAX_WORDS ? start - LUA_READ_MAX_WORDS : 0;
+            readonly = load && GET_OPCODE(load) == OP_MOVE &&
+                       GETARG_B(load) < control &&
+                       assertsource(p, lastwrite(p, from, start, GETARG_B(load)));
+          }
+        }
         else if (pc >= skipto) readonly = 0;
         if (GETARG_C(ins) != 1) resultcall = pc;
         break;
 #endif
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
+        extended = 1;
+        /* FALLTHROUGH */
       case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK:
       case OP_TEST: case OP_TESTSET: case OP_JMP: {
         int target;

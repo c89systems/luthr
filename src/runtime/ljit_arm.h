@@ -13,6 +13,19 @@ static void readcall (Emitter *e, uintptr_t target) {
   branch(e, EQ, EXIT_LABEL);
 }
 
+/* Match checkedassert against the live stack slots. The builtin
+** index is unsigned and the stack uses canonical nil. */
+static void guardassert (Emitter *e, unsigned a) {
+  _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
+  guardtag(e, a, LUA_VBCF);
+  loadvalue(e, 0, a);
+  compare(e, 0, LUA_LEAF_ASSERT);
+  branch(e, NE, EXIT_LABEL);
+  loadtag(e, a + 1);
+  compare(e, TAGREG, LUA_VFALSE);
+  branch(e, LS, EXIT_LABEL);
+}
+
 #include "ljit_arm_batch.h"
 
 /* In ARM traces the live stack slots themselves are the exit map.
@@ -129,7 +142,7 @@ static void integerbranch (Emitter *e, const Instruction *body, unsigned pc) {
   OpCode op = GET_OPCODE(ins);
   unsigned a = GETARG_A(ins), condition;
   guardtag(e, a, LUA_VNUMINT);
-  if (op == OP_EQI)
+  if (op != OP_LT && op != OP_LE && op != OP_EQ)
     condition = immediatecompare(e, a, GETARG_sB(ins), op);
   else {
     guardtag(e, GETARG_B(ins), LUA_VNUMINT);
@@ -181,6 +194,7 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
       integerarithmetic(e, p, body + pc, 1, 0);
       ++*at;
       break;
+    case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
     case OP_EQI: case OP_LT: case OP_LE:
       integerbranch(e, body, pc);
       ++*at;
@@ -420,8 +434,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           continue;
         }
         checkhooks(&e);
-        addoffset(&e, 0, BASE, slot(a));
-        readcall(&e, cast(uintptr_t, checkedassert));
+        guardassert(&e, a);
         break;
       case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
         unsigned count = arithcount(p, pc);
@@ -756,8 +769,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         checkhooks(e);
         if (!(site->flags & LUA_LOOP_BOUNDED)) {
           if (b != 2 || c != 1) return 0;
-          addoffset(e, 0, BASE, slot(a));
-          readcall(e, cast(uintptr_t, checkedassert));
+          guardassert(e, a);
           break;
         }
         budget(e, 1);

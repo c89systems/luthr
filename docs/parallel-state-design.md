@@ -964,7 +964,10 @@ survives a polling point.
 
 Read-only numeric `for` loops can combine field, short string and array
 lookups with integer comparisons, bitwise operations, remainder and floor
-division. A read loop can span up to 127 bytecode words, including the
+division. Comparisons can use another register or a signed integer encoded
+in the instruction. A non-integer operand returns to the VM at the
+comparison so that numeric conversion and metamethods follow Lua rules.
+A read loop can span up to 127 bytecode words, including the
 back edge. Its forward branches must land on instruction boundaries.
 Loops that can claim storage for writes retain the 64-word limit.
 
@@ -977,8 +980,12 @@ For ordinary shared arrays the reader samples the live tag and payload
 and checks the layout before updating the destination.
 Another task can replace a published table or update it in place. There
 is no implicit freeze or atomic snapshot across separate Lua operations.
-A one-argument `assert` with no requested results can stay in the loop
-when the live callee is the builtin and the argument is truthy. A failed
+A one-argument `assert` with no requested results can stay in the loop.
+The compiler recognizes a direct lookup and can follow one local alias
+loaded in the 127 bytecode words before the loop. This prediction only
+selects loops for compilation. At every call the native code checks
+the hook mask, the live builtin identity and the argument's truth value.
+The portable executor performs the same checks. A failed
 assertion, a replacement function or another call resumes at the original
 call with its operands intact. A metamethod or failed lookup guard likewise
 returns to the VM at the unexecuted instruction.

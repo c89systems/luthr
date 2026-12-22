@@ -301,18 +301,6 @@ static int tryloopupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return readcapture(frame->thread, frame->closure, dst, index);
 }
 
-#if !defined(HARDSTACKTESTS)
-/* This form returns no values and cannot allocate or run user code. A
-** miss resumes the untranslated CALL with the original operands. */
-static int tryloopassert (lua_State *L, StkId func) {
-  if (!checkedassert(func) || gethookmask(L) || L->ci->u.l.captures != 0 ||
-      L->policy != NULL || luaTK_hasstops(L))
-    return 0;
-  L->top.p = func;
-  return 1;
-}
-#endif
-
 static int gettabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
                      const TValue *key) {
   TValue table;
@@ -325,6 +313,52 @@ static void argument (Emitter *e, unsigned reg, unsigned index) {
   emit(e, 0x49 | ((reg >> 3) << 2), 0x8d, 0x85 + 8 * (reg & 7));
   word(e, slot(index));
 }
+
+/* A replacement callee or a failing argument resumes the uncharged
+** CALL with its operands intact. Stack values use canonical nil. */
+l_sinline __attribute__((always_inline)) void guardassert (Emitter *e, unsigned a) {
+  _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
+  checkhooks(e);
+  comparetag(e, a, LUA_VBCF);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x83, 0xbd);  /* cmp qword [r13 + payload], imm8 */
+  word(e, slot(a));
+  emit(e, LUA_LEAF_ASSERT);
+  exitif(e, NOT_EQUAL);
+  comparetag(e, a + 1, LUA_VFALSE);
+  exitif(e, BE);
+}
+
+static CODEGEN void checkassertframe (Emitter *e) {
+  emit(e, 0x49, 0x8b, 0x86);  /* mov rax, [r14 + ci] */
+  word(e, offsetof(lua_State, ci));
+  emit(e, 0x48, 0x83, 0xb8);  /* cmp qword [rax + captures], 0 */
+  word(e, offsetof(CallInfo, u.l.captures));
+  emit(e, 0);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x83, 0xbe);  /* cmp qword [r14 + policy], 0 */
+  word(e, offsetof(lua_State, policy));
+  emit(e, 0);
+  exitif(e, NOT_EQUAL);
+}
+
+#if !defined(HARDSTACKTESTS)
+static CODEGEN void loopassert (Emitter *e, unsigned a) {
+  _Static_assert(sizeof(((global_State *)0)->task_stops) == 4,
+                 "x86 stop count loads a dword");
+  guardassert(e, a);
+  if (!e->scan) checkassertframe(e);
+  emit(e, 0x49, 0x8b, 0x86);  /* mov rax, [r14 + l_G] */
+  word(e, offsetof(lua_State, l_G));
+  emit(e, 0x83, 0xb8);  /* cmp dword [rax + task_stops], 0 */
+  word(e, offsetof(global_State, task_stops));
+  emit(e, 0);
+  exitif(e, NOT_EQUAL);
+  argument(e, 0, a);
+  emit(e, 0x49, 0x89, 0x86);  /* mov [r14 + top], rax */
+  word(e, offsetof(lua_State, top.p));
+}
+#endif
 
 /* Emit a call to a helper that neither uses nor changes the poll budget. */
 static void call (Emitter *e, uintptr_t target, int guarded) {
@@ -1121,7 +1155,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   unsigned njumps = 0, array_site = 0, capture_site = 0;
   LuaScanKeys keys = {0};
   unsigned blockend = 0;
-  int array_writes = 0, can_park = 0, keepcontrol = 1;
+  int array_writes = 0, can_park = 0, keepcontrol = 1, hascalls = 0;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
                  "x86 loop primitives implement the 64-bit Lua number model");
   _Static_assert(LUA_LOOP_MAX_WORDS <= 64, "the failed claims fit the site mask");
@@ -1133,6 +1167,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     if (op == OP_GETTABLE) e.integer_reads = 1;
     if (op == OP_GETTABUP) ++e.capture_borrows;
     array_writes |= op == OP_SETTABLE;
+    hascalls |= op == OP_CALL;
     can_park |= !boundedloopop(op);
     keepcontrol &= localoperation(op);
   }
@@ -1145,6 +1180,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
   if (e.scan) {
+    /* A scan cannot change its active frame or install a policy.
+    ** Hooks and task stops remain live at each assertion. */
+    if (hascalls) checkassertframe(&e);
     /* Starting a trace requires quiescence. The scan cannot park or
     ** call user code between this test and its next poll. */
     emit(&e, 0x49, 0x8b, 0x8e);
@@ -1212,18 +1250,20 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         immediate(&e, 1, cast(uintptr_t, &p->k[c]));
         call(&e, cast(uintptr_t, getself), 1);
         break;
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
       case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK: {
         if (op != OP_EQK && (e.scan || op != OP_EQ)) {
           unsigned condition = tracecondition(op);
+          int literal = op != OP_LT && op != OP_LE && op != OP_EQ;
           comparetag(&e, a, LUA_VNUMINT);
           exitif(&e, NOT_EQUAL);
-          if (op != OP_EQI) {
+          if (!literal) {
             comparetag(&e, b, LUA_VNUMINT);
             exitif(&e, NOT_EQUAL);
           }
           charge(&e);
           loadvalue(&e, a);
-          if (op == OP_EQI) {
+          if (literal) {
             emit(&e, 0x48, 0x3d);  /* cmp rax, sign-extended immediate */
             word(&e, cast_uint(GETARG_sB(ins)));
           }
@@ -1276,9 +1316,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         }
         if (!(site->flags & LUA_LOOP_BOUNDED)) {
           lua_assert(b == 2 && c == 1);
-          emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
-          argument(&e, 6, a);
-          call(&e, cast(uintptr_t, tryloopassert), 1);
+          loopassert(&e, a);
           charge(&e);
           continue;
         }
@@ -1857,19 +1895,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
           jumps[njumps++] = (NativeJump){branch(&e, 0), 0};
           continue;
         }
-        /* One checked argument, no results. Any function or error that
-        ** needs an activation resumes at the call with its live operands. */
-        checkhooks(&e);
-        comparetag(&e, a, LUA_VBCF);
-        exitif(&e, NOT_EQUAL);
-        emit(&e, 0x49, 0x83, 0xbd);  /* cmp qword [r13 + payload], imm8 */
-        word(&e, slot(a));
-        emit(&e, LUA_LEAF_ASSERT);
-        exitif(&e, NOT_EQUAL);
-        comparetag(&e, a + 1, LUA_VNIL);
-        exitif(&e, EQUAL);
-        comparetag(&e, a + 1, LUA_VFALSE);
-        exitif(&e, EQUAL);
+        guardassert(&e, a);
         break;
       case OP_GETFIELD: {
         int cached = recursive && c < LUA_RECURSIVE_HINTS;

@@ -289,6 +289,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
     [OP_BOR] = &&bor, [OP_BORK] = &&bork, [OP_BXOR] = &&bxor,
     [OP_BXORK] = &&bxork, [OP_IDIV] = &&idiv, [OP_IDIVK] = &&idivk,
     [OP_MODK] = &&modk, [OP_EQI] = &&eqi, [OP_TEST] = &&test,
+    [OP_LTI] = &&lti, [OP_LEI] = &&lei, [OP_GTI] = &&gti, [OP_GEI] = &&gei,
     [OP_LT] = &&lt, [OP_LE] = &&le, [OP_EQ] = &&eq,
     [OP_JMP] = &&jump, [OP_FORLOOP] = &&backedge
   };
@@ -425,10 +426,16 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   COMPARE(le,<=);
   COMPARE(eq,==);
 #undef COMPARE
- eqi:
-  if (!ttisinteger(RA)) goto leave;
-  condition = ivalue(RA) == GETARG_sB(ins);
-  goto conditional;
+#define IMMEDIATE(label,op) label: \
+  if (!ttisinteger(RA)) goto leave; \
+  condition = ivalue(RA) op GETARG_sB(ins); \
+  goto conditional
+  IMMEDIATE(eqi,==);
+  IMMEDIATE(lti,<);
+  IMMEDIATE(lei,<=);
+  IMMEDIATE(gti,>);
+  IMMEDIATE(gei,>=);
+#undef IMMEDIATE
  test:
   condition = !l_isfalse(RA);
  conditional:
