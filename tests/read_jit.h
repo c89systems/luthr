@@ -45,12 +45,13 @@ static void check_collision_scan(lua_State *L, int denied) {
   lua_settop(L, 0);
   require(luaL_loadstring(
               L, "local keys,t=... "
-                 "for i=1,7 do t[keys[i]]=i end "
+                 "t[keys[1]]=false; for i=2,7 do t[keys[i]]=i end "
                  "local function scan(n) "
                  " local sum=0 "
                  " for i=0,n-1 do "
                  "  local v=t[keys[(i&7)+1]] "
-                 "  if v then sum=sum+v else sum=sum+11 end "
+                 "  if v then sum=sum+v elseif v==false then sum=sum+1 "
+                 "  else sum=sum+11 end "
                  " end return sum end "
                  "return scan,function() "
                  " assert(scan(2048)==39*256) "
@@ -63,9 +64,11 @@ static void check_collision_scan(lua_State *L, int denied) {
                  " collectgarbage('collect') "
                  " assert(scan(2048)==44*256) "
                  " t[keys[6]]=60; assert(scan(2048)==93*256) "
+                 " t[keys[1]]=19; assert(scan(2048)==111*256) "
                  "end") == LUA_OK);
-  /* Five hits collide in bucket zero, beyond the bounded probe. The
-   * other bucket has two hits and a miss within the probe limit. */
+  /* The first bucket starts with false and has four integer hits behind
+   * it, forcing the last hit through general dispatch. The other bucket
+   * has two hits and a miss within the probe limit. */
   lua_createtable(L, 8, 0);
   for (int i = 1, candidate = 0; i <= 8; ++candidate) {
     require(candidate < 4096);
