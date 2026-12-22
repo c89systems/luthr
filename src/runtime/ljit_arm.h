@@ -24,14 +24,33 @@ static unsigned tracecondition (OpCode op) {
 }
 #include "ljit_trace.h"
 
-/* Use native integer operations when both tags match. Only a float
-** operand takes the second path. Neither path writes before both guards. */
-static void arithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) {
-  unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+/* Keep the accumulator in x10 on A64 or r0:r1 on A32. */
+static void integerarithmetic (Emitter *e, const Proto *p,
+                               const Instruction *first, unsigned count,
+                               int checked) {
+  unsigned b = GETARG_B(*first);
+  if (!checked) guardtag(e, b, LUA_VNUMINT);
+#if defined(__aarch64__)
+  loadvalue(e, 10, b);
+#else
+  loadvalue(e, 0, b);
+#endif
+  for (unsigned i = 0; i < count; ++i) {
+    Instruction ins = first[2 * i];
+    integerstep(e, p, ins, GET_OPCODE(ins), checked);
+  }
+  integerresult(e, GETARG_A(*first));
+}
+
+/* The initial guards select the numeric path for the entire chain.
+** Constant operands leave d0 live between floating-point steps. */
+static void arithmetic (Emitter *e, const Proto *p, const Instruction *first,
+                        unsigned count) {
+  unsigned a = GETARG_A(*first), b = GETARG_B(*first), c = GETARG_C(*first);
+  OpCode op = GET_OPCODE(*first);
   int registers = op == OP_ADD || op == OP_SUB || op == OP_MUL;
-  const TValue *k = registers || op == OP_ADDI ? NULL : p->k + c;
   unsigned done = 0;
-  if (k == NULL || ttisinteger(k)) {
+  if (registers || op == OP_ADDI || ttisinteger(&p->k[c])) {
     unsigned left, right = 0;
     loadtag(e, b);
     compare(e, TAGREG, LUA_VNUMINT);
@@ -41,21 +60,27 @@ static void arithmetic (Emitter *e, const Proto *p, Instruction ins, OpCode op) 
       compare(e, TAGREG, LUA_VNUMINT);
       right = jump(e, NE);
     }
-    integerarithmetic(e, p, ins, op, 1);
+    integerarithmetic(e, p, first, count, 1);
     done = jump(e, ALWAYS);
     if (!linkbranch(e, left, e->count) ||
         (registers && !linkbranch(e, right, e->count))) return;
   }
   floatoperand(e, 0, b);
-  if (registers) floatoperand(e, 1, c);
-  else {
-    TValue value;
-    lua_Number n = op == OP_ADDI ? cast_num(GETARG_sC(ins)) :
-                   ttisinteger(k) ? cast_num(ivalue(k)) : fltvalue(k);
-    setfltvalue(&value, n);
-    floatconstant(e, val_(&value).bits);
+  for (unsigned i = 0; i < count; ++i) {
+    Instruction ins = first[2 * i];
+    OpCode step = GET_OPCODE(ins);
+    if (i == 0 && registers) floatoperand(e, 1, c);
+    else {
+      const TValue *k = step == OP_ADDI ? NULL : p->k + GETARG_C(ins);
+      TValue value;
+      lua_Number n = !k ? cast_num(GETARG_sC(ins)) :
+                     ttisinteger(k) ? cast_num(ivalue(k)) : fltvalue(k);
+      setfltvalue(&value, n);
+      floatconstant(e, val_(&value).bits);
+    }
+    floatstep(e, step);
   }
-  floatresult(e, a, op);
+  floatresult(e, a);
   if (done) (void)linkbranch(e, done, e->count);
 }
 
@@ -136,11 +161,11 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
       break;
     case OP_ADD: case OP_ADDI: case OP_SUB: case OP_MUL:
     case OP_ADDK: case OP_SUBK: case OP_MULK:
-      arithmetic(e, p, ins, op);
+      arithmetic(e, p, body + pc, 1);
       ++*at;
       break;
     case OP_IDIVK: case OP_MODK:
-      integerarithmetic(e, p, ins, op, 0);
+      integerarithmetic(e, p, body + pc, 1, 0);
       ++*at;
       break;
     case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET:
@@ -381,6 +406,13 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         addoffset(&e, 0, BASE, slot(a));
         readcall(&e, cast(uintptr_t, checkedassert));
         break;
+      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
+        unsigned count = arithcount(p, pc);
+        arithmetic(&e, p, p->code + pc, count);
+        chargesteps(&e, count);
+        pc += 2 * count - 1;
+        continue;
+      }
       case OP_LEN:
         addoffset(&e, 0, BASE, slot(a));
         addoffset(&e, 1, BASE, slot(b));
@@ -455,7 +487,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
       case OP_LOADI: case OP_MOVE: moveorload(e, p, ins, op); break;
       case OP_GETUPVAL: captureload(e, a, b); break;
       case OP_UNM: negate(e, a, b); break;
-      default: integerarithmetic(e, p, ins, op, 0); break;
+      default: integerarithmetic(e, p, body + pc, 1, 0); break;
     }
     charge(e);
   }

@@ -93,8 +93,12 @@ static void guardtag (Emitter *e, unsigned reg, unsigned value) {
   branch(e, NE, EXIT_LABEL);
 }
 
+static void chargesteps (Emitter *e, unsigned count) {
+  emit(e, 0xe2477000 | count);  /* sub r7,r7,#count */
+}
+
 static void charge (Emitter *e) {
-  emit(e, 0xe2477001);  /* sub r7,r7,#1 */
+  chargesteps(e, 1);
 }
 
 static void checkhooks (Emitter *e) {
@@ -226,11 +230,8 @@ static void addpair (Emitter *e) {
   emit(e, 0xe0a11003);  /* adc r1,r1,r3 */
 }
 
-static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins,
-                               OpCode op, int checked) {
-  unsigned a = GETARG_A(ins), b = GETARG_B(ins);
-  if (!checked) guardtag(e, b, LUA_VNUMINT);
-  loadvalue(e, 0, b);
+static void integerstep (Emitter *e, const Proto *p, Instruction ins,
+                         OpCode op, int checked) {
   if (op == OP_ADDI) pair(e, 2, l_castS2U(GETARG_sC(ins)));
   else {
     unsigned c = GETARG_C(ins);
@@ -269,6 +270,9 @@ static void integerarithmetic (Emitter *e, const Proto *p, Instruction ins,
       emit(e, bits | 0x11003);
     }
   }
+}
+
+static void integerresult (Emitter *e, unsigned a) {
   storevalue(e, a);
   tag(e, a, LUA_VNUMINT);
 }
@@ -428,10 +432,13 @@ static void floatconstant (Emitter *e, uint64_t bits) {
   emit(e, 0xec410b11);  /* vmov d1,r0,r1 */
 }
 
-static void floatresult (Emitter *e, unsigned a, OpCode op) {
+static void floatstep (Emitter *e, OpCode op) {
   emit(e, op == OP_SUB || op == OP_SUBK ? 0xee300b41 :  /* vsub.f64 d0,d0,d1 */
           op == OP_MUL || op == OP_MULK ? 0xee200b01 :  /* vmul.f64 d0,d0,d1 */
                                           0xee300b01); /* vadd.f64 d0,d0,d1 */
+}
+
+static void floatresult (Emitter *e, unsigned a) {
   emit(e, 0xec510b10);  /* vmov r0,r1,d0 */
   storevalue(e, a);
   tag(e, a, LUA_VNUMFLT);

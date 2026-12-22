@@ -171,6 +171,27 @@ static JIT_ANALYSIS RegisterFacts registerfacts (const Proto *p, int use,
   return facts;
 }
 
+/* Keep an arithmetic result in a machine register while the next
+** operation rewrites that same slot with an integer constant operand.
+** Only the first operation can fail a guard. Both numeric paths keep
+** their type, and no jump may enter after the guards. The call budget
+** already covers every step, excluding the skipped metamethod words. */
+static JIT_ANALYSIS unsigned arithcount (const Proto *p, unsigned pc) {
+  unsigned count = 1;
+  int reg = GETARG_A(p->code[pc]);
+  while (pc + 2 < cast_uint(p->sizecode)) {
+    Instruction ins = p->code[pc + 2];
+    OpCode op = GET_OPCODE(ins);
+    if (op != OP_ADDI && !((op == OP_ADDK || op == OP_SUBK || op == OP_MULK) &&
+                           ttisinteger(&p->k[GETARG_C(ins)]))) break;
+    if (GETARG_A(ins) != reg || GETARG_B(ins) != reg ||
+        registerfacts(p, cast_int(pc + 2), reg).origin != cast_int(pc)) break;
+    pc += 2;
+    ++count;
+  }
+  return count;
+}
+
 typedef enum RecordSource {
   RECORD_DYNAMIC, RECORD_NUMBER, RECORD_LINK
 } RecordSource;

@@ -207,8 +207,63 @@ static void check_record_fields(lua_State *L, int denied) {
   lua_settop(L, 0);
 }
 
+/* A branch into the middle of the expression must retain its entry.
+ * The final floating constant must see the wrapped integer product. */
+static void check_arithmetic_chains(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(L, "local function chain(n,x,y) "
+                           " if n>0 then local sub=chain(n-1,x,y) end "
+                           " return ((x+y)*3-500)*5+1000-1 end "
+                           "local function join(n,x,take) "
+                           " if take then x=x*2 end "
+                           " x=x+1 "
+                           " if n>0 then local sub=join(n-1,x,take) end "
+                           " return x*2+1.5 end "
+                           "local function wide(n,x) "
+                           " if n>0 then local sub=wide(n-1,x) end "
+                           " return (x*(-2147483648)+2147483647)"
+                           "        *4294967297-2147483649 end "
+                           "collectgarbage('collect') "
+                           "for i=1,100 do "
+                           " assert(chain(3,i,1)==15*(i+1)-1501) "
+                           " wide(3,i) "
+                           " assert(join(3,i,true)==4*i+3.5) end "
+                           "return chain,join,wide") == LUA_OK);
+  for (int i = 1; i <= 3; ++i) {
+    const LClosure *f = lua_topointer(L, i);
+    LuaLoopSite *site = f->p->loops;
+    require(site && site->flags == LUA_CALL_RECURSIVE);
+    require(denied ? site->entry == LUA_LOOP_UNAVAILABLE
+                   : site->entry > LUA_LOOP_UNAVAILABLE);
+  }
+  require(luaL_loadstring(
+              L,
+              "local chain,join,wide=... "
+              "for _,x in ipairs{math.maxinteger,math.mininteger,0,1.25,"
+              "                   0x1.0000000000001p53} do "
+              " for _,y in ipairs{1,-0.75} do "
+              "  local expected=((x+y)*3-500)*5+1000-1 "
+              "  local got=chain(3,x,y) "
+              "  assert(got==expected and math.type(got)==math.type(expected)) "
+              " end "
+              " local expected=(x*(-2147483648)+2147483647)"
+              "                *4294967297-2147483649 "
+              " assert(wide(3,x)==expected) end "
+              "assert(join(2,7,false)==17.5) "
+              "assert(join(2,math.maxinteger,false)==1.5) "
+              "local hits=0 "
+              "local x=setmetatable({},{__add=function() "
+              " hits=hits+1 return 2 end}) "
+              "assert(chain(3,x,4)==-1471 and hits==4) "
+              "assert(not pcall(chain,2,1,false))") == LUA_OK);
+  lua_insert(L, 1);
+  require(lua_pcall(L, 3, 0, 0) == LUA_OK);
+  lua_settop(L, 0);
+}
+
 /* Compare the live Lua stack at each poll with an interpreted run. The
- * two recursive call sites have continuations of different lengths. */
+ * two recursive call sites have continuations of different lengths.
+ * The arithmetic chain after the second return still costs three ticks. */
 typedef struct {
   const Instruction *pc[12];
   unsigned depth, remaining, interval;
@@ -273,7 +328,7 @@ static void check_recursive_polls(lua_State *L, int denied) {
   lua_settop(L, 0);
   require(luaL_dostring(L, "local function fib(n) "
                            " if n<=1 then return n end "
-                           " return fib(n-1)+fib(n-2) end "
+                           " return fib(n-1)+fib(n-2)+7-7 end "
                            "local function run(f) return f(5)+1 end "
                            "for i=1,100 do assert(run(fib)==6) end "
                            "assert(fib(0.5)==0.5) "
@@ -318,6 +373,7 @@ static void check_recursive_polls(lua_State *L, int denied) {
 }
 
 static void check_recursive(lua_State *L, int denied) {
+  check_arithmetic_chains(L, denied);
   check_recursive_polls(L, denied);
   check_record_fields(L, denied);
   LuaSchedulerConfig config = {

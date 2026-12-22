@@ -59,7 +59,7 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       }
       case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
       case OP_BANDK: case OP_BORK: case OP_BXORK: case OP_IDIVK:
-        integerarithmetic(&e, p, ins, op, 0);
+        integerarithmetic(&e, p, body + pc, 1, 0);
         pc++;  /* skip the metamethod instruction */
         break;
       case OP_EQ: case OP_LT: case OP_LE: {

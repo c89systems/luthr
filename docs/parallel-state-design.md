@@ -765,6 +765,16 @@ allocation or safepoint separates the first update and the final stores.
 A failed entry guard selects the general compiled loop. ARMhf checks that
 an index fits signed 32-bit conversion throughout a floating-point batch.
 
+In compiled function bodies, consecutive arithmetic operations can share
+a machine register. After the first operation, each step must update the
+same Lua register using an integer constant. A jump target starts a new
+sequence. The first operand checks select integer or floating-point
+arithmetic. Each step retains Lua's operation order, integer wraparound
+and floating-point rounding. Only the final result and its tag go back
+to the Lua stack. The reserved poll budget covers the whole sequence,
+which consumes one tick per arithmetic operation. If an operand needs a
+metamethod, the VM resumes at the first operation with its inputs intact.
+
 ### Recursive functions and record construction
 
 A fixed-arity body of up to 32 bytecode words can qualify when it calls

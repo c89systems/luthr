@@ -175,7 +175,7 @@ static void checkhooks (Emitter *e) {
 }
 
 
-static void loadfloat (Emitter *e, unsigned reg, unsigned xmm) {
+static CODEGEN void loadfloat (Emitter *e, unsigned reg, unsigned xmm) {
   unsigned char *numeric, *done;
   comparetag(e, reg, LUA_VNUMFLT);
   numeric = branch(e, NOT_EQUAL);
@@ -190,26 +190,46 @@ static void loadfloat (Emitter *e, unsigned reg, unsigned xmm) {
   linkbranch(e, done, e->next);
 }
 
-static void arith (Emitter *e, OpCode op, unsigned a, unsigned b, unsigned c,
-                   uint64_t bits, int constant, int floating) {
-  unsigned char *asfloat = NULL, *rightfloat = NULL, *done = NULL;
-  unsigned action = op == OP_SUB || op == OP_SUBK ? 1u :
-                    (op == OP_MUL || op == OP_MULK ? 2u : 0u);
-  if (!floating) {
+/* Keep the accumulator in rax or xmm0 until the final operation.
+** The two paths never mix integer wraparound and floating-point rounding. */
+static void arith (Emitter *e, const Proto *p, const Instruction *first,
+                   unsigned count) {
+  unsigned char *asfloat, *rightfloat = NULL, *done = NULL;
+  unsigned a = GETARG_A(*first), b = GETARG_B(*first), c = GETARG_C(*first);
+  OpCode op = GET_OPCODE(*first);
+  int registers = op == OP_ADD || op == OP_SUB || op == OP_MUL;
+  unsigned i;
+  if (registers || op == OP_ADDI || ttisinteger(&p->k[c])) {
     comparetag(e, b, LUA_VNUMINT);
     asfloat = branch(e, NOT_EQUAL);
-    if (!constant) {
+    if (registers) {
       comparetag(e, c, LUA_VNUMINT);
       rightfloat = branch(e, NOT_EQUAL);
     }
     loadvalue(e, b);
-    if (constant) { immediate(e, 2, bits); } /* rdx */
-    else {
-      emit(e, 0x49, 0x8b, 0x95);  /* mov rdx, [r13 + payload] */
-      word(e, slot(c));
+    for (i = 0; i < count; ++i) {
+      Instruction ins = first[2 * i];
+      OpCode step = GET_OPCODE(ins);
+      if (i == 0 && registers) {
+        emit(e, 0x49, 0x8b, 0x95);  /* mov rdx, [r13 + payload] */
+        word(e, slot(c));
+      }
+      else {
+        lua_Integer k = step == OP_ADDI ? GETARG_sC(ins) :
+                        ivalue(&p->k[GETARG_C(ins)]);
+        if (INT32_MIN <= k && k <= INT32_MAX) {
+          /* The 64-bit forms sign-extend their immediate operand. */
+          if (step == OP_MULK) { emit(e, 0x48, 0x69, 0xc0); }
+          else { emit(e, 0x48, step == OP_SUBK ? 0x2d : 0x05); }
+          word(e, cast_uint(k));
+          continue;
+        }
+        immediate(e, 2, l_castS2U(k));
+      }
+      if (step == OP_MUL || step == OP_MULK)
+        emit(e, 0x48, 0x0f, 0xaf, 0xc2);  /* imul rax, rdx */
+      else emit(e, 0x48, step == OP_SUB || step == OP_SUBK ? 0x29 : 0x01, 0xd0);
     }
-    if (action == 2) { emit(e, 0x48, 0x0f, 0xaf, 0xc2); } /* imul rax, rdx */
-    else { emit(e, 0x48, action == 0 ? 0x01 : 0x29, 0xd0); } /* add/sub */
     storevalue(e, a);
     storetag(e, a, LUA_VNUMINT);
     done = branch(e, 0);
@@ -217,13 +237,19 @@ static void arith (Emitter *e, OpCode op, unsigned a, unsigned b, unsigned c,
     if (rightfloat != NULL) linkbranch(e, rightfloat, e->next);
   }
   loadfloat(e, b, 0);
-  if (constant) {
-    immediate(e, 2, bits);
-    if (floating) { emit(e, 0x66, 0x48, 0x0f, 0x6e, 0xca); }  /* movq xmm1, rdx */
-    else { emit(e, 0xf2, 0x48, 0x0f, 0x2a, 0xca); }  /* cvtsi2sd xmm1, rdx */
+  for (i = 0; i < count; ++i) {
+    Instruction ins = first[2 * i];
+    OpCode step = GET_OPCODE(ins);
+    if (i == 0 && registers) loadfloat(e, c, 1);
+    else {
+      const TValue *k = step == OP_ADDI ? NULL : &p->k[GETARG_C(ins)];
+      immediate(e, 2, k ? val_(k).bits : l_castS2U(GETARG_sC(ins)));
+      if (k && ttisfloat(k)) { emit(e, 0x66, 0x48, 0x0f, 0x6e, 0xca); }
+      else { emit(e, 0xf2, 0x48, 0x0f, 0x2a, 0xca); }
+    }
+    emit(e, 0xf2, 0x0f, step == OP_SUB || step == OP_SUBK ? 0x5c :
+                        step == OP_MUL || step == OP_MULK ? 0x59 : 0x58, 0xc1);
   }
-  else loadfloat(e, c, 1);
-  emit(e, 0xf2, 0x0f, action == 0 ? 0x58 : action == 1 ? 0x5c : 0x59, 0xc1);
   emit(e, 0xf2, 0x41, 0x0f, 0x11, 0x85);  /* movsd [r13 + payload], xmm0 */
   word(e, slot(a));
   storetag(e, a, LUA_VNUMFLT);
@@ -1322,16 +1348,9 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         divide(&e, op, a, b, l_castS2U(ivalue(&p->k[c])));
         pc++;  /* successful numeric operation skips the metamethod */
         break;
-      case OP_ADDI:
-        arith(&e, op, a, b, 0, l_castS2U(GETARG_sC(ins)), 1, 0);
-        pc++;
-        break;
-      case OP_ADDK: case OP_SUBK: case OP_MULK:
-        arith(&e, op, a, b, 0, val_(&p->k[c]).bits, 1, ttisfloat(&p->k[c]));
-        pc++;
-        break;
+      case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
       case OP_ADD: case OP_SUB: case OP_MUL:
-        arith(&e, op, a, b, c, 0, 0, 0);
+        arith(&e, p, body + pc, 1);
         pc++;
         break;
       default:
@@ -1821,19 +1840,12 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         loadstringlength(&e, b);
         storelength(&e, a);
         break;
-      case OP_ADD:
-        arith(&e, op, a, b, c, 0, 0, 0);
-        pc++;
-        break;
-      case OP_ADDI:
-        arith(&e, op, a, b, 0, l_castS2U(GETARG_sC(ins)), 1, 0);
-        pc++;
-        break;
-      case OP_ADDK: case OP_SUBK: case OP_MULK: {
-        const TValue *value = &p->k[c];
-        arith(&e, op, a, b, 0, val_(value).bits, 1, ttisfloat(value));
-        pc++;
-        break;
+      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
+        unsigned count = arithcount(p, pc);
+        arith(&e, p, p->code + pc, count);
+        emit(&e, 0x41, 0x83, 0xef, count);  /* sub r15d, count */
+        pc += 2 * count - 1;
+        continue;
       }
       case OP_JMP: {
         unsigned target = cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins));
