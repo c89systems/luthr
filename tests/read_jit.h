@@ -132,6 +132,40 @@ static void check_index_pair(lua_State *L, int denied) {
   if (!denied) require(closure->p->loops->allocation);
 }
 
+/* Exercise both sides of a dependent read with a dynamic first key.
+ * The second lookup can leave the loop with a non-integer, non-string
+ * key. Its metamethod changes what the next iteration will read. */
+static void check_pair_dispatch(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local keys={1, [0]='x', name=2} "
+                 "local values={3,5,x=7} "
+                 "local function scan(n,k) "
+                 " local a,b=keys,values; local sum=0 "
+                 " for i=1,n do sum=sum+(b[a[k]] & 15) end "
+                 " return sum end "
+                 "return scan,function() "
+                 " assert(scan(2048,1)==3*2048) "
+                 " assert(scan(2048,'name')==5*2048) "
+                 " assert(scan(2048,0)==7*2048) "
+                 " local hits=0; keys[1]=false "
+                 " setmetatable(values,{__index=function(t,k) "
+                 "   assert(t==values and k==false); hits=hits+1 "
+                 "   keys[1]='x'; collectgarbage('collect'); return 11 end}) "
+                 " assert(scan(2048,1)==11+7*2047 and hits==1) "
+                 " keys.name=0; values[0]=13 "
+                 " assert(scan(2048,'name')==13*2048) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  require(closure->p->loops->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(closure->p->loops->allocation);
+}
+
 static void check_scan_arithmetic(lua_State *L, int denied) {
   lua_settop(L, 0);
   /* The product wraps to 2 on the third row. The even path jumps to
@@ -254,6 +288,7 @@ static void check_read_scan(lua_State *L, int denied) {
   check_record_scan(L, denied);
   check_collision_scan(L, denied);
   check_index_pair(L, denied);
+  check_pair_dispatch(L, denied);
   check_scan_arithmetic(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
