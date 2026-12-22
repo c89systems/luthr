@@ -858,8 +858,10 @@ typedef union Node {
   struct NodeKey {
     TValuefields;  /* fields for value */
     lu_byte key_tt;  /* key type */
-    lu_byte lsize;  /* immutable log2 of capacity, used in the first node only */
-    lu_byte hashflags;  /* immutable backing flags, first node only */
+    /* Immutable backing metadata at slot zero. Other slots use these
+    ** two bytes for the low 16 hash bits of a live short string key. */
+    lu_byte lsize;  /* log2 of capacity */
+    lu_byte hashflags;
     int next;  /* for chaining */
     Value key_val;  /* key value */
   } u;

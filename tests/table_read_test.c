@@ -873,6 +873,44 @@ static void *hold_managed(void *context) {
   return NULL;
 }
 
+/* Force relocations from the end of the chain and exercise both uses of
+ * slot zero. Every key needs the seventeenth hash bit after growth. */
+static void hash_resize(lua_State *state) {
+  static const unsigned buckets[][8] = {{0, 0, 7, 6, 5, 4, 3, 2},
+                                        {1, 2, 3, 4, 5, 6, 7, 1}};
+  static const unsigned sizes[] = {16, 65536, 131072, 8, 65536};
+  int candidate = 0;
+  for (unsigned row = 0; row < 2; ++row) {
+    lua_createtable(state, 0, 8);
+    for (int i = 0; i < 8; ++i) {
+      for (;;) {
+        require(candidate < 8192);
+        lua_pushfstring(state, "resize-%d", candidate++);
+        unsigned hash = tsvalue(s2v(state->top.p - 1))->hash;
+        if ((hash & 7) == buckets[row][i] && (hash & (1u << 16)))
+          break;
+        lua_pop(state, 1);
+      }
+      lua_pushvalue(state, -1);
+      lua_pushinteger(state, i + 1);
+      lua_rawset(state, 1);
+    }
+    for (unsigned j = 0; j < sizeof(sizes) / sizeof(*sizes); ++j) {
+      luaX_lockstate(state);
+      luaH_resize(state, hvalue(s2v(state->stack.p + 1)), 0, sizes[j]);
+      luaX_unlockstate(state);
+      lua_gc(state, LUA_GCCOLLECT);
+      for (int i = 0; i < 8; ++i) {
+        lua_pushvalue(state, i + 2);
+        require(lua_rawget(state, 1) == LUA_TNUMBER);
+        require(lua_tointeger(state, -1) == i + 1);
+        lua_pop(state, 1);
+      }
+    }
+    lua_settop(state, 0);
+  }
+}
+
 static void private_resize(lua_State *state) {
   struct stack_reader reader;
   pthread_t thread;
@@ -2272,6 +2310,8 @@ int main(int argc, char **argv) {
     stack_grace(state);
   else if (strcmp(argv[1], "private_resize") == 0)
     private_resize(state);
+  else if (strcmp(argv[1], "hash_resize") == 0)
+    hash_resize(state);
   else if (strcmp(argv[1], "overlap") == 0)
     retirement(state, 0, 2, 0);
   else if (strcmp(argv[1], "inline_overlap") == 0)

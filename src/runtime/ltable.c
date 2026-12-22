@@ -221,10 +221,26 @@ l_sinline Node *mainpositionTV (Node *nodes, const TValue *key) {
   return nodes + mainindex(nodes, nodesteps(nodes), key);
 }
 
-l_sinline Node *mainpositionfromnode (Node *nodes, Node *nd) {
-  TValue key;
-  getnodekey(cast(lua_State *, NULL), &key, nd);
-  return mainpositionTV(nodes, &key);
+/* The first node carries the image header. Only layout owners read or
+** write the cached hash bits in other nodes. Use the destination width
+** when moving a key, including when a resize crosses the cache limit. */
+enum { NODE_HASH_BITS = 16 };
+
+l_sinline unsigned shortnodehash (const Node *base, const Node *node,
+                                  unsigned width) {
+  unsigned hash;
+  lua_assert(keyisshrstr(node));
+  if (node == base || width > NODE_HASH_BITS) return keystrval(node)->hash;
+  hash = node->u.lsize | (cast_uint(node->u.hashflags) << 8);
+  lua_assert(hash == cast(uint16_t, keystrval(node)->hash));
+  return hash;
+}
+
+l_sinline void setnodehash (Node *base, Node *node, unsigned hash) {
+  if (node != base) {
+    node->u.lsize = cast_byte(hash);
+    node->u.hashflags = cast_byte(hash >> 8);
+  }
 }
 
 l_sinline unsigned distributedpart (lua_Unsigned bits) {
@@ -579,6 +595,8 @@ static void freehash (lua_State *L, Table *t, Node *nodes, int private) {
 */
 
 static int insertkey (lua_State *L, Node *nodes, const TValue *key, TValue *value);
+static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value,
+                     Node *mp, unsigned hash);
 static void newcheckedkey (Table *t, const TValue *key, TValue *value);
 static const TValue *getintfromhash (Node *nodes, lua_Integer key);
 
@@ -993,6 +1011,16 @@ static void addhashcells (lua_State *L, Table *table) {
 }
 
 
+l_sinline int reinsertkey (Node *nodes, const TValue *key, TValue *value,
+                           const Node *base, const Node *old) {
+  if (ttisshrstring(key)) {
+    unsigned hash = shortnodehash(base, old, nodes->u.lsize);
+    Node *mp = nodes + lmod(hash, nodesteps(nodes));
+    return insertat(NULL, nodes, key, value, mp, hash);
+  }
+  return insertkey(NULL, nodes, key, value);
+}
+
 /*
 ** (Re)insert all elements from the hash part of 'ot' into table 't'.
 */
@@ -1012,7 +1040,7 @@ static void reinserthash (lua_State *L, Table *ot, Table *t) {
       ** have a reserved slot in this fresh flat hash. */
       if (ttisinteger(&k)) newcheckedkey(t, &k, gval(old));
       else {
-        int done = insertkey(NULL, nodes, &k, gval(old));
+        int done = reinsertkey(nodes, &k, gval(old), ot->node, old);
         lua_assert(done);
         UNUSED(done);
       }
@@ -2604,8 +2632,10 @@ static Node *getfreepos (Node *nodes) {
 
 
 
-l_sinline void fillnode (Node *node, const TValue *key, TValue *value) {
+l_sinline void fillnode (Node *nodes, Node *node, const TValue *key,
+                         const TValue *value, unsigned hash) {
   lua_assert(isempty(gval(node)));
+  setnodehash(nodes, node, hash);
   setnodekey(node, key);
   setobj2t(cast(lua_State *, 0), gval(node), value);
 }
@@ -2620,15 +2650,24 @@ l_sinline void fillnode (Node *node, const TValue *key, TValue *value) {
 ** could not insert key (could not find a free space).
 */
 static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value,
-                     Node *mp) {
+                     Node *mp, unsigned hash) {
   /* table cannot already contain the key */
   lua_assert(isabstkey(getgeneric(nodes, key, 0)));
   if (!isempty(gval(mp)) || nodes == &luaH_dummynode) {
     Node *othern;
+    unsigned movedhash = 0;
     Node *f = getfreepos(nodes);  /* get a free place */
     if (f == NULL)  /* cannot find a free place? */
       return 0;
-    othern = mainpositionfromnode(nodes, mp);
+    if (keyisshrstr(mp)) {
+      movedhash = shortnodehash(nodes, mp, nodes->u.lsize);
+      othern = nodes + lmod(movedhash, nodesteps(nodes));
+    }
+    else {
+      TValue other;
+      getnodekey(cast(lua_State *, NULL), &other, mp);
+      othern = mainpositionTV(nodes, &other);
+    }
     if (othern != mp) {  /* is colliding node out of its main position? */
       /* A streaming marker may already have visited the destination. Resize
       ** shades its entire old image; an in-place relocation shades this pair. */
@@ -2646,6 +2685,7 @@ static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value
       __atomic_store_n(&f->u.tt_, mp->u.tt_, __ATOMIC_RELEASE);
       __atomic_store(&f->u.key_val, &mp->u.key_val, __ATOMIC_RELEASE);
       __atomic_store_n(&f->u.key_tt, mp->u.key_tt, __ATOMIC_RELEASE);
+      setnodehash(nodes, f, movedhash);
       setnext(f, gnext(mp));
       if (gnext(mp) != 0) {
         setnext(f, gnext(f) + cast_int(mp - f));
@@ -2662,12 +2702,13 @@ static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value
       mp = f;
     }
   }
-  fillnode(mp, key, value);
+  fillnode(nodes, mp, key, value, hash);
   return 1;
 }
 
 static int insertkey (lua_State *L, Node *nodes, const TValue *key, TValue *value) {
-  return insertat(L, nodes, key, value, mainpositionTV(nodes, key));
+  return insertat(L, nodes, key, value, mainpositionTV(nodes, key),
+                  ttisshrstring(key) ? tsvalue(key)->hash : 0);
 }
 
 enum { NAMED_SLOT_BITS = 4, NAMED_HASH_NODES = 1 << NAMED_SLOT_BITS };
@@ -2732,8 +2773,7 @@ Table *luaH_newfields (lua_State *L, TString *const *keys,
                isempty(gval(node)));
     setsvalue(L, &key, name);
     setnext(node, cast_int(field >> NAMED_SLOT_BITS) - NAMED_HASH_NODES);
-    setnodekey(node, &key);
-    setobj2t(L, gval(node), &values[i]);
+    fillnode(t->node, node, &key, &values[i], name->hash);
   }
   return t;
 }
@@ -3960,7 +4000,10 @@ static void __attribute__((noinline)) growpart (
       else setpartarray(block, slot, item);
     }
     else {
-      int inserted = insertkey(NULL, growth->nodes, index, cast(TValue *, item));
+      int inserted = i == size
+        ? insertkey(NULL, growth->nodes, key, value)
+        : reinsertkey(growth->nodes, index, cast(TValue *, item),
+                      part->nodes, part->nodes + i);
       if (slot != 0 && slot < firsthashindex) firsthashindex = slot;
       if (slot > lasthashindex) lasthashindex = slot;
       lua_assert(inserted);
@@ -4188,7 +4231,8 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     setnodevalue(L, node, value);
   }
   else {
-    if (!insertat(L, nodes, key, value, position)) {
+    if (!insertat(L, nodes, key, value, position,
+                  ttisshrstring(key) ? tsvalue(key)->hash : 0)) {
       if (needed != NULL) *needed = partsize(table, part, key, value);
       if (growth == NULL || growth->size.page != 0 || growth->size.array != needed->array ||
           growth->size.previous != needed->previous ||
@@ -5567,7 +5611,7 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
         !luaH_absentmethod(L, table->metatable, TM_NEWINDEX)) return 0;
     if (isabstkey(slot)) {
       if (ttisnil(value)) return 1;
-      if (!insertat(L, table->node, key, value, position)) return 0;
+      if (!insertat(L, table->node, key, value, position, name->hash)) return 0;
       return PRIVATE_NEW_NAME;
     }
     /* Replacing a value leaves its key in place. Deletion removes both. */
@@ -5666,7 +5710,8 @@ static int firstnativekey (Table *t, const TValue *key, TValue *value) {
     /* A native store supplies only integer and short string keys. */
     unsigned slot = ttisinteger(key) ? hashint(2, ivalue(key), 0)
                                      : lmod(tsvalue(key)->hash, 2);
-    fillnode(nodes + slot, key, value);
+    fillnode(nodes, nodes + slot, key, value,
+             ttisshrstring(key) ? tsvalue(key)->hash : 0);
     __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
   }
   __atomic_store_n(&t->sequence, LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);

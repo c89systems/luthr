@@ -479,7 +479,13 @@ initial slots without an array resize, it reserves at least eight slots.
 
 During flat hash growth, only integer keys need to be checked against
 the resized array. Other live entries move directly into the new hash,
-using the ordinary collision rules. Interned strings carry their hash.
+using the ordinary collision rules. The first node stores the capacity
+and backing flags. Other nodes use the same two bytes to retain the low
+16 hash bits of an interned string key. When relocating an entry or
+resizing a flat hash or an individual partition, these bits identify the
+key's main position in a destination with up to 65,536 slots. A key in
+the first node or a larger destination requires the full hash from the
+string. Lookups and partition selection still use the full hash.
 
 A managed task inserting a new interned key into a private table checks
 the receiver's nursery state once for the key and value. Retaining the
