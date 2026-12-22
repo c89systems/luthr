@@ -931,6 +931,24 @@ stack space and cannot run as replayable metamethods. If executable
 memory is unavailable the VM interprets the original bytecode on every
 target.
 
+### Computed fields in table construction loops
+
+The native compiler can combine table construction with guarded integer
+comparisons, floor division, bitwise operations and immediate shifts in
+numeric `for` loops. These loops can have forward branches, contain no
+explicit calls and span at most 64 bytecode words. A negative shift count
+reverses the direction. Counts of magnitude 64 or greater produce zero.
+An operand that fails an integer guard resumes at the original operation
+so the VM can apply conversions or invoke a metamethod.
+
+When fields need further computation after `NEWTABLE`, a managed task
+can allocate an empty compact record from its current nursery page. The
+task retains the layout and roots the record in its Lua register before
+computing the fields. Each store still checks its receiver and runs the
+usual write barriers. A known shared destination, a page refill or a
+missing layout root takes the regular allocation path. No page reservation
+survives a polling point.
+
 ### Shared reads in loops
 
 Read-only numeric `for` loops can combine field, short string and array

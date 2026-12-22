@@ -274,6 +274,15 @@ static void blocksave (Emitter *e, unsigned reg) {
 static void integerstep (Emitter *e, const Proto *p, Instruction ins,
                          OpCode op, int checked, const lu_byte *regs) {
   if (op == OP_ADDI) addimmediate(e, 10, GETARG_sC(ins));
+  else if (op == OP_SHRI) {
+    int shift = GETARG_sC(ins);
+    if (shift <= -64 || shift >= 64) immediate(e, 10, 0);
+    else {
+      /* UBFM encodes both LSR and (for negative counts) LSL. */
+      unsigned last = shift < 0 ? cast_uint(63 + shift) : 63;
+      emit(e, 0xd340014a | ((cast_uint(shift) & 63) << 16) | (last << 10));
+    }
+  }
   else {
     unsigned c = GETARG_C(ins);
     if (op == OP_ADDK || op == OP_SUBK || op == OP_MULK || op == OP_IDIVK || op == OP_MODK ||

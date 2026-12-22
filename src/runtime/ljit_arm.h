@@ -124,6 +124,22 @@ static int stringlength (TValue *dst, const TValue *value) {
   return 1;
 }
 
+static void integerbranch (Emitter *e, const Instruction *body, unsigned pc) {
+  Instruction ins = body[pc];
+  OpCode op = GET_OPCODE(ins);
+  unsigned a = GETARG_A(ins), condition;
+  guardtag(e, a, LUA_VNUMINT);
+  if (op == OP_EQI)
+    condition = immediatecompare(e, a, GETARG_sB(ins), op);
+  else {
+    guardtag(e, GETARG_B(ins), LUA_VNUMINT);
+    condition = readcompare(e, a, GETARG_B(ins), op);
+  }
+  charge(e);
+  branch(e, GETARG_k(ins) ? condition : condition ^ 1,
+         cast_uint(cast_int(pc) + 2 + GETARG_sJ(body[pc + 1])));
+}
+
 /* Lower the common nonparking operations. A failed operation exits
 ** before its charge. Branches charge themselves and consume their JMP. */
 static int basic (Emitter *e, const Proto *p, const Instruction *body,
@@ -159,10 +175,16 @@ static int basic (Emitter *e, const Proto *p, const Instruction *body,
       arithmetic(e, p, body + pc, 1);
       ++*at;
       break;
+    case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
+    case OP_BANDK: case OP_BORK: case OP_BXORK: case OP_SHRI:
     case OP_IDIVK: case OP_MODK:
       integerarithmetic(e, p, body + pc, 1, 0);
       ++*at;
       break;
+    case OP_EQI: case OP_LT: case OP_LE:
+      integerbranch(e, body, pc);
+      ++*at;
+      return 1;
     case OP_EQ: case OP_EQK: case OP_TEST: case OP_TESTSET:
       conditional(e, p, body, pc);
       ++*at;

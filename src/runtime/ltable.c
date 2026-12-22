@@ -2229,10 +2229,11 @@ l_sinline Table *tryrecord (lua_State *L, LuaRecordShape keys, int shared,
 static __attribute__((noinline)) int startrecord (
     lua_State *L, StkId dst, LuaRecordShape keys, LuaTableBatch *batch) {
   Table *table;
-  int repeated = batch->retained == keys;
-  if (batch->page) luaC_endtablebatch(L, batch);
-  if (!batch->retained && luaW_iscollector(L)) return 0;
-  table = tryrecord(L, keys, 0, &batch->retained);
+  LuaRecordShape *retained = batch ? &batch->retained : NULL;
+  int repeated = retained && *retained == keys;
+  if (batch && batch->page) luaC_endtablebatch(L, batch);
+  if ((!retained || !*retained) && luaW_iscollector(L)) return 0;
+  table = tryrecord(L, keys, 0, retained);
   if (table == NULL) return 0;
   table->arraydata = luaH_emptyrecordtags();
   if (L->task_owner == NULL) luaC_objbarrier(L, table, luaH_recordobject(keys));
@@ -2246,7 +2247,8 @@ int luaH_tryemptyrecord (lua_State *L, StkId dst, LuaRecordShape keys,
                          LuaTableBatch *batch) {
   GCObject *object;
   Table *table;
-  if (!batch->page || batch->retained != keys || gethookmask(L) || !gcrunning(G(L)))
+  if (!batch || !batch->page || batch->retained != keys ||
+      gethookmask(L) || !gcrunning(G(L)))
     return startrecord(L, dst, keys, batch);
   if (batch->cursor) {
     LuaAllocBlock *block = batch->cursor;

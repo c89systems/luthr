@@ -152,7 +152,8 @@ static int bitop (OpCode op) {
 }
 
 static int arithmetic (OpCode op) {
-  return op == OP_ADDI || op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+  return op == OP_ADDI || op == OP_SHRI ||
+         op == OP_ADD || op == OP_SUB || op == OP_MUL ||
          op == OP_ADDK || op == OP_SUBK || op == OP_MULK ||
          op == OP_MODK || op == OP_IDIVK || op == OP_IDIV || bitop(op) ||
          op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
@@ -306,6 +307,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   int span, start, pc, control, resultcall = -1, receiver = -1;
   unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
   unsigned storage = 0, indexed = 0, extended = 0, readonly = 1;
+  int constructs = 0, shifts = 0;
   int skipto = -1;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
@@ -471,6 +473,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           return -1;
         break;
       case OP_NEWTABLE:
+        constructs = 1;
         readonly = 0;
         stackonly = 0;
         if (p->dispatch[pc].opcode != OP_NEWTABLE ||
@@ -492,9 +495,10 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         int c;
         if (!arithmetic(op) || GETARG_B(ins) >= p->maxstacksize || pc + 1 >= end)
           return -1;
+        shifts |= op == OP_SHRI;
         extended |= op == OP_IDIV || bitop(op) ||
                     op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
-        fallback = op == OP_ADDI ? OP_MMBINI :
+        fallback = (op == OP_ADDI || op == OP_SHRI) ? OP_MMBINI :
                    (op == OP_ADD || op == OP_SUB || op == OP_MUL ||
                     op == OP_IDIV || bitop(op)) ? OP_MMBIN : OP_MMBINK;
         if (GET_OPCODE(p->code[pc + 1]) != fallback) return -1;
@@ -519,9 +523,17 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     if (flow[pc] == TARGET) return -1;
     targets |= flow[pc] & TARGET;
   }
-  if (extended) {
-    if (!readonly || receiver >= 0 || !(fields || indexed)) return -1;
-    if (flags != NULL) *flags = LUA_LOOP_READ;
+  if (extended || shifts) {
+    unsigned kind;
+    /* Constructors need the ordinary parking loop. A read scan cannot
+    ** allocate or resume after a store, and has no immediate shifts. */
+    if (readonly && !shifts && (fields || indexed) && receiver < 0)
+      kind = LUA_LOOP_READ;
+    else if (NATIVE_CODE && constructs && !calls && receiver < 0 &&
+             span <= LUA_LOOP_MAX_WORDS)
+      kind = 0;
+    else return -1;
+    if (flags != NULL) *flags = kind;
     if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
     return start;
   }

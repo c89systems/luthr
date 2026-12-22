@@ -1213,7 +1213,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         call(&e, cast(uintptr_t, getself), 1);
         break;
       case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK: {
-        if (e.scan && op != OP_EQK) {
+        if (op != OP_EQK && (e.scan || op != OP_EQ)) {
           unsigned condition = tracecondition(op);
           comparetag(&e, a, LUA_VNUMINT);
           exitif(&e, NOT_EQUAL);
@@ -1381,6 +1381,21 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         loadbase(&e);
         pc++;  /* the helper consumes EXTRAARG */
         continue;
+      }
+      case OP_SHRI: {
+        int shift = GETARG_sC(ins);
+        comparetag(&e, b, LUA_VNUMINT);
+        exitif(&e, NOT_EQUAL);
+        if (shift <= -64 || shift >= 64) emit(&e, 0x31, 0xc0);
+        else {
+          loadvalue(&e, b);
+          if (shift > 0) emit(&e, 0x48, 0xc1, 0xe8, shift);
+          if (shift < 0) emit(&e, 0x48, 0xc1, 0xe0, -shift);
+        }
+        storevalue(&e, a);
+        storetag(&e, a, LUA_VNUMINT);
+        pc++;
+        break;
       }
       case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
       case OP_BANDK: case OP_BORK: case OP_BXORK:

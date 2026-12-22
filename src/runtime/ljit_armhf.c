@@ -241,8 +241,33 @@ static void blocksave (Emitter *e, unsigned reg) {
   emit(e, 0xec410b10 | reg);  /* vmov dm,r0,r1 */
 }
 
+/* Shift r0:r1, merging the crossing bits before overwriting their source.
+** An encoded LSR #0 shifts by 32, so use MOV for a whole-word transfer. */
+static void shiftpair (Emitter *e, int shift) {
+  unsigned to = shift < 0, from = to ^ 1;
+  unsigned distance = cast_uint(shift < 0 ? -shift : shift);
+  unsigned mode = shift > 0 ? 0x20 : 0;  /* LSR or LSL */
+  if (distance == 0) return;
+  if (distance >= 64) pair(e, 0, 0);
+  else if (distance >= 32) {
+    if (distance == 32) move(e, to, from);
+    else emit(e, 0xe1a00000 | (to << 12) | from | mode | ((distance - 32) << 7));
+    immediate(e, from, 0);
+  }
+  else {
+    emit(e, 0xe1a00000 | (to << 12) | to | mode | (distance << 7));
+    emit(e, 0xe1800000 | (to << 16) | (to << 12) | from |
+            (mode ^ 0x20) | ((32 - distance) << 7));  /* orr */
+    emit(e, 0xe1a00000 | (from << 12) | from | mode | (distance << 7));
+  }
+}
+
 static void integerstep (Emitter *e, const Proto *p, Instruction ins,
                          OpCode op, int checked, const lu_byte *regs) {
+  if (op == OP_SHRI) {
+    shiftpair(e, GETARG_sC(ins));
+    return;
+  }
   if (op == OP_ADDI) pair(e, 2, l_castS2U(GETARG_sC(ins)));
   else {
     unsigned c = GETARG_C(ins);

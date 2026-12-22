@@ -129,26 +129,10 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
         }
         break;
       }
-      case OP_BAND: case OP_BOR: case OP_BXOR: case OP_IDIV:
-      case OP_BANDK: case OP_BORK: case OP_BXORK: case OP_IDIVK:
-        integerarithmetic(&e, p, body + pc, 1, 0);
-        pc++;  /* skip the metamethod instruction */
-        break;
-      case OP_EQ: case OP_EQI: case OP_LT: case OP_LE: {
-        unsigned condition;
-        guardtag(&e, a, LUA_VNUMINT);
-        if (op == OP_EQI)
-          condition = immediatecompare(&e, a, GETARG_sB(ins), op);
-        else {
-          guardtag(&e, GETARG_B(ins), LUA_VNUMINT);
-          condition = readcompare(&e, a, GETARG_B(ins), op);
-        }
-        charge(&e);
+      case OP_EQ:
+        integerbranch(&e, body, pc);
         pc++;
-        branch(&e, GETARG_k(ins) ? condition : condition ^ 1,
-               cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
         continue;
-      }
       case OP_FORLOOP:
         loopedge(&e, a, site->words);
         continue;

@@ -1,4 +1,4 @@
-/* Shared checks for read loops on the x86 and ARM emitters. */
+/* Shared checks for integer loops on the x86 and ARM emitters. */
 static LuaLoopCode scan_code;
 static unsigned scan_finishes;
 
@@ -156,7 +156,59 @@ static void check_scan_arithmetic(lua_State *L, int denied) {
   if (!denied) require(closure->p->loops->allocation);
 }
 
+/* Compare immediate shifts with variable shifts in the interpreter.
+ * Include the register boundary on ARMhf and Lua's zero result at 64. */
+static void check_record_construction(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local function build(t,x,n) "
+                 " for i=1,n do if i%5~=0 then "
+                 "   t[i]={a=x>>1,b=x>>31,c=x>>32,d=x>>33,e=x>>63,f=x>>64,"
+                 "         g=x<<1,h=x<<31,j=x<<32,k=x<<33,l=x<<63,m=x<<65,"
+                 "         mask=(i>>0)&7} "
+                 " end end end "
+                 "local function run() "
+                 " local x,t=-0x1234567887654321,{} "
+                 " build(t,x,512) "
+                 " collectgarbage('collect') "
+                 " for i=1,512 do local r=t[i] "
+                 "  if i%5==0 then assert(r==nil) else "
+                 "   assert(r.mask==i%8) "
+                 "   for key,n in pairs{a=1,b=31,c=32,d=33,e=63,f=64,"
+                 "                      g=-1,h=-31,j=-32,k=-33,l=-63,m=-65} "
+                 "   do assert(r[key]==x>>n) end "
+                 "  end "
+                 " end end "
+                 "return build,run,function() "
+                 " local shifts,writes=0,0 "
+                 " local function count(_,n) shifts=shifts+1 return n end "
+                 " local x=setmetatable({},{__shr=count,__shl=count}) "
+                 " local t=setmetatable({},{__newindex=function(_,i,r) "
+                 "  assert(r.a==1 and r.j==32 and r.mask==i%8) "
+                 "  writes=writes+1 end}) "
+                 " build(t,x,100); assert(shifts==12*80 and writes==80) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  LuaLoopSite *site = closure->p->loops;
+  lua_pushvalue(L, 2);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) {
+    uintptr_t entry = site->entry;
+    require(site->allocation && entry > LUA_LOOP_UNAVAILABLE);
+    scan_code = (LuaLoopCode)entry;
+    scan_finishes = 0;
+    site->entry = (uintptr_t)probe_scan;
+    lua_pushvalue(L, 2);
+    require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    site->entry = entry;
+    require(scan_finishes > 0);
+  } else require(!site->allocation);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
+  check_record_construction(L, denied);
   check_record_scan(L, denied);
   check_collision_scan(L, denied);
   check_index_pair(L, denied);

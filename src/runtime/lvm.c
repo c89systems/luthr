@@ -1600,6 +1600,16 @@ static void __attribute__((noinline)) projecttable (
   L->poll_remaining -= site->projection;
 }
 
+/* Placement only. Ownership and metamethods still follow the store. */
+static int sharedrecordtarget (const LuaRecordSite *site, StkId base) {
+  if (site->operand != NO_REG) {
+    const TValue *receiver = s2v(base + site->operand);
+    return ttistable(receiver) &&
+           (luaA_tableowner(hvalue(receiver)) & LUA_OBJECT_SHARED);
+  }
+  return 0;
+}
+
 /* Allocation can park and relocate registers. Keep this operation out of
 ** both dispatch loops, with the destination recoverable from the saved top. */
 luaAT_entry(static __attribute__((noinline)), void, createtable,
@@ -1621,15 +1631,10 @@ luaAT_entry(static __attribute__((noinline)), void, createtable,
     const LuaRecordSite *site = luaF_recordsite(proto, cast_int(at - proto->code));
     if (site != NULL) {
       keys = site->keys;
-      /* Placement only. Ownership and metamethods still follow the store. */
-      if (site->projection == 0 && site->operand != NO_REG &&
-          L->task_owner != NULL && L->task_nursery == LUA_NURSERY_OPEN &&
-          ci->u.l.captures == 0) {
-        const TValue *receiver = s2v(ci->func.p + 1 + site->operand);
-        if (ttistable(receiver) &&
-            (luaA_tableowner(hvalue(receiver)) & LUA_OBJECT_SHARED))
-          tasklocal = 0;
-      }
+      if (!site->projection && L->task_owner != NULL &&
+          L->task_nursery == LUA_NURSERY_OPEN && ci->u.l.captures == 0 &&
+          sharedrecordtarget(site, ci->func.p + 1))
+        tasklocal = 0;
     }
   }
   L->top.p = ci->func.p + 2 + reg;
@@ -1643,6 +1648,13 @@ luaAT_entry(static __attribute__((noinline)), void, createtable,
   luaX_pollrequests(L);
 }
 
+#if !defined(HARDMEMTESTS)
+static int cantrylooprecord (lua_State *L, CallInfo *ci, unsigned cost) {
+  return L->poll_remaining > cost && L->policy == NULL && !luaTK_hasstops(L) &&
+         !gethookmask(L) && !ci->u.l.trap;
+}
+#endif
+
 /* Allocation has the same saved instruction and stack roots as NEWTABLE.
 ** Return to the interpreter if the operation enabled a hook or a trap. */
 int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
@@ -1651,6 +1663,21 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
   const Instruction *at = frame->entry + offset;
   ci->u.l.rootpc = at;
   ci->u.l.savedpc = at + 2;
+#if !defined(HARDMEMTESTS)
+  /* Fields computed after NEWTABLE still use ordinary guarded stores.
+  ** Reserve only the empty record, with no batch across safepoints. */
+  if (L->task_owner && !ci->u.l.captures && cantrylooprecord(L, ci, 1)) {
+    const Proto *p = frame->closure->p;
+    const LuaRecordSite *site = luaF_recordsite(p, cast_int(at - p->code));
+    StkId dst = frame->base + GETARG_A(*at);
+    if (site && site->keys && !site->projection &&
+        !sharedrecordtarget(site, frame->base) &&
+        luaH_tryemptyrecord(L, dst, site->keys, NULL)) {
+      L->top.p = dst + 1;
+      return 1;
+    }
+  }
+#endif
   createtable(L, ci, at, at[0], at[1]);
   frame->base = ci->func.p + 1;
   return !gethookmask(L) && !ci->u.l.trap;
@@ -1671,9 +1698,7 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
   StkId base = frame->base;
   TValue fields[LUA_RECORD_MAX_FIELDS];
   Table *table;
-  int shared = 0;
-  if (budget <= count + 1 || L->policy != NULL || luaTK_hasstops(L) ||
-      gethookmask(L) || frame->call->u.l.trap || luaW_iscollector(L))
+  if (!cantrylooprecord(L, frame->call, count + 1) || luaW_iscollector(L))
     return 0;
   for (i = 0; i < count; ++i) {
     Instruction ins = body[i + 2];
@@ -1682,12 +1707,8 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
     if (iscollectable(value)) return 0;
     setobj(L, &fields[i], value);
   }
-  if (record->operand != NO_REG) {
-    const TValue *receiver = s2v(base + record->operand);
-    shared = ttistable(receiver) &&
-             (luaA_tableowner(hvalue(receiver)) & LUA_OBJECT_SHARED);
-  }
-  table = luaH_trynewrecord(L, record->keys, fields, shared);
+  table = luaH_trynewrecord(L, record->keys, fields,
+                            sharedrecordtarget(record, base));
   if (table == NULL) return 0;
   sethvalue2s(L, base + reg, table);
   L->top.p = base + reg + 1;
