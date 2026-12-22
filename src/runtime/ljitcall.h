@@ -69,8 +69,8 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
 ** Each receiver still supplies its own tags, version and live value. */
 enum { LUA_SCAN_FIELDS = 4, LUA_SCAN_CAPTURES = 2 };
 
-/* Each slot belongs to a constant key. The hit guard checks the live
-** receiver or upvalue, so repeated uses of that key can share a slot. */
+/* A record field position depends on the shape and name. A captured
+** field also depends on which upvalue supplies the receiver. */
 typedef struct LuaScanKeys {
   unsigned fields[LUA_SCAN_FIELDS];
   unsigned captures[LUA_SCAN_CAPTURES];
@@ -88,6 +88,11 @@ l_sinline unsigned scanslot (unsigned *keys, unsigned limit, unsigned key) {
   return i;
 }
 
+l_sinline unsigned captureslot (LuaScanKeys *keys, Instruction ins) {
+  unsigned key = (cast_uint(GETARG_B(ins)) << SIZE_C) | GETARG_C(ins);
+  return scanslot(keys->captures, LUA_SCAN_CAPTURES, key);
+}
+
 l_sinline int readinlinefield (Table *table, unsigned index, lu_byte kind,
                                uint64_t layout, TValue *value) {
   const Value *cell = luaH_inlinerecordvalues(table) + index;
@@ -101,6 +106,10 @@ l_sinline int readinlinefield (Table *table, unsigned index, lu_byte kind,
   else settt_(value, kind);
   return 1;
 }
+
+/* Keep the general lookup out of the inlined scan probes. */
+LUAI_FUNC int luaJ_scanmiss (lua_State *L, TValue *dst,
+                             const TValue *receiver, const TValue *key);
 
 l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key, LuaRecordBorrow *hint) {
@@ -126,7 +135,7 @@ l_sinline int scanfield (lua_State *L, TValue *dst, const TValue *receiver,
         return 1;
     }
   }
-  return getfield(L, dst, receiver, key);
+  return luaJ_scanmiss(L, dst, receiver, key);
 }
 
 /* The prefix may span many stripes. Keep its full capacity and
@@ -172,7 +181,7 @@ l_sinline int scanshort (lua_State *L, TValue *dst, const TValue *receiver,
       }
     }
   }
-  return getfield(L, dst, receiver, key);
+  return luaJ_scanmiss(L, dst, receiver, key);
 }
 
 /* Keep general integer dispatch out of the two inlined array probes. */
@@ -274,6 +283,9 @@ l_sinline int readborrowedfield (lua_State *L, Table *table,
          luaH_samelayout(table, field->layout);
 }
 
+LUAI_FUNC int luaJ_refreshfield (lua_State *L, UpVal *cell, TValue *dst,
+                                 const TValue *key, LuaCapturedField *cache);
+
 /* A bounded burst retains the captured cell and the table image. The
 ** binding check loads the operand; the value is still read every time.
 ** No raw pointer from this cache crosses an admission change. */
@@ -281,27 +293,14 @@ l_sinline int readboundfield (lua_State *L, LClosure *closure, TValue *dst,
                              unsigned index, const TValue *key,
                              LuaCapturedField *cache) {
   UpVal *cell = luaF_capturecell(closure, index);
-  uint64_t binding = __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE);
-  TString *name = tsvalue(key);
-  TValue value, operand;
-  if (cache->cell == cell && cache->binding == binding &&
+  TValue value;
+  if (cache->cell == cell &&
+      cache->binding == __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) &&
       readborrowedfield(L, cache->table, &cache->field, &value)) {
     setobj(L, dst, &value);
     return 1;
   }
-  if (luaF_localupval(L, cell))
-    return getfield(L, dst, luaF_privateslot(L, cell), key);
-  LuaNamedBorrow field = {0};
-  lu_byte tag;
-  if (!luaF_tryloadshared(cell, &operand) || !ttistable(&operand) ||
-      !luaH_trygetloophash(L, hvalue(&operand), name, &value, &tag, &field) ||
-      luaV_needsindex(tag))
-    return 0;
-  if (field.nodes != NULL && !(binding & LUA_CELL_WRITING) &&
-      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
-    *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
-  setobj(L, dst, &value);
-  return 1;
+  return luaJ_refreshfield(L, cell, dst, key, cache);
 }
 
 l_sinline int scanbinding (lua_State *L, LClosure *closure, TValue *dst,

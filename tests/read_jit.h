@@ -1,11 +1,20 @@
 /* Shared checks for integer loops on the x86 and ARM emitters. */
+#include "lopcodes.h"
+
 static LuaLoopCode scan_code;
-static unsigned scan_finishes;
+static unsigned scan_finishes, scan_runs;
 
 static unsigned probe_scan(LuaLoopFrame *frame) {
+  unsigned words = frame->closure->p->loops->words;
+  unsigned control = GETARG_A(frame->entry[words - 1]);
+  lua_Integer before = ivalue(s2v(frame->base + control));
   unsigned resume = scan_code(frame);
-  if (resume == frame->closure->p->loops->words)
+  if (resume == words)
     scan_finishes++;
+  /* A poll can hand the last iteration to the VM. Two consecutive
+   * back edges prove the constructor ran even with its skip branch. */
+  if (before - ivalue(s2v(frame->base + control)) >= 2)
+    scan_runs++;
   return resume;
 }
 
@@ -197,17 +206,50 @@ static void check_record_construction(lua_State *L, int denied) {
     uintptr_t entry = site->entry;
     require(site->allocation && entry > LUA_LOOP_UNAVAILABLE);
     scan_code = (LuaLoopCode)entry;
-    scan_finishes = 0;
+    scan_runs = 0;
     site->entry = (uintptr_t)probe_scan;
     lua_pushvalue(L, 2);
     require(lua_pcall(L, 0, 0, 0) == LUA_OK);
     site->entry = entry;
-    require(scan_finishes > 0);
+    require(scan_runs > 0);
   } else require(!site->allocation);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
 }
 
+/* Two captures with the same name must observe independent bindings.
+ * A third one exercises the ordinary read after both slots are occupied. */
+static void check_captured_names(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local a,b,c={value=3},{},{value=1}; b.value=5 "
+                 "local function scan(n) "
+                 " local sum=0 "
+                 " for i=1,n do sum=sum+(a.value & 7)+b.value+c.value end "
+                 " return sum end "
+                 "return scan,function() "
+                 " assert(scan(2048)==9*2048) "
+                 " a,b=b,a; b.value=9; c.value=2 "
+                 " assert(scan(2048)==16*2048) "
+                 " local hits=0; a.value=nil "
+                 " setmetatable(a,{__index=function(t,k) "
+                 "   assert(t==a and k=='value'); hits=hits+1 "
+                 "   if hits==1 then b={value=4}; collectgarbage('collect') end "
+                 "   return 10 end}) "
+                 " assert(scan(128)==8*128 and hits==128) "
+                 "end") == LUA_OK);
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  LuaLoopSite *site = closure->p->loops;
+  require(site->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied) require(site->allocation);
+}
+
 static void check_read_scan(lua_State *L, int denied) {
+  check_captured_names(L, denied);
   check_record_construction(L, denied);
   check_record_scan(L, denied);
   check_collision_scan(L, denied);

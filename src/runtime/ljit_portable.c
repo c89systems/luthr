@@ -12,6 +12,33 @@
 #include "lmem.h"
 #include "ltask.h"
 
+__attribute__((noinline)) int luaJ_scanmiss (lua_State *L, TValue *dst,
+                                            const TValue *receiver,
+                                            const TValue *key) {
+  return getfield(L, dst, receiver, key);
+}
+
+/* Keep binding resolution and the full lookup off the cache-hit path. */
+int luaJ_refreshfield (lua_State *L, UpVal *cell, TValue *dst,
+                       const TValue *key, LuaCapturedField *cache) {
+  TValue value, operand;
+  LuaNamedBorrow field = {0};
+  uint64_t binding;
+  lu_byte tag;
+  if (luaF_localupval(L, cell))
+    return getfield(L, dst, luaF_privateslot(L, cell), key);
+  binding = __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE);
+  if (!luaF_tryloadshared(cell, &operand) || !ttistable(&operand) ||
+      !luaH_trygetloophash(L, hvalue(&operand), tsvalue(key), &value, &tag, &field) ||
+      luaV_needsindex(tag))
+    return 0;
+  if (field.nodes != NULL && !(binding & LUA_CELL_WRITING) &&
+      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
+    *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
+  setobj(L, dst, &value);
+  return 1;
+}
+
 /* Both reads run under one iteration reservation. Publish the key before
 ** reading the second receiver, which can alias that register. Return the
 ** number of completed instructions so a guard never replays the first.
@@ -321,7 +348,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   if (!readcapture(L, closure, RA, GETARG_B(ins))) goto leave;
   NEXT(1);
  tabup: {
-  unsigned site = scanslot(keys.captures, LUA_SCAN_CAPTURES, GETARG_C(ins));
+  unsigned site = captureslot(&keys, ins);
   if (site < LUA_SCAN_CAPTURES) {
     if (!scanbinding(L, closure, RA, ins, &hints.captures[site])) goto leave;
   }

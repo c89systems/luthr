@@ -1010,10 +1010,14 @@ arithmetic and metamethod dispatch.
 
 While a read loop holds uninterrupted access to storage, it can reuse up
 to four record field positions, two named field positions in captured
-tables and one dense integer array prefix. The executor assigns field
-hints by constant key, so repeated reads of the same name can use the
-same slot. Additional names use ordinary lookups. A captured field hit
-requires the same upvalue cell and binding version. A flat hash hint
+tables and one dense integer array prefix. Record hints use the constant
+field name. Captured field hints use both the upvalue index and the
+constant name, so two tables can use the same name independently.
+A loop can qualify even when every table read comes from a capture.
+Additional fields use ordinary lookups. Each captured field hit requires
+the same upvalue cell and binding version. On a miss, the executor
+resolves the current receiver and saves a new hint only if the binding
+stays stable across the lookup. A flat hash hint
 identifies a node and checks the layout before and after reading it.
 An inline record hint identifies the field index and storage kind.
 The reader reloads the payload and validates the layout before using it.

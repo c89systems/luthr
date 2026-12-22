@@ -77,7 +77,7 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       blockend = pc + 2 * readblock(&e, p, body, pc);
     switch (op) {
       case OP_GETTABUP: {
-        unsigned hint = scanslot(keys.captures, LUA_SCAN_CAPTURES, GETARG_C(ins));
+        unsigned hint = captureslot(&keys, ins);
         if (hint < LUA_SCAN_CAPTURES) {
           readhint(&e, offsetof(LuaScanCache, captures) +
                        hint * sizeof(LuaCapturedField));

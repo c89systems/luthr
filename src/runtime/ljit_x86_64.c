@@ -1331,7 +1331,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       }
       case OP_GETTABUP:
         readtable(&e, p, op, a, b, c, e.scan
-                  ? scanslot(keys.captures, LUA_SCAN_CAPTURES, c)
+                  ? captureslot(&keys, ins)
                   : capture_site++);
         break;
       case OP_GETUPVAL: case OP_GETI:

@@ -543,7 +543,7 @@ l_sinline int luaH_readflatnode (const Node *node, TString *key, TValue *v) {
 ** observes a newer layout also observes its preceding reservation.
 ** Return a one-based slot on a hit and zero for ordinary dispatch.
 ** Indexing can also return -1 for a validated miss without a metatable. */
-l_sinline LUA_ARM_INLINE int luaH_scanflatshort (
+l_sinline __attribute__((always_inline)) int luaH_scanflatshort (
     Table *table, const Node *nodes, TString *key, uint64_t layout,
     TValue *value, int indexing) {
   unsigned size = twoto(nodes->u.lsize);

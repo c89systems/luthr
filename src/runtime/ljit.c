@@ -306,7 +306,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   Instruction branch = p->code[end];
   int span, start, pc, control, resultcall = -1, receiver = -1;
   unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
-  unsigned storage = 0, indexed = 0, extended = 0, readonly = 1;
+  unsigned storage = 0, extended = 0, readonly = 1;
   int constructs = 0, shifts = 0;
   int skipto = -1;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
@@ -395,7 +395,6 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
         break;
       case OP_GETFIELD: case OP_GETI: case OP_GETTABLE:
         fields |= op == OP_GETFIELD;
-        indexed |= op != OP_GETFIELD;
         storage = 1;
         stackonly &= op == OP_GETFIELD;
         if (GETARG_B(ins) >= p->maxstacksize ||
@@ -527,7 +526,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     unsigned kind;
     /* Constructors need the ordinary parking loop. A read scan cannot
     ** allocate or resume after a store, and has no immediate shifts. */
-    if (readonly && !shifts && (fields || indexed) && receiver < 0)
+    if (readonly && !shifts && storage && receiver < 0)
       kind = LUA_LOOP_READ;
     else if (NATIVE_CODE && constructs && !calls && receiver < 0 &&
              span <= LUA_LOOP_MAX_WORDS)
