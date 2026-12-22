@@ -142,7 +142,7 @@ static void opcodepc (Emitter *e, unsigned offset) {
 }
 
 static void checkbudget (Emitter *e, unsigned instructions) {
-  _Static_assert(LUA_LOOP_MAX_WORDS <= INT8_MAX, "loop budget fits an immediate");
+  _Static_assert(LUA_READ_MAX_WORDS <= INT8_MAX, "loop budget fits an immediate");
   emit(e, 0x41, 0x83, 0xff, instructions);  /* cmp r15d, work */
   exitif(e, BE);
 }
@@ -316,9 +316,7 @@ static int tryloopupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
 /* This form returns no values and cannot allocate or run user code. A
 ** miss resumes the untranslated CALL with the original operands. */
 static int tryloopassert (lua_State *L, StkId func) {
-  if (!checktag(s2v(func), LUA_VBCF) ||
-      bcfindex(s2v(func)) != LUA_LEAF_ASSERT || l_isfalse(s2v(func + 1)) ||
-      gethookmask(L) || L->ci->u.l.captures != 0 ||
+  if (!checkedassert(func) || gethookmask(L) || L->ci->u.l.captures != 0 ||
       L->policy != NULL || luaTK_hasstops(L))
     return 0;
   L->top.p = func;
@@ -1109,8 +1107,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   const Instruction *body = p->code + site->pc;
   unsigned pc, last = site->words - 1, control = GETARG_A(body[last]);
   unsigned char *loop;
-  unsigned char *positions[LUA_LOOP_MAX_WORDS] = {NULL};
-  NativeJump jumps[LUA_LOOP_MAX_WORDS];
+  unsigned char *positions[LUA_READ_MAX_WORDS] = {NULL};
+  NativeJump jumps[LUA_READ_MAX_WORDS];
   unsigned njumps = 0, array_site = 0, capture_site = 0, field_site = 0;
   int array_writes = 0, can_park = 0, keepcontrol = 1;
   _Static_assert(sizeof(lua_Integer) == 8 && sizeof(lua_Number) == 8,
@@ -1196,17 +1194,25 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         immediate(&e, 1, cast(uintptr_t, &p->k[c]));
         call(&e, cast(uintptr_t, getself), 1);
         break;
-      case OP_LT: case OP_LE: case OP_EQ: case OP_EQK: {
+      case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK: {
         if (e.scan && op != OP_EQK) {
           unsigned condition = tracecondition(op);
           comparetag(&e, a, LUA_VNUMINT);
           exitif(&e, NOT_EQUAL);
-          comparetag(&e, b, LUA_VNUMINT);
-          exitif(&e, NOT_EQUAL);
+          if (op != OP_EQI) {
+            comparetag(&e, b, LUA_VNUMINT);
+            exitif(&e, NOT_EQUAL);
+          }
           charge(&e);
           loadvalue(&e, a);
-          emit(&e, 0x49, 0x3b, 0x85);  /* cmp rax, [r13 + payload b] */
-          word(&e, slot(b));
+          if (op == OP_EQI) {
+            emit(&e, 0x48, 0x3d);  /* cmp rax, sign-extended immediate */
+            word(&e, cast_uint(GETARG_sB(ins)));
+          }
+          else {
+            emit(&e, 0x49, 0x3b, 0x85);  /* cmp rax, [r13 + payload b] */
+            word(&e, slot(b));
+          }
           ++pc;
           jumps[njumps++] = (NativeJump){
             branch(&e, GETARG_k(ins) ? condition : condition ^ 1),
@@ -1246,7 +1252,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
         uintptr_t publish;
-        if (e.scan) {
+        if (e.scan && (b != 2 || c != 1)) {
           exitif(&e, 0);
           continue;
         }

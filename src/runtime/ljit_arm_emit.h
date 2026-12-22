@@ -1,7 +1,7 @@
 /* Fixed-width ARM instruction buffer and branch fixups. See lua.h. */
 enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, GE = 10, LT = 11,
        GT = 12, LE = 13, ALWAYS = 14 };
-enum { EXIT_LABEL = LUA_LOOP_MAX_WORDS };
+enum { EXIT_LABEL = LUA_READ_MAX_WORDS };
 
 typedef struct Branch {
   unsigned position;
@@ -11,7 +11,7 @@ typedef struct Branch {
 typedef struct Emitter {
   unsigned char *code;
   unsigned capacity, count, nbranches;
-  unsigned labels[LUA_LOOP_MAX_WORDS + 1];
+  unsigned labels[EXIT_LABEL + 1];
   Branch branches[4 * LUA_LOOP_MAX_WORDS];
   int failed;
 } Emitter;

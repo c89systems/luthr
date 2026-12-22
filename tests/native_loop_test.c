@@ -2953,6 +2953,7 @@ static void check_native_capture_race(lua_State *L, int joining) {
   lua_settop(L, 0);
 }
 
+#include "read_jit.h"
 #include "recursive_jit.h"
 
 int main(int argc, char **argv) {
@@ -3058,6 +3059,7 @@ int main(int argc, char **argv) {
     check_integer_trace(L);
     check_closure_loop(L);
     check_recursive(L, deny_execute);
+    check_read_scan(L, deny_execute);
   }
   lua_close(L);
   return 0;

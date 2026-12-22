@@ -37,7 +37,9 @@ LUAI_FUNC unsigned luaJ_runrecursive (uintptr_t code, lua_State *L,
                                       StkId base, LClosure *closure);
 
 enum { LUA_LOOP_COLD, LUA_LOOP_BUILDING, LUA_LOOP_UNAVAILABLE };
-enum { LUA_LOOP_MAX_WORDS = 64 };
+/* Read loops never claim storage by PC. Their poll reservation fits a
+** positive signed byte, while other loops retain a 64-bit claim mask. */
+enum { LUA_LOOP_MAX_WORDS = 64, LUA_READ_MAX_WORDS = 127 };
 enum { LUA_NATIVE_CALL_WORDS = 32 };
 enum { LUA_CALL_STORAGE_CLAIM = 4 };  /* compiled entry already retains layouts */
 enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
@@ -129,7 +131,9 @@ LUAI_FUNC int luaJ_calltrace (lua_State *, LClosure *, LuaCallTrace *,
                              StkId, TValue *, unsigned *);
 #endif
 
+#if LUA_PORTABLE_INTEGER_LOOPS
 LUAI_FUNC unsigned luaJ_readloop (LuaLoopFrame *);
+#endif
 #if LUA_PORTABLE_NUMERIC_LOOPS
 LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
                                           unsigned);

@@ -233,6 +233,7 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
 #endif
 #endif
 
+#if LUA_PORTABLE_INTEGER_LOOPS
 /* Run a verified, forward-only read body with a single poll reservation per
 ** iteration. All results go directly to the real Lua registers. A failed
 ** guard leaves the current instruction uncharged, so a change of receiver,
@@ -240,6 +241,8 @@ luaAT_entry(, unsigned, luaJ_nativecallloop, (LuaLoopFrame *frame), (frame)) {
 unsigned luaJ_readloop (LuaLoopFrame *frame) {
   static const void *const handlers[NUM_OPCODES] = {
     [OP_MOVE] = &&move, [OP_LOADI] = &&loadi, [OP_LOADK] = &&loadk,
+    [OP_LOADTRUE] = &&loadtrue, [OP_LOADFALSE] = &&loadfalse,
+    [OP_LFALSESKIP] = &&falseskip, [OP_CALL] = &&assertion,
     [OP_GETUPVAL] = &&capture, [OP_GETTABUP] = &&tabup, [OP_GETFIELD] = &&field,
     [OP_GETTABLE] = &&indexed, [OP_GETI] = &&indexed,
     [OP_ADD] = &&add, [OP_SUB] = &&sub, [OP_MUL] = &&mul,
@@ -247,6 +250,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
     [OP_MULK] = &&mulk, [OP_BAND] = &&band, [OP_BANDK] = &&bandk,
     [OP_BOR] = &&bor, [OP_BORK] = &&bork, [OP_BXOR] = &&bxor,
     [OP_BXORK] = &&bxork, [OP_IDIV] = &&idiv, [OP_IDIVK] = &&idivk,
+    [OP_MODK] = &&modk, [OP_EQI] = &&eqi, [OP_TEST] = &&test,
     [OP_LT] = &&lt, [OP_LE] = &&le, [OP_EQ] = &&eq,
     [OP_JMP] = &&jump, [OP_FORLOOP] = &&backedge
   };
@@ -287,6 +291,19 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   NEXT(1);
  loadk:
   setobj(L, RA, p->k + GETARG_Bx(ins));
+  NEXT(1);
+ loadtrue:
+  setbtvalue(RA);
+  NEXT(1);
+ loadfalse:
+  setbfvalue(RA);
+  NEXT(1);
+ falseskip:
+  setbfvalue(RA);
+  NEXT(2);
+ assertion:
+  if (GETARG_B(ins) != 2 || GETARG_C(ins) != 1 || gethookmask(L) ||
+      !checkedassert(base + GETARG_A(ins))) goto leave;
   NEXT(1);
  capture:
   if (!readcapture(L, closure, RA, GETARG_B(ins))) goto leave;
@@ -330,6 +347,10 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   INTEGER(bxor,^,RC);
   INTEGER(bxork,^,KC);
 #undef INTEGER
+ modk:
+  if (!ttisinteger(RB)) goto leave;
+  setivalue(RA, luaV_mod(L, ivalue(RB), ivalue(KC)));
+  NEXT(2);
  idivk:
   divisor = KC;
   goto divide;
@@ -349,6 +370,12 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   COMPARE(le,<=);
   COMPARE(eq,==);
 #undef COMPARE
+ eqi:
+  if (!ttisinteger(RA)) goto leave;
+  condition = ivalue(RA) == GETARG_sB(ins);
+  goto conditional;
+ test:
+  condition = !l_isfalse(RA);
  conditional:
   if (condition == GETARG_k(ins)) NEXT(2 + GETARG_sJ(pc[1]));
   NEXT(2);
@@ -374,6 +401,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
 #undef NEXT
 #undef READ_DISPATCH
 }
+#endif
 
 enum { PORTABLE_REGISTERS = 32, PORTABLE_LOOP_OPS = 8, PORTABLE_LOOP_BATCH = 128 };
 _Static_assert(PORTABLE_LOOP_OPS <= LUA_MINSTACK,

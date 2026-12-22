@@ -2,6 +2,7 @@
 #ifndef ljitcall_h
 #define ljitcall_h
 
+#include "lbuiltin.h"
 #include "lexec.h"
 #include "lfunc.h"
 #include "lopcodes.h"
@@ -34,6 +35,13 @@ l_sinline unsigned captureaddwords (const Proto *p, unsigned pc, int registers) 
   else if (GET_OPCODE(add) != OP_ADDI && !(registers && GET_OPCODE(add) == OP_ADD))
     return 0;
   return words;
+}
+
+/* A no-result assertion can stay in a nonparking loop only when the
+** live callee is the builtin and the single argument passes. */
+l_sinline int checkedassert (StkId func) {
+  return checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_ASSERT &&
+         !l_isfalse(s2v(func + 1));
 }
 
 /* Keep the complete capture and lookup chain inline in the bounded
@@ -118,6 +126,7 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
   TValue result;
   lu_byte tag;
   lua_Integer index;
+  if (ttisshrstring(key)) return getfield(L, dst, receiver, key);
   if (!ttistable(receiver) || !ttisinteger(key)) return 0;
   table = hvalue(receiver);
   index = ivalue(key);
@@ -130,9 +139,16 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
       if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
         goto slow;
       layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-      if ((layout & (1 | LUA_TABLE_INTEGER_ARRAY)) != LUA_TABLE_INTEGER_ARRAY)
-        goto slow;
+      if (layout & 1) goto slow;
       array = luaH_readarray(table);
+      if (!(layout & LUA_TABLE_INTEGER_ARRAY)) {
+        if (array && luaH_probeindex(G(L), array, layout, index, &result) &&
+            luaH_samelayout(table, layout)) {
+          setobj(L, dst, &result);
+          return 1;
+        }
+        goto slow;
+      }
       size = luaH_arraycapacity(array);
       if (!size || !luaH_samelayout(table, layout)) goto slow;
       *hint = (LuaScanArray){table, arrayval(array, 0), layout, size};

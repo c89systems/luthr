@@ -329,6 +329,7 @@ static void boundaries(lua_State *L) {
   }
 }
 
+#include "read_jit.h"
 #include "recursive_jit.h"
 
 int main(int argc, char **argv) {
@@ -373,6 +374,7 @@ int main(int argc, char **argv) {
     checkcase(L, &cases[i], timed, denied);
   boundaries(L);
   check_recursive(L, denied);
+  check_read_scan(L, denied);
   lua_close(L);
   return 0;
 }

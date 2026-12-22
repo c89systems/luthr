@@ -124,11 +124,6 @@ static int stringlength (TValue *dst, const TValue *value) {
   return 1;
 }
 
-static int checkedassert (StkId func) {
-  return checktag(s2v(func), LUA_VBCF) && bcfindex(s2v(func)) == LUA_LEAF_ASSERT &&
-         !l_isfalse(s2v(func + 1));
-}
-
 /* Lower the common nonparking operations. A failed operation exits
 ** before its charge. Branches charge themselves and consume their JMP. */
 static int basic (Emitter *e, const Proto *p, const Instruction *body,
@@ -765,8 +760,8 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   _Static_assert(sizeof(((CallInfo *)0)->u.l.captures) == 8,
                  "capture mask loads a doubleword");
-  if (site->words > LUA_LOOP_MAX_WORDS) return 0;
   if (site->flags == LUA_LOOP_READ) return emitread(p, site, code, capacity);
+  if (site->words > LUA_LOOP_MAX_WORDS) return 0;
   BorrowPlan plan = borrowplan(p->code + site->pc, site->words);
   loopframe(&e, plan.bytes);
   if (plan.bytes) {

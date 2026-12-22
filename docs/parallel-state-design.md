@@ -923,17 +923,26 @@ target.
 
 ### Shared reads in loops
 
-Read-only numeric `for` loops can combine field and array lookups with
-integer comparisons, bitwise operations and floor division. The emitters
-and the portable executor reserve enough polling budget for
+Read-only numeric `for` loops can combine field, short string and array
+lookups with integer comparisons, bitwise operations, remainder and floor
+division. A read loop can span up to 127 bytecode words, including the
+back edge. Its forward branches must land on instruction boundaries.
+Loops that can claim storage for writes retain the 64-word limit.
+
+The emitters and the portable executor reserve enough polling budget for
 one iteration and charge the instructions actually executed. They read
 the current binding and table contents at each lookup. Compact records
 validate their layout after sampling the field. Dense integer arrays
 validate the layout before loading the cell and reject frozen cells.
+For ordinary shared arrays the reader samples the live tag and payload
+and checks the layout before updating the destination.
 Another task can replace a published table or update it in place. There
 is no implicit freeze or atomic snapshot across separate Lua operations.
-A call, metamethod or failed guard resumes ordinary execution at the
-unexecuted instruction with prior results in the Lua stack.
+A one-argument `assert` with no requested results can stay in the loop
+when the live callee is the builtin and the argument is truthy. A failed
+assertion, a replacement function or another call resumes at the original
+call with its operands intact. A metamethod or failed lookup guard likewise
+returns to the VM at the unexecuted instruction.
 
 While a read loop holds uninterrupted access to storage, it can reuse up
 to four field positions and one dense integer array prefix. These hints

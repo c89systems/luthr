@@ -21,7 +21,7 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;
   unsigned fields = 0, pc;
-  if (site->flags != LUA_LOOP_READ || site->words > LUA_LOOP_MAX_WORDS)
+  if (site->flags != LUA_LOOP_READ || site->words > LUA_READ_MAX_WORDS)
     return 0;
   readframe(&e);  /* r0/x0 = frame, r1/x1 = stack-local cache */
   immediate(&e, EXIT_PC, 0);
@@ -62,12 +62,16 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
         integerarithmetic(&e, p, body + pc, 1, 0);
         pc++;  /* skip the metamethod instruction */
         break;
-      case OP_EQ: case OP_LT: case OP_LE: {
+      case OP_EQ: case OP_EQI: case OP_LT: case OP_LE: {
         unsigned condition;
         guardtag(&e, a, LUA_VNUMINT);
-        guardtag(&e, GETARG_B(ins), LUA_VNUMINT);
+        if (op == OP_EQI)
+          condition = immediatecompare(&e, a, GETARG_sB(ins), op);
+        else {
+          guardtag(&e, GETARG_B(ins), LUA_VNUMINT);
+          condition = readcompare(&e, a, GETARG_B(ins), op);
+        }
         charge(&e);
-        condition = readcompare(&e, a, GETARG_B(ins), op);
         pc++;
         branch(&e, GETARG_k(ins) ? condition : condition ^ 1,
                cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
@@ -77,9 +81,14 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
         loopedge(&e, a, site->words);
         continue;
       case OP_CALL:
-        /* A cold edge may call out. Drop all hints before the call. */
-        branch(&e, ALWAYS, EXIT_LABEL);
-        continue;
+        if (GETARG_B(ins) != 2 || GETARG_C(ins) != 1) {
+          branch(&e, ALWAYS, EXIT_LABEL);
+          continue;
+        }
+        checkhooks(&e);
+        addoffset(&e, 0, BASE, slot(a));
+        readcall(&e, cast(uintptr_t, checkedassert));
+        break;
       default:
         if (!basic(&e, p, body, &pc)) return 0;
         continue;

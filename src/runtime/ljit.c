@@ -309,7 +309,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
   int skipto = -1;
   unsigned loopdispatch = LUA_NATIVE_LOOP;
   unsigned first;
-  uint64_t entries = 0, targets = 0, openinputs = 0;
+  enum { ENTRY = 1, TARGET = 2 };
+  int targets = 0;
 #if NATIVE_CODE
   if (GET_OPCODE(branch) == OP_JMP && end + 1 < p->sizecode) {
     span = -GETARG_sJ(branch);
@@ -324,7 +325,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #endif
   if (GET_OPCODE(branch) != OP_FORLOOP || end + 1 >= p->sizecode) return -1;
   span = GETARG_Bx(branch);
-  if (span < 2 || span > LUA_LOOP_MAX_WORDS || span > end + 1)
+  if (span < 2 || span > LUA_READ_MAX_WORDS || span > end + 1)
     return -1;
   start = end + 1 - span;
   control = GETARG_A(branch);
@@ -351,23 +352,25 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE &&
       first != LUA_RELOAD_FIELD && first != LUA_RELOAD_KEY)
     return -1;
+  /* A jump cannot enter a paired word or bypass a variable-arity
+  ** argument producer. Keep this check independent of machine word size. */
+  lu_byte flow[LUA_READ_MAX_WORDS] = {0};
   for (pc = start; pc < end; pc++) {
     Instruction ins = p->code[pc];
     OpCode op = GET_OPCODE(ins);
     int a = GETARG_A(ins);
     unsigned dispatch = p->dispatch[pc].opcode;
-    entries |= UINT64_C(1) << (pc - start);
-    if ((op != OP_JMP && a >= p->maxstacksize) ||
+    flow[pc - start] |= ENTRY;
+    if (op >= NUM_OPCODES || (op != OP_JMP && a >= p->maxstacksize) ||
         (dispatch >= NUM_OPCODES && dispatch <= LUA_DISPATCH_BEFORE_PAIRS) ||
-        (op != OP_SETFIELD && op != OP_SETTABLE && op != OP_JMP &&
-         a >= control && a <= control + 2))
+        (testAMode(op) && a >= control && a <= control + 2))
       return -1;
     switch (op) {
       case OP_LOADI: case OP_LOADF: case OP_LOADTRUE: case OP_LOADFALSE:
         break;
       case OP_LFALSESKIP:
         if (pc + 2 > end) return -1;
-        targets |= UINT64_C(1) << (pc + 2 - start);
+        flow[pc + 2 - start] |= TARGET;
         break;
       case OP_LOADK:
         if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
@@ -414,9 +417,8 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
 #if defined(HARDSTACKTESTS)
         return -1;
 #else
-        /* A forward branch may bypass a call. Taking that path through
-        ** the call always returns control to the interpreter. */
-        if (pc >= skipto) readonly = 0;
+        /* A guarded assertion cannot park. Other calls must be on a
+        ** skippable edge and return to the interpreter before invocation. */
         if (a <= control + 2 || a + GETARG_B(ins) > p->maxstacksize ||
             a + GETARG_C(ins) > p->maxstacksize + 1 ||
             GETARG_C(ins) > LUA_MINSTACK + 1)
@@ -427,33 +429,35 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
           producer = p->code[pc - 1];
           if (GET_OPCODE(producer) != OP_CALL || GETARG_C(producer) != 0 ||
               GETARG_A(producer) <= a) return -1;
-          openinputs |= UINT64_C(1) << (pc - start);
+          flow[pc - start] &= TARGET;
         }
         if (GETARG_C(ins) == 0 &&
             (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
              GETARG_B(p->code[pc + 1]) != 0)) return -1;
         calls++;
-        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1)
-          assertions += assertsource(p, callsource(p, start, pc, ins));
+        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1 &&
+            assertsource(p, callsource(p, start, pc, ins)))
+          assertions++;
+        else if (pc >= skipto) readonly = 0;
         if (GETARG_C(ins) != 1) resultcall = pc;
         break;
 #endif
-      case OP_LT: case OP_LE: case OP_EQ: case OP_EQK:
+      case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK:
       case OP_TEST: case OP_TESTSET: case OP_JMP: {
         int target;
-        extended |= op == OP_LT || op == OP_LE;
+        extended |= op == OP_LT || op == OP_LE || op == OP_EQI;
         if (op != OP_JMP) {
           if (((op == OP_EQ || op == OP_TESTSET || op == OP_LT || op == OP_LE) &&
                GETARG_B(ins) >= p->maxstacksize) ||
               (op == OP_EQK && !validconstant(p, GETARG_B(ins), 0)) ||
               ++pc >= end || GET_OPCODE(p->code[pc]) != OP_JMP) return -1;
-          targets |= UINT64_C(1) << (pc + 1 - start);
+          flow[pc + 1 - start] |= TARGET;
           ins = p->code[pc];
         }
         target = pc + 1 + GETARG_sJ(ins);
         if (target <= pc || target > end) return -1;
         if (target > skipto) skipto = target;
-        targets |= UINT64_C(1) << (target - start);
+        flow[target - start] |= TARGET;
         break;
       }
       case OP_SETFIELD:
@@ -510,15 +514,18 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       }
     }
   }
-  entries |= UINT64_C(1) << (end - start);  /* the FORLOOP back edge */
-  if (targets & (~entries | openinputs)) return -1;
+  flow[end - start] |= ENTRY;
+  for (pc = 0; pc < span; pc++) {
+    if (flow[pc] == TARGET) return -1;
+    targets |= flow[pc] & TARGET;
+  }
   if (extended) {
     if (!readonly || receiver >= 0 || !(fields || indexed)) return -1;
     if (flags != NULL) *flags = LUA_LOOP_READ;
     if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
     return start;
   }
-  if (calls != assertions && !stackonly) return -1;
+  if (span > LUA_LOOP_MAX_WORDS || (calls != assertions && !stackonly)) return -1;
   if (receiver >= 0 && !methodcalls(p, start, end)) return -1;
   /* A forwarding loop only benefits from entering compiled code when its
   ** callee is native. Guard the leading move before entering the loop and
