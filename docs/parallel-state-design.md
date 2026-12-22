@@ -1021,13 +1021,16 @@ tables and one dense integer array prefix. Record hints use the constant
 field name. Captured field hints use both the upvalue index and the
 constant name, so two tables can use the same name independently.
 A loop can qualify even when every table read comes from a capture.
-Additional fields use ordinary lookups. Each captured field hit requires
-the same upvalue cell and binding version. On a miss, the executor
-resolves the current receiver and saves a new hint only if the binding
-stays stable across the lookup. A flat hash hint
-identifies a node and checks the layout before and after reading it.
-An inline record hint identifies the field index and storage kind.
-The reader reloads the payload and validates the layout before using it.
+Additional fields use ordinary lookups.
+
+On x86-64, AArch64 and ARMhf, native read loops check the current
+upvalue cell and binding version directly before following a captured
+field hint. For a flat hash table, the loop checks the layout before
+and after reloading the node's tag and payload. For an inline record,
+it reloads the payload at the saved index and validates the layout
+before decoding the value. The checked reader handles misses, deleted
+fields and packed values other than integers. It saves a new hint only
+if the binding stays stable across the lookup.
 Split or separately backed records use the ordinary lookup. During GC
 tracing, reads of collectable values go through the checked reader so
 weak tables and marking barriers still apply.

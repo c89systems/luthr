@@ -658,51 +658,17 @@ unsigned char *borrowedindex (Emitter *e, unsigned site, unsigned table,
   return done;
 }
 
-/* Reuse the version on the same receiver. For another shared record
-** require the same immutable field names and inline tags, and take a
-** fresh version. Both paths validate after loading the live payload. */
-static unsigned char *scanrecord (Emitter *e, unsigned site,
-                                  unsigned receiver, unsigned dst) {
-  unsigned offset = offsetof(LuaScanCache, fields) + site * sizeof(LuaRecordBorrow);
-  unsigned char *misses[8], **miss = misses, *same, *plain, *done;
-  _Static_assert(sizeof(Table) <= 127, "short table displacements");
-  _Static_assert(sizeof(Value) == 8, "eight-byte record payloads");
-  _Static_assert(LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
-                 "packed integer test must reject frozen cells");
-  comparetag(e, receiver, ctb(LUA_VTABLE));
-  exitif(e, NOT_EQUAL);
-  emit(e, 0x4d, 0x8b, 0x95);  /* r10 = receiver */
-  word(e, slot(receiver));
-  emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* r8 = hint */
-  word(e, offset);
-  emit(e, 0x49, 0x8b, 0x50, offsetof(LuaRecordBorrow, layout));
-  emit(e, 0x4d, 0x3b, 0x10);  /* cmp r10, [r8] */
-  same = branch(e, EQUAL);
-  emit(e, 0x49, 0x83, 0x7a, offsetof(Table, sharing), LUA_OBJECT_SHARED);
-  *miss++ = branch(e, NOT_EQUAL);
-  emit(e, 0x49, 0x8b, 0x52, offsetof(Table, sequence));  /* rdx = layout */
-  emit(e, 0xf6, 0xc2, 1 | LUA_TABLE_SPLIT_VALUES);
-  *miss++ = branch(e, NOT_EQUAL);
-  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, node));
-  emit(e, 0xa8, LUA_RECORD_TAG);  /* test al, record (reject an empty hint) */
-  *miss++ = branch(e, EQUAL);
-  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, shape));
-  *miss++ = branch(e, NOT_EQUAL);
-  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, arraydata));
-  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, image));
-  *miss++ = branch(e, NOT_EQUAL);
-  linkbranch(e, same, e->next);
-  emit(e, 0x41, 0x8b, 0x48, offsetof(LuaRecordBorrow, index));
-  emit(e, 0x49, 0x8b, 0x44, 0xca, sizeof(Table));  /* rax = inline payload */
-  emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
-  *miss++ = branch(e, NOT_EQUAL);
-  emit(e, 0x41, 0x0f, 0xb6, 0x48, offsetof(LuaRecordBorrow, kind));
+/* rax holds the sampled payload and cl the tag. A node supplies a
+** regular Lua value. A record can also hold a packed integer. */
+static CODEGEN unsigned char *finishfield (Emitter *e, unsigned dst,
+                                           unsigned guards) {
+  unsigned char *plain, *done;
   emit(e, 0x80, 0xf9, LUA_RECORD_FLOAT);
-  *miss++ = branch(e, EQUAL);
+  exitif(e, EQUAL);
   emit(e, 0x80, 0xf9, LUA_RECORD_PACKED);
   plain = branch(e, NOT_EQUAL);
   emit(e, 0x3c, LUA_VNUMINT);  /* cmp al, integer */
-  *miss++ = branch(e, NOT_EQUAL);
+  exitif(e, NOT_EQUAL);
   /* Undo the 56-bit bias and sign-extend, as in luaH_unpackrecord. */
   emit(e, 0x48, 0x0f, 0xba, 0xf8, 63, 0x48, 0xc1, 0xf8, 8);  /* btc; sar */
   emit(e, 0xb1, LUA_VNUMINT);
@@ -711,13 +677,99 @@ static unsigned char *scanrecord (Emitter *e, unsigned site,
   emit(e, 0x41, 0x88, 0x8d);  /* mov [r13 + tag], cl */
   word(e, tagoffset(dst));
   done = branch(e, 0);
-  for (unsigned char **patch = misses; patch < miss; ++patch)
-    linkbranch(e, *patch, e->next);
+  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
   return done;
 }
 
-static void readtable (Emitter *e, const Proto *p, OpCode op,
-                       unsigned a, unsigned b, unsigned c, unsigned site) {
+/* A scan cannot park or start tracing. Match the live cell and its
+** binding before following the retained table location in r8. */
+static CODEGEN unsigned char *scancapture (Emitter *e, unsigned index,
+                                          unsigned dst) {
+  unsigned guards = e->nexits;
+  unsigned char *record, *validate;
+  _Static_assert(offsetof(UpVal, sequence) < 128 && sizeof(LuaCapturedField) < 128 &&
+                 offsetof(Node, u.value_) == 0 && LUA_TNIL == 0,
+                 "capture displacements and node layout");
+  emit(e, 0x49, 0x8b, 0x84, 0x24);  /* rax = frame->closure */
+  word(e, offsetof(LuaLoopFrame, closure));
+  emit(e, 0x48, 0x8b, 0x80);  /* rax = closure->upvals[index] */
+  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  emit(e, 0x49, 0x39, 0x00);  /* cmp [r8], rax */
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x48, 0x8b, 0x40, offsetof(UpVal, sequence));
+  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaCapturedField, binding));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x4d, 0x8b, 0x50, offsetof(LuaCapturedField, table));
+  emit(e, 0x49, 0x8b, 0x50, offsetof(LuaCapturedField, field.layout));
+  emit(e, 0xf6, 0xc2, LUA_TABLE_SPLIT_VALUES);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x41, 0xf6, 0x40, offsetof(LuaCapturedField, field.nodes), LUA_RECORD_TAG);
+  record = branch(e, NOT_EQUAL);
+  emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x40, offsetof(LuaCapturedField, field.node));
+  emit(e, 0x8a, 0x48, offsetof(Node, u.tt_));
+  emit(e, 0xf6, 0xc1, novariant(255));  /* test cl, Lua type mask */
+  exitif(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x00);  /* mov rax, [rax] */
+  validate = branch(e, 0);
+  linkbranch(e, record, e->next);
+  emit(e, 0x41, 0x0f, 0xb6, 0x48, offsetof(LuaCapturedField, field.record.index));
+  emit(e, 0x49, 0x8b, 0x44, 0xca, sizeof(Table));
+  emit(e, 0x41, 0x8a, 0x48, offsetof(LuaCapturedField, field.record.kind));
+  linkbranch(e, validate, e->next);
+  emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
+  exitif(e, NOT_EQUAL);
+  return finishfield(e, dst, guards);
+}
+
+/* Reuse the version on the same receiver. For another shared record
+** require the same immutable field names and inline tags, and take a
+** fresh version. Both paths validate after loading the live payload. */
+static unsigned char *scanrecord (Emitter *e, unsigned site,
+                                  unsigned receiver, unsigned dst) {
+  unsigned offset = offsetof(LuaScanCache, fields) + site * sizeof(LuaRecordBorrow);
+  unsigned guards;
+  unsigned char *same;
+  _Static_assert(sizeof(Table) <= 127, "short table displacements");
+  _Static_assert(sizeof(Value) == 8, "eight-byte record payloads");
+  _Static_assert(LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
+                 "packed integer test must reject frozen cells");
+  comparetag(e, receiver, ctb(LUA_VTABLE));
+  exitif(e, NOT_EQUAL);
+  guards = e->nexits;
+  emit(e, 0x4d, 0x8b, 0x95);  /* r10 = receiver */
+  word(e, slot(receiver));
+  emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* r8 = hint */
+  word(e, offset);
+  emit(e, 0x49, 0x8b, 0x50, offsetof(LuaRecordBorrow, layout));
+  emit(e, 0x4d, 0x3b, 0x10);  /* cmp r10, [r8] */
+  same = branch(e, EQUAL);
+  emit(e, 0x49, 0x83, 0x7a, offsetof(Table, sharing), LUA_OBJECT_SHARED);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x52, offsetof(Table, sequence));  /* rdx = layout */
+  emit(e, 0xf6, 0xc2, 1 | LUA_TABLE_SPLIT_VALUES);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, node));
+  emit(e, 0xa8, LUA_RECORD_TAG);  /* test al, record (reject an empty hint) */
+  exitif(e, EQUAL);
+  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, shape));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x49, 0x8b, 0x42, offsetof(Table, arraydata));
+  emit(e, 0x49, 0x3b, 0x40, offsetof(LuaRecordBorrow, image));
+  exitif(e, NOT_EQUAL);
+  linkbranch(e, same, e->next);
+  emit(e, 0x41, 0x8b, 0x48, offsetof(LuaRecordBorrow, index));
+  emit(e, 0x49, 0x8b, 0x44, 0xca, sizeof(Table));  /* rax = inline payload */
+  emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x41, 0x0f, 0xb6, 0x48, offsetof(LuaRecordBorrow, kind));
+  return finishfield(e, dst, guards);
+}
+
+static CODEGEN
+void readtable (Emitter *e, const Proto *p, OpCode op,
+                unsigned a, unsigned b, unsigned c, unsigned site) {
   unsigned char *done = op == OP_GETTABLE && (e->table_writes || e->scan)
     ? borrowedindex(e, site, b, c, a, 0, NULL) : NULL;
   if (op == OP_GETFIELD && site < LUA_SCAN_FIELDS)
@@ -727,17 +779,19 @@ static void readtable (Emitter *e, const Proto *p, OpCode op,
       readupval(e, a, b);
       break;
     case OP_GETTABUP:
-      emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
-      argument(e, 6, a);          /* rsi = destination */
-      indexarg(e, 2, b);          /* edx = upvalue number */
-      immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
       if (e->capture_borrows || (e->scan && site < LUA_SCAN_CAPTURES)) {
         emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* lea r8, [rsp + captured field] */
         word(e, e->scan ? offsetof(LuaScanCache, captures) +
                           site * sizeof(LuaCapturedField)
                         : captureborrowoffset(e, site));
-        call(e, cast(uintptr_t, getborrowedtabup), 1);
+        if (e->scan) done = scancapture(e, b, a);
       }
+      emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+      argument(e, 6, a);          /* rsi = destination */
+      indexarg(e, 2, b);          /* edx = upvalue number */
+      immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
+      if (e->capture_borrows || done != NULL)
+        call(e, cast(uintptr_t, getborrowedtabup), 1);
       else call(e, cast(uintptr_t, gettabup), 1);
       break;
     default:

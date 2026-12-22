@@ -527,58 +527,115 @@ static void returnloop (Emitter *e, unsigned bytes) {
   emit(e, 0xd65f03c0);  /* ret */
 }
 
-/* x9 is the shared record, x10 its stack hint and x11 the opening
-** version. Acquire the payload before checking the closing version. */
-static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
-  unsigned misses[8], n = 0, plain, done;
-  guardtag(e, src, ctb(LUA_VTABLE));
-  loadvalue(e, 9, src);
-  addoffset(e, 10, 31, hint * sizeof(LuaRecordBorrow));
-  addoffset(e, 12, 9, offsetof(Table, sharing));
-  loadacquire(e, 12, 12);
-  immediate(e, 13, LUA_OBJECT_SHARED);
-  comparex(e, 12, 13);
-  misses[n++] = jump(e, NE);
-  addoffset(e, 15, 9, offsetof(Table, sequence));
-  loadacquire(e, 11, 15);
-  emit(e, 0xf240057f);  /* tst x11,#3 */
-  misses[n++] = jump(e, NE);
-  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, shape), 8);
-  comparex(e, 12, 31);
-  misses[n++] = jump(e, EQ);
-  addoffset(e, 13, 9, offsetof(Table, node));
-  loadacquire(e, 13, 13);
-  comparex(e, 12, 13);
-  misses[n++] = jump(e, NE);
-  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, image), 8);
-  addoffset(e, 13, 9, offsetof(Table, arraydata));
-  loadacquire(e, 13, 13);
-  comparex(e, 12, 13);
-  misses[n++] = jump(e, NE);
-  memory(e, 0xb9400000, 12, 10, offsetof(LuaRecordBorrow, index), 4);
-  emit(e, 0x8b0c0d2d);  /* add x13,x9,x12,lsl #3 */
-  addoffset(e, 13, 13, sizeof(Table));
-  loadacquire(e, 13, 13);
-  loadacquire(e, 12, 15);
-  comparex(e, 11, 12);
-  misses[n++] = jump(e, NE);
-  memory(e, 0x39400000, 12, 10, offsetof(LuaRecordBorrow, kind), 1);
+/* Both record and captured reads reach this point with a validated
+** payload and tag. Redirect this probe's guards to the C lookup.
+** Packed values other than integers also take that path. */
+static unsigned finishfield (Emitter *e, unsigned dst, unsigned guards) {
+  unsigned plain, done;
   compare(e, 12, LUA_RECORD_FLOAT);
-  misses[n++] = jump(e, EQ);
+  branch(e, EQ, EXIT_LABEL);
   compare(e, 12, LUA_RECORD_PACKED);
   plain = jump(e, NE);
   emit(e, 0x12001dac);  /* and w12,w13,#255 */
   compare(e, 12, LUA_VNUMINT);
-  misses[n++] = jump(e, NE);
+  branch(e, NE, EXIT_LABEL);
   emit(e, 0xd24101ad);  /* eor x13,x13,#(1<<63) */
   emit(e, 0x9348fdad);  /* asr x13,x13,#8 */
   if (!linkbranch(e, plain, e->count)) e->failed = 1;
   storevalue(e, dst, 13);
   storetag(e, dst, 12);
   done = jump(e, ALWAYS);
-  while (n != 0)
-    if (!linkbranch(e, misses[--n], e->count)) e->failed = 1;
+  while (e->nbranches > guards) {
+    unsigned at = e->branches[--e->nbranches].position;
+    if (!linkbranch(e, at, e->count)) e->failed = 1;
+  }
   return done;
+}
+
+/* x4 is the stack-local hint and remains the fifth helper argument.
+** Acquire the closure binding before following the retained location. */
+static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
+                             unsigned dst) {
+  unsigned guards = e->nbranches, record, validate;
+  addoffset(e, 4, 31, hint);
+  addoffset(e, 9, CLOSURE, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  loadacquire(e, 9, 9);
+  memory(e, 0xf9400000, 10, 4, offsetof(LuaCapturedField, cell), 8);
+  comparex(e, 9, 10);
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 12, offsetof(UpVal, sequence));
+  memory(e, 0xf9400000, 10, 4, offsetof(LuaCapturedField, binding), 8);
+  comparex(e, 12, 10);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, 9, 4, offsetof(LuaCapturedField, table), 8);
+  memory(e, 0xf9400000, 11, 4, offsetof(LuaCapturedField, field.layout), 8);
+  emit(e, 0xf240057f);  /* tst x11,#3 */
+  branch(e, NE, EXIT_LABEL);
+  addoffset(e, 15, 9, offsetof(Table, sequence));
+  memory(e, 0xf9400000, 10, 4, offsetof(LuaCapturedField, field.nodes), 8);
+  emit(e, 0xf27f015f);  /* tst x10,#LUA_RECORD_TAG */
+  record = jump(e, NE);
+  loadacquire(e, 10, 15);
+  comparex(e, 11, 10);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, 13, 4, offsetof(LuaCapturedField, field.node), 8);
+  addoffset(e, 12, 13, offsetof(Node, u.tt_));
+  emit(e, 0x08dffd8c);  /* ldarb w12,[x12] */
+  emit(e, 0x72000d9f);  /* tst w12,#15 */
+  branch(e, EQ, EXIT_LABEL);
+  loadacquire(e, 13, 13);
+  validate = jump(e, ALWAYS);
+  if (!linkbranch(e, record, e->count)) e->failed = 1;
+  memory(e, 0x39400000, 12, 4, offsetof(LuaCapturedField, field.record.index), 1);
+  emit(e, 0x8b0c0d2d);  /* add x13,x9,x12,lsl #3 */
+  addoffset(e, 13, 13, sizeof(Table));
+  loadacquire(e, 13, 13);
+  memory(e, 0x39400000, 12, 4, offsetof(LuaCapturedField, field.record.kind), 1);
+  if (!linkbranch(e, validate, e->count)) e->failed = 1;
+  loadacquire(e, 10, 15);
+  comparex(e, 11, 10);
+  branch(e, NE, EXIT_LABEL);
+  return finishfield(e, dst, guards);
+}
+
+/* x9 is the shared record, x10 its stack hint and x11 the opening
+** version. Acquire the payload before checking the closing version. */
+static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
+  unsigned guards;
+  guardtag(e, src, ctb(LUA_VTABLE));
+  guards = e->nbranches;
+  loadvalue(e, 9, src);
+  addoffset(e, 10, 31, hint * sizeof(LuaRecordBorrow));
+  addoffset(e, 12, 9, offsetof(Table, sharing));
+  loadacquire(e, 12, 12);
+  immediate(e, 13, LUA_OBJECT_SHARED);
+  comparex(e, 12, 13);
+  branch(e, NE, EXIT_LABEL);
+  addoffset(e, 15, 9, offsetof(Table, sequence));
+  loadacquire(e, 11, 15);
+  emit(e, 0xf240057f);  /* tst x11,#3 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, shape), 8);
+  comparex(e, 12, 31);
+  branch(e, EQ, EXIT_LABEL);
+  addoffset(e, 13, 9, offsetof(Table, node));
+  loadacquire(e, 13, 13);
+  comparex(e, 12, 13);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xf9400000, 12, 10, offsetof(LuaRecordBorrow, image), 8);
+  addoffset(e, 13, 9, offsetof(Table, arraydata));
+  loadacquire(e, 13, 13);
+  comparex(e, 12, 13);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xb9400000, 12, 10, offsetof(LuaRecordBorrow, index), 4);
+  emit(e, 0x8b0c0d2d);  /* add x13,x9,x12,lsl #3 */
+  addoffset(e, 13, 13, sizeof(Table));
+  loadacquire(e, 13, 13);
+  loadacquire(e, 12, 15);
+  comparex(e, 11, 12);
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0x39400000, 12, 10, offsetof(LuaRecordBorrow, kind), 1);
+  return finishfield(e, dst, guards);
 }
 
 static void readframe (Emitter *e) {

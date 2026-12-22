@@ -59,6 +59,9 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
   LuaScanKeys keys = {0};
   if (site->flags != LUA_LOOP_READ || site->words > LUA_READ_MAX_WORDS)
     return 0;
+  _Static_assert(LUA_RECORD_TAG == 2 && LUA_TABLE_SPLIT_VALUES == 2 &&
+                 offsetof(Node, u.value_) == 0 && novariant(255) == 15 &&
+                 LUA_TNIL == 0, "capture guards and node layout");
   readframe(&e);  /* r0/x0 = frame, r1/x1 = stack-local cache */
   immediate(&e, EXIT_PC, 0);
   readcall(&e, cast(uintptr_t, startscan));
@@ -79,9 +82,11 @@ static int emitread (const Proto *p, const LuaLoopSite *site,
       case OP_GETTABUP: {
         unsigned hint = captureslot(&keys, ins);
         if (hint < LUA_SCAN_CAPTURES) {
-          readhint(&e, offsetof(LuaScanCache, captures) +
-                       hint * sizeof(LuaCapturedField));
+          unsigned offset = offsetof(LuaScanCache, captures) +
+                            hint * sizeof(LuaCapturedField);
+          unsigned done = scancapture(&e, offset, GETARG_B(ins), a);
           capture(&e, cast(uintptr_t, scanbinding), a, ins);
+          if (!linkbranch(&e, done, e.count)) return 0;
         }
         else capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
         break;

@@ -250,27 +250,8 @@ static void check_record_construction(lua_State *L, int denied) {
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
 }
 
-/* Two captures with the same name must observe independent bindings.
- * A third one exercises the ordinary read after both slots are occupied. */
-static void check_captured_names(lua_State *L, int denied) {
-  lua_settop(L, 0);
-  require(luaL_dostring(
-              L, "local a,b,c={value=3},{},{value=1}; b.value=5 "
-                 "local function scan(n) "
-                 " local sum=0 "
-                 " for i=1,n do sum=sum+(a.value & 7)+b.value+c.value end "
-                 " return sum end "
-                 "return scan,function() "
-                 " assert(scan(2048)==9*2048) "
-                 " a,b=b,a; b.value=9; c.value=2 "
-                 " assert(scan(2048)==16*2048) "
-                 " local hits=0; a.value=nil "
-                 " setmetatable(a,{__index=function(t,k) "
-                 "   assert(t==a and k=='value'); hits=hits+1 "
-                 "   if hits==1 then b={value=4}; collectgarbage('collect') end "
-                 "   return 10 end}) "
-                 " assert(scan(128)==8*128 and hits==128) "
-                 "end") == LUA_OK);
+/* The chunk leaves a scan and its driver on the stack. */
+static void run_capture_check(lua_State *L, int denied) {
   const LClosure *closure = lua_topointer(L, 1);
   require(closure && closure->p->sizeloops == 1);
   LuaLoopSite *site = closure->p->loops;
@@ -279,7 +260,64 @@ static void check_captured_names(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(site->allocation);
+  if (!denied)
+    require(site->allocation);
+}
+
+/* Two captures with the same name must observe independent bindings.
+ * A third one exercises the ordinary read after both slots are occupied. */
+static void check_captured_names(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L,
+              "local a,b,c={value=3},{},{value=1}; b.value=5 "
+              "local function scan(n) "
+              " local sum=0 "
+              " for i=1,n do sum=sum+(a.value & 7)+b.value+c.value end "
+              " return sum end "
+              "return scan,function() "
+              " assert(scan(2048)==9*2048) "
+              " a,b=b,a; b.value=9; c.value=2 "
+              " assert(scan(2048)==16*2048) "
+              " local hits=0; a.value=nil "
+              " setmetatable(a,{__index=function(t,k) "
+              "   assert(t==a and k=='value'); hits=hits+1 "
+              "   if hits==1 then b={value=4}; collectgarbage('collect') end "
+              "   return 10 end}) "
+              " assert(scan(128)==8*128 and hits==128) "
+              "end") == LUA_OK);
+  run_capture_check(L, denied);
+}
+
+/* A false field is present. A deleted one can yield from __index,
+ * change both receivers and resume in the middle of the iteration. */
+static void check_capture_resume(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local flat,row={},{prefix=5,value=-3}; flat.value=false "
+                 "local function scan(n) "
+                 " local sum=0 "
+                 " for i=1,n do "
+                 "  if flat.value then sum=sum+1 end "
+                 "  sum=sum+row.value+(i&1) "
+                 " end return sum end "
+                 "return scan,function() "
+                 " assert(scan(2048)==-5120) "
+                 " flat.value=true; row.value=1.5 "
+                 " assert(scan(2048)==6144) "
+                 " local hits=0; flat.value=nil "
+                 " setmetatable(flat,{__index=function(t,k) "
+                 "  assert(t==flat and k=='value'); hits=hits+1 "
+                 "  return coroutine.yield('missing') end}) "
+                 " local co=coroutine.create(scan) "
+                 " local ok,v=coroutine.resume(co,2048) "
+                 " assert(ok and v=='missing' and hits==1) "
+                 " flat={value=false}; row={value=4} "
+                 " collectgarbage('collect') "
+                 " ok,v=coroutine.resume(co,true) "
+                 " assert(ok and v==9217 and hits==1) "
+                 "end") == LUA_OK);
+  run_capture_check(L, denied);
 }
 
 /* Exercise both edges of all four signed immediate comparisons. The
@@ -351,6 +389,7 @@ static void check_scan_bounds(lua_State *L, int denied) {
 static void check_read_scan(lua_State *L, int denied) {
   check_scan_bounds(L, denied);
   check_captured_names(L, denied);
+  check_capture_resume(L, denied);
   check_record_construction(L, denied);
   check_record_scan(L, denied);
   check_collision_scan(L, denied);

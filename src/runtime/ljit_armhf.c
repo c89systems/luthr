@@ -481,49 +481,18 @@ static void floatresult (Emitter *e, unsigned a) {
   tag(e, a, LUA_VNUMFLT);
 }
 
-/* The read frame saves LR. Use it for the receiver and r10:r11 for
-** the opening version. The barrier after the atomic payload load orders
-** the shape, tags and payload before the closing version. */
-static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
-  unsigned misses[8], n = 0, plain, done;
-  unsigned offset = CACHE + hint * sizeof(LuaRecordBorrow);
-  guardtag(e, src, ctb(LUA_VTABLE));
-  memory(e, 0xe5900000, 14, BASE, slot(src));
-  memory(e, 0xe5900000, 12, 14, offsetof(Table, sharing));
-  emit(e, 0xf57ff05b);  /* dmb ish */
-  compare(e, 12, LUA_OBJECT_SHARED);
-  misses[n++] = jump(e, NE);
-  cellword(e, 10, offsetof(Table, sequence));
-  emit(e, 0xe31a0003);  /* tst r10,#3 */
-  misses[n++] = jump(e, NE);
-  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, shape));
-  compare(e, 12, 0);
-  misses[n++] = jump(e, EQ);
-  memory(e, 0xe5900000, 3, 14, offsetof(Table, node));
-  emit(e, 0xe15c0003);  /* cmp r12,r3 */
-  misses[n++] = jump(e, NE);
-  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, image));
-  memory(e, 0xe5900000, 3, 14, offsetof(Table, arraydata));
-  emit(e, 0xe15c0003);  /* cmp r12,r3 */
-  misses[n++] = jump(e, NE);
-  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, index));
-  emit(e, 0xe08e218c);  /* add r2,lr,r12,lsl #3 */
-  addoffset(e, 2, 2, sizeof(Table));
-  emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
-  emit(e, 0xf57ff01f);  /* clrex */
-  emit(e, 0xf57ff05b);  /* dmb ish */
-  cellword(e, 2, offsetof(Table, sequence));
-  emit(e, 0xe15a0002);  /* cmp r10,r2 */
-  emit(e, 0x015b0003);  /* cmpeq r11,r3 */
-  misses[n++] = jump(e, NE);
-  memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaRecordBorrow, kind));
+/* Both record and captured reads reach this point with a validated
+** payload and tag. Redirect this probe's guards to the C lookup.
+** Packed values other than integers also take that path. */
+static unsigned finishfield (Emitter *e, unsigned dst, unsigned guards) {
+  unsigned plain, done;
   compare(e, 12, LUA_RECORD_FLOAT);
-  misses[n++] = jump(e, EQ);
+  branch(e, EQ, EXIT_LABEL);
   compare(e, 12, LUA_RECORD_PACKED);
   plain = jump(e, NE);
   emit(e, 0xe200c0ff);  /* and r12,r0,#255 */
   compare(e, 12, LUA_VNUMINT);
-  misses[n++] = jump(e, NE);
+  branch(e, NE, EXIT_LABEL);
   emit(e, 0xe2211102);  /* eor r1,r1,#(1<<31) */
   emit(e, 0xe1a00420);  /* lsr r0,r0,#8 */
   emit(e, 0xe1800c01);  /* orr r0,r0,r1,lsl #24 */
@@ -532,9 +501,106 @@ static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned ds
   storevalue(e, dst);
   storetag(e, dst);
   done = jump(e, ALWAYS);
-  while (n != 0)
-    if (!linkbranch(e, misses[--n], e->count)) e->failed = 1;
+  while (e->nbranches > guards) {
+    unsigned at = e->branches[--e->nbranches].position;
+    if (!linkbranch(e, at, e->count)) e->failed = 1;
+  }
   return done;
+}
+
+static void readhint (Emitter *e, unsigned offset) {
+  addoffset(e, 12, 13, CACHE + offset);
+  memory(e, 0xe5800000, 12, 13, 0);
+}
+
+/* Compare the live word at lr + offset with a 64-bit cached version. */
+static void guardversion (Emitter *e, unsigned offset) {
+  cellword(e, 2, offset);
+  emit(e, 0xe15a0002);  /* cmp r10,r2 */
+  emit(e, 0x015b0003);  /* cmpeq r11,r3 */
+  branch(e, NE, EXIT_LABEL);
+}
+
+/* The caller saved lr. Use it for the upvalue and then its table.
+** Keep the cached layout in r10:r11 across the payload load. */
+static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
+                             unsigned dst) {
+  unsigned guards = e->nbranches, record, payload;
+  unsigned offset = CACHE + hint;
+  memory(e, 0xe5900000, 14, CLOSURE,
+         offsetof(LClosure, upvals) + index * sizeof(UpVal *));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaCapturedField, cell));
+  emit(e, 0xe15e000c);  /* cmp lr,r12 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 10, 13, offset + offsetof(LuaCapturedField, binding));
+  memory(e, 0xe5900000, 11, 13, offset + offsetof(LuaCapturedField, binding) + 4);
+  guardversion(e, offsetof(UpVal, sequence));
+  memory(e, 0xe5900000, 14, 13, offset + offsetof(LuaCapturedField, table));
+  memory(e, 0xe5900000, 10, 13, offset + offsetof(LuaCapturedField, field.layout));
+  memory(e, 0xe5900000, 11, 13, offset + offsetof(LuaCapturedField, field.layout) + 4);
+  emit(e, 0xe31a0003);  /* tst r10,#3 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaCapturedField, field.nodes));
+  emit(e, 0xe31c0002);  /* tst r12,#LUA_RECORD_TAG */
+  record = jump(e, NE);
+  guardversion(e, offsetof(Table, sequence));
+  memory(e, 0xe5900000, 2, 13, offset + offsetof(LuaCapturedField, field.node));
+  memory(e, 0xe5d00000, 12, 2, offsetof(Node, u.tt_));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  emit(e, 0xe31c000f);  /* tst r12,#15 */
+  branch(e, EQ, EXIT_LABEL);
+  payload = jump(e, ALWAYS);
+  if (!linkbranch(e, record, e->count)) e->failed = 1;
+  memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaCapturedField, field.record.index));
+  emit(e, 0xe08e218c);  /* add r2,lr,r12,lsl #3 */
+  addoffset(e, 2, 2, sizeof(Table));
+  memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaCapturedField, field.record.kind));
+  if (!linkbranch(e, payload, e->count)) e->failed = 1;
+  emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
+  emit(e, 0xf57ff01f);  /* clrex */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  guardversion(e, offsetof(Table, sequence));
+  unsigned done = finishfield(e, dst, guards);
+  readhint(e, hint);  /* fifth helper argument on a miss */
+  return done;
+}
+
+/* The read frame saves LR. Use it for the receiver and r10:r11 for
+** the opening version. The barrier after the atomic payload load orders
+** the shape, tags and payload before the closing version. */
+static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned dst) {
+  unsigned guards;
+  unsigned offset = CACHE + hint * sizeof(LuaRecordBorrow);
+  guardtag(e, src, ctb(LUA_VTABLE));
+  guards = e->nbranches;
+  memory(e, 0xe5900000, 14, BASE, slot(src));
+  memory(e, 0xe5900000, 12, 14, offsetof(Table, sharing));
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  compare(e, 12, LUA_OBJECT_SHARED);
+  branch(e, NE, EXIT_LABEL);
+  cellword(e, 10, offsetof(Table, sequence));
+  emit(e, 0xe31a0003);  /* tst r10,#3 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, shape));
+  compare(e, 12, 0);
+  branch(e, EQ, EXIT_LABEL);
+  memory(e, 0xe5900000, 3, 14, offsetof(Table, node));
+  emit(e, 0xe15c0003);  /* cmp r12,r3 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, image));
+  memory(e, 0xe5900000, 3, 14, offsetof(Table, arraydata));
+  emit(e, 0xe15c0003);  /* cmp r12,r3 */
+  branch(e, NE, EXIT_LABEL);
+  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaRecordBorrow, index));
+  emit(e, 0xe08e218c);  /* add r2,lr,r12,lsl #3 */
+  addoffset(e, 2, 2, sizeof(Table));
+  emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
+  emit(e, 0xf57ff01f);  /* clrex */
+  emit(e, 0xf57ff05b);  /* dmb ish */
+  guardversion(e, offsetof(Table, sequence));
+  memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaRecordBorrow, kind));
+  return finishfield(e, dst, guards);
 }
 
 static void readframe (Emitter *e) {
@@ -545,11 +611,6 @@ static void readframe (Emitter *e) {
   memory(e, 0xe5900000, CLOSURE, 0, offsetof(LuaLoopFrame, closure));
   memory(e, 0xe5900000, BUDGET, THREAD, offsetof(lua_State, poll_remaining));
   addoffset(e, 1, 13, CACHE);
-}
-
-static void readhint (Emitter *e, unsigned offset) {
-  addoffset(e, 12, 13, CACHE + offset);
-  memory(e, 0xe5800000, 12, 13, 0);
 }
 
 static void readpairargs (Emitter *e, Instruction second) {
