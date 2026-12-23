@@ -440,6 +440,8 @@ enum field_action {
   FAIL_FIELD,
   FAIL_METHOD,
   ONE_RESULT,
+  MOVE_RESULT,
+  BORROW_RESULT,
   CLOSE_RESULT
 };
 static enum field_action action;
@@ -485,7 +487,7 @@ static int native_method(lua_State *L) {
   require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
   require(lua_gettop(L) == 1);
   require(++methods == 1);
-  if (action == BORROW_STACK)
+  if (action == BORROW_STACK || action == BORROW_RESULT)
     borrow_during_call(L);
   if (action == REPLACE_RECEIVER) {
     lua_pushliteral(L, "replacement");
@@ -497,7 +499,7 @@ static int native_method(lua_State *L) {
     return luaL_error(L, "failed method");
   if (action == HOOK_IN_METHOD)
     lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
-  if (action == GROW_STACK) {
+  if (action == GROW_STACK || action == MOVE_RESULT) {
     require(lua_checkstack(L, 4096));
     lua_gc(L, LUA_GCCOLLECT);
   }
@@ -510,7 +512,7 @@ static int native_method(lua_State *L) {
     lua_toclose(L, -1);
   }
   lua_pushinteger(L, 31);
-  if (action == ONE_RESULT || action == CLOSE_RESULT)
+  if (action >= ONE_RESULT && action <= CLOSE_RESULT)
     return 1;
   lua_pushinteger(L, 47);
   return action == YIELD_METHOD ? lua_yield(L, 2) : 2;
@@ -658,23 +660,29 @@ static void check_field_calls(lua_State *L) {
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }
-  /* The last argument is an open call. Check its exact result count
-   * across both native entry paths, with and without a closing slot. */
-  require(luaL_dostring(L,
-                        "local function take(...)\n"
-                        " assert(select('#', ...) == 1)\n"
-                        " return ..., 47 end\n"
-                        "return function(x) return take(x.child:read()) end") ==
-          LUA_OK);
-  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  for (int present = 0; present < 2; ++present) {
-    for (action = ONE_RESULT; action <= CLOSE_RESULT; ++action) {
-      run_field(L, ref, 0, 0, present);
-      unsigned ordinary = run_field(L, ref, 16, 1, present);
-      require(ordinary == run_field(L, ref, 16, 0, present));
+  /* Feed a single native result to a fixed-arity tail read and a vararg
+   * consumer that verifies the exact result count. Exercise both field
+   * paths after stack relocation, borrowing and closing a slot. */
+  require(luaL_dostring(
+              L, "local function read(x) return x, 47 end\n"
+                 "local function take(...)\n"
+                 " assert(select('#', ...) == 1)\n"
+                 " return ..., 47 end\n"
+                 "return function(x) return read(x.child:read()) end,\n"
+                 "function(x) return take(x.child:read()) end") == LUA_OK);
+  for (int i = 0; i < 2; ++i) {
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    for (int present = 0; present < 2; ++present) {
+      for (action = ONE_RESULT; action <= CLOSE_RESULT; ++action) {
+        run_field(L, ref, 0, 0, present);
+        for (int interval = 1; interval <= 16; ++interval) {
+          unsigned ordinary = run_field(L, ref, interval, 1, present);
+          require(ordinary == run_field(L, ref, interval, 0, present));
+        }
+      }
     }
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }
-  luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
