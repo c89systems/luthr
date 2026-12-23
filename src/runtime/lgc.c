@@ -2408,24 +2408,25 @@ void luaC_publishtrace (lua_State *L, LuaTraceWork *work) {
 
 /* Trim idle stacks under their own gate. Pin the target before a possible
 ** allocation wait so a collection cannot retire it. Running owners trim at
-** their next VM safepoint. */
-static void trimstacks (lua_State *L) {
+** their next VM safepoint. A reclaimer can unlink the next participant
+** even within this epoch. Leave the cursor under world.mutex so removal
+** can advance it while the trimmer is away. */
+static void trimstacks (lua_State *L, uint64_t epoch) {
   global_State *g = G(L);
   LuaWorld *world = &g->world;
   LuaWorldScope scope;
-  LuaParticipation *participant;
-  uint64_t interrupted = luaC_traceepoch(g);
   if (g->gcemergency || L->object_scopes != NULL || luaW_scope(L).heap != 0)
     return;
   scope = luaW_suspend(L);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  participant = luaW_participants(world);
-  while (participant != NULL) {
+  if (luaC_traceepoch(g) == epoch)
+    g->trim_cursor = luaW_participants(world);
+  while (luaC_traceepoch(g) == epoch && g->trim_cursor != NULL) {
+    LuaParticipation *participant = g->trim_cursor;
     lua_State *thread = participant->thread;
     int reservation = 0, trim = 0;
-    participant = participant->next;
-    if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) ==
-        luaC_traceepoch(g))
+    g->trim_cursor = participant->next;
+    if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) == epoch)
       reservation = luaX_tryreserve(thread);
     if (reservation == 0) continue;
     if (!thread->heap_waiting && !thread->object_waiting &&
@@ -2436,7 +2437,7 @@ static void trimstacks (lua_State *L) {
     }
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
     if (trim) {
-      if (luaC_traceepoch(g) == interrupted) {
+      if (luaC_traceepoch(g) == epoch) {
         thread->trace_trimmed = thread->trace_snapshot;
         thread->reclaiming = 1;
         luaD_shrinkstack(thread, L);
@@ -2449,7 +2450,6 @@ static void trimstacks (lua_State *L) {
     luaX_pollrequests(L);
     luaQ_poll(L);
     luaX_checksync(pthread_mutex_lock(&world->mutex));
-    if (luaC_traceepoch(g) != interrupted) break;  /* saved cursor may be gone */
   }
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   luaW_restore(L, scope, L->native_depth);
@@ -4367,7 +4367,7 @@ static void fullconcurrent (lua_State *L) {
   if (g->trace_interrupt != interrupted && luaC_hasfinalizers(g))
     luaC_runfinalizers(L);
   if (started) {
-    trimstacks(L);
+    trimstacks(L, epoch);
     L->reclaim_pages = 1;
   }
   /* Idle carriers publish retired batches on the main state's stable queue.
@@ -4429,7 +4429,7 @@ void luaC_fullgc (lua_State *L, int isemergency) {
   g->gcemergency = 0;
   if (!isemergency && g->trace_interrupt != interrupted && luaC_hasfinalizers(g))
     luaC_runfinalizers(L);
-  if (!isemergency) trimstacks(L);
+  if (!isemergency) trimstacks(L, luaC_traceepoch(g));
   if (g->allocator.function != luaAL_builtin) luaM_drainsparepages(L);
   luaW_start(L);
   if (!L->reclaiming && L->world_depth == 0 &&

@@ -862,6 +862,7 @@ typedef struct global_State {
   int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
   int task_vm_closing;  /* atomic, set before retiring VM-owned tasks */
   LuaHostRead host_read;
+  LuaParticipation *trim_cursor;  /* world.mutex, next idle stack to check */
 } global_State;
 
 

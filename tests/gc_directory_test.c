@@ -26,6 +26,7 @@ static lua_State *observed, *first_publisher, *second_publisher;
 static unsigned published, unrelated;
 static unsigned trim_calls;
 static int count_trims;
+static lua_State *move_during_trim;
 static __thread int reject_string_locks;
 static global_State *notice_vm;
 static unsigned notices;
@@ -62,6 +63,15 @@ void __real_luaD_shrinkstack(lua_State *L, lua_State *owner);
 void __wrap_luaD_shrinkstack(lua_State *L, lua_State *owner) {
   if (count_trims)
     trim_calls++;
+  if (move_during_trim &&
+      L->participation.next == &move_during_trim->participation) {
+    /* A sweep can unlink the next stack while the trimmer has dropped
+     * the world mutex. Keep its storage live and re-enroll it ahead of
+     * the walk so a stale visit is observable without freeing memory. */
+    luaW_unregister(move_during_trim);
+    luaW_register(move_during_trim);
+    move_during_trim = NULL;
+  }
   __real_luaD_shrinkstack(L, owner);
 }
 
@@ -444,7 +454,7 @@ static void startup_strings(void) {
 }
 
 static void trim_idle_stacks(lua_State *L, int generational) {
-  lua_State *large, *frames, *packed;
+  lua_State *large, *moved, *frames, *packed;
   size_t frame_capacity;
   int packed_size;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
@@ -461,6 +471,12 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   require(luaD_reallocstack(large, 1024, 1));
   lua_unlock(large);
 
+  moved = lua_newthread(L);
+  lua_pushinteger(moved, 73);
+  lua_lock(moved);
+  require(luaD_reallocstack(moved, 1024, 1));
+  lua_unlock(moved);
+
   frames = lua_newthread(L);
   lua_lock(frames);
   for (int i = 0; i < 5; i++)
@@ -475,14 +491,19 @@ static void trim_idle_stacks(lua_State *L, int generational) {
     lua_pushinteger(packed, i);
   packed_size = stacksize(packed);
 
+  move_during_trim = moved;
   count_trims = 1;
   require(lua_gc(L, LUA_GCCOLLECT) == 0);
   count_trims = 0;
+  require(move_during_trim == NULL);
+  require(stacksize(moved) == 1024);
   require(trim_calls == 2);
   require(stacksize(large) < 1024 && lua_tointeger(large, -1) == 42);
   require(frames->call_bytes < frame_capacity &&
           stacksize(frames) == BASIC_STACK_SIZE);
   require(stacksize(packed) == packed_size && lua_tointeger(packed, -1) == 80);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(stacksize(moved) < 1024 && lua_tointeger(moved, -1) == 73);
   lua_close(L);
 }
 

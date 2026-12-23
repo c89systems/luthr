@@ -66,6 +66,7 @@ int luaW_init (global_State *g) {
   world->entry_waiting = 0;
   world->stop_slots = 0;
   g->seal_pending = g->seal_cursor = NULL;
+  g->trim_cursor = NULL;
   world->rendezvous_cursor = NULL;
   world->heap_depth = 0;
   world->heap_owner.token = world->collector.token = NULL;
@@ -156,7 +157,7 @@ void luaW_destroy (global_State *g) {
   int i;
   lua_assert(!luaW_stopped(world) && world->entry_waiting == 0 &&
              world->participants == NULL && world->incoming == NULL &&
-             world->rendezvous_cursor == NULL &&
+             world->rendezvous_cursor == NULL && g->trim_cursor == NULL &&
              !luaW_heapheld(world) && world->waiters == NULL &&
              world->resume_waiters == NULL && world->rendezvous_waiters == NULL &&
              g->seal_pending == NULL && g->seal_cursor == NULL &&
@@ -312,6 +313,8 @@ void luaW_unenroll (lua_State *L) {
       participant->next->previous = participant->previous;
     participant->previous = NULL;
   }
+  if (G(L)->trim_cursor == participant)
+    G(L)->trim_cursor = participant->next;
   if (world->rendezvous_cursor == participant) {
     world->rendezvous_cursor = participant->next;
     notifyrendezvous(G(L), NULL);

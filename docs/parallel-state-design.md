@@ -732,6 +732,13 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
+After a normal full collection, the collector can shrink idle coroutine
+stacks. It reserves each stack before dropping the world mutex. The
+cursor for the next stack stays under that mutex so a worker removing a
+coroutine can advance the cursor before it frees the storage. The walk
+ends if a newer tracing cycle starts. Running owners can shrink their
+own stacks at a safepoint.
+
 The strong table scanner copies references from up to 32 hash slots at
 a time. It checks the table layout and any partition version before
 following those references. Hash order can scatter objects across pages,
