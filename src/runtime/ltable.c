@@ -4145,8 +4145,13 @@ l_sinline void writepartvalue (lua_State *L, Table *table, LuaHashPart *part,
                                 Value *array, unsigned index, const TValue *value) {
   TValue old;
   old.tt_ = *arraytag(array, index);
-  if (iscollectable(&old)) old.value_ = *arrayval(array, index);
-  luaC_prewrite(L, &old, value);
+  /* Only the deletion barrier needs the displaced payload. Preserve
+  ** both edges before publishing even a same-tag replacement. */
+  if (l_unlikely(luaC_tracing(L))) {
+    if (iscollectable(&old)) old.value_ = *arrayval(array, index);
+    luaC_tracevalue(L, &old);
+    luaC_tracevalue(L, value);
+  }
   if (old.tt_ != value->tt_) {
     uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_RELAXED);
     __atomic_store_n(&part->version, revision + 1, __ATOMIC_RELEASE);
@@ -4763,8 +4768,11 @@ int luaH_tryref (lua_State *L, Table *table, const TValue *value,
   unsigned offer, lane;
   LuaHashPart *part;
   int result;
-  if (dir == NULL || !published(value) ||
-      (iscollectable(value) && luaC_taskobject(gcvalue(value)))) return 0;
+  if (dir == NULL) return 0;
+  /* Threads have no sharing word and never live in a task nursery.
+  ** Their registry edges still use the ordinary write barriers. */
+  if (iscollectable(value) && !ttisthread(value) &&
+      (!published(value) || luaC_taskobject(gcvalue(value)))) return 0;
   if (L == mainthread(G(L))) {
     ReferenceSlot *hint = mainhint(dir);
     part = luaH_part(dir, LUA_MAIN_REFS);

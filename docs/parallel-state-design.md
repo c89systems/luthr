@@ -132,6 +132,13 @@ any wake, allocation or retry. A sibling returning a reference uses the
 partition gate. The reservation belongs to the Lua stack, so a different
 host thread can take it on the next call.
 
+A coroutine is outside the task nursery and has no sharing word, so
+storing a thread reference skips the promotion checks. The partition
+writer still checks the old tag to decide whether to advance the
+version. During tracing it also reads the old collectable value and
+shades both the removed and inserted edges before writing, even when
+the tag stays the same.
+
 The registry directory records the location of the last slot released
 under the main stack's bounded claim. Registry growth appends blocks and
 keeps existing cells in place. The main stack can use this location to

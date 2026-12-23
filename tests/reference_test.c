@@ -162,6 +162,41 @@ static void *parallel_registry(void *context) {
   }
   return NULL;
 }
+/* The registry is the only strong root for each child. Reuse the slot
+ * across collection steps, then check that no retired child stays live. */
+static void recycle_children(lua_State *state, lua_State *peer, int collector) {
+  enum { COUNT = 192 };
+  int top = lua_gettop(state);
+  lua_gc(state, collector);
+  lua_createtable(state, COUNT, 0);
+  lua_createtable(state, 0, 1);
+  lua_pushliteral(state, "v");
+  lua_setfield(state, -2, "__mode");
+  lua_setmetatable(state, -2);
+  int slot = LUA_NOREF;
+  for (int i = 1; i <= COUNT; ++i) {
+    lua_State *child = lua_newthread(state);
+    lua_pushinteger(child, i);
+    lua_pushvalue(state, -1);
+    lua_rawseti(state, -3, i);
+    int ref = reference(state, LUA_REGISTRYINDEX);
+    require(ref > LUA_RIDX_LAST && (slot == LUA_NOREF || slot == ref));
+    slot = ref;
+    lua_gc(state, LUA_GCSTEP, (size_t)1024);
+    if (i % 32 == 0)
+      lua_gc(state, LUA_GCCOLLECT);
+    require(lua_rawgeti(peer, 1, ref) == LUA_TTHREAD);
+    require(lua_tothread(peer, -1) == child && lua_tointeger(child, 1) == i);
+    lua_pop(peer, 1);
+    unreference(state, LUA_REGISTRYINDEX, ref);
+  }
+  lua_gc(state, LUA_GCCOLLECT);
+  lua_gc(state, LUA_GCCOLLECT);
+  lua_pushnil(state);
+  require(lua_next(state, -2) == 0);
+  lua_pop(state, 1);
+  require(lua_gettop(state) == top && lua_gettop(peer) == 1);
+}
 static void reuse_registry(lua_State *state, lua_State *peer) {
   enum { COUNT = 520 };
   int refs[COUNT];
@@ -317,6 +352,8 @@ static void *run(void *context) {
   }
   if (strstr(test->mode, "registry_reuse")) {
     reuse_registry(state, test->children[0]);
+    recycle_children(state, test->children[0], LUA_GCINC);
+    recycle_children(state, test->children[0], LUA_GCGEN);
   } else if (strstr(test->mode, "registry_weak")) {
     lua_settop(state, 0);
     weak_registry(state);
