@@ -426,6 +426,14 @@ participation record when the storage epoch is unchanged and no collector
 work or request requires attention. Otherwise it enters through the
 ordinary collector admission path.
 
+When a registered provider makes a non-yieldable Lua call, the runtime
+sets up the Lua frame and its arguments under managed admission. A
+verified read can finish in that frame before interpreter dispatch.
+The provider keeps its slot and cancellation scope. The reader samples
+the current arguments and shared values on each call. If a lookup needs
+a metamethod, a hook is due or a poll is pending, the interpreter starts
+at the first instruction with the same arguments.
+
 On a protected host call, the read probe can identify a Lua closure
 without a read or scalar plan. The caller then goes straight to managed
 admission, joining the usual stack queue and collector protocol. It reloads

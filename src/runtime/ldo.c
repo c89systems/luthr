@@ -2033,6 +2033,15 @@ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc,
   func = entercall(L, func, inc);
   if ((ci = luaD_precall(L, func, nResults)) != NULL) {  /* Lua function? */
     ci->callstatus |= CIST_FRESH;  /* mark that it is a "fresh" execute */
+#if !defined(HARDSTACKTESTS)
+    /* A registered provider has already reacquired managed admission.
+    ** Keep the installed frame for argument setup and any side exit. */
+    if (inc == nyci && L->callback_active && ci_func(ci)->p->read_ticks &&
+        luaD_tryreadframe(L, ci)) {
+      L->nCcalls -= inc;
+      return;
+    }
+#endif
     if (luaV_execute(L, ci) && !returnyield)
       luaD_throw(L, LUA_YIELD);  /* unwind a caller using the C API */
   }
@@ -2701,8 +2710,8 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   if (p->sizeupvalues != cl->nupvalues ||
       nargs != p->numparams || L->poll_remaining <= ticks ||
       L->stack_last.p - L->top.p <= p->maxstacksize ||
-      L->task_owner != NULL || L->state_poll != NULL || L->policy != NULL ||
-      luaTK_hasstops(L) ||
+      (L->task_owner != NULL && (frame == NULL || !L->callback_active)) ||
+      L->state_poll != NULL || L->policy != NULL || luaTK_hasstops(L) ||
       (wanted != LUA_MULTRET && cast_uint(wanted) > LUA_SCALAR_REGISTERS))
     return 0;
   mask = gethookmask(L);

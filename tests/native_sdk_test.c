@@ -129,6 +129,90 @@ static void check_returns(lua_State *L, void *data) {
   *failed = 0;
 }
 
+static unsigned read_events;
+
+static void count_reads(lua_State *L, lua_Debug *ar) {
+  if (ar->event == LUA_HOOKCOUNT) {
+    if (!lua_getinfo(L, "l", ar))
+      luaL_error(L, "missing callback line");
+    read_events = read_events * 131u + (unsigned)ar->currentline + 1u;
+  }
+}
+
+static void check_reads(lua_State *L, void *data) {
+  int function = lua_gettop(L);
+  int expected = *(int *)data;
+  int requests[] = {LUA_MULTRET, 0, 1, 3};
+  for (int interval = 0; interval <= 7; ++interval) {
+    unsigned ordinary = 0;
+    for (int full = 1; full >= 0; --full) {
+      read_events = 0;
+      if (interval)
+        lua_sethook(L, count_reads, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                    interval);
+      for (int i = 0; i < 12; ++i) {
+        int wanted = requests[i % 4];
+        int n = wanted == LUA_MULTRET ? 2 : wanted;
+        lua_pushvalue(L, function);
+        lua_pushliteral(L, "key");
+        if (i % 3 == 0) {
+          if (lua_pcall(L, 1, wanted, 0) != LUA_OK)
+            lua_error(L);
+        } else
+          lua_call(L, 1, wanted);
+        if (lua_gettop(L) != function + n ||
+            (n && lua_tointeger(L, function + 1) != expected) ||
+            (n >= 2 && (lua_type(L, function + 2) != LUA_TSTRING ||
+                        strcmp(lua_tostring(L, function + 2), "key"))) ||
+            (n == 3 && !lua_isnil(L, -1)))
+          luaL_error(L, "invalid registered read results");
+        lua_settop(L, function);
+      }
+      lua_sethook(L, NULL, 0, 0);
+      if (full)
+        ordinary = read_events;
+      else if (ordinary != read_events || (interval && !read_events))
+        luaL_error(L, "registered read count events changed");
+    }
+  }
+}
+
+static int callback_reads(lua_State *L, luthr_lua_scheduler *scheduler) {
+  luthr_lua_callback *callback;
+  char error[128];
+  if (luaL_dostring(L, "local t = {key=41}\n"
+                       "return t, function(k)\n return t[k], k\n end") ||
+      luthr_lua_callback_new(scheduler, L, 1, NULL, &callback) !=
+          LUTHR_LUA_RUNTIME_OK)
+    return 16;
+  lua_pop(L, 1);
+  /* Change a live slot, then make the same lookup require __index. */
+  for (int expected = 41; expected <= 43; ++expected) {
+    if (expected == 42) {
+      lua_pushinteger(L, expected);
+      lua_setfield(L, -2, "key");
+    } else if (expected == 43) {
+      lua_pushnil(L);
+      lua_setfield(L, -2, "key");
+      lua_newtable(L);
+      lua_newtable(L);
+      lua_pushinteger(L, expected);
+      lua_setfield(L, -2, "key");
+      lua_setfield(L, -2, "__index");
+      lua_setmetatable(L, -2);
+      lua_gc(L, LUA_GCCOLLECT);
+    }
+    if (luthr_lua_callback_call(callback, check_reads, &expected, NULL, error,
+                                sizeof(error)) != LUTHR_LUA_RUNTIME_OK) {
+      fprintf(stderr, "registered read %d failed: %s\n", expected, error);
+      return 17;
+    }
+  }
+  lua_pop(L, 1);
+  return luthr_lua_callback_revoke(callback) != LUTHR_LUA_RUNTIME_OK ||
+         luthr_lua_callback_free(callback) != LUTHR_LUA_RUNTIME_OK;
+}
+
 static int callback_returns(lua_State *L, luthr_lua_scheduler *scheduler) {
   luthr_lua_callback *callback;
   char error[128];
@@ -147,7 +231,7 @@ static int callback_returns(lua_State *L, luthr_lua_scheduler *scheduler) {
       failed || luthr_lua_callback_revoke(callback) != LUTHR_LUA_RUNTIME_OK ||
       luthr_lua_callback_free(callback) != LUTHR_LUA_RUNTIME_OK)
     return 15;
-  return 0;
+  return callback_reads(L, scheduler);
 }
 
 /* Exercise unhinted tables on both a borrowed host stack and a registered
