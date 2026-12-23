@@ -787,10 +787,15 @@ static void check_sparse_keys(lua_State *L) {
 
 static void check_mixed_tables(lua_State *L) {
   for (int n = 1; n <= 6; n++) {
-    for (int fields = 4; fields <= 9; fields++) {
+    for (int fields = 0; fields <= 9; fields++) {
       lua_State *co = lua_newthread(L);
       lua_createtable(co, n, fields);
-      for (int i = 1; i <= n; i++) {
+      /* The first array slot is the only Lua reference to the payload.
+       * Exercise array-only tables as well as small preallocated hashes. */
+      int *payload = lua_newuserdatauv(co, sizeof(*payload), 0);
+      *payload = n * 10 + fields;
+      lua_rawseti(co, 1, 1);
+      for (int i = 2; i <= n; i++) {
         lua_pushinteger(co, i);
         lua_rawseti(co, 1, i);
       }
@@ -800,6 +805,10 @@ static void check_mixed_tables(lua_State *L) {
         lua_rawset(co, 1);
       }
       lua_gc(L, LUA_GCCOLLECT);
+      require(lua_rawlen(co, 1) == (size_t)n);
+      require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA);
+      require(lua_touserdata(co, -1) == payload);
+      lua_pop(co, 1);
       /* Force both parts to grow and retain the original layout's values. */
       for (int i = n + 1; i <= 64; i++) {
         lua_pushinteger(co, i);
@@ -811,13 +820,20 @@ static void check_mixed_tables(lua_State *L) {
         lua_rawset(co, 1);
       }
       lua_gc(L, LUA_GCCOLLECT);
-      for (int i = 1; i <= 64; i++) {
+      require(lua_rawlen(co, 1) == 64);
+      require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA);
+      require(lua_touserdata(co, -1) == payload && *payload == n * 10 + fields);
+      lua_pop(co, 1);
+      for (int i = 2; i <= 64; i++) {
         require(lua_rawgeti(co, 1, i) == LUA_TNUMBER);
         require(lua_tointeger(co, -1) == i);
+        lua_pop(co, 1);
+      }
+      for (int i = 1; i <= 64; i++) {
         lua_pushfstring(co, "field%d", i);
         require(lua_rawget(co, 1) == LUA_TNUMBER);
         require(lua_tointeger(co, -1) == -i);
-        lua_pop(co, 2);
+        lua_pop(co, 1);
       }
       lua_pop(L, 1);
       lua_gc(L, LUA_GCCOLLECT);
