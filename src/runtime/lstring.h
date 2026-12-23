@@ -40,6 +40,8 @@ l_sinline int luaS_samebytes (const char *a, const char *b, size_t len) {
     return memcmp(a, b, 4) == 0 && memcmp(a + len - 4, b + len - 4, 4) == 0;
   if (len > 8 && len <= 16)
     return memcmp(a, b, 8) == 0 && memcmp(a + len - 8, b + len - 8, 8) == 0;
+  if (len >= 2 && len < 4)
+    return memcmp(a, b, 2) == 0 && memcmp(a + len - 2, b + len - 2, 2) == 0;
   return memcmp(a, b, len) == 0;
 }
 
@@ -92,13 +94,10 @@ LUAI_FUNC void luaS_remove (lua_State *L, TString *ts);
 LUAI_FUNC int luaS_tryretire (lua_State *L, TString *ts);
 LUAI_FUNC Udata *luaS_newudata (lua_State *L, size_t s,
                                               unsigned short nuvalue);
-LUAI_FUNC Udata *luaS_trytaskudata (lua_State *L, size_t s,
-                                    unsigned short nuvalue);
 LUAI_FUNC TString *luaS_newlstr (lua_State *L, const char *str, size_t l);
 LUAI_FUNC TString *luaS_cachelstr (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len);
-LUAI_FUNC TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
-                                    int cstring);
+LUAI_FUNC TString *luaS_borrowshort (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_trycachedshort (lua_State *L, const char *str, size_t len);
 /* A managed matcher can reuse or allocate a capture without parking. */
 LUAI_FUNC TString *luaS_trycapture (lua_State *L, const char *str, size_t len);

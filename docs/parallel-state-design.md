@@ -565,6 +565,11 @@ or contention during publisher enrollment sends the caller through
 managed admission. Only that path can drain remote returns or refill
 the page during allocation.
 
+For userdata, the API checks the combined header and payload size before
+claiming a slot. The bounded path accepts zero or one user value. Both
+paths initialize every user value to nil. With no user values, the payload
+starts where the larger header would store its sequence counter.
+
 A stack with a pending allocation or table retirement batch joins a
 publisher list. The stack gate serializes producers on that stack.
 Each producer prepares its own link and atomically prepends it to a
@@ -684,13 +689,16 @@ executes Lua bytecode.
 
 When a short C string first fills an empty address row, the weak
 native string cache remembers it as a candidate for other
-empty rows. A reader checks the cache epoch and compares the current bytes,
-including the terminator. A hit fills the new row for later field access.
-Long strings and strings with embedded zeros are excluded. Changing the
-contents of a fixed buffer leaves the candidate alone.
+empty rows. A reader checks the cache epoch, measures the input up to
+the first zero and compares both the length and the bytes. A hit fills
+the new row. Long strings and strings with embedded zeros cannot become
+candidates. Changing the contents of a fixed buffer leaves the candidate
+alone.
 
-A stack claim alone can serve a cache hit. On a miss outside marking,
-the caller can take a storage ticket. If the host's last recorded read
+`lua_pushstring` can use one storage ticket for both the cache and the
+intern table. For a length-delimited `lua_pushlstring`, a stack claim
+alone can serve a cache hit. On a miss outside marking, the caller can
+upgrade to a storage ticket. If the host's last recorded read
 ended in a lookup keyed by an argument, the caller can first probe up
 to four nodes in that table's shared flat hash. A live entry in a strong
 table already retains its interned key. The reader checks the layout

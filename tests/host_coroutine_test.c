@@ -574,6 +574,40 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   return events;
 }
 
+/* Reuse the host cache across both compact userdata layouts and the
+ * general allocator. The first payload bytes must survive user-value
+ * writes, return to the host and a collection. */
+static void check_userdata_layouts(lua_State *L) {
+  for (int i = 0; i < 36; ++i) {
+    lua_State *co = lua_newthread(L);
+    int count = i % 3, results;
+    size_t size = i % 7 == 0 ? 2048 : 13;
+    lua_pushcfunction(co, identity);
+    unsigned char *data = lua_newuserdatauv(co, size, count);
+    memset(data, i + 1, size);
+    for (int j = 1; j <= count; ++j) {
+      require(lua_getiuservalue(co, 2, j) == LUA_TNIL);
+      lua_pop(co, 1);
+      lua_pushinteger(co, i + j);
+      require(lua_setiuservalue(co, 2, j));
+    }
+    require(lua_getiuservalue(co, 2, count + 1) == LUA_TNONE);
+    lua_pop(co, 1);
+    require(lua_resume(co, NULL, 1, &results) == LUA_OK && results == 1);
+    if (i % 5 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+    require(lua_touserdata(co, 1) == data && lua_rawlen(co, 1) == size);
+    for (size_t j = 0; j < size; ++j)
+      require(data[j] == i + 1);
+    for (int j = 1; j <= count; ++j) {
+      require(lua_getiuservalue(co, 1, j) == LUA_TNUMBER);
+      require(lua_tointeger(co, -1) == i + j);
+      lua_pop(co, 1);
+    }
+    lua_pop(L, 1);
+  }
+}
+
 static void check_sparse_keys(lua_State *L) {
   const lua_Integer keys[] = {0, -1, LUA_MININTEGER, LUA_MAXINTEGER, 1024};
   for (size_t j = 0; j < sizeof(keys) / sizeof(keys[0]); ++j) {
@@ -1719,6 +1753,7 @@ int main(int argc, char **argv) {
   check_allocation_handoff(L);
   check_suspended_publication(L);
   check_concurrent_creation(L);
+  check_userdata_layouts(L);
   check_sparse_keys(L);
   check_mixed_tables(L);
   check_reused_arguments(L);

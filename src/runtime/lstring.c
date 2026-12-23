@@ -27,6 +27,7 @@
 #include "lstring.h"
 #include "ltable.h"
 #include "ltablestorage.h"
+#include "luserdata.h"
 
 
 /*
@@ -784,19 +785,37 @@ static __attribute__((noinline)) TString *residentkey (global_State *g,
   return NULL;
 }
 
-/* A native buffer can change on every call. Probe its current contents
-** under a storage ticket, which retains the index through concurrent
-** resizes. During sweep, use the same bucket claim as retirement, so
-** a weak entry cannot disappear between comparison and revival. */
-TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
-                           int cstring) {
+/* Share the fallback between counted and zero-terminated inputs. During
+** sweep, claim the bucket so retirement cannot race with revival. */
+static __attribute__((noinline)) TString *borrowbucket (
+    lua_State *L, const char *str, size_t len, unsigned hash) {
   global_State *g = G(L);
-  LuaStringCache *cache = L->strcache;
-  stringtable *tb;
+  stringtable *tb = stringtableof(g, hash);
   uintptr_t *bucket, head;
-  unsigned hash, set;
   TString *result;
   int exhausted, sweeping;
+  /* Sample before loading the head. Sweep may end during the probe. */
+  sweeping = luaC_sweeping(L);
+  bucket = probebucket(tb, hash, &head, NULL);
+  if (bucket == NULL) return NULL;
+  if (sweeping) {
+    if (!claimbucket(bucket, head)) return NULL;
+    result = scanshortbucket(buckethead(head), str, len, hash, g, &exhausted);
+    __atomic_store_n(bucket, head, __ATOMIC_RELEASE);
+  }
+  else result = scanshortbucket(buckethead(head), str, len, hash, NULL, &exhausted);
+  return result;
+}
+
+/* A native buffer can change on every call. Probe its current contents
+** under a storage ticket, which retains the index through concurrent
+** resizes. Only counted inputs need an embedded-zero check. */
+l_sinline __attribute__((always_inline)) TString *borrowshort (
+    lua_State *L, const char *str, size_t len, int cstring) {
+  global_State *g = G(L);
+  LuaStringCache *cache = L->strcache;
+  unsigned hash, set;
+  TString *result;
   if (cache == NULL) return NULL;
   lua_assert(len <= LUAI_MAXSHORTLEN);
   if (len <= 1) return luaS_trycachedshort(L, str, len);
@@ -808,20 +827,9 @@ TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
     const LuaHostRead *trace = &g->host_read;
     lua_assert(trace->inputs > 0 && trace->input[trace->inputs - 1].table);
     result = residentkey(g, trace->input[trace->inputs - 1].table, str, len, hash);
-    if (result != NULL) goto found;
   }
-  tb = stringtableof(g, hash);
-  /* Sample before loading the head. Sweep may end during the probe. */
-  sweeping = luaC_sweeping(L);
-  bucket = probebucket(tb, hash, &head, NULL);
-  if (bucket == NULL) return NULL;
-  if (sweeping) {
-    if (!claimbucket(bucket, head)) return NULL;
-    result = scanshortbucket(buckethead(head), str, len, hash, g, &exhausted);
-    __atomic_store_n(bucket, head, __ATOMIC_RELEASE);
-  }
-  else result = scanshortbucket(buckethead(head), str, len, hash, NULL, &exhausted);
- found:
+  else result = NULL;
+  if (result == NULL) result = borrowbucket(L, str, len, hash);
   if (result != NULL) {
     if (cache->epoch != g->strcache_epoch)
       resetentries(cache, g->strcache_epoch);
@@ -833,6 +841,10 @@ TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
     rememberstring(L, set, result, !cstring && memchr(str, 0, len) != NULL);
   }
   return result;
+}
+
+TString *luaS_borrowshort (lua_State *L, const char *str, size_t len) {
+  return borrowshort(L, str, len, 0);
 }
 
 /* A managed reader can borrow an interned key through the weak cutoff.
@@ -969,7 +981,7 @@ TString *luaS_borrowcstring (lua_State *L, const char *str) {
     }
   }
   if (len > LUAI_MAXSHORTLEN) return NULL;
-  return luaS_borrowshort(L, str, len, 1);
+  return borrowshort(L, str, len, 1);
 }
 
 TString *luaS_new (lua_State *L, const char *str) {
@@ -986,41 +998,12 @@ TString *luaS_new (lua_State *L, const char *str) {
 }
 
 
-l_sinline Udata *inituserdata (lua_State *L, GCObject *object,
-                               size_t s, unsigned short nuvalue) {
-  Udata *u = gco2u(object);
-  int i;
-  u->len = s;
-  u->file_users = 0;
-  luaA_initlock(&u->access);
-  luaA_initlock(&u->payload_access);
-  luaA_initsharing(L, u);
-  if (nuvalue != 0) u->sequence = 0;
-  u->nuvalue = nuvalue;
-  u->metatable = NULL;
-  u->metatable_version = 0;
-  u->gclist = NULL;
-  for (i = 0; i < nuvalue; i++)
-    setnilvalue(&u->uv[i].uv);
-  return u;
-}
-
 Udata *luaS_newudata (lua_State *L, size_t s, unsigned short nuvalue) {
   GCObject *object;
   if (l_unlikely(s > MAX_SIZE - udatamemoffset(nuvalue)))
     luaM_toobig(L);
   object = luaC_newuserdata(L, sizeudata(nuvalue, s), nuvalue <= 1);
-  return inituserdata(L, object, s, nuvalue);
-}
-
-Udata *luaS_trytaskudata (lua_State *L, size_t s, unsigned short nuvalue) {
-  GCObject *object;
-  lua_assert(nuvalue <= 1);
-  if (s > LUA_ALLOC_USERDATA_MAX - udatamemoffset(nuvalue)) return NULL;
-  object = L->host_cache
-    ? luaC_tryhostobject(L, sizeudata(nuvalue, s), LUA_VUSERDATA)
-    : luaC_trytaskuserdata(L, sizeudata(nuvalue, s), 0);
-  return object != NULL ? inituserdata(L, object, s, nuvalue) : NULL;
+  return luaS_inituserdata(L, object, s, nuvalue);
 }
 
 

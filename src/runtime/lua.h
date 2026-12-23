@@ -340,8 +340,8 @@ LUA_API int (lua_rawgetp) (lua_State *L, int idx, const void *p);
 
 /** Pushes a new table with optional array and hash size hints. */
 LUA_API void  (lua_createtable) (lua_State *L, int narr, int nrec);
-/** Pushes full userdata with the requested byte size and user-value slots.
- * Returns its storage address. */
+/** Pushes full userdata with nuvalue slots initialized to nil and returns
+ * the address of its uninitialized sz-byte payload. */
 LUA_API void *(lua_newuserdatauv) (lua_State *L, size_t sz, int nuvalue);
 /** Pushes the value's metatable and returns true if it has one. */
 LUA_API int   (lua_getmetatable) (lua_State *L, int objindex);

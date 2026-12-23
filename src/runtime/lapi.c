@@ -35,6 +35,7 @@
 #include "ltableaccess.h"
 #include "ltm.h"
 #include "lundump.h"
+#include "luserdata.h"
 #include "lvm.h"
 
 
@@ -1047,7 +1048,7 @@ static __attribute__((noinline)) const char *pushinterned (
     luaX_leavebounded(L);
     return NULL;
   }
-  ts = luaS_borrowshort(L, s, len, 0);
+  ts = luaS_borrowshort(L, s, len);
   if (ts != NULL) {
     if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
     setsvalue2s(L, L->top.p - replacebuffer, ts);
@@ -2560,10 +2561,24 @@ void lua_warning (lua_State *L, const char *msg, int tocont) {
 
 
 
+/* The bounded allocator accepts only zero or one user value. Keep that
+** bound visible while initializing the object and pushing it on the stack. */
+l_sinline Udata *tryuserdata (lua_State *L, size_t s, unsigned short nuvalue) {
+  GCObject *object;
+  lua_assert(nuvalue <= 1);
+  lua_assert(s <= LUA_ALLOC_USERDATA_MAX - udatamemoffset(nuvalue));
+  object = L->host_cache
+    ? luaC_tryhostobject(L, sizeudata(nuvalue, s), LUA_VUSERDATA)
+    : luaC_trytaskuserdata(L, sizeudata(nuvalue, s), 0);
+  return object != NULL ? luaS_inituserdata(L, object, s, nuvalue != 0) : NULL;
+}
+
+
 LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
   Udata *u;
   void *result;
-  if (cast_uint(nuvalue) <= 1 && size <= LUA_ALLOC_USERDATA_MAX &&
+  if (cast_uint(nuvalue) <= 1 &&
+      size <= LUA_ALLOC_USERDATA_MAX - udatamemoffset(nuvalue) &&
       (__atomic_load_n(&L->task_owner, __ATOMIC_RELAXED) != NULL ||
        __atomic_load_n(&L->host_cache, __ATOMIC_RELAXED)) &&
       !(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
@@ -2571,7 +2586,7 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                          LUA_WORLD_ARM_TRACE)) {
     u = !isLua(L->ci) && (L->host_cache || allocationbatch(L))
-      ? luaS_trytaskudata(L, size, cast(unsigned short, nuvalue)) : NULL;
+      ? tryuserdata(L, size, cast(unsigned short, nuvalue)) : NULL;
     if (u != NULL) {
       setuvalue(L, s2v(L->top.p), u);
       api_incr_top(L);
