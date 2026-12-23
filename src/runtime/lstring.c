@@ -25,6 +25,7 @@
 #include "lroots.h"
 #include "lstate.h"
 #include "lstring.h"
+#include "ltable.h"
 #include "ltablestorage.h"
 
 
@@ -727,7 +728,9 @@ TString *luaS_cachelstr (lua_State *L, const char *str, size_t len) {
   return result;
 }
 
-l_sinline __attribute__((always_inline)) TString *scanshortbucket (
+/* Share the bounded chain walk across lookup and insertion, including
+** the variants that hold a sweep claim. */
+static __attribute__((noinline)) TString *scanshortbucket (
     TString *entry, const char *str, size_t len, unsigned hash,
     global_State *sweep, int *exhausted) {
   unsigned step;
@@ -743,6 +746,38 @@ l_sinline __attribute__((always_inline)) TString *scanshortbucket (
                           : __atomic_load_n(&entry->u.hnext, __ATOMIC_ACQUIRE);
   }
   *exhausted = entry == NULL;
+  return NULL;
+}
+
+/* A live short key in a strong table is already interned. The storage
+** ticket retains the node array. As in luaH_readsharedname, require an
+** occupied slot and validate its layout before following the key. */
+static __attribute__((noinline)) TString *residentkey (global_State *g,
+    Table *table, const char *str, size_t len, unsigned hash) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  const Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  unsigned size, index, step;
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
+      (layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
+      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
+      !luaC_strongtable(g, table)) return NULL;
+  size = twoto(nodes->u.lsize);
+  index = lmod(hash, size);
+  for (step = 0; step < 4; step++) {
+    const Node *node = nodes + index;
+    int next;
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
+      GCObject *key = __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE);
+      lu_byte tag = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
+      if (!luaH_samelayout(table, layout)) return NULL;
+      if (!tagisempty(tag) && matches(gco2ts(key), str, len, hash))
+        return gco2ts(key);
+    }
+    next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
+    if (!next) break;
+    index += cast_uint(next);
+    if (index >= size) break;
+  }
   return NULL;
 }
 
@@ -763,6 +798,15 @@ TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
   lua_assert(len <= LUAI_MAXSHORTLEN);
   if (len <= 1) return luaS_trycachedshort(L, str, len);
   hash = luaS_hash(str, len, g->seed);
+  /* The host's last parameterized read ends with a table access. Its
+  ** weak observation cannot expire under this ticket. Borrow only the
+  ** string. The next call must still resolve its own table and value. */
+  if (L->host_cache && g->host_read.closure != NULL && g->host_read.parameter) {
+    const LuaHostRead *trace = &g->host_read;
+    lua_assert(trace->inputs > 0 && trace->input[trace->inputs - 1].table);
+    result = residentkey(g, trace->input[trace->inputs - 1].table, str, len, hash);
+    if (result != NULL) goto found;
+  }
   tb = stringtableof(g, hash);
   /* Sample before loading the head. Sweep may end during the probe. */
   sweeping = luaC_sweeping(L);
@@ -774,6 +818,7 @@ TString *luaS_borrowshort (lua_State *L, const char *str, size_t len,
     __atomic_store_n(bucket, head, __ATOMIC_RELEASE);
   }
   else result = scanshortbucket(buckethead(head), str, len, hash, NULL, &exhausted);
+ found:
   if (result != NULL) {
     if (cache->epoch != g->strcache_epoch)
       resetentries(cache, g->strcache_epoch);

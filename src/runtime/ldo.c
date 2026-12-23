@@ -2405,10 +2405,12 @@ static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
     TValue v;
     int slot = luaH_probeshort(G(L), in->table, tsvalue(key), &v);
     if (slot <= 0 || !recordable(&v)) return 0;
-    in->key = tsvalue(key);
-    in->index = cast_uint(slot);
-    in->value = v;
-    trace->args[trace->parameter - 1] = *key;
+    /* Once the key varies, keep only the prefix prediction. LUA_VEMPTY
+    ** cannot match a Lua argument, so even a return to the original key
+    ** probes the current table. Leave the input slots read-only across
+    ** subsequent handoffs and update just the result. */
+    if (!isempty(&trace->args[trace->parameter - 1]))
+      setempty(&trace->args[trace->parameter - 1]);
     trace->output[trace->destination] = v;
     trace->packed[trace->destination] = luaW_packargument(&v);
   }

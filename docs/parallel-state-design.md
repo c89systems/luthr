@@ -86,8 +86,10 @@ The stack borrowing the VM's host cache can remember one completed
 straight-line read. To reuse its results, the reader matches the closure
 and arguments, then reads each capture and table entry again in program
 order. If an argument serves only as the key of a final lookup that
-feeds a result directly, the reader can accept a different short string
-and perform that lookup with the new key after validating the prefix.
+feeds a result directly, the reader can accept a different short string.
+After the first key change it keeps the prefix prediction and probes
+the table on each call, even if the original key returns. This avoids
+rewriting the recorded inputs when another carrier takes over.
 A table prediction holds an index into the array or flat hash,
 never a pointer into its storage. The reader checks the current layout,
 bounds, hash key, value type and payload. A mismatch discards the
@@ -666,17 +668,26 @@ executes Lua bytecode.
 
 ### Interned strings
 
-When a short C string first fills an empty address row from the intern
-table, the weak native string cache remembers it as a candidate for other
+When a short C string first fills an empty address row, the weak
+native string cache remembers it as a candidate for other
 empty rows. A reader checks the cache epoch and compares the current bytes,
 including the terminator. A hit fills the new row for later field access.
 Long strings and strings with embedded zeros are excluded. Changing the
 contents of a fixed buffer leaves the candidate alone.
 
 A stack claim alone can serve a cache hit. On a miss outside marking,
-the caller can upgrade that claim to retain the intern table and probe
-up to eight entries, including after cache expiry.
-During sweep it first tries to claim the bucket used by retirement and
+the caller can take a storage ticket. If the host's last recorded read
+ended in a lookup keyed by an argument, the caller can first probe up
+to four nodes in that table's shared flat hash. A live entry in a strong
+table already retains its interned key. The reader checks the layout
+before following the key, then compares the hash, length and all bytes,
+including embedded zeros in a length-delimited input. Only the string
+is reused. The next Lua call still validates its own inputs and reads
+the current value.
+
+If that probe misses or is ineligible, the reader can probe up to eight
+entries in the intern table, including after cache expiry. During sweep
+it first tries to claim the bucket used by retirement and
 revives a matching dead string before releasing the bucket. The reader
 roots the result on its stack before releasing the ticket. An unsuccessful
 probe falls back to ordinary interning.

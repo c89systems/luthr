@@ -1128,6 +1128,57 @@ static void *publish_rows(void *arg) {
   return NULL;
 }
 
+/* Reuse one buffer for C and binary keys with a common prefix. A writer
+ * grows the hash and replaces the captured table while the reader changes
+ * keys. Every lookup must use the value from the selected generation. */
+static void check_changing_keys(lua_State *L) {
+  require(luaL_dostring(
+              L, "local function make(n)\n"
+                 " local t={n}\n"
+                 " for i=1,64 do local k='key'..i\n"
+                 "  t[k]=n+i; t[k..'\\0x']=n-i end\n"
+                 " return t end\n"
+                 "local t=make(0)\n"
+                 "return function(k) local r=t; return r[1],r[k] end,\n"
+                 " function(i) if i%64==0 then t=make(i) end\n"
+                 " for j=1,8 do t['extra'..(8*i+j)]=i end end") == LUA_OK);
+  struct updates run = {L, luaL_ref(L, LUA_REGISTRYINDEX), 0};
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *co = lua_newthread(L);
+  pthread_t writer;
+  require(!pthread_create(&writer, NULL, publish_rows, &run));
+  for (int i = 0; i < 4096; ++i) {
+    char key[16];
+    int id = 1 + (i / 2) % 64;
+    int len = snprintf(key, sizeof(key), "key%d", id);
+    key[len + 1] = 'x';
+    if (i == 256)
+      __atomic_store_n(&run.ready, 1, __ATOMIC_RELEASE);
+    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+    if (i % 2)
+      lua_pushstring(co, key);
+    else
+      lua_pushlstring(co, key, (size_t)len + 2);
+    require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+    require(lua_isinteger(co, -2) && lua_isinteger(co, -1));
+    lua_Integer generation = lua_tointeger(co, -2);
+    require(generation >= 0 && generation <= 256 && generation % 64 == 0);
+    require(lua_tointeger(co, -1) == generation + (i % 2 ? id : -id));
+    lua_pop(co, 2);
+  }
+  require(!pthread_join(writer, NULL));
+  /* A nil argument must miss even when the last prediction varied. */
+  lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+  lua_pushnil(co);
+  require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+  require(lua_tointeger(co, -2) == 256 && lua_isnil(co, -1));
+  lua_pop(co, 2);
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
+}
+
 static void check_parallel_reads(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -1507,6 +1558,7 @@ int main(int argc, char **argv) {
   check_first_entry(L);
   check_field_calls(L);
   check_repeated_reads(L);
+  check_changing_keys(L);
   check_parallel_reads(L);
   check_reference_changes(L);
   check_reference_handoff(L);
