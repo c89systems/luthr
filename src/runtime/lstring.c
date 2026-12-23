@@ -771,7 +771,12 @@ static __attribute__((noinline)) TString *residentkey (global_State *g,
     /* Keep speculative addresses inside the retained image even if a
     ** concurrent layout change invalidates this link. */
     __builtin_prefetch(nodes + (following & (size - 1)));
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
+    /* Slot zero carries the header. Elsewhere a hash mismatch saves
+    ** a string load. A stale hint can only send us to the intern table. */
+    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
+        (l_unlikely(index == 0) ||
+         __atomic_load_n(&node->u.hashflags, __ATOMIC_RELAXED) ==
+           cast_byte(hash >> 8))) {
       GCObject *key = __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE);
       lu_byte tag = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
       if (!luaH_samelayout(table, layout)) return NULL;

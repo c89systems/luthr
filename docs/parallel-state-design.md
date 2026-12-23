@@ -754,8 +754,11 @@ alone can serve a cache hit. On a miss outside marking, the caller can
 upgrade to a storage ticket. If the host's last recorded read
 ended in a lookup keyed by an argument, the caller can first probe up
 to four nodes in that table's shared flat hash. A live entry in a strong
-table already retains its interned key. The reader checks the layout
-before following the key, then compares the hash, length and all bytes,
+table already retains its interned key. Except at slot zero, which holds
+the hash header, the reader can skip a candidate if bits 8 through 15
+of the cached hash differ. The writer stores this byte atomically before
+publishing the key tag. A match still requires the reader to check the
+layout before following the key, then compare the hash, length and all bytes,
 including embedded zeros in a length-delimited input. While checking
 each node, the reader prefetches the next link in the collision chain.
 The prefetch stays within the retained node array even during a resize.

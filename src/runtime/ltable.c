@@ -221,9 +221,10 @@ l_sinline Node *mainpositionTV (Node *nodes, const TValue *key) {
   return nodes + mainindex(nodes, nodesteps(nodes), key);
 }
 
-/* The first node carries the image header. Only layout owners read or
-** write the cached hash bits in other nodes. Use the destination width
-** when moving a key, including when a resize crosses the cache limit. */
+/* The first node carries the image header. In other nodes, publish the
+** cached bits before the key tag. A concurrent string probe can sample
+** the upper byte. Layout owners use the destination width when moving
+** a key, including when a resize crosses the cache limit. */
 enum { NODE_HASH_BITS = 16 };
 
 l_sinline unsigned shortnodehash (const Node *base, const Node *node,
@@ -239,7 +240,7 @@ l_sinline unsigned shortnodehash (const Node *base, const Node *node,
 l_sinline void setnodehash (Node *base, Node *node, unsigned hash) {
   if (node != base) {
     node->u.lsize = cast_byte(hash);
-    node->u.hashflags = cast_byte(hash >> 8);
+    __atomic_store_n(&node->u.hashflags, cast_byte(hash >> 8), __ATOMIC_RELAXED);
   }
 }
 
@@ -2699,8 +2700,8 @@ static int insertat (lua_State *L, Node *nodes, const TValue *key, TValue *value
       __atomic_store(&f->u.value_, &mp->u.value_, __ATOMIC_RELEASE);
       __atomic_store_n(&f->u.tt_, mp->u.tt_, __ATOMIC_RELEASE);
       __atomic_store(&f->u.key_val, &mp->u.key_val, __ATOMIC_RELEASE);
-      __atomic_store_n(&f->u.key_tt, mp->u.key_tt, __ATOMIC_RELEASE);
       setnodehash(nodes, f, movedhash);
+      __atomic_store_n(&f->u.key_tt, mp->u.key_tt, __ATOMIC_RELEASE);
       setnext(f, gnext(mp));
       if (gnext(mp) != 0) {
         setnext(f, gnext(f) + cast_int(mp - f));
