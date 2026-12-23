@@ -969,6 +969,16 @@ call. If a check fails after the field access, the interpreter resumes
 at the method lookup without repeating the access. The method can yield
 or raise an error in the usual way.
 
+When the method supplies the last arguments of a tail call, as in
+`return lookup(request.headers:key())`, the VM can run the guarded
+reader directly on the arguments left by the method. It checks the
+callee on the current stack after the method returns. The tail call
+and the entire read must fit before the next poll or count event.
+On success the reader writes the results into the original frame's
+return slots. On a miss the VM executes the tail call with the original
+arguments, without repeating the method. Calls that need to close
+upvalues or adjust a vararg frame use ordinary dispatch.
+
 ### Native backends
 
 Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot

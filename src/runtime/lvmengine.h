@@ -89,6 +89,7 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
  startclosure:
   if (l_unlikely(p->read_ticks != 0) && (!p->scalar_ticks || gethookmask(L)) &&
       L->task_owner == NULL && luaD_tryreadframe(L, ci)) {
+   readreturn:
     trap = gethookmask(L);
     goto fast_ret;
   }
@@ -438,6 +439,7 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     int mask = gethookmask(L);
     if ((!mask && !trap) || (mask == LUA_MASKCOUNT && trap)) {
       unsigned resume = luaD_fieldsequence(L, ci, ip, mask);
+      if (resume == LUA_FIELD_RETURN) goto readreturn;
       if (resume != 0) {
         pc = ip + resume;
         updatebase(ci);

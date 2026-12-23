@@ -306,6 +306,9 @@ LUAI_FUNC unsigned luaJ_countloop (LuaLoopFrame *frame);
 LUAI_FUNC void luaJ_lowersequences (Proto *p);
 LUAI_FUNC unsigned luaJ_runsequence (lua_State *L, CallInfo *ci,
                                      const Instruction *entry, int mask);
+/* Offsets 0..3 name the next instruction. A completed tail read has
+** already returned to the caller. */
+enum { LUA_FIELD_RETURN = 4 };
 LUAI_FUNC unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
                                      const Instruction *entry, int mask);
 LUAI_FUNC int luaD_countedcall (LuaLoopFrame *frame, StkId func, unsigned offset);

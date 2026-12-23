@@ -428,6 +428,7 @@ enum field_action {
   LUA_METHOD,
   GROW_STACK,
   INSTALL_HOOK,
+  HOOK_IN_METHOD,
   YIELD_FIELD,
   YIELD_METHOD,
   REPLACE_RECEIVER,
@@ -459,6 +460,8 @@ static int native_method(lua_State *L) {
   }
   if (action == FAIL_METHOD)
     return luaL_error(L, "failed method");
+  if (action == HOOK_IN_METHOD)
+    lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
   if (action == GROW_STACK) {
     require(lua_checkstack(L, 4096));
     lua_gc(L, LUA_GCCOLLECT);
@@ -536,7 +539,7 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
     require(status == LUA_OK && n == 2);
     require(lua_tointeger(co, 1) == 31 && lua_tointeger(co, 2) == 47);
   }
-  if (action == INSTALL_HOOK)
+  if (action == INSTALL_HOOK || action == HOOK_IN_METHOD)
     require(returned >= 2);
   lua_sethook(co, NULL, 0, 0);
   lua_pop(L, 1);
@@ -544,12 +547,19 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
 }
 
 static void check_field_calls(lua_State *L) {
+  /* Forward both open results, including with a leading argument and
+   * a Lua caller requesting an extra result. Keep the vararg fallback
+   * and the fixed-result method call in the same hook and yield matrix. */
   require(luaL_dostring(L,
                         "local function pair(...) return ... end\n"
-                        "return function(x) return pair(x.child:read()) end,\n"
+                        "local function take(tag,a,b) return a,b end\n"
+                        "local function pass(x) return take(7,x.child:read()) end\n"
+                        "return pass, function(x) local a,b,c = pass(x)\n"
+                        " if c == nil then return a,b end end,\n"
+                        "function(x) return pair(x.child:read()) end,\n"
                         "function(x) local a,b = x.child:read()\n"
                         " return a,b end") == LUA_OK);
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 4; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     for (int present = 0; present < 2; ++present) {
       for (action = DIRECT; action <= FAIL_METHOD; ++action) {
@@ -559,7 +569,7 @@ static void check_field_calls(lua_State *L) {
         run_field(L, ref, 0, 0, present);
       }
       action = FORWARDED;
-      for (int interval = 1; interval <= 8; ++interval) {
+      for (int interval = 1; interval <= 16; ++interval) {
         unsigned ordinary = run_field(L, ref, interval, 1, present);
         require(ordinary == run_field(L, ref, interval, 0, present));
       }

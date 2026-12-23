@@ -1553,6 +1553,25 @@ static FIELD_SEQUENCE lu_byte localfield (Table *table, TString *key,
   return luaH_localshort(table, key, out);
 }
 
+static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
+                     StkId func);
+
+/* An open method result can supply the trailing arguments to a read.
+** Resolve the callee on the current stack, after any native reentry. */
+static FIELD_SEQUENCE unsigned aftermethod (lua_State *L, CallInfo *ci,
+                                             const Instruction *entry) {
+  Instruction tail = entry[3];
+  if (GETARG_C(entry[2]) == 0 && GET_OPCODE(tail) == OP_TAILCALL &&
+      GETARG_B(tail) == 0 && GETARG_C(tail) == 0 && !TESTARG_k(tail) &&
+      GETARG_A(tail) < GETARG_A(entry[2]) && !ci->u.l.captures) {
+    StkId callee = ci->func.p + 1 + GETARG_A(tail);
+    if (ttisLclosure(s2v(callee)) &&
+        readcall(L, 0, get_nresults(ci->callstatus), NULL, callee))
+      return LUA_FIELD_RETURN;
+  }
+  return 3;
+}
+
 /* Keep the slot available between an __index callback and a method on
 ** the returned object. Each side exit names the first unfinished word. */
 FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
@@ -1616,12 +1635,13 @@ FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
   L->top.p = func + 2;
   if (!frame.detached) {
     luaD_precallC(L, func, GETARG_C(entry[2]), fvalue(&method), 0);
-    return 3;
   }
-  publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
-  n = (*fvalue(&method))(L);
-  finishloopnative(&frame, frame.detached, entry + 2, 0, n);
-  return 3;
+  else {
+    publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
+    n = (*fvalue(&method))(L);
+    finishloopnative(&frame, frame.detached, entry + 2, 0, n);
+  }
+  return aftermethod(L, ci, entry);
  finish:
   if (frame.detached) luaD_finishloopstack(&frame, 1);
   return 1;
@@ -2636,10 +2656,12 @@ static __attribute__((noinline)) ReadRange runreads (
 
 /* A storage ticket or an admitted Lua frame retains sampled values.
 ** Until commit, a guard failure leaves the stack and hook budget intact.
-** Only the host path needs base-frame checks and result publication. */
+** A null function slot selects the host path, which also needs base-frame
+** checks and result publication. A Lua frame supplies either its own
+** function or the target of an unexecuted tail call. */
 static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
-                     CallInfo *frame) {
-  StkId func;
+                     StkId func) {
+  CallInfo *frame = NULL;
   LClosure *cl;
   const Proto *p;
   TValue slots[LUA_SCALAR_REGISTERS];
@@ -2648,7 +2670,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   int mask;
   LuaHostRead *trace = NULL;
   const TValue *output;
-  if (frame == NULL) {
+  if (func == NULL) {
     /* The reader uses scratch registers. Even a base frame with no
     ** linked successor can accept its explicitly written results. */
     if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
@@ -2661,12 +2683,10 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     if (!ttisLclosure(s2v(func))) return 0;
   }
   else {
-    func = frame->func.p;
-    /* A resumed hook can still name the first instruction. Its frame
-    ** and any open captures must go through ordinary dispatch. */
-    if (frame->u.l.savedpc != ci_func(frame)->p->code ||
-        (frame->callstatus & ~(CIST_NRESULTS | CIST_FRESH | CIST_TAIL)) ||
-        capturesfrom(L, func) ||
+    frame = L->ci;
+    /* A tail read overwrites the original frame's result area. */
+    if ((frame->callstatus & ~(CIST_NRESULTS | CIST_FRESH | CIST_TAIL)) ||
+        capturesfrom(L, frame->func.p) ||
         (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                        LUA_WORLD_ARM_TRACE))) return 0;
     nargs = cast_int(L->top.p - func) - 1;
@@ -2677,6 +2697,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   if (ticks == 0)
     return frame == NULL && resumed == NULL && !p->scalar_ticks
       ? LUA_READ_MANAGED : 0;
+  if (frame && func != frame->func.p) ++ticks;  /* include TAILCALL */
   if (p->sizeupvalues != cl->nupvalues ||
       nargs != p->numparams || L->poll_remaining <= ticks ||
       L->stack_last.p - L->top.p <= p->maxstacksize ||
@@ -2726,6 +2747,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     L->hookcount = old - ticks;
   }
   if (frame == NULL) luaX_invalidatearguments(&L->stack_gate);
+  else func = frame->func.p;
   int results = wanted == LUA_MULTRET ? count : wanted;
   if (trace != NULL && results == count) {
     lua_assert(count == 1 || count == 2);
@@ -2762,7 +2784,10 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
 }
 
 int luaD_tryreadframe (lua_State *L, CallInfo *ci) {
-  return readcall(L, 0, get_nresults(ci->callstatus), NULL, ci);
+  /* Do not restart a partially executed body. A hook suspended at
+  ** entry is also excluded by the call status check in readcall. */
+  if (ci->u.l.savedpc != ci_func(ci)->p->code) return 0;
+  return readcall(L, 0, get_nresults(ci->callstatus), NULL, ci->func.p);
 }
 
 int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
