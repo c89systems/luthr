@@ -125,6 +125,7 @@ if(LUTHR_TARGET STREQUAL "armhf-linux-musl")
   target_compile_definitions(scheduler_test PRIVATE LUTHR_TEST_TIME64_CLOCK)
 endif()
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
+  -Wl,--wrap=pthread_mutex_unlock
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
   -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=pthread_join -Wl,--wrap=mmap

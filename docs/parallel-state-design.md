@@ -257,6 +257,13 @@ can use those bindings directly while the receiver's metatable version
 is stable and the table retains its direct-index flag. A write clears
 the flag before changing the binding, even for a same-tag replacement.
 
+If a resource wait receives a notification before its carrier saves the
+context, the scheduler counts the wake as pending. Polls keep checking for
+work during this interval. The carrier publishing the saved context adds
+the task to its run queue and publishes the runnable count before clearing
+the pending notification. It holds the queue lock through both updates so
+another carrier cannot resume the task while its wake is still pending.
+
 Scheduled channel senders and receivers wait in separate FIFO queues.
 A sender can deliver a scalar to a waiting receiver.
 A receiver taking the head of a full buffer can refill that slot from a

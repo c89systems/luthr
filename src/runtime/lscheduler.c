@@ -13,6 +13,7 @@
 #include <time.h>
 
 enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
+enum { CONTEXT_SAVED = 1, WAKE_PENDING = 2 };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
 enum { LARGE_BROADCAST = 64, ORDINARY_TURNS = 8 };
@@ -370,6 +371,7 @@ static unsigned addready (LuaScheduler *s, LuaExecutionSlot *slot, unsigned n) {
 /* The slot mutex owns the queue. Return zero on the first publication. */
 static unsigned queueordinary (LuaScheduler *s, LuaExecutionSlot *slot,
                                LuaScheduledTask *task) {
+  unsigned prior;
   lua_assert(task->slot == NULL && task->fiber.execution.allocation_cache == NULL);
   if (task->reason == SC_CONTINUE && slot->continuation == NULL &&
       slot->head != NULL && slot->head->reason != SC_RESOURCE &&
@@ -390,7 +392,16 @@ static unsigned queueordinary (LuaScheduler *s, LuaExecutionSlot *slot,
   slot->retained += retainedwork(task);
   if (task->native_pending)
     __atomic_fetch_add(&s->native_runnable, 1, __ATOMIC_RELEASE);
-  return addready(s, slot, 1);
+  prior = addready(s, slot, 1);
+  /* Only the carrier publishing an early wake still owns a saved context.
+  ** Publish the runnable credit before retiring the notification. A thief
+  ** can resume and finish the task as soon as the slot mutex is released. */
+  if (task->reason == SC_RESOURCE &&
+      __atomic_load_n(&task->published, __ATOMIC_RELAXED) == CONTEXT_SAVED) {
+    __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
+  }
+  return prior;
 }
 
 /* The scheduler mutex protects routing and targeted wakes. */
@@ -1676,8 +1687,6 @@ static void resourcewait (LuaExecution *execution, pthread_mutex_t *mutex,
 /* The predicate lock gives a wait exactly one notifier. The second side
 ** to arrive owns the saved context. Neither side may follow the record
 ** after handing it off, even to inspect the task's home queue. */
-enum { CONTEXT_SAVED = 1, WAKE_PENDING = 2 };
-
 l_sinline LuaScheduledTask *readywaiter (LuaScheduler *s, LuaWaiter *waiter) {
   LuaScheduledTask *task = waiter->execution->context;
   lua_assert(task->waiter == waiter && !task->notified);
@@ -1711,12 +1720,11 @@ static void publishpark (LuaScheduler *s, LuaScheduledTask *task, int observed) 
   if (observed) lock(s);
   if (__atomic_exchange_n(&task->published, CONTEXT_SAVED,
                           __ATOMIC_ACQ_REL) == WAKE_PENDING) {
-    __atomic_store_n(&task->published, 0, __ATOMIC_RELAXED);
+    /* queueordinary retires CONTEXT_SAVED under the destination lock. */
     task->early_wakes++;
     task->waiter = NULL;
     if (observed) enqueue(s, task);
     else enqueueawake(s, task);
-    __atomic_fetch_sub(&s->pending_ready, 1, __ATOMIC_RELEASE);
   }
   if (observed) {
     notify(s);

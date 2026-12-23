@@ -142,6 +142,9 @@
 
 ### Fixed
 
+- The scheduler clears an early wake notification before another carrier
+  can resume the queued task. A completed task can no longer leave a stale
+  wake count visible to other tasks polling for work.
 - Callback registrations stay live while a provider is attempting admission,
   including the interval before it acquires a coroutine stack.
 - Compiled loops now pass the correct boolean to C callbacks when a Lua

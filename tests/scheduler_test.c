@@ -65,6 +65,7 @@ static __thread int inspecting;
 static __thread int measuring_scheduler;
 static __thread unsigned engine_locks, queue_locks;
 static unsigned poll_locks, poll_calls;
+static pthread_mutex_t *early_wake_queue;
 static int fail_mutex = -1, fail_condition = -1, fail_carrier = -1;
 static unsigned fail_carrier_block;
 static int fail_mapping, fail_protection;
@@ -346,6 +347,21 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
   }
   return __real_pthread_mutex_lock(mutex);
+}
+
+/* Another carrier can take the recipient as soon as the queue unlocks.
+ * Check the accounting at that boundary, before either carrier can race. */
+int __real_pthread_mutex_unlock(pthread_mutex_t *);
+int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+  if (mutex == __atomic_load_n(&early_wake_queue, __ATOMIC_ACQUIRE)) {
+    LuaScheduler *s = &fixture->scheduler;
+    LuaScheduledTask *tail = s->slots[0].tail;
+    if (tail && tail->root.detached && tail->early_wakes) {
+      require(__atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE) == 0);
+      __atomic_store_n(&early_wake_queue, NULL, __ATOMIC_RELEASE);
+    }
+  }
+  return __real_pthread_mutex_unlock(mutex);
 }
 
 void __real_luaQ_wakewaiter(LuaWaiter *);
@@ -958,6 +974,7 @@ static void detached_wake(struct fixture *f, int early) {
   luaQ_wake(&f->changed, &f->waiters);
   if (early) {
     require(__atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE) == 1);
+    __atomic_store_n(&early_wake_queue, &s->slots[0].mutex, __ATOMIC_RELEASE);
     f->pause_release = 1;
     require(pthread_cond_broadcast(&f->changed) == 0);
   }
@@ -966,6 +983,7 @@ static void detached_wake(struct fixture *f, int early) {
   require(collect(f, 1, LUA_OK) == 77);
   while (luaSC_spawns(s) != 0)
     sched_yield();
+  require(__atomic_load_n(&early_wake_queue, __ATOMIC_ACQUIRE) == NULL);
   require(__atomic_load_n(&s->pending_ready, __ATOMIC_ACQUIRE) == 0);
   finish(f);
 }
