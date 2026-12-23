@@ -755,33 +755,41 @@ static int searcher_preload (lua_State *L) {
 }
 
 
-enum { RNAME, RKEY, RPACKAGE, RLOADED, RSEARCHERS, RLOADER, RDATA, RVALUE,
-       REQUIRE_ROOTS };
+/* Only the key, selected cache, loader data and result must survive the
+** loader call. The other roots protect a search that can park or run Lua. */
+enum { RKEY, RLOADED, RDATA, RVALUE, LOADER_ROOTS,
+       RNAME = LOADER_ROOTS, RPACKAGE, RSEARCHERS, RLOADER, REQUIRE_ROOTS };
 
 #if !defined(HARDSTACKTESTS)
-/* A successful built-in preload search has no Lua call or allocation. Use
-** the live searcher and registry entries, and keep a real searcher frame
-** for hooks, stack growth, collector work and any unresolved lookup. */
-static LUA_ARM_FORCE_INLINE int trypreload (lua_State *L, LuaNativeRoot *roots) {
-  TValue *searcher = &roots[RLOADER].value;
-  TValue preload, loader;
+/* Probe the live package and preload tables without parking or invoking
+** metamethods. A miss leaves the stack untouched for the rooted search.
+** The caller has already checked the single interned argument. */
+static LUA_ARM_FORCE_INLINE int trypreload (lua_State *L, TString *key,
+                                            TValue *loader) {
+  CClosure *require;
+  TValue package, searchers, searcher, preload;
   lu_byte tag;
-  if (!ttisCclosure(searcher) || !clCvalue(searcher)->managed ||
-      clCvalue(searcher)->f != searcher_preload || !ttisshrstring(&roots[RKEY].value) ||
-      gethookmask(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+  if (gethookmask(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
       L->ci->next == NULL || L->stack_last.p - L->top.p <= LUA_MINSTACK + 2 ||
-      L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) || luaC_tracing(L))
-    return 0;
-  if (!luaA_readpackageregistry(L, LUA_PACKAGE_PRELOAD, &preload) ||
+      L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) || luaC_tracing(L) ||
+      !ttisCclosure(s2v(L->ci->func.p))) return 0;
+  require = clCvalue(s2v(L->ci->func.p));
+  if (require->nupvalues == 0 ||
+      !luaA_readslot(&require->sequence, &require->upvalue[0], &package) ||
+      !ttistable(&package) ||
+      !luaH_trygetshortstr(L, hvalue(&package), packagekey(L, LUA_PACKAGE_SEARCHERS),
+                           &searchers, &tag) || tagisempty(tag) || !ttistable(&searchers) ||
+      !luaH_trygetint(L, hvalue(&searchers), 1, &searcher, &tag) || tagisempty(tag) ||
+      !ttisCclosure(&searcher) || !clCvalue(&searcher)->managed ||
+      clCvalue(&searcher)->f != searcher_preload ||
+      !luaA_readpackageregistry(L, LUA_PACKAGE_PRELOAD, &preload) ||
       !ttistable(&preload) ||
-      !luaH_trygetshortslot(L, hvalue(&preload), tsvalue(&roots[RKEY].value),
-                            &loader, &tag, &L->preload_slot) ||
-      tagisempty(tag) || !ttisfunction(&loader))
+      !luaH_trygetshortslot(L, hvalue(&preload), key, loader, &tag,
+                            &L->preload_slot) ||
+      tagisempty(tag) || !ttisfunction(loader))
     return 0;
   luaC_condGC(L, return 0, (void)0);
   luaD_checknativestack(L);
-  luaR_copyroot(L, &roots[RLOADER], &loader);
-  setsvalue(L, &roots[RDATA].value, packagekey(L, LUA_PACKAGE_PRELOAD_ORIGIN));
   return 1;
 }
 #endif
@@ -855,9 +863,6 @@ static LUA_ARM_FORCE_INLINE void findloader (lua_State *L, LuaNativeRoot *roots,
   if (tagisempty(luaH_getint(L, hvalue(&roots[RSEARCHERS].value), 1,
                              &roots[RLOADER].value)))
     setnilvalue(&roots[RLOADER].value);
-#if !defined(HARDSTACKTESTS)
-  if (trypreload(L, roots)) return;
-#endif
   searchloaders(L, roots, name, top);
 }
 
@@ -896,11 +901,10 @@ static void finishmodule (lua_State *L, LuaNativeRoot *roots) {
 }
 
 
-/* A miss keeps the particular loaded table selected by the first probe
-** alive across the searcher and loader calls. */
-luaAT_entry(static __attribute__((noinline)), int, loadmodule,
-            (lua_State *L, const TValue *loaded), (L, loaded)) {
-  LuaNativeRoot roots[REQUIRE_ROOTS];
+/* A general search can call Lua, wait for a shared table, or convert the
+** argument. Keep its extra roots in the caller until require returns. */
+static int __attribute__((noinline)) searchmodule (
+    lua_State *L, LuaNativeRoot *roots, const TValue *loaded) {
   TValue package;
   size_t len;
   unsigned index;
@@ -911,7 +915,7 @@ luaAT_entry(static __attribute__((noinline)), int, loadmodule,
     lua_settop(L, 1);
     lua_lock(L);
   }
-  for (index = 1; index < REQUIRE_ROOTS; ++index)
+  for (index = RNAME + 1; index < REQUIRE_ROOTS; ++index)
     luaR_pushroot(L, &roots[index]);
   if (loaded != NULL) {
     /* The probe used the interned name and no operation has parked since. */
@@ -937,14 +941,44 @@ luaAT_entry(static __attribute__((noinline)), int, loadmodule,
     getregistryroot(L, packagekey(L, LUA_PACKAGE_LOADED), &roots[RLOADED]);
     getroot(L, &roots[RLOADED], &roots[RKEY].value, &roots[RVALUE]);
   }
-  if (!l_isfalse(&roots[RVALUE].value)) {
-    pushroot(L, &roots[RVALUE]);
-    poproots(L, roots, REQUIRE_ROOTS);
-    return 1;
-  }
+  if (!l_isfalse(&roots[RVALUE].value)) return 0;
   findloader(L, roots, name);
   pushroot(L, &roots[RLOADER]);
   pushroot(L, &roots[RNAME]);
+  return 1;
+}
+
+
+/* A miss keeps the particular loaded table selected by the first probe
+** alive across the searcher and loader calls. */
+luaAT_entry(static __attribute__((noinline)), int, loadmodule,
+            (lua_State *L, const TValue *loaded), (L, loaded)) {
+  LuaNativeRoot roots[REQUIRE_ROOTS];
+  unsigned index, count = LOADER_ROOTS;
+#if !defined(HARDSTACKTESTS)
+  TValue loader;
+  TValue *argument = s2v(L->ci->func.p + 1);
+#endif
+  for (index = 0; index < count; ++index) luaR_pushroot(L, &roots[index]);
+#if !defined(HARDSTACKTESTS)
+  if (loaded != NULL && trypreload(L, tsvalue(argument), &loader)) {
+    luaR_copyroot(L, &roots[RKEY], argument);
+    luaR_copyroot(L, &roots[RLOADED], loaded);
+    setsvalue(L, &roots[RDATA].value, packagekey(L, LUA_PACKAGE_PRELOAD_ORIGIN));
+    setobj2s(L, L->top.p, &loader);
+    api_incr_top(L);
+    pushroot(L, &roots[RKEY]);
+  }
+  else
+#endif
+  {
+    count = REQUIRE_ROOTS;
+    if (!searchmodule(L, roots, loaded)) {
+      pushroot(L, &roots[RVALUE]);
+      poproots(L, roots, count);
+      return 1;
+    }
+  }
   pushroot(L, &roots[RDATA]);
   luaD_callnoyield(L, L->top.p - 3, 1);
   luaR_setroot(L, &roots[RVALUE], s2v(L->top.p - 1));
@@ -952,7 +986,7 @@ luaAT_entry(static __attribute__((noinline)), int, loadmodule,
   finishmodule(L, roots);
   pushroot(L, &roots[RVALUE]);
   pushroot(L, &roots[RDATA]);
-  poproots(L, roots, REQUIRE_ROOTS);
+  poproots(L, roots, count);
   return 2;
 }
 

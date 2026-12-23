@@ -75,6 +75,16 @@
         TValue *key = KC(i);  /* a short string */
         unsigned upvalue = GETARG_B(i);
         luaF_loadupval(L, luaF_capturecell(cl, upvalue), &receiver);
+        /* Global names usually live in a flat environment. Keep the
+        ** validated hit in dispatch, with the original receiver intact
+        ** for tracing, a layout change or an __index lookup. */
+        TValue value;
+        if (ttistable(&receiver) &&
+            luaH_scanfield(hvalue(&receiver), tsvalue(key), &value, 0) &&
+            !luaC_tracing(L)) {
+          setobj2s(L, ra, &value);
+          vmbreak;
+        }
         vmtableget(&receiver, key, LUA_VM_READSHORT, tsvalue(key), upvalue + 1u);
         vmbreak;
       }

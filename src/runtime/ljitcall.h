@@ -166,22 +166,14 @@ typedef struct LuaScanCache {
 ** with this stack before scanning it. Writers still run concurrently. */
 l_sinline int scanshort (lua_State *L, TValue *dst, const TValue *receiver,
                          const TValue *key) {
-  Table *table;
+  TValue value;
+  int slot;
   if (!ttistable(receiver)) return 0;
-  table = hvalue(receiver);
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED) {
-    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-    if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
-        !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG))) {
-      TValue value;
-      int slot = luaH_scanflatshort(table, nodes, tsvalue(key), layout, &value, 1);
-      if (slot) {
-        if (slot < 0) setnilvalue(dst);
-        else setobj(L, dst, &value);
-        return 1;
-      }
-    }
+  slot = luaH_scanfield(hvalue(receiver), tsvalue(key), &value, 1);
+  if (slot) {
+    if (slot < 0) setnilvalue(dst);
+    else setobj(L, dst, &value);
+    return 1;
   }
   return luaJ_scanmiss(L, dst, receiver, key);
 }

@@ -206,6 +206,30 @@ for i=1,4 do
   assert(require(name)=='original preload')
 end
 
+do
+  -- The searcher list can itself be supplied by a metamethod. A probe
+  -- must not run it twice or bypass a replacement made during lookup.
+  local reads=0
+  package.searchers=nil
+  setmetatable(package,{__index=function(t,key)
+    assert(key=='searchers')
+    reads=reads+1
+    rawset(t,key,searchers)
+    collectgarbage('collect')
+    return {function(request)
+      assert(request==name)
+      return function() return 'temporary loader' end, 'temporary origin'
+    end}
+  end})
+  package.loaded[name]=nil
+  local value,source=require(name)
+  assert(reads==1 and value=='temporary loader' and source=='temporary origin')
+  setmetatable(package,nil)
+  package.loaded[name]=nil
+  value,source=require(name)
+  assert(value=='original preload' and source==':preload:')
+end
+
 local calls,returns=0,0
 debug.sethook(function(event)
   if debug.getinfo(2,'f').func==preload_searcher then

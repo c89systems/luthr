@@ -568,6 +568,22 @@ l_sinline __attribute__((always_inline)) int luaH_scanflatshort (
   return 0;
 }
 
+/* A managed reader can probe a shared flat image without retaining
+** a bucket pointer. The caller excludes tracing or discards the result. */
+l_sinline __attribute__((always_inline)) int luaH_scanfield (
+    Table *table, TString *key, TValue *value, int indexing) {
+  uint64_t layout;
+  Node *nodes;
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
+    return 0;
+  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if ((layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
+      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)))
+    return 0;
+  return luaH_scanflatshort(table, nodes, key, layout, value, indexing);
+}
+
 /* A prediction is an index, never a borrowed address. Recheck the
 ** current size, key and value even after a successful prediction. */
 l_sinline int luaH_checkslot (Table *table, TString *key, unsigned index,

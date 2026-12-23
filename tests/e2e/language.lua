@@ -1441,6 +1441,28 @@ do
     equal(read_chunks(binary, width, 'b')(), payload)
   end
 end
+do
+  -- Reuse one global read across replacements, hash growth, a missing
+  -- key and a new environment. The missing key must run __index once.
+  local read=assert(load('return portable_global_value', 'global-read', 't', _G))
+  portable_global_value=false
+  assert(read()==false)
+  portable_global_value={answer=42}
+  assert(read().answer==42)
+  portable_global_value=nil
+  local misses=0
+  local env=setmetatable({portable_global_value=11},{__index=function(t,key)
+    misses=misses+1
+    collectgarbage('collect')
+    rawset(t,key,19)
+    return 17
+  end})
+  assert(debug.setupvalue(read,1,env))
+  for i=1,128 do env['filler'..i]=i end
+  assert(read()==11)
+  env.portable_global_value=nil
+  assert(read()==17 and read()==19 and misses==1)
+end
 local hooks=0
 debug.sethook(function() hooks=hooks+1 end,'',7)
 local sum=0

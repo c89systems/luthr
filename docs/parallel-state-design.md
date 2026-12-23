@@ -124,6 +124,16 @@ registry binding, layout and partition revision. A miss reads the actual
 registry. Only a reader that can still claim the sampled sequence may
 publish a replacement. Concurrent readers can proceed without waiting.
 
+On a cache miss, `require` retains the selected loaded table even if the
+loader replaces the registry entry. For a single short module name with
+no embedded zero, the VM can probe the current package, searcher list
+and preload table without calling Lua. If the first searcher is the
+built-in preload searcher and the loader is a function, the VM pushes
+the loader and its arguments directly. It keeps four temporary roots for
+the key, loaded table, origin and result. Hooks, pending collector work,
+metamethods and custom searchers use the full search path. Both paths
+call the loader once and apply the same cache and return-value rules.
+
 Named registry reads can also use a stack's cache of binding snapshots.
 The address of the supplied name selects a starting slot. Both native and
 managed readers probe up to four slots and compare the complete name.
@@ -693,6 +703,13 @@ lifetimes, so readers can complete with retained storage. Finalizers enter
 protected execution after the relevant collector boundary.
 
 ## VM and code generation
+
+The interpreter and native read loops share a bounded lookup for short
+string keys in shared flat tables. For a captured table such as `_ENV`,
+the interpreter can use a hit after checking the key, value and layout
+version. It falls back to ordinary lookup on a miss, while tracing or
+when the table uses a different representation. This preserves the
+original receiver for `__index`.
 
 The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
