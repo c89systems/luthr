@@ -447,7 +447,7 @@ static int resume_method(lua_State *L, int status, lua_KContext context) {
 }
 
 static int native_method(lua_State *L) {
-  /* The field key was argument two in the preceding __index frame. */
+  /* A preceding __index can leave a field key in its second slot. */
   require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
   require(lua_gettop(L) == 1);
   require(++methods == 1);
@@ -468,15 +468,7 @@ static int native_method(lua_State *L) {
   return action == YIELD_METHOD ? lua_yield(L, 2) : 2;
 }
 
-static int native_field(lua_State *L) {
-  require(lua_gettop(L) == 2 && lua_istable(L, 1));
-  require(!strcmp(lua_tostring(L, 2), "child") && ++fields == 1);
-  if (action == FAIL_FIELD)
-    return luaL_error(L, "failed field");
-  if (action == INSTALL_HOOK)
-    lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
-  if (action == GROW_STACK)
-    require(lua_checkstack(L, 2048));
+static void push_child(lua_State *L) {
   lua_newtable(L);
   if (action == FORWARDED) {
     lua_newtable(L);
@@ -490,12 +482,25 @@ static int native_field(lua_State *L) {
   lua_setfield(L, -2, "read");
   if (action == FORWARDED)
     lua_setmetatable(L, -2);
+}
+
+static int native_field(lua_State *L) {
+  require(lua_gettop(L) == 2 && lua_istable(L, 1));
+  require(!strcmp(lua_tostring(L, 2), "child") && ++fields == 1);
+  if (action == FAIL_FIELD)
+    return luaL_error(L, "failed field");
+  if (action == INSTALL_HOOK)
+    lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
+  if (action == GROW_STACK)
+    require(lua_checkstack(L, 2048));
+  push_child(L);
   return action == YIELD_FIELD ? lua_yield(L, 1) : 1;
 }
 
 /* Resume with the yielded values as results of the interrupted call.
  * Neither __index nor the method may execute twice on a side exit. */
-static unsigned run_field(lua_State *L, int ref, int interval, int full) {
+static unsigned run_field(lua_State *L, int ref, int interval, int full,
+                          int present) {
   lua_State *co = lua_newthread(L);
   int n;
   fields = methods = 0;
@@ -509,6 +514,10 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full) {
   lua_pushcfunction(co, native_field);
   lua_setfield(co, -2, "__index");
   lua_setmetatable(co, -2);
+  if (present) {
+    push_child(co);
+    lua_setfield(co, -2, "child");
+  }
   int status = lua_resume(co, NULL, 1, &n);
   if (action == YIELD_FIELD || action == YIELD_METHOD ||
       action == REPLACE_RECEIVER) {
@@ -517,7 +526,7 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full) {
     lua_gc(L, LUA_GCCOLLECT);
     status = lua_resume(co, NULL, n, &n);
   }
-  require(fields == 1 &&
+  require(fields == !present &&
           methods == (action != FAIL_FIELD && action != LUA_METHOD));
   if (action == FAIL_FIELD || action == FAIL_METHOD) {
     const char *reason =
@@ -542,12 +551,18 @@ static void check_field_calls(lua_State *L) {
                         " return a,b end") == LUA_OK);
   for (int i = 0; i < 2; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    for (action = DIRECT; action <= FAIL_METHOD; ++action)
-      run_field(L, ref, 0, 0);
-    action = FORWARDED;
-    for (int interval = 1; interval <= 8; ++interval) {
-      unsigned ordinary = run_field(L, ref, interval, 1);
-      require(ordinary == run_field(L, ref, interval, 0));
+    for (int present = 0; present < 2; ++present) {
+      for (action = DIRECT; action <= FAIL_METHOD; ++action) {
+        if (present && (action == FAIL_FIELD || action == YIELD_FIELD ||
+                        action == INSTALL_HOOK))
+          continue;
+        run_field(L, ref, 0, 0, present);
+      }
+      action = FORWARDED;
+      for (int interval = 1; interval <= 8; ++interval) {
+        unsigned ordinary = run_field(L, ref, interval, 1, present);
+        require(ordinary == run_field(L, ref, interval, 0, present));
+      }
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }

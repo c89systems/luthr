@@ -950,19 +950,24 @@ functions with captured locals. Each call checks its current target and
 publishes a real C frame. A change to a Lua callee resumes ordinary
 dispatch at that call, preserving the results of preceding calls.
 
-A field lookup followed by a method call with no explicit arguments,
-such as `request.headers:count()`, can also use one withdrawal from
-managed execution. The VM checks that the field is absent from a small
-private table and that its current `__index` is a light C function.
-After the callback, a short storage claim protects the method lookup on
-the returned table. The VM checks the receiver and method again on every
-call. The receiver is the method's only argument, so the VM publishes
-its table type directly and keeps the table rooted in the new C frame.
-Replacing the receiver invalidates that observation. The VM releases
-the claim before invoking the method, which can yield or raise an error.
-If a check fails after `__index` returns, execution resumes at the method
-lookup without repeating the field access. An instruction hook due
-between the calls also returns control to the interpreter.
+For a field followed by a method call with no explicit arguments, such
+as `request.headers:count()`, the VM first checks the field on a small
+private table. If the field is present, the VM keeps the managed slot
+through method lookup and enters a light C method through the ordinary
+C call boundary.
+
+If the field is absent and `__index` is a light C function, the VM can
+use one withdrawal from managed execution for both calls. After
+`__index` returns, a short storage claim protects the method lookup on
+the returned table. The receiver is the method's only argument, so the
+VM publishes its table type directly and keeps the table rooted in the
+new C frame. Replacing the receiver invalidates that observation. The
+VM releases the claim before invoking the method.
+
+Both paths check the current receiver, method and hook budget on each
+call. If a check fails after the field access, the interpreter resumes
+at the method lookup without repeating the access. The method can yield
+or raise an error in the usual way.
 
 ### Native backends
 

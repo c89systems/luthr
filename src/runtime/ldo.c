@@ -1440,15 +1440,20 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   leaveloopstack(frame);
 }
 
+/* Table __index begins the sequence. Only a repeated userdata
+** lookup can publish an append lease while already detached. */
+enum LoopCallKind { LOOP_CALL, TABLE_INDEX, USERDATA_INDEX };
+
 /* A scalar loop continues under a stack ticket while its managed slot
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
-    StkId argtop, const Instruction *at, unsigned status, int method,
+    StkId argtop, const Instruction *at, unsigned status, enum LoopCallKind kind,
     LuaArgumentPublisher publish, uint64_t field, int counted) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
+  int method = kind != LOOP_CALL;
   int n;
   --L->poll_remaining;
   L->nCcalls += method;
@@ -1458,6 +1463,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     L->top.p = argtop;
     if (method) {
       LuaStackGate *gate = &L->stack_gate;
+      lua_assert(kind == USERDATA_INDEX);
       /* The generated call carries the packed key. The carrier may keep
       ** the idle append offer after releasing its storage ticket. */
       LuaStackWord idle = luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))
@@ -1481,7 +1487,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     if (context == NULL) return 0;
   }
   n = (*function)(L);
-  if (method) luaX_endappend(&L->stack_gate);
+  if (kind == USERDATA_INDEX) luaX_endappend(&L->stack_gate);
   if (retainloopstack(frame, method)) {
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&
@@ -1533,6 +1539,20 @@ static FIELD_SEQUENCE void publishreceiver (LuaStackGate *gate, StkId arguments)
                    __ATOMIC_RELEASE);
 }
 
+/* The same bounded lookup serves __index and forwarded methods. Keep
+** the common shared flat image close to the sequence and let the general
+** probe handle other layouts. */
+static FIELD_SEQUENCE int fieldprobe (global_State *g, Table *table,
+                                       TString *key, TValue *out) {
+  return luaH_scanfield(table, key, out, 0) || luaH_probeshort(g, table, key, out);
+}
+
+/* A miss leaves the result untouched, even when it aliases the receiver. */
+static FIELD_SEQUENCE lu_byte localfield (Table *table, TString *key,
+                                           TValue *out) {
+  return luaH_localshort(table, key, out);
+}
+
 /* Keep the slot available between an __index callback and a method on
 ** the returned object. Each side exit names the first unfinished word. */
 FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
@@ -1544,46 +1564,49 @@ FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
   const TValue *k = frame.closure->p->k;
   const TValue *key = k + GETARG_C(entry[0]);
   TValue method, index;
-  NativeStackContext *context;
   Table *table;
   int n;
   if (!ttistable(receiver) || ci->u.l.captures || L->poll_remaining <= 2 ||
       !strisinterned(tsvalue(key))) return 0;
   table = hvalue(receiver);
-  if (!luaH_privateindex(L, table) || !table->metatable ||
-      !luaH_smallhash(table->node) || luaC_tracing(L) ||
-      !tagisempty(luaH_localshort(table, tsvalue(key), &method)) ||
-      !luaH_probeshort(G(L), table->metatable, G(L)->tmname[TM_INDEX], &method) ||
-      !checktag(&method, LUA_VLCF)) return 0;
-  context = loopcallcontext(&frame, func + 3);
-  if (context == NULL) return 0;
-  setobj2s(L, func, &method);
-  setobj2s(L, func + 1, receiver);
-  setobj2s(L, func + 2, key);
-  ++L->poll_remaining;  /* dispatch already charged the field */
-  if (!callloopnative(&frame, context, func, func + 3, entry, 2, 1, NULL, 0, mask)) {
-    --L->poll_remaining;
-    return 0;
+  if (!luaH_privateindex(L, table) || !luaH_smallhash(table->node) ||
+      luaC_tracing(L)) return 0;
+  if (tagisempty(localfield(table, tsvalue(key),
+                            s2v(frame.base + GETARG_A(entry[0]))))) {
+    NativeStackContext *context;
+    if (!table->metatable ||
+        !fieldprobe(G(L), table->metatable, G(L)->tmname[TM_INDEX], &method) ||
+        !checktag(&method, LUA_VLCF)) return 0;
+    context = loopcallcontext(&frame, func + 3);
+    if (context == NULL) return 0;
+    setobj2s(L, func, &method);
+    setobj2s(L, func + 1, receiver);
+    setobj2s(L, func + 2, key);
+    ++L->poll_remaining;  /* dispatch already charged the field */
+    if (!callloopnative(&frame, context, func, func + 3, entry, 2, TABLE_INDEX,
+                        NULL, 0, mask)) {
+      --L->poll_remaining;
+      return 0;
+    }
+    if (!frame.detached) return 1;
   }
-  /* The field has committed. A callback can move the stack, install
-  ** hooks or return a different receiver on every invocation. Recheck
-  ** SELF under the storage ticket before publishing the next frame. */
-  if (!frame.detached) return 1;
+  /* A direct field hit keeps managed admission. After __index the
+  ** storage ticket retains the method until the C frame is published. */
   receiver = s2v(frame.base + GETARG_B(entry[1]));
   key = k + GETARG_C(entry[1]);
   if (ci->u.l.captures || !ttistable(receiver) || !strisinterned(tsvalue(key)) ||
       L->poll_remaining <= 2 || (mask && luaG_hookremaining(L) <= 2)) goto finish;
   table = hvalue(receiver);
   if (!luaH_privateindex(L, table) || !luaH_smallhash(table->node)) goto finish;
-  if (tagisempty(luaH_localshort(table, tsvalue(key), &method))) {
+  if (tagisempty(localfield(table, tsvalue(key), &method))) {
     if (!table->metatable ||
-        !luaH_probeshort(G(L), table->metatable, G(L)->tmname[TM_INDEX], &index) ||
+        !fieldprobe(G(L), table->metatable, G(L)->tmname[TM_INDEX], &index) ||
         !ttistable(&index) ||
-        !luaH_probeshort(G(L), hvalue(&index), tsvalue(key), &method)) goto finish;
+        !fieldprobe(G(L), hvalue(&index), tsvalue(key), &method)) goto finish;
   }
   func = frame.base + GETARG_A(entry[1]);
   if (!checktag(&method, LUA_VLCF) || gethookmask(L) != mask ||
-      !loopcallcontext(&frame, func + 2)) goto finish;
+      (frame.detached && !loopcallcontext(&frame, func + 2))) goto finish;
   setobj2s(L, func + 1, receiver);
   setobj2s(L, func, &method);
   if (mask) L->hookcount -= 2;
@@ -1591,12 +1614,16 @@ FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
   ci->u.l.rootpc = entry + 2;
   ci->u.l.savedpc = entry + 3;
   L->top.p = func + 2;
+  if (!frame.detached) {
+    luaD_precallC(L, func, GETARG_C(entry[2]), fvalue(&method), 0);
+    return 3;
+  }
   publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
   n = (*fvalue(&method))(L);
-  finishloopnative(&frame, context, entry + 2, 0, n);
+  finishloopnative(&frame, frame.detached, entry + 2, 0, n);
   return 3;
  finish:
-  luaD_finishloopstack(&frame, 1);
+  if (frame.detached) luaD_finishloopstack(&frame, 1);
   return 1;
 }
 
@@ -1617,7 +1644,7 @@ luaAT_entry(, int, luaD_countedcall,
   if (context == NULL) return 0;
   /* The interpreter already charged the entry word. */
   if (offset != 0) --L->hookcount;
-  done = callloopnative(frame, context, func, top, at, GETARG_C(*at), 0,
+  done = callloopnative(frame, context, func, top, at, GETARG_C(*at), LOOP_CALL,
                         NULL, 0, 1);
   if (!done && offset != 0) ++L->hookcount;
   return done;
@@ -1722,7 +1749,8 @@ luaAT_entry(, int, luaD_tryloopcall,
   }
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 1, 0, publish, 0, 0);
+  return callloopnative(frame, context, func, top, at, 1, LOOP_CALL,
+                        publish, 0, 0);
 }
 
 luaAT_entry(, int, luaD_tryloopresults,
@@ -1772,7 +1800,8 @@ luaAT_entry(, int, luaD_tryloopresults,
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, results, 0, publish, 0, 0);
+  return callloopnative(frame, context, func, top, at, results, LOOP_CALL,
+                        publish, 0, 0);
 }
 
 l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
@@ -1966,8 +1995,8 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
       setfvalue(s2v(func), function);
       setobj2s(L, func + 1, object);
       setobj2s(L, func + 2, key);
-      completed = callloopnative(frame, context, func, func + 3, at, 2, 1,
-                                  NULL, field, 0);
+      completed = callloopnative(frame, context, func, func + 3, at, 2,
+                                  USERDATA_INDEX, NULL, field, 0);
       if (completed) return completed;
     }
     if (frame->detached != NULL) return 0;
