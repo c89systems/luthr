@@ -752,7 +752,7 @@ typedef struct global_State {
   int task_admission_closed;  /* writers hold world and all task shards */
   unsigned task_stops;  /* atomic count of admitted/running tasks with a stop */
   TString *operation_error;
-  l_mem GCbytes;  /* atomic charged storage, including pending destruction */
+  l_mem GCprivate;  /* atomic charged storage outside shared collection */
   l_mem GCused;  /* atomic logical storage paced by shared collection */
   l_mem GCstep;  /* atomic logical byte threshold for a collector step */
   l_mem GCretired;  /* atomic logically dead storage awaiting physical credits */
@@ -927,9 +927,21 @@ union GCUnion {
 	check_exp(novariant((v)->tt) >= LUA_TSTRING, cast(GCObject*, v))
 
 
-/* actual number of total memory allocated */
-#define gettotalbytes(g) __atomic_load_n(&(g)->GCbytes, __ATOMIC_RELAXED)
 #define getgcbytes(g) __atomic_load_n(&(g)->GCused, __ATOMIC_RELAXED)
+
+/* The running pacer uses only GCused. Live samples can straddle a transfer
+** between counters. Exact totals require a stop and batch publication. */
+l_sinline l_mem getlivebytes (const global_State *g) {
+  lu_mem bytes = cast(lu_mem, getgcbytes(g));
+  bytes += cast(lu_mem, __atomic_load_n(&g->GCprivate, __ATOMIC_RELAXED));
+  return cast(l_mem, bytes);
+}
+
+l_sinline l_mem gettotalbytes (const global_State *g) {
+  lu_mem bytes = cast(lu_mem, getlivebytes(g));
+  bytes += cast(lu_mem, __atomic_load_n(&g->GCretired, __ATOMIC_RELAXED));
+  return cast(l_mem, bytes);
+}
 
 l_sinline l_mem luaM_shareddebt (const lua_State *L) {
   LuaAllocationDebt withdrawn;

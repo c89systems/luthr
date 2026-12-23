@@ -719,14 +719,21 @@ enrollment take place outside the bucket claim.
 
 ### Collector pacing and sweep
 
-The VM tracks total allocated bytes and the shared collector's pacing
-charge separately. A task nursery contributes to the total. Promoting
-an object to the shared heap adds its size to the shared charge without
-changing the total. Retirement removes the shared charge, and the total
-falls when the VM frees the storage.
+The VM counts shared, task-private and retired bytes separately. The
+collector compares shared usage with the pacing thresholds. Private
+turnover can bring the next step forward as described above. Each stack
+batches changes to total and shared bytes. Their difference gives the
+change in private bytes, so publishing a batch of shared allocations
+updates just one global counter.
+
+Promotion moves a charge from private to shared storage. Retirement
+moves it from shared to retired storage. Neither changes the total,
+which falls when the VM frees the storage. The GC profiler samples
+shared and private bytes for its live memory peak. A running sample
+can straddle a transfer between counters.
 
 For `LUA_GCCOUNT` and `LUA_GCCOUNTB`, the VM stops the world and publishes
-local batches before reading the total. Each API call takes its own
+local batches before summing all three counters. Each API call takes its own
 snapshot, so a concurrent allocation can change the total between calls.
 
 During a major sweep, a worker's page claim keeps the current mark stamp

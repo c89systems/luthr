@@ -1018,7 +1018,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   memset(&g->sweep_plan, 0, sizeof(g->sweep_plan));
   g->gray = g->grayagain = NULL;
   g->weak = g->ephemeron = g->allweak = NULL;
-  g->GCbytes = sizeof(global_State);
+  g->GCprivate = 0;
   g->GCused = sizeof(global_State);
   g->GCmarked = 0;
   g->GCstep = 0;

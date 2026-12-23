@@ -292,6 +292,40 @@ static void transfers(lua_State *L, l_mem bytes) {
   require(reported_bytes(L) == before && getgcbytes(G(L)) == shared);
 }
 
+/* A batch can release private storage, allocate shared storage and return
+ * a retired block together. Only the shared allocation affects pacing. */
+static void mixed_charges(lua_State *L) {
+  enum { local = 721, retired = 307, shared = 1021 };
+  global_State *g = G(L);
+  l_mem before = reported_bytes(L);
+  l_mem paced = getgcbytes(g), live = getlivebytes(g);
+  lua_lock(L);
+  void *a = luaM_alloccontrol(L, local);
+  void *b = luaM_alloccontrol(L, retired);
+  require(a != NULL && b != NULL);
+  luaM_privatebytes(L, local);
+  luaW_stop(L);
+  luaM_retire_(L, b, retired);
+  luaW_start(L);
+  lua_unlock(L);
+  require(reported_bytes(L) == before + local + retired);
+  require(getlivebytes(g) == live + local && getgcbytes(g) == paced);
+
+  lua_lock(L);
+  void *c = luaM_alloccontrol(L, shared);
+  require(c != NULL);
+  luaM_freeprivate_(L, a, local);
+  luaM_free_(L, b, retired);
+  lua_unlock(L);
+  require(reported_bytes(L) == before + shared);
+  require(getlivebytes(g) == live + shared && getgcbytes(g) == paced + shared);
+
+  lua_lock(L);
+  luaM_free_(L, c, shared);
+  lua_unlock(L);
+  require(reported_bytes(L) == before && getgcbytes(g) == paced);
+}
+
 static void publication(lua_State *L, const char *kind) {
   lua_State *peer = lua_newthread(L);
   void *first, *second = NULL;
@@ -346,6 +380,7 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "transfers") == 0) {
     transfers(L, 513);
     transfers(L, LUA_DEBT_BATCH + 1);
+    mixed_charges(L);
   } else if (strcmp(argv[1], "single_incremental") == 0 ||
              strcmp(argv[1], "single_generational") == 0) {
     int minor = strcmp(argv[1], "single_generational") == 0;

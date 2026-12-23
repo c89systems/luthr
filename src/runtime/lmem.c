@@ -71,13 +71,10 @@
 
 #define firsttry(L,block,os,ns)    callfrealloc(L, block, os, ns)
 
-static void accountassist (lua_State *L, l_mem change) {
+static __attribute__((noinline)) void recordassist (lua_State *L, l_mem change) {
   LuaWorld *world = &G(L)->world;
   uint64_t epoch;
   lu_mem bytes;
-  if (change >= 0 || L->reclaiming || !completestate(G(L)) ||
-      (!luaC_hasreclaimers(L) && !luaC_tracing(L) && !luaC_sweeping(L)))
-    return;
   epoch = __atomic_load_n(&world->work_epoch, __ATOMIC_ACQUIRE);
   if (L->assist_epoch != epoch) {
     L->assist_epoch = epoch;
@@ -94,6 +91,13 @@ static void accountassist (lua_State *L, l_mem change) {
   }
 }
 
+l_sinline void accountassist (lua_State *L, l_mem change) {
+  if (change >= 0 || L->reclaiming || !completestate(G(L)) ||
+      (!luaC_hasreclaimers(L) && !luaC_tracing(L) && !luaC_sweeping(L)))
+    return;
+  recordassist(L, change);
+}
+
 static LuaAllocationDebt takewithdrawn (lua_State *L) {
   LuaAllocationDebt withdrawn;
   withdrawn.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_ACQUIRE);
@@ -102,12 +106,19 @@ static LuaAllocationDebt takewithdrawn (lua_State *L) {
   return withdrawn;
 }
 
+/* Local batches bound both total allocation and pacing debt. Publish the
+** disjoint charges so a purely shared batch changes one global counter.
+** Promotion has zero total and transfers the charge out of private storage. */
+l_sinline void publishcharges (global_State *g, l_mem total, l_mem shared) {
+  if (l_likely(shared != 0))
+    __atomic_fetch_sub(&g->GCused, shared, __ATOMIC_RELAXED);
+  if (l_unlikely(total != shared))
+    __atomic_fetch_sub(&g->GCprivate, total - shared, __ATOMIC_RELAXED);
+}
+
 void luaM_publishwithdrawn (lua_State *L) {
   LuaAllocationDebt withdrawn = takewithdrawn(L);
-  if (withdrawn.batch.total != 0)
-    __atomic_fetch_sub(&G(L)->GCbytes, withdrawn.batch.total, __ATOMIC_RELAXED);
-  if (withdrawn.batch.shared != 0)
-    __atomic_fetch_sub(&G(L)->GCused, withdrawn.batch.shared, __ATOMIC_RELAXED);
+  publishcharges(G(L), withdrawn.batch.total, withdrawn.batch.shared);
 }
 
 void luaM_flushdebt (lua_State *L) {
@@ -118,12 +129,9 @@ void luaM_flushdebt (lua_State *L) {
   accountassist(L, L->allocation_debt.batch.shared);
   L->allocation_debt.pending = 0;
   L->reclaim_credit = 0;
-  if (debt != 0) __atomic_fetch_sub(&G(L)->GCbytes, debt, __ATOMIC_RELAXED);
-  if (shared != 0) __atomic_fetch_sub(&G(L)->GCused, shared, __ATOMIC_RELAXED);
-  if (reclaimed != 0) {
+  publishcharges(G(L), debt, shared);
+  if (reclaimed != 0)
     __atomic_fetch_sub(&G(L)->GCretired, reclaimed, __ATOMIC_RELAXED);
-    __atomic_fetch_sub(&G(L)->GCbytes, reclaimed, __ATOMIC_RELAXED);
-  }
 }
 
 void luaM_privatebytes (lua_State *L, l_mem change) {
@@ -174,8 +182,7 @@ static void accountowned (lua_State *L, l_mem change, int exclusive, int shared)
   if (exclusive || change >= LUA_DEBT_BATCH || change <= -LUA_DEBT_BATCH) {
     luaM_flushdebt(L);
     if (shared && !exclusive) accountassist(L, change);
-    __atomic_fetch_sub(&G(L)->GCbytes, change, __ATOMIC_RELAXED);
-    if (shared) __atomic_fetch_sub(&G(L)->GCused, change, __ATOMIC_RELAXED);
+    publishcharges(G(L), change, shared ? change : 0);
   }
   else {
     int32_t total = L->allocation_debt.batch.total + cast(int32_t, change);
@@ -917,7 +924,6 @@ l_sinline void freememory (lua_State *L, void *block, size_t osize, int shared) 
     if (osize >= LUA_DEBT_BATCH) {
       luaM_flushdebt(L);
       __atomic_fetch_sub(&G(L)->GCretired, cast(l_mem, osize), __ATOMIC_RELAXED);
-      __atomic_fetch_sub(&G(L)->GCbytes, cast(l_mem, osize), __ATOMIC_RELAXED);
     }
     else {
       L->reclaim_credit += cast(l_mem, osize);
