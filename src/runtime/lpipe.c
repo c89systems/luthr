@@ -619,29 +619,19 @@ static void pushreceipt (lua_State *L, const TValue *chunk) {
   L->top.p++;
 }
 
-enum { BUFFER_BUSY = -2 };
-
-/* Multi-slot userdata writers claim the same odd sequence in tryaccess.
-** A direct writer must finish without waiting or touching collector edges.
+/* A direct writer must finish without waiting or touching collector edges.
 ** The transport is private to the writer only while no wait lease exists.
 ** An unsuccessful probe leaves both the channel and Lua stack unchanged. */
-static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
-  int n = -1;
-  uint64_t before = __atomic_load_n(&owner->sequence, __ATOMIC_RELAXED);
-  if ((before & 1) || __atomic_load_n(&owner->access.word, __ATOMIC_ACQUIRE) ||
-      !__atomic_compare_exchange_n(&owner->sequence, &before, before + 1, 0,
-          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-    return BUFFER_BUSY;
-  Pipe *pipe = checkedpipe(L, owner);
-  if (pipe != NULL && pipe->ready && !pipe->leased && pipe->values &&
-      !pipe->rendezvous) {
+static int trybuffer (lua_State *L, StkId func, Udata *owner, Pipe *pipe,
+                      int sending) {
+  if (pipe->ready && !pipe->leased && pipe->values && !pipe->rendezvous) {
     lua_assert(pipe->calls == 0);
     if (sending && !pipe->closed && pipe->count < pipe->capacity) {
       TValue *slot = tailslot(owner, pipe);
       if (!iscollectable(slot)) {
         luaA_store(L, slot, s2v(func + 2));
         pipe->count++;
-        n = 0;
+        return 0;
       }
     }
     else if (!sending && pipe->count != 0) {
@@ -651,12 +641,11 @@ static int trybuffer (lua_State *L, StkId func, Udata *owner, int sending) {
         __atomic_store_n(&chunk->tt_, LUA_VNIL, __ATOMIC_RELEASE);
         if (++pipe->head == pipe->capacity) pipe->head = 0;
         pipe->count--;
-        n = 2;
+        return 2;
       }
     }
   }
-  __atomic_store_n(&owner->sequence, before + 2, __ATOMIC_RELEASE);
-  return n;
+  return -1;
 }
 
 /* Use the caller's admission for scalar sends and channel reads. A miss
@@ -673,6 +662,7 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
   if (owner->nuvalue == 0 || owner->len != pipesize(1)) return -1;
   luaC_tracepointer(L, obj2gco(owner));
   if (owner->nuvalue > 1) {
+    uint64_t before;
     if (!sending && l_unlikely(L->wake_burst != 0)) {
       /* Count the entire burst, including groups published at polls.
       ** Reserve once so an active writer gets the usual bounded retry. */
@@ -683,31 +673,46 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
     /* Keep short scalar transfers on their sequence instead of closing
     ** admission to every other writer. Report contention even when a
     ** retry succeeds so repeated conflicts still guide placement. */
-    while ((n = trybuffer(L, func, owner, sending)) == BUFFER_BUSY) {
-      if (delay > 128 || (delay == 1 &&
-          __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) <= 2)) {
-        n = -1;
+    for (;;) {
+      before = __atomic_load_n(&owner->sequence, __ATOMIC_RELAXED);
+      if (!(before & 1) &&
+          !__atomic_load_n(&owner->access.word, __ATOMIC_ACQUIRE) &&
+          __atomic_compare_exchange_n(&owner->sequence, &before, before + 1,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         break;
-      }
+      if (delay > 128 || (delay == 1 &&
+          __atomic_load_n(&G(L)->scheduler_slots, __ATOMIC_RELAXED) <= 2))
+        goto reserve;
       if (delay == 1) luaSC_writeconflict(L, owner);
       for (unsigned i = 0; i < delay; i++) lua_spinpause();
       delay *= 2;
     }
+    pipe = checkedpipe(L, owner);
+    if (pipe == NULL) {
+      __atomic_store_n(&owner->sequence, before + 2, __ATOMIC_RELEASE);
+      return -1;
+    }
+    n = trybuffer(L, func, owner, pipe, sending);
+    if (n < 0) {
+      /* Never wait here. A competing gate owner may be waiting for
+      ** us to publish the next even version. */
+      held = luaA_tryownership(&owner->access, cast(uintptr_t, luaX_token(L)));
+      if (held == ACCESS_OWNED) goto admitted;
+    }
+    __atomic_store_n(&owner->sequence, before + 2, __ATOMIC_RELEASE);
     if (n >= 0) return n;
   }
  reserve:
-  held = luaA_tryuserdata(L, owner);
-  if (!held) {
-    if (delay == 1) luaSC_writeconflict(L, owner);
-    /* Brief contention is common between withdrawal and a peer send.
-    ** Bound retries before falling back to the ordinary object wait. */
-    for (unsigned retry = 0; retry < 32 && !held; ++retry) {
-      lua_spinpause();
-      held = luaA_tryuserdata(L, owner);
-    }
-    if (!held) return -1;
+  /* Give a peer finishing withdrawal a bounded chance to release the gate. */
+  for (unsigned retry = 0; ; ++retry) {
+    held = luaA_tryuserdata(L, owner);
+    if (held) break;
+    if (retry == 32) return -1;
+    if (retry == 0 && delay == 1) luaSC_writeconflict(L, owner);
+    lua_spinpause();
   }
   pipe = checkedpipe(L, owner);
+ admitted:
   if (pipe != NULL && pipe->ready && pipe->values) {
     /* The object reservation serializes new entrants. Only a call that
     ** dropped it to wait can touch the transport independently. */

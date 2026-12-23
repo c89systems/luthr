@@ -30,7 +30,8 @@ enum { VERSION_ENTER_LOCAL, VERSION_ENTER_SHARED, VERSION_TRY, VERSION_LEAVE };
 static int claimvalues (uint64_t *sequence, int drain) {
   /* Holding the gate closes admission to new scalar transfers. A
   ** transfer that already sampled the free gate can still win the
-  ** sequence. It never waits, calls Lua or takes another lock. Only
+  ** sequence. It cannot wait for the gate. If its one attempt to claim
+  ** the gate fails, it releases the sequence before retrying. Only
   ** ordinary owners drain it. Scanners must be able to defer. */
   while (__atomic_fetch_or(sequence, 1, __ATOMIC_ACQ_REL) & 1) {
     if (!drain) return 0;

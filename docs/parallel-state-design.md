@@ -254,6 +254,10 @@ An ordinary shared writer takes the object gate first, then claims the
 same version on multi-slot userdata. This closes admission while it waits
 for an in-flight scalar transfer to finish. A scanner can defer instead.
 Transfers that need GC barriers, a wakeup or a wait use the object gate.
+If a scalar probe already holds the odd version, it can claim a free gate
+in one attempt and continue under both protections. It never waits for the
+gate while holding the version. If another writer has taken the gate, the
+probe publishes the next even version before trying ordinary admission.
 A waiter sets the lease flag before releasing the gate. New operations
 normally take the transport mutex while the lease is active.
 Close and finalization always take the mutex on a live channel.

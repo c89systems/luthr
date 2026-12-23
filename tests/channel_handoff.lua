@@ -213,6 +213,36 @@ end
 local tasks = require("luthr.tasks")
 if arg[1] == "serial" then assert(tasks.snapshot().slots == 1) end
 
+-- A scalar sender blocked on a full ring must leave the user values
+-- accessible. Replace the head while it waits, then free space or close.
+for _, closing in ipairs({false, true}) do
+    local q, ready = channel(2), channel()
+    q:send(1)
+    q:send(false)
+    spawn(function()
+        ready:send(true)
+        local ok, err = pcall(function() q:send(3) end)
+        assert(ok == not closing and (ok or err:find("closed")))
+        done:send(true)
+    end)
+    assert(ready:recv())
+    while true do
+        local stats = tasks.snapshot()
+        if stats.running == 0 and stats.runnable == 0 then break end
+        os.sleep(1)
+    end
+    assert(debug.setuservalue(q, {ticket = 2}, 1) == q)
+    collectgarbage("collect")
+    if closing then q:close() end
+    assert(q:recv().ticket == 2)
+    assert(done:recv())
+    if not closing then q:close() end
+    assert(q:recv() == false)
+    if not closing then assert(q:recv() == 3) end
+    local value, more = q:recv()
+    assert(value == nil and not more)
+end
+
 -- A host that has just released several parked workers can encounter
 -- a close, explicit finalizer or full buffer before it registers a wait.
 -- The workers stay live until the host has handled the whole response.
