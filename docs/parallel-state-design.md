@@ -393,8 +393,18 @@ the function from the stack after entry.
 
 Inside C, a raw integer read of a private table can use a short stack
 claim for an ordinary array slot or a small hash. The claim excludes
-trace arming and collection. Shared tables, changing layouts and larger
-hash searches use normal managed access.
+trace arming and marking. If the read pushes full userdata, the gate
+can publish its payload address for a subsequent `lua_touserdata` query.
+The stack holds the actual userdata. The next stack mutation consumes
+the observation. Changing layouts and larger hash searches use managed
+access. Integer [registry references](#registry-references-and-binding-caches)
+have their own shared read path.
+
+A C method reached through `__index` can create another table, bind a
+named metatable and store a field on the receiver. The metatable can
+change between calls. Each bounded operation checks the current stack
+and [private table](#allocation-and-garbage-collection) independently.
+If a check fails, the API enters managed execution for that operation.
 
 ### Callback admission and revocation
 
@@ -562,6 +572,20 @@ the allocator. Full collection, emergency collection, allocator replacement
 and shutdown release the reserve through the allocator that provided it.
 
 ### Nursery lifetime and allocation charges
+
+Each stack batches changes to total and shared heap bytes. Reaching
+64 KiB in either direction on either counter flushes the batch. A
+bounded allocation checks pressure against shared usage including the
+stack's pending charges. A stopped collector flushes the outstanding
+batches on the publisher lists before processing their objects.
+
+On entry to an opaque C function, a scheduled task can leave a bounded
+batch in a separate atomic word on its stack. Trace arming can collect
+that batch even while the provider stays in C. The task accounts for
+its share of collector work when it withdraws the batch. A raw host
+coroutine entering C through the same frame path publishes its pending
+charges directly. Neither path requires the collector to wait for the
+native function to return.
 
 The task root owns the private allocation nursery across suspension and
 resumption, including its accounting, incremental trace, remembered list

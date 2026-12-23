@@ -13,9 +13,10 @@ make benchmark-embed
 EMBED_SUITE=serial EMBED_SAMPLES=5 EMBED_CALLS=50000 make benchmark-embed
 ```
 
-Set `EMBED_RELEASE` and/or `EMBED_BASELINE` to **absolute paths** to locally
+Set `EMBED_RELEASE` or `EMBED_BASELINE`, or both, to the paths of locally
 built, ABI-compatible Luthr shared libraries to include those revisions.
-Use the same toolchain, configuration and compiler options. The runner
+Use absolute paths because the runner starts in the build tree.
+Keep the toolchain, configuration and compiler options the same. The runner
 loads each library into the same Luthr host binary and checks where
 `lua_resume` resolved. See the [build guide](building.md) for prerequisites.
 
@@ -24,12 +25,14 @@ entire process to a common mask for each case. `EMBED_SAMPLES` accepts
 1 to 999 samples (default 5) and `EMBED_CALLS` accepts 4 to 10,000,000
 calls per reader (default 50,000). `EMBED_SUITE` selects `all` (default),
 `serial`, `concurrent` or `memory`. Each reader performs 1,000 untimed
-warmups before a full collection. Both runtimes use seed zero,
-`luaL_alloc` and the selected collector. Each VM preloads its own policy.
+warmups before a full collection. The host warms the readers one at a
+time before starting any provider threads. Both runtimes use seed zero
+and the selected collector. Timing runs use `luaL_alloc`. Each VM preloads
+its own policy.
 
 ## Work
 
-Serial runs pin to one CPU. They use /42 on heaps of 64 or 16,384 routes
+Serial runs pin to one CPU. They use `/42` on heaps of 64 or 16,384 routes
 under both incremental and generational collection. Each fresh call
 creates a coroutine, anchors it with a registry reference, installs a
 10,000-instruction count hook, loads the function, prepares arguments,
@@ -44,32 +47,44 @@ finishes before the hook fires.
 | eager | Transaction plus seven fields, each a table with full userdata and a named metatable |
 | lazy | Transaction and on-demand creation of the accessed fetch field |
 
-Both transaction forms call a C method to retrieve the path. Only the
-synthetic fetch field has behavior. The **reuse** control runs only the
-lookup operation. It keeps a rooted coroutine, reinstalls the hook and
-uses `lua_pcall` in place of `lua_resume`.
-These handlers never expose the executing coroutine. This control does
-not establish that arbitrary yielding or stateful handlers can be reused.
+Both transaction forms evaluate `lookup(txn.sf:path())`. Each object
+stores its path in a full userdata at index 1. In the eager case the host
+builds the whole transaction before entering Lua. In the lazy case a C
+`__index` method builds and stores `sf` on first access. Both cases then
+call the same C method to read the path. Only `sf` has a fetch method.
+
+The **reuse** control runs only the lookup workload. It keeps a rooted
+coroutine, reinstalls the hook and uses `lua_pcall` in place of `lua_resume`.
+These handlers never expose the executing coroutine. Reuse requires
+separate consideration for yielding or stateful handlers.
 
 ## Host concurrency
 
+Concurrent cases use 16,384 routes and generational collection.
 The runner takes the first three CPUs in the allowed affinity set, or
 all available CPUs if fewer. It varies the reader count from one up to
 that CPU count. All varied-key lookups use this whole mask, including
 the one-reader case. The refresh and fixed-key eager controls run only
 at the maximum reader count. The eager control uses `/42`.
 
-The shared host holds a mutex across the call whenever multiple readers
-or a writer use the VM. The separate control creates a fresh coroutine
-per call in an independent VM per reader. The Luthr idle control creates
-a scheduler and follows the shared host's locking rules.
+| Mode in `summary.tsv` | VM and call boundary | Upstream comparison |
+| --- | --- | --- |
+| `fresh` | Shared VM, fresh coroutine and `lua_resume` | Yes |
+| `reuse` | Shared VM, one rooted coroutine and `lua_pcall` | Yes |
+| `separate` | Independent VM per reader, fresh coroutine and `lua_resume` | Yes |
+| `idle` | Shared VM with a scheduler, same calls as `fresh` | Luthr only |
+| `registered` | One shared VM and one lookup registration for all readers | Luthr only |
+| `per-thread` | One shared VM and a lookup registration per reader | Luthr only |
 
-Two Luthr-only SDK cases register the lookup function once
-for all readers or once per reader on one shared VM. These calls use the
-SDK's protected callback boundary and copy out plain data. They exclude
-transaction objects and host hooks. The single registration admits up to
-the reader count and grows its set of coroutine stacks on demand. The
-per-reader case measures the same shared-heap work with separate registrations.
+In `fresh`, `reuse` and `idle`, the host holds a mutex across the call
+whenever multiple readers or a writer use the VM. This includes preparing
+arguments, consuming results and releasing any registry reference.
+The fixed-key eager control runs in `fresh` and `separate` only.
+
+The `registered` and `per-thread` cases use the SDK's protected callback
+boundary and copy out plain data. They exclude transaction objects and
+host hooks. The shared registration grows its set of coroutine stacks
+on demand.
 The host sets scheduler parallelism and each registration's entry limit
 to the reader count. It allows one more outer callback than readers.
 These cases measure explicit limits. See the [embedding guide](embedding-policy.md)
@@ -101,8 +116,11 @@ sample number. A failed sample suppresses the entire cell's summary.
   all process threads and a final full collection. Heap counts come from
   Lua after full collections and exclude memory used only by the C harness.
 * Host wait counts timed mutex acquisition on reads. SDK queueing is
-  included in latency, with admission retries counted separately. The
-  latest generation observed during the loop can lag the final check.
+  included in latency. The raw `busy` column sums reader admission retries.
+  The writer retries a busy call inside its publication timer. Its retries
+  do not contribute to `busy`. The raw `latest_read` column reports the
+  highest generation seen by any reader during the loop. The per-reader
+  generation checks after the final collection are outside the timers.
   Publication time starts when the writer begins a call and includes
   admission, build and publication. It excludes time awaiting the signal.
 * Memory runs substitute the same counting realloc allocator in both
