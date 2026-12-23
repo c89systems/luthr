@@ -1884,6 +1884,23 @@ static void *collect_children(void *data) {
   return NULL;
 }
 
+/* Pop original C arguments with raw stores, then reuse their slots while
+ * another thread collects. Argument queries must see the current slots. */
+static int complete_record(lua_State *L) {
+  int number = (int)luaL_checkinteger(L, 2);
+  require(lua_gettop(L) == 4 && lua_type(L, 3) == LUA_TSTRING);
+  lua_rawset(L, 1);
+  require(lua_type(L, 3) == LUA_TNONE && lua_type(L, 4) == LUA_TNONE);
+  lua_rawseti(L, 1, 1);
+  require(lua_type(L, 2) == LUA_TNONE);
+  lua_createtable(L, 1, 0);
+  require(lua_type(L, 2) == LUA_TTABLE);
+  *(int *)lua_newuserdatauv(L, sizeof(int), 1) = number;
+  require(lua_type(L, 3) == LUA_TUSERDATA);
+  lua_rawseti(L, 2, 1);
+  return 2;
+}
+
 static void check_concurrent_creation(lua_State *L) {
   struct collection_run run = {lua_newthread(L), 0, 0};
   pthread_t thread;
@@ -1898,19 +1915,28 @@ static void check_concurrent_creation(lua_State *L) {
   for (int i = 0; i < 512; i++) {
     lua_State *child = lua_newthread(L);
     int n, ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    lua_pushcfunction(child, identity);
-    lua_createtable(child, 0, 2);
+    lua_pushcfunction(child, complete_record);
+    lua_createtable(child, 1, 2);
     lua_createtable(child, 0, 1);
     lua_pushliteral(child, "payload");
     *(int *)lua_newuserdatauv(child, sizeof(int), 0) = i;
     lua_rawset(child, -3);
     lua_setfield(child, -2, "record");
-    require(lua_resume(child, L, 1, &n) == LUA_OK && n == 1);
+    lua_pushinteger(child, i);
+    lua_pushliteral(child, "serial");
+    lua_pushinteger(child, i + 1);
+    require(lua_resume(child, L, 4, &n) == LUA_OK && n == 2);
     require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TTHREAD);
     require(lua_tothread(L, -1) == child);
+    require(lua_rawgeti(child, 2, 1) == LUA_TUSERDATA);
+    require(*(int *)lua_touserdata(child, -1) == i);
+    require(lua_rawgeti(child, 1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(child, -1) == i);
+    require(lua_getfield(child, 1, "serial") == LUA_TNUMBER);
+    require(lua_tointeger(child, -1) == i + 1);
     require(lua_getfield(child, 1, "record") == LUA_TTABLE);
-    require(lua_getfield(child, 2, "payload") == LUA_TUSERDATA);
-    require(*(int *)lua_touserdata(child, 3) == i);
+    require(lua_getfield(child, -1, "payload") == LUA_TUSERDATA);
+    require(*(int *)lua_touserdata(child, -1) == i);
     lua_pop(L, 1);
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }
