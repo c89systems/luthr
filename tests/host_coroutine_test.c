@@ -1837,7 +1837,12 @@ static void *fail_once(void *ud, void *ptr, size_t old, size_t size) {
     *fail = 0;
     return NULL;
   }
-  return luaL_alloc(NULL, ptr, old, size);
+  /* Fresh pages need not be zeroed, including after the failed refill. */
+  int fresh = ptr == NULL;
+  void *p = luaL_alloc(NULL, ptr, old, size);
+  if (fresh && p)
+    memset(p, 0xa5, size);
+  return p;
 }
 
 static void check_refill_failure(void) {
@@ -1848,6 +1853,8 @@ static void check_refill_failure(void) {
   fail = 1;
   lua_State *co = lua_newthread(L);
   require(!fail && co == lua_tothread(L, -1));
+  require(lua_status(co) == LUA_OK && lua_gettop(co) == 0);
+  require(lua_type(co, 1) == LUA_TNONE && lua_type(co, 2) == LUA_TNONE);
   lua_pushcfunction(co, identity);
   lua_pushinteger(co, 42);
   int n;

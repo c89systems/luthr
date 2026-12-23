@@ -55,6 +55,11 @@ managed entry still checks the epoch and collector requests after
 acquiring the stack gate. If the epoch has advanced, the child reports
 the new epoch before borrowing table storage.
 
+The runtime initializes the stack gate separately from the surrounding
+thread state. Each range of thread state is cleared from its end in
+fixed-size blocks. The allocation header and the two spare call frames
+lie outside those ranges.
+
 An inline stack starts with its C base frame. Bounded API operations
 initialize each value before advancing the stack top. A guarded read
 uses scratch registers and writes only its results back to the stack.

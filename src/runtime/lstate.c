@@ -410,12 +410,13 @@ static void f_luaopen (lua_State *L, void *ud) {
 }
 
 
-/* Small fixed-size blocks let the compiler use ordinary stores for
-** these short ranges, even when the thread is only pointer-aligned. */
+/* Work from the pointer-aligned gate and frame boundaries so that
+** the byte fields after the allocation header do not misalign every
+** fixed-size store. Clear the remaining prefix last. */
 l_sinline void clearstate (lua_State *L, size_t start, size_t end) {
   while (end - start >= 64) {
-    memset(cast_charp(L) + start, 0, 64);
-    start += 64;
+    end -= 64;
+    memset(cast_charp(L) + end, 0, 64);
   }
   memset(cast_charp(L) + start, 0, end - start);
 }
