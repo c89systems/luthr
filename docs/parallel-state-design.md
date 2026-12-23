@@ -956,11 +956,13 @@ managed execution. The VM checks that the field is absent from a small
 private table and that its current `__index` is a light C function.
 After the callback, a short storage claim protects the method lookup on
 the returned table. The VM checks the receiver and method again on every
-call. It releases the claim before invoking the method, which has its
-own C frame and can yield or raise an error. If a check fails after
-`__index` returns, execution resumes at the method lookup without
-repeating the field access. An instruction hook due between the calls
-also returns control to the interpreter.
+call. The receiver is the method's only argument, so the VM publishes
+its table type directly and keeps the table rooted in the new C frame.
+Replacing the receiver invalidates that observation. The VM releases
+the claim before invoking the method, which can yield or raise an error.
+If a check fails after `__index` returns, execution resumes at the method
+lookup without repeating the field access. An instruction hook due
+between the calls also returns control to the interpreter.
 
 ### Native backends
 

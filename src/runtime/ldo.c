@@ -1518,13 +1518,25 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   return finishloopnative(frame, context, at, method, n);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+#define FIELD_SEQUENCE __attribute__((noinline, section(".luthr_sequences")))
+#else
+#define FIELD_SEQUENCE
+#endif
+
+/* SELF supplies the sole argument. Its type is the complete packed
+** observation and the actual receiver stays rooted in the C frame. */
+static FIELD_SEQUENCE void publishreceiver (LuaStackGate *gate, StkId arguments) {
+  lua_assert(luaW_packargument(s2v(arguments)) == LUA_ARGUMENT_TAG(LUA_VTABLE));
+  UNUSED(arguments);
+  __atomic_store_n(&gate->arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
+                   __ATOMIC_RELEASE);
+}
+
 /* Keep the slot available between an __index callback and a method on
 ** the returned object. Each side exit names the first unfinished word. */
-#if defined(__linux__) && defined(__x86_64__)
-__attribute__((noinline, section(".luthr_sequences")))
-#endif
-unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci, const Instruction *entry,
-                             int mask) {
+FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
+                                            const Instruction *entry, int mask) {
   LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
                          .closure = ci_func(ci), .entry = entry, .bounded = 1 };
   StkId func = ci->top.p;
@@ -1579,7 +1591,7 @@ unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci, const Instruction *entr
   ci->u.l.rootpc = entry + 2;
   ci->u.l.savedpc = entry + 3;
   L->top.p = func + 2;
-  publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), NULL);
+  publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
   n = (*fvalue(&method))(L);
   finishloopnative(&frame, context, entry + 2, 0, n);
   return 3;
@@ -1587,6 +1599,8 @@ unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci, const Instruction *entr
   luaD_finishloopstack(&frame, 1);
   return 1;
 }
+
+#undef FIELD_SEQUENCE
 
 /* A native call can reenter Lua or yield. Commit its count before exposing
 ** the C frame. A failed initial withdrawal has executed no user code. */

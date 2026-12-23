@@ -430,15 +430,33 @@ enum field_action {
   INSTALL_HOOK,
   YIELD_FIELD,
   YIELD_METHOD,
+  REPLACE_RECEIVER,
   FAIL_FIELD,
   FAIL_METHOD
 };
 static enum field_action action;
 static int fields, methods;
 
+static int resume_method(lua_State *L, int status, lua_KContext context) {
+  require(status == LUA_YIELD && context == 1);
+  require(lua_type(L, 1) == LUA_TSTRING && lua_gettop(L) == 1);
+  require(!strcmp(lua_tostring(L, 1), "replacement"));
+  lua_pushinteger(L, 31);
+  lua_pushinteger(L, 47);
+  return 2;
+}
+
 static int native_method(lua_State *L) {
-  require(lua_gettop(L) == 1 && lua_istable(L, 1));
+  /* The field key was argument two in the preceding __index frame. */
+  require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
+  require(lua_gettop(L) == 1);
   require(++methods == 1);
+  if (action == REPLACE_RECEIVER) {
+    lua_pushliteral(L, "replacement");
+    lua_replace(L, 1);
+    require(lua_type(L, 1) == LUA_TSTRING);
+    return lua_yieldk(L, 0, 1, resume_method);
+  }
   if (action == FAIL_METHOD)
     return luaL_error(L, "failed method");
   if (action == GROW_STACK) {
@@ -492,8 +510,10 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full) {
   lua_setfield(co, -2, "__index");
   lua_setmetatable(co, -2);
   int status = lua_resume(co, NULL, 1, &n);
-  if (action == YIELD_FIELD || action == YIELD_METHOD) {
-    require(status == LUA_YIELD && n == (action == YIELD_FIELD ? 1 : 2));
+  if (action == YIELD_FIELD || action == YIELD_METHOD ||
+      action == REPLACE_RECEIVER) {
+    int expected = action == YIELD_FIELD ? 1 : action == YIELD_METHOD ? 2 : 0;
+    require(status == LUA_YIELD && n == expected);
     lua_gc(L, LUA_GCCOLLECT);
     status = lua_resume(co, NULL, n, &n);
   }
