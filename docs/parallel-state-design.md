@@ -478,6 +478,16 @@ The allocating stack initializes a new object's mark before publishing
 its slot or list link. The initial mark needs only an atomic store.
 Updates to a published mark still synchronize with collector activity.
 
+For a small table outside a scheduled task, the VM can take a free
+slot directly from an enrolled page in the current allocation cache.
+This uses the same reservation and publication steps as a bounded
+host allocation. The stack joins the publisher list, charges the bytes
+and records the new table in its nursery. The page stays enrolled and
+receives the next sweep epoch. A cache miss or a failed attempt to join
+the list returns to the ordinary allocator. Task coroutines retain their
+private nursery allocation path. VM initialization and collector-owned
+allocations use the ordinary allocator.
+
 An eligible host coroutine can borrow the VM's allocation and string caches
 again while preparing tables or userdata for another call. Each completed
 resume returns the loan. A yield releases the allocation pages and leaves

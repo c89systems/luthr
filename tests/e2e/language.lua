@@ -990,6 +990,41 @@ do
   assert(key == 'stable' and value == 42 and next(weak,key) == nil)
 end
 
+do
+  -- Keep some mixed constructors alive through a suspended stack while
+  -- the caller allocates from the same size classes and drives collection.
+  local weak = setmetatable({}, {__mode='v'})
+  local function rows()
+    local keep = {}
+    for i = 1, 512 do
+      local row = {i, i+1, payload={i}}
+      weak[i] = row
+      if i % 8 == 0 then keep[i] = row end
+      if i % 64 == 0 then coroutine.yield() end
+    end
+    return keep
+  end
+  local worker = coroutine.create(rows)
+  for _ = 1, 8 do
+    assert(coroutine.resume(worker))
+    local other = {}
+    for i = 1, 64 do other[i] = {-i, 0, payload={-i}} end
+    collectgarbage('step', 8)
+    equal(other[64].payload[1], -64)
+  end
+  collectgarbage('collect')
+  local ok, keep = coroutine.resume(worker)
+  assert(ok and coroutine.status(worker) == 'dead')
+  collectgarbage('collect')
+  for i = 1, 512 do
+    equal(weak[i], keep[i])
+    if i % 8 == 0 then
+      local row = keep[i]
+      assert(row[1] == i and row[2] == i+1 and row.payload[1] == i)
+    end
+  end
+end
+
 local closed, marker = {}, {}
 local function resource(id)
   return setmetatable({}, {__close=function(_,err)

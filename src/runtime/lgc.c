@@ -295,16 +295,21 @@ void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail) {
   publishobjects(L, head, tail, luaC_alloclink(tail), luaW_iscollector(L));
 }
 
-luaAT_entry(static, void, publishslot,
-            (lua_State *L, LuaAllocBlock *block, LuaAllocPage *page),
-            (L, block, page)) {
+l_sinline uint64_t publishblock (lua_State *L, LuaAllocBlock *block,
+                                  LuaAllocPage *page) {
   uint64_t epoch = G(L)->sweep_plan.epoch;
   uintptr_t flags = LUA_BLOCK_COLLECTABLE;
   luaC_noteyoung(G(L));
   if (luaC_sweeping(L)) flags |= luaMP_birth(epoch);
   __atomic_store_n(&block->block.page, cast(uintptr_t, page) | flags,
                    __ATOMIC_RELEASE);
-  luaMP_publishslot(L, page, epoch + 1);
+  return epoch + 1;
+}
+
+luaAT_entry(static, void, publishslot,
+            (lua_State *L, LuaAllocBlock *block, LuaAllocPage *page),
+            (L, block, page)) {
+  luaMP_publishslot(L, page, publishblock(L, block, page));
 }
 
 /* Bootstrap strings can still move to fixedgc. Once initialization ends,
@@ -486,26 +491,18 @@ GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
   return newobjdt(L, tt, sz, offset, 0);
 }
 
-luaAT_entry(, GCObject *, luaC_newtable,
-            (lua_State *L, size_t size, int tasklocal), (L, size, tasklocal)) {
-  return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
-}
-
-/* Start or extend an allocation batch under a stack ticket. Contended
-** enrollment, page refills and GC assistance require admission. */
-GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
 #if !defined(HARDMEMTESTS)
+/* The caller owns the cache and has excluded collector allocation. Take
+** only an enrolled page with a local return or unused slot. */
+l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
+                                   size_t size, lu_byte tt) {
   GCObject *o;
   LuaAllocBlock *block;
   LuaAllocPage *page;
   unsigned pool;
-  if (!L->host_cache || size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0))
-    return NULL;
-  /* The ticket retains the host cache lease. Never resolve a managed
-  ** execution here. Its gate owner may be waiting for this ticket. */
   pool = tt == LUA_VTABLE && size == LUA_TABLE_BARE_BYTES
          ? LUA_ALLOC_TABLE_POOL : luaMP_sizeclass(size);
-  page = G(L)->host_allocation.pages[pool];
+  page = cache->pages[pool];
   if (page == NULL ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
   if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
@@ -522,8 +519,37 @@ GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
     lua_assert(tt == LUA_VUSERDATA);
     gco2u(o)->task_flags = 0;
   }
-  publishslot(L, block, page);
-  L->gc_check_pending = 1;
+  /* The borrowed page is already enrolled and stays in the cache
+  ** for the duration of this claim. */
+  luaMP_young(page, publishblock(L, block, page));
+  return o;
+}
+#endif
+
+luaAT_entry(, GCObject *, luaC_newtable,
+            (lua_State *L, size_t size, int tasklocal), (L, size, tasklocal)) {
+#if !defined(HARDMEMTESTS)
+  if (L->task_owner == NULL && size <= LUA_ALLOC_MAX && completestate(G(L)) &&
+      !luaW_iscollector(L)) {
+    LuaAllocationCache *cache = luaM_localcache(L);
+    if (cache != NULL) {
+      GCObject *o = trylocalobject(L, cache, size, LUA_VTABLE);
+      if (o != NULL) return o;
+    }
+  }
+#endif
+  return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
+}
+
+/* A bounded ticket retains the host cache lease. Never resolve a managed
+** execution here. Its gate owner may be waiting for this ticket. */
+GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
+#if !defined(HARDMEMTESTS)
+  GCObject *o;
+  if (!L->host_cache || size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0))
+    return NULL;
+  o = trylocalobject(L, &G(L)->host_allocation, size, tt);
+  if (o != NULL) L->gc_check_pending = 1;
   return o;
 #else
   UNUSED(L); UNUSED(size); UNUSED(tt);

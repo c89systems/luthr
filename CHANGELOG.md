@@ -22,6 +22,9 @@
 
 ### Changed
 
+- Small table constructors outside scheduled tasks can use the same
+  cached allocation path as host callbacks. Both reuse pages already
+  enrolled for collection.
 - Automatic scheduler sizing now admits up to two outer callbacks per
   managed slot. Native code can overlap even with one slot. Set
   `callback_limit` to one to serialize outer calls across registrations.
