@@ -765,7 +765,11 @@ static __attribute__((noinline)) TString *residentkey (global_State *g,
   index = lmod(hash, size);
   for (step = 0; step < 4; step++) {
     const Node *node = nodes + index;
-    int next;
+    int next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
+    unsigned following = index + cast_uint(next);
+    /* Keep speculative addresses inside the retained image even if a
+    ** concurrent layout change invalidates this link. */
+    __builtin_prefetch(nodes + (following & (size - 1)));
     if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR)) {
       GCObject *key = __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE);
       lu_byte tag = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
@@ -773,9 +777,8 @@ static __attribute__((noinline)) TString *residentkey (global_State *g,
       if (!tagisempty(tag) && matches(gco2ts(key), str, len, hash))
         return gco2ts(key);
     }
-    next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
     if (!next) break;
-    index += cast_uint(next);
+    index = following;
     if (index >= size) break;
   }
   return NULL;

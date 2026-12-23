@@ -1232,6 +1232,56 @@ static void check_changing_keys(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
 }
 
+/* A host can push other strings or mutate the source table after pushing
+ * the argument. Resume must read the selected key at call time. */
+static void check_pending_key(lua_State *L) {
+  require(luaL_dostring(L, "local t={}\n"
+                           "for i=1,64 do t['k'..i]='v'..i end\n"
+                           "return function(k) return t[k] end,t") == LUA_OK);
+  int table = luaL_ref(L, LUA_REGISTRYINDEX);
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, table);
+  for (int i = 0; i < 384; ++i) {
+    char key[16], expected[16];
+    int n, id = 1 + i % 64;
+    lua_State *co = lua_newthread(L);
+    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+    snprintf(key, sizeof(key), "k%d", id);
+    snprintf(expected, sizeof(expected), "v%d", id);
+    lua_pushstring(co, key);
+    if (i % 3 == 0) {
+      snprintf(key, sizeof(key), "k%d", 1 + id % 64);
+      lua_pushstring(co, key);
+      lua_pop(co, 1);
+      snprintf(key, sizeof(key), "k%d", id);
+    }
+    if (i == 160 || i == 288) {
+      for (int j = 0; j < 4 * i; ++j) {
+        lua_pushfstring(L, "extra%d", j);
+        lua_pushinteger(L, j);
+        lua_rawset(L, -4);
+      }
+      if (i == 288)
+        lua_gc(L, LUA_GCCOLLECT);
+    }
+    if (i >= 96) {
+      snprintf(expected, sizeof(expected), "updated%d", i);
+      lua_pushstring(L, expected);
+      lua_setfield(L, -3, key);
+    }
+    require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+    require(lua_type(co, 1) == LUA_TSTRING);
+    require(!strcmp(lua_tostring(co, 1), expected));
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, table);
+  lua_gc(L, LUA_GCRESTART);
+}
+
 static void check_parallel_reads(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -1613,6 +1663,7 @@ int main(int argc, char **argv) {
   check_repeated_reads(L);
   check_read_storage(L);
   check_changing_keys(L);
+  check_pending_key(L);
   check_parallel_reads(L);
   check_reference_changes(L);
   check_reference_handoff(L);

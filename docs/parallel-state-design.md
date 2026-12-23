@@ -687,9 +687,12 @@ ended in a lookup keyed by an argument, the caller can first probe up
 to four nodes in that table's shared flat hash. A live entry in a strong
 table already retains its interned key. The reader checks the layout
 before following the key, then compares the hash, length and all bytes,
-including embedded zeros in a length-delimited input. Only the string
-is reused. The next Lua call still validates its own inputs and reads
-the current value.
+including embedded zeros in a length-delimited input. While checking
+each node, the reader prefetches the next link in the collision chain.
+The prefetch stays within the retained node array even during a resize.
+The reader checks the original index before following the link. Only
+the string is reused. The next Lua call still validates its own inputs
+and reads the current value.
 
 If that probe misses or is ineligible, the reader can probe up to eight
 entries in the intern table, including after cache expiry. During sweep
