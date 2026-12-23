@@ -1296,6 +1296,36 @@ static void *read_after_handoff(void *arg) {
   return NULL;
 }
 
+/* A zero-argument read can still depend on a mutable capture. Switch
+ * between closures on fresh stacks and change the capture while the
+ * same function is hot, without forcing a collection at the change. */
+static void check_zero_argument_reads(lua_State *L) {
+  require(luaL_dostring(L,
+                        "local n = 7; return function() return n, 'cell' end,"
+                        "function() return 11, 'literal' end") == LUA_OK);
+  int literal = luaL_ref(L, LUA_REGISTRYINDEX);
+  int cell = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 128; ++i) {
+    int captured = i >= 32 && i < 96;
+    lua_State *co = lua_newthread(L);
+    int n;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, captured ? cell : literal) ==
+            LUA_TFUNCTION);
+    if (i == 64) {
+      lua_pushinteger(co, 19);
+      require(lua_setupvalue(co, 1, 1) != NULL);
+    }
+    if (i == 16 || i == 80)
+      lua_gc(L, LUA_GCCOLLECT);
+    require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 2);
+    require(lua_tointeger(co, -2) == (captured ? (i < 64 ? 7 : 19) : 11));
+    require(!strcmp(lua_tostring(co, -1), captured ? "cell" : "literal"));
+    lua_pop(L, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, cell);
+  luaL_unref(L, LUA_REGISTRYINDEX, literal);
+}
+
 static void check_repeated_reads(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -2055,6 +2085,7 @@ int main(int argc, char **argv) {
   check_replaced_callee(L);
   check_stack_growth(L);
   check_field_calls(L);
+  check_zero_argument_reads(L);
   check_repeated_reads(L);
   check_read_storage(L);
   check_changing_keys(L);

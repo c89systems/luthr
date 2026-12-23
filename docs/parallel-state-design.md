@@ -88,10 +88,12 @@ change discards the scratch values and restarts ordinary execution with
 the original stack and hook count.
 
 The stack borrowing the VM's host cache can remember one completed
-straight-line read. To reuse its results, the reader matches the closure
-and arguments, then reads each capture and table entry again in program
-order. If an argument serves only as the key of a final lookup that
-feeds a result directly, the reader can accept a different short string.
+straight-line read. The reader first matches the closure and storage
+epoch. For a call with no arguments, captures or table reads, these
+checks suffice to reuse the recorded values. Otherwise the reader
+matches the arguments and reads each capture and table entry again in
+program order. If an argument serves only as the key of a final lookup
+that feeds a result directly, the reader can accept a different short string.
 After the first key change it keeps the prefix prediction and probes
 the table on each call, even if the original key returns. This avoids
 rewriting the recorded inputs when another carrier takes over.

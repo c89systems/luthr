@@ -2556,13 +2556,16 @@ static void findparameter (LuaHostRead *trace, const Proto *p,
 
 static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
                         StkId args, int nargs) {
-  unsigned inputs = trace->inputs;
+  unsigned inputs;
   const TValue *key = NULL;
   /* The caller holds a new storage ticket or managed admission. A batch
   ** must advance the epoch before reclaiming a displaced table image.
   ** Reject older observations before following any cached address. */
   if (trace->closure != cl ||
       trace->epoch != luaW_currentepoch(&G(L)->world)) return 0;
+  /* Even a parameterless body can read mutable captures or table slots. */
+  inputs = trace->inputs;
+  if (!nargs && !inputs) return 1;
   for (int j = 0; j < nargs; j++) {
     if (sameinput(s2v(args + j), trace->args + j)) continue;
     if (cast_uint(j + 1) != trace->parameter) return 0;
