@@ -189,12 +189,15 @@ void luaW_destroy (global_State *g) {
 
 /* The main stack serializes producers. The only possible interference
 ** is a consumer taking the whole chain, so at most one retry is needed.
-** Publish before a child can claim its gate or observe a storage epoch. */
+** Publish before a child can claim its gate or borrow storage. */
 void luaW_publishhost (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *part = &L->participation;
   LuaParticipation *head = __atomic_load_n(&world->incoming, __ATOMIC_RELAXED);
   lua_assert(L->inline_stack && part->previous == NULL);
+  /* A fresh stack has no borrowed storage. Publish its initial epoch
+  ** with the participant. Managed entry still checks for a newer epoch. */
+  part->storage_epoch = luaW_currentepoch(world);
   part->trace_armed = luaW_armepoch(world);
   part->next = head;
   if (!__atomic_compare_exchange_n(&world->incoming, &head, part, 0,

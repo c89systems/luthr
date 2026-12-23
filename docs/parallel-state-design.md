@@ -47,6 +47,12 @@ A stop request precedes the scan. After joining the main stack, the
 collector takes any children published during the stop before inspecting
 the quiescent heap.
 
+The main stack records the current storage epoch before publishing an
+inline child. The child has no outstanding storage borrows. Its first
+managed entry still checks the epoch and collector requests after
+acquiring the stack gate. If the epoch has advanced, the child reports
+the new epoch before borrowing table storage.
+
 An inline stack starts with its C base frame. Bounded API operations
 initialize each value before advancing the stack top. A guarded read
 uses scratch registers and writes only its results back to the stack.

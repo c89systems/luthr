@@ -782,6 +782,27 @@ static void resume_epoch(lua_State *state) {
   __atomic_fetch_and(&world->control, ~(LuaWorldControl)LUA_WORLD_STORAGE_WAIT,
                      __ATOMIC_SEQ_CST);
   luaX_unlockstate(state);
+
+  /* A host can delay the first managed entry until other stacks have
+   * retired storage. Check both immediate and delayed entry, then reuse. */
+  lua_State *immediate = lua_newthread(state);
+  lua_State *delayed = lua_newthread(state);
+  if (delayed->inline_stack)
+    require(delayed->participation.storage_epoch == luaW_currentepoch(world));
+  luaX_apienter(immediate);
+  require(luaW_active(immediate->admission));
+  require(immediate->admission->storage_epoch == luaW_currentepoch(world));
+  luaX_apileave(immediate);
+  __atomic_fetch_add(luaW_epochcounter(world), LUA_WORLD_EPOCH_STEP,
+                     __ATOMIC_SEQ_CST);
+  luaX_apienter(delayed);
+  require(luaW_active(delayed->admission));
+  require(delayed->admission->storage_epoch == luaW_currentepoch(world));
+  luaX_apileave(delayed);
+  luaX_apienter(immediate);
+  require(immediate->admission->storage_epoch == luaW_currentepoch(world));
+  luaX_apileave(immediate);
+  lua_pop(state, 2);
 }
 
 static void batching(lua_State *state) {
