@@ -40,8 +40,10 @@ object's slow path. Weak-reference reads account for the collector's phase.
 ### Host coroutines and guarded reads
 
 The main stack can construct a host coroutine with an inline stack and
-publish its participation record before returning the child. The main
-stack gate serializes these publications. Under the world mutex, a scanner
+publish its participation record before returning the child. Pushing
+the child clears the main stack's top-relative result view and leaves
+existing arguments in place. The main stack gate serializes these
+publications. Under the world mutex, a scanner
 takes the pending list as a batch and links it into the participant list.
 A stop request precedes the scan. After joining the main stack, the
 collector takes any children published during the stop before inspecting
@@ -57,8 +59,10 @@ An inline stack starts with its C base frame. Bounded API operations
 initialize each value before advancing the stack top. A guarded read
 uses scratch registers and writes only its results back to the stack.
 The collector scans the live prefix. On the first managed entry, the
-gate owner initializes the remaining slots to nil and links the two
-reserved call frames before dispatch can expose a larger register range.
+gate owner links the two reserved call frames and clears the unused slots
+to nil in one pass before dispatch can expose a larger register range.
+The clear starts at the stack top, preserving arguments and any links
+between to-be-closed values below it.
 This transition also applies when another thread first enters the child
 or a Lua caller resumes it through a paired stack reservation.
 

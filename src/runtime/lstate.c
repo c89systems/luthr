@@ -121,15 +121,19 @@ static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
 
 /* A host stack starts with just its C base frame. Bounded API operations
 ** write every slot they push and the collector only scans below top.
-** Before a managed call can expose a register window beyond top, fill
-** its unused slots and link both spare frames under the stack gate. */
+** Before a managed call can expose a register window beyond top,
+** link both spare frames and clear only the unused suffix under the
+** stack gate. Live slots can hold links in the to-be-closed list. */
 void luaE_prepareframes (lua_State *L) {
   StkId slot;
   lua_assert(L->inline_stack && L->ci == &L->base_ci &&
              L->base_ci.next == NULL && L->call_blocks == NULL);
-  for (slot = L->top.p; slot < L->stack_last.p + EXTRA_STACK; slot++)
-    setnilvalue2s(slot);
+  _Static_assert(LUA_VNIL == 0, "a cleared slot must be nil");
   linkframes(&L->base_ci, L->frames, 2);
+  slot = L->top.p;
+  lua_assert(L->stack.p <= slot && slot <= L->stack_last.p + EXTRA_STACK);
+  memset(slot, 0, cast_sizet(L->stack_last.p + EXTRA_STACK - slot) *
+                  sizeof(*slot));
 }
 
 CallInfo *luaE_extendCI (lua_State *L, int err) {
@@ -778,11 +782,13 @@ static __attribute__((hot, noinline)) lua_State *hostthread (lua_State *L,
 static lua_State *tryhostthread (lua_State *L) {
   NativeStackContext *context = luaE_getnativestackcontext();
   lua_State *thread = NULL;
+  /* Appending the child retires top-relative results. The parent's
+  ** existing argument slots stay in place. */
   if (context->execution != NULL || context->api_region != NULL ||
       luaX_contextpolicy(context) != NULL ||
       luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL ||
-      !luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                               LUA_WORLD_ARM_TRACE)) return NULL;
+      !luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                          LUA_WORLD_ARM_TRACE)) return NULL;
   /* An existing publisher can extend its chain without taking a shard
   ** lock. Child publication cannot block on the world mutex. */
   if (L->ci == &L->base_ci && L->policy == NULL && !L->reclaiming &&

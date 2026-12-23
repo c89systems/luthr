@@ -795,6 +795,20 @@ static void check_results(lua_State *L) {
     lua_pop(co, 2);
   }
   lua_pop(L, 1);
+  /* Appending a child must retire both top-relative result views. */
+  for (int i = 0; i < 32; ++i) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    lua_pushinteger(L, i);
+    lua_pushliteral(L, "parent");
+    lua_call(L, 2, 2);
+    require(lua_type(L, -1) == LUA_TSTRING && lua_isinteger(L, -2));
+    co = lua_newthread(L);
+    require(lua_type(L, -1) == LUA_TTHREAD && lua_tothread(L, -1) == co);
+    require(lua_type(L, -2) == LUA_TSTRING);
+    require(!strcmp(lua_tostring(L, -2), "parent"));
+    require(lua_tointeger(L, -3) == i);
+    lua_pop(L, 3);
+  }
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
@@ -1581,6 +1595,43 @@ static void check_refill_failure(void) {
   lua_close(L);
 }
 
+static int grow_with_closers(lua_State *L) {
+  require(lua_gettop(L) == LUA_MINSTACK - 1);
+  require(luaL_dostring(L, "local log = {} "
+                           "local mt = {__close = function(t) "
+                           "  log[#log+1] = t[1] end} "
+                           "return log, setmetatable({1}, mt), "
+                           "setmetatable({2}, mt)") == LUA_OK);
+  lua_toclose(L, -2);
+  lua_toclose(L, -1);
+  require(lua_checkstack(L, 4096));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_settop(L, LUA_MINSTACK);
+  return lua_gettop(L);
+}
+
+/* Fill the initial API window before first entry. Growing the stack must
+ * preserve the arguments as well as both links in the close list. */
+static void check_stack_growth(lua_State *L) {
+  lua_State *co = lua_newthread(L);
+  int n;
+  lua_pushcfunction(co, grow_with_closers);
+  for (int i = 1; i < LUA_MINSTACK; ++i)
+    lua_pushinteger(co, i);
+  require(lua_resume(co, NULL, LUA_MINSTACK - 1, &n) == LUA_OK);
+  require(n == LUA_MINSTACK);
+  for (int i = 1; i < LUA_MINSTACK; ++i)
+    require(lua_tointeger(co, i) == i);
+  require(lua_rawlen(co, -1) == 2);
+  require(lua_checkstack(co, 1));
+  for (int i = 1; i <= 2; ++i) {
+    require(lua_rawgeti(co, -1, i) == LUA_TNUMBER);
+    require(lua_tointeger(co, -1) == 3 - i);
+    lua_pop(co, 1);
+  }
+  lua_pop(L, 1);
+}
+
 static void check_storage(lua_State *L) {
   unsigned char saved[LUA_EXTRASPACE];
   memcpy(saved, lua_getextraspace(L), sizeof(saved));
@@ -1807,6 +1858,7 @@ int main(int argc, char **argv) {
   lua_gc(L, collector);
   check_callback_tables(collector);
   check_first_entry(L);
+  check_stack_growth(L);
   check_field_calls(L);
   check_repeated_reads(L);
   check_read_storage(L);
