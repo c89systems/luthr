@@ -47,7 +47,8 @@ static void check_record_scan(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(closure->p->loops->allocation);
+  if (!denied)
+    require(closure->p->loops->allocation);
 }
 
 static void check_collision_scan(lua_State *L, int denied) {
@@ -96,32 +97,35 @@ static void check_collision_scan(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(closure->p->loops->allocation);
+  if (!denied)
+    require(closure->p->loops->allocation);
 }
 
 static void check_index_pair(lua_State *L, int denied) {
   lua_settop(L, 0);
   /* The first branch jumps straight to the second GETTABLE. On the other
    * edge the second destination aliases the key from the first lookup. */
-  require(luaL_dostring(
-              L, "local keys={'a',3,'b',1} "
-                 "local values={5,7,9}; values.b=3 "
-                 "local function scan(n) "
-                 " local t,k=values,keys; local s=0 "
-                 " for i=0,n-1 do "
-                 "  local j=(i&3)+1 "
-                 "  s=s+t[j==1 and 2 or k[j]] "
-                 " end return s end "
-                 "return scan,function() "
-                 " assert(scan(2048)==24*512) "
-                 " local first,second=0,0 "
-                 " keys[2]=nil; values.b=nil "
-                 " setmetatable(keys,{__index=function(t,k) "
-                 "   assert(t==keys and k==2); first=first+1; return 1 end}) "
-                 " setmetatable(values,{__index=function(t,k) "
-                 "   assert(t==values and k=='b'); second=second+1; return 11 end}) "
-                 " assert(scan(2048)==28*512 and first==512 and second==512) "
-                 "end") == LUA_OK);
+  require(
+      luaL_dostring(
+          L,
+          "local keys={'a',3,'b',1} "
+          "local values={5,7,9}; values.b=3 "
+          "local function scan(n) "
+          " local t,k=values,keys; local s=0 "
+          " for i=0,n-1 do "
+          "  local j=(i&3)+1 "
+          "  s=s+t[j==1 and 2 or k[j]] "
+          " end return s end "
+          "return scan,function() "
+          " assert(scan(2048)==24*512) "
+          " local first,second=0,0 "
+          " keys[2]=nil; values.b=nil "
+          " setmetatable(keys,{__index=function(t,k) "
+          "   assert(t==keys and k==2); first=first+1; return 1 end}) "
+          " setmetatable(values,{__index=function(t,k) "
+          "   assert(t==values and k=='b'); second=second+1; return 11 end}) "
+          " assert(scan(2048)==28*512 and first==512 and second==512) "
+          "end") == LUA_OK);
   const LClosure *closure = lua_topointer(L, 1);
   require(closure && closure->p->sizeloops == 1);
   require(closure->p->loops->flags == LUA_LOOP_READ);
@@ -129,7 +133,8 @@ static void check_index_pair(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(closure->p->loops->allocation);
+  if (!denied)
+    require(closure->p->loops->allocation);
 }
 
 /* Exercise both sides of a dependent read with a dynamic first key.
@@ -181,25 +186,25 @@ static void check_scan_arithmetic(lua_State *L, int denied) {
   lua_settop(L, 0);
   /* The product wraps to 2 on the third row. The even path jumps to
    * the final add, bypassing the multiplication on the odd path. */
-  require(luaL_dostring(
-              L, "local data={1,-5,0x5555555555555556,0x100000002} "
-                 "local function scan(n,weight) "
-                 " local t=data; local s=17 "
-                 " for i=0,n-1 do "
-                 "  local v=t[(i&3)+1] "
-                 "  local a=v*3+i; local b=a-weight; local c=a~b "
-                 "  s=(s+(c|v))&65535 "
-                 "  s=s+((i&1)==0 and 5 or v*3+i) "
-                 " end return s end "
-                 "return scan,function() "
-                 " local hits=0 "
-                 " local weight=setmetatable({},{__sub=function(a,b) "
-                 "   hits=hits+1; return a-7 end}) "
-                 " assert(scan(2048,7)==12884931089) "
-                 " assert(scan(2048,7.0)==12884931089) "
-                 " assert(scan(2048,weight)==12884931089 and hits==2048) "
-                 " assert(scan(2048,7)==12884931089) "
-                 "end") == LUA_OK);
+  require(
+      luaL_dostring(L, "local data={1,-5,0x5555555555555556,0x100000002} "
+                       "local function scan(n,weight) "
+                       " local t=data; local s=17 "
+                       " for i=0,n-1 do "
+                       "  local v=t[(i&3)+1] "
+                       "  local a=v*3+i; local b=a-weight; local c=a~b "
+                       "  s=(s+(c|v))&65535 "
+                       "  s=s+((i&1)==0 and 5 or v*3+i) "
+                       " end return s end "
+                       "return scan,function() "
+                       " local hits=0 "
+                       " local weight=setmetatable({},{__sub=function(a,b) "
+                       "   hits=hits+1; return a-7 end}) "
+                       " assert(scan(2048,7)==12884931089) "
+                       " assert(scan(2048,7.0)==12884931089) "
+                       " assert(scan(2048,weight)==12884931089 and hits==2048) "
+                       " assert(scan(2048,7)==12884931089) "
+                       "end") == LUA_OK);
   const LClosure *closure = lua_topointer(L, 1);
   require(closure && closure->p->sizeloops == 1);
   require(closure->p->loops->flags == LUA_LOOP_READ);
@@ -207,7 +212,8 @@ static void check_scan_arithmetic(lua_State *L, int denied) {
   luaA_sharevalue(L, s2v(L->top.p - 2));
   luaX_unlockstate(L);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied) require(closure->p->loops->allocation);
+  if (!denied)
+    require(closure->p->loops->allocation);
 }
 
 /* Compare immediate shifts with variable shifts in the interpreter.
@@ -257,7 +263,8 @@ static void check_record_construction(lua_State *L, int denied) {
     require(lua_pcall(L, 0, 0, 0) == LUA_OK);
     site->entry = entry;
     require(scan_runs > 0);
-  } else require(!site->allocation);
+  } else
+    require(!site->allocation);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
 }
 
@@ -432,11 +439,10 @@ static void check_read_scan(lua_State *L, int denied) {
   check_scan_arithmetic(L, denied);
   lua_settop(L, 0);
   /* The ninth field exceeds the ARM emitter's eight capture hints. */
-  require(luaL_dostring(
-              L, "local t={a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9} "
-                 "return function(n) local s=0 for j=1,n do "
-                 " s=s+t.a+t.b+t.c+t.d+t.e+t.f+t.g+t.h+t.i "
-                 "end return s end") == LUA_OK);
+  require(luaL_dostring(L, "local t={a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9} "
+                           "return function(n) local s=0 for j=1,n do "
+                           " s=s+t.a+t.b+t.c+t.d+t.e+t.f+t.g+t.h+t.i "
+                           "end return s end") == LUA_OK);
   const LClosure *many = lua_topointer(L, 1);
   require(many && many->p->sizeloops == 1);
   luaX_lockstate(L);
@@ -446,17 +452,20 @@ static void check_read_scan(lua_State *L, int denied) {
   lua_pushinteger(L, 2048);
   require(lua_pcall(L, 1, 1, 0) == LUA_OK);
   require(lua_tointeger(L, -1) == 45 * 2048);
-  if (!denied) require(many->p->loops->allocation);
+  if (!denied)
+    require(many->p->loops->allocation);
   lua_settop(L, 0);
   /* The first two captures use the same name in a flat hash and a record.
    * Include overflow keys in both sets and revisit the original key. */
-  require(luaL_dostring(
-              L, "local t,u={},{x={p=4}}; t.x={p=1}; t.y=2; t.z=3; "
-                 "local a,b={x=5,y=6},{x=7,y=8}; local c={z=9,w=10,v=11}; "
-                 "return function(n) local s=0; local a,b,c=a,b,c; "
-                 " for j=1,n do "
-                 "  s=s+t.x.p+u.x.p+t.y+t.z+t.x.p+a.x+a.y+b.x+b.y+c.z+c.w+c.v+(a.x & 7) "
-                 " end return s end") == LUA_OK);
+  require(
+      luaL_dostring(
+          L, "local t,u={},{x={p=4}}; t.x={p=1}; t.y=2; t.z=3; "
+             "local a,b={x=5,y=6},{x=7,y=8}; local c={z=9,w=10,v=11}; "
+             "return function(n) local s=0; local a,b,c=a,b,c; "
+             " for j=1,n do "
+             "  s=s+t.x.p+u.x.p+t.y+t.z+t.x.p+a.x+a.y+b.x+b.y+c.z+c.w+c.v+(a.x "
+             "& 7) "
+             " end return s end") == LUA_OK);
   const LClosure *mixed = lua_topointer(L, 1);
   require(mixed && mixed->p->sizeloops == 1);
   require(mixed->p->loops->flags == LUA_LOOP_READ);
@@ -467,7 +476,8 @@ static void check_read_scan(lua_State *L, int denied) {
   lua_pushinteger(L, 2048);
   require(lua_pcall(L, 1, 1, 0) == LUA_OK);
   require(lua_tointeger(L, -1) == 72 * 2048);
-  if (!denied) require(mixed->p->loops->allocation);
+  if (!denied)
+    require(mixed->p->loops->allocation);
   lua_settop(L, 0);
   /* Both edges of the last comparison are beyond the old mask width.
    * The second lookup overwrites its receiver even when a key is absent. */

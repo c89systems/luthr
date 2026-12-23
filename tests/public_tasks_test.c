@@ -710,8 +710,8 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
     memset(&config, 0, sizeof(config));
     config.parallelism = 1;
     init_config(f, &config);
-  }
-  else init(f, 0);
+  } else
+    init(f, 0);
   /* Stop a lone receiver while its channel is still open. */
   execute(f, "empty=coroutine.channel(1); local ready=coroutine.channel() "
              "coroutine.spawn(function() "
@@ -722,7 +722,8 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
   for (attempt = 0;; attempt++) {
     require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
             LUTHR_LUA_RUNTIME_OK);
-    if (stats.running == 0 && stats.runnable == 0) break;
+    if (stats.running == 0 && stats.runnable == 0)
+      break;
     require(attempt < 5000);
     nanosleep(&delay, NULL);
   }

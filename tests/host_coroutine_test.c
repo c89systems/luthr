@@ -116,7 +116,8 @@ static void publish_methods(lua_State *L, int intercept) {
   require(luaL_getmetatable(L, "sample") == LUA_TTABLE);
   lua_pushlstring(L, binary, sizeof(binary) - 1);
   require(lua_rawget(L, -2) == LUA_TBOOLEAN && lua_toboolean(L, -1));
-  require(lua_getfield(L, -2, "__gc") == (intercept ? LUA_TFUNCTION : LUA_TNIL));
+  require(lua_getfield(L, -2, "__gc") ==
+          (intercept ? LUA_TFUNCTION : LUA_TNIL));
   lua_pop(L, 3);
 }
 
@@ -131,16 +132,18 @@ static void check_private_methods(lua_State *L) {
   }
   finalized = writes = 0;
 
-  require(luaL_dostring(L,
-    "local m = {label = 1, __name = 'private'} "
-    "m.__index = {x = 13} "
-    "m.__len = function() return 7 end "
-    "m.__eq = function() return true end "
-    "m.__mode = 'v' "
-    "local a, b = setmetatable({}, m), setmetatable({}, m) "
-    "a.value = {} "
-    "collectgarbage('collect') "
-    "assert(a.x == 13 and #a == 7 and a == b and a.value == nil)") == LUA_OK);
+  require(luaL_dostring(
+              L,
+              "local m = {label = 1, __name = 'private'} "
+              "m.__index = {x = 13} "
+              "m.__len = function() return 7 end "
+              "m.__eq = function() return true end "
+              "m.__mode = 'v' "
+              "local a, b = setmetatable({}, m), setmetatable({}, m) "
+              "a.value = {} "
+              "collectgarbage('collect') "
+              "assert(a.x == 13 and #a == 7 and a == b and a.value == nil)") ==
+          LUA_OK);
 }
 
 struct construction {
@@ -550,15 +553,15 @@ static void check_field_calls(lua_State *L) {
   /* Forward both open results, including with a leading argument and
    * a Lua caller requesting an extra result. Keep the vararg fallback
    * and the fixed-result method call in the same hook and yield matrix. */
-  require(luaL_dostring(L,
-                        "local function pair(...) return ... end\n"
-                        "local function take(tag,a,b) return a,b end\n"
-                        "local function pass(x) return take(7,x.child:read()) end\n"
-                        "return pass, function(x) local a,b,c = pass(x)\n"
-                        " if c == nil then return a,b end end,\n"
-                        "function(x) return pair(x.child:read()) end,\n"
-                        "function(x) local a,b = x.child:read()\n"
-                        " return a,b end") == LUA_OK);
+  require(luaL_dostring(
+              L, "local function pair(...) return ... end\n"
+                 "local function take(tag,a,b) return a,b end\n"
+                 "local function pass(x) return take(7,x.child:read()) end\n"
+                 "return pass, function(x) local a,b,c = pass(x)\n"
+                 " if c == nil then return a,b end end,\n"
+                 "function(x) return pair(x.child:read()) end,\n"
+                 "function(x) local a,b = x.child:read()\n"
+                 " return a,b end") == LUA_OK);
   for (int i = 0; i < 4; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     for (int present = 0; present < 2; ++present) {
@@ -1239,8 +1242,9 @@ static void check_repeated_reads(lua_State *L) {
  * between calls with collection stopped, so a GC cutoff cannot mask a
  * stale slot. Then replace both values in place and change their types. */
 static void check_read_storage(lua_State *L) {
-  require(luaL_dostring(L, "local row={17, color='red'}\n"
-                           "return function() return row[1],row.color end,row") ==
+  require(luaL_dostring(L,
+                        "local row={17, color='red'}\n"
+                        "return function() return row[1],row.color end,row") ==
           LUA_OK);
   int row = luaL_ref(L, LUA_REGISTRYINDEX);
   int read = luaL_ref(L, LUA_REGISTRYINDEX);

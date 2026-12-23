@@ -745,8 +745,13 @@ static void *change_captured_field(void *thread) {
   return NULL;
 }
 
-enum field_loop { BOUNDED_FIELDS, READ_FIELDS, READ_ROWS, READ_RECORD_REF,
-                  READ_HASH_REF };
+enum field_loop {
+  BOUNDED_FIELDS,
+  READ_FIELDS,
+  READ_ROWS,
+  READ_RECORD_REF,
+  READ_HASH_REF
+};
 
 static void check_captured_fields(lua_State *L, enum field_loop loop) {
   enum { STEPS = 2048 };
