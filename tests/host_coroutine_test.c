@@ -685,6 +685,69 @@ static void check_field_calls(lua_State *L) {
   }
 }
 
+static int child_index(lua_State *L) {
+  require(!strcmp(luaL_checkstring(L, 2), "child"));
+  lua_rawgeti(L, 1, 1);
+  return 1;
+}
+
+static int read_first(lua_State *L) {
+  lua_pushinteger(L, 31);
+  return 1;
+}
+
+static int read_second(lua_State *L) {
+  lua_pushinteger(L, 47);
+  return 1;
+}
+
+/* Reuse one call site across unrelated layouts. A replacement light C
+ * function has the same value tag and can occupy the very same slot. */
+static void check_method_replacement(lua_State *L) {
+  require(luaL_dostring(L, "return function(x) local a = x.child:read() "
+                           "return a end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(luaL_newmetatable(L, "indexed_parent"));
+  lua_pushcfunction(L, child_index);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+  for (int i = 0; i < 32; ++i) {
+    const char *name = (i & 2) ? "wide_child" : "small_child";
+    if (luaL_newmetatable(L, name)) {
+      lua_pushvalue(L, -1);
+      lua_setfield(L, -2, "__index");
+    }
+    /* Grow one metatable between pairs of calls, leaving the other small. */
+    if (i % 4 == 2) {
+      for (int j = 0; j < 8; ++j) {
+        lua_pushfstring(L, "decoy%d", i * 8 + j);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, -3);
+      }
+    }
+    lua_pushcfunction(L, (i & 1) ? read_second : read_first);
+    lua_setfield(L, -2, "read");
+    lua_pop(L, 1);
+    if (i % 7 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+
+    lua_State *co = lua_newthread(L);
+    int n;
+    lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+    lua_createtable(co, 1, 1);
+    luaL_setmetatable(co, "indexed_parent");
+    lua_pushboolean(co, 1);
+    lua_setfield(co, -2, "decoy");
+    lua_newtable(co);
+    luaL_setmetatable(co, name);
+    lua_rawseti(co, -2, 1);
+    require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+    require(lua_tointeger(co, 1) == ((i & 1) ? 47 : 31));
+    lua_pop(L, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+}
+
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_State *co = lua_newthread(L);
   events = 0;
@@ -2085,6 +2148,7 @@ int main(int argc, char **argv) {
   check_replaced_callee(L);
   check_stack_growth(L);
   check_field_calls(L);
+  check_method_replacement(L);
   check_zero_argument_reads(L);
   check_repeated_reads(L);
   check_read_storage(L);
