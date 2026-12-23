@@ -717,7 +717,16 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
     luaC_notifybarriers(G(L));
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   L->private_spawn = 0;
-  luaW_publishnativearguments(L, func);
+  /* A table and a short key are common on __index entry. Publish the
+  ** same two observations as the generic argument loop, in order. */
+  if (L->top.p == func + 3 && ttistable(s2v(func + 1)) &&
+      ttisshrstring(s2v(func + 2))) {
+    __atomic_store_n(&L->stack_gate.arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&L->stack_gate.arguments[1],
+                     argumentshortstring(tsvalue(s2v(func + 2))), __ATOMIC_RELEASE);
+  }
+  else luaW_publishnativearguments(L, func);
   if (L->native_depth == 0) prefernativecarrier(L);
   L->native_depth++;
   if (task != NULL) {
@@ -726,9 +735,10 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
     publishoffer(L, context, execution, task, offer);
   }
   else {
+    /* Entry excluded a stack peer and outstanding reclaim credit. */
     if (L->allocation_debt.pending != 0 ||
         __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0)
-      luaM_publishdebt(L);
+      luaM_flushdebt(L);
     release(L, context, LUA_GATE_MANAGED);
   }
   return context;

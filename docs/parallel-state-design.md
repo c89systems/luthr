@@ -734,8 +734,11 @@ the new row. Long strings and strings with embedded zeros cannot become
 candidates. Changing the contents of a fixed buffer leaves the candidate
 alone.
 
-`lua_pushstring` can use one storage ticket for both the cache and the
-intern table. For a length-delimited `lua_pushlstring`, a stack claim
+`lua_pushstring` and `lua_setfield` on an eligible private table can use
+one storage ticket for both the cache and the intern table. Each checks
+the current contents of the C buffer. An embedded zero ends a field name
+even if the cache holds a longer binary key with the same prefix.
+For a length-delimited `lua_pushlstring`, a stack claim
 alone can serve a cache hit. On a miss outside marking, the caller can
 upgrade to a storage ticket. If the host's last recorded read
 ended in a lookup keyed by an argument, the caller can first probe up
@@ -752,9 +755,11 @@ and reads the current value.
 If that probe misses or is ineligible, the reader can probe up to eight
 entries in the intern table, including after cache expiry. During sweep
 it first tries to claim the bucket used by retirement and
-revives a matching dead string before releasing the bucket. The reader
-roots the result on its stack before releasing the ticket. An unsuccessful
-probe falls back to ordinary interning.
+revives a matching dead string before releasing the bucket. A push roots
+the result on the stack before releasing the ticket. A private field
+write keeps the ticket through the store and accepts only an interned
+name. If the probe or private store fails, the ordinary API path resolves
+the name and performs any required metamethod call.
 
 Each string shard holds its bucket count alongside the current index
 pointer. A probe computes its offset from that count and checks it against
@@ -986,10 +991,12 @@ ordinary dispatch, the VM keeps the values it already read and charges
 the field instruction only once.
 
 If the field is absent and `__index` is a light C function, the VM can
-use one withdrawal from managed execution for both calls. After
-`__index` returns, a short storage claim protects the method lookup on
-the returned table. The receiver is the method's only argument, so the
-VM publishes its table type directly and keeps the table rooted in the
+use one withdrawal from managed execution for both calls. When a C
+frame receives just a table and a short string, the VM publishes the
+table type and packed key directly. Both arguments stay on the traced
+stack. After `__index` returns, a short storage claim protects the method
+lookup on the returned table. The receiver is the method's only argument,
+so the VM publishes its table type directly and keeps it rooted in the
 new C frame. Replacing the receiver invalidates that observation. The
 VM releases the claim before invoking the method.
 
@@ -997,6 +1004,12 @@ Both paths check the current receiver, method and hook budget on each
 call. If a check fails after the field access, the interpreter resumes
 at the method lookup without repeating the access. The method can yield
 or raise an error in the usual way.
+
+When a native method or loop call accepts any number of results and
+returns exactly one, the VM can move that value directly from the live
+stack after reentry. It preserves the caller's line history and checks
+for pending stops and execution limits. A return hook, a slot marked
+for closing or a captured result slot requires ordinary return handling.
 
 When the method supplies the last arguments of a tail call, as in
 `return lookup(request.headers:key())`, the VM can run the guarded

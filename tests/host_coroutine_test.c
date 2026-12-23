@@ -437,10 +437,18 @@ enum field_action {
   YIELD_METHOD,
   REPLACE_RECEIVER,
   FAIL_FIELD,
-  FAIL_METHOD
+  FAIL_METHOD,
+  ONE_RESULT,
+  CLOSE_RESULT
 };
 static enum field_action action;
-static int fields, methods;
+static int fields, methods, closed;
+
+static int close_result(lua_State *L) {
+  require(lua_istable(L, 1) && lua_gettop(L) == 1);
+  require(++closed == 1);
+  return 0;
+}
 
 static int resume_method(lua_State *L, int status, lua_KContext context) {
   require(status == LUA_YIELD && context == 1);
@@ -470,7 +478,17 @@ static int native_method(lua_State *L) {
     require(lua_checkstack(L, 4096));
     lua_gc(L, LUA_GCCOLLECT);
   }
+  if (action == CLOSE_RESULT) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L, close_result);
+    lua_setfield(L, -2, "__close");
+    lua_setmetatable(L, -2);
+    lua_toclose(L, -1);
+  }
   lua_pushinteger(L, 31);
+  if (action == ONE_RESULT || action == CLOSE_RESULT)
+    return 1;
   lua_pushinteger(L, 47);
   return action == YIELD_METHOD ? lua_yield(L, 2) : 2;
 }
@@ -492,8 +510,10 @@ static void push_child(lua_State *L) {
 }
 
 static int native_field(lua_State *L) {
-  require(lua_gettop(L) == 2 && lua_istable(L, 1));
-  require(!strcmp(lua_tostring(L, 2), "child") && ++fields == 1);
+  size_t len;
+  require(lua_istable(L, 1) && lua_type(L, 2) == LUA_TSTRING);
+  require(!strcmp(lua_tolstring(L, 2, &len), "child") && len == 5);
+  require(lua_gettop(L) == 2 && ++fields == 1);
   if (action == FAIL_FIELD)
     return luaL_error(L, "failed field");
   if (action == INSTALL_HOOK)
@@ -510,7 +530,7 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
                           int present) {
   lua_State *co = lua_newthread(L);
   int n;
-  fields = methods = 0;
+  fields = methods = closed = 0;
   events = returned = 0;
   require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
   lua_newtable(co);
@@ -541,6 +561,7 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
   }
   require(fields == !present &&
           methods == (action != FAIL_FIELD && action != LUA_METHOD));
+  require(closed == (action == CLOSE_RESULT));
   if (action == FAIL_FIELD || action == FAIL_METHOD) {
     const char *reason =
         action == FAIL_FIELD ? "failed field" : "failed method";
@@ -596,6 +617,23 @@ static void check_field_calls(lua_State *L) {
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }
+  /* The last argument is an open call. Check its exact result count
+   * across both native entry paths, with and without a closing slot. */
+  require(luaL_dostring(L,
+                        "local function take(...)\n"
+                        " assert(select('#', ...) == 1)\n"
+                        " return ..., 47 end\n"
+                        "return function(x) return take(x.child:read()) end") ==
+          LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int present = 0; present < 2; ++present) {
+    for (action = ONE_RESULT; action <= CLOSE_RESULT; ++action) {
+      run_field(L, ref, 0, 0, present);
+      unsigned ordinary = run_field(L, ref, 16, 1, present);
+      require(ordinary == run_field(L, ref, 16, 0, present));
+    }
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
@@ -1394,6 +1432,38 @@ static void check_changing_keys(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
 }
 
+/* Keep the short names interned on a different stack. Reuse a single
+ * address for field writes and binary keys across weak cache cutoffs. */
+static void check_changing_fields(lua_State *L) {
+  char key[64];
+  require(luaL_dostring(L, "local keys = {} for i=1,64 do "
+                           "keys[i] = 'field'..i end return keys") == LUA_OK);
+  lua_State *co = lua_newthread(L);
+  lua_pushliteral(co, "warm");
+  lua_pop(co, 1);
+  for (int i = 1; i <= 256; ++i) {
+    int len = snprintf(key, sizeof(key), "field%d", 1 + i % 64);
+    key[len + 1] = 'x';
+    lua_createtable(co, 0, 2);
+    lua_pushlstring(co, key, (size_t)len + 2);
+    lua_pushinteger(co, -i);
+    lua_rawset(co, -3);
+    if (i % 31 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+    lua_pushinteger(co, i);
+    lua_setfield(co, -2, key);
+    if (i % 17 == 0)
+      lua_gc(L, LUA_GCCOLLECT);
+    lua_pushlstring(co, key, (size_t)len + 2);
+    require(lua_rawget(co, -2) == LUA_TNUMBER && lua_tointeger(co, -1) == -i);
+    lua_pop(co, 1);
+    require(lua_getfield(co, -1, key) == LUA_TNUMBER);
+    require(lua_tointeger(co, -1) == i && lua_gettop(co) == 2);
+    lua_pop(co, 2);
+  }
+  lua_pop(L, 2);
+}
+
 /* A host can push other strings or mutate the source table after pushing
  * the argument. Resume must read the selected key at call time. */
 static void check_pending_key(lua_State *L) {
@@ -1863,6 +1933,7 @@ int main(int argc, char **argv) {
   check_repeated_reads(L);
   check_read_storage(L);
   check_changing_keys(L);
+  check_changing_fields(L);
   check_pending_key(L);
   check_parallel_reads(L);
   check_reference_changes(L);

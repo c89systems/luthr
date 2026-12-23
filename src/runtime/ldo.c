@@ -1324,7 +1324,20 @@ static __attribute__((noinline)) int finishloopnative (
   luaW_finishnativeframe(L, context);
   frame->detached = NULL;
   api_checknelems(L, n);
-  luaD_poscall(L, L->ci, n);
+  /* A plain open C call returning one value needs no adjustment. Read
+  ** the live frame after reentry and keep the Lua caller's line history.
+  ** Cleanup, return hooks and captured slots use the full epilogue. */
+  CallInfo *ci = L->ci;
+  int mask = gethookmask(L);
+  lua_assert(isLua(caller) && ci->previous == caller);
+  if (n == 1 && ci->callstatus == CIST_C && !(mask & LUA_MASKRET) &&
+      !capturesfrom(L, ci->func.p)) {
+    if (mask) L->oldpc = pcRel(caller->u.l.savedpc, ci_func(caller)->p);
+    moveresults(L, ci->func.p, n, 1 + 1);
+    L->ci = caller;
+    checkreturn(L);
+  }
+  else luaD_poscall(L, ci, n);
   L->nCcalls -= method;
   if (l_unlikely(L->task_nursery_pending)) L->poll_remaining = 1;
   frame->base = caller->func.p + 1;

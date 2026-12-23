@@ -1901,8 +1901,8 @@ LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
     uint64_t state;
     Table *t = localtable(L, idx, &state);
     if (t != NULL) {
-      TString *name = luaS_trycachedname(L, k);
-      if (name != NULL) {
+      TString *name = luaS_borrowcstring(L, k);
+      if (name != NULL && strisinterned(name)) {
         TValue key;
         api_checkpop(L, 1);
         setsvalue(L, &key, name);

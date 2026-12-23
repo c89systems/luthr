@@ -933,24 +933,16 @@ TString *luaS_tryresultlstr (lua_State *L, const char *str, size_t len) {
 }
 
 l_sinline TString *cachedname (const uintptr_t *row, const char *str,
-                                int shortonly, size_t limit) {
+                                size_t limit) {
   int j;
   for (j = 0; j < STRCACHE_M; j++) {
     uintptr_t entry = row[j];
     TString *ts = cast(TString *, entry & ~cast(uintptr_t, CACHE_BINARY));
     if (ts != NULL && !(entry & CACHE_BINARY) &&
-        (!shortonly || strisinterned(ts)) &&
         (limit == 0 || tsslen(ts) <= limit) && strcmp(str, getstr(ts)) == 0)
       return ts;
   }
   return NULL;
-}
-
-/* The same stack claim as luaS_trycachedshort protects the weak entries. */
-TString *luaS_trycachedname (lua_State *L, const char *str) {
-  const LuaStringCache *cache = L->strcache;
-  if (cache == NULL || cache->epoch != G(L)->strcache_epoch) return NULL;
-  return cachedname(cache->entries[point2uint(str) % STRCACHE_N], str, 1, 0);
 }
 
 /* Under a storage ticket, measure a short C string once for both probes.
@@ -965,7 +957,7 @@ TString *luaS_borrowcstring (lua_State *L, const char *str) {
   if (cache->epoch == G(L)->strcache_epoch) {
     const uintptr_t *row = cache->entries[set];
     if (len > LUAI_MAXSHORTLEN)
-      return cachedname(row, str, 0, LUA_NATIVE_WORK_SLICE);
+      return cachedname(row, str, LUA_NATIVE_WORK_SLICE);
     if (row[0] != 0) {
       TString *result = cachedbytes(row, str, len);
       if (result != NULL) return result;
@@ -988,7 +980,7 @@ TString *luaS_new (lua_State *L, const char *str) {
   unsigned set = point2uint(str) % STRCACHE_N;
   uintptr_t *row = stringcacherow(L, set);
   TString *result;
-  if (row != NULL && (result = cachedname(row, str, 0, 0)) != NULL) {
+  if (row != NULL && (result = cachedname(row, str, 0)) != NULL) {
     luaC_tracepointer(L, result);
     return result;
   }

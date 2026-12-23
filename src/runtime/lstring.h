@@ -104,7 +104,6 @@ LUAI_FUNC TString *luaS_trycapture (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_trylongstr (lua_State *L, const char *str, size_t len,
                                     int *fresh);
 LUAI_FUNC void luaS_recyclelongstr (lua_State *L, TString *string);
-LUAI_FUNC TString *luaS_trycachedname (lua_State *L, const char *str);
 LUAI_FUNC TString *luaS_borrowcstring (lua_State *L, const char *str);
 LUAI_FUNC TString *luaS_new (lua_State *L, const char *str);
 /* Initialize a permanent string root while holding managed stack access. */
