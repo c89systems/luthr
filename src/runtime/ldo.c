@@ -291,30 +291,34 @@ l_noret luaD_throwbaselevel (lua_State *L, TStatus errcode) {
 }
 
 
-static __attribute__((noinline)) TStatus finishprotected (lua_State *L,
+static __attribute__((noinline)) void restoreexecution (lua_State *L,
+    lua_longjmp *lj, TStatus status) {
+  LuaExecution *execution = lj->execution;
+  const LuaUnwindState *unwind = lj->unwind;
+  lua_assert(execution != NULL);
+  /* Retire the jump buffer before any cleanup callback can park this stack. */
+  execution->protected = lj->execution_previous;
+  execution->trusted = unwind->execution_trusted;
+  /* A managed coroutine yield can keep running on this task. Release the
+  ** cached permit on a scheduler park, an error, or an abandoned native frame.
+  ** Self-close can abandon a native frame while reporting LUA_OK. */
+  if (execution->native_depth != unwind->execution_native_depth ||
+      (status != LUA_OK && (status != LUA_YIELD || execution->scheduler == NULL)))
+    luaQ_restorenative(execution, L, unwind->execution_native_depth);
+}
+
+l_sinline __attribute__((always_inline)) TStatus finishprotected (lua_State *L,
     lua_longjmp *lj, l_uint32 oldnCcalls) {
   NativeStackContext *context = lj->context;
   LuaExecution *execution = lj->execution;
   const LuaUnwindState *unwind = lj->unwind;
-  TStatus status;
-  luaC_restoregcframe(lj->gc_frame);
+  TStatus status = lj->status;
+  lua_assert(context->execution == execution);
+  *luaX_gcslot(context) = lj->gc_frame;
   context->api_region = unwind->api_region;
   L->reclaiming = unwind->reclaiming;
-  /* Retire the jump buffer before any cleanup callback can park this stack. */
-  if (execution != NULL) {
-    execution->protected = lj->execution_previous;
-    execution->trusted = unwind->execution_trusted;
-  }
-  /* A managed coroutine yield can keep running on this task. Release the
-  ** cached permit on a scheduler park, an error, or an abandoned native frame.
-  ** Self-close can abandon a native frame while reporting LUA_OK. */
-  status = lj->status;
-  if (execution != NULL &&
-      (execution->native_depth != unwind->execution_native_depth ||
-       (status != LUA_OK &&
-        (status != LUA_YIELD || execution->scheduler == NULL))))
-    luaQ_restorenative(execution, L, unwind->execution_native_depth);
-  if (status != LUA_OK) {
+  if (execution != NULL) restoreexecution(L, lj, status);
+  if (l_unlikely(status != LUA_OK)) {
     L->native_roots = unwind->native_roots;  /* native scopes have unwound */
     luaW_restore(L, unwind->world_scope, unwind->native_depth);
   }
@@ -334,18 +338,17 @@ static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
   lj.carrier = pthread_self();
   lj.context = context;
   lj.execution = context->execution;
-  unwind.execution_native_depth = lj.execution != NULL
-                              ? lj.execution->native_depth : 0;
-  unwind.execution_trusted = lj.execution != NULL ? lj.execution->trusted : NULL;
-  lj.execution_previous = lj.execution != NULL
-                           ? lj.execution->protected : NULL;
-  if (lj.execution != NULL)
+  if (lj.execution != NULL) {
+    unwind.execution_native_depth = lj.execution->native_depth;
+    unwind.execution_trusted = lj.execution->trusted;
+    lj.execution_previous = lj.execution->protected;
     lj.execution->protected = &lj;
+  }
   unwind.luthr_stack_overflow = context->overflow;
   unwind.native_roots = L->native_roots;
   unwind.native_depth = L->native_depth;
   unwind.reclaiming = L->reclaiming;
-  lj.gc_frame = luaC_gcframe();
+  lj.gc_frame = *luaX_gcslot(context);
   unwind.world_scope = luaW_scope(L);
   unwind.object_scopes = L->object_scopes;
   lj.coroutine_scopes = context->coroutine_scopes;
@@ -3070,7 +3073,7 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
   lj.context = context;
   lj.execution = execution;
   lj.execution_previous = execution != NULL ? execution->protected : NULL;
-  lj.gc_frame = execution != NULL ? execution->gc_frame : luaC_gcframe();
+  lj.gc_frame = *luaX_gcslot(context);
   lj.unwind = &detachedunwind;
   lj.coroutine_scopes = context->coroutine_scopes;
   lj.file_leases = context->file_leases;

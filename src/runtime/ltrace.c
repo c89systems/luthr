@@ -19,30 +19,20 @@
 #include "lscheduler.h"
 
 LuaGCFrame *luaC_gcframe (void) {
-  LuaThreadContext *thread = luaE_threadcontext();
-  LuaExecution *execution = luaE_resolvestack(thread)->execution;
-  return execution != NULL ? execution->gc_frame : thread->gc_frame;
-}
-
-void luaC_restoregcframe (LuaGCFrame *frame) {
-  LuaThreadContext *thread = luaE_threadcontext();
-  LuaExecution *execution = luaE_resolvestack(thread)->execution;
-  if (execution != NULL) execution->gc_frame = frame;
-  else thread->gc_frame = frame;
+  return *luaX_gcslot(luaE_getnativestackcontext());
 }
 
 int luaC_ingc (lua_State *L) {
   LuaGCFrame *frame;
-  LuaExecution *execution = luaX_execution(L);
-  for (frame = execution != NULL ? execution->gc_frame
-                                : luaX_hostcontext(L)->gc_frame;
+  for (frame = *luaX_gcslot(luaX_context(L));
        frame != NULL; frame = frame->previous)
     if (frame->global == G(L)) return 1;
   return 0;
 }
 
 void luaC_entergc (lua_State *L, LuaGCFrame *frame) {
-  frame->previous = luaC_gcframe();
+  LuaGCFrame **slot = luaX_gcslot(luaE_getnativestackcontext());
+  frame->previous = *slot;
   frame->global = G(L);
   frame->reclaimer = frame->previous != NULL &&
       frame->previous->global == G(L) ? frame->previous->reclaimer : L;
@@ -50,13 +40,14 @@ void luaC_entergc (lua_State *L, LuaGCFrame *frame) {
   frame->retired_bytes = 0;
   frame->batch = 0;
   L->native_depth++;
-  luaC_restoregcframe(frame);
+  *slot = frame;
 }
 
 void luaC_leavegc (lua_State *L, LuaGCFrame *frame) {
-  lua_assert(luaC_gcframe() == frame && L->native_depth != 0);
+  LuaGCFrame **slot = luaX_gcslot(luaE_getnativestackcontext());
+  lua_assert(*slot == frame && L->native_depth != 0);
   lua_assert(frame->retired == NULL && frame->retired_bytes == 0 && !frame->batch);
-  luaC_restoregcframe(frame->previous);
+  *slot = frame->previous;
   L->native_depth--;
 }
 

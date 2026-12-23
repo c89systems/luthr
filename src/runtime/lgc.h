@@ -149,7 +149,6 @@ typedef struct LuaSweepWork {
 } LuaSweepWork;
 
 LUAI_FUNC LuaGCFrame *luaC_gcframe (void);
-LUAI_FUNC void luaC_restoregcframe (LuaGCFrame *frame);
 LUAI_FUNC int luaC_ingc (lua_State *L);
 LUAI_FUNC void luaC_entergc (lua_State *L, LuaGCFrame *frame);
 LUAI_FUNC void luaC_leavegc (lua_State *L, LuaGCFrame *frame);

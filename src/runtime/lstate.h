@@ -1006,21 +1006,25 @@ l_sinline LuaExecution *luaX_execution (lua_State *L) {
   return luaX_context(L)->execution;
 }
 
-l_sinline LuaPolicy *luaX_contextpolicy (NativeStackContext *context) {
-  LuaExecution *execution = context->execution;
-  if (execution != NULL) return execution->policy;
-  /* The carrier's default native context starts the host record. */
-  return (context->host != NULL ? context->host
-                               : cast(LuaThreadContext *, context))->policy;
+/* Only an unmanaged context refers to carrier-local policy and GC
+** state. Its host is explicit for an override. The default context
+** is the first member of its host record. */
+l_sinline LuaThreadContext *luaX_contexthost (NativeStackContext *context) {
+  lua_assert(context->execution == NULL);
+  return context->host != NULL ? context->host : cast(LuaThreadContext *, context);
 }
 
-l_sinline LuaThreadContext *luaX_hostcontext (lua_State *L) {
-  NativeStackContext *context = luaX_boundcontext(L);
-  if (context != NULL && context->execution == NULL) {
-    /* The default native context is the first member of its host record. */
-    return context->host != NULL ? context->host : cast(LuaThreadContext *, context);
-  }
-  return luaE_threadcontext();
+l_sinline LuaPolicy *luaX_contextpolicy (NativeStackContext *context) {
+  LuaExecution *execution = context->execution;
+  return execution != NULL ? execution->policy : luaX_contexthost(context)->policy;
+}
+
+/* A protected boundary follows its logical execution across worker
+** handoffs. Resolve the collector chain from that same context. */
+l_sinline struct LuaGCFrame **luaX_gcslot (NativeStackContext *context) {
+  LuaExecution *execution = context->execution;
+  return execution != NULL ? &execution->gc_frame
+                           : &luaX_contexthost(context)->gc_frame;
 }
 
 l_sinline void *luaX_token (lua_State *L) {

@@ -47,6 +47,23 @@ static void release_policy(lua_State *state, LuaPolicy *value) {
   require(value == &policy && value->references == 0);
 }
 
+static void fail_collection(lua_State *state, void *outer) {
+  LuaGCFrame inner;
+  require(luaC_gcframe() == outer);
+  luaC_entergc(state, &inner);
+  require(inner.previous == outer && luaC_gcframe() == &inner);
+  luaD_throw(state, LUA_ERRMEM);
+}
+
+/* An abandoned collector frame must disappear before the outer protected
+ * operation continues. The outer frame also survives a normal return. */
+static void recover_collection(lua_State *state, void *outer) {
+  unsigned depth = state->native_depth;
+  require(luaD_rawrunprotected(state, fail_collection, outer) == LUA_ERRMEM);
+  require(luaC_gcframe() == outer && luaC_ingc(state));
+  require(state->native_depth == depth);
+}
+
 /* Complete operations must retain coherent values and their invocation policy
  * without rediscovering the ambient thread for every helper. */
 static void owned(lua_State *state, int managed) {
@@ -76,10 +93,15 @@ static void owned(lua_State *state, int managed) {
   require(luaX_execution(state) == (managed ? &execution : NULL));
   require(luaX_token(state) == &native);
   if (!managed)
-    require(luaX_hostcontext(state) == luaE_threadcontext());
+    require(luaX_contexthost(luaX_context(state)) == luaE_threadcontext());
   table = hvalue(s2v(state->top.p - 1));
   setivalue(&key, 1);
   luaC_entergc(state, &frame);
+  require(luaD_rawrunprotected(state, recover_collection, &frame) == LUA_OK);
+  require(luaC_gcframe() == &frame && luaC_ingc(state));
+  require(luaE_threadcontext()->gc_frame == (managed ? NULL : &frame));
+  require(execution.gc_frame == (managed ? &frame : NULL));
+  require(execution.protected == NULL);
   lookups = 0;
   measuring = 1;
   for (i = 0; i < 2000; i++) {
@@ -114,6 +136,7 @@ static void owned(lua_State *state, int managed) {
   require(lua_gethook(state) == user_hook);
   lua_sethook(state, NULL, 0, 0);
   luaC_leavegc(state, &frame);
+  require(luaC_gcframe() == NULL && !luaC_ingc(state));
   luaX_unlockstate(state);
   require(state->stack_gate.word == 0);
   luaCP_end(&scope);
@@ -194,7 +217,7 @@ static void *second_owner(void *user) {
   struct foreign *test = user;
   luaX_lockstate(test->state);
   require(luaX_context(test->state) == &luaE_threadcontext()->native);
-  require(luaX_hostcontext(test->state) == luaE_threadcontext());
+  require(luaX_contexthost(luaX_context(test->state)) == luaE_threadcontext());
   require(luaX_token(test->state) == &luaE_threadcontext()->native);
   luaX_unlockstate(test->state);
   return NULL;

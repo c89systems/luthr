@@ -415,6 +415,14 @@ closes admission, and entered calls retain their context until they unwind.
 Successful native stack discovery carries back to the provider's original
 stack context. Each invocation keeps its own overflow recovery state.
 
+Protected calls save the active chain of collector frames from the
+current native stack context. For a managed task the chain belongs to
+its execution and follows it across worker handoffs. An unmanaged
+callback uses its host thread's chain, even when it installs a separate
+native stack context. On return or error the runtime restores the
+enclosing collector frame before handling scheduler cleanup. A nested
+collection that fails therefore leaves the outer collection active.
+
 The protected outer entry can prepare a reusable C frame with the registered
 function already on top. The provider starts marshalling on its own thread.
 Calls that need a call hook, a larger stack or a suspended API scope use
