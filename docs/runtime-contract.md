@@ -29,7 +29,7 @@ through a channel can own that counter.
 
 | Entry | Execution and yield behavior |
 | --- | --- |
-| Ordinary calls and `coroutine.resume` | Run synchronously. An explicit yield returns values to the resumer. |
+| `lua_resume` and `coroutine.resume` | Run synchronously. An explicit yield returns values to the resumer. |
 | `coroutine.spawn` | Schedule independent work in the VM. No host task handle is created. |
 | SDK task submission | Transfer a coroutine to the scheduler. A yield gives other tasks a turn and discards intermediate values. The host collects the final outcome. |
 | Registered callback | Invoke synchronously on the provider thread. Independent outer entries can overlap up to both admission limits. Yielding across the provider boundary is an error. |
@@ -41,9 +41,20 @@ resources. A carrier is a reusable OS thread that runs a task while it holds a
 slot. CPU-bound tasks can hand off at VM safepoints. Parking frees managed
 capacity, and task migration preserves stack, roots, and error context.
 
-Managed parallelism, total carriers, native occupancy, and foreign callback
-admission have distinct limits. The host can wait for completion or integrate
-a nonblocking completion descriptor into its event loop. [Embedding and execution policy](embedding-policy.md)
+Creating a coroutine with `lua_newthread` gives it a separate stack in
+the same VM. The host controls when it runs and must keep it reachable.
+After submitting it as an SDK task, leave its stack to the scheduler.
+The host can wait for completion or integrate a nonblocking completion
+descriptor into its event loop.
+
+The scheduler sizes managed parallelism once at startup. By default it
+uses the available logical CPUs, subject to CPU quota and the worker
+ceiling. A spare worker needs room above the slot count. Native calls
+and foreign callback admission have separate limits. With one managed
+slot, the scheduler can admit two outer callbacks by default. They can
+overlap in native code while taking turns in Lua. Calls through the same
+registration also need an entry limit of at least two to overlap.
+See [embedding and execution policy](embedding-policy.md#scheduler-configuration).
 
 ## Memory and collection
 

@@ -12,7 +12,7 @@ the released slot.
 | --- | --- | --- |
 | Managed slot | A task or callback executing Lua | Parking, a scheduling handoff or withdrawal into native code |
 | Carrier | A Luthr worker thread | Worker retirement and join return capacity to the process |
-| Native permit | Admission to an opaque native call, including a retained grant | Return to the pool or handoff to a waiter |
+| Native permit | A worker's admission to an opaque native call, including a retained grant | Return to the pool or handoff to a waiter |
 | Callback admission | An outer call from a host provider | Return to the provider after the protected call unwinds |
 
 The [scheduler configuration](embedding-policy.md#scheduler-configuration)
@@ -20,7 +20,14 @@ sets the limits. The VM starts one worker per slot and a spare. Its slot
 count remains fixed. Additional workers let other tasks progress when
 native calls or explicit pins occupy existing threads. A provider enters
 on its own thread and counts against callback admission even while
-marshalling arguments outside Lua.
+marshalling arguments outside Lua. The provider keeps its own thread
+when a binding calls into C. It can offer the managed slot to other
+work without starting a worker for the provider's C activation.
+
+The scheduler admits up to `callback_limit` outer calls across all
+registrations. Zero selects twice the number of managed slots. Each
+registration also has an `entry_limit` where zero selects one. A nested
+call on the owning execution shares its outer admission.
 
 A permit needs both available capacity and an eligible worker. The
 scheduler tracks backed permits and outstanding grants in one atomic
@@ -67,8 +74,9 @@ can delay shutdown until the provider or OS operation returns.
 Use `luthr_lua_scheduler_snapshot()` for limits and activity counters.
 In Lua, [`tasks.snapshot()`](cli.md#explicit-task-groups) distinguishes
 `slots` from live `workers` and the current `worker_limit`.
-`native_active` includes cached grants. The CLI's `tasks.workers()`
-reports group slots and occupied slots.
+`native_active` includes cached grants. The SDK's `callbacks_active`
+counts admitted outer calls, including providers outside Lua. The
+CLI's `tasks.workers()` reports group slots and occupied slots.
 
 The [equipment monitor](embedding-example.md) shows one slot shared by
 three tasks. The [runtime architecture](parallel-state-design.md#scheduling-and-native-execution)

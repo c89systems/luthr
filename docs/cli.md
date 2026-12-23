@@ -306,8 +306,10 @@ configured worker slots and currently occupied slots, or two zeros outside
 a group.
 
 `tasks.snapshot()` samples the current VM's scheduler and returns `nil`
-before the scheduler starts. The fields are sampled separately and can change
-while the snapshot is being collected.
+until the scheduler is ready. Taking a snapshot does not start a scheduler.
+The fields are sampled separately and can change during collection.
+In particular, a worker in a blocking native call can still count toward
+`workers` after giving up its Lua slot. See [on-demand native workers](native-worker-expansion.md).
 
 | Field | Meaning |
 | --- | --- |
