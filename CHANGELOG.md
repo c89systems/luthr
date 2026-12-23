@@ -29,6 +29,9 @@
   retain their coroutine and admission.
 - Concurrent providers validate VM identity on the registration, avoiding
   contention with the first coroutine's stack updates.
+- A light C `__index` followed by a light C method on its result can
+  share one withdrawal from Lua execution. Both callbacks retain their
+  own frames, hook boundaries and yield behavior.
 - Registered callbacks reuse available native call frames when entering
   C on the provider thread, including nested calls from Lua.
 - Shared collection pacing accounts for slots that start recycling private

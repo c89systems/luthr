@@ -92,9 +92,32 @@ l_sinline int sequenceword (const Proto *p, Instruction ins) {
   }
 }
 
+/* A method call on a field result can cross two opaque C boundaries.
+** Check both short keys and all stack ranges before linking the first
+** instruction. SELF and CALL remain independent VM entry points. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((noinline, cold, section(".luthr_analysis")))
+#endif
+static int fieldsequence (const Proto *p, int pc) {
+  Instruction load, self, call;
+  if (pc >= p->sizecode - 3) return 0;
+  load = p->code[pc];
+  self = p->code[pc + 1];
+  call = p->code[pc + 2];
+  return GET_OPCODE(self) == OP_SELF && GET_OPCODE(call) == OP_CALL &&
+         GETARG_B(load) < p->maxstacksize && GETARG_A(load) < p->maxstacksize &&
+         GETARG_A(load) == GETARG_B(self) && GETARG_A(self) + 1 < p->maxstacksize &&
+         GETARG_A(self) == GETARG_A(call) && GETARG_B(call) == 2 &&
+         GETARG_C(call) <= LUA_MINSTACK + 1 &&
+         GETARG_A(call) + GETARG_C(call) <= p->maxstacksize + 1 &&
+         GETARG_C(load) < p->sizek && ttisshrstring(p->k + GETARG_C(load)) &&
+         GETARG_C(self) < p->sizek && ttisshrstring(p->k + GETARG_C(self));
+}
+
 /* Validate the entire suffix once. It must end at a VM instruction and
 ** cannot cross an open call, an oversized frame or an invalid operand.
-** Short sequences stay in the VM to avoid the cost of a new frame. */
+** Short sequences stay in the VM unless a field may invoke __index
+** immediately before a method call. */
 void luaJ_lowersequences (Proto *p) {
   enum { MIN_SEQUENCE_CALLS = 4 };
   int valid = 0, later = 0;
@@ -102,6 +125,9 @@ void luaJ_lowersequences (Proto *p) {
     Instruction ins = p->code[pc];
     OpCode op = GET_OPCODE(ins);
     if (!sequenceop(op)) {
+      if (op == OP_GETFIELD && p->dispatch[pc].opcode == OP_GETFIELD &&
+          fieldsequence(p, pc))
+        p->dispatch[pc].opcode = LUA_NATIVE_FIELD;
       valid = 1;
       later = 0;
     }

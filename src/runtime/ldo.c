@@ -1407,6 +1407,39 @@ l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId to
 }
 #endif
 
+l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
+                                               StkId argtop, unsigned status,
+                                               LuaArgumentPublisher publish) {
+  lua_State *L = frame->thread;
+  CallInfo *caller = frame->call;
+#if defined(__arm__)
+  LuaStackGate *gate = &L->stack_gate;
+  int observe = frame->stack_ticket ||
+    luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
+  LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
+  if (pair != 0 || argtop == func + 1)
+#else
+  if (argtop == func + 1)
+#endif
+  {
+    /* No separate argument observations to publish. */
+    lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
+    luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
+  }
+  else luaW_publishloopframe(L, func, status, publish);
+#if defined(__arm__)
+  if (observe) {
+    /* loopcallcontext checked physical capacity. The new C frame
+    ** reserves LUA_MINSTACK slots beyond its arguments. */
+    if (pair != 0) __atomic_store_n(&gate->native_state, pair, __ATOMIC_RELEASE);
+    else luaX_setframeview(gate, cast_uint(argtop - func));
+    if (!frame->stack_ticket) luaX_leavesharedread(L);
+  }
+  else
+#endif
+  leaveloopstack(frame);
+}
+
 /* A scalar loop continues under a stack ticket while its managed slot
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
@@ -1440,32 +1473,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       luaX_releaseread(L, idle);
     }
     else {
-#if defined(__arm__)
-      LuaStackGate *gate = &L->stack_gate;
-      int observe = frame->stack_ticket ||
-        luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
-      LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
-      if (pair != 0 || argtop == func + 1)
-#else
-      if (argtop == func + 1)
-#endif
-      {
-        /* No separate argument observations to publish. */
-        lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
-        luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
-      }
-      else luaW_publishloopframe(L, func, status, publish);
-#if defined(__arm__)
-      if (observe) {
-        /* loopcallcontext checked physical capacity. The new C frame
-        ** reserves LUA_MINSTACK slots beyond its arguments. */
-        if (pair != 0) __atomic_store_n(&gate->native_state, pair, __ATOMIC_RELEASE);
-        else luaX_setframeview(gate, cast_uint(argtop - func));
-        if (!frame->stack_ticket) luaX_leavesharedread(L);
-      }
-      else
-#endif
-      leaveloopstack(frame);
+      publishloopcall(frame, func, argtop, status, publish);
     }
   }
   else {
@@ -1508,6 +1516,76 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     leaveloopstack(frame);
   }
   return finishloopnative(frame, context, at, method, n);
+}
+
+/* Keep the slot available between an __index callback and a method on
+** the returned object. Each side exit names the first unfinished word. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((noinline, section(".luthr_sequences")))
+#endif
+unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci, const Instruction *entry,
+                             int mask) {
+  LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
+                         .closure = ci_func(ci), .entry = entry, .bounded = 1 };
+  StkId func = ci->top.p;
+  const TValue *receiver = s2v(frame.base + GETARG_B(entry[0]));
+  const TValue *k = frame.closure->p->k;
+  const TValue *key = k + GETARG_C(entry[0]);
+  TValue method, index;
+  NativeStackContext *context;
+  Table *table;
+  int n;
+  if (!ttistable(receiver) || ci->u.l.captures || L->poll_remaining <= 2 ||
+      !strisinterned(tsvalue(key))) return 0;
+  table = hvalue(receiver);
+  if (!luaH_privateindex(L, table) || !table->metatable ||
+      !luaH_smallhash(table->node) || luaC_tracing(L) ||
+      !tagisempty(luaH_localshort(table, tsvalue(key), &method)) ||
+      !luaH_probeshort(G(L), table->metatable, G(L)->tmname[TM_INDEX], &method) ||
+      !checktag(&method, LUA_VLCF)) return 0;
+  context = loopcallcontext(&frame, func + 3);
+  if (context == NULL) return 0;
+  setobj2s(L, func, &method);
+  setobj2s(L, func + 1, receiver);
+  setobj2s(L, func + 2, key);
+  ++L->poll_remaining;  /* dispatch already charged the field */
+  if (!callloopnative(&frame, context, func, func + 3, entry, 2, 1, NULL, 0, mask)) {
+    --L->poll_remaining;
+    return 0;
+  }
+  /* The field has committed. A callback can move the stack, install
+  ** hooks or return a different receiver on every invocation. Recheck
+  ** SELF under the storage ticket before publishing the next frame. */
+  if (!frame.detached) return 1;
+  receiver = s2v(frame.base + GETARG_B(entry[1]));
+  key = k + GETARG_C(entry[1]);
+  if (ci->u.l.captures || !ttistable(receiver) || !strisinterned(tsvalue(key)) ||
+      L->poll_remaining <= 2 || (mask && luaG_hookremaining(L) <= 2)) goto finish;
+  table = hvalue(receiver);
+  if (!luaH_privateindex(L, table) || !luaH_smallhash(table->node)) goto finish;
+  if (tagisempty(luaH_localshort(table, tsvalue(key), &method))) {
+    if (!table->metatable ||
+        !luaH_probeshort(G(L), table->metatable, G(L)->tmname[TM_INDEX], &index) ||
+        !ttistable(&index) ||
+        !luaH_probeshort(G(L), hvalue(&index), tsvalue(key), &method)) goto finish;
+  }
+  func = frame.base + GETARG_A(entry[1]);
+  if (!checktag(&method, LUA_VLCF) || gethookmask(L) != mask ||
+      !loopcallcontext(&frame, func + 2)) goto finish;
+  setobj2s(L, func + 1, receiver);
+  setobj2s(L, func, &method);
+  if (mask) L->hookcount -= 2;
+  L->poll_remaining -= 2;
+  ci->u.l.rootpc = entry + 2;
+  ci->u.l.savedpc = entry + 3;
+  L->top.p = func + 2;
+  publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), NULL);
+  n = (*fvalue(&method))(L);
+  finishloopnative(&frame, context, entry + 2, 0, n);
+  return 3;
+ finish:
+  luaD_finishloopstack(&frame, 1);
+  return 1;
 }
 
 /* A native call can reenter Lua or yield. Commit its count before exposing

@@ -805,6 +805,18 @@ functions with captured locals. Each call checks its current target and
 publishes a real C frame. A change to a Lua callee resumes ordinary
 dispatch at that call, preserving the results of preceding calls.
 
+A field lookup followed by a method call with no explicit arguments,
+such as `request.headers:count()`, can also use one withdrawal from
+managed execution. The VM checks that the field is absent from a small
+private table and that its current `__index` is a light C function.
+After the callback, a short storage claim protects the method lookup on
+the returned table. The VM checks the receiver and method again on every
+call. It releases the claim before invoking the method, which has its
+own C frame and can yield or raise an error. If a check fails after
+`__index` returns, execution resumes at the method lookup without
+repeating the field access. An instruction hook due between the calls
+also returns control to the interpreter.
+
 ### Native backends
 
 Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot

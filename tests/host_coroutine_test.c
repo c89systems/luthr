@@ -374,6 +374,117 @@ static void observe_count(lua_State *L, lua_Debug *ar) {
     observe(L, ar);
 }
 
+enum field_action {
+  DIRECT,
+  FORWARDED,
+  LUA_METHOD,
+  GROW_STACK,
+  INSTALL_HOOK,
+  YIELD_FIELD,
+  YIELD_METHOD,
+  FAIL_FIELD,
+  FAIL_METHOD
+};
+static enum field_action action;
+static int fields, methods;
+
+static int native_method(lua_State *L) {
+  require(lua_gettop(L) == 1 && lua_istable(L, 1));
+  require(++methods == 1);
+  if (action == FAIL_METHOD)
+    return luaL_error(L, "failed method");
+  if (action == GROW_STACK) {
+    require(lua_checkstack(L, 4096));
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushinteger(L, 31);
+  lua_pushinteger(L, 47);
+  return action == YIELD_METHOD ? lua_yield(L, 2) : 2;
+}
+
+static int native_field(lua_State *L) {
+  require(lua_gettop(L) == 2 && lua_istable(L, 1));
+  require(!strcmp(lua_tostring(L, 2), "child") && ++fields == 1);
+  if (action == FAIL_FIELD)
+    return luaL_error(L, "failed field");
+  if (action == INSTALL_HOOK)
+    lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
+  if (action == GROW_STACK)
+    require(lua_checkstack(L, 2048));
+  lua_newtable(L);
+  if (action == FORWARDED) {
+    lua_newtable(L);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, -2, "__index");
+  }
+  if (action == LUA_METHOD)
+    require(luaL_loadstring(L, "return 31, 47") == LUA_OK);
+  else
+    lua_pushcfunction(L, native_method);
+  lua_setfield(L, -2, "read");
+  if (action == FORWARDED)
+    lua_setmetatable(L, -2);
+  return action == YIELD_FIELD ? lua_yield(L, 1) : 1;
+}
+
+/* Resume with the yielded values as results of the interrupted call.
+ * Neither __index nor the method may execute twice on a side exit. */
+static unsigned run_field(lua_State *L, int ref, int interval, int full) {
+  lua_State *co = lua_newthread(L);
+  int n;
+  fields = methods = 0;
+  events = returned = 0;
+  if (interval)
+    lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                interval);
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_newtable(co);
+  lua_newtable(co);
+  lua_pushcfunction(co, native_field);
+  lua_setfield(co, -2, "__index");
+  lua_setmetatable(co, -2);
+  int status = lua_resume(co, NULL, 1, &n);
+  if (action == YIELD_FIELD || action == YIELD_METHOD) {
+    require(status == LUA_YIELD && n == (action == YIELD_FIELD ? 1 : 2));
+    lua_gc(L, LUA_GCCOLLECT);
+    status = lua_resume(co, NULL, n, &n);
+  }
+  require(fields == 1 &&
+          methods == (action != FAIL_FIELD && action != LUA_METHOD));
+  if (action == FAIL_FIELD || action == FAIL_METHOD) {
+    const char *reason =
+        action == FAIL_FIELD ? "failed field" : "failed method";
+    require(status == LUA_ERRRUN && strstr(lua_tostring(co, -1), reason));
+  } else {
+    require(status == LUA_OK && n == 2);
+    require(lua_tointeger(co, 1) == 31 && lua_tointeger(co, 2) == 47);
+  }
+  if (action == INSTALL_HOOK)
+    require(returned >= 2);
+  lua_sethook(co, NULL, 0, 0);
+  lua_pop(L, 1);
+  return events;
+}
+
+static void check_field_calls(lua_State *L) {
+  require(luaL_dostring(L,
+                        "local function pair(...) return ... end\n"
+                        "return function(x) return pair(x.child:read()) end,\n"
+                        "function(x) local a,b = x.child:read()\n"
+                        " return a,b end") == LUA_OK);
+  for (int i = 0; i < 2; ++i) {
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    for (action = DIRECT; action <= FAIL_METHOD; ++action)
+      run_field(L, ref, 0, 0);
+    action = FORWARDED;
+    for (int interval = 1; interval <= 8; ++interval) {
+      unsigned ordinary = run_field(L, ref, interval, 1);
+      require(ordinary == run_field(L, ref, interval, 0));
+    }
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  }
+}
+
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_State *co = lua_newthread(L);
   events = 0;
@@ -1394,6 +1505,7 @@ int main(int argc, char **argv) {
   lua_gc(L, collector);
   check_callback_tables(collector);
   check_first_entry(L);
+  check_field_calls(L);
   check_repeated_reads(L);
   check_parallel_reads(L);
   check_reference_changes(L);

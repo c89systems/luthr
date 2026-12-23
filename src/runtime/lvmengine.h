@@ -433,6 +433,21 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #endif
     directdispatch(OP_CALL);
   }
+  vmcase(LUA_NATIVE_FIELD) {
+#if !defined(HARDSTACKTESTS)
+    int mask = gethookmask(L);
+    if ((!mask && !trap) || (mask == LUA_MASKCOUNT && trap)) {
+      unsigned resume = luaD_fieldsequence(L, ci, ip, mask);
+      if (resume != 0) {
+        pc = ip + resume;
+        updatebase(ci);
+        updatetrap(ci);
+        continue;
+      }
+    }
+#endif
+    directdispatch(OP_GETFIELD);
+  }
   vmcase(LUA_CALL_FUNCTION_FIELD) {
 #if !defined(HARDSTACKTESTS)
     if (!trap && luaB_tryfunctionfield(L, RA(i), pc)) {
