@@ -61,11 +61,17 @@ separate consideration for yielding or stateful handlers.
 ## Host concurrency
 
 Concurrent cases use 16,384 routes and generational collection.
-The runner takes the first three CPUs in the allowed affinity set, or
-all available CPUs if fewer. It varies the reader count from one up to
-that CPU count. All varied-key lookups use this whole mask, including
-the one-reader case. The refresh and fixed-key eager controls run only
-at the maximum reader count. The eager control uses `/42`.
+The runner takes up to three logical CPUs in ascending order from the
+allowed affinity set. It varies the reader count from one up to that CPU
+count. All varied-key lookups use this whole mask, including the one-reader
+case. The refresh and fixed-key eager controls run only at the maximum
+reader count. The eager control uses `/42`.
+
+All threads in a process share its mask. The OS can schedule two readers
+on sibling hardware threads of one core. For repeatable comparisons,
+check the `cpus` column in `samples.tsv` and the core mapping from
+`lscpu -e=CPU,CORE,SOCKET`. Restricting affinity to one CPU also reduces
+the maximum reader count to one.
 
 | Mode in `summary.tsv` | VM and call boundary | Upstream comparison |
 | --- | --- | --- |
@@ -107,16 +113,24 @@ Each run creates a directory under `build/release/benchmarks/embed/`.
 attempt's status. Individual output files use case number, runtime and
 sample number. A failed sample suppresses the entire cell's summary.
 
-* Service time includes admission, host lock waits and result copying.
-  Path formatting and independent answer checks are outside that timer.
-  Percentiles pool all readers within one process. `summary.tsv` reports
-  medians across processes, including the median of process p99s.
+* Each reader times the entire call, including admission, host lock waits
+  and result copying. Path formatting and independent answer checks are
+  outside that timer. The host sums elapsed times across readers in
+  `service_ns`, so overlapping calls can make this exceed `wall_ns`.
+  It pools individual read latencies to compute `p50_ns` and `p99_ns`.
+  `summary.tsv` reports medians across processes, including the median
+  of process p99s.
 * Throughput divides checked reads by elapsed time from release through
   all joins, including any outstanding builds. CPU per read includes
   all process threads and a final full collection. Heap counts come from
   Lua after full collections and exclude memory used only by the C harness.
-* Host wait counts timed mutex acquisition on reads. SDK queueing is
-  included in latency. The raw `busy` column sums reader admission retries.
+* `host_wait_ns` sums time spent acquiring the host mutex on reads.
+  `wait_ns_per_call` summarizes the average wait per read. The host
+  keeps no per-read wait samples, so subtracting this average from p99
+  cannot isolate VM latency. Compare p99 alongside throughput, especially
+  when several readers contend for the same VM.
+* SDK queueing is included in latency. The raw `busy` column sums reader
+  admission retries.
   The writer retries a busy call inside its publication timer. Its retries
   do not contribute to `busy`. The raw `latest_read` column reports the
   highest generation seen by any reader during the loop. The per-reader
