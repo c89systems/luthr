@@ -587,6 +587,14 @@ check the shared metatable for `__newindex`. The first named metatable
 binding checks for `__gc`. A task with a private heap retains its key and
 value references separately before committing a write.
 
+Tables cache which metamethods are absent. When the managed private
+writer adds a new interned short string key to a flat hash without
+string ranges, it invalidates only the matching method. For example,
+adding `__name` preserves the known absence of `__gc` and `__newindex`.
+The bounded native writer still clears all cached absences. After
+publication, the host fast path for either method can use an absence
+bit only after validating a stable, unsplit flat hash layout.
+
 An admitted callback can allocate from its private page reserve under a
 stack claim. Replenishing the reserve requires a managed slot. A detached
 page of the same size class keeps its layout. The next owner clears the

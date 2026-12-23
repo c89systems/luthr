@@ -95,6 +95,54 @@ static void exercise(lua_State *parent, int i, int intercept) {
   luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 }
 
+static void publish_methods(lua_State *L, int intercept) {
+  static const char binary[] = "__gc\0extra";
+  /* Build in private, then publish to stacks that have never seen this
+   * metatable. Only an exact key can supply a method. */
+  lua_createtable(L, 0, 4);
+  lua_pushliteral(L, "sample");
+  lua_setfield(L, -2, "__name");
+  lua_pushlstring(L, binary, sizeof(binary) - 1);
+  lua_pushboolean(L, 1);
+  lua_rawset(L, -3);
+  if (intercept) {
+    lua_pushcfunction(L, redirect);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushliteral(L, "__gc");
+    lua_pushcfunction(L, finalize);
+    lua_rawset(L, -3);
+  }
+  lua_setfield(L, LUA_REGISTRYINDEX, "sample");
+  require(luaL_getmetatable(L, "sample") == LUA_TTABLE);
+  lua_pushlstring(L, binary, sizeof(binary) - 1);
+  require(lua_rawget(L, -2) == LUA_TBOOLEAN && lua_toboolean(L, -1));
+  require(lua_getfield(L, -2, "__gc") == (intercept ? LUA_TFUNCTION : LUA_TNIL));
+  lua_pop(L, 3);
+}
+
+static void check_private_methods(lua_State *L) {
+  for (unsigned i = 0; i <= 1; ++i) {
+    publish_methods(lua_newthread(L), i);
+    lua_pop(L, 1);
+    exercise(L, 17, i);
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(writes == 2 * i && finalized == 2 * i);
+  }
+  finalized = writes = 0;
+
+  require(luaL_dostring(L,
+    "local m = {label = 1, __name = 'private'} "
+    "m.__index = {x = 13} "
+    "m.__len = function() return 7 end "
+    "m.__eq = function() return true end "
+    "m.__mode = 'v' "
+    "local a, b = setmetatable({}, m), setmetatable({}, m) "
+    "a.value = {} "
+    "collectgarbage('collect') "
+    "assert(a.x == 13 and #a == 7 and a == b and a.value == nil)") == LUA_OK);
+}
+
 struct construction {
   int number, intercept;
 };
@@ -1680,6 +1728,7 @@ int main(int argc, char **argv) {
   check_results(L);
   check_reentry(L);
   check_method_changes(L, NULL);
+  check_private_methods(L);
   replace(L, 0);
   for (int i = 0; i < 64; ++i) {
     if (i == 16 || i == 32)

@@ -5644,6 +5644,14 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
   if (ttisshrstring(key)) {
     TString *name = tsvalue(key);
     Node *position = luaH_shortposition(nodes, name);
+    /* An unused main position with no chain proves absence. A deleted
+    ** entry can still link to a live key and needs the full lookup. */
+    if (nodes != &luaH_dummynode && keyisnil(position) &&
+        gnext(position) == 0 && (raw || table->metatable == NULL)) {
+      if (ttisnil(value)) return 1;
+      fillnode(nodes, position, key, value, name->hash);
+      return PRIVATE_NEW_NAME;
+    }
     const TValue *slot = luaH_shortslot(position, name);
     /* The receiver is private. A validated absence of __newindex
     ** lets the owner insert without acquiring the shared metatable. */
@@ -5701,8 +5709,13 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
                        &t->arraydata, index, value, raw, tracing)
     : privatestoreslot(L, t, key, value, raw, tracing, 0);
   if (done) {
-    settableflags(t, gettableflags(t) &
-                     cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
+    /* A new interned key can introduce only the method it names.
+    ** Preserve other known absences if this becomes a shared metatable. */
+    if (done == PRIVATE_NEW_NAME && !(gettableflags(t) & LUA_TABLE_STRING_RANGES))
+      invalidatemethod(L, t, tsvalue(key));
+    else
+      settableflags(t, gettableflags(t) &
+                       cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
     if (done == PRIVATE_NEW_NAME) {
       uint64_t state = luaC_tablestate(t);
       if (!luaC_tasktablestate(t, state) ||
