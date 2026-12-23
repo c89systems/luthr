@@ -167,15 +167,25 @@ event-report applications with shorter iteration counts and check two-worker
 speedup when capacity permits. Results go to `benchmarks/performance-basic/`
 inside the build directory.
 
-The serial benchmark compares identical Lua workloads on pristine Lua and
-Luthr. Its `skynet_serial` case follows the [upstream Lua traversal](https://github.com/atemerev/skynet/blob/master/luajit/skynet.lua).
+`make benchmark` runs 19 sequential workloads under both incremental
+and generational collection. For each workload and collector, each runtime
+runs two warmups and five measured samples in one process. A sample starts
+after a full collection and includes another full collection at the end.
+The driver checks the result across samples and against upstream Lua 5.5.1.
+
+The `skynet_serial` case follows the [upstream Lua traversal](https://github.com/atemerev/skynet/blob/master/luajit/skynet.lua).
 Each parent creates and resumes one child at a time and takes its first yield.
 The ten-way tree has a million leaves and must return 499999500000.
-The benchmark prints a table of median wall-time ratios for both collectors and
-saves `comparison.txt`, `samples.csv`, `summary.csv` and `metadata.json` under
-`benchmarks/lua/` inside the build directory. A ratio above 1 means Luthr takes
-longer; CPU-time medians are retained in the CSV summary. `CONFIG` can override
-the Release default for diagnostic runs.
+Use `make benchmark-skynet` to measure concurrent task scheduling.
+
+The table reports Luthr's median wall time divided by upstream's median
+wall time. A ratio above 1 means Luthr took longer. Look at each collector
+separately. The performance gates alternate launch order and use the median
+of paired wall-time ratios. In either mode, `summary.csv` also records CPU
+medians. The standalone run writes that file, `comparison.txt`, `samples.csv`
+and `metadata.json` under `benchmarks/lua/` inside the build directory.
+`CONFIG` can override the Release default for diagnostic runs.
+
 The parallel benchmark measures shared-VM execution with host workers.
 The scheduler benchmark exercises the public task API, including mixed native
 work, completion latency, carrier limits and allocator/RSS observations.
@@ -192,8 +202,11 @@ and libpslog respectively, discoverable through `LUA_PATH` and `LUA_CPATH`.
 `make benchmark-skynet` runs the headless Skynet benchmark in `demo/skynet/`
 on native Linux. The full workload schedules 1,111,111 tasks. Start with
 10,000 leaves to check resource usage. Go, .NET, Rust and Python 3 are
-opt-in comparisons. See `demo/README.md` in the checkout for the other
-workloads, runtime prerequisites and settings.
+opt-in comparisons. `make benchmark-suite` runs all eleven headless demos
+in sequence. Each demo checks its result and records timing and peak RSS.
+Policy Engine, Fairness, Wakeup Storm and Allocation Churn also report
+round or probe latency. See `demo/README.md` in the checkout for the runtime
+prerequisites, CPU budgets and measurement boundaries.
 
 `make benchmark-scale` sweeps Lua slots up to the process's detected CPU capacity
 with fixed work per trial. It reports the smallest width within 5% of the fastest

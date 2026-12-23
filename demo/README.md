@@ -78,22 +78,29 @@ when the runtime needed to launch them is missing.
 | Rust stable | Tokio task | Async Flume channel | N Tokio workers |
 | Python 3.11+ | `asyncio.TaskGroup` task | `asyncio.Queue` for buffered transfers, explicit rendezvous for unbuffered transfers | One event loop at every width |
 
-CPU affinity covers the entire process, including runtime helpers. A wider mask
-does not make the Python event loop parallel. Each sample has one verified
-warmup and one timed run. Skynet and Mandelbrot include task creation in
-the timed interval. The other workloads wait for every actor to report
-ready before starting the monotonic clock. Setup, shutdown and final
-checks also appear in whole-process time.
+CPU affinity covers the entire process, including runtime helpers. The
+runner takes logical CPUs in ascending order from the allowed set. Two
+logical CPUs can share a physical core. A container quota can further
+reduce the number of Lua slots. Each Lua demo checks the slot count after
+warmup and fails the sample if it differs from the requested width.
+Python uses one event loop even on a wider mask.
+
+Each sample has one verified warmup and one timed run. Skynet and
+Mandelbrot include task creation in the timed interval. The other workloads
+wait for every actor to report ready before starting the monotonic clock.
+Whole-process time also includes setup, shutdown and final checks.
 
 ## Output files and units
 
 Each invocation prints a unique directory under
 `build/release/benchmarks/<workload>/`. Copy it before cleaning.
 `environment.txt` records versions, source hashes and build details.
-`samples.tsv` records the workload, CPU mask, sample number, exit status,
-verified answer, elapsed nanoseconds, rate, process wall time, user and system
-CPU seconds, and peak RSS in KiB. Each sample has raw `.out`, `.err` and
-`.time` files. The first runtime rotates after each round.
+`samples.tsv` records the runtime, workload parameters, requested slots,
+CPU mask, sample number, status, verified answer, measured time in nanoseconds
+and rate. Compare `work_ns` for the timed workload and `process_s` for the
+whole command. The last three columns report user and system CPU seconds
+and peak RSS in KiB. Each sample has raw `.out`, `.err` and `.time` files.
+The first runtime rotates after each sample at a given width.
 
 Each process must exit successfully and write exactly one line to stdout.
 The line contains the expected answer, a tab, a positive integer duration

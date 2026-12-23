@@ -16,6 +16,9 @@
   construction, concurrent callbacks and snapshot publication.
 - Headless Skynet, Big, Thread Ring, Ping Pong, Bounded Buffer, Snapshot
   and Mandelbrot comparisons across Luthr, Go, Rust, C# and Python.
+- Policy Engine, Fairness, Wakeup Storm and Allocation Churn demos report
+  round or probe latency. `make benchmark-suite` runs all eleven headless
+  workloads.
 
 ### Changed
 
