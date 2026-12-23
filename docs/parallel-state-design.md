@@ -702,6 +702,16 @@ enrollment take place outside the bucket claim.
 
 ### Collector pacing and sweep
 
+The VM tracks total allocated bytes and the shared collector's pacing
+charge separately. A task nursery contributes to the total. Promoting
+an object to the shared heap adds its size to the shared charge without
+changing the total. Retirement removes the shared charge, and the total
+falls when the VM frees the storage.
+
+For `LUA_GCCOUNT` and `LUA_GCCOUNTB`, the VM stops the world and publishes
+local batches before reading the total. Each API call takes its own
+snapshot, so a concurrent allocation can change the total between calls.
+
 During a major sweep, a worker's page claim keeps the current mark stamp
 stable. The worker can count a published slot with that stamp as live
 without inspecting its outgoing references or changing its age. Slots

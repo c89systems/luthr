@@ -335,7 +335,7 @@ luthr_test_program(gc_controller_test gc_controller_test.c)
 set_target_properties(gc_controller_test PROPERTIES C_STANDARD 99)
 target_compile_options(gc_controller_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_controller_test PRIVATE luthr_static)
-foreach(case IN ITEMS controller gate pair withdrawal private_turnover single_incremental single_generational)
+foreach(case IN ITEMS controller gate pair withdrawal transfers private_turnover single_incremental single_generational)
   add_test(NAME gc_controller_${case} COMMAND gc_controller_test ${case})
   set_tests_properties(gc_controller_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)

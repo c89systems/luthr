@@ -2,6 +2,7 @@
 #include <lauxlib.h>
 #include <lgc.h>
 #include <lmem.h>
+#include <lmemlocal.h>
 #include <lpacer.h>
 #include <lstate.h>
 #include <stdio.h>
@@ -255,6 +256,42 @@ static void private_turnover(lua_State *L) {
   }
 }
 
+static l_mem reported_bytes(lua_State *L) {
+  l_mem kb = lua_gc(L, LUA_GCCOUNT);
+  return kb * 1024 + lua_gc(L, LUA_GCCOUNTB);
+}
+
+/* Transferring an allocation between owners changes the shared pacing
+ * charge. The public memory count changes only on allocation and free. */
+static void transfers(lua_State *L, l_mem bytes) {
+  l_mem before = reported_bytes(L);
+  l_mem shared = getgcbytes(G(L));
+  lua_lock(L);
+  void *block = luaM_alloccontrol(L, bytes);
+  require(block != NULL);
+  luaM_privatebytes(L, bytes);
+  lua_unlock(L);
+  require(reported_bytes(L) == before + bytes && getgcbytes(G(L)) == shared);
+
+  lua_lock(L);
+  luaM_privatebytes(L, -bytes);
+  lua_unlock(L);
+  require(reported_bytes(L) == before + bytes &&
+          getgcbytes(G(L)) == shared + bytes);
+
+  lua_lock(L);
+  luaW_stop(L);
+  luaM_retire_(L, block, bytes);
+  luaW_start(L);
+  lua_unlock(L);
+  require(reported_bytes(L) == before + bytes && getgcbytes(G(L)) == shared);
+
+  lua_lock(L);
+  luaM_free_(L, block, bytes);
+  lua_unlock(L);
+  require(reported_bytes(L) == before && getgcbytes(G(L)) == shared);
+}
+
 static void publication(lua_State *L, const char *kind) {
   lua_State *peer = lua_newthread(L);
   void *first, *second = NULL;
@@ -306,8 +343,11 @@ int main(int argc, char **argv) {
     controller(L);
   else if (strcmp(argv[1], "private_turnover") == 0)
     private_turnover(L);
-  else if (strcmp(argv[1], "single_incremental") == 0 ||
-           strcmp(argv[1], "single_generational") == 0) {
+  else if (strcmp(argv[1], "transfers") == 0) {
+    transfers(L, 513);
+    transfers(L, LUA_DEBT_BATCH + 1);
+  } else if (strcmp(argv[1], "single_incremental") == 0 ||
+             strcmp(argv[1], "single_generational") == 0) {
     int minor = strcmp(argv[1], "single_generational") == 0;
     single_owner(L, minor, 0);
     lua_State *other = lua_newstate(forward, NULL, 0);
