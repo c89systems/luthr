@@ -90,11 +90,17 @@ feeds a result directly, the reader can accept a different short string.
 After the first key change it keeps the prefix prediction and probes
 the table on each call, even if the original key returns. This avoids
 rewriting the recorded inputs when another carrier takes over.
-A table prediction holds an index into the array or flat hash,
-never a pointer into its storage. The reader checks the current layout,
-bounds, hash key, value type and payload. A mismatch discards the
-prediction and delays the next recording attempt. The usual poll and
-hook limits apply even on a match.
+
+When recording a prediction, the VM checks the array bounds or flat hash
+key and remembers the tag and payload locations for each unsplit slot.
+It records the storage epoch before the first read. A later call acquires
+storage protection and checks the epoch before following those locations.
+Reclaiming a displaced image requires advancing the epoch first.
+
+The reader checks the table version before and after reading each slot.
+It compares both the tag and payload because a writer can replace a value
+of the same type in place. A mismatch discards the prediction and delays
+the next recording attempt. Poll and hook limits apply even on a match.
 
 The observation belongs to the VM and follows the host cache across
 stack handoffs. It adds no GC roots. The collector clears it while the

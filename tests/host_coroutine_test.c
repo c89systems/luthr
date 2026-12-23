@@ -1108,6 +1108,59 @@ static void check_repeated_reads(lua_State *L) {
   lua_pop(L, 1);
 }
 
+/* Reuse the same closure on fresh host stacks. Grow both table images
+ * between calls with collection stopped, so a GC cutoff cannot mask a
+ * stale slot. Then replace both values in place and change their types. */
+static void check_read_storage(lua_State *L) {
+  require(luaL_dostring(L, "local row={17, color='red'}\n"
+                           "return function() return row[1],row.color end,row") ==
+          LUA_OK);
+  int row = luaL_ref(L, LUA_REGISTRYINDEX);
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, row);
+  for (int step = 0; step < 6; ++step) {
+    for (int i = 0; i < 96; ++i) {
+      int n;
+      lua_State *co = lua_newthread(L);
+      lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+      require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 2);
+      require(lua_isinteger(co, 1) && lua_tointeger(co, 1) == 17 + step);
+      require(lua_type(co, 2) == LUA_TSTRING);
+      require(!strcmp(lua_tostring(co, 2), step % 2 ? "blue" : "red"));
+      lua_pop(L, 1);
+    }
+    if (step < 4) {
+      int end = 16 << (2 * step);
+      for (int i = 2; i <= end; ++i) {
+        lua_pushinteger(L, i);
+        lua_rawseti(L, -2, i);
+        lua_pushfstring(L, "field%d", i);
+        lua_pushinteger(L, -i);
+        lua_rawset(L, -3);
+      }
+    }
+    lua_pushinteger(L, 18 + step);
+    lua_rawseti(L, -2, 1);
+    lua_pushstring(L, step % 2 ? "red" : "blue");
+    lua_setfield(L, -2, "color");
+  }
+  lua_pushboolean(L, 1);
+  lua_rawseti(L, -2, 1);
+  lua_pushnil(L);
+  lua_setfield(L, -2, "color");
+  int n;
+  lua_State *co = lua_newthread(L);
+  lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+  require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 2);
+  require(lua_isboolean(co, 1) && lua_toboolean(co, 1) && lua_isnil(co, 2));
+  lua_pop(L, 2);
+  luaL_unref(L, LUA_REGISTRYINDEX, row);
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  lua_gc(L, LUA_GCRESTART);
+}
+
 struct updates {
   lua_State *L;
   int ref, ready;
@@ -1558,6 +1611,7 @@ int main(int argc, char **argv) {
   check_first_entry(L);
   check_field_calls(L);
   check_repeated_reads(L);
+  check_read_storage(L);
   check_changing_keys(L);
   check_parallel_reads(L);
   check_reference_changes(L);

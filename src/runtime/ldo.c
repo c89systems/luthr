@@ -2381,7 +2381,11 @@ static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
                         StkId args, int nargs) {
   unsigned inputs = trace->inputs;
   const TValue *key = NULL;
-  if (trace->closure != cl) return 0;
+  /* The caller holds a new storage ticket or managed admission. A batch
+  ** must advance the epoch before reclaiming a displaced table image.
+  ** Reject older observations before following any cached address. */
+  if (trace->closure != cl ||
+      trace->epoch != luaW_currentepoch(&G(L)->world)) return 0;
   for (int j = 0; j < nargs; j++) {
     if (sameinput(s2v(args + j), trace->args + j)) continue;
     if (cast_uint(j + 1) != trace->parameter) return 0;
@@ -2394,10 +2398,17 @@ static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
     Table *t = in->table;
     TValue v;
     if (t == NULL) {
-      UpVal *uv = luaF_capturecell(cl, in->index);
+      UpVal *uv = luaF_capturecell(cl, in->source.capture);
       if (luaF_localupval(L, uv) || !luaF_tryloadshared(uv, &v)) return 0;
     }
-    else if (!luaH_checkslot(t, in->key, in->index, &v)) return 0;
+    else {
+      uint64_t layout = in->source.layout;
+      /* Only unsplit slots qualify. A new key requires a layout change,
+      ** but a same-tag store can replace the payload in place. */
+      if (__atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE) != layout) return 0;
+      luaH_readvalue(G(L), in->payload, in->tag, &v, 0);
+      if (__atomic_load_n(&t->sequence, __ATOMIC_ACQUIRE) != layout) return 0;
+    }
     if (!sameinput(&v, &in->value)) return 0;
   }
   if (key != NULL) {
@@ -2417,13 +2428,45 @@ static int matchinputs (lua_State *L, LuaHostRead *trace, LClosure *cl,
   return 1;
 }
 
+/* Locate a flat slot while recording. Layout changes invalidate its
+** location. In-place updates still require reading both components. */
+static __attribute__((noinline)) int locateslot (
+    Table *table, TString *key, unsigned index, LuaReadInput *in) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if (layout & (1 | LUA_TABLE_SPLIT_VALUES)) return 0;
+  if (key != NULL) {
+    const Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    const Node *node;
+    TValue v;
+    if ((cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
+        index > twoto(nodes->u.lsize)) return 0;
+    node = nodes + (index - 1);
+    if (!luaH_readflatnode(node, key, &v)) return 0;
+    in->payload = &node->u.value_;
+    in->tag = &node->u.tt_;
+  }
+  else {
+    Value *array = luaH_readarray(table);
+    if (!array || (layout & LUA_TABLE_INTEGER_ARRAY) ||
+        index > arraycapacity(array)) return 0;
+    in->payload = array - index;
+    in->tag = arraytag(array, index - 1);
+  }
+  in->source.layout = layout;
+  return luaH_samelayout(table, layout);
+}
+
 static LuaHostRead *recordinput (LuaHostRead *trace, Table *table,
                                  TString *key, unsigned index, TValue *v) {
   /* Adjacent array reads can still be awaiting layout validation.
   ** Copy only the bits until the entire body has succeeded. */
   if (trace->inputs == LUA_READ_INPUTS) return NULL;
   lua_assert(table == NULL || index != 0);
-  trace->input[trace->inputs++] = (LuaReadInput){table, key, index, *v};
+  LuaReadInput *in = trace->input + trace->inputs++;
+  in->table = table;
+  if (table == NULL) in->source.capture = index;
+  else if (!locateslot(table, key, index, in)) return NULL;
+  in->value = *v;
   return trace;
 }
 
@@ -2618,7 +2661,10 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
       trace->skip--;
       trace = NULL;
     }
-    else trace = startrecord(trace, func + 1, nargs);
+    else {
+      trace->epoch = luaW_currentepoch(&G(L)->world);
+      trace = startrecord(trace, func + 1, nargs);
+    }
   }
   {
     ReadRange range = runreads(L, cl, func + 1, slots, trace);

@@ -186,16 +186,21 @@ typedef struct LuaRegistryReference {
 } LuaRegistryReference;
 
 /* Only the holder of host_permission can record or validate a read.
-** No table backing addresses survive withdrawal of a storage ticket. */
+** Slot hints are weak. Validate their layout under a new storage ticket. */
 enum { LUA_READ_ARGS = 2, LUA_READ_INPUTS = 6 };
 typedef struct LuaReadInput {
   Table *table;  /* NULL for a capture */
-  TString *key;  /* NULL for an integer index */
-  unsigned index;  /* capture number or one-based array or hash position */
+  union {
+    unsigned capture;
+    uint64_t layout;
+  } source;
+  const Value *payload;
+  const lu_byte *tag;
   TValue value;
 } LuaReadInput;
 
 typedef struct LuaHostRead {
+  uint64_t epoch;  /* before resolving any table slots */
   LClosure *closure;
   lu_byte inputs, results, skip;
   lu_byte parameter, destination;
