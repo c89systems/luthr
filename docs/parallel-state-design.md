@@ -439,6 +439,15 @@ change between calls. Each bounded operation checks the current stack
 and [private table](#allocation-and-garbage-collection) independently.
 If a check fails, the API enters managed execution for that operation.
 
+On Linux, a compiled loop that has already released its managed slot
+can leave an idle append lease for a userdata `__index` callback. Only
+the preferred native thread can use it. A `lua_pushinteger` on that
+thread marks the lease active and rechecks the stack gate and collector
+requests before writing. A competing stack owner waits for an active
+append to finish, but can borrow the stack while the callback is idle
+or blocked. The push consumes the lease. On normal return the VM clears
+any unused lease before continuing the loop.
+
 ### Callback admission and revocation
 
 Each registration retains a first coroutine and records its owning VM.
@@ -867,6 +876,27 @@ On Linux, each VM reserves at most 2 MiB for native code allocations,
 including alignment space. Only complete pages within an allocation
 switch to read and execute permissions. The allocator's metadata stays
 writable. Apple Silicon uses the shared arena described below.
+
+### Reading a field directly from a call
+
+When a two-argument call produces one result and the next instruction
+replaces that result with one of its fields, the VM can sometimes skip
+the temporary table. It checks the actual function and arguments at
+execution time. Replacing a library function or enabling a hook that
+needs to observe the call preserves ordinary Lua behavior.
+
+For `debug.getinfo(target, "f").func`, the VM can read the function
+directly from the current stack or use a function supplied as the
+target. Level zero still identifies `debug.getinfo` itself. An invalid
+level falls back to the ordinary call and field read.
+
+For `os.date("!*t", timestamp).year` and the other standard date fields,
+the VM can use the same conversion as the full table for an integer
+timestamp. This also works with `"*t"` for local time. The runtime
+publishes a real C frame and releases managed capacity during the libc
+call. If a hook or pending task stop requires ordinary dispatch on
+return, the VM builds the table from the completed conversion and
+resumes at the field read. It never repeats the time conversion.
 
 ### Compact table layouts
 
