@@ -705,6 +705,12 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
+The strong table scanner copies references from up to 32 hash slots at
+a time. It checks the table layout and any partition version before
+following those references. Hash order can scatter objects across pages,
+so the marker asks the processor to prefetch all the object headers in
+each validated batch before it marks the first object.
+
 With one active mutator, the default growth allowance covers at least
 two assist batches. The VM's page budget limits the batch size. A shorter
 explicit collection interval disables this minimum. When the last sweep

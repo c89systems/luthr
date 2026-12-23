@@ -1065,6 +1065,9 @@ static void __attribute__((noinline)) markpageleaves (
 
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i;
+  /* Hash order can scatter a validated batch across unrelated pages.
+  ** Issue independent requests before the first header load or mark. */
+  for (i = 0; i < count; ++i) __builtin_prefetch(objects[i], 0, 3);
   if (count != 0 && work->phase == TRACE_MARK && leafpage(objects[0]) != NULL) {
     markpageleaves(work, objects, count);
     return;
@@ -1074,9 +1077,6 @@ void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned state = luaC_markstate(work->global);
   for (i = 0; i < count; i++) {
     GCObject *object = objects[i];
-    /* A validated batch can point to unrelated pages in hash order.
-    ** Bring upcoming headers in while marking the current entries. */
-    if (i + 8 < count) __builtin_prefetch(objects[i + 8], 0, 1);
     if (object->tt == LUA_VSHRSTR) {
       lu_byte marked = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
       if (luaC_unmarked(state, marked)) markstring(work, object, state, marked);
