@@ -140,8 +140,10 @@ LUAI_FUNC void luaW_publishresults (lua_State *L, int results);
 LUAI_FUNC void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
                                              unsigned dynamic);
 LUAI_FUNC int luaD_tryreadframe (lua_State *, CallInfo *);
-/* Only a protected host probe can request direct managed admission. */
-enum { LUA_READ_MANAGED = -1 };
+/* A protected call can skip to managed admission. Only a resume can
+** inherit the storage ticket and an installed Lua frame for field access.
+** All other outcomes release the ticket before returning. */
+enum { LUA_READ_MANAGED = -1, LUA_READ_FIELDS = -2 };
 LUAI_FUNC int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
                                 int nargs, int wanted, int *resumed);
 LUAI_FUNC int luaD_trynativepcall (lua_State *L, NativeStackContext *context,

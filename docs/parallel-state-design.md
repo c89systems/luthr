@@ -58,9 +58,10 @@ the new epoch before borrowing table storage.
 An inline stack starts with its C base frame. Bounded API operations
 initialize each value before advancing the stack top. A guarded read
 uses scratch registers and writes only its results back to the stack.
-The collector scans the live prefix. On the first managed entry, the
-gate owner links the two reserved call frames and clears the unused slots
-to nil in one pass before dispatch can expose a larger register range.
+The collector scans the live prefix. Before exposing a larger register
+range, the runtime links the two reserved call frames and clears the
+unused slots to nil in one pass. This happens under the stack gate or
+the initial host resume's storage ticket.
 The clear starts at the stack top, preserving arguments and any links
 between to-be-closed values below it.
 This transition also applies when another thread first enters the child
@@ -984,9 +985,9 @@ dispatch at that call, preserving the results of preceding calls.
 
 For a field followed by a method call with no explicit arguments, such
 as `request.headers:count()`, the VM first checks the field on a small
-private table. If the field is present, the VM keeps the managed slot
-through method lookup and enters a light C method through the ordinary
-C call boundary.
+private table. If the field is present, the VM keeps the result on the
+Lua stack and performs method lookup under managed admission. A light
+C method can reuse the reserved C frame.
 
 On the first resume of a coroutine, the VM can enter this sequence
 directly after setting up the Lua frame. At load time it verifies that
@@ -997,6 +998,18 @@ when the reads and field access fit before the next poll or count hook.
 Line, call and return hooks use ordinary dispatch. If the field needs
 ordinary dispatch, the VM keeps the values it already read and charges
 the field instruction only once.
+
+On a fresh inline stack, an unscheduled host can retain the read
+probe's storage ticket to install the Lua frame and protected error
+handler. This requires an idle parent or no parent, the exact argument
+count, the host cache lease and space for both Lua and C frames. On a
+direct hit the host joins the stack gate before method lookup. On a
+miss it can publish a native `__index` frame directly under the ticket.
+The VM releases its ticket before calling C.
+Another thread can borrow the stack while the callback blocks. A
+contended upvalue read, a pending hook or another failed guard returns
+to managed execution at the first unfinished instruction. The normal
+resume boundary handles results, yields and errors.
 
 If the field is absent and `__index` is a light C function, the VM can
 use one withdrawal from managed execution for both calls. When a C

@@ -431,6 +431,7 @@ enum field_action {
   LUA_FIELD,
   LUA_METHOD,
   GROW_STACK,
+  BORROW_STACK,
   INSTALL_HOOK,
   HOOK_IN_METHOD,
   YIELD_FIELD,
@@ -443,6 +444,26 @@ enum field_action {
 };
 static enum field_action action;
 static int fields, methods, closed;
+
+/* The callback waits outside the VM. Another carrier must be able to
+ * borrow its stack, collect and return the same live arguments. */
+static void *borrow_field_stack(void *arg) {
+  lua_State *co = arg;
+  int n = lua_gettop(co);
+  require((n == 1 || n == 2) && lua_istable(co, 1));
+  lua_pushvalue(co, 1);
+  lua_gc(co, LUA_GCCOLLECT);
+  require(lua_rawequal(co, 1, -1));
+  lua_pop(co, 1);
+  require(lua_gettop(co) == n);
+  return NULL;
+}
+
+static void borrow_during_call(lua_State *co) {
+  pthread_t carrier;
+  require(!pthread_create(&carrier, NULL, borrow_field_stack, co));
+  require(!pthread_join(carrier, NULL));
+}
 
 static int close_result(lua_State *L) {
   require(lua_istable(L, 1) && lua_gettop(L) == 1);
@@ -464,6 +485,8 @@ static int native_method(lua_State *L) {
   require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
   require(lua_gettop(L) == 1);
   require(++methods == 1);
+  if (action == BORROW_STACK)
+    borrow_during_call(L);
   if (action == REPLACE_RECEIVER) {
     lua_pushliteral(L, "replacement");
     lua_replace(L, 1);
@@ -514,6 +537,8 @@ static int native_field(lua_State *L) {
   require(lua_istable(L, 1) && lua_type(L, 2) == LUA_TSTRING);
   require(!strcmp(lua_tolstring(L, 2, &len), "child") && len == 5);
   require(lua_gettop(L) == 2 && ++fields == 1);
+  if (action == BORROW_STACK)
+    borrow_during_call(L);
   if (action == FAIL_FIELD)
     return luaL_error(L, "failed field");
   if (action == INSTALL_HOOK)
@@ -526,24 +551,28 @@ static int native_field(lua_State *L) {
 
 /* Resume with the yielded values as results of the interrupted call.
  * Neither __index nor the method may execute twice on a side exit. */
-static unsigned run_field(lua_State *L, int ref, int interval, int full,
-                          int present) {
+static unsigned run_field_case(lua_State *L, int ref, int interval, int full,
+                               int present, int named) {
   lua_State *co = lua_newthread(L);
   int n;
   fields = methods = closed = 0;
   events = returned = 0;
   require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
-  lua_newtable(co);
-  lua_newtable(co);
-  if (action == LUA_FIELD)
-    require(luaL_loadstring(co, "local get = ...\n"
-                                "return function(t,k) return get(t,k) end") ==
-            LUA_OK);
-  lua_pushcfunction(co, native_field);
-  if (action == LUA_FIELD)
-    lua_call(co, 1, 1);
-  lua_setfield(co, -2, "__index");
-  lua_setmetatable(co, -2);
+  lua_createtable(co, 0, named && present);
+  if (named)
+    luaL_setmetatable(co, "field_receiver");
+  else {
+    lua_newtable(co);
+    if (action == LUA_FIELD)
+      require(luaL_loadstring(co, "local get = ...\n"
+                                  "return function(t,k) return get(t,k) end") ==
+              LUA_OK);
+    lua_pushcfunction(co, native_field);
+    if (action == LUA_FIELD)
+      lua_call(co, 1, 1);
+    lua_setfield(co, -2, "__index");
+    lua_setmetatable(co, -2);
+  }
   if (present) {
     push_child(co);
     lua_setfield(co, -2, "child");
@@ -577,7 +606,19 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
   return events;
 }
 
+static unsigned run_field(lua_State *L, int ref, int interval, int full,
+                          int present) {
+  unsigned count = run_field_case(L, ref, interval, full, present, 0);
+  if (action != LUA_FIELD)
+    require(count == run_field_case(L, ref, interval, full, present, 1));
+  return count;
+}
+
 static void check_field_calls(lua_State *L) {
+  require(luaL_newmetatable(L, "field_receiver"));
+  lua_pushcfunction(L, native_field);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
   /* Forward both open results, including with a leading argument and
    * a Lua caller requesting an extra result. Keep the vararg fallback
    * and the fixed-result method call in the same hook and yield matrix. */
