@@ -1647,6 +1647,45 @@ FIELD_SEQUENCE unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
   return 1;
 }
 
+/* The new frame owns its registers. A failed field probe can keep the
+** completed capture loads and retry the field through ordinary dispatch. */
+static FIELD_SEQUENCE int startfields (lua_State *L, CallInfo *ci) {
+  LClosure *cl = ci_func(ci);
+  Proto *p = cl->p;
+  unsigned count = p->field_entry;
+  const Instruction *entry;
+  unsigned resume;
+  int mask;
+  if (!count || L->poll_remaining <= count ||
+      cl->nupvalues != p->sizeupvalues || luaTK_hasstops(L) ||
+      L->policy || L->state_poll || luaC_tracing(L)) return 0;
+  mask = gethookmask(L);
+  if (mask & ~LUA_MASKCOUNT) return 0;
+  entry = p->code + count - 1;
+  if (mask) {
+    unsigned old = luaG_hookremaining(L);
+    if (old <= count || gethookmask(L) != mask) return 0;
+    L->hookcount = old - count;
+    L->oldpc = 0;
+    ci->u.l.trap = 1;
+  }
+  L->poll_remaining -= count;
+  for (const Instruction *pc = p->code; pc < entry; ++pc) {
+    luaF_loadupval(L, luaF_capturecell(cl, GETARG_B(*pc)),
+                   s2v(ci->func.p + 1 + GETARG_A(*pc)));
+  }
+  resume = luaD_fieldsequence(L, ci, entry, mask);
+  if (resume == LUA_FIELD_RETURN) return 1;
+  if (resume == 0) {
+    /* Dispatch will charge the unexecuted GETFIELD on its next fetch. */
+    ++L->poll_remaining;
+    if (mask) ++L->hookcount;
+  }
+  ci->u.l.savedpc = entry + resume;
+  ci->u.l.rootpc = NULL;
+  return 0;
+}
+
 #undef FIELD_SEQUENCE
 
 /* A native call can reenter Lua or yield. Commit its count before exposing
@@ -2034,6 +2073,7 @@ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc,
   if ((ci = luaD_precall(L, func, nResults)) != NULL) {  /* Lua function? */
     ci->callstatus |= CIST_FRESH;  /* mark that it is a "fresh" execute */
 #if !defined(HARDSTACKTESTS)
+    if (inc == 0 && startfields(L, ci)) return;  /* first resume */
     /* A registered provider has already reacquired managed admission.
     ** Keep the installed frame for argument setup and any side exit. */
     if (inc == nyci && L->callback_active && ci_func(ci)->p->read_ticks &&

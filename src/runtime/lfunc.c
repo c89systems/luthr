@@ -1230,6 +1230,7 @@ static Proto *newproto (lua_State *L, int instructions) {
   f->flag = instructions != 0 ? PF_INLINE_CODE : 0;
   f->maxstacksize = 0;
   f->read_ticks = 0;
+  f->field_entry = 0;
   f->scalar_ticks = 0;
   f->scalar_scale = 0;
   f->scalar_mask = 0;

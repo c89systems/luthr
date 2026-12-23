@@ -428,6 +428,7 @@ static void observe_count(lua_State *L, lua_Debug *ar) {
 enum field_action {
   DIRECT,
   FORWARDED,
+  LUA_FIELD,
   LUA_METHOD,
   GROW_STACK,
   INSTALL_HOOK,
@@ -511,19 +512,25 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
   int n;
   fields = methods = 0;
   events = returned = 0;
-  if (interval)
-    lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
-                interval);
   require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
   lua_newtable(co);
   lua_newtable(co);
+  if (action == LUA_FIELD)
+    require(luaL_loadstring(co, "local get = ...\n"
+                                "return function(t,k) return get(t,k) end") ==
+            LUA_OK);
   lua_pushcfunction(co, native_field);
+  if (action == LUA_FIELD)
+    lua_call(co, 1, 1);
   lua_setfield(co, -2, "__index");
   lua_setmetatable(co, -2);
   if (present) {
     push_child(co);
     lua_setfield(co, -2, "child");
   }
+  if (interval)
+    lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                interval);
   int status = lua_resume(co, NULL, 1, &n);
   if (action == YIELD_FIELD || action == YIELD_METHOD ||
       action == REPLACE_RECEIVER) {
@@ -553,28 +560,38 @@ static void check_field_calls(lua_State *L) {
   /* Forward both open results, including with a leading argument and
    * a Lua caller requesting an extra result. Keep the vararg fallback
    * and the fixed-result method call in the same hook and yield matrix. */
-  require(luaL_dostring(
-              L, "local function pair(...) return ... end\n"
-                 "local function take(tag,a,b) return a,b end\n"
-                 "local function pass(x) return take(7,x.child:read()) end\n"
-                 "return pass, function(x) local a,b,c = pass(x)\n"
-                 " if c == nil then return a,b end end,\n"
-                 "function(x) return pair(x.child:read()) end,\n"
-                 "function(x) local a,b = x.child:read()\n"
-                 " return a,b end") == LUA_OK);
-  for (int i = 0; i < 4; ++i) {
+  require(
+      luaL_dostring(
+          L,
+          "local function pair(...) return ... end\n"
+          "local function take(tag,a,b) return a,b end\n"
+          "local tag = {}\n"
+          "local function tagged(t,a,b) if t == tag then return a,b end end\n"
+          "local function pass(x) return take(7,x.child:read()) end\n"
+          "return pass, function(x) local a,b,c = pass(x)\n"
+          " if c == nil then return a,b end end,\n"
+          "function(x) return pair(x.child:read()) end,\n"
+          "function(x) return tagged(\n tag,\n x.child:read()) end,\n"
+          "function(x) local a,b = x.child:read()\n"
+          " return a,b end") == LUA_OK);
+  for (int i = 0; i < 5; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     for (int present = 0; present < 2; ++present) {
       for (action = DIRECT; action <= FAIL_METHOD; ++action) {
-        if (present && (action == FAIL_FIELD || action == YIELD_FIELD ||
-                        action == INSTALL_HOOK))
+        if (present && (action == LUA_FIELD || action == FAIL_FIELD ||
+                        action == YIELD_FIELD || action == INSTALL_HOOK))
           continue;
         run_field(L, ref, 0, 0, present);
       }
-      action = FORWARDED;
-      for (int interval = 1; interval <= 16; ++interval) {
-        unsigned ordinary = run_field(L, ref, interval, 1, present);
-        require(ordinary == run_field(L, ref, interval, 0, present));
+      /* A Lua __index forces a side exit before the field. Count the
+       * preceding capture loads exactly once on both paths. */
+      for (action = FORWARDED; action <= LUA_FIELD; ++action) {
+        if (present && action == LUA_FIELD)
+          continue;
+        for (int interval = 1; interval <= 16; ++interval) {
+          unsigned ordinary = run_field(L, ref, interval, 1, present);
+          require(ordinary == run_field(L, ref, interval, 0, present));
+        }
       }
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);

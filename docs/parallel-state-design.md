@@ -964,6 +964,16 @@ private table. If the field is present, the VM keeps the managed slot
 through method lookup and enters a light C method through the ordinary
 C call boundary.
 
+On the first resume of a coroutine, the VM can enter this sequence
+directly after setting up the Lua frame. At load time it verifies that
+the function has fixed parameters and starts with the field access or
+a short series of upvalue reads followed by that access. The reads
+use the current upvalues on each resume. The VM takes this path only
+when the reads and field access fit before the next poll or count hook.
+Line, call and return hooks use ordinary dispatch. If the field needs
+ordinary dispatch, the VM keeps the values it already read and charges
+the field instruction only once.
+
 If the field is absent and `__index` is a light C function, the VM can
 use one withdrawal from managed execution for both calls. After
 `__index` returns, a short storage claim protects the method lookup on

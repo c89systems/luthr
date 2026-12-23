@@ -98,13 +98,14 @@ l_sinline int sequenceword (const Proto *p, Instruction ins) {
 #if defined(__linux__) && defined(__x86_64__)
 __attribute__((noinline, cold, section(".luthr_analysis")))
 #endif
-static int fieldsequence (const Proto *p, int pc) {
+static int fieldsequence (Proto *p, int pc) {
   Instruction load, self, call;
+  int valid;
   if (pc >= p->sizecode - 3) return 0;
   load = p->code[pc];
   self = p->code[pc + 1];
   call = p->code[pc + 2];
-  return GET_OPCODE(self) == OP_SELF && GET_OPCODE(call) == OP_CALL &&
+  valid = GET_OPCODE(self) == OP_SELF && GET_OPCODE(call) == OP_CALL &&
          GETARG_B(load) < p->maxstacksize && GETARG_A(load) < p->maxstacksize &&
          GETARG_A(load) == GETARG_B(self) && GETARG_A(self) + 1 < p->maxstacksize &&
          GETARG_A(self) == GETARG_A(call) && GETARG_B(call) == 2 &&
@@ -112,6 +113,15 @@ static int fieldsequence (const Proto *p, int pc) {
          GETARG_A(call) + GETARG_C(call) <= p->maxstacksize + 1 &&
          GETARG_C(load) < p->sizek && ttisshrstring(p->k + GETARG_C(load)) &&
          GETARG_C(self) < p->sizek && ttisshrstring(p->k + GETARG_C(self));
+  /* At coroutine entry only a bounded prefix of verified capture loads
+  ** may precede the field. Vararg frames need their normal prologue. */
+  if (valid && pc < LUA_SCALAR_CODE_LIMIT && !isvararg(p)) {
+    int i = 0;
+    while (i < pc && GET_OPCODE(p->code[i]) == OP_GETUPVAL &&
+           sequenceword(p, p->code[i])) ++i;
+    if (i == pc) p->field_entry = cast_byte(pc + 1);
+  }
+  return valid;
 }
 
 /* Validate the entire suffix once. It must end at a VM instruction and
