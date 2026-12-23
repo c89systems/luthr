@@ -1267,9 +1267,23 @@ static void freeinthash (lua_State *L, LuaIntHash *root, int private) {
   freepart(L, root, intbytes(root), private);
 }
 
+/* Reference directories have no integer map. The main stack can reuse
+** the position of its most recent reference. Growth appends blocks and
+** registry partitions never use replaceable integer blocks. */
+typedef struct ReferenceSlot {
+  Value *block;
+  unsigned index, rank;
+  int key;
+} ReferenceSlot;
+
+l_sinline ReferenceSlot *mainhint (LuaHashDirectory *dir) {
+  return cast(ReferenceSlot *, dir + 1);
+}
+
 static size_t hashdirbytes (int references) {
-  return sizeof(LuaHashDirectory) +
-    (references ? 0 : (LUA_HASH_PARTS - 1) * sizeof(LuaIntHash *));
+  size_t tail = references ? sizeof(ReferenceSlot)
+                           : (LUA_HASH_PARTS - 1) * sizeof(LuaIntHash *);
+  return sizeof(LuaHashDirectory) + tail;
 }
 
 l_sinline LuaIntHash **intmap (const Table *table, const LuaHashPart *part,
@@ -1647,6 +1661,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
     luaM_free(L, retirement);
     luaM_error(L);
   }
+  if (extra == NULL) *mainhint(directory) = (ReferenceSlot){0};
   directory->intbase = intbase | stridehint | (ranged ? LUA_INTBASE_RANGE : 0);
   for (i = 1; i < LUA_HASH_PARTS; ++i) {
     unsigned count = counts[i];
@@ -4124,8 +4139,8 @@ static int __attribute__((noinline)) openarrayblock (
   return 1;
 }
 
-/* A held partition may mutate or publish a prepared image without crossing
-** a safepoint. A negative result requests preparation outside the claim. */
+/* The partition owner replaces one cell without crossing a safepoint.
+** A tag change requires a version transition around both stores. */
 l_sinline void writepartvalue (lua_State *L, Table *table, LuaHashPart *part,
                                 Value *array, unsigned index, const TValue *value) {
   TValue old;
@@ -4139,7 +4154,12 @@ l_sinline void writepartvalue (lua_State *L, Table *table, LuaHashPart *part,
     __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
   }
   else luaO_storevalue(arrayval(array, index), value->value_);
-  luaC_barrierback(L, obj2gco(table), value);
+  /* Outside marking, an already remembered partitioned table covers
+  ** both young scans. Task and nursery edges still need their own work. */
+  if (iscollectable(value) &&
+      (ttistable(value) || luaC_hastaskheap(L) || luaC_tracing(L) ||
+       getage(table) != G_TOUCHED1))
+    luaC_objbarrierback(L, obj2gco(table), gcvalue(value));
 }
 
 static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
@@ -4605,6 +4625,28 @@ static void endreferences (lua_State *L, Table *table, LuaHashPart *part,
   else luaA_end(L, scope);
 }
 
+l_sinline ReferenceSlot referenceslot (LuaHashPart *part, unsigned rank,
+                                        int key) {
+  unsigned index = rank - 1;
+  Value *block = luaH_partslot(part->array, &index);
+  return (ReferenceSlot){block, index, rank, key};
+}
+
+/* The free list lives in the registry. Even on a hit, read its current
+** link under the same claim that protects the replacement. */
+l_sinline __attribute__((always_inline)) int fillreference (
+    lua_State *L, Table *table, LuaHashPart *part, ReferenceSlot slot,
+    const TValue *value) {
+  if (part->reffree != 0) {
+    lua_assert(part->reffree == slot.rank);
+    lua_assert(*arraytag(slot.block, slot.index) == LUA_VNUMINT);
+    part->reffree = cast_uint(arrayval(slot.block, slot.index)->i);
+  }
+  else part->refend = slot.rank;
+  writepartvalue(L, table, part, slot.block, slot.index, value);
+  return slot.key;
+}
+
 /* Return zero when the caller must prepare more storage without the claim.
 ** Released slots keep their next local index in the table's integer cell. */
 l_sinline __attribute__((always_inline)) int assignreference (
@@ -4613,8 +4655,6 @@ l_sinline __attribute__((always_inline)) int assignreference (
   unsigned rank = part->reffree != 0 ? part->reffree : part->refend + 1;
   lua_Integer key = luaH_indexfrompart(lane, rank);
   unsigned capacity = luaH_partcapacity(part->array);
-  unsigned index = rank - 1;
-  Value *block;
   if (key > INT_MAX || key > MAXASIZE) return -1;
   if (rank > capacity) {
     if (needed == NULL) return 0;
@@ -4624,14 +4664,8 @@ l_sinline __attribute__((always_inline)) int assignreference (
       return 0;
     publishpartblocks(table, part, growth);
   }
-  block = luaH_partslot(part->array, &index);
-  if (part->reffree != 0) {
-    lua_assert(*arraytag(block, index) == LUA_VNUMINT);
-    part->reffree = cast_uint(arrayval(block, index)->i);
-  }
-  else part->refend = rank;
-  writepartvalue(L, table, part, block, index, value);
-  return cast_int(key);
+  return fillreference(L, table, part, referenceslot(part, rank, cast_int(key)),
+                       value);
 }
 
 int luaH_ref (lua_State *L, Table *table, TValue *value) {
@@ -4660,16 +4694,12 @@ int luaH_ref (lua_State *L, Table *table, TValue *value) {
   return result;
 }
 
-l_sinline void releasereference (lua_State *L, Table *table, LuaHashPart *part,
-                                  unsigned rank) {
-  if (rank <= part->refend) {
-    TValue link;
-    unsigned index = rank - 1;
-    Value *block = luaH_partslot(part->array, &index);
-    setivalue(&link, part->reffree);
-    writepartvalue(L, table, part, block, index, &link);
-    part->reffree = rank;
-  }
+l_sinline void freereference (lua_State *L, Table *table, LuaHashPart *part,
+                              ReferenceSlot slot) {
+  TValue link;
+  setivalue(&link, part->reffree);
+  writepartvalue(L, table, part, slot.block, slot.index, &link);
+  part->reffree = slot.rank;
 }
 
 static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
@@ -4736,8 +4766,11 @@ int luaH_tryref (lua_State *L, Table *table, const TValue *value,
   if (dir == NULL || !published(value) ||
       (iscollectable(value) && luaC_taskobject(gcvalue(value)))) return 0;
   if (L == mainthread(G(L))) {
+    ReferenceSlot *hint = mainhint(dir);
     part = luaH_part(dir, LUA_MAIN_REFS);
     if (!mainreference(L, table, part)) return 0;
+    if (l_likely(part->reffree && part->reffree == hint->rank))
+      return fillreference(L, table, part, *hint, value);
     result = assignreference(L, table, part, LUA_MAIN_REFS, value, NULL, NULL);
     return result > 0 ? result : 0;
   }
@@ -4760,11 +4793,17 @@ int luaH_tryunref (lua_State *L, Table *table, int ref, LuaPartNotice *notice) {
   part = luaH_part(dir, integerpart(ref));
   if (L == mainthread(G(L)) && part == luaH_part(dir, LUA_MAIN_REFS)) {
     if (!mainreference(L, table, part)) return 0;
-    releasereference(L, table, part, rank);
+    if (rank <= part->refend) {
+      ReferenceSlot *hint = mainhint(dir);
+      if (l_unlikely(hint->rank != rank))
+        *hint = referenceslot(part, rank, ref);
+      freereference(L, table, part, *hint);
+    }
     return 1;
   }
   if (!tryreferencepart(L, table, part, notice)) return 0;
-  releasereference(L, table, part, rank);
+  if (rank <= part->refend)
+    freereference(L, table, part, referenceslot(part, rank, ref));
   luaH_openpart(table, part, notice);
   return 1;
 }
@@ -4779,7 +4818,8 @@ int luaH_unref (lua_State *L, Table *table, int ref) {
   if (ref <= LUA_RIDX_LAST || (rank = partarrayindex(ref)) == 0) return 1;
   part = luaH_part(dir, integerpart(ref));
   partition = beginreferences(L, table, part, &scope);
-  releasereference(L, table, part, rank);
+  if (rank <= part->refend)
+    freereference(L, table, part, referenceslot(part, rank, ref));
   endreferences(L, table, part, &scope, partition);
   return 1;
 }

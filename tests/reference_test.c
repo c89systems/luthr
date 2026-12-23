@@ -162,6 +162,50 @@ static void *parallel_registry(void *context) {
   }
   return NULL;
 }
+static void reuse_registry(lua_State *state, lua_State *peer) {
+  enum { COUNT = 520 };
+  int refs[COUNT];
+  int top = lua_gettop(state);
+  lua_gc(state, LUA_GCGEN);
+  lua_gc(state, LUA_GCCOLLECT);
+
+  /* Recycle a slot, then grow beyond the original registry blocks while
+   * the new value is live. Only the registry keeps these threads alive. */
+  lua_pushinteger(state, 1);
+  int first = reference(state, LUA_REGISTRYINDEX);
+  unreference(state, LUA_REGISTRYINDEX, first);
+  for (int i = 0; i < COUNT; ++i) {
+    lua_State *thread = lua_newthread(state);
+    lua_pushinteger(thread, i);
+    refs[i] = reference(state, LUA_REGISTRYINDEX);
+    require(refs[i] > LUA_RIDX_LAST);
+  }
+  require(refs[0] == first);
+  lua_gc(state, LUA_GCCOLLECT);
+  for (int i = 0; i < COUNT; ++i) {
+    require(lua_rawgeti(peer, 1, refs[i]) == LUA_TTHREAD);
+    lua_State *thread = lua_tothread(peer, -1);
+    require(lua_gettop(thread) == 1 && lua_tointeger(thread, 1) == i);
+    lua_pop(peer, 1);
+  }
+
+  /* The peer returns two slots in a different order. The main stack must
+   * follow the new link, even when the head is the same slot as before. */
+  unreference(state, LUA_REGISTRYINDEX, first);
+  push_value(state, 10);
+  require(reference(state, LUA_REGISTRYINDEX) == first);
+  unreference(peer, 1, refs[COUNT - 1]);
+  unreference(peer, 1, first);
+  push_value(state, 11);
+  require(reference(state, LUA_REGISTRYINDEX) == first);
+  push_value(state, 12);
+  require(reference(state, LUA_REGISTRYINDEX) == refs[COUNT - 1]);
+  verify(peer, 1, first, 11);
+  verify(peer, 1, refs[COUNT - 1], 12);
+  for (int i = COUNT - 1; i >= 0; --i)
+    unreference(state, LUA_REGISTRYINDEX, refs[i]);
+  require(lua_gettop(state) == top && lua_gettop(peer) == 1);
+}
 static void weak_registry(lua_State *state) {
   int ref;
   lua_pushvalue(state, LUA_REGISTRYINDEX);
@@ -271,7 +315,9 @@ static void *run(void *context) {
     else
       lua_getglobal(test->children[n], "references");
   }
-  if (strstr(test->mode, "registry_weak")) {
+  if (strstr(test->mode, "registry_reuse")) {
+    reuse_registry(state, test->children[0]);
+  } else if (strstr(test->mode, "registry_weak")) {
     lua_settop(state, 0);
     weak_registry(state);
   } else if (strstr(test->mode, "registry_oom")) {

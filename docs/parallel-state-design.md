@@ -124,6 +124,14 @@ any wake, allocation or retry. A sibling returning a reference uses the
 partition gate. The reservation belongs to the Lua stack, so a different
 host thread can take it on the next call.
 
+The registry directory records the location of the last slot released
+under the main stack's bounded claim. Registry growth appends blocks and
+keeps existing cells in place. The main stack can use this location to
+release the same slot again or to allocate it when it heads the free
+list. Allocation reads the current link from the cell under the claim,
+since a sibling can return other references between calls. Replacing the
+registry also changes which directory, if any, supplies the location.
+
 The VM shares one weak binding hint for each of `_LOADED` and `_PRELOAD`.
 Readers copy a hint under its sequence counter before following any
 pointers. Managed admission retains storage while readers check the
@@ -749,6 +757,13 @@ uses remembered references from older objects. Sweep workers classify
 disjoint batches. Logical retirement and physical destruction have distinct
 lifetimes, so readers can complete with retained storage. Finalizers enter
 protected execution after the relevant collector boundary.
+
+An old table in the `G_TOUCHED1` state is already scheduled for both
+upcoming young scans. Outside marking, a partition writer can store
+another collectable value without recording that table again. Table
+values and writes from a stack with a task heap still go through the
+barrier for nursery and task references. During marking, the writer
+traces the old and new values and runs the normal barrier.
 
 ## VM and code generation
 

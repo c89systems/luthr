@@ -794,7 +794,7 @@ target_compile_options(reference_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(reference_test PRIVATE luthr_static)
 target_link_options(reference_test PRIVATE -Wl,--wrap=lua_rawgeti)
 foreach(backend IN ITEMS raw facade)
-  foreach(case IN ITEMS registry registry_weak registry_oom table oom hook)
+  foreach(case IN ITEMS registry registry_reuse registry_weak registry_oom table oom hook)
     add_test(NAME reference_${backend}_${case} COMMAND reference_test ${backend}_${case})
     set_tests_properties(reference_${backend}_${case}
       PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 60)
