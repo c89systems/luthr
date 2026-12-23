@@ -938,6 +938,39 @@ static void check_first_entry(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, body);
 }
 
+/* The first registry lookup need not load the eventual callee. Exercise
+ * both replacement directions, including a count hook on the new body. */
+static void check_replaced_callee(lua_State *L) {
+  require(luaL_dostring(L, "return function() return 42 end, function() "
+                           "coroutine.yield(17); return 23 end") == LUA_OK);
+  int yielding = luaL_ref(L, LUA_REGISTRYINDEX);
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 4; ++i) {
+    int suspend = i & 1, n;
+    lua_State *co = lua_newthread(L);
+    int first = suspend ? read : yielding;
+    int second = suspend ? yielding : read;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, first) == LUA_TFUNCTION);
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, second) == LUA_TFUNCTION);
+    lua_replace(co, 1);
+    if (i >= 2) {
+      lua_sethook(co, interrupt_read, LUA_MASKCOUNT, 1);
+      require(lua_resume(co, NULL, 0, &n) == LUA_YIELD && n == 0);
+    }
+    if (suspend) {
+      require(lua_resume(co, NULL, 0, &n) == LUA_YIELD && n == 1);
+      require(lua_tointeger(co, -1) == 17);
+      lua_pop(co, 1);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
+    require(lua_tointeger(co, -1) == (suspend ? 23 : 42));
+    lua_pop(L, 1);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, yielding);
+}
+
 static void check_resumes(lua_State *L, int ref) {
   lua_State *co = lua_newthread(L);
   int top = lua_gettop(L);
@@ -1954,6 +1987,7 @@ int main(int argc, char **argv) {
   lua_gc(L, collector);
   check_callback_tables(collector);
   check_first_entry(L);
+  check_replaced_callee(L);
   check_stack_growth(L);
   check_field_calls(L);
   check_repeated_reads(L);
