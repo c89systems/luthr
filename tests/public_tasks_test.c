@@ -712,13 +712,19 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
     init_config(f, &config);
   } else
     init(f, 0);
-  /* Stop a lone receiver while its channel is still open. */
+  /* Stop both kinds of lone waiter with their channels still open. */
   execute(f, "empty=coroutine.channel(1); local ready=coroutine.channel() "
+             "offer=coroutine.channel(0); "
+             "coroutine.spawn(function() "
+             "  local token <close> = setmetatable({}, { "
+             "    __close=function() sender_cleaned=true end }) "
+             "  ready:send(true); offer:send(17); accepted=true "
+             "end); "
              "coroutine.spawn(function() "
              "  local token <close> = setmetatable({}, { "
              "    __close=function() receiver_cleaned=true end }) "
              "  ready:send(true); empty:recv() "
-             "end); assert(ready:recv())");
+             "end); assert(ready:recv()); assert(ready:recv())");
   for (attempt = 0;; attempt++) {
     require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
             LUTHR_LUA_RUNTIME_OK);
@@ -727,6 +733,7 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
     require(attempt < 5000);
     nanosleep(&delay, NULL);
   }
+  execute(f, "assert(debug.getuservalue(offer,1)==17 and not accepted)");
   /* Shutdown must drain both queued senders and a pair transferring
    * directly. Keep the queue full until every sender has retired. */
   execute(f, "full=coroutine.channel(1); full:send(0) "
@@ -750,7 +757,7 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
              "assert(ready:recv())");
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
-  require(stats.tasks == 35);
+  require(stats.tasks == 36);
   /* A stopped sender registers a new wait during cleanup. Repeated stop
    * must leave this wait alive and each final message must arrive once. */
   require(luthr_lua_scheduler_shutdown(f->scheduler) ==
@@ -769,7 +776,9 @@ static void detached_channel_shutdown(struct fixture *f, int serial) {
     require(attempt < 5000);
     nanosleep(&delay, NULL);
   }
-  execute(f, "assert(receiver_cleaned); empty:close()");
+  execute(f, "assert(receiver_cleaned and sender_cleaned and not accepted); "
+             "assert(debug.getuservalue(offer,1)==nil); "
+             "empty:close(); offer:close()");
   finish(f);
 }
 

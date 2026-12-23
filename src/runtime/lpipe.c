@@ -36,7 +36,7 @@ typedef struct Pipe {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   LuaWaiter *waiters;
-  LuaWaiter *direct;  /* object gate, sole receiver until ordinary admission */
+  LuaWaiter *direct;  /* object gate, sole waiter until ordinary admission */
   LuaWaitQueue space;  /* scheduled channel senders without an offer */
   LuaWaitQueue data;  /* scheduled channel receivers */
   unsigned capacity, head, count, calls, sending, receiving;
@@ -209,8 +209,8 @@ static int waitforchange (lua_State *L, Access *access, unsigned *waiting,
       if (pipe->values && delivery == NULL && execution != NULL &&
           execution->wait != NULL && execution->wake != NULL) {
         TValue *slot = &access->value_root.value;
-        /* A sender's argument is rooted throughout the wait. Keep objects
-        ** and unbuffered offers on the ordinary publication path. */
+        /* Only a buffered scalar can refill a slot on behalf of a sender.
+        ** A rendezvous sender waiting for space must publish its own offer. */
         if (sending && (pipe->rendezvous || iscollectable(slot))) slot = NULL;
         waited = luaQ_waittransfer(L, &pipe->mutex,
                                     sending ? &pipe->space : &pipe->data, slot);
@@ -276,8 +276,8 @@ static l_noret waitfailure (lua_State *L, int result) {
   luaTK_throwstop(L);
 }
 
-/* Only uncollectable values fit in an unrooted receipt. Claim the wait
-** and retire its lease before publishing the continuation. A subsequent
+/* Only uncollectable values fit in an unrooted receipt. Retire the
+** claimed wait and lease before publishing the continuation. A subsequent
 ** close cannot revoke the transfer or force the recipient to reenter. */
 static void committransfer (lua_State *L, Pipe *pipe, LuaWaiter *peer,
                             unsigned *waiting) {
@@ -368,6 +368,24 @@ static void storechunk (lua_State *L, Udata *owner, Pipe *pipe,
   wakedata(L, pipe);
 }
 
+/* A receiver can accept the offer while the sender is reacquiring the
+** transport. Delivery wins over a concurrent close or interruption. */
+static int finishdelivery (lua_State *L, Access *access, Delivery *delivery,
+                           int waited) {
+  Pipe *pipe = access->pipe;
+  if (pipe->pending == delivery) {
+    discard(L, access);
+    wakespace(L, pipe);
+    luaQ_wake(&pipe->changed, &pipe->waiters);
+  }
+  retire(L, access);
+  if (!delivery->received) {
+    if (waited != WAIT_CHANGED) waitfailure(L, waited);
+    return luaL_error(L, "send on closed channel");
+  }
+  return 0;
+}
+
 static int sendlocked (lua_State *L, Access *access, int values, size_t size) {
   Pipe *pipe = access->pipe;
   Udata *owner = access->owner;
@@ -407,20 +425,8 @@ static int sendlocked (lua_State *L, Access *access, int values, size_t size) {
         if (waited == WAIT_SENT) return 0;
         if (waited != WAIT_CHANGED) break;
       }
-      /* Commit delivery or withdraw the offer under one transport lock.
-      ** A peer may have taken the offer while the sender reacquired it. */
-      if (delivery.received) waited = WAIT_CHANGED;
-      if (pipe->pending == &delivery) {
-        discard(L, access);
-        wakespace(L, pipe);
-        luaQ_wake(&pipe->changed, &pipe->waiters);
-      }
-      {
-        int sent = !pipe->rendezvous || delivery.received;
-        retire(L, access);
-        if (waited != WAIT_CHANGED) waitfailure(L, waited);
-        if (!sent) return luaL_error(L, "send on closed channel");
-      }
+      if (pipe->rendezvous) return finishdelivery(L, access, &delivery, waited);
+      retire(L, access);
       if (values) return 0;
       lua_pushinteger(L, cast(lua_Integer, size));
       return 1;
@@ -531,41 +537,67 @@ static void __attribute__((noinline)) yieldreceiver (lua_State *L, Access *acces
   if (pipe->ready) locktransport(pipe);
 }
 
-/* The first receiver owns an empty transport under the userdata gate.
-** Install a normal, interruptible FIFO waiter before opening that gate.
-** A stop may claim it immediately. Only a successful transfer can retire
-** our lease without first clearing direct under the gate. */
-static int firstreceiver (lua_State *L, Access *access, LuaExecution *execution) {
+static void pushreceipt (lua_State *L, const TValue *chunk) {
+  setobj2s(L, L->top.p, chunk);
+  L->top.p++;
+  setbtvalue(s2v(L->top.p));
+  L->top.p++;
+}
+
+/* Install one interruptible waiter before opening the userdata gate.
+** A rendezvous sender publishes its ordinary user value so a debug edit
+** or a competing call sees the same offer as on the locked path. */
+static int firstwait (lua_State *L, Access *access, LuaExecution *execution,
+                      int sending) {
   Pipe *pipe = access->pipe;
   LuaWorldScope scope;
   LuaStopWait wait;
-  LuaChannelTransfer transfer = {&access->value_root.value, 0};
+  Delivery delivery = {0};
+  LuaChannelTransfer transfer = {sending ? &access->owner->uv[0].uv
+                                        : &access->value_root.value, 0};
+  unsigned *waiting = sending ? &pipe->sending : &pipe->receiving;
   int result;
   lua_assert(pipe->calls == 0 && pipe->count == 0 && pipe->data.head == NULL);
-  if (!luaSC_offerreceiver(L, execution, &wait, &pipe->mutex, &pipe->data,
-                           &transfer)) return -1;
+  /* A debug write can leave an object in an empty channel. Overwriting
+  ** it requires the ordinary barrier path before withdrawal. */
+  if (sending && iscollectable(transfer.slot)) return -1;
+  if (!luaSC_offerchannel(L, execution, &wait, &pipe->mutex, &pipe->waiters,
+                          sending ? NULL : &pipe->data, &transfer)) return -1;
+  if (sending) {
+    lua_assert(pipe->rendezvous && pipe->capacity == 1 && pipe->head == 0);
+    luaA_store(L, transfer.slot, s2v(L->ci->func.p + 2));
+    pipe->count = 1;
+    pipe->pending = &delivery;
+  }
   pipe->direct = &wait.waiter;
-  pipe->calls = pipe->receiving = pipe->leased = 1;
+  pipe->calls = *waiting = pipe->leased = 1;
   rootarguments(L, access, 0);
   endaccess(L, access);
   luaX_withdraw(L, &scope);
   luaSC_parkoffer(execution);
   if (transfer.committed) {
     luaW_restoreapi(scope);
-    setobj2s(L, L->top.p, &access->value_root.value);
-    api_incr_top(L);
-    setbtvalue(s2v(L->top.p));
-    api_incr_top(L);
+    if (!sending) {
+      pushreceipt(L, transfer.slot);
+      api_check(L, L->top.p <= L->ci->top.p, "stack overflow");
+    }
     releasewaitroots(L, access);
-    return 2;
+    return sending ? 0 : 2;
   }
+  /* Join any stop observers before reacquiring the gate. The wait record
+  ** stays live until locktransport clears the direct reference. */
   luaX_checksync(pthread_mutex_lock(&pipe->mutex));
   result = luaQ_retireoffer(L, &wait);
-  pipe->receiving--;
+  (*waiting)--;
   luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
   luaW_restoreapi(scope);
   luaA_begin(L, obj2gco(access->owner), &access->object);
   locktransport(pipe);
+  if (sending) {
+    int waited = result == LUA_CHANNEL_STOPPED ? WAIT_STOPPED :
+                 result == LUA_CHANNEL_CANCELLED ? WAIT_CANCELLED : WAIT_CHANGED;
+    return finishdelivery(L, access, &delivery, waited);
+  }
   if (result == LUA_CHANNEL_STOPPED ||
       (result == LUA_CHANNEL_CANCELLED && pipe->count == 0)) {
     wakedata(L, pipe);
@@ -596,9 +628,9 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   if (mode == CHANNEL_BATCH) yieldreceiver(L, &access);
   else if (mode == CHANNEL_FRESH) {
     LuaExecution *e = scope.context->execution;
-    if (!sending && !pipe->closed && held == ACCESS_OWNED && e != NULL &&
-        e->scheduler != NULL &&
-        (n = firstreceiver(L, &access, e)) >= 0) {
+    if ((!sending || pipe->rendezvous) && !pipe->closed &&
+        held == ACCESS_OWNED && e != NULL && e->scheduler != NULL &&
+        (n = firstwait(L, &access, e, sending)) >= 0) {
       luaQ_leavecall(L, &scope);
       return n;
     }
@@ -610,13 +642,6 @@ static int __attribute__((noinline)) channelbody (lua_State *L, StkId func,
   n = sending ? sendlocked(L, &access, 1, 0) : receivelocked(L, &access);
   luaQ_leavecall(L, &scope);
   return n;
-}
-
-static void pushreceipt (lua_State *L, const TValue *chunk) {
-  setobj2s(L, L->top.p, chunk);
-  L->top.p++;
-  setbtvalue(s2v(L->top.p));
-  L->top.p++;
 }
 
 /* A direct writer must finish without waiting or touching collector edges.
@@ -721,16 +746,32 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
                (pipe->count == 0 && pipe->pending == NULL));
     if (locked) {
       LuaWaiter *direct = pipe->direct;
-      /* The gate pins this stack record. Claim the stop slot before
-      ** inspecting any link that an interrupt can change under the mutex. */
-      if (direct != NULL && sending && luaQ_claimtransfer(L, direct)) {
-        lua_assert(pipe->data.head == direct && pipe->calls == 1);
+      /* A pending offer identifies a sender. The gate pins the record,
+      ** but only a successful claim excludes an interrupt editing links
+      ** under the mutex. */
+      if (direct != NULL && sending == (pipe->pending == NULL) &&
+          luaQ_claimtransfer(L, direct)) {
+        lua_assert(pipe->calls == 1);
         pipe->direct = NULL;
-        setobj(L, direct->transfer->slot, s2v(func + 2));
-        committransfer(L, pipe, direct, &pipe->receiving);
+        if (sending) {
+          lua_assert(pipe->data.head == direct);
+          setobj(L, direct->transfer->slot, s2v(func + 2));
+          committransfer(L, pipe, direct, &pipe->receiving);
+        }
+        else {
+          TValue *chunk = direct->transfer->slot;
+          lua_assert(pipe->waiters == direct && pipe->count == 1);
+          /* A debug writer may have replaced the published scalar. */
+          pushreceipt(L, chunk);
+          luaC_tracevalue(L, chunk);
+          __atomic_store_n(&chunk->tt_, LUA_VNIL, __ATOMIC_RELEASE);
+          pipe->count = 0;
+          pipe->pending = NULL;
+          committransfer(L, pipe, direct, &pipe->sending);
+        }
         pipe->leased = 0;
         luaA_enduserdata(L, owner, held);
-        return 0;
+        return sending ? 0 : 2;
       }
       locktransport(pipe);
     }
@@ -754,6 +795,12 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
       n = 0;
     }
     else {
+      /* The last sender can retire under the mutex alone. With both
+      ** protections held, clear its lease before the next wait. */
+      if (locked && pipe->calls == 0) {
+        locked = pipe->leased = 0;
+        luaX_checksync(pthread_mutex_unlock(&pipe->mutex));
+      }
       return channelbody(L, func, status, sending, owner, pipe, held,
                          locked ? CHANNEL_LOCKED : CHANNEL_FRESH);
     }

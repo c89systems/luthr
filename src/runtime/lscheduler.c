@@ -1751,9 +1751,9 @@ static void resourcewake (LuaExecution *execution, LuaWaiter *waiter) {
 /* The gate excludes competing admissions. Make the scheduler record
 ** visible before publishing the interruptible wait. The notifier can
 ** arrive before pause saves our context, just as in resourcewait. */
-int luaSC_offerreceiver (lua_State *L, LuaExecution *e, LuaStopWait *wait,
-                         pthread_mutex_t *mutex, LuaWaitQueue *queue,
-                         LuaChannelTransfer *transfer) {
+int luaSC_offerchannel (lua_State *L, LuaExecution *e, LuaStopWait *wait,
+                        pthread_mutex_t *mutex, LuaWaiter **waiters,
+                        LuaWaitQueue *queue, LuaChannelTransfer *transfer) {
   LuaScheduledTask *task = e->context;
   if (e->wait != resourcewait || e->wake != resourcewake ||
       !task->root.detached || task->external || task->root.thread != L ||
@@ -1768,7 +1768,7 @@ int luaSC_offerreceiver (lua_State *L, LuaExecution *e, LuaStopWait *wait,
              __atomic_load_n(&task->published, __ATOMIC_RELAXED) == 0);
   task->waiter = &wait->waiter;
   task->notified = 0;
-  if (!luaQ_offertransfer(&task->root, wait, mutex, queue, transfer)) {
+  if (!luaQ_offertransfer(&task->root, wait, mutex, waiters, queue, transfer)) {
     task->waiter = NULL;
     return 0;
   }

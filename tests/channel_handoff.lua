@@ -213,6 +213,52 @@ end
 local tasks = require("luthr.tasks")
 if arg[1] == "serial" then assert(tasks.snapshot().slots == 1) end
 
+-- A sender arriving first must wait for acceptance. A second sender
+-- joins behind the offer. Closing before acceptance rejects both, and
+-- closing just after acceptance cannot revoke the first receipt.
+for count = 1, 2 do
+    for mode = 1, 5 do
+        local q, ready, results = channel(0), channel(1), channel(count)
+        -- Replacing an existing object needs the usual write barrier.
+        if mode == 5 then assert(debug.setuservalue(q, {}, 1) == q) end
+        for id = 1, count do
+            spawn(function(ticket)
+                ready:send(ticket)
+                local ok, err = pcall(function() q:send(ticket) end)
+                assert(ok or err:find("send on closed channel", 1, true))
+                results:send(ok and ticket or -ticket)
+            end, id)
+            assert(ready:recv() == id)
+            while true do
+                local stats = tasks.snapshot()
+                if stats.running == 0 and stats.runnable == 0 then break end
+                os.sleep(1)
+            end
+            assert(debug.getuservalue(q, 1) == 1)
+        end
+        collectgarbage("collect")
+        if mode == 1 then
+            assert(debug.setuservalue(q, nil, 1) == q)
+            local value, more = q:recv()
+            assert(value == nil and more)
+            if count == 2 then assert(q:recv() == 2) end
+        elseif mode == 2 or mode == 5 then
+            assert(q:recv() == 1)
+        end
+        if mode == 4 then debug.getmetatable(q).__gc(q) else q:close() end
+        local seen = {}
+        for i = 1, count do
+            local result = results:recv()
+            assert(not seen[math.abs(result)])
+            seen[math.abs(result)] = result
+        end
+        assert(seen[1] == ((mode <= 2 or mode == 5) and 1 or -1))
+        if count == 2 then assert(seen[2] == (mode == 1 and 2 or -2)) end
+        local value, more = q:recv()
+        assert(value == nil and not more and debug.getuservalue(q, 1) == nil)
+    end
+end
+
 -- A scalar sender blocked on a full ring must leave the user values
 -- accessible. Replace the head while it waits, then free space or close.
 for _, closing in ipairs({false, true}) do

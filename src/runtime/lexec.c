@@ -492,19 +492,20 @@ static int retirewait (lua_State *L, LuaTaskRoot *task, LuaStopWait *wait,
   return closed ? LUA_CHANNEL_CANCELLED : LUA_CHANNEL_READY;
 }
 
-/* An exclusive first receiver can link before publishing. A successful
-** publication opens the FIFO to interrupt observers. A failure leaves
-** the queue private, so undo the link and retry under the mutex. */
+/* A sole channel waiter can link before publishing. Receivers join the
+** data FIFO and rendezvous senders wait for acceptance. A failed
+** publication leaves the link private, so undo it and retry under the mutex. */
 int luaQ_offertransfer (LuaTaskRoot *task, LuaStopWait *wait,
-                        pthread_mutex_t *mutex, LuaWaitQueue *queue,
-                        LuaChannelTransfer *transfer) {
+                        pthread_mutex_t *mutex, LuaWaiter **waiters,
+                        LuaWaitQueue *queue, LuaChannelTransfer *transfer) {
   LuaStopWait *empty = NULL;
-  lua_assert(queue->head == NULL && task->detached);
+  lua_assert(task->detached && *waiters == NULL &&
+             (queue == NULL || queue->head == NULL));
   wait->mutex = mutex;
   wait->changed = NULL;
   wait->observers = 0;
   wait->close_only = 0;
-  linkwaiter(&wait->waiter, task->execution, &queue->head, queue);
+  linkwaiter(&wait->waiter, task->execution, waiters, queue);
   wait->waiter.transfer = transfer;
   if (__atomic_compare_exchange_n(&task->offered, &empty, wait, 0,
                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 1;
@@ -691,7 +692,7 @@ void luaQ_wakewaiter (LuaWaiter *waiter) {
 void luaQ_interrupt (LuaStopWait *wait) {
   LuaWaiter *waiter = &wait->waiter;
   luaX_checksync(pthread_mutex_lock(wait->mutex));
-  if (wait->changed == NULL) {  /* FIFO scheduler wait with a single notifier */
+  if (wait->changed == NULL) {  /* scheduler wait with a single notifier */
     int selected = waiter->link != NULL;
     if (selected) luaQ_takewaiter(waiter);
     luaX_checksync(pthread_mutex_unlock(wait->mutex));

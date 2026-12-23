@@ -131,7 +131,7 @@ typedef struct LuaOwner {
 } LuaOwner;
 
 typedef struct LuaChannelTransfer {
-  struct TValue *slot;  /* scalar source or destination owned by the parked call */
+  struct TValue *slot;  /* parked value or the rendezvous channel slot */
   int committed;  /* published by scheduler wake, including for nil messages */
 } LuaChannelTransfer;
 
@@ -227,11 +227,11 @@ LUAI_FUNC int luaQ_waitchannel (lua_State *L, pthread_mutex_t *mutex,
 ** outcome returns without the predicate mutex. */
 LUAI_FUNC int luaQ_waittransfer (lua_State *L, pthread_mutex_t *mutex,
                                  LuaWaitQueue *queue, struct TValue *slot);
-/* A sole channel receiver may register under exclusive object access.
+/* A sole channel waiter may register under exclusive object access.
 ** A successful claim excludes stop observers. Otherwise retire under
 ** the predicate mutex before releasing the record. */
 LUAI_FUNC int luaQ_offertransfer (struct LuaTaskRoot *, LuaStopWait *,
-                                 pthread_mutex_t *, LuaWaitQueue *,
+                                 pthread_mutex_t *, LuaWaiter **, LuaWaitQueue *,
                                  LuaChannelTransfer *);
 LUAI_FUNC int luaQ_retireoffer (lua_State *, LuaStopWait *);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);

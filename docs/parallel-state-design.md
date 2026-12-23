@@ -271,22 +271,29 @@ gate while holding the version. If another writer has taken the gate, the
 probe publishes the next even version before trying ordinary admission.
 A waiter sets the lease flag before releasing the gate. New operations
 normally take the transport mutex while the lease is active.
+A sender whose offer was accepted can retire under the mutex alone,
+leaving the flag set. The next caller holding both the gate and the
+mutex can clear it when the active call count reaches zero.
 Close and finalization always take the mutex on a live channel.
 
-A detached task that can withdraw in place can become the first receiver
-on an empty, unleased channel under the object gate alone. It links its
-FIFO record before publishing the interruptible wait. A scalar sender
-holding the gate can claim the record atomically, deliver the value and
-retire the sole lease without taking the mutex. If a stop wins the claim,
-the sender takes the mutex before inspecting the queue. Any ordinary
-admission, including a second receiver, clears the direct reference under
-the gate. From then on the mutex protects the queue and clearing the
-lease requires both locks.
+A detached task that can withdraw in place can register the first wait
+on an empty, unleased channel under the object gate alone. A receiver
+joins the data FIFO. On a rendezvous channel, a scalar sender can arrive
+first and wait for acceptance. It stores the offer in the channel's user
+value, which stays visible to Lua while the sender is parked. If the
+slot already contains a collectable value, the sender uses the ordinary
+write barrier and wait path.
 
-On a rendezvous channel a waiting receiver can accept a scalar directly.
-A sender arriving first still takes the mutex, roots its offer in the
-channel and waits for acceptance. The outstanding offer keeps a lease
-until delivery or withdrawal.
+The matching peer can atomically claim the wait and retire the sole lease
+without taking the transport mutex. A sender writes a scalar into the
+receiver's receipt. A receiver takes the current user value, including
+any replacement made through the debug API, and clears the slot. Once
+accepted, the delivery survives a subsequent close.
+
+If a stop wins the claim, the peer takes the mutex before inspecting
+waiter links. Any ordinary admission, including a second waiter on the
+same side, clears the direct reference under the gate. From then on the
+mutex protects the queue and clearing the lease requires both locks.
 
 The VM verifies the channel metatable's self-referencing `__index` and
 original `send` and `recv` methods before publishing it. A method lookup

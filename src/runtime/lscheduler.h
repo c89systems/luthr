@@ -286,8 +286,8 @@ LUAI_FUNC void luaSC_worldresumed (global_State *);
 LUAI_FUNC LuaWaiter *luaSC_wakewaiters (LuaWaiter *, int);
 /* Offer only under exclusive channel admission. A successful offer
 ** requires in-place withdrawal followed by exactly one park. */
-LUAI_FUNC int luaSC_offerreceiver (lua_State *, LuaExecution *, LuaStopWait *,
-                                 pthread_mutex_t *, LuaWaitQueue *,
+LUAI_FUNC int luaSC_offerchannel (lua_State *, LuaExecution *, LuaStopWait *,
+                                 pthread_mutex_t *, LuaWaiter **, LuaWaitQueue *,
                                  LuaChannelTransfer *);
 LUAI_FUNC void luaSC_parkoffer (LuaExecution *);
 LUAI_FUNC void luaSC_yieldbatch (lua_State *L);
