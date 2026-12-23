@@ -115,12 +115,12 @@ typedef enum luthr_lua_runtime_libs {
 /*
  * C module opener callback used by `luthr_lua_runtime_register_c_module()`.
  *
- * The pointer is the upstream Lua VM state as an opaque `void *` so this public
+ * The pointer borrows the Luthr VM state as an opaque `void *` so this public
  * header remains C89-compatible and does not include Lua headers. C89 callbacks
  * may include <luthr/lua.h> and cast the borrowed pointer to
- * luthr_lua_state *. Callbacks using upstream Lua headers require a
+ * `luthr_lua_state *`. Callbacks using the Lua-compatible headers require a
  * C99-or-newer translation unit. The borrowed state stores facade policy in Lua
- * extra space; module openers must leave that embedder-owned storage intact.
+ * extra space. Module openers must leave that storage intact.
  */
 typedef int (*luthr_lua_runtime_c_module_open_fn)(void *lua_state);
 

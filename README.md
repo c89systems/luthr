@@ -40,7 +40,7 @@ local b = results:recv()
 print(a + b)  -- 5
 ```
 
-The scheduler selects Lua execution slots at startup from available logical
+The scheduler selects Lua execution slots when created, using visible logical
 CPUs, CPU quotas and worker limits. A scheduled task that blocks in an
 ordinary C binding keeps its OS thread and frees its Lua slot for other
 work. The worker pool grows on demand. Individual shared accesses preserve
@@ -71,6 +71,10 @@ Build against the SDK for the host's target and libc. Use `make install`
 for a host installation or `make stage-install CONFIG=release` for a local
 SDK. CMake exports `luthr::shared` and `luthr::static`. The pkg-config
 package is `luthr`.
+
+The installed headers include function descriptions for clangd. The C89
+interface uses two 32-bit words for each Lua integer. Its calls operate on
+the same VM and stacks as the Lua 5.5 API.
 
 The [equipment monitor](docs/embedding-example.md) is a complete C and Lua
 example with a CMake project. It keeps two blocking sensor feeds and a

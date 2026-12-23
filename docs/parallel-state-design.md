@@ -7,9 +7,10 @@ boundaries. [Runtime specification](runtime-contract.md)
 
 ## Source map
 
-The public Luthr headers live in `include/luthr/`. The SDK entry points in
-`src/` connect the host to the Lua core in `src/runtime/`. Start with the
-following files when tracing an operation through the source checkout.
+The owning runtime and task headers live in `include/luthr/`. The Lua 5.5
+headers in `src/runtime/` also supply the declarations and descriptions for
+the [generated C89 interface](building.md#targets-and-prerequisites).
+The SDK entry points in `src/` connect the host to the Lua core.
 
 | Operation | Entry points in `src/` | Implementation in `src/runtime/` |
 | --- | --- | --- |

@@ -25,6 +25,13 @@ opening the checkout in clangd. The normal Debug build generates the C89 Lua
 header and publishes `build/debug/compile_commands.json`. Clangd locates that
 database through `.clangd` when checking implementation files and public headers.
 
+The generator takes each Lua function description from the comment immediately
+above its declaration in `src/runtime/lua.h`, `lauxlib.h` or `lualib.h`.
+It translates API names and types for `<luthr/lua.h>`. To refresh this header
+after a documentation edit, run
+`cmake --build build/debug --target luthr_facade_header`. The owning runtime
+and task headers live in `include/luthr/` and install directly.
+
 `make prepare` acquires the selected pinned toolchain and checksum-pinned
 upstream Lua source and test archives. On native macOS it uses the active
 SDK. Configure and build discover prepared inputs. Reference sources are

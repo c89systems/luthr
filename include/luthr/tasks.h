@@ -49,8 +49,9 @@ typedef struct luthr_lua_task_options {
   unsigned long instruction_limit;
   /* Borrowed context returned by luthr_lua_task_context(). */
   void *context;
-  /* Optional line observer and its borrowed context. */
+  /* Optional line observer. */
   luthr_lua_runtime_trace_fn trace;
+  /* Borrowed context passed to the line observer. */
   void *trace_context;
 } luthr_lua_task_options;
 
@@ -66,9 +67,27 @@ typedef struct luthr_lua_task_result {
 
 /* Selected scheduler limits and sampled activity counters. */
 typedef struct luthr_lua_scheduler_stats {
-  unsigned parallelism, carrier_limit, native_limit, callback_limit;
-  unsigned runnable, running, native_active, callbacks_active;
-  unsigned tasks, finished;
+  /* Selected number of slots for managed Lua execution. */
+  unsigned parallelism;
+  /* Current ceiling on scheduler workers, including native calls. */
+  unsigned carrier_limit;
+  /* Native call limit after reserving the managed slots. */
+  unsigned native_limit;
+  /* Maximum concurrent outer entries from provider threads. */
+  unsigned callback_limit;
+  /* Work ready to run on a managed slot. */
+  unsigned runnable;
+  /* Managed slots with a current owner. */
+  unsigned running;
+  /* Native permits in use, including cached grants. */
+  unsigned native_active;
+  /* Admitted outer provider calls, including those outside Lua. */
+  unsigned callbacks_active;
+  /* Host task handles, joined tasks and tracked Lua spawns. */
+  unsigned tasks;
+  /* Completed tasks with retained outcomes. */
+  unsigned finished;
+  /* Logical CPUs visible when the scheduler was configured. */
   unsigned affinity_cpus;
   /* Effective CPU capacity in thousandths of a CPU. Zero means unknown. */
   unsigned long quota_milli_cpus;
@@ -84,61 +103,70 @@ typedef struct luthr_lua_scheduler_stats {
  * the scheduler outlives its tasks, callback registrations, and entered calls.
  */
 luthr_lua_runtime_status
-luthr_lua_scheduler_new(luthr_lua_state *, const luthr_lua_scheduler_config *,
-                        luthr_lua_scheduler **);
+luthr_lua_scheduler_new(luthr_lua_state *state,
+                        const luthr_lua_scheduler_config *config,
+                        luthr_lua_scheduler **out);
 
 /* Free a quiescent scheduler and close its completion descriptor. BUSY
  * leaves the scheduler live while host handles, registrations, or detached
  * work remain. Retry after the work retires. */
-luthr_lua_runtime_status luthr_lua_scheduler_free(luthr_lua_scheduler *);
+luthr_lua_runtime_status
+luthr_lua_scheduler_free(luthr_lua_scheduler *scheduler);
 
 /* Relinquish this scheduler to its VM. Host handles and registrations must
  * already be retired. Detached Lua work keeps running until VM shutdown.
  * Success invalidates the borrowed host pointer. */
 luthr_lua_runtime_status
-luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *);
+luthr_lua_scheduler_release_to_vm(luthr_lua_scheduler *scheduler);
 
 /* Permanently close task admission for the VM and request cancellation.
  * PENDING means work must still retire. The host can wait and collect before
  * trying shutdown again. Creating another scheduler for this VM returns
  * ERR_STATE after shutdown. */
-luthr_lua_runtime_status luthr_lua_scheduler_shutdown(luthr_lua_scheduler *);
-
-/* Read selected limits and counters into the output record. */
 luthr_lua_runtime_status
-luthr_lua_scheduler_snapshot(luthr_lua_scheduler *,
-                             luthr_lua_scheduler_stats *);
+luthr_lua_scheduler_shutdown(luthr_lua_scheduler *scheduler);
 
-/* Access the shared budget for Luthr-owned workers. The default is 10000.
- * The setter returns BUSY if reservations already exceed the requested limit.
+/* Sample limits and activity. Counts can change between reads. Use
+ * luthr_lua_task_poll() to check a particular task for completion. */
+luthr_lua_runtime_status
+luthr_lua_scheduler_snapshot(luthr_lua_scheduler *scheduler,
+                             luthr_lua_scheduler_stats *out);
+
+/* Read the process budget for Luthr-owned workers. The default is 10000.
  * The main application thread and foreign callback threads are host-owned. */
 unsigned luthr_lua_process_thread_limit(void);
-luthr_lua_runtime_status luthr_lua_process_set_thread_limit(unsigned);
+
+/* Set the process worker budget to a value from 2 through INT_MAX.
+ * Returns BUSY if existing reservations exceed the requested limit. */
+luthr_lua_runtime_status luthr_lua_process_set_thread_limit(unsigned limit);
 
 /* Set an engine's worker limit within its configured ceiling, reserving at
  * least one worker beyond its Lua slots. Lowering the limit retires surplus
  * workers as they become idle. Native frames and pins keep their workers. */
 luthr_lua_runtime_status
-luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *, unsigned);
+luthr_lua_scheduler_set_thread_limit(luthr_lua_scheduler *scheduler,
+                                     unsigned limit);
 
 /* Borrow the nonblocking completion descriptor for readability polling.
  * Returns -1 for a NULL scheduler. The scheduler owns and closes it. */
-int luthr_lua_scheduler_fd(const luthr_lua_scheduler *);
+int luthr_lua_scheduler_fd(const luthr_lua_scheduler *scheduler);
 
 /* Drain and rearm without consuming outcomes. After each drain, poll every
  * outstanding task before waiting on the descriptor again. A completion
  * during drain can share the wakeup just consumed. A wakeup can also have
  * no remaining task result. Use this function instead of reading the fd. */
-luthr_lua_runtime_status luthr_lua_scheduler_drain(luthr_lua_scheduler *);
+luthr_lua_runtime_status
+luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler);
 
-/* Adopt a fresh/yielded child with its function and nargs already on its stack.
+/* Adopt a child with nargs arguments on its stack. A fresh child needs a
+ * function below the arguments. A yielded child resumes with them.
  * The host keeps its Lua root until admission succeeds, then stops accessing
  * that coroutine. Final outcomes are retained until collection; ordinary Lua
  * yields become scheduling handoffs and their yielded values are discarded. */
-luthr_lua_runtime_status luthr_lua_task_submit(luthr_lua_scheduler *,
-                                               luthr_lua_state *, int nargs,
-                                               const luthr_lua_task_options *,
-                                               luthr_lua_task **);
+luthr_lua_runtime_status
+luthr_lua_task_submit(luthr_lua_scheduler *scheduler, luthr_lua_state *thread,
+                      int nargs, const luthr_lua_task_options *options,
+                      luthr_lua_task **out);
 /* Load a source or compatible bytecode buffer and submit it with zero
  * arguments. Source and name storage are borrowed for this call. NULL name
  * uses "=task". The shared `arg` table stays unchanged.
@@ -146,50 +174,53 @@ luthr_lua_runtime_status luthr_lua_task_submit(luthr_lua_scheduler *,
  * A protected preparation failure leaves a Lua error on the scheduler's host
  * stack. Failure to reserve preparation stack space leaves the stack intact.
  */
-luthr_lua_runtime_status
-luthr_lua_task_submit_buffer(luthr_lua_scheduler *, const unsigned char *,
-                             size_t, const char *,
-                             const luthr_lua_task_options *, luthr_lua_task **);
+luthr_lua_runtime_status luthr_lua_task_submit_buffer(
+    luthr_lua_scheduler *scheduler, const unsigned char *source, size_t size,
+    const char *name, const luthr_lua_task_options *options,
+    luthr_lua_task **out);
 
 /* Read an uncollected outcome. OK fills the result record, including the
  * task's own status. PENDING leaves the record intact. */
-luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *,
-                                             luthr_lua_task_result *);
-/* Wait for an uncollected outcome. A zero timeout polls, a negative timeout
- * waits indefinitely, and a positive timeout is in milliseconds. OK fills
- * the result record. PENDING reports unfinished work and leaves it intact.
+luthr_lua_runtime_status luthr_lua_task_poll(luthr_lua_task *task,
+                                             luthr_lua_task_result *out);
+/* Wait from the host for an uncollected outcome. A zero timeout polls, a
+ * negative timeout waits indefinitely, and a positive timeout is in
+ * milliseconds. OK fills the result record. PENDING reports unfinished work and
+ * leaves it intact.
  */
-luthr_lua_runtime_status luthr_lua_task_wait(luthr_lua_task *, long timeout_ms,
-                                             luthr_lua_task_result *);
+luthr_lua_runtime_status luthr_lua_task_wait(luthr_lua_task *task,
+                                             long timeout_ms,
+                                             luthr_lua_task_result *out);
 
 /* Request task cancellation at a runtime boundary. Wait for the outcome
  * before collecting or freeing the task. */
-luthr_lua_runtime_status luthr_lua_task_cancel(luthr_lua_task *);
+luthr_lua_runtime_status luthr_lua_task_cancel(luthr_lua_task *task);
 /* Transfer once to a same-VM receiver, or discard results without using a host
  * stack when receiver is NULL. Receiver stack-growth failure preserves the
  * outcome for retry. Free requires a collected outcome and no concurrent
  * calls on this handle. */
-luthr_lua_runtime_status luthr_lua_task_collect(luthr_lua_task *,
+luthr_lua_runtime_status luthr_lua_task_collect(luthr_lua_task *task,
                                                 luthr_lua_state *receiver,
-                                                luthr_lua_task_result *);
+                                                luthr_lua_task_result *out);
 
 /* Free a collected task handle after all concurrent observers have retired. */
-luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *);
-/* Borrow a string error until collection/free. Non-string errors have a static
- * description; collect preserves the original Lua value. Serialize with
- * collect. */
-const char *luthr_lua_task_error(luthr_lua_task *);
+luthr_lua_runtime_status luthr_lua_task_free(luthr_lua_task *task);
+/* Borrow an error string until collection. Returns an empty string if no
+ * failed outcome is available. Non-string errors have a static description.
+ * Collection preserves the Lua value. Serialize with collection. */
+const char *luthr_lua_task_error(luthr_lua_task *task);
 /* Invocation context for either a raw-VM task or an owning facade task. */
-void *luthr_lua_task_context(luthr_lua_state *);
+void *luthr_lua_task_context(luthr_lua_state *state);
 
 /* Push a bounded chunk pipe with send(string), recv(), close(), and stats().
  * Chunks are at most 1024 bytes. Zero capacity selects one slot.
  * Call inside a protected Lua boundary, as for lua_newuserdata. */
-void luthr_lua_pipe_new(luthr_lua_state *, unsigned capacity);
+void luthr_lua_pipe_new(luthr_lua_state *state, unsigned capacity);
 
 /* Invoke receives the function on top and marshals/calls through the Lua
  * API inside a protected boundary. Return normally to the provider. */
-typedef void (*luthr_lua_callback_invoke_fn)(luthr_lua_state *, void *);
+typedef void (*luthr_lua_callback_invoke_fn)(luthr_lua_state *state,
+                                             void *context);
 
 /* Register the function on top and leave it on the stack. Foreign calls use
  * the copied options, or snapshot the owning runtime's defaults on entry if
@@ -199,43 +230,43 @@ typedef void (*luthr_lua_callback_invoke_fn)(luthr_lua_state *, void *);
  * concurrent outer calls on reusable stacks sharing the closure and heap.
  * The stack can change between calls. Nested owner calls reuse their stack
  * and admission. Synchronize shared host data and clear borrowed pointers. */
-luthr_lua_runtime_status luthr_lua_callback_new(luthr_lua_scheduler *,
-                                                luthr_lua_state *,
-                                                unsigned entry_limit,
-                                                const luthr_lua_task_options *,
-                                                luthr_lua_callback **);
+luthr_lua_runtime_status
+luthr_lua_callback_new(luthr_lua_scheduler *scheduler, luthr_lua_state *state,
+                       unsigned entry_limit,
+                       const luthr_lua_task_options *options,
+                       luthr_lua_callback **out);
 
-/* Run the invoke function in a registered callback scope. `lua_status` and
- * the caller-owned error buffer are optional outputs. BUSY means entry
+/* Run invoke with context in a registered callback scope. lua_status is
+ * optional. Pass NULL and zero to omit the error buffer. BUSY means entry
  * capacity was exhausted. ERR_CLOSED means call admission is closed. */
-luthr_lua_runtime_status luthr_lua_callback_call(luthr_lua_callback *,
-                                                 luthr_lua_callback_invoke_fn,
-                                                 void *, int *lua_status,
-                                                 char *error,
-                                                 size_t error_size);
+luthr_lua_runtime_status
+luthr_lua_callback_call(luthr_lua_callback *callback,
+                        luthr_lua_callback_invoke_fn invoke, void *context,
+                        int *lua_status, char *error, size_t error_size);
 
 /* Prevent new callback admission while previously entered calls retire. */
-luthr_lua_runtime_status luthr_lua_callback_revoke(luthr_lua_callback *);
+luthr_lua_runtime_status
+luthr_lua_callback_revoke(luthr_lua_callback *callback);
 
 /* Free a revoked registration after the provider acknowledges that no
  * further caller can start using it. BUSY leaves it live while a call is
  * attempting admission, running or cleaning up. Retry after it returns. */
-luthr_lua_runtime_status luthr_lua_callback_free(luthr_lua_callback *);
+luthr_lua_runtime_status luthr_lua_callback_free(luthr_lua_callback *callback);
 
 /* Binding-author resource scopes. Create the pin before the native resource,
  * then create/use/close it on that owner. Install protected cleanup before
  * entering the resource. Unpin only after closing, including Lua errors/stop;
  * success frees the pin record. No arbitrary finalizer is adapted by pinning.
  */
-luthr_lua_runtime_status luthr_lua_carrier_pin_new(luthr_lua_state *,
-                                                   luthr_lua_carrier_pin **);
+luthr_lua_runtime_status luthr_lua_carrier_pin_new(luthr_lua_state *state,
+                                                   luthr_lua_carrier_pin **out);
 
 /* Return true when the current carrier owns the pinned resource. */
-int luthr_lua_carrier_pin_owner(const luthr_lua_carrier_pin *);
+int luthr_lua_carrier_pin_owner(const luthr_lua_carrier_pin *pin);
 
 /* Release and free a pin on its owning carrier after closing the resource. */
-luthr_lua_runtime_status luthr_lua_carrier_unpin(luthr_lua_state *,
-                                                 luthr_lua_carrier_pin *);
+luthr_lua_runtime_status luthr_lua_carrier_unpin(luthr_lua_state *state,
+                                                 luthr_lua_carrier_pin *pin);
 
 #ifdef __cplusplus
 }

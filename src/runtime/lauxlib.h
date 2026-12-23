@@ -20,6 +20,8 @@
 #define LUA_GNAME	"_G"
 
 
+/** Auxiliary byte buffer. Initialize with luaL_buffinit and finish with
+ * luaL_pushresult. Buffer operations can use the Lua stack. */
 typedef struct luaL_Buffer luaL_Buffer;
 
 
@@ -35,52 +37,93 @@ typedef struct luaL_Buffer luaL_Buffer;
 #define LUA_PRELOAD_TABLE	"_PRELOAD"
 
 
+/** Name and function pair for luaL_setfuncs. End the array with a NULL name. */
 typedef struct luaL_Reg {
+  /** Registration name, or NULL to end the array. */
   const char *name;
+  /** Function to register. NULL installs false for a named entry. */
   lua_CFunction func;
 } luaL_Reg;
 
 
 #define LUAL_NUMSIZES	(sizeof(lua_Integer)*16 + sizeof(lua_Number))
 
+/** Checks the Lua version and numeric type sizes. Raises a Lua error on
+ * mismatch. Use luaL_checkversion() to supply the build settings. */
 LUALIB_API void (luaL_checkversion_) (lua_State *L, lua_Number ver, size_t sz);
 #define luaL_checkversion(L)  \
 	  luaL_checkversion_(L, LUA_VERSION_NUM, LUAL_NUMSIZES)
 
+/** Pushes the named metatable field if present and returns its Lua type. */
 LUALIB_API int (luaL_getmetafield) (lua_State *L, int obj, const char *e);
+/** Calls the named metamethod with the object as argument and pushes its
+ * result if present. */
 LUALIB_API int (luaL_callmeta) (lua_State *L, int obj, const char *e);
+/** Pushes the Lua string representation of a value, honoring __tostring,
+ * and returns a borrowed pointer. */
 LUALIB_API const char *(luaL_tolstring) (lua_State *L, int idx, size_t *len);
+/** Raises an error for an invalid C function argument. */
 LUALIB_API int (luaL_argerror) (lua_State *L, int arg, const char *extramsg);
+/** Raises an argument error with the expected type name. */
 LUALIB_API int (luaL_typeerror) (lua_State *L, int arg, const char *tname);
+/** Checks a string-compatible argument and returns its borrowed bytes and
+ * optional length. */
 LUALIB_API const char *(luaL_checklstring) (lua_State *L, int arg,
                                                           size_t *l);
+/** Reads a string-compatible argument, or uses the supplied default for nil
+ * or omission. */
 LUALIB_API const char *(luaL_optlstring) (lua_State *L, int arg,
                                           const char *def, size_t *l);
+/** Checks and converts an argument to a Lua number. */
 LUALIB_API lua_Number (luaL_checknumber) (lua_State *L, int arg);
+/** Checks and converts a number argument, using the default for nil or
+ * omission. */
 LUALIB_API lua_Number (luaL_optnumber) (lua_State *L, int arg, lua_Number def);
 
+/** Converts an argument to a lua_Integer or raises an argument error. */
 LUALIB_API lua_Integer (luaL_checkinteger) (lua_State *L, int arg);
+/** Checks and converts an integer argument, using the default for nil or
+ * omission. */
 LUALIB_API lua_Integer (luaL_optinteger) (lua_State *L, int arg,
                                           lua_Integer def);
 
+/** Ensures stack space or raises a Lua error with the supplied context. */
 LUALIB_API void (luaL_checkstack) (lua_State *L, int sz, const char *msg);
+/** Raises an argument error unless the value has the requested Lua type. */
 LUALIB_API void (luaL_checktype) (lua_State *L, int arg, int t);
+/** Checks for a supplied argument. An explicit nil is accepted. */
 LUALIB_API void (luaL_checkany) (lua_State *L, int arg);
 
+/** Pushes the named registry metatable, creating it if needed. Returns true
+ * on creation. */
 LUALIB_API int   (luaL_newmetatable) (lua_State *L, const char *tname);
+/** Sets the stack-top object's metatable from the named registry entry. */
 LUALIB_API void  (luaL_setmetatable) (lua_State *L, const char *tname);
+/** Returns userdata storage if its metatable matches the named registry
+ * metatable, or NULL. */
 LUALIB_API void *(luaL_testudata) (lua_State *L, int ud, const char *tname);
+/** Checks userdata against the named registry metatable and returns its
+ * storage. */
 LUALIB_API void *(luaL_checkudata) (lua_State *L, int ud, const char *tname);
 
+/** Pushes a source location prefix for the given call level. */
 LUALIB_API void (luaL_where) (lua_State *L, int lvl);
+/** Raises a formatted Lua error with source-location context. %I takes a
+ * lua_Integer. */
 LUALIB_API int (luaL_error) (lua_State *L, const char *fmt, ...);
 
+/** Checks an argument against a NULL-terminated string list and returns the
+ * matching index. */
 LUALIB_API int (luaL_checkoption) (lua_State *L, int arg, const char *def,
                                    const char *const lst[]);
 
+/** Pushes Lua file-operation results and returns their count. */
 LUALIB_API int (luaL_fileresult) (lua_State *L, int stat, const char *fname);
+/** Converts a process exit status into Lua results and returns their count. */
 LUALIB_API int (luaL_execresult) (lua_State *L, int stat);
 
+/** Runs the standard Lua allocator for an allocation, resize, or free
+ * request. */
 LUALIB_API void *(luaL_alloc) (void *ud, void *ptr, size_t osize,
                                                     size_t nsize);
 
@@ -89,36 +132,59 @@ LUALIB_API void *(luaL_alloc) (void *ud, void *ptr, size_t osize,
 #define LUA_NOREF       (-2)
 #define LUA_REFNIL      (-1)
 
+/** Pops the stack-top value into a table and returns its integer reference. */
 LUALIB_API int (luaL_ref) (lua_State *L, int t);
+/** Releases a reference in the table that owns it. */
 LUALIB_API void (luaL_unref) (lua_State *L, int t, int ref);
 
+/** Loads a file without executing it. NULL filename reads standard input.
+ * Pushes the compiled function or an error and returns a Lua status. */
 LUALIB_API int (luaL_loadfilex) (lua_State *L, const char *filename,
                                                const char *mode);
 
 #define luaL_loadfile(L,f)	luaL_loadfilex(L,f,NULL)
 
+/** Loads a byte buffer without executing it. Pushes the compiled function
+ * or an error and returns a Lua status. */
 LUALIB_API int (luaL_loadbufferx) (lua_State *L, const char *buff, size_t sz,
                                    const char *name, const char *mode);
+/** Loads a NUL-terminated string without executing it. Pushes the compiled
+ * function or an error and returns a Lua status. */
 LUALIB_API int (luaL_loadstring) (lua_State *L, const char *s);
 
+/** Creates a VM with the standard allocator, or returns NULL on failure.
+ * Close it with lua_close(). */
 LUALIB_API lua_State *(luaL_newstate) (void);
 
+/** Returns a seed suitable for initializing Lua string hashing. */
 LUALIB_API unsigned (luaL_makeseed) (lua_State *L);
 
+/** Evaluates the Lua length operation and requires an integer result. */
 LUALIB_API lua_Integer (luaL_len) (lua_State *L, int idx);
 
+/** Appends a string with every literal pattern occurrence replaced. */
 LUALIB_API void (luaL_addgsub) (luaL_Buffer *b, const char *s,
                                      const char *p, const char *r);
+/** Pushes a string with every literal pattern occurrence replaced and
+ * returns its bytes. */
 LUALIB_API const char *(luaL_gsub) (lua_State *L, const char *s,
                                     const char *p, const char *r);
 
+/** Registers functions in the table below the upvalue initializers and pops
+ * those initializers. An entry with a NULL name ends the list. A named
+ * entry with a NULL function installs false. */
 LUALIB_API void (luaL_setfuncs) (lua_State *L, const luaL_Reg *l, int nup);
 
+/** Pushes a named subtable and returns true if it existed. Otherwise
+ * creates and stores a new table and returns false. */
 LUALIB_API int (luaL_getsubtable) (lua_State *L, int idx, const char *fname);
 
+/** Pushes a traceback for the selected thread, optionally prefixed by a
+ * message. */
 LUALIB_API void (luaL_traceback) (lua_State *L, lua_State *L1,
                                   const char *msg, int level);
 
+/** Loads a module through its opener if needed and pushes its cached value. */
 LUALIB_API void (luaL_requiref) (lua_State *L, const char *modname,
                                  lua_CFunction openf, int glb);
 
@@ -183,9 +249,13 @@ LUALIB_API void (luaL_requiref) (lua_State *L, const char *modname,
 */
 
 struct luaL_Buffer {
-  char *b;  /* buffer address */
-  size_t size;  /* buffer size */
-  size_t n;  /* number of characters in buffer */
+  /** Current data pointer. Growth may invalidate it. */
+  char *b;
+  /** Current capacity in bytes. */
+  size_t size;
+  /** Number of bytes in use. */
+  size_t n;
+  /** State used by the buffer. */
   lua_State *L;
   union {
     LUAI_MAXALIGN;  /* ensure maximum alignment for buffer */
@@ -206,13 +276,23 @@ struct luaL_Buffer {
 
 #define luaL_buffsub(B,s)	((B)->n -= (s))
 
+/** Initializes a Lua auxiliary string buffer. */
 LUALIB_API void (luaL_buffinit) (lua_State *L, luaL_Buffer *B);
+/** Reserves writable buffer space. Commit written bytes with
+ * luaL_addsize(). */
 LUALIB_API char *(luaL_prepbuffsize) (luaL_Buffer *B, size_t sz);
+/** Appends a sized byte string to the auxiliary buffer. */
 LUALIB_API void (luaL_addlstring) (luaL_Buffer *B, const char *s, size_t l);
+/** Appends a NUL-terminated string to the auxiliary buffer. */
 LUALIB_API void (luaL_addstring) (luaL_Buffer *B, const char *s);
+/** Pops the stack-top string and appends it to the auxiliary buffer. */
 LUALIB_API void (luaL_addvalue) (luaL_Buffer *B);
+/** Finishes the auxiliary buffer and pushes the resulting Lua string. */
 LUALIB_API void (luaL_pushresult) (luaL_Buffer *B);
+/** Commits the final written bytes, finishes the buffer, and pushes the
+ * string. */
 LUALIB_API void (luaL_pushresultsize) (luaL_Buffer *B, size_t sz);
+/** Initializes an auxiliary buffer and reserves writable space. */
 LUALIB_API char *(luaL_buffinitsize) (lua_State *L, luaL_Buffer *B, size_t sz);
 
 #define luaL_prepbuffer(B)	luaL_prepbuffsize(B, LUAL_BUFFERSIZE)
@@ -236,9 +316,12 @@ LUALIB_API char *(luaL_buffinitsize) (lua_State *L, luaL_Buffer *B, size_t sz);
 #define LUA_FILEHANDLE          "FILE*"
 
 
+/** Initial fields of a standard I/O file handle. */
 typedef struct luaL_Stream {
-  FILE *f;  /* stream (NULL for incompletely created streams) */
-  lua_CFunction closef;  /* to close stream (NULL for closed streams) */
+  /** Underlying stream. May be NULL during creation. */
+  FILE *f;
+  /** Close function, or NULL after closing. */
+  lua_CFunction closef;
 } luaL_Stream;
 
 /* }====================================================== */

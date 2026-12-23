@@ -13,7 +13,7 @@ import pathlib
 import re
 import sys
 import textwrap
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, NamedTuple, Sequence, Tuple
 
 
 DECLARATION = re.compile(
@@ -105,14 +105,32 @@ def parameter_type_and_name(parameter: str) -> Tuple[str, str]:
     return match.group("type").rstrip() + array, match.group("name")
 
 
-def declarations(paths: Sequence[pathlib.Path]) -> List[Tuple[str, str, str]]:
-    values: List[Tuple[str, str, str]] = []
+class Declaration(NamedTuple):
+    result: str
+    name: str
+    parameters: str
+    description: str
+
+
+def declarations(paths: Sequence[pathlib.Path]) -> List[Declaration]:
+    values: List[Declaration] = []
     for path in paths:
-        text = strip_comments(path.read_text(encoding="utf-8"))
-        for match in DECLARATION.finditer(text):
-            values.append((match.group("result"), match.group("name"),
-                           match.group("parameters")))
-    names = [item[1] for item in values]
+        text = path.read_text(encoding="utf-8")
+        # Only a documentation comment immediately preceding a prototype
+        # belongs to that function. Keep section headings out of hovers.
+        comments = re.compile(r"/\*(.*?)\*/\s*", re.DOTALL)
+        docs = {m.end(): m[1][1:] for m in comments.finditer(text)
+                if m[1].startswith("*")}
+        # Preserve offsets while excluding comments from declaration matching.
+        code = comments.sub(lambda m: " " * len(m[0]), text)
+        for match in DECLARATION.finditer(code):
+            doc = docs.get(match.start(), "")
+            description = normalize(re.sub(r"^[ \t]*\*", "", doc, flags=re.MULTILINE))
+            if not description:
+                raise ValueError("missing API description for " + match["name"])
+            values.append(Declaration(match["result"], match["name"],
+                                      match["parameters"], description))
+    names = [item.name for item in values]
     if len(values) != 156 or len(set(names)) != 156:
         raise ValueError("expected 156 unique Lua public functions, found {}".
                          format(len(set(names))))
@@ -130,10 +148,10 @@ def native_argument(native_type: str, name: str) -> str:
     return "({}){}".format(compact, name)
 
 
-def definitions(items: Sequence[Tuple[str, str, str]]) -> str:
+def definitions(items: Sequence[Declaration]) -> str:
     special = {"lua_pushfstring", "lua_pushvfstring", "lua_gc", "luaL_error"}
     result: List[str] = []
-    for native_result_text, native_name, native_parameters_text in items:
+    for native_result_text, native_name, native_parameters_text, _ in items:
         if native_name in special:
             continue
         native_result = normalize(native_result_text)
@@ -271,11 +289,15 @@ LUTHR_LUA_API luthr_lua_integer luthr_lua_l_integer_shift_right(luthr_lua_intege
 #define luthr_lua_upvalueindex(index) (LUTHR_LUA_REGISTRYINDEX - (index))
 #define luthr_lua_call(state, arguments, results) \
   luthr_lua_callk((state), (arguments), (results), (luthr_lua_kcontext)0, 0)
+/** Calls under protection without a continuation. Pass zero for no message
+ * handler. Returns LUTHR_LUA_OK with results or an error status with an error. */
 #define luthr_lua_pcall(state, arguments, results, error_function) \
   luthr_lua_pcallk((state), (arguments), (results), (error_function), \
                   (luthr_lua_kcontext)0, 0)
 #define luthr_lua_yield(state, results) \
   luthr_lua_yieldk((state), (results), (luthr_lua_kcontext)0, 0)
+/** Per-thread storage copied from the main thread at creation. The owning
+ * runtime facade reserves this storage on the VMs it creates. */
 #define luthr_lua_getextraspace(state) ((void *)((char *)(state) - sizeof(void *)))
 #define luthr_lua_tonumber(state, index) luthr_lua_tonumberx((state), (index), 0)
 #define luthr_lua_tointeger(state, index) luthr_lua_tointegerx((state), (index), 0)
@@ -356,171 +378,21 @@ LUTHR_LUA_API luthr_lua_integer luthr_lua_l_integer_shift_right(luthr_lua_intege
 """
 
 
-def header(items: Sequence[Tuple[str, str, str]]) -> str:
+def header(items: Sequence[Declaration]) -> str:
     prototypes: List[str] = []
-    contracts = {
-        "lua_newstate": "Creates a Lua VM with the supplied allocator and hash seed. Close it with luthr_lua_close().",
-        "lua_close": "Closes the VM, runs its finalizers, and releases state memory. Retire the scheduler and its handles first.",
-        "lua_newthread": "Creates and pushes a coroutine that shares the parent's VM. Keep a Lua reference to the coroutine while the host uses it.",
-        "lua_closethread": "Resets a coroutine and closes pending to-be-closed variables. Returns a Lua status.",
-        "lua_atpanic": "Sets the panic handler and returns the previous handler.",
-        "lua_version": "Returns the Lua API version number.",
-        "lua_absindex": "Converts a relative stack index to one independent of the stack height.",
-        "lua_gettop": "Returns the number of values on the Lua stack.",
-        "lua_settop": "Sets stack height. Negative indices are relative to the top, and growth fills with nil.",
-        "lua_pushvalue": "Pushes a copy of the value at the given index.",
-        "lua_rotate": "Rotates stack values from the given index through the top.",
-        "lua_copy": "Copies a value to an existing stack index, replacing its previous value.",
-        "lua_checkstack": "Ensures room for extra stack values and returns false if growth fails.",
-        "lua_xmove": "Moves values from the source top to the destination top. Both threads must share a VM.",
-        "lua_isnumber": "Tests for a number or a string convertible to a number.",
-        "lua_isstring": "Tests for a string or a number convertible to a string.",
-        "lua_iscfunction": "Tests whether the value is a C function.",
-        "lua_isinteger": "Tests whether the value has Lua's integer subtype.",
-        "lua_isuserdata": "Tests for full or light userdata.",
-        "lua_type": "Returns a Lua type tag, or LUTHR_LUA_TNONE for an acceptable index without a value.",
-        "lua_typename": "Returns the static name of a Lua type tag.",
-        "lua_tonumberx": "Converts a number or numeric string. The optional isnum output reports success.",
-        "lua_tointegerx": "Converts a value to an exact two-word integer. The optional isnum output reports success.",
-        "lua_toboolean": "Returns false for nil, false, or an absent value and true for other values.",
-        "lua_tolstring": "Returns a Lua-owned string view and optional byte length, converting a number in place. Keep the string rooted while using the pointer.",
-        "lua_rawlen": "Returns the raw length of a string, table, or full userdata as a Lua unsigned integer.",
-        "lua_tocfunction": "Returns the underlying C function pointer, or NULL for other values.",
-        "lua_touserdata": "Returns the storage address of full userdata, the value of light userdata, or NULL.",
-        "lua_tothread": "Returns the coroutine pointer, or NULL for another value type.",
-        "lua_topointer": "Returns a value identity pointer for debugging or hashing. It cannot be used to recover the Lua value.",
-        "lua_arith": "Pops operands and pushes the result of the selected Lua arithmetic operation, including metamethods.",
-        "lua_rawequal": "Tests Lua equality without invoking a metamethod.",
-        "lua_compare": "Tests the selected Lua relation, including applicable metamethods.",
-        "lua_pushnil": "Pushes nil onto the Lua stack.",
-        "lua_pushnumber": "Pushes a Lua floating-point number.",
-        "lua_pushinteger": "Pushes an exact signed Lua integer from its high and low words.",
-        "lua_pushlstring": "Copies len bytes onto the Lua stack as a string. The returned view is Lua-owned.",
-        "lua_pushexternalstring": "Pushes an external string over a stable, NUL-terminated buffer. Lua calls a supplied deallocator when it releases the buffer.",
-        "lua_pushstring": "Copies a NUL-terminated string onto the stack. A NULL pointer pushes nil.",
-        "lua_pushvfstring": "Formats a string from a va_list and pushes it on the Lua stack.",
-        "lua_pushfstring": "Formats a string with Lua's format specifiers and pushes it on the stack.",
-        "lua_pushcclosure": "Pushes a C function with upvalues taken from the stack top, consuming their initializers.",
-        "lua_pushboolean": "Pushes false for zero and true for any other value.",
-        "lua_pushlightuserdata": "Pushes a pointer value as light userdata.",
-        "lua_pushthread": "Pushes this thread and returns true for the main thread.",
-        "lua_getglobal": "Pushes the named global and returns its type tag.",
-        "lua_gettable": "Replaces the stack-top key with the indexed value, honoring __index. Returns the result type.",
-        "lua_getfield": "Pushes a named field, honoring __index. Returns the result type.",
-        "lua_geti": "Pushes the value at an integer key, honoring __index. Returns the result type.",
-        "lua_rawget": "Replaces the stack-top key with the raw table value. Returns the result type.",
-        "lua_rawgeti": "Pushes a raw integer-key table entry and returns its type tag.",
-        "lua_rawgetp": "Pushes a raw light-userdata-key table entry and returns its type tag.",
-        "lua_createtable": "Pushes a new table with optional array and hash size hints.",
-        "lua_newuserdatauv": "Pushes full userdata with the requested byte size and user-value slots. Returns its storage address.",
-        "lua_getmetatable": "Pushes the value's metatable and returns true if it has one.",
-        "lua_getiuservalue": "Pushes the requested userdata user value and returns its Lua type.",
-        "lua_setglobal": "Pops a value and assigns it to the named global.",
-        "lua_settable": "Pops a key and value and assigns the table entry, honoring __newindex.",
-        "lua_setfield": "Pops a value and assigns the named field, honoring __newindex.",
-        "lua_seti": "Pops a value and assigns the integer-key entry, honoring __newindex.",
-        "lua_rawset": "Pops a key and value and assigns the table entry directly.",
-        "lua_rawseti": "Pops a value and assigns the integer-key entry directly.",
-        "lua_rawsetp": "Pops a value and assigns the light-userdata-key entry directly.",
-        "lua_setmetatable": "Pops a metatable or nil and applies it to the indexed value.",
-        "lua_setiuservalue": "Pops and sets the requested userdata user value. Returns false if the slot is absent.",
-        "lua_callk": "Calls a function on the stack with an optional yield continuation. Lua errors propagate to the protected boundary.",
-        "lua_pcallk": "Calls a function under protection and returns a Lua status. An optional continuation supports yielding.",
-        "lua_load": "Loads a chunk incrementally from the reader. Returns a Lua status and pushes the compiled function on success or an error on failure.",
-        "lua_dump": "Writes the Lua function on top as bytecode in chunks. The function stays on the stack. A nonzero writer result stops the dump and is returned to the caller.",
-        "lua_yieldk": "Yields a coroutine with stack results and an optional continuation for resumption.",
-        "lua_resume": "Starts or resumes a coroutine. Returns a Lua status and reports the number of yielded or returned values.",
-        "lua_status": "Returns the current Lua status of the thread.",
-        "lua_isyieldable": "Tests whether the current thread can yield.",
-        "lua_setwarnf": "Installs a warning callback and its context.",
-        "lua_warning": "Emits a warning fragment. A nonzero continuation flag joins the next fragment to it.",
-        "lua_gc": "Controls garbage collection. Arguments and results depend on the selected Lua 5.5 operation.",
-        "lua_error": "Raises the value on top of the stack as a Lua error.",
-        "lua_next": "Pops an iteration key and pushes the next key and value, if present. Start with nil.",
-        "lua_concat": "Replaces the requested number of stack values with their Lua concatenation.",
-        "lua_len": "Pushes the Lua length of the indexed value, honoring __len.",
-        "lua_numbertocstring": "Writes the number at the given index to a buffer of at least LUTHR_LUA_N2SBUFFSZ bytes.",
-        "lua_stringtonumber": "Parses a NUL-terminated number, pushing it on success and returning the consumed byte count.",
-        "lua_getallocf": "Returns the VM allocator and optionally its context.",
-        "lua_setallocf": "Sets the VM allocator and context. The new allocator must handle existing allocations.",
-        "lua_toclose": "Marks a stack slot for closing when it leaves scope.",
-        "lua_closeslot": "Runs the close method for a marked slot and clears the slot.",
-        "lua_getstack": "Fills a debug record for the requested stack level and reports whether it exists.",
-        "lua_getinfo": "Fills selected debug fields for a frame or function. Some options push values on the stack.",
-        "lua_getlocal": "Pushes a frame local and returns its name when found.",
-        "lua_setlocal": "Sets a frame local from the stack top and returns its name when found.",
-        "lua_getupvalue": "Pushes a closure's upvalue and returns its name when found.",
-        "lua_setupvalue": "Sets a closure upvalue from the stack top and returns its name when found.",
-        "lua_upvalueid": "Returns the identity token of a closure's upvalue.",
-        "lua_upvaluejoin": "Makes two Lua closure upvalue entries refer to the same binding.",
-        "lua_sethook": "Sets a thread's debug hook, event mask, and instruction count interval.",
-        "lua_gethook": "Returns the thread's current debug hook.",
-        "lua_gethookmask": "Returns the debug event mask for the current hook.",
-        "lua_gethookcount": "Returns the instruction interval for count hook events.",
-        "luaL_getmetafield": "Pushes the named metatable field if present and returns its Lua type.",
-        "luaL_callmeta": "Calls the named metamethod with the object as argument and pushes its result if present.",
-        "luaL_tolstring": "Pushes the Lua string representation of a value, honoring __tostring, and returns a borrowed pointer.",
-        "luaL_argerror": "Raises an error for an invalid C function argument.",
-        "luaL_typeerror": "Raises an argument error with the expected type name.",
-        "luaL_checklstring": "Checks a string-compatible argument and returns its borrowed bytes and optional length.",
-        "luaL_optlstring": "Reads a string-compatible argument, or uses the supplied default for nil or omission.",
-        "luaL_checknumber": "Checks and converts an argument to a Lua number.",
-        "luaL_optnumber": "Checks and converts a number argument, using the default for nil or omission.",
-        "luaL_checkinteger": "Checks and converts an argument to an exact two-word Lua integer.",
-        "luaL_optinteger": "Checks and converts an integer argument, using the default for nil or omission.",
-        "luaL_checkstack": "Ensures stack space or raises a Lua error with the supplied context.",
-        "luaL_checktype": "Raises an argument error unless the value has the requested Lua type.",
-        "luaL_checkany": "Checks for a supplied argument. An explicit nil is accepted.",
-        "luaL_newmetatable": "Pushes the named registry metatable, creating it if needed. Returns true on creation.",
-        "luaL_setmetatable": "Sets the stack-top object's metatable from the named registry entry.",
-        "luaL_testudata": "Returns userdata storage if its metatable matches the named registry metatable, or NULL.",
-        "luaL_checkudata": "Checks userdata against the named registry metatable and returns its storage.",
-        "luaL_where": "Pushes a source location prefix for the given call level.",
-        "luaL_error": "Raises a formatted Lua error with source-location context.",
-        "luaL_checkoption": "Checks an argument against a NULL-terminated string list and returns the matching index.",
-        "luaL_fileresult": "Pushes Lua file-operation results and returns their count.",
-        "luaL_execresult": "Converts a process exit status into Lua results and returns their count.",
-        "luaL_alloc": "Runs the standard Lua allocator for an allocation, resize, or free request.",
-        "luaL_ref": "Pops the stack-top value into a table and returns its integer reference.",
-        "luaL_unref": "Releases a reference in the table that owns it.",
-        "luaL_loadfilex": "Loads a file as a chunk without executing it. Returns a Lua status.",
-        "luaL_loadbufferx": "Loads a byte buffer as a chunk without executing it. Returns a Lua status.",
-        "luaL_loadstring": "Loads a NUL-terminated source string as a chunk without executing it.",
-        "luaL_newstate": "Creates a Lua VM with the standard allocator. Close it with luthr_lua_close().",
-        "luaL_makeseed": "Returns a seed suitable for initializing Lua string hashing.",
-        "luaL_len": "Evaluates the Lua length operation and requires an integer result.",
-        "luaL_addgsub": "Appends a string with every literal pattern occurrence replaced.",
-        "luaL_gsub": "Pushes a string with every literal pattern occurrence replaced and returns its bytes.",
-        "luaL_setfuncs": "Registers functions in the table below the upvalue initializers and pops those initializers. An entry with a NULL name ends the list. A named entry with a NULL function installs false.",
-        "luaL_getsubtable": "Pushes a named subtable, creating and assigning one if needed.",
-        "luaL_traceback": "Pushes a traceback for the selected thread, optionally prefixed by a message.",
-        "luaL_requiref": "Loads a module through its opener if needed and pushes its cached value.",
-        "luaL_buffinit": "Initializes a Lua auxiliary string buffer.",
-        "luaL_prepbuffsize": "Reserves writable buffer space. Commit written bytes with luthr_lua_l_addsize().",
-        "luaL_addlstring": "Appends a sized byte string to the auxiliary buffer.",
-        "luaL_addstring": "Appends a NUL-terminated string to the auxiliary buffer.",
-        "luaL_addvalue": "Pops the stack-top string and appends it to the auxiliary buffer.",
-        "luaL_pushresult": "Finishes the auxiliary buffer and pushes the resulting Lua string.",
-        "luaL_pushresultsize": "Commits the final written bytes, finishes the buffer, and pushes the string.",
-        "luaL_buffinitsize": "Initializes an auxiliary buffer and reserves writable space.",
-        "luaL_openselectedlibs": "Loads and preloads standard libraries according to the supplied bitmasks.",
-    }
-    for result, name, parameters in items:
+    for result, name, parameters, description in items:
         public_result = transform(result).strip()
         public_parameters = transform(parameters).strip()
-        anchor = name
-        if name.startswith("luaopen_"):
-            description = "Opens the {} standard library in the given state.".format(
-                name[len("luaopen_"):])
-            anchor = "6"
-        elif name == "luaL_checkversion_":
-            description = "Checks the Lua ABI version and numeric type sizes. Raises a Lua error on mismatch."
+        anchor = "6" if name.startswith("luaopen_") else name
+        if name == "luaL_checkversion_":
             anchor = "luaL_checkversion"
-        else:
-            description = contracts[name]
-        summary = textwrap.fill(description, width=78, initial_indent="/* ",
-                                subsequent_indent=" * ")
-        prototypes.append("{}\n *\n * [Lua 5.5 reference](https://www.lua.org/manual/5.5/manual.html#{})\n */".format(
+        description = re.sub(r"\blua(?:L|open)?_\w+",
+                             lambda match: public_name(match[0]),
+                             transform(description))
+        description = re.sub(r"\bLUA_", "LUTHR_LUA_", description)
+        summary = textwrap.fill(description, width=78, initial_indent="/** ",
+                                subsequent_indent=" * ", break_on_hyphens=False)
+        prototypes.append("{}\n *\n * https://www.lua.org/manual/5.5/manual.html#{}\n */".format(
             summary, anchor))
         prototypes.append("LUTHR_LUA_API {} {}({});".format(
             public_result, public_name(name), public_parameters))
@@ -615,11 +487,12 @@ typedef int (*luthr_lua_k_function)(luthr_lua_state *state, int status,
  * size signals end of input. */
 typedef const char *(*luthr_lua_reader)(luthr_lua_state *state, void *user,
                                        size_t *size);
-/* Consume a chunk borrowed until return. Return zero to continue or a
- * nonzero status to stop the dump. */
+/* Consume a chunk borrowed until return. NULL data and zero size signal the
+ * end of the dump. Return zero to continue or a nonzero status to stop. */
 typedef int (*luthr_lua_writer)(luthr_lua_state *state, const void *data,
                                size_t size, void *user);
-/* Lua allocator: a zero new_size frees pointer; NULL signals failure. */
+/* Free pointer and return NULL for a zero new_size. Otherwise allocate
+ * or resize, returning NULL on failure without freeing the original. */
 typedef void *(*luthr_lua_alloc)(void *user, void *pointer, size_t old_size,
                                 size_t new_size);
 /* Receives warning fragments; to_continue marks an unfinished message. */
@@ -628,23 +501,41 @@ typedef void (*luthr_lua_warn_function)(void *user, const char *message,
 
 /* Hook/debug record; string fields are Lua-owned views. */
 typedef struct luthr_lua_debug {
+  /** Hook event that triggered this call. */
   int event;
+  /** Inferred function name, or NULL if unknown (n). */
   const char *name;
+  /** How Lua inferred the name, or the empty string (n). */
   const char *namewhat;
+  /** Function kind such as Lua, C or main (S). */
   const char *what;
+  /** Source descriptor, which can contain embedded zeros (S). */
   const char *source;
+  /** Length of source in bytes (S). */
   size_t srclen;
+  /** Current source line, or -1 if unavailable (l). */
   int currentline;
+  /** First line of the function definition (S). */
   int linedefined;
+  /** Last line of the function definition (S). */
   int lastlinedefined;
+  /** Number of upvalues (u). */
   unsigned char nups;
+  /** Number of fixed parameters (u). */
   unsigned char nparams;
+  /** Nonzero for a variadic function (u). */
   char isvararg;
+  /** Arguments added by the chain of __call metamethods (t). */
   unsigned char extraargs;
+  /** Nonzero if called through a tail call (t). */
   char istailcall;
+  /** Index of the first transferred argument or result (r). */
   int ftransfer;
+  /** Number of transferred values (r). */
   int ntransfer;
+  /** Printable source identifier for diagnostics (S). */
   char short_src[LUTHR_LUA_IDSIZE];
+  /** Private frame pointer. Leave unchanged. */
   void *i_ci;
 } luthr_lua_debug;
 /* Lua debug hook; record is borrowed for this callback invocation. */
@@ -652,14 +543,20 @@ typedef void (*luthr_lua_hook)(luthr_lua_state *state, luthr_lua_debug *record);
 
 /* Name/function record; registration arrays end with a NULL name. */
 typedef struct luthr_lua_reg {
+  /** Registration name, or NULL to end the array. */
   const char *name;
+  /** Function to register. NULL installs false for a named entry. */
   luthr_lua_c_function func;
 } luthr_lua_reg;
 /* Auxiliary string builder; finish with a luthr_lua_l_pushresult* operation. */
 typedef struct luthr_lua_buffer {
+  /** Current data pointer. Growth may invalidate it. */
   char *b;
+  /** Current capacity in bytes. */
   size_t size;
+  /** Number of bytes in use. */
   size_t n;
+  /** State used by the buffer. */
   luthr_lua_state *L;
   union {
     long double alignment;
@@ -669,7 +566,9 @@ typedef struct luthr_lua_buffer {
 } luthr_lua_buffer;
 /* File stream record used by Lua's standard I/O library. */
 typedef struct luthr_lua_stream {
+  /** Underlying stream. May be NULL during creation. */
   FILE *f;
+  /** Close function, or NULL after closing. */
   luthr_lua_c_function closef;
 } luthr_lua_stream;
 
@@ -685,14 +584,6 @@ LUTHR_LUA_API luthr_lua_unsigned luthr_lua_unsigned_make(unsigned int high,
                                                        unsigned int low);
 /* Returns a static build-identification string; do not free it. */
 LUTHR_LUA_API const char *luthr_lua_ident(void);
-/* Formats a string and pushes it on the Lua stack. */
-LUTHR_LUA_API const char *luthr_lua_pushfstring(luthr_lua_state *state,
-                                              const char *format, ...);
-/* Controls Lua garbage collection; option-specific arguments follow Lua 5.5. */
-LUTHR_LUA_API int luthr_lua_gc(luthr_lua_state *state, int option, ...);
-/* Raises a formatted Lua error; does not return normally. */
-LUTHR_LUA_API int luthr_lua_l_error(luthr_lua_state *state,
-                                  const char *format, ...);
 
 __LUTHR_LUA_PROTOTYPES__
 
@@ -893,7 +784,7 @@ luthr_lua_l_integer_shift_right(luthr_lua_integer value, unsigned int count)
 """
 
 
-def source(items: Sequence[Tuple[str, str, str]]) -> str:
+def source(items: Sequence[Declaration]) -> str:
     return """/* Generated by tools/generate_lua_c89_facade.py; do not edit. */
 #include <limits.h>
 #include <stdint.h>
@@ -1018,7 +909,7 @@ def main() -> int:
     facade = header(items)
     write_generated_text(args.header, facade, encoding="utf-8")
     write_generated_text(args.source, source(items), encoding="utf-8")
-    symbols = {item[1] for item in items}
+    symbols = {item.name for item in items}
     symbols.add("lua_ident")
     # The shipped interpreter links to the VM's private CLI interface.
     symbols.update((

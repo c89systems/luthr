@@ -6,7 +6,19 @@
 caps, module registration, warnings and default invocation policy.
 `luthr_lua_runtime_state()` borrows its state for the full C89 Lua API in
 `<luthr/lua.h>` or the scheduler API in `<luthr/tasks.h>`. Native bindings use
-the ordinary Lua headers.
+the ordinary Lua headers. The two interfaces share a state. A C++ binding
+can include `<lua.hpp>` for the Lua declarations with C linkage.
+
+The C89 interface represents a Lua integer as high and low 32-bit words.
+Use `luthr_lua_integer_make(high, low)` to construct it. For example, the
+`%I` conversion in `luthr_lua_pushfstring` expects a `luthr_lua_integer` by
+value. The same conversion in `lua_pushfstring` expects a `lua_Integer`.
+Pass the type required by the entry point even when both occupy eight bytes.
+
+Clangd shows the stack effects and ownership rules on function declarations.
+For a convenience macro, follow the expansion to the function it calls.
+For example, `lua_pcall` calls `lua_pcallk` with no continuation. Its C89
+counterpart `luthr_lua_pcall` calls `luthr_lua_pcallk` the same way.
 
 ### A synchronous C89 host
 
@@ -112,6 +124,12 @@ sets it through the SDK.
 configured ceiling. Excess workers retire at idle boundaries, retaining
 stack affinity for active native frames and pins. The scheduler reports an
 allocation error if shared capacity or the OS prevents worker creation.
+
+`luthr_lua_scheduler_snapshot()` samples activity while the scheduler runs.
+`running` counts occupied Lua slots. `native_active` counts native permits,
+including cached grants, and `callbacks_active` includes admitted providers
+outside Lua. These counters can change between reads. To determine whether
+a particular task has completed, poll its handle.
 
 ## Task completion and event loops
 
