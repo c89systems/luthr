@@ -556,10 +556,17 @@ stays outside that count and pins the page until the owner takes the notice.
 The public allocator accounts for the backing storage, including pooled
 pages.
 
-On a partially live page, a sweep worker returns dead pooled table
-headers in the same batch as other reclaimed slots. It frees separate
-pooled buffers before publishing the list. Tables whose buffers require
-the host allocator still go through deferred reclamation.
+A sweep worker checks whether a dead table still holds its array and hash
+in the original allocation. This includes the first array cell reserved
+elsewhere on the page for a bare table. If either part has moved, the
+worker accounts for the original allocation and checks the current buffers
+separately. It can free pooled buffers directly. Buffers that require the
+host allocator go through deferred reclamation.
+
+The worker can release a full, unowned page after checking every slot.
+On a partially live page it batches dead table headers with other reclaimed
+slots. For userdata it counts the payload and the header for the actual
+number of user values, including zero.
 
 The main thread owns a page directory. Other coroutines use the current
 execution slot's cache or borrow the VM's host cache when available. They

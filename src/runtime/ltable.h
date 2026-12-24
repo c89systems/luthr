@@ -1263,7 +1263,22 @@ LUAI_FUNC int luaH_unref (lua_State *L, Table *t, int ref);
 LUAI_FUNC lu_mem luaH_size (const Table *owner, const Table *layout);
 /* A dead table and its buffers can be freed by a sweep worker if all are
 ** pooled. Returning those blocks cannot enter the host allocator. */
-LUAI_FUNC size_t luaH_pooledsize (Table *t);
+LUAI_FUNC size_t luaH_pooledparts (Table *t);
+
+/* Use the header charge only when both images still belong to its slot.
+** A bare table's first array cell lives in the page's side storage. */
+l_sinline size_t luaH_pooledsize (Table *t) {
+  uintptr_t start = cast(uintptr_t, t + 1);
+  size_t bytes = luaH_inlinebytes(t);
+  if (t->node != &luaH_dummynode && cast(uintptr_t, t->node) - start >= bytes)
+    return luaH_pooledparts(t);
+  if (t->arraydata != 0 && t->arraydata - start >= bytes &&
+      (bytes != LUA_TABLE_FIRST_BYTES ||
+       t->arraydata != cast(uintptr_t, luaH_firstarray(t))))
+    return luaH_pooledparts(t);
+  lua_assert(luaH_pooledparts(t) == sizeof(*t) + bytes);
+  return sizeof(*t) + bytes;
+}
 LUAI_FUNC void luaH_freeparts (lua_State *L, Table *t, int private);
 LUAI_FUNC void luaH_free (lua_State *L, Table *t);
 LUAI_FUNC void luaH_retire (lua_State *L, Table *t);

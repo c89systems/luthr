@@ -33,6 +33,52 @@ static int answer(lua_State *L) {
   return 1;
 }
 
+static size_t collected_bytes(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  size_t kb = (size_t)lua_gc(L, LUA_GCCOUNT);
+  return kb * 1024 + (size_t)lua_gc(L, LUA_GCCOUNTB);
+}
+
+/* Collect whole pages and pages with a retained neighbor. Mix page-side
+ * arrays with inline hashes, displaced buffers and variable user values. */
+static void check_sweep_charges(lua_State *L) {
+  char text[128] = {0};
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 47);
+  lua_rawseti(L, -2, 1);
+  size_t before = collected_bytes(L);
+  for (int pass = 0; pass < 2; pass++) {
+    lua_gc(L, LUA_GCSTOP);
+    for (int i = 0; i < 2048; i++) {
+      int values = i % 3;
+      lua_createtable(L, 1, i % 4);
+      lua_newuserdatauv(L, 24 + i % 7, values);
+      if (values) {
+        lua_pushvalue(L, -2);
+        require(lua_setiuservalue(L, -2, values));
+      }
+      lua_rawseti(L, -2, 1);
+      if (i % 4) {
+        lua_pushlstring(L, text, sizeof(text) - i % 11);
+        lua_rawseti(L, -2, -1);
+      }
+      if (i % 5 == 0) {
+        for (int j = 2; j <= 16; j++) {
+          lua_pushinteger(L, j);
+          lua_rawseti(L, -2, j);
+        }
+      }
+      lua_pop(L, 1);
+    }
+    lua_gc(L, LUA_GCRESTART);
+    require(collected_bytes(L) == before);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 47);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+}
+
 static void small_table(lua_State *L, lua_State *other, int from_lua) {
   const Table *table;
   unsigned i;
@@ -561,6 +607,8 @@ int main(int argc, char **argv) {
     else {
       require(strcmp(argv[1], "table_lua") == 0 ||
               strcmp(argv[1], "table_api") == 0);
+      if (strcmp(argv[1], "table_api") == 0)
+        check_sweep_charges(L);
       small_table(L, other, strcmp(argv[1], "table_lua") == 0);
     }
     lua_close(L);

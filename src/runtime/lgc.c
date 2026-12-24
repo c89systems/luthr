@@ -107,9 +107,9 @@ static int checkmajorminor (lua_State *L, global_State *g);
 */
 
 
-/*
-** one after last element in a hash array
-*/
+l_sinline l_mem userdatasize (const Udata *u) {
+  return cast(l_mem, sizeudata(u->nuvalue, u->len));
+}
 
 l_mem luaC_objsize (GCObject *o) {
   lu_mem res;
@@ -128,11 +128,7 @@ l_mem luaC_objsize (GCObject *o) {
       res = sizeCclosure(cl->nupvalues);
       break;
     }
-    case LUA_VUSERDATA: {
-      Udata *u = gco2u(o);
-      res = sizeudata(u->nuvalue, u->len);
-      break;
-    }
+    case LUA_VUSERDATA: return userdatasize(gco2u(o));
     case LUA_VPROTO: {
       res = luaF_protosize(gco2p(o));
       break;
@@ -2956,11 +2952,18 @@ static void sweepslot (lua_State *L, LuaSweepWork *work, LuaAllocBlock *block,
   }
 }
 
+l_sinline l_mem leafsize (GCObject *o) {
+  lua_assert(!tofinalize(o));
+  if (o->tt == LUA_VUSERDATA) return userdatasize(gco2u(o));
+  lua_assert(o->tt == LUA_VLNGSTR && gco2ts(o)->shrlen >= LSTRREG);
+  return luaS_size(gco2ts(o));
+}
+
 /* A full, unowned page of dead objects can be discarded in one operation.
 ** Validate every slot and backing buffer before releasing any of them.
 ** Any backing requiring the host allocator uses ordinary deferred sweep. */
-static int release_dead_page (lua_State *L, LuaSweepWork *work,
-                              size_t stride, uintptr_t birth) {
+static __attribute__((noinline)) int release_dead_page (
+    lua_State *L, LuaSweepWork *work, size_t stride, uintptr_t birth) {
   global_State *g = G(L);
   LuaAllocPage *page = work->page;
   l_mem bytes = 0, headers = 0;
@@ -2983,10 +2986,7 @@ static int release_dead_page (lua_State *L, LuaSweepWork *work,
       headers += cast(l_mem, sizeof(*table) + luaH_inlinebytes(table));
     }
     else {
-      lua_assert(!tofinalize(object));
-      lua_assert(object->tt == LUA_VUSERDATA ||
-                 (object->tt == LUA_VLNGSTR && gco2ts(object)->shrlen >= LSTRREG));
-      size = cast_sizet(luaC_objsize(object));
+      size = cast_sizet(leafsize(object));
       headers += cast(l_mem, size);
     }
     bytes += cast(l_mem, size);
@@ -3102,9 +3102,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
   }
   else if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
            isdead(G(L), object)) {
-    lua_assert(!tofinalize(object));
-    lua_assert(object->tt != LUA_VLNGSTR || gco2ts(object)->shrlen >= LSTRREG);
-    appendswept(returned, work->page, block, luaC_objsize(object));
+    appendswept(returned, work->page, block, leafsize(object));
   }
   else sweepslot(L, work, block, header);
   return 1;

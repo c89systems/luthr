@@ -2535,7 +2535,7 @@ l_mem luaH_arrayslots (const Table *table) {
 
 /* Every external part at most this size comes from a pool. A sweep batch
 ** never enters the host allocator while a collector could wait on it. */
-size_t luaH_pooledsize (Table *t) {
+size_t luaH_pooledparts (Table *t) {
   size_t size = sizeof(*t) + luaH_inlinebytes(t);
   if (luaH_recordbacking(t->arraydata) != NULL)
     return size + sizeof(LuaRecordStorage);
