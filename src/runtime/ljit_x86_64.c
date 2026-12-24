@@ -502,10 +502,8 @@ static void storecapture (Emitter *e, unsigned a) {
 static CODEGEN void readupval (Emitter *e, unsigned a, unsigned b) {
   unsigned guards = e->nexits;
   unsigned char *done;
-  emit(e, 0x49, 0x83, 0xbc, 0x24);  /* cmp qword [frame + detached], 0 */
-  word(e, offsetof(LuaLoopFrame, detached));
-  emit(e, 0);
-  exitif(e, NOT_EQUAL);
+  /* After a native call the renewed stack claim protects this same
+  ** nonblocking read. Reload the binding even if the closure is unchanged. */
   emit(e, 0x49, 0x8b, 0x84, 0x24);  /* mov rax, [frame + closure] */
   word(e, offsetof(LuaLoopFrame, closure));
   emit(e, 0x48, 0x8b, 0x80);        /* mov rax, [rax + upval] */

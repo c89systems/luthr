@@ -1372,6 +1372,14 @@ version change sends the lookup through the checked reader.
 The executor discards all hints on exit, including a return to the VM
 for a scheduler poll. No hint retains a Lua value across lookups.
 
+After a C callback, a compiled x86-64 loop reacquires a stack claim
+before reading another capture. It reloads the current binding because
+the callback can join the upvalue to a different cell or move the stack.
+The generated code reads private slots directly and validates shared
+values before writing the destination. If a shared read still conflicts
+after a nonblocking retry, the VM resumes at the read without repeating
+the callback.
+
 For shared reads the ARM emitters use the same validated table and
 capture readers as the portable executor. AArch64 uses signed division
 with a floor correction. ARMhf uses register pairs for 64-bit arithmetic

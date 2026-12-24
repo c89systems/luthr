@@ -217,6 +217,39 @@ static int sequence_step(lua_State *L) {
   return 1;
 }
 
+static int rebind_callback(lua_State *L) {
+  lua_Integer i = luaL_checkinteger(L, 1);
+  require(i <= 300);
+  if (i == 300) {
+    lua_Debug caller;
+    require(lua_getstack(L, 1, &caller) && lua_getinfo(L, "f", &caller));
+    lua_upvaluejoin(L, -1, 1, 2, 1);
+    require(lua_checkstack(L, 2048));
+  }
+  lua_pushinteger(L, i);
+  return 1;
+}
+
+/* Switch the running loop's first capture to another cell from inside C.
+ * The current call returns i, and the next call must return i + 1.
+ * Run once with the enclosing frame live and once after it returns. */
+static void check_callback_binding(lua_State *L) {
+  require(luaL_loadstring(
+              L, "local function make(first,second,open) "
+                 "local function donor() return second end "
+                 "local function run() local n=0 "
+                 "for i=1,600 do n=n+first(i,donor) end "
+                 "return n end "
+                 "if open then return (run()) end return run end "
+                 "local a,b=... return make(a,b,true),make(a,b,false)()") ==
+          LUA_OK);
+  lua_pushcfunction(L, rebind_callback);
+  lua_pushcfunction(L, sequence_step);
+  require(lua_pcall(L, 2, 2, 0) == LUA_OK);
+  require(lua_tointeger(L, -2) == 180600 && lua_tointeger(L, -1) == 180600);
+  lua_pop(L, 2);
+}
+
 static void check_call_sequence(lua_State *L) {
   luaL_Buffer source;
   luaL_buffinit(L, &source);
@@ -329,6 +362,7 @@ static void check_index_append(lua_State *L, lua_CFunction method) {
 }
 
 static void check_calls(lua_State *L) {
+  check_callback_binding(L);
   check_index_append(L, copy_key);
   check_index_append(L, read_payload);
   /* The move retains its original literal when the source becomes dynamic. */
