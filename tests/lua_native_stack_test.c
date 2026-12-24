@@ -18,6 +18,11 @@ struct stack_case {
   const char *program;
 };
 
+static const char protected_overflow[] =
+    "local function f() local ok,v=pcall(f); "
+    "return ok and v or tostring(v) end; "
+    "assert(f():find('stack overflow',1,true))";
+
 static const struct stack_case cases[] = {
     {"loadfile", ""},
     {"branches",
@@ -29,9 +34,7 @@ static const struct stack_case cases[] = {
      "assert(sum(1000,0)==0 and sum(1000,1001)==499500) "
      "local s=0; for i=1,600 do if i<300 then s=s+i else s=s-1 end end "
      "assert(s==44549)"},
-    {"pcall", "local function f() local ok,v=pcall(f); "
-              "return ok and v or tostring(v) end; "
-              "assert(f():find('stack overflow',1,true))"},
+    {"pcall", protected_overflow},
     {"xpcall", "local handlers=0; local function handler(e) "
                "handlers=handlers+1; return debug.traceback(e) end; "
                "local function f() local ok,v=xpcall(f,handler); "
@@ -201,13 +204,17 @@ static int check_yield_entry(lua_State *root) {
   return failed;
 }
 
+static int self_close_called;
+
 static int native_self_close(lua_State *state) {
+  self_close_called = 1;
   return lua_closethread(state, state);
 }
 
 static int check_self_close(lua_State *root) {
   lua_State *child;
   int results, status;
+  self_close_called = 0;
   lua_pushcfunction(root, native_self_close);
   lua_setglobal(root, "native_self_close");
   child = lua_newthread(root);
@@ -217,9 +224,10 @@ static int check_self_close(lua_State *root) {
   if (status == LUA_OK)
     status = lua_resume(child, root, 0, &results);
   lua_pop(root, 1);
-  if (status != LUA_OK)
+  if (status != LUA_OK || !self_close_called)
     return 1;
-  return luaL_dostring(root, cases[0].program) != LUA_OK;
+  /* The same worker must still catch a fresh overflow on the parent. */
+  return luaL_dostring(root, protected_overflow) != LUA_OK;
 }
 
 static int native_recurse(lua_State *state) {

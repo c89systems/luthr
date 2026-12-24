@@ -143,14 +143,17 @@ Debug also enables internal invariants and C API assertions.
 On these configurations, the smoke and unit suites check the default and
 nested workers, a 256 KiB explicit request and a scheduler worker. With both
 static and shared linkage, workers parse a Lua source file, exercise hot
-branches and recover from stack overflow. Installed C and C++ hosts run
+branches and recover from stack overflow. The recovery tests also run with
+32 KiB of stack already in use by the caller. When a coroutine closes
+itself from its overflow handler, the parent must still catch another
+overflow on the same worker. Installed C and C++ hosts run
 the C89 facade and Lua API checks on both the main thread and a default
 worker. Each host opens and closes its own VM under a 4 MiB heap limit,
 recovers from allocation and instruction limits, and resumes yielding
 coroutines across collection.
 
-Each process checks that the default stack size attribute is exactly
-128 KiB. On musl the live stack can include less than one
+The stack tests and installed hosts check that the default stack size
+attribute is exactly 128 KiB. On musl the live stack can include less than one
 extra page because libc rounds the mapping containing the stack and thread-local
 storage. Native tests also check that accessing the guard faults and that an
 executed child has the same default. QEMU user mode checks guard sizes because
