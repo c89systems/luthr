@@ -1576,20 +1576,70 @@ static FIELD_SEQUENCE lu_byte localfield (Table *table, TString *key,
 static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
                      StkId func);
 
+typedef struct InitialFields {
+  NativeStackContext *context;
+  int results;  /* nonnegative while returning with a storage ticket */
+} InitialFields;
+
+/* Check the same host lease and outstanding work at entry and again
+** after arbitrary C code. The gate owner can be a waiting borrower. */
+static FIELD_SEQUENCE int hostfields (lua_State *L, NativeStackContext *context) {
+  return L->host_cache && !luaTK_hasstops(L) && !L->policy &&
+    !L->state_poll && !L->task_owner && !L->object_scopes && !L->world_depth &&
+    !L->resume_with_parent && !L->storage_retired && !luaC_retired(L) &&
+    !L->reclaim_pages && !L->reclaim_credit && !L->stack_peer &&
+    !luaC_barriernotice(G(L)) &&
+    __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) != context;
+}
+
 /* An open method result can supply the trailing arguments to a read.
 ** Resolve the callee on the current stack, after any native reentry. */
 static FIELD_SEQUENCE unsigned aftermethod (lua_State *L, CallInfo *ci,
-                                             const Instruction *entry) {
+    const Instruction *entry, int *resumed) {
   Instruction tail = entry[3];
   if (GETARG_C(entry[2]) == 0 && GET_OPCODE(tail) == OP_TAILCALL &&
       GETARG_B(tail) == 0 && GETARG_C(tail) == 0 && !TESTARG_k(tail) &&
       GETARG_A(tail) < GETARG_A(entry[2]) && !ci->u.l.captures) {
     StkId callee = ci->func.p + 1 + GETARG_A(tail);
     if (ttisLclosure(s2v(callee)) &&
-        readcall(L, 0, get_nresults(ci->callstatus), NULL, callee))
+        readcall(L, 0, get_nresults(ci->callstatus), resumed, callee))
       return LUA_FIELD_RETURN;
   }
   return 3;
+}
+
+/* A host with no managed execution can commit an open call and its
+** trailing read under one storage ticket. Recheck the live C frame after
+** native reentry. A read miss resumes at the consumer, never the call. */
+static FIELD_SEQUENCE unsigned finishinitial (LuaLoopFrame *frame,
+                                              InitialFields *initial) {
+  lua_State *L = frame->thread;
+  CallInfo *ci = frame->call;
+  NativeStackContext *context = initial->context;
+  if (context->execution || context->api_region || luaX_contextpolicy(context) ||
+      !luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                              LUA_WORLD_ARM_TRACE)) return 0;
+  CallInfo *call = L->ci;
+  int mask = gethookmask(L);
+  if (call != ci->next || call->previous != ci || call->callstatus != CIST_C ||
+      ci->previous != &L->base_ci || ci->callstatus != CIST_FRESH ||
+      L->status != LUA_OK || L->native_depth != 1 || !L->resume_active ||
+      L->task_finalizable || L->task_nursery_pending || L->openupval ||
+      L->tbclist.p != L->stack.p || (mask & ~LUA_MASKCOUNT) ||
+      luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) ||
+      !hostfields(L, context)) {
+    luaX_leavesharedread(L);
+    return 0;
+  }
+  api_checknelems(L, 1);
+  luaX_invalidatearguments(&L->stack_gate);
+  if (mask) L->oldpc = pcRel(ci->u.l.savedpc, ci_func(ci)->p);
+  moveresults(L, call->func.p, 1, 1 + 1);
+  L->ci = ci;
+  unsigned resume = aftermethod(L, ci, frame->entry, &initial->results);
+  if (resume == LUA_FIELD_RETURN) L->native_depth = 0;
+  else luaD_finishloopstack(frame, resume);
+  return resume;
 }
 
 /* Keep the slot available between an __index callback and a method on
@@ -1597,10 +1647,10 @@ static FIELD_SEQUENCE unsigned aftermethod (lua_State *L, CallInfo *ci,
 ** ticket. Every side exit restores managed admission and names the first
 ** unfinished instruction, including a miss before either call. */
 static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
-    const Instruction *entry, int mask, NativeStackContext *initial) {
+    const Instruction *entry, int mask, InitialFields *initial) {
   LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
                          .closure = ci_func(ci), .entry = entry, .bounded = 1,
-                         .detached = initial };
+                         .detached = initial ? initial->context : NULL };
   StkId func = ci->top.p;
   const TValue *receiver = s2v(frame.base + GETARG_B(entry[0]));
   const TValue *k = frame.closure->p->k;
@@ -1662,16 +1712,21 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   ci->u.l.rootpc = entry + 2;
   ci->u.l.savedpc = entry + 3;
   L->top.p = func + 2;
-  /* Both forms of native entry have the same return protocol. */
+  int host = initial && frame.detached;
   if (frame.detached)
     publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
   else frame.detached = luaW_trynativeframe(L, func, GETARG_C(entry[2]));
   if (frame.detached) {
     n = (*fvalue(&method))(L);
+    if (host && n == 1 && GETARG_C(entry[2]) == 0 &&
+        GET_OPCODE(entry[3]) == OP_TAILCALL && GETARG_B(entry[3]) == 0) {
+      unsigned resume = finishinitial(&frame, initial);
+      if (resume) return resume;
+    }
     finishloopnative(&frame, frame.detached, entry + 2, 0, n);
   }
   else luaD_precallC(L, func, GETARG_C(entry[2]), fvalue(&method), 0);
-  return aftermethod(L, ci, entry);
+  return aftermethod(L, ci, entry, NULL);
  miss:
   if (initial) luaD_finishloopstack(&frame, 0);
   return 0;
@@ -1688,7 +1743,7 @@ unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
 /* The new frame owns its registers. A failed field probe can keep the
 ** completed capture loads and retry the field through ordinary dispatch. */
 static FIELD_SEQUENCE int startfields (lua_State *L, CallInfo *ci,
-                                       NativeStackContext *initial) {
+                                       InitialFields *initial) {
   LClosure *cl = ci_func(ci);
   Proto *p = cl->p;
   unsigned count = p->field_entry;
@@ -1696,7 +1751,7 @@ static FIELD_SEQUENCE int startfields (lua_State *L, CallInfo *ci,
   unsigned resume;
   int mask;
   if (!count || L->poll_remaining <= count ||
-      (initial && luaD_nativeposition() <= initial->limit) ||
+      (initial && luaD_nativeposition() <= initial->context->limit) ||
       cl->nupvalues != p->sizeupvalues || luaTK_hasstops(L) ||
       L->policy || L->state_poll || luaC_tracing(L)) goto ordinary;
   mask = gethookmask(L);
@@ -1726,8 +1781,8 @@ static FIELD_SEQUENCE int startfields (lua_State *L, CallInfo *ci,
     }
   }
   if (initial) {
-    /* No Lua slot or gate to withdraw. The ordinary detached epilogue
-    ** will join the gate, including on an exit before the first call. */
+    /* No Lua slot or gate to withdraw. A side exit joins the gate,
+    ** including an exit before the first call. */
     L->native_depth = 1;
     L->private_spawn = 0;
     if (L->allocation_debt.pending) luaM_flushdebt(L);
@@ -2811,7 +2866,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   cl = clLvalue(s2v(func));
   p = cl->p;
   ticks = p->read_ticks;
-  if (ticks == 0 && resumed && p->field_entry) return LUA_READ_FIELDS;
+  if (ticks == 0 && !frame && resumed && p->field_entry) return LUA_READ_FIELDS;
   if (ticks == 0)
     return frame == NULL && resumed == NULL && !p->scalar_ticks
       ? LUA_READ_MANAGED : 0;
@@ -2886,8 +2941,12 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     L->ci = frame->previous;
     if (mask)
       L->oldpc = isLua(L->ci) ? pcRel(L->ci->u.l.savedpc, ci_func(L->ci)->p) : 0;
-    checkreturn(L);
-    return 1;
+    /* Only the managed caller can have a task stop or a policy to
+    ** deliver. The host still owns its ticket and publishes results below. */
+    if (resumed == NULL) {
+      checkreturn(L);
+      return 1;
+    }
   }
   if (resumed != NULL) {
     L->nCcalls = 1;
@@ -2911,7 +2970,7 @@ int luaD_tryreadframe (lua_State *L, CallInfo *ci) {
 #if defined(LUA_DEFAULT_USERSTATERESUME)
 static FIELD_SEQUENCE void runinitial (lua_State *L, void *ud) {
   CallInfo *ci = L->ci;
-  if (!startfields(L, ci, cast(NativeStackContext *, ud))) {
+  if (!startfields(L, ci, cast(InitialFields *, ud))) {
     luaD_checknativestack(L);
     luaV_execute(L, ci);
   }
@@ -2926,14 +2985,10 @@ static FIELD_SEQUENCE int initialfields (lua_State *L,
   StkId func = L->top.p - (nargs + 1);
   LClosure *cl = clLvalue(s2v(func));
   Proto *p = cl->p;
-  if (!L->host_cache || L->base_ci.next != NULL ||
+  if (L->base_ci.next != NULL ||
       nargs != p->numparams ||
       L->stack_last.p - (func + 1) <= p->maxstacksize + LUA_MINSTACK + 3 ||
-      luaTK_hasstops(L) || L->policy || L->state_poll || L->task_owner ||
-      L->object_scopes || L->world_depth || L->resume_with_parent ||
-      L->storage_retired || luaC_retired(L) || L->reclaim_pages ||
-      L->reclaim_credit || L->stack_peer || luaC_barriernotice(G(L)) ||
-      __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context)
+      !hostfields(L, context))
     return 0;
   api_checkpop(L, nargs + 1);
   luaE_prepareframes(L);
@@ -3004,7 +3059,18 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
     int result = luaD_tryreadcall(L, context, nargs, LUA_MULTRET, nresults);
     if (result > 0) return LUA_OK;
     if (result == LUA_READ_FIELDS) {
-      TStatus status = runprotected(L, runinitial, context, context);
+      InitialFields initial = { context, -1 };
+      TStatus status = runprotected(L, runinitial, &initial, context);
+      /* Keep the ticket until the protected receiver has been removed.
+      ** Errors, yields and side exits already hold the ordinary gate. */
+      if (initial.results >= 0) {
+        lua_assert(status == LUA_OK && L->ci == &L->base_ci);
+        *nresults = initial.results;
+        L->resume_active = 0;
+        luaM_publishdebt(L);
+        luaX_leavesharedread(L);
+        return LUA_OK;
+      }
       return closeresume(L, endresume(L, status, nresults), nresults);
     }
   }

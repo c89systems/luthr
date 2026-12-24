@@ -1023,8 +1023,8 @@ miss it can publish a native `__index` frame directly under the ticket.
 The VM releases its ticket before calling C.
 Another thread can borrow the stack while the callback blocks. A
 contended upvalue read, a pending hook or another failed guard returns
-to managed execution at the first unfinished instruction. The normal
-resume boundary handles results, yields and errors.
+to managed execution at the first unfinished instruction. Yields and
+errors use the normal resume boundary.
 
 If the field is absent and `__index` is a light C function, a managed
 caller can withdraw once for both calls. On withdrawal the VM recognizes
@@ -1059,6 +1059,14 @@ On success the reader writes the results into the original frame's
 return slots. On a miss the VM executes the tail call with the original
 arguments, without repeating the method. Calls that need to close
 upvalues or adjust a vararg frame use ordinary dispatch.
+
+On a fresh host resume through a native `__index`, the VM can finish
+the method and tail read under one new storage ticket. It requires a
+single method result and rechecks the live frames, hook mask, host cache
+lease and pending runtime work after the method returns. A successful
+read publishes the host results and keeps the ticket until the protected
+error handler has been removed. If the read fails after the VM moves the
+method result, managed execution resumes at the tail call.
 
 ### Native backends
 

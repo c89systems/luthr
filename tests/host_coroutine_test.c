@@ -442,6 +442,7 @@ enum field_action {
   ONE_RESULT,
   MOVE_RESULT,
   BORROW_RESULT,
+  HOOK_RESULT,
   CLOSE_RESULT
 };
 static enum field_action action;
@@ -502,7 +503,7 @@ static int native_method(lua_State *L) {
   }
   if (action == FAIL_METHOD)
     return luaL_error(L, "failed method");
-  if (action == HOOK_IN_METHOD)
+  if (action == HOOK_IN_METHOD || action == HOOK_RESULT)
     lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
   if (action == GROW_STACK || action == MOVE_RESULT) {
     require(lua_checkstack(L, 4096));
@@ -608,7 +609,8 @@ static unsigned run_field_case(lua_State *L, int ref, int interval, int full,
     require(status == LUA_OK && n == 2);
     require(lua_tointeger(co, 1) == 31 && lua_tointeger(co, 2) == 47);
   }
-  if (action == INSTALL_HOOK || action == HOOK_IN_METHOD)
+  if (action == INSTALL_HOOK || action == HOOK_IN_METHOD ||
+      action == HOOK_RESULT)
     require(returned >= 2);
   lua_sethook(co, NULL, 0, 0);
   lua_pop(L, 1);
@@ -667,17 +669,26 @@ static void check_field_calls(lua_State *L) {
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
   }
-  /* Feed a single native result to a fixed-arity tail read and a vararg
-   * consumer that verifies the exact result count. Exercise both field
-   * paths after stack relocation, borrowing and closing a slot. */
+  /* The tail consumer can be a guarded read, a vararg function, or
+   * another field sequence. A miss must pass the native result exactly
+   * once, even when the consumer could itself start a fresh resume. */
   require(luaL_dostring(
-              L, "local function read(x) return x, 47 end\n"
+              L, "local function pair(x) return x, 47 end\n"
+                 "local items = {[31]=31, second=47}\n"
+                 "local function read(x) return items[x], items.second end\n"
+                 "local obj = {child={read=function() return 47 end}}\n"
+                 "local function nested(x)\n"
+                 " local t = obj\n"
+                 " local other = t.child:read()\n"
+                 " return x, other end\n"
                  "local function take(...)\n"
                  " assert(select('#', ...) == 1)\n"
                  " return ..., 47 end\n"
                  "return function(x) return read(x.child:read()) end,\n"
+                 "function(x) return pair(x.child:read()) end,\n"
+                 "function(x) return nested(x.child:read()) end,\n"
                  "function(x) return take(x.child:read()) end") == LUA_OK);
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 4; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     for (int present = 0; present < 2; ++present) {
       for (action = ONE_RESULT; action <= CLOSE_RESULT; ++action) {
