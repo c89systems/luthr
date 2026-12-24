@@ -1122,6 +1122,13 @@ private table. If the field is present, the VM keeps the result on the
 Lua stack. Method lookup runs under managed admission or the host's
 storage ticket. A light C method can reuse the reserved C frame.
 
+The stack's string cache can suggest a slot for each of the two `__index`
+lookups and the forwarded method. The hint stores a hash and slot number.
+It can come from an earlier borrower or a different table. On a flat table
+with unsplit values, the VM checks the slot bounds and interned key, reads
+the current value and validates the layout. A miss uses the ordinary bounded
+probe. Replacing a method in place takes effect on the next lookup.
+
 On the first resume of a coroutine, the VM can enter this sequence
 directly after setting up the Lua frame. A host that reuses a coroutine
 through `lua_call` or `lua_pcall` can enter the same sequence from the base

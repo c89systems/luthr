@@ -1563,12 +1563,36 @@ l_sinline __attribute__((always_inline)) int callloopnative (
 #define FIELD_SEQUENCE
 #endif
 
-/* The same bounded lookup serves __index and forwarded methods. Keep
-** the common shared flat image close to the sequence and let the general
-** probe handle other layouts. */
-static FIELD_SEQUENCE int fieldprobe (global_State *g, Table *table,
-                                       TString *key, TValue *out) {
-  return luaH_scanfield(table, key, out, 0) || luaH_probeshort(g, table, key, out);
+/* The three lookups share the stack's named-field hints with C API reads.
+** A hint can come from an unrelated table or a previous cache borrower.
+** Retain no pointer across calls and validate the live key, payload and
+** layout even when the predicted slot is still occupied. */
+enum { FIELD_INDEX, METHOD_INDEX, METHOD_NAME };
+_Static_assert(METHOD_NAME < (int)LUA_FIELD_HINTS, "field hint capacity");
+
+static FIELD_SEQUENCE int refreshfield (lua_State *L, Table *table,
+    TString *key, TValue *out, uint64_t *hint) {
+  int result = luaH_probeshort(G(L), table, key, out);
+  if (result > 0 && hint != NULL)
+    *hint = (cast(uint64_t, key->hash) << 32) | cast_uint(result);
+  return result;
+}
+
+static FIELD_SEQUENCE int fieldprobe (lua_State *L, Table *table,
+                                       TString *key, TValue *out, unsigned site) {
+  LuaStringCache *cache = L->strcache;
+  uint64_t *hint = cache ? &cache->field_hints[site] : NULL;
+  if (hint != NULL) {
+    unsigned slot = cast_uint(*hint) - 1;
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    const Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+        !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) &&
+        slot < twoto(nodes->u.lsize) &&
+        luaH_readflatnode(nodes + slot, key, out) &&
+        luaH_samelayout(table, layout)) return 1;
+  }
+  return refreshfield(L, table, key, out, hint);
 }
 
 /* A miss leaves the result untouched, even when it aliases the receiver. */
@@ -1677,7 +1701,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
                             s2v(frame.base + GETARG_A(entry[0]))))) {
     NativeStackContext *context;
     if (!table->metatable ||
-        !fieldprobe(G(L), table->metatable, G(L)->tmname[TM_INDEX], &method) ||
+        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &method, FIELD_INDEX) ||
         !checktag(&method, LUA_VLCF)) goto miss;
     context = loopcallcontext(&frame, func + 3);
     if (context == NULL) goto miss;
@@ -1708,9 +1732,9 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   if (!luaH_privateindex(L, table) || !luaH_smallhash(table->node)) goto finish;
   if (tagisempty(localfield(table, tsvalue(key), &method))) {
     if (!table->metatable ||
-        !fieldprobe(G(L), table->metatable, G(L)->tmname[TM_INDEX], &index) ||
+        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &index, METHOD_INDEX) ||
         !ttistable(&index) ||
-        !fieldprobe(G(L), hvalue(&index), tsvalue(key), &method)) goto finish;
+        !fieldprobe(L, hvalue(&index), tsvalue(key), &method, METHOD_NAME)) goto finish;
   }
   func = frame.base + GETARG_A(entry[1]);
   if (!checktag(&method, LUA_VLCF) || gethookmask(L) != mask ||

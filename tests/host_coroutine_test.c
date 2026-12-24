@@ -956,6 +956,49 @@ static void check_method_replacement(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
+/* Two method names share a receiver and both resolve to light C functions.
+ * A remembered position can still hold a callable for the wrong key. */
+static void check_forwarded_names(lua_State *L) {
+  require(luaL_dostring(L, "return function(x) local a = x.child:left() "
+                           "return a end, function(x) "
+                           "local a = x.child:right() return a end") == LUA_OK);
+  int right = luaL_ref(L, LUA_REGISTRYINDEX);
+  int left = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(luaL_newmetatable(L, "named_parent"));
+  lua_pushcfunction(L, child_index);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+  require(luaL_newmetatable(L, "named_child"));
+  lua_newtable(L);
+  lua_pushcfunction(L, read_first);
+  lua_setfield(L, -2, "left");
+  lua_pushcfunction(L, read_second);
+  lua_setfield(L, -2, "right");
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+
+  lua_State *co = lua_newthread(L);
+  lua_pushstring(co, "warm string cache");
+  lua_pop(co, 1);
+  for (int i = 0; i < 32; ++i) {
+    if (i % 7 == 6)
+      lua_gc(L, LUA_GCCOLLECT);
+    int which = (i / 2) % 2;
+    lua_rawgeti(co, LUA_REGISTRYINDEX, which ? right : left);
+    lua_createtable(co, 1, 0);
+    luaL_setmetatable(co, "named_parent");
+    lua_newtable(co);
+    luaL_setmetatable(co, "named_child");
+    lua_rawseti(co, -2, 1);
+    require(lua_pcall(co, 1, 1, 0) == LUA_OK && lua_gettop(co) == 1);
+    require(lua_tointeger(co, 1) == (which ? 47 : 31));
+    lua_pop(co, 1);
+  }
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, left);
+  luaL_unref(L, LUA_REGISTRYINDEX, right);
+}
+
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_State *co = lua_newthread(L);
   events = 0;
@@ -2402,6 +2445,7 @@ int main(int argc, char **argv) {
   check_stack_growth(L);
   check_field_calls(L);
   check_method_replacement(L);
+  check_forwarded_names(L);
   check_zero_argument_reads(L);
   check_repeated_reads(L);
   check_read_storage(L);
