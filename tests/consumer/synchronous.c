@@ -1,5 +1,5 @@
 /* A host owns stream state. Its synchronous Lua entry can outlive a stream. */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef LUTHR_TEST_WORKER_STACK
+#include "../worker_stack.h"
+#endif
 
 #define check(c)                                                               \
   do {                                                                         \
@@ -125,6 +128,10 @@ static void *run(void *data) {
   struct provider *p = data;
   struct stream first = {.owner = p, .key = 100 + p->id};
   struct stream next = {.owner = p, .key = 200 + p->id};
+#ifdef LUTHR_TEST_WORKER_STACK
+  void *base;
+  check(worker_stack_matches(WORKER_STACK_BYTES, &base));
+#endif
   serve(&first, "publish", NULL);
   rendezvous(p);
   serve(&first, "read", NULL);

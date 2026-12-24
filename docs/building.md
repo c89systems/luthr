@@ -135,12 +135,19 @@ ctest --test-dir build/debug -L '^demo_network$' \
   --parallel 1 --stop-on-failure --output-on-failure --no-tests=error
 ```
 
-GNU Debug test processes use 128 KiB default worker stacks with guards and the
-glibc stack cache disabled. Explicit stack requests and main-thread limits are
-preserved. Native tests verify guard faults. QEMU user mode verifies worker
-sizes and guard attributes, since it can acknowledge lightweight guard requests
-without enforcing them. Musl workers use their libc defaults. Debug enables
-internal invariants and C API assertions.
+Linux musl tests use libc's unchanged 128 KiB worker stack default. Linux
+glibc Debug tests set the same default in test executables and installed SDK
+test consumers, disable the glibc stack cache and preserve main-thread limits.
+Debug also enables internal invariants and C API assertions.
+
+On these configurations, the smoke and unit suites check the default and
+nested workers, a 256 KiB explicit request, a scheduler worker and Lua
+overflow recovery with both static and shared linkage. The default attribute
+must be exactly 128 KiB. On musl the live stack can include less than one
+extra page because libc rounds the mapping containing the stack and thread-local
+storage. Native tests also check that accessing the guard faults and that an
+executed child has the same default. QEMU user mode checks guard sizes because
+it can acknowledge lightweight guard requests without enforcing them.
 
 `make memcheck` runs registered memory checks under Valgrind on native x86_64
 GNU Linux. Valgrind's synthetic main stack on musl does not provide the stack

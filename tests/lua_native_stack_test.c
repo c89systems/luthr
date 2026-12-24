@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef LUTHR_TEST_WORKER_STACK
+#include "worker_stack.h"
+#endif
 
 struct stack_case {
   const char *name;
@@ -379,6 +382,13 @@ with_headroom(struct worker_context *context) {
 
 static void *worker(void *argument) {
   struct worker_context *context = argument;
+#ifdef LUTHR_TEST_WORKER_STACK
+  void *base;
+  if (!worker_stack_matches(WORKER_STACK_BYTES, &base)) {
+    context->failed = 1;
+    return NULL;
+  }
+#endif
   context->failed =
       context->headroom ? with_headroom(context) : run_case(context);
   return NULL;
@@ -404,7 +414,7 @@ static int exercise(const struct stack_case *test) {
   selected_attributes = &attributes;
 #else
   (void)attributes;
-  /* musl and Darwin use unmodified pthread defaults. */
+  /* Use the default worker attributes, including constrained glibc Debug. */
 #endif
   context.migrating_state = luaL_newstate();
   if (context.migrating_state == NULL)

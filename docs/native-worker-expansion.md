@@ -50,7 +50,11 @@ allows one creation in flight. Before starting a worker or waiting for
 publication, the task releases its managed slot and withdraws from VM
 participation. The scheduler and native queue mutexes are released before
 `pthread_create`. The new worker waits until its record is published.
-Contenders then check capacity and routing again.
+Contenders then check capacity and routing again. Workers inherit the
+process's default pthread stack size and guard settings. Luthr does not
+raise the 128 KiB default on musl. The scheduler's separately mapped
+task stacks have their own guard pages. Native bindings must leave room
+for Lua callbacks and error recovery on the stack they run on.
 
 A failed expansion returns its reservation without granting a permit.
 An OS or process-budget failure raises a protected `LUA_ERRMEM` for the
