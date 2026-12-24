@@ -127,6 +127,33 @@ assert(cached.missing==nil)
 cached.third=3
 assert(cached.third==3)
 
+-- Fixed method names are ordinary identifiers in Lua source. Reconstruct
+-- their keys at runtime after looking up all six methods while absent.
+do
+  local __index, __newindex, __gc = 'index', 'newindex', 'gc'
+  local __mode, __len, __eq = 'mode', 'len', 'eq'
+  local methods, redirected, finalized = {}, {}, 0
+  local a,b=setmetatable({},methods),setmetatable({},methods)
+  assert(a.x==nil and #a==0 and a~=b)
+  a.first=1
+  a.weak={}
+  collectgarbage('collect')
+  assert(a.weak~=nil)
+  methods['__'..__index]={x=17}
+  methods['__'..__newindex]=redirected
+  methods['__'..__len]=function() return 23 end
+  methods['__'..__eq]=function() return true end
+  methods['__'..__mode]='v'
+  methods['__'..__gc]=function() finalized=finalized+1 end
+  setmetatable({},methods)
+  collectgarbage('collect')
+  collectgarbage('collect')
+  a.second=2
+  assert(a.first==1 and rawget(a,'second')==nil and redirected.second==2)
+  assert(a.x==17 and #a==23 and a==b)
+  assert(a.weak==nil and finalized==1)
+end
+
 -- Misses insert keys through the allocating path; hits copy whole values.
 do
   for _,base in ipairs({1<<40, -(1<<40), math.mininteger, math.maxinteger-4096}) do

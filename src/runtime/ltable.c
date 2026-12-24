@@ -4035,16 +4035,11 @@ static void __attribute__((noinline)) growpart (
   growth->nodes = NULL;
 }
 
-static void invalidatemethod (lua_State *L, Table *table, TString *name) {
-  if (name->shrlen >= 4 && getstr(name)[0] == '_' && getstr(name)[1] == '_') {
-    unsigned tm;
-    for (tm = 0; tm <= TM_EQ; ++tm)
-      if (name == G(L)->tmname[tm]) {
-        __atomic_fetch_and(&table->flags, cast_byte(~(1u << tm)),
-                           __ATOMIC_RELAXED);
-        break;
-      }
-  }
+l_sinline void invalidatemethod (Table *table, TString *name) {
+  lua_assert(strisinterned(name));
+  if (l_unlikely(name->extra & LUA_METHOD_NAME))
+    __atomic_fetch_and(&table->flags, cast_byte(~(name->extra & maskflags)),
+                       __ATOMIC_RELAXED);
 }
 
 /* Layout ownership excludes every presence-changing write. A scalar writer
@@ -4242,7 +4237,7 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     Node *node = nodefromval(slot);
     tracenodewrite(L, slot, value);
     luaO_storevalue(&node->u.value_, value->value_);
-    if (keyisshrstr(node)) invalidatemethod(L, table, keystrval(node));
+    if (keyisshrstr(node)) invalidatemethod(table, keystrval(node));
     luaC_barrierback(L, obj2gco(table), value);
     return 1;
   }
@@ -4253,7 +4248,7 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
   if (existing) {
     Node *node = nodefromval(slot);
     tracenodewrite(L, slot, value);
-    if (keyisshrstr(node)) invalidatemethod(L, table, keystrval(node));
+    if (keyisshrstr(node)) invalidatemethod(table, keystrval(node));
     setnodevalue(L, node, value);
   }
   else {
@@ -4270,7 +4265,7 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
       growpart(L, table, part, growth, key, value);
     }
     else notehashindex(part, arrayindex);
-    if (ttisshrstring(key)) invalidatemethod(L, table, tsvalue(key));
+    if (ttisshrstring(key)) invalidatemethod(table, tsvalue(key));
     luaC_barrierback(L, obj2gco(table), key);
   }
   luaC_barrierback(L, obj2gco(table), value);
@@ -4877,7 +4872,7 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
           != LUA_RECORD_WIDE ||
         !sharedwideset(L, table, &backing->fields[field], value, raw, retry))
       return 0;
-    invalidatemethod(L, table, name);
+    invalidatemethod(table, name);
     return 1;
   }
   payload = luaH_inlinerecordvalues(table) + field;
@@ -4898,7 +4893,7 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
     if (tagisempty(oldtag) && ttisnil(value)) assigned = 1;
     else if (oldtag == newtag || luaH_beginsplit(table, writer, payload, layout)) {
       luaH_recordstore(L, table, payload, tags, field, oldtag, value);
-      invalidatemethod(L, table, name);
+      invalidatemethod(table, name);
       assigned = 1;
     }
   }
@@ -5384,7 +5379,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     ** key bits and collision chain in place for an existing next cursor. */
     if (keyisshrstr(node)) {
       TString *name = keystrval(node);
-      invalidatemethod(L, table, name);
+      invalidatemethod(table, name);
       if (ttisnil(value)) {
         __atomic_store_n(&node->u.value_.bits, name->hash, __ATOMIC_RELEASE);
         __atomic_store_n(&node->u.key_tt, LUA_TDEADSTR, __ATOMIC_RELEASE);
@@ -5450,7 +5445,7 @@ luaAT_entry(static __attribute__((noinline)), int, sharedset,
     Node *nodes;
     LuaRecordShape keys;
     /* Finalizer registrations serialize or validate against layout changes. */
-    if (name->shrlen == 4 && memcmp(getshrstr(name), "__gc", 4) == 0) return 0;
+    if (name->extra == luaS_methodname(TM_GC)) return 0;
     nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
     keys = luaH_recordshape(nodes);
     if (keys != 0) {
@@ -5474,7 +5469,7 @@ luaAT_entry(static __attribute__((noinline)), int, sharedset,
             !__atomic_compare_exchange_n(&payload->bits, &old, next, 0,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED))
           return 0;
-        invalidatemethod(L, table, name);
+        invalidatemethod(table, name);
         return 1;
       }
       return sharedrecordset(L, table, name, field, value, raw, retry);
@@ -5721,7 +5716,7 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
     /* A new interned key can introduce only the method it names.
     ** Preserve other known absences if this becomes a shared metatable. */
     if (done == PRIVATE_NEW_NAME && !(gettableflags(t) & LUA_TABLE_STRING_RANGES))
-      invalidatemethod(L, t, tsvalue(key));
+      invalidatemethod(t, tsvalue(key));
     else
       settableflags(t, gettableflags(t) &
                        cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
@@ -6211,8 +6206,8 @@ int luaH_setshared (lua_State *L, Table *table, const TValue *key,
 
 /* An interned key can name at most one method. Other string forms can
 ** still be normalized by the store, so invalidate those conservatively. */
-static void invalidatekey (lua_State *L, Table *t, const TValue *key) {
-  if (ttisshrstring(key)) invalidatemethod(L, t, tsvalue(key));
+static void invalidatekey (Table *t, const TValue *key) {
+  if (ttisshrstring(key)) invalidatemethod(t, tsvalue(key));
   else invalidateTMcache(t);
 }
 
@@ -6234,7 +6229,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
   keys = luaH_recordshape(t->node);
   if (keys != 0) {
     if (assignrecord(L, t, keys, key, value, raw)) {
-      invalidatekey(L, t, key);
+      invalidatekey(t, key);
       luaC_barrierback(L, obj2gco(t), value);
       return 1;
     }
@@ -6243,7 +6238,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
       rawfinishset(L, t, key, value, HNOTFOUND);  /* raises the key error */
     materializerecord(L, t);
   }
-  invalidatekey(L, t, key);
+  invalidatekey(t, key);
   part = keypart(t, key);
   if (part != NULL) {
     TValue normalized;
@@ -6281,7 +6276,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
     if (!raw && t->metatable != NULL) return 0;
     rawfinishset(L, t, key, value, hres);
   }
-  invalidatekey(L, t, key);
+  invalidatekey(t, key);
   luaC_barrierback(L, obj2gco(t), value);
   return 1;
 }

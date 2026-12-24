@@ -61,10 +61,12 @@ l_sinline int luaS_samebytes (const char *a, const char *b, size_t len) {
                                  (sizeof(s)/sizeof(char))-1))
 
 
-/*
-** test whether a string is a reserved word
-*/
-#define isreserved(s)	(strisinterned(s) && (s)->extra > 0)
+/* Only fixed short strings have a classification. Keywords store their
+** token offset. Cached metamethod names carry the table flag to clear. */
+enum { LUA_METHOD_NAME = 0x80 };
+#define luaS_methodname(tm) cast_byte(LUA_METHOD_NAME | (1u << (tm)))
+#define isreserved(s) \
+  (strisinterned(s) && (s)->extra != 0 && (s)->extra < LUA_METHOD_NAME)
 
 
 /*

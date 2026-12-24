@@ -675,9 +675,12 @@ check the shared metatable for `__newindex`. The first named metatable
 binding checks for `__gc`. A task with a private heap retains its key and
 value references separately before committing a write.
 
-Tables cache which metamethods are absent. When the managed private
-writer adds a new interned short string key to a flat hash without
-string ranges, it invalidates only the matching method. For example,
+Tables cache the absence of `__index`, `__newindex`, `__gc`, `__mode`,
+`__len` and `__eq`. During VM initialization each of these interned names
+receives the bit for its method. The lexer distinguishes these names from
+reserved words, so they remain valid Lua identifiers. When the managed
+private writer adds an interned short string key to a flat hash without
+string ranges, it clears only the matching absence bit. For example,
 adding `__name` preserves the known absence of `__gc` and `__newindex`.
 The bounded native writer still clears all cached absences. After
 publication, the host fast path for either method can use an absence

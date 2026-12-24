@@ -427,7 +427,7 @@ enum { LSTR_ZEROHASH = 1, LSTR_TASK = 2, LSTR_TASKLIVE = 4,
 */
 typedef struct __attribute__((aligned(8))) TString {
   CommonHeader;
-  lu_byte extra;  /* reserved short string or long-string flags */
+  lu_byte extra;  /* fixed short-string classification or long-string flags */
   ls_byte shrlen;  /* inline length, or a negative layout kind */
   unsigned int hash;
   union {

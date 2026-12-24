@@ -51,8 +51,11 @@ void luaT_init (lua_State *L) {
     "__concat", "__call", "__close"
   };
   int i;
+  _Static_assert((maskflags & LUA_METHOD_NAME) == 0, "metamethod classification");
   for (i=0; i<TM_N; i++) {
     G(L)->tmname[i] = luaS_new(L, luaT_eventname[i]);
+    if (i <= TM_EQ)
+      G(L)->tmname[i]->extra = luaS_methodname(i);
     luaC_fix(L, obj2gco(G(L)->tmname[i]));  /* never collect these names */
   }
   for (i = 0; i < LUA_NUMTYPES; i++) {
