@@ -1,7 +1,7 @@
 #include "bounded.h"
 #include <memory>
 
-int main() {
+static void run_host() {
   budget heap{};
   {
     std::unique_ptr<State, decltype(&api(close))> vm(
@@ -10,3 +10,5 @@ int main() {
   }
   check(heap.live == 0);
 }
+
+int main() { check_hosts(); }

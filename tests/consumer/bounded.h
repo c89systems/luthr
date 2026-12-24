@@ -1,4 +1,10 @@
 /* Compile the same host contract against each installed API. */
+#ifdef LUTHR_TEST_WORKER_STACK
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "../worker_stack.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,8 +47,20 @@ struct budget {
   unsigned rejected;
 };
 
+static void run_host(void);
+
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef LUTHR_TEST_WORKER_STACK
+static void *worker_host(void *unused) {
+  void *base;
+  (void)unused;
+  check(worker_stack_matches(WORKER_STACK_BYTES, &base));
+  run_host();
+  return NULL;
+}
 #endif
 
 static void *bounded_alloc(void *user, void *ptr, size_t old, size_t size) {
@@ -89,6 +107,17 @@ static int read_path(State *L) {
 #ifdef __cplusplus
 }
 #endif
+
+static void check_hosts(void) {
+#ifdef LUTHR_TEST_WORKER_STACK
+  pthread_t worker;
+#endif
+  run_host();
+#ifdef LUTHR_TEST_WORKER_STACK
+  check(!pthread_create(&worker, NULL, worker_host, NULL));
+  check(!pthread_join(worker, NULL));
+#endif
+}
 
 static void exercise(State *L, struct budget *budget) {
   unsigned i;

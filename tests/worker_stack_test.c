@@ -57,7 +57,6 @@ int main(int argc, char **argv) {
   const pthread_attr_t *selected;
   pthread_t worker;
   struct observation result;
-  size_t size;
   int i;
 #ifdef LUTHR_TEST_NATIVE_SELF_EXEC
   int status;
@@ -68,20 +67,6 @@ int main(int argc, char **argv) {
   if (strcmp(argv[1], "defaults") != 0 && strcmp(argv[1], "child") != 0 &&
       strcmp(argv[1], "guard") != 0)
     return 2;
-#ifdef __GLIBC__
-  if (pthread_getattr_default_np(&attributes) != 0)
-#else
-  if (pthread_attr_init(&attributes) != 0)
-#endif
-    return 1;
-  if (pthread_attr_getstacksize(&attributes, &size) != 0 ||
-      pthread_attr_destroy(&attributes) != 0)
-    return 1;
-  if (size != WORKER_STACK_BYTES) {
-    fprintf(stderr, "default worker stack %lu bytes, expected %lu\n",
-            (unsigned long)size, WORKER_STACK_BYTES);
-    return 1;
-  }
   for (i = 0; i < 3; ++i) {
     memset(&result, 0, sizeof(result));
     result.expected = i == 0 ? 2 * WORKER_STACK_BYTES : WORKER_STACK_BYTES;
