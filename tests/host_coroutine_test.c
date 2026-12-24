@@ -789,16 +789,19 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   return events;
 }
 
-/* Reuse the host cache across both compact userdata layouts and the
- * general allocator. The first payload bytes must survive user-value
- * writes, return to the host and a collection. */
+/* Exercise every payload size with zero, one and two user values, both
+ * across a collection and while reusing the host cache. Even an empty
+ * payload must preserve its address and user values. */
 static void check_userdata_layouts(lua_State *L) {
-  for (int i = 0; i < 36; ++i) {
+  static const size_t sizes[] = {0, 1, 13, 2048};
+  const int nsizes = sizeof(sizes) / sizeof(sizes[0]);
+  for (int i = 0; i < 9 * nsizes; ++i) {
     lua_State *co = lua_newthread(L);
     int count = i % 3, results;
-    size_t size = i % 7 == 0 ? 2048 : 13;
+    size_t size = sizes[(i / 3) % nsizes];
     lua_pushcfunction(co, identity);
     unsigned char *data = lua_newuserdatauv(co, size, count);
+    require(data != NULL);
     memset(data, i + 1, size);
     for (int j = 1; j <= count; ++j) {
       require(lua_getiuservalue(co, 2, j) == LUA_TNIL);
@@ -809,7 +812,7 @@ static void check_userdata_layouts(lua_State *L) {
     require(lua_getiuservalue(co, 2, count + 1) == LUA_TNONE);
     lua_pop(co, 1);
     require(lua_resume(co, NULL, 1, &results) == LUA_OK && results == 1);
-    if (i % 5 == 0)
+    if (i < 3 * nsizes)
       lua_gc(L, LUA_GCCOLLECT);
     require(lua_touserdata(co, 1) == data && lua_rawlen(co, 1) == size);
     for (size_t j = 0; j < size; ++j)

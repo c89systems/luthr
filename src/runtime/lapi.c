@@ -2563,9 +2563,9 @@ void lua_warning (lua_State *L, const char *msg, int tocont) {
 
 /* The bounded allocator accepts only zero or one user value. Keep that
 ** bound visible while initializing the object and pushing it on the stack. */
-l_sinline Udata *tryuserdata (lua_State *L, size_t s, unsigned short nuvalue) {
+l_sinline Udata *tryuserdata (lua_State *L, size_t s, int nuvalue) {
   GCObject *object;
-  lua_assert(nuvalue <= 1);
+  lua_assert(cast_uint(nuvalue) <= 1);
   lua_assert(s <= LUA_ALLOC_USERDATA_MAX - udatamemoffset(nuvalue));
   object = L->host_cache
     ? luaC_tryhostobject(L, sizeudata(nuvalue, s), LUA_VUSERDATA)
@@ -2586,7 +2586,7 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                          LUA_WORLD_ARM_TRACE)) {
     u = !isLua(L->ci) && (L->host_cache || allocationbatch(L))
-      ? tryuserdata(L, size, cast(unsigned short, nuvalue)) : NULL;
+      ? tryuserdata(L, size, nuvalue) : NULL;
     if (u != NULL) {
       setuvalue(L, s2v(L->top.p), u);
       api_incr_top(L);
