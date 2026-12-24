@@ -943,6 +943,20 @@ static void *replace_results(void *arg) {
   return NULL;
 }
 
+static void *read_userdata(void *arg) {
+  lua_State *co = arg;
+  require(lua_type(co, -2) == LUA_TSTRING);
+  require(!strcmp(lua_tostring(co, -2), "original"));
+  int *first = lua_touserdata(co, -1);
+  require(first && *first == 41);
+  require(lua_rawgeti(co, 1, 0) == LUA_TUSERDATA);
+  int *second = lua_touserdata(co, -1);
+  require(second && *second == 42 && lua_touserdata(co, -2) == first);
+  require(lua_rawgeti(co, 1, 2) == LUA_TNIL);
+  require(!lua_touserdata(co, -1) && lua_touserdata(co, -2) == second);
+  return NULL;
+}
+
 static void check_results(lua_State *L) {
   require(luaL_dostring(L, "return function(x,y) return x,y end") == LUA_OK);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -982,6 +996,27 @@ static void check_results(lua_State *L) {
     lua_pop(co, 2);
   }
   lua_pop(L, 1);
+  /* A single raw read shifts both return positions, even if a different
+   * host thread consumes them. Exercise an array, a hash and a hole. */
+  co = lua_newthread(L);
+  lua_createtable(co, 2, 1);
+  for (int i = 0; i <= 1; ++i) {
+    *(int *)lua_newuserdatauv(co, sizeof(int), 0) = 42 - i;
+    lua_rawseti(co, 1, i);
+  }
+  lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+  lua_pushinteger(co, -73);
+  lua_pushliteral(co, "original");
+  lua_call(co, 2, 2);
+  require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA);
+  pthread_t reader;
+  require(!pthread_create(&reader, NULL, read_userdata, co));
+  require(!pthread_join(reader, NULL));
+  require(lua_isnil(co, -1) && lua_tointeger(co, 2) == -73);
+  /* Leave the last payload on a never-resumed child for the collector. */
+  require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
   /* Appending a child must retire both top-relative result views. */
   for (int i = 0; i < 32; ++i) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);

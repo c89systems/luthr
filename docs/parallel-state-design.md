@@ -476,8 +476,12 @@ Inside C, a raw integer read of a private table can use a short stack
 claim for an ordinary array slot or a small hash. The claim excludes
 trace arming and marking. If the read pushes full userdata, the gate
 can publish its payload address for a subsequent `lua_touserdata` query.
-The stack holds the actual userdata. The next stack mutation consumes
-the observation. Changing layouts and larger hash searches use managed
+This replaces the observation at `-1` and clears the old one at `-2`.
+After a handoff, the next host thread reads the shifted value at `-2`
+from the stack. The stack roots the userdata. The published address
+does not keep an abandoned coroutine alive.
+
+Changing layouts and larger hash searches use managed
 access. Integer [registry references](#registry-references-and-binding-caches)
 have their own shared read path.
 
