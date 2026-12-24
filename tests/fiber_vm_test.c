@@ -457,6 +457,11 @@ static void guard_fault(int number, siginfo_t *info, void *context) {
 }
 
 static void check_guards(const LuaFiber *fiber) {
+  if (fiber->stack.size != 128U * 1024U) {
+    fprintf(stderr, "task stack %zu bytes, expected 128 KiB\n",
+            fiber->stack.size);
+    abort();
+  }
   for (int side = 0; side < 2; ++side) {
     pid_t child = fork();
     int status;

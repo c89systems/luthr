@@ -158,8 +158,14 @@ The stack tests and installed hosts check that the default stack size
 attribute is exactly 128 KiB. On musl the live stack can include less than one
 extra page because libc rounds the mapping containing the stack and thread-local
 storage. Native tests also check that accessing the guard faults and that an
-executed child has the same default. QEMU user mode checks guard sizes because
-it can acknowledge lightweight guard requests without enforcing them.
+executed child has the same default. For pthread stacks, QEMU user mode checks
+guard sizes because it can acknowledge lightweight guard requests without
+enforcing them.
+
+The scheduler maps task stacks separately from pthread stacks. The smoke
+and unit suites check that each task stack has exactly 128 KiB of usable
+space and that writes just beyond either end fault. They repeat these
+checks after stack reuse and after adjacent mappings are released.
 
 `make memcheck` runs registered memory checks under Valgrind on native x86_64
 GNU Linux. Valgrind's synthetic main stack on musl does not provide the stack

@@ -1154,7 +1154,7 @@ foreach(case IN ITEMS incremental generational)
   set_tests_properties(fiber_vm_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 60)
 endforeach()
 add_test(NAME fiber_stack_guards COMMAND fiber_vm_test guards)
-set_tests_properties(fiber_stack_guards PROPERTIES LABELS stack TIMEOUT 10)
+set_tests_properties(fiber_stack_guards PROPERTIES LABELS "stack;unit;smoke" TIMEOUT 10)
 add_test(NAME fiber_stack_cache COMMAND fiber_vm_test cache)
 set_tests_properties(fiber_stack_cache PROPERTIES LABELS "parallel;stack;memcheck" TIMEOUT 30)
 add_test(NAME fiber_execution_boundary COMMAND fiber_vm_test execution_boundary)
@@ -1620,7 +1620,7 @@ set_property(TEST lua_facade_static lua_facade_shared sdk_consumer_smoke
   interpreter bytecode_compile bytecode_execute public_exports
   APPEND PROPERTY LABELS smoke)
 add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_shared native_sdk_test native_dispatch_test
-  sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host
+  sdk_consumer_smoke public_tasks_test public_tasks_shared luthr_test_host fiber_vm_test
   upstream_lua upstream_luac compat_fixture scheduled_upstream scheduled_luthr)
 if(LUTHR_PERFORMANCE_GATE)
   add_dependencies(smoke_build benchmark_upstream benchmark_luthr scheduled_embedded)
@@ -1636,7 +1636,7 @@ endif()
 
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
-  lua_facade_static lua_facade_shared native_roots_test
+  lua_facade_static lua_facade_shared native_roots_test fiber_vm_test
   public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test native_dispatch_test)
 if(TARGET worker_stack_test)
   foreach(suite IN ITEMS unit_build smoke_build)
