@@ -25,6 +25,7 @@
 
 enum { OBJECTS = 4096 };
 static _Thread_local size_t sweep_limit;
+static _Thread_local unsigned detached_limit, detached_scanned;
 static struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
@@ -113,7 +114,12 @@ void __real_luaC_scansweep(lua_State *, LuaSweepWork *);
 void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   struct fixture *test = fixture;
   GCObject *object;
-  int candidate = 0;
+  unsigned detached = 0;
+  int candidate = 0, detached_only = work->next == NULL;
+  for (object = work->detached; object != NULL; object = luaC_allocnext(object))
+    require(++detached <= LUA_TRACE_BATCH);
+  if (work->phase == SWEEP_THREADS && detached_limit)
+    require(detached <= detached_limit);
   if (work->page != NULL) {
     size_t stride = sizeof(LuaAllocBlock) + work->page->blockbytes;
     size_t cells = (luaMP_slotend(work->page) - LUA_ALLOC_PAGE_HEADER) / stride;
@@ -147,6 +153,13 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
     require(pthread_mutex_unlock(&test->mutex) == 0);
   }
   __real_luaC_scansweep(state, work);
+  if (detached) {
+    require(work->count >= detached && work->count <= LUA_TRACE_BATCH);
+    if (detached_only)
+      require(work->count == detached);
+    if (work->phase == SWEEP_THREADS)
+      detached_scanned += detached;
+  }
   if (test != NULL && state == test->worker)
     test->scanned += work->count;
 }
@@ -172,6 +185,11 @@ lu_mem __wrap_luaC_sweepbatch(lua_State *state, unsigned limit, int complete) {
   if (test != NULL && state == test->worker && test->entered &&
       !test->release && test->helpers >= 8)
     return 0; /* Keep the cohort pending while its first scanner is parked. */
+  /* Only the serial collection below varies the budget between claims. */
+  if (detached_limit && (G(state)->sweep_plan.phase == SWEEP_THREADS ||
+                         (G(state)->sweep_plan.phase == SWEEP_OBJECTS &&
+                          G(state)->sweep_plan.pending.detached != NULL)))
+    limit = detached_limit;
   sweep_limit = limit < LUA_TRACE_BATCH ? limit : LUA_TRACE_BATCH;
   worked = __real_luaC_sweepbatch(state, limit, complete);
   require(worked <= sweep_limit * sizeof(GCObject));
@@ -317,6 +335,22 @@ static int empty_bands(lua_State *state) {
     lua_unlock(state);
   }
   execute(state, "assert(anchor[1]==17)");
+  /* Drain the chunk, then leave a partial batch of unreachable stacks
+   * for the thread phase. Repeat with a smaller budget after detachment. */
+  minor(state);
+  minor(state);
+  for (i = 0; i < 2; i++) {
+    unsigned count = 23;
+    for (unsigned j = 0; j < count; ++j) {
+      lua_newthread(state);
+      lua_pop(state, 1);
+    }
+    detached_scanned = 0;
+    detached_limit = i ? 3 : 0;
+    minor(state);
+    require(detached_scanned == count);
+    detached_limit = 0;
+  }
   lua_close(state);
   return 0;
 }

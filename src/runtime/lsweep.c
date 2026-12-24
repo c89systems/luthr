@@ -168,9 +168,18 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
   }
   if (plan->phase == SWEEP_THREADS) {
     if (plan->pending.detached != NULL) {
-      take(work, &plan->pending.detached, limit, 0);
-      work->detached = work->next;
-      work->next = NULL;
+      /* This list came from one bounded claim. Like a page, transfer
+      ** it as a unit and count its records during the unlocked scan. */
+      if (limit == LUA_TRACE_BATCH) {
+        work->detached = plan->pending.detached;
+        plan->pending.detached = NULL;
+        work->count = 1;
+      }
+      else {
+        take(work, &plan->pending.detached, limit, 0);
+        work->detached = work->next;
+        work->next = NULL;
+      }
     }
     else if (plan->threads != NULL)
       luaC_takeobjects(L, work, &plan->threads, NULL, NULL, limit);

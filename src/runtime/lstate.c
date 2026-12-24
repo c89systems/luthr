@@ -526,7 +526,7 @@ static void close_state (lua_State *L, int owns_gate) {
     luaX_endnativevalues(&L->stack_gate);
     lua_unlock(L);
   }
-  luaX_destroygate(&L->stack_gate);
+  luaX_checkidlegate(&L->stack_gate);
   luaW_unregister(L);
   luaW_destroy(g);
   luaAL_destroy(&g->allocator);
@@ -866,7 +866,7 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
     L1->policy = NULL;
     luaCP_release(L, policy);
   }
-  luaX_destroygate(&L1->stack_gate);
+  luaX_checkidlegate(&L1->stack_gate);
   lua_assert(L1->participation.previous == NULL);
   luaM_free_(L, l, threadbytes(L1));
 }
@@ -941,7 +941,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   L->allocation->global = g;
   L->allocation->thread = L;
   if (luaW_init(g) != 0) {
-    luaX_destroygate(&L->stack_gate);
+    luaX_checkidlegate(&L->stack_gate);
     luaAL_destroy(&g->allocator);
     (*f)(ud, g, sizeof(global_State), 0);
     return NULL;
@@ -949,7 +949,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   L->marked = luaC_newmark(g);
   if (luaM_initpools(L, budget) != 0) {
     luaW_destroy(g);
-    luaX_destroygate(&L->stack_gate);
+    luaX_checkidlegate(&L->stack_gate);
     luaAL_destroy(&g->allocator);
     (*f)(ud, g, sizeof(global_State), 0);
     return NULL;

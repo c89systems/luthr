@@ -898,8 +898,11 @@ checks.
 Workers return detached blocks outside the mutex. The collector holds
 back the detached stacks from the final allocation batch until the
 pooled pages have been swept. This keeps the credit from that batch
-from delaying the remaining page work. The collector reuses the space
-for the pending list head when it starts scanning remembered objects.
+from delaying the remaining page work. A worker with a full batch
+budget takes that list in one operation and counts the stacks as it
+returns them outside the world mutex. A smaller request splits the
+list under the mutex. The collector reuses the space for the pending
+list head when it starts scanning remembered objects.
 
 A private allocation cache can lend its owner's gate independently of the
 participant list. Stacks with such a cache, other auxiliary storage or

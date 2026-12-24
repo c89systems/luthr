@@ -103,9 +103,6 @@ typedef struct LuaStackGate {
   LuaStackWord word;
   struct LuaGateWaiter *head;
   struct LuaGateWaiter **tail;
-#if !LUA_NATIVE_RESULT_VIEW
-  int ready;
-#endif
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
   LuaStackWord values;  /* bounded API scope or idle append carrier */
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
@@ -143,7 +140,17 @@ l_sinline struct NativeStackContext *luaX_gateowner (LuaStackWord word) {
 }
 
 LUAI_FUNC void luaX_initgate (LuaStackGate *gate, int dormant);
-LUAI_FUNC void luaX_destroygate (LuaStackGate *gate);
+/* Gates own no resources. Verify quiescence before recycling the stack. */
+l_sinline void luaX_checkidlegate (const LuaStackGate *gate) {
+  lua_assert((gate->word == 0 || gate->word == LUA_GATE_DORMANT) &&
+             gate->head == NULL && gate->values == 0 &&
+             (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
+             gate->native_carrier == NULL &&
+             gate->arguments[0] == 0 && gate->arguments[1] == 0 &&
+             gate->tail == &gate->head);
+  UNUSED(gate);
+}
+
 LUAI_FUNC void luaX_waitvalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_fencenativevalues (void);
 LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);

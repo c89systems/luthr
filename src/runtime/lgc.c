@@ -3040,15 +3040,18 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
   GCObject *ready = work->detached;
   LuaSweepReturns returned = {0};
   LuaAllocPage *page = NULL;
+  unsigned count = 0;
   while (ready != NULL) {
     lua_State *thread = gco2th(ready);
     LX *body = cast(LX *, cast_charp(thread) - offsetof(LX, l));
     LuaAllocBlock *block = cast(LuaAllocBlock *, body) - 1;
     LuaAllocPage *owner = luaMP_page(block);
-    ready = luaC_allocnext(ready);
+    lua_assert(thread->inline_stack && luaC_alloclink(ready) == &block->block.link.object);
+    ready = block->block.link.object;
+    count++;
     lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
     lua_assert(owner != NULL && owner->pool == LUA_ALLOC_HOST_THREAD_POOL);
-    luaX_destroygate(&thread->stack_gate);
+    luaX_checkidlegate(&thread->stack_gate);
     if (owner != page) {
       returnswept(L, work, page, &returned);
       page = owner;
@@ -3056,6 +3059,8 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
     appendswept(&returned, page, block, sizeof(LuaHostThread));
   }
   returnswept(L, work, page, &returned);
+  /* Mixed claims already count the detached and ordinary objects. */
+  if (work->next == NULL) work->count = count;
 }
 
 l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,

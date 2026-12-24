@@ -136,9 +136,6 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->word = dormant ? LUA_GATE_DORMANT : 0;
   gate->head = NULL;
   gate->tail = &gate->head;
-#if !LUA_NATIVE_RESULT_VIEW
-  gate->ready = 1;
-#endif
   gate->native_carrier = NULL;
   gate->native_state = 0;
   gate->values = 0;
@@ -147,24 +144,6 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
   gate->result_view = 0;
 #endif
   for (i = 0; i < LUA_NATIVE_ARGUMENTS; i++) gate->arguments[i] = 0;
-}
-
-void luaX_destroygate (LuaStackGate *gate) {
-#if !LUA_NATIVE_RESULT_VIEW
-  if (!gate->ready)
-    return;
-#endif
-  lua_assert((gate->word == 0 || gate->word == LUA_GATE_DORMANT) &&
-             gate->head == NULL && gate->values == 0 &&
-             (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
-             gate->native_carrier == NULL &&
-             gate->arguments[0] == 0 && gate->arguments[1] == 0 &&
-             gate->tail == &gate->head);
-#if !LUA_NATIVE_RESULT_VIEW
-  gate->ready = 0;
-#else
-  UNUSED(gate);
-#endif
 }
 
 void __attribute__((cold)) luaX_fencenativevalues (void) {
