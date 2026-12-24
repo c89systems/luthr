@@ -1217,15 +1217,22 @@ void luaSC_yieldbatch (lua_State *L) {
   /* A poll or full publication can leave no private group. Register
   ** before checking the published work. The world lock protects the
   ** scheduler pointer even if the previous group has already retired. */
-  if (L->wake_count <= 1) {
+  if (L->wake_count <= 1 || state == HOST_WAITING) {
     LuaScheduler *s;
     int queued;
     luaX_checksync(pthread_mutex_lock(&g->world.mutex));
     s = __atomic_load_n(&g->scheduler, __ATOMIC_ACQUIRE);
     queued = s != NULL && __atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) &&
              __atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST);
+    /* Check for a deferred wake even if withdrawal will publish a
+    ** partial group. A short group may otherwise share a pending wake. */
+    if (queued && s->config.slots > 1 && luaSC_runnable(s) > LOCAL_WAKE_BATCH) {
+      lock(s);
+      wakework(s, 0);
+      unlock(s);
+    }
     luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
-    if (!queued) {
+    if (!queued && L->wake_count <= 1) {
       __atomic_store_n(&g->host_turn, HOST_IDLE, __ATOMIC_RELEASE);
       return;
     }
@@ -1818,14 +1825,11 @@ void luaSC_flushwakes (lua_State *L) {
   ** queues after dropping its claim. A sustained stream can recruit
   ** another worker immediately. */
   if (!prior && local && __atomic_load_n(&s->spinning, __ATOMIC_SEQ_CST)) return;
-  /* Once three carriers are draining, or only the host's share of the
-  ** CPUs remains, give each drainer one extra group per active peer
-  ** before recruiting another. Cap that allowance at one local batch
-  ** so sustained work still scales on large pools. A drainer leaving
-  ** the batch rechecks demand or returns its slot. */
-  if (prior && !luaSC_nativeactive(s)) {
+  /* An empty queue can still have a carrier running its last task.
+  ** A drainer leaving the batch rechecks demand or returns its slot. */
+  if (!luaSC_nativeactive(s)) {
     unsigned draining = 0;
-    if (pending || (s->config.slots == 1 &&
+    if (pending || (prior && s->config.slots == 1 &&
         __atomic_load_n(&slot->busy, __ATOMIC_SEQ_CST))) return;
     for (unsigned i = 0; i < s->config.slots; i++)
       draining += __atomic_load_n(&s->slots[i].busy, __ATOMIC_SEQ_CST) >=
@@ -1833,6 +1837,11 @@ void luaSC_flushwakes (lua_State *L) {
     /* One active drainer can also cover a short burst split across
     ** queues. Preserve ordinary recruitment for larger backlogs. */
     if (local && draining && luaSC_runnable(s) <= LOCAL_WAKE_BATCH) return;
+    /* Count a host publishing a burst as a running producer. Leave the
+    ** last CPU to it until a host offers the workers a turn. */
+    if (draining && draining + 1 == s->config.slots &&
+        __atomic_load_n(&s->global->host_turn, __ATOMIC_ACQUIRE) == HOST_IDLE)
+      return;
     if (draining >= 3 || draining + 1 == s->config.slots) {
       unsigned allowance = LUA_SC_WAKE_BATCH * (draining + 1);
       if (allowance > LOCAL_WAKE_BATCH) allowance = LOCAL_WAKE_BATCH;

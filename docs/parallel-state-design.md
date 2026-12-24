@@ -378,9 +378,13 @@ of a group already at the head of the same queue if the combined queue
 fits in 256 tasks. An active carrier draining a group can also cover
 short bursts across queues while at most 256 tasks are runnable.
 These checks apply when no native call is active.
-Once three carriers are draining groups or only one slot remains, the
+The scheduler counts a carrier running the last task of a group even
+when its queue is empty. If those carriers occupy all but one slot, the
+host can keep publishing without waking a worker to compete for its CPU.
+This deferral ends when a host gives workers a turn. With three or more
+carriers draining groups, or only one slot left during a host turn, the
 backlog allowed per carrier grows with the number of active drainers,
-up to 256 tasks. This limits competition for a shared reply buffer.
+up to 256 tasks.
 On multiple slots, one regular carrier can briefly poll for the next
 group after draining a short burst. It releases the slot first and checks for
 work again after clearing the polling flag. The first publication of a
@@ -402,7 +406,10 @@ wakes across partial publications and uses the ordinary bounded retry
 when a writer holds the channel. It releases channel access and keeps
 the channel rooted. If fewer than two wakes remain private, the host
 registers for notification and checks that published work is still queued
-before waiting. Leaving managed execution publishes any remaining group.
+before waiting. When preparing to sleep on a sustained burst, it also
+checks the published backlog even if a partial group remains private.
+With multiple slots and more than 256 runnable tasks it requests another
+eligible carrier. Leaving managed execution publishes any remaining group.
 Workers can then fill the buffer without a host wait lease.
 Only one host per VM can take
 this turn. For short groups on multiple slots the host polls briefly

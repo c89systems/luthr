@@ -427,13 +427,21 @@ do
                 local round, more = start:recv()
                 if not more then break end
                 if id == 1 then assert(resume:recv() == round) end
+                -- A previously short worker can enter native code or use
+                -- a full poll interval while its peers are still queued.
+                if round == 2 and id == 2 then os.sleep(1) end
+                if round == 3 and id % 17 == 0 then
+                    local sum = 0
+                    for j = 1, 4096 do sum = sum + j end
+                    assert(sum == 8390656)
+                end
                 replies:send(round * n + id)
             end
             done:send(id)
         end, i, starts[i])
     end
     for _ = 1, n do assert(ready:recv()) end
-    for round, count in ipairs({n, 7, 63, 31, 32, 33, 255, 256, 257, n}) do
+    for round, count in ipairs({n, n-1, n, 7, 63, 31, 32, 33, 255, 256, 257, n}) do
         wait_until_parked()
         local marker
         if round % 2 == 0 then marker = {round} end
