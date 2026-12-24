@@ -143,6 +143,41 @@ static void minor_assists(lua_State *L, int custom) {
   __atomic_store_n(&g->GCused, used, __ATOMIC_RELAXED);
 }
 
+/* A native callback can accrue local charges after leaving a batch with
+ * the collector. Only their shared portions count toward the next step. */
+static void bounded_allocation(lua_State *L) {
+  global_State *g = G(L);
+  l_mem used = getgcbytes(g);
+  LuaAllocationDebt withdrawn = {0};
+  require(!luaC_sweeping(L) && !g->gcstep_pending);
+  require(!L->allocation_debt.pending && !L->withdrawn_debt);
+  withdrawn.batch.total = -4096;
+  withdrawn.batch.shared = -1024;
+  L->withdrawn_debt = withdrawn.pending;
+  luaM_chargelocal(L, 2048);
+  luaM_privatebytes(L, 512);
+  l_mem projected = used + 1024 + 2048 - 512;
+  g->pacer.hard = projected + 1;
+  g->GCstep = projected + 1;
+  require(luaC_canallocate(L, 0) && !luaC_needstep(L));
+  g->GCstep = projected;
+  require(luaC_needstep(L) && !luaC_canallocate(L, 1));
+  g->gcstep_pending = 1;
+  require(!luaC_canallocate(L, 0) && luaC_canallocate(L, 1));
+  g->pacer.hard = projected;
+  require(luaC_cyclepressure(L) && !luaC_canallocate(L, 1));
+  g->GCstep = MAX_LMEM;
+  require(!luaC_needstep(L) && !luaC_canallocate(L, 0));
+  /* Even a pending step cannot excuse pressure at the counter limit. */
+  g->pacer.hard = MAX_LMEM;
+  g->GCused = MAX_LMEM - 1;
+  require(luaC_cyclepressure(L) && !luaC_canallocate(L, 1));
+  g->GCused = used;
+  g->gcstep_pending = 0;
+  L->withdrawn_debt = 0;
+  L->allocation_debt.pending = 0;
+}
+
 static void single_owner(lua_State *L, int minor, int custom) {
   global_State *g = G(L);
   int param = minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
@@ -204,6 +239,7 @@ static void single_owner(lua_State *L, int minor, int custom) {
   require(g->pacer.goal == used + 2 * LUA_GC_ASSIST_BYTES);
   if (minor)
     minor_assists(L, custom);
+  bounded_allocation(L);
   g->GCcyclelive = live;
   g->pacer = saved;
   g->GCstep = step;

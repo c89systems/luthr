@@ -812,6 +812,15 @@ batches changes to total and shared bytes. Their difference gives the
 change in private bytes, so publishing a batch of shared allocations
 updates just one global counter.
 
+The host cache and the task table cache both count unpublished shared
+bytes on the stack, including any batch set aside on entry to native
+code. Outside sweep, creating a host coroutine, table or userdata falls
+back to managed execution when usage reaches the next step threshold.
+A task creating a table can still use its cache if a step is already
+pending. Reaching the hard limit forces both paths back to managed
+execution. During sweep, the VM checks whether the allocator owes
+sweep work instead.
+
 Promotion moves a charge from private to shared storage. Retirement
 moves it from shared to retired storage. Neither changes the total,
 which falls when the VM frees the storage. The GC profiler samples
