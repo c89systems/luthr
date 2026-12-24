@@ -156,12 +156,12 @@ static void modes(lua_State *state) {
   execute(state, "for i=1,2048 do assert(root[i][1]==i) end");
 }
 
-static void mature_page(lua_State *state) {
+static void mature_page(lua_State *state, int capacity) {
   GCObject *table;
   LuaAllocBlock *young;
   lua_gc(state, LUA_GCGEN);
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
-  lua_createtable(state, 4, 0);
+  lua_createtable(state, capacity, 0);
   lua_pushinteger(state, 43);
   lua_rawseti(state, -2, 1);
   table = (GCObject *)lua_topointer(state, -1);
@@ -173,15 +173,23 @@ static void mature_page(lua_State *state) {
   minor(state);
   minor(state);
   require(page_visits == 0);
-  lua_createtable(state, 4, 0);
+  lua_createtable(state, capacity, 0);
   young = (LuaAllocBlock *)lua_topointer(state, -1) - 1;
   require(luaMP_page(young) == watched_page);
+  if (capacity == 1) {
+    /* The page supports packed marks, but these tables use their headers. */
+    unsigned group = luaMP_slotindex(watched_page, young) / 8;
+    uint64_t detached = LUA_PAGE_MARK_LANES * LUA_PAGE_MARK_DETACHED;
+    require(luaMP_leafmarks(watched_page) != NULL);
+    require((luaMP_leafmarks(watched_page)[group] & detached) == detached);
+  }
   lua_pop(state, 1);
   minor(state);
   require(page_visits == 1 && !(luaMP_header(young) & LUA_BLOCK_COLLECTABLE));
   watched_page = NULL;
   require(lua_rawgeti(state, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(state, -1) == 43);
+  lua_pop(state, 2);
 }
 
 static unsigned interned(lua_State *state) {
@@ -393,9 +401,10 @@ int main(int argc, char **argv) {
     live(state, strcmp(argv[1], "live_generational") == 0);
   else if (strcmp(argv[1], "modes") == 0)
     modes(state);
-  else if (strcmp(argv[1], "mature_page") == 0)
-    mature_page(state);
-  else if (strcmp(argv[1], "mature_string_page") == 0)
+  else if (strcmp(argv[1], "mature_page") == 0) {
+    mature_page(state, 4);
+    mature_page(state, 1);
+  } else if (strcmp(argv[1], "mature_string_page") == 0)
     mature_string_page(state);
   else if (strcmp(argv[1], "mature_userdata_page") == 0)
     mature_userdata_page(state, sizeof(int));

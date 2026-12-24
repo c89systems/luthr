@@ -3177,9 +3177,13 @@ static unsigned __attribute__((noinline)) sweepleafpage (
     uint64_t live, young, promoted, deferred, next;
     unsigned remaining;
     if (slots > 8) slots = 8;
+    remaining = (1u << slots) - 1;
     do {
       uint64_t active = LUA_PAGE_MARK_LANES &
                         ~(before >> LUA_PAGE_MARK_DETACHED_BIT);
+      /* With every lane detached, the ordinary slot pass owns all marks.
+      ** This also applies if the last leaf detached during a retry. */
+      if (active == 0) goto individual;
       uint64_t pending = active & (before >> LUA_PAGE_MARK_BIRTH_BIT);
       deferred = pending != 0 ? deferredleaves(page, first, pending, birth) : 0;
       live = (active ^ deferred) & ~leafwhite(before, current, minor);
@@ -3197,7 +3201,8 @@ static unsigned __attribute__((noinline)) sweepleafpage (
     visited += luaMP_countmarks(minor ? young : live);
     hasyoung |= ((live & ~(next >> 2)) != 0);
     work->addedold += luaMP_countmarks(promoted) * LUA_TABLE_BARE_BYTES;
-    remaining = ((1u << slots) - 1) & ~luaMP_markbits(live | deferred);
+    remaining &= ~luaMP_markbits(live | deferred);
+  individual:
     while (remaining != 0) {
       unsigned slot = first + cast_uint(__builtin_ctz(remaining));
       LuaAllocBlock *block = luaMP_slotblock(page, slot);

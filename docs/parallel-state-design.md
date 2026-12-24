@@ -593,6 +593,11 @@ stays outside that count and pins the page until the owner takes the notice.
 The public allocator accounts for the backing storage, including pooled
 pages.
 
+The collector scans page marks for small tables in groups of eight.
+When every slot in a group uses its own header for marking, the worker
+skips the page mark update and checks each slot directly. The slot
+check still excludes unpublished objects and births during this sweep.
+
 A sweep worker checks whether a dead table still holds its array and hash
 in the original allocation. This includes the first array cell reserved
 elsewhere on the page for a bare table. If either part has moved, the
