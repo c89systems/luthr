@@ -150,7 +150,9 @@ overflow on the same worker. Installed C and C++ hosts run
 the C89 facade and Lua API checks on both the main thread and a default
 worker. Each host opens and closes its own VM under a 4 MiB heap limit,
 recovers from allocation and instruction limits, and resumes yielding
-coroutines across collection.
+coroutines across collection. The hosts exercise both eager fields and
+fields that a C `__index` callback creates on first access. After collection
+they check that the cached field still exists before calling its method again.
 
 The stack tests and installed hosts check that the default stack size
 attribute is exactly 128 KiB. On musl the live stack can include less than one

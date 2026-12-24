@@ -104,6 +104,23 @@ static int read_path(State *L) {
   return 1;
 }
 
+static void push_fetch(State *L) {
+  char *data;
+  api(newtable)(L);
+  data = (char *)api(newuserdatauv)(L, sizeof("/42"), 0);
+  memcpy(data, "/42", sizeof("/42"));
+  api(rawseti)(L, -2, zero_key);
+  aux(setmetatable)(L, "host.fetch");
+}
+
+static int lazy_fetch(State *L) {
+  check(strcmp(aux(checkstring)(L, 2), "fetch") == 0);
+  push_fetch(L);
+  api(pushvalue)(L, -1);
+  api(setfield)(L, 1, "fetch");
+  return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif
@@ -141,25 +158,29 @@ static void exercise(State *L, struct budget *budget) {
   api(pushvalue)(L, -1);
   api(setfield)(L, -2, "__index");
   api(pop)(L, 1);
+  check(aux(newmetatable)(L, "host.transaction"));
+  api(pushcfunction)(L, lazy_fetch);
+  api(setfield)(L, -2, "__index");
+  api(pop)(L, 1);
 
-  for (i = 0; i < 32; i++) {
+  for (i = 0; i < 64; i++) {
     State *co = api(newthread)(L);
     int ref = aux(ref)(L, code(REGISTRYINDEX));
     int n = 0;
-    char *data;
     check(aux(loadstring)(
               co, "local txn = ...; local self = coroutine.running(); "
                   "coroutine.yield(txn.fetch:path()); collectgarbage(); "
+                  "assert(rawget(txn, 'fetch')); "
                   "assert(self == coroutine.running() and self ~= previous); "
                   "previous = self; return txn.fetch:path()") == code(OK));
     api(newtable)(co);
-    api(pushstring)(co, "fetch");
-    api(newtable)(co);
-    data = (char *)api(newuserdatauv)(co, sizeof("/42"), 0);
-    memcpy(data, "/42", sizeof("/42"));
-    api(rawseti)(co, -2, zero_key);
-    aux(setmetatable)(co, "host.fetch");
-    api(rawset)(co, -3);
+    if (i % 2)
+      aux(setmetatable)(co, "host.transaction");
+    else {
+      api(pushstring)(co, "fetch");
+      push_fetch(co);
+      api(rawset)(co, -3);
+    }
     check(api(resume)(co, L, 1, &n) == code(YIELD));
     check(n == 1 && strcmp(api(tostring)(co, -1), "/42") == 0);
     api(pop)(co, 1);
