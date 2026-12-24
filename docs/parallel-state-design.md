@@ -772,6 +772,9 @@ that batch even while the provider stays in C. When the owner flushes
 first, it accounts for collector work on the combined shared charges
 in the local and atomic batches. When trace arming takes the atomic
 batch first, those bytes are already in the starting heap snapshot.
+Trace arming and stack removal skip empty batches. If the atomic word
+is nonzero, they claim the batch with an exchange so that only one
+participant charges the bytes.
 
 A bounded stack operation can allocate shared storage without entering
 managed execution. It records those charges in the same atomic batch.

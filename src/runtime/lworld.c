@@ -292,6 +292,14 @@ static void unlinkpublisher (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&shard->mutex));
 }
 
+/* Most participants have already settled their allocation batch. Keep
+** the empty check in the scan. A competing owner can still take a
+** nonempty batch before the exchange. */
+l_sinline void settlewithdrawn (lua_State *L) {
+  if (__atomic_load_n(&L->withdrawn_debt, __ATOMIC_ACQUIRE) != 0)
+    luaM_publishwithdrawn(L);
+}
+
 void luaW_unenroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
@@ -302,7 +310,7 @@ void luaW_unenroll (lua_State *L) {
              __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
   lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
   if (L->host_cache) luaE_returnhostcache(L);
-  luaM_publishwithdrawn(L);
+  settlewithdrawn(L);
   lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
 #if defined(__linux__)
   lua_assert(__atomic_load_n(&participant->file_probe, __ATOMIC_RELAXED) == NULL);
@@ -394,7 +402,7 @@ l_sinline int rendezvousready (LuaWorld *world, int arming) {
     ** sealed it in the withdrawn batch before releasing its admission. */
     if (arming) {
       fenced = luaX_joinvaluesfenced(&part->thread->stack_gate, fenced);
-      luaM_publishwithdrawn(part->thread);
+      settlewithdrawn(part->thread);
     }
     world->rendezvous_cursor = part->next;
   }

@@ -147,10 +147,38 @@ static void remove_publishers(lua_State *L) {
   }
 }
 
+/* Retirement must settle a bounded allocation even if the owner never
+ * returns to managed execution. A second removal must not charge it again. */
+static void retire_batch(lua_State *L) {
+  lua_State *co = lua_newthread(L);
+  if (co->inline_stack) {
+    global_State *g = G(L);
+    lua_newuserdatauv(co, 32, 0); /* prime the host page */
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_lock(L);
+    luaE_setdebt(g, 65536);
+    lua_unlock(L);
+    l_mem before = getgcbytes(g);
+    unsigned char *data = lua_newuserdatauv(co, 32, 0);
+    data[0] = 42;
+    l_mem pending = -luaM_shareddebt(co);
+    require(pending > 0 && getgcbytes(g) == before);
+    lua_lock(L);
+    recycle_publisher(co);
+    require(luaM_shareddebt(co) == 0 && getgcbytes(g) == before + pending);
+    recycle_publisher(co);
+    require(getgcbytes(g) == before + pending);
+    lua_unlock(L);
+    require(lua_touserdata(co, -1) == data && data[0] == 42);
+  }
+  lua_pop(L, 1);
+}
+
 static void publish_batches(lua_State *L, int generational) {
   Table *table;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
+  retire_batch(L);
   lua_createtable(L, 1024, 0);
   for (int i = 1; i <= 1024; i++) {
     lua_newthread(L);
