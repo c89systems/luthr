@@ -851,12 +851,14 @@ For `LUA_GCCOUNT` and `LUA_GCCOUNTB`, the VM stops the world and publishes
 local batches before summing all three counters. Each API call takes its own
 snapshot, so a concurrent allocation can change the total between calls.
 
-During a major sweep, a worker's page claim keeps the current mark stamp
-stable. The worker can count a published slot with that stamp as live
-without inspecting its outgoing references or changing its age. Slots
-with pending birth flags use the ordinary sweep checks. Before reusing a
-dead short string's slot, the worker rechecks the string under its intern
-bucket lock. A busy bucket defers reclamation until a later sweep attempt.
+During both young and major sweeps, a worker's page claim keeps the mark
+stamp stable. The slot scan uses that stamp throughout the batch and checks
+age and colour together after checking publication and the birth flags.
+In a major sweep, a published slot with the current stamp and no birth
+flags counts as live. The worker can skip its outgoing references and
+leave its age unchanged. A lookup can still revive a short string, so the
+worker rechecks the string under its intern bucket lock before reusing
+the slot. A busy bucket defers reclamation until a later sweep attempt.
 
 The collector uses concurrent mark-and-sweep in incremental and generational
 modes. Pointer barriers publish gray objects to tracing queues. Bounded

@@ -3070,19 +3070,27 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
   if (work->next == NULL) work->count = count;
 }
 
+/* The sweep claim pins the mark state. Use the same mark for age and
+** colour after checking publication and the birth stamp. */
 l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
-                                     LuaSweepReturns *returned,
-                                     LuaAllocBlock *block, uintptr_t birth) {
+                                  LuaSweepReturns *returned, LuaAllocBlock *block,
+                                  uintptr_t birth, unsigned state) {
   uintptr_t header = luaMP_header(block);
   GCObject *object = cast(GCObject *, block + 1);
-  if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
-      (work->kind == SWEEP_YOUNG && isold(object)))
+  lu_byte marked;
+  int dead;
+  lua_assert(!(state & LUA_MARK_ACTIVE));
+  if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
     return 0;
+  marked = luaC_peekmarked(object);
+  if (work->kind == SWEEP_YOUNG && (marked & AGEBITS) > G_SURVIVAL_CLEAN)
+    return 0;
+  dead = luaC_unmarked(state, marked) && !luaC_taskobject(object);
   if (object->tt == LUA_VSHRSTR) {
     /* A lookup can revive a white string until the bucket is claimed.
     ** Only batch the return after unlinking. A busy bucket leaves the
     ** slot allocated for the ordinary page retry pass. */
-    if (isdead(G(L), object)) {
+    if (dead) {
       TString *str = gco2ts(object);
       int result = luaS_tryretire(L, str);
       if (result == SWEEP_RETIRED) {
@@ -3097,7 +3105,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
     if (work->kind != SWEEP_MAJOR || (header & LUA_BLOCK_BIRTH))
       sweepslot(L, work, block, header);
   }
-  else if (object->tt == LUA_VTABLE && isdead(G(L), object)) {
+  else if (object->tt == LUA_VTABLE && dead) {
     Table *table = gco2t(object);
     size_t size, bytes;
     (void)getmarked(object);  /* detach before the allocator can reuse the slot */
@@ -3112,8 +3120,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
       appendswept(returned, work->page, block, cast(l_mem, bytes));
     }
   }
-  else if ((object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR) &&
-           isdead(G(L), object)) {
+  else if (dead && (object->tt == LUA_VUSERDATA || object->tt == LUA_VLNGSTR)) {
     appendswept(returned, work->page, block, leafsize(object));
   }
   else sweepslot(L, work, block, header);
@@ -3187,7 +3194,7 @@ static unsigned __attribute__((noinline)) sweepleafpage (
       unsigned slot = first + cast_uint(__builtin_ctz(remaining));
       LuaAllocBlock *block = luaMP_slotblock(page, slot);
       remaining &= remaining - 1;
-      visited += sweeppagedslot(L, work, returned, block, birth);
+      visited += sweeppagedslot(L, work, returned, block, birth, state);
     }
   }
   if (minor && hasyoung) work->minor_work = 1;
@@ -3212,8 +3219,8 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
       work->count = sweepleafpage(L, work, &returned, marks, birth);
     else {
       unsigned count = 0;
-      unsigned stamp = work->kind == SWEEP_MAJOR
-                       ? luaC_markstate(g) & MAJORBITS : 0;
+      unsigned state = luaC_markstate(g);
+      unsigned stamp = work->kind == SWEEP_MAJOR ? state & MAJORBITS : 0;
       int young = 0;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
@@ -3231,7 +3238,7 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
             continue;
           }
         }
-        count += sweeppagedslot(L, work, &returned, block, birth);
+        count += sweeppagedslot(L, work, &returned, block, birth, state);
       }
       if (young) luaMP_young(page, g->sweep_plan.epoch + 1);
       work->count = count;
