@@ -447,12 +447,17 @@ enum field_action {
 static enum field_action action;
 static int fields, methods, closed;
 
-/* The callback waits outside the VM. Another carrier must be able to
- * borrow its stack, collect and return the same live arguments. */
+/* The callback waits outside the VM. Replace the __index key before
+ * collecting so a later stack claim cannot hide a stale argument view. */
 static void *borrow_field_stack(void *arg) {
   lua_State *co = arg;
   int n = lua_gettop(co);
   require((n == 1 || n == 2) && lua_istable(co, 1));
+  if (n == 2) {
+    require(lua_type(co, 2) == LUA_TSTRING);
+    lua_copy(co, 1, 2);
+    require(lua_istable(co, 2));
+  }
   lua_pushvalue(co, 1);
   lua_gc(co, LUA_GCCOLLECT);
   require(lua_rawequal(co, 1, -1));
@@ -539,8 +544,10 @@ static int native_field(lua_State *L) {
   require(lua_istable(L, 1) && lua_type(L, 2) == LUA_TSTRING);
   require(!strcmp(lua_tolstring(L, 2, &len), "child") && len == 5);
   require(lua_gettop(L) == 2 && ++fields == 1);
-  if (action == BORROW_STACK)
+  if (action == BORROW_STACK) {
     borrow_during_call(L);
+    require(lua_istable(L, 2) && lua_rawequal(L, 1, 2));
+  }
   if (action == FAIL_FIELD)
     return luaL_error(L, "failed field");
   if (action == INSTALL_HOOK)

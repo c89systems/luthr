@@ -1021,15 +1021,18 @@ contended upvalue read, a pending hook or another failed guard returns
 to managed execution at the first unfinished instruction. The normal
 resume boundary handles results, yields and errors.
 
-If the field is absent and `__index` is a light C function, the VM can
-use one withdrawal from managed execution for both calls. When a C
-frame receives just a table and a short string, the VM publishes the
-table type and packed key directly. Both arguments stay on the traced
-stack. After `__index` returns, a short storage claim protects the method
-lookup on the returned table. The receiver is the method's only argument,
-so the VM publishes its table type directly and keeps it rooted in the
-new C frame. Replacing the receiver invalidates that observation. The
-VM releases the claim before invoking the method.
+If the field is absent and `__index` is a light C function, a managed
+caller can withdraw once for both calls. On withdrawal the VM recognizes
+the table and short string argument pair and publishes the table type
+and packed key directly. A host that already holds the initial storage
+ticket uses the general argument publisher for the same pair. Both
+arguments stay on the traced stack. If another thread borrows the stack
+and replaces an argument, subsequent C API queries see the replacement.
+
+After `__index` returns, a short storage claim protects the method lookup
+on the returned table. The receiver is the method's only argument, so the
+VM publishes its table type directly and keeps it rooted in the new C
+frame. The VM releases the claim before invoking the method.
 
 Both paths check the current receiver, method and hook budget on each
 call. If a check fails after the field access, the interpreter resumes
