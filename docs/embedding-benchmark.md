@@ -43,7 +43,13 @@ its own policy.
 
 ## Work
 
-Serial runs pin to one CPU. They use `/42` on heaps of 64 or 16,384 routes
+Serial runs pin to the lowest numbered CPU in the allowed affinity set.
+To repeat the serial suite on a different core, select an allowed logical
+CPU with `taskset`, for example `EMBED_SUITE=serial taskset -c 4 make benchmark-embed`.
+Pinning controls placement. Frequency scaling and work on a sibling hardware
+thread can still change absolute timings.
+
+Serial cases use `/42` on heaps of 64 or 16,384 routes
 under both incremental and generational collection. Each fresh call
 creates a coroutine, anchors it with a registry reference, installs a
 10,000-instruction count hook, loads the function, prepares arguments,
@@ -243,3 +249,27 @@ Check throughput and end-to-end p99 separately. A faster mean can coincide
 with longer waits for the host mutex. Use the
 [contention diagnostic](#diagnosing-host-mutex-contention) to investigate
 that tradeoff.
+
+### Reproduce a paired comparison
+
+From the checkout that produced the samples, pass the results directory
+printed by the runner to `tools/compare-embedding.py`. For example, with
+`RESULTS` set to that directory, run
+
+```sh
+python3 tools/compare-embedding.py "$RESULTS"
+python3 tools/compare-embedding.py --reference baseline "$RESULTS"
+```
+
+The default reference is upstream Lua. Use `baseline` or `release` only if
+the run included that library. These comparisons also cover Luthr-only
+modes. The tool accepts ordinary `all`, `serial` and `concurrent` runs and
+excludes metered cases. It checks the expected pairs against the runner's
+case list and rejects missing, failed or mismatched samples.
+
+Each TSV row reports the median paired ratios of mean read latency, p99
+and elapsed time for equal work. Lower is better for all three.
+`mean_wins` counts pairs in which Luthr had lower mean latency. Ties
+remain in `pairs`. Pass several directories to pool pairs within each
+workload. Each pair stays within its original run. The suite, affinity,
+calls per reader, platform, build settings and file hashes must match.
