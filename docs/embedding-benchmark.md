@@ -17,9 +17,18 @@ EMBED_SUITE=contention make benchmark-embed
 Set `EMBED_RELEASE` or `EMBED_BASELINE`, or both, to the paths of locally
 built, ABI-compatible Luthr shared libraries to include those revisions.
 Use absolute paths because the runner starts in the build tree.
-Keep the toolchain, configuration and compiler options the same. The runner
-loads each library into the same Luthr host binary and checks where
-`lua_resume` resolved. See the [build guide](building.md) for prerequisites.
+Keep the toolchain, configuration and compiler options the same. All Luthr
+revisions use the same host binary. Upstream Lua uses its own host.
+See the [build guide](building.md) for prerequisites.
+
+The runner reads each shared library once. Within a sample it writes each
+image in turn to the same temporary file, verifies its SHA-256 digest and
+starts the host. The host checks that `lua_resume` came from that file.
+This reduces timing differences caused by each library occupying its own
+set of file-backed pages. Samples cycle through up to five files in the
+results directory, starting with the first file for each case. The runner
+removes them on exit. Staging is outside the timers. The statically linked
+`sweep` diagnostic skips staging.
 
 The runner rotates launch order across fresh processes and pins the
 entire process to a common mask for each case. `EMBED_SAMPLES` accepts
@@ -139,7 +148,8 @@ the percentage. Writer waits are excluded.
 ## Output files and units
 
 Each run creates a directory under `build/release/benchmarks/embed/`.
-`metadata.json` records hashes, compiler, config, sample count and affinity.
+`metadata.json` records hashes, compiler, config, sample count, affinity
+and the number of temporary library files (`library_slots`).
 `samples.tsv` contains raw nanoseconds, counts and heap bytes, plus each
 attempt's status. Individual output files use case number, runtime and
 sample number. Case numbers follow the selected suite's iteration order.

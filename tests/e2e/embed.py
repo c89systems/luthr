@@ -19,6 +19,8 @@ FIELDS = ("service_ns final_gc_cpu_ns completed wall_ns cpu_ns p50_ns p99_ns "
 CASES = "operation mode readers routes varied updates metered collector".split()
 SDK = {"idle", "registered", "per-thread"}
 WAITS = "wait_p99_ns outside_wait_p99_ns tail_wait_ns tail_service_ns".split()
+# Coprime to the two, three or four shared libraries in a comparison.
+LIBRARY_SLOTS = 5
 
 
 def cases(suite, budget):
@@ -52,6 +54,17 @@ def cases(suite, budget):
 
 def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def stage_library(slot, image, expected):
+    # Keep the same inode and common file pages across a sample. Truncating
+    # before the write would discard the pages we are trying to reuse.
+    with slot.open("r+b") as output:
+        output.write(image)
+        output.truncate()
+    if digest(slot) != expected:
+        sys.exit(f"Staged library checksum mismatch: {slot}")
+    return slot
 
 
 def attempt(directory, token, program, library, policy, args, mask, extra):
@@ -108,7 +121,8 @@ def main():
     directory = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()),
                                       dir=output))
     print("Embedding results:", directory, flush=True)
-    hashes = {k: digest(v) for k, v in libs.items()}
+    images = {name: path.read_bytes() for name, path in libs.items()}
+    hashes = {name: hashlib.sha256(image).hexdigest() for name, image in images.items()}
     hosts = ("upstream", "luthr") if contention else ("upstream", "luthr", "sweep")
     for path in [policy, policy.with_suffix(".c"), Path(__file__),
                  *[binary / ("embed_" + k + suffix) for k in hosts]]:
@@ -116,11 +130,17 @@ def main():
     git = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True)
     metadata = dict(revision=git.stdout.decode().strip(), sha256=hashes, samples=samples,
                     calls_per_reader=calls, suite=suite, affinity=cpus, platform=platform.platform(),
-                    config=sys.argv[5], compiler=sys.argv[6], lua="5.5.1", seed=0)
+                    config=sys.argv[5], compiler=sys.argv[6], lua="5.5.1", seed=0,
+                    library_slots=min(samples, LIBRARY_SLOTS))
     (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     failed = False
-    with (directory / "samples.tsv").open("w") as data, (directory / "summary.tsv").open("w") as summary:
+    with tempfile.TemporaryDirectory(dir=directory) as scratch, \
+            (directory / "samples.tsv").open("w") as data, \
+            (directory / "summary.tsv").open("w") as summary:
+        slots = [Path(scratch) / f"{i}.so" for i in range(metadata["library_slots"])]
+        for slot in slots:
+            slot.touch()
         diagnostics = WAITS if contention else []
         raw = csv.DictWriter(data, ["case", "runtime", *CASES, "cpus", "sample", "status",
                                     *FIELDS, "sweep_records", *diagnostics],
@@ -142,11 +162,13 @@ def main():
             args = [op, mode, readers, calls, routes, varied, updates, metered, gc]
             for sample in range(1, samples + 1):
                 turn = (sample - 1) % len(runtimes)
+                slot = slots[(sample - 1) % len(slots)]
                 for name in runtimes[turn:] + runtimes[:turn]:
                     host = name if name in ("upstream", "sweep") else "luthr"
                     program = binary / ("embed_" + host + suffix)
                     token = f"{index}-{name}-{sample}"
-                    row = attempt(directory, token, program, libs.get(name), policy, args,
+                    library = None if name == "sweep" else stage_library(slot, images[name], hashes[name])
+                    row = attempt(directory, token, program, library, policy, args,
                                   mask, ["sweep_records"] if name == "sweep" else diagnostics)
                     raw.writerow(dict(zip(CASES, case), case=index, runtime=name, cpus=mask,
                                       sample=sample, **row))
