@@ -139,7 +139,7 @@ end
 do
   local registry, thread = debug.getregistry(), coroutine.running()
   local meta = debug.getmetatable(registry)
-  local calls = {0,0,0}
+  local calls = {0,0,0,0}
   local function target() return 42 end
   local function observer(index)
     return function(event)
@@ -153,6 +153,10 @@ do
   debug.sethook(observer(1),'c')
   local hooks = registry._HOOKKEY
   assert(target()==42)
+  -- The registry binding stays the same while the weak table entry changes.
+  hooks[thread]=observer(4)
+  collectgarbage('collect')
+  assert(target()==42)
   registry._HOOKKEY=replacement
   assert(target()==42)
   debug.setmetatable(registry,{__index=function(_,key)
@@ -163,7 +167,7 @@ do
   registry._HOOKKEY=hooks
   debug.setmetatable(registry,meta)
   debug.sethook()
-  assert(calls[1]==1 and calls[2]==1 and calls[3]==1)
+  assert(calls[1]==1 and calls[2]==1 and calls[3]==1 and calls[4]==1)
 end
 
 do

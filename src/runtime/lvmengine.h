@@ -87,7 +87,10 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
   p = cl->p;
 #if !defined(HARDSTACKTESTS)
  startclosure:
-  if (l_unlikely(p->read_ticks != 0) && (!p->scalar_ticks || gethookmask(L)) &&
+  /* Unhooked scalar calls have their own fast path. Only a count hook
+  ** can still use a scalar read here. Other events require dispatch. */
+  if (l_unlikely(p->read_ticks != 0) &&
+      (!p->scalar_ticks || gethookmask(L) == LUA_MASKCOUNT) &&
       L->task_owner == NULL && luaD_tryreadframe(L, ci)) {
    readreturn:
     trap = gethookmask(L);

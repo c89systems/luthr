@@ -498,15 +498,25 @@ static int db_upvaluejoin (lua_State *L) {
 ** thread (if there is one)
 */
 void luaB_runhook (lua_State *L, lua_Debug *ar) {
-  LuaNativeRoot registry;
+  TValue binding;
   TValue key;
   const TValue *hooks;
   lu_byte tag;
-  luaR_pushroot(L, &registry);
-  luaA_getregistry(L, &registry);
-  luaC_tracevalue(L, &registry.value);
-  luaA_pushstringfield(L, &registry.value, debugname(L, LUA_DEBUG_HOOK_KEY));
-  luaR_poproot(L, &registry);
+  /* Cache only the registry binding. A miss can invoke __index and
+  ** the thread's entry in the weak hook table can change on every call. */
+  if (luaA_readregistryfield(L, HOOKKEY, &binding)) {
+    luaC_tracevalue(L, &binding);
+    setobj2s(L, L->top.p, &binding);
+    api_incr_top(L);
+  }
+  else {
+    LuaNativeRoot registry;
+    luaR_pushroot(L, &registry);
+    luaA_getregistry(L, &registry);
+    luaC_tracevalue(L, &registry.value);
+    luaA_pushstringfield(L, &registry.value, debugname(L, LUA_DEBUG_HOOK_KEY));
+    luaR_poproot(L, &registry);
+  }
   hooks = s2v(L->top.p - 1);
   api_check(L, ttistable(hooks), "table expected");
   setthvalue(L, &key, L);

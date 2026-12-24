@@ -183,6 +183,11 @@ They validate the registry binding, table layout and partition revision.
 A native stack claim can reuse an existing snapshot. Refreshing one
 requires shared read access to the registry storage.
 
+Lua debug hooks use this cache for the registry binding of the hook
+table. Each event still looks up the current thread in that table, so
+replacing the hook takes effect on the next event. A missing registry
+field follows the ordinary `__index` path.
+
 ### Returning results and sharing captures
 
 After a guarded host read, a successful `lua_resume` back to the base
