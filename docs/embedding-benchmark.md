@@ -51,6 +51,11 @@ resumes, validates and copies the result, pops it and releases the reference.
 The hook models installation and instruction counting. The lookup normally
 finishes before the hook fires.
 
+For a single reader without a writer, the host runs the loop on the
+calling thread. With multiple readers or a writer, the host starts a
+thread per reader and one for the writer if present. Warmup still runs on the
+calling thread. The timed loop starts after all workers are ready.
+
 | Operation | Measured input |
 | --- | --- |
 | constant | No argument, fixed generation and answer |
@@ -165,8 +170,9 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
   outside that timer. The host sums elapsed times across readers in
   `service_ns`, so overlapping calls can make this exceed `wall_ns`.
   It pools individual read latencies to compute `p50_ns` and `p99_ns`.
-  `summary.tsv` reports medians across processes, including the median
-  of process p99s.
+  In `summary.tsv`, `mean_ns` is the median of `service_ns / completed`
+  across processes. The percentile columns report the median of each
+  process percentile.
 * `requests_s` is `1e9 * completed / wall_ns`. The wall clock covers
   the entire reader loop, including path formatting and answer checks.
   With multiple threads it runs from release through all joins, including
@@ -187,8 +193,10 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
   do not contribute to `busy`. The raw `latest_read` column reports the
   highest generation seen by any reader during the loop. The per-reader
   generation checks after the final collection are outside the timers.
-  Publication time starts when the writer begins a call and includes
-  admission, build and publication. It excludes time awaiting the signal.
+  The raw `publish_ns` sums writer call times and `max_publish_ns` gives
+  the longest writer call. Each includes admission, building and publishing
+  the snapshot and consuming the result. Time awaiting the signal is
+  outside the writer timer.
 * Memory runs cover all four fresh operations and reused lookup with
   16,384 routes and generational collection. Both hosts use the same
   counting allocator. It counts successful nonzero allocations, including
@@ -202,6 +210,22 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
   the actual number of slots or stacks later, so `sweep_records` cannot
   tell you how many objects the collector freed.
   Neither instrumented timing is a production comparison.
+
+## Reading a CPU profile
+
+A whole-process profile includes VM setup, warmup, collections, shutdown
+and sorting the latency samples. The host sorts after both the reader
+loop and the final collection. Sorting costs can appear prominently in
+`perf report` even though they contribute to neither `wall_ns` nor
+`cpu_ns_per_call`.
+
+The two runtimes can also pay for earlier allocations at different
+points in a read. For example, Luthr can assist the collector while
+[creating a coroutine](parallel-state-design.md#host-coroutines-and-guarded-reads).
+In a lazy read, the host creates the transaction before entering Lua,
+but the C callback creates the fetch object inside `lua_resume` or
+`lua_pcall`. Compare the complete read when assessing a change to
+either phase.
 
 ## Comparing close results
 

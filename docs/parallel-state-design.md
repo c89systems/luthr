@@ -39,15 +39,28 @@ object's slow path. Weak-reference reads account for the collector's phase.
 
 ### Host coroutines and guarded reads
 
-The main stack can construct a host coroutine with an inline stack and
-publish its participation record before returning the child. Pushing
-the child clears the main stack's top-relative result view and leaves
-existing arguments in place. The main stack gate serializes these
-publications. Under the world mutex, a scanner
+At the main stack's base C frame, `lua_newthread` can allocate the
+coroutine, its extra space and its initial Lua value stack in one block.
+The main stack supplies the block from its allocation cache. The child can
+separately borrow the VM's [host allocation cache](#allocation-and-garbage-collection)
+for objects it creates. Each call creates a distinct Lua thread, even
+when the allocator reuses storage from a collected thread.
+
+The bounded constructor requires the main stack to be on a publisher
+list and its current page to have a free block. It checks GC pressure
+before taking the block. If the check or reservation fails,
+managed entry checks for collector work and can refill the page or fall
+back to separate allocations. The cost of `lua_newthread` can therefore
+include collection work triggered by earlier calls.
+
+The main stack publishes the inline child's participation record before
+returning it. The bounded push clears the main stack's top-relative
+result view and leaves existing arguments in place. The main stack
+gate serializes these publications. Under the world mutex, a scanner
 takes the pending list as a batch and links it into the participant list.
-A stop request precedes the scan. After joining the main stack, the
-collector takes any children published during the stop before inspecting
-the quiescent heap.
+When stopping the VM, the collector requests the stop before scanning.
+After joining the main stack, it takes any children published during
+the stop before inspecting the quiescent heap.
 
 The main stack records the current storage epoch before publishing an
 inline child. The child has no outstanding storage borrows. Its first
