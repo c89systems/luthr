@@ -11,6 +11,7 @@ closed loop of checked lookups.
 ```sh
 make benchmark-embed
 EMBED_SUITE=serial EMBED_SAMPLES=5 EMBED_CALLS=50000 make benchmark-embed
+EMBED_SUITE=contention make benchmark-embed
 ```
 
 Set `EMBED_RELEASE` or `EMBED_BASELINE`, or both, to the paths of locally
@@ -24,7 +25,8 @@ The runner rotates launch order across fresh processes and pins the
 entire process to a common mask for each case. `EMBED_SAMPLES` accepts
 1 to 999 samples (default 5) and `EMBED_CALLS` accepts 4 to 10,000,000
 calls per reader (default 50,000). `EMBED_SUITE` selects `all` (default),
-`serial`, `concurrent` or `memory`. Each reader performs 1,000 untimed
+`serial`, `concurrent`, `memory` or the separate `contention` diagnostic.
+`all` runs the first three suites. Each reader performs 1,000 untimed
 warmups before a full collection. The host warms the readers one at a
 time before starting any provider threads. Both runtimes use seed zero
 and the selected collector. Timing runs use `luaL_alloc`. Each VM preloads
@@ -109,6 +111,31 @@ in its result, the requested key and monotonicity on that reader. A final
 lookup per reader must see generation four. Independent VMs have no
 shared publication and are omitted here.
 
+### Diagnosing host mutex contention
+
+`EMBED_SUITE=contention` repeats the concurrent cases where readers
+take the host mutex. This includes a single reader with a writer when
+affinity allows only one CPU. Separate host binaries record the mutex
+wait for each read using the existing clock samples. Storing these
+measurements between reads can change scheduling. Compare runtimes
+within this suite and use the ordinary concurrent runs for performance
+decisions.
+
+The diagnostic adds three columns to `summary.tsv`. Each reports the
+median of the process samples.
+
+| Column | Computation within one process |
+| --- | --- |
+| `wait_p99_ns` | 99th percentile of reader mutex acquisition times |
+| `outside_wait_p99_ns` | 99th percentile after subtracting each read's own wait from its elapsed time |
+| `tail_wait_pct` | Percentage of total elapsed read time spent acquiring the mutex among reads at or above the process's end-to-end p99, including ties |
+
+Time outside acquisition includes host work, unlocking and any scheduling
+delays. The two component percentiles can come from different reads and
+need not add up to the end-to-end p99. The raw sample includes both
+percentiles and the sums `tail_wait_ns` and `tail_service_ns` used for
+the percentage. Writer waits are excluded.
+
 ## Output files and units
 
 Each run creates a directory under `build/release/benchmarks/embed/`.
@@ -133,10 +160,9 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
 * `host_wait_ns` sums time spent acquiring the host mutex on reads.
   `wait_ns_per_call` summarizes the average wait per read. For each raw
   sample, `(service_ns - host_wait_ns) / completed` gives the mean time
-  outside mutex acquisition, including host work and unlocking. The host
-  keeps no per-read wait samples, so subtracting the average wait from
-  p99 cannot isolate VM latency. Compare p99 alongside throughput,
-  especially when several readers contend for the same VM.
+  outside mutex acquisition, including host work and unlocking. Only the
+  contention diagnostic pairs each read with its own wait. Compare
+  end-to-end p99 alongside throughput when readers share a VM.
 * SDK queueing is included in latency. The raw `busy` column sums reader
   admission retries.
   The writer retries a busy call inside its publication timer. Its retries

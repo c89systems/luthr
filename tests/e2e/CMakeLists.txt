@@ -88,7 +88,7 @@ foreach(runtime IN ITEMS upstream luthr)
 endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  foreach(runtime IN ITEMS upstream luthr sweep)
+  foreach(runtime IN ITEMS upstream luthr sweep upstream_waits luthr_waits)
     luthr_test_program(embed_${runtime} embed.c)
     set_target_properties(embed_${runtime} PROPERTIES C_STANDARD 99)
     target_compile_options(embed_${runtime} PRIVATE -Wall -Wextra -Werror)
@@ -100,7 +100,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       continue()
     endif()
     target_include_directories(embed_${runtime} BEFORE PRIVATE "${reference_dir}")
-    if(runtime STREQUAL "upstream")
+    if(runtime MATCHES "_waits$")
+      target_compile_definitions(embed_${runtime} PRIVATE EMBED_WAITS)
+      set_target_properties(embed_${runtime} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    endif()
+    if(runtime MATCHES "^upstream")
       target_link_libraries(embed_${runtime} PRIVATE upstream_lua_reference)
     else()
       target_compile_definitions(embed_${runtime} PRIVATE EMBED_SDK)
@@ -141,7 +145,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "$<TARGET_FILE_DIR:embed_luthr>" "$<TARGET_FILE:luthr_shared>"
         "$<TARGET_FILE:upstream_lua_reference>" "${PROJECT_BINARY_DIR}/benchmarks/embed"
         "${CMAKE_BUILD_TYPE}" "${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}"
-      DEPENDS embed_luthr embed_upstream embed_sweep VERBATIM USES_TERMINAL)
+      DEPENDS embed_luthr embed_upstream embed_sweep embed_luthr_waits embed_upstream_waits
+      VERBATIM USES_TERMINAL)
   endif()
 endif()
 

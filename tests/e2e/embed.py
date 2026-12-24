@@ -18,9 +18,16 @@ FIELDS = ("service_ns final_gc_cpu_ns completed wall_ns cpu_ns p50_ns p99_ns "
           "latest_read publish_ns max_publish_ns").split()
 CASES = "operation mode readers routes varied updates metered collector".split()
 SDK = {"idle", "registered", "per-thread"}
+WAITS = "wait_p99_ns outside_wait_p99_ns tail_wait_ns tail_service_ns".split()
 
 
 def cases(suite, budget):
+    if suite == "contention":
+        for case in cases("concurrent", budget):
+            _, mode, readers, _, _, updates, _, _ = case
+            if mode in ("fresh", "reuse", "idle") and (readers > 1 or updates):
+                yield case
+        return
     if suite in ("all", "serial"):
         for collector in ("incremental", "generational"):
             for routes in (64, 16384):
@@ -47,7 +54,7 @@ def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def attempt(directory, token, program, library, policy, args, mask, sweep):
+def attempt(directory, token, program, library, policy, args, mask, extra):
     cmd = ["taskset", "-c", mask]
     if library:
         cmd.extend(["env", f"LD_PRELOAD={library}", f"EMBED_LIBRARY={library}"])
@@ -62,11 +69,15 @@ def attempt(directory, token, program, library, policy, args, mask, sweep):
     if proc.returncode:
         return {"status": proc.returncode}
     values = proc.stdout.split()
-    if len(values) != len(FIELDS) + sweep or not all(v.isdigit() for v in values):
+    if len(values) != len(FIELDS) + len(extra) or not all(v.isdigit() for v in values):
         return {"status": "invalid"}
-    row = dict(zip(FIELDS, map(int, values[sweep:])))
-    if sweep:
-        row["sweep_records"] = int(values[0])
+    row = dict(zip(extra + FIELDS, map(int, values)))
+    if extra == WAITS and (row["wait_p99_ns"] > row["p99_ns"] or
+                           row["outside_wait_p99_ns"] > row["p99_ns"] or
+                           not (row["tail_wait_ns"] <= row["host_wait_ns"] <= row["service_ns"]) or
+                           not (row["tail_wait_ns"] <= row["tail_service_ns"] <= row["service_ns"]) or
+                           not row["tail_service_ns"]):
+        return {"status": "invalid"}
     if (row["completed"] != args[2] * args[3] or not row["wall_ns"] or
             row["p50_ns"] > row["p99_ns"] or row["latest_read"] > args[6]):
         return {"status": "invalid"}
@@ -78,8 +89,10 @@ def main():
     suite = os.getenv("EMBED_SUITE", "all")
     calls = int(os.getenv("EMBED_CALLS", "50000"))
     samples = int(os.getenv("EMBED_SAMPLES", "5"))
-    if suite not in ("all", "serial", "memory", "concurrent"):
-        sys.exit("EMBED_SUITE must be all, serial, memory or concurrent")
+    if suite not in ("all", "serial", "memory", "concurrent", "contention"):
+        sys.exit("EMBED_SUITE must be all, serial, memory, concurrent or contention")
+    contention = suite == "contention"
+    suffix = "_waits" if contention else ""
     if not (4 <= calls <= 10000000 and 1 <= samples <= 999):
         sys.exit("EMBED_CALLS must be 4..10000000 and EMBED_SAMPLES 1..999")
     cpus = sorted(os.sched_getaffinity(0))[:3]
@@ -96,8 +109,9 @@ def main():
                                       dir=output))
     print("Embedding results:", directory, flush=True)
     hashes = {k: digest(v) for k, v in libs.items()}
+    hosts = ("upstream", "luthr") if contention else ("upstream", "luthr", "sweep")
     for path in [policy, policy.with_suffix(".c"), Path(__file__),
-                 *[binary / ("embed_" + k) for k in ("upstream", "luthr", "sweep")]]:
+                 *[binary / ("embed_" + k + suffix) for k in hosts]]:
         hashes[path.name] = digest(path)
     git = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True)
     metadata = dict(revision=git.stdout.decode().strip(), sha256=hashes, samples=samples,
@@ -107,13 +121,17 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     failed = False
     with (directory / "samples.tsv").open("w") as data, (directory / "summary.tsv").open("w") as summary:
+        diagnostics = WAITS if contention else []
         raw = csv.DictWriter(data, ["case", "runtime", *CASES, "cpus", "sample", "status",
-                                    *FIELDS, "sweep_records"], delimiter="\t", lineterminator="\n")
+                                    *FIELDS, "sweep_records", *diagnostics],
+                             delimiter="\t", lineterminator="\n")
         raw.writeheader()
         table = csv.writer(summary, delimiter="\t", lineterminator="\n")
-        table.writerow(["case", "runtime", *CASES, "successes", "requests_s", "mean_ns",
-                        "p50_ns", "p99_ns", "cpu_ns_per_call", "wait_ns_per_call",
-                        "allocs_per_call", "bytes_per_call", "swept_per_call"])
+        metrics = ["requests_s", "mean_ns", "p50_ns", "p99_ns", "cpu_ns_per_call",
+                   "wait_ns_per_call", "allocs_per_call", "bytes_per_call", "swept_per_call"]
+        if contention:
+            metrics.extend(["wait_p99_ns", "outside_wait_p99_ns", "tail_wait_pct"])
+        table.writerow(["case", "runtime", *CASES, "successes", *metrics])
         for index, case in enumerate(cases(suite, len(cpus)), 1):
             op, mode, readers, routes, varied, updates, metered, gc = case
             mask = ",".join(map(str, cpus if varied or readers > 1 else cpus[:1]))
@@ -125,10 +143,11 @@ def main():
             for sample in range(1, samples + 1):
                 turn = (sample - 1) % len(runtimes)
                 for name in runtimes[turn:] + runtimes[:turn]:
-                    program = binary / ("embed_" + (name if name in ("upstream", "sweep") else "luthr"))
+                    host = name if name in ("upstream", "sweep") else "luthr"
+                    program = binary / ("embed_" + host + suffix)
                     token = f"{index}-{name}-{sample}"
                     row = attempt(directory, token, program, libs.get(name), policy, args,
-                                  mask, int(name == "sweep"))
+                                  mask, ["sweep_records"] if name == "sweep" else diagnostics)
                     raw.writerow(dict(zip(CASES, case), case=index, runtime=name, cpus=mask,
                                       sample=sample, **row))
                     data.flush()
@@ -138,7 +157,7 @@ def main():
                     else:
                         results[name].append(row)
             for name, rows in results.items():
-                values = ["-"] * 9
+                values = ["-"] * len(metrics)
                 if len(rows) == samples:
                     def median(f):
                         return round(statistics.median(f(r) for r in rows), 3)
@@ -150,6 +169,10 @@ def main():
                               median(lambda r: r["allocations"]/r["completed"]) if metered else "-",
                               median(lambda r: r["requested_bytes"]/r["completed"]) if metered else "-",
                               median(lambda r: r["sweep_records"]/r["completed"]) if name=="sweep" else "-"]
+                    if contention:
+                        values.extend([median(lambda r: r["wait_p99_ns"]),
+                                       median(lambda r: r["outside_wait_p99_ns"]),
+                                       median(lambda r: 100*r["tail_wait_ns"]/r["tail_service_ns"])])
                 table.writerow([index, name, *case, len(rows), *values])
                 print(index, name, *case, *values, flush=True)
             summary.flush()

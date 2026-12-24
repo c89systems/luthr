@@ -54,6 +54,9 @@ struct worker {
   struct vm *vm;
   unsigned index, busy, last;
   uint64_t *latencies, wait;
+#ifdef EMBED_WAITS
+  uint64_t *waits;
+#endif
   pthread_t thread;
 };
 struct request {
@@ -356,7 +359,13 @@ static void *execute(void *context) {
         check(!pthread_cond_signal(&r->changed));
         check(!pthread_mutex_unlock(&r->lock));
       }
+#ifdef EMBED_WAITS
+      uint64_t before = worker->wait;
+#endif
       lookup(worker, i, &worker->latencies[i]);
+#ifdef EMBED_WAITS
+      worker->waits[i] = worker->wait - before;
+#endif
     }
   }
   return NULL;
@@ -365,6 +374,37 @@ static int compare(const void *a, const void *b) {
   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
   return (x > y) - (x < y);
 }
+
+#ifdef EMBED_WAITS
+/* Keep each wait paired with its read through the end of timing. The
+ * slowest reads need not be the reads with the longest lock waits. */
+static void report_waits(uint64_t *latencies, uint64_t *waits, size_t total,
+                         uint64_t expected) {
+  size_t rank = total - total / 100 - 1;
+  uint64_t sum = 0, tail_wait = 0, tail_service = 0;
+  uint64_t *scratch = calloc(total, sizeof(*scratch));
+  check(scratch);
+  memcpy(scratch, latencies, total * sizeof(*scratch));
+  qsort(latencies, total, sizeof(*latencies), compare);
+  uint64_t threshold = latencies[rank];
+  for (size_t i = 0; i < total; ++i) {
+    check(waits[i] <= scratch[i]);
+    sum += waits[i];
+    if (scratch[i] >= threshold) {
+      tail_wait += waits[i];
+      tail_service += scratch[i];
+    }
+    scratch[i] -= waits[i];
+  }
+  check(sum == expected);
+  qsort(scratch, total, sizeof(*scratch), compare);
+  qsort(waits, total, sizeof(*waits), compare);
+  printf("%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t", waits[rank],
+         scratch[rank], tail_wait, tail_service);
+  free(scratch);
+}
+#endif
+
 static unsigned number(const char *text, unsigned low, unsigned high) {
   char *end;
   unsigned long n = strtoul(text, &end, 10);
@@ -440,6 +480,10 @@ int main(int argc, char **argv) {
   size_t total = (size_t)o->readers * o->calls;
   uint64_t *latencies = calloc(total, sizeof(*latencies));
   check(latencies);
+#ifdef EMBED_WAITS
+  uint64_t *waits = calloc(total, sizeof(*waits));
+  check(waits);
+#endif
   check(!pthread_mutex_init(&run.lock, NULL));
   check(!pthread_cond_init(&run.changed, NULL));
   for (unsigned i = 0; i < count; i++)
@@ -451,6 +495,9 @@ int main(int argc, char **argv) {
     w->vm = &vms[i % count];
     if (i < o->readers) {
       w->latencies = &latencies[(size_t)i * o->calls];
+#ifdef EMBED_WAITS
+      w->waits = &waits[(size_t)i * o->calls];
+#endif
       for (unsigned j = 0; j < 1000; j++)
         lookup(w, j, w->latencies);
       w->wait = 0;
@@ -512,7 +559,12 @@ int main(int argc, char **argv) {
     teardown(&vms[i], o->readers);
   check(!pthread_mutex_destroy(&run.lock));
   check(!pthread_cond_destroy(&run.changed));
+#ifdef EMBED_WAITS
+  report_waits(latencies, waits, total, wait);
+  free(waits);
+#else
   qsort(latencies, total, sizeof(*latencies), compare);
+#endif
   printf("%" PRIu64 "\t%" PRIu64 "\t%zu\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
          "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
          "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%" PRIu64 "\t%" PRIu64 "\n",
