@@ -26,7 +26,8 @@ def cases(suite, budget):
             for routes in (64, 16384):
                 for op in ("constant", "lookup", "eager", "lazy"):
                     yield op, "fresh", 1, routes, 0, 0, 0, collector
-                yield "lookup", "reuse", 1, routes, 0, 0, 0, collector
+                for op in ("lookup", "eager", "lazy"):
+                    yield op, "reuse", 1, routes, 0, 0, 0, collector
     if suite in ("all", "memory"):
         for op in ("constant", "lookup", "eager", "lazy"):
             yield op, "fresh", 1, 16384, 0, 0, 1, "generational"

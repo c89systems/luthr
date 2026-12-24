@@ -53,8 +53,12 @@ builds the whole transaction before entering Lua. In the lazy case a C
 `__index` method builds and stores `sf` on first access. Both cases then
 call the same C method to read the path. Only `sf` has a fetch method.
 
-The **reuse** control runs only the lookup workload. It keeps a rooted
-coroutine, reinstalls the hook and uses `lua_pcall` in place of `lua_resume`.
+The serial **reuse** control runs lookup, eager and lazy with the same
+route counts and collectors as their fresh counterparts. It keeps one
+coroutine rooted across calls, reinstalls the hook and uses `lua_pcall`.
+Each eager or lazy call still builds a new transaction. The timing
+difference includes the cost of switching from `lua_resume` to
+`lua_pcall` as well as coroutine creation and registry bookkeeping.
 These handlers never expose the executing coroutine. Reuse requires
 separate consideration for yielding or stateful handlers.
 
@@ -85,7 +89,7 @@ the maximum reader count to one.
 In `fresh`, `reuse` and `idle`, the host holds a mutex across the call
 whenever multiple readers or a writer use the VM. This includes preparing
 arguments, consuming results and releasing any registry reference.
-The fixed-key eager control runs in `fresh` and `separate` only.
+The concurrent fixed-key eager control runs in `fresh` and `separate` only.
 
 The `registered` and `per-thread` cases use the SDK's protected callback
 boundary and copy out plain data. They exclude transaction objects and
@@ -111,7 +115,9 @@ Each run creates a directory under `build/release/benchmarks/embed/`.
 `metadata.json` records hashes, compiler, config, sample count and affinity.
 `samples.tsv` contains raw nanoseconds, counts and heap bytes, plus each
 attempt's status. Individual output files use case number, runtime and
-sample number. A failed sample suppresses the entire cell's summary.
+sample number. Case numbers follow the selected suite's iteration order.
+Match runs by workload columns and CPU mask when comparing different
+suites or revisions. A failed sample suppresses the entire cell's summary.
 
 * Each reader times the entire call, including admission, host lock waits
   and result copying. Path formatting and independent answer checks are
@@ -125,10 +131,12 @@ sample number. A failed sample suppresses the entire cell's summary.
   all process threads and a final full collection. Heap counts come from
   Lua after full collections and exclude memory used only by the C harness.
 * `host_wait_ns` sums time spent acquiring the host mutex on reads.
-  `wait_ns_per_call` summarizes the average wait per read. The host
-  keeps no per-read wait samples, so subtracting this average from p99
-  cannot isolate VM latency. Compare p99 alongside throughput, especially
-  when several readers contend for the same VM.
+  `wait_ns_per_call` summarizes the average wait per read. For each raw
+  sample, `(service_ns - host_wait_ns) / completed` gives the mean time
+  outside mutex acquisition, including host work and unlocking. The host
+  keeps no per-read wait samples, so subtracting the average wait from
+  p99 cannot isolate VM latency. Compare p99 alongside throughput,
+  especially when several readers contend for the same VM.
 * SDK queueing is included in latency. The raw `busy` column sums reader
   admission retries.
   The writer retries a busy call inside its publication timer. Its retries
@@ -137,12 +145,14 @@ sample number. A failed sample suppresses the entire cell's summary.
   generation checks after the final collection are outside the timers.
   Publication time starts when the writer begins a call and includes
   admission, build and publication. It excludes time awaiting the signal.
-* Memory runs substitute the same counting realloc allocator in both
-  hosts. Counts are backing allocator requests, including reallocations,
-  with the full requested sizes. The separate `sweep` diagnostic sums
-  the work counts passed to Luthr's static sweep scanner during the timed
-  window. A page claim counts pages inspected. A deferred list of detached
-  stacks taken as a unit counts as one at entry. The scanner determines
+* Memory runs cover all four fresh operations and reused lookup with
+  16,384 routes and generational collection. Both hosts use the same
+  counting allocator. It counts backing allocation requests, including
+  reallocations, at their full requested sizes. The separate `sweep`
+  diagnostic sums the work counts passed to Luthr's static sweep scanner
+  during the timed window. A page claim counts pages inspected.
+  A deferred list of detached stacks counts as one at entry when the
+  scanner takes the entire list as a unit. The scanner determines
   the actual number of slots or stacks later, so `sweep_records` cannot
   tell you how many objects the collector freed.
   Neither instrumented timing is a production comparison.
