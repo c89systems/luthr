@@ -572,27 +572,16 @@ void luaW_returnnative (lua_State *L, LuaWorldScope scope,
 }
 
 #if !defined(HARDSTACKTESTS)
-l_sinline uint64_t argumentstring (const char *bytes, size_t length, int tag) {
-  uint64_t address = cast(uintptr_t, bytes);
-  return LUA_ARGUMENT_TAG(tag) |
-    (address <= LUA_ARGUMENT_ADDRESS && length <= LUA_ARGUMENT_MAX_LENGTH
-      ? (cast(uint64_t, length) << LUA_ARGUMENT_LENGTH_SHIFT) | address : 0);
-}
-
-l_sinline uint64_t argumentshortstring (TString *string) {
-  return argumentstring(getshrstr(string), string->shrlen, LUA_VSHRSTR);
-}
-
 uint64_t luaW_packargument (const TValue *value) {
   int tag = ttypetag(value);
   switch (tag) {
     case LUA_VUSERDATA: return luaX_packuserdata(uvalue(value));
     case LUA_VLIGHTUSERDATA: return luaX_packpointer(pvalue(value), tag);
-    case LUA_VSHRSTR: return argumentshortstring(tsvalue(value));
+    case LUA_VSHRSTR: return luaX_packshort(tsvalue(value));
     case LUA_VLNGSTR: {
       size_t length;
       const char *bytes = getlstr(tsvalue(value), length);
-      return argumentstring(bytes, length, tag);
+      return luaX_packstring(bytes, length, tag);
     }
     case LUA_VNUMINT: {
       lua_Unsigned n = l_castS2U(ivalue(value));
@@ -646,16 +635,6 @@ luaAT_entry(, void, luaW_publishnativearguments,
                      __ATOMIC_RELEASE);
 }
 
-/* The loop owns the stack. The surrounding native activation already
-** offers its managed slot and pins this carrier. */
-void luaW_publishloopframe (lua_State *L, StkId func, unsigned status,
-                             LuaArgumentPublisher publish) {
-  luaD_initframe(L, L->ci->next, func, CIST_C | status,
-                 L->top.p + LUA_MINSTACK);
-  if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
-  else luaW_publishnativearguments(L, func);
-}
-
 /* A reusable frame with no inherited heap or API scope can be published
 ** before dispatch. A worker needs a pinned permit. An external provider
 ** already owns its native thread for the entire protected callback. */
@@ -696,15 +675,9 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
     luaC_notifybarriers(G(L));
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   L->private_spawn = 0;
-  /* A table and a short key are common on __index entry. Publish the
-  ** same two observations as the generic argument loop, in order. */
   if (L->top.p == func + 3 && ttistable(s2v(func + 1)) &&
-      ttisshrstring(s2v(func + 2))) {
-    __atomic_store_n(&L->stack_gate.arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&L->stack_gate.arguments[1],
-                     argumentshortstring(tsvalue(s2v(func + 2))), __ATOMIC_RELEASE);
-  }
+      ttisshrstring(s2v(func + 2)))
+    luaX_publishfield(&L->stack_gate, func + 1);
   else luaW_publishnativearguments(L, func);
   if (L->native_depth == 0) prefernativecarrier(L);
   L->native_depth++;

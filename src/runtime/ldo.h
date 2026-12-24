@@ -131,9 +131,6 @@ typedef void (*LuaArgumentPublisher)(LuaStackGate *gate, StkId arguments);
 LUAI_FUNC NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
                                                    unsigned status);
 LUAI_FUNC void luaW_finishnativeframe (lua_State *L, NativeStackContext *context);
-LUAI_FUNC void luaW_publishloopframe (lua_State *L, StkId func,
-                                      unsigned status,
-                                     LuaArgumentPublisher publish);
 LUAI_FUNC void luaW_publishnativearguments (lua_State *L, StkId func);
 LUAI_FUNC uint64_t luaW_packargument (const TValue *value);
 LUAI_FUNC void luaW_publishresults (lua_State *L, int results);

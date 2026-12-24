@@ -1433,6 +1433,8 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
                                                LuaArgumentPublisher publish) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
+  lua_assert(L->ci == caller && caller->next != NULL && L->top.p == argtop);
+  luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
 #if defined(__arm__)
   LuaStackGate *gate = &L->stack_gate;
   int observe = frame->stack_ticket ||
@@ -1445,9 +1447,9 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   {
     /* No separate argument observations to publish. */
     lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
-    luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
   }
-  else luaW_publishloopframe(L, func, status, publish);
+  else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
+  else luaW_publishnativearguments(L, func);
 #if defined(__arm__)
   if (observe) {
     /* loopcallcontext checked physical capacity. The new C frame
@@ -1549,15 +1551,6 @@ l_sinline __attribute__((always_inline)) int callloopnative (
 #else
 #define FIELD_SEQUENCE
 #endif
-
-/* SELF supplies the sole argument. Its type is the complete packed
-** observation and the actual receiver stays rooted in the C frame. */
-static FIELD_SEQUENCE void publishreceiver (LuaStackGate *gate, StkId arguments) {
-  lua_assert(luaW_packargument(s2v(arguments)) == LUA_ARGUMENT_TAG(LUA_VTABLE));
-  UNUSED(arguments);
-  __atomic_store_n(&gate->arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
-                   __ATOMIC_RELEASE);
-}
 
 /* The same bounded lookup serves __index and forwarded methods. Keep
 ** the common shared flat image close to the sequence and let the general
@@ -1676,7 +1669,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     setobj2s(L, func + 2, key);
     ++L->poll_remaining;  /* dispatch already charged the field */
     if (!callloopnative(&frame, context, func, func + 3, entry, 2, TABLE_INDEX,
-                        NULL, 0, mask)) {
+                        luaX_publishfield, 0, mask)) {
       --L->poll_remaining;
       goto miss;
     }
@@ -1714,7 +1707,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   L->top.p = func + 2;
   int host = initial && frame.detached;
   if (frame.detached)
-    publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), publishreceiver);
+    publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), luaX_publishreceiver);
   else frame.detached = luaW_trynativeframe(L, func, GETARG_C(entry[2]));
   if (frame.detached) {
     n = (*fvalue(&method))(L);

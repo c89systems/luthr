@@ -1077,12 +1077,12 @@ to managed execution at the first unfinished instruction. Yields and
 errors use the normal resume boundary.
 
 If the field is absent and `__index` is a light C function, a managed
-caller can withdraw once for both calls. On withdrawal the VM recognizes
-the table and short string argument pair and publishes the table type
-and packed key directly. A host that already holds the initial storage
-ticket uses the general argument publisher for the same pair. Both
-arguments stay on the traced stack. If another thread borrows the stack
-and replaces an argument, subsequent C API queries see the replacement.
+caller can withdraw once for both calls. Both managed callers and hosts
+holding the initial storage ticket publish the table type and the short
+string key directly. The key observation includes its byte length when
+its address fits the packed representation. Both arguments stay on the
+traced stack. If another thread borrows the stack and replaces an
+argument, subsequent C API queries see the replacement.
 
 After `__index` returns, a short storage claim protects the method lookup
 on the returned table. The receiver is the method's only argument, so the

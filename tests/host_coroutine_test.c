@@ -443,7 +443,8 @@ enum field_action {
   MOVE_RESULT,
   BORROW_RESULT,
   HOOK_RESULT,
-  CLOSE_RESULT
+  CLOSE_RESULT,
+  BINARY_FIELD
 };
 static enum field_action action;
 static int fields, methods, closed;
@@ -543,7 +544,11 @@ static void push_child(lua_State *L) {
 static int native_field(lua_State *L) {
   size_t len;
   require(lua_istable(L, 1) && lua_type(L, 2) == LUA_TSTRING);
-  require(!strcmp(lua_tolstring(L, 2, &len), "child") && len == 5);
+  const char *key = lua_tolstring(L, 2, &len);
+  if (action == BINARY_FIELD)
+    require(len == 6 && !memcmp(key, "ch\0ild", len));
+  else
+    require(len == 5 && !memcmp(key, "child", len));
   require(lua_gettop(L) == 2 && ++fields == 1);
   if (action == BORROW_STACK) {
     borrow_during_call(L);
@@ -630,6 +635,19 @@ static void check_field_calls(lua_State *L) {
   lua_pushcfunction(L, native_field);
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
+  /* The field key can contain a zero byte. Compare the direct resume
+   * with a return hook that keeps the call in the ordinary VM. */
+  require(luaL_dostring(L, "local function pair(a,b) return a,b end "
+                           "return function(x) "
+                           "return pair(x['ch\\0ild']:read()) end") == LUA_OK);
+  int binary = luaL_ref(L, LUA_REGISTRYINDEX);
+  action = BINARY_FIELD;
+  run_field(L, binary, 0, 0, 0);
+  for (int interval = 1; interval <= 16; ++interval) {
+    unsigned ordinary = run_field(L, binary, interval, 1, 0);
+    require(ordinary == run_field(L, binary, interval, 0, 0));
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, binary);
   /* Forward both open results, including with a leading argument and
    * a Lua caller requesting an extra result. Keep the vararg fallback
    * and the fixed-result method call in the same hook and yield matrix. */

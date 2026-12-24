@@ -76,6 +76,33 @@ l_sinline uint64_t luaX_packuserdata (Udata *object) {
   return luaX_packpointer(getudatamem(object), LUA_VUSERDATA);
 }
 
+l_sinline uint64_t luaX_packstring (const char *bytes, size_t length, int tag) {
+  uint64_t address = cast(uintptr_t, bytes);
+  return LUA_ARGUMENT_TAG(tag) |
+    (address <= LUA_ARGUMENT_ADDRESS && length <= LUA_ARGUMENT_MAX_LENGTH
+      ? (cast(uint64_t, length) << LUA_ARGUMENT_LENGTH_SHIFT) | address : 0);
+}
+
+l_sinline uint64_t luaX_packshort (TString *string) {
+  return luaX_packstring(getshrstr(string), string->shrlen, LUA_VSHRSTR);
+}
+
+/* Field dispatch has validated the receiver and key. Keep the actual
+** values in the C frame and publish the same observations as a generic call. */
+l_sinline void luaX_publishreceiver (LuaStackGate *gate, StkId arguments) {
+  lua_assert(ttistable(s2v(arguments)));
+  UNUSED(arguments);
+  __atomic_store_n(&gate->arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
+                   __ATOMIC_RELEASE);
+}
+
+l_sinline void luaX_publishfield (LuaStackGate *gate, StkId arguments) {
+  luaX_publishreceiver(gate, arguments);
+  lua_assert(ttisshrstring(s2v(arguments + 1)));
+  __atomic_store_n(&gate->arguments[1], luaX_packshort(tsvalue(s2v(arguments + 1))),
+                   __ATOMIC_RELEASE);
+}
+
 l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
   unsigned slot = cast_uint(idx) - 1u;
   unsigned result = ~cast_uint(idx);
