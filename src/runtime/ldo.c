@@ -2178,6 +2178,16 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
   return loopfieldfallback(frame, object, key, at, function);
 }
 
+#if !defined(HARDSTACKTESTS)
+/* Only a top-level host call at the first instruction can consume the
+** verified prefix. A nested call keeps its normal VM entry. */
+static FIELD_SEQUENCE int hostfieldentry (lua_State *L, CallInfo *ci) {
+  const Proto *p = ci_func(ci)->p;
+  return ci->previous == &L->base_ci && p->field_entry &&
+         ci->u.l.savedpc == p->code && startfields(L, ci, NULL);
+}
+#endif
+
 l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc,
                        int returnyield) {
   CallInfo *ci;
@@ -2186,10 +2196,12 @@ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc,
     ci->callstatus |= CIST_FRESH;  /* mark that it is a "fresh" execute */
 #if !defined(HARDSTACKTESTS)
     if (inc == 0 && startfields(L, ci, NULL)) return;  /* first resume */
-    /* A registered provider has already reacquired managed admission.
-    ** Keep the installed frame for argument setup and any side exit. */
-    if (inc == nyci && L->callback_active && ci_func(ci)->p->read_ticks &&
-        luaD_tryreadframe(L, ci)) {
+    /* A non-yieldable API call has already installed a managed frame.
+    ** A side exit keeps it for the first unfinished instruction. */
+    if (inc == nyci &&
+        ((L->callback_active && ci_func(ci)->p->read_ticks &&
+          luaD_tryreadframe(L, ci)) ||
+         (L->host_cache && hostfieldentry(L, ci)))) {
       L->nCcalls -= inc;
       return;
     }

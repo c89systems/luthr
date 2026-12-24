@@ -630,11 +630,76 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
   return count;
 }
 
+/* Keep the same host stack across protected calls, including errors.
+ * The stack prefix belongs to the host and a failed yield cannot suspend
+ * either native callback across the protected boundary. */
+static unsigned protected_field(lua_State *co, int ref, int interval,
+                                int full) {
+  fields = methods = closed = 0;
+  events = returned = 0;
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_createtable(co, 1, 1);
+  luaL_setmetatable(co, "field_receiver");
+  if (interval)
+    lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
+                interval);
+  int status = LUA_OK;
+  if (action == DIRECT)
+    lua_call(co, 1, 2);
+  else
+    status = lua_pcall(co, 1, 2, 0);
+  lua_sethook(co, NULL, 0, 0);
+  require(fields == 1 &&
+          methods == (action != FAIL_FIELD && action != YIELD_FIELD));
+  require(lua_tointeger(co, 1) == 73 && lua_status(co) == LUA_OK);
+  if (action == FAIL_FIELD || action == FAIL_METHOD || action == YIELD_FIELD ||
+      action == YIELD_METHOD) {
+    const char *reason = action == FAIL_FIELD    ? "failed field"
+                         : action == FAIL_METHOD ? "failed method"
+                                                 : "yield";
+    require(status == LUA_ERRRUN && lua_gettop(co) == 2);
+    require(strstr(lua_tostring(co, -1), reason));
+  } else {
+    require(status == LUA_OK && lua_gettop(co) == 3);
+    require(lua_tointeger(co, 2) == 31 && lua_tointeger(co, 3) == 47);
+  }
+  lua_settop(co, 1);
+  return events;
+}
+
+static void check_protected_fields(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaL_dostring(
+              L,
+              "local values = {[31] = 31, other = 47}\n"
+              "local function read(i) return values[i], values.other end\n"
+              "return function(x) return read(x.child:read()) end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(co, 73);
+  const enum field_action cases[] = {DIRECT,       FORWARDED,    ONE_RESULT,
+                                     FAIL_FIELD,   YIELD_FIELD,  FAIL_METHOD,
+                                     YIELD_METHOD, BORROW_STACK, GROW_STACK};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    action = cases[i];
+    protected_field(co, ref, 0, 0);
+  }
+  action = ONE_RESULT;
+  for (int interval = 1; interval <= 16; ++interval) {
+    unsigned ordinary = protected_field(co, ref, interval, 1);
+    require(ordinary == protected_field(co, ref, interval, 0));
+  }
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void check_field_calls(lua_State *L) {
   require(luaL_newmetatable(L, "field_receiver"));
   lua_pushcfunction(L, native_field);
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
+  check_protected_fields(L);
   /* The field key can contain a zero byte. Compare the direct resume
    * with a return hook that keeps the call in the ordinary VM. */
   require(luaL_dostring(L, "local function pair(a,b) return a,b end "

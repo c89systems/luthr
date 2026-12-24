@@ -1061,7 +1061,10 @@ Lua stack and performs method lookup under managed admission. A light
 C method can reuse the reserved C frame.
 
 On the first resume of a coroutine, the VM can enter this sequence
-directly after setting up the Lua frame. At load time it verifies that
+directly after setting up the Lua frame. A host that reuses a coroutine
+through `lua_call` or `lua_pcall` can enter the same sequence from the base
+frame while it holds the host cache. These calls retain their usual
+non-yieldable boundary and error handling. At load time the VM verifies that
 the function has fixed parameters and starts with the field access or
 a short series of upvalue reads followed by that access. The reads
 use the current upvalues on each resume. The VM takes this path only
