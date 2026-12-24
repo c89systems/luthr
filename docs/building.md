@@ -116,6 +116,17 @@ allocation/GC, weak references, finalizers, error/unwind behavior, coroutine
 ownership, scheduler fairness, blocking native calls, nested/foreign callbacks,
 affinity, budgets, tracing, cancellation, shutdown and bounded chunk pipes.
 
+On Linux and Apple Silicon, `make unit` runs the host coroutine tests under
+both collectors. Native `make test` runs them too. With a cross-compiling
+emulator configured, they stay in the unit suite. The tests cover stack
+handoff, yields, errors and changes to method bindings during a native
+`__index` call. To rerun both cases after a default unit build, use
+
+```sh
+ctest --test-dir build/debug -R '^host_coroutine_' \
+  --parallel 1 --output-on-failure --no-tests=error
+```
+
 Portable E2E programs run unchanged on pristine Lua 5.5.1 and Luthr, with output
 comparison in both collector modes. Bytecode is compiled by each compiler and
 executed by the other runtime. Generic native modules built against upstream

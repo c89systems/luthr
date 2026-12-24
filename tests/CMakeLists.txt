@@ -72,6 +72,16 @@ foreach(collector IN ITEMS incremental generational)
     PROPERTIES LABELS "smoke;unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
 
+luthr_test_program(host_coroutine_test host_coroutine_test.c)
+set_target_properties(host_coroutine_test PROPERTIES C_STANDARD 99)
+target_compile_options(host_coroutine_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(host_coroutine_test PRIVATE luthr_static Threads::Threads)
+foreach(collector IN ITEMS incremental generational)
+  add_test(NAME host_coroutine_${collector} COMMAND host_coroutine_test ${collector})
+  set_tests_properties(host_coroutine_${collector} PROPERTIES
+    LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
+endforeach()
+
 luthr_test_program(native_sdk_test native_sdk_test.c)
 set_target_properties(native_sdk_test PROPERTIES C_STANDARD 99)
 target_compile_options(native_sdk_test PRIVATE -Wall -Wextra -Werror)
@@ -266,16 +276,6 @@ foreach(case IN ITEMS managed_incremental managed_generational foreign_increment
   add_test(NAME api_region_${case} COMMAND api_region_test ${case})
   set_tests_properties(api_region_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
-endforeach()
-
-luthr_test_program(host_coroutine_test host_coroutine_test.c)
-set_target_properties(host_coroutine_test PROPERTIES C_STANDARD 99)
-target_compile_options(host_coroutine_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(host_coroutine_test PRIVATE luthr_static Threads::Threads)
-foreach(collector IN ITEMS incremental generational)
-  add_test(NAME host_coroutine_${collector} COMMAND host_coroutine_test ${collector})
-  set_tests_properties(host_coroutine_${collector} PROPERTIES
-    LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
 luthr_test_program(value_api_test value_api_test.c)
@@ -1625,11 +1625,15 @@ add_custom_target(smoke_build DEPENDS luthr luthrc lua_facade_static lua_facade_
 if(LUTHR_PERFORMANCE_GATE)
   add_dependencies(smoke_build benchmark_upstream benchmark_luthr scheduled_embedded)
 endif()
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_dependencies(smoke_build host_coroutine_test)
+  set_property(TEST host_coroutine_incremental host_coroutine_generational APPEND PROPERTY LABELS smoke)
+endif()
 if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
-  add_dependencies(smoke_build host_coroutine_test gc_controller_test gc_pacing_test
+  add_dependencies(smoke_build gc_controller_test gc_pacing_test
     page_ownership_test scheduled_gc_control scheduled_gc_profile allocation_pool_test
     embed_luthr embed_upstream)
-  set_property(TEST allocation_pool_custom_spares host_coroutine_incremental host_coroutine_generational
+  set_property(TEST allocation_pool_custom_spares
     gc_controller_single_incremental gc_controller_single_generational gc_controller_private_turnover
     gc_pacing_sweep_slice page_ownership_private_cache page_ownership_host_growth APPEND PROPERTY LABELS smoke)
 endif()
@@ -1637,7 +1641,8 @@ endif()
 # Deliberately small implementation sample. Full suites remain final gates.
 add_custom_target(unit_build DEPENDS luthr luthrc luthr_static luthr_shared luthr_test_host
   lua_facade_static lua_facade_shared native_roots_test fiber_vm_test
-  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test native_dispatch_test)
+  public_tasks_test public_tasks_shared sdk_consumer_smoke native_sdk_test native_dispatch_test
+  host_coroutine_test)
 if(TARGET worker_stack_test)
   foreach(suite IN ITEMS unit_build smoke_build)
     add_dependencies(${suite} worker_stack_test lua_native_stack_static lua_native_stack_shared)
@@ -1648,7 +1653,7 @@ if(TARGET lua_random_os_test)
   add_dependencies(unit_build lua_random_os_test)
 endif()
 if(NOT APPLE)
-add_dependencies(unit_build execution_wait_test host_coroutine_test
+add_dependencies(unit_build execution_wait_test
   capture_cells_test closure_cache_test execution_context_test api_region_test stack_admission_test gc_admission_test value_api_test table_read_test memory_publication_test
   allocation_pool_test allocator_admission_test allocator_interposition_test page_ownership_test gc_pacing_test gc_controller_test
   gc_barriers_test gc_availability_test gc_scheduler_test gc_directory_test gc_requests_test gc_reclamation_test gc_tracing_test finalizer_work_test

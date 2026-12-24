@@ -737,6 +737,21 @@ static int read_second(lua_State *L) {
   return 1;
 }
 
+/* SELF must see the method installed by the preceding GETFIELD, even
+ * when the same receiver layout and method slot were used last time. */
+static int replace_child_method(lua_State *L) {
+  child_index(L);
+  require(lua_getmetatable(L, -1));
+  require(lua_getfield(L, -1, "read") == LUA_TFUNCTION);
+  lua_CFunction old = lua_tocfunction(L, -1);
+  require(old == read_first || old == read_second);
+  lua_pop(L, 1);
+  lua_pushcfunction(L, old == read_first ? read_second : read_first);
+  lua_setfield(L, -2, "read");
+  lua_pop(L, 1);
+  return 1;
+}
+
 /* Reuse one call site across unrelated layouts. A replacement light C
  * function has the same value tag and can occupy the very same slot. */
 static void check_method_replacement(lua_State *L) {
@@ -747,7 +762,13 @@ static void check_method_replacement(lua_State *L) {
   lua_pushcfunction(L, child_index);
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
-  for (int i = 0; i < 32; ++i) {
+  for (int i = 0; i < 64; ++i) {
+    if (i == 32) {
+      require(luaL_getmetatable(L, "indexed_parent") == LUA_TTABLE);
+      lua_pushcfunction(L, replace_child_method);
+      lua_setfield(L, -2, "__index");
+      lua_pop(L, 1);
+    }
     const char *name = (i & 2) ? "wide_child" : "small_child";
     if (luaL_newmetatable(L, name)) {
       lua_pushvalue(L, -1);
@@ -761,8 +782,12 @@ static void check_method_replacement(lua_State *L) {
         lua_rawset(L, -3);
       }
     }
-    lua_pushcfunction(L, (i & 1) ? read_second : read_first);
-    lua_setfield(L, -2, "read");
+    /* Each pair leaves read_second installed. In the second half only
+     * __index changes the binding, starting each pair with read_first. */
+    if (i < 32) {
+      lua_pushcfunction(L, (i & 1) ? read_second : read_first);
+      lua_setfield(L, -2, "read");
+    }
     lua_pop(L, 1);
     if (i % 7 == 0)
       lua_gc(L, LUA_GCCOLLECT);
