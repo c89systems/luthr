@@ -101,21 +101,6 @@ void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
   luaX_checksync(pthread_mutex_unlock(control));
 }
 
-/* Under world and shard, permanently close the single-driver slot before
-** publishing stop. Either a peer already committed delivery, or we inherit
-** the live wait and all subsequent registration uses the control lock. */
-static void takewait (LuaTaskRoot *task) {
-  static LuaStopWait closed;
-  if (task->detached) {
-    LuaStopWait *wait = __atomic_exchange_n(&task->offered, &closed,
-                                             __ATOMIC_ACQ_REL);
-    if (wait != NULL && wait != &closed) {
-      lua_assert(task->stop_wait == NULL);
-      task->stop_wait = wait;
-    }
-  }
-}
-
 int luaTK_requeststop (LuaTaskRoot *task) {
   LuaWorld *world;
   LuaStopWait *wait = NULL;
@@ -130,7 +115,7 @@ int luaTK_requeststop (LuaTaskRoot *task) {
   cleanup = luaTK_scoped(task) && (running || task->phase == LUA_TASK_RETURNED ||
                                    task->phase == LUA_TASK_FINISHING);
   if (running || cleanup) {
-    takewait(task);
+    luaQ_closeoffer(task);
     if (running) requeststop(task);
     if (cleanup) task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
 #if defined(LUA_USE_POSIX)
@@ -189,7 +174,7 @@ int luaTK_shutdown (global_State *global) {
 #endif
   luaTK_eachroot(global, task) {
     LuaStopWait *wait;
-    takewait(task);
+    luaQ_closeoffer(task);
     wait = task->stop_wait;
     if (task->phase == LUA_TASK_ADMITTED || task->phase == LUA_TASK_RUNNING)
       requeststop(task);

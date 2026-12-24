@@ -36,7 +36,7 @@ typedef struct Pipe {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   LuaWaiter *waiters;
-  LuaWaiter *direct;  /* object gate, sole waiter until ordinary admission */
+  LuaTaskRoot *direct;  /* object gate, sole offer until ordinary admission */
   LuaWaitQueue space;  /* scheduled channel senders without an offer */
   LuaWaitQueue data;  /* scheduled channel receivers */
   unsigned capacity, head, count, calls, sending, receiving;
@@ -285,7 +285,7 @@ static void committransfer (lua_State *L, Pipe *pipe, LuaWaiter *peer,
   (*waiting)--;
   pipe->calls--;
   peer->transfer->committed = 1;
-  luaQ_takewaiter(peer);
+  lua_assert(peer->link == NULL);
   luaSC_wakechannel(L, peer);
 }
 
@@ -561,15 +561,18 @@ static int firstwait (lua_State *L, Access *access, LuaExecution *execution,
   /* A debug write can leave an object in an empty channel. Overwriting
   ** it requires the ordinary barrier path before withdrawal. */
   if (sending && iscollectable(transfer.slot)) return -1;
-  if (!luaSC_offerchannel(L, execution, &wait, &pipe->mutex, &pipe->waiters,
-                          sending ? NULL : &pipe->data, &transfer)) return -1;
+  wait.mutex = &pipe->mutex;
+  wait.waiter.link = sending ? &pipe->waiters : &pipe->data.head;
+  wait.waiter.queue = sending ? NULL : &pipe->data;
+  wait.waiter.transfer = &transfer;
+  pipe->direct = luaSC_offerchannel(L, execution, &wait);
+  if (pipe->direct == NULL) return -1;
   if (sending) {
     lua_assert(pipe->rendezvous && pipe->capacity == 1 && pipe->head == 0);
     luaA_store(L, transfer.slot, s2v(L->ci->func.p + 2));
     pipe->count = 1;
     pipe->pending = &delivery;
   }
-  pipe->direct = &wait.waiter;
   pipe->calls = *waiting = pipe->leased = 1;
   rootarguments(L, access, 0);
   endaccess(L, access);
@@ -745,22 +748,22 @@ int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending) {
     lua_assert(locked || !pipe->rendezvous ||
                (pipe->count == 0 && pipe->pending == NULL));
     if (locked) {
-      LuaWaiter *direct = pipe->direct;
+      LuaWaiter *direct;
       /* A pending offer identifies a sender. The gate pins the record,
       ** but only a successful claim excludes an interrupt editing links
       ** under the mutex. */
-      if (direct != NULL && sending == (pipe->pending == NULL) &&
-          luaQ_claimtransfer(L, direct)) {
+      if (pipe->direct != NULL && sending == (pipe->pending == NULL) &&
+          (direct = luaQ_claimoffer(L, pipe->direct)) != NULL) {
         lua_assert(pipe->calls == 1);
         pipe->direct = NULL;
         if (sending) {
-          lua_assert(pipe->data.head == direct);
+          lua_assert(pipe->data.head == NULL && direct->queue == &pipe->data);
           setobj(L, direct->transfer->slot, s2v(func + 2));
           committransfer(L, pipe, direct, &pipe->receiving);
         }
         else {
           TValue *chunk = direct->transfer->slot;
-          lua_assert(pipe->waiters == direct && pipe->count == 1);
+          lua_assert(pipe->waiters == NULL && pipe->count == 1);
           /* A debug writer may have replaced the published scalar. */
           pushreceipt(L, chunk);
           luaC_tracevalue(L, chunk);

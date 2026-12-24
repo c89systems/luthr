@@ -462,6 +462,36 @@ l_sinline int retractwait (LuaTaskRoot *task, LuaStopWait *wait) {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+static LuaStopWait closedoffer;
+
+/* Exclusive channel admission pins this detached task and its only
+** offer. A stop can close the slot, but no new wait can replace it
+** until the channel has cleared its direct reference. */
+LuaWaiter *luaQ_claimoffer (lua_State *L, LuaTaskRoot *task) {
+  LuaStopWait *wait = __atomic_load_n(&task->offered, __ATOMIC_RELAXED);
+  lua_assert(task->detached && task->global == G(L));
+  if (wait == NULL || wait == &closedoffer ||
+      __atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) ||
+      !retractwait(task, wait)) return NULL;
+  lua_assert(wait->waiter.next == NULL && wait->waiter.link != NULL);
+  unlinkwaiter(&wait->waiter);
+  return &wait->waiter;
+}
+
+/* Under world and shard, permanently close the single-driver slot before
+** publishing stop. Either a peer already committed delivery, or we inherit
+** the live wait and all subsequent registration uses the control lock. */
+void luaQ_closeoffer (LuaTaskRoot *task) {
+  if (task->detached) {
+    LuaStopWait *wait = __atomic_exchange_n(&task->offered, &closedoffer,
+                                            __ATOMIC_ACQ_REL);
+    if (wait != NULL && wait != &closedoffer) {
+      lua_assert(task->stop_wait == NULL);
+      task->stop_wait = wait;
+    }
+  }
+}
+
 static int retirewait (lua_State *L, LuaTaskRoot *task, LuaStopWait *wait,
                        int same, int eligible, int cleanup, int channel) {
   LuaWorld *world = &task->global->world;
@@ -495,21 +525,21 @@ static int retirewait (lua_State *L, LuaTaskRoot *task, LuaStopWait *wait,
 /* A sole channel waiter can link before publishing. Receivers join the
 ** data FIFO and rendezvous senders wait for acceptance. A failed
 ** publication leaves the link private, so undo it and retry under the mutex. */
-int luaQ_offertransfer (LuaTaskRoot *task, LuaStopWait *wait,
-                        pthread_mutex_t *mutex, LuaWaiter **waiters,
-                        LuaWaitQueue *queue, LuaChannelTransfer *transfer) {
+int luaQ_offertransfer (LuaTaskRoot *task, LuaStopWait *wait) {
+  LuaWaiter *peer = &wait->waiter;
   LuaStopWait *empty = NULL;
-  lua_assert(task->detached && *waiters == NULL &&
-             (queue == NULL || queue->head == NULL));
-  wait->mutex = mutex;
+  lua_assert(task->detached && *peer->link == NULL &&
+             (peer->queue == NULL || peer->link == &peer->queue->head));
   wait->changed = NULL;
   wait->observers = 0;
   wait->close_only = 0;
-  linkwaiter(&wait->waiter, task->execution, waiters, queue);
-  wait->waiter.transfer = transfer;
+  peer->next = NULL;
+  peer->execution = task->execution;
+  if (peer->queue != NULL) peer->queue->tail = &peer->next;
+  *peer->link = peer;
   if (__atomic_compare_exchange_n(&task->offered, &empty, wait, 0,
                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 1;
-  unlinkwaiter(&wait->waiter);
+  unlinkwaiter(peer);
   return 0;
 }
 
@@ -657,25 +687,27 @@ int luaQ_sleep (lua_State *L, int milliseconds) {
   return 0;
 }
 
-/* Claim before committing a delivery. With just the object gate, the
-** caller may only attempt a detached offer and must win the atomic
-** claim before touching the FIFO. Other callers hold the mutex. */
+/* Under the transport mutex, a successful claim selects and unlinks
+** the waiter. The caller must commit the transfer and wake it. */
 int luaQ_claimtransfer (lua_State *L, LuaWaiter *waiter) {
   LuaTaskRoot *task = __atomic_load_n(&waiter->execution->task, __ATOMIC_ACQUIRE);
-  pthread_mutex_t *control = luaTK_control(G(L), task);
   int claimed;
   if (task->detached) {
     /* LuaWaiter is the first member of the registered LuaStopWait. */
-    return !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
-           retractwait(task, cast(LuaStopWait *, waiter));
+    claimed = !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
+              retractwait(task, cast(LuaStopWait *, waiter));
   }
-  luaX_checksync(pthread_mutex_lock(control));
-  lua_assert(task->stop_wait != NULL && &task->stop_wait->waiter == waiter);
-  claimed = !__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&task->stop_wait->observers, __ATOMIC_ACQUIRE);
-  if (claimed) task->stop_wait = NULL;
-  luaX_checksync(pthread_mutex_unlock(control));
+  else {
+    pthread_mutex_t *control = luaTK_control(G(L), task);
+    luaX_checksync(pthread_mutex_lock(control));
+    lua_assert(task->stop_wait != NULL && &task->stop_wait->waiter == waiter);
+    claimed = !__atomic_load_n(&task->stop_requested, __ATOMIC_ACQUIRE) &&
+              !__atomic_load_n(&G(L)->task_vm_closing, __ATOMIC_ACQUIRE) &&
+              !__atomic_load_n(&task->stop_wait->observers, __ATOMIC_ACQUIRE);
+    if (claimed) task->stop_wait = NULL;
+    luaX_checksync(pthread_mutex_unlock(control));
+  }
+  if (claimed) unlinkwaiter(waiter);
   return claimed;
 }
 

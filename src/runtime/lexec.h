@@ -230,9 +230,9 @@ LUAI_FUNC int luaQ_waittransfer (lua_State *L, pthread_mutex_t *mutex,
 /* A sole channel waiter may register under exclusive object access.
 ** A successful claim excludes stop observers. Otherwise retire under
 ** the predicate mutex before releasing the record. */
-LUAI_FUNC int luaQ_offertransfer (struct LuaTaskRoot *, LuaStopWait *,
-                                 pthread_mutex_t *, LuaWaiter **, LuaWaitQueue *,
-                                 LuaChannelTransfer *);
+LUAI_FUNC int luaQ_offertransfer (struct LuaTaskRoot *, LuaStopWait *);
+LUAI_FUNC LuaWaiter *luaQ_claimoffer (lua_State *, struct LuaTaskRoot *);
+LUAI_FUNC void luaQ_closeoffer (struct LuaTaskRoot *task);
 LUAI_FUNC int luaQ_retireoffer (lua_State *, LuaStopWait *);
 LUAI_FUNC l_noret luaQ_cliinterrupt (lua_State *L);
 /* Returns only if there is no CLI group owner to close the VM. */

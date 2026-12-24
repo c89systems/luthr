@@ -298,8 +298,10 @@ value, which stays visible to Lua while the sender is parked. If the
 slot already contains a collectable value, the sender uses the ordinary
 write barrier and wait path.
 
-The matching peer can atomically claim the wait and retire the sole lease
-without taking the transport mutex. A sender writes a scalar into the
+The channel retains a direct reference to the detached task while it
+has the only wait. The matching peer claims the task's atomic wait slot
+before unlinking the waiter. It can then retire the sole lease without
+taking the transport mutex. A sender writes a scalar into the
 receiver's receipt. A receiver takes the current user value, including
 any replacement made through the debug API, and clears the slot. Once
 accepted, the delivery survives a subsequent close.
@@ -308,6 +310,8 @@ If a stop wins the claim, the peer takes the mutex before inspecting
 waiter links. Any ordinary admission, including a second waiter on the
 same side, clears the direct reference under the gate. From then on the
 mutex protects the queue and clearing the lease requires both locks.
+The direct reference is cleared before the task can reuse the slot for
+another wait.
 
 The VM verifies the channel metatable's self-referencing `__index` and
 original `send` and `recv` methods before publishing it. A method lookup

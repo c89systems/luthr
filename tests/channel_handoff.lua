@@ -213,6 +213,45 @@ end
 local tasks = require("luthr.tasks")
 if arg[1] == "serial" then assert(tasks.snapshot().slots == 1) end
 
+local function wait_until_parked()
+    while true do
+        local stats = tasks.snapshot()
+        if stats.running == 0 and stats.runnable == 0 then return end
+        os.sleep(1)
+    end
+end
+
+-- One task reuses its wait slot on different channels. While its next
+-- offer is parked, the previous channel must buffer independently.
+do
+    local first, second, ready = channel(1), channel(1), channel(1)
+    spawn(function()
+        for i = 1, 8 do
+            ready:send(i)
+            assert(first:recv() == i)
+            ready:send(-i)
+            assert(second:recv() == -i)
+        end
+        ready:close()
+    end)
+    local function parked(ticket)
+        assert(ready:recv() == ticket)
+        wait_until_parked()
+    end
+    for i = 1, 8 do
+        parked(i)
+        second:send(false)
+        assert(second:recv() == false)
+        first:send(i)
+        parked(-i)
+        first:send(nil)
+        local value, more = first:recv()
+        assert(value == nil and more)
+        second:send(-i)
+    end
+    assert(ready:recv() == nil)
+end
+
 -- A sender arriving first must wait for acceptance. A second sender
 -- joins behind the offer. Closing before acceptance rejects both, and
 -- closing just after acceptance cannot revoke the first receipt.
@@ -229,11 +268,7 @@ for count = 1, 2 do
                 results:send(ok and ticket or -ticket)
             end, id)
             assert(ready:recv() == id)
-            while true do
-                local stats = tasks.snapshot()
-                if stats.running == 0 and stats.runnable == 0 then break end
-                os.sleep(1)
-            end
+            wait_until_parked()
             assert(debug.getuservalue(q, 1) == 1)
         end
         collectgarbage("collect")
@@ -272,11 +307,7 @@ for _, closing in ipairs({false, true}) do
         done:send(true)
     end)
     assert(ready:recv())
-    while true do
-        local stats = tasks.snapshot()
-        if stats.running == 0 and stats.runnable == 0 then break end
-        os.sleep(1)
-    end
+    wait_until_parked()
     assert(debug.setuservalue(q, {ticket = 2}, 1) == q)
     collectgarbage("collect")
     if closing then q:close() end
@@ -311,11 +342,7 @@ for mode = 1, 3 do
         end, i, starts[i])
     end
     for _ = 1, n do assert(ready:recv()) end
-    while true do
-        local stats = tasks.snapshot()
-        if stats.running == 0 and stats.runnable == 0 then break end
-        os.sleep(1)
-    end
+    wait_until_parked()
     for i = 1, n do starts[i]:send(i) end
     local value, more = replies:recv()
     if mode == 1 then
@@ -360,11 +387,7 @@ do
     end
     for _ = 1, n do assert(ready:recv()) end
     for round = 1, 4 do
-        while true do
-            local stats = tasks.snapshot()
-            if stats.running == 0 and stats.runnable == 0 then break end
-            os.sleep(1)
-        end
+        wait_until_parked()
         if round == 1 then
             starts[1]:send(round)
             while progress[1] ~= round do end
@@ -411,11 +434,7 @@ do
     end
     for _ = 1, n do assert(ready:recv()) end
     for round, count in ipairs({n, 7, 63, 31, 32, 33, 255, 256, 257, n}) do
-        while true do
-            local stats = tasks.snapshot()
-            if stats.running == 0 and stats.runnable == 0 then break end
-            os.sleep(1)
-        end
+        wait_until_parked()
         local marker
         if round % 2 == 0 then marker = {round} end
         replies:send(marker)
@@ -453,11 +472,7 @@ for capacity = 0, 1 do
             end, i)
         end
         for i = 1, workers do assert(started:recv()) end
-        while true do
-            local stats = tasks.snapshot()
-            if stats.running == 0 and stats.runnable == 0 then break end
-            os.sleep(1)
-        end
+        wait_until_parked()
         local accepted = {}
         if mode == 1 then
             if capacity == 1 then assert(inbox:recv() == 0) end
@@ -495,11 +510,7 @@ for _, capacity in ipairs({0, 1, 3}) do
                 results:send({id, value, more})
             end, i)
             assert(ready:recv() == i)
-            while true do
-                local stats = tasks.snapshot()
-                if stats.running == 0 and stats.runnable == 0 then break end
-                os.sleep(1)
-            end
+            wait_until_parked()
         end
         collectgarbage("collect")
         local record = {}
