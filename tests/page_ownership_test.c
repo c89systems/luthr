@@ -5,8 +5,10 @@
 #include <lmem.h>
 #include <lmempage.h>
 #include <lstate.h>
+#include <lstring.h>
 #include <ltask.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -576,6 +578,106 @@ static void host_growth(lua_State *L, struct fixture *f) {
   lua_unlock(L);
 }
 
+struct string_borrow {
+  lua_State *stack;
+  LuaExecution execution;
+  pthread_t thread;
+};
+static __thread struct string_borrow *incoming;
+
+/* The gate names the incoming execution before it can touch the stack. */
+static void *borrow_stack(void *arg) {
+  struct string_borrow *b = arg;
+  NativeStackContext context = {0}, *previous;
+  context.execution = &b->execution;
+  previous = luaE_setnativestackcontext(&context);
+  lua_lock(b->stack);
+  lua_unlock(b->stack);
+  luaE_setnativestackcontext(previous);
+  return NULL;
+}
+
+/* Pause the public string push after bounded admission until the second
+ * thread has claimed the full gate and is waiting for our ticket. */
+__typeof__(luaS_trylongstr) __real_luaS_trylongstr, __wrap_luaS_trylongstr;
+TString *__wrap_luaS_trylongstr(lua_State *L, const char *src, size_t length,
+                                int *fresh) {
+  struct string_borrow *b = incoming;
+  if (b == NULL)
+    return __real_luaS_trylongstr(L, src, length, fresh);
+  incoming = NULL;
+  require(b->stack == L && fresh != NULL);
+  require(pthread_create(&b->thread, NULL, borrow_stack, b) == 0);
+  while (luaX_boundcontext(L) == NULL)
+    sched_yield();
+  TString *result = __real_luaS_trylongstr(L, src, length, fresh);
+  require(result != NULL && *fresh);
+  return result;
+}
+
+static void warm_string(lua_State *L, LuaAllocationCache *cache,
+                        const char *text, size_t length) {
+  LuaAllocPage *page;
+  lua_lock(L);
+  do {
+    TString *s = luaS_cachelstr(L, text, length);
+    page = pageof(s);
+    require(page != NULL && page->owner == cache);
+    setsvalue2s(L, L->top.p, s);
+    api_incr_top(L);
+  } while (!luaMP_haslocal(page));
+  lua_unlock(L);
+}
+
+static void string_handoff(lua_State *L, int host) {
+  char text[96] = {0};
+  struct string_borrow b = {.stack = host ? lua_newthread(L) : L};
+  lua_State *worker = b.stack;
+  LuaAllocationCache cache = {0};
+  NativeStackContext context = {0}, *previous;
+  void *owner = &b.execution;
+  size_t length;
+  LuaAllocationCache *expected = host ? &G(L)->host_allocation : L->allocation;
+  require(worker->host_cache == host);
+  warm_string(worker, expected, text, sizeof(text));
+  /* Warm a distinct page in the incoming slot, in the same size class. */
+  cache.global = G(L);
+  cache.permission = &owner;
+  b.execution.allocation_cache = &cache;
+  context.execution = &b.execution;
+  previous = luaE_setnativestackcontext(&context);
+  warm_string(L, &cache, text, sizeof(text));
+  luaE_setnativestackcontext(previous);
+
+  lua_lock(L);
+  G(L)->pacer.hard = MAX_LMEM;
+  luaE_setdebt(G(L), LUA_GC_ASSIST_BYTES);
+  lua_unlock(L);
+  text[0] = 'x';
+  incoming = &b;
+  lua_pushlstring(worker, text, sizeof(text));
+  require(incoming == NULL);
+  require(pthread_join(b.thread, NULL) == 0);
+  const char *value = lua_tolstring(worker, -1, &length);
+  require(length == sizeof(text) && memcmp(value, text, length) == 0);
+  lua_lock(worker);
+  require(pageof(tsvalue(s2v(worker->top.p - 1)))->owner == expected);
+  lua_unlock(worker);
+  lua_lock(L);
+  luaM_releasecache(L, &cache);
+  lua_unlock(L);
+
+  /* Even a warm page must give a due collector step a chance to run. */
+  warm_string(worker, expected, text, sizeof(text));
+  lua_gc(L, LUA_GCRESTART);
+  require(luaC_needstep(worker) && !luaC_tracing(worker) &&
+          !luaC_sweeping(worker));
+  text[0] = 'y';
+  lua_pushlstring(worker, text, sizeof(text));
+  require(luaC_tracing(worker) || luaC_sweeping(worker) ||
+          !luaC_needstep(worker));
+}
+
 static void assist_rebind(lua_State *L) {
   LuaAllocationCache caches[2] = {{0}};
   LuaExecution execution = {0};
@@ -772,6 +874,9 @@ int main(int argc, char **argv) {
     growth_handoff(L, strcmp(argv[1], "growth_epoch") == 0);
   else if (strcmp(argv[1], "host_growth") == 0)
     host_growth(L, &f);
+  else if (strcmp(argv[1], "string_handoff") == 0 ||
+           strcmp(argv[1], "host_string_handoff") == 0)
+    string_handoff(L, strcmp(argv[1], "host_string_handoff") == 0);
   else if (strcmp(argv[1], "assist_rebind") == 0)
     assist_rebind(L);
   else if (strcmp(argv[1], "boundary") == 0)

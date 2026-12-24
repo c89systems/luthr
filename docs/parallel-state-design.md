@@ -582,6 +582,12 @@ execution slot's cache or borrow the VM's host cache when available. They
 allocate a private directory on the first pooled allocation that needs one.
 Probing a cache or returning storage never creates a directory.
 
+A bounded stack ticket gives access to the stack's private directory
+or its current host loan. A long string can use an enrolled page there
+when no task-private slot is available. Only a managed owner can select
+a slot cache through the gate. While a bounded operation is still
+running, the gate can already name the next thread waiting for it.
+
 The allocating stack initializes a new object's mark before publishing
 its slot or list link. The initial mark needs only an atomic store.
 Updates to a published mark still synchronize with collector activity.
@@ -853,8 +859,9 @@ updates just one global counter.
 
 The host cache and the task table cache both count unpublished shared
 bytes on the stack, including any batch held across native calls.
-Outside sweep, creating a host coroutine, table or userdata falls
-back to managed execution when usage reaches the next step threshold.
+Outside sweep, creating a host coroutine, table, userdata or shared
+long string falls back to managed execution when usage reaches the
+next step threshold. Reusing an existing string needs no allocation.
 A task creating a table can still use its cache if a step is already
 pending. Reaching the hard limit forces both paths back to managed
 execution. During sweep, the VM checks whether the allocator owes

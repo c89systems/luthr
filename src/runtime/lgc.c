@@ -512,6 +512,7 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
   o->next = NULL;
   luaC_initmark(o, luaC_newmark(G(L)));
   if (tt == LUA_VTABLE) linknewtable(L, o);
+  else if (tt == LUA_VLNGSTR) gco2ts(o)->extra = 0;
   else {
     lua_assert(tt == LUA_VUSERDATA);
     gco2u(o)->task_flags = 0;
@@ -538,14 +539,19 @@ luaAT_entry(, GCObject *, luaC_newtable,
   return newobjdt(L, LUA_VTABLE, size, 0, tasklocal);
 }
 
-/* A bounded ticket retains the host cache lease. Never resolve a managed
-** execution here. Its gate owner may be waiting for this ticket. */
+/* Host tables and userdata require a host loan. A string can also use
+** the stack's private directory. Never resolve a slot through the gate
+** here. It can name another execution still waiting for this ticket. */
 GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
 #if !defined(HARDMEMTESTS)
+  LuaAllocationCache *cache = &G(L)->host_allocation;
   GCObject *o;
-  if (!L->host_cache || size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0))
-    return NULL;
-  o = trylocalobject(L, &G(L)->host_allocation, size, tt, 1);
+  if (!L->host_cache) {
+    if (tt != LUA_VLNGSTR || L->allocation == NULL) return NULL;
+    cache = L->allocation;
+  }
+  if (size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0)) return NULL;
+  o = trylocalobject(L, cache, size, tt, 1);
   if (o != NULL) L->gc_check_pending = 1;
   return o;
 #else
@@ -581,12 +587,11 @@ GCObject *luaC_newresultstring (lua_State *L, size_t size) {
 
 GCObject *luaC_tryresultstring (lua_State *L, size_t size, int bounded) {
   GCObject *object = luaC_trytaskstring(L, size, 0);
-  UNUSED(bounded);
   if (object != NULL) return object;
+  if (bounded) return luaC_tryhostobject(L, size, LUA_VLNGSTR);
 #if !defined(HARDMEMTESTS)
-  object = bounded ? luaM_cachedslot(L, size, 1) : luaM_trycachedobject(L, size);
+  object = luaM_trycachedobject(L, size);
   if (object != NULL) {
-    if (bounded) luaM_chargebounded(L, size);
     LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
     object->tt = LUA_VLNGSTR;
     object->next = NULL;
