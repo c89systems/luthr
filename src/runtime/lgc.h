@@ -764,7 +764,7 @@ LUAI_FUNC GCObject *luaC_newtable (lua_State *L, size_t size, int tasklocal);
 LUAI_FUNC GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt);
 LUAI_FUNC GCObject *luaC_trycachedtable (lua_State *L, size_t size);
 LUAI_FUNC GCObject *luaC_newresultstring (lua_State *L, size_t size);
-LUAI_FUNC GCObject *luaC_tryresultstring (lua_State *L, size_t size);
+LUAI_FUNC GCObject *luaC_tryresultstring (lua_State *L, size_t size, int bounded);
 /* A mutator keeps its own allocation list until the next publication. */
 l_sinline void luaC_linkobjects (lua_State *L, GCObject *head, GCObject *tail,
                                   GCObject **link) {

@@ -154,7 +154,8 @@ static void bounded_allocation(lua_State *L) {
   withdrawn.batch.total = -4096;
   withdrawn.batch.shared = -1024;
   L->withdrawn_debt = withdrawn.pending;
-  luaM_chargelocal(L, 2048);
+  luaM_chargebounded(L, 1024);
+  luaM_chargelocal(L, 1024);
   luaM_privatebytes(L, 512);
   l_mem projected = used + 1024 + 2048 - 512;
   g->pacer.hard = projected + 1;

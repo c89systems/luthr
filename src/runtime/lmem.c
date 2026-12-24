@@ -126,12 +126,26 @@ void luaM_flushdebt (lua_State *L) {
   l_mem debt = cast(l_mem, L->allocation_debt.batch.total) + withdrawn.batch.total;
   l_mem shared = cast(l_mem, L->allocation_debt.batch.shared) + withdrawn.batch.shared;
   l_mem reclaimed = L->reclaim_credit;
-  accountassist(L, L->allocation_debt.batch.shared);
+  accountassist(L, shared);
   L->allocation_debt.pending = 0;
   L->reclaim_credit = 0;
   publishcharges(G(L), debt, shared);
   if (reclaimed != 0)
     __atomic_fetch_sub(&G(L)->GCretired, reclaimed, __ATOMIC_RELAXED);
+}
+
+/* Arming joins the unmarked ticket before collecting outstanding debt.
+** This host still owns it and can publish the batch without an exchange. */
+void luaM_finishbounded (lua_State *L) {
+  LuaAllocationDebt debt;
+  debt.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED);
+  if (debt.pending != 0) {
+    __atomic_store_n(&L->withdrawn_debt, 0, __ATOMIC_RELAXED);
+    accountassist(L, debt.batch.shared);
+    publishcharges(G(L), debt.batch.total, debt.batch.shared);
+  }
+  if (L->allocation_debt.pending || L->reclaim_credit || L->stack_peer)
+    luaM_publishdebt(L);
 }
 
 void luaM_privatebytes (lua_State *L, l_mem change) {
@@ -175,7 +189,6 @@ void luaM_withdrawdebt (lua_State *L) {
              next.pending, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
   luaW_trackpublisher(L);
   L->allocation_debt.pending = 0;
-  accountassist(L, local.batch.shared);
 }
 
 static void accountowned (lua_State *L, l_mem change, int exclusive, int shared) {
@@ -1746,7 +1759,7 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
   if (page == NULL) return NULL;
   block = luaM_localblock(page);
   if (block == NULL) return NULL;
-  accountowned(L, -cast(l_mem, size), 0, 1);
+  luaM_chargebounded(L, size);
   return cast(LuaHostThread *, block + 1);
 }
 

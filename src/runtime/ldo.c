@@ -3119,7 +3119,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
         *nresults = initial.results;
         luaE_returnhostcache(L);
         L->resume_active = 0;
-        luaM_publishdebt(L);
+        luaM_finishbounded(L);
         luaX_leavesharedread(L);
         return LUA_OK;
       }
@@ -3235,7 +3235,7 @@ FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *conte
   if (initial.results >= 0) {
     lua_assert(status == LUA_OK && L->ci == &L->base_ci);
     adjustresults(L, wanted);
-    luaM_publishdebt(L);
+    luaM_finishbounded(L);
     luaX_leavesharedread(L);
   }
   else {

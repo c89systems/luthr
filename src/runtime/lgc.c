@@ -491,7 +491,7 @@ GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
 /* The caller owns the cache and has excluded collector allocation. Take
 ** only an enrolled page with a local return or unused slot. */
 l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
-                                   size_t size, lu_byte tt) {
+                                   size_t size, lu_byte tt, int bounded) {
   GCObject *o;
   LuaAllocBlock *block;
   LuaAllocPage *page;
@@ -505,7 +505,8 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
       !luaW_trytrackpublisher(L)) return NULL;
   block = luaM_reservelocal(page);
   if (block == NULL) return NULL;
-  luaM_chargelocal(L, size);
+  if (bounded) luaM_chargebounded(L, size);
+  else luaM_chargelocal(L, size);
   o = cast(GCObject *, block + 1);
   o->tt = tt;
   o->next = NULL;
@@ -529,7 +530,7 @@ luaAT_entry(, GCObject *, luaC_newtable,
       !luaW_iscollector(L)) {
     LuaAllocationCache *cache = luaM_localcache(L);
     if (cache != NULL) {
-      GCObject *o = trylocalobject(L, cache, size, LUA_VTABLE);
+      GCObject *o = trylocalobject(L, cache, size, LUA_VTABLE, 0);
       if (o != NULL) return o;
     }
   }
@@ -544,7 +545,7 @@ GCObject *luaC_tryhostobject (lua_State *L, size_t size, lu_byte tt) {
   GCObject *o;
   if (!L->host_cache || size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0))
     return NULL;
-  o = trylocalobject(L, &G(L)->host_allocation, size, tt);
+  o = trylocalobject(L, &G(L)->host_allocation, size, tt, 1);
   if (o != NULL) L->gc_check_pending = 1;
   return o;
 #else
@@ -578,12 +579,14 @@ GCObject *luaC_newresultstring (lua_State *L, size_t size) {
   return newobjdt(L, LUA_VLNGSTR, size, 0, size <= LUA_ALLOC_MAX);
 }
 
-GCObject *luaC_tryresultstring (lua_State *L, size_t size) {
+GCObject *luaC_tryresultstring (lua_State *L, size_t size, int bounded) {
   GCObject *object = luaC_trytaskstring(L, size, 0);
+  UNUSED(bounded);
   if (object != NULL) return object;
 #if !defined(HARDMEMTESTS)
-  object = luaM_trycachedobject(L, size);
+  object = bounded ? luaM_cachedslot(L, size, 1) : luaM_trycachedobject(L, size);
   if (object != NULL) {
+    if (bounded) luaM_chargebounded(L, size);
     LuaAllocBlock *block = cast(LuaAllocBlock *, object) - 1;
     object->tt = LUA_VLNGSTR;
     object->next = NULL;

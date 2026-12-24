@@ -410,7 +410,8 @@ static TString *copyrecycled (TString *ts, const char *str, size_t len,
 }
 
 /* The caller holds the stack and excludes concurrent marking. A null
-** 'fresh' permits ordinary allocation and immutable content hits only. */
+** 'fresh' permits ordinary allocation and immutable content hits only.
+** Only the bounded API call can publish a fresh-string observation. */
 TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh) {
   TString *ts = L->task_string;
   GCObject *object;
@@ -432,7 +433,7 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
       }
     }
   }
-  object = luaC_tryresultstring(L, sizestrreg(len));
+  object = luaC_tryresultstring(L, sizestrreg(len), fresh != NULL);
   if (object == NULL) return NULL;
   ts = initlong(L, object, len);
   memcpy(getlngstr(ts), str, len);
@@ -923,7 +924,7 @@ TString *luaS_trycapture (lua_State *L, const char *str, size_t len) {
   TString *result;
   if (len <= LUAI_MAXSHORTLEN) return tryresultshort(L, str, len);
   lua_assert(len <= LUA_NATIVE_WORK_SLICE);
-  object = luaC_tryresultstring(L, sizestrreg(len));
+  object = luaC_tryresultstring(L, sizestrreg(len), 0);
   if (object == NULL) return NULL;
   result = initlong(L, object, len);
   memcpy(getlngstr(result), str, len);

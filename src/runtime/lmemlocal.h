@@ -58,6 +58,21 @@ l_sinline void *luaM_cachedslot (lua_State *L, size_t size, int collectable) {
   return block + 1;
 }
 
+/* A bounded allocation has no managed owner to acknowledge a trace.
+** Charge the same word that the arm rendezvous collects from opaque C.
+** Arming joins the ticket before taking that word, so the stack owner
+** need not compete with an exchange here. */
+l_sinline void luaM_chargebounded (lua_State *L, size_t size) {
+  LuaAllocationDebt debt;
+  lua_assert(size < LUA_DEBT_BATCH);
+  debt.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED);
+  debt.batch.total -= cast(int32_t, size);
+  debt.batch.shared -= cast(int32_t, size);
+  __atomic_store_n(&L->withdrawn_debt, debt.pending, __ATOMIC_RELEASE);
+  if (debt.batch.total <= -LUA_DEBT_BATCH || debt.batch.shared <= -LUA_DEBT_BATCH)
+    luaM_flushdebt(L);
+}
+
 /* The local counters are strictly within the batch limit on entry.
 ** A small allocation can only cross their lower bounds. */
 l_sinline void luaM_chargelocal (lua_State *L, size_t size) {

@@ -1635,7 +1635,8 @@ if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     embed_luthr embed_upstream)
   set_property(TEST allocation_pool_custom_spares
     gc_controller_single_incremental gc_controller_single_generational gc_controller_private_turnover
-    gc_pacing_sweep_slice page_ownership_private_cache page_ownership_host_growth APPEND PROPERTY LABELS smoke)
+    gc_pacing_sweep_slice gc_pacing_sweep_growth
+    page_ownership_private_cache page_ownership_host_growth APPEND PROPERTY LABELS smoke)
 endif()
 
 # Deliberately small implementation sample. Full suites remain final gates.

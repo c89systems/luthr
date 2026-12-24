@@ -734,11 +734,19 @@ batches on the publisher lists before processing their objects.
 
 On entry to an opaque C function, a scheduled task can leave a bounded
 batch in a separate atomic word on its stack. Trace arming can collect
-that batch even while the provider stays in C. The task accounts for
-its share of collector work when it withdraws the batch. A raw host
-coroutine entering C through the same frame path publishes its pending
-charges directly. Neither path requires the collector to wait for the
-native function to return.
+that batch even while the provider stays in C. When the owner flushes
+first, it accounts for collector work on the combined shared charges
+in the local and atomic batches. When trace arming takes the atomic
+batch first, those bytes are already in the starting heap snapshot.
+
+A bounded stack operation can allocate shared storage without entering
+managed execution. It records those charges in the same atomic batch.
+This covers host coroutine stacks, tables, userdata and long strings.
+Before taking the heap snapshot, the collector waits for outstanding
+stack tickets and collects the batch even if the host stays in C.
+A protected field call that finishes under a ticket can publish the
+batch directly. A managed owner uses an atomic exchange because the
+collector can take the batch first.
 
 The task root owns the private allocation nursery across suspension and
 resumption, including its accounting, incremental trace, remembered list
@@ -844,8 +852,8 @@ change in private bytes, so publishing a batch of shared allocations
 updates just one global counter.
 
 The host cache and the task table cache both count unpublished shared
-bytes on the stack, including any batch set aside on entry to native
-code. Outside sweep, creating a host coroutine, table or userdata falls
+bytes on the stack, including any batch held across native calls.
+Outside sweep, creating a host coroutine, table or userdata falls
 back to managed execution when usage reaches the next step threshold.
 A task creating a table can still use its cache if a step is already
 pending. Reaching the hard limit forces both paths back to managed

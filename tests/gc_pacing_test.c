@@ -397,6 +397,8 @@ static void sweep_growth(void) {
   lua_State *L = luaL_newstate();
   LuaGCFrame frame;
   void *during_mark, *after_mark;
+  lua_State *parent = L, *child;
+  char text[96] = {0};
   require(L != NULL);
   lua_gc(L, LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
@@ -405,13 +407,38 @@ static void sweep_growth(void) {
                              "for i=1,1000 do local t={i} end; "
                              "return head,{}") == LUA_OK);
   require(lua_pcall(L, 0, 2, 0) == LUA_OK);
+  /* A second coroutine starts a trace while both the main stack and
+   * the host cache borrower are outside Lua. Prime the size classes
+   * before the restart, which also settles earlier allocation batches. */
+  child = lua_newthread(parent);
+  L = lua_newthread(parent);
+  lua_createtable(child, 1, 0);
+  lua_newuserdatauv(child, 32, 0);
+  lua_pushlstring(child, text, sizeof(text));
   lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
   lua_gc(L, LUA_GCRESTART);
   lua_lock(L);
   G(L)->pacer.goal = MAX_LMEM;
+  G(L)->pacer.hard = MAX_LMEM;
+  luaE_setdebt(G(L), CONTROL_BYTES);
+  lua_unlock(L);
+  for (int i = 0; i < 4; i++) {
+    lua_newthread(parent);
+    lua_createtable(child, 1, 0);
+    lua_newuserdatauv(child, 32, 0);
+    text[0] = (char)(i + 1);
+    lua_pushlstring(child, text, sizeof(text));
+  }
+  if (child->inline_stack) {
+    require(luaM_shareddebt(parent) < 0);
+    require(luaM_shareddebt(child) < 0);
+  }
+  lua_lock(L);
   luaE_setdebt(G(L), 0);
   luaC_step(L);
   require(luaC_tracing(L));
+  require(luaM_shareddebt(parent) == 0 && luaM_shareddebt(child) == 0);
+  require(G(L)->pacer.start == getgcbytes(G(L)));
   during_mark = luaM_alloccontrol(L, CONTROL_BYTES);
   require(during_mark != NULL);
   luaC_waittrace(L);
@@ -433,7 +460,7 @@ static void sweep_growth(void) {
   luaM_free_(L, during_mark, CONTROL_BYTES);
   luaM_free_(L, after_mark, CONTROL_BYTES);
   lua_unlock(L);
-  lua_close(L);
+  lua_close(parent);
 }
 
 static unsigned page_releases, watched_bin;
