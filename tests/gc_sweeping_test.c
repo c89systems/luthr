@@ -8,6 +8,7 @@
 #include <lroots.h>
 #include <lstate.h>
 #include <ltable.h>
+#include <ltablestorage.h>
 #include <lualib.h>
 #include <pthread.h>
 #include <sched.h>
@@ -26,6 +27,9 @@
 enum { OBJECTS = 4096 };
 static _Thread_local size_t sweep_limit;
 static _Thread_local unsigned detached_limit, detached_scanned;
+static _Thread_local lua_State *sizing_owner;
+static _Thread_local const void *sizing_table;
+static _Thread_local unsigned sizing_attempts;
 static struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
@@ -110,6 +114,18 @@ void __wrap_luaQ_poll(lua_State *state) {
   __real_luaQ_poll(state);
 }
 
+/* The first size snapshot misses a changing layout. The retry must
+ * reacquire storage protection before reading the backing buffers. */
+int __real_luaC_tablesize(Table *, l_mem *);
+int __wrap_luaC_tablesize(Table *table, l_mem *bytes) {
+  if (sizing_owner) {
+    require(luaHS_scanning(sizing_owner));
+    if (table == sizing_table && ++sizing_attempts == 1)
+      return 0;
+  }
+  return __real_luaC_tablesize(table, bytes);
+}
+
 void __real_luaC_scansweep(lua_State *, LuaSweepWork *);
 void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   struct fixture *test = fixture;
@@ -152,7 +168,11 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
     }
     require(pthread_mutex_unlock(&test->mutex) == 0);
   }
+  if (sizing_owner)
+    require(!luaHS_scanning(state));
   __real_luaC_scansweep(state, work);
+  if (sizing_owner && detached_only && !work->page)
+    require(!luaHS_scanning(state));
   if (detached) {
     require(work->count >= detached && work->count <= LUA_TRACE_BATCH);
     if (detached_only)
@@ -322,8 +342,14 @@ static int empty_bands(lua_State *state) {
   lua_gc(state, LUA_GCSTOP);
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   execute(state, "anchor={17}");
+  sizing_owner = state;
+  lua_createtable(state, 128, 0);
+  sizing_table = lua_topointer(state, -1);
+  lua_pushinteger(state, 83);
+  lua_rawseti(state, -2, 128);
   for (i = 0; i < 8; i++) {
     minor(state);
+    require(!luaHS_scanning(state));
     lua_lock(state);
     require(G(state)->old1 != NULL && G(state)->survival != NULL);
     if (i == 0)
@@ -334,6 +360,11 @@ static int empty_bands(lua_State *state) {
     }
     lua_unlock(state);
   }
+  require(sizing_attempts == 2);
+  sizing_table = NULL;
+  lua_rawgeti(state, -1, 128);
+  require(lua_tointeger(state, -1) == 83);
+  lua_pop(state, 2);
   execute(state, "assert(anchor[1]==17)");
   /* Drain the chunk, then leave a partial batch of unreachable stacks
    * for the thread phase. Repeat with a smaller budget after detachment. */
@@ -351,6 +382,7 @@ static int empty_bands(lua_State *state) {
     require(detached_scanned == count);
     detached_limit = 0;
   }
+  sizing_owner = NULL;
   lua_close(state);
   return 0;
 }

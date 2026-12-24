@@ -845,6 +845,13 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
+During a young sweep, a worker registers as a reader of table storage
+before measuring the first live table it promotes. It keeps that protection
+until the batch ends. If a layout changes, the worker retries the table in
+a later batch under fresh protection. A batch that only recycles detached
+stacks never borrows table buffers, so it leaves private table writers free
+to reclaim replaced buffers immediately when no other reader is active.
+
 After a normal full collection, the collector can shrink idle coroutine
 stacks. It reserves each stack before dropping the world mutex. The
 cursor for the next stack stays under that mutex so a worker removing a

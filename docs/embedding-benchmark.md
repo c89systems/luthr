@@ -139,6 +139,10 @@ sample number. A failed sample suppresses the entire cell's summary.
   admission, build and publication. It excludes time awaiting the signal.
 * Memory runs substitute the same counting realloc allocator in both
   hosts. Counts are backing allocator requests, including reallocations,
-  with the full requested sizes. The separate `sweep` diagnostic wraps
-  Luthr's static sweep scanner and counts records during the timed window.
+  with the full requested sizes. The separate `sweep` diagnostic sums
+  the work counts passed to Luthr's static sweep scanner during the timed
+  window. A page claim counts pages inspected. A deferred list of detached
+  stacks taken as a unit counts as one at entry. The scanner determines
+  the actual number of slots or stacks later, so `sweep_records` cannot
+  tell you how many objects the collector freed.
   Neither instrumented timing is a production comparison.

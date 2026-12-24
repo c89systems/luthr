@@ -2474,6 +2474,13 @@ luaAT_entry(, int, luaC_sweepobject,
   if (kind == SWEEP_YOUNG && (marked & AGEBITS) != G_NEW &&
       (marked & AGEBITS) <= G_SURVIVAL_CLEAN) {
     if (o->tt == LUA_VTABLE && !luaW_iscollector(L)) {
+      /* Only promotion measures a live table during sweep. Register
+      ** before sampling its layout and retain the borrow for the
+      ** remaining tables in the batch, even if this one needs a retry. */
+      if (!work->borrowing) {
+        luaHS_scanbegin(L);
+        work->borrowing = 1;
+      }
       if (!luaC_tablesize(gco2t(o), &bytes)) return SWEEP_RETRY;
     }
     /* A root or builder can keep changing its storage after its snapshot.

@@ -330,9 +330,8 @@ luaAT_entry(static, lu_mem, sweepbatch,
   if (!previous && luaC_workerready(G(L))) luaSC_notifygc(G(L));
   scanned = work.count;
   if (work.count != 0) {
-    luaHS_scanbegin(L);
     luaC_scansweep(L, &work);
-    luaHS_scanend(L);
+    if (work.borrowing) luaHS_scanend(L);
     if (work.count != 0) scanned = work.count;
     if (work.page != NULL) {
       pthread_mutex_t *mutex = luaMP_sweepmutex(G(L), work.page->pool);

@@ -146,6 +146,7 @@ typedef struct LuaSweepWork {
   l_mem addedold, freed;
   unsigned count, kind, phase, region, paged, minor_work;
   int full_page;
+  int borrowing;  /* this batch can observe a live table's backing buffers */
 } LuaSweepWork;
 
 LUAI_FUNC LuaGCFrame *luaC_gcframe (void);
