@@ -992,6 +992,10 @@ luaAT_entry(l_noipa, int, luaX_callenter,
           luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL) {
         int result = luaD_tryreadcall(L, context, nargs, nresults, NULL);
         if (result > 0) return 1;
+        if (result == LUA_READ_FIELDS) {
+          *status = luaD_pcallfields(L, context, nresults);
+          return 1;
+        }
         /* A Lua closure without a read or scalar plan needs the VM.
         ** Skip probing for a native trampoline and a scalar body. The
         ** protected caller reloads the actual callee under the gate. */

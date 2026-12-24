@@ -123,7 +123,7 @@ static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
 ** write every slot they push and the collector only scans below top.
 ** Before a managed call can expose a register window beyond top,
 ** link both spare frames and clear only the unused suffix under the
-** gate or the initial resume ticket. Live slots can hold links in
+** gate or a host entry ticket. Live slots can hold links in
 ** the to-be-closed list. */
 void luaE_prepareframes (lua_State *L) {
   StkId slot;

@@ -66,7 +66,7 @@ uses scratch registers and writes only its results back to the stack.
 The collector scans the live prefix. Before exposing a larger register
 range, the runtime links the two reserved call frames and clears the
 unused slots to nil in one pass. This happens under the stack gate or
-the initial host resume's storage ticket.
+a storage ticket held by a host entering `lua_resume` or `lua_pcall`.
 The clear starts at the stack top, preserving arguments and any links
 between to-be-closed values below it.
 This transition also applies when another thread first enters the child
@@ -471,10 +471,11 @@ the current arguments and shared values on each call. If a lookup needs
 a metamethod, a hook is due or a poll is pending, the interpreter starts
 at the first instruction with the same arguments.
 
-On a protected host call, the read probe can identify a Lua closure
-without a read or scalar plan. The caller then goes straight to managed
-admission, joining the usual stack queue and collector protocol. It reloads
-the function from the stack after entry.
+On a protected host call, the VM checks the callee and its arguments
+before reserving scratch registers for a read. A Lua closure without
+an eligible read, field access or scalar plan goes straight to managed
+admission. The caller joins the usual stack queue and collector protocol
+and reloads the function from the stack after entry.
 
 Inside C, a raw integer read of a private table can use a short stack
 claim for an ordinary array slot or a small hash. The claim excludes
@@ -1057,8 +1058,8 @@ dispatch at that call, preserving the results of preceding calls.
 For a field followed by a method call with no explicit arguments, such
 as `request.headers:count()`, the VM first checks the field on a small
 private table. If the field is present, the VM keeps the result on the
-Lua stack and performs method lookup under managed admission. A light
-C method can reuse the reserved C frame.
+Lua stack. Method lookup runs under managed admission or the host's
+storage ticket. A light C method can reuse the reserved C frame.
 
 On the first resume of a coroutine, the VM can enter this sequence
 directly after setting up the Lua frame. A host that reuses a coroutine
@@ -1067,23 +1068,30 @@ frame while it holds the host cache. These calls retain their usual
 non-yieldable boundary and error handling. At load time the VM verifies that
 the function has fixed parameters and starts with the field access or
 a short series of upvalue reads followed by that access. The reads
-use the current upvalues on each resume. The VM takes this path only
+use the current upvalues on each call. The VM takes this path only
 when the reads and field access fit before the next poll or count hook.
 Line, call and return hooks use ordinary dispatch. If the field needs
 ordinary dispatch, the VM keeps the values it already read and charges
 the field instruction only once.
 
-On a fresh inline stack, an unscheduled host can retain the read
-probe's storage ticket to install the Lua frame and protected error
-handler. This requires an idle parent or no parent, the exact argument
-count, the host cache lease and space for both Lua and C frames. On a
-direct hit the host joins the stack gate before method lookup. On a
-miss it can publish a native `__index` frame directly under the ticket.
-The VM releases its ticket before calling C.
-Another thread can borrow the stack while the callback blocks. A
-contended upvalue read, a pending hook or another failed guard returns
-to managed execution at the first unfinished instruction. Yields and
-errors use the normal resume boundary.
+An unscheduled host can keep the read probe's storage ticket while the
+VM installs the Lua frame and protected error handler. For a first
+resume, this optimization requires a fresh inline stack and either no
+parent or a parent with zero C call depth. A top-level `lua_pcall`
+without a message handler or continuation can also use an existing
+stack. Both paths require the exact argument count, the host cache
+lease and room for both Lua and C frames.
+
+On a direct hit a protected call keeps the ticket through method lookup.
+A yieldable resume joins the stack gate before the first native call.
+On a miss either path can publish a native `__index` frame under the
+ticket. The VM releases the ticket before C code runs so another thread
+can borrow the stack while the callback blocks. A contended upvalue
+read, a pending hook or another failed guard returns to managed
+execution at the first unfinished instruction. A resume keeps its usual
+yield and error handling. A protected call raises an error on an
+attempted yield and restores the original stack prefix and C call
+depth on recovery.
 
 If the field is absent and `__index` is a light C function, a managed
 caller can withdraw once for both calls. Both managed callers and hosts
@@ -1119,12 +1127,14 @@ return slots. On a miss the VM executes the tail call with the original
 arguments, without repeating the method. Calls that need to close
 upvalues or adjust a vararg frame use ordinary dispatch.
 
-On a fresh host resume through a native `__index`, the VM can finish
-the method and tail read under one new storage ticket. It requires a
-single method result and rechecks the live frames, hook mask, host cache
+If the VM published the method under a host storage ticket, it can
+finish the method and tail read under one new ticket. The VM requires
+a single method result and rechecks the live frames, hook mask, host cache
 lease and pending runtime work after the method returns. A successful
 read publishes the host results and keeps the ticket until the protected
-error handler has been removed. If the read fails after the VM moves the
+error handler has been removed. A resume returns the host cache. A
+protected call retains it for reuse and adjusts the result count as
+requested by the caller. If the read fails after the VM moves the
 method result, managed execution resumes at the tail call.
 
 ### Native backends

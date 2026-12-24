@@ -633,23 +633,28 @@ static unsigned run_field(lua_State *L, int ref, int interval, int full,
 /* Keep the same host stack across protected calls, including errors.
  * The stack prefix belongs to the host and a failed yield cannot suspend
  * either native callback across the protected boundary. */
-static unsigned protected_field(lua_State *co, int ref, int interval,
-                                int full) {
+static unsigned protected_field(lua_State *co, int ref, int present, int wanted,
+                                int interval, int full) {
   fields = methods = closed = 0;
   events = returned = 0;
   require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
   lua_createtable(co, 1, 1);
   luaL_setmetatable(co, "field_receiver");
+  if (present) {
+    push_child(co);
+    lua_setfield(co, -2, "child");
+  }
   if (interval)
     lua_sethook(co, observe_count, LUA_MASKCOUNT | (full ? LUA_MASKRET : 0),
                 interval);
   int status = LUA_OK;
   if (action == DIRECT)
-    lua_call(co, 1, 2);
+    lua_call(co, 1, wanted);
   else
-    status = lua_pcall(co, 1, 2, 0);
+    status = lua_pcall(co, 1, wanted, 0);
   lua_sethook(co, NULL, 0, 0);
-  require(fields == 1 &&
+  require(lua_isyieldable(co));
+  require(fields == !present &&
           methods == (action != FAIL_FIELD && action != YIELD_FIELD));
   require(lua_tointeger(co, 1) == 73 && lua_status(co) == LUA_OK);
   if (action == FAIL_FIELD || action == FAIL_METHOD || action == YIELD_FIELD ||
@@ -660,8 +665,14 @@ static unsigned protected_field(lua_State *co, int ref, int interval,
     require(status == LUA_ERRRUN && lua_gettop(co) == 2);
     require(strstr(lua_tostring(co, -1), reason));
   } else {
-    require(status == LUA_OK && lua_gettop(co) == 3);
-    require(lua_tointeger(co, 2) == 31 && lua_tointeger(co, 3) == 47);
+    int count = wanted == LUA_MULTRET ? 2 : wanted;
+    require(status == LUA_OK && lua_gettop(co) == count + 1);
+    if (count > 0)
+      require(lua_tointeger(co, 2) == 31);
+    if (count > 1)
+      require(lua_tointeger(co, 3) == 47);
+    for (int i = 3; i <= count; ++i)
+      require(lua_isnil(co, i + 1));
   }
   lua_settop(co, 1);
   return events;
@@ -673,24 +684,38 @@ static void check_protected_fields(lua_State *L) {
               L,
               "local values = {[31] = 31, other = 47}\n"
               "local function read(i) return values[i], values.other end\n"
-              "return function(x) return read(x.child:read()) end") == LUA_OK);
+              "local function pair(i) return i, 47 end\n"
+              "return function(x) return read(x.child:read()) end,\n"
+              "       function(x) return pair(x.child:read()) end") == LUA_OK);
+  int pair = luaL_ref(L, LUA_REGISTRYINDEX);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   lua_State *co = lua_newthread(L);
   lua_pushinteger(co, 73);
   const enum field_action cases[] = {DIRECT,       FORWARDED,    ONE_RESULT,
                                      FAIL_FIELD,   YIELD_FIELD,  FAIL_METHOD,
                                      YIELD_METHOD, BORROW_STACK, GROW_STACK};
-  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-    action = cases[i];
-    protected_field(co, ref, 0, 0);
-  }
-  action = ONE_RESULT;
-  for (int interval = 1; interval <= 16; ++interval) {
-    unsigned ordinary = protected_field(co, ref, interval, 1);
-    require(ordinary == protected_field(co, ref, interval, 0));
+  for (int present = 0; present <= 1; ++present) {
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      action = cases[i];
+      if (present && (action == FAIL_FIELD || action == YIELD_FIELD))
+        continue;
+      protected_field(co, ref, present, 2, 0, 0);
+    }
+    action = ONE_RESULT;
+    /* A sparse integer lookup needs ordinary dispatch after the method.
+     * The pair can finish its tail read before reacquiring the gate. */
+    for (int wanted = LUA_MULTRET; wanted <= 4; ++wanted) {
+      protected_field(co, ref, present, wanted, 0, 0);
+      protected_field(co, pair, present, wanted, 0, 0);
+    }
+    for (int interval = 1; interval <= 16; ++interval) {
+      unsigned ordinary = protected_field(co, ref, present, 2, interval, 1);
+      require(ordinary == protected_field(co, ref, present, 2, interval, 0));
+    }
   }
   lua_pop(L, 1);
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  luaL_unref(L, LUA_REGISTRYINDEX, pair);
   lua_gc(L, LUA_GCCOLLECT);
 }
 

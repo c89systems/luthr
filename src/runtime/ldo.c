@@ -1566,7 +1566,7 @@ static FIELD_SEQUENCE lu_byte localfield (Table *table, TString *key,
   return luaH_localshort(table, key, out);
 }
 
-static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
+static int readcall (lua_State *L, CallInfo *frame, int wanted, int *hostresults,
                      StkId func);
 
 typedef struct InitialFields {
@@ -1588,14 +1588,14 @@ static FIELD_SEQUENCE int hostfields (lua_State *L, NativeStackContext *context)
 /* An open method result can supply the trailing arguments to a read.
 ** Resolve the callee on the current stack, after any native reentry. */
 static FIELD_SEQUENCE unsigned aftermethod (lua_State *L, CallInfo *ci,
-    const Instruction *entry, int *resumed) {
+    const Instruction *entry, int *hostresults) {
   Instruction tail = entry[3];
   if (GETARG_C(entry[2]) == 0 && GET_OPCODE(tail) == OP_TAILCALL &&
       GETARG_B(tail) == 0 && GETARG_C(tail) == 0 && !TESTARG_k(tail) &&
       GETARG_A(tail) < GETARG_A(entry[2]) && !ci->u.l.captures) {
     StkId callee = ci->func.p + 1 + GETARG_A(tail);
     if (ttisLclosure(s2v(callee)) &&
-        readcall(L, 0, get_nresults(ci->callstatus), resumed, callee))
+        readcall(L, ci, get_nresults(ci->callstatus), hostresults, callee))
       return LUA_FIELD_RETURN;
   }
   return 3;
@@ -1615,8 +1615,9 @@ static FIELD_SEQUENCE unsigned finishinitial (LuaLoopFrame *frame,
   CallInfo *call = L->ci;
   int mask = gethookmask(L);
   if (call != ci->next || call->previous != ci || call->callstatus != CIST_C ||
-      ci->previous != &L->base_ci || ci->callstatus != CIST_FRESH ||
-      L->status != LUA_OK || L->native_depth != 1 || !L->resume_active ||
+      ci->previous != &L->base_ci ||
+      (ci->callstatus & ~CIST_NRESULTS) != CIST_FRESH ||
+      L->status != LUA_OK || L->native_depth != 1 ||
       L->task_finalizable || L->task_nursery_pending || L->openupval ||
       L->tbclist.p != L->stack.p || (mask & ~LUA_MASKCOUNT) ||
       luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) ||
@@ -1675,14 +1676,14 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     }
     if (!frame.detached) return 1;
   }
-  else if (initial) {
-    /* A direct hit has no native activation to continue. Publish the
-    ** field result before joining the gate and reload the live base. */
+  else if (initial && L->resume_active) {
+    /* On a direct hit, a yieldable resume joins the gate before the
+    ** first native call. A protected call keeps its entry ticket. */
     luaD_finishloopstack(&frame, 1);
     frame.detached = NULL;
   }
-  /* After __index a detached caller retains the method under the
-  ** storage ticket until publishing the C frame. */
+  /* Use the ticket from entry or from the return of __index until
+  ** the method has a real C frame. */
   receiver = s2v(frame.base + GETARG_B(entry[1]));
   key = k + GETARG_C(entry[1]);
   if (ci->u.l.captures || !ttistable(receiver) || !strisinterned(tsvalue(key)) ||
@@ -2833,12 +2834,11 @@ static __attribute__((noinline)) ReadRange runreads (
 
 /* A storage ticket or an admitted Lua frame retains sampled values.
 ** Until commit, a guard failure leaves the stack and hook budget intact.
-** A null function slot selects the host path, which also needs base-frame
-** checks and result publication. A Lua frame supplies either its own
+** A null frame selects a direct host read. A Lua frame supplies either its own
 ** function or the target of an unexecuted tail call. */
-static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
+static int readcall (lua_State *L, CallInfo *frame, int wanted, int *hostresults,
                      StkId func) {
-  CallInfo *frame = NULL;
+  int nargs = cast_int(L->top.p - func) - 1;
   LClosure *cl;
   const Proto *p;
   TValue slots[LUA_SCALAR_REGISTERS];
@@ -2847,34 +2847,17 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
   int mask;
   LuaHostRead *trace = NULL;
   const TValue *output;
-  if (func == NULL) {
-    /* The reader uses scratch registers. Even a base frame with no
-    ** linked successor can accept its explicitly written results. */
-    if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
-        L->openupval != NULL || L->tbclist.p != L->stack.p ||
-        L->resume_active || L->close_active || L->errorJmp != NULL ||
-        L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
-        getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-        nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
-    func = L->top.p - nargs - 1;
-    if (!ttisLclosure(s2v(func))) return 0;
-  }
-  else {
-    frame = L->ci;
+  if (frame) {
     /* A tail read overwrites the original frame's result area. */
     if ((frame->callstatus & ~(CIST_NRESULTS | CIST_FRESH | CIST_TAIL)) ||
         capturesfrom(L, frame->func.p) ||
         (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                                        LUA_WORLD_ARM_TRACE))) return 0;
-    nargs = cast_int(L->top.p - func) - 1;
   }
   cl = clLvalue(s2v(func));
   p = cl->p;
   ticks = p->read_ticks;
-  if (ticks == 0 && !frame && resumed && p->field_entry) return LUA_READ_FIELDS;
-  if (ticks == 0)
-    return frame == NULL && resumed == NULL && !p->scalar_ticks
-      ? LUA_READ_MANAGED : 0;
+  if (ticks == 0) return 0;
   if (frame && func != frame->func.p) ++ticks;  /* include TAILCALL */
   if (p->sizeupvalues != cl->nupvalues ||
       nargs != p->numparams || L->poll_remaining <= ticks ||
@@ -2885,7 +2868,7 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
     return 0;
   mask = gethookmask(L);
   if (mask & ~LUA_MASKCOUNT) return 0;
-  if (frame == NULL && resumed == NULL) {
+  if (frame == NULL && hostresults == NULL) {
     api_checkpop(L, nargs + 1);
     api_checkresults(L, nargs, wanted);
   }
@@ -2948,20 +2931,18 @@ static int readcall (lua_State *L, int nargs, int wanted, int *resumed,
       L->oldpc = isLua(L->ci) ? pcRel(L->ci->u.l.savedpc, ci_func(L->ci)->p) : 0;
     /* Only the managed caller can have a task stop or a policy to
     ** deliver. The host still owns its ticket and publishes results below. */
-    if (resumed == NULL) {
+    if (hostresults == NULL) {
       checkreturn(L);
       return 1;
     }
   }
-  if (resumed != NULL) {
-    L->nCcalls = 1;
-    *resumed = cast_int(L->top.p - L->ci->func.p) - 1;
+  if (hostresults != NULL) {
+    *hostresults = cast_int(L->top.p - L->ci->func.p) - 1;
   }
   else adjustresults(L, wanted);
   if (trace == NULL) luaW_publishresults(L, results);
   else luaX_setresults(&L->stack_gate, trace->packed[count - 1],
                        count == 2 ? trace->packed[0] : 0);
-  if (resumed != NULL && L->host_cache) luaE_returnhostcache(L);
   return 1;
 }
 
@@ -2969,45 +2950,66 @@ int luaD_tryreadframe (lua_State *L, CallInfo *ci) {
   /* Do not restart a partially executed body. A hook suspended at
   ** entry is also excluded by the call status check in readcall. */
   if (ci->u.l.savedpc != ci_func(ci)->p->code) return 0;
-  return readcall(L, 0, get_nresults(ci->callstatus), NULL, ci->func.p);
+  return readcall(L, ci, get_nresults(ci->callstatus), NULL, ci->func.p);
 }
 
-#if defined(LUA_DEFAULT_USERSTATERESUME)
 static FIELD_SEQUENCE void runinitial (lua_State *L, void *ud) {
   CallInfo *ci = L->ci;
+  /* runprotected restores the original depth on success and on error. */
+  if (!L->resume_active) L->nCcalls += nyci;
   if (!startfields(L, ci, cast(InitialFields *, ud))) {
     luaD_checknativestack(L);
-    luaV_execute(L, ci);
+    if (luaV_execute(L, ci) && !L->resume_active) luaD_throw(L, LUA_YIELD);
   }
 }
-#endif
 
-/* readcall validated the live base frame, callee and argument range.
+/* hostcall validated the live base frame, callee and argument range.
 ** Require room for the entire verified prefix and its largest C frame.
 ** Nothing may park or raise until the protected receiver is installed. */
-static FIELD_SEQUENCE int initialfields (lua_State *L,
-    NativeStackContext *context, int nargs) {
-  StkId func = L->top.p - (nargs + 1);
-  LClosure *cl = clLvalue(s2v(func));
-  Proto *p = cl->p;
-  if (L->base_ci.next != NULL ||
+l_sinline __attribute__((always_inline)) int initialfields (
+    lua_State *L, NativeStackContext *context, StkId func, const Proto *p,
+    int nargs, int wanted, int resume) {
+  if ((resume ? L->base_ci.next != NULL : L->errfunc != 0) ||
       nargs != p->numparams ||
       L->stack_last.p - (func + 1) <= p->maxstacksize + LUA_MINSTACK + 3 ||
       !hostfields(L, context))
     return 0;
   api_checkpop(L, nargs + 1);
-  luaE_prepareframes(L);
+  if (!resume) api_checkresults(L, nargs, wanted);
+  if (!L->base_ci.next) luaE_prepareframes(L);
   luaX_invalidatearguments(&L->stack_gate);
-  CallInfo *ci = luaD_initframe(L, L->base_ci.next, func, 0,
+  CallInfo *ci = luaD_initframe(L, L->base_ci.next, func, cast_uint(wanted + 1),
                                func + 1 + p->maxstacksize);
   luaD_initluaframe(ci, p->code);
-  ci->callstatus = CIST_FRESH;
-  L->resume_active = 1;
-  L->nCcalls = 1;
+  ci->callstatus |= CIST_FRESH;
+  if (resume) {
+    L->resume_active = 1;
+    L->nCcalls = 1;
+  }
   return 1;
 }
 
-#undef FIELD_SEQUENCE
+/* Classify the callee before reserving scratch registers for a read. */
+l_sinline int hostcall (lua_State *L, NativeStackContext *context,
+                        int nargs, int wanted, int *resumed) {
+  StkId func;
+  /* The reader uses scratch registers. Even a base frame with no
+  ** linked successor can accept its explicitly written results. */
+  if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
+      L->openupval != NULL || L->tbclist.p != L->stack.p ||
+      L->resume_active || L->close_active || L->errorJmp != NULL ||
+      L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
+      getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
+  func = L->top.p - nargs - 1;
+  if (!ttisLclosure(s2v(func))) return 0;
+  const Proto *p = clLvalue(s2v(func))->p;
+  if (p->read_ticks) return readcall(L, NULL, wanted, resumed, func);
+  if (p->field_entry && initialfields(L, context, func, p, nargs, wanted,
+                                      resumed != NULL))
+    return LUA_READ_FIELDS;
+  return !resumed && !p->scalar_ticks ? LUA_READ_MANAGED : 0;
+}
 
 int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
                       int nargs, int wanted, int *resumed) {
@@ -3017,10 +3019,11 @@ int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
       luaD_nativeposition() <= context->limit ||
       !luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) return 0;
-  done = readcall(L, nargs, wanted, resumed, NULL);
-  if (done == LUA_READ_FIELDS) {
-    if (initialfields(L, context, nargs)) return LUA_READ_FIELDS;
-    done = 0;
+  done = hostcall(L, context, nargs, wanted, resumed);
+  if (done == LUA_READ_FIELDS) return done;
+  if (done > 0 && resumed) {
+    L->nCcalls = 1;
+    if (L->host_cache) luaE_returnhostcache(L);
   }
   luaX_leavesharedread(L);
   return done;
@@ -3071,6 +3074,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
       if (initial.results >= 0) {
         lua_assert(status == LUA_OK && L->ci == &L->base_ci);
         *nresults = initial.results;
+        luaE_returnhostcache(L);
         L->resume_active = 0;
         luaM_publishdebt(L);
         luaX_leavesharedread(L);
@@ -3175,6 +3179,32 @@ static TStatus recovercall (lua_State *L, CallInfo *ci, lu_byte allowhooks,
   return status;
 }
 
+
+#if !defined(HARDSTACKTESTS)
+/* A host pcall with no error handler can use the same ticket and protected
+** receiver as an initial resume. Keep the stack prefix and cache on return. */
+FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *context,
+                                         int wanted) {
+  InitialFields initial = { context, -1 };
+  ptrdiff_t top = savestack(L, L->ci->func.p);
+  lu_byte hooks = L->allowhook;
+  TStatus status = runprotected(L, runinitial, &initial, context);
+  if (initial.results >= 0) {
+    lua_assert(status == LUA_OK && L->ci == &L->base_ci);
+    adjustresults(L, wanted);
+    luaM_publishdebt(L);
+    luaX_leavesharedread(L);
+  }
+  else {
+    if (l_unlikely(status != LUA_OK))
+      status = recovercall(L, &L->base_ci, hooks, top, status);
+    adjustresults(L, wanted);
+    lua_unlock(L);
+  }
+  return status;
+}
+#undef FIELD_SEQUENCE
+#endif
 
 /* Restore the caller's frame and stack on an error. */
 TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
