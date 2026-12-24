@@ -148,8 +148,12 @@ the percentage. Writer waits are excluded.
 ## Output files and units
 
 Each run creates a directory under `build/release/benchmarks/embed/`.
-`metadata.json` records hashes, compiler, config, sample count, affinity
-and the number of temporary library files (`library_slots`).
+`metadata.json` records the compiler, config, sample count, affinity
+and number of temporary library files (`library_slots`). The `revision`
+field identifies the checkout's HEAD at run time. Use `sha256` to identify
+the exact libraries, hosts, policy and runner, including local builds
+made before a commit.
+
 `samples.tsv` contains raw nanoseconds, counts and heap bytes, plus each
 attempt's status. Individual output files use case number, runtime and
 sample number. Case numbers follow the selected suite's iteration order.
@@ -163,10 +167,14 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
   It pools individual read latencies to compute `p50_ns` and `p99_ns`.
   `summary.tsv` reports medians across processes, including the median
   of process p99s.
-* Throughput divides checked reads by elapsed time from release through
-  all joins, including any outstanding builds. CPU per read includes
-  all process threads and a final full collection. Heap counts come from
-  Lua after full collections and exclude memory used only by the C harness.
+* `requests_s` is `1e9 * completed / wall_ns`. The wall clock covers
+  the entire reader loop, including path formatting and answer checks.
+  With multiple threads it runs from release through all joins, including
+  any outstanding snapshot builds. `cpu_ns_per_call` is
+  `(cpu_ns + final_gc_cpu_ns) / completed`. It includes all process
+  threads and the final full collection and heap measurement.
+  `heap_before` and `heap_after` sum Lua's byte counts across all VMs
+  after full collections. They exclude memory used only by the C harness.
 * `host_wait_ns` sums time spent acquiring the host mutex on reads.
   `wait_ns_per_call` summarizes the average wait per read. For each raw
   sample, `(service_ns - host_wait_ns) / completed` gives the mean time
@@ -183,12 +191,31 @@ suites or revisions. A failed sample suppresses the entire cell's summary.
   admission, build and publication. It excludes time awaiting the signal.
 * Memory runs cover all four fresh operations and reused lookup with
   16,384 routes and generational collection. Both hosts use the same
-  counting allocator. It counts backing allocation requests, including
-  reallocations, at their full requested sizes. The separate `sweep`
-  diagnostic sums the work counts passed to Luthr's static sweep scanner
-  during the timed window. A page claim counts pages inspected.
+  counting allocator. It counts successful nonzero allocations, including
+  reallocations, at their full requested sizes. The host resets these
+  counters after warmup and reads them before the final collection.
+  The separate `sweep` diagnostic sums the work counts passed to Luthr's
+  static sweep scanner during the timed window. A page claim counts
+  pages inspected.
   A deferred list of detached stacks counts as one at entry when the
   scanner takes the entire list as a unit. The scanner determines
   the actual number of slots or stacks later, so `sweep_records` cannot
   tell you how many objects the collector freed.
   Neither instrumented timing is a production comparison.
+
+## Comparing close results
+
+For an uninstrumented comparison, use `metered=0` from the ordinary
+serial or concurrent suite. Within one run, pair rows in `samples.tsv`
+by `case` and `sample`. Check that both runtimes succeeded on the same
+CPU mask and completed the same number of reads. Keep failures visible
+and rerun incomplete cases before drawing a conclusion.
+
+For each pair, divide Luthr's `service_ns / completed` by the reference
+runtime's value. A ratio below one means lower mean read latency.
+Report the median paired ratio and how many pairs favored each runtime
+for that workload. Dividing two medians in `summary.tsv` loses the pairing.
+Check throughput and end-to-end p99 separately. A faster mean can coincide
+with longer waits for the host mutex. Use the
+[contention diagnostic](#diagnosing-host-mutex-contention) to investigate
+that tradeoff.
