@@ -982,6 +982,18 @@ TString *luaS_borrowcstring (lua_State *L, const char *str) {
   return borrowshort(L, str, len, 1);
 }
 
+/* A C __index may cache the result using its key argument. The original
+** string is rooted by the current frame. The byte address must match and
+** its entire contents must be representable as a C string. */
+TString *luaS_borrowfield (lua_State *L, const char *k) {
+  StkId func = L->ci->func.p;
+  if (L->top.p - func > 2 && ttisshrstring(s2v(func + 2))) {
+    TString *name = tsvalue(s2v(func + 2));
+    if (getshrstr(name) == k && !memchr(k, 0, name->shrlen)) return name;
+  }
+  return luaS_borrowcstring(L, k);
+}
+
 TString *luaS_new (lua_State *L, const char *str) {
   unsigned set = point2uint(str) % STRCACHE_N;
   uintptr_t *row = stringcacherow(L, set);

@@ -583,6 +583,19 @@ static int native_field(lua_State *L) {
   if (action == GROW_STACK)
     require(lua_checkstack(L, 2048));
   push_child(L);
+  if (action == FORWARDED || action == BINARY_FIELD) {
+    /* Cache the result as a C field. A binary Lua key names only its
+     * prefix here, even when the pointer came straight from argument 2. */
+    lua_pushvalue(L, -1);
+    lua_setfield(L, 1, key);
+    lua_pushvalue(L, 2);
+    require(lua_rawget(L, 1) ==
+            (action == BINARY_FIELD ? LUA_TNIL : LUA_TTABLE));
+    lua_pop(L, 1);
+    lua_pushstring(L, action == BINARY_FIELD ? "ch" : "child");
+    require(lua_rawget(L, 1) == LUA_TTABLE && lua_rawequal(L, -1, -2));
+    lua_pop(L, 1);
+  }
   return action == YIELD_FIELD ? lua_yield(L, 1) : 1;
 }
 
@@ -595,7 +608,9 @@ static unsigned run_field_case(lua_State *L, int ref, int interval, int full,
   fields = methods = closed = 0;
   events = returned = 0;
   require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
-  lua_createtable(co, 0, named && present);
+  lua_createtable(
+      co, 0,
+      named && (present || action == FORWARDED || action == BINARY_FIELD));
   if (named)
     luaL_setmetatable(co, "field_receiver");
   else {
@@ -1919,6 +1934,18 @@ static void check_changing_fields(lua_State *L) {
   require(luaL_dostring(L, "local keys = {} for i=1,64 do "
                            "keys[i] = 'field'..i end return keys") == LUA_OK);
   lua_State *co = lua_newthread(L);
+  /* Keep the original bytes live while replacing the second slot. */
+  lua_createtable(co, 0, 2);
+  const char *name = lua_pushliteral(co, "original");
+  lua_pushvalue(co, 2);
+  lua_pushliteral(co, "changed");
+  lua_replace(co, 2);
+  lua_pushinteger(co, 42);
+  lua_setfield(co, 1, name);
+  require(lua_getfield(co, 1, "original") == LUA_TNUMBER);
+  require(lua_tointeger(co, -1) == 42);
+  require(lua_getfield(co, 1, "changed") == LUA_TNIL);
+  lua_settop(co, 0);
   lua_pushliteral(co, "warm");
   lua_pop(co, 1);
   for (int i = 1; i <= 256; ++i) {

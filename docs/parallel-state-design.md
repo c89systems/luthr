@@ -868,8 +868,13 @@ it first tries to claim the bucket used by retirement and
 revives a matching dead string before releasing the bucket. A push roots
 the result on the stack before releasing the ticket. A private field
 write keeps the ticket through the store and accepts only an interned
-name. If the probe or private store fails, the ordinary API path resolves
-the name and performs any required metamethod call.
+name. A C `__index` callback can pass its key back to `lua_setfield`.
+Before probing the cache, the runtime checks whether the second stack
+slot still holds a short string with that exact byte address and no
+embedded zero. If so, the frame already roots the complete name.
+Otherwise the normal C string lookup uses the bytes up to the first
+zero. If the lookup or private store fails, the ordinary API path
+resolves the name and performs any required metamethod call.
 
 Each string shard holds its bucket count alongside the current index
 pointer. A probe computes its offset from that count and checks it against
