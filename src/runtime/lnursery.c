@@ -1304,6 +1304,42 @@ static size_t sweeptaskpages (lua_State *L, NurseryScan scan, GCObject **dead) {
   return reclaimed;
 }
 
+/* Detached construction tables can return to the same allocation page
+** together. Flush before freeing separate backing: that may release
+** admission and allow a shared collection. */
+static __attribute__((noinline)) void freeconstruction (lua_State *L,
+                                                        GCObject *dead) {
+  LuaAllocBlock *first = NULL, *last = NULL;
+  LuaAllocPage *page = NULL;
+  unsigned count = 0;
+  l_mem bytes = 0;
+  while (dead != NULL) {
+    Table *t = gco2t(dead);
+    LuaAllocBlock *block = cast(LuaAllocBlock *, dead) - 1;
+    LuaAllocPage *owner = luaMP_page(block);
+    size_t size = sizeof(*t) + luaH_inlinebytes(t);
+    dead = dead->next;
+    if (owner != NULL && luaH_pooledsize(t) != size) owner = NULL;
+    if (owner != page) {
+      if (count) luaM_freeobjectbatch(L, page, first, last, count, bytes, 0);
+      first = NULL;
+      last = block;
+      page = owner;
+      count = 0;
+      bytes = 0;
+    }
+    if (page == NULL) luaH_free(L, t);
+    else {
+      lua_assert(luaMP_header(block) == cast(uintptr_t, page));
+      block->block.link.next = first;
+      first = block;
+      count++;
+      bytes += size;
+    }
+  }
+  if (count) luaM_freeobjectbatch(L, page, first, last, count, bytes, 0);
+}
+
 static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
   int task = scan != NURSERY_CONSTRUCTION;
   GCObject *end = scan == NURSERY_TASK_YOUNG
@@ -1423,13 +1459,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
     freeset(L, dead, 0);
     luaM_trimtaskpages(L);
   }
-  else {
-    do {
-      o = dead;
-      dead = o->next;
-      luaH_free(L, gco2t(o));
-    } while (dead != NULL);
-  }
+  else freeconstruction(L, dead);
   luaM_flushdebt(L);
   return bytes;
 }
@@ -1565,7 +1595,7 @@ void luaC_collectnursery (lua_State *L) {
   enum { NURSERY_MIN_TABLES = 32, NURSERY_SCAN_LIMIT = 16384,
          NURSERY_SCANS_PER_CYCLE = 16 };
   global_State *g = G(L);
-  GCObject *gray = NULL, *o;
+  GCObject *gray = NULL, *o, *roots = NULL;
   size_t remaining, slots, unpinned = 0;
   unsigned i;
   if (L->nursery_tables < NURSERY_MIN_TABLES ||
@@ -1591,7 +1621,8 @@ void luaC_collectnursery (lua_State *L) {
       if (keys != 0) nodes += luaH_recordcount(keys) + 1;
       if (t->asize >= remaining || nodes >= remaining - t->asize) return;
       remaining -= t->asize + nodes;
-      unpinned += (luaC_tablestate(t) & NURSERY_ROOT) == 0;
+      if (!(luaC_tablestate(t) & NURSERY_ROOT)) unpinned++;
+      else if (roots == NULL) roots = o;
     }
   }
   if (unpinned < NURSERY_MIN_TABLES) return;
@@ -1600,7 +1631,9 @@ void luaC_collectnursery (lua_State *L) {
   if (__atomic_fetch_add(&g->pacer.nursery_scans, 1, __ATOMIC_RELAXED) >=
         NURSERY_SCANS_PER_CYCLE)
     return;
-  for (o = L->new_tables; o != NULL; o = luaC_allocnext(o))
+  /* This stack still owns the directory. Only the suffix starting at
+  ** the first pinned table can contain construction roots. */
+  for (o = roots; o != NULL; o = luaC_allocnext(o))
     if (o->tt == LUA_VTABLE && luaC_nurserytable(L, gco2t(o)) &&
         (luaC_tablestate(gco2t(o)) & NURSERY_ROOT))
       marknursery(L, o, &gray, NURSERY_CONSTRUCTION);

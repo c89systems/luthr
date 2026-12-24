@@ -1574,6 +1574,11 @@ typedef struct InitialFields {
   int results;  /* nonnegative while returning with a storage ticket */
 } InitialFields;
 
+/* Give the native field sequence section a stable page offset as other
+** translation units grow. The attribute also sets the ELF section alignment. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((aligned(4096)))
+#endif
 /* Check the same host lease and outstanding work at entry and again
 ** after arbitrary C code. The gate owner can be a waiting borrower. */
 static FIELD_SEQUENCE int hostfields (lua_State *L, NativeStackContext *context) {

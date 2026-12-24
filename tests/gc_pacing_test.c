@@ -904,6 +904,52 @@ static int move_table(lua_State *L) {
   return 0;
 }
 
+/* Interleave discarded runs with incoming edges from an older table.
+ * The backing sizes cover bare, inline, pooled and host allocations. */
+static void nursery_runs(lua_State *L) {
+  lua_settop(L, 0);
+  lua_createtable(L, 2, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_lock(L);
+  luaE_setdebt(G(L), MAX_LMEM);
+  __atomic_store_n(&G(L)->pacer.hard, MAX_LMEM, __ATOMIC_RELAXED);
+  lua_unlock(L);
+  l_mem live = 0;
+  for (int pass = 0; pass < 3; pass++) {
+    for (int run = 0; run < 4; run++) {
+      for (int i = 0; i < 80; i++) {
+        lua_createtable(L, run, run == 2 ? 2 : 0);
+        lua_pop(L, 1);
+      }
+      if (pass == 0 && run < 2) {
+        lua_createtable(L, 1, 0);
+        lua_pushinteger(L, 71 + run);
+        lua_rawseti(L, -2, 1);
+        lua_rawseti(L, 1, run + 1);
+      }
+      lua_createtable(L, run % 2 ? 256 : 32, 0);
+      lua_pop(L, 1);
+    }
+    lua_lock(L);
+    luaM_flushdebt(L);
+    l_mem before = getgcbytes(G(L));
+    luaC_collectnursery(L);
+    l_mem after = getgcbytes(G(L));
+    require(before - after >= (l_mem)(320 * sizeof(Table)));
+    if (pass == 0)
+      live = after;
+    else
+      require(after == live);
+    lua_unlock(L);
+    for (int i = 1; i <= 2; i++) {
+      require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+      require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == 70 + i);
+      lua_pop(L, 2);
+    }
+  }
+}
+
 static void nursery(int generational) {
   lua_State *L = luaL_newstate();
   lua_State *other;
@@ -945,6 +991,7 @@ static void nursery(int generational) {
   require(lua_rawgeti(other, 1, 1) == LUA_TTABLE);
   require(lua_rawgeti(other, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(other, -1) == 89);
+  nursery_runs(L);
   lua_close(L);
 }
 

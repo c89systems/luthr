@@ -680,6 +680,16 @@ check the shared metatable for `__newindex`. The first named metatable
 binding checks for `__gc`. A task with a private heap retains its key and
 value references separately before committing a write.
 
+When the collector scans a stack's construction nursery, it first bounds
+the work and locates the first table pinned by an incoming reference.
+Only that table and later entries in the list need a second check for
+pins. The collector also traces stack slots and task roots. It detaches
+dead tables from shared sweep and clears unused stack slots before
+releasing storage. Consecutive tables whose storage fits in their slots
+return to the same allocation page as a batch. A change of page or a
+table with separate backing ends the batch. Freeing separate backing can
+let another thread run a shared collection.
+
 Tables cache the absence of `__index`, `__newindex`, `__gc`, `__mode`,
 `__len` and `__eq`. During VM initialization each of these interned names
 receives the bit for its method. The lexer distinguishes these names from
