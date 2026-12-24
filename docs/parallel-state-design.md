@@ -1192,6 +1192,15 @@ either `false` or `true` to the same register, the publisher reads the live
 stack tag directly. That tag encodes the complete boolean value. ARMhf
 uses aligned 64-bit exclusive stores for these observations.
 
+All four backends can batch a numeric loop that calls a Lua closure to
+add integers to a private, open upvalue in the caller's frame. The VM
+checks the current closure and cell on entry. The argument computation
+must leave the captured slot alone. Hooks, tracing, a shared cell or a
+noninteger input prevent batching. A batch performs at most 128
+iterations within the poll budget. It commits the sum and loop counters
+before ordinary dispatch runs the next iteration. If a check fails, the
+regular loop still sees the original operands.
+
 The ARM backends share control flow and emit native integer and
 double-precision arithmetic. A call that can relocate the Lua stack saves
 the instruction budget and reloads the stack base on return. Table hints

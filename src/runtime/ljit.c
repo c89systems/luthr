@@ -587,20 +587,18 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     }
     else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
       *flags |= LUA_LOOP_FILL_RECORDS;
+    int capture = calls == 1 && targets == 0 && receiver < 0 &&
+                  GET_OPCODE(p->code[start]) == OP_MOVE &&
+                  luaJ_captureloopvalid(p, p->code + start, span);
     if (LUA_PORTABLE_INTEGER_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
 #if LUA_PORTABLE_INTEGER_LOOPS
       unsigned general = *flags;
-      *flags = luaJ_numericloopflags(p, p->code + start, span);
+      *flags = capture ? LUA_LOOP_CAPTURE
+                       : luaJ_numericloopflags(p, p->code + start, span);
 #if defined(__arm__) && !defined(HARDMEMTESTS)
       if (*flags == 0 && first == OP_NEWTABLE &&
           luaJ_literalloopvalid(p, p->code + start, span))
         *flags = LUA_LOOP_LITERAL;
-#endif
-#if !defined(HARDSTACKTESTS)
-      if (*flags == 0 && calls == 1 && targets == 0 &&
-          GET_OPCODE(p->code[start]) == OP_MOVE &&
-          luaJ_captureloopvalid(p, p->code + start, span))
-        *flags = LUA_LOOP_CAPTURE;
 #endif
 #if LUA_PORTABLE_FIELD_LOOPS
       if (*flags == 0 && fields && luaJ_fieldloopvalid(p->code + start, span))
@@ -625,6 +623,7 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       return -1;
 #endif
     }
+    else if (capture) *flags |= LUA_LOOP_CAPTURE;
   }
   if (dispatch != NULL) *dispatch = loopdispatch;
   return start;
@@ -865,7 +864,6 @@ static uintptr_t portableloop (lua_State *L, Proto *p, LuaLoopSite *site) {
 #if defined(__arm__)
   if (flags == LUA_LOOP_LITERAL) return cast(uintptr_t, luaJ_literalloop);
 #endif
-  if (flags & LUA_LOOP_CAPTURE) return cast(uintptr_t, luaJ_captureloop);
 #if LUA_PORTABLE_NATIVE_LOOPS
   if (flags & LUA_LOOP_NATIVE_CALLS) return cast(uintptr_t, luaJ_nativecallloop);
 #endif
@@ -878,9 +876,7 @@ void luaJ_lower (lua_State *L, Proto *p) {
   unsigned flags = 0;
   LuaLoopSite *sites;
   if (p->sizep == 0 && callentry(p, &flags)) {
-#if LUA_PORTABLE_INTEGER_LOOPS
     if (luaJ_iscaptureadd(p)) flags |= LUA_CALL_CAPTURE_ADD;
-#endif
 #if LUA_PORTABLE_CALLBACKS
     uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
     unsigned init_masks = flags == LUA_CALL_RECURSIVE ? 0 : callslotmasks(p, masks);

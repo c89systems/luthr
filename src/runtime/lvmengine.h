@@ -341,20 +341,20 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       const TValue *receiver = s2v(base + (site->flags >> LUA_LOOP_METHOD_SHIFT));
       if (!ttistable(receiver) && !ttisfulluserdata(receiver)) goto ordinaryloop;
     }
-    if (site->flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_INTS |
-                        LUA_LOOP_FILL_RECORDS)) {
+    if (site->flags & (LUA_LOOP_CAPTURE | LUA_LOOP_FILL_TABLES |
+                        LUA_LOOP_FILL_INTS | LUA_LOOP_FILL_RECORDS)) {
       int retry = (site->flags & LUA_LOOP_FILL_INTS) != 0;
       if (ci->u.l.captures == 0) {
-        const Instruction *resume = filltableloop(L, p, base, ip, site->words,
-                                                  site->flags, &retry);
+        const Instruction *resume = trybatchloop(L, p, base, ip, site->words,
+                                                 site->flags, &retry);
         if (resume != NULL) {
           pc = resume;
           updatetrap(ci);
           vmbreak;
         }
       }
-      /* A single ordinary iteration can grow the array or refill the
-      ** allocator. Retry the batch at the next back edge. */
+      /* An ordinary iteration can refill the allocator or restore the
+      ** scratch slots after a capture batch. */
       if (retry) goto ordinaryloop;
     }
     if (site->flags != LUA_LOOP_WHILE) {
@@ -362,15 +362,6 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
       if (!ttisinteger(s2v(base + control + 1))) goto ordinaryloop;
     }
     address = __atomic_load_n(&site->entry, __ATOMIC_ACQUIRE);
-#if LUA_ARM_JIT
-    /* A forwarding loop can batch a private capture or compile a C call.
-    ** Select from the current callee before entering machine code. */
-    if (!(site->flags & LUA_LOOP_METHOD) &&
-        (site->flags & LUA_LOOP_CAPTURE) && ttisLclosure(vRB(i)) &&
-        clLvalue(vRB(i))->p->nativecall != NULL &&
-        (clLvalue(vRB(i))->p->nativecall->flags & LUA_CALL_CAPTURE_ADD))
-      address = cast(uintptr_t, luaJ_captureloop);
-#endif
     if (l_likely(address > LUA_LOOP_UNAVAILABLE)) native = cast(LuaLoopCode, address);
     else if (address == LUA_LOOP_COLD) {
       ptrdiff_t top = savestack(L, L->top.p);

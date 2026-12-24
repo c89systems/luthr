@@ -914,7 +914,6 @@ int luaJ_bindnumeric (lua_State *L, Proto *p, LuaLoopSite *site) {
 #endif
 #endif
 
-#if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__)
 /* A literal without aliases can forward an array element from its source
 ** register. A write to that register invalidates subsequent forwarding. */
@@ -1038,13 +1037,12 @@ int luaJ_captureloopvalid (const Proto *p, const Instruction *body,
 /* Inline a verified integer closure against a single private, open
 ** capture. No operation in the batch can publish or rebind either object.
 ** Subsequent polls and the ordinary call see the committed register. */
-unsigned luaJ_captureloop (LuaLoopFrame *frame) {
-  lua_State *L = frame->thread;
-  const Proto *p = frame->closure->p, *callee;
-  const Instruction *body = frame->entry, *call;
-  const LuaLoopSite *site = luaJ_loopat(p, cast_int(body - p->code));
-  unsigned control = GETARG_A(body[site->words - 1]), function = GETARG_A(*body);
-  StkId base = frame->base, loop = base + control, slot;
+int luaJ_trycaptureloop (lua_State *L, const Proto *p, StkId base,
+                          const Instruction *body, unsigned words) {
+  const Proto *callee;
+  const Instruction *call;
+  unsigned control = GETARG_A(body[words - 1]), function = GETARG_A(*body);
+  StkId loop = base + control, slot;
   const TValue *source = s2v(base + GETARG_B(*body));
   LClosure *closure;
   UpVal *cell;
@@ -1054,21 +1052,15 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   uint32_t bit;
   NumericLoop plan;
   NumericLoopOp *op;
-#if LUA_PORTABLE_NATIVE_LOOPS
-  /* A forwarding loop can use either executor, depending on its callee. */
-  if ((site->flags & LUA_LOOP_NATIVE_CALLS) && ttislcf(source))
-    return luaJ_nativecallloop(frame);
-#endif
-  if (frame->call->u.l.captures != 0 || L->policy != NULL ||
-      luaTK_hasstops(L) || luaC_tracing(L) ||
-      !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 2)) ||
-      !ttisLclosure(source)) return 0;
+  if (L->policy != NULL || luaTK_hasstops(L) || luaC_tracing(L) ||
+      !ttisinteger(s2v(loop)) || !ttisinteger(s2v(loop + 1)) ||
+      !ttisinteger(s2v(loop + 2)) || !ttisLclosure(source)) return 0;
   closure = clLvalue(source);
   callee = closure->p;
   if (callee->nativecall == NULL ||
       !(callee->nativecall->flags & LUA_CALL_CAPTURE_ADD) ||
       !luaA_local(L, obj2gco(closure))) return 0;
-  call = body + site->words - 2;
+  call = body + words - 2;
   if (GETARG_B(*call) <= callee->numparams) return 0;
   cell = luaF_capturecell(closure, GETARG_B(callee->code[0]));
   if (!luaF_localupval(L, cell) || !upisopen(cell) || cell->owner != L)
@@ -1079,15 +1071,17 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
     return 0;
   reg = cast_uint(slot - base);
   bit = UINT32_C(1) << reg;
-  if (!captureloopplan(p, body, site->words, &plan) ||
+  if (!captureloopplan(p, body, words, &plan) ||
       ((plan.live | plan.writes) & bit)) return 0;
   cost = plan.count + 7;  /* call, four leaf ops, callee move, back edge */
-  if (L->poll_remaining <= cost) return 0;
+  /* Leave a final iteration to materialize the ordinary scratch state.
+  ** Its first move was already charged. The next fetch must still have
+  ** a positive counter to decrement, even at an exact batch boundary. */
   remaining = l_castS2U(ivalue(s2v(loop)));
   count = (L->poll_remaining - 1) / cost;
   if (count > PORTABLE_LOOP_BATCH) count = PORTABLE_LOOP_BATCH;
   if (remaining < count) count = cast_uint(remaining);
-  if (count < 4) return 0;  /* keep a final iteration and its usual scratch state */
+  if (count < 4) return 0;
   op = &plan.ops[plan.count++];
   add = callee->code[1];
   right = PORTABLE_REGISTERS;
@@ -1109,9 +1103,8 @@ unsigned luaJ_captureloop (LuaLoopFrame *frame) {
   L->poll_remaining -= count * cost;
   chgivalue(s2v(loop), l_castU2S(remaining - count));
   chgivalue(s2v(loop + 2), l_castU2S(index + step * count));
-  return 0;
+  return 1;
 }
-#endif
 
 /* Run a bounded read-only slice up to a call or return. A set live bit
 ** means that the scratch register is initialized and safe to read. The
@@ -1604,7 +1597,6 @@ l_sinline LUA_ARM_INLINE unsigned addcapture (lua_State *L, StkId base, LClosure
   return 4;
 }
 
-#if LUA_PORTABLE_INTEGER_LOOPS
 int luaJ_iscaptureadd (const Proto *p) {
   Instruction add;
   int target, input;
@@ -1617,6 +1609,7 @@ int luaJ_iscaptureadd (const Proto *p) {
   return input == target || input < p->numparams;
 }
 
+#if LUA_PORTABLE_INTEGER_LOOPS
 /* The managed caller owns the open capture. The verified leaf returns no
 ** results, so its scratch registers need no materialization. */
 int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure) {

@@ -172,8 +172,13 @@ static lua_Integer packed_value(Table *table, unsigned index) {
   return luaH_partintload(luaH_integercell(luaH_array(table), index));
 }
 
+static lua_State *capture_runner;
+static unsigned capture_polls;
+
 void __real_luaX_poll(lua_State *);
 void __wrap_luaX_poll(lua_State *L) {
+  if (L == capture_runner)
+    ++capture_polls;
   if (L == batch.writer && batch.request_poll &&
       __atomic_load_n(&batch.claimed, __ATOMIC_ACQUIRE) == 1) {
     require(packed_value(batch.table, 0) == batch.first + 1);
@@ -324,6 +329,27 @@ static void check_integer_trace(lua_State *L) {
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);
   require(G(L)->native_loop_bytes == 0);
+}
+
+/* Vary the first poll across a full iteration, including the point where
+ * a batch would consume every tick before the next instruction fetch. */
+static void check_capture_polls(lua_State *L) {
+  require(luaL_dostring(L,
+                        "return function() local sum=0 "
+                        "local function add(n) sum=sum+n end "
+                        "for i=1,100 do add(i) end return sum end") == LUA_OK);
+  for (unsigned budget = 64; budget < 80; ++budget) {
+    lua_pushvalue(L, -1);
+    L->poll_remaining = budget;
+    capture_polls = 0;
+    capture_runner = L;
+    require(lua_pcall(L, 0, 1, 0) == LUA_OK);
+    capture_runner = NULL;
+    require(lua_tointeger(L, -1) == 5050);
+    require(capture_polls > 0);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
 }
 
 static void check_closure_loop(lua_State *L) {
@@ -3117,6 +3143,7 @@ int main(int argc, char **argv) {
     check_serial(L);
     check_integer_trace(L);
     check_closure_loop(L);
+    check_capture_polls(L);
     check_recursive(L, deny_execute);
     check_read_scan(L, deny_execute);
   }

@@ -1717,12 +1717,16 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
 #endif
 }
 
-/* Repeated initialization of an array can commit several iterations under
-** one reservation. The loop counter and any temporary slot describe
-** exactly the completed prefix on every exit. */
+/* Commit a bounded prefix. A miss can still enter the compiled loop.
+** A capture batch leaves one iteration for ordinary dispatch, while an
+** array fill can materialize every temporary and finish the loop. */
 static const Instruction *__attribute__((noinline))
-filltableloop (lua_State *L, const Proto *p, StkId base, const Instruction *body,
-               unsigned words, unsigned flags, int *retry) {
+trybatchloop (lua_State *L, const Proto *p, StkId base, const Instruction *body,
+              unsigned words, unsigned flags, int *retry) {
+  if (flags & LUA_LOOP_CAPTURE) {
+    *retry = luaJ_trycaptureloop(L, p, base, body, words);
+    return NULL;
+  }
   unsigned cost = words == 2 ? 2 : 3;
   LuaRecordFill record;
   const LuaRecordFill *plan = NULL;

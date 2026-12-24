@@ -341,6 +341,15 @@ do
   equal(transformed(2000), 10009000)
   local stripped = assert(load(string.dump(transformed, true), '=reduction', 'b'))
   equal(stripped(2000), 10009000)
+
+  -- The argument reads the same cell that the callee updates.
+  local function dependent(n)
+    local total = 1
+    local function add(value) total = total + value end
+    for i = 1, n do add(total + i) end
+    return total
+  end
+  equal(dependent(10), 3060)
 end
 
 do

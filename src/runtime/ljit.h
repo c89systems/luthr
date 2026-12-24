@@ -88,19 +88,23 @@ enum { LUA_CALL_NATIVE_STORAGE = 8 };  /* carrier holds the compiled entry */
 #else
 #define LUA_PORTABLE_CALLBACKS 0
 #endif
-/* Only read-only managed bodies may run on scratch registers and replay. */
+/* Method sites store a receiver register in the high byte. Keep all
+** batch flags below that byte so dispatch can test them together. */
 enum {
-  LUA_LOOP_BOUNDED = 1, LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
+  LUA_LOOP_BOUNDED = 1, LUA_LOOP_CAPTURE = 2,
   LUA_LOOP_STACK_ONLY = 8, LUA_LOOP_FILL_TABLES = 16, LUA_LOOP_FILL_INTS = 32,
   LUA_LOOP_METHOD = 64, LUA_LOOP_FILL_RECORDS = 128,
   LUA_LOOP_METHOD_SHIFT = 8,  /* receiver register when LUA_LOOP_METHOD is set */
   LUA_LOOP_INTEGERS = 1u << 8, LUA_LOOP_FLOATS = 1u << 9,
   LUA_LOOP_NUMERIC = LUA_LOOP_INTEGERS | LUA_LOOP_FLOATS,
   LUA_LOOP_FIELDS = 1u << 10, LUA_LOOP_LITERAL = 1u << 11,
-  LUA_LOOP_CAPTURE = 1u << 12, LUA_LOOP_NATIVE_CALLS = 1u << 13,
+  LUA_LOOP_NATIVE_CALLS = 1u << 13,
   LUA_LOOP_WHILE = 1u << 14, LUA_LOOP_READ = 1u << 15
 };
-enum { LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9,
+/* Call sites reuse loop bits except for LUA_CALL_MANAGED, which
+** distinguishes a managed body from a loop in the prototype's list. */
+enum { LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
+       LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9,
        LUA_CALL_RECURSIVE = LUA_CALL_MANAGED | (1u << 10) };
 
 #define LUA_PRIVATE_CALL_TRACE LUA_PORTABLE_NATIVE_LOOPS
@@ -145,14 +149,15 @@ LUAI_FUNC const Instruction *luaJ_tryfirstresume (lua_State *L, StkId create,
 LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
                                              const Instruction *call,
                                              CClosure *closure);
-#if LUA_PORTABLE_INTEGER_LOOPS
 #if defined(__arm__)
 LUAI_FUNC int luaJ_literalloopvalid (const Proto *, const Instruction *, unsigned);
 LUAI_FUNC unsigned luaJ_literalloop (LuaLoopFrame *);
 #endif
 LUAI_FUNC int luaJ_captureloopvalid (const Proto *, const Instruction *, unsigned);
-LUAI_FUNC unsigned luaJ_captureloop (LuaLoopFrame *);
+LUAI_FUNC int luaJ_trycaptureloop (lua_State *, const Proto *, StkId,
+                                   const Instruction *, unsigned);
 LUAI_FUNC int luaJ_iscaptureadd (const Proto *prototype);
+#if LUA_PORTABLE_INTEGER_LOOPS
 LUAI_FUNC int luaJ_captureadd (lua_State *L, StkId args, LClosure *closure);
 #endif
 #if LUA_PORTABLE_FIELD_LOOPS
