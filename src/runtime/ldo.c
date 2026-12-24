@@ -1598,6 +1598,9 @@ static FIELD_SEQUENCE int fieldprobe (lua_State *L, Table *table,
 /* A miss leaves the result untouched, even when it aliases the receiver. */
 static FIELD_SEQUENCE lu_byte localfield (Table *table, TString *key,
                                            TValue *out) {
+  /* An array-only receiver can go straight to __index. Record shapes
+  ** still carry named fields even without an ordinary hash array. */
+  if (table->node == &luaH_dummynode) return LUA_VABSTKEY;
   return luaH_localshort(table, key, out);
 }
 
@@ -2101,8 +2104,6 @@ luaAT_entry(, int, luaD_trycompiledstack,
                           wanted == 0 ? NULL : s2v(func), &ticks);
     if (count >= 0) {
       L->poll_remaining -= ticks;
-      L->top.p = func + (wanted == 0 ? 0 : count);
-      if (wanted > count) moveresults(L, func, count, cast_uint(wanted + 1));
       goto returned;
     }
   }
@@ -2115,11 +2116,15 @@ luaAT_entry(, int, luaD_trycompiledstack,
       !gethookmask(L) && !luaTK_hasstops(L)) {
     count = exit == OP_RETURN1;
     --L->poll_remaining;
-    L->top.p = base + (count ? GETARG_A(*at) + 1 : 0);
-    moveresults(L, func, count, cast_uint(wanted + 1));
+    /* Both paths can put the sole result in the function slot. Only
+    ** missing results still need the caller's nil padding. */
+    if (count && wanted != 0)
+      setobjs2s(L, func, base + GETARG_A(*at));
 #if LUA_PRIVATE_CALL_TRACE
    returned:
 #endif
+    L->top.p = func + (wanted == 0 ? 0 : count);
+    if (wanted > count) moveresults(L, func, count, cast_uint(wanted + 1));
     adjustresults(L, wanted);
     /* No alias survived the bounded body. Recycle before publishing the
     ** final observation or releasing the carrier's storage claim. */

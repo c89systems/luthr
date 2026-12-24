@@ -426,7 +426,38 @@ static int reenter(lua_State *L) {
   return 0;
 }
 
+/* Vary the requested count after both Lua bodies have warmed up. A
+ * discarded result still commits the captured update exactly once. */
+static int reenter_results(lua_State *L) {
+  const int requests[] = {1, 0, 3, LUA_MULTRET};
+  for (int i = 1; i <= 600; ++i) {
+    for (int body = 1; body <= 2; ++body) {
+      int wanted = requests[i % 4];
+      int count = wanted == LUA_MULTRET ? body - 1 : wanted;
+      lua_pushvalue(L, body);
+      lua_pushinteger(L, i);
+      lua_call(L, 1, wanted);
+      require(lua_gettop(L) == 2 + count);
+      for (int j = 1; j <= count; ++j) {
+        if (body == 2 && j == 1) {
+          require(lua_isinteger(L, 3));
+          require(lua_tointeger(L, 3) == i * (i + 1));
+        } else
+          require(lua_isnil(L, 2 + j));
+      }
+      lua_settop(L, 2);
+    }
+  }
+  return 0;
+}
+
 static void check_arithmetic(lua_State *L) {
+  require(luaL_loadstring(L, "local run=...; local n=0 "
+                             "run(function(x) n=n+x end, "
+                             "function(x) n=n+x; return n end) "
+                             "assert(n==360600)") == LUA_OK);
+  lua_pushcfunction(L, reenter_results);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
   lua_pushcfunction(L, reenter);
   lua_setglobal(L, "reenter");
   require(

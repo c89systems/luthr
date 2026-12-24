@@ -1239,6 +1239,13 @@ either `false` or `true` to the same register, the publisher reads the live
 stack tag directly. That tag encodes the complete boolean value. ARMhf
 uses aligned 64-bit exclusive stores for these observations.
 
+When C calls a compiled Lua body, a guarded return with one value can
+write directly to the function slot on the caller's stack. A caller
+requesting zero results still sees the body's side effects. For a fixed
+result count the VM fills missing slots with nil. With `LUA_MULTRET` it
+keeps the actual count. A side exit restores the Lua frame at the first
+unfinished instruction before ordinary dispatch resumes.
+
 All four backends can batch a numeric loop that calls a Lua closure to
 add integers to a private, open upvalue in the caller's frame. The VM
 checks the current closure and cell on entry. The argument computation
