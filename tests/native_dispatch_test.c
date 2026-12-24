@@ -262,7 +262,31 @@ static int check_boolean_argument(lua_State *L) {
   return 0;
 }
 
+static int check_moved_arguments(lua_State *L) {
+  require(lua_gettop(L) == 8);
+  require(lua_isinteger(L, 1) && lua_tointeger(L, 1) == 41);
+  require(lua_isinteger(L, 3) && lua_tointeger(L, 3) > 0 &&
+          lua_tointeger(L, 3) <= 600);
+  require(lua_isinteger(L, 2) &&
+          lua_tointeger(L, 2) == lua_tointeger(L, 3) + 1);
+  require(lua_isstring(L, 4) && strcmp(lua_tostring(L, 4), "word") == 0);
+  require(lua_isboolean(L, 5) && lua_toboolean(L, 5));
+  require(lua_isboolean(L, 6) && !lua_toboolean(L, 6));
+  require(lua_tonumber(L, 7) == 2.5);
+  require(lua_isinteger(L, 8) && lua_tointeger(L, 8) == 41);
+  lua_pushinteger(L, 1);
+  return 1;
+}
+
 static void check_calls(lua_State *L) {
+  /* The move retains its original literal when the source becomes dynamic. */
+  require(luaL_loadstring(L, "local f=...; local n=0 "
+                             "for i=1,600 do local x=41; local y=x; x=i+1; "
+                             "n=n+f(y,x,i,'word',true,false,2.5,y) end "
+                             "return n") == LUA_OK);
+  lua_pushcfunction(L, check_moved_arguments);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 600);
+  lua_pop(L, 1);
   /* Exercise both outcomes at the same hot call sites, with the comparison
    * in different slots, a short fallback call and a literal-only suffix. */
   require(luaL_loadstring(

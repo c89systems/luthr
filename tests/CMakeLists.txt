@@ -1394,6 +1394,8 @@ foreach(linkage IN ITEMS static shared)
 
   luthr_test_program(lua_native_stack_${linkage} lua_native_stack_test.c)
   luthr_check_worker_stack(lua_native_stack_${linkage})
+  target_compile_definitions(lua_native_stack_${linkage}
+    PRIVATE LUTHR_TEST_LOADFILE="${CMAKE_CURRENT_SOURCE_DIR}/e2e/language.lua")
   set_target_properties(lua_native_stack_${linkage} PROPERTIES C_STANDARD 99)
   target_compile_options(lua_native_stack_${linkage} PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(lua_native_stack_${linkage} PRIVATE luthr_${linkage})

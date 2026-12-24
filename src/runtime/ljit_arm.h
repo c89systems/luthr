@@ -790,13 +790,12 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
   return 1;
 }
 
-__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
-                                     unsigned char *code, size_t capacity) {
-  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
+static __attribute__((noinline)) int emitloop (const Proto *p,
+    const LuaLoopSite *site, unsigned char *code, size_t capacity) {
   _Static_assert(sizeof(((CallInfo *)0)->u.l.captures) == 8,
                  "capture mask loads a doubleword");
-  if (site->flags == LUA_LOOP_READ) return emitread(p, site, code, capacity);
   if (site->words > LUA_LOOP_MAX_WORDS) return 0;
+  Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   BorrowPlan plan = borrowplan(p->code + site->pc, site->words);
   loopframe(&e, plan.bytes);
   if (plan.bytes) {
@@ -827,4 +826,11 @@ __attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   }
   returnloop(&e, plan.bytes);
   return finishbranches(&e);
+}
+
+/* Choose the emitter before reserving either set of branch tables. */
+__attribute__((cold)) int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+                                     unsigned char *code, size_t capacity) {
+  if (site->flags == LUA_LOOP_READ) return emitread(p, site, code, capacity);
+  return emitloop(p, site, code, capacity);
 }

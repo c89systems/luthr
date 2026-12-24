@@ -141,8 +141,9 @@ test consumers, disable the glibc stack cache and preserve main-thread limits.
 Debug also enables internal invariants and C API assertions.
 
 On these configurations, the smoke and unit suites check the default and
-nested workers, a 256 KiB explicit request, a scheduler worker and Lua
-overflow recovery with both static and shared linkage. The default attribute
+nested workers, a 256 KiB explicit request and a scheduler worker. With both
+static and shared linkage, workers parse a Lua source file, exercise hot
+branches and recover from stack overflow. The default attribute
 must be exactly 128 KiB. On musl the live stack can include less than one
 extra page because libc rounds the mapping containing the stack and thread-local
 storage. Native tests also check that accessing the guard faults and that an

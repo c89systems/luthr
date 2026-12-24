@@ -19,6 +19,16 @@ struct stack_case {
 };
 
 static const struct stack_case cases[] = {
+    {"loadfile", ""},
+    {"branches",
+     "local function sum(n,stop) local i,s=0,0 "
+     "while i<n do if i>=stop then break end s=s+i; i=i+1 end "
+     "return s,i end "
+     "for i=1,600 do local s,k=sum(1000,i); "
+     "assert(k==i and s==i*(i-1)//2) end "
+     "assert(sum(1000,0)==0 and sum(1000,1001)==499500) "
+     "local s=0; for i=1,600 do if i<300 then s=s+i else s=s-1 end end "
+     "assert(s==44549)"},
     {"pcall", "local function f() local ok,v=pcall(f); "
               "return ok and v or tostring(v) end; "
               "assert(f():find('stack overflow',1,true))"},
@@ -281,6 +291,17 @@ static int run_case(struct worker_context *context) {
       "assert(6*7==42)";
   const char *program = context->test->program;
   int status;
+  if (strcmp(context->test->name, "loadfile") == 0) {
+    lua_State *state = context->migrating_state;
+    /* Parse a file spanning multiple reader buffers on the worker. */
+    status = luaL_loadfilex(state, LUTHR_TEST_LOADFILE, "t");
+    if (status != LUA_OK || !lua_isfunction(state, -1)) {
+      fprintf(stderr, "worker loadfile failed (%d)\n", status);
+      return 1;
+    }
+    lua_pop(state, 1);
+    return 0;
+  }
   if (strcmp(context->test->name, "suspended_migration") == 0) {
     lua_State *state = context->migrating_coroutine;
     int failed = lua_getglobal(state, "native_stack_missing") != LUA_TNUMBER ||

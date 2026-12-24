@@ -146,15 +146,15 @@ static CODEGEN unsigned readblock (Emitter *e, const Proto *p,
     tracestep(e, &t, p, body[pc + 2 * i], i);
   for (unsigned i = 0; i < t.slots; ++i) tracespill(e, &t, t.dest[i]);
   emit(e, 0x41, 0x83, 0xef, t.count);  /* sub r15d, completed steps */
-  *done = (NativeJump){branch(e, 0), pc + 2 * t.count};
+  *done = pendingjump(e, branch(e, 0), pc + 2 * t.count);
   /* Redirect just this block's guards to the scalar entry. */
-  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
+  linkexits(e, guards);
   return t.count;
 }
 
 typedef struct TraceExit {
-  unsigned guards, slots, resume, cost;
-  unsigned char *patch, *full;
+  uint16_t guards, slots, resume, cost;
+  uint16_t patch, full;  /* zero means no jump to the full spill */
 } TraceExit;
 
 static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
@@ -172,7 +172,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
   loop = e->next;
   checkbudget(e, t.count + 1);
   checkhooks(e);
-  exits[n++] = (TraceExit){e->nexits, 0, 0, 0, NULL, NULL};
+  exits[n++] = (TraceExit){.guards = e->nexits};
   guards = e->nexits;
   for (unsigned i = 0; i < t.count; i++) {
     Instruction ins = p->code[site->pc + t.pc[i]];
@@ -180,7 +180,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
     if (e->nexits != guards) {
       unsigned resume = t.resume[i] ? t.resume[i] : t.pc[i];
       guards = e->nexits;
-      exits[n++] = (TraceExit){guards, slots, resume, i + (t.resume[i] != 0), NULL, NULL};
+      exits[n++] = (TraceExit){guards, slots, resume, i + (t.resume[i] != 0), 0, 0};
     }
     if (!t.resume[i] && slots < t.slots && t.dest[slots] == GETARG_A(ins))
       slots++;
@@ -195,7 +195,7 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
   guards = 0;
   for (unsigned i = 0; i < n; i++) {
     TraceExit *x = &exits[i];
-    while (guards < x->guards) linkbranch(e, e->exits[guards++], e->next);
+    while (guards < x->guards) linkbranch(e, e->code + e->exits[guards++], e->next);
     emit(e, 0xb8);
     word(e, x->resume);
     if (x->slots < t.slots) {
@@ -203,8 +203,8 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
       word(e, offsetof(lua_State, poll_remaining));
     }
     emit(e, 0x41, 0x8d, 0x57, cast_byte(-x->cost));  /* lea edx,[r15-cost] */
-    x->patch = branch(e, x->slots == t.slots ? 0 : EQUAL);
-    if (x->slots < t.slots) x->full = branch(e, 0);
+    x->patch = codeoffset(e, branch(e, x->slots == t.slots ? 0 : EQUAL));
+    if (x->slots < t.slots) x->full = codeoffset(e, branch(e, 0));
   }
   for (unsigned i = t.slots; i > 0; i--) {
     spill[i] = e->next;
@@ -213,8 +213,8 @@ static int emittrace (Emitter *e, const Proto *p, const LuaLoopSite *site) {
   spill[0] = e->next;
   for (unsigned i = 0; i < n; i++) {
     TraceExit *x = &exits[i];
-    linkbranch(e, x->patch, spill[x->slots]);
-    if (x->full) linkbranch(e, x->full, spill[t.slots]);
+    linkbranch(e, e->code + x->patch, spill[x->slots]);
+    if (x->full) linkbranch(e, e->code + x->full, spill[t.slots]);
   }
   emit(e, 0x5d, 0x89, 0xc3, 0x41, 0x89, 0xd7);  /* pop rbp; ebx=pc; r15d=budget */
   leaveframe(e);

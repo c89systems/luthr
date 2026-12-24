@@ -922,6 +922,11 @@ The compiler publishes the entry only after the code is ready to run.
 An unavailable site can continue with a portable executor or VM dispatch.
 The code belongs to the prototype and is shared by its closures.
 
+The compiler keeps pending branch locations as offsets in its temporary
+tables to limit worker stack use. x86-64 counts bytes and the ARM backends
+count instructions. A location that cannot fit in the table prevents
+publication. The generated code uses the target's normal branch encodings.
+
 On Linux, each VM reserves at most 2 MiB for native code allocations,
 including alignment space. Only complete pages within an allocation
 switch to read and execute permissions. The allocator's metadata stays
@@ -1061,8 +1066,10 @@ Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
 callback bodies, recursive functions, numeric and table loops, conditional
 integer traces and loops that invoke Lua and C functions. They share the
 bytecode verifier, table access and writer protocols, conditional trace
-planner and argument analysis. An argument publisher can embed literals
-whose loads execute on every path to the call. When a comparison writes
+planner and argument analysis. The compiler tracks the instruction that
+defined each register through moves and packs only values reaching observed
+argument slots. A publisher can embed literals whose loads execute on
+every path to the call. When a comparison writes
 either `false` or `true` to the same register, the publisher reads the live
 stack tag directly. That tag encodes the complete boolean value. ARMhf
 uses aligned 64-bit exclusive stores for these observations.

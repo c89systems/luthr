@@ -51,8 +51,8 @@ static unsigned readblock (Emitter *e, const Proto *p, const Instruction *body,
   return t.count;
 }
 
-static int emitread (const Proto *p, const LuaLoopSite *site,
-                     unsigned char *code, size_t capacity) {
+static __attribute__((noinline)) int emitread (const Proto *p,
+    const LuaLoopSite *site, unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .capacity = cast_uint(capacity / 4) };
   const Instruction *body = p->code + site->pc;
   unsigned pc, blockend = 0;

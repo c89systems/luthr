@@ -4,8 +4,8 @@ enum { EQ = 0, NE = 1, LO = 3, MI = 4, HI = 8, LS = 9, GE = 10, LT = 11,
 enum { EXIT_LABEL = LUA_READ_MAX_WORDS };
 
 typedef struct Branch {
-  unsigned position;
-  unsigned label;
+  uint16_t position;  /* instruction index, not a byte offset */
+  uint16_t label;
 } Branch;
 
 typedef struct Emitter {
@@ -37,11 +37,13 @@ static unsigned jump (Emitter *e, unsigned condition) {
 }
 
 static void branch (Emitter *e, unsigned condition, unsigned label) {
-  if (e->nbranches == sizeof(e->branches) / sizeof(e->branches[0])) {
+  if (e->nbranches == sizeof(e->branches) / sizeof(e->branches[0]) ||
+      e->count > UINT16_MAX || label > EXIT_LABEL) {
     e->failed = 1;
     return;
   }
-  e->branches[e->nbranches++] = (Branch){jump(e, condition), label};
+  e->branches[e->nbranches++] =
+    (Branch){cast(uint16_t, jump(e, condition)), cast(uint16_t, label)};
 }
 
 static int linkbranch (const Emitter *e, unsigned position, unsigned label) {
@@ -66,7 +68,7 @@ static int finishbranches (const Emitter *e) {
   if (e->failed) return 0;
   for (i = 0; i < e->nbranches; i++) {
     const Branch *branch = &e->branches[i];
-    if (branch->label > EXIT_LABEL || e->labels[branch->label] == 0 ||
+    if (e->labels[branch->label] == 0 ||
         !linkbranch(e, branch->position, e->labels[branch->label])) return 0;
   }
   return 1;

@@ -24,17 +24,36 @@
 ** Generated code uses the interpreter's publication protocol for shared
 ** cell reads and its C accessors for operations with barriers. */
 typedef struct Emitter {
-  unsigned char *next, *end;
-  unsigned char *exits[384];
+  unsigned char *code, *next, *end;
+  uint16_t exits[384];
   unsigned nexits;
   unsigned array_borrows, capture_borrows;
   int failed, table_writes, integer_reads, array_batch, iteration_budget, scan;
 } Emitter;
 
 typedef struct NativeJump {
-  unsigned char *patch;
-  unsigned target;
+  uint16_t patch, target;
 } NativeJump;
+
+/* Keep pending fixups in the worker's small stack frame. Only the offsets
+** in this compilation are compact. Emitted branches still use rel32. */
+static CODEGEN uint16_t codeoffset (Emitter *e, const unsigned char *address) {
+  size_t offset = cast_sizet(address - e->code);
+  if (offset > UINT16_MAX) {
+    e->failed = 1;
+    return 0;
+  }
+  return cast(uint16_t, offset);
+}
+
+static CODEGEN NativeJump pendingjump (Emitter *e, unsigned char *patch,
+                                        unsigned target) {
+  if (target > UINT16_MAX) {
+    e->failed = 1;
+    return (NativeJump){0, 0};
+  }
+  return (NativeJump){codeoffset(e, patch), cast(uint16_t, target)};
+}
 
 static void writebytes (Emitter *e, const void *bytes, size_t count) {
   if (count > cast_sizet(e->end - e->next)) e->failed = 1;
@@ -84,7 +103,12 @@ static void exitif (Emitter *e, unsigned condition) {
     e->failed = 1;
     return;
   }
-  e->exits[e->nexits++] = branch(e, condition);
+  e->exits[e->nexits++] = codeoffset(e, branch(e, condition));
+}
+
+static CODEGEN void linkexits (Emitter *e, unsigned first) {
+  while (e->nexits > first)
+    linkbranch(e, e->code + e->exits[--e->nexits], e->next);
 }
 
 static unsigned slot (unsigned reg) {
@@ -489,7 +513,7 @@ static CODEGEN void readupval (Emitter *e, unsigned a, unsigned b) {
   loadcapture(e, 0);
   storecapture(e, a);
   done = branch(e, 0);
-  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
+  linkexits(e, guards);
   emit(e, 0x4c, 0x89, 0xe7);        /* rdi = frame */
   argument(e, 6, a);
   indexarg(e, 2, b);
@@ -677,7 +701,7 @@ static CODEGEN unsigned char *finishfield (Emitter *e, unsigned dst,
   emit(e, 0x41, 0x88, 0x8d);  /* mov [r13 + tag], cl */
   word(e, tagoffset(dst));
   done = branch(e, 0);
-  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
+  linkexits(e, guards);
   return done;
 }
 
@@ -1197,14 +1221,13 @@ static void readintegerop (Emitter *e, const Proto *p, OpCode op,
   storetag(e, a, LUA_VNUMINT);
 }
 
-__attribute__((cold, section(".text.luthr_codegen")))
-int luaJ_emit (const Proto *p, const LuaLoopSite *site,
-               unsigned char *code, size_t capacity) {
-  Emitter e = { .next = code, .end = code + capacity };
+CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
+                       unsigned char *code, size_t capacity) {
+  Emitter e = { .code = code, .next = code, .end = code + capacity };
   const Instruction *body = p->code + site->pc;
   unsigned pc, last = site->words - 1, control = GETARG_A(body[last]);
   unsigned char *loop;
-  unsigned char *positions[LUA_READ_MAX_WORDS] = {NULL};
+  uint16_t positions[LUA_READ_MAX_WORDS] = {0};
   NativeJump jumps[LUA_READ_MAX_WORDS];
   unsigned njumps = 0, array_site = 0, capture_site = 0;
   LuaScanKeys keys = {0};
@@ -1259,7 +1282,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     unsigned a = GETARG_A(ins);
     /* Some instructions use the same bit positions in a different format. */
     unsigned b = getarg(ins, POS_B, SIZE_B), c = getarg(ins, POS_C, SIZE_C);
-    positions[pc] = e.next;
+    positions[pc] = codeoffset(&e, e.next);
     beginstep(&e, pc);
     if (e.scan && blockcandidate(op, pc, blockend, site->words)) {
       unsigned steps = readblock(&e, p, body, pc, &jumps[njumps]);
@@ -1279,7 +1302,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       case OP_LFALSESKIP:
         storetag(&e, a, LUA_VFALSE);
         charge(&e);
-        jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
+        jumps[njumps++] = pendingjump(&e, branch(&e, 0), pc + 2);
         continue;
       case OP_CLOSURE:
         emit(&e, 0x4c, 0x89, 0xf7);  /* rdi = thread */
@@ -1326,15 +1349,15 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
             word(&e, slot(b));
           }
           ++pc;
-          jumps[njumps++] = (NativeJump){
+          jumps[njumps++] = pendingjump(&e,
             branch(&e, GETARG_k(ins) ? condition : condition ^ 1),
-            cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc]))};
+            cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
           continue;
         }
         unsigned char *patch = equalitybranch(&e, p, ins);
         ++pc;  /* the comparison's following JMP */
-        jumps[njumps++] = (NativeJump){patch,
-          cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc]))};
+        jumps[njumps++] = pendingjump(&e, patch,
+          cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
         continue;
       }
       case OP_TEST: case OP_TESTSET: {
@@ -1349,8 +1372,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         if (op == OP_TESTSET) moveorload(&e, p, ins);
         charge(&e);
         ++pc;  /* the conditional's following JMP */
-        jumps[njumps++] = (NativeJump){branch(&e, 0),
-          cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc]))};
+        jumps[njumps++] = pendingjump(&e, branch(&e, 0),
+          cast_uint(cast_int(pc) + 1 + GETARG_sJ(body[pc])));
         if (truthy) linkbranch(&e, nil, e.next);
         linkbranch(&e, skip, e.next);
         charge(&e);
@@ -1358,8 +1381,8 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       }
       case OP_JMP:
         charge(&e);
-        jumps[njumps++] = (NativeJump){branch(&e, 0),
-          cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins))};
+        jumps[njumps++] = pendingjump(&e, branch(&e, 0),
+          cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins)));
         continue;
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
@@ -1406,7 +1429,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           emit(&e, 0x83, 0xf8, 2);  /* cmp eax, completed pair */
           exitif(&e, NOT_EQUAL);
           charge(&e);
-          jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
+          jumps[njumps++] = pendingjump(&e, branch(&e, 0), pc + 2);
           continue;
         }
         if (!e.scan &&
@@ -1415,7 +1438,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         readtable(&e, p, op, a, b, c, array_site++);
         if (done == NULL) break;
         charge(&e);
-        positions[++pc] = e.next;  /* independent entry for a forward jump */
+        positions[++pc] = codeoffset(&e, e.next);  /* independent entry for a forward jump */
         beginstep(&e, pc);
         readfield(&e, p, pc, GETARG_A(field), a, GETARG_C(field));
         linkbranch(&e, done, e.next);
@@ -1461,7 +1484,7 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           indexarg(&e, 2, fields);
           budgetcall(&e, cast(uintptr_t, luaV_trylooprecord), 0);
           emit(&e, 0x85, 0xc0);  /* test eax, eax */
-          jumps[njumps++] = (NativeJump){branch(&e, NOT_EQUAL), 2 + fields};
+          jumps[njumps++] = pendingjump(&e, branch(&e, NOT_EQUAL), 2 + fields);
           checkbudget(&e, 1);  /* the nursery can request a poll on a miss */
         }
         forgettableborrows(&e);
@@ -1509,11 +1532,10 @@ int luaJ_emit (const Proto *p, const LuaLoopSite *site,
     charge(&e);
   }
   for (pc = 0; pc < njumps; pc++) {
-    lua_assert(jumps[pc].target <= last && positions[jumps[pc].target] != NULL);
-    linkbranch(&e, jumps[pc].patch, positions[jumps[pc].target]);
+    lua_assert(e.failed || (jumps[pc].target <= last && positions[jumps[pc].target]));
+    linkbranch(&e, code + jumps[pc].patch, code + positions[jumps[pc].target]);
   }
-  for (pc = 0; pc < e.nexits; pc++)
-    linkbranch(&e, e.exits[pc], e.next);
+  linkexits(&e, 0);
   leaveframe(&e);
   return !e.failed;
 }
@@ -1583,8 +1605,8 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
   storevalue(e, slot_index);
   storetag(e, slot_index, LUA_VNUMINT);
   emit(e, 0x41, 0x83, 0xef, words - 1);  /* opcode count excludes metamethod */
-  jumps[(*njumps)++] = (NativeJump){branch(e, 0), pc + words};
-  while (e->nexits > guards) linkbranch(e, e->exits[--e->nexits], e->next);
+  jumps[(*njumps)++] = pendingjump(e, branch(e, 0), pc + words);
+  linkexits(e, guards);
 }
 
 /* Keep compile-time dataflow analysis out of the interpreter and scheduler. */
@@ -1869,9 +1891,8 @@ static CODEGEN unsigned recordwrite (Emitter *e, const Proto *p, unsigned pc) {
 ** instructions in r15d and publish it when the still-live frame returns.
 ** A detached body cannot publish collectable values outside its frame.
 ** luaD_trycompiledstack relies on this when discarding a fresh argument. */
-__attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
-                                         size_t capacity) {
-  Emitter e = { .next = code, .end = code + capacity };
+CODEGEN int luaJ_emitcall (const Proto *p, unsigned char *code, size_t capacity) {
+  Emitter e = { .code = code, .next = code, .end = code + capacity };
   const int recursive = p->loops && p->loops->flags == LUA_CALL_RECURSIVE;
   const unsigned char *labels[LUA_NATIVE_CALL_WORDS + 1] = {NULL};
   NativeJump jumps[3 * LUA_NATIVE_CALL_WORDS];
@@ -1899,7 +1920,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       case OP_RETURN1:
         if (recursive) {
           argument(&e, 6, a);  /* rsi = result */
-          jumps[njumps++] = (NativeJump){branch(&e, 0), LUA_NATIVE_CALL_WORDS};
+          jumps[njumps++] = pendingjump(&e, branch(&e, 0), LUA_NATIVE_CALL_WORDS);
           continue;
         }
         /* FALLTHROUGH */
@@ -1920,7 +1941,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         checkhooks(&e);
         storetag(&e, a, LUA_VFALSE);
         charge(&e);
-        jumps[njumps++] = (NativeJump){branch(&e, 0), pc + 2};
+        jumps[njumps++] = pendingjump(&e, branch(&e, 0), pc + 2);
         continue;
       case OP_GETUPVAL:
         if (recursive) {
@@ -1946,7 +1967,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         if (recursive) {
           calls.pc[calls.count++] = cast_byte(pc);
           pushself(&e, p, a, pc, calls.entry);
-          jumps[njumps++] = (NativeJump){branch(&e, 0), 0};
+          jumps[njumps++] = pendingjump(&e, branch(&e, 0), 0);
           continue;
         }
         guardassert(&e, a);
@@ -1972,7 +1993,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         unsigned target = cast_uint(cast_int(pc) + 1 + GETARG_sJ(ins));
         checkhooks(&e);
         charge(&e);
-        jumps[njumps++] = (NativeJump){branch(&e, 0), target};
+        jumps[njumps++] = pendingjump(&e, branch(&e, 0), target);
         continue;
       }
       case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: {
@@ -1984,14 +2005,15 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         emit(&e, 0x49, 0x81, 0xbd);  /* cmp qword [r13 + slot], imm32 */
         word(&e, slot(a));
         word(&e, cast_uint(GETARG_sB(ins)));
-        jumps[njumps++] = (NativeJump){branch(&e, tracecondition(op) ^ !GETARG_k(ins)), target};
+        jumps[njumps++] = pendingjump(&e,
+          branch(&e, tracecondition(op) ^ !GETARG_k(ins)), target);
         pc++;
         continue;
       }
       case OP_EQ: case OP_EQK: {
         unsigned target = cast_uint(cast_int(pc) + 2 + GETARG_sJ(p->code[pc + 1]));
         checkhooks(&e);
-        jumps[njumps++] = (NativeJump){equalitybranch(&e, p, ins), target};
+        jumps[njumps++] = pendingjump(&e, equalitybranch(&e, p, ins), target);
         pc++;
         continue;
       }
@@ -2001,7 +2023,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         _Static_assert(LUA_VNIL == 0 && LUA_VFALSE == 1, "falsy Lua tags");
         charge(&e);
         comparetag(&e, a, LUA_VFALSE);
-        jumps[njumps++] = (NativeJump){branch(&e, BE ^ GETARG_k(ins)), target};
+        jumps[njumps++] = pendingjump(&e, branch(&e, BE ^ GETARG_k(ins)), target);
         pc++;
         continue;
       }
@@ -2027,9 +2049,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
     }
   }
   for (pc = 0; pc < njumps; pc++)
-    linkbranch(&e, jumps[pc].patch, labels[jumps[pc].target]);
-  for (pc = 0; pc < e.nexits; pc++)
-    linkbranch(&e, e.exits[pc], e.next);
+    linkbranch(&e, code + jumps[pc].patch, labels[jumps[pc].target]);
+  linkexits(&e, 0);
   leaveframe(&e);
   return !e.failed;
 }
