@@ -17,7 +17,7 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   /* Short literals often share an aligned word. Keep the low address
   ** bits. A hint still requires the complete name and all three versions. */
   unsigned hash = cast_uint(address ^ (address >> 8));
-  if (L->host_cache)
+  if (l_likely(L->host_cache))
     return &G(L)->host_registry[hash % LUA_HOST_REGISTRY_FIELDS];
   return cache != NULL ? luaE_registryfields(cache) + (hash & cache->registry_mask) : NULL;
 }
@@ -38,7 +38,8 @@ l_sinline LUA_ARM_INLINE int cachedbinding (global_State *g, const LuaRegistryBi
 
 static int __attribute__((noinline)) registryfieldmiss (
     lua_State *L, const char *name, TValue *result, LuaRegistryField *field,
-    uint64_t binding, int collision, int refresh) {
+    int collision, int refresh) {
+  uint64_t binding = __atomic_load_n(&G(L)->registry_sequence, __ATOMIC_ACQUIRE);
   TValue registry;
   size_t len = 0;
   /* Probe a bounded cluster only when a different name occupies the
@@ -80,15 +81,17 @@ static int __attribute__((noinline)) registryfieldmiss (
 ** displaced but valid binding forces every native call to reenter. */
 l_sinline int readregistryfield (lua_State *L, const char *name, TValue *result,
                                  int refresh) {
-  global_State *g = G(L);
   LuaRegistryField *field = registryhint(L, name);
-  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
   if (field != NULL && field->snapshot.partition_version != NULL) {
     if (strcmp(field->name, name) != 0)
-      return registryfieldmiss(L, name, result, field, binding, 1, refresh);
+      return registryfieldmiss(L, name, result, field, 1, refresh);
+    /* A name match uses only the local copy. Start checking versions
+    ** here, before following any cached registry or partition pointer. */
+    global_State *g = G(L);
+    uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
     if (cachedbinding(g, &field->snapshot, binding, result)) return 1;
   }
-  return refresh && registryfieldmiss(L, name, result, field, binding, 0, 1);
+  return refresh && registryfieldmiss(L, name, result, field, 0, 1);
 }
 
 int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {

@@ -189,12 +189,15 @@ the key, loaded table, origin and result. Hooks, pending collector work,
 metamethods and custom searchers use the full search path. Both paths
 call the loader once and apply the same cache and return-value rules.
 
-Named registry reads can also use a stack's cache of binding snapshots.
-The address of the supplied name selects a starting slot. Both native and
-managed readers probe up to four slots and compare the complete name.
-They validate the registry binding, table layout and partition revision.
-A native stack claim can reuse an existing snapshot. Refreshing one
-requires shared read access to the registry storage.
+Named registry reads use the VM's binding cache while a stack holds the
+host cache loan. Other stacks can use their own string cache. The address
+of the supplied name selects a starting slot. Native and managed readers
+compare the complete name with the cached copy and probe up to four slots
+on a collision. A matching name alone cannot identify a binding. Before
+following a cached table pointer, the reader checks the registry version.
+It then validates the layout and partition revision and checks the registry
+version again. A native stack claim can reuse an existing snapshot.
+Refreshing one requires shared read access to the registry storage.
 
 Lua debug hooks use this cache for the registry binding of the hook
 table. Each event still looks up the current thread in that table, so

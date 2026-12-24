@@ -1232,6 +1232,23 @@ static void registry_field_snapshots(lua_State *L) {
   check_registry_field(reader.child, name, 92);
   name[sizeof(name) - 2] = 'a';
 
+  check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
+  /* Both names have cached values. Replacing the whole registry must
+     invalidate both, even when the previous table stays alive on L. */
+  lua_newtable(L);
+  lua_replace(L, LUA_REGISTRYINDEX);
+  write_registry_field(L, name, 101);
+  name[sizeof(name) - 2] = 'b';
+  write_registry_field(L, name, 102);
+  check_registry_field(reader.child, name, 102);
+  name[sizeof(name) - 2] = 'a';
+  check_registry_field(reader.child, name, 101);
+  lua_copy(L, 1, LUA_REGISTRYINDEX);
+  check_registry_field(reader.child, name, REGISTRY_FIELD_ROUNDS - 1);
+  name[sizeof(name) - 2] = 'b';
+  check_registry_field(reader.child, name, 92);
+  name[sizeof(name) - 2] = 'a';
+
   /* Table-valued entries may become weak and then disappear. */
   lua_newtable(L);
   lua_pushliteral(L, "v");
