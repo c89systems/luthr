@@ -17,7 +17,7 @@
 
 static unsigned records[3], unchanged;
 static LuaAllocPage *watched_page;
-static unsigned page_visits;
+static unsigned page_visits, full_visits;
 static int inspecting;
 
 struct slot_mark {
@@ -56,8 +56,11 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   lu_byte marks[LUA_TRACE_BATCH];
   struct slot_mark *page_marks = NULL;
   unsigned count = 0, i;
-  if (watched_page != NULL && work->page == watched_page)
+  if (watched_page != NULL && work->page == watched_page) {
     page_visits++;
+    if (work->full_page && work->kind == SWEEP_YOUNG)
+      full_visits++;
+  }
   if (inspecting == 2 && work->phase == SWEEP_OBJECTS &&
       (work->kind == SWEEP_MAJOR || work->kind == SWEEP_OLD)) {
     if (work->page != NULL) {
@@ -249,6 +252,22 @@ static void mature_userdata_page(lua_State *state, size_t size) {
   watched_page = NULL;
   require(lua_topointer(state, -1) == payload);
   require(lua_touserdata(state, -1) == payload && *payload == 43);
+
+  /* Fill the page with garbage and force the allocator onto another page.
+   * The old payload must keep its page alive across both minor parities. */
+  for (int pass = 0; pass < 2; pass++) {
+    watched_page = luaMP_page(old);
+    full_visits = 0;
+    for (unsigned i = 0; i < watched_page->capacity; i++) {
+      lua_newuserdatauv(state, size, 1);
+      lua_pop(state, 1);
+    }
+    minor(state);
+    require(full_visits == 1);
+    require(luaMP_header(old) & LUA_BLOCK_COLLECTABLE);
+    require(lua_touserdata(state, -1) == payload && *payload == 43);
+    watched_page = NULL;
+  }
 
   /* An old userdata's uservalue can keep a new paged object alive. */
   lua_newuserdatauv(state, size, 1);

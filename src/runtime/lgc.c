@@ -2976,6 +2976,7 @@ l_sinline l_mem leafsize (GCObject *o) {
 
 /* A full, unowned page of dead objects can be discarded in one operation.
 ** Validate every slot and backing buffer before releasing any of them.
+** The young white test already excludes old objects using the same mark.
 ** Any backing requiring the host allocator uses ordinary deferred sweep. */
 static __attribute__((noinline)) int release_dead_page (
     lua_State *L, LuaSweepWork *work, size_t stride, uintptr_t birth) {
@@ -2991,7 +2992,6 @@ static __attribute__((noinline)) int release_dead_page (
     GCObject *object = cast(GCObject *, block + 1);
     size_t size;
     if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
-        (work->kind == SWEEP_YOUNG && isold(object)) ||
         !iswhite(g, object)) return 0;
     if (object->tt == LUA_VSHRSTR) return 0;  /* must unlink weak bucket */
     if (object->tt == LUA_VTABLE) {

@@ -916,6 +916,9 @@ snapshot, so a concurrent allocation can change the total between calls.
 During both young and major sweeps, a worker's page claim keeps the mark
 stamp stable. The slot scan uses that stamp throughout the batch and checks
 age and colour together after checking publication and the birth flags.
+The whole-page release check also reads each object's mark once. In a
+young sweep, an old object keeps the page live even if its minor mark
+differs from the current stamp.
 In a major sweep, a published slot with the current stamp and no birth
 flags counts as live. The worker can skip its outgoing references and
 leave its age unchanged. A lookup can still revive a short string, so the
