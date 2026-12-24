@@ -518,6 +518,64 @@ static void growth_handoff(lua_State *L, int collect) {
   free(blocks);
 }
 
+/* Leave one live block on the cold page. Each new borrower can reuse
+ * the other slots but needs one more page to finish its burst. */
+static size_t host_burst(lua_State *L, LuaAllocPage *first,
+                         struct fixture *limit) {
+  lua_State *worker = lua_newthread(L);
+  void *blocks[16];
+  unsigned i, count = first->capacity;
+  size_t bytes;
+  require(count > 1 && count <= sizeof(blocks) / sizeof(*blocks));
+  lua_lock(worker);
+  require(worker->host_cache);
+  if (limit)
+    limit->cap = limit->live + first->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  for (i = 0; i < count; ++i) {
+    blocks[i] = luaM_malloc_(worker, 128, 0);
+    require((pageof(blocks[i]) == first) == (i + 1 < count));
+  }
+  bytes = pageof(blocks[count - 1])->bytes;
+  if (limit)
+    limit->cap = 0;
+  luaM_releasecache(worker, &G(L)->host_allocation);
+  for (i = 0; i < count; ++i)
+    luaM_free_(worker, blocks[i], 128);
+  luaM_reclaimpages(worker);
+  luaE_returnhostcache(worker);
+  lua_unlock(worker);
+  lua_pop(L, 1);
+  return bytes;
+}
+
+static void host_growth(lua_State *L, struct fixture *f) {
+  lua_State *worker = lua_newthread(L);
+  unsigned char *held;
+  LuaAllocPage *first;
+  size_t cold;
+  lua_lock(worker);
+  held = luaM_malloc_(worker, 128, 0);
+  memset(held, 0xa5, 128);
+  first = pageof(held);
+  require(first->owner == &G(L)->host_allocation);
+  luaE_returnhostcache(worker);
+  lua_unlock(worker);
+  lua_pop(L, 1);
+
+  cold = host_burst(L, first, NULL);
+  require(host_burst(L, first, NULL) > cold);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(host_burst(L, first, NULL) == cold);
+  require(host_burst(L, first, NULL) == cold);
+  require(host_burst(L, first, NULL) > cold);
+  require(host_burst(L, first, f) == first->bytes && f->denied == 1);
+  require(host_burst(L, first, NULL) == cold);
+  require(held[0] == 0xa5 && held[127] == 0xa5);
+  lua_lock(L);
+  luaM_free_(L, held, 128);
+  lua_unlock(L);
+}
+
 static void assist_rebind(lua_State *L) {
   LuaAllocationCache caches[2] = {{0}};
   LuaExecution execution = {0};
@@ -712,6 +770,8 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "growth_handoff") == 0 ||
            strcmp(argv[1], "growth_epoch") == 0)
     growth_handoff(L, strcmp(argv[1], "growth_epoch") == 0);
+  else if (strcmp(argv[1], "host_growth") == 0)
+    host_growth(L, &f);
   else if (strcmp(argv[1], "assist_rebind") == 0)
     assist_rebind(L);
   else if (strcmp(argv[1], "boundary") == 0)

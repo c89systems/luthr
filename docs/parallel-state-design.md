@@ -639,6 +639,15 @@ or contention during publisher enrollment sends the caller through
 managed admission. Only that path can drain remote returns or refill
 the page during allocation.
 
+For small blocks the host cache remembers demand separately for each size
+class. If no reusable page is available, the minimum refill request starts
+at 1 KiB and doubles on each backing request. A full page can already
+request twice its own size. Reusing a partially filled page leaves the
+minimum unchanged. Reaching the configured page target or failing to
+allocate a larger page resets the minimum for that class. On failure the
+allocator retries with room for at least two blocks. An explicit full
+collection resets the demand history for all host classes.
+
 For userdata, the API checks the combined header and payload size before
 claiming a slot. The bounded path accepts zero or one user value. Both
 paths initialize every user value to nil. With no user values, the payload

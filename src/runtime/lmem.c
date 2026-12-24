@@ -1524,8 +1524,27 @@ static LuaAllocPage *reusecache (lua_State *L, unsigned pool, size_t minimum,
   return NULL;
 }
 
-static LuaAllocPage *refill (lua_State *L, unsigned blockbytes, unsigned pool,
-                             int emergency) {
+/* A short-lived host stack can exhaust a partially filled page from
+** another owner and restart a busy bin at its minimum on every sweep.
+** Advance the floor only on backing requests, up to the page target.
+** A full collection ends the demand history for all host bins. */
+static size_t hostrefill (global_State *g, unsigned pool, size_t requested) {
+  LuaAllocationCache *cache = &g->host_allocation;
+  uint64_t epoch = __atomic_load_n(&g->full_trace_epoch, __ATOMIC_ACQUIRE);
+  if (cache->growth_epoch != epoch) {
+    memset(cache->growth, 0, sizeof(cache->growth));
+    cache->growth_epoch = epoch;
+  }
+  size_t floor = cast_sizet(ALLOC_PAGE_MIN) << cache->growth[pool];
+  lua_assert(floor <= LUA_ALLOC_PAGE_MAX);
+  size_t bytes = limitpage(g, floor, requested);
+  if (bytes >= g->allocation_page_target) cache->growth[pool] = 0;
+  else ++cache->growth[pool];
+  return bytes;
+}
+
+static __attribute__((noinline)) LuaAllocPage *refill (
+    lua_State *L, unsigned blockbytes, unsigned pool, int emergency) {
   global_State *g = G(L);
   LuaAllocPage *page = *cachepage(luaM_localcache(L), pool);
   uint64_t epoch = luaC_traceepoch(g);
@@ -1560,9 +1579,12 @@ static LuaAllocPage *refill (lua_State *L, unsigned blockbytes, unsigned pool,
   bytes = growcache(L, luaM_localcache(L), pool, minimum, bytes);
   page = availablepage(L, pool);
   if (page == NULL) {
+    int host = pool < LUA_ALLOC_BINS && luaM_localcache(L) == &g->host_allocation;
+    if (host) bytes = hostrefill(g, pool, bytes);
     page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
     if (page == NULL && bytes > minimum) {
       /* Growth is optional: a tight allocator can still supply a small page. */
+      if (host) g->host_allocation.growth[pool] = 0;
       bytes = minimum;
       page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
     }

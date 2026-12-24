@@ -414,7 +414,7 @@ target_link_options(page_ownership_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaAL_enter -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop)
 foreach(case IN ITEMS retained pressure private_cache coroutine_cache coroutine_cache_unwind busy_cache sparse_release
-    remote_returns growth_handoff growth_epoch assist_rebind boundary credit overlap helpers unwind finite)
+    remote_returns growth_handoff growth_epoch host_growth assist_rebind boundary credit overlap helpers unwind finite)
   add_test(NAME page_ownership_${case} COMMAND page_ownership_test ${case})
   set_tests_properties(page_ownership_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
@@ -1631,7 +1631,7 @@ if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     embed_luthr embed_upstream)
   set_property(TEST allocation_pool_custom_spares host_coroutine_incremental host_coroutine_generational
     gc_controller_single_incremental gc_controller_single_generational gc_controller_private_turnover
-    gc_pacing_sweep_slice page_ownership_private_cache APPEND PROPERTY LABELS smoke)
+    gc_pacing_sweep_slice page_ownership_private_cache page_ownership_host_growth APPEND PROPERTY LABELS smoke)
 endif()
 
 # Deliberately small implementation sample. Full suites remain final gates.
