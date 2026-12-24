@@ -530,6 +530,17 @@ luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
   source = index2read(L, idx, &snapshot, owner);
   setobj2s(L, L->top.p, source);
   api_incr_top(L);
+  if (owner == LUA_VALUE_NATIVE) {
+    /* A copy leaves the argument slots intact. Release the claim with
+    ** the copied type, without borrowing the value or its storage. */
+    uint64_t view = LUA_ARGUMENT_TAG(ttypetag(source));
+#if LUA_NATIVE_RESULT_VIEW
+    __atomic_store_n(&L->stack_gate.native_state, view, __ATOMIC_RELEASE);
+#else
+    luaX_setresults(&L->stack_gate, view, 0);
+#endif
+    return;
+  }
   luaX_leaveboundedvalue(L, owner);
 }
 
@@ -1009,7 +1020,9 @@ luaAT_entry(LUA_API, void, lua_pushinteger, (lua_State *L, lua_Integer n), (L, n
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     /* A competing full owner fences after publishing its gate reservation. */
     if (luaX_boundedstackready(L, 0)) {
-      lua_assert(luaX_readframeview(&L->stack_gate) == 0);
+      /* A copy or a raw read can publish a top-relative observation
+      ** without consuming the lease. Retire it before the append. */
+      __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
       setivalue(s2v(L->top.p), n);
       api_incr_top(L);
       luaX_leavebounded(L);

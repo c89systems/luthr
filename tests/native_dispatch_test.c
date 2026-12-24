@@ -274,11 +274,63 @@ static int check_moved_arguments(lua_State *L) {
   require(lua_isboolean(L, 6) && !lua_toboolean(L, 6));
   require(lua_tonumber(L, 7) == 2.5);
   require(lua_isinteger(L, 8) && lua_tointeger(L, 8) == 41);
+  lua_pushvalue(L, -1);
+  require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == 41);
+  lua_pushvalue(L, 7);
+  require(lua_type(L, -1) == LUA_TNUMBER && !lua_isinteger(L, -1));
+  lua_pushvalue(L, 6);
+  require(lua_type(L, -1) == LUA_TBOOLEAN && !lua_toboolean(L, -1));
+  lua_copy(L, 4, -1);
+  require(lua_type(L, -1) == LUA_TSTRING &&
+          !strcmp(lua_tostring(L, -1), "word"));
+  lua_pop(L, 3);
+  require(lua_isinteger(L, -1));
+  lua_pushvalue(L, 9);
+  require(lua_isnil(L, -1) && !lua_toboolean(L, -1));
+  lua_pop(L, 1);
   lua_pushinteger(L, 1);
   return 1;
 }
 
+/* A repeated userdata lookup can append an integer under the same lease
+ * after copying the key. Neither relative index may retain the old type. */
+static int copy_key(lua_State *L) {
+  lua_pushvalue(L, 2);
+  require(lua_type(L, -1) == LUA_TSTRING);
+  lua_pushinteger(L, 7);
+  require(lua_isinteger(L, -1) && lua_type(L, -2) == LUA_TSTRING);
+  require(lua_tointeger(L, -1) == 7 && !strcmp(lua_tostring(L, -2), "value"));
+  return 1;
+}
+
+static int read_payload(lua_State *L) {
+  require(lua_getmetatable(L, 1));
+  require(lua_rawgeti(L, -1, 1) == LUA_TUSERDATA);
+  require(lua_touserdata(L, -1) != NULL);
+  lua_pushinteger(L, 7);
+  require(lua_isinteger(L, -1) && lua_type(L, -2) == LUA_TUSERDATA);
+  require(lua_touserdata(L, -1) == NULL && lua_touserdata(L, -2) != NULL);
+  return 1;
+}
+
+static void check_index_append(lua_State *L, lua_CFunction method) {
+  require(luaL_loadstring(L,
+                          "local u=...; local n=0 "
+                          "for i=1,600 do n=n+u.value end return n") == LUA_OK);
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 1, 1);
+  lua_newuserdatauv(L, 1, 0);
+  lua_rawseti(L, -2, 1);
+  lua_pushcfunction(L, method);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 4200);
+  lua_pop(L, 1);
+}
+
 static void check_calls(lua_State *L) {
+  check_index_append(L, copy_key);
+  check_index_append(L, read_payload);
   /* The move retains its original literal when the source becomes dynamic. */
   require(luaL_loadstring(L, "local f=...; local n=0 "
                              "for i=1,600 do local x=41; local y=x; x=i+1; "

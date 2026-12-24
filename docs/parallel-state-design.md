@@ -196,6 +196,12 @@ claim consumes the marker before mutation, including a push that changes
 both relative indices. Attached runtime code that can edit slots directly
 does not publish a result view on return to C.
 
+When the preferred native thread copies a stack slot with `lua_pushvalue`,
+it can publish the copied type at index `-1` as it releases its stack
+claim. The type identifies integer and floating-point values separately
+and distinguishes both booleans. Queries that need the actual payload
+still read the stack. The original argument slots remain unchanged.
+
 A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
 captured register reads and writes through cell-aware paths where needed.
@@ -485,7 +491,9 @@ On Linux, a compiled loop that has already released its managed slot
 can leave an idle append lease for a userdata `__index` callback. Only
 the preferred native thread can use it. A `lua_pushinteger` on that
 thread marks the lease active and rechecks the stack gate and collector
-requests before writing. A competing stack owner waits for an active
+requests before writing. The append retires any top-relative observation
+left by an intervening `lua_pushvalue` or `lua_rawgeti` before it changes
+the top. A competing stack owner waits for an active
 append to finish, but can borrow the stack while the callback is idle
 or blocked. The push consumes the lease. On normal return the VM clears
 any unused lease before continuing the loop.
