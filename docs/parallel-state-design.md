@@ -913,6 +913,14 @@ following those references. Hash order can scatter objects across pages,
 so the marker asks the processor to prefetch all the object headers in
 each validated batch before it marks the first object.
 
+When the VM starts an automatic major trace through the barrier
+handshake, it budgets at least one allocation assist (64 KiB of work)
+for the first marking slice. This lets a small graph finish before
+the next allocation assist comes due. Between batches the marker
+checks for pending requests. It can return early if work is unavailable.
+A step size or multiplier below its default disables this minimum.
+Explicit steps and minor collections keep their own budgets.
+
 With one active mutator, the default growth allowance covers at least
 two assist batches. The VM's page budget limits the batch size. A shorter
 explicit collection interval disables this minimum. When the last sweep

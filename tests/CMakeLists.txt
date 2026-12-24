@@ -349,7 +349,7 @@ target_link_libraries(gc_pacing_test PRIVATE luthr_static)
 target_link_options(gc_pacing_test PRIVATE -Wl,--wrap=luaC_tracebatch
   -Wl,--wrap=luaC_sweepbatch -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop
   -Wl,--wrap=luaM_free_ -Wl,--wrap=luaM_releasepage)
-foreach(case IN ITEMS overdue explicit overflow fast finalizer_slices finalizer_reentry persistent_incremental
+foreach(case IN ITEMS overdue explicit overflow fast initial_mark finalizer_slices finalizer_reentry persistent_incremental
     persistent_generational refresh_incremental refresh_generational
     managed_function_incremental managed_function_generational
     leaf_publication_incremental leaf_publication_generational
@@ -1636,7 +1636,7 @@ if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     embed_luthr embed_upstream)
   set_property(TEST allocation_pool_custom_spares
     gc_controller_single_incremental gc_controller_single_generational gc_controller_private_turnover
-    gc_pacing_sweep_slice gc_pacing_sweep_growth
+    gc_pacing_initial_mark gc_pacing_sweep_slice gc_pacing_sweep_growth
     page_ownership_private_cache page_ownership_host_growth
     page_ownership_string_handoff page_ownership_host_string_handoff APPEND PROPERTY LABELS smoke)
 endif()

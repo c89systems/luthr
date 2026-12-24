@@ -3993,13 +3993,26 @@ static void finishrequest (global_State *g) {
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
 }
 
+/* Start an automatic major trace with at least one assist's worth of
+** work. Otherwise even a short remaining queue can keep marking active
+** until the mutator owes a full assist. Honor smaller configured steps
+** and multipliers, and never raise the budget of an explicit step. */
+static lu_mem majorbudget (global_State *g, l_mem size, l_mem debt, int user) {
+  lu_mem budget = tracebudget(incstepwork(g, size, debt));
+  if (user || budget >= LUA_GC_ASSIST_BYTES ||
+      g->gcparams[LUA_GCPSTEPSIZE] < luaO_codeparam(LUAI_GCSTEPSIZE) ||
+      g->gcparams[LUA_GCPSTEPMUL] < luaO_codeparam(LUAI_GCMUL))
+    return budget;
+  return LUA_GC_ASSIST_BYTES;
+}
+
 static int markstep (lua_State *L, l_mem debt, int concurrent, int user) {
   global_State *g = G(L);
   int young = luaC_kind(g) == KGC_GENMINOR;
   int arming = L->world_depth == 0;
   l_mem size = applygcparam(g, STEPSIZE, 100);
   lu_mem budget = young ? cast(lu_mem, applygcparam(g, STEPMUL, size))
-                       : tracebudget(incstepwork(g, size, debt));
+                       : majorbudget(g, size, debt, user);
   int complete = young && (user || budget == 0);
   uint64_t epoch;
   lua_assert(young ? luaC_state(g) == GCSpropagate : (arming && budget != 0));

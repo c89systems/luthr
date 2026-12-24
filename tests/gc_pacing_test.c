@@ -289,6 +289,37 @@ static void start_stopped_trace(lua_State *L) {
   G(L)->gcstp = GCSTPUSR;
 }
 
+/* A long live chain leaves more work than a single slice can cover.
+ * Observe the credit earned before any subsequent allocation assist. */
+static lu_mem initial_mark(enum step_mode mode, int parameter, int value) {
+  lua_State *L = luaL_newstate();
+  lu_mem work;
+  require(L != NULL);
+  lua_gc(L, LUA_GCINC);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  require(luaL_dostring(L, "local head; for i=1,3000 do "
+                           "head={head} end; return head") == LUA_OK);
+  if (value)
+    lua_gc(L, LUA_GCPARAM, parameter, value);
+  lua_gc(L, LUA_GCRESTART);
+  if (mode == EXPLICIT)
+    require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
+  lua_lock(L);
+  if (mode == AUTOMATIC) {
+    luaE_setdebt(G(L), 0);
+    luaC_step(L);
+  }
+  require(luaC_tracing(L) && !luaW_stopped(&G(L)->world));
+  work = G(L)->pacer.work;
+  require(work > 0);
+  lua_unlock(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_istable(L, -1));
+  lua_close(L);
+  return work;
+}
+
 static void bounded_marking(const char *kind) {
   lua_State *L = luaL_newstate();
   unsigned length = 0, steps = 0;
@@ -1192,6 +1223,15 @@ static void leaf_publication(int generational) {
 int main(int argc, char **argv) {
   l_mem basic, overdue;
   require(argc == 2);
+  if (strcmp(argv[1], "initial_mark") == 0) {
+    lu_mem quota = LUA_GC_ASSIST_BYTES;
+    require(initial_mark(AUTOMATIC, 0, 0) >= quota);
+    require(initial_mark(EXPLICIT, 0, 0) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 4096) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPMUL, 100) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 80000) >= 2 * quota);
+    return 0;
+  }
   if (strcmp(argv[1], "finalizer_slices") == 0 ||
       strcmp(argv[1], "finalizer_reentry") == 0) {
     finalizer_slices(strcmp(argv[1], "finalizer_reentry") == 0);
