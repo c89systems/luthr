@@ -1092,6 +1092,14 @@ without a message handler or continuation can also use an existing
 stack. Both paths require the exact argument count, the host cache
 lease and room for both Lua and C frames.
 
+Each entry installs its own recovery point and saves the host's active
+coroutine operations, file leases, warning handlers and collector frames.
+When the other unwind scopes are empty, these calls can share a constant
+description of that empty state. A host with native roots or a pending
+stack overflow saves the full state. Only a completed return under the
+ticket can remove the handler directly. Errors, yields and exits into
+the interpreter use ordinary recovery.
+
 On a direct hit a protected call keeps the ticket through method lookup.
 A yieldable resume joins the stack gate before the first native call.
 On a miss either path can publish a native `__index` frame under the

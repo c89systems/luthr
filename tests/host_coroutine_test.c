@@ -444,7 +444,9 @@ enum field_action {
   BORROW_RESULT,
   HOOK_RESULT,
   CLOSE_RESULT,
-  BINARY_FIELD
+  BINARY_FIELD,
+  NESTED_RESULT,
+  NESTED_FAILURE
 };
 static enum field_action action;
 static int fields, methods, closed;
@@ -489,6 +491,13 @@ static int resume_method(lua_State *L, int status, lua_KContext context) {
   return 2;
 }
 
+static int nested_failure(lua_State *L) {
+  require(lua_gettop(L) == 1 && lua_istable(L, 1));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushvalue(L, 1);
+  return lua_error(L);
+}
+
 static int native_method(lua_State *L) {
   /* A preceding __index can leave a field key in its second slot. */
   require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
@@ -502,7 +511,20 @@ static int native_method(lua_State *L) {
     require(lua_type(L, 1) == LUA_TSTRING);
     return lua_yieldk(L, 0, 1, resume_method);
   }
-  if (action == FAIL_METHOD)
+  if (action == NESTED_RESULT || action == NESTED_FAILURE) {
+    /* The inner error carries the receiver through a collection. The outer
+     * boundary must still be able to return or catch a different error. */
+    lua_pushcfunction(L, nested_failure);
+    lua_pushvalue(L, 1);
+    require(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+    require(lua_gettop(L) == 2 && lua_rawequal(L, 1, 2));
+    lua_pop(L, 1);
+    if (action == NESTED_RESULT) {
+      lua_pushinteger(L, 31);
+      return 1;
+    }
+  }
+  if (action == FAIL_METHOD || action == NESTED_FAILURE)
     return luaL_error(L, "failed method");
   if (action == HOOK_IN_METHOD || action == HOOK_RESULT)
     lua_sethook(L, observe, LUA_MASKCALL | LUA_MASKRET, 0);
@@ -606,7 +628,8 @@ static unsigned run_field_case(lua_State *L, int ref, int interval, int full,
   require(fields == !present &&
           methods == (action != FAIL_FIELD && action != LUA_METHOD));
   require(closed == (action == CLOSE_RESULT));
-  if (action == FAIL_FIELD || action == FAIL_METHOD) {
+  if (action == FAIL_FIELD || action == FAIL_METHOD ||
+      action == NESTED_FAILURE) {
     const char *reason =
         action == FAIL_FIELD ? "failed field" : "failed method";
     require(status == LUA_ERRRUN && strstr(lua_tostring(co, -1), reason));
@@ -658,10 +681,11 @@ static unsigned protected_field(lua_State *co, int ref, int present, int wanted,
           methods == (action != FAIL_FIELD && action != YIELD_FIELD));
   require(lua_tointeger(co, 1) == 73 && lua_status(co) == LUA_OK);
   if (action == FAIL_FIELD || action == FAIL_METHOD || action == YIELD_FIELD ||
-      action == YIELD_METHOD) {
-    const char *reason = action == FAIL_FIELD    ? "failed field"
-                         : action == FAIL_METHOD ? "failed method"
-                                                 : "yield";
+      action == YIELD_METHOD || action == NESTED_FAILURE) {
+    const char *reason =
+        action == FAIL_FIELD ? "failed field" : "failed method";
+    if (action == YIELD_METHOD || action == YIELD_FIELD)
+      reason = "yield";
     require(status == LUA_ERRRUN && lua_gettop(co) == 2);
     require(strstr(lua_tostring(co, -1), reason));
   } else {
@@ -701,6 +725,10 @@ static void check_protected_fields(lua_State *L) {
         continue;
       protected_field(co, ref, present, 2, 0, 0);
     }
+    action = NESTED_FAILURE;
+    protected_field(co, pair, present, 2, 0, 0);
+    action = NESTED_RESULT;
+    protected_field(co, pair, present, 2, 0, 0);
     action = ONE_RESULT;
     /* A sparse integer lookup needs ordinary dispatch after the method.
      * The pair can finish its tail read before reacquiring the gate. */
@@ -799,6 +827,10 @@ static void check_field_calls(lua_State *L) {
   for (int i = 0; i < 4; ++i) {
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     for (int present = 0; present < 2; ++present) {
+      action = NESTED_FAILURE;
+      run_field(L, ref, 0, 0, present);
+      action = NESTED_RESULT;
+      run_field(L, ref, 0, 0, present);
       for (action = ONE_RESULT; action <= CLOSE_RESULT; ++action) {
         run_field(L, ref, 0, 0, present);
         for (int interval = 1; interval <= 16; ++interval) {

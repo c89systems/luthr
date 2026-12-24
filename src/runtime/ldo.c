@@ -329,26 +329,42 @@ l_sinline __attribute__((always_inline)) TStatus finishprotected (lua_State *L,
   return status;
 }
 
+/* Every boundary retains the live host chains, even when its other
+** unwind scopes are known at entry. */
+l_sinline __attribute__((always_inline)) void protectstack (lua_State *L,
+    lua_longjmp *lj, NativeStackContext *context, LuaExecution *execution,
+    const LuaUnwindState *unwind, pthread_t carrier) {
+  lj->previous = L->errorJmp;
+  lj->carrier = carrier;
+  lj->context = context;
+  lj->execution = execution;
+  lj->gc_frame = *luaX_gcslot(context);
+  lj->unwind = unwind;
+  lj->coroutine_scopes = context->coroutine_scopes;
+  lj->file_leases = context->file_leases;
+  lj->warning_scopes = context->warning_scopes;
+  lj->status = LUA_OK;
+  if (execution != NULL) {
+    lj->execution_previous = execution->protected;
+    execution->protected = lj;
+  }
+  L->errorJmp = lj;
+}
+
 static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
                               NativeStackContext *context) {
   l_uint32 oldnCcalls = L->nCcalls;
   LuaUnwindState unwind;
   lua_longjmp lj;
-  lj.status = LUA_OK;
-  lj.carrier = pthread_self();
-  lj.context = context;
-  lj.execution = context->execution;
-  if (lj.execution != NULL) {
-    unwind.execution_native_depth = lj.execution->native_depth;
-    unwind.execution_trusted = lj.execution->trusted;
-    lj.execution_previous = lj.execution->protected;
-    lj.execution->protected = &lj;
+  LuaExecution *execution = context->execution;
+  if (execution != NULL) {
+    unwind.execution_native_depth = execution->native_depth;
+    unwind.execution_trusted = execution->trusted;
   }
   unwind.luthr_stack_overflow = context->overflow;
   unwind.native_roots = L->native_roots;
   unwind.native_depth = L->native_depth;
   unwind.reclaiming = L->reclaiming;
-  lj.gc_frame = *luaX_gcslot(context);
   /* A host can install recovery under a storage ticket. The gate may
   ** already name another carrier waiting for that ticket. Only our
   ** own heap reservation can carry a heap or collection depth. */
@@ -356,13 +372,8 @@ static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
     __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context
       ? luaW_scope(L) : (LuaWorldScope){0};
   unwind.object_scopes = L->object_scopes;
-  lj.coroutine_scopes = context->coroutine_scopes;
-  lj.file_leases = context->file_leases;
-  lj.warning_scopes = context->warning_scopes;
   unwind.api_region = context->api_region;
-  lj.unwind = &unwind;
-  lj.previous = L->errorJmp;  /* chain new error handler */
-  L->errorJmp = &lj;
+  protectstack(L, &lj, context, execution, &unwind, pthread_self());
   LUAI_TRY(L, &lj, f, ud);  /* call 'f' catching errors */
   return finishprotected(L, &lj, oldnCcalls);
 }
@@ -2968,6 +2979,33 @@ static FIELD_SEQUENCE void runinitial (lua_State *L, void *ud) {
   }
 }
 
+/* Host field entry has no managed execution or enclosing error handler.
+** Use the ordinary receiver when outer native roots or overflow need saving. */
+static FIELD_SEQUENCE TStatus protectinitial (lua_State *L, InitialFields *initial) {
+  static const LuaUnwindState empty = {0};
+  NativeStackContext *context = initial->context;
+  l_uint32 oldnCcalls = L->nCcalls;
+  lua_longjmp lj;
+  if (l_unlikely(L->native_roots != NULL || context->overflow))
+    return runprotected(L, runinitial, initial, context);
+  lua_assert(!L->errorJmp && !L->native_depth && !L->reclaiming &&
+             !L->object_scopes && !L->world_depth && !context->api_region &&
+             !context->execution &&
+             __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) != context);
+  protectstack(L, &lj, context, NULL, &empty, pthread_self());
+  LUAI_TRY(L, &lj, runinitial, initial);
+  /* A self-close can jump with LUA_OK. Only a committed return still owns
+  ** the ticket and has completed all the nested operations. */
+  if (l_likely(initial->results >= 0)) {
+    lua_assert(lj.status == LUA_OK && context->api_region == NULL &&
+               !L->reclaiming && *luaX_gcslot(context) == lj.gc_frame);
+    L->errorJmp = NULL;
+    L->nCcalls = oldnCcalls;
+    return LUA_OK;
+  }
+  return finishprotected(L, &lj, oldnCcalls);
+}
+
 /* hostcall validated the live base frame, callee and argument range.
 ** Require room for the entire verified prefix and its largest C frame.
 ** Nothing may park or raise until the protected receiver is installed. */
@@ -3073,7 +3111,7 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
     if (result > 0) return LUA_OK;
     if (result == LUA_READ_FIELDS) {
       InitialFields initial = { context, -1 };
-      TStatus status = runprotected(L, runinitial, &initial, context);
+      TStatus status = protectinitial(L, &initial);
       /* Keep the ticket until the protected receiver has been removed.
       ** Errors, yields and side exits already hold the ordinary gate. */
       if (initial.results >= 0) {
@@ -3193,7 +3231,7 @@ FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *conte
   InitialFields initial = { context, -1 };
   ptrdiff_t top = savestack(L, L->ci->func.p);
   lu_byte hooks = L->allowhook;
-  TStatus status = runprotected(L, runinitial, &initial, context);
+  TStatus status = protectinitial(L, &initial);
   if (initial.results >= 0) {
     lua_assert(status == LUA_OK && L->ci == &L->base_ci);
     adjustresults(L, wanted);
@@ -3284,19 +3322,7 @@ static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *cal
   lua_assert(L->world_depth == 0 && !luaW_ownsheap(L));
   lua_assert(execution == NULL || (execution->trusted == NULL &&
                                   execution->native_depth == 1));
-  lj.previous = L->errorJmp;
-  lj.carrier = lj.previous->carrier;
-  lj.context = context;
-  lj.execution = execution;
-  lj.execution_previous = execution != NULL ? execution->protected : NULL;
-  lj.gc_frame = *luaX_gcslot(context);
-  lj.unwind = &detachedunwind;
-  lj.coroutine_scopes = context->coroutine_scopes;
-  lj.file_leases = context->file_leases;
-  lj.warning_scopes = context->warning_scopes;
-  lj.status = LUA_OK;
-  if (execution != NULL) execution->protected = &lj;
-  L->errorJmp = &lj;
+  protectstack(L, &lj, context, execution, &detachedunwind, L->errorJmp->carrier);
   LUAI_TRY(L, &lj, f_nativeprotected, call);
   /* Self-close may jump with LUA_OK. Only an actual return to the bounded
   ** stack gate proves that the native and API operations have completed. */
