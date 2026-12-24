@@ -556,7 +556,9 @@ static void lendhostcache (lua_State *L) {
   lua_assert(!L->host_cache && L->strcache == NULL);
   if (__atomic_compare_exchange_n(&g->host_permission, &idle, L, 0,
                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-    __atomic_store_n(&L->host_cache, 1, __ATOMIC_RELAXED);
+    /* A stack that already linked its call frames has been reused. */
+    lu_byte loan = L->base_ci.next ? LUA_HOST_REUSED : LUA_HOST_INITIAL;
+    __atomic_store_n(&L->host_cache, loan, __ATOMIC_RELAXED);
     L->strcache = g->host_strings;
     g->host_strings = NULL;
   }

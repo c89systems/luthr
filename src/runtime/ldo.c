@@ -3225,7 +3225,7 @@ static TStatus recovercall (lua_State *L, CallInfo *ci, lu_byte allowhooks,
 
 #if !defined(HARDSTACKTESTS)
 /* A host pcall with no error handler can use the same ticket and protected
-** receiver as an initial resume. Keep the stack prefix and cache on return. */
+** receiver as an initial resume. Keep the stack prefix on return. */
 FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *context,
                                          int wanted) {
   InitialFields initial = { context, -1 };
@@ -3235,6 +3235,9 @@ FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *conte
   if (initial.results >= 0) {
     lua_assert(status == LUA_OK && L->ci == &L->base_ci);
     adjustresults(L, wanted);
+    /* A one-shot protected call should not pin the VM cache until GC.
+    ** A subsequent allocation on this stack can borrow it for reuse. */
+    if (L->host_cache == LUA_HOST_INITIAL) luaE_returnhostcache(L);
     luaM_finishbounded(L);
     luaX_leavesharedread(L);
   }

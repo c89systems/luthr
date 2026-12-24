@@ -713,8 +713,33 @@ static void check_protected_fields(lua_State *L) {
               "       function(x) return pair(x.child:read()) end") == LUA_OK);
   int pair = luaL_ref(L, LUA_REGISTRYINDEX);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  /* Keep the first stack and its result alive as another stack allocates
+   * and collects. Both stacks can then enter protected calls again. */
+  require(luaL_dostring(L, "local result = {47}\n"
+                           "local function pair(i) return i, result end\n"
+                           "return function(x) "
+                           "return pair(x.child:read()) end") == LUA_OK);
+  action = ONE_RESULT;
   lua_State *co = lua_newthread(L);
   lua_pushinteger(co, 73);
+  fields = methods = 0;
+  lua_pushvalue(L, -2);
+  lua_xmove(L, co, 1);
+  lua_remove(L, -2);
+  lua_createtable(co, 1, 1);
+  luaL_setmetatable(co, "field_receiver");
+  require(lua_pcall(co, 1, 2, 0) == LUA_OK && fields == 1 && methods == 1);
+  lua_State *other = lua_newthread(L);
+  lua_pushinteger(other, 73);
+  protected_field(other, pair, 1, 2, 0, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_gettop(co) == 3 && lua_tointeger(co, 2) == 31);
+  require(lua_istable(co, 3) && lua_rawgeti(co, 3, 1) == LUA_TNUMBER);
+  require(lua_tointeger(co, -1) == 47);
+  lua_settop(co, 1);
+  protected_field(co, pair, 0, 2, 0, 0);
+  protected_field(other, pair, 0, 2, 0, 0);
+  lua_pop(L, 1);
   const enum field_action cases[] = {DIRECT,       FORWARDED,    ONE_RESULT,
                                      FAIL_FIELD,   YIELD_FIELD,  FAIL_METHOD,
                                      YIELD_METHOD, BORROW_STACK, GROW_STACK};

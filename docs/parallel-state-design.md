@@ -1192,9 +1192,13 @@ a single method result and rechecks the live frames, hook mask, host cache
 lease and pending runtime work after the method returns. A successful
 read publishes the host results and keeps the ticket until the protected
 error handler has been removed. A resume returns the host cache. A
-protected call retains it for reuse and adjusts the result count as
-requested by the caller. If the read fails after the VM moves the
-method result, managed execution resumes at the tail call.
+protected call adjusts the result count as requested by the caller
+and returns the cache if the stack borrowed it before linking its
+first call frames. This lets a second coroutine borrow the cache while
+the first still holds its results. A stack that borrows again with
+its frames already linked keeps that loan across successful protected
+reads. If the read fails after the VM moves the method result,
+managed execution resumes at the tail call.
 
 ### Native backends
 

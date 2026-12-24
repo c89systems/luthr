@@ -471,6 +471,7 @@ typedef union LuaAllocationDebt {
 #define LUA_TASK_INLINE_ROOTS 32u
 #define LUA_TASK_DIRECT_ROOTS 256u
 enum { LUA_NURSERY_INACTIVE, LUA_NURSERY_OPEN, LUA_NURSERY_SEALED };
+enum { LUA_HOST_INITIAL = 1, LUA_HOST_REUSED };
 
 typedef struct LuaRootSnapshot {
   CommonHeader;
@@ -568,7 +569,7 @@ struct lua_State {
   unsigned preload_slot;
   LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
   lu_byte inline_stack;  /* initial stack lives in the thread allocation */
-  lu_byte host_cache;  /* owns the VM's reusable native allocation cache */
+  lu_byte host_cache;  /* zero or the kind of loan from the VM */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
   TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;
