@@ -208,12 +208,15 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
   int threads = work->phase == SWEEP_THREADS;
   int detach = (threads || G(L)->sweep_plan.busy == 0) && !luaW_iscollector(L);
   lua_assert(!(state & LUA_MARK_ACTIVE));
-  *tail = *source;
-  while (*tail != limit && work->count < count) {
-    GCObject *o = *tail;
+  /* Keep the input cursor independent of both output tails. Adjacent
+  ** objects in the same list already have the right link. Only splice
+  ** across a change of destination, then terminate both lists below. */
+  GCObject *o = *source;
+  while (o != limit && work->count < count) {
     lua_assert(o != NULL);
     if (o == middle && work->count != 0) break;
     GCObject **link = luaC_alloclink(o);
+    GCObject *next = *link;
     lua_assert(!threads || (o->tt == LUA_VTHREAD && isdead(G(L), o)));
     work->count++;
     if (detach && o->tt == LUA_VTHREAD && gco2th(o)->inline_stack &&
@@ -223,13 +226,16 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
       lua_assert(isdead(G(L), o));
       luaW_unenroll(thread);
       if (thread->reclaim_pages) L->reclaim_pages = 1;
-      *tail = *link;
-      *detached = o;
+      if (*detached != o) *detached = o;
       detached = link;
     }
-    else tail = link;
+    else {
+      if (*tail != o) *tail = o;
+      tail = link;
+    }
+    o = next;
   }
-  *source = *tail;
+  *source = o;
   *tail = *detached = NULL;
 }
 

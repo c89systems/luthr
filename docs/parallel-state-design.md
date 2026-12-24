@@ -986,6 +986,11 @@ through unlinking a capture from its owner. Remaining unreachable stacks
 wait until the upvalue batches finish, then undergo the same eligibility
 checks.
 
+The worker walks the allocation list once, preserving order in both
+the detached and remaining lists. It reuses links within each run and
+splices the runs together when their destinations change. The first
+unclaimed object stays at the head of the next batch.
+
 Workers return detached blocks outside the mutex. The collector holds
 back the detached stacks from the final allocation batch until the
 pooled pages have been swept. This keeps the credit from that batch

@@ -2432,6 +2432,48 @@ static void check_concurrent_creation(lua_State *L) {
   lua_pop(L, 1);
 }
 
+/* Runs of live and dead siblings straddle sweep batches. Drop the
+ * survivors in a second pass so a lost allocation link cannot hide them. */
+static void check_sibling_runs(lua_State *L) {
+  enum { count = 257 };
+  lua_gc(L, LUA_GCSTOP);
+  lua_createtable(L, count, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, -2);
+  lua_createtable(L, count, 0);
+  for (int i = 1; i <= count; i++) {
+    lua_State *child = lua_newthread(L);
+    lua_pushcfunction(child, identity);
+    lua_pushinteger(child, i);
+    if (i % 79 < 9) {
+      lua_pushvalue(L, -1);
+      lua_rawseti(L, -3, i);
+    }
+    lua_rawseti(L, -3, i);
+  }
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= count; i++) {
+    int type = lua_rawgeti(L, -2, i);
+    if (i % 79 < 9) {
+      int n;
+      lua_State *child = lua_tothread(L, -1);
+      require(type == LUA_TTHREAD && child != NULL);
+      require(lua_resume(child, L, 1, &n) == LUA_OK && n == 1);
+      require(lua_tointeger(child, -1) == i);
+    } else
+      require(type == LUA_TNIL);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushnil(L);
+  require(!lua_next(L, -2));
+  lua_pop(L, 1);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
@@ -2459,6 +2501,7 @@ int main(int argc, char **argv) {
   check_allocation_handoff(L);
   check_suspended_publication(L);
   check_concurrent_creation(L);
+  check_sibling_runs(L);
   check_userdata_layouts(L);
   check_sparse_keys(L);
   check_mixed_tables(L);
