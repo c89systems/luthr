@@ -1896,6 +1896,8 @@ static int make_argument(lua_State *L) {
 static int observe_arguments(lua_State *L) {
   size_t len;
   int nargs = lua_gettop(L);
+  require(lua_type(L, nargs + 1) == LUA_TNONE);
+  require(lua_type(L, nargs + LUA_MINSTACK) == LUA_TNONE);
   const char *before = lua_tolstring(L, 2, &len);
   const int *value = lua_touserdata(L, 1);
   require(lua_type(L, 1) == LUA_TUSERDATA && value && *value == 41);
@@ -1912,10 +1914,14 @@ static int observe_arguments(lua_State *L) {
     require(lua_checkstack(L, 3));
   }
   lua_pushinteger(L, 17);
+  require(lua_type(L, nargs + 1) == LUA_TNUMBER);
   lua_pushcfunction(L, warm_native_permit);
   require(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_ACQUIRE) != 0);
   require(lua_tolstring(L, 2, &len) == before && len == 7);
+  require(lua_gettop(L) == nargs + 2);
+  require(lua_type(L, nargs + 3) == LUA_TNONE);
   blocked_leaf(L);
+  require(lua_type(L, nargs + 3) == LUA_TNIL);
   /* The old string is now at index 1 and still roots this borrowed pointer. */
   require(lua_type(L, 1) == LUA_TSTRING && lua_touserdata(L, 1) == NULL);
   require(memcmp(before, "old\0key", 7) == 0);
@@ -1961,6 +1967,7 @@ static void native_argument_observation(struct fixture *f, int wide) {
   bytes = lua_tolstring(target, 2, &len);
   require(bytes && len == 7 && memcmp(bytes, "old\0key", len) == 0);
   require(lua_tocfunction(target, -1) == warm_native_permit);
+  lua_pushnil(target);
   require(lua_type(target, 1) == LUA_TUSERDATA);
   lua_copy(target, 2, 1);
   require(lua_type(target, 1) == LUA_TSTRING);

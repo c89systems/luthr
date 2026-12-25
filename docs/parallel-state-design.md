@@ -1142,8 +1142,10 @@ a light C function in a captured table. Each lookup reloads the capture,
 checks the key and function tag, reads the current function and validates
 the layout under storage admission. No slot address or function pointer
 survives the call. A published C frame also records its depth and minimum
-stack reserve. A matching `lua_settop` can return immediately while that
-observation is valid. Stack writers retire it before changing the frame.
+stack reserve. While that observation is valid, a matching `lua_settop`
+can return immediately. For a positive index above the top and within
+that reserve, `lua_type` can report `LUA_TNONE` without claiming the stack.
+Stack writers retire the observation before changing the frame.
 
 The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving

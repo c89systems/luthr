@@ -568,7 +568,15 @@ luaAT_entry(static __attribute__((noinline)), int, stacktype,
 
 LUA_API int lua_type (lua_State *L, int idx) {
   int tag = luaX_argumenttag(luaX_argument(L, idx));
-  return tag != LUA_TNONE ? novariant(tag) : stacktype(L, idx);
+  if (tag != LUA_TNONE) return novariant(tag);
+  /* A published frame depth includes the function and guarantees space
+  ** for LUA_MINSTACK more slots. Optional arguments in that interval
+  ** are absent without consulting the writable stack. */
+  if (idx > 0) {
+    unsigned depth = luaX_readframeview(&L->stack_gate);
+    if (depth && cast_uint(idx) - depth < LUA_MINSTACK) return LUA_TNONE;
+  }
+  return stacktype(L, idx);
 }
 
 
