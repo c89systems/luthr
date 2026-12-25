@@ -909,8 +909,10 @@ The first private allocation starts a 128 KiB interval. After an ordinary
 full nursery scan, the collector can trace all survivors again at the
 next allocation threshold. It does this when at most 256 KiB survives,
 or when less than 512 KiB survives and the scan reclaimed at least half
-the charged bytes. For a nonempty heap the next interval then allows
-512 KiB of new allocation. This gives temporary batches time to become
+the charged bytes. If at most 32 KiB survives the initial 128 KiB
+interval, a nonempty heap gets one more 128 KiB interval to reuse
+the pages it already owns. Subsequent retraces allow 512 KiB of
+new allocation. This gives temporary batches time to become
 unreachable and limits how long prior batches can remain in the older
 generation. Larger live sets retain the separate young collection budget.
 Root pressure can trigger an earlier scan.
@@ -1178,6 +1180,13 @@ Stack writers retire the observation before changing the frame.
 The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
 their original instruction locations for hooks, errors, and fallback.
+
+The VM can build up to 128 bytes of output for integer formats and
+string repetitions directly from the caller's arguments. It checks the
+types and size before allocating a Lua string. When it cannot supply
+the result from existing storage, it installs a C frame before allocating.
+Hooks, argument coercions for repetition and larger results use the regular
+library call. Long copies still poll for pending work.
 
 When a Lua function calls the same closure recursively, the interpreter
 can keep its bytecode, constants and dispatch table loaded. Each call

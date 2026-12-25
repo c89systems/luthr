@@ -4527,6 +4527,16 @@ static void nursery_native_strings(struct fixture *f, int generational) {
   lua_pushcfunction(f->main, native_publish_strings);
   lua_setglobal(f->main, "publish_strings");
   submit(f, 0,
+         "local saved_rows={}; "
+         "for i=1,4096 do "
+         "  local k=i%32; local s=string.rep('a\\0',k+20,'-'); "
+         "  saved_rows[k]={s,i}; "
+         "end; "
+         "for k=0,31 do "
+         "  local row=saved_rows[k]; "
+         "  assert(row[2]%32==k and #row[1]==3*(k+20)-1); "
+         "  assert(row[1]:sub(-5)=='a\\0-a\\0') "
+         "end; "
          "local function check(s) assert(#s==80 and s:byte(9)==0) end; "
          "local before=collectgarbage('count'); "
          "local saved=copy_string(function(s) check(s); "

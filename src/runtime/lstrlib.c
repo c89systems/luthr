@@ -264,11 +264,35 @@ static int str_lower (lua_State *L) { return str_case(L, 0); }
 static int str_upper (lua_State *L) { return str_case(L, 1); }
 
 
+static void repeatbytes (lua_State *L, unsigned *work, char *p, size_t totallen,
+                         const char *s, size_t len, const char *sep, size_t lsep) {
+  size_t written = len;
+  if (len == 1 && lsep == 0 && totallen < LUA_NATIVE_WORK_SLICE) {
+    memset(p, cast_uchar(*s), totallen);
+    luaQ_workn(L, work, totallen);
+    return;
+  }
+  copybytes(L, work, p, s, len);
+  if (totallen > len && lsep != 0) {
+    copybytes(L, work, p + len, sep, lsep);
+    written += lsep;
+  }
+  /* Duplicate the initialized prefix. The final copy omits the trailing
+  ** separator by stopping at the exact result length. */
+  while (written < totallen) {
+    size_t remaining = totallen - written;
+    size_t chunk = written < remaining ? written : remaining;
+    copybytes(L, work, p + written, p, chunk);
+    written += chunk;
+  }
+}
+
+
 /*
 ** MAX_SIZE is limited both by size_t and lua_Integer.
 ** When x <= MAX_SIZE, x can be safely cast to size_t or lua_Integer.
 */
-static int str_rep (lua_State *L) {
+int luaB_strrep (lua_State *L) {
   LuaNativeRoot roots[2];
   unsigned nroots = 1;
   unsigned work = 0;
@@ -288,22 +312,9 @@ static int str_rep (lua_State *L) {
     return luaL_error(L, "resulting string too large");
   else {
     size_t totallen = (cast_sizet(n) * (len + lsep)) - lsep;
-    size_t written = len;
     StringResult result;
     char *p = startresult(L, &result, totallen);
-    copybytes(L, &work, p, s, len);
-    if (n > 1 && lsep != 0) {
-      copybytes(L, &work, p + len, sep, lsep);
-      written += lsep;
-    }
-    /* Duplicate the initialized prefix. The final copy omits the trailing
-    ** separator by stopping at the exact result length. */
-    while (written < totallen) {
-      size_t remaining = totallen - written;
-      size_t chunk = written < remaining ? written : remaining;
-      copybytes(L, &work, p + written, p, chunk);
-      written += chunk;
-    }
+    repeatbytes(L, &work, p, totallen, s, len, sep, lsep);
     pushresult(L, &result, totallen, &work);
   }
   return luaL_rootresult(L, roots, nroots, 1);
@@ -2215,21 +2226,21 @@ static lua_Integer formatinteger (lua_State *L, int arg, const TValue *value) {
   return ttisinteger(value) ? ivalue(value) : luaL_checkinteger(L, arg);
 }
 
-/* Render bounded integer formats directly from the VM's owned arguments.
-** Install the result frame only after every conversion has succeeded. */
-int luaB_leafformat (lua_State *L, StkId func, int nargs, TValue *value,
-                      int wanted, const Instruction *at, int *returned) {
-  enum { LIMIT = 128 };
-  char result[LIMIT + LUA_N2SBUFFSZ];
+/* Render from owned arguments without parking. The extra space in the
+** output buffer permits a final integer conversion before checking size. */
+enum { LEAF_STRING_LIMIT = 128 };
+_Static_assert(LEAF_STRING_LIMIT < (int)LUA_NATIVE_WORK_SLICE,
+               "a leaf must finish copying before a work poll");
+
+static int leafformat (StkId func, int nargs, char *result) {
   size_t len, used = 0;
   const char *p, *end;
   int arg = 1;
-  TString *ts;
   if (!ttisstring(s2v(func + 1))) return -1;
   p = getlstr(tsvalue(s2v(func + 1)), len);
-  if (len > LIMIT) return -1;
+  if (len > LEAF_STRING_LIMIT) return -1;
   end = p + len;
-  while (p < end && used < LIMIT) {
+  while (p < end && used < LEAF_STRING_LIMIT) {
     int spec = cast_uchar(*p++);
     if (spec == L_ESC) {
       lua_Integer n;
@@ -2248,7 +2259,41 @@ int luaB_leafformat (lua_State *L, StkId func, int nargs, TValue *value,
     }
     result[used++] = cast_char(spec);
   }
-  if (p != end || used > LIMIT) return -1;
+  if (p != end || used > LEAF_STRING_LIMIT) return -1;
+  return cast_int(used);
+}
+
+static int leafrep (lua_State *L, StkId func, int nargs, char *result) {
+  size_t len, lsep = 0, total;
+  const char *s, *sep = "";
+  lua_Integer n;
+  unsigned work = 0;
+  if (nargs < 2 || !ttisstring(s2v(func + 1)) ||
+      !ttisinteger(s2v(func + 2))) return -1;
+  s = getlstr(tsvalue(s2v(func + 1)), len);
+  n = ivalue(s2v(func + 2));
+  if (nargs >= 3 && !ttisnil(s2v(func + 3))) {
+    if (!ttisstring(s2v(func + 3))) return -1;
+    sep = getlstr(tsvalue(s2v(func + 3)), lsep);
+  }
+  if (n <= 0 || (len | lsep) == 0) return 0;
+  if (len > LEAF_STRING_LIMIT || lsep > LEAF_STRING_LIMIT ||
+      n > LEAF_STRING_LIMIT) return -1;
+  total = cast_sizet(n) * (len + lsep) - lsep;
+  if (total > LEAF_STRING_LIMIT) return -1;
+  repeatbytes(L, &work, result, total, s, len, sep, lsep);
+  return cast_int(total);
+}
+
+int luaB_leafstring (lua_State *L, StkId func, int nargs, int rep,
+                     TValue *value, int wanted, const Instruction *at,
+                     int *returned) {
+  char result[LEAF_STRING_LIMIT + LUA_N2SBUFFSZ];
+  TString *ts;
+  int n = rep ? leafrep(L, func, nargs, result) : leafformat(func, nargs, result);
+  size_t used;
+  if (n < 0) return -1;
+  used = cast_sizet(n);
   ts = luaS_tryresultlstr(L, result, used);
   if (ts != NULL) {
     setsvalue(L, value, ts);
@@ -3187,7 +3232,7 @@ static const luaL_Reg strlib[] = {
   {"len", luaB_strlen},
   {"lower", str_lower},
   {"match", luaB_strmatch},
-  {"rep", str_rep},
+  {"rep", luaB_strrep},
   {"reverse", str_reverse},
   {"sub", luaB_strsub},
   {"upper", str_upper},

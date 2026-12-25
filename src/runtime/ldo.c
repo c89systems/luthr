@@ -1087,9 +1087,10 @@ static LUA_ARM_FORCE_INLINE int leafresult (lua_State *L, StkId func, unsigned b
     if (returned) *kind = LEAF_RETURNED;
     return n;
   }
-  case LUA_LEAF_STRFORMAT: {
+  case LUA_LEAF_STRFORMAT: case LUA_LEAF_STRREP: {
     int returned = 0;
-    int n = luaB_leafformat(L, func, nargs, value, wanted, at, &returned);
+    int n = luaB_leafstring(L, func, nargs, builtin == LUA_LEAF_STRREP,
+                            value, wanted, at, &returned);
     if (returned) *kind = LEAF_RETURNED;
     return n;
   }

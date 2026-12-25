@@ -1609,7 +1609,15 @@ void luaC_taskstep (lua_State *L) {
           heap->nursery_limit = TASK_MATURE_BYTES;
       }
     }
-    else if (retrace) heap->nursery_limit = live + TASK_YOUNG_BYTES;
+    else if (retrace) {
+      size_t interval = TASK_YOUNG_BYTES;
+      /* A first scan with few survivors can reuse the existing working
+      ** set once before growing to the normal young interval. */
+      if (live <= TASK_NURSERY_START / 4 &&
+          heap->nursery_limit == TASK_NURSERY_START)
+        interval = TASK_NURSERY_START;
+      heap->nursery_limit = live + interval;
+    }
     else {
       heap->nursery_limit = TASK_NURSERY_START +
         (live < TASK_NURSERY_START / 2 ? live * 2 : live);

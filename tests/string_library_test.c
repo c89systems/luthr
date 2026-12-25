@@ -560,6 +560,21 @@ static void *run(void *context) {
             "assert(byte('b')==98)");
   } else if (strstr(test->mode, "leaf") != NULL) {
     execute(state,
+            "local rep=string.rep; "
+            "for _,n in ipairs{0,1,39,40,41,127,128,129,1023,1024,1025} do "
+            "  local parts={}; for i=1,n do parts[i]='\\255' end; "
+            "  local text,extra=rep('\\255',n,nil); "
+            "  assert(text==table.concat(parts) and extra==nil); "
+            "  assert(rep('\\255',n,'\\0')==table.concat(parts,'\\0')); "
+            "  assert(select('#',rep('',n,'\\0'))==1); "
+            "  assert(rep('',n,'\\0')==rep('\\0',n-1)) "
+            "end; "
+            "assert(rep('',math.maxinteger)==''); "
+            "assert(rep('x',math.mininteger,'-')==''); "
+            "assert(rep(21,'2',3)=='21321' and rep('a',2.0)=='aa'); "
+            "assert(not pcall(function() rep('x',-1,false) end)); "
+            "assert(not pcall(function() rep('aa',math.maxinteger) end))");
+    execute(state,
             "local sub,byte,abs=string.sub,string.byte,math.abs; "
             "local function tail(f,...) return f(...) end; "
             "local a,b=byte('ab',1,2); assert(a==97 and b==98); "
@@ -598,7 +613,7 @@ static void *run(void *context) {
               "local calls,returns=0,0; "
               "debug.sethook(function(e) "
               "local f=debug.getinfo(2,'f').func; "
-              "if f==sub or f==byte or f==abs or f==fmt then "
+              "if f==sub or f==byte or f==abs or f==fmt or f==string.rep then "
               "if e=='call' then calls=calls+1 else returns=returns+1 end end "
               "end,'cr'); "
               "local s,k,m=sub('aaa',1,1),byte('b'),abs(-3); "
@@ -606,9 +621,10 @@ static void *run(void *context) {
               "local b=s:byte(i); local c=s:sub(i,i); return b,c end; "
               "local b,c=pair('ab',2); assert(b==98 and c=='b'); "
               "local text=fmt('%d',3); "
+              "local repeated=string.rep('ab',3,'-'); "
               "debug.sethook(); "
               "assert(s=='a' and k==98 and m==3 and text=='3'); "
-              "assert(calls==6 and returns==6)");
+              "assert(repeated=='ab-ab-ab' and calls==7 and returns==7)");
   } else if (strstr(test->mode, "snapshot") != NULL)
     snapshot(test);
   else if (strstr(test->mode, "slice") != NULL)

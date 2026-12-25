@@ -4,6 +4,7 @@
 
 #include "lgc.h"
 
+LUAI_FUNC int luaB_strrep (lua_State *L);
 LUAI_FUNC int luaB_strsub (lua_State *L);
 LUAI_FUNC int luaB_strbyte (lua_State *L);
 LUAI_FUNC int luaB_strfind (lua_State *L);
@@ -79,7 +80,7 @@ enum {
   LUA_NUMERIC_FUNCTIONS(LUA_NUMERIC_ENUM)
 #undef LUA_NUMERIC_ENUM
   LUA_LEAF_STRFORMAT, LUA_LEAF_OSDIFFTIME, LUA_LEAF_STRPACK, LUA_LEAF_STRUNPACK,
-  LUA_LEAF_COUNT
+  LUA_LEAF_STRREP, LUA_LEAF_COUNT
 };
 
 LUAI_FUNC int luaB_leafindex (lua_CFunction f);
@@ -94,9 +95,9 @@ LUAI_FUNC int luaB_finishprotected (lua_State *L, lua_KFunction continuation,
 LUAI_FUNC int luaB_leafmatch (lua_State *L, StkId func, int nargs, int find,
                               TValue *results, int wanted,
                               const Instruction *at, int *returned);
-LUAI_FUNC int luaB_leafformat (lua_State *L, StkId func, int nargs, TValue *value,
-                               int wanted, const Instruction *at,
-                               int *returned);
+LUAI_FUNC int luaB_leafstring (lua_State *L, StkId func, int nargs, int rep,
+                               TValue *value, int wanted,
+                               const Instruction *at, int *returned);
 LUAI_FUNC int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
                                TValue *value, int wanted,
                                const Instruction *at, int *returned);

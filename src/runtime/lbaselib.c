@@ -315,6 +315,7 @@ LUAI_DDEF lua_CFunction const luaB_leafentry[LUA_LEAF_COUNT] = {
   [LUA_LEAF_OSDIFFTIME] = luaB_osdifftime,
   [LUA_LEAF_STRPACK] = luaB_strpack,
   [LUA_LEAF_STRUNPACK] = luaB_strunpack,
+  [LUA_LEAF_STRREP] = luaB_strrep,
 };
 
 int luaB_leafindex (lua_CFunction f) {
