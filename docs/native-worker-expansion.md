@@ -54,13 +54,13 @@ pending handoff or an external yield prevents this extension. A peer
 blocked in C can still request immediate reentry. Queue order stays
 the same.
 
-When that single slot also has only one native permit, an idle worker
-checks progress on an offered slot every 2 ms. Otherwise the interval
-is 100 microseconds. A refreshed offer indicates progress and postpones
-recall. This limits how many tasks can start allocating resources while
-the only native permit is occupied. A queued task can wait longer for
-its first turn. Explicit instruction quanta keep the shorter check
-interval and their configured poll count.
+An idle worker first checks for a stalled slot offer after 100
+microseconds. With one managed slot and one native permit, two or
+more offers during that wait indicate a burst of calls. The worker
+then waits up to 2 ms between checks while the burst continues. Each
+new watch period starts with a short check. A call that stalls during
+a burst can delay another task's first turn. Explicit instruction quanta
+keep the short check interval and their configured poll count.
 
 Set limits with the expected blocking dependencies in mind. If every
 native permit is held by a call waiting for another native call, adding

@@ -130,13 +130,15 @@ set_target_properties(scheduler_test PROPERTIES C_STANDARD 99)
 target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
 target_link_libraries(scheduler_test PRIVATE luthr_static)
 set(scheduler_clock_gettime clock_gettime)
+set(scheduler_timedwait pthread_cond_timedwait)
 if(LUTHR_TARGET STREQUAL "armhf-linux-musl")
-  # Musl's 32-bit ABI redirects clock_gettime to its time64 symbol.
+  # The 32-bit musl ABI redirects both clock and wait calls to time64 symbols.
   set(scheduler_clock_gettime __clock_gettime64)
+  set(scheduler_timedwait __pthread_cond_timedwait_time64)
   target_compile_definitions(scheduler_test PRIVATE LUTHR_TEST_TIME64_CLOCK)
 endif()
 target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
-  -Wl,--wrap=pthread_mutex_unlock
+  -Wl,--wrap=pthread_mutex_unlock "-Wl,--wrap=${scheduler_timedwait}"
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wakewaiter
   -Wl,--wrap=luaX_poll -Wl,--wrap=luaCT_pause -Wl,--wrap=pthread_mutex_init -Wl,--wrap=luaW_attach
   -Wl,--wrap=pthread_cond_init -Wl,--wrap=pthread_cond_wait -Wl,--wrap=pthread_create -Wl,--wrap=pthread_join -Wl,--wrap=mmap
@@ -161,7 +163,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     native_loop_fields_without_slot native_loop_fields_gc native_loop_calls_without_slot native_loop_calls_gc
     native_loop_result_without_slot native_loop_result_gc native_loop_result_counted native_sequence_without_slot
     parked cancel_parked idle_notifications local_spawn_cache private_spawn_cache spawn_bursts spawn_handoff local_children
-    detached_early_wake detached_saved_wake native_recall_after_idle standby_carriers
+    detached_early_wake detached_saved_wake native_recall_after_idle timed_native_recall standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
     timed_large_peer
     timed_metadata_progress timed_slice timed_native_slice timed_continuation_slice timed_retained_slice timed_retained_start

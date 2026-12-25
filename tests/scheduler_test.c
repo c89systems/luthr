@@ -71,7 +71,9 @@ static unsigned fail_carrier_block;
 static int fail_mapping, fail_protection;
 /* One mapping can be released as several independent stacks and a suffix. */
 static size_t live_mapping_bytes;
-static int observe_idle;
+static int observe_idle, observe_recall, simulate_slice;
+static __thread uint64_t last_clock_ns;
+static unsigned recall_waits;
 static int observe_trace_pause;
 
 void *__real_luaM_allocscheduler(lua_State *, size_t);
@@ -159,6 +161,8 @@ void __wrap_luaW_attach(lua_State *L, LuaWorldScope scope) {
 #if defined(LUTHR_TEST_TIME64_CLOCK)
 #define __real_clock_gettime __real___clock_gettime64
 #define __wrap_clock_gettime __wrap___clock_gettime64
+#define __real_pthread_cond_timedwait __real___pthread_cond_timedwait_time64
+#define __wrap_pthread_cond_timedwait __wrap___pthread_cond_timedwait_time64
 #endif
 
 int __real_clock_gettime(clockid_t, struct timespec *);
@@ -172,7 +176,35 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
       return 0;
     }
   }
-  return __real_clock_gettime(clock, time);
+  int status = __real_clock_gettime(clock, time);
+  if (!status && (observe_recall || simulate_slice) && clock == CLOCK_MONOTONIC)
+    last_clock_ns = (uint64_t)time->tv_sec * 1000000000 + time->tv_nsec;
+  return status;
+}
+
+/* Compare requested deadlines, independent of host wakeup latency. */
+int __real_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *,
+                                  const struct timespec *);
+int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                                  const struct timespec *until) {
+  if ((observe_recall || simulate_slice) && mutex == &fixture->scheduler.mutex &&
+      cond != &fixture->scheduler.changed) {
+    uint64_t deadline = (uint64_t)until->tv_sec * 1000000000 + until->tv_nsec;
+    uint64_t interval = deadline - last_clock_ns;
+    if (simulate_slice) {
+      /* Only the task advances the slice clock. A slow host can wake
+       * the watcher before that clock has reached its deadline. */
+      uint64_t start = __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE);
+      int status = __real_pthread_cond_timedwait(cond, mutex, until);
+      if (status == ETIMEDOUT &&
+          __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE) - start < interval)
+        return 0;
+      return status;
+    }
+    require(interval == 100000);
+    recall_waits++;
+  }
+  return __real_pthread_cond_timedwait(cond, mutex, until);
 }
 
 void __real_luaQ_wait(lua_State *, pthread_mutex_t *, pthread_cond_t *,
@@ -783,6 +815,7 @@ enum slice_kind { NORMAL, RETAINED, NATIVE, LARGE_PEER };
 static void timed_slice(struct fixture *f, int continuation, enum slice_kind kind) {
   const char *chunk = "mark_running(); poll_slice(...); return 10";
   f->poll_time_ns = 1;
+  simulate_slice = kind == NATIVE;
   if (kind == LARGE_PEER)
     initwithstate(f, 1, 1, lua_newstate(backing, f, 42));
   else
@@ -3883,10 +3916,12 @@ static void local_spawn_cache(struct fixture *f) {
   finish(f);
 }
 
-static void native_recall_after_idle(struct fixture *f) {
+static void native_recall_after_idle(struct fixture *f, int timed) {
   unsigned idle_entries;
   observe_idle = 1;
+  observe_recall = timed;
   init(f, 1);
+  if (timed) f->scheduler.config.quantum_polls = 0;
   lua_gc(f->main, LUA_GCSTOP);
   managed(f->main, "managed_then_native", managed_then_native);
   lua_pushcfunction(f->main, block_binding);
@@ -5536,7 +5571,11 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "local_children") == 0)
     local_children(f);
   else if (strcmp(argv[1], "native_recall_after_idle") == 0)
-    native_recall_after_idle(f);
+    native_recall_after_idle(f, 0);
+  else if (strcmp(argv[1], "timed_native_recall") == 0) {
+    native_recall_after_idle(f, 1);
+    require(recall_waits > 0);
+  }
   else if (strcmp(argv[1], "standby_carriers") == 0)
     standby_carriers(f);
   else if (strcmp(argv[1], "worker_creation_failure") == 0)

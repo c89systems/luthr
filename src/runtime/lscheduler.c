@@ -2202,8 +2202,10 @@ static void pollcapacity (LuaScheduler *s) {
 
 /* One idle carrier checks recallable reservations while there is work
 ** to dispatch. Cached native permits keep their grace period, while a
-** single-slot run without native permits can wait for a notification. */
-static void waitforwork (LuaCarrier *carrier) {
+** single-slot run without native permits can wait for a notification.
+** Keep the blocking path out of the dispatch loop. */
+static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
+  int burst = 0;
   LuaScheduler *s = carrier->scheduler;
   LuaCarrier **head = carrier->standby ? &s->standby : &s->idle;
   lua_assert(carrier->idle_link == NULL && carrier->idle_next == NULL);
@@ -2214,23 +2216,29 @@ static void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      /* With no second native permit, early recall can queue every
-      ** peer behind the same allocation. Still check a stalled offer
-      ** once per default slice. Notifications can wake us sooner. */
+      /* A single offer can be a blocking call. Count only renewals
+      ** during this wait, never activity left by a previous batch. */
       int serial = s->config.slots == 1 && s->config.native_limit == 1 &&
                    s->config.quantum_polls == 0;
-      struct timespec until = deadlineafter(serial ? DEFAULT_SLICE_NS
-                                                  : NATIVE_SLOT_CHECK_NS);
+      unsigned start = serial
+        ? __atomic_load_n(&s->slots[0].offers, __ATOMIC_ACQUIRE) : 0;
+      struct timespec until = deadlineafter(burst ? DEFAULT_SLICE_NS
+                                                 : NATIVE_SLOT_CHECK_NS);
       int status;
       s->slot_watcher = carrier;
+      burst = 0;
       status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
-        if (carrier->idle_link != NULL && needslots(s)) pollcapacity(s);
+        if (carrier->idle_link != NULL && needslots(s)) {
+          pollcapacity(s);
+          burst = serial && s->slots[0].sampled_offers - start > 1;
+        }
       }
       else luaX_checksync(status);
     }
     else {
       if (s->slot_watcher == carrier) s->slot_watcher = NULL;
+      burst = 0;
       luaX_checksync(pthread_cond_wait(&carrier->changed, &s->mutex));
     }
   } while (carrier->idle_link != NULL);
