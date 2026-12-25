@@ -17,7 +17,7 @@
 #include "lua.h"
 
 #include "lapi.h"
-#include "lapiowned.h"
+#include "lapiindex.h"
 #include "laccess.h"
 #include "lbuiltin.h"
 #include "lcoroscope.h"
@@ -52,47 +52,8 @@ const char lua_ident[] =
 #define isvalid(L, o)	((o) != &G(L)->nilvalue)
 
 
-/* test for pseudo index */
-#define ispseudo(i)		((i) <= LUA_REGISTRYINDEX)
-
 /* test for upvalue */
 #define isupvalue(i)		((i) < LUA_REGISTRYINDEX)
-
-
-/*
-** Convert an acceptable index to a pointer to its respective value.
-** Non-valid indices return the special nil value 'G(L)->nilvalue'.
-** Actual shared slots require capture/registry ownership. API readers use
-** luaA_indexvalue snapshots; only the guarded helpers below borrow addresses.
-*/
-static TValue *index2addr (lua_State *L, int idx) {
-  CallInfo *ci = L->ci;
-  if (idx > 0) {
-    StkId o = ci->func.p + idx;
-    api_check(L, idx <= ci->top.p - (ci->func.p + 1), "unacceptable index");
-    if (o >= L->top.p) return &G(L)->nilvalue;
-    else return s2v(o);
-  }
-  else if (!ispseudo(idx)) {  /* negative index */
-    api_check(L, idx != 0 && -idx <= L->top.p - (ci->func.p + 1),
-                 "invalid index");
-    return s2v(L->top.p + idx);
-  }
-  else {  /* upvalues */
-    api_check(L, idx != LUA_REGISTRYINDEX, "registry needs a snapshot");
-    idx = LUA_REGISTRYINDEX - idx;
-    api_check(L, idx <= MAXUPVAL + 1, "upvalue index too large");
-    if (ttisCclosure(s2v(ci->func.p))) {  /* C closure? */
-      CClosure *func = clCvalue(s2v(ci->func.p));
-      return (idx <= func->nupvalues) ? &func->upvalue[idx-1]
-                                      : &G(L)->nilvalue;
-    }
-    else {  /* light C function or Lua function (through a hook)?) */
-      api_check(L, ttislcf(s2v(ci->func.p)), "caller not a C function");
-      return &G(L)->nilvalue;  /* no upvalues */
-    }
-  }
-}
 
 
 /* API reads own a snapshot until their last use, including across callbacks.
@@ -1620,32 +1581,6 @@ l_sinline int localheap (lua_State *L, int idx, int writing) {
                            LUA_WORLD_ARM_TRACE);
 }
 
-/* A young construction table has no generational barrier and retains
-** its own nursery edges. Refuse borrowed layouts and task graphs. */
-l_sinline int newhosttable (lua_State *L, Table *t, uint64_t state) {
-  return (L->host_cache || L->callback_active) && !luaC_hastaskheap(L) &&
-      luaC_nurserystate(L, state) && getage(t) == G_NEW &&
-      !(__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) &&
-      t->asize < LUA_ARRAY_CARD_MIN && !luaH_integerarray(t);
-}
-
-l_sinline Table *localtable (lua_State *L, int idx, uint64_t *state) {
-  const TValue *v = index2addr(L, idx);
-  Table *t;
-  if (!ttistable(v) || isLua(L->ci)) return NULL;
-  t = hvalue(v);
-  if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L))
-    return NULL;
-  *state = luaC_tablestate(t);
-  if (luaC_tasktablestate(t, *state))
-    return (__atomic_load_n(&t->sequence, __ATOMIC_RELAXED) & 1) ? NULL : t;
-  if (newhosttable(L, t, *state)) {
-    *state = 0;
-    return t;
-  }
-  return NULL;
-}
-
 static __attribute__((noinline)) int rawgetilocked (
     lua_State *L, int idx, lua_Integer n) {
   LuaNativeRoot indexed;
@@ -1925,7 +1860,7 @@ LUA_API void lua_settable (lua_State *L, int idx) {
 }
 
 
-LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
+void luaA_setfield (lua_State *L, int idx, const char *k) {
   LuaNativeRoot indexed;
   if (!ispseudo(idx) &&
       constructionstack(L, 1) &&

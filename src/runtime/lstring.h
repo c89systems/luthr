@@ -106,6 +106,25 @@ LUAI_FUNC TString *luaS_trycapture (lua_State *L, const char *str, size_t len);
 LUAI_FUNC TString *luaS_trylongstr (lua_State *L, const char *str, size_t len,
                                     int *fresh);
 LUAI_FUNC void luaS_recyclelongstr (lua_State *L, TString *string);
+
+/* A set may contain results from either string constructor. The tag lets
+** a C-string lookup use strcmp without accepting a cached binary prefix. */
+enum { LUA_CACHE_BINARY = 1 };
+_Static_assert(_Alignof(TString) > LUA_CACHE_BINARY, "string cache tag alignment");
+
+/* A stack claim outside marking protects a current weak entry until the
+** store. Check the full name in case the C buffer has been reused. */
+l_sinline TString *luaS_cachedfield (lua_State *L, const char *k) {
+  const LuaStringCache *cache = L->strcache;
+  if (cache != NULL && cache->epoch == G(L)->strcache_epoch) {
+    uintptr_t entry = cache->entries[point2uint(k) % STRCACHE_N][0];
+    TString *name = cast(TString *, entry);
+    if (entry && !(entry & LUA_CACHE_BINARY) && strisinterned(name) &&
+        strcmp(k, getshrstr(name)) == 0) return name;
+  }
+  return NULL;
+}
+
 LUAI_FUNC TString *luaS_borrowcstring (lua_State *L, const char *str);
 LUAI_FUNC TString *luaS_borrowfield (lua_State *L, const char *k);
 LUAI_FUNC TString *luaS_new (lua_State *L, const char *str);

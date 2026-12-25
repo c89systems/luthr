@@ -631,11 +631,6 @@ TString *luaS_newlstr (lua_State *L, const char *str, size_t l) {
 }
 
 
-/* A set may contain results from either string constructor. The tag lets
-** a C-string lookup use strcmp without accepting a cached binary prefix. */
-enum { CACHE_BINARY = 1 };
-_Static_assert(_Alignof(TString) > CACHE_BINARY, "string cache tag alignment");
-
 /* Sample the bytes to match short results from different source buffers.
 ** The lookup always checks the complete length and contents. */
 l_sinline unsigned shortstringset (const char *str, size_t len) {
@@ -700,7 +695,7 @@ l_sinline TString *cachedbytes (const uintptr_t *row, const char *str,
   int j;
   lua_assert(len <= LUAI_MAXSHORTLEN);
   for (j = 0; j < STRCACHE_M; j++) {
-    TString *ts = cast(TString *, row[j] & ~cast(uintptr_t, CACHE_BINARY));
+    TString *ts = cast(TString *, row[j] & ~cast(uintptr_t, LUA_CACHE_BINARY));
     if (ts != NULL && cast_uint(ts->shrlen) == len &&
         luaS_samebytes(getshrstr(ts), str, len))
       return ts;
@@ -950,8 +945,8 @@ l_sinline TString *cachedname (const uintptr_t *row, const char *str,
   int j;
   for (j = 0; j < STRCACHE_M; j++) {
     uintptr_t entry = row[j];
-    TString *ts = cast(TString *, entry & ~cast(uintptr_t, CACHE_BINARY));
-    if (ts != NULL && !(entry & CACHE_BINARY) &&
+    TString *ts = cast(TString *, entry & ~cast(uintptr_t, LUA_CACHE_BINARY));
+    if (ts != NULL && !(entry & LUA_CACHE_BINARY) &&
         (limit == 0 || tsslen(ts) <= limit) && strcmp(str, getstr(ts)) == 0)
       return ts;
   }

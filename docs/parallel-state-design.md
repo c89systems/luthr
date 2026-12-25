@@ -15,7 +15,7 @@ The SDK entry points in `src/` connect the host to the Lua core.
 | Operation | Entry points in `src/` | Implementation in `src/runtime/` |
 | --- | --- | --- |
 | Start the interpreter or compile a chunk | `lua_tasks.c` for CLI task groups | `lua.c`, `luac.c`, `lparser.c`, `lcode.c`, `ldump.c` |
-| Call Lua from a host | `lua_runtime.c`, `policy.c` | `lapi.c`, `ldo.c`, `lpolicy.c`, `lgate.c` |
+| Call Lua from a host | `lua_runtime.c`, `policy.c` | `lapi.c`, `lapifield.c`, `ldo.c`, `lpolicy.c`, `lgate.c` |
 | [Schedule tasks and callbacks](#scheduling-and-native-execution) | `tasks.c`, `cpu_capacity.c` | `lcorolib.c`, `lscheduler.c`, `ltask.c`, `lcallback.c`, `lcontext.c` |
 | [Share values](#ownership) | | `laccess.c`, `lsharing.c`, `ltableaccess.c`, `ltablestorage.c`, `lregistry.c` |
 | [Allocate and collect](#allocation-and-garbage-collection) | | `lmem.c`, `lmempage.c`, `lworld.c`, `lcollector.c`, `lpacer.c`, `lsweep.c` |
@@ -971,6 +971,15 @@ alone.
 one storage ticket for both the cache and the intern table. Each checks
 the current contents of the C buffer. An embedded zero ends a field name
 even if the cache holds a longer binary key with the same prefix.
+
+Outside marking, the preferred native carrier can complete a private
+`lua_setfield` with just a stack claim. The table must have no metatable.
+The first entry in the address row must be current and hold an interned
+C string matching the whole name. The claim protects the weak entry
+through the store and stack pop. A miss or a store that needs more work
+releases the claim with the value still on the stack, then follows the
+usual storage and managed API paths.
+
 For a length-delimited `lua_pushlstring`, a stack claim
 alone can serve a cache hit. On a miss outside marking, the caller can
 upgrade to a storage ticket. If the host's last recorded read
@@ -995,11 +1004,11 @@ revives a matching dead string before releasing the bucket. A push roots
 the result on the stack before releasing the ticket. A private field
 write keeps the ticket through the store and accepts only an interned
 name. A C `__index` callback can pass its key back to `lua_setfield`.
-Before probing the cache, the runtime checks whether the second stack
-slot still holds a short string with that exact byte address and no
-embedded zero. If so, the frame already roots the complete name.
-Otherwise the normal C string lookup uses the bytes up to the first
-zero. If the lookup or private store fails, the ordinary API path
+Before probing the cache under a storage ticket, the runtime checks
+whether the second stack slot still holds a short string with that exact
+byte address and no embedded zero. If so, the frame already roots the
+complete name. Otherwise the normal C string lookup uses the bytes up
+to the first zero. If the lookup or private store fails, the ordinary API path
 resolves the name and performs any required metamethod call.
 
 Each string shard holds its bucket count alongside the current index

@@ -2304,6 +2304,55 @@ static int create_native_array(lua_State *L) {
   return 1;
 }
 
+static int populate_cached_fields(lua_State *L) {
+  char key[] = "before";
+  static const char first[] = "first";
+  lua_createtable(L, 0, 8);
+  lua_pushinteger(L, 10);
+  lua_setfield(L, 2, key);
+  lua_pushvalue(L, 1);
+  lua_setfield(L, 2, key);
+  /* Reusing an address must not reuse the previous field name. */
+  memcpy(key, "after", sizeof("after"));
+  lua_pushinteger(L, 12);
+  lua_setfield(L, -2, key);
+  lua_pushlstring(L, "after\0suffix", sizeof("after\0suffix") - 1);
+  lua_pushinteger(L, 13);
+  lua_settable(L, 2);
+  lua_pushinteger(L, 14);
+  lua_setfield(L, 2, "after\0suffix");
+  require(lua_gettop(L) == 2);
+
+  /* A warmed name cannot bypass a new receiver's __newindex. */
+  lua_createtable(L, 0, 1);
+  lua_createtable(L, 0, 1);
+  lua_createtable(L, 0, 1);
+  lua_pushvalue(L, 3);
+  lua_setfield(L, -2, "__newindex");
+  lua_setmetatable(L, 4);
+  lua_pushstring(L, first);
+  lua_pop(L, 1);
+  lua_pushinteger(L, 15);
+  lua_setfield(L, 4, first);
+  require(lua_gettop(L) == 4);
+  return 3;
+}
+
+static void cached_fields(struct fixture *f) {
+  init(f, 1);
+  lua_pushcfunction(f->main, populate_cached_fields);
+  lua_setglobal(f->main, "populate");
+  submit(f, 0,
+         "local input = {}; local row, target, proxy = populate(input); "
+         "collectgarbage(); "
+         "assert(row.before == input and row.after == 14); "
+         "assert(row['after\\0suffix'] == 13); "
+         "assert(rawget(proxy, 'first') == nil); return target.first",
+         0);
+  require(collect(f, 0, LUA_OK) == 15);
+  finish(f);
+}
+
 static int edit_native_fields(lua_State *L) {
   static const char first[] = "first";
   static const char second[] = "second";
@@ -5529,6 +5578,8 @@ int main(int argc, char **argv) {
              strcmp(argv[1], "native_userdata_finalizer_removed") == 0)
     edit_userdata_finalizer(
         f, strcmp(argv[1], "native_userdata_finalizer_added") == 0);
+  else if (strcmp(argv[1], "native_cached_fields") == 0)
+    cached_fields(f);
   else if (strcmp(argv[1], "native_named_fields_without_slot") == 0)
     native_operation_without_slot(
         f, edit_native_fields,
