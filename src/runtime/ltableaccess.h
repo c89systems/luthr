@@ -547,6 +547,15 @@ l_sinline int luaH_mainrefs (global_State *g) {
                           __ATOMIC_SEQ_CST) & mask) == mask;
 }
 
+/* Reserve just the writer bit. Before touching any cells the claimant
+** must check for conflicting owners and validate its layout. */
+l_sinline int luaH_tryclosepart (LuaHashPart *part) {
+  unsigned gate = __atomic_load_n(&part->gate, __ATOMIC_RELAXED);
+  return !(gate & LUA_HASH_WRITING) &&
+    __atomic_compare_exchange_n(&part->gate, &gate, gate | LUA_HASH_WRITING,
+                                0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
 /* One grants admission, zero rejects the layout, and minus one means busy. */
 LUAI_FUNC int luaH_claimpart (lua_State *, Table *, LuaHashPart *, uint64_t);
 LUAI_FUNC void luaH_releasepart (lua_State *, Table *, LuaHashPart *);

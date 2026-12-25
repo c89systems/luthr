@@ -1555,6 +1555,23 @@ static void check_registry_wakes(lua_State *L) {
   probe.first_part = NULL;
   require(lua_rawgeti(L, LUA_REGISTRYINDEX, probe.first_ref) == LUA_TNUMBER);
   require(lua_rawgeti(L, LUA_REGISTRYINDEX, probe.second_ref) == LUA_TNUMBER);
+  lua_pop(L, 2);
+
+  /* Both links must survive the competing release and layout change.
+   * Refill the same lane and check both values from a sibling stack. */
+  lua_pushinteger(probe.first, 41);
+  int a = luaL_ref(probe.first, LUA_REGISTRYINDEX);
+  lua_pushinteger(probe.first, 42);
+  int b = luaL_ref(probe.first, LUA_REGISTRYINDEX);
+  require((a == probe.first_ref && b == probe.second_ref) ||
+          (a == probe.second_ref && b == probe.first_ref));
+  require(lua_rawgeti(probe.same, LUA_REGISTRYINDEX, a) == LUA_TNUMBER);
+  require(lua_rawgeti(probe.same, LUA_REGISTRYINDEX, b) == LUA_TNUMBER);
+  require(lua_tointeger(probe.same, -2) == 41);
+  require(lua_tointeger(probe.same, -1) == 42);
+  lua_pop(probe.same, 2);
+  luaL_unref(probe.same, LUA_REGISTRYINDEX, a);
+  luaL_unref(probe.same, LUA_REGISTRYINDEX, b);
 }
 
 int main(int argc, char **argv) {

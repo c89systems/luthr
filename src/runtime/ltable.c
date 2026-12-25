@@ -4715,12 +4715,23 @@ l_sinline void freereference (lua_State *L, Table *table, LuaHashPart *part,
   part->reffree = slot.rank;
 }
 
-static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
-                              LuaPartNotice *notice) {
-  uint64_t layout;
-  if (!luaH_sharedwriteallowed(L, table)) return 0;
-  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  return !(layout & 1) && luaH_tryclaimpart(L, table, part, layout, notice);
+/* The directory is fixed and no array location has been borrowed yet.
+** Both kinds of reservation can check the current layout after closing
+** admission, before reading the free list or resolving a block. */
+l_sinline int referenceallowed (lua_State *L, Table *table) {
+  return luaA_lockowner(&table->access) == NULL &&
+         luaH_sharedwriteallowed(L, table) &&
+         !(__atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) & 1);
+}
+
+l_sinline int tryreferencepart (lua_State *L, Table *table,
+                                LuaHashDirectory *dir, LuaHashPart *part,
+                                LuaPartNotice *notice) {
+  if (!luaH_tryclosepart(part)) return 0;
+  if ((part != luaH_part(dir, LUA_MAIN_REFS) || !luaH_mainrefs(G(L))) &&
+      referenceallowed(L, table)) return 1;
+  luaH_openpart(table, part, notice);
+  return 0;
 }
 
 /* The storage ticket retains the directory and its blocks. A reference
@@ -4765,9 +4776,7 @@ int luaH_readref (lua_State *L, lua_Integer key, TValue *value) {
 l_sinline int mainreference (lua_State *L, Table *table, LuaHashPart *part) {
   lua_assert(luaH_mainrefs(G(L)));
   return !(__atomic_load_n(&part->gate, __ATOMIC_SEQ_CST) & LUA_HASH_WRITING) &&
-         luaA_lockowner(&table->access) == NULL &&
-         luaH_sharedwriteallowed(L, table) &&
-         !(__atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE) & 1);
+         referenceallowed(L, table);
 }
 
 int luaH_tryref (lua_State *L, Table *table, const TValue *value,
@@ -4794,7 +4803,7 @@ int luaH_tryref (lua_State *L, Table *table, const TValue *value,
                      LUA_GATE_OFFER_MASK) >> LUA_GATE_OFFER_SHIFT);
   lane = offer != 0 ? 1 + (offer - 1) % (LUA_HASH_PARTS - 1) : referencelane(L);
   part = luaH_part(dir, lane);
-  if (!tryreferencepart(L, table, part, notice)) return 0;
+  if (!tryreferencepart(L, table, dir, part, notice)) return 0;
   result = assignreference(L, table, part, lane, value, NULL, NULL);
   luaH_openpart(table, part, notice);
   return result > 0 ? result : 0;
@@ -4817,7 +4826,7 @@ int luaH_tryunref (lua_State *L, Table *table, int ref, LuaPartNotice *notice) {
     }
     return 1;
   }
-  if (!tryreferencepart(L, table, part, notice)) return 0;
+  if (!tryreferencepart(L, table, dir, part, notice)) return 0;
   if (rank <= part->refend)
     freereference(L, table, part, referenceslot(part, rank, ref));
   luaH_openpart(table, part, notice);

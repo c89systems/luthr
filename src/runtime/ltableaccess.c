@@ -49,8 +49,11 @@ static int active (global_State *g, Table *table, LuaTableWriter *writer) {
 enum { WAKE_PART = 1, WAKE_LAYOUT = 2 };
 
 void luaH_openpart (Table *table, LuaHashPart *part, LuaPartNotice *notice) {
-  unsigned previous = __atomic_fetch_and(&part->gate,
-    ~cast_uint(LUA_HASH_WRITING), __ATOMIC_SEQ_CST);
+  /* Only the owner can clear the low bit. Subtract it in one operation
+  ** while preserving a concurrent waiter's registration. */
+  _Static_assert(LUA_HASH_WRITING == 1, "partition writer owns the low bit");
+  unsigned previous = __atomic_fetch_sub(&part->gate, LUA_HASH_WRITING,
+                                          __ATOMIC_SEQ_CST);
   lua_assert(previous & LUA_HASH_WRITING);
   notice->part = part;
   notice->flags = ((previous & LUA_HASH_WAITING) ? WAKE_PART : 0) |
@@ -94,11 +97,7 @@ l_sinline int validpart (lua_State *L, Table *table, LuaHashPart *part,
 
 int luaH_tryclaimpart (lua_State *L, Table *table, LuaHashPart *part,
                         uint64_t layout, LuaPartNotice *notice) {
-  unsigned gate = __atomic_load_n(&part->gate, __ATOMIC_RELAXED);
-  if ((gate & LUA_HASH_WRITING) ||
-      !__atomic_compare_exchange_n(&part->gate, &gate,
-          gate | LUA_HASH_WRITING, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-    return 0;
+  if (!luaH_tryclosepart(part)) return 0;
   if (validpart(L, table, part, layout)) return 1;
   luaH_openpart(table, part, notice);
   return 0;
@@ -110,11 +109,7 @@ int luaH_claimpart (lua_State *L, Table *table, LuaHashPart *part,
   /* A partition writer never allocates or reaches a safepoint. A short
   ** retry can finish the write before it needs to publish roots and park. */
   for (spins = 0;; ++spins) {
-    unsigned gate = __atomic_load_n(&part->gate, __ATOMIC_RELAXED);
-    if (!(gate & LUA_HASH_WRITING) &&
-        __atomic_compare_exchange_n(&part->gate, &gate,
-          gate | LUA_HASH_WRITING, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-      break;
+    if (luaH_tryclosepart(part)) break;
     if (spins == 32 || luaW_stopped(&G(L)->world)) return -1;
     lua_spinpause();
   }

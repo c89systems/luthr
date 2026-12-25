@@ -156,8 +156,12 @@ for an earlier claim to finish. A collector can defer that scan.
 The bounded writer retains the storage ticket through the value update,
 partition version changes and GC barriers. It releases the ticket before
 any wake, allocation or retry. A sibling returning a reference uses the
-partition gate. The reservation belongs to the Lua stack, so a different
-host thread can take it on the next call.
+partition gate. The registry directory stays fixed, so either reservation
+can validate the current layout before reading the free list or locating
+an array block. A partition writer clears its writer bit by subtracting
+one, preserving any waiter bit and observing it in the same atomic
+operation. The reservation belongs to the Lua stack, so a different host
+thread can take it on the next call.
 
 A coroutine is outside the task nursery and has no sharing word, so
 storing a thread reference skips the promotion checks. The partition
