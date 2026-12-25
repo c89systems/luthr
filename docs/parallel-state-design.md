@@ -983,18 +983,18 @@ A hit fills the new row. Long strings and strings with embedded zeros cannot bec
 candidates. Changing the contents of a fixed buffer leaves the candidate
 alone.
 
-`lua_pushstring` and `lua_setfield` on an eligible private table can use
-one storage ticket for both the cache and the intern table. Each checks
-the current contents of the C buffer. An embedded zero ends a field name
+Outside marking, the preferred native carrier can use a stack claim to
+check the first entry in a C string's address row. The entry must be
+current and match the whole C string. An embedded zero ends the input
 even if the cache holds a longer binary key with the same prefix.
 
-Outside marking, the preferred native carrier can complete a private
-`lua_setfield` with just a stack claim. The table must have no metatable.
-The first entry in the address row must be current and hold an interned
-C string matching the whole name. The claim protects the weak entry
-through the store and stack pop. A miss or a store that needs more work
-releases the claim with the value still on the stack, then follows the
-usual storage and managed API paths.
+`lua_pushstring` can root a matching short or long string on the stack
+before releasing the claim if its length is within the native work
+limit. A private `lua_setfield` needs an interned name and a table
+without a metatable. Its claim covers the store and stack pop.
+On a miss, both operations release the claim with the stack unchanged.
+They can then use one storage ticket for the cache and intern table
+before falling back to the managed API.
 
 For a length-delimited `lua_pushlstring`, a stack claim
 alone can serve a cache hit. On a miss outside marking, the caller can

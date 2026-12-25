@@ -2305,9 +2305,41 @@ static int create_native_array(lua_State *L) {
   return 1;
 }
 
+static void check_cached_strings(lua_State *L) {
+  char text[LUA_NATIVE_WORK_SLICE + 2];
+  const size_t lengths[] = {0, 1, 16, LUA_NATIVE_WORK_SLICE, sizeof(text) - 1};
+  int top = lua_gettop(L);
+  for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+    size_t len = lengths[i];
+    memset(text, 'x', len);
+    text[len] = '\0';
+    lua_pushstring(L, text);
+    lua_pop(L, 1);
+    require(strcmp(lua_pushstring(L, text), text) == 0);
+    /* A hit must root the whole value even if the buffer changes and
+       the next collection expires the weak cache. */
+    if (len) {
+      text[len - 1] = 'y';
+      require(strcmp(lua_pushstring(L, text), text) == 0);
+      lua_pop(L, 1);
+      text[len - 1] = 'x';
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_rawlen(L, -1) == len && strcmp(lua_tostring(L, -1), text) == 0);
+    lua_pop(L, 1);
+  }
+  lua_pushlstring(L, "a\0b", 3);
+  require(strcmp(lua_pushstring(L, "a\0b"), "a") == 0);
+  require(lua_rawlen(L, -1) == 1 && lua_rawlen(L, -2) == 3);
+  require(lua_pushstring(L, NULL) == NULL && lua_isnil(L, -1));
+  lua_pop(L, 3);
+  require(lua_gettop(L) == top);
+}
+
 static int populate_cached_fields(lua_State *L) {
   char key[] = "before";
   static const char first[] = "first";
+  check_cached_strings(L);
   lua_createtable(L, 0, 8);
   lua_pushinteger(L, 10);
   lua_setfield(L, 2, key);

@@ -5,7 +5,8 @@
 #include "lapiowned.h"
 #include "lfunc.h"
 
-/* Field writes that require a storage ticket or full API access. */
+/* Cache misses and operations that require storage or full API access. */
+LUAI_FUNC const char *luaA_pushstring (lua_State *L, const char *s);
 LUAI_FUNC void luaA_setfield (lua_State *L, int idx, const char *k);
 
 /* test for pseudo index */

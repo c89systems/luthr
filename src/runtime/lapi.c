@@ -1126,7 +1126,7 @@ LUA_API const char *lua_pushexternalstring (lua_State *L,
 }
 
 
-LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
+const char *luaA_pushstring (lua_State *L, const char *s) {
   /* One ticket covers the weak cache and a possible intern-table probe.
   ** Root a hit before releasing it, including a string revived in sweep. */
   if (s != NULL && luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
