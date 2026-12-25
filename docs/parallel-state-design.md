@@ -464,6 +464,14 @@ the closure's instructions to the poll budget. A pending stop, active
 hook, policy, or insufficient budget sends the call through ordinary
 admission. The C function still executes normally.
 
+A native provider can also reenter a compiled Lua callback through
+`lua_call` or `lua_pcall` without a continuation or message handler.
+The bounded part runs under a stack claim and cannot throw. If a guard
+fails, the VM installs the frame at the first unfinished instruction.
+For a protected call it establishes recovery back to the original C
+caller before running that instruction. Earlier writes to captured
+variables happen exactly once.
+
 The native entry protocol preserves stack bounds and protected error handling.
 Registered foreign calls enter through their own callback scope. Revocation
 closes admission, and entered calls retain their context until they unwind.
@@ -722,6 +730,19 @@ For userdata, the API checks the combined header and payload size before
 claiming a slot. The bounded path accepts zero or one user value. Both
 paths initialize every user value to nil. With no user values, the payload
 starts where the larger header would store its sequence counter.
+
+A task can retain a coroutine in a private userdata's single user value
+through its root directory. A full nursery scan retains that reference
+and the metatable until the finalizer has run. Other collectable user
+values or a full directory cause the task to publish the cohort.
+
+When a task holds finalizers and pushes a long string immediately after
+a shared Lua closure, a managed refill can allocate the string directly
+on the shared heap. Saving that argument in a shared capture then leaves
+the task's native resources eligible for local collection. A weak cache
+can return the same immutable bytes until the next sweep. Only a fresh
+argument consumed without any surviving reference by a bounded callback
+can provide writable storage for another string.
 
 A stack with a pending allocation or table retirement batch joins a
 publisher list. The stack gate serializes producers on that stack.

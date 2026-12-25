@@ -258,7 +258,7 @@ typedef struct LuaStringCache {
   LuaMatchCache matches[LUA_MATCH_CACHE_SIZE];
 #endif
   uint64_t native_string_epoch;
-  TString *native_string;  /* weak shared string whose last reference was consumed */
+  TString *native_string;  /* weak shared result, writable only with LSTR_RECYCLE */
   TString *recent;  /* short C string from a new address row, weak under epoch */
   unsigned registry_mask;
 } LuaStringCache;

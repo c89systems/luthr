@@ -428,8 +428,13 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
     if (cache != NULL && cache->native_string_epoch == G(L)->strcache_epoch) {
       ts = cache->native_string;
       if (ts != NULL && ts->u.lnglen == len) {
-        cache->native_string = NULL;
-        return copyrecycled(ts, str, len, fresh);
+        if (__atomic_load_n(&ts->extra, __ATOMIC_RELAXED) & LSTR_RECYCLE) {
+          cache->native_string = NULL;
+          return copyrecycled(ts, str, len, fresh);
+        }
+        /* An immutable hit may still be reachable through a Lua capture.
+        ** Never grant the caller a fresh-string observation for it. */
+        if (memcmp(getlngstr(ts), str, len) == 0) return ts;
       }
     }
   }
@@ -450,6 +455,7 @@ void luaS_recyclelongstr (lua_State *L, TString *ts) {
     __atomic_store_n(&ts->extra, flags | LSTR_RECYCLE, __ATOMIC_RELAXED);
   }
   else if (L->strcache != NULL) {
+    __atomic_store_n(&ts->extra, flags | LSTR_RECYCLE, __ATOMIC_RELAXED);
     L->strcache->native_string = ts;
     L->strcache->native_string_epoch = G(L)->strcache_epoch;
   }

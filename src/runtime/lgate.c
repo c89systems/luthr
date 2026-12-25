@@ -952,7 +952,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
       preparecall(L, context);
       return 0;
     }
-    if (status == NULL && context->compiled_reentry) {
+    if (context->compiled_reentry) {
       unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
       unsigned entry = 0;
 #if LUA_CARRIER_STORAGE
@@ -975,7 +975,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
           entry = previous == LUA_NATIVE_FRESH_STRING ? 1 | LUA_NATIVE_FRESH_STRING : 1;
       }
       bounded = entry != 0;
-      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry))
+      if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry, status))
         return 1;
 #if LUA_CARRIER_STORAGE
       if (entry & LUA_CALL_NATIVE_STORAGE) {
@@ -988,6 +988,10 @@ luaAT_entry(l_noipa, int, luaX_callenter,
       }
 #endif
       context->compiled_reentry = 0;
+      if (bounded && status != NULL) {
+        luaX_leavebounded(L);
+        bounded = 0;
+      }
     }
     /* A protected trampoline can itself have set the scalar reentry hint. */
     if (status != NULL && (execution == NULL ||
@@ -1017,7 +1021,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
 #endif
   completed = enterothercall(L, context, nargs, nresults, bounded);
 #if !defined(__x86_64__) && !defined(HARDSTACKTESTS)
-  if (!completed && status == NULL && context->api_region == NULL &&
+  if (!completed && context->api_region == NULL &&
       !isLua(L->ci))
     warmcallback(L, nargs, context);
 #endif

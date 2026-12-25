@@ -1041,7 +1041,20 @@ static __attribute__((noinline)) const char *pushlstringlocked (
     lua_State *L, const char *s, size_t len, int replacebuffer) {
   TString *ts;
   lua_lock(L);
-  ts = luaS_cachelstr(L, s, len);
+  /* A shared Lua callback can retain its argument in a capture. On a
+  ** refill, allocate that string outside a nursery holding finalizers so
+  ** its publication need not transfer the native resources as well. */
+  if (len > LUAI_MAXSHORTLEN && len <= LUA_ALLOC_MAX - sizestrreg(0) &&
+      !replacebuffer && L->task_finalizable && L->top.p > L->ci->func.p + 1 &&
+      ttisLclosure(s2v(L->top.p - 1)) &&
+      !luaA_local(L, gcvalue(s2v(L->top.p - 1)))) {
+    ts = luaS_newlstr(L, s, len);
+    if (L->strcache != NULL) {
+      L->strcache->native_string = ts;
+      L->strcache->native_string_epoch = G(L)->strcache_epoch;
+    }
+  }
+  else ts = luaS_cachelstr(L, s, len);
   setsvalue2s(L, L->top.p - replacebuffer, ts);
   if (!replacebuffer) api_incr_top(L);
   luaC_checkGC(L);
@@ -2134,8 +2147,11 @@ LUA_API int lua_setiuservalue (lua_State *L, int idx, int n) {
   api_checkpop(L, 1);
   o = luaA_indexvalue(L, idx, &indexed);
   api_check(L, ttisfulluserdata(o), "full userdata expected");
+  /* A coroutine already has shared lifetime. The task root directory can
+  ** retain it without publishing the userdata or its finalizer. */
   if (cast_uint(n) - 1u < cast_uint(uvalue(o)->nuvalue) &&
-      luaC_taskuserdata(gcvalue(o)) && iscollectable(s2v(L->top.p - 1)))
+      luaC_taskuserdata(gcvalue(o)) && iscollectable(s2v(L->top.p - 1)) &&
+      !ttisthread(s2v(L->top.p - 1)))
     luaC_sealtask(L);
   luaA_begin(L, gcvalue(o), &scope);
   if (!(cast_uint(n) - 1u < cast_uint(uvalue(o)->nuvalue)))

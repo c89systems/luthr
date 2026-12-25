@@ -144,6 +144,7 @@ target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaM_allocscheduler)
 foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters broadcast_fairness stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
     native native_reentry native_callback_incremental native_callback_generational
+    callback_owner_incremental callback_owner_generational native_protected_capture_without_slot
     native_coroutine_progress shutdown shutdown_parked yield native_yield_arguments warning_fragments saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
     native_accounting_count native_accounting_arm
     native_burst_parking native_burst_poll native_burst_single native_lease_expiry native_lease_inactive native_lease_full native_lease_yield

@@ -787,6 +787,10 @@ int luaC_taskedge (lua_State *L, GCObject *owner, GCObject *value) {
     if (luaC_trytaskedge(L, table, state, value)) return 1;
     luaC_sealtask(L);
   }
+  else if (value->tt == LUA_VTHREAD && luaC_taskuserdata(owner)) {
+    if (tryretaintaskroot(L, value, 0)) return 1;
+    luaC_sealtask(L);
+  }
   else if (luaC_taskobject(value)) luaC_sealtask(L);
   return 0;
 }
@@ -940,6 +944,18 @@ l_sinline int marktaskslot (LuaAllocPage *page, unsigned slot,
   return 1;
 }
 
+/* A private userdata has at most one user value. Only thread references
+** and shared metatables can be collectable edges while it remains private.
+** Keep both roots through the finalizer's last opportunity to read them. */
+static void visituserdata (lua_State *L, Udata *userdata, GCObject **gray,
+                           NurseryScan scan) {
+  if (scan < NURSERY_TASK_FULL) return;
+  if (userdata->metatable != NULL)
+    visitnursery(L, obj2gco(userdata->metatable), gray, scan);
+  if (userdata->nuvalue && ttisthread(&userdata->uv[0].uv))
+    visitnursery(L, gcvalue(&userdata->uv[0].uv), gray, scan);
+}
+
 l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
                             NurseryScan scan) {
   if (object->tt == LUA_VTABLE) {
@@ -975,8 +991,7 @@ l_sinline int marknursery (lua_State *L, GCObject *object, GCObject **gray,
     if (!(flags & TASK_UDATA_LIVE)) {
       __atomic_store_n(&userdata->task_flags, flags | TASK_UDATA_LIVE,
                        __ATOMIC_RELAXED);
-      if (scan >= NURSERY_TASK_FULL && userdata->metatable != NULL)
-        visitnursery(L, obj2gco(userdata->metatable), gray, scan);
+      visituserdata(L, userdata, gray, scan);
     }
   }
   else {
@@ -1370,8 +1385,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
         if (!tofinalize(o)) goto detach;
         *finalizers = o;
         finalizers = &userdata->gclist;
-        if (scan >= NURSERY_TASK_FULL && userdata->metatable != NULL)
-          visitnursery(L, obj2gco(userdata->metatable), &gray, scan);
+        visituserdata(L, userdata, &gray, scan);
         lua_assert(gray == NULL);
         /* Finalizer retention lasts until the next nursery scan. Treat it
         ** as young so dead objects cannot accumulate among old survivors. */

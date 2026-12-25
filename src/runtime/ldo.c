@@ -2046,8 +2046,17 @@ l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
   else luaX_leavebounded(L);
 }
 
+static TStatus pcallfrom (lua_State *L, CallInfo *caller, Pfunc func,
+                         void *u, ptrdiff_t old_top, ptrdiff_t ef);
+
+static void continuecompiled (lua_State *L, void *ud) {
+  UNUSED(ud);
+  if (luaV_execute(L, L->ci)) luaD_throw(L, LUA_YIELD);
+}
+
 static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
-    StkId func, StkId top, const Instruction *at, int wanted, unsigned storage) {
+    StkId func, StkId top, const Instruction *at, int wanted, unsigned storage,
+    TStatus *status) {
   CallInfo *ci;
   L->nCcalls += nyci;
   ci = luaD_initframe(L, L->ci->next, func, cast_uint(wanted + 1), top);
@@ -2055,7 +2064,12 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
   luaD_initluaframe(ci, at);
   leavecompiledstack(L, storage);
   lua_lock(L);
-  if (luaV_execute(L, L->ci)) luaD_throw(L, LUA_YIELD);
+  /* The bounded prefix cannot throw. Protect the remaining instructions
+  ** from the original caller, without replaying capture assignments. */
+  if (status != NULL)
+    *status = pcallfrom(L, L->ci->previous, continuecompiled, NULL,
+                        savestack(L, L->ci->func.p), 0);
+  else continuecompiled(L, NULL);
   L->nCcalls -= nyci;
   adjustresults(L, wanted);
   lua_unlock(L);
@@ -2065,8 +2079,9 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
 ** On a guard exit, publish a regular Lua frame before releasing the claim.
 ** Its written registers and capture assignments remain visible on reentry. */
 luaAT_entry(, int, luaD_trycompiledstack,
-            (lua_State *L, NativeStackContext *context, int nargs, int wanted, unsigned entry),
-            (L, context, nargs, wanted, entry)) {
+            (lua_State *L, NativeStackContext *context, int nargs, int wanted,
+             unsigned entry, TStatus *status),
+            (L, context, nargs, wanted, entry, status)) {
   CallInfo *ci = L->ci;
   StkId func, base, top;
   LClosure *closure;
@@ -2175,7 +2190,7 @@ luaAT_entry(, int, luaD_trycompiledstack,
     return 1;
   }
   luaJ_initsideexit(p, site, base, cast_uint(at - p->code));
-  resumecompiledstack(L, func, top, at, wanted, storage);
+  resumecompiledstack(L, func, top, at, wanted, storage, status);
   return 1;
 }
 #endif
@@ -3299,10 +3314,9 @@ FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *conte
 #endif
 
 /* Restore the caller's frame and stack on an error. */
-TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
-                                  ptrdiff_t ef) {
+static TStatus pcallfrom (lua_State *L, CallInfo *old_ci, Pfunc func,
+                         void *u, ptrdiff_t old_top, ptrdiff_t ef) {
   TStatus status;
-  CallInfo *old_ci = L->ci;
   lu_byte old_allowhooks = L->allowhook;
   ptrdiff_t old_errfunc = L->errfunc;
   L->errfunc = ef;
@@ -3311,6 +3325,11 @@ TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
     status = recovercall(L, old_ci, old_allowhooks, old_top, status);
   L->errfunc = old_errfunc;
   return status;
+}
+
+TStatus luaD_pcall (lua_State *L, Pfunc func, void *u, ptrdiff_t old_top,
+                    ptrdiff_t ef) {
+  return pcallfrom(L, L->ci, func, u, old_top, ef);
 }
 
 

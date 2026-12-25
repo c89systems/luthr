@@ -2370,6 +2370,52 @@ static int finalize_task_userdata(lua_State *L) {
   return 0;
 }
 
+static int finalize_callback_owner(lua_State *L) {
+  require(lua_getiuservalue(L, 1, 1) == LUA_TTHREAD);
+  require(lua_tothread(L, -1) == L);
+  return finalize(L);
+}
+
+static int deliver_chunks(lua_State *L) {
+  char chunk[96] = {0};
+  lua_pushvalue(L, 1);
+  int callback = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_newuserdatauv(L, 1, 1);
+  luaL_setmetatable(L, task_userdata_metatable);
+  lua_pushthread(L);
+  require(lua_setiuservalue(L, -2, 1));
+  for (int i = 1; i <= 512; i++) {
+    chunk[95] = i <= 256 ? 'a' : 'b';
+    lua_rawgeti(L, LUA_REGISTRYINDEX, callback);
+    lua_pushlstring(L, chunk, sizeof(chunk));
+    require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  }
+  luaL_unref(L, LUA_REGISTRYINDEX, callback);
+  return 0;
+}
+
+static void callback_owner(struct fixture *f, int generational) {
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  require(luaL_newmetatable(f->main, task_userdata_metatable));
+  lua_pushcfunction(f->main, finalize_callback_owner);
+  lua_setfield(f->main, -2, "__gc");
+  lua_pop(f->main, 1);
+  lua_pushcfunction(f->main, deliver_chunks);
+  lua_setglobal(f->main, "deliver_chunks");
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  submit(f, 0, "local first, bytes = nil, 0; "
+               "deliver_chunks(function(s) bytes=bytes+#s; "
+               "if first==nil then first=s end end); "
+               "assert(first==string.rep(string.char(0),95)..'a'); "
+               "return bytes", 0);
+  require(collect(f, 0, LUA_OK) == 512 * 96);
+  require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
+  finish(f);
+}
+
 static int allocate_userdata_without_managed_slot(lua_State *L) {
   unsigned char *first = lua_newuserdatauv(L, 1024, 0);
   first[0] = 23;
@@ -2409,6 +2455,27 @@ static int call_without_managed_slot(lua_State *L) {
   require(lua_tointeger(L, -1) == 51);
   native_operation_done();
   return 1;
+}
+
+static int protected_capture_without_slot(lua_State *L) {
+  for (int i = 1; i <= 132; i++) {
+    if (i == 132) blocked_leaf(L);
+    lua_pushvalue(L, 1);
+    if (i == 130) {
+      /* A guard exits after the first capture write. The interpreter
+       * must neither repeat that write nor unwind past the pcall. */
+      lua_pushvalue(L, 2);
+      require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
+      require(lua_gettop(L) == 4 && lua_rawequal(L, -1, 3));
+    } else {
+      lua_pushliteral(L, "x");
+      require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+      require(lua_tointeger(L, -1) == i - (i > 130));
+    }
+    lua_pop(L, 1);
+  }
+  native_operation_done();
+  return 0;
 }
 
 static int protected_branch_without_managed_slot(lua_State *L) {
@@ -5118,6 +5185,19 @@ int main(int argc, char **argv) {
                                   "local result=native_table_operation(add); "
                                   "return result",
                                   0);
+  else if (strcmp(argv[1], "callback_owner_incremental") == 0)
+    callback_owner(f, 0);
+  else if (strcmp(argv[1], "callback_owner_generational") == 0)
+    callback_owner(f, 1);
+  else if (strcmp(argv[1], "native_protected_capture_without_slot") == 0)
+    native_operation_without_slot(
+        f, protected_capture_without_slot,
+        "local calls,total,marker=0,0,{}; "
+        "local bad=setmetatable({}, {__len=function() error(marker,0) end}); "
+        "local function consume(s) calls=calls+1; total=total+#s; "
+        "return total end; native_table_operation(consume,bad,marker); "
+        "assert(calls==132 and total==131); return 51",
+        0);
   else if (strcmp(argv[1], "native_protected_branch_without_slot") == 0)
     native_operation_without_slot(
         f, protected_branch_without_managed_slot,
