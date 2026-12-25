@@ -2430,6 +2430,65 @@ static void warm_userdata_finalizer(struct fixture *f) {
   finish(f);
 }
 
+static void count_finalizer_warning(void *context, const char *part,
+                                    int continued) {
+  unsigned *warnings = context;
+  (void)continued;
+  if (strstr(part, "batch error")) ++*warnings;
+}
+
+static int finish_batch(lua_State *L) {
+  const unsigned char *payload = lua_touserdata(L, 1);
+  require(lua_gettop(L) == 1 && payload && *payload <= 3);
+  require(*payload == 6 - fixture->finalized++);
+  if (*payload == 2) return luaL_error(L, "batch error");
+  return 0;
+}
+
+static int start_batch(lua_State *L) {
+  const unsigned char *payload = lua_touserdata(L, 1);
+  require(lua_gettop(L) == 1 && payload && *payload >= 4);
+  require(*payload == 6 - fixture->finalized++);
+  if (*payload == 6) require(lua_checkstack(L, 1000));
+  if (*payload == 5) return luaL_error(L, "batch error");
+  if (*payload == 4) {
+    require(lua_getmetatable(L, 1));
+    lua_pushcfunction(L, finish_batch);
+    lua_setfield(L, -2, "__gc");
+  }
+  return 0;
+}
+
+static int create_batch(lua_State *L) {
+  for (unsigned i = 1; i <= 6; i++) {
+    unsigned char *payload = lua_newuserdatauv(L, 1024, 0);
+    *payload = (unsigned char)i;
+    luaL_setmetatable(L, task_userdata_metatable);
+  }
+  return 0;
+}
+
+static void finalizer_batch(struct fixture *f, int generational) {
+  unsigned warnings = 0;
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  require(luaL_newmetatable(f->main, task_userdata_metatable));
+  lua_pushcfunction(f->main, start_batch);
+  lua_setfield(f->main, -2, "__gc");
+  lua_pop(f->main, 1);
+  lua_pushcfunction(f->main, create_batch);
+  lua_setglobal(f->main, "create_batch");
+  lua_setwarnf(f->main, count_finalizer_warning, &warnings);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  submit(f, 0, "create_batch(); return 51", 0);
+  require(collect(f, 0, LUA_OK) == 51);
+  require(f->finalized == 6 && warnings == 2);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(f->finalized == 6 && warnings == 2);
+  lua_setwarnf(f->main, NULL, NULL);
+  finish(f);
+}
+
 static int finalize_task_userdata(lua_State *L) {
   const unsigned char *value = lua_touserdata(L, 1);
   unsigned count =
@@ -5251,6 +5310,9 @@ int main(int argc, char **argv) {
     require(__atomic_load_n(&task_userdata_finalized, __ATOMIC_RELAXED) == 2);
   } else if (strcmp(argv[1], "native_userdata_finalizer_warm") == 0)
     warm_userdata_finalizer(f);
+  else if (strcmp(argv[1], "native_userdata_finalizer_batch_incremental") == 0 ||
+           strcmp(argv[1], "native_userdata_finalizer_batch_generational") == 0)
+    finalizer_batch(f, strstr(argv[1], "generational") != NULL);
   else if (strcmp(argv[1], "native_userdata_finalizer_added") == 0 ||
              strcmp(argv[1], "native_userdata_finalizer_removed") == 0)
     edit_userdata_finalizer(

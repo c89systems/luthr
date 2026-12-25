@@ -2534,9 +2534,44 @@ luaAT_entry(, int, luaC_sweepobject,
 ** =======================================================
 */
 
-static void dothecall (lua_State *L, void *ud) {
-  UNUSED(ud);
-  luaD_callnoyield(L, L->top.p - 2, 0);
+static void poptaskfinalizer (lua_State *L, Udata *userdata) {
+  L->task_finalizers = userdata->gclist;
+  userdata->gclist = NULL;
+  L->task_finalizable--;
+}
+
+/* Transfer the queue root before any operation that can withdraw. */
+l_sinline void rootfinalizer (lua_State *L, LuaNativeRoot *root, GCObject *o) {
+  lua_assert(tofinalize(o));
+  setgcovalue(L, &root->value, o);
+  resetbit(o->marked, FINALIZEDBIT);
+  luaC_tracepointer(L, o);
+}
+
+/* Consecutive private light C finalizers return to the same protected
+** stack position. Recheck the method after each opaque call. A throw
+** returns to the drain with only the current item removed. */
+static void runfinalizercalls (lua_State *L, void *ud) {
+  LuaNativeRoot *root = cast(LuaNativeRoot *, ud);
+  unsigned hint = 0;
+  for (;;) {
+    GCObject *next;
+    Udata *userdata;
+    lua_CFunction method;
+    luaD_callnoyield(L, L->top.p - 2, 0);
+    if (root == NULL || (next = L->task_finalizers) == NULL ||
+        gethookmask(L) || L->policy != NULL || luaW_ownsheap(L) ||
+        !luaC_taskuserdata(next) || !luaA_local(L, next))
+      return;
+    userdata = gco2u(next);
+    method = luaH_readlightmethod(userdata, G(L)->tmname[TM_GC], &hint);
+    if (method == NULL) return;
+    poptaskfinalizer(L, userdata);
+    rootfinalizer(L, root, next);
+    setfvalue(s2v(L->top.p), method);
+    L->top.p++;
+    setobj2s(L, L->top.p++, &root->value);
+  }
 }
 
 
@@ -2576,20 +2611,18 @@ static GCObject *takefinalizer (global_State *g) {
   return NULL;
 }
 
-static void callfinalizer (lua_State *L, GCObject *o) {
+static void callfinalizer (lua_State *L, GCObject *o, int task) {
   LuaNativeRoot object, method;
   lua_assert(!G(L)->gcemergency);
   luaR_pushroot(L, &object);
-  lua_assert(tofinalize(o));
-  /* Transfer the queue root before any operation that can withdraw. */
-  setgcovalue(L, &object.value, o);
-  resetbit(o->marked, FINALIZEDBIT);
-  luaC_tracepointer(L, o);
+  rootfinalizer(L, &object, o);
   luaR_pushroot(L, &method);
   luaT_gettmbyobj(L, &object.value, TM_GC, &method);
   if (!ttisnil(&method.value)) {
     TStatus status;
     lu_byte oldah = L->allowhook;
+    int batch = task && ttislcf(&method.value) && !gethookmask(L) &&
+                L->policy == NULL;
     LuaWorldScope depth;
     /* Embedding limits also account for Lua finalizer instructions. */
     L->allowhook = (gethookmask(L) & LUTHR_LUA_RUNTIME_MASK_FINALIZERS) ? 1 : 0;
@@ -2597,7 +2630,8 @@ static void callfinalizer (lua_State *L, GCObject *o) {
     setobj2s(L, L->top.p++, &object.value);  /* ... and its argument */
     L->ci->callstatus |= CIST_FIN;  /* will run a finalizer */
     depth = luaW_suspend(L);
-    status = luaD_pcall(L, dothecall, NULL, savestack(L, L->top.p - 2), 0);
+    status = luaD_pcall(L, runfinalizercalls, batch ? &object : NULL,
+                        savestack(L, L->top.p - 2), 0);
     luaW_restore(L, depth, L->native_depth);
     L->ci->callstatus &= ~CIST_FIN;  /* not running a finalizer anymore */
     L->allowhook = oldah;  /* restore hooks */
@@ -2616,7 +2650,7 @@ static int GCTM (lua_State *L) {
   if (!luaC_hasfinalizers(g)) return 0;
   object = takefinalizer(g);
   if (object == NULL) return 0;
-  callfinalizer(L, object);
+  callfinalizer(L, object, 0);
   return 1;
 }
 
@@ -2624,11 +2658,8 @@ static void runtaskfinalizers (lua_State *L, void *argument) {
   GCObject *object;
   UNUSED(argument);
   while ((object = L->task_finalizers) != NULL) {
-    Udata *userdata = gco2u(object);
-    L->task_finalizers = userdata->gclist;
-    userdata->gclist = NULL;
-    L->task_finalizable--;
-    callfinalizer(L, object);
+    poptaskfinalizer(L, gco2u(object));
+    callfinalizer(L, object, 1);
   }
 }
 

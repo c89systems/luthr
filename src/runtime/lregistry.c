@@ -94,7 +94,8 @@ l_sinline int readregistryfield (lua_State *L, const char *name, TValue *result,
   return refresh && registryfieldmiss(L, name, result, field, 0, 1);
 }
 
-int luaA_cachedregistryfield (lua_State *L, const char *name, TValue *result) {
+__attribute__((hot)) int luaA_cachedregistryfield (
+    lua_State *L, const char *name, TValue *result) {
   return readregistryfield(L, name, result, 0);
 }
 

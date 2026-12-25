@@ -1360,7 +1360,8 @@ l_sinline int testnamedudata (lua_State *L, int idx, const char *name,
 }
 
 
-int luaA_testnamedudata (lua_State *L, int idx, const char *name, void **result) {
+__attribute__((hot)) int luaA_testnamedudata (
+    lua_State *L, int idx, const char *name, void **result) {
   int ready;
   if (ispseudo(idx)) return 0;
   if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {

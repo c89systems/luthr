@@ -1305,7 +1305,7 @@ LUAI_FUNC unsigned luaH_tracechunk (struct global_State *, const Table *,
 LUAI_FUNC int luaH_readshortstr (struct global_State *, lua_State *, Table *,
                                 TString *, TValue *);
 LUAI_FUNC int luaH_readselfmethod (lua_State *, Udata *, TString *, TValue *);
-LUAI_FUNC lua_CFunction luaH_readlightindex (lua_State *L, Udata *object,
+LUAI_FUNC lua_CFunction luaH_readlightmethod (Udata *object, TString *key,
                                             unsigned *hint);
 
 #endif

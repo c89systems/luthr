@@ -395,11 +395,12 @@ LUALIB_API void luaL_setmetatable (lua_State *L, const char *tname) {
 }
 
 
-static void *testudata (lua_State *L, int ud, const char *tname) {
+/* Keep the locking and metamethod fallback out of both hot entry points. */
+static __attribute__((noinline)) void *testudatalocked (
+    lua_State *L, int ud, const char *tname) {
   LuaNativeRoot indexed;
   const TValue *object;
   void *p;
-  if (luaA_testnamedudata(L, ud, tname, &p)) return p;
   lua_lock(L);
   object = luaA_indexvalue(L, ud, &indexed);
   p = luaA_udatapointer(object);
@@ -426,12 +427,21 @@ static void *testudata (lua_State *L, int ud, const char *tname) {
 }
 
 
-LUALIB_API void *luaL_testudata (lua_State *L, int ud, const char *tname) {
+l_sinline void *testudata (lua_State *L, int ud, const char *tname) {
+  void *p;
+  if (luaA_testnamedudata(L, ud, tname, &p)) return p;
+  return testudatalocked(L, ud, tname);
+}
+
+
+LUALIB_API __attribute__((hot)) void *luaL_testudata (
+    lua_State *L, int ud, const char *tname) {
   return testudata(L, ud, tname);
 }
 
 
-LUALIB_API void *luaL_checkudata (lua_State *L, int ud, const char *tname) {
+LUALIB_API __attribute__((hot)) void *luaL_checkudata (
+    lua_State *L, int ud, const char *tname) {
   void *p = testudata(L, ud, tname);
   luaL_argexpected(L, p != NULL, ud, tname);
   return p;

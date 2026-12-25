@@ -2232,7 +2232,8 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
   const Instruction *at = frame->entry + offset;
   lua_CFunction function;
   lua_assert(ttisfulluserdata(object));
-  function = luaH_readlightindex(L, uvalue(object), &frame->index_hint);
+  function = luaH_readlightmethod(uvalue(object), G(L)->tmname[TM_INDEX],
+                                  &frame->index_hint);
   if (function == NULL) {
     if (frame->detached != NULL) return 0;
     function = loopfieldindex(L, object);

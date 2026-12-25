@@ -6784,14 +6784,14 @@ l_sinline LUA_ARM_INLINE int readshortslot (global_State *g, lua_State *L, Table
   return readshortimage(g, L, table, key, result, tag, *sequence, nodes, borrow);
 }
 
-lua_CFunction luaH_readlightindex (lua_State *L, Udata *object, unsigned *hint) {
+lua_CFunction luaH_readlightmethod (Udata *object, TString *key, unsigned *hint) {
   uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
   Table *table;
   lua_CFunction function;
   if (version & 1) return NULL;
   table = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
   if (table == NULL) return NULL;
-  function = luaH_readlightfield(table, G(L)->tmname[TM_INDEX], hint);
+  function = luaH_readlightfield(table, key, hint);
   if (__atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) != version)
     return NULL;
   return function;
