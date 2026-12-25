@@ -33,6 +33,8 @@ typedef struct LuaTaskHeap {
   size_t page_bytes;
   struct LuaAllocPage *spare;  /* raw backing borrowed during a callback */
   LuaNurseryTrace trace;
+  Table *finalizing_meta;  /* borrowed from the root directory */
+  uint64_t finalizing_layout;
 } LuaTaskHeap;
 
 typedef struct LuaTaskRoot {

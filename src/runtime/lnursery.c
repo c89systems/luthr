@@ -55,6 +55,7 @@ static void indexroots (lua_State *L) {
 }
 
 static void clearroots (lua_State *L) {
+  L->task_owner->heap.finalizing_meta = NULL;
   L->task_owner->heap.trace = (LuaNurseryTrace){0};
   L->task_mark_scan = 0;
   L->task_nursery_pending = 0;
@@ -694,26 +695,42 @@ l_sinline int tryretaintaskroot (lua_State *L, GCObject *value, uintptr_t flags)
   return 0;
 }
 
-int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt) {
+int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt, int cached) {
+  LuaTaskHeap *heap;
   global_State *g = G(L);
   GCObject *owner = obj2gco(userdata);
   uint64_t layout, order = 0;
-  TValue method;
-  int registergc;
+  int hit, registergc;
   if (!luaA_local(L, owner) || !luaC_taskuserdata(owner) ||
       (g->gcstp & GCSTPCLS) ||
       !(luaA_tableowner(mt) & LUA_OBJECT_SHARED))
     return 0;
+  heap = &L->task_owner->heap;
   layout = __atomic_load_n(&mt->sequence, __ATOMIC_ACQUIRE);
-  if ((layout & 1) ||
-      !luaH_readshortstr(g, L, mt, g->tmname[TM_GC], &method)) return 0;
-  registergc = !ttisnil(&method) && !tofinalize(owner);
+  if (layout & 1) return 0;
+  /* A retained strong metatable cannot lose __gc without a layout
+  ** change. The carrier alone can validate this fact, but following
+  ** the hash on a miss requires a storage ticket. */
+  hit = mt == heap->finalizing_meta &&
+        luaH_equallayout(layout, heap->finalizing_layout);
+  registergc = !tofinalize(owner);
+  if (!hit) {
+    TValue method;
+    if (cached || !luaH_readshortstr(g, L, mt, g->tmname[TM_GC], &method))
+      return 0;
+    registergc = registergc && !ttisnil(&method);
+  }
+  /* Reserve the order inside the validated interval. Even on a hit
+  ** an active nursery scan must record the root as live. */
   if (registergc) order = luaC_orderfinalizer(g);
-  /* A __gc edit changes the layout generation. Reserve the order inside
-  ** the validated interval and leave the private receiver untouched if
-  ** that validation fails. The stack claim hides it until publication. */
-  if (!luaH_samelayout(mt, layout) || !tryretaintaskroot(L, obj2gco(mt), 0))
-    return 0;
+  if (!luaH_samelayout(mt, layout)) return 0;
+  if (!hit || L->task_mark_scan != 0) {
+    if (!tryretaintaskroot(L, obj2gco(mt), 0)) return 0;
+    if (registergc && __atomic_load_n(&mt->metatable, __ATOMIC_ACQUIRE) == NULL) {
+      heap->finalizing_meta = mt;
+      heap->finalizing_layout = layout;
+    }
+  }
   luaA_storeudatameta(userdata, mt);
   if (registergc) {
     userdata->finalizer_order = order;
@@ -1058,6 +1075,7 @@ static void prunetaskroots (lua_State *L, int prune_cached) {
     else luaC_traceobject(L, luaC_taskrootat(L, i));
   }
   if (count != L->task_root_count) {
+    L->task_owner->heap.finalizing_meta = NULL;
     L->task_root_count = count;
     indexroots(L);
   }

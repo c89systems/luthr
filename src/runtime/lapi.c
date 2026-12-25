@@ -2106,6 +2106,14 @@ static int bindnewtable (lua_State *L, Table *t, Table *mt) {
 
 void luaA_setnamedmeta (lua_State *L, const char *name) {
   TValue value;
+  if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
+    int bound = !isLua(L->ci) && L->top.p > L->ci->func.p + 1 &&
+      ttisfulluserdata(s2v(L->top.p - 1)) &&
+      luaA_cachedregistryfield(L, name, &value) && ttistable(&value) &&
+      luaC_trybindtaskmeta(L, uvalue(s2v(L->top.p - 1)), hvalue(&value), 1);
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+    if (bound) return;
+  }
   if (constructionstack(L, 1) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
@@ -2116,7 +2124,7 @@ void luaA_setnamedmeta (lua_State *L, const char *name) {
       if (ttistable(target))
         bound = bindnewtable(L, hvalue(target), hvalue(&value));
       else if (ttisfulluserdata(target))
-        bound = luaC_trybindtaskmeta(L, uvalue(target), hvalue(&value));
+        bound = luaC_trybindtaskmeta(L, uvalue(target), hvalue(&value), 0);
     }
     luaX_leavesharedread(L);
     if (bound) return;

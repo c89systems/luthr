@@ -1934,6 +1934,15 @@ static void check_changing_fields(lua_State *L) {
   require(luaL_dostring(L, "local keys = {} for i=1,64 do "
                            "keys[i] = 'field'..i end return keys") == LUA_OK);
   lua_State *co = lua_newthread(L);
+  /* Alternate a long string and its prefix at the same address. */
+  memset(key, 'a', sizeof(key) - 1);
+  key[sizeof(key) - 1] = '\0';
+  for (int i = 0; i < 4; i++) {
+    key[3] = i % 2 ? '\0' : 'a';
+    require(strcmp(lua_pushstring(co, key), key) == 0);
+    require(lua_rawlen(co, -1) == strlen(key));
+    lua_pop(co, 1);
+  }
   /* Keep the original bytes live while replacing the second slot. */
   lua_createtable(co, 0, 2);
   const char *name = lua_pushliteral(co, "original");

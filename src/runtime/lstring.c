@@ -957,33 +957,29 @@ l_sinline TString *cachedname (const uintptr_t *row, const char *str,
   return NULL;
 }
 
-/* Under a storage ticket, measure a short C string once for both probes.
-** Exact length and byte equality exclude binary prefixes even when the
-** caller reuses one address for different strings. */
+/* A cached C string bounds the comparison even if the caller now passes
+** a longer name at the same address. Measure the input only on a miss. */
 TString *luaS_borrowcstring (lua_State *L, const char *str) {
   const LuaStringCache *cache = L->strcache;
   unsigned set = point2uint(str) % STRCACHE_N;
   size_t len = 0;
   if (cache == NULL) return NULL;
-  while (len <= LUAI_MAXSHORTLEN && str[len] != '\0') len++;
   if (cache->epoch == G(L)->strcache_epoch) {
     const uintptr_t *row = cache->entries[set];
-    if (len > LUAI_MAXSHORTLEN)
-      return cachedname(row, str, LUA_NATIVE_WORK_SLICE);
     if (row[0] != 0) {
-      TString *result = cachedbytes(row, str, len);
+      TString *result = cachedname(row, str, LUA_NATIVE_WORK_SLICE);
       if (result != NULL) return result;
     }
-    else {
+    else if (cache->recent != NULL) {
       /* Warm a new address row when the same short input moved. */
       TString *recent = cache->recent;
-      if (recent != NULL && cast_uint(recent->shrlen) == len &&
-          luaS_samebytes(str, getshrstr(recent), len)) {
+      if (strcmp(str, getshrstr(recent)) == 0) {
         rememberstring(L, set, recent, 0);
         return recent;
       }
     }
   }
+  while (len <= LUAI_MAXSHORTLEN && str[len] != '\0') len++;
   if (len > LUAI_MAXSHORTLEN) return NULL;
   return borrowshort(L, str, len, 1);
 }

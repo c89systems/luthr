@@ -776,6 +776,15 @@ check the shared metatable for `__newindex`. The first named metatable
 binding checks for `__gc`. A task with a private heap retains its key and
 value references separately before committing a write.
 
+A private heap remembers the last shared metatable that registered a
+userdata finalizer, provided the metatable has no metatable of its own.
+The root directory keeps that table alive. Clearing or pruning the
+directory discards the hint. A native carrier can reuse the decision
+after validating the registry binding and the metatable layout. Each
+registration still takes its own global order number and checks the
+layout again before changing the receiver. An edit to `__gc` changes the
+layout, so the next binding reads the method under a storage ticket.
+
 When the collector scans a stack's construction nursery, it first bounds
 the work and locates the first table pinned by an incoming reference.
 Only that table and later entries in the list need a second check for
@@ -900,9 +909,9 @@ executes Lua bytecode.
 
 When a short C string first fills an empty address row, the weak
 native string cache remembers it as a candidate for other
-empty rows. A reader checks the cache epoch, measures the input up to
-the first zero and compares both the length and the bytes. A hit fills
-the new row. Long strings and strings with embedded zeros cannot become
+empty rows. A reader checks the cache epoch and compares C strings
+through the terminating zero. Only a miss needs a separate length scan.
+A hit fills the new row. Long strings and strings with embedded zeros cannot become
 candidates. Changing the contents of a fixed buffer leaves the candidate
 alone.
 

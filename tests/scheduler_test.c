@@ -2400,6 +2400,36 @@ static void edit_userdata_finalizer(struct fixture *f, int add) {
   finish(f);
 }
 
+static int change_warm_metatable(lua_State *L) {
+  /* Keep every receiver live until the final method has been restored.
+   * Only the one bound during the deletion must escape registration. */
+  for (int i = 0; i < 5; i++) {
+    if (i == 2 || i == 3) {
+      luaL_getmetatable(L, task_userdata_metatable);
+      set_edited_finalizer(L, i == 3);
+      lua_pop(L, 1);
+    }
+    create_edited_userdata(L);
+  }
+  return 0;
+}
+
+static void warm_userdata_finalizer(struct fixture *f) {
+  init(f, 1);
+  require(luaL_newmetatable(f->main, task_userdata_metatable));
+  set_edited_finalizer(f->main, 1);
+  lua_pop(f->main, 1);
+  lua_pushcfunction(f->main, change_warm_metatable);
+  lua_setglobal(f->main, "change_warm_metatable");
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  submit(f, 0, "change_warm_metatable(); return 51", 0);
+  require(collect(f, 0, LUA_OK) == 51);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 4);
+  finish(f);
+}
+
 static int finalize_task_userdata(lua_State *L) {
   const unsigned char *value = lua_touserdata(L, 1);
   unsigned count =
@@ -5190,7 +5220,9 @@ int main(int argc, char **argv) {
     native_operation_without_slot(f, allocate_userdata_without_managed_slot,
                                   "return native_table_operation()", 1);
     require(__atomic_load_n(&task_userdata_finalized, __ATOMIC_RELAXED) == 2);
-  } else if (strcmp(argv[1], "native_userdata_finalizer_added") == 0 ||
+  } else if (strcmp(argv[1], "native_userdata_finalizer_warm") == 0)
+    warm_userdata_finalizer(f);
+  else if (strcmp(argv[1], "native_userdata_finalizer_added") == 0 ||
              strcmp(argv[1], "native_userdata_finalizer_removed") == 0)
     edit_userdata_finalizer(
         f, strcmp(argv[1], "native_userdata_finalizer_added") == 0);
