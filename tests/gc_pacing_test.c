@@ -495,12 +495,55 @@ static void sweep_growth(void) {
 }
 
 static unsigned page_releases, watched_bin;
+static size_t released_bytes;
 
 void __real_luaM_releasepage(lua_State *, LuaAllocPage *, l_mem);
 void __wrap_luaM_releasepage(lua_State *L, LuaAllocPage *page, l_mem bytes) {
-  if (page->pool == watched_bin)
+  if (page->pool == watched_bin) {
     __atomic_fetch_add(&page_releases, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&released_bytes, page->bytes, __ATOMIC_RELAXED);
+  }
   __real_luaM_releasepage(L, page, bytes);
+}
+
+/* A step may finish the page it claimed, even when that page is
+ * larger than the requested work. It must not drain the entire pool. */
+static void sweep_page_steps(void) {
+  enum { BUDGET = 16384, TABLES = 8192 };
+  lua_State *L = luaL_newstate();
+  unsigned steps = 0;
+  require(L != NULL);
+  lua_gc(L, LUA_GCINC);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPSIZE, BUDGET);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPMUL, 100);
+  lua_pushinteger(L, 71);
+  for (int i = 0; i < TABLES; i++) {
+    lua_createtable(L, 2, 0);
+    if (i == 0) {
+      const void *t = lua_topointer(L, -1);
+      watched_bin = luaMP_page((const LuaAllocBlock *)t - 1)->pool;
+    }
+    lua_pop(L, 1);
+  }
+  require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
+  lua_lock(L);
+  luaC_waittrace(L);
+  require(luaC_sweeping(L));
+  lua_unlock(L);
+  __atomic_store_n(&released_bytes, 0, __ATOMIC_RELAXED);
+  while (luaC_sweeping(L)) {
+    size_t before = __atomic_load_n(&released_bytes, __ATOMIC_RELAXED);
+    require(++steps < TABLES);
+    require(lua_gc(L, LUA_GCSTEP, (size_t)0) >= 0);
+    require(__atomic_load_n(&released_bytes, __ATOMIC_RELAXED) - before <=
+            BUDGET + LUA_ALLOC_PAGE_MAX);
+  }
+  require(__atomic_load_n(&released_bytes, __ATOMIC_RELAXED) >
+          2 * LUA_ALLOC_PAGE_MAX);
+  require(lua_tointeger(L, 1) == 71 && !lua_gc(L, LUA_GCISRUNNING));
+  lua_close(L);
 }
 
 static void sweep_pooled(int separate_parts) {
@@ -1264,6 +1307,10 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "sweep_poll_pressure") == 0) {
     require(progress(0, SWEEP_POLL_PRESSURE) > 0);
+    return 0;
+  }
+  if (strcmp(argv[1], "sweep_page_steps") == 0) {
+    sweep_page_steps();
     return 0;
   }
   if (strcmp(argv[1], "sweep_slice") == 0) {

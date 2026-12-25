@@ -291,11 +291,16 @@ unsigned luaC_trytasktablerun (lua_State *L, size_t size, unsigned count,
   return count;
 }
 
+/* A collector can allocate while the world is stopped. Ordinary page
+** refills only need the ownership check during that interval. */
+l_sinline int taskallocation (lua_State *L, size_t size, int refill) {
+  return L->task_owner != NULL && nurseryopen(L) && taskspace(L, size) &&
+         (!refill || !luaW_stopped(&G(L)->world) || !luaW_iscollector(L));
+}
+
 GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
   GCObject *object;
-  if (size > LUA_ALLOC_MAX || L->task_owner == NULL ||
-      !nurseryopen(L) || !taskspace(L, size) ||
-      (refill && luaW_iscollector(L))) return NULL;
+  if (size > LUA_ALLOC_MAX || !taskallocation(L, size, refill)) return NULL;
   object = luaM_trytaskstring(L, size, refill);
   if (object == NULL) return NULL;
   object->tt = LUA_VLNGSTR;
@@ -311,8 +316,7 @@ GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill) {
 ** for finalization and publication, even in a table size class. */
 GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
   GCObject *object;
-  if (L->task_owner == NULL || !nurseryopen(L) || !taskspace(L, size) ||
-      (refill && luaW_iscollector(L))) return NULL;
+  if (!taskallocation(L, size, refill)) return NULL;
   object = luaM_trytasktable(L, size, refill);
   if (object == NULL) return NULL;
   luaC_inittasktable(object);
@@ -322,9 +326,7 @@ GCObject *luaC_trytasktable (lua_State *L, size_t size, int refill) {
 
 GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill) {
   GCObject *object;
-  if (size > LUA_ALLOC_USERDATA_MAX || L->task_owner == NULL ||
-      !nurseryopen(L) || !taskspace(L, size) ||
-      (refill && luaW_iscollector(L))) return NULL;
+  if (size > LUA_ALLOC_USERDATA_MAX || !taskallocation(L, size, refill)) return NULL;
   object = luaM_trytaskuserdata(L, size, refill);
   if (object == NULL) return NULL;
   object->tt = LUA_VUSERDATA;
@@ -1610,13 +1612,9 @@ void luaC_taskstep (lua_State *L) {
       }
     }
     else if (retrace) {
-      size_t interval = TASK_YOUNG_BYTES;
-      /* A first scan with few survivors can reuse the existing working
-      ** set once before growing to the normal young interval. */
-      if (live <= TASK_NURSERY_START / 4 &&
-          heap->nursery_limit == TASK_NURSERY_START)
-        interval = TASK_NURSERY_START;
-      heap->nursery_limit = live + interval;
+      /* A sparse survivor set can keep reusing the initial pages. */
+      heap->nursery_limit = live + (live <= TASK_NURSERY_START / 4
+        ? TASK_NURSERY_START : TASK_YOUNG_BYTES);
     }
     else {
       heap->nursery_limit = TASK_NURSERY_START +

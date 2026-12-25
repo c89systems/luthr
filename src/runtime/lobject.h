@@ -981,7 +981,11 @@ l_sinline int keytagisdead (lu_byte tag) {
 
 
 LUAI_FUNC int luaO_utf8esc (char *buff, l_uint32 x);
-LUAI_FUNC lu_byte luaO_ceillog2 (unsigned int x);
+/* ceil(log2(x)) is the bit width of x - 1. Unsigned subtraction
+** keeps the overflow result for zero. Never count zeros in a zero word. */
+l_sinline lu_byte luaO_ceillog2 (unsigned int x) {
+  return x == 1 ? 0 : cast_byte(l_numbits(unsigned) - __builtin_clz(x - 1));
+}
 LUAI_FUNC lu_byte luaO_codeparam (unsigned int p);
 LUAI_FUNC l_mem luaO_applyparam (lu_byte p, l_mem x);
 

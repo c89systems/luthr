@@ -364,7 +364,8 @@ foreach(case IN ITEMS overdue explicit overflow fast initial_mark finalizer_slic
     persistent_generational refresh_incremental refresh_generational
     managed_function_incremental managed_function_generational
     leaf_publication_incremental leaf_publication_generational
-    sweep_pressure sweep_poll_pressure sweep_credit sweep_slice cohort_promotion marking_edges born_black_incremental born_black_generational
+    sweep_pressure sweep_poll_pressure sweep_credit sweep_slice sweep_page_steps
+    cohort_promotion marking_edges born_black_incremental born_black_generational
     borrowed_incremental borrowed_generational bounded_incremental
     bounded_generational idle_incremental idle_generational
     pressure_incremental pressure_generational unavailable_incremental

@@ -436,10 +436,6 @@ static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
   char *p;
   GCObject *o;
   int collector;
-  if (tt == LUA_VTABLE && tasklocal) {
-    o = luaC_trytasktable(L, sz, 1);
-    if (o != NULL) return o;
-  }
   p = cast_charp(luaM_newobject(L, novariant(tt), sz));
   o = cast(GCObject *, p + offset);
   luaC_initmark(o, luaC_newmark(g));
@@ -526,6 +522,10 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
 
 luaAT_entry(, GCObject *, luaC_newtable,
             (lua_State *L, size_t size, int tasklocal), (L, size, tasklocal)) {
+  if (tasklocal && L->task_owner != NULL) {
+    GCObject *o = luaC_trytasktable(L, size, 1);
+    if (o != NULL) return o;
+  }
 #if !defined(HARDMEMTESTS)
   if (L->task_owner == NULL && size <= LUA_ALLOC_MAX && completestate(G(L)) &&
       !luaW_iscollector(L)) {
@@ -3769,11 +3769,18 @@ static lu_mem sweepwork (lua_State *L, lu_mem budget, int complete) {
     if (L->world_depth != 0) g->gcstopem = 0;
     scope = luaW_suspend(L);
   }
+  lu_mem start = __atomic_load_n(&g->sweep_plan.scanned, __ATOMIC_RELAXED);
   while (luaC_sweeping(L) && g->sweep_plan.epoch == epoch) {
     lu_mem done = luaC_sweepbatch(L, LUA_TRACE_BATCH, complete && !quiescent);
     worked = done > cast(lu_mem, MAX_LMEM) - worked
       ? cast(lu_mem, MAX_LMEM) : worked + done;
-    if (!complete && (worked >= budget || done == 0)) break;
+    if (!complete) {
+      /* Page scans are charged to the shared work counter. Count progress
+      ** by other sweepers towards this slice, but return only the objects
+      ** this driver handled for its local allocation debt. */
+      lu_mem now = __atomic_load_n(&g->sweep_plan.scanned, __ATOMIC_RELAXED);
+      if (done == 0 || worked >= budget || now - start >= budget) break;
+    }
     if (!quiescent) {
       luaX_pollrequests(L);
       luaQ_poll(L);

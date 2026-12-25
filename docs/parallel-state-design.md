@@ -909,12 +909,12 @@ The first private allocation starts a 128 KiB interval. After an ordinary
 full nursery scan, the collector can trace all survivors again at the
 next allocation threshold. It does this when at most 256 KiB survives,
 or when less than 512 KiB survives and the scan reclaimed at least half
-the charged bytes. If at most 32 KiB survives the initial 128 KiB
-interval, a nonempty heap gets one more 128 KiB interval to reuse
-the pages it already owns. Subsequent retraces allow 512 KiB of
-new allocation. This gives temporary batches time to become
-unreachable and limits how long prior batches can remain in the older
-generation. Larger live sets retain the separate young collection budget.
+the charged bytes. While at most 32 KiB survives, the next interval
+stays at 128 KiB so the task can reuse its pages. Larger survivor sets
+eligible for a retrace get 512 KiB of new allocation. This gives
+temporary batches time to become unreachable and limits how long
+prior batches can remain in the older generation. Larger live sets
+retain the separate young collection budget.
 Root pressure can trigger an earlier scan.
 
 Publishing a task object to another owner transfers the nursery pages
@@ -1047,6 +1047,15 @@ marking and sweeping slices can run alongside application workers, with
 allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
+
+A bounded sweep slice counts the full size of each page scanned,
+including unused slots. For linked objects it counts the headers.
+Workers publish this progress together with their batches. A driver
+finishes the batch it claimed and checks the shared total before taking
+another. This lets concurrent workers satisfy the same slice budget.
+Only the driver's own object work pays down its local allocation debt.
+The estimate used to schedule future cycles also uses object work, so
+sparse pages do not inflate it.
 
 During a young sweep, a worker registers as a reader of table storage
 before measuring the first live table it promotes. It keeps that protection

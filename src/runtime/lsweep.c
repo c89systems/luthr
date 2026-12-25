@@ -318,6 +318,7 @@ luaAT_entry(static, lu_mem, sweepbatch,
   uint64_t epoch = G(L)->sweep_plan.epoch;
   int finish, finalize;
   unsigned previous, scanned;
+  lu_mem bytes = 0;
   if (!luaC_sweeping(L) || limit == 0) return 0;
   luaC_entergc(L, &frame);
   frame.batch = 1;
@@ -330,6 +331,9 @@ luaAT_entry(static, lu_mem, sweepbatch,
   if (!previous && luaC_workerready(G(L))) luaSC_notifygc(G(L));
   scanned = work.count;
   if (work.count != 0) {
+    /* Capture the extent while our claim still pins the page. A scan
+    ** visits the entire slot range, even if it recovers no objects. */
+    if (work.page != NULL) bytes = work.page->bytes;
     luaC_scansweep(L, &work);
     if (work.borrowing) luaHS_scanend(L);
     if (work.count != 0) scanned = work.count;
@@ -343,6 +347,13 @@ luaAT_entry(static, lu_mem, sweepbatch,
     luaX_checksync(pthread_mutex_lock(&world->mutex));
     luaC_publishretired(L, &frame);
     publish(L, &work);
+    /* Slice bounds follow the memory walked. Keep the allocation pacer's
+    ** estimate in object units, independent of page occupancy. Only the
+    ** mutex owner advances the cursor, but drivers sample it unlocked. */
+    if (bytes == 0) bytes = cast(lu_mem, scanned) * sizeof(GCObject);
+    lu_mem *cursor = &G(L)->sweep_plan.scanned;
+    __atomic_store_n(cursor, __atomic_load_n(cursor, __ATOMIC_RELAXED) + bytes,
+                     __ATOMIC_RELAXED);
     luaP_work(G(L), cast(lu_mem, scanned) * sizeof(GCObject));
     finish = advance ? finishready(L) : SWEEP_NO_MAINTENANCE;
     luaX_checksync(pthread_mutex_unlock(&world->mutex));

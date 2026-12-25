@@ -675,6 +675,7 @@ typedef struct LuaSweepPlan {
   GCObject *finhead, *finsurvival;
   GCObject **append;
   l_mem addedold, base_marked;
+  lu_mem scanned;  /* bytes covered by sweep batches in this epoch */
   uint64_t epoch;
   unsigned active, busy, kind, region, phase, gray_index, finishing;
   unsigned minor_work;  /* surviving young objects or remembered owners */
