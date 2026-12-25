@@ -683,6 +683,14 @@ key's main position in a destination with up to 65,536 slots. A key in
 the first node or a larger destination requires the full hash from the
 string. Lookups and partition selection still use the full hash.
 
+When a shared hash splits, the runtime samples integer keys in each
+range. If the keys share low bits, it can omit those bits and index
+the remaining positions directly. For leaves of at most 256 slots it
+allows up to 16 slots per sampled key across the ranges. Larger leaves
+allow eight. This gives concurrent writers room to start several small
+ranges at once. A later key with a different suffix converts only the
+affected leaf to ordinary probing.
+
 A managed task inserting a new interned key into a private table checks
 the receiver's nursery state once for the key and value. Retaining the
 key can add an outgoing root without changing that state. The value
@@ -765,6 +773,9 @@ allocation cursors and the marks covering previously used slots. When a
 task can discard its nursery and all its objects occupy private pages,
 the allocator retires the objects and their byte charges by page. Tables
 with separate backing still release it before the page returns.
+With the built-in allocator, full-sized private pages return to the
+same bounded reserve as swept pages. A refill rebuilds the page before
+use. Custom allocators receive discarded private pages directly.
 
 When a registered callback first needs a native string cache, its stack
 gets the same capacity for named registry bindings as a host stack.

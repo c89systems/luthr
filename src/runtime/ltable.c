@@ -1635,14 +1635,19 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
   ranged = !paged && intpagesdense(&ranges);
   empty = paged ? &emptyintpages : ranged ? &emptyintranges : &emptyints;
   if (ranged) {
-    /* Only compress a substantial fixed suffix in a populated range.
+    /* Concurrent writers can spread the initial sample across many ranges.
+    ** Allow up to 16 slots per sampled key for small direct leaves (2 KiB
+    ** of compact cells). Keep the tighter density bound for larger leaves.
     ** Each leaf can independently switch to probes if the pattern changes. */
     if (varying != 0) {
       unsigned shift = cast_uint(__builtin_ctz(varying));
-      if (shift >= 6 && shift < LUA_INT_RANGE_SHIFT &&
-          ranges.groups * twoto(LUA_INT_RANGE_SHIFT - shift) <= 8 * ranges.keys)
-        stridehint = (shift << LUA_INT_HINT_STRIDE_SHIFT) |
-          ((residue & (twoto(shift) - 1)) << LUA_INT_HINT_RESIDUE_SHIFT);
+      if (shift >= 6 && shift < LUA_INT_RANGE_SHIFT) {
+        unsigned slots = twoto(LUA_INT_RANGE_SHIFT - shift);
+        unsigned limit = slots <= 256 ? 16 : 8;
+        if (ranges.groups * slots <= limit * ranges.keys)
+          stridehint = (shift << LUA_INT_HINT_STRIDE_SHIFT) |
+            ((residue & (twoto(shift) - 1)) << LUA_INT_HINT_RESIDUE_SHIFT);
+      }
     }
     memset(integers, 0, sizeof(integers));
     for (i = 0; i < ranges.groups; ++i)

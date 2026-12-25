@@ -1234,7 +1234,10 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   lua_assert(luaMP_taskprivate(page));
   if (page->bytes == INITIAL_TASK_PAGE && L->callback_active)
     returnprivate(L, page);
-  else
+  /* Full task pages can refill from the same reserve as swept pages.
+  ** Return their backing there too, so successive tasks do not repeatedly
+  ** fault in pages released by the system allocator. */
+  else if (G(L)->allocator.function != luaAL_builtin || !keepsparepage(G(L), page))
     callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }

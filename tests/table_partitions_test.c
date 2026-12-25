@@ -1411,6 +1411,40 @@ static void check_sparse_integer_ranges(lua_State *L) {
   lua_settop(L, index - 1);
 }
 
+static void check_interleaved_ranges(lua_State *L) {
+  const lua_Integer base = ((lua_Integer)1 << 40) + 37;
+  for (int groups = 8; groups <= 16; groups += 4) {
+    lua_newtable(L);
+    int index = lua_gettop(L);
+    lua_pushvalue(L, index);
+    lua_xmove(L, probe.second, 1);
+    lua_pop(probe.second, 1);
+    for (int i = 0; i < 256; ++i) {
+      for (int j = 0; j < groups; ++j) {
+        lua_pushinteger(L, i + j);
+        lua_rawseti(L, index, base + j * LUA_INT_RANGE_SIZE + i * 256);
+      }
+    }
+    Table *table = (Table *)lua_topointer(L, index);
+    LuaHashDirectory *dir = luaH_hashdir(table->node);
+    require(dir != NULL && luaH_intstridehint(dir->intbase, base) != 0);
+    /* A mismatched suffix must not disturb surrounding direct ranges. */
+    lua_pushinteger(L, 42);
+    lua_rawseti(L, index, base + 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    for (int j = 0; j < groups; ++j) {
+      for (int i = 0; i < 256; ++i) {
+        lua_rawgeti(L, index, base + j * LUA_INT_RANGE_SIZE + i * 256);
+        require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == i + j);
+        lua_pop(L, 1);
+      }
+    }
+    lua_rawgeti(L, index, base + 1);
+    require(lua_tointeger(L, -1) == 42);
+    lua_pop(L, 2);
+  }
+}
+
 static void check_isolated_integer_ranges(lua_State *L) {
   const lua_Integer base = ((lua_Integer)1 << 40) + 29;
   const int count = 4096;
@@ -1766,6 +1800,7 @@ int main(int argc, char **argv) {
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 65537);
   check_integer_keys(L, 256 * (LUA_HASH_PARTS - 1), 0x100000000LL);
   check_sparse_integer_ranges(L);
+  check_interleaved_ranges(L);
   check_isolated_integer_ranges(L);
   check_dense_allocation_failure(L);
   check_initial_array_block(L, 0);

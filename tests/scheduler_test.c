@@ -43,7 +43,7 @@ struct fixture {
   int admission_fifo, cancel_grant;
   unsigned pause_hold, pause_seen, pause_release;
   unsigned finalized, nursery_finished;
-  uintptr_t swept_pages[16];
+  uintptr_t spare_pages[16];
   const void *metatable_under_edit;
   unsigned finalizer_sampled, finalizer_resume;
   unsigned native_callback_done;
@@ -4179,9 +4179,9 @@ static int nursery_recycled_page(lua_State *L) {
   for (const LuaAllocPage *page = L->task_pages; page != NULL;
        page = page->next) {
     require(luaMP_taskprivate(page));
-    for (size_t j = 0; j < sizeof(f->swept_pages) / sizeof(f->swept_pages[0]);
+    for (size_t j = 0; j < sizeof(f->spare_pages) / sizeof(f->spare_pages[0]);
          j++) {
-      if ((uintptr_t)page == f->swept_pages[j]) {
+      if ((uintptr_t)page == f->spare_pages[j]) {
         lua_pushboolean(L, 1);
         return 1;
       }
@@ -4191,25 +4191,40 @@ static int nursery_recycled_page(lua_State *L) {
   return 1;
 }
 
-static void nursery_recycled_pages(struct fixture *f, int generational) {
+static void remember_spare_pages(struct fixture *f) {
   const LuaAllocPage *page;
+  memset(f->spare_pages, 0, sizeof(f->spare_pages));
+  page = G(f->main)->allocation_spare[LUA_ALLOC_TABLE_POOL];
+  require(page != NULL);
+  for (size_t i = 0;
+       page != NULL && i < sizeof(f->spare_pages) / sizeof(f->spare_pages[0]);
+       i++, page = page->next)
+    f->spare_pages[i] = (uintptr_t)page;
+}
+
+static void nursery_recycled_pages(struct fixture *f, int generational) {
   init(f, 1);
   managed(f->main, "recycled_page", nursery_recycled_page);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  /* A task returning only a scalar can give its private backing directly
+   * to the next task without waiting for a shared collection. */
+  submit(f, 0, "local rows={}; for i=1,4096 do rows[i]={} end; return #rows", 0);
+  require(collect(f, 0, LUA_OK) == 4096);
+  remember_spare_pages(f);
+  submit(f, 1,
+         "local rows={}; for i=1,4096 do rows[i]={} end; "
+         "assert(recycled_page(rows)); "
+         "for i=1,#rows do assert(next(rows[i])==nil) end; return #rows", 0);
+  require(collect(f, 1, LUA_OK) == 4096);
   lua_gc(f->main, LUA_GCSTOP);
   require(luaL_dostring(f->main, "local rows={}; "
                                  "for i=1,50000 do rows[i]={} end; "
                                  "assert(#rows==50000)") == LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   lua_gc(f->main, LUA_GCRESTART);
-  page = G(f->main)->allocation_spare[LUA_ALLOC_TABLE_POOL];
-  require(page != NULL);
-  for (size_t i = 0;
-       page != NULL && i < sizeof(f->swept_pages) / sizeof(f->swept_pages[0]);
-       i++, page = page->next)
-    f->swept_pages[i] = (uintptr_t)page;
+  remember_spare_pages(f);
 
-  submit(f, 0,
+  submit(f, 2,
          "local rows={}; for i=1,8192 do rows[i]={} end; "
          "assert(recycled_page(rows)); "
          "rows[512][1]=42; rows[512][2]=rows[513]; rows[513].answer=43; "
@@ -4222,7 +4237,7 @@ static void nursery_recycled_pages(struct fixture *f, int generational) {
          "fill(special); assert(edits==5 and next(special)==nil); "
          "return #rows",
          0);
-  require(collect(f, 0, LUA_OK) == 8192);
+  require(collect(f, 2, LUA_OK) == 8192);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(luaL_dostring(
               f->main, "local rows=recycled_rows; assert(#rows==8192); "
