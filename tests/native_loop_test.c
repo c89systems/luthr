@@ -2621,7 +2621,52 @@ static void check_single_result(lua_State *L) {
   lua_pop(L, 2);
 }
 
+/* A native producer can spend the budget reserved by its caller. The VM
+ * must poll before the consumer without dropping or replaying results. */
+static int poll_on_return(lua_State *L) {
+  lua_Integer i = luaL_checkinteger(L, 1);
+  ++result_calls;
+  require(i == result_calls);
+  lua_pushinteger(L, i + 1);
+  if (i == 257) {
+    lua_lock(L);
+    capture_runner = L;
+    capture_polls = 0;
+    L->poll_remaining = 1;
+    lua_unlock(L);
+  }
+  return 2;
+}
+
+static int consume_after_poll(lua_State *L) {
+  lua_Integer i = luaL_checkinteger(L, 1);
+  require(lua_gettop(L) == 2 && lua_tointeger(L, 2) == i + 1);
+  if (i == 257) {
+    require(capture_runner == L && capture_polls > 0);
+    capture_runner = NULL;
+  }
+  return 1;
+}
+
+static void check_return_poll(lua_State *L) {
+  require(luaL_dostring(L, "return function(f,g) local sum=0 "
+                           "for i=1,600 do sum=sum+g(f(i)) end "
+                           "return sum end") == LUA_OK);
+  const LClosure *loop = lua_topointer(L, -1);
+  require(loop && loop->p->sizeloops == 1);
+  result_calls = 0;
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, poll_on_return);
+  lua_pushcfunction(L, consume_after_poll);
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 600 * 603 / 2);
+  require(capture_runner == NULL && result_calls == 600);
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 2);
+}
+
 static void check_native_results(lua_State *L) {
+  check_return_poll(L);
   check_single_result(L);
   check_loop_results(L, 0);
   lua_settop(L, 0);
