@@ -520,7 +520,7 @@ struct lua_State {
   unsigned callback_active;
   unsigned resume_with_parent;  /* child is executing under the caller's gate */
   struct LuaCoroutineScope *operation;  /* atomic claim on the target */
-  struct LuaTaskRoot *task_owner;  /* persistent scheduled-task reservation */
+  struct LuaTaskRoot *task_owner;  /* task reservation or active host nursery */
   unsigned owned_operations;  /* atomic outgoing scopes */
   unsigned operation_roots;  /* atomic coroutine-operation and retirement roots */
   unsigned resume_active;
@@ -749,6 +749,7 @@ typedef struct global_State {
   LuaObjectLock panic_access;
   LuaObjectLock callbacks_access;
   struct LuaTaskRoot *tasks;  /* host and joined roots, world mutex */
+  struct LuaTaskRoot *host_nurseries;  /* unscheduled resumes, world mutex */
   LuaTaskShard task_shards[LUA_TASK_SHARDS];
   int task_admission_closed;  /* writers hold world and all task shards */
   unsigned task_stops;  /* atomic count of admitted/running tasks with a stop */

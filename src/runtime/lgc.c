@@ -607,6 +607,8 @@ GCObject *luaC_tryresultstring (lua_State *L, size_t size, int bounded) {
 GCObject *luaC_newuserdata (lua_State *L, size_t size, int leaf) {
   int local = leaf && size <= LUA_ALLOC_USERDATA_MAX;
   if (local) {
+    if (L->task_owner == NULL && L->resume_active)
+      luaTK_openhostheap(L);
     GCObject *object = luaC_trytaskuserdata(L, size, 1);
     if (object != NULL) return object;
   }
@@ -1139,7 +1141,7 @@ static void markglobalroots (global_State *g) {
         __atomic_load_n(&thread->operation_roots, __ATOMIC_ACQUIRE) != 0)
       markobject(g, thread);
   }
-  luaTK_eachroot(g, task)
+  luaTK_eachheap(g, task)
     markobject(g, task->thread);
   luaTK_unlockroots(g);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));

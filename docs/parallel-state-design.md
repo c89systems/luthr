@@ -736,6 +736,16 @@ through its root directory. A full nursery scan retains that reference
 and the metatable until the finalizer has run. Other collectable user
 values or a full directory cause the task to publish the cohort.
 
+A coroutine driven directly by a host can also use a private nursery
+when it has no host cache loan. The first eligible userdata allocation
+under managed ownership requests the nursery. If the allocation fails,
+the ordinary shared allocator handles the request. The collector tracks
+these coroutines separately from scheduled tasks, so a nursery adds no
+scheduler admission or cancellation state. A normal return can reclaim
+unreachable objects and run their finalizers locally. Yield, error and
+escape transfer live storage to the shared heap. The nursery registration
+ends before the host regains control, even on a yield.
+
 When a task holds finalizers and pushes a long string immediately after
 a shared Lua closure, a managed refill can allocate the string directly
 on the shared heap. Saving that argument in a shared capture then leaves

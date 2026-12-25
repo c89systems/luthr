@@ -516,7 +516,7 @@ void luaC_sealtasks (lua_State *L) {
   lua_assert(luaW_iscollector(L));
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   luaTK_lockroots(g);
-  luaTK_eachroot(g, task)
+  luaTK_eachheap(g, task)
     sealtask(L, task->thread);
   luaTK_unlockroots(g);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
@@ -569,7 +569,7 @@ void __attribute__((cold)) luaC_preparefull (lua_State *L) {
   lua_assert(g->seal_pending == NULL && g->seal_cursor == NULL);
   __atomic_fetch_or(&world->control, LUA_WORLD_SEAL_NURSERIES, __ATOMIC_SEQ_CST);
   luaTK_lockroots(g);
-  luaTK_eachroot(g, task) {
+  luaTK_eachheap(g, task) {
     lua_State *thread = task->thread;
     if (thread->task_owner == task) {
       task->seal_next = g->seal_pending;

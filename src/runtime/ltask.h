@@ -61,8 +61,8 @@ typedef struct LuaTaskRoot {
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* one notice for the current stop_wait */
-  /* Only an admitted task can open a private nursery. Its page directory
-  ** and small root set live until collection of this task, across yields. */
+  /* Scheduled tasks keep these across yields. A host nursery belongs to
+  ** one resume and has no execution, waiters or stop requests. */
   LuaTaskHeap heap;
   uintptr_t roots[LUA_TASK_INLINE_ROOTS];
   uint16_t root_index[2 * LUA_TASK_INLINE_ROOTS];
@@ -81,10 +81,16 @@ l_sinline pthread_mutex_t *luaTK_control (global_State *g, const LuaTaskRoot *ta
 LUAI_FUNC void luaTK_lockroots (global_State *g);
 LUAI_FUNC void luaTK_unlockroots (global_State *g);
 
-#define luaTK_eachroot(g,t) \
-  for (unsigned shard_ = 0; shard_ <= LUA_TASK_SHARDS; shard_++) \
-    for ((t) = shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->task_shards[shard_].head; \
+#define luaTK_eachroot(g,t) luaTK_walkroots(g,t,0)
+#define luaTK_eachheap(g,t) luaTK_walkroots(g,t,1)
+#define luaTK_walkroots(g,t,hosts) \
+  for (unsigned shard_ = 0; shard_ <= LUA_TASK_SHARDS + (hosts); shard_++) \
+    for ((t) = shard_ < LUA_TASK_SHARDS ? (g)->task_shards[shard_].head : \
+               shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->host_nurseries; \
          (t) != NULL; (t) = (t)->next)
+
+LUAI_FUNC void luaTK_openhostheap (lua_State *L);
+LUAI_FUNC void luaTK_endhostheap (lua_State *L, int status);
 
 enum {
   LUA_TASK_CLEANUP_REQUESTED = 1,

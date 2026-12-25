@@ -2605,6 +2605,8 @@ static int endresume (lua_State *L, TStatus status, int *nresults) {
   if (status == LUA_OK && L->status == LUA_YIELD) status = LUA_YIELD;
   if (status == LUA_OK && L->task_finalizable != 0)
     status = luaD_rawrunprotected(L, luaC_finishtasknursery, NULL);
+  if (L->task_owner != NULL && L->task_owner->execution == NULL)
+    luaTK_endhostheap(L, status);
   if (l_likely(!errorstatus(status)))
     lua_assert(status == L->status);  /* normal end or yield */
   else {  /* unrecoverable error */

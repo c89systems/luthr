@@ -34,18 +34,22 @@ static void notifywait (LuaWorld *world, LuaStopWait *wait) {
   /* No access to wait after its final borrow is published. */
 }
 
-static void registertask (lua_State *L, LuaTaskRoot *task,
-                          LuaExecution *execution, int phase) {
+static void linkroot (lua_State *L, LuaTaskRoot *task, LuaTaskRoot **head) {
   task->global = G(L);
   task->thread = L;
-  task->execution = execution;
-  task->phase = phase;
-  task->offered = NULL;
-  task->link = task->detached || task->callback
-    ? &G(L)->task_shards[task->shard].head : &G(L)->tasks;
+  task->link = head;
   task->next = *task->link;
   if (task->next != NULL) task->next->link = &task->next;
   *task->link = task;
+}
+
+static void registertask (lua_State *L, LuaTaskRoot *task,
+                          LuaExecution *execution, int phase) {
+  task->execution = execution;
+  task->phase = phase;
+  task->offered = NULL;
+  linkroot(L, task, task->detached || task->callback
+    ? &G(L)->task_shards[task->shard].head : &G(L)->tasks);
 }
 
 /* The control lock serializes requests with retirement. Publish the task's
@@ -62,11 +66,15 @@ static void retirestop (LuaTaskRoot *task) {
     __atomic_fetch_sub(&task->global->task_stops, 1, __ATOMIC_RELEASE);
 }
 
-static void unregistertask (LuaTaskRoot *task) {
+static void unlinkroot (LuaTaskRoot *task) {
   *task->link = task->next;
   if (task->next != NULL) task->next->link = task->link;
   task->next = NULL;
   task->link = NULL;
+}
+
+static void unregistertask (LuaTaskRoot *task) {
+  unlinkroot(task);
   task->phase = LUA_TASK_COLLECTED;
   __atomic_store_n(&task->execution->task, NULL, __ATOMIC_RELEASE);
 }
@@ -325,6 +333,46 @@ static void releaseowner (lua_State *thread) {
              thread->task_mark_scan == 0 && !thread->task_nursery_pending);
   thread->task_roots = NULL;
   __atomic_store_n(&thread->task_owner, NULL, __ATOMIC_RELEASE);
+}
+
+/* A host coroutine can own private allocations without a scheduler. Wait
+** until the first managed userdata refill. Short calls pay no setup cost. */
+void luaTK_openhostheap (lua_State *L) {
+  global_State *g = G(L);
+  LuaTaskRoot *task;
+  if (L->host_cache || L->callback_owner || L->resume_with_parent ||
+      __atomic_load_n(&L->operation, __ATOMIC_ACQUIRE) ||
+      L->close_active || L->reclaiming || L->stack_peer || luaC_ingc(L) ||
+      L->policy || gethookmask(L) || !gcrunning(g) || luaW_iscollector(L) ||
+      luaQ_current() != NULL || L->errorJmp == NULL) return;
+  task = luaM_tryalloc(L, sizeof(*task));
+  if (task == NULL) return;
+  if (L->task_owner != NULL) {
+    luaM_free(L, task);
+    return;
+  }
+  *task = (LuaTaskRoot){0};
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  linkroot(L, task, &g->host_nurseries);
+  beginheap(L, task);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaC_traceobject(L, obj2gco(L));
+}
+
+void luaTK_endhostheap (lua_State *L, int status) {
+  global_State *g = G(L);
+  LuaTaskRoot *task = L->task_owner;
+  if (luaC_hastaskheap(L)) {
+    if (status == LUA_OK) luaC_endtask(L);
+    else luaC_sealtask(L);
+  }
+  luaC_freetaskroots(L);
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  luaC_retireseal(L);
+  releaseowner(L);
+  unlinkroot(task);
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  luaM_free(L, task);
 }
 
 /* The provider owns the stack until the protected call has restored

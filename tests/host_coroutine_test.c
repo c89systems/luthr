@@ -2415,6 +2415,95 @@ static int complete_record(lua_State *L) {
   return 2;
 }
 
+static unsigned released;
+
+static int release_payload(lua_State *L) {
+  int *p = lua_touserdata(L, 1);
+  require(p && *p == 37);
+  *p = 0;
+  released++;
+  return 0;
+}
+
+static int new_payload(lua_State *L) {
+  *(int *)lua_newuserdatauv(L, 1024, 0) = 37;
+  luaL_setmetatable(L, "host.payload");
+  return 1;
+}
+
+static void *collect_once(void *data) {
+  require(lua_gc(data, LUA_GCCOLLECT) == 0);
+  return NULL;
+}
+
+static int borrow_during_collection(lua_State *L) {
+  pthread_t thread;
+  int *p = lua_touserdata(L, 1);
+  lua_State *sibling = lua_tothread(L, 2);
+  require(p && sibling && *p == 37);
+  require(!pthread_create(&thread, NULL, collect_once, sibling));
+  require(!pthread_join(thread, NULL));
+  require(*p == 37 && lua_touserdata(L, 1) == p);
+  return 0;
+}
+
+static void check_host_lifetime(lua_State *L) {
+  int top = lua_gettop(L), n;
+  require(luaL_newmetatable(L, "host.payload"));
+  lua_pushcfunction(L, release_payload);
+  lua_setfield(L, -2, "__gc");
+  lua_pop(L, 1);
+  lua_pushcfunction(L, new_payload);
+  lua_setglobal(L, "payload");
+  /* Hold the shared host cache on a sibling. This coroutine needs its
+   * own allocation directory and is never submitted to a scheduler. */
+  lua_State *sibling = lua_newthread(L);
+  lua_State *co = lua_newthread(L);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(luaL_loadstring(co, "payload(); return 17") == LUA_OK);
+  require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
+  require(lua_tointeger(co, 1) == 17 && released == 1);
+  lua_pop(co, 1);
+  require(luaL_loadstring(co, "local x=payload(); coroutine.yield(x); "
+                              "return {x, payload()}") == LUA_OK);
+  require(lua_resume(co, NULL, 0, &n) == LUA_YIELD && n == 1);
+  int *p = lua_touserdata(co, 1);
+  require(p && *p == 37);
+  lua_pop(co, 1);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 1);
+  require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 1);
+  require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA && lua_touserdata(co, -1) == p);
+  require(lua_rawgeti(co, 1, 2) == LUA_TUSERDATA);
+  require(*(int *)lua_touserdata(co, -1) == 37);
+  lua_settop(co, 0);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 3);
+  require(luaL_loadstring(co, "error(payload(),0)") == LUA_OK);
+  require(lua_resume(co, NULL, 0, &n) == LUA_ERRRUN);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 3);
+  require(lua_type(co, -1) == LUA_TUSERDATA);
+  require(*(int *)lua_touserdata(co, -1) == 37);
+  require(lua_closethread(co, NULL) == LUA_ERRRUN);
+  lua_settop(co, 0);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 4);
+  require(lua_gc(L, LUA_GCSTOP) == 0);
+  require(luaL_loadstring(co, "payload()") == LUA_OK);
+  require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 0 && released == 4);
+  require(lua_gc(L, LUA_GCRESTART) == 0);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 5);
+  require(luaL_loadstring(co, "local collect, other=...; "
+                              "local x=payload(); collect(x,other); return x") ==
+          LUA_OK);
+  lua_pushcfunction(co, borrow_during_collection);
+  lua_pushthread(sibling);
+  lua_xmove(sibling, co, 1);
+  require(lua_resume(co, NULL, 2, &n) == LUA_OK && n == 1 && released == 5);
+  require(*(int *)lua_touserdata(co, 1) == 37);
+  lua_pop(co, 1);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 6);
+  lua_settop(L, top);
+}
+
 static void check_concurrent_creation(lua_State *L) {
   struct collection_run run = {lua_newthread(L), 0, 0};
   pthread_t thread;
@@ -2527,6 +2616,7 @@ int main(int argc, char **argv) {
   check_storage(L);
   check_allocation_handoff(L);
   check_suspended_publication(L);
+  check_host_lifetime(L);
   check_concurrent_creation(L);
   check_sibling_runs(L);
   check_userdata_layouts(L);
