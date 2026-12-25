@@ -2199,11 +2199,17 @@ static int read_native_registry(lua_State *L) {
           LUA_TNUMBER);
   require(lua_tointeger(L, -1) == 35);
   lua_pop(L, 1);
+  require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 59);
+  lua_pop(L, 1);
   blocked_leaf(L);
   for (int i = 0; i < 2; ++i) {
     require(lua_getfield(L, LUA_REGISTRYINDEX, native_registry_probe) ==
             LUA_TNUMBER);
     require(lua_tointeger(L, -1) == 36);
+    lua_pop(L, 1);
+    require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 61);
     lua_pop(L, 1);
   }
   unsigned *payload = luaL_checkudata(L, 1, "luthr.registry-read");
@@ -2214,6 +2220,9 @@ static int read_native_registry(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
   lua_pushinteger(L, 60);
   require(luaL_ref(L, LUA_REGISTRYINDEX) == ref);
+  require(lua_rawgeti(L, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 60);
+  lua_pop(L, 1);
   native_operation_done();
   return 1;
 }
@@ -2248,6 +2257,9 @@ static void native_registry_without_slot(struct fixture *f) {
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  /* A cached location must see a sibling's same-type replacement. */
+  lua_pushinteger(f->main, 61);
+  lua_rawseti(f->main, LUA_REGISTRYINDEX, ref);
   lua_pushinteger(f->main, 36);
   lua_setfield(f->main, LUA_REGISTRYINDEX, native_registry_probe);
   submit(f, 1, "wait_for_native_operation(); return 52", 0);
@@ -2777,6 +2789,42 @@ static int field_without_managed_slot(lua_State *L) {
     native_operation_done();
   lua_pushinteger(L, 1);
   return 1;
+}
+
+static int replacement_guard(lua_State *L) {
+  lua_Integer value = luaL_checkinteger(L, 1);
+  require(value > 100 && value <= 150);
+  require((luaQ_current()->managed_depth != 0) == (value > 125));
+  lua_pushinteger(L, value + 1000);
+  return 1;
+}
+
+static int change_guard(lua_State *L) {
+  lua_Integer value = luaL_checkinteger(L, 1);
+  if (value == 100 || value == 125 || value == 150) {
+    if (value == 100)
+      lua_pushcfunction(L, replacement_guard);
+    else if (value == 125)
+      luaQ_pushmanaged(L, replacement_guard, 0);
+    else
+      lua_getglobal(L, "assert");
+    lua_setglobal(L, "guard");
+  }
+  return 1;
+}
+
+static void native_loop_rebind(struct fixture *f) {
+  init(f, 1);
+  lua_pushcfunction(f->main, change_guard);
+  lua_setglobal(f->main, "change_guard");
+  /* The current callee was loaded before the argument changed its binding.
+   * Only the next iteration should see the new function and its call kind. */
+  submit(f, 0,
+         "guard=assert; local step=change_guard; local sum=0; "
+         "for i=1,200 do sum=sum+guard(step(i)) end; "
+         "return sum", 0);
+  require(collect(f, 0, LUA_OK) == 70100);
+  finish(f);
 }
 
 static int native_loop_identity(lua_State *L) {
@@ -5528,6 +5576,8 @@ int main(int argc, char **argv) {
         "assert(run(native_table_operation,200)==200); "
         "return run(add,50)",
         1);
+  else if (strcmp(argv[1], "native_loop_rebind") == 0)
+    native_loop_rebind(f);
   else if (strcmp(argv[1], "native_loop_result_without_slot") == 0 ||
            strcmp(argv[1], "native_loop_result_gc") == 0 ||
            strcmp(argv[1], "native_loop_result_counted") == 0) {

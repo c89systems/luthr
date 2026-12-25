@@ -276,54 +276,60 @@ enum { LUA_HASH_CELL_TAG_BITS = 7, LUA_HASH_CELL_BODY_BITS = 45 };
 #define LUA_HASH_CELL_STEP (LUA_HASH_CELL_LIMIT << LUA_HASH_CELL_TAG_BITS)
 #define LUA_HASH_CELL_EPOCH (~(LUA_HASH_CELL_STEP - 1))
 
-/* Check the actual key and tag, even when reusing a slot after an opaque
-** call. The hint carries no object or function pointer across that call. */
-l_sinline lua_CFunction lightindexslot (const Node *node, TString *key) {
+l_sinline int lightindexslot (const Node *node, TString *key,
+                              TValue *value, int nativeonly) {
+  lu_byte tag;
   if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) != ctb(LUA_VSHRSTR) ||
-      __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) != obj2gco(key) ||
-      __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) != LUA_VLCF) return NULL;
-  return __atomic_load_n(&node->u.value_.f, __ATOMIC_ACQUIRE);
+      __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) != obj2gco(key))
+    return 0;
+  tag = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
+  if (nativeonly ? tag != LUA_VLCF : !tagislcf(tag)) return 0;
+  settt_(value, tag);
+  __atomic_load(&node->u.value_, &value->value_, __ATOMIC_ACQUIRE);
+  return 1;
 }
 
-/* A light C function occupies a single atomic payload in a flat node.
-** Retain storage admission through validation. A split image without
-** compact cells may update the tag and payload independently. */
-l_sinline __attribute__((always_inline)) lua_CFunction luaH_readlightfield (
-    Table *table, TString *key, unsigned *hint) {
+/* Only the bucket number survives an opaque call. Reload the current
+** value under storage admission. A native method requires an ordinary C
+** function. A captured field can also carry a managed call kind.
+** A split image without compact cells may update the tag and payload
+** independently, so it requires ordinary dispatch. */
+l_sinline __attribute__((always_inline)) int luaH_readcallfield (
+    Table *table, TString *key, unsigned *hint, TValue *function, int nativeonly) {
   uint64_t layout;
   const Node *nodes;
-  lua_CFunction function;
   unsigned size, index, steps;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  if (layout & 1) return NULL;
+  if (layout & 1) return 0;
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  if (luaH_hashdir(nodes) != NULL || luaH_recordshape(nodes) != 0) return NULL;
+  if (luaH_hashdir(nodes) != NULL || luaH_recordshape(nodes) != 0) return 0;
   if ((layout & LUA_TABLE_SPLIT_VALUES) && !(nodes->u.hashflags & LUA_HASH_CELLS))
-    return NULL;
+    return 0;
   size = twoto(nodes->u.lsize);
   index = *hint;
-  if (index < size && (function = lightindexslot(nodes + index, key)) != NULL)
+  if (index < size &&
+      lightindexslot(nodes + index, key, function, nativeonly))
     goto found;
   index = lmod(key->hash, size);
   for (steps = 0; steps < 3 && index < size; steps++) {
     const Node *node = nodes + index;
     int next;
-    if ((function = lightindexslot(node, key)) != NULL) goto found;
+    if (lightindexslot(node, key, function, nativeonly)) goto found;
     next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
     if (next == 0) break;
     index += cast_uint(next);
   }
-  return NULL;
+  return 0;
  found:
   /* A populated compact cell supersedes the flat value, including
   ** when the name has been deleted or rebound to a Lua closure. */
   if ((layout & LUA_TABLE_SPLIT_VALUES) &&
       (__atomic_load_n(&luaH_hashcell(nodes, nodes + index)->word,
                        __ATOMIC_ACQUIRE) & LUA_HASH_CELL_TAG))
-    return NULL;
-  if (!luaH_samelayout(table, layout)) return NULL;
+    return 0;
+  if (!luaH_samelayout(table, layout)) return 0;
   if (*hint != index) *hint = index;
-  return function;
+  return 1;
 }
 
 l_sinline uint64_t luaH_hashcellbody (uint64_t word) {
@@ -634,14 +640,22 @@ l_sinline __attribute__((always_inline)) int luaH_scanfield (
   return luaH_scanflatshort(table, nodes, key, layout, value, indexing);
 }
 
-/* The host borrower has exclusive use of this hint. The storage ticket
+/* The host can borrow a hint before its first string. Other stacks use
+** the private cache only when it already exists. */
+l_sinline LuaRegistryReference *luaH_refhint (lua_State *L) {
+  if (L->host_cache) return &G(L)->host_reference;
+  return L->strcache != NULL ? &L->strcache->reference : NULL;
+}
+
+/* The stack owner has exclusive use of this hint. The storage ticket
 ** retains a matching registry and its blocks through the read. Array
 ** growth preserves published slots. Same-type writes need not advance
 ** a version, so always read the current value from the slot. */
-l_sinline int luaH_cachedref (global_State *g, lua_Integer key, TValue *value) {
-  const LuaRegistryReference *hint = &g->host_reference;
-  uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
-  if (hint->key == key && hint->binding == binding &&
+l_sinline int luaH_cachedref (lua_State *L, lua_Integer key, TValue *value) {
+  const LuaRegistryReference *hint = luaH_refhint(L);
+  global_State *g = G(L);
+  if (hint && hint->key == key &&
+      hint->binding == __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE) &&
       luaH_samelayout(hint->table, hint->layout)) {
     const LuaHashPart *part = hint->part;
     uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);

@@ -253,6 +253,7 @@ typedef struct LuaStringCache {
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
   LuaPointerRead pointer;
+  LuaRegistryReference reference;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
 #if LUA_MATCH_CACHE_SIZE
   LuaMatchCache matches[LUA_MATCH_CACHE_SIZE];

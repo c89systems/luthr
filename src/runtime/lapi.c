@@ -1683,8 +1683,7 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
     TValue value;
-    if ((L->host_cache && luaH_cachedref(G(L), n, &value)) ||
-        luaH_readref(L, n, &value)) {
+    if (luaH_cachedref(L, n, &value) || luaH_readref(L, n, &value)) {
       setobj2s(L, L->top.p, &value);
       api_incr_top(L);
       result = ttype(&value);

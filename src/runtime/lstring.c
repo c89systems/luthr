@@ -666,6 +666,7 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     if (cache == NULL) return NULL;
     cache->epoch = 0;
     cache->pointer.epoch = 0;
+    cache->reference.key = 0;
     cache->native_string_epoch = 0;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     cache->registry_mask = fields - 1;

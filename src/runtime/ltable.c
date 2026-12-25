@@ -4721,7 +4721,7 @@ static int tryreferencepart (lua_State *L, Table *table, LuaHashPart *part,
 ** leaving holes, conversions and any concurrent edits to the full lookup. */
 int luaH_readref (lua_State *L, lua_Integer key, TValue *value) {
   global_State *g = G(L);
-  LuaRegistryReference *hint = L->host_cache ? &g->host_reference : NULL;
+  LuaRegistryReference *hint = luaH_refhint(L);
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
   Table *table;
   TValue registry;
@@ -6787,14 +6787,14 @@ l_sinline LUA_ARM_INLINE int readshortslot (global_State *g, lua_State *L, Table
 lua_CFunction luaH_readlightmethod (Udata *object, TString *key, unsigned *hint) {
   uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
   Table *table;
-  lua_CFunction function;
+  TValue function;
   if (version & 1) return NULL;
   table = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
   if (table == NULL) return NULL;
-  function = luaH_readlightfield(table, key, hint);
+  if (!luaH_readcallfield(table, key, hint, &function, 1)) return NULL;
   if (__atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) != version)
     return NULL;
-  return function;
+  return fvalue(&function);
 }
 
 luaAT_entry(, int, luaH_readshortstr,

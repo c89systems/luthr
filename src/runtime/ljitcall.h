@@ -271,10 +271,10 @@ l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
   TValue table;
   if (!readcapture(frame->thread, frame->closure, &table, index)) return 0;
   if (frame->detached != NULL && ttistable(&table)) {
-    lua_CFunction f = luaH_readlightfield(hvalue(&table), tsvalue(key),
-                                         &frame->index_hint);
-    if (f != NULL) {
-      setfvalue(dst, f);
+    TValue function;
+    if (luaH_readcallfield(hvalue(&table), tsvalue(key), &frame->index_hint,
+                           &function, 0)) {
+      setobj(frame->thread, dst, &function);
       return 1;
     }
   }

@@ -133,8 +133,10 @@ world is stopped at the end of tracing, before sweep can reuse addresses.
 
 ### Registry references and binding caches
 
-The borrower can also remember the location of one integer registry
-reference. Under a storage ticket, `lua_rawgeti`
+A serial host can remember the location of one integer registry reference
+across coroutine handoffs. Other stacks keep their own location in the
+string cache when one already exists. Reading a reference never allocates
+a cache. Under a storage ticket, `lua_rawgeti`
 checks the registry binding, table layout and block version before
 following the cached pointers. It reads the tag and payload on every
 lookup and verifies that the partition stayed stable. This lets a host
@@ -1148,8 +1150,10 @@ parent's stack, the ordered object scopes handle the lookup.
 
 Between native calls a detached loop can remember a bucket number for
 a light C function in a captured table. Each lookup reloads the capture,
-checks the key and function tag, reads the current function and validates
-the layout under storage admission. No slot address or function pointer
+checks the key and reads the current function together with its call
+kind (ordinary C, managed C or a built-in leaf operation). The loop
+validates the table layout and any overriding compact cell before using
+the result under storage admission. No slot address or function pointer
 survives the call. A published C frame also records its depth and minimum
 stack reserve. While that observation is valid, a matching `lua_settop`
 can return immediately. For a positive index above the top and within
