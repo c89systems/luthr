@@ -463,6 +463,9 @@ In compiled loops, the x86-64, AArch64 and ARMhf emitters select a
 fixed call path when the loop needs only a stack claim and the
 bytecode passes one argument and requests one result. Loops that
 borrow table storage keep a single result handler across call sites.
+Both table and userdata `__index` calls resume with a shared storage
+ticket because the following instructions can read table layouts.
+The return path skips the stack-only ownership check for these calls.
 The compiler folds fixed counts into the usual dispatch code. The VM
 still checks the current callee, poll budget and hooks each time. A
 light C function gets a normal C frame with the argument on the stack.

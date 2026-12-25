@@ -366,6 +366,14 @@ static int rebind_loop_fields(lua_State *L) {
   require(calls != NULL && lua_gettop(L) == 2);
   require(strcmp(luaL_checkstring(L, 2), "value") == 0);
   if (++*calls == 300) {
+    /* Reenter Lua and grow the stack while a mixed loop is suspended.
+     * The next field read must use the relocated frame and new method. */
+    require(lua_checkstack(L, 2048));
+    require(luaL_loadstring(L, "local row = ...; return row.value") == LUA_OK);
+    lua_pushvalue(L, 1);
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    require(*calls == 301 && lua_tointeger(L, -1) == 2);
+    lua_pop(L, 1);
     require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
     lua_pushcfunction(L, sequence_step);
     lua_setfield(L, -2, "accept");

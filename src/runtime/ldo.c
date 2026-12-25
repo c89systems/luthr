@@ -1412,10 +1412,11 @@ l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
     frame->stack_ticket = 1;
     return luaX_claimcarrierstorage(L, requests);
   }
-#else
-  UNUSED(method);
 #endif
-  frame->stack_ticket = frame->stack_only &&
+  /* Both __index paths resume a sequence that reads table storage.
+  ** Skip the stack-only test on the way back from either method. */
+  lua_assert(!method || !frame->stack_only);
+  frame->stack_ticket = !method && frame->stack_only &&
     luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL;
   return frame->stack_ticket ? luaX_trycarrier(L, requests)
                              : luaX_trysharedaccess(L, requests);
@@ -2048,7 +2049,9 @@ luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
   return loopresults(frame, func, at, publish, GETARG_B(*at), GETARG_C(*at));
 }
 
-luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopunary,
+/* Keep the hot unary entry on a cache line boundary as the general
+** result handler and field sequences change size. */
+luaAT_entry(FIELD_SEQUENCE __attribute__((aligned(64))), int, luaD_tryloopunary,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
