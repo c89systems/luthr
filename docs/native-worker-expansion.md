@@ -45,6 +45,15 @@ ordinary 10 ms slice. The scheduler checks both conditions at each
 poll. A native return waiting for the slot takes priority. FIFO peers
 ahead of a continuation still get their short turn.
 
+Large Lua heaps can also affect the first turn. If the last task in
+the ordinary queue holds at least 128 KiB, a new FIFO task that reaches
+128 KiB and fills or exceeds the page reuse budget can finish a 2 ms
+turn. This limits the number of suspended heaps when the allocator
+cannot reuse enough pages. A permit cached by the running task, a
+pending handoff or an external yield prevents this extension. A peer
+blocked in C can still request immediate reentry. Queue order stays
+the same.
+
 When that single slot also has only one native permit, an idle worker
 checks progress on an offered slot every 2 ms. Otherwise the interval
 is 100 microseconds. A refreshed offer indicates progress and postpones

@@ -587,7 +587,9 @@ size_t luaM_sparelimit (const global_State *g) {
 
 /* The caller has already detached the page from every allocation and sweep
 ** cursor. A refill builds a fresh image even if the OS kept the old bytes. */
-static int keepsparepage (global_State *g, LuaAllocPage *page) {
+static __attribute__((noinline)) int keepsparepage (lua_State *L,
+                                                    LuaAllocPage *page) {
+  global_State *g = G(L);
   size_t bytes, limit = luaM_sparelimit(g);
   unsigned pool = page->pool;
   LuaAllocPage **head, ***tail;
@@ -598,8 +600,17 @@ static int keepsparepage (global_State *g, LuaAllocPage *page) {
   ** Reuse at most two pages across automatic cycles. Never advise foreign
   ** storage or rebuild the reserve during an explicit full collection. */
   if (g->allocator.function != luaAL_builtin) {
+    /* Leave mid-trace trims to the allocator. Cycling the small reserve
+    ** on each local sweep displaces pages needed by the next task. */
+    if (luaMP_taskprivate(page) && L->task_nursery != LUA_NURSERY_SEALED)
+      return 0;
+    /* Retired pages may arrive after the full cycle has ended. A private
+    ** return belongs to the running task and can refill the reserve once
+    ** the collector has finished, even before the next trace starts. */
     if (__atomic_load_n(&g->full_trace_epoch, __ATOMIC_ACQUIRE) ==
-        luaC_traceepoch(g)) return 0;
+        luaC_traceepoch(g) &&
+        (!luaMP_taskprivate(page) || luaC_tracing(L) || luaC_sweeping(L)))
+      return 0;
     if (limit < page->bytes) return 0;
   }
   bytes = __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED);
@@ -720,7 +731,7 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
     /* Host stacks are swept individually. Their page reaches the same
     ** detached state through the last block return, outside page sweep. */
-    if ((!swept && pool != LUA_ALLOC_HOST_THREAD_POOL) || !keepsparepage(g, page))
+    if ((!swept && pool != LUA_ALLOC_HOST_THREAD_POOL) || !keepsparepage(L, page))
       callfrealloc(L, luaMP_backing(page),
                    page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   }
@@ -1237,7 +1248,7 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   /* Full task pages can refill from the same reserve as swept pages.
   ** Return their backing there too, so successive tasks do not repeatedly
   ** fault in pages released by the system allocator. */
-  else if (G(L)->allocator.function != luaAL_builtin || !keepsparepage(G(L), page))
+  else if (!keepsparepage(L, page))
     callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }

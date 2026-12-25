@@ -163,6 +163,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     parked cancel_parked idle_notifications local_spawn_cache private_spawn_cache spawn_bursts spawn_handoff local_children
     detached_early_wake detached_saved_wake native_recall_after_idle standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
+    timed_large_peer
     timed_metadata_progress timed_slice timed_native_slice timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
@@ -181,6 +182,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_native_allocation_incremental nursery_native_allocation_generational
     nursery_native_strings_incremental nursery_native_strings_generational
     nursery_recycled_pages_incremental nursery_recycled_pages_generational
+    nursery_custom_pages_incremental nursery_custom_pages_generational
     nursery_full_incremental nursery_full_generational
     nursery_full_cutoff_incremental nursery_full_cutoff_generational)
   add_test(NAME scheduler_${case} COMMAND scheduler_test ${case})

@@ -495,14 +495,15 @@ void __wrap_luaCT_pause(LuaFiber *fiber) {
   __real_luaCT_pause(fiber);
 }
 
-static void initlimits(struct fixture *f, unsigned slots, unsigned native) {
+static void initwithstate(struct fixture *f, unsigned slots, unsigned native,
+                          lua_State *L) {
   LuaSchedulerConfig config = {.slots = slots,
                                .carriers = slots + native,
                                .native_limit = native,
                                .quantum_polls = 1,
                                .callback_limit = 1};
   fixture = f;
-  f->main = luaL_newstate();
+  f->main = L;
   require(f->main != NULL);
   luaL_openlibs(f->main);
   require(pthread_mutex_init(&f->mutex, NULL) == 0);
@@ -517,6 +518,10 @@ static void initlimits(struct fixture *f, unsigned slots, unsigned native) {
     f->parallel_check = 1;
     require(pthread_barrier_init(&f->parallel, NULL, 2) == 0);
   }
+}
+
+static void initlimits(struct fixture *f, unsigned slots, unsigned native) {
+  initwithstate(f, slots, native, luaL_newstate());
 }
 
 static void init(struct fixture *f, unsigned slots) { initlimits(f, slots, 1); }
@@ -755,12 +760,35 @@ static int check_native_slice(lua_State *L) {
   return 1;
 }
 
-static void timed_slice(struct fixture *f, int continuation, int retained) {
+static void *backing(void *context, void *block, size_t old, size_t size);
+
+static int poll_large_peer(lua_State *L) {
+  struct fixture *f = fixture;
+  lua_lock(L);
+  __atomic_fetch_add(&f->poll_time_ns, 250000, __ATOMIC_RELAXED);
+  luaQ_poll(L);
+  require(__atomic_load_n(&f->started, __ATOMIC_ACQUIRE) == 1);
+  __atomic_fetch_add(&f->poll_time_ns, 1749999, __ATOMIC_RELAXED);
+  luaQ_poll(L);
+  require(__atomic_load_n(&f->started, __ATOMIC_ACQUIRE) == 1);
+  __atomic_fetch_add(&f->poll_time_ns, 1, __ATOMIC_RELAXED);
+  luaQ_poll(L);
+  require(__atomic_load_n(&f->started, __ATOMIC_ACQUIRE) == SLICE_PEERS);
+  lua_unlock(L);
+  return 0;
+}
+
+enum slice_kind { NORMAL, RETAINED, NATIVE, LARGE_PEER };
+
+static void timed_slice(struct fixture *f, int continuation, enum slice_kind kind) {
   const char *chunk = "mark_running(); poll_slice(...); return 10";
   f->poll_time_ns = 1;
-  init(f, 1);
+  if (kind == LARGE_PEER)
+    initwithstate(f, 1, 1, lua_newstate(backing, f, 42));
+  else
+    init(f, 1);
   f->scheduler.config.quantum_polls = 0;
-  if (retained == 2) {
+  if (kind == NATIVE) {
     require(luaL_newmetatable(f->main, "native.resource"));
     lua_pushcfunction(f->main, finalize);
     lua_setfield(f->main, -2, "__gc");
@@ -772,7 +800,8 @@ static void timed_slice(struct fixture *f, int continuation, int retained) {
     chunk = "local resource=begin_native_slice(); "
             "advance(250000); advance(9749999); advance(1); "
             "return check_native_slice(resource)";
-  } else if (retained) {
+  } else if (kind != NORMAL) {
+    if (kind == LARGE_PEER) managed(f->main, "poll_large_peer", poll_large_peer);
     if (continuation)
       chunk = "coroutine.yield(); mark_running(); poll_retained(false); "
               "local rows={}; for i=1,8192 do rows[i]={i,i+1} end; "
@@ -795,8 +824,14 @@ static void timed_slice(struct fixture *f, int continuation, int retained) {
   while (f->waiting == 0)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  for (unsigned i = 1; i <= SLICE_PEERS; i++)
-    submit(f, i, "started(...); return ...", (int)i);
+  for (unsigned i = 1; i <= SLICE_PEERS; i++) {
+    const char *peer = "started(...); return ...";
+    if (kind == LARGE_PEER && i == 1)
+      peer = "started(...); poll_retained(false); local rows={}; "
+             "for i=1,8192 do rows[i]={i,i+1} end; "
+             "poll_large_peer(); return rows[1][1]";
+    submit(f, i, peer, (int)i);
+  }
   require(collect(f, 0, LUA_OK) == 10);
   for (unsigned i = 1; i <= SLICE_PEERS; i++)
     require(collect(f, i, LUA_OK) == (lua_Integer)i);
@@ -4426,10 +4461,15 @@ static void remember_spare_pages(struct fixture *f) {
     f->spare_pages[i] = (uintptr_t)page;
 }
 
-static void nursery_recycled_pages(struct fixture *f, int generational) {
-  init(f, 1);
+static void nursery_recycled_pages(struct fixture *f, int generational,
+                                   int custom) {
+  if (custom)
+    initwithstate(f, 1, 1, lua_newstate(backing, f, 42));
+  else
+    init(f, 1);
   managed(f->main, "recycled_page", nursery_recycled_page);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  if (custom) lua_gc(f->main, LUA_GCCOLLECT);
   /* A task returning only a scalar can give its private backing directly
    * to the next task without waiting for a shared collection. */
   submit(f, 0, "local rows={}; for i=1,4096 do rows[i]={} end; return #rows", 0);
@@ -4440,6 +4480,16 @@ static void nursery_recycled_pages(struct fixture *f, int generational) {
          "assert(recycled_page(rows)); "
          "for i=1,#rows do assert(next(rows[i])==nil) end; return #rows", 0);
   require(collect(f, 1, LUA_OK) == 4096);
+  if (custom) {
+    global_State *g = G(f->main);
+    require(g->allocation_spare_bytes != 0 &&
+            g->allocation_spare_bytes <= 2 * g->allocation_page_target);
+    lua_gc(f->main, LUA_GCCOLLECT);
+    require(g->allocation_spare_bytes == 0);
+    finish(f);
+    require(f->live == 0);
+    return;
+  }
   lua_gc(f->main, LUA_GCSTOP);
   require(luaL_dostring(f->main, "local rows={}; "
                                  "for i=1,50000 do rows[i]={} end; "
@@ -5212,15 +5262,17 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "timed_metadata_progress") == 0)
     metadata_progress(f, 0);
   else if (strcmp(argv[1], "timed_slice") == 0)
-    timed_slice(f, 0, 0);
+    timed_slice(f, 0, NORMAL);
   else if (strcmp(argv[1], "timed_native_slice") == 0)
-    timed_slice(f, 0, 2);
+    timed_slice(f, 0, NATIVE);
+  else if (strcmp(argv[1], "timed_large_peer") == 0)
+    timed_slice(f, 0, LARGE_PEER);
   else if (strcmp(argv[1], "timed_continuation_slice") == 0)
-    timed_slice(f, 1, 0);
+    timed_slice(f, 1, NORMAL);
   else if (strcmp(argv[1], "timed_retained_slice") == 0)
-    timed_slice(f, 1, 1);
+    timed_slice(f, 1, RETAINED);
   else if (strcmp(argv[1], "timed_retained_start") == 0)
-    timed_slice(f, 0, 1);
+    timed_slice(f, 0, RETAINED);
   else if (strcmp(argv[1], "early_incremental") == 0)
     wake_before_publication(f, 0);
   else if (strcmp(argv[1], "early_generational") == 0)
@@ -5564,9 +5616,13 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "nursery_native_strings_generational") == 0)
     nursery_native_strings(f, 1);
   else if (strcmp(argv[1], "nursery_recycled_pages_incremental") == 0)
-    nursery_recycled_pages(f, 0);
+    nursery_recycled_pages(f, 0, 0);
   else if (strcmp(argv[1], "nursery_recycled_pages_generational") == 0)
-    nursery_recycled_pages(f, 1);
+    nursery_recycled_pages(f, 1, 0);
+  else if (strcmp(argv[1], "nursery_custom_pages_incremental") == 0)
+    nursery_recycled_pages(f, 0, 1);
+  else if (strcmp(argv[1], "nursery_custom_pages_generational") == 0)
+    nursery_recycled_pages(f, 1, 1);
   else if (strcmp(argv[1], "nursery_full_incremental") == 0)
     nursery_full(f, 0);
   else if (strcmp(argv[1], "nursery_mark_incremental") == 0)

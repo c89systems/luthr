@@ -1520,6 +1520,17 @@ l_sinline size_t taskfootprint (lua_State *L, LuaScheduledTask *task) {
                                 : task->root.heap.old_bytes;
 }
 
+/* The outgoing task can release the slot before it rejoins the queue.
+** Sample at expiry, when the next task actually needs to decide whether
+** to hand off. Only read the saved footprint while the queue owns it. */
+static int retainedpeer (LuaExecutionSlot *slot) {
+  int large;
+  luaX_checksync(pthread_mutex_lock(&slot->mutex));
+  large = slot->tail != NULL && slot->tail->slice_live >= RETAINED_HEAP_BYTES;
+  luaX_checksync(pthread_mutex_unlock(&slot->mutex));
+  return large;
+}
+
 static void poll (LuaExecution *execution, lua_State *L) {
   LuaScheduledTask *task = execution->context;
   LuaScheduler *s = task->scheduler;
@@ -1585,12 +1596,21 @@ static void poll (LuaExecution *execution, lua_State *L) {
     if (serial && !task->external && task->turn != TURN_PEER && !publishing &&
         execution->allocation_cache != NULL && execution->native_depth == 0 &&
         __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
-      /* Lua heap size excludes the native allocations behind userdata.
-      ** Give a sustained native burst one normal slice to release them
-      ** before opening another working set. Recheck at every poll. */
       if (task->dispatches == 1) {
+        /* A sustained native burst can hold resources the heap size
+        ** check cannot see. Recheck both conditions at every poll. */
         if (L->task_finalizable && cachednative(task) &&
             now - task->slice_deadline < SERIAL_SLICE_NS - FIRST_SERIAL_SLICE_NS)
+          return;
+        /* Keep the first FIFO handoff prompt. A second large graph
+        ** that exceeds the reuse budget can otherwise cause every task
+        ** in the queue to fault in new pages before any can finish. */
+        task->slice_live = taskfootprint(L, task);
+        if (task->turn == TURN_NORMAL && task->slice_live >= RETAINED_HEAP_BYTES &&
+            task->slice_live >= luaM_sparelimit(s->global) &&
+            !cachednative(task) &&
+            now - task->slice_deadline < DEFAULT_SLICE_NS - FIRST_SERIAL_SLICE_NS &&
+            retainedpeer(task->slot))
           return;
       }
       else {

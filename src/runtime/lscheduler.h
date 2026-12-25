@@ -89,7 +89,7 @@ struct LuaScheduledTask {
   lu_byte turn;  /* queue position at dispatch */
   uint64_t native_deadline;  /* expiry after the first contended Lua poll */
   uint64_t minor_deadline;  /* owner's initial slice for an explicit minor */
-  size_t slice_live;  /* private bytes observed at the start of this slice */
+  size_t slice_live;  /* private bytes at slice start or first timed handoff */
   size_t ready_live;  /* last owned sample of the task-private heap */
   uint64_t ready_deadline;  /* set on the first preferential bypass */
   LuaCarrier *write_carrier;  /* time-limited preference after hash collisions */

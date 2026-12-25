@@ -839,9 +839,14 @@ Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. A refill rebuilds
 the page and initializes every new coroutine with its own identity.
 With a custom allocator the VM can retain up to two full-sized empty
-pages in total between automatic cycles. These pages remain charged to
-the allocator. Full collection, emergency collection, allocator replacement
-and shutdown release the reserve through the allocator that provided it.
+pages in total between automatic cycles. A finishing task can return
+private pages to that reserve after a full trace and sweep finish.
+Local sweeps during task execution release trimmed pages directly.
+Pages retired
+by the full collection itself cannot refill the reserve. The reserve
+remains charged to the allocator. Full collection, emergency collection,
+allocator replacement and shutdown release it through the allocator
+that provided it.
 
 ### Nursery lifetime and allocation charges
 
