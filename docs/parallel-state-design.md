@@ -1022,7 +1022,10 @@ own stacks at a safepoint.
 
 The strong table scanner copies references from up to 32 hash slots at
 a time. It checks the table layout and any partition version before
-following those references. Hash order can scatter objects across pages,
+following those references. If a partition writer overlaps a snapshot,
+the scanner can try that chunk up to eight times. A layout conflict,
+a stop request or persistent contention returns the table to the work
+queue. Hash order can scatter objects across pages,
 so the marker asks the processor to prefetch all the object headers in
 each validated batch before it marks the first object.
 

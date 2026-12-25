@@ -7,7 +7,7 @@
 #include "ltableaccess.h"
 
 /* One chunk uses at most 512 bytes of pointer snapshots on a carrier stack.
-** There is no retry loop, allocation, safepoint or object ownership here.
+** A chunk never allocates, takes ownership or crosses a safepoint.
 ** Admission retains old buffers; sequence validation protects split values.
 ** Structural moves shade their old edges before moving them across chunks. */
 #define TRACE_SLOTS 32
@@ -55,20 +55,29 @@ l_sinline int scanpart (lua_State *L, LuaTraceWork *work, Table *table,
     GCObject *edges[TRACE_SLOTS * 2];
     unsigned slots = end - first, count;
     uint64_t sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-    uint64_t revision = part != NULL ?
-      __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) : 0;
-    if ((sequence | revision) & 1) return 0;
+    unsigned retries = 0;
+    if (sequence & 1) return 0;
     if (slots > TRACE_SLOTS) slots = TRACE_SLOTS;
-    count = luaH_tracechunk(part == NULL && (sequence & LUA_TABLE_SPLIT_VALUES) ?
-                            G(L) : NULL,
-                            view, first, slots, hash,
-                            part == NULL ? sequence : 0, edges);
-    /* Never inspect the target header before the tag/payload pair is valid. */
-    if (count == UINT_MAX ||
-        (part != NULL &&
-         __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) != revision) ||
-        !luaH_samelayout(table, sequence))
-      return 0;
+    for (;;) {
+      uint64_t revision = part != NULL ?
+        __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) : 0;
+      if (!(revision & 1)) {
+        count = luaH_tracechunk(part == NULL && (sequence & LUA_TABLE_SPLIT_VALUES) ?
+                                G(L) : NULL, view, first, slots, hash,
+                                part == NULL ? sequence : 0, edges);
+        /* Never inspect a target until its tag and payload are validated. */
+        if (count == UINT_MAX) return 0;
+        if (part == NULL ||
+            __atomic_load_n(&part->version, __ATOMIC_ACQUIRE) == revision) {
+          if (!luaH_samelayout(table, sequence)) return 0;
+          break;
+        }
+      }
+      /* A single partition update should not discard every earlier chunk.
+      ** Requeue the table if the writer stalls or a stop is pending. */
+      if (++retries == 8 || luaW_stopped(&G(L)->world)) return 0;
+      lua_spinpause();
+    }
     if (young != NULL && !*young) {
       unsigned i;
       for (i = 0; i < count; i++) {

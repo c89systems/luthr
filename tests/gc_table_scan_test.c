@@ -29,7 +29,7 @@ static struct {
   int index, armed, entered, release, written, relocate, pause, pause_release,
       remember, first_write, fields, record, list, cards, scalar_cards,
       promotion, leaf, leaf_survivor, leaf_record;
-  int retirement, drained;
+  int retirement, drained, reference;
   uint64_t initial_layout;
   unsigned chunks;
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
@@ -85,6 +85,8 @@ int __wrap_luaC_scanstrong(lua_State *L, LuaTraceWork *work, Table *table) {
   result = __real_luaC_scanstrong(L, work, table);
   if (interrupted)
     require(result == 0);
+  if (scanning && probe.reference && probe.entered)
+    require(result == 1); /* one concurrent replacement must not restart the scan */
   scanning = 0;
   return result;
 }
@@ -125,7 +127,13 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
   }
   if (scanning && probe.scalar_cards && !probe.entered)
     require(!hash && first == LUA_ARRAY_CARD_SLOTS);
-  if (scanning && !probe.relocate && !probe.remember && !probe.first_write &&
+  if (scanning && probe.reference) {
+    /* Replace the entry between snapshot and validation of its partition. */
+    if (!hash && found != UINT_MAX)
+      for (unsigned i = 0; i < found; ++i)
+        if (edges[i] == probe.child)
+          hold();
+  } else if (scanning && !probe.relocate && !probe.remember && !probe.first_write &&
       !probe.promotion && !probe.leaf)
     hold();
   return found;
@@ -206,6 +214,12 @@ static void *write_values(void *unused) {
     luaW_start(L);
     lua_unlock(L);
     return NULL;
+  } else if (probe.reference) {
+    luaL_unref(L, LUA_REGISTRYINDEX, probe.reference);
+    lua_newtable(L);
+    lua_pushinteger(L, 84);
+    lua_rawseti(L, -2, 1);
+    require(luaL_ref(L, LUA_REGISTRYINDEX) == probe.reference);
   } else if (probe.leaf) {
     require(lua_rawgeti(L, probe.index, 1) == LUA_TTABLE);
     lua_newtable(L);
@@ -353,7 +367,13 @@ int main(int argc, char **argv) {
     lua_newtable(L);
     lua_gc(L, LUA_GCCOLLECT);
   }
-  if (probe.record) {
+  if (strncmp(argv[1], "reference_", 10) == 0) {
+    lua_newtable(probe.writer);
+    probe.child = (GCObject *)lua_topointer(probe.writer, -1);
+    probe.reference = luaL_ref(probe.writer, LUA_REGISTRYINDEX);
+    require(probe.reference > 0);
+    lua_pushvalue(L, LUA_REGISTRYINDEX);
+  } else if (probe.record) {
     const char *source = backed ? "return {replaced=1, deleted=1, spare=0}"
                                 : "return {replaced=1, deleted=1}";
     require(luaL_loadstring(L, source) == LUA_OK);
@@ -365,7 +385,9 @@ int main(int argc, char **argv) {
                     : small        ? 2
                                    : 0);
   probe.table = (Table *)lua_topointer(L, -1);
-  if (probe.relocate) {
+  if (probe.reference) {
+    require(luaH_isrefdir(probe.table->node));
+  } else if (probe.relocate) {
     require(sizenode(probe.table) == 64);
     key(L, 0);
     lua_pushinteger(L, 1);
@@ -587,7 +609,12 @@ int main(int argc, char **argv) {
     lua_gc(L, LUA_GCCOLLECT);
     lua_gc(L, LUA_GCCOLLECT);
   }
-  if (probe.leaf) {
+  if (probe.reference) {
+    require(lua_rawgeti(L, LUA_REGISTRYINDEX, probe.reference) == LUA_TTABLE);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 84);
+    luaL_unref(L, LUA_REGISTRYINDEX, probe.reference);
+  } else if (probe.leaf) {
     require(lua_rawgeti(probe.writer, probe.index, 1) == LUA_TTABLE);
     if (probe.leaf_record) {
       require(lua_getfield(probe.writer, -1, "other") == LUA_TNUMBER);
