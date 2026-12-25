@@ -4561,15 +4561,30 @@ static int nursery_layout_count(lua_State *L) {
   return 1;
 }
 
-static int nursery_resize(lua_State *L) {
+static int resize_task_table(lua_State *L, int trace) {
   Table *table;
   lua_lock(L);
+  if (trace) {
+    /* Start a shared trace with the task still owning both table parts.
+     * Generational collection drives its own minor cycles. */
+    luaW_stop(L);
+    if (luaC_kind(G(L)) == KGC_INC) {
+      if (!luaC_tracing(L))
+        luaC_runtilstate(L, GCSpropagate, 1);
+      require(luaC_tracing(L));
+    }
+    luaW_start(L);
+  }
   table = hvalue(s2v(L->ci->func.p + 1));
   require(luaC_tasktable(table));
   luaH_resize(L, table, table->asize * 2, 8);
   lua_unlock(L);
   return 0;
 }
+
+static int nursery_resize(lua_State *L) { return resize_task_table(L, 0); }
+
+static int resize_retained_rows(lua_State *L) { return resize_task_table(L, 1); }
 
 static int nursery_roundtrip(lua_State *L) {
   struct fixture *f = fixture;
@@ -5186,20 +5201,25 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
   luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
+  managed(L, "resize_retained_rows", resize_retained_rows);
   lua_pushcfunction(L, blocked_leaf);
   lua_setglobal(L, "nursery_block");
   require(luaL_dostring(L, "nursery_labels={}; "
                            "nursery_weak=setmetatable({},{__mode='v'}); "
-                           "for i=1,4096 do local value={i}; "
+                           "for i=1,4098 do local value={i}; "
                            "nursery_weak[i]=value; nursery_labels[i]=value "
                            "end") == LUA_OK);
   submit(f, 0,
          "local labels=nursery_labels; nursery_labels=nil; "
          "local rows={}; for i=1,4096 do "
-         "  rows[i]={label=labels[i]} end; labels=nil; "
-         "nursery_block(); "
+         "  rows[i]={id=i,label=labels[i]} end; "
+         "rows.extra=labels[4098]; rows[4097]=labels[4097]; labels=nil; "
+         "resize_retained_rows(rows); "
+         "local sum=0; for i=1,4096 do sum=sum+rows[i].id end; "
+         "assert(sum==4096*4097//2); nursery_block(); "
+         "assert(rows.extra[1]==4098 and rows[4097][1]==4097); "
          "local private,edges=nursery_inspect(rows); "
-         "assert(private and edges>=4096); "
+         "assert(private and edges>=4098); "
          "for i=1,4096 do assert(rows[i].label[1]==i) end; return 42",
          0);
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -5215,7 +5235,7 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
   require(lua_gc(L, LUA_GCCOUNT) >= 0);
   require(!luaC_tracing(L));
   require(
-      luaL_dostring(L, "for i=1,4096 do assert(nursery_weak[i][1]==i) end") ==
+      luaL_dostring(L, "for i=1,4098 do assert(nursery_weak[i][1]==i) end") ==
       LUA_OK);
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->native_release = 1;

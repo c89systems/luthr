@@ -1126,6 +1126,13 @@ static void growintegerarray (Table *table, Value *old, unsigned oldsize,
     arrayval(array, i)->i = empty;
 }
 
+/* Both resize images have the same owner. While it belongs to a task
+** the root directory already retains all shared keys and values. Backing
+** allocation can seal that heap, so check again for the second image. */
+static void traceresize (lua_State *L, Table *owner, const Table *view) {
+  if (luaC_tracing(L) && !luaC_tasktable(owner)) luaC_traceview(L, view);
+}
+
 /*
 ** Prepare both replacement images before moving entries. An allocation
 ** failure leaves the old layout installed, including its integer mode.
@@ -1152,7 +1159,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
   int lsize = nhsize == 0 ? -1 : luaO_ceillog2(nhsize);
   lua_assert(luaH_hashdir(t->node) == NULL);
   if (!local || defer) luaHS_reclaim(L, LUAHS_ASSIST);
-  luaC_traceview(L, t);
+  traceresize(L, t, t);
   if (newasize > MAXASIZE)
     luaG_runerror(L, "table overflow");
   if (lsize > MAXHBITS || (lsize >= 0 && (1u << lsize) > MAXHSIZE))
@@ -1167,7 +1174,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
   newt.node = NULL;
   luaR_pushroot(L, &image);
   image.table_view = &newt;
-  luaC_traceview(L, &newt);
+  traceresize(L, t, &newt);
   if (defer)
     retirement = luaM_new(L, LuaTableRetirement);
   /* Once the descriptor exists, allocations report failure without throwing:

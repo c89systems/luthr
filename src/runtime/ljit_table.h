@@ -238,7 +238,11 @@ static int getownedrowfield (lua_State *L, TValue *row, const TValue *table,
   tag = luaH_recordtag(record->arraydata, field);
   if (tag != LUA_VNUMINT && tag != LUA_VNUMFLT) return 0;
   sethvalue(L, &retained, record);
-  luaH_privatevalue(L, array, &retained, ctb(LUA_VTABLE));
+  /* The private heap retains the entire row graph and registers its
+  ** outgoing roots. A shared trace only needs the ordinary read barrier
+  ** once the array is outside that heap. */
+  if (l_unlikely(luaC_tracing(L)) && !luaC_tasktable(array))
+    luaH_privatevalue(L, array, &retained, ctb(LUA_VTABLE));
   setobj(L, row, &retained);
   luaH_recordlocalvalue(luaH_inlinerecordvalues(record) + field, tag, result);
   L->poll_remaining -= 2;

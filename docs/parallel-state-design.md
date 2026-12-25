@@ -938,6 +938,14 @@ and root index. The coroutine retains the root directory for shared
 tracing. A task closes its nursery before running cleanup that can reenter
 Lua. A later admission of the same coroutine starts with a new nursery.
 
+The shared collector follows the task's outgoing root directory for
+references from private tables. When a table grows, the owner checks
+whether the directory still covers the table before tracing each resize
+image. Allocating backing storage can transfer the nursery between these
+checks. Compiled numeric field reads from records in a task array also
+rely on that directory. After transfer, the ordinary read barrier and
+resize scans apply again.
+
 The first private allocation starts a 128 KiB interval. After an ordinary
 full nursery scan, the collector can trace all survivors again at the
 next allocation threshold. It does this when at most 256 KiB survives,
