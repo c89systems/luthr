@@ -1466,15 +1466,15 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
       }
       case OP_NEWTABLE: {
         unsigned fields;
-        const LuaRecordSite *record = pc == 0
-          ? recordprefix(p, site->pc, last, &fields) : NULL;
+        const LuaRecordSite *record =
+          looprecord(p, site->pc + cast_int(pc), last - pc, &fields);
         if (record != NULL) {
           emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
           immediate(&e, 6, cast(uintptr_t, record));
           indexarg(&e, 2, fields);
           budgetcall(&e, cast(uintptr_t, luaV_trylooprecord), 0);
           emit(&e, 0x85, 0xc0);  /* test eax, eax */
-          jumps[njumps++] = pendingjump(&e, branch(&e, NOT_EQUAL), 2 + fields);
+          jumps[njumps++] = pendingjump(&e, branch(&e, NOT_EQUAL), pc + 2 + fields);
           checkbudget(&e, 1);  /* the nursery can request a poll on a miss */
         }
         forgettableborrows(&e);

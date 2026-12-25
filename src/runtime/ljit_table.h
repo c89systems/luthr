@@ -43,29 +43,50 @@ static int getself (lua_State *L, StkId dst, StkId receiver,
   return 1;
 }
 
+#if defined(__x86_64__) && defined(__linux__)
+/* Group the record reader with the other native record helpers so its
+** size does not move unrelated compiled call paths. */
+__attribute__((section(".luthr_records")))
+#endif
 /* The method can change between iterations. Resolve it each time against
 ** the live table. A compiled read-only body has no observable writes, so
 ** a side exit can retry the entire lookup through the interpreter. */
 static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
                               const TValue *receiver, const TValue *key) {
   lua_State *L = frame->thread;
-  TValue result, method;
+  TValue result = {0}, method;
   lu_byte tag;
   LClosure *closure;
   const Proto *p;
   LuaLoopSite *site;
   StkId base, slot;
-  uintptr_t address;
+  uintptr_t address, owner;
   unsigned budget, resume;
   Instruction ret;
   Table *table, *mt;
   if (!ttistable(receiver)) return 0;
   table = hvalue(receiver);
-  /* No safepoint separates a private field miss from the metatable read.
-  ** Shared or traced fields still use the ordinary validated lookup. */
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
-      luaC_tracing(L))
-    return getfield(L, dst, receiver, key);
+  owner = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
+  if (luaC_tracing(L)) return getfield(L, dst, receiver, key);
+  /* The loop retains storage through the slot read and layout check.
+  ** A miss must leave dst intact, even when it aliases the receiver. */
+  if (owner == LUA_OBJECT_SHARED) {
+    uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    LuaRecordShape keys = luaH_recordshape(nodes);
+    if (keys != 0 && !(layout & 1)) {
+      unsigned index = luaH_recordindex(keys, tsvalue(key));
+      uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+      if (index < luaH_recordcount(keys) &&
+          luaH_readrecord(G(L), table, image, index, &result, layout) &&
+          !isempty(&result) && luaH_samelayout(table, layout)) {
+        setobj(L, dst, &result);
+        return 1;
+      }
+    }
+  }
+  /* No safepoint separates a private field miss from the metatable read. */
+  if (owner != cast(uintptr_t, L)) return getfield(L, dst, receiver, key);
   tag = luaH_localshort(table, tsvalue(key), &result);
   if (!tagisempty(tag)) {
     setobj(L, dst, &result);
@@ -400,11 +421,11 @@ static int boundedloopop (OpCode op) {
   }
 }
 
-/* A loop-entry constructor can initialize its complete shape in one step
-** when its field operands already exist. The validated loop has forward
-** branches, and the constructor prefix contains only straight-line stores. */
-static const LuaRecordSite * recordprefix (const Proto *p, int start,
-                                           unsigned last, unsigned *fields) {
+/* Initialize a constructor at any loop offset when all operands precede
+** the destination and the stores are consecutive. Branches into those
+** stores still use their individually guarded instructions. */
+static const LuaRecordSite *looprecord (const Proto *p, int start,
+                                       unsigned remaining, unsigned *fields) {
   const LuaRecordSite *record = luaF_recordsite(p, start);
   const Instruction *body = p->code + start;
   unsigned i, count;
@@ -412,7 +433,7 @@ static const LuaRecordSite * recordprefix (const Proto *p, int start,
   if (record == NULL || record->keys == 0 || record->projection != 0)
     return NULL;
   count = luaH_recordcount(record->keys);
-  if (count + 2 > last) return NULL;
+  if (count + 2 > remaining) return NULL;
   reg = GETARG_A(body[0]);
   for (i = 0; i < count; ++i) {
     Instruction ins = body[i + 2];

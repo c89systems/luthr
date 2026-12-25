@@ -1511,6 +1511,54 @@ static void check_private_table_batch(lua_State *L) {
   require(luaSC_destroy(L, &scheduler) == 0);
 }
 
+static void check_loop_constructors(lua_State *L) {
+  int top = lua_gettop(L);
+  const LClosure *closure;
+  require(luaL_dostring(
+              L,
+              "local function run(box, payload, n)\n"
+              "  local sum = 0\n"
+              "  for i = 1, n do\n"
+              "    local next = i + 1\n"
+              "    box.count = box.count + 1\n"
+              "    if i % 2 == 0 then\n"
+              "      box.left = { first = next, second = i }\n"
+              "    end\n"
+              "    box.right = { number = i, data = payload }\n"
+              "    sum = sum + box.left.first + box.right.number\n"
+              "  end\n"
+              "  return sum\n"
+              "end\n"
+              "local box = { count = 0, left = {first = 1}, right = false }\n"
+              "package.loaded.native_loop_box = box\n"
+              "local function check(payload, n)\n"
+              "  local before = box.count\n"
+              "  box.left = {first = 1}\n"
+              "  assert(run(box, payload, n) == n*(n+1) + n//2)\n"
+              "  assert(box.count == before + n)\n"
+              "  assert(box.left.first == n+1 and box.left.second == n)\n"
+              "  assert(box.right.number == n and box.right.data == payload)\n"
+              "end\n"
+              "check(math.maxinteger, 4096)\n"
+              "local retained = box.right\n"
+              "check({}, 1024)\n"
+              "collectgarbage('collect')\n"
+              "assert(retained.data == math.maxinteger)\n"
+              "box.extra = true\n"
+              "check(nil, 1024)\n"
+              "local hits = 0\n"
+              "debug.sethook(function() hits = hits+1 end, '', 3)\n"
+              "check(false, 32)\n"
+              "debug.sethook()\n"
+              "assert(hits > 32)\n"
+              "package.loaded.native_loop_box = nil\n"
+              "return run") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure != NULL && closure->p->sizeloops == 1 &&
+          closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_settop(L, top);
+}
+
 static void check_mixed_table_loop(lua_State *L) {
   const LClosure *closure;
   require(
@@ -3087,6 +3135,7 @@ int main(int argc, char **argv) {
              strcmp(argv[1], "mixed_table_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "mixed_table_incremental") == 0 ? LUA_GCINC
                                                               : LUA_GCGEN);
+    check_loop_constructors(L);
     check_mixed_table_loop(L);
   } else if (strcmp(argv[1], "indexed_incremental") == 0 ||
              strcmp(argv[1], "indexed_generational") == 0) {

@@ -5966,8 +5966,13 @@ int luaH_tryloopset (lua_State *L, Table *t, const TValue *key, TValue *value,
       borrow->cell = NULL;
     }
   }
-  else if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED)
+  else if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) == LUA_OBJECT_SHARED) {
+    /* A record has no hash cell to borrow. The setter checks the live
+    ** layout again, including a concurrent conversion to a hash table. */
+    if (luaH_recordshape(__atomic_load_n(&t->node, __ATOMIC_ACQUIRE)) != 0)
+      return sharedset(L, t, key, value, 0, NULL) > 0;
     *borrow = (LuaHashBorrow){ .table = t, .name = name };
+  }
   return luaH_tryset(L, t, key, value, 0);
 }
 

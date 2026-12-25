@@ -735,9 +735,10 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         branch(e, LS, EXIT_LABEL);
         continue;
       case OP_NEWTABLE:
-        if (pc == 0) {
+        {
           unsigned fields;
-          const LuaRecordSite *record = recordprefix(p, site->pc, site->words - 1, &fields);
+          const LuaRecordSite *record = looprecord(p, site->pc + cast_int(pc),
+                                                    site->words - pc - 1, &fields);
           if (record != NULL) {
             budget(e, 1);
             framearg(e);
@@ -747,12 +748,13 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
             budget(e, 0);
             compare(e, 0, 0);
             unsigned miss = jump(e, EQ);
-            immediate(e, EXIT_PC, fields + 2);
-            compare(e, BUDGET, site->words - fields - 2);
+            unsigned next = pc + fields + 2;
+            immediate(e, EXIT_PC, next);
+            compare(e, BUDGET, site->words - next);
             branch(e, LS, EXIT_LABEL);
-            branch(e, ALWAYS, fields + 2);
+            branch(e, ALWAYS, next);
             if (!linkbranch(e, miss, e->count)) return 0;
-            compare(e, BUDGET, site->words);
+            compare(e, BUDGET, site->words - pc);
             branch(e, LS, EXIT_LABEL);
           }
         }

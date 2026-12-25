@@ -1683,7 +1683,7 @@ int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset) {
   return !gethookmask(L) && !ci->u.l.trap;
 }
 
-/* The compiled prefix has no intervening instructions or entry targets.
+/* Reached at NEWTABLE, even when earlier loop instructions have run.
 ** Snapshot scalar operands before consuming a cached allocation. */
 int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
                         unsigned count) {
@@ -1692,7 +1692,7 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
   return 0;
 #else
   lua_State *L = frame->thread;
-  const Instruction *body = frame->entry;
+  const Instruction *body = frame->closure->p->code + record->pc;
   unsigned reg = GETARG_A(body[0]), budget = L->poll_remaining, i;
   const TValue *constants = frame->closure->p->k;
   StkId base = frame->base;

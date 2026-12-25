@@ -1584,6 +1584,15 @@ reverses the direction. Counts of magnitude 64 or greater produce zero.
 An operand that fails an integer guard resumes at the original operation
 so the VM can apply conversions or invoke a metamethod.
 
+On x86-64, AArch64 and ARMhf, a compiled loop can initialize a compact
+record in one step wherever it reaches the constructor. The field stores
+must be consecutive and use constants or registers below the destination.
+The VM checks the polling budget and snapshots the scalar inputs before
+consuming a cached allocation. A hit resumes after the stores. A cache
+miss or a collectable input leaves the ordinary constructor and stores
+in place. A branch directly to a store still executes that store with
+its own receiver and field checks.
+
 When fields need further computation after `NEWTABLE`, a managed task
 can allocate an empty compact record from its current nursery page. The
 task retains the layout and roots the record in its Lua register before
@@ -1591,6 +1600,13 @@ computing the fields. Each store still checks its receiver and runs the
 usual write barriers. A known shared destination, a page refill or a
 missing layout root takes the regular allocation path. No page reservation
 survives a polling point.
+
+In loops that mix reads and writes, a named read from a shared record
+can use the live shape and slot while the loop holds storage access.
+The reader validates the layout before replacing the destination.
+Active tracing, absent fields and unsuccessful reads use the ordinary
+lookup. A write to a shared record skips the hash cell hint and uses
+the shared setter, which checks the current layout again.
 
 ### Shared reads in loops
 
