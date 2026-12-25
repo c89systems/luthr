@@ -67,6 +67,8 @@ typedef struct LuaSlotAllocPages {
   struct LuaAllocPage *pages[LUA_ALLOC_SLOT_POOLS];
   unsigned char growth[LUA_ALLOC_SLOT_POOLS];
   LuaUserdataCache userdata;
+  union LuaAllocBlock *backing;
+  size_t backing_bytes;
 } LuaSlotAllocPages;
 typedef struct LuaAllocationCache {
   struct LuaAllocationCache *next;  /* VM registry, collection/quiescence */

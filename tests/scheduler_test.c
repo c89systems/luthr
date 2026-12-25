@@ -44,6 +44,7 @@ struct fixture {
   unsigned pause_hold, pause_seen, pause_release;
   unsigned finalized, nursery_finished;
   uintptr_t spare_pages[16];
+  uintptr_t array_storage;
   const void *metatable_under_edit;
   unsigned finalizer_sampled, finalizer_resume;
   unsigned native_callback_done;
@@ -4670,6 +4671,46 @@ static void remember_spare_pages(struct fixture *f) {
     f->spare_pages[i] = (uintptr_t)page;
 }
 
+static int nursery_array_storage(lua_State *L) {
+  Table *array = hvalue(s2v(L->ci->func.p + 1));
+  require(luaC_tasktable(array) && array->asize >= 5000);
+  LuaAllocBlock *block = (LuaAllocBlock *)(luaH_array(array) - array->asize) - 1;
+  require(fixture->scheduler.slots[0].stack_pages.backing == NULL);
+  if (fixture->array_storage)
+    require(fixture->array_storage == (uintptr_t)block);
+  fixture->array_storage = (uintptr_t)block;
+  return 0;
+}
+
+static void nursery_array_reuse(struct fixture *f, int custom) {
+  LuaSlotAllocPages *slot = &f->scheduler.slots[0].stack_pages;
+  managed(f->main, "array_storage", nursery_array_storage);
+  for (unsigned i = 3; i < 5; i++) {
+    if (custom) f->array_storage = 0;
+    submit(f, i, "local a={}; for i=1,5000 do a[i]=i end; "
+                 "array_storage(a); assert(a[5001]==nil and #a==5000); "
+                 "return a[4999]", 0);
+    require(collect(f, i, LUA_OK) == 4999);
+    require(f->array_storage != 0);
+    if (custom) require(slot->backing == NULL && !slot->backing_bytes);
+    else require((uintptr_t)slot->backing == f->array_storage &&
+                 slot->backing_bytes <= G(f->main)->allocation_spare_bytes);
+  }
+  if (!custom) {
+    void *context;
+    lua_Alloc alloc = lua_getallocf(f->main, &context);
+    size_t previous = slot->backing_bytes;
+    /* A larger array must receive fresh storage, including empty tags. */
+    submit(f, 5, "local a=table.create(10000); assert(next(a)==nil); "
+                 "a[10000]=42; return a[10000]", 0);
+    require(collect(f, 5, LUA_OK) == 42);
+    require(slot->backing_bytes > previous);
+    require((uintptr_t)slot->backing != f->array_storage);
+    lua_setallocf(f->main, alloc, context);
+    require(slot->backing == NULL && !slot->backing_bytes);
+  }
+}
+
 static void nursery_recycled_pages(struct fixture *f, int generational,
                                    int custom) {
   if (custom)
@@ -4678,6 +4719,7 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
     init(f, 1);
   managed(f->main, "recycled_page", nursery_recycled_page);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  nursery_array_reuse(f, custom);
   if (custom) lua_gc(f->main, LUA_GCCOLLECT);
   /* A task returning only a scalar can give its private backing directly
    * to the next task without waiting for a shared collection. */

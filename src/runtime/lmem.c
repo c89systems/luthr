@@ -388,6 +388,40 @@ static void releasecachepage (global_State *g, LuaAllocationCache *cache,
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
 }
 
+static LuaSlotAllocPages *privatecache (lua_State *L) {
+  LuaAllocationCache *cache;
+  if (G(L)->allocator.function != luaAL_builtin || luaW_iscollector(L))
+    return NULL;
+  cache = luaM_localcache(L);
+  return cache != NULL ? cache->slot_pages : NULL;
+}
+
+/* Keep at most one private block in the first size range above a
+** pooled page. Larger allocations go straight back to the host. */
+static LuaSlotAllocPages *backingslot (lua_State *L, size_t bytes) {
+  return bytes >= LUA_ALLOC_PAGE_MAX && bytes <= 2 * LUA_ALLOC_PAGE_MAX
+         ? privatecache(L) : NULL;
+}
+
+/* Empty direct blocks share the built-in allocator's resident budget.
+** A slot has one entry and only a matching request can take it. */
+static LuaAllocBlock *takebacking (global_State *g, LuaSlotAllocPages *slot) {
+  LuaAllocBlock *block = slot->backing;
+  __atomic_fetch_sub(&g->allocation_spare_bytes, slot->backing_bytes,
+                     __ATOMIC_RELAXED);
+  slot->backing_bytes = 0;
+  slot->backing = NULL;
+  return block;
+}
+
+static void drainbacking (lua_State *L, LuaSlotAllocPages *slot) {
+  if (slot->backing != NULL) {
+    size_t bytes = slot->backing_bytes;
+    LuaAllocBlock *block = takebacking(G(L), slot);
+    callfrealloc(L, block, bytes, 0);
+  }
+}
+
 static void drainprivate (lua_State *L, LuaSlotAllocPages *slot) {
   while (slot->spare != NULL) {
     LuaAllocPage *page = slot->spare;
@@ -395,6 +429,7 @@ static void drainprivate (lua_State *L, LuaSlotAllocPages *slot) {
     callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   }
   slot->spare_count = 0;
+  drainbacking(L, slot);
 }
 
 void luaM_releasecache (lua_State *L, LuaAllocationCache *cache) {
@@ -585,6 +620,17 @@ size_t luaM_sparelimit (const global_State *g) {
                                               : 2 * g->allocation_page_target;
 }
 
+static int reservespare (global_State *g, size_t size, size_t limit,
+                         size_t *bytes) {
+  if (size > limit) return 0;
+  *bytes = __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED);
+  do {
+    if (*bytes > limit - size) return 0;
+  } while (!__atomic_compare_exchange_n(&g->allocation_spare_bytes, bytes,
+              *bytes + size, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  return 1;
+}
+
 /* The caller has already detached the page from every allocation and sweep
 ** cursor. A refill builds a fresh image even if the OS kept the old bytes. */
 static __attribute__((noinline)) int keepsparepage (lua_State *L,
@@ -611,13 +657,8 @@ static __attribute__((noinline)) int keepsparepage (lua_State *L,
         luaC_traceepoch(g) &&
         (!luaMP_taskprivate(page) || luaC_tracing(L) || luaC_sweeping(L)))
       return 0;
-    if (limit < page->bytes) return 0;
   }
-  bytes = __atomic_load_n(&g->allocation_spare_bytes, __ATOMIC_RELAXED);
-  do {
-    if (bytes > limit - page->bytes) return 0;
-  } while (!__atomic_compare_exchange_n(&g->allocation_spare_bytes, &bytes,
-              bytes + page->bytes, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  if (!reservespare(g, page->bytes, limit, &bytes)) return 0;
   discard = g->allocator.function == luaAL_builtin &&
             bytes >= ALLOC_SPARE_RESIDENT;
   if (discard && !adviseunused(page)) {
@@ -940,7 +981,17 @@ l_sinline void freememory (lua_State *L, void *block, size_t osize, int shared) 
     returnpooled(L, page, allocation, allocation, 1);
   }
   else {
-    callfrealloc(L, allocation, osize + sizeof(LuaAllocBlock), 0);
+    size_t bytes = osize + sizeof(LuaAllocBlock);
+    LuaSlotAllocPages *slot = !shared && !exclusive ? backingslot(L, bytes) : NULL;
+    size_t reserved;
+    /* Keep the last size in use if a workload changes its working set. */
+    if (slot != NULL && slot->backing_bytes != bytes) drainbacking(L, slot);
+    if (slot != NULL && slot->backing == NULL &&
+        reservespare(G(L), bytes, ALLOC_SPARE_RESIDENT, &reserved)) {
+      slot->backing = allocation;
+      slot->backing_bytes = bytes;
+    }
+    else callfrealloc(L, allocation, bytes, 0);
   }
   if (retired) {
     /* Logical retirement already paid this storage's pacing credit. Physical
@@ -1199,13 +1250,6 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
 /* A dead cohort can give its initial page backing to the next task on
 ** this managed slot. A matching size class can reuse the page layout. */
 #define INITIAL_TASK_PAGE (LUA_ALLOC_PAGE_MAX / 8)
-static LuaSlotAllocPages *privatecache (lua_State *L) {
-  LuaAllocationCache *cache;
-  if (G(L)->allocator.function != luaAL_builtin || luaW_iscollector(L))
-    return NULL;
-  cache = luaM_localcache(L);
-  return cache != NULL ? cache->slot_pages : NULL;
-}
 
 /* A native provider can lose its scheduler slot between two allocations.
 ** Transfer empty backing once under managed admission. Bounded claims
@@ -1639,10 +1683,15 @@ static __attribute__((noinline)) LuaAllocPage *refill (
 static void *allocatebacking (lua_State *L, size_t size, int tag,
                                int emergency) {
   LuaAllocBlock *block;
+  LuaSlotAllocPages *slot;
   size_t bytes;
   if (size > MAX_SIZE - sizeof(LuaAllocBlock)) return NULL;
   bytes = size + sizeof(LuaAllocBlock);
-  block = cast(LuaAllocBlock *, firsttry(L, NULL, cast_sizet(tag), bytes));
+  slot = tag == 0 ? backingslot(L, bytes) : NULL;
+  if (slot != NULL && slot->backing_bytes == bytes)
+    block = takebacking(G(L), slot);
+  else
+    block = cast(LuaAllocBlock *, firsttry(L, NULL, cast_sizet(tag), bytes));
   if (block == NULL && emergency)
     block = cast(LuaAllocBlock *, tryagain(L, NULL, cast_sizet(tag), bytes));
   if (block != NULL) {

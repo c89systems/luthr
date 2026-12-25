@@ -863,6 +863,17 @@ With the built-in allocator, full-sized private pages return to the
 same bounded reserve as swept pages. A refill rebuilds the page before
 use. Custom allocators receive discarded private pages directly.
 
+With the built-in allocator, each managed slot can also keep one
+unpooled block released by a private task. The block must span 64 to
+128 KiB including its header and fit within the VM's existing 16 MiB
+resident reserve. This lets successive tasks reuse a large array
+without repeatedly returning its storage to the system allocator.
+A raw allocation can take the block only on an exact size match.
+The VM charges the new allocation normally and the caller initializes
+the contents. Releasing another eligible size evicts the previous
+block. Emergency collection, allocator replacement and slot teardown
+drain the reserve. Custom allocators bypass this cache.
+
 When a registered callback first needs a native string cache, its stack
 gets the same capacity for named registry bindings as a host stack.
 Ordinary coroutines retain a smaller cache. The address of a C name
