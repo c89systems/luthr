@@ -213,7 +213,7 @@ void luaQ_endnative (lua_State *L, LuaExecution *execution) {
         LuaScheduledTask *task = execution->context;
         lua_assert(!task->native_pending &&
                    __atomic_load_n(&task->native, __ATOMIC_RELAXED) != 0);
-        task->native_used = 1;
+        luaSC_endnative(task, L);
       }
     }
     else if (execution->native_leave != NULL)

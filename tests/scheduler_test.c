@@ -75,7 +75,7 @@ static size_t live_mapping_bytes;
 static int observe_idle, observe_recall, simulate_slice;
 static __thread uint64_t last_clock_ns;
 static unsigned recall_waits;
-static int observe_trace_pause;
+static int observe_trace_pause, delay_return;
 
 void *__real_luaM_allocscheduler(lua_State *, size_t);
 void *__wrap_luaM_allocscheduler(lua_State *L, size_t size) {
@@ -237,6 +237,17 @@ static int published_carrier(LuaScheduler *scheduler) {
 int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
 int __wrap_pthread_cond_wait(pthread_cond_t *condition,
                              pthread_mutex_t *mutex) {
+  if (delay_return && condition == &fixture->scheduler.reentry_changed) {
+    /* Model a descheduled native waiter. Let its peer run up to the
+     * scheduling handoff or completion before the waiter can reclaim. */
+    struct fixture *f = fixture;
+    require(__real_pthread_cond_wait(condition, mutex) == 0);
+    require(pthread_mutex_unlock(mutex) == 0);
+    while (!luaSC_runnable(&f->scheduler) &&
+           !__atomic_load_n(&f->tasks[2].complete, __ATOMIC_ACQUIRE))
+      sched_yield();
+    return pthread_mutex_lock(mutex);
+  }
   if (observe_idle && mutex == &fixture->scheduler.mutex &&
       published_carrier(&fixture->scheduler)) {
     require(pthread_mutex_lock(&fixture->idle_mutex) == 0);
@@ -1928,6 +1939,56 @@ static void native_leaf_return(struct fixture *f) {
 static int warm_native_permit(lua_State *L) {
   (void)L;
   return 0;
+}
+
+static int hold_for_return(lua_State *L) {
+  struct fixture *f = fixture;
+  int status;
+  (void)L;
+  /* Release the native caller only once both managed slots are busy. */
+  status = pthread_barrier_wait(&f->parallel);
+  if (status == PTHREAD_BARRIER_SERIAL_THREAD) {
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    f->native_release = 1;
+    require(pthread_cond_broadcast(&f->changed) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+    while (!__atomic_load_n(&f->scheduler.reentry_waiting, __ATOMIC_ACQUIRE))
+      sched_yield();
+    /* Join the waiter's final slot scan before releasing either slot. */
+    require(pthread_mutex_lock(&f->scheduler.mutex) == 0);
+    require(pthread_mutex_unlock(&f->scheduler.mutex) == 0);
+  } else
+    require(status == 0);
+  status = pthread_barrier_wait(&f->parallel);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+  return 0;
+}
+
+static void return_burst(struct fixture *f, int timed) {
+  delay_return = 1;
+  f->poll_time_ns = 1; /* the ordinary time slice never expires */
+  initlimits(f, 2, 2);
+  f->scheduler.config.quantum_polls = timed ? 0 : 1000000;
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "hold", hold_for_return);
+  managed(f->main, "inside", warm_native_permit);
+  lua_pushcfunction(f->main, blocked_leaf);
+  lua_setglobal(f->main, "gate");
+  lua_pushcfunction(f->main, warm_native_permit);
+  lua_setglobal(f->main, "step");
+  submit(f, 0, "gate(); return 40", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  submit(f, 1, "hold(); return 41", 0);
+  /* Alternate native and managed calls to return to Lua on every step. */
+  submit(f, 2, "local s=step; s(); hold(); "
+               "for i=1,16 do s(); inside() end; return 42", 0);
+  for (unsigned i = 0; i < 3; i++)
+    require(collect(f, i, LUA_OK) == (lua_Integer)i + 40);
+  require(f->tasks[2].handoffs == (unsigned)timed);
+  finish(f);
 }
 
 static int make_argument(lua_State *L) {
@@ -5644,6 +5705,10 @@ int main(int argc, char **argv) {
     native_return_compensation(f, 0);
   else if (strcmp(argv[1], "native_return_handoff") == 0)
     native_return_compensation(f, 1);
+  else if (strcmp(argv[1], "timed_return_burst") == 0)
+    return_burst(f, 1);
+  else if (strcmp(argv[1], "fixed_return_burst") == 0)
+    return_burst(f, 0);
   else if (strcmp(argv[1], "native_leaf_return") == 0)
     native_leaf_return(f);
   else if (strcmp(argv[1], "native_argument_observation") == 0)

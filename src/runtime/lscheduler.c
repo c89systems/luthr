@@ -1316,6 +1316,26 @@ void luaSC_enternative (LuaScheduledTask *task, lua_State *L) {
   else if (execution->managed_depth == 0) luaSC_releaseslot(task);
 }
 
+/* A sustained exchange can consume a whole slice in slot handoffs.
+** Count consecutive outer returns that find a waiter. Request a poll
+** after this frame unwinds, when the task can return its permit. */
+void luaSC_endnative (LuaScheduledTask *task, lua_State *L) {
+  enum { RETURN_BURST = 8 };
+  LuaScheduler *s = task->scheduler;
+  if (__atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0 ||
+      s->config.slots == 1 || s->config.quantum_polls != 0 ||
+      task->external || task->fiber.execution.pin_depth != 0) {
+    task->native_used = 1;
+    return;
+  }
+  if (task->native_used == 0) task->native_used = 1;
+  if (task->native_used < 1 + RETURN_BURST) task->native_used++;
+  if (task->native_used == 1 + RETURN_BURST) {
+    task->polls = 1;
+    L->poll_remaining = 1;
+  }
+}
+
 static void returnnative (LuaScheduledTask *task, int handoff) {
   LuaScheduler *s = task->scheduler;
   LuaWaiter *waiter = NULL;

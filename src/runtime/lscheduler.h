@@ -78,7 +78,7 @@ struct LuaScheduledTask {
   uint64_t slice_deadline;  /* set at the first contended poll */
   unsigned home, polls;
   unsigned dispatches, handoffs, migrations, parks, early_wakes;
-  int native_used;  /* an outer native call returned since the last Lua poll */
+  int native_used;  /* zero until return, then one plus consecutive contended returns */
   int nargs, reason, notified;
   int published;  /* atomic handoff between the carrier and the notifier */
   int complete;  /* atomic; carrier has returned from the fiber */
@@ -236,6 +236,7 @@ LUAI_FUNC void luaSC_entermanaged (LuaExecution *);
 LUAI_FUNC void luaSC_leavemanaged (LuaExecution *);
 LUAI_FUNC void luaSC_releaseslot (LuaScheduledTask *);
 LUAI_FUNC void luaSC_enternative (LuaScheduledTask *, lua_State *);
+LUAI_FUNC void luaSC_endnative (LuaScheduledTask *, lua_State *);
 LUAI_FUNC void luaSC_restorenative (LuaExecution *);
 /* Reuse held capacity or reclaim the task's previous slot without waiting. */
 LUAI_FUNC int luaSC_trymanaged (LuaExecution *);

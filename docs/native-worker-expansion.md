@@ -56,6 +56,14 @@ deadline limits bypass decisions and cannot interrupt a running call.
 Native returns still take priority. Explicit instruction quanta and
 the FIFO for tasks waiting on native permits are unchanged.
 
+With multiple managed slots, a burst of short calls can repeatedly
+pass slots between workers waiting to reenter Lua. Under time-based
+scheduling, eight consecutive outer native returns that find a waiter
+request a handoff at the next Lua poll. A Lua poll or an uncontested
+return breaks the streak. The poll checks for competing work before
+yielding and returns the cached permit if the task parks.
+Pinned tasks and host providers keep their existing scheduling rules.
+
 Large Lua heaps can also affect the first turn. If the last task in
 the ordinary queue holds at least 128 KiB, a new FIFO task that reaches
 128 KiB and fills or exceeds the page reuse budget can finish a 2 ms
