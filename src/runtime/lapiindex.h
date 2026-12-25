@@ -4,10 +4,31 @@
 
 #include "lapiowned.h"
 #include "lfunc.h"
+#include "lstackapi.h"
 
-/* Cache misses and operations that require storage or full API access. */
+/* General paths for operations that cannot finish on a native claim. */
+LUAI_FUNC void luaA_pushvalue (lua_State *L, int idx);
+LUAI_FUNC void luaA_settop (lua_State *L, int idx);
 LUAI_FUNC const char *luaA_pushstring (lua_State *L, const char *s);
 LUAI_FUNC void luaA_setfield (lua_State *L, int idx, const char *k);
+
+l_sinline ptrdiff_t luaA_relativediff (lua_State *L, int idx) {
+  lua_assert(idx < 0);
+  api_check(L, -(idx+1) <= L->top.p - (L->ci->func.p + 1), "invalid new top");
+  return idx + 1;
+}
+
+/* A native copy leaves the arguments intact. Release the claim with
+** the copied type, without borrowing the value or its storage. */
+l_sinline LUA_ARM_INLINE void luaA_publishcopy (lua_State *L,
+                                                const TValue *source) {
+  uint64_t view = LUA_ARGUMENT_TAG(ttypetag(source));
+#if LUA_NATIVE_RESULT_VIEW
+  __atomic_store_n(&L->stack_gate.native_state, view, __ATOMIC_RELEASE);
+#else
+  luaX_setresults(&L->stack_gate, view, 0);
+#endif
+}
 
 /* test for pseudo index */
 #define ispseudo(i)		((i) <= LUA_REGISTRYINDEX)

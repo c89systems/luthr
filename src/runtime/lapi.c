@@ -29,7 +29,6 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "lroots.h"
-#include "lstackapi.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "ltableaccess.h"
@@ -341,7 +340,7 @@ LUA_API int lua_gettop (lua_State *L) {
 }
 
 
-luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
+luaAT_entry(, void, luaA_settop, (lua_State *L, int idx), (L, idx)) {
   CallInfo *ci;
   StkId func, newtop;
   ptrdiff_t diff;  /* difference for new top */
@@ -372,8 +371,7 @@ luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
       setnilvalue2s(L->top.p++);  /* clear new slots */
   }
   else {
-    api_check(L, -(idx+1) <= (L->top.p - (func + 1)), "invalid new top");
-    diff = idx + 1;  /* will "subtract" index (as it is negative) */
+    diff = luaA_relativediff(L, idx);
   }
   newtop = L->top.p + diff;
   if (diff < 0 && L->tbclist.p >= newtop) {
@@ -484,7 +482,7 @@ LUA_API void lua_copy (lua_State *L, int fromidx, int toidx) {
 }
 
 
-luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
+luaAT_entry(, void, luaA_pushvalue, (lua_State *L, int idx), (L, idx)) {
   TValue snapshot;
   const TValue *source;
   uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
@@ -492,14 +490,7 @@ luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
   setobj2s(L, L->top.p, source);
   api_incr_top(L);
   if (owner == LUA_VALUE_NATIVE) {
-    /* A copy leaves the argument slots intact. Release the claim with
-    ** the copied type, without borrowing the value or its storage. */
-    uint64_t view = LUA_ARGUMENT_TAG(ttypetag(source));
-#if LUA_NATIVE_RESULT_VIEW
-    __atomic_store_n(&L->stack_gate.native_state, view, __ATOMIC_RELEASE);
-#else
-    luaX_setresults(&L->stack_gate, view, 0);
-#endif
+    luaA_publishcopy(L, source);
     return;
   }
   luaX_leaveboundedvalue(L, owner);

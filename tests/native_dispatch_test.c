@@ -407,11 +407,38 @@ static void check_loop_bindings(lua_State *L) {
   lua_pop(L, 2);
 }
 
+static int pop_copies(lua_State *L) {
+  require(lua_gettop(L) == 4 && lua_isstring(L, 3) && lua_isboolean(L, 4));
+  lua_pop(L, 2);
+  require(lua_isnone(L, 3) && lua_isnone(L, 4));
+  lua_pushvalue(L, 3);
+  require(lua_isnil(L, -1) && lua_isnil(L, 3));
+  lua_pushvalue(L, LUA_REGISTRYINDEX);
+  require(lua_istable(L, -1));
+  lua_pop(L, 2);
+  lua_toclose(L, 2);
+  lua_pushvalue(L, -2);
+  require(lua_isinteger(L, -1));
+  lua_pop(L, 2); /* run __close, which can reenter Lua or raise */
+  require(lua_gettop(L) == 1 && lua_isinteger(L, -1));
+  return 1;
+}
+
 static void check_calls(lua_State *L) {
   check_callback_binding(L);
   check_loop_bindings(L);
   check_index_append(L, copy_key);
   check_index_append(L, read_payload);
+  require(luaL_loadstring(
+              L, "local f=...; local n=0; "
+                 "local h=setmetatable({}, {__close=function() "
+                 "  n=n+1; if n==601 then error('close failed') end end}); "
+                 "for i=1,600 do assert(f(i,h,'text',true)==i) end; "
+                 "local ok,msg=pcall(f,0,h,'text',false); "
+                 "assert(not ok and msg:find('close failed')); "
+                 "assert(f(42,h,'text',true)==42 and n==602)") == LUA_OK);
+  lua_pushcfunction(L, pop_copies);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
   /* The move retains its original literal when the source becomes dynamic. */
   require(luaL_loadstring(L, "local f=...; local n=0 "
                              "for i=1,600 do local x=41; local y=x; x=i+1; "

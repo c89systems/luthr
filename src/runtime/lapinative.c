@@ -1,10 +1,9 @@
-/* Native C-string pushes and field writes. See lua.h for license. */
+/* Bounded native stack and field operations. See lua.h for license. */
 #define LUA_CORE
 
 #include "lprefix.h"
 #include "lua.h"
 #include "lapiindex.h"
-#include "lstackapi.h"
 
 /* A native stack claim outside marking protects a current weak entry.
 ** The address only selects the row. Compare through the terminating zero
@@ -58,4 +57,32 @@ LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
     if (ts != NULL) return s;
   }
   return luaA_pushstring(L, s);
+}
+
+/* A relative pop never grows the stack. Leave to-be-closed slots
+** untouched until the full path can invoke their close methods. */
+luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
+  if (idx < 0 && luaX_trycarrier(L, LUA_MARK_ACTIVE)) {
+    StkId newtop = L->top.p + luaA_relativediff(L, idx);
+    if (L->tbclist.p < newtop) {
+      luaX_invalidatearguments(&L->stack_gate);
+      L->top.p = newtop;
+      luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+      return;
+    }
+    luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+  }
+  luaA_settop(L, idx);
+}
+
+/* Ordinary slots outside marking need neither a pseudo-index snapshot
+** nor a read barrier. The original slot stays rooted through the copy. */
+luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
+  if (!ispseudo(idx) && luaX_trycarrier(L, LUA_MARK_ACTIVE)) {
+    const TValue *source = index2addr(L, idx);
+    setobj2s(L, L->top.p, source);
+    api_incr_top(L);
+    luaA_publishcopy(L, source);
+  }
+  else luaA_pushvalue(L, idx);
 }

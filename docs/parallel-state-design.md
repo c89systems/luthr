@@ -15,7 +15,7 @@ The SDK entry points in `src/` connect the host to the Lua core.
 | Operation | Entry points in `src/` | Implementation in `src/runtime/` |
 | --- | --- | --- |
 | Start the interpreter or compile a chunk | `lua_tasks.c` for CLI task groups | `lua.c`, `luac.c`, `lparser.c`, `lcode.c`, `ldump.c` |
-| Call Lua from a host | `lua_runtime.c`, `policy.c` | `lapi.c`, `lapifield.c`, `ldo.c`, `lpolicy.c`, `lgate.c` |
+| Call Lua from a host | `lua_runtime.c`, `policy.c` | `lapi.c`, `lapinative.c`, `ldo.c`, `lpolicy.c`, `lgate.c` |
 | [Schedule tasks and callbacks](#scheduling-and-native-execution) | `tasks.c`, `cpu_capacity.c` | `lcorolib.c`, `lscheduler.c`, `ltask.c`, `lcallback.c`, `lcontext.c` |
 | [Share values](#ownership) | | `laccess.c`, `lsharing.c`, `ltableaccess.c`, `ltablestorage.c`, `lregistry.c` |
 | [Allocate and collect](#allocation-and-garbage-collection) | | `lmem.c`, `lmempage.c`, `lworld.c`, `lcollector.c`, `lpacer.c`, `lsweep.c` |
@@ -224,6 +224,14 @@ it can publish the copied type at index `-1` as it releases its stack
 claim. The type identifies integer and floating-point values separately
 and distinguishes both booleans. Queries that need the actual payload
 still read the stack. The original argument slots remain unchanged.
+
+Outside concurrent marking, the preferred carrier can copy an ordinary
+slot or pop a relative number of slots under a short stack claim.
+A pop retires argument observations before moving the top. If the pop
+would remove a to-be-closed slot, the carrier releases the claim without
+moving the top. The general path checks the live stack again and runs
+the close methods. Pseudo-index copies and operations during marking
+keep their usual snapshot and tracing checks.
 
 A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
