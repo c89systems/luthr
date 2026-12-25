@@ -74,8 +74,13 @@ blocked in C can still request immediate reentry. Queue order stays
 the same.
 
 An idle worker first checks for a stalled slot offer after 100
-microseconds. With one managed slot and one native permit, two or
-more offers during that wait indicate a burst of calls. The worker
+microseconds. With one managed slot it samples the offer counter at
+the start of each wait. If a peer arrives while a native call is
+already blocked, the worker can reclaim the slot after one wait
+without a renewal.
+
+With one managed slot and one native permit, two or more offers
+during a wait indicate a burst of calls. The worker
 then waits up to 2 ms between checks while the burst continues. Each
 new watch period starts with a short check. A call that stalls during
 a burst can delay another task's first turn. Explicit instruction quanta

@@ -2252,10 +2252,10 @@ static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      /* A single offer can be a blocking call. Count only renewals
-      ** during this wait, never activity left by a previous batch. */
-      int serial = s->config.slots == 1 && s->config.native_limit == 1 &&
-                   s->config.quantum_polls == 0;
+      /* With one slot we can sample at the start without a second scan.
+      ** A call already blocked when a peer arrives must not get credit
+      ** for offers made before the watcher started waiting. */
+      int serial = s->config.slots == 1;
       unsigned start = serial
         ? __atomic_load_n(&s->slots[0].offers, __ATOMIC_ACQUIRE) : 0;
       struct timespec until = deadlineafter(burst ? DEFAULT_SLICE_NS
@@ -2266,8 +2266,11 @@ static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
       status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
         if (carrier->idle_link != NULL && needslots(s)) {
+          if (serial) s->slots[0].sampled_offers = start;
           pollcapacity(s);
-          burst = serial && s->slots[0].sampled_offers - start > 1;
+          burst = serial && s->config.native_limit == 1 &&
+                  s->config.quantum_polls == 0 &&
+                  s->slots[0].sampled_offers - start > 1;
         }
       }
       else luaX_checksync(status);

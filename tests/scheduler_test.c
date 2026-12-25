@@ -74,7 +74,7 @@ static int fail_mapping, fail_protection;
 static size_t live_mapping_bytes;
 static int observe_idle, observe_recall, simulate_slice;
 static __thread uint64_t last_clock_ns;
-static unsigned recall_waits;
+static unsigned recall_waits, recall_timeouts;
 static int observe_trace_pause, delay_return;
 
 void *__real_luaM_allocscheduler(lua_State *, size_t);
@@ -204,6 +204,9 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
     }
     require(interval == 100000);
     recall_waits++;
+    int status = __real_pthread_cond_timedwait(cond, mutex, until);
+    if (status == ETIMEDOUT) recall_timeouts++;
+    return status;
   }
   return __real_pthread_cond_timedwait(cond, mutex, until);
 }
@@ -4261,6 +4264,34 @@ static void native_recall_after_idle(struct fixture *f, int timed) {
   observe_idle = 0;
 }
 
+/* The first job offers its slot before any peer needs it. A full wait
+ * with no renewal must be enough to run the peer on the spare worker. */
+static void native_recall_late_peer(struct fixture *f) {
+  observe_recall = 1;
+  initlimits(f, 1, 2);
+  f->scheduler.config.quantum_polls = 0;
+  lua_gc(f->main, LUA_GCSTOP);
+  lua_pushcfunction(f->main, warm_native_permit);
+  lua_setglobal(f->main, "warm");
+  lua_pushcfunction(f->main, block_binding);
+  lua_setglobal(f->main, "block");
+  submit(f, 0, "warm(); return block()", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  submit(f, 1, "return 42", 0);
+  require(collect(f, 1, LUA_OK) == 42);
+  require(!luaSC_complete(&f->tasks[0]));
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 0, LUA_OK) == 500500);
+  finish(f);
+  require(recall_timeouts == 1);
+}
+
 static int current_carrier(lua_State *L) {
   LuaScheduledTask *task = luaQ_current()->context;
   lua_pushinteger(L, task->carrier->index);
@@ -5970,6 +6001,8 @@ int main(int argc, char **argv) {
     native_recall_after_idle(f, 1);
     require(recall_waits > 0);
   }
+  else if (strcmp(argv[1], "native_recall_late_peer") == 0)
+    native_recall_late_peer(f);
   else if (strcmp(argv[1], "standby_carriers") == 0)
     standby_carriers(f);
   else if (strcmp(argv[1], "worker_creation_failure") == 0)
