@@ -461,17 +461,23 @@ native resource's create, use, and close operations on the same carrier.
 
 In compiled loops, the x86-64, AArch64 and ARMhf emitters select a
 fixed call path when the loop needs only a stack claim and the
-bytecode passes one argument and requests one result. Loops that
-borrow table storage keep a single result handler across call sites.
+bytecode passes a fixed list of zero to two arguments and requests
+one result. Loops that borrow table storage keep a single result
+handler across call sites.
 Both table and userdata `__index` calls resume with a shared storage
 ticket because the following instructions can read table layouts.
 The return path skips the stack-only ownership check for these calls.
-The compiler folds fixed counts into the usual dispatch code. The VM
-still checks the current callee, poll budget and hooks each time. A
-light C function gets a normal C frame with the argument on the stack.
-On return, Lua takes the first result or supplies `nil` for an empty return.
-When the next call consumes all results, a single returned value also
-fits this direct move. Zero or multiple results keep their actual count.
+The fixed path checks the current callee, poll budget and hooks each
+time. A light C function gets a normal C frame with its arguments on the
+stack. Other callees use the general result dispatcher. On a direct
+return the carrier clears both argument observations, takes the
+first result or supplies `nil` for an empty return, and clears discarded
+registers. A nested call retires its own observations before restoring
+the outer frame.
+
+When the next call consumes all results, the general dispatcher can
+also move a single returned value directly. Zero or multiple results
+keep their actual count.
 
 For an unprotected call with one argument and one result, the native
 carrier can check for a bounded integer return before reclaiming a

@@ -2538,7 +2538,83 @@ static void check_loop_results(lua_State *L, int managed) {
   require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
 }
 
+static int argument_count(lua_State *L) {
+  int count = lua_gettop(L);
+  if (count == 0) {
+    require(lua_isnone(L, 1) && lua_isnone(L, 2));
+  } else {
+    require(count == 2 && lua_isinteger(L, 1));
+    require(lua_tointeger(L, 2) == lua_tointeger(L, 1) + 1);
+  }
+  lua_pushinteger(L, count);
+  return 1;
+}
+
+static int unary_results(lua_State *L) {
+  lua_Integer value = luaL_checkinteger(L, 1);
+  require(lua_gettop(L) == 1 && lua_isnone(L, 2));
+  ++result_calls;
+  if (value == 257) {
+    require(lua_checkstack(L, 512));
+    lua_pushcfunction(L, produce_loop_results);
+    lua_pushinteger(L, 3);
+    lua_pushinteger(L, value);
+    require(lua_pcall(L, 2, 3, 0) == LUA_OK);
+    require(lua_tointeger(L, 4) == value + 3);
+    return 3;
+  }
+  if (value % 3 == 0)
+    return 0;
+  if (value % 3 == 1)
+    return 1;
+  lua_pushinteger(L, -value);
+  return 2;
+}
+
+/* Reuse the compiled call site with different kinds of callees. A C
+ * function can move the stack, return no values or leave extras. */
+static void check_single_result(lua_State *L) {
+  const LClosure *loop;
+  lua_Integer expected = 1; /* the nested call returns 258 instead of 257 */
+  for (int i = 1; i <= 600; i++)
+    if (i % 3 != 0)
+      expected += i;
+  require(luaL_dostring(L, "return function(f) local sum = 0 "
+                           "for i=1,600 do local v=f(i) "
+                           "if v then sum=sum+v end end return sum end") == LUA_OK);
+  loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  for (int pass = 0; pass < 3; pass++) {
+    lua_pushvalue(L, -1);
+    result_calls = 0;
+    if (pass == 1)
+      require(luaL_dostring(L, "return function(i) return i+1 end") == LUA_OK);
+    else
+      lua_pushcfunction(L, unary_results);
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    require(lua_tointeger(L, -1) == (pass == 1 ? 600 * 603 / 2 : expected));
+    require(result_calls == (pass == 1 ? 0u : 601u));
+    require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+
+  /* The second call must not inherit either argument from the first. */
+  require(luaL_dostring(L, "return function(f) local sum = 0 "
+                           "for i=1,600 do sum=sum+f(i,i+1)+f() end "
+                           "return sum end") == LUA_OK);
+  loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, argument_count);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 1200);
+  require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 2);
+}
+
 static void check_native_results(lua_State *L) {
+  check_single_result(L);
   check_loop_results(L, 0);
   lua_settop(L, 0);
   check_loop_results(L, 1);

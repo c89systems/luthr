@@ -1401,14 +1401,20 @@ void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
   frame->base = ci->func.p + 1;
 }
 
+/* The fixed result entry requires a stack-only loop and one output.
+** Table __index begins the sequence. Only a repeated userdata
+** lookup can publish an append lease while already detached. */
+enum LoopCallKind { LOOP_CALL, STACK_RESULT, TABLE_INDEX, USERDATA_INDEX };
+
 /* Loops that only touch registers, captures and immutable data join the
 ** preferred carrier's short claim. A full stack borrower fences and joins
 ** that claim. Loops that read table storage still announce their epoch. */
-l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
+l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame,
+                                             enum LoopCallKind kind) {
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
 #if LUA_CARRIER_STORAGE
-  if (!method && !frame->stack_only &&
+  if (kind == LOOP_CALL && !frame->stack_only &&
       luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))) {
     frame->stack_ticket = 1;
     return luaX_claimcarrierstorage(L, requests);
@@ -1416,8 +1422,9 @@ l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
 #endif
   /* Both __index paths resume a sequence that reads table storage.
   ** Skip the stack-only test on the way back from either method. */
-  lua_assert(!method || !frame->stack_only);
-  frame->stack_ticket = !method && frame->stack_only &&
+  lua_assert(kind == LOOP_CALL || (kind == STACK_RESULT) == !!frame->stack_only);
+  frame->stack_ticket = (kind == STACK_RESULT ||
+                         (kind == LOOP_CALL && frame->stack_only)) &&
     luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL;
   return frame->stack_ticket ? luaX_trycarrier(L, requests)
                              : luaX_trysharedaccess(L, requests);
@@ -1492,10 +1499,6 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   leaveloopstack(frame);
 }
 
-/* Table __index begins the sequence. Only a repeated userdata
-** lookup can publish an append lease while already detached. */
-enum LoopCallKind { LOOP_CALL, TABLE_INDEX, USERDATA_INDEX };
-
 /* A scalar loop continues under a stack ticket while its managed slot
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
@@ -1505,7 +1508,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
-  int method = kind != LOOP_CALL;
+  int method = kind == TABLE_INDEX || kind == USERDATA_INDEX;
   int n;
   --L->poll_remaining;
   L->nCcalls += method;
@@ -1543,7 +1546,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   }
   n = (*function)(L);
   if (kind == USERDATA_INDEX) luaX_endappend(&L->stack_gate);
-  if (retainloopstack(frame, method)) {
+  if (retainloopstack(frame, kind)) {
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&
         (status != 0 || n <= LUA_MINSTACK) &&
@@ -1556,7 +1559,14 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       StkId above = call->func.p;
       StkId base = caller->func.p + 1;
       api_checknelems(L, n);
-      luaX_invalidatearguments(&L->stack_gate);
+      if (kind == STACK_RESULT) {
+        /* Only the first two arguments can be published here. A nested
+        ** call clears its own observations before restoring this frame. */
+        lua_assert(!__atomic_load_n(&L->stack_gate.arguments[2], __ATOMIC_RELAXED));
+        __atomic_store_n(&L->stack_gate.arguments[0], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&L->stack_gate.arguments[1], 0, __ATOMIC_RELEASE);
+      }
+      else luaX_invalidatearguments(&L->stack_gate);
       if (method) {
         /* Native code may relocate the stack. The current caller frame and
         ** instruction give the result slot after either kind of return. */
@@ -1564,6 +1574,10 @@ l_sinline __attribute__((always_inline)) int callloopnative (
         if (n == 0) setnilvalue2s(dst);
         else { setobjs2s(L, dst, L->top.p - n); }
         L->top.p = above;
+      }
+      else if (kind == STACK_RESULT) {
+        moveresults(L, above, n, 2);
+        clearloopregisters(L, caller);
       }
       else loopcallresults(L, caller, above, n, status);
       /* Count-only hooks still maintain the return PC for line hooks. */
@@ -1990,8 +2004,8 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
-/* Fold fixed arities at emission time. The callee and the argument
-** values are still live, and return adjustment uses the actual count. */
+/* The general dispatcher reads both counts from the instruction. Argument
+** values are live and return adjustment uses the actual count. */
 l_sinline __attribute__((always_inline)) int loopresults (
     LuaLoopFrame *frame, StkId func, const Instruction *at,
     LuaArgumentPublisher publish, unsigned inputs, unsigned results) {
@@ -2050,15 +2064,22 @@ luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
   return loopresults(frame, func, at, publish, GETARG_B(*at), GETARG_C(*at));
 }
 
-/* Keep the hot unary entry on a cache line boundary as the general
-** result handler and field sequences change size. */
-luaAT_entry(FIELD_SEQUENCE __attribute__((aligned(64))), int, luaD_tryloopunary,
+/* A fixed argument list with a single result needs neither open-list
+** adjustment nor a storage epoch in a stack-only loop. */
+luaAT_entry(FIELD_SEQUENCE __attribute__((aligned(64))), int, luaD_tryloopvalue,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
-  lua_assert(GETARG_B(*at) == 2 && GETARG_C(*at) == 2 && publish == NULL);
-  UNUSED(publish);
-  return loopresults(frame, func, at, NULL, 2, 2);
+  StkId top = func + GETARG_B(*at);
+  NativeStackContext *context;
+  lua_assert(frame->stack_only && GETARG_B(*at) != 0 && GETARG_C(*at) == 2);
+  lua_assert(GETARG_B(*at) <= 3 && publish == NULL);
+  if (!checktag(s2v(func), LUA_VLCF))
+    return luaD_tryloopresults(frame, func, offset, publish);
+  context = loopcallcontext(frame, top);
+  if (context == NULL) return 0;
+  return callloopnative(frame, context, func, top, at, 2, STACK_RESULT,
+                        NULL, 0, 0);
 }
 
 l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
