@@ -23,6 +23,8 @@
 #define TASK_UNPAGED_BYTES (48u * 1024 * 1024)
 #define TASK_YOUNG_BYTES (4 * TASK_NURSERY_START)
 #define TASK_MATURE_START (TASK_NURSERY_BYTES - TASK_YOUNG_BYTES)
+_Static_assert(TASK_MATURE_BYTES < UINT_MAX - TASK_YOUNG_BYTES,
+               "nursery limit and retained userdata fit in unsigned");
 /* Outgoing roots use 16-bit indices and a bounded snapshot directory. */
 #define TASK_NURSERY_ROOT_MAX 32768u
 #define TASK_MARK_BUDGET 8192u
@@ -491,6 +493,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
   heap->old_objects = NULL;
   heap->remembered = obj2gco(thread);
   heap->old_bytes = 0;
+  heap->finalizing_bytes = 0;
   heap->minor_budget = 0;
   heap->unpaged_bytes = 0;
   clearroots(thread);
@@ -831,8 +834,12 @@ static void pacenursery (lua_State *L, size_t live) {
   LuaTaskHeap *heap = &L->task_owner->heap;
   global_State *g = G(L);
   size_t dead = heap->live_bytes - live;
+  /* Userdata kept for __gc stays young for tracing. It already paid its
+  ** allocation charge at the preceding scan. Count it again only as
+  ** reclamation, including when a finalizer resurrects it temporarily. */
   lua_assert(heap->old_bytes <= heap->live_bytes);
-  size_t young = heap->live_bytes - heap->old_bytes;
+  lua_assert(heap->finalizing_bytes <= heap->live_bytes - heap->old_bytes);
+  size_t young = heap->live_bytes - heap->old_bytes - heap->finalizing_bytes;
   /* The private heap governs its own live bytes. Charge a fraction of local
   ** allocation or reclamation to keep shared weak references and finalizers
   ** progressing even in programs which mostly use private objects. */
@@ -943,6 +950,7 @@ void luaC_endtask (lua_State *L) {
   heap->old_objects = NULL;
   heap->remembered = obj2gco(L);
   heap->old_bytes = 0;
+  heap->finalizing_bytes = 0;
   heap->minor_budget = 0;
   heap->unpaged_bytes = 0;
   clearroots(L);
@@ -1479,6 +1487,8 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
     pacenursery(L, bytes);
     L->task_owner->heap.old_objects = L->task_objects;
     L->task_owner->heap.old_bytes = bytes - finalizing_bytes;
+    lua_assert(finalizing_bytes <= TASK_MATURE_BYTES + TASK_YOUNG_BYTES);
+    L->task_owner->heap.finalizing_bytes = cast_uint(finalizing_bytes);
     if (finalizing != NULL) {
       *finalizing_tail = L->task_objects;
       L->task_objects = finalizing;
@@ -1612,8 +1622,9 @@ void luaC_taskstep (lua_State *L) {
       }
     }
     else if (retrace) {
-      /* A sparse survivor set can keep reusing the initial pages. */
-      heap->nursery_limit = live + (live <= TASK_NURSERY_START / 4
+      /* Only promoted survivors justify growing the allocation interval.
+      ** The live base still includes all userdata retained for __gc. */
+      heap->nursery_limit = live + (heap->old_bytes <= TASK_NURSERY_START / 4
         ? TASK_NURSERY_START : TASK_YOUNG_BYTES);
     }
     else {

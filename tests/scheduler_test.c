@@ -2585,6 +2585,41 @@ static void finalizer_batch(struct fixture *f, int generational) {
   finish(f);
 }
 
+static int create_finalizable_kib(lua_State *L) {
+  lua_newuserdatauv(L, 1024 - sizeudata(0, 0), 0);
+  luaL_setmetatable(L, task_userdata_metatable);
+  return 0;
+}
+
+static int check_finalizer_turnover(lua_State *L) {
+  LuaSlotAllocPages *slot = luaQ_current()->allocation_cache->slot_pages;
+  /* Two equal intervals have elapsed. The second scan reclaimed the
+   * previous batch and retained the new one. Both cost one interval. */
+  require(fixture->finalized == 256);
+  require(slot->nursery_spend == 2 * (128 * 1024 / 16 + 1));
+  lua_pushinteger(L, fixture->finalized);
+  return 1;
+}
+
+static void finalizer_turnover(struct fixture *f, int generational) {
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  require(luaL_newmetatable(f->main, task_userdata_metatable));
+  lua_pushcfunction(f->main, finalize);
+  lua_setfield(f->main, -2, "__gc");
+  lua_pop(f->main, 1);
+  lua_pushcfunction(f->main, create_finalizable_kib);
+  lua_setglobal(f->main, "allocate");
+  managed(f->main, "turnover", check_finalizer_turnover);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  submit(f, 0, "for i=1,300 do allocate() end; return turnover()", 0);
+  require(collect(f, 0, LUA_OK) == 256);
+  require(f->finalized == 300);
+  require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
+  require(f->finalized == 300);
+  finish(f);
+}
+
 static int finalize_task_userdata(lua_State *L) {
   const unsigned char *value = lua_touserdata(L, 1);
   unsigned count =
@@ -5715,6 +5750,9 @@ int main(int argc, char **argv) {
     nursery_edges(f, 0);
   else if (strcmp(argv[1], "nursery_edges_generational") == 0)
     nursery_edges(f, 1);
+  else if (strcmp(argv[1], "nursery_finalizer_turnover_incremental") == 0 ||
+           strcmp(argv[1], "nursery_finalizer_turnover_generational") == 0)
+    finalizer_turnover(f, strstr(argv[1], "generational") != NULL);
   else if (strcmp(argv[1], "nursery_turnover_incremental") == 0)
     nursery_turnover(f, 0);
   else if (strcmp(argv[1], "nursery_turnover_generational") == 0)

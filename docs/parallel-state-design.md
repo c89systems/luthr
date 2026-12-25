@@ -915,8 +915,8 @@ The first private allocation starts a 128 KiB interval. After an ordinary
 full nursery scan, the collector can trace all survivors again at the
 next allocation threshold. It does this when at most 256 KiB survives,
 or when less than 512 KiB survives and the scan reclaimed at least half
-the charged bytes. While at most 32 KiB survives, the next interval
-stays at 128 KiB so the task can reuse its pages. Larger survivor sets
+the charged bytes. While at most 32 KiB is promoted, the next interval
+stays at 128 KiB so the task can reuse its pages. Larger promoted sets
 eligible for a retrace get 512 KiB of new allocation. This gives
 temporary batches time to become unreachable and limits how long
 prior batches can remain in the older generation. Larger live sets
@@ -936,6 +936,10 @@ its cost.
 Private collection and task completion advance the shared collector so
 weak references and finalizers can progress even with little shared
 allocation. Each scheduler slot accumulates a charge for private turnover.
+Userdata retained for finalization stays young until the next scan and
+counts toward live storage throughout. Its allocation contributes to
+turnover once. Later scans can still charge its reclamation. The collector
+checks reachability again after finalizers have had a chance to resurrect it.
 At each work quantum the slot contributes only the increase over the
 largest adjusted charge already reported in this collection cycle.
 An execution without a slot contributes its charge directly.

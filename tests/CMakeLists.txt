@@ -172,6 +172,7 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     nursery_incremental nursery_generational nursery_pacing
     nursery_edges_incremental nursery_edges_generational
     nursery_turnover_incremental nursery_turnover_generational
+    nursery_finalizer_turnover_incremental nursery_finalizer_turnover_generational
     nursery_survivors_incremental nursery_survivors_generational
     nursery_root_pressure_incremental nursery_root_pressure_generational
     nursery_retained_roots_incremental nursery_retained_roots_generational

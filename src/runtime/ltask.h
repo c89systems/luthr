@@ -22,7 +22,8 @@ typedef struct LuaNurseryTrace {
 typedef struct LuaTaskHeap {
   size_t nursery_bytes;
   size_t live_bytes;
-  size_t nursery_limit;
+  unsigned nursery_limit;
+  unsigned finalizing_bytes;  /* young survivors retained for finalization */
   uint16_t *root_index;  /* hash slots contain dense indices plus one */
   GCObject *old_objects;  /* first survivor in task_objects */
   GCObject *remembered;  /* young targets, terminated by the owning thread */
