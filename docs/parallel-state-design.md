@@ -467,6 +467,11 @@ handler across call sites.
 Both table and userdata `__index` calls resume with a shared storage
 ticket because the following instructions can read table layouts.
 The return path skips the stack-only ownership check for these calls.
+A userdata lookup passes exactly two arguments, the receiver and key.
+On direct return the carrier clears those two observations without
+checking for more. A nested call clears its own observations, including
+on error.
+
 The fixed path checks the current callee, poll budget and hooks each
 time. A light C function gets a normal C frame with its arguments on the
 stack. Other callees use the general result dispatcher. On a direct

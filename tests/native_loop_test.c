@@ -2105,12 +2105,15 @@ static int wait_for_foreign_stack(lua_State *L) {
 }
 
 static int raise_from_native(lua_State *L) {
-  lua_pushinteger(L, 19);
+  require(lua_gettop(L) == 3 && lua_tointeger(L, 3) == 19);
+  lua_pushinteger(L, 23);
   return lua_error(L);
 }
 
 static int blocking_field_result(lua_State *L) {
   ++append_calls;
+  if (append_calls == APPEND_BLOCK_AT + APPEND_RACE_ROUNDS + 2)
+    require(lua_type(L, 3) == LUA_TNONE);
   if (append_calls < APPEND_BLOCK_AT) {
     require(lua_gettop(L) == 2);
     lua_pushinteger(L, 3);
@@ -2138,10 +2141,15 @@ static int blocking_field_result(lua_State *L) {
       require((first == 7 && second == 9) || (first == 9 && second == 7));
     }
     if (append_calls == APPEND_BLOCK_AT + APPEND_RACE_ROUNDS + 1) {
+      /* A nested call can publish more arguments than the outer method. */
       lua_pushcfunction(L, raise_from_native);
-      require(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
-      require(lua_tointeger(L, -1) == 19);
+      lua_pushvalue(L, 1);
+      lua_pushvalue(L, 2);
+      lua_pushinteger(L, 19);
+      require(lua_pcall(L, 3, 0, 0) == LUA_ERRRUN);
+      require(lua_tointeger(L, 3) == 23 && lua_tointeger(L, -1) == 23);
       lua_pop(L, 1);
+      require(lua_gettop(L) == 2 && lua_type(L, 3) == LUA_TNONE);
     }
     lua_pushinteger(L, 3);
   }

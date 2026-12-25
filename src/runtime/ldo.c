@@ -1559,7 +1559,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       StkId above = call->func.p;
       StkId base = caller->func.p + 1;
       api_checknelems(L, n);
-      if (kind == STACK_RESULT) {
+      if (kind == STACK_RESULT || kind == USERDATA_INDEX) {
         /* Only the first two arguments can be published here. A nested
         ** call clears its own observations before restoring this frame. */
         lua_assert(!__atomic_load_n(&L->stack_gate.arguments[2], __ATOMIC_RELAXED));
