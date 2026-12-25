@@ -322,6 +322,18 @@ LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
                                unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
+LUAI_FUNC int luaD_tryloopunary (LuaLoopFrame *frame, StkId function,
+                                  unsigned offset, LuaArgumentPublisher publish);
+
+l_sinline uintptr_t luaJ_calltarget (unsigned flags, unsigned inputs,
+                                     unsigned results) {
+  if (inputs != 0 && results == 1) return cast(uintptr_t, luaD_tryloopcall);
+  /* Keep loops with table access on one result helper. Their working
+  ** set already includes layout checks and storage admission. */
+  if ((flags & LUA_LOOP_STACK_ONLY) && inputs == 2 && results == 2)
+    return cast(uintptr_t, luaD_tryloopunary);
+  return cast(uintptr_t, luaD_tryloopresults);
+}
 #endif
 LUAI_FUNC int luaJ_integertrace (const Proto *p, int start, int end);
 #if defined(__APPLE__) && LUA_ARM_JIT

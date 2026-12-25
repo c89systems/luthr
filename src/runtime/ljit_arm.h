@@ -783,8 +783,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         addoffset(e, 1, BASE, slot(a));
         immediate(e, 2, pc);
         immediate(e, 3, b > 3 ? argumentpublisher(e, p, body, pc, a + 1, b - 1) : 0);
-        call(e, b != 0 && c == 1 ? cast(uintptr_t, luaD_tryloopcall)
-                                   : cast(uintptr_t, luaD_tryloopresults));
+        call(e, luaJ_calltarget(site->flags, b, c));
         resumeafter(e, pc + 1, site->words);
         continue;
       default:

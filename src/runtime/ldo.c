@@ -1986,14 +1986,12 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
-/* Group result-bearing calls with detached field and call sequences
-** so growth here does not displace interpreter code. */
-luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
-            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
-            (frame, func, offset, publish)) {
-  const Instruction *at = frame->entry + offset;
+/* Fold fixed arities at emission time. The callee and the argument
+** values are still live, and return adjustment uses the actual count. */
+l_sinline __attribute__((always_inline)) int loopresults (
+    LuaLoopFrame *frame, StkId func, const Instruction *at,
+    LuaArgumentPublisher publish, unsigned inputs, unsigned results) {
   lua_State *L = frame->thread;
-  unsigned inputs = GETARG_B(*at), results = GETARG_C(*at);
   StkId top = inputs != 0 ? func + inputs : L->top.p;
   NativeStackContext *context;
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
@@ -2037,6 +2035,24 @@ luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, results, LOOP_CALL,
                         publish, 0, 0);
+}
+
+/* Group result-bearing calls with detached field and call sequences
+** so growth here does not displace interpreter code. */
+luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
+            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
+            (frame, func, offset, publish)) {
+  const Instruction *at = frame->entry + offset;
+  return loopresults(frame, func, at, publish, GETARG_B(*at), GETARG_C(*at));
+}
+
+luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopunary,
+            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
+            (frame, func, offset, publish)) {
+  const Instruction *at = frame->entry + offset;
+  lua_assert(GETARG_B(*at) == 2 && GETARG_C(*at) == 2 && publish == NULL);
+  UNUSED(publish);
+  return loopresults(frame, func, at, NULL, 2, 2);
 }
 
 l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {

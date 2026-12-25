@@ -2599,6 +2599,35 @@ static void check_sibling_runs(lua_State *L) {
   lua_pop(L, 1);
 }
 
+static int yield_unary(lua_State *L) {
+  require(lua_gettop(L) == 1 && lua_isinteger(L, 1));
+  if (lua_tointeger(L, 1) % 64 == 0)
+    return lua_yield(L, 1);
+  return 1;
+}
+
+/* A suspended single-result call must consume just the first resume value
+ * and continue at the addition, without replaying the callback. */
+static void check_unary_resume(lua_State *L) {
+  int n;
+  lua_State *co = lua_newthread(L);
+  require(luaL_loadstring(co, "local f=...; local sum=0; "
+                              "for i=1,256 do sum=sum+f(i) end; "
+                              "return sum") == LUA_OK);
+  lua_pushcfunction(co, yield_unary);
+  for (int i = 64; i <= 256; i += 64) {
+    require(lua_resume(co, NULL, i == 64 ? 1 : 2, &n) == LUA_YIELD && n == 1);
+    require(lua_tointeger(co, -1) == i);
+    lua_pop(co, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_pushinteger(co, i + 1);
+    lua_pushinteger(co, -1);
+  }
+  require(lua_resume(co, NULL, 2, &n) == LUA_OK && n == 1);
+  require(lua_tointeger(co, -1) == 256 * 257 / 2 + 4);
+  lua_pop(L, 1);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
@@ -2609,6 +2638,7 @@ int main(int argc, char **argv) {
   check_callback_tables(collector);
   check_first_entry(L);
   check_replaced_callee(L);
+  check_unary_resume(L);
   check_stack_growth(L);
   check_field_calls(L);
   check_method_replacement(L);

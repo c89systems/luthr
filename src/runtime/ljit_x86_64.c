@@ -1395,8 +1395,7 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         indexarg(&e, 2, pc);
         if (publish != 0) immediate(&e, 1, publish);
         else emit(&e, 0x31, 0xc9);  /* rcx = optional argument publisher */
-        budgetcall(&e, cast(uintptr_t, b != 0 && c == 1 ? luaD_tryloopcall
-                                                       : luaD_tryloopresults), 1);
+        budgetcall(&e, luaJ_calltarget(site->flags, b, c), 1);
         loadbase(&e);
         opcodepc(&e, pc + 1);
         exitif(&e, NEGATIVE);

@@ -457,6 +457,15 @@ original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
 
+In compiled loops, the x86-64, AArch64 and ARMhf emitters select a
+fixed call path when the loop needs only a stack claim and the
+bytecode passes one argument and requests one result. Loops that
+borrow table storage keep a single result handler across call sites.
+The compiler folds fixed counts into the usual dispatch code. The VM
+still checks the current callee, poll budget and hooks each time. A
+light C function gets a normal C frame with the argument on the stack.
+On return, Lua takes the first result or supplies `nil` for an empty return.
+
 For an unprotected call with one argument and one result, the native
 carrier can check for a bounded integer return before reclaiming a
 scheduler slot. The Lua closure must return a validated affine expression

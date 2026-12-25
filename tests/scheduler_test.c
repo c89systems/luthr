@@ -2784,6 +2784,20 @@ static int native_loop_identity(lua_State *L) {
   return 1;
 }
 
+static int unary_loop_without_slot(lua_State *L) {
+  lua_Integer index = luaL_checkinteger(L, 1);
+  require(lua_gettop(L) == 1 && lua_type(L, 2) == LUA_TNONE);
+  if (index == 100) {
+    blocked_leaf(L);
+    require(lua_gettop(L) == 1 && lua_tointeger(L, 1) == index);
+  } else if (index == 101)
+    native_operation_done();
+  if (index == 99)
+    return 0;
+  lua_pushinteger(L, -index);
+  return 2;
+}
+
 static int call_loop_without_managed_slot(lua_State *L) {
   lua_Integer index = luaL_checkinteger(L, 1);
   require(lua_toboolean(L, 2));
@@ -2888,7 +2902,9 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  if (fn == call_loop_without_managed_slot || fn == counted_loop_without_slot) {
+  if (fn == call_loop_without_managed_slot || fn == counted_loop_without_slot ||
+      fn == unary_loop_without_slot) {
+    int nargs = fn == unary_loop_without_slot ? 1 : 2;
     const char message[] =
         "foreign stack value retained across a full collection";
     lua_State *target = f->tasks[0].root.thread;
@@ -2896,10 +2912,10 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
     require(__atomic_load_n(&G(f->main)->native_loop_bytes, __ATOMIC_RELAXED) >
             0);
 #endif
-    require(lua_gettop(target) == 2 && lua_tointeger(target, 1) == 100);
+    require(lua_gettop(target) == nargs && lua_tointeger(target, 1) == 100);
     lua_pushlstring(target, message, sizeof(message) - 1);
     require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
-    require(lua_gettop(target) == 3 &&
+    require(lua_gettop(target) == nargs + 1 &&
             strcmp(lua_tostring(target, -1), message) == 0);
     lua_pop(target, 1);
   }
@@ -5501,6 +5517,17 @@ int main(int argc, char **argv) {
         "local row=native_table_operation(); local sum=0; "
         "for i=1,200 do sum=sum+row.amount end; return sum-149",
         strcmp(argv[1], "native_loop_fields_gc") == 0);
+  else if (strcmp(argv[1], "native_loop_unary_without_slot") == 0)
+    native_operation_without_slot(
+        f, unary_loop_without_slot,
+        "local function run(call,n) local last; "
+        "for i=1,n do last=call(i) end; return last end; "
+        "local function add(i) return i+1 end; "
+        "assert(run(add,200)==201); "
+        "assert(run(native_table_operation,99)==nil); "
+        "assert(run(native_table_operation,200)==200); "
+        "return run(add,50)",
+        1);
   else if (strcmp(argv[1], "native_loop_result_without_slot") == 0 ||
            strcmp(argv[1], "native_loop_result_gc") == 0 ||
            strcmp(argv[1], "native_loop_result_counted") == 0) {
