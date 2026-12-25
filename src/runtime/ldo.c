@@ -1374,7 +1374,8 @@ l_sinline void clearloopregisters (lua_State *L, const CallInfo *caller) {
 
 l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
                                 int n, unsigned status) {
-  moveresults(L, func, n, status);
+  if (l_likely(status == 2 && n == 1)) moveresults(L, func, 1, 2);
+  else moveresults(L, func, n, status);
   clearloopregisters(L, caller);
 }
 
@@ -1403,7 +1404,7 @@ void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
 l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame, int method) {
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
-#if LUA_AARCH64_NATIVE_LOOPS
+#if LUA_CARRIER_STORAGE
   if (!method && !frame->stack_only &&
       luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))) {
     frame->stack_ticket = 1;
@@ -1446,10 +1447,12 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   CallInfo *caller = frame->call;
   lua_assert(L->ci == caller && caller->next != NULL && L->top.p == argtop);
   luaD_initframe(L, caller->next, func, CIST_C | status, argtop + LUA_MINSTACK);
-#if defined(__arm__)
+#if LUA_CARRIER_STORAGE
   LuaStackGate *gate = &L->stack_gate;
   int observe = frame->stack_ticket ||
     luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
+#endif
+#if defined(__arm__)
   LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
   if (pair != 0 || argtop == func + 1)
 #else
@@ -1460,16 +1463,24 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
     lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
   }
   else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
+  /* Reentry invalidates argument observations. When the first argument
+  ** is a function, publish its type and read later arguments on demand. */
+  else if (ttisfunction(s2v(func + 1)))
+    __atomic_store_n(&L->stack_gate.arguments[0],
+       LUA_ARGUMENT_TAG(ttypetag(s2v(func + 1))), __ATOMIC_RELEASE);
   else luaW_publishnativearguments(L, func);
-#if defined(__arm__)
+#if LUA_CARRIER_STORAGE
   if (observe) {
-    /* loopcallcontext checked physical capacity. The new C frame
-    ** reserves LUA_MINSTACK slots beyond its arguments. */
+    /* The C frame reserves LUA_MINSTACK slots beyond its arguments.
+    ** The next stack writer retires this depth before changing it. */
+#if defined(__arm__)
     if (pair != 0) __atomic_store_n(&gate->native_state, pair, __ATOMIC_RELEASE);
-    else luaX_setframeview(gate, cast_uint(argtop - func));
+    else
+#endif
+    luaX_setframeview(gate, cast_uint(argtop - func));
     if (!frame->stack_ticket) luaX_leavesharedread(L);
+    return;
   }
-  else
 #endif
   leaveloopstack(frame);
 }
@@ -1509,7 +1520,11 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       __atomic_store_n(&gate->arguments[0],
         luaX_packuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
       __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
-      luaX_releaseread(L, idle);
+      /* An ordinary call earlier in a mixed loop can leave a carrier
+      ** storage claim instead of a shared ticket. Only the latter can
+      ** transfer its values word to an append lease. */
+      if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
+      else luaX_releaseread(L, idle);
     }
     else {
       publishloopcall(frame, func, argtop, status, publish);
@@ -1968,7 +1983,9 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
-luaAT_entry(, int, luaD_tryloopresults,
+/* Group result-bearing calls with detached field and call sequences
+** so growth here does not displace interpreter code. */
+luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
@@ -3677,13 +3694,14 @@ l_sinline lua_Integer affineresult (const Proto *p, lua_Integer value, int scale
   return intop(+, intop(*, value, scale), p->scalar.bias);
 }
 
-/* Keep the remainder test off the affine path. On x86-64 Linux, isolate
-** its code from the native callback and dispatch loops. */
+/* Keep the scalar helpers separate from the interpreter dispatch loop. */
 #if defined(__linux__) && defined(__x86_64__)
-__attribute__((noinline, section(".luthr_scalar")))
+#define SCALAR_ENTRY __attribute__((noinline, section(".luthr_scalar")))
+#else
+#define SCALAR_ENTRY
 #endif
-static int guardedscalar (lua_State *L, StkId args, const Proto *p,
-                          TValue *result, unsigned *ticks) {
+static SCALAR_ENTRY int guardedscalar (lua_State *L, StkId args, const Proto *p,
+                                       TValue *result, unsigned *ticks) {
   if (p->scalar_scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {
     uint32_t test = p->scalar.mod_test;
     lua_Unsigned remainder = l_castS2U(ivalue(s2v(args))) &
@@ -3839,16 +3857,16 @@ l_sinline LUA_ARM_INLINE int scalarcallready (lua_State *L, const CallInfo *ci,
 }
 
 #if LUA_CARRIER_INTEGER_CALLBACKS
-/* A host carrier can return a guarded integer result with a short stack
+/* The current carrier can return a guarded integer result with a short stack
 ** claim. The ordinary entry handles other bodies, policy and hooks. */
-luaAT_entry(, int, luaD_tryintegercallback,
+luaAT_entry(SCALAR_ENTRY, int, luaD_tryintegercallback,
             (lua_State *L, NativeStackContext *context), (L, context)) {
   const Proto *p;
   StkId top, func;
   lua_Integer value;
   unsigned ticks;
   int scale;
-  lua_assert(context->execution == NULL && context->api_region == NULL);
+  lua_assert(context->api_region == NULL);
   if (!luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) return 0;
   top = L->top.p;
   api_checkpop(L, 2);
@@ -3856,13 +3874,14 @@ luaAT_entry(, int, luaD_tryintegercallback,
   if (!ttisLclosure(s2v(func)) || !ttisinteger(s2v(func + 1))) goto fail;
   p = clLvalue(s2v(func))->p;
   scale = p->scalar_scale;
-  if (scale == 0 || !scalarcallready(L, L->ci, func, top, p, context) ||
+  if (scale == 0 || p->numparams > 1 ||
+      !scalarcallready(L, L->ci, func, top, p, context) ||
       L->policy != NULL || luaX_contextpolicy(context) != NULL) goto fail;
   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
   api_checkresults(L, 1, 1);
   ticks = p->scalar_ticks;
   value = affineresult(p, ivalue(s2v(func + 1)), scale);
-  if (l_unlikely(gethookmask(L))) goto fail;
+  if (l_unlikely(gethookmask(L)) || luaTK_hasstops(L)) goto fail;
   luaX_invalidatearguments(&L->stack_gate);
   setivalue(s2v(func), value);
   L->top.p = func + 1;
@@ -3874,6 +3893,8 @@ luaAT_entry(, int, luaD_tryintegercallback,
   return 0;
 }
 #endif
+
+#undef SCALAR_ENTRY
 
 /* Until the result is committed, the ordinary call can restart with its
 ** stack untouched. */

@@ -325,13 +325,6 @@ static int tryloopupval (LuaLoopFrame *frame, TValue *dst, unsigned index) {
   return readcapture(frame->thread, frame->closure, dst, index);
 }
 
-static int gettabup (LuaLoopFrame *frame, TValue *dst, unsigned index,
-                     const TValue *key) {
-  TValue table;
-  return readcapture(frame->thread, frame->closure, &table, index) &&
-         getfield(frame->thread, dst, &table, key);
-}
-
 static void argument (Emitter *e, unsigned reg, unsigned index) {
   /* lea reg, [r13 + payload] */
   emit(e, 0x49 | ((reg >> 3) << 2), 0x8d, 0x85 + 8 * (reg & 7));
@@ -814,7 +807,7 @@ void readtable (Emitter *e, const Proto *p, OpCode op,
       immediate(e, 1, cast(uintptr_t, &p->k[c]));  /* rcx = key */
       if (e->capture_borrows || done != NULL)
         call(e, cast(uintptr_t, getborrowedtabup), 1);
-      else call(e, cast(uintptr_t, gettabup), 1);
+      else call(e, cast(uintptr_t, readloopfield), 1);
       break;
     default:
       emit(e, 0x4c, 0x89, 0xf7);  /* rdi = thread */

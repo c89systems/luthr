@@ -143,7 +143,8 @@ target_link_options(scheduler_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=mprotect -Wl,--wrap=munmap "-Wl,--wrap=${scheduler_clock_gettime}" -Wl,--wrap=luaC_endtask
   -Wl,--wrap=luaC_preparefull -Wl,--wrap=luaH_readshortstr -Wl,--wrap=luaM_allocscheduler)
 foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incremental early_generational wake_waiters broadcast_fairness stopped_dispatch trace_pause_retains_collector trace_pause_retains_mutators
-    native native_reentry native_coroutine_progress shutdown shutdown_parked yield native_yield_arguments warning_fragments saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
+    native native_reentry native_callback_incremental native_callback_generational
+    native_coroutine_progress shutdown shutdown_parked yield native_yield_arguments warning_fragments saturation cancel_admission early_native_return native_grant_stopped_world native_fifo native_competitive
     native_accounting_count native_accounting_arm
     native_burst_parking native_burst_poll native_burst_single native_lease_expiry native_lease_inactive native_lease_full native_lease_yield
     late_native_waiter cancel_granted_native startup_failures callback_progress
@@ -1629,6 +1630,11 @@ endif()
 if(NOT CMAKE_CROSSCOMPILING_EMULATOR)
   add_dependencies(smoke_build host_coroutine_test)
   set_property(TEST host_coroutine_incremental host_coroutine_generational APPEND PROPERTY LABELS smoke)
+endif()
+if(TARGET scheduler_test)
+  add_dependencies(smoke_build scheduler_test)
+  set_property(TEST scheduler_native_callback_incremental scheduler_native_callback_generational
+    APPEND PROPERTY LABELS smoke)
 endif()
 if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   add_dependencies(smoke_build gc_controller_test gc_pacing_test

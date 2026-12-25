@@ -204,7 +204,8 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
         break;
 #if LUA_PORTABLE_NATIVE_LOOPS
       case OP_GETTABUP:
-        if (!readcapturedfield(L, closure, s2v(dst), ins)) return offset;
+        if (!readloopfield(frame, s2v(dst), GETARG_B(ins), p->k + GETARG_C(ins)))
+          return offset;
         break;
       case OP_GETFIELD:
         if (!getfield(L, s2v(dst), s2v(base + GETARG_B(ins)),

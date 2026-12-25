@@ -264,6 +264,23 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
          getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
 }
 
+/* An opaque call may replace the environment, resize it or redefine the
+** field. Carry only a speculative bucket number across the call. */
+l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
+                             const TValue *key) {
+  TValue table;
+  if (!readcapture(frame->thread, frame->closure, &table, index)) return 0;
+  if (frame->detached != NULL && ttistable(&table)) {
+    lua_CFunction f = luaH_readlightfield(hvalue(&table), tsvalue(key),
+                                         &frame->index_hint);
+    if (f != NULL) {
+      setfvalue(dst, f);
+      return 1;
+    }
+  }
+  return getfield(frame->thread, dst, &table, key);
+}
+
 l_sinline int readborrowedfield (lua_State *L, Table *table,
                                  const LuaNamedBorrow *field, TValue *value) {
   if (luaH_recordshape(field->nodes))

@@ -906,6 +906,83 @@ static void native_reentry(struct fixture *f) {
   finish(f);
 }
 
+static int replaced_callback(lua_State *L) {
+  if (lua_tointeger(L, 2) == 400) {
+    /* A shared field can change to a Lua closure without a rehash. */
+    lua_getglobal(L, "callbacks");
+    lua_getglobal(L, "replacement");
+    lua_setfield(L, -2, "apply");
+    lua_pop(L, 1);
+  }
+  lua_call(L, 1, 1);
+  lua_pushinteger(L, luaL_checkinteger(L, -1) + 10);
+  return 1;
+}
+
+static int callback_field(lua_State *L) {
+  require(lua_isuserdata(L, 1) && strcmp(luaL_checkstring(L, 2), "value") == 0);
+  lua_pushinteger(L, 3);
+  return 1;
+}
+
+static int forwarding_callback(lua_State *L) {
+  luaL_checktype(L, 1, LUA_TFUNCTION);
+  lua_settop(L, 2);
+  lua_Integer i = luaL_checkinteger(L, 2);
+  if (i == 200) {
+    /* Replace the live target and force a rehash during the call. */
+    lua_getglobal(L, "callbacks");
+    for (int j = 0; j < 128; j++) {
+      lua_pushfstring(L, "key%d", j);
+      lua_pushinteger(L, j);
+      lua_rawset(L, -3);
+    }
+    lua_pushcfunction(L, replaced_callback);
+    lua_setfield(L, -2, "apply");
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  lua_call(L, 1, 1);
+  return 1;
+}
+
+static void native_callback(struct fixture *f, int generational) {
+  init(f, 1);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  lua_newtable(f->main);
+  lua_pushcfunction(f->main, forwarding_callback);
+  lua_setfield(f->main, -2, "apply");
+  lua_setglobal(f->main, "callbacks");
+  lua_newuserdatauv(f->main, 1, 0);
+  lua_newtable(f->main);
+  lua_pushcfunction(f->main, callback_field);
+  lua_setfield(f->main, -2, "__index");
+  lua_setmetatable(f->main, -2);
+  lua_setglobal(f->main, "row");
+  submit(f, 0,
+         "local t=callbacks; local function add(i) return i+1 end "
+         "local function run(fn,n) local s=0 "
+         "for i=1,n do s=s+t.apply(fn,i) end return s end "
+         "local forward=t.apply; "
+         "function replacement(fn,i) return fn(i)+20 end "
+         "local total=run(add,600); "
+         "assert(t.apply==replacement); "
+         "t.apply=forward; "
+         "assert(not pcall(run,function(x,y) return x+y end,1)); "
+         "local calls=0; debug.sethook(function() "
+         "if debug.getinfo(2,'f').func==add then calls=calls+1 end end,'c'); "
+         "assert(run(add,1)==2); debug.sethook(); assert(calls==1); "
+         "local r=row; local s=0; "
+         "for i=1,600 do s=s+forward(add,1)+r.value end "
+         "assert(s==3000); "
+         "return total", 0);
+  require(collect(f, 0, LUA_OK) == 180300 + 600 + 200 * 10 + 200 * 20);
+  require(f->scheduler.native_peak == 1 && f->scheduler.reentry_waiting == 0);
+  finish(f);
+}
+
 static int pinned_wait(lua_State *L) {
   LuaCarrierPin pin = {0};
   pthread_t carrier = pthread_self();
@@ -4925,6 +5002,10 @@ int main(int argc, char **argv) {
     native_progress(f, 0, 0);
   else if (strcmp(argv[1], "native_reentry") == 0)
     native_reentry(f);
+  else if (strcmp(argv[1], "native_callback_incremental") == 0)
+    native_callback(f, 0);
+  else if (strcmp(argv[1], "native_callback_generational") == 0)
+    native_callback(f, 1);
   else if (strcmp(argv[1], "native_coroutine_progress") == 0)
     native_progress(f, 0, 1);
   else if (strcmp(argv[1], "shutdown") == 0)

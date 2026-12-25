@@ -276,6 +276,56 @@ enum { LUA_HASH_CELL_TAG_BITS = 7, LUA_HASH_CELL_BODY_BITS = 45 };
 #define LUA_HASH_CELL_STEP (LUA_HASH_CELL_LIMIT << LUA_HASH_CELL_TAG_BITS)
 #define LUA_HASH_CELL_EPOCH (~(LUA_HASH_CELL_STEP - 1))
 
+/* Check the actual key and tag, even when reusing a slot after an opaque
+** call. The hint carries no object or function pointer across that call. */
+l_sinline lua_CFunction lightindexslot (const Node *node, TString *key) {
+  if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) != ctb(LUA_VSHRSTR) ||
+      __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE) != obj2gco(key) ||
+      __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE) != LUA_VLCF) return NULL;
+  return __atomic_load_n(&node->u.value_.f, __ATOMIC_ACQUIRE);
+}
+
+/* A light C function occupies a single atomic payload in a flat node.
+** Retain storage admission through validation. A split image without
+** compact cells may update the tag and payload independently. */
+l_sinline __attribute__((always_inline)) lua_CFunction luaH_readlightfield (
+    Table *table, TString *key, unsigned *hint) {
+  uint64_t layout;
+  const Node *nodes;
+  lua_CFunction function;
+  unsigned size, index, steps;
+  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if (layout & 1) return NULL;
+  nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if (luaH_hashdir(nodes) != NULL || luaH_recordshape(nodes) != 0) return NULL;
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && !(nodes->u.hashflags & LUA_HASH_CELLS))
+    return NULL;
+  size = twoto(nodes->u.lsize);
+  index = *hint;
+  if (index < size && (function = lightindexslot(nodes + index, key)) != NULL)
+    goto found;
+  index = lmod(key->hash, size);
+  for (steps = 0; steps < 3 && index < size; steps++) {
+    const Node *node = nodes + index;
+    int next;
+    if ((function = lightindexslot(node, key)) != NULL) goto found;
+    next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
+    if (next == 0) break;
+    index += cast_uint(next);
+  }
+  return NULL;
+ found:
+  /* A populated compact cell supersedes the flat value, including
+  ** when the name has been deleted or rebound to a Lua closure. */
+  if ((layout & LUA_TABLE_SPLIT_VALUES) &&
+      (__atomic_load_n(&luaH_hashcell(nodes, nodes + index)->word,
+                       __ATOMIC_ACQUIRE) & LUA_HASH_CELL_TAG))
+    return NULL;
+  if (!luaH_samelayout(table, layout)) return NULL;
+  if (*hint != index) *hint = index;
+  return function;
+}
+
 l_sinline uint64_t luaH_hashcellbody (uint64_t word) {
   return (word >> LUA_HASH_CELL_TAG_BITS) & (LUA_HASH_CELL_LIMIT - 1);
 }

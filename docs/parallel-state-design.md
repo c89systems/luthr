@@ -455,6 +455,15 @@ original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
 
+For an unprotected call with one argument and one result, the native
+carrier can check for a bounded integer return before reclaiming a
+scheduler slot. The Lua closure must have a validated affine expression
+and the argument must be an integer. The carrier claims the stack,
+checks the current protection boundary and stack limits, and charges
+the closure's instructions to the poll budget. A pending stop, active
+hook, policy, or insufficient budget sends the call through ordinary
+admission. The C function still executes normally.
+
 The native entry protocol preserves stack bounds and protected error handling.
 Registered foreign calls enter through their own callback scope. Revocation
 closes admission, and entered calls retain their context until they unwind.
@@ -1050,6 +1059,14 @@ the interpreter can use a hit after checking the key, value and layout
 version. It falls back to ordinary lookup on a miss, while tracing or
 when the table uses a different representation. This preserves the
 original receiver for `__index`.
+
+Between native calls a detached loop can remember a bucket number for
+a light C function in a captured table. Each lookup reloads the capture,
+checks the key and function tag, reads the current function and validates
+the layout under storage admission. No slot address or function pointer
+survives the call. A published C frame also records its depth and minimum
+stack reserve. A matching `lua_settop` can return immediately while that
+observation is valid. Stack writers retire it before changing the frame.
 
 The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving

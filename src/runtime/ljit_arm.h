@@ -591,6 +591,12 @@ static int readrow (LuaLoopFrame *frame, unsigned pc) {
            s2v(base + GETARG_A(field)));
 }
 
+static int readloopbinding (LuaLoopFrame *frame, unsigned pc) {
+  Instruction ins = frame->entry[pc];
+  return readloopfield(frame, s2v(frame->base + GETARG_A(ins)), GETARG_B(ins),
+                       frame->closure->p->k + GETARG_C(ins));
+}
+
 static int readbinding (LuaLoopFrame *frame, unsigned pc, LuaCapturedField *cache) {
   Instruction ins = frame->entry[pc];
   return getborrowedtabup(frame, s2v(frame->base + GETARG_A(ins)), GETARG_B(ins),
@@ -670,12 +676,12 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         resumeafter(e, pc + 1, site->words);
         continue;
       case OP_GETTABUP:
-        if (binding >= plan.captures) {
-          capture(e, cast(uintptr_t, readcapturedfield), a, ins);
-          break;
-        }
         framearg(e);
         immediate(e, 1, pc);
+        if (binding >= plan.captures) {
+          readcall(e, cast(uintptr_t, readloopbinding));
+          break;
+        }
         scratch(e, 2, sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
                       binding++ * sizeof(LuaCapturedField));
         readcall(e, cast(uintptr_t, readbinding));

@@ -388,7 +388,7 @@ luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
   int stackonly = 1;
   int bounded = 1;
   uintptr_t owner;
-#if defined(__arm__)
+#if LUA_CARRIER_STORAGE
   /* Stack writers retire the published depth before changing it. An
   ** equal depth completes this operation without touching the stack. */
   if (idx >= 0 && luaX_readframeview(&L->stack_gate) == cast_uint(idx) + 1u)
