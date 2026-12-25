@@ -467,6 +467,8 @@ The compiler folds fixed counts into the usual dispatch code. The VM
 still checks the current callee, poll budget and hooks each time. A
 light C function gets a normal C frame with the argument on the stack.
 On return, Lua takes the first result or supplies `nil` for an empty return.
+When the next call consumes all results, a single returned value also
+fits this direct move. Zero or multiple results keep their actual count.
 
 For an unprotected call with one argument and one result, the native
 carrier can check for a bounded integer return before reclaiming a
@@ -1156,8 +1158,10 @@ while parked. It rechecks the key and the current binding on each
 attempt. After four retries, or when the coroutine still holds its
 parent's stack, the ordered object scopes handle the lookup.
 
-Between native calls a detached loop can remember a bucket number for
-a light C function in a captured table. Each lookup reloads the capture,
+Between native calls a detached loop keeps separate bucket hints for
+a light C function in a captured table and a userdata `__index` method.
+Each method lookup checks the current metatable and its version.
+Each captured lookup reloads the capture,
 checks the key and reads the current function together with its call
 kind (ordinary C, managed C or a built-in leaf operation). The loop
 validates the table layout and any overriding compact cell before using

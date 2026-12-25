@@ -1374,7 +1374,9 @@ l_sinline void clearloopregisters (lua_State *L, const CallInfo *caller) {
 
 l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
                                 int n, unsigned status) {
-  if (l_likely(status == 2 && n == 1)) moveresults(L, func, 1, 2);
+  /* A single result also fills an open argument list exactly. */
+  if (l_likely((status == 0 || status == 2) && n == 1))
+    moveresults(L, func, 1, 2);
   else moveresults(L, func, n, status);
   clearloopregisters(L, caller);
 }

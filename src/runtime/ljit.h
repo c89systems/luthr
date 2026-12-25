@@ -14,7 +14,7 @@ typedef struct LuaLoopFrame {
   NativeStackContext *detached;
   unsigned bounded;
   unsigned stack_only, stack_ticket;
-  unsigned index_hint;
+  unsigned index_hint, capture_hint;
 } LuaLoopFrame;
 
 typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);

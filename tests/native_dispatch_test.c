@@ -361,8 +361,47 @@ static void check_index_append(lua_State *L, lua_CFunction method) {
   lua_pop(L, 1);
 }
 
+static int rebind_loop_fields(lua_State *L) {
+  int *calls = lua_touserdata(L, 1);
+  require(calls != NULL && lua_gettop(L) == 2);
+  require(strcmp(luaL_checkstring(L, 2), "value") == 0);
+  if (++*calls == 300) {
+    require(lua_getiuservalue(L, 1, 1) == LUA_TTABLE);
+    lua_pushcfunction(L, sequence_step);
+    lua_setfield(L, -2, "accept");
+    require(lua_getmetatable(L, 1));
+    lua_pushcfunction(L, copy_key);
+    lua_setfield(L, -2, "__index");
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  lua_pushinteger(L, 2);
+  return 1;
+}
+
+/* The captured consumer and userdata method change in the same call.
+ * The following iteration must reload both, including the call kind. */
+static void check_loop_bindings(lua_State *L) {
+  require(luaL_dostring(L, "local sink={accept=assert} "
+                           "return sink, function(produce,row) "
+                           "  local sum=0; for i=1,600 do "
+                           "    sum=sum+sink.accept(produce(i))+row.value "
+                           "  end return sum end") == LUA_OK);
+  lua_pushcfunction(L, sequence_step);
+  *(int *)lua_newuserdatauv(L, sizeof(int), 1) = 0;
+  lua_pushvalue(L, -4);
+  require(lua_setiuservalue(L, -2, 1));
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, rebind_loop_fields);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(lua_tointeger(L, -1) == 600 * 601 / 2 + 300 * 3 + 300 * 9);
+  lua_pop(L, 2);
+}
+
 static void check_calls(lua_State *L) {
   check_callback_binding(L);
+  check_loop_bindings(L);
   check_index_append(L, copy_key);
   check_index_append(L, read_payload);
   /* The move retains its original literal when the source becomes dynamic. */
