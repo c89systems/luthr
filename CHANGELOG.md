@@ -22,6 +22,9 @@
 
 ### Changed
 
+- Linux now uses the same integer remainder optimization as Apple Silicon
+  for verified functions that return their argument after a power-of-two
+  remainder check.
 - Small table constructors outside scheduled tasks can use the same
   cached allocation path as host callbacks. Both reuse pages already
   enrolled for collection.

@@ -747,7 +747,6 @@ typedef struct IntegerExpr {
 static void scalaraffine (Proto *p) {
   IntegerExpr reg[LUA_SCALAR_REGISTERS];
   const Instruction *pc = p->code;
-  if (p->numparams != 1 || p->scalar_ticks <= 1) return;
   reg[0] = (IntegerExpr){1, 0};
   for (;;) {
     Instruction i = *pc++;
@@ -813,9 +812,11 @@ static void scalaraffine (Proto *p) {
   }
 }
 
-#if LUA_SCALAR_MOD_GUARDS
 /* Fold a positive power-of-two remainder test leading directly to a return
 ** of its unchanged argument. The other edge stays in the ordinary VM. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((noinline, cold, section(".luthr_analysis")))
+#endif
 static void scalarmodguard (Proto *p) {
   const Instruction *code = p->code;
   const unsigned prefix = (1u << 0) | (1u << 2);
@@ -823,14 +824,13 @@ static void scalarmodguard (Proto *p) {
   unsigned constant, equality;
   int target, expected, replay = 4;
   lua_Integer divisor;
-  if (p->numparams != 1 || p->scalar_ticks < LUA_SCALAR_MOD_TICKS ||
-      p->sizecode < 5 || (p->scalar_mask & prefix) != prefix ||
-      p->scalar_scale != 0) return;
+  if (p->sizecode < 5 || (p->scalar_mask & prefix) != prefix) return;
+  lua_assert(p->scalar_ticks >= LUA_SCALAR_MOD_TICKS);
   modulo = code[0];
   compare = code[2];
   branch = code[3];
-  if (GET_OPCODE(modulo) != OP_MODK || GETARG_B(modulo) != 0 ||
-      GETARG_A(modulo) == 0 || GET_OPCODE(code[1]) != OP_MMBINK ||
+  if (GETARG_B(modulo) != 0 || GETARG_A(modulo) == 0 ||
+      GET_OPCODE(code[1]) != OP_MMBINK ||
       GET_OPCODE(compare) != OP_EQI || GETARG_A(compare) != GETARG_A(modulo) ||
       GET_OPCODE(branch) != OP_JMP) return;
   constant = GETARG_C(modulo);
@@ -854,7 +854,6 @@ static void scalarmodguard (Proto *p) {
                        (cast_uint(expected) << LUA_SCALAR_MOD_SHIFT) |
                        (equality ? LUA_SCALAR_MOD_MATCH : 0);
 }
-#endif
 
 static unsigned dispatchpair (unsigned first, unsigned second) {
   switch ((first << SIZE_OP) | second) {
@@ -1183,10 +1182,10 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
     lowerscalar(p);
     p->read_ticks = readlength(p);
   }
-  scalaraffine(p);
-#if LUA_SCALAR_MOD_GUARDS
-  scalarmodguard(p);
-#endif
+  if (p->numparams == 1 && p->scalar_ticks > 1) {
+    if (GET_OPCODE(p->code[0]) == OP_MODK) scalarmodguard(p);
+    else scalaraffine(p);
+  }
   lowerrecords(L, p);
   luaJ_lower(L, p);
 #if !defined(HARDSTACKTESTS)

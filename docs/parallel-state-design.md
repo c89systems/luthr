@@ -505,6 +505,15 @@ an eligible read, field access or scalar plan goes straight to managed
 admission. The caller joins the usual stack queue and collector protocol
 and reloads the function from the stack after entry.
 
+For a small function with one parameter, the VM can fold a remainder
+comparison that returns the original argument on one branch. The divisor
+must be a constant power of two from 2 through 32768. On integer inputs,
+masking the low bits gives Lua's remainder even for negative values.
+The direct return charges the remainder, comparison and return against
+the poll budget. The other branch resumes ordinary execution with the
+original arguments. Noninteger operands retain the usual arithmetic
+and metamethod behavior.
+
 Inside C, a raw integer read of a private table can use a short stack
 claim for an ordinary array slot or a small hash. The claim excludes
 trace arming and marking. If the read pushes full userdata, the gate

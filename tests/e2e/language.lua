@@ -783,6 +783,17 @@ do
   end})
   local ok, value = pcall(reload, token)
   assert(ok and value == token and mod_calls == 1)
+
+  -- Exercise the largest folded mask, an oversized mask and divisors
+  -- where masking would give the wrong answer. Keep the error payload.
+  for _, divisor in ipairs({2, 6, 32768, 65536, -4}) do
+    local source = ('return function(v) if v %% %d ~= 1 then error(v, 0) end return v end'):format(divisor)
+    local check = assert(load(source))()
+    for _, n in ipairs({math.mininteger + 1, -32767, -3, 1, 5, 32769, math.maxinteger}) do
+      local success, result = pcall(check, n)
+      assert(success == (n % divisor == 1) and result == n)
+    end
+  end
 end
 
 do

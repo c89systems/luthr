@@ -3677,16 +3677,14 @@ l_sinline lua_Integer affineresult (const Proto *p, lua_Integer value, int scale
   return intop(+, intop(*, value, scale), p->scalar.bias);
 }
 
-static int __attribute__((noinline)) scalarbody (lua_State *L, StkId args,
-                                                 const Proto *p, TValue *result,
-                                                 unsigned *ticks) {
-  int scale = p->scalar_scale;
-  if (scale != 0 && ttisinteger(s2v(args))) {
-    setivalue(result, affineresult(p, ivalue(s2v(args)), scale));
-    return 1;
-  }
-#if LUA_SCALAR_MOD_GUARDS
-  if (scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {
+/* Keep the remainder test off the affine path. On x86-64 Linux, isolate
+** its code from the native callback and dispatch loops. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((noinline, section(".luthr_scalar")))
+#endif
+static int guardedscalar (lua_State *L, StkId args, const Proto *p,
+                          TValue *result, unsigned *ticks) {
+  if (p->scalar_scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {
     uint32_t test = p->scalar.mod_test;
     lua_Unsigned remainder = l_castS2U(ivalue(s2v(args))) &
                              (test & LUA_SCALAR_MOD_MASK);
@@ -3696,8 +3694,18 @@ static int __attribute__((noinline)) scalarbody (lua_State *L, StkId args,
     *ticks = LUA_SCALAR_MOD_TICKS;
     return 1;
   }
-#endif
   return interpretscalar(L, args, p, result, ticks);
+}
+
+static int __attribute__((noinline)) scalarbody (lua_State *L, StkId args,
+                                                 const Proto *p, TValue *result,
+                                                 unsigned *ticks) {
+  int scale = p->scalar_scale;
+  if (scale != 0 && ttisinteger(s2v(args))) {
+    setivalue(result, affineresult(p, ivalue(s2v(args)), scale));
+    return 1;
+  }
+  return guardedscalar(L, args, p, result, ticks);
 }
 
 /* A one-instruction return can read its operand without a scratch frame. */
