@@ -571,6 +571,23 @@ lu_byte luaA_index (lua_State *L, Table *table, const TValue *key,
   luaR_pushroot(L, &owner);
   sethvalue(L, &owner.value, table);
   luaR_pushroot(L, &metatable);
+  /* A reader behind a temporary layout owner need not become the next
+  ** exclusive writer. Keep the metatable rooted if the wait can park,
+  ** then resolve the key and binding again under renewed admission. */
+  for (int retry = 0; retry < 4 && !L->resume_with_parent; retry++) {
+    Table *wait = table;
+    if (luaH_privateindex(L, table) && table->metatable != NULL) {
+      wait = table->metatable;
+      sethvalue(L, &metatable.value, wait);
+      luaC_tracepointer(L, wait);
+    }
+    /* Retry once even if the owner released before registration. */
+    if (!luaH_waitlayout(L, wait) && retry != 0) break;
+    if (luaH_tryindex(L, table, key, result, &method->value, &tag, 0)) {
+      luaC_tracevalue(L, &method->value);
+      goto done;
+    }
+  }
   count = objectandmeta(L, &owner.value, &first, &second, &metatable);
   tag = luaH_getowned(table, key, result);
   if (!tagisempty(tag)) luaC_tracevalue(L, result);
@@ -584,6 +601,7 @@ lu_byte luaA_index (lua_State *L, Table *table, const TValue *key,
     }
   }
   endpair(L, &first, &second, count);
+ done:
   luaR_poproot(L, &metatable);
   luaR_poproot(L, &owner);
   return tag;

@@ -1114,6 +1114,13 @@ version. It falls back to ordinary lookup on a miss, while tracing or
 when the table uses a different representation. This preserves the
 original receiver for `__index`.
 
+If a layout writer prevents a read, a managed reader can wait for
+the layout to reopen and repeat the lookup. For a private receiver
+the reader can wait directly on its metatable, keeping it rooted
+while parked. It rechecks the key and the current binding on each
+attempt. After four retries, or when the coroutine still holds its
+parent's stack, the ordered object scopes handle the lookup.
+
 Between native calls a detached loop can remember a bucket number for
 a light C function in a captured table. Each lookup reloads the capture,
 checks the key and function tag, reads the current function and validates

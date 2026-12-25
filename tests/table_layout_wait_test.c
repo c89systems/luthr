@@ -170,6 +170,54 @@ static void check_late_observer(lua_State *L) {
   lua_unlock(L);
 }
 
+static int updated_index(lua_State *L) {
+  require(lua_gettop(L) == 2 && lua_istable(L, 1));
+  require(strcmp(lua_tostring(L, 2), "value") == 0);
+  lua_pushinteger(L, 42);
+  return 1;
+}
+
+static void *read_inherited(void *unused) {
+  (void)unused;
+  require(lua_getfield(probe.writer, -1, "value") == LUA_TNUMBER);
+  require(lua_tointeger(probe.writer, -1) == 42);
+  return NULL;
+}
+
+/* A private receiver misses while another state owns its metatable.
+ * The reader must see the replacement method without invalidating the
+ * newly published layout for other readers. */
+static void check_inherited_wait(lua_State *L) {
+  struct timespec deadline;
+  pthread_t reader;
+  LuaObjectScope scope;
+  TValue key, method;
+  uint64_t published;
+  lua_newtable(probe.writer);
+  lua_pushvalue(probe.writer, 1);
+  lua_setmetatable(probe.writer, -2);
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 10;
+  probe.waiting = 0;
+  lua_lock(L);
+  luaA_begin(L, (GCObject *)probe.table, &scope);
+  require(pthread_create(&reader, NULL, read_inherited, NULL) == 0);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  while (!probe.waiting)
+    require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
+            0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  setsvalue(L, &key, G(L)->tmname[TM_INDEX]);
+  setfvalue(&method, updated_index);
+  require(luaH_assignowned(L, probe.table, &key, &method, 1));
+  published = probe.table->sequence + LUA_TABLE_VERSION_STEP - 1;
+  luaA_end(L, &scope);
+  lua_unlock(L);
+  require(pthread_join(reader, NULL) == 0);
+  require(luaH_samelayout(probe.table, published));
+  lua_pop(probe.writer, 2);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   struct timespec deadline;
@@ -232,6 +280,7 @@ int main(int argc, char **argv) {
   require(pthread_join(a, NULL) == 0 && pthread_join(b, NULL) == 0 &&
           pthread_join(c, NULL) == 0);
   check_late_observer(L);
+  check_inherited_wait(L);
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_rawgeti(L, 1, 2) == LUA_TNUMBER && lua_tointeger(L, -1) == 22);
