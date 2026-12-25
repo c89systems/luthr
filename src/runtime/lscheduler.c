@@ -824,6 +824,7 @@ void luaSC_entermanaged (LuaExecution *execution) {
     /* A synchronous reentry cannot move an opaque native activation. There
     ** are slots + native_limit carriers, so a waiting callback cannot occupy
     ** the last carrier able to dispatch queued managed work. */
+    task->queued_return = 1;
     lock(s);
     __atomic_fetch_add(&s->reentry_waiting, 1, __ATOMIC_SEQ_CST);
     while (!tryslot(task, 1))
@@ -1316,24 +1317,28 @@ void luaSC_enternative (LuaScheduledTask *task, lua_State *L) {
   else if (execution->managed_depth == 0) luaSC_releaseslot(task);
 }
 
-/* A sustained exchange can consume a whole slice in slot handoffs.
-** Count consecutive outer returns that find a waiter. Request a poll
-** after this frame unwinds, when the task can return its permit. */
+/* A queued return has already removed itself from reentry_waiting.
+** Check for competing work once the outer frame can give up its permit.
+** A caller that never queued still gets a short burst before handing off. */
 void luaSC_endnative (LuaScheduledTask *task, lua_State *L) {
   enum { RETURN_BURST = 8 };
   LuaScheduler *s = task->scheduler;
-  if (__atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE) == 0 ||
-      s->config.slots == 1 || s->config.quantum_polls != 0 ||
-      task->external || task->fiber.execution.pin_depth != 0) {
+  int queued = task->queued_return;
+  task->queued_return = 0;
+  if (s->config.slots == 1 || s->config.quantum_polls != 0 ||
+      task->external || task->fiber.execution.pin_depth != 0 ||
+      (!queued && !__atomic_load_n(&s->reentry_waiting, __ATOMIC_ACQUIRE))) {
     task->native_used = 1;
     return;
   }
-  if (task->native_used == 0) task->native_used = 1;
-  if (task->native_used < 1 + RETURN_BURST) task->native_used++;
-  if (task->native_used == 1 + RETURN_BURST) {
-    task->polls = 1;
-    L->poll_remaining = 1;
+  if (queued) task->native_used = 1;
+  else {
+    if (task->native_used == 0) task->native_used = 1;
+    if (task->native_used < 1 + RETURN_BURST) task->native_used++;
+    if (task->native_used < 1 + RETURN_BURST) return;
   }
+  task->polls = 1;
+  L->poll_remaining = 1;
 }
 
 static void returnnative (LuaScheduledTask *task, int handoff) {
@@ -1391,6 +1396,7 @@ void luaSC_restorenative (LuaExecution *execution) {
   LuaScheduledTask *task = execution->context;
   if (execution->native_depth == 0) {
     task->native_pending = task->native_routing = 0;
+    task->queued_return = 0;
     dropcachednative(task, 1);
   }
 }

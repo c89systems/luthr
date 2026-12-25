@@ -58,11 +58,14 @@ the FIFO for tasks waiting on native permits are unchanged.
 
 With multiple managed slots, a burst of short calls can repeatedly
 pass slots between workers waiting to reenter Lua. Under time-based
-scheduling, eight consecutive outer native returns that find a waiter
-request a handoff at the next Lua poll. A Lua poll or an uncontested
-return breaks the streak. The poll checks for competing work before
-yielding and returns the cached permit if the task parks.
-Pinned tasks and host providers keep their existing scheduling rules.
+scheduling, a worker that joined the reentry queue requests a poll
+when its outer native call returns. By then the worker has left the
+queue and can safely give up its permit. A worker that never queued
+requests a poll after eight consecutive outer returns that find a
+waiter. A Lua poll or an uncontested return breaks the streak.
+The poll checks for competing work before yielding and returns the
+cached permit if the task parks. Pinned tasks, host providers and
+explicit instruction quanta keep their existing scheduling rules.
 
 Large Lua heaps can also affect the first turn. If the last task in
 the ordinary queue holds at least 128 KiB, a new FIFO task that reaches

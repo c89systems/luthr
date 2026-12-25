@@ -1994,6 +1994,49 @@ static void return_burst(struct fixture *f, int timed) {
   finish(f);
 }
 
+static int hold_for_queued_return(lua_State *L) {
+  struct fixture *f = fixture;
+  hold_for_return(L);
+  if (lua_toboolean(L, 1)) {
+    /* Keep one slot occupied until the native task finishes. */
+    while (!luaSC_complete(&f->tasks[0]))
+      sched_yield();
+  } else {
+    mark_running(L);
+    while (!luaSC_runnable(&f->scheduler))
+      sched_yield();
+  }
+  return 0;
+}
+
+static void queued_native_return(struct fixture *f, int timed) {
+  f->poll_time_ns = 1;
+  initlimits(f, 2, 2);
+  f->scheduler.config.quantum_polls = timed ? 0 : 1000000;
+  lua_gc(f->main, LUA_GCSTOP);
+  managed(f->main, "hold", hold_for_queued_return);
+  lua_pushcfunction(f->main, blocked_leaf);
+  lua_setglobal(f->main, "gate");
+  submit(f, 0, "gate(); return 40", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  submit(f, 1, "hold(true); return 41", 0);
+  submit(f, 2, "hold(false); return 42", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->waiting)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  /* The return has priority for the released slot. Its own queue entry
+   * is gone by the time it can hand off to this peer. */
+  submit(f, 3, "return 43", 0);
+  for (unsigned i = 0; i < 4; i++)
+    require(collect(f, i, LUA_OK) == (lua_Integer)i + 40);
+  require(f->tasks[0].handoffs == (unsigned)timed);
+  finish(f);
+}
+
 static int make_argument(lua_State *L) {
   int *value = lua_newuserdatauv(L, sizeof(*value), 0);
   *value = 41;
@@ -5760,6 +5803,10 @@ int main(int argc, char **argv) {
     return_burst(f, 1);
   else if (strcmp(argv[1], "fixed_return_burst") == 0)
     return_burst(f, 0);
+  else if (strcmp(argv[1], "timed_queued_return") == 0)
+    queued_native_return(f, 1);
+  else if (strcmp(argv[1], "fixed_queued_return") == 0)
+    queued_native_return(f, 0);
   else if (strcmp(argv[1], "native_leaf_return") == 0)
     native_leaf_return(f);
   else if (strcmp(argv[1], "native_argument_observation") == 0)

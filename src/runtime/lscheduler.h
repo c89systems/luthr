@@ -87,6 +87,7 @@ struct LuaScheduledTask {
   lu_byte short_polls;  /* polls left before treating this turn as long */
   lu_byte batched;  /* waiting for dispatch from a host wake batch */
   lu_byte turn;  /* queue position at dispatch */
+  lu_byte queued_return;  /* this native activation joined the reentry queue */
   uint64_t native_deadline;  /* expiry after the first contended Lua poll */
   uint64_t minor_deadline;  /* owner's initial slice for an explicit minor */
   size_t slice_live;  /* private bytes at slice start or first timed handoff */
