@@ -450,15 +450,18 @@ The managed slot count is fixed at startup. The OS worker pool grows when
 native admission needs capacity, up to the configured worker limit.
 Native admission is bounded separately from managed slots. The runtime
 publishes the arguments and roots of an eligible C call before releasing
-managed capacity. Another carrier can then run Lua in that slot while the
+managed capacity. A loop passing one integer publishes its type and, when
+it fits, its value directly. The traced stack holds the full integer in
+either case. Another carrier can then run Lua in that slot while the
 original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
 
 For an unprotected call with one argument and one result, the native
 carrier can check for a bounded integer return before reclaiming a
-scheduler slot. The Lua closure must have a validated affine expression
-and the argument must be an integer. The carrier claims the stack,
+scheduler slot. The Lua closure must return a validated affine expression
+(including the argument itself) and the argument must be an integer.
+The carrier claims the stack,
 checks the current protection boundary and stack limits, and charges
 the closure's instructions to the poll budget. A pending stop, active
 hook, policy, or insufficient budget sends the call through ordinary

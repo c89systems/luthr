@@ -66,6 +66,13 @@ enum { LUA_ARGUMENT_LENGTH_SHIFT = 48 };
 #define LUA_ARGUMENT_INTEGER (LUA_ARGUMENT_INLINE - 1)
 #define LUA_ARGUMENT_SIGN (LUA_ARGUMENT_INLINE >> 1)
 
+l_sinline uint64_t luaX_packinteger (lua_Integer value) {
+  lua_Unsigned n = l_castS2U(value);
+  return LUA_ARGUMENT_TAG(LUA_VNUMINT) |
+    (n + LUA_ARGUMENT_SIGN <= LUA_ARGUMENT_INTEGER
+      ? LUA_ARGUMENT_INLINE | (n & LUA_ARGUMENT_INTEGER) : 0);
+}
+
 l_sinline uint64_t luaX_packpointer (void *pointer, int tag) {
   uint64_t address = cast(uintptr_t, pointer);
   return LUA_ARGUMENT_TAG(tag) |

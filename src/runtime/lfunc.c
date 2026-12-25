@@ -1182,7 +1182,7 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
     lowerscalar(p);
     p->read_ticks = readlength(p);
   }
-  if (p->numparams == 1 && p->scalar_ticks > 1) {
+  if (p->numparams == 1 && p->scalar_ticks != 0) {
     if (GET_OPCODE(p->code[0]) == OP_MODK) scalarmodguard(p);
     else scalaraffine(p);
   }

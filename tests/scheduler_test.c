@@ -2526,6 +2526,35 @@ static int call_without_managed_slot(lua_State *L) {
   return 1;
 }
 
+static int identity_without_slot(lua_State *L) {
+  const lua_Integer values[] = {51, LUA_MININTEGER, LUA_MAXINTEGER};
+  for (int i = 0; i < 3; i++) {
+    if (i == 1) blocked_leaf(L);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, values[i]);
+    lua_call(L, 1, 1);
+    require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == values[i]);
+    lua_pop(L, 1);
+  }
+  /* Reentry must leave the integer path for a different argument type. */
+  lua_pushvalue(L, 1);
+  lua_pushvalue(L, 2);
+  lua_call(L, 1, 1);
+  require(lua_rawequal(L, 2, -1));
+  native_operation_done();
+  return 1;
+}
+
+static int integer_loop_without_slot(lua_State *L) {
+  lua_Integer value = luaL_checkinteger(L, 1);
+  if (value == LUA_MAXINTEGER - 100)
+    blocked_leaf(L);
+  else if (value == LUA_MAXINTEGER - 99)
+    native_operation_done();
+  lua_pushinteger(L, value - LUA_MAXINTEGER);
+  return 1;
+}
+
 static int protected_capture_without_slot(lua_State *L) {
   for (int i = 1; i <= 132; i++) {
     if (i == 132) blocked_leaf(L);
@@ -5251,6 +5280,17 @@ int main(int argc, char **argv) {
         "local step=native_table_operation; step(); local row={[0]=51}; "
         "local v=step(row); v=step(v); v=step(v); v=step(v); return v-3",
         0);
+  else if (strcmp(argv[1], "native_identity_without_slot") == 0)
+    native_operation_without_slot(
+        f, identity_without_slot,
+        "local t={}; local function id(x) return x end; "
+        "return native_table_operation(id,t)==t and 51 or 0", 0);
+  else if (strcmp(argv[1], "native_integer_loop_without_slot") == 0)
+    native_operation_without_slot(
+        f, integer_loop_without_slot,
+        "local call=native_table_operation; local sum=0; "
+        "for i=math.maxinteger-199,math.maxinteger do sum=sum+call(i) end; "
+        "return sum+19951", 0);
   else if (strcmp(argv[1], "native_compiled_callback_without_slot") == 0)
     native_operation_without_slot(f, call_without_managed_slot,
                                   "local value=0; local function add(delta) "

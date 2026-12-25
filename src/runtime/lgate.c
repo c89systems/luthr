@@ -583,13 +583,7 @@ uint64_t luaW_packargument (const TValue *value) {
       const char *bytes = getlstr(tsvalue(value), length);
       return luaX_packstring(bytes, length, tag);
     }
-    case LUA_VNUMINT: {
-      lua_Unsigned n = l_castS2U(ivalue(value));
-      if (n + LUA_ARGUMENT_SIGN <= LUA_ARGUMENT_INTEGER)
-        return LUA_ARGUMENT_TAG(tag) | LUA_ARGUMENT_INLINE |
-               (n & LUA_ARGUMENT_INTEGER);
-      break;
-    }
+    case LUA_VNUMINT: return luaX_packinteger(ivalue(value));
   }
   return LUA_ARGUMENT_TAG(tag);
 }

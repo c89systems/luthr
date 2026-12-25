@@ -1462,6 +1462,9 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
     /* No separate argument observations to publish. */
     lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
   }
+  else if (argtop == func + 2 && ttisinteger(s2v(func + 1)))
+    __atomic_store_n(&L->stack_gate.arguments[0],
+       luaX_packinteger(ivalue(s2v(func + 1))), __ATOMIC_RELEASE);
   else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
   /* Reentry invalidates argument observations. When the first argument
   ** is a function, publish its type and read later arguments on demand. */
