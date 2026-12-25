@@ -1937,10 +1937,10 @@ LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
     if (t != NULL) {
       TString *name = luaS_borrowfield(L, k);
       if (name != NULL && strisinterned(name)) {
-        TValue key;
         api_checkpop(L, 1);
-        setsvalue(L, &key, name);
-        if (luaH_trylocalset(L, t, state, &key, s2v(L->top.p - 1), 0)) {
+        if ((t->metatable == NULL ||
+             luaH_absentmethod(L, t->metatable, TM_NEWINDEX)) &&
+            luaH_trylocalfield(L, t, state, name, s2v(L->top.p - 1))) {
           L->top.p--;
           luaX_leavesharedread(L);
           return;
@@ -1990,8 +1990,8 @@ LUA_API void lua_rawset (lua_State *L, int idx) {
     Table *t = localtable(L, idx, &state);
     api_checkpop(L, 2);
     if (t != NULL && ttisshrstring(s2v(L->top.p - 2)) &&
-        luaH_trylocalset(L, t, state, s2v(L->top.p - 2),
-                         s2v(L->top.p - 1), 1)) {
+        luaH_trylocalfield(L, t, state, tsvalue(s2v(L->top.p - 2)),
+                           s2v(L->top.p - 1))) {
       L->top.p -= 2;
       luaX_leavebounded(L);
       return;
@@ -2026,14 +2026,11 @@ LUA_API void lua_rawseti (lua_State *L, int idx, lua_Integer n) {
         return;
       }
     }
-    else if (t != NULL) {
-      TValue key;
-      setivalue(&key, n);
-      if (luaH_trylocalset(L, t, state, &key, s2v(L->top.p - 1), 1)) {
-        L->top.p--;
-        luaX_leavebounded(L);
-        return;
-      }
+    else if (t != NULL &&
+             luaH_trylocalint(L, t, state, n, s2v(L->top.p - 1))) {
+      L->top.p--;
+      luaX_leavebounded(L);
+      return;
     }
     luaX_leavebounded(L);
   }

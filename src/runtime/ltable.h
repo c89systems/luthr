@@ -1203,8 +1203,10 @@ LUAI_FUNC int luaH_tryloopset (lua_State *, Table *, const TValue *, TValue *,
 LUAI_FUNC int luaH_tryloopget (lua_State *, Table *, const TValue *, TValue *,
                                const LuaHashBorrow *);
 LUAI_FUNC int luaH_borrowarray (Table *, lua_Integer, LuaArrayBorrow *);
-LUAI_FUNC int luaH_trylocalset (lua_State *, Table *, uint64_t,
-                                const TValue *, TValue *, int);
+LUAI_FUNC int luaH_trylocalfield (lua_State *, Table *, uint64_t,
+                                  TString *, TValue *);
+LUAI_FUNC int luaH_trylocalint (lua_State *, Table *, uint64_t,
+                                lua_Integer, TValue *);
 LUAI_FUNC int luaH_trysetfield (lua_State *, Table *, const TValue *, TValue *, int);
 LUAI_FUNC int luaH_trylocalscalarfield (lua_State *, Table *, TString *,
                                         const TValue *);

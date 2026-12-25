@@ -1950,8 +1950,12 @@ void *luaM_trytaskuserdata (lua_State *L, size_t size, int refill) {
       luaMP_page(cast(LuaAllocBlock *, slot) - 1)->task_listed = 1;
     return slot;
   }
-  if (udatapools(G(L)) == NULL && (!refill || !prepareudatapools(L))) return NULL;
-  if (!luaC_tasktableeligible(L, size)) return NULL;
+  /* luaC_trytaskuserdata checked nursery admission before entering the
+  ** allocator. Preparing a missing pool may collect and invalidate it. */
+  if (udatapools(G(L)) == NULL) {
+    if (!refill || !prepareudatapools(L) || !luaC_tasktableeligible(L, size))
+      return NULL;
+  }
   bin = udatasizeclass(size);
   return trytaskpage(L, size, userdata_sizes[bin], LUA_ALLOC_USERDATA_POOL + bin,
                      refill, 0);

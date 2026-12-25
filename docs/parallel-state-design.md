@@ -745,6 +745,11 @@ claiming a slot. The bounded path accepts zero or one user value. Both
 paths initialize every user value to nil. With no user values, the payload
 starts where the larger header would store its sequence counter.
 
+A task checks its nursery state and available space before allocating
+userdata. An existing pool can use that check directly. Preparing a
+missing pool can park the task, so the allocator rechecks admission
+after setup and before taking a slot.
+
 A task can retain a coroutine in a private userdata's single user value
 through its root directory. A full nursery scan retains that reference
 and the metatable until the finalizer has run. Other collectable user
@@ -793,8 +798,11 @@ intact and never dereference a sampled head.
 While a stack claim excludes tracing and nursery publication, a host
 coroutine or active callback can fill a small private table in its nursery
 without recording each field in the collector's write barrier. The receiver
-must still be new, have a stable layout and belong to that stack. Named writes
-check the shared metatable for `__newindex`. The first named metatable
+must still be new, have a stable layout and belong to that stack. Native
+writes carry the key type through to the store. Short field names use
+the same hash probe as private Lua writes. Integer keys outside the array
+use the integer hash path. `lua_setfield` checks the shared metatable for
+`__newindex` before using the raw store. The first named metatable
 binding checks for `__gc`. A task with a private heap retains its key and
 value references separately before committing a write.
 

@@ -5614,6 +5614,40 @@ l_sinline int retaintaskentry (lua_State *L, Table *table, uint64_t state,
 ** edges unless it already did so before entering the store. */
 enum { PRIVATE_NEW_NAME = 2 };
 
+l_sinline int privatefield (lua_State *L, Table *table, const TValue *key,
+                           TValue *value, int raw, int tracing, int retained) {
+  Node *nodes = table->node;
+  TString *name = tsvalue(key);
+  Node *position = luaH_shortposition(nodes, name);
+  /* An unused main position with no chain proves absence. A deleted
+  ** entry can still link to a live key and needs the full lookup. */
+  if (nodes != &luaH_dummynode && keyisnil(position) &&
+      gnext(position) == 0 && (raw || table->metatable == NULL)) {
+    if (ttisnil(value)) return 1;
+    fillnode(nodes, position, key, value, name->hash);
+    return PRIVATE_NEW_NAME;
+  }
+  const TValue *slot = luaH_shortslot(position, name);
+  /* The receiver is private. A validated absence of __newindex
+  ** lets the owner insert without acquiring the shared metatable. */
+  if (isempty(slot) && !raw && table->metatable != NULL &&
+      !luaH_absentmethod(L, table->metatable, TM_NEWINDEX)) return 0;
+  if (isabstkey(slot)) {
+    if (ttisnil(value)) return 1;
+    if (!insertat(L, table->node, key, value, position, name->hash)) return 0;
+    return PRIVATE_NEW_NAME;
+  }
+  /* Replacing a value leaves its key in place. Deletion removes both. */
+  if (tracing) {
+    if (ttisnil(value)) luaC_traceobject(L, obj2gco(name));
+    luaC_tracevalue(L, slot);
+  }
+  if (!retained && isempty(slot) && !ttisnil(value))
+    luaC_barrierback(L, obj2gco(table), key);
+  setnodevalue(NULL, nodefromval(slot), value);
+  return 1;
+}
+
 l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
                                TValue *value, int raw, int tracing,
                                int retained) {
@@ -5650,37 +5684,8 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
     }
     return 0;
   }
-  if (ttisshrstring(key)) {
-    TString *name = tsvalue(key);
-    Node *position = luaH_shortposition(nodes, name);
-    /* An unused main position with no chain proves absence. A deleted
-    ** entry can still link to a live key and needs the full lookup. */
-    if (nodes != &luaH_dummynode && keyisnil(position) &&
-        gnext(position) == 0 && (raw || table->metatable == NULL)) {
-      if (ttisnil(value)) return 1;
-      fillnode(nodes, position, key, value, name->hash);
-      return PRIVATE_NEW_NAME;
-    }
-    const TValue *slot = luaH_shortslot(position, name);
-    /* The receiver is private. A validated absence of __newindex
-    ** lets the owner insert without acquiring the shared metatable. */
-    if (isempty(slot) && !raw && table->metatable != NULL &&
-        !luaH_absentmethod(L, table->metatable, TM_NEWINDEX)) return 0;
-    if (isabstkey(slot)) {
-      if (ttisnil(value)) return 1;
-      if (!insertat(L, table->node, key, value, position, name->hash)) return 0;
-      return PRIVATE_NEW_NAME;
-    }
-    /* Replacing a value leaves its key in place. Deletion removes both. */
-    if (tracing) {
-      if (ttisnil(value)) luaC_traceobject(L, obj2gco(name));
-      luaC_tracevalue(L, slot);
-    }
-    if (!retained && isempty(slot) && !ttisnil(value))
-      luaC_barrierback(L, obj2gco(table), key);
-    setnodevalue(NULL, nodefromval(slot), value);
-    return 1;
-  }
+  if (ttisshrstring(key))
+    return privatefield(L, table, key, value, raw, tracing, retained);
   result = rawpset(L, table, key, value);
   if (result == HOK) return 1;
   if (!raw && table->metatable != NULL) return 0;
@@ -5780,36 +5785,46 @@ static int firstnativekey (Table *t, const TValue *key, TValue *value) {
   return 1;
 }
 
-/* A C call with a bounded stack claim can fill its private table without
-** taking a managed slot. Retain both edges first, and let the managed path
-** handle refills, metatables and layout changes. */
-int luaH_trylocalset (lua_State *L, Table *t, uint64_t state,
-                      const TValue *key, TValue *value, int raw) {
+/* A native caller has a short stack claim, a private receiver, and raw
+** access or a validated absence of __newindex. Only a task table needs
+** its edges retained here. The other receiver is a new nursery object.
+** Keep the key kind visible through the store so the usual named write
+** bypasses the integer and general key paths. */
+l_sinline __attribute__((always_inline)) int localstore (
+    lua_State *L, Table *t, uint64_t state, const TValue *key, TValue *value,
+    int named) {
   Node *nodes = t->node;
-  int stored;
-  lua_assert(ttisshrstring(key) || ttisinteger(key));
-  if (ttisinteger(key) && (!raw || luaH_recordshape(nodes) != 0))
-    return 0;
-  if (gettableflags(t) & LUA_TABLE_DIRECT_INDEX) return 0;
-  if (luaH_recordshape(nodes) == 0 && !luaH_smallhash(nodes)) return 0;
-  if (!raw && t->metatable != NULL) {
-    if (!luaH_absentmethod(L, t->metatable, TM_NEWINDEX)) return 0;
-    raw = 1;
+  int record = luaH_recordshape(nodes) != 0;
+  lua_assert(named ? ttisshrstring(key) : ttisinteger(key));
+  lua_assert(state || (luaC_nurserytable(L, t) && getage(t) == G_NEW));
+  if ((gettableflags(t) & LUA_TABLE_DIRECT_INDEX) ||
+      (record ? !named : !luaH_smallhash(nodes))) return 0;
+  if (state && !retaintaskentry(L, t, state, key, value)) return 0;
+  if (nodes == &luaH_dummynode && !ttisnil(value)) {
+    if (!firstnativekey(t, key, value)) return 0;
   }
-  if (state == 0) {
-    /* localtable proved a new receiver in this stack's nursery, outside
-    ** tracing and without a borrowed layout. The ticket excludes trace
-    ** arming and publication, just as for an array write in lua_rawseti.
-    ** The shared metatable can still change independently. */
-    lua_assert(luaC_nurserytable(L, t) && getage(t) == G_NEW);
-    raw = 1;
+  else if (named && !record) {
+    if (!privatefield(L, t, key, value, 1, 0, 1)) return 0;
   }
-  else if (!retaintaskentry(L, t, state, key, value)) return 0;
-  stored = nodes == &luaH_dummynode && !ttisnil(value) && firstnativekey(t, key, value);
-  if (!stored && !privatestoreslot(L, t, key, value, raw, 0, 1)) return 0;
+  else if (!privatestoreslot(L, t, key, value, 1, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
   return 1;
+}
+
+int luaH_trylocalfield (lua_State *L, Table *t, uint64_t state,
+                        TString *name, TValue *value) {
+  TValue key;
+  lua_assert(strisinterned(name));
+  setsvalue(L, &key, name);
+  return localstore(L, t, state, &key, value, 1);
+}
+
+int luaH_trylocalint (lua_State *L, Table *t, uint64_t state,
+                      lua_Integer n, TValue *value) {
+  TValue key;
+  setivalue(&key, n);
+  return localstore(L, t, state, &key, value, 0);
 }
 
 l_sinline int firstscalarcandidate (const Table *table, const TValue *key,

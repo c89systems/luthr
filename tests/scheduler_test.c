@@ -2318,6 +2318,15 @@ static int edit_native_fields(lua_State *L) {
   require(strcmp(lua_pushstring(L, second), second) == 0);
   lua_pushvalue(L, 1);
   lua_rawset(L, -3);
+  /* Exercise the integer hash path while another task owns the slot. */
+  lua_pushboolean(L, 0);
+  lua_rawseti(L, 2, -7);
+  lua_pushvalue(L, 1);
+  lua_rawseti(L, -2, -7);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, 2, 0);
+  lua_pushnil(L);
+  lua_rawseti(L, -2, 0);
   native_operation_done();
   return 1;
 }
@@ -5479,7 +5488,9 @@ int main(int argc, char **argv) {
     native_operation_without_slot(
         f, edit_native_fields,
         "local row = native_table_operation({51}); "
-        "assert(rawequal(row.first, row.second)); return row.first[1]",
+        "assert(rawequal(row.first, row.second)); "
+        "assert(rawequal(row.first, row[-7]) and row[0] == nil); "
+        "return row.first[1]",
         1);
   else if (strcmp(argv[1], "native_hash_constructor_without_slot") == 0)
     native_operation_without_slot(
