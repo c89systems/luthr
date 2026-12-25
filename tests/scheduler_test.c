@@ -197,7 +197,7 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
        * the watcher before that clock has reached its deadline. */
       uint64_t start = __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE);
       int status = __real_pthread_cond_timedwait(cond, mutex, until);
-      if (status == ETIMEDOUT &&
+      if (status == ETIMEDOUT && start != 0 &&
           __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE) - start < interval)
         return 0;
       return status;
@@ -769,6 +769,7 @@ static int poll_retained(lua_State *L) {
 static int begin_native_slice(lua_State *L) {
   lua_newuserdatauv(L, 32, 0);
   luaL_setmetatable(L, "native.resource");
+  __atomic_store_n(&fixture->poll_time_ns, 1, __ATOMIC_RELEASE);
   mark_running(L);
   lua_lock(L);
   wait_slice_peers(L);
@@ -793,6 +794,25 @@ static int check_native_slice(lua_State *L) {
   return 1;
 }
 
+static int hold_second_permit(lua_State *L);
+
+static int expire_bypass(lua_State *L) {
+  /* The queue deadline uses real time outside the running Lua fiber.
+   * Keep the slot until the first skipped peer's 20 ms limit passes. */
+  struct timespec delay = {0, 21000000};
+  (void)L;
+  require(__atomic_load_n(&fixture->started, __ATOMIC_ACQUIRE) == 0);
+  while (nanosleep(&delay, &delay) != 0) require(errno == EINTR);
+  return 0;
+}
+
+static int check_bypass(lua_State *L) {
+  /* The deadline belongs to the skipped head. Later peers get their own. */
+  require(__atomic_load_n(&fixture->seen[1], __ATOMIC_ACQUIRE) == 1);
+  lua_pushinteger(L, 10);
+  return 1;
+}
+
 static void *backing(void *context, void *block, size_t old, size_t size);
 
 static int poll_large_peer(lua_State *L) {
@@ -811,29 +831,44 @@ static int poll_large_peer(lua_State *L) {
   return 0;
 }
 
-enum slice_kind { NORMAL, RETAINED, NATIVE, LARGE_PEER };
+enum slice_kind { NORMAL, RETAINED, NATIVE, NATIVE_OVERLAP, LARGE_PEER };
 
 static void timed_slice(struct fixture *f, int continuation, enum slice_kind kind) {
   const char *chunk = "mark_running(); poll_slice(...); return 10";
-  f->poll_time_ns = 1;
-  simulate_slice = kind == NATIVE;
+  int overlap = kind == NATIVE_OVERLAP;
+  f->poll_time_ns = overlap ? 0 : 1;
+  simulate_slice = kind == NATIVE || overlap;
   if (kind == LARGE_PEER)
     initwithstate(f, 1, 1, lua_newstate(backing, f, 42));
   else
-    init(f, 1);
+    initlimits(f, 1, overlap ? 2 : 1);
   f->scheduler.config.quantum_polls = 0;
-  if (kind == NATIVE) {
+  if (kind == NATIVE || overlap) {
     require(luaL_newmetatable(f->main, "native.resource"));
     lua_pushcfunction(f->main, finalize);
     lua_setfield(f->main, -2, "__gc");
     lua_pop(f->main, 1);
     managed(f->main, "begin_native_slice", begin_native_slice);
-    managed(f->main, "check_native_slice", check_native_slice);
+    managed(f->main, "check_native_slice", overlap ? check_bypass : check_native_slice);
     lua_pushcfunction(f->main, advance_native_slice);
     lua_setglobal(f->main, "advance");
     chunk = "local resource=begin_native_slice(); "
             "advance(250000); advance(9749999); advance(1); "
             "return check_native_slice(resource)";
+    if (overlap) {
+      managed(f->main, "expire_bypass", expire_bypass);
+      lua_pushcfunction(f->main, hold_second_permit);
+      lua_setglobal(f->main, "hold_second_permit");
+      submit(f, 5, "return hold_second_permit()", 0);
+      require(pthread_mutex_lock(&f->mutex) == 0);
+      while (!f->seen[5])
+        require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+      require(pthread_mutex_unlock(&f->mutex) == 0);
+      /* Provision the second permit before queueing fresh peers. */
+      chunk = "advance(0); local resource=begin_native_slice(); "
+              "advance(10000000); expire_bypass(); "
+              "advance(0); advance(10000000); return check_native_slice(resource)";
+    }
   } else if (kind != NORMAL) {
     if (kind == LARGE_PEER) managed(f->main, "poll_large_peer", poll_large_peer);
     if (continuation)
@@ -867,6 +902,13 @@ static void timed_slice(struct fixture *f, int continuation, enum slice_kind kin
     submit(f, i, peer, (int)i);
   }
   require(collect(f, 0, LUA_OK) == 10);
+  if (overlap) {
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    f->admission_release = 1;
+    require(pthread_cond_broadcast(&f->changed) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+    require(collect(f, 5, LUA_OK) == 66);
+  }
   for (unsigned i = 1; i <= SLICE_PEERS; i++)
     require(collect(f, i, LUA_OK) == (lua_Integer)i);
   finish(f);
@@ -5548,6 +5590,8 @@ int main(int argc, char **argv) {
     timed_slice(f, 0, NORMAL);
   else if (strcmp(argv[1], "timed_native_slice") == 0)
     timed_slice(f, 0, NATIVE);
+  else if (strcmp(argv[1], "timed_native_overlap") == 0)
+    timed_slice(f, 0, NATIVE_OVERLAP);
   else if (strcmp(argv[1], "timed_large_peer") == 0)
     timed_slice(f, 0, LARGE_PEER);
   else if (strcmp(argv[1], "timed_continuation_slice") == 0)

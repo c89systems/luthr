@@ -45,6 +45,17 @@ ordinary 10 ms slice. The scheduler checks both conditions at each
 poll. A native return waiting for the slot takes priority. FIFO peers
 ahead of a continuation still get their short turn.
 
+With overlapping native permits on one slot, preempting every task
+in turn can keep many native resources live at once. If an unpinned
+task with private finalizers still has a cached permit and another
+permit is active, the scheduler can resume it ahead of a fresh queue
+head. The task returns its permit and publishes its saved context
+before the slot becomes available. The normal local dispatch limit
+and the skipped head's 20 ms deadline bound this preference. The
+deadline limits bypass decisions and cannot interrupt a running call.
+Native returns still take priority. Explicit instruction quanta and
+the FIFO for tasks waiting on native permits are unchanged.
+
 Large Lua heaps can also affect the first turn. If the last task in
 the ordinary queue holds at least 128 KiB, a new FIFO task that reaches
 128 KiB and fills or exceeds the page reuse budget can finish a 2 ms

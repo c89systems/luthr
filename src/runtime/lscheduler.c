@@ -12,7 +12,8 @@
 #include <string.h>
 #include <time.h>
 
-enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE, SC_DONE };
+enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE,
+       SC_NATIVE_BURST, SC_DONE };
 enum { CONTEXT_SAVED = 1, WAKE_PENDING = 2 };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
@@ -275,7 +276,8 @@ l_sinline LuaScheduledTask *recentwork (LuaExecutionSlot *slot,
       tail = tail->previous;
   }
   if (first == tail || (tail->reason != SC_CHILD &&
-      tail->reason != SC_RESOURCE && tail->reason != SC_PRODUCER) ||
+      tail->reason != SC_RESOURCE && tail->reason != SC_PRODUCER &&
+      (tail->reason != SC_NATIVE_BURST || first->dispatches != 0)) ||
       first->native_pending ||
       __atomic_load_n(&first->affinity, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&first->root.stop_requested, __ATOMIC_ACQUIRE) ||
@@ -404,12 +406,17 @@ static unsigned queueordinary (LuaScheduler *s, LuaExecutionSlot *slot,
   return prior;
 }
 
+/* These continuations enter the queue before their slot becomes free. */
+l_sinline int keepsslot (int reason) {
+  return reason == SC_CONTINUE || reason == SC_NATIVE_BURST;
+}
+
 /* The scheduler mutex protects routing and targeted wakes. */
 static void enqueue (LuaScheduler *s, LuaScheduledTask *task) {
   LuaExecutionSlot *slot = &s->slots[task->home];
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
   queueordinary(s, slot, task);
-  if (task->reason != SC_CONTINUE) wakequeued(s, task);
+  if (!keepsslot(task->reason)) wakequeued(s, task);
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
 }
 
@@ -737,7 +744,7 @@ static void pause (LuaScheduledTask *task, int reason) {
   dropcachednative(task, 1);
   /* A carrier can pass managed capacity to its next task after a return
   ** or park. Native offers still use the ordinary release path. */
-  if (reason != SC_CONTINUE && reason != SC_PRODUCER &&
+  if (!keepsslot(reason) && reason != SC_PRODUCER &&
       ((reason != SC_DONE && reason != SC_RESOURCE) ||
        execution->allocation_cache == NULL ||
        task->stack_offer != 0))
@@ -1626,6 +1633,15 @@ static void poll (LuaExecution *execution, lua_State *L) {
       }
     }
   }
+  /* When native calls overlap on a single slot, repeated preemption can
+  ** leave a full queue of live foreign resources. Let a local carrier
+  ** finish interrupted work ahead of fresh starts, within the usual
+  ** bypass limits. Pause still releases the slot and the native permit. */
+  if (serial && timed && reason == SC_READY && !task->external &&
+      task->turn != TURN_PEER && L->task_finalizable &&
+      cachednative(task) && execution->pin_depth == 0 &&
+      luaSC_nativeactive(s) > 1)
+    reason = SC_NATIVE_BURST;
   task->slice_deadline = 0;
   publishsuccessor(task);
   if (task->external) {
@@ -1635,7 +1651,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
   }
   depth = luaW_detach(L);
   if (execution->allocation_cache == NULL) reason = SC_READY;
-  if (reason != SC_CONTINUE)
+  if (!keepsslot(reason))
     luaSC_releaseslot(task);  /* retire trusted helper capacity too */
   task->handoffs++;
   if (task->external) {
@@ -2664,7 +2680,7 @@ static void *carrierentry (void *argument) {
       continue;
     }
     lock(s);
-    if (task->reason == SC_CONTINUE) {
+    if (keepsslot(task->reason)) {
       LuaExecutionSlot *slot = task->slot;
       bindslot(task, NULL);
       enqueue(s, task);

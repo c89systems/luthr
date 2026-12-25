@@ -167,7 +167,8 @@ foreach(case IN ITEMS fairness parallel retained_fairness no_requests early_incr
     detached_early_wake detached_saved_wake native_recall_after_idle timed_native_recall standby_carriers
     worker_creation_failure worker_block_failure worker_creation_shutdown idle_affinity destroy_while_reaping metadata_progress
     timed_large_peer
-    timed_metadata_progress timed_slice timed_native_slice timed_continuation_slice timed_retained_slice timed_retained_start
+    timed_metadata_progress timed_slice timed_native_slice timed_native_overlap
+    timed_continuation_slice timed_retained_slice timed_retained_start
     hash_placement hash_placement_native hash_placement_expiry
     nursery_incremental nursery_generational nursery_pacing
     nursery_edges_incremental nursery_edges_generational

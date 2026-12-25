@@ -285,7 +285,10 @@ Work submitted from a running processor starts on its queue. New tasks
 submitted from outside the processors enter queues in round-robin order. All tasks
 use the same dispatch rules regardless of who collects the result. A local
 child or resource handoff can run ahead of older work, subject to a dispatch
-count and a time limit. The processor retains its peer rotation and dispatch
+count and a time limit. On one processor, the same limits apply when an
+interrupted [native burst](native-worker-expansion.md) resumes ahead of
+a fresh queue head to limit the number of live native resources.
+The processor retains its peer rotation and dispatch
 count when carriers change. Periodic peer turns prioritize queues whose owners
 have stopped dispatching. An idle processor searches all peers and can steal
 a batch.
