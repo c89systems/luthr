@@ -1572,7 +1572,6 @@ static void poll (LuaExecution *execution, lua_State *L) {
   /* A native return needs prompt access to the sole managed slot. */
   if (!move && timed && (!serial || reentry == 0)) {
     uint64_t now = monotonicns();
-    size_t live;
     if (task->slice_deadline == 0) {
       unsigned slice = DEFAULT_SLICE_NS;
       /* A peer ahead of a continuation makes progress with the same
@@ -1583,20 +1582,28 @@ static void poll (LuaExecution *execution, lua_State *L) {
       task->slice_live = serial ? taskfootprint(L, task) : 0;
     }
     if (now < task->slice_deadline) return;
-    /* The first turn and each FIFO peer get a short slice. A continuation
-    ** keeps its longer slice while consuming the graph it just built. */
-    live = serial && !task->external && task->dispatches != 1 &&
-        task->turn != TURN_PEER &&
-        execution->allocation_cache != NULL && execution->native_depth == 0
-      ? taskfootprint(L, task) : 0;
-    if (live >= RETAINED_HEAP_BYTES && reentry == 0 && publishing == 0 &&
+    if (serial && !task->external && task->turn != TURN_PEER && !publishing &&
+        execution->allocation_cache != NULL && execution->native_depth == 0 &&
         __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
-      int changing = live != task->slice_live;
-      if ((changing || task->turn == TURN_CONTINUATION) &&
-          now - task->slice_deadline <
-            RETAINED_SERIAL_SLICE_NS - SERIAL_SLICE_NS)
-        return;
-      if (changing) reason = SC_CONTINUE;
+      /* Lua heap size excludes the native allocations behind userdata.
+      ** Give a sustained native burst one normal slice to release them
+      ** before opening another working set. Recheck at every poll. */
+      if (task->dispatches == 1) {
+        if (L->task_finalizable && cachednative(task) &&
+            now - task->slice_deadline < SERIAL_SLICE_NS - FIRST_SERIAL_SLICE_NS)
+          return;
+      }
+      else {
+        size_t live = taskfootprint(L, task);
+        if (live >= RETAINED_HEAP_BYTES) {
+          int changing = live != task->slice_live;
+          if ((changing || task->turn == TURN_CONTINUATION) &&
+              now - task->slice_deadline <
+                RETAINED_SERIAL_SLICE_NS - SERIAL_SLICE_NS)
+            return;
+          if (changing) reason = SC_CONTINUE;
+        }
+      }
     }
   }
   task->slice_deadline = 0;
@@ -2187,7 +2194,13 @@ static void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      struct timespec until = deadlineafter(NATIVE_SLOT_CHECK_NS);
+      /* With no second native permit, early recall can queue every
+      ** peer behind the same allocation. Still check a stalled offer
+      ** once per default slice. Notifications can wake us sooner. */
+      int serial = s->config.slots == 1 && s->config.native_limit == 1 &&
+                   s->config.quantum_polls == 0;
+      struct timespec until = deadlineafter(serial ? DEFAULT_SLICE_NS
+                                                  : NATIVE_SLOT_CHECK_NS);
       int status;
       s->slot_watcher = carrier;
       status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);

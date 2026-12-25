@@ -728,12 +728,51 @@ static int poll_retained(lua_State *L) {
   return 0;
 }
 
+static int begin_native_slice(lua_State *L) {
+  lua_newuserdatauv(L, 32, 0);
+  luaL_setmetatable(L, "native.resource");
+  mark_running(L);
+  lua_lock(L);
+  wait_slice_peers(L);
+  luaQ_poll(L);
+  lua_unlock(L);
+  return 1;
+}
+
+static int advance_native_slice(lua_State *L) {
+  uint64_t delta = (uint64_t)luaL_checkinteger(L, 1);
+  require(__atomic_load_n(&fixture->started, __ATOMIC_ACQUIRE) == 0);
+  lua_lock(L);
+  __atomic_fetch_add(&fixture->poll_time_ns, delta, __ATOMIC_RELAXED);
+  L->poll_remaining = 1; /* poll back in Lua after this native return */
+  lua_unlock(L);
+  return 0;
+}
+
+static int check_native_slice(lua_State *L) {
+  require(__atomic_load_n(&fixture->started, __ATOMIC_ACQUIRE) == SLICE_PEERS);
+  lua_pushinteger(L, 10);
+  return 1;
+}
+
 static void timed_slice(struct fixture *f, int continuation, int retained) {
   const char *chunk = "mark_running(); poll_slice(...); return 10";
   f->poll_time_ns = 1;
   init(f, 1);
   f->scheduler.config.quantum_polls = 0;
-  if (retained) {
+  if (retained == 2) {
+    require(luaL_newmetatable(f->main, "native.resource"));
+    lua_pushcfunction(f->main, finalize);
+    lua_setfield(f->main, -2, "__gc");
+    lua_pop(f->main, 1);
+    managed(f->main, "begin_native_slice", begin_native_slice);
+    managed(f->main, "check_native_slice", check_native_slice);
+    lua_pushcfunction(f->main, advance_native_slice);
+    lua_setglobal(f->main, "advance");
+    chunk = "local resource=begin_native_slice(); "
+            "advance(250000); advance(9749999); advance(1); "
+            "return check_native_slice(resource)";
+  } else if (retained) {
     if (continuation)
       chunk = "coroutine.yield(); mark_running(); poll_retained(false); "
               "local rows={}; for i=1,8192 do rows[i]={i,i+1} end; "
@@ -5056,6 +5095,8 @@ int main(int argc, char **argv) {
     metadata_progress(f, 0);
   else if (strcmp(argv[1], "timed_slice") == 0)
     timed_slice(f, 0, 0);
+  else if (strcmp(argv[1], "timed_native_slice") == 0)
+    timed_slice(f, 0, 2);
   else if (strcmp(argv[1], "timed_continuation_slice") == 0)
     timed_slice(f, 1, 0);
   else if (strcmp(argv[1], "timed_retained_slice") == 0)

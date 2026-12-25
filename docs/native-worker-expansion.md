@@ -38,6 +38,21 @@ a route without holding a grant. This lets a pin owner enter C and
 release its reservation. An unentered task can return an unused grant
 and retry routing after a handoff.
 
+With one managed slot, time-based scheduling normally gives new tasks
+250 microseconds before checking for a handoff. A task that holds
+private finalizers and keeps using its native permit can finish the
+ordinary 10 ms slice. The scheduler checks both conditions at each
+poll. A native return waiting for the slot takes priority. FIFO peers
+ahead of a continuation still get their short turn.
+
+When that single slot also has only one native permit, an idle worker
+checks progress on an offered slot every 2 ms. Otherwise the interval
+is 100 microseconds. A refreshed offer indicates progress and postpones
+recall. This limits how many tasks can start allocating resources while
+the only native permit is occupied. A queued task can wait longer for
+its first turn. Explicit instruction quanta keep the shorter check
+interval and their configured poll count.
+
 Set limits with the expected blocking dependencies in mind. If every
 native permit is held by a call waiting for another native call, adding
 Lua slots alone cannot make that call run. Pins preserve affinity across
