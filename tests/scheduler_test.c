@@ -5264,6 +5264,22 @@ static void nursery_survivors(struct fixture *f, int generational) {
   finish(f);
 }
 
+/* Warm the name on a temporary table. Only the second table escapes,
+ * with a different value under the same key. */
+static int native_repeated_key(lua_State *L) {
+  char key[32];
+  int id = (int)luaL_checkinteger(L, 1);
+  int len = snprintf(key, sizeof(key), "native-%d", id);
+  require(len > 0 && (size_t)len < sizeof(key));
+  lua_createtable(L, 0, 1);
+  lua_pushinteger(L, id);
+  lua_setfield(L, -2, key);
+  lua_createtable(L, 0, 1);
+  lua_pushvalue(L, 2);
+  lua_setfield(L, -2, key);
+  return 1;
+}
+
 static void nursery_root_pressure(struct fixture *f, int generational) {
   lua_State *L;
   int status, results;
@@ -5272,6 +5288,8 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
   luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
+  lua_pushcfunction(L, native_repeated_key);
+  lua_setglobal(L, "native_repeated_key");
   submit(
       f, 0,
       "local id=...; local records={}; "
@@ -5300,6 +5318,8 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
       "  if i%7==0 then map[names[i]]=nil end "
       "end; "
       "for i=7,2048,7 do map[names[i]]=names[i-1] end; "
+      "row[5]={}; for i=1,256 do "
+      "  row[5][i]=native_repeated_key(i, i%2==0 and {i} or -i) end; "
       "names=nil; for i=1,8192 do local garbage={i,i+1} end; "
       "assert(nursery_inspect(map)); return row",
       42);
@@ -5311,6 +5331,11 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
   require(luaL_dostring(L, "local r=nursery_result; "
                            "assert(r[1][r[3]]['key-42']==42 and r[3][1]==42); "
                            "assert(r[2]==('data-42'):rep(24)); "
+                           "for i=1,256 do "
+                           "  local v=r[5][i]['native-'..i]; "
+                           "  if i%2==0 then assert(v[1]==i) "
+                           "  else assert(v==-i) end "
+                           "end; "
                            "local t=r[4]; assert(t[false]==r and t[1.5]==t); "
                            "assert(t[r]==('long'):rep(32)); "
                            "for i=1,2048 do local v=t['slot-'..i]; "
