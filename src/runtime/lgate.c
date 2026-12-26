@@ -925,14 +925,14 @@ luaAT_entry(l_noipa, int, luaX_callenter,
 #if !defined(HARDSTACKTESTS)
   LuaExecution *execution = context->execution;
 #if LUA_CARRIER_INTEGER_CALLBACKS
-  /* Probe before reclaiming a scheduler slot. A detached task may run
-  ** a bounded scalar return on its own carrier while another task uses
-  ** the slot. Host callbacks learn the shape from an earlier return. */
-  if (status == NULL && nargs == 1 && nresults == 1 &&
-      context->api_region == NULL &&
-      (execution != NULL ? execution->native_depth && !execution->managed_depth :
-                           context->scalar_reentry == LUA_REENTRY_INTEGER) &&
-      !context->compiled_reentry) {
+  /* A validated integer return cannot throw. Include protected calls
+  ** after a scalar success, leaving other protected calls on their
+  ** normal path. A miss preserves the original protection mode. */
+  if (nargs == 1 && nresults == 1 && context->api_region == NULL &&
+      !context->compiled_reentry &&
+      (execution != NULL ? execution->native_depth && !execution->managed_depth &&
+                           (status == NULL || context->scalar_reentry) :
+                           context->scalar_reentry == LUA_REENTRY_INTEGER)) {
     if (luaD_tryintegercallback(L, context)) return 1;
     if (execution == NULL) context->scalar_reentry = LUA_REENTRY_SCALAR;
   }

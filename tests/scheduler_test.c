@@ -2984,6 +2984,11 @@ static int identity_without_slot(lua_State *L) {
     lua_call(L, 1, 1);
     require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == values[i]);
     lua_pop(L, 1);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, values[i]);
+    require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == values[i]);
+    lua_pop(L, 1);
   }
   /* Reentry must leave the integer path for a different argument type. */
   lua_pushvalue(L, 1);

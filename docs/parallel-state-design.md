@@ -515,15 +515,21 @@ When the next call consumes all results, the general dispatcher can
 also move a single returned value directly. Zero or multiple results
 keep their actual count.
 
-For an unprotected call with one argument and one result, the native
-carrier can check for a bounded integer return before reclaiming a
-scheduler slot. The Lua closure must return a validated affine expression
-(including the argument itself) and the argument must be an integer.
-The carrier claims the stack,
-checks the current protection boundary and stack limits, and charges
-the closure's instructions to the poll budget. A pending stop, active
-hook, policy, or insufficient budget sends the call through ordinary
-admission. The C function still executes normally.
+When C calls Lua with one argument and one result, the native carrier
+can check for a bounded integer return before reclaiming a scheduler
+slot. A detached task can try this on its first unprotected call.
+For a protected call the task first needs a successful scalar return.
+A host callback needs a previous eligible integer return in either mode.
+Calls with a continuation or message handler use ordinary admission.
+
+The hint only selects the check. The carrier claims the stack and verifies
+the current Lua closure, integer argument, protection boundary and stack
+limits. Only a validated affine expression (including the argument itself)
+can commit a result here. It cannot throw or yield, and its instructions
+count against the poll budget. A pending stop, active hook, policy or
+insufficient budget rules out this path. On a miss, the original arguments
+and protection mode remain intact, so a metamethod error still reaches
+the calling `lua_pcall`.
 
 A native provider can also reenter a compiled Lua callback through
 `lua_call` or `lua_pcall` without a continuation or message handler.

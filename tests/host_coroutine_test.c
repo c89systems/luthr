@@ -2121,7 +2121,35 @@ static int reenter(lua_State *L) {
   return 0;
 }
 
+static int protected_integer_reentry(lua_State *L) {
+  for (int i = 0; i < 6; ++i) {
+    lua_pushvalue(L, 1);
+    if (i == 3) {
+      /* The same closure now needs __add. Its error must stop at this
+       * protected call and the following integer call must still work. */
+      lua_pushvalue(L, 2);
+      require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
+      require(lua_rawequal(L, -1, 2));
+    } else {
+      lua_pushinteger(L, i == 4 ? LUA_MAXINTEGER : i);
+      require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+      require(lua_isinteger(L, -1) &&
+              lua_tointeger(L, -1) == (i == 4 ? LUA_MININTEGER : i + 1));
+    }
+    require(lua_gettop(L) == 3);
+    lua_pop(L, 1);
+  }
+  lua_getfield(L, 2, "calls");
+  require(lua_tointeger(L, -1) == 1);
+  return 0;
+}
+
 static void check_reentry(lua_State *L) {
+  lua_pushcfunction(L, protected_integer_reentry);
+  require(luaL_dostring(L, "return function(i) return i+1 end, "
+                           "setmetatable({calls=0}, {__add=function(t) "
+                           "t.calls=t.calls+1; error(t,0) end})") == LUA_OK);
+  require(lua_pcall(L, 2, 0, 0) == LUA_OK);
   lua_pushcfunction(L, reenter);
   require(luaL_dostring(L, "return function(i) return 3*i-2 end, "
                            "function(i) if i%2 == 1 then return 'a\\0b' end "
