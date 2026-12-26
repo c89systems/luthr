@@ -2168,6 +2168,9 @@ static int protected_argument_addresses(lua_State *L) {
   require(lua_type(L, 1) == LUA_TLIGHTUSERDATA &&
           lua_touserdata(L, 1) == light_argument + 1);
   require(lua_type(L, 2) == LUA_TLIGHTUSERDATA && lua_touserdata(L, 2) == NULL);
+  /* This opaque token exceeds the packed address width on 64-bit hosts. */
+  require(lua_touserdata(L, 3) == (void *)UINTPTR_MAX);
+  require(lua_touserdata(L, -1) == (void *)UINTPTR_MAX);
   lua_pushinteger(L, 53);
   return 1;
 }
@@ -2188,6 +2191,8 @@ static int observe_argument_addresses(lua_State *L) {
   /* Check both sides of the packed length limit and a relative index. */
   len = 0;
   require(luaL_checklstring(L, 4, &len) == bytes && len == 1023);
+  /* The length uses the same bit as the inline userdata flag. */
+  require(lua_touserdata(L, 4) == NULL);
   bytes = lua_tolstring(L, 5, &len);
   require(bytes != NULL && len == 1024 && bytes[0] == 'b' &&
           bytes[len - 1] == 'b');
@@ -2204,7 +2209,8 @@ static int observe_argument_addresses(lua_State *L) {
     lua_pushcfunction(L, protected_argument_addresses);
     lua_pushvalue(L, 1);
     lua_pushvalue(L, 2);
-    require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+    lua_pushlightuserdata(L, (void *)UINTPTR_MAX);
+    require(lua_pcall(L, 3, 1, 0) == LUA_OK);
     require(lua_tointeger(L, -1) == 53);
     lua_pop(L, 1);
   }
