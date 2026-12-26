@@ -1123,6 +1123,68 @@ static void nursery(int generational) {
   lua_close(L);
 }
 
+static void discard_host_tables(lua_State *L) {
+  lua_lock(L);
+  luaE_setdebt(G(L), MAX_LMEM);
+  __atomic_store_n(&G(L)->pacer.hard, MAX_LMEM, __ATOMIC_RELAXED);
+  lua_unlock(L);
+  for (int i = 0; i < 128; i++) {
+    lua_createtable(L, 1, 0);
+    lua_pop(L, 1);
+  }
+}
+
+/* A host builds a result reachable from an older table. A local scan can
+ * free the discarded tables but cannot clear the weak userdata reference.
+ * The due minor must process both, preserving the result across the sweep. */
+static void host_minor(void) {
+  lua_State *parent = luaL_newstate();
+  require(parent != NULL);
+  lua_gc(parent, LUA_GCGEN);
+  lua_State *L = lua_newthread(parent);
+  if (!L->inline_stack) {
+    lua_close(parent);
+    return;
+  }
+  lua_createtable(L, 1, 0);
+  lua_createtable(L, 1, 0);
+  lua_newtable(L);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, 2);
+  lua_gc(parent, LUA_GCCOLLECT);
+  discard_host_tables(L);
+  lua_newuserdatauv(L, 32, 0);
+  lua_rawseti(L, 2, 1);
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, -2, 1);
+  lua_rawseti(L, 1, 1);
+  require(lua_rawgeti(L, 2, 1) == LUA_TUSERDATA);
+  lua_pop(L, 1);
+  lua_lock(L);
+  luaM_flushdebt(L);
+  luaE_setdebt(G(L), 0);
+  luaC_step(L);
+  luaC_waittrace(L);
+  luaC_waitsweep(L);
+  lua_unlock(L);
+  require(lua_rawgeti(L, 2, 1) == LUA_TNIL);
+  require(lua_rawgeti(L, 1, 1) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 42);
+  /* The pin applied only to the published batch. Discarding more tables
+   * on this same stack should no longer need a shared collection. */
+  discard_host_tables(L);
+  lua_lock(L);
+  luaM_flushdebt(L);
+  l_mem before = getgcbytes(G(L));
+  luaC_collectnursery(L);
+  require(before - getgcbytes(G(L)) >= (l_mem)(128 * sizeof(Table)));
+  lua_unlock(L);
+  lua_close(parent);
+}
+
 static unsigned nursery_finalizers;
 
 static void nursery_backing_wait(void) {
@@ -1362,7 +1424,9 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strncmp(argv[1], "nursery_", 8) == 0) {
-    if (strcmp(argv[1], "nursery_backing") == 0)
+    if (strcmp(argv[1], "nursery_host_minor") == 0)
+      host_minor();
+    else if (strcmp(argv[1], "nursery_backing") == 0)
       nursery_backing_wait();
     else if (strcmp(argv[1], "nursery_progress") == 0)
       nursery_progress();

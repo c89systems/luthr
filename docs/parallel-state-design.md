@@ -912,6 +912,14 @@ registration still takes its own global order number and checks the
 layout again before changing the receiver. An edit to `__gc` changes the
 layout, so the next binding reads the method under a storage ticket.
 
+An incoming reference from outside a stack's construction nursery pins
+the target table. The stack records that a pin occurred until it publishes
+the batch. If a host cache borrower has such a pin when a minor collection
+is due, the VM lets the young collector trace the graph and sweep the
+pages. This avoids repeated local scans that reclaim only tables and
+postpone processing other young objects and weak references. A subsequent
+batch without pins can use local collection again.
+
 When the collector scans a stack's construction nursery, it first bounds
 the work and locates the first table pinned by an incoming reference.
 Only that table and later entries in the list need a second check for

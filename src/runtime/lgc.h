@@ -621,6 +621,7 @@ l_sinline void luaC_endconstruction (lua_State *L) {
   if (L->new_tables != NULL) {
     L->new_tables = NULL;
     L->nursery_tables = 0;
+    L->nursery_pinned = 0;
     L->nursery_epoch += NURSERY_STEP;
   }
 }
@@ -676,15 +677,15 @@ l_sinline int luaC_nurserytable (lua_State *L, Table *t) {
          luaC_nurserystate(L, luaC_tablestate(t));
 }
 
+LUAI_FUNC void luaC_pinnursery (lua_State *L, Table *t);
+
 /* Remember incoming edges from objects that survive independently of this
 ** unpublished cohort. Edges inside the cohort will be traced locally. */
 l_sinline LUA_ARM_INLINE void luaC_nurseryedge (lua_State *L, GCObject *owner,
                                                GCObject *value) {
   if (value->tt == LUA_VTABLE && luaC_nurserytable(L, gco2t(value)) &&
-      (owner->tt != LUA_VTABLE || !luaC_nurserytable(L, gco2t(owner)))) {
-    Table *t = gco2t(value);
-    luaC_settablestate(t, luaC_tablestate(t) | NURSERY_ROOT);
-  }
+      (owner->tt != LUA_VTABLE || !luaC_nurserytable(L, gco2t(owner))))
+    luaC_pinnursery(L, gco2t(value));
 }
 
 l_sinline LUA_ARM_INLINE int luaC_barrierneeded (lua_State *L, GCObject *owner,

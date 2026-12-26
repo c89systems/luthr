@@ -407,6 +407,11 @@ static void sealtaskpages (lua_State *L, lua_State *thread, lu_byte mark,
   }
 }
 
+void luaC_pinnursery (lua_State *L, Table *t) {
+  luaC_settablestate(t, luaC_tablestate(t) | NURSERY_ROOT);
+  L->nursery_pinned = 1;
+}
+
 /* Escape transfers the entire bounded cohort without moving any object.
 ** The existing root/write barriers cover an edge added by the triggering
 ** operation. Publish the outgoing roots before making the cohort black. */
@@ -435,7 +440,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
     if (root->tt == LUA_VTABLE && !luaC_tracingglobal(g)) {
       Table *table = gco2t(root);
       if (luaC_nurserytable(thread, table))
-        luaC_settablestate(table, luaC_tablestate(table) | NURSERY_ROOT);
+        luaC_pinnursery(thread, table);
     }
     luaC_traceobject(L, root);
   }
@@ -1657,6 +1662,11 @@ void luaC_collectnursery (lua_State *L) {
       g->gcparams[LUA_GCPSTEPSIZE] == 0 || g->gcparams[LUA_GCPSTEPMUL] == 0 ||
       __atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED) >=
         NURSERY_SCANS_PER_CYCLE)
+    return;
+  /* A host can retain incoming references across calls. Let a due minor
+  ** trace the pinned graph and sweep the rest by page instead of repaying
+  ** the trigger with repeated table-only scans. */
+  if (L->host_cache && L->nursery_pinned && luaC_kind(g) == KGC_GENMINOR)
     return;
   /* Bound both directory walks, the stack cleanup, and every possible edge
   ** visit before changing any local mark state. Large cohorts use shared GC. */

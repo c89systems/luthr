@@ -571,6 +571,7 @@ struct lua_State {
   LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
   lu_byte inline_stack;  /* initial stack lives in the thread allocation */
   lu_byte host_cache;  /* zero or the kind of loan from the VM */
+  lu_byte nursery_pinned;  /* an incoming edge was recorded this epoch */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
   TString *task_string;  /* last private string, invalidated by local sweep */
   GCObject *task_finalizers;

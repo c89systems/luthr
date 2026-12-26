@@ -379,7 +379,7 @@ foreach(case IN ITEMS overdue explicit overflow fast initial_mark finalizer_slic
     table_growth_stopped_incremental table_growth_stopped_generational
     closing_incremental closing_generational closing_pending_incremental
     closing_pending_generational nursery_incremental nursery_generational nursery_progress
-    nursery_backing)
+    nursery_backing nursery_host_minor)
   add_test(NAME gc_pacing_${case} COMMAND gc_pacing_test ${case})
   set_tests_properties(gc_pacing_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
