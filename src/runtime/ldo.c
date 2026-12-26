@@ -842,16 +842,14 @@ l_sinline int managedCfunction (const TValue *function) {
          (ttisCclosure(function) && clCvalue(function)->managed);
 }
 
-l_sinline __attribute__((always_inline)) int callbody (lua_State *L, StkId func,
-                         unsigned status, lua_CFunction f, int managed) {
-  int n;  /* number of returns */
-  LuaCallScope call;
+l_sinline __attribute__((always_inline)) CallInfo *begincframe (
+    lua_State *L, StkId func, unsigned status, int managed, LuaCallScope *call) {
   CallInfo *ci;
   ptrdiff_t function;
   if (l_unlikely(L->wake_head != NULL)) luaSC_flushwakes(L);
   /* Only foreign admission may park before the frame is built. */
   if (!managed) function = savestack(L, func);
-  luaQ_begincall(L, managed, &call);
+  luaQ_begincall(L, managed, call);
   if (!managed) func = restorestack(L, function);
   checkstackp(L, LUA_MINSTACK, func);  /* ensure minimum stack size */
   L->ci = ci = prepCallInfo(L, func, status | CIST_C,
@@ -861,6 +859,14 @@ l_sinline __attribute__((always_inline)) int callbody (lua_State *L, StkId func,
     int narg = cast_int(L->top.p - func) - 1;
     luaD_hook(L, LUA_HOOKCALL, -1, 1, narg);
   }
+  return ci;
+}
+
+l_sinline __attribute__((always_inline)) int callbody (lua_State *L, StkId func,
+                         unsigned status, lua_CFunction f, int managed) {
+  int n;
+  LuaCallScope call;
+  CallInfo *ci = begincframe(L, func, status, managed, &call);
   luaQ_entercall(L, &call);
   n = (*f)(L);  /* do the actual call */
   luaQ_leavecall(L, &call);
@@ -4089,6 +4095,52 @@ luaAT_entry(SCALAR_ENTRY, int, luaD_tryintegercallback,
  fail:
   luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
   return 0;
+}
+#endif
+
+#if !defined(HARDSTACKTESTS)
+/* Share one protected call and native admission across a bounded run of
+** private light C finalizers. Reacquire the stack and validate the next
+** method before replacing the frame. Never hold a storage ticket across
+** a foreign call. */
+SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
+  LuaCallScope call;
+  StkId func = entercall(L, L->top.p - 2, nyci);
+  lua_CFunction method = fvalue(s2v(func));
+  CallInfo *ci = begincframe(L, func, 1, 0, &call);
+  LuaExecution *execution = call.context->execution;
+  /* Periodically return through normal scheduler admission even when
+  ** every callback leaves a reusable frame. */
+  unsigned hint = 0;
+  int n, remaining = 32;
+  luaQ_entercall(L, &call);
+  for (;;) {
+    n = (*method)(L);
+    if (--remaining == 0 ||
+        (execution && (!execution->scheduler || execution->native_depth != 1)) ||
+        !luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                 LUA_WORLD_ARM_TRACE)) break;
+    lua_assert(L->ci == ci);
+    api_checknelems(L, n);
+    func = ci->func.p;
+    luaX_invalidatearguments(&L->stack_gate);
+    if (ci->callstatus != (CIST_C | 1) || capturesfrom(L, func) ||
+        L->wake_head || luaW_ownsheap(L) ||
+        luaX_contextpolicy(call.context) ||
+        (execution && __atomic_load_n(&execution->scheduler->reentry_waiting,
+                                     __ATOMIC_ACQUIRE)) ||
+        (method = luaC_nextfinalizer(L, root, &hint, func)) == NULL) {
+      luaX_leavesharedread(L);
+      break;
+    }
+    luaD_initframe(L, ci, func, CIST_C | 1, L->top.p + LUA_MINSTACK);
+    luaW_publishnativearguments(L, func);
+    luaX_leavesharedread(L);
+  }
+  luaQ_leavecall(L, &call);
+  api_checknelems(L, n);
+  luaD_poscall(L, L->ci, n);
+  L->nCcalls -= nyci;
 }
 #endif
 

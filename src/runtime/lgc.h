@@ -587,6 +587,10 @@ LUAI_FUNC int luaC_bindtaskuserdata (lua_State *L, Udata *userdata, Table *mt,
 /* Both claims exclude marking. Only a storage ticket can fill the hint. */
 LUAI_FUNC int luaC_trybindtaskmeta (lua_State *L, Udata *userdata, Table *mt,
                                     int cached);
+#if !defined(HARDSTACKTESTS)
+LUAI_FUNC lua_CFunction luaC_nextfinalizer (lua_State *L, LuaNativeRoot *root,
+                                           unsigned *hint, StkId func);
+#endif
 LUAI_FUNC void luaC_runtaskfinalizers (lua_State *L);
 l_sinline uint64_t luaC_orderfinalizer (global_State *g) {
   return __atomic_add_fetch(&g->finalizer_sequence, 1, __ATOMIC_SEQ_CST);

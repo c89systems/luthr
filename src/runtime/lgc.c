@@ -2548,30 +2548,40 @@ l_sinline void rootfinalizer (lua_State *L, LuaNativeRoot *root, GCObject *o) {
   luaC_tracepointer(L, o);
 }
 
-/* Consecutive private light C finalizers return to the same protected
-** stack position. Recheck the method after each opaque call. A throw
-** returns to the drain with only the current item removed. */
+#if !defined(HARDSTACKTESTS)
+/* The caller holds a storage ticket for the current stack. Leave the
+** queue unchanged unless the next method can run in a plain C frame. */
+lua_CFunction luaC_nextfinalizer (lua_State *L, LuaNativeRoot *root,
+                                  unsigned *hint, StkId func) {
+  GCObject *next = L->task_finalizers;
+  Udata *userdata;
+  lua_CFunction method;
+  if (next == NULL || gethookmask(L) || L->policy != NULL || luaTK_hasstops(L) ||
+      L->stack_last.p - (func + 2) <= LUA_MINSTACK ||
+      !luaC_taskuserdata(next) || !luaA_local(L, next))
+    return NULL;
+  userdata = gco2u(next);
+  method = luaH_readlightmethod(userdata, G(L)->tmname[TM_GC], hint);
+  if (method == NULL) return NULL;
+  poptaskfinalizer(L, userdata);
+  rootfinalizer(L, root, next);
+  setfvalue(s2v(func), method);
+  setobj2s(L, func + 1, &root->value);
+  L->top.p = func + 2;
+  return method;
+}
+#endif
+
 static void runfinalizercalls (lua_State *L, void *ud) {
-  LuaNativeRoot *root = cast(LuaNativeRoot *, ud);
-  unsigned hint = 0;
-  for (;;) {
-    GCObject *next;
-    Udata *userdata;
-    lua_CFunction method;
-    luaD_callnoyield(L, L->top.p - 2, 0);
-    if (root == NULL || (next = L->task_finalizers) == NULL ||
-        gethookmask(L) || L->policy != NULL || luaW_ownsheap(L) ||
-        !luaC_taskuserdata(next) || !luaA_local(L, next))
-      return;
-    userdata = gco2u(next);
-    method = luaH_readlightmethod(userdata, G(L)->tmname[TM_GC], &hint);
-    if (method == NULL) return;
-    poptaskfinalizer(L, userdata);
-    rootfinalizer(L, root, next);
-    setfvalue(s2v(L->top.p), method);
-    L->top.p++;
-    setobj2s(L, L->top.p++, &root->value);
+#if !defined(HARDSTACKTESTS)
+  if (ud != NULL) {
+    luaD_callfinalizers(L, cast(LuaNativeRoot *, ud));
+    return;
   }
+#else
+  UNUSED(ud);
+#endif
+  luaD_callnoyield(L, L->top.p - 2, 0);
 }
 
 
@@ -2621,8 +2631,8 @@ static void callfinalizer (lua_State *L, GCObject *o, int task) {
   if (!ttisnil(&method.value)) {
     TStatus status;
     lu_byte oldah = L->allowhook;
-    int batch = task && ttislcf(&method.value) && !gethookmask(L) &&
-                L->policy == NULL;
+    int batch = task && checktag(&method.value, LUA_VLCF) &&
+                !gethookmask(L) && L->policy == NULL && L->native_depth == 1;
     LuaWorldScope depth;
     /* Embedding limits also account for Lua finalizer instructions. */
     L->allowhook = (gethookmask(L) & LUTHR_LUA_RUNTIME_MASK_FINALIZERS) ? 1 : 0;

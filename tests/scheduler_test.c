@@ -2792,10 +2792,12 @@ static void count_finalizer_warning(void *context, const char *part,
   if (strstr(part, "batch error")) ++*warnings;
 }
 
+enum { FINALIZER_OBJECTS = 48 };
+
 static int finish_batch(lua_State *L) {
   const unsigned char *payload = lua_touserdata(L, 1);
   require(lua_gettop(L) == 1 && payload && *payload <= 3);
-  require(*payload == 6 - fixture->finalized++);
+  require(*payload == FINALIZER_OBJECTS - fixture->finalized++);
   if (*payload == 2) return luaL_error(L, "batch error");
   return 0;
 }
@@ -2803,8 +2805,17 @@ static int finish_batch(lua_State *L) {
 static int start_batch(lua_State *L) {
   const unsigned char *payload = lua_touserdata(L, 1);
   require(lua_gettop(L) == 1 && payload && *payload >= 4);
-  require(*payload == 6 - fixture->finalized++);
-  if (*payload == 6) require(lua_checkstack(L, 1000));
+  require(*payload == FINALIZER_OBJECTS - fixture->finalized++);
+  require(!lua_isyieldable(L));
+  if (*payload == 44) require(lua_checkstack(L, 1000));
+  if (*payload == 43) {
+    lua_pushinteger(L, 42);
+    return 1;  /* discarded */
+  }
+  if (*payload == 42) {
+    require(lua_getglobal(L, "closing") == LUA_TTABLE);
+    lua_toclose(L, -1);
+  }
   if (*payload == 5) return luaL_error(L, "batch error");
   if (*payload == 4) {
     require(lua_getmetatable(L, 1));
@@ -2815,7 +2826,8 @@ static int start_batch(lua_State *L) {
 }
 
 static int create_batch(lua_State *L) {
-  for (unsigned i = 1; i <= 6; i++) {
+  require(lua_checkstack(L, FINALIZER_OBJECTS + 2));
+  for (unsigned i = 1; i <= FINALIZER_OBJECTS; i++) {
     unsigned char *payload = lua_newuserdatauv(L, 1024, 0);
     *payload = (unsigned char)i;
     luaL_setmetatable(L, task_userdata_metatable);
@@ -2827,6 +2839,8 @@ static void finalizer_batch(struct fixture *f, int generational) {
   unsigned warnings = 0;
   init(f, 1);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  require(luaL_dostring(f->main, "closed = 0; closing = setmetatable({}, "
+                                "{__close=function() closed=closed+1 end})") == LUA_OK);
   require(luaL_newmetatable(f->main, task_userdata_metatable));
   lua_pushcfunction(f->main, start_batch);
   lua_setfield(f->main, -2, "__gc");
@@ -2837,9 +2851,12 @@ static void finalizer_batch(struct fixture *f, int generational) {
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0, "create_batch(); return 51", 0);
   require(collect(f, 0, LUA_OK) == 51);
-  require(f->finalized == 6 && warnings == 2);
+  require(f->finalized == FINALIZER_OBJECTS && warnings == 2);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
-  require(f->finalized == 6 && warnings == 2);
+  require(f->finalized == FINALIZER_OBJECTS && warnings == 2);
+  require(lua_getglobal(f->main, "closed") == LUA_TNUMBER);
+  require(lua_tointeger(f->main, -1) == 1);
+  lua_pop(f->main, 1);
   lua_setwarnf(f->main, NULL, NULL);
   finish(f);
 }

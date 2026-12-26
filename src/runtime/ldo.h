@@ -126,6 +126,7 @@ LUAI_FUNC void luaD_hookcall (lua_State *L, CallInfo *ci);
 LUAI_FUNC void luaD_calllightmethod (lua_State *L, StkId func,
                                     lua_CFunction method);
 #if !defined(HARDSTACKTESTS)
+LUAI_FUNC void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root);
 typedef void (*LuaArgumentPublisher)(LuaStackGate *gate, StkId arguments);
 
 LUAI_FUNC NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,

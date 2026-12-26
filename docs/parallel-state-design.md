@@ -826,13 +826,19 @@ unreachable objects and run their finalizers locally. Yield, error and
 escape transfer live storage to the shared heap. The nursery registration
 ends before the host regains control, even on a yield.
 
-Consecutive private userdata finalizers implemented as light C functions
-can share one protected call boundary. Each call still has its own C
-frame and receives the next object in finalization order. The drain
-reads the current `__gc` binding after each return. It leaves the next
-object queued if it cannot validate the method, or if hooks or policy
-require separate dispatch. An error unwinds the current call, emits the
-usual warning and leaves the remaining queue available to the drain.
+Up to 32 consecutive private userdata finalizers implemented as ordinary
+light C functions can share one protected call and one native admission.
+Between calls the drain acquires a storage ticket, checks the live stack
+and reads the next object's current `__gc` binding. It resets the C frame
+with that object as its sole argument and releases the ticket before
+invoking the method. Finalizers remain non-yieldable.
+
+The drain returns through normal call completion when a frame needs
+cleanup, another task is waiting to reenter Lua, hooks or policy require
+separate dispatch, or the next method cannot be validated. The next
+object stays queued in finalization order. An error unwinds the current
+call and emits the usual warning. The drain can then resume with the
+remaining objects.
 
 When a task holds finalizers and pushes a long string immediately after
 a shared Lua closure, a managed refill can allocate the string directly
