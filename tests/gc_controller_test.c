@@ -73,6 +73,25 @@ static void controller(lua_State *L) {
     }
   }
   g->GCcyclelive = bytes;
+  /* Check the turnover boundary and the transition from four to five
+   * mutators. A larger host goal still wins over either minimum. */
+  for (unsigned slots = 2; slots <= 12; slots++) {
+    for (int extra = 0; extra <= 1; extra++) {
+      l_mem batches =
+          slots > 4 && extra ? 24 + (slots - 4) * 6 : (slots - 1) * 8;
+      l_mem window = batches * LUA_GC_ASSIST_BYTES;
+      g->pacer.start = 2 * bytes + extra;
+      g->pacer.parallelism = slots;
+      g->pacer.goal = bytes;
+      luaP_idle(g);
+      require(g->pacer.goal == bytes + window);
+      require(g->pacer.hard == bytes + window + window / 8);
+      g->pacer.parallelism = slots;
+      g->pacer.goal = bytes + 2 * window;
+      luaP_idle(g);
+      require(g->pacer.goal == bytes + 2 * window);
+    }
+  }
   /* A later single-owner cycle need not retain a former parallel window. */
   g->pacer.goal = bytes;
   luaP_idle(g);

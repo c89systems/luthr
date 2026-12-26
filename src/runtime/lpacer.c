@@ -16,15 +16,15 @@ static void deadline (global_State *g, int startup) {
   LuaGCPacer *p = &g->pacer;
   l_mem growth = p->goal > g->GCcyclelive ? p->goal - g->GCcyclelive : 0;
   /* Until the last mutator acknowledges the trace, new black allocations
-  ** count towards the next live base. Reserve one of the parallel window's
-  ** eight batches for startup overshoot. */
+  ** count towards the next live base. Reserve one eighth of the parallel
+  ** window for startup overshoot. */
   if (startup && p->parallelism > 1) growth /= 8;
   else if (!startup && p->start - g->GCcyclelive > g->GCcyclelive &&
            __atomic_load_n(&p->hard, __ATOMIC_RELAXED) < add(p->goal, growth)) {
     /* A shortened startup deadline identifies a parallel window. If the
     ** last sweep reclaimed more than it kept, avoid accumulating a second
-    ** window of garbage behind a late marker. Allow two batches per extra
-    ** mutator or one live heap, without exceeding the ordinary margin. */
+    ** window of garbage behind a late marker. Allow a quarter window or
+    ** one live heap, without exceeding the ordinary margin. */
     l_mem margin = growth / 4;
     if (margin < g->GCcyclelive) margin = g->GCcyclelive;
     if (margin < growth) growth = margin;
@@ -78,7 +78,14 @@ void luaP_idle (global_State *g) {
   LuaGCPacer *p = &g->pacer;
   l_mem bytes = getgcbytes(g);
   l_mem window = 0, slack = 0;
-  if (p->parallelism > 1) window = parallelwindow(p->parallelism);
+  if (p->parallelism > 1) {
+    window = parallelwindow(p->parallelism);
+    /* Keep the first four mutators' allowance to amortize root scans.
+    ** After a high-turnover cycle discount only the excess by a quarter.
+    ** Start from the saturated window, even on a narrow l_mem. */
+    if (p->parallelism > 4 && p->start - g->GCcyclelive > g->GCcyclelive)
+      window -= window / 4 - parallelwindow(4) / 4;
+  }
   /* A single mutator pays the same fixed cycle costs with or without a
   ** scheduler. Scale the minimum with the VM's page budget and respect
   ** shorter explicit intervals. */

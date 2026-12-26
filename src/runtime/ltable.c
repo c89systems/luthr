@@ -2336,6 +2336,20 @@ int luaH_tryemptyrecord (lua_State *L, StkId dst, LuaRecordShape keys,
   return 1;
 }
 
+/* Both endpoints are shared. Neither can need a task root or a
+** construction pin. Outside tracing, a touched owner already covers
+** the next two minor scans. Keep the full barrier during tracing. */
+l_sinline void sharedbarrier (lua_State *L, Table *table, GCObject *value) {
+  lua_assert(!luaC_tasktable(table) && !luaC_taskobject(value));
+  if (!luaC_tracing(L)) {
+    unsigned age;
+    if (luaC_kind(G(L)) != KGC_GENMINOR) return;
+    age = getage(table);
+    if (age <= G_SURVIVAL || age == G_TOUCHED1) return;
+  }
+  luaC_syncbarrier(L, obj2gco(table), value);
+}
+
 Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
                           const TValue *fields, int shared) {
   Table *table = tryrecord(L, keys, shared, NULL);
@@ -2365,7 +2379,9 @@ Table *luaH_trynewrecord (lua_State *L, LuaRecordShape keys,
     tags |= luaH_recordtagbits(i, tag);
   }
   table->arraydata = tags;
-  if (!luaC_tasktable(table)) luaC_objbarrier(L, table, luaH_recordobject(keys));
+  if (shared) sharedbarrier(L, table, luaH_recordobject(keys));
+  else if (!luaC_tasktable(table))
+    luaC_objbarrier(L, table, luaH_recordobject(keys));
   return table;
 }
 
@@ -5442,7 +5458,10 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
       luaC_tracevalue(L, value);
     }
     assigned = luaH_replacewide(slot, stamp, rawtt(value), val_(value).bits);
-    if (assigned) luaC_barrierback(L, obj2gco(table), value);
+    if (assigned && iscollectable(value)) {
+      if (ttistable(value)) sharedbarrier(L, table, gcvalue(value));
+      else luaC_objbarrier(L, table, gcvalue(value));
+    }
   }
   if (writer != NULL) luaH_releasewriter(L, table, writer);
   return assigned;

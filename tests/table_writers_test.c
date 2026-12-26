@@ -305,10 +305,22 @@ static void check_packed_transition(lua_State *L) {
   require(lua_getfield(L, 1, fields[0]) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == LUA_MAXINTEGER);
   lua_pop(L, 1);
-  lua_createtable(L, 1, 0);
-  lua_pushinteger(L, 57);
-  lua_rawseti(L, -2, 1);
-  lua_setfield(L, 1, fields[0]);
+  /* Age the shared receiver, then replace the edge twice before the
+   * next collection. The second child is reachable only through it. */
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int value = 56; value <= 57; value++) {
+    lua_createtable(L, 1, 0);
+    lua_pushinteger(L, value);
+    lua_rawseti(L, -2, 1);
+    lua_setfield(L, 1, fields[0]);
+  }
+  for (int step = 0; step < 2; step++) {
+    lua_gc(L, LUA_GCSTEP, (size_t)0);
+    require(lua_getfield(probe.first, 1, fields[0]) == LUA_TTABLE);
+    require(lua_rawgeti(probe.first, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(probe.first, -1) == 57);
+    lua_pop(probe.first, 2);
+  }
   lua_pushinteger(L, 33);
   lua_rawseti(L, 1, 1); /* retire the general record as it grows */
   lua_gc(L, LUA_GCCOLLECT);

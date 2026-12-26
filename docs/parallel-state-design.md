@@ -1281,11 +1281,16 @@ A step size or multiplier below its default disables this minimum.
 Explicit steps and minor collections keep their own budgets.
 
 After a cycle with multiple active mutators, the growth allowance normally
-covers at least eight 64 KiB batches per additional mutator. Until the
-next trace has settled all outstanding allocation batches, the hard limit
-allows one eighth of the growth allowance beyond the heap goal. This
-limits how much new allocation can inflate the next live estimate while
-one worker is late to acknowledge the trace. Once the trace starts,
+covers at least eight 64 KiB batches per additional mutator. If the cycle
+reclaimed more bytes than it kept, the VM preserves this allowance for
+the first four mutators and adds six batches for each further mutator.
+A larger goal from the host's collector settings still takes precedence.
+
+Until the next trace has settled all outstanding allocation batches,
+the hard limit allows one eighth of the growth allowance beyond the
+heap goal. This limits how much new allocation can inflate the next
+live estimate while one worker is late to acknowledge the trace.
+Once the trace starts,
 marking and sweeping normally get the full growth allowance beyond the
 goal. If the last sweep reclaimed more than half its starting bytes,
 the VM caps this extra margin at the larger of one live heap and a
@@ -1877,6 +1882,13 @@ The reader validates the layout before replacing the destination.
 Active tracing, absent fields and unsuccessful reads use the ordinary
 lookup. A write to a shared record skips the hash cell hint and uses
 the shared setter, which checks the current layout again.
+
+A shared record's field names already belong to the shared heap. A write
+to a widened field can also establish that a replacement table is shared
+before publishing it. For these edges the collector skips task-local
+root and construction checks. Active tracing still shades the target.
+Between traces, an old receiver already remembered for both upcoming
+minor collections needs no further work on a repeated store.
 
 ### Shared reads in loops
 
