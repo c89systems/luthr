@@ -176,6 +176,16 @@ l_sinline void *luaX_argumentaddress (uint64_t argument) {
   return cast(void *, cast(uintptr_t, argument & LUA_ARGUMENT_ADDRESS));
 }
 
+l_sinline const char *luaX_argumentstring (uint64_t argument, size_t *len) {
+  const char *bytes = luaX_argumentaddress(argument);
+  if (bytes != NULL && novariant(luaX_argumenttag(argument)) == LUA_TSTRING) {
+    if (len != NULL)
+      *len = (argument >> LUA_ARGUMENT_LENGTH_SHIFT) & LUA_ARGUMENT_MAX_LENGTH;
+    return bytes;
+  }
+  return NULL;
+}
+
 l_sinline lua_Integer luaX_argumentinteger (uint64_t argument) {
   return l_castU2S(((argument & LUA_ARGUMENT_INTEGER) ^ LUA_ARGUMENT_SIGN) -
                   LUA_ARGUMENT_SIGN);

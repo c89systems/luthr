@@ -474,6 +474,15 @@ original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
 
+For native calls, the stack gate can publish up to eight argument
+observations. The publisher reads userdata payload addresses and string
+bytes and lengths from the live arguments. For a positive argument index,
+`luaL_checklstring` can read an observed string directly. The address must
+fit in 48 bits and the length in 10 bits. Other cases fall back to
+`lua_tolstring`, which can convert numbers. The auxiliary library reports
+a type error if conversion fails. A stack owner retires the observations
+before replacing an argument. The original stack slots keep the objects alive.
+
 In compiled loops, the x86-64, AArch64 and ARMhf emitters select a
 fixed call path when the loop needs only a stack claim and the
 bytecode passes a fixed list of zero to two arguments and requests

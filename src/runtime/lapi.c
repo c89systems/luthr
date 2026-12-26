@@ -829,13 +829,8 @@ luaAT_entry(static __attribute__((noinline)), const char *, stacktolstring,
 
 
 LUA_API const char *lua_tolstring (lua_State *L, int idx, size_t *len) {
-  uint64_t argument = luaX_argument(L, idx);
-  const char *bytes = luaX_argumentaddress(argument);
-  if (bytes != NULL && novariant(luaX_argumenttag(argument)) == LUA_TSTRING) {
-    if (len != NULL)
-      *len = (argument >> LUA_ARGUMENT_LENGTH_SHIFT) & LUA_ARGUMENT_MAX_LENGTH;
-    return bytes;
-  }
+  const char *bytes = luaX_argumentstring(luaX_argument(L, idx), len);
+  if (bytes != NULL) return bytes;
   return stacktolstring(L, idx, len);
 }
 

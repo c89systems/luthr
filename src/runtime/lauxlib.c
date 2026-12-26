@@ -30,6 +30,7 @@
 #include "lmem.h"
 #include "lexec.h"
 #include "lapi.h"
+#include "lstackapi.h"
 #include "lapiowned.h"
 #include "lfunc.h"
 #include "lgc.h"
@@ -498,10 +499,22 @@ LUALIB_API void luaL_checkany (lua_State *L, int arg) {
 }
 
 
-LUALIB_API const char *luaL_checklstring (lua_State *L, int arg, size_t *len) {
+static __attribute__((noinline)) const char *checkstackstring (
+    lua_State *L, int arg, size_t *len) {
   const char *s = lua_tolstring(L, arg, len);
   if (l_unlikely(!s)) tag_error(L, arg, LUA_TSTRING);
   return s;
+}
+
+
+LUALIB_API const char *luaL_checklstring (lua_State *L, int arg, size_t *len) {
+  unsigned slot = cast_uint(arg) - 1u;
+  if (slot < LUA_NATIVE_ARGUMENTS) {
+    uint64_t view = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
+    const char *bytes = luaX_argumentstring(view, len);
+    if (bytes != NULL) return bytes;
+  }
+  return checkstackstring(L, arg, len);
 }
 
 

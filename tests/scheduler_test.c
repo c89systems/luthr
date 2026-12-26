@@ -2052,6 +2052,8 @@ static int observe_arguments(lua_State *L) {
   const int *value = lua_touserdata(L, 1);
   require(lua_type(L, 1) == LUA_TUSERDATA && value && *value == 41);
   require(before && len == 7 && memcmp(before, "old\0key", len) == 0);
+  len = 0;
+  require(luaL_checklstring(L, 2, &len) == before && len == 7);
   require(lua_tolstring(L, 1, NULL) == NULL);
   if (nargs > 2) {
     int isnum;
@@ -2076,6 +2078,9 @@ static int observe_arguments(lua_State *L) {
   require(lua_type(L, 1) == LUA_TSTRING && lua_touserdata(L, 1) == NULL);
   require(memcmp(before, "old\0key", 7) == 0);
   require(lua_tolstring(L, 1, &len) == before && len == 7);
+  const char *after = luaL_checklstring(L, 2, &len);
+  require(len == 8 && memcmp(after, "next\0key", len) == 0);
+  require(luaL_checkstring(L, 1) == before);
   if (nargs > 2) {
     require(!lua_isinteger(L, 3) && lua_tonumber(L, 3) == 4.5);
     require(lua_isinteger(L, 4) && lua_tointeger(L, 4) == LUA_MININTEGER);
@@ -2163,15 +2168,25 @@ static int observe_argument_addresses(lua_State *L) {
   require(lua_type(L, 2) == LUA_TLIGHTUSERDATA && lua_touserdata(L, 2) == NULL);
   bytes = lua_tolstring(L, 3, &len);
   require(bytes != NULL && len == 0);
+  require(luaL_checkstring(L, 3) == bytes);
   bytes = lua_tolstring(L, 4, &len);
   require(bytes != NULL && len == 1023 && bytes[0] == 'a' &&
           bytes[len - 1] == 'a');
+  /* Check both sides of the packed length limit and a relative index. */
+  len = 0;
+  require(luaL_checklstring(L, 4, &len) == bytes && len == 1023);
   bytes = lua_tolstring(L, 5, &len);
   require(bytes != NULL && len == 1024 && bytes[0] == 'b' &&
           bytes[len - 1] == 'b');
+  len = 0;
+  require(luaL_checklstring(L, 5, &len) == bytes && len == 1024);
+  require(luaL_checkstring(L, -4) == bytes);
   require(lua_isinteger(L, 6) && lua_tointeger(L, 6) == -cutoff);
   require(lua_isinteger(L, 7) && lua_tointeger(L, 7) == cutoff - 1);
   require(lua_isinteger(L, 8) && lua_tointeger(L, 8) == cutoff);
+  bytes = luaL_checklstring(L, 8, &len);
+  require(len == 17 && !strcmp(bytes, "72057594037927936"));
+  require(lua_type(L, 8) == LUA_TSTRING);
   for (int i = 0; i < 4; i++) {
     lua_pushcfunction(L, protected_argument_addresses);
     lua_pushvalue(L, 1);
