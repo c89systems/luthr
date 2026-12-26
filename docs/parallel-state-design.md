@@ -1456,9 +1456,12 @@ producer's actual results to the callee loaded before `produce` ran.
 The result dispatcher checks that callee on the live stack. For the
 builtin `assert`, it can forward or discard up to `LUA_MINSTACK`
 arguments when the first is truthy and the capture, hook, task stop
-and policy checks pass. It charges the assertion against the poll
-budget. A failed check leaves the arguments in place for ordinary
-dispatch without running the producer again.
+and policy checks pass. When the caller takes just the first result
+or discards all results, the native emitters select a shared helper
+that moves at most one value. Other callees use the general result
+dispatcher. The assertion counts against the poll budget. A failed
+check leaves the arguments in place for ordinary dispatch without
+running the producer again.
 
 When the method supplies the last arguments of a tail call, as in
 `return lookup(request.headers:key())`, the VM can run the guarded

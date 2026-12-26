@@ -2553,7 +2553,7 @@ static void push_loop_callback(lua_State *L, lua_CFunction fn, int managed) {
 }
 
 static void check_loop_results(lua_State *L, int managed) {
-  static const int widths[] = {0, 1, 3, LUA_MINSTACK + 5};
+  static const int widths[] = {0, 1, 3, LUA_MINSTACK, LUA_MINSTACK + 5};
   static const lua_Integer series = 600 * 601 / 2;
   const LClosure *loop;
   lua_State *child;
@@ -2623,16 +2623,28 @@ static void check_loop_results(lua_State *L, int managed) {
   require(result_calls == 600);
   lua_pop(L, 1);
 
-  require(luaL_dostring(L, "return function(produce) "
+  require(luaL_dostring(L, "return function(produce,count) "
                            "local sum = 0 "
-                           "for i=1,600 do sum=sum+assert(produce(-1,i)) end "
+                           "for i=1,600 do sum=sum+assert(produce(count,i)) end "
                            "return sum end") == LUA_OK);
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
+  /* Only the first value survives, including after a stack move or
+     a fallback for an oversized result list. */
+  for (unsigned w = 1; w < sizeof(widths) / sizeof(*widths); w++) {
+    lua_pushvalue(L, -1);
+    push_loop_callback(L, produce_loop_results, managed);
+    lua_pushinteger(L, widths[w]);
+    result_calls = 0;
+    require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+    require(result_calls == 600 && lua_tointeger(L, -1) == series + 600);
+    lua_pop(L, 1);
+  }
   lua_pushvalue(L, -1);
   push_loop_callback(L, produce_loop_results, managed);
+  lua_pushinteger(L, -1);
   result_calls = 0;
-  require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN);
+  require(lua_pcall(L, 2, 1, 0) == LUA_ERRRUN);
   require(result_calls == 401 && lua_isstring(L, -1));
   require(strstr(lua_tostring(L, -1), "native result rejected") != NULL);
   require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);

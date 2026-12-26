@@ -337,11 +337,15 @@ LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
                                unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
+LUAI_FUNC int luaD_tryloopopen (LuaLoopFrame *frame, StkId function,
+                                unsigned offset, LuaArgumentPublisher publish);
 LUAI_FUNC int luaD_tryloopvalue (LuaLoopFrame *frame, StkId function,
                                   unsigned offset, LuaArgumentPublisher publish);
 
 l_sinline uintptr_t luaJ_calltarget (unsigned flags, unsigned inputs,
                                      unsigned results) {
+  if (inputs == 0 && (results == 1 || results == 2))
+    return cast(uintptr_t, luaD_tryloopopen);
   if (inputs != 0 && results == 1) return cast(uintptr_t, luaD_tryloopcall);
   /* Keep loops with table access on one result helper. Their working
   ** set already includes layout checks and storage admission. */

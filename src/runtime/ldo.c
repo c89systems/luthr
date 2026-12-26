@@ -2030,6 +2030,14 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
+/* Both fixed and open calls must recheck the argument and any
+** captures created by the producer before discarding stack slots. */
+l_sinline int canforwardassert (lua_State *L, StkId func, int nargs) {
+  if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||
+      capturesfrom(L, func) || gethookmask(L)) return 0;
+  return 1;
+}
+
 static SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
     StkId func, StkId top, const Instruction *at, unsigned results) {
   lua_State *L = frame->thread;
@@ -2049,8 +2057,7 @@ static SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
     if (builtin == LUA_LEAF_YIELD) return tryloopyield(frame, func, top, at);
     if (L->policy != NULL || luaTK_hasstops(L)) return 0;
     if (builtin == LUA_LEAF_ASSERT) {
-      if (nargs <= 0 || nargs > LUA_MINSTACK || l_isfalse(s2v(func + 1)) ||
-          capturesfrom(L, func) || gethookmask(L)) return 0;
+      if (!canforwardassert(L, func, nargs)) return 0;
       L->top.p = top;
       moveresults(L, func, nargs, results);
     }
@@ -2112,6 +2119,30 @@ luaAT_entry(SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, 2, STACK_RESULT,
                         NULL, 0, 0);
+}
+
+/* The producer has already returned. Check the live callee and result
+** count before entering the general dispatcher. A miss must consume the
+** original open list without running the producer again. */
+luaAT_entry(SCALAR_ENTRY, int, luaD_tryloopopen,
+            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
+            (frame, func, offset, publish)) {
+  lua_State *L = frame->thread;
+  const Instruction *at = frame->entry + offset;
+  lua_assert(GETARG_B(*at) == 0 && (GETARG_C(*at) == 1 || GETARG_C(*at) == 2));
+  if (!checktag(s2v(func), LUA_VBCF) || bcfindex(s2v(func)) != LUA_LEAF_ASSERT)
+    return luaD_tryloopresults(frame, func, offset, publish);
+  if (!canforwardassert(L, func, cast_int(L->top.p - (func + 1))) ||
+      L->policy != NULL || luaTK_hasstops(L)) return 0;
+  /* Only the first value can survive this call, regardless of how
+  ** many arguments the producer supplied. */
+  if (GETARG_C(*at) == 2) {
+    setobjs2s(L, func, func + 1);
+    ++func;
+  }
+  L->top.p = func;
+  --L->poll_remaining;
+  return 1;
 }
 
 l_sinline void leavecompiledstack (lua_State *L, unsigned storage) {
