@@ -17,11 +17,10 @@
 #include "ltablestorage.h"
 
 #define TASK_NURSERY_BYTES (2u * 1024 * 1024)
-#define TASK_NURSERY_START (128u * 1024)
 #define TASK_MATURE_BYTES (192u * 1024 * 1024)
 /* Bound objects that need individual publication outside private pages. */
 #define TASK_UNPAGED_BYTES (48u * 1024 * 1024)
-#define TASK_YOUNG_BYTES (4 * TASK_NURSERY_START)
+#define TASK_YOUNG_BYTES (4 * LUA_TASK_NURSERY_START)
 #define TASK_MATURE_START (TASK_NURSERY_BYTES - TASK_YOUNG_BYTES)
 _Static_assert(TASK_MATURE_BYTES < UINT_MAX - TASK_YOUNG_BYTES,
                "nursery limit and retained userdata fit in unsigned");
@@ -200,7 +199,8 @@ l_sinline unsigned tasktablebatch (lua_State *L, size_t size, unsigned count) {
   if (!nurseryopen(L)) return 0;
   size_t used = L->task_owner->heap.nursery_bytes;
   size_t capacity = taskcapacity(L);
-  size_t limit = used != 0 ? L->task_owner->heap.nursery_limit : TASK_NURSERY_START;
+  size_t limit = used != 0 ? L->task_owner->heap.nursery_limit
+                           : L->task_owner->nursery_start;
   size_t room;
   if (used >= capacity || used >= limit) return 0;
   /* The last slot may reach the poll threshold, but must start below
@@ -222,7 +222,7 @@ int luaC_taskpagefits (lua_State *L, size_t bytes) {
 
 static void charge (lua_State *L, size_t bytes) {
   LuaTaskHeap *heap = &L->task_owner->heap;
-  if (heap->nursery_bytes == 0) heap->nursery_limit = TASK_NURSERY_START;
+  if (heap->nursery_bytes == 0) heap->nursery_limit = L->task_owner->nursery_start;
   heap->nursery_bytes += bytes;
   /* A C API allocation has no NEWTABLE instruction to check the budget.
   ** Let the next Lua poll collect after the native roots are restored. */
@@ -510,7 +510,7 @@ void luaC_sealtask (lua_State *L) {
 ** the same nursery. Small escapes still share the normal poll interval. */
 void luaC_publishtask (lua_State *L) {
   if (luaC_hastaskheap(L) && L->native_depth == 0 &&
-      L->task_owner->heap.nursery_bytes >= TASK_NURSERY_START)
+      L->task_owner->heap.nursery_bytes >= LUA_TASK_NURSERY_START)
     L->poll_remaining = 1;
   sealtask(L, L);
 }
@@ -1539,7 +1539,7 @@ void luaC_taskstep (lua_State *L) {
     L->task_nursery_pending = L->task_mark_scan != 0 || L->native_depth != 0;
     return;
   }
-  if (heap->old_bytes < TASK_NURSERY_START / 2 &&
+  if (heap->old_bytes < LUA_TASK_NURSERY_START / 2 &&
       L->task_root_count >= rootlimit(L) &&
       heap->nursery_bytes < heap->nursery_limit &&
       growroots(L)) return;
@@ -1562,7 +1562,7 @@ void luaC_taskstep (lua_State *L) {
   young_bytes = heap->nursery_bytes - heap->old_bytes;
   if (L->task_mark_scan != 0) scan = cast(NurseryScan, L->task_mark_scan);
   else if (L->task_root_count >= rootlimit(L)) scan = NURSERY_TASK_ROOTS;
-  else if (heap->old_bytes >= TASK_NURSERY_START / 2 &&
+  else if (heap->old_bytes >= LUA_TASK_NURSERY_START / 2 &&
            heap->nursery_bytes < taskcapacity(L) - TASK_YOUNG_BYTES &&
            young_bytes < heap->minor_budget)
     scan = NURSERY_TASK_YOUNG;
@@ -1624,14 +1624,17 @@ void luaC_taskstep (lua_State *L) {
     else if (retrace) {
       /* Only promoted survivors justify growing the allocation interval.
       ** The live base still includes all userdata retained for __gc. */
-      heap->nursery_limit = live + (heap->old_bytes <= TASK_NURSERY_START / 4
-        ? TASK_NURSERY_START : TASK_YOUNG_BYTES);
+      unsigned interval = L->task_owner->nursery_start;
+      if (live > interval) interval = LUA_TASK_NURSERY_START;
+      if (heap->old_bytes > LUA_TASK_NURSERY_START / 4)
+        interval = TASK_YOUNG_BYTES;
+      heap->nursery_limit = live + interval;
     }
     else {
-      heap->nursery_limit = TASK_NURSERY_START +
-        (live < TASK_NURSERY_START / 2 ? live * 2 : live);
-      if (heap->nursery_limit > TASK_NURSERY_BYTES - TASK_NURSERY_START)
-        heap->nursery_limit = TASK_NURSERY_BYTES - TASK_NURSERY_START;
+      heap->nursery_limit = LUA_TASK_NURSERY_START +
+        (live < LUA_TASK_NURSERY_START / 2 ? live * 2 : live);
+      if (heap->nursery_limit > TASK_NURSERY_BYTES - LUA_TASK_NURSERY_START)
+        heap->nursery_limit = TASK_NURSERY_BYTES - LUA_TASK_NURSERY_START;
     }
     if (luaC_hastaskheap(L) && L->task_root_count >= rootlimit(L)) growroots(L);
   }
@@ -1641,13 +1644,13 @@ void luaC_taskstep (lua_State *L) {
 /* The admitted stack owns these nursery links. Quiescence detaches them
 ** before the shared collector can reuse a table's allocation prefix. */
 void luaC_collectnursery (lua_State *L) {
-  enum { NURSERY_MIN_TABLES = 32, NURSERY_SCAN_LIMIT = 16384,
+  enum { NURSERY_SCAN_LIMIT = 16384,
          NURSERY_SCANS_PER_CYCLE = 16 };
   global_State *g = G(L);
   GCObject *gray = NULL, *o, *roots = NULL;
   size_t remaining, slots, unpinned = 0;
   unsigned i;
-  if (L->nursery_tables < NURSERY_MIN_TABLES ||
+  if (L->nursery_tables < LUA_NURSERY_MIN_TABLES ||
       L->openupval != NULL || L->native_roots != NULL ||
       L->native_depth != 0 || L->stack_peer != NULL || L->reclaiming ||
       luaC_hasfinalizers(g) || luaW_stopped(&g->world) ||
@@ -1674,7 +1677,7 @@ void luaC_collectnursery (lua_State *L) {
       else if (roots == NULL) roots = o;
     }
   }
-  if (unpinned < NURSERY_MIN_TABLES) return;
+  if (unpinned < LUA_NURSERY_MIN_TABLES) return;
   /* Even if private churn repays its own debt, automatic shared tracing
   ** must still discover dead public objects, weak edges and finalizers. */
   if (__atomic_fetch_add(&g->pacer.nursery_scans, 1, __ATOMIC_RELAXED) >=

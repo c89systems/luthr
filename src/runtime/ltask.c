@@ -79,10 +79,11 @@ static void unregistertask (LuaTaskRoot *task) {
   __atomic_store_n(&task->execution->task, NULL, __ATOMIC_RELEASE);
 }
 
-static void beginheap (lua_State *L, LuaTaskRoot *task) {
+static void beginheap (lua_State *L, LuaTaskRoot *task, unsigned interval) {
   lua_assert(!luaC_hastaskheap(L) && L->task_root_count == 0 &&
              L->task_root_capacity == LUA_TASK_INLINE_ROOTS);
   L->task_roots = task->roots;
+  task->nursery_start = interval;
   task->heap = (LuaTaskHeap){.remembered = obj2gco(L),
                              .root_index = task->root_index};
   __atomic_store_n(&L->task_owner, task, __ATOMIC_RELAXED);
@@ -100,7 +101,7 @@ void luaTK_begincallback (lua_State *L, LuaTaskRoot *task,
   lua_assert(__atomic_load_n(&execution->task, __ATOMIC_RELAXED) == NULL);
   __atomic_store_n(&execution->task, task, __ATOMIC_RELEASE);
   registertask(L, task, execution, LUA_TASK_RUNNING);
-  beginheap(L, task);
+  beginheap(L, task, LUA_TASK_NURSERY_START);
   luaM_borrowprivate(L);
   /* An entry admitted by the scheduler before shutdown can reach this
   ** protected boundary after the admission gate closes. It must still unwind
@@ -309,7 +310,7 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
     registertask(L, task, execution,
                  task->detached ? LUA_TASK_RUNNING : LUA_TASK_ADMITTED);
     if (L->host_cache) luaE_returnhostpages(L);
-    beginheap(L, task);
+    beginheap(L, task, LUA_TASK_NURSERY_START);
     status = LUA_OK;
   }
   luaX_checksync(pthread_mutex_unlock(control));
@@ -335,9 +336,9 @@ static void releaseowner (lua_State *thread) {
   __atomic_store_n(&thread->task_owner, NULL, __ATOMIC_RELEASE);
 }
 
-/* A host coroutine can own private allocations without a scheduler. Wait
-** until the first managed userdata refill. Short calls pay no setup cost. */
-void luaTK_openhostheap (lua_State *L) {
+/* Register a private heap only on a managed userdata refill or after
+** table allocation has warranted a host's explicit minor step. */
+void luaTK_openhostheap (lua_State *L, unsigned interval) {
   global_State *g = G(L);
   LuaTaskRoot *task;
   if (L->host_cache || L->callback_owner || L->resume_with_parent ||
@@ -354,7 +355,7 @@ void luaTK_openhostheap (lua_State *L) {
   *task = (LuaTaskRoot){0};
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   linkroot(L, task, &g->host_nurseries);
-  beginheap(L, task);
+  beginheap(L, task, interval);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   luaC_traceobject(L, obj2gco(L));
 }

@@ -826,13 +826,21 @@ values or a full directory cause the task to publish the cohort.
 
 A coroutine driven directly by a host can also use a private nursery
 when it has no host cache loan. The first eligible userdata allocation
-under managed ownership requests the nursery. If the allocation fails,
-the ordinary shared allocator handles the request. The collector tracks
-these coroutines separately from scheduled tasks, so a nursery adds no
-scheduler admission or cancellation state. A normal return can reclaim
-unreachable objects and run their finalizers locally. Yield, error and
-escape transfer live storage to the shared heap. The nursery registration
-ends before the host regains control, even on a yield.
+under managed ownership requests the nursery. An explicit minor step
+can also request one when the coroutine has accumulated at least 32
+tables on its construction list. The VM checks that count before the
+minor collection clears the list and opens the nursery only after the
+step succeeds. Existing objects stay in the shared heap. New private
+tables can then be reclaimed locally. A later zero-byte step can skip
+shared collection when there are no shared young objects, remembered
+edges or active cycles to finish.
+
+If nursery allocation fails, the shared allocator remains available.
+The collector tracks these coroutines separately from scheduled tasks,
+so a nursery adds no scheduler admission or cancellation state.
+A normal return can reclaim unreachable objects and run their finalizers
+locally. Yield, error and escape transfer live storage to the shared heap.
+Registration ends before the host regains control, even on a yield.
 
 Up to 32 consecutive private userdata finalizers implemented as ordinary
 light C functions can share one protected call and one native admission.
@@ -994,12 +1002,18 @@ checks. Compiled numeric field reads from records in a task array also
 rely on that directory. After transfer, the ordinary read barrier and
 resize scans apply again.
 
-The first private allocation starts a 128 KiB interval. After an ordinary
-full nursery scan, the collector can trace all survivors again at the
-next allocation threshold. It does this when at most 256 KiB survives,
-or when less than 512 KiB survives and the scan reclaimed at least half
-the charged bytes. While at most 32 KiB is promoted, the next interval
-stays at 128 KiB so the task can reuse its pages. Larger promoted sets
+The first private allocation normally starts a 128 KiB interval. A host
+nursery opened by a minor step starts with the default GC step size
+(200 table headers). This bounds initial growth across concurrent host
+resumes.
+
+After an ordinary full nursery scan, the collector can trace all
+survivors again at the next allocation threshold. It does this when
+at most 256 KiB survives, or when less than 512 KiB survives and the
+scan reclaimed at least half the charged bytes. While at most 32 KiB
+is promoted, the next interval normally stays at 128 KiB so the task
+can reuse its pages. A host using the smaller initial interval keeps
+it while the survivors fit in that interval. Larger promoted sets
 eligible for a retrace get 512 KiB of new allocation. This gives
 temporary batches time to become unreachable and limits how long
 prior batches can remain in the older generation. Larger live sets

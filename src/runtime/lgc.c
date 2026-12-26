@@ -608,7 +608,7 @@ GCObject *luaC_newuserdata (lua_State *L, size_t size, int leaf) {
   int local = leaf && size <= LUA_ALLOC_USERDATA_MAX;
   if (local) {
     if (L->task_owner == NULL && L->resume_active)
-      luaTK_openhostheap(L);
+      luaTK_openhostheap(L, LUA_TASK_NURSERY_START);
     GCObject *object = luaC_trytaskuserdata(L, size, 1);
     if (object != NULL) return object;
   }
@@ -4354,6 +4354,7 @@ int luaC_userstep (lua_State *L, l_mem bytes) {
                       luaC_traceepoch(g)};
   LuaGCFrame frame;
   int status = LUA_OK;
+  int hosttables = 0;
   if (g->gcstp & (GCSTPGC | GCSTPCLS)) return -1;
   if (bytes > 0) {
     luaP_spend(g, bytes);
@@ -4363,6 +4364,10 @@ int luaC_userstep (lua_State *L, l_mem bytes) {
   if (luaC_kind(g) == KGC_GENMINOR && L->object_scopes == NULL &&
       !luaW_ownsheap(L)) {
     uint64_t request = 0;
+    /* A shared collection clears the construction list. Remember the
+    ** pressure now, but finish this step before changing allocation. */
+    hosttables = L->task_owner == NULL && L->resume_active && !L->host_cache &&
+                 L->nursery_tables >= LUA_NURSERY_MIN_TABLES;
     if (joinminor(L, &request, bytes == 0)) {
       step.epoch = luaC_traceepoch(g);
       if (request == 0) userstep(L, &step);
@@ -4377,6 +4382,11 @@ int luaC_userstep (lua_State *L, l_mem bytes) {
   else userstep(L, &step);
   luaC_leavegc(L, &frame);
   if (status != LUA_OK) luaD_throw(L, status);
+  /* Keep short-lived tables local between minor requests. Allow one
+  ** default GC step of initial growth per host. */
+  if (hosttables && L->task_owner == NULL && luaC_kind(g) == KGC_GENMINOR &&
+      g->gcparams[LUA_GCPSTEPSIZE] && g->gcparams[LUA_GCPSTEPMUL])
+    luaTK_openhostheap(L, LUAI_GCSTEPSIZE);
   return __atomic_load_n(&g->major_completed, __ATOMIC_ACQUIRE) != step.major;
 }
 

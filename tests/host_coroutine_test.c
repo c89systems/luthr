@@ -2545,6 +2545,71 @@ static void check_host_lifetime(lua_State *L) {
   lua_settop(L, top);
 }
 
+static void *step_host_tables(void *data) {
+  lua_State *co = data;
+  int n;
+  require(lua_resume(co, NULL, 2, &n) == LUA_YIELD && n == 1);
+  require(lua_istable(co, 1));
+  return NULL;
+}
+
+/* Preserve an older reference reachable only through a new table across
+ * local scans, publication to a sibling, yield and exceptional return. */
+static void check_host_table_steps(lua_State *L) {
+  int top = lua_gettop(L), n;
+  pthread_t peer;
+  lua_newthread(L); /* keep the host cache loan off both workers */
+  lua_newtable(L);
+  int shared = lua_gettop(L);
+  lua_State *workers[] = {lua_newthread(L), lua_newthread(L)};
+  for (int i = 0; i < 2; i++) {
+    lua_State *co = workers[i];
+    require(luaL_loadstring(co,
+                            "local out,id=... "
+                            "local function churn() "
+                            "  local last "
+                            "  for i=1,96 do last={i,id} end "
+                            "  collectgarbage('step',0) "
+                            "  return last "
+                            "end "
+                            "local before=churn() "
+                            "local keep={before} "
+                            "before=nil "
+                            "for i=1,24 do keep.last=churn() end "
+                            "assert(keep[1][2]==id and keep.last[1]==96) "
+                            "out[id]=keep "
+                            "coroutine.yield(keep) "
+                            "assert(out[id]==keep and out[3-id].last[2]==3-id) "
+                            "churn() "
+                            "local result={keep,id} "
+                            "if id==2 then error(result,0) end "
+                            "return result") == LUA_OK);
+    lua_pushvalue(L, shared);
+    lua_xmove(L, co, 1);
+    lua_pushinteger(co, i + 1);
+  }
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(!pthread_create(&peer, NULL, step_host_tables, workers[0]));
+  step_host_tables(workers[1]);
+  require(!pthread_join(peer, NULL));
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  for (int i = 0; i < 2; i++) {
+    lua_State *co = workers[i];
+    const void *root = lua_topointer(co, 1);
+    lua_pop(co, 1);
+    int status = lua_resume(co, NULL, 0, &n);
+    require(status == (i == 0 ? LUA_OK : LUA_ERRRUN));
+    require(lua_gc(L, LUA_GCCOLLECT) == 0);
+    require(lua_rawgeti(co, -1, 1) == LUA_TTABLE);
+    require(lua_topointer(co, -1) == root);
+    require(lua_rawgeti(co, -1, 1) == LUA_TTABLE);
+    require(lua_rawgeti(co, -1, 2) == LUA_TNUMBER);
+    require(lua_tointeger(co, -1) == i + 1);
+    require(lua_closethread(co, NULL) == status);
+  }
+  lua_settop(L, top);
+}
+
 static void check_concurrent_creation(lua_State *L) {
   struct collection_run run = {lua_newthread(L), 0, 0};
   pthread_t thread;
@@ -2688,6 +2753,7 @@ int main(int argc, char **argv) {
   check_allocation_handoff(L);
   check_suspended_publication(L);
   check_host_lifetime(L);
+  check_host_table_steps(L);
   check_concurrent_creation(L);
   check_sibling_runs(L);
   check_userdata_layouts(L);

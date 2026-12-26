@@ -612,6 +612,7 @@ LUAI_FUNC void luaC_taskrelocate (lua_State *L, const Node *base,
 LUAI_FUNC void luaC_taskstep (lua_State *L);
 LUAI_FUNC void luaC_finishtasknursery (lua_State *L, void *argument);
 LUAI_FUNC void luaC_freetaskroots (lua_State *L);
+#define LUA_NURSERY_MIN_TABLES 32u
 LUAI_FUNC void luaC_collectnursery (lua_State *L);
 
 #define LUA_TASK_ROOT_LIVE cast(uintptr_t, 1u)

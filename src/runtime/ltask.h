@@ -64,6 +64,7 @@ typedef struct LuaTaskRoot {
   int stop_requested;  /* atomic, sticky until the record is retired */
   int stop_delivered;  /* atomic diagnostic, not completion acknowledgment */
   int shutdown_notified;  /* one notice for the current stop_wait */
+  unsigned nursery_start;  /* allocation interval for small live sets */
   /* Scheduled tasks keep these across yields. A host nursery belongs to
   ** one resume and has no execution, waiters or stop requests. */
   LuaTaskHeap heap;
@@ -92,7 +93,8 @@ LUAI_FUNC void luaTK_unlockroots (global_State *g);
                shard_ == LUA_TASK_SHARDS ? (g)->tasks : (g)->host_nurseries; \
          (t) != NULL; (t) = (t)->next)
 
-LUAI_FUNC void luaTK_openhostheap (lua_State *L);
+#define LUA_TASK_NURSERY_START (128u * 1024)
+LUAI_FUNC void luaTK_openhostheap (lua_State *L, unsigned interval);
 LUAI_FUNC void luaTK_endhostheap (lua_State *L, int status);
 
 enum {
