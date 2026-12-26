@@ -137,6 +137,13 @@ void luaE_prepareframes (lua_State *L) {
                   sizeof(*slot));
 }
 
+/* Keep one loop for both block sizes. The inline pair used during stack
+** initialization still has a constant count. */
+static void __attribute__((noinline)) linkblock (CallInfo *previous,
+                                                LuaCallBlock *block) {
+  linkframes(previous, block->frames, block->count);
+}
+
 CallInfo *luaE_extendCI (lua_State *L, int err) {
   unsigned count = L->call_bytes < CALL_CACHE_BYTES
                    ? CALL_WARM_FRAMES : CALL_BLOCK_FRAMES;
@@ -153,7 +160,7 @@ CallInfo *luaE_extendCI (lua_State *L, int err) {
   block->count = count;
   previous = block->previous == NULL ? &L->frames[1]
     : &block->previous->frames[block->previous->count - 1];
-  linkframes(previous, block->frames, count);
+  linkblock(previous, block);
   L->call_blocks = block;
   L->call_bytes += bytes;
   return L->ci->next;
