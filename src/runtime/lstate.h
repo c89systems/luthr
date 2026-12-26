@@ -701,10 +701,9 @@ typedef struct LuaBarrierQueue {
 #define LUA_TABLE_WRITERS 512
 #define LUA_TABLE_WRITERS_PER_GROUP (LUA_TABLE_WRITERS / LUA_TABLE_WRITER_GROUPS)
 typedef struct LuaTableWriter {
-  Table *owner;
-  uint64_t sequence;
+  LuaObjectLock access;  /* table identity and waiter notification */
   uintptr_t slot;  /* representation only; never followed as a GC root */
-  unsigned waiting;
+  uint64_t sequence;
 } LuaTableWriter;
 
 #define LUA_PUBLISH_SHARDS 8

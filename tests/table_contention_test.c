@@ -27,7 +27,7 @@ static struct {
   Table *table;
   lua_Integer keys[3];
   int entered, waiting, release, completed, graph, vm, collecting, collected;
-  int reader, relocated, missing;
+  int reader, relocated, missing, second_waiter;
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
            .changed = PTHREAD_COND_INITIALIZER};
 
@@ -79,9 +79,12 @@ void __real_luaQ_wait(lua_State *, pthread_mutex_t *, pthread_cond_t *,
                       LuaWaiter **);
 void __wrap_luaQ_wait(lua_State *L, pthread_mutex_t *mutex,
                       pthread_cond_t *cond, LuaWaiter **waiters) {
-  if (L == probe.blocked) {
+  if (L == probe.blocked || L == probe.independent) {
     require(pthread_mutex_lock(&probe.mutex) == 0);
-    probe.waiting = 1;
+    if (L == probe.blocked)
+      probe.waiting = 1;
+    else if (probe.completed)
+      probe.second_waiter = 1;
     require(pthread_cond_broadcast(&probe.changed) == 0);
     require(pthread_mutex_unlock(&probe.mutex) == 0);
   }
@@ -186,6 +189,12 @@ static void *write_value(void *argument) {
     probe.completed = 1;
     require(pthread_cond_broadcast(&probe.changed) == 0);
     require(pthread_mutex_unlock(&probe.mutex) == 0);
+    if (!probe.vm && !probe.reader && !probe.graph) {
+      /* Join the blocked writer after the independent store. Both must
+       * wake on A's release, even if another claim wins the row first. */
+      lua_pushinteger(L, 11);
+      lua_rawseti(L, 1, probe.keys[0]);
+    }
   }
   return NULL;
 }
@@ -294,7 +303,8 @@ int main(int argc, char **argv) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
   require(pthread_create(&c, NULL, write_value, (void *)(uintptr_t)2) == 0);
   require(pthread_mutex_lock(&probe.mutex) == 0);
-  while (!probe.completed)
+  while (!probe.completed ||
+         (!probe.vm && !probe.reader && !probe.graph && !probe.second_waiter))
     require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
             0);
   require(!probe.release);

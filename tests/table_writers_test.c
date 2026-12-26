@@ -298,12 +298,24 @@ static void check_packed_transition(lua_State *L) {
     require(luaH_recordtag(backing->tags, 2) == LUA_RECORD_PACKED);
     require(luaH_recordtag(backing->tags, 3) == LUA_RECORD_FLOAT);
   }
+  /* Replace a widened field through the other stack. A later conversion
+   * must copy the new edge and preserve the untouched sibling. */
+  lua_pushinteger(L, LUA_MAXINTEGER);
+  lua_setfield(L, 1, fields[0]);
+  require(lua_getfield(L, 1, fields[0]) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == LUA_MAXINTEGER);
+  lua_pop(L, 1);
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 57);
+  lua_rawseti(L, -2, 1);
+  lua_setfield(L, 1, fields[0]);
   lua_pushinteger(L, 33);
   lua_rawseti(L, 1, 1); /* retire the general record as it grows */
   lua_gc(L, LUA_GCCOLLECT);
   for (unsigned i = 0; i < 2; ++i) {
     require(lua_getfield(L, 1, fields[i]) == LUA_TTABLE);
-    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 11);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER &&
+            lua_tointeger(L, -1) == (i == 0 ? 57 : 11));
     lua_pop(L, 2);
   }
   require(lua_getfield(L, 1, "sibling") == LUA_TNUMBER &&

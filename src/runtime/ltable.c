@@ -4867,14 +4867,11 @@ l_sinline LuaTableWriter *claimslot (lua_State *L, Table *table, Value *payload,
   LuaTableWriter *writer = luaH_claimwriter(L, table, payload, layout);
   if (writer == NULL && retry != NULL) {
     LuaTableWriter *row = luaH_writer(G(L), payload);
-    if (__atomic_load_n(&row->owner, __ATOMIC_SEQ_CST) == table)
+    if (luaA_lockowner(&row->access) == table)
       retry->writer = row;
   }
   return writer;
 }
-
-static int sharedwideset (lua_State *L, Table *table, LuaRecordField *slot,
-                           const TValue *value, int raw, LuaTableWriteRetry *retry);
 
 static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table,
     TString *name, unsigned field, const TValue *value, int raw,
@@ -4882,21 +4879,11 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
   LuaTableWriter *writer;
-  LuaRecordStorage *backing;
   uintptr_t *tags;
   Value *payload;
   lu_byte oldtag, newtag;
   int assigned = 0;
-  if (!(image & LUA_RECORD_TAGS)) return 0;
-  backing = luaH_recordbacking(image);
-  if (backing != NULL) {
-    if (luaH_recordtag(__atomic_load_n(&backing->tags, __ATOMIC_ACQUIRE), field)
-          != LUA_RECORD_WIDE ||
-        !sharedwideset(L, table, &backing->fields[field], value, raw, retry))
-      return 0;
-    invalidatemethod(table, name);
-    return 1;
-  }
+  if (!(image & LUA_RECORD_TAGS) || luaH_recordbacking(image) != NULL) return 0;
   payload = luaH_inlinerecordvalues(table) + field;
   if ((layout & 1) || !luaH_sharedwriteallowed(L, table)) return 0;
   if (!published(value) &&
@@ -5492,6 +5479,17 @@ luaAT_entry(static __attribute__((noinline)), int, sharedset,
             (gettableflags(table) & (LUA_TABLE_DIRECT_INDEX | LUA_TABLE_STRING_RANGES)) ||
             !__atomic_compare_exchange_n(&payload->bits, &old, next, 0,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+          return 0;
+        invalidatemethod(table, name);
+        return 1;
+      }
+      /* The storage epoch retains this image. Conversion freezes each
+      ** wide field's stamp before retiring the backing, so its CAS can
+      ** validate the original slot without a second layout lookup. */
+      if (kind == LUA_RECORD_WIDE) {
+        LuaRecordStorage *backing = luaH_recordbacking(image);
+        if (backing == NULL ||
+            !sharedwideset(L, table, &backing->fields[field], value, raw, retry))
           return 0;
         invalidatemethod(table, name);
         return 1;
@@ -7053,7 +7051,7 @@ static lu_byte __attribute__((noinline)) getrooted (lua_State *L, Table *table,
       goto done;
     }
     writer = luaH_writer(G(L), slot.payload);
-    if (__atomic_load_n(&writer->owner, __ATOMIC_SEQ_CST) == table)
+    if (luaA_lockowner(&writer->access) == table)
       luaH_waitwriters(L, table, writer);
   }
   luaA_begin(L, obj2gco(table), &scope);

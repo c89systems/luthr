@@ -37,6 +37,14 @@ coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
 
+The VM hashes shared element addresses into 512 writer rows. Each row
+records the table that owns the claim and uses the low bit of that
+pointer to request a wake. A waiter sets the bit only while the same
+table owns the row. Release clears the owner and takes the wake request
+in one atomic exchange. All waiters recheck the owner after waking and
+register again if needed. Layout owners also check outstanding claims
+in the groups advertised by the table.
+
 ### Host coroutines and guarded reads
 
 At the main stack's base C frame, `lua_newthread` can allocate the
@@ -1432,6 +1440,13 @@ If the receiver changes, ordinary Lua assignment handles the miss.
 Adding a key outside the layout can convert the same table to dictionary
 storage. The hints are rebuilt when loading bytecode and do not change
 the dumped function.
+
+When a value outgrows its packed representation, the record can store it
+in a separate field with a versioned tag. A shared writer uses the field
+it located on its first lookup. The storage epoch keeps that memory live,
+and conversion to dictionary storage freezes the tag before copying the
+value. A writer that loses the race therefore retries against the current
+layout.
 
 ### Instruction counts and hooks
 

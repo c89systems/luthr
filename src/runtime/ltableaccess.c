@@ -22,11 +22,9 @@ static pthread_mutex_t *partmutex (global_State *g, LuaHashPart *part) {
                             (LUA_HASH_WAIT_SHARDS - 1)];
 }
 
-static int active (global_State *g, Table *table, LuaTableWriter *writer) {
+static int active (global_State *g, Table *table) {
   LuaHashDirectory *directory;
   unsigned i, groups;
-  if (writer != NULL)
-    return __atomic_load_n(&writer->owner, __ATOMIC_SEQ_CST) == table;
   directory = luaH_hashdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE));
   if (directory != NULL)
     for (i = 1; i < LUA_HASH_PARTS; ++i)
@@ -39,7 +37,7 @@ static int active (global_State *g, Table *table, LuaTableWriter *writer) {
     unsigned group = cast_uint(__builtin_ctz(groups));
     unsigned end = (group + 1) * LUA_TABLE_WRITERS_PER_GROUP;
     for (i = group * LUA_TABLE_WRITERS_PER_GROUP; i < end; i++)
-      if (__atomic_load_n(&g->table_writers[i].owner, __ATOMIC_SEQ_CST) == table)
+      if (luaA_lockowner(&g->table_writers[i].access) == table)
         return 1;
     groups &= groups - 1;
   }
@@ -125,10 +123,8 @@ l_sinline void openwriter (Table *table, LuaTableWriter *writer,
   uint64_t sequence = __atomic_load_n(&writer->sequence, __ATOMIC_RELAXED);
   if (sequence & 1)
     __atomic_store_n(&writer->sequence, sequence + 1, __ATOMIC_RELEASE);
-  __atomic_store_n(&writer->owner, NULL, __ATOMIC_SEQ_CST);
-  /* Same observer handshake as object ownership: a registering waiter either
-  ** sees this departure, or this release sees its registration and wakes it. */
-  if (__atomic_load_n(&writer->waiting, __ATOMIC_SEQ_CST) ||
+  if ((__atomic_exchange_n(&writer->access.word, 0, __ATOMIC_SEQ_CST) &
+       LUA_OBJECT_WAITING) ||
       luaA_lockwatched(&table->access))
     notice->flags |= WAKE_LAYOUT;
 }
@@ -208,8 +204,10 @@ l_sinline LuaTableWriter *tryclaimwriter (lua_State *L, Table *table,
                                           LuaPartNotice *notice) {
   unsigned group = index / LUA_TABLE_WRITERS_PER_GROUP;
   LuaTableWriter *writer = &G(L)->table_writers[index];
-  Table *empty = NULL;
-  if (!__atomic_compare_exchange_n(&writer->owner, &empty, table, 0,
+  uintptr_t empty = 0;
+  lua_assert(!(cast(uintptr_t, table) & LUA_OBJECT_WAITING));
+  if (!__atomic_compare_exchange_n(&writer->access.word, &empty,
+                                    cast(uintptr_t, table), 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return NULL;
   /* A layout owner either sees the claimed row, or closes the even version
   ** before the claimant advertises itself. An odd version rejects new writers. */
@@ -272,7 +270,7 @@ int luaH_quiescewriters (lua_State *L, Table *table, int wait) {
       sched_yield();
     }
   }
-  if (active(G(L), table, NULL)) {
+  if (active(G(L), table)) {
     if (!wait) return 0;
     luaH_waitwriters(L, table, NULL);
   }
@@ -284,8 +282,17 @@ int luaH_quiescewriters (lua_State *L, Table *table, int wait) {
 }
 
 static int writersbusy (lua_State *L, Table *table, LuaTableWriter *writer) {
-  if (writer == NULL) luaA_watchlock(&table->access);  /* caller owns the layout */
-  return active(G(L), table, writer);
+  if (writer != NULL) {
+    /* Only register on a claim for this table. A release consumes the
+    ** bit and wakes all observers, so register again after every wake. */
+    uintptr_t owner = cast(uintptr_t, table);
+    uintptr_t watched = owner | LUA_OBJECT_WAITING;
+    return __atomic_compare_exchange_n(&writer->access.word, &owner, watched,
+                                       0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+           owner == watched;
+  }
+  luaA_watchlock(&table->access);  /* caller owns the layout */
+  return active(G(L), table);
 }
 
 static int watchlayout (lua_State *L, Table *table, LuaTableWriter *writer) {
@@ -330,8 +337,6 @@ static void waittable (lua_State *L, Table *table, LuaTableWriter *writer,
                        int (*busy)(lua_State *, Table *, LuaTableWriter *)) {
   LuaWorld *world = &G(L)->world;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
-  if (writer != NULL)
-    __atomic_fetch_add(&writer->waiting, 1, __ATOMIC_SEQ_CST);
   if (luaW_stopped(world) || busy(L, table, writer)) {
     ptrdiff_t saved_top = parkaccess(L);
     luaQ_wake(&world->changed, &world->waiters);
@@ -342,8 +347,6 @@ static void waittable (lua_State *L, Table *table, LuaTableWriter *writer,
     }
     resumeaccess(L, saved_top);
   }
-  if (writer != NULL)
-    __atomic_fetch_sub(&writer->waiting, 1, __ATOMIC_SEQ_CST);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 

@@ -542,8 +542,8 @@ void __wrap_luaC_registerfinalizer(lua_State *L, GCObject *object) {
   if (test != NULL && L == test->binder) {
     require(luaA_lockowner(&test->metatable->access) == NULL);
     test->lane = luaH_writerindex(object);
-    require(__atomic_load_n(&G(L)->table_writers[test->lane].owner,
-                            __ATOMIC_ACQUIRE) == test->metatable);
+    require(luaA_lockowner(&G(L)->table_writers[test->lane].access) ==
+            test->metatable);
     __atomic_store_n(&test->entered, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&test->release, __ATOMIC_ACQUIRE))
       sched_yield();
