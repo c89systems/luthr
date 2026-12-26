@@ -6845,6 +6845,23 @@ luaAT_entry(, int, luaH_readshortstr,
   return 1;
 }
 
+/* A string cannot be in the array. While the dummy hash is installed,
+** inserting the key or replacing the metatable requires a layout change.
+** Validate that interval around the metatable's own snapshot. */
+int luaH_readproxyindex (lua_State *L, Table *table, TValue *method) {
+  uint64_t layout;
+  Table *mt;
+  TValue value;
+  if (!readsequence(L, table, &layout) ||
+      __atomic_load_n(&table->node, __ATOMIC_ACQUIRE) != &luaH_dummynode)
+    return 0;
+  mt = __atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE);
+  if (mt == NULL || !luaH_readshortstr(G(L), L, mt, G(L)->tmname[TM_INDEX], &value) ||
+      !luaH_samelayout(table, layout)) return 0;
+  setobj(L, method, &value);
+  return 1;
+}
+
 int luaH_readsharedname (lua_State *L, Table *table, const char *name,
                          size_t len, TValue *result, LuaRegistryField *field) {
   global_State *g = G(L);

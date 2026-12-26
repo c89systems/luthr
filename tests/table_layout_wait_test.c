@@ -218,6 +218,70 @@ static void check_inherited_wait(lua_State *L) {
   lua_pop(probe.writer, 2);
 }
 
+static void *read_proxy(void *unused) {
+  lua_State *reader = probe.writer;
+  (void)unused;
+  require(luaL_loadstring(reader, "local p=...; return p.value") == LUA_OK);
+  lua_pushvalue(reader, -2);
+  require(lua_pcall(reader, 1, 1, 0) == LUA_OK);
+  require(lua_tointeger(reader, -1) == 42);
+  lua_pop(reader, 1);
+  return NULL;
+}
+
+static void check_shared_proxy(lua_State *L) {
+  struct timespec deadline;
+  LuaObjectScope scope;
+  pthread_t reader;
+  TValue key, value;
+  Table *proxy;
+  uint64_t before;
+  lua_createtable(L, 1, 0);
+  proxy = (Table *)lua_topointer(L, -1);
+  lua_pushinteger(L, 99);
+  lua_rawseti(L, -2, 1);
+  lua_pushvalue(L, 1); /* __index installed by check_inherited_wait */
+  lua_setmetatable(L, -2);
+  lua_pushvalue(L, -1);
+  lua_xmove(L, probe.writer, 1);
+  before = proxy->sequence;
+  read_proxy(NULL);
+  require(luaH_samelayout(proxy, before));
+
+  lua_newtable(L);
+  lua_newtable(L);
+  lua_pushinteger(L, 27);
+  lua_setfield(L, -2, "value");
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, -2);
+  require(lua_getfield(probe.writer, -1, "value") == LUA_TNUMBER);
+  require(lua_tointeger(probe.writer, -1) == 27);
+  lua_pop(probe.writer, 1);
+
+  /* The first string insertion replaces the empty hash. A reader that
+   * overlaps it must retry the key before inheriting the old value. */
+  lua_pushliteral(L, "value");
+  require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 10;
+  probe.waiting = 0;
+  lua_lock(L);
+  luaA_begin(L, (GCObject *)proxy, &scope);
+  require(pthread_create(&reader, NULL, read_proxy, NULL) == 0);
+  require(pthread_mutex_lock(&probe.mutex) == 0);
+  while (!probe.waiting)
+    require(pthread_cond_timedwait(&probe.changed, &probe.mutex, &deadline) ==
+            0);
+  require(pthread_mutex_unlock(&probe.mutex) == 0);
+  setobj(L, &key, s2v(L->top.p - 1));
+  setivalue(&value, 42);
+  require(luaH_assignowned(L, proxy, &key, &value, 1));
+  luaA_end(L, &scope);
+  lua_unlock(L);
+  require(pthread_join(reader, NULL) == 0);
+  lua_pop(probe.writer, 1);
+  lua_pop(L, 2);
+}
+
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   struct timespec deadline;
@@ -281,6 +345,7 @@ int main(int argc, char **argv) {
           pthread_join(c, NULL) == 0);
   check_late_observer(L);
   check_inherited_wait(L);
+  check_shared_proxy(L);
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_rawgeti(L, 1, 2) == LUA_TNUMBER && lua_tointeger(L, -1) == 22);

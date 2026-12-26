@@ -1338,6 +1338,12 @@ version. It falls back to ordinary lookup on a miss, while tracing or
 when the table uses a different representation. This preserves the
 original receiver for `__index`.
 
+A shared proxy with no hash storage can still have array elements.
+A string key cannot be in that array. The reader checks the empty hash,
+reads `__index` from the current metatable and validates the receiver's
+layout again. Inserting a string or replacing the metatable changes that
+layout. A conflict sends the reader back through ordinary lookup.
+
 If a layout writer prevents a read, a managed reader can wait for
 the layout to reopen and repeat the lookup. For a private receiver
 the reader can wait directly on its metatable, keeping it rooted

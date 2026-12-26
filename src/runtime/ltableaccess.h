@@ -16,6 +16,7 @@ LUAI_FUNC int luaH_trygetsharedint (lua_State *, Table *, lua_Integer,
                                     TValue *, lu_byte *);
 LUAI_FUNC int luaH_trygetsharedshortstr (lua_State *, Table *, TString *,
                                          TValue *, lu_byte *);
+LUAI_FUNC int luaH_readproxyindex (lua_State *, Table *, TValue *);
 #if LUA_ARM_VARIANTS || LUA_AARCH64_RCPC
 LUAI_FUNC int luaH_trygetsharedshortstr_ordered (lua_State *, Table *, TString *,
                                                 TValue *, lu_byte *);
@@ -163,8 +164,10 @@ l_sinline int luaH_privateindex (lua_State *L, Table *table) {
          !(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
 }
 
-l_sinline int luaH_indexmethod (lua_State *L, Table *table, TValue *method) {
-  if (!luaH_privateindex(L, table)) return 0;
+l_sinline int luaH_indexmethod (lua_State *L, Table *table, const TValue *key,
+                               TValue *method) {
+  if (!luaH_privateindex(L, table))
+    return ttisstring(key) && luaH_readproxyindex(L, table, method);
   if (table->metatable != NULL) return luaH_readindex(L, table->metatable, method);
   setnilvalue(method);
   return 1;
@@ -191,7 +194,7 @@ l_sinline int luaH_tryget (lua_State *L, Table *table, const TValue *key,
   return luaH_trygetkey(L, table, key, result, tag);
 }
 
-/* Complete a raw hit or resolve an owned receiver's __index without a wait.
+/* Complete a raw hit or resolve the receiver's __index without a wait.
 ** A known miss was observed under this same uninterrupted stack admission. */
 l_sinline int luaH_tryindex (lua_State *L, Table *table, const TValue *key,
                               TValue *result, TValue *method, lu_byte *tag,
@@ -203,7 +206,7 @@ l_sinline int luaH_tryindex (lua_State *L, Table *table, const TValue *key,
       return 1;
     }
   }
-  if (!luaH_indexmethod(L, table, method)) return 0;
+  if (!luaH_indexmethod(L, table, key, method)) return 0;
   if (ttisnil(method)) {
     setnilvalue(result);
     *tag = LUA_VNIL;

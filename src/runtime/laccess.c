@@ -558,8 +558,11 @@ void luaA_metafield (lua_State *L, const TValue *object, TString *key,
   luaR_poproot(L, &owner);
 }
 
-lu_byte luaA_index (lua_State *L, Table *table, const TValue *key,
-                    TValue *result, LuaNativeRoot *method) {
+/* The interpreter already tried the nonparking lookup and the first
+** inherited hit. Keep the rooted retries and ordered pair acquisition
+** out of the hot instruction stream. */
+lu_byte __attribute__((cold)) luaA_index (lua_State *L, Table *table,
+    const TValue *key, TValue *result, LuaNativeRoot *method) {
   LuaNativeRoot owner, metatable;
   LuaObjectScope first, second;
   lu_byte tag;
