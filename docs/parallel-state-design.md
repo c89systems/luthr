@@ -1030,8 +1030,9 @@ managed execution. It records those charges in the same atomic batch.
 This covers host coroutine stacks, tables, userdata and long strings.
 Before taking the heap snapshot, the collector waits for outstanding
 stack tickets and collects the batch even if the host stays in C.
-A protected field call that finishes under a ticket can publish the
-batch directly. A managed owner uses an atomic exchange because the
+A protected field call that finishes under a ticket publishes its batch
+directly before returning the host cache. The loan return then sees an
+empty batch. A managed owner uses an atomic exchange because the
 collector can take the batch first.
 
 The task root owns the private allocation nursery across suspension and

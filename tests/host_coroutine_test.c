@@ -450,6 +450,7 @@ enum field_action {
 };
 static enum field_action action;
 static int fields, methods, closed;
+static size_t method_bytes;
 
 /* The callback waits outside the VM. Replace the __index key before
  * collecting so a later stack claim cannot hide a stale argument view. */
@@ -503,6 +504,10 @@ static int native_method(lua_State *L) {
   require(lua_type(L, 1) == LUA_TTABLE && lua_type(L, 2) == LUA_TNONE);
   require(lua_gettop(L) == 1);
   require(++methods == 1);
+  if (method_bytes) {
+    lua_newuserdatauv(L, method_bytes, 0);
+    lua_pop(L, 1);
+  }
   if (action == BORROW_STACK || action == BORROW_RESULT)
     borrow_during_call(L);
   if (action == REPLACE_RECEIVER) {
@@ -717,6 +722,41 @@ static unsigned protected_field(lua_State *co, int ref, int present, int wanted,
   return events;
 }
 
+static int heap_bytes(lua_State *L) {
+  int kb = lua_gc(L, LUA_GCCOUNT);
+  return kb * 1024 + lua_gc(L, LUA_GCCOUNTB);
+}
+
+/* Compare identical calls after warming both payload sizes. The parent
+ * must see the extra bytes exactly once after the child returns its loan. */
+static void check_method_charges(lua_State *L, int pair) {
+  action = ONE_RESULT;
+  lua_gc(L, LUA_GCSTOP);
+  for (int resume = 0; resume <= 1; ++resume) {
+    int charged[2];
+    for (int i = 0; i < 4; ++i) {
+      int n, before;
+      lua_State *co = lua_newthread(L);
+      fields = methods = 0;
+      method_bytes = 16 + (i % 2) * 32;
+      require(lua_rawgeti(co, LUA_REGISTRYINDEX, pair) == LUA_TFUNCTION);
+      lua_createtable(co, 1, 1);
+      luaL_setmetatable(co, "field_receiver");
+      before = heap_bytes(L);
+      if (resume)
+        require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 2);
+      else
+        require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+      require(fields == 1 && methods == 1);
+      charged[i % 2] = heap_bytes(L) - before;
+      lua_pop(L, 1);
+    }
+    require(charged[1] == charged[0] + 32);
+  }
+  method_bytes = 0;
+  lua_gc(L, LUA_GCRESTART);
+}
+
 static void check_protected_fields(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -728,6 +768,7 @@ static void check_protected_fields(lua_State *L) {
               "       function(x) return pair(x.child:read()) end") == LUA_OK);
   int pair = luaL_ref(L, LUA_REGISTRYINDEX);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  check_method_charges(L, pair);
   /* Keep the first stack and its result alive as another stack allocates
    * and collects. Both stacks can then enter protected calls again. */
   require(luaL_dostring(L, "local result = {47}\n"
