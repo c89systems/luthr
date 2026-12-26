@@ -1297,10 +1297,14 @@ l_sinline StkId entercall (lua_State *L, StkId func, l_uint32 inc) {
   return func;
 }
 
+/* Keep compiled calls together with the scalar helpers. Growth here
+** should not move the host field sequence or interpreter dispatch. */
 #if defined(__linux__) && defined(__x86_64__)
 #define FIELD_SEQUENCE __attribute__((noinline, section(".luthr_sequences")))
+#define SCALAR_ENTRY __attribute__((noinline, section(".luthr_scalar")))
 #else
 #define FIELD_SEQUENCE
+#define SCALAR_ENTRY
 #endif
 
 #if !defined(HARDSTACKTESTS)
@@ -1454,6 +1458,32 @@ l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId to
 }
 #endif
 
+/* A repeated native call often starts with one or more userdata handles.
+** Pack the live payloads while the caller owns the stack. A single trailing
+** value needs no mask. The dynamic publisher handles any longer suffix. */
+luaAT_entry(static SCALAR_ENTRY, void, publishlooparguments,
+            (lua_State *L, StkId func), (L, func)) {
+  StkId args = func + 1;
+  ptrdiff_t n = L->top.p - args;
+  ptrdiff_t i, limit = n < LUA_NATIVE_ARGUMENTS ? n : LUA_NATIVE_ARGUMENTS;
+#if defined(__arm__)
+  /* Like luaW_publishnativearguments, leave the file writer its stack read. */
+  if (fvalue(s2v(func)) == luaB_filewrite) return;
+#endif
+  for (i = 0; i < limit; i++) {
+    const TValue *value = s2v(args + i);
+    uint64_t word;
+    if (ttisfulluserdata(value)) word = luaX_packuserdata(uvalue(value));
+    else if (i + 1 == limit) word = luaW_packargument(value);
+    else {
+      unsigned mask = (1u << limit) - (1u << i);
+      luaW_publishdynamicarguments(&L->stack_gate, args, mask);
+      return;
+    }
+    __atomic_store_n(&L->stack_gate.arguments[i], word, __ATOMIC_RELEASE);
+  }
+}
+
 l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
                                                StkId argtop, unsigned status,
                                                LuaArgumentPublisher publish) {
@@ -1485,7 +1515,7 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   else if (ttisfunction(s2v(func + 1)))
     __atomic_store_n(&L->stack_gate.arguments[0],
        LUA_ARGUMENT_TAG(ttypetag(s2v(func + 1))), __ATOMIC_RELEASE);
-  else luaW_publishnativearguments(L, func);
+  else publishlooparguments(L, func);
 #if LUA_CARRIER_STORAGE
   if (observe) {
     /* The C frame reserves LUA_MINSTACK slots beyond its arguments.
@@ -2000,7 +2030,7 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
-static FIELD_SEQUENCE int loopotherresults (LuaLoopFrame *frame,
+static SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
     StkId func, StkId top, const Instruction *at, unsigned results) {
   lua_State *L = frame->thread;
   if (ttisLclosure(s2v(func))) {
@@ -2058,9 +2088,7 @@ l_sinline __attribute__((always_inline)) int loopresults (
                         publish, 0, 0);
 }
 
-/* Group result-bearing calls with detached field and call sequences
-** so growth here does not displace interpreter code. */
-luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
+luaAT_entry(SCALAR_ENTRY, int, luaD_tryloopresults,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
@@ -2069,7 +2097,7 @@ luaAT_entry(FIELD_SEQUENCE, int, luaD_tryloopresults,
 
 /* A fixed argument list with a single result needs neither open-list
 ** adjustment nor a storage epoch in a stack-only loop. */
-luaAT_entry(FIELD_SEQUENCE __attribute__((aligned(64))), int, luaD_tryloopvalue,
+luaAT_entry(SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
@@ -3839,12 +3867,6 @@ l_sinline lua_Integer affineresult (const Proto *p, lua_Integer value, int scale
   return intop(+, intop(*, value, scale), p->scalar.bias);
 }
 
-/* Keep the scalar helpers separate from the interpreter dispatch loop. */
-#if defined(__linux__) && defined(__x86_64__)
-#define SCALAR_ENTRY __attribute__((noinline, section(".luthr_scalar")))
-#else
-#define SCALAR_ENTRY
-#endif
 static SCALAR_ENTRY int guardedscalar (lua_State *L, StkId args, const Proto *p,
                                        TValue *result, unsigned *ticks) {
   if (p->scalar_scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {

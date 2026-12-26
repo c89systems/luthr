@@ -1477,6 +1477,13 @@ either `false` or `true` to the same register, the publisher reads the live
 stack tag directly. That tag encodes the complete boolean value. ARMhf
 uses aligned 64-bit exclusive stores for these observations.
 
+For repeated native calls without a generated argument publisher, the
+runtime can pack a leading sequence of full userdata directly from the
+live stack. It packs a single remaining argument individually or uses a
+bit mask to publish the remaining observed slots together. It checks the
+argument types again on every call, so a change of receiver or argument
+type needs no cache invalidation.
+
 When C calls a compiled Lua body, a guarded return with one value can
 write directly to the function slot on the caller's stack. A caller
 requesting zero results still sees the body's side effects. For a fixed

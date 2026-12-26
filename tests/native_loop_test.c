@@ -2393,6 +2393,55 @@ static void check_native_argument_values(lua_State *L, int literals) {
   lua_pop(L, 1);
 }
 
+static unsigned prefix_calls;
+
+static int check_userdata_prefix(lua_State *L) {
+  unsigned turn = prefix_calls++ / 3 + 1;
+  unsigned site = (prefix_calls - 1) % 3;
+  int *first = lua_touserdata(L, 1);
+  int *second = lua_touserdata(L, site == 0 ? 3 : 2);
+  require(first && second && *first == (site == 1 ? 2 : 1) &&
+          *second == (site == 1 ? 1 : 2));
+  if (site == 0) {
+    /* The prefix stops at argument two or four. Slot nine is always live
+       on the ordinary stack, beyond the published argument range. */
+    if (turn % 2)
+      require(lua_touserdata(L, 2) == first);
+    else
+      require(strcmp(luaL_checkstring(L, 2), "marker") == 0);
+    require(lua_tointeger(L, 4) == turn && lua_tointeger(L, 9) == turn);
+    require(lua_touserdata(L, 7) == first && lua_touserdata(L, 8) == second);
+    lua_pushinteger(L, 42);
+    lua_replace(L, 1);
+    require(lua_touserdata(L, 1) == NULL && lua_tointeger(L, 1) == 42);
+  } else {
+    require(lua_type(L, 8) == LUA_TNONE);
+    if (site == 1)
+      require(lua_type(L, 3) == LUA_TNONE);
+    else
+      require(lua_tointeger(L, 3) == turn);
+  }
+  return 0;
+}
+
+static void check_native_userdata_prefix(lua_State *L) {
+  require(luaL_dostring(L, "return function(call,a,b) "
+                           "local x,y=a,'marker' "
+                           "for i=1,700 do "
+                           "call(a,x,b,i,a,b,a,b,i); call(b,a); call(a,b,i); "
+                           "x,y=y,x end end") == LUA_OK);
+  const LClosure *loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, check_userdata_prefix);
+  *(int *)lua_newuserdatauv(L, sizeof(int), 0) = 1;
+  *(int *)lua_newuserdatauv(L, sizeof(int), 2) = 2;
+  prefix_calls = 0;
+  require(lua_pcall(L, 3, 0, 0) == LUA_OK);
+  require(prefix_calls == 2100 && loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+}
+
 static unsigned result_calls;
 
 static int resume_loop_result(lua_State *L, int status,
@@ -3298,6 +3347,7 @@ int main(int argc, char **argv) {
     check_native_calls(L);
     check_native_argument_values(L, 1);
     check_native_argument_values(L, 0);
+    check_native_userdata_prefix(L);
   } else if (strcmp(argv[1], "lua_calls_incremental") == 0 ||
              strcmp(argv[1], "lua_calls_generational") == 0) {
     lua_gc(L, strcmp(argv[1], "lua_calls_incremental") == 0 ? LUA_GCINC
