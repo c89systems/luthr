@@ -435,12 +435,18 @@ typedef struct __attribute__((aligned(8))) TString {
     struct TString *hnext;  /* next short string in the intern bucket */
   } u;
   char *contents;  /* pointer to content in long strings */
-  union {
-    lua_Alloc falloc;  /* deallocation function for external strings */
-    unsigned int seed;  /* immutable seed for inline long strings */
-  } storage;
-  void *ud;  /* user data for external strings */
+#if UINTPTR_MAX == UINT32_MAX
+  unsigned int seed;  /* name the last word so it cannot be padding */
+#endif
 } TString;
+
+/* Only LSTRMEM carries the owner's release callback. In particular,
+** the VM's array of single-byte strings needs just the common header. */
+typedef struct LuaOwnedString {
+  TString string;
+  lua_Alloc falloc;
+  void *ud;
+} LuaOwnedString;
 
 
 #define strisshr(ts)	((ts)->shrlen >= 0)

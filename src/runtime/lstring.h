@@ -60,9 +60,23 @@ l_sinline int luaS_samebytes (const char *a, const char *b, size_t len) {
 */
 #define sizestrshr(l)  \
 	(offsetof(TString, contents) + ((l) + 1) * sizeof(char))
-#define REGULAR_STRING_HEADER \
-  (offsetof(TString, storage) + sizeof(unsigned int))
+/* Inline long strings keep their immutable hash seed immediately before
+** the bytes. On 32-bit hosts the seed fits in the last header word. */
+#define LUA_STRING_PREFIX (offsetof(TString, contents) + sizeof(char *))
+#define REGULAR_STRING_HEADER (LUA_STRING_PREFIX + sizeof(unsigned int))
 #define sizestrreg(l) (REGULAR_STRING_HEADER + (l) + 1)
+
+#if UINTPTR_MAX == UINT32_MAX
+_Static_assert(offsetof(TString, seed) == LUA_STRING_PREFIX,
+               "inline seed must follow the contents pointer");
+#else
+_Static_assert(sizeof(TString) == LUA_STRING_PREFIX,
+               "inline seed must follow the string header");
+#endif
+
+/* Bound construction and concatenation with the largest string header. */
+_Static_assert(sizeof(LuaOwnedString) >= REGULAR_STRING_HEADER,
+               "inline string header exceeds the string size bound");
 
 
 #define luaS_newliteral(L, s)	(luaS_newlstr(L, "" s, \

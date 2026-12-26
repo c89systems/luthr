@@ -143,13 +143,20 @@ unsigned luaS_hash (const char *str, size_t l, unsigned seed) {
   return finishhash(hashbytes(str, l, seed ^ cast_uint(l)));
 }
 
+static unsigned regularseed (const TString *ts) {
+  unsigned seed;
+  lua_assert(ts->shrlen == LSTRREG);
+  memcpy(&seed, cast(const char *, ts) + LUA_STRING_PREFIX, sizeof(seed));
+  return seed;
+}
+
 unsigned luaS_computelonghash (TString *ts) {
   unsigned hash;
   if (__atomic_load_n(&ts->extra, __ATOMIC_RELAXED) & LSTR_ZEROHASH) return 0;
   lua_assert(ts->shrlen == LSTRREG && ts->u.lnglen <= LUA_NATIVE_WORK_SLICE);
   /* Both the seed and contents are immutable. Concurrent first users may
   ** compute the same hash without waiting or reading one another's input. */
-  hash = luaS_hash(getlngstr(ts), ts->u.lnglen, ts->storage.seed);
+  hash = luaS_hash(getlngstr(ts), ts->u.lnglen, regularseed(ts));
   if (hash == 0) __atomic_fetch_or(&ts->extra, LSTR_ZEROHASH, __ATOMIC_RELAXED);
   else __atomic_store_n(&ts->hash, hash, __ATOMIC_RELAXED);
   return hash;
@@ -162,7 +169,7 @@ void luaS_finishlongstr (TString *ts) {
   lua_assert(ts->tt == LUA_VLNGSTR);
   if (ts->shrlen == LSTRREG) {
     if (ts->u.lnglen <= LUA_NATIVE_WORK_SLICE) return;
-    seed = ts->storage.seed;
+    seed = regularseed(ts);
   }
   ts->hash = luaS_hash(getlngstr(ts), ts->u.lnglen, seed);
   ts->extra = ts->hash == 0;
@@ -175,7 +182,7 @@ void luaS_buildlongstr (lua_State *L, TString *ts, const char *src,
                         unsigned *work) {
   size_t remaining = ts->u.lnglen;
   char *dest = getlngstr(ts);
-  unsigned hash = ts->storage.seed ^ cast_uint(remaining);
+  unsigned hash = regularseed(ts) ^ cast_uint(remaining);
   lua_assert(ts->tt == LUA_VLNGSTR && ts->shrlen == LSTRREG && ts->hash == 0);
   if (remaining <= LUA_NATIVE_WORK_SLICE) {
     if (src != NULL) {
@@ -290,10 +297,10 @@ size_t luaS_sizelngstr (size_t len, int kind) {
       return sizestrreg(len);
     case LSTRFIX:  /* fixed external long string */
       /* don't need 'falloc'/'ud' */
-      return offsetof(TString, storage);
+      return LUA_STRING_PREFIX;
     default:  /* external long string with deallocation */
       lua_assert(kind == LSTRMEM);
-      return sizeof(TString);
+      return sizeof(LuaOwnedString);
   }
 }
 
@@ -382,7 +389,7 @@ static TString *initlong (lua_State *L, GCObject *object, size_t l) {
   ts->hash = 0;
   ts->u.lnglen = l;
   ts->shrlen = LSTRREG;  /* signals that it is a regular long string */
-  ts->storage.seed = G(L)->seed;
+  memcpy(cast_charp(ts) + LUA_STRING_PREFIX, &G(L)->seed, sizeof(unsigned));
   ts->contents = cast_charp(ts) + REGULAR_STRING_HEADER;
   ts->contents[l] = '\0';  /* ending 0 */
   return ts;
@@ -390,7 +397,7 @@ static TString *initlong (lua_State *L, GCObject *object, size_t l) {
 
 TString *luaS_createlngstrobj (lua_State *L, size_t l, int result) {
   GCObject *object;
-  if (l_unlikely(l >= MAX_SIZE - sizeof(TString))) luaM_toobig(L);
+  if (l_unlikely(l >= MAX_SIZE - sizeof(LuaOwnedString))) luaM_toobig(L);
   object = result ? luaC_newresultstring(L, sizestrreg(l))
                   : luaC_newobj(L, LUA_VLNGSTR, sizestrreg(l));
   return initlong(L, object, l);
@@ -1043,8 +1050,9 @@ TString *luaS_newextlstr (lua_State *L,
       luaAL_freeexternal(L, falloc, ud, cast_voidp(s), len + 1);
       luaM_error(L);  /* re-raise memory error */
     }
-    ne.ts->storage.falloc = falloc;
-    ne.ts->ud = ud;
+    LuaOwnedString *owner = cast(LuaOwnedString *, ne.ts);
+    owner->falloc = falloc;
+    owner->ud = ud;
   }
   ne.ts->shrlen = ne.kind;
   ne.ts->u.lnglen = len;

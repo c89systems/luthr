@@ -3028,6 +3028,7 @@ static __attribute__((noinline)) int release_dead_page (
     lua_State *L, LuaSweepWork *work, size_t stride, uintptr_t birth) {
   global_State *g = G(L);
   LuaAllocPage *page = work->page;
+  unsigned state = luaC_markstate(g);
   l_mem bytes = 0, headers = 0;
   unsigned count = 0;
   size_t offset, limit = luaMP_slotend(page);
@@ -3038,7 +3039,7 @@ static __attribute__((noinline)) int release_dead_page (
     GCObject *object = cast(GCObject *, block + 1);
     size_t size;
     if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
-        !iswhite(g, object)) return 0;
+        !luaC_unmarked(state, luaC_peekmarked(object))) return 0;
     if (object->tt == LUA_VSHRSTR) return 0;  /* must unlink weak bucket */
     if (object->tt == LUA_VTABLE) {
       Table *table = gco2t(object);
@@ -3271,7 +3272,12 @@ static void sweep_page_batch (lua_State *L, LuaSweepWork *work) {
     uintptr_t birth = luaMP_birth(g->sweep_plan.epoch);
     LuaSweepReturns returned = {0};
     size_t offset, limit = luaMP_slotend(page);
-    if (work->full_page && release_dead_page(L, work, stride, birth)) {
+    /* A birth during sweep schedules this page for the next epoch.
+    ** Skip the whole-page probe in that case. The hint can race with
+    ** publication, so both scans still check each block's birth flags. */
+    if (work->full_page &&
+        __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) <= g->sweep_plan.epoch &&
+        release_dead_page(L, work, stride, birth)) {
       /* release_dead_page accounted for the whole page. */
     }
     else if (marks != NULL)

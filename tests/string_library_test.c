@@ -339,6 +339,39 @@ static void slice(struct fixture *test) {
   }
 }
 
+static void string_keys(lua_State *state) {
+  static const char fixed[] =
+      "abcdefghijklmnopqrstuvwxyz\0abcdefghijklmnopqrstuvwxyz";
+  struct input *owned = &active->inputs[0];
+  lua_newtable(state);
+  for (int i = 0; i <= 255; ++i) {
+    char byte = (char)i;
+    lua_pushlstring(state, &byte, 1);
+    lua_pushinteger(state, i);
+    lua_rawset(state, -3);
+  }
+  lua_pushexternalstring(state, fixed, sizeof(fixed) - 1, NULL, NULL);
+  input(state, 0, 97, 'z', "owned");
+  lua_rawset(state, -3);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(owned->released == 0);
+  for (int i = 0; i <= 255; ++i) {
+    char byte = (char)i;
+    const char *value = lua_pushlstring(state, &byte, 1);
+    require(value && value[0] == byte && value[1] == 0);
+    require(lua_rawget(state, -2) == LUA_TNUMBER);
+    require(lua_isinteger(state, -1) && lua_tointeger(state, -1) == i);
+    lua_pop(state, 1);
+  }
+  lua_pushlstring(state, fixed, sizeof(fixed) - 1);
+  require(lua_rawget(state, -2) == LUA_TSTRING);
+  lua_pushlstring(state, owned->bytes, owned->size - 1);
+  require(lua_rawequal(state, -2, -1));
+  lua_pop(state, 3);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(owned->released == 1);
+}
+
 static void concat(lua_State *state) {
   const char expected[] = "pre\0-1203!";
   size_t len;
@@ -407,6 +440,7 @@ static void *run(void *context) {
   if (strstr(test->mode, "concat") != NULL)
     concat(state);
   else if (strstr(test->mode, "semantics") != NULL) {
+    string_keys(state);
     lua_pushinteger(state, (lua_Integer)(2 * sizeof(long) + sizeof(size_t)));
     lua_setglobal(state, "native_pack_size");
     execute(

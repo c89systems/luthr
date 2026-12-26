@@ -1615,6 +1615,21 @@ static size_t hostrefill (global_State *g, unsigned pool, size_t requested) {
   return bytes;
 }
 
+/* When the first payload offset and the stride are whole cache lines,
+** align the backing so writes to adjacent records stay on separate lines.
+** This is only a locality hint. Keep ordinary allocation as a fallback. */
+l_sinline LuaAllocPage *freshpage (lua_State *L, size_t bytes, unsigned blockbytes) {
+  void *memory;
+  bytes += LUA_ALLOC_PAGE_BACKING_EXTRA;
+  if (LUA_ALLOC_PAGE_BACKING_EXTRA == 0 &&
+      (LUA_ALLOC_PAGE_HEADER + sizeof(LuaAllocBlock)) % 64 == 0 &&
+      (blockbytes + sizeof(LuaAllocBlock)) % 64 == 0 &&
+      G(L)->allocator.function == luaAL_builtin &&
+      posix_memalign(&memory, 64, bytes) == 0)
+    return cast(LuaAllocPage *, memory);
+  return alignpage(firsttry(L, NULL, 0, bytes));
+}
+
 static __attribute__((noinline)) LuaAllocPage *refill (
     lua_State *L, unsigned blockbytes, unsigned pool, int emergency) {
   global_State *g = G(L);
@@ -1653,12 +1668,12 @@ static __attribute__((noinline)) LuaAllocPage *refill (
   if (page == NULL) {
     int host = pool < LUA_ALLOC_BINS && luaM_localcache(L) == &g->host_allocation;
     if (host) bytes = hostrefill(g, pool, bytes);
-    page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+    page = freshpage(L, bytes, blockbytes);
     if (page == NULL && bytes > minimum) {
       /* Growth is optional: a tight allocator can still supply a small page. */
       if (host) g->host_allocation.growth[pool] = 0;
       bytes = minimum;
-      page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+      page = freshpage(L, bytes, blockbytes);
     }
     if (page == NULL && emergency) {
       int retry = 0;
@@ -1671,8 +1686,7 @@ static __attribute__((noinline)) LuaAllocPage *refill (
       if (page != NULL) goto ready;
       page = availablepage(L, pool);
       if (page != NULL) goto ready;
-      if (retry)
-        page = alignpage(callfrealloc(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+      if (retry) page = freshpage(L, bytes, blockbytes);
     }
     fresh = page != NULL;
   }

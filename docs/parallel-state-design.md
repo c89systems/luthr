@@ -720,6 +720,12 @@ stays outside that count and pins the page until the owner takes the notice.
 The public allocator accounts for the backing storage, including pooled
 pages.
 
+When the first payload offset and the slot stride are multiples of 64
+bytes, the built-in allocator tries to align new shared pages to 64 bytes.
+This keeps adjacent records on separate cache lines on machines with
+64-byte lines. Ordinary allocation remains the fallback. Custom allocators
+keep their existing alignment contract.
+
 The collector scans page marks for small tables in groups of eight.
 When every slot in a group uses its own header for marking, the worker
 skips the page mark update and checks each slot directly. The slot
@@ -1091,6 +1097,12 @@ executes Lua bytecode.
 
 ### Interned strings
 
+Each VM embeds the empty string and all 256 one-byte strings. Each uses
+the common string header, with its bytes in the space used for a long
+string's content pointer. Inline long strings keep their hash seed
+immediately before the bytes. Only external strings with a release
+callback carry the callback and its context.
+
 The weak native string cache defaults to 32 rows of two entries each.
 For C strings, the cache multiplies the low 32 bits of the buffer address
 by a golden ratio constant and scales the 32-bit result to the row count.
@@ -1200,7 +1212,11 @@ snapshot, so a concurrent allocation can change the total between calls.
 During both young and major sweeps, a worker's page claim keeps the mark
 stamp stable. The slot scan uses that stamp throughout the batch and checks
 age and colour together after checking publication and the birth flags.
-The whole-page release check also reads each object's mark once. In a
+When a new allocation during sweep has already scheduled a full page
+for the next epoch, the worker goes directly to the slot scan. Otherwise
+it can check whether the entire page is dead and release it at once.
+Both paths check each block's birth flags even if the page epoch changes
+during publication. The whole-page check reads each object's mark once. In a
 young sweep, an old object keeps the page live even if its minor mark
 differs from the current stamp.
 In a major sweep, a published slot with the current stamp and no birth
