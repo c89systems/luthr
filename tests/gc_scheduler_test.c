@@ -54,6 +54,8 @@ static void observe(lua_State *L, int sweep) {
     return;
   }
   if (worker) {
+    require(L->participation.collector);
+    require(luaE_threadsize(L) == sizeof(LX));
     probe.batches++;
     if (minor_task != NULL)
       require(pthread_cond_broadcast(&probe.changed) == 0);
@@ -266,8 +268,14 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "roots") == 0) {
     uintptr_t collectors[2];
-    for (unsigned i = 0; i < 2; ++i)
-      collectors[i] = (uintptr_t)scheduler.slots[i].collector;
+    require(luaE_threadsize(receiver) > sizeof(LX));
+    for (unsigned i = 0; i < 2; ++i) {
+      lua_State *helper = scheduler.slots[i].collector;
+      require(luaE_threadsize(helper) == sizeof(LX));
+      collectors[i] = (uintptr_t)helper;
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    require(lua_rawlen(L, 1) == 16000);
     root_scheduler = &scheduler;
     require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
     require(luaC_tracing(L));

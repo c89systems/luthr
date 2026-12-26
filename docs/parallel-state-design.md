@@ -1257,6 +1257,13 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
+On schedulers with multiple slots, each slot has a private collector
+thread for idle marking and sweeping. It participates in root snapshots
+and uses the usual stack gate. These helpers never execute Lua or run
+finalizers, so they need no Lua value stack. Builds with custom thread
+lifecycle hooks still create a normal stack for each helper. The worker's
+native stack is unchanged.
+
 A bounded sweep slice counts the full size of each page scanned,
 including unused slots. For linked objects it counts the headers.
 Workers publish this progress together with their batches. A driver

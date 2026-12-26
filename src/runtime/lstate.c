@@ -718,6 +718,18 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   /* Establish the system role and its lifetime pin before registration or
   ** stack allocation can expose this context to a concurrent scanner. */
   L1->participation.collector = collector;
+#if defined(LUA_PRIVATE_SPAWN)
+  /* Private collectors trace and sweep without Lua frames. Registration
+  ** needs no protected builder when there are no user thread hooks. */
+  if (collector) {
+    lua_assert(entries == 0 && anchor == NULL);
+    memcpy(lua_getextraspace(L1), lua_getextraspace(mainthread(g)),
+           LUA_EXTRASPACE);
+    luaW_register(L1);
+    luaX_endreserve(L1, reservation);
+    return L1;
+  }
+#endif
   build.thread = L1;
   build.entries = entries;
   status = luaD_rawrunprotected(L, buildthread, &build);

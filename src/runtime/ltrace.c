@@ -248,6 +248,7 @@ unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
     for (slot = thread->top.p; slot < thread->stack_last.p + EXTRA_STACK; slot++)
       setnilvalue2s(slot);
   }
+  else thread->trace_trimmed = epoch;  /* no value stack to trim */
   thread->trace_bytes = luaE_threadsize(thread);
   __atomic_store_n(&thread->trace_snapshot, epoch, __ATOMIC_SEQ_CST);
   if (luaC_waitingstacks(G(L)))
