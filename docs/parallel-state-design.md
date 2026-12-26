@@ -498,7 +498,11 @@ native resource's create, use, and close operations on the same carrier.
 
 For native calls, the stack gate can publish up to eight argument
 observations. The publisher reads userdata payload addresses and string
-bytes and lengths from the live arguments. For a positive argument index,
+bytes and lengths from the live arguments. The value accessors check
+positive argument slots directly. For the two top-relative result
+positions, they read the frame state to select the result representation
+and recheck the marker after reading any separate result word.
+For a positive argument index,
 `luaL_checklstring` can read an observed string directly. The address must
 fit in 48 bits and the length in 10 bits. Other cases fall back to
 `lua_tolstring`, which can convert numbers. The auxiliary library reports
@@ -1614,7 +1618,10 @@ defined each register through moves and packs only values reaching observed
 argument slots. A publisher can embed literals whose loads execute on
 every path to the call. When a comparison writes
 either `false` or `true` to the same register, the publisher reads the live
-stack tag directly. That tag encodes the complete boolean value. ARMhf
+stack tag directly. That tag encodes the complete boolean value. When a
+publisher leaves the first argument dynamic, the runtime checks for a
+full userdata receiver and packs its current payload address directly.
+Only the remaining dynamic slots need a scan of the argument mask. ARMhf
 uses aligned 64-bit exclusive stores for these observations.
 
 For repeated native calls without a generated argument publisher, the

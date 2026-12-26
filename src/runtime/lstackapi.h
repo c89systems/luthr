@@ -110,59 +110,6 @@ l_sinline void luaX_publishfield (LuaStackGate *gate, StkId arguments) {
                    __ATOMIC_RELEASE);
 }
 
-l_sinline LUA_ARM_INLINE uint64_t luaX_argument (lua_State *L, int idx) {
-  unsigned slot = cast_uint(idx) - 1u;
-  unsigned result = ~cast_uint(idx);
-  /* The marker covers both slots. If another return replaces it, its
-  ** release stores also publish complete, independent observations. */
-  if (result < LUA_HOST_RESULTS &&
-      __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE) ==
-        LUA_NATIVE_RESULTS) {
-    uint64_t view = __atomic_load_n(&L->stack_gate.results[result], __ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
-        LUA_NATIVE_RESULTS)
-      return view;
-  }
-#if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
-  if (slot < LUA_NATIVE_ARGUMENTS) {
-    uint64_t argument = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
-#if defined(__arm__)
-    if (argument == 0 && slot < 2) {
-      LuaNativeState view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
-      if (view & LUA_NATIVE_ARGUMENT_PAIR) {
-        if (slot == 0) {
-          unsigned tag = (view ^ LUA_NATIVE_ARGUMENT_PAIR) >> LUA_NATIVE_PAIR_TAG_SHIFT;
-          return cast(uint64_t, tag) << LUA_ARGUMENT_TAG_SHIFT;
-        }
-        uint32_t bits = (view >> LUA_NATIVE_FRAME_SHIFT) & LUA_NATIVE_PAIR_MASK;
-        uint64_t integer = cast(uint64_t, bits ^ LUA_NATIVE_PAIR_SIGN) - LUA_NATIVE_PAIR_SIGN;
-        return LUA_ARGUMENT_TAG(LUA_VNUMINT) | LUA_ARGUMENT_INLINE |
-               (integer & LUA_ARGUMENT_INTEGER);
-      }
-    }
-#endif
-    return argument;
-  }
-  if (idx == -1) {
-    LuaNativeState state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
-#if defined(__arm__)
-    if (state == LUA_NATIVE_RESULT) {
-      /* Stack owners retire the marker before changing the result slot. */
-      uint64_t result = __atomic_load_n(&L->stack_gate.result_view, __ATOMIC_ACQUIRE);
-      if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) == LUA_NATIVE_RESULT)
-        return result;
-    }
-#else
-    if (state > UINT32_MAX && !luaX_nativestorage(state)) return state;
-#endif
-  }
-  return 0;
-#else
-  return slot < LUA_NATIVE_ARGUMENTS
-    ? __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE) : 0;
-#endif
-}
-
 l_sinline int luaX_argumenttag (uint64_t argument) {
   return cast_int(argument >> LUA_ARGUMENT_TAG_SHIFT) - 1;
 }

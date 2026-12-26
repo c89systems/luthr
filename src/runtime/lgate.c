@@ -600,6 +600,13 @@ void luaW_publishresults (lua_State *L, int results) {
 void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
                                     unsigned dynamic) {
   lua_assert(dynamic != 0 && (dynamic >> LUA_NATIVE_ARGUMENTS) == 0);
+  /* A method with literal arguments can leave only its receiver to pack.
+  ** Recheck the live slot, including when the same site changes receivers. */
+  if ((dynamic & 1u) && ttisfulluserdata(s2v(arguments))) {
+    __atomic_store_n(&gate->arguments[0], luaX_packuserdata(uvalue(s2v(arguments))),
+                     __ATOMIC_RELEASE);
+    if (--dynamic == 0) return;
+  }
   do {
     unsigned slot = cast_uint(__builtin_ctz(dynamic));
     __atomic_store_n(&gate->arguments[slot], luaW_packargument(s2v(arguments + slot)),

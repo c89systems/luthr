@@ -2219,6 +2219,29 @@ static int observe_argument_addresses(lua_State *L) {
   return 1;
 }
 
+static unsigned receiver_calls;
+
+static int observe_receiver(lua_State *L) {
+  unsigned call = receiver_calls++;
+  int width = call % 2 == 0 ? 4 : 5;
+  require(lua_gettop(L) == width);
+  if (call < 512 || call >= 1024) {
+    require(lua_type(L, 1) == LUA_TUSERDATA);
+    int *value = lua_touserdata(L, 1);
+    require(value && *value == (call < 512 ? 31 : 47));
+  } else {
+    require(lua_isinteger(L, 1) && lua_tointeger(L, 1) == 29);
+    require(lua_touserdata(L, 1) == NULL);
+  }
+  require(!strcmp(luaL_checkstring(L, 2), "key"));
+  require(lua_tointeger(L, 3) == 17 && lua_toboolean(L, 4));
+  if (width == 5)
+    require(lua_tointeger(L, 5) == (lua_Integer)(call / 2 % 256 + 1));
+  require(lua_type(L, -1) == (width == 5 ? LUA_TNUMBER : LUA_TBOOLEAN));
+  require(lua_type(L, -2) == (width == 5 ? LUA_TBOOLEAN : LUA_TNUMBER));
+  return 0;
+}
+
 static void native_argument_addresses(struct fixture *f) {
   init(f, 1);
   lua_pushcfunction(f->main, warm_native_permit);
@@ -2234,6 +2257,22 @@ static void native_argument_addresses(struct fixture *f) {
          "('a'):rep(1023), ('b'):rep(1024), -p, p-1, p)",
          0);
   require(collect(f, 0, LUA_OK) == 53);
+  /* Reuse the same call sites across receiver types and userdata layouts.
+   * The second call also has a dynamic slot beyond three literals. */
+  receiver_calls = 0;
+  lua_pushcfunction(f->main, observe_receiver);
+  lua_setglobal(f->main, "observe_receiver");
+  *(int *)lua_newuserdatauv(f->main, sizeof(int), 0) = 31;
+  lua_setglobal(f->main, "first_receiver");
+  *(int *)lua_newuserdatauv(f->main, sizeof(int), 2) = 47;
+  lua_setglobal(f->main, "last_receiver");
+  submit(f, 1,
+         "local function run(check,v) for i=1,256 do "
+         " check(v,'key',17,true); check(v,'key',17,true,i) end end "
+         "run(observe_receiver,first_receiver); run(observe_receiver,29); "
+         "run(observe_receiver,last_receiver); return 54",
+         0);
+  require(collect(f, 1, LUA_OK) == 54 && receiver_calls == 1536);
   finish(f);
 }
 

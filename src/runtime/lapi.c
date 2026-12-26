@@ -518,8 +518,71 @@ luaAT_entry(static __attribute__((noinline)), int, stacktype,
 }
 
 
+/* Top-relative observations share one state load. A marker protecting
+** separate words must still be checked after reading the selected word.
+** A replacement publishes complete observations in its own right. */
+static __attribute__((noinline, cold)) uint64_t resultview (lua_State *L,
+                                                            int idx) {
+  unsigned result = ~cast_uint(idx);
+  LuaNativeState state;
+  if (result >= LUA_HOST_RESULTS) return 0;
+  state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+  if (state == LUA_NATIVE_RESULTS) {
+    uint64_t view = __atomic_load_n(&L->stack_gate.results[result],
+                                    __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
+        LUA_NATIVE_RESULTS)
+      return view;
+    return 0;
+  }
+#if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
+  if (idx == -1) {
+#if defined(__arm__)
+    if (state == LUA_NATIVE_RESULT) {
+      uint64_t view = __atomic_load_n(&L->stack_gate.result_view,
+                                      __ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
+          LUA_NATIVE_RESULT)
+        return view;
+    }
+#else
+    if (state > UINT32_MAX && !luaX_nativestorage(state)) return state;
+#endif
+  }
+#endif
+  return 0;
+}
+
+
+/* A callback can read several arguments for each result it returns.
+** Keep positive slots on the direct path in every observing API. */
+l_sinline LUA_ARM_INLINE uint64_t argumentview (lua_State *L, int idx) {
+  unsigned slot = cast_uint(idx) - 1u;
+  if (l_likely(slot < LUA_NATIVE_ARGUMENTS)) {
+    uint64_t argument = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
+#if defined(__arm__)
+    if (argument == 0 && slot < 2) {
+      LuaNativeState view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+      if (view & LUA_NATIVE_ARGUMENT_PAIR) {
+        if (slot == 0) {
+          unsigned tag = (view ^ LUA_NATIVE_ARGUMENT_PAIR) >> LUA_NATIVE_PAIR_TAG_SHIFT;
+          return cast(uint64_t, tag) << LUA_ARGUMENT_TAG_SHIFT;
+        }
+        uint32_t bits = (view >> LUA_NATIVE_FRAME_SHIFT) & LUA_NATIVE_PAIR_MASK;
+        uint64_t integer = cast(uint64_t, bits ^ LUA_NATIVE_PAIR_SIGN) - LUA_NATIVE_PAIR_SIGN;
+        return LUA_ARGUMENT_TAG(LUA_VNUMINT) | LUA_ARGUMENT_INLINE |
+               (integer & LUA_ARGUMENT_INTEGER);
+      }
+    }
+#endif
+    return argument;
+  }
+  return resultview(L, idx);
+}
+
+
 LUA_API int lua_type (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(luaX_argument(L, idx));
+  int tag = luaX_argumenttag(argumentview(L, idx));
   if (tag != LUA_TNONE) return novariant(tag);
   /* A published frame depth includes the function and guarantees space
   ** for LUA_MINSTACK more slots. Optional arguments in that interval
@@ -564,7 +627,7 @@ static int __attribute__((noinline)) stackisinteger (lua_State *L, int idx) {
 
 
 LUA_API int lua_isinteger (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(luaX_argument(L, idx));
+  int tag = luaX_argumenttag(argumentview(L, idx));
   return tag != LUA_TNONE ? tag == LUA_VNUMINT : stackisinteger(L, idx);
 }
 
@@ -732,7 +795,7 @@ static lua_Number __attribute__((noinline)) stacktonumber (lua_State *L,
 
 
 LUA_API lua_Number lua_tonumberx (lua_State *L, int idx, int *pisnum) {
-  uint64_t argument = luaX_argument(L, idx);
+  uint64_t argument = argumentview(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return cast_num(luaX_argumentinteger(argument));
@@ -759,7 +822,7 @@ static lua_Integer __attribute__((noinline)) stacktointeger (lua_State *L,
 
 
 LUA_API lua_Integer lua_tointegerx (lua_State *L, int idx, int *pisnum) {
-  uint64_t argument = luaX_argument(L, idx);
+  uint64_t argument = argumentview(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return luaX_argumentinteger(argument);
@@ -781,7 +844,7 @@ static int __attribute__((noinline)) stacktoboolean (lua_State *L, int idx) {
 
 
 LUA_API int lua_toboolean (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(luaX_argument(L, idx));
+  int tag = luaX_argumenttag(argumentview(L, idx));
   return tag != LUA_TNONE ? tag != LUA_VNIL && tag != LUA_VFALSE
                           : stacktoboolean(L, idx);
 }
@@ -829,7 +892,7 @@ luaAT_entry(static __attribute__((noinline)), const char *, stacktolstring,
 
 
 LUA_API const char *lua_tolstring (lua_State *L, int idx, size_t *len) {
-  const char *bytes = luaX_argumentstring(luaX_argument(L, idx), len);
+  const char *bytes = luaX_argumentstring(argumentview(L, idx), len);
   if (bytes != NULL) return bytes;
   return stacktolstring(L, idx, len);
 }
@@ -893,7 +956,7 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
 
 
 LUA_API void *lua_touserdata (lua_State *L, int idx) {
-  uint64_t argument = luaX_argument(L, idx);
+  uint64_t argument = argumentview(L, idx);
   int tag = luaX_argumenttag(argument);
   if (tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA) {
     if (argument & LUA_ARGUMENT_INLINE) return luaX_argumentaddress(argument);
