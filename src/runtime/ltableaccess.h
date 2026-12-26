@@ -289,8 +289,18 @@ l_sinline int lightindexslot (const Node *node, TString *key,
   return 1;
 }
 
-/* Only the bucket number survives an opaque call. Reload the current
-** value under storage admission. A native method requires an ordinary C
+/* Validate weak identity against a live table. No node is dereferenced
+** here, so a detached carrier only needs to exclude collection. */
+l_sinline int luaH_callcurrent (global_State *g, const LuaPointerRead *cache,
+                                const Table *table) {
+  return cache->table == cast(uintptr_t, table) &&
+         cache->epoch == g->strcache_epoch &&
+         luaH_samelayout(table, cache->layout) &&
+         luaH_samerow(cache->writer, cache->revision);
+}
+
+/* Read the current value under storage admission, using the previous
+** bucket as a hint. A native method requires an ordinary C
 ** function. A captured field can also carry a managed call kind.
 ** A split image without compact cells may update the tag and payload
 ** independently, so it requires ordinary dispatch. */

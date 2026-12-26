@@ -5366,8 +5366,10 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     luaH_releasewriter(L, table, writer);
     return 0;
   }
-  /* A cached pointer-key read validates the row even for same-tag writes. */
-  if (oldtag == rawtt(value) && slot.part == NULL && ttislightuserdata(key))
+  /* Cached pointer keys and light function bindings validate this row
+  ** even when replacement does not change the tag or table layout. */
+  if (oldtag == rawtt(value) && slot.part == NULL &&
+      (ttislightuserdata(key) || (node != NULL && tagislcf(oldtag))))
     luaH_beginrow(writer, slot.payload);
   if (l_unlikely(revive)) {
     if (ttisnil(value)) {

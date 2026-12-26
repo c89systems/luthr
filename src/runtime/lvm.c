@@ -1717,6 +1717,35 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
 #endif
 }
 
+/* Keep the speculative bindings on the native loop's stack only, so
+** ordinary interpreter entries do not reserve space for them. */
+static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
+    CallInfo *ci, const Instruction *ip, LuaLoopCode native, unsigned flags) {
+  unsigned resume;
+  LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
+                         .closure = ci_func(ci), .entry = ip,
+                         .bounded = (flags & LUA_LOOP_BOUNDED) != 0,
+                         .access = LUA_LOOP_STORAGE };
+  if (flags & LUA_LOOP_STACK_ONLY) frame.access = LUA_LOOP_REGISTERS;
+#if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS)
+  /* In these bodies only GETFIELD and GETTABUP can need a table
+  ** image. Both can acquire it on a miss before touching any node. */
+  else if ((flags & ~LUA_LOOP_NATIVE_CALLS) == LUA_LOOP_BOUNDED)
+    frame.access = LUA_LOOP_GUARDED;
+#endif
+  ++L->poll_remaining;  /* native code charges the already fetched word */
+#if LUA_ARM_JIT
+  /* Pair publication with instruction synchronization on this CPU. */
+  __asm__ volatile ("isb" ::: "memory");
+#endif
+  resume = native(&frame);
+#if !defined(HARDSTACKTESTS)
+  if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);
+#endif
+  lua_assert(frame.call == L->ci);
+  return resume;
+}
+
 /* Commit a bounded prefix. A miss can still enter the compiled loop.
 ** A capture batch leaves one iteration for ordinary dispatch, while an
 ** array fill can materialize every temporary and finish the loop. */

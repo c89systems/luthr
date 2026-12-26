@@ -1297,6 +1297,12 @@ l_sinline StkId entercall (lua_State *L, StkId func, l_uint32 inc) {
   return func;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+#define FIELD_SEQUENCE __attribute__((noinline, section(".luthr_sequences")))
+#else
+#define FIELD_SEQUENCE
+#endif
+
 #if !defined(HARDSTACKTESTS)
 static __attribute__((noinline)) NativeStackContext *initialloopcontext (
     LuaLoopFrame *frame) {
@@ -1414,17 +1420,14 @@ l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame,
   lua_State *L = frame->thread;
   unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
 #if LUA_CARRIER_STORAGE
-  if (kind == LOOP_CALL && !frame->stack_only &&
+  if (kind == LOOP_CALL && frame->access == LUA_LOOP_STORAGE &&
       luaX_isnativecarrier(luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED))) {
     frame->stack_ticket = 1;
     return luaX_claimcarrierstorage(L, requests);
   }
 #endif
-  /* Both __index paths resume a sequence that reads table storage.
-  ** Skip the stack-only test on the way back from either method. */
-  lua_assert(kind == LOOP_CALL || (kind == STACK_RESULT) == !!frame->stack_only);
-  frame->stack_ticket = (kind == STACK_RESULT ||
-                         (kind == LOOP_CALL && frame->stack_only)) &&
+  lua_assert(kind != STACK_RESULT || frame->access == LUA_LOOP_REGISTERS);
+  frame->stack_ticket = frame->access != LUA_LOOP_STORAGE &&
     luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL;
   return frame->stack_ticket ? luaX_trycarrier(L, requests)
                              : luaX_trysharedaccess(L, requests);
@@ -1530,9 +1533,8 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       __atomic_store_n(&gate->arguments[0],
         luaX_packuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
       __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
-      /* An ordinary call earlier in a mixed loop can leave a carrier
-      ** storage claim instead of a shared ticket. Only the latter can
-      ** transfer its values word to an append lease. */
+      /* Only a shared ticket can transfer its values word to a lease.
+      ** A guarded loop can enter here with just a carrier stack claim. */
       if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
       else luaX_releaseread(L, idle);
     }
@@ -1592,12 +1594,6 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   }
   return finishloopnative(frame, context, at, method, n);
 }
-
-#if defined(__linux__) && defined(__x86_64__)
-#define FIELD_SEQUENCE __attribute__((noinline, section(".luthr_sequences")))
-#else
-#define FIELD_SEQUENCE
-#endif
 
 /* The three lookups share the stack's named-field hints with C API reads.
 ** A hint can come from an unrelated table or a previous cache borrower.
@@ -2004,15 +2000,9 @@ luaAT_entry(, int, luaD_tryloopcall,
                         publish, 0, 0);
 }
 
-/* The general dispatcher reads both counts from the instruction. Argument
-** values are live and return adjustment uses the actual count. */
-l_sinline __attribute__((always_inline)) int loopresults (
-    LuaLoopFrame *frame, StkId func, const Instruction *at,
-    LuaArgumentPublisher publish, unsigned inputs, unsigned results) {
+static FIELD_SEQUENCE int loopotherresults (LuaLoopFrame *frame,
+    StkId func, StkId top, const Instruction *at, unsigned results) {
   lua_State *L = frame->thread;
-  StkId top = inputs != 0 ? func + inputs : L->top.p;
-  NativeStackContext *context;
-  lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
   if (ttisLclosure(s2v(func))) {
     const Proto *p = clLvalue(s2v(func))->p;
     if (p->scalar_ticks == 0 || frame->detached != NULL ||
@@ -2048,7 +2038,20 @@ l_sinline __attribute__((always_inline)) int loopresults (
     return 1;
   }
   if (checktag(s2v(func), LUA_VMCF)) return tryloopmanaged(frame, func, top, at);
-  if (!checktag(s2v(func), LUA_VLCF)) return 0;
+  return 0;
+}
+
+/* The general dispatcher reads both counts from the instruction. Argument
+** values are live and return adjustment uses the actual count. */
+l_sinline __attribute__((always_inline)) int loopresults (
+    LuaLoopFrame *frame, StkId func, const Instruction *at,
+    LuaArgumentPublisher publish, unsigned inputs, unsigned results) {
+  lua_State *L = frame->thread;
+  StkId top = inputs != 0 ? func + inputs : L->top.p;
+  NativeStackContext *context;
+  lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
+  if (!checktag(s2v(func), LUA_VLCF))
+    return loopotherresults(frame, func, top, at, results);
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, results, LOOP_CALL,
@@ -2072,7 +2075,8 @@ luaAT_entry(FIELD_SEQUENCE __attribute__((aligned(64))), int, luaD_tryloopvalue,
   const Instruction *at = frame->entry + offset;
   StkId top = func + GETARG_B(*at);
   NativeStackContext *context;
-  lua_assert(frame->stack_only && GETARG_B(*at) != 0 && GETARG_C(*at) == 2);
+  lua_assert(frame->access == LUA_LOOP_REGISTERS);
+  lua_assert(GETARG_B(*at) != 0 && GETARG_C(*at) == 2);
   lua_assert(GETARG_B(*at) <= 3 && publish == NULL);
   if (!checktag(s2v(func), LUA_VLCF))
     return luaD_tryloopresults(frame, func, offset, publish);
@@ -2266,6 +2270,79 @@ static __attribute__((noinline)) int loopfieldfallback (
   return (gethookmask(L) || ci->u.l.trap) ? -1 : 1;
 }
 
+/* A native callback can collect or change a binding while another task
+** holds the only managed slot. Upgrade the existing claim in place so a
+** fresh lookup does not depend on getting that slot back. */
+FIELD_SEQUENCE int luaD_loopstorage (LuaLoopFrame *frame) {
+#if LUA_CARRIER_STORAGE
+  lua_State *L = frame->thread;
+  unsigned requests = LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE;
+  lua_assert(frame->access == LUA_LOOP_GUARDED);
+  if (frame->detached && frame->stack_ticket &&
+      !luaX_nativestorage(__atomic_load_n(&L->stack_gate.native_state,
+                                          __ATOMIC_RELAXED)) &&
+      !luaX_enterstorage(L, requests, 1))
+    return 0;
+#endif
+  frame->access = LUA_LOOP_STORAGE;
+  return 1;
+}
+
+/* A layout cannot prove that a light C function has not been replaced by
+** another one. Sample its writer revision around a fresh value read, while
+** the ticket still protects the nodes. Only the VM-owned writer survives. */
+FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
+                                     TString *key, TValue *dst, int method) {
+  LuaPointerRead *cache = method ? &frame->method : &frame->capture;
+  unsigned *hint = method ? &frame->index_hint : &frame->capture_hint;
+  global_State *g = G(frame->thread);
+  uint64_t layout;
+  if (frame->access != LUA_LOOP_GUARDED)
+    return luaH_readcallfield(table, key, hint, dst, method);
+  if (!luaD_loopstorage(frame)) return 0;
+  layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  if (!luaH_readcallfield(table, key, hint, dst, method)) return 0;
+  /* A changing binding falls back to fresh reads for the rest of the run. */
+  if (!cache->table && !(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+      luaA_tableowner(table) == LUA_OBJECT_SHARED) {
+    Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+    if (luaH_samelayout(table, layout)) {
+      Node *node = nodes + *hint;
+      LuaTableWriter *row = luaH_writer(g, &node->u.value_);
+      uint64_t before = __atomic_load_n(&row->sequence, __ATOMIC_ACQUIRE);
+      TValue value;
+      if (!(before & 1) && lightindexslot(node, key, &value, method) &&
+          luaH_samerow(row, before) && luaH_samelayout(table, layout)) {
+        *cache = (LuaPointerRead){.table = cast(uintptr_t, table),
+          .key = cast(uintptr_t, key), .writer = row, .epoch = g->strcache_epoch,
+          .layout = layout, .revision = before, .value = value};
+        frame->access = LUA_LOOP_GUARDED;
+        return 1;
+      }
+    }
+  }
+  return 1;
+}
+
+l_sinline lua_CFunction loopindexmethod (LuaLoopFrame *frame, Udata *object) {
+  uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
+  Table *table = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
+  const LuaPointerRead *cache = &frame->method;
+  lua_CFunction function;
+  if (table == NULL || (version & 1)) return NULL;
+  if (luaH_callcurrent(G(frame->thread), cache, table))
+    function = fvalue(&cache->value);
+  else {
+    TValue value;
+    if (!luaD_loopbinding(frame, table, G(frame->thread)->tmname[TM_INDEX], &value, 1))
+      return NULL;
+    function = fvalue(&value);
+  }
+  if (__atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE) != version)
+    return NULL;
+  return function;
+}
+
 /* Return zero to execute the original instruction, or a negative value
 ** when the field call completed and a newly installed trap needs dispatch. */
 int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
@@ -2275,8 +2352,7 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
   const Instruction *at = frame->entry + offset;
   lua_CFunction function;
   lua_assert(ttisfulluserdata(object));
-  function = luaH_readlightmethod(uvalue(object), G(L)->tmname[TM_INDEX],
-                                  &frame->index_hint);
+  function = loopindexmethod(frame, uvalue(object));
   if (function == NULL) {
     if (frame->detached != NULL) return 0;
     function = loopfieldindex(L, object);

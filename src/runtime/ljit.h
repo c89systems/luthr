@@ -5,6 +5,12 @@
 #include "ldo.h"
 #include "lmempage.h"
 
+enum LuaLoopAccess {
+  LUA_LOOP_STORAGE,    /* the next instruction can read table storage */
+  LUA_LOOP_REGISTERS,  /* the verifier excluded all table accesses */
+  LUA_LOOP_GUARDED     /* upgrade before reading a table image */
+};
+
 typedef struct LuaLoopFrame {
   lua_State *thread;
   CallInfo *call;
@@ -13,8 +19,10 @@ typedef struct LuaLoopFrame {
   const Instruction *entry;
   NativeStackContext *detached;
   unsigned bounded;
-  unsigned stack_only, stack_ticket;
+  enum LuaLoopAccess access;
+  unsigned stack_ticket;
   unsigned index_hint, capture_hint;
+  LuaPointerRead method, capture;
 } LuaLoopFrame;
 
 typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);
@@ -303,6 +311,9 @@ LUAI_FUNC LuaLoopSite *luaJ_loopat (const Proto *p, int pc);
 LUAI_FUNC uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site);
 LUAI_FUNC int luaV_loopnewtable (LuaLoopFrame *frame, unsigned offset);
 LUAI_FUNC int luaV_trylooprecord (LuaLoopFrame *, const LuaRecordSite *, unsigned);
+LUAI_FUNC int luaD_loopbinding (LuaLoopFrame *frame, Table *table, TString *key,
+                                 TValue *dst, int method);
+LUAI_FUNC int luaD_loopstorage (LuaLoopFrame *frame);
 LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      const TValue *key, unsigned offset,
                                      uint64_t field);

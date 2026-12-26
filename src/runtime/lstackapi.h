@@ -373,11 +373,11 @@ _Static_assert(novariant((LUA_NATIVE_STORAGE_TAG >> LUA_ARGUMENT_TAG_SHIFT) - 1)
 #if LUA_CARRIER_STORAGE
 /* The publishing carrier owns native_state. Stack borrowers already join
 ** that field. Publish the storage claim there before checking requests. */
-l_sinline LUA_ARM_INLINE int luaX_claimcarrierstorage (lua_State *L, unsigned requests) {
+l_sinline LUA_ARM_INLINE int luaX_enterstorage (lua_State *L, unsigned requests, int upgrade) {
   LuaWorldControl control = luaW_control(&G(L)->world);
   LuaStackGate *gate = &L->stack_gate;
   LuaNativeState claim;
-  lua_assert(!luaX_nativebusy(__atomic_load_n(&gate->native_state,
+  lua_assert(upgrade || !luaX_nativebusy(__atomic_load_n(&gate->native_state,
                                                __ATOMIC_RELAXED)));
   requests |= LUA_WORLD_STORAGE_CLOSED;
   if (control & requests) return 0;
@@ -387,8 +387,12 @@ l_sinline LUA_ARM_INLINE int luaX_claimcarrierstorage (lua_State *L, unsigned re
 #endif
   __atomic_store_n(&gate->native_state, claim, __ATOMIC_SEQ_CST);
   if (luaX_boundedstackready(L, requests)) return 1;
-  __atomic_store_n(&gate->native_state, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gate->native_state, upgrade ? LUA_NATIVE_BUSY : 0, __ATOMIC_RELEASE);
   return 0;
+}
+
+l_sinline LUA_ARM_INLINE int luaX_claimcarrierstorage (lua_State *L, unsigned requests) {
+  return luaX_enterstorage(L, requests, 0);
 }
 #endif
 

@@ -208,6 +208,7 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
           return offset;
         break;
       case OP_GETFIELD:
+        if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame)) return offset;
         if (!getfield(L, s2v(dst), s2v(base + GETARG_B(ins)),
                       p->k + GETARG_C(ins))) return offset;
         break;
@@ -282,7 +283,7 @@ luaAT_entry(, unsigned, luaJ_runsequence,
             (L, ci, entry, mask)) {
   LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
                          .closure = ci_func(ci), .entry = entry,
-                         .bounded = 1, .stack_only = 1 };
+                         .bounded = 1, .access = LUA_LOOP_REGISTERS };
   unsigned resume;
   ++L->poll_remaining;  /* the first CALL will charge its own poll */
   resume = nativecallloop(&frame, mask != 0, 1);

@@ -3088,6 +3088,40 @@ static int change_guard(lua_State *L) {
   return 1;
 }
 
+static int replacement_binding(lua_State *L) {
+  lua_pushinteger(L, 10);
+  return 1;
+}
+
+static int rebind_index(lua_State *L) {
+  unsigned *calls = lua_touserdata(L, 1);
+  require(calls && strcmp(luaL_checkstring(L, 2), "value") == 0);
+  if (++*calls == 301) blocked_leaf(L);
+  lua_pushinteger(L, 1);
+  return 1;
+}
+
+static int rebind_global(lua_State *L) {
+  if (luaL_checkinteger(L, 1) == 301) blocked_leaf(L);
+  lua_pushinteger(L, 1);
+  return 1;
+}
+
+static void replace_loop_binding(struct fixture *f, const char *name) {
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->native_entered)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(lua_getglobal(f->main, "bindings") == LUA_TTABLE);
+  lua_pushcfunction(f->main, replacement_binding);
+  lua_setfield(f->main, -2, name);
+  lua_pop(f->main, 1);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
 static void native_loop_rebind(struct fixture *f) {
   init(f, 1);
   lua_pushcfunction(f->main, change_guard);
@@ -3099,6 +3133,34 @@ static void native_loop_rebind(struct fixture *f) {
          "for i=1,200 do sum=sum+guard(step(i)) end; "
          "return sum", 0);
   require(collect(f, 0, LUA_OK) == 70100);
+
+  /* Both replacements retain the light C function tag. A cached binding
+   * must stop matching before the next read, even in the same iteration. */
+  unsigned *calls = lua_newuserdatauv(f->main, sizeof(*calls), 0);
+  *calls = 0;
+  lua_createtable(f->main, 0, 4);
+  lua_pushcfunction(f->main, rebind_index);
+  lua_setfield(f->main, -2, "__index");
+  lua_pushvalue(f->main, -1);
+  lua_setglobal(f->main, "bindings");
+  require(lua_setmetatable(f->main, -2));
+  lua_setglobal(f->main, "target");
+  submit(f, 1,
+         "local u=target; local sum=0; "
+         "for i=1,250 do sum=sum+u.value+u.value end; return sum", 0);
+  replace_loop_binding(f, "__index");
+  require(collect(f, 1, LUA_OK) == 301 + 199 * 10);
+  f->native_entered = f->native_release = 0;
+  lua_createtable(f->main, 0, 4);
+  lua_pushcfunction(f->main, rebind_global);
+  lua_setfield(f->main, -2, "step");
+  lua_setglobal(f->main, "bindings");
+  submit(f, 2,
+         "local _ENV=bindings; local function run() "
+         "local sum=0; for i=1,500 do sum=sum+step(i) end; return sum end; "
+         "return run()", 0);
+  replace_loop_binding(f, "step");
+  require(collect(f, 2, LUA_OK) == 301 + 199 * 10);
   finish(f);
 }
 

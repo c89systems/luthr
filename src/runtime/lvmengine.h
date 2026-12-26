@@ -381,27 +381,15 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #if !defined(HARDSTACKTESTS)
    runloop:
 #endif
-    {
-      LuaLoopFrame frame = { .thread = L, .call = ci, .base = base,
-                             .closure = cl, .entry = ip,
-                             .bounded = (site->flags & LUA_LOOP_BOUNDED) != 0,
-                             .stack_only = (site->flags & LUA_LOOP_STACK_ONLY) != 0 };
-      ++L->poll_remaining;  /* native code charges the already fetched word */
-#if LUA_ARM_JIT
-      /* Pair publication with instruction synchronization on this CPU. */
-      __asm__ volatile ("isb" ::: "memory");
-#endif
-      resume = native(&frame);
+    resume = runnativeloop(L, ci, ip, native, site->flags);
 #if !defined(HARDSTACKTESTS)
-      if (frame.detached != NULL) luaD_finishloopstack(&frame, resume);
-      if (l_unlikely(frame.call != ci)) {
-        if (L->status == LUA_YIELD) vmsuspend;
-        ci = frame.call;
-        goto startfunc;
-      }
-#endif
-      base = frame.base;
+    if (l_unlikely(L->ci != ci)) {
+      if (L->status == LUA_YIELD) vmsuspend;
+      ci = L->ci;
+      goto startfunc;
     }
+#endif
+    updatebase(ci);
     updatetrap(ci);
     if (resume == 0 && L->poll_remaining > 1 && !trap && !gethookmask(L)) {
       --L->poll_remaining;

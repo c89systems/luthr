@@ -479,9 +479,12 @@ fixed call path when the loop needs only a stack claim and the
 bytecode passes a fixed list of zero to two arguments and requests
 one result. Loops that borrow table storage keep a single result
 handler across call sites.
-Both table and userdata `__index` calls resume with a shared storage
-ticket because the following instructions can read table layouts.
-The return path skips the stack-only ownership check for these calls.
+Table `__index` calls resume with a shared storage ticket. In bounded
+loops where only field and captured-name reads can touch table storage,
+ordinary C calls and userdata `__index` calls can resume under the
+carrier's stack claim. Before reading a table image, the carrier upgrades
+that claim in place. If storage admission is closed, the loop exits at
+the pending instruction without repeating a completed callback.
 A userdata lookup passes exactly two arguments, the receiver and key.
 On direct return the carrier clears those two observations without
 checking for more. A nested call clears its own observations, including
@@ -1230,15 +1233,19 @@ while parked. It rechecks the key and the current binding on each
 attempt. After four retries, or when the coroutine still holds its
 parent's stack, the ordered object scopes handle the lookup.
 
-Between native calls a detached loop keeps separate bucket hints for
-a light C function in a captured table and a userdata `__index` method.
-Each method lookup checks the current metatable and its version.
-Each captured lookup reloads the capture,
-checks the key and reads the current function together with its call
-kind (ordinary C, managed C or a built-in leaf operation). The loop
-validates the table layout and any overriding compact cell before using
-the result under storage admission. No slot address or function pointer
-survives the call. A published C frame also records its depth and minimum
+A detached loop keeps separate bucket hints for a light C function in
+a captured table and a userdata `__index` method. For a shared flat table
+with unsplit values, a guarded loop can also remember the function and
+its call kind. Each lookup reloads the capture and checks the key, or
+reloads the userdata metatable and checks its version. Reuse requires
+the same table, weak cache epoch, table layout and writer revision.
+Replacing a light C function in place advances the writer revision even
+when its tag stays the same. Collection invalidates weak identities.
+The cache retains no pointer into the table's storage. A changed binding
+returns the loop to fresh reads under storage admission, including checks
+for overriding compact cells.
+
+A published C frame also records its depth and minimum
 stack reserve. While that observation is valid, a matching `lua_settop`
 can return immediately. For a positive index above the top and within
 that reserve, `lua_type` can report `LUA_TNONE` without claiming the stack.

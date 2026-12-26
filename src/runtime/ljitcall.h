@@ -265,19 +265,28 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
 }
 
 /* An opaque call may replace the environment, resize it or redefine the
-** field. Carry only a speculative bucket number across the call. */
+** field. Validate the live capture before using any cached binding. */
 l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
                              const TValue *key) {
   TValue table;
   if (!readcapture(frame->thread, frame->closure, &table, index)) return 0;
-  if (frame->detached != NULL && ttistable(&table)) {
+  if ((frame->detached || frame->access == LUA_LOOP_GUARDED) && ttistable(&table)) {
+    Table *t = hvalue(&table);
+    const LuaPointerRead *cache = &frame->capture;
     TValue function;
-    if (luaH_readcallfield(hvalue(&table), tsvalue(key), &frame->capture_hint,
-                           &function, 0)) {
+    if (cache->key == cast(uintptr_t, tsvalue(key)) &&
+        luaH_callcurrent(G(frame->thread), cache, t)) {
+      setobj(frame->thread, dst, &cache->value);
+      return 1;
+    }
+    if (luaD_loopbinding(frame, t, tsvalue(key), &function, 0)) {
       setobj(frame->thread, dst, &function);
       return 1;
     }
+    if (frame->access == LUA_LOOP_GUARDED) return 0;  /* upgrade failed */
   }
+  else if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame))
+    return 0;
   return getfield(frame->thread, dst, &table, key);
 }
 

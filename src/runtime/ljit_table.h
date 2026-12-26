@@ -65,6 +65,7 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   Instruction ret;
   Table *table, *mt;
   if (!ttistable(receiver)) return 0;
+  if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame)) return 0;
   table = hvalue(receiver);
   owner = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
   if (luaC_tracing(L)) return getfield(L, dst, receiver, key);
