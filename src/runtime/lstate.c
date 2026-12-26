@@ -337,19 +337,24 @@ static void resetCI (lua_State *L) {
 l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
                             StkId embedded) {
   int i;
-  int size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
-                                            : luaD_initialstack(L, entries);
+  int size;
   /* initialize stack array */
-  L1->stack.p = embedded != NULL ? embedded :
-    cast(StkId, luaM_allocstack(L, (size + EXTRA_STACK) * sizeof(StackValue), 1));
-  if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
-  L1->tbclist.p = L1->stack.p;
-  if (embedded == NULL) {
+  if (embedded != NULL) {
+    size = HOST_STACK_SIZE;
+    L1->stack.p = embedded;
+  }
+  else {
+    size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
+                                          : luaD_initialstack(L, entries);
+    L1->stack.p = cast(StkId, luaM_allocstack(L,
+      (size + EXTRA_STACK) * sizeof(StackValue), 1));
+    if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
     for (i = 0; i < size + EXTRA_STACK; i++)
       setnilvalue2s(L1->stack.p + i);
+    if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
   }
+  L1->tbclist.p = L1->stack.p;
   L1->stack_last.p = L1->stack.p + size;
-  if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
   /* initialize first ci */
   resetCI(L1);
   L1->top.p = L1->stack.p + 1;  /* +1 for 'function' entry */

@@ -601,14 +601,22 @@ typedef struct LX {
   lua_State l;
 } LX;
 
+/* Match the collector's trim target for an idle base frame. stackinuse
+** counts the function slot and one slot beyond the frame limit. */
+#define HOST_STACK_SIZE (2 * (1 + LUA_MINSTACK + 1))
+
 typedef struct LuaHostThread {
   LX body;
-  StackValue stack[BASIC_STACK_SIZE + EXTRA_STACK];
+  StackValue stack[HOST_STACK_SIZE + EXTRA_STACK];
 } LuaHostThread;
 
+l_sinline StkId luaE_hoststack (lua_State *L) {
+  lua_assert(L->inline_stack);
+  return cast(LuaHostThread *, cast_charp(L) - offsetof(LX, l))->stack;
+}
+
 l_sinline int luaE_inlinestack (lua_State *L, StkId stack) {
-  return L->inline_stack &&
-    stack == cast(LuaHostThread *, cast_charp(L) - offsetof(LX, l))->stack;
+  return L->inline_stack && stack == luaE_hoststack(L);
 }
 
 

@@ -475,8 +475,16 @@ static int resizestack (lua_State *L, lua_State *owner, int newsize,
 #if !defined(HARDSTACKTESTS)
   if (newsize == stacksize(L)) return 1;
 #endif
-  newstack = cast(StkId, luaM_allocstack(owner,
-    (cast_sizet(newsize) + EXTRA_STACK) * sizeof(StackValue), raiseerror));
+  /* Reset and idle trimming can reuse the storage that remains part of
+  ** the host thread even after the value stack has grown out of it. */
+  if (L->inline_stack && newsize <= HOST_STACK_SIZE) {
+    newstack = luaE_hoststack(L);
+    if (L->stack.p == newstack) return 1;
+    newsize = HOST_STACK_SIZE;
+  }
+  else
+    newstack = cast(StkId, luaM_allocstack(owner,
+      (cast_sizet(newsize) + EXTRA_STACK) * sizeof(StackValue), raiseerror));
   if (l_unlikely(newstack == NULL)) {
     if (raiseerror) luaM_error(L);
     return 0;

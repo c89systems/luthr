@@ -46,6 +46,14 @@ separately borrow the VM's [host allocation cache](#allocation-and-garbage-colle
 for objects it creates. Each call creates a distinct Lua thread, even
 when the allocator reuses storage from a collected thread.
 
+The embedded value stack holds twice the space counted as live for an
+idle base frame, matching the collector's trim target. A larger call can
+move the stack into a separate allocation. When `lua_closethread` resets
+the coroutine or the collector trims it back to this size, the runtime
+reuses the embedded storage. It preserves live values, including an error
+object returned by close, and retargets the frame pointers before releasing
+the separate allocation.
+
 The bounded constructor requires the main stack to be on a publisher
 list and its current page to have a free block. It checks GC pressure
 before taking the block. If the check or reservation fails,

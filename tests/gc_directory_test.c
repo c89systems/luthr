@@ -484,7 +484,7 @@ static void startup_strings(void) {
 static void trim_idle_stacks(lua_State *L, int generational) {
   lua_State *large, *moved, *frames, *packed;
   size_t frame_capacity;
-  int packed_size;
+  int packed_size, initial_size;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
   lua_createtable(L, 128, 0);
@@ -506,12 +506,13 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   lua_unlock(moved);
 
   frames = lua_newthread(L);
+  initial_size = stacksize(frames);
   lua_lock(frames);
   for (int i = 0; i < 5; i++)
     require(luaE_extendCI(frames, 1) != NULL);
   lua_unlock(frames);
   frame_capacity = frames->call_bytes;
-  require(frame_capacity > 0 && stacksize(frames) == BASIC_STACK_SIZE);
+  require(frame_capacity > 0 && stacksize(frames) == initial_size);
 
   packed = lua_newthread(L);
   require(lua_checkstack(packed, 80));
@@ -527,11 +528,23 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   require(stacksize(moved) == 1024);
   require(trim_calls == 2);
   require(stacksize(large) < 1024 && lua_tointeger(large, -1) == 42);
+  if (large->inline_stack)
+    require(luaE_inlinestack(large, large->stack.p));
   require(frames->call_bytes < frame_capacity &&
-          stacksize(frames) == BASIC_STACK_SIZE);
+          stacksize(frames) == initial_size);
   require(stacksize(packed) == packed_size && lua_tointeger(packed, -1) == 80);
   require(lua_gc(L, LUA_GCCOLLECT) == 0);
   require(stacksize(moved) < 1024 && lua_tointeger(moved, -1) == 73);
+  for (int i = 0; i < 2; ++i) {
+    require(lua_closethread(packed, NULL) == LUA_OK);
+    require(lua_gettop(packed) == 0);
+    if (packed->inline_stack)
+      require(luaE_inlinestack(packed, packed->stack.p));
+    require(lua_checkstack(packed, 80));
+    for (int j = 1; j <= 80; ++j)
+      lua_pushinteger(packed, j);
+    require(lua_tointeger(packed, 80) == 80);
+  }
   lua_close(L);
 }
 

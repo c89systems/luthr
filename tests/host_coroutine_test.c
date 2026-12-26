@@ -2515,12 +2515,16 @@ static void check_host_lifetime(lua_State *L) {
   require(*(int *)lua_touserdata(co, -1) == 37);
   lua_settop(co, 0);
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 3);
+  require(lua_checkstack(co, 512));
   require(luaL_loadstring(co, "error(payload(),0)") == LUA_OK);
   require(lua_resume(co, NULL, 0, &n) == LUA_ERRRUN);
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 3);
   require(lua_type(co, -1) == LUA_TUSERDATA);
   require(*(int *)lua_touserdata(co, -1) == 37);
   require(lua_closethread(co, NULL) == LUA_ERRRUN);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 3);
+  require(lua_gettop(co) == 1 && lua_type(co, 1) == LUA_TUSERDATA);
+  require(*(int *)lua_touserdata(co, 1) == 37);
   lua_settop(co, 0);
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 4);
   require(lua_gc(L, LUA_GCSTOP) == 0);
