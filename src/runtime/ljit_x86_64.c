@@ -1378,6 +1378,7 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
         uintptr_t publish;
+        unsigned char *done = NULL;
         if (e.scan && (b != 2 || c != 1)) {
           exitif(&e, 0);
           continue;
@@ -1387,6 +1388,19 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           loopassert(&e, a);
           charge(&e);
           continue;
+        }
+        /* An open list with one live argument can use the fixed assertion.
+        ** A miss enters the normal CALL with the producer already complete. */
+        if (b == 0 && c == 1) {
+          unsigned first = e.nexits;
+          argument(&e, 0, a + 2);
+          emit(&e, 0x49, 0x39, 0x86);  /* cmp [r14 + top], rax */
+          word(&e, offsetof(lua_State, top.p));
+          exitif(&e, NOT_EQUAL);
+          loopassert(&e, a);
+          charge(&e);
+          done = branch(&e, 0);
+          linkexits(&e, first);
         }
         publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
         forgettableborrows(&e);
@@ -1399,6 +1413,7 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         loadbase(&e);
         opcodepc(&e, pc + 1);
         exitif(&e, NEGATIVE);
+        if (done) linkbranch(&e, done, e.next);
         continue;
       }
 #endif

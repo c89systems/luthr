@@ -1037,9 +1037,13 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
         estimate += site->flags == LUA_LOOP_READ ? 320 : 176;
         break;
       case OP_GETUPVAL: estimate += 176; break;
-#if LUA_ARM_JIT
-      case OP_CALL: estimate += 192; break;  /* call and resume guards */
-#endif
+      case OP_CALL: {
+        Instruction ins = p->code[start + i];
+        if (GETARG_B(ins) == 0 && GETARG_C(ins) == 1)
+          estimate += 256;  /* guarded assertion and ordinary call */
+        else estimate += LUA_ARM_JIT ? 192 : 112;
+        break;
+      }
       default: estimate += 112; break;
     }
   }

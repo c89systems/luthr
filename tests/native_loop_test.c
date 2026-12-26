@@ -2778,12 +2778,22 @@ static int replacement_check(lua_State *L) {
   return 0;
 }
 
+static int check_open_arguments(lua_State *L) {
+  int iteration = 402 + (int)replacement_calls++;
+  int count = iteration % 4;
+  require(lua_gettop(L) == count);
+  for (int i = 1; i <= count; ++i)
+    require(luaL_checkinteger(L, i) == iteration + i);
+  return 0;
+}
+
 static int produce_check_value(lua_State *L) {
   int iteration = (int)luaL_checkinteger(L, 1);
+  int mode = (int)luaL_checkinteger(L, 2);
   ++result_calls;
   require(result_calls == (unsigned)iteration);
   if (iteration == 401) {
-    switch (luaL_checkinteger(L, 2)) {
+    switch (mode) {
       case 0: return 0;
       case 1:
         lua_pushboolean(L, 0);
@@ -2798,7 +2808,21 @@ static int produce_check_value(lua_State *L) {
         break;
       case 4:
         return lua_yieldk(L, 0, iteration, resume_loop_result);
+      case 5:
+        require(lua_checkstack(L, 1024));
+        lua_pushcfunction(L, check_open_arguments);
+        lua_setglobal(L, "check");
+        break;
+      case 6:
+        lua_sethook(L, count_field_instructions, LUA_MASKCOUNT, 1);
+        break;
     }
+  }
+  if (mode == 5 && iteration > 401) {
+    int count = iteration % 4;
+    for (int i = 1; i <= count; ++i)
+      lua_pushinteger(L, iteration + i);
+    return count;
   }
   lua_pushinteger(L, iteration);
   return 1;
@@ -2810,7 +2834,7 @@ static void check_discarded_results(lua_State *L) {
                            "for i=1,600 do check(produce(i,mode)) end end") == LUA_OK);
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
-  for (int mode = 0; mode <= 4; ++mode) {
+  for (int mode = 0; mode <= 6; ++mode) {
     int results, status;
     lua_State *child = lua_newthread(L);
     lua_getglobal(L, "assert");
@@ -2819,7 +2843,7 @@ static void check_discarded_results(lua_State *L) {
     lua_xmove(L, child, 1);
     lua_pushcfunction(child, produce_check_value);
     lua_pushinteger(child, mode);
-    result_calls = replacement_calls = 0;
+    field_ticks = result_calls = replacement_calls = 0;
     status = lua_resume(child, L, 2, &results);
     if (mode == 4) {
       require(status == LUA_YIELD && results == 0 && result_calls == 401);
@@ -2835,7 +2859,11 @@ static void check_discarded_results(lua_State *L) {
       require(status == LUA_OK && results == 0 && result_calls == 600);
     }
     /* The callee for iteration 401 was loaded before the replacement. */
-    require(replacement_calls == (mode == 3 ? 199u : 0u));
+    require(replacement_calls == (mode == 3 || mode == 5 ? 199u : 0u));
+    if (mode == 6) {
+      require(field_ticks != 0);
+      lua_sethook(child, NULL, 0, 0);
+    }
     require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
     lua_pop(L, 1);
   }

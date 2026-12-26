@@ -648,6 +648,38 @@ static void resumeafter (Emitter *e, unsigned next, unsigned words) {
   reloadframe(e);
 }
 
+/* Check the live top before reading an open argument. Entry and resume
+** already check captures and hooks. Recheck admission after the producer,
+** then commit the top and budget together or take the regular call. */
+static void openassert (Emitter *e, unsigned a, unsigned next) {
+  unsigned guards = e->nbranches;
+  addoffset(e, 1, BASE, slot(a));
+  addoffset(e, 1, 1, slot(2));
+#if defined(__aarch64__)
+  memory(e, 0xf9400000, 0, THREAD, offsetof(lua_State, top.p), 8);
+  comparex(e, 0, 1);
+#else
+  memory(e, 0xe5900000, 0, THREAD, offsetof(lua_State, top.p));
+  emit(e, 0xe1500001);  /* cmp r0,r1 */
+#endif
+  branch(e, NE, EXIT_LABEL);
+  guardassert(e, a);
+  framearg(e);
+  readcall(e, cast(uintptr_t, nativecallready));
+  addoffset(e, 0, BASE, slot(a));
+#if defined(__aarch64__)
+  memory(e, 0xf9000000, 0, THREAD, offsetof(lua_State, top.p), 8);
+#else
+  memory(e, 0xe5800000, 0, THREAD, offsetof(lua_State, top.p));
+#endif
+  charge(e);
+  while (e->nbranches > guards) {
+    unsigned at = e->branches[--e->nbranches].position;
+    if (!linkbranch(e, at, e->count + 1)) e->failed = 1;
+  }
+  branch(e, ALWAYS, next);
+}
+
 static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
                     BorrowPlan plan) {
   unsigned array = 0, binding = 0;
@@ -781,6 +813,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
           guardassert(e, a);
           break;
         }
+        if (b == 0 && c == 1) openassert(e, a, pc + 1);
         budget(e, 1);
         framearg(e);
         addoffset(e, 1, BASE, slot(a));
