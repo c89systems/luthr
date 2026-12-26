@@ -51,6 +51,28 @@ static void controller(lua_State *L) {
   luaP_begin(g);
   require(luaP_debt(g) == 7 * 16 * LUA_GC_ASSIST_BYTES);
   require(g->pacer.start == bytes && g->pacer.goal == bytes + 7 * 512 * 1024);
+  /* The prior cohort only limits overshoot when garbage outnumbered
+   * survivors. Check both sides of the live-heap floor and the cap. */
+  for (int slots = 1; slots <= 3; slots += 2) {
+    const l_mem unit = LUA_GC_ASSIST_BYTES;
+    for (l_mem live = unit; live <= 32 * unit; live *= 2) {
+      for (int extra = 0; extra <= 1; extra++) {
+        l_mem margin = 16 * unit;
+        g->GCcyclelive = live;
+        g->pacer.start = 2 * live + extra;
+        g->pacer.goal = live + 16 * unit;
+        g->pacer.parallelism = slots;
+        luaP_idle(g);
+        require(g->pacer.hard == live + (slots > 1 ? 18 : 32) * unit);
+        luaP_begin(g);
+        if (slots > 1 && extra && live < margin)
+          margin = live > 4 * unit ? live : 4 * unit;
+        require(g->pacer.hard == live + 16 * unit + margin);
+        require(g->pacer.goal == live + 16 * unit && g->pacer.start == bytes);
+      }
+    }
+  }
+  g->GCcyclelive = bytes;
   /* A later single-owner cycle need not retain a former parallel window. */
   g->pacer.goal = bytes;
   luaP_idle(g);

@@ -1257,9 +1257,13 @@ covers at least eight 64 KiB batches per additional mutator. Until the
 next trace has settled all outstanding allocation batches, the hard limit
 allows one eighth of the growth allowance beyond the heap goal. This
 limits how much new allocation can inflate the next live estimate while
-one worker is late to acknowledge the trace. Once the collector records
-the starting heap size, it restores the full growth allowance beyond the
-goal for marking and sweeping. The trigger and soft goal stay the same.
+one worker is late to acknowledge the trace. Once the trace starts,
+marking and sweeping normally get the full growth allowance beyond the
+goal. If the last sweep reclaimed more than half its starting bytes,
+the VM caps this extra margin at the larger of one live heap and a
+quarter of the growth allowance. This keeps short-lived allocations
+from filling a second parallel window while tracing falls behind.
+The trigger and soft goal stay the same.
 
 With one active mutator, the default growth allowance covers at least
 two assist batches. The VM's page budget limits the batch size. A shorter

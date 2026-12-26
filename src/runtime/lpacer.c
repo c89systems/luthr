@@ -17,9 +17,18 @@ static void deadline (global_State *g, int startup) {
   l_mem growth = p->goal > g->GCcyclelive ? p->goal - g->GCcyclelive : 0;
   /* Until the last mutator acknowledges the trace, new black allocations
   ** count towards the next live base. Reserve one of the parallel window's
-  ** eight batches for startup overshoot. Restore the full margin when the
-  ** snapshot is fixed, before charging any marking or sweeping work. */
+  ** eight batches for startup overshoot. */
   if (startup && p->parallelism > 1) growth /= 8;
+  else if (!startup && p->start - g->GCcyclelive > g->GCcyclelive &&
+           __atomic_load_n(&p->hard, __ATOMIC_RELAXED) < add(p->goal, growth)) {
+    /* A shortened startup deadline identifies a parallel window. If the
+    ** last sweep reclaimed more than it kept, avoid accumulating a second
+    ** window of garbage behind a late marker. Allow two batches per extra
+    ** mutator or one live heap, without exceeding the ordinary margin. */
+    l_mem margin = growth / 4;
+    if (margin < g->GCcyclelive) margin = g->GCcyclelive;
+    if (margin < growth) growth = margin;
+  }
   __atomic_store_n(&p->hard, add(p->goal, growth), __ATOMIC_RELAXED);
 }
 
@@ -122,10 +131,9 @@ void luaP_init (global_State *g) {
 
 void luaP_begin (global_State *g) {
   LuaGCPacer *p = &g->pacer;
-  p->start = getgcbytes(g);
-  /* A growing live graph can consume the following cycle's allowance. The
-  ** soft goal paces ordinary work; only this hard guard drains an overdue job. */
+  /* Set the completion deadline while the last cohort is still available. */
   deadline(g, 0);
+  p->start = getgcbytes(g);
   p->expected = cast(lu_mem, add(p->start, p->start));
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;
