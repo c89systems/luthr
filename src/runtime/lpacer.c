@@ -12,9 +12,14 @@ static l_mem add (l_mem a, l_mem b) {
   return b > MAX_LMEM - a ? MAX_LMEM : a + b;
 }
 
-static void deadline (global_State *g) {
+static void deadline (global_State *g, int startup) {
   LuaGCPacer *p = &g->pacer;
   l_mem growth = p->goal > g->GCcyclelive ? p->goal - g->GCcyclelive : 0;
+  /* Until the last mutator acknowledges the trace, new black allocations
+  ** count towards the next live base. Reserve one of the parallel window's
+  ** eight batches for startup overshoot. Restore the full margin when the
+  ** snapshot is fixed, before charging any marking or sweeping work. */
+  if (startup && p->parallelism > 1) growth /= 8;
   __atomic_store_n(&p->hard, add(p->goal, growth), __ATOMIC_RELAXED);
 }
 
@@ -97,7 +102,7 @@ void luaP_idle (global_State *g) {
   if (headroom < minimum) headroom = minimum;
   if (headroom > maximum) headroom = maximum;
   l_mem trigger = p->goal - headroom;
-  deadline(g);
+  deadline(g, 1);
   __atomic_store_n(&g->GCstep, trigger > bytes ? trigger : bytes,
                    __ATOMIC_RELAXED);
   p->parallelism = 0;  /* the next completed cycle observes its own demand */
@@ -120,7 +125,7 @@ void luaP_begin (global_State *g) {
   p->start = getgcbytes(g);
   /* A growing live graph can consume the following cycle's allowance. The
   ** soft goal paces ordinary work; only this hard guard drains an overdue job. */
-  deadline(g);
+  deadline(g, 0);
   p->expected = cast(lu_mem, add(p->start, p->start));
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;

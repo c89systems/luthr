@@ -45,17 +45,23 @@ static void controller(lua_State *L) {
   luaP_idle(g);
   require(g->pacer.goal == bytes + 7 * 512 * 1024);
   require(g->pacer.parallelism == 0);
+  /* Before every participant has joined, allow one extra batch per
+   * additional mutator. Once the snapshot is fixed, restore the margin. */
+  require(luaP_debt(g) == 7 * 9 * LUA_GC_ASSIST_BYTES);
+  luaP_begin(g);
+  require(luaP_debt(g) == 7 * 16 * LUA_GC_ASSIST_BYTES);
+  require(g->pacer.start == bytes && g->pacer.goal == bytes + 7 * 512 * 1024);
   /* A later single-owner cycle need not retain a former parallel window. */
   g->pacer.goal = bytes;
   luaP_idle(g);
-  require(g->GCstep == bytes && luaE_getdebt(g) == 0);
+  require(g->GCstep == bytes && luaE_getdebt(g) == 0 && luaP_debt(g) == 0);
   g->pacer.goal = 0;
   {
     lu_byte pause = g->gcparams[LUA_GCPPAUSE];
     g->gcparams[LUA_GCPPAUSE] = 0;
     g->pacer.parallelism = 8;
     luaP_idle(g);
-    require(g->pacer.goal == 0);
+    require(g->pacer.goal == 0 && g->pacer.hard == 0);
     g->gcparams[LUA_GCPPAUSE] = pause;
   }
   luaP_idle(g);

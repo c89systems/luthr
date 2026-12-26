@@ -1224,6 +1224,15 @@ checks for pending requests. It can return early if work is unavailable.
 A step size or multiplier below its default disables this minimum.
 Explicit steps and minor collections keep their own budgets.
 
+After a cycle with multiple active mutators, the growth allowance normally
+covers at least eight 64 KiB batches per additional mutator. Until the
+next trace has settled all outstanding allocation batches, the hard limit
+allows one eighth of the growth allowance beyond the heap goal. This
+limits how much new allocation can inflate the next live estimate while
+one worker is late to acknowledge the trace. Once the collector records
+the starting heap size, it restores the full growth allowance beyond the
+goal for marking and sweeping. The trigger and soft goal stay the same.
+
 With one active mutator, the default growth allowance covers at least
 two assist batches. The VM's page budget limits the batch size. A shorter
 explicit collection interval disables this minimum. When the last sweep
