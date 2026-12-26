@@ -4928,12 +4928,22 @@ static int nursery_roundtrip(lua_State *L) {
   require(lua_getfield(L, 2, "payload") == LUA_TSTRING);
   bytes = lua_tolstring(L, -1, &length);
   require(bytes != NULL && length == 168);
+  /* The task reserves a shared page slot until collection seals its heap. */
+  char *data = lua_newuserdatauv(L, 32, 0);
+  LuaAllocBlock *block = (LuaAllocBlock *)(data - udatamemoffset(0)) - 1;
+  require(luaMP_page(block) != NULL && !luaMP_taskprivate(luaMP_page(block)));
+  require(!(luaMP_header(block) & LUA_BLOCK_COLLECTABLE));
+  data[0] = 37;
+  data[31] = 42;
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->native_entered = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   while (!f->native_release)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(luaMP_header(block) & LUA_BLOCK_COLLECTABLE);
+  require(lua_touserdata(L, -1) == data && data[0] == 37 && data[31] == 42);
+  lua_pop(L, 1);
   require(memcmp(bytes + length - 14, "private record", 14) == 0);
   lua_pushvalue(L, -1);
   lua_xmove(L, f->main, 1);

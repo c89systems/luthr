@@ -2600,6 +2600,7 @@ static void check_host_table_steps(lua_State *L) {
     int status = lua_resume(co, NULL, 0, &n);
     require(status == (i == 0 ? LUA_OK : LUA_ERRRUN));
     require(lua_gc(L, LUA_GCCOLLECT) == 0);
+    require(lua_checkstack(co, 3));
     require(lua_rawgeti(co, -1, 1) == LUA_TTABLE);
     require(lua_topointer(co, -1) == root);
     require(lua_rawgeti(co, -1, 1) == LUA_TTABLE);
