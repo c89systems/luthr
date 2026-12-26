@@ -138,12 +138,12 @@ struct lua_longjmp;  /* defined in ldo.c */
 
 
 /*
-** Size of cache for strings in the API. 'N' is the number of
-** sets (better be a prime) and "M" is the size of each set.
-** (M == 1 makes a direct cache.)
+** API string cache. The address hash uses the high bits of a mixed
+** product, so aligned input buffers can use all N sets even with a
+** power of two. Keep two candidates per set for changing buffers.
 */
 #if !defined(STRCACHE_N)
-#define STRCACHE_N              53
+#define STRCACHE_N              32
 #define STRCACHE_M              2
 #endif
 

@@ -1071,9 +1071,12 @@ executes Lua bytecode.
 
 ### Interned strings
 
-The weak native string cache selects a row by multiplying the low
-32 bits of the buffer address by a golden ratio constant, then scaling
-the 32-bit result to the row count. The address only guides the search.
+The weak native string cache defaults to 32 rows of two entries each.
+For C strings, the cache multiplies the low 32 bits of the buffer address
+by a golden ratio constant and scales the 32-bit result to the row count.
+This uses the high bits of the product even for aligned buffers.
+For short strings with an explicit length, the cache selects a row from
+the length and sampled bytes. Both paths verify the full contents.
 When a short C string first fills an empty row, the cache remembers it
 as a candidate for other empty rows. A reader checks the cache epoch
 and compares C strings through the terminating zero. Only a miss needs

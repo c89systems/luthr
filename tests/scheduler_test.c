@@ -2522,6 +2522,21 @@ static void check_cached_strings(lua_State *L) {
   lua_pushlstring(L, "a\0b", 3);
   require(strcmp(lua_pushstring(L, "a\0b"), "a") == 0);
   require(lua_rawlen(L, -1) == 1 && lua_rawlen(L, -2) == 3);
+  /* Case changes in the sampled bytes collide in the default cache.
+   * Exercise replacement and comparison past an embedded zero. */
+  const unsigned cases[] = {0, 1, 0, 2, 3, 2, 1, 0};
+  for (size_t j = 0; j < sizeof(cases) / sizeof(cases[0]); ++j) {
+    unsigned i = cases[j];
+    char key[] = "a\0bc";
+    if (i & 1)
+      key[2] = 'B';
+    if (i & 2)
+      key[3] = 'C';
+    const char *value = lua_pushlstring(L, key, sizeof(key) - 1);
+    require(lua_rawlen(L, -1) == sizeof(key) - 1);
+    require(memcmp(value, key, sizeof(key) - 1) == 0);
+    lua_pop(L, 1);
+  }
   require(lua_pushstring(L, NULL) == NULL && lua_isnil(L, -1));
   lua_pop(L, 3);
   require(lua_gettop(L) == top);
