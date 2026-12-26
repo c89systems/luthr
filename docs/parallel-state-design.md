@@ -491,9 +491,13 @@ handler across call sites.
 Table `__index` calls resume with a shared storage ticket. In bounded
 loops where only field and captured-name reads can touch table storage,
 ordinary C calls and userdata `__index` calls can resume under the
-carrier's stack claim. Before reading a table image, the carrier upgrades
-that claim in place. If storage admission is closed, the loop exits at
-the pending instruction without repeating a completed callback.
+carrier's stack claim. Outside tracing, a field read can use that claim
+when the calling stack owns the table, its layout is stable and its hash
+is inside the table allocation. The loop checks the current node address
+on each read and copies only present values. A miss, a shared table or
+separate storage requires a storage ticket. The carrier upgrades its claim
+in place. If storage admission is closed, the loop exits at the pending
+instruction without repeating a completed callback.
 A userdata lookup passes exactly two arguments, the receiver and key.
 On direct return the carrier clears those two observations without
 checking for more. A nested call clears its own observations, including

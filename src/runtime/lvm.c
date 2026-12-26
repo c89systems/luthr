@@ -1731,8 +1731,8 @@ static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
                          .access = LUA_LOOP_STORAGE };
   if (flags & LUA_LOOP_STACK_ONLY) frame.access = LUA_LOOP_REGISTERS;
 #if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS)
-  /* In these bodies only GETFIELD and GETTABUP can need a table
-  ** image. Both can acquire it on a miss before touching any node. */
+  /* Only GETFIELD and GETTABUP can need separate table storage.
+  ** Both can acquire it on a miss before borrowing that storage. */
   else if ((flags & ~LUA_LOOP_NATIVE_CALLS) == LUA_LOOP_BOUNDED) {
     bindings = (LuaLoopBindings){0};
     frame.bindings = &bindings;

@@ -8,7 +8,7 @@
 enum LuaLoopAccess {
   LUA_LOOP_STORAGE,    /* the next instruction can read table storage */
   LUA_LOOP_REGISTERS,  /* the verifier excluded all table accesses */
-  LUA_LOOP_GUARDED     /* upgrade before reading a table image */
+  LUA_LOOP_GUARDED     /* upgrade before borrowing separate table storage */
 };
 
 typedef struct LuaLoopBindings {

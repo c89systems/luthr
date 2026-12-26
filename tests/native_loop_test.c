@@ -1976,6 +1976,33 @@ static int resize_field_metatable(lua_State *L) {
   return 1;
 }
 
+static int changing_native_row(lua_State *L) {
+  int i = (int)luaL_checkinteger(L, 1);
+  require(i == (int)++field_calls);
+  lua_createtable(L, 0, 2);
+  lua_pushinteger(L, i);
+  lua_setfield(L, -2, "amount");
+  if (i == 210) {
+    /* Move the fields out of the original inline hash. */
+    for (int j = 0; j < 40; ++j) {
+      lua_pushfstring(L, "item%d", j);
+      lua_pushinteger(L, j);
+      lua_rawset(L, -3);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+  } else if (i == 430) {
+    lua_pushnil(L);
+    lua_setfield(L, -2, "amount");
+    lua_createtable(L, 0, 1);
+    lua_createtable(L, 0, 1);
+    lua_pushinteger(L, i + 1);
+    lua_setfield(L, -2, "amount");
+    lua_setfield(L, -2, "__index");
+    require(lua_setmetatable(L, -2));
+  }
+  return 1;
+}
+
 static void check_native_fields(lua_State *L) {
   const LClosure *closure;
   lua_State *child;
@@ -2060,6 +2087,22 @@ static void check_native_fields(lua_State *L) {
   require(lua_setmetatable(L, -2));
   require(lua_pcall(L, 1, 1, 0) == LUA_OK);
   require(lua_tointeger(L, -1) == 2100 && field_calls == 700);
+
+  /* The field result can overwrite the receiver. Neither a layout
+     change nor an __index miss may repeat the producer. */
+  field_calls = 0;
+  require(luaL_dostring(L, "return function(make) "
+                           "local sum = 0; for i = 1, 700 do "
+                           "sum = sum + make(i).amount end; return sum "
+                           "end") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure && closure->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  lua_pushcfunction(L, changing_native_row);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+  require(field_calls == 700 && lua_tointeger(L, -1) == 700 * 701 / 2 + 1);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 2);
 
   field_calls = 0;
   require(luaL_dostring(L, "return function(row) "

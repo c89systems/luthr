@@ -264,6 +264,26 @@ static LUA_CAPTURE_INLINE int readcapturedfield (lua_State *L, LClosure *closure
          getfield(L, result, &receiver, &closure->p->k[GETARG_C(ins)]);
 }
 
+/* A private table and its inline hash have the same lifetime. A stack
+** claim protects both. Check the current node address on every access
+** because a previous call may have resized or shared the table. */
+l_sinline int readinlinehash (lua_State *L, Table *table, TString *name,
+                               TValue *dst) {
+  Node *nodes;
+  const TValue *slot;
+  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+      (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
+      luaC_tracing(L)) return 0;
+  nodes = table->node;
+  if (cast(uintptr_t, nodes) - cast(uintptr_t, table + 1) >= luaH_inlinebytes(table))
+    return 0;
+  lua_assert(!luaH_recordshape(nodes) && !luaH_hashdir(nodes));
+  slot = luaH_shortslot(luaH_shortposition(nodes, name), name);
+  if (isempty(slot)) return 0;
+  setobj(L, dst, slot);
+  return 1;
+}
+
 /* An opaque call may replace the environment, resize it or redefine the
 ** field. Validate the live capture before using any cached binding. */
 l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,

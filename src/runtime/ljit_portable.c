@@ -207,11 +207,15 @@ l_sinline __attribute__((always_inline)) unsigned nativecallloop (
         if (!readloopfield(frame, s2v(dst), GETARG_B(ins), p->k + GETARG_C(ins)))
           return offset;
         break;
-      case OP_GETFIELD:
+      case OP_GETFIELD: {
+        const TValue *receiver = s2v(base + GETARG_B(ins));
+        const TValue *key = p->k + GETARG_C(ins);
+        if (ttistable(receiver) &&
+            readinlinehash(L, hvalue(receiver), tsvalue(key), s2v(dst))) break;
         if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame)) return offset;
-        if (!getfield(L, s2v(dst), s2v(base + GETARG_B(ins)),
-                      p->k + GETARG_C(ins))) return offset;
+        if (!getfield(L, s2v(dst), receiver, key)) return offset;
         break;
+      }
       case OP_SELF:
         if (!luaJ_readloopmethod(L, dst, s2v(base + GETARG_B(ins)),
                                 p->k + GETARG_C(ins))) return offset;

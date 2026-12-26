@@ -51,8 +51,8 @@ __attribute__((section(".luthr_records")))
 /* The method can change between iterations. Resolve it each time against
 ** the live table. A compiled read-only body has no observable writes, so
 ** a side exit can retry the entire lookup through the interpreter. */
-static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
-                              const TValue *receiver, const TValue *key) {
+static int __attribute__((noinline)) lookupfield (
+    LuaLoopFrame *frame, TValue *dst, const TValue *receiver, const TValue *key) {
   lua_State *L = frame->thread;
   TValue result = {0}, method;
   lu_byte tag;
@@ -64,7 +64,6 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   unsigned budget, resume;
   Instruction ret;
   Table *table, *mt;
-  if (!ttistable(receiver)) return 0;
   if (frame->access == LUA_LOOP_GUARDED && !luaD_loopstorage(frame)) return 0;
   table = hvalue(receiver);
   owner = __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE);
@@ -138,6 +137,16 @@ static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
   }
   L->poll_remaining = budget;
   return 0;
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+__attribute__((section(".luthr_records")))
+#endif
+static int getfieldormethod (LuaLoopFrame *frame, TValue *dst,
+                             const TValue *receiver, const TValue *key) {
+  if (!ttistable(receiver)) return 0;
+  if (readinlinehash(frame->thread, hvalue(receiver), tsvalue(key), dst)) return 1;
+  return lookupfield(frame, dst, receiver, key);
 }
 
 static int gettable (lua_State *L, TValue *dst, const TValue *table,
