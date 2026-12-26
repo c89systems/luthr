@@ -11,6 +11,10 @@ enum LuaLoopAccess {
   LUA_LOOP_GUARDED     /* upgrade before reading a table image */
 };
 
+typedef struct LuaLoopBindings {
+  LuaPointerRead method, capture;
+} LuaLoopBindings;
+
 typedef struct LuaLoopFrame {
   lua_State *thread;
   CallInfo *call;
@@ -22,7 +26,7 @@ typedef struct LuaLoopFrame {
   enum LuaLoopAccess access;
   unsigned stack_ticket;
   unsigned index_hint, capture_hint;
-  LuaPointerRead method, capture;
+  LuaLoopBindings *bindings;
 } LuaLoopFrame;
 
 typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);

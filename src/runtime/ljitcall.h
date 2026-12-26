@@ -272,11 +272,11 @@ l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
   if (!readcapture(frame->thread, frame->closure, &table, index)) return 0;
   if ((frame->detached || frame->access == LUA_LOOP_GUARDED) && ttistable(&table)) {
     Table *t = hvalue(&table);
-    const LuaPointerRead *cache = &frame->capture;
+    const LuaLoopBindings *cache = frame->bindings;
     TValue function;
-    if (cache->key == cast(uintptr_t, tsvalue(key)) &&
-        luaH_callcurrent(G(frame->thread), cache, t)) {
-      setobj(frame->thread, dst, &cache->value);
+    if (cache && cache->capture.key == cast(uintptr_t, tsvalue(key)) &&
+        luaH_callcurrent(G(frame->thread), &cache->capture, t)) {
+      setobj(frame->thread, dst, &cache->capture.value);
       return 1;
     }
     if (luaD_loopbinding(frame, t, tsvalue(key), &function, 0)) {

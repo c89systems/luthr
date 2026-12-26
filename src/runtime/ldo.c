@@ -2293,12 +2293,13 @@ FIELD_SEQUENCE int luaD_loopstorage (LuaLoopFrame *frame) {
 ** the ticket still protects the nodes. Only the VM-owned writer survives. */
 FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
                                      TString *key, TValue *dst, int method) {
-  LuaPointerRead *cache = method ? &frame->method : &frame->capture;
+  LuaPointerRead *cache;
   unsigned *hint = method ? &frame->index_hint : &frame->capture_hint;
   global_State *g = G(frame->thread);
   uint64_t layout;
   if (frame->access != LUA_LOOP_GUARDED)
     return luaH_readcallfield(table, key, hint, dst, method);
+  cache = method ? &frame->bindings->method : &frame->bindings->capture;
   if (!luaD_loopstorage(frame)) return 0;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   if (!luaH_readcallfield(table, key, hint, dst, method)) return 0;
@@ -2327,11 +2328,11 @@ FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
 l_sinline lua_CFunction loopindexmethod (LuaLoopFrame *frame, Udata *object) {
   uint32_t version = __atomic_load_n(&object->metatable_version, __ATOMIC_ACQUIRE);
   Table *table = __atomic_load_n(&object->metatable, __ATOMIC_ACQUIRE);
-  const LuaPointerRead *cache = &frame->method;
+  const LuaLoopBindings *cache = frame->bindings;
   lua_CFunction function;
   if (table == NULL || (version & 1)) return NULL;
-  if (luaH_callcurrent(G(frame->thread), cache, table))
-    function = fvalue(&cache->value);
+  if (cache && luaH_callcurrent(G(frame->thread), &cache->method, table))
+    function = fvalue(&cache->method.value);
   else {
     TValue value;
     if (!luaD_loopbinding(frame, table, G(frame->thread)->tmname[TM_INDEX], &value, 1))

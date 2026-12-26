@@ -1721,6 +1721,9 @@ int luaV_trylooprecord (LuaLoopFrame *frame, const LuaRecordSite *record,
 ** ordinary interpreter entries do not reserve space for them. */
 static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
     CallInfo *ci, const Instruction *ip, LuaLoopCode native, unsigned flags) {
+#if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS)
+  LuaLoopBindings bindings;
+#endif
   unsigned resume;
   LuaLoopFrame frame = { .thread = L, .call = ci, .base = ci->func.p + 1,
                          .closure = ci_func(ci), .entry = ip,
@@ -1730,8 +1733,11 @@ static __attribute__((noinline)) unsigned runnativeloop (lua_State *L,
 #if LUA_CARRIER_STORAGE && !defined(HARDSTACKTESTS)
   /* In these bodies only GETFIELD and GETTABUP can need a table
   ** image. Both can acquire it on a miss before touching any node. */
-  else if ((flags & ~LUA_LOOP_NATIVE_CALLS) == LUA_LOOP_BOUNDED)
+  else if ((flags & ~LUA_LOOP_NATIVE_CALLS) == LUA_LOOP_BOUNDED) {
+    bindings = (LuaLoopBindings){0};
+    frame.bindings = &bindings;
     frame.access = LUA_LOOP_GUARDED;
+  }
 #endif
   ++L->poll_remaining;  /* native code charges the already fetched word */
 #if LUA_ARM_JIT
