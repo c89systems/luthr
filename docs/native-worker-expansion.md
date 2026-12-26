@@ -76,11 +76,12 @@ pending handoff or an external yield prevents this extension. A peer
 blocked in C can still request immediate reentry. Queue order stays
 the same.
 
-An idle worker first checks for a stalled slot offer after 100
-microseconds. With one managed slot it samples the offer counter at
-the start of each wait. If a peer arrives while a native call is
-already blocked, the worker can reclaim the slot after one wait
-without a renewal.
+When work is waiting, one idle worker samples each slot's offer counter
+and checks for stalled offers after 100 microseconds. If a native call
+was already blocked when a peer arrived, one interval without a new
+offer is enough to reclaim the slot. With multiple slots the worker
+reuses the samples from each check for the next interval. With one
+slot it samples again at the start of each wait.
 
 With one managed slot and one native permit, two or more offers
 during a wait indicate a burst of calls. The worker

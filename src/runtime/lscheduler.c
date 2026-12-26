@@ -2258,21 +2258,28 @@ static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
-      /* With one slot we can sample at the start without a second scan.
-      ** A call already blocked when a peer arrives must not get credit
-      ** for offers made before the watcher started waiting. */
       int serial = s->config.slots == 1;
-      unsigned start = serial
-        ? __atomic_load_n(&s->slots[0].offers, __ATOMIC_ACQUIRE) : 0;
-      struct timespec until = deadlineafter(burst ? DEFAULT_SLICE_NS
-                                                 : NATIVE_SLOT_CHECK_NS);
+      unsigned start;
+      struct timespec until;
       int status;
+      /* Ignore offers made before this watch began. In parallel runs
+      ** reuse the samples from pollcapacity between checks to avoid
+      ** scanning all slots twice per interval. */
+      if (serial || s->slot_watcher == NULL) {
+        unsigned i;
+        for (i = 0; i < s->config.slots; i++) {
+          LuaExecutionSlot *slot = &s->slots[i];
+          slot->sampled_offers =
+            __atomic_load_n(&slot->offers, __ATOMIC_ACQUIRE);
+        }
+      }
+      start = s->slots[0].sampled_offers;
+      until = deadlineafter(burst ? DEFAULT_SLICE_NS : NATIVE_SLOT_CHECK_NS);
       s->slot_watcher = carrier;
       burst = 0;
       status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
       if (status == ETIMEDOUT) {
         if (carrier->idle_link != NULL && needslots(s)) {
-          if (serial) s->slots[0].sampled_offers = start;
           pollcapacity(s);
           burst = serial && s->config.native_limit == 1 &&
                   s->config.quantum_polls == 0 &&

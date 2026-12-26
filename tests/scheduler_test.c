@@ -4238,14 +4238,20 @@ static void idle_notifications(struct fixture *f) {
   observe_idle = 0;
 }
 
-static int managed_then_native(lua_State *L) {
+static int hold_managed_slot(lua_State *L) {
   struct fixture *f = fixture;
+  (void)L;
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->waiting = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   while (!f->pause_release)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  return 0;
+}
+
+static int managed_then_native(lua_State *L) {
+  hold_managed_slot(L);
   lua_getglobal(L, "block_binding");
   lua_call(L, 0, 1);
   return 1;
@@ -4508,15 +4514,24 @@ static void native_recall_after_idle(struct fixture *f, int timed) {
 
 /* The first job offers its slot before any peer needs it. A full wait
  * with no renewal must be enough to run the peer on the spare worker. */
-static void native_recall_late_peer(struct fixture *f) {
+static void native_recall_late_peer(struct fixture *f, unsigned slots) {
   observe_recall = 1;
-  initlimits(f, 1, 2);
+  initlimits(f, slots, 2);
   f->scheduler.config.quantum_polls = 0;
   lua_gc(f->main, LUA_GCSTOP);
   lua_pushcfunction(f->main, warm_native_permit);
   lua_setglobal(f->main, "warm");
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block");
+  if (slots == 2) {
+    /* Only the native slot can run the arriving peer. */
+    managed(f->main, "hold", hold_managed_slot);
+    submit(f, 2, "hold(); return 43", 0);
+    require(pthread_mutex_lock(&f->mutex) == 0);
+    while (!f->waiting)
+      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+    require(pthread_mutex_unlock(&f->mutex) == 0);
+  }
   submit(f, 0, "warm(); return block()", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->native_entered)
@@ -4526,10 +4541,13 @@ static void native_recall_late_peer(struct fixture *f) {
   require(collect(f, 1, LUA_OK) == 42);
   require(!luaSC_complete(&f->tasks[0]));
   require(pthread_mutex_lock(&f->mutex) == 0);
+  f->pause_release = 1;
   f->native_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
   require(collect(f, 0, LUA_OK) == 500500);
+  if (slots == 2)
+    require(collect(f, 2, LUA_OK) == 43);
   finish(f);
   require(recall_timeouts == 1);
 }
@@ -6273,9 +6291,10 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "timed_native_recall") == 0) {
     native_recall_after_idle(f, 1);
     require(recall_waits > 0);
-  }
-  else if (strcmp(argv[1], "native_recall_late_peer") == 0)
-    native_recall_late_peer(f);
+  } else if (strcmp(argv[1], "native_recall_late_peer") == 0)
+    native_recall_late_peer(f, 1);
+  else if (strcmp(argv[1], "parallel_native_recall_late_peer") == 0)
+    native_recall_late_peer(f, 2);
   else if (strcmp(argv[1], "standby_carriers") == 0)
     standby_carriers(f);
   else if (strcmp(argv[1], "worker_creation_failure") == 0)
