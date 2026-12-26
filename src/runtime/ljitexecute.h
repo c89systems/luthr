@@ -9,7 +9,8 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
     [OP_LOADTRUE] = &&loadtrue, [OP_LOADFALSE] = &&loadfalse,
     [OP_LFALSESKIP] = &&lfalseskip, [OP_GETUPVAL] = &&getupval,
     [OP_SETUPVAL] = &&setupval, [OP_GETTABUP] = &&gettabup, [OP_GETFIELD] = &&getfield,
-    [OP_CALL] = &&call, [OP_LEN] = &&len, [OP_ADD] = &&add,
+    [OP_CALL] = &&call, [OP_LEN] = &&len,
+    [OP_ADD] = &&add, [OP_SUB] = &&sub, [OP_MUL] = &&mul,
     [OP_ADDI] = &&addi, [OP_ADDK] = &&addk, [OP_SUBK] = &&subk, [OP_MULK] = &&mulk,
     [OP_EQ] = &&equal, [OP_EQK] = &&equalconstant,
     [OP_TEST] = &&test, [OP_JMP] = &&jump,
@@ -95,21 +96,15 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
   setivalue(RA, cast(lua_Integer, tsslen(tsvalue(value))));
   ADVANCE(1);
  }
- add: {
-  const TValue *left = RB, *right = s2v(base + GETARG_C(ins));
-  if (!ttisinteger(left) || !ttisinteger(right)) goto exit;
-  setivalue(RA, intop(+, ivalue(left), ivalue(right)));
-  ADVANCE(2);
- }
  addi: {
   const TValue *left = RB;
   if (!ttisinteger(left)) goto exit;
   setivalue(RA, intop(+, ivalue(left), GETARG_sC(ins)));
   ADVANCE(2);
  }
-#define ARITHMETIC_K(label, intarith, numarith) \
+#define ARITHMETIC(label, rhs, intarith, numarith) \
  label: { \
-  const TValue *left = RB, *right = &p->k[GETARG_C(ins)]; \
+  const TValue *left = RB, *right = (rhs); \
   lua_Number a, b; \
   if (ttisinteger(left) && ttisinteger(right)) { \
     setivalue(RA, intop(intarith, ivalue(left), ivalue(right))); \
@@ -120,10 +115,13 @@ LUA_PORTABLE_TARGET unsigned LUA_PORTABLE_CALL (lua_State *L, StkId base, LClosu
   else goto exit; \
   ADVANCE(2); \
  }
- ARITHMETIC_K(addk, +, luai_numadd)
- ARITHMETIC_K(subk, -, luai_numsub)
- ARITHMETIC_K(mulk, *, luai_nummul)
-#undef ARITHMETIC_K
+ ARITHMETIC(add, s2v(base + GETARG_C(ins)), +, luai_numadd)
+ ARITHMETIC(sub, s2v(base + GETARG_C(ins)), -, luai_numsub)
+ ARITHMETIC(mul, s2v(base + GETARG_C(ins)), *, luai_nummul)
+ ARITHMETIC(addk, &p->k[GETARG_C(ins)], +, luai_numadd)
+ ARITHMETIC(subk, &p->k[GETARG_C(ins)], -, luai_numsub)
+ ARITHMETIC(mulk, &p->k[GETARG_C(ins)], *, luai_nummul)
+#undef ARITHMETIC
  equal:
   if (gethookmask(L)) goto exit;
   condition = comparevalues(RA, RB);

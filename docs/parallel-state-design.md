@@ -533,7 +533,15 @@ the calling `lua_pcall`.
 
 A native provider can also reenter a compiled Lua callback through
 `lua_call` or `lua_pcall` without a continuation or message handler.
-The bounded part runs under a stack claim and cannot throw. If a guard
+The prototype has one entry for bounded callbacks, including read-only
+bodies that load fields and perform numeric arithmetic. The carrier
+checks the actual callee on each entry. It holds a stack claim and
+also needs a storage ticket for table reads. Recursive bodies require
+managed frames and stay separate. Functions with a validated affine
+integer plan keep the scalar executor. It checks the argument type and
+uses ordinary Lua arithmetic for other numbers.
+
+The bounded part cannot throw. If a guard
 fails, the VM installs the frame at the first unfinished instruction.
 For a protected call it establishes recovery back to the original C
 caller before running that instruction. Earlier writes to captured
@@ -1037,11 +1045,18 @@ even if the cache holds a longer binary key with the same prefix.
 
 `lua_pushstring` can root a matching short or long string on the stack
 before releasing the claim if its length is within the native work
-limit. A private `lua_setfield` needs an interned name and a table
-without a metatable. Its claim covers the store and stack pop.
+limit. A private `lua_setfield` checks the cached name before looking
+up the receiver. It needs an interned name and a table without a
+metatable. Its claim covers the store and stack pop.
 On a miss, both operations release the claim with the stack unchanged.
 They can then use one storage ticket for the cache and intern table
 before falling back to the managed API.
+
+When a private task table takes an interned key, the writer checks the
+first bucket of the nursery root directory. An exact match retains the
+name across stores to different tables. A collision, a missing entry
+or an active local trace requires the full root lookup. The writer
+handles the value's reference independently, even on a key hit.
 
 For a length-delimited `lua_pushlstring`, a stack claim
 alone can serve a cache hit. On a miss outside marking, the caller can

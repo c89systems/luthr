@@ -1972,7 +1972,8 @@ CODEGEN int luaJ_emitcall (const Proto *p, unsigned char *code, size_t capacity)
         loadstringlength(&e, b);
         storelength(&e, a);
         break;
-      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
+      case OP_ADD: case OP_SUB: case OP_MUL:
+      case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
         unsigned count = arithcount(p, pc);
         arith(&e, p, p->code + pc, count);
         emit(&e, 0x41, 0x83, 0xef, count);  /* sub r15d, count */

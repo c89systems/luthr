@@ -203,7 +203,8 @@ static JIT_ANALYSIS RecordSource recordsource (const Proto *p, int store) {
   int source = registerfacts(p, store, GETARG_C(p->code[store])).origin;
   if (source < 0) return RECORD_DYNAMIC;
   switch (GET_OPCODE(p->code[source])) {
-    case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
+    case OP_ADD: case OP_SUB: case OP_MUL:
+    case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
     case OP_LOADI: case OP_LOADF:
       return RECORD_NUMBER;
     case OP_NEWTABLE: return RECORD_LINK;

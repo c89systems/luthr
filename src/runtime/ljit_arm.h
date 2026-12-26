@@ -436,7 +436,8 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         checkhooks(&e);
         guardassert(&e, a);
         break;
-      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
+      case OP_ADD: case OP_SUB: case OP_MUL:
+      case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK: {
         unsigned count = arithcount(p, pc);
         arithmetic(&e, p, p->code + pc, count);
         chargesteps(&e, count);

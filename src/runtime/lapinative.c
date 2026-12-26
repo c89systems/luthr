@@ -37,11 +37,11 @@ l_sinline TString *cachedcstring (lua_State *L, const char *s, int field) {
 ** the pop. Any miss leaves the stack intact for the storage path. */
 LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
   if (!ispseudo(idx) && luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
-    uint64_t state;
-    Table *t = localtable(L, idx, &state);
-    if (t != NULL && t->metatable == NULL) {
-      TString *name = cachedcstring(L, k, 1);
-      if (name != NULL) {
+    TString *name = cachedcstring(L, k, 1);
+    if (name != NULL) {
+      uint64_t state;
+      Table *t = localtable(L, idx, &state);
+      if (t != NULL && t->metatable == NULL) {
         api_checkpop(L, 1);
         luaX_invalidatearguments(&L->stack_gate);
         if (luaH_trylocalfield(L, t, state, name, s2v(L->top.p - 1))) {

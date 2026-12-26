@@ -37,6 +37,7 @@
 #include "lgc.h"
 #include "lmem.h"
 #include "lmempage.h"
+#include "lnursery.h"
 #include "lobject.h"
 #include "lscheduler.h"
 #include "lstate.h"
@@ -5624,7 +5625,8 @@ l_sinline int retaintaskentry (lua_State *L, Table *table, uint64_t state,
                               const TValue *key, const TValue *value) {
   lua_assert(luaC_tasktablestate(table, state));
   lua_assert(ttisshrstring(key) || ttisinteger(key));
-  return (!iscollectable(key) || luaC_trytaskedge(L, table, state, gcvalue(key))) &&
+  return (!iscollectable(key) || luaC_retainedname(L, gcvalue(key)) ||
+          luaC_trytaskedge(L, table, state, gcvalue(key))) &&
          (!iscollectable(value) || luaC_trytaskedge(L, table, state, gcvalue(value)));
 }
 

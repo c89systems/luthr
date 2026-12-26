@@ -675,7 +675,7 @@ static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *
         break;
       case OP_GETFIELD:
         if (b >= p->maxstacksize || !validconstant(p, c, 1)) return 0;
-        *flags |= LUA_CALL_MANAGED | LUA_CALL_READS_STORAGE;
+        *flags |= LUA_CALL_REPLAYABLE | LUA_CALL_READS_STORAGE;
         break;
       case OP_CALL:
         /* A captured target is a candidate only. Check closure identity
@@ -703,9 +703,9 @@ static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *
           return 0;
         requiresframe = 1;
         break;
-      case OP_ADD: case OP_ADDI: {
-        OpCode fallback = op == OP_ADD ? OP_MMBIN : OP_MMBINI;
-        if (b >= p->maxstacksize || (op == OP_ADD && c >= p->maxstacksize) ||
+      case OP_ADD: case OP_SUB: case OP_MUL: case OP_ADDI: {
+        OpCode fallback = op == OP_ADDI ? OP_MMBINI : OP_MMBIN;
+        if (b >= p->maxstacksize || (op != OP_ADDI && c >= p->maxstacksize) ||
             pc + 1 >= last || GET_OPCODE(p->code[pc + 1]) != fallback)
           return 0;
         pc++;
@@ -716,7 +716,7 @@ static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *
             !ttisnumber(&p->k[c]) || pc + 1 >= last ||
             GET_OPCODE(p->code[pc + 1]) != OP_MMBINK)
           return 0;
-        *flags |= LUA_CALL_MANAGED;
+        *flags |= LUA_CALL_REPLAYABLE;
         pc++;
         break;
       case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
@@ -728,7 +728,7 @@ static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *
           if (op == OP_EQ && b >= p->maxstacksize) return 0;
           if (op == OP_EQK) {
             if (!validconstant(p, b, 0)) return 0;
-            if (!ttisnil(&p->k[b])) *flags |= LUA_CALL_MANAGED;
+            if (!ttisnil(&p->k[b])) *flags |= LUA_CALL_REPLAYABLE;
           }
           if (++pc >= last || GET_OPCODE(p->code[pc]) != OP_JMP) return 0;
           ins = p->code[pc];
@@ -751,7 +751,7 @@ static __attribute__((cold, noinline)) int callentry (const Proto *p, unsigned *
 #endif
   }
   else if (requiresframe) return 0;
-  if (*flags & LUA_CALL_MANAGED) {
+  else if (*flags & LUA_CALL_REPLAYABLE) {
     if (writes != 0) return 0;
   }
   else if (writes == 0) return 0;
@@ -804,9 +804,11 @@ static unsigned callslotmasks (const Proto *p, uint32_t *masks) {
         read = UINT32_C(1) << b; write = dst; break;
       case OP_SETUPVAL: read = dst; break;
       case OP_CALL: read = dst | (dst << 1); break;
-      case OP_ADD: case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
-        read = UINT32_C(1) << b;
-        if (GET_OPCODE(ins) == OP_ADD) read |= UINT32_C(1) << GETARG_C(ins);
+      case OP_ADD: case OP_SUB: case OP_MUL:
+        read = UINT32_C(1) << GETARG_C(ins);
+        /* FALLTHROUGH */
+      case OP_ADDI: case OP_ADDK: case OP_SUBK: case OP_MULK:
+        read |= UINT32_C(1) << b;
         write = dst;
         next++;
         break;
@@ -875,6 +877,8 @@ void luaJ_lower (lua_State *L, Proto *p) {
   int pc, count = 0;
   unsigned flags = 0;
   LuaLoopSite *sites;
+  /* An affine scalar plan already handles integer reentry in one step. */
+  if (p->scalar_scale != 0) return;
   if (p->sizep == 0 && callentry(p, &flags)) {
     if (luaJ_iscaptureadd(p)) flags |= LUA_CALL_CAPTURE_ADD;
 #if LUA_PORTABLE_CALLBACKS
@@ -883,7 +887,8 @@ void luaJ_lower (lua_State *L, Proto *p) {
     size_t bytes = sizeof(*sites) + init_masks * sizeof(*masks);
 #if LUA_PRIVATE_CALL_TRACE
     LuaCallTrace trace = {0};
-    if (!(flags & LUA_CALL_MANAGED) && luaJ_lowercalltrace(p, &trace)) {
+    if (!(flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)) &&
+        luaJ_lowercalltrace(p, &trace)) {
       flags |= LUA_CALL_PRIVATE_TRACE;
       bytes += sizeof(trace);
     }
@@ -905,12 +910,12 @@ void luaJ_lower (lua_State *L, Proto *p) {
 #if !NATIVE_CODE
       sites->entry = portablecallback(p, sites);
 #endif
-      if (flags & LUA_CALL_MANAGED) {
+      if (flags == LUA_CALL_RECURSIVE) {
         p->loops = sites;
         p->sizeloops = 1;
       }
       else p->nativecall = sites;
-      if (NATIVE_CODE || (flags & LUA_CALL_MANAGED))
+      if (NATIVE_CODE || (flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)))
         p->dispatch[0].opcode = LUA_NATIVE_BODY;
     }
     return;
@@ -1050,7 +1055,7 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
       if (mprotect(code, codesize, PROT_READ | PROT_EXEC) == 0) {
 #if defined(__aarch64__) && defined(__linux__)
         /* Loop entries keep the fallback opcode in this field. */
-        if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
+        if (site == p->nativecall || site->flags == LUA_CALL_RECURSIVE)
           site->synced = cast(unsigned short, synccompiledcode());
 #endif
         site->allocation = allocation;
@@ -1081,7 +1086,7 @@ uintptr_t luaJ_prepare (lua_State *L, Proto *p, LuaLoopSite *site) {
       if (code > LUA_LOOP_UNAVAILABLE)
         __atomic_fetch_add(&p->loopbytes, site->allocsize, __ATOMIC_RELAXED);
 #if LUA_ARM_JIT
-      else if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
+      else if (site == p->nativecall || site->flags == LUA_CALL_RECURSIVE)
         code = portablecallback(p, site);
       else code = portableloop(L, p, site);
 #endif

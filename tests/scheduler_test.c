@@ -2959,18 +2959,40 @@ static int allocate_userdata_without_managed_slot(lua_State *L) {
 }
 
 static int call_without_managed_slot(lua_State *L) {
+  int fields = lua_gettop(L) == 3;
   for (int i = 1; i <= 130; i++) {
     lua_pushvalue(L, 1);
     lua_pushinteger(L, 1);
     lua_call(L, 1, 1);
     require(lua_tointeger(L, -1) == i);
     lua_pop(L, 1);
+    if (fields) {
+      lua_pushvalue(L, 2);
+      lua_pushvalue(L, 3);
+      lua_call(L, 1, 1);
+      require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == 51);
+      lua_pop(L, 1);
+    }
   }
   blocked_leaf(L);
   lua_pushvalue(L, 1);
   lua_pushinteger(L, -79);
   lua_call(L, 1, 1);
   require(lua_tointeger(L, -1) == 51);
+  if (fields) {
+    /* A peer now owns the slot. Change from a writing callback to a
+     * read-only body that needs table storage, including a protected call. */
+    for (int protected_call = 0; protected_call < 2; protected_call++) {
+      lua_pushvalue(L, 2);
+      lua_pushvalue(L, 3);
+      if (protected_call)
+        require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+      else
+        lua_call(L, 1, 1);
+      require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == 51);
+      lua_pop(L, 1);
+    }
+  }
   native_operation_done();
   return 1;
 }
@@ -6064,7 +6086,9 @@ int main(int argc, char **argv) {
         "local value=0; local expected,actual=42,42; "
         "local function add(delta) assert(actual==expected); "
         "value=value+1; return value+delta-1 end; published_callback=add; "
-        "local result=native_table_operation(add); return result",
+        "local scale={factor=4}; "
+        "local function read(t) return t.x*scale.factor-t.y end; "
+        "local result=native_table_operation(add,read,{x=13,y=1}); return result",
         0);
   else if (strcmp(argv[1], "native_loop_fields_without_slot") == 0 ||
            strcmp(argv[1], "native_loop_fields_gc") == 0)

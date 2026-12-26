@@ -105,7 +105,7 @@ static int __attribute__((noinline)) lookupfield (
     return 0;
   closure = clLvalue(&method);
   p = closure->p;
-  site = p->loops;
+  site = p->nativecall;
   if (site == NULL || !luaJ_replayable(site)) return 0;
   budget = L->poll_remaining;
   base = frame->call->top.p;

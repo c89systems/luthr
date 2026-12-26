@@ -130,13 +130,13 @@ void luaT_callTM (lua_State *L, const TValue *f, const TValue *p1,
 static int trymethod (lua_State *L, LClosure *closure, const TValue *p1,
                        const TValue *p2, StkId result) {
   const Proto *p = closure->p;
-  const LuaLoopSite *site = p->loops;
+  const LuaLoopSite *site = p->nativecall;
   StkId base = L->top.p;
   unsigned budget = L->poll_remaining;
   uintptr_t body;
   Instruction exit;
   OpCode op;
-  if (site == NULL || p->sizeloops != 1 || !luaJ_replayable(site) ||
+  if (site == NULL || !luaJ_replayable(site) ||
       p->numparams != 2 || budget <= site->words || !isLua(L->ci) ||
       L->ci->u.l.trap || gethookmask(L) || L->policy != NULL ||
       luaTK_hasstops(L) || luaC_tracing(L) || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||

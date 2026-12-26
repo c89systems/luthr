@@ -113,11 +113,11 @@ enum {
   LUA_LOOP_NATIVE_CALLS = 1u << 13,
   LUA_LOOP_WHILE = 1u << 14, LUA_LOOP_READ = 1u << 15
 };
-/* Call sites reuse loop bits except for LUA_CALL_MANAGED, which
-** distinguishes a managed body from a loop in the prototype's list. */
-enum { LUA_CALL_READS_STORAGE = 2, LUA_CALL_MANAGED = 4,
-       LUA_CALL_CAPTURE_ADD = 1u << 8, LUA_CALL_PRIVATE_TRACE = 1u << 9,
-       LUA_CALL_RECURSIVE = LUA_CALL_MANAGED | (1u << 10) };
+/* Nonrecursive bodies live in nativecall. The recursive entry in the
+** loop list uses a bit reserved by the loop flags above. */
+enum { LUA_CALL_READS_STORAGE = 2, LUA_CALL_RECURSIVE = 4,
+       LUA_CALL_REPLAYABLE = 8, LUA_CALL_CAPTURE_ADD = 1u << 8,
+       LUA_CALL_PRIVATE_TRACE = 1u << 9 };
 
 #define LUA_PRIVATE_CALL_TRACE LUA_PORTABLE_NATIVE_LOOPS
 #if LUA_PRIVATE_CALL_TRACE
@@ -214,7 +214,7 @@ typedef struct LuaLoopSite {
 } LuaLoopSite;
 
 l_sinline int luaJ_replayable (const LuaLoopSite *site) {
-  return (site->flags & LUA_CALL_MANAGED) && site->flags != LUA_CALL_RECURSIVE;
+  return (site->flags & LUA_CALL_REPLAYABLE) != 0;
 }
 
 #if LUA_PORTABLE_FLOAT_PLAN
@@ -261,7 +261,7 @@ l_sinline LuaCallTrace *luaJ_calltraceplan (LuaLoopSite *site) {
 
 l_sinline size_t luaJ_loopsitebytes (const Proto *p) {
 #if LUA_PORTABLE_CALLBACKS
-  if (p->sizeloops == 1 && (p->loops->flags & LUA_CALL_MANAGED))
+  if (p->sizeloops == 1 && p->loops->flags == LUA_CALL_RECURSIVE)
     return luaJ_callsitebytes(p->loops);
 #endif
   return cast_sizet(p->sizeloops) * sizeof(LuaLoopSite);
@@ -365,7 +365,7 @@ LUAI_FUNC int luaJ_emitcall (const Proto *p, unsigned char *code,
                             size_t capacity);
 l_sinline int luaJ_emitcode (const Proto *p, const LuaLoopSite *site,
                             unsigned char *code, size_t codesize) {
-  if (site == p->nativecall || (site->flags & LUA_CALL_MANAGED))
+  if (site == p->nativecall || site->flags == LUA_CALL_RECURSIVE)
     return luaJ_emitcall(p, code, codesize);
   return luaJ_emit(p, site, code, codesize);
 }

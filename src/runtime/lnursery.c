@@ -10,11 +10,11 @@
 #include "lgc.h"
 #include "lmem.h"
 #include "lmempage.h"
+#include "lnursery.h"
 #include "lpacer.h"
 #include "lstring.h"
 #include "ltable.h"
 #include "ltablestorage.h"
-#include "ltask.h"
 
 #define TASK_NURSERY_BYTES (2u * 1024 * 1024)
 #define TASK_NURSERY_START (128u * 1024)
@@ -40,7 +40,7 @@ static void visitnursery (lua_State *L, GCObject *object, GCObject **gray,
 ** During a local trace the low pointer bit records which roots remain live. */
 l_sinline uint16_t *rootslot (lua_State *L, uintptr_t root) {
   unsigned mask = L->task_root_capacity * 2 - 1;
-  unsigned slot = cast_uint((root >> 3) ^ (root >> 17)) & mask;
+  unsigned slot = luaC_taskroothash(root) & mask;
   uint16_t *index = L->task_owner->heap.root_index;
   while (index[slot] != 0 &&
          (L->task_roots[index[slot] - 1] & ~LUA_TASK_ROOT_FLAGS) != root)

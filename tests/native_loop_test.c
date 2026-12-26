@@ -3076,8 +3076,62 @@ static void check_lua_calls(lua_State *L) {
   require(callee->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
 }
 
+static int protected_result(lua_State *L) {
+  int status = lua_pcall(L, 1, 1, 0);
+  lua_pushboolean(L, status == LUA_OK);
+  return 2;
+}
+
+static void check_callback_arithmetic(lua_State *L) {
+  const LClosure *closure;
+  lua_pushcfunction(L, protected_result);
+  lua_setglobal(L, "protected_result");
+  require(luaL_dostring(
+              L,
+              "local function eval(t) return t.x*t.y-t.z end; "
+              "local row={x=4,y=5,z=3}; "
+              "for i=1,400 do "
+              "  local v,ok=protected_result(eval,row); "
+              "  assert(ok and v==17 and math.type(v)=='integer') "
+              "end; "
+              "row.x=math.maxinteger; row.y=2; "
+              "assert(protected_result(eval,row)==-5); "
+              "row.x=2.25; row.z=1; assert(protected_result(eval,row)==3.5); "
+              "local calls,marker=0,{}; "
+              "local mt={__mul=function(a,b) calls=calls+1; return 20 end, "
+              "          __sub=function(a,b) calls=calls+1; return a-8 end}; "
+              "row.x=setmetatable({},mt); row.z=row.x; "
+              "assert(protected_result(eval,row)==12 and calls==2); "
+              "row.z=nil; row.x=10; "
+              "setmetatable(row,{__index=function(t,k) "
+              "  calls=calls+1; collectgarbage(); return 4 end}); "
+              "assert(protected_result(eval,row)==16 and calls==3); "
+              "row.z=setmetatable({}, {__sub=function() "
+              "  calls=calls+1; error(marker,0) end}); "
+              "local v,ok=protected_result(eval,row); "
+              "assert(not ok and v==marker and calls==4); "
+              "row.z=2; assert(protected_result(eval,row)==18); "
+              "local function affine(x) return x*3-x end; "
+              "for i=1,200 do "
+              "  assert(protected_result(affine,i)==2*i); "
+              "  assert(protected_result(affine,0.25)==0.5) "
+              "end; "
+              "local v,ok=protected_result(affine,{}); "
+              "assert(not ok and type(v)=='string'); "
+              "assert(protected_result(affine,math.maxinteger)==-2); "
+              "return eval") == LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure && closure->p->nativecall);
+  require(closure->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 1);
+}
+
 static void check_native_callbacks(lua_State *L) {
   const LClosure *closure;
+  lua_gc(L, LUA_GCINC);
+  check_callback_arithmetic(L);
+  lua_gc(L, LUA_GCGEN);
+  check_callback_arithmetic(L);
   lua_pushcfunction(L, call_many);
   lua_setglobal(L, "call_many");
   require(luaL_dostring(
