@@ -651,10 +651,20 @@ void luaE_returnhostcache (lua_State *L) {
   luaE_returnhostpages(L);
 }
 
+/* Settle bounded allocations at a stop or before releasing the loan.
+** A listed borrower will publish with the rest of its shard. */
+void luaE_publishhost (lua_State *L) {
+  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL) {
+    luaM_publishdebt(L);
+    luaC_endconstruction(L);
+  }
+}
+
 /* Admission changes the allocation owner, but the live stack keeps the
 ** string cache populated while loading its chunk and preparing arguments. */
 void luaE_returnhostpages (lua_State *L) {
   lua_assert(L->host_cache);
+  luaE_publishhost(L);
   __atomic_store_n(&L->host_cache, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&G(L)->host_permission, NULL, __ATOMIC_RELEASE);
 }

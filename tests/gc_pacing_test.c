@@ -423,6 +423,27 @@ static void bounded_marking(const char *kind) {
   lua_close(L);
 }
 
+/* A stop must find an unfinished host batch even when its only objects
+ * occupy existing page slots. The stack can continue building its result. */
+static void stop_host_batch(lua_State *collector, lua_State *child) {
+  if (!child->inline_stack)
+    return;
+  lua_lock(collector);
+  luaW_stop(collector);
+  luaW_start(collector);
+  lua_unlock(collector);
+  lua_createtable(child, 1, 0);
+  unsigned char *data = lua_newuserdatauv(child, 32, 0);
+  *data = 42;
+  require(child->new_tables && luaM_shareddebt(child) < 0);
+  lua_lock(collector);
+  luaW_stop(collector);
+  require(!child->new_tables && luaM_shareddebt(child) == 0);
+  luaW_start(collector);
+  lua_unlock(collector);
+  lua_rawseti(child, -2, 1);
+}
+
 static void sweep_growth(void) {
   enum { CONTROL_BYTES = 65536 };
   lua_State *L = luaL_newstate();
@@ -453,6 +474,8 @@ static void sweep_growth(void) {
   G(L)->pacer.hard = MAX_LMEM;
   luaE_setdebt(G(L), CONTROL_BYTES);
   lua_unlock(L);
+  stop_host_batch(L, child);
+  int record = lua_gettop(child);
   for (int i = 0; i < 4; i++) {
     lua_newthread(parent);
     lua_createtable(child, 1, 0);
@@ -491,6 +514,10 @@ static void sweep_growth(void) {
   luaM_free_(L, during_mark, CONTROL_BYTES);
   luaM_free_(L, after_mark, CONTROL_BYTES);
   lua_unlock(L);
+  if (child->inline_stack) {
+    require(lua_rawgeti(child, record, 1) == LUA_TUSERDATA);
+    require(*(unsigned char *)lua_touserdata(child, -1) == 42);
+  }
   lua_close(parent);
 }
 

@@ -743,12 +743,12 @@ Updates to a published mark still synchronize with collector activity.
 For a small table outside a scheduled task, the VM can take a free
 slot directly from an enrolled page in the current allocation cache.
 This uses the same reservation and publication steps as a bounded
-host allocation. The stack joins the publisher list, charges the bytes
-and records the new table in its nursery. The page stays enrolled and
-receives the next sweep epoch. A cache miss or a failed attempt to join
-the list returns to the ordinary allocator. Task coroutines retain their
-private nursery allocation path. VM initialization and collector-owned
-allocations use the ordinary allocator.
+host allocation. The stack charges the bytes and records the new table
+in its nursery. The page stays enrolled and receives the next sweep
+epoch. A managed stack also joins a publisher list. A cache miss or a
+failed attempt to join the list returns to the ordinary allocator.
+Task coroutines retain their private nursery allocation path. VM
+initialization and collector-owned allocations use the ordinary allocator.
 
 An eligible host coroutine can borrow the VM's allocation and string caches
 again while preparing tables or userdata for another call. Each completed
@@ -801,10 +801,18 @@ stack claim can take an unused slot or a local return from a page
 already known to the collector. For tables and userdata the allocator
 charges the stack's byte counters and publishes the slot with its
 final page and sweep flags in one release store. The claim protects
-initialization through the stack push. A page miss, pending GC work
-or contention during publisher enrollment sends the caller through
-managed admission. Only that path can drain remote returns or refill
-the page during allocation.
+initialization through the stack push. A page miss or pending GC work
+sends the caller through managed admission. Only that path can drain
+remote returns or refill the page during allocation.
+
+The host loan identifies the stack to the stopped collector. A bounded
+allocation from an enrolled host page therefore needs no separate
+publisher entry. At a stop or before the stack returns its loan, the
+VM settles any unlisted charges and drops the nursery links for tables
+under construction. A listed borrower publishes with its shard. The
+objects remain visible through their pages.
+During reclamation the cache address reserves the loan without naming
+a stack.
 
 For small blocks the host cache remembers demand separately for each size
 class. If no reusable page is available, the minimum refill request starts
@@ -870,7 +878,7 @@ can return the same immutable bytes until the next sweep. Only a fresh
 argument consumed without any surviving reference by a bounded callback
 can provide writable storage for another string.
 
-A stack with a pending allocation or table retirement batch joins a
+A stack with a pending object list or table retirement batch joins a
 publisher list. The stack gate serializes producers on that stack.
 Each producer prepares its own link and atomically prepends it to a
 shard. A bounded caller makes one attempt and falls back to managed
@@ -973,7 +981,8 @@ Each stack batches changes to total and shared heap bytes. Reaching
 64 KiB in either direction on either counter flushes the batch. A
 bounded allocation checks pressure against shared usage including the
 stack's pending charges. A stopped collector flushes the outstanding
-batches on the publisher lists before processing their objects.
+batches from the host loan and publisher lists before processing their
+objects.
 
 On entry to an opaque C function, a scheduled task can leave a bounded
 batch in a separate atomic word on its stack. Trace arming can collect

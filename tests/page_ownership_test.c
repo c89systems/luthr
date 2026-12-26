@@ -551,10 +551,22 @@ static size_t host_burst(lua_State *L, LuaAllocPage *first,
 }
 
 static void host_growth(lua_State *L, struct fixture *f) {
-  lua_State *worker = lua_newthread(L);
+  LuaCacheBorrow borrow = {0};
+  lua_State *worker;
   unsigned char *held;
   LuaAllocPage *first;
   size_t cold;
+  /* A reclaimer can hold the cache without a stack to publish. A stop
+   * must leave that reservation intact and the cache reusable on return. */
+  lua_lock(L);
+  require(luaMC_borrow(L, &G(L)->host_allocation, &borrow, 0));
+  luaW_stop(L);
+  luaW_start(L);
+  require(G(L)->host_permission != NULL);
+  luaMC_return(&borrow);
+  luaMC_notify(&borrow);
+  lua_unlock(L);
+  worker = lua_newthread(L);
   lua_lock(worker);
   held = luaM_malloc_(worker, 128, 0);
   memset(held, 0xa5, 128);

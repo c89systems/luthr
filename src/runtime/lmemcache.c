@@ -12,6 +12,7 @@ int luaMC_borrow (lua_State *L, LuaAllocationCache *cache,
                   LuaCacheBorrow *borrow, int exclusive) {
   LuaExecution *execution = luaX_execution(L);
   void *expected = NULL;
+  void *owner;
   if (exclusive || (execution != NULL && execution->allocation_cache == cache))
     return 1;
   if (cache->thread != NULL) {
@@ -20,8 +21,10 @@ int luaMC_borrow (lua_State *L, LuaAllocationCache *cache,
     return borrow->reservation != 0;
   }
   lua_assert(cache->permission != NULL);
+  /* The stopped collector must distinguish a reclaimer from a producer. */
+  owner = cache == &G(L)->host_allocation ? cache : luaQ_ownertoken();
   if (!__atomic_compare_exchange_n(cache->permission,
-        &expected, luaQ_ownertoken(), 0,
+        &expected, owner, 0,
         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
   borrow->permission = cache->permission;
   borrow->returned = cache->returned;

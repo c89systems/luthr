@@ -615,6 +615,16 @@ LUAI_FUNC void luaC_freetaskroots (lua_State *L);
 #define LUA_NURSERY_MIN_TABLES 32u
 LUAI_FUNC void luaC_collectnursery (lua_State *L);
 
+/* The slots are already visible to the shared collector. Invalidate only
+** the stack's scratch links and its local construction membership. */
+l_sinline void luaC_endconstruction (lua_State *L) {
+  if (L->new_tables != NULL) {
+    L->new_tables = NULL;
+    L->nursery_tables = 0;
+    L->nursery_epoch += NURSERY_STEP;
+  }
+}
+
 #define LUA_TASK_ROOT_LIVE cast(uintptr_t, 1u)
 #define LUA_TASK_ROOT_LAYOUT cast(uintptr_t, 2u)
 #define LUA_TASK_ROOT_FLAGS (LUA_TASK_ROOT_LIVE | LUA_TASK_ROOT_LAYOUT)

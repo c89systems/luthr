@@ -497,7 +497,9 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
   page = cache->pages[pool];
   if (page == NULL ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
-  if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
+  /* A bounded host loan already names the producer until its batch settles. */
+  if ((!bounded || !L->host_cache) &&
+      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
       !luaW_trytrackpublisher(L)) return NULL;
   block = luaM_reservelocal(page);
   if (block == NULL) return NULL;
@@ -2797,9 +2799,14 @@ static void registerfinalizer (lua_State *L, GCObject *o) {
 void luaC_publish (lua_State *L) {
   global_State *g = G(L);
   GCObject *finalizers;
+  void *loan;
   int shard;
   lua_assert(!completestate(g) || luaW_iscollector(L));
   luaM_publishdebt(L);
+  /* The stop joined both managed owners and bounded stack claims. */
+  loan = __atomic_load_n(&g->host_permission, __ATOMIC_ACQUIRE);
+  if (loan != NULL && loan != &g->host_allocation)
+    luaE_publishhost(cast(lua_State *, loan));
   /* Only batch producers have outstanding lists. Withdrawal has already
   ** charged the other owners' local debt. */
   for (shard = 0; shard < LUA_PUBLISH_SHARDS; shard++) {
@@ -2815,11 +2822,7 @@ void luaC_publish (lua_State *L) {
         g->allgc = thread->new_objects;
         thread->new_objects = thread->new_objects_tail = NULL;
       }
-      if (thread->new_tables != NULL) {
-        thread->new_tables = NULL;
-        thread->nursery_tables = 0;
-        thread->nursery_epoch += NURSERY_STEP;
-      }
+      luaC_endconstruction(thread);
       luaHS_publishpending(thread);
       __atomic_store_n(&thread->publish_previous, NULL, __ATOMIC_RELAXED);
       thread->publish_next = NULL;
