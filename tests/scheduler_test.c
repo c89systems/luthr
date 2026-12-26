@@ -2009,6 +2009,13 @@ static int hold_for_queued_return(lua_State *L) {
   return 0;
 }
 
+static int wait_for_queued_peer(lua_State *L) {
+  (void)L;
+  while (!luaSC_complete(&fixture->tasks[3]))
+    sched_yield();
+  return 0;
+}
+
 static void queued_native_return(struct fixture *f, int timed) {
   f->poll_time_ns = 1;
   initlimits(f, 2, 2);
@@ -2017,7 +2024,13 @@ static void queued_native_return(struct fixture *f, int timed) {
   managed(f->main, "hold", hold_for_queued_return);
   lua_pushcfunction(f->main, blocked_leaf);
   lua_setglobal(f->main, "gate");
-  submit(f, 0, "gate(); return 40", 0);
+  lua_pushcfunction(f->main, wait_for_queued_peer);
+  lua_setglobal(f->main, "wait_peer");
+  /* With a fixed quantum the return keeps its slot until the next C
+   * call. The other slot stays occupied, so a worker must notice the
+   * stalled offer and run the peer submitted during reentry. */
+  submit(f, 0, timed ? "gate(); return 40" : "gate(); wait_peer(); return 40",
+         0);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
