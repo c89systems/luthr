@@ -33,6 +33,14 @@
 
 LUAI_FUNC unsigned luaS_hash (const char *str, size_t len, unsigned seed);
 
+/* Mix aligned buffer addresses with the 32-bit golden ratio multiplier.
+** The high half of the scaled product selects a row for any cache size.
+** The address is only a hint. Callers must still compare the bytes. */
+l_sinline unsigned luaS_cstringset (const char *str) {
+  uint32_t hash = point2uint(str) * UINT32_C(0x9e3779b9);
+  return cast_uint((cast(uint64_t, hash) * STRCACHE_N) >> 32);
+}
+
 /* Fixed-size comparisons let the compiler inline short cache probes.
 ** The ends can overlap, but neither read extends past the input. */
 l_sinline int luaS_samebytes (const char *a, const char *b, size_t len) {

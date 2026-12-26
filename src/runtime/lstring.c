@@ -841,7 +841,7 @@ l_sinline __attribute__((always_inline)) TString *borrowshort (
   if (result != NULL) {
     if (cache->epoch != g->strcache_epoch)
       resetentries(cache, g->strcache_epoch);
-    set = cstring ? point2uint(str) % STRCACHE_N : shortstringset(str, len);
+    set = cstring ? luaS_cstringset(str) : shortstringset(str, len);
     /* A new row suggests the source has moved. Overwriting the candidate
     ** on every mutation of a fixed buffer would require another cache
     ** line transfer without improving hits at that address. */
@@ -957,7 +957,7 @@ l_sinline TString *cachedname (const uintptr_t *row, const char *str,
 ** a longer name at the same address. Measure the input only on a miss. */
 TString *luaS_borrowcstring (lua_State *L, const char *str) {
   const LuaStringCache *cache = L->strcache;
-  unsigned set = point2uint(str) % STRCACHE_N;
+  unsigned set = luaS_cstringset(str);
   size_t len = 0;
   if (cache == NULL) return NULL;
   if (cache->epoch == G(L)->strcache_epoch) {
@@ -993,7 +993,7 @@ TString *luaS_borrowfield (lua_State *L, const char *k) {
 }
 
 TString *luaS_new (lua_State *L, const char *str) {
-  unsigned set = point2uint(str) % STRCACHE_N;
+  unsigned set = luaS_cstringset(str);
   uintptr_t *row = stringcacherow(L, set);
   TString *result;
   if (row != NULL && (result = cachedname(row, str, 0)) != NULL) {

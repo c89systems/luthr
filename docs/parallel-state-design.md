@@ -1042,10 +1042,13 @@ executes Lua bytecode.
 
 ### Interned strings
 
-When a short C string first fills an empty address row, the weak
-native string cache remembers it as a candidate for other
-empty rows. A reader checks the cache epoch and compares C strings
-through the terminating zero. Only a miss needs a separate length scan.
+The weak native string cache selects a row by multiplying the low
+32 bits of the buffer address by a golden ratio constant, then scaling
+the 32-bit result to the row count. The address only guides the search.
+When a short C string first fills an empty row, the cache remembers it
+as a candidate for other empty rows. A reader checks the cache epoch
+and compares C strings through the terminating zero. Only a miss needs
+a separate length scan.
 A hit fills the new row. Long strings and strings with embedded zeros cannot become
 candidates. Changing the contents of a fixed buffer leaves the candidate
 alone.
@@ -1061,7 +1064,9 @@ even if the cache holds a longer binary key with the same prefix.
 before releasing the claim if its length is within the native work
 limit. A private `lua_setfield` checks the cached name before looking
 up the receiver. It needs an interned name and a table without a
-metatable. Its claim covers the store and stack pop.
+metatable. When the maximum combined length of the row's interned names
+fits in the budget, the caller can skip measuring each candidate while
+still comparing its full contents. The claim covers the store and stack pop.
 On a miss, both operations release the claim with the stack unchanged.
 They can then use one storage ticket for the cache and intern table
 before falling back to the managed API.

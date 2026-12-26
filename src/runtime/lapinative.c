@@ -13,7 +13,7 @@
 l_sinline TString *cachedcstring (lua_State *L, const char *s, int field) {
   const LuaStringCache *cache = L->strcache;
   if (cache != NULL && cache->epoch == G(L)->strcache_epoch) {
-    const uintptr_t *row = cache->entries[point2uint(s) % STRCACHE_N];
+    const uintptr_t *row = cache->entries[luaS_cstringset(s)];
     size_t remaining = LUA_NATIVE_WORK_SLICE;
     for (int j = 0; j < STRCACHE_M; ++j) {
       uintptr_t entry = row[j];
@@ -23,7 +23,9 @@ l_sinline TString *cachedcstring (lua_State *L, const char *s, int field) {
       if (entry & LUA_CACHE_BINARY) continue;
       ts = cast(TString *, entry);
       if (field && !strisinterned(ts)) continue;
-      len = tsslen(ts);
+      /* Skip accounting when the entire row of interned names fits. */
+      len = field && LUAI_MAXSHORTLEN <= LUA_NATIVE_WORK_SLICE / STRCACHE_M
+          ? 0 : tsslen(ts);
       if (len > remaining) continue;
       if (strcmp(s, field ? getshrstr(ts) : getstr(ts)) == 0) return ts;
       remaining -= len;

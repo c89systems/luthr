@@ -5,6 +5,7 @@
 #include <lauxlib.h>
 #include <lgc.h>
 #include <lscheduler.h>
+#include <lstring.h>
 #include <ltable.h>
 #include <lualib.h>
 #include <sched.h>
@@ -2526,10 +2527,40 @@ static void check_cached_strings(lua_State *L) {
   require(lua_gettop(L) == top);
 }
 
+/* Reuse one address for different names at the intern limit. Cross the
+ * small hash limit with a live table and keep the longer prefix distinct. */
+static void check_cached_field_growth(lua_State *L) {
+  char key[LUAI_MAXSHORTLEN + 2];
+  memset(key, 'x', sizeof(key));
+  key[LUAI_MAXSHORTLEN + 1] = '\0';
+  lua_createtable(L, 0, 16);
+  for (int i = 0; i < 18; ++i) {
+    key[LUAI_MAXSHORTLEN - 1] = (char)('a' + i);
+    key[LUAI_MAXSHORTLEN] = '\0';
+    lua_pushstring(L, key);
+    lua_setfield(L, -2, key);
+  }
+  key[LUAI_MAXSHORTLEN] = 'z';
+  lua_pushinteger(L, 42);
+  lua_setfield(L, -2, key);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_getfield(L, -1, key) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  key[LUAI_MAXSHORTLEN] = '\0';
+  for (int i = 17; i >= 0; --i) {
+    key[LUAI_MAXSHORTLEN - 1] = (char)('a' + i);
+    require(lua_getfield(L, -1, key) == LUA_TSTRING);
+    require(strcmp(lua_tostring(L, -1), key) == 0);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+}
+
 static int populate_cached_fields(lua_State *L) {
   char key[] = "before";
   static const char first[] = "first";
   check_cached_strings(L);
+  check_cached_field_growth(L);
   lua_createtable(L, 0, 8);
   lua_pushinteger(L, 10);
   lua_setfield(L, 2, key);
