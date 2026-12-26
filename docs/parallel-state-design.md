@@ -1217,6 +1217,10 @@ snapshot, so a concurrent allocation can change the total between calls.
 During both young and major sweeps, a worker's page claim keeps the mark
 stamp stable. The slot scan uses that stamp throughout the batch and checks
 age and colour together after checking publication and the birth flags.
+On shared pages, a task releases private ownership of an object before
+publishing its slot. When a task transfers a whole page, it releases
+private ownership before enrolling the page for sweeping. The worker
+can therefore test the mark without looking up the task owner again.
 Only bare table pages carry packed marks. The worker knows the type and
 original allocation size of each published slot on those pages. It still
 checks for separate array or hash storage before returning a dead table.
@@ -1340,7 +1344,9 @@ the detached and remaining lists. It reuses links within each run and
 splices the runs together when their destinations change. The first
 unclaimed object stays at the head of the next batch.
 
-Workers return detached blocks outside the mutex. The collector holds
+Workers return detached blocks outside the mutex. Inline host stacks
+use the object list, so their block headers already contain untagged
+page addresses. A worker only relinks the blocks on return. The collector holds
 back the detached stacks from the final allocation batch until the
 pooled pages have been swept. This keeps the credit from that batch
 from delaying the remaining page work. A worker with a full batch

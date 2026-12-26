@@ -3085,14 +3085,20 @@ static void returnswept (lua_State *L, LuaSweepWork *work, LuaAllocPage *page,
   *returned = (LuaSweepReturns){0};
 }
 
-l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
-                            LuaAllocBlock *block, l_mem bytes) {
-  __atomic_store_n(&block->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
+l_sinline void linkreturn (LuaSweepReturns *returned, LuaAllocBlock *block,
+                          l_mem bytes) {
   block->block.link.next = returned->first;
   if (returned->first == NULL) returned->last = block;
   returned->first = block;
   returned->bytes += bytes;
   returned->count++;
+}
+
+/* Only slots enumerated by the page sweep carry publication flags. */
+l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
+                            LuaAllocBlock *block, l_mem bytes) {
+  __atomic_store_n(&block->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
+  linkreturn(returned, block, bytes);
 }
 
 /* An inline host stack is only constructed in builds without user state
@@ -3107,7 +3113,10 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
     lua_State *thread = gco2th(ready);
     LX *body = cast(LX *, cast_charp(thread) - offsetof(LX, l));
     LuaAllocBlock *block = cast(LuaAllocBlock *, body) - 1;
-    LuaAllocPage *owner = luaMP_page(block);
+    /* Host stacks stay on the object list until detachment. Their
+    ** allocation prefix already holds the untagged page address. */
+    LuaAllocPage *owner = cast(LuaAllocPage *, luaMP_header(block));
+    lua_assert(owner == luaMP_page(block));
     lua_assert(thread->inline_stack && luaC_alloclink(ready) == &block->block.link.object);
     ready = block->block.link.object;
     count++;
@@ -3118,7 +3127,7 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
       returnswept(L, work, page, &returned);
       page = owner;
     }
-    appendswept(&returned, page, block, sizeof(LuaHostThread));
+    linkreturn(&returned, block, sizeof(LuaHostThread));
   }
   returnswept(L, work, page, &returned);
   /* Mixed claims already count the detached and ordinary objects. */
@@ -3140,13 +3149,16 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
   if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
     return 0;
   marked = luaC_peekmarked(object);
-  if (work->kind == SWEEP_YOUNG && (marked & AGEBITS) > G_SURVIVAL_CLEAN)
+  lua_assert((work->kind == SWEEP_YOUNG) == ((state & LUA_MARK_YOUNG) != 0));
+  if ((state & LUA_MARK_YOUNG) && (marked & AGEBITS) > G_SURVIVAL_CLEAN)
     return 0;
   tt = bare ? LUA_VTABLE : object->tt;
   lua_assert(tt == object->tt);
   lua_assert(!bare || gco2t(object)->inline_bytes == LUA_TABLE_FIRST_BYTES);
-  dead = luaC_unmarked(state, marked) &&
-         !(bare ? luaC_tasktable(gco2t(object)) : luaC_taskobject(object));
+  /* Shared pages publish individual slots after promotion. Whole task
+  ** pages lose private ownership before joining the sweep directory. */
+  lua_assert(!luaC_taskobject(object));
+  dead = luaC_unmarked(state, marked);
   if (dead && (tt == LUA_VUSERDATA || tt == LUA_VLNGSTR)) {
     appendswept(returned, work->page, block, leafsize(object));
   }

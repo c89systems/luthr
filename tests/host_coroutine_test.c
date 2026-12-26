@@ -2393,6 +2393,47 @@ static void check_record(lua_State *co, int value) {
   lua_pop(co, 1);
 }
 
+/* Keep sparse completed stacks while recycling their neighbours. A result
+ * must stay alive exactly as long as its stack retains it. */
+static void check_recycled_results(lua_State *L) {
+  int top = lua_gettop(L);
+  require(luaL_dostring(L, "return setmetatable({}, {__mode='v'})") == LUA_OK);
+  int weak = lua_gettop(L);
+  lua_newtable(L);
+  int kept = lua_gettop(L);
+  for (int batch = 0; batch < 2; ++batch) {
+    for (int i = 1; i <= 256; ++i) {
+      int n, id = batch * 256 + i;
+      lua_State *co = lua_newthread(L);
+      lua_pushcfunction(co, identity);
+      push_record(co, id);
+      require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+      require(lua_checkstack(co, 1));
+      lua_pushvalue(co, -1);
+      lua_xmove(co, L, 1);
+      lua_rawseti(L, weak, id);
+      if (i % 16 == 0)
+        lua_rawseti(L, kept, id);
+      else
+        lua_pop(L, 1);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    for (int id = 1; id <= (batch + 1) * 256; ++id) {
+      int type = lua_rawgeti(L, weak, id);
+      if (id % 16 == 0) {
+        require(type == LUA_TTABLE);
+        check_record(L, id);
+        require(lua_rawgeti(L, kept, id) == LUA_TTHREAD);
+        require(lua_topointer(lua_tothread(L, -1), -1) == lua_topointer(L, -2));
+        lua_pop(L, 1);
+      } else
+        require(type == LUA_TNIL);
+      lua_pop(L, 1);
+    }
+  }
+  lua_settop(L, top);
+}
+
 /* Collect while one stack is suspended and another has borrowed the
  * pages. Alternate direct results and a capture on the GC object list. */
 static void check_suspended_publication(lua_State *L) {
@@ -2752,6 +2793,7 @@ int main(int argc, char **argv) {
   check_reference_handoff(L);
   check_storage(L);
   check_allocation_handoff(L);
+  check_recycled_results(L);
   check_suspended_publication(L);
   check_host_lifetime(L);
   check_host_table_steps(L);
