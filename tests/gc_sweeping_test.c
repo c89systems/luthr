@@ -614,7 +614,11 @@ int main(int argc, char **argv) {
   lua_gc(state, LUA_GCCOLLECT);
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   lua_gc(state, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
-  execute(state, "rows={}; for i=1,4096 do rows[i]={i}; local dead={i} end");
+  /* The same page can hold one-cell rows and rows that acquired separate
+   * storage. Sweep both while retaining neighbours of each shape. */
+  execute(state, "rows={}; for i=1,4096 do local r,dead={i},{i}; rows[i]=r; "
+                 "if i%3==0 then r[2]=i+1; dead[2]=i "
+                 "elseif i%3==1 then r.key=i+2; dead.key=i end end");
   if (strstr(argv[1], "resurrect") != NULL) {
     lua_pushliteral(state, "sweep resurrection sentinel");
     test.revive = lua_topointer(state, -1);
@@ -728,7 +732,9 @@ int main(int argc, char **argv) {
       execute(state, updates);
   }
   require(__atomic_load_n(&test.freed, __ATOMIC_RELAXED) == OBJECTS);
-  execute(state, "for i=1,4096 do assert(rows[i][1]==i) end; "
+  execute(state, "for i=1,4096 do local r=rows[i]; assert(r[1]==i); "
+                 "if i%3==0 then assert(r[2]==i+1) "
+                 "elseif i%3==1 then assert(r.key==i+2) end end; "
                  "if captures then for i=1,128 do assert(captures[i]()[1]==i) "
                  "end end; assert(progress.value==20000)");
   if (test.threads) {

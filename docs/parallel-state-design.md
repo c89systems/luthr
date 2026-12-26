@@ -176,14 +176,15 @@ side sees the conflict. A layout owner closes admission before waiting
 for an earlier claim to finish. A collector can defer that scan.
 
 The bounded writer retains the storage ticket through the value update,
-partition version changes and GC barriers. It releases the ticket before
-any wake, allocation or retry. A sibling returning a reference uses the
-partition gate. The registry directory stays fixed, so either reservation
-can validate the current layout before reading the free list or locating
-an array block. A partition writer clears its writer bit by subtracting
-one, preserving any waiter bit and observing it in the same atomic
-operation. The reservation belongs to the Lua stack, so a different host
-thread can take it on the next call.
+partition version changes and GC barriers. The writer reserves a stack
+slot but uses it only to root the registry table during a partition
+wake. It releases the ticket before any wake, allocation or retry.
+A sibling returning a reference uses the partition gate. The registry
+directory stays fixed, so either reservation can validate the current
+layout before reading the free list or locating an array block. A partition
+writer clears its writer bit by subtracting one, preserving any waiter bit
+and observing it in the same atomic operation. The reservation belongs to
+the Lua stack, so a different host thread can take it on the next call.
 
 A coroutine is outside the task nursery and has no sharing word, so
 storing a thread reference skips the promotion checks. The partition
@@ -636,7 +637,11 @@ Inside C, a raw integer read of a private table can use a short stack
 claim for an ordinary array slot or a small hash. The claim excludes
 trace arming and marking. If the read pushes full userdata, the gate
 can publish its payload address for a subsequent `lua_touserdata` query.
-This replaces the observation at `-1` and clears the old one at `-2`.
+On Linux x86-64, Linux AArch64 and Apple Silicon, the native carrier
+can publish the type and a fitting address in the same word that releases
+the claim. Narrow gates and ordinary stack claims use the separate result
+slots and recheck the marker on read. Both paths replace the observation
+at `-1` and invalidate the old one at `-2`.
 After a handoff, the next host thread reads the shifted value at `-2`
 from the stack. The stack roots the userdata. The published address
 does not keep an abandoned coroutine alive.
@@ -1212,6 +1217,9 @@ snapshot, so a concurrent allocation can change the total between calls.
 During both young and major sweeps, a worker's page claim keeps the mark
 stamp stable. The slot scan uses that stamp throughout the batch and checks
 age and colour together after checking publication and the birth flags.
+Only bare table pages carry packed marks. The worker knows the type and
+original allocation size of each published slot on those pages. It still
+checks for separate array or hash storage before returning a dead table.
 When a new allocation during sweep has already scheduled a full page
 for the next epoch, the worker goes directly to the slot scan. Otherwise
 it can check whether the entire page is dead and release it at once.

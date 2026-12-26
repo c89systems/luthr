@@ -267,7 +267,15 @@ static void build_tables(lua_State *L, void *data) {
     /* A second integer may collide in the first hash or grow the table. */
     lua_pushinteger(L, 19);
     lua_rawseti(L, -2, 8);
-    if (lua_rawgeti(L, -1, 8) != LUA_TNUMBER || lua_tointeger(L, -1) != 19)
+    /* A second read replaces the top observation. The previous userdata
+     * must still be readable at its shifted stack index. */
+    if (lua_rawgeti(L, -1, key) != LUA_TUSERDATA ||
+        lua_touserdata(L, -1) != p || lua_rawgeti(L, -2, 8) != LUA_TNUMBER ||
+        lua_tointeger(L, -1) != 19 || lua_touserdata(L, -1) != NULL ||
+        lua_touserdata(L, -2) != p)
+      return;
+    lua_pop(L, 1);
+    if (lua_touserdata(L, -1) != p)
       return;
     lua_pop(L, 1);
     if (!field_first) {

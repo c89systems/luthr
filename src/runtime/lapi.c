@@ -956,6 +956,15 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
 
 
 LUA_API void *lua_touserdata (lua_State *L, int idx) {
+#if LUA_NATIVE_RESULT_VIEW
+  /* A carrier can publish the complete address in the claim word.
+  ** Separate result slots still require the marker recheck in resultview. */
+  if (idx == -1) {
+    uint64_t view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+    if (luaX_argumenttag(view) == LUA_VUSERDATA && (view & LUA_ARGUMENT_INLINE))
+      return luaX_argumentaddress(view);
+  }
+#endif
   uint64_t argument = argumentview(L, idx);
   int tag = luaX_argumenttag(argument);
   if (tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA) {
@@ -1479,20 +1488,26 @@ static __attribute__((noinline)) Table *tryregistryreferences (
   return NULL;
 }
 
-static __attribute__((noinline)) void finishregistryreference (
-    lua_State *L, Table *table, const LuaPartNotice *notice) {
-  if (notice->flags != 0) {
-    sethvalue2s(L, L->top.p, table);
-    api_incr_top(L);
-  }
+l_sinline void leaveregistryreference (lua_State *L) {
   luaX_leavesharedread(L);
   if (l_unlikely(luaC_barriernotice(G(L)))) luaC_notifybarriers(G(L));
-  if (notice->flags != 0) {
-    luaH_notifypart(L, notice);
-    lua_lock(L);
-    L->top.p--;
-    lua_unlock(L);
-  }
+}
+
+static __attribute__((noinline)) void notifyregistryreference (
+    lua_State *L, Table *table, const LuaPartNotice *notice) {
+  sethvalue2s(L, L->top.p, table);
+  api_incr_top(L);
+  leaveregistryreference(L);
+  luaH_notifypart(L, notice);
+  lua_lock(L);
+  L->top.p--;
+  lua_unlock(L);
+}
+
+l_sinline void finishregistryreference (
+    lua_State *L, Table *table, const LuaPartNotice *notice) {
+  if (l_unlikely(notice->flags != 0)) notifyregistryreference(L, table, notice);
+  else leaveregistryreference(L);
 }
 
 static __attribute__((noinline)) int reflocked (lua_State *L, int idx) {
@@ -1690,8 +1705,12 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
       ** Do not touch the stack after the release store. */
       if (ttisfulluserdata(s2v(L->top.p - 1))) {
         Udata *u = uvalue(s2v(L->top.p - 1));
-        luaX_setresults(&L->stack_gate, luaX_packuserdata(u), 0);
-        if (carrier) return result;
+        uint64_t view = luaX_packuserdata(u);
+        if (carrier) {
+          luaA_publishtop(L, view);
+          return result;
+        }
+        luaX_setresults(&L->stack_gate, view, 0);
       }
       luaX_leaveboundedvalue(L, carrier ? LUA_VALUE_NATIVE : LUA_VALUE_BOUNDED);
       return result;

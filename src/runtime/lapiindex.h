@@ -18,16 +18,21 @@ l_sinline ptrdiff_t luaA_relativediff (lua_State *L, int idx) {
   return idx + 1;
 }
 
-/* A native copy leaves the arguments intact. Release the claim with
-** the copied type, without borrowing the value or its storage. */
-l_sinline LUA_ARM_INLINE void luaA_publishcopy (lua_State *L,
-                                                const TValue *source) {
-  uint64_t view = LUA_ARGUMENT_TAG(ttypetag(source));
+/* Release a native carrier claim with a single top-relative observation.
+** Narrow gates publish the observation before its marker. */
+l_sinline LUA_ARM_INLINE void luaA_publishtop (lua_State *L, uint64_t view) {
 #if LUA_NATIVE_RESULT_VIEW
   __atomic_store_n(&L->stack_gate.native_state, view, __ATOMIC_RELEASE);
 #else
   luaX_setresults(&L->stack_gate, view, 0);
 #endif
+}
+
+/* A native copy leaves the arguments intact. Publish only the type,
+** without borrowing the value or its storage. */
+l_sinline LUA_ARM_INLINE void luaA_publishcopy (lua_State *L,
+                                                const TValue *source) {
+  luaA_publishtop(L, LUA_ARGUMENT_TAG(ttypetag(source)));
 }
 
 /* test for pseudo index */
