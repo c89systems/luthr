@@ -91,18 +91,18 @@ void luaE_setdebt (global_State *g, l_mem debt) {
 }
 
 /* Keep active frames at stable addresses, including their debug handles and
-** continuations. Two frames live with the thread. Additional blocks
-** share the largest small frame-pool size class. */
+** continuations. Two frames live with the thread. Split the warm reserve
+** into two blocks that each fit the 256-byte pool on 64-bit hosts. */
 typedef struct LuaCallBlock {
   struct LuaCallBlock *previous;
   unsigned count;
   CallInfo frames[];
 } LuaCallBlock;
 
-enum { CALL_BLOCK_FRAMES = 6 };
+enum { CALL_WARM_FRAMES = 3, CALL_BLOCK_FRAMES = 2 * CALL_WARM_FRAMES };
 #define callblockbytes(n) \
   (offsetof(LuaCallBlock, frames) + (n) * sizeof(CallInfo))
-#define CALL_CACHE_BYTES callblockbytes(CALL_BLOCK_FRAMES)
+#define CALL_CACHE_BYTES (2 * callblockbytes(CALL_WARM_FRAMES))
 
 _Static_assert(callblockbytes(CALL_BLOCK_FRAMES) <= LUA_ALLOC_MAX,
                "call blocks must use the dedicated frame pool");
@@ -138,7 +138,8 @@ void luaE_prepareframes (lua_State *L) {
 }
 
 CallInfo *luaE_extendCI (lua_State *L, int err) {
-  unsigned count = CALL_BLOCK_FRAMES;
+  unsigned count = L->call_bytes < CALL_CACHE_BYTES
+                   ? CALL_WARM_FRAMES : CALL_BLOCK_FRAMES;
   size_t bytes = callblockbytes(count);
   LuaCallBlock *block = cast(LuaCallBlock *, luaM_allocframes(L, bytes));
   CallInfo *previous;

@@ -483,7 +483,7 @@ static void startup_strings(void) {
 
 static void trim_idle_stacks(lua_State *L, int generational) {
   lua_State *large, *moved, *frames, *packed;
-  size_t frame_capacity;
+  size_t first_block, frame_capacity;
   int packed_size, initial_size;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
@@ -508,11 +508,14 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   frames = lua_newthread(L);
   initial_size = stacksize(frames);
   lua_lock(frames);
-  for (int i = 0; i < 5; i++)
+  require(luaE_extendCI(frames, 1) != NULL);
+  first_block = frames->call_bytes;
+  for (int i = 1; i < 5; i++)
     require(luaE_extendCI(frames, 1) != NULL);
   lua_unlock(frames);
   frame_capacity = frames->call_bytes;
-  require(frame_capacity > 0 && stacksize(frames) == initial_size);
+  require(first_block > 0 && frame_capacity > 5 * first_block);
+  require(stacksize(frames) == initial_size);
 
   packed = lua_newthread(L);
   require(lua_checkstack(packed, 80));
@@ -535,6 +538,21 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   require(stacksize(packed) == packed_size && lua_tointeger(packed, -1) == 80);
   require(lua_gc(L, LUA_GCCOLLECT) == 0);
   require(stacksize(moved) < 1024 && lua_tointeger(moved, -1) == 73);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(frames->call_bytes == 2 * first_block);
+  /* Cross the warm reserve twice, with a full trim between calls. */
+  for (int i = 0; i < 2; ++i) {
+    require(luaL_loadstring(frames, "local function f(n) if n==0 then "
+                                    "return 0 end return 1+f(n-1) end "
+                                    "return f(12)") == LUA_OK);
+    require(lua_pcall(frames, 0, 1, 0) == LUA_OK);
+    require(lua_tointeger(frames, -1) == 12);
+    require(frames->call_bytes > 2 * first_block);
+    lua_pop(frames, 1);
+    for (int j = 0; j < 3; j++)
+      require(lua_gc(L, LUA_GCCOLLECT) == 0);
+    require(frames->call_bytes == 2 * first_block);
+  }
   for (int i = 0; i < 2; ++i) {
     require(lua_closethread(packed, NULL) == LUA_OK);
     require(lua_gettop(packed) == 0);
