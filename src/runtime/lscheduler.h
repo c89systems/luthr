@@ -119,6 +119,7 @@ struct LuaCarrier {
 
 enum {
   LUA_SCHEDULER_IDLE_STACKS = 64,
+  LUA_CARRIER_SMALL = 8,
   LUA_CARRIER_BLOCK = 32,
   LUA_DEFAULT_THREAD_LIMIT = 10000
 };
@@ -215,8 +216,17 @@ l_sinline unsigned luaSC_workercount (const LuaScheduler *s) {
   return __atomic_load_n(&s->created, __ATOMIC_ACQUIRE);
 }
 
+/* Subdivide only the first block. Small engines pay for fewer records
+** without multiplying the directory size at the default worker limit. */
+l_sinline unsigned luaSC_blockindex (unsigned index) {
+  if (index < LUA_CARRIER_BLOCK) return index / LUA_CARRIER_SMALL;
+  return index / LUA_CARRIER_BLOCK + LUA_CARRIER_BLOCK / LUA_CARRIER_SMALL - 1;
+}
+
 l_sinline LuaCarrier *luaSC_carrier (const LuaScheduler *s, unsigned index) {
-  return &s->carriers[index / LUA_CARRIER_BLOCK][index % LUA_CARRIER_BLOCK];
+  unsigned offset = index < LUA_CARRIER_BLOCK ? index % LUA_CARRIER_SMALL
+                                              : index % LUA_CARRIER_BLOCK;
+  return &s->carriers[luaSC_blockindex(index)][offset];
 }
 
 l_sinline unsigned luaSC_carrierlimit (const LuaScheduler *s) {

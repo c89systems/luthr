@@ -97,6 +97,11 @@ calls. Bindings still need to coordinate access to shared native resources.
 
 ## Growth and retirement
 
+The scheduler allocates worker records in groups of eight for the first
+32 workers and groups of 32 thereafter. The directory covers the configured
+limit, but only groups needed for startup or expansion get storage. Existing
+records keep their addresses as the pool grows.
+
 The scheduler reserves one stable carrier record under its mutex and
 allows one creation in flight. Before starting a worker or waiting for
 publication, the task releases its managed slot and withdraws from VM

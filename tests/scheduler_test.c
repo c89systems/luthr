@@ -80,7 +80,8 @@ static int observe_trace_pause, delay_return;
 
 void *__real_luaM_allocscheduler(lua_State *, size_t);
 void *__wrap_luaM_allocscheduler(lua_State *L, size_t size) {
-  if (size == LUA_CARRIER_BLOCK * sizeof(LuaCarrier) &&
+  if ((size == LUA_CARRIER_SMALL * sizeof(LuaCarrier) ||
+       size == LUA_CARRIER_BLOCK * sizeof(LuaCarrier)) &&
       __atomic_exchange_n(&fail_carrier_block, 0, __ATOMIC_RELAXED))
     return NULL;
   return __real_luaM_allocscheduler(L, size);
@@ -4632,9 +4633,9 @@ static void standby_carriers(struct fixture *f) {
 }
 
 static void native_worker_creation(struct fixture *f, int shutdown,
-                                   int block_failure) {
+                                   unsigned block_failure) {
   LuaScheduler *s = &f->scheduler;
-  unsigned initial = block_failure ? LUA_CARRIER_BLOCK : 3;
+  unsigned initial = block_failure ? block_failure : 3;
   initlimits(f, initial - 1, 2);
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
@@ -6338,9 +6339,11 @@ int main(int argc, char **argv) {
     standby_carriers(f);
   else if (strcmp(argv[1], "worker_creation_failure") == 0)
     native_worker_creation(f, 0, 0);
-  else if (strcmp(argv[1], "worker_block_failure") == 0)
-    native_worker_creation(f, 0, 1);
-  else if (strcmp(argv[1], "worker_creation_shutdown") == 0)
+  else if (strcmp(argv[1], "worker_block_failure") == 0) {
+    native_worker_creation(f, 0, LUA_CARRIER_SMALL);
+    memset(f, 0, sizeof(*f));
+    native_worker_creation(f, 0, LUA_CARRIER_BLOCK);
+  } else if (strcmp(argv[1], "worker_creation_shutdown") == 0)
     native_worker_creation(f, 1, 0);
   else if (strcmp(argv[1], "idle_affinity") == 0)
     idle_affinity(f);

@@ -879,8 +879,14 @@ static void publishcapacity (LuaScheduler *s, unsigned started) {
       limit | cast(uint32_t, state), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
 }
 
-static int ensurecarrierblock (lua_State *L, LuaCarrier **block) {
-  size_t size = LUA_CARRIER_BLOCK * sizeof(LuaCarrier);
+static size_t carrierbytes (size_t block) {
+  return (block < LUA_CARRIER_BLOCK / LUA_CARRIER_SMALL
+          ? LUA_CARRIER_SMALL : LUA_CARRIER_BLOCK) * sizeof(LuaCarrier);
+}
+
+static int ensurecarrierblock (lua_State *L, LuaScheduler *s, unsigned index) {
+  LuaCarrier **block = &s->carriers[index];
+  size_t size = carrierbytes(index);
   LuaCarrier *fresh, *empty = NULL;
   if (__atomic_load_n(block, __ATOMIC_ACQUIRE) != NULL) return 0;
   fresh = luaM_allocscheduler(L, size);
@@ -944,7 +950,6 @@ static void reapcarrier (LuaScheduler *s) {
 
 static int growcarrier (lua_State *L, LuaScheduledTask *task, int route) {
   LuaScheduler *s = task->scheduler;
-  LuaCarrier **block;
   unsigned started;
   int status;
  retry:
@@ -959,13 +964,13 @@ static int growcarrier (lua_State *L, LuaScheduledTask *task, int route) {
   else if (started >= luaSC_carrierlimit(s) ||
            (!route && backednative(s) == nativeceiling(s)))
     status = route ? NATIVE_NO_ROUTE : 0;
-  else if (__atomic_load_n(block = &s->carriers[started / LUA_CARRIER_BLOCK],
+  else if (__atomic_load_n(&s->carriers[luaSC_blockindex(started)],
                           __ATOMIC_ACQUIRE) == NULL) {
     /* A backing allocation can enter the collector or the host allocator.
     ** Hold neither the scheduler lock nor its creation reservation. */
     unlock(s);
     lua_lock(L);
-    status = ensurecarrierblock(L, block);
+    status = ensurecarrierblock(L, s, luaSC_blockindex(started));
     lua_unlock(L);
     luaSC_releaseslot(task);
     if (status != 0) return status;
@@ -2765,7 +2770,7 @@ static void destroywaits (LuaScheduler *s) {
 }
 
 static size_t carrierdirectory (unsigned limit) {
-  return cast_sizet((limit - 1) / LUA_CARRIER_BLOCK) + 1;
+  return cast_sizet(luaSC_blockindex(limit - 1)) + 1;
 }
 
 static void freecarriers (lua_State *L, LuaScheduler *s) {
@@ -2774,7 +2779,7 @@ static void freecarriers (lua_State *L, LuaScheduler *s) {
   for (unsigned i = 0; i < s->initialized_carriers; i++)
     luaX_checksync(pthread_cond_destroy(&luaSC_carrier(s, i)->changed));
   for (size_t i = 0; i < count && s->carriers[i] != NULL; i++)
-    luaM_freescheduler(L, s->carriers[i], LUA_CARRIER_BLOCK * sizeof(LuaCarrier));
+    luaM_freescheduler(L, s->carriers[i], carrierbytes(i));
   luaM_freescheduler(L, s->carriers, sizeof(*s->carriers) * count);
   s->carriers = NULL;
 }
@@ -2901,8 +2906,8 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
     if (luaD_rawrunprotected(L, initcollectors, s) != LUA_OK) status = ENOMEM;
     L->top.p = restorestack(L, top);
   }
-  for (i = 0; status == 0 && i <= config->slots; i += LUA_CARRIER_BLOCK)
-    status = ensurecarrierblock(L, &s->carriers[i / LUA_CARRIER_BLOCK]);
+  for (i = 0; status == 0 && i <= luaSC_blockindex(config->slots); i++)
+    status = ensurecarrierblock(L, s, i);
   if (status != 0) {
     if (initialized != 0) freecollectors(s);
     while (initialized != 0)
