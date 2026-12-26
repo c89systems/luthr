@@ -3148,8 +3148,22 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
   lua_assert(!(state & LUA_MARK_ACTIVE));
   if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
     return 0;
-  marked = luaC_peekmarked(object);
   lua_assert((work->kind == SWEEP_YOUNG) == ((state & LUA_MARK_YOUNG) != 0));
+  /* Userdata always carry their own mark. A dead payload and its user
+  ** values occupy one block. Survivors still need ordinary aging. */
+  if (!bare && object->tt == LUA_VUSERDATA) {
+    marked = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
+    if ((state & LUA_MARK_YOUNG) && (marked & AGEBITS) > G_SURVIVAL_CLEAN)
+      return 0;
+    lua_assert(!luaC_taskobject(object) && marked != LUA_TASK_PAGE_MARK);
+    if (luaC_unmarked(state, marked)) {
+      lua_assert(!tofinalize(object));
+      appendswept(returned, work->page, block, userdatasize(gco2u(object)));
+    }
+    else sweepslot(L, work, block, header);
+    return 1;
+  }
+  marked = luaC_peekmarked(object);
   if ((state & LUA_MARK_YOUNG) && (marked & AGEBITS) > G_SURVIVAL_CLEAN)
     return 0;
   tt = bare ? LUA_VTABLE : object->tt;
@@ -3159,7 +3173,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
   ** pages lose private ownership before joining the sweep directory. */
   lua_assert(!luaC_taskobject(object));
   dead = luaC_unmarked(state, marked);
-  if (dead && (tt == LUA_VUSERDATA || tt == LUA_VLNGSTR)) {
+  if (dead && tt == LUA_VLNGSTR) {
     appendswept(returned, work->page, block, leafsize(object));
   }
   else if (tt == LUA_VSHRSTR) {
@@ -3306,26 +3320,24 @@ static __attribute__((noinline)) void sweep_page_batch (
       unsigned count = 0;
       unsigned state = luaC_markstate(g);
       unsigned stamp = work->kind == SWEEP_MAJOR ? state & MAJORBITS : 0;
-      int young = 0;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
         LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
         /* Our claim pins the mark stamp. A major sweep neither ages nor
-        ** rewrites a survivor. Only inspect a published slot with no birth
-        ** flags, and keep the ordinary recheck for possible resurrection. */
+        ** rewrites a survivor. Before any minor cycle, SWEEP_OLD visits
+        ** every enrolled page regardless of its young epoch. Only skip
+        ** published slots without birth flags. */
         if (stamp && luaMP_header(block) ==
                      (cast(uintptr_t, page) | LUA_BLOCK_COLLECTABLE)) {
           GCObject *o = cast(GCObject *, block + 1);
           lu_byte marked = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
           if ((marked & MAJORBITS) == stamp) {
-            young |= o->tt != LUA_VSHRSTR && (marked & AGEBITS) <= G_SURVIVAL_CLEAN;
             count++;
             continue;
           }
         }
         count += sweeppagedslot(L, work, &returned, block, birth, state, 0);
       }
-      if (young) luaMP_young(page, g->sweep_plan.epoch + 1);
       work->count = count;
     }
     returnswept(L, work, page, &returned);

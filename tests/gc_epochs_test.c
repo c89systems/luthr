@@ -234,8 +234,6 @@ static void mature_string_page(lua_State *state) {
 }
 
 static void mature_userdata_page(lua_State *state, size_t size) {
-  lua_gc(state, LUA_GCGEN);
-  lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   int *payload = lua_newuserdatauv(state, size, 1);
   *payload = 43;
   GCObject *object = (GCObject *)((char *)payload - udatamemoffset(1));
@@ -243,7 +241,12 @@ static void mature_userdata_page(lua_State *state, size_t size) {
   watched_page = luaMP_page(old);
   require(watched_page != NULL);
   require(luaMP_header(old) & LUA_BLOCK_COLLECTABLE);
+  /* The page has no new births across consecutive major sweeps.
+   * Entering generational mode must still visit and age its survivor. */
   lua_gc(state, LUA_GCCOLLECT);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(lua_gc(state, LUA_GCGEN) == LUA_GCINC);
+  lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   require(getage(object) == G_OLD);
   page_visits = 0;
   minor(state);
@@ -267,7 +270,11 @@ static void mature_userdata_page(lua_State *state, size_t size) {
     watched_page = luaMP_page(old);
     full_visits = 0;
     for (unsigned i = 0; i < watched_page->capacity; i++) {
-      lua_newuserdatauv(state, size, 1);
+      /* Mix both userdata layouts in the same class as the old survivor. */
+      int values = i % 2;
+      size_t bytes = size + udatamemoffset(1) - udatamemoffset(values);
+      lua_newuserdatauv(state, bytes, values);
+      require(lua_rawlen(state, -1) == bytes);
       lua_pop(state, 1);
     }
     minor(state);

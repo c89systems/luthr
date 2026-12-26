@@ -745,8 +745,10 @@ host allocator go through deferred reclamation.
 
 The worker can release a full, unowned page after checking every slot.
 On a partially live page it batches dead table headers with other reclaimed
-slots. For userdata it counts the payload and the header for the actual
-number of user values, including zero.
+slots. Userdata carry their mark directly in the object header. The
+worker reads it once to check age and liveness, then batches a dead
+object with the charge for its payload and actual number of user values,
+including zero. Live young userdata follow the ordinary aging rules.
 
 The main thread owns a page directory. Other coroutines use the current
 execution slot's cache or borrow the VM's host cache when available. They
@@ -1234,7 +1236,9 @@ young sweep, an old object keeps the page live even if its minor mark
 differs from the current stamp.
 In a major sweep, a published slot with the current stamp and no birth
 flags counts as live. The worker can skip its outgoing references and
-leave its age unchanged. A lookup can still revive a short string, so the
+leave its age unchanged. These survivors need no update to the page's
+young epoch. Before minor collections resume, the collector visits every
+enrolled page to age survivors. A lookup can still revive a short string, so the
 worker rechecks the string under its intern bucket lock before reusing
 the slot. A busy bucket defers reclamation until a later sweep attempt.
 
