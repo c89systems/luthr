@@ -26,7 +26,7 @@
 
 enum { OBJECTS = 4096 };
 static _Thread_local size_t sweep_limit;
-static _Thread_local unsigned detached_limit, detached_scanned;
+static _Thread_local unsigned detached_limit, detached_scanned, detached_total;
 static _Thread_local lua_State *sizing_owner;
 static _Thread_local const void *sizing_table;
 static _Thread_local unsigned sizing_attempts;
@@ -134,6 +134,10 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   int candidate = 0, detached_only = work->next == NULL;
   for (object = work->detached; object != NULL; object = luaC_allocnext(object))
     require(++detached <= LUA_TRACE_BATCH);
+  if (work->kind == SWEEP_YOUNG) {
+    require(detached * sizeof(LuaHostThread) <= LUA_ALLOC_PAGE_MAX);
+    detached_total += detached;
+  }
   if (work->phase == SWEEP_THREADS && detached_limit)
     require(detached <= detached_limit);
   if (work->page != NULL) {
@@ -381,6 +385,29 @@ static int empty_bands(lua_State *state) {
     minor(state);
     require(detached_scanned == count);
     detached_limit = 0;
+  }
+  /* Cross page and claim boundaries with a reachable sibling in the
+   * middle. Refill the pool and check that every dead stack was returned
+   * exactly once, including the deferred tail of each cohort. */
+  for (i = 0; i < 3; i++) {
+    const unsigned count = 2 * LUA_TRACE_BATCH + 7;
+    lua_State *kept = NULL;
+    for (unsigned j = 0; j <= count; j++) {
+      lua_State *child = lua_newthread(state);
+      require(lua_gettop(child) == 0);
+      lua_pushinteger(child, j);
+      if (j == count / 2)
+        kept = child;
+      else
+        lua_pop(state, 1);
+    }
+    detached_total = 0;
+    minor(state);
+    require(detached_total == count);
+    require(lua_tothread(state, -1) == kept);
+    require(lua_tointeger(kept, 1) == count / 2);
+    lua_pop(state, 1);
+    minor(state);
   }
   sizing_owner = NULL;
   lua_close(state);

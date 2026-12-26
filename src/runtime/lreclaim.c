@@ -230,6 +230,12 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
       if (thread->reclaim_pages) L->reclaim_pages = 1;
       if (*detached != o) *detached = o;
       detached = link;
+      /* An inline stack is much larger than an ordinary sweep record.
+      ** During a minor collection bound this pass to one page's worth
+      ** of stacks while keeping any smaller budget from the caller. */
+      if (work->kind == SWEEP_YOUNG &&
+          count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
+        count = LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread);
     }
     else {
       if (*tail != o) *tail = o;

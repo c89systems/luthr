@@ -996,8 +996,10 @@ three adjacent entries. Reuse requires matching the name's current bytes,
 the registry binding, the table layout and the partition revision.
 
 Empty pages of inline host coroutines enter the reuse pool after the
-last block returns and the allocator unlinks the page. A refill rebuilds
-the page and initializes every new coroutine with its own identity.
+last block returns and the allocator unlinks the page. The collector
+finds these coroutines through the object list. A refill can therefore
+leave unused slots untouched. The allocator initializes each block header
+when it reserves the slot and gives every new coroutine its own identity.
 
 With the built-in allocator and multiple scheduler slots, a full-sized
 page in the sweep directory can enter its size class's reserve even
@@ -1363,6 +1365,10 @@ The worker walks the allocation list once, preserving order in both
 the detached and remaining lists. It reuses links within each run and
 splices the runs together when their destinations change. The first
 unclaimed object stays at the head of the next batch.
+In a minor collection, detaching an inline host stack limits the batch
+to at most one allocator page's worth of these stacks. A smaller
+caller budget still applies. This bounds the work under the world
+mutex when many short-lived coroutines become unreachable together.
 
 Workers return detached blocks outside the mutex. Inline host stacks
 use the object list, so their block headers already contain untagged

@@ -1181,7 +1181,10 @@ static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
   LuaAllocationCache *cache = luaM_localcache(L);
   /* Participation keeps the cache lease stable during initialization. */
   preparepage(page, blockbytes, pool, bytes, NULL);
-  luaMP_initpage(L, page);
+  /* Inline host stacks use the object list, never a page scan. Leave
+  ** the virgin range untouched. luaM_localblock sets each header as
+  ** its stack is reserved, including after reuse of discarded backing. */
+  if (pool != LUA_ALLOC_HOST_THREAD_POOL) luaMP_initpage(L, page);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
   page->next = *poolpages(g, pool);
   page->previous = poolpages(g, pool);
