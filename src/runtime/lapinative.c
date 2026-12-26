@@ -8,15 +8,26 @@
 /* A native stack claim outside marking protects a current weak entry.
 ** The address only selects the row. Compare through the terminating zero
 ** in case the caller rewrote the buffer. Field stores need interned keys,
-** while pushes can also root a long string within the work bound. */
+** while pushes can also root a long string. Charge each comparison
+** against the same length budget, even on a collision. */
 l_sinline TString *cachedcstring (lua_State *L, const char *s, int field) {
   const LuaStringCache *cache = L->strcache;
   if (cache != NULL && cache->epoch == G(L)->strcache_epoch) {
-    uintptr_t entry = cache->entries[point2uint(s) % STRCACHE_N][0];
-    TString *ts = cast(TString *, entry);
-    if (entry && !(entry & LUA_CACHE_BINARY) &&
-        (field ? strisinterned(ts) : tsslen(ts) <= LUA_NATIVE_WORK_SLICE) &&
-        strcmp(s, field ? getshrstr(ts) : getstr(ts)) == 0) return ts;
+    const uintptr_t *row = cache->entries[point2uint(s) % STRCACHE_N];
+    size_t remaining = LUA_NATIVE_WORK_SLICE;
+    for (int j = 0; j < STRCACHE_M; ++j) {
+      uintptr_t entry = row[j];
+      TString *ts;
+      size_t len;
+      if (entry == 0) break;
+      if (entry & LUA_CACHE_BINARY) continue;
+      ts = cast(TString *, entry);
+      if (field && !strisinterned(ts)) continue;
+      len = tsslen(ts);
+      if (len > remaining) continue;
+      if (strcmp(s, field ? getshrstr(ts) : getstr(ts)) == 0) return ts;
+      remaining -= len;
+    }
   }
   return NULL;
 }

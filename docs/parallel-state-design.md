@@ -1023,8 +1023,10 @@ candidates. Changing the contents of a fixed buffer leaves the candidate
 alone.
 
 Outside marking, the preferred native carrier can use a stack claim to
-check the first entry in a C string's address row. The entry must be
-current and match the whole C string. An embedded zero ends the input
+check both entries in a C string's address row, newest first. The cache
+epoch must be current. Both comparisons share the same 1,024-byte
+length budget. An entry that exceeds the remaining budget is skipped.
+A match requires the whole C string. An embedded zero ends the input
 even if the cache holds a longer binary key with the same prefix.
 
 `lua_pushstring` can root a matching short or long string on the stack

@@ -2471,7 +2471,9 @@ static int create_native_array(lua_State *L) {
 
 static void check_cached_strings(lua_State *L) {
   char text[LUA_NATIVE_WORK_SLICE + 2];
-  const size_t lengths[] = {0, 1, 16, LUA_NATIVE_WORK_SLICE, sizeof(text) - 1};
+  const size_t lengths[] = {0, 1, 16, LUA_NATIVE_WORK_SLICE / 2,
+                            LUA_NATIVE_WORK_SLICE / 2 + 1,
+                            LUA_NATIVE_WORK_SLICE, sizeof(text) - 1};
   int top = lua_gettop(L);
   for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
     size_t len = lengths[i];
@@ -2487,6 +2489,11 @@ static void check_cached_strings(lua_State *L) {
       require(strcmp(lua_pushstring(L, text), text) == 0);
       lua_pop(L, 1);
       text[len - 1] = 'x';
+      /* The older entry can still match. Check the entire string and
+       * repeat across the combined native comparison limit. */
+      require(strcmp(lua_pushstring(L, text), text) == 0);
+      require(lua_rawlen(L, -1) == len);
+      lua_pop(L, 1);
     }
     lua_gc(L, LUA_GCCOLLECT);
     require(lua_rawlen(L, -1) == len && strcmp(lua_tostring(L, -1), text) == 0);
@@ -2507,11 +2514,17 @@ static int populate_cached_fields(lua_State *L) {
   lua_createtable(L, 0, 8);
   lua_pushinteger(L, 10);
   lua_setfield(L, 2, key);
-  lua_pushvalue(L, 1);
-  lua_setfield(L, 2, key);
   /* Reusing an address must not reuse the previous field name. */
   memcpy(key, "after", sizeof("after"));
   lua_pushinteger(L, 12);
+  lua_setfield(L, -2, key);
+  /* Both names came from this buffer. Revisit the older one, then
+   * give it a shorter prefix that matches neither cached name. */
+  memcpy(key, "before", sizeof("before"));
+  lua_pushvalue(L, 1);
+  lua_setfield(L, 2, key);
+  key[3] = '\0';
+  lua_pushinteger(L, 16);
   lua_setfield(L, -2, key);
   lua_pushlstring(L, "after\0suffix", sizeof("after\0suffix") - 1);
   lua_pushinteger(L, 13);
@@ -2542,7 +2555,7 @@ static void cached_fields(struct fixture *f) {
   submit(f, 0,
          "local input = {}; local row, target, proxy = populate(input); "
          "collectgarbage(); "
-         "assert(row.before == input and row.after == 14); "
+         "assert(row.before == input and row.after == 14 and row.bef == 16); "
          "assert(row['after\\0suffix'] == 13); "
          "assert(rawget(proxy, 'first') == nil); return target.first",
          0);
