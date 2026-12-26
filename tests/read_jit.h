@@ -1,5 +1,8 @@
 /* Shared checks for integer loops on the x86 and ARM emitters. */
 #include "lopcodes.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 static LuaLoopCode scan_code;
 static unsigned scan_finishes, scan_runs;
@@ -50,6 +53,52 @@ static void check_record_scan(lua_State *L, int denied) {
   if (!denied)
     require(closure->p->loops->allocation);
 }
+
+#if defined(__linux__)
+typedef struct {
+  lua_Alloc delegate;
+  void *context, *code;
+  size_t size;
+} CodeAllocator;
+
+static void *track_code(void *context, void *memory, size_t old, size_t size) {
+  CodeAllocator *a = context;
+  if (memory && memory == a->code) {
+    require(old == a->size && size == 0);
+    memset(memory, 0, old); /* the whole allocation must be writable again */
+    a->code = NULL;
+  }
+  return a->delegate(a->context, memory, old, size);
+}
+
+static void check_code_storage(lua_State *L) {
+  CodeAllocator a = {0};
+  long page = sysconf(_SC_PAGESIZE);
+  require(page > 0);
+  a.delegate = lua_getallocf(L, &a.context);
+  for (int custom = 0; custom <= 1; custom++) {
+    if (custom) {
+      lua_setallocf(L, track_code, &a);
+      check_record_scan(L, 0);
+    }
+    const LClosure *closure = lua_topointer(L, 1);
+    const LuaLoopSite *site = closure->p->loops;
+    a.code = site->allocation;
+    a.size = site->allocsize;
+    require(site->entry % page == 0 && site->codesize % page == 0);
+    require(a.size == site->codesize + (custom ? page - 1 : 0));
+    require(site->entry >= (uintptr_t)a.code);
+    require(site->entry - (uintptr_t)a.code <= a.size - site->codesize);
+    /* A replacement allocator can also receive built-in allocations. */
+    if (!custom)
+      lua_setallocf(L, track_code, &a);
+    lua_settop(L, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    require(a.code == NULL && G(L)->native_loop_bytes == 0);
+    lua_setallocf(L, a.delegate, a.context);
+  }
+}
+#endif
 
 static void check_collision_scan(lua_State *L, int denied) {
   lua_settop(L, 0);
@@ -432,6 +481,10 @@ static void check_read_scan(lua_State *L, int denied) {
   check_capture_resume(L, denied);
   check_record_construction(L, denied);
   check_record_scan(L, denied);
+#if defined(__linux__)
+  if (!denied)
+    check_code_storage(L);
+#endif
   check_collision_scan(L, denied);
   check_index_pair(L, denied);
   check_pair_dispatch(L, denied);

@@ -998,14 +998,16 @@ static int reservebytes (global_State *g, size_t bytes) {
   return 1;
 }
 
-/* Only whole pages within the allocator's payload become executable. Both
-** edge fragments, including any allocator metadata, stay writable. */
-static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
+/* Keep one-time emission out of the hot site lookup. Only whole pages
+** within the allocator's payload become executable. */
+static __attribute__((cold)) uintptr_t compile (lua_State *L, const Proto *p,
+                                                 LuaLoopSite *site) {
   long systempage = sysconf(_SC_PAGESIZE);
-  size_t page, codesize, bytes, estimate = 256;
+  size_t page, codesize, limit, bytes, estimate = 256;
   unsigned i;
   unsigned char *allocation, *code;
   uintptr_t address;
+  int retry;
   if (systempage <= 0 || systempage > JIT_CODE_LIMIT) return LUA_LOOP_UNAVAILABLE;
   page = cast_sizet(systempage);
   if (site->flags == LUA_CALL_RECURSIVE)
@@ -1047,10 +1049,17 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
       default: estimate += 112; break;
     }
   }
-  codesize = ((estimate + page - 1) / page) * page;
-  bytes = codesize + page - 1;
+  limit = ((estimate + page - 1) / page) * page;
+  /* The estimate includes alternatives that the emitter can fold away.
+  ** Try one page at the first size boundary. Only a failed emission can
+  ** retry, never a denied protection change or a failed allocation. */
+  codesize = limit == 2 * page ? page : limit;
+ allocate:
+  retry = 0;
+  bytes = codesize;
+  if (G(L)->allocator.function != luaAL_builtin) bytes += page - 1;
   if (!reservebytes(G(L), bytes)) return LUA_LOOP_UNAVAILABLE;
-  allocation = luaM_tryalloc(L, bytes);
+  allocation = luaM_trycode(L, bytes, page);
   if (allocation != NULL) {
     address = cast(uintptr_t, allocation);
     code = allocation + (page - address % page) % page;
@@ -1068,9 +1077,14 @@ static uintptr_t compile (lua_State *L, const Proto *p, LuaLoopSite *site) {
         return cast(uintptr_t, code);
       }
     }
-    luaM_free_(L, allocation, bytes);
+    else retry = codesize < limit;
+    luaM_freecode(L, allocation, bytes, NULL);
   }
   __atomic_fetch_sub(&G(L)->native_loop_bytes, bytes, __ATOMIC_RELAXED);
+  if (retry) {
+    codesize = limit;
+    goto allocate;
+  }
   return LUA_LOOP_UNAVAILABLE;
 }
 #endif
@@ -1123,15 +1137,20 @@ static void freenative (lua_State *L, LuaLoopSite *sites, size_t count, size_t b
       continue;
     }
 #endif
+#if LUA_PORTABLE_FLOAT_PLAN
     if (retire) luaM_retire_(L, site->allocation, site->allocsize);
+    else luaM_free_(L, site->allocation, site->allocsize);
+#else
+    /* Charge retirement once through the site array's allocation header.
+    ** Its own physical allocation size stays unchanged on release. */
+    if (retire) bytes += site->allocsize;
     else {
-#if !LUA_PORTABLE_FLOAT_PLAN
       if (mprotect(cast(void *, code), site->codesize, PROT_READ | PROT_WRITE) != 0)
         abort();  /* return writable storage to the allocator */
       __atomic_fetch_sub(&G(L)->native_loop_bytes, site->allocsize, __ATOMIC_RELAXED);
-#endif
-      luaM_free_(L, site->allocation, site->allocsize);
+      luaM_freecode(L, site->allocation, site->allocsize, sites);
     }
+#endif
   }
   if (retire) luaM_retire_(L, sites, bytes);
   else luaM_free_(L, sites, bytes);

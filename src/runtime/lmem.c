@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1754,6 +1755,30 @@ void *luaM_resizecontrol (lua_State *L, void *block, size_t osize,
 
 void *luaM_tryalloc (lua_State *L, size_t size) {
   return allocatebacking(L, size, 0, 0);
+}
+
+/* The built-in allocator accepts page-aligned blocks directly on free.
+** A host allocator supplies the complete padded request as usual. */
+__attribute__((cold)) void *luaM_trycode (lua_State *L, size_t size,
+                                          size_t alignment) {
+  void *memory;
+  if (G(L)->allocator.function == luaAL_builtin) {
+    if (posix_memalign(&memory, alignment, size) != 0) return NULL;
+  }
+  else memory = firsttry(L, NULL, 0, size);
+  if (memory != NULL) account(L, -cast(l_mem, size));
+  return memory;
+}
+
+/* An unpublished attempt has no owner. Published code remains charged
+** until the site array retires, then only its physical return is due. */
+__attribute__((cold)) void luaM_freecode (lua_State *L, void *memory,
+                                          size_t size, void *owner) {
+  int retired = owner != NULL && luaMP_retired(cast(LuaAllocBlock *, owner) - 1);
+  callfrealloc(L, memory, size, 0);
+  if (retired)
+    __atomic_fetch_sub(&G(L)->GCretired, cast(l_mem, size), __ATOMIC_RELAXED);
+  else account(L, cast(l_mem, size));
 }
 
 /* Most coroutines always allocate through a scheduler slot or the VM's

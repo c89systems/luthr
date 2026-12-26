@@ -1404,10 +1404,16 @@ tables to limit worker stack use. x86-64 counts bytes and the ARM backends
 count instructions. A location that cannot fit in the table prevents
 publication. The generated code uses the target's normal branch encodings.
 
-On Linux, each VM reserves at most 2 MiB for native code allocations,
-including alignment space. Only complete pages within an allocation
-switch to read and execute permissions. The allocator's metadata stays
-writable. Apple Silicon uses the shared arena described below.
+On Linux, each VM reserves at most 2 MiB for native code allocations.
+The built-in allocator supplies page-aligned storage. With a custom
+allocator, the VM includes up to one page minus one byte of padding in
+the reservation. Only complete pages within the allocation switch to
+read and execute permissions. When a body is estimated to need two
+pages, the emitter tries one page first. It can retry at the estimated
+size if emission fails. Allocation failure and denied execute permission
+go directly to fallback. Code bytes retire with the site's array and
+return to the allocator after write permission is restored. Apple
+Silicon uses the shared arena described below.
 
 ### Reading a field directly from a call
 

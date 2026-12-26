@@ -138,6 +138,9 @@ LUAI_FUNC void *luaM_resizecontrol (lua_State *L, void *block, size_t osize,
                                     size_t nsize);
 /* Optional exact-size storage, without an emergency collection on failure. */
 LUAI_FUNC void *luaM_tryalloc (lua_State *L, size_t size);
+/* Whole code pages have no prefix. Their site array owns retirement. */
+LUAI_FUNC void *luaM_trycode (lua_State *L, size_t size, size_t alignment);
+LUAI_FUNC void luaM_freecode (lua_State *L, void *memory, size_t size, void *owner);
 /* Bounded allocation from an admitted owner's enrolled page. */
 struct LuaHostThread;
 LUAI_FUNC struct LuaHostThread *luaM_tryhostthread (lua_State *L, int refill);
