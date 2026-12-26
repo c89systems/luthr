@@ -732,7 +732,7 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
   global_State *g = G(L);
   LuaAllocPage *pages[64];
   unsigned count = 0, i;
-  int admitted;
+  int admitted, reuse_partial;
   if (__atomic_load_n(&g->allocation_retired, __ATOMIC_ACQUIRE) == NULL &&
       __atomic_load_n(&g->allocation_returning, __ATOMIC_ACQUIRE) == NULL)
     return 0;
@@ -755,14 +755,19 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     }
   }
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  /* Workers can empty a page over several sweeps. Reuse its backing
+  ** across slots instead of cycling it through different host arenas. */
+  reuse_partial = g->allocator.function == luaAL_builtin &&
+                  __atomic_load_n(&g->scheduler_slots, __ATOMIC_RELAXED) > 1;
   for (i = 0; i < count; i++) {
     LuaAllocPage *page = pages[i];
     unsigned pool = page->pool;
-    int swept;
+    int reusable;
     luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
-    swept = page->state == LUA_PAGE_SWEPT;
+    reusable = page->state == LUA_PAGE_SWEPT || pool == LUA_ALLOC_HOST_THREAD_POOL;
     if (page->sweep_previous != NULL) {
       LuaAllocPage **cursor = luaMP_sweepcursor(g, pool);
+      reusable |= reuse_partial;
       if (*cursor == page) *cursor = page->sweep_next;
       *page->sweep_previous = page->sweep_next;
       if (page->sweep_next != NULL)
@@ -771,9 +776,8 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     *page->previous = page->next;
     if (page->next != NULL) page->next->previous = page->previous;
     luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
-    /* Host stacks are swept individually. Their page reaches the same
-    ** detached state through the last block return, outside page sweep. */
-    if ((!swept && pool != LUA_ALLOC_HOST_THREAD_POOL) || !keepsparepage(L, page))
+    /* No allocation or sweep cursor can still reach this page. */
+    if (!reusable || !keepsparepage(L, page))
       callfrealloc(L, luaMP_backing(page),
                    page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
   }

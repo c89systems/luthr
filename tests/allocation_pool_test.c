@@ -5,6 +5,7 @@
 #include <lgc.h>
 #include <lmem.h>
 #include <lmempage.h>
+#include <lscheduler.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -532,6 +533,64 @@ static void custom_spares(void) {
   require(host.live == 0 && discard_bytes == 0);
 }
 
+static void partial_page_reuse(unsigned slots) {
+  lua_State *L = luaL_newstate();
+  LuaScheduler scheduler = {0};
+  LuaSchedulerConfig config = {.slots = slots,
+                               .carriers = slots + 1,
+                               .native_limit = 1,
+                               .quantum_polls = 1,
+                               .callback_limit = 1};
+  uintptr_t target = 0;
+  unsigned pool = 0;
+  require(L != NULL);
+  lua_gc(L, LUA_GCSTOP);
+  require(luaSC_init(L, &scheduler, &config) == 0);
+  /* Keep the first table on a full-sized page and drop the others.
+   * Continue until the allocator has moved to another page. */
+  for (int i = 0; i < 4096; ++i) {
+    lua_newtable(L);
+    const LuaAllocBlock *block = lua_topointer(L, -1);
+    LuaAllocPage *page = luaMP_page(block - 1);
+    require(page != NULL);
+    if (!target && page->bytes == LUA_ALLOC_PAGE_MAX) {
+      target = (uintptr_t)page;
+      pool = page->pool;
+      lua_pushinteger(L, 42);
+      lua_rawseti(L, -2, 1);
+      continue;
+    }
+    lua_pop(L, 1);
+    if (target && target != (uintptr_t)page)
+      break;
+  }
+  require(target && pool < LUA_ALLOC_BINS && lua_gettop(L) == 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, 1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  LuaAllocPage *spare = G(L)->allocation_spare[pool];
+  while (spare && (uintptr_t)spare != target)
+    spare = spare->next;
+  require((spare != NULL) == (slots > 1));
+  if (spare == NULL) {
+    lua_close(L);
+    return;
+  }
+  for (int i = 0; i < 4096; ++i) {
+    lua_newtable(L);
+    const LuaAllocBlock *block = lua_topointer(L, -1);
+    if ((uintptr_t)luaMP_page(block - 1) == target) {
+      require(lua_rawgeti(L, -1, 1) == LUA_TNIL);
+      lua_close(L);
+      return;
+    }
+    lua_pop(L, 1);
+  }
+  require(0);
+}
+
 static void sweep_enrollment(void) {
   lua_State *L = luaL_newstate();
   require(L != NULL);
@@ -582,6 +641,8 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "sweep_enrollment") == 0) {
     sweep_enrollment();
+    partial_page_reuse(1);
+    partial_page_reuse(2);
     return 0;
   }
   if (strcmp(argv[1], "control_lifetime") == 0) {

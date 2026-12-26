@@ -998,6 +998,14 @@ the registry binding, the table layout and the partition revision.
 Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. A refill rebuilds
 the page and initializes every new coroutine with its own identity.
+
+With the built-in allocator and multiple scheduler slots, a full-sized
+page in the sweep directory can enter its size class's reserve even
+when individual block returns empty it over several cycles. The allocator
+removes the empty page from both directories before offering it to other
+workers. With one slot or no scheduler, these gradual returns go back
+to the allocator. Pages used only for raw storage stay outside this policy.
+
 With a custom allocator the VM can retain up to two full-sized empty
 pages in total between automatic cycles. A finishing task can return
 private pages to that reserve after a full trace and sweep finish.
