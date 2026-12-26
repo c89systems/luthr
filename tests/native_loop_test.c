@@ -2757,7 +2757,83 @@ static void check_return_poll(lua_State *L) {
   lua_pop(L, 2);
 }
 
+static unsigned replacement_calls;
+
+static int replacement_check(lua_State *L) {
+  require(lua_gettop(L) == 1);
+  require(luaL_checkinteger(L, 1) == 402 + replacement_calls);
+  ++replacement_calls;
+  return 0;
+}
+
+static int produce_check_value(lua_State *L) {
+  int iteration = (int)luaL_checkinteger(L, 1);
+  ++result_calls;
+  require(result_calls == (unsigned)iteration);
+  if (iteration == 401) {
+    switch (luaL_checkinteger(L, 2)) {
+      case 0: return 0;
+      case 1:
+        lua_pushboolean(L, 0);
+        return 1;
+      case 2:
+        lua_pushnil(L);
+        lua_pushliteral(L, "rejected pair");
+        return 2;
+      case 3:
+        lua_pushcfunction(L, replacement_check);
+        lua_setglobal(L, "check");
+        break;
+      case 4:
+        return lua_yieldk(L, 0, iteration, resume_loop_result);
+    }
+  }
+  lua_pushinteger(L, iteration);
+  return 1;
+}
+
+static void check_discarded_results(lua_State *L) {
+  const LClosure *loop;
+  require(luaL_dostring(L, "return function(produce,mode) "
+                           "for i=1,600 do check(produce(i,mode)) end end") == LUA_OK);
+  loop = lua_topointer(L, -1);
+  require(loop != NULL && loop->p->sizeloops == 1);
+  for (int mode = 0; mode <= 4; ++mode) {
+    int results, status;
+    lua_State *child = lua_newthread(L);
+    lua_getglobal(L, "assert");
+    lua_setglobal(L, "check");
+    lua_pushvalue(L, -2);
+    lua_xmove(L, child, 1);
+    lua_pushcfunction(child, produce_check_value);
+    lua_pushinteger(child, mode);
+    result_calls = replacement_calls = 0;
+    status = lua_resume(child, L, 2, &results);
+    if (mode == 4) {
+      require(status == LUA_YIELD && results == 0 && result_calls == 401);
+      lua_gc(L, LUA_GCCOLLECT);
+      status = lua_resume(child, L, 0, &results);
+    }
+    if (mode < 3) {
+      require(status == LUA_ERRRUN && result_calls == 401);
+      require(lua_isstring(child, -1));
+      if (mode == 2)
+        require(strstr(lua_tostring(child, -1), "rejected pair") != NULL);
+    } else {
+      require(status == LUA_OK && results == 0 && result_calls == 600);
+    }
+    /* The callee for iteration 401 was loaded before the replacement. */
+    require(replacement_calls == (mode == 3 ? 199u : 0u));
+    require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 1);
+  }
+  lua_pushnil(L);
+  lua_setglobal(L, "check");
+  lua_pop(L, 1);
+}
+
 static void check_native_results(lua_State *L) {
+  check_discarded_results(L);
   check_return_poll(L);
   check_single_result(L);
   check_loop_results(L, 0);

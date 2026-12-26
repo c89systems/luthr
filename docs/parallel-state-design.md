@@ -1445,6 +1445,15 @@ stack after reentry. It preserves the caller's line history and checks
 for pending stops and execution limits. A return hook, a slot marked
 for closing or a captured result slot requires ordinary return handling.
 
+In a compiled loop, a call such as `assert(produce())` passes the
+producer's actual results to the callee loaded before `produce` ran.
+The result dispatcher checks that callee on the live stack. For the
+builtin `assert`, it can forward or discard up to `LUA_MINSTACK`
+arguments when the first is truthy and the capture, hook, task stop
+and policy checks pass. It charges the assertion against the poll
+budget. A failed check leaves the arguments in place for ordinary
+dispatch without running the producer again.
+
 When the method supplies the last arguments of a tail call, as in
 `return lookup(request.headers:key())`, the VM can run the guarded
 reader directly on the arguments left by the method. It checks the
