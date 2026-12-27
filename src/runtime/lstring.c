@@ -25,7 +25,6 @@
 #include "lroots.h"
 #include "lstate.h"
 #include "lstring.h"
-#include "ltable.h"
 #include "ltablestorage.h"
 #include "luserdata.h"
 
@@ -281,9 +280,6 @@ void luaS_clearcache (global_State *g) {
         cache->epoch = cache->pointer.epoch = 0;
         cache->native_string_epoch = 0;
         memset(cache->chunks, 0, sizeof(cache->chunks));
-#if LUA_MATCH_CACHE_SIZE
-        memset(cache->matches, 0, sizeof(cache->matches));
-#endif
       }
     }
   }
@@ -674,9 +670,6 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache->registry_mask = fields - 1;
     memset(luaE_registryfields(cache), 0, fields * sizeof(LuaRegistryField));
     memset(cache->chunks, 0, sizeof(cache->chunks));
-#if LUA_MATCH_CACHE_SIZE
-    memset(cache->matches, 0, sizeof(cache->matches));
-#endif
     L->strcache = cache;
   }
   if (l_unlikely(cache->epoch != G(L)->strcache_epoch))
@@ -760,48 +753,7 @@ static __attribute__((noinline)) TString *scanshortbucket (
   return NULL;
 }
 
-/* A live short key in a strong table is already interned. The storage
-** ticket retains the node array. As in luaH_readsharedname, require an
-** occupied slot and validate its layout before following the key. */
-static __attribute__((noinline)) TString *residentkey (global_State *g,
-    Table *table, const char *str, size_t len, unsigned hash) {
-  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  const Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  unsigned size, index, step;
-  if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED ||
-      (layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
-      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) ||
-      !luaC_strongtable(g, table)) return NULL;
-  size = twoto(nodes->u.lsize);
-  index = lmod(hash, size);
-  for (step = 0; step < 4; step++) {
-    const Node *node = nodes + index;
-    int next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
-    unsigned following = index + cast_uint(next);
-    /* Keep speculative addresses inside the retained image even if a
-    ** concurrent layout change invalidates this link. */
-    __builtin_prefetch(nodes + (following & (size - 1)));
-    /* Slot zero carries the header. Elsewhere a hash mismatch saves
-    ** a string load. A stale hint can only send us to the intern table. */
-    if (__atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE) == ctb(LUA_VSHRSTR) &&
-        (l_unlikely(index == 0) ||
-         __atomic_load_n(&node->u.hashflags, __ATOMIC_RELAXED) ==
-           cast_byte(hash >> 8))) {
-      GCObject *key = __atomic_load_n(&node->u.key_val.gc, __ATOMIC_ACQUIRE);
-      lu_byte tag = __atomic_load_n(&node->u.tt_, __ATOMIC_ACQUIRE);
-      if (!luaH_samelayout(table, layout)) return NULL;
-      if (!tagisempty(tag) && matches(gco2ts(key), str, len, hash))
-        return gco2ts(key);
-    }
-    if (!next) break;
-    index = following;
-    if (index >= size) break;
-  }
-  return NULL;
-}
-
-/* Share the fallback between counted and zero-terminated inputs. During
-** sweep, claim the bucket so retirement cannot race with revival. */
+/* During sweep, claim the bucket so retirement cannot race with revival. */
 static __attribute__((noinline)) TString *borrowbucket (
     lua_State *L, const char *str, size_t len, unsigned hash) {
   global_State *g = G(L);
@@ -835,16 +787,7 @@ l_sinline __attribute__((always_inline)) TString *borrowshort (
   lua_assert(len <= LUAI_MAXSHORTLEN);
   if (len <= 1) return luaS_trycachedshort(L, str, len);
   hash = luaS_hash(str, len, g->seed);
-  /* The host's last parameterized read ends with a table access. Its
-  ** weak observation cannot expire under this ticket. Borrow only the
-  ** string. The next call must still resolve its own table and value. */
-  if (L->host_cache && g->host_read.closure != NULL && g->host_read.parameter) {
-    const LuaHostRead *trace = &g->host_read;
-    lua_assert(trace->inputs > 0 && trace->input[trace->inputs - 1].table);
-    result = residentkey(g, trace->input[trace->inputs - 1].table, str, len, hash);
-  }
-  else result = NULL;
-  if (result == NULL) result = borrowbucket(L, str, len, hash);
+  result = borrowbucket(L, str, len, hash);
   if (result != NULL) {
     if (cache->epoch != g->strcache_epoch)
       resetentries(cache, g->strcache_epoch);

@@ -52,6 +52,8 @@ on all supported targets. If the host denies executable memory or a guard
 fails, execution continues through a portable executor or the interpreter.
 See [VM and code generation](docs/parallel-state-design.md#vm-and-code-generation)
 for platform details, including Apple Silicon entitlements.
+The [runtime cache policy](docs/runtime-contract.md#runtime-cache-policy)
+requires fresh evaluation of each call and sets limits for new caches.
 
 The [command-line guide](docs/cli.md) covers modules, bytecode, channels,
 task groups, stable parallel sorting and OS-backed randomness.

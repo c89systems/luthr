@@ -152,13 +152,6 @@ enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
 enum { LUA_HOST_REGISTRY_FIELDS = 16 };
 enum { LUA_LEAF_RESULTS = 4 };
 
-#if (defined(__arm__) && UINTPTR_MAX == UINT32_MAX) || \
-    (defined(__APPLE__) && defined(__aarch64__))
-#define LUA_MATCH_CACHE_SIZE 8
-#else
-#define LUA_MATCH_CACHE_SIZE 0
-#endif
-
 typedef struct LuaRegistryBinding {
   const Table *table;
   const uint64_t *partition_version;
@@ -185,30 +178,6 @@ typedef struct LuaRegistryReference {
   const lu_byte *tag;
 } LuaRegistryReference;
 
-/* Only the holder of host_permission can record or validate a read.
-** Slot hints are weak. Validate their layout under a new storage ticket. */
-enum { LUA_READ_ARGS = 2, LUA_READ_INPUTS = 6 };
-typedef struct LuaReadInput {
-  Table *table;  /* NULL for a capture */
-  union {
-    unsigned capture;
-    uint64_t layout;
-  } source;
-  const Value *payload;
-  const lu_byte *tag;
-  TValue value;
-} LuaReadInput;
-
-typedef struct LuaHostRead {
-  uint64_t epoch;  /* before resolving any table slots */
-  LClosure *closure;
-  lu_byte inputs, results, skip;
-  lu_byte parameter, destination;
-  TValue args[LUA_READ_ARGS], output[LUA_HOST_RESULTS];
-  uint64_t packed[LUA_HOST_RESULTS];
-  LuaReadInput input[LUA_READ_INPUTS];
-} LuaHostRead;
-
 typedef struct LuaPointerRead {
   uintptr_t table, key;
   const struct LuaTableWriter *writer;  /* stable for the lifetime of the VM */
@@ -222,16 +191,6 @@ typedef struct LuaLoadedChunk {
   const TString *name;
   Proto *proto;
 } LuaLoadedChunk;
-
-#if LUA_MATCH_CACHE_SIZE
-typedef struct LuaMatchCache {
-  uint64_t epoch;
-  const TString *subject, *pattern;
-  TValue results[LUA_LEAF_RESULTS];
-  unsigned count;
-  int find;
-} LuaMatchCache;
-#endif
 
 enum {
   LUA_PACKAGE_LOADED, LUA_PACKAGE_PRELOAD, LUA_PACKAGE_SEARCHERS,
@@ -255,9 +214,6 @@ typedef struct LuaStringCache {
   LuaPointerRead pointer;
   LuaRegistryReference reference;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
-#if LUA_MATCH_CACHE_SIZE
-  LuaMatchCache matches[LUA_MATCH_CACHE_SIZE];
-#endif
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared result, writable only with LSTR_RECYCLE */
   TString *recent;  /* short C string from a new address row, weak under epoch */
@@ -873,7 +829,6 @@ typedef struct global_State {
   struct LuthrCliInterrupt *cli_interrupt;  /* configured before use */
   int cli_group_active, cli_exit_requested, cli_exit_status;  /* world mutex */
   int task_vm_closing;  /* atomic, set before retiring VM-owned tasks */
-  LuaHostRead host_read;
   LuaParticipation *trim_cursor;  /* world.mutex, next idle stack to check */
 } global_State;
 

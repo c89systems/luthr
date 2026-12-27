@@ -144,31 +144,11 @@ For a direct host read, a storage ticket retains the array. A miss or layout
 change discards the scratch values and restarts ordinary execution with
 the original stack and hook count.
 
-The stack borrowing the VM's host cache can remember one completed
-straight-line read. The reader first matches the closure and storage
-epoch. For a call with no arguments, captures or table reads, these
-checks suffice to reuse the recorded values. Otherwise the reader
-matches the arguments and reads each capture and table entry again in
-program order. If an argument serves only as the key of a final lookup
-that feeds a result directly, the reader can accept a different short string.
-After the first key change it keeps the prefix prediction and probes
-the table on each call, even if the original key returns. This avoids
-rewriting the recorded inputs when another carrier takes over.
-
-When recording a prediction, the VM checks the array bounds or flat hash
-key and remembers the tag and payload locations for each unsplit slot.
-It records the storage epoch before the first read. A later call acquires
-storage protection and checks the epoch before following those locations.
-Reclaiming a displaced image requires advancing the epoch first.
-
-The reader checks the table version before and after reading each slot.
-It compares both the tag and payload because a writer can replace a value
-of the same type in place. A mismatch discards the prediction and delays
-the next recording attempt. Poll and hook limits apply even on a match.
-
-The observation belongs to the VM and follows the host cache across
-stack handoffs. It adds no GC roots. The collector clears it while the
-world is stopped at the end of tracing, before sweep can reuse addresses.
+Each call evaluates the verified body from its current arguments,
+captures and table entries. Scratch registers belong to that invocation.
+The VM keeps no history of the inputs or computed results for later calls.
+The [result view](#returning-results-and-sharing-captures) describes
+values already on the stack for the current caller.
 
 ### Registry references and binding caches
 
@@ -1181,23 +1161,9 @@ handles the value's reference independently, even on a key hit.
 
 For a length-delimited `lua_pushlstring`, a stack claim
 alone can serve a cache hit. On a miss outside marking, the caller can
-upgrade to a storage ticket. If the host's last recorded read
-ended in a lookup keyed by an argument, the caller can first probe up
-to four nodes in that table's shared flat hash. A live entry in a strong
-table already retains its interned key. Except at slot zero, which holds
-the hash header, the reader can skip a candidate if bits 8 through 15
-of the cached hash differ. The writer stores this byte atomically before
-publishing the key tag. A match still requires the reader to check the
-layout before following the key, then compare the hash, length and all bytes,
-including embedded zeros in a length-delimited input. While checking
-each node, the reader prefetches the next link in the collision chain.
-The prefetch stays within the retained node array even during a resize.
-The reader checks the original index before following the link. Only
-the string is reused. The next Lua call still validates its own inputs
-and reads the current value.
-
-If that probe misses or is ineligible, the reader can probe up to eight
-entries in the intern table, including after cache expiry. During sweep
+upgrade to a storage ticket and probe up to eight entries in the intern
+table, including after cache expiry. A match checks the hash, length and
+all bytes, including embedded zeros. During sweep
 it first tries to claim the bucket used by retirement and
 revives a matching dead string before releasing the bucket. A push roots
 the result on the stack before releasing the ticket. A private field
@@ -1474,6 +1440,12 @@ Stack writers retire the observation before changing the frame.
 The interpreter executes the Lua 5.5.1 bytecode format. Internal dispatch
 specializations combine operations or run guarded batches while preserving
 their original instruction locations for hooks, errors, and fallback.
+
+For eligible short patterns, each carrier can keep eight parsed pattern
+plans. `string.match` and `string.find` scan the current subject and
+compute positions and captures on every call. The four carrier-local
+binary format plans likewise describe how to pack or unpack the current
+arguments. Neither set of plans holds Lua objects.
 
 The VM can build up to 128 bytes of output for integer formats and
 string repetitions directly from the caller's arguments. It checks the

@@ -17,6 +17,47 @@ Lua semantics. The incremental and generational GC controls are available throug
 the standard interfaces. The compatibility suite compares portable scripts,
 binary chunks and native modules with the [pinned Lua reference](lua-source.md).
 
+## Runtime cache policy
+
+Luthr must execute each call against its live inputs. Never memoize the
+outputs of Lua functions, native callbacks or standard library operations
+across invocations, even for pure code, constant arguments or a single
+entry. This applies to every executor and architecture. Lua-defined state
+such as `package.loaded` keeps its specified semantics.
+
+A lookup may reuse a validated field position or binding. A pattern
+matcher may reuse a parsed plan. Each call still performs the operation,
+including any required metamethods, hooks and errors. A C API view of
+results already on the stack expires on stack mutation and cannot
+satisfy a later invocation.
+
+Apply **all** of these rules when introducing a cache, increasing its
+capacity or extending its lifetime. Include inline hints, thread-local
+storage and reuse pools.
+
+1. **Use an established runtime technique.** Cite a production implementation
+   or published study and explain why its assumptions hold here. Reject
+   special cases for particular applications, modules or benchmark inputs.
+2. **Keep storage small and bounded.** Document the owner, lifetime, entry
+   limit and maximum bytes, including referenced storage and metadata.
+   Account for multiplication across VMs, threads, coroutines and code
+   sites. Use the smallest capacity supported by measurements. Reject
+   storage that grows with input history or keeps an unbounded object
+   graph alive.
+3. **Make the bound configurable.** Provide a documented build or embedding
+   setting with a small default, a checked upper limit and a zero setting
+   that disables retention. At capacity, evict an entry or bypass the
+   cache. Execution must work with caching disabled and no Lua changes.
+4. **Prove correctness.** Define ownership, synchronization, invalidation
+   and reclamation. Test disabled, minimum and maximum capacities, overflow,
+   collisions, mutation, collection and concurrent use wherever applicable.
+   Stale entries must be safe to reject before dereferencing retired storage.
+5. **Prove the benefit.** Compare against disabled caching with repeated,
+   changing and cold inputs. Measure throughput, tail latency, CPU, peak
+   and retained memory under both collectors at one and multiple workers.
+   Reject gains confined to repeated benchmark inputs or accompanied by a
+   material regression elsewhere.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

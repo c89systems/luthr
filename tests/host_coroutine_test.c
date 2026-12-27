@@ -1840,7 +1840,37 @@ static void check_repeated_reads(lua_State *L) {
   }
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
 
-  /* A retained lookup must not keep an otherwise dead table alive. */
+  /* The same read alternates between a direct hit and a metatable call.
+   * Each miss must invoke __index exactly once, including consecutive misses.
+   */
+  require(luaL_dostring(L,
+                        "local n=0; local row=setmetatable({},{\n"
+                        " __index=function() n=n+1; return n end})\n"
+                        "return function(k) return row[k] end,row") == LUA_OK);
+  table = luaL_ref(L, LUA_REGISTRYINDEX);
+  ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, table);
+  for (int i = 0; i < 32; ++i) {
+    lua_pushinteger(L, -1);
+    lua_rawseti(L, -2, 1);
+    for (int j = 0; j < 3; ++j) {
+      if (j == 1) {
+        lua_pushnil(L);
+        lua_rawseti(L, -2, 1);
+      }
+      lua_rawgeti(co, LUA_REGISTRYINDEX, ref);
+      lua_pushinteger(co, 1);
+      require(lua_pcall(co, 1, 1, 0) == LUA_OK);
+      require(lua_isinteger(co, -1));
+      require(lua_tointeger(co, -1) == (j == 0 ? -1 : 2 * i + j));
+      lua_pop(co, 1);
+    }
+  }
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, table);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+
+  /* Repeated reads must not keep an otherwise dead table alive. */
   lua_gc(L, LUA_GCSTOP);
   require(
       luaL_dostring(L, "local v={}; local weak=setmetatable({v},{__mode='v'})\n"
@@ -1974,7 +2004,7 @@ static void check_changing_keys(lua_State *L) {
     lua_pop(co, 2);
   }
   require(!pthread_join(writer, NULL));
-  /* A nil argument must miss even when the last prediction varied. */
+  /* A nil key after a sequence of string keys must still miss. */
   lua_rawgeti(co, LUA_REGISTRYINDEX, read);
   lua_pushnil(co);
   require(lua_pcall(co, 1, 2, 0) == LUA_OK);

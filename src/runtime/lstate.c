@@ -642,9 +642,6 @@ void luaE_returnhostcache (lua_State *L) {
   if (cache != NULL) {
     cache->native_string_epoch = cache->pointer.epoch = 0;
     cache->chunks[0].epoch = cache->chunks[1].epoch = 0;
-#if LUA_MATCH_CACHE_SIZE
-    memset(cache->matches, 0, sizeof(cache->matches));
-#endif
     L->strcache = NULL;
     g->host_strings = cache;
   }
@@ -1007,8 +1004,6 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->host_permission = NULL;
   memset(g->host_registry, 0, sizeof(g->host_registry));
   g->host_reference.key = 0;
-  g->host_read.closure = NULL;
-  g->host_read.skip = 0;
   g->host_strings = NULL;
   g->slot_caches = NULL;
   g->warnf = NULL;
