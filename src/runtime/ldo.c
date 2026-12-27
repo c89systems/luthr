@@ -2883,7 +2883,9 @@ static ReadRange runreads (lua_State *L, LClosure *cl, StkId args, TValue *slots
       case OP_LOADTRUE: setbtvalue(slots + a); break;
       case OP_GETUPVAL: case OP_GETTABUP: {
         UpVal *uv = luaF_capturecell(cl, GETARG_B(i));
-        if (luaF_localupval(L, uv)) receiver = *luaF_privateslot(L, uv);
+        /* Published closures normally read shared cells. */
+        if (l_unlikely(luaF_localupval(L, uv)))
+          receiver = *luaF_privateslot(L, uv);
         else if (!luaF_tryloadshared(uv, &receiver)) goto miss;
         if (op == OP_GETUPVAL) {
           /* A shared cell supplies the payload and tag separately. Copy

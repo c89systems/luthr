@@ -1665,11 +1665,14 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
   if (idx == LUA_REGISTRYINDEX && n > LUA_RIDX_LAST &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
-    TValue value;
-    if (luaH_cachedref(L, n, &value) || luaH_readref(L, n, &value)) {
-      setobj2s(L, L->top.p, &value);
+    /* Sample into the free slot under the stack claim. Only a validated
+    ** reference advances top, so a failed sample never becomes a root. */
+    TValue *value = s2v(L->top.p);
+    if (luaH_cachedref(L, n, value) || luaH_readref(L, n, value)) {
+      checkliveness(L, value);
+      lua_assert(!isnonstrictnil(value));
       api_incr_top(L);
-      result = ttype(&value);
+      result = ttype(value);
       luaX_leavesharedread(L);
       return result;
     }

@@ -161,8 +161,10 @@ across coroutine handoffs. Other stacks keep their own location in the
 string cache when one already exists. Reading a reference never allocates
 a cache. Under a storage ticket, `lua_rawgeti`
 checks the registry binding, table layout and block version before
-following the cached pointers. It reads the tag and payload on every
-lookup and verifies that the partition stayed stable. This lets a host
+following the cached pointers. Each lookup samples the current tag and
+payload directly into the next free stack slot. The stack top advances
+only after the reader verifies that the partition stayed stable. A failed
+read leaves the live stack unchanged for the ordinary lookup. A host can
 replace a value with another of the same type without invalidating the
 location. Other stacks can read the registry independently.
 
