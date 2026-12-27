@@ -448,6 +448,7 @@ struct lua_State {
   TStatus status;
   lu_byte gc_check_pending;  /* allocation pending a safepoint check */
   lu_byte hook_reset;  /* asynchronous request to reload the count interval */
+  lu_byte host_userdata;  /* mixed list is valid only between managed entries */
   StackPointer top;  /* first free slot in the stack */
   struct global_State *l_G;
   CallInfo *ci;  /* call info for current function */
@@ -513,7 +514,7 @@ struct lua_State {
   uint64_t assist_epoch;
   GCObject *new_objects;
   GCObject *new_objects_tail;
-  GCObject *new_tables;  /* scratch links in table allocation prefixes */
+  GCObject *new_tables;  /* construction list, including bounded host userdata */
   uintptr_t nursery_epoch;
   size_t nursery_tables;
   LuaAllocationDebt allocation_debt;

@@ -72,9 +72,12 @@ LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
   return luaA_pushstring(L, s);
 }
 
-/* A relative pop never grows the stack. Leave to-be-closed slots
+/* Keep the pop and copy entry points with the scalar callback code so
+** changes to nursery traversal do not shift these hot paths on x86-64.
+** A relative pop never grows the stack. Leave to-be-closed slots
 ** untouched until the full path can invoke their close methods. */
-luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
+luaAT_entry(LUA_API LUA_SCALAR_ENTRY __attribute__((aligned(64))), void,
+            lua_settop, (lua_State *L, int idx), (L, idx)) {
 #if LUA_CARRIER_STORAGE
   /* Stack writers retire the published depth before changing it. An
   ** equal depth completes this operation without touching the stack. */
@@ -96,7 +99,8 @@ luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
 
 /* Ordinary slots outside marking need neither a pseudo-index snapshot
 ** nor a read barrier. The original slot stays rooted through the copy. */
-luaAT_entry(LUA_API, void, lua_pushvalue, (lua_State *L, int idx), (L, idx)) {
+luaAT_entry(LUA_API LUA_SCALAR_ENTRY, void, lua_pushvalue,
+            (lua_State *L, int idx), (L, idx)) {
   if (!ispseudo(idx) && luaX_trycarrier(L, LUA_MARK_ACTIVE)) {
     const TValue *source = index2addr(L, idx);
     setobj2s(L, L->top.p, source);

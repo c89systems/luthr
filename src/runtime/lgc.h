@@ -625,6 +625,7 @@ l_sinline void luaC_endconstruction (lua_State *L) {
     L->new_tables = NULL;
     L->nursery_tables = 0;
     L->nursery_pinned = 0;
+    L->host_userdata = 0;
     L->nursery_epoch += NURSERY_STEP;
   }
 }

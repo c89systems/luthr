@@ -513,6 +513,16 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
   else if (tt == LUA_VLNGSTR) gco2ts(o)->extra = 0;
   else {
     lua_assert(tt == LUA_VUSERDATA);
+    /* A bounded host store can only place a private payload on this
+    ** stack or in another construction table. Keep the allocation
+    ** prefix on the same list until managed entry or publication. */
+    if (L->host_cache == LUA_HOST_REUSED && L->new_tables &&
+        !L->stack_peer && !L->task_owner && luaC_kind(G(L)) == KGC_GENMINOR &&
+        L->host_userdata < LUA_TRACE_BATCH) {
+      block->block.link.object = L->new_tables;
+      L->new_tables = o;
+      L->host_userdata++;
+    }
     gco2u(o)->task_flags = 0;
   }
   /* The borrowed page is already enrolled and stays in the cache

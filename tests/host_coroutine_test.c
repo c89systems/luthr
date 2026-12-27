@@ -757,14 +757,10 @@ static void check_method_charges(lua_State *L, int pair) {
   lua_gc(L, LUA_GCRESTART);
 }
 
-/* Compare the same protected calls with and without collection. Retain
- * one table through a registry entry and another through the stack prefix
- * while subsequent calls keep allocating in the same size classes. */
-static void check_call_temps(lua_State *L, int pair, int collector) {
-  lua_gc(L, LUA_GCCOLLECT);
-  lua_State *co = lua_newthread(L);
-  lua_pushinteger(co, 73);
-  action = ONE_RESULT;
+/* Compare heap growth at the protected boundary with collection on and
+ * off. Warm the allocation classes before measuring the temporary graph. */
+static void check_call_growth(lua_State *L, lua_State *co, int pair,
+                              int collector) {
   for (int i = 0; i < 128; ++i)
     protected_field(co, pair, 1, 2, 0, 0);
   int growth[2];
@@ -780,7 +776,18 @@ static void check_call_temps(lua_State *L, int pair, int collector) {
   lua_gc(L, LUA_GCRESTART);
   require(growth[1] > 0);
   if (collector == LUA_GCGEN)
-    require(growth[0] < growth[1] / 2);
+    require(growth[0] < growth[1] / (method_bytes ? 4 : 2));
+}
+
+/* Compare the same protected calls with and without collection. Retain
+ * one table through a registry entry and another through the stack prefix
+ * while subsequent calls keep allocating in the same size classes. */
+static void check_call_temps(lua_State *L, int pair, int collector) {
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(co, 73);
+  action = ONE_RESULT;
+  check_call_growth(L, co, pair, collector);
   lua_gc(L, LUA_GCCOLLECT);
   lua_createtable(co, 1, 1);
   lua_pushinteger(co, 101);
@@ -811,6 +818,63 @@ static void check_call_temps(lua_State *L, int pair, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+static unsigned payload_finalized;
+
+static int finalize_payload(lua_State *L) {
+  require(lua_rawlen(L, 1) == 32);
+  require(*(unsigned char *)lua_touserdata(L, 1) == 74);
+  payload_finalized++;
+  return 0;
+}
+
+/* A native method allocates a temporary on the same stack that supplied
+ * its receiver. Exercise both the private and the escaped payload cases. */
+static void check_call_payloads(lua_State *L, int pair, int collector) {
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(co, 73);
+  action = ONE_RESULT;
+  method_bytes = 32;
+  check_call_growth(L, co, pair, collector);
+  lua_gc(L, LUA_GCCOLLECT);
+  payload_finalized = 0;
+  lua_newtable(co);
+  lua_pushcfunction(co, finalize_payload);
+  lua_setfield(co, -2, "__gc");
+  int meta = luaL_ref(co, LUA_REGISTRYINDEX);
+  lua_newtable(co);
+  *(unsigned char *)lua_newuserdatauv(co, 32, 0) = 74;
+  lua_rawgeti(co, LUA_REGISTRYINDEX, meta);
+  lua_setmetatable(co, -2);
+  int retained = luaL_ref(co, LUA_REGISTRYINDEX);
+  lua_pop(co, 1);
+  for (int i = 0; i < 128; ++i)
+    protected_field(co, pair, 1, 2, 0, 0);
+  lua_newtable(co);
+  *(unsigned char *)lua_newuserdatauv(co, 32, 0) = 75;
+  lua_remove(co, -2);
+  for (int i = 0; i < 64; ++i) {
+    fields = methods = 0;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, pair) == LUA_TFUNCTION);
+    lua_createtable(co, 1, 1);
+    luaL_setmetatable(co, "field_receiver");
+    require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+    lua_pop(co, 2);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  require(payload_finalized == 0 && lua_gettop(co) == 2);
+  require(lua_type(co, 2) == LUA_TUSERDATA);
+  require(*(unsigned char *)lua_touserdata(co, 2) == 75);
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, retained) == LUA_TUSERDATA);
+  require(*(unsigned char *)lua_touserdata(co, -1) == 74);
+  luaL_unref(co, LUA_REGISTRYINDEX, retained);
+  luaL_unref(co, LUA_REGISTRYINDEX, meta);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(payload_finalized == 1);
+  method_bytes = 0;
+}
+
 static void check_protected_fields(lua_State *L, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -824,6 +888,7 @@ static void check_protected_fields(lua_State *L, int collector) {
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   check_method_charges(L, pair);
   check_call_temps(L, pair, collector);
+  check_call_payloads(L, pair, collector);
   /* Keep the first stack and its result alive as another stack allocates
    * and collects. Both stacks can then enter protected calls again. */
   require(luaL_dostring(L, "local result = {47}\n"

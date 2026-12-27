@@ -8,7 +8,7 @@
 
 /* A repeated host call can finish with no references into its construction
 ** list. Check the same roots as a local trace, rejecting the entire list
-** if even one table requires tracing, a remote return or a backing free.
+** if even one object requires tracing, a remote return or a backing free.
 ** Trace arming joins the stack ticket. While sweeping, only the current
 ** birth epoch is exempt and returns share the nursery scan quota. */
 static __attribute__((noinline)) l_mem discardhost (lua_State *L) {
@@ -19,7 +19,8 @@ static __attribute__((noinline)) l_mem discardhost (lua_State *L) {
   StkId slot;
   LuaAllocBlock *blocks[LUA_TRACE_BATCH];
   unsigned count = 0;
-  if (L->nursery_tables > LUA_TRACE_BATCH || L->nursery_pinned ||
+  if (L->nursery_tables + L->host_userdata > LUA_TRACE_BATCH ||
+      L->nursery_pinned ||
       !luaE_inlinestack(L, L->stack.p) || L->openupval != NULL ||
       L->native_roots != NULL || L->sharing_roots != NULL ||
       L->task_root_count || L->stack_peer != NULL ||
@@ -33,22 +34,31 @@ static __attribute__((noinline)) l_mem discardhost (lua_State *L) {
                  LUA_NURSERY_SCANS_PER_CYCLE)
     return 0;
   for (slot = L->stack.p; slot < L->top.p; slot++)
-    if (ttistable(s2v(slot))) return 0;
+    if (ttistable(s2v(slot)) || ttisfulluserdata(s2v(slot))) return 0;
   for (o = L->new_tables; o != NULL;) {
-    Table *t = gco2t(o);
     LuaAllocBlock *block = cast(LuaAllocBlock *, o) - 1;
     uintptr_t header = luaMP_header(block);
     LuaAllocPage *page = luaMP_pageof(header);
     if (page == NULL || !(header & LUA_BLOCK_COLLECTABLE) ||
-        count == LUA_TRACE_BATCH) return 0;
-    if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
-        luaC_tablestate(t) != L->nursery_epoch ||
+        count == LUA_TRACE_BATCH ||
         (birth && (header & LUA_BLOCK_BIRTH) != birth) ||
         page->pool >= LUA_ALLOC_BINS ||
-        g->host_allocation.pages[page->pool] != page ||
-        luaH_pooledsize(t) != sizeof(*t) + luaH_inlinebytes(t))
+        g->host_allocation.pages[page->pool] != page)
       return 0;
-    bytes += sizeof(*t) + luaH_inlinebytes(t);
+    if (o->tt == LUA_VUSERDATA) {
+      Udata *u = gco2u(o);
+      if (__atomic_load_n(&u->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+          u->nuvalue || u->metatable || tofinalize(o)) return 0;
+      bytes += sizeudata(0, u->len);
+    }
+    else {
+      Table *t = gco2t(o);
+      if (__atomic_load_n(&t->sharing, __ATOMIC_ACQUIRE) != cast(uintptr_t, L) ||
+          luaC_tablestate(t) != L->nursery_epoch ||
+          luaH_pooledsize(t) != sizeof(*t) + luaH_inlinebytes(t))
+        return 0;
+      bytes += sizeof(*t) + luaH_inlinebytes(t);
+    }
     blocks[count++] = block;
     o = block->block.link.object;
   }
@@ -82,7 +92,7 @@ _Static_assert(LUA_TRACE_BATCH * LUA_ALLOC_MAX <= LUA_DEBT_BATCH,
 void luaC_finishhost (lua_State *L) {
   lua_assert(L->ci == &L->base_ci);
   if (L->host_cache == LUA_HOST_REUSED &&
-      L->nursery_tables >= LUA_NURSERY_MIN_TABLES &&
+      L->nursery_tables + L->host_userdata >= LUA_NURSERY_MIN_TABLES &&
       L->task_owner == NULL && L->native_depth == 0 &&
       luaC_kind(G(L)) == KGC_GENMINOR) {
     l_mem bytes = discardhost(L);

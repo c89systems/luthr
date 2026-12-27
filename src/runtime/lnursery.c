@@ -1661,7 +1661,8 @@ void luaC_collectnursery (lua_State *L) {
   GCObject *gray = NULL, *o, *roots = NULL;
   size_t remaining, slots, unpinned = 0;
   unsigned i;
-  if (L->nursery_tables < LUA_NURSERY_MIN_TABLES ||
+  /* Only the protected return can discard a mixed construction list. */
+  if (L->host_userdata || L->nursery_tables < LUA_NURSERY_MIN_TABLES ||
       L->openupval != NULL || L->native_roots != NULL ||
       L->native_depth != 0 || L->stack_peer != NULL || L->reclaiming ||
       luaC_hasfinalizers(g) || luaW_stopped(&g->world) ||

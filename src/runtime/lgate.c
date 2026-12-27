@@ -320,6 +320,9 @@ void luaX_endreserve (lua_State *target, int reservation) {
 
 static void preparecall (lua_State *L, NativeStackContext *context) {
   LuaPolicy *policy = luaX_contextpolicy(context);
+  /* A managed operation can store userdata outside the construction
+  ** list. Hand the whole batch to shared GC before allowing such a store. */
+  if (l_unlikely(L->host_userdata)) luaC_endconstruction(L);
   if (l_unlikely(L->base_ci.next == NULL)) luaE_prepareframes(L);
   if (policy != NULL || L->policy != NULL) {
     LuaExecution *execution = context->execution;

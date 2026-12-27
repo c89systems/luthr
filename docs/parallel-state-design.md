@@ -986,16 +986,24 @@ batch without pins can use local collection again.
 
 In generational minor mode, a reused host stack can retire a batch at the
 end of a bounded protected call, while it still owns the stack ticket
-and the VM's host allocation pages. The check starts at 32 construction
-tables and examines at most 64. It requires automatic GC and skips
+and the VM's host allocation pages. The check starts at 32 objects
+and examines at most 64. It requires automatic GC and skips
 active marking. During sweep, every slot must carry the current sweep's
 birth stamp. These returns share the collector's limit of 16 nursery
 scans per cycle so further allocations continue to pay for sweep work.
 
-Every table must be private to this stack, in the current batch and
-entirely contained in a slot on a page the host still owns. Any pin,
-table on the live stack, open upvalue, pending close or outstanding root
-that could retain a table rules out local retirement.
+Once a construction list exists, bounded userdata allocations on the
+same stack can join it. The list uses the allocation prefixes that
+already link the tables. A managed entry can create new references
+outside the batch, so it leaves the whole mixed list to shared GC
+before executing the operation. Shared publication also ends the batch.
+
+Every object must be private to this stack and entirely contained in
+a slot on a page the host still owns. Tables must belong to the current
+construction epoch. Userdata must have no user values, metatable or
+finalizer. Any pin, table or full userdata on the live stack, open
+upvalue, pending close or outstanding root that could retain an object
+rules out local retirement.
 
 The VM checks the whole batch before returning any slot. On success it
 clears stale stack registers, removes the slots from shared sweep and
@@ -1005,7 +1013,7 @@ turnover advances the next shared collection so weak references
 and finalizers still make progress. On a failed check the VM drops the
 construction links and leaves every slot to the shared collector.
 
-When the collector scans a stack's construction nursery, it first bounds
+When the collector scans a table-only construction nursery, it first bounds
 the work and locates the first table pinned by an incoming reference.
 Only that table and later entries in the list need a second check for
 pins. The collector also traces stack slots and task roots. It detaches
