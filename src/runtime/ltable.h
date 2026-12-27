@@ -1262,6 +1262,7 @@ LUAI_FUNC void luaH_resizearray (lua_State *L, Table *t, unsigned nasize);
 LUAI_FUNC void luaH_initrefs (lua_State *L, Table *registry);
 LUAI_FUNC int luaH_ref (lua_State *L, Table *t, TValue *value);
 LUAI_FUNC int luaH_unref (lua_State *L, Table *t, int ref);
+LUAI_FUNC size_t luaH_arraybytes (unsigned int size);
 LUAI_FUNC lu_mem luaH_size (const Table *owner, const Table *layout);
 /* A dead table and its buffers can be freed by a sweep worker if all are
 ** pooled. Returning those blocks cannot enter the host allocator. */

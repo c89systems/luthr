@@ -749,7 +749,7 @@ static size_t partarraybytes (unsigned blocks) {
   return sizeof(LuaPartArray) + blocks * sizeof(Value *);
 }
 
-static size_t concretesize (unsigned int size) {
+size_t luaH_arraybytes (unsigned int size) {
   if (size < LUA_ARRAY_CARD_MIN) return arraypayload(size);
   return cast_sizet(size) * sizeof(Value) + luaH_arraycardend(size) +
          (size > UINT16_MAX ? sizeof(unsigned) : 0);
@@ -820,7 +820,7 @@ void luaH_widenintegerarray (lua_State *L, Table *table) {
   if (!luaH_integerarray(table)) return;
   lua_assert(__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1);
   size = table->asize;
-  bytes = concretesize(size);
+  bytes = luaH_arraybytes(size);
   retirement = luaM_new(L, LuaTableRetirement);
   replacement = luaM_realloc_(L, NULL, 0, bytes);
   if (replacement == NULL) {
@@ -890,7 +890,7 @@ static Value *resizearray (lua_State *L, Table *t, unsigned oldasize,
     return luaH_array(t);  /* nothing to be done */
   else if (newasize == 0) return NULL;
   else {
-    size_t newasizeb = concretesize(newasize);
+    size_t newasizeb = luaH_arraybytes(newasize);
     unsigned tomove = oldasize < newasize ? oldasize : newasize;
     Value *np;
     if (luaC_hastaskheap(L)) luaC_taskbacking(L, t, newasizeb);
@@ -1220,22 +1220,22 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
     ** fail, retire an older layout, or seal the region use normal accounting
     ** until the replacement is installed. */
     l_mem change = cast(l_mem, nodebytes(lsize));
-    if (oldasize != newasize) change += cast(l_mem, concretesize(newasize));
-    if (retired_array != NULL) change -= cast(l_mem, concretesize(oldasize));
+    if (oldasize != newasize) change += cast(l_mem, luaH_arraybytes(newasize));
+    if (retired_array != NULL) change -= cast(l_mem, luaH_arraybytes(oldasize));
     if (retired_nodes != NULL) change -= cast(l_mem, sizehash(newt.node));
     luaC_taskresize(L, t, change);
   }
   luaR_poproot(L, &image);
   if (retirement != NULL) {
     retirement->array = retired_array;
-    retirement->array_bytes = retirement->array != NULL ? concretesize(oldasize) : 0;
+    retirement->array_bytes = retirement->array != NULL ? luaH_arraybytes(oldasize) : 0;
     retirement->nodes = retired_nodes;
     retirement->node_bytes = retirement->nodes != NULL ? sizehash(newt.node) : 0;
     luaHS_publish(L, retirement, local);
   }
   else {
     if (retired_array != NULL)
-      luaM_free_(L, retired_array, concretesize(oldasize));
+      luaM_free_(L, retired_array, luaH_arraybytes(oldasize));
     if (retired_nodes != NULL)
       luaM_free_(L, retired_nodes, sizehash(newt.node));
   }
@@ -1754,7 +1754,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
   if (i != LUA_HASH_PARTS || (stripesmall && stripe == NULL)) {
  failed:
     if (stripe != NULL)
-      luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, concretesize(LUA_ARRAY_STRIPE));
+      luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, luaH_arraybytes(LUA_ARRAY_STRIPE));
     destroyparts(directory, i - 1);
     while (i > 1) {
       LuaHashPart *part = luaH_part(directory, --i);
@@ -1827,7 +1827,7 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
     __ATOMIC_RELEASE);
   retirement->array = oldarray != NULL && separate(table, oldarray - oldsize)
     ? oldarray - oldsize : NULL;
-  retirement->array_bytes = retirement->array != NULL ? concretesize(oldsize) : 0;
+  retirement->array_bytes = retirement->array != NULL ? luaH_arraybytes(oldsize) : 0;
   retirement->nodes = size != 0 && separate(table, hashbase(source))
     ? hashbase(source) : NULL;
   retirement->node_bytes = retirement->nodes != NULL ? sizehash(source) : 0;
@@ -1948,7 +1948,7 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
     }
     __atomic_store_n(&t->arraydata, cast(uintptr_t, array), __ATOMIC_RELEASE);
     __atomic_store_n(&t->asize, SMALL_ARRAY, __ATOMIC_RELEASE);
-    if (luaC_tasktable(t)) luaC_taskresize(L, t, cast(l_mem, concretesize(SMALL_ARRAY)));
+    if (luaC_tasktable(t)) luaC_taskresize(L, t, cast(l_mem, luaH_arraybytes(SMALL_ARRAY)));
     return;
   }
  countkeys:
@@ -2446,7 +2446,7 @@ l_sinline Table *createtable (lua_State *L, unsigned asize, unsigned hsize,
     size_t hashbytes;
     lsize = hsize != 0 ? luaO_ceillog2(hsize) : -1;
     hashbytes = nodebytes(lsize);
-    arraybytes = concretesize(asize);
+    arraybytes = luaH_arraybytes(asize);
     if (hashbytes != 0)
       arraybytes = (arraybytes + sizeof(Value) - 1) & ~(sizeof(Value) - 1);
     if (arraybytes + hashbytes <= limit) bytes = arraybytes + hashbytes;
@@ -2497,7 +2497,7 @@ lu_mem luaH_size (const Table *owner, const Table *layout) {
   if (luaH_recordbacking(layout->arraydata) != NULL)
     return sz + sizeof(LuaRecordStorage);
   if (layout->asize != 0 && separate(owner, luaH_array(layout) - layout->asize))
-    sz += concretesize(layout->asize);
+    sz += luaH_arraybytes(layout->asize);
   if (directory == NULL) sz += hashbytes(owner, image);
   else {
     unsigned i;
@@ -2570,7 +2570,7 @@ size_t luaH_pooledparts (Table *t) {
     return size + sizeof(LuaRecordStorage);
   if (luaH_hashdir(t->node) != NULL) return 0;
   if (t->asize != 0 && separate(t, luaH_array(t) - t->asize)) {
-    size_t bytes = concretesize(t->asize);
+    size_t bytes = luaH_arraybytes(t->asize);
     if (bytes > LUA_ALLOC_MAX) return 0;
     size += bytes;
   }
@@ -2616,7 +2616,7 @@ void luaH_retire (lua_State *L, Table *t) {
   if (parts > 1)
     luaM_retire_(L, luaH_hashdir(t->node), hashdirbytes(luaH_isrefdir(t->node)));
   if (t->asize != 0 && separate(t, luaH_array(t) - t->asize))
-    luaM_retire_(L, luaH_array(t) - t->asize, concretesize(t->asize));
+    luaM_retire_(L, luaH_array(t) - t->asize, luaH_arraybytes(t->asize));
   luaM_retire_(L, t, sizeof(*t) + luaH_inlinebytes(t));
 }
 
@@ -2645,7 +2645,7 @@ void luaH_freeparts (lua_State *L, Table *t, int private) {
     freepart(L, directory, hashdirbytes(luaH_isrefdir(t->node)), private);
   }
   if (t->asize != 0 && separate(t, luaH_array(t) - t->asize))
-    freepart(L, luaH_array(t) - t->asize, concretesize(t->asize), private);
+    freepart(L, luaH_array(t) - t->asize, luaH_arraybytes(t->asize), private);
 }
 
 void luaH_free (lua_State *L, Table *t) {
@@ -5003,7 +5003,7 @@ l_sinline int virginarray (Table *table, uint64_t sequence) {
 static unsigned fillfirstindices (lua_State *L, Table *table, unsigned count,
                                    int shared) {
   enum { size = LUA_SHARED_INTEGER_ARRAY_MIN };
-  size_t bytes = concretesize(size);
+  size_t bytes = luaH_arraybytes(size);
   int task = !shared && luaC_tasktable(table);
   int reservation;
   Value *backing, *array;
@@ -6188,7 +6188,7 @@ static int __attribute__((noinline)) installarraytail (
       stripe = NULL;
       if (separate(table, old - prefix)) {
         retirement->array = old - prefix;
-        retirement->array_bytes = concretesize(prefix);
+        retirement->array_bytes = luaH_arraybytes(prefix);
         retirement->nodes = NULL;
         retirement->node_bytes = 0;
         luaHS_publish(L, retirement, 0);
@@ -6212,7 +6212,7 @@ static int __attribute__((noinline)) installarraytail (
  discard:
   if (retirement != NULL) luaM_free(L, retirement);
   if (stripe != NULL)
-    luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, concretesize(LUA_ARRAY_STRIPE));
+    luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, luaH_arraybytes(LUA_ARRAY_STRIPE));
   destroyparts(directory, parts);
   while (parts != 0)
     discardarrayreserve(L, luaH_part(directory, parts--)->array);

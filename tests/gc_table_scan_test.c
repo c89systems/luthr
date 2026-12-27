@@ -29,6 +29,7 @@ static struct {
   int index, armed, entered, release, written, relocate, pause, pause_release,
       remember, first_write, fields, record, list, cards, scalar_cards,
       promotion, leaf, leaf_survivor, leaf_record;
+  unsigned packed;
   int retirement, drained, reference;
   uint64_t initial_layout;
   unsigned chunks;
@@ -141,11 +142,19 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
 void __real_luaC_traceedges(LuaTraceWork *, GCObject **, unsigned)
     __attribute__((weak));
 void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
+  l_mem marked = work->marked, promoted = work->promoted;
   if (scanning && probe.record)
     hold();
   __real_luaC_traceedges(work, edges, n);
   if (scanning && probe.leaf && n == 1 && edges[0] == probe.child) {
     require(!iswhite(work->global, probe.child) && !isgray(probe.child));
+    if (probe.packed) {
+      Table *child = gco2t(probe.child);
+      l_mem bytes = (l_mem)luaH_size(child, child);
+      require(luaH_integerarray(child));
+      require(work->marked - marked == bytes);
+      require(work->promoted - promoted == (probe.leaf_survivor ? bytes : 0));
+    }
     if (probe.leaf_survivor) {
       require(getage(probe.child) == G_OLD);
       require(work->promoted >= (l_mem)sizeof(Table));
@@ -348,8 +357,10 @@ int main(int argc, char **argv) {
   probe.promotion = strcmp(argv[1], "promotion_generational") == 0;
   probe.leaf = strncmp(argv[1], "leaf_", 5) == 0;
   probe.leaf_record = strcmp(argv[1], "leaf_record_generational") == 0;
-  probe.leaf_survivor =
-      probe.leaf_record || strcmp(argv[1], "leaf_generational") == 0;
+  probe.leaf_survivor = probe.leaf && strstr(argv[1], "generational") != NULL;
+  if (strncmp(argv[1], "leaf_packed_", 12) == 0)
+    probe.packed = probe.leaf_survivor ? LUA_ARRAY_CARD_MIN
+                                      : LUA_SHARED_INTEGER_ARRAY_MIN;
   probe.first_write = strncmp(argv[1], "first_write", 11) == 0;
   probe.record = strncmp(argv[1], "record_", 7) == 0;
   probe.fields = probe.record || strncmp(argv[1], "fields", 6) == 0;
@@ -421,7 +432,13 @@ int main(int argc, char **argv) {
     } else {
       lua_newtable(L);
       probe.child = (GCObject *)lua_topointer(L, -1);
-      if (probe.leaf_survivor) {
+      if (probe.packed) {
+        /* Grow out of the first inline cell before sharing the child. */
+        for (i = 1; i <= probe.packed; ++i) {
+          lua_pushinteger(L, i);
+          lua_rawseti(L, -2, i);
+        }
+      } else if (probe.leaf_survivor) {
         lua_pushinteger(L, 17);
         lua_rawseti(L, -2, 1);
       }
@@ -616,6 +633,14 @@ int main(int argc, char **argv) {
     luaL_unref(L, LUA_REGISTRYINDEX, probe.reference);
   } else if (probe.leaf) {
     require(lua_rawgeti(probe.writer, probe.index, 1) == LUA_TTABLE);
+    if (probe.packed) {
+      /* The writer widened a marked array. Both the new edge and the
+       * untouched integer at the far end must survive collection. */
+      require(!luaH_integerarray(gco2t(probe.child)));
+      require(lua_rawgeti(probe.writer, -1, probe.packed) == LUA_TNUMBER);
+      require(lua_tointeger(probe.writer, -1) == probe.packed);
+      lua_pop(probe.writer, 1);
+    }
     if (probe.leaf_record) {
       require(lua_getfield(probe.writer, -1, "other") == LUA_TNUMBER);
       require(lua_tointeger(probe.writer, -1) == 18);

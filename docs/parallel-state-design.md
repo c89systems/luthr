@@ -1309,6 +1309,13 @@ coroutine can advance the cursor before it frees the storage. The walk
 ends if a newer tracing cycle starts. Running owners can shrink their
 own stacks at a safepoint.
 
+The marker can finish a shared table with a packed integer array without
+queuing a scan when it has no hash part, metatable or weak mode. It reads
+the capacity and rechecks the layout generation. The worker that wins the
+mark counts the table and its separate array storage together, including
+when it promotes a survivor. A writer must widen the array before storing
+a reference. The normal write barriers protect that new edge.
+
 The strong table scanner copies references from up to 32 hash slots at
 a time. It checks the table layout and any partition version before
 following those references. If a partition writer overlaps a snapshot,

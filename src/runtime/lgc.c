@@ -789,8 +789,8 @@ l_sinline LUA_ARM_INLINE int leaflayout (global_State *g, Table *table,
   return 1;
 }
 
-l_sinline LUA_ARM_INLINE int stampleaf (LuaTraceWork *work, Table *table, unsigned state,
-                         lu_byte expected, int promotable) {
+l_sinline LUA_ARM_INLINE int stampleaf (LuaTraceWork *work, Table *table,
+    unsigned state, lu_byte expected, int promotable, unsigned packedsize) {
   lu_byte next = luaC_stamp(state, expected);
   int promote = promotable && (state & LUA_MARK_YOUNG) &&
                 (next & AGEBITS) == G_SURVIVAL;
@@ -800,17 +800,20 @@ l_sinline LUA_ARM_INLINE int stampleaf (LuaTraceWork *work, Table *table, unsign
   if (!__atomic_compare_exchange_n(&table->marked, &expected, next, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     return 0;
-  if (promote) work->promoted += sizeof(Table) + luaH_inlinebytes(table);
+  lu_mem bytes = sizeof(Table) + luaH_inlinebytes(table);
+  if (packedsize != 0) bytes += luaH_arraybytes(packedsize);
+  work->marked += bytes;
+  if (promote) work->promoted += bytes;
   return 1;
 }
 
-/* Scalar records have one outgoing layout edge and no collectable values.
-** Their layout and value stores shade both sides of any change during the
-** trace. When validation succeeds, stamp the row without first queuing it. */
+/* A scalar record has only its layout edge. Empty tables, a single inline
+** scalar and packed integer arrays have no edges. Validate the layout before
+** stamping the table directly. Later reference stores use the usual barriers. */
 l_sinline LUA_ARM_INLINE int markscalar (LuaTraceWork *work, Table *table, unsigned state,
                           lu_byte marked, LuaRecordShape *shape) {
   uint64_t sequence, mode;
-  uintptr_t image;
+  unsigned size = 0;
   Node *nodes;
   if (marked & bit2mask(QUEUEDBIT, FINALIZEDBIT)) return 0;
   sequence = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
@@ -825,26 +828,32 @@ l_sinline LUA_ARM_INLINE int markscalar (LuaTraceWork *work, Table *table, unsig
     ** need a later generational scan to classify that edge. */
     promotable = (state & LUA_MARK_YOUNG) && (marked & AGEBITS) == G_SURVIVAL &&
                  isold(luaH_recordobject(keys));
-    if (!stampleaf(work, table, state, marked, promotable)) return 0;
+    if (!stampleaf(work, table, state, marked, promotable, 0)) return 0;
     *shape = keys;
     return 1;
   }
   if (__atomic_load_n(&table->metatable, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)
     return 0;
-  image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
-  if (image != 0 &&
-      (table->inline_bytes != LUA_TABLE_FIRST_BYTES ||
-       image != cast(uintptr_t, luaH_firstarray(table)) ||
-       (sequence & LUA_TABLE_INTEGER_ARRAY) ||
-       (__atomic_load_n(arraytag(cast(Value *, image), 0), __ATOMIC_ACQUIRE) &
-        BIT_ISCOLLECTABLE)))
-    return 0;
+  if (sequence & LUA_TABLE_INTEGER_ARRAY) {
+    /* Packed cells live in a separate allocation. A reference store must
+    ** first widen the layout, so the capacity alone accounts for the array. */
+    size = __atomic_load_n(&table->asize, __ATOMIC_ACQUIRE);
+  }
+  else {
+    uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
+    if (image != 0 &&
+        (table->inline_bytes != LUA_TABLE_FIRST_BYTES ||
+         image != cast(uintptr_t, luaH_firstarray(table)) ||
+         (__atomic_load_n(arraytag(cast(Value *, image), 0), __ATOMIC_ACQUIRE) &
+          BIT_ISCOLLECTABLE)))
+      return 0;
+  }
   mode = luaC_tablestate(table);
   if ((luaC_weakvalid(work->global, mode) && luaC_weakmode(mode) != 0) ||
       !luaH_samelayout(table, sequence))
     return 0;
-  return stampleaf(work, table, state, marked, 1);
+  return stampleaf(work, table, state, marked, 1, size);
 }
 
 l_sinline void markstring (LuaTraceWork *work, GCObject *object,
@@ -884,7 +893,6 @@ static void markwork (LuaTraceWork *work, GCObject *object) {
       work->record_shape = keys;
     }
     work->claims++;
-    work->marked += sizeof(Table) + luaH_inlinebytes(gco2t(object));
     return;
   }
   /* Immutable strings have no gray work or link to publish. The winner
