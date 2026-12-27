@@ -255,12 +255,15 @@ l_sinline uint64_t *luaMP_finalizerstamp (LuaAllocPage *page,
 
 /* The first array cells follow the finalizer tickets. Empty rows can share
 ** cache lines with the next header without touching this part of the page. */
+l_sinline Value *luaMP_tablearrayat (const LuaAllocPage *page, unsigned slot) {
+  size_t base = luaMP_slotend(page) + page->capacity * sizeof(uint64_t);
+  lua_assert(page->pool == LUA_ALLOC_TABLE_POOL && slot < page->capacity);
+  return cast(Value *, cast_charp(page) + base + slot * LUA_TABLE_PAGE_INLINE);
+}
+
 l_sinline Value *luaMP_tablearray (const LuaAllocPage *page,
                                     const LuaAllocBlock *block) {
-  size_t base = luaMP_slotend(page) + page->capacity * sizeof(uint64_t);
-  lua_assert(page->pool == LUA_ALLOC_TABLE_POOL);
-  return cast(Value *, cast_charp(page) + base +
-                luaMP_slotindex(page, block) * LUA_TABLE_PAGE_INLINE);
+  return luaMP_tablearrayat(page, luaMP_slotindex(page, block));
 }
 
 l_sinline size_t luaMP_binbytes (unsigned bin) {

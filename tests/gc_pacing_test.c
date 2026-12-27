@@ -573,6 +573,37 @@ static void sweep_page_steps(void) {
   lua_close(L);
 }
 
+/* Fill dedicated pages, then leave both a live neighbour and whole
+ * pages of dead tables. A resized array or hash must be freed separately. */
+static void sweep_bare_pages(int grow) {
+  lua_State *L = luaL_newstate();
+  require(L != NULL);
+  lua_gc(L, LUA_GCSTOP);
+  lua_createtable(L, 1, 0);
+  lua_pushinteger(L, 83);
+  lua_rawseti(L, 1, 1);
+  watched_bin = LUA_ALLOC_TABLE_POOL;
+  __atomic_store_n(&page_releases, 0, __ATOMIC_RELAXED);
+  for (int i = 0; i < 2048; ++i) {
+    lua_createtable(L, 1, 0);
+    lua_pushinteger(L, i);
+    lua_rawseti(L, -2, 1);
+    if (grow && i % 3 != 0) {
+      lua_pushinteger(L, i);
+      if (i % 3 == 1)
+        lua_rawseti(L, -2, 2);
+      else
+        lua_setfield(L, -2, "extra");
+    }
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  require(__atomic_load_n(&page_releases, __ATOMIC_RELAXED) != 0);
+  require(lua_rawgeti(L, 1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 83);
+  lua_close(L);
+}
+
 static void sweep_pooled(int separate_parts) {
   enum { SMALL_TABLES = 512, LARGE_ARRAY = 2048 };
   lua_State *L = luaL_newstate();
@@ -1420,7 +1451,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "sweep_inline") == 0 ||
       strcmp(argv[1], "sweep_pooled") == 0) {
-    sweep_pooled(strcmp(argv[1], "sweep_pooled") == 0);
+    int grow = strcmp(argv[1], "sweep_pooled") == 0;
+    sweep_pooled(grow);
+    sweep_bare_pages(grow);
     return 0;
   }
   if (strncmp(argv[1], "nursery_", 8) == 0) {

@@ -3020,45 +3020,61 @@ l_sinline l_mem leafsize (GCObject *o) {
   return luaS_size(gco2ts(o));
 }
 
+/* A bare table starts empty or uses its slot's first array cell.
+** The sweep cursor already identifies that cell. Inspect separate
+** storage only after the table has grown beyond it. */
+l_sinline size_t barepooledsize (Table *table, const Value *cell) {
+  lua_assert(table->inline_bytes == LUA_TABLE_FIRST_BYTES);
+  if (table->node != &luaH_dummynode ||
+      (table->arraydata != 0 && table->arraydata != cast(uintptr_t, cell + 1)))
+    return luaH_pooledparts(table);
+  lua_assert(luaH_pooledsize(table) == LUA_TABLE_BARE_BYTES);
+  return LUA_TABLE_BARE_BYTES;
+}
+
 /* A full, unowned page of dead objects can be discarded in one operation.
 ** Validate every slot and backing buffer before releasing any of them.
 ** The young white test already excludes old objects using the same mark.
 ** Any backing requiring the host allocator uses ordinary deferred sweep. */
 static __attribute__((noinline)) int release_dead_page (
-    lua_State *L, LuaSweepWork *work, size_t stride, uintptr_t birth) {
+    lua_State *L, LuaSweepWork *work, uintptr_t birth) {
   global_State *g = G(L);
   LuaAllocPage *page = work->page;
   unsigned state = luaC_markstate(g);
   l_mem bytes = 0, headers = 0;
-  unsigned count = 0;
-  size_t offset, limit = luaMP_slotend(page);
-  for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
-       offset += stride) {
-    LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
+  size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
+  unsigned count = page->capacity;
+  int bare = page->pool == LUA_ALLOC_TABLE_POOL;
+  for (unsigned slot = 0; slot < count; slot++) {
+    LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) +
+                                    LUA_ALLOC_PAGE_HEADER + slot * stride);
     uintptr_t header = luaMP_header(block);
     GCObject *object = cast(GCObject *, block + 1);
     size_t size;
     if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth ||
         !luaC_unmarked(state, luaC_peekmarked(object))) return 0;
-    if (object->tt == LUA_VSHRSTR) return 0;  /* must unlink weak bucket */
-    if (object->tt == LUA_VTABLE) {
+    if (bare) {
+      size = barepooledsize(gco2t(object), luaMP_tablearrayat(page, slot));
+      if (size == 0) return 0;
+      headers += LUA_TABLE_BARE_BYTES;
+    }
+    else if (object->tt == LUA_VTABLE) {
       Table *table = gco2t(object);
       size = luaH_pooledsize(table);
       if (size == 0) return 0;
       headers += cast(l_mem, sizeof(*table) + luaH_inlinebytes(table));
     }
     else {
+      if (object->tt == LUA_VSHRSTR) return 0;  /* must unlink weak bucket */
       size = cast_sizet(leafsize(object));
       headers += cast(l_mem, size);
     }
     bytes += cast(l_mem, size);
-    count++;
   }
   lua_assert(count != 0 && count == page->used);
   if (headers != bytes) {
-    for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
-         offset += stride) {
-      LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
+    for (unsigned i = 0; i < count; i++) {
+      LuaAllocBlock *block = luaMP_slotblock(page, i);
       GCObject *object = cast(GCObject *, block + 1);
       if (object->tt == LUA_VTABLE) luaH_freeparts(L, gco2t(object), 0);
     }
@@ -3140,7 +3156,9 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
 ** when a table grows separate array or hash storage. */
 l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
                                   LuaSweepReturns *returned, LuaAllocBlock *block,
-                                  uintptr_t birth, unsigned state, int bare) {
+                                  uintptr_t birth, unsigned state,
+                                  const Value *cell) {
+  int bare = cell != NULL;
   uintptr_t header = luaMP_header(block);
   GCObject *object = cast(GCObject *, block + 1);
   lu_byte marked;
@@ -3199,7 +3217,7 @@ l_sinline unsigned sweeppagedslot (lua_State *L, LuaSweepWork *work,
     Table *table = gco2t(object);
     size_t size, bytes;
     (void)getmarked(object);  /* detach before the allocator can reuse the slot */
-    size = luaH_pooledsize(table);
+    size = bare ? barepooledsize(table, cell) : luaH_pooledsize(table);
     if (size == 0) sweepslot(L, work, block, header);
     else {
       bytes = bare ? LUA_TABLE_BARE_BYTES : sizeof(*table) + luaH_inlinebytes(table);
@@ -3286,7 +3304,8 @@ static unsigned __attribute__((noinline)) sweepleafpage (
       unsigned slot = first + cast_uint(__builtin_ctz(remaining));
       LuaAllocBlock *block = luaMP_slotblock(page, slot);
       remaining &= remaining - 1;
-      visited += sweeppagedslot(L, work, returned, block, birth, state, 1);
+      visited += sweeppagedslot(L, work, returned, block, birth, state,
+                                luaMP_tablearrayat(page, slot));
     }
   }
   if (minor && hasyoung) work->minor_work = 1;
@@ -3311,7 +3330,7 @@ static __attribute__((noinline)) void sweep_page_batch (
     ** publication, so both scans still check each block's birth flags. */
     if (work->full_page &&
         __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) <= g->sweep_plan.epoch &&
-        release_dead_page(L, work, stride, birth)) {
+        release_dead_page(L, work, birth)) {
       /* release_dead_page accounted for the whole page. */
     }
     else if (marks != NULL)
@@ -3336,7 +3355,7 @@ static __attribute__((noinline)) void sweep_page_batch (
             continue;
           }
         }
-        count += sweeppagedslot(L, work, &returned, block, birth, state, 0);
+        count += sweeppagedslot(L, work, &returned, block, birth, state, NULL);
       }
       work->count = count;
     }

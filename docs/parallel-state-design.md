@@ -738,7 +738,10 @@ check still excludes unpublished objects and births during this sweep.
 
 A sweep worker checks whether a dead table still holds its array and hash
 in the original allocation. This includes the first array cell reserved
-elsewhere on the page for a bare table. If either part has moved, the
+elsewhere on the page for a bare table. On dedicated bare table pages,
+both the whole-page and individual slot scans use the slot index to
+locate that cell directly. An empty table or one still using just that
+cell needs only the original allocation charge. If either part has moved, the
 worker accounts for the original allocation and checks the current buffers
 separately. It can free pooled buffers directly. Buffers that require the
 host allocator go through deferred reclamation.
