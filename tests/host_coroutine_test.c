@@ -2564,6 +2564,54 @@ static void *collect_children(void *data) {
   return NULL;
 }
 
+struct sibling_run {
+  lua_State *parent, *child;
+  int function, id;
+};
+
+static void *resume_sibling(void *data) {
+  struct sibling_run *run = data;
+  lua_State *co = run->child;
+  for (int i = 0; i < 128; i++) {
+    int n;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, run->function) == LUA_TFUNCTION);
+    lua_pushinteger(co, run->id + i);
+    lua_sethook(co, interrupt_read, LUA_MASKCOUNT, 1);
+    require(lua_resume(co, run->parent, 1, &n) == LUA_YIELD && n == 0);
+    require(lua_resume(co, run->parent, 0, &n) == LUA_OK && n == 1);
+    require(lua_tointeger(co, 1) == run->id + i + 1);
+    lua_pop(co, 1);
+    require(lua_closethread(co, run->parent) == LUA_OK);
+  }
+  return NULL;
+}
+
+/* The callers share a parent for depth only. Its rooted children and
+ * existing stack values must survive sibling resumes and GC handoffs. */
+static void check_shared_parent(lua_State *L) {
+  int top = lua_gettop(L);
+  pthread_t peer, collector;
+  lua_pushliteral(L, "sentinel");
+  require(luaL_loadstring(L, "local x = ...; return x + 1") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  struct collection_run run = {lua_newthread(L), 0, 0};
+  struct sibling_run a = {L, lua_newthread(L), ref, 1000};
+  struct sibling_run b = {L, lua_newthread(L), ref, 2000};
+  require(!pthread_create(&collector, NULL, collect_children, &run));
+  while (!__atomic_load_n(&run.started, __ATOMIC_ACQUIRE))
+    sched_yield();
+  require(!pthread_create(&peer, NULL, resume_sibling, &a));
+  resume_sibling(&b);
+  require(!pthread_join(peer, NULL));
+  __atomic_store_n(&run.finished, 1, __ATOMIC_RELEASE);
+  require(!pthread_join(collector, NULL));
+  require(lua_gettop(L) == top + 4);
+  require(!strcmp(lua_tostring(L, top + 1), "sentinel"));
+  require(lua_tothread(L, -2) == a.child && lua_tothread(L, -1) == b.child);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_settop(L, top);
+}
+
 /* Pop original C arguments with raw stores, then reuse their slots while
  * another thread collects. Argument queries must see the current slots. */
 static int complete_record(lua_State *L) {
@@ -2885,6 +2933,7 @@ int main(int argc, char **argv) {
   check_suspended_publication(L);
   check_host_lifetime(L);
   check_host_table_steps(L);
+  check_shared_parent(L);
   check_concurrent_creation(L);
   check_sibling_runs(L);
   check_userdata_layouts(L);

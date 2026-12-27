@@ -132,10 +132,16 @@ if the closed stack is empty and at its base frame. A pending close
 error keeps the stack nonempty until the host removes it. Active frames
 and the two spare frames needed by finalizers remain at stable addresses.
 
-When a host passes a parent to `lua_resume`, the VM samples its C call
-depth and releases the parent before entering the child. A parent with
-zero C depth permits the same guarded reads as a null parent. A pending
-hook event or a suspended child requires ordinary execution.
+When a host passes a parent to `lua_resume` or `lua_closethread`, the VM
+samples its C call depth and releases the parent before entering the child.
+For an idle parent, a values ticket, an empty stack gate and the absence
+of a preferred native carrier suffice. Depth writers hold that ticket
+or join it before modifying the count. Reading the count touches no Lua
+values, so sibling calls can sample it during root collection without
+waiting for a stack snapshot. Other parents use the ordinary observation
+checks or managed entry. A zero depth permits the same guarded reads as
+a null parent. A pending hook event or a suspended child requires ordinary
+execution.
 
 The VM also tries the guarded reader at the first instruction of a
 verified Lua function, including after a tail call. The installed frame

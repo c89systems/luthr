@@ -1219,12 +1219,20 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
 l_uint32 luaX_parentcalls (lua_State *from) {
   l_uint32 calls = 0;
   if (from != NULL) {
-    /* A resumer supplies only its C depth. Release its stack claim before
-    ** competing for the child, including when both use the same heap. */
-    if (luaX_tryobserve(from, 0)) {
-      calls = getCcalls(from);
+    LuaStackGate *gate = &from->stack_gate;
+    /* Every depth writer owns this ticket or joins it under the gate.
+    ** On an idle stack the count is independent of stack slots, roots
+    ** and heap storage, even while the collector takes a snapshot.
+    ** Preserve ordinary observation rules for a native activation. */
+    if (luaX_claimvalues(gate, LUA_GATE_VALUES)) {
+      int idle = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST) == 0 &&
+        luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL;
+      if (idle || luaX_boundedready(from, 0, NULL)) {
+        calls = getCcalls(from);
+        luaX_leavebounded(from);
+        return calls;
+      }
       luaX_leavebounded(from);
-      return calls;
     }
     luaX_lockstate(from);
     calls = getCcalls(from);

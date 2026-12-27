@@ -372,6 +372,31 @@ static void native_bounds(lua_State *state) {
   lua_pushcfunction(state, nested_stack);
   require(lua_pcall(state, 0, 1, 0) == LUA_OK);
   require(lua_tointeger(state, -1) == 42);
+  lua_pop(state, 1);
+
+  /* A completed parent contributes its C depth even with no native
+   * activation. Build the chain without consuming the host C stack. */
+  require(luaL_loadstring(state, "return 42") == LUA_OK);
+  lua_State *parent = state;
+  int n;
+  require(lua_checkstack(state, LUAI_MAXCCALLS + 3));
+  for (int i = 0; i < LUAI_MAXCCALLS - 1; i++) {
+    lua_State *child = lua_newthread(state);
+    lua_pushvalue(state, 1);
+    lua_xmove(state, child, 1);
+    require(lua_resume(child, parent, 0, &n) == LUA_OK && n == 1);
+    require(lua_tointeger(child, -1) == 42);
+    parent = child;
+  }
+  lua_State *child = lua_newthread(state);
+  lua_pushcfunction(child, stack_result);
+  require(lua_resume(child, parent, 0, &n) == LUA_ERRRUN);
+  require(strstr(lua_tostring(child, -1), "C stack overflow") != NULL);
+  require(lua_closethread(child, NULL) == LUA_ERRRUN);
+  lua_settop(child, 0);
+  lua_pushcfunction(child, stack_result);
+  require(lua_resume(child, state, 0, &n) == LUA_OK && n == 1);
+  require(lua_tointeger(child, -1) == 42);
 }
 
 int main(int argc, char **argv) {
