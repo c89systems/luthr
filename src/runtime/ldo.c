@@ -2886,7 +2886,9 @@ static ReadRange runreads (lua_State *L, LClosure *cl, StkId args, TValue *slots
         if (luaF_localupval(L, uv)) receiver = *luaF_privateslot(L, uv);
         else if (!luaF_tryloadshared(uv, &receiver)) goto miss;
         if (op == OP_GETUPVAL) {
-          slots[a] = receiver;
+          /* A shared cell supplies the payload and tag separately. Copy
+          ** those fields without reloading the padded TValue as a unit. */
+          setobj(L, slots + a, &receiver);
           break;
         }
         goto lookup;
