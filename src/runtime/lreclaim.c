@@ -188,7 +188,7 @@ static int unencumbered (lua_State *thread) {
 static int detachable (lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
   lua_assert(thread->inline_stack);
-  return __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) == 0 &&
+  return (__atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) & ~LUA_GATE_DORMANT) == 0 &&
          __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE) == 0 &&
          luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
          thread->allocation == NULL && !busythread(thread) &&

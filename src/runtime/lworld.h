@@ -12,6 +12,7 @@
 
 typedef struct LuaParticipation {
   unsigned collector;  /* world.mutex; scheduler root until retired */
+  unsigned withdrawable;  /* immutable after inline child publication */
   uint64_t storage_epoch;  /* last point with no optimistic storage borrow */
   uint64_t storage_scan;  /* tagged epoch of an active collector buffer borrow */
   uint64_t trace_armed;  /* written with the stack gate and world.mutex */

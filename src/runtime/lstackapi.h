@@ -17,7 +17,7 @@ l_sinline LUA_ARM_INLINE void luaX_releaseto (lua_State *L, uintptr_t reservatio
   uint64_t control;
   unsigned requests;
   /* Preserve waiter registration and any independent slot offer. Withdrawal
-  ** into a new offer starts with an exclusive slot. */
+  ** into a new offer or dormancy starts with an exclusive slot. */
   LuaStackWord previous = __atomic_fetch_sub(&L->stack_gate.word, reservation - offer,
                                           __ATOMIC_SEQ_CST);
   if (l_unlikely((previous & ~(cast(uintptr_t, LUA_GATE_WAITING | LUA_GATE_DORMANT) |

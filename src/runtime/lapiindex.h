@@ -9,6 +9,7 @@
 /* General paths for operations that cannot finish on a native claim. */
 LUAI_FUNC void luaA_pushvalue (lua_State *L, int idx);
 LUAI_FUNC void luaA_settop (lua_State *L, int idx);
+LUAI_FUNC void luaA_hostsettop (lua_State *L, int idx);
 LUAI_FUNC const char *luaA_pushstring (lua_State *L, const char *s);
 LUAI_FUNC void luaA_setfield (lua_State *L, int idx, const char *k);
 

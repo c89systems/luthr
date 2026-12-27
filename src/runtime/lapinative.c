@@ -94,7 +94,7 @@ luaAT_entry(LUA_API LUA_SCALAR_ENTRY __attribute__((aligned(64))), void,
     }
     luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
   }
-  luaA_settop(L, idx);
+  luaA_hostsettop(L, idx);
 }
 
 /* Ordinary slots outside marking need neither a pseudo-index snapshot

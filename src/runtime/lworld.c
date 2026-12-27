@@ -189,7 +189,8 @@ void luaW_destroy (global_State *g) {
 }
 
 /* The main stack serializes producers. The only possible interference
-** is a consumer taking the whole chain, so at most one retry is needed.
+** is a scanner taking the batch or its sole child withdrawing. Both leave
+** an empty list, so at most one retry is needed.
 ** Publish before a child can claim its gate or borrow storage. */
 void luaW_publishhost (lua_State *L) {
   LuaWorld *world = &G(L)->world;
@@ -201,12 +202,15 @@ void luaW_publishhost (lua_State *L) {
   part->storage_epoch = luaW_currentepoch(world);
   part->trace_armed = luaW_armepoch(world);
   part->next = head;
-  if (!__atomic_compare_exchange_n(&world->incoming, &head, part, 0,
-                                    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-    lua_assert(head == NULL);
-    part->next = NULL;
-    __atomic_store_n(&world->incoming, part, __ATOMIC_SEQ_CST);
-  }
+  /* No other producer can fill an empty list. A failed prepend means
+  ** that the whole list was taken, leaving the same empty case. */
+  if (head != NULL && __atomic_compare_exchange_n(&world->incoming, &head,
+                        part, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+    return;
+  lua_assert(head == NULL);
+  part->next = NULL;
+  part->withdrawable = luaC_kind(G(L)) == KGC_GENMINOR;
+  __atomic_store_n(&world->incoming, part, __ATOMIC_SEQ_CST);
 }
 
 void luaW_enroll (lua_State *L) {
@@ -219,8 +223,8 @@ void luaW_enroll (lua_State *L) {
     luaW_waitresume(L);
     if (--world->entry_waiting == 0) notifyrendezvous(G(L), L);
   }
-  /* A new coroutine has no outstanding allocation batch from before the
-  ** arm request. Its creator accounts for the construction on its own gate. */
+  /* Dormant stacks have no outstanding allocation batch. Their creator
+  ** accounts for construction and withdrawal requires settled debt. */
   participant->trace_armed = luaW_armepoch(world);
   participant->next = world->participants;
   participant->previous = &world->participants;
@@ -286,8 +290,11 @@ l_sinline void settlewithdrawn (lua_State *L) {
 void luaW_unenroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
-  if (L->inline_stack && participant->previous == NULL)
+  if (L->inline_stack && participant->previous == NULL) {
+    if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) & LUA_GATE_DORMANT)
+      return;
     luaW_participants(world);
+  }
   if (L->host_cache) luaE_returnhostcache(L);
   settlewithdrawn(L);
   luaW_unlinkparticipant(L);
@@ -379,6 +386,7 @@ l_sinline LuaParticipation *joinincoming (LuaWorld *world, lua_State *arming) {
     LuaParticipation **link = &world->participants;
     int fenced = 0;
     uint64_t epoch = arming ? luaW_armepoch(world) : 0;
+    if (part == NULL) return old;  /* the only pending child withdrew */
     *link = part;
     do {
       part->previous = link;

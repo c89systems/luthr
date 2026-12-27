@@ -25,6 +25,7 @@ struct fixture {
   unsigned queued[4];
   unsigned paused, resume;
   unsigned grown;
+  int initial_top;
   unsigned late_ready, late_continue, stop_complete, stop_resume;
   int mode;
 };
@@ -313,9 +314,82 @@ static void world_stop(lua_State *parent, struct fixture *fixture) {
 static void *enter_dormant(void *argument) {
   struct fixture *fixture = argument;
   role = 1;
-  require(lua_gettop(fixture->state) == 1);
+  require(lua_gettop(fixture->state) == fixture->initial_top);
   lua_pushinteger(fixture->state, 1);
   return NULL;
+}
+
+static void wake_dormant(lua_State *parent, struct fixture *fixture, int top) {
+  LuaWorld *world = &G(parent)->world;
+  pthread_t thread;
+  fixture->queued[1] = 0;
+  fixture->initial_top = top;
+  luaX_lockstate(parent);
+  luaW_stop(parent);
+  require(pthread_create(&thread, NULL, enter_dormant, fixture) == 0);
+  wait_flag(fixture, &fixture->queued[1]);
+  require(pthread_mutex_lock(&world->mutex) == 0);
+  require(fixture->state->participation.previous == NULL &&
+          world->entry_waiting == 1 && luaW_activecount(world) == 0);
+  require(pthread_mutex_unlock(&world->mutex) == 0);
+  luaW_start(parent);
+  luaX_unlockstate(parent);
+  require(pthread_join(thread, NULL) == 0);
+  require(fixture->state->participation.previous != NULL);
+}
+
+static void host_pop(lua_State *parent, struct fixture *fixture) {
+  int results;
+  lua_settop(parent, 0);
+  require(luaL_dostring(parent, "return function(n) return 41+n end") == LUA_OK);
+  int ref = luaL_ref(parent, LUA_REGISTRYINDEX);
+  lua_gc(parent, LUA_GCCOLLECT);
+  lua_State *child = lua_newthread(parent);
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_pushinteger(child, 0);
+  require(lua_resume(child, NULL, 1, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) == 41);
+  lua_pop(child, 1);
+  lua_gc(parent, LUA_GCCOLLECT);
+  if (child->inline_stack && luaC_kind(G(parent)) == KGC_GENMINOR) {
+    fixture->state = child;
+    require(child->participation.previous == NULL);
+    wake_dormant(parent, fixture, 0);
+    require(lua_gettop(child) == 1 && lua_tointeger(child, 1) == 1);
+    lua_settop(child, 0);
+  }
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  lua_pushinteger(child, 1);
+  require(lua_resume(child, NULL, 1, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, 1) == 42);
+  luaL_unref(parent, LUA_REGISTRYINDEX, ref);
+
+  /* Neither pop may discard the other child's pending participation. */
+  lua_State *first = lua_newthread(parent);
+  lua_State *second = lua_newthread(parent);
+  lua_pushinteger(first, 1);
+  lua_pushinteger(second, 2);
+  lua_settop(first, 0);
+  lua_pop(second, 1);
+  lua_gc(parent, LUA_GCCOLLECT);
+  require(first->participation.previous && second->participation.previous);
+  require(lua_gettop(first) == 0 && lua_gettop(second) == 0);
+
+  /* Clearing yielded results must preserve the suspended activation. */
+  require(luaL_dostring(parent, "return function() local t = {42}; "
+                                "coroutine.yield(7); return t[1] end") == LUA_OK);
+  ref = luaL_ref(parent, LUA_REGISTRYINDEX);
+  lua_gc(parent, LUA_GCCOLLECT);
+  child = lua_newthread(parent);
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+  require(lua_resume(child, parent, 0, &results) == LUA_YIELD && results == 1);
+  require(lua_tointeger(child, -1) == 7);
+  lua_pop(child, 1);
+  lua_gc(parent, LUA_GCCOLLECT);
+  require(lua_status(child) == LUA_YIELD);
+  require(lua_resume(child, parent, 0, &results) == LUA_OK && results == 1);
+  require(lua_tointeger(child, -1) == 42);
+  luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 }
 
 static void dormant(lua_State *parent, struct fixture *fixture) {
@@ -324,8 +398,6 @@ static void dormant(lua_State *parent, struct fixture *fixture) {
       "local child = coroutine.create(function(n) return captured[1] + n end); "
       "local weak = setmetatable({coroutine.create(function() end)}, "
       "{__mode='v'}); return child,weak";
-  LuaWorld *world = &G(parent)->world;
-  pthread_t thread;
   int results, reservation;
   luaL_openlibs(parent);
   require(luaL_dostring(parent, source) == LUA_OK);
@@ -340,20 +412,11 @@ static void dormant(lua_State *parent, struct fixture *fixture) {
   require(lua_rawgeti(parent, 2, 1) == LUA_TNIL);
   lua_pop(parent, 1);
 
-  luaX_lockstate(parent);
-  luaW_stop(parent);
-  require(pthread_create(&thread, NULL, enter_dormant, fixture) == 0);
-  wait_flag(fixture, &fixture->queued[1]);
-  require(pthread_mutex_lock(&world->mutex) == 0);
-  require(fixture->state->participation.previous == NULL &&
-          world->entry_waiting == 1 && luaW_activecount(world) == 0);
-  require(pthread_mutex_unlock(&world->mutex) == 0);
-  luaW_start(parent);
-  luaX_unlockstate(parent);
-  require(pthread_join(thread, NULL) == 0);
-  require(fixture->state->participation.previous != NULL);
+  wake_dormant(parent, fixture, 1);
+  require(lua_gettop(fixture->state) == 2);
   require(lua_resume(fixture->state, NULL, 1, &results) == LUA_OK);
   require(results == 1 && lua_tointeger(fixture->state, -1) == 42);
+  host_pop(parent, fixture);
 }
 
 static void *hold_gate(void *argument) {

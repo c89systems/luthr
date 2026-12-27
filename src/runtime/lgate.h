@@ -31,8 +31,8 @@ l_sinline void *luaX_carriertoken (void) {
 ** reservation needs only its flag: it cannot recurse, migrate or park.
 ** Both modes participate in root rendezvous.
 ** A managed owner can withdraw admission while retaining the stack.
-** WAITING reserves an unowned gate for its FIFO head. DORMANT marks a Lua-created
-** coroutine that has never entered the managed rendezvous directory. */
+** WAITING reserves an unowned gate for its FIFO head. DORMANT marks a coroutine
+** outside the managed rendezvous directory until its next entry. */
 enum {
   LUA_GATE_MANAGED = 1,
   LUA_GATE_WAITING = 2,

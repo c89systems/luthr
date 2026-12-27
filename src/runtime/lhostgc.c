@@ -1,10 +1,59 @@
-/* Nursery retirement at bounded host returns. See lua.h for license. */
+/* Stack and nursery retirement at bounded host returns. See lua.h for license. */
 #define LUA_CORE
 #include "lprefix.h"
 #include "lgc.h"
 #include "lmemlocal.h"
 #include "lpacer.h"
 #include "ltable.h"
+#include "lapiindex.h"
+
+/* A host pop can withdraw the only pending publication. The constructor
+** recorded that there was no predecessor. Its entry must still be the head,
+** so no scanner has taken it and no newer publication links to it.
+** Never follow the mutable directory links outside world.mutex. The gate
+** excludes new owners. Require settled publication and no private storage
+** so the sweeper can return a dead dormant stack directly to its page. */
+static int trywithdraw (lua_State *L) {
+  global_State *g = G(L);
+  LuaParticipation *part = &L->participation;
+  lua_assert(part->withdrawable && L->inline_stack && L->top.p == L->stack.p + 1);
+  if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) != LUA_GATE_STACK ||
+      L->native_depth || L->status != LUA_OK ||
+      L->host_cache || L->allocation || L->strcache || L->policy ||
+      luaM_hasdebt(L) || L->openupval || L->call_blocks ||
+      L->stack_peer || L->native_roots || L->sharing_roots || L->callback_owner ||
+      L->reclaim_pages || L->storage_retired ||
+      !luaE_inlinestack(L, L->stack.p) || luaC_taskrootbytes(L) ||
+      __atomic_load_n(&L->publish_previous, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&L->task_owner, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&L->operation, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&L->operation_roots, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&g->world.reclaimers, __ATOMIC_ACQUIRE) ||
+      luaX_nativecarrier(&L->stack_gate, __ATOMIC_ACQUIRE) ||
+      luaC_retired(L) != NULL)
+    return 0;
+  return __atomic_compare_exchange_n(&g->world.incoming, &part, NULL, 0,
+                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+/* Only a full stack reservation can become dormant. Keep the general
+** path responsible for stack growth, tracing and closing values. */
+LUA_SCALAR_ENTRY void luaA_hostsettop (lua_State *L, int idx) {
+  if (idx <= 0 && L->participation.withdrawable &&
+      __atomic_load_n(&G(L)->world.incoming, __ATOMIC_RELAXED) == &L->participation) {
+    uintptr_t owner = luaX_reservevalues(L);
+    if (owner == LUA_VALUE_STACK && L->ci == &L->base_ci &&
+        L->tbclist.p == L->stack.p &&
+        (idx == 0 || L->top.p + luaA_relativediff(L, idx) == L->stack.p + 1)) {
+      L->top.p = L->stack.p + 1;
+      luaX_releaseto(L, LUA_GATE_STACK, trywithdraw(L) ? LUA_GATE_DORMANT : 0);
+      return;
+    }
+    luaX_valueleave(L, owner);
+  }
+  luaA_settop(L, idx);
+}
 
 /* A repeated host call can finish with no references into its construction
 ** list. Check the same roots as a local trace, rejecting the entire list

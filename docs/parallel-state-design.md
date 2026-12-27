@@ -78,6 +78,20 @@ When stopping the VM, the collector requests the stop before scanning.
 After joining the main stack, it takes any children published during
 the stop before inspecting the quiescent heap.
 
+In generational mode, an inline child published onto an empty pending
+list can withdraw when the host pops its last result. The child must
+still be the only pending entry. Under the stack gate, the VM checks
+that the coroutine is at its empty base frame with no pending close,
+open upvalues, native activation, outstanding roots, private storage
+or allocation debt. An atomic removal fails if a scanner took the
+batch or the main stack published another child first.
+
+Withdrawal leaves the coroutine dormant. Its Lua identity, references
+and GC ownership are unchanged. A later caller, including one on another
+host thread, enrolls it under the world mutex before resuming execution.
+This keeps completed short calls out of subsequent stack scans while
+allowing the ordinary collector to reclaim unreachable coroutines.
+
 When a trace starts while the VM is running, the collector first marks
 the enrolled collector threads, coroutine operations and task roots.
 Under the same world mutex it requests acknowledgement and links the
