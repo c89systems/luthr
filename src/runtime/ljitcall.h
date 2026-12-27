@@ -155,6 +155,12 @@ typedef struct LuaCapturedField {
   LuaNamedBorrow field;
 } LuaCapturedField;
 
+/* All three emitters decode the biased integer from bits 7 through 51.
+** The upper revision bits are not part of the signed value. */
+_Static_assert(LUA_HASH_CELL_TAG_BITS == 7 && LUA_HASH_CELL_BODY_BITS == 45 &&
+               offsetof(LuaHashCell, word) == 0 && LUA_TABLE_SPLIT_VALUES == 2,
+               "compact field layout");
+
 typedef struct LuaScanCache {
   LuaRecordBorrow fields[LUA_SCAN_FIELDS];
   LuaScanArray dense;
@@ -312,13 +318,16 @@ l_sinline int readloopfield (LuaLoopFrame *frame, TValue *dst, unsigned index,
 
 l_sinline int readborrowedfield (lua_State *L, Table *table,
                                  const LuaNamedBorrow *field, TValue *value) {
-  if (luaH_recordshape(field->nodes))
+  int split = field->layout & LUA_TABLE_SPLIT_VALUES;
+  if (!split && luaH_recordshape(field->nodes))
     return !luaC_tracing(L) &&
            readinlinefield(table, field->record.index, field->record.kind,
                            field->layout, value) && !isempty(value);
-  return luaH_samelayout(table, field->layout) &&
-         luaH_readhashvalue(G(L), field->nodes, field->node, value, field->layout) &&
-         !isempty(value) && (!iscollectable(value) || !luaC_tracing(L)) &&
+  if (!luaH_samelayout(table, field->layout)) return 0;
+  if (!(split && field->compact && luaH_readcompact(field->compact, value)) &&
+      !luaH_readvalue(G(L), &field->node->u.value_, &field->node->u.tt_,
+                     value, field->layout)) return 0;
+  return !isempty(value) && (!iscollectable(value) || !luaC_tracing(L)) &&
          luaH_samelayout(table, field->layout);
 }
 

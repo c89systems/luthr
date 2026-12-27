@@ -6598,7 +6598,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
       *tag = luaH_hashvalue(&value, result);
       if (slot != NULL && *slot != index + 1) *slot = index + 1;
       if (borrow != NULL && !isempty(&value))
-        *borrow = (LuaNamedBorrow){nodes, {.node = node}, layout};
+        *borrow = (LuaNamedBorrow){{nodes}, {.node = node}, layout};
       if (writer != NULL && !tagisempty(*tag) && !(before & 1) &&
           luaH_samerow(writer, before)) {
         *hint = (LuaPointerRead){.table = cast(uintptr_t, table),
@@ -6689,7 +6689,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
         ** payload. Packed fields carry the live tag in the payload. */
         if (borrow != NULL && backing == NULL && !tagisempty(found) &&
             !(sequence & (1 | LUA_TABLE_SPLIT_VALUES)))
-          *borrow = (LuaNamedBorrow){nodes, {.record = {cast_byte(index), found}},
+          *borrow = (LuaNamedBorrow){{nodes}, {.record = {cast_byte(index), found}},
                                      sequence};
         if (luaH_recordinline(found)) {
           if (!luaH_readpackedrecord(table, index, found, &value)) return 0;

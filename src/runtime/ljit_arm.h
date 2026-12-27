@@ -142,7 +142,7 @@ static void integerbranch (Emitter *e, const Instruction *body, unsigned pc) {
   OpCode op = GET_OPCODE(ins);
   unsigned a = GETARG_A(ins), condition;
   guardtag(e, a, LUA_VNUMINT);
-  if (op != OP_LT && op != OP_LE && op != OP_EQ)
+  if (op != OP_LT && op != OP_LE)
     condition = immediatecompare(e, a, GETARG_sB(ins), op);
   else {
     guardtag(e, GETARG_B(ins), LUA_VNUMINT);
@@ -708,17 +708,21 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         call(e, cast(uintptr_t, loopfield));
         resumeafter(e, pc + 1, site->words);
         continue;
-      case OP_GETTABUP:
+      case OP_GETTABUP: {
+        unsigned offset = sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow)
+                          + binding * sizeof(LuaCapturedField);
+        unsigned done = binding < plan.captures && binding < LUA_SCAN_CAPTURES
+          ? scancapture(e, offset, b, a) : 0;
         framearg(e);
         immediate(e, 1, pc);
-        if (binding >= plan.captures) {
-          readcall(e, cast(uintptr_t, readloopbinding));
-          break;
+        if (binding++ < plan.captures) {
+          scratch(e, 2, offset);
+          readcall(e, cast(uintptr_t, readbinding));
+          if (done && !linkbranch(e, done, e->count)) e->failed = 1;
         }
-        scratch(e, 2, sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow) +
-                      binding++ * sizeof(LuaCapturedField));
-        readcall(e, cast(uintptr_t, readbinding));
+        else readcall(e, cast(uintptr_t, readloopbinding));
         break;
+      }
       case OP_GETTABLE:
         if (plan.arrays) {
           framearg(e);

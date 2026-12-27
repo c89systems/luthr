@@ -1947,10 +1947,11 @@ minor collections needs no further work on a repeated store.
 ### Shared reads in loops
 
 Read-only numeric `for` loops can combine field, short string and array
-lookups with integer comparisons, bitwise operations, remainder and floor
-division. Comparisons can use another register or a signed integer encoded
-in the instruction. A non-integer operand returns to the VM at the
-comparison so that numeric conversion and metamethods follow Lua rules.
+lookups with comparisons, bitwise operations, remainder and floor division.
+Ordering and immediate comparisons require integers. Equality between
+registers also handles raw values and object identity. Distinct tables
+or full userdata return to the VM at the comparison for possible `__eq`
+dispatch, as do long string comparisons beyond the native work budget.
 A read loop can span up to 127 bytecode words, including the
 back edge. Its forward branches must land on instruction boundaries.
 Loops that can claim storage for writes retain the 64-word limit.
@@ -1964,6 +1965,9 @@ For ordinary shared arrays the reader samples the live tag and payload
 and checks the layout before updating the destination.
 Another task can replace a published table or update it in place. There
 is no implicit freeze or atomic snapshot across separate Lua operations.
+Outside GC tracing, a short string lookup can follow one table-valued
+`__index` when the receiver's hash stays empty while sampling the method.
+Calls and further links return to the VM at the original lookup.
 A one-argument `assert` with no requested results can stay in the loop.
 The compiler recognizes a direct lookup and can follow one local alias
 loaded in the 127 bytecode words before the loop. This prediction only
@@ -2012,14 +2016,19 @@ constant name, so two tables can use the same name independently.
 A loop can qualify even when every table read comes from a capture.
 Additional fields use ordinary lookups.
 
-On x86-64, AArch64 and ARMhf, native read loops check the current
-upvalue cell and binding version directly before following a captured
-field hint. For a flat hash table, the loop checks the layout before
-and after reloading the node's tag and payload. For an inline record,
-it reloads the payload at the saved index and validates the layout
-before decoding the value. The checked reader handles misses, deleted
-fields and packed values other than integers. It saves a new hint only
-if the binding stays stable across the lookup.
+On x86-64, AArch64 and ARMhf, native read loops and the first two captured
+field reads in other bounded loops check the upvalue cell and binding
+version directly. For a flat hash with ordinary nodes, the loop checks the
+layout before and after reloading the node's tag and payload. For an inline
+record, it reloads the payload at the saved index and validates the layout.
+
+For a split hash, the same hint holds the node and the optional compact
+cell address. Each read samples the live cell atomically. Generated code
+can decode a signed 45-bit integer directly and checks the table version
+before updating the destination. The checked reader handles other tags,
+including a zero tag that directs the read back to the full-width node.
+It also handles misses and deletions. It saves a new location only if the
+binding stays stable across the lookup.
 Split or separately backed records use the ordinary lookup. During GC
 tracing, reads of collectable values go through the checked reader so
 weak tables and marking barriers still apply.

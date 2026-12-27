@@ -556,7 +556,7 @@ static unsigned finishfield (Emitter *e, unsigned dst, unsigned guards) {
 ** Acquire the closure binding before following the retained location. */
 static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
                              unsigned dst) {
-  unsigned guards = e->nbranches, record, validate;
+  unsigned guards = e->nbranches, record, validate, unsplit, integer;
   addoffset(e, 4, 31, hint);
   addoffset(e, 9, CLOSURE, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
   loadacquire(e, 9, 9);
@@ -569,10 +569,20 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   branch(e, NE, EXIT_LABEL);
   memory(e, 0xf9400000, 9, 4, offsetof(LuaCapturedField, table), 8);
   memory(e, 0xf9400000, 11, 4, offsetof(LuaCapturedField, field.layout), 8);
-  emit(e, 0xf240057f);  /* tst x11,#3 */
-  branch(e, NE, EXIT_LABEL);
   addoffset(e, 15, 9, offsetof(Table, sequence));
   memory(e, 0xf9400000, 10, 4, offsetof(LuaCapturedField, field.nodes), 8);
+  emit(e, 0xf27f017f);  /* tst x11,#LUA_TABLE_SPLIT_VALUES */
+  unsplit = jump(e, EQ);
+  comparex(e, 10, 31);  /* x10 = compact cell or NULL */
+  branch(e, EQ, EXIT_LABEL);
+  loadacquire(e, 13, 10);
+  emit(e, 0x120019ac);  /* and w12,w13,#127 */
+  compare(e, 12, LUA_VNUMINT);
+  branch(e, NE, EXIT_LABEL);
+  emit(e, 0xd24d01ad);  /* eor x13,x13,#(1<<51) */
+  emit(e, 0x9347cdad);  /* sbfx x13,x13,#7,#45 */
+  integer = jump(e, ALWAYS);
+  if (!linkbranch(e, unsplit, e->count)) e->failed = 1;
   emit(e, 0xf27f015f);  /* tst x10,#LUA_RECORD_TAG */
   record = jump(e, NE);
   loadacquire(e, 10, 15);
@@ -592,6 +602,7 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   loadacquire(e, 13, 13);
   memory(e, 0x39400000, 12, 4, offsetof(LuaCapturedField, field.record.kind), 1);
   if (!linkbranch(e, validate, e->count)) e->failed = 1;
+  if (!linkbranch(e, integer, e->count)) e->failed = 1;
   loadacquire(e, 10, 15);
   comparex(e, 11, 10);
   branch(e, NE, EXIT_LABEL);

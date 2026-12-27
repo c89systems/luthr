@@ -15,6 +15,14 @@
 __attribute__((noinline)) int luaJ_scanmiss (lua_State *L, TValue *dst,
                                             const TValue *receiver,
                                             const TValue *key) {
+  TValue method;
+  /* A stable empty hash proves absence while sampling __index. Follow
+  ** one table link without parking or overwriting either input on a miss. */
+  if (ttistable(receiver) &&
+      __atomic_load_n(&hvalue(receiver)->node, __ATOMIC_ACQUIRE) == &luaH_dummynode &&
+      !luaC_tracing(L) && luaH_readproxyindex(L, hvalue(receiver), &method) &&
+      ttistable(&method))
+    receiver = &method;
   return getfield(L, dst, receiver, key);
 }
 
@@ -33,8 +41,14 @@ int luaJ_refreshfield (lua_State *L, UpVal *cell, TValue *dst,
       luaV_needsindex(tag))
     return 0;
   if (field.nodes != NULL && !(binding & LUA_CELL_WRITING) &&
-      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding)
+      __atomic_load_n(&cell->sequence, __ATOMIC_ACQUIRE) == binding) {
+    /* A split field can move between compact and full-width values.
+    ** Retain both addresses and sample the live tag on every read. */
+    if (field.layout & LUA_TABLE_SPLIT_VALUES)
+      field.compact = field.nodes->u.hashflags & LUA_HASH_CELLS
+        ? luaH_hashcell(field.nodes, field.node) : NULL;
     *cache = (LuaCapturedField){cell, binding, hvalue(&operand), field};
+  }
   setobj(L, dst, &value);
   return 1;
 }
@@ -466,8 +480,11 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   goto conditional
   COMPARE(lt,<);
   COMPARE(le,<=);
-  COMPARE(eq,==);
 #undef COMPARE
+ eq:
+  condition = comparevalues(RA, RB);
+  if (condition < 0) goto leave;
+  goto conditional;
 #define IMMEDIATE(label,op) label: \
   if (!ttisinteger(RA)) goto leave; \
   condition = ivalue(RA) op GETARG_sB(ins); \

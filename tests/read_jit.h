@@ -353,6 +353,75 @@ static void check_weak_pair(lua_State *L, int denied) {
   run_capture_check(L, denied);
 }
 
+/* A proxy can switch targets or start calling Lua between reads. */
+static void check_proxy_scan(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local marker,key={},'x' "
+                 "local mt={__index={x=marker}} "
+                 "local proxy=setmetatable({},mt) "
+                 "local function scan(n) "
+                 " local t,k,m=proxy,key,marker; local hits=0 "
+                 " for i=1,n do "
+                 "  if t.x==m and t[k]==m then hits=hits+(i&1) end "
+                 " end return hits end "
+                 "return scan,function() "
+                 " assert(scan(2048)==1024) "
+                 " mt.__index.x=false; assert(scan(512)==0) "
+                 " local calls=0 "
+                 " local other=setmetatable({},{__eq=function(a,b) "
+                 "  calls=calls+1; return b==marker end}) "
+                 " mt.__index={x=other} "
+                 " assert(scan(512)==256 and calls==1024) "
+                 " mt.__index=function(t,k) "
+                 "  assert(t==proxy and k==key); coroutine.yield(k); return marker end "
+                 " local co=coroutine.create(scan) "
+                 " local ok,k=coroutine.resume(co,513); assert(ok and k==key) "
+                 " mt.__index={x=marker}; collectgarbage('collect') "
+                 " local done,n=coroutine.resume(co); assert(done and n==257) "
+                 " proxy.x=false; assert(scan(512)==0) "
+                 "end") == LUA_OK);
+  run_capture_check(L, denied);
+}
+
+/* Replace a shared hash value across both compact integer boundaries.
+ * The ordinary loop and the bitwise scan must discard revision bits and
+ * follow the live slot through a resize, a wide value and deletion. */
+static void check_compact_capture(lua_State *L, int denied) {
+  lua_settop(L, 0);
+  require(luaL_dostring(
+              L, "local t={}; t.x=1 "
+                 "local function sum(n) local s=0 "
+                 " for i=1,n do s=s+t.x end return s end "
+                 "local function scan(n) local s=0 "
+                 " for i=1,n do s=s+t.x+(i&1) end return s end "
+                 "return sum,scan,function() "
+                 " local function check(x) "
+                 "  assert(sum(513)==513*x and scan(513)==513*x+257) end "
+                 " local limit=1<<44 "
+                 " for _,x in ipairs{0,-1,-limit,limit-1,limit,-limit-1,"
+                 "                   math.mininteger,math.maxinteger,1.5,-37} do "
+                 "  t.x=x; check(x) end "
+                 " for i=1,24 do t['k'..i]=i end "
+                 " t.x=-limit; collectgarbage('collect'); check(-limit) "
+                 " local hits=0; t.x=nil "
+                 " setmetatable(t,{__index=function() hits=hits+1; return 3 end}) "
+                 " check(3); assert(hits==1026) "
+                 " t.x=8; check(8); assert(hits==1026) "
+                 "end") == LUA_OK);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 3));
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  for (int i = 1; i <= 2; i++) {
+    const LClosure *closure = lua_topointer(L, i);
+    require(closure && closure->p->sizeloops == 1);
+    if (!denied)
+      require(closure->p->loops->allocation);
+  }
+}
+
 /* Two captures with the same name must observe independent bindings.
  * A third one exercises the ordinary read after both slots are occupied. */
 static void check_captured_names(lua_State *L, int denied) {
@@ -477,6 +546,8 @@ static void check_scan_bounds(lua_State *L, int denied) {
 
 static void check_read_scan(lua_State *L, int denied) {
   check_scan_bounds(L, denied);
+  check_proxy_scan(L, denied);
+  check_compact_capture(L, denied);
   check_captured_names(L, denied);
   check_capture_resume(L, denied);
   check_record_construction(L, denied);

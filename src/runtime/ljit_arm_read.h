@@ -85,6 +85,9 @@ static __attribute__((noinline)) int emitread (const Proto *p,
           unsigned offset = offsetof(LuaScanCache, captures) +
                             hint * sizeof(LuaCapturedField);
           unsigned done = scancapture(&e, offset, GETARG_B(ins), a);
+#if defined(__arm__)
+          readhint(&e, offset);  /* fifth helper argument on a miss */
+#endif
           capture(&e, cast(uintptr_t, scanbinding), a, ins);
           if (!linkbranch(&e, done, e.count)) return 0;
         }
@@ -134,10 +137,6 @@ static __attribute__((noinline)) int emitread (const Proto *p,
         }
         break;
       }
-      case OP_EQ:
-        integerbranch(&e, body, pc);
-        pc++;
-        continue;
       case OP_FORLOOP:
         loopedge(&e, a, site->words);
         continue;

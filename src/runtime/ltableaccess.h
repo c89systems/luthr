@@ -24,9 +24,13 @@ LUAI_FUNC int luaH_trygetsharedshortstr_ordered (lua_State *, Table *, TString *
 LUAI_FUNC int luaH_trygetshortslot (lua_State *, Table *, TString *, TValue *,
                                     lu_byte *, unsigned *);
 /* A tagged shape selects an inline field. A flat image selects a node.
-** Both locations expire when the executor drops its storage admission. */
+** A captured split field replaces the image base with the address of
+** its optional compact cell. All locations expire at the next safepoint. */
 typedef struct LuaNamedBorrow {
-  const Node *nodes;
+  union {
+    const Node *nodes;
+    const LuaHashCell *compact;
+  };
   union {
     const Node *node;
     struct { lu_byte index, kind; } record;
@@ -388,17 +392,18 @@ l_sinline lu_byte luaH_readhashkey (const Node *nodes, const Node *node,
   return __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
 }
 
+l_sinline int luaH_readcompact (const LuaHashCell *cell, TValue *value) {
+  uint64_t word = __atomic_load_n(&cell->word, __ATOMIC_ACQUIRE);
+  if (!(word & LUA_HASH_CELL_TAG)) return 0;
+  luaH_unpackhash(word, value);
+  return 1;
+}
+
 l_sinline int luaH_readhashvalue (global_State *g, const Node *nodes,
                                   const Node *node,
                                   TValue *value, uint64_t layout) {
-  if ((layout & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS)) {
-    uint64_t word = __atomic_load_n(&luaH_hashcell(nodes, node)->word,
-                                      __ATOMIC_ACQUIRE);
-    if (word & LUA_HASH_CELL_TAG) {
-      luaH_unpackhash(word, value);
-      return 1;
-    }
-  }
+  if ((layout & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS) &&
+      luaH_readcompact(luaH_hashcell(nodes, node), value)) return 1;
   return luaH_readvalue(g, &node->u.value_, &node->u.tt_, value, layout);
 }
 

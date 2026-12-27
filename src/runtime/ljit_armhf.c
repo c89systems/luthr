@@ -525,7 +525,7 @@ static void guardversion (Emitter *e, unsigned offset) {
 ** Keep the cached layout in r10:r11 across the payload load. */
 static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
                              unsigned dst) {
-  unsigned guards = e->nbranches, record, payload;
+  unsigned guards = e->nbranches, record, payload, unsplit, compact, plain;
   unsigned offset = CACHE + hint;
   memory(e, 0xe5900000, 14, CLOSURE,
          offsetof(LClosure, upvals) + index * sizeof(UpVal *));
@@ -539,10 +539,14 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   memory(e, 0xe5900000, 14, 13, offset + offsetof(LuaCapturedField, table));
   memory(e, 0xe5900000, 10, 13, offset + offsetof(LuaCapturedField, field.layout));
   memory(e, 0xe5900000, 11, 13, offset + offsetof(LuaCapturedField, field.layout) + 4);
-  emit(e, 0xe31a0003);  /* tst r10,#3 */
-  branch(e, NE, EXIT_LABEL);
-  memory(e, 0xe5900000, 12, 13, offset + offsetof(LuaCapturedField, field.nodes));
-  emit(e, 0xe31c0002);  /* tst r12,#LUA_RECORD_TAG */
+  memory(e, 0xe5900000, 2, 13, offset + offsetof(LuaCapturedField, field.nodes));
+  emit(e, 0xe31a0002);  /* tst r10,#LUA_TABLE_SPLIT_VALUES */
+  unsplit = jump(e, EQ);
+  compare(e, 2, 0);  /* r2 = compact cell or NULL */
+  branch(e, EQ, EXIT_LABEL);
+  compact = jump(e, ALWAYS);
+  if (!linkbranch(e, unsplit, e->count)) e->failed = 1;
+  emit(e, 0xe3120002);  /* tst r2,#LUA_RECORD_TAG */
   record = jump(e, NE);
   guardversion(e, offsetof(Table, sequence));
   memory(e, 0xe5900000, 2, 13, offset + offsetof(LuaCapturedField, field.node));
@@ -557,13 +561,22 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   addoffset(e, 2, 2, sizeof(Table));
   memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaCapturedField, field.record.kind));
   if (!linkbranch(e, payload, e->count)) e->failed = 1;
+  if (!linkbranch(e, compact, e->count)) e->failed = 1;
   emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
   emit(e, 0xf57ff01f);  /* clrex */
   emit(e, 0xf57ff05b);  /* dmb ish */
   guardversion(e, offsetof(Table, sequence));
-  unsigned done = finishfield(e, dst, guards);
-  readhint(e, hint);  /* fifth helper argument on a miss */
-  return done;
+  emit(e, 0xe31a0002);  /* tst r10,#LUA_TABLE_SPLIT_VALUES */
+  plain = jump(e, EQ);
+  emit(e, 0xe200c07f);  /* and r12,r0,#127 */
+  compare(e, 12, LUA_VNUMINT);
+  branch(e, NE, EXIT_LABEL);
+  emit(e, 0xe2211702);  /* eor r1,r1,#(1<<19) */
+  emit(e, 0xe1a003a0);  /* lsr r0,r0,#7 */
+  emit(e, 0xe1800c81);  /* orr r0,r0,r1,lsl #25 */
+  emit(e, 0xe7ac13d1);  /* sbfx r1,r1,#7,#13 */
+  if (!linkbranch(e, plain, e->count)) e->failed = 1;
+  return finishfield(e, dst, guards);
 }
 
 /* The read frame saves LR. Use it for the receiver and r10:r11 for

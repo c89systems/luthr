@@ -17,7 +17,7 @@
 #include "lvm.h"
 
 /* Keep the growing emitters together, away from hot interpreter code. */
-#define CODEGEN __attribute__((noinline, cold, section(".text.luthr_codegen")))
+#define CODEGEN __attribute__((noinline, cold, section(".luthr_codegen")))
 
 /* r12 = frame, r13 = Lua registers, r14 = thread, r15d = poll budget,
 ** ebx = side-exit PC.
@@ -696,12 +696,12 @@ static CODEGEN unsigned char *finishfield (Emitter *e, unsigned dst,
   return done;
 }
 
-/* A scan cannot park or start tracing. Match the live cell and its
-** binding before following the retained table location in r8. */
+/* A bounded loop retains the table storage. Match the live cell and
+** its binding before following the borrowed location in r8. */
 static CODEGEN unsigned char *scancapture (Emitter *e, unsigned index,
                                           unsigned dst) {
   unsigned guards = e->nexits;
-  unsigned char *record, *validate;
+  unsigned char *record, *validate, *unsplit, *integer;
   _Static_assert(offsetof(UpVal, sequence) < 128 && sizeof(LuaCapturedField) < 128 &&
                  offsetof(Node, u.value_) == 0 && LUA_TNIL == 0,
                  "capture displacements and node layout");
@@ -717,7 +717,19 @@ static CODEGEN unsigned char *scancapture (Emitter *e, unsigned index,
   emit(e, 0x4d, 0x8b, 0x50, offsetof(LuaCapturedField, table));
   emit(e, 0x49, 0x8b, 0x50, offsetof(LuaCapturedField, field.layout));
   emit(e, 0xf6, 0xc2, LUA_TABLE_SPLIT_VALUES);
+  unsplit = branch(e, EQUAL);
+  emit(e, 0x49, 0x8b, 0x40, offsetof(LuaCapturedField, field.compact));
+  emit(e, 0x48, 0x85, 0xc0);
+  exitif(e, EQUAL);
+  emit(e, 0x48, 0x8b, 0x00);  /* mov rax, [rax] */
+  emit(e, 0x89, 0xc1, 0x83, 0xe1, 127);  /* ecx = tag */
+  emit(e, 0x80, 0xf9, LUA_VNUMINT);
   exitif(e, NOT_EQUAL);
+  /* Discard the revision, undo the bias and sign-extend the body. */
+  emit(e, 0x48, 0xc1, 0xe0, 12);
+  emit(e, 0x48, 0x0f, 0xba, 0xf8, 63, 0x48, 0xc1, 0xf8, 19);  /* btc; sar */
+  integer = branch(e, 0);
+  linkbranch(e, unsplit, e->next);
   emit(e, 0x41, 0xf6, 0x40, offsetof(LuaCapturedField, field.nodes), LUA_RECORD_TAG);
   record = branch(e, NOT_EQUAL);
   emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
@@ -733,6 +745,13 @@ static CODEGEN unsigned char *scancapture (Emitter *e, unsigned index,
   emit(e, 0x49, 0x8b, 0x44, 0xca, sizeof(Table));
   emit(e, 0x41, 0x8a, 0x48, offsetof(LuaCapturedField, field.record.kind));
   linkbranch(e, validate, e->next);
+  if (!e->scan) {
+    /* Ordinary loops can enter during marking. Keep collectable values
+    ** on the checked path so weak reads and trace barriers still run. */
+    emit(e, 0xf6, 0xc1, BIT_ISCOLLECTABLE);
+    exitif(e, NOT_EQUAL);
+  }
+  linkbranch(e, integer, e->next);
   emit(e, 0x49, 0x3b, 0x52, offsetof(Table, sequence));
   exitif(e, NOT_EQUAL);
   return finishfield(e, dst, guards);
@@ -799,7 +818,7 @@ void readtable (Emitter *e, const Proto *p, OpCode op,
         word(e, e->scan ? offsetof(LuaScanCache, captures) +
                           site * sizeof(LuaCapturedField)
                         : captureborrowoffset(e, site));
-        if (e->scan) done = scancapture(e, b, a);
+        if (site < LUA_SCAN_CAPTURES) done = scancapture(e, b, a);
       }
       emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
       argument(e, 6, a);          /* rsi = destination */
@@ -1320,9 +1339,9 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         break;
       case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
       case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK: {
-        if (op != OP_EQK && (e.scan || op != OP_EQ)) {
+        if (op != OP_EQK && op != OP_EQ) {
           unsigned condition = tracecondition(op);
-          int literal = op != OP_LT && op != OP_LE && op != OP_EQ;
+          int literal = op != OP_LT && op != OP_LE;
           comparetag(&e, a, LUA_VNUMINT);
           exitif(&e, NOT_EQUAL);
           if (!literal) {
