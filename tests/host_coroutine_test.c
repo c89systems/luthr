@@ -1185,7 +1185,7 @@ static void check_sparse_keys(lua_State *L) {
 
 /* Grow an inline hash using both native insertion paths. Keep the payloads
  * reachable only through the table across publication and a full collection. */
-static void check_host_hash_growth(lua_State *L) {
+static void check_host_hash_growth(lua_State *L, int array) {
   static const char *names[] = {"first", "second", "third",   "fourth",
                                 "fifth", "sixth",  "seventh", "eighth"};
   for (int hint = 0; hint <= 4; ++hint) {
@@ -1198,7 +1198,12 @@ static void check_host_hash_growth(lua_State *L) {
         lua_pushinteger(co, i);
         lua_setfield(co, 1, names[i]);
       }
-      lua_createtable(co, 0, hint);
+      lua_createtable(co, array, hint);
+      if (array) {
+        int *element = lua_newuserdatauv(co, sizeof(*element), 0);
+        *element = 73;
+        lua_rawseti(co, 2, 1);
+      }
       for (int i = 0; i < 8; ++i) {
         if (!numeric)
           lua_pushstring(co, names[i]);
@@ -1212,7 +1217,12 @@ static void check_host_hash_growth(lua_State *L) {
       lua_xmove(co, L, 1);
       lua_remove(L, -2);
       lua_gc(L, LUA_GCCOLLECT);
-      require(lua_rawlen(L, -1) == 0);
+      require(lua_rawlen(L, -1) == (size_t)array);
+      if (array) {
+        require(lua_rawgeti(L, -1, 1) == LUA_TUSERDATA);
+        require(*(int *)lua_touserdata(L, -1) == 73);
+        lua_pop(L, 1);
+      }
       for (int i = 0; i < 8; ++i) {
         int type =
             numeric ? lua_rawgeti(L, -1, -i) : lua_getfield(L, -1, names[i]);
@@ -3031,7 +3041,8 @@ int main(int argc, char **argv) {
   check_sibling_runs(L);
   check_userdata_layouts(L);
   check_sparse_keys(L);
-  check_host_hash_growth(L);
+  check_host_hash_growth(L, 0);
+  check_host_hash_growth(L, 1);
   check_mixed_tables(L);
   check_reused_arguments(L);
   check_reads(L);

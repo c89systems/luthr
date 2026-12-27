@@ -5825,14 +5825,15 @@ static int firstnativekey (Table *t, const TValue *key, TValue *value) {
 
 /* A full inline hash can move into the ordinary first host group without
 ** parking. There is no backing to retire. Reject holes, array candidates
-** and keys that could need unbounded string work before reserving a slot. */
+** and keys that could need unbounded string work before reserving a slot.
+** With no keys to migrate, any existing array stays in place. */
 static int growlocalhash (lua_State *L, Table *t, const TValue *key,
                           TValue *value) {
   Node *old = t->node;
   unsigned count = luaH_nodesize(old);
   size_t bytes = nodebytes(HOST_HASH_LOG);
   if (!L->host_cache || count == 0 || count >= HOST_HASH_GROUP ||
-      (ttisinteger(key) && arrayindex(ivalue(key)) != 0) || t->asize != 0 ||
+      (ttisinteger(key) && arrayindex(ivalue(key)) != 0) ||
       old->u.hashflags != 0 || separate(t, old)) return 0;
   for (unsigned i = 0; i < count; ++i) {
     Node *node = old + i;

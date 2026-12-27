@@ -820,10 +820,10 @@ array or a flat hash of at most sixteen nodes. A task retains collectable
 values before insertion. When a private host hash outgrows its initial
 slots without an array resize, it reserves at least eight slots.
 
-The host can perform the first such resize under the stack claim when
-the table has no array and its inline hash is full. All keys must be
-interned short strings or integers outside the array range. The borrower
-takes an available block from its current allocation page and charges it
+The host can grow a full inline hash under the stack claim while keeping
+an existing array in place. The incoming key and all keys in the hash
+must be interned short strings or integers outside the array range.
+The borrower takes a block from its current allocation page and charges it
 to the host loan. It rebuilds the hash in that block before publishing
 the new layout. The old inline storage stays with the table. A refill,
 pending collection work, a borrowed layout, a shared table or any other
