@@ -93,6 +93,45 @@ function `luthr_lua_task_submit_buffer()` loads a chunk without replacing
 the shared `arg` table. A protected load failure leaves the Lua error
 on the host stack.
 
+### Concurrent stream callbacks
+
+With the Lua C API, separate host threads can resume distinct, rooted
+coroutines in one Luthr VM. A synchronous `lua_resume` runs on the calling
+thread. The host chooses how many streams to admit. Scheduler slots and
+registered callback limits do not bound these direct calls.
+
+For a stream binding such as an HAProxy sample fetch, keep one owner for
+each active stream. Reuse its coroutine for sequential calls only after
+consuming the previous results. Pass `NULL` as `from` for a top-level host
+call or the actual resuming Lua thread for a nested call. Keep the stream
+and its native resources alive through every resume and cleanup. Copy
+results that must outlive the stack values.
+
+Keep the instruction hook and elapsed-time budget with the stream. A
+synchronous fetch can handle a forced hook yield by checking the budget,
+reinstalling the hook and resuming with zero arguments. Reject unsupported
+application yields. A yieldable action can instead retain its suspended
+coroutine until the host schedules it again. Handle errors on the owning
+thread and check `lua_closethread` for cleanup errors before reusing a stack.
+
+HAProxy's shared-state lock also protects host operations. Before narrowing
+it, separate these responsibilities in the binding.
+
+* Serialize multi-call operations on the parent stack, including creating
+  and rooting a child. Coordinate releasing registry references with the
+  last user of each child.
+* Keep a stable VM-wide panic handler. Protect fallible setup and result
+  handling on the calling thread. Swapping `lua_atpanic` around a per-thread
+  jump buffer can expose another stream to the wrong handler.
+* Synchronize shared native objects and compound policy updates. Publish
+  complete snapshots and keep transaction handles out of background jobs.
+  Stop admission and drain active calls before releasing their resources
+  or closing the VM.
+
+For a synchronous, non-yielding operation on plain data, a
+[registered callback](#native-work-callbacks-and-stopping) provides
+protected entry and a configurable admission limit.
+
 ## Scheduler configuration
 
 | Field | Default when zero |
@@ -288,6 +327,11 @@ The facade allocator owns runtime-managed memory. A zero byte cap means
 unrestricted; a nonzero cap applies to physical allocator requests, including
 pooled backing pages. This is not a process RSS limit or a cap on memory
 allocated independently by native libraries.
+
+Measure live VM bytes after collection separately from peak process RSS.
+A module can close a native resource while retaining its buffers until
+the userdata finalizer runs. Overlapping owners multiply that peak, and
+the system allocator can retain freed pages for later use.
 
 Lua-owned recursion checks the current OS thread's stack bounds and reports
 exhaustion as a Lua error, including on default musl worker stacks. Native

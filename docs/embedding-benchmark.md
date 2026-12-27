@@ -84,6 +84,22 @@ difference includes the cost of switching from `lua_resume` to
 These handlers never expose the executing coroutine. Reuse requires
 separate consideration for yielding or stateful handlers.
 
+### Comparing with HAProxy
+
+The HAProxy HTTP sample-fetch binding can reuse a Lua context within a
+stream. It calls `lua_resume` with the parent state even on reuse. Its
+`hlua_txn_new` builds an unsized table, stores native userdata at key
+zero and adds the transaction fields with raw stores. The route fetch
+also calls the proxy's `txn.sf:path()` binding. The shared-state lock
+covers execution, including any immediate resumes after forced hook
+yields. Preparation and result handling have their own lock scopes.
+
+Use the eager case to study transaction construction and the reuse case
+to estimate the cost of the coroutine lifecycle. Measure HTTP throughput
+and latency in the proxy itself. See
+[concurrent stream callbacks](embedding-policy.md#concurrent-stream-callbacks)
+for the host ownership and error-handling requirements.
+
 ## Host concurrency
 
 Concurrent cases use 16,384 routes and generational collection.
