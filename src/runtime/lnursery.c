@@ -1633,6 +1633,13 @@ void luaC_taskstep (lua_State *L) {
       if (live > interval) interval = LUA_TASK_NURSERY_START;
       if (heap->old_bytes > LUA_TASK_NURSERY_START / 4)
         interval = TASK_YOUNG_BYTES;
+      /* Sparse survivors can pin several size classes after trimming.
+      ** Halve the interval only if it still allows new allocations
+      ** of at least four times the surviving bytes. */
+      else if (L->task_owner->nursery_start == LUA_TASK_NURSERY_START &&
+               live <= LUA_TASK_NURSERY_START / 8 &&
+               heap->page_bytes > LUA_TASK_NURSERY_START)
+        interval = LUA_TASK_NURSERY_START / 2;
       heap->nursery_limit = live + interval;
     }
     else {

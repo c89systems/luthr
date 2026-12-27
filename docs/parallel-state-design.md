@@ -1080,9 +1080,14 @@ After an ordinary full nursery scan, the collector can trace all
 survivors again at the next allocation threshold. It does this when
 at most 256 KiB survives, or when less than 512 KiB survives and the
 scan reclaimed at least half the charged bytes. While at most 32 KiB
-is promoted, the next interval normally stays at 128 KiB so the task
-can reuse its pages. A host using the smaller initial interval keeps
-it while the survivors fit in that interval. Larger promoted sets
+is promoted, the next interval normally stays at 128 KiB. For a
+nursery that started at 128 KiB, the collector checks how much page
+storage remains after trimming. If more than 128 KiB of pages remain
+for at most 16 KiB of survivors, the collector allows 64 KiB of new
+allocations before scanning again. This lets the task reuse partially
+occupied pages sooner. An empty nursery restarts at its initial
+interval. A host using the smaller initial interval keeps it while
+the survivors fit in that interval. Larger promoted sets
 eligible for a retrace get 512 KiB of new allocation. This gives
 temporary batches time to become unreachable and limits how long
 prior batches can remain in the older generation. Larger live sets
