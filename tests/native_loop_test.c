@@ -2119,6 +2119,32 @@ static void check_native_fields(lua_State *L) {
   require(lua_pcall(L, 1, 1, 0) == LUA_OK);
   require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   require(field_calls == 258 && lua_tointeger(L, -1) == 129 * 6 + 571 * 18);
+
+  /* The two reads share a binding cache but use distinct metatables.
+     The second method returns an extra value that must be discarded. */
+  field_calls = 0;
+  require(luaL_dostring(L, "return function(a,b) "
+                           "local sum=0; for i=1,150 do "
+                           "sum=sum+a.amount+b.amount end; return sum end") ==
+          LUA_OK);
+  closure = lua_topointer(L, -1);
+  require(closure && closure->p->sizeloops == 1);
+  lua_pushvalue(L, -1);
+  value = lua_newuserdatauv(L, sizeof(*value), 0);
+  *value = 7;
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, userdata_field);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, replacement_field);
+  lua_setfield(L, -2, "__index");
+  require(lua_setmetatable(L, -2));
+  require(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(field_calls == 150 && lua_tointeger(L, -1) == 1500);
+  lua_pop(L, 2);
 }
 
 enum { APPEND_BLOCK_AT = 160, APPEND_RACE_ROUNDS = 64 };
