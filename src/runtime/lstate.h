@@ -1048,6 +1048,40 @@ l_sinline int luaX_isowner (lua_State *L, const LuaOwner *owner) {
   return __atomic_load_n(&owner->token, __ATOMIC_ACQUIRE) == luaX_token(L);
 }
 
+/* The caller holds world.mutex and has retired the publisher link. */
+l_sinline void luaW_unlinkparticipant (lua_State *L) {
+  LuaParticipation *participant = &L->participation;
+  lua_assert(__atomic_load_n(&L->owned_operations, __ATOMIC_RELAXED) == 0 &&
+             __atomic_load_n(&L->operation_roots, __ATOMIC_RELAXED) == 0 &&
+             __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
+  lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
+  lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
+#if defined(__linux__)
+  lua_assert(__atomic_load_n(&participant->file_probe, __ATOMIC_RELAXED) == NULL);
+#endif
+  if (participant->previous != NULL) {
+    *participant->previous = participant->next;
+    if (participant->next != NULL)
+      participant->next->previous = participant->previous;
+    participant->previous = NULL;
+  }
+}
+
+/* The sweeper holds world.mutex on a dead, idle inline stack. Pending
+** enrollment, cursor handoff and any unsettled allocation state still
+** require the full removal path. */
+l_sinline void luaW_unenrollidle (global_State *g, lua_State *thread) {
+  LuaParticipation *part = &thread->participation;
+  if (g->trim_cursor == part ||
+      g->world.rendezvous_cursor == part || thread->host_cache ||
+      __atomic_load_n(&thread->withdrawn_debt, __ATOMIC_ACQUIRE) != 0 ||
+      part->previous == NULL) {
+    luaW_unenroll(thread);
+    return;
+  }
+  luaW_unlinkparticipant(thread);
+}
+
 l_sinline int luaW_ownsheap (lua_State *L) {
   void *owner = __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE);
   return owner != NULL && owner == luaX_token(L);

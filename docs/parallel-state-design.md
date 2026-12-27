@@ -1385,10 +1385,16 @@ The worker walks the allocation list once, preserving order in both
 the detached and remaining lists. It reuses links within each run and
 splices the runs together when their destinations change. The first
 unclaimed object stays at the head of the next batch.
-In a minor collection, detaching an inline host stack limits the batch
-to at most one allocator page's worth of these stacks. A smaller
-caller budget still applies. This bounds the work under the world
-mutex when many short-lived coroutines become unreachable together.
+In every sweep, detaching an inline host stack limits the batch to at
+most one allocator page's worth of these stacks. A smaller caller
+budget still applies. This bounds the work under the world mutex when
+many short-lived coroutines become unreachable together.
+
+The worker can unlink an enrolled stack directly if neither the trim
+nor the rendezvous cursor points to it and it has no host cache or
+withdrawn allocation debt. Otherwise the normal removal path finishes
+pending enrollment, returns cached storage, settles debt and advances
+any affected cursors before releasing the mutex.
 
 Workers return detached blocks outside the mutex. Inline host stacks
 use the object list, so their block headers already contain untagged

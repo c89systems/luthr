@@ -288,22 +288,9 @@ void luaW_unenroll (lua_State *L) {
   LuaParticipation *participant = &L->participation;
   if (L->inline_stack && participant->previous == NULL)
     luaW_participants(world);
-  lua_assert(__atomic_load_n(&L->owned_operations, __ATOMIC_RELAXED) == 0 &&
-             __atomic_load_n(&L->operation_roots, __ATOMIC_RELAXED) == 0 &&
-             __atomic_load_n(&L->operation, __ATOMIC_RELAXED) == NULL);
-  lua_assert(__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL);
   if (L->host_cache) luaE_returnhostcache(L);
   settlewithdrawn(L);
-  lua_assert(luaW_active(participant) == 0 && participant->storage_scan == 0);
-#if defined(__linux__)
-  lua_assert(__atomic_load_n(&participant->file_probe, __ATOMIC_RELAXED) == NULL);
-#endif
-  if (participant->previous != NULL) {
-    *participant->previous = participant->next;
-    if (participant->next != NULL)
-      participant->next->previous = participant->previous;
-    participant->previous = NULL;
-  }
+  luaW_unlinkparticipant(L);
   if (G(L)->trim_cursor == participant)
     G(L)->trim_cursor = participant->next;
   if (world->rendezvous_cursor == participant) {

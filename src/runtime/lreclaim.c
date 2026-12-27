@@ -221,20 +221,23 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
     GCObject *next = *link;
     lua_assert(!threads || (o->tt == LUA_VTHREAD && isdead(G(L), o)));
     work->count++;
+    /* Thread marks always live in the header, never in a page bitmap. */
+    lua_assert(o->tt != LUA_VTHREAD ||
+               __atomic_load_n(&o->marked, __ATOMIC_RELAXED) != LUA_TASK_PAGE_MARK);
     if (detach && o->tt == LUA_VTHREAD && gco2th(o)->inline_stack &&
-        (threads || luaC_unmarked(state, luaC_peekmarked(o))) &&
+        (threads || luaC_unmarked(state, __atomic_load_n(&o->marked,
+                                                          __ATOMIC_RELAXED))) &&
         detachable(gco2th(o))) {
       lua_State *thread = gco2th(o);
       lua_assert(isdead(G(L), o));
-      luaW_unenroll(thread);
+      luaW_unenrollidle(G(L), thread);
       if (thread->reclaim_pages) L->reclaim_pages = 1;
       if (*detached != o) *detached = o;
       detached = link;
       /* An inline stack is much larger than an ordinary sweep record.
-      ** During a minor collection bound this pass to one page's worth
-      ** of stacks while keeping any smaller budget from the caller. */
-      if (work->kind == SWEEP_YOUNG &&
-          count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
+      ** Limit the batch to one page's worth of stacks, preserving
+      ** any smaller budget from the caller. */
+      if (count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
         count = LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread);
     }
     else {
