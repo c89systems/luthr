@@ -146,6 +146,7 @@ struct LuaHostThread;
 LUAI_FUNC struct LuaHostThread *luaM_tryhostthread (lua_State *L, int refill);
 LUAI_FUNC void *luaM_trycachedobject (lua_State *L, size_t size);
 /* Bounded allocation for backing bytes, with no collector header. */
+LUAI_FUNC void *luaM_tryhostbytes (lua_State *L, size_t size);
 LUAI_FUNC void *luaM_trycachedbytes (lua_State *L, size_t size);
 LUAI_FUNC void *luaM_allocframes (lua_State *L, size_t size);
 /* A capacity query or opportunistic shrink may fail without emergency GC. */

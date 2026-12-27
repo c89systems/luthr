@@ -1911,6 +1911,8 @@ static unsigned packedarrayreserve (const Table *table, const TValue *key,
   return last < MAX_ARRAY_RESERVE ? 2 * last : last;
 }
 
+enum { HOST_HASH_LOG = 3, HOST_HASH_GROUP = 1 << HOST_HASH_LOG };
+
 /*
 ** Rehash a table. First, count its keys. If there are array indices
 ** outside the array part, compute the new best size for that part.
@@ -2007,7 +2009,6 @@ static void rehash (lua_State *L, Table *t, const TValue *ek, const TValue *valu
       packarraygrowth(t, asize, ek, value);
     /* Once a private host table outgrows its inline hash, pay for one
     ** small group instead of repeatedly moving the first few entries. */
-    enum { HOST_HASH_GROUP = 8 };
     if (!shared && L->host_cache && nsize > 1 && nsize < HOST_HASH_GROUP &&
         nsize > luaH_nodesize(t->node) && asize == t->asize)
       nsize = HOST_HASH_GROUP;
@@ -5822,6 +5823,35 @@ static int firstnativekey (Table *t, const TValue *key, TValue *value) {
   return 1;
 }
 
+/* A full inline hash can move into the ordinary first host group without
+** parking. There is no backing to retire. Reject holes, array candidates
+** and keys that could need unbounded string work before reserving a slot. */
+static int growlocalhash (lua_State *L, Table *t, const TValue *key,
+                          TValue *value) {
+  Node *old = t->node;
+  unsigned count = luaH_nodesize(old);
+  size_t bytes = nodebytes(HOST_HASH_LOG);
+  if (!L->host_cache || count == 0 || count >= HOST_HASH_GROUP ||
+      (ttisinteger(key) && arrayindex(ivalue(key)) != 0) || t->asize != 0 ||
+      old->u.hashflags != 0 || separate(t, old)) return 0;
+  for (unsigned i = 0; i < count; ++i) {
+    Node *node = old + i;
+    if (isempty(gval(node)) || (!keyisshrstr(node) &&
+        !(keyisinteger(node) && arrayindex(keyival(node)) == 0))) return 0;
+  }
+  char *storage = luaM_tryhostbytes(L, bytes);
+  if (storage == NULL) return 0;
+  Table image = {0};
+  image.node = initnodes(storage, HOST_HASH_LOG, 0);
+  reinserthash(L, t, &image);
+  newcheckedkey(&image, key, value);
+  uint64_t sequence = __atomic_load_n(&t->sequence, __ATOMIC_RELAXED);
+  __atomic_store_n(&t->sequence, sequence + 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->node, image.node, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->sequence, sequence + LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);
+  return 1;
+}
+
 /* A native caller has a short stack claim, a private receiver, and raw
 ** access or a validated absence of __newindex. Only a task table needs
 ** its edges retained here. The other receiver is a new nursery object.
@@ -5840,10 +5870,11 @@ l_sinline __attribute__((always_inline)) int localstore (
   if (nodes == &luaH_dummynode && !ttisnil(value)) {
     if (!firstnativekey(t, key, value)) return 0;
   }
-  else if (named && !record) {
-    if (!privatefield(L, t, key, value, 1, 0, 1)) return 0;
+  else {
+    int stored = named && !record ? privatefield(L, t, key, value, 1, 0, 1)
+                                  : privatestoreslot(L, t, key, value, 1, 0, 1);
+    if (!stored && (state || record || !growlocalhash(L, t, key, value))) return 0;
   }
-  else if (!privatestoreslot(L, t, key, value, 1, 0, 1)) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
   return 1;

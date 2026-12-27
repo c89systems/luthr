@@ -1183,6 +1183,52 @@ static void check_sparse_keys(lua_State *L) {
   }
 }
 
+/* Grow an inline hash using both native insertion paths. Keep the payloads
+ * reachable only through the table across publication and a full collection. */
+static void check_host_hash_growth(lua_State *L) {
+  static const char *names[] = {"first", "second", "third",   "fourth",
+                                "fifth", "sixth",  "seventh", "eighth"};
+  for (int hint = 0; hint <= 4; ++hint) {
+    for (int numeric = 0; numeric <= 1; ++numeric) {
+      lua_State *co = lua_newthread(L);
+      /* Keep a full hash on the same stack so a second resize can use
+       * the remaining space on the first allocation page. */
+      lua_newtable(co);
+      for (int i = 0; i < 8; ++i) {
+        lua_pushinteger(co, i);
+        lua_setfield(co, 1, names[i]);
+      }
+      lua_createtable(co, 0, hint);
+      for (int i = 0; i < 8; ++i) {
+        if (!numeric)
+          lua_pushstring(co, names[i]);
+        int *payload = lua_newuserdatauv(co, sizeof(*payload), 0);
+        *payload = 100 + i;
+        if (numeric)
+          lua_rawseti(co, 2, -i);
+        else
+          lua_rawset(co, 2);
+      }
+      lua_xmove(co, L, 1);
+      lua_remove(L, -2);
+      lua_gc(L, LUA_GCCOLLECT);
+      require(lua_rawlen(L, -1) == 0);
+      for (int i = 0; i < 8; ++i) {
+        int type =
+            numeric ? lua_rawgeti(L, -1, -i) : lua_getfield(L, -1, names[i]);
+        require(type == LUA_TUSERDATA);
+        require(*(int *)lua_touserdata(L, -1) == 100 + i);
+        lua_pop(L, 1);
+      }
+      lua_pushinteger(L, 73);
+      lua_setfield(L, -2, "extra");
+      require(lua_getfield(L, -1, "extra") == LUA_TNUMBER);
+      require(lua_tointeger(L, -1) == 73);
+      lua_pop(L, 2);
+    }
+  }
+}
+
 static void check_mixed_tables(lua_State *L) {
   for (int n = 1; n <= 6; n++) {
     for (int fields = 0; fields <= 9; fields++) {
@@ -2985,6 +3031,7 @@ int main(int argc, char **argv) {
   check_sibling_runs(L);
   check_userdata_layouts(L);
   check_sparse_keys(L);
+  check_host_hash_growth(L);
   check_mixed_tables(L);
   check_reused_arguments(L);
   check_reads(L);

@@ -1445,28 +1445,39 @@ l_sinline void resetprivate (lua_State *L, LuaAllocPage *page) {
   page->task_bytes = 0;
 }
 
+/* Keep the refill and page installation off the common bitmap allocation
+** path shared by tables and strings. */
+static __attribute__((noinline)) LuaAllocPage *installtaskpage (
+    lua_State *L, size_t size, unsigned blockbytes, unsigned pool,
+    int refill, int bitmap, LuaAllocPage *page) {
+  unsigned index = taskpageindex(pool);
+  LuaTaskHeap *heap = &L->task_owner->heap;
+  LuaAllocPage *spare = heap->spare;
+  if (page == NULL && spare != NULL && spare->pool == pool &&
+      luaC_taskpagefits(L, INITIAL_TASK_PAGE)) {
+    lua_assert(spare->blockbytes == blockbytes && spare->bytes == INITIAL_TASK_PAGE);
+    page = spare;
+    heap->spare = page->next;
+    resetprivate(L, page);
+  }
+  else {
+    page = refilltaskpage(L, size, blockbytes, pool, refill, bitmap, page);
+    if (page == NULL) return NULL;
+  }
+  page->next = L->task_pages;
+  page->previous = NULL;
+  L->task_pages = L->task_owner->pages[index] = page;
+  heap->page_bytes += page->bytes;
+  return page;
+}
+
 l_sinline void *trytaskpage (lua_State *L, size_t size, unsigned blockbytes,
                              unsigned pool, int refill, int bitmap) {
   unsigned index = taskpageindex(pool);
   LuaAllocPage *page = L->task_owner->pages[index];
-  if (!taskpageavailable(page)) {
-    LuaTaskHeap *heap = &L->task_owner->heap;
-    LuaAllocPage *spare = heap->spare;
-    if (page == NULL && spare != NULL && spare->pool == pool &&
-        luaC_taskpagefits(L, INITIAL_TASK_PAGE)) {
-      lua_assert(spare->blockbytes == blockbytes && spare->bytes == INITIAL_TASK_PAGE);
-      page = spare;
-      heap->spare = page->next;
-      resetprivate(L, page);
-    }
-    else {
-      page = refilltaskpage(L, size, blockbytes, pool, refill, bitmap, page);
-      if (page == NULL) return NULL;
-    }
-    page->next = L->task_pages;
-    page->previous = NULL;
-    L->task_pages = L->task_owner->pages[index] = page;
-    heap->page_bytes += page->bytes;
+  if (l_unlikely(!taskpageavailable(page))) {
+    page = installtaskpage(L, size, blockbytes, pool, refill, bitmap, page);
+    if (page == NULL) return NULL;
   }
   void *slot = luaMP_taketaskslot(page, bitmap);
   chargetaskslots(L, page, size, 1, bitmap);
@@ -1874,6 +1885,22 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
 
 void *luaM_trycachedobject (lua_State *L, size_t size) {
   return trycachedblock(L, size, 1);
+}
+
+/* Only the bounded host borrower may draw from this page. A different
+** carrier can own the gate while waiting to join the stack ticket. */
+void *luaM_tryhostbytes (lua_State *L, size_t size) {
+  LuaAllocPage *page;
+  LuaAllocBlock *block;
+  lua_assert(L->host_cache);
+  if (size > LUA_ALLOC_MAX || !luaC_canallocate(L, 0)) return NULL;
+  page = G(L)->host_allocation.pages[luaMP_sizeclass(size)];
+  if (page == NULL) return NULL;
+  block = luaM_localblock(page);
+  if (block == NULL) return NULL;
+  luaM_chargebounded(L, size);
+  L->gc_check_pending = 1;
+  return block + 1;
 }
 
 void *luaM_trycachedbytes (lua_State *L, size_t size) {
