@@ -124,9 +124,13 @@ loan, private allocation directory or active execution, the first block
 uses an exact-size allocation. If that fails, the normal frame pool
 handles the request and its emergency retry. Further extensions use
 the pool. Deeper calls add six frames per block.
-Trimming keeps both small blocks if allocated and returns at most half
-the allocated frame storage per pass. Active frames and the two spare
-frames needed by finalizers remain at stable addresses.
+Ordinary trimming keeps both small blocks if allocated. Deeper chains
+return at most half the allocated frame storage per pass.
+`lua_closethread` leaves the blocks available for immediate reuse.
+Once only the small blocks remain, a collector trim can release them
+if the closed stack is empty and at its base frame. A pending close
+error keeps the stack nonempty until the host removes it. Active frames
+and the two spare frames needed by finalizers remain at stable addresses.
 
 When a host passes a parent to `lua_resume`, the VM samples its C call
 depth and releases the parent before entering the child. A parent with

@@ -193,17 +193,27 @@ static int canfreecallblock (lua_State *L, CallInfo *reserve, size_t keep) {
       block->count * sizeof(CallInfo);
 }
 
-int luaE_cantrimCI (lua_State *L) {
-  return L->call_bytes > CALL_CACHE_BYTES &&
-         canfreecallblock(L, luaE_cireserve(L->ci), CALL_CACHE_BYTES);
+/* A closed stack can be reused before GC. If it is empty when trimmed,
+** its inline pair covers the finalizer reserve. Keep the usual gradual
+** trim for deeper chains until only the two small blocks remain. */
+static size_t callreserve (lua_State *L) {
+  if (L->trim_calls && L->call_bytes <= CALL_CACHE_BYTES &&
+      L->ci == &L->base_ci && L->top.p == L->stack.p + 1)
+    return 0;
+  return L->call_bytes / 2 > CALL_CACHE_BYTES ? L->call_bytes / 2
+                                              : CALL_CACHE_BYTES;
 }
 
-/* Keep shallow call chains warm and return only whole unused blocks. One
-** trim retains at least half the capacity to avoid churn after deep calls. */
+int luaE_cantrimCI (lua_State *L) {
+  size_t keep = callreserve(L);
+  return L->call_bytes > keep &&
+         canfreecallblock(L, luaE_cireserve(L->ci), keep);
+}
+
 void luaE_shrinkCI (lua_State *L, lua_State *owner) {
   CallInfo *reserve = luaE_cireserve(L->ci);
-  size_t keep = L->call_bytes / 2;
-  if (keep < CALL_CACHE_BYTES) keep = CALL_CACHE_BYTES;
+  size_t keep = callreserve(L);
+  if (L->ci != &L->base_ci || keep == 0) L->trim_calls = 0;
   while (canfreecallblock(L, reserve, keep))
     freecallblock(owner, L);
 }
@@ -952,6 +962,7 @@ LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   if (L == from && L->close_active == 1) luaSC_workerselfclose(L);
   L->nCcalls = calls;
   status = luaE_resetthread(L, L->status);
+  L->trim_calls = L->call_blocks != NULL;
   L->close_active--;
   if (L == from)  /* closing itself? */
     luaD_throwbaselevel(L, status);

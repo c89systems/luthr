@@ -525,6 +525,7 @@ struct lua_State {
   unsigned preload_slot;
   LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
   lu_byte inline_stack;  /* initial stack lives in the thread allocation */
+  lu_byte trim_calls;  /* closed stack may release its warm frames at GC */
   lu_byte host_cache;  /* zero or the kind of loan from the VM */
   lu_byte nursery_pinned;  /* an incoming edge was recorded this epoch */
   GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
