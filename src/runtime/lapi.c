@@ -282,15 +282,9 @@ LUA_API void lua_xmove (lua_State *from, lua_State *to, int n) {
 
 
 LUA_API lua_CFunction lua_atpanic (lua_State *L, lua_CFunction panicf) {
-  lua_CFunction old;
-  LuaObjectScope access;
-  lua_lock(L);
-  luaA_beginlock(L, &G(L)->panic_access, &access);
-  old = G(L)->panic;
-  G(L)->panic = panicf;
-  luaA_end(L, &access);
-  lua_unlock(L);
-  return old;
+  /* The handler has no associated argument or stack state. Publish it
+  ** and return the displaced handler in the same operation. */
+  return __atomic_exchange_n(&G(L)->panic, panicf, __ATOMIC_ACQ_REL);
 }
 
 

@@ -801,7 +801,11 @@ An eligible host coroutine can borrow the VM's allocation and string caches
 again while preparing tables or userdata for another call. Each completed
 resume returns the loan. A yield releases the allocation pages and leaves
 the string cache with the suspended stack. Overlapping borrowers use private
-storage when the VM cache is busy.
+storage when the VM cache is busy. When an unscheduled inline host
+coroutine completes a managed resume successfully using private pages,
+it relinquishes those pages at the outer return. The allocator can then
+offer the free slots to other stacks while the host still holds the
+results. A yield or error leaves the private pages with the coroutine.
 
 For a native table created without capacity hints, the host cache or
 task nursery reserves inline space and leaves the table empty. The first

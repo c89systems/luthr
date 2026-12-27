@@ -166,8 +166,9 @@ LUA_API lua_State *(lua_newthread) (lua_State *L);
  * for a host caller. Returns a Lua status and leaves any error on top. */
 LUA_API int        (lua_closethread) (lua_State *L, lua_State *from);
 
-/** Sets the panic handler and returns the previous handler. Returning
- * from a panic handler aborts the process. */
+/** Atomically replaces the VM-wide panic handler and returns the previous
+ * handler. All coroutines share this setting. Returning from a panic
+ * handler aborts the process. */
 LUA_API lua_CFunction (lua_atpanic) (lua_State *L, lua_CFunction panicf);
 
 

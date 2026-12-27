@@ -236,12 +236,7 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
       luaW_attach(L, source);
       luaR_poproot(L, &error);
     }
-    {
-      LuaObjectScope access;
-      luaA_beginlock(L, &g->panic_access, &access);
-      panicf = g->panic;
-      luaA_end(L, &access);
-    }
+    panicf = __atomic_load_n(&g->panic, __ATOMIC_ACQUIRE);
     lua_assert(L->native_depth == 1);
     luaX_endnativevalues(&L->stack_gate);
     L->native_depth--;  /* all abandoned runtime scopes retire before panic */
@@ -2814,6 +2809,13 @@ static int endresume (lua_State *L, TStatus status, int *nresults) {
     status = luaD_rawrunprotected(L, luaC_finishtasknursery, NULL);
   if (L->task_owner != NULL && L->task_owner->execution == NULL)
     luaTK_endhostheap(L, status);
+  /* Overlapping host calls can finish with partially occupied private
+  ** pages. Relinquish the free slots at normal completion, even if the
+  ** host keeps the stack and its results rooted until a later call. */
+  if (status == LUA_OK && L->inline_stack && !L->host_cache &&
+      L->allocation != NULL && !L->native_depth && !L->task_owner &&
+      luaX_execution(L) == NULL)
+    luaM_releasecache(L, L->allocation);
   if (l_likely(!errorstatus(status)))
     lua_assert(status == L->status);  /* normal end or yield */
   else {  /* unrecoverable error */

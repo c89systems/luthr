@@ -120,9 +120,11 @@ it, separate these responsibilities in the binding.
 * Serialize multi-call operations on the parent stack, including creating
   and rooting a child. Coordinate releasing registry references with the
   last user of each child.
-* Keep a stable VM-wide panic handler. Protect fallible setup and result
-  handling on the calling thread. Swapping `lua_atpanic` around a per-thread
-  jump buffer can expose another stream to the wrong handler.
+* Keep a stable VM-wide panic handler. `lua_atpanic` exchanges the function
+  pointer atomically. It does not reserve the handler for the calling
+  thread or wait for an earlier invocation to finish. Protect fallible
+  setup and result handling on the calling thread. Swapping handlers around
+  a per-thread jump buffer can expose another stream to the wrong handler.
 * Synchronize shared native objects and compound policy updates. Publish
   complete snapshots and keep transaction handles out of background jobs.
   Stop admission and drain active calls before releasing their resources

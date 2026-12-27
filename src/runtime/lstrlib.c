@@ -264,8 +264,11 @@ static int str_lower (lua_State *L) { return str_case(L, 0); }
 static int str_upper (lua_State *L) { return str_case(L, 1); }
 
 
-static void repeatbytes (lua_State *L, unsigned *work, char *p, size_t totallen,
-                         const char *s, size_t len, const char *sep, size_t lsep) {
+/* Keep the leaf caller's length bound and zero initial work visible.
+** Its whole result fits in one slice. The general call still polls. */
+l_sinline __attribute__((always_inline)) void repeatbytes (
+    lua_State *L, unsigned *work, char *p, size_t totallen,
+    const char *s, size_t len, const char *sep, size_t lsep) {
   size_t written = len;
   if (len == 1 && lsep == 0 && totallen < LUA_NATIVE_WORK_SLICE) {
     memset(p, cast_uchar(*s), totallen);

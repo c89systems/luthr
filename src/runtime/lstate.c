@@ -1052,7 +1052,6 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   luaA_initlock(&g->registry_access);
   luaA_initlock(&g->warning_access);
   luaA_initlock(&g->warning_dispatch);
-  luaA_initlock(&g->panic_access);
   luaA_initlock(&g->callbacks_access);
   g->tasks = NULL;
   g->host_nurseries = NULL;

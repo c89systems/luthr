@@ -2481,6 +2481,52 @@ static void check_record(lua_State *co, int value) {
   lua_pop(co, 1);
 }
 
+static void *count_requests(void *ud, void *ptr, size_t old, size_t size) {
+  if (!ptr && size)
+    ++*(unsigned *)ud;
+  return luaL_alloc(NULL, ptr, old, size);
+}
+
+/* Keep the VM loan on a sibling and every result rooted. Completing each
+ * call before building the next one should require fewer allocations
+ * than preparing all the arguments before any coroutine finishes. */
+static unsigned record_requests(int collector, int finish_early) {
+  enum { count = 48 };
+  unsigned requests = 0;
+  lua_State *L = lua_newstate(count_requests, &requests, 0);
+  require(L != NULL);
+  lua_gc(L, collector);
+  lua_gc(L, LUA_GCSTOP);
+  require(lua_checkstack(L, count + 1));
+  lua_newthread(L);
+  for (int i = 0; i < count; ++i)
+    lua_newthread(L);
+  requests = 0;
+  for (int i = 0; i < count; ++i) {
+    lua_State *co = lua_tothread(L, i + 2);
+    lua_pushcfunction(co, identity);
+    push_record(co, i);
+    if (finish_early) {
+      int n;
+      require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+    }
+  }
+  if (!finish_early) {
+    for (int i = 0; i < count; ++i) {
+      int n;
+      require(lua_resume(lua_tothread(L, i + 2), NULL, 1, &n) == LUA_OK &&
+              n == 1);
+    }
+  }
+  unsigned total = requests;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < count; ++i)
+    check_record(lua_tothread(L, i + 2), i);
+  lua_close(L);
+  return total;
+}
+
 /* Keep sparse completed stacks while recycling their neighbours. A result
  * must stay alive exactly as long as its stack retains it. */
 static void check_recycled_results(lua_State *L) {
@@ -2909,6 +2955,7 @@ int main(int argc, char **argv) {
   check_refill_failure();
   luaL_openlibs(L);
   int collector = !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN;
+  require(record_requests(collector, 1) < record_requests(collector, 0));
   lua_gc(L, collector);
   check_callback_tables(collector);
   check_first_entry(L);

@@ -713,7 +713,6 @@ typedef struct global_State {
   LuaObjectLock registry_access;
   LuaObjectLock warning_access;
   LuaObjectLock warning_dispatch;
-  LuaObjectLock panic_access;
   LuaObjectLock callbacks_access;
   struct LuaTaskRoot *tasks;  /* host and joined roots, world mutex */
   struct LuaTaskRoot *host_nurseries;  /* unscheduled resumes, world mutex */
@@ -781,7 +780,7 @@ typedef struct global_State {
   GCObject *old1;  /* start of the old allocation band */
   GCObject *finobjsur;  /* list of survival objects with finalizers */
   GCObject *finobjold1;  /* list of old1 objects with finalizers */
-  lua_CFunction panic;  /* to be called in unprotected errors */
+  lua_CFunction panic;  /* atomic handler for unprotected errors */
   TString *memerrmsg;  /* message for memory-allocation errors */
   TString *errerrmsg;  /* no string lookup on an exhausted native stack */
   TString *stoperrmsg;  /* fixed task stop delivery; never allocates */
