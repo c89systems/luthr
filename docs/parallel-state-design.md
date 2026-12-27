@@ -1435,9 +1435,10 @@ The cache retains no pointer into the table's storage. A changed binding
 returns the loop to fresh reads under storage admission, including checks
 for overriding compact cells.
 
-A published C frame also records its depth and minimum
-stack reserve. While that observation is valid, a matching `lua_settop`
-can return immediately. For a positive index above the top and within
+A published C frame also records its depth and minimum stack reserve.
+For a nonnegative index, `lua_settop` checks the published depth at API
+entry and can return before claiming the stack if the depth matches.
+For a positive index above the top and within
 that reserve, `lua_type` can report `LUA_TNONE` without claiming the stack.
 Stack writers retire the observation before changing the frame.
 

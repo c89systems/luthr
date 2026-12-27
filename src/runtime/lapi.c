@@ -348,12 +348,6 @@ luaAT_entry(, void, luaA_settop, (lua_State *L, int idx), (L, idx)) {
   int stackonly = 1;
   int bounded = 1;
   uintptr_t owner;
-#if LUA_CARRIER_STORAGE
-  /* Stack writers retire the published depth before changing it. An
-  ** equal depth completes this operation without touching the stack. */
-  if (idx >= 0 && luaX_readframeview(&L->stack_gate) == cast_uint(idx) + 1u)
-    return;
-#endif
  retry:
   owner = bounded ? luaX_enterbounded(L, stackonly)
                   : luaX_valueenter(L, stackonly);

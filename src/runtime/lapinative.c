@@ -75,6 +75,12 @@ LUA_API const char *lua_pushstring (lua_State *L, const char *s) {
 /* A relative pop never grows the stack. Leave to-be-closed slots
 ** untouched until the full path can invoke their close methods. */
 luaAT_entry(LUA_API, void, lua_settop, (lua_State *L, int idx), (L, idx)) {
+#if LUA_CARRIER_STORAGE
+  /* Stack writers retire the published depth before changing it. An
+  ** equal depth completes this operation without touching the stack. */
+  if (idx >= 0 && luaX_readframeview(&L->stack_gate) == cast_uint(idx) + 1u)
+    return;
+#endif
   if (idx < 0 && luaX_trycarrier(L, LUA_MARK_ACTIVE)) {
     StkId newtop = L->top.p + luaA_relativediff(L, idx);
     if (L->tbclist.p < newtop) {

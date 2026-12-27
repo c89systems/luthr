@@ -296,6 +296,7 @@ static int check_boolean_argument(lua_State *L) {
 }
 
 static int check_moved_arguments(lua_State *L) {
+  lua_settop(L, 8);
   require(lua_gettop(L) == 8);
   require(lua_isinteger(L, 1) && lua_tointeger(L, 1) == 41);
   require(lua_isinteger(L, 3) && lua_tointeger(L, 3) > 0 &&
@@ -321,6 +322,13 @@ static int check_moved_arguments(lua_State *L) {
   lua_pushvalue(L, 9);
   require(lua_isnil(L, -1) && !lua_toboolean(L, -1));
   lua_pop(L, 1);
+  /* The original depth must stop matching as soon as the stack changes. */
+  lua_pushinteger(L, 99);
+  lua_settop(L, 8);
+  require(lua_gettop(L) == 8 && lua_tointeger(L, -1) == 41);
+  lua_settop(L, 7);
+  lua_settop(L, 8);
+  require(lua_gettop(L) == 8 && lua_isnil(L, -1));
   lua_pushinteger(L, 1);
   return 1;
 }
