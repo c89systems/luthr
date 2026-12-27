@@ -11,9 +11,6 @@
 #include "lexec.h"
 
 typedef struct LuaParticipation {
-  struct LuaParticipation *next;
-  struct LuaParticipation **previous;
-  lua_State *thread;
   unsigned collector;  /* world.mutex; scheduler root until retired */
   uint64_t storage_epoch;  /* last point with no optimistic storage borrow */
   uint64_t storage_scan;  /* tagged epoch of an active collector buffer borrow */
@@ -21,6 +18,9 @@ typedef struct LuaParticipation {
 #if defined(__linux__)
   struct Udata *file_probe;  /* protected by this stack's bounded file read */
 #endif
+  struct LuaParticipation *next;
+  struct LuaParticipation **previous;
+  lua_State *thread;
 } LuaParticipation;
 
 /* A single snapshot covers collector colours, admission requests, and the

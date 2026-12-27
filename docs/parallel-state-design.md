@@ -88,6 +88,13 @@ linking the batch and resumes the handshake at that stack. The initiating
 thread stays active and acknowledges only after the root queue is ready,
 so other workers cannot start scanning a partial queue.
 
+The participant list links and thread pointer sit next to the operation
+root counts, pending allocation charge and gate fields that the collector
+checks in this pass. This keeps the scan local even when consecutive
+participants occupy different pages. The gate's wait queue follows the
+native argument and result slots. Each field retains its own synchronization
+rules.
+
 The main stack records the current storage epoch before publishing an
 inline child. The child has no outstanding storage borrows. Its first
 managed entry still checks the epoch and collector requests after

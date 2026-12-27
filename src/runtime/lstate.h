@@ -522,12 +522,11 @@ struct lua_State {
   unsigned resume_with_parent;  /* child is executing under the caller's gate */
   struct LuaCoroutineScope *operation;  /* atomic claim on the target */
   struct LuaTaskRoot *task_owner;  /* task reservation or active host nursery */
+  LuaParticipation participation;
   unsigned owned_operations;  /* atomic outgoing scopes */
   unsigned operation_roots;  /* atomic coroutine-operation and retirement roots */
-  unsigned resume_active;
-  unsigned close_active;  /* nesting depth, including recursive self-close */
+  uint64_t withdrawn_debt;  /* bounded accounting retained across opaque C */
   LuaStackGate stack_gate;
-  LuaParticipation participation;
   LuaParticipation *admission;  /* shared by a paired stack transaction */
   struct lua_State *stack_peer;  /* other gate in a paired transaction */
   LuaPolicy *policy;
@@ -578,7 +577,8 @@ struct lua_State {
   unsigned task_finalizable;
   unsigned task_root_count;
   int task_nursery;
-  uint64_t withdrawn_debt;  /* bounded accounting retained across opaque C */
+  unsigned resume_active;
+  unsigned close_active;  /* nesting depth, including recursive self-close */
   uintptr_t *task_roots;  /* dense outgoing roots for shared snapshots */
   unsigned task_root_capacity;
   lu_byte task_nursery_pending;

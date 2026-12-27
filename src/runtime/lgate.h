@@ -101,13 +101,13 @@ typedef uint64_t LuaStackWord;
 
 typedef struct LuaStackGate {
   LuaStackWord word;
-  struct LuaGateWaiter *head;
-  struct LuaGateWaiter **tail;
+  void *native_carrier;  /* published and retired by this native activation */
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
   LuaStackWord values;  /* bounded API scope or idle append carrier */
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   uint64_t results[LUA_HOST_RESULTS];  /* top-relative host observations */
-  void *native_carrier;  /* published and retired by this native activation */
+  struct LuaGateWaiter *head;
+  struct LuaGateWaiter **tail;
 #if defined(__arm__)
   uint64_t result_view;  /* observed only while native_state announces it */
 #endif
