@@ -119,7 +119,11 @@ This transition also applies when another thread first enters the child
 or a Lua caller resumes it through a paired stack reservation.
 
 When a call chain outgrows the two spare frames, each of the first two
-allocations adds three frames. Deeper calls add six frames per block.
+allocations adds three frames. For an inline host stack without a cache
+loan, private allocation directory or active execution, the first block
+uses an exact-size allocation. If that fails, the normal frame pool
+handles the request and its emergency retry. Further extensions use
+the pool. Deeper calls add six frames per block.
 Trimming keeps both small blocks if allocated and returns at most half
 the allocated frame storage per pass. Active frames and the two spare
 frames needed by finalizers remain at stable addresses.

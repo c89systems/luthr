@@ -206,6 +206,18 @@ static void pressure(lua_State *L, struct fixture *f) {
   lua_unlock(L);
 }
 
+static int nested_call(lua_State *L) {
+  lua_Integer depth = lua_tointeger(L, 1);
+  if (depth == 0)
+    lua_pushinteger(L, 42);
+  else {
+    lua_pushcfunction(L, nested_call);
+    lua_pushinteger(L, depth - 1);
+    lua_call(L, 1, 1);
+  }
+  return 1;
+}
+
 static void private_cache(lua_State *L, struct fixture *f) {
   lua_State *first = lua_newthread(L), *second = lua_newthread(L);
   lua_lock(L);
@@ -226,6 +238,21 @@ static void private_cache(lua_State *L, struct fixture *f) {
   require(f->denied != 0 && second->allocation == NULL);
   f->deny_growth = 0;
   lua_unlock(second);
+
+  /* The first coroutine holds the VM loan. The second has room for a
+     shallow call chain, but not a private page. Reuse it without growth. */
+  if (second->inline_stack) {
+    f->cap = f->live + 512;
+    for (int i = 0; i < 2; i++) {
+      lua_pushcfunction(second, nested_call);
+      lua_pushinteger(second, 2);
+      require(lua_pcall(second, 1, 1, 0) == LUA_OK);
+      require(lua_gettop(second) == 1 && lua_tointeger(second, 1) == 42);
+      lua_pop(second, 1);
+      f->cap = f->live;
+    }
+    f->cap = 0;
+  }
 
   /* A failed first allocation leaves both coroutines usable. Exercise
      the auxiliary userdata pools before either stack is retired. */

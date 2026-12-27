@@ -148,8 +148,16 @@ CallInfo *luaE_extendCI (lua_State *L, int err) {
   unsigned count = L->call_bytes < CALL_CACHE_BYTES
                    ? CALL_WARM_FRAMES : CALL_BLOCK_FRAMES;
   size_t bytes = callblockbytes(count);
-  LuaCallBlock *block = cast(LuaCallBlock *, luaM_allocframes(L, bytes));
+  LuaCallBlock *block = NULL;
   CallInfo *previous;
+  /* A shallow host stack without a loan need not pin a private page
+  ** and directory for its first block. The pool still handles deeper
+  ** calls and allocation pressure, including the emergency retry. */
+  if (L->inline_stack && !L->call_blocks && !L->host_cache &&
+      L->allocation == NULL && luaX_execution(L) == NULL)
+    block = cast(LuaCallBlock *, luaM_tryalloc(L, bytes));
+  if (block == NULL)
+    block = cast(LuaCallBlock *, luaM_allocframes(L, bytes));
   if (l_unlikely(block == NULL)) {
     if (err)
       luaM_error(L);  /* raise the error */
