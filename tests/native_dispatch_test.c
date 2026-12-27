@@ -339,10 +339,18 @@ static int copy_key(lua_State *L) {
 static int read_payload(lua_State *L) {
   require(lua_getmetatable(L, 1));
   require(lua_rawgeti(L, -1, 1) == LUA_TUSERDATA);
-  require(lua_touserdata(L, -1) != NULL);
+  void *payload = lua_touserdata(L, -1);
+  require(payload != NULL);
   lua_pushinteger(L, 7);
   require(lua_isinteger(L, -1) && lua_type(L, -2) == LUA_TUSERDATA);
-  require(lua_touserdata(L, -1) == NULL && lua_touserdata(L, -2) != NULL);
+  require(lua_touserdata(L, -1) == NULL && lua_touserdata(L, -2) == payload);
+  /* A copy publishes only the type. Resolve the address from the stack
+   * and keep the previous number distinct from the new top. */
+  lua_pushvalue(L, -2);
+  require(lua_type(L, -1) == LUA_TUSERDATA && lua_touserdata(L, -1) == payload);
+  require(lua_touserdata(L, -2) == NULL && lua_tointeger(L, -2) == 7);
+  lua_pop(L, 1);
+  require(lua_touserdata(L, -1) == NULL);
   return 1;
 }
 

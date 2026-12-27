@@ -521,12 +521,17 @@ luaAT_entry(static __attribute__((noinline)), int, stacktype,
 /* Top-relative observations share one state load. A marker protecting
 ** separate words must still be checked after reading the selected word.
 ** A replacement publishes complete observations in its own right. */
-static __attribute__((noinline, cold)) uint64_t resultview (lua_State *L,
-                                                            int idx) {
+l_sinline uint64_t resultview (lua_State *L, int idx) {
   unsigned result = ~cast_uint(idx);
   LuaNativeState state;
   if (result >= LUA_HOST_RESULTS) return 0;
   state = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
+#if LUA_NATIVE_RESULT_VIEW
+  /* Frame depths and markers have no tag. The last tag is a storage claim. */
+  if (idx == -1 && cast_uint(luaX_argumenttag(state)) <
+                   cast_uint(luaX_argumenttag(LUA_NATIVE_STORAGE_TAG)))
+    return state;
+#endif
   if (state == LUA_NATIVE_RESULTS) {
     uint64_t view = __atomic_load_n(&L->stack_gate.results[result],
                                     __ATOMIC_ACQUIRE);
@@ -535,19 +540,13 @@ static __attribute__((noinline, cold)) uint64_t resultview (lua_State *L,
       return view;
     return 0;
   }
-#if LUA_NATIVE_RESULT_VIEW || defined(__arm__)
-  if (idx == -1) {
 #if defined(__arm__)
-    if (state == LUA_NATIVE_RESULT) {
-      uint64_t view = __atomic_load_n(&L->stack_gate.result_view,
-                                      __ATOMIC_ACQUIRE);
-      if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
-          LUA_NATIVE_RESULT)
-        return view;
-    }
-#else
-    if (state > UINT32_MAX && !luaX_nativestorage(state)) return state;
-#endif
+  if (idx == -1 && state == LUA_NATIVE_RESULT) {
+    uint64_t view = __atomic_load_n(&L->stack_gate.result_view,
+                                    __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&L->stack_gate.native_state, __ATOMIC_RELAXED) ==
+        LUA_NATIVE_RESULT)
+      return view;
   }
 #endif
   return 0;
@@ -583,7 +582,7 @@ l_sinline LUA_ARM_INLINE uint64_t argumentview (lua_State *L, int idx) {
 
 LUA_API int lua_type (lua_State *L, int idx) {
   int tag = luaX_argumenttag(argumentview(L, idx));
-  if (tag != LUA_TNONE) return novariant(tag);
+  if (l_likely(tag != LUA_TNONE)) return novariant(tag);
   /* A published frame depth includes the function and guarantees space
   ** for LUA_MINSTACK more slots. Optional arguments in that interval
   ** are absent without consulting the writable stack. */
@@ -956,15 +955,6 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
 
 
 LUA_API void *lua_touserdata (lua_State *L, int idx) {
-#if LUA_NATIVE_RESULT_VIEW
-  /* A carrier can publish the complete address in the claim word.
-  ** Separate result slots still require the marker recheck in resultview. */
-  if (idx == -1) {
-    uint64_t view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
-    if (luaX_argumenttag(view) == LUA_VUSERDATA && (view & LUA_ARGUMENT_INLINE))
-      return luaX_argumentaddress(view);
-  }
-#endif
   uint64_t argument = argumentview(L, idx);
   int tag = luaX_argumenttag(argument);
   if (tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA) {

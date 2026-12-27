@@ -497,9 +497,13 @@ native resource's create, use, and close operations on the same carrier.
 For native calls, the stack gate can publish up to eight argument
 observations. The publisher reads userdata payload addresses and string
 bytes and lengths from the live arguments. The value accessors check
-positive argument slots directly. For the two top-relative result
-positions, they read the frame state to select the result representation
-and recheck the marker after reading any separate result word.
+positive argument slots directly. On x86-64 Linux, AArch64 Linux and
+Apple Silicon, the frame state can hold a tagged observation of the top
+value. One acquire load supplies the tag and any inline payload. A stack
+copy publishes only the type, so reading a userdata address still requires
+the stack. Frame depths and storage claims cannot supply a value. For
+either of the two top-relative positions, accessors recheck the marker
+after reading any separate result word.
 For a positive argument index,
 `luaL_checklstring` can read an observed string directly. The address must
 fit in 48 bits and the length in 10 bits. Other cases fall back to
