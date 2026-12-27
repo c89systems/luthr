@@ -868,7 +868,9 @@ The host loan identifies the stack to the stopped collector. A bounded
 allocation from an enrolled host page therefore needs no separate
 publisher entry. At a stop or before the stack returns its loan, the
 VM settles that stack's unlisted charges and drops the nursery links for
-tables under construction. A listed borrower publishes with its shard.
+tables under construction. An idle borrower with neither charges nor
+construction links needs no action at a stop. A listed borrower
+publishes with its shard.
 The collector never follows the borrower's stack-pair link here. A
 two-stack operation can still be reserving gates before admission, and
 its owner settles both stacks on withdrawal. The objects remain visible

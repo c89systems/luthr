@@ -910,6 +910,11 @@ l_sinline l_mem gettotalbytes (const global_State *g) {
   return cast(l_mem, bytes);
 }
 
+l_sinline int luaM_hasdebt (const lua_State *L) {
+  return __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0 ||
+         L->allocation_debt.pending != 0 || L->reclaim_credit != 0;
+}
+
 l_sinline l_mem luaM_shareddebt (const lua_State *L) {
   LuaAllocationDebt withdrawn;
   withdrawn.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED);

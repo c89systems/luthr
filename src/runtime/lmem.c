@@ -161,13 +161,8 @@ void luaM_privatebytes (lua_State *L, l_mem change) {
 
 void luaM_publishdebt (lua_State *L) {
   lua_State *peer = L->stack_peer;
-  if (L->allocation_debt.pending != 0 || L->reclaim_credit != 0 ||
-      __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0)
-    luaM_flushdebt(L);
-  if (peer != NULL && (peer->allocation_debt.pending != 0 ||
-      peer->reclaim_credit != 0 ||
-      __atomic_load_n(&peer->withdrawn_debt, __ATOMIC_RELAXED) != 0))
-    luaM_flushdebt(peer);
+  if (luaM_hasdebt(L)) luaM_flushdebt(L);
+  if (peer != NULL && luaM_hasdebt(peer)) luaM_flushdebt(peer);
 }
 
 void luaM_withdrawdebt (lua_State *L) {

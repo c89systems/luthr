@@ -672,7 +672,7 @@ void luaE_returnhostcache (lua_State *L) {
 ** publish with their shard. */
 void luaE_publishhost (lua_State *L) {
   if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL) {
-    luaM_flushdebt(L);
+    if (luaM_hasdebt(L)) luaM_flushdebt(L);
     luaC_endconstruction(L);
   }
 }
