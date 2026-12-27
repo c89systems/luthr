@@ -67,7 +67,17 @@ The poll checks for competing work before yielding and returns the
 cached permit if the task parks. Pinned tasks, host providers and
 explicit instruction quanta keep their existing scheduling rules.
 
-Large Lua heaps can also affect the first turn. If the last task in
+Large private heaps can shorten the first turn on one slot. If the
+last two tasks in the ordinary queue each hold at least 128 KiB, a
+new FIFO task can hand off early when its first large group of
+survivors reaches 128 KiB. The scheduler checks the queue once at
+that threshold. This limits the memory held by suspended tasks and
+lets waiting peers start sooner. The rule applies to timed turns
+without a cached native permit when the page reuse budget exceeds
+128 KiB.
+
+For heaps that exhaust the reuse budget, the scheduler can instead
+give the task more time to finish. If the last task in
 the ordinary queue holds at least 128 KiB, a new FIFO task that reaches
 128 KiB and fills or exceeds the page reuse budget can finish a 2 ms
 turn. This limits the number of suspended heaps when the allocator

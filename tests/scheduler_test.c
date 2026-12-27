@@ -752,12 +752,18 @@ static int poll_retained(lua_State *L) {
   struct fixture *f = fixture;
   int grew = lua_toboolean(L, 1);
   int first = lua_toboolean(L, 2);
+  unsigned peer = (unsigned)lua_tointeger(L, 3);
   lua_lock(L);
   if (!grew) {
     wait_slice_peers(L);
     luaQ_poll(L);
   } else if (first) {
-    __atomic_fetch_add(&f->poll_time_ns, 250000, __ATOMIC_RELAXED);
+    /* One suspended heap still allows the full first turn. With two,
+     * the last waiting peer must run even while the clock is frozen. */
+    if (peer < 2) {
+      require(__atomic_load_n(&f->started, __ATOMIC_ACQUIRE) == peer);
+      __atomic_fetch_add(&f->poll_time_ns, 250000, __ATOMIC_RELAXED);
+    }
     luaQ_poll(L);
     require(__atomic_load_n(&f->started, __ATOMIC_ACQUIRE) == SLICE_PEERS);
   } else {
@@ -915,6 +921,10 @@ static void timed_slice(struct fixture *f, int continuation, enum slice_kind kin
       peer = "started(...); poll_retained(false); local rows={}; "
              "for i=1,8192 do rows[i]={i,i+1} end; "
              "poll_large_peer(); return rows[1][1]";
+    if (kind == RETAINED && !continuation && i <= 2)
+      peer = "started(...); poll_retained(false); local rows={}; "
+             "for i=1,8192 do rows[i]={i,i+1} end; "
+             "poll_retained(true,true,...); return rows[...][1]";
     submit(f, i, peer, (int)i);
   }
   require(collect(f, 0, LUA_OK) == 10);

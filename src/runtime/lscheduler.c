@@ -1559,14 +1559,17 @@ l_sinline size_t taskfootprint (lua_State *L, LuaScheduledTask *task) {
 }
 
 /* The outgoing task can release the slot before it rejoins the queue.
-** Sample at expiry, when the next task actually needs to decide whether
-** to hand off. Only read the saved footprint while the queue owns it. */
-static int retainedpeer (LuaExecutionSlot *slot) {
-  int large;
+** Sample one or two consecutive heaps only at a handoff decision.
+** Only read the saved footprints while the queue owns them. */
+static int retainedpeers (LuaExecutionSlot *slot, unsigned count) {
+  LuaScheduledTask *peer;
   luaX_checksync(pthread_mutex_lock(&slot->mutex));
-  large = slot->tail != NULL && slot->tail->slice_live >= RETAINED_HEAP_BYTES;
+  for (peer = slot->tail; peer != NULL && count != 0; peer = peer->previous) {
+    if (peer->slice_live < RETAINED_HEAP_BYTES) break;
+    count--;
+  }
   luaX_checksync(pthread_mutex_unlock(&slot->mutex));
-  return large;
+  return count == 0;
 }
 
 static void poll (LuaExecution *execution, lua_State *L) {
@@ -1630,10 +1633,24 @@ static void poll (LuaExecution *execution, lua_State *L) {
       task->slice_deadline = now + slice;
       task->slice_live = serial ? taskfootprint(L, task) : 0;
     }
-    if (now < task->slice_deadline) return;
-    if (serial && !task->external && task->turn != TURN_PEER && !publishing &&
-        execution->allocation_cache != NULL && execution->native_depth == 0 &&
-        __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
+    if (now < task->slice_deadline) {
+      /* If successive tasks park large heaps, let waiting peers run before
+      ** this task accumulates another full slice of private pages. Check
+      ** the queue once, when the first large cohort survives. */
+      size_t live;
+      if (!serial || task->dispatches != 1 || task->turn != TURN_NORMAL ||
+          task->slice_live >= RETAINED_HEAP_BYTES) return;
+      live = taskfootprint(L, task);
+      if (live < RETAINED_HEAP_BYTES) return;
+      task->slice_live = live;
+      if (task->external || publishing || execution->allocation_cache == NULL ||
+          execution->native_depth != 0 || cachednative(task) ||
+          luaM_sparelimit(s->global) <= RETAINED_HEAP_BYTES ||
+          !retainedpeers(task->slot, 2)) return;
+    }
+    else if (serial && !task->external && task->turn != TURN_PEER && !publishing &&
+             execution->allocation_cache != NULL && execution->native_depth == 0 &&
+             __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
       if (task->dispatches == 1) {
         /* A sustained native burst can hold resources the heap size
         ** check cannot see. Recheck both conditions at every poll. */
@@ -1648,7 +1665,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
             task->slice_live >= luaM_sparelimit(s->global) &&
             !cachednative(task) &&
             now - task->slice_deadline < DEFAULT_SLICE_NS - FIRST_SERIAL_SLICE_NS &&
-            retainedpeer(task->slot))
+            retainedpeers(task->slot, 1))
           return;
       }
       else {
