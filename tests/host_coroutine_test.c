@@ -1025,12 +1025,18 @@ static void check_forwarded_names(lua_State *L) {
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
   require(luaL_newmetatable(L, "named_child"));
+  /* Both dictionaries have both names. A stale __index would still
+   * resolve to a valid function, but return the opposite result. */
+  lua_pushcfunction(L, read_second);
+  lua_setfield(L, -2, "left");
+  lua_pushcfunction(L, read_first);
+  lua_setfield(L, -2, "right");
   lua_newtable(L);
   lua_pushcfunction(L, read_first);
   lua_setfield(L, -2, "left");
   lua_pushcfunction(L, read_second);
   lua_setfield(L, -2, "right");
-  lua_setfield(L, -2, "__index");
+  int dictionary = luaL_ref(L, LUA_REGISTRYINDEX);
   lua_pop(L, 1);
 
   lua_State *co = lua_newthread(L);
@@ -1039,6 +1045,16 @@ static void check_forwarded_names(lua_State *L) {
   for (int i = 0; i < 32; ++i) {
     if (i % 7 == 6)
       lua_gc(L, LUA_GCCOLLECT);
+    int self = (i / 8) % 2;
+    if (i % 8 == 0) {
+      require(luaL_getmetatable(L, "named_child") == LUA_TTABLE);
+      if (self)
+        lua_pushvalue(L, -1);
+      else
+        lua_rawgeti(L, LUA_REGISTRYINDEX, dictionary);
+      lua_setfield(L, -2, "__index");
+      lua_pop(L, 1);
+    }
     int which = (i / 2) % 2;
     lua_rawgeti(co, LUA_REGISTRYINDEX, which ? right : left);
     lua_createtable(co, 1, 0);
@@ -1047,10 +1063,11 @@ static void check_forwarded_names(lua_State *L) {
     luaL_setmetatable(co, "named_child");
     lua_rawseti(co, -2, 1);
     require(lua_pcall(co, 1, 1, 0) == LUA_OK && lua_gettop(co) == 1);
-    require(lua_tointeger(co, 1) == (which ? 47 : 31));
+    require(lua_tointeger(co, 1) == (which != self ? 47 : 31));
     lua_pop(co, 1);
   }
   lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, dictionary);
   luaL_unref(L, LUA_REGISTRYINDEX, left);
   luaL_unref(L, LUA_REGISTRYINDEX, right);
 }

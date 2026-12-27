@@ -1618,7 +1618,13 @@ traced stack. If another thread borrows the stack and replaces an
 argument, subsequent C API queries see the replacement.
 
 After `__index` returns, a short storage claim protects the method lookup
-on the returned table. The receiver is the method's only argument, so the
+on the returned table. When its metatable is its own `__index` dictionary,
+the VM can check both slot hints against one flat layout. It reads both
+keys and values again and verifies the layout before using the method.
+A separate dictionary requires a separate lookup after validating the
+`__index` value.
+
+The receiver is the method's only argument, so the
 VM publishes its table type directly and keeps it rooted in the new C
 frame. The VM releases the claim before invoking the method.
 

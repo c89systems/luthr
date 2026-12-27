@@ -1654,8 +1654,12 @@ static FIELD_SEQUENCE int refreshfield (lua_State *L, Table *table,
   return result;
 }
 
+/* When __index names the metatable itself, both reads can validate
+** against the same flat layout. Compare identity only until validation.
+** Other dictionaries need their own probe, with no further forwarding. */
 static FIELD_SEQUENCE int fieldprobe (lua_State *L, Table *table,
-                                       TString *key, TValue *out, unsigned site) {
+                                       TString *key, TValue *out, unsigned site,
+                                       TString *method) {
   LuaStringCache *cache = L->strcache;
   uint64_t *hint = cache ? &cache->field_hints[site] : NULL;
   if (hint != NULL) {
@@ -1665,10 +1669,20 @@ static FIELD_SEQUENCE int fieldprobe (lua_State *L, Table *table,
     if (!(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
         !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)) &&
         slot < twoto(nodes->u.lsize) &&
-        luaH_readflatnode(nodes + slot, key, out) &&
-        luaH_samelayout(table, layout)) return 1;
+        luaH_readflatnode(nodes + slot, key, out)) {
+      if (method && ttistable(out) && gcvalue(out) == obj2gco(table)) {
+        slot = cast_uint(cache->field_hints[METHOD_NAME]) - 1;
+        if (slot < twoto(nodes->u.lsize) &&
+            luaH_readflatnode(nodes + slot, method, out) &&
+            luaH_samelayout(table, layout)) return 1;
+      }
+      else if (luaH_samelayout(table, layout)) goto found;
+    }
   }
-  return refreshfield(L, table, key, out, hint);
+  if (!refreshfield(L, table, key, out, hint)) return 0;
+ found:
+  return !method || (ttistable(out) &&
+    fieldprobe(L, hvalue(out), method, out, METHOD_NAME, NULL));
 }
 
 /* A miss leaves the result untouched, even when it aliases the receiver. */
@@ -1768,7 +1782,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   const TValue *receiver = s2v(frame.base + GETARG_B(entry[0]));
   const TValue *k = frame.closure->p->k;
   const TValue *key = k + GETARG_C(entry[0]);
-  TValue method, index;
+  TValue method;
   Table *table;
   int n;
   if (!ttistable(receiver) || ci->u.l.captures || L->poll_remaining <= 2 ||
@@ -1780,7 +1794,8 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
                             s2v(frame.base + GETARG_A(entry[0]))))) {
     NativeStackContext *context;
     if (!table->metatable ||
-        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &method, FIELD_INDEX) ||
+        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &method,
+                    FIELD_INDEX, NULL) ||
         !checktag(&method, LUA_VLCF)) goto miss;
     context = loopcallcontext(&frame, func + 3);
     if (context == NULL) goto miss;
@@ -1811,9 +1826,8 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   if (!luaH_privateindex(L, table) || !luaH_smallhash(table->node)) goto finish;
   if (tagisempty(localfield(table, tsvalue(key), &method))) {
     if (!table->metatable ||
-        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &index, METHOD_INDEX) ||
-        !ttistable(&index) ||
-        !fieldprobe(L, hvalue(&index), tsvalue(key), &method, METHOD_NAME)) goto finish;
+        !fieldprobe(L, table->metatable, G(L)->tmname[TM_INDEX], &method,
+                    METHOD_INDEX, tsvalue(key))) goto finish;
   }
   func = frame.base + GETARG_A(entry[1]);
   if (!checktag(&method, LUA_VLCF) || gethookmask(L) != mask ||
