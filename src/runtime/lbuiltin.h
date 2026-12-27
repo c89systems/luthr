@@ -105,14 +105,17 @@ LUAI_FUNC int luaB_leafbinary (lua_State *L, StkId func, int nargs, int unpack,
 /*
 ** Translate a relative initial string position
 ** (negative means back from end): clip result to [1, inf).
-** The length of any string in Lua must fit in a lua_Integer,
-** so there are no overflows in the casts.
+** A positive offset can exceed size_t on a 32-bit host. Keep it
+** beyond the end instead of wrapping it into the string.
 ** The inverted comparison avoids a possible overflow
 ** computing '-pos'.
 */
 l_sinline size_t luaB_firstpos (lua_Integer pos, size_t len) {
-  if (pos > 0)
+  if (pos > 0) {
+    if (sizeof(size_t) < sizeof(lua_Integer) && l_castS2U(pos) > MAX_SIZET)
+      return MAX_SIZET;
     return (size_t)pos;
+  }
   else if (pos == 0)
     return 1;
   else if (pos < -(lua_Integer)len)  /* inverted comparison */

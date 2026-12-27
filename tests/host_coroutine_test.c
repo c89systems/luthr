@@ -1430,6 +1430,32 @@ static void interrupt_read(lua_State *co, lua_Debug *ar) {
   (void)lua_yield(co, 0);
 }
 
+/* A positive 64-bit index must not wrap into the string on ARMhf.
+ * Exercise ordinary calls and calls with instruction hooks. */
+static void check_string_positions(lua_State *L) {
+  for (int hooked = 0; hooked < 2; ++hooked) {
+    lua_State *co = lua_newthread(L);
+    int n;
+    require(luaL_loadstring(co, "local s, i = ...\n"
+                                "local b = s:byte(i)\n"
+                                "local a = s:sub(i, -1)\n"
+                                "local c = s:sub(-i, 1)\n"
+                                "local d = s:find('x', i, true)\n"
+                                "return a, b, c, d") == LUA_OK);
+    lua_pushliteral(co, "xyz");
+    lua_pushinteger(co, sizeof(lua_Integer) > 4 ? (lua_Integer)0x100000001LL
+                                                : LUA_MAXINTEGER);
+    if (hooked)
+      lua_sethook(co, observe_count, LUA_MASKCOUNT | LUA_MASKRET, 1);
+    require(lua_resume(co, L, 2, &n) == LUA_OK && n == 4);
+    require(lua_type(co, 1) == LUA_TSTRING && lua_rawlen(co, 1) == 0);
+    require(lua_isnil(co, 2));
+    require(strcmp(lua_tostring(co, 3), "x") == 0);
+    require(lua_isnil(co, 4));
+    lua_pop(L, 1);
+  }
+}
+
 static void *first_call(void *arg) {
   lua_State *co = arg;
   int n;
@@ -3014,6 +3040,7 @@ int main(int argc, char **argv) {
   require(record_requests(collector, 1) < record_requests(collector, 0));
   lua_gc(L, collector);
   check_callback_tables(collector);
+  check_string_positions(L);
   check_first_entry(L);
   check_replaced_callee(L);
   check_unary_resume(L);
