@@ -232,8 +232,14 @@ affinity, CPU quota, and configuration.
 `make benchmark-embed` compares [synchronous policy lookups](embedding-benchmark.md)
 on native Linux. It measures transaction construction, coroutine reuse
 and concurrent registered callbacks separately. The optional
-`make benchmark-native` and `make benchmark-pslog` targets require LoneJSON
-and libpslog respectively, discoverable through `LUA_PATH` and `LUA_CPATH`.
+`make benchmark-native` target requires LoneJSON on `LUA_PATH` and `LUA_CPATH`.
+
+Only `make benchmark-pslog` acquires the [libpslog 0.15.0 release](https://github.com/c89systems/libpslog/releases/tag/v0.15.0).
+It uses the cpkt dependency cache and verifies the SHA-256 pins for the
+target's prebuilt SDK and the Lua binding archive. CMake compiles only the
+binding against the Lua 5.5.1 headers. All three benchmark drivers use that
+module and the released shared library. No system Lua module is required.
+Normal preparation, builds, tests and packaging skip this dependency.
 
 `make benchmark-skynet` runs the headless Skynet benchmark in `demo/skynet/`
 on native Linux. The full workload schedules 1,111,111 tasks. Start with

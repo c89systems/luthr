@@ -69,7 +69,7 @@ help:
 	  'make benchmark-parallel: shared-VM host-pool scaling, latency and memory' \
 	  'make benchmark-scheduler: public task scheduling and native compensation' \
 	  'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' \
-	  'make benchmark-pslog: libpslog callback and file throughput using LUA_PATH and LUA_CPATH' \
+	  'make benchmark-pslog: callback and file throughput using the pinned libpslog release' \
 	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
 	  'make benchmark-scale: Lua slots, task and coroutine population, and blocking thread capacity' \
 	  'make benchmark-embed: synchronous C entry, transaction construction and shared callbacks (native Linux)' \

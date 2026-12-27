@@ -3,26 +3,8 @@ include("${PROJECT_SOURCE_DIR}/cmake/LuaReference.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${reference_archive}" "${suite_archive}")
 
-function(luthr_extract_reference archive digest directory)
-  luthr_owned_build_path("${directory}" directory)
-  set(stamp "${directory}/.archive-sha256")
-  if(EXISTS "${stamp}")
-    file(READ "${stamp}" extracted_digest)
-    if(extracted_digest STREQUAL digest)
-      return()
-    endif()
-  endif()
-  file(REMOVE_RECURSE "${directory}")
-  file(MAKE_DIRECTORY "${directory}")
-  file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${directory}")
-  # Archive timestamps predate any existing objects built from a previous pin.
-  file(GLOB_RECURSE sources "${directory}/*.c" "${directory}/*.h")
-  file(TOUCH ${sources})
-  file(WRITE "${stamp}" "${digest}")
-endfunction()
-
 set(reference_dir "${CMAKE_CURRENT_BINARY_DIR}/upstream/lua-5.5.1/src")
-luthr_extract_reference("${reference_archive}" "${reference_digest}" "${CMAKE_CURRENT_BINARY_DIR}/upstream")
+luthr_extract_archive("${reference_archive}" "${reference_digest}" "${CMAKE_CURRENT_BINARY_DIR}/upstream")
 file(GLOB reference_sources CONFIGURE_DEPENDS "${reference_dir}/*.c")
 list(REMOVE_ITEM reference_sources "${reference_dir}/lua.c" "${reference_dir}/luac.c")
 if(luthr_time_define)
@@ -453,8 +435,19 @@ add_custom_target(benchmark_native
     "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/native"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
   DEPENDS scheduled_upstream scheduled_luthr scheduled_embedded VERBATIM USES_TERMINAL)
+# Only this explicit benchmark configures the external Lua module.
+set(pslog_build "${PROJECT_BINARY_DIR}/benchmark-modules/pslog")
 add_custom_target(benchmark_pslog
+  COMMAND "${CMAKE_COMMAND}" -S "${PROJECT_SOURCE_DIR}/cmake/benchmark-pslog"
+    -B "${pslog_build}" -G "${CMAKE_GENERATOR}"
+    "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}" "-DLUTHR_TARGET=${LUTHR_TARGET}"
+    "-DCPKT_LIFECYCLE_SCRIPTS_DIR=${CPKT_LIFECYCLE_SCRIPTS_DIR}"
+    "-DCPKT_DEPENDENCY_CACHE=${cache}" "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+    "-DLUA_INCLUDE_DIR=${reference_dir}"
+  COMMAND "${CMAKE_COMMAND}" --build "${pslog_build}"
   COMMAND "${CMAKE_COMMAND}" -E env GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0
+    "LUA_PATH_5_5=${pslog_build}/modules/?/init.lua"
+    "LUA_CPATH_5_5=${pslog_build}/modules/?.so"
     "${CMAKE_COMMAND}" ${scheduled_arguments} -Dnative_module=pslog
     "-Doutput_dir=${PROJECT_BINARY_DIR}/benchmarks/pslog"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/BenchmarkScheduled.cmake"
@@ -561,7 +554,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING_EMULATOR
 endif()
 
 set(suite_source "${CMAKE_CURRENT_BINARY_DIR}/official-source/lua-5.5.1-tests")
-luthr_extract_reference("${suite_archive}" "${suite_digest}" "${CMAKE_CURRENT_BINARY_DIR}/official-source")
+luthr_extract_archive("${suite_archive}" "${suite_digest}" "${CMAKE_CURRENT_BINARY_DIR}/official-source")
 set(suite_modules "${CMAKE_CURRENT_BINARY_DIR}/official-libs")
 foreach(module IN ITEMS lib1 lib11 lib2 lib21 lib2-v2)
   set(module_source "${module}")

@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.25)
+project(luthr_pslog_benchmark LANGUAGES C)
+include(../DependencyArchive.cmake)
+
+set(version 0.15.0)
+set(release "https://github.com/c89systems/libpslog/releases/download/v${version}")
+set(sdk_x86_64-linux-gnu   f25292ddde5ed474a455bb9215379aeee578e245cc7789d4eaadeafa6cb5a92c)
+set(sdk_x86_64-linux-musl  6e47540c8f4d35c51ad8016a31c075563153eaed3b48adcf48ed55a74fd2ff68)
+set(sdk_aarch64-linux-gnu  75a47fae9b50c18c16b3b5b271b8c1515ebe67a420cc3dda89f6446df773ff55)
+set(sdk_aarch64-linux-musl 4ce6533fc128747affff84a4b07b5ef88de2bdfaab0770c8daf457a751119074)
+set(sdk_armhf-linux-gnu    c2813b67b66f2cf00e8edee59e1679810acf9ca5bd1f03e51fe8d8d66b6e96ea)
+set(sdk_armhf-linux-musl   1fad15c7b3c9879c9db8778cb8c05cc13cba1f5837529fd20f09bcd90f8d787b)
+set(sdk_arm64-apple-darwin d399262e83201a6216f84c46b369477df54a0144e1c79f43a16b9bcc73a23159)
+set(binding_digest 4da5c51f54ff0987b64b2d1a32296538835de2042185f0059f3fd42953d31c9d)
+if(NOT DEFINED sdk_${LUTHR_TARGET})
+  message(FATAL_ERROR "No libpslog ${version} SDK pinned for ${LUTHR_TARGET}")
+endif()
+
+luthr_dependency_cache(cache)
+function(pslog_release_asset name digest output)
+  set(archive "${name}.tar.gz")
+  luthr_acquire_archive("${cache}" "${archive}" "${digest}" "${release}/${archive}")
+  set(root "${CMAKE_CURRENT_BINARY_DIR}/${output}")
+  luthr_extract_archive("${cache}/archives/sha256/${digest}/${archive}" "${digest}" "${root}")
+  set(${output} "${root}/${name}" PARENT_SCOPE)
+endfunction()
+
+pslog_release_asset("libpslog-${version}-${LUTHR_TARGET}" "${sdk_${LUTHR_TARGET}}" sdk)
+pslog_release_asset("lua-pslog-${version}" "${binding_digest}" binding)
+set(pslog_DIR "${sdk}/lib/cmake/pslog")
+find_package(pslog ${version} CONFIG REQUIRED NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+
+# Only the Lua binding ships as source. Resolve Lua symbols from each host.
+add_library(pslog_core MODULE "${binding}/lua/src/pslog_lua.c")
+set_target_properties(pslog_core PROPERTIES
+  C_STANDARD 99 C_EXTENSIONS OFF PREFIX "" OUTPUT_NAME core
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/modules/pslog"
+  BUILD_RPATH "${sdk}/lib")
+target_compile_definitions(pslog_core PRIVATE _POSIX_C_SOURCE=200809L)
+target_include_directories(pslog_core PRIVATE "${LUA_INCLUDE_DIR}" "${binding}/include")
+target_link_libraries(pslog_core PRIVATE pslog::pslog_shared Threads::Threads)
+if(APPLE)
+  target_link_options(pslog_core PRIVATE "LINKER:-undefined,dynamic_lookup")
+endif()
+configure_file("${binding}/lua/pslog/init.lua" modules/pslog/init.lua COPYONLY)
