@@ -875,6 +875,75 @@ static void check_call_payloads(lua_State *L, int pair, int collector) {
   method_bytes = 0;
 }
 
+/* Fill the same pages from fresh stacks, keeping a payload alive across
+ * later returns both as a result and as a suspended method argument. */
+static int payload_method(lua_State *L) {
+  require(lua_rawgeti(L, 1, 1) == LUA_TUSERDATA);
+  unsigned char value = *(unsigned char *)lua_touserdata(L, -1);
+  if (value == 1) return lua_yield(L, 1);
+  if (value == 2) return lua_error(L);
+  if (value != 0) lua_pushinteger(L, value);
+  return 1;
+}
+
+static void check_first_payloads(lua_State *L, int pair, int collector) {
+  int top = lua_gettop(L), n, growth[2], start = 0;
+  lua_State *held[3];
+  require(luaL_newmetatable(L, "first_payload"));
+  lua_pushcfunction(L, payload_method);
+  lua_setfield(L, -2, "read");
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 96; ++i) {
+    /* Compare two short groups after warming the same size classes. */
+    if (i == 64 || i == 80) {
+      lua_gc(L, LUA_GCCOLLECT);
+      if (i == 80)
+        lua_gc(L, LUA_GCSTOP);
+      start = heap_bytes(L);
+    }
+    lua_State *co = lua_newthread(L);
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, pair) == LUA_TFUNCTION);
+    lua_createtable(co, 1, 1);
+    for (int j = 0; j < 6; ++j) {
+      lua_createtable(co, 1, 0);
+      *(unsigned char *)lua_newuserdatauv(co, 32, 0) = (unsigned char)i;
+      lua_rawseti(co, -2, 1);
+      if (j != 5) lua_pop(co, 1);
+    }
+    luaL_setmetatable(co, "first_payload");
+    lua_setfield(co, -2, "child");
+    int status = lua_resume(co, NULL, 1, &n);
+    require(status == (i == 1 ? LUA_YIELD : i == 2 ? LUA_ERRRUN : LUA_OK));
+    if (i < 3)
+      held[i] = co;
+    else {
+      require(n == 2 && lua_tointeger(co, 1) == i && lua_tointeger(co, 2) == 47);
+      lua_pop(co, 2);
+      lua_pop(L, 1);
+    }
+    if (i == 79 || i == 95)
+      growth[i == 95] = heap_bytes(L) - start;
+  }
+  lua_gc(L, LUA_GCRESTART);
+  require(growth[1] > 0);
+  if (collector == LUA_GCGEN)
+    require(growth[0] < growth[1]);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 3; ++i) {
+    int index = i == 0 ? 1 : -1;
+    require(lua_type(held[i], index) == LUA_TUSERDATA);
+    require(*(unsigned char *)lua_touserdata(held[i], index) == i);
+  }
+  require(lua_resume(held[1], NULL, 1, &n) == LUA_OK && n == 2);
+  require(lua_type(held[1], 1) == LUA_TUSERDATA &&
+          *(unsigned char *)lua_touserdata(held[1], 1) == 1);
+  lua_settop(L, top);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void check_protected_fields(lua_State *L, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
@@ -889,6 +958,7 @@ static void check_protected_fields(lua_State *L, int collector) {
   check_method_charges(L, pair);
   check_call_temps(L, pair, collector);
   check_call_payloads(L, pair, collector);
+  check_first_payloads(L, pair, collector);
   /* Keep the first stack and its result alive as another stack allocates
    * and collects. Both stacks can then enter protected calls again. */
   require(luaL_dostring(L, "local result = {47}\n"

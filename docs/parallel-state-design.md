@@ -998,16 +998,21 @@ pages. This avoids repeated local scans that reclaim only tables and
 postpone processing other young objects and weak references. A subsequent
 batch without pins can use local collection again.
 
-In generational minor mode, a reused host stack can retire a batch at the
-end of a bounded protected call, while it still owns the stack ticket
-and the VM's host allocation pages. The check starts at 32 objects
-and examines at most 64. It requires automatic GC and skips
-active marking. During sweep, every slot must carry the current sweep's
-birth stamp. These returns share the collector's limit of 16 nursery
-scans per cycle so further allocations continue to pay for sweep work.
+In generational minor mode, a host can retire a batch when a protected
+call or first resume finishes under the stack ticket while the stack
+still owns the VM's host allocation pages. A first loan ends at return,
+so the VM checks batches of 8 to 64 objects. A reused stack can accumulate
+objects across calls and checks batches of 32 to 64. Both paths require
+automatic GC and skip active marking. During sweep, every slot must
+carry the current sweep's birth stamp. These returns share the collector's
+limit of 16 nursery scans per cycle so further allocations continue to
+pay for sweep work.
 
-Once a construction list exists, bounded userdata allocations on the
-same stack can join it. The list uses the allocation prefixes that
+On a first loan, bounded userdata allocations can join the construction
+list once the stack has built three tables. This keeps small calls from
+paying to link payloads they rarely reclaim. Earlier userdata stays
+with the shared collector. On a reused loan, userdata can join as soon
+as the list exists. The list uses the allocation prefixes that
 already link the tables. A managed entry can create new references
 outside the batch, so it leaves the whole mixed list to shared GC
 before executing the operation. Shared publication also ends the batch.
@@ -1124,10 +1129,10 @@ managed execution. It records those charges in the same atomic batch.
 This covers host coroutine stacks, tables, userdata and long strings.
 Before taking the heap snapshot, the collector waits for outstanding
 stack tickets and collects the batch even if the host stays in C.
-A protected field call that finishes under a ticket publishes its batch
-directly before returning the host cache. The loan return then sees an
-empty batch. A managed owner uses an atomic exchange because the
-collector can take the batch first.
+A field call that finishes under a ticket charges its gross allocation
+to the assist budget and publishes the net heap change after local returns.
+The loan return then sees an empty batch. A managed owner uses an atomic
+exchange because the collector can take the batch first.
 
 The task root owns the private allocation nursery across suspension and
 resumption, including its accounting, incremental trace, remembered list
@@ -1701,7 +1706,8 @@ ticket can remove the handler directly. Errors, yields and exits into
 the interpreter use ordinary recovery.
 
 On a direct hit a protected call keeps the ticket through method lookup.
-A yieldable resume joins the stack gate before the first native call.
+A yieldable resume does the same if its construction list includes
+userdata. Otherwise it joins the stack gate before the first native call.
 On a miss either path can publish a native `__index` frame under the
 ticket. The VM releases the ticket before C code runs so another thread
 can borrow the stack while the callback blocks. A contended upvalue

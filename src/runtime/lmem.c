@@ -136,15 +136,17 @@ void luaM_flushdebt (lua_State *L) {
 }
 
 /* Arming joins the unmarked ticket before collecting outstanding debt.
-** This host still owns it and can publish the batch without an exchange. */
-void luaM_finishbounded (lua_State *L) {
+** This host still owns it and can publish the batch without an exchange.
+** Charge assists on allocations before crediting private returns. Only
+** the net change needs to reach the shared byte counter. */
+void luaM_finishbounded (lua_State *L, l_mem returned) {
   LuaAllocationDebt debt;
   debt.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED);
   if (debt.pending != 0) {
     __atomic_store_n(&L->withdrawn_debt, 0, __ATOMIC_RELAXED);
     accountassist(L, debt.batch.shared);
-    publishcharges(G(L), debt.batch.total, debt.batch.shared);
   }
+  publishcharges(G(L), debt.batch.total + returned, debt.batch.shared + returned);
   if (L->allocation_debt.pending || L->reclaim_credit || L->stack_peer)
     luaM_publishdebt(L);
 }

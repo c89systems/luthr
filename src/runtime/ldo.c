@@ -1801,9 +1801,10 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     }
     if (!frame.detached) return 1;
   }
-  else if (initial && L->resume_active) {
-    /* On a direct hit, a yieldable resume joins the gate before the
-    ** first native call. A protected call keeps its entry ticket. */
+  else if (initial && L->resume_active && !L->host_userdata) {
+    /* A managed entry disarms a mixed construction list. Keep those
+    ** resumes on the protected call path through frame publication.
+    ** Other direct resumes can join the gate here. */
     luaD_finishloopstack(&frame, 1);
     frame.detached = NULL;
   }
@@ -3179,9 +3180,8 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
       if (initial.results >= 0) {
         lua_assert(status == LUA_OK && L->ci == &L->base_ci);
         *nresults = initial.results;
-        /* Settle under the ticket before the generic loan return can
-        ** claim the same charges with an atomic exchange. */
-        luaM_finishbounded(L);
+        /* Retire private temporaries before returning the page loan. */
+        luaC_finishhost(L);
         luaE_returnhostcache(L);
         L->resume_active = 0;
         luaX_leavesharedread(L);

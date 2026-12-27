@@ -55,7 +55,7 @@ LUA_SCALAR_ENTRY void luaA_hostsettop (lua_State *L, int idx) {
   luaA_settop(L, idx);
 }
 
-/* A repeated host call can finish with no references into its construction
+/* A bounded host call can finish with no references into its construction
 ** list. Check the same roots as a local trace, rejecting the entire list
 ** if even one object requires tracing, a remote return or a backing free.
 ** Trace arming joins the stack ticket. While sweeping, only the current
@@ -133,24 +133,25 @@ static __attribute__((noinline)) l_mem discardhost (lua_State *L) {
   return bytes;
 }
 
-/* Returns share one charge with any managed allocations still pending.
-** A local batch starts inside the debt limit and flushes before exit. */
 _Static_assert(LUA_TRACE_BATCH * LUA_ALLOC_MAX <= LUA_DEBT_BATCH,
                "bounded host returns fit in a single debt batch");
 
+/* A first call returns its loan immediately. Amortize its root check over
+** at least eight allocations. Reused stacks can accumulate a full batch. */
 void luaC_finishhost (lua_State *L) {
+  l_mem bytes = 0;
+  unsigned minimum = L->host_cache == LUA_HOST_INITIAL
+                   ? 8 : LUA_NURSERY_MIN_TABLES;
   lua_assert(L->ci == &L->base_ci);
-  if (L->host_cache == LUA_HOST_REUSED &&
-      L->nursery_tables + L->host_userdata >= LUA_NURSERY_MIN_TABLES &&
+  if (L->host_cache &&
+      L->nursery_tables + L->host_userdata >= minimum &&
       L->task_owner == NULL && L->native_depth == 0 &&
       luaC_kind(G(L)) == KGC_GENMINOR) {
-    l_mem bytes = discardhost(L);
+    bytes = discardhost(L);
     /* On a miss all slots remain enrolled in shared sweep. Do not retry
     ** the same ineligible prefix at every subsequent call. */
     luaC_endconstruction(L);
     lua_assert(bytes >= 0 && bytes <= LUA_DEBT_BATCH);
-    L->allocation_debt.batch.total += cast(int32_t, bytes);
-    L->allocation_debt.batch.shared += cast(int32_t, bytes);
   }
-  luaM_finishbounded(L);
+  luaM_finishbounded(L, bytes);
 }
