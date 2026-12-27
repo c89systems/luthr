@@ -209,23 +209,6 @@ void luaW_publishhost (lua_State *L) {
   }
 }
 
-LuaParticipation *luaW_participants (LuaWorld *world) {
-  if (__atomic_load_n(&world->incoming, __ATOMIC_SEQ_CST) != NULL) {
-    LuaParticipation *part = __atomic_exchange_n(&world->incoming, NULL,
-                                                 __ATOMIC_SEQ_CST);
-    LuaParticipation *old = world->participants;
-    world->participants = part;
-    part->previous = &world->participants;
-    while (part->next != NULL) {
-      part->next->previous = &part->next;
-      part = part->next;
-    }
-    part->next = old;
-    if (old != NULL) old->previous = &part->next;
-  }
-  return world->participants;
-}
-
 void luaW_enroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
@@ -387,23 +370,64 @@ void luaW_activate (lua_State *L) {
   UNUSED(previous);
 }
 
+/* Gate claims that predate the arm either acknowledged or settled
+** their remaining debt before releasing admission. */
+l_sinline int joinarm (LuaParticipation *part, uint64_t epoch, int *fenced) {
+  if ((__atomic_load_n(&part->thread->stack_gate.word, __ATOMIC_SEQ_CST) &
+       LUA_GATE_MANAGED) && part->trace_armed != epoch) return 0;
+  *fenced = luaX_joinvaluesfenced(&part->thread->stack_gate, *fenced);
+  settlewithdrawn(part->thread);
+  return 1;
+}
+
+/* While inserting an incoming batch, join the ready prefix in place.
+** A managed owner still owing acknowledgement must not delay insertion
+** of the rest. Leave the first unjoined participant for the cursor. */
+l_sinline LuaParticipation *joinincoming (LuaWorld *world, lua_State *arming) {
+  LuaParticipation *old = world->participants;
+  LuaParticipation *pending = NULL;
+  if (__atomic_load_n(&world->incoming, __ATOMIC_SEQ_CST) != NULL) {
+    LuaParticipation *part = __atomic_exchange_n(&world->incoming, NULL,
+                                                 __ATOMIC_SEQ_CST);
+    LuaParticipation **link = &world->participants;
+    int fenced = 0;
+    uint64_t epoch = arming ? luaW_armepoch(world) : 0;
+    *link = part;
+    do {
+      part->previous = link;
+      link = &part->next;
+      if (arming != NULL) {
+        lua_State *thread = part->thread;
+        lua_assert(!part->collector);
+        if (__atomic_load_n(&thread->owned_operations, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&thread->operation_roots, __ATOMIC_ACQUIRE))
+          luaC_traceobject(arming, obj2gco(thread));
+        if (pending == NULL && !joinarm(part, epoch, &fenced))
+          pending = part;
+      }
+      part = *link;
+    } while (part != NULL);
+    *link = old;
+    if (old != NULL) old->previous = link;
+  }
+  return pending != NULL ? pending : old;
+}
+
+LuaParticipation *luaW_participants (LuaWorld *world) {
+  joinincoming(world, NULL);
+  return world->participants;
+}
+
 /* Start the walk after publishing the request. An entrant whose gate was
 ** already passed must see the request before accessing Lua storage. During
 ** trace arming, only managed gates can owe heap publication. */
 l_sinline int rendezvousready (LuaWorld *world, int arming) {
   LuaParticipation *part;
   int fenced = 0;
-  unsigned active = arming ? LUA_GATE_MANAGED : LUA_GATE_ACTIVE;
   uint64_t epoch = arming ? luaW_armepoch(world) : 0;
   while ((part = world->rendezvous_cursor) != NULL) {
-    if ((__atomic_load_n(&part->thread->stack_gate.word, __ATOMIC_SEQ_CST) &
-         active) && (!arming || part->trace_armed != epoch)) return 0;
-    /* A pre-arm owner settled its active debt when acknowledging, or
-    ** sealed it in the withdrawn batch before releasing its admission. */
-    if (arming) {
-      fenced = luaX_joinvaluesfenced(&part->thread->stack_gate, fenced);
-      settlewithdrawn(part->thread);
-    }
+    if (arming ? !joinarm(part, epoch, &fenced) : luaW_active(part))
+      return 0;
     world->rendezvous_cursor = part->next;
   }
   return 1;
@@ -466,16 +490,19 @@ void luaW_acktrace (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
+/* Called while holding world.mutex after marking enrolled participants.
+** The initiating managed admission prevents the rendezvous from completing
+** until the root queue is ready and the caller acknowledges the arm. */
 void luaW_armtrace (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   lua_assert(luaW_ownsheap(L) && L->world_depth == 0);
-  luaX_checksync(pthread_mutex_lock(&world->mutex));
   lua_assert(world->rendezvous_cursor == NULL);
+  lua_assert(__atomic_load_n(&L->admission->thread->stack_gate.word,
+                             __ATOMIC_RELAXED) & LUA_GATE_MANAGED);
+  lua_assert(L->admission->trace_armed != luaC_traceepoch(G(L)));
   __atomic_store_n(&world->arm_epoch, luaC_traceepoch(G(L)), __ATOMIC_RELEASE);
   __atomic_fetch_or(&world->control, LUA_WORLD_ARM_TRACE, __ATOMIC_SEQ_CST);
-  world->rendezvous_cursor = luaW_participants(world);
-  acknowledge(L);
-  luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  world->rendezvous_cursor = joinincoming(world, L);
 }
 
 void luaW_deactivate (lua_State *L) {

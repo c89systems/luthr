@@ -78,6 +78,16 @@ When stopping the VM, the collector requests the stop before scanning.
 After joining the main stack, it takes any children published during
 the stop before inspecting the quiescent heap.
 
+When a trace starts while the VM is running, the collector first marks
+the enrolled collector threads, coroutine operations and task roots.
+Under the same world mutex it requests acknowledgement and links the
+pending children. In that pass it publishes any operation roots on those
+children through the marking barrier and settles their allocation charges
+until it reaches a stack that still owes acknowledgement. It finishes
+linking the batch and resumes the handshake at that stack. The initiating
+thread stays active and acknowledges only after the root queue is ready,
+so other workers cannot start scanning a partial queue.
+
 The main stack records the current storage epoch before publishing an
 inline child. The child has no outstanding storage borrows. Its first
 managed entry still checks the epoch and collector requests after

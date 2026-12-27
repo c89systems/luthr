@@ -1129,13 +1129,16 @@ luaAT_entry(, void, luaC_finishstrong,
 /*
 ** mark the VM's shared roots
 */
-static void markglobalroots (global_State *g) {
+static void markglobalroots (lua_State *L) {
+  global_State *g = G(L);
   int i;
   LuaTaskRoot *task;
   LuaParticipation *participant;
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   luaTK_lockroots(g);
-  for (participant = luaW_participants(&g->world); participant != NULL;
+  /* The stop already joined new stacks. For an open trace, arm them
+  ** and publish any operation roots as we link them below. */
+  for (participant = g->world.participants; participant != NULL;
        participant = participant->next) {
     lua_State *thread = participant->thread;
     if (participant->collector ||
@@ -1146,6 +1149,7 @@ static void markglobalroots (global_State *g) {
   luaTK_eachheap(g, task)
     markobject(g, task->thread);
   luaTK_unlockroots(g);
+  if (L->world_depth == 0) luaW_armtrace(L);
   luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
   {
     Table *pipe = __atomic_load_n(&g->pipe_meta, __ATOMIC_ACQUIRE);
@@ -1317,7 +1321,7 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
     luaX_checksync(pthread_mutex_lock(&g->trace_mutex));
     luaC_readytrace(g);
     luaX_checksync(pthread_mutex_unlock(&g->trace_mutex));
-    luaW_armtrace(L);
+    luaW_acktrace(L);
   }
   else luaC_publishtraceplan(g);
 }
@@ -1375,7 +1379,7 @@ static void restartcollection (lua_State *L, global_State *g, unsigned finish) {
   markobject(g, mainthread(g));
   marknativeframes(g);
   markvalue(g, &g->l_registry);
-  markglobalroots(g);
+  markglobalroots(L);
 }
 
 /* }====================================================== */
@@ -3680,7 +3684,7 @@ void luaC_initialtrace (lua_State *L) {
     TValue registry;
     if (luaA_tryregistry(g, &registry)) markvalue(g, &registry);
   }
-  markglobalroots(g);
+  markglobalroots(L);
 }
 
 /* Close roots whose owners can be paused across startup before making any

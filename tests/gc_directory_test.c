@@ -1,6 +1,7 @@
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lcoroscope.h>
 #include <ldo.h>
 #include <lgc.h>
 #include <lmempage.h>
@@ -174,10 +175,50 @@ static void retire_batch(lua_State *L) {
   lua_pop(L, 1);
 }
 
+/* Start a step from the middle of a batch of newly created host stacks.
+ * The operation alone keeps an older sibling and its payload alive. */
+static int step_with_operation(lua_State *L) {
+  LuaCoroutineScope scope;
+  lua_State *target = lua_tothread(L, 2);
+  lua_State *driver = lua_tothread(L, 3);
+  uint64_t before = luaC_traceepoch(G(L));
+  require(luaO_begin(L, target, &scope));
+  lua_remove(L, 2);
+  require(lua_gc(driver, LUA_GCSTEP, (size_t)0) >= 0);
+  require(luaC_traceepoch(G(L)) != before);
+  while (luaC_tracing(driver) || luaC_sweeping(driver))
+    require(lua_gc(driver, LUA_GCSTEP, (size_t)0) >= 0);
+  require(lua_rawgeti(L, 1, 1) == LUA_TTHREAD);
+  require(lua_tothread(L, -1) == target);
+  require(lua_tointeger(target, 1) == 42);
+  luaO_end(&scope);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(L, 1, 1) == LUA_TNIL);
+  return 0;
+}
+
+static void publish_operation(lua_State *L) {
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushcfunction(L, step_with_operation);
+  lua_createtable(L, 1, 0);
+  lua_createtable(L, 0, 1);
+  lua_pushliteral(L, "v");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, -2);
+  lua_pushinteger(lua_newthread(L), 42);
+  lua_pushvalue(L, -1);
+  lua_rawseti(L, -3, 1);
+  lua_newthread(L);
+  lua_newthread(L);
+  lua_call(L, 4, 0);
+}
+
 static void publish_batches(lua_State *L, int generational) {
   Table *table;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
+  publish_operation(L);
   retire_batch(L);
   lua_createtable(L, 1024, 0);
   for (int i = 1; i <= 1024; i++) {
