@@ -613,7 +613,10 @@ LUAI_FUNC void luaC_taskstep (lua_State *L);
 LUAI_FUNC void luaC_finishtasknursery (lua_State *L, void *argument);
 LUAI_FUNC void luaC_freetaskroots (lua_State *L);
 #define LUA_NURSERY_MIN_TABLES 32u
+#define LUA_NURSERY_SCANS_PER_CYCLE 16u
 LUAI_FUNC void luaC_collectnursery (lua_State *L);
+/* End a bounded call while the host still owns its stack ticket. */
+LUAI_FUNC void luaC_finishhost (lua_State *L);
 
 /* The slots are already visible to the shared collector. Invalidate only
 ** the stack's scratch links and its local construction membership. */

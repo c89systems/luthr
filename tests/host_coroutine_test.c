@@ -757,7 +757,61 @@ static void check_method_charges(lua_State *L, int pair) {
   lua_gc(L, LUA_GCRESTART);
 }
 
-static void check_protected_fields(lua_State *L) {
+/* Compare the same protected calls with and without collection. Retain
+ * one table through a registry entry and another through the stack prefix
+ * while subsequent calls keep allocating in the same size classes. */
+static void check_call_temps(lua_State *L, int pair, int collector) {
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(co, 73);
+  action = ONE_RESULT;
+  for (int i = 0; i < 128; ++i)
+    protected_field(co, pair, 1, 2, 0, 0);
+  int growth[2];
+  for (int stopped = 0; stopped <= 1; ++stopped) {
+    lua_gc(L, LUA_GCCOLLECT);
+    if (stopped)
+      lua_gc(L, LUA_GCSTOP);
+    int before = heap_bytes(L);
+    for (int i = 0; i < 256; ++i)
+      protected_field(co, pair, 1, 2, 0, 0);
+    growth[stopped] = heap_bytes(L) - before;
+  }
+  lua_gc(L, LUA_GCRESTART);
+  require(growth[1] > 0);
+  if (collector == LUA_GCGEN)
+    require(growth[0] < growth[1] / 2);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_createtable(co, 1, 1);
+  lua_pushinteger(co, 101);
+  lua_rawseti(co, -2, 1);
+  int ref = luaL_ref(co, LUA_REGISTRYINDEX);
+  for (int i = 0; i < 128; ++i)
+    protected_field(co, pair, 1, 2, 0, 0);
+  require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TTABLE);
+  luaL_unref(co, LUA_REGISTRYINDEX, ref);
+  lua_createtable(co, 1, 1);
+  lua_pushinteger(co, 202);
+  lua_rawseti(co, -2, 1);
+  for (int i = 0; i < 64; ++i) {
+    fields = methods = 0;
+    require(lua_rawgeti(co, LUA_REGISTRYINDEX, pair) == LUA_TFUNCTION);
+    lua_createtable(co, 1, 1);
+    luaL_setmetatable(co, "field_receiver");
+    require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+    require(lua_tointeger(co, -1) == 47 && lua_tointeger(co, -2) == 31);
+    lua_pop(co, 2);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(co, 2, 1) == LUA_TNUMBER);
+  require(lua_tointeger(co, -1) == 101);
+  require(lua_rawgeti(co, 3, 1) == LUA_TNUMBER);
+  require(lua_tointeger(co, -1) == 202);
+  lua_pop(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
+static void check_protected_fields(lua_State *L, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(
               L,
@@ -769,6 +823,7 @@ static void check_protected_fields(lua_State *L) {
   int pair = luaL_ref(L, LUA_REGISTRYINDEX);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   check_method_charges(L, pair);
+  check_call_temps(L, pair, collector);
   /* Keep the first stack and its result alive as another stack allocates
    * and collects. Both stacks can then enter protected calls again. */
   require(luaL_dostring(L, "local result = {47}\n"
@@ -828,12 +883,12 @@ static void check_protected_fields(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
-static void check_field_calls(lua_State *L) {
+static void check_field_calls(lua_State *L, int collector) {
   require(luaL_newmetatable(L, "field_receiver"));
   lua_pushcfunction(L, native_field);
   lua_setfield(L, -2, "__index");
   lua_pop(L, 1);
-  check_protected_fields(L);
+  check_protected_fields(L, collector);
   /* The field key can contain a zero byte. Compare the direct resume
    * with a return hook that keeps the call in the ordinary VM. */
   require(luaL_dostring(L, "local function pair(a,b) return a,b end "
@@ -3045,7 +3100,7 @@ int main(int argc, char **argv) {
   check_replaced_callee(L);
   check_unary_resume(L);
   check_stack_growth(L);
-  check_field_calls(L);
+  check_field_calls(L, collector);
   check_method_replacement(L);
   check_forwarded_names(L);
   check_zero_argument_reads(L);

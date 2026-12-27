@@ -984,6 +984,27 @@ pages. This avoids repeated local scans that reclaim only tables and
 postpone processing other young objects and weak references. A subsequent
 batch without pins can use local collection again.
 
+In generational minor mode, a reused host stack can retire a batch at the
+end of a bounded protected call, while it still owns the stack ticket
+and the VM's host allocation pages. The check starts at 32 construction
+tables and examines at most 64. It requires automatic GC and skips
+active marking. During sweep, every slot must carry the current sweep's
+birth stamp. These returns share the collector's limit of 16 nursery
+scans per cycle so further allocations continue to pay for sweep work.
+
+Every table must be private to this stack, in the current batch and
+entirely contained in a slot on a page the host still owns. Any pin,
+table on the live stack, open upvalue, pending close or outstanding root
+that could retain a table rules out local retirement.
+
+The VM checks the whole batch before returning any slot. On success it
+clears stale stack registers, removes the slots from shared sweep and
+returns them to their original pages. The returned bytes settle with
+the call's allocation charges. Between collections, a fraction of local
+turnover advances the next shared collection so weak references
+and finalizers still make progress. On a failed check the VM drops the
+construction links and leaves every slot to the shared collector.
+
 When the collector scans a stack's construction nursery, it first bounds
 the work and locates the first table pinned by an incoming reference.
 Only that table and later entries in the list need a second check for

@@ -3299,7 +3299,7 @@ FIELD_SEQUENCE TStatus luaD_pcallfields (lua_State *L, NativeStackContext *conte
   if (initial.results >= 0) {
     lua_assert(status == LUA_OK && L->ci == &L->base_ci);
     adjustresults(L, wanted);
-    luaM_finishbounded(L);  /* settle before returning the loan, as in resume */
+    luaC_finishhost(L);  /* settle before returning the loan, as in resume */
     /* A one-shot protected call should not pin the VM cache until GC.
     ** A subsequent allocation on this stack can borrow it for reuse. */
     if (L->host_cache == LUA_HOST_INITIAL) luaE_returnhostcache(L);

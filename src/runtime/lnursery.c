@@ -1656,8 +1656,7 @@ void luaC_taskstep (lua_State *L) {
 /* The admitted stack owns these nursery links. Quiescence detaches them
 ** before the shared collector can reuse a table's allocation prefix. */
 void luaC_collectnursery (lua_State *L) {
-  enum { NURSERY_SCAN_LIMIT = 16384,
-         NURSERY_SCANS_PER_CYCLE = 16 };
+  enum { NURSERY_SCAN_LIMIT = 16384 };
   global_State *g = G(L);
   GCObject *gray = NULL, *o, *roots = NULL;
   size_t remaining, slots, unpinned = 0;
@@ -1668,7 +1667,7 @@ void luaC_collectnursery (lua_State *L) {
       luaC_hasfinalizers(g) || luaW_stopped(&g->world) ||
       g->gcparams[LUA_GCPSTEPSIZE] == 0 || g->gcparams[LUA_GCPSTEPMUL] == 0 ||
       __atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED) >=
-        NURSERY_SCANS_PER_CYCLE)
+        LUA_NURSERY_SCANS_PER_CYCLE)
     return;
   /* A host can retain incoming references across calls. Let a due minor
   ** trace the pinned graph and sweep the rest by page instead of repaying
@@ -1698,7 +1697,7 @@ void luaC_collectnursery (lua_State *L) {
   /* Even if private churn repays its own debt, automatic shared tracing
   ** must still discover dead public objects, weak edges and finalizers. */
   if (__atomic_fetch_add(&g->pacer.nursery_scans, 1, __ATOMIC_RELAXED) >=
-        NURSERY_SCANS_PER_CYCLE)
+        LUA_NURSERY_SCANS_PER_CYCLE)
     return;
   /* This stack still owns the directory. Only the suffix starting at
   ** the first pinned table can contain construction roots. */
