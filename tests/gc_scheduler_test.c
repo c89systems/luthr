@@ -231,6 +231,11 @@ int main(int argc, char **argv) {
       lua_gc(L, LUA_GCSTEP, (size_t)0);
       require(++steps < 10000);
     } while (!luaC_sweeping(L));
+    /* A bounded host step makes progress without advertising the remaining
+     * sweep to idle carriers. Check before GCSTOP clears that invitation. */
+    lua_gc(L, LUA_GCSTEP, (size_t)0);
+    require(luaC_sweeping(L) && G(L)->sweep_plan.scanned != 0);
+    require(luaC_sweepready(G(L)) && !luaC_workerready(G(L)));
     lua_gc(L, LUA_GCSTOP);
     require(luaL_loadstring(task_state,
                             "local t={} for i=1,10000 do t[i]={i} end "

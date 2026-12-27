@@ -121,7 +121,7 @@ static void take (LuaSweepWork *work, GCObject **source, unsigned count, int gra
   }
 }
 
-static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
+static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared) {
   global_State *g = G(L);
   LuaSweepPlan *plan = &g->sweep_plan;
   unsigned region;
@@ -196,7 +196,16 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit) {
     take(work, &plan->pending.gray[plan->gray_index], limit, 1);
   }
   if (work->count != 0) plan->busy++;
-  __atomic_store_n(&g->sweep_workers, luaC_sweepready(g), __ATOMIC_RELEASE);
+  /* A serial host can pay a bounded incremental sweep directly. Waking
+  ** carriers for this slice competes with the host for the same pages.
+  ** A complete driver, a scheduled execution or concurrent mutators
+  ** can still open the remaining ranges to idle workers. With one
+  ** slot there is no helper to wake, so skip the execution check.
+  ** With no scheduler yet, a later attachment could start helpers. */
+  if (shared || plan->kind != SWEEP_MAJOR || g->pacer.parallelism > 1 ||
+      __atomic_load_n(&g->scheduler_slots, __ATOMIC_RELAXED) == 1 ||
+      luaQ_current() != NULL)
+    __atomic_store_n(&g->sweep_workers, luaC_sweepready(g), __ATOMIC_RELEASE);
 }
 
 static void publish (lua_State *L, LuaSweepWork *work) {
@@ -325,7 +334,7 @@ luaAT_entry(static, lu_mem, sweepbatch,
   if (limit > LUA_TRACE_BATCH) limit = LUA_TRACE_BATCH;
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   previous = __atomic_load_n(&G(L)->sweep_workers, __ATOMIC_RELAXED);
-  claim(L, &work, limit);
+  claim(L, &work, limit, previous || complete);
   finish = advance ? finishready(L) : SWEEP_NO_MAINTENANCE;
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
   if (!previous && luaC_workerready(G(L))) luaSC_notifygc(G(L));

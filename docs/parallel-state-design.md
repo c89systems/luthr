@@ -1325,6 +1325,18 @@ finalizers, so they need no Lua value stack. Builds with custom thread
 lifecycle hooks still create a normal stack for each helper. The worker's
 native stack is unchanged.
 
+For a major sweep, a host outside the scheduler can take bounded
+slices without waking idle workers. This applies when the collector
+has seen at most one active mutator at a time during its stops. The
+host still pays for sweeping as it allocates. A scheduled execution,
+a request to finish the sweep, or evidence of parallel mutators lets
+idle workers join. Once admitted, helpers can keep taking ordinary
+ranges until those ranges run out or the host stops collection.
+Restarting collection makes remaining ranges available again. A
+single-slot scheduler already excludes helpers, so the collector skips
+the execution check there. Marking and young sweeps retain their usual
+parallelism.
+
 A bounded sweep slice counts the full size of each page scanned,
 including unused slots. For linked objects it counts the headers.
 Workers publish this progress together with their batches. A driver

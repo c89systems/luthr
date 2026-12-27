@@ -137,6 +137,8 @@
   inline and grow the hash in larger steps during private construction.
 - Reused host stacks can reclaim private temporary tables and userdata
   together when a protected call returns during generational collection.
+- Serial hosts can perform bounded major sweep work without waking idle
+  scheduler threads. Marking and full collections still use available workers.
 - Channels can transfer scalar values directly to queued receivers and
   refill a full buffer from a queued sender as the receiver drains it.
 - The runtime keeps private allocation buffers on scheduled tasks, pools
