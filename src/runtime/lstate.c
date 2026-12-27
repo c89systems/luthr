@@ -666,11 +666,13 @@ void luaE_returnhostcache (lua_State *L) {
   luaE_returnhostpages(L);
 }
 
-/* Settle bounded allocations at a stop or before releasing the loan.
-** A listed borrower will publish with the rest of its shard. */
+/* Settle only this borrower's bounded allocations. At a stop, a paired
+** entrant can still be wiring stack_peer before managed admission. The
+** pair owner publishes both stacks on withdrawal. Listed borrowers
+** publish with their shard. */
 void luaE_publishhost (lua_State *L) {
   if (__atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL) {
-    luaM_publishdebt(L);
+    luaM_flushdebt(L);
     luaC_endconstruction(L);
   }
 }

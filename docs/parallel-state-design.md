@@ -855,9 +855,12 @@ remote returns or refill the page during allocation.
 The host loan identifies the stack to the stopped collector. A bounded
 allocation from an enrolled host page therefore needs no separate
 publisher entry. At a stop or before the stack returns its loan, the
-VM settles any unlisted charges and drops the nursery links for tables
-under construction. A listed borrower publishes with its shard. The
-objects remain visible through their pages.
+VM settles that stack's unlisted charges and drops the nursery links for
+tables under construction. A listed borrower publishes with its shard.
+The collector never follows the borrower's stack-pair link here. A
+two-stack operation can still be reserving gates before admission, and
+its owner settles both stacks on withdrawal. The objects remain visible
+through their pages.
 During reclamation the cache address reserves the loan without naming
 a stack.
 
