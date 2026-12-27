@@ -1311,14 +1311,10 @@ l_sinline StkId entercall (lua_State *L, StkId func, l_uint32 inc) {
   return func;
 }
 
-/* Keep compiled calls together with the scalar helpers. Growth here
-** should not move the host field sequence or interpreter dispatch. */
 #if defined(__linux__) && defined(__x86_64__)
 #define FIELD_SEQUENCE __attribute__((noinline, section(".luthr_sequences")))
-#define SCALAR_ENTRY __attribute__((noinline, section(".luthr_scalar")))
 #else
 #define FIELD_SEQUENCE
-#define SCALAR_ENTRY
 #endif
 
 #if !defined(HARDSTACKTESTS)
@@ -1475,7 +1471,7 @@ l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId to
 /* A repeated native call often starts with one or more userdata handles.
 ** Pack the live payloads while the caller owns the stack. A single trailing
 ** value needs no mask. The dynamic publisher handles any longer suffix. */
-luaAT_entry(static SCALAR_ENTRY, void, publishlooparguments,
+luaAT_entry(static LUA_SCALAR_ENTRY, void, publishlooparguments,
             (lua_State *L, StkId func), (L, func)) {
   StkId args = func + 1;
   ptrdiff_t n = L->top.p - args;
@@ -2066,7 +2062,7 @@ l_sinline int canforwardassert (lua_State *L, StkId func, int nargs) {
   return 1;
 }
 
-static SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
+static LUA_SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
     StkId func, StkId top, const Instruction *at, unsigned results) {
   lua_State *L = frame->thread;
   if (ttisLclosure(s2v(func))) {
@@ -2123,7 +2119,7 @@ l_sinline __attribute__((always_inline)) int loopresults (
                         publish, 0, 0);
 }
 
-luaAT_entry(SCALAR_ENTRY, int, luaD_tryloopresults,
+luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryloopresults,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
@@ -2132,7 +2128,7 @@ luaAT_entry(SCALAR_ENTRY, int, luaD_tryloopresults,
 
 /* A fixed argument list with a single result needs neither open-list
 ** adjustment nor a storage epoch in a stack-only loop. */
-luaAT_entry(SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
+luaAT_entry(LUA_SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   const Instruction *at = frame->entry + offset;
@@ -2152,7 +2148,7 @@ luaAT_entry(SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
 /* The producer has already returned. Check the live callee and result
 ** count before entering the general dispatcher. A miss must consume the
 ** original open list without running the producer again. */
-luaAT_entry(SCALAR_ENTRY, int, luaD_tryloopopen,
+luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryloopopen,
             (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
             (frame, func, offset, publish)) {
   lua_State *L = frame->thread;
@@ -3714,7 +3710,7 @@ l_sinline lua_Integer affineresult (const Proto *p, lua_Integer value, int scale
   return intop(+, intop(*, value, scale), p->scalar.bias);
 }
 
-static SCALAR_ENTRY int guardedscalar (lua_State *L, StkId args, const Proto *p,
+static LUA_SCALAR_ENTRY int guardedscalar (lua_State *L, StkId args, const Proto *p,
                                        TValue *result, unsigned *ticks) {
   if (p->scalar_scale == 0 && p->scalar.mod_test != 0 && ttisinteger(s2v(args))) {
     uint32_t test = p->scalar.mod_test;
@@ -3873,7 +3869,7 @@ l_sinline LUA_ARM_INLINE int scalarcallready (lua_State *L, const CallInfo *ci,
 #if LUA_CARRIER_INTEGER_CALLBACKS
 /* The current carrier can return a guarded integer result with a short stack
 ** claim. The ordinary entry handles other bodies, policy and hooks. */
-luaAT_entry(SCALAR_ENTRY, int, luaD_tryintegercallback,
+luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryintegercallback,
             (lua_State *L, NativeStackContext *context), (L, context)) {
   const Proto *p;
   StkId top, func;
@@ -3913,7 +3909,7 @@ luaAT_entry(SCALAR_ENTRY, int, luaD_tryintegercallback,
 ** private light C finalizers. Reacquire the stack and validate the next
 ** method before replacing the frame. Never hold a storage ticket across
 ** a foreign call. */
-SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
+LUA_SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
   LuaCallScope call;
   StkId func = entercall(L, L->top.p - 2, nyci);
   lua_CFunction method = fvalue(s2v(func));
@@ -3953,8 +3949,6 @@ SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
   L->nCcalls -= nyci;
 }
 #endif
-
-#undef SCALAR_ENTRY
 
 /* Until the result is committed, the ordinary call can restart with its
 ** stack untouched. */

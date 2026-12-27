@@ -923,6 +923,24 @@ static void warmcallback (lua_State *L, int nargs, NativeStackContext *context) 
 }
 #endif
 
+#if LUA_CARRIER_INTEGER_CALLBACKS
+l_sinline LUA_ARM_INLINE int tryinteger (lua_State *L, NativeStackContext *context,
+                                         int protectedcall) {
+  LuaExecution *execution = context->execution;
+  /* A validated integer return cannot throw. Include protected calls
+  ** after a scalar success, leaving other protected calls on their
+  ** normal path. A miss preserves the original protection mode. */
+  if (context->api_region == NULL && !context->compiled_reentry &&
+      (execution != NULL ? execution->native_depth && !execution->managed_depth &&
+                           (!protectedcall || context->scalar_reentry) :
+                           context->scalar_reentry == LUA_REENTRY_INTEGER)) {
+    if (luaD_tryintegercallback(L, context)) return 1;
+    if (execution == NULL) context->scalar_reentry = LUA_REENTRY_SCALAR;
+  }
+  return 0;
+}
+#endif
+
 luaAT_entry(l_noipa, int, luaX_callenter,
             (lua_State *L, int nargs, int nresults, TStatus *status),
             (L, nargs, nresults, status)) {
@@ -932,17 +950,9 @@ luaAT_entry(l_noipa, int, luaX_callenter,
 #if !defined(HARDSTACKTESTS)
   LuaExecution *execution = context->execution;
 #if LUA_CARRIER_INTEGER_CALLBACKS
-  /* A validated integer return cannot throw. Include protected calls
-  ** after a scalar success, leaving other protected calls on their
-  ** normal path. A miss preserves the original protection mode. */
-  if (nargs == 1 && nresults == 1 && context->api_region == NULL &&
-      !context->compiled_reentry &&
-      (execution != NULL ? execution->native_depth && !execution->managed_depth &&
-                           (status == NULL || context->scalar_reentry) :
-                           context->scalar_reentry == LUA_REENTRY_INTEGER)) {
-    if (luaD_tryintegercallback(L, context)) return 1;
-    if (execution == NULL) context->scalar_reentry = LUA_REENTRY_SCALAR;
-  }
+  /* Unprotected calls already tried this at lua_callk entry. */
+  if (status != NULL && nargs == 1 && nresults == 1 &&
+      tryinteger(L, context, 1)) return 1;
 #endif
   if (context->api_region == NULL &&
       (execution == NULL || execution->native_depth != 0)) {
@@ -1027,6 +1037,20 @@ luaAT_entry(l_noipa, int, luaX_callenter,
     warmcallback(L, nargs, context);
 #endif
   return completed;
+}
+
+LUA_API LUA_SCALAR_ENTRY void lua_callk (lua_State *L, int nargs, int nresults,
+                                         lua_KContext ctx, lua_KFunction k) {
+  if (k != NULL) {
+    luaA_callk(L, nargs, nresults, ctx, k);
+    return;
+  }
+#if LUA_CARRIER_INTEGER_CALLBACKS
+  if (nargs == 1 && nresults == 1 &&
+      tryinteger(L, luaE_resolvestack(&thread_context), 0)) return;
+#endif
+  if (!luaX_callenter(L, nargs, nresults, NULL))
+    luaA_callk(L, nargs, nresults, 0, NULL);
 }
 
 void luaX_apileave (lua_State *L) {

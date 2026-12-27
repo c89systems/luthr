@@ -2191,13 +2191,10 @@ l_sinline void publishcallresults (lua_State *L, int nresults) {
 #endif
 }
 
-LUA_API void lua_callk (lua_State *L, int nargs, int nresults,
-                        lua_KContext ctx, lua_KFunction k) {
+void luaA_callk (lua_State *L, int nargs, int nresults,
+                 lua_KContext ctx, lua_KFunction k) {
   StkId func;
-  if (k == NULL) {
-    if (luaX_callenter(L, nargs, nresults, NULL)) return;
-  }
-  else lua_lock(L);
+  if (k != NULL) lua_lock(L);
   api_check(L, k == NULL || !isLua(L->ci),
     "cannot use continuations inside hooks");
   api_checkpop(L, nargs + 1);

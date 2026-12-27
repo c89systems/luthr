@@ -170,6 +170,14 @@ LUAI_FUNC int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func,
 LUAI_FUNC CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
                                          int nargs, unsigned status,
                                          l_uint32 *previous);
+/* Keep native call entry with the scalar helpers. Changes to callback
+** dispatch should not move the interpreter or host field sequences. */
+#if defined(__linux__) && defined(__x86_64__)
+#define LUA_SCALAR_ENTRY __attribute__((noinline, section(".luthr_scalar")))
+#else
+#define LUA_SCALAR_ENTRY
+#endif
+
 LUAI_FUNC int luaD_tryscalarcall (lua_State *L, StkId func, const Proto *p,
                                  int nargs, int wanted,
                                  NativeStackContext *context);

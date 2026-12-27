@@ -549,7 +549,9 @@ keep their actual count.
 
 When C calls Lua with one argument and one result, the native carrier
 can check for a bounded integer return before reclaiming a scheduler
-slot. A detached task can try this on its first unprotected call.
+slot. For unprotected calls, `lua_callk` makes this check directly.
+A miss enters general dispatch without repeating the check.
+A detached task can try this on its first unprotected call.
 For a protected call the task first needs a successful scalar return.
 A host callback needs a previous eligible integer return in either mode.
 Calls with a continuation or message handler use ordinary admission.

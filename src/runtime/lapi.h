@@ -48,6 +48,9 @@ LUAI_FUNC const char *luaA_pushformat (lua_State *L, const char *fmt,
 LUAI_FUNC int luaA_checkstack (lua_State *L, int n);
 LUAI_FUNC void luaA_move (lua_State *from, lua_State *to, int n,
                           struct LuaCoroutineScope *scope);
+/* Ordinary calls arrive admitted. Continuations enter here directly. */
+LUAI_FUNC void luaA_callk (lua_State *L, int nargs, int nresults,
+                           lua_KContext ctx, lua_KFunction k);
 /* Caller owns the current stack reservation. */
 LUAI_FUNC TStatus luaA_pcall (lua_State *L, int nargs, int nresults, int errfunc,
                               lua_KContext ctx, lua_KFunction k,
