@@ -38,35 +38,49 @@ static void *release_external_string(void *user, void *pointer, size_t old_size,
 }
 
 static int external_string_contract(void) {
-  static const char *const samples[] = {
-      "", "short external string",
-      ("a long external string used as a table key with ownership retained "
-       "until its exactly-once release callback")};
+  static const char text[] = "short external string";
+  static const char binary[] = "short\0external string";
+  static const char long_key[] =
+      "a long external string used as a table key with ownership retained "
+      "until its exactly-once release callback";
+  static const struct {
+    const char *bytes;
+    size_t size;
+  } samples[] = {{"", 1U},
+                 {text, sizeof(text)},
+                 {binary, sizeof(binary)},
+                 {long_key, sizeof(long_key)}};
   struct external_string_context context;
   luthr_lua_state *state;
   unsigned int i;
   int failed;
   failed = 0;
   for (i = 0U; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+    size_t length;
     memset(&context, 0, sizeof(context));
-    context.size = strlen(samples[i]) + 1U;
+    context.size = samples[i].size;
     context.pointer = (char *)malloc(context.size);
     if (context.pointer == NULL)
       return 1;
-    memcpy(context.pointer, samples[i], context.size);
+    memcpy(context.pointer, samples[i].bytes, context.size);
     state = luthr_lua_l_newstate();
     if (state == NULL) {
       free(context.pointer);
       return 1;
     }
     luthr_lua_newtable(state);
-    (void)luthr_lua_pushexternalstring(state, samples[i], context.size - 1U,
-                                       NULL, NULL);
+    failed |=
+        luthr_lua_pushexternalstring(state, samples[i].bytes, context.size - 1U,
+                                     NULL, NULL) != samples[i].bytes;
     luthr_lua_pushinteger(state, luthr_lua_integer_make(0U, 42U));
     luthr_lua_rawset(state, 1);
-    (void)luthr_lua_pushexternalstring(state, context.pointer,
-                                       context.size - 1U,
-                                       release_external_string, &context);
+    failed |= luthr_lua_pushexternalstring(
+                  state, context.pointer, context.size - 1U,
+                  release_external_string, &context) != context.pointer;
+    (void)luthr_lua_gc(state, LUTHR_LUA_GCCOLLECT);
+    failed |= context.releases != 0 ||
+              luthr_lua_tolstring(state, -1, &length) != context.pointer ||
+              length != context.size - 1U;
     (void)luthr_lua_rawget(state, 1);
     failed |= luthr_lua_integer_low(luthr_lua_tointeger(state, -1)) != 42U;
     luthr_lua_settop(state, 0);

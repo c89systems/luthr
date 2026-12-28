@@ -301,21 +301,6 @@ size_t luaS_sizelngstr (size_t len, int kind) {
 }
 
 
-/*
-** creates a new string object
-*/
-static TString *createstrobj (lua_State *L, size_t totalsize, lu_byte tag,
-                              unsigned h) {
-  TString *ts;
-  GCObject *o;
-  o = luaC_newobj(L, tag, totalsize);
-  ts = gco2ts(o);
-  ts->hash = h;
-  ts->extra = 0;
-  return ts;
-}
-
-
 static void copyshrstr (TString *ts, const char *str, size_t len) {
   ts->shrlen = cast(ls_byte, len);
   memcpy(getshrstr(ts), str, len);
@@ -965,43 +950,39 @@ Udata *luaS_newudata (lua_State *L, size_t s, unsigned short nuvalue) {
 }
 
 
-struct NewExt {
-  ls_byte kind;
-  const char *s;
-   size_t len;
-  TString *ts;  /* output */
-};
-
-
-static void f_newext (lua_State *L, void *ud) {
-  struct NewExt *ne = cast(struct NewExt *, ud);
-  size_t size = luaS_sizelngstr(0, ne->kind);
-  ne->ts = createstrobj(L, size, LUA_VLNGSTR, G(L)->seed);
+static TString *externalheader (lua_State *L, ls_byte kind) {
+  GCObject *o = luaC_newobj(L, LUA_VLNGSTR, luaS_sizelngstr(0, kind));
+  TString *ts = gco2ts(o);
+  ts->shrlen = kind;
+  ts->hash = G(L)->seed;
+  return ts;
 }
 
 
-TString *luaS_newextlstr (lua_State *L,
-	          const char *s, size_t len, lua_Alloc falloc, void *ud) {
-  struct NewExt ne;
-  if (!falloc) {
-    ne.kind = LSTRFIX;
-    f_newext(L, &ne);  /* just create header */
-  }
+/* Only an owned buffer needs cleanup if header allocation fails. */
+static void newownedheader (lua_State *L, void *result) {
+  *cast(TString **, result) = externalheader(L, LSTRMEM);
+}
+
+
+TString *luaS_newextlstr (lua_State *L, const char *s, size_t len,
+                          lua_Alloc falloc, void *ud) {
+  TString *ts;
+  if (falloc == NULL)
+    ts = externalheader(L, LSTRFIX);
   else {
-    ne.kind = LSTRMEM;
-    if (luaD_rawrunprotected(L, f_newext, &ne) != LUA_OK) {  /* mem. error? */
+    if (luaD_rawrunprotected(L, newownedheader, &ts) != LUA_OK) {
       luaAL_freeexternal(L, falloc, ud, cast_voidp(s), len + 1);
-      luaM_error(L);  /* re-raise memory error */
+      luaM_error(L);
     }
-    LuaOwnedString *owner = cast(LuaOwnedString *, ne.ts);
+    LuaOwnedString *owner = cast(LuaOwnedString *, ts);
     owner->falloc = falloc;
     owner->ud = ud;
   }
-  ne.ts->shrlen = ne.kind;
-  ne.ts->u.lnglen = len;
-  ne.ts->contents = cast_charp(s);
-  luaS_finishlongstr(ne.ts);
-  return ne.ts;
+  ts->u.lnglen = len;
+  ts->contents = cast_charp(s);
+  luaS_finishlongstr(ts);
+  return ts;
 }
 
 

@@ -65,7 +65,7 @@ struct fixture {
   lua_State *child;
   int child_done;
   pthread_t failing_carrier;
-  unsigned failures_left;
+  int reject_allocations;
   unsigned rejected_headers;
   unsigned external_releases;
   char *external;
@@ -113,11 +113,10 @@ static void *allocate(void *user, size_t size) {
   if (fixture->mode == EXTERNAL_FAILURE) {
     int reject;
     check(pthread_mutex_lock(&fixture->mutex));
-    reject = fixture->failures_left != 0 &&
+    reject = fixture->reject_allocations &&
              pthread_equal(fixture->failing_carrier, pthread_self());
-    if (reject) {
+    if (reject)
       fixture->rejected_headers++;
-    }
     check(pthread_mutex_unlock(&fixture->mutex));
     if (reject) {
       fixture->allocator_active = 0;
@@ -317,6 +316,13 @@ static void *release_external(void *user, void *pointer, size_t old_size,
           luaX_token(state) ||
       allocator->depth == 0 || luaW_scope(state).heap != 0)
     abort();
+  /* Both the initial allocation and emergency retry must have failed
+   * before ownership returns to us. Allow recovery from this point. */
+  check(pthread_mutex_lock(&fixture->mutex));
+  if (fixture->rejected_headers < 2)
+    abort();
+  fixture->reject_allocations = 0;
+  check(pthread_mutex_unlock(&fixture->mutex));
   fixture->external_releases++;
   free(pointer);
   fixture->external = NULL;
@@ -345,7 +351,7 @@ static int fail_external(lua_State *state) {
   fixture->external_state = state;
   check(pthread_mutex_lock(&fixture->mutex));
   fixture->failing_carrier = pthread_self();
-  fixture->failures_left = 2;
+  fixture->reject_allocations = 1;
   check(pthread_mutex_unlock(&fixture->mutex));
   /* Keep headers alive until refusing backing allocations actually exhausts
    * local storage, then test cleanup of the caller-owned external buffer. */
@@ -357,7 +363,6 @@ static int fail_external(lua_State *state) {
     abort();
   lua_pop(state, 1);
   check(pthread_mutex_lock(&fixture->mutex));
-  fixture->failures_left = 2;
   fixture->rejected_headers = 0;
   check(pthread_mutex_unlock(&fixture->mutex));
   (void)lua_pushexternalstring(state, fixture->external, 127, release_external,
@@ -682,11 +687,8 @@ int main(int argc, char **argv) {
     failed |= fixture.warning_calls[0] + fixture.warning_calls[1] != 600;
   if (fixture.mode == WRAPPERS)
     failed |= !fixture.child_done || !fixture.swapped;
-  if (fixture.mode == EXTERNAL_FAILURE) {
-    failed |= fixture.external != NULL || fixture.external_releases != 1 ||
-              fixture.rejected_headers < 2 || fixture.failures_left != 2;
-    fixture.failures_left = 0;
-  }
+  if (fixture.mode == EXTERNAL_FAILURE)
+    failed |= fixture.external != NULL || fixture.external_releases != 1;
   if (limited) {
     static const unsigned char recovery[] = "assert(2+2==4)";
     if (luthr_lua_runtime_run_buffer(fixture.runtime, recovery,
