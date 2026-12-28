@@ -1,3 +1,5 @@
+#include "private/moving_allocator.h"
+
 #include <laccess.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -31,9 +33,9 @@ struct fixture {
   lua_Integer values[2][DRAWS], expected[2 * DRAWS];
   const char *mode;
   const void *old_state;
-  size_t live;
-  unsigned failures, finalized;
-  int deny, armed, entered, release;
+  struct moving_allocator alloc;
+  unsigned finalized;
+  int armed, entered, release;
 };
 static struct fixture *active;
 static __thread struct actor *current;
@@ -53,36 +55,6 @@ void __wrap_luaA_beginpayload(lua_State *state, Udata *object,
     require(pthread_mutex_unlock(&active->mutex) == 0);
     luaX_lockstate(state);
   }
-}
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    test->failures++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *memory, size_t size) {
-  (void)allocate(context, memory, size, 0);
 }
 static int capture(void *context) {
   active->main = context;
@@ -152,11 +124,7 @@ static void *run(void *context) {
   lua_State *state;
   if (facade) {
     static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -168,7 +136,7 @@ static void *run(void *context) {
                                          "math-library", 0, NULL,
                                          0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->main = lua_newstate(allocate, test, 0);
+    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->main != NULL);
     luaL_openlibs(test->main);
   }
@@ -243,10 +211,10 @@ static void *run(void *context) {
     execute(state,
             "math.randomseed(11,22); math.random(0); math.randomseed(11,22)");
     require(luaL_loadstring(state, "return math.random(0)") == LUA_OK);
-    test->deny = 1;
+    test->alloc.deny = 1;
     require(lua_pcall(state, 0, 1, 0) == LUA_OK);
-    test->deny = 0;
-    require(test->failures == 0 &&
+    test->alloc.deny = 0;
+    require(test->alloc.failures == 0 &&
             lua_tointeger(state, -1) == (lua_Integer)-734360230426486865LL);
     lua_pop(state, 1);
     lua_getglobal(state, "math");
@@ -266,10 +234,10 @@ static void *run(void *context) {
     lua_setfield(state, -2, "__name");
     lua_setmetatable(state, -2);
     (void)lua_gc(state, LUA_GCSTOP); /* Keep the already warmed call frames. */
-    test->deny = 1;
+    test->alloc.deny = 1;
     require(lua_pcall(state, 1, 1, 0) == LUA_ERRMEM);
-    test->deny = 0;
-    require(test->failures != 0);
+    test->alloc.deny = 0;
+    require(test->alloc.failures != 0);
     lua_pop(state, 1);
     (void)lua_gc(state, LUA_GCRESTART);
     execute(state, "assert(math.random(0)==gold[3])");
@@ -384,7 +352,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

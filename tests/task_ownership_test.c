@@ -1,3 +1,5 @@
+#include "private/moving_allocator.h"
+
 #include <lauxlib.h>
 #include <lcallback.h>
 #include <ldo.h>
@@ -24,9 +26,9 @@ struct fixture {
   LuaExecution executions[2];
   luthr_lua_runtime *runtime;
   const char *mode;
-  size_t live;
-  unsigned finalized, closed, failures;
-  int deny, entered, release, armed, collect_status, status, results;
+  struct moving_allocator alloc;
+  unsigned finalized, closed;
+  int entered, release, armed, collect_status, status, results;
   int waiting, second_code, second_status, second_results;
   int notified;
   LuaWaiter *waiter;
@@ -60,42 +62,12 @@ int __wrap_lua_checkstack(lua_State *state, int count) {
   if (active->armed && state == active->receivers[0]) {
     active->armed = 0;
     if (strstr(active->mode, "rollback") != NULL) {
-      require(result == 0 && active->failures != 0);
-      active->deny = 0;
+      require(result == 0 && active->alloc.failures != 0);
+      active->alloc.deny = 0;
     }
     hold();
   }
   return result;
-}
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    test->failures++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *memory, size_t size) {
-  (void)allocate(context, memory, size, 0);
 }
 static int capture(void *context) {
   active->main = context;
@@ -128,7 +100,7 @@ static int hold_execution(lua_State *state) {
   return 0;
 }
 static int fail_allocation(lua_State *state) {
-  active->deny = 1;
+  active->alloc.deny = 1;
   (void)lua_newuserdatauv(state, 4096, 0);
   abort();
 }
@@ -224,11 +196,11 @@ static void create_task(int index) {
   child = lua_newthread(state);
   lua_pushvalue(state, -2);
   lua_xmove(state, child, 1);
-  test->deny = 1; /* Registration itself cannot require an allocation. */
+  test->alloc.deny = 1; /* Registration itself cannot require an allocation. */
   require(luaTK_admit(child, &test->tasks[index], &test->executions[index]) ==
           LUA_OK);
-  test->deny = 0;
-  require(test->failures == 0);
+  test->alloc.deny = 0;
+  require(test->alloc.failures == 0);
   lua_settop(state, 0);
 }
 static void drive(LuaTaskRoot *task) {
@@ -252,7 +224,7 @@ static void drive(LuaTaskRoot *task) {
   require(luaTK_finish(task, &status, &saved_status) == LUA_TK_INVALID);
   require(luaTK_resume(task, 0, &saved_status) == LUA_TK_INVALID);
   require(luaTK_finish(task, &status, &results) == LUA_OK);
-  active->deny = 0;
+  active->alloc.deny = 0;
   require(luaTK_resume(task, 0, &saved_status) == LUA_TK_INVALID);
   require(luaTK_finish(task, &status, &results) == LUA_TK_INVALID);
   require(task->execution->protected == NULL &&
@@ -388,11 +360,7 @@ static void *run(void *context) {
                  strstr(test->mode, "selfclose") != NULL;
   if (facade) {
     static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -404,7 +372,7 @@ static void *run(void *context) {
                                          "task-ownership", 0, NULL,
                                          0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->main = lua_newstate(allocate, test, 0);
+    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->main != NULL);
     luaL_openlibs(test->main);
   }
@@ -475,7 +443,7 @@ static void *run(void *context) {
   require(luaTK_await(test->tasks[0].thread, &test->tasks[0], &status,
                       &results) == LUA_TK_INVALID);
   {
-    lua_State *other_vm = lua_newstate(allocate, test, 0);
+    lua_State *other_vm = lua_newstate(moving_realloc, &test->alloc, 0);
     require(other_vm != NULL);
     require(luaTK_collect(other_vm, &test->tasks[0], &status, &results) ==
             LUA_TK_INVALID);
@@ -485,7 +453,7 @@ static void *run(void *context) {
   }
   require(test->closed == 2);
   if (strstr(test->mode, "oom") != NULL)
-    require(test->failures != 0);
+    require(test->alloc.failures != 0);
   collect_gc();
   require(test->finalized == (early_gc ? 2U : 0U));
   for (index = 0; index < 2; ++index)
@@ -498,11 +466,11 @@ static void *run(void *context) {
     int padding = fill_receiver(receiver);
     struct snapshot before;
     snapshot(test->tasks[0].thread, &before, 0);
-    test->deny = 1;
+    test->alloc.deny = 1;
     require(collect_result(receiver, &test->tasks[0], &status, &results) ==
             LUA_TK_STACK);
-    test->deny = 0;
-    require(test->failures != 0 && lua_gettop(receiver) == padding);
+    test->alloc.deny = 0;
+    require(test->alloc.failures != 0 && lua_gettop(receiver) == padding);
     snapshot(test->tasks[0].thread, &before, 1);
     collect_gc();
     require(test->finalized == 0);
@@ -512,7 +480,7 @@ static void *run(void *context) {
       strstr(test->mode, "notify") != NULL) {
     if (rollback) {
       (void)fill_receiver(test->receivers[0]);
-      test->deny = 1;
+      test->alloc.deny = 1;
     }
     test->entered = test->release = 0;
     test->status = test->results = 777;
@@ -616,7 +584,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(test->main);
-  require(test->live == 0 && test->finalized == 2);
+  require(test->alloc.live == 0 && test->finalized == 2);
   return NULL;
 }
 int main(int argc, char **argv) {

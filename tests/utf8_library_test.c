@@ -1,3 +1,5 @@
+#include "private/moving_allocator.h"
+
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
@@ -18,41 +20,11 @@ struct fixture {
   lua_State *state;
   luthr_lua_runtime *runtime;
   const char *mode;
-  size_t live;
-  unsigned failures, finalized;
-  int deny, armed;
+  struct moving_allocator alloc;
+  unsigned finalized;
+  int armed;
 };
 static struct fixture *active;
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    test->failures++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *memory, size_t size) {
-  (void)allocate(context, memory, size, 0);
-}
 static int capture(void *context) {
   active->state = context;
   return 0;
@@ -165,11 +137,7 @@ static void *run(void *context) {
   lua_State *state;
   if (facade) {
     static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -179,7 +147,7 @@ static void *run(void *context) {
                                          sizeof(source) - 1, "utf8-library", 0,
                                          NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->state = lua_newstate(allocate, test, 0);
+    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->state != NULL);
     luaL_openlibs(test->state);
   }
@@ -271,10 +239,10 @@ static void *run(void *context) {
     lua_remove(state, -2);
     for (index = 0; index < 4096; ++index)
       lua_pushinteger(state, 97);
-    test->deny = 1;
+    test->alloc.deny = 1;
     require(lua_pcall(state, 4096, 1, 0) == LUA_ERRMEM);
-    test->deny = 0;
-    require(test->failures != 0);
+    test->alloc.deny = 0;
+    require(test->alloc.failures != 0);
     lua_pop(state, 1);
     (void)lua_gc(state, LUA_GCCOLLECT);
     execute(state, "assert(utf8.char(97,98,99)=='abc'); "
@@ -285,7 +253,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

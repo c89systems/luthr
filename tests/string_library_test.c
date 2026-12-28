@@ -1,3 +1,5 @@
+#include "private/moving_allocator.h"
+
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
@@ -23,50 +25,12 @@ struct fixture {
   lua_State *state;
   luthr_lua_runtime *runtime;
   const char *mode;
-  size_t live;
-  size_t large_size;
-  unsigned large_requests;
-  unsigned remaining, failures, finalized;
-  int deny, armed, args;
+  struct moving_allocator alloc;
+  unsigned finalized;
+  int armed, args;
   struct input inputs[2];
 };
 static struct fixture *active;
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (test->large_size && size >= test->large_size && size > old_size)
-    test->large_requests++;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    if (test->remaining)
-      test->remaining--;
-    else {
-      test->failures++;
-      return NULL;
-    }
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *memory, size_t size) {
-  (void)allocate(context, memory, size, 0);
-}
 static int capture(void *state) {
   active->state = state;
   return 0;
@@ -268,17 +232,17 @@ static void oom(struct fixture *test) {
     for (budget = 0; budget < 64 && !complete; ++budget) {
       int status;
       lua_pushvalue(state, 1);
-      test->remaining = budget;
-      test->failures = 0;
-      test->deny = 1;
+      test->alloc.remaining = budget;
+      test->alloc.failures = 0;
+      test->alloc.deny = 1;
       status = lua_pcall(state, 0, LUA_MULTRET, 0);
-      test->deny = 0;
+      test->alloc.deny = 0;
       require(state->native_roots == NULL && state->object_scopes == NULL);
       if (status == LUA_OK) {
         require(lua_gettop(state) > 1);
         complete = 1;
       } else
-        require(status == LUA_ERRMEM && test->failures != 0);
+        require(status == LUA_ERRMEM && test->alloc.failures != 0);
       lua_settop(state, 1);
       (void)lua_gc(state, LUA_GCCOLLECT);
     }
@@ -289,7 +253,7 @@ static void oom(struct fixture *test) {
 
 static void interrupt_slice(lua_State *state, void *context) {
   struct fixture *test = context;
-  if (test->large_requests != 0) {
+  if (test->alloc.large_requests != 0) {
     state->state_poll = NULL;
     (void)luaL_error(state, "slice interrupted");
   }
@@ -312,25 +276,25 @@ static void slice(struct fixture *test) {
     size_t size;
     const char *result;
     require(luaL_loadstring(state, cases[i].source) == LUA_OK);
-    test->large_requests = 0;
-    test->large_size = 65536;
+    test->alloc.large_requests = 0;
+    test->alloc.large_size = 65536;
     require(lua_pcall(state, 0, 1, 0) == LUA_OK);
-    test->large_size = 0;
-    require(test->large_requests == 1);
+    test->alloc.large_size = 0;
+    require(test->alloc.large_requests == 1);
     result = lua_tolstring(state, 1, &size);
     require(result != NULL && size == cases[i].size &&
             (unsigned char)result[0] == cases[i].first &&
             (unsigned char)result[size - 1] == cases[i].last);
     lua_settop(state, 0);
     require(luaL_loadstring(state, cases[i].source) == LUA_OK);
-    test->large_requests = 0;
-    test->large_size = 65536;
+    test->alloc.large_requests = 0;
+    test->alloc.large_size = 65536;
     state->state_poll = interrupt_slice;
     state->state_poll_context = test;
     require(lua_pcall(state, 0, 1, 0) == LUA_ERRRUN);
     state->state_poll = NULL;
     state->state_poll_context = NULL;
-    test->large_size = 0;
+    test->alloc.large_size = 0;
     result = lua_tostring(state, -1);
     require(result != NULL && strstr(result, "slice interrupted") != NULL);
     require(state->native_roots == NULL);
@@ -414,11 +378,7 @@ static void *run(void *context) {
   int facade = strstr(test->mode, "facade") != NULL;
   if (facade) {
     static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -428,7 +388,7 @@ static void *run(void *context) {
                                          sizeof(source) - 1, "string-library",
                                          0, NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->state = lua_newstate(allocate, test, 0);
+    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->state != NULL);
     luaL_openlibs(test->state);
   }
@@ -670,7 +630,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

@@ -1,3 +1,5 @@
+#include "private/moving_allocator.h"
+
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lbuiltin.h>
@@ -26,10 +28,10 @@ struct fixture {
   LuaTaskRoot roots[2];
   LuaExecution executions[2];
   const char *mode;
-  size_t live;
-  unsigned failures, started, closed, finalized, handlers, attempts;
+  struct moving_allocator alloc;
+  unsigned started, closed, finalized, handlers;
   int armed, entered, release, returned, finish, yielded, resume;
-  int callback_request, callback_done, deny, status[2], results[2];
+  int callback_request, callback_done, status[2], results[2];
   int cleanup_entered, cleanup_release;
 };
 struct actor {
@@ -103,38 +105,6 @@ int __wrap_lua_resume(lua_State *state, lua_State *from, int nargs,
     unlock(active);
   }
   return status;
-}
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (!size) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny)
-    test->attempts++;
-  if (test->deny && size > old_size) {
-    test->failures++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory) {
-    if (old) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *p, size_t size) {
-  (void)allocate(context, p, size, 0);
 }
 static int capture(void *state) {
   active->main = state;
@@ -221,7 +191,7 @@ static int block(lua_State *state) {
       int results = 0;
       unlock(test);
       if (strstr(test->mode, "foreign_vm")) {
-        child = lua_newstate(allocate, test, 0);
+        child = lua_newstate(moving_realloc, &test->alloc, 0);
         require(child != NULL);
         require(luaL_loadstring(child, "return 42") == LUA_OK);
         require(lua_pcall(child, 0, 1, 0) == LUA_OK &&
@@ -436,10 +406,10 @@ static void admission(struct fixture *test) {
       require(test->status[1] == LUA_TK_PENDING);
       lua_unlock(child);
     } else {
-      test->deny = denial;
+      test->alloc.deny = denial;
       require(luaTK_shutdown(G(state)) == (accepted ? LUA_TK_PENDING : LUA_OK));
-      require(test->attempts == 0);
-      test->deny = 0;
+      require(test->alloc.attempts == 0);
+      test->alloc.deny = 0;
     }
     if (!accepted)
       require(luaTK_admit(child, &test->roots[0], &test->executions[0]) ==
@@ -493,11 +463,7 @@ static void *run(void *context) {
   require(pthread_cond_init(&test->changed, NULL) == 0);
   if (strstr(test->mode, "facade")) {
     static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -507,7 +473,7 @@ static void *run(void *context) {
                                          sizeof(source) - 1, "task-stop", 0,
                                          NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->main = lua_newstate(allocate, test, 0);
+    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->main != NULL);
     luaL_openlibs(test->main);
   }
@@ -575,7 +541,7 @@ static void *run(void *context) {
     if (!leaf_return)
       collect_peer(test);
     if (denial)
-      test->deny = 1;
+      test->alloc.deny = 1;
     request_stop(test);
     request_stop(test);
     if (strstr(test->mode, "request_race")) {
@@ -609,14 +575,14 @@ static void *run(void *context) {
       require(status == -99 && results == -99);
     }
     if (denial) {
-      require(test->failures == 0);
-      test->deny = 0;
+      require(test->alloc.failures == 0);
+      test->alloc.deny = 0;
     }
     if (!leaf_return)
       gc(test);
     require((late || test->finalized == 0) && test->closed == 0);
     if (denial)
-      test->deny = 1;
+      test->alloc.deny = 1;
     lock(test);
     require(!test->returned);
     test->release = test->resume = 1;
@@ -638,8 +604,8 @@ static void *run(void *context) {
     collect_peer(test);
   }
   if (denial) {
-    require(test->failures == 0);
-    test->deny = 0;
+    require(test->alloc.failures == 0);
+    test->alloc.deny = 0;
   }
   require(luaTK_requeststop(&test->roots[0]) == LUA_TK_INVALID);
   if (strstr(test->mode, "shutdown"))
@@ -717,7 +683,7 @@ finished:
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   require(pthread_cond_destroy(&test->changed) == 0);
   require(pthread_mutex_destroy(&test->mutex) == 0);
   return NULL;

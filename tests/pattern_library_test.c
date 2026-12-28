@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "private/moving_allocator.h"
+
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
@@ -33,9 +35,9 @@ struct fixture {
   lua_State *state;
   luthr_lua_runtime *runtime;
   const char *mode;
-  size_t live;
-  unsigned failures, remaining, arrivals, finalized;
-  int deny, armed;
+  struct moving_allocator alloc;
+  unsigned arrivals, finalized;
+  int armed;
   void *old_userdata;
   struct input inputs[3];
   pthread_barrier_t barrier;
@@ -43,40 +45,6 @@ struct fixture {
   lua_Integer tokens[TOKENS];
 };
 static struct fixture *active;
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    if (test->remaining != 0)
-      test->remaining--;
-    else {
-      test->failures++;
-      return NULL;
-    }
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *memory, size_t size) {
-  (void)allocate(context, memory, size, 0);
-}
 static int capture(void *context) {
   active->state = context;
   return 0;
@@ -412,8 +380,8 @@ static void oom(struct fixture *test) {
     unsigned attempts;
     int top = lua_gettop(state), status = LUA_OK;
     require(lua_checkstack(state, 1028));
-    test->remaining = index;
-    test->deny = 1;
+    test->alloc.remaining = index;
+    test->alloc.deny = 1;
     /* Retain successful iterators until local pages need a backing refill. */
     for (attempts = 0; attempts < 1024 && status == LUA_OK; ++attempts) {
       function(state, "gmatch");
@@ -421,9 +389,9 @@ static void oom(struct fixture *test) {
       lua_pushliteral(state, "a");
       status = lua_pcall(state, 2, 1, 0);
     }
-    test->deny = 0;
+    test->alloc.deny = 0;
     require(status == LUA_ERRMEM);
-    require(test->failures != 0 && state->native_roots == NULL);
+    require(test->alloc.failures != 0 && state->native_roots == NULL);
     lua_settop(state, top);
     (void)lua_gc(state, LUA_GCCOLLECT);
   }
@@ -433,10 +401,10 @@ static void oom(struct fixture *test) {
   lua_pushliteral(state, "(a+)");
   require(lua_pcall(state, 2, 1, 0) == LUA_OK);
   lua_pushvalue(state, -1);
-  test->remaining = 0;
-  test->deny = 1;
+  test->alloc.remaining = 0;
+  test->alloc.deny = 1;
   require(lua_pcall(state, 0, 1, 0) == LUA_ERRMEM);
-  test->deny = 0;
+  test->alloc.deny = 0;
   require(state->native_roots == NULL);
   lua_pop(state, 1);
   lua_pushvalue(state, -1);
@@ -448,20 +416,20 @@ static void oom(struct fixture *test) {
   lua_pushliteral(state, "a");
   lua_pushliteral(state, "z");
   lua_pushinteger(state, 123456789);
-  test->failures = 0;
-  test->deny = 1;
+  test->alloc.failures = 0;
+  test->alloc.deny = 1;
   require(lua_pcall(state, 3, 2, 0) == LUA_OK);
-  test->deny = 0;
-  require(test->failures == 0 && lua_tointeger(state, -1) == 0);
+  test->alloc.deny = 0;
+  require(test->alloc.failures == 0 && lua_tointeger(state, -1) == 0);
   lua_settop(state, 0);
   function(state, "gsub");
   lua_getglobal(state, "text");
   lua_pushliteral(state, "[z]");
   lua_pushliteral(state, "!");
-  test->deny = 1;
+  test->alloc.deny = 1;
   require(lua_pcall(state, 3, 2, 0) == LUA_OK);
-  test->deny = 0;
-  require(test->failures == 0 && lua_rawlen(state, 1) == 8194 &&
+  test->alloc.deny = 0;
+  require(test->alloc.failures == 0 && lua_rawlen(state, 1) == 8194 &&
           lua_tointeger(state, 2) == 0);
   lua_settop(state, 0);
   execute(state, "replacement=text..'%1'");
@@ -476,11 +444,11 @@ static void oom(struct fixture *test) {
         lua_getglobal(state, "replacement");
       else
         lua_pushliteral(state, "%1%1");
-      test->remaining = index;
-      test->failures = 0;
-      test->deny = 1;
+      test->alloc.remaining = index;
+      test->alloc.failures = 0;
+      test->alloc.deny = 1;
       status = lua_pcall(state, 3, 2, 0);
-      test->deny = 0;
+      test->alloc.deny = 0;
       require(state->native_roots == NULL && state->object_scopes == NULL);
       if (status == LUA_OK) {
         size_t len;
@@ -490,7 +458,7 @@ static void oom(struct fixture *test) {
         require(lua_tointeger(state, 2) == 1 && index != 0);
         complete = 1;
       } else
-        require(status == LUA_ERRMEM && test->failures != 0);
+        require(status == LUA_ERRMEM && test->alloc.failures != 0);
       lua_settop(state, 0);
       (void)lua_gc(state, LUA_GCCOLLECT);
     }
@@ -505,11 +473,7 @@ static void *run(void *context) {
   lua_State *state;
   if (facade) {
     static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -519,7 +483,7 @@ static void *run(void *context) {
                                          sizeof(source) - 1, "pattern-library",
                                          0, NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->state = lua_newstate(allocate, test, 0);
+    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->state != NULL);
     luaL_openlibs(test->state);
   }
@@ -630,7 +594,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {
