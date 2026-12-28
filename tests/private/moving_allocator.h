@@ -29,7 +29,8 @@ static void *moving_realloc(void *context, void *old, size_t old_size,
     alloc->attempts++;
   if (alloc->large_size && size >= alloc->large_size && size > old_size)
     alloc->large_requests++;
-  if ((alloc->limit && alloc->live - old_size + size > alloc->limit) ||
+  if ((alloc->limit &&
+       (size > alloc->limit || alloc->live - old_size > alloc->limit - size)) ||
       (alloc->deny && size > old_size && alloc->remaining == 0)) {
     alloc->failures++;
     return NULL;
@@ -59,7 +60,7 @@ static void moving_free(void *context, void *memory, size_t size) {
   (void)moving_realloc(context, memory, size, 0);
 }
 
-static luthr_lua_runtime_allocator_config
+static inline luthr_lua_runtime_allocator_config
 moving_config(struct moving_allocator *alloc) {
   luthr_lua_runtime_allocator_config config = {0};
   config.user = alloc;

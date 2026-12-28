@@ -989,7 +989,6 @@ endif()
 luthr_test_program(fiber_vm_test fiber_vm_test.c)
 target_sources(fiber_vm_test PRIVATE "private/context_${luthr_context}.S")
 set_target_properties(fiber_vm_test PROPERTIES C_STANDARD 99)
-target_include_directories(fiber_vm_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
 target_compile_options(fiber_vm_test PRIVATE
   "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
 target_link_libraries(fiber_vm_test PRIVATE luthr_static)
@@ -1004,13 +1003,8 @@ set_tests_properties(fiber_stack_cache PROPERTIES LABELS "parallel;stack;memchec
 add_test(NAME fiber_execution_boundary COMMAND fiber_vm_test execution_boundary)
 set_tests_properties(fiber_execution_boundary PROPERTIES LABELS runtime TIMEOUT 10)
 
-luthr_test_program(native_scheduler_test native_scheduler_test.c)
-target_sources(native_scheduler_test PRIVATE "private/context_${luthr_context}.S")
-set_target_properties(native_scheduler_test PROPERTIES C_STANDARD 99)
-target_include_directories(native_scheduler_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/valgrind-client")
-target_compile_options(native_scheduler_test PRIVATE
-  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror;${luthr_tls_option}>")
-target_link_libraries(native_scheduler_test PRIVATE luthr_static)
+luthr_c99_test(native_scheduler_test luthr_static)
+target_compile_options(native_scheduler_test PRIVATE ${luthr_tls_option})
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS normal nested error stop shutdown cpu yield nested_stop nested_shutdown

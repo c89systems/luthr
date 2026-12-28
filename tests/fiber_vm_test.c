@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "private/aligned.h"
 #include "private/context.h"
+#include "private/moving_allocator.h"
 #include <fenv.h>
 #include <lauxlib.h>
 #include <ldo.h>
@@ -24,7 +25,7 @@ enum task_state { RUNNABLE, RUNNING, FINISHED };
 struct pool;
 struct task {
   struct pool *pool;
-  struct test_fiber fiber;
+  LuaFiber fiber;
   lua_State *state;
   enum task_state status;
   LuaWorldScope world;
@@ -45,7 +46,7 @@ struct task {
 };
 struct worker {
   struct pool *pool;
-  struct test_context context;
+  LuaContext context;
   int id;
   int cpu;
   unsigned dispatches;
@@ -61,8 +62,7 @@ struct pool {
   int run;
   int done;
   int stop;
-  size_t live_bytes;
-  size_t allocations;
+  struct moving_allocator heap;
   pthread_t failing_carrier;
   unsigned failures_left;
   unsigned failures;
@@ -91,35 +91,18 @@ static void check(int status) {
 
 static void *allocate(void *user, void *pointer, size_t old_size, size_t size) {
   struct pool *pool = user;
-  void *replacement;
   int reject;
-  if (pointer == NULL)
-    old_size = 0;
-  if (size == 0) {
-    pool->live_bytes -= old_size;
-    free(pointer);
-    return NULL;
-  }
+  if (size == 0)
+    return moving_realloc(&pool->heap, pointer, old_size, size);
   check(pthread_mutex_lock(&pool->mutex));
-  reject = pool->failures_left != 0 && size > old_size &&
+  reject = pool->failures_left != 0 && size > (pointer ? old_size : 0) &&
            pthread_equal(pool->failing_carrier, pthread_self());
   if (reject) {
     pool->failures_left--;
     pool->failures++;
   }
   check(pthread_mutex_unlock(&pool->mutex));
-  if (reject)
-    return NULL;
-  replacement = malloc(size);
-  if (replacement != NULL) {
-    if (pointer != NULL) {
-      memcpy(replacement, pointer, old_size < size ? old_size : size);
-      free(pointer);
-    }
-    pool->live_bytes = pool->live_bytes - old_size + size;
-    pool->allocations++;
-  }
-  return replacement;
+  return reject ? NULL : moving_realloc(&pool->heap, pointer, old_size, size);
 }
 
 static int migratable(lua_State *state) {
@@ -230,7 +213,7 @@ static void task_entry(void *user) {
       task->state->object_scopes != NULL || task->fiber.native.overflow != 0)
     abort();
   task->terminal = 1;
-  test_fiber_pause(&task->fiber);
+  luaCT_pause(&task->fiber);
   abort();
 }
 
@@ -272,7 +255,7 @@ static void *worker_entry(void *user) {
     }
     check(pthread_mutex_unlock(&pool->mutex));
     worker->dispatches++;
-    test_fiber_resume(&task->fiber, &worker->context);
+    luaCT_resume(&task->fiber, &worker->context);
     verify_rounding(original_rounding);
     if (luaE_getnativestackcontext() != &luaE_threadcontext()->native)
       abort();
@@ -433,7 +416,7 @@ static int exercise_vm(int generational) {
     lua_pop(pool->main, 1);
   }
   lua_close(pool->main);
-  failed |= pool->live_bytes != 0;
+  failed |= pool->heap.live != 0;
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   free(pool);
@@ -488,7 +471,7 @@ static void check_guards(const LuaFiber *fiber) {
 }
 
 static int exercise_guards(void) {
-  struct test_fiber fiber;
+  LuaFiber fiber;
   struct rlimit cores = {0, 0};
   check(setrlimit(RLIMIT_CORE, &cores));
   check(test_fiber_create(&fiber, NULL, NULL));
@@ -566,8 +549,8 @@ static int exercise_stack_cache(void) {
 }
 
 struct boundary_fixture {
-  struct test_fiber owner, intruder;
-  struct test_context carrier;
+  LuaFiber owner, intruder;
+  LuaContext carrier;
   lua_State *state;
   int parked;
 };
@@ -575,7 +558,7 @@ static void park_boundary(lua_State *state, void *argument) {
   struct boundary_fixture *fixture = argument;
   (void)luaW_detach(state);
   fixture->parked = 1;
-  test_fiber_pause(&fixture->owner);
+  luaCT_pause(&fixture->owner);
   _exit(92);
 }
 static void boundary_owner(void *argument) {
@@ -605,11 +588,11 @@ static int exercise_execution_boundary(void) {
       _exit(94);
     check(test_fiber_create(&fixture.owner, boundary_owner, &fixture));
     check(test_fiber_create(&fixture.intruder, boundary_intruder, &fixture));
-    test_fiber_resume(&fixture.owner, &fixture.carrier);
+    luaCT_resume(&fixture.owner, &fixture.carrier);
     if (!fixture.parked)
       _exit(95);
     /* Same physical carrier, distinct logical executions and native stacks. */
-    test_fiber_resume(&fixture.intruder, &fixture.carrier);
+    luaCT_resume(&fixture.intruder, &fixture.carrier);
     _exit(96);
   }
   if (child < 0 || waitpid(child, &status, 0) != child)

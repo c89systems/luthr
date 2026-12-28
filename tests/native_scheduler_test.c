@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "private/aligned.h"
 #include "private/context.h"
+#include "private/moving_allocator.h"
 #include <laccess.h>
 #include <lauxlib.h>
 #include <lcallback.h>
@@ -36,7 +37,7 @@ enum wait_kind { OBJECT_WAIT, GATE_WAIT, GC_WAIT, EARLY_WAIT };
 struct pool;
 struct task {
   struct pool *pool;
-  struct test_fiber fiber;
+  LuaFiber fiber;
   LuaTaskRoot root;
   lua_State *state;
   struct task *next;
@@ -47,7 +48,6 @@ struct task {
   unsigned parks, migrations, pinned_waits;
   unsigned pin_binds, pin_releases, pin_parks;
   int pin_worker;
-  long last_carrier;
   LuaWaiter *waiter;
   int notified, published, wait_pinned;
   unsigned resource_waits, pinned_resource_waits, early_wakes;
@@ -61,8 +61,7 @@ struct task {
 };
 struct worker {
   struct pool *pool;
-  struct test_context context;
-  unsigned dispatches;
+  LuaContext context;
   int bind_cpu, cpu;
 };
 struct pool {
@@ -94,7 +93,7 @@ struct pool {
   Table *shared;
   enum wait_kind wait_kind;
   int force_migrate, stage, native_resource;
-  size_t stream_live, stream_peak;
+  struct moving_allocator heap;
   unsigned generated, consumed;
   int stream_foreign;
   unsigned char stream_seen[1024];
@@ -202,14 +201,13 @@ static void park(struct task *task, enum reason reason) {
     unlock(task->pool);
   }
   task->parks++;
-  test_fiber_pause(&task->fiber);
+  luaCT_pause(&task->fiber);
   luaD_rebindexecution(&task->fiber.execution);
   if (task->fiber.execution.pin_depth != 0)
     require(
         pthread_equal(task->fiber.execution.pinned_carrier, pthread_self()));
   if (previous != carrierid())
     task->migrations++;
-  task->last_carrier = carrierid();
 }
 static void managed_enter(LuaExecution *execution, lua_State *state) {
   struct task *task = execution->context;
@@ -432,7 +430,7 @@ static void task_entry(void *argument) {
   require(!task->native && task->waiter == NULL);
   unlock(task->pool);
   task->reason = DONE;
-  test_fiber_pause(&task->fiber);
+  luaCT_pause(&task->fiber);
   abort();
 }
 /* Forced migration is a test preference. A destination parked in foreign C
@@ -495,8 +493,7 @@ static void *worker_entry(void *argument) {
     }
     task->worker = (int)(worker - pool->workers);
     unlock(pool);
-    worker->dispatches++;
-    test_fiber_resume(&task->fiber, &worker->context);
+    luaCT_resume(&task->fiber, &worker->context);
     require(luaQ_current() == NULL);
     lock(pool);
     /* Publish only after saving the complete outgoing context. */
@@ -607,9 +604,21 @@ static int finalize(lua_State *state) {
   fixture->finalized++;
   return 0;
 }
-static int open_fixture(void *opaque) {
-  fixture->main = opaque;
-  return 0;
+static void open_facade(struct pool *pool, int limit) {
+  require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
+  if (limit)
+    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, limit) ==
+            LUTHR_LUA_RUNTIME_OK);
+  pool->main = luthr_lua_runtime_state(pool->runtime);
+  require(pool->main != NULL);
+}
+
+static void close_vm(struct pool *pool) {
+  if (pool->runtime != NULL)
+    luthr_lua_runtime_free(pool->runtime);
+  else
+    lua_close(pool->main);
+  require(pool->heap.live == 0);
 }
 static void observe(void *context, const luthr_lua_runtime_trace_event *event) {
   struct pool *pool = context;
@@ -889,7 +898,7 @@ static int exercise_resource_wait(const char *name) {
   }
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->finalized == (pool->wait_kind == GC_WAIT ? 0U : 1U));
-  lua_close(pool->main);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   printf("resource wait %s: bounded carriers reused, roots and ownership "
@@ -1012,7 +1021,6 @@ static int nested_foreign_callback(lua_State *state) {
   return 1;
 }
 static int exercise_callback(const char *name) {
-  static const unsigned char capture[] = "require('fixture')";
   static const char function[] =
       "local token=...; local shared=shared; local cell=0; return function(id) "
       "cell=cell+1; "
@@ -1036,19 +1044,7 @@ static int exercise_callback(const char *name) {
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
   require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_register_c_module(
-              pool->runtime, "fixture", open_fixture) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                       sizeof(capture) - 1, "capture", 0, NULL,
-                                       0) == LUTHR_LUA_RUNTIME_OK);
-  if (strstr(name, "budget") != NULL) {
-    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, 100000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                         sizeof(capture) - 1, "budget", 0, NULL,
-                                         0) == LUTHR_LUA_RUNTIME_OK);
-  }
+  open_facade(pool, strstr(name, "budget") ? 100000 : 0);
   lua_pushcfunction(pool->main, block_binding);
   lua_setglobal(pool->main, "block");
   lua_pushcfunction(pool->main, warmup);
@@ -1218,7 +1214,7 @@ static int exercise_callback(const char *name) {
   lua_settop(pool->main, 0);
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->finalized == 3);
-  luthr_lua_runtime_free(pool->runtime);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   printf("registered foreign callbacks %s: bounded admission and protected "
@@ -1234,31 +1230,6 @@ enum {
   STREAM_HEAP_LIMIT = 256 * 1024,
   STREAM_TIGHT_HEAP_LIMIT = 224 * 1024
 };
-static void *stream_allocate(void *context, void *old, size_t old_size,
-                             size_t size) {
-  struct pool *pool = context;
-  void *pointer;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    pool->stream_live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (size > STREAM_HEAP_LIMIT - (pool->stream_live - old_size))
-    return NULL;
-  pointer = malloc(size);
-  if (pointer != NULL) {
-    if (old != NULL) {
-      memcpy(pointer, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    pool->stream_live = pool->stream_live - old_size + size;
-    if (pool->stream_peak < pool->stream_live)
-      pool->stream_peak = pool->stream_live;
-  }
-  return pointer;
-}
 static int make_chunk(lua_State *state) {
   char chunk[LUA_PIPE_CHUNK_MAX];
   unsigned id = (unsigned)lua_tointeger(state, 1), i;
@@ -1413,20 +1384,13 @@ static int exercise_stream(const char *name) {
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
   if (facade) {
-    static const unsigned char capture[] = "require('fixture')";
     require(luthr_lua_runtime_new_with_limit(&pool->runtime, heap_limit) ==
             LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(pool->runtime, "fixture",
-                                                open_fixture) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, 2000000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                         sizeof(capture) - 1, "stream-control",
-                                         0, NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else
-    pool->main = lua_newstate(stream_allocate, pool, 0);
+    open_facade(pool, 2000000);
+  } else {
+    pool->heap.limit = heap_limit;
+    pool->main = lua_newstate(moving_realloc, &pool->heap, 0);
+  }
   require(pool->main != NULL);
   if (control && !facade)
     luaL_openlibs(pool->main);
@@ -1690,15 +1654,12 @@ static int exercise_stream(const char *name) {
     require(lua_tointeger(pool->main, -2) <= LUA_PIPE_CHUNK_MAX);
     require(lua_tointeger(pool->main, -1) == 0);
   }
-  if (facade)
-    luthr_lua_runtime_free(pool->runtime);
-  else
-    lua_close(pool->main);
-  require(pool->stream_live == 0 && pool->stream_peak <= STREAM_HEAP_LIMIT);
+  close_vm(pool);
+  require(pool->heap.peak <= heap_limit);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   printf("chunk stream %s: %u chunks, %zu Lua-byte %s, %d owned carriers\n",
-         name, pool->consumed, facade ? heap_limit : pool->stream_peak,
+         name, pool->consumed, facade ? heap_limit : pool->heap.peak,
          facade ? "cap" : "peak", carriers);
   free(pool);
   return 0;
@@ -1885,38 +1846,41 @@ static void install_library_audit(lua_State *state) {
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
-static void *utf8_allocate(void *context, void *old, size_t old_size,
-                           size_t size) {
-  struct pool *pool = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    pool->stream_live -= old_size;
-    free(old);
+/* Restrict injected failures to the task holding the affine resource. */
+static void *affinity_realloc(void *context, void *old, size_t old_size,
+                              size_t size) {
+  if (luaQ_current() == &fixture->tasks[2].fiber.execution &&
+      fixture->affinity_deny != 0 && size > (old ? old_size : 0)) {
+    fixture->affinity_deny--;
+    fixture->affinity_denied++;
     return NULL;
   }
-  if (luaQ_current() == &pool->tasks[2].fiber.execution &&
-      pool->affinity_deny != 0 && size > old_size) {
-    pool->affinity_deny--;
-    pool->affinity_denied++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    pool->stream_live = pool->stream_live - old_size + size;
-  }
-  return memory;
+  return moving_realloc(context, old, old_size, size);
 }
-static void *utf8_host_allocate(void *context, size_t size) {
-  return utf8_allocate(context, NULL, 0, size);
+
+static void *affinity_alloc(void *context, size_t size) {
+  return affinity_realloc(context, NULL, 0, size);
 }
-static void utf8_host_free(void *context, void *memory, size_t size) {
-  (void)utf8_allocate(context, memory, size, 0);
+
+static void open_wait_vm(struct pool *pool, int facade, int moving) {
+  luthr_lua_runtime_allocator_config config = moving_config(&pool->heap);
+  if (pool->affinity_test) {
+    config.alloc_fn = affinity_alloc;
+    config.realloc_fn = affinity_realloc;
+  }
+  if (facade) {
+    if (moving)
+      require(luthr_lua_runtime_new_with_allocator(&pool->runtime, &config) ==
+              LUTHR_LUA_RUNTIME_OK);
+    else
+      require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
+    open_facade(pool, pool->affinity_test ? 0 : 2000000);
+  } else {
+    pool->main = moving ? lua_newstate(config.realloc_fn, config.user, 0)
+                        : luaL_newstate();
+    require(pool->main != NULL);
+    luaL_openlibs(pool->main);
+  }
 }
 static int helper_ticks(lua_State *state) {
   struct task *task = luaQ_current()->context;
@@ -1940,8 +1904,28 @@ static int file_task_id(lua_State *state) {
   lua_pushinteger(state, ((struct task *)luaQ_current()->context)->id);
   return 1;
 }
+/* The Lua checks address observed helpers by their registration order. */
+static void watch_helper(struct pool *pool, int index) {
+  lua_CFunction function = lua_tocfunction(pool->main, index);
+  require(function != NULL && pool->helper_count < MAX_HELPERS);
+  pool->helper_work[pool->helper_count++] = function;
+}
+
+static void watch_fields(struct pool *pool, const char *library,
+                         const char *const *names) {
+  lua_State *state = pool->main;
+  lua_getglobal(state, library);
+  for (; *names; ++names) {
+    lua_getfield(state, -1, *names);
+    watch_helper(pool, -1);
+    lua_pop(state, 1);
+  }
+  lua_pop(state, 1);
+}
+
 static void install_utf8_audit(struct pool *pool) {
-  static const char *const names[] = {"len", "offset", "char", "codepoint"};
+  static const char *const names[] = {"len", "offset", "char", "codepoint",
+                                      NULL};
   static const char source[] =
       "utf8_ascii=string.rep('a',4096); "
       "utf8_bad=utf8_ascii..string.char(255); "
@@ -1976,24 +1960,14 @@ static void install_utf8_audit(struct pool *pool) {
       "assert(not pcall(utf8.char,-1)); "
       "assert(not pcall(utf8.len,false)); end";
   lua_State *state = pool->main;
-  int index;
-  pool->helper_count = 6;
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
+  watch_fields(pool, "utf8", names);
   lua_getglobal(state, "utf8");
-  for (index = 0; index < 4; ++index) {
-    lua_getfield(state, -1, names[index]);
-    pool->helper_work[index] = lua_tocfunction(state, -1);
-    require(pool->helper_work[index] != NULL);
-    lua_pop(state, 1);
-  }
-  for (index = 4; index < 6; ++index) {
+  for (int lax = 0; lax <= 1; ++lax) {
     lua_getfield(state, -1, "codes");
     lua_pushliteral(state, "a");
-    lua_pushboolean(state, index == 5);
+    lua_pushboolean(state, lax);
     require(lua_pcall(state, 2, 3, 0) == LUA_OK);
-    pool->helper_work[index] = lua_tocfunction(state, -3);
-    require(pool->helper_work[index] != NULL);
+    watch_helper(pool, -3);
     lua_pop(state, 3);
   }
   lua_pop(state, 1);
@@ -2001,7 +1975,7 @@ static void install_utf8_audit(struct pool *pool) {
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
 static void install_pattern_audit(struct pool *pool) {
-  static const char *const names[] = {"find", "match", "gsub"};
+  static const char *const names[] = {"find", "match", "gsub", NULL};
   static const char source[] =
       "pattern_a=string.rep('a',4096); pattern_text=pattern_a..'z'; "
       "pattern_class='['..string.rep('x',2048)..'a]'; "
@@ -2044,33 +2018,21 @@ static void install_pattern_audit(struct pool *pool) {
       "expected') "
       "end)); check_managed() end";
   lua_State *state = pool->main;
-  int index;
-  pool->helper_count = 4;
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
-  luaQ_pushmanaged(state, helper_managed, 0);
-  lua_setglobal(state, "check_managed");
+  watch_fields(pool, "string", names);
   lua_getglobal(state, "string");
-  for (index = 0; index < 3; ++index) {
-    lua_getfield(state, -1, names[index]);
-    pool->helper_work[index] = lua_tocfunction(state, -1);
-    require(pool->helper_work[index] != NULL);
-    lua_pop(state, 1);
-  }
   lua_getfield(state, -1, "gmatch");
   lua_pushliteral(state, "a");
   lua_pushliteral(state, "a");
   require(lua_pcall(state, 2, 1, 0) == LUA_OK);
-  pool->helper_work[3] = lua_tocfunction(state, -1);
-  require(pool->helper_work[3] != NULL);
+  watch_helper(pool, -1);
   lua_pop(state, 2);
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
 static void install_string_audit(struct pool *pool) {
-  static const char *const names[] = {"sub",  "reverse",  "lower", "upper",
-                                      "rep",  "byte",     "char",  "format",
-                                      "pack", "packsize", "unpack"};
+  static const char *const names[] = {"sub",  "reverse",  "lower",  "upper",
+                                      "rep",  "byte",     "char",   "format",
+                                      "pack", "packsize", "unpack", NULL};
   static const char source[] =
       "string_a=string.rep('a',4096); string_A=string.rep('A',4096); "
       "string_R=string.rep('R',4096); string_z=string_a..'z'; "
@@ -2116,21 +2078,7 @@ static void install_string_audit(struct pool *pool) {
       "assert(not pcall(string.pack,'z',string_a..string.char(0))); "
       "assert(not pcall(string.unpack,'z',string_a)); check_managed() end";
   lua_State *state = pool->main;
-  unsigned index;
-  pool->helper_count = sizeof(names) / sizeof(names[0]);
-  require(pool->helper_count <= MAX_HELPERS);
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
-  luaQ_pushmanaged(state, helper_managed, 0);
-  lua_setglobal(state, "check_managed");
-  lua_getglobal(state, "string");
-  for (index = 0; index < sizeof(names) / sizeof(names[0]); ++index) {
-    lua_getfield(state, -1, names[index]);
-    pool->helper_work[index] = lua_tocfunction(state, -1);
-    require(pool->helper_work[index] != NULL);
-    lua_pop(state, 1);
-  }
-  lua_pop(state, 1);
+  watch_fields(pool, "string", names);
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
@@ -2166,16 +2114,8 @@ static void install_dump_audit(struct pool *pool) {
       "error('arithmetic expected') end}))); "
       "assert(not pcall(string.dump,print)); check_managed() end";
   lua_State *state = pool->main;
-  pool->helper_count = 1;
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
-  luaQ_pushmanaged(state, helper_managed, 0);
-  lua_setglobal(state, "check_managed");
-  lua_getglobal(state, "string");
-  lua_getfield(state, -1, "dump");
-  pool->helper_work[0] = lua_tocfunction(state, -1);
-  require(pool->helper_work[0] != NULL);
-  lua_pop(state, 2);
+  static const char *const names[] = {"dump", NULL};
+  watch_fields(pool, "string", names);
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
 }
@@ -2212,14 +2152,8 @@ static void install_load_audit(struct pool *pool) {
       "error('reader expected') end); assert(bad==nil and type(e)=='string'); "
       "check_managed() end";
   lua_State *state = pool->main;
-  pool->helper_count = 1;
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
-  luaQ_pushmanaged(state, helper_managed, 0);
-  lua_setglobal(state, "check_managed");
   lua_getglobal(state, "load");
-  pool->helper_work[0] = lua_tocfunction(state, -1);
-  require(pool->helper_work[0] != NULL);
+  watch_helper(pool, -1);
   lua_pop(state, 1);
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
@@ -2259,14 +2193,8 @@ static void install_package_audit(struct pool *pool) {
       "ok,e=pcall(require,'absent_'..id); "
       "assert(not ok and type(e)=='string'); check_managed() end";
   lua_State *state = pool->main;
-  pool->helper_count = 1;
-  luaQ_pushmanaged(state, helper_ticks, 0);
-  lua_setglobal(state, "helper_ticks");
-  luaQ_pushmanaged(state, helper_managed, 0);
-  lua_setglobal(state, "check_managed");
   lua_getglobal(state, "require");
-  pool->helper_work[0] = lua_tocfunction(state, -1);
-  require(pool->helper_work[0] != NULL);
+  watch_helper(pool, -1);
   lua_pop(state, 1);
   require(luaL_loadstring(state, source) == LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
@@ -2292,6 +2220,8 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   int package = strstr(name, "package") != NULL;
   int file = strstr(name, "file") != NULL;
   int helpers = utf8 || pattern || strings || dump || load || package;
+  int producer_awaits =
+      library || pattern || strings || dump || load || package;
   int movealloc = strstr(name, "movealloc") != NULL;
   static const char producer[] =
       "local token,id=...; return function() "
@@ -2331,33 +2261,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
 #endif
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
-  if (facade) {
-    static const unsigned char capture[] = "require('fixture')";
-    if (movealloc) {
-      luthr_lua_runtime_allocator_config config = {0};
-      config.user = pool;
-      config.alloc_fn = utf8_host_allocate;
-      config.realloc_fn = utf8_allocate;
-      config.free_fn = utf8_host_free;
-      require(luthr_lua_runtime_new_with_allocator(&pool->runtime, &config) ==
-              LUTHR_LUA_RUNTIME_OK);
-    } else
-      require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, 2000000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(pool->runtime, "fixture",
-                                                open_fixture) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                         sizeof(capture) - 1, "task-wait", 0,
-                                         NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    pool->main =
-        movealloc ? lua_newstate(utf8_allocate, pool, 0) : luaL_newstate();
-    require(pool->main != NULL);
-    luaL_openlibs(pool->main);
-  }
+  open_wait_vm(pool, facade, movealloc);
   lua_pushcfunction(pool->main, block_binding);
   lua_setglobal(pool->main, "block");
   luaQ_pushmanaged(pool->main, await_task, 0);
@@ -2386,6 +2290,12 @@ static int exercise_task_wait(const char *name, const char *file_path) {
           "assert(status==0 and n==42 and fn()==shared) end; "
           "report(id,true,token); return 42 end") == LUA_OK);
   require(lua_pcall(pool->main, 0, 0, 0) == LUA_OK);
+  if (helpers) {
+    luaQ_pushmanaged(pool->main, helper_ticks, 0);
+    lua_setglobal(pool->main, "helper_ticks");
+    luaQ_pushmanaged(pool->main, helper_managed, 0);
+    lua_setglobal(pool->main, "check_managed");
+  }
   if (library)
     install_library_audit(pool->main);
   if (utf8)
@@ -2534,8 +2444,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   }
   while (!pool->await_ready[0] || !pool->await_ready[1] ||
          !pool->tasks[2].published || !pool->tasks[3].published ||
-         ((library || pattern || strings || dump || load || package) &&
-          !pool->tasks[2].await_waits)) {
+         (producer_awaits && !pool->tasks[2].await_waits)) {
     require(!pool->tasks[2].finished && !pool->tasks[3].finished);
     wait_change(pool);
   }
@@ -2591,10 +2500,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   require(pool->native == 2 && pool->await_closed == 2);
   require(pool->await_winners[0] == 1 && pool->await_winners[1] == 1);
   require(pool->await_losers[0] == (callback ? 2U : 1U) &&
-          pool->await_losers[1] ==
-              ((library || pattern || strings || dump || load || package)
-                   ? 1U
-                   : 0U));
+          pool->await_losers[1] == (producer_awaits ? 1U : 0U));
   pool->release[0] = pool->release[1] = 1;
   signal_change(pool);
   while (pool->done != MAX_TASKS)
@@ -2619,12 +2525,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
                                                            : 42));
       collect_task(task);
     }
-    if (id == 4 || id == 5 || id == 7) {
-      require(task->await_waits != 0 && task->pinned_resource_waits == 0);
-      if (pool->force_migrate)
-        require(task->migrations != 0);
-    }
-    if ((library || pattern || strings || dump || load || package) && id == 2) {
+    if (id == 4 || id == 5 || id == 7 || (id == 2 && producer_awaits)) {
       require(task->await_waits != 0 && task->pinned_resource_waits == 0);
       if (pool->force_migrate)
         require(task->migrations != 0);
@@ -2649,12 +2550,7 @@ static int exercise_task_wait(const char *name, const char *file_path) {
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->finalized == 2);
-  if (facade)
-    luthr_lua_runtime_free(pool->runtime);
-  else
-    lua_close(pool->main);
-  if (movealloc)
-    require(pool->stream_live == 0);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   printf(
@@ -2710,33 +2606,7 @@ static int exercise_stop_wait(const char *name) {
   pool->force_migrate = strstr(name, "migrate") != NULL;
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
-  if (facade) {
-    static const unsigned char capture[] = "require('fixture')";
-    if (moving) {
-      luthr_lua_runtime_allocator_config config = {0};
-      config.user = pool;
-      config.alloc_fn = utf8_host_allocate;
-      config.realloc_fn = utf8_allocate;
-      config.free_fn = utf8_host_free;
-      require(luthr_lua_runtime_new_with_allocator(&pool->runtime, &config) ==
-              LUTHR_LUA_RUNTIME_OK);
-    } else
-      require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, 2000000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(pool->runtime, "fixture",
-                                                open_fixture) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                         sizeof(capture) - 1, "stop-wait", 0,
-                                         NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    pool->main =
-        moving ? lua_newstate(utf8_allocate, pool, 0) : luaL_newstate();
-    require(pool->main != NULL);
-    luaL_openlibs(pool->main);
-  }
+  open_wait_vm(pool, facade, moving);
   lua_pushcfunction(pool->main, block_binding);
   lua_setglobal(pool->main, "block");
   luaQ_pushmanaged(pool->main, stop_cleanup, 0);
@@ -2898,12 +2768,7 @@ static int exercise_stop_wait(const char *name) {
                           "local s=q:stats(); assert(s.waiting_senders==0 and "
                           "s.waiting_receivers==0)") == LUA_OK);
   require(lua_pcall(pool->main, 0, 0, 0) == LUA_OK);
-  if (facade)
-    luthr_lua_runtime_free(pool->runtime);
-  else
-    lua_close(pool->main);
-  if (moving)
-    require(pool->stream_live == 0);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   free(pool);
@@ -3071,31 +2936,7 @@ static int exercise_affinity(const char *name) {
   pool->affinity_close_error = strstr(name, "close_error") != NULL;
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
-  if (facade) {
-    static const unsigned char capture[] = "require('fixture')";
-    if (moving) {
-      luthr_lua_runtime_allocator_config config = {0};
-      config.user = pool;
-      config.alloc_fn = utf8_host_allocate;
-      config.realloc_fn = utf8_allocate;
-      config.free_fn = utf8_host_free;
-      require(luthr_lua_runtime_new_with_allocator(&pool->runtime, &config) ==
-              LUTHR_LUA_RUNTIME_OK);
-    } else
-      require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(pool->runtime, "fixture",
-                                                open_fixture) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                         sizeof(capture) - 1, "affinity", 0,
-                                         NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    pool->main =
-        moving ? lua_newstate(utf8_allocate, pool, 0) : luaL_newstate();
-    require(pool->main != NULL);
-    luaL_openlibs(pool->main);
-  }
+  open_wait_vm(pool, facade, moving);
   if (strstr(name, "generational"))
     lua_gc(pool->main, LUA_GCGEN);
   lua_pushcfunction(pool->main, block_binding);
@@ -3278,12 +3119,7 @@ static int exercise_affinity(const char *name) {
   lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->affinity_finalized == pool->affinity_opened);
   require(pool->affinity_denied == (oom ? 2u : 0u) && pool->affinity_deny == 0);
-  if (facade)
-    luthr_lua_runtime_free(pool->runtime);
-  else
-    lua_close(pool->main);
-  if (moving)
-    require(pool->stream_live == 0);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   free(pool);
@@ -3363,7 +3199,6 @@ int main(int argc, char **argv) {
   struct pool *pool;
   pthread_t workers[WORKERS];
   int id, generational;
-  static const unsigned char capture[] = "require('fixture')";
   require(argc == 2 || argc == 3);
   if (strcmp(argv[1], "cli_group") == 0)
     return exercise_cli_group();
@@ -3389,17 +3224,7 @@ int main(int argc, char **argv) {
   check(pthread_mutex_init(&pool->mutex, NULL));
   check(pthread_cond_init(&pool->changed, NULL));
   require(luthr_lua_runtime_new(&pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_openlibs(pool->runtime) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_register_c_module(
-              pool->runtime, "fixture", open_fixture) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_runtime_run_buffer(pool->runtime, capture,
-                                       sizeof(capture) - 1, "capture", 0, NULL,
-                                       0) == LUTHR_LUA_RUNTIME_OK);
-  require(pool->main != NULL);
-  if (pool->budget) {
-    require(luthr_lua_runtime_set_instruction_limit(pool->runtime, 60000) ==
-            LUTHR_LUA_RUNTIME_OK);
-  }
+  open_facade(pool, pool->budget ? 60000 : 0);
   if (pool->trace)
     require(luthr_lua_runtime_set_trace_callback(pool->runtime, observe,
                                                  pool) == LUTHR_LUA_RUNTIME_OK);
@@ -3541,7 +3366,7 @@ int main(int argc, char **argv) {
   lua_settop(pool->main, 0);
   (void)lua_gc(pool->main, LUA_GCCOLLECT);
   require(pool->finalized == 2);
-  luthr_lua_runtime_free(pool->runtime);
+  close_vm(pool);
   check(pthread_cond_destroy(&pool->changed));
   check(pthread_mutex_destroy(&pool->mutex));
   printf(
