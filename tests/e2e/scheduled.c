@@ -340,6 +340,13 @@ int main(int argc, char **argv) {
   int failed = 0, stopped = 0, default_allocator = 0, valid_options = 1;
 #ifdef LUTHR_BENCH_GC_PROBE
   GcProbe host_probe = {0};
+  if (argc == 2 && strcmp(argv[1], "--gc-fields") == 0) {
+#define GC_PROBE_NAME(name) puts("gc_" #name);
+    GC_PROBE_COUNTERS(GC_PROBE_NAME)
+    GC_PROBE_MAXIMA(GC_PROBE_NAME)
+#undef GC_PROBE_NAME
+    return 0;
+  }
 #endif
 #ifdef LUTHR_BENCH_SCHEDULER
   luthr_lua_scheduler *scheduler;

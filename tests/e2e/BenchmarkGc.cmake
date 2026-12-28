@@ -51,38 +51,16 @@ file(MAKE_DIRECTORY "${output_dir}")
 set(metrics wall_ns cpu_ns execution_cpu_ns execution_wall_ns
   cleanup_cpu_ns cleanup_wall_ns validation_cpu_ns validation_wall_ns
   lua_peak_bytes lua_retained_bytes threads)
-set(probes stop_requests stop_gc stop_barrier stop_other collector_calls
-  worker_calls worker_empty_calls worker_ns worker_trace_calls worker_sweep_calls
-  collector_running_calls collector_body_ns collector_disabled_ns coordination_ns
-  stop_request_ns resume_ns heap_entries heap_gc_entries heap_contended_entries
-  stopped_ns trace_calls trace_ns trace_scan_ns trace_work_bytes trace_assist_calls trace_poll_calls trace_cycles
-  trace_zero_progress_batches trace_retry_tables trace_retry_threads trace_retry_protos
-  trace_empty_assist trace_empty_poll trace_empty_step trace_empty_full
-  trace_empty_init trace_empty_mark trace_empty_weak trace_empty_quiescing
-  trace_empty_soft trace_empty_busy trace_empty_ready trace_empty_metadata
-  trace_retry_upvalues trace_retry_closures trace_retry_userdata
-  mark_peak_bytes sweep_peak_bytes reclaim_peak_bytes idle_peak_bytes trace_peak_workers
-  startup_waits startup_wait_ns arm_waits arm_wait_ns minor_waits minor_wait_ns
-  minor_woken minor_before_wake_ns minor_during_wake_ns minor_after_wake_ns
-  minor_fiber_woken minor_dispatch_ns minor_restore_ns minor_wake_batches minor_wake_ns
-  phase_waits phase_wait_ns trace_waits trace_wait_ns
-  sweep_calls sweep_empty_calls sweep_complete_calls sweep_ns sweep_scan_ns
-  sweep_finalizer_calls sweep_finalizer_ns sweep_records
-  sweep_paused_records sweep_poll_calls sweep_assist_calls sweep_peak_workers
-  root_snapshot_requests root_snapshot_calls root_snapshot_ns
-  heap_deferred_entries
-  logical_live_peak_bytes pacer_parallelism_peak pacer_goal_peak_bytes pacer_hard_peak_bytes
-  allocator_calls allocator_waits allocator_wait_ns
-  heap_gc_wait_ns quiesce_waits quiesce_wait_ns metadata_waits metadata_wait_ns
-  metadata_handoffs metadata_handoff_ns metadata_handoff_max_ns
-  mutator_stop_waits mutator_stop_wait_ns publish_calls publish_ns drain_calls
-  drain_ns barrier_records back_records repeated_back_records reclaim_calls
-  reclaim_ns object_reclaim_calls object_reclaim_ns reclaim_assist_calls
-  reclaim_waits reclaim_wait_ns inspection_ns)
-string(JOIN ",gc_" probe_columns ${probes})
-string(JOIN "," metric_columns ${metrics})
+# The instrumented binary owns both the field names and their order.
+execute_process(COMMAND "${profile}" --gc-fields RESULT_VARIABLE result
+  OUTPUT_VARIABLE fields ERROR_VARIABLE error OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT result STREQUAL "0" OR NOT error STREQUAL "" OR fields STREQUAL "")
+  message(FATAL_ERROR "Cannot read GC probe fields: ${result}: ${error}")
+endif()
+string(REPLACE "\n" ";" probes "${fields}")
+string(JOIN "," metric_columns ${metrics} ${probes})
 file(WRITE "${output_dir}/summary.csv"
-  "runtime,workload,collector,automatic_gc,slots,tasks,iterations,${metric_columns},gc_${probe_columns}\n")
+  "runtime,workload,collector,automatic_gc,slots,tasks,iterations,${metric_columns}\n")
 set(metadata "{}")
 foreach(key IN ITEMS target config compiler samples warmups tasks work_divisor)
   string(JSON metadata SET "${metadata}" "${key}" "\"${${key}}\"")
@@ -122,7 +100,6 @@ set(integers_iterations 500000)
 set(independent_tables_iterations 5000)
 set(allocation_only_iterations 5000)
 set(allocation_gc_iterations 5000)
-set(gc_profile_paths)
 foreach(workload IN ITEMS integers independent_tables allocation_only allocation_gc)
   math(EXPR iterations "${${workload}_iterations} / ${work_divisor}")
   if(iterations LESS 1)
@@ -155,9 +132,6 @@ foreach(workload IN ITEMS integers independent_tables allocation_only allocation
           endif()
           set(name "${runtime}-${workload}-${collector}-${automatic_gc}-${width}")
           file(WRITE "${output_dir}/${name}.jsonl" "${output}")
-          if(runtime STREQUAL "profile")
-            list(APPEND gc_profile_paths "${output_dir}/${name}.jsonl")
-          endif()
           string(STRIP "${output}" output)
           string(REPLACE "\n" ";" rows "${output}")
           list(LENGTH rows count)
@@ -166,9 +140,7 @@ foreach(workload IN ITEMS integers independent_tables allocation_only allocation
           endif()
           set(all_metrics ${metrics})
           if(runtime STREQUAL "profile")
-            foreach(probe IN LISTS probes)
-              list(APPEND all_metrics "gc_${probe}")
-            endforeach()
+            list(APPEND all_metrics ${probes})
           endif()
           foreach(metric IN LISTS all_metrics)
             set(values_${metric})
@@ -202,13 +174,9 @@ foreach(workload IN ITEMS integers independent_tables allocation_only allocation
             endif()
           endforeach()
           set(medians)
-          foreach(metric IN LISTS metrics)
-            benchmark_median("${values_${metric}}" median)
-            list(APPEND medians "${median}")
-          endforeach()
-          foreach(probe IN LISTS probes)
-            if(runtime STREQUAL "profile")
-              benchmark_median("${values_gc_${probe}}" median)
+          foreach(metric IN LISTS metrics probes)
+            if(metric IN_LIST all_metrics)
+              benchmark_median("${values_${metric}}" median)
             else()
               set(median "n/a")
             endif()

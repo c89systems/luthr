@@ -297,6 +297,11 @@ control measures remaining barriers and metadata coordination; it is not a
 zero-coordination configuration. Explicit GC requests still run. Peak memory is
 recorded because collection is stopped only during the bounded timed workload.
 
+The GC summary lists the probe fields in the order reported by
+`scheduled_gc_profile --gc-fields`. Each field is the median across samples.
+For example, `gc_root_snapshot_max_ns` reports the median of each sample's
+longest root snapshot. Runs without instrumentation show `n/a` in these columns.
+
 Probe counters are invocation-local, including across carrier movement.
 Collector-body time excludes coordination and page reclamation. Coordination
 includes nested publication, drain and wait measurements, so those columns must
