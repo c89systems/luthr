@@ -176,32 +176,44 @@ void luaD_seterrorobj (lua_State *L, TStatus errcode, StkId oldtop) {
 }
 
 
+/* Forwarding checks the receiving stack's context against the execution
+** that raised the error. Both must still belong to this carrier. */
+l_sinline int ownsboundary (const lua_longjmp *boundary,
+                            NativeStackContext *context, LuaExecution *execution) {
+  return boundary != NULL && boundary->context == context &&
+         boundary->execution == execution &&
+         pthread_equal(boundary->carrier, pthread_self());
+}
+
+static void unwindleases (NativeStackContext *context, const lua_longjmp *boundary) {
+  luaIO_unwind(context, boundary ? boundary->file_leases : NULL);
+  luaE_unwindwarnings(context, boundary ? boundary->warning_scopes : NULL);
+}
+
+static void unwindscopes (lua_State *L, NativeStackContext *context) {
+  const lua_longjmp *boundary = L->errorJmp;
+  luaO_unwind(boundary ? boundary->coroutine_scopes : NULL);
+  unwindleases(context, boundary);
+  luaA_unwind(L, boundary ? boundary->unwind->object_scopes : NULL);
+}
+
 l_noret luaD_throw (lua_State *L, TStatus errcode) {
-  if (L->errorJmp) {  /* thread has an error handler? */
-    NativeStackContext *context = luaE_getnativestackcontext();
-    if (L->errorJmp->context != context ||
-        L->errorJmp->execution != context->execution ||
-        !pthread_equal(L->errorJmp->carrier, pthread_self())) {
-      fputs("Luthr error crossed a foreign carrier's protected boundary\n", stderr);
-      abort();
-    }
-    luaO_unwind(L->errorJmp->coroutine_scopes);
-    luaIO_unwind(context, L->errorJmp->file_leases);
-    luaE_unwindwarnings(context, L->errorJmp->warning_scopes);
-    luaA_unwind(L, L->errorJmp->unwind->object_scopes);
-    context->api_region = L->errorJmp->unwind->api_region;
-    L->errorJmp->status = errcode;  /* set status */
-    LUAI_THROW(L, L->errorJmp);  /* jump to it */
+  NativeStackContext *context = luaE_getnativestackcontext();
+  lua_longjmp *boundary = L->errorJmp;
+  if (boundary && !ownsboundary(boundary, context, context->execution)) {
+    fputs("Luthr error crossed a foreign carrier's protected boundary\n", stderr);
+    abort();
+  }
+  unwindscopes(L, context);
+  context->api_region = boundary ? boundary->unwind->api_region : NULL;
+  if (boundary) {
+    boundary->status = errcode;
+    LUAI_THROW(L, boundary);
   }
   else {  /* thread has no error handler */
     global_State *g = G(L);
     lua_State *mainth = mainthread(g);
     lua_CFunction panicf;
-    luaO_unwind(NULL);
-    luaIO_unwind(luaE_getnativestackcontext(), NULL);
-    luaE_unwindwarnings(luaE_getnativestackcontext(), NULL);
-    luaA_unwind(L, NULL);
-    luaE_getnativestackcontext()->api_region = NULL;
     L->native_roots = NULL;  /* every native scope on this thread is abandoned */
     {
       LuaWorldScope empty = {0};
@@ -216,10 +228,7 @@ l_noret luaD_throw (lua_State *L, TStatus errcode) {
       luaR_setroot(L, &error, s2v(L->top.p - 1));
       source = luaW_detach(L);
       lua_lock(mainth);
-      if (mainth->errorJmp != NULL &&
-          mainth->errorJmp->context == luaX_boundcontext(mainth) &&
-          mainth->errorJmp->execution == luaQ_current() &&
-          pthread_equal(mainth->errorJmp->carrier, pthread_self())) {
+      if (ownsboundary(mainth->errorJmp, luaX_boundcontext(mainth), luaQ_current())) {
         LuaWorldScope depth;
         setobj2s(mainth, mainth->top.p++, &error.value);
         depth = luaW_detach(mainth);
@@ -258,9 +267,7 @@ int luaD_canselfclose (lua_State *L) {
     return context->coroutine_scopes == NULL && context->file_leases == NULL &&
            context->warning_scopes == NULL;
   while (base->previous != NULL) base = base->previous;
-  return base->context == context &&
-         base->execution == context->execution &&
-         pthread_equal(base->carrier, pthread_self()) &&
+  return ownsboundary(base, context, context->execution) &&
          base->coroutine_scopes == context->coroutine_scopes &&
          base->file_leases == context->file_leases &&
          base->warning_scopes == context->warning_scopes;
@@ -274,10 +281,7 @@ l_noret luaD_throwbaselevel (lua_State *L, TStatus errcode) {
     while (L->errorJmp->previous != NULL)
       L->errorJmp = L->errorJmp->previous;
     unwind = L->errorJmp->unwind;
-    luaO_unwind(L->errorJmp->coroutine_scopes);
-    luaIO_unwind(luaE_getnativestackcontext(), L->errorJmp->file_leases);
-    luaE_unwindwarnings(luaE_getnativestackcontext(), L->errorJmp->warning_scopes);
-    luaA_unwind(L, unwind->object_scopes);
+    unwindscopes(L, luaE_getnativestackcontext());
     luaX_context(L)->overflow = unwind->luthr_stack_overflow;
     L->native_roots = unwind->native_roots;
     luaW_restore(L, unwind->world_scope, unwind->native_depth);
@@ -377,13 +381,12 @@ TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
   return runprotected(L, f, ud, luaX_context(L));
 }
 
-/* Retain outer operations when a nested receiver catches an error. */
+/* Error handlers can run before the jump. Release coroutine claims now,
+** retaining their roots until unwindscopes retires the abandoned frames. */
 void luaD_releaseoperations (lua_State *L) {
-  luaO_release(L->errorJmp != NULL ? L->errorJmp->coroutine_scopes : NULL);
-  luaIO_unwind(luaE_getnativestackcontext(),
-               L->errorJmp != NULL ? L->errorJmp->file_leases : NULL);
-  luaE_unwindwarnings(luaE_getnativestackcontext(),
-                      L->errorJmp != NULL ? L->errorJmp->warning_scopes : NULL);
+  const lua_longjmp *boundary = L->errorJmp;
+  luaO_release(boundary ? boundary->coroutine_scopes : NULL);
+  unwindleases(luaE_getnativestackcontext(), boundary);
 }
 
 /* }====================================================== */
@@ -3433,9 +3436,7 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
   func = L->top.p - (nargs + 1);
   if (!checktag(s2v(func), LUA_VLCF)) return 0;
   caller = L->ci;
-  if (L->errorJmp == NULL || L->errorJmp->context != context ||
-      L->errorJmp->execution != execution ||
-      !pthread_equal(L->errorJmp->carrier, pthread_self()) ||
+  if (!ownsboundary(L->errorJmp, context, execution) ||
       L->native_depth != 1 || L->world_depth != 0 ||
       L->native_roots != NULL || L->reclaiming || context->overflow ||
       (execution != NULL && execution->native_depth != 1) ||
