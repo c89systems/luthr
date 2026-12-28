@@ -2,6 +2,7 @@
 #ifndef lmemlocal_h
 #define lmemlocal_h
 
+#include "lgc.h"
 #include "lmem.h"
 #include "lmempage.h"
 #include "lstate.h"
@@ -62,15 +63,29 @@ l_sinline void *luaM_cachedslot (lua_State *L, size_t size, int collectable) {
 ** Charge the same word that the arm rendezvous collects from opaque C.
 ** Arming joins the ticket before taking that word, so the stack owner
 ** need not compete with an exchange here. */
-l_sinline void luaM_chargebounded (lua_State *L, size_t size) {
+l_sinline void luaM_chargeticket (lua_State *L, size_t size, int limit) {
   LuaAllocationDebt debt;
-  lua_assert(size < LUA_DEBT_BATCH);
+  lua_assert(size < LUA_DEBT_BATCH && limit > 0 && limit <= LUA_DEBT_BATCH);
   debt.pending = __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED);
   debt.batch.total -= cast(int32_t, size);
   debt.batch.shared -= cast(int32_t, size);
   __atomic_store_n(&L->withdrawn_debt, debt.pending, __ATOMIC_RELEASE);
-  if (debt.batch.total <= -LUA_DEBT_BATCH || debt.batch.shared <= -LUA_DEBT_BATCH)
+  if (debt.batch.total <= -LUA_DEBT_BATCH || debt.batch.shared <= -limit)
     luaM_flushdebt(L);
+}
+
+l_sinline void luaM_chargebounded (lua_State *L, size_t size) {
+  luaM_chargeticket(L, size, LUA_DEBT_BATCH);
+}
+
+/* A host can create many children without another managed entry.
+** Publish after one assist quota at the default 200% step multiplier
+** when a full batch risks crossing the goal. The normal accounting
+** still applies the configured multiplier to the actual charge. */
+l_sinline void luaM_chargehostthread (lua_State *L, size_t size) {
+  int limit = luaC_sweeping(L) && G(L)->pacer.sweep_mode == LUA_PACE_EARLY
+            ? LUA_GC_ASSIST_BYTES / 2 : LUA_DEBT_BATCH;
+  luaM_chargeticket(L, size, limit);
 }
 
 /* The local counters are strictly within the batch limit on entry.

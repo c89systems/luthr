@@ -6,6 +6,11 @@
 #include "llimits.h"
 
 struct global_State;
+
+/* Count net growth, include snapshot returns, or also publish host
+** allocation sooner when a minor sweep starts close to the goal. */
+enum { LUA_PACE_NET, LUA_PACE_GROSS, LUA_PACE_EARLY };
+
 typedef struct LuaGCPacer {
   l_mem goal;  /* soft target, independent of explicit step work quotas */
   l_mem sweep_slack;  /* extra bytes of growth with single-batch assists */
@@ -18,7 +23,7 @@ typedef struct LuaGCPacer {
   unsigned nursery_slots;  /* atomic count of slots reporting a full quantum */
   unsigned nursery_scans;  /* atomic quota shared by all local collectors */
   unsigned parallelism;  /* observed simultaneous admissions, under quiescence */
-  unsigned recycling;  /* count snapshot returns in this sweep's progress */
+  unsigned sweep_mode;  /* fixed before publishing the sweep */
 } LuaGCPacer;
 
 LUAI_FUNC void luaP_init (struct global_State *g);

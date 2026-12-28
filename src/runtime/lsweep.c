@@ -36,7 +36,9 @@ static void findpage (global_State *g, LuaSweepWork *work, unsigned limit) {
           (plan->kind != SWEEP_YOUNG || epoch >= plan->epoch)) {
         page->state = LUA_PAGE_SWEEPING;
         work->page = page;
-        work->full_page = page->owner == NULL &&
+        /* A birth in the next epoch already rules out bulk release.
+        ** Let this claim split the page even if no slots are free. */
+        work->full_page = epoch <= plan->epoch && page->owner == NULL &&
           page->available_previous == NULL && !luaMP_haslocal(page) &&
           __atomic_load_n(&page->remote, __ATOMIC_ACQUIRE) == 0;
         break;
@@ -75,7 +77,8 @@ static unsigned takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
   else findpage(g, work, limit);
   if (work->page != NULL) work->end = work->page->capacity;
   if (plan->kind != SWEEP_YOUNG || plan->busy || g->pacer.parallelism != 1 ||
-      __atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED))
+      ((work->end <= 6 * LUA_TRACE_BATCH || g->pacer.sweep_mode != LUA_PACE_EARLY) &&
+       __atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED)))
     return limit;
   if (work->page == NULL) {
     /* A short directory walk can leave enough of the request to

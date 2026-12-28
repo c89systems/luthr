@@ -132,7 +132,7 @@ void luaP_init (global_State *g) {
   p->nursery_scans = 0;
   p->nursery_spent = 0;
   p->parallelism = 0;
-  p->recycling = 0;
+  p->sweep_mode = LUA_PACE_NET;
   p->goal = cast(l_mem, sizeof(global_State));
   luaP_idle(g);
 }
@@ -142,7 +142,7 @@ void luaP_begin (global_State *g) {
   /* Set the completion deadline while the last cohort is still available. */
   deadline(g, 0);
   p->start = getgcbytes(g);
-  p->recycling = p->sweep_slack != 0;
+  p->sweep_mode = p->sweep_slack ? LUA_PACE_GROSS : LUA_PACE_NET;
   p->expected = cast(lu_mem, add(p->start, p->start));
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;
@@ -162,10 +162,12 @@ void luaP_minorsweep (global_State *g) {
       g->gcparams[LUA_GCPMINORMUL] < luaO_codeparam(LUAI_GENMINORMUL) ||
       luaM_sparelimit(g) <= 2 * LUA_GC_ASSIST_BYTES)
     return;
-  p->recycling = 1;
+  p->sweep_mode = LUA_PACE_GROSS;
   if (p->goal > p->start && p->goal - p->start < LUA_GC_ASSIST_BYTES &&
-      p->work < p->previous && p->previous - p->work > p->work)
+      p->work < p->previous && p->previous - p->work > p->work) {
+    p->sweep_mode = LUA_PACE_EARLY;
     __atomic_store_n(&p->sweep_slack, 2 * LUA_GC_ASSIST_BYTES, __ATOMIC_RELAXED);
+  }
 }
 
 void luaP_work (global_State *g, lu_mem work) {
@@ -258,7 +260,7 @@ static __attribute__((noinline)) lu_mem budget (lua_State *L, lu_mem requested, 
   ** can recycle those pages. Count returns toward allocation progress so
   ** they cannot cancel the next assist. Pressure still uses net occupancy. */
   l_mem base = p->start;
-  if (sweeping && p->recycling) {
+  if (sweeping && p->sweep_mode != LUA_PACE_NET) {
     l_mem live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
     if (live < base) base = live;
   }

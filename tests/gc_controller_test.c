@@ -188,6 +188,30 @@ static void minor_assists(lua_State *L, int custom) {
   __atomic_store_n(&g->GCused, p->hard, __ATOMIC_RELAXED);
   require(luaC_cyclepressure(L));
   __atomic_store_n(&g->GCused, used, __ATOMIC_RELAXED);
+
+  /* At the default multiplier half a batch pays one work quota.
+   * Exercise the host's actual publication boundary under the stop.
+   * A custom allocator has no extra reserve for early assists. */
+  require(!luaC_sweeping(L) && !luaM_hasdebt(L));
+  lu_mem trace = L->trace_debt, assist = L->assist_debt;
+  uint64_t epoch = L->assist_epoch;
+  L->trace_debt = 0;
+  luaM_chargehostthread(L, quota / 2);
+  require(getgcbytes(g) == used && -luaM_shareddebt(L) == quota / 2);
+  L->withdrawn_debt = 0;
+  g->sweep_plan.active = 1;
+  luaM_chargehostthread(L, quota / 2 - 1);
+  require(!luaC_sweepdue(L) && getgcbytes(g) == used);
+  luaM_chargehostthread(L, 1);
+  require(luaC_sweepdue(L) == !custom);
+  require(getgcbytes(g) == used + (custom ? 0 : quota / 2));
+  luaM_flushdebt(L);
+  require(getgcbytes(g) == used + quota / 2 && L->trace_debt == (lu_mem)quota);
+  g->sweep_plan.active = 0;
+  g->GCused = used;
+  L->trace_debt = trace;
+  L->assist_debt = assist;
+  L->assist_epoch = epoch;
 }
 
 /* A native callback can accrue local charges after leaving a batch with

@@ -1861,6 +1861,9 @@ l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
 /* Host threads retain their ordinary GC list links. Only the backing
 ** allocation is pooled, including the first stack. A bounded request must
 ** already own a local block and may neither refill nor drain returns. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
+__attribute__((optimize("Os")))
+#endif
 LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
   size_t size = sizeof(LuaHostThread);
   unsigned pool = LUA_ALLOC_HOST_THREAD_POOL;
@@ -1876,7 +1879,7 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
   if (page == NULL) return NULL;
   block = luaM_localblock(page);
   if (block == NULL) return NULL;
-  luaM_chargebounded(L, size);
+  luaM_chargehostthread(L, size);
   return cast(LuaHostThread *, block + 1);
 }
 

@@ -1372,6 +1372,9 @@ scans have spent the cycle's quota, a sole young-sweep worker can split
 a page with more than three batches of slots. It normally takes half a
 page. For pages larger than six batches it takes a third if the pacer's
 extra sweep allowance is nonzero and fits below the hard heap limit.
+When the pacer predicts a late minor sweep, pages larger than six
+batches remain eligible for splitting even after local nursery scans.
+This includes full pages already scheduled for the next epoch by a birth.
 At the hard limit it finishes the page. Pages eligible for whole-page
 reclamation stay intact.
 
@@ -1473,7 +1476,11 @@ end of tracing, the pacer estimates the remaining work by subtracting
 this trace from the previous cycle's total. This second rule applies
 only if the estimate exceeds the trace cost, the allocator's reserve
 exceeds two quotas and the host has not shortened the minor interval.
-The heap targets stay fixed.
+During that sweep, bounded host coroutine creation publishes shared
+allocation debt at 32 KiB. At the default 200% step multiplier this
+corresponds to one 64 KiB assist quota. The next allocation can then
+pay for a batch before more children accumulate. The configured step
+multiplier still determines the work owed. The heap targets stay fixed.
 
 With either extension the pacer measures allocation since the snapshot
 by subtracting the snapshot's remaining live bytes from current heap

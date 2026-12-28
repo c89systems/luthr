@@ -550,7 +550,7 @@ void __wrap_luaM_releasepage(lua_State *L, LuaAllocPage *page, l_mem bytes) {
 
 /* Keep a root and a dead slot at each end of the page. A new allocation
  * between claims must survive even if pressure changes the range size. */
-static void young_page_ranges(int extra, int pressure) {
+static void young_page_ranges(int extra, int pressure, int early) {
   lua_State *L = luaL_newstate();
   LuaAllocBlock *dead[2] = {NULL, NULL};
   LuaAllocPage *page = NULL;
@@ -591,6 +591,12 @@ static void young_page_ranges(int extra, int pressure) {
   if (extra) {
     G(L)->pacer.sweep_slack = 2 * LUA_GC_ASSIST_BYTES;
     G(L)->pacer.hard = MAX_LMEM;
+  }
+  if (early) {
+    /* With little runway, local nursery scans need not prevent
+     * splitting a large page. Keep them charged for all claims. */
+    G(L)->pacer.sweep_mode = LUA_PACE_EARLY;
+    G(L)->pacer.nursery_scans = 1;
   }
   unsigned batches = 0;
   lu_mem start = 0;
@@ -1550,9 +1556,11 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strcmp(argv[1], "sweep_page_steps") == 0) {
-    young_page_ranges(0, 0);
-    young_page_ranges(1, 0);
-    young_page_ranges(1, 1);
+    young_page_ranges(0, 0, 0);
+    young_page_ranges(1, 0, 0);
+    young_page_ranges(1, 1, 0);
+    young_page_ranges(1, 0, 1);
+    young_page_ranges(1, 1, 1);
     sweep_page_steps();
     return 0;
   }
