@@ -1,5 +1,13 @@
 # Compatibility exceptions
 
+## Empty search strings in the C auxiliary library
+
+With an empty search string, Lua 5.5.1's `luaL_addgsub` and `luaL_gsub`
+can repeat the same match without advancing. Luthr matches once at each
+byte boundary, as Lua's `string.gsub` does. For example,
+`luaL_gsub(L, "ab", "", "-")` pushes `"-a-b-"`. Empty input has one
+boundary. The replacement is always literal.
+
 ## Compiler listing annotations
 
 The comments in `luthrc -l` can differ from Lua 5.5.1's `luac -l` output.

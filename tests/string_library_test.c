@@ -336,6 +336,23 @@ static void string_keys(lua_State *state) {
   require(owned->released == 1);
 }
 
+static int literal_substitution(lua_State *state) {
+  luaL_Buffer buffer;
+  const char *result = luaL_gsub(state, "ab", "", "%");
+  require(strcmp(result, "%a%b%") == 0);
+  require(strcmp(luaL_gsub(state, "", "", "!"), "!") == 0);
+  require(strcmp(luaL_gsub(state, "ab", "", ""), "ab") == 0);
+  require(strcmp(luaL_gsub(state, "aaaaa", "aa", "b"), "bba") == 0);
+  luaL_buffinit(state, &buffer);
+  luaL_addstring(&buffer, "pre");
+  luaL_addgsub(&buffer, "ab", "", "[]");
+  luaL_addstring(&buffer, "post");
+  luaL_pushresult(&buffer);
+  require(strcmp(lua_tostring(state, -1), "pre[]a[]b[]post") == 0);
+  require(lua_gettop(state) == 5);
+  return 0;
+}
+
 static void concat(lua_State *state) {
   const char expected[] = "pre\0-1203!";
   size_t len;
@@ -400,6 +417,10 @@ static void *run(void *context) {
   if (strstr(test->mode, "concat") != NULL)
     concat(state);
   else if (strstr(test->mode, "semantics") != NULL) {
+    lua_pushcfunction(state, literal_substitution);
+    test->alloc.limit = test->alloc.live + 65536;
+    require(lua_pcall(state, 0, 0, 0) == LUA_OK);
+    test->alloc.limit = 0;
     string_keys(state);
     lua_pushinteger(state, (lua_Integer)(2 * sizeof(long) + sizeof(size_t)));
     lua_setglobal(state, "native_pack_size");

@@ -162,11 +162,12 @@ LUALIB_API unsigned (luaL_makeseed) (lua_State *L);
 /** Evaluates the Lua length operation and requires an integer result. */
 LUALIB_API lua_Integer (luaL_len) (lua_State *L, int idx);
 
-/** Appends a string with every literal pattern occurrence replaced. */
+/** Appends a string with every literal pattern occurrence replaced.
+ * An empty pattern matches once at each byte boundary, including both ends. */
 LUALIB_API void (luaL_addgsub) (luaL_Buffer *b, const char *s,
                                      const char *p, const char *r);
-/** Pushes a string with every literal pattern occurrence replaced and
- * returns its bytes. */
+/** Pushes the result of the same literal substitution as luaL_addgsub
+ * and returns its bytes. */
 LUALIB_API const char *(luaL_gsub) (lua_State *L, const char *s,
                                     const char *p, const char *r);
 
