@@ -507,8 +507,7 @@ set_tests_properties(gc_table_scan_private_promotion_generational PROPERTIES
   LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 
 luthr_c99_test(gc_object_scan_test luthr_static)
-target_link_options(gc_object_scan_test PRIVATE -Wl,--wrap=luaC_objectchunk
-  -Wl,--wrap=luaA_tryscan -Wl,--undefined=luaC_objectchunk)
+target_link_options(gc_object_scan_test PRIVATE -Wl,--wrap=luaC_objectchunk)
 foreach(collector IN ITEMS incremental generational)
   foreach(kind IN ITEMS userdata userdata0 cclosure lclosure capture)
     foreach(sharing IN ITEMS private shared)
@@ -701,8 +700,7 @@ foreach(backend IN ITEMS raw facade)
   endforeach()
 endforeach()
 luthr_c99_test(execution_wait_test luthr_static)
-target_link_options(execution_wait_test PRIVATE -Wl,--wrap=pthread_cond_wait
-  -Wl,--wrap=pthread_cond_broadcast)
+target_link_options(execution_wait_test PRIVATE -Wl,--wrap=pthread_cond_broadcast)
 foreach(case IN ITEMS empty ordinary fallback managed mixed spurious early signal)
   add_test(NAME execution_wait_${case} COMMAND execution_wait_test ${case})
   set_tests_properties(execution_wait_${case}

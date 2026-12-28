@@ -14,10 +14,6 @@ struct fixture {
   pthread_cond_t changed;
   lua_State *main;
   lua_State *worker;
-  pthread_t collector;
-  pthread_t worker_carrier;
-  int collector_ready;
-  int collect_start;
   int collect_done;
   int active_phase;
   int entered;
@@ -83,7 +79,6 @@ static void *allocate(void *context, void *pointer, size_t old_size,
 
 static void worker_poll(lua_State *state, void *context) {
   struct fixture *fixture = context;
-  (void)state;
   check(pthread_mutex_lock(&fixture->mutex));
   if (!luaC_ingc(state) && ++fixture->ordinary_polls > 1) {
     fixture->application_progress = 1;
@@ -220,9 +215,6 @@ static int prepare(struct fixture *fixture, int generational) {
 
 static void *run_worker(void *context) {
   struct fixture *fixture = context;
-  check(pthread_mutex_lock(&fixture->mutex));
-  fixture->worker_carrier = pthread_self();
-  check(pthread_mutex_unlock(&fixture->mutex));
   fixture->worker_status =
       lua_resume(fixture->worker, NULL, 0, &fixture->worker_results);
   check(pthread_mutex_lock(&fixture->mutex));
@@ -235,13 +227,6 @@ static void *run_worker(void *context) {
 static void *run_collector(void *context) {
   struct fixture *fixture = context;
   int i;
-  check(pthread_mutex_lock(&fixture->mutex));
-  fixture->collector = pthread_self();
-  fixture->collector_ready = 1;
-  check(pthread_cond_broadcast(&fixture->changed));
-  while (!fixture->collect_start)
-    check(pthread_cond_wait(&fixture->changed, &fixture->mutex));
-  check(pthread_mutex_unlock(&fixture->mutex));
   for (i = 0; i < 4; ++i)
     if (lua_gc(fixture->main, LUA_GCCOLLECT) != 0)
       fixture->failed = 1;
@@ -294,12 +279,7 @@ int main(int argc, char **argv) {
   fixture.main = lua_newstate(allocate, &fixture, 0);
   if (fixture.main == NULL || prepare(&fixture, generational))
     return 1;
-  check(pthread_create(&collector, NULL, run_collector, &fixture));
-  check(pthread_mutex_lock(&fixture.mutex));
-  while (!fixture.collector_ready)
-    check(pthread_cond_wait(&fixture.changed, &fixture.mutex));
   fixture.active_phase = 1;
-  check(pthread_mutex_unlock(&fixture.mutex));
   check(pthread_create(&worker, NULL, run_worker, &fixture));
   check(pthread_mutex_lock(&fixture.mutex));
   while (!fixture.entered)
@@ -308,10 +288,7 @@ int main(int argc, char **argv) {
   /* Remove the last ordinary coroutine root after managed/native entry. The
    * runtime's temporary handoff/native pins must now keep its stack alive. */
   lua_settop(fixture.main, 0);
-  check(pthread_mutex_lock(&fixture.mutex));
-  fixture.collect_start = 1;
-  check(pthread_cond_broadcast(&fixture.changed));
-  check(pthread_mutex_unlock(&fixture.mutex));
+  check(pthread_create(&collector, NULL, run_collector, &fixture));
   if (!fixture.native_case) {
     world = &G(fixture.main)->world;
     check(pthread_mutex_lock(&world->mutex));

@@ -1,4 +1,3 @@
-#include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lfunc.h>
@@ -23,14 +22,14 @@ static struct {
   pthread_cond_t changed;
   lua_State *marker, *writer;
   GCObject *target;
-  int index, kind, armed, entered, release, written;
+  int index, kind, entered, release, written;
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
            .changed = PTHREAD_COND_INITIALIZER};
 static __thread int marking;
 
 static void hold(void) {
   require(pthread_mutex_lock(&probe.mutex) == 0);
-  if (probe.armed && !probe.entered) {
+  if (!probe.entered) {
     G(probe.marker)->gcstp = GCSTPUSR;
     G(probe.marker)->pacer.hard = MAX_LMEM;
     probe.entered = 1;
@@ -41,21 +40,13 @@ static void hold(void) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
 }
 
-unsigned __real_luaC_objectchunk(GCObject *, unsigned, unsigned, GCObject **)
-    __attribute__((weak));
+unsigned __real_luaC_objectchunk(GCObject *, unsigned, unsigned, GCObject **);
 unsigned __wrap_luaC_objectchunk(GCObject *object, unsigned first,
                                  unsigned count, GCObject **edges) {
   unsigned n = __real_luaC_objectchunk(object, first, count, edges);
   if (marking && object == probe.target)
     hold();
   return n;
-}
-int __real_luaA_tryscan(lua_State *, GCObject *);
-int __wrap_luaA_tryscan(lua_State *L, GCObject *object) {
-  int result = __real_luaA_tryscan(L, object);
-  if (result && L == probe.marker && object == probe.target)
-    hold();
-  return result;
 }
 static void *mark(void *unused) {
   unsigned i;
@@ -124,10 +115,11 @@ static int noop(lua_State *L) {
   (void)L;
   return 0;
 }
-static void closure(lua_State *L) {
-  require(luaL_loadstring(L, "local v={42}; return function() return v end") ==
+static void closure(lua_State *L, int value) {
+  require(luaL_loadstring(L, "local v={...}; return function() return v end") ==
           LUA_OK);
-  require(lua_pcall(L, 0, 1, 0) == LUA_OK);
+  lua_pushinteger(L, value);
+  require(lua_pcall(L, 1, 1, 0) == LUA_OK);
 }
 
 int main(int argc, char **argv) {
@@ -159,14 +151,14 @@ int main(int argc, char **argv) {
     lua_pushcclosure(L, noop, 1);
   } else {
     probe.kind = strncmp(argv[1], "lclosure", 8) == 0 ? 2 : 3;
-    closure(L);
+    closure(L, 41);
   }
   probe.target = gcvalue(s2v(L->stack.p + 3));
   if (probe.kind == 3)
     probe.target = obj2gco(gco2lcl(probe.target)->upvals[0]);
   if (probe.kind == 2) {
-    closure(L);
-    closure(L);
+    closure(L, 42);
+    closure(L, 43);
   }
   probe.writer = shared ? other : L;
   probe.index = shared ? 1 : 3;
@@ -186,7 +178,6 @@ int main(int argc, char **argv) {
   lua_unlock(L);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 10;
-  probe.armed = 1;
   require(pthread_create(&marker, NULL, mark, NULL) == 0);
   require(pthread_mutex_lock(&probe.mutex) == 0);
   while (!probe.entered)
@@ -203,6 +194,12 @@ int main(int argc, char **argv) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
   require(pthread_join(writer, NULL) == 0);
   require(pthread_join(marker, NULL) == 0);
+  if (probe.kind == 2) {
+    /* Leave the joined closure as the only root for the selected cell. */
+    require(lua_upvalueid(probe.writer, probe.index, 1) ==
+            lua_upvalueid(probe.writer, probe.index + 1, 1));
+    lua_pop(probe.writer, 2);
+  }
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCCOLLECT);
   if (probe.kind == 4) {

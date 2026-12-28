@@ -19,7 +19,7 @@ struct actor {
   struct fixture *fixture;
   LuaExecution execution;
   unsigned entries, leaves, wakes;
-  int kind, ready;
+  int kind, ready, waiting;
 };
 struct fixture {
   pthread_mutex_t mutex;
@@ -27,22 +27,12 @@ struct fixture {
   pthread_barrier_t early_enter, early_release;
   LuaWaiter *waiters;
   struct actor actors[2];
-  unsigned entered, finished, broadcasts;
+  unsigned finished, broadcasts;
   int released, early;
 };
 static struct fixture *active;
 
-int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
 int __real_pthread_cond_broadcast(pthread_cond_t *);
-int __wrap_pthread_cond_wait(pthread_cond_t *condition,
-                             pthread_mutex_t *mutex) {
-  if (condition == &active->changed) {
-    require(mutex == &active->mutex);
-    active->entered++;
-    require(pthread_cond_broadcast(&active->observed) == 0);
-  }
-  return __real_pthread_cond_wait(condition, mutex);
-}
 int __wrap_pthread_cond_broadcast(pthread_cond_t *condition) {
   if (condition == &active->changed)
     active->broadcasts++;
@@ -67,8 +57,6 @@ static void wait_scheduled(LuaExecution *execution, pthread_mutex_t *mutex,
   struct fixture *test = actor->fixture;
   require(mutex == &test->mutex && waiter->execution == execution &&
           waiter->link != NULL && execution->managed_depth == 0);
-  test->entered++;
-  require(pthread_cond_broadcast(&test->observed) == 0);
   if (test->early) {
     require(pthread_mutex_unlock(mutex) == 0);
     meet(&test->early_enter);
@@ -106,19 +94,35 @@ static void *worker(void *context) {
     }
   }
   require(pthread_mutex_lock(&test->mutex) == 0);
-  while (!test->released)
+  while (!test->released) {
+    actor->waiting = 1;
+    require(pthread_cond_broadcast(&test->observed) == 0);
     luaQ_wait(NULL, &test->mutex, &test->changed, &test->waiters);
+  }
   require(actor->kind != 2 || actor->execution.managed_depth == 1);
   test->finished++;
-  require(pthread_cond_broadcast(&test->observed) == 0);
   require(pthread_mutex_unlock(&test->mutex) == 0);
   luaE_setnativestackcontext(previous);
   return NULL;
 }
+/* The worker holds the predicate mutex until its waiter is linked. Repeated
+ * spurious returns by one worker cannot stand in for another's registration. */
+static void check_waiters(struct fixture *test, unsigned count) {
+  unsigned linked = 0;
+  for (unsigned n = 0; n < count; ++n) {
+    while (!test->actors[n].waiting)
+      require(pthread_cond_wait(&test->observed, &test->mutex) == 0);
+  }
+  for (LuaWaiter *waiter = test->waiters; waiter; waiter = waiter->next)
+    require(++linked <= count);
+  require(linked == count && test->finished == 0);
+  for (unsigned n = 0; n < count; ++n)
+    test->actors[n].waiting = 0;
+}
 int main(int argc, char **argv) {
   struct fixture *test = calloc(1, sizeof(*test));
   pthread_t threads[2];
-  unsigned count = 2, expected;
+  unsigned count = 2;
   require(test != NULL && argc == 2);
   active = test;
   require(pthread_mutex_init(&test->mutex, NULL) == 0);
@@ -151,21 +155,10 @@ int main(int argc, char **argv) {
     if (test->early)
       meet(&test->early_enter);
     require(pthread_mutex_lock(&test->mutex) == 0);
-    while (test->entered != count)
-      require(pthread_cond_wait(&test->observed, &test->mutex) == 0);
-    expected = 0;
-    for (LuaWaiter *waiter = test->waiters; waiter; waiter = waiter->next)
-      expected++;
-    require(expected == count && test->finished == 0);
+    check_waiters(test, count);
     if (strcmp(argv[1], "spurious") == 0) {
       require(pthread_cond_broadcast(&test->changed) == 0);
-      while (test->entered != 2 * count)
-        require(pthread_cond_wait(&test->observed, &test->mutex) == 0);
-      require(test->waiters != NULL && test->finished == 0);
-      expected = 0;
-      for (LuaWaiter *waiter = test->waiters; waiter; waiter = waiter->next)
-        require(++expected <= count);
-      require(expected == count);
+      check_waiters(test, count);
     }
     test->released = 1;
     if (strcmp(argv[1], "signal") == 0) {
