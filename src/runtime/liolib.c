@@ -1032,6 +1032,29 @@ static int f_read (lua_State *L) {
 }
 
 
+/* The iterator's root keeps the stream reachable even if a hook replaces
+** the upvalue. A managed iterator can acquire formats through that hook,
+** so it must enter native execution before borrowing the stream. */
+static int readiterformats (lua_State *L, Udata *owner, int n, int managed,
+                            NativeStackContext *context) {
+  LuaFileLease lease;
+  LuaCallScope call;
+  FILE *stream;
+  if (managed) {
+    luaQ_begincall(L, 0, &call);
+    luaQ_entercall(L, &call);
+  }
+  stream = borrowfile(L, owner, &lease, managed ? call.context : context);
+  if (stream != NULL) {
+    n = g_read(L, stream, 2, n < 0 ? 0 : n);
+    releasefile(&lease);
+  }
+  if (managed) luaQ_leavecall(L, &call);
+  if (stream == NULL) return luaL_error(L, "file is already closed");
+  return n;
+}
+
+
 /*
 ** Iteration function for 'lines'.
 */
@@ -1040,12 +1063,9 @@ static
 #endif
 int io_readline (lua_State *L) {
   LuaNativeRoot file;
-  LuaFileLease lease;
-  LuaCallScope call;
   LuaObjectScope scope;
   CClosure *closure;
   Udata *owner;
-  FILE *stream;
   lua_Integer count;
   int i, n, managed, toclose, shared;
   StkId top;
@@ -1101,44 +1121,27 @@ int io_readline (lua_State *L) {
     if (n == 1) luaR_poproot(L, &file);
     lua_unlock(L);
     if (n == 1) return 1;
-    goto eof;
   }
-  /* Keep the stream reachable while blocked, even if debug replaces the
-  ** closure's upvalue. 'g_read' takes the format count explicitly. */
-  lua_unlock(L);
-  if (managed) {
-    /* A debug hook can replace the format count on a managed iterator. */
-    luaQ_begincall(L, 0, &call);
-    luaQ_entercall(L, &call);
+  else {
+    lua_unlock(L);
+    n = readiterformats(L, owner, n, managed, context);
+    lua_assert(n > 0);  /* at least a nil */
+    if (lua_toboolean(L, -n)) return luaL_rootresult(L, &file, 1, n);
+    if (n > 1) return luaL_error(L, "%s", lua_tostring(L, -n + 1));
   }
-  stream = borrowfile(L, owner, &lease, managed ? call.context : context);
-  if (stream != NULL) {
-    n = g_read(L, stream, 2, n < 0 ? 0 : n);
-    releasefile(&lease);
-  }
-  if (managed) luaQ_leavecall(L, &call);
-  if (stream == NULL) return luaL_error(L, "file is already closed");
-  lua_assert(n > 0);  /* should return at least a nil */
-  if (lua_toboolean(L, -n))  /* read at least one value? */
-    return luaL_rootresult(L, &file, 1, n);
-  if (n > 1) {  /* error information instead of EOF */
-    return luaL_error(L, "%s", lua_tostring(L, -n + 1));
-  }
- eof:
   if (toclose) {  /* generator created file? */
     lua_settop(L, 0);  /* clear stack */
     luaL_pushrooted(L, &file);  /* close the stream that reached EOF */
   }
   luaL_rootresult(L, &file, 1, 0);
   if (toclose) {
+    LuaCallScope call;
     if (managed) {
-      LuaCallScope call;
       luaQ_begincall(L, 0, &call);
       luaQ_entercall(L, &call);
-      aux_close(L, 0);
-      luaQ_leavecall(L, &call);
     }
-    else aux_close(L, 0);
+    aux_close(L, 0);
+    if (managed) luaQ_leavecall(L, &call);
   }
   return 0;
 }
