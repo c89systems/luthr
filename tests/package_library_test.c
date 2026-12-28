@@ -171,12 +171,16 @@ static int name_alive(lua_State *state) {
   require(active->released == 0);
   return 0;
 }
-static void snapshot(struct fixture *test) {
+static void push_name(struct fixture *test, const char *prefix) {
   char *name = malloc(8195);
   require(name != NULL);
   memset(name, 'N', 8194);
+  memcpy(name, prefix, strlen(prefix));
   name[8194] = 0;
   lua_pushexternalstring(test->state, name, 8194, release_name, test);
+}
+static void snapshot(struct fixture *test) {
+  push_name(test, "");
   lua_setglobal(test->state, "original_name");
   lua_pushcfunction(test->state, name_alive);
   lua_setglobal(test->state, "name_alive");
@@ -208,6 +212,43 @@ static void snapshot(struct fixture *test) {
       "collectgarbage('collect'); collectgarbage('collect'); "
       "assert(finalized==5)");
   require(test->released == 1);
+  execute(test->state,
+          "local r=debug.getregistry(); local libs=r._CLIBS; r._CLIBS=nil; "
+          "setmetatable(r,{__index=function(_,k) assert(k=='_CLIBS'); "
+          "assert(debug.setlocal(2,1,nil) and debug.setlocal(2,2,nil)); "
+          "collectgarbage('collect'); collectgarbage('collect'); name_alive(); "
+          "setmetatable(r,nil); r._CLIBS=libs; return libs end})");
+  lua_getglobal(test->state, "package");
+  lua_getfield(test->state, -1, "loadlib");
+  test->released = 0;
+  push_name(test, "/luthr-absent/");
+  push_name(test, "luaopen_");
+  require(lua_pcall(test->state, 2, 3, 0) == LUA_OK);
+  require(lua_isnil(test->state, -3) && lua_isstring(test->state, -2) &&
+          strcmp(lua_tostring(test->state, -1), "open") == 0);
+  lua_pop(test->state, 4);
+  lua_gc(test->state, LUA_GCCOLLECT);
+  require(test->released == 2 && test->state->native_roots == NULL);
+  execute(test->state,
+          "package.path=nil; package.cpath=nil; "
+          "setmetatable(package,{__index=function(_,k) "
+          "assert(k=='path' or k=='cpath'); assert(debug.setlocal(2,1,nil)); "
+          "collectgarbage('collect'); collectgarbage('collect'); name_alive(); "
+          "return '/luthr-absent/?' end})");
+  for (int i = 2; i <= 4; ++i) {
+    lua_State *state = test->state;
+    lua_getglobal(state, "package");
+    lua_getfield(state, -1, "searchers");
+    lua_geti(state, -1, i);
+    test->released = 0;
+    push_name(test, "N.");
+    require(lua_pcall(state, 1, 1, 0) == LUA_OK);
+    require(strstr(lua_tostring(state, -1),
+                   i == 4 ? "/luthr-absent/N'" : "/luthr-absent/N/NN") != NULL);
+    lua_pop(state, 3);
+    lua_gc(state, LUA_GCCOLLECT);
+    require(test->released == 1 && state->native_roots == NULL);
+  }
 }
 static void native_enter(LuaExecution *execution, lua_State *state) {
   (void)state;

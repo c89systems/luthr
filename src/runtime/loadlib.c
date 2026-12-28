@@ -455,20 +455,29 @@ static int lookforfunc (lua_State *L, const char *path, const char *sym) {
 }
 
 
-static int ll_loadlib (lua_State *L) {
-  const char *path = luaL_checkstring(L, 1);
-  const char *init = luaL_checkstring(L, 2);
-  int stat = lookforfunc(L, path, init);
-  if (l_likely(stat == 0))  /* no errors? */
-    return 1;  /* return the loaded function */
-  else {  /* error; error message is on stack top */
-    luaL_pushfail(L);
-    lua_insert(L, -2);
-    lua_pushstring(L, (stat == ERRLIB) ?  LIB_FAIL : "init");
-    return 3;  /* return fail, error message, and where */
-  }
+/* Registry lookup can run Lua and replace the symbol's stack slot.
+** The caller retains the file name across all symbol lookups. */
+static int loadsymbol (lua_State *L, const char *path, int index) {
+  LuaNativeRoot symbol;
+  size_t len;
+  const char *name = luaL_rootstring(L, index, &symbol, &len);
+  int stat = lookforfunc(L, path, name);
+  return luaL_rootresult(L, &symbol, 1, stat);
 }
 
+
+static int ll_loadlib (lua_State *L) {
+  LuaNativeRoot file;
+  size_t len;
+  const char *path = luaL_rootstring(L, 1, &file, &len);
+  int stat = loadsymbol(L, path, 2);
+  if (l_likely(stat == 0))
+    return luaL_rootresult(L, &file, 1, 1);
+  luaL_pushfail(L);
+  lua_insert(L, -2);
+  lua_pushstring(L, (stat == ERRLIB) ? LIB_FAIL : "init");
+  return luaL_rootresult(L, &file, 1, 3);
+}
 
 
 /*
@@ -566,38 +575,6 @@ static int ll_searchpath (lua_State *L) {
 }
 
 
-static const char *findfile (lua_State *L, const char *name,
-                                           const char *pname,
-                                           const char *dirsep) {
-  const char *path;
-  lua_getfield(L, lua_upvalueindex(1), pname);
-  path = lua_tostring(L, -1);
-  if (l_unlikely(path == NULL))
-    luaL_error(L, "'package.%s' must be a string", pname);
-  return searchpath(L, name, path, ".", dirsep);
-}
-
-
-static int checkload (lua_State *L, int stat, const char *filename) {
-  if (l_likely(stat)) {  /* module loaded successfully? */
-    lua_pushstring(L, filename);  /* will be 2nd argument to module */
-    return 2;  /* return open function and file name */
-  }
-  else
-    return luaL_error(L, "error loading module '%s' from file '%s':\n\t%s",
-                          lua_tostring(L, 1), filename, lua_tostring(L, -1));
-}
-
-
-static int searcher_Lua (lua_State *L) {
-  const char *filename;
-  const char *name = luaL_checkstring(L, 1);
-  filename = findfile(L, name, "path", LUA_LSUBSEP);
-  if (filename == NULL) return 1;  /* module not found in this path */
-  return checkload(L, (luaL_loadfilex(L, filename, "bt") == LUA_OK), filename);
-}
-
-
 /*
 ** Try to find a load function for module 'modname' at file 'filename'.
 ** First, change '.' to '_' in 'modname'; then, if 'modname' has
@@ -607,51 +584,69 @@ static int searcher_Lua (lua_State *L) {
 ** look for a function named "luaopen_modname".
 */
 static int loadfunc (lua_State *L, const char *filename, const char *modname) {
-  const char *openfunc;
+  LuaNativeRoot normalized;
+  size_t len;
   const char *mark;
-  modname = luaL_gsub(L, modname, ".", LUA_OFSEP);
+  int stat;
+  luaL_gsub(L, modname, ".", LUA_OFSEP);
+  modname = luaL_rootstring(L, lua_gettop(L), &normalized, &len);
   mark = strchr(modname, *LUA_IGMARK);
   if (mark) {
-    int stat;
-    openfunc = lua_pushlstring(L, modname, ct_diff2sz(mark - modname));
-    openfunc = lua_pushfstring(L, LUA_POF"%s", openfunc);
-    stat = lookforfunc(L, filename, openfunc);
-    if (stat != ERRFUNC) return stat;
-    modname = mark + 1;  /* else go ahead and try old-style name */
+    const char *prefix = lua_pushlstring(L, modname, ct_diff2sz(mark - modname));
+    lua_pushfstring(L, LUA_POF"%s", prefix);
+    stat = loadsymbol(L, filename, lua_gettop(L));
+    if (stat != ERRFUNC) return luaL_rootresult(L, &normalized, 1, stat);
+    modname = mark + 1;  /* try old-style name */
   }
-  openfunc = lua_pushfstring(L, LUA_POF"%s", modname);
-  return lookforfunc(L, filename, openfunc);
+  lua_pushfstring(L, LUA_POF"%s", modname);
+  stat = loadsymbol(L, filename, lua_gettop(L));
+  return luaL_rootresult(L, &normalized, 1, stat);
 }
 
 
-static int searcher_C (lua_State *L) {
-  const char *name = luaL_checkstring(L, 1);
-  const char *filename = findfile(L, name, "cpath", LUA_CSUBSEP);
-  if (filename == NULL) return 1;  /* module not found in this path */
-  return checkload(L, (loadfunc(L, filename, name) == 0), filename);
-}
+typedef enum { SEARCH_LUA, SEARCH_C, SEARCH_CROOT } FileSearch;
 
-
-static int searcher_Croot (lua_State *L) {
-  const char *filename;
-  const char *name = luaL_checkstring(L, 1);
-  const char *p = strchr(name, '.');
+/* Both package path lookup and loading can call Lua. Keep the original
+** module name and selected file alive independently of visible slots. */
+static int searchfile (lua_State *L, FileSearch kind) {
+  LuaNativeRoot roots[2];
+  size_t len;
+  const char *name = luaL_rootstring(L, 1, &roots[0], &len);
+  const char *field = kind == SEARCH_LUA ? "path" : "cpath";
+  const char *sep = kind == SEARCH_LUA ? LUA_LSUBSEP : LUA_CSUBSEP;
+  const char *dot = kind == SEARCH_CROOT ? strchr(name, '.') : NULL;
+  const char *path, *filename, *stem = name;
   int stat;
-  if (p == NULL) return 0;  /* is root */
-  lua_pushlstring(L, name, ct_diff2sz(p - name));
-  filename = findfile(L, lua_tostring(L, -1), "cpath", LUA_CSUBSEP);
-  if (filename == NULL) return 1;  /* root not found */
-  if ((stat = loadfunc(L, filename, name)) != 0) {
-    if (stat != ERRFUNC)
-      return checkload(L, 0, filename);  /* real error */
-    else {  /* open function not found */
+  if (kind == SEARCH_CROOT && dot == NULL)
+    return luaL_rootresult(L, roots, 1, 0);
+  lua_getfield(L, lua_upvalueindex(1), field);
+  path = lua_tostring(L, -1);
+  if (l_unlikely(path == NULL))
+    return luaL_error(L, "'package.%s' must be a string", field);
+  if (dot != NULL) stem = lua_pushlstring(L, name, ct_diff2sz(dot - name));
+  if (searchpath(L, stem, path, ".", sep) == NULL)
+    return luaL_rootresult(L, roots, 1, 1);  /* file not found */
+  filename = luaL_rootstring(L, lua_gettop(L), &roots[1], &len);
+  if (kind == SEARCH_LUA)
+    stat = luaL_loadfilex(L, filename, "bt");
+  else {
+    stat = loadfunc(L, filename, name);
+    if (kind == SEARCH_CROOT && stat == ERRFUNC) {
       lua_pushfstring(L, "no module '%s' in file '%s'", name, filename);
-      return 1;
+      return luaL_rootresult(L, roots, 2, 1);
     }
   }
-  lua_pushstring(L, filename);  /* will be 2nd argument to module */
-  return 2;
+  if (l_unlikely(stat != 0))
+    return luaL_error(L, "error loading module '%s' from file '%s':\n\t%s",
+                      name, filename, lua_tostring(L, -1));
+  lua_pushstring(L, filename);  /* second argument to the module */
+  return luaL_rootresult(L, roots, 2, 2);
 }
+
+
+static int searcher_Lua (lua_State *L) { return searchfile(L, SEARCH_LUA); }
+static int searcher_C (lua_State *L) { return searchfile(L, SEARCH_C); }
+static int searcher_Croot (lua_State *L) { return searchfile(L, SEARCH_CROOT); }
 
 
 static TString *packagekey (lua_State *L, unsigned index) {
