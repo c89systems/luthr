@@ -143,6 +143,7 @@ static const struct runtime_case cases[] = {
     {"preload_lua_upvalues", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"preload_c_upvalues", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"preload_c_allocation", "", 0, LUTHR_LUA_RUNTIME_OK},
+    {"preload_lua_allocation", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"preload_builtin_metamethods", "", 0, LUTHR_LUA_RUNTIME_OK},
     {"reopen_resume_limit", "", 0, LUTHR_LUA_RUNTIME_ERR_LIMIT},
     {"reopen_wrap_limit", "", 0, LUTHR_LUA_RUNTIME_ERR_LIMIT},
@@ -152,6 +153,7 @@ static const struct runtime_case cases[] = {
 struct failure_allocator {
   int reject_growth;
   size_t reject_size;
+  size_t reject_min;
   size_t rejected_size;
 };
 
@@ -195,7 +197,7 @@ static int exercise_native_gc_hooks(void) {
 }
 
 static int reject_growth(struct failure_allocator *allocator, size_t size) {
-  if (!allocator->reject_growth ||
+  if (!allocator->reject_growth || size < allocator->reject_min ||
       (allocator->reject_size != 0 && allocator->reject_size != size))
     return 0;
   if (allocator->rejected_size == 0)
@@ -452,6 +454,8 @@ static luthr_lua_runtime_status exercise_preload(luthr_lua_runtime *runtime,
     return status;
   }
   if (registration_case) {
+    char name[] = "preload_c_contract";
+    unsigned char replacement[] = "return debug.getinfo(1,'S').source";
     status = luthr_lua_runtime_register_c_module(runtime, "preload_c_contract",
                                                  preload_c_module);
     if (status != LUTHR_LUA_RUNTIME_OK) {
@@ -460,21 +464,31 @@ static luthr_lua_runtime_status exercise_preload(luthr_lua_runtime *runtime,
     status = run_text(runtime, "assert(preload_calls==0); "
                                "assert(require('preload_contract').count==2); "
                                "assert(require('preload_c_contract')==true); "
+                               "old_lua=package.preload.preload_contract; "
+                               "old_c=package.preload.preload_c_contract; "
                                "assert(preload_calls==0)");
     if (status != LUTHR_LUA_RUNTIME_OK) {
       return status;
     }
-    source = "return {replacement=true}";
     status = luthr_lua_runtime_register_lua_module(
-        runtime, "preload_contract", (const unsigned char *)source,
-        strlen(source), "preload-contract-replacement");
+        runtime, name, replacement, sizeof(replacement) - 1, NULL);
     if (status != LUTHR_LUA_RUNTIME_OK) {
       return status;
     }
-    return run_text(runtime,
-                    "package.loaded.preload_contract=nil; "
-                    "assert(require('preload_contract').replacement); "
-                    "collectgarbage('collect'); assert(preload_calls==0)");
+    name[0] = replacement[0] = 'X';
+    status = luthr_lua_runtime_register_c_module(runtime, "preload_contract",
+                                                 preload_c_module);
+    if (status != LUTHR_LUA_RUNTIME_OK) {
+      return status;
+    }
+    return run_text(
+        runtime, "package.loaded.preload_contract=nil; "
+                 "package.loaded.preload_c_contract=nil; "
+                 "collectgarbage('collect'); "
+                 "assert(require('preload_contract')==true); "
+                 "assert(require('preload_c_contract')=='preload_c_contract'); "
+                 "assert(old_c()==true and old_lua(1,2).count==2); "
+                 "assert(preload_calls==0)");
   }
   return run_text(
       runtime,
@@ -487,6 +501,75 @@ static luthr_lua_runtime_status exercise_preload(luthr_lua_runtime *runtime,
       "assert(direct.name=='direct' and direct.data==17); "
       "assert(direct.count==3); "
       "assert(package.preload.preload_contract().count==0)");
+}
+
+static luthr_lua_runtime_status
+register_replacement(luthr_lua_runtime *runtime, const unsigned char *source,
+                     size_t size) {
+  if (source != NULL)
+    return luthr_lua_runtime_register_lua_module(runtime, "retry", source, size,
+                                                 NULL);
+  return luthr_lua_runtime_register_c_module(runtime, "retry",
+                                             preload_c_module);
+}
+
+static luthr_lua_runtime_status
+exercise_preload_failure(luthr_lua_runtime *runtime,
+                         struct failure_allocator *allocator, int lua_module) {
+  static unsigned char chunk[937];
+  const unsigned char *source = lua_module ? chunk : NULL;
+  luthr_lua_runtime_status status;
+
+  memset(chunk, ' ', sizeof(chunk));
+  memcpy(chunk, "return true", sizeof("return true") - 1);
+  status = run_text(runtime, "package.preload.retry=function() return 42 end");
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return status;
+
+  /* Fail the source copy after allocating the Lua record and its name. */
+  allocator->reject_size = lua_module ? sizeof(chunk) : 0;
+  allocator->reject_growth = 1;
+  status = register_replacement(runtime, source, sizeof(chunk));
+  allocator->reject_growth = 0;
+  if (status != LUTHR_LUA_RUNTIME_ERR_ALLOC ||
+      (lua_module && allocator->rejected_size != sizeof(chunk)))
+    return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+
+  status =
+      run_text(runtime, "assert(package.preload.retry()==42); "
+                        "saved_preload=package.preload; package.preload=nil");
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return status;
+  status = register_replacement(runtime, source, sizeof(chunk));
+  if (status != LUTHR_LUA_RUNTIME_ERR_RUNTIME)
+    return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+
+  /* Fill a fresh hash so publishing the loader needs a large allocation.
+   * Let the record, key, closure and diagnostic allocations succeed. */
+  status = run_text(runtime, "local full={}; "
+                             "for i=1,4096 do full['k'..i]=i end; "
+                             "package.preload=full");
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return status;
+  allocator->reject_size = 0;
+  allocator->reject_min = 4096;
+  allocator->rejected_size = 0;
+  allocator->reject_growth = 1;
+  status = register_replacement(runtime, source, sizeof(chunk));
+  allocator->reject_growth = 0;
+  if (status != LUTHR_LUA_RUNTIME_ERR_ALLOC || allocator->rejected_size == 0)
+    return LUTHR_LUA_RUNTIME_ERR_RUNTIME;
+  status = run_text(runtime,
+                    "assert(package.preload.retry==nil); "
+                    "for i=1,4096 do assert(package.preload['k'..i]==i) end; "
+                    "package.preload=saved_preload; "
+                    "assert(package.preload.retry()==42)");
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return status;
+  status = register_replacement(runtime, source, sizeof(chunk));
+  if (status != LUTHR_LUA_RUNTIME_OK)
+    return status;
+  return run_text(runtime, "assert(require('retry')==true)");
 }
 
 static void count_trace(void *context,
@@ -507,6 +590,7 @@ static int exercise(const struct runtime_case *item, int observed) {
   struct failure_allocator allocator = {0};
   luthr_lua_runtime_allocator_config config;
   int conversion_case;
+  int preload_failure;
   unsigned trace_count;
 
   runtime = NULL;
@@ -532,7 +616,9 @@ static int exercise(const struct runtime_case *item, int observed) {
   config.alloc_fn = allocate;
   config.realloc_fn = resize;
   config.free_fn = release;
-  status = (conversion_case || strcmp(item->name, "preload_c_allocation") == 0)
+  preload_failure = strcmp(item->name, "preload_c_allocation") == 0 ||
+                    strcmp(item->name, "preload_lua_allocation") == 0;
+  status = (conversion_case || preload_failure)
                ? luthr_lua_runtime_new_with_allocator(&runtime, &config)
                : luthr_lua_runtime_new(&runtime);
   if (status != LUTHR_LUA_RUNTIME_OK) {
@@ -559,38 +645,9 @@ static int exercise(const struct runtime_case *item, int observed) {
               strcmp(item->name, "preload_c_upvalues") == 0)) {
     status = exercise_preload_upvalues(
         runtime, strcmp(item->name, "preload_c_upvalues") == 0);
-  } else if (status == LUTHR_LUA_RUNTIME_OK &&
-             strcmp(item->name, "preload_c_allocation") == 0) {
-    allocator.reject_growth = 1;
-    status = luthr_lua_runtime_register_c_module(runtime, "allocation_failed",
-                                                 preload_c_module);
-    allocator.reject_growth = 0;
-    if (status == LUTHR_LUA_RUNTIME_ERR_ALLOC) {
-      status = run_text(runtime,
-                        "assert(package.preload.allocation_failed==nil); "
-                        "saved_preload=package.preload; package.preload=nil");
-      if (status == LUTHR_LUA_RUNTIME_OK) {
-        status = luthr_lua_runtime_register_c_module(
-            runtime, "publication_failed", preload_c_module);
-        if (status == LUTHR_LUA_RUNTIME_ERR_RUNTIME) {
-          status = run_text(runtime,
-                            "package.preload=saved_preload; "
-                            "assert(package.preload.publication_failed==nil)");
-          if (status == LUTHR_LUA_RUNTIME_OK) {
-            status = luthr_lua_runtime_register_c_module(
-                runtime, "allocation_recovery", preload_c_module);
-            if (status == LUTHR_LUA_RUNTIME_OK) {
-              status = run_text(runtime,
-                                "assert(require('allocation_recovery')==true)");
-            }
-          }
-        } else {
-          status = LUTHR_LUA_RUNTIME_ERR_RUNTIME;
-        }
-      }
-    } else {
-      status = LUTHR_LUA_RUNTIME_ERR_RUNTIME;
-    }
+  } else if (status == LUTHR_LUA_RUNTIME_OK && preload_failure) {
+    status = exercise_preload_failure(
+        runtime, &allocator, strcmp(item->name, "preload_lua_allocation") == 0);
   } else if (status == LUTHR_LUA_RUNTIME_OK &&
              strcmp(item->name, "preload_builtin_metamethods") == 0) {
     status = exercise_builtin_preload(runtime);
