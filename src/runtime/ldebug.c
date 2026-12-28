@@ -281,15 +281,21 @@ static int nextline (const Proto *p, int currentline, int pc) {
 }
 
 
-static void collectvalidlines (lua_State *L, Closure *f) {
-  if (!LuaClosure(f)) {
+static void collectvalidlines (lua_State *L, const TValue *func) {
+  if (!isLfunction(func)) {
     setnilvalue2s(L->top.p);
     api_incr_top(L);
   }
   else {
-    const Proto *p = f->l.p;
+    LuaNativeRoot owner;
+    const Proto *p = clLvalue(func)->p;
     int currentline = p->linedefined;
-    Table *t = luaH_new(L, 0, 0);  /* new table to store active lines */
+    Table *t;
+    /* With ">L" the input slot has already been popped. Both allocation
+    ** and growth of the result table can trigger emergency collection. */
+    luaR_pushroot(L, &owner);
+    luaR_setroot(L, &owner, func);
+    t = luaH_new(L, 0, 0);
     sethvalue2s(L, L->top.p, t);  /* push it on stack */
     api_incr_top(L);
     if (p->lineinfo != NULL) {  /* proto with debug information? */
@@ -308,6 +314,7 @@ static void collectvalidlines (lua_State *L, Closure *f) {
         luaH_setint(L, t, currentline, &v);  /* table[line] = true */
       }
     }
+    luaR_poproot(L, &owner);
   }
 }
 
@@ -381,7 +388,7 @@ void luaG_info (lua_State *L, unsigned fields, lua_Debug *ar,
     api_incr_top(L);
   }
   if (fields & INFO_LINES)
-    collectvalidlines(L, f);
+    collectvalidlines(L, func);
 }
 
 

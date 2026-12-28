@@ -372,6 +372,43 @@ static void source_lines(lua_State *state) {
                  "verify(assert(load(string.dump(fn),'=roundtrip','b')))");
 }
 
+static void active_lines_retry(struct fixture *test) {
+  lua_State *state = test->state;
+  lua_Debug info;
+  unsigned failures = test->alloc.failures;
+  lua_gc(state, LUA_GCSTOP);
+  require(luaL_dostring(state,
+                        "return setmetatable({assert(load('local n=0\\n'.."
+                        "('n=n+1\\n'):rep(256)..'return n', '=active-lines'))},"
+                        "{__mode='v'})") == LUA_OK);
+  /* Leave enough garbage to satisfy a retry during line table growth. */
+  lua_newuserdatauv(state, 65536, 0);
+  lua_pop(state, 1);
+  require(lua_rawgeti(state, 1, 1) == LUA_TFUNCTION);
+  test->alloc.limit = test->alloc.live;
+  require(lua_getinfo(state, ">SL", &info));
+  test->alloc.limit = 0;
+  require(test->alloc.failures > failures && lua_gettop(state) == 2);
+  require(lua_rawgeti(state, 1, 1) == LUA_TFUNCTION);
+  lua_pop(state, 1);
+  require(strcmp(info.source, "=active-lines") == 0);
+  for (int line = 1; line <= 258; ++line) {
+    require(lua_rawgeti(state, 2, line) == LUA_TBOOLEAN);
+    require(lua_toboolean(state, -1));
+    lua_pop(state, 1);
+  }
+  /* The C API processes valid options even if another option is invalid. */
+  require(lua_rawgeti(state, 1, 1) == LUA_TFUNCTION);
+  require(!lua_getinfo(state, ">L?f", &info));
+  require(lua_gettop(state) == 4 && lua_isfunction(state, 3));
+  require(lua_rawgeti(state, 4, 258) == LUA_TBOOLEAN);
+  lua_settop(state, 2);
+  lua_gc(state, LUA_GCCOLLECT);
+  require(lua_rawgeti(state, 1, 1) == LUA_TNIL);
+  lua_settop(state, 0);
+  lua_gc(state, LUA_GCRESTART);
+}
+
 static void binary_string_references(lua_State *state) {
   execute(
       state,
@@ -466,6 +503,7 @@ static void *run(void *context) {
             "assert(base.load==before)");
     streamed_tokens(state);
     source_lines(state);
+    active_lines_retry(test);
     binary_string_references(state);
     changing_rounding(state);
   } else if (strstr(test->mode, "errors"))
