@@ -548,6 +548,56 @@ void __wrap_luaM_releasepage(lua_State *L, LuaAllocPage *page, l_mem bytes) {
   __real_luaM_releasepage(L, page, bytes);
 }
 
+/* A full page can mix userdata layouts and tables in one size class.
+ * The prefix must be charged exactly once, including when a live slot
+ * prevents releasing the page as a unit. */
+static void young_payload_pages(int mixed) {
+  lua_State *L = luaL_newstate();
+  require(L != NULL);
+  lua_gc(L, LUA_GCGEN);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+  lua_createtable(L, 1, 7);
+  LuaAllocPage *page = luaMP_page((const LuaAllocBlock *)lua_topointer(L, 1) - 1);
+  require(page && page->blockbytes > udatamemoffset(1) + 8);
+  watched_bin = page->pool;
+  size_t width = page->blockbytes;
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_gc(L, LUA_GCSTOP);
+  lua_lock(L);
+  luaM_flushdebt(L);
+  l_mem before = gettotalbytes(G(L));
+  lua_unlock(L);
+  for (int i = 0; i < 2048; ++i) {
+    if (mixed && i % 17 == 16)
+      lua_createtable(L, 1, 7);
+    else {
+      int values = i % 2;
+      size_t size = width - udatamemoffset(values) - values;
+      int *data = lua_newuserdatauv(L, size, values);
+      *data = i;
+      if (i == 513) {
+        lua_pushinteger(L, 47);
+        require(lua_setiuservalue(L, -2, 1));
+        continue;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  __atomic_store_n(&page_releases, 0, __ATOMIC_RELAXED);
+  lua_lock(L);
+  start_stopped_trace(L);
+  luaC_waittrace(L);
+  luaC_waitsweep(L);
+  luaM_flushdebt(L);
+  require(__atomic_load_n(&page_releases, __ATOMIC_RELAXED) != 0);
+  require(gettotalbytes(G(L)) == before + (l_mem)width - 1);
+  lua_unlock(L);
+  require(*(int *)lua_touserdata(L, 2) == 513);
+  require(lua_getiuservalue(L, 2, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 47);
+  lua_close(L);
+}
+
 /* Keep a root and a dead slot at each end of the page. A new allocation
  * between claims must survive even if pressure changes the range size. */
 static void young_page_ranges(int extra, int pressure, int early) {
@@ -1556,6 +1606,8 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strcmp(argv[1], "sweep_page_steps") == 0) {
+    young_payload_pages(0);
+    young_payload_pages(1);
     young_page_ranges(0, 0, 0);
     young_page_ranges(1, 0, 0);
     young_page_ranges(1, 1, 0);

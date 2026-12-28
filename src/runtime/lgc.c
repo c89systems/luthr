@@ -3060,17 +3060,20 @@ l_sinline size_t barepooledsize (Table *table, const Value *cell) {
 /* A full, unowned page of dead objects can be discarded in one operation.
 ** Validate every slot and backing buffer before releasing any of them.
 ** The young white test already excludes old objects using the same mark.
-** Any backing requiring the host allocator uses ordinary deferred sweep. */
+** Any backing requiring the host allocator uses ordinary deferred sweep.
+** Slots before 'first' contain only verified dead userdata. Their
+** payloads are inline, so both byte counts start at 'prefix'. */
 static __attribute__((noinline)) int release_dead_page (
-    lua_State *L, LuaSweepWork *work, uintptr_t birth) {
+    lua_State *L, LuaSweepWork *work, uintptr_t birth, unsigned first,
+    l_mem prefix) {
   global_State *g = G(L);
   LuaAllocPage *page = work->page;
   unsigned state = luaC_markstate(g);
-  l_mem bytes = 0, headers = 0;
+  l_mem bytes = prefix, headers = prefix;
   size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
   unsigned count = page->capacity;
   int bare = page->pool == LUA_ALLOC_TABLE_POOL;
-  for (unsigned slot = 0; slot < count; slot++) {
+  for (unsigned slot = first; slot < count; slot++) {
     LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) +
                                     LUA_ALLOC_PAGE_HEADER + slot * stride);
     uintptr_t header = luaMP_header(block);
@@ -3109,6 +3112,45 @@ static __attribute__((noinline)) int release_dead_page (
   work->freed = bytes;
   luaM_releasepage(L, page, headers);
   return 1;
+}
+
+/* Young userdata need only a header mark and an exact size. Walk that
+** prefix without the table and string dispatch. The sweep claim pins
+** the page and the mark state through validation of the remaining slots.
+** Keep this loop separate from hot allocation code on x86-64 Linux. */
+#if defined(__linux__) && defined(__x86_64__)
+__attribute__((section(".luthr_sweep")))
+#endif
+static __attribute__((noinline)) int tryreleasepage (lua_State *L,
+    LuaSweepWork *work, uintptr_t birth) {
+  LuaAllocPage *page = work->page;
+  unsigned state = luaC_markstate(G(L));
+  unsigned slot = 0;
+  l_mem bytes = 0;
+  if ((state & LUA_MARK_YOUNG) && page->pool != LUA_ALLOC_TABLE_POOL) {
+    /* A white young object has a clear high age bit and the opposite
+    ** minor stamp. Userdata never use the packed table mark. */
+    size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
+    unsigned mask = (AGEBITS & ~G_SURVIVAL_CLEAN) | bitmask(MINORBIT);
+    unsigned dead = ~state & bitmask(MINORBIT);
+    unsigned count = page->capacity;
+    for (; slot < count; slot++) {
+      LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) +
+                                      LUA_ALLOC_PAGE_HEADER + slot * stride);
+      uintptr_t header = luaMP_header(block);
+      GCObject *o = cast(GCObject *, block + 1);
+      if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
+        return 0;
+      if (o->tt != LUA_VUSERDATA) break;
+      lu_byte mark = __atomic_load_n(&o->marked, __ATOMIC_RELAXED);
+      lua_assert(mark != LUA_TASK_PAGE_MARK &&
+                 ((mark & mask) == dead) == luaC_unmarked(state, mark));
+      if ((mark & mask) != dead) return 0;
+      lua_assert(!tofinalize(o));
+      bytes += userdatasize(gco2u(o));
+    }
+  }
+  return release_dead_page(L, work, birth, slot, bytes);
 }
 
 typedef struct LuaSweepReturns {
@@ -3354,7 +3396,7 @@ static __attribute__((noinline)) void sweep_page_batch (
     ** publication, so both scans still check each block's birth flags. */
     if (work->full_page &&
         __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) <= g->sweep_plan.epoch &&
-        release_dead_page(L, work, birth)) {
+        tryreleasepage(L, work, birth)) {
       /* release_dead_page accounted for the whole page. */
     }
     else if (marks != NULL)

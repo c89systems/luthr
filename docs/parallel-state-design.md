@@ -1332,7 +1332,11 @@ it can check whether the entire page is dead and release it at once.
 Both paths check each block's birth flags even if the page epoch changes
 during publication. The whole-page check reads each object's mark once. In a
 young sweep, an old object keeps the page live even if its minor mark
-differs from the current stamp.
+differs from the current stamp. The worker checks leading userdata
+slots directly against the age and minor stamp, counting each payload
+and its user values at their actual size. The first other object
+resumes ordinary validation. No storage is released until the entire
+page passes.
 In a major sweep, a published slot with the current stamp and no birth
 flags counts as live. The worker can skip its outgoing references and
 leave its age unchanged. These survivors need no update to the page's
