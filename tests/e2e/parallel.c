@@ -1,29 +1,10 @@
 #define _GNU_SOURCE
-#include "../private/cpu_capacity.h"
-#include <errno.h>
-#include <inttypes.h>
-#include <lauxlib.h>
-#include <lualib.h>
+#include "workload.h"
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 #if defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 
-#define require(condition)                                                     \
-  do {                                                                         \
-    if (!(condition)) {                                                        \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
-
-struct memory {
-  uint64_t live, peak;
-};
 struct job {
   lua_State *state;
   lua_Integer checksum;
@@ -47,12 +28,6 @@ struct pool {
   lua_Integer expected;
 };
 
-static uint64_t now(clockid_t clock) {
-  struct timespec stamp;
-  require(clock_gettime(clock, &stamp) == 0);
-  return (uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec;
-}
-
 static uint64_t resident_peak(void) {
 #if defined(__APPLE__)
   struct rusage usage;
@@ -71,36 +46,6 @@ static uint64_t resident_peak(void) {
   fclose(file);
   return peak;
 #endif
-}
-
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct memory *memory = context;
-  void *result;
-  uint64_t live, peak;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    free(old);
-    (void)__atomic_fetch_sub(&memory->live, old_size, __ATOMIC_RELAXED);
-    return NULL;
-  }
-  result = realloc(old, size);
-  if (result == NULL)
-    return NULL;
-  if (size >= old_size)
-    live =
-        __atomic_fetch_add(&memory->live, size - old_size, __ATOMIC_RELAXED) +
-        size - old_size;
-  else
-    live =
-        __atomic_fetch_sub(&memory->live, old_size - size, __ATOMIC_RELAXED) -
-        (old_size - size);
-  peak = __atomic_load_n(&memory->peak, __ATOMIC_RELAXED);
-  while (peak < live &&
-         !__atomic_compare_exchange_n(&memory->peak, &peak, live, 0,
-                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-  }
-  return result;
 }
 
 static void lock(struct pool *pool) {
@@ -171,10 +116,9 @@ static void *run_worker(void *argument) {
       job->latency = finished - pool->released;
       lock(pool);
       if (status != LUA_OK || job->checksum != pool->expected) {
-        const char *error = status == LUA_OK ? "incorrect benchmark result"
-                                             : lua_tostring(job->state, -1);
         fprintf(stderr, "job %u: %s\n", id + 1,
-                error != NULL ? error : "non-string Lua error");
+                status == LUA_OK ? "incorrect benchmark result"
+                                 : error_text(job->state));
         pool->failed = 1;
       }
       pool->done++;
@@ -185,43 +129,11 @@ static void *run_worker(void *argument) {
   }
 }
 
-static int number(const char *text, unsigned minimum, unsigned maximum,
-                  unsigned *result) {
-  char *end;
-  unsigned long value;
-  errno = 0;
-  value = strtoul(text, &end, 10);
-  if (errno || end == text || *end || value < minimum || value > maximum)
-    return 0;
-  *result = (unsigned)value;
-  return 1;
-}
-
-static int call(lua_State *state, int index) {
-  lua_pushvalue(state, index);
-  if (lua_pcall(state, 0, 0, 0) == LUA_OK)
-    return 0;
-  fprintf(stderr, "benchmark control: %s\n", lua_tostring(state, -1));
-  lua_pop(state, 1);
-  return -1;
-}
-
-static int compare_u64(const void *a, const void *b) {
-  uint64_t first = *(const uint64_t *)a, second = *(const uint64_t *)b;
-  return (first > second) - (first < second);
-}
-
-static void capacity_json(const struct bench_capacity *capacity) {
-  printf("{\"affinity_cpus\":[");
-#if defined(__linux__)
-  unsigned count = 0;
-  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-    if (CPU_ISSET(cpu, &capacity->affinity))
-      printf("%s%d", count++ ? "," : "", cpu);
-#endif
-  printf("],\"affinity_count\":%u,\"quota_status\":\"%s\",", capacity->cpus,
-         bench_quota_name(capacity->status));
-  if (capacity->status == BENCH_QUOTA_UNKNOWN)
+static void capacity_json(const struct luthr_capacity *capacity) {
+  print_affinity(capacity);
+  printf(",\"affinity_count\":%u,\"quota_status\":\"%s\",", capacity->cpus,
+         luthr_quota_name(capacity->status));
+  if (capacity->status == LUTHR_QUOTA_UNKNOWN)
     printf("\"effective_cpu_milli\":null,");
   else
     printf("\"effective_cpu_milli\":%" PRIu64 ",", capacity->effective_milli);
@@ -230,7 +142,7 @@ static void capacity_json(const struct bench_capacity *capacity) {
 }
 
 int main(int argc, char **argv) {
-  struct bench_capacity capacity;
+  struct luthr_capacity capacity;
   struct memory memory = {0, 0};
   struct pool pool = {0};
   lua_State *state;
@@ -240,7 +152,7 @@ int main(int argc, char **argv) {
 #if defined(__linux__)
   int cpu = 0;
 #endif
-  if (bench_capacity_read(&capacity, "/proc/self/cgroup",
+  if (luthr_capacity_read(&capacity, "/proc/self/cgroup",
                           "/proc/self/mountinfo") != 0) {
     perror("benchmark CPU affinity");
     return 2;
@@ -271,25 +183,12 @@ int main(int argc, char **argv) {
   state = lua_newstate(allocate, &memory, 0);
   require(state != NULL);
   luaL_openlibs(state);
-  (void)lua_gc(state,
-               strcmp(argv[3], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
-  if (luaL_loadfile(state, argv[1]) != LUA_OK) {
-    fprintf(stderr, "benchmark source: %s\n", lua_tostring(state, -1));
+  pool.expected =
+      load_workload(state, argv[1], argv[2], argv[3], iterations, pool.count);
+  if (!pool.expected) {
     lua_close(state);
     return 1;
   }
-  lua_pushstring(state, argv[2]);
-  lua_pushinteger(state, iterations);
-  lua_pushinteger(state, pool.count);
-  if (lua_pcall(state, 3, 4, 0) != LUA_OK) {
-    fprintf(stderr, "benchmark setup: %s\n", lua_tostring(state, -1));
-    lua_close(state);
-    return 1;
-  }
-  require(lua_isfunction(state, 1) && lua_isfunction(state, 2) &&
-          lua_isfunction(state, 3) && lua_isinteger(state, 4));
-  pool.expected = lua_tointeger(state, 4);
-  require(pool.expected > 0 && lua_checkstack(state, (int)pool.count + 8));
   pool.jobs = calloc(pool.count, sizeof(*pool.jobs));
   pool.workers = calloc(pool.width, sizeof(*pool.workers));
   services = calloc(pool.count, sizeof(*services));
@@ -328,11 +227,7 @@ int main(int argc, char **argv) {
       break;
     }
     for (unsigned i = 0; i < pool.count; ++i) {
-      lua_State *child = pool.jobs[i].state;
-      require(lua_gettop(child) == 0);
-      lua_pushvalue(state, 1);
-      lua_xmove(state, child, 1);
-      lua_pushinteger(child, i + 1);
+      prepare_job(state, pool.jobs[i].state, i + 1);
       pool.jobs[i].checksum = 0;
     }
     (void)lua_gc(state, LUA_GCCOLLECT);
@@ -380,7 +275,7 @@ int main(int argc, char **argv) {
              latencies[pool.count - 1], live, peak, retained, resident_peak(),
              stacks, guards, pool.done, capacity.cpus, capacity.quota_us,
              capacity.period_us, capacity.effective_milli,
-             bench_quota_name(capacity.status));
+             luthr_quota_name(capacity.status));
   }
   lock(&pool);
   pool.stop = 1;

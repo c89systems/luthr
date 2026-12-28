@@ -1,14 +1,6 @@
 #define _GNU_SOURCE
-#include "../../src/cpu_capacity.h"
-#include <errno.h>
-#include <inttypes.h>
-#include <lauxlib.h>
+#include "workload.h"
 #include <limits.h>
-#include <lualib.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <sys/resource.h>
@@ -19,21 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #endif
-#ifdef LUTHR_BENCH_GC_PROBE
-#include "gc_probe.h"
-#endif
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
-
-struct memory {
-  uint64_t live, peak;
-};
 struct resident {
   uint64_t rss, hwm, threads, virtual_size;
 };
@@ -51,11 +29,6 @@ int luaopen_compat_fixture(lua_State *L);
 
 static unsigned delay_us;
 
-static uint64_t now(clockid_t clock) {
-  struct timespec stamp;
-  require(clock_gettime(clock, &stamp) == 0);
-  return (uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec;
-}
 static struct resident resident(void) {
   struct resident result = {0};
 #if defined(__APPLE__)
@@ -85,38 +58,7 @@ static struct resident resident(void) {
 #endif
   return result;
 }
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct memory *memory = context;
-  uint64_t live, peak;
-  void *result;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    free(old);
-    __atomic_fetch_sub(&memory->live, old_size, __ATOMIC_RELAXED);
-    return NULL;
-  }
-  result = realloc(old, size);
-  if (result == NULL)
-    return NULL;
-  if (size >= old_size)
-    live =
-        __atomic_fetch_add(&memory->live, size - old_size, __ATOMIC_RELAXED) +
-        size - old_size;
-  else
-    live =
-        __atomic_fetch_sub(&memory->live, old_size - size, __ATOMIC_RELAXED) -
-        (old_size - size);
-  peak = __atomic_load_n(&memory->peak, __ATOMIC_RELAXED);
-  while (peak < live &&
-         !__atomic_compare_exchange_n(&memory->peak, &peak, live, 0,
-                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-  }
-#ifdef LUTHR_BENCH_GC_PROBE
-  gc_probe_allocation(live);
-#endif
-  return result;
-}
+
 static int direct_callback(lua_State *L) {
   lua_call(L, 1, 1);
   return 1;
@@ -149,33 +91,7 @@ static int pause_native(lua_State *L) {
     require(errno == EINTR);
   return 0;
 }
-static int number(const char *text, unsigned minimum, unsigned maximum,
-                  unsigned *out) {
-  char *end;
-  unsigned long value;
-  errno = 0;
-  value = strtoul(text, &end, 10);
-  if (errno || end == text || *end || value < minimum || value > maximum)
-    return 0;
-  *out = (unsigned)value;
-  return 1;
-}
-static const char *error_text(lua_State *L) {
-  const char *message = lua_tostring(L, -1);
-  return message != NULL ? message : "non-string Lua error";
-}
-static int call(lua_State *L, int index) {
-  lua_pushvalue(L, index);
-  if (lua_pcall(L, 0, 0, 0) == LUA_OK)
-    return 0;
-  fprintf(stderr, "benchmark control: %s\n", error_text(L));
-  lua_pop(L, 1);
-  return 1;
-}
-static int compare(const void *a, const void *b) {
-  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return (x > y) - (x < y);
-}
+
 static void field(const char *name, uint64_t value) {
   printf(",\"%s\":%" PRIu64, name, value);
 }
@@ -358,14 +274,7 @@ int main(int argc, char **argv) {
   require(luthr_capacity_read(&cpus, "/proc/self/cgroup",
                               "/proc/self/mountinfo") == 0);
   if (argc == 2 && strcmp(argv[1], "--capacity") == 0) {
-    printf("{\"affinity_cpus\":[");
-#if defined(__linux__)
-    unsigned count = 0;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-      if (CPU_ISSET(cpu, &cpus.affinity))
-        printf("%s%d", count++ ? "," : "", cpu);
-#endif
-    printf("]");
+    print_affinity(&cpus);
     capacity(&cpus);
     puts("}");
     return 0;
@@ -437,24 +346,11 @@ int main(int argc, char **argv) {
   }
   lua_pushcfunction(L, pause_native);
   lua_setglobal(L, "benchmark_delay");
-  lua_gc(L, strcmp(argv[3], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
-  if (luaL_loadfile(L, argv[1]) != LUA_OK) {
-    fprintf(stderr, "benchmark source: %s\n", error_text(L));
+  expected = load_workload(L, argv[1], argv[2], argv[3], iterations, tasks);
+  if (!expected) {
     lua_close(L);
     return 1;
   }
-  lua_pushstring(L, argv[2]);
-  lua_pushinteger(L, iterations);
-  lua_pushinteger(L, tasks);
-  if (lua_pcall(L, 3, 4, 0) != LUA_OK) {
-    fprintf(stderr, "benchmark setup: %s\n", error_text(L));
-    lua_close(L);
-    return 1;
-  }
-  require(lua_isfunction(L, 1) && lua_isfunction(L, 2) &&
-          lua_isfunction(L, 3) && lua_isinteger(L, 4));
-  expected = lua_tointeger(L, 4);
-  require(expected > 0 && lua_checkstack(L, (int)tasks + 8));
   if (delay_us != 0) {
     require(luaL_loadstring(
                 L,
@@ -496,12 +392,8 @@ int main(int argc, char **argv) {
       failed = 1;
       break;
     }
-    for (unsigned i = 0; i < tasks; ++i) {
-      require(lua_gettop(jobs[i].state) == 0);
-      lua_pushvalue(L, 1);
-      lua_xmove(L, jobs[i].state, 1);
-      lua_pushinteger(jobs[i].state, i + 1);
-    }
+    for (unsigned i = 0; i < tasks; ++i)
+      prepare_job(L, jobs[i].state, i + 1);
     lua_gc(L, LUA_GCCOLLECT);
     if (default_allocator)
       live = heap_bytes(L);
@@ -636,7 +528,7 @@ int main(int argc, char **argv) {
     }
     validation_wall = now(CLOCK_MONOTONIC) - validation_wall;
     validation_cpu = now(CLOCK_PROCESS_CPUTIME_ID) - validation_cpu;
-    qsort(latencies, tasks, sizeof(*latencies), compare);
+    qsort(latencies, tasks, sizeof(*latencies), compare_u64);
     if (sample < warmups)
       continue;
     printf("{\"sample\":%u", sample - warmups + 1);
