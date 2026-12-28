@@ -1622,8 +1622,15 @@ single-result return to the same closure can resume directly at the
 caller's saved position.
 
 During prototype preparation the VM identifies eligible sites and
-records their original bytecode positions. A cold site has a warmup
-threshold of 64 hits. The hit count is approximate under contention.
+records their original bytecode positions. For numeric `for` loops the
+verifier checks register bounds, paired instructions and branch targets.
+A branch cannot enter an arithmetic fallback or bypass the producer of
+a variable argument list. The compiler uses the verified body’s reads,
+writes and calls to choose the dispatch instruction and backend plan.
+Unsupported loops keep their interpreter dispatch.
+
+A cold site has a warmup threshold of 64 hits. The hit count is
+approximate under contention.
 One execution claims compilation while others can continue interpreting.
 The compiler publishes the entry only after the code is ready to run.
 An unavailable site can continue with a portable executor or VM dispatch.

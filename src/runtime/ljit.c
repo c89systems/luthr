@@ -147,18 +147,6 @@ unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
 #undef RECORD_ENTRY
 
 
-static int bitop (OpCode op) {
-  return op == OP_BAND || op == OP_BOR || op == OP_BXOR;
-}
-
-static int arithmetic (OpCode op) {
-  return op == OP_ADDI || op == OP_SHRI ||
-         op == OP_ADD || op == OP_SUB || op == OP_MUL ||
-         op == OP_ADDK || op == OP_SUBK || op == OP_MULK ||
-         op == OP_MODK || op == OP_IDIVK || op == OP_IDIV || bitop(op) ||
-         op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
-}
-
 static int validconstant (const Proto *p, int index, int key) {
   return index < p->sizek && (!key || ttisshrstring(&p->k[index]));
 }
@@ -298,21 +286,319 @@ static int nativecallloopvalid (const Proto *p, int start, int end) {
 }
 #endif
 
+/* Only facts needed to select a plan survive the bytecode walk. The
+** per-instruction branch map belongs exclusively to verification. */
+typedef struct LoopBody {
+  int resultcall, receiver;
+  unsigned calls, assertions;
+  int fields, computes, stackonly, storage, extended, readonly;
+  int constructs, shifts, targets;
+} LoopBody;
+
+
+/* The fallback word belongs to its arithmetic operation. It is never a
+** valid branch target, even on a backend that emits the pair as one op. */
+static int looparithmetic (const Proto *p, Instruction ins, OpCode fallback,
+                           LoopBody *body) {
+  OpCode op = GET_OPCODE(ins);
+  if (!checkopm(ins, iABC) || GETARG_B(ins) >= p->maxstacksize) return 0;
+  switch (op) {
+    case OP_SHRI:
+      body->shifts = 1;
+      /* FALLTHROUGH */
+    case OP_ADDI:
+      if (fallback != OP_MMBINI) return 0;
+      break;
+    case OP_IDIV: case OP_BAND: case OP_BOR: case OP_BXOR:
+      body->extended = 1;
+      /* FALLTHROUGH */
+    case OP_ADD: case OP_SUB: case OP_MUL:
+      if (fallback != OP_MMBIN || GETARG_C(ins) >= p->maxstacksize) return 0;
+      break;
+    case OP_BANDK: case OP_BORK: case OP_BXORK:
+      body->extended = 1;
+      /* FALLTHROUGH */
+    case OP_ADDK: case OP_SUBK: case OP_MULK: case OP_IDIVK: case OP_MODK: {
+      int c = GETARG_C(ins);
+      const TValue *value;
+      if (fallback != OP_MMBINK || !validconstant(p, c, 0)) return 0;
+      value = &p->k[c];
+      if (!ttisnumber(value)) return 0;
+      if ((op == OP_IDIVK || op == OP_MODK) &&
+          (!ttisinteger(value) || ivalue(value) <= 0))
+        return 0;
+      break;
+    }
+    default: return 0;
+  }
+  body->computes = 1;
+  return 1;
+}
+
+
+#if !defined(HARDSTACKTESTS)
+static int loopcall (const Proto *p, int start, int end, int pc, int skipto,
+                     LoopBody *body) {
+  Instruction ins = p->code[pc];
+  int a = GETARG_A(ins), control = GETARG_A(p->code[end]);
+  /* A guarded assertion cannot park. Other calls must be on a
+  ** skippable edge and return to the interpreter before invocation. */
+  if (a <= control + 2 || a + GETARG_B(ins) > p->maxstacksize ||
+      a + GETARG_C(ins) > p->maxstacksize + 1 ||
+      GETARG_C(ins) > LUA_MINSTACK + 1)
+    return 0;
+  if (GETARG_B(ins) == 0) {
+    Instruction producer;
+    if (pc == start) return 0;
+    producer = p->code[pc - 1];
+    if (GET_OPCODE(producer) != OP_CALL || GETARG_C(producer) != 0 ||
+        GETARG_A(producer) <= a) return 0;
+  }
+  if (GETARG_C(ins) == 0 &&
+      (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
+       GETARG_B(p->code[pc + 1]) != 0)) return 0;
+  body->calls++;
+  if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1) {
+    Instruction load = lastwrite(p, start, pc, a);
+    if (assertsource(p, load)) body->assertions++;
+    else if (body->readonly && pc >= skipto) {
+      /* Follow one local alias into the code preceding FORPREP.
+      ** Keep this prediction specific to read-only scans. */
+      int from = start > LUA_READ_MAX_WORDS ? start - LUA_READ_MAX_WORDS : 0;
+      body->readonly = load && GET_OPCODE(load) == OP_MOVE &&
+                       GETARG_B(load) < control &&
+                       assertsource(p, lastwrite(p, from, start, GETARG_B(load)));
+    }
+  }
+  else if (pc >= skipto) body->readonly = 0;
+  if (GETARG_C(ins) != 1) body->resultcall = pc;
+  return 1;
+}
+#endif
+
+
+static int validloopbody (const Proto *p, int start, int end, LoopBody *body) {
+  int pc, skipto = -1, control = GETARG_A(p->code[end]);
+  enum { ENTRY = 1, TARGET = 2 };
+  /* A jump cannot enter a paired word or bypass a variable-arity
+  ** argument producer. Keep this check independent of machine word size. */
+  lu_byte flow[LUA_READ_MAX_WORDS] = {0};
+  for (pc = start; pc < end; pc++) {
+    Instruction ins = p->code[pc];
+    OpCode op = GET_OPCODE(ins);
+    int a = GETARG_A(ins);
+    unsigned dispatch = p->dispatch[pc].opcode;
+    flow[pc - start] |= ENTRY;
+    if (op >= NUM_OPCODES || (op != OP_JMP && a >= p->maxstacksize) ||
+        (dispatch >= NUM_OPCODES && dispatch <= LUA_DISPATCH_BEFORE_PAIRS) ||
+        (testAMode(op) && a >= control && a <= control + 2))
+      return 0;
+    switch (op) {
+      case OP_LOADI: case OP_LOADF: case OP_LOADTRUE: case OP_LOADFALSE:
+        break;
+      case OP_LFALSESKIP:
+        if (pc + 2 > end) return 0;
+        flow[pc + 2 - start] |= TARGET;
+        break;
+      case OP_LOADK:
+        if (!validconstant(p, GETARG_Bx(ins), 0)) return 0;
+        break;
+      case OP_CLOSURE: {
+        int child = GETARG_Bx(ins);
+        body->readonly = 0;
+        if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return 0;
+        break;
+      }
+      case OP_MOVE: case OP_UNM:
+        if (GETARG_B(ins) >= p->maxstacksize) return 0;
+        body->computes |= op == OP_UNM;
+        break;
+      case OP_GETUPVAL: case OP_GETTABUP:
+        body->storage |= op == OP_GETTABUP;
+        if (GETARG_B(ins) >= p->sizeupvalues ||
+            (op == OP_GETTABUP && !validconstant(p, GETARG_C(ins), 1)))
+          return 0;
+        break;
+      case OP_GETFIELD: case OP_GETI: case OP_GETTABLE:
+        body->fields |= op == OP_GETFIELD;
+        body->storage = 1;
+        body->stackonly &= op == OP_GETFIELD;
+        if (GETARG_B(ins) >= p->maxstacksize ||
+            (op == OP_GETFIELD && !validconstant(p, GETARG_C(ins), 1)) ||
+            (op == OP_GETTABLE && GETARG_C(ins) >= p->maxstacksize))
+          return 0;
+        break;
+      case OP_SELF: {
+        int object = GETARG_B(ins);
+        /* Guard a receiver already present at loop entry. Receivers built
+        ** inside the body should keep their paired interpreter dispatch. */
+        if (dispatch != OP_SELF || a <= control + 2 || a + 1 >= p->maxstacksize ||
+            object >= control || (body->receiver >= 0 && body->receiver != object) ||
+            !validconstant(p, GETARG_C(ins), 1))
+          return 0;
+        body->receiver = object;
+        body->fields = body->storage = 1;
+        break;
+      }
+      case OP_CALL:
+#if defined(HARDSTACKTESTS)
+        return 0;
+#else
+        if (!loopcall(p, start, end, pc, skipto, body)) return 0;
+        if (GETARG_B(ins) == 0) flow[pc - start] &= TARGET;
+        break;
+#endif
+      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
+        body->extended = 1;
+        /* FALLTHROUGH */
+      case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK:
+      case OP_TEST: case OP_TESTSET: case OP_JMP: {
+        int target;
+        body->extended |= op == OP_LT || op == OP_LE || op == OP_EQI;
+        if (op != OP_JMP) {
+          if (((op == OP_EQ || op == OP_TESTSET || op == OP_LT || op == OP_LE) &&
+               GETARG_B(ins) >= p->maxstacksize) ||
+              (op == OP_EQK && !validconstant(p, GETARG_B(ins), 0)) ||
+              ++pc >= end || GET_OPCODE(p->code[pc]) != OP_JMP) return 0;
+          flow[pc + 1 - start] |= TARGET;
+          ins = p->code[pc];
+        }
+        target = pc + 1 + GETARG_sJ(ins);
+        if (target <= pc || target > end) return 0;
+        if (target > skipto) skipto = target;
+        flow[target - start] |= TARGET;
+        break;
+      }
+      case OP_SETFIELD:
+      case OP_SETTABLE:
+        body->readonly = 0;
+        body->stackonly = 0;
+        if ((op == OP_SETFIELD ? !validconstant(p, GETARG_B(ins), 1)
+                               : GETARG_B(ins) >= p->maxstacksize) ||
+            (TESTARG_k(ins) ? !validconstant(p, GETARG_C(ins), 0)
+                           : GETARG_C(ins) >= p->maxstacksize))
+          return 0;
+        break;
+      case OP_NEWTABLE:
+        body->constructs = 1;
+        body->readonly = 0;
+        body->stackonly = 0;
+        if (dispatch != OP_NEWTABLE ||
+            pc + 1 >= end || GET_OPCODE(p->code[pc + 1]) != OP_EXTRAARG)
+          return 0;
+        pc++;
+        break;
+#if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
+      case OP_SETLIST:
+        body->readonly = 0;
+        body->stackonly = 0;
+        if (a <= control + 2 || GETARG_vB(ins) == 0 ||
+            a + GETARG_vB(ins) >= p->maxstacksize || GETARG_vC(ins) != 0 ||
+            TESTARG_k(ins)) return 0;
+        break;
+#endif
+      default:
+        if (pc + 1 >= end ||
+            !looparithmetic(p, ins, GET_OPCODE(p->code[pc + 1]), body))
+          return 0;
+        pc++;
+    }
+  }
+  flow[end - start] |= ENTRY;
+  for (pc = 0; pc <= end - start; pc++) {
+    if (flow[pc] == TARGET) return 0;
+    body->targets |= flow[pc] & TARGET;
+  }
+  return 1;
+}
+
+
+/* Reject unsupported forwarding shapes before committing a dispatch. */
+static int loopdispatch (const Proto *p, int start, const LoopBody *body) {
+  unsigned first = p->dispatch[start].opcode;
+  /* A forwarding loop only benefits from entering compiled code when its
+  ** callee is native. Guard the leading move before entering the loop and
+  ** preserve the ordinary paired dispatch when it holds a Lua function. */
+  if (first == LUA_PAIR_OP_MOVE_OP_CALL) {
+    /* With no arguments the leading move is paired with CALL itself. */
+    if (body->calls != 1 || body->targets || body->fields || body->computes ||
+        GETARG_A(p->code[start]) != GETARG_A(p->code[start + 1]) ||
+        GETARG_B(p->code[start + 1]) != 1) return -1;
+    return LUA_NATIVE_RESULT_LOOP;
+  }
+  if (body->resultcall >= 0 && body->calls == 1 && !body->fields && !body->computes) {
+    int callee = GETARG_A(p->code[body->resultcall]);
+    if (body->targets != 0 || first != LUA_PAIR_OP_MOVE_OP_MOVE ||
+        GETARG_A(p->code[start]) != callee) return -1;
+    for (int pc = start + 1; pc < body->resultcall; pc++)
+      if (GETARG_A(p->code[pc]) == callee) return -1;
+    return LUA_NATIVE_RESULT_LOOP;
+  }
+  return LUA_NATIVE_LOOP;
+}
+
+
+static int loopflags (const Proto *p, int start, int end, const LoopBody *body) {
+  int span = end - start + 1, control = GETARG_A(p->code[end]);
+  unsigned first = p->dispatch[start].opcode;
+  unsigned general = 0;
+  if ((body->fields || body->calls) && body->stackonly)
+    general = LUA_LOOP_BOUNDED | (body->storage ? 0 : LUA_LOOP_STACK_ONLY);
+  if (body->receiver >= 0)
+    general |= LUA_LOOP_METHOD |
+               (cast_uint(body->receiver) << LUA_LOOP_METHOD_SHIFT);
+  if (span == 4 && first == OP_NEWTABLE) {
+    Instruction create = p->code[start], store = p->code[start + 2];
+    if (GETARG_A(create) > control + 2 && GETARG_vB(create) == 0 &&
+        GETARG_vC(create) == 0 && !TESTARG_k(create) &&
+        GET_OPCODE(store) == OP_SETTABLE && !TESTARG_k(store) &&
+        GETARG_A(store) < control && GETARG_B(store) == control + 2 &&
+        GETARG_C(store) == GETARG_A(create))
+      return general | LUA_LOOP_FILL_TABLES;
+  }
+  else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
+    return general | LUA_LOOP_FILL_RECORDS;
+  int capture = body->calls == 1 && body->targets == 0 && body->receiver < 0 &&
+                GET_OPCODE(p->code[start]) == OP_MOVE &&
+                luaJ_captureloopvalid(p, p->code + start, span);
+#if LUA_PORTABLE_INTEGER_LOOPS
+  unsigned plan = capture ? LUA_LOOP_CAPTURE
+                          : luaJ_numericloopflags(p, p->code + start, span);
+#if defined(__arm__) && !defined(HARDMEMTESTS)
+  if (plan == 0 && first == OP_NEWTABLE &&
+      luaJ_literalloopvalid(p, p->code + start, span))
+    plan = LUA_LOOP_LITERAL;
+#endif
+#if LUA_PORTABLE_FIELD_LOOPS
+  if (plan == 0 && body->fields && luaJ_fieldloopvalid(p->code + start, span))
+    plan = LUA_LOOP_FIELDS;
+#endif
+#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
+  if ((plan == 0 || plan == LUA_LOOP_CAPTURE) && body->calls != 0 &&
+      body->targets == 0 && body->stackonly &&
+      nativecallloopvalid(p, start, end))
+    plan |= LUA_LOOP_BOUNDED | LUA_LOOP_NATIVE_CALLS |
+      (body->storage ? 0 : LUA_LOOP_STACK_ONLY);
+#endif
+  if (plan == 0 && !LUA_ARM_JIT) return -1;
+  /* Method receivers occupy the high byte used by portable plan flags. */
+  if (plan == 0 || (general & LUA_LOOP_METHOD)) return general;
+  if (plan == LUA_LOOP_FIELDS) plan |= general & LUA_LOOP_BOUNDED;
+  return plan;
+#else
+  return capture ? general | LUA_LOOP_CAPTURE : general;
+#endif
+}
+
+
 /* A straight-line body keeps its real Lua registers and exits at the next
 ** original instruction on a failed guard. A loop can run in a frame that
 ** has captures when none of its instructions access the captured slots. */
 static int loopentry (const Proto *p, int end, unsigned *flags,
                        unsigned *dispatch) {
   Instruction branch = p->code[end];
-  int span, start, pc, control, resultcall = -1, receiver = -1;
-  unsigned fields = 0, calls = 0, assertions = 0, computes = 0, stackonly = 1;
-  unsigned storage = 0, extended = 0, readonly = 1;
-  int constructs = 0, shifts = 0;
-  int skipto = -1;
-  unsigned loopdispatch = LUA_NATIVE_LOOP;
+  int span, start, control, opcode;
   unsigned first;
-  enum { ENTRY = 1, TARGET = 2 };
-  int targets = 0;
 #if NATIVE_CODE
   if (GET_OPCODE(branch) == OP_JMP && end + 1 < p->sizecode) {
     span = -GETARG_sJ(branch);
@@ -354,193 +640,16 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
       first != LUA_PAIR_OP_GETUPVAL_OP_SETTABLE &&
       first != LUA_RELOAD_FIELD && first != LUA_RELOAD_KEY)
     return -1;
-  /* A jump cannot enter a paired word or bypass a variable-arity
-  ** argument producer. Keep this check independent of machine word size. */
-  lu_byte flow[LUA_READ_MAX_WORDS] = {0};
-  for (pc = start; pc < end; pc++) {
-    Instruction ins = p->code[pc];
-    OpCode op = GET_OPCODE(ins);
-    int a = GETARG_A(ins);
-    unsigned dispatch = p->dispatch[pc].opcode;
-    flow[pc - start] |= ENTRY;
-    if (op >= NUM_OPCODES || (op != OP_JMP && a >= p->maxstacksize) ||
-        (dispatch >= NUM_OPCODES && dispatch <= LUA_DISPATCH_BEFORE_PAIRS) ||
-        (testAMode(op) && a >= control && a <= control + 2))
-      return -1;
-    switch (op) {
-      case OP_LOADI: case OP_LOADF: case OP_LOADTRUE: case OP_LOADFALSE:
-        break;
-      case OP_LFALSESKIP:
-        if (pc + 2 > end) return -1;
-        flow[pc + 2 - start] |= TARGET;
-        break;
-      case OP_LOADK:
-        if (!validconstant(p, GETARG_Bx(ins), 0)) return -1;
-        break;
-      case OP_CLOSURE: {
-        int child = GETARG_Bx(ins);
-        readonly = 0;
-        if (child >= p->sizep || p->p[child]->sizeupvalues != 0) return -1;
-        break;
-      }
-      case OP_MOVE: case OP_UNM:
-        if (GETARG_B(ins) >= p->maxstacksize) return -1;
-        computes |= op == OP_UNM;
-        break;
-      case OP_GETUPVAL: case OP_GETTABUP:
-        storage |= op == OP_GETTABUP;
-        if (GETARG_B(ins) >= p->sizeupvalues ||
-            (op == OP_GETTABUP && !validconstant(p, GETARG_C(ins), 1)))
-          return -1;
-        break;
-      case OP_GETFIELD: case OP_GETI: case OP_GETTABLE:
-        fields |= op == OP_GETFIELD;
-        storage = 1;
-        stackonly &= op == OP_GETFIELD;
-        if (GETARG_B(ins) >= p->maxstacksize ||
-            (op == OP_GETFIELD && !validconstant(p, GETARG_C(ins), 1)) ||
-            (op == OP_GETTABLE && GETARG_C(ins) >= p->maxstacksize))
-          return -1;
-        break;
-      case OP_SELF: {
-        int object = GETARG_B(ins);
-        /* Guard a receiver already present at loop entry. Receivers built
-        ** inside the body should keep their paired interpreter dispatch. */
-        if (dispatch != OP_SELF || a <= control + 2 || a + 1 >= p->maxstacksize ||
-            object >= control || (receiver >= 0 && receiver != object) ||
-            !validconstant(p, GETARG_C(ins), 1))
-          return -1;
-        receiver = object;
-        fields = storage = 1;
-        break;
-      }
-      case OP_CALL:
-#if defined(HARDSTACKTESTS)
-        return -1;
-#else
-        /* A guarded assertion cannot park. Other calls must be on a
-        ** skippable edge and return to the interpreter before invocation. */
-        if (a <= control + 2 || a + GETARG_B(ins) > p->maxstacksize ||
-            a + GETARG_C(ins) > p->maxstacksize + 1 ||
-            GETARG_C(ins) > LUA_MINSTACK + 1)
-          return -1;
-        if (GETARG_B(ins) == 0) {
-          Instruction producer;
-          if (pc == start) return -1;
-          producer = p->code[pc - 1];
-          if (GET_OPCODE(producer) != OP_CALL || GETARG_C(producer) != 0 ||
-              GETARG_A(producer) <= a) return -1;
-          flow[pc - start] &= TARGET;
-        }
-        if (GETARG_C(ins) == 0 &&
-            (pc + 1 == end || GET_OPCODE(p->code[pc + 1]) != OP_CALL ||
-             GETARG_B(p->code[pc + 1]) != 0)) return -1;
-        calls++;
-        if (GETARG_B(ins) == 2 && GETARG_C(ins) == 1) {
-          Instruction load = lastwrite(p, start, pc, a);
-          if (assertsource(p, load)) assertions++;
-          else if (readonly && pc >= skipto) {
-            /* Follow one local alias into the code preceding FORPREP.
-            ** Keep this prediction specific to read-only scans. */
-            int from = start > LUA_READ_MAX_WORDS ? start - LUA_READ_MAX_WORDS : 0;
-            readonly = load && GET_OPCODE(load) == OP_MOVE &&
-                       GETARG_B(load) < control &&
-                       assertsource(p, lastwrite(p, from, start, GETARG_B(load)));
-          }
-        }
-        else if (pc >= skipto) readonly = 0;
-        if (GETARG_C(ins) != 1) resultcall = pc;
-        break;
-#endif
-      case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
-        extended = 1;
-        /* FALLTHROUGH */
-      case OP_LT: case OP_LE: case OP_EQ: case OP_EQI: case OP_EQK:
-      case OP_TEST: case OP_TESTSET: case OP_JMP: {
-        int target;
-        extended |= op == OP_LT || op == OP_LE || op == OP_EQI;
-        if (op != OP_JMP) {
-          if (((op == OP_EQ || op == OP_TESTSET || op == OP_LT || op == OP_LE) &&
-               GETARG_B(ins) >= p->maxstacksize) ||
-              (op == OP_EQK && !validconstant(p, GETARG_B(ins), 0)) ||
-              ++pc >= end || GET_OPCODE(p->code[pc]) != OP_JMP) return -1;
-          flow[pc + 1 - start] |= TARGET;
-          ins = p->code[pc];
-        }
-        target = pc + 1 + GETARG_sJ(ins);
-        if (target <= pc || target > end) return -1;
-        if (target > skipto) skipto = target;
-        flow[target - start] |= TARGET;
-        break;
-      }
-      case OP_SETFIELD:
-      case OP_SETTABLE:
-        readonly = 0;
-        stackonly = 0;
-        if ((op == OP_SETFIELD ? !validconstant(p, GETARG_B(ins), 1)
-                               : GETARG_B(ins) >= p->maxstacksize) ||
-            (TESTARG_k(ins) ? !validconstant(p, GETARG_C(ins), 0)
-                           : GETARG_C(ins) >= p->maxstacksize))
-          return -1;
-        break;
-      case OP_NEWTABLE:
-        constructs = 1;
-        readonly = 0;
-        stackonly = 0;
-        if (p->dispatch[pc].opcode != OP_NEWTABLE ||
-            pc + 1 >= end || GET_OPCODE(p->code[pc + 1]) != OP_EXTRAARG)
-          return -1;
-        pc++;
-        break;
-#if LUA_PORTABLE_INTEGER_LOOPS && defined(__arm__)
-      case OP_SETLIST:
-        readonly = 0;
-        stackonly = 0;
-        if (a <= control + 2 || GETARG_vB(ins) == 0 ||
-            a + GETARG_vB(ins) >= p->maxstacksize || GETARG_vC(ins) != 0 ||
-            TESTARG_k(ins)) return -1;
-        break;
-#endif
-      default: {
-        OpCode fallback;
-        int c;
-        if (!arithmetic(op) || GETARG_B(ins) >= p->maxstacksize || pc + 1 >= end)
-          return -1;
-        shifts |= op == OP_SHRI;
-        extended |= op == OP_IDIV || bitop(op) ||
-                    op == OP_BANDK || op == OP_BORK || op == OP_BXORK;
-        fallback = (op == OP_ADDI || op == OP_SHRI) ? OP_MMBINI :
-                   (op == OP_ADD || op == OP_SUB || op == OP_MUL ||
-                    op == OP_IDIV || bitop(op)) ? OP_MMBIN : OP_MMBINK;
-        if (GET_OPCODE(p->code[pc + 1]) != fallback) return -1;
-        c = GETARG_C(ins);
-        if (fallback == OP_MMBIN && c >= p->maxstacksize) return -1;
-        if (fallback == OP_MMBINK) {
-          const TValue *value;
-          if (!validconstant(p, c, 0)) return -1;
-          value = &p->k[c];
-          if (!ttisnumber(value)) return -1;
-          if ((op == OP_IDIVK || op == OP_MODK) &&
-              (!ttisinteger(value) || ivalue(value) <= 0))
-            return -1;
-        }
-        computes = 1;
-        pc++;  /* arithmetic reaches this instruction only on a side exit */
-      }
-    }
-  }
-  flow[end - start] |= ENTRY;
-  for (pc = 0; pc < span; pc++) {
-    if (flow[pc] == TARGET) return -1;
-    targets |= flow[pc] & TARGET;
-  }
-  if (extended || shifts) {
+  LoopBody body = { .resultcall = -1, .receiver = -1, .stackonly = 1,
+                    .readonly = 1 };
+  if (!validloopbody(p, start, end, &body)) return -1;
+  if (body.extended || body.shifts) {
     unsigned kind;
     /* Constructors need the ordinary parking loop. A read scan cannot
     ** allocate or resume after a store, and has no immediate shifts. */
-    if (readonly && !shifts && storage && receiver < 0)
+    if (body.readonly && !body.shifts && body.storage && body.receiver < 0)
       kind = LUA_LOOP_READ;
-    else if (NATIVE_CODE && constructs && !calls && receiver < 0 &&
+    else if (NATIVE_CODE && body.constructs && !body.calls && body.receiver < 0 &&
              span <= LUA_LOOP_MAX_WORDS)
       kind = 0;
     else return -1;
@@ -548,84 +657,17 @@ static int loopentry (const Proto *p, int end, unsigned *flags,
     if (dispatch != NULL) *dispatch = LUA_NATIVE_LOOP;
     return start;
   }
-  if (span > LUA_LOOP_MAX_WORDS || (calls != assertions && !stackonly)) return -1;
-  if (receiver >= 0 && !methodcalls(p, start, end)) return -1;
-  /* A forwarding loop only benefits from entering compiled code when its
-  ** callee is native. Guard the leading move before entering the loop and
-  ** preserve the ordinary paired dispatch when it holds a Lua function. */
-  if (first == LUA_PAIR_OP_MOVE_OP_CALL) {
-    /* With no arguments the leading move is paired with CALL itself. */
-    if (calls != 1 || targets || fields || computes ||
-        GETARG_A(p->code[start]) != GETARG_A(p->code[start + 1]) ||
-        GETARG_B(p->code[start + 1]) != 1) return -1;
-    loopdispatch = LUA_NATIVE_RESULT_LOOP;
-  }
-  else if (resultcall >= 0 && calls == 1 && !fields && !computes) {
-    int callee = GETARG_A(p->code[resultcall]);
-    if (targets != 0 || p->dispatch[start].opcode != LUA_PAIR_OP_MOVE_OP_MOVE ||
-        GETARG_A(p->code[start]) != callee) return -1;
-    for (pc = start + 1; pc < resultcall; pc++)
-      if (GETARG_A(p->code[pc]) == callee) return -1;
-    loopdispatch = LUA_NATIVE_RESULT_LOOP;
-  }
+  if (span > LUA_LOOP_MAX_WORDS ||
+      (body.calls != body.assertions && !body.stackonly)) return -1;
+  if (body.receiver >= 0 && !methodcalls(p, start, end)) return -1;
+  opcode = loopdispatch(p, start, &body);
+  if (opcode < 0) return -1;
   if (LUA_PORTABLE_INTEGER_LOOPS || flags != NULL) {
-    unsigned plan;
-    if (flags == NULL) flags = &plan;
-    *flags = 0;
-    if ((fields || calls) && stackonly)
-      *flags = LUA_LOOP_BOUNDED | (storage ? 0 : LUA_LOOP_STACK_ONLY);
-    if (receiver >= 0)
-      *flags |= LUA_LOOP_METHOD | (cast_uint(receiver) << LUA_LOOP_METHOD_SHIFT);
-    if (span == 4 && first == OP_NEWTABLE) {
-      Instruction create = p->code[start], store = p->code[start + 2];
-      if (GETARG_A(create) > control + 2 && GETARG_vB(create) == 0 &&
-          GETARG_vC(create) == 0 && !TESTARG_k(create) &&
-          GET_OPCODE(store) == OP_SETTABLE && !TESTARG_k(store) &&
-          GETARG_A(store) < control && GETARG_B(store) == control + 2 &&
-          GETARG_C(store) == GETARG_A(create))
-        *flags |= LUA_LOOP_FILL_TABLES;
-    }
-    else if (first == OP_NEWTABLE && luaJ_recordfill(p, p->code + start, span, NULL))
-      *flags |= LUA_LOOP_FILL_RECORDS;
-    int capture = calls == 1 && targets == 0 && receiver < 0 &&
-                  GET_OPCODE(p->code[start]) == OP_MOVE &&
-                  luaJ_captureloopvalid(p, p->code + start, span);
-    if (LUA_PORTABLE_INTEGER_LOOPS && !(*flags & (LUA_LOOP_FILL_TABLES | LUA_LOOP_FILL_RECORDS))) {
-#if LUA_PORTABLE_INTEGER_LOOPS
-      unsigned general = *flags;
-      *flags = capture ? LUA_LOOP_CAPTURE
-                       : luaJ_numericloopflags(p, p->code + start, span);
-#if defined(__arm__) && !defined(HARDMEMTESTS)
-      if (*flags == 0 && first == OP_NEWTABLE &&
-          luaJ_literalloopvalid(p, p->code + start, span))
-        *flags = LUA_LOOP_LITERAL;
-#endif
-#if LUA_PORTABLE_FIELD_LOOPS
-      if (*flags == 0 && fields && luaJ_fieldloopvalid(p->code + start, span))
-        *flags = LUA_LOOP_FIELDS;
-#endif
-#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
-      if ((*flags == 0 || *flags == LUA_LOOP_CAPTURE) && calls != 0 &&
-          targets == 0 && stackonly &&
-          nativecallloopvalid(p, start, end))
-        *flags |= LUA_LOOP_BOUNDED | LUA_LOOP_NATIVE_CALLS |
-          (storage ? 0 : LUA_LOOP_STACK_ONLY);
-#endif
-      if (*flags == 0) {
-        if (!LUA_ARM_JIT) return -1;
-        *flags = general;
-      }
-      else if (general & LUA_LOOP_METHOD)
-        *flags = general;  /* receiver occupies the high byte */
-      else if (*flags == LUA_LOOP_FIELDS)
-        *flags |= general & LUA_LOOP_BOUNDED;
-#else
-      return -1;
-#endif
-    }
-    else if (capture) *flags |= LUA_LOOP_CAPTURE;
+    int plan = loopflags(p, start, end, &body);
+    if (plan < 0) return -1;
+    if (flags != NULL) *flags = cast_uint(plan);
   }
-  if (dispatch != NULL) *dispatch = loopdispatch;
+  if (dispatch != NULL) *dispatch = cast_uint(opcode);
   return start;
 }
 
@@ -873,51 +915,56 @@ static uintptr_t portableloop (lua_State *L, Proto *p, LuaLoopSite *site) {
 }
 #endif
 
-void luaJ_lower (lua_State *L, Proto *p) {
-  int pc, count = 0;
-  unsigned flags = 0;
-  LuaLoopSite *sites;
-  /* An affine scalar plan already handles integer reentry in one step. */
-  if (p->scalar_scale != 0) return;
-  if (p->sizep == 0 && callentry(p, &flags)) {
-    if (luaJ_iscaptureadd(p)) flags |= LUA_CALL_CAPTURE_ADD;
+static void lowercall (lua_State *L, Proto *p, unsigned flags) {
+  LuaLoopSite *site;
+  if (luaJ_iscaptureadd(p)) flags |= LUA_CALL_CAPTURE_ADD;
 #if LUA_PORTABLE_CALLBACKS
-    uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
-    unsigned init_masks = flags == LUA_CALL_RECURSIVE ? 0 : callslotmasks(p, masks);
-    size_t bytes = sizeof(*sites) + init_masks * sizeof(*masks);
+  uint32_t masks[LUA_NATIVE_CALL_WORDS + 1] = {0};
+  unsigned init_masks = flags == LUA_CALL_RECURSIVE ? 0 : callslotmasks(p, masks);
+  size_t bytes = sizeof(*site) + init_masks * sizeof(*masks);
 #if LUA_PRIVATE_CALL_TRACE
-    LuaCallTrace trace = {0};
-    if (!(flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)) &&
-        luaJ_lowercalltrace(p, &trace)) {
-      flags |= LUA_CALL_PRIVATE_TRACE;
-      bytes += sizeof(trace);
-    }
+  LuaCallTrace trace = {0};
+  if (!(flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)) &&
+      luaJ_lowercalltrace(p, &trace)) {
+    flags |= LUA_CALL_PRIVATE_TRACE;
+    bytes += sizeof(trace);
+  }
 #endif
-    sites = luaM_tryalloc(L, bytes);
+  site = luaM_tryalloc(L, bytes);
 #else
-    sites = luaM_tryalloc(L, sizeof(*sites));
+  site = luaM_tryalloc(L, sizeof(*site));
 #endif
-    if (sites != NULL) {
-      *sites = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
+  if (site == NULL) return;
+  *site = (LuaLoopSite){ .words = cast_uint(p->sizecode), .flags = flags };
 #if LUA_PORTABLE_CALLBACKS
-      sites->init_masks = cast(unsigned short, init_masks);
-      if (init_masks != 0) memcpy(sites + 1, masks, init_masks * sizeof(*masks));
+  site->init_masks = cast(unsigned short, init_masks);
+  if (init_masks != 0) memcpy(site + 1, masks, init_masks * sizeof(*masks));
 #if LUA_PRIVATE_CALL_TRACE
-      if (flags & LUA_CALL_PRIVATE_TRACE)
-        memcpy(cast(void *, luaJ_calltraceplan(sites)), &trace, sizeof(trace));
+  if (flags & LUA_CALL_PRIVATE_TRACE)
+    memcpy(cast(void *, luaJ_calltraceplan(site)), &trace, sizeof(trace));
 #endif
 #endif
 #if !NATIVE_CODE
-      sites->entry = portablecallback(p, sites);
+  site->entry = portablecallback(p, site);
 #endif
-      if (flags == LUA_CALL_RECURSIVE) {
-        p->loops = sites;
-        p->sizeloops = 1;
-      }
-      else p->nativecall = sites;
-      if (NATIVE_CODE || (flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)))
-        p->dispatch[0].opcode = LUA_NATIVE_BODY;
-    }
+  if (flags == LUA_CALL_RECURSIVE) {
+    p->loops = site;
+    p->sizeloops = 1;
+  }
+  else p->nativecall = site;
+  if (NATIVE_CODE || (flags & (LUA_CALL_RECURSIVE | LUA_CALL_REPLAYABLE)))
+    p->dispatch[0].opcode = LUA_NATIVE_BODY;
+}
+
+
+void luaJ_lower (lua_State *L, Proto *p) {
+  int pc, count = 0;
+  unsigned callflags = 0;
+  LuaLoopSite *sites;
+  /* An affine scalar plan already handles integer reentry in one step. */
+  if (p->scalar_scale != 0) return;
+  if (p->sizep == 0 && callentry(p, &callflags)) {
+    lowercall(L, p, callflags);
     return;
   }
   for (pc = 0; pc < p->sizecode; pc++)
