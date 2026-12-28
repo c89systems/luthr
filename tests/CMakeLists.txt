@@ -480,7 +480,8 @@ target_link_options(gc_directory_test PRIVATE -Wl,--wrap=luaM_flushdebt -Wl,--wr
   -Wl,--wrap=luaA_beginlock -Wl,--wrap=luaSC_notifygc)
 foreach(case IN ITEMS forward remembered notice publish_incremental publish_generational
     string_cache_incremental string_cache_generational byte_strings_incremental
-    byte_strings_generational string_startup trim_incremental trim_generational)
+    byte_strings_generational string_startup trim_incremental trim_generational
+    storage_incremental storage_generational)
   add_test(NAME gc_directory_${case} COMMAND gc_directory_test ${case})
   set_tests_properties(gc_directory_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)

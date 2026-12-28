@@ -53,7 +53,6 @@ LUAI_FUNC void luaM_releasepage (lua_State *L, struct LuaAllocPage *page,
 /* Quiescent GC: record unreachable storage independently of physical freeing. */
 LUAI_FUNC void luaM_retire_ (lua_State *L, void *memory, size_t size);
 LUAI_FUNC void luaM_creditretired (lua_State *L, l_mem bytes);
-#define luaM_retirearray(L,b,n) luaM_retire_(L, (b), (n)*sizeof(*(b)))
 
 
 /*

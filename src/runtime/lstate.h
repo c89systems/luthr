@@ -28,17 +28,16 @@ typedef struct CallInfo CallInfo;
 /*
 ** Garbage-collected objects are discoverable until retirement:
 **
-** 'allgc': published non-table objects, including finalizable objects;
-** table allocation membership is recorded in allocator pages.
-** Each coroutine retains unpublished objects and a private table nursery.
+** 'allgc' links shared allocations through luaC_alloclink. Allocator pages
+** track tables and some userdata and long strings separately. Coroutines
+** also hold unpublished allocations and private nurseries.
 ** 'sweep_plan': the detached cohort, survivors, and retries of an active sweep;
 ** claimed batches remain owned until publication, with no safepoint between.
 **
 ** Independent indices use 'next' in CommonHeader:
 ** 'finobj': objects marked for finalization;
 ** 'tobefnz': objects ready to be finalized;
-** 'fixedgc': all objects that are not to be collected (currently
-** only small strings, such as reserved words).
+** 'fixedgc': strings retained until shutdown, including reserved words.
 **
 ** For the generational collector, some of these lists have marks for
 ** generations between sweep jobs. Each mark points to the first element for
@@ -49,7 +48,7 @@ typedef struct CallInfo CallInfo;
 ** 'old1' -> NULL: objects old enough to skip in a young sweep.
 **
 ** 'finobj' -> 'finobjsur': new objects marked for finalization;
-** 'finobjsur' -> 'finobjold1': survived   """";
+** 'finobjsur' -> 'finobjold1': objects that survived one collection;
 ** 'finobjold1' -> NULL: old objects, skipped by minor discovery.
 **
 ** Registration can put older objects at the head of the finalizer index.
@@ -58,30 +57,17 @@ typedef struct CallInfo CallInfo;
 */
 
 /*
-** Moreover, there is another set of lists that control gray objects.
-** These lists are linked by fields 'gclist'. (All objects that
-** can become gray have such a field. The field is not the same
-** in all objects, but it always has this name.)  Any gray object
-** must belong to one of these lists, and all objects in these lists
-** must be gray (with two exceptions explained below):
+** Shared trace lists use 'gclist' through luaC_graylink, including for
+** open and closed upvalues. Work can also reside in barrier shards, table
+** page queues, private batches or deferred work. Strings need no payload
+** scan and use 'next' for barrier publication.
 **
-** 'gray': regular gray objects, still waiting to be visited.
-** 'grayagain': objects that must be revisited at the atomic phase.
-**   That includes
-**   - black objects got in a write barrier;
-**   - all kinds of weak tables during propagation phase;
-**   - all threads.
+** 'gray': objects ready to scan;
+** 'grayagain': remembered owners and watched old threads for young traces,
+** plus weak tables awaiting a second visit after propagation;
 ** 'weak': tables with weak values to be cleared;
 ** 'ephemeron': ephemeron tables with white->white entries;
 ** 'allweak': tables with weak keys and/or weak values to be cleared.
-**
-** The exceptions to that "gray rule" are:
-** - TOUCHED2 objects in generational mode stay in a gray list (because
-** they must be visited again at the end of the cycle), but they are
-** marked black because assignments to them must activate barriers (to
-** move them back to TOUCHED1).
-** - Open upvalues are kept gray to avoid barriers, but they stay out
-** of gray lists. (They don't even have a 'gclist' field.)
 */
 
 
@@ -769,10 +755,10 @@ typedef struct global_State {
   lu_byte gcstopem;  /* stops emergency collections */
   lu_byte gcstp;  /* control whether GC is running */
   lu_byte gcemergency;  /* true if this is an emergency collection */
-  GCObject *allgc;  /* shared list of non-table allocations */
+  GCObject *allgc;  /* shared allocations outside the page indices */
   GCObject *finobj;  /* list of collectable objects with finalizers */
   GCObject *gray;  /* list of gray objects */
-  GCObject *grayagain;  /* list of objects to be traversed atomically */
+  GCObject *grayagain;  /* remembered owners, watched threads and revisits */
   GCObject *weak;  /* list of tables with weak values */
   GCObject *ephemeron;  /* list of ephemeron tables (weak keys) */
   GCObject *allweak;  /* list of all-weak tables */

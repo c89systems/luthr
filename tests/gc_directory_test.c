@@ -522,6 +522,40 @@ static void startup_strings(void) {
   }
 }
 
+static l_mem reported_bytes(lua_State *L) {
+  l_mem kb = lua_gc(L, LUA_GCCOUNT);
+  return kb * 1024 + lua_gc(L, LUA_GCCOUNTB);
+}
+
+static void collect_stack_storage(lua_State *L, int generational) {
+  lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
+  lua_gc(L, LUA_GCSTOP);
+  /* Use a nested coroutine so the child's private storage cannot be
+   * returned to the VM as a reusable host cache. Keep the string interned
+   * and initialize the shared userdata pools before measuring the child. */
+  lua_State *parent = lua_newthread(L);
+  lua_pushstring(parent, "private stack");
+  lua_newuserdatauv(parent, 800, 0);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  l_mem baseline = reported_bytes(L);
+  for (int i = 0; i < 2; ++i) {
+    lua_State *child = lua_newthread(parent);
+    require(lua_checkstack(child, 256));
+    lua_pushstring(child, "private stack");
+    lua_newuserdatauv(child, 800, 0);
+    lua_lock(child);
+    for (int j = 0; j < 3; ++j)
+      require(luaE_extendCI(child, 1) != NULL);
+    lua_unlock(child);
+    l_mem owned = (l_mem)luaE_threadsize(child) + (l_mem)sizeudata(0, 800);
+    require(reported_bytes(L) == baseline + owned);
+    lua_pop(parent, 1);
+    require(lua_gc(L, LUA_GCCOLLECT) == 0);
+    require(reported_bytes(L) == baseline);
+  }
+  lua_close(L);
+}
+
 static void trim_idle_stacks(lua_State *L, int generational) {
   lua_State *large, *moved, *frames, *packed;
   size_t first_block, frame_capacity;
@@ -753,6 +787,11 @@ int main(int argc, char **argv) {
     startup_strings();
     return 0;
   }
+  if (strncmp(argv[1], "storage_", 8) == 0) {
+    free(objects);
+    collect_stack_storage(L, strcmp(argv[1], "storage_generational") == 0);
+    return 0;
+  }
   if (strncmp(argv[1], "trim_", 5) == 0) {
     free(objects);
     trim_idle_stacks(L, strcmp(argv[1], "trim_generational") == 0);
@@ -796,17 +835,18 @@ int main(int argc, char **argv) {
   }
   for (i = 0; i < ACTORS; i++)
     require(pthread_create(&workers[i], NULL, publish, &producers[i]) == 0);
+  pthread_mutex_t *queues = back ? &G(L)->world.mutex : &G(L)->trace_mutex;
   /* More producers than shards guarantee collisions. Consume concurrently,
    * including empty-directory passes and producer publication/clear races. */
   while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) != ACTORS) {
-    require(pthread_mutex_lock(&G(L)->world.mutex) == 0);
+    require(pthread_mutex_lock(queues) == 0);
     luaC_drainbarriers(L);
-    require(pthread_mutex_unlock(&G(L)->world.mutex) == 0);
+    require(pthread_mutex_unlock(queues) == 0);
     sched_yield();
   }
   for (i = 0; i < ACTORS; i++)
     require(pthread_join(workers[i], NULL) == 0);
-  require(pthread_mutex_lock(&G(L)->world.mutex) == 0);
+  require(pthread_mutex_lock(queues) == 0);
   luaC_drainbarriers(L);
   require(G(L)->barrier_ready == 0);
   for (i = 0; i < LUA_BARRIER_SHARDS; i++)
@@ -814,7 +854,7 @@ int main(int argc, char **argv) {
             G(L)->barriers[i].back == NULL);
   for (i = 0; i < OBJECTS; i++)
     require(isgray(objects[i]));
-  require(pthread_mutex_unlock(&G(L)->world.mutex) == 0);
+  require(pthread_mutex_unlock(queues) == 0);
   lua_unlock(L);
   /* Retire every producer root before finishing collection. Published work
    * belongs to the VM, and its target graph must survive producer retirement.

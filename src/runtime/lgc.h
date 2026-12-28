@@ -156,18 +156,12 @@ LUAI_FUNC void luaC_entergc (lua_State *L, LuaGCFrame *frame);
 LUAI_FUNC void luaC_leavegc (lua_State *L, LuaGCFrame *frame);
 
 /*
-** Collectable objects may have one of three colors: white, which means
-** the object is not marked; gray, which means the object is marked, but
-** its references may be not marked; and black, which means that the
-** object and all its references are marked.  The main invariant of the
-** garbage collector, while marking objects, is that a black object can
-** never point to a white one. Moreover, any gray object must be in a
-** "gray list" (gray, grayagain, weak, allweak, ephemeron), or claimed
-** for a coroutine's collector publication queue, so that it
-** can be visited again before finishing the collection cycle. (Open
-** upvalues are an exception to this rule, as they are attached to
-** a corresponding thread.)  These lists have no meaning when the
-** invariant is not being enforced (e.g., sweep phase).
+** White is relative to the current mark stamps. Gray tests QUEUEDBIT,
+** which reserves the link even while an object is in a private batch or
+** waiting for a later young collection. Fixed strings keep that bit set.
+** Black means marked with the link released. During tracing, barriers
+** cover new strong edges from scanned objects to white objects. See
+** lstate.h for the shared queues and their roles.
 */
 
 
@@ -804,7 +798,8 @@ l_sinline void luaC_linkobjects (lua_State *L, GCObject *head, GCObject *tail,
 LUAI_FUNC void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail);
 LUAI_FUNC void luaC_publishshort (lua_State *L, GCObject *o);
 LUAI_FUNC void luaC_syncbarrier (lua_State *L, GCObject *o, GCObject *v);
-/* Collector-only: participants have finished all claimed publications. */
+/* Drain under trace_mutex during concurrent tracing, world.mutex during
+** shared sweep, or exclusive ownership. Producers may still publish. */
 LUAI_FUNC void luaC_drainbarriers (lua_State *L);
 LUAI_FUNC void luaC_publishbarrier (lua_State *, GCObject *, int back);
 LUAI_FUNC void luaC_publishleafmarks (lua_State *, lu_mem claims);

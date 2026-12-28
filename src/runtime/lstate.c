@@ -388,15 +388,20 @@ l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
 }
 
 
+static size_t stackbytes (lua_State *L) {
+  if (L->stack.p == NULL || luaE_inlinestack(L, L->stack.p)) return 0;
+  return cast_sizet(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
+}
+
+
 static void freestack (lua_State *owner, lua_State *L) {
+  size_t bytes = stackbytes(L);
   if (L->stack.p == NULL)
     return;  /* stack not completely built yet */
   L->ci = &L->base_ci;  /* free the entire 'ci' list */
   while (L->call_blocks != NULL) freecallblock(owner, L);
   lua_assert(L->call_bytes == 0);
-  /* free stack */
-  if (!luaE_inlinestack(L, L->stack.p))
-    luaM_freearray(owner, L->stack.p, cast_sizet(stacksize(L) + EXTRA_STACK));
+  if (bytes != 0) luaM_freemem(owner, L->stack.p, bytes);
 }
 
 
@@ -483,9 +488,8 @@ static size_t threadbytes (lua_State *L) {
 }
 
 lu_mem luaE_threadsize (lua_State *L) {
-  lu_mem sz = cast(lu_mem, threadbytes(L)) + L->call_bytes + luaC_taskrootbytes(L);
-  if (L->stack.p != NULL && !luaE_inlinestack(L, L->stack.p))
-    sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
+  lu_mem sz = cast(lu_mem, threadbytes(L)) + L->call_bytes + stackbytes(L)
+              + luaC_taskrootbytes(L);
   if (L->strcache != NULL) sz += luaE_cachesize(L->strcache);
   if (L->allocation != NULL) {
     sz += sizeof(*L->allocation);
@@ -882,24 +886,32 @@ LUA_API __attribute__((hot)) lua_State *lua_newthread (lua_State *L) {
 }
 
 
+/* Retirement and reclamation visit the same private allocations. The main
+** thread has an embedded allocation cache and is closed separately. */
+static void disposethreadextras (lua_State *L, lua_State *thread,
+                                 void (*dispose)(lua_State *, void *, size_t)) {
+  LuaAllocationCache *cache = thread->allocation;
+  size_t roots = luaC_taskrootbytes(thread);
+  lua_assert(thread != mainthread(G(L)));
+  if (thread->strcache != NULL)
+    dispose(L, thread->strcache, luaE_cachesize(thread->strcache));
+  if (cache != NULL) {
+    if (cache->userdata != NULL)
+      dispose(L, cache->userdata, sizeof(*cache->userdata));
+    dispose(L, cache, sizeof(*cache));
+  }
+  if (roots != 0) dispose(L, luaC_taskrootallocation(thread), roots);
+}
+
+
 void luaE_retirethread (lua_State *L, lua_State *thread) {
   LuaCallBlock *block;
+  size_t bytes = stackbytes(thread);
   lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
   for (block = thread->call_blocks; block != NULL; block = block->previous)
     luaM_retire_(L, block, callblockbytes(block->count));
-  if (thread->stack.p != NULL && !luaE_inlinestack(thread, thread->stack.p))
-    luaM_retirearray(L, thread->stack.p,
-                     cast_sizet(stacksize(thread) + EXTRA_STACK));
-  if (thread->strcache != NULL)
-    luaM_retire_(L, thread->strcache, luaE_cachesize(thread->strcache));
-  if (thread->allocation != NULL) {
-    if (thread->allocation->userdata != NULL)
-      luaM_retire_(L, thread->allocation->userdata,
-                   sizeof(*thread->allocation->userdata));
-    luaM_retire_(L, thread->allocation, sizeof(*thread->allocation));
-  }
-  if (luaC_taskrootbytes(thread) != 0)
-    luaM_retire_(L, luaC_taskrootallocation(thread), luaC_taskrootbytes(thread));
+  if (bytes != 0) luaM_retire_(L, thread->stack.p, bytes);
+  disposethreadextras(L, thread, luaM_retire_);
   luaM_retire_(L, fromstate(thread), threadbytes(thread));
 }
 
@@ -911,13 +923,7 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
   lua_assert(L1->openupval == NULL);
   luai_userstatefree(L, L1);
   freestack(L, L1);
-  freestrcache(L, L1->strcache);
-  if (L1->allocation != NULL) {
-    if (L1->allocation->userdata != NULL) luaM_free(L, L1->allocation->userdata);
-    luaM_free(L, L1->allocation);
-  }
-  if (luaC_taskrootbytes(L1) != 0)
-    luaM_free_(L, luaC_taskrootallocation(L1), luaC_taskrootbytes(L1));
+  disposethreadextras(L, L1, luaM_free_);
   {
     LuaPolicy *policy = L1->policy;
     L1->policy = NULL;
@@ -945,20 +951,17 @@ TStatus luaE_resetthread (lua_State *L, TStatus status) {
 
 LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   TStatus status;
-  int crossing;
+  TString *error = NULL;
   l_uint32 calls = luaX_parentcalls(from);
   lua_lock(L);
-  if (L->callback_active != 0) {
-    setsvalue2s(L, L->top.p++, L->callback_owner->close_error);
-    if (L->ci->top.p < L->top.p)
-      L->ci->top.p = L->top.p;
-    lua_unlock(L);
-    return LUA_ERRRUN;
-  }
-  crossing = L == from && !luaD_canselfclose(L);
-  if (__atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) != 0 ||
-      (L->close_active != 0 && L != from) || crossing) {
-    setsvalue2s(L, L->top.p++, G(L)->operation_error);
+  if (L->callback_active != 0)
+    error = L->callback_owner->close_error;
+  else if (__atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) != 0 ||
+           (L->close_active != 0 && L != from) ||
+           (L == from && !luaD_canselfclose(L)))
+    error = G(L)->operation_error;
+  if (error != NULL) {
+    setsvalue2s(L, L->top.p++, error);
     if (L->ci->top.p < L->top.p) L->ci->top.p = L->top.p;
     lua_unlock(L);
     return LUA_ERRRUN;
