@@ -461,9 +461,7 @@ l_sinline Value *localshortfield (Table *table, TString *name, LocalField *field
     return luaH_inlinerecordvalues(table) + index;
   }
   else {
-    Node *node;
-    lua_assert(luaH_hashdir(nodes) == NULL);
-    node = luaH_shortposition(nodes, name);
+    Node *node = luaH_ownedshortposition(nodes, name);
     if (!keyisshrstr(node) || keystrval(node) != name) return NULL;
     field->node_tag = &node->u.tt_;
     field->index = 0;

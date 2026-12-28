@@ -67,6 +67,19 @@ l_sinline Node *luaH_shortposition (Node *nodes, TString *key) {
   return nodes + lmod(key->hash, twoto(nodes->u.lsize));
 }
 
+l_sinline unsigned luaH_distributedpart (lua_Unsigned bits) {
+  return 1 + cast_uint(luaH_foldhashkey(bits) % LUA_HASH_SHARDS);
+}
+
+/* A private table can already have an integer directory. Resolve its
+** ordinary hash lane under ownership before probing a short name. */
+l_sinline Node *luaH_ownedshortposition (Node *image, TString *key) {
+  LuaHashDirectory *dir = luaH_hashdir(image);
+  if (dir != NULL)
+    image = luaH_part(dir, luaH_distributedpart(key->hash))->nodes;
+  return luaH_shortposition(image, key);
+}
+
 l_sinline const TValue *luaH_shortslot (Node *node, TString *key) {
   lua_assert(strisinterned(key));
   for (;;) {
@@ -121,9 +134,7 @@ l_sinline int luaH_trygetint (lua_State *L, Table *table, lua_Integer key,
 /* Raw lookup in a private table. The caller handles marking and misses. */
 l_sinline lu_byte luaH_localshort (Table *table, TString *key, TValue *result) {
   Node *nodes = table->node;
-  LuaRecordShape keys;
-  lua_assert(luaH_hashdir(nodes) == NULL);
-  keys = luaH_recordshape(nodes);
+  LuaRecordShape keys = luaH_recordshape(nodes);
   if (keys != 0) {
     unsigned index = luaH_recordindex(keys, key);
     return index < luaH_recordcount(keys)
@@ -131,7 +142,7 @@ l_sinline lu_byte luaH_localshort (Table *table, TString *key, TValue *result) {
                               luaH_recordtag(table->arraydata, index), result)
       : LUA_VABSTKEY;
   }
-  return luaH_hashvalue(luaH_shortslot(luaH_shortposition(nodes, key), key),
+  return luaH_hashvalue(luaH_shortslot(luaH_ownedshortposition(nodes, key), key),
                          result);
 }
 

@@ -193,6 +193,17 @@ static void check_prefilled_hash(lua_State *L, lua_Integer step) {
     ++count;
   }
   require(count == 4096);
+  /* The directory already exists before the table leaves its owner. */
+  require(luaL_loadstring(
+              L,
+              "local t=...; t.count=0; "
+              "for i=1,512 do t.count=t.count+1 end; "
+              "assert(t.count==512 and t.missing==nil); "
+              "t.__index={answer=42}; assert(setmetatable({},t).answer==42); "
+              "t.count=false; assert(t.count==false); "
+              "t.count=nil; t.__index=nil; assert(t.count==nil)") == LUA_OK);
+  lua_pushvalue(L, 1);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
   put(L, INT32_MIN, 12);
   put(L, 0, 89);
   reader = share_table(L, 1);

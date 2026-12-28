@@ -245,10 +245,6 @@ l_sinline void setnodehash (Node *base, Node *node, unsigned hash) {
   }
 }
 
-l_sinline unsigned distributedpart (lua_Unsigned bits) {
-  return 1 + cast_uint(luaH_foldhashkey(bits) % LUA_HASH_SHARDS);
-}
-
 l_sinline unsigned integerpart (lua_Integer integer) {
   unsigned index = arrayindex(integer);
   return index != 0
@@ -289,7 +285,7 @@ static unsigned hashpart (const LuaHashDirectory *dir, const TValue *key) {
       break;
     default: bits = point2uint(gcvalue(key)); break;
   }
-  return distributedpart(bits);
+  return luaH_distributedpart(bits);
 }
 
 l_sinline Node *keynodes (const Table *table, const TValue *key) {
@@ -579,14 +575,21 @@ static int separate (const Table *owner, const void *base) {
      base != luaH_firstarray(owner) - 1);
 }
 
-static void freepart (lua_State *L, void *part, size_t bytes, int private) {
-  if (private) luaM_freeprivate_(L, part, bytes);
-  else luaM_free_(L, part, bytes);
+typedef enum PartAction {
+  FREE_PART, FREE_PRIVATE_PART, RETIRE_PART
+} PartAction;
+
+static void disposepart (lua_State *L, void *part, size_t bytes, PartAction action) {
+  switch (action) {
+    case FREE_PART: luaM_free_(L, part, bytes); break;
+    case FREE_PRIVATE_PART: luaM_freeprivate_(L, part, bytes); break;
+    case RETIRE_PART: luaM_retire_(L, part, bytes); break;
+  }
 }
 
-static void freehash (lua_State *L, Table *t, Node *nodes, int private) {
+static void disposehash (lua_State *L, Table *t, Node *nodes, PartAction action) {
   if (luaH_nodesize(nodes) != 0 && separate(t, hashbase(nodes)))
-    freepart(L, hashbase(nodes), sizehash(nodes), private);
+    disposepart(L, hashbase(nodes), sizehash(nodes), action);
 }
 
 
@@ -1191,7 +1194,7 @@ static void rawresize (lua_State *L, Table *t, unsigned newasize,
   newt.asize = 0;
   if (l_unlikely(newarray == NULL && newasize > 0)) {  /* allocation failed? */
     if (retirement != NULL) luaM_free(L, retirement);
-    freehash(L, &newt, newt.node, 0);
+    disposehash(L, &newt, newt.node, FREE_PART);
     luaR_poproot(L, &image);
     luaM_error(L);  /* raise error (with array unchanged) */
   }
@@ -1264,16 +1267,16 @@ static size_t intbytes (const LuaIntHash *hash) {
     (sizeof(uint64_t) + ((hash->flags & LUA_INT_WIDE) ? sizeof(TValue) : 0));
 }
 
-static void freeinthash (lua_State *L, LuaIntHash *root, int private) {
+static void disposeinthash (lua_State *L, LuaIntHash *root, PartAction action) {
   if (root == NULL || root->size == 0) return;
   if (root->flags & LUA_INT_DIRECTORY) {
     unsigned i;
     for (i = 0; i < root->size; ++i) {
       LuaIntHash *page = luaH_intpageat(root, i);
-      if (page != NULL) freepart(L, page, intbytes(page), private);
+      if (page != NULL) disposepart(L, page, intbytes(page), action);
     }
   }
-  freepart(L, root, intbytes(root), private);
+  disposepart(L, root, intbytes(root), action);
 }
 
 /* Reference directories have no integer map. The main stack can reuse
@@ -1532,14 +1535,16 @@ static void planintkey (LuaIntPartitionPlan *plan, lua_Integer key,
 
 static Value *allocintegerblock (lua_State *L, unsigned size);
 
-static void discardarrayreserve (lua_State *L, LuaPartArray *array) {
-  unsigned i, count = luaH_partblockcount(array);
+static void disposearray (lua_State *L, const LuaPartArray *array, PartAction action) {
+  unsigned i, count;
+  if (array == NULL) return;
+  count = luaH_partblockcount(array);
   for (i = 0; i < count; ++i) {
     Value *block = array->blocks[i];
     unsigned size = luaH_arraycapacity(block);
-    if (block != NULL) luaM_freemem(L, block - size, luaH_partblockbytes(size));
+    if (block != NULL) disposepart(L, block - size, luaH_partblockbytes(size), action);
   }
-  if (array != NULL) luaM_freemem(L, array, partarraybytes(count));
+  disposepart(L, cast_voidp(array), partarraybytes(count), action);
 }
 
 static LuaPartArray *reservearraylane (lua_State *L, unsigned size) {
@@ -1687,7 +1692,7 @@ static int allocatepartition (lua_State *L, Table *table, LuaHashDirectory *dir,
     unsigned flags = plan->directoryslots != 0 ? plan->empty->flags : keys->wide;
     intpart = newinthash(L, slots, flags);
     if (intpart == NULL) {
-      freehash(L, table, part->nodes, 0);
+      disposehash(L, table, part->nodes, FREE_PART);
       return 0;
     }
     intpart->base = plan->layout & ~cast(lua_Unsigned, UINT32_MAX);
@@ -1700,8 +1705,8 @@ static int allocatepartition (lua_State *L, Table *table, LuaHashDirectory *dir,
   if (!references) dir->integers[i - 1] = intpart;
   if (initpartition(part, reserve / LUA_ARRAY_SHARDS, references,
                     references && i == 1 ? LUA_RIDX_LAST : 0)) return 1;
-  freehash(L, table, part->nodes, 0);
-  freeinthash(L, intpart, 0);
+  disposehash(L, table, part->nodes, FREE_PART);
+  disposeinthash(L, intpart, FREE_PART);
   return 0;
 }
 
@@ -1850,9 +1855,9 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
   while (i > 1) {
     LuaHashPart *part = luaH_part(directory, --i);
     LuaIntHash *ints = extra != NULL ? directory->integers[i - 1] : NULL;
-    freehash(L, table, part->nodes, 0);
-    freeinthash(L, ints, 0);
-    discardarrayreserve(L, part->array);
+    disposehash(L, table, part->nodes, FREE_PART);
+    disposeinthash(L, ints, FREE_PART);
+    disposearray(L, part->array, FREE_PART);
   }
   luaM_freemem(L, directory, directorybytes);
   luaM_free(L, retirement);
@@ -2584,69 +2589,35 @@ size_t luaH_pooledparts (Table *t) {
   return size;
 }
 
-void luaH_retire (lua_State *L, Table *t) {
+/* Retirement credits the same storage that physical destruction returns.
+** Keep the directory and its condition variables intact until destruction. */
+static void disposeparts (lua_State *L, Table *t, PartAction action) {
   unsigned i, parts = luaH_hashparts(t);
   LuaRecordStorage *backing = luaH_recordbacking(t->arraydata);
-  if (backing != NULL) luaM_retire_(L, backing, sizeof(*backing));
+  if (backing != NULL) disposepart(L, backing, sizeof(*backing), action);
   for (i = 0; i < parts; ++i) {
-    Node *nodes = luaH_hashnodes(t, i);
-    const LuaPartArray *array = i != 0 ? luaH_partarray(t, i) : NULL;
-    LuaIntHash *integers = luaH_partintegers(t, i);
-    if (luaH_nodesize(nodes) != 0 && separate(t, hashbase(nodes)))
-      luaM_retire_(L, hashbase(nodes), sizehash(nodes));
-    if (integers != NULL && integers->size != 0) {
-      if (integers->flags & LUA_INT_DIRECTORY) {
-        unsigned j;
-        for (j = 0; j < integers->size; ++j) {
-          LuaIntHash *page = luaH_intpageat(integers, j);
-          if (page != NULL) luaM_retire_(L, page, intbytes(page));
-        }
-      }
-      luaM_retire_(L, integers, intbytes(integers));
-    }
-    if (array != NULL) {
-      unsigned block, count = luaH_partblockcount(array);
-      for (block = 0; block < count; ++block) {
-        Value *slots = array->blocks[block];
-        unsigned size = luaH_arraycapacity(slots);
-        if (slots != NULL) luaM_retire_(L, slots - size, luaH_partblockbytes(size));
-      }
-      luaM_retire_(L, cast_voidp(array), partarraybytes(count));
-    }
-  }
-  if (parts > 1)
-    luaM_retire_(L, luaH_hashdir(t->node), hashdirbytes(luaH_isrefdir(t->node)));
-  if (t->asize != 0 && separate(t, luaH_array(t) - t->asize))
-    luaM_retire_(L, luaH_array(t) - t->asize, luaH_arraybytes(t->asize));
-  luaM_retire_(L, t, sizeof(*t) + luaH_inlinebytes(t));
-}
-
-void luaH_freeparts (lua_State *L, Table *t, int private) {
-  unsigned i, parts = luaH_hashparts(t);
-  LuaRecordStorage *backing = luaH_recordbacking(t->arraydata);
-  if (backing != NULL) freepart(L, backing, sizeof(*backing), private);
-  for (i = 0; i < parts; ++i) {
-    const LuaPartArray *array = i != 0 ? luaH_partarray(t, i) : NULL;
-    LuaIntHash *integers = luaH_partintegers(t, i);
-    freehash(L, t, luaH_hashnodes(t, i), private);
-    freeinthash(L, integers, private);
-    if (array != NULL) {
-      unsigned block, count = luaH_partblockcount(array);
-      for (block = 0; block < count; ++block) {
-        Value *slots = array->blocks[block];
-        unsigned size = luaH_arraycapacity(slots);
-        if (slots != NULL) freepart(L, slots - size, luaH_partblockbytes(size), private);
-      }
-      freepart(L, cast_voidp(array), partarraybytes(count), private);
+    disposehash(L, t, luaH_hashnodes(t, i), action);
+    if (i != 0) {
+      disposeinthash(L, luaH_partintegers(t, i), action);
+      disposearray(L, luaH_partarray(t, i), action);
     }
   }
   if (parts > 1) {
     LuaHashDirectory *directory = luaH_hashdir(t->node);
-    destroyparts(directory, parts - 1);
-    freepart(L, directory, hashdirbytes(luaH_isrefdir(t->node)), private);
+    if (action != RETIRE_PART) destroyparts(directory, parts - 1);
+    disposepart(L, directory, hashdirbytes(luaH_isrefdir(t->node)), action);
   }
   if (t->asize != 0 && separate(t, luaH_array(t) - t->asize))
-    freepart(L, luaH_array(t) - t->asize, luaH_arraybytes(t->asize), private);
+    disposepart(L, luaH_array(t) - t->asize, luaH_arraybytes(t->asize), action);
+}
+
+void luaH_retire (lua_State *L, Table *t) {
+  disposeparts(L, t, RETIRE_PART);
+  luaM_retire_(L, t, sizeof(*t) + luaH_inlinebytes(t));
+}
+
+void luaH_freeparts (lua_State *L, Table *t, int private) {
+  disposeparts(L, t, private ? FREE_PRIVATE_PART : FREE_PART);
 }
 
 void luaH_free (lua_State *L, Table *t) {
@@ -3060,11 +3031,7 @@ static lu_byte rawgetint (Table *t, lua_Integer key, TValue *res) {
 }
 
 static const TValue *gethashshortstr (Table *t, TString *key) {
-  Node *nodes = t->node;
-  LuaHashDirectory *directory = luaH_hashdir(nodes);
-  if (directory != NULL)
-    nodes = luaH_part(directory, distributedpart(key->hash))->nodes;
-  return luaH_shortslot(luaH_shortposition(nodes, key), key);
+  return luaH_shortslot(luaH_ownedshortposition(t->node, key), key);
 }
 
 lu_byte luaH_getshortowned (Table *t, TString *key, TValue *res) {
@@ -3400,7 +3367,7 @@ l_sinline int __attribute__((always_inline)) findhashslot (
   if (keys != 0) return writing || !ttisstring(key);
   if (directory != NULL) {
     unsigned index = scalar == LUA_VNUMINT ? intkeypart(directory, ivalue(key)) :
-      scalar == ctb(LUA_VSHRSTR) ? distributedpart(tsvalue(key)->hash) :
+      scalar == ctb(LUA_VSHRSTR) ? luaH_distributedpart(tsvalue(key)->hash) :
       hashpart(directory, key);
     LuaHashPart *part = luaH_part(directory, index);
     lua_assert(index != 0);
@@ -4626,7 +4593,7 @@ static unsigned referencelane (lua_State *L) {
     LuaScheduledTask *task = execution->context;
     return 1 + cast_uint(task->slot - task->scheduler->slots) % LUA_ARRAY_SHARDS;
   }
-  return distributedpart(cast(uintptr_t, L) >> 6);
+  return luaH_distributedpart(cast(uintptr_t, L) >> 6);
 }
 
 /* A reference transaction owns the same state under either admission.
@@ -6246,7 +6213,7 @@ static int __attribute__((noinline)) installarraytail (
     luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, luaH_arraybytes(LUA_ARRAY_STRIPE));
   destroyparts(directory, parts);
   while (parts != 0)
-    discardarrayreserve(L, luaH_part(directory, parts--)->array);
+    disposearray(L, luaH_part(directory, parts--)->array, FREE_PART);
   luaM_freemem(L, directory, bytes);
   if (failed) luaM_error(L);
   return 0;
@@ -6671,7 +6638,7 @@ l_sinline void saveregistrybinding (global_State *g, Table *table,
 l_sinline int __attribute__((always_inline)) readshortpartition (
     global_State *g, Table *table, LuaHashDirectory *directory, TString *key,
     TValue *result, lu_byte *tag, uint64_t layout, LuaRegistryBinding *field) {
-  LuaHashPart *part = luaH_part(directory, distributedpart(key->hash));
+  LuaHashPart *part = luaH_part(directory, luaH_distributedpart(key->hash));
   uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
   Node *nodes;
   if (revision & 1) return 0;
@@ -6797,7 +6764,7 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
   if (layout & 1) return 0;
   dir = luaH_hashdir(nodes);
   if (dir != NULL) {
-    part = luaH_part(dir, distributedpart(key->hash));
+    part = luaH_part(dir, luaH_distributedpart(key->hash));
     revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
     if (revision & 1) return 0;
     nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
@@ -6949,7 +6916,7 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
   part = NULL;
   revision = 0;
   if (directory != NULL) {
-    part = luaH_part(directory, distributedpart(hash));
+    part = luaH_part(directory, luaH_distributedpart(hash));
     revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
     if (revision & 1) goto miss;
     nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
@@ -7181,7 +7148,7 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   nodes = __atomic_load_n(&t->node, __ATOMIC_ACQUIRE);
   directory = luaH_hashdir(nodes);
   if (directory != NULL) {
-    part = luaH_part(directory, distributedpart(hash));
+    part = luaH_part(directory, luaH_distributedpart(hash));
     revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
     if (revision & 1) return 0;
     nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);

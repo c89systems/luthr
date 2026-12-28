@@ -161,6 +161,12 @@ static void *collect_other(void *argument) {
 }
 
 static const char garbage[] =
+    /* Retire a directory, integer pages with wide values, array blocks
+     * and ordinary hash nodes in the same collection. */
+    "local mixed={}; for i=1,512 do mixed[-i]=i end; "
+    "mixed[-7]={}; mixed.label=1; mixed.label=mixed.label+1; "
+    "assert(mixed.label==2 and mixed.missing==nil); "
+    "for i=1,512 do mixed[i]=i end; mixed[257]={}; "
     "for i=1,100 do "
     "local co=coroutine.create(function() local v={i}; "
     "coroutine.yield(function() return v end) end); "
