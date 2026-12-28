@@ -548,6 +548,76 @@ void __wrap_luaM_releasepage(lua_State *L, LuaAllocPage *page, l_mem bytes) {
   __real_luaM_releasepage(L, page, bytes);
 }
 
+/* Keep a root and a dead slot on each side of the sweep boundary.
+ * A new allocation between claims must survive in either range. */
+static void young_page_ranges(void) {
+  lua_State *L = luaL_newstate();
+  LuaAllocBlock *dead[2] = {NULL, NULL};
+  LuaAllocPage *page = NULL;
+  require(L != NULL);
+  lua_gc(L, LUA_GCGEN);
+  lua_gc(L, LUA_GCSTOP);
+  lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
+  int rooted[2] = {0, 0};
+  lua_pushnil(L);
+  lua_pushnil(L);
+  for (unsigned i = 0; i < 4096 && !(dead[0] && dead[1]); i++) {
+    int *value = lua_newuserdatauv(L, 32, 0);
+    LuaAllocBlock *block =
+        (LuaAllocBlock *)((char *)value - udatamemoffset(0)) - 1;
+    LuaAllocPage *current = luaMP_page(block);
+    require(current != NULL);
+    if (current->capacity > 3 * LUA_TRACE_BATCH) {
+      require(!page || page == current);
+      page = current;
+      unsigned slot = luaMP_slotindex(page, block);
+      int side = slot >= page->capacity / 2;
+      if (slot < page->capacity / 4 || slot >= 3 * page->capacity / 4) {
+        if (!rooted[side]) {
+          *value = 41 + side;
+          lua_copy(L, -1, 1 + side);
+          rooted[side] = 1;
+        } else
+          dead[side] = block;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  require(dead[0] && dead[1]);
+  lua_lock(L);
+  start_stopped_trace(L);
+  luaC_waittrace(L);
+  LuaSweepPlan *plan = &G(L)->sweep_plan;
+  unsigned batches = 0;
+  lu_mem start = 0;
+  while (plan->pending.objects.partial != page) {
+    require(luaC_sweeping(L) && plan->phase == SWEEP_OBJECTS &&
+            ++batches < 128);
+    start = plan->scanned;
+    luaC_sweepbatch(L, LUA_TRACE_BATCH, 0);
+  }
+  lu_mem before = plan->scanned;
+  require(before > start && page->state == LUA_PAGE_SWEEPING);
+  require(!(luaMP_header(dead[0]) & LUA_BLOCK_COLLECTABLE));
+  require(luaMP_header(dead[1]) & LUA_BLOCK_COLLECTABLE);
+  lua_unlock(L);
+  int *born = lua_newuserdatauv(L, 32, 0);
+  *born = 43;
+  GCObject *object = (GCObject *)((char *)born - udatamemoffset(0));
+  require(luaMP_page((LuaAllocBlock *)object - 1) == page);
+  lua_lock(L);
+  luaC_sweepbatch(L, LUA_TRACE_BATCH, 0);
+  require(plan->scanned > before && plan->scanned - start == page->bytes);
+  require(!(luaMP_header(dead[1]) & LUA_BLOCK_COLLECTABLE));
+  require(page->state == LUA_PAGE_OPEN && getage(object) == G_NEW);
+  luaC_waitsweep(L);
+  lua_unlock(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= 3; i++)
+    require(*(int *)lua_touserdata(L, i) == 40 + i);
+  lua_close(L);
+}
+
 /* A step may finish the page it claimed, even when that page is
  * larger than the requested work. It must not drain the entire pool. */
 static void sweep_page_steps(void) {
@@ -1446,6 +1516,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strcmp(argv[1], "sweep_page_steps") == 0) {
+    young_page_ranges();
     sweep_page_steps();
     return 0;
   }

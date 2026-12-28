@@ -635,7 +635,10 @@ typedef struct LuaSweepPlan {
   GCObject *page_retry;
   GCObject *threads;
   union {
-    GCObject *detached;  /* last allocation batch, released after page work */
+    struct {
+      GCObject *detached;  /* last allocation batch, released after page work */
+      struct LuaAllocPage *partial;  /* still pinned between young sweep claims */
+    } objects;
     GCObject *gray[4];  /* populated only after every thread batch returns */
   } pending;
   LuaTraceList watch;  /* remembered work for the next trace */

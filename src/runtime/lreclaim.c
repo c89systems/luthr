@@ -182,21 +182,38 @@ static int unencumbered (lua_State *thread) {
          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL;
 }
 
-/* The world mutex excludes new participant and reclaimer borrows.
-** A private allocation cache can still lend its owner's gate independently,
-** so leave those stacks and any outstanding reservations to normal retirement. */
 static int detachable (lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
-  lua_assert(thread->inline_stack);
-  return (__atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) & ~LUA_GATE_DORMANT) == 0 &&
-         __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE) == 0 &&
-         luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
+  return luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
          thread->allocation == NULL && !busythread(thread) &&
          unencumbered(thread) && luaE_inlinestack(thread, thread->stack.p) &&
          thread->policy == NULL && thread->call_blocks == NULL &&
          thread->strcache == NULL && luaC_taskrootbytes(thread) == 0 &&
          (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
          !gate->arguments[0] && !gate->arguments[1];
+}
+
+/* The world mutex excludes new participant and reclaimer borrows.
+** A private allocation cache can still lend its owner's gate independently,
+** so leave outstanding reservations to normal retirement. */
+static int detachhost (lua_State *L, lua_State *thread) {
+  LuaStackGate *gate = &thread->stack_gate;
+  LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE);
+  lua_assert(thread->inline_stack);
+  if ((word & ~LUA_GATE_DORMANT) ||
+      __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE)) return 0;
+  /* Only trywithdraw can put an inline host stack into dormancy.
+  ** It checked the storage and withdrew the directory entry before
+  ** releasing the gate. Reentry must clear dormancy to enroll again. */
+  if (word == LUA_GATE_DORMANT) {
+    lua_assert(thread->participation.previous == NULL &&
+               !thread->reclaim_pages && detachable(thread));
+    return 1;
+  }
+  if (!detachable(thread)) return 0;
+  luaW_unenrollidle(G(L), thread);
+  if (thread->reclaim_pages) L->reclaim_pages = 1;
+  return 1;
 }
 
 /* With no outstanding sweep claims, no upvalue worker can be between
@@ -227,11 +244,8 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
     if (detach && o->tt == LUA_VTHREAD && gco2th(o)->inline_stack &&
         (threads || luaC_unmarked(state, __atomic_load_n(&o->marked,
                                                           __ATOMIC_RELAXED))) &&
-        detachable(gco2th(o))) {
-      lua_State *thread = gco2th(o);
+        detachhost(L, gco2th(o))) {
       lua_assert(isdead(G(L), o));
-      luaW_unenrollidle(G(L), thread);
-      if (thread->reclaim_pages) L->reclaim_pages = 1;
       if (*detached != o) *detached = o;
       detached = link;
       /* An inline stack is much larger than an ordinary sweep record.

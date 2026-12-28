@@ -1162,6 +1162,23 @@ LUA_API const char *lua_pushexternalstring (lua_State *L,
 }
 
 
+static __attribute__((noinline)) const char *pushstringlocked (lua_State *L,
+                                                               const char *s) {
+  lua_lock(L);
+  if (s == NULL)
+    setnilvalue2s(L->top.p);
+  else {
+    TString *ts;
+    ts = luaS_new(L, s);
+    setsvalue2s(L, L->top.p, ts);
+    s = getstr(ts);  /* internal copy's address */
+  }
+  api_incr_top(L);
+  luaC_checkGC(L);
+  lua_unlock(L);
+  return s;
+}
+
 const char *luaA_pushstring (lua_State *L, const char *s) {
   /* One ticket covers the weak cache and a possible intern-table probe.
   ** Root a hit before releasing it, including a string revived in sweep. */
@@ -1176,19 +1193,7 @@ const char *luaA_pushstring (lua_State *L, const char *s) {
     luaX_leavesharedread(L);
     if (ts != NULL) return s;
   }
-  lua_lock(L);
-  if (s == NULL)
-    setnilvalue2s(L->top.p);
-  else {
-    TString *ts;
-    ts = luaS_new(L, s);
-    setsvalue2s(L, L->top.p, ts);
-    s = getstr(ts);  /* internal copy's address */
-  }
-  api_incr_top(L);
-  luaC_checkGC(L);
-  lua_unlock(L);
-  return s;
+  return pushstringlocked(L, s);
 }
 
 
@@ -1760,11 +1765,27 @@ LUA_API int lua_rawgetp (lua_State *L, int idx, const void *p) {
 }
 
 
+static __attribute__((noinline)) void createtablelocked (
+    lua_State *L, unsigned asize, unsigned hsize) {
+  Table *t;
+  lua_lock(L);
+  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
+  if (asize == 0 && hsize == 0 && !isLua(L->ci) &&
+      (L->host_cache || (L->task_owner != NULL && L->native_depth != 0 &&
+                         luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))))
+    t = luaH_newnative(L, 0);
+  else t = luaH_new(L, asize, hsize);
+  sethvalue2s(L, L->top.p, t);
+  api_incr_top(L);
+  luaC_checkGC(L);
+  lua_unlock(L);
+}
+
 LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   unsigned asize = narray > 0 ? cast_uint(narray) : 0;
   unsigned hsize = nrec > 0 ? cast_uint(nrec) : 0;
-  Table *t;
 #if !defined(HARDMEMTESTS)
+  Table *t;
   if (localheap(L, 0, 0)) {
     /* Host allocations handle pacing and enrollment in luaC_tryhostobject. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
@@ -1782,17 +1803,7 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
     luaX_leavebounded(L);
   }
 #endif
-  lua_lock(L);
-  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
-  if (asize == 0 && hsize == 0 && !isLua(L->ci) &&
-      (L->host_cache || (L->task_owner != NULL && L->native_depth != 0 &&
-                         luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))))
-    t = luaH_newnative(L, 0);
-  else t = luaH_new(L, asize, hsize);
-  sethvalue2s(L, L->top.p, t);
-  api_incr_top(L);
-  luaC_checkGC(L);
-  lua_unlock(L);
+  createtablelocked(L, asize, hsize);
 }
 
 
@@ -2093,6 +2104,25 @@ static int bindnewtable (lua_State *L, Table *t, Table *mt) {
   return 1;
 }
 
+static __attribute__((noinline)) void setnamedmetalocked (
+    lua_State *L, const char *name) {
+  TValue value;
+  lua_lock(L);
+  if (luaA_readregistryfield(L, name, &value)) {
+    setobj2s(L, L->top.p, &value);
+    api_incr_top(L);
+  }
+  else {
+    LuaNativeRoot root;
+    luaR_pushroot(L, &root);
+    luaA_getregistry(L, &root);
+    luaA_pushfield(L, &root.value, name);
+    luaR_poproot(L, &root);
+  }
+  setmetatableowned(L, -2);
+  lua_unlock(L);
+}
+
 void luaA_setnamedmeta (lua_State *L, const char *name) {
   TValue value;
   if (luaX_trycarrier(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING)) {
@@ -2118,20 +2148,7 @@ void luaA_setnamedmeta (lua_State *L, const char *name) {
     luaX_leavesharedread(L);
     if (bound) return;
   }
-  lua_lock(L);
-  if (luaA_readregistryfield(L, name, &value)) {
-    setobj2s(L, L->top.p, &value);
-    api_incr_top(L);
-  }
-  else {
-    LuaNativeRoot root;
-    luaR_pushroot(L, &root);
-    luaA_getregistry(L, &root);
-    luaA_pushfield(L, &root.value, name);
-    luaR_poproot(L, &root);
-  }
-  setmetatableowned(L, -2);
-  lua_unlock(L);
+  setnamedmetalocked(L, name);
 }
 
 
@@ -2597,6 +2614,22 @@ l_sinline Udata *tryuserdata (lua_State *L, size_t s, int nuvalue) {
 }
 
 
+static __attribute__((noinline)) void *newuserdatalocked (
+    lua_State *L, size_t size, int nuvalue) {
+  Udata *u;
+  void *result;
+  lua_lock(L);
+  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
+  api_check(L, 0 <= nuvalue && nuvalue < SHRT_MAX, "invalid value");
+  u = luaS_newudata(L, size, cast(unsigned short, nuvalue));
+  setuvalue(L, s2v(L->top.p), u);
+  api_incr_top(L);
+  luaC_checkGC(L);
+  result = getudatamem(u);
+  lua_unlock(L);
+  return result;
+}
+
 LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
   Udata *u;
   void *result;
@@ -2619,16 +2652,7 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
     }
     luaX_leavebounded(L);
   }
-  lua_lock(L);
-  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
-  api_check(L, 0 <= nuvalue && nuvalue < SHRT_MAX, "invalid value");
-  u = luaS_newudata(L, size, cast(unsigned short, nuvalue));
-  setuvalue(L, s2v(L->top.p), u);
-  api_incr_top(L);
-  luaC_checkGC(L);
-  result = getudatamem(u);
-  lua_unlock(L);
-  return result;
+  return newuserdatalocked(L, size, nuvalue);
 }
 
 

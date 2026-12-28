@@ -89,8 +89,12 @@ batch or the main stack published another child first.
 Withdrawal leaves the coroutine dormant. Its Lua identity, references
 and GC ownership are unchanged. A later caller, including one on another
 host thread, enrolls it under the world mutex before resuming execution.
-This keeps completed short calls out of subsequent stack scans while
-allowing the ordinary collector to reclaim unreachable coroutines.
+This keeps completed short calls out of subsequent stack scans. When
+an inline child becomes unreachable, the sweeper checks the stack gate
+and value reservations under the world mutex. If the gate is still
+dormant and unreserved, withdrawal already established that the stack
+can be returned directly. Reentered children need the full storage
+and participation checks.
 
 When a trace starts while the VM is running, the collector first marks
 the enrolled collector threads, coroutine operations and task roots.
@@ -1134,6 +1138,13 @@ to the assist budget and publishes the net heap change after local returns.
 The loan return then sees an empty batch. A managed owner uses an atomic
 exchange because the collector can take the batch first.
 
+String pushes, table and userdata creation, and named metatable binding
+keep their full locking paths in separate functions. This keeps the code
+for bounded operations compact. When a claim fails or the operation needs
+more work, the caller releases any temporary claim before the helper takes
+the normal Lua lock. The helper owns stack updates and any required GC
+check until it releases that lock.
+
 The task root owns the private allocation nursery across suspension and
 resumption, including its accounting, incremental trace, remembered list
 and root index. The coroutine retains the root directory for shared
@@ -1356,8 +1367,17 @@ single-slot scheduler already excludes helpers, so the collector skips
 the execution check there. Marking and young sweeps retain their usual
 parallelism.
 
-A bounded sweep slice counts the full size of each page scanned,
-including unused slots. For linked objects it counts the headers.
+When the collector has observed one active mutator and no local nursery
+scans have spent the cycle's quota, a sole young-sweep worker can divide a
+page with more than three batches of slots into two ranges. Pages eligible
+for whole-page reclamation stay intact. The split falls between packed
+mark words. The page remains pinned until the second range finishes.
+The next worker takes that range before advancing the page cursor. Both
+ranges respect the birth flags of allocations made during sweeping.
+
+A bounded sweep slice counts the slots it scans, including unused ones.
+The last range also accounts for page metadata and padding, so the total
+is exactly the page size. For linked objects the slice counts the headers.
 Workers publish this progress together with their batches. A driver
 finishes the batch it claimed and checks the shared total before taking
 another. This lets concurrent workers satisfy the same slice budget.

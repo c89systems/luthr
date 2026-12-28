@@ -362,6 +362,24 @@ static void host_pop(lua_State *parent, struct fixture *fixture) {
   lua_pushinteger(child, 1);
   require(lua_resume(child, NULL, 1, &results) == LUA_OK && results == 1);
   require(lua_tointeger(child, 1) == 42);
+  /* The collector may return withdrawn stacks in batches. Weak values
+   * must clear while the reentered child remains rooted on the parent. */
+  require(luaL_dostring(parent, "return setmetatable({}, {__mode='v'})") ==
+          LUA_OK);
+  lua_gc(parent, LUA_GCCOLLECT);
+  for (int i = 1; i <= 64; i++) {
+    lua_State *temporary = lua_newthread(parent);
+    require(lua_rawgeti(temporary, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+    lua_pushinteger(temporary, i);
+    require(lua_resume(temporary, NULL, 1, &results) == LUA_OK && results == 1);
+    lua_pop(temporary, 1);
+    lua_rawseti(parent, -2, i);
+  }
+  lua_gc(parent, LUA_GCCOLLECT);
+  lua_pushnil(parent);
+  require(lua_next(parent, -2) == 0);
+  lua_pop(parent, 1);
+  require(lua_tointeger(child, 1) == 42);
   luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 
   /* Neither pop may discard the other child's pending participation. */

@@ -3292,8 +3292,8 @@ static unsigned __attribute__((noinline)) sweepleafpage (
   int hasyoung = 0;
   uint64_t current = LUA_PAGE_MARK_LANES * (state & MARKSTAMPS);
   lua_assert(minor == ((state & LUA_MARK_YOUNG) != 0));
-  for (first = 0; first < page->capacity; first += 8) {
-    unsigned slots = page->capacity - first;
+  for (first = work->first; first < work->end; first += 8) {
+    unsigned slots = work->end - first;
     uint64_t *stamp = &marks[first / 8];
     uint64_t before = __atomic_load_n(stamp, __ATOMIC_ACQUIRE);
     uint64_t live, young, promoted, deferred, next;
@@ -3349,7 +3349,6 @@ static __attribute__((noinline)) void sweep_page_batch (
     size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
     uintptr_t birth = luaMP_birth(g->sweep_plan.epoch);
     LuaSweepReturns returned = {0};
-    size_t offset, limit = luaMP_slotend(page);
     /* A birth during sweep schedules this page for the next epoch.
     ** Skip the whole-page probe in that case. The hint can race with
     ** publication, so both scans still check each block's birth flags. */
@@ -3364,9 +3363,11 @@ static __attribute__((noinline)) void sweep_page_batch (
       unsigned count = 0;
       unsigned state = luaC_markstate(g);
       unsigned stamp = work->kind == SWEEP_MAJOR ? state & MAJORBITS : 0;
-      for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
-           offset += stride) {
-        LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
+      char *slots = cast_charp(page) + LUA_ALLOC_PAGE_HEADER;
+      char *cursor = slots + work->first * stride;
+      char *limit = slots + work->end * stride;
+      for (; cursor != limit; cursor += stride) {
+        LuaAllocBlock *block = cast(LuaAllocBlock *, cursor);
         /* Our claim pins the mark stamp. A major sweep neither ages nor
         ** rewrites a survivor. Before any minor cycle, SWEEP_OLD visits
         ** every enrolled page regardless of its young epoch. Only skip

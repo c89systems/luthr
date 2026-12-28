@@ -13,12 +13,29 @@
 #include "lscheduler.h"
 #include "ltable.h"
 
+_Static_assert(LUA_ALLOC_PAGE_MAX / sizeof(LuaAllocBlock) <= UINT16_MAX,
+               "sweep slot ranges fit");
+
+/* Divide at a packed mark word. Capacity is immutable while the page
+** is claimed, so either worker can compute the same boundary. */
+static unsigned halfway (const LuaAllocPage *page) {
+  return ((page->capacity + 15) / 16) * 8;
+}
+
 /* The collector visits pages that have held collectable objects. The pool
 ** mutex serializes cursor advancement against return of the backing page. */
 static void takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
   LuaSweepPlan *plan = &g->sweep_plan;
   unsigned pools = luaMP_sweepcount(g);
   unsigned inspected = 0;
+  if (plan->pending.objects.partial != NULL) {
+    work->page = plan->pending.objects.partial;
+    plan->pending.objects.partial = NULL;
+    work->first = halfway(work->page);
+    work->end = work->page->capacity;
+    work->count = 1;
+    return;
+  }
   while (plan->page_pool < pools && inspected < limit) {
     unsigned pool = luaMP_sweeppool(plan->page_pool);
     pthread_mutex_t *mutex = luaMP_sweepmutex(g, pool);
@@ -44,12 +61,23 @@ static void takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
     if (work->page != NULL) break;
   }
   work->count = inspected;
+  if (work->page != NULL) {
+    work->end = work->page->capacity;
+    /* A sole claimant can leave one suffix. Any concurrent claim must
+    ** finish its own page. Keep whole-page returns intact and avoid
+    ** stretching the sweep when local scans are spending their quota. */
+    if (!plan->busy && plan->kind == SWEEP_YOUNG && !work->full_page &&
+        work->end > 3 * LUA_TRACE_BATCH && g->pacer.parallelism == 1 &&
+        !__atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED))
+      work->end = halfway(work->page);
+  }
 }
 
 int luaC_sweepready (global_State *g) {
   LuaSweepPlan *plan = &g->sweep_plan;
   return plan->phase == SWEEP_OBJECTS &&
-    (plan->next != plan->limit || plan->page_pool < luaMP_sweepcount(g));
+    (plan->next != plan->limit || plan->pending.objects.partial != NULL ||
+     plan->page_pool < luaMP_sweepcount(g));
 }
 
 void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked) {
@@ -137,7 +165,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
       plan->phase == SWEEP_OBJECTS)
     plan->phase = SWEEP_THREADS;
   if (plan->phase == SWEEP_THREADS && plan->threads == NULL &&
-      plan->pending.detached == NULL && plan->busy == 0) {
+      plan->pending.objects.detached == NULL && plan->busy == 0) {
     luaC_drainbarriers(L);
     plan->pending.gray[0] = g->grayagain; g->grayagain = NULL;
     plan->pending.gray[1] = g->weak; g->weak = NULL;
@@ -156,7 +184,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
     ** Returning it now can credit an entire allocation interval at the
     ** transition and postpone every outstanding page until the next trigger. */
     if (plan->next == plan->limit && work->detached != NULL) {
-      plan->pending.detached = work->detached;
+      plan->pending.objects.detached = work->detached;
       work->detached = NULL;
     }
   }
@@ -167,16 +195,16 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
     }
   }
   if (plan->phase == SWEEP_THREADS) {
-    if (plan->pending.detached != NULL) {
+    if (plan->pending.objects.detached != NULL) {
       /* This list came from one bounded claim. Like a page, transfer
       ** it as a unit and count its records during the unlocked scan. */
       if (limit == LUA_TRACE_BATCH) {
-        work->detached = plan->pending.detached;
-        plan->pending.detached = NULL;
+        work->detached = plan->pending.objects.detached;
+        plan->pending.objects.detached = NULL;
         work->count = 1;
       }
       else {
-        take(work, &plan->pending.detached, limit, 0);
+        take(work, &plan->pending.objects.detached, limit, 0);
         work->detached = work->next;
         work->next = NULL;
       }
@@ -212,6 +240,11 @@ static void publish (lua_State *L, LuaSweepWork *work) {
   global_State *g = G(L);
   LuaSweepPlan *plan = &g->sweep_plan;
   unsigned region = work->region;
+  if (work->page != NULL) {
+    lua_assert(plan->pending.objects.partial == NULL &&
+               work->end == halfway(work->page) && !work->first);
+    plan->pending.objects.partial = work->page;
+  }
   if (work->live != NULL) {
     *work->tail = plan->live[region];
     if (plan->live[region] == NULL) plan->tail[region] = work->tail;
@@ -340,17 +373,22 @@ luaAT_entry(static, lu_mem, sweepbatch,
   if (!previous && luaC_workerready(G(L))) luaSC_notifygc(G(L));
   scanned = work.count;
   if (work.count != 0) {
-    /* Capture the extent while our claim still pins the page. A scan
-    ** visits the entire slot range, even if it recovers no objects. */
-    if (work.page != NULL) bytes = work.page->bytes;
+    /* Charge every slot visited, including unused ones. The final
+    ** range also pays for page metadata and alignment. */
+    if (work.page != NULL) {
+      size_t stride = sizeof(LuaAllocBlock) + work.page->blockbytes;
+      bytes = work.end == work.page->capacity ? work.page->bytes : work.end * stride;
+      bytes -= work.first * stride;
+    }
     luaC_scansweep(L, &work);
     if (work.borrowing) luaHS_scanend(L);
     if (work.count != 0) scanned = work.count;
-    if (work.page != NULL) {
+    if (work.page != NULL && work.end == work.page->capacity) {
       pthread_mutex_t *mutex = luaMP_sweepmutex(G(L), work.page->pool);
       luaX_checksync(pthread_mutex_lock(mutex));
       work.page->state = LUA_PAGE_OPEN;
       luaX_checksync(pthread_mutex_unlock(mutex));
+      work.page = NULL;
     }
     frame.batch = 0;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
