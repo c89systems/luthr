@@ -15,6 +15,8 @@ import sys
 import textwrap
 from typing import Iterable, List, NamedTuple, Sequence, Tuple
 
+from generated_output_paths import validate_output_paths, write_generated_text
+
 
 DECLARATION = re.compile(
     r"\b(?:LUA_API|LUALIB_API|LUAMOD_API)\s+"
@@ -39,9 +41,6 @@ TYPE_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("lua_WarnFunction", "luthr_lua_warn_function"),
     ("lua_Hook", "luthr_lua_hook"),
 )
-
-
-from generated_output_paths import validate_output_paths, write_generated_text
 
 
 def strip_comments(text: str) -> str:
@@ -144,7 +143,7 @@ def native_argument(native_type: str, name: str) -> str:
     if compact == "lua_Integer":
         return "luthr_lua_native_integer(" + name + ")"
     if compact == "lua_Unsigned":
-        return "luthr_lua_native_unsigned(" + name + ")"
+        return "luthr_lua_integer_bits(" + name + ")"
     return "({}){}".format(compact, name)
 
 
@@ -169,10 +168,8 @@ def definitions(items: Sequence[Declaration]) -> str:
             public_result, public_name(native_name), public_parameters)
         if native_result == "void":
             definition += "  {};\n".format(call)
-        elif native_result == "lua_Integer":
-            definition += "  return luthr_lua_integer_from_native({});\n".format(call)
-        elif native_result == "lua_Unsigned":
-            definition += "  return luthr_lua_unsigned_from_native({});\n".format(call)
+        elif native_result in ("lua_Integer", "lua_Unsigned"):
+            definition += "  return luthr_lua_integer_from_bits((uint64_t){});\n".format(call)
         else:
             definition += "  return ({}){};\n".format(public_result, call)
         definition += "}\n"
@@ -356,7 +353,7 @@ LUTHR_LUA_API luthr_lua_integer luthr_lua_l_integer_shift_right(luthr_lua_intege
   luthr_lua_getfield((state), LUTHR_LUA_REGISTRYINDEX, (name))
 #define luthr_lua_l_opt(state, function, argument, default_value) \
   (luthr_lua_isnoneornil((state), (argument)) ? (default_value) : \
-   (function)((state), (argument)))
+   function((state), (argument)))
 #define luthr_lua_l_newlibtable(state, registration) \
   luthr_lua_createtable((state), 0, \
                        (int)(sizeof(registration) / sizeof((registration)[0]) - 1))
@@ -630,9 +627,6 @@ LUTHR_LUA_API const char *luthr_lua_ident(void)
   return lua_ident;
 }
 
-static uint64_t luthr_lua_integer_bits(luthr_lua_integer value);
-static lua_Integer luthr_lua_native_integer(luthr_lua_integer value);
-
 static lua_Integer luthr_lua_format_integer(va_list *arguments)
 {
   return luthr_lua_native_integer(va_arg(*arguments, luthr_lua_integer));
@@ -689,14 +683,6 @@ LUTHR_LUA_API int luthr_lua_gc(luthr_lua_state *state, int option, ...)
     step_size = va_arg(arguments, size_t);
     va_end(arguments);
     return lua_gc((lua_State *)state, option, step_size);
-  }
-  if (option == LUA_GCGEN) {
-    va_end(arguments);
-    return lua_gc((lua_State *)state, option);
-  }
-  if (option == LUA_GCINC) {
-    va_end(arguments);
-    return lua_gc((lua_State *)state, option);
   }
   if (option == LUA_GCPARAM) {
     first = va_arg(arguments, int);
@@ -860,20 +846,6 @@ static luthr_lua_integer luthr_lua_integer_from_bits(uint64_t bits)
 static lua_Integer luthr_lua_native_integer(luthr_lua_integer value)
 {
   return (lua_Integer)luthr_lua_integer_bits(value);
-}
-
-static luthr_lua_integer luthr_lua_integer_from_native(lua_Integer value)
-{
-  return luthr_lua_integer_from_bits((uint64_t)value);
-}
-
-static luthr_lua_unsigned luthr_lua_unsigned_from_native(lua_Unsigned value)
-{
-  uint64_t bits;
-
-  bits = (uint64_t)value;
-  return luthr_lua_unsigned_make((unsigned int)(bits >> 32),
-                                (unsigned int)bits);
 }
 
 __LUTHR_LUA_SPECIAL_DEFINITIONS__

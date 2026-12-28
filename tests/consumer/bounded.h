@@ -138,9 +138,23 @@ static void check_hosts(void) {
 
 static void exercise(State *L, struct budget *budget) {
   unsigned i;
+  int defaults = 0;
   check(L != NULL);
   aux(openlibs)(L);
   check(!budget->rejected);
+
+  /* The checker can itself be a macro. Evaluate defaults only on demand. */
+  api(pushliteral)(L, "present");
+  api(pushnil)(L);
+  check(!strcmp(aux(opt)(L, aux(checkstring), 1, (++defaults, "unused")),
+                "present"));
+  check(defaults == 0);
+  check(!strcmp(aux(opt)(L, aux(checkstring), 2, (++defaults, "nil")), "nil"));
+  check(!strcmp(aux(opt)(L, aux(checkstring), 3, (++defaults, "absent")),
+                "absent"));
+  check(defaults == 2);
+  api(pop)(L, 2);
+
   api(pushcfunction)(L, oversized);
   check(api(pcall)(L, 0, 0, 0) == code(ERRMEM));
   check(budget->rejected && api(gettop)(L) == 1);

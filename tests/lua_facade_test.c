@@ -327,6 +327,8 @@ int main(void) {
 
   if (luthr_lua_gc(state, LUTHR_LUA_GCGEN) != LUTHR_LUA_GCINC ||
       luthr_lua_gc(state, LUTHR_LUA_GCINC) != LUTHR_LUA_GCGEN ||
+      luthr_lua_gc(state, LUTHR_LUA_GCPARAM, LUTHR_LUA_GCPPAUSE, 100) < 0 ||
+      luthr_lua_gc(state, LUTHR_LUA_GCPARAM, LUTHR_LUA_GCPPAUSE, -1) != 100 ||
       luthr_lua_gc(state, LUTHR_LUA_GCSTEP, (size_t)INT_MAX + 1U) < 0) {
     luthr_lua_close(state);
     return 6;
