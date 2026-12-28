@@ -13,7 +13,7 @@
 #include <time.h>
 
 enum { SC_READY, SC_CHILD, SC_PRODUCER, SC_CONTINUE, SC_RESOURCE,
-       SC_NATIVE_BURST, SC_DONE };
+       SC_NATIVE_BURST, SC_DONE, SC_RUNNING };
 enum { CONTEXT_SAVED = 1, WAKE_PENDING = 2 };
 enum { ROUTE_RECHECK = 1, ROUTE_STOP_ONLY = -1, NATIVE_NO_ROUTE = -1 };
 enum { TURN_NORMAL, TURN_PEER, TURN_CONTINUATION, TURN_PRODUCER };
@@ -1572,15 +1572,107 @@ static int retainedpeers (LuaExecutionSlot *slot, unsigned count) {
   return count == 0;
 }
 
+/* The first serial turn is short so new peers can start. Let an active
+** native burst use the normal serial slice. If another large heap is
+** queued, allow up to the parallel deadline for a new heap that exceeds
+** the reuse budget. Recheck on each poll. */
+static int extendfirstslice (LuaScheduledTask *task, lua_State *L,
+                             uint64_t overrun) {
+  if (L->task_finalizable && cachednative(task) &&
+      overrun < SERIAL_SLICE_NS - FIRST_SERIAL_SLICE_NS)
+    return 1;
+  task->slice_live = taskfootprint(L, task);
+  return task->turn == TURN_NORMAL && task->slice_live >= RETAINED_HEAP_BYTES &&
+         task->slice_live >= luaM_sparelimit(task->scheduler->global) &&
+         !cachednative(task) &&
+         overrun < DEFAULT_SLICE_NS - FIRST_SERIAL_SLICE_NS &&
+         retainedpeers(task->slot, 1);
+}
+
+/* No slot or gate changes here. Return SC_RUNNING to keep this turn, or
+** the queue position to request when handing off. Only a single-slot
+** scheduler adjusts a turn based on retained private heaps. */
+static int timedslice (LuaScheduledTask *task, lua_State *L, unsigned publishing) {
+  LuaScheduler *s = task->scheduler;
+  LuaExecution *execution = &task->fiber.execution;
+  int serial = s->config.slots == 1;
+  uint64_t now = monotonicns();
+  if (task->slice_deadline == 0) {
+    unsigned slice = DEFAULT_SLICE_NS;
+    if (serial && task->dispatches == 1) slice = FIRST_SERIAL_SLICE_NS;
+    else if (serial && task->turn != TURN_PEER) slice = SERIAL_SLICE_NS;
+    task->slice_deadline = now + slice;
+    task->slice_live = serial ? taskfootprint(L, task) : 0;
+  }
+  if (now < task->slice_deadline) {
+    /* Check for two suspended heaps only when the first large cohort
+    ** survives. A waiting peer can then run before this heap grows more. */
+    size_t live;
+    if (!serial || task->dispatches != 1 || task->turn != TURN_NORMAL ||
+        task->slice_live >= RETAINED_HEAP_BYTES) return SC_RUNNING;
+    live = taskfootprint(L, task);
+    if (live < RETAINED_HEAP_BYTES) return SC_RUNNING;
+    task->slice_live = live;
+    if (task->external || publishing || execution->allocation_cache == NULL ||
+        execution->native_depth != 0 || cachednative(task) ||
+        luaM_sparelimit(s->global) <= RETAINED_HEAP_BYTES ||
+        !retainedpeers(task->slot, 2)) return SC_RUNNING;
+    return SC_READY;
+  }
+  if (!serial || task->external || task->turn == TURN_PEER || publishing ||
+      execution->allocation_cache == NULL || execution->native_depth != 0 ||
+      __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE)) return SC_READY;
+
+  uint64_t overrun = now - task->slice_deadline;
+  if (task->dispatches == 1)
+    return extendfirstslice(task, L, overrun) ? SC_RUNNING : SC_READY;
+
+  size_t live = taskfootprint(L, task);
+  if (live < RETAINED_HEAP_BYTES) return SC_READY;
+  int changing = live != task->slice_live;
+  if ((changing || task->turn == TURN_CONTINUATION) &&
+      overrun < RETAINED_SERIAL_SLICE_NS - SERIAL_SLICE_NS) return SC_RUNNING;
+  return changing ? SC_CONTINUE : SC_READY;
+}
+
+static void handoff (LuaScheduledTask *task, lua_State *L, int reason) {
+  LuaScheduler *s = task->scheduler;
+  LuaWorldScope depth;
+  unsigned epoch = 0;
+  task->slice_deadline = 0;
+  publishsuccessor(task);
+  if (task->external) {
+    /* Detaching can release the slot. Register before either release path. */
+    epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_SEQ_CST);
+  }
+  depth = luaW_detach(L);
+  if (task->fiber.execution.allocation_cache == NULL) reason = SC_READY;
+  if (!keepsslot(reason))
+    luaSC_releaseslot(task);  /* retire trusted helper capacity too */
+  task->handoffs++;
+  if (task->external) {
+    lock(s);
+    notify(s);
+    wakework(s, 1);
+    while (epoch == __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) != 0 &&
+           haswork(s, NULL)) changed(s);
+    __atomic_fetch_sub(&s->external_yields, 1, __ATOMIC_RELEASE);
+    unlock(s);
+  }
+  else pause(task, reason);
+  luaW_attach(L, depth);
+}
+
 static void poll (LuaExecution *execution, lua_State *L) {
   LuaScheduledTask *task = execution->context;
   LuaScheduler *s = task->scheduler;
-  LuaWorldScope depth;
   int timed = task->polls == 0;  /* requests set polls to 1 in either mode */
   int serial = s->config.slots == 1;
   int reason = SC_READY;
   int move = 0;
-  unsigned publishing, reentry, epoch = 0;
+  unsigned publishing, reentry;
   if (task->short_polls && --task->short_polls == 0) longturn(task);
   /* The first timer poll can fall between a send and the very next
   ** instruction. Allow one complete interval before advertising work. */
@@ -1623,63 +1715,8 @@ static void poll (LuaExecution *execution, lua_State *L) {
   }
   /* A native return needs prompt access to the sole managed slot. */
   if (!move && timed && (!serial || reentry == 0)) {
-    uint64_t now = monotonicns();
-    if (task->slice_deadline == 0) {
-      unsigned slice = DEFAULT_SLICE_NS;
-      /* A peer ahead of a continuation makes progress with the same
-      ** bounded turn used by a worker with competing local work. */
-      if (serial && task->dispatches == 1) slice = FIRST_SERIAL_SLICE_NS;
-      else if (serial && task->turn != TURN_PEER) slice = SERIAL_SLICE_NS;
-      task->slice_deadline = now + slice;
-      task->slice_live = serial ? taskfootprint(L, task) : 0;
-    }
-    if (now < task->slice_deadline) {
-      /* If successive tasks park large heaps, let waiting peers run before
-      ** this task accumulates another full slice of private pages. Check
-      ** the queue once, when the first large cohort survives. */
-      size_t live;
-      if (!serial || task->dispatches != 1 || task->turn != TURN_NORMAL ||
-          task->slice_live >= RETAINED_HEAP_BYTES) return;
-      live = taskfootprint(L, task);
-      if (live < RETAINED_HEAP_BYTES) return;
-      task->slice_live = live;
-      if (task->external || publishing || execution->allocation_cache == NULL ||
-          execution->native_depth != 0 || cachednative(task) ||
-          luaM_sparelimit(s->global) <= RETAINED_HEAP_BYTES ||
-          !retainedpeers(task->slot, 2)) return;
-    }
-    else if (serial && !task->external && task->turn != TURN_PEER && !publishing &&
-             execution->allocation_cache != NULL && execution->native_depth == 0 &&
-             __atomic_load_n(&s->external_yields, __ATOMIC_ACQUIRE) == 0) {
-      if (task->dispatches == 1) {
-        /* A sustained native burst can hold resources the heap size
-        ** check cannot see. Recheck both conditions at every poll. */
-        if (L->task_finalizable && cachednative(task) &&
-            now - task->slice_deadline < SERIAL_SLICE_NS - FIRST_SERIAL_SLICE_NS)
-          return;
-        /* Keep the first FIFO handoff prompt. A second large graph
-        ** that exceeds the reuse budget can otherwise cause every task
-        ** in the queue to fault in new pages before any can finish. */
-        task->slice_live = taskfootprint(L, task);
-        if (task->turn == TURN_NORMAL && task->slice_live >= RETAINED_HEAP_BYTES &&
-            task->slice_live >= luaM_sparelimit(s->global) &&
-            !cachednative(task) &&
-            now - task->slice_deadline < DEFAULT_SLICE_NS - FIRST_SERIAL_SLICE_NS &&
-            retainedpeers(task->slot, 1))
-          return;
-      }
-      else {
-        size_t live = taskfootprint(L, task);
-        if (live >= RETAINED_HEAP_BYTES) {
-          int changing = live != task->slice_live;
-          if ((changing || task->turn == TURN_CONTINUATION) &&
-              now - task->slice_deadline <
-                RETAINED_SERIAL_SLICE_NS - SERIAL_SLICE_NS)
-            return;
-          if (changing) reason = SC_CONTINUE;
-        }
-      }
-    }
+    reason = timedslice(task, L, publishing);
+    if (reason == SC_RUNNING) return;
   }
   /* When native calls overlap on a single slot, repeated preemption can
   ** leave a full queue of live foreign resources. Let a local carrier
@@ -1690,30 +1727,7 @@ static void poll (LuaExecution *execution, lua_State *L) {
       cachednative(task) && execution->pin_depth == 0 &&
       luaSC_nativeactive(s) > 1)
     reason = SC_NATIVE_BURST;
-  task->slice_deadline = 0;
-  publishsuccessor(task);
-  if (task->external) {
-    /* Detaching can release the slot. Register before either release path. */
-    epoch = __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST);
-    __atomic_fetch_add(&s->external_yields, 1, __ATOMIC_SEQ_CST);
-  }
-  depth = luaW_detach(L);
-  if (execution->allocation_cache == NULL) reason = SC_READY;
-  if (!keepsslot(reason))
-    luaSC_releaseslot(task);  /* retire trusted helper capacity too */
-  task->handoffs++;
-  if (task->external) {
-    lock(s);
-    notify(s);
-    wakework(s, 1);
-    while (epoch == __atomic_load_n(&s->handoff_epoch, __ATOMIC_SEQ_CST) &&
-           __atomic_load_n(&s->ready_slots, __ATOMIC_ACQUIRE) != 0 &&
-           haswork(s, NULL)) changed(s);
-    __atomic_fetch_sub(&s->external_yields, 1, __ATOMIC_RELEASE);
-    unlock(s);
-  }
-  else pause(task, reason);
-  luaW_attach(L, depth);
+  handoff(task, L, reason);
 }
 
 /* Repeated conflicts on one hash cell or channel indicate contention. Move

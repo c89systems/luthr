@@ -412,6 +412,23 @@ void luaC_pinnursery (lua_State *L, Table *t) {
   L->nursery_pinned = 1;
 }
 
+/* Both publication and private disposal end ownership of the cohort.
+** The caller accounts for the live bytes and detaches the pages first. */
+static void resettaskheap (lua_State *thread) {
+  LuaTaskHeap *heap = &thread->task_owner->heap;
+  thread->task_objects = NULL;
+  thread->task_string = NULL;
+  heap->old_objects = NULL;
+  heap->remembered = obj2gco(thread);
+  heap->old_bytes = 0;
+  heap->finalizing_bytes = 0;
+  heap->minor_budget = 0;
+  heap->unpaged_bytes = 0;
+  clearroots(thread);
+  heap->nursery_bytes = 0;
+  thread->task_nursery = LUA_NURSERY_SEALED;
+}
+
 /* Escape transfers the entire bounded cohort without moving any object.
 ** The existing root/write barriers cover an edge added by the triggering
 ** operation. Publish the outgoing roots before making the cohort black. */
@@ -493,17 +510,7 @@ static void sealtask (lua_State *L, lua_State *thread) {
   thread->task_finalizable = 0;
   if (strings != NULL) luaC_publishobjects(L, strings, tail);
   sealtaskpages(L, thread, mark, epoch);
-  thread->task_objects = NULL;
-  thread->task_string = NULL;
-  heap->old_objects = NULL;
-  heap->remembered = obj2gco(thread);
-  heap->old_bytes = 0;
-  heap->finalizing_bytes = 0;
-  heap->minor_budget = 0;
-  heap->unpaged_bytes = 0;
-  clearroots(thread);
-  heap->nursery_bytes = 0;
-  thread->task_nursery = LUA_NURSERY_SEALED;
+  resettaskheap(thread);
 }
 
 void luaC_sealtask (lua_State *L) {
@@ -950,17 +957,7 @@ void luaC_endtask (lua_State *L) {
   o = heap->unpaged_bytes != 0 ? L->task_objects : NULL;
   pages = detachtaskpages(L);
   pacenursery(L, 0);
-  L->task_objects = NULL;
-  L->task_string = NULL;
-  heap->old_objects = NULL;
-  heap->remembered = obj2gco(L);
-  heap->old_bytes = 0;
-  heap->finalizing_bytes = 0;
-  heap->minor_budget = 0;
-  heap->unpaged_bytes = 0;
-  clearroots(L);
-  heap->nursery_bytes = 0;
-  L->task_nursery = LUA_NURSERY_SEALED;
+  resettaskheap(L);
   freeset(L, o, 1);
   discardtaskpages(L, pages);
   luaM_flushdebt(L);
