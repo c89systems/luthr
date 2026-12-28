@@ -219,6 +219,18 @@ static lua_Number exercise(lua_State *L, int index, int n, int callback) {
   return result;
 }
 
+/* A truncated entry must be rejected even when the last instruction
+ * emitted was a branch whose target still needs to be resolved. */
+static void check_capacity(const Proto *p, const LuaLoopSite *site) {
+  unsigned char buffer[128];
+  for (size_t capacity = 0; capacity < sizeof(buffer); ++capacity) {
+    memset(buffer, 0xa5, sizeof(buffer));
+    require(!luaJ_emitcode(p, site, buffer, capacity));
+    for (size_t i = capacity; i < sizeof(buffer); ++i)
+      require(buffer[i] == 0xa5);
+  }
+}
+
 static LuaLoopSite *loadcase(lua_State *L, const Case *test, int reference,
                              const char **mode) {
   require(luaL_dostring(L, test->source) == LUA_OK);
@@ -226,8 +238,10 @@ static LuaLoopSite *loadcase(lua_State *L, const Case *test, int reference,
   Proto *p = closure->p;
   LuaLoopSite *site = p->nativecall ? p->nativecall : p->loops;
   require(site && (p->nativecall || p->sizeloops == 1));
-  if (!reference)
+  if (!reference) {
+    check_capacity(p, site);
     return site;
+  }
   *mode = "portable";
   if (test->callback) {
     site->captureadds = luaJ_portableincrements(p);

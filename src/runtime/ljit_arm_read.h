@@ -43,10 +43,7 @@ static unsigned readblock (Emitter *e, const Proto *p, const Instruction *body,
   }
   chargesteps(e, t.count);
   /* A failed entry guard skips the final branch to reach scalar code. */
-  while (e->nbranches > guards) {
-    unsigned at = e->branches[--e->nbranches].position;
-    if (!linkbranch(e, at, e->count + 1)) e->failed = 1;
-  }
+  redirectguards(e, guards, e->count + 1);
   branch(e, ALWAYS, pc + 2 * t.count);
   return t.count;
 }
@@ -89,7 +86,7 @@ static __attribute__((noinline)) int emitread (const Proto *p,
           readhint(&e, offset);  /* fifth helper argument on a miss */
 #endif
           capture(&e, cast(uintptr_t, scanbinding), a, ins);
-          if (!linkbranch(&e, done, e.count)) return 0;
+          linkhere(&e, done);
         }
         else capture(&e, cast(uintptr_t, readcapturedfield), a, ins);
         break;
@@ -113,7 +110,7 @@ static __attribute__((noinline)) int emitread (const Proto *p,
           if (hint < LUA_SCAN_FIELDS) {
             readhint(&e, hint * sizeof(LuaRecordBorrow));
             readcall(&e, cast(uintptr_t, scanfield));
-            if (!linkbranch(&e, done, e.count)) return 0;
+            linkhere(&e, done);
           }
           else readcall(&e, cast(uintptr_t, getfield));
         }

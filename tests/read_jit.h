@@ -21,6 +21,20 @@ static unsigned probe_scan(LuaLoopFrame *frame) {
   return resume;
 }
 
+/* The chunk leaves a scan and its driver on the stack. */
+static void run_capture_check(lua_State *L, int denied) {
+  const LClosure *closure = lua_topointer(L, 1);
+  require(closure && closure->p->sizeloops == 1);
+  LuaLoopSite *site = closure->p->loops;
+  require(site->flags == LUA_LOOP_READ);
+  luaX_lockstate(L);
+  luaA_sharevalue(L, s2v(L->top.p - 2));
+  luaX_unlockstate(L);
+  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+  if (!denied)
+    require(site->allocation);
+}
+
 static void check_record_scan(lua_State *L, int denied) {
   lua_settop(L, 0);
   require(luaL_dostring(
@@ -43,15 +57,7 @@ static void check_record_scan(lua_State *L, int denied) {
                  " end}); collectgarbage('collect') "
                  " assert(scan(2048)==9728 and hits==512) "
                  "end") == LUA_OK);
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  require(closure->p->loops->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(closure->p->loops->allocation);
+  run_capture_check(L, denied);
 }
 
 #if defined(__linux__)
@@ -139,15 +145,7 @@ static void check_collision_scan(lua_State *L, int denied) {
   }
   lua_createtable(L, 0, 8);
   lua_call(L, 2, 2);
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  require(closure->p->loops->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(closure->p->loops->allocation);
+  run_capture_check(L, denied);
 }
 
 static void check_index_pair(lua_State *L, int denied) {
@@ -175,15 +173,7 @@ static void check_index_pair(lua_State *L, int denied) {
           "   assert(t==values and k=='b'); second=second+1; return 11 end}) "
           " assert(scan(2048)==28*512 and first==512 and second==512) "
           "end") == LUA_OK);
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  require(closure->p->loops->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(closure->p->loops->allocation);
+  run_capture_check(L, denied);
 }
 
 /* Exercise both sides of a dependent read with a dynamic first key.
@@ -220,15 +210,7 @@ static void check_pair_dispatch(lua_State *L, int denied) {
                  " ok,v=coroutine.resume(co,'x') "
                  " assert(ok and v==9+3*2047 and hits==2) "
                  "end") == LUA_OK);
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  require(closure->p->loops->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(closure->p->loops->allocation);
+  run_capture_check(L, denied);
 }
 
 static void check_scan_arithmetic(lua_State *L, int denied) {
@@ -254,15 +236,7 @@ static void check_scan_arithmetic(lua_State *L, int denied) {
                        " assert(scan(2048,weight)==12884931089 and hits==2048) "
                        " assert(scan(2048,7)==12884931089) "
                        "end") == LUA_OK);
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  require(closure->p->loops->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(closure->p->loops->allocation);
+  run_capture_check(L, denied);
 }
 
 /* Compare immediate shifts with variable shifts in the interpreter.
@@ -315,20 +289,6 @@ static void check_record_construction(lua_State *L, int denied) {
   } else
     require(!site->allocation);
   require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-}
-
-/* The chunk leaves a scan and its driver on the stack. */
-static void run_capture_check(lua_State *L, int denied) {
-  const LClosure *closure = lua_topointer(L, 1);
-  require(closure && closure->p->sizeloops == 1);
-  LuaLoopSite *site = closure->p->loops;
-  require(site->flags == LUA_LOOP_READ);
-  luaX_lockstate(L);
-  luaA_sharevalue(L, s2v(L->top.p - 2));
-  luaX_unlockstate(L);
-  require(lua_pcall(L, 0, 0, 0) == LUA_OK);
-  if (!denied)
-    require(site->allocation);
 }
 
 /* The paired lookup must not keep either weak value alive across GC. */

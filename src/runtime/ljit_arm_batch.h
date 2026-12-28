@@ -200,7 +200,7 @@ static void batchbody (Emitter *e, const Batch *b, int fp) {
   }
   if (b->index) emit(e, 0x8b0800c6);  /* add x6,x6,x8 */
   emit(e, 0x710006d6);  /* subs w22,w22,#1 */
-  if (!linkbranch(e, jump(e, NE), start)) return;
+  linkbranch(e, jump(e, NE), start);
   if (b->store) memory(e, 0xf9000000, 11, CLOSURE, 0, 8);
   for (unsigned i = 0; i < b->used; ++i) {
     if (!(b->outputs & (1u << i))) continue;
@@ -267,7 +267,7 @@ static void batchbody (Emitter *e, const Batch *b, int fp) {
     emit(e, 0xe0abb003);  /* adc r11,r11,r3 */
   }
   emit(e, 0xe2577001);  /* subs r7,r7,#1 */
-  if (!linkbranch(e, jump(e, NE), start)) return;
+  linkbranch(e, jump(e, NE), start);
   if (b->store) {
     emit(e, 0xec510b17);  /* vmov r0,r1,d7 */
     emit(e, 0xe1b62f9f);  /* ldrexd r2,r3,[r6] */
@@ -332,5 +332,5 @@ static void batchversion (Emitter *e, const Batch *b, unsigned words, int fp) {
   immediate(e, EXIT_PC, words);
   branch(e, ALWAYS, EXIT_LABEL);
   while (n > 0)
-    if (!linkbranch(e, misses[--n], e->count)) return;
+    linkhere(e, misses[--n]);
 }

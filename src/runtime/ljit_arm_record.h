@@ -100,7 +100,7 @@ static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k,
   storetag(e, a);
 #endif
   done = jump(e, ALWAYS);
-  if (!linkbranch(e, empty, e->count)) return;
+  linkhere(e, empty);
   recordacquire(e, 0, offsetof(Table, metatable));
 #if defined(__aarch64__)
   comparex(e, 1, 31);
@@ -111,14 +111,14 @@ static void recordread (Emitter *e, unsigned a, unsigned b, unsigned k,
   tag(e, a, LUA_VNIL);
   nil = jump(e, ALWAYS);
   for (i = table ? 1 : 0; i < sizeof(miss) / sizeof(*miss); i++)
-    if (!linkbranch(e, miss[i], e->count)) return;
+    linkhere(e, miss[i]);
   move(e, 0, CLOSURE);
   addoffset(e, 1, BASE, slot(a));
   addoffset(e, 2, BASE, slot(b));
   immediate(e, 3, k);
   readcall(e, cast(uintptr_t, recordmiss));
-  if (!linkbranch(e, done, e->count) || !linkbranch(e, nil, e->count))
-    e->failed = 1;
+  linkhere(e, done);
+  linkhere(e, nil);
 }
 
 /* A link between two fresh records needs a bound task batch. All other
@@ -167,7 +167,7 @@ static void recordedge (Emitter *e) {
   emit(e, 0xf57ff05b);  /* dmb ish */
   emit(e, 0xe1ac3f90);  /* strexd r3,r0,r1,[ip] */
   compare(e, 3, 0);
-  if (!linkbranch(e, jump(e, NE), retry)) e->failed = 1;
+  linkbranch(e, jump(e, NE), retry);
 #endif
 }
 
@@ -209,9 +209,8 @@ static unsigned recordinit (Emitter *e, unsigned a, unsigned c,
   memory(e, 0xe5800000, 1, 0, offsetof(Table, arraydata));
 #endif
   done = jump(e, ALWAYS);
-  if ((other && !linkbranch(e, other, e->count)) ||
-      !linkbranch(e, trace, e->count))
-    e->failed = 1;
+  if (other) linkhere(e, other);
+  linkhere(e, trace);
   return done;
 }
 
@@ -304,6 +303,6 @@ static unsigned recordallocation (Emitter *e, unsigned a, LuaRecordShape keys) {
   tag(e, a, ctb(LUA_VTABLE));
   done = jump(e, ALWAYS);
   for (i = 0; i < 4; i++)
-    if (!linkbranch(e, miss[i], e->count)) e->failed = 1;
+    linkhere(e, miss[i]);
   return done;
 }

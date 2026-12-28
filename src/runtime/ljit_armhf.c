@@ -159,10 +159,10 @@ static void sharedcapture (Emitter *e) {
   emit(e, 0x015b0003);  /* cmpeq r11,r3 */
   branch(e, NE, EXIT_LABEL);
   done = jump(e, ALWAYS);
-  if (!linkbranch(e, packed, e->count)) return;
+  linkhere(e, packed);
   emit(e, 0xe2211102);  /* eor r1,r1,#0x80000000 */
   immediate(e, 12, LUA_VNUMINT);
-  (void)linkbranch(e, done, e->count);
+  linkhere(e, done);
 }
 
 static void selfcapture (Emitter *e, unsigned reg, unsigned index) {
@@ -181,16 +181,16 @@ static void selfcapture (Emitter *e, unsigned reg, unsigned index) {
   memory(e, 0xe5900000, 3, THREAD, offsetof(lua_State, stack.p));
   emit(e, 0xe0822003);  /* add r2,r2,r3 */
   copy = jump(e, ALWAYS);
-  if (!linkbranch(e, closed, e->count)) return;
+  linkhere(e, closed);
   addoffset(e, 2, 14, offsetof(UpVal, value));
-  if (!linkbranch(e, copy, e->count)) return;
+  linkhere(e, copy);
   memory(e, 0xe5900000, 0, 2, 0);
   memory(e, 0xe5900000, 1, 2, 4);
   memory(e, 0xe5d00000, 12, 2, offsetof(TValue, tt_));
   done = jump(e, ALWAYS);
-  if (!linkbranch(e, shared, e->count)) return;
+  linkhere(e, shared);
   sharedcapture(e);
-  if (!linkbranch(e, done, e->count)) return;
+  linkhere(e, done);
   storevalue(e, reg);
   storetag(e, reg);
 }
@@ -344,7 +344,7 @@ static void loopedge (Emitter *e, unsigned control, unsigned words) {
   addpair(e);
   storevalue(e, control + 2);
   branch(e, ALWAYS, 0);
-  if (!linkbranch(e, done, e->count)) return;
+  linkhere(e, done);
   immediate(e, EXIT_PC, words);
 }
 
@@ -428,10 +428,10 @@ static void negate (Emitter *e, unsigned a, unsigned b) {
   emit(e, 0xe2700000);  /* rsbs r0,r0,#0 */
   emit(e, 0xe2e11000);  /* rsc r1,r1,#0 */
   unsigned done = jump(e, ALWAYS);
-  if (!linkbranch(e, floating, e->count)) return;
+  linkhere(e, floating);
   guardtag(e, b, LUA_VNUMFLT);
   emit(e, 0xe2211102);  /* eor r1,r1,#0x80000000 */
-  if (!linkbranch(e, done, e->count)) return;
+  linkhere(e, done);
   storevalue(e, a);
   storetag(e, a);
 }
@@ -449,7 +449,7 @@ static void floatoperand (Emitter *e, unsigned dst, unsigned source) {
   unsigned integer = jump(e, NE);
   emit(e, 0xec410b10);  /* vmov d0,r0,r1 */
   unsigned done = jump(e, ALWAYS);
-  if (!linkbranch(e, integer, e->count)) return;
+  linkhere(e, integer);
   if (dst) {
     compare(e, TAGREG, LUA_VNUMINT);
     emit(e, 0x128dd008);  /* addne sp,sp,#8 on guard failure */
@@ -457,7 +457,7 @@ static void floatoperand (Emitter *e, unsigned dst, unsigned source) {
   }
   else guardtag(e, source, LUA_VNUMINT);
   call(e, cast(uintptr_t, tofloat64));
-  if (!linkbranch(e, done, e->count)) return;
+  linkhere(e, done);
   if (dst) {
     emit(e, 0xeeb01b40);  /* vmov.f64 d1,d0 */
     emit(e, 0xecbd0b02);  /* vpop {d0} */
@@ -497,14 +497,11 @@ static unsigned finishfield (Emitter *e, unsigned dst, unsigned guards) {
   emit(e, 0xe1a00420);  /* lsr r0,r0,#8 */
   emit(e, 0xe1800c01);  /* orr r0,r0,r1,lsl #24 */
   emit(e, 0xe1a01441);  /* asr r1,r1,#8 */
-  if (!linkbranch(e, plain, e->count)) e->failed = 1;
+  linkhere(e, plain);
   storevalue(e, dst);
   storetag(e, dst);
   done = jump(e, ALWAYS);
-  while (e->nbranches > guards) {
-    unsigned at = e->branches[--e->nbranches].position;
-    if (!linkbranch(e, at, e->count)) e->failed = 1;
-  }
+  redirectguards(e, guards, e->count);
   return done;
 }
 
@@ -545,7 +542,7 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   compare(e, 2, 0);  /* r2 = compact cell or NULL */
   branch(e, EQ, EXIT_LABEL);
   compact = jump(e, ALWAYS);
-  if (!linkbranch(e, unsplit, e->count)) e->failed = 1;
+  linkhere(e, unsplit);
   emit(e, 0xe3120002);  /* tst r2,#LUA_RECORD_TAG */
   record = jump(e, NE);
   guardversion(e, offsetof(Table, sequence));
@@ -555,13 +552,13 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   emit(e, 0xe31c000f);  /* tst r12,#15 */
   branch(e, EQ, EXIT_LABEL);
   payload = jump(e, ALWAYS);
-  if (!linkbranch(e, record, e->count)) e->failed = 1;
+  linkhere(e, record);
   memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaCapturedField, field.record.index));
   emit(e, 0xe08e218c);  /* add r2,lr,r12,lsl #3 */
   addoffset(e, 2, 2, sizeof(Table));
   memory(e, 0xe5d00000, 12, 13, offset + offsetof(LuaCapturedField, field.record.kind));
-  if (!linkbranch(e, payload, e->count)) e->failed = 1;
-  if (!linkbranch(e, compact, e->count)) e->failed = 1;
+  linkhere(e, payload);
+  linkhere(e, compact);
   emit(e, 0xe1b20f9f);  /* ldrexd r0,r1,[r2] */
   emit(e, 0xf57ff01f);  /* clrex */
   emit(e, 0xf57ff05b);  /* dmb ish */
@@ -575,7 +572,7 @@ static unsigned scancapture (Emitter *e, unsigned hint, unsigned index,
   emit(e, 0xe1a003a0);  /* lsr r0,r0,#7 */
   emit(e, 0xe1800c81);  /* orr r0,r0,r1,lsl #25 */
   emit(e, 0xe7ac13d1);  /* sbfx r1,r1,#7,#13 */
-  if (!linkbranch(e, plain, e->count)) e->failed = 1;
+  linkhere(e, plain);
   return finishfield(e, dst, guards);
 }
 

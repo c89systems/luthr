@@ -75,8 +75,8 @@ static void arithmetic (Emitter *e, const Proto *p, const Instruction *first,
     }
     integerarithmetic(e, p, first, count, 1);
     done = jump(e, ALWAYS);
-    if (!linkbranch(e, left, e->count) ||
-        (registers && !linkbranch(e, right, e->count))) return;
+    linkhere(e, left);
+    if (registers) linkhere(e, right);
   }
   floatoperand(e, 0, b);
   for (unsigned i = 0; i < count; ++i) {
@@ -94,7 +94,7 @@ static void arithmetic (Emitter *e, const Proto *p, const Instruction *first,
     floatstep(e, step);
   }
   floatresult(e, a);
-  if (done) (void)linkbranch(e, done, e->count);
+  if (done) linkhere(e, done);
 }
 
 static void conditional (Emitter *e, const Proto *p, const Instruction *body,
@@ -413,7 +413,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
         immediate(&e, EXIT_PC, pc + 1);  /* committed before a nursery poll */
         compare(&e, BUDGET, 1);
         branch(&e, LS, EXIT_LABEL);
-        if (done && !linkbranch(&e, done, e.count)) return 0;
+        if (done) linkhere(&e, done);
         break;
       }
       case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: {
@@ -473,7 +473,7 @@ __attribute__((cold)) int luaJ_emitcall (const Proto *p, unsigned char *code,
       emit(&e, 0xe0455001);  /* sub r5,r5,r1 */
 #endif
       branch(&e, ALWAYS, pc + 1);
-      if (next && !linkbranch(&e, next, e.count)) return 0;
+      if (next) linkhere(&e, next);
     }
   }
   e.labels[EXIT_LABEL] = e.count;
@@ -632,7 +632,7 @@ static uintptr_t argumentpublisher (Emitter *e, const Proto *p,
   skip = jump(e, ALWAYS);
   entry = cast(uintptr_t, e->code + e->count * sizeof(uint32_t));
   publisher(e, literals, mask, count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS);
-  if (!linkbranch(e, skip, e->count)) return 0;
+  linkhere(e, skip);
   return entry;
 }
 
@@ -673,10 +673,7 @@ static void openassert (Emitter *e, unsigned a, unsigned next) {
   memory(e, 0xe5800000, 0, THREAD, offsetof(lua_State, top.p));
 #endif
   charge(e);
-  while (e->nbranches > guards) {
-    unsigned at = e->branches[--e->nbranches].position;
-    if (!linkbranch(e, at, e->count + 1)) e->failed = 1;
-  }
+  redirectguards(e, guards, e->count + 1);
   branch(e, ALWAYS, next);
 }
 
@@ -718,7 +715,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         if (binding++ < plan.captures) {
           scratch(e, 2, offset);
           readcall(e, cast(uintptr_t, readbinding));
-          if (done && !linkbranch(e, done, e->count)) e->failed = 1;
+          if (done) linkhere(e, done);
         }
         else readcall(e, cast(uintptr_t, readloopbinding));
         break;
@@ -790,7 +787,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
             compare(e, BUDGET, site->words - next);
             branch(e, LS, EXIT_LABEL);
             branch(e, ALWAYS, next);
-            if (!linkbranch(e, miss, e->count)) return 0;
+            linkhere(e, miss);
             compare(e, BUDGET, site->words - pc);
             branch(e, LS, EXIT_LABEL);
           }
