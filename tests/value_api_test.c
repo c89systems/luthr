@@ -138,6 +138,13 @@ static void verify(lua_State *L, int index, unsigned item) {
     require(lua_numbertocstring(L, index, buffer) == 0);
 }
 
+static void verify_absent(lua_State *L, int index) {
+  require(lua_type(L, index) == LUA_TNONE);
+  require(!lua_isinteger(L, index) && !lua_isstring(L, index));
+  require(!lua_isuserdata(L, index) && !lua_iscfunction(L, index));
+  require(!lua_toboolean(L, index));
+}
+
 static int exercise(lua_State *L) {
   unsigned iteration = 0;
   unsigned before = __atomic_load_n(&probe.allocations, __ATOMIC_RELAXED);
@@ -189,8 +196,8 @@ static int exercise(lua_State *L) {
     for (i = 1; i <= 4; i++)
       require(lua_isnil(L, VALUES + (int)i));
     lua_settop(L, VALUES);
-    require(lua_type(L, VALUES + 1) == LUA_TNONE);
-    require(lua_type(L, lua_upvalueindex(VALUES + 1)) == LUA_TNONE);
+    verify_absent(L, VALUES + 1);
+    verify_absent(L, lua_upvalueindex(VALUES + 1));
     require(!lua_rawequal(L, VALUES + 1, VALUES + 1));
     require(!lua_rawequal(L, 1, VALUES + 1));
     lua_pushvalue(L, LUA_REGISTRYINDEX);

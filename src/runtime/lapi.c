@@ -493,14 +493,14 @@ luaAT_entry(, void, luaA_pushvalue, (lua_State *L, int idx), (L, idx)) {
 
 /* Keep the stack reservation and its rooted snapshots out of the argument
 ** observation paths. A packed argument can return without a C stack frame. */
-luaAT_entry(static __attribute__((noinline)), int, stacktype,
+luaAT_entry(static __attribute__((noinline)), int, stacktag,
             (lua_State *L, int idx), (L, idx)) {
   TValue snapshot;
   const TValue *o;
   int result;
   uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
-  result = isvalid(L, o) ? ttype(o) : LUA_TNONE;
+  result = isvalid(L, o) ? ttypetag(o) : LUA_TNONE;
   luaX_leaveboundedvalue(L, owner);
   return result;
 }
@@ -568,9 +568,11 @@ l_sinline LUA_ARM_INLINE uint64_t argumentview (lua_State *L, int idx) {
 }
 
 
-LUA_API int lua_type (lua_State *L, int idx) {
+/* Preserve the variant until the caller decides which types match. No
+** pointers borrowed from the stack escape the observation. */
+l_sinline int observedtag (lua_State *L, int idx) {
   int tag = luaX_argumenttag(argumentview(L, idx));
-  if (l_likely(tag != LUA_TNONE)) return novariant(tag);
+  if (l_likely(tag != LUA_TNONE)) return tag;
   /* A published frame depth includes the function and guarantees space
   ** for LUA_MINSTACK more slots. Optional arguments in that interval
   ** are absent without consulting the writable stack. */
@@ -578,7 +580,13 @@ LUA_API int lua_type (lua_State *L, int idx) {
     unsigned depth = luaX_readframeview(&L->stack_gate);
     if (depth && cast_uint(idx) - depth < LUA_MINSTACK) return LUA_TNONE;
   }
-  return stacktype(L, idx);
+  return stacktag(L, idx);
+}
+
+
+LUA_API int lua_type (lua_State *L, int idx) {
+  int tag = observedtag(L, idx);
+  return tag == LUA_TNONE ? LUA_TNONE : novariant(tag);
 }
 
 
@@ -590,32 +598,13 @@ LUA_API const char *lua_typename (lua_State *L, int t) {
 
 
 LUA_API int lua_iscfunction (lua_State *L, int idx) {
-  TValue snapshot;
-  const TValue *o;
-  int result;
-  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
-  o = index2read(L, idx, &snapshot, owner);
-  result = ttislcf(o) || ttisCclosure(o);
-  luaX_leaveboundedvalue(L, owner);
-  return result;
-}
-
-
-static int __attribute__((noinline)) stackisinteger (lua_State *L, int idx) {
-  TValue snapshot;
-  const TValue *o;
-  int result;
-  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
-  o = index2read(L, idx, &snapshot, owner);
-  result = ttisinteger(o);
-  luaX_leaveboundedvalue(L, owner);
-  return result;
+  int tag = observedtag(L, idx);
+  return tagislcf(tag) || tag == LUA_VCCL;
 }
 
 
 LUA_API int lua_isinteger (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(argumentview(L, idx));
-  return tag != LUA_TNONE ? tag == LUA_VNUMINT : stackisinteger(L, idx);
+  return observedtag(L, idx) == LUA_VNUMINT;
 }
 
 
@@ -633,26 +622,14 @@ LUA_API int lua_isnumber (lua_State *L, int idx) {
 
 
 LUA_API int lua_isstring (lua_State *L, int idx) {
-  TValue snapshot;
-  const TValue *o;
-  int result;
-  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
-  o = index2read(L, idx, &snapshot, owner);
-  result = ttisstring(o) || cvt2str(o);
-  luaX_leaveboundedvalue(L, owner);
-  return result;
+  int tag = observedtag(L, idx);
+  return novariant(tag) == LUA_TSTRING || cvt2strtag(tag);
 }
 
 
 LUA_API int lua_isuserdata (lua_State *L, int idx) {
-  TValue snapshot;
-  const TValue *o;
-  int result;
-  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
-  o = index2read(L, idx, &snapshot, owner);
-  result = ttisfulluserdata(o) || ttislightuserdata(o);
-  luaX_leaveboundedvalue(L, owner);
-  return result;
+  int tag = observedtag(L, idx);
+  return tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA;
 }
 
 
@@ -818,22 +795,9 @@ LUA_API lua_Integer lua_tointegerx (lua_State *L, int idx, int *pisnum) {
 }
 
 
-static int __attribute__((noinline)) stacktoboolean (lua_State *L, int idx) {
-  TValue snapshot;
-  const TValue *o;
-  int result;
-  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
-  o = index2read(L, idx, &snapshot, owner);
-  result = !l_isfalse(o);
-  luaX_leaveboundedvalue(L, owner);
-  return result;
-}
-
-
 LUA_API int lua_toboolean (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(argumentview(L, idx));
-  return tag != LUA_TNONE ? tag != LUA_VNIL && tag != LUA_VFALSE
-                          : stacktoboolean(L, idx);
+  int tag = observedtag(L, idx);
+  return tag != LUA_TNONE && !tagisfalse(cast_byte(tag));
 }
 
 

@@ -353,10 +353,6 @@ l_sinline LUA_ARM_INLINE int luaX_claimcarrierstorage (lua_State *L, unsigned re
 }
 #endif
 
-l_sinline int luaX_tryunmarked (lua_State *L) {
-  return luaX_tryboundedscope(L, LUA_MARK_ACTIVE);
-}
-
 /* Foreign borrowers close the full gate and fence before joining the
 ** preferred carrier's short stack claim. */
 #if LUA_NATIVE_RESULT_VIEW

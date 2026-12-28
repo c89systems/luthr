@@ -284,6 +284,18 @@ static void check_call_sequence(lua_State *L) {
   lua_pop(L, 1);
 }
 
+static int check_function_arguments(lua_State *L) {
+  require(lua_iscfunction(L, 1) && lua_iscfunction(L, 2));
+  require(lua_isfunction(L, 3) && !lua_iscfunction(L, 3));
+  require(lua_isuserdata(L, 4) && !lua_isstring(L, 4));
+  require(!lua_toboolean(L, 5) && lua_type(L, 5) == LUA_TNONE);
+  lua_pushvalue(L, 1);
+  require(lua_iscfunction(L, -1) && lua_type(L, -1) == LUA_TFUNCTION);
+  lua_copy(L, 3, 1);
+  require(!lua_iscfunction(L, 1) && lua_isfunction(L, 1));
+  return 0;
+}
+
 static int check_boolean_argument(lua_State *L) {
   int value = lua_toboolean(L, 1);
   require(lua_isboolean(L, 1) && lua_isboolean(L, 2));
@@ -441,6 +453,11 @@ static int pop_copies(lua_State *L) {
 }
 
 static void check_calls(lua_State *L) {
+  require(luaL_loadstring(L, "local f,u=...; local function g() end; "
+                             "for i=1,600 do f(math.abs,f,g,u) end") == LUA_OK);
+  lua_pushcfunction(L, check_function_arguments);
+  lua_newuserdatauv(L, 1, 0);
+  require(lua_pcall(L, 2, 0, 0) == LUA_OK);
   check_callback_binding(L);
   check_loop_bindings(L);
   check_index_append(L, copy_key);

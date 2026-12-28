@@ -14,10 +14,11 @@
 
 
 #if !defined(LUA_NOCVTN2S)
-#define cvt2str(o)	ttisnumber(o)
+#define cvt2strtag(t)	(novariant(t) == LUA_TNUMBER)
 #else
-#define cvt2str(o)	0	/* no conversion from numbers to strings */
+#define cvt2strtag(t)	0	/* no conversion from numbers to strings */
 #endif
+#define cvt2str(o)	cvt2strtag(rawtt(o))
 
 
 #if !defined(LUA_NOCVTS2N)
