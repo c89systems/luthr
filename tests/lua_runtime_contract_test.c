@@ -1152,8 +1152,67 @@ done:
   return failed;
 }
 
+static int exercise_host_values(void) {
+  static const unsigned char source[] =
+      "assert(arg[0]=='' and arg[1]=='one' and arg[2]==''); "
+      "assert(text=='42' and flag==true); "
+      "assert(math.type(real)=='float' and real==42); "
+      "assert(math.type(whole)=='integer' and whole==-17); "
+      "assert(package.path=='first;last' and package.cpath=='only'); "
+      "assert(io==nil and os==nil and debug==nil); return 1,2";
+  const char *args[] = {"one", NULL};
+  luthr_lua_runtime *runtime = NULL;
+  luthr_lua_state *state;
+  int traceback, failed = 1;
+  int libs = LUTHR_LUA_RUNTIME_LIB_BASE | LUTHR_LUA_RUNTIME_LIB_MATH |
+             LUTHR_LUA_RUNTIME_LIB_PACKAGE;
+  if (luthr_lua_runtime_new(&runtime) != LUTHR_LUA_RUNTIME_OK)
+    return 1;
+  state = luthr_lua_runtime_state(runtime);
+  luthr_lua_pushboolean(state, 1);
+  if (luthr_lua_runtime_open_libs(runtime, libs) != LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_global_string(runtime, "text", "42") !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_global_boolean(runtime, "flag", -1) !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_global_number(runtime, "real", 42.0) !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_global_integer(runtime, "whole", -17) !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_package_path(runtime, "last") !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_prepend_package_path(runtime, "first") !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_set_package_cpath(runtime, "") !=
+          LUTHR_LUA_RUNTIME_OK ||
+      luthr_lua_runtime_prepend_package_cpath(runtime, "only") !=
+          LUTHR_LUA_RUNTIME_OK)
+    goto done;
+  for (traceback = 0; traceback <= 1; ++traceback) {
+    if (luthr_lua_runtime_set_traceback(runtime, traceback) !=
+            LUTHR_LUA_RUNTIME_OK ||
+        run_text(runtime, "error(1729)") != LUTHR_LUA_RUNTIME_ERR_RUNTIME ||
+        strstr(luthr_lua_runtime_error(runtime), "1729") == NULL ||
+        luthr_lua_gettop(state) != 1 ||
+        luthr_lua_runtime_run_buffer(runtime, source, sizeof(source) - 1, NULL,
+                                     2, args, 0) != LUTHR_LUA_RUNTIME_OK ||
+        *luthr_lua_runtime_error(runtime) || luthr_lua_gettop(state) != 1 ||
+        !luthr_lua_isboolean(state, 1) || !luthr_lua_toboolean(state, 1))
+      goto done;
+  }
+  failed = 0;
+done:
+  if (failed)
+    fprintf(stderr, "host values failed (%s)\n",
+            luthr_lua_runtime_error(runtime));
+  luthr_lua_runtime_free(runtime);
+  return failed;
+}
+
 static int run_case(const char *name) {
   size_t index;
+  if (strcmp(name, "host_values") == 0)
+    return exercise_host_values();
   if (strcmp(name, "trace_observer") == 0) {
     return exercise_trace_observer();
   }

@@ -1393,7 +1393,7 @@ foreach(linkage IN ITEMS static shared)
   luthr_c89(lua_contract_${linkage})
   target_link_libraries(lua_contract_${linkage} PRIVATE luthr_${linkage})
   foreach(case IN ITEMS large_arguments large_results large_yields
-      trace_observer trace_limits full_host_frame host_frame_setup_oom host_frame_handler_oom
+      trace_observer trace_limits host_values full_host_frame host_frame_setup_oom host_frame_handler_oom
       closed_error close_error_replaced protected_limit
       xprotected_limit xhandler_limit xhandler_error_limit xhandler_normal gc_limit
       gc_coroutine_limit gc_finite gc_close_limit gc_close_after_limit native_gc_hooks
