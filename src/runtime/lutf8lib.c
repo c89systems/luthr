@@ -36,12 +36,11 @@
 #define iscontp(p)	iscont(*(p))
 
 
-/* from strlib */
-/* translate a relative string position: negative means back from end */
+/* Keep positions in Lua integer width until bounds have been checked. */
 static lua_Integer u_posrelat (lua_Integer pos, size_t len) {
   if (pos >= 0) return pos;
-  else if (0u - (size_t)pos > len) return 0;
-  else return (lua_Integer)len + pos + 1;
+  else if (pos < -cast_st2S(len)) return 0;
+  else return cast_st2S(len) + pos + 1;
 }
 
 
@@ -85,34 +84,46 @@ static const char *utf8_decode (const char *s, l_uint32 *val, int strict) {
 }
 
 
+/* Return the count or the negated one-based position of the first error.
+** Only a bounded leaf call may omit the state and skip polling. */
+static lua_Integer utf8count (lua_State *L, const char *s, lua_Integer first,
+                              lua_Integer last, int strict) {
+  lua_Integer count = 0;
+  unsigned work = 0;
+  const char *cursor = s + (first - 1);
+  while (cursor < s + last) {
+    const char *next = utf8_decode(cursor, NULL, strict);
+    if (next == NULL) return -ct_diff2S(cursor - s) - 1;
+    cursor = next;
+    count++;
+    if (L != NULL) luaQ_work(L, &work);
+  }
+  return count;
+}
+
+
 /*
 ** utf8len(s [, i [, j [, lax]]]) --> number of characters that
 ** start in the range [i,j], or nil + current position if 's' is not
 ** well formed in that interval
 */
 int luaB_utf8len (lua_State *L) {
-  lua_Integer n = 0;  /* counter for the number of characters */
-  unsigned work = 0;
+  lua_Integer n;
   LuaNativeRoot root;
   size_t len;  /* string length in bytes */
   const char *s = luaL_rootstring(L, 1, &root, &len);
   lua_Integer posi = u_posrelat(luaL_optinteger(L, 2, 1), len);
   lua_Integer posj = u_posrelat(luaL_optinteger(L, 3, -1), len);
   int lax = lua_toboolean(L, 4);
-  luaL_argcheck(L, 1 <= posi && --posi <= (lua_Integer)len, 2,
+  luaL_argcheck(L, 1 <= posi && posi - 1 <= cast_st2S(len), 2,
                    "initial position out of bounds");
-  luaL_argcheck(L, --posj < (lua_Integer)len, 3,
+  luaL_argcheck(L, posj <= cast_st2S(len), 3,
                    "final position out of bounds");
-  while (posi <= posj) {
-    const char *s1 = utf8_decode(s + posi, NULL, !lax);
-    if (s1 == NULL) {  /* conversion error? */
-      luaL_pushfail(L);  /* return fail ... */
-      lua_pushinteger(L, posi + 1);  /* ... and current position */
-      return luaL_rootresult(L, &root, 1, 2);
-    }
-    posi = ct_diff2S(s1 - s);
-    n++;
-    luaQ_work(L, &work);
+  n = utf8count(L, s, posi, posj, !lax);
+  if (n < 0) {
+    luaL_pushfail(L);
+    lua_pushinteger(L, -n);
+    return luaL_rootresult(L, &root, 1, 2);
   }
   lua_pushinteger(L, n);
   return luaL_rootresult(L, &root, 1, 1);
@@ -122,8 +133,8 @@ int luaB_utf8len (lua_State *L) {
 ** bytes, and leave coercion and argument errors to the library frame. */
 int luaB_leafutf8len (StkId func, int nargs, TValue *results) {
   const TValue *input = s2v(func + 1);
-  lua_Integer first = 1, last = -1, count = 0;
-  const char *bytes, *cursor, *finish;
+  lua_Integer first = 1, last = -1, count;
+  const char *bytes;
   size_t len;
   int strict;
   if (!ttisstring(input)) return -1;
@@ -139,22 +150,18 @@ int luaB_leafutf8len (StkId func, int nargs, TValue *results) {
   }
   first = u_posrelat(first, len);
   last = u_posrelat(last, len);
-  if (first <= 0 || cast_sizet(first - 1) > len ||
-      last < 0 || cast_sizet(last) > len) return -1;
+  if (first <= 0 || first - 1 > cast_st2S(len) || last > cast_st2S(len))
+    return -1;
   strict = nargs < 4 || l_isfalse(s2v(func + 4));
-  finish = bytes + last;
-  for (cursor = bytes + first - 1; cursor < finish; count++) {
-    const char *next = utf8_decode(cursor, NULL, strict);
-    if (next == NULL) {
+  count = utf8count(NULL, bytes, first, last, strict);
+  if (count < 0) {
 #if defined(LUA_FAILISFALSE)
-      setbfvalue(results);
+    setbfvalue(results);
 #else
-      setnilvalue(results);
+    setnilvalue(results);
 #endif
-      setivalue(results + 1, ct_diff2S(cursor - bytes) + 1);
-      return 2;
-    }
-    cursor = next;
+    setivalue(results + 1, -count);
+    return 2;
   }
   setivalue(results, count);
   return 1;
