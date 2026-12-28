@@ -706,11 +706,7 @@ const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
 const char *luaO_pushfstring (lua_State *L, const char *fmt, ...) {
   const char *msg;
   va_list argp;
-  va_start(argp, fmt);
-  msg = luaO_pushvfstring(L, fmt, argp);
-  va_end(argp);
-  if (msg == NULL)  /* error? */
-    luaD_throw(L, LUA_ERRMEM);
+  pushvfstring(L, argp, fmt, msg);
   return msg;
 }
 

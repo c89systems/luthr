@@ -83,7 +83,9 @@ static void owned(lua_State *state, int managed) {
   policy.hookmask = LUA_MASKCOUNT;
   policy.hook = policy_hook;
   policy.release = release_policy;
+  require(luaCP_current() == NULL);
   luaCP_begin(&policy, &scope);
+  require(luaCP_current() == &policy);
   lua_gc(state, LUA_GCSTOP);
   lua_newtable(state);
   lua_pushinteger(state, 0);
@@ -140,6 +142,7 @@ static void owned(lua_State *state, int managed) {
   luaX_unlockstate(state);
   require(state->stack_gate.word == 0);
   luaCP_end(&scope);
+  require(luaCP_current() == NULL);
   luaX_lockstate(state);
   luaCP_bind(state, NULL);
   luaX_unlockstate(state);

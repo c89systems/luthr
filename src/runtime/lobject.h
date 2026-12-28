@@ -516,51 +516,37 @@ typedef union UValue {
 } UValue;
 
 
-/*
-** Header for userdata with user values;
-** memory area follows the end of this structure.
-*/
+/* Both layouts expose these fields through Udata. Keep the payload lock
+** separate from the lock protecting references visible to the collector. */
+#define UdataHeader \
+  CommonHeader; \
+  unsigned short nuvalue; \
+  uint32_t metatable_version; \
+  lu_byte task_flags; \
+  unsigned file_users;  /* stream lease count and probe/close flags */ \
+  size_t len;  /* payload bytes */ \
+  uint64_t finalizer_order; \
+  LuaObjectLock access; \
+  LuaObjectLock payload_access; \
+  struct Table *metatable; \
+  GCObject *gclist; \
+  uintptr_t sharing
+
 typedef struct Udata {
-  CommonHeader;
-  unsigned short nuvalue;  /* number of user values */
-  uint32_t metatable_version;  /* separate from the split user values */
-  lu_byte task_flags;
-  unsigned file_users;  /* stream lease count and probe/close flags */
-  size_t len;  /* number of bytes */
-  uint64_t finalizer_order;
-  LuaObjectLock access;
-  LuaObjectLock payload_access;  /* opaque native bytes, not collector edges */
-  struct Table *metatable;
-  GCObject *gclist;
-  uintptr_t sharing;
+  UdataHeader;
   uint64_t sequence;  /* split user values only; absent when nuvalue is zero */
   UValue uv[1];  /* user values */
 } Udata;
 
 
-/*
-** Header for userdata with no user values. Both forms have the same
-** prefix through 'sharing'. The sole managed field is an atomic metatable
-** pointer, so this form needs no sequence for split user values.
-** This structure here is used only to compute the correct size for
-** this representation. (The 'bindata' field in its end ensures correct
-** alignment for binary data following this header.)
-*/
+/* Without user values the atomic metatable needs no sequence. Use this
+** layout only to compute the aligned offset of the binary payload. */
 typedef struct Udata0 {
-  CommonHeader;
-  unsigned short nuvalue;  /* number of user values */
-  uint32_t metatable_version;
-  lu_byte task_flags;
-  unsigned file_users;
-  size_t len;  /* number of bytes */
-  uint64_t finalizer_order;
-  LuaObjectLock access;
-  LuaObjectLock payload_access;
-  struct Table *metatable;
-  GCObject *gclist;
-  uintptr_t sharing;
+  UdataHeader;
   union {LUAI_MAXALIGN;} bindata;
 } Udata0;
+
+#undef UdataHeader
 
 
 /* compute the offset of the memory area of a userdata */

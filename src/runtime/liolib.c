@@ -579,9 +579,8 @@ static int f_lines (lua_State *L) {
 
 
 /*
-** Return an iteration function for 'io.lines'. If file has to be
-** closed, also returns the file itself as a second result (to be
-** closed as the state at the exit of a generic for).
+** Return the iterator for 'io.lines'. An opened file is the fourth
+** result so a generic for loop closes it on exit.
 */
 static int io_lines (lua_State *L) {
   int toclose;

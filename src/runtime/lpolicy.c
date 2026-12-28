@@ -9,9 +9,7 @@
 #include "luthr_hook_policy.h"
 
 LuaPolicy *luaCP_current (void) {
-  LuaThreadContext *thread = luaE_threadcontext();
-  LuaExecution *execution = luaE_resolvestack(thread)->execution;
-  return execution != NULL ? execution->policy : thread->policy;
+  return luaX_contextpolicy(luaE_getnativestackcontext());
 }
 
 void luaCP_retain (LuaPolicy *policy) {
