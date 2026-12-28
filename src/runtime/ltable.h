@@ -781,7 +781,6 @@ l_sinline Node *luaH_hashnodes (const Table *table, unsigned index) {
     __atomic_load_n(&luaH_part(directory, index)->nodes, __ATOMIC_ACQUIRE);
 }
 
-LUAI_FUNC l_mem luaH_tablework (const Table *);
 LUAI_FUNC l_mem luaH_arrayslots (const Table *);
 LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 

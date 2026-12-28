@@ -1395,7 +1395,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
   GCObject *dead = NULL, *o, *finalizing = NULL;
   GCObject **finalizers = &L->task_finalizers;
   GCObject **finalizing_tail = &finalizing;
-  size_t bytes = 0, reclaimed = task ? sweeptaskpages(L, scan, &dead) : 0;
+  size_t live = 0, reclaimed = task ? sweeptaskpages(L, scan, &dead) : 0;
   size_t finalizing_bytes = 0;
   StkId slot;
   while ((o = *link) != end) {
@@ -1483,15 +1483,13 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
   if (task) {
     L->task_string = NULL;
     *finalizers = NULL;
-  }
-  if (task) {
     lua_assert(reclaimed <= L->task_owner->heap.live_bytes);
-    bytes = L->task_owner->heap.live_bytes - reclaimed;
+    live = L->task_owner->heap.live_bytes - reclaimed;
     if (scan >= NURSERY_TASK_FULL)
-      prunetaskroots(L, scan == NURSERY_TASK_ROOTS || bytes == 0);
-    pacenursery(L, bytes);
+      prunetaskroots(L, scan == NURSERY_TASK_ROOTS || live == 0);
+    pacenursery(L, live);
     L->task_owner->heap.old_objects = L->task_objects;
-    L->task_owner->heap.old_bytes = bytes - finalizing_bytes;
+    L->task_owner->heap.old_bytes = live - finalizing_bytes;
     lua_assert(finalizing_bytes <= TASK_MATURE_BYTES + TASK_YOUNG_BYTES);
     L->task_owner->heap.finalizing_bytes = cast_uint(finalizing_bytes);
     if (finalizing != NULL) {
@@ -1499,7 +1497,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
       L->task_objects = finalizing;
     }
   }
-  if (dead == NULL && reclaimed == 0) return bytes;
+  if (dead == NULL && reclaimed == 0) return live;
   /* A later safepoint can widen top. Discard stale registers before freeing
   ** any of their referents, including frees that release admission. */
   for (slot = L->top.p; slot < L->stack_last.p + EXTRA_STACK; slot++)
@@ -1510,7 +1508,7 @@ static size_t sweepnursery (lua_State *L, GCObject **link, NurseryScan scan) {
   }
   else freeconstruction(L, dead);
   luaM_flushdebt(L);
-  return bytes;
+  return live;
 }
 
 static int cansteptask (lua_State *L) {

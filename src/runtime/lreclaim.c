@@ -340,6 +340,19 @@ static GCObject *takework (lua_State *owner) {
   return head;
 }
 
+/* Caller holds world.mutex. Only a successful claim retains its owner. */
+static GCObject *takeavailable (LuaWorld *world, lua_State **owner) {
+  lua_State *current = __atomic_load_n(&world->reclaimers, __ATOMIC_RELAXED);
+  for (; current != NULL; current = current->reclaim_next) {
+    GCObject *work = takework(current);
+    if (work != NULL) {
+      *owner = current;
+      return work;
+    }
+  }
+  return NULL;
+}
+
 static int canpark (lua_State *L) {
   return L->world_depth == 0 && L->object_scopes == NULL &&
          luaW_scope(L).heap == 0;
@@ -448,11 +461,7 @@ void luaC_reclaim (lua_State *L) {
         /* A concurrent sweeper can have published garbage on any execution.
         ** An allocation retry must reclaim available storage from all of them,
         ** without waiting on already-claimed native destruction callbacks. */
-        for (owner = __atomic_load_n(&world->reclaimers, __ATOMIC_RELAXED);
-             owner != NULL; owner = owner->reclaim_next) {
-          work = takework(owner);
-          if (work != NULL) break;
-        }
+        work = takeavailable(world, &owner);
       }
       if (work == NULL) {
         if (L->reclaim_registered && L->reclaim_workers == 0)
@@ -487,14 +496,10 @@ void luaC_assistreclaim (lua_State *L) {
   L->native_depth++;
   while (budget != 0) {
     lua_State *owner;
-    GCObject *work = NULL;
+    GCObject *work;
     lu_mem done;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
-    for (owner = __atomic_load_n(&world->reclaimers, __ATOMIC_RELAXED);
-         owner != NULL; owner = owner->reclaim_next) {
-      work = takework(owner);
-      if (work != NULL) break;
-    }
+    work = takeavailable(world, &owner);
     if (work == NULL) {
       /* Outstanding claims are bounded private batches. No shared work is
       ** available to pay this allocation's debt; waiting could depend on a

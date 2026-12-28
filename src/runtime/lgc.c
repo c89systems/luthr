@@ -92,8 +92,6 @@ static lu_mem sweepwork (lua_State *L, lu_mem budget, int complete);
 static void waitcollection (lua_State *L);
 static void entersweep (lua_State *L);
 static void setidledebt (global_State *g);
-static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *object,
-                       int quiescent);
 static void finishyoung (lua_State *L, global_State *g, l_mem marked);
 static void atomic2gen (lua_State *L, global_State *g);
 static int checkmajorminor (lua_State *L, global_State *g);
@@ -1667,7 +1665,7 @@ static int preparemode (lua_State *L, Table *h) {
 }
 
 
-static l_mem traversetable (LuaTraceWork *work, Table *h) {
+static void traversetable (LuaTraceWork *work, Table *h) {
   global_State *g = work->global;
   LuaRecordShape keys = luaH_recordshape(h->node);
   traceobjectN(work, h->metatable);
@@ -1689,7 +1687,6 @@ static l_mem traversetable (LuaTraceWork *work, Table *h) {
         linkwork(&work->allweak, obj2gco(h));
       break;
   }
-  return keys != 0 ? 2 + cast(l_mem, luaH_recordcount(keys)) : luaH_tablework(h);
 }
 
 
@@ -1736,69 +1733,114 @@ unsigned luaC_objectchunk (GCObject *object, unsigned first, unsigned count,
   return n;
 }
 
-static l_mem traverseudata (LuaTraceWork *work, Udata *u) {
+static void traverseudata (LuaTraceWork *work, Udata *u) {
   int i;
   traceobjectN(work, u->metatable);
   for (i = 0; i < u->nuvalue; i++)
     tracevalue(work, &u->uv[i].uv);
   genlink(work, obj2gco(u));
-  return 1 + u->nuvalue;
 }
 
-
-/*
-** Traverse a prototype. (While a prototype is being build, its
-** arrays can be larger than needed; the extra slots are filled with
-** NULL, so the use of 'markobjectN')
-*/
-
-
-static l_mem traverseCclosure (LuaTraceWork *work, CClosure *cl) {
+static void traverseCclosure (LuaTraceWork *work, CClosure *cl) {
   int i;
   for (i = 0; i < cl->nupvalues; i++)  /* mark its upvalues */
     tracevalue(work, &cl->upvalue[i]);
-  return 1 + cl->nupvalues;
+  genlink(work, obj2gco(cl));
 }
 
 /*
 ** Traverse a Lua closure, marking its prototype and its upvalues.
 ** (Both can be NULL while closure is being created.)
 */
-static l_mem traverseLclosure (LuaTraceWork *work, LClosure *cl) {
+static void traverseLclosure (LuaTraceWork *work, LClosure *cl) {
   int i;
   traceobjectN(work, cl->p);
   for (i = 0; i < cl->nupvalues; i++) {  /* visit its upvalues */
     UpVal *uv = cl->upvals[i];
     traceobjectN(work, uv);
   }
-  return 1 + cl->nupvalues;
+  genlink(work, obj2gco(cl));
 }
 
 
-/*
-** Traverse a thread, marking the elements in the stack up to its top
-** and cleaning the rest of the stack in the final traversal. That
-** ensures that the entire stack have valid (non-dead) objects.
-** Threads have no barriers. In gen. mode, old threads must be visited
-** at every cycle, because they might point to young objects.  In inc.
-** mode, the thread can still be modified before the end of the cycle,
-** and therefore it must be visited again in the atomic phase. To ensure
-** these visits, threads must return to a gray list if they are not new
-** (which can only happen in generational mode) or if the traverse is in
-** the propagate phase (which can only happen in incremental mode).
-*/
-
-
-
-/*
-** traverse one gray object, turning it to black. Return an estimate
-** of the number of slots traversed.
-*/
-
-static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
+/* An old thread may acquire young references without a heap write barrier.
+** Snapshot its stack once per epoch and remember it for the next minor. */
+static int scanthread (lua_State *L, LuaTraceWork *work, GCObject *o,
                        int quiescent) {
   global_State *g = G(L);
-  int reservation = 0;
+  lua_State *thread = gco2th(o);
+  if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) !=
+      luaC_traceepoch(g)) {
+    int reservation = quiescent ? 2 : luaX_trytracestack(thread);
+    if (reservation == 0) {
+      if (!luaC_snapshotparked(L, thread)) return 0;
+    }
+    else {
+      luaC_snapshot(L, thread);
+      luaX_endreserve(thread, reservation);
+    }
+  }
+  work->marked += cast(l_mem, thread->trace_bytes);
+  blacken(work, o);
+  if (luaC_kind(g) == KGC_GENMINOR && isold(o)) linkwork(&work->grayagain, o);
+  return 1;
+}
+
+
+static int scanproto (lua_State *L, LuaTraceWork *work, GCObject *o,
+                      int quiescent) {
+  global_State *g = G(L);
+  Proto *proto = gco2p(o);
+  lua_State *builder = __atomic_load_n(&proto->builder, __ATOMIC_ACQUIRE);
+  int reservation = builder != NULL && !quiescent
+    ? luaX_tryreserve(builder) : 2;
+  if (reservation == 0) {
+    /* Even a cached snapshot needs stable ownership while consuming its
+    ** remembered age. The parked builder cannot resume under this mutex. */
+    luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+    if (!__atomic_load_n(&builder->root_waiting, __ATOMIC_RELAXED)) {
+      luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+      return 0;
+    }
+  }
+  if (builder != NULL) luaC_traceobject(L, obj2gco(builder));
+  luaC_snapshotproto(L, proto);
+  work->marked += cast(l_mem, proto->trace_bytes);
+  blacken(work, o);
+  genlink(work, o);
+  if (reservation == 0)
+    luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  else if (builder != NULL) luaX_endreserve(builder, reservation);
+  return 1;
+}
+
+
+/* The collector owns a stable payload through quiescence or a reservation.
+** Establish weak mode before charging or blackening a table. */
+static int scanowned (lua_State *L, LuaTraceWork *work, GCObject *o,
+                      int quiescent) {
+  if (o->tt == LUA_VTABLE) {
+    if (quiescent) luaH_syncatomic(gco2t(o));
+    else if (!preparemode(L, gco2t(o))) return 0;
+  }
+  work->marked += luaC_objsize(o);
+  blacken(work, o);
+  switch (o->tt) {
+    case LUA_VTABLE: traversetable(work, gco2t(o)); break;
+    case LUA_VUSERDATA: traverseudata(work, gco2u(o)); break;
+    case LUA_VLCL: traverseLclosure(work, gco2lcl(o)); break;
+    case LUA_VCCL: traverseCclosure(work, gco2ccl(o)); break;
+    default: lua_assert(0); break;
+  }
+  return 1;
+}
+
+
+/* Return zero to defer the object. Concurrent readers can also return
+** a negative result to request a scan under stable ownership. */
+static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
+                      int quiescent) {
+  int scanned, reservation;
   uintptr_t *sharing = luaA_sharing(o);
   if (sharing != NULL) {
     uintptr_t state = __atomic_load_n(sharing, __ATOMIC_ACQUIRE);
@@ -1807,55 +1849,17 @@ static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
     ** links concurrently instead of walking it under root-phase ownership. */
     if ((state & LUA_OBJECT_SHARED) && next != NULL) markwork(work, next);
   }
-  if (o->tt == LUA_VTHREAD) {
-    lua_State *thread = gco2th(o);
-    if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) !=
-        luaC_traceepoch(g)) {
-      int reservation = quiescent ? 2 : luaX_trytracestack(thread);
-      if (reservation == 0) {
-        if (!luaC_snapshotparked(L, thread)) return 0;
-      }
-      else {
-        luaC_snapshot(L, thread);
-        luaX_endreserve(thread, reservation);
-      }
-    }
-    work->marked += cast(l_mem, thread->trace_bytes);
-    blacken(work, o);
-    if (luaC_kind(g) == KGC_GENMINOR && isold(o)) linkwork(&work->grayagain, o);
-    return 1;
-  }
-  if (o->tt == LUA_VPROTO) {
-    Proto *proto = gco2p(o);
-    lua_State *builder = __atomic_load_n(&proto->builder, __ATOMIC_ACQUIRE);
-    int reservation = builder != NULL && !quiescent
-      ? luaX_tryreserve(builder) : 2;
-    if (reservation == 0) {
-      /* Even a cached snapshot needs stable ownership while consuming its
-      ** remembered age. The parked builder cannot resume under this mutex. */
-      luaX_checksync(pthread_mutex_lock(&g->world.mutex));
-      if (!__atomic_load_n(&builder->root_waiting, __ATOMIC_RELAXED)) {
-        luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
-        return 0;
-      }
-    }
-    if (builder != NULL) luaC_traceobject(L, obj2gco(builder));
-    luaC_snapshotproto(L, proto);
-    work->marked += cast(l_mem, proto->trace_bytes);
-    blacken(work, o);
-    genlink(work, o);
-    if (reservation == 0)
-      luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
-    else if (builder != NULL) luaX_endreserve(builder, reservation);
-    return 1;
-  }
+  if (o->tt == LUA_VTHREAD) return scanthread(L, work, o, quiescent);
+  if (o->tt == LUA_VPROTO) return scanproto(L, work, o, quiescent);
   if (l_unlikely(o->tt == LUA_VROOTSNAPSHOT)) {
     scanrootsnapshot(work, gco2roots(o));
     return 1;
   }
-  if (!quiescent && (o->tt == LUA_VUPVAL || o->tt == LUA_VLCL ||
-      o->tt == LUA_VCCL || o->tt == LUA_VUSERDATA)) {
-    int scanned = luaC_scanvalues(L, work, o);
+  lua_assert(o->tt == LUA_VTABLE || o->tt == LUA_VUPVAL ||
+             o->tt == LUA_VLCL || o->tt == LUA_VCCL || o->tt == LUA_VUSERDATA);
+  if (!quiescent) {
+    scanned = o->tt == LUA_VTABLE ? luaC_scanstrong(L, work, gco2t(o))
+                                  : luaC_scanvalues(L, work, o);
     if (scanned >= 0) return scanned;
   }
   if (o->tt == LUA_VUPVAL) {
@@ -1867,36 +1871,12 @@ static int scantrace (lua_State *L, LuaTraceWork *work, GCObject *o,
     genlink(work, o);
     return 1;
   }
-  if (o->tt == LUA_VTABLE && !quiescent) {
-    int scanned = luaC_scanstrong(L, work, gco2t(o));
-    if (scanned >= 0) return scanned;
-  }
-  if (!quiescent && !(reservation = luaA_tryscan(L, o))) return 0;
-  if (o->tt == LUA_VTABLE) {
-    Table *table = gco2t(o);
-    if (quiescent) luaH_syncatomic(table);
-    if (reservation && !preparemode(L, table)) {
-      luaA_endscan(L, o, reservation);
-      return 0;
-    }
-    work->marked += luaC_objsize(o);
-    blacken(work, o);
-    traversetable(work, table);
-  }
-  else {
-    work->marked += luaC_objsize(o);
-    blacken(work, o);
-    switch (o->tt) {
-      case LUA_VUSERDATA: traverseudata(work, gco2u(o)); break;
-      case LUA_VLCL:
-        traverseLclosure(work, gco2lcl(o)); genlink(work, o); break;
-      case LUA_VCCL:
-        traverseCclosure(work, gco2ccl(o)); genlink(work, o); break;
-      default: lua_assert(0); break;
-    }
-  }
-  if (reservation) luaA_endscan(L, o, reservation);
-  return 1;
+  if (quiescent) return scanowned(L, work, o, 1);
+  reservation = luaA_tryscan(L, o);
+  if (!reservation) return 0;
+  scanned = scanowned(L, work, o, 0);
+  luaA_endscan(L, o, reservation);
+  return scanned;
 }
 
 /* Runnable payload work and phase admission are different resources. An

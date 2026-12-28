@@ -2532,29 +2532,6 @@ lu_mem luaH_size (const Table *owner, const Table *layout) {
   return sz;
 }
 
-l_mem luaH_tablework (const Table *table) {
-  l_mem size = 1 + table->asize;
-  unsigned i, parts = luaH_hashparts(table);
-  for (i = 0; i < parts; ++i) {
-    size += 2 * cast(l_mem, luaH_nodesize(luaH_hashnodes(table, i)));
-    if (i != 0) {
-      LuaIntHash *integers = luaH_partintegers(table, i);
-      if (integers != NULL) {
-        size += integers->size;
-        if (integers->flags & LUA_INT_DIRECTORY) {
-          unsigned j;
-          for (j = 0; j < integers->size; ++j) {
-            LuaIntHash *page = luaH_intpageat(integers, j);
-            if (page != NULL) size += page->size;
-          }
-        }
-      }
-      size += luaH_partslots(luaH_partarray(table, i));
-    }
-  }
-  return size;
-}
-
 l_mem luaH_arrayslots (const Table *table) {
   l_mem size = table->asize;
   unsigned i, parts = luaH_hashparts(table);

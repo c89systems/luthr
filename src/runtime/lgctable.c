@@ -278,21 +278,20 @@ luaAT_entry(, int, luaC_scanstrong,
     const LuaHashPart *part = directory != NULL ? luaH_part(directory, i) : NULL;
     if (i != 0) {
       const LuaPartArray *array = __atomic_load_n(&part->array, __ATOMIC_ACQUIRE);
-      unsigned block, count = luaH_partblockcount(array);
+      unsigned block, blocks = luaH_partblockcount(array);
       LuaIntHash *integers = references ? NULL :
         __atomic_load_n(&directory->integers[i - 1], __ATOMIC_ACQUIRE);
+      unsigned index, leaves;
       view.node = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
-      {
-        unsigned index, count = luaH_intleafcount(integers);
-        for (index = 0; index < count; ++index) {
-          uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
-          LuaIntHash *leaf = luaH_intscanleaf(integers, index);
-          if ((index % TRACE_SLOTS == 0) && luaW_stopped(&G(L)->world)) return 0;
-          if (!scanintvalues(L, work, table, part, i, integers, leaf, revision))
-            return 0;
-        }
+      leaves = luaH_intleafcount(integers);
+      for (index = 0; index < leaves; ++index) {
+        uint64_t revision = __atomic_load_n(&part->version, __ATOMIC_ACQUIRE);
+        LuaIntHash *leaf = luaH_intscanleaf(integers, index);
+        if ((index % TRACE_SLOTS == 0) && luaW_stopped(&G(L)->world)) return 0;
+        if (!scanintvalues(L, work, table, part, i, integers, leaf, revision))
+          return 0;
       }
-      for (block = 0; block < count; ++block) {
+      for (block = 0; block < blocks; ++block) {
         Value *slots = luaH_partblockview(array, block);
         if (slots == NULL || luaH_partinteger(slots)) continue;
         view.arraydata = cast(uintptr_t, slots);
