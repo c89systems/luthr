@@ -8,11 +8,17 @@ function(luthr_test_program name source)
   endif()
 endfunction()
 
+# Single-source C99 fixtures use the target name as the source basename.
+# Keep linkage explicit at each call site.
+function(luthr_c99_test name)
+  luthr_test_program(${name} "${name}.c")
+  set_target_properties(${name} PROPERTIES C_STANDARD 99)
+  target_compile_options(${name} PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(${name} PRIVATE ${ARGN})
+endfunction()
+
 if(LUTHR_THREAD_SANITIZER)
-  luthr_test_program(race_detector_test race_detector_test.c)
-  set_target_properties(race_detector_test PROPERTIES C_STANDARD 99)
-  target_compile_options(race_detector_test PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(race_detector_test PRIVATE luthr_shared)
+  luthr_c99_test(race_detector_test luthr_shared)
   add_test(NAME race_detector COMMAND "${CMAKE_COMMAND}"
     "-Dprogram=$<TARGET_FILE:race_detector_test>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/ExpectRace.cmake")
@@ -62,30 +68,21 @@ target_link_libraries(sdk_consumer_smoke PRIVATE luthr_shared)
 add_test(NAME sdk_consumer_smoke COMMAND sdk_consumer_smoke)
 set_tests_properties(sdk_consumer_smoke PROPERTIES LABELS "unit;facade;memcheck" TIMEOUT 10)
 
-luthr_test_program(native_dispatch_test native_dispatch_test.c)
-set_target_properties(native_dispatch_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_dispatch_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(native_dispatch_test PRIVATE luthr_shared)
+luthr_c99_test(native_dispatch_test luthr_shared)
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME native_dispatch_${collector} COMMAND native_dispatch_test ${collector})
   set_tests_properties(native_dispatch_${collector}
     PROPERTIES LABELS "smoke;unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
 
-luthr_test_program(host_coroutine_test host_coroutine_test.c)
-set_target_properties(host_coroutine_test PROPERTIES C_STANDARD 99)
-target_compile_options(host_coroutine_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(host_coroutine_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(host_coroutine_test luthr_static Threads::Threads)
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME host_coroutine_${collector} COMMAND host_coroutine_test ${collector})
   set_tests_properties(host_coroutine_${collector} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(native_sdk_test native_sdk_test.c)
-set_target_properties(native_sdk_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_sdk_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(native_sdk_test PRIVATE luthr_shared)
+luthr_c99_test(native_sdk_test luthr_shared)
 add_test(NAME native_sdk COMMAND native_sdk_test)
 set_tests_properties(native_sdk PROPERTIES LABELS "unit;runtime;memcheck" TIMEOUT 10)
 foreach(collector IN ITEMS incremental generational)
@@ -111,10 +108,7 @@ foreach(case IN ITEMS results notifications callback_budget callback_automatic c
 endforeach()
 
 if(NOT APPLE)
-luthr_test_program(native_loop_test native_loop_test.c)
-set_target_properties(native_loop_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_loop_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(native_loop_test PRIVATE luthr_static)
+luthr_c99_test(native_loop_test luthr_static)
 target_link_options(native_loop_test PRIVATE -Wl,--wrap=mprotect -Wl,--wrap=luaH_claimwriter -Wl,--wrap=luaX_poll -Wl,--wrap=luaH_fillnewtables -Wl,--wrap=luaC_unbindtaskrow -Wl,--wrap=luaH_trygetloophash -Wl,--wrap=luaH_claimintegers -Wl,--wrap=luaH_borrowintegers -Wl,--wrap=luaM_resetemptypage)
 foreach(case IN ITEMS serial denied incremental generational cancel native_fields native_callbacks native_calls native_capture_race native_capture_reads_incremental native_capture_reads_generational native_append_incremental native_append_generational native_owner_incremental native_owner_generational native_results_incremental native_results_generational native_methods_incremental native_methods_generational lua_calls_incremental lua_calls_generational owned_row_fields_incremental owned_row_fields_generational indexed_incremental indexed_generational shared_hash_incremental shared_hash_generational shared_array_incremental shared_array_generational mixed_table_incremental mixed_table_generational)
   add_test(NAME native_loop_${case} COMMAND native_loop_test ${case})
@@ -125,10 +119,8 @@ endif()
 
 # These fixtures use the GNU linker's --wrap for runtime fault injection.
 if(NOT APPLE)
-luthr_test_program(scheduler_test scheduler_test.c)
-set_target_properties(scheduler_test PROPERTIES C_STANDARD 99)
-target_compile_options(scheduler_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
-target_link_libraries(scheduler_test PRIVATE luthr_static)
+luthr_c99_test(scheduler_test luthr_static)
+target_compile_options(scheduler_test PRIVATE ${luthr_tls_option})
 set(scheduler_clock_gettime clock_gettime)
 set(scheduler_timedwait pthread_cond_timedwait)
 if(LUTHR_TARGET STREQUAL "armhf-linux-musl")
@@ -204,10 +196,8 @@ set_tests_properties(scheduler_nursery_native_allocation_incremental
   scheduler_nursery_native_strings_incremental
   scheduler_nursery_native_strings_generational PROPERTIES TIMEOUT 30)
 
-luthr_test_program(native_lifecycle_test native_lifecycle_test.c)
-set_target_properties(native_lifecycle_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_lifecycle_test PRIVATE -Wall -Wextra -Werror ${luthr_tls_option})
-target_link_libraries(native_lifecycle_test PRIVATE luthr_static)
+luthr_c99_test(native_lifecycle_test luthr_static)
+target_compile_options(native_lifecycle_test PRIVATE ${luthr_tls_option})
 target_link_options(native_lifecycle_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=pthread_mutex_unlock -Wl,--wrap=luaCT_pause -Wl,--wrap=luaW_detach)
 foreach(case IN ITEMS affinity affinity_cancel native_route_cancel native_route_grow_cleanup
@@ -222,10 +212,7 @@ foreach(case IN ITEMS affinity affinity_cancel native_route_cancel native_route_
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(capture_cells_test capture_cells_test.c)
-set_target_properties(capture_cells_test PROPERTIES C_STANDARD 99)
-target_compile_options(capture_cells_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(capture_cells_test PRIVATE luthr_static)
+luthr_c99_test(capture_cells_test luthr_static)
 target_link_options(capture_cells_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaH_trygetsharedshortstr -Wl,--wrap=luaH_get
   -Wl,--wrap=luaH_trygetsharedshortstr_ordered
@@ -243,10 +230,7 @@ foreach(case IN ITEMS independent readers contended_binding access uncaptured op
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(execution_context_test execution_context_test.c)
-set_target_properties(execution_context_test PROPERTIES C_STANDARD 99)
-target_compile_options(execution_context_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(execution_context_test PRIVATE luthr_static)
+luthr_c99_test(execution_context_test luthr_static)
 target_link_options(execution_context_test PRIVATE -Wl,--wrap=luaE_getnativestackcontext)
 foreach(case IN ITEMS host managed borrow pair foreign publication native_work native_bounds)
   add_test(NAME execution_context_${case} COMMAND execution_context_test ${case})
@@ -254,16 +238,10 @@ foreach(case IN ITEMS host managed borrow pair foreign publication native_work n
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(api_region_test api_region_test.c)
-set_target_properties(api_region_test PROPERTIES C_STANDARD 99)
-target_compile_options(api_region_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(api_region_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(api_region_test luthr_static Threads::Threads)
 target_link_options(api_region_test PRIVATE -Wl,--wrap=luaW_enter)
 
-luthr_test_program(stack_admission_test stack_admission_test.c)
-set_target_properties(stack_admission_test PROPERTIES C_STANDARD 99)
-target_compile_options(stack_admission_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(stack_admission_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(stack_admission_test luthr_static Threads::Threads)
 target_link_options(stack_admission_test PRIVATE -Wl,--wrap=luaW_enter -Wl,--wrap=luaW_leave -Wl,--wrap=luaQ_wait -Wl,--wrap=luaX_waitvalues)
 foreach(case IN ITEMS fifo_incremental fifo_generational fifo_stack_incremental fifo_stack_generational retire_incremental retire_generational
     reuse_incremental reuse_generational world_stop_incremental world_stop_generational
@@ -274,10 +252,7 @@ foreach(case IN ITEMS fifo_incremental fifo_generational fifo_stack_incremental 
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(gc_admission_test gc_admission_test.c)
-set_target_properties(gc_admission_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_admission_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_admission_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(gc_admission_test luthr_static Threads::Threads)
 target_link_options(gc_admission_test PRIVATE -Wl,--wrap=luaW_stop -Wl,--wrap=luaQ_wait)
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME gc_admission_${collector} COMMAND gc_admission_test ${collector})
@@ -294,10 +269,7 @@ foreach(case IN ITEMS managed_incremental managed_generational foreign_increment
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(value_api_test value_api_test.c)
-set_target_properties(value_api_test PROPERTIES C_STANDARD 99)
-target_compile_options(value_api_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(value_api_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(value_api_test luthr_static Threads::Threads)
 target_link_options(value_api_test PRIVATE -Wl,--wrap=luaA_end
   -Wl,--wrap=luaA_getregistry)
 foreach(collector IN ITEMS incremental generational)
@@ -309,10 +281,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(table_read_test table_read_test.c)
-set_target_properties(table_read_test PROPERTIES C_STANDARD 99)
-target_compile_options(table_read_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(table_read_test PRIVATE luthr_static)
+luthr_c99_test(table_read_test luthr_static)
 target_link_options(table_read_test PRIVATE -Wl,--wrap=luaA_begin
   -Wl,--wrap=luaM_freeobjectbatch
   -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=luaS_eqstr -Wl,--wrap=luaM_free_
@@ -348,20 +317,14 @@ if(LUTHR_TARGET MATCHES "^(aarch64|armhf)-linux-")
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endif()
 
-luthr_test_program(gc_controller_test gc_controller_test.c)
-set_target_properties(gc_controller_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_controller_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_controller_test PRIVATE luthr_static)
+luthr_c99_test(gc_controller_test luthr_static)
 foreach(case IN ITEMS controller gate pair withdrawal transfers private_turnover single_incremental single_generational)
   add_test(NAME gc_controller_${case} COMMAND gc_controller_test ${case})
   set_tests_properties(gc_controller_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(gc_pacing_test gc_pacing_test.c)
-set_target_properties(gc_pacing_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_pacing_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_pacing_test PRIVATE luthr_static)
+luthr_c99_test(gc_pacing_test luthr_static)
 target_link_options(gc_pacing_test PRIVATE -Wl,--wrap=luaC_tracebatch
   -Wl,--wrap=luaC_sweepbatch -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop
   -Wl,--wrap=luaM_free_ -Wl,--wrap=luaM_releasepage)
@@ -386,10 +349,7 @@ foreach(case IN ITEMS overdue explicit overflow fast initial_mark finalizer_slic
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(allocation_pool_test allocation_pool_test.c)
-set_target_properties(allocation_pool_test PROPERTIES C_STANDARD 99)
-target_compile_options(allocation_pool_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(allocation_pool_test PRIVATE luthr_static)
+luthr_c99_test(allocation_pool_test luthr_static)
 target_link_options(allocation_pool_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaMP_initpage -Wl,--wrap=madvise)
 foreach(case IN ITEMS serial parallel batch cap init_gc control_lifetime remote_returns
@@ -399,10 +359,7 @@ foreach(case IN ITEMS serial parallel batch cap init_gc control_lifetime remote_
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(allocator_admission_test allocator_admission_test.c)
-set_target_properties(allocator_admission_test PROPERTIES C_STANDARD 99)
-target_compile_options(allocator_admission_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(allocator_admission_test PRIVATE luthr_static Threads::Threads)
+luthr_c99_test(allocator_admission_test luthr_static Threads::Threads)
 target_link_options(allocator_admission_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaQ_wake -Wl,--wrap=realloc)
 foreach(case IN ITEMS metadata_incremental metadata_generational callback_incremental callback_generational
@@ -414,19 +371,13 @@ foreach(case IN ITEMS metadata_incremental metadata_generational callback_increm
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(allocator_interposition_test allocator_interposition_test.c)
-set_target_properties(allocator_interposition_test PROPERTIES C_STANDARD 99)
-target_compile_options(allocator_interposition_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(allocator_interposition_test PRIVATE luthr_shared)
+luthr_c99_test(allocator_interposition_test luthr_shared)
 target_link_options(allocator_interposition_test PRIVATE -Wl,--export-dynamic-symbol=luaL_alloc)
 add_test(NAME allocator_interposition COMMAND allocator_interposition_test)
 set_tests_properties(allocator_interposition PROPERTIES
   LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 
-luthr_test_program(page_ownership_test page_ownership_test.c)
-set_target_properties(page_ownership_test PROPERTIES C_STANDARD 99)
-target_compile_options(page_ownership_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(page_ownership_test PRIVATE luthr_static)
+luthr_c99_test(page_ownership_test luthr_static)
 target_link_options(page_ownership_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaAL_enter -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaQ_poll -Wl,--wrap=luaW_stop -Wl,--wrap=luaS_trylongstr)
@@ -438,10 +389,7 @@ foreach(case IN ITEMS retained pressure private_cache coroutine_cache coroutine_
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(gc_availability_test gc_availability_test.c)
-set_target_properties(gc_availability_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_availability_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_availability_test PRIVATE luthr_static)
+luthr_c99_test(gc_availability_test luthr_static)
 target_link_options(gc_availability_test PRIVATE -Wl,--wrap=luaC_tracebatch
   -Wl,--wrap=luaC_scantrace
   -Wl,--wrap=luaW_waitcollector
@@ -456,10 +404,7 @@ foreach(case IN ITEMS defer_incremental defer_generational publish_incremental p
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(gc_scheduler_test gc_scheduler_test.c)
-set_target_properties(gc_scheduler_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_scheduler_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_scheduler_test PRIVATE luthr_static)
+luthr_c99_test(gc_scheduler_test luthr_static)
 target_link_options(gc_scheduler_test PRIVATE -Wl,--wrap=luaC_scantrace
   -Wl,--wrap=luaC_scansweep -Wl,--wrap=luaW_armtrace -Wl,--wrap=luaQ_poll)
 foreach(case IN ITEMS mark_incremental mark_generational sweep_incremental sweep_generational
@@ -472,10 +417,7 @@ foreach(case IN ITEMS mark_incremental mark_generational sweep_incremental sweep
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(gc_directory_test gc_directory_test.c)
-set_target_properties(gc_directory_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_directory_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_directory_test PRIVATE luthr_static)
+luthr_c99_test(gc_directory_test luthr_static)
 target_link_options(gc_directory_test PRIVATE -Wl,--wrap=luaM_flushdebt -Wl,--wrap=luaD_shrinkstack
   -Wl,--wrap=luaA_beginlock -Wl,--wrap=luaSC_notifygc)
 foreach(case IN ITEMS forward remembered notice publish_incremental publish_generational
@@ -487,10 +429,7 @@ foreach(case IN ITEMS forward remembered notice publish_incremental publish_gene
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(gc_requests_test gc_requests_test.c)
-set_target_properties(gc_requests_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_requests_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_requests_test PRIVATE luthr_static)
+luthr_c99_test(gc_requests_test luthr_static)
 target_link_options(gc_requests_test PRIVATE -Wl,--wrap=luaW_heapenter
   -Wl,--wrap=luaW_heapleave
   -Wl,--wrap=luaW_collectenter -Wl,--wrap=luaW_trycollectenter
@@ -509,10 +448,7 @@ foreach(case IN ITEMS incremental generational explicit explicit_trace_slice sto
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(gc_reclamation_test gc_reclamation_test.c)
-set_target_properties(gc_reclamation_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_reclamation_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_reclamation_test PRIVATE luthr_static)
+luthr_c99_test(gc_reclamation_test luthr_static)
 target_link_options(gc_reclamation_test PRIVATE -Wl,--wrap=luaM_free_
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaC_publish -Wl,--wrap=luaQ_poll)
 foreach(collector IN ITEMS incremental generational)
@@ -524,10 +460,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(gc_tracing_test gc_tracing_test.c)
-set_target_properties(gc_tracing_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_tracing_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_tracing_test PRIVATE luthr_static)
+luthr_c99_test(gc_tracing_test luthr_static)
 target_link_options(gc_tracing_test PRIVATE -Wl,--wrap=luaQ_poll
   -Wl,--wrap=luaA_tryscan -Wl,--wrap=luaC_tracebatch -Wl,--wrap=luaW_stop
   -Wl,--wrap=luaM_malloc_ -Wl,--wrap=luaM_allocstack -Wl,--wrap=luaC_scanstrong
@@ -541,10 +474,7 @@ foreach(case IN ITEMS array hash userdata metatable cclosure capture stack stack
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(gc_table_scan_test gc_table_scan_test.c)
-set_target_properties(gc_table_scan_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_table_scan_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_table_scan_test PRIVATE luthr_static)
+luthr_c99_test(gc_table_scan_test luthr_static)
 target_link_options(gc_table_scan_test PRIVATE -Wl,--wrap=luaA_tryscan
   -Wl,--wrap=luaC_scanstrong -Wl,--wrap=luaH_tracechunk -Wl,--wrap=luaC_traceedges
   -Wl,--wrap=luaC_finishstrong -Wl,--wrap=luaM_free_ -Wl,--wrap=luaHS_scanend
@@ -576,10 +506,7 @@ add_test(NAME gc_table_scan_private_promotion_generational
 set_tests_properties(gc_table_scan_private_promotion_generational PROPERTIES
   LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 
-luthr_test_program(gc_object_scan_test gc_object_scan_test.c)
-set_target_properties(gc_object_scan_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_object_scan_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_object_scan_test PRIVATE luthr_static)
+luthr_c99_test(gc_object_scan_test luthr_static)
 target_link_options(gc_object_scan_test PRIVATE -Wl,--wrap=luaC_objectchunk
   -Wl,--wrap=luaA_tryscan -Wl,--undefined=luaC_objectchunk)
 foreach(collector IN ITEMS incremental generational)
@@ -593,10 +520,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(object_sharing_test object_sharing_test.c)
-set_target_properties(object_sharing_test PROPERTIES C_STANDARD 99)
-target_compile_options(object_sharing_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(object_sharing_test PRIVATE luthr_static)
+luthr_c99_test(object_sharing_test luthr_static)
 foreach(collector IN ITEMS incremental generational)
   foreach(route IN ITEMS xmove global cclosure uservalue metatable callback finalizer)
     add_test(NAME object_sharing_${route}_${collector}
@@ -606,10 +530,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(table_writers_test table_writers_test.c)
-set_target_properties(table_writers_test PROPERTIES C_STANDARD 99)
-target_compile_options(table_writers_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(table_writers_test PRIVATE luthr_static)
+luthr_c99_test(table_writers_test luthr_static)
 target_link_options(table_writers_test PRIVATE -Wl,--wrap=luaA_begin
   -Wl,--wrap=luaH_elementstore -Wl,--undefined=luaH_elementstore
   -Wl,--wrap=luaH_replacehashcell
@@ -625,10 +546,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(table_contention_test table_contention_test.c)
-set_target_properties(table_contention_test PROPERTIES C_STANDARD 99)
-target_compile_options(table_contention_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(table_contention_test PRIVATE luthr_static)
+luthr_c99_test(table_contention_test luthr_static)
 target_link_options(table_contention_test PRIVATE -Wl,--wrap=luaH_elementstore
   -Wl,--wrap=luaQ_wait -Wl,--wrap=luaH_waitwriters)
 foreach(collector IN ITEMS incremental generational)
@@ -642,10 +560,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(table_layout_wait_test table_layout_wait_test.c)
-set_target_properties(table_layout_wait_test PROPERTIES C_STANDARD 99)
-target_compile_options(table_layout_wait_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(table_layout_wait_test PRIVATE luthr_static)
+luthr_c99_test(table_layout_wait_test luthr_static)
 target_link_options(table_layout_wait_test PRIVATE -Wl,--wrap=luaA_begin
   -Wl,--wrap=luaH_elementstore -Wl,--wrap=luaQ_wait -Wl,--wrap=pthread_mutex_lock)
 foreach(collector IN ITEMS incremental generational)
@@ -655,10 +570,7 @@ foreach(collector IN ITEMS incremental generational)
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(table_partitions_test table_partitions_test.c)
-set_target_properties(table_partitions_test PROPERTIES C_STANDARD 99)
-target_compile_options(table_partitions_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(table_partitions_test PRIVATE luthr_static)
+luthr_c99_test(table_partitions_test luthr_static)
 target_link_options(table_partitions_test PRIVATE -Wl,--wrap=luaH_releasepart
   -Wl,--wrap=luaH_openpart -Wl,--wrap=luaQ_wait -Wl,--wrap=luaQ_wake -Wl,--wrap=luaM_realloc_)
 foreach(collector IN ITEMS incremental generational registry)
@@ -668,10 +580,7 @@ foreach(collector IN ITEMS incremental generational registry)
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(closure_cache_test closure_cache_test.c)
-set_target_properties(closure_cache_test PROPERTIES C_STANDARD 99)
-target_compile_options(closure_cache_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(closure_cache_test PRIVATE luthr_static)
+luthr_c99_test(closure_cache_test luthr_static)
 target_link_options(closure_cache_test PRIVATE -Wl,--wrap=luaA_end)
 foreach(collector IN ITEMS incremental generational)
   foreach(case IN ITEMS reuse weak construction cycles captures parallel)
@@ -682,10 +591,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(object_layout_test object_layout_test.c)
-set_target_properties(object_layout_test PROPERTIES C_STANDARD 99)
-target_compile_options(object_layout_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(object_layout_test PRIVATE luthr_static)
+luthr_c99_test(object_layout_test luthr_static)
 foreach(collector IN ITEMS incremental generational)
   foreach(kind IN ITEMS closure capture cell managed userdata userdata_values table_lua table_api table_record table_date)
     add_test(NAME object_layout_${kind}_${collector}
@@ -695,10 +601,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(sharing_roots_test sharing_roots_test.c)
-set_target_properties(sharing_roots_test PROPERTIES C_STANDARD 99)
-target_compile_options(sharing_roots_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(sharing_roots_test PRIVATE luthr_static)
+luthr_c99_test(sharing_roots_test luthr_static)
 target_link_options(sharing_roots_test PRIVATE -Wl,--wrap=luaA_end)
 foreach(collector IN ITEMS incremental generational minor strong_incremental strong_generational)
   add_test(NAME sharing_roots_${collector} COMMAND sharing_roots_test ${collector})
@@ -706,10 +609,7 @@ foreach(collector IN ITEMS incremental generational minor strong_incremental str
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(pipe_publication_test pipe_publication_test.c)
-set_target_properties(pipe_publication_test PROPERTIES C_STANDARD 99)
-target_compile_options(pipe_publication_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(pipe_publication_test PRIVATE luthr_static)
+luthr_c99_test(pipe_publication_test luthr_static)
 target_link_options(pipe_publication_test PRIVATE -Wl,--wrap=luaS_newudata)
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME pipe_publication_${collector} COMMAND pipe_publication_test ${collector})
@@ -717,10 +617,7 @@ foreach(collector IN ITEMS incremental generational)
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(gc_sweeping_test gc_sweeping_test.c)
-set_target_properties(gc_sweeping_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_sweeping_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_sweeping_test PRIVATE luthr_static)
+luthr_c99_test(gc_sweeping_test luthr_static)
 target_link_options(gc_sweeping_test PRIVATE -Wl,--wrap=luaC_scansweep
   -Wl,--wrap=luaC_tablesize
   -Wl,--wrap=luaC_sweepbatch -Wl,--wrap=luaC_reclaim -Wl,--wrap=luaQ_poll
@@ -732,10 +629,7 @@ foreach(case IN ITEMS incremental minor conversion white_minor resurrect_minor b
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(gc_epochs_test gc_epochs_test.c)
-set_target_properties(gc_epochs_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_epochs_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_epochs_test PRIVATE luthr_static)
+luthr_c99_test(gc_epochs_test luthr_static)
 target_link_options(gc_epochs_test PRIVATE -Wl,--wrap=luaC_scansweep)
 foreach(case IN ITEMS live live_generational modes rotations weak_age mature_page
     mature_string_page mature_userdata_page mature_medium_userdata_page)
@@ -744,10 +638,7 @@ foreach(case IN ITEMS live live_generational modes rotations weak_age mature_pag
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(gc_membership_test gc_membership_test.c)
-set_target_properties(gc_membership_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_membership_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_membership_test PRIVATE luthr_static)
+luthr_c99_test(gc_membership_test luthr_static)
 target_link_options(gc_membership_test PRIVATE -Wl,--wrap=luaW_stop)
 foreach(case IN ITEMS incremental generational old_generational
     sweeping_incremental pending_incremental pending_generational)
@@ -756,10 +647,7 @@ foreach(case IN ITEMS incremental generational old_generational
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)
 endforeach()
 
-luthr_test_program(finalizer_work_test finalizer_work_test.c)
-set_target_properties(finalizer_work_test PROPERTIES C_STANDARD 99)
-target_compile_options(finalizer_work_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(finalizer_work_test PRIVATE luthr_static)
+luthr_c99_test(finalizer_work_test luthr_static)
 target_link_options(finalizer_work_test PRIVATE -Wl,--wrap=luaC_claimtrace
   -Wl,--wrap=luaC_tracebatch -Wl,--wrap=luaW_restore
   -Wl,--wrap=luaC_registerfinalizer -Wl,--wrap=luaT_gettmbyobj)
@@ -774,10 +662,7 @@ foreach(case IN ITEMS discovery_incremental discovery_generational
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
 endforeach()
 
-luthr_test_program(gc_barriers_test gc_barriers_test.c)
-set_target_properties(gc_barriers_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_barriers_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_barriers_test PRIVATE luthr_static)
+luthr_c99_test(gc_barriers_test luthr_static)
 target_link_options(gc_barriers_test PRIVATE -Wl,--wrap=luaW_stop)
 foreach(case IN ITEMS trace_handoff sweep_handoff)
   add_test(NAME gc_barriers_${case} COMMAND gc_barriers_test ${case} generational)
@@ -793,10 +678,7 @@ foreach(collector IN ITEMS incremental generational)
   endforeach()
 endforeach()
 
-luthr_test_program(memory_publication_test memory_publication_test.c)
-set_target_properties(memory_publication_test PROPERTIES C_STANDARD 99)
-target_compile_options(memory_publication_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(memory_publication_test PRIVATE luthr_static)
+luthr_c99_test(memory_publication_test luthr_static)
 target_link_options(memory_publication_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaW_enter -Wl,--wrap=luaW_leave -Wl,--wrap=luaX_poll -Wl,--wrap=luaQ_wait
   -Wl,--wrap=luaM_realloc_)
@@ -809,10 +691,7 @@ foreach(case IN ITEMS no_requests stack_admission allocation_admission stack_con
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(reference_test reference_test.c)
-set_target_properties(reference_test PROPERTIES C_STANDARD 99)
-target_compile_options(reference_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(reference_test PRIVATE luthr_static)
+luthr_c99_test(reference_test luthr_static)
 target_link_options(reference_test PRIVATE -Wl,--wrap=lua_rawgeti)
 foreach(backend IN ITEMS raw facade)
   foreach(case IN ITEMS registry registry_reuse registry_weak registry_oom table oom hook)
@@ -821,10 +700,7 @@ foreach(backend IN ITEMS raw facade)
       PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 60)
   endforeach()
 endforeach()
-luthr_test_program(execution_wait_test execution_wait_test.c)
-set_target_properties(execution_wait_test PROPERTIES C_STANDARD 99)
-target_compile_options(execution_wait_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(execution_wait_test PRIVATE luthr_static)
+luthr_c99_test(execution_wait_test luthr_static)
 target_link_options(execution_wait_test PRIVATE -Wl,--wrap=pthread_cond_wait
   -Wl,--wrap=pthread_cond_broadcast)
 foreach(case IN ITEMS empty ordinary fallback managed mixed spurious early signal)
@@ -832,19 +708,13 @@ foreach(case IN ITEMS empty ordinary fallback managed mixed spurious early signa
   set_tests_properties(execution_wait_${case}
     PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
 endforeach()
-luthr_test_program(main_stack_test main_stack_test.c)
-set_target_properties(main_stack_test PROPERTIES C_STANDARD 99)
-target_compile_options(main_stack_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(main_stack_test PRIVATE luthr_static)
+luthr_c99_test(main_stack_test luthr_static)
 foreach(case IN ITEMS main limit worker fork_worker)
   add_test(NAME main_stack_${case} COMMAND main_stack_test ${case})
   set_tests_properties(main_stack_${case} PROPERTIES LABELS "stack;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(carrier_pin_test carrier_pin_test.c)
-set_target_properties(carrier_pin_test PROPERTIES C_STANDARD 99)
-target_compile_options(carrier_pin_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(carrier_pin_test PRIVATE luthr_static)
+luthr_c99_test(carrier_pin_test luthr_static)
 add_test(NAME carrier_pin_contract COMMAND carrier_pin_test)
 set_tests_properties(carrier_pin_contract PROPERTIES
   LABELS "runtime;parallel;memcheck" TIMEOUT 30)
@@ -875,10 +745,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(stop_wait_test stop_wait_test.c)
-set_target_properties(stop_wait_test PROPERTIES C_STANDARD 99)
-target_compile_options(stop_wait_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(stop_wait_test PRIVATE luthr_static)
+luthr_c99_test(stop_wait_test luthr_static)
 target_link_options(stop_wait_test PRIVATE -Wl,--wrap=pthread_cond_wait
   -Wl,--wrap=luaQ_waitstop -Wl,--wrap=luaQ_waitchannel -Wl,--wrap=luaQ_interrupt)
 foreach(backend IN ITEMS raw facade)
@@ -904,10 +771,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(task_stop_test task_stop_test.c)
-set_target_properties(task_stop_test PROPERTIES C_STANDARD 99)
-target_compile_options(task_stop_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(task_stop_test PRIVATE luthr_static)
+luthr_c99_test(task_stop_test luthr_static)
 target_link_options(task_stop_test PRIVATE -Wl,--wrap=lua_resume
   -Wl,--wrap=luaB_leafmath -Wl,--wrap=luaH_trynext)
 foreach(backend IN ITEMS raw facade)
@@ -920,10 +784,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(file_library_test file_library_test.c)
-set_target_properties(file_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(file_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(file_library_test PRIVATE luthr_static)
+luthr_c99_test(file_library_test luthr_static)
 target_link_options(file_library_test PRIVATE
   -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=fclose -Wl,--wrap=flockfile
   -Wl,--wrap=ftrylockfile -Wl,--wrap=fwrite -Wl,--wrap=luaA_cachedregistryfield)
@@ -966,10 +827,7 @@ foreach(gc IN ITEMS incremental generational)
     endforeach()
   endif()
 endforeach()
-luthr_test_program(package_library_test package_library_test.c)
-set_target_properties(package_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(package_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(package_library_test PRIVATE luthr_static)
+luthr_c99_test(package_library_test luthr_static)
 target_link_options(package_library_test PRIVATE
   -Wl,--wrap=dlopen -Wl,--wrap=dlclose -Wl,--wrap=luaM_realloc_)
 foreach(backend IN ITEMS raw facade)
@@ -990,10 +848,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(load_library_test load_library_test.c)
-set_target_properties(load_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(load_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(load_library_test PRIVATE luthr_static)
+luthr_c99_test(load_library_test luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS semantics errors snapshot reader_snapshot binary_snapshot admission stream oom)
@@ -1004,10 +859,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(dump_library_test dump_library_test.c)
-set_target_properties(dump_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(dump_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(dump_library_test PRIVATE luthr_static)
+luthr_c99_test(dump_library_test luthr_static)
 target_link_options(dump_library_test PRIVATE -Wl,--wrap=lua_stringtonumber)
 if(LUTHR_TARGET STREQUAL "x86_64-linux-gnu" AND NOT TARGET debug_worker_stack)
   # GNU Release only: Debug and native musl retain their default worker stacks.
@@ -1027,10 +879,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(string_library_test string_library_test.c)
-set_target_properties(string_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(string_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(string_library_test PRIVATE luthr_static)
+luthr_c99_test(string_library_test luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS semantics errors bindings leaf snapshot oom slice concat)
@@ -1041,10 +890,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(pattern_library_test pattern_library_test.c)
-set_target_properties(pattern_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(pattern_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(pattern_library_test PRIVATE luthr_static)
+luthr_c99_test(pattern_library_test luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS semantics errors bindings oom stack snapshot_find
@@ -1061,10 +907,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(utf8_library_test utf8_library_test.c)
-set_target_properties(utf8_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(utf8_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(utf8_library_test PRIVATE luthr_static)
+luthr_c99_test(utf8_library_test luthr_static)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
     foreach(case IN ITEMS semantics errors bindings oom snapshot)
@@ -1075,10 +918,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(math_library_test math_library_test.c)
-set_target_properties(math_library_test PROPERTIES C_STANDARD 99)
-target_compile_options(math_library_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(math_library_test PRIVATE luthr_static)
+luthr_c99_test(math_library_test luthr_static)
 target_link_options(math_library_test PRIVATE -Wl,--wrap=luaA_beginpayload)
 foreach(backend IN ITEMS raw facade)
   foreach(gc IN ITEMS incremental generational)
@@ -1090,10 +930,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(task_ownership_test task_ownership_test.c)
-set_target_properties(task_ownership_test PROPERTIES C_STANDARD 99)
-target_compile_options(task_ownership_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(task_ownership_test PRIVATE luthr_static)
+luthr_c99_test(task_ownership_test luthr_static)
 target_link_options(task_ownership_test PRIVATE -Wl,--wrap=lua_checkstack
   -Wl,--wrap=pthread_cond_wait)
 foreach(backend IN ITEMS raw facade)
@@ -1107,10 +944,7 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(coroutine_operation_test coroutine_operation_test.c)
-set_target_properties(coroutine_operation_test PROPERTIES C_STANDARD 99)
-target_compile_options(coroutine_operation_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(coroutine_operation_test PRIVATE luthr_static)
+luthr_c99_test(coroutine_operation_test luthr_static)
 target_link_options(coroutine_operation_test PRIVATE
   -Wl,--wrap=luaD_resume -Wl,--wrap=lua_closethread -Wl,--wrap=luaW_restore
   -Wl,--wrap=luaV_execute)
@@ -1126,19 +960,13 @@ foreach(backend IN ITEMS raw facade)
     endforeach()
   endforeach()
 endforeach()
-luthr_test_program(control_snapshot_test control_snapshot_test.c)
-set_target_properties(control_snapshot_test PROPERTIES C_STANDARD 99)
-target_compile_options(control_snapshot_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(control_snapshot_test PRIVATE luthr_static)
+luthr_c99_test(control_snapshot_test luthr_static)
 target_link_options(control_snapshot_test PRIVATE -Wl,--wrap=luaX_joinpair)
 foreach(case IN ITEMS raw_incremental raw_generational facade_incremental facade_generational)
   add_test(NAME control_snapshot_${case} COMMAND control_snapshot_test ${case})
   set_tests_properties(control_snapshot_${case} PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 30)
 endforeach()
-luthr_test_program(pipe_contract_test pipe_contract_test.c)
-set_target_properties(pipe_contract_test PROPERTIES C_STANDARD 99)
-target_compile_options(pipe_contract_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(pipe_contract_test PRIVATE luthr_static)
+luthr_c99_test(pipe_contract_test luthr_static)
 target_link_options(pipe_contract_test PRIVATE
   -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_cond_init)
 foreach(case IN ITEMS managed contract transfer_oom corrupt create_oom mutex condition
@@ -1148,10 +976,7 @@ foreach(case IN ITEMS managed contract transfer_oom corrupt create_oom mutex con
 endforeach()
 set_tests_properties(pipe_contract_identity_incremental pipe_contract_identity_generational
   PROPERTIES LABELS "parallel;runtime;memcheck")
-luthr_test_program(callback_entry_test callback_entry_test.c)
-set_target_properties(callback_entry_test PROPERTIES C_STANDARD 99)
-target_compile_options(callback_entry_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(callback_entry_test PRIVATE luthr_static)
+luthr_c99_test(callback_entry_test luthr_static)
 target_link_options(callback_entry_test PRIVATE
   -Wl,--wrap=luaS_newlstr -Wl,--wrap=luaE_initnativestack)
 foreach(case IN ITEMS create_oom create_oom_stack create_oom_message invoke_oom
@@ -1259,10 +1084,7 @@ add_test(NAME native_scheduler_cli_group COMMAND native_scheduler_test cli_group
 set_tests_properties(native_scheduler_cli_group PROPERTIES LABELS "parallel;runtime;memcheck" TIMEOUT 10)
 
 if(NOT APPLE)
-luthr_test_program(parallel_vm_test parallel_vm_test.c)
-set_target_properties(parallel_vm_test PROPERTIES C_STANDARD 99)
-target_compile_options(parallel_vm_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(parallel_vm_test PRIVATE luthr_static)
+luthr_c99_test(parallel_vm_test luthr_static)
 foreach(case IN ITEMS closed open api cycle blocked allocate_stopped allocate_incremental
     allocate_generational allocate_failure allocate_open allocate_open_generational allocate_blocked
     table_stopped table_incremental table_generational table_meta_incremental table_meta_generational
@@ -1275,10 +1097,7 @@ foreach(case IN ITEMS closed open api cycle blocked allocate_stopped allocate_in
   set_tests_properties(parallel_vm_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(cross_api_test cross_api_test.c)
-set_target_properties(cross_api_test PROPERTIES C_STANDARD 99)
-target_compile_options(cross_api_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(cross_api_test PRIVATE luthr_static)
+luthr_c99_test(cross_api_test luthr_static)
 target_link_options(cross_api_test PRIVATE -Wl,--wrap=pthread_cond_wait)
 foreach(case IN ITEMS moves_incremental moves_generational moves_bulk move_wait_gc
     resume_parent_gc close_parent_gc foreign_error forward_close_gc
@@ -1287,10 +1106,7 @@ foreach(case IN ITEMS moves_incremental moves_generational moves_bulk move_wait_
   set_tests_properties(cross_api_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(parallel_hook_test parallel_hook_test.c)
-set_target_properties(parallel_hook_test PROPERTIES C_STANDARD 99)
-target_compile_options(parallel_hook_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(parallel_hook_test PRIVATE luthr_static)
+luthr_c99_test(parallel_hook_test luthr_static)
 target_link_options(parallel_hook_test PRIVATE -Wl,--wrap=lua_getfield)
 foreach(case IN ITEMS replace_incremental replace_generational blocked signal yield counts
     first_lua_incremental first_lua_generational)
@@ -1298,10 +1114,7 @@ foreach(case IN ITEMS replace_incremental replace_generational blocked signal yi
   set_tests_properties(parallel_hook_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(parallel_policy_test parallel_policy_test.c)
-set_target_properties(parallel_policy_test PROPERTIES C_STANDARD 99)
-target_compile_options(parallel_policy_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(parallel_policy_test PRIVATE luthr_static)
+luthr_c99_test(parallel_policy_test luthr_static)
 target_link_options(parallel_policy_test PRIVATE -Wl,--wrap=lua_sethook)
 foreach(case IN ITEMS budget_incremental budget_generational budget_trace trace_replace
     trace_blocked wrappers allocation_cap warning_pairs external_failure)
@@ -1309,29 +1122,20 @@ foreach(case IN ITEMS budget_incremental budget_generational budget_trace trace_
   set_tests_properties(parallel_policy_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(callback_config_test callback_config_test.c)
-set_target_properties(callback_config_test PROPERTIES C_STANDARD 99)
-target_compile_options(callback_config_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(callback_config_test PRIVATE luthr_static)
+luthr_c99_test(callback_config_test luthr_static)
 foreach(case IN ITEMS replace blocked builtin)
   add_test(NAME callback_config_${case} COMMAND callback_config_test ${case})
   set_tests_properties(callback_config_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(gc_rendezvous_test gc_rendezvous_test.c)
-set_target_properties(gc_rendezvous_test PROPERTIES C_STANDARD 99)
-target_compile_options(gc_rendezvous_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(gc_rendezvous_test PRIVATE luthr_static)
+luthr_c99_test(gc_rendezvous_test luthr_static)
 foreach(case IN ITEMS managed_incremental managed_generational native_incremental native_generational
     contended_incremental contended_generational)
   add_test(NAME gc_rendezvous_${case} COMMAND gc_rendezvous_test ${case})
   set_tests_properties(gc_rendezvous_${case} PROPERTIES LABELS "parallel;memcheck" TIMEOUT 30)
 endforeach()
 
-luthr_test_program(synchronization_failure_test synchronization_failure_test.c)
-set_target_properties(synchronization_failure_test PROPERTIES C_STANDARD 99)
-target_compile_options(synchronization_failure_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(synchronization_failure_test PRIVATE luthr_static)
+luthr_c99_test(synchronization_failure_test luthr_static)
 target_link_options(synchronization_failure_test PRIVATE
   -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_cond_init
   -Wl,--wrap=pthread_mutex_destroy -Wl,--wrap=pthread_cond_destroy)
@@ -1346,20 +1150,14 @@ foreach(case IN ITEMS allocator_mutex allocator_condition world_mutex world_cond
   set_tests_properties(synchronization_failure_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(world_unwind_test world_unwind_test.c)
-set_target_properties(world_unwind_test PROPERTIES C_STANDARD 99)
-target_compile_options(world_unwind_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(world_unwind_test PRIVATE luthr_static)
+luthr_c99_test(world_unwind_test luthr_static)
 target_link_options(world_unwind_test PRIVATE -Wl,--wrap=luaX_apienter)
 foreach(case IN ITEMS warning_error warning_oom forwarded_gc)
   add_test(NAME world_unwind_${case} COMMAND world_unwind_test ${case})
   set_tests_properties(world_unwind_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 endforeach()
 
-luthr_test_program(api_ownership_test api_ownership_test.c)
-set_target_properties(api_ownership_test PROPERTIES C_STANDARD 99)
-target_compile_options(api_ownership_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(api_ownership_test PRIVATE luthr_static)
+luthr_c99_test(api_ownership_test luthr_static)
 target_link_options(api_ownership_test PRIVATE
   -Wl,--wrap=luaX_apienter -Wl,--wrap=luaX_apileave -Wl,--wrap=luaA_end
   -Wl,--wrap=luaW_leave
@@ -1373,10 +1171,7 @@ endforeach()
 set_tests_properties(api_ownership_capture_selfcopy PROPERTIES LABELS "parallel;runtime;memcheck")
 
 endif()
-luthr_test_program(native_roots_test native_roots_test.c)
-set_target_properties(native_roots_test PROPERTIES C_STANDARD 99)
-target_compile_options(native_roots_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(native_roots_test PRIVATE luthr_static)
+luthr_c99_test(native_roots_test luthr_static)
 foreach(case IN ITEMS retain_incremental retain_generational nested_error yield
     self_close allocation_failure many_roots many_roots_generational
     forwarded_error panic replace graph publish)
@@ -1492,10 +1287,7 @@ endforeach()
 add_test(NAME lua_random COMMAND luthr_test_host "${CMAKE_CURRENT_SOURCE_DIR}/lua_random.lua")
 set_tests_properties(lua_random PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  luthr_test_program(lua_random_os_test lua_random_os_test.c)
-  set_target_properties(lua_random_os_test PROPERTIES C_STANDARD 99)
-  target_compile_options(lua_random_os_test PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(lua_random_os_test PRIVATE luthr_static)
+  luthr_c99_test(lua_random_os_test luthr_static)
   target_link_options(lua_random_os_test PRIVATE -Wl,--wrap=getrandom)
   add_test(NAME lua_random_os COMMAND lua_random_os_test)
   set_tests_properties(lua_random_os PROPERTIES LABELS "unit;runtime;memcheck;smoke" TIMEOUT 10)
@@ -1718,8 +1510,6 @@ endif()
 
 if(TARGET debug_worker_stack)
   get_property(tests DIRECTORY PROPERTY TESTS)
-  foreach(test IN LISTS tests)
-    set_tests_properties(${test} PROPERTIES
-      ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
-  endforeach()
+  set_property(TEST ${tests} APPEND PROPERTY
+    ENVIRONMENT "GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0")
 endif()

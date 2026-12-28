@@ -259,8 +259,8 @@ static int ready(lua_State *state) {
   status = pthread_barrier_wait(&fixture->ready);
   if (status != 0 && status != PTHREAD_BARRIER_SERIAL_THREAD)
     abort();
-  /* The stripped worker has no line events. Let the traced worker exercise
-   * observer replacement before the stripped loop can exhaust the budget. */
+  /* Let worker A exercise observer replacement before worker B can
+   * exhaust their shared budget. */
   if (fixture->mode == BUDGET_TRACE && lua_tointeger(state, 1) == 2) {
     check(pthread_mutex_lock(&fixture->mutex));
     while (!fixture->trace_complete)

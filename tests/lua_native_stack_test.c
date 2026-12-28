@@ -339,12 +339,7 @@ static int run_case(struct worker_context *context) {
     lua_State *root = context->migrating_state;
     lua_State *state = root;
     int results = 0;
-    lua_pushcfunction(root, native_recurse);
-    lua_setglobal(root, "native_recurse");
-    lua_pushcfunction(root, native_reader);
-    lua_setglobal(root, "native_reader");
-    lua_pushcfunction(root, native_check_child);
-    lua_setglobal(root, "native_check_child");
+    native_module(root);
     if (context->mode == 1)
       state = lua_newthread(root);
     status = luaL_loadstring(state, program);
