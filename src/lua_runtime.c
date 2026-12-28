@@ -7,7 +7,6 @@
 #include <string.h>
 
 #include <lauxlib.h>
-#include <lcontrol.h>
 #include <lexec.h>
 #include <lspawn.h>
 #include <lua.h>

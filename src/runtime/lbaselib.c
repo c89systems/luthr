@@ -22,7 +22,6 @@
 #include "lfunc.h"
 #include "llimits.h"
 #include "lexec.h"
-#include "lcontrol.h"
 #include "lpolicy.h"
 #include "lapi.h"
 #include "lauxowned.h"
@@ -89,7 +88,7 @@ static const char *b_str2int (const char *s, unsigned base, lua_Integer *pn) {
 }
 
 
-int luaB_tonumber (lua_State *L) {
+static int luaB_tonumber (lua_State *L) {
   if (lua_isnoneornil(L, 2)) {  /* standard conversion? */
     if (lua_type(L, 1) == LUA_TNUMBER) {  /* already a number? */
       lua_settop(L, 1);  /* yes; return it */
@@ -175,7 +174,7 @@ static int luaB_setmetatable (lua_State *L) {
 }
 
 
-int luaB_rawequal (lua_State *L) {
+static int luaB_rawequal (lua_State *L) {
   luaL_checkany(L, 1);
   luaL_checkany(L, 2);
   lua_pushboolean(L, lua_rawequal(L, 1, 2));
@@ -192,7 +191,7 @@ static int luaB_rawlen (lua_State *L) {
 }
 
 
-int luaB_rawget (lua_State *L) {
+static int luaB_rawget (lua_State *L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   luaL_checkany(L, 2);
   lua_settop(L, 2);
@@ -254,9 +253,7 @@ static int luaB_collectgarbage (lua_State *L) {
       lua_pushboolean(L, res);
       return 1;
     }
-    case LUA_GCGEN: {
-      return pushmode(L, lua_gc(L, o));
-    }
+    case LUA_GCGEN:
     case LUA_GCINC: {
       return pushmode(L, lua_gc(L, o));
     }
@@ -291,43 +288,8 @@ static int luaB_type (lua_State *L) {
   return 1;
 }
 
-LUAI_DDEF lua_CFunction const luaB_leafentry[LUA_LEAF_COUNT] = {
-  [LUA_LEAF_ASSERT] = luaB_assert,
-  [LUA_LEAF_TYPE] = luaB_type,
-  [LUA_LEAF_STRSUB] = luaB_strsub,
-  [LUA_LEAF_STRBYTE] = luaB_strbyte,
-  [LUA_LEAF_NEXT] = luaB_next,
-  [LUA_LEAF_SELECT] = luaB_select,
-  [LUA_LEAF_RAWGET] = luaB_rawget,
-  [LUA_LEAF_RAWEQUAL] = luaB_rawequal,
-  [LUA_LEAF_TONUMBER] = luaB_tonumber,
-  [LUA_LEAF_YIELD] = luaB_yield,
-  [LUA_LEAF_UTF8LEN] = luaB_utf8len,
-  [LUA_LEAF_STRLEN] = luaB_strlen,
-  [LUA_LEAF_MATHTOINTEGER] = luaB_mathtointeger,
-  [LUA_LEAF_STRFIND] = luaB_strfind,
-  [LUA_LEAF_STRMATCH] = luaB_strmatch,
-#define LUA_NUMERIC_ENTRY(name, expression) \
-  [LUA_LEAF_MATH_##name] = luaB_math##name,
-  LUA_NUMERIC_FUNCTIONS(LUA_NUMERIC_ENTRY)
-#undef LUA_NUMERIC_ENTRY
-  [LUA_LEAF_STRFORMAT] = luaB_strformat,
-  [LUA_LEAF_OSDIFFTIME] = luaB_osdifftime,
-  [LUA_LEAF_STRPACK] = luaB_strpack,
-  [LUA_LEAF_STRUNPACK] = luaB_strunpack,
-  [LUA_LEAF_STRREP] = luaB_strrep,
-};
 
-int luaB_leafindex (lua_CFunction f) {
-  int i;
-  for (i = 0; i < LUA_LEAF_COUNT; i++) {
-    if (luaB_leafentry[i] == f) return i;
-  }
-  return -1;
-}
-
-
-int luaB_next (lua_State *L) {
+static int luaB_next (lua_State *L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   lua_settop(L, 2);  /* create a 2nd argument if there isn't one */
   if (lua_next(L, 1))
@@ -557,7 +519,7 @@ static int luaB_dofile (lua_State *L) {
 }
 
 
-int luaB_assert (lua_State *L) {
+static int luaB_assert (lua_State *L) {
   if (l_likely(lua_toboolean(L, 1)))  /* condition is true? */
     return lua_gettop(L);  /* return all arguments */
   else {  /* error */
@@ -570,7 +532,7 @@ int luaB_assert (lua_State *L) {
 }
 
 
-int luaB_select (lua_State *L) {
+static int luaB_select (lua_State *L) {
   int n = lua_gettop(L);
   if (lua_type(L, 1) == LUA_TSTRING && *lua_tostring(L, 1) == '#') {
     lua_pushinteger(L, n-1);
@@ -682,6 +644,42 @@ static int luaB_tostring (lua_State *L) {
   luaL_checkany(L, 1);
   luaL_tolstring(L, 1, NULL);
   return 1;
+}
+
+
+LUAI_DDEF lua_CFunction const luaB_leafentry[LUA_LEAF_COUNT] = {
+  [LUA_LEAF_ASSERT] = luaB_assert,
+  [LUA_LEAF_TYPE] = luaB_type,
+  [LUA_LEAF_STRSUB] = luaB_strsub,
+  [LUA_LEAF_STRBYTE] = luaB_strbyte,
+  [LUA_LEAF_NEXT] = luaB_next,
+  [LUA_LEAF_SELECT] = luaB_select,
+  [LUA_LEAF_RAWGET] = luaB_rawget,
+  [LUA_LEAF_RAWEQUAL] = luaB_rawequal,
+  [LUA_LEAF_TONUMBER] = luaB_tonumber,
+  [LUA_LEAF_YIELD] = luaB_yield,
+  [LUA_LEAF_UTF8LEN] = luaB_utf8len,
+  [LUA_LEAF_STRLEN] = luaB_strlen,
+  [LUA_LEAF_MATHTOINTEGER] = luaB_mathtointeger,
+  [LUA_LEAF_STRFIND] = luaB_strfind,
+  [LUA_LEAF_STRMATCH] = luaB_strmatch,
+#define LUA_NUMERIC_ENTRY(name, expression) \
+  [LUA_LEAF_MATH_##name] = luaB_math##name,
+  LUA_NUMERIC_FUNCTIONS(LUA_NUMERIC_ENTRY)
+#undef LUA_NUMERIC_ENTRY
+  [LUA_LEAF_STRFORMAT] = luaB_strformat,
+  [LUA_LEAF_OSDIFFTIME] = luaB_osdifftime,
+  [LUA_LEAF_STRPACK] = luaB_strpack,
+  [LUA_LEAF_STRUNPACK] = luaB_strunpack,
+  [LUA_LEAF_STRREP] = luaB_strrep,
+};
+
+int luaB_leafindex (lua_CFunction f) {
+  int i;
+  for (i = 0; i < LUA_LEAF_COUNT; i++) {
+    if (luaB_leafentry[i] == f) return i;
+  }
+  return -1;
 }
 
 

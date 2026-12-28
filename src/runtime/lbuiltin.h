@@ -26,12 +26,10 @@ LUAI_FUNC int luaB_tryfileiterator (lua_State *L, CClosure *iterator,
 #endif
 LUAI_FUNC int luaB_pcall (lua_State *L);
 LUAI_FUNC int luaB_xpcall (lua_State *L);
-LUAI_FUNC int luaB_assert (lua_State *L);
-LUAI_FUNC int luaB_select (lua_State *L);
-LUAI_FUNC int luaB_rawget (lua_State *L);
-LUAI_FUNC int luaB_rawequal (lua_State *L);
-LUAI_FUNC int luaB_tonumber (lua_State *L);
-LUAI_FUNC int luaB_next (lua_State *L);
+LUAI_FUNC int luaB_cocreate (lua_State *L);
+LUAI_FUNC int luaB_coresume (lua_State *L);
+LUAI_FUNC int luaB_auxwrap (lua_State *L);
+LUAI_FUNC int luaB_yield (lua_State *L);
 LUAI_FUNC void luaB_debughook (lua_State *L, lua_Debug *ar);
 LUAI_FUNC void luaB_runhook (lua_State *L, lua_Debug *ar);
 LUAI_FUNC int luaB_getinfo (lua_State *L);

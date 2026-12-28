@@ -4,7 +4,6 @@
 #include "lprefix.h"
 
 #include "lbuiltin.h"
-#include "lcontrol.h"
 #include "ldebug.h"
 #include "lgate.h"
 #include "ljit.h"

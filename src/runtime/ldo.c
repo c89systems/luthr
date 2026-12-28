@@ -22,7 +22,6 @@
 #include "lcall.h"
 #include "lcontext.h"
 #include "laccess.h"
-#include "lcontrol.h"
 #include "lroots.h"
 #include "lcoroscope.h"
 #include "lctype.h"

@@ -27,7 +27,6 @@
 #include "ljit.h"
 #include "llimits.h"
 #include "lexec.h"
-#include "lcontrol.h"
 #include "lcoroscope.h"
 #include "lroots.h"
 #include "lscheduler.h"
@@ -350,7 +349,7 @@ static int cospawn (lua_State *L) {
 }
 
 
-int luaB_cowrap (lua_State *L) {
+static int luaB_cowrap (lua_State *L) {
   luaB_cocreate(L);
   luaQ_pushmanaged(L, luaB_auxwrap, 1);
   return 1;
@@ -442,7 +441,7 @@ static int closeco (lua_State *L) {
 }
 
 
-int luaB_close (lua_State *L) {
+static int luaB_close (lua_State *L) {
   return otherstate(L, closeco);
 }
 
