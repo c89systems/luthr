@@ -17,6 +17,7 @@
 #include "lua.h"
 
 #include "lauxlib.h"
+#include "lauxowned.h"
 #include "lualib.h"
 #include "lapi.h"
 #include "ldo.h"
@@ -173,9 +174,12 @@ static void addfield (lua_State *L, luaL_Buffer *b, lua_Integer i) {
 
 static int tconcat (lua_State *L) {
   luaL_Buffer b;
+  LuaNativeRoot separator;
   lua_Integer last = aux_getn(L, 1, TAB_R);
-  size_t lsep;
-  const char *sep = luaL_optlstring(L, 2, "", &lsep);
+  /* An __index callback can replace the separator's argument slot. */
+  int hassep = !lua_isnoneornil(L, 2);
+  size_t lsep = 0;
+  const char *sep = hassep ? luaL_rootstring(L, 2, &separator, &lsep) : "";
   lua_Integer i = luaL_optinteger(L, 3, 1);
   last = luaL_optinteger(L, 4, last);
   luaL_buffinit(L, &b);
@@ -186,7 +190,7 @@ static int tconcat (lua_State *L) {
   if (i == last)  /* add last value (if interval was not empty) */
     addfield(L, &b, i);
   luaL_pushresult(&b);
-  return 1;
+  return hassep ? luaL_rootresult(L, &separator, 1, 1) : 1;
 }
 
 

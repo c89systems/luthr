@@ -353,6 +353,18 @@ static int literal_substitution(lua_State *state) {
   return 0;
 }
 
+static int concat_index(lua_State *state) {
+  lua_Debug frame;
+  require(lua_getstack(state, 1, &frame));
+  lua_pushnil(state);
+  require(lua_setlocal(state, &frame, 2) != NULL);
+  (void)lua_gc(state, LUA_GCCOLLECT);
+  (void)lua_gc(state, LUA_GCCOLLECT);
+  require(active->inputs[0].released == 0);
+  lua_pushliteral(state, "a");
+  return 1;
+}
+
 static void concat(lua_State *state) {
   const char expected[] = "pre\0-1203!";
   size_t len;
@@ -369,6 +381,26 @@ static void concat(lua_State *state) {
   require(result && len == sizeof(expected) - 1 &&
           !memcmp(result, expected, sizeof(expected)));
   lua_pop(state, 2);
+  /* The first lookup replaces the only public reference to the separator. */
+  lua_getglobal(state, "table");
+  lua_getfield(state, -1, "concat");
+  lua_remove(state, -2);
+  lua_newtable(state);
+  lua_newtable(state);
+  lua_pushcfunction(state, concat_index);
+  lua_setfield(state, -2, "__index");
+  lua_setmetatable(state, -2);
+  input(state, 0, 8194, '-', "");
+  lua_pushinteger(state, 1);
+  lua_pushinteger(state, 2);
+  require(lua_pcall(state, 4, 1, 0) == LUA_OK);
+  result = lua_tolstring(state, -1, &len);
+  require(result && len == 8196 && result[0] == 'a' && result[8195] == 'a');
+  for (size_t i = 1; i < len - 1; ++i)
+    require(result[i] == '-');
+  lua_pop(state, 1);
+  (void)lua_gc(state, LUA_GCCOLLECT);
+  require(active->inputs[0].released == 1 && state->native_roots == NULL);
   execute(state,
           "local lo,hi=math.mininteger,math.maxinteger; "
           "local function join(a,b,c) return a..b..c end; "
