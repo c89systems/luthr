@@ -1,5 +1,6 @@
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lgc.h>
 #include <lstate.h>
 #include <ltable.h>
 #include <ltableaccess.h>
@@ -169,6 +170,60 @@ static void check_mixed_partition(lua_State *L, int array_key) {
     require(lua_getfield(reader, 1, "label") == LUA_TNUMBER);
     require(lua_tointeger(reader, -1) == 257);
     lua_pop(reader, 1);
+  }
+}
+
+/* A private compact hash can acquire children both in an integer leaf
+   and in a new array block before it is moved to another coroutine. */
+static void check_partition_children(lua_State *L) {
+  const lua_Integer keys[] = {-1, 1};
+  const Table *children[2];
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_lock(L);
+  luaE_setdebt(G(L), MAX_LMEM);
+  __atomic_store_n(&G(L)->pacer.hard, MAX_LMEM, __ATOMIC_RELAXED);
+  lua_unlock(L);
+  lua_newtable(L);
+  Table *owner = (Table *)lua_topointer(L, 1);
+  for (int i = 1; i <= 512; ++i)
+    put(L, -i, i);
+  require(luaH_hashparts(owner) == LUA_HASH_PARTS);
+  for (int i = 0; i < 2; ++i) {
+    lua_createtable(L, 1, 0);
+    children[i] = lua_topointer(L, -1);
+    lua_pushinteger(L, 42 + i);
+    lua_rawseti(L, -2, 1);
+    lua_rawseti(L, 1, keys[i]);
+  }
+  require(luaH_partcontains(luaH_partarray(owner, 1), 1));
+  for (unsigned i = 0; i < LUA_NURSERY_MIN_TABLES; ++i) {
+    lua_newtable(L);
+    lua_pop(L, 1);
+  }
+  lua_lock(L);
+  require(luaC_nurserytable(L, owner));
+  unsigned before = L->nursery_tables;
+  require(before >= LUA_NURSERY_MIN_TABLES + 3);
+  luaC_collectnursery(L);
+  require(L->nursery_tables == before);
+  lua_unlock(L);
+  lua_State *reader = share_table(L, 1);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 0; i < 2; ++i) {
+    require(lua_rawgeti(reader, 1, keys[i]) == LUA_TTABLE);
+    require(lua_topointer(reader, -1) == children[i]);
+    require(luaA_tableowner(children[i]) == LUA_OBJECT_SHARED);
+    require(lua_rawgeti(reader, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(reader, -1) == 42 + i);
+    lua_pop(reader, 1);
+    lua_pushinteger(reader, 70 + i);
+    lua_rawseti(reader, -2, 1);
+    lua_pop(reader, 1);
+    require(lua_rawgeti(L, 1, keys[i]) == LUA_TTABLE);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == 70 + i);
+    lua_pop(L, 2);
   }
 }
 
@@ -1838,6 +1893,7 @@ int main(int argc, char **argv) {
   check_integer_growth(L);
   check_mixed_partition(L, 0);
   check_mixed_partition(L, 1);
+  check_partition_children(L);
   check_prefilled_hash(L, 1);
   check_prefilled_hash(L, 65537);
 done:

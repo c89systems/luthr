@@ -865,7 +865,13 @@ key's main position in a destination with up to 65,536 slots. A key in
 the first node or a larger destination requires the full hash from the
 string. Lookups and partition selection still use the full hash.
 
-When a shared hash splits, the runtime samples integer keys in each
+An insertion can split a private hash into partitions when its integer
+entries fit the compact representation. The table still belongs to the
+creating coroutine. Later writes can place references in ordinary hash
+nodes, wide integer slots or array blocks. When the table becomes shared,
+the runtime visits all three locations to promote its children.
+
+When a hash splits, the runtime samples integer keys in each
 range. If the keys share low bits, it can omit those bits and index
 the remaining positions directly. For leaves of at most 256 slots it
 allows up to 16 slots per sampled key across the ranges. Larger leaves
@@ -1044,8 +1050,10 @@ turnover advances the next shared collection so weak references
 and finalizers still make progress. On a failed check the VM drops the
 construction links and leaves every slot to the shared collector.
 
-When the collector scans a table-only construction nursery, it first bounds
-the work and locates the first table pinned by an incoming reference.
+The local scan budget for a table-only construction nursery covers flat
+tables and records. If a private table has a partition directory, the
+collector leaves the batch to shared GC. Otherwise, while bounding the
+work, the collector locates the first table pinned by an incoming reference.
 Only that table and later entries in the list need a second check for
 pins. The collector also traces stack slots and task roots. It detaches
 dead tables from shared sweep and clears unused stack slots before

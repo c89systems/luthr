@@ -60,8 +60,13 @@ l_sinline void traceviewarray (lua_State *L, const Value *array,
   }
 }
 
+static void tracehashedge (lua_State *L, GCObject *object, void *data) {
+  UNUSED(data);
+  luaC_traceobject(L, object);
+}
+
 void luaC_traceview (lua_State *L, const Table *view) {
-  unsigned p, parts;
+  unsigned p;
   LuaRecordShape keys;
   if (!luaC_tracing(L)) return;
   keys = luaH_recordshape(view->node);
@@ -105,32 +110,7 @@ void luaC_traceview (lua_State *L, const Table *view) {
     }
     if (claims != 0) luaC_publishleafmarks(L, claims);
   }
-  if (view->node == NULL) return;
-  parts = luaH_hashparts(view);
-  for (p = 0; p < parts; ++p) {
-    Node *nodes = luaH_hashnodes(view, p), *end = nodes + luaH_nodesize(nodes);
-    if (p != 0) {
-      unsigned block;
-      Value *array;
-      LuaIntHash *root = luaH_partintegers(view, p);
-      unsigned index, count = luaH_intleafcount(root);
-      for (index = 0; index < count; ++index) {
-        LuaIntHash *hash = luaH_intscanleaf(root, index);
-        const TValue *values = luaH_intvalues(hash);
-        unsigned i;
-        if (values == NULL) continue;
-        for (i = 0; i < hash->size; ++i) luaC_tracevalue(L, &values[i]);
-      }
-      for (block = 0; (array = luaH_nextarrayblock(view, p, &block)) != NULL;)
-        traceviewarray(L, array, 0, luaH_arraycapacity(array));
-    }
-    for (; nodes < end; ++nodes) {
-      if (!isempty(gval(nodes))) {
-        if (keyiscollectable(nodes)) luaC_traceobject(L, gckey(nodes));
-        luaC_tracevalue(L, gval(nodes));
-      }
-    }
-  }
+  if (view->node != NULL) luaH_visithash(L, view, tracehashedge, NULL);
 }
 
 /* The caller owns the builder's stack gate, or the prototype is frozen.

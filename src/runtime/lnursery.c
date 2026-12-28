@@ -1241,7 +1241,7 @@ static int drainnursery (lua_State *L, LuaNurseryTrace *trace, NurseryScan scan,
         continue;
       }
     }
-    end = cast(size_t, t->asize) + allocsizenode(t);
+    end = cast(size_t, t->asize) + luaH_nodesize(t->node);
     stop = budget < end - start ? start + budget : end;
     budget -= stop - start;
     if (start < t->asize && start < stop) {
@@ -1684,7 +1684,12 @@ void luaC_collectnursery (lua_State *L) {
     if (o->tt == LUA_VTABLE && luaC_nurserytable(L, gco2t(o))) {
       Table *t = gco2t(o);
       LuaRecordShape keys = luaH_recordshape(t->node);
-      unsigned nodes = allocsizenode(t);
+      unsigned nodes;
+      /* Compact integer hashes can partition before publication. Their
+      ** leaves and blocks are outside the flat scan budget. Leave this
+      ** cohort to shared GC before marking any construction roots. */
+      if (luaH_hashdir(t->node) != NULL) return;
+      nodes = luaH_nodesize(t->node);
       if (keys != 0) nodes += luaH_recordcount(keys) + 1;
       if (t->asize >= remaining || nodes >= remaining - t->asize) return;
       remaining -= t->asize + nodes;

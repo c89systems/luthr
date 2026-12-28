@@ -197,11 +197,20 @@ static void value (lua_State *L, const TValue *edge, GCObject **pending,
   if (iscollectable(edge)) enqueue(L, gcvalue(edge), pending, strong);
 }
 
+typedef struct ShareHash {
+  GCObject **pending;
+  int strong;
+} ShareHash;
+
+static void sharehashedge (lua_State *L, GCObject *object, void *data) {
+  ShareHash *hash = cast(ShareHash *, data);
+  enqueue(L, object, hash->pending, hash->strong);
+}
+
 /* The table is held for the whole traversal. Queue weak edges as
 ** temporary roots so they survive waits while sharing other children. */
 static void sharetable (lua_State *L, Table *table, GCObject **pending) {
   LuaRecordShape keys = luaH_recordshape(table->node);
-  unsigned p, parts = luaH_hashparts(table);
   int strong = table->metatable == NULL && luaH_strongaccess(L, table);
   enqueue(L, cast(GCObject *, table->metatable), pending, 1);
   if (keys != 0) {
@@ -222,14 +231,7 @@ static void sharetable (lua_State *L, Table *table, GCObject **pending) {
   else sharearraypart(L, table, 0, table->asize, pending, strong);
   if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
     luaH_shareintegerarray(table);
-  for (p = 0; p < parts; ++p) {
-    Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);
-    for (; node < end; ++node) {
-      if (isempty(gval(node))) continue;
-      if (keyiscollectable(node)) enqueue(L, gckey(node), pending, strong);
-      value(L, gval(node), pending, strong);
-    }
-  }
+  luaH_visithash(L, table, sharehashedge, &(ShareHash){pending, strong});
 }
 
 /* The caller roots the current object across any ownership wait. An

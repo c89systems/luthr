@@ -696,6 +696,7 @@ l_sinline int luaH_cursorpart (LuaHashCursor *cursor,
 }
 
 l_sinline unsigned luaH_nodesize (const Node *nodes) {
+  lua_assert(luaH_hashdir(nodes) == NULL);
   return nodes == &luaH_dummynode || luaH_recordshape(nodes) != 0
     ? 0 : twoto(nodes->u.lsize);
 }
@@ -784,10 +785,6 @@ l_sinline Node *luaH_hashnodes (const Table *table, unsigned index) {
 LUAI_FUNC l_mem luaH_arrayslots (const Table *);
 LUAI_FUNC void luaH_storemetatable (lua_State *, Table *, Table *);
 
-
-
-/* allocated size for hash nodes */
-#define allocsizenode(t)	(isdummy(t) ? 0 : sizenode(t))
 
 
 /* returns the Node, given the value of a table entry */
@@ -1287,6 +1284,44 @@ LUAI_FUNC void luaH_retire (lua_State *L, Table *t);
 LUAI_FUNC int luaH_next (lua_State *L, Table *t, StkId key);
 LUAI_FUNC int luaH_trynext (lua_State *L, Table *t, TValue *key, TValue *value);
 LUAI_FUNC int luaH_nextlocked (lua_State *L, Table *t, StkId key);
+
+/* Visit the edges outside the flat array prefix of an owned, non-record
+** image. A partition can hold references in all three storage classes.
+** The caller keeps the image stable and handles the metatable separately. */
+typedef void (*LuaHashVisitor) (lua_State *, GCObject *, void *);
+
+l_sinline void luaH_visithash (lua_State *L, const Table *t,
+                               LuaHashVisitor visit, void *data) {
+  unsigned p, parts = luaH_hashparts(t);
+  lua_assert(t->node != NULL && !luaH_recordshape(t->node));
+  for (p = 0; p < parts; ++p) {
+    Node *node = luaH_hashnodes(t, p), *end = node + luaH_nodesize(node);
+    if (p != 0) {
+      LuaIntHash *root = luaH_partintegers(t, p);
+      unsigned index, count = luaH_intleafcount(root), block, i;
+      Value *array;
+      for (index = 0; index < count; ++index) {
+        LuaIntHash *hash = luaH_intscanleaf(root, index);
+        const TValue *values = luaH_intvalues(hash);
+        if (values == NULL) continue;
+        for (i = 0; i < hash->size; ++i)
+          if (iscollectable(&values[i])) visit(L, gcvalue(&values[i]), data);
+      }
+      for (block = 0; (array = luaH_nextarrayblock(t, p, &block)) != NULL;) {
+        unsigned size = luaH_arraycapacity(array);
+        if (luaH_partinteger(array)) continue;
+        for (i = 0; i < size; ++i)
+          if (*arraytag(array, i) & BIT_ISCOLLECTABLE)
+            visit(L, arrayval(array, i)->gc, data);
+      }
+    }
+    for (; node < end; ++node) {
+      if (isempty(gval(node))) continue;
+      if (keyiscollectable(node)) visit(L, gckey(node), data);
+      if (iscollectable(gval(node))) visit(L, gcvalue(gval(node)), data);
+    }
+  }
+}
 LUAI_FUNC int luaH_hashresume (Table *t, const LuaHashDirectory *dir,
                                const TValue *key, uint64_t layout,
                                LuaHashCursor *cursor);
