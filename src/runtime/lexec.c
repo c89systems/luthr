@@ -267,10 +267,6 @@ int luaQ_ismanagedhook (lua_State *L, lua_Hook hook) {
   return hook == __atomic_load_n(&G(L)->managed_hook, __ATOMIC_SEQ_CST);
 }
 
-void luaQ_setowner (LuaOwner *owner) {
-  __atomic_store_n(&owner->token, luaQ_ownertoken(), __ATOMIC_RELEASE);
-}
-
 int luaQ_isowner (const LuaOwner *owner) {
   return __atomic_load_n(&owner->token, __ATOMIC_ACQUIRE) == luaQ_ownertoken();
 }

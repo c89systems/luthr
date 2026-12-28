@@ -197,6 +197,79 @@ static void value (lua_State *L, const TValue *edge, GCObject **pending,
   if (iscollectable(edge)) enqueue(L, gcvalue(edge), pending, strong);
 }
 
+/* The table is held for the whole traversal. Queue weak edges as
+** temporary roots so they survive waits while sharing other children. */
+static void sharetable (lua_State *L, Table *table, GCObject **pending) {
+  LuaRecordShape keys = luaH_recordshape(table->node);
+  unsigned p, parts = luaH_hashparts(table);
+  int strong = table->metatable == NULL && luaH_strongaccess(L, table);
+  enqueue(L, cast(GCObject *, table->metatable), pending, 1);
+  if (keys != 0) {
+    unsigned i;
+    uintptr_t tags = table->arraydata;
+    Value *values = luaH_inlinerecordvalues(table);
+    lua_assert(luaH_recordbacking(tags) == NULL);
+    for (i = 0; i < luaH_recordcount(keys); i++) {
+      lu_byte tag = luaH_recordtag(tags, i);
+      if (tag & BIT_ISCOLLECTABLE)
+        enqueue(L, values[i].gc, pending, strong);
+      else packrecordfield(table, values + i, i, tag);
+    }
+    return;
+  }
+  if (strong && table->asize >= LUA_ARRAY_CARD_MIN)
+    sharearraycards(L, table, pending);
+  else sharearraypart(L, table, 0, table->asize, pending, strong);
+  if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
+    luaH_shareintegerarray(table);
+  for (p = 0; p < parts; ++p) {
+    Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);
+    for (; node < end; ++node) {
+      if (isempty(gval(node))) continue;
+      if (keyiscollectable(node)) enqueue(L, gckey(node), pending, strong);
+      value(L, gval(node), pending, strong);
+    }
+  }
+}
+
+/* The caller roots the current object across any ownership wait. An
+** upvalue has already changed to shared storage in enqueue. */
+static void sharechildren (lua_State *L, GCObject *object, GCObject **pending) {
+  LuaObjectScope scope;
+  unsigned i;
+  if (object->tt == LUA_VUPVAL) {
+    TValue edge;
+    luaF_loadshared(gco2upv(object), &edge);
+    value(L, &edge, pending, 1);
+    return;
+  }
+  luaA_begin(L, object, &scope);
+  switch (object->tt) {
+    case LUA_VTABLE: sharetable(L, gco2t(object), pending); break;
+    case LUA_VLCL: {
+      LClosure *closure = gco2lcl(object);
+      for (i = 0; i < closure->nupvalues; i++)
+        enqueue(L, cast(GCObject *, closure->upvals[i]), pending, 1);
+      break;
+    }
+    case LUA_VCCL: {
+      CClosure *closure = gco2ccl(object);
+      for (i = 0; i < closure->nupvalues; i++)
+        value(L, &closure->upvalue[i], pending, 1);
+      break;
+    }
+    case LUA_VUSERDATA: {
+      Udata *userdata = gco2u(object);
+      enqueue(L, cast(GCObject *, userdata->metatable), pending, 1);
+      for (i = 0; i < userdata->nuvalue; i++)
+        value(L, &userdata->uv[i].uv, pending, 1);
+      break;
+    }
+    default: lua_assert(0); break;
+  }
+  luaA_end(L, &scope);
+}
+
 void luaA_share (lua_State *L, GCObject *object) {
   LuaSharingRoots roots;
   uintptr_t *initial, owner;
@@ -226,74 +299,7 @@ void luaA_share (lua_State *L, GCObject *object) {
     ** including if a new epoch began while this promoter was parked. */
     if (roots.pending != NULL) luaC_tracepointer(L, roots.pending);
     __atomic_store_n(state, LUA_OBJECT_SHARED, __ATOMIC_RELEASE);
-    if (current->tt == LUA_VUPVAL) {
-      /* Enqueue materialized an open binding before switching its storage. */
-      TValue edge;
-      luaF_loadshared(gco2upv(current), &edge);
-      value(L, &edge, &roots.pending, 1);
-    }
-    else {
-      LuaObjectScope scope;
-      unsigned i;
-      luaA_begin(L, current, &scope);
-      switch (current->tt) {
-        case LUA_VTABLE: {
-          Table *table = gco2t(current);
-          LuaRecordShape keys = luaH_recordshape(table->node);
-          unsigned p, parts = luaH_hashparts(table);
-          int strong = table->metatable == NULL && luaH_strongaccess(L, table);
-          enqueue(L, cast(GCObject *, table->metatable), &roots.pending, 1);
-          if (keys != 0) {
-            uintptr_t tags = table->arraydata;
-            Value *values = luaH_inlinerecordvalues(table);
-            lua_assert(luaH_recordbacking(tags) == NULL);
-            for (i = 0; i < luaH_recordcount(keys); i++) {
-              lu_byte tag = luaH_recordtag(tags, i);
-              if (tag & BIT_ISCOLLECTABLE)
-                enqueue(L, values[i].gc, &roots.pending, strong);
-              else packrecordfield(table, values + i, i, tag);
-            }
-            break;
-          }
-          if (strong && table->asize >= LUA_ARRAY_CARD_MIN)
-            sharearraycards(L, table, &roots.pending);
-          else sharearraypart(L, table, 0, table->asize, &roots.pending, strong);
-          if (table->asize >= LUA_SHARED_INTEGER_ARRAY_MIN)
-            luaH_shareintegerarray(table);
-          for (p = 0; p < parts; ++p) {
-            Node *node = luaH_hashnodes(table, p), *end = node + luaH_nodesize(node);
-            for (; node < end; ++node) {
-              if (!isempty(gval(node))) {
-                if (keyiscollectable(node))
-                  enqueue(L, gckey(node), &roots.pending, strong);
-                value(L, gval(node), &roots.pending, strong);
-              }
-            }
-          }
-          break;
-        }
-        case LUA_VLCL: {
-          LClosure *closure = gco2lcl(current);
-          for (i = 0; i < closure->nupvalues; i++)
-            enqueue(L, cast(GCObject *, closure->upvals[i]), &roots.pending, 1);
-          break;
-        }
-        case LUA_VCCL: {
-          CClosure *closure = gco2ccl(current);
-          for (i = 0; i < closure->nupvalues; i++)
-            value(L, &closure->upvalue[i], &roots.pending, 1);
-          break;
-        }
-        default: {
-          Udata *userdata = gco2u(current);
-          enqueue(L, cast(GCObject *, userdata->metatable), &roots.pending, 1);
-          for (i = 0; i < userdata->nuvalue; i++)
-            value(L, &userdata->uv[i].uv, &roots.pending, 1);
-          break;
-        }
-      }
-      luaA_end(L, &scope);
-    }
+    sharechildren(L, current, &roots.pending);
     roots.current = NULL;
   }
   L->sharing_roots = roots.previous;

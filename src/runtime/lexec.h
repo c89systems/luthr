@@ -208,7 +208,6 @@ l_sinline void luaQ_work (lua_State *L, unsigned *work) {
 }
 LUAI_FUNC void luaQ_setmanagedhook (lua_State *L, lua_Hook hook);
 LUAI_FUNC int luaQ_ismanagedhook (lua_State *L, lua_Hook hook);
-LUAI_FUNC void luaQ_setowner (LuaOwner *owner);
 LUAI_FUNC int luaQ_isowner (const LuaOwner *owner);
 /* The active stack context is stable across carrier movement and outlives
 ** every scope held by that execution. */

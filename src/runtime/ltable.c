@@ -4189,19 +4189,20 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     if (array != NULL) {
       lua_assert(luaH_isrefdir(table->node) ||
                  (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1));
+      int fits = ttisnil(value) || luaH_arrayintfits(value);
       if (luaH_partinteger(array)) {
         Value *cell = arrayval(array, index);
-        lua_Integer integer = luaH_partintload(cell);
-        if (!raw && !luaH_arrayintpresent(integer) && table->metatable != NULL)
+        lua_Integer stored = luaH_partintload(cell);
+        if (!raw && !luaH_arrayintpresent(stored) && table->metatable != NULL)
           return 0;
-        if (ttisnil(value) || luaH_arrayintfits(value)) {
+        if (fits) {
           storearrayinteger(table, cell, value);
           return 1;
         }
         array = generalizepartblock(L, part, luaH_partblock(arrayindex - 1,
                                                            segments->reserved));
       }
-      if (!ttisnil(value) && !luaH_arrayintfits(value))
+      if (!fits)
         __atomic_store_n(&part->general_array, 1, __ATOMIC_RELAXED);
       if (!raw && tagisempty(*arraytag(array, index)) && table->metatable != NULL)
         return 0;
