@@ -476,6 +476,8 @@ LUAI_DDEC(const lu_byte luaP_opmodes[NUM_OPCODES];)
 
 
 LUAI_FUNC int luaP_isIT (Instruction i);
+LUAI_FUNC int luaP_usesregister (const Proto *p, int pc, int reg);
+LUAI_FUNC int luaP_shadowroot (const Instruction *pc, int reg);
 
 
 #endif

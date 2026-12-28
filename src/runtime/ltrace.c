@@ -15,7 +15,7 @@
 #include "lmem.h"
 #include "lstate.h"
 #include "ltable.h"
-#include "lvm.h"
+#include "lopcodes.h"
 #include "lscheduler.h"
 
 LuaGCFrame *luaC_gcframe (void) {
@@ -183,6 +183,19 @@ publishtaskroots (lua_State *L, lua_State *thread, uint64_t epoch) {
   luaC_publishbarrier(L, obj2gco(snapshot), 0);
 }
 
+/* Shared captures are traced through their cells. Only the instruction
+** in flight needs its register shadows. The descending scan starts below
+** the live top, so open operand ranges need no additional upper bound.
+** A C frame can borrow any caller slot in its live range. */
+static int shadowroot (CallInfo **frame, StkId slot) {
+  CallInfo *ci = *frame;
+  while (ci != NULL && slot < ci->func.p) ci = ci->previous;
+  *frame = ci;
+  if (ci == NULL || !isLua(ci) || slot == ci->func.p) return 1;
+  return ci->u.l.rootpc != NULL &&
+         luaP_shadowroot(ci->u.l.rootpc, cast_int(slot - (ci->func.p + 1)));
+}
+
 /* The thread's execution owns all stack/native-root descriptors. No mutable
 ** referent is inspected here: capture cells and objects are separate work.
 ** The epoch publication makes both the snapshot and its barrier queues visible
@@ -217,7 +230,7 @@ unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
         upvalue = upvalue->open.next;
       if (upvalue == NULL || upvalue->level != level ||
           luaF_localupval(thread, upvalue) ||
-          luaV_shadowroot(&frame, slot, thread->top.p))
+          shadowroot(&frame, slot))
         luaC_tracevalue(L, s2v(slot));
     }
   }

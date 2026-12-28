@@ -530,68 +530,6 @@ StkId luaF_close (lua_State *L, StkId level, TStatus status, int yy) {
 }
 
 
-/* Does this instruction access the register? Variable ranges remain
-** conservative. Call results use poscall's publication for shared cells.
-** The fused generic-for group uses the same base and dispatch family for
-** all three instructions. Its registers start at that base. */
-static int __attribute__((noinline)) usesregister (const Proto *p, int pc,
-                                                   int reg) {
-  Instruction i = p->code[pc];
-  OpCode op = GET_OPCODE(i);
-  int a = GETARG_A(i);
-  int b = getarg(i, POS_B, SIZE_B);
-  int c = getarg(i, POS_C, SIZE_C);
-  switch (op) {
-    case OP_RETURN0: case OP_JMP: case OP_EXTRAARG:
-      return 0;
-    case OP_CALL: case OP_TAILCALL: case OP_RETURN: case OP_CLOSE:
-    case OP_TFORPREP: case OP_TFORCALL: case OP_TFORLOOP:
-      return reg >= a;
-    case OP_CONCAT:
-      return reg >= a && reg < a + b;
-    case OP_LOADNIL:
-      return reg >= a && reg <= a + b;
-    case OP_SELF:
-      return reg == a || reg == a + 1 || reg == b;
-    case OP_FORLOOP: case OP_FORPREP:
-      return reg >= a && reg < a + 3;
-    case OP_VARARGPREP:
-      return 1;
-    case OP_SETLIST: {
-      int n = GETARG_vB(i);
-      return reg >= a && (n == 0 || reg <= a + n);
-    }
-    case OP_VARARG:
-      return (TESTARG_k(i) && reg == b) ||
-        (reg >= a && (c == 0 || reg < a + c - 1));
-    case OP_MMBIN: case OP_MMBINI: case OP_MMBINK:
-      return reg == a || (op == OP_MMBIN && reg == b) ||
-        (pc > 0 && reg == GETARG_A(p->code[pc - 1]));
-    case OP_SETTABUP:
-      return !TESTARG_k(i) && reg == c;
-    case OP_SETTABLE:
-      return reg == a || reg == b || (!TESTARG_k(i) && reg == c);
-    case OP_SETI: case OP_SETFIELD:
-      return reg == a || (!TESTARG_k(i) && reg == c);
-    case OP_SETUPVAL: case OP_TBC: case OP_EQK: case OP_EQI:
-    case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI: case OP_TEST:
-    case OP_RETURN1: case OP_ERRNNIL:
-      return reg == a;
-    case OP_EQ: case OP_LT: case OP_LE: case OP_TESTSET:
-      return reg == a || reg == b;
-    default:
-      if (testAMode(op) && reg == a) return 1;
-      if (op == OP_MOVE || op == OP_GETI || op == OP_GETFIELD ||
-          (OP_ADDI <= op && op <= OP_SHRI) ||
-          (OP_UNM <= op && op <= OP_LEN))
-        return reg == b;
-      if (op == OP_GETTABLE || op == OP_GETVARG ||
-          (OP_ADD <= op && op <= OP_SHR))
-        return reg == b || reg == c;
-      return 0;
-  }
-}
-
 /* Validate straight-line, read-only functions before publishing a prototype.
 ** All reads must be from initialized registers. A dynamic miss, including
 ** a possible metamethod, discards the scratch frame without observable work. */
@@ -930,7 +868,7 @@ static unsigned recordfields (const Proto *p, int pc, lu_byte *fields,
           !testTMode(GET_OPCODE(p->code[pc + offset - 1]))) break;
     }
     else if ((op >= OP_TAILCALL && op <= OP_TFORLOOP) ||
-             usesregister(p, pc + offset, reg))
+             luaP_usesregister(p, pc + offset, reg))
       break;
   }
   return count > hash / 2 ? count : 0;
@@ -1147,7 +1085,7 @@ void luaF_lowerproto (lua_State *L, Proto *p) {
     unsigned op = GET_OPCODE(p->code[pc]);
     if (op >= NUM_OPCODES) luaG_runerror(L, "invalid opcode");
     for (r = 0; r < count; r++) {
-      if (usesregister(p, pc, registers[r])) {
+      if (luaP_usesregister(p, pc, registers[r])) {
         op += NUM_OPCODES;
         break;
       }

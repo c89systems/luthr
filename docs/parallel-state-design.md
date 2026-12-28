@@ -295,8 +295,11 @@ A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
 captured register reads and writes through cell-aware paths where needed.
 Debug operations, closing, and upvalue joining use the same binding protocol.
-Root publication retains the cells and live operands across stack movement
-and suspension.
+The compiler and collector share the opcode rules for register access.
+When choosing dispatch handlers the compiler includes potential call
+results and the whole generic-for group. At suspension the collector
+retains the cells and only those shared register shadows the current
+instruction can use. Native frames retain their full live stack range.
 
 ## Scheduling and native execution
 
