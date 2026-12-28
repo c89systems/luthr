@@ -51,27 +51,6 @@
 */
 
 
-/*
-** Macro to call the allocation function.
-*/
-#define callfrealloc(L,block,os,ns)    luaAL_realloc(L, block, os, ns)
-
-
-/*
-** When an allocation fails, it will try again after an emergency
-** collection, except when it cannot run a collection.  The GC should
-** not be called while the state is not fully built, as the collector
-** is not yet fully initialized. Also, it should not be called when
-** 'gcstopem' is true, because then the interpreter is in the middle of
-** a collection step.
-*/
-#define cantryagain(g)	(completestate(g) && !g->gcstopem)
-
-
-
-
-#define firsttry(L,block,os,ns)    callfrealloc(L, block, os, ns)
-
 static __attribute__((noinline)) void recordassist (lua_State *L, l_mem change) {
   LuaWorld *world = &G(L)->world;
   uint64_t epoch;
@@ -416,15 +395,20 @@ static void drainbacking (lua_State *L, LuaSlotAllocPages *slot) {
   if (slot->backing != NULL) {
     size_t bytes = slot->backing_bytes;
     LuaAllocBlock *block = takebacking(G(L), slot);
-    callfrealloc(L, block, bytes, 0);
+    luaAL_realloc(L, block, bytes, 0);
   }
+}
+
+static void freepagebacking (lua_State *L, LuaAllocPage *page) {
+  luaAL_realloc(L, luaMP_backing(page),
+                page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
 }
 
 static void drainprivate (lua_State *L, LuaSlotAllocPages *slot) {
   while (slot->spare != NULL) {
     LuaAllocPage *page = slot->spare;
     slot->spare = page->next;
-    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+    freepagebacking(L, page);
   }
   slot->spare_count = 0;
   drainbacking(L, slot);
@@ -717,8 +701,7 @@ void luaM_drainsparepages (lua_State *L) {
     *sparetail(g, pool) = head;
     while (page != NULL) {
       LuaAllocPage *next = page->next;
-      callfrealloc(L, luaMP_backing(page),
-                   page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+      freepagebacking(L, page);
       page = next;
     }
   }
@@ -775,8 +758,7 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
     /* No allocation or sweep cursor can still reach this page. */
     if (!reusable || !keepsparepage(L, page))
-      callfrealloc(L, luaMP_backing(page),
-                   page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+      freepagebacking(L, page);
   }
   luaAL_leave(L, admitted);
   return count;
@@ -852,7 +834,7 @@ static void assistpages (lua_State *L) {
 void *luaM_reallocbuffer (lua_State *L, void *block, size_t osize, size_t nsize) {
   void *replacement;
   lua_lock(L);
-  replacement = callfrealloc(L, block, osize, nsize);
+  replacement = luaAL_realloc(L, block, osize, nsize);
   lua_unlock(L);
   return replacement;
 }
@@ -993,7 +975,7 @@ l_sinline void freememory (lua_State *L, void *block, size_t osize, int shared) 
       slot->backing = allocation;
       slot->backing_bytes = bytes;
     }
-    else callfrealloc(L, allocation, bytes, 0);
+    else luaAL_realloc(L, allocation, bytes, 0);
   }
   if (retired) {
     /* Logical retirement already paid this storage's pacing credit. Physical
@@ -1048,21 +1030,25 @@ void luaM_retire_ (lua_State *L, void *memory, size_t size) {
 }
 
 
-/*
-** In case of allocation fail, this function will do an emergency
-** collection to free some memory and then try the allocation again.
-*/
-static void *tryagain (lua_State *L, void *block,
-                       size_t osize, size_t nsize) {
+/* Release allocator admission before entering the collector. A failed
+** allocation gets one retry after collection, never during startup or
+** while a collection step has disabled emergency collection. */
+static int emergencycollect (lua_State *L) {
   global_State *g = G(L);
-  int retry = 0;
+  int retry;
   luaW_heapenter(L);
-  if (cantryagain(g)) {
-    luaC_fullgc(L, 1);  /* try to free some memory... */
-    retry = 1;
-  }
+  retry = completestate(g) && !g->gcstopem;
+  if (retry) luaC_fullgc(L, 1);
   luaW_heapleave(L);
-  return retry ? callfrealloc(L, block, osize, nsize) : NULL;
+  return retry;
+}
+
+static void *requestbacking (lua_State *L, void *block, size_t osize,
+                             size_t nsize, int emergency) {
+  void *memory = luaAL_realloc(L, block, osize, nsize);
+  if (memory == NULL && emergency && emergencycollect(L))
+    memory = luaAL_realloc(L, block, osize, nsize);
+  return memory;
 }
 
 static LuaAllocPage *availablepage (lua_State *L, unsigned pool) {
@@ -1171,6 +1157,16 @@ static size_t limitpage (const global_State *g, size_t bytes, size_t minimum) {
   return bytes < minimum ? minimum : bytes;
 }
 
+/* Caller holds the pool mutex until the page also has a cache owner,
+** sweep membership or a pending return. */
+static void linkpage (global_State *g, LuaAllocPage *page) {
+  LuaAllocPage **head = poolpages(g, page->pool);
+  page->next = *head;
+  page->previous = head;
+  if (page->next != NULL) page->next->previous = &page->next;
+  *head = page;
+}
+
 static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
                                  unsigned blockbytes, unsigned pool,
                                  size_t bytes) {
@@ -1183,10 +1179,7 @@ static LuaAllocPage *installpage (lua_State *L, LuaAllocPage *page,
   ** its stack is reserved, including after reuse of discarded backing. */
   if (pool != LUA_ALLOC_HOST_THREAD_POOL) luaMP_initpage(L, page);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
-  page->next = *poolpages(g, pool);
-  page->previous = poolpages(g, pool);
-  if (page->next != NULL) page->next->previous = &page->next;
-  *poolpages(g, pool) = page;
+  linkpage(g, page);
   attachpage(cache, pool, page);
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));
   return page;
@@ -1209,23 +1202,10 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   global_State *g = G(L);
   unsigned pool = page->pool;
   uint64_t *marks = luaMP_leafmarks(page);
-  unsigned slot;
   lua_assert(luaMP_taskprivate(page) && page->owner == NULL);
-  /* Shared sweeping can see the virgin range. Initialize its allocation
-  ** headers, and expose the same bump cursor on leaf pages after adoption. */
-  for (slot = page->virgin; slot < page->capacity; slot++) {
-    LuaAllocBlock *block = luaMP_slotblock(page, slot);
-    block->block.page = cast(uintptr_t, page);
-    if (marks == NULL) {
-      block->block.link.next = page->local;
-      page->local = block;
-    }
-  }
+  luaMP_initpage(L, page);
   page->sweep_epoch = page->used != 0 ? epoch + 1 : 0;
-  if (marks == NULL) {
-    page->task_stamps = mark;
-    page->virgin = page->capacity;
-  }
+  if (marks == NULL) page->task_stamps = mark;
   else {
     uint64_t inherited = LUA_PAGE_MARK_LANES * mark;
     unsigned i = (page->capacity + 7) / 8;
@@ -1240,10 +1220,7 @@ void luaM_adopttaskpage (lua_State *L, LuaAllocPage *page, uint64_t epoch,
   __atomic_store_n(&page->task_owner, cast(uintptr_t, luaMP_rowowner(page)),
                     __ATOMIC_RELEASE);
   luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
-  page->next = *poolpages(g, pool);
-  page->previous = poolpages(g, pool);
-  if (page->next != NULL) page->next->previous = &page->next;
-  *poolpages(g, pool) = page;
+  linkpage(g, page);
   if (page->used == 0) luaMP_notify(g, page);
   else {
     tracksweep(g, page);
@@ -1276,7 +1253,7 @@ static void returnprivate (lua_State *L, LuaAllocPage *page) {
     slot->spare_count++;
   }
   else
-    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+    freepagebacking(L, page);
 }
 
 void luaM_returnprivate (lua_State *L) {
@@ -1298,7 +1275,7 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   ** Return their backing there too, so successive tasks do not repeatedly
   ** fault in pages released by the system allocator. */
   else if (!keepsparepage(L, page))
-    callfrealloc(L, luaMP_backing(page), page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+    freepagebacking(L, page);
   if (bytes != 0) accountprivate(L, cast(l_mem, bytes));
 }
 
@@ -1407,11 +1384,11 @@ static __attribute__((noinline)) LuaAllocPage *refilltaskpage (
     page = bytes == LUA_ALLOC_PAGE_MAX ? takesparepage(G(L), pool) : NULL;
   }
   if (page == NULL) {
-    page = alignpage(firsttry(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
+    page = alignpage(luaAL_realloc(L, NULL, 0, bytes + LUA_ALLOC_PAGE_BACKING_EXTRA));
     if (page == NULL) return NULL;
     /* Backing admission may have transferred the previous cohort. */
     if (!luaC_tasktableeligible(L, size) || !luaC_taskpagefits(L, bytes)) {
-      callfrealloc(L, luaMP_backing(page), bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
+      luaAL_realloc(L, luaMP_backing(page), bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
       return NULL;
     }
   }
@@ -1642,7 +1619,7 @@ l_sinline LuaAllocPage *freshpage (lua_State *L, size_t bytes, unsigned blockbyt
       G(L)->allocator.function == luaAL_builtin &&
       posix_memalign(&memory, 64, bytes) == 0)
     return cast(LuaAllocPage *, memory);
-  return alignpage(firsttry(L, NULL, 0, bytes));
+  return alignpage(luaAL_realloc(L, NULL, 0, bytes));
 }
 
 static __attribute__((noinline)) LuaAllocPage *refill (
@@ -1691,11 +1668,9 @@ static __attribute__((noinline)) LuaAllocPage *refill (
       page = freshpage(L, bytes, blockbytes);
     }
     if (page == NULL && emergency) {
-      int retry = 0;
+      int retry;
       luaAL_leave(L, admitted);
-      luaW_heapenter(L);
-      if (cantryagain(g)) { luaC_fullgc(L, 1); retry = 1; }
-      luaW_heapleave(L);
+      retry = emergencycollect(L);
       admitted = luaAL_enter(L);
       page = reusecache(L, pool, minimum, &bytes, epoch);
       if (page != NULL) goto ready;
@@ -1721,9 +1696,8 @@ static void *allocatebacking (lua_State *L, size_t size, int tag,
   if (slot != NULL && slot->backing_bytes == bytes)
     block = takebacking(G(L), slot);
   else
-    block = cast(LuaAllocBlock *, firsttry(L, NULL, cast_sizet(tag), bytes));
-  if (block == NULL && emergency)
-    block = cast(LuaAllocBlock *, tryagain(L, NULL, cast_sizet(tag), bytes));
+    block = cast(LuaAllocBlock *,
+                 requestbacking(L, NULL, cast_sizet(tag), bytes, emergency));
   if (block != NULL) {
     block->block.page = 0;
     account(L, -cast(l_mem, size));
@@ -1738,9 +1712,7 @@ static void *resizebacking (lua_State *L, LuaAllocBlock *block, size_t osize,
   LuaAllocBlock *replacement;
   if (nsize > MAX_SIZE - sizeof(LuaAllocBlock)) return NULL;
   bytes = nsize + sizeof(LuaAllocBlock);
-  replacement = cast(LuaAllocBlock *, firsttry(L, block, oldbytes, bytes));
-  if (replacement == NULL)
-    replacement = cast(LuaAllocBlock *, tryagain(L, block, oldbytes, bytes));
+  replacement = cast(LuaAllocBlock *, requestbacking(L, block, oldbytes, bytes, 1));
   if (replacement != NULL) {
     replacement->block.page = 0;
     account(L, cast(l_mem, osize) - cast(l_mem, nsize));
@@ -1794,7 +1766,7 @@ __attribute__((cold)) void *luaM_trycode (lua_State *L, size_t size,
   if (G(L)->allocator.function == luaAL_builtin) {
     if (posix_memalign(&memory, alignment, size) != 0) return NULL;
   }
-  else memory = firsttry(L, NULL, 0, size);
+  else memory = luaAL_realloc(L, NULL, 0, size);
   if (memory != NULL) account(L, -cast(l_mem, size));
   return memory;
 }
@@ -1804,7 +1776,7 @@ __attribute__((cold)) void *luaM_trycode (lua_State *L, size_t size,
 __attribute__((cold)) void luaM_freecode (lua_State *L, void *memory,
                                           size_t size, void *owner) {
   int retired = owner != NULL && luaMP_retired(cast(LuaAllocBlock *, owner) - 1);
-  callfrealloc(L, memory, size, 0);
+  luaAL_realloc(L, memory, size, 0);
   if (retired)
     __atomic_fetch_sub(&G(L)->GCretired, cast(l_mem, size), __ATOMIC_RELAXED);
   else account(L, cast(l_mem, size));

@@ -6,17 +6,18 @@
 #include "lmempage.h"
 #include "lstate.h"
 
+/* Shared sweeping reads every header. On adoption the task already owns
+** the prefix, including any recycled slots on its local list. Leaf pages
+** keep the bump cursor for the remaining slots. */
 void luaMP_initpage (lua_State *L, LuaAllocPage *page) {
-  size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
-  size_t offset, limit = luaMP_slotend(page);
+  unsigned slot;
   int leaves = luaMP_leafmarks(page) != NULL;
   lua_assert(!completestate(G(L)) || luaW_iscollector(L) ||
     luaW_active(L->admission) != 0);
   UNUSED(L);
   lua_assert((cast(uintptr_t, page) & LUA_BLOCK_FLAGS) == 0);
-  for (offset = LUA_ALLOC_PAGE_HEADER;
-       offset + stride <= limit; offset += stride) {
-    LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
+  for (slot = page->virgin; slot < page->capacity; slot++) {
+    LuaAllocBlock *block = luaMP_slotblock(page, slot);
     block->block.page = cast(uintptr_t, page);
     if (!leaves) {
       block->block.link.next = page->local;

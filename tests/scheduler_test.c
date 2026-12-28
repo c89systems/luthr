@@ -5734,10 +5734,33 @@ static void nursery_republish(struct fixture *f, int generational) {
          "  local alias=rows[1]; sink[batch]=rows; rows={}; "
          "  assert(nursery_inspect(rows)); "
          "  alias.id=-batch; assert(sink[batch][1]==alias) "
-         "end; return #sink",
+         "end; rows[1]=42; sink.tail=rows; return #sink",
          0);
   require(collect(f, 0, LUA_OK) == 4);
+  /* The last task page has a live prefix. Fill its unused slots from the
+   * host, then collect with both the original and new rows still rooted. */
+  lua_gc(L, LUA_GCSTOP);
+  require(luaL_dostring(L, "local fresh={}; for i=1,4096 do "
+                           "local t={}; t[1]=-i; fresh[i]=t end; "
+                           "return published.tail, fresh") == LUA_OK);
   lua_gc(L, LUA_GCCOLLECT);
+  require(lua_istable(L, -2) && lua_istable(L, -1));
+  const LuaAllocBlock *tail = lua_topointer(L, -2);
+  LuaAllocPage *page = luaMP_page(tail - 1);
+  require(page != NULL && !luaMP_taskprivate(page));
+  require(lua_rawgeti(L, -2, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  int reused = 0;
+  for (int i = 1; i <= 4096; ++i) {
+    require(lua_rawgeti(L, -1, i) == LUA_TTABLE);
+    const LuaAllocBlock *row = lua_topointer(L, -1);
+    if (luaMP_page(row - 1) == page)
+      reused = 1;
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == -i);
+    lua_pop(L, 2);
+  }
+  require(reused);
+  lua_pop(L, 2);
   require(luaL_dostring(L, "for i=1,4 do local rows=published[i]; "
                            "assert(rows[1].id==-i and rows[2400].id==2400 "
                            "and rows[2400].batch==i) end") == LUA_OK);
