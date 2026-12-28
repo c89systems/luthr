@@ -39,6 +39,13 @@ static size_t collected_bytes(lua_State *L) {
   return kb * 1024 + (size_t)lua_gc(L, LUA_GCCOUNTB);
 }
 
+static unsigned char *new_userdata(lua_State *L, size_t bytes, int values) {
+  unsigned char *payload = lua_newuserdatauv(L, bytes, values);
+  /* On ARMhf a 16-byte UValue requires only 8-byte alignment. */
+  require((uintptr_t)payload % _Alignof(UValue) == 0);
+  return payload;
+}
+
 /* Collect whole pages and pages with a retained neighbor. Mix page-side
  * arrays with inline hashes, displaced buffers and variable user values. */
 static void check_sweep_charges(lua_State *L) {
@@ -52,7 +59,7 @@ static void check_sweep_charges(lua_State *L) {
     for (int i = 0; i < 2048; i++) {
       int values = i % 3;
       lua_createtable(L, 1, i % 4);
-      lua_newuserdatauv(L, 24 + i % 7, values);
+      new_userdata(L, 24 + i % 7, values);
       if (values) {
         lua_pushvalue(L, -2);
         require(lua_setiuservalue(L, -2, values));
@@ -618,8 +625,7 @@ int main(int argc, char **argv) {
   capture = strcmp(argv[1], "capture") == 0 || strcmp(argv[1], "cell") == 0;
   if (userdata) {
     int values = strcmp(argv[1], "userdata_values") == 0;
-    unsigned char *payload = lua_newuserdatauv(L, 48, values);
-    require((uintptr_t)payload % sizeof(UValue) == 0);
+    unsigned char *payload = new_userdata(L, 48, values);
     memset(payload, 0xa5, 48);
     budget(gcvalue(s2v(L->stack.p + 2)), values ? 256 : 128);
     if (values) {
