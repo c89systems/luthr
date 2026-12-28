@@ -402,10 +402,27 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
   return __real_pthread_mutex_lock(mutex);
 }
 
+static void meet_peer(void) {
+  int status = pthread_barrier_wait(&fixture->parallel);
+  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static __thread lua_State *pause_seal;
+
 /* Another carrier can take the recipient as soon as the queue unlocks.
  * Check the accounting at that boundary, before either carrier can race. */
 int __real_pthread_mutex_unlock(pthread_mutex_t *);
 int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+  /* Stop full collection after publishing its requests, before it
+   * borrows the admitted stack. Retraction must retire the request. */
+  if (pause_seal != NULL && mutex == &G(pause_seal)->world.mutex &&
+      __atomic_load_n(&pause_seal->task_seal_requested, __ATOMIC_ACQUIRE)) {
+    pause_seal = NULL;
+    require(__real_pthread_mutex_unlock(mutex) == 0);
+    meet_peer();
+    meet_peer();
+    return 0;
+  }
   if (mutex == __atomic_load_n(&early_wake_queue, __ATOMIC_ACQUIRE)) {
     LuaScheduler *s = &fixture->scheduler;
     LuaScheduledTask *tail = s->slots[0].tail;
@@ -696,8 +713,7 @@ static int started(lua_State *L) {
   __atomic_fetch_add(&fixture->started, 1, __ATOMIC_RELEASE);
   if (fixture->parallel_check && id < 2) {
     LuaWorldScope world = luaW_suspendapi();
-    int status = pthread_barrier_wait(&fixture->parallel);
-    require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+    meet_peer();
     luaW_restoreapi(world);
   }
   return 0;
@@ -1984,8 +2000,7 @@ static int hold_for_return(lua_State *L) {
     require(pthread_mutex_unlock(&f->scheduler.mutex) == 0);
   } else
     require(status == 0);
-  status = pthread_barrier_wait(&f->parallel);
-  require(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+  meet_peer();
   return 0;
 }
 
@@ -5862,6 +5877,30 @@ static void *collect_full(void *arg) {
   return NULL;
 }
 
+static void *collect_during_admission(void *arg) {
+  pause_seal = arg;
+  return collect_full(fixture->main);
+}
+
+static void retract_during_collection(struct fixture *f, int generational) {
+  pthread_t collector;
+  LuaScheduledTask *task = &f->tasks[0];
+  init(f, 2);
+  lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
+  lua_State *child = lua_newthread(f->main);
+  require(luaL_loadstring(child, "return 42") == LUA_OK);
+  require(luaTK_admit(child, &task->root, &task->fiber.execution) == LUA_OK);
+  require(pthread_create(&collector, NULL, collect_during_admission, child) ==
+          0);
+  meet_peer();
+  luaTK_unadmit(&task->root);
+  meet_peer();
+  require(pthread_join(collector, NULL) == 0);
+  require(luaSC_submit(&f->scheduler, &f->tasks[1], child, 0) == 0);
+  require(collect(f, 1, LUA_OK) == 42);
+  finish(f);
+}
+
 static void nursery_full_cutoff(struct fixture *f, int generational) {
   pthread_t first, second;
   lua_State *L;
@@ -6507,6 +6546,10 @@ int main(int argc, char **argv) {
     nursery_mark(f, 1, 1);
   else if (strcmp(argv[1], "nursery_full_generational") == 0)
     nursery_full(f, 1);
+  else if (strcmp(argv[1], "retract_incremental") == 0)
+    retract_during_collection(f, 0);
+  else if (strcmp(argv[1], "retract_generational") == 0)
+    retract_during_collection(f, 1);
   else if (strcmp(argv[1], "nursery_full_cutoff_incremental") == 0)
     nursery_full_cutoff(f, 0);
   else if (strcmp(argv[1], "nursery_full_cutoff_generational") == 0)

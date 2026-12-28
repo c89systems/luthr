@@ -360,13 +360,17 @@ void luaTK_openhostheap (lua_State *L, unsigned interval) {
   luaC_traceobject(L, obj2gco(L));
 }
 
-void luaTK_endhostheap (lua_State *L, int status) {
-  global_State *g = G(L);
-  LuaTaskRoot *task = L->task_owner;
+static void endheap (lua_State *L, int status) {
   if (luaC_hastaskheap(L)) {
     if (status == LUA_OK) luaC_endtask(L);
     else luaC_sealtask(L);
   }
+}
+
+void luaTK_endhostheap (lua_State *L, int status) {
+  global_State *g = G(L);
+  LuaTaskRoot *task = L->task_owner;
+  endheap(L, status);
   luaC_freetaskroots(L);
   luaX_checksync(pthread_mutex_lock(&g->world.mutex));
   luaC_retireseal(L);
@@ -382,10 +386,7 @@ void luaTK_endhostheap (lua_State *L, int status) {
 void luaTK_endcallback (lua_State *L, LuaTaskRoot *task, int status) {
   pthread_mutex_t *control = luaTK_control(G(L), task);
   lua_assert(task->callback && task->thread == L && L->task_owner == task);
-  if (luaC_hastaskheap(L)) {
-    if (status == LUA_OK) luaC_endtask(L);
-    else luaC_sealtask(L);
-  }
+  endheap(L, status);
   luaM_returnprivate(L);
   luaC_freetaskroots(L);
   for (;;) {
@@ -403,14 +404,21 @@ void luaTK_endcallback (lua_State *L, LuaTaskRoot *task, int status) {
 }
 
 void luaTK_unadmit (LuaTaskRoot *task) {
-  pthread_mutex_t *control = luaTK_control(task->global, task);
+  lua_State *L = task->thread;
+  pthread_mutex_t *control = &task->global->world.mutex;
+  /* Full GC can already be borrowing the idle stack. Take its gate first,
+  ** then exclude new seal requests until the root is unlinked. */
+  lua_assert(luaTK_control(task->global, task) == control);
+  lua_lock(L);
   luaX_checksync(pthread_mutex_lock(control));
   lua_assert(task->phase == LUA_TASK_ADMITTED && task->stop_wait == NULL);
   retirestop(task);
-  task->thread->task_nursery = LUA_NURSERY_INACTIVE;
-  releaseowner(task->thread);
+  luaC_retireseal(L);
+  L->task_nursery = LUA_NURSERY_INACTIVE;
+  releaseowner(L);
   unregistertask(task);
   luaX_checksync(pthread_mutex_unlock(control));
+  lua_unlock(L);
 }
 
 static int returned (lua_State *L, int status, int results) {
@@ -430,7 +438,7 @@ static int resumedetached (LuaTaskRoot *task, int nargs, int *results) {
   status = luaD_resume(L, 0, nargs, results);
   if (status == LUA_OK) {
     if (!returned(L, status, *results)) abort();
-    if (luaC_hastaskheap(L)) luaC_endtask(L);
+    endheap(L, status);
     luaC_freetaskroots(L);
     task->reusable = L->private_spawn && *results == 0 && !gethookmask(L) &&
       L->policy == NULL && L->ci == &L->base_ci && L->top.p == L->stack.p + 1 &&
@@ -498,11 +506,10 @@ int luaTK_finish (LuaTaskRoot *task, int *status, int *results) {
       task->cleanup_cancelled |= LUA_TASK_CLEANUP_REQUESTED;
   }
   luaX_checksync(pthread_mutex_unlock(control));
-  if (valid && luaC_hastaskheap(L)) {
-    if (*status == LUA_OK) luaC_endtask(L);
-    else luaC_sealtask(L);
+  if (valid) {
+    endheap(L, *status);
+    luaC_freetaskroots(L);
   }
-  if (valid) luaC_freetaskroots(L);
   original_status = *status;
   keep_error = valid && original_status != LUA_OK && luaTK_scoped(task);
   if (keep_error) {
