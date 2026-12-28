@@ -190,24 +190,28 @@ int __real_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *,
                                   const struct timespec *);
 int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
                                   const struct timespec *until) {
-  if ((observe_recall || simulate_slice) && mutex == &fixture->scheduler.mutex &&
+  if ((observe_recall || simulate_slice) &&
+      mutex == &fixture->scheduler.mutex &&
       cond != &fixture->scheduler.changed) {
     uint64_t deadline = (uint64_t)until->tv_sec * 1000000000 + until->tv_nsec;
     uint64_t interval = deadline - last_clock_ns;
     if (simulate_slice) {
       /* Only the task advances the slice clock. A slow host can wake
        * the watcher before that clock has reached its deadline. */
-      uint64_t start = __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE);
+      uint64_t start =
+          __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE);
       int status = __real_pthread_cond_timedwait(cond, mutex, until);
       if (status == ETIMEDOUT && start != 0 &&
-          __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE) - start < interval)
+          __atomic_load_n(&fixture->poll_time_ns, __ATOMIC_ACQUIRE) - start <
+              interval)
         return 0;
       return status;
     }
     require(interval == 100000);
     recall_waits++;
     int status = __real_pthread_cond_timedwait(cond, mutex, until);
-    if (status == ETIMEDOUT) recall_timeouts++;
+    if (status == ETIMEDOUT)
+      recall_timeouts++;
     return status;
   }
   return __real_pthread_cond_timedwait(cond, mutex, until);
@@ -824,7 +828,8 @@ static int expire_bypass(lua_State *L) {
   struct timespec delay = {0, 21000000};
   (void)L;
   require(__atomic_load_n(&fixture->started, __ATOMIC_ACQUIRE) == 0);
-  while (nanosleep(&delay, &delay) != 0) require(errno == EINTR);
+  while (nanosleep(&delay, &delay) != 0)
+    require(errno == EINTR);
   return 0;
 }
 
@@ -855,7 +860,8 @@ static int poll_large_peer(lua_State *L) {
 
 enum slice_kind { NORMAL, RETAINED, NATIVE, NATIVE_OVERLAP, LARGE_PEER };
 
-static void timed_slice(struct fixture *f, int continuation, enum slice_kind kind) {
+static void timed_slice(struct fixture *f, int continuation,
+                        enum slice_kind kind) {
   const char *chunk = "mark_running(); poll_slice(...); return 10";
   int overlap = kind == NATIVE_OVERLAP;
   f->poll_time_ns = overlap ? 0 : 1;
@@ -871,7 +877,8 @@ static void timed_slice(struct fixture *f, int continuation, enum slice_kind kin
     lua_setfield(f->main, -2, "__gc");
     lua_pop(f->main, 1);
     managed(f->main, "begin_native_slice", begin_native_slice);
-    managed(f->main, "check_native_slice", overlap ? check_bypass : check_native_slice);
+    managed(f->main, "check_native_slice",
+            overlap ? check_bypass : check_native_slice);
     lua_pushcfunction(f->main, advance_native_slice);
     lua_setglobal(f->main, "advance");
     chunk = "local resource=begin_native_slice(); "
@@ -887,12 +894,14 @@ static void timed_slice(struct fixture *f, int continuation, enum slice_kind kin
         require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
       require(pthread_mutex_unlock(&f->mutex) == 0);
       /* Provision the second permit before queueing fresh peers. */
-      chunk = "advance(0); local resource=begin_native_slice(); "
-              "advance(10000000); expire_bypass(); "
-              "advance(0); advance(10000000); return check_native_slice(resource)";
+      chunk =
+          "advance(0); local resource=begin_native_slice(); "
+          "advance(10000000); expire_bypass(); "
+          "advance(0); advance(10000000); return check_native_slice(resource)";
     }
   } else if (kind != NORMAL) {
-    if (kind == LARGE_PEER) managed(f->main, "poll_large_peer", poll_large_peer);
+    if (kind == LARGE_PEER)
+      managed(f->main, "poll_large_peer", poll_large_peer);
     if (continuation)
       chunk = "coroutine.yield(); mark_running(); poll_retained(false); "
               "local rows={}; for i=1,8192 do rows[i]={i,i+1} end; "
@@ -1153,7 +1162,8 @@ static void native_callback(struct fixture *f, int generational) {
          "local r=row; local s=0; "
          "for i=1,600 do s=s+forward(add,1)+r.value end "
          "assert(s==3000); "
-         "return total", 0);
+         "return total",
+         0);
   require(collect(f, 0, LUA_OK) == 180300 + 600 + 200 * 10 + 200 * 20);
   require(f->scheduler.native_peak == 1 && f->scheduler.reentry_waiting == 0);
   finish(f);
@@ -1998,8 +2008,10 @@ static void return_burst(struct fixture *f, int timed) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
   submit(f, 1, "hold(); return 41", 0);
   /* Alternate native and managed calls to return to Lua on every step. */
-  submit(f, 2, "local s=step; s(); hold(); "
-               "for i=1,16 do s(); inside() end; return 42", 0);
+  submit(f, 2,
+         "local s=step; s(); hold(); "
+         "for i=1,16 do s(); inside() end; return 42",
+         0);
   for (unsigned i = 0; i < 3; i++)
     require(collect(f, i, LUA_OK) == (lua_Integer)i + 40);
   require(f->tasks[2].handoffs == (unsigned)timed);
@@ -2541,9 +2553,13 @@ static int create_native_array(lua_State *L) {
 
 static void check_cached_strings(lua_State *L) {
   char text[LUA_NATIVE_WORK_SLICE + 2];
-  const size_t lengths[] = {0, 1, 16, LUA_NATIVE_WORK_SLICE / 2,
+  const size_t lengths[] = {0,
+                            1,
+                            16,
+                            LUA_NATIVE_WORK_SLICE / 2,
                             LUA_NATIVE_WORK_SLICE / 2 + 1,
-                            LUA_NATIVE_WORK_SLICE, sizeof(text) - 1};
+                            LUA_NATIVE_WORK_SLICE,
+                            sizeof(text) - 1};
   int top = lua_gettop(L);
   for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
     size_t len = lengths[i];
@@ -2609,7 +2625,8 @@ static void check_cached_field_growth(lua_State *L) {
   lua_pushinteger(L, 42);
   lua_setfield(L, -2, key);
   lua_gc(L, LUA_GCCOLLECT);
-  require(lua_getfield(L, -1, key) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
+  require(lua_getfield(L, -1, key) == LUA_TNUMBER &&
+          lua_tointeger(L, -1) == 42);
   lua_pop(L, 1);
   key[LUAI_MAXSHORTLEN] = '\0';
   for (int i = 17; i >= 0; --i) {
@@ -2904,7 +2921,8 @@ static void count_finalizer_warning(void *context, const char *part,
                                     int continued) {
   unsigned *warnings = context;
   (void)continued;
-  if (strstr(part, "batch error")) ++*warnings;
+  if (strstr(part, "batch error"))
+    ++*warnings;
 }
 
 enum { FINALIZER_OBJECTS = 48 };
@@ -2913,7 +2931,8 @@ static int finish_batch(lua_State *L) {
   const unsigned char *payload = lua_touserdata(L, 1);
   require(lua_gettop(L) == 1 && payload && *payload <= 3);
   require(*payload == FINALIZER_OBJECTS - fixture->finalized++);
-  if (*payload == 2) return luaL_error(L, "batch error");
+  if (*payload == 2)
+    return luaL_error(L, "batch error");
   return 0;
 }
 
@@ -2922,16 +2941,18 @@ static int start_batch(lua_State *L) {
   require(lua_gettop(L) == 1 && payload && *payload >= 4);
   require(*payload == FINALIZER_OBJECTS - fixture->finalized++);
   require(!lua_isyieldable(L));
-  if (*payload == 44) require(lua_checkstack(L, 1000));
+  if (*payload == 44)
+    require(lua_checkstack(L, 1000));
   if (*payload == 43) {
     lua_pushinteger(L, 42);
-    return 1;  /* discarded */
+    return 1; /* discarded */
   }
   if (*payload == 42) {
     require(lua_getglobal(L, "closing") == LUA_TTABLE);
     lua_toclose(L, -1);
   }
-  if (*payload == 5) return luaL_error(L, "batch error");
+  if (*payload == 5)
+    return luaL_error(L, "batch error");
   if (*payload == 4) {
     require(lua_getmetatable(L, 1));
     lua_pushcfunction(L, finish_batch);
@@ -2954,8 +2975,9 @@ static void finalizer_batch(struct fixture *f, int generational) {
   unsigned warnings = 0;
   init(f, 1);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
-  require(luaL_dostring(f->main, "closed = 0; closing = setmetatable({}, "
-                                "{__close=function() closed=closed+1 end})") == LUA_OK);
+  require(luaL_dostring(f->main,
+                        "closed = 0; closing = setmetatable({}, "
+                        "{__close=function() closed=closed+1 end})") == LUA_OK);
   require(luaL_newmetatable(f->main, task_userdata_metatable));
   lua_pushcfunction(f->main, start_batch);
   lua_setfield(f->main, -2, "__gc");
@@ -3054,11 +3076,13 @@ static void callback_owner(struct fixture *f, int generational) {
   lua_pushcfunction(f->main, deliver_chunks);
   lua_setglobal(f->main, "deliver_chunks");
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
-  submit(f, 0, "local first, bytes = nil, 0; "
-               "deliver_chunks(function(s) bytes=bytes+#s; "
-               "if first==nil then first=s end end); "
-               "assert(first==string.rep(string.char(0),95)..'a'); "
-               "return bytes", 0);
+  submit(f, 0,
+         "local first, bytes = nil, 0; "
+         "deliver_chunks(function(s) bytes=bytes+#s; "
+         "if first==nil then first=s end end); "
+         "assert(first==string.rep(string.char(0),95)..'a'); "
+         "return bytes",
+         0);
   require(collect(f, 0, LUA_OK) == 512 * 96);
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
@@ -3132,7 +3156,8 @@ static int call_without_managed_slot(lua_State *L) {
 static int identity_without_slot(lua_State *L) {
   const lua_Integer values[] = {51, LUA_MININTEGER, LUA_MAXINTEGER};
   for (int i = 0; i < 3; i++) {
-    if (i == 1) blocked_leaf(L);
+    if (i == 1)
+      blocked_leaf(L);
     lua_pushvalue(L, 1);
     lua_pushinteger(L, values[i]);
     lua_call(L, 1, 1);
@@ -3165,7 +3190,8 @@ static int integer_loop_without_slot(lua_State *L) {
 
 static int protected_capture_without_slot(lua_State *L) {
   for (int i = 1; i <= 132; i++) {
-    if (i == 132) blocked_leaf(L);
+    if (i == 132)
+      blocked_leaf(L);
     lua_pushvalue(L, 1);
     if (i == 130) {
       /* A guard exits after the first capture write. The interpreter
@@ -3283,13 +3309,15 @@ static int replacement_binding(lua_State *L) {
 static int rebind_index(lua_State *L) {
   unsigned *calls = lua_touserdata(L, 1);
   require(calls && strcmp(luaL_checkstring(L, 2), "value") == 0);
-  if (++*calls == 301) blocked_leaf(L);
+  if (++*calls == 301)
+    blocked_leaf(L);
   lua_pushinteger(L, 1);
   return 1;
 }
 
 static int rebind_global(lua_State *L) {
-  if (luaL_checkinteger(L, 1) == 301) blocked_leaf(L);
+  if (luaL_checkinteger(L, 1) == 301)
+    blocked_leaf(L);
   lua_pushinteger(L, 1);
   return 1;
 }
@@ -3318,7 +3346,8 @@ static void native_loop_rebind(struct fixture *f) {
   submit(f, 0,
          "guard=assert; local step=change_guard; local sum=0; "
          "for i=1,200 do sum=sum+guard(step(i)) end; "
-         "return sum", 0);
+         "return sum",
+         0);
   require(collect(f, 0, LUA_OK) == 70100);
 
   /* Both replacements retain the light C function tag. A cached binding
@@ -3334,7 +3363,8 @@ static void native_loop_rebind(struct fixture *f) {
   lua_setglobal(f->main, "target");
   submit(f, 1,
          "local u=target; local sum=0; "
-         "for i=1,250 do sum=sum+u.value+u.value end; return sum", 0);
+         "for i=1,250 do sum=sum+u.value+u.value end; return sum",
+         0);
   replace_loop_binding(f, "__index");
   require(collect(f, 1, LUA_OK) == 301 + 199 * 10);
   f->native_entered = f->native_release = 0;
@@ -3345,7 +3375,8 @@ static void native_loop_rebind(struct fixture *f) {
   submit(f, 2,
          "local _ENV=bindings; local function run() "
          "local sum=0; for i=1,500 do sum=sum+step(i) end; return sum end; "
-         "return run()", 0);
+         "return run()",
+         0);
   replace_loop_binding(f, "step");
   require(collect(f, 2, LUA_OK) == 301 + 199 * 10);
   finish(f);
@@ -4522,7 +4553,8 @@ static void native_recall_after_idle(struct fixture *f, int timed) {
   observe_idle = 1;
   observe_recall = timed;
   init(f, 1);
-  if (timed) f->scheduler.config.quantum_polls = 0;
+  if (timed)
+    f->scheduler.config.quantum_polls = 0;
   lua_gc(f->main, LUA_GCSTOP);
   managed(f->main, "managed_then_native", managed_then_native);
   lua_pushcfunction(f->main, block_binding);
@@ -4925,7 +4957,9 @@ static int resize_task_table(lua_State *L, int trace) {
 
 static int nursery_resize(lua_State *L) { return resize_task_table(L, 0); }
 
-static int resize_retained_rows(lua_State *L) { return resize_task_table(L, 1); }
+static int resize_retained_rows(lua_State *L) {
+  return resize_task_table(L, 1);
+}
 
 static int nursery_roundtrip(lua_State *L) {
   struct fixture *f = fixture;
@@ -5175,7 +5209,8 @@ static void remember_spare_pages(struct fixture *f) {
 static int nursery_array_storage(lua_State *L) {
   Table *array = hvalue(s2v(L->ci->func.p + 1));
   require(luaC_tasktable(array) && array->asize >= 5000);
-  LuaAllocBlock *block = (LuaAllocBlock *)(luaH_array(array) - array->asize) - 1;
+  LuaAllocBlock *block =
+      (LuaAllocBlock *)(luaH_array(array) - array->asize) - 1;
   require(fixture->scheduler.slots[0].stack_pages.backing == NULL);
   if (fixture->array_storage)
     require(fixture->array_storage == (uintptr_t)block);
@@ -5187,23 +5222,30 @@ static void nursery_array_reuse(struct fixture *f, int custom) {
   LuaSlotAllocPages *slot = &f->scheduler.slots[0].stack_pages;
   managed(f->main, "array_storage", nursery_array_storage);
   for (unsigned i = 3; i < 5; i++) {
-    if (custom) f->array_storage = 0;
-    submit(f, i, "local a={}; for i=1,5000 do a[i]=i end; "
-                 "array_storage(a); assert(a[5001]==nil and #a==5000); "
-                 "return a[4999]", 0);
+    if (custom)
+      f->array_storage = 0;
+    submit(f, i,
+           "local a={}; for i=1,5000 do a[i]=i end; "
+           "array_storage(a); assert(a[5001]==nil and #a==5000); "
+           "return a[4999]",
+           0);
     require(collect(f, i, LUA_OK) == 4999);
     require(f->array_storage != 0);
-    if (custom) require(slot->backing == NULL && !slot->backing_bytes);
-    else require((uintptr_t)slot->backing == f->array_storage &&
-                 slot->backing_bytes <= G(f->main)->allocation_spare_bytes);
+    if (custom)
+      require(slot->backing == NULL && !slot->backing_bytes);
+    else
+      require((uintptr_t)slot->backing == f->array_storage &&
+              slot->backing_bytes <= G(f->main)->allocation_spare_bytes);
   }
   if (!custom) {
     void *context;
     lua_Alloc alloc = lua_getallocf(f->main, &context);
     size_t previous = slot->backing_bytes;
     /* A larger array must receive fresh storage, including empty tags. */
-    submit(f, 5, "local a=table.create(10000); assert(next(a)==nil); "
-                 "a[10000]=42; return a[10000]", 0);
+    submit(f, 5,
+           "local a=table.create(10000); assert(next(a)==nil); "
+           "a[10000]=42; return a[10000]",
+           0);
     require(collect(f, 5, LUA_OK) == 42);
     require(slot->backing_bytes > previous);
     require((uintptr_t)slot->backing != f->array_storage);
@@ -5221,16 +5263,19 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
   managed(f->main, "recycled_page", nursery_recycled_page);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   nursery_array_reuse(f, custom);
-  if (custom) lua_gc(f->main, LUA_GCCOLLECT);
+  if (custom)
+    lua_gc(f->main, LUA_GCCOLLECT);
   /* A task returning only a scalar can give its private backing directly
    * to the next task without waiting for a shared collection. */
-  submit(f, 0, "local rows={}; for i=1,4096 do rows[i]={} end; return #rows", 0);
+  submit(f, 0, "local rows={}; for i=1,4096 do rows[i]={} end; return #rows",
+         0);
   require(collect(f, 0, LUA_OK) == 4096);
   remember_spare_pages(f);
   submit(f, 1,
          "local rows={}; for i=1,4096 do rows[i]={} end; "
          "assert(recycled_page(rows)); "
-         "for i=1,#rows do assert(next(rows[i])==nil) end; return #rows", 0);
+         "for i=1,#rows do assert(next(rows[i])==nil) end; return #rows",
+         0);
   require(collect(f, 1, LUA_OK) == 4096);
   if (custom) {
     global_State *g = G(f->main);
@@ -6154,11 +6199,12 @@ int main(int argc, char **argv) {
     require(__atomic_load_n(&task_userdata_finalized, __ATOMIC_RELAXED) == 2);
   } else if (strcmp(argv[1], "native_userdata_finalizer_warm") == 0)
     warm_userdata_finalizer(f);
-  else if (strcmp(argv[1], "native_userdata_finalizer_batch_incremental") == 0 ||
+  else if (strcmp(argv[1], "native_userdata_finalizer_batch_incremental") ==
+               0 ||
            strcmp(argv[1], "native_userdata_finalizer_batch_generational") == 0)
     finalizer_batch(f, strstr(argv[1], "generational") != NULL);
   else if (strcmp(argv[1], "native_userdata_finalizer_added") == 0 ||
-             strcmp(argv[1], "native_userdata_finalizer_removed") == 0)
+           strcmp(argv[1], "native_userdata_finalizer_removed") == 0)
     edit_userdata_finalizer(
         f, strcmp(argv[1], "native_userdata_finalizer_added") == 0);
   else if (strcmp(argv[1], "native_cached_fields") == 0)
@@ -6194,13 +6240,15 @@ int main(int argc, char **argv) {
     native_operation_without_slot(
         f, identity_without_slot,
         "local t={}; local function id(x) return x end; "
-        "return native_table_operation(id,t)==t and 51 or 0", 0);
+        "return native_table_operation(id,t)==t and 51 or 0",
+        0);
   else if (strcmp(argv[1], "native_integer_loop_without_slot") == 0)
     native_operation_without_slot(
         f, integer_loop_without_slot,
         "local call=native_table_operation; local sum=0; "
         "for i=math.maxinteger-199,math.maxinteger do sum=sum+call(i) end; "
-        "return sum+19951", 0);
+        "return sum+19951",
+        0);
   else if (strcmp(argv[1], "native_compiled_callback_without_slot") == 0)
     native_operation_without_slot(f, call_without_managed_slot,
                                   "local value=0; local function add(delta) "
@@ -6248,7 +6296,8 @@ int main(int argc, char **argv) {
         "value=value+1; return value+delta-1 end; published_callback=add; "
         "local scale={factor=4}; "
         "local function read(t) return t.x*scale.factor-t.y end; "
-        "local result=native_table_operation(add,read,{x=13,y=1}); return result",
+        "local result=native_table_operation(add,read,{x=13,y=1}); return "
+        "result",
         0);
   else if (strcmp(argv[1], "native_loop_fields_without_slot") == 0 ||
            strcmp(argv[1], "native_loop_fields_gc") == 0)

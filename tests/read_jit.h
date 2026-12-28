@@ -374,7 +374,8 @@ static void check_proxy_scan(lua_State *L, int denied) {
                  " mt.__index={x=other} "
                  " assert(scan(512)==256 and calls==1024) "
                  " mt.__index=function(t,k) "
-                 "  assert(t==proxy and k==key); coroutine.yield(k); return marker end "
+                 "  assert(t==proxy and k==key); coroutine.yield(k); return "
+                 "marker end "
                  " local co=coroutine.create(scan) "
                  " local ok,k=coroutine.resume(co,513); assert(ok and k==key) "
                  " mt.__index={x=marker}; collectgarbage('collect') "
@@ -390,25 +391,26 @@ static void check_proxy_scan(lua_State *L, int denied) {
 static void check_compact_capture(lua_State *L, int denied) {
   lua_settop(L, 0);
   require(luaL_dostring(
-              L, "local t={}; t.x=1 "
-                 "local function sum(n) local s=0 "
-                 " for i=1,n do s=s+t.x end return s end "
-                 "local function scan(n) local s=0 "
-                 " for i=1,n do s=s+t.x+(i&1) end return s end "
-                 "return sum,scan,function() "
-                 " local function check(x) "
-                 "  assert(sum(513)==513*x and scan(513)==513*x+257) end "
-                 " local limit=1<<44 "
-                 " for _,x in ipairs{0,-1,-limit,limit-1,limit,-limit-1,"
-                 "                   math.mininteger,math.maxinteger,1.5,-37} do "
-                 "  t.x=x; check(x) end "
-                 " for i=1,24 do t['k'..i]=i end "
-                 " t.x=-limit; collectgarbage('collect'); check(-limit) "
-                 " local hits=0; t.x=nil "
-                 " setmetatable(t,{__index=function() hits=hits+1; return 3 end}) "
-                 " check(3); assert(hits==1026) "
-                 " t.x=8; check(8); assert(hits==1026) "
-                 "end") == LUA_OK);
+              L,
+              "local t={}; t.x=1 "
+              "local function sum(n) local s=0 "
+              " for i=1,n do s=s+t.x end return s end "
+              "local function scan(n) local s=0 "
+              " for i=1,n do s=s+t.x+(i&1) end return s end "
+              "return sum,scan,function() "
+              " local function check(x) "
+              "  assert(sum(513)==513*x and scan(513)==513*x+257) end "
+              " local limit=1<<44 "
+              " for _,x in ipairs{0,-1,-limit,limit-1,limit,-limit-1,"
+              "                   math.mininteger,math.maxinteger,1.5,-37} do "
+              "  t.x=x; check(x) end "
+              " for i=1,24 do t['k'..i]=i end "
+              " t.x=-limit; collectgarbage('collect'); check(-limit) "
+              " local hits=0; t.x=nil "
+              " setmetatable(t,{__index=function() hits=hits+1; return 3 end}) "
+              " check(3); assert(hits==1026) "
+              " t.x=8; check(8); assert(hits==1026) "
+              "end") == LUA_OK);
   luaX_lockstate(L);
   luaA_sharevalue(L, s2v(L->top.p - 3));
   luaA_sharevalue(L, s2v(L->top.p - 2));

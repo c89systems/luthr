@@ -880,9 +880,12 @@ static void check_call_payloads(lua_State *L, int pair, int collector) {
 static int payload_method(lua_State *L) {
   require(lua_rawgeti(L, 1, 1) == LUA_TUSERDATA);
   unsigned char value = *(unsigned char *)lua_touserdata(L, -1);
-  if (value == 1) return lua_yield(L, 1);
-  if (value == 2) return lua_error(L);
-  if (value != 0) lua_pushinteger(L, value);
+  if (value == 1)
+    return lua_yield(L, 1);
+  if (value == 2)
+    return lua_error(L);
+  if (value != 0)
+    lua_pushinteger(L, value);
   return 1;
 }
 
@@ -911,7 +914,8 @@ static void check_first_payloads(lua_State *L, int pair, int collector) {
       lua_createtable(co, 1, 0);
       *(unsigned char *)lua_newuserdatauv(co, 32, 0) = (unsigned char)i;
       lua_rawseti(co, -2, 1);
-      if (j != 5) lua_pop(co, 1);
+      if (j != 5)
+        lua_pop(co, 1);
     }
     luaL_setmetatable(co, "first_payload");
     lua_setfield(co, -2, "child");
@@ -920,7 +924,8 @@ static void check_first_payloads(lua_State *L, int pair, int collector) {
     if (i < 3)
       held[i] = co;
     else {
-      require(n == 2 && lua_tointeger(co, 1) == i && lua_tointeger(co, 2) == 47);
+      require(n == 2 && lua_tointeger(co, 1) == i &&
+              lua_tointeger(co, 2) == 47);
       lua_pop(co, 2);
       lua_pop(L, 1);
     }
@@ -3005,7 +3010,8 @@ static void check_host_lifetime(lua_State *L) {
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 1);
   require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 1);
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 1);
-  require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA && lua_touserdata(co, -1) == p);
+  require(lua_rawgeti(co, 1, 1) == LUA_TUSERDATA &&
+          lua_touserdata(co, -1) == p);
   require(lua_rawgeti(co, 1, 2) == LUA_TUSERDATA);
   require(*(int *)lua_touserdata(co, -1) == 37);
   lua_settop(co, 0);
@@ -3027,9 +3033,9 @@ static void check_host_lifetime(lua_State *L) {
   require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 0 && released == 4);
   require(lua_gc(L, LUA_GCRESTART) == 0);
   require(lua_gc(L, LUA_GCCOLLECT) == 0 && released == 5);
-  require(luaL_loadstring(co, "local collect, other=...; "
-                              "local x=payload(); collect(x,other); return x") ==
-          LUA_OK);
+  require(luaL_loadstring(
+              co, "local collect, other=...; "
+                  "local x=payload(); collect(x,other); return x") == LUA_OK);
   lua_pushcfunction(co, borrow_during_collection);
   lua_pushthread(sibling);
   lua_xmove(sibling, co, 1);

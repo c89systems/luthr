@@ -197,7 +197,8 @@ static const Case cases[] = {
     {"managed body",
      "local t={a=7} return function(n) local v=t return v.a*0.5+n end", 1},
     {"table arithmetic",
-     "local t={a=3.5,b=1} return function(n) local v=t return n*v.a-v.b end", 1},
+     "local t={a=3.5,b=1} return function(n) local v=t return n*v.a-v.b end",
+     1},
     {"capture body", "local s=0 return function(n) s=s+n return s end", 1},
 };
 

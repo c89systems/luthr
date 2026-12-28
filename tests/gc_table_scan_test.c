@@ -87,7 +87,8 @@ int __wrap_luaC_scanstrong(lua_State *L, LuaTraceWork *work, Table *table) {
   if (interrupted)
     require(result == 0);
   if (scanning && probe.reference && probe.entered)
-    require(result == 1); /* one concurrent replacement must not restart the scan */
+    require(result ==
+            1); /* one concurrent replacement must not restart the scan */
   scanning = 0;
   return result;
 }
@@ -134,8 +135,8 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
       for (unsigned i = 0; i < found; ++i)
         if (edges[i] == probe.child)
           hold();
-  } else if (scanning && !probe.relocate && !probe.remember && !probe.first_write &&
-      !probe.promotion && !probe.leaf)
+  } else if (scanning && !probe.relocate && !probe.remember &&
+             !probe.first_write && !probe.promotion && !probe.leaf)
     hold();
   return found;
 }
@@ -359,8 +360,8 @@ int main(int argc, char **argv) {
   probe.leaf_record = strcmp(argv[1], "leaf_record_generational") == 0;
   probe.leaf_survivor = probe.leaf && strstr(argv[1], "generational") != NULL;
   if (strncmp(argv[1], "leaf_packed_", 12) == 0)
-    probe.packed = probe.leaf_survivor ? LUA_ARRAY_CARD_MIN
-                                      : LUA_SHARED_INTEGER_ARRAY_MIN;
+    probe.packed =
+        probe.leaf_survivor ? LUA_ARRAY_CARD_MIN : LUA_SHARED_INTEGER_ARRAY_MIN;
   probe.first_write = strncmp(argv[1], "first_write", 11) == 0;
   probe.record = strncmp(argv[1], "record_", 7) == 0;
   probe.fields = probe.record || strncmp(argv[1], "fields", 6) == 0;

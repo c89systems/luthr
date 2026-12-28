@@ -557,7 +557,8 @@ static void young_payload_pages(int mixed) {
   lua_gc(L, LUA_GCGEN);
   lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   lua_createtable(L, 1, 7);
-  LuaAllocPage *page = luaMP_page((const LuaAllocBlock *)lua_topointer(L, 1) - 1);
+  LuaAllocPage *page =
+      luaMP_page((const LuaAllocBlock *)lua_topointer(L, 1) - 1);
   require(page && page->blockbytes > udatamemoffset(1) + 8);
   watched_bin = page->pool;
   size_t width = page->blockbytes;

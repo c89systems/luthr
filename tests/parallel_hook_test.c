@@ -431,11 +431,10 @@ static void count_builtins(lua_State *L, lua_Debug *ar) {
 /* A return hook forces ordinary C frames. Count events must identify the
  * same Lua instructions across a yield, open results and a caught error. */
 static void check_builtin_counts(lua_State *parent) {
-  static const char source[] =
-      "local n = tonumber('41')\n"
-      "local a,b = assert(n, string.byte('x'))\n"
-      "local ok = pcall(tonumber, 'x', 1)\n"
-      "return a+1, b, ok, type(n)\n";
+  static const char source[] = "local n = tonumber('41')\n"
+                               "local a,b = assert(n, string.byte('x'))\n"
+                               "local ok = pcall(tonumber, 'x', 1)\n"
+                               "return a+1, b, ok, type(n)\n";
   for (int interval = 1; interval <= 5; ++interval) {
     int expected[128];
     unsigned count = 0;

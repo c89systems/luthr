@@ -341,7 +341,8 @@ static void wake_dormant(lua_State *parent, struct fixture *fixture, int top) {
 static void host_pop(lua_State *parent, struct fixture *fixture) {
   int results;
   lua_settop(parent, 0);
-  require(luaL_dostring(parent, "return function(n) return 41+n end") == LUA_OK);
+  require(luaL_dostring(parent, "return function(n) return 41+n end") ==
+          LUA_OK);
   int ref = luaL_ref(parent, LUA_REGISTRYINDEX);
   lua_gc(parent, LUA_GCCOLLECT);
   lua_State *child = lua_newthread(parent);
@@ -394,8 +395,9 @@ static void host_pop(lua_State *parent, struct fixture *fixture) {
   require(lua_gettop(first) == 0 && lua_gettop(second) == 0);
 
   /* Clearing yielded results must preserve the suspended activation. */
-  require(luaL_dostring(parent, "return function() local t = {42}; "
-                                "coroutine.yield(7); return t[1] end") == LUA_OK);
+  require(luaL_dostring(parent,
+                        "return function() local t = {42}; "
+                        "coroutine.yield(7); return t[1] end") == LUA_OK);
   ref = luaL_ref(parent, LUA_REGISTRYINDEX);
   lua_gc(parent, LUA_GCCOLLECT);
   child = lua_newthread(parent);

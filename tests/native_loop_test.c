@@ -2507,7 +2507,8 @@ static void check_native_userdata_prefix(lua_State *L) {
   *(int *)lua_newuserdatauv(L, sizeof(int), 2) = 2;
   prefix_calls = 0;
   require(lua_pcall(L, 3, 0, 0) == LUA_OK);
-  require(prefix_calls == 2100 && loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(prefix_calls == 2100 &&
+          loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   lua_pop(L, 1);
 }
 
@@ -2649,10 +2650,11 @@ static void check_loop_results(lua_State *L, int managed) {
   require(result_calls == 600);
   lua_pop(L, 1);
 
-  require(luaL_dostring(L, "return function(produce,count) "
-                           "local sum = 0 "
-                           "for i=1,600 do sum=sum+assert(produce(count,i)) end "
-                           "return sum end") == LUA_OK);
+  require(luaL_dostring(L,
+                        "return function(produce,count) "
+                        "local sum = 0 "
+                        "for i=1,600 do sum=sum+assert(produce(count,i)) end "
+                        "return sum end") == LUA_OK);
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
   /* Only the first value survives, including after a stack move or
@@ -2719,7 +2721,8 @@ static void check_single_result(lua_State *L) {
       expected += i;
   require(luaL_dostring(L, "return function(f) local sum = 0 "
                            "for i=1,600 do local v=f(i) "
-                           "if v then sum=sum+v end end return sum end") == LUA_OK);
+                           "if v then sum=sum+v end end return sum end") ==
+          LUA_OK);
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
   for (int pass = 0; pass < 3; pass++) {
@@ -2820,28 +2823,29 @@ static int produce_check_value(lua_State *L) {
   require(result_calls == (unsigned)iteration);
   if (iteration == 401) {
     switch (mode) {
-      case 0: return 0;
-      case 1:
-        lua_pushboolean(L, 0);
-        return 1;
-      case 2:
-        lua_pushnil(L);
-        lua_pushliteral(L, "rejected pair");
-        return 2;
-      case 3:
-        lua_pushcfunction(L, replacement_check);
-        lua_setglobal(L, "check");
-        break;
-      case 4:
-        return lua_yieldk(L, 0, iteration, resume_loop_result);
-      case 5:
-        require(lua_checkstack(L, 1024));
-        lua_pushcfunction(L, check_open_arguments);
-        lua_setglobal(L, "check");
-        break;
-      case 6:
-        lua_sethook(L, count_field_instructions, LUA_MASKCOUNT, 1);
-        break;
+    case 0:
+      return 0;
+    case 1:
+      lua_pushboolean(L, 0);
+      return 1;
+    case 2:
+      lua_pushnil(L);
+      lua_pushliteral(L, "rejected pair");
+      return 2;
+    case 3:
+      lua_pushcfunction(L, replacement_check);
+      lua_setglobal(L, "check");
+      break;
+    case 4:
+      return lua_yieldk(L, 0, iteration, resume_loop_result);
+    case 5:
+      require(lua_checkstack(L, 1024));
+      lua_pushcfunction(L, check_open_arguments);
+      lua_setglobal(L, "check");
+      break;
+    case 6:
+      lua_sethook(L, count_field_instructions, LUA_MASKCOUNT, 1);
+      break;
     }
   }
   if (mode == 5 && iteration > 401) {
@@ -2857,7 +2861,8 @@ static int produce_check_value(lua_State *L) {
 static void check_discarded_results(lua_State *L) {
   const LClosure *loop;
   require(luaL_dostring(L, "return function(produce,mode) "
-                           "for i=1,600 do check(produce(i,mode)) end end") == LUA_OK);
+                           "for i=1,600 do check(produce(i,mode)) end end") ==
+          LUA_OK);
   loop = lua_topointer(L, -1);
   require(loop != NULL && loop->p->sizeloops == 1);
   for (int mode = 0; mode <= 6; ++mode) {
