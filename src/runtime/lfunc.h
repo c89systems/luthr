@@ -88,13 +88,20 @@ l_sinline lua_Integer luaF_unpackinteger (lua_Unsigned integer) {
   return l_castU2S(integer ^ l_castS2U(LUA_MININTEGER));
 }
 
-l_sinline int luaF_trystoreinteger (UpVal *uv, const TValue *value) {
-  lua_Unsigned next = luaF_packinteger(value), previous;
-  if (next == 0) return 0;
-  previous = __atomic_load_n(&uv->integer, __ATOMIC_RELAXED);
-  return previous != 0 &&
+/* Only the cell owner can switch representations. A nonzero word can
+** be replaced directly until the owner exchanges it for zero. */
+l_sinline int luaF_replaceinteger (UpVal *uv, lua_Unsigned previous,
+                                  lua_Unsigned next) {
+  return previous != 0 && next != 0 &&
     __atomic_compare_exchange_n(&uv->integer, &previous, next, 0,
                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+l_sinline int luaF_trystoreinteger (UpVal *uv, const TValue *value) {
+  lua_Unsigned next = luaF_packinteger(value);
+  if (next == 0) return 0;
+  return luaF_replaceinteger(uv, __atomic_load_n(&uv->integer, __ATOMIC_RELAXED),
+                             next);
 }
 
 l_sinline uint64_t luaF_trylockcell (UpVal *uv) {

@@ -1564,17 +1564,6 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   return !e.failed;
 }
 
-/* The claim retains cells until the body exits. Resolve the closure's
-** live binding at each access because another task can join an upvalue. */
-static void sharedcapture (Emitter *e, unsigned index) {
-  emit(e, 0x49, 0x8b, 0x94, 0x24);  /* mov rdx, [r12 + upval] */
-  word(e, offsetof(LClosure, upvals) + index * sizeof(UpVal *));
-  emit(e, 0x48, 0x83, 0xba);  /* cmp qword [rdx + sharing], shared */
-  word(e, offsetof(UpVal, sharing));
-  emit(e, LUA_OBJECT_SHARED);
-  exitif(e, NOT_EQUAL);
-}
-
 static void loadstringlength (Emitter *e, unsigned source) {
   unsigned char *is_short;
   emit(e, 0x41, 0x0f, 0xb6, 0x95);  /* movzx edx, byte [r13 + tag] */
@@ -1606,24 +1595,36 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc,
                          NativeJump *jumps, unsigned *njumps) {
   const Instruction *code = p->code + pc;
   unsigned slot_index = GETARG_A(code[0]), index = GETARG_B(code[0]);
+  unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
   unsigned words = captureaddwords(p, pc, 0), guards = e->nexits;
   int length = words == 5;
   if (words == 0) return;
   if (length) loadstringlength(e, GETARG_B(code[1]));
-  sharedcapture(e, index);
+  emit(e, 0x49, 0x8b, 0x94, 0x24);  /* mov rdx, [r12 + upval] */
+  word(e, binding);
+  emit(e, 0x48, 0x83, 0xba);  /* cmp qword [rdx + sharing], shared */
+  word(e, offsetof(UpVal, sharing));
+  emit(e, LUA_OBJECT_SHARED);
+  exitif(e, NOT_EQUAL);
   emit(e, 0x48, 0x8b, 0x82);  /* mov rax, [rdx + packed integer] */
   word(e, offsetof(UpVal, integer));
   emit(e, 0x48, 0x85, 0xc0);
   exitif(e, EQUAL);
-  if (length) emit(e, 0x4c, 0x01, 0xc0);  /* add rax, r8 */
+  emit(e, 0x48, 0x89, 0xc1);  /* mov rcx, rax */
+  if (length) emit(e, 0x4c, 0x01, 0xc1);  /* add rcx, r8 */
   else {
-    emit(e, 0x48, 0x05);  /* add rax, sign-extended imm32 */
+    emit(e, 0x48, 0x81, 0xc1);  /* add rcx, sign-extended imm32 */
     word(e, cast_uint(GETARG_sC(code[1])));
   }
   exitif(e, EQUAL);  /* the minimum integer uses the general slot */
-  sharedcapture(e, index);
-  emit(e, 0x48, 0x89, 0x82);  /* release store to [rdx + packed integer] */
+  /* A join can replace the cell and a wide writer can clear its integer. */
+  emit(e, 0x49, 0x3b, 0x94, 0x24);  /* cmp rdx, [r12 + upval] */
+  word(e, binding);
+  exitif(e, NOT_EQUAL);
+  emit(e, 0xf0, 0x48, 0x0f, 0xb1, 0x8a);  /* lock cmpxchg [rdx + integer], rcx */
   word(e, offsetof(UpVal, integer));
+  exitif(e, NOT_EQUAL);
+  emit(e, 0x48, 0x89, 0xc8);  /* mov rax, rcx */
   if (length) storelength(e, GETARG_A(code[1]));
   emit(e, 0x48, 0x0f, 0xba, 0xf8, 63);  /* decode to the ordinary stack slot */
   storevalue(e, slot_index);

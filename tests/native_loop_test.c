@@ -779,14 +779,97 @@ enum field_loop {
   READ_HASH_REF
 };
 
-static void check_captured_fields(lua_State *L, enum field_loop loop) {
+/* The caller leaves the loop, writer and marker in slots 1 through 3.
+ * Stop the reader between its source read and marker read. */
+static void check_field_change(lua_State *L, enum field_loop loop, int mode) {
   enum { STEPS = 2048 };
+  int results;
+  pthread_t change;
+  lua_Integer marked;
+  lua_State *reader, *writer;
+  const LClosure *closure;
+  closure = lua_topointer(L, 1);
+  require(closure != NULL && closure->p->sizeloops == 1);
+  require((closure->p->loops[0].flags == LUA_LOOP_READ) ==
+          (loop != BOUNDED_FIELDS));
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, STEPS);
+  lua_call(L, 1, 2);
+  require(lua_tointeger(L, -2) == STEPS && lua_tointeger(L, -1) == 0);
+  require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  lua_pop(L, 2);
+  reader = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, reader, 1);
+  lua_pushinteger(reader, STEPS);
+  writer = lua_newthread(L);
+  lua_pushvalue(L, 2);
+  lua_xmove(L, writer, 1);
+  lua_pushinteger(writer, mode);
+  captured_field.reader = reader;
+  captured_field.marker = (Table *)lua_topointer(L, 3);
+  __atomic_store_n(&captured_field.ready, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&captured_field.updated, 0, __ATOMIC_RELAXED);
+  lua_gc(L, LUA_GCSTOP);
+  require(pthread_create(&change, NULL, change_captured_field, writer) == 0);
+  require(lua_resume(reader, L, 1, &results) == LUA_OK && results == 2);
+  require(pthread_join(change, NULL) == 0);
+  captured_field.reader = NULL;
+  captured_field.marker = NULL;
+  lua_gc(L, LUA_GCRESTART);
+  lua_gc(L, LUA_GCCOLLECT);
+  marked = lua_tointeger(reader, -1);
+  /* The iteration that observes the first marker already read its field. */
+  require(marked > 1 && marked <= STEPS);
+  /* Only the second row changes, on even iterations through STEPS. */
+  lua_Integer changed = loop == READ_ROWS ? marked / 2 : marked - 1;
+  require(lua_tointeger(reader, -2) == STEPS + changed * (mode - 1));
+}
+
+static int call_many(lua_State *L) {
+  lua_Integer n = luaL_checkinteger(L, 3);
+  for (lua_Integer i = 0; i < n; i++) {
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_call(L, 1, 0);
+  }
+  return 0;
+}
+
+/* A compiled SETUPVAL replaces the borrowed table with a number. The
+ * next field read must dispatch to the number's __index immediately. */
+static void check_integer_rebinding(lua_State *L) {
+  const LClosure *overwrite;
+  lua_settop(L, 0);
+  require(luaL_loadstring(
+              L,
+              "local call_many=...; local source,marker,calls=0,{},0; "
+              "marker.on=0; "
+              "local function overwrite(n) calls=calls+1; source=n end "
+              "local function scan(n) "
+              "  local sum,seen,mask=0,0,{bit=1}; "
+              "  for i=1,n do "
+              "    sum=sum+source.value; seen=seen+(marker.on & mask.bit) "
+              "  end; return sum,seen "
+              "end "
+              "local function update(n) "
+              "  call_many(overwrite,n,1); assert(calls==401 and source==n); "
+              "  marker.on=1 "
+              "end "
+              "call_many(overwrite,0,400); source={}; source.value=1; "
+              "debug.setmetatable(0,{__index={value=2}}); "
+              "return scan,update,marker,overwrite") == LUA_OK);
+  lua_pushcfunction(L, call_many);
+  lua_call(L, 1, 4);
+  overwrite = lua_topointer(L, 4);
+  require(overwrite->p->nativecall != NULL &&
+          overwrite->p->nativecall->entry > LUA_LOOP_UNAVAILABLE);
+  check_field_change(L, READ_FIELDS, 2);
+  require(luaL_dostring(L, "debug.setmetatable(0,nil)") == LUA_OK);
+}
+
+static void check_captured_fields(lua_State *L, enum field_loop loop) {
   for (int mode = 2; mode <= (loop >= READ_RECORD_REF ? 5 : 4); mode++) {
-    int results;
-    lua_Integer marked;
-    pthread_t change;
-    lua_State *reader, *writer;
-    const LClosure *closure;
     lua_settop(L, 0);
     require(luaL_loadstring(
                 L, "local source,marker={},{}; source.value=1; marker.on=0; "
@@ -838,42 +921,7 @@ static void check_captured_fields(lua_State *L, enum field_loop loop) {
                    "update,marker") == LUA_OK);
     lua_pushinteger(L, loop);
     lua_call(L, 1, 3);
-    closure = lua_topointer(L, 1);
-    require(closure != NULL && closure->p->sizeloops == 1);
-    require((closure->p->loops[0].flags == LUA_LOOP_READ) ==
-            (loop != BOUNDED_FIELDS));
-    lua_pushvalue(L, 1);
-    lua_pushinteger(L, STEPS);
-    lua_call(L, 1, 2);
-    require(lua_tointeger(L, -2) == STEPS && lua_tointeger(L, -1) == 0);
-    require(closure->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
-    lua_pop(L, 2);
-    reader = lua_newthread(L);
-    lua_pushvalue(L, 1);
-    lua_xmove(L, reader, 1);
-    lua_pushinteger(reader, STEPS);
-    writer = lua_newthread(L);
-    lua_pushvalue(L, 2);
-    lua_xmove(L, writer, 1);
-    lua_pushinteger(writer, mode);
-    captured_field.reader = reader;
-    captured_field.marker = (Table *)lua_topointer(L, 3);
-    __atomic_store_n(&captured_field.ready, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&captured_field.updated, 0, __ATOMIC_RELAXED);
-    lua_gc(L, LUA_GCSTOP);
-    require(pthread_create(&change, NULL, change_captured_field, writer) == 0);
-    require(lua_resume(reader, L, 1, &results) == LUA_OK && results == 2);
-    require(pthread_join(change, NULL) == 0);
-    captured_field.reader = NULL;
-    captured_field.marker = NULL;
-    lua_gc(L, LUA_GCRESTART);
-    lua_gc(L, LUA_GCCOLLECT);
-    marked = lua_tointeger(reader, -1);
-    /* The iteration that observes the first marker already read its field. */
-    require(marked > 1 && marked <= STEPS);
-    /* Only the second row changes, on even iterations through STEPS. */
-    lua_Integer changed = loop == READ_ROWS ? marked / 2 : marked - 1;
-    require(lua_tointeger(reader, -2) == STEPS + changed * (mode - 1));
+    check_field_change(L, loop, mode);
   }
 }
 
@@ -2300,16 +2348,6 @@ static void check_native_append(lua_State *L, int standalone) {
   require(pthread_barrier_destroy(&append_race) == 0);
 }
 
-static int call_many(lua_State *L) {
-  lua_Integer n = luaL_checkinteger(L, 3);
-  for (lua_Integer i = 0; i < n; i++) {
-    lua_pushvalue(L, 1);
-    lua_pushvalue(L, 2);
-    lua_call(L, 1, 0);
-  }
-  return 0;
-}
-
 static int finish_loop_call(lua_State *L, int status, lua_KContext value) {
   require(status == LUA_OK || status == LUA_YIELD);
   lua_pushvalue(L, 1);
@@ -3540,6 +3578,7 @@ int main(int argc, char **argv) {
     check_captured_fields(L, READ_ROWS);
     check_captured_fields(L, READ_RECORD_REF);
     check_captured_fields(L, READ_HASH_REF);
+    check_integer_rebinding(L);
     check_integer_page(L, INTEGER_WRITE_CLAIMED);
     check_integer_page(L, INTEGER_WRITE_OPTIMISTIC);
     check_integer_page(L, INTEGER_READ);

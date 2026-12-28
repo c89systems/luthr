@@ -212,7 +212,7 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
   unsigned dst = GETARG_A(code[0]), index = GETARG_B(code[0]);
   unsigned binding = offsetof(LClosure, upvals) + index * sizeof(UpVal *);
   unsigned shared, add, private_store, result;
-  unsigned misses[6], count = 0;
+  unsigned guards = e->nbranches;
   if (captureaddwords(p, pc, 0) != 4) return;
   addoffset(e, 15, CLOSURE, binding);
   loadacquire(e, 9, 15);
@@ -222,32 +222,35 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
   shared = jump(e, NE);
   memory(e, 0xf9400000, 13, 9, offsetof(UpVal, owner), 8);
   comparex(e, 13, THREAD);
-  misses[count++] = jump(e, NE);  /* a closed private cell needs its barrier */
+  branch(e, NE, EXIT_LABEL);  /* a closed private cell needs its barrier */
   memory(e, 0xf9400000, 10, 9, offsetof(UpVal, level), 8);
   memory(e, 0xf9400000, 13, THREAD, offsetof(lua_State, stack.p), 8);
   emit(e, UINT32_C(0x8b0d014a));  /* add x10,x10,x13 */
   memory(e, 0x39400000, 13, 10, offsetof(TValue, tt_), 1);
   compare(e, 13, LUA_VNUMINT);
-  misses[count++] = jump(e, NE);
+  branch(e, NE, EXIT_LABEL);
   memory(e, 0xf9400000, 11, 10, 0, 8);
   add = jump(e, ALWAYS);
   linkhere(e, shared);
   emit(e, UINT32_C(0xf100019f) | (LUA_OBJECT_SHARED << 10));  /* cmp x12,#1 */
-  misses[count++] = jump(e, NE);
+  branch(e, NE, EXIT_LABEL);
   addoffset(e, 10, 9, offsetof(UpVal, integer));
-  loadacquire(e, 11, 10);
+  emit(e, UINT32_C(0xc85ffd4b));  /* ldaxr x11,[x10] */
   comparex(e, 11, 31);
-  misses[count++] = jump(e, EQ);
+  branch(e, EQ, EXIT_LABEL);
   linkhere(e, add);
   addimmediate(e, 11, GETARG_sC(code[1]));
   loadacquire(e, 13, 15);
   comparex(e, 13, 9);
-  misses[count++] = jump(e, NE);
+  branch(e, NE, EXIT_LABEL);
   comparex(e, 12, THREAD);
   private_store = jump(e, EQ);
   comparex(e, 11, 31);
-  misses[count++] = jump(e, EQ);  /* minimum integer uses the wide slot */
-  emit(e, UINT32_C(0xc89ffd4b));  /* stlr x11,[x10] */
+  branch(e, EQ, EXIT_LABEL);  /* minimum integer uses the wide slot */
+  /* A wide writer can clear the packed integer after the load. */
+  emit(e, UINT32_C(0xc80dfd4b));  /* stlxr w13,x11,[x10] */
+  compare(e, 13, 0);
+  branch(e, NE, EXIT_LABEL);
   emit(e, UINT32_C(0xd241016b));  /* eor x11,x11,#0x8000000000000000 */
   result = jump(e, ALWAYS);
   linkhere(e, private_store);
@@ -255,10 +258,10 @@ static void captureadd (Emitter *e, const Proto *p, unsigned pc) {
   linkhere(e, result);
   storevalue(e, dst, 11);
   tag(e, dst, LUA_VNUMINT);
-  emit(e, UINT32_C(0x51000c00) | (BUDGET << 5) | BUDGET);  /* sub w22,#3 */
+  chargesteps(e, 3);
+  redirectguards(e, guards, e->count + 1);
   branch(e, ALWAYS, pc + 4);
-  while (count != 0)
-    linkhere(e, misses[--count]);
+  emit(e, UINT32_C(0xd5033f5f));  /* clrex on an abandoned update */
 }
 
 /* The read block keeps its four destinations in x1..x4. */

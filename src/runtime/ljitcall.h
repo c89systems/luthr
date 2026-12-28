@@ -376,19 +376,14 @@ l_sinline int comparevalues (const TValue *left, const TValue *right) {
 l_sinline LUA_ARM_INLINE int writecapture (lua_State *L, LClosure *closure,
                          const TValue *value, unsigned index) {
   UpVal *cell = luaF_capturecell(closure, index);
-  uintptr_t sharing = __atomic_load_n(&cell->sharing, __ATOMIC_ACQUIRE);
-  lua_Unsigned integer;
-  if (sharing == cast(uintptr_t, L)) {
+  if (luaF_localupval(L, cell)) {
     if (!upisopen(cell) || iscollectable(value)) return 0;
     setobj(L, luaF_privateslot(L, cell), value);
     return 1;
   }
-  if (sharing != LUA_OBJECT_SHARED) return luaF_trystoreinteger(cell, value);
-  integer = luaF_packinteger(value);
-  if (integer == 0) return 0;
-  /* The bounded body excludes trace arming and publishes only scalars. */
-  __atomic_store_n(&cell->integer, integer, __ATOMIC_RELEASE);
-  return 1;
+  /* Replacing a table must advance the binding version. Resume at
+  ** SETUPVAL for any transition out of the general slot. */
+  return luaF_trystoreinteger(cell, value);
 }
 
 #endif

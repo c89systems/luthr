@@ -300,6 +300,12 @@ A published Lua closure uses stable upvalue cells for mutable bindings. An
 open binding can identify its owner register with a stack offset. The VM routes
 captured register reads and writes through cell-aware paths where needed.
 Debug operations, closing, and upvalue joining use the same binding protocol.
+Shared cells can hold an integer in a single atomic word. Compiled and
+interpreted writes can replace an existing packed integer directly. A
+change between packed and general storage takes the cell lock and advances
+the binding version. This prevents a loop from continuing to read a field
+of a previously captured table after an integer replaces it.
+
 The compiler and collector share the opcode rules for register access.
 When choosing dispatch handlers the compiler includes potential call
 results and the whole generic-for group. At suspension the collector
