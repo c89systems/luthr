@@ -875,7 +875,7 @@ static void sweep_string_index(lua_State *L, int generational) {
   if (generational) {
     uint64_t minor = G(L)->minor_completed;
     for (i = 0; i < 32 && G(L)->minor_completed == minor; i++)
-      lua_gc(L, LUA_GCSTEP, 0);
+      lua_gc(L, LUA_GCSTEP, (size_t)0);
     require(G(L)->minor_completed > minor);
     require(string_slots(L) == grown);
     require(lua_gc(L, LUA_GCCOLLECT) == 0);

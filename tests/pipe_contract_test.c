@@ -338,7 +338,7 @@ static void *run(void *context) {
     for (round = 0; round < 3; ++round) {
       execute(state,
               "for i=1,64 do p:send(string.rep(string.char(i),1024)) end");
-      (void)lua_gc(state, LUA_GCSTEP, 10000);
+      (void)lua_gc(state, LUA_GCSTEP, (size_t)10000);
       (void)lua_gc(state, LUA_GCCOLLECT);
       execute(state, "for i=1,64 do "
                      "assert(p:recv()==string.rep(string.char(i),1024)) end");
