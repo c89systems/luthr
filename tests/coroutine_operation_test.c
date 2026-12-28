@@ -1,3 +1,4 @@
+#include "private/moving_allocator.h"
 #include <lauxlib.h>
 #include <lcoroscope.h>
 #include <ldo.h>
@@ -15,9 +16,8 @@ struct fixture {
   lua_State *main, *caller, *target;
   luthr_lua_runtime *runtime;
   const char *mode;
-  int armed, entered, release, status, results, finalized, deny;
-  unsigned failures, allocations, fail_at;
-  size_t live;
+  int armed, entered, release, status, results, finalized;
+  struct moving_allocator alloc;
 };
 static struct fixture *active;
 #define require(condition)                                                     \
@@ -96,37 +96,6 @@ int __wrap_luaV_execute(lua_State *state, CallInfo *ci) {
   if (suspended)
     observe_active_yield(state);
   return suspended;
-}
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  test->allocations++;
-  if (test->deny && size > old_size && test->allocations >= test->fail_at) {
-    test->failures++;
-    return NULL;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *pointer, size_t size) {
-  (void)allocate(context, pointer, size, 0);
 }
 static int capture(void *context) {
   active->main = context;
@@ -223,10 +192,10 @@ static int rooted_body(lua_State *state) {
     unsigned offset, failed = 0, succeeded = 0;
     for (offset = 1; offset < 100; ++offset) {
       lua_State *inner;
-      test->fail_at = test->allocations + offset;
-      test->deny = 1;
-      inner = lua_newstate(allocate, test, 0);
-      test->deny = 0;
+      test->alloc.remaining = offset - 1;
+      test->alloc.deny = 1;
+      inner = lua_newstate(moving_realloc, &test->alloc, 0);
+      test->alloc.deny = 0;
       if (inner == NULL)
         failed++;
       else {
@@ -235,8 +204,7 @@ static int rooted_body(lua_State *state) {
       }
       require(test->target->operation == &scope);
     }
-    require(failed != 0 && succeeded != 0 && test->failures != 0);
-    test->fail_at = 0;
+    require(failed != 0 && succeeded != 0 && test->alloc.failures != 0);
   }
   if (strstr(test->mode, "recover") != NULL)
     execute(state,
@@ -247,16 +215,16 @@ static int rooted_body(lua_State *state) {
             "assert(not ok and handled and type(err)=='string')");
   hold(test);
   if (strstr(test->mode, "selfclose") != NULL) {
-    test->deny = 1;
+    test->alloc.deny = 1;
     require(lua_closethread(state, state) == LUA_ERRRUN);
-    require(test->failures == 0);
-    test->deny = 0;
+    require(test->alloc.failures == 0);
+    test->alloc.deny = 0;
     require(strstr(lua_tostring(state, -1), "active operations") != NULL);
     lua_pop(state, 1);
     require(test->target->operation == &scope);
   }
   if (strstr(test->mode, "oom") != NULL) {
-    test->deny = 1;
+    test->alloc.deny = 1;
     (void)lua_newuserdatauv(state, 4096, 0);
     abort();
   }
@@ -341,11 +309,7 @@ static void *run(void *context) {
   int facade = strstr(test->mode, "facade") != NULL;
   if (facade) {
     static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -357,7 +321,7 @@ static void *run(void *context) {
                                          "coroutine-operation", 0, NULL,
                                          0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->main = lua_newstate(allocate, test, 0);
+    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->main != NULL);
     luaL_openlibs(test->main);
   }
@@ -441,7 +405,7 @@ static void *run(void *context) {
     if (strstr(test->mode, "oom") != NULL) {
       require(luaL_loadstring(state, "return coroutine.resume(shared,77)") ==
               LUA_OK);
-      test->deny = 1;
+      test->alloc.deny = 1;
       {
         int status = lua_pcall(state, 0, LUA_MULTRET, 0);
         if (status == LUA_OK) {
@@ -452,9 +416,9 @@ static void *run(void *context) {
                          "cannot resume non-suspended coroutine") == 0);
           lua_pop(state, 1);
         } else
-          require(status == LUA_ERRMEM && test->failures != 0);
+          require(status == LUA_ERRMEM && test->alloc.failures != 0);
       }
-      test->deny = 0;
+      test->alloc.deny = 0;
       lua_pop(state, 1);
     }
     execute(state, "assert(coroutine.status(shared)=='normal'); "
@@ -474,9 +438,9 @@ static void *run(void *context) {
   require(pthread_cond_broadcast(&test->changed) == 0);
   require(pthread_mutex_unlock(&test->mutex) == 0);
   require(pthread_join(owner, NULL) == 0);
-  test->deny = 0;
+  test->alloc.deny = 0;
   if (root && strstr(test->mode, "oom") != NULL) {
-    require(test->status == LUA_ERRMEM && test->failures != 0);
+    require(test->status == LUA_ERRMEM && test->alloc.failures != 0);
   } else {
     lua_State *result = strstr(test->mode, "active_yield") != NULL
                             ? test->target
@@ -526,7 +490,7 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  require(test->live == 0 && test->finalized == 1);
+  require(test->alloc.live == 0 && test->finalized == 1);
   return NULL;
 }
 int main(int argc, char **argv) {

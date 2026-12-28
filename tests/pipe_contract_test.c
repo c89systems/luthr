@@ -1,3 +1,4 @@
+#include "private/moving_allocator.h"
 #include <errno.h>
 #include <lauxlib.h>
 #include <lexec.h>
@@ -11,9 +12,8 @@
 
 struct fixture {
   const char *mode;
-  unsigned allocations, fail_at, failures;
-  size_t live;
-  int deny, native_calls;
+  struct moving_allocator alloc;
+  int native_calls;
 };
 static struct fixture *active;
 static int sync_failure;
@@ -42,38 +42,12 @@ int __wrap_pthread_cond_init(pthread_cond_t *condition,
   }
   return __real_pthread_cond_init(condition, attributes);
 }
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *pointer;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  test->allocations++;
-  if (size > old_size && test->deny && test->allocations >= test->fail_at) {
-    test->failures++;
-    return NULL;
-  }
-  pointer = malloc(size);
-  if (pointer != NULL) {
-    if (old != NULL) {
-      memcpy(pointer, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return pointer;
-}
 static int newpipe(lua_State *state) {
   luaP_newpipe(state, (unsigned)luaL_optinteger(state, 1, 0));
   return 1;
 }
 static int fail_allocations(lua_State *state) {
-  active->deny = lua_toboolean(state, 1);
-  active->fail_at = active->allocations + 1;
+  active->alloc.deny = lua_toboolean(state, 1);
   return 0;
 }
 static int same_string(lua_State *state) {
@@ -281,7 +255,7 @@ static void channel_storage(lua_State *state) {
 }
 static void *run(void *context) {
   struct fixture *test = context;
-  lua_State *state = lua_newstate(allocate, test, 0);
+  lua_State *state = lua_newstate(moving_realloc, &test->alloc, 0);
   require(state != NULL);
   luaL_openlibs(state);
   luaQ_pushmanaged(state, newpipe, 0);
@@ -354,20 +328,20 @@ static void *run(void *context) {
     /* Every allocation site in first-time construction, including metatable
        registration. Persistent failure also denies the emergency retry. */
     for (offset = 1; offset < 90; ++offset) {
-      lua_State *probe = lua_newstate(allocate, test, 0);
+      lua_State *probe = lua_newstate(moving_realloc, &test->alloc, 0);
       int status;
       require(probe != NULL);
       lua_pushcfunction(probe, newpipe);
-      test->fail_at = test->allocations + offset;
-      test->deny = 1;
+      test->alloc.remaining = offset - 1;
+      test->alloc.deny = 1;
       status = lua_pcall(probe, 0, 1, 0);
-      test->deny = 0;
+      test->alloc.deny = 0;
       require(status == LUA_OK || status == LUA_ERRMEM);
       succeeded += status == LUA_OK;
       failed += status == LUA_ERRMEM;
       lua_close(probe);
     }
-    require(test->failures != 0 && succeeded != 0 && failed != 0);
+    require(test->alloc.failures != 0 && succeeded != 0 && failed != 0);
   } else {
     execute(state, "local p=pipe(); p:close()"); /* Warm immutable metadata. */
     lua_pushcfunction(state, newpipe);
@@ -378,11 +352,11 @@ static void *run(void *context) {
     execute(state, "local p=pipe(); p:send('ok'); p:close(); "
                    "assert(p:recv()=='ok' and p:recv()==nil)");
   }
-  require(!test->deny);
+  require(!test->alloc.deny);
   if (strcmp(test->mode, "transfer_oom") == 0)
-    require(test->failures == 0);
+    require(test->alloc.failures == 0);
   lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

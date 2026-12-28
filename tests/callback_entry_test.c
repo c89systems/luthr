@@ -1,3 +1,4 @@
+#include "private/moving_allocator.h"
 #include <lauxlib.h>
 #include <lcallback.h>
 #include <ldo.h>
@@ -12,8 +13,8 @@
 struct fixture {
   lua_State *state;
   LuaCallback callbacks[3];
-  unsigned allocations, fail_at, remaining, failures, finalized, handlers;
-  size_t live;
+  struct moving_allocator alloc;
+  unsigned finalized, handlers;
   const char *mode;
 };
 static struct fixture *active;
@@ -43,33 +44,6 @@ TString *__wrap_luaS_newlstr(lua_State *state, const char *text,
   }
   return __real_luaS_newlstr(state, text, length);
 }
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *fixture = context;
-  void *pointer;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    fixture->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  fixture->allocations++;
-  if (size > old_size && fixture->remaining != 0 &&
-      fixture->allocations >= fixture->fail_at) {
-    fixture->remaining--;
-    fixture->failures++;
-    return NULL;
-  }
-  pointer = malloc(size);
-  if (pointer != NULL) {
-    if (old != NULL) {
-      memcpy(pointer, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    fixture->live = fixture->live - old_size + size;
-  }
-  return pointer;
-}
 static int finalize(lua_State *state) {
   require(lua_touserdata(state, 1) != NULL);
   active->finalized++;
@@ -77,7 +51,7 @@ static int finalize(lua_State *state) {
 }
 static void marshal(lua_State *state, void *context) {
   int *value = context;
-  if (strcmp(active->mode, "invoke_oom") == 0 && active->remaining != 0) {
+  if (strcmp(active->mode, "invoke_oom") == 0 && active->alloc.deny) {
     (void)lua_newuserdatauv(state, 8192, 0);
     lua_pop(state, 1);
   }
@@ -95,11 +69,11 @@ static int self_close(lua_State *state) {
   return lua_closethread(state, state);
 }
 static int close_registered(lua_State *state) {
-  active->fail_at = active->allocations + 1;
-  active->remaining = 2;
+  unsigned attempts = active->alloc.attempts;
+  active->alloc.deny = 1;
   require(lua_closethread(state, state) == LUA_ERRRUN);
-  require(active->remaining == 2); /* Rejection requires no Lua allocation. */
-  active->remaining = 0;
+  active->alloc.deny = 0;
+  require(active->alloc.attempts == attempts); /* Allocation-free rejection. */
   require(strstr(lua_tostring(state, -1), "active registered callback") !=
           NULL);
   lua_pop(state, 1);
@@ -256,11 +230,10 @@ static void check_overlap(struct fixture *fixture) {
       while (!group.entered)
         require(pthread_cond_wait(&group.changed, &group.mutex) == 0);
       require(pthread_mutex_unlock(&group.mutex) == 0);
-      fixture->fail_at = fixture->allocations + 1;
-      fixture->remaining = ~0U;
+      fixture->alloc.deny = 1;
       require(luaCB_call(callback, &execution, marshal, &value, NULL, 0) ==
               LUA_ERRMEM);
-      fixture->remaining = 0;
+      fixture->alloc.deny = 0;
     }
     require(pthread_create(&providers[i], NULL, provider, &requests[i]) == 0);
   }
@@ -307,7 +280,7 @@ static void *run(void *context) {
   struct fixture *fixture = context;
   lua_State *state;
   unsigned i;
-  fixture->state = state = lua_newstate(allocate, fixture, 0);
+  fixture->state = state = lua_newstate(moving_realloc, &fixture->alloc, 0);
   require(state != NULL);
   luaL_openlibs(state);
   lua_pushcfunction(state, self_revoke);
@@ -333,12 +306,11 @@ static void *run(void *context) {
     require(fixture->callbacks[0].first.thread == NULL &&
             fixture->callbacks[0].close_error == NULL);
   } else if (strncmp(fixture->mode, "create_oom", 10) == 0) {
-    fixture->fail_at =
-        fixture->allocations +
-        (strcmp(fixture->mode, "create_oom_stack") == 0 ? 2U : 1U);
-    fixture->remaining = 2;
+    fixture->alloc.remaining = strcmp(fixture->mode, "create_oom_stack") == 0;
+    fixture->alloc.deny = 1;
     require(luaCB_init(state, &fixture->callbacks[0], 0) == LUA_ERRMEM);
-    require(fixture->failures == 2 && fixture->remaining == 0);
+    fixture->alloc.deny = 0;
+    require(fixture->alloc.failures == 2 && fixture->alloc.remaining == 0);
     require(G(state)->callbacks == NULL);
   }
   require(luaCB_init(state, &fixture->callbacks[0], 0) == LUA_OK);
@@ -375,11 +347,10 @@ static void *run(void *context) {
     }
     lua_pop(state, 1);
     if (strcmp(fixture->mode, "invoke_oom") == 0) {
-      fixture->fail_at = fixture->allocations + 1;
-      fixture->remaining = ~0U;
+      fixture->alloc.deny = 1;
       call(fixture, 0, LUA_ERRMEM, "memory");
-      require(fixture->failures >= 2);
-      fixture->remaining = 0;
+      require(fixture->alloc.failures >= 2);
+      fixture->alloc.deny = 0;
     }
     call(fixture, 0, LUA_OK, NULL);
     call(fixture, 1, LUA_ERRRUN, "callback expected");
@@ -433,7 +404,7 @@ static void *run(void *context) {
   (void)lua_gc(state, LUA_GCCOLLECT);
   require(fixture->finalized == 1);
   lua_close(state);
-  require(fixture->live == 0);
+  require(fixture->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

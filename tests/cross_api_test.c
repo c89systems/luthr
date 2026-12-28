@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/moving_allocator.h"
 #include <lauxlib.h>
 #include <ldo.h>
 #include <lgc.h>
@@ -54,8 +55,7 @@ struct fixture {
   int closed;
   int close_active;
   unsigned close_gc_frees;
-  global_State *global;
-  size_t live_bytes;
+  struct moving_allocator alloc;
   pthread_t error_carrier;
   jmp_buf panic_target;
 };
@@ -82,27 +82,10 @@ int __wrap_pthread_cond_wait(pthread_cond_t *condition,
 
 static void *allocate(void *user, void *pointer, size_t old_size, size_t size) {
   struct fixture *fixture = user;
-  void *replacement;
-  if (pointer == NULL)
-    old_size = 0;
-  if (size == 0) {
-    /* Backing-page returns overlap mutators. The forwarded close must retain
-     * its child and resource across reclamation in either phase state. */
-    if (fixture->close_active)
-      fixture->close_gc_frees++;
-    fixture->live_bytes -= old_size;
-    free(pointer);
-    return NULL;
-  }
-  replacement = malloc(size);
-  if (replacement != NULL) {
-    if (pointer != NULL) {
-      memcpy(replacement, pointer, old_size < size ? old_size : size);
-      free(pointer);
-    }
-    fixture->live_bytes = fixture->live_bytes - old_size + size;
-  }
-  return replacement;
+  /* Reclamation during forwarded close must retain the child and resource. */
+  if (size == 0 && fixture->close_active)
+    fixture->close_gc_frees++;
+  return moving_realloc(&fixture->alloc, pointer, old_size, size);
 }
 
 static int finalize(lua_State *state) {
@@ -469,7 +452,6 @@ int main(int argc, char **argv) {
   fixture.main = main_state = lua_newstate(allocate, &fixture, 0);
   if (main_state == NULL)
     abort();
-  fixture.global = G(main_state);
   luaL_openlibs(main_state);
   luaL_newmetatable(main_state, "cross.resource");
   lua_pushcfunction(main_state, finalize);
@@ -498,7 +480,7 @@ int main(int argc, char **argv) {
   (void)lua_gc(main_state, LUA_GCCOLLECT);
   failed |= fixture.finalized != fixture.tokens;
   lua_close(main_state);
-  failed |= fixture.live_bytes != 0 || fixture.finalized != fixture.tokens;
+  failed |= fixture.alloc.live != 0 || fixture.finalized != fixture.tokens;
   check(pthread_barrier_destroy(&fixture.managed));
   check(pthread_cond_destroy(&fixture.changed));
   check(pthread_mutex_destroy(&fixture.mutex));

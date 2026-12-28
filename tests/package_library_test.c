@@ -1,3 +1,4 @@
+#include "private/moving_allocator.h"
 #include <dlfcn.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -20,9 +21,8 @@ struct fixture {
   lua_State *state;
   luthr_lua_runtime *runtime;
   const char *mode, *library;
-  size_t live;
-  unsigned remaining, failures, admissions, released;
-  int deny;
+  struct moving_allocator alloc;
+  unsigned admissions, released;
   int fail_after_dlopen;
   int fail_library_allocation;
   unsigned library_closes;
@@ -58,45 +58,11 @@ void *__wrap_luaM_realloc_(lua_State *state, void *memory, size_t old_size,
                            size_t size) {
   if (active->fail_library_allocation && size > old_size) {
     active->fail_library_allocation = 0;
-    active->failures++;
     return NULL;
   }
   return __real_luaM_realloc_(state, memory, old_size, size);
 }
 
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    if (test->remaining == 0) {
-      test->failures++;
-      return NULL;
-    }
-    test->remaining--;
-  }
-  memory = malloc(size);
-  if (memory != NULL) {
-    if (old != NULL) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *p, size_t size) {
-  (void)allocate(context, p, size, 0);
-}
 static int capture(void *state) {
   active->state = state;
   return 0;
@@ -344,12 +310,12 @@ static void oom(struct fixture *test) {
     for (unsigned budget = 0; budget < 160 && !complete; ++budget) {
       int status;
       lua_getglobal(state, kind ? "absent" : "attempt");
-      test->remaining = budget;
-      test->failures = 0;
-      test->deny = 1;
+      test->alloc.remaining = budget;
+      test->alloc.failures = 0;
+      test->alloc.deny = 1;
       status = lua_pcall(state, 0, 2, 0);
-      test->deny = 0;
-      if (test->failures == 0) {
+      test->alloc.deny = 0;
+      if (test->alloc.failures == 0) {
         if (kind)
           require(status == LUA_ERRRUN &&
                   strstr(lua_tostring(state, -1), "not found") != NULL);
@@ -390,7 +356,8 @@ static void loadlib_oom(struct fixture *test) {
   push_library_request(state, test->library);
   test->fail_after_dlopen = 1;
   status = lua_pcall(state, 2, 1, 0);
-  require(status == LUA_ERRMEM && test->failures != 0);
+  require(status == LUA_ERRMEM && !test->fail_after_dlopen &&
+          !test->fail_library_allocation);
   require(test->library_closes == 1);
   lua_pop(state, 1);
 
@@ -500,11 +467,7 @@ static void *run(void *context) {
   lua_State *state;
   if (strstr(test->mode, "facade")) {
     static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -514,7 +477,7 @@ static void *run(void *context) {
                                          sizeof(source) - 1, "package-library",
                                          0, NULL, 0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->state = lua_newstate(allocate, test, 0);
+    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->state != NULL);
     luaL_openlibs(test->state);
   }
@@ -621,7 +584,7 @@ static void *run(void *context) {
     lua_close(state);
   if (test->library != NULL)
     require(test->library_closes == 2);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {

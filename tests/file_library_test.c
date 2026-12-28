@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/moving_allocator.h"
 #include <errno.h>
 #include <laccess.h>
 #include <lapi.h>
@@ -28,9 +29,9 @@ struct fixture {
   luthr_lua_runtime *runtime;
   const char *mode, *directory;
   char *path;
-  size_t live;
-  unsigned remaining, failures, opened, closed, released, finalized, admissions;
-  int deny, fail_open, armed, pinned;
+  struct moving_allocator alloc;
+  unsigned opened, closed, released, finalized, admissions;
+  int fail_open, armed, pinned;
   int wait_for_read;
   sem_t reading;
   int wait_for_buffered_read;
@@ -91,39 +92,6 @@ size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
     require(status == 0);
   }
   return __real_fwrite(data, size, count, file);
-}
-static void *allocate(void *context, void *old, size_t old_size, size_t size) {
-  struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (!size) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (test->deny && size > old_size) {
-    if (!test->remaining) {
-      test->failures++;
-      return NULL;
-    }
-    test->remaining--;
-  }
-  memory = malloc(size);
-  if (memory) {
-    if (old) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
-}
-static void *host_allocate(void *context, size_t size) {
-  return allocate(context, NULL, 0, size);
-}
-static void host_free(void *context, void *p, size_t size) {
-  (void)allocate(context, p, size, 0);
 }
 static int capture(void *state) {
   active->state = state;
@@ -643,11 +611,11 @@ static void oom(struct fixture *test) {
     for (unsigned budget = 0; budget < 160 && !complete; ++budget) {
       int status;
       lua_getglobal(state, kind ? "direct" : "attempt");
-      test->remaining = budget;
-      test->failures = 0;
-      test->deny = 1;
+      test->alloc.remaining = budget;
+      test->alloc.failures = 0;
+      test->alloc.deny = 1;
       status = lua_pcall(state, 0, 2, 0);
-      test->deny = 0;
+      test->alloc.deny = 0;
       if (status == LUA_OK &&
           (kind ? lua_isinteger(state, 1) : lua_isfunction(state, 1))) {
         if (!kind) {
@@ -659,7 +627,7 @@ static void oom(struct fixture *test) {
       } else {
         require(status == LUA_ERRMEM ||
                 (status == LUA_OK && lua_isnil(state, 1)));
-        require(test->failures > 0);
+        require(test->alloc.failures > 0);
       }
       require(test->opened == test->closed);
       require(state->native_roots == NULL && state->object_scopes == NULL);
@@ -696,11 +664,7 @@ static void *run(void *context) {
   require(descriptor >= 0 && close(descriptor) == 0);
   if (strstr(test->mode, "facade")) {
     static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = {0};
-    config.user = test;
-    config.alloc_fn = host_allocate;
-    config.realloc_fn = allocate;
-    config.free_fn = host_free;
+    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
     require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
             LUTHR_LUA_RUNTIME_OK);
     require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
@@ -710,7 +674,7 @@ static void *run(void *context) {
                                          "file-library", 0, NULL,
                                          0) == LUTHR_LUA_RUNTIME_OK);
   } else {
-    test->state = lua_newstate(allocate, test, 0);
+    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
     require(test->state != NULL);
     luaL_openlibs(test->state);
   }
@@ -806,10 +770,10 @@ static void *run(void *context) {
     luthr_lua_runtime_free(test->runtime);
   else
     lua_close(state);
-  if (test->live != 0 || test->opened != test->closed)
-    fprintf(stderr, "file cleanup: live=%zu opened=%u closed=%u\n", test->live,
-            test->opened, test->closed);
-  require(test->live == 0 && test->opened == test->closed);
+  if (test->alloc.live != 0 || test->opened != test->closed)
+    fprintf(stderr, "file cleanup: live=%zu opened=%u closed=%u\n",
+            test->alloc.live, test->opened, test->closed);
+  require(test->alloc.live == 0 && test->opened == test->closed);
   require(unlink(test->path) == 0);
   free(test->path);
   return NULL;

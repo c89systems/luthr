@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/moving_allocator.h"
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
@@ -17,11 +18,11 @@
   } while (0)
 enum { WORKERS = 2, ROUNDS = 128, REGISTRY_BATCH = 130 };
 struct fixture {
-  lua_State *main, *children[WORKERS];
+  lua_State *children[WORKERS];
   pthread_barrier_t phase, head_read;
   const char *mode;
   int references[WORKERS][REGISTRY_BATCH];
-  size_t live;
+  struct moving_allocator alloc;
   size_t deny_at_least;
   unsigned deny, denied, finalized, entered, hooks;
   int facade, registry;
@@ -57,28 +58,13 @@ static void unreference(lua_State *state, int table, int ref) {
 }
 static void *allocate(void *context, void *old, size_t old_size, size_t size) {
   struct fixture *test = context;
-  void *memory;
-  if (old == NULL)
-    old_size = 0;
-  if (size == 0) {
-    test->live -= old_size;
-    free(old);
-    return NULL;
-  }
-  if (size > old_size && size >= test->deny_at_least && test->deny) {
+  if (test->deny && size >= test->deny_at_least &&
+      size > (old == NULL ? 0 : old_size)) {
     test->deny--;
     test->denied++;
     return NULL;
   }
-  memory = malloc(size);
-  if (memory) {
-    if (old) {
-      memcpy(memory, old, old_size < size ? old_size : size);
-      free(old);
-    }
-    test->live = test->live - old_size + size;
-  }
-  return memory;
+  return moving_realloc(&test->alloc, old, old_size, size);
 }
 static int marker_gc(lua_State *state) {
   (void)state;
@@ -333,7 +319,6 @@ static void *run(void *context) {
   pthread_t threads[WORKERS];
   struct actor actors[WORKERS] = {{test, 0}, {test, 1}};
   require(state != NULL);
-  test->main = state;
   luaL_openlibs(state);
   lua_pushnil(state);
   require(reference(state, 9999) == LUA_REFNIL && lua_gettop(state) == 0);
@@ -426,7 +411,7 @@ static void *run(void *context) {
     require(pthread_barrier_destroy(&test->phase) == 0);
   }
   lua_close(state);
-  require(test->live == 0);
+  require(test->alloc.live == 0);
   return NULL;
 }
 int main(int argc, char **argv) {
