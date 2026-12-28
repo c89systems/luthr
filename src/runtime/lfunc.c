@@ -1225,50 +1225,42 @@ lu_mem luaF_protosize (Proto *p) {
 }
 
 
-void luaF_retireproto (lua_State *L, Proto *f) {
-  luaJ_freeloops(L, f, 1);
-  luaM_retirearray(L, f->records, cast_sizet(f->sizerecords));
+/* Retirement accounts for the same allocations that reclamation frees.
+** Parser output groups code, dispatch and lines in one block. A loaded
+** chunk can instead borrow fixed data or keep code inside the prototype. */
+static void disposeproto (lua_State *L, Proto *f, int retire) {
+  void (*dispose)(lua_State *, void *, size_t) = retire ? luaM_retire_ : luaM_free_;
+  int inlined = f->flag & PF_INLINE_CODE;
+  int fixed = f->flag & PF_FIXED;
+#define disposearray(field, count) \
+  dispose(L, f->field, cast_sizet(f->count) * sizeof(*f->field))
+  luaJ_freeloops(L, f, retire);
+  disposearray(records, sizerecords);
   if (f->code_capacity != 0)
-    luaM_retire_(L, f->code, cast_sizet(f->code_capacity) * LUA_CODE_SLOT_BYTES);
+    dispose(L, f->code, cast_sizet(f->code_capacity) * LUA_CODE_SLOT_BYTES);
   else {
-    if (f->dispatch != NULL && !(f->flag & PF_INLINE_CODE))
-      luaM_retirearray(L, f->dispatch, cast_sizet(f->sizecode));
-    if (!(f->flag & PF_FIXED)) {
-      if (!(f->flag & PF_INLINE_CODE))
-        luaM_retirearray(L, f->code, cast_sizet(f->sizecode));
-      luaM_retirearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
+    if (!inlined && f->dispatch != NULL)
+      disposearray(dispatch, sizecode);
+    if (!fixed) {
+      if (!inlined) disposearray(code, sizecode);
+      disposearray(lineinfo, sizelineinfo);
     }
   }
-  if (!(f->flag & PF_FIXED))
-    luaM_retirearray(L, f->abslineinfo, cast_sizet(f->sizeabslineinfo));
-  luaM_retirearray(L, f->p, cast_sizet(f->sizep));
-  luaM_retirearray(L, f->k, cast_sizet(f->sizek));
-  luaM_retirearray(L, f->locvars, cast_sizet(f->sizelocvars));
-  luaM_retirearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
-  luaM_retire_(L, f, prototypebytes(f->flag & PF_INLINE_CODE ? f->sizecode : 0));
+  if (!fixed) disposearray(abslineinfo, sizeabslineinfo);
+  disposearray(p, sizep);
+  disposearray(k, sizek);
+  disposearray(locvars, sizelocvars);
+  disposearray(upvalues, sizeupvalues);
+#undef disposearray
+  dispose(L, f, prototypebytes(inlined ? f->sizecode : 0));
+}
+
+void luaF_retireproto (lua_State *L, Proto *f) {
+  disposeproto(L, f, 1);
 }
 
 void luaF_freeproto (lua_State *L, Proto *f) {
-  luaJ_freeloops(L, f, 0);
-  luaM_freearray(L, f->records, cast_sizet(f->sizerecords));
-  if (f->code_capacity != 0)
-    luaM_freemem(L, f->code, cast_sizet(f->code_capacity) * LUA_CODE_SLOT_BYTES);
-  else {
-    if (f->dispatch != NULL && !(f->flag & PF_INLINE_CODE))
-      luaM_freearray(L, f->dispatch, cast_sizet(f->sizecode));
-    if (!(f->flag & PF_FIXED)) {
-      if (!(f->flag & PF_INLINE_CODE))
-        luaM_freearray(L, f->code, cast_sizet(f->sizecode));
-      luaM_freearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
-    }
-  }
-  if (!(f->flag & PF_FIXED))
-    luaM_freearray(L, f->abslineinfo, cast_sizet(f->sizeabslineinfo));
-  luaM_freearray(L, f->p, cast_sizet(f->sizep));
-  luaM_freearray(L, f->k, cast_sizet(f->sizek));
-  luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
-  luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
-  luaM_freemem(L, f, prototypebytes(f->flag & PF_INLINE_CODE ? f->sizecode : 0));
+  disposeproto(L, f, 0);
 }
 
 
