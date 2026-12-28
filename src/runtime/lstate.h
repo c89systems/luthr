@@ -638,6 +638,7 @@ typedef struct LuaSweepPlan {
     struct {
       GCObject *detached;  /* last allocation batch, released after page work */
       struct LuaAllocPage *partial;  /* still pinned between young sweep claims */
+      unsigned slot;  /* first unvisited slot in the pinned page */
     } objects;
     GCObject *gray[4];  /* populated only after every thread batch returns */
   } pending;

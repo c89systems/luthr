@@ -548,9 +548,9 @@ void __wrap_luaM_releasepage(lua_State *L, LuaAllocPage *page, l_mem bytes) {
   __real_luaM_releasepage(L, page, bytes);
 }
 
-/* Keep a root and a dead slot on each side of the sweep boundary.
- * A new allocation between claims must survive in either range. */
-static void young_page_ranges(void) {
+/* Keep a root and a dead slot at each end of the page. A new allocation
+ * between claims must survive even if pressure changes the range size. */
+static void young_page_ranges(int extra, int pressure) {
   lua_State *L = luaL_newstate();
   LuaAllocBlock *dead[2] = {NULL, NULL};
   LuaAllocPage *page = NULL;
@@ -567,7 +567,7 @@ static void young_page_ranges(void) {
         (LuaAllocBlock *)((char *)value - udatamemoffset(0)) - 1;
     LuaAllocPage *current = luaMP_page(block);
     require(current != NULL);
-    if (current->capacity > 3 * LUA_TRACE_BATCH) {
+    if (current->capacity > (extra ? 6u : 3u) * LUA_TRACE_BATCH) {
       require(!page || page == current);
       page = current;
       unsigned slot = luaMP_slotindex(page, block);
@@ -588,6 +588,10 @@ static void young_page_ranges(void) {
   start_stopped_trace(L);
   luaC_waittrace(L);
   LuaSweepPlan *plan = &G(L)->sweep_plan;
+  if (extra) {
+    G(L)->pacer.sweep_slack = 2 * LUA_GC_ASSIST_BYTES;
+    G(L)->pacer.hard = MAX_LMEM;
+  }
   unsigned batches = 0;
   lu_mem start = 0;
   while (plan->pending.objects.partial != page) {
@@ -606,9 +610,19 @@ static void young_page_ranges(void) {
   GCObject *object = (GCObject *)((char *)born - udatamemoffset(0));
   require(luaMP_page((LuaAllocBlock *)object - 1) == page);
   lua_lock(L);
+  if (extra && !pressure) {
+    /* A third range is still outstanding. The new slot must survive
+     * both this middle range and the final handoff without slack. */
+    luaC_sweepbatch(L, LUA_TRACE_BATCH, 0);
+    require(plan->scanned > before && plan->scanned - start < page->bytes);
+    require(plan->pending.objects.partial == page &&
+            page->state == LUA_PAGE_SWEEPING);
+    require(luaMP_header(dead[1]) & LUA_BLOCK_COLLECTABLE);
+    before = plan->scanned;
+  }
   /* The first range returned more than the allocation between claims.
    * Without any extra sweep allowance, an allocator that owes work must
-   * still advance the second range. Net occupancy limits it to one batch. */
+   * still advance the final range. Net occupancy limits it to one batch. */
   luaM_flushdebt(L);
   LuaGCPacer *p = &G(L)->pacer;
   require(getgcbytes(G(L)) < p->start && getgcbytes(G(L)) > G(L)->GCcyclelive);
@@ -617,9 +631,16 @@ static void young_page_ranges(void) {
   p->hard = MAX_LMEM;
   p->expected = p->work + 2 * LUA_GC_ASSIST_BYTES;
   L->trace_debt = 2 * LUA_GC_ASSIST_BYTES;
-  G(L)->gcstp = 0;
-  luaC_checkGC(L);
-  G(L)->gcstp = GCSTPUSR;
+  if (pressure) {
+    /* A hard deadline should finish the suffix in one claim. */
+    p->hard = 0;
+    luaC_sweepbatch(L, LUA_TRACE_BATCH, 0);
+    p->hard = MAX_LMEM;
+  } else {
+    G(L)->gcstp = 0;
+    luaC_checkGC(L);
+    G(L)->gcstp = GCSTPUSR;
+  }
   require(plan->scanned > before && plan->scanned - start == page->bytes);
   require(!(luaMP_header(dead[1]) & LUA_BLOCK_COLLECTABLE));
   require(page->state == LUA_PAGE_OPEN && getage(object) == G_NEW);
@@ -1529,7 +1550,9 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strcmp(argv[1], "sweep_page_steps") == 0) {
-    young_page_ranges();
+    young_page_ranges(0, 0);
+    young_page_ranges(1, 0);
+    young_page_ranges(1, 1);
     sweep_page_steps();
     return 0;
   }

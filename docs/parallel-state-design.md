@@ -1368,12 +1368,18 @@ the execution check there. Marking and young sweeps retain their usual
 parallelism.
 
 When the collector has observed one active mutator and no local nursery
-scans have spent the cycle's quota, a sole young-sweep worker can divide a
-page with more than three batches of slots into two ranges. Pages eligible
-for whole-page reclamation stay intact. The split falls between packed
-mark words. The page remains pinned until the second range finishes.
-The next worker takes that range before advancing the page cursor. Both
-ranges respect the birth flags of allocations made during sweeping.
+scans have spent the cycle's quota, a sole young-sweep worker can split
+a page with more than three batches of slots. It normally takes half a
+page. For pages larger than six batches it takes a third if the pacer's
+extra sweep allowance is nonzero and fits below the hard heap limit.
+At the hard limit it finishes the page. Pages eligible for whole-page
+reclamation stay intact.
+
+Each split falls between packed mark words. The page stays pinned until
+the last range finishes. The next worker resumes at the first unvisited
+slot before advancing the page cursor. It checks pressure again and can
+finish the remaining slots in one pass if another worker is active.
+Every range respects the birth flags of allocations made during sweeping.
 
 A bounded sweep slice counts the slots it scans, including unused ones.
 The last range also accounts for page metadata and padding, so the total
@@ -1509,11 +1515,15 @@ use the object list, so their block headers already contain untagged
 page addresses. A worker only relinks the blocks on return. The collector holds
 back the detached stacks from the final allocation batch until the
 pooled pages have been swept. This keeps the credit from that batch
-from delaying the remaining page work. A worker with a full batch
-budget takes that list in one operation and counts the stacks as it
-returns them outside the world mutex. A smaller request splits the
-list under the mutex. The collector reuses the space for the pending
-list head when it starts scanning remembered objects.
+from delaying the remaining page work. Under the same conditions that
+allow a young sweep to split pages, a worker that reaches the end of
+the page directory without claiming a page can continue to the pending
+work. It deducts the pages inspected and must have enough budget left
+for a page of stacks. A worker with that much budget takes the list in
+one operation and counts the stacks as it returns them outside the world
+mutex. A smaller request splits the list under the mutex. The collector
+reuses the pending list head's storage when it starts scanning remembered
+objects.
 
 A private allocation cache can lend its owner's gate independently of the
 participant list. Stacks with such a cache, other auxiliary storage or

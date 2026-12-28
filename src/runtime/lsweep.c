@@ -16,26 +16,12 @@
 _Static_assert(LUA_ALLOC_PAGE_MAX / sizeof(LuaAllocBlock) <= UINT16_MAX,
                "sweep slot ranges fit");
 
-/* Divide at a packed mark word. Capacity is immutable while the page
-** is claimed, so either worker can compute the same boundary. */
-static unsigned halfway (const LuaAllocPage *page) {
-  return ((page->capacity + 15) / 16) * 8;
-}
-
 /* The collector visits pages that have held collectable objects. The pool
 ** mutex serializes cursor advancement against return of the backing page. */
-static void takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
+static void findpage (global_State *g, LuaSweepWork *work, unsigned limit) {
   LuaSweepPlan *plan = &g->sweep_plan;
   unsigned pools = luaMP_sweepcount(g);
   unsigned inspected = 0;
-  if (plan->pending.objects.partial != NULL) {
-    work->page = plan->pending.objects.partial;
-    plan->pending.objects.partial = NULL;
-    work->first = halfway(work->page);
-    work->end = work->page->capacity;
-    work->count = 1;
-    return;
-  }
   while (plan->page_pool < pools && inspected < limit) {
     unsigned pool = luaMP_sweeppool(plan->page_pool);
     pthread_mutex_t *mutex = luaMP_sweepmutex(g, pool);
@@ -61,16 +47,48 @@ static void takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
     if (work->page != NULL) break;
   }
   work->count = inspected;
-  if (work->page != NULL) {
-    work->end = work->page->capacity;
-    /* A sole claimant can leave one suffix. Any concurrent claim must
-    ** finish its own page. Keep whole-page returns intact and avoid
-    ** stretching the sweep when local scans are spending their quota. */
-    if (!plan->busy && plan->kind == SWEEP_YOUNG && !work->full_page &&
-        work->end > 3 * LUA_TRACE_BATCH && g->pacer.parallelism == 1 &&
-        !__atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED))
-      work->end = halfway(work->page);
+}
+
+/* Split a large page into thirds only while the whole extra sweep
+** allowance fits below the hard limit. Otherwise use half a page.
+** Round each stride up to a packed mark word (eight slots). The cursor
+** keeps ranges disjoint even if the allowance changes between claims. */
+static unsigned rangeend (global_State *g, unsigned first, unsigned end) {
+  l_mem slack = __atomic_load_n(&g->pacer.sweep_slack, __ATOMIC_RELAXED);
+  l_mem remaining = luaP_debt(g);
+  if (remaining <= 0) return end;
+  unsigned chunk = end > 6 * LUA_TRACE_BATCH && slack && remaining >= slack
+                 ? ((end + 23) / 24) * 8 : ((end + 15) / 16) * 8;
+  return first + chunk < end ? first + chunk : end;
+}
+
+/* Return the budget available for any subsequent claim in this batch.
+** Only a sole claimant can leave a suffix pinned for the next worker. */
+static unsigned takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
+  LuaSweepPlan *plan = &g->sweep_plan;
+  if (plan->pending.objects.partial != NULL) {
+    work->page = plan->pending.objects.partial;
+    plan->pending.objects.partial = NULL;
+    work->first = plan->pending.objects.slot;
+    work->count = 1;
   }
+  else findpage(g, work, limit);
+  if (work->page != NULL) work->end = work->page->capacity;
+  if (plan->kind != SWEEP_YOUNG || plan->busy || g->pacer.parallelism != 1 ||
+      __atomic_load_n(&g->pacer.nursery_scans, __ATOMIC_RELAXED))
+    return limit;
+  if (work->page == NULL) {
+    /* A short directory walk can leave enough of the request to
+    ** return the withheld stack batch. Charge inspected pages first. */
+    if (plan->pending.objects.detached &&
+        limit - work->count >= LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread)) {
+      limit -= work->count;
+      work->count = 0;
+    }
+  }
+  else if (!work->full_page && work->end > 3 * LUA_TRACE_BATCH)
+    work->end = rangeend(g, work->first, work->end);
+  return limit;
 }
 
 int luaC_sweepready (global_State *g) {
@@ -155,7 +173,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
   unsigned region;
   if (!luaC_sweeping(L)) return;
   if (plan->phase == SWEEP_OBJECTS && plan->next == plan->limit) {
-    takepage(g, work, limit);
+    limit = takepage(g, work, limit);
     if (work->count == 0 && plan->page_retry != NULL)
       take(work, &plan->page_retry, limit, 0);
     work->paged = work->count != 0;
@@ -198,7 +216,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
     if (plan->pending.objects.detached != NULL) {
       /* This list came from one bounded claim. Like a page, transfer
       ** it as a unit and count its records during the unlocked scan. */
-      if (limit == LUA_TRACE_BATCH) {
+      if (limit >= LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread)) {
         work->detached = plan->pending.objects.detached;
         plan->pending.objects.detached = NULL;
         work->count = 1;
@@ -242,8 +260,9 @@ static void publish (lua_State *L, LuaSweepWork *work) {
   unsigned region = work->region;
   if (work->page != NULL) {
     lua_assert(plan->pending.objects.partial == NULL &&
-               work->end == halfway(work->page) && !work->first);
+               work->first < work->end && work->end < work->page->capacity);
     plan->pending.objects.partial = work->page;
+    plan->pending.objects.slot = work->end;
   }
   if (work->live != NULL) {
     *work->tail = plan->live[region];
@@ -393,6 +412,8 @@ luaAT_entry(static, lu_mem, sweepbatch,
     frame.batch = 0;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
     luaC_publishretired(L, &frame);
+    /* Only an empty claim with no outstanding work can reach DONE. */
+    lua_assert(G(L)->sweep_plan.phase != SWEEP_DONE);
     publish(L, &work);
     /* Slice bounds follow the memory walked. Keep the allocation pacer's
     ** estimate in object units, independent of page occupancy. Only the
@@ -402,7 +423,6 @@ luaAT_entry(static, lu_mem, sweepbatch,
     __atomic_store_n(cursor, __atomic_load_n(cursor, __ATOMIC_RELAXED) + bytes,
                      __ATOMIC_RELAXED);
     luaP_work(G(L), cast(lu_mem, scanned) * sizeof(GCObject));
-    finish = advance ? finishready(L) : SWEEP_NO_MAINTENANCE;
     luaX_checksync(pthread_mutex_unlock(&world->mutex));
   }
   frame.batch = 0;
