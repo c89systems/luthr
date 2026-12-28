@@ -5,12 +5,10 @@
 
 #define DISPATCH_OFFSET(label) (&&label - &&L_cells)
 static const int32_t disptab[LUA_DISPATCH_COUNT] = {
-#define VM_TARGET(op) [op] = DISPATCH_OFFSET(L_fast_##op),
-#include "lopdispatch.h"
-#undef VM_TARGET
-#define VM_TARGET(op) [NUM_OPCODES + op] = 0,
-#include "lopdispatch.h"
-#undef VM_TARGET
+/* The second family starts at NUM_OPCODES and uses zero for L_cells. */
+#define LUA_OPCODE(name, ...) [OP_##name] = DISPATCH_OFFSET(L_fast_OP_##name),
+#include "loplist.h"
+#undef LUA_OPCODE
 #define VM_PAIR(first,second) \
   [LUA_PAIR_##first##_##second] = DISPATCH_OFFSET(L_fast_LUA_PAIR_##first##_##second),
 #include "loppairs.h"

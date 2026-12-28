@@ -1884,10 +1884,16 @@ l_sinline const int32_t *executeselect (lua_State *L, CallInfo *ci) {
 
 /* The field read replaces the sole result in the same uncaptured register.
 ** The VM checks the callee and options when executing the linked dispatch. */
-static unsigned callfieldprojection (const Proto *p, int pc) {
-  Instruction call = p->code[pc], field = p->code[pc + 1];
-  int reg = GETARG_A(call), key = GETARG_C(field);
+unsigned luaV_callprojection (const Proto *p, int pc) {
+  Instruction call, field;
+  int reg, key;
   const TValue *value;
+  if (pc + 1 >= p->sizecode || p->dispatch[pc + 1].opcode != OP_GETFIELD)
+    return 0;
+  call = p->code[pc];
+  field = p->code[pc + 1];
+  reg = GETARG_A(call);
+  key = GETARG_C(field);
   if (GETARG_B(call) != 3 || GETARG_C(call) != 2 ||
       GETARG_A(field) != reg || GETARG_B(field) != reg ||
       key >= p->sizek) return 0;
@@ -1901,13 +1907,6 @@ static unsigned callfieldprojection (const Proto *p, int pc) {
          memcmp(getshrstr(tsvalue(value)), "func", 4) == 0
            ? LUA_CALL_FUNCTION_FIELD : 0;
 }
-
-#if LUA_PORTABLE_NATIVE_LOOPS || LUA_AARCH64_NATIVE_LOOPS
-int luaV_callprojectsfield (const Proto *p, int pc) {
-  return pc + 1 < p->sizecode && p->dispatch[pc + 1].opcode == OP_GETFIELD &&
-         callfieldprojection(p, pc) != 0;
-}
-#endif
 
 /* Both arithmetic operands and the store must use uncaptured registers.
 ** Keep every instruction independently dispatchable for side entries and
@@ -1934,17 +1933,10 @@ void luaV_linkdispatch (Proto *p) {
   for (pc = 0; pc < p->sizecode; pc++) {
     unsigned op = p->dispatch[pc].opcode;
     lua_assert(op < LUA_DISPATCH_COUNT);
-#if LUA_DATE_PROJECTION
-    if (op == OP_CALL && pc + 1 < p->sizecode &&
-        p->dispatch[pc + 1].opcode == OP_GETFIELD) {
-      unsigned projection = callfieldprojection(p, pc);
+    if (op == OP_CALL) {
+      unsigned projection = luaV_callprojection(p, pc);
       if (projection != 0) op = projection;
     }
-#else
-    if (op == OP_CALL && pc + 1 < p->sizecode &&
-        p->dispatch[pc + 1].opcode == OP_GETFIELD && callfieldprojection(p, pc))
-      op = LUA_CALL_FUNCTION_FIELD;
-#endif
     else if (op == OP_GETFIELD && pc < p->sizecode - 3 && addfieldsite(p, pc))
       op = LUA_ADD_FIELD;
 #if LUA_DATE_PROJECTION

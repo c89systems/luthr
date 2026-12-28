@@ -269,7 +269,7 @@ static int nativecallloopvalid (const Proto *p, int start, int end) {
       case OP_CLOSURE: case OP_SELF:
         break;
       case OP_CALL:
-        if (p->dispatch[pc].opcode != OP_CALL || luaV_callprojectsfield(p, pc))
+        if (p->dispatch[pc].opcode != OP_CALL || luaV_callprojection(p, pc))
           return 0;
         break;
       case OP_ADDK: case OP_SUBK: case OP_MULK:

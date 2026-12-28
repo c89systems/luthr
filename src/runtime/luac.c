@@ -22,7 +22,6 @@
 #include "ldebug.h"
 #include "lobject.h"
 #include "lopcodes.h"
-#include "lopnames.h"
 #include "lstate.h"
 #include "lundump.h"
 
@@ -39,6 +38,12 @@ static char Output[]={ OUTPUT };	/* default output file name */
 static const char* output=Output;	/* actual output file name */
 static const char* progname=PROGNAME;	/* actual program name */
 static TString **tmname;
+
+static const char *const opnames[NUM_OPCODES] = {
+#define LUA_OPCODE(name, ...) [OP_##name] = #name,
+#include "loplist.h"
+#undef LUA_OPCODE
+};
 
 static void fatal(const char* message)
 {
