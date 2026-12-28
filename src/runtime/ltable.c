@@ -12,11 +12,11 @@
 
 /*
 ** Implementation of tables (aka arrays, objects, or hash tables).
-** Tables keep its elements in two parts: an array part and a hash part.
-** Non-negative integer keys are all candidates to be kept in the array
-** part. The actual size of the array is the largest 'n' such that
-** more than half the slots between 1 and n are in use.
-** Hash uses a mix of chained scatter table with Brent's variation.
+** A flat table stores positive integer indices in an array when the
+** estimated space cost favors it (see computesizes). Partitioning keeps
+** the array prefix and distributes other keys across independent lanes.
+** Lanes can also own array blocks and compact integer maps.
+** Ordinary hash nodes use chained scatter with Brent's variation.
 ** A main invariant of these tables is that, if an element is not
 ** in its main position (i.e. the 'original' position that its hash gives
 ** to it), then the colliding element is in its own main position.
@@ -482,7 +482,7 @@ static int rawnext (lua_State *L, Table *t, StkId key) {
   for (; i < asize; i++) {  /* try first array part */
     lu_byte tag = readownedarray(t, cast_uint(i), s2v(key + 1), integers);
     if (!tagisempty(tag)) {  /* a non-empty entry? */
-      setivalue(s2v(key), cast_int(i) + 1);
+      setivalue(s2v(key), cast(lua_Integer, i) + 1);
       return 1;
     }
   }
@@ -1328,6 +1328,12 @@ static void putintword (LuaIntHash *hash, uint64_t word, const TValue *value) {
   if (!luaH_intdirect(hash)) ++hash->used;
 }
 
+static void putintvalue (LuaIntHash *root, lua_Integer key, const TValue *value) {
+  uint64_t word = luaH_intword(key, value);
+  if (word == 0) word = LUA_IHASH_WIDE | cast(uint32_t, key);
+  putintword(luaH_intleaf(root, key), word, value);
+}
+
 l_sinline int fullinthash (const LuaIntHash *hash) {
   return !luaH_intdirect(hash) &&
     __atomic_load_n(&hash->used, __ATOMIC_RELAXED) >= hash->size - hash->size / 4;
@@ -1355,9 +1361,13 @@ l_sinline unsigned intleafcapacity (unsigned hint) {
 
 /* Plan with scalar placeholders. Allocation can run an emergency collection
 ** that clears weak values from the source before the new image is installed. */
-static int prepareintleaf (lua_State *L, LuaIntHash *root, lua_Unsigned layout,
+static int prepareintleaf (lua_State *L, LuaHashDirectory *dir,
                             lua_Integer key, const TValue *value) {
-  LuaIntHash *page;
+  lua_Unsigned layout = dir->intbase;
+  LuaIntHash *root, *page;
+  if (!luaH_intkey(layout, key)) return 1;
+  root = dir->integers[intkeypart(dir, key) - 1];
+  lua_assert(root->size != 0);
   unsigned bucket = luaH_intdirbucket(root, key, &page);
   uint64_t encoded = luaH_intword(key, value);
   unsigned format = root->flags & LUA_INT_RANGE ? LUA_INT_RANGE : LUA_INT_PAGE;
@@ -1580,68 +1590,56 @@ static int initpartition (LuaHashPart *part, unsigned reserve,
   return pthread_cond_init(&part->changed, NULL) == 0;
 }
 
-/* The registry starts partitioned. Other shared hashes switch once large
-** enough to amortize the directory. Prepare every lane before publication. */
-static void partitionhash (lua_State *L, Table *table, const TValue *extra,
-                           const TValue *extra_value, unsigned reserve) {
-  unsigned counts[LUA_HASH_PARTS] = {0};
-  LuaIntPartitionPlan integers[LUA_HASH_PARTS] = {{0}};
+typedef struct PartitionPlan {
+  unsigned counts[LUA_HASH_PARTS];
+  LuaIntPartitionPlan integers[LUA_HASH_PARTS];
+  const LuaIntHash *empty;  /* NULL when all keys use ordinary storage */
+  lua_Unsigned layout;
+  unsigned directoryslots;
+} PartitionPlan;
+
+/* Count the pending insertion exactly like a live node. In particular,
+** the old keys alone can select pages for a mixed table. */
+static void planpartition (lua_State *L, PartitionPlan *plan, Node *source,
+                           const TValue *extra, const TValue *extra_value,
+                           unsigned arraybound) {
   LuaIntPageSample sample = {0}, ranges = {0};
-  Node *source = table->node;
-  unsigned oldsize = table->asize;
   unsigned i, size = luaH_nodesize(source);
-  Value *oldarray = NULL, *stripe = NULL;
-  int stripesmall = extra != NULL && oldsize != 0 && oldsize < LUA_ARRAY_STRIPE &&
-    packarraygrowth(table, LUA_ARRAY_STRIPE, extra, extra_value);
-  unsigned arraybound = reserve != 0 ? reserve : stripesmall ? LUA_ARRAY_STRIPE : 0;
-  int indexed = 0;
   lua_Unsigned intbase = extra != NULL && ttisinteger(extra) &&
     luaH_intcandidate(ivalue(extra)) ? luaH_intbase(ivalue(extra)) : 0;
   int widekeys = l_castU2S(intbase) > cast(lua_Integer, UINT_MAX);
   unsigned residue = widekeys ? cast_uint(ivalue(extra)) : 0;
   unsigned varying = 0, stridehint = 0;
-  unsigned paged, ranged, directoryslots = 0;
-  const LuaIntHash *empty;
-  LuaHashDirectory *directory;
-  LuaTableRetirement *retirement;
-  size_t directorybytes = hashdirbytes(extra == NULL);
-  if (extra != NULL) {
-    unsigned part = hashpart(NULL, extra);
-    if (ttisinteger(extra) && luaH_intkey(intbase, ivalue(extra))) {
-      planintkey(&integers[part], ivalue(extra), extra_value);
-      sampleintpage(&sample, luaH_intpagebase(ivalue(extra)));
-      if (widekeys) sampleintpage(&ranges, luaH_intrangebase(ivalue(extra)));
-      indexed = 1;
+  int paged, ranged;
+  for (i = 0; i <= size; ++i) {
+    TValue stored;
+    const TValue *key = extra, *value = extra_value;
+    unsigned part;
+    if (i < size) {
+      Node *node = source + i;
+      if (isempty(gval(node))) continue;
+      getnodekey(L, &stored, node);
+      key = &stored;
+      value = gval(node);
     }
-    else if (!ttisinteger(extra) ||
-             l_castS2U(ivalue(extra)) - 1u >= arraybound)
-      counts[part]++;
-  }
-  for (i = 0; i < size; ++i) {
-    Node *node = source + i;
-    if (!isempty(gval(node))) {
-      TValue key;
-      unsigned part;
-      getnodekey(L, &key, node);
-      if (ttisinteger(&key) &&
-          l_castS2U(ivalue(&key)) - 1u < arraybound) continue;
-      part = hashpart(NULL, &key);
-      if (extra != NULL && ttisinteger(&key) && luaH_intkey(intbase, ivalue(&key))) {
-        planintkey(&integers[part], ivalue(&key), gval(node));
-        sampleintpage(&sample, luaH_intpagebase(ivalue(&key)));
-        if (widekeys) {
-          sampleintpage(&ranges, luaH_intrangebase(ivalue(&key)));
-          varying |= residue ^ cast_uint(ivalue(&key));
-        }
-        indexed = 1;
-        continue;
+    else if (extra == NULL) break;
+    if (ttisinteger(key) && l_castS2U(ivalue(key)) - 1u < arraybound) continue;
+    part = hashpart(NULL, key);
+    if (extra != NULL && ttisinteger(key) && luaH_intkey(intbase, ivalue(key))) {
+      lua_Integer k = ivalue(key);
+      planintkey(&plan->integers[part], k, value);
+      sampleintpage(&sample, luaH_intpagebase(k));
+      if (widekeys) {
+        sampleintpage(&ranges, luaH_intrangebase(k));
+        varying |= residue ^ cast_uint(k);
       }
-      counts[part]++;
     }
+    else ++plan->counts[part];
   }
   paged = intpagesdense(&sample);
   ranged = !paged && intpagesdense(&ranges);
-  empty = paged ? &emptyintpages : ranged ? &emptyintranges : &emptyints;
+  if (sample.keys != 0)
+    plan->empty = paged ? &emptyintpages : ranged ? &emptyintranges : &emptyints;
   if (ranged) {
     /* Concurrent writers can spread the initial sample across many ranges.
     ** Allow up to 16 slots per sampled key for small direct leaves (2 KiB
@@ -1657,18 +1655,97 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
             ((residue & (twoto(shift) - 1)) << LUA_INT_HINT_RESIDUE_SHIFT);
       }
     }
-    memset(integers, 0, sizeof(integers));
+    memset(plan->integers, 0, sizeof(plan->integers));
     for (i = 0; i < ranges.groups; ++i)
-      ++integers[rangepart(l_castU2S(ranges.bases[i]))].count;
+      ++plan->integers[rangepart(l_castU2S(ranges.bases[i]))].count;
   }
   if (paged || ranged) {
     unsigned groups = paged ? sample.groups : ranges.groups;
-    directoryslots = twoto(luaO_ceillog2(2 * groups));
-    if (directoryslots < 8) directoryslots = 8;
+    plan->directoryslots = twoto(luaO_ceillog2(2 * groups));
+    if (plan->directoryslots < 8) plan->directoryslots = 8;
   }
-  lua_assert(counts[0] == 0);
+  lua_assert(plan->counts[0] == 0);
   for (i = 1; i < LUA_HASH_PARTS; ++i)
-    if (counts[i] > MAXHSIZE) luaG_runerror(L, "table overflow");
+    if (plan->counts[i] > MAXHSIZE) luaG_runerror(L, "table overflow");
+  plan->layout = intbase | stridehint | (ranged ? LUA_INTBASE_RANGE : 0);
+}
+
+static int allocatepartition (lua_State *L, Table *table, LuaHashDirectory *dir,
+                              const PartitionPlan *plan, unsigned i,
+                              unsigned reserve, int references) {
+  unsigned count = plan->counts[i];
+  LuaHashPart *part = luaH_part(dir, i);
+  LuaIntHash *intpart = cast(LuaIntHash *, plan->empty);
+  int log = count != 0 ? luaO_ceillog2(count) : -1;
+  char *storage = log >= 0 ? luaM_realloc_(L, NULL, 0, nodebytes(log)) : NULL;
+  if (log >= 0 && storage == NULL) return 0;
+  part->nodes = initnodes(storage, log, LUA_HASH_PARTITIONED);
+  if (plan->integers[i].count != 0) {
+    const LuaIntPartitionPlan *keys = &plan->integers[i];
+    unsigned slots = plan->directoryslots != 0 ? plan->directoryslots :
+      twoto(luaO_ceillog2(2 * keys->count));
+    unsigned flags = plan->directoryslots != 0 ? plan->empty->flags : keys->wide;
+    intpart = newinthash(L, slots, flags);
+    if (intpart == NULL) {
+      freehash(L, table, part->nodes, 0);
+      return 0;
+    }
+    intpart->base = plan->layout & ~cast(lua_Unsigned, UINT32_MAX);
+    /* Within one signed half of the window, distinct keys in this
+    ** partition have distinct quotients of the folded key. */
+    if (plan->directoryslots == 0 && keys->count >= 4 && keys->halves != 3 &&
+        keys->last - keys->first < 2 * keys->count)
+      intpart->first = keys->first;
+  }
+  if (!references) dir->integers[i - 1] = intpart;
+  if (initpartition(part, reserve / LUA_ARRAY_SHARDS, references,
+                    references && i == 1 ? LUA_RIDX_LAST : 0)) return 1;
+  freehash(L, table, part->nodes, 0);
+  freeinthash(L, intpart, 0);
+  return 0;
+}
+
+static int prepareintpages (lua_State *L, LuaHashDirectory *dir, Node *source,
+                            const TValue *extra, const TValue *extra_value) {
+  unsigned i, size = luaH_nodesize(source);
+  for (i = 0; i < size; ++i) {
+    Node *node = source + i;
+    if (keyisinteger(node) && !isempty(gval(node)) &&
+        !prepareintleaf(L, dir, keyival(node), gval(node))) return 0;
+  }
+  if (ttisinteger(extra) &&
+      !prepareintleaf(L, dir, ivalue(extra), extra_value)) return 0;
+  /* Discard the sizing placeholders before copying the surviving keys. */
+  for (i = 1; i < LUA_HASH_PARTS; ++i) {
+    LuaIntHash *root = dir->integers[i - 1];
+    unsigned j;
+    for (j = 0; j < root->size; ++j) {
+      LuaIntHash *page = luaH_intpageat(root, j);
+      if (page != NULL) {
+        memset(page->slots, 0, page->size * sizeof(uint64_t));
+        page->used = 0;
+      }
+    }
+  }
+  return 1;
+}
+
+/* The registry starts partitioned. Other shared hashes switch once large
+** enough to amortize the directory. Prepare every lane before publication. */
+static void partitionhash (lua_State *L, Table *table, const TValue *extra,
+                           const TValue *extra_value, unsigned reserve) {
+  PartitionPlan plan = {0};
+  Node *source = table->node;
+  unsigned oldsize = table->asize;
+  unsigned i, size = luaH_nodesize(source);
+  Value *oldarray = NULL, *stripe = NULL;
+  int stripesmall = extra != NULL && oldsize != 0 && oldsize < LUA_ARRAY_STRIPE &&
+    packarraygrowth(table, LUA_ARRAY_STRIPE, extra, extra_value);
+  unsigned arraybound = reserve != 0 ? reserve : stripesmall ? LUA_ARRAY_STRIPE : 0;
+  LuaHashDirectory *directory;
+  LuaTableRetirement *retirement;
+  size_t directorybytes = hashdirbytes(extra == NULL);
+  planpartition(L, &plan, source, extra, extra_value, arraybound);
   retirement = luaM_new(L, LuaTableRetirement);
   directory = luaM_realloc_(L, NULL, 0, directorybytes);
   if (directory == NULL) {
@@ -1676,45 +1753,16 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
     luaM_error(L);
   }
   if (extra == NULL) *mainhint(directory) = (ReferenceSlot){0};
-  directory->intbase = intbase | stridehint | (ranged ? LUA_INTBASE_RANGE : 0);
-  for (i = 1; i < LUA_HASH_PARTS; ++i) {
-    unsigned count = counts[i];
-    LuaHashPart *part = luaH_part(directory, i);
-    LuaIntHash *intpart = indexed ? cast(LuaIntHash *, empty) : NULL;
-    int log = count != 0 ? luaO_ceillog2(count) : -1;
-    char *storage = log >= 0 ? luaM_realloc_(L, NULL, 0, nodebytes(log)) : NULL;
-    if (log >= 0 && storage == NULL) break;
-    part->nodes = initnodes(storage, log, 1);
-    if (integers[i].count != 0) {
-      const LuaIntPartitionPlan *plan = &integers[i];
-      unsigned slots = directoryslots != 0 ? directoryslots :
-        twoto(luaO_ceillog2(2 * plan->count));
-      intpart = newinthash(L, slots, directoryslots != 0 ? empty->flags : plan->wide);
-      if (intpart == NULL) {
-        freehash(L, table, part->nodes, 0);
-        break;
-      }
-      intpart->base = intbase;
-      /* Within one signed half of the window, distinct keys in this
-      ** partition have distinct quotients of the folded key. */
-      if (directoryslots == 0 && plan->count >= 4 && plan->halves != 3 &&
-          plan->last - plan->first < 2 * plan->count)
-        intpart->first = plan->first;
-    }
-    if (extra != NULL) directory->integers[i - 1] = intpart;
-    if (!initpartition(part, reserve / LUA_ARRAY_SHARDS, extra == NULL,
-                       extra == NULL && i == 1 ? LUA_RIDX_LAST : 0)) {
-      freehash(L, table, part->nodes, 0);
-      if (intpart != NULL && intpart->size != 0)
-        luaM_freemem(L, intpart, intbytes(intpart));
-      break;
-    }
-  }
-  /* An even layout must never expose a partly filled stripe. Allocate it
-  ** before changing the prefix or any old hash slot. */
-  if (i == LUA_HASH_PARTS && stripesmall)
+  directory->intbase = plan.layout;
+  for (i = 1; i < LUA_HASH_PARTS; ++i)
+    if (!allocatepartition(L, table, directory, &plan, i, reserve, extra == NULL))
+      goto failed;
+  /* Finish every allocation before changing the prefix or any old hash slot. */
+  if (stripesmall) {
     stripe = resizearray(L, table, oldsize, LUA_ARRAY_STRIPE, 1);
-  if (i == LUA_HASH_PARTS && reserve != 0 && (!stripesmall || stripe != NULL)) {
+    if (stripe == NULL) goto failed;
+  }
+  if (reserve != 0) {
     unsigned j, prefix = stripesmall ? LUA_ARRAY_STRIPE : oldsize;
     for (j = 0; j < size; ++j) {
       Node *node = source + j;
@@ -1727,46 +1775,9 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
         !reservearraykey(L, directory, ivalue(extra), table->metatable != NULL))
       goto failed;
   }
-  if (i == LUA_HASH_PARTS && directoryslots != 0 && (!stripesmall || stripe != NULL)) {
-    unsigned j;
-    for (j = 0; j < size; ++j) {
-      Node *node = source + j;
-      if (keyisinteger(node) && !isempty(gval(node)) &&
-          luaH_intkey(intbase, keyival(node)) &&
-          !prepareintleaf(L, directory->integers[intkeypart(directory, keyival(node)) - 1],
-                          directory->intbase, keyival(node), gval(node))) break;
-    }
-    if (j != size ||
-        !prepareintleaf(L, directory->integers[intkeypart(directory, ivalue(extra)) - 1],
-                        directory->intbase, ivalue(extra), extra_value)) goto failed;
-    for (j = 1; j < LUA_HASH_PARTS; ++j) {
-      LuaIntHash *root = directory->integers[j - 1];
-      unsigned k;
-      for (k = 0; k < root->size; ++k) {
-        LuaIntHash *page = luaH_intpageat(root, k);
-        if (page != NULL) {
-          memset(page->slots, 0, page->size * sizeof(uint64_t));
-          page->used = 0;
-        }
-      }
-    }
-  }
-  if (i != LUA_HASH_PARTS || (stripesmall && stripe == NULL)) {
- failed:
-    if (stripe != NULL)
-      luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, luaH_arraybytes(LUA_ARRAY_STRIPE));
-    destroyparts(directory, i - 1);
-    while (i > 1) {
-      LuaHashPart *part = luaH_part(directory, --i);
-      LuaIntHash *ints = extra != NULL ? directory->integers[i - 1] : NULL;
-      freehash(L, table, part->nodes, 0);
-      freeinthash(L, ints, 0);
-      discardarrayreserve(L, part->array);
-    }
-    luaM_freemem(L, directory, directorybytes);
-    luaM_free(L, retirement);
-    luaM_error(L);
-  }
+  if (plan.directoryslots != 0 &&
+      !prepareintpages(L, directory, source, extra, extra_value)) goto failed;
+
   luaC_traceview(L, table);
   if (stripe != NULL) {
     oldarray = luaH_array(table);
@@ -1797,12 +1808,8 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
           arrayval(block, index)->i = ivalue(gval(node));
           continue;
         }
-        if (indexed && luaH_intkey(intbase, ivalue(&key))) {
-          uint64_t word = luaH_intword(ivalue(&key), gval(node));
-          LuaIntHash *leaf = luaH_intleaf(directory->integers[partition - 1],
-                                          ivalue(&key));
-          putintword(leaf, word != 0 ? word : LUA_IHASH_WIDE |
-                     cast(uint32_t, ivalue(&key)), gval(node));
+        if (plan.empty != NULL && luaH_intkey(plan.layout, ivalue(&key))) {
+          putintvalue(directory->integers[partition - 1], ivalue(&key), gval(node));
           continue;
         }
         notehashindex(part, partarrayindex(keyival(node)));
@@ -1834,6 +1841,22 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
   if (retirement->array != NULL || retirement->nodes != NULL)
     luaHS_publish(L, retirement, 0);
   else luaM_free(L, retirement);
+  return;
+
+ failed:
+  if (stripe != NULL)
+    luaM_freemem(L, stripe - LUA_ARRAY_STRIPE, luaH_arraybytes(LUA_ARRAY_STRIPE));
+  destroyparts(directory, i - 1);
+  while (i > 1) {
+    LuaHashPart *part = luaH_part(directory, --i);
+    LuaIntHash *ints = extra != NULL ? directory->integers[i - 1] : NULL;
+    freehash(L, table, part->nodes, 0);
+    freeinthash(L, ints, 0);
+    discardarrayreserve(L, part->array);
+  }
+  luaM_freemem(L, directory, directorybytes);
+  luaM_free(L, retirement);
+  luaM_error(L);
 }
 
 void luaH_initrefs (lua_State *L, Table *registry) {
@@ -2900,10 +2923,7 @@ static void newcheckedkey (Table *t, const TValue *key, TValue *value) {
         luaH_intkey(directory->intbase, ivalue(key))) {
       LuaIntHash *integers = luaH_partintegers(t, hashpart(directory, key));
       if (integers != NULL) {
-        uint64_t word = luaH_intword(ivalue(key), value);
-        LuaIntHash *leaf = luaH_intleaf(integers, ivalue(key));
-        putintword(leaf, word != 0 ? word : LUA_IHASH_WIDE |
-                   cast(uint32_t, ivalue(key)), value);
+        putintvalue(integers, ivalue(key), value);
         return;
       }
     }
@@ -3651,7 +3671,8 @@ static void preparegrowth (lua_State *L, LuaHashPart *part,
     storage = luaM_realloc_(L, NULL, 0, nodebytes(size.log));
     if (storage == NULL) goto failed;
   }
-  growth->nodes = size.log == LUA_PART_KEEP_HASH ? NULL : initnodes(storage, size.log, 1);
+  growth->nodes = size.log == LUA_PART_KEEP_HASH ? NULL :
+    initnodes(storage, size.log, LUA_HASH_PARTITIONED);
   if (size.integers != 0) {
     growth->integers = newinthash(L, size.integers, size.intflags);
     if (growth->integers == NULL) goto failed;

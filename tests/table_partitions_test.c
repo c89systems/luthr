@@ -126,11 +126,50 @@ static void check(lua_State *L, lua_Integer key, lua_Integer number) {
   lua_pop(L, 1);
 }
 
+/* Keep the coroutine rooted on L until the caller resets its stack. */
+static lua_State *share_table(lua_State *L, int index) {
+  lua_State *peer = lua_newthread(L);
+  lua_pushvalue(L, index);
+  lua_xmove(L, peer, 1);
+  return peer;
+}
+
 static void check_sparse_value(lua_State *L) {
   require(lua_rawgeti(L, 1, probe.sparse_key) == LUA_TTABLE);
   require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == 8002);
   lua_pop(L, 2);
+}
+
+/* The old negative keys qualify for pages even when the insertion that
+   exhausts the flat hash belongs to a different storage class. */
+static void check_mixed_partition(lua_State *L, int array_key) {
+  lua_State *reader;
+  const Table *table;
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 256);
+  table = lua_topointer(L, 1);
+  reader = share_table(L, 1);
+  for (int i = 1; i <= 256; ++i)
+    put(L, array_key && i > 128 ? 4096 + i : -i, i);
+  require(luaH_hashparts(table) == 1);
+  if (array_key)
+    put(L, 4096 + 257, 257);
+  else {
+    lua_pushinteger(L, 257);
+    lua_setfield(L, 1, "label");
+  }
+  require(luaH_hashparts(table) == LUA_HASH_PARTS);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (int i = 1; i <= 256; ++i)
+    check(reader, array_key && i > 128 ? 4096 + i : -i, i);
+  if (array_key)
+    check(reader, 4096 + 257, 257);
+  else {
+    require(lua_getfield(reader, 1, "label") == LUA_TNUMBER);
+    require(lua_tointeger(reader, -1) == 257);
+    lua_pop(reader, 1);
+  }
 }
 
 static void check_prefilled_hash(lua_State *L, lua_Integer step) {
@@ -156,9 +195,7 @@ static void check_prefilled_hash(lua_State *L, lua_Integer step) {
   require(count == 4096);
   put(L, INT32_MIN, 12);
   put(L, 0, 89);
-  reader = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, reader, 1);
+  reader = share_table(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
   for (lua_Integer i = 1; i <= 4096; ++i)
     check(reader, -i * step, i + 1);
@@ -321,9 +358,7 @@ static void check_dense_allocation_failure(lua_State *L) {
   lua_settop(L, 0);
   lua_createtable(L, 0, 256);
   table = (Table *)lua_topointer(L, 1);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.second, 1);
-  lua_pop(probe.second, 1);
+  lua_State *peer = share_table(L, 1);
   /* Give partition one a full hash while leaving its array empty. */
   for (unsigned i = 0; i <= 256; ++i) {
     while (partition(sparse) == 1)
@@ -357,22 +392,19 @@ static void check_dense_allocation_failure(lua_State *L) {
     require(luaH_arrayslots(table) == 1);
     check(L, 1, 42);
     check(L, hash_key, 31);
-    lua_pushvalue(L, 1);
-    lua_xmove(L, probe.second, 1);
+    lua_gc(L, LUA_GCCOLLECT);
     lua_lock(L);
     array = luaH_partarray(table, 1);
     element = luaH_claimwriter(L, table, arrayval(array->blocks[0], 0),
                                table->sequence);
     require(element != NULL);
-    require(pthread_create(&writer, NULL, append_dense_slot, probe.second) ==
-            0);
+    require(pthread_create(&writer, NULL, append_dense_slot, peer) == 0);
     require(pthread_join(writer, NULL) == 0);
     grown = luaH_partarray(table, 1);
     require(grown != array && grown->size == 4 && array->size == 1);
     require(grown->blocks[0] == array->blocks[0]);
     luaH_releasewriter(L, table, element);
     lua_unlock(L);
-    lua_pop(probe.second, 1);
     check(L, 3, 43);
   }
   /* A constructor hook can make SETLIST target this published receiver. */
@@ -464,9 +496,7 @@ static void check_initial_array_block(lua_State *L, int shared) {
   lua_settop(L, 0);
   lua_newtable(L);
   if (shared) {
-    reader = lua_newthread(L);
-    lua_pushvalue(L, 1);
-    lua_xmove(L, reader, 1);
+    reader = share_table(L, 1);
   }
   lua_gc(L, LUA_GCSTOP);
   require(lua_rawlen(reader, 1) == 0);
@@ -499,9 +529,7 @@ static void check_reserved_array_blocks(lua_State *L) {
   const lua_Integer first = 8193, missing = 24577, redirected = 28673;
   lua_settop(L, 0);
   lua_createtable(L, 8, 0);
-  lua_State *writer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, writer, 1);
+  lua_State *writer = share_table(L, 1);
   for (int i = 1; i <= 8; ++i)
     put(writer, i, i);
   for (int i = 0; i < 64; ++i)
@@ -597,9 +625,6 @@ static void resume_array_writer(pthread_t thread) {
 static void check_shared_dense_growth(lua_State *L) {
   const int first = LUA_ARRAY_BLOCK + 1, second = 2 * LUA_ARRAY_BLOCK + 1;
   const int third = 3 * LUA_ARRAY_BLOCK + 1, fourth = 4 * LUA_ARRAY_BLOCK + 1;
-  lua_State *saved_first = probe.first;
-  Table *saved_table = probe.table;
-  LuaHashPart *saved_part = probe.first_part;
   LuaHashDirectory *directory;
   Table *table;
   Value *prefix, *old;
@@ -609,9 +634,7 @@ static void check_shared_dense_growth(lua_State *L) {
   lua_settop(L, 0);
   lua_newtable(L);
   table = (Table *)lua_topointer(L, 1);
-  writer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, writer, 1);
+  writer = share_table(L, 1);
   for (int i = 1; i <= 8; ++i)
     put(L, i, i);
   lua_gc(L, LUA_GCSTOP);
@@ -657,9 +680,9 @@ static void check_shared_dense_growth(lua_State *L) {
   put(L, fourth, fourth);
   check(L, fourth, fourth);
   resume_array_writer(thread);
-  probe.first_part = saved_part;
-  probe.table = saved_table;
-  probe.first = saved_first;
+  probe.first_part = NULL;
+  probe.table = NULL;
+  probe.first = NULL;
   lua_gc(L, LUA_GCRESTART);
   check(L, third, third);
   for (int i = 9; i < fourth; ++i)
@@ -690,9 +713,7 @@ static void check_integer_blocks(lua_State *L) {
   pthread_t writer;
   lua_settop(L, 0);
   lua_createtable(L, 0, 256);
-  race.observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, race.observer, 1);
+  race.observer = share_table(L, 1);
   lua_pop(race.observer, 1);
   for (int i = 1; i <= 257; ++i)
     put(L, -i, i);
@@ -758,9 +779,7 @@ static void check_integer_block_presence(lua_State *L) {
   pthread_t writer;
   lua_settop(L, 0);
   lua_createtable(L, 0, 256);
-  race.observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, race.observer, 1);
+  race.observer = share_table(L, 1);
   for (int i = 1; i <= 257; ++i)
     put(L, -i, i);
   for (unsigned i = 1; i <= 512; ++i)
@@ -826,9 +845,7 @@ static void check_integer_image_growth(lua_State *L, int moves_table_value) {
   table = (Table *)lua_topointer(L, 1);
   for (int i = 1; i <= 20; ++i)
     put(L, i, i);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   require(!luaH_integerarray(table));
   for (int i = 21; i <= 45; ++i)
     put(L, i, i);
@@ -880,9 +897,7 @@ static void check_sparse_array_blocks(lua_State *L) {
   lua_settop(L, 0);
   lua_createtable(L, 0, 256);
   table = (Table *)lua_topointer(L, 1);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   for (int i = 1; i <= 257; ++i)
     put(L, -i, i);
   for (unsigned i = 1; i < LUA_PART_GROW_RUN; ++i)
@@ -952,9 +967,7 @@ static void check_sparse_block_mixed(lua_State *L, int large_hash) {
   lua_settop(L, 0);
   lua_createtable(L, 0, 256);
   table = (Table *)lua_topointer(L, 1);
-  reader = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, reader, 1);
+  reader = share_table(L, 1);
   for (int i = 1; i <= 257; ++i)
     put(L, -i, i);
   if (large_hash) {
@@ -998,9 +1011,7 @@ static void check_stable_array_prefix(lua_State *L) {
   table = (Table *)lua_topointer(L, 1);
   for (int i = 1; i <= prefix; ++i)
     put(L, i, i);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   require(luaH_integerarray(table));
   original = luaH_readarray(table);
   reject(L, prefix + 1, 1);
@@ -1031,9 +1042,7 @@ static void check_striped_prefix(lua_State *L) {
   for (int i = 1; i <= 8; ++i)
     put(L, i, i);
   put(L, 32, 32);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   for (int i = 1; i < 256; ++i)
     put(L, -i, i);
   require(luaH_hashdir(table->node) == NULL && table->asize == 8);
@@ -1066,9 +1075,7 @@ static void check_shared_hash_run(lua_State *L) {
   lua_settop(L, 0);
   lua_newtable(L);
   table = (Table *)lua_topointer(L, 1);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   for (int i = 1; i <= 512; ++i)
     put(L, start + i * 512, i);
   require(luaH_hashdir(table->node) == NULL);
@@ -1099,9 +1106,7 @@ static void check_integer_prefix(lua_State *L) {
     if (i != 64)
       put(L, i, i);
   race.table = (Table *)lua_topointer(L, 1);
-  race.observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, race.observer, 1);
+  race.observer = share_table(L, 1);
   require(race.table->sequence & LUA_TABLE_INTEGER_ARRAY);
   lua_pushvalue(L, 1);
   lua_setglobal(L, "integer_prefix");
@@ -1197,9 +1202,7 @@ static void check_integer_growth(lua_State *L) {
   table = (Table *)lua_topointer(L, 1);
   for (int i = 1; i <= 300; ++i)
     put(L, i, i);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   require(luaH_integerarray(table) && lua_rawlen(L, 1) == 300);
   old = luaH_array(table);
   lua_pushcfunction(L, reject_integer_resize);
@@ -1225,9 +1228,7 @@ static void check_integer_growth(lua_State *L) {
   for (int i = 1; i <= prefix; ++i)
     put(L, i, i);
   table = (Table *)lua_topointer(L, 1);
-  observer = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, observer, 1);
+  observer = share_table(L, 1);
   require(luaH_integerarray(table));
   old = luaH_readarray(table);
   probe.denied_key = prefix + 1;
@@ -1339,9 +1340,7 @@ static void check_sparse_integer_ranges(lua_State *L) {
   enum { count = 1024, ranges = sizeof(starts) / sizeof(starts[0]) };
   lua_newtable(L);
   int index = lua_gettop(L);
-  lua_State *writer = lua_newthread(L);
-  lua_pushvalue(L, index);
-  lua_xmove(L, writer, 1);
+  lua_State *writer = share_table(L, index);
   for (int i = 0; i < 256; ++i)
     put(writer, starts[0] + i, i);
   reject_at(L, index, starts[0] + 256, 5);
@@ -1450,9 +1449,7 @@ static void check_isolated_integer_ranges(lua_State *L) {
   const int count = 4096;
   lua_newtable(L);
   int index = lua_gettop(L);
-  lua_State *writer = lua_newthread(L);
-  lua_pushvalue(L, index);
-  lua_xmove(L, writer, 1);
+  lua_State *writer = share_table(L, index);
   lua_newtable(writer);
   lua_pushinteger(writer, 42);
   lua_setfield(writer, -2, "proof");
@@ -1520,9 +1517,7 @@ static void check_registry_wakes(lua_State *L) {
   probe.table = (Table *)lua_topointer(L, 1);
   probe.first = lua_newthread(L);
   probe.same = lua_newthread(L);
-  probe.layout = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.layout, 1);
+  probe.layout = share_table(L, 1);
   lua_newtable(probe.first);
   probe.first_ref = luaL_ref(probe.first, LUA_REGISTRYINDEX);
   lua_newtable(probe.first);
@@ -1593,18 +1588,10 @@ int main(int argc, char **argv) {
   }
   lua_createtable(L, 0, 256);
   probe.table = (Table *)lua_topointer(L, 1);
-  probe.first = lua_newthread(L);
-  probe.second = lua_newthread(L);
-  probe.same = lua_newthread(L);
-  probe.layout = lua_newthread(L);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.first, 1);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.second, 1);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.same, 1);
-  lua_pushvalue(L, 1);
-  lua_xmove(L, probe.layout, 1);
+  probe.first = share_table(L, 1);
+  probe.second = share_table(L, 1);
+  probe.same = share_table(L, 1);
+  probe.layout = share_table(L, 1);
   for (key = 1; key <= 256; ++key)
     if (-key != peer)
       put(L, -key, key);
@@ -1819,6 +1806,8 @@ int main(int argc, char **argv) {
   check_sparse_integer_ranges(L);
   check_interleaved_ranges(L);
   check_isolated_integer_ranges(L);
+  probe.first = probe.second = probe.same = probe.layout = NULL;
+  probe.table = NULL;
   check_dense_allocation_failure(L);
   check_initial_array_block(L, 0);
   check_initial_array_block(L, 1);
@@ -1836,6 +1825,8 @@ int main(int argc, char **argv) {
   check_shared_hash_run(L);
   check_integer_prefix(L);
   check_integer_growth(L);
+  check_mixed_partition(L, 0);
+  check_mixed_partition(L, 1);
   check_prefilled_hash(L, 1);
   check_prefilled_hash(L, 65537);
 done:
