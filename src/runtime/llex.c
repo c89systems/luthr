@@ -137,16 +137,15 @@ l_noret luaX_syntaxerror (LexState *ls, const char *msg) {
 ** somewhere. It also internalizes long strings, ensuring there is only
 ** one copy of each unique string.
 */
-static TString *anchorstr (LexState *ls, TString *ts) {
-  lua_State *L = ls->L;
+static TString *anchorstr (lua_State *L, Table *h, TString *ts) {
   TValue oldts;
-  int tag = luaH_getstr(L, ls->h, ts, &oldts);
+  int tag = luaH_getstr(L, h, ts, &oldts);
   if (!tagisempty(tag))  /* string already present? */
     return tsvalue(&oldts);  /* use stored value */
   else {  /* create a new entry */
     TValue *stv = s2v(L->top.p++);  /* reserve stack space for string */
     setsvalue(L, stv, ts);  /* push (anchor) the string on the stack */
-    luaH_set(L, ls->h, stv, stv);  /* t[string] = string */
+    luaH_set(L, h, stv, stv);  /* t[string] = string */
     /* table is not a metatable, so it does not need to invalidate cache */
     luaC_checkGC(L);
     L->top.p--;  /* remove string from stack */
@@ -161,7 +160,6 @@ static void opentokentable (LexState *ls) {
   unsigned i;
   Table *h = luaH_new(L, 0, ls->short_count + 1);
   sethvalue(L, &ls->token_table->value, h);
-  ls->h = h;
   for (i = 0; i < ls->short_count; i++) {
     TValue *token = &ls->short_tokens[i].value;
     luaH_set(L, h, token, token);
@@ -175,7 +173,8 @@ static void opentokentable (LexState *ls) {
 TString *luaX_newstring (LexState *ls, const char *str, size_t l) {
   lua_State *L = ls->L;
   TString *ts;
-  if (ls->h == NULL && l <= LUAI_MAXSHORTLEN) {
+  TValue *table = &ls->token_table->value;
+  if (ttisnil(table) && l <= LUAI_MAXSHORTLEN) {
     unsigned i;
     for (i = 0; i < ls->short_count; i++) {
       ts = tsvalue(&ls->short_tokens[i].value);
@@ -192,9 +191,9 @@ TString *luaX_newstring (LexState *ls, const char *str, size_t l) {
       return ts;
     }
   }
-  if (ls->h == NULL) opentokentable(ls);
+  if (ttisnil(table)) opentokentable(ls);
   ts = luaS_newlstr(L, str, l);
-  return isreserved(ts) ? ts : anchorstr(ls, ts);
+  return isreserved(ts) ? ts : anchorstr(L, hvalue(table), ts);
 }
 
 
@@ -214,7 +213,13 @@ static void inclinenumber (LexState *ls) {
 
 
 void luaX_setinput (lua_State *L, LexState *ls, ZIO *z, TString *source,
-                    int firstchar) {
+                    int firstchar, LuaNativeRoot *strings) {
+  unsigned i;
+  lua_assert(ttisnil(&strings->value));
+  ls->token_table = strings;
+  ls->short_count = 0;
+  for (i = 0; i < LUA_LEX_SHORT_ROOTS; i++)
+    luaR_pushroot(L, &ls->short_tokens[i]);
   ls->t.token = 0;
   ls->L = L;
   ls->current = firstchar;
@@ -233,6 +238,13 @@ void luaX_setinput (lua_State *L, LexState *ls, ZIO *z, TString *source,
   ls->glbn = luaS_newliteral(L, "global");  /* get "global" string */
 #endif
   luaZ_resizebuffer(ls->L, ls->buff, LUA_MINBUFFER);  /* initialize buffer */
+}
+
+/* The loader owns the table root. Protected unwinding drops the inline
+** roots on error, just as it drops the parser's per-function roots. */
+void luaX_close (LexState *ls) {
+  unsigned i = LUA_LEX_SHORT_ROOTS;
+  while (i > 0) luaR_poproot(ls->L, &ls->short_tokens[--i]);
 }
 
 

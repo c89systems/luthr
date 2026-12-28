@@ -1417,6 +1417,33 @@ end,'fragmented-source','t',{}))
 equal(loaded(),5050)
 equal(assert(load(string.dump(loaded,true),'roundtrip','b',{}))(),5050)
 do
+  -- The pending jump and compile-time constants must keep their names
+  -- across reader calls, including when a ninth name needs a dictionary.
+  local pieces = {
+    'local early <const> = 19; goto destination; ',
+    'do local fourth, fifth, sixth, seventh, eighth; ',
+    'local ninth; end; ',
+    '::destination:: return function(...args) return early + args[1] end',
+  }
+  local function compile(stop)
+    local part = 0
+    return load(function()
+      part = part + 1
+      collectgarbage('collect')
+      equal(assert(load('local early <const> = 7; return early'))(), 7)
+      if part == stop then error('reader stopped', 0) end
+      return pieces[part]
+    end, '=token-roots', 't', {})
+  end
+  for _, stop in ipairs({3, 4}) do
+    local chunk, err = compile(stop)
+    assert(chunk == nil and err:match('^reader stopped'))
+    local add = assert(compile())()
+    collectgarbage('collect')
+    equal(add(23), 42)
+  end
+end
+do
   local source = 'return marker'
   local binary = string.dump(assert(load(source, '=reused', 't')))
   for _, input in ipairs({source, binary}) do

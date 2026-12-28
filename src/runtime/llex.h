@@ -10,6 +10,7 @@
 #include <limits.h>
 
 #include "lobject.h"
+#include "lstate.h"
 #include "lzio.h"
 
 
@@ -73,9 +74,8 @@ typedef struct LexState {
   struct lua_State *L;
   ZIO *z;  /* input stream */
   Mbuffer *buff;  /* buffer for tokens */
-  Table *h;  /* token dictionary after the inline roots fill */
-  struct LuaNativeRoot *token_table;
-  struct LuaNativeRoot *short_tokens;
+  LuaNativeRoot *token_table;  /* nil until the inline roots spill */
+  LuaNativeRoot short_tokens[LUA_LEX_SHORT_ROOTS];
   unsigned short_count;
   struct Dyndata *dyd;  /* dynamic structures used by the parser */
   TString *source;  /* current source name */
@@ -87,7 +87,9 @@ typedef struct LexState {
 
 LUAI_FUNC void luaX_init (lua_State *L);
 LUAI_FUNC void luaX_setinput (lua_State *L, LexState *ls, ZIO *z,
-                              TString *source, int firstchar);
+                              TString *source, int firstchar,
+                              LuaNativeRoot *strings);
+LUAI_FUNC void luaX_close (LexState *ls);
 LUAI_FUNC TString *luaX_newstring (LexState *ls, const char *str, size_t l);
 LUAI_FUNC void luaX_next (LexState *ls);
 LUAI_FUNC int luaX_lookahead (LexState *ls);
