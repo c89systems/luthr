@@ -1126,20 +1126,25 @@ static LUA_ARM_FORCE_INLINE int leafresult (lua_State *L, StkId func, unsigned b
 }
 
 /* An eligible builtin finishes in its caller's frame. Its caller delivers
-** pending errors after publishing that frame. */
+** pending errors after publishing that frame. OP_CALL already charged its
+** instruction before dispatch. A leaf executes no further instructions,
+** but must restore oldpc like rethook in case line hooks are enabled later. */
 luaAT_entry(, int, luaD_tryleaf,
     (lua_State *L, StkId func, int nargs, int wanted, const Instruction *at),
     (L, func, nargs, wanted, at)) {
   int n, kind = LEAF_VALUES;
   TValue values[LUA_LEAF_RESULTS];
-  if (nargs < 1 || !isLua(L->ci) || gethookmask(L) ||
+  int mask = gethookmask(L);
+  if (nargs < 1 || !isLua(L->ci) ||
+      (mask && (at == NULL || mask != LUA_MASKCOUNT)) ||
       (wanted > 1 && wanted > L->ci->top.p - func) ||
       capturesfrom(L, func))
     return -1;
   n = leafresult(L, func, bcfindex(s2v(func)), nargs, values, wanted, at, &kind);
   if (kind == LEAF_RETURNED) return n;
-  if (n < 0 || l_unlikely(gethookmask(L)))
+  if (n < 0 || l_unlikely(gethookmask(L) != mask))
     return -1;
+  if (mask) L->oldpc = pcRel(at + 1, ci_func(L->ci)->p);
   if (kind == LEAF_FORWARD) {
     L->top.p = func + 1 + nargs;
     moveresults(L, func, n, cast_uint(wanted + 1));

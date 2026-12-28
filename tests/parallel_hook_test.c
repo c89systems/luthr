@@ -410,6 +410,62 @@ static void check_count_reset(struct fixture *fixture, lua_State *state) {
   lua_pop(state, 1);
 }
 
+static struct {
+  int lines[128];
+  unsigned count, returns;
+} builtin_trace;
+
+static void count_builtins(lua_State *L, lua_Debug *ar) {
+  if (ar->event == LUA_HOOKRET) {
+    builtin_trace.returns++;
+    return;
+  }
+  if (ar->event != LUA_HOOKCOUNT || !lua_getinfo(L, "l", ar) ||
+      builtin_trace.count >= sizeof(builtin_trace.lines) / sizeof(int))
+    abort();
+  builtin_trace.lines[builtin_trace.count++] = ar->currentline;
+  if (builtin_trace.count == 3)
+    (void)lua_yield(L, 0);
+}
+
+/* A return hook forces ordinary C frames. Count events must identify the
+ * same Lua instructions across a yield, open results and a caught error. */
+static void check_builtin_counts(lua_State *parent) {
+  static const char source[] =
+      "local n = tonumber('41')\n"
+      "local a,b = assert(n, string.byte('x'))\n"
+      "local ok = pcall(tonumber, 'x', 1)\n"
+      "return a+1, b, ok, type(n)\n";
+  for (int interval = 1; interval <= 5; ++interval) {
+    int expected[128];
+    unsigned count = 0;
+    for (int full = 1; full >= 0; --full) {
+      lua_State *child = lua_newthread(parent);
+      int results;
+      if (luaL_loadstring(child, source) != LUA_OK)
+        abort();
+      builtin_trace.count = builtin_trace.returns = 0;
+      lua_sethook(child, count_builtins,
+                  LUA_MASKCOUNT | (full ? LUA_MASKRET : 0), interval);
+      if (lua_resume(child, parent, 0, &results) != LUA_YIELD || results ||
+          lua_resume(child, parent, 0, &results) != LUA_OK || results != 4 ||
+          lua_tointeger(child, 1) != 42 || lua_tointeger(child, 2) != 'x' ||
+          !lua_isboolean(child, 3) || lua_toboolean(child, 3) ||
+          !lua_isstring(child, 4) || strcmp(lua_tostring(child, 4), "number"))
+        abort();
+      if (full) {
+        if (builtin_trace.returns < 5)
+          abort();
+        count = builtin_trace.count;
+        memcpy(expected, builtin_trace.lines, count * sizeof(int));
+      } else if (builtin_trace.returns || count != builtin_trace.count ||
+                 memcmp(expected, builtin_trace.lines, count * sizeof(int)))
+        abort();
+      lua_pop(parent, 1);
+    }
+  }
+}
+
 static void *run_counts(void *user) {
   static const int counts[] = {0, -1, INT_MIN, 17};
   struct fixture *fixture = user;
@@ -441,6 +497,7 @@ static void *run_counts(void *user) {
   lua_sethook(parent, NULL, LUA_MASKCOUNT, 1);
   if (lua_gethook(parent) != NULL || lua_gethookmask(parent) != 0)
     abort();
+  check_builtin_counts(parent);
   check_count_reset(fixture, parent);
   return NULL;
 }

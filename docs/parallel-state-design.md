@@ -1696,6 +1696,13 @@ decrementing the count. It enters the debugger when the count expires or
 line tracking is enabled. A guarded read may charge a batch only when
 every instruction precedes the next hook event.
 
+With only a count hook, the interpreter can finish an eligible built-in
+call in its Lua caller's frame. The call instruction has already been
+counted and the built-in executes no Lua instructions. The VM restores
+the caller's line position on return. Call, return or line hooks require
+ordinary dispatch, as do calls without a current Lua call instruction
+when hooks are active.
+
 With only an instruction-count hook active, eligible stack-only loops
 that call light C functions use the portable executor. It charges each
 instruction before the next callback can observe the count. The VM
