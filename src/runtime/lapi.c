@@ -633,21 +633,28 @@ LUA_API int lua_isuserdata (lua_State *L, int idx) {
 }
 
 
+/* Read a repeated shared index only once. Both roots belong to the caller
+** even if an index is absent, which is distinct from a valid nil value. */
+static int comparisonoperands (lua_State *L, int index1, int index2,
+                               LuaNativeRoot *first, LuaNativeRoot *second) {
+  const TValue *o1 = luaA_indexvalue(L, index1, first);
+  const TValue *o2;
+  if (index1 == index2) {
+    luaR_pushroot(L, second);
+    luaR_setroot(L, second, o1);
+    return isvalid(L, o1);
+  }
+  o2 = luaA_indexvalue(L, index2, second);
+  return isvalid(L, o1) && isvalid(L, o2);
+}
+
+
 static int __attribute__((noinline))
 equalshared (lua_State *L, int index1, int index2) {
   LuaNativeRoot first, second;
-  const TValue *o1, *o2;
-  int result;
   uintptr_t owner = luaX_valueenter(L, 0);
-  o1 = luaA_indexvalue(L, index1, &first);
-  if (index1 == index2) {
-    luaR_pushroot(L, &second);
-    luaR_setroot(L, &second, o1);
-    o2 = isvalid(L, o1) ? &second.value : &G(L)->nilvalue;
-  }
-  else
-    o2 = luaA_indexvalue(L, index2, &second);
-  result = (isvalid(L, o1) && isvalid(L, o2)) ? luaV_rawequalobj(o1, o2) : 0;
+  int result = comparisonoperands(L, index1, index2, &first, &second) &&
+               luaV_rawequalobj(&first.value, &second.value);
   luaR_poproot(L, &second);
   luaR_poproot(L, &first);
   luaX_valueleave(L, owner);
@@ -688,19 +695,10 @@ LUA_API void lua_arith (lua_State *L, int op) {
 
 LUA_API int lua_compare (lua_State *L, int index1, int index2, int op) {
   LuaNativeRoot first, second;
-  const TValue *o1;
-  const TValue *o2;
   int i = 0;
   lua_lock(L);  /* may call tag method */
-  o1 = luaA_indexvalue(L, index1, &first);
-  if (index1 == index2) {
-    luaR_pushroot(L, &second);
-    luaR_setroot(L, &second, o1);
-    o2 = isvalid(L, o1) ? &second.value : &G(L)->nilvalue;
-  }
-  else
-    o2 = luaA_indexvalue(L, index2, &second);
-  if (isvalid(L, o1) && isvalid(L, o2)) {
+  if (comparisonoperands(L, index1, index2, &first, &second)) {
+    const TValue *o1 = &first.value, *o2 = &second.value;
     switch (op) {
       case LUA_OPEQ: i = luaV_equalobj(L, o1, o2); break;
       case LUA_OPLT: i = luaV_lessthan(L, o1, o2); break;

@@ -143,6 +143,9 @@ static void verify_absent(lua_State *L, int index) {
   require(!lua_isinteger(L, index) && !lua_isstring(L, index));
   require(!lua_isuserdata(L, index) && !lua_iscfunction(L, index));
   require(!lua_toboolean(L, index));
+  require(!lua_rawequal(L, index, index));
+  require(!lua_compare(L, index, index, LUA_OPEQ));
+  require(!lua_compare(L, lua_upvalueindex(1), index, LUA_OPEQ));
 }
 
 static int exercise(lua_State *L) {
@@ -198,7 +201,6 @@ static int exercise(lua_State *L) {
     lua_settop(L, VALUES);
     verify_absent(L, VALUES + 1);
     verify_absent(L, lua_upvalueindex(VALUES + 1));
-    require(!lua_rawequal(L, VALUES + 1, VALUES + 1));
     require(!lua_rawequal(L, 1, VALUES + 1));
     lua_pushvalue(L, LUA_REGISTRYINDEX);
     require(lua_istable(L, -1));
@@ -227,6 +229,17 @@ static int relocating(lua_State *L) {
   lua_pushvalue(L, LUA_REGISTRYINDEX);
   require(!probe.relocate && probe.moved == VALUES + 1 && lua_istable(L, -1));
   lua_pop(L, 1);
+  /* The first operand must survive stack relocation during the second
+   * lookup. A missing slot must stay distinct from a captured nil. */
+  probe.relocate = 1;
+  require(lua_rawequal(L, 1, lua_upvalueindex(1)));
+  require(!probe.relocate);
+  probe.relocate = 1;
+  require(lua_compare(L, 4, lua_upvalueindex(5), LUA_OPLT));
+  require(!probe.relocate);
+  require(lua_compare(L, lua_upvalueindex(5), lua_upvalueindex(5), LUA_OPLE));
+  verify_absent(L, lua_upvalueindex(VALUES + 1));
+  require(lua_gettop(L) == VALUES);
   lua_pushboolean(L, 1);
   return 1;
 }
