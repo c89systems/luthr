@@ -18,6 +18,7 @@ typedef struct LuaGCPacer {
   unsigned nursery_slots;  /* atomic count of slots reporting a full quantum */
   unsigned nursery_scans;  /* atomic quota shared by all local collectors */
   unsigned parallelism;  /* observed simultaneous admissions, under quiescence */
+  unsigned recycling;  /* count snapshot returns in this sweep's progress */
 } LuaGCPacer;
 
 LUAI_FUNC void luaP_init (struct global_State *g);

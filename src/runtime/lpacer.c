@@ -132,6 +132,7 @@ void luaP_init (global_State *g) {
   p->nursery_scans = 0;
   p->nursery_spent = 0;
   p->parallelism = 0;
+  p->recycling = 0;
   p->goal = cast(l_mem, sizeof(global_State));
   luaP_idle(g);
 }
@@ -141,6 +142,7 @@ void luaP_begin (global_State *g) {
   /* Set the completion deadline while the last cohort is still available. */
   deadline(g, 0);
   p->start = getgcbytes(g);
+  p->recycling = p->sweep_slack != 0;
   p->expected = cast(lu_mem, add(p->start, p->start));
   if (p->previous > p->expected) p->expected = p->previous;
   p->work = 0;
@@ -156,11 +158,13 @@ void luaP_begin (global_State *g) {
 ** sweep credit. Neither the goal nor the hard deadline moves. */
 void luaP_minorsweep (global_State *g) {
   LuaGCPacer *p = &g->pacer;
-  if (p->parallelism == 1 && p->sweep_slack == 0 &&
-      p->goal > p->start && p->goal - p->start < LUA_GC_ASSIST_BYTES &&
-      p->work < p->previous && p->previous - p->work > p->work &&
-      g->gcparams[LUA_GCPMINORMUL] >= luaO_codeparam(LUAI_GENMINORMUL) &&
-      luaM_sparelimit(g) > 2 * LUA_GC_ASSIST_BYTES)
+  if (p->parallelism != 1 || p->sweep_slack != 0 ||
+      g->gcparams[LUA_GCPMINORMUL] < luaO_codeparam(LUAI_GENMINORMUL) ||
+      luaM_sparelimit(g) <= 2 * LUA_GC_ASSIST_BYTES)
+    return;
+  p->recycling = 1;
+  if (p->goal > p->start && p->goal - p->start < LUA_GC_ASSIST_BYTES &&
+      p->work < p->previous && p->previous - p->work > p->work)
     __atomic_store_n(&p->sweep_slack, 2 * LUA_GC_ASSIST_BYTES, __ATOMIC_RELAXED);
 }
 
@@ -249,30 +253,31 @@ static __attribute__((noinline)) lu_mem budget (lua_State *L, lu_mem requested, 
       ? MAX_LMEM : bytes + cast(l_mem, pending);
   }
   else bytes = debt < bytes ? bytes - debt : 0;
-  /* A single return can cover the entire trigger-to-goal distance on
-  ** a recycling heap. Measure allocation since the snapshot for progress,
-  ** but use net occupancy for pressure. Otherwise every return can cancel
-  ** the next assist while pages from the same cohort still need sweeping. */
-  l_mem used = bytes;
-  l_mem slack = sweeping ? __atomic_load_n(&p->sweep_slack, __ATOMIC_RELAXED) : 0;
-  if (slack != 0) {
+  /* Even without extra sweep slack, a young page can return more bytes
+  ** than the mutator allocated since the snapshot. The built-in allocator
+  ** can recycle those pages. Count returns toward allocation progress so
+  ** they cannot cancel the next assist. Pressure still uses net occupancy. */
+  l_mem base = p->start;
+  if (sweeping && p->recycling) {
     l_mem live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
-    if (p->start > live) bytes = add(bytes, p->start - live);
+    if (live < base) base = live;
   }
-  if (distance == 0 || bytes >= goal) target = p->expected;
-  else if (bytes <= p->start) target = 0;
+  if (distance != 0 && bytes <= base) return 0;
+  if (distance == 0 || bytes - base >= distance) target = p->expected;
   else {
     /* Only the slow assist path computes the work/remaining-runway ratio.
     ** A wide intermediate prevents overflow and needs no hot-path atomics. */
-    long double fraction = cast(long double, bytes - p->start) / distance;
+    long double fraction = cast(long double, bytes - base) / distance;
     target = cast(lu_mem, fraction * p->expected);
   }
   if (target <= done) return 0;  /* other helpers already paid this allocation */
   /* A single sweep record can own a coroutine or a page of objects.
   ** Keep assists to one batch through the soft goal plus any recycling
   ** allowance. The caller still forces completion at the hard limit. */
-  if (sweeping && (requested == 1 || used < add(goal, slack)))
-    return 1;
+  if (sweeping) {
+    l_mem slack = __atomic_load_n(&p->sweep_slack, __ATOMIC_RELAXED);
+    if (requested == 1 || bytes < add(goal, slack)) return 1;
+  }
   target -= done;
   if (requested < LUA_GC_ASSIST_BYTES) requested = LUA_GC_ASSIST_BYTES;
   return target < requested ? target : requested;

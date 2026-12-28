@@ -606,7 +606,20 @@ static void young_page_ranges(void) {
   GCObject *object = (GCObject *)((char *)born - udatamemoffset(0));
   require(luaMP_page((LuaAllocBlock *)object - 1) == page);
   lua_lock(L);
-  luaC_sweepbatch(L, LUA_TRACE_BATCH, 0);
+  /* The first range returned more than the allocation between claims.
+   * Without any extra sweep allowance, an allocator that owes work must
+   * still advance the second range. Net occupancy limits it to one batch. */
+  luaM_flushdebt(L);
+  LuaGCPacer *p = &G(L)->pacer;
+  require(getgcbytes(G(L)) < p->start && getgcbytes(G(L)) > G(L)->GCcyclelive);
+  p->sweep_slack = 0;
+  p->goal = p->start + 1;
+  p->hard = MAX_LMEM;
+  p->expected = p->work + 2 * LUA_GC_ASSIST_BYTES;
+  L->trace_debt = 2 * LUA_GC_ASSIST_BYTES;
+  G(L)->gcstp = 0;
+  luaC_checkGC(L);
+  G(L)->gcstp = GCSTPUSR;
   require(plan->scanned > before && plan->scanned - start == page->bytes);
   require(!(luaMP_header(dead[1]) & LUA_BLOCK_COLLECTABLE));
   require(page->state == LUA_PAGE_OPEN && getage(object) == G_NEW);

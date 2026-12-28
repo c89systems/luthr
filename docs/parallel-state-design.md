@@ -1469,11 +1469,15 @@ only if the estimate exceeds the trace cost, the allocator's reserve
 exceeds two quotas and the host has not shortened the minor interval.
 The heap targets stay fixed.
 
-With either extension, the pacer measures progress from allocation since
-the snapshot, adding back bytes already reclaimed from that snapshot.
-This keeps one productive sweep batch from postponing work on the
-remaining pages. Beyond the extension an allocator with a full quota pays
-its full share. Pressure checks always use net occupancy. At or above the goal
+With either extension the pacer measures allocation since the snapshot
+by subtracting the snapshot's remaining live bytes from current heap
+usage. A productive sweep batch therefore cannot postpone work on the
+remaining pages.
+A single mutator also uses this accounting during a minor sweep without
+an extension if the reserve exceeds two assist quotas and the minor
+interval is at least the default. Net occupancy still controls pressure
+and the one-batch limit. Beyond the allowance an allocator with a full
+quota pays its full share. At or above the goal
 and within one assist batch of the hard limit, a short-lived coroutine
 with little local debt can help with one batch after checking credit
 from other workers. The hard limit requires completion.
