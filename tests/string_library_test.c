@@ -498,6 +498,18 @@ static void *run(void *context) {
         "b==5); "
         "a,b=s.unpack('c0',''); assert(a=='' and b==1); "
         "assert(s.unpack('i16',s.pack('i16',-1))==-1)");
+    /* Trailing spaces force the general path without changing the layout. */
+    execute(state,
+            "local s=string; for _,order in ipairs{'<','>'} do "
+            "for _,kind in ipairs{'f','d','n'} do "
+            "local fmt=order..kind; local long=fmt..s.rep(' ',33); "
+            "for _,v in ipairs{-0.0,1.5,0x1p-149,-math.huge,math.huge} do "
+            "local data=s.pack(fmt,v); assert(data==s.pack(long,v)); "
+            "local a,i=s.unpack(fmt,data); local b,j=s.unpack(long,data); "
+            "assert(i==#data+1 and j==i and a==v and b==v); "
+            "assert(1/a==1/v and 1/b==1/v) end end end; "
+            "assert(s.pack('>f',1.5)==s.char(63,192,0,0)); "
+            "assert(s.pack('<d',-0.0)==s.rep(s.char(0),7)..s.char(128))");
     /* A space and an x select the same format cache slot. Vary every
      * position, including the overlap of the two short comparisons. */
     execute(state, "local s=string; local z=s.char(0); "

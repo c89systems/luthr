@@ -537,6 +537,8 @@ static void *run(void *context) {
         "v,n=s.gsub('abcd','%a',{a=false,c=7,d='D'}); assert(v=='ab7D' and "
         "n==4); "
         "v,n=s.gsub('ab','()','[%1]'); assert(v=='[1]a[2]b[3]' and n==3); "
+        "v,n=s.gsub(run..'!','()!()','%1:%2'); "
+        "assert(v==run..'4099:4100' and n==1); "
         "v,n=s.gsub('ab','.',function() return false end); assert(v=='ab' and "
         "n==2); "
         "v,n=s.gsub('a','.',12); assert(v=='12' and n==1); "

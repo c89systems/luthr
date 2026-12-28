@@ -1692,15 +1692,10 @@ static void add_s (MatchState *ms, luaL_Buffer *b, const char *s,
       const char *cap;
       ptrdiff_t resl = get_onecapture(ms, *p - '1', s, e, &cap, 0);
       if (resl == CAP_POSITION) {
-        LuaNativeRoot position;
-        size_t len;
-        const char *value;
-        lua_pushinteger(L, ct_diff2S(cap - ms->src_init) + 1);
-        luaL_rootarg(L, lua_gettop(L), &position);
-        lua_pop(L, 1);  /* Restore the buffer box before a possible wait. */
-        value = luaL_roottostring(L, &position, &len);
-        addbytes(ms, b, value, len);
-        luaL_rootresult(L, &position, 1, 0);
+        char digits[LUA_N2SBUFFSZ];
+        lua_Unsigned pos = cast(lua_Unsigned, cap - ms->src_init) + 1u;
+        unsigned len = luaO_todecimal(digits, pos, 0);
+        addbytes(ms, b, digits, len);
       }
       else
         addbytes(ms, b, cap, cast_sizet(resl));
@@ -2482,7 +2477,8 @@ static unsigned getnumlimit (Header *h, const char **fmt, size_t df) {
   size_t sz = getnum(fmt, df);
   if (l_unlikely((sz - 1u) >= MAXINTSIZE)) {
     if (h->L != NULL)
-      luaL_error(h->L, "integral size (%d) out of limits [1,%d]", sz, MAXINTSIZE);
+      luaL_error(h->L, "integral size (%d) out of limits [1,%d]",
+                 cast_int(sz), MAXINTSIZE);
     return 0;
   }
   return cast_uint(sz);
@@ -2646,6 +2642,43 @@ static void copywithendian (char *dest, const char *src,
 }
 
 
+static void writebinaryfloat (char *dest, lua_Number n, KOption opt,
+                              int little) {
+  if (opt == Kfloat) {
+    float f = (float)n;
+    copywithendian(dest, (const char *)&f, sizeof(f), little);
+  }
+  else if (opt == Kdouble) {
+    double d = (double)n;
+    copywithendian(dest, (const char *)&d, sizeof(d), little);
+  }
+  else {
+    lua_assert(opt == Knumber);
+    copywithendian(dest, (const char *)&n, sizeof(n), little);
+  }
+}
+
+
+static lua_Number readbinaryfloat (const char *src, KOption opt, int little) {
+  if (opt == Kfloat) {
+    float f;
+    copywithendian((char *)&f, src, sizeof(f), little);
+    return (lua_Number)f;
+  }
+  else if (opt == Kdouble) {
+    double d;
+    copywithendian((char *)&d, src, sizeof(d), little);
+    return (lua_Number)d;
+  }
+  else {
+    lua_Number n;
+    lua_assert(opt == Knumber);
+    copywithendian((char *)&n, src, sizeof(n), little);
+    return n;
+  }
+}
+
+
 int luaB_strpack (lua_State *L) {
   LuaNativeRoot format;
   size_t formatlen;
@@ -2668,39 +2701,18 @@ int luaB_strpack (lua_State *L) {
      luaL_addchar(&b, LUAL_PACKPADBYTE);  /* fill alignment */
     arg++;
     switch (opt) {
-      case Kint: {  /* signed integers */
+      case Kint: case Kuint: {
+        int issigned = opt == Kint;
         lua_Integer n = luaL_checkinteger(L, arg);
-        luaL_argcheck(L, binaryintfits(n, cast_uint(size), 1), arg, "integer overflow");
-        packint(&b, (lua_Unsigned)n, h.islittle, cast_uint(size), (n < 0));
+        luaL_argcheck(L, binaryintfits(n, cast_uint(size), issigned), arg,
+                      issigned ? "integer overflow" : "unsigned overflow");
+        packint(&b, (lua_Unsigned)n, h.islittle, cast_uint(size),
+                issigned && n < 0);
         break;
       }
-      case Kuint: {  /* unsigned integers */
-        lua_Integer n = luaL_checkinteger(L, arg);
-        luaL_argcheck(L, binaryintfits(n, cast_uint(size), 0), arg, "unsigned overflow");
-        packint(&b, (lua_Unsigned)n, h.islittle, cast_uint(size), 0);
-        break;
-      }
-      case Kfloat: {  /* C float */
-        float f = (float)luaL_checknumber(L, arg);  /* get argument */
-        char *buff = luaL_prepbuffsize(&b, sizeof(f));
-        /* move 'f' to final result, correcting endianness if needed */
-        copywithendian(buff, (char *)&f, sizeof(f), h.islittle);
-        luaL_addsize(&b, size);
-        break;
-      }
-      case Knumber: {  /* Lua float */
-        lua_Number f = luaL_checknumber(L, arg);  /* get argument */
-        char *buff = luaL_prepbuffsize(&b, sizeof(f));
-        /* move 'f' to final result, correcting endianness if needed */
-        copywithendian(buff, (char *)&f, sizeof(f), h.islittle);
-        luaL_addsize(&b, size);
-        break;
-      }
-      case Kdouble: {  /* C double */
-        double f = (double)luaL_checknumber(L, arg);  /* get argument */
-        char *buff = luaL_prepbuffsize(&b, sizeof(f));
-        /* move 'f' to final result, correcting endianness if needed */
-        copywithendian(buff, (char *)&f, sizeof(f), h.islittle);
+      case Kfloat: case Kdouble: case Knumber: {
+        lua_Number n = luaL_checknumber(L, arg);
+        writebinaryfloat(luaL_prepbuffsize(&b, size), n, opt, h.islittle);
         luaL_addsize(&b, size);
         break;
       }
@@ -2861,24 +2873,8 @@ int luaB_strunpack (lua_State *L) {
         api_incr_top(L);
         break;
       }
-      case Kfloat: {
-        float f;
-        copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-        setfltvalue(s2v(L->top.p), (lua_Number)f);
-        api_incr_top(L);
-        break;
-      }
-      case Knumber: {
-        lua_Number f;
-        copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-        setfltvalue(s2v(L->top.p), f);
-        api_incr_top(L);
-        break;
-      }
-      case Kdouble: {
-        double f;
-        copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-        setfltvalue(s2v(L->top.p), (lua_Number)f);
+      case Kfloat: case Kdouble: case Knumber: {
+        setfltvalue(s2v(L->top.p), readbinaryfloat(data + pos, opt, h.islittle));
         api_incr_top(L);
         break;
       }
@@ -3030,15 +3026,7 @@ static int encodebinary (const BinaryPlan *plan, StkId args,
       case Kfloat: case Kdouble: case Knumber: {
         lua_Number n;
         if (!tonumberns(value, n)) return 0;
-        if (field.option == Kfloat) {
-          float f = (float)n;
-          copywithendian(dest, (const char *)&f, size, field.little);
-        }
-        else if (field.option == Kdouble) {
-          double d = (double)n;
-          copywithendian(dest, (const char *)&d, size, field.little);
-        }
-        else copywithendian(dest, (const char *)&n, size, field.little);
+        writebinaryfloat(dest, n, cast(KOption, field.option), field.little);
         break;
       }
       default: return 0;
@@ -3085,21 +3073,9 @@ static int decodebinary (const BinaryPlan *plan, const char *bytes, size_t len,
         pos = cast_sizet(end - bytes) + 1;
         break;
       }
-      case Kfloat: {
-        float f;
-        copywithendian((char *)&f, source, sizeof(f), field.little);
-        setfltvalue(&values[n++], (lua_Number)f);
-        break;
-      }
-      case Kdouble: {
-        double d;
-        copywithendian((char *)&d, source, sizeof(d), field.little);
-        setfltvalue(&values[n++], (lua_Number)d);
-        break;
-      }
-      case Knumber: {
-        lua_Number number;
-        copywithendian((char *)&number, source, sizeof(number), field.little);
+      case Kfloat: case Kdouble: case Knumber: {
+        lua_Number number = readbinaryfloat(source, cast(KOption, field.option),
+                                            field.little);
         setfltvalue(&values[n++], number);
         break;
       }
