@@ -6904,8 +6904,7 @@ int luaH_readsharedname (lua_State *L, Table *table, const char *name,
               LUA_GATE_SHARED_READ) ||
              luaX_nativestorage(__atomic_load_n(&L->stack_gate.native_state,
                                                __ATOMIC_RELAXED)) ||
-             (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) &
-              LUA_GATE_MANAGED));
+             luaW_hasmanagedadmission(L));
   lua_assert(len <= LUAI_MAXSHORTLEN);
   lua_assert(field == NULL || len < sizeof(field->name));
   if (__atomic_load_n(&table->sharing, __ATOMIC_ACQUIRE) != LUA_OBJECT_SHARED)

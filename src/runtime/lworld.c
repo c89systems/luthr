@@ -492,8 +492,7 @@ void luaW_armtrace (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   lua_assert(luaW_ownsheap(L) && L->world_depth == 0);
   lua_assert(world->rendezvous_cursor == NULL);
-  lua_assert(__atomic_load_n(&L->admission->thread->stack_gate.word,
-                             __ATOMIC_RELAXED) & LUA_GATE_MANAGED);
+  lua_assert(luaW_hasmanagedadmission(L));
   lua_assert(L->admission->trace_armed != luaC_traceepoch(G(L)));
   __atomic_store_n(&world->arm_epoch, luaC_traceepoch(G(L)), __ATOMIC_RELEASE);
   __atomic_fetch_or(&world->control, LUA_WORLD_ARM_TRACE, __ATOMIC_SEQ_CST);

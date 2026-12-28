@@ -973,6 +973,14 @@ l_sinline NativeStackContext *luaX_boundcontext (lua_State *L) {
   return luaX_gateowner(__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED));
 }
 
+/* Only the stack owner can follow admission. A paired resume can retain
+** the parent's managed gate while the child executes its Lua hooks. */
+l_sinline int luaW_hasmanagedadmission (lua_State *L) {
+  lua_State *owner = L->admission->thread;
+  LuaStackWord word = __atomic_load_n(&owner->stack_gate.word, __ATOMIC_RELAXED);
+  return (word & LUA_GATE_MANAGED) && luaX_gateowner(word) == luaX_boundcontext(L);
+}
+
 /* Only a gate owner may use its bound context. Stack-only operations and
 ** bootstrap construction resolve their ambient context when needed. */
 l_sinline NativeStackContext *luaX_context (lua_State *L) {

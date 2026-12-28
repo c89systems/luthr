@@ -312,7 +312,11 @@ static int first_lua_hooks(struct fixture *fixture) {
       "if debug.getinfo(2,'f').func==target then calls=calls+1 end end; "
       "debug.sethook(observer,'c'); fixture_after_hook_install(); "
       "assert(debug.gethook()==observer,'lost first Lua hook'); "
-      "target(); debug.sethook(); assert(calls==1); return true";
+      "target(); debug.sethook(); assert(calls==1); "
+      /* A child can enter its first call hook under the parent's admission. */
+      "local child=coroutine.create(target); "
+      "debug.sethook(child,observer,'c'); "
+      "assert(coroutine.resume(child)); assert(calls==2); return true";
   pthread_t carriers[2];
   int failed = 0;
 
