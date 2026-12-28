@@ -1403,6 +1403,13 @@ checks for pending requests. It can return early if work is unavailable.
 A step size or multiplier below its default disables this minimum.
 Explicit steps and minor collections keep their own budgets.
 
+Short-lived host coroutines can finish before they owe a marking
+assist. During incremental marking, a top-level host creating a coroutine
+on the main stack can help scan one batch before allocation. The VM uses
+the same poll as a running Lua frame. It skips this extra poll when an
+allocation assist is already due, collection is stopped, or the host has
+set the step size or multiplier below its default.
+
 After a cycle with multiple active mutators, the growth allowance normally
 covers at least eight 64 KiB batches per additional mutator. If the cycle
 reclaimed more bytes than it kept, the VM preserves this allowance for

@@ -7,6 +7,17 @@
 #include "ltable.h"
 #include "lapiindex.h"
 
+/* A short-lived child can finish before it owes a marking assist.
+** Give the host the same single-batch poll as a running VM, unless
+** the normal allocation check already owes an assist. */
+void luaC_pollhostthread (lua_State *L) {
+  global_State *g = G(L);
+  if (L == mainthread(g) && L->ci == &L->base_ci && !L->native_depth &&
+      luaX_execution(L) == NULL && luaC_kind(g) == KGC_INC &&
+      !luaC_needtraceassist(L) && luaC_defaultsteps(g))
+    luaC_polltrace(L);
+}
+
 /* A host pop can withdraw the only pending publication. The constructor
 ** recorded that there was no predecessor. Its entry must still be the head,
 ** so no scanner has taken it and no newer publication links to it.

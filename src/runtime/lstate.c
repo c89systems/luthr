@@ -865,6 +865,9 @@ LUA_API __attribute__((hot)) lua_State *lua_newthread (lua_State *L) {
     return thread;
 #endif
   lua_lock(L);
+#if defined(LUA_HOST_STACK)
+  if (l_unlikely(luaC_scanready(G(L)))) luaC_pollhostthread(L);
+#endif
   preparethread(L, 0);
 #if defined(LUA_HOST_STACK)
   if (L == mainthread(G(L)) && L->ci == &L->base_ci && !L->native_depth &&

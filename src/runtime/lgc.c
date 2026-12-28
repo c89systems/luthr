@@ -4133,9 +4133,7 @@ static void finishrequest (global_State *g) {
 ** and multipliers, and never raise the budget of an explicit step. */
 static lu_mem majorbudget (global_State *g, l_mem size, l_mem debt, int user) {
   lu_mem budget = tracebudget(incstepwork(g, size, debt));
-  if (user || budget >= LUA_GC_ASSIST_BYTES ||
-      g->gcparams[LUA_GCPSTEPSIZE] < luaO_codeparam(LUAI_GCSTEPSIZE) ||
-      g->gcparams[LUA_GCPSTEPMUL] < luaO_codeparam(LUAI_GCMUL))
+  if (user || budget >= LUA_GC_ASSIST_BYTES || !luaC_defaultsteps(g))
     return budget;
   return LUA_GC_ASSIST_BYTES;
 }

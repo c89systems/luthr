@@ -468,6 +468,13 @@ static inline void luaC_revive (global_State *g, GCObject *o) {
 
 #define LUA_GC_ASSIST_BYTES 65536
 
+/* Honor a request for smaller incremental slices at both trace startup
+** and host allocation polls. */
+l_sinline int luaC_defaultsteps (const global_State *g) {
+  return g->gcparams[LUA_GCPSTEPSIZE] >= luaO_codeparam(LUAI_GCSTEPSIZE) &&
+         g->gcparams[LUA_GCPSTEPMUL] >= luaO_codeparam(LUAI_GCMUL);
+}
+
 /* Short-lived allocators may never accumulate a full work quota. When
 ** the next allocation batch could force completion, let them help one
 ** batch at a time. Include unpublished growth before taking a fast path. */
@@ -861,6 +868,7 @@ LUAI_FUNC void luaC_finishroots (lua_State *L);
 LUAI_FUNC void luaC_finishtrace (lua_State *L);
 LUAI_FUNC void luaC_assisttrace (lua_State *L);
 LUAI_FUNC void luaC_polltrace (lua_State *L);
+LUAI_FUNC void luaC_pollhostthread (lua_State *L);
 /* Caller owns the table. Resolve the current weak cutoff before publishing
 ** a result or deciding whether an entry exists. New stores shade both edges. */
 LUAI_FUNC void luaC_prepareweak (lua_State *L, Table *table);

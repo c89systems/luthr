@@ -24,6 +24,7 @@
 enum step_mode {
   AUTOMATIC,
   EXPLICIT,
+  STOPPED,
   FULL,
   SWEEP_PRESSURE,
   SWEEP_CREDIT,
@@ -291,7 +292,8 @@ static void start_stopped_trace(lua_State *L) {
 
 /* A long live chain leaves more work than a single slice can cover.
  * Observe the credit earned before any subsequent allocation assist. */
-static lu_mem initial_mark(enum step_mode mode, int parameter, int value) {
+static lu_mem initial_mark(enum step_mode mode, int parameter, int value,
+                           unsigned host_batches) {
   lua_State *L = luaL_newstate();
   lu_mem work;
   require(L != NULL);
@@ -302,8 +304,9 @@ static lu_mem initial_mark(enum step_mode mode, int parameter, int value) {
                            "head={head} end; return head") == LUA_OK);
   if (value)
     lua_gc(L, LUA_GCPARAM, parameter, value);
-  lua_gc(L, LUA_GCRESTART);
-  if (mode == EXPLICIT)
+  if (mode != STOPPED)
+    lua_gc(L, LUA_GCRESTART);
+  if (mode == EXPLICIT || mode == STOPPED)
     require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
   lua_lock(L);
   if (mode == AUTOMATIC) {
@@ -313,7 +316,19 @@ static lu_mem initial_mark(enum step_mode mode, int parameter, int value) {
   require(luaC_tracing(L) && !luaW_stopped(&G(L)->world));
   work = G(L)->pacer.work;
   require(work > 0);
+  /* The chain was built with GC stopped. Isolate the next poll from
+   * forced completion at the hard limit. */
+  G(L)->pacer.hard = MAX_LMEM;
   lua_unlock(L);
+  /* The first child can leave before it owes a full allocation assist.
+   * Check progress on the existing graph before the child does any work. */
+  unsigned before = scan_batches;
+  lua_State *child = lua_newthread(L);
+  require(lua_tothread(L, -1) == child);
+  require(scan_batches == before + host_batches);
+  if (host_batches)
+    require(G(L)->pacer.work > work);
+  lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_istable(L, -1));
   lua_close(L);
@@ -1388,11 +1403,12 @@ int main(int argc, char **argv) {
   require(argc == 2);
   if (strcmp(argv[1], "initial_mark") == 0) {
     lu_mem quota = LUA_GC_ASSIST_BYTES;
-    require(initial_mark(AUTOMATIC, 0, 0) >= quota);
-    require(initial_mark(EXPLICIT, 0, 0) < quota);
-    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 4096) < quota);
-    require(initial_mark(AUTOMATIC, LUA_GCPSTEPMUL, 100) < quota);
-    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 80000) >= 2 * quota);
+    require(initial_mark(AUTOMATIC, 0, 0, 1) >= quota);
+    require(initial_mark(EXPLICIT, 0, 0, 1) < quota);
+    require(initial_mark(STOPPED, 0, 0, 0) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 4096, 0) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPMUL, 100, 0) < quota);
+    require(initial_mark(AUTOMATIC, LUA_GCPSTEPSIZE, 80000, 1) >= 2 * quota);
     return 0;
   }
   if (strcmp(argv[1], "finalizer_slices") == 0 ||
