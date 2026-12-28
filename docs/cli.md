@@ -56,8 +56,10 @@ LUA_INIT_5_5='answer = 42' luthr -E -e 'print(answer)'
 ```
 
 The last command prints `nil`. `-l mod` assigns the result of `require("mod")`
-to the global `mod`. Use `-l name=mod` for a different global name. Options
-`-e`, `-l`, and `-W` take effect in command-line order.
+to the global `mod`. If the module name contains a hyphen, the global name
+ends before the first hyphen. For example, `-l sample-v2` requires
+`sample-v2` and sets `sample`. Use `-l name=mod` to choose the global name
+explicitly. Options `-e`, `-l`, and `-W` take effect in command-line order.
 
 `LUA_INIT_5_5` takes precedence over `LUA_INIT`. Either can supply Lua code
 or `@filename` to run a startup file. `LUA_PATH` and `LUA_CPATH` set
