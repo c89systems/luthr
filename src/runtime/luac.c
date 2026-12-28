@@ -334,8 +334,13 @@ static void PrintConstant(const Proto* f, int i)
 
 #define COMMENT		"\t; "
 #define EXTRAARG	GETARG_Ax(code[pc+1])
-#define EXTRAARGC	(EXTRAARG*(MAXARG_C+1))
 #define ISK		(isk ? "k" : "")
+
+static void PrintCount(int encoded, const char* direction)
+{
+ if (encoded==0) printf("all %s",direction);
+ else printf("%d %s",encoded-1,direction);
+}
 
 static void PrintCode(const Proto* f)
 {
@@ -346,15 +351,10 @@ static void PrintCode(const Proto* f)
   Instruction i=code[pc];
   OpCode o=GET_OPCODE(i);
   int a=GETARG_A(i);
-  int b=GETARG_B(i);
-  int c=GETARG_C(i);
-  int ax=GETARG_Ax(i);
-  int bx=GETARG_Bx(i);
-  int sb=GETARG_sB(i);
-  int sc=GETARG_sC(i);
-  int vb=GETARG_vB(i);
-  int vc=GETARG_vC(i);
-  int sbx=GETARG_sBx(i);
+  /* Only decode operands that exist in the instruction's format. */
+  int b=getOpMode(o)==iABC ? GETARG_B(i) : 0;
+  int c=getOpMode(o)==iABC ? GETARG_C(i) : 0;
+  int bx=getOpMode(o)==iABx ? GETARG_Bx(i) : 0;
   int isk=GETARG_k(i);
   int line=luaG_getfuncline(f,pc);
   printf("\t%d\t",pc+1);
@@ -365,11 +365,8 @@ static void PrintCode(const Proto* f)
    case OP_MOVE:
 	printf("%d %d",a,b);
 	break;
-   case OP_LOADI:
-	printf("%d %d",a,sbx);
-	break;
-   case OP_LOADF:
-	printf("%d %d",a,sbx);
+   case OP_LOADI: case OP_LOADF:
+	printf("%d %d",a,GETARG_sBx(i));
 	break;
    case OP_LOADK:
 	printf("%d %d",a,bx);
@@ -379,13 +376,7 @@ static void PrintCode(const Proto* f)
 	printf("%d",a);
 	printf(COMMENT); PrintConstant(f,EXTRAARG);
 	break;
-   case OP_LOADFALSE:
-	printf("%d",a);
-	break;
-   case OP_LFALSESKIP:
-	printf("%d",a);
-	break;
-   case OP_LOADTRUE:
+   case OP_LOADFALSE: case OP_LFALSESKIP: case OP_LOADTRUE:
 	printf("%d",a);
 	break;
    case OP_LOADNIL:
@@ -393,9 +384,6 @@ static void PrintCode(const Proto* f)
 	printf(COMMENT "%d out",b+1);
 	break;
    case OP_GETUPVAL:
-	printf("%d %d",a,b);
-	printf(COMMENT "%s",UPVALNAME(b));
-	break;
    case OP_SETUPVAL:
 	printf("%d %d",a,b);
 	printf(COMMENT "%s",UPVALNAME(b));
@@ -405,12 +393,10 @@ static void PrintCode(const Proto* f)
 	printf(COMMENT "%s",UPVALNAME(b));
 	printf(" "); PrintConstant(f,c);
 	break;
-   case OP_GETTABLE:
+   case OP_GETTABLE: case OP_GETI: case OP_GETVARG:
 	printf("%d %d %d",a,b,c);
 	break;
-   case OP_GETI:
-	printf("%d %d %d",a,b,c);
-	break;
+   case OP_SELF:
    case OP_GETFIELD:
 	printf("%d %d %d",a,b,c);
 	printf(COMMENT); PrintConstant(f,c);
@@ -421,11 +407,7 @@ static void PrintCode(const Proto* f)
 	printf(" "); PrintConstant(f,b);
 	if (isk) { printf(" "); PrintConstant(f,c); }
 	break;
-   case OP_SETTABLE:
-	printf("%d %d %d%s",a,b,c,ISK);
-	if (isk) { printf(COMMENT); PrintConstant(f,c); }
-	break;
-   case OP_SETI:
+   case OP_SETTABLE: case OP_SETI:
 	printf("%d %d %d%s",a,b,c,ISK);
 	if (isk) { printf(COMMENT); PrintConstant(f,c); }
 	break;
@@ -434,97 +416,23 @@ static void PrintCode(const Proto* f)
 	printf(COMMENT); PrintConstant(f,b);
 	if (isk) { printf(" "); PrintConstant(f,c); }
 	break;
-   case OP_NEWTABLE:
-	printf("%d %d %d%s",a,vb,vc,ISK);
-	printf(COMMENT "%d",vc+EXTRAARGC);
+   case OP_NEWTABLE: case OP_SETLIST:
+	printf("%d %d %d%s",a,GETARG_vB(i),GETARG_vC(i),ISK);
+	if (o==OP_NEWTABLE || isk)
+	 printf(COMMENT "%u",luaP_tableoffset(i,code+pc+1));
 	break;
-   case OP_SELF:
-	printf("%d %d %d%s",a,b,c,ISK);
-	if (isk) { printf(COMMENT); PrintConstant(f,c); }
+   case OP_ADDI: case OP_SHLI: case OP_SHRI:
+	printf("%d %d %d",a,b,GETARG_sC(i));
 	break;
-   case OP_ADDI:
-	printf("%d %d %d",a,b,sc);
-	break;
-   case OP_ADDK:
+   case OP_ADDK: case OP_SUBK: case OP_MULK: case OP_MODK:
+   case OP_POWK: case OP_DIVK: case OP_IDIVK:
+   case OP_BANDK: case OP_BORK: case OP_BXORK:
 	printf("%d %d %d",a,b,c);
 	printf(COMMENT); PrintConstant(f,c);
 	break;
-   case OP_SUBK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_MULK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_MODK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_POWK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_DIVK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_IDIVK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_BANDK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_BORK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_BXORK:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT); PrintConstant(f,c);
-	break;
-   case OP_SHLI:
-	printf("%d %d %d",a,b,sc);
-	break;
-   case OP_SHRI:
-	printf("%d %d %d",a,b,sc);
-	break;
-   case OP_ADD:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_SUB:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_MUL:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_MOD:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_POW:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_DIV:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_IDIV:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_BAND:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_BOR:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_BXOR:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_SHL:
-	printf("%d %d %d",a,b,c);
-	break;
-   case OP_SHR:
+   case OP_ADD: case OP_SUB: case OP_MUL: case OP_MOD:
+   case OP_POW: case OP_DIV: case OP_IDIV:
+   case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
 	printf("%d %d %d",a,b,c);
 	break;
    case OP_MMBIN:
@@ -532,7 +440,7 @@ static void PrintCode(const Proto* f)
 	printf(COMMENT "%s",eventname(c));
 	break;
    case OP_MMBINI:
-	printf("%d %d %d %d",a,sb,c,isk);
+	printf("%d %d %d %d",a,GETARG_sB(i),c,isk);
 	printf(COMMENT "%s",eventname(c));
 	if (isk) printf(" flip");
 	break;
@@ -541,86 +449,46 @@ static void PrintCode(const Proto* f)
 	printf(COMMENT "%s ",eventname(c)); PrintConstant(f,b);
 	if (isk) printf(" flip");
 	break;
-   case OP_UNM:
+   case OP_UNM: case OP_BNOT: case OP_NOT: case OP_LEN: case OP_CONCAT:
 	printf("%d %d",a,b);
 	break;
-   case OP_BNOT:
-	printf("%d %d",a,b);
-	break;
-   case OP_NOT:
-	printf("%d %d",a,b);
-	break;
-   case OP_LEN:
-	printf("%d %d",a,b);
-	break;
-   case OP_CONCAT:
-	printf("%d %d",a,b);
-	break;
-   case OP_CLOSE:
-	printf("%d",a);
-	break;
-   case OP_TBC:
+   case OP_CLOSE: case OP_TBC:
 	printf("%d",a);
 	break;
    case OP_JMP:
 	printf("%d",GETARG_sJ(i));
 	printf(COMMENT "to %d",GETARG_sJ(i)+pc+2);
 	break;
-   case OP_EQ:
-	printf("%d %d %d",a,b,isk);
-	break;
-   case OP_LT:
-	printf("%d %d %d",a,b,isk);
-	break;
-   case OP_LE:
+   case OP_EQ: case OP_LT: case OP_LE: case OP_TESTSET:
 	printf("%d %d %d",a,b,isk);
 	break;
    case OP_EQK:
 	printf("%d %d %d",a,b,isk);
 	printf(COMMENT); PrintConstant(f,b);
 	break;
-   case OP_EQI:
-	printf("%d %d %d",a,sb,isk);
-	break;
-   case OP_LTI:
-	printf("%d %d %d",a,sb,isk);
-	break;
-   case OP_LEI:
-	printf("%d %d %d",a,sb,isk);
-	break;
-   case OP_GTI:
-	printf("%d %d %d",a,sb,isk);
-	break;
-   case OP_GEI:
-	printf("%d %d %d",a,sb,isk);
+   case OP_EQI: case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
+	printf("%d %d %d",a,GETARG_sB(i),isk);
 	break;
    case OP_TEST:
 	printf("%d %d",a,isk);
 	break;
-   case OP_TESTSET:
-	printf("%d %d %d",a,b,isk);
-	break;
-   case OP_CALL:
-	printf("%d %d %d",a,b,c);
+   case OP_CALL: case OP_TAILCALL:
+	printf("%d %d %d%s",a,b,c,o==OP_CALL ? "" : ISK);
 	printf(COMMENT);
-	if (b==0) printf("all in "); else printf("%d in ",b-1);
-	if (c==0) printf("all out"); else printf("%d out",c-1);
+	PrintCount(b,"in");
+	if (o==OP_CALL) { printf(" "); PrintCount(c,"out"); }
 	break;
-   case OP_TAILCALL:
-	printf("%d %d %d%s",a,b,c,ISK);
-	printf(COMMENT "%d in",b-1);
-	break;
-   case OP_RETURN:
+   case OP_RETURN: case OP_VARARG:
 	printf("%d %d %d%s",a,b,c,ISK);
 	printf(COMMENT);
-	if (b==0) printf("all out"); else printf("%d out",b-1);
+	PrintCount(o==OP_RETURN ? b : c,"out");
 	break;
    case OP_RETURN0:
 	break;
    case OP_RETURN1:
 	printf("%d",a);
 	break;
-   case OP_FORLOOP:
+   case OP_FORLOOP: case OP_TFORLOOP:
 	printf("%d %d",a,bx);
 	printf(COMMENT "to %d",pc-bx+2);
 	break;
@@ -635,25 +503,9 @@ static void PrintCode(const Proto* f)
    case OP_TFORCALL:
 	printf("%d %d",a,c);
 	break;
-   case OP_TFORLOOP:
-	printf("%d %d",a,bx);
-	printf(COMMENT "to %d",pc-bx+2);
-	break;
-   case OP_SETLIST:
-	printf("%d %d %d%s",a,vb,vc,ISK);
-	if (isk) printf(COMMENT "%d",c+EXTRAARGC);
-	break;
    case OP_CLOSURE:
 	printf("%d %d",a,bx);
 	printf(COMMENT "%p",VOID(f->p[bx]));
-	break;
-   case OP_VARARG:
-	printf("%d %d %d%s",a,b,c,ISK);
-	printf(COMMENT);
-	if (c==0) printf("all out"); else printf("%d out",c-1);
-	break;
-   case OP_GETVARG:
-	printf("%d %d %d",a,b,c);
 	break;
    case OP_ERRNNIL:
 	printf("%d %d",a,bx);
@@ -664,14 +516,8 @@ static void PrintCode(const Proto* f)
 	printf("%d",a);
 	break;
    case OP_EXTRAARG:
-	printf("%d",ax);
+	printf("%d",GETARG_Ax(i));
 	break;
-#if 0
-   default:
-	printf("%d %d %d",a,b,c);
-	printf(COMMENT "not handled");
-	break;
-#endif
   }
   printf("\n");
  }

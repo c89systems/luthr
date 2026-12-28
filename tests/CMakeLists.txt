@@ -1610,6 +1610,14 @@ add_test(NAME bytecode_compile COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${LUTHR_
 set_tests_properties(bytecode_compile PROPERTIES FIXTURES_SETUP bytecode LABELS runtime TIMEOUT 10)
 add_test(NAME bytecode_execute COMMAND luthr_test_host "${CMAKE_CURRENT_BINARY_DIR}/interpreter.luac")
 set_tests_properties(bytecode_execute PROPERTIES FIXTURES_REQUIRED bytecode LABELS "runtime;memcheck" TIMEOUT 10)
+add_test(NAME bytecode_listing COMMAND "${CMAKE_COMMAND}"
+  "-Dcompiler=$<TARGET_FILE:luthrc>" "-Drunner=${CMAKE_CROSSCOMPILING_EMULATOR}"
+  "-Dlaunch=${LUTHR_COMPILER_LAUNCH}" "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/BytecodeListing.cmake")
+set_tests_properties(bytecode_listing PROPERTIES FIXTURES_SETUP listing LABELS "runtime;smoke" TIMEOUT 10)
+add_test(NAME bytecode_listing_execute COMMAND luthr_test_host
+  "${CMAKE_CURRENT_BINARY_DIR}/listing.luac" checked)
+set_tests_properties(bytecode_listing_execute PROPERTIES FIXTURES_REQUIRED listing LABELS "runtime;smoke" TIMEOUT 10)
 
 add_subdirectory(e2e)
 

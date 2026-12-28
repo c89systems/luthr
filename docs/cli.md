@@ -344,7 +344,10 @@ luthrc -o - greet.lua | luthr - Luthr
 ```
 
 `-p` checks that the input loads. `-l` lists bytecode and a second `-l`
-requests the full listing. `-s` strips debug information from the output.
+requests the full listing. Some [listing comments](review-exceptions.md#compiler-listing-annotations)
+differ from those printed by Lua 5.5.1's `luac`.
+
+`-s` strips debug information from the output.
 The default filename is `luac.out`. Use `-o -` to write the compiled chunk
 to standard output. Either interpreter can run chunks compiled by the other
 compiler when the Lua bytecode format, byte order, and numeric representation

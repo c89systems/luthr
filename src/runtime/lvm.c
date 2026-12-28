@@ -1527,17 +1527,14 @@ luaAT_entry(static __attribute__((noinline)), void, createtable,
             (lua_State *L, CallInfo *ci, const Instruction *at, Instruction i,
              Instruction extra), (L, ci, at, i, extra)) {
   unsigned hash = cast_uint(GETARG_vB(i));
-  unsigned array = cast_uint(GETARG_vC(i));
+  unsigned array = luaP_tableoffset(i, &extra);
   const Proto *proto = ci_func(ci)->p;
   int reg = GETARG_A(i);
   LuaRecordShape keys = 0;
   Table *table;
   int tasklocal = 1;
   if (hash != 0) hash = 1u << (hash - 1);  /* log2(hash size) + 1 */
-  if (TESTARG_k(i)) {
-    lua_assert(GETARG_Ax(extra) != 0);
-    array += cast_uint(GETARG_Ax(extra)) * (MAXARG_vC + 1);
-  }
+  lua_assert(!TESTARG_k(i) || GETARG_Ax(extra) != 0);
   if (proto->sizerecords != 0) {
     const LuaRecordSite *site = luaF_recordsite(proto, cast_int(at - proto->code));
     if (site != NULL) {

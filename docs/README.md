@@ -12,7 +12,7 @@
 - [Runtime contract](runtime-contract.md) explains what stays synchronous, what can run concurrently and what the application must coordinate.
 - [Runtime architecture](parallel-state-design.md) describes the shared heap, stack ownership, scheduler, collector and native code generation.
 - [Native workers](native-worker-expansion.md) explains blocking calls, worker growth, affinity and retirement.
-- [Compatibility exceptions](review-exceptions.md) records the managed process and VM shutdown behavior.
+- [Compatibility exceptions](review-exceptions.md) covers compiler listings, managed processes and VM shutdown.
 
 ## Build, measure and distribute
 

@@ -1,5 +1,13 @@
 # Compatibility exceptions
 
+## Compiler listing annotations
+
+The comments in `luthrc -l` can differ from Lua 5.5.1's `luac -l` output.
+`NEWTABLE` shows the full array size and extended `SETLIST` shows the
+number of elements already stored. `SELF` names the method and `TAILCALL`
+shows `all in` for a variable number of arguments. These annotations appear
+only in the listing. The binary chunk format is unchanged.
+
 ## Pre-launch flushing in managed `io.popen`
 
 Ordinary `io.popen` flushes process-wide stdio before spawning as upstream Lua

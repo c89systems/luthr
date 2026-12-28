@@ -362,6 +362,15 @@ LUAI_DDEC(const lu_byte luaP_opmodes[NUM_OPCODES];)
 	 ((luaP_opmodes[GET_OPCODE(i)] & (1 << 6)) && GETARG_C(i) == 0))
 
 
+/* NEWTABLE and SETLIST extend the ten-bit vC with the next EXTRAARG.
+** SETLIST has no extra instruction when k is clear. */
+l_sinline unsigned luaP_tableoffset (Instruction i, const Instruction *next) {
+  unsigned value = cast_uint(GETARG_vC(i));
+  if (TESTARG_k(i))
+    value += cast_uint(GETARG_Ax(*next)) * (MAXARG_vC + 1);
+  return value;
+}
+
 LUAI_FUNC int luaP_isIT (Instruction i);
 LUAI_FUNC int luaP_usesregister (const Proto *p, int pc, int reg);
 LUAI_FUNC int luaP_shadowroot (const Instruction *pc, int reg);

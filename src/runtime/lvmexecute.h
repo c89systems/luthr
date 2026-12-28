@@ -786,17 +786,14 @@
       vmcase(OP_SETLIST) {
         StkId ra = RA(i);
         unsigned n = cast_uint(GETARG_vB(i));
-        unsigned last = cast_uint(GETARG_vC(i));
+        unsigned last = luaP_tableoffset(i, pc);
         if (n == 0)
           n = cast_uint(L->top.p - ra) - 1;  /* get up to the top */
         else
           L->top.p = ci->top.p;  /* correct top in case of emergency GC */
         readrange(ra, cast_int(n + 1));
         last += n;
-        if (TESTARG_k(i)) {
-          last += cast_uint(GETARG_Ax(*pc)) * (MAXARG_vC + 1);
-          pc++;
-        }
+        if (TESTARG_k(i)) pc++;
         ProtectNT(luaH_setlist(L, hvalue(s2v(ra)), ra, n, last));
         updatebase(ci);
         vmbreak;

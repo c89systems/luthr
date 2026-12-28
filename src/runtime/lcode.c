@@ -1929,7 +1929,7 @@ void luaK_settablesize (FuncState *fs, int pc, int ra, int asize, int hsize) {
 /*
 ** Emit a SETLIST instruction.
 ** 'base' is register that keeps table;
-** 'nelems' is #table plus those to be stored now;
+** 'nelems' counts the list elements already stored;
 ** 'tostore' is number of values (in registers 'base + 1',...) to add to
 ** table (or LUA_MULTRET to add up to stack top).
 */
