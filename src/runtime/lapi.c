@@ -2138,7 +2138,7 @@ LUA_API int lua_setiuservalue (lua_State *L, int idx, int n) {
     luaA_publish(L, gcvalue(o), s2v(L->top.p - 1));
     luaC_prewrite(L, &uvalue(o)->uv[n - 1].uv, s2v(L->top.p - 1));
     luaA_store(L, &uvalue(o)->uv[n - 1].uv, s2v(L->top.p - 1));
-    luaC_barrierback(L, gcvalue(o), s2v(L->top.p - 1));
+    luaC_barrier(L, gcvalue(o), s2v(L->top.p - 1));
     res = 1;
   }
   luaA_end(L, &scope);

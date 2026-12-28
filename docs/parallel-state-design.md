@@ -1564,9 +1564,22 @@ outstanding claims follow ordinary retirement under a stack reservation.
 
 Major marking uses rotating stamps. Young marking has separate state and
 uses remembered references from older objects. Sweep workers classify
-disjoint batches. Logical retirement and physical destruction have distinct
-lifetimes, so readers can complete with retained storage. Finalizers enter
-protected execution after the relevant collector boundary.
+disjoint batches. Finalizers enter protected execution after the relevant
+collector boundary.
+
+For objects that need deferred destruction, a sweep worker moves the
+batch's bytes from shared usage to retired storage before it publishes
+the queue under the world mutex. This gives the pacer credit immediately.
+The host's memory count still includes retired storage until the runtime
+accounts for its physical release. Helpers claim up to 64 objects at a
+time and free them outside the mutex. Each claim keeps its queue owner
+alive until the helper returns. An allocating helper can resume Lua when
+all remaining work is already claimed, even if a callback is still busy.
+
+The same write barrier can mark a new reference and remember its owner.
+When an old owner gains a young reference during minor marking, the
+collector remembers it for the next two minor scans even if the current
+scan saw the write.
 
 An old table in the `G_TOUCHED1` state is already scheduled for both
 upcoming young scans. Outside marking, a partition writer can store

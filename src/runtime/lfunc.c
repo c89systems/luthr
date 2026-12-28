@@ -1047,7 +1047,7 @@ static void lowerrecords (lua_State *L, Proto *p) {
       int store = pc + stores[i];
       if (keys != NULL) {
         obj2arr(keys, i, key);
-        luaC_barrierback(L, obj2gco(keys), key);
+        luaC_barrier(L, keys, key);
       }
       if (p->dispatch[store].opcode == OP_SETFIELD)
         p->dispatch[store].opcode = LUA_SETRECORD_0 + i;

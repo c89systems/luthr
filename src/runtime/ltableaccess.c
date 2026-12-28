@@ -414,7 +414,7 @@ void luaH_elementstore (lua_State *L, Table *table, Value *payload, lu_byte *tag
   tracewrite(L, payload, oldtag, value);
   luaO_storevalue(payload, value->value_);
   if (oldtag != value->tt_) __atomic_store_n(tag, value->tt_, __ATOMIC_RELEASE);
-  luaC_barrierback(L, obj2gco(table), value);
+  luaC_barrier(L, table, value);
 }
 
 void luaH_recordstore (lua_State *L, Table *table, Value *payload,
@@ -437,7 +437,7 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
     while (!__atomic_compare_exchange_n(word, &tags, next, 0,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED));
   }
-  luaC_barrierback(L, obj2gco(table), value);
+  luaC_barrier(L, table, value);
 }
 
 typedef struct LocalField {

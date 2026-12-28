@@ -2230,7 +2230,7 @@ static unsigned __attribute__((noinline)) fillcachedrows (
     if (birth.mark != LUA_TASK_PAGE_MARK) luaC_tracevalue(L, &value);
     storearraycell(table, index + i, &value);
     if (birth.mark != LUA_TASK_PAGE_MARK)
-      luaC_barrierback(L, obj2gco(table), &value);
+      luaC_barrier(L, table, &value);
   }
   luaC_linkcachedtablerun(L, table, &run, &birth, head);
   if (table->asize >= LUA_ARRAY_CARD_MIN) {
@@ -2849,7 +2849,7 @@ static void materializerecord (lua_State *L, Table *t) {
       inserted = insertkey(NULL, image.node, &key, &value);
       lua_assert(inserted);
       UNUSED(inserted);
-      luaC_barrierback(L, obj2gco(t), &key);
+      luaC_barrier(L, t, &key);
     }
   }
   __atomic_store_n(&t->arraydata, 0, __ATOMIC_RELEASE);
@@ -2942,7 +2942,7 @@ static void luaH_newkey (lua_State *L, Table *t, const TValue *key,
       rehash(L, t, key, value);  /* grow table */
       newcheckedkey(t, key, value);  /* insert key in grown table */
     }
-    luaC_barrierback(L, obj2gco(t), key);
+    luaC_barrier(L, t, key);
     /* for debugging only: any new key may force an emergency collection */
     condchangemem(L, (void)0, (void)0, 1);
   }
@@ -3852,7 +3852,7 @@ static int __attribute__((noinline)) appendpartarray (lua_State *L, Table *table
     storearrayinteger(table, arrayval(block, index), value);
   else setpartarray(block, index, value);
   publishpartblocks(table, part, growth);
-  luaC_barrierback(L, obj2gco(table), value);
+  luaC_barrier(L, table, value);
   return 1;
 }
 
@@ -4126,7 +4126,7 @@ static int __attribute__((noinline)) openarrayblock (
   }
   growth->page = NULL;
   __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
-  luaC_barrierback(L, obj2gco(table), value);
+  luaC_barrier(L, table, value);
   return 1;
 }
 
@@ -4155,7 +4155,7 @@ l_sinline void writepartvalue (lua_State *L, Table *table, LuaHashPart *part,
   if (iscollectable(value) &&
       (ttistable(value) || luaC_hastaskheap(L) || luaC_tracing(L) ||
        getage(table) != G_TOUCHED1))
-    luaC_objbarrierback(L, obj2gco(table), gcvalue(value));
+    luaC_objbarrier(L, table, gcvalue(value));
 }
 
 static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
@@ -4234,7 +4234,7 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     tracenodewrite(L, slot, value);
     luaO_storevalue(&node->u.value_, value->value_);
     if (keyisshrstr(node)) invalidatemethod(table, keystrval(node));
-    luaC_barrierback(L, obj2gco(table), value);
+    luaC_barrier(L, table, value);
     return 1;
   }
   revision = __atomic_load_n(&part->version, __ATOMIC_RELAXED);
@@ -4262,9 +4262,9 @@ static int writepartplain (lua_State *L, Table *table, LuaHashPart *part,
     }
     else notehashindex(part, arrayindex);
     if (ttisshrstring(key)) invalidatemethod(table, tsvalue(key));
-    luaC_barrierback(L, obj2gco(table), key);
+    luaC_barrier(L, table, key);
   }
-  luaC_barrierback(L, obj2gco(table), value);
+  luaC_barrier(L, table, value);
   __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
   return 1;
 }
@@ -4498,7 +4498,7 @@ static int writeinthash (lua_State *L, Table *table, LuaHashPart *part,
       if (packed != 0) __atomic_store_n(&target->tt_, LUA_VNIL, __ATOMIC_RELEASE);
       else setobj2t(L, target, value);
       __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
-      luaC_barrierback(L, obj2gco(table), value);
+      luaC_barrier(L, table, value);
     }
     __atomic_store_n(&part->version, revision + 2, __ATOMIC_RELEASE);
     return 1;
@@ -5202,8 +5202,8 @@ l_sinline LUA_ARM_INLINE int storeshortcell (lua_State *L, Table *table, Node *n
     }
     if (luaH_replacehashcell(cell, &old, epoch | replacement)) {
       if (tag == LUA_VEMPTY)
-        luaC_objbarrierback(L, obj2gco(table), obj2gco(name));
-      luaC_barrierback(L, obj2gco(table), value);
+        luaC_objbarrier(L, table, name);
+      luaC_barrier(L, table, value);
       return 1;
     }
     if ((old & LUA_HASH_CELL_EPOCH) == epoch)
@@ -5348,7 +5348,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
       return 1;
     }
     lua_assert(tagisempty(oldtag));
-    luaC_barrierback(L, obj2gco(table), key);
+    luaC_barrier(L, table, key);
     __atomic_store_n(&node->u.key_tt, ctb(LUA_VSHRSTR), __ATOMIC_RELEASE);
   }
   if (node != NULL) {
@@ -5647,7 +5647,7 @@ l_sinline int privatefield (lua_State *L, Table *table, const TValue *key,
     luaC_tracevalue(L, slot);
   }
   if (!retained && isempty(slot) && !ttisnil(value))
-    luaC_barrierback(L, obj2gco(table), key);
+    luaC_barrier(L, table, key);
   setnodevalue(NULL, nodefromval(slot), value);
   return 1;
 }
@@ -5697,7 +5697,7 @@ l_sinline int privatestoreslot (lua_State *L, Table *table, const TValue *key,
     if (ttisnil(key) || ttisfloat(key) || needsstringkey(key)) return 0;
     if (!ttisnil(value)) {
       if (!insertkey(L, table->node, key, value)) return 0;
-      luaC_barrierback(L, obj2gco(table), key);
+      luaC_barrier(L, table, key);
     }
   }
   else rawfinishset(L, table, key, value, result);
@@ -5738,11 +5738,11 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
       uint64_t state = luaC_tablestate(t);
       if (!luaC_tasktablestate(t, state) ||
           !retaintaskentry(L, t, state, key, value)) {
-        luaC_barrierback(L, obj2gco(t), key);
-        luaC_barrierback(L, obj2gco(t), value);
+        luaC_barrier(L, t, key);
+        luaC_barrier(L, t, value);
       }
     }
-    else luaC_barrierback(L, obj2gco(t), value);
+    else luaC_barrier(L, t, value);
   }
   /* Failure has not changed any key, value or image. Restore that version;
   ** the rooted fallback will publish the operation's single committed image. */
@@ -6290,7 +6290,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
   if (keys != 0) {
     if (assignrecord(L, t, keys, key, value, raw)) {
       invalidatekey(t, key);
-      luaC_barrierback(L, obj2gco(t), value);
+      luaC_barrier(L, t, value);
       return 1;
     }
     if (!raw && t->metatable != NULL) return 0;
@@ -6337,7 +6337,7 @@ int luaH_assignowned (lua_State *L, Table *t, const TValue *key, TValue *value,
     rawfinishset(L, t, key, value, hres);
   }
   invalidatekey(t, key);
-  luaC_barrierback(L, obj2gco(t), value);
+  luaC_barrier(L, t, value);
   return 1;
 }
 
@@ -7531,7 +7531,7 @@ void luaH_setint (lua_State *L, Table *t, lua_Integer key, TValue *value) {
   luaA_begin(L, obj2gco(t), &scope);
   if (!ttisnil(&rooted_value.value)) materializerecord(L, t);
   rawsetint(L, t, key, &rooted_value.value);
-  luaC_barrierback(L, obj2gco(t), &rooted_value.value);
+  luaC_barrier(L, t, &rooted_value.value);
   luaA_end(L, &scope);
  done:
   luaR_poproot(L, &owner);

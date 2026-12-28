@@ -15,7 +15,7 @@ l_sinline void storelist (lua_State *L, Table *t, StkId base,
     if (tracing && (*getArrTag(t, index) & BIT_ISCOLLECTABLE))
       luaC_traceobject(L, getArrVal(t, index)->gc);
     obj2arr(t, index, value);
-    luaC_barrierback(L, obj2gco(t), value);
+    luaC_barrier(L, t, value);
   }
 }
 

@@ -439,31 +439,20 @@ static GCObject *newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset,
   luaC_initmark(o, luaC_newmark(g));
   o->tt = tt;
   o->next = NULL;
+  lua_assert(tt != LUA_VTABLE ||
+             (offset == 0 && luaMP_page(cast(LuaAllocBlock *, p) - 1) != NULL));
   if (tt == LUA_VLNGSTR) gco2ts(o)->extra = 0;
+  else if (tt == LUA_VUSERDATA) gco2u(o)->task_flags = 0;
   collector = luaW_iscollector(L);
+  /* A task may own the object even when it could not get a private page.
+  ** Decide once, before publishing any allocation or sweep membership. */
+  if (tasklocal && !collector && L->task_owner != NULL &&
+      luaC_taskallocate(L, o, sz)) return o;
   if (tt == LUA_VTABLE) {
-    lua_assert(offset == 0 && luaMP_page(cast(LuaAllocBlock *, p) - 1) != NULL);
-    if (tasklocal && !collector && L->task_owner != NULL &&
-        luaC_taskallocate(L, o, sz))
-      return o;
     publishnewtable(L, o, collector);
     return o;
   }
-  if (tt == LUA_VUSERDATA) {
-    LuaAllocBlock *block = cast(LuaAllocBlock *, p) - 1;
-    LuaAllocPage *page = luaMP_page(block);
-    gco2u(o)->task_flags = 0;
-    if (tasklocal && !collector && L->task_owner != NULL &&
-        luaC_taskallocate(L, o, sz)) return o;
-    if (page != NULL) {
-      lua_assert(offset == 0);
-      publishslot(L, block, page);
-      return o;
-    }
-  }
-  if (tasklocal && !collector && L->task_owner != NULL &&
-      luaC_taskallocate(L, o, sz)) return o;
-  if (tt == LUA_VLNGSTR && tasklocal) {
+  if (tt == LUA_VUSERDATA || (tt == LUA_VLNGSTR && tasklocal)) {
     LuaAllocBlock *block = cast(LuaAllocBlock *, p) - 1;
     LuaAllocPage *page = luaMP_page(block);
     lua_assert(offset == 0);
@@ -733,8 +722,9 @@ static void reallymarkobject (global_State *g, GCObject *o) {
   }
 }
 
-/* Shared root/barrier publication owns world.mutex or quiescence. Strings
-** are immutable leaves; all other payloads are queued for a scanner. */
+/* The trace coordinator seeds the queues before admitting scanners.
+** Concurrent batches publish under trace_mutex. Strings are immutable
+** leaves and all other payloads are queued for a scanner. */
 void luaC_linktrace (global_State *g, GCObject *o) {
   if (novariant(o->tt) == LUA_TSTRING) {
     g->GCmarked += luaC_objsize(o);
@@ -1112,6 +1102,15 @@ void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   }
 }
 
+/* Only a payload scan consumes a remembered age. A write during marking
+** needs both subsequent minor scans even if this scan sees the write. */
+l_sinline unsigned scannedage (unsigned age) {
+  if (age == G_TOUCHED0) return G_TOUCHED1;
+  if (age == G_TOUCHED1) return G_TOUCHED2;
+  if (age == G_TOUCHED2) return G_OLD;
+  return age;
+}
+
 /* Retain link ownership until both age consumption and the remembered-list
 ** decision are committed. A writer either updates the age of our queued
 ** owner, or claims a released link; it can never publish our private link. */
@@ -1124,9 +1123,7 @@ luaAT_entry(, void, luaC_finishstrong,
     unsigned age = marked & AGEBITS;
     if (luaC_kind(work->global) == KGC_GENMINOR) {
       if (old_edges && age == G_SURVIVAL) age = G_SURVIVAL_CLEAN;
-      else if (age == G_TOUCHED0) age = G_TOUCHED1;
-      else if (age == G_TOUCHED1) age = G_TOUCHED2;
-      else if (age == G_TOUCHED2) age = G_OLD;
+      else age = scannedage(age);
     }
     remember = luaC_kind(work->global) == KGC_GENMINOR &&
                (age == G_TOUCHED1 || age == G_TOUCHED2);
@@ -1432,9 +1429,8 @@ static void blacken (LuaTraceWork *work, GCObject *o) {
   nw2black(o);
   if (luaC_kind(work->global) == KGC_GENMINOR) {
     unsigned age = getage(o);
-    if (age == G_TOUCHED0) setage(o, G_TOUCHED1);
-    else if (age == G_TOUCHED1) setage(o, G_TOUCHED2);
-    else if (age == G_TOUCHED2) setage(o, G_OLD);
+    unsigned next = scannedage(age);
+    if (next != age) setage(o, next);
   }
 }
 
@@ -2111,9 +2107,8 @@ int luaC_readystack (global_State *g, uintptr_t stack) {
   return ready;
 }
 
-/* Both walks own only collection links and atomic colours, never payloads.
-** Publication of new registrations requires a rendezvous, so it cannot change
-** these links while this admitted batch holds world.mutex. */
+/* The trace mutex serializes this cursor with finalizer dequeue.
+** New registrations join the list only at a rendezvous. */
 static unsigned pendingfinalizers (global_State *g, unsigned limit) {
   LuaTracePlan *plan = &g->trace_plan;
   unsigned count = 0;

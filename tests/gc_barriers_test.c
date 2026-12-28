@@ -158,26 +158,41 @@ static void mixed(lua_State *L) {
   lua_newtable(L);
   lua_pushnil(L);
   lua_pushcclosure(L, closure, 1);
+  lua_newuserdatauv(L, 8, 2);
   prepare(L);
-  require(isblack(G(L), object(L, 1)) && isblack(G(L), object(L, 2)));
+  for (int i = 1; i <= 3; ++i)
+    require(isblack(G(L), object(L, i)));
   lua_newtable(L);
   lua_newtable(L);
-  /* Sharing child 3 must not suppress either owner's publication or the
-   * table's independent second edge. */
-  lua_pushvalue(L, 3);
-  require(lua_setupvalue(L, 2, 1) != NULL);
-  lua_pushvalue(L, 3);
-  lua_rawseti(L, 1, 1);
+  /* All three owners share one child. Each second edge must also survive
+   * after the stack drops its last direct reference. */
   lua_pushvalue(L, 4);
+  require(lua_setupvalue(L, 2, 1) != NULL);
+  lua_pushvalue(L, 4);
+  lua_rawseti(L, 1, 1);
+  lua_pushvalue(L, 5);
   lua_rawseti(L, 1, 2);
+  lua_pushvalue(L, 4);
+  require(lua_setiuservalue(L, 3, 1));
+  lua_newtable(L);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, -2, 1);
+  require(lua_setiuservalue(L, 3, 2));
   drain(L);
-  require(recorded(L, 1) && recorded(L, 2));
-  lua_settop(L, 2);
+  require(recorded(L, 1) && recorded(L, 2) && recorded(L, 3));
+  lua_settop(L, 3);
+  if (luaC_kind(G(L)) == KGC_GENMINOR) {
+    lua_gc(L, LUA_GCSTEP, (size_t)0);
+    lua_gc(L, LUA_GCSTEP, (size_t)0);
+  }
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_rawgeti(L, 1, 2) == LUA_TTABLE);
   lua_pop(L, 1);
   require(lua_rawgeti(L, 1, 1) == LUA_TTABLE);
   require(lua_getupvalue(L, 2, 1) != NULL && lua_rawequal(L, -1, -2));
+  require(lua_getiuservalue(L, 3, 1) == LUA_TTABLE && lua_rawequal(L, -1, -2));
+  require(lua_getiuservalue(L, 3, 2) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
 }
 
 enum { OWNERS = 160, ACTORS = 4, WRITES = 256 };

@@ -714,17 +714,13 @@ l_sinline LUA_ARM_INLINE int luaC_barrierneeded (lua_State *L, GCObject *owner,
   return (referent & AGEBITS) <= G_SURVIVAL_CLEAN;
 }
 
+/* A single write can both shade a referent and remember its owner. */
 #define luaC_objbarrier(L,p,o) \
         (luaC_barrierneeded(L, obj2gco(p), obj2gco(o)) ? \
          luaC_syncbarrier(L, obj2gco(p), obj2gco(o)) : cast_void(0))
 
 #define luaC_barrier(L,p,v) (  \
 	iscollectable(v) ? luaC_objbarrier(L,p,gcvalue(v)) : cast_void(0))
-
-#define luaC_objbarrierback(L,p,o) luaC_objbarrier(L,p,o)
-
-#define luaC_barrierback(L,p,v) (  \
-	iscollectable(v) ? luaC_objbarrierback(L, p, gcvalue(v)) : cast_void(0))
 
 LUAI_FUNC void luaC_fix (lua_State *L, GCObject *o);
 LUAI_FUNC void luaC_freeallobjects (lua_State *L);
@@ -856,7 +852,7 @@ LUAI_FUNC void luaC_finishstrong (LuaTraceWork *, GCObject *, int old_edges);
 LUAI_FUNC int luaC_scanvalues (lua_State *, LuaTraceWork *, GCObject *);
 LUAI_FUNC unsigned luaC_objectchunk (GCObject *, unsigned, unsigned,
                                      GCObject **);
-/* Claims/publication hold world.mutex; scanning owns only the local batch. */
+/* Claims and publication hold trace_mutex. Scanning owns the local batch. */
 LUAI_FUNC void luaC_claimtrace (lua_State *L, LuaTraceWork *work, unsigned limit);
 LUAI_FUNC void luaC_scantrace (lua_State *L, LuaTraceWork *work, unsigned limit);
 LUAI_FUNC void luaC_publishtrace (lua_State *L, LuaTraceWork *work);
