@@ -660,8 +660,8 @@ static void init_task(struct pool *pool, struct task *task, int id,
     require(task->fiber.execution.policy != NULL);
   }
   if (run == NULL)
-    require(luaTK_admit(task->state, &task->root, &task->fiber.execution) ==
-            LUA_OK);
+    require(luaTK_admit(task->state, id < 2 ? 2 : 0, &task->root,
+                        &task->fiber.execution) == LUA_OK);
 }
 static void collect_task(struct task *task) {
   if (task->root.global != NULL) {
@@ -1505,8 +1505,8 @@ static int exercise_stream(const char *name) {
                                    &task->fiber.execution.policy));
       require(task->fiber.execution.policy != NULL);
     }
-    require(luaTK_admit(task->state, &task->root, &task->fiber.execution) ==
-            LUA_OK);
+    require(luaTK_admit(task->state, id < 2 ? 2 : 0, &task->root,
+                        &task->fiber.execution) == LUA_OK);
   }
   if (foreign) {
     char script[256];

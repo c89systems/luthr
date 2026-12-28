@@ -5889,7 +5889,7 @@ static void retract_during_collection(struct fixture *f, int generational) {
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   lua_State *child = lua_newthread(f->main);
   require(luaL_loadstring(child, "return 42") == LUA_OK);
-  require(luaTK_admit(child, &task->root, &task->fiber.execution) == LUA_OK);
+  require(luaTK_admit(child, 0, &task->root, &task->fiber.execution) == LUA_OK);
   require(pthread_create(&collector, NULL, collect_during_admission, child) ==
           0);
   meet_peer();

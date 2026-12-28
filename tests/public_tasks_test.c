@@ -420,6 +420,7 @@ static void prepared(struct fixture *f) {
   luthr_lua_state *child;
   luthr_lua_task_result result;
   luthr_lua_scheduler_stats stats;
+  int results;
   init(f, 0);
   execute(f, "shared={}");
   child = luthr_lua_newthread(f->state);
@@ -428,6 +429,11 @@ static void prepared(struct fixture *f) {
   push_integer(child, 42);
   luthr_lua_getglobal(f->state, "shared");
   luthr_lua_xmove(f->state, child, 1);
+  require(luthr_lua_task_submit(f->scheduler, child, 1, NULL, &f->tasks[0]) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(luthr_lua_task_submit(f->scheduler, child, 3, NULL, &f->tasks[0]) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(f->tasks[0] == NULL && luthr_lua_gettop(child) == 3);
   require(luthr_lua_task_submit(f->scheduler, child, 2, NULL, &f->tasks[0]) ==
           LUTHR_LUA_RUNTIME_OK);
   luthr_lua_pop(f->state, 1);
@@ -440,6 +446,24 @@ static void prepared(struct fixture *f) {
   luthr_lua_getfield(f->state, -1, "value");
   require(integer(f->state, -1) == 42);
   luthr_lua_settop(f->state, 0);
+  require(luthr_lua_task_free(f->tasks[0]) == LUTHR_LUA_RUNTIME_OK);
+
+  child = luthr_lua_newthread(f->state);
+  require(luthr_lua_l_loadstring(child, "return coroutine.yield() + 1") ==
+          LUTHR_LUA_OK);
+  require(luthr_lua_resume(child, NULL, 0, &results) == LUTHR_LUA_YIELD);
+  require(results == 0);
+  require(luthr_lua_task_submit(f->scheduler, child, 1, NULL, &f->tasks[0]) ==
+          LUTHR_LUA_RUNTIME_ERR_ARG);
+  require(f->tasks[0] == NULL && luthr_lua_gettop(child) == 0);
+  push_integer(child, 41);
+  require(luthr_lua_task_submit(f->scheduler, child, 1, NULL, &f->tasks[0]) ==
+          LUTHR_LUA_RUNTIME_OK);
+  luthr_lua_pop(f->state, 1);
+  (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_task_collect(f->tasks[0], f->state, &result) ==
+          LUTHR_LUA_RUNTIME_OK);
+  require(result.result_count == 1 && integer(f->state, -1) == 42);
   require(luthr_lua_task_free(f->tasks[0]) == LUTHR_LUA_RUNTIME_OK);
   finish(f);
 }

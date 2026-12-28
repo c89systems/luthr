@@ -268,10 +268,22 @@ static int driverstopped (lua_State *L) {
   return stopped;
 }
 
+/* Check the resume frame while we own the stack, before a worker can run.
+** A yielded frame retains its locals and any pending close handlers. */
+static int resumable (lua_State *L, int nargs) {
+  StkId first = L->ci->func.p + 1;
+  if (nargs < 0) return 0;
+  if (L->status == LUA_YIELD)
+    return L->top.p - first >= nargs && L->tbclist.p < L->top.p - nargs;
+  return L->status == LUA_OK && L->ci == &L->base_ci &&
+         L->top.p - first - 1 == nargs && L->tbclist.p < first &&
+         ttisfunction(s2v(first));
+}
+
 /* A private cached child already has its gate reserved. The spawning
 ** parent supplies participation and barriers until the new root is live. */
-static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
-                  lua_State *parent) {
+static int admit (lua_State *L, int nargs, LuaTaskRoot *task,
+                  LuaExecution *execution, lua_State *parent) {
   pthread_mutex_t *control = luaTK_control(G(L), task);
   int status = LUA_TK_INVALID;
   if (task->phase != LUA_TASK_UNUSED || execution == NULL ||
@@ -287,10 +299,7 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
       __atomic_load_n(&L->operation, __ATOMIC_ACQUIRE) == NULL &&
       __atomic_load_n(&L->owned_operations, __ATOMIC_ACQUIRE) == 0 &&
       L->resume_active == 0 && L->close_active == 0 &&
-      (L->status == LUA_YIELD ||
-       (L->status == LUA_OK && L->ci == &L->base_ci &&
-        L->top.p > L->ci->func.p + 1 &&
-        ttisfunction(s2v(L->ci->func.p + 1))))) {
+      resumable(L, nargs)) {
     LuaTaskRoot *expected = NULL;
     if (!__atomic_compare_exchange_n(&execution->task, &expected, task, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -318,14 +327,15 @@ static int admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution,
   return status;
 }
 
-int luaTK_admit (lua_State *L, LuaTaskRoot *task, LuaExecution *execution) {
-  return admit(L, task, execution, NULL);
+int luaTK_admit (lua_State *L, int nargs, LuaTaskRoot *task,
+                 LuaExecution *execution) {
+  return admit(L, nargs, task, execution, NULL);
 }
 
-int luaTK_readmit (lua_State *parent, lua_State *L, LuaTaskRoot *task,
-                   LuaExecution *execution) {
+int luaTK_readmit (lua_State *parent, lua_State *L, int nargs,
+                   LuaTaskRoot *task, LuaExecution *execution) {
   lua_assert(task->detached && L->private_spawn && G(parent) == G(L));
-  return admit(L, task, execution, parent);
+  return admit(L, nargs, task, execution, parent);
 }
 
 static void releaseowner (lua_State *thread) {

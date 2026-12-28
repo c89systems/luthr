@@ -86,7 +86,12 @@ VM and invalidates the host's scheduler pointer. Detached work can keep
 running until VM shutdown cancels and retires it.
 
 Use `luthr_lua_task_submit()` to hand the scheduler a prepared coroutine
-and arguments. A scheduled Lua yield hands off execution and discards
+and arguments. On a fresh coroutine, put the function at index 1 followed
+by exactly `nargs` arguments. On a yielded coroutine, the top `nargs` values
+become the resume arguments. If the count is invalid, submission returns
+`LUTHR_LUA_RUNTIME_ERR_ARG` and the host retains the unchanged stack.
+
+A scheduled Lua yield hands off execution and discards
 intermediate values. Use ordinary `lua_resume` when the host needs to
 inspect a yield or provide values at the next resume. The convenience
 function `luthr_lua_task_submit_buffer()` loads a chunk without replacing

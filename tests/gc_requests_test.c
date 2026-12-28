@@ -317,7 +317,7 @@ static void late_task_root(lua_State *L) {
   /* Admission transfers the last strong reference after initial root discovery
    * and before scanners or entering mutators can take stack snapshots. */
   require(!luaC_scanready(G(L)) && iswhite(G(L), task));
-  require(luaTK_admit(task, &root, &execution) == LUA_OK);
+  require(luaTK_admit(task, 0, &root, &execution) == LUA_OK);
   lua_pop(L, 1);
   lua_unlock(mutator);
   require(pthread_mutex_lock(&fixture.mutex) == 0);

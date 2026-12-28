@@ -197,8 +197,8 @@ static void create_task(int index) {
   lua_pushvalue(state, -2);
   lua_xmove(state, child, 1);
   test->alloc.deny = 1; /* Registration itself cannot require an allocation. */
-  require(luaTK_admit(child, &test->tasks[index], &test->executions[index]) ==
-          LUA_OK);
+  require(luaTK_admit(child, 0, &test->tasks[index],
+                      &test->executions[index]) == LUA_OK);
   test->alloc.deny = 0;
   require(test->alloc.failures == 0);
   lua_settop(state, 0);
@@ -396,18 +396,19 @@ static void *run(void *context) {
     execute(test->main, "selfclosing=true");
   if (strstr(test->mode, "oom") != NULL)
     execute(test->main, "oom=true");
-  require(luaTK_admit(test->main, &other, &test->executions[0]) ==
+  require(luaTK_admit(test->main, 0, &other, &test->executions[0]) ==
           LUA_TK_INVALID);
   for (index = 0; index < 2; ++index)
     create_task(index);
-  require(luaTK_admit(test->tasks[0].thread, &other, &test->executions[1]) ==
+  require(luaTK_admit(test->tasks[0].thread, 0, &other, &test->executions[1]) ==
           LUA_TK_INVALID);
-  require(luaTK_admit(test->tasks[0].thread, &test->tasks[0],
+  require(luaTK_admit(test->tasks[0].thread, 0, &test->tasks[0],
                       &test->executions[0]) == LUA_TK_INVALID);
   {
     lua_State *spare = lua_newthread(test->main);
     lua_pushcfunction(spare, forty_two);
-    require(luaTK_admit(spare, &other, &test->executions[0]) == LUA_TK_INVALID);
+    require(luaTK_admit(spare, 0, &other, &test->executions[0]) ==
+            LUA_TK_INVALID);
     lua_pop(test->main, 1);
   }
   for (index = 0; index < 2; ++index) {
@@ -423,7 +424,7 @@ static void *run(void *context) {
   require(luaCB_init(test->main, &callback, 0) == LUA_OK);
   require(luaCB_call(&callback, &test->executions[0], callback_invoke, NULL,
                      NULL, 0) == LUA_CB_INVALID);
-  require(luaTK_admit(callback.first.thread, &other, &test->executions[0]) ==
+  require(luaTK_admit(callback.first.thread, 0, &other, &test->executions[0]) ==
           LUA_TK_INVALID);
   luaCB_revoke(&callback);
   require(luaCB_destroy(test->main, &callback) == LUA_OK);
@@ -546,7 +547,7 @@ static void *run(void *context) {
   {
     lua_State *child = lua_newthread(test->main);
     lua_pushcfunction(child, forty_two);
-    require(luaTK_admit(child, &other, &test->executions[0]) == LUA_OK);
+    require(luaTK_admit(child, 0, &other, &test->executions[0]) == LUA_OK);
     drive(&other);
     require(luaTK_collect(test->main, &other, &status, &results) == LUA_OK);
     require(status == LUA_OK && results == 1 &&
@@ -563,7 +564,7 @@ static void *run(void *context) {
                                    "coroutine.yield(1); "
                                    "graph[42].value = graph[512].value + 1; "
                                    "return graph") == LUA_OK);
-    require(luaTK_admit(child, &task, &test->executions[0]) == LUA_OK);
+    require(luaTK_admit(child, 0, &task, &test->executions[0]) == LUA_OK);
     drive(&task);
     require(luaTK_collect(test->main, &task, &status, &results) == LUA_OK);
     require(status == LUA_OK && results == 1 && lua_gettop(child) == 0);

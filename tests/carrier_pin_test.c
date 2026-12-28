@@ -95,7 +95,7 @@ static void *run(void *context) {
   require(state != NULL);
   child = lua_newthread(state);
   require(luaL_loadstring(child, "return 42") == LUA_OK);
-  require(luaTK_admit(child, &task, &test->execution) == LUA_TK_INVALID);
+  require(luaTK_admit(child, 0, &task, &test->execution) == LUA_TK_INVALID);
   require(task.global == NULL && child->task_owner == NULL);
   /* Independent resources can close in either order. */
   require(luaQ_unpincarrier(&test->outer) == LUA_OK);

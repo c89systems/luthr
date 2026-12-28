@@ -3070,7 +3070,7 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     task->root.shard = cast_byte(task->home % LUA_TASK_SHARDS);
   }
   /* Admission may wait for GC. The VM owns every root before publication. */
-  status = luaTK_admit(L, &task->root, execution);
+  status = luaTK_admit(L, nargs, &task->root, execution);
   if (status != LUA_OK) {
     luaCT_unmap(luaCT_release(&task->fiber));
     return status;
@@ -3194,7 +3194,8 @@ int luaSC_tryspawn (lua_State *L, int entries, int linger) {
   if (luaCT_create(&task->fiber, stack, taskentry, task) == 0) {
     configureexecution(s, task);
     task->root.shard = cast_byte((slot - s->slots) % LUA_TASK_SHARDS);
-    if (luaTK_readmit(L, child, &task->root, &task->fiber.execution) == LUA_OK) {
+    if (luaTK_readmit(L, child, entries - 1, &task->root,
+                      &task->fiber.execution) == LUA_OK) {
       /* Transfer the pin to the registry before publishing runnable work. */
       __atomic_fetch_sub(&child->operation_roots, 1, __ATOMIC_RELEASE);
       luaX_endreserve(child, 1);

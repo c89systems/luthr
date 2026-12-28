@@ -134,9 +134,9 @@ l_sinline LuaTaskRoot *luaTK_pendingstop (lua_State *L) {
 ** Admission uses a fresh/yielded child owned by the embedding caller. The VM
 ** outlives every operation, and the caller retains a Lua root until admission.
 ** No allocation or function/result copying is needed. */
-LUAI_FUNC int luaTK_readmit (lua_State *parent, lua_State *, LuaTaskRoot *,
-                             LuaExecution *);
-LUAI_FUNC int luaTK_admit (lua_State *L, LuaTaskRoot *task,
+LUAI_FUNC int luaTK_readmit (lua_State *parent, lua_State *, int nargs,
+                             LuaTaskRoot *, LuaExecution *);
+LUAI_FUNC int luaTK_admit (lua_State *L, int nargs, LuaTaskRoot *task,
                            LuaExecution *execution);
 /* Retract an admission whose driver has never been published. */
 LUAI_FUNC void luaTK_unadmit (LuaTaskRoot *task);

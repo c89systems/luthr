@@ -277,11 +277,13 @@ static void create_tasks(struct fixture *test) {
   lua_xmove(state, child, 1);
   test->executions[0].context = test;
   test->executions[0].poll = poll;
-  require(luaTK_admit(child, &test->roots[0], &test->executions[0]) == LUA_OK);
+  require(luaTK_admit(child, 0, &test->roots[0], &test->executions[0]) ==
+          LUA_OK);
   lua_settop(state, 0);
   child = lua_newthread(state);
   require(luaL_loadstring(child, "return 42") == LUA_OK);
-  require(luaTK_admit(child, &test->roots[1], &test->executions[1]) == LUA_OK);
+  require(luaTK_admit(child, 0, &test->roots[1], &test->executions[1]) ==
+          LUA_OK);
   lua_settop(state, 0);
 }
 static void *run_actor(void *context) {
@@ -357,9 +359,9 @@ static void *admission_actor(void *context) {
     waitfor(test);
   unlock(test);
   test->status[actor->index] =
-      actor->index == 0
-          ? luaTK_admit(test->candidate, &test->roots[0], &test->executions[0])
-          : luaTK_shutdown(G(test->main));
+      actor->index == 0 ? luaTK_admit(test->candidate, 0, &test->roots[0],
+                                      &test->executions[0])
+                        : luaTK_shutdown(G(test->main));
   return NULL;
 }
 static void admission(struct fixture *test) {
@@ -394,7 +396,7 @@ static void admission(struct fixture *test) {
   } else {
     accepted = before || gate;
     if (accepted)
-      require(luaTK_admit(child, &test->roots[0], &test->executions[0]) ==
+      require(luaTK_admit(child, 0, &test->roots[0], &test->executions[0]) ==
               LUA_OK);
     if (gate) {
       /* Host shutdown must return while another owner retains a state gate. */
@@ -412,10 +414,10 @@ static void admission(struct fixture *test) {
       test->alloc.deny = 0;
     }
     if (!accepted)
-      require(luaTK_admit(child, &test->roots[0], &test->executions[0]) ==
+      require(luaTK_admit(child, 0, &test->roots[0], &test->executions[0]) ==
               LUA_TK_INVALID);
   }
-  require(luaTK_admit(yielded, &test->roots[1], &test->executions[1]) ==
+  require(luaTK_admit(yielded, 0, &test->roots[1], &test->executions[1]) ==
           LUA_TK_INVALID);
   require(test->roots[1].phase == LUA_TASK_UNUSED &&
           test->roots[1].global == NULL && test->executions[1].task == NULL &&
@@ -671,7 +673,7 @@ static void *run(void *context) {
     lua_State *child = lua_newthread(state);
     require(luaL_loadstring(child, "return 42") == LUA_OK);
     require(luaTK_shutdown(G(state)) == LUA_OK);
-    require(luaTK_admit(child, &rejected, &execution) == LUA_TK_INVALID);
+    require(luaTK_admit(child, 0, &rejected, &execution) == LUA_TK_INVALID);
     require(rejected.phase == LUA_TASK_UNUSED && rejected.global == NULL &&
             execution.task == NULL && child->task_owner == NULL);
     require(luaTK_shutdown(G(state)) == LUA_OK);

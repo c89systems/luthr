@@ -168,7 +168,7 @@ static int pinned(lua_State *state) {
 static void admit(struct fixture *test, int id, const char *source) {
   lua_State *child = lua_newthread(test->main);
   require(luaL_loadstring(child, source) == LUA_OK);
-  require(luaTK_admit(child, &test->tasks[id], &test->executions[id]) ==
+  require(luaTK_admit(child, 0, &test->tasks[id], &test->executions[id]) ==
           LUA_OK);
   lua_settop(test->main, 0);
 }

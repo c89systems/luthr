@@ -159,7 +159,9 @@ luthr_lua_runtime_status
 luthr_lua_scheduler_drain(luthr_lua_scheduler *scheduler);
 
 /* Adopt a child with nargs arguments on its stack. A fresh child needs a
- * function below the arguments. A yielded child resumes with them.
+ * function at index 1 followed by exactly nargs arguments. A yielded child
+ * resumes with the top nargs values. An invalid argument count returns
+ * ERR_ARG and leaves the child available for correction and retry.
  * The host keeps its Lua root until admission succeeds, then stops accessing
  * that coroutine. Final outcomes are retained until collection; ordinary Lua
  * yields become scheduling handoffs and their yielded values are discarded. */

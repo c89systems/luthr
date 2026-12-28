@@ -227,7 +227,7 @@ static void no_requests(lua_State *state) {
   require(luaL_loadstring(thread,
                           "local n=0; for i=1,2000 do n=n+i end; return n") ==
           LUA_OK);
-  require(luaTK_admit(thread, &task, &execution) == LUA_OK);
+  require(luaTK_admit(thread, 0, &task, &execution) == LUA_OK);
   context.execution = &execution;
   previous = luaE_setnativestackcontext(&context);
   status = luaTK_resume(&task, 0, &results);

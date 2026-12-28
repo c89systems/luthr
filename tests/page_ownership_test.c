@@ -288,7 +288,7 @@ static void coroutine_cache(lua_State *L, int unwind) {
   lua_pop(first, 1);
   LuaStringCache *strings = first->strcache;
   require(strings != NULL);
-  require(luaTK_admit(first, &task, &execution) == LUA_OK);
+  require(luaTK_admit(first, 0, &task, &execution) == LUA_OK);
   require(!first->host_cache && first->strcache == strings);
   context.execution = &execution;
   previous = luaE_setnativestackcontext(&context);
@@ -365,7 +365,7 @@ static void busy_cache(lua_State *L, struct fixture *f) {
   int status, results;
   unsigned pool;
   require(luaL_loadstring(worker, "return 17") == LUA_OK);
-  require(luaTK_admit(worker, &test.task, &test.execution) == LUA_OK);
+  require(luaTK_admit(worker, 0, &test.task, &test.execution) == LUA_OK);
   test.fixture = f;
   require(pthread_create(&holder, NULL, hold_cache, &test) == 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
