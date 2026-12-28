@@ -3213,12 +3213,7 @@ static void createmetatable (lua_State *L) {
 ** Open string library
 */
 LUAMOD_API int luaopen_string (lua_State *L) {
-  const luaL_Reg *entry;
-  luaL_newlibtable(L, strlib);
-  for (entry = strlib; entry->name != NULL; ++entry) {
-    luaQ_pushmanaged(L, entry->func, 0);
-    lua_setfield(L, -2, entry->name);
-  }
+  luaL_newmanagedlib(L, strlib);
   cachestringranges(L);
   createmetatable(L);
   return 1;

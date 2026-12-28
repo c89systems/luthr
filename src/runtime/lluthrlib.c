@@ -10,6 +10,7 @@
 
 #include "lua.h"
 #include "lauxlib.h"
+#include "lauxowned.h"
 #include "lbuiltin.h"
 #include "lcall.h"
 #include "lexec.h"
@@ -161,11 +162,6 @@ int luaB_openluthr (lua_State *L) {
     {"wait_random_ready", luthr_waitrandomready},
     {NULL, NULL}
   };
-  const luaL_Reg *entry;
-  luaL_newlibtable(L, funcs);
-  for (entry = funcs; entry->name != NULL; ++entry) {
-    luaQ_pushmanaged(L, entry->func, 0);
-    lua_setfield(L, -2, entry->name);
-  }
+  luaL_newmanagedlib(L, funcs);
   return 1;
 }

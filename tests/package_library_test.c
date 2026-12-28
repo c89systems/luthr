@@ -223,7 +223,17 @@ static int native_searcher(lua_State *state) {
   lua_pushcfunction(state, native_loader);
   return 1;
 }
+static int read_captures(lua_State *state) {
+  require(luaQ_current() != NULL && luaQ_current()->native_depth != 0);
+  lua_pushvalue(state, lua_upvalueindex(1));
+  lua_pushvalue(state, lua_upvalueindex(2));
+  return 2;
+}
 static void admission(struct fixture *test) {
+  static const luaL_Reg functions[] = {{"first", read_captures},
+                                       {"placeholder", NULL},
+                                       {"second", read_captures},
+                                       {NULL, NULL}};
   LuaExecution execution = {0};
   NativeStackContext *previous = luaE_getnativestackcontext(),
                      context = *previous;
@@ -232,6 +242,12 @@ static void admission(struct fixture *test) {
   lua_setglobal(state, "native_loader");
   lua_pushcfunction(state, native_searcher);
   lua_setglobal(state, "native_searcher");
+  luaL_newlibtable(state, functions);
+  lua_pushinteger(state, 42);
+  lua_newtable(state);
+  luaL_setfuncs(state, functions, 2);
+  require(lua_gettop(state) == 1);
+  lua_setglobal(state, "registered");
   execute(
       state,
       "package.preload.owned=function(n,d) assert(d==':preload:'); return 42 "
@@ -250,11 +266,17 @@ static void admission(struct fixture *test) {
       "function owned_call() assert(require('owned')==42); "
       "assert(require('owned')==42); assert(require('scripted')==42) end; "
       "function foreign_call() assert(require('foreign')==42) end; "
+      "function registered_call() "
+      "local a,b=registered.first(); local c,d=registered.second(); "
+      "assert(a==42 and c==a and type(b)=='table' and b==d); "
+      "assert(registered.placeholder==false) end; "
       "function search_call() assert(require('native')==42) end");
   execution.context = test;
   execution.native_enter = native_enter;
   context.execution = &execution;
   luaE_setnativestackcontext(&context);
+  lua_getglobal(state, "registered_call");
+  require(lua_pcall(state, 0, 0, 0) == LUA_OK && test->admissions == 2);
   for (int i = 0; i < 6; ++i) {
     static const char *const names[] = {"owned_call",  "foreign_call",
                                         "search_call", "file_call",

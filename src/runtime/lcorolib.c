@@ -463,7 +463,6 @@ static const luaL_Reg co_funcs[] = {
 
 
 LUAMOD_API int luaopen_coroutine (lua_State *L) {
-  const luaL_Reg *entry;
   int preload;
   luaL_checkversion(L);
   luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
@@ -474,11 +473,7 @@ LUAMOD_API int luaopen_coroutine (lua_State *L) {
     lua_setfield(L, -2, "luthr.tasks");
   }
   lua_pop(L, 1);
-  luaL_newlibtable(L, co_funcs);
-  for (entry = co_funcs; entry->name != NULL; ++entry) {
-    luaQ_pushmanaged(L, entry->func, 0);
-    lua_setfield(L, -2, entry->name);
-  }
+  luaL_newmanagedlib(L, co_funcs);
   return 1;
 }
 

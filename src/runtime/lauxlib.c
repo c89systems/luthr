@@ -623,12 +623,7 @@ static const luaL_Reg boxmt[] = {  /* box metamethods */
 static void getBoxMT (lua_State *L) {
   const char *BOXMT = "_UBOX*"; /* key for the metatable */
   if (luaL_getmetatable(L, BOXMT) == LUA_TNIL) {  /* MT not created yet? */
-    const luaL_Reg *entry;
-    luaL_newlibtable(L, boxmt);  /* create it */
-    for (entry = boxmt; entry->name != NULL; ++entry) {
-      luaQ_pushmanaged(L, entry->func, 0);
-      lua_setfield(L, -2, entry->name);
-    }
+    luaL_newmanagedlib(L, boxmt);
     lua_copy(L, -1, -2);  /* change stack from nil,MT to MT,MT */
     lua_setfield(L, LUA_REGISTRYINDEX, BOXMT);  /* store MT in the registry */
   }
@@ -1056,8 +1051,8 @@ LUALIB_API const char *luaL_tolstring (lua_State *L, int idx, size_t *len) {
 ** function gets the 'nup' elements at the top as upvalues.
 ** Returns with only the table at the stack.
 */
-LUALIB_API void luaL_setfuncs (lua_State *L, const luaL_Reg *l, int nup) {
-  luaL_checkstack(L, nup, "too many upvalues");
+static void setfuncs (lua_State *L, const luaL_Reg *l, int nup,
+                      void (*pushclosure)(lua_State *, lua_CFunction, int)) {
   for (; l->name != NULL; l++) {  /* fill the table with given functions */
     if (l->func == NULL)  /* placeholder? */
       lua_pushboolean(L, 0);
@@ -1065,11 +1060,22 @@ LUALIB_API void luaL_setfuncs (lua_State *L, const luaL_Reg *l, int nup) {
       int i;
       for (i = 0; i < nup; i++)  /* copy upvalues to the top */
         lua_pushvalue(L, -nup);
-      lua_pushcclosure(L, l->func, nup);  /* closure with those upvalues */
+      pushclosure(L, l->func, nup);
     }
     lua_setfield(L, -(nup + 2), l->name);
   }
-  lua_pop(L, nup);  /* remove upvalues */
+  if (nup != 0) lua_pop(L, nup);
+}
+
+
+LUALIB_API void luaL_setfuncs (lua_State *L, const luaL_Reg *l, int nup) {
+  luaL_checkstack(L, nup, "too many upvalues");
+  setfuncs(L, l, nup, lua_pushcclosure);
+}
+
+
+void luaL_setmanagedfuncs (lua_State *L, const luaL_Reg *l, int nup) {
+  setfuncs(L, l, nup, luaQ_pushmanaged);
 }
 
 

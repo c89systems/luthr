@@ -362,15 +362,7 @@ static const luaL_Reg funcs[] = {
 
 
 LUAMOD_API int luaopen_utf8 (lua_State *L) {
-  const luaL_Reg *entry;
-  luaL_newlibtable(L, funcs);
-  for (entry = funcs; entry->name != NULL; ++entry) {
-    if (entry->func != NULL)
-      luaQ_pushmanaged(L, entry->func, 0);
-    else
-      lua_pushboolean(L, 0);  /* placeholder */
-    lua_setfield(L, -2, entry->name);
-  }
+  luaL_newmanagedlib(L, funcs);
   lua_pushlstring(L, UTF8PATT, sizeof(UTF8PATT)/sizeof(char) - 1);
   lua_setfield(L, -2, "charpattern");
   return 1;

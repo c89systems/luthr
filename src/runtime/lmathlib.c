@@ -19,12 +19,12 @@
 #include "lua.h"
 
 #include "lauxlib.h"
+#include "lauxowned.h"
 #include "lualib.h"
 #include "llimits.h"
 #include "lapi.h"
 #include "laccess.h"
 #include "lbuiltin.h"
-#include "lexec.h"
 #include "lvm.h"
 
 
@@ -687,16 +687,10 @@ static const luaL_Reg randfuncs[] = {
 ** Register the random functions and initialize their state.
 */
 static void setrandfunc (lua_State *L) {
-  const luaL_Reg *entry;
   RanState *state = (RanState *)lua_newuserdatauv(L, sizeof(RanState), 0);
   state->identity = &random_identity;
   setseed(state->s, luaL_makeseed(L), 0);
-  for (entry = randfuncs; entry->name != NULL; ++entry) {
-    lua_pushvalue(L, -1);
-    luaQ_pushmanaged(L, entry->func, 1);
-    lua_setfield(L, -3, entry->name);
-  }
-  lua_pop(L, 1);
+  luaL_setmanagedfuncs(L, randfuncs, 1);
 }
 
 /* }================================================================== */
@@ -788,13 +782,7 @@ static const luaL_Reg mathlib[] = {
 ** Open math library
 */
 LUAMOD_API int luaopen_math (lua_State *L) {
-  const luaL_Reg *entry;
-  luaL_newlibtable(L, mathlib);
-  for (entry = mathlib; entry->name != NULL; ++entry) {
-    if (entry->func == NULL) lua_pushboolean(L, 0);
-    else luaQ_pushmanaged(L, entry->func, 0);
-    lua_setfield(L, -2, entry->name);
-  }
+  luaL_newmanagedlib(L, mathlib);
   lua_pushnumber(L, PI);
   lua_setfield(L, -2, "pi");
   lua_pushnumber(L, (lua_Number)HUGE_VAL);

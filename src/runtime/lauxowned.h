@@ -1,10 +1,15 @@
-/* Rooted inputs for trusted runtime libraries. See Copyright Notice in lua.h */
+/* Private helpers for trusted runtime libraries. See Copyright Notice in lua.h */
 #ifndef lauxowned_h
 #define lauxowned_h
 
 #include "lauxlib.h"
 #include "lapi.h"
 #include "lroots.h"
+
+/* Built-in libraries reserve stack space for their own upvalues. */
+LUAI_FUNC void luaL_setmanagedfuncs (lua_State *L, const luaL_Reg *l, int nup);
+#define luaL_newmanagedlib(L,l) \
+  (luaL_newlibtable(L,l), luaL_setmanagedfuncs(L,l,0))
 
 /* Caller owns the stack. A missing or non-string argument leaves root unused. */
 l_sinline const char *luaL_tryrootstring (lua_State *L, int arg,
