@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "private/aligned.h"
+#include "private/require.h"
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -10,14 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 struct fixture {
   lua_State *main;
@@ -139,6 +132,14 @@ static void notify(struct fixture *f) {
 static void change(struct fixture *f) {
   require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
 }
+static void wait_for(struct fixture *f, const unsigned *value,
+                     unsigned expected) {
+  lock(f);
+  while (*value < expected)
+    change(f);
+  require(*value == expected);
+  unlock(f);
+}
 static void *allocate(void *context, void *block, size_t old, size_t size) {
   struct fixture *f = context;
   void *replacement;
@@ -212,16 +213,24 @@ static void submit(struct fixture *f, unsigned i, const char *source, int arg) {
   require(luaSC_submit(&f->scheduler, &f->tasks[i], L, 1) == LUA_OK);
   lua_pop(f->main, 1);
 }
-static lua_Integer collect(struct fixture *f, unsigned i, int expected) {
+static void collect(struct fixture *f, unsigned i, int expected) {
   int status, results;
-  lua_Integer result;
   luaSC_wait(&f->tasks[i]);
   require(luaSC_collect(f->main, &f->tasks[i], &status, &results) == LUA_OK);
   require(status == expected && results == 1);
-  result = lua_tointeger(f->main, -1);
-  lua_pop(f->main, 1);
   require(f->tasks[i].affinity == NULL && f->tasks[i].slot == NULL);
-  return result;
+}
+static void expect_integer(struct fixture *f, unsigned i, int status,
+                           lua_Integer value) {
+  collect(f, i, status);
+  require(lua_isinteger(f->main, -1) && lua_tointeger(f->main, -1) == value);
+  lua_pop(f->main, 1);
+}
+static void expect_stopped(struct fixture *f, unsigned i) {
+  collect(f, i, LUA_ERRRUN);
+  require(lua_type(f->main, -1) == LUA_TSTRING);
+  require(strcmp(lua_tostring(f->main, -1), "task stopped") == 0);
+  lua_pop(f->main, 1);
 }
 static void parked(struct fixture *f, unsigned i) {
   LuaScheduler *s = &f->scheduler;
@@ -247,11 +256,25 @@ static void queued(struct fixture *f, unsigned i) {
   }
   require(pthread_mutex_unlock(&s->mutex) == 0);
 }
+static void start_blockers(struct fixture *f, unsigned first, unsigned count) {
+  for (unsigned i = 0; i < count; i++)
+    submit(f, first + i, "return block(...)", (int)i);
+  wait_for(f, &f->entered, count);
+}
 static void release_blockers(struct fixture *f) {
   lock(f);
   f->release[0] = f->release[1] = 1;
   notify(f);
   unlock(f);
+}
+static void finish_blockers(struct fixture *f, int shutdown) {
+  release_blockers(f);
+  for (unsigned i = 0; i < 2; i++) {
+    if (shutdown)
+      expect_stopped(f, i);
+    else
+      expect_integer(f, i, LUA_OK, 100 + i);
+  }
 }
 static void finish(struct fixture *f) {
   require(luaSC_callbacks(&f->scheduler) == 0);
@@ -292,11 +315,7 @@ static void completion_waiters(struct fixture *f) {
   struct timespec expired;
   init(f);
   foreign(f, "block", block);
-  submit(f, 0, "return block(...)", 0);
-  lock(f);
-  while (f->entered != 1)
-    change(f);
-  unlock(f);
+  start_blockers(f, 0, 1);
 
   require(clock_gettime(CLOCK_MONOTONIC, &expired) == 0);
   luaSC_waituntil(&f->tasks[0], &expired);
@@ -308,12 +327,12 @@ static void completion_waiters(struct fixture *f) {
          2)
     sched_yield();
   submit(f, 1, "return 42", 0);
-  require(collect(f, 1, LUA_OK) == 42);
+  expect_integer(f, 1, LUA_OK, 42);
   require(!luaSC_complete(&f->tasks[0]));
   release_blockers(f);
   for (unsigned i = 0; i < 2; ++i)
     require(pthread_join(waiters[i], NULL) == 0);
-  require(collect(f, 0, LUA_OK) == 100);
+  expect_integer(f, 0, LUA_OK, 100);
   finish(f);
 }
 
@@ -386,17 +405,11 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
       0);
   parked(f, 0);
   lua_gc(f->main, LUA_GCCOLLECT);
-  submit(f, 1, "return block(...)", 0);
-  if (!opaque)
-    submit(f, 2, "return block(...)", 1);
-  lock(f);
-  while (f->entered != (opaque ? 1u : 2u))
-    change(f);
-  unlock(f);
+  start_blockers(f, 1, opaque ? 1 : 2);
   if (!opaque) {
     submit(f, 3, "local t={}; for i=1,1000 do t[i]=i end; return cpu_probe()",
            0);
-    require(collect(f, 3, LUA_OK) == 42);
+    expect_integer(f, 3, LUA_OK, 42);
     require(f->cpu_on_reserved == 1);
     if (cancel == GROW_CLEANUP)
       submit(f, 4,
@@ -409,12 +422,12 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
     require(f->probes == 0); /* the only idle carrier owns the pin */
     if (cancel == CANCEL_PROBE) {
       require(luaTK_requeststop(&f->tasks[4].root) == LUA_OK);
-      (void)collect(f, 4, LUA_ERRRUN);
+      expect_stopped(f, 4);
       require(f->probes == 0 && luaSC_nativeactive(&f->scheduler) == 2);
     }
     if (cancel == GROW_CLEANUP) {
       require(luaSC_setcarrierlimit(&f->scheduler, 4, 0) == 0);
-      require(collect(f, 4, LUA_ERRRUN) == 42);
+      expect_integer(f, 4, LUA_ERRRUN, 42);
       require(f->probes == 1 && luaSC_workercount(&f->scheduler) == 4);
     }
   }
@@ -422,14 +435,17 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
     require(luaTK_requeststop(&f->tasks[0].root) == LUA_OK);
   else
     execute(f->main, "event:send('wake')");
-  (void)collect(f, 0, cancel == CANCEL_OWNER ? LUA_ERRRUN : LUA_OK);
+  if (cancel == CANCEL_OWNER)
+    expect_stopped(f, 0);
+  else
+    expect_integer(f, 0, LUA_OK, 42);
   require(f->opened == 1 && f->closed == 1);
   release_blockers(f);
-  require(collect(f, 1, LUA_OK) == 100);
+  expect_integer(f, 1, LUA_OK, 100);
   if (!opaque) {
-    require(collect(f, 2, LUA_OK) == 101);
+    expect_integer(f, 2, LUA_OK, 101);
     if (cancel != CANCEL_PROBE && cancel != GROW_CLEANUP) {
-      require(collect(f, 4, LUA_OK) == 42);
+      expect_integer(f, 4, LUA_OK, 42);
       require(f->probes == 1);
     }
   }
@@ -470,13 +486,14 @@ static int nested(lua_State *L) {
   f->nested = saved;
   return 1;
 }
-static int await_callback(lua_State *L) {
+static int await_release(lua_State *L, unsigned *ready,
+                         const unsigned *release) {
   struct fixture *f = active;
   LuaWorldScope world = luaW_suspendapi();
   lock(f);
-  f->callback_started = 1;
+  *ready = 1;
   notify(f);
-  while (!f->callback_release) {
+  while (!*release) {
     if (luaQ_waitstop(L, &f->mutex, &f->changed, &f->waiters)) {
       unlock(f);
       lua_lock(L);
@@ -486,6 +503,12 @@ static int await_callback(lua_State *L) {
   unlock(f);
   luaW_restoreapi(world);
   return 0;
+}
+static int await_callback(lua_State *L) {
+  return await_release(L, &active->callback_started, &active->callback_release);
+}
+static int await_ack(lua_State *L) {
+  return await_release(L, &active->ack_ready, &active->ack_release);
 }
 static int allocation_failure(lua_State *L) {
   active->fail_allocations = 2; /* fail the body request and emergency retry */
@@ -509,6 +532,10 @@ static void register_callback(struct fixture *f, const char *source) {
   require(luaL_loadstring(f->main, source) == LUA_OK);
   require(luaCB_init(f->main, &f->callback, 1) == LUA_OK);
   lua_pop(f->main, 1);
+}
+static void unregister_callback(struct fixture *f) {
+  luaCB_revoke(&f->callback);
+  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
 }
 static void *provider(void *context) {
   struct fixture *f = context;
@@ -536,8 +563,7 @@ static void callback_identity(struct fixture *f) {
   register_callback(f, "return 42");
   provider(f);
   require(f->callback_status == LUA_OK && f->callback_value == 42);
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  unregister_callback(f);
   provider(f);
   require(f->callback_status == LUA_CB_INVALID);
   finish(f);
@@ -566,27 +592,25 @@ static void callbacks(struct fixture *f, const char *mode) {
   else if (strcmp(mode, "oom") == 0) {
     register_callback(f, "allocate_body(); return 42");
   } else {
+    require(strcmp(mode, "retained_slot") == 0 ||
+            strcmp(mode, "marshal_error") == 0);
     register_callback(f, "check_slot(); return 42");
     f->marshalling_error = strcmp(mode, "marshal_error") == 0;
   }
-  submit(f, 0, "return block(...)", 0);
-  submit(f, 1, "return block(...)", 1);
-  lock(f);
-  while (f->entered != 2)
-    change(f);
-  unlock(f);
+  start_blockers(f, 0, 2);
   require(pthread_create(&thread, NULL, provider, f) == 0);
   if (wait) {
     char error[64] = "unchanged";
-    lock(f);
-    while (!f->callback_started)
-      change(f);
-    unlock(f);
+    wait_for(f, &f->callback_started, 1);
     require(luaSC_callback(&f->scheduler, &f->callback, marshal, f, error,
                            sizeof(error), NULL) == LUA_CB_CAPACITY);
     require(error[0] == '\0');
-    luaCB_revoke(&f->callback);
-    require(luaCB_destroy(f->main, &f->callback) == LUA_CB_PENDING);
+    if (strcmp(mode, "wait") != 0) {
+      luaCB_revoke(&f->callback);
+      require(luaSC_callback(&f->scheduler, &f->callback, marshal, f, error,
+                             sizeof(error), NULL) == LUA_CB_REVOKED);
+      require(luaCB_destroy(f->main, &f->callback) == LUA_CB_PENDING);
+    }
     require(luaSC_destroy(f->main, &f->scheduler) == EBUSY);
     lua_gc(f->main, LUA_GCCOLLECT);
     if (shutdown) {
@@ -615,14 +639,22 @@ static void callbacks(struct fixture *f, const char *mode) {
     require(f->callback_status == LUA_ERRMEM && f->fail_allocations == 0);
   } else
     require(f->callback_status == LUA_OK && f->callback_value == 42);
+  if (strcmp(mode, "wait") == 0) {
+    /* A completed wait frees the only lease for a new invocation. */
+    f->callback_value = 0;
+    provider(f);
+    require(f->callback_status == LUA_OK && f->callback_value == 42);
+  } else if (strcmp(mode, "revoke") == 0) {
+    /* The original call finished, but the now-free lease stays closed. */
+    f->callback_value = 0;
+    provider(f);
+    require(f->callback_status == LUA_CB_REVOKED && f->callback_value == 0);
+  }
   require(luaSC_callbacks(&f->scheduler) == 0 &&
           f->scheduler.callbacks_peak == 1);
   require(f->scheduler.native_peak == 2 && f->scheduler.created == 3);
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
-  release_blockers(f);
-  (void)collect(f, 0, shutdown ? LUA_ERRRUN : LUA_OK);
-  (void)collect(f, 1, shutdown ? LUA_ERRRUN : LUA_OK);
+  unregister_callback(f);
+  finish_blockers(f, shutdown);
   if (shutdown)
     require(luaSC_shutdown(&f->scheduler) == LUA_OK);
   finish(f);
@@ -640,6 +672,14 @@ static void cpu_poll(lua_State *L, void *context) {
     unlock(f);
   }
 }
+static void register_polling_callback(struct fixture *f, const char *source) {
+  register_callback(f, source);
+  lua_State *thread = f->callback.first.thread;
+  lua_lock(thread);
+  thread->state_poll = cpu_poll;
+  thread->state_poll_context = f;
+  lua_unlock(thread);
+}
 static int call_registered(lua_State *L) {
   struct fixture *f = active;
   char error[64];
@@ -655,41 +695,27 @@ static void callback_fairness(struct fixture *f, int opaque) {
   execute(f->main, "ready={}");
   foreign(f, "block", block);
   foreign(f, "call_registered", call_registered);
-  register_callback(f,
-                    "local n=0; while not ready.value do n=n+1 end; return 42");
-  lua_lock(f->callback.first.thread);
-  f->callback.first.thread->state_poll = cpu_poll;
-  f->callback.first.thread->state_poll_context = f;
-  lua_unlock(f->callback.first.thread);
-  submit(f, 0, "return block(...)", 0);
-  if (!opaque)
-    submit(f, 1, "return block(...)", 1);
-  lock(f);
-  while (f->entered != (opaque ? 1u : 2u))
-    change(f);
-  unlock(f);
+  register_polling_callback(
+      f, "local n=0; while not ready.value do n=n+1 end; return 42");
+  start_blockers(f, 0, opaque ? 1 : 2);
   if (opaque)
     submit(f, 2, "return call_registered()", 0);
   else
     require(pthread_create(&thread, NULL, provider, f) == 0);
-  lock(f);
-  while (!f->cpu_ready)
-    change(f);
-  unlock(f);
+  wait_for(f, &f->cpu_ready, 1);
   submit(f, 3, "ready.value=true; return 42", 0);
-  require(collect(f, 3, LUA_OK) == 42);
+  expect_integer(f, 3, LUA_OK, 42);
   if (opaque)
-    require(collect(f, 2, LUA_OK) == 42);
+    expect_integer(f, 2, LUA_OK, 42);
   else {
     require(pthread_join(thread, NULL) == 0);
     require(f->callback_status == LUA_OK && f->callback_value == 42);
   }
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  unregister_callback(f);
   release_blockers(f);
-  (void)collect(f, 0, LUA_OK);
+  expect_integer(f, 0, LUA_OK, 100);
   if (!opaque)
-    (void)collect(f, 1, LUA_OK);
+    expect_integer(f, 1, LUA_OK, 101);
   finish(f);
 }
 
@@ -718,24 +744,14 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   f->hold_poll = verify_handoff;
   execute(f->main, "ready={}");
   foreign(f, "block", block);
-  register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.first.thread);
-  f->callback.first.thread->state_poll = cpu_poll;
-  f->callback.first.thread->state_poll_context = f;
-  lua_unlock(f->callback.first.thread);
+  register_polling_callback(f, "while not ready.value do end; return 42");
   if (verify_handoff) {
     managed(f, "await_handoff", await_handoff);
     submit(f, 1, "event:recv(); return 42", 0);
-    lock(f);
-    while (!f->park_ready)
-      change(f);
-    unlock(f);
+    wait_for(f, &f->park_ready, 1);
   }
   require(pthread_create(&thread, NULL, provider, f) == 0);
-  lock(f);
-  while (!f->cpu_ready)
-    change(f);
-  unlock(f);
+  wait_for(f, &f->cpu_ready, 1);
   if (verify_handoff) {
     submit(f, 0, "ready.value=true; await_handoff(); return block(...)", 0);
     submit(f, 2, "return 17", 0);
@@ -749,29 +765,23 @@ static void callback_dispatch(struct fixture *f, int verify_handoff) {
   require(!__atomic_load_n(&f->verify_handoff, __ATOMIC_ACQUIRE));
   require(f->callback_status == LUA_OK && f->callback_value == 42);
   release_blockers(f);
-  require(collect(f, 0, LUA_OK) == 100);
+  expect_integer(f, 0, LUA_OK, 100);
   if (verify_handoff) {
-    require(collect(f, 2, LUA_OK) == 17);
+    expect_integer(f, 2, LUA_OK, 17);
     execute(f->main, "event:send('wake')");
-    require(collect(f, 1, LUA_OK) == 42);
+    expect_integer(f, 1, LUA_OK, 42);
   }
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  unregister_callback(f);
   finish(f);
 }
 
 /* These cases target standby dispatch after a real expansion. */
 static void warm_standby(struct fixture *f) {
   foreign(f, "block", block);
-  submit(f, 4, "return block(...)", 0);
-  submit(f, 5, "return block(...)", 1);
-  lock(f);
-  while (f->entered != 2)
-    change(f);
-  unlock(f);
+  start_blockers(f, 4, 2);
   release_blockers(f);
-  require(collect(f, 4, LUA_OK) == 100);
-  require(collect(f, 5, LUA_OK) == 101);
+  expect_integer(f, 4, LUA_OK, 100);
+  expect_integer(f, 5, LUA_OK, 101);
   require(luaSC_workercount(&f->scheduler) == 3);
 }
 
@@ -783,16 +793,9 @@ static void standby_lua_queue(struct fixture *f) {
   warm_standby(f);
   f->hold_poll = 1;
   execute(f->main, "ready={}");
-  register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.first.thread);
-  f->callback.first.thread->state_poll = cpu_poll;
-  f->callback.first.thread->state_poll_context = f;
-  lua_unlock(f->callback.first.thread);
+  register_polling_callback(f, "while not ready.value do end; return 42");
   require(pthread_create(&thread, NULL, provider, f) == 0);
-  lock(f);
-  while (!f->cpu_ready)
-    change(f);
-  unlock(f);
+  wait_for(f, &f->cpu_ready, 1);
   submit(f, 0, "ready.value=true; return 42", 0);
   do {
     LuaCarrier *carrier;
@@ -818,9 +821,8 @@ static void standby_lua_queue(struct fixture *f) {
   unlock(f);
   require(pthread_join(thread, NULL) == 0);
   require(f->callback_status == LUA_OK && f->callback_value == 42);
-  require(collect(f, 0, LUA_OK) == 42);
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  expect_integer(f, 0, LUA_OK, 42);
+  unregister_callback(f);
   finish(f);
 }
 
@@ -850,14 +852,14 @@ static void pin_ordinary_carriers(struct fixture *f) {
 static void unpin_ordinary_carriers(struct fixture *f) {
   execute(f->main, "event:send('first'); event:send('second')");
   for (unsigned i = 0; i < 2; i++)
-    require(collect(f, i, LUA_OK) == 42);
+    expect_integer(f, i, LUA_OK, 42);
 }
 
 static void native_standby(struct fixture *f) {
   init(f);
   pin_ordinary_carriers(f);
   submit(f, 2, "return probe()", 0);
-  require(collect(f, 2, LUA_OK) == 42);
+  expect_integer(f, 2, LUA_OK, 42);
   unpin_ordinary_carriers(f);
   finish(f);
 }
@@ -891,11 +893,7 @@ static void native_wakes(struct fixture *f, unsigned count) {
   }
   require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0);
   f->hold_poll = 1;
-  register_callback(f, "while not ready.value do end; return 42");
-  lua_lock(f->callback.first.thread);
-  f->callback.first.thread->state_poll = cpu_poll;
-  f->callback.first.thread->state_poll_context = f;
-  lua_unlock(f->callback.first.thread);
+  register_polling_callback(f, "while not ready.value do end; return 42");
   require(pthread_create(&thread, NULL, provider, f) == 0);
   lock(f);
   while (!f->cpu_ready)
@@ -909,31 +907,13 @@ static void native_wakes(struct fixture *f, unsigned count) {
   require(pthread_join(thread, NULL) == 0);
   require(f->callback_status == LUA_OK && f->callback_value == 42);
   for (unsigned i = 2; i < 2 + count; i++)
-    require(collect(f, i, LUA_OK) == 42);
+    expect_integer(f, i, LUA_OK, 42);
   require(__atomic_load_n(&s->native_runnable, __ATOMIC_ACQUIRE) == 0);
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
+  unregister_callback(f);
   unpin_ordinary_carriers(f);
   finish(f);
 }
 
-static int await_ack(lua_State *L) {
-  struct fixture *f = active;
-  LuaWorldScope world = luaW_suspendapi();
-  lock(f);
-  f->ack_ready = 1;
-  notify(f);
-  while (!f->ack_release) {
-    if (luaQ_waitstop(L, &f->mutex, &f->changed, &f->waiters)) {
-      unlock(f);
-      lua_lock(L);
-      luaTK_throwstop(L);
-    }
-  }
-  unlock(f);
-  luaW_restoreapi(world);
-  return 0;
-}
 static int generated(lua_State *L) {
   (void)L;
   __atomic_fetch_add(&active->generated, 1, __ATOMIC_RELAXED);
@@ -990,17 +970,9 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
          "validate_chunk(chunk,count); "
          "response:send(tostring(count)) end; response:close(); return "
          "count*1024");
-  submit(f, 0, "return block(...)", 0);
-  submit(f, 1, "return block(...)", 1);
-  lock(f);
-  while (f->entered != 2)
-    change(f);
-  unlock(f);
+  start_blockers(f, 0, 2);
   require(pthread_create(&thread, NULL, provider, f) == 0);
-  lock(f);
-  while (!f->callback_started)
-    change(f);
-  unlock(f);
+  wait_for(f, &f->callback_started, 1);
   lua_gc(f->main, LUA_GCCOLLECT);
   baseline = f->peak =
       f->live; /* no allocator caller runs in these parked owners */
@@ -1018,8 +990,6 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
   lock(f);
   f->callback_release = 1;
   luaQ_wake(&f->changed, &f->waiters);
-  unlock(f);
-  lock(f);
   while (!f->ack_ready)
     change(f);
   unlock(f);
@@ -1032,7 +1002,7 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
     require(!luaSC_complete(&f->tasks[0]) && !luaSC_complete(&f->tasks[1]));
   } else if (cancel) {
     require(luaTK_requeststop(&f->tasks[2].root) == LUA_OK);
-    (void)collect(f, 2, LUA_ERRRUN);
+    expect_stopped(f, 2);
     execute(f->main, "event:close(); response:close()");
   } else {
     lock(f);
@@ -1040,11 +1010,16 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
     luaQ_wake(&f->changed, &f->waiters);
     unlock(f);
   }
-  if (!cancel || shutdown)
-    require(collect(f, 2, shutdown ? LUA_ERRRUN : LUA_OK) ==
-            (shutdown ? 0 : total));
+  if (shutdown)
+    expect_stopped(f, 2);
+  else if (!cancel)
+    expect_integer(f, 2, LUA_OK, total);
   require(pthread_join(thread, NULL) == 0);
   require(f->callback_status == (cancel || shutdown ? LUA_ERRRUN : LUA_OK));
+  if (shutdown)
+    require(strstr(f->error, "task stopped") != NULL);
+  else if (cancel)
+    require(strstr(f->error, "pipe is closed") != NULL);
   if (!cancel && !shutdown) {
     require(f->callback_value == total);
     require(pipe_stat(f, "event", "sent_bytes") == total);
@@ -1058,11 +1033,8 @@ static void streaming(struct fixture *f, int cancel, int shutdown) {
   require(pipe_stat(f, "response", "waiting_senders") == 0);
   require(f->peak < baseline + total / 2); /* cannot retain the whole message */
   require(f->scheduler.created == 3 && f->scheduler.native_peak == 2);
-  luaCB_revoke(&f->callback);
-  require(luaCB_destroy(f->main, &f->callback) == LUA_OK);
-  release_blockers(f);
-  (void)collect(f, 0, shutdown ? LUA_ERRRUN : LUA_OK);
-  (void)collect(f, 1, shutdown ? LUA_ERRRUN : LUA_OK);
+  unregister_callback(f);
+  finish_blockers(f, shutdown);
   finish(f);
 }
 
@@ -1081,7 +1053,7 @@ static void coroutine_allocations(struct fixture *f) {
   baseline = f->live;
   requests = f->allocations;
   submit(f, 0, source, 1024);
-  require(collect(f, 0, LUA_OK) == 1024);
+  expect_integer(f, 0, LUA_OK, 1024);
   require(f->allocations - requests < 512);
   lua_gc(f->main, LUA_GCCOLLECT);
   lua_gc(f->main, LUA_GCCOLLECT);
@@ -1090,7 +1062,7 @@ static void coroutine_allocations(struct fixture *f) {
   /* Each coroutine fits even when the allocator refuses a whole slab. */
   f->request_limit = 3072;
   submit(f, 1, source, 64);
-  require(collect(f, 1, LUA_OK) == 64);
+  expect_integer(f, 1, LUA_OK, 64);
   require(f->refused_slabs != 0);
   f->request_limit = 0;
   finish(f);
@@ -1150,14 +1122,11 @@ static void protected_native(struct fixture *f, int generational, int cancel) {
          "return t[1]+1 end,true); "
          "assert(status==0 and count==9); return value",
          0);
-  lock(f);
-  while (f->entered != 1)
-    change(f);
-  unlock(f);
+  wait_for(f, &f->entered, 1);
   /* The nested frame is still active. A separate task gets the sole managed
    * slot, and the host can add a new root to the nested stack before GC. */
   submit(f, 1, "return 17", 0);
-  require(collect(f, 1, LUA_OK) == 17);
+  expect_integer(f, 1, LUA_OK, 17);
   blocked = f->tasks[0].root.thread;
   require(lua_gettop(blocked) == 2);
   lua_newtable(blocked);
@@ -1168,9 +1137,9 @@ static void protected_native(struct fixture *f, int generational, int cancel) {
     require(luaTK_requeststop(&f->tasks[0].root) == LUA_OK);
   release_blockers(f);
   if (cancel)
-    (void)collect(f, 0, LUA_ERRRUN);
+    expect_stopped(f, 0);
   else
-    require(collect(f, 0, LUA_OK) == 42);
+    expect_integer(f, 0, LUA_OK, 42);
   require(f->scheduler.native_peak == 1);
   finish(f);
 }
