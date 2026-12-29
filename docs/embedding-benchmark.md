@@ -43,6 +43,13 @@ machine-code generation. A prototype uses the interpreter when it loads
 with a custom allocator, after the state reaches its limit, or when
 executable mappings are unavailable.
 
+The standalone compiler can also lower an integer `for` loop with a
+straight-line body, including fixed-argument calls. The loop shares the
+same executable-page budget and keeps its live values on the Lua stack.
+Native calls use the usual C frame and return path. A hook, unsupported
+call target, or failed type guard transfers execution to the exact next
+Lua instruction. Float loops use the interpreter.
+
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 
@@ -69,12 +76,12 @@ cmake --build build/release --target check_serial_machine --parallel 1
 EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmark_serial_machine --parallel 1
 ```
 
-The check runs the official Lua suite, exercises the compiled call boundary
-and named metatable lookup, and verifies custom allocator accounting through
-coroutine and table growth, collection and allocation failure. The benchmark
-uses the same C host source for both libraries, keeps every case on one CPU
-and adds varied-key cases for lookup, eager and lazy calls. Raw results go under
-`build/release/benchmarks/serial-machine/`.
+The check runs the official Lua suite, exercises compiled loops, the native
+call boundary and named metatable lookup, and verifies allocator accounting
+through coroutine and table growth, collection and allocation failure. The
+benchmark uses the same C host source for both libraries, keeps every case on
+one CPU and adds varied-key cases for lookup, eager and lazy calls. Raw
+results go under `build/release/benchmarks/serial-machine/`.
 
 The runner reads each shared library once. Within a sample it writes each
 image in turn to the same temporary file, verifies its SHA-256 digest and

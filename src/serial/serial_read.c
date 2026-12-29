@@ -228,6 +228,8 @@ void serialreadprepare(lua_State *L, Proto *p) {
       if (proto->native != NULL)
         proto->read_length = SERIAL_WRITES_CAPTURES;
     }
+    if (proto->native == NULL)
+      proto->native = serialcompileloop(L, p, &proto->loop_body);
   }
 }
 

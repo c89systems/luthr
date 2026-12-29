@@ -1,6 +1,6 @@
 #ifndef serial_read_h
 #define serial_read_h
-#include "lobject.h"
+#include "lstate.h"
 
 enum {
   SERIAL_REGISTERS = 16,
@@ -13,6 +13,7 @@ enum {
 typedef int (*SerialNative)(StkId args, TValue *result);
 typedef int (*SerialEffects)(StkId args, TValue *pending,
                              const LClosure *closure);
+typedef int (*SerialLoop)(lua_State *L, CallInfo *ci, StkId base);
 
 typedef struct SerialProto {
   Proto base;
@@ -20,13 +21,19 @@ typedef struct SerialProto {
   int read_length;
   lu_byte hook_steps;
   lu_byte result_register;
+  unsigned short loop_body;
 } SerialProto;
 
 /* Classify the immutable code after compilation or binary loading. */
 LUAI_FUNC void serialreadprepare(lua_State *L, Proto *p);
 LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length,
                                      unsigned reachable);
+LUAI_FUNC SerialNative serialcompileloop(lua_State *L, const Proto *p,
+                                         unsigned short *body);
 LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
+LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
+                               const Instruction *pc, StkId func, unsigned args,
+                               unsigned results);
 
 /* Evaluate a verified straight-line call and commit its results on success.
 ** A failed guard leaves the Lua stack, hooks, and upvalues untouched. */
