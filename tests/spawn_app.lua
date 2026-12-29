@@ -5,6 +5,28 @@ local function quote(path)
     return "'" .. path:gsub("'", "'\\''") .. "'"
 end
 
+local function wait_for_file(path)
+    while true do
+        local file = io.open(path)
+        if file then file:close(); return end
+        os.sleep(1)
+    end
+end
+
+local function wait_for_call(thread, fn)
+    while true do
+        local frame = debug.getinfo(thread, 0, "f")
+        if frame and frame.func == fn then return end
+        os.sleep(1)
+    end
+end
+
+-- A rendezvous publishes its offer in the channel's first user value.
+local function wait_for_offer(ch, expected)
+    while debug.getuservalue(ch, 1) == nil do os.sleep(1) end
+    assert(debug.getuservalue(ch, 1) == expected)
+end
+
 local function channels()
     local tasks = require("luthr.tasks")
     assert(tasks.current().worker == nil)
@@ -41,7 +63,7 @@ local function channels()
     local accepted, err = pcall(channel, 32767)
     assert(not accepted and err:find("channel capacity out of range", 1, true))
     assert(channel(32766):close())
-    local queue, filled = channel(5), channel()
+    local queue, sender = channel(5), nil
     accepted, err = pcall(queue.send, queue)
     assert(not accepted and err:find("value expected", 1, true))
     local sixth_sent = false
@@ -52,13 +74,13 @@ local function channels()
         assert(here.worker >= 1 and here.worker <= stats.workers)
         assert(here.cpu == nil or math.type(here.cpu) == "integer" and here.cpu >= 0)
         for i = 1, 5 do queue:send({number = i}) end
-        filled:send(true)
+        sender = coroutine.running()
         queue:send(nil)
         sixth_sent = true
         queue:close()
     end)
-    assert(filled:recv())
-    os.sleep(15)
+    while not sender do os.sleep(1) end
+    wait_for_call(sender, queue.send)
     assert(not sixth_sent)
     for i = 1, 5 do
         local item, received = queue:recv()
@@ -71,18 +93,16 @@ local function channels()
     assert(not pcall(queue.send, queue, 1))
     assert(not pcall(queue.close, queue))
 
-    local output, started = channel(), channel()
+    local output = channel()
     local handed_off = false
     spawn(function(fn, argument)
         spawn(function()
-            started:send(true)
             output:send(fn(argument))
             handed_off = true
             output:close()
         end)
     end, function(n) return n + 2 end, 40)
-    assert(started:recv())
-    os.sleep(15)
+    wait_for_offer(output, 42)
     assert(not handed_off)
     assert(output:recv() == 42)
     item, received = output:recv()
@@ -146,18 +166,12 @@ local function channels()
         completed[id] = true
     end
 
-    local closing, ready, outcome = channel(), channel(1), channel(1)
+    local closing, outcome = channel(), channel(1)
     spawn(function()
-        ready:send(true)
         local sent, message = pcall(closing.send, closing, "undelivered")
         outcome:send({sent, message})
     end)
-    assert(ready:recv())
-    while true do
-        local state = tasks.snapshot()
-        if state.runnable == 0 and state.running == 0 then break end
-        os.sleep(1)
-    end
+    wait_for_offer(closing, "undelivered")
     assert(closing:close())
     local result = outcome:recv()
     assert(not result[1] and result[2]:find("send on closed channel", 1, true))
@@ -171,6 +185,7 @@ local function channels()
     local seen = {}
     for _ = 1, 160 do
         local pair = assert(mailbox:recv())
+        assert(math.type(pair[1]) == "integer" and pair[1] >= 1 and pair[1] <= 160)
         assert(pair[2] == tostring(pair[1]) and not seen[pair[1]])
         seen[pair[1]] = true
     end
@@ -309,11 +324,7 @@ local function commands()
     os.remove(launch)
     os.remove(replied)
     spawn(function()
-        while true do
-            local notice = io.open(launch)
-            if notice then notice:close(); break end
-            os.sleep(1)
-        end
+        wait_for_file(launch)
         local reader <close> = assert(io.popen("printf reply > " .. quote(replied)))
         assert(reader:close())
         output:send(true)
@@ -428,14 +439,7 @@ elseif mode == "execute_shutdown" then
             ") & printf running > " .. quote(marker) .. "; wait"
         os.execute(child)
     end)
-    while true do
-        local file = io.open(marker)
-        if file then
-            file:close()
-            break
-        end
-        os.sleep(1)
-    end
+    wait_for_file(marker)
     os.remove(marker)
 elseif mode == "abandoned_pipe" then
     local pids = channel(1)
@@ -561,11 +565,7 @@ elseif mode == "linger" then
     local ready = scratch .. ".ready"
     spawn({linger = true}, os.execute, ": > " .. quote(ready) ..
         "; sleep 0.25; : > " .. quote(scratch .. ".waited"))
-    while true do
-        local file = io.open(ready)
-        if file then file:close(); break end
-        os.sleep(1)
-    end
+    wait_for_file(ready)
 elseif mode == "command_complete" then
     local done, exit = channel(), channel()
     local marker = quote(scratch .. ".escaped")
@@ -657,11 +657,7 @@ elseif mode == "cleanup_wait" or mode == "blocked_cleanup_wait" then
     end)
     assert(ready:recv())
     if blocked_cleanup then
-        while true do
-            local frame = debug.getinfo(cleanup_thread, 0, "f")
-            if frame and frame.func == empty.recv then break end
-            os.sleep(1)
-        end
+        wait_for_call(cleanup_thread, empty.recv)
     end
 elseif mode == "process_exit" then
     spawn(function() os.exit(23, true) end)
@@ -723,11 +719,7 @@ elseif mode == "group_exit" or mode == "group_exit_spawned" then
         end,
         function()
             assert(ready:recv())
-            while true do
-                local frame = debug.getinfo(cleanup_thread, 0, "f")
-                if frame and frame.func == empty.recv then break end
-                os.sleep(1)
-            end
+            wait_for_call(cleanup_thread, empty.recv)
             if mode == "group_exit_spawned" then
                 spawn(os.exit, 23, true)
                 empty:recv()
@@ -764,11 +756,7 @@ elseif mode == "broken_write_pipe" then
             os.remove(marker)
             local file <close> = assert(io.popen(command, "w"))
             assert(file:setvbuf("full"))
-            while true do
-                local notice = io.open(marker)
-                if notice then notice:close(); break end
-                os.sleep(1)
-            end
+            wait_for_file(marker)
             assert(file:write("pending output"))
             if flush == "buffer mode" then
                 -- Some libc implementations flush on a mode change.
@@ -882,11 +870,7 @@ elseif mode:match("^interrupt_") then
         io.stderr:write("closed after interrupt\n")
     end})
     spawn(function()
-        while true do
-            local frame = debug.getinfo(main, 0, "f")
-            if frame and frame.func == waiting then break end
-            os.sleep(1)
-        end
+        wait_for_call(main, waiting)
         assert(io.open(scratch .. ".ready", "w")):close()
     end)
     if waiting == os.sleep then waiting(60000) else waiting(mailbox, "message") end
