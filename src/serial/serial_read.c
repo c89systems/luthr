@@ -127,6 +127,67 @@ static void edge(unsigned *reachable, unsigned *inputs, int pc, unsigned regs) {
   }
 }
 
+static int guardedbinary(OpCode op) {
+  return op == OP_ADDI || (op >= OP_ADDK && op <= OP_MODK) ||
+         (op >= OP_ADD && op <= OP_MOD);
+}
+
+/* Mark the forward paths that can complete without a call, stack growth,
+ * or a change to Lua state. Unsupported successors remain interpreter exits. */
+static unsigned guardedspan(const Proto *p) {
+  if (isvararg(p) || p->maxstacksize > SERIAL_REGISTERS ||
+      p->numparams > p->maxstacksize || p->sizecode < 2 ||
+      p->sizecode > SERIAL_INSTRUCTIONS)
+    return 0;
+  unsigned inputs[SERIAL_INSTRUCTIONS];
+  unsigned reachable = 1, safe = 0;
+  int returns = 0;
+  inputs[0] = (1u << p->numparams) - 1;
+  for (int pc = 0; pc < p->sizecode; ++pc) {
+    unsigned bit = 1u << pc;
+    if (!(reachable & bit))
+      continue;
+    unsigned regs = inputs[pc];
+    Instruction ins = p->code[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = GETARG_B(ins);
+    int next = pc + 1;
+    if (op == OP_RETURN0 || (op == OP_RETURN1 && initialized(regs, a))) {
+      safe |= bit;
+      returns = 1;
+      continue;
+    }
+    if (op == OP_JMP) {
+      next = target(p, pc);
+    } else if (op == OP_EQI || op == OP_TEST) {
+      int taken = target(p, next);
+      if (taken < 0 || !initialized(regs, a))
+        continue;
+      edge(&reachable, inputs, taken, regs);
+      ++next;
+    } else {
+      if (a >= p->maxstacksize)
+        continue;
+      if (guardedbinary(op)) {
+        int companion = numericoperands(p, ins, regs);
+        if (companion == 0 || next >= p->sizecode ||
+            cast_int(GET_OPCODE(p->code[next])) != companion)
+          continue;
+        ++next;
+      } else if (op != OP_LOADI && op != OP_LOADTRUE && op != OP_LOADFALSE &&
+                 !(op == OP_MOVE && initialized(regs, b)) &&
+                 !(op == OP_LOADK && GETARG_Bx(ins) < p->sizek))
+        continue;
+      regs |= 1u << a;
+    }
+    if (next < 0 || next >= p->sizecode)
+      continue;
+    safe |= bit;
+    edge(&reachable, inputs, next, regs);
+  }
+  return returns ? safe : 0;
+}
+
 /* A compiled callback may write captures and branch forward. Require
 ** initialized operands on every incoming edge. Reads of a modified capture
 ** use the interpreter, as do reads through aliased captures at runtime. */
@@ -223,6 +284,7 @@ void serialreadprepare(lua_State *L, Proto *p) {
                                ? GETARG_A(p->code[0]) + 1
                                : 0;
   if (length < 0) {
+    proto->guarded_reads = guardedspan(p);
     proto->integer_body = serialintegerprepare(p);
     unsigned reachable = effectspan(p);
     if (reachable != 0) {
@@ -233,6 +295,146 @@ void serialreadprepare(lua_State *L, Proto *p) {
     if (proto->native == NULL)
       proto->native = serialcompileloop(L, p, &proto->loop_body);
   }
+}
+
+static int guardedarith(const Proto *p, Instruction ins, TValue *regs) {
+  OpCode op = GET_OPCODE(ins);
+  const TValue *left = regs + GETARG_B(ins);
+  if (!ttisinteger(left))
+    return 0;
+  lua_Integer a = ivalue(left), b, value;
+  if (op == OP_ADDI) {
+    b = GETARG_sC(ins);
+    op = OP_ADD;
+  } else {
+    unsigned c = GETARG_C(ins);
+    const TValue *right = op >= OP_ADD ? regs + c : p->k + c;
+    if (!ttisinteger(right))
+      return 0;
+    b = ivalue(right);
+    if (op < OP_ADD)
+      op = cast(OpCode, OP_ADD + op - OP_ADDK);
+  }
+  switch (op) {
+  case OP_ADD:
+    value = intop(+, a, b);
+    break;
+  case OP_SUB:
+    value = intop(-, a, b);
+    break;
+  case OP_MUL:
+    value = intop(*, a, b);
+    break;
+  case OP_MOD:
+    if (b == 0)
+      return 0;
+    if (b > 0 && (b & (b - 1)) == 0)
+      value = intop(&, a, b - 1);
+    else
+      value = b == -1 ? 0 : a % b;
+    if (value != 0 && (value ^ b) < 0)
+      value += b;
+    break;
+  default:
+    return 0;
+  }
+  setivalue(regs + GETARG_A(ins), value);
+  return 1;
+}
+
+static int guardedread(const SerialProto *proto, StkId args, TValue *result) {
+  const Proto *p = &proto->base;
+  TValue regs[SERIAL_REGISTERS];
+  for (unsigned i = 0; i < p->numparams; ++i)
+    regs[i] = *s2v(args + i);
+  for (int pc = 0; proto->guarded_reads & (1u << pc);) {
+    Instruction ins = p->code[pc++];
+    unsigned a = GETARG_A(ins);
+    OpCode op = GET_OPCODE(ins);
+    switch (op) {
+    case OP_RETURN0:
+      return 0;
+    case OP_RETURN1:
+      *result = regs[a];
+      return 1;
+    case OP_MOVE:
+      regs[a] = regs[GETARG_B(ins)];
+      break;
+    case OP_LOADK:
+      regs[a] = p->k[GETARG_Bx(ins)];
+      break;
+    case OP_LOADI:
+      setivalue(regs + a, GETARG_sBx(ins));
+      break;
+    case OP_LOADTRUE:
+      setbtvalue(regs + a);
+      break;
+    case OP_LOADFALSE:
+      setbfvalue(regs + a);
+      break;
+    case OP_JMP:
+      pc += GETARG_sJ(ins);
+      break;
+    case OP_EQI:
+    case OP_TEST: {
+      int cond = op == OP_TEST ? !l_isfalse(regs + a)
+                               : ttisinteger(regs + a) &&
+                                     ivalue(regs + a) == GETARG_sB(ins);
+      if (op == OP_EQI && ttisfloat(regs + a))
+        cond = luai_numeq(fltvalue(regs + a), cast_num(GETARG_sB(ins)));
+      if (cond == GETARG_k(ins))
+        pc += GETARG_sJ(p->code[pc]);
+      ++pc;
+      break;
+    }
+    default:
+      if (!guardedarith(p, ins, regs))
+        return -1;
+      ++pc;
+      break;
+    }
+  }
+  return -1;
+}
+
+int serialprotected(lua_State *L, StkId callee, StkId dest, int wanted) {
+  if (L->top.p == callee || !ttisLclosure(s2v(callee)) || L->hookmask != 0 ||
+      L->tbclist.p >= dest || getCcalls(L) >= LUAI_MAXCCALLS - 2)
+    return -1;
+  LClosure *closure = clLvalue(s2v(callee));
+  const SerialProto *proto = cast(const SerialProto *, closure->p);
+  int nargs = cast_int(L->top.p - (callee + 1));
+  if (nargs != proto->base.numparams)
+    return -1;
+
+  TValue result;
+  int count;
+  if (proto->guarded_reads != 0)
+    count = guardedread(proto, callee + 1, &result);
+  else if (proto->result_register != 0) {
+    result = *s2v(callee + proto->result_register);
+    count = 1;
+  } else
+    return -1;
+  if (count < 0 || L->hookmask != 0)
+    return -1;
+  ++count; /* the success flag precedes the closure's results */
+  if (wanted == LUA_MULTRET)
+    wanted = count;
+  if (L->stack_last.p - dest < wanted)
+    return -1;
+  if (wanted > 0) {
+    setbtvalue(s2v(dest));
+    int i = 1;
+    if (count == 2 && wanted >= 2) {
+      setobj2s(L, dest + i, &result);
+      ++i;
+    }
+    for (; i < wanted; ++i)
+      setnilvalue2s(dest + i);
+  }
+  L->top.p = dest + wanted;
+  return wanted;
 }
 
 /* Probe raw table storage. A miss can call __index on the ordinary path. */

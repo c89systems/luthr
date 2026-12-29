@@ -256,12 +256,106 @@ local function check_capture_loops()
   assert(coroutine.resume(co) and coroutine.status(co) == "dead")
 end
 
+local function check_protected_reads()
+  local marker, calls = {}, 0
+  local function checked(value)
+    if value % 10 == 0 then
+      calls = calls + 1
+      error(marker, 0)
+    end
+    return value
+  end
+
+  local ok, value, extra = pcall(checked, -7)
+  assert(ok and value == -7 and extra == nil)
+  ok, value = pcall(checked, 2.5)
+  assert(ok and value == 2.5)
+  ok, value = pcall(checked, -20)
+  assert(not ok and value == marker and calls == 1)
+  pcall(checked, 17) -- no requested results
+  assert(pcall(checked, 18)) -- one requested result
+  assert(select("#", pcall(checked, 19)) == 2)
+
+  local function quotient(value, divisor)
+    local remainder = value % divisor
+    if remainder == 2 then return remainder end
+    return value
+  end
+  ok, value = pcall(quotient, -1, 3)
+  assert(ok and value == 2)
+  assert(not pcall(quotient, 5, 0))
+
+  local object = {}
+  local function identity(value) return value end
+  ok, value = pcall(identity, object)
+  assert(ok and rawequal(value, object))
+  assert(select("#", pcall(identity)) == 2)
+  assert(select("#", pcall(function() end)) == 1)
+  assert(not pcall(pcall))
+
+  local seen = 0
+  debug.sethook(function(kind)
+    if kind == "call" and debug.getinfo(2, "f").func == checked then
+      seen = seen + 1
+    end
+  end, "c")
+  ok, value = pcall(checked, 3)
+  debug.sethook()
+  assert(ok and value == 3 and seen == 1)
+
+  local function suspended() return pcall(coroutine.yield, "pause") end
+  local co = coroutine.create(suspended)
+  ok, value = coroutine.resume(co)
+  assert(ok and value == "pause")
+  ok, value, extra = coroutine.resume(co, marker)
+  assert(ok and value and extra == marker and coroutine.status(co) == "dead")
+end
+
+local function check_binary_records()
+  local pack, unpack = string.pack, string.unpack
+  assert(pack(">i2 I2", -2, 0x1234) == "\255\254\18\52")
+  assert(pack("<i2 I2", -2, 0x1234) == "\254\255\52\18")
+  for _, endian in ipairs({"<", ">", "="}) do
+    local format = endian .. "bB i3I5 jc4s1xz"
+    local bytes = pack(format, -128, 255, -0x800000, 0x123456789a,
+                       math.mininteger, "ab", "a\0b", "ended")
+    local a, b, c, d, e, f, g, h, nextbyte = unpack(format, "_" .. bytes, 2)
+    assert(a == -128 and b == 255 and c == -0x800000 and d == 0x123456789a)
+    assert(e == math.mininteger and f == "ab\0\0" and g == "a\0b")
+    assert(h == "ended" and nextbyte == #bytes + 2)
+    a, b = unpack(endian .. "i2", "abc" .. pack(endian .. "i2", -123), -2)
+    assert(a == -123 and b == 6)
+  end
+
+  assert(pack("I2\0x", "13") == pack("I2", 13))
+  assert(pack("c0", "") == "")
+  local empty, offset = unpack("c0", "")
+  assert(empty == "" and offset == 1 and unpack("", "") == 1)
+  local long = string.rep("b", 300)
+  assert(unpack("s2", pack("s2", long)) == long)
+  assert(unpack("d", pack("d", 2.5)) == 2.5)
+  local aligned = pack("<!4bI4", 1, 0x12345678)
+  assert(#aligned == 8 and select(2, unpack("<!4bI4", aligned)) == 0x12345678)
+
+  local many = string.rep("B", 9)
+  assert(select("#", unpack(many, pack(many, 1, 2, 3, 4, 5, 6, 7, 8, 9))) == 10)
+  assert(not pcall(pack, "B", 256))
+  assert(not pcall(pack, "s1", long))
+  assert(not pcall(pack, "z", "a\0b"))
+  assert(not pcall(pack, "I0", 1))
+  assert(not pcall(unpack, "s1", "\5ab"))
+  assert(not pcall(unpack, "z", "unfinished"))
+  assert(not pcall(unpack, "I2", "a", 3))
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
   check_writes()
   check_pattern_runs()
   check_capture_loops()
+  check_protected_reads()
+  check_binary_records()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)

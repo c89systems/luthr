@@ -24,6 +24,7 @@ typedef struct SerialProto {
   lu_byte result_register;
   unsigned short loop_body;
   unsigned short integer_body;
+  unsigned guarded_reads;
 } SerialProto;
 
 /* Classify the immutable code after compilation or binary loading. */
@@ -51,6 +52,9 @@ LUAI_FUNC int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
 
 LUAI_FUNC int serialwrite(lua_State *L, LClosure *closure, StkId func,
                           int nargs, int wanted);
+LUAI_FUNC int luaB_pcall(lua_State *L);
+LUAI_FUNC int serialprotected(lua_State *L, StkId callee, StkId dest,
+                              int wanted);
 
 l_sinline int serialtryclosure(lua_State *L, LClosure *closure, StkId func,
                                int nargs, int wanted) {

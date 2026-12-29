@@ -64,6 +64,16 @@ argument in registers and writes back the caller's stack at the batch
 boundary. This also works for states with custom allocators. Debug hooks,
 noninteger operands, and observable aliases use the regular call path.
 
+Protected calls can return directly from a verified forward bytecode path
+that only computes results in temporary registers. A path that needs a
+call, metamethod, error handler, or debug hook enters Lua's protected
+interpreter with the original arguments.
+
+Unaligned integer and string binary records use a bounded encoder and
+decoder for `string.pack` and `string.unpack`. Each call reads its current
+format and arguments. Alignment, numeric coercion, and format errors use
+the general Lua codecs.
+
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 

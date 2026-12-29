@@ -267,8 +267,17 @@
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
        int i;
-@@ -727,8 +790,11 @@
+@@ -725,10 +788,18 @@
+-    case LUA_VLCF:  /* light C function */
+-      precallC(L, func, status, fvalue(s2v(func)));
++    case LUA_VLCF: {  /* light C function */
++      lua_CFunction native = fvalue(s2v(func));
++      if (native == luaB_pcall &&
++          serialprotected(L, func + 1, func, nresults) >= 0)
++        return NULL;
++      precallC(L, func, status, native);
        return NULL;
++    }
      case LUA_VLCL: {  /* Lua function */
        CallInfo *ci;
 -      Proto *p = clLvalue(s2v(func))->p;
@@ -280,7 +289,7 @@
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */
        checkstackp(L, fsize, func);
-@@ -983,7 +1049,9 @@
+@@ -983,7 +1054,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -644,7 +653,7 @@
 
 
 
-@@ -241,8 +242,13 @@
+@@ -241,8 +242,14 @@
 
 
  Proto *luaF_newproto (lua_State *L) {
@@ -655,11 +664,12 @@
 +  proto->read_length = -1;
 +  proto->loop_body = 0;
 +  proto->integer_body = 0;
++  proto->guarded_reads = 0;
 +  proto->native = NULL;
    f->k = NULL;
    f->sizek = 0;
    f->p = NULL;
-@@ -268,7 +274,7 @@
+@@ -268,7 +275,7 @@
 
 
  lu_mem luaF_protosize (Proto *p) {
@@ -668,7 +678,7 @@
              + cast_uint(p->sizep) * sizeof(Proto*)
              + cast_uint(p->sizek) * sizeof(TValue)
              + cast_uint(p->sizelocvars) * sizeof(LocVar)
-@@ -283,6 +289,7 @@
+@@ -283,6 +290,7 @@
 
 
  void luaF_freeproto (lua_State *L, Proto *f) {
@@ -676,7 +686,7 @@
    if (!(f->flag & PF_FIXED)) {
      luaM_freearray(L, f->code, cast_sizet(f->sizecode));
      luaM_freearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
-@@ -292,7 +299,7 @@
+@@ -292,7 +300,7 @@
    luaM_freearray(L, f->k, cast_sizet(f->sizek));
    luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
    luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
@@ -1005,7 +1015,17 @@
  }
 --- a/lstrlib.c
 +++ b/lstrlib.c
-@@ -452,6 +452,9 @@
+@@ -25,6 +25,9 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
+ #include "llimits.h"
++#include "lapi.h"
++#include "lstate.h"
++#include "lstring.h"
+
+
+ /*
+@@ -452,6 +455,9 @@
      sig = 0;
      p++;  /* skip the '^' */
    }
@@ -1015,7 +1035,7 @@
    while (++p < ec) {
      if (*p == L_ESC) {
        p++;
-@@ -505,18 +508,47 @@
+@@ -505,18 +511,47 @@
  }
 
 
@@ -1073,7 +1093,7 @@
  }
 
 
-@@ -848,6 +880,22 @@
+@@ -848,6 +883,22 @@
    GMatchState *gm = (GMatchState *)lua_touserdata(L, lua_upvalueindex(3));
    const char *src;
    gm->ms.L = L;
@@ -1096,3 +1116,47 @@
    for (src = gm->src; src <= gm->ms.src_end; src++) {
      const char *e;
      reprepstate(&gm->ms);
+@@ -1614,9 +1665,13 @@
+ }
+
+
++#include "serial_binary.h"
++
++
+ static int str_pack (lua_State *L) {
+   luaL_Buffer b;
+   Header h;
++  if (serialbinarypack(L)) return 1;
+   const char *fmt = luaL_checkstring(L, 1);  /* format string */
+   int arg = 1;  /* current argument to pack */
+   size_t totalsize = 0;  /* accumulate total size of result */
+@@ -1777,6 +1832,8 @@
+
+ static int str_unpack (lua_State *L) {
+   Header h;
++  int decoded = serialbinaryunpack(L);
++  if (decoded != 0) return decoded;
+   const char *fmt = luaL_checkstring(L, 1);
+   size_t ld;
+   const char *data = luaL_checklstring(L, 2, &ld);
+--- a/lbaselib.c
++++ b/lbaselib.c
+@@ -19,6 +19,7 @@
+
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "serial_read.h"
+ #include "llimits.h"
+
+
+@@ -474,6 +475,9 @@
+
+-static int luaB_pcall (lua_State *L) {
++int luaB_pcall (lua_State *L) {
+   int status;
++  StkId base = L->ci->func.p + 1;
++  int results = serialprotected(L, base, base, LUA_MULTRET);
++  if (results >= 0) return results;
+   luaL_checkany(L, 1);
+   lua_pushboolean(L, 1);  /* first result if no errors */
+   lua_insert(L, 1);  /* put it in place */
