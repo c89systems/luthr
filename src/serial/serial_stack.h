@@ -11,6 +11,11 @@ typedef struct SerialThread {
   StackValue stack[SERIAL_INLINE_STACK + EXTRA_STACK];
 } SerialThread;
 
+typedef struct SerialGlobal {
+  global_State base;
+  unsigned native_pages;
+} SerialGlobal;
+
 l_sinline SerialThread *serialthread(lua_State *L) {
   return cast(SerialThread *, cast(lu_byte *, L) - offsetof(LX, l));
 }

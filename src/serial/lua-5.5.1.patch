@@ -96,6 +96,17 @@
      sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
    return sz;
  }
+@@ -270,8 +290,8 @@
+   }
+   luaM_freearray(L, G(L)->strt.hash, cast_sizet(G(L)->strt.size));
+   freestack(L);
+-  lua_assert(gettotalbytes(g) == sizeof(global_State));
+-  (*g->frealloc)(g->ud, g, sizeof(global_State), 0);  /* free main block */
++  lua_assert(gettotalbytes(g) == sizeof(SerialGlobal));
++  (*g->frealloc)(g->ud, g, sizeof(SerialGlobal), 0);  /* free main block */
+ }
+
+
 @@ -282,7 +302,7 @@
    lua_lock(L);
    luaC_checkGC(L);
@@ -122,6 +133,25 @@
    luaF_closeupval(L1, L1->stack.p);  /* close all upvalues */
    lua_assert(L1->openupval == NULL);
    luai_userstatefree(L, L1);
+@@ -342,7 +362,7 @@
+   int i;
+   lua_State *L;
+   global_State *g = cast(global_State*,
+-                       (*f)(ud, NULL, LUA_TTHREAD, sizeof(global_State)));
++                       (*f)(ud, NULL, LUA_TTHREAD, sizeof(SerialGlobal)));
+   if (g == NULL) return NULL;
+   L = &g->mainth.l;
+   L->tt = LUA_VTHREAD;
+@@ -373,7 +393,8 @@
+   g->gray = g->grayagain = NULL;
+   g->weak = g->ephemeron = g->allweak = NULL;
+   g->twups = NULL;
+-  g->GCtotalbytes = sizeof(global_State);
++  g->GCtotalbytes = sizeof(SerialGlobal);
++  cast(SerialGlobal *, g)->native_pages = 0;
+   g->GCmarked = 0;
+   g->GCdebt = 0;
+   setivalue(&g->nilvalue, 0);  /* to signal that state is not yet built */
 --- a/ldo.c
 +++ b/ldo.c
 @@ -26,6 +26,8 @@
@@ -173,12 +203,56 @@
      luaD_reallocstack(L, nsize, 0);  /* ok if that fails */
    }
    else  /* don't change stack */
-@@ -983,7 +1004,9 @@
+@@ -657,7 +678,17 @@
+   n = (*f)(L);  /* do the actual call */
+   lua_lock(L);
+   api_checknelems(L, n);
+-  luaD_poscall(L, ci, n);
++  /* A synchronous C result is already on this stack. Complete ordinary
++  ** calls here and let the general return path handle hooks and closing. */
++  unsigned wanted = ci->callstatus & (CIST_TBC | CIST_NRESULTS);
++  if (l_likely(L->hookmask == 0 && wanted == 1 + 1)) {
++    StkId result = ci->func.p;  /* C may have grown the stack */
++    if (n > 0) { setobjs2s(L, result, L->top.p - n); }
++    else { setnilvalue2s(result); }
++    L->top.p = result + 1;
++    L->ci = ci->previous;
++  }
++  else luaD_poscall(L, ci, n);
+   return n;
+ }
+
+@@ -678,7 +709,10 @@
+     case LUA_VLCF:  /* light C function */
+       return precallC(L, func, status, fvalue(s2v(func)));
+     case LUA_VLCL: {  /* Lua function */
+-      Proto *p = clLvalue(s2v(func))->p;
++      LClosure *closure = clLvalue(s2v(func));
++      Proto *p = closure->p;
++      if (serialreadable(p) && serialread(L, closure, func, narg1 - 1, LUA_MULTRET))
++        return cast_int(L->top.p - func);
+       int fsize = p->maxstacksize;  /* frame size */
+       int nfixparams = p->numparams;
+       int i;
+@@ -727,8 +761,11 @@
+       return NULL;
+     case LUA_VLCL: {  /* Lua function */
+       CallInfo *ci;
+-      Proto *p = clLvalue(s2v(func))->p;
++      LClosure *closure = clLvalue(s2v(func));
++      Proto *p = closure->p;
+       int narg = cast_int(L->top.p - func) - 1;  /* number of real arguments */
++      if (serialreadable(p) && serialread(L, closure, func, narg, nresults))
++        return NULL;  /* completed the call without creating a frame */
+       int nfixparams = p->numparams;
+       int fsize = p->maxstacksize;  /* frame size */
+       checkstackp(L, fsize, func);
+@@ -983,7 +1020,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
 -  status = luaD_rawrunprotected(L, resume, &nargs);
-+  if (L->status == LUA_OK && serialread(L, L->top.p - nargs - 1, nargs, LUA_MULTRET))
++  if (L->status == LUA_OK && serialtrycall(L, L->top.p - nargs - 1, nargs, LUA_MULTRET))
 +    status = LUA_OK;
 +  else status = luaD_rawrunprotected(L, resume, &nargs);
     /* continue running after recoverable errors */
@@ -207,7 +281,7 @@
 -  if (narray > 0 || nrec > 0)
 +  int sized = narray > 0 || nrec > 0;
 +  t = serialnewtable(L, sized ? cast_uint(narray) : 0,
-+                     sized ? cast_uint(nrec) : 0);
++                     sized ? cast_uint(nrec) : 1);
 +  if (t != NULL) {
 +    sethvalue2s(L, L->top.p, t);
 +    api_incr_top(L);
@@ -221,12 +295,24 @@
    luaC_checkGC(L);
    lua_unlock(L);
  }
-@@ -1092,6 +1102,12 @@
+@@ -1044,6 +1054,11 @@
+   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
+   checkresults(L, nargs, nresults);
+   func = L->top.p - (nargs+1);
++  if (k == NULL && !isLua(L->ci) && serialtrycall(L, func, nargs, nresults)) {
++    adjustresults(L, nresults);
++    lua_unlock(L);
++    return;
++  }
+   if (k != NULL && yieldable(L)) {  /* need to prepare continuation? */
+     L->ci->u.c.k = k;  /* save continuation */
+     L->ci->u.c.ctx = ctx;  /* save context */
+@@ -1092,6 +1107,12 @@
      func = savestack(L, o);
    }
    c.func = L->top.p - (nargs+1);  /* function to be called */
 +  if (k == NULL && errfunc == 0 && !isLua(L->ci) &&
-+      serialread(L, c.func, nargs, nresults)) {
++      serialtrycall(L, c.func, nargs, nresults)) {
 +    adjustresults(L, nresults);
 +    lua_unlock(L);
 +    return LUA_OK;
@@ -244,7 +330,7 @@
 
 
 
-@@ -241,8 +242,9 @@
+@@ -241,8 +242,10 @@
 
 
  Proto *luaF_newproto (lua_State *L) {
@@ -252,10 +338,11 @@
 +  GCObject *o = luaC_newobj(L, LUA_VPROTO, sizeof(SerialProto));
    Proto *f = gco2p(o);
 +  cast(SerialProto *, f)->read_length = -1;
++  cast(SerialProto *, f)->native = NULL;
    f->k = NULL;
    f->sizek = 0;
    f->p = NULL;
-@@ -268,7 +270,7 @@
+@@ -268,7 +271,7 @@
 
 
  lu_mem luaF_protosize (Proto *p) {
@@ -264,7 +351,15 @@
              + cast_uint(p->sizep) * sizeof(Proto*)
              + cast_uint(p->sizek) * sizeof(TValue)
              + cast_uint(p->sizelocvars) * sizeof(LocVar)
-@@ -292,7 +294,7 @@
+@@ -283,6 +286,7 @@
+
+
+ void luaF_freeproto (lua_State *L, Proto *f) {
++  serialfreecode(L, cast(SerialProto *, f)->native);
+   if (!(f->flag & PF_FIXED)) {
+     luaM_freearray(L, f->code, cast_sizet(f->sizecode));
+     luaM_freearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
+@@ -292,7 +296,7 @@
    luaM_freearray(L, f->k, cast_sizet(f->sizek));
    luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
    luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
@@ -275,33 +370,15 @@
 
 --- a/lvm.c
 +++ b/lvm.c
-@@ -26,8 +26,10 @@
- #include "lobject.h"
- #include "lopcodes.h"
+@@ -28,6 +28,7 @@
  #include "lstate.h"
-+#include "serial_read.h"
  #include "lstring.h"
  #include "ltable.h"
 +#include "serial_table.h"
  #include "ltm.h"
  #include "lvm.h"
 
-@@ -1216,6 +1218,14 @@
-   cl = ci_func(ci);
-   k = cl->p->k;
-   pc = ci->u.l.savedpc;
-+  if (pc == cl->p->code && !(ci->callstatus & (CIST_TBC | CIST_HOOKYIELD)) &&
-+      serialread(L, ci->func.p, cl->p->numparams, get_nresults(ci->callstatus))) {
-+    L->ci = ci->previous;
-+    trap = L->hookmask;
-+    if (trap && isLua(L->ci))
-+      L->oldpc = pcRel(L->ci->u.l.savedpc, ci_func(L->ci)->p);
-+    goto ret;
-+  }
-   if (l_unlikely(trap))
-     trap = luaG_tracecall(L);
-   base = ci->func.p + 1;
-@@ -1424,10 +1434,13 @@
+@@ -1424,10 +1425,13 @@
          }
          pc++;  /* skip extra argument */
          L->top.p = ra + 1;  /* correct top in case of emergency GC */
@@ -488,7 +565,7 @@
    luaM_shrinkvector(L, f->p, f->sizep, fs->np, Proto *);
    luaM_shrinkvector(L, f->locvars, f->sizelocvars, fs->ndebugvars, LocVar);
    luaM_shrinkvector(L, f->upvalues, f->sizeupvalues, fs->nups, Upvaldesc);
-+  serialreadprepare(f);
++  serialreadprepare(L, f);
    /* remove kcache table from scanner table ("weigh" its anchor) */
    sethvalue(L, &temp, fs->kcache);  /* key to be set to nil */
    luaH_set(L, ls->h, &temp, &G(L)->nilvalue);
@@ -504,5 +581,5 @@
  #if !defined(luai_verifycode)
 @@ -340,2 +341,3 @@
    loadDebug(S, f);
-+  serialreadprepare(f);
++  serialreadprepare(S->L, f);
  }

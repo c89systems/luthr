@@ -52,16 +52,50 @@ static int newtable(lua_State *L) {
   return 1;
 }
 
+static int close_value(lua_State *L) {
+  int *closed = lua_touserdata(L, lua_upvalueindex(1));
+  ++*closed;
+  return 0;
+}
+
+static int return_with_close(lua_State *L) {
+  lua_newtable(L);
+  lua_newtable(L);
+  lua_pushvalue(L, lua_upvalueindex(1));
+  lua_pushcclosure(L, close_value, 1);
+  lua_setfield(L, -2, "__close");
+  lua_setmetatable(L, -2);
+  lua_toclose(L, -1);
+  lua_pushinteger(L, 42);
+  return 1;
+}
+
 int main(void) {
   Accounting account = {0, 0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);
+  int closed = 0;
+  lua_pushlightuserdata(L, &closed);
+  lua_pushcclosure(L, return_with_close, 1);
+  lua_call(L, 0, 1);
+  check(closed == 1 && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
   check(luaL_loadstring(L, "local function sum(n) if n==0 then return 0 end "
                            "return n+sum(n-1) end "
                            "return sum(96)") == LUA_OK);
   int body = luaL_ref(L, LUA_REGISTRYINDEX);
   for (int generation = 0; generation < 2; ++generation) {
     lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    lua_newtable(L);
+    lua_pushliteral(L, "zero");
+    lua_rawseti(L, -2, 0);
+    lua_pushliteral(L, "one");
+    lua_rawseti(L, -2, 1);
+    check(lua_rawlen(L, -1) == 1);
+    check(lua_rawgeti(L, -1, 0) == LUA_TSTRING);
+    check(lua_rawlen(L, -1) == 4);
+    lua_pop(L, 2);
+
     lua_createtable(L, 1, 8);
     /* Fill colliding entries, then force the inline hash to grow. */
     for (int key = 1; key <= 9; ++key) {

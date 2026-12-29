@@ -1,6 +1,11 @@
 # The serial executor builds only the pinned Lua sources and the serial
 # overlay. No Luthr scheduler, parallel runtime objects, or threads library
 # can enter its link.
+set(LUTHR_SERIAL_NATIVE_PAGES 32 CACHE STRING "Executable pages per standalone Lua state")
+if(NOT LUTHR_SERIAL_NATIVE_PAGES MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
+    OR LUTHR_SERIAL_NATIVE_PAGES GREATER 256)
+  message(FATAL_ERROR "LUTHR_SERIAL_NATIVE_PAGES must be between 0 and 256")
+endif()
 set(serial_sources ${reference_sources})
 set(serial_units lapi.c ldo.c lfunc.c lparser.c lstate.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
@@ -22,9 +27,10 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/ApplyOverlay.cmake"
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
-  ${serial_sources} ${serial_patched} serial_read.c)
+  ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c)
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define})
+target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
+  SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES})
 target_include_directories(luthr_serial_objects PRIVATE "${reference_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(luthr_serial_objects PUBLIC ${luthr_system_libs})
 add_library(luthr_serial SHARED EXCLUDE_FROM_ALL)
@@ -67,6 +73,7 @@ add_custom_target(benchmark_serial_machine
 
 add_custom_target(check_serial_machine
   COMMAND "$<TARGET_FILE:serial_allocator_test>"
+  COMMAND "$<TARGET_FILE:luthr_serial_cli>" -E "${CMAKE_CURRENT_SOURCE_DIR}/execution_test.lua"
   COMMAND "${CMAKE_COMMAND}"
     "-Druntime=$<TARGET_FILE:luthr_serial_cli>" "-Darchive=${suite_archive}"
     "-Dmodule_dir=${suite_modules}" "-Dtarget=${LUTHR_TARGET}"

@@ -23,23 +23,36 @@ See the [build guide](building.md) for prerequisites.
 
 ### Standalone serial executor
 
-On native x86-64 GNU/Linux, the experimental standalone executor uses
-the pinned Lua sources and a serial runtime overlay. Its library has its
-own Lua C ABI entry points and builds without the Luthr scheduler. Each
-call works on live inputs. Eligible straight-line functions are classified
-at load time and use the ordinary interpreter if hooks, metamethods or
-other runtime conditions require it.
+On native x86-64 GNU/Linux, the experimental standalone executor exposes
+the Lua C ABI from a single-thread-only library built from the pinned Lua
+sources and a serial runtime overlay. It classifies eligible straight-line
+functions at load time. The ordinary interpreter handles hooks, metamethods,
+and calls whose arguments require the general path.
+
+For states using `luaL_alloc`, the standalone compiler lowers eligible
+integer expressions directly to x86-64 instructions, following the
+guarded execution used by the [loop compiler](../src/runtime/ljit_x86_64.c).
+Each call reads its current arguments. The compiled function owns one
+read-execute page until collection. `LUTHR_SERIAL_NATIVE_PAGES` sets the
+per-state limit at configure time. It defaults to 32 pages, accepts up to
+256, and accepts zero to disable machine-code generation. A prototype uses
+the interpreter when it loads with a custom allocator, after the state
+reaches its limit, or when executable mappings are unavailable.
+
+Unsized tables created through the Lua C API start with one inline hash
+slot. The first keyed entry can share the original table allocation.
 
 ```sh
 cmake --build build/release --target check_serial_machine --parallel 1
 EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmark_serial_machine --parallel 1
 ```
 
-The check runs the official Lua suite and exercises custom allocator
-accounting through coroutine and table growth, collection and allocation
-failure. The benchmark uses the same C host source for both libraries,
-keeps every case on one CPU and adds varied-key cases for lookup, eager and
-lazy calls. Raw results go under `build/release/benchmarks/serial-machine/`.
+The check runs the official Lua suite, exercises the compiled call boundary,
+and verifies custom allocator accounting through coroutine and table growth,
+collection and allocation failure. The benchmark uses the same C host source
+for both libraries, keeps every case on one CPU and adds varied-key cases
+for lookup, eager and lazy calls. Raw results go under
+`build/release/benchmarks/serial-machine/`.
 
 The runner reads each shared library once. Within a sample it writes each
 image in turn to the same temporary file, verifies its SHA-256 digest and

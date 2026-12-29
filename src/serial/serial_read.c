@@ -7,6 +7,7 @@
 #include "lopcodes.h"
 #include "lstate.h"
 #include "ltable.h"
+#include "lvm.h"
 #include "serial_read.h"
 
 enum { SERIAL_REGISTERS = 16, SERIAL_INSTRUCTIONS = 24 };
@@ -15,7 +16,21 @@ static int initialized(unsigned regs, unsigned index) {
   return index < SERIAL_REGISTERS && (regs & (1u << index)) != 0;
 }
 
-static int readlength(const Proto *p) {
+static int arithmetic(OpCode op) { return (op >= OP_ADDI && op <= OP_SHR); }
+
+static int numericoperands(const Proto *p, Instruction i, unsigned regs) {
+  OpCode op = GET_OPCODE(i);
+  unsigned c = GETARG_C(i);
+  if (!initialized(regs, GETARG_B(i)))
+    return 0;
+  if (op >= OP_ADD)
+    return initialized(regs, c) ? OP_MMBIN : 0;
+  if (op >= OP_ADDK && op <= OP_BXORK)
+    return c < cast_uint(p->sizek) && ttisnumber(&p->k[c]) ? OP_MMBINK : 0;
+  return OP_MMBINI;
+}
+
+static int readlength(const Proto *p, lu_byte *steps, int *uses_numeric) {
   if (isvararg(p) || p->maxstacksize > SERIAL_REGISTERS ||
       p->numparams > p->maxstacksize)
     return -1;
@@ -24,11 +39,26 @@ static int readlength(const Proto *p) {
     Instruction i = p->code[pc];
     unsigned a = GETARG_A(i), b = GETARG_B(i), c = GETARG_C(i);
     OpCode op = GET_OPCODE(i);
+    ++*steps;
     if (op == OP_RETURN0)
       return pc + 1;
     if (a >= p->maxstacksize)
       return -1;
+    if (arithmetic(op)) {
+      *uses_numeric = 1;
+      int companion = numericoperands(p, i, regs);
+      if (companion == 0 || pc + 1 >= p->sizecode ||
+          cast_int(GET_OPCODE(p->code[pc + 1])) != companion)
+        return -1;
+      ++pc; /* successful arithmetic skips its metamethod instruction */
+      regs |= 1u << a;
+      continue;
+    }
     switch (op) {
+    case OP_UNM:
+    case OP_BNOT:
+      *uses_numeric = 1;
+      /* fall through */
     case OP_MOVE:
       if (!initialized(regs, b))
         return -1;
@@ -81,8 +111,16 @@ static int readlength(const Proto *p) {
   return -1;
 }
 
-void serialreadprepare(Proto *p) {
-  cast(SerialProto *, p)->read_length = readlength(p);
+void serialreadprepare(lua_State *L, Proto *p) {
+  SerialProto *proto = cast(SerialProto *, p);
+  proto->hook_steps = 0;
+  int uses_numeric = 0;
+  int length = readlength(p, &proto->hook_steps, &uses_numeric);
+  proto->native = uses_numeric ? serialcompile(L, p, length) : NULL;
+  proto->read_length = !uses_numeric || proto->native != NULL ? length : -1;
+  proto->result_register = length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1
+                               ? GETARG_A(p->code[0]) + 1
+                               : 0;
 }
 
 /* Probe raw table storage. A miss can call __index on the ordinary path. */
@@ -170,40 +208,53 @@ static int evalreads(LClosure *closure, StkId args, int length, TValue *regs,
   return -1;
 }
 
-int serialread(lua_State *L, StkId func, int nargs, int wanted) {
-  if (!ttisLclosure(s2v(func)))
-    return 0;
-  int mask = L->hookmask;
-  if (l_unlikely(
-          (mask & ~LUA_MASKCOUNT) || L->tbclist.p >= func ||
-          getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
-          (wanted != LUA_MULTRET && cast_uint(wanted) > SERIAL_REGISTERS)))
-    return 0;
-  LClosure *closure = clLvalue(s2v(func));
-  SerialProto *proto = cast(SerialProto *, closure->p);
-  if (nargs != proto->base.numparams)
-    return 0;
-  int length = proto->read_length;
-  if (length < 0 || (mask != 0 && L->hookcount <= length))
-    return 0;
-  TValue regs[SERIAL_REGISTERS];
-  unsigned first;
-  int count = evalreads(closure, func + 1, length, regs, &first);
-  if (count < 0 || L->hookmask != mask || (mask != 0 && L->hookcount <= length))
+static int commitresults(lua_State *L, StkId func, int mask, int steps,
+                         int wanted, int count, const TValue *values) {
+  if (L->hookmask != mask || (mask != 0 && L->hookcount <= steps))
     return 0;
   if (wanted == LUA_MULTRET)
     wanted = count;
   if (L->stack_last.p - func < wanted)
     return 0;
   if (mask != 0) {
-    L->hookcount -= length;
-    L->oldpc = 0;
+    L->hookcount -= steps;
+    CallInfo *ci = L->ci;
+    L->oldpc = isLua(ci) ? pcRel(ci->u.l.savedpc, ci_func(ci)->p) : 0;
   }
   int i = 0;
   for (; i < count && i < wanted; ++i)
-    setobj2s(L, func + i, regs + first + i);
+    setobj2s(L, func + i, values + i);
   for (; i < wanted; ++i)
     setnilvalue2s(func + i);
   L->top.p = func + wanted;
   return 1;
+}
+
+int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
+               int wanted) {
+  int mask = L->hookmask;
+  if (l_unlikely(
+          (mask & ~LUA_MASKCOUNT) || L->tbclist.p >= func ||
+          getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+          (wanted != LUA_MULTRET && cast_uint(wanted) > SERIAL_REGISTERS)))
+    return 0;
+  SerialProto *proto = cast(SerialProto *, closure->p);
+  if (nargs != proto->base.numparams)
+    return 0;
+  int length = proto->read_length;
+  if (mask != 0 && L->hookcount <= proto->hook_steps)
+    return 0;
+  if (proto->native != NULL) {
+    TValue value;
+    return proto->native(func + 1, &value) &&
+           commitresults(L, func, mask, proto->hook_steps, wanted, 1, &value);
+  }
+  if (proto->result_register != 0)
+    return commitresults(L, func, mask, proto->hook_steps, wanted, 1,
+                         s2v(func + proto->result_register));
+  TValue regs[SERIAL_REGISTERS];
+  unsigned first;
+  int count = evalreads(closure, func + 1, length, regs, &first);
+  return count >= 0 && commitresults(L, func, mask, proto->hook_steps, wanted,
+                                     count, regs + first);
 }
