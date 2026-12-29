@@ -1016,7 +1016,65 @@ static void check_protected_fields(lua_State *L, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+static int captured_method(lua_State *L) {
+  int slot = lua_upvalueindex(1);
+  int *value = lua_touserdata(L, slot);
+  require(lua_gettop(L) == 1 && lua_istable(L, 1));
+  require(value != NULL && lua_touserdata(L, lua_upvalueindex(2)) == NULL);
+  int next = *value + 1;
+  lua_pushboolean(L, 0);
+  lua_replace(L, slot);
+  require(lua_touserdata(L, slot) == NULL);
+  int *payload = lua_newuserdatauv(L, sizeof(*payload), 0);
+  *payload = next;
+  lua_replace(L, slot);
+  borrow_during_call(L);
+  require(lua_touserdata(L, slot) == payload);
+  lua_pushinteger(L, *payload);
+  return lua_isyieldable(L) ? lua_yield(L, 1) : 1;
+}
+
+/* The forwarded method and its live capture must survive a stack loan,
+ * collection, and a yield. Replace the method in the same dictionary. */
+static void check_method_closures(lua_State *L) {
+  int initial[] = {17, 81};
+  require(luaL_dostring(L,
+                        "return function(x) "
+                        "local n = x.child:read() return n + 1 end") == LUA_OK);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(luaL_newmetatable(L, "captured_method"));
+  lua_newtable(L);
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -3, "__index");
+  for (int i = 0; i < 2; ++i) {
+    lua_pushlightuserdata(L, &initial[i]);
+    lua_pushcclosure(L, captured_method, 1);
+    lua_setfield(L, -2, "read");
+    for (int resume = 0; resume <= 1; ++resume) {
+      int n;
+      lua_State *co = lua_newthread(L);
+      require(lua_rawgeti(co, LUA_REGISTRYINDEX, ref) == LUA_TFUNCTION);
+      lua_createtable(co, 0, 1);
+      lua_newtable(co);
+      luaL_setmetatable(co, "captured_method");
+      lua_setfield(co, -2, "child");
+      if (resume) {
+        require(lua_resume(co, NULL, 1, &n) == LUA_YIELD && n == 1);
+        require(lua_tointeger(co, -1) == initial[i] + 2);
+        lua_gc(L, LUA_GCCOLLECT);
+        require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
+      } else
+        require(lua_pcall(co, 1, 1, 0) == LUA_OK);
+      require(lua_tointeger(co, -1) == initial[i] + 2 + resume);
+      lua_pop(L, 1);
+    }
+  }
+  lua_pop(L, 2);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+}
+
 static void check_field_calls(lua_State *L, int collector) {
+  check_method_closures(L);
   require(luaL_newmetatable(L, "field_receiver"));
   lua_pushcfunction(L, native_field);
   lua_setfield(L, -2, "__index");

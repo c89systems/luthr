@@ -896,6 +896,24 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
   TValue snapshot;
   const TValue *o;
   void *result;
+  /* The current C frame roots its closure. Read the inline upvalue under
+  ** the same sequence as its writers and interpret it only after validation.
+  ** A racing write takes the ordinary owned path. */
+  if (isupvalue(idx) && luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                          LUA_WORLD_ARM_TRACE)) {
+    const TValue *function = s2v(L->ci->func.p);
+    if (ttisCclosure(function)) {
+      CClosure *closure = clCvalue(function);
+      unsigned slot = cast_uint(LUA_REGISTRYINDEX - idx - 1);
+      if (slot < closure->nupvalues &&
+          luaA_readslot(&closure->sequence, &closure->upvalue[slot], &snapshot)) {
+        result = luaA_udatapointer(&snapshot);
+        luaX_leavebounded(L);
+        return result;
+      }
+    }
+    luaX_leavebounded(L);
+  }
   uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
   result = luaA_udatapointer(o);

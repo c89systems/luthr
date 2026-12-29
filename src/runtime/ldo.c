@@ -1781,6 +1781,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   const TValue *k = frame.closure->p->k;
   const TValue *key = k + GETARG_C(entry[0]);
   TValue method;
+  lua_CFunction function;
   Table *table;
   int n;
   if (!ttistable(receiver) || ci->u.l.captures || L->poll_remaining <= 2 ||
@@ -1808,13 +1809,6 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     }
     if (!frame.detached) return 1;
   }
-  else if (initial && L->resume_active && !L->host_userdata) {
-    /* A managed entry disarms a mixed construction list. Keep those
-    ** resumes on the protected call path through frame publication.
-    ** Other direct resumes can join the gate here. */
-    luaD_finishloopstack(&frame, 1);
-    frame.detached = NULL;
-  }
   /* Use the ticket from entry or from the return of __index until
   ** the method has a real C frame. */
   receiver = s2v(frame.base + GETARG_B(entry[1]));
@@ -1829,7 +1823,11 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
                     METHOD_INDEX, tsvalue(key))) goto finish;
   }
   func = frame.base + GETARG_A(entry[1]);
-  if (!checktag(&method, LUA_VLCF) || gethookmask(L) != mask ||
+  if (checktag(&method, LUA_VLCF)) function = fvalue(&method);
+  else if (ttisCclosure(&method) && !clCvalue(&method)->managed)
+    function = clCvalue(&method)->f;
+  else goto finish;
+  if (gethookmask(L) != mask ||
       (frame.detached && !loopcallcontext(&frame, func + 2))) goto finish;
   setobj2s(L, func + 1, receiver);
   setobj2s(L, func, &method);
@@ -1843,7 +1841,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), luaX_publishreceiver);
   else frame.detached = luaW_trynativeframe(L, func, GETARG_C(entry[2]));
   if (frame.detached) {
-    n = (*fvalue(&method))(L);
+    n = (*function)(L);
     if (host && n == 1 && GETARG_C(entry[2]) == 0 &&
         GET_OPCODE(entry[3]) == OP_TAILCALL && GETARG_B(entry[3]) == 0) {
       unsigned resume = finishinitial(&frame, initial);
@@ -1851,7 +1849,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     }
     finishloopnative(&frame, frame.detached, entry + 2, 0, n);
   }
-  else luaD_precallC(L, func, GETARG_C(entry[2]), fvalue(&method), 0);
+  else luaD_precallC(L, func, GETARG_C(entry[2]), function, 0);
   return aftermethod(L, ci, entry, NULL);
  miss:
   if (initial) luaD_finishloopstack(&frame, 0);

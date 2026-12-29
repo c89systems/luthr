@@ -1777,7 +1777,15 @@ For a field followed by a method call with no explicit arguments, such
 as `request.headers:count()`, the VM first checks the field on a small
 private table. If the field is present, the VM keeps the result on the
 Lua stack. Method lookup runs under managed admission or the host's
-storage ticket. A light C method can reuse the reserved C frame.
+storage ticket. Light C functions and unmanaged C closures can reuse
+the reserved C frame. The function slot roots the actual closure so
+the callback and its continuation see its live upvalues.
+
+For `lua_touserdata` on a C upvalue outside marking, a bounded stack
+claim protects the current frame while the VM reads the inline slot.
+It checks the closure's sequence before and after the read and uses
+the tag and payload only if the sequence stayed even and unchanged.
+A contended read falls back to ordinary object ownership.
 
 The stack's string cache can suggest a slot for each of the two `__index`
 lookups and the forwarded method. The hint stores a hash and slot number.
@@ -1815,9 +1823,8 @@ stack overflow saves the full state. Only a completed return under the
 ticket can remove the handler directly. Errors, yields and exits into
 the interpreter use ordinary recovery.
 
-On a direct hit a protected call keeps the ticket through method lookup.
-A yieldable resume does the same if its construction list includes
-userdata. Otherwise it joins the stack gate before the first native call.
+On a direct hit both a protected call and a yieldable resume keep the
+ticket through method lookup and publication of the native frame.
 On a miss either path can publish a native `__index` frame under the
 ticket. The VM releases the ticket before C code runs so another thread
 can borrow the stack while the callback blocks. A contended upvalue
