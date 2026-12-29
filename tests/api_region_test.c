@@ -340,15 +340,27 @@ static void native_return(lua_State *state) {
   /* Another thread can use the inactive C frame and collection must retain
    * its new value while the opaque callback is still waiting. */
   require(lua_gettop(target) == 0);
-  lua_newtable(target);
+  lua_createtable(target, 1, 1);
+  unsigned char *payload = lua_newuserdatauv(target, 1, 0);
+  *payload = 17;
+  lua_rawseti(target, 1, 1);
+  lua_pushliteral(target, "payload");
+  require(lua_rawgeti(target, 1, 1) == LUA_TUSERDATA);
+  require(lua_touserdata(target, -1) == payload);
+  lua_rawset(target, 1);
+  /* Only the named field will retain the payload across collection. */
   lua_pushinteger(target, 42);
   lua_rawseti(target, 1, 1);
+  require(lua_gettop(target) == 1);
   lua_gc(state, LUA_GCCOLLECT);
   __atomic_store_n(&observed, 1, __ATOMIC_RELEASE);
   require(pthread_join(worker, NULL) == 0 && call.status == LUA_OK);
   require(lua_type(target, -1) == LUA_TTABLE);
   require(lua_rawgeti(target, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(target, -1) == 42 && target->native_depth == 0);
+  require(lua_touserdata(target, -1) == NULL);
+  require(lua_getfield(target, -2, "payload") == LUA_TUSERDATA);
+  require(lua_touserdata(target, -1) == payload && *payload == 17);
 }
 
 int main(int argc, char **argv) {

@@ -262,15 +262,16 @@ l_sinline LUA_ARM_INLINE int luaX_claimvalues (LuaStackGate *gate, LuaStackWord 
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
-l_sinline LUA_ARM_INLINE int luaX_tryobservation (lua_State *L, unsigned requests,
-                                                  LuaNativeState *previous) {
+l_sinline __attribute__((always_inline)) int luaX_tryobservation (
+    lua_State *L, unsigned requests, LuaNativeState *previous) {
   if (!luaX_claimvalues(&L->stack_gate, LUA_GATE_VALUES)) return 0;
   if (l_likely(luaX_boundedready(L, requests, previous))) return 1;
   luaX_leavebounded(L);
   return 0;
 }
 
-l_sinline LUA_ARM_INLINE int luaX_tryobserve (lua_State *L, unsigned requests) {
+l_sinline __attribute__((always_inline)) int luaX_tryobserve (
+    lua_State *L, unsigned requests) {
   return luaX_tryobservation(L, requests, NULL);
 }
 
