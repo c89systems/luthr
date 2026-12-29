@@ -31,6 +31,16 @@ static pthread_mutex_t workers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t workers_changed = PTHREAD_COND_INITIALIZER;
 static unsigned worker_observers;
 static int worker_sampling;
+static int phase_enabled;
+enum { PHASE_SAMPLES = 8192 };
+typedef struct {
+  uint64_t started;
+  size_t count;
+  uint64_t elapsed[PHASE_SAMPLES];
+} PhaseSamples;
+#define DECLARE_PHASE(name) static PhaseSamples name##_samples;
+GC_PROBE_PHASES(DECLARE_PHASE)
+#undef DECLARE_PHASE
 
 /* Each node lives on the waiting invocation's native/fiber stack. The probe's
  * short mutex lets wake observers inspect it from any runtime source file or
@@ -60,6 +70,48 @@ static uint64_t now(void) {
   if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
     abort();
   return (uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec;
+}
+
+void gc_probe_enable_phases(void) { phase_enabled = 1; }
+
+/* Transitions can be driven by different tasks in the same VM. Match
+ * their timestamps at the phase boundaries, independent of task ownership. */
+static void phase_event(global_State *g, PhaseSamples *phase, int start) {
+  if (!phase_enabled || host == NULL || G(host) != g)
+    return;
+  uint64_t stamp = now();
+  luaX_checksync(pthread_mutex_lock(&workers_mutex));
+  if (worker_sampling) {
+    if (start)
+      phase->started = stamp;
+    else if (phase->started != 0) {
+      if (phase->count == PHASE_SAMPLES) {
+        fputs("CMS phase sample capacity exceeded; reduce iterations per run\n",
+              stderr);
+        abort();
+      }
+      phase->elapsed[phase->count++] = stamp - phase->started;
+      phase->started = 0;
+    }
+  }
+  luaX_checksync(pthread_mutex_unlock(&workers_mutex));
+}
+
+static int compare_time(const void *left, const void *right) {
+  uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+  return (a > b) - (a < b);
+}
+
+static void summarize_phase(PhaseSamples *phase, uint64_t *samples,
+                            uint64_t *p50, uint64_t *p99, uint64_t *maximum) {
+  size_t count = phase->count;
+  *samples = count;
+  if (count != 0) {
+    qsort(phase->elapsed, count, sizeof(phase->elapsed[0]), compare_time);
+    *p50 = phase->elapsed[(count - 1) / 2];
+    *p99 = phase->elapsed[(count * 99 - 1) / 100];
+    *maximum = phase->elapsed[count - 1];
+  }
 }
 
 static GcProbe *probe(lua_State *L) {
@@ -102,6 +154,9 @@ void gc_probe_begin_workers(void) {
   if (worker_observers != 0 || worker_sampling)
     abort();
   memset(&worker_total, 0, sizeof(worker_total));
+#define RESET_PHASE(name) name##_samples.started = name##_samples.count = 0;
+  GC_PROBE_PHASES(RESET_PHASE)
+#undef RESET_PHASE
   worker_sampling = 1;
   luaX_checksync(pthread_mutex_unlock(&workers_mutex));
 }
@@ -112,6 +167,12 @@ void gc_probe_end_workers(GcProbe *total) {
   while (worker_observers != 0)
     luaX_checksync(pthread_cond_wait(&workers_changed, &workers_mutex));
   gc_probe_add(total, &worker_total);
+#define SUMMARIZE_PHASE(name)                                                  \
+  summarize_phase(&name##_samples, &total->name##_samples,                     \
+                  &total->name##_p50_ns, &total->name##_p99_ns,                \
+                  &total->name##_max_ns);
+  GC_PROBE_PHASES(SUMMARIZE_PHASE)
+#undef SUMMARIZE_PHASE
   luaX_checksync(pthread_mutex_unlock(&workers_mutex));
 }
 
@@ -153,6 +214,12 @@ void gc_probe_emit(const GcProbe *record) {
 #define GC_PROBE_EMIT(name) printf(",\"gc_" #name "\":%" PRIu64, record->name);
   GC_PROBE_COUNTERS(GC_PROBE_EMIT)
   GC_PROBE_MAXIMA(GC_PROBE_EMIT)
+#define EMIT_PHASE(name)                                                       \
+  GC_PROBE_EMIT(name##_samples)                                                \
+  GC_PROBE_EMIT(name##_p50_ns) GC_PROBE_EMIT(name##_p99_ns)                    \
+      GC_PROBE_EMIT(name##_max_ns)
+  GC_PROBE_PHASES(EMIT_PHASE)
+#undef EMIT_PHASE
 #undef GC_PROBE_EMIT
 }
 
@@ -200,6 +267,11 @@ static void coordination_end(GcProbe *record) {
 
 void __real_luaW_stop(lua_State *);
 void __real_luaW_start(lua_State *);
+void __real_luaW_armtrace(lua_State *);
+void __real_luaC_publishtraceplan(global_State *);
+void __real_luaC_initialtrace(lua_State *);
+void __real_luaC_beginsweep(lua_State *, unsigned, l_mem);
+void __real_luaC_endsweep(lua_State *);
 void __real_luaW_heapenter(lua_State *);
 void __real_luaW_collectenter(lua_State *);
 int __real_luaW_trycollectenter(lua_State *);
@@ -234,8 +306,12 @@ void __real_luaQ_waitcarrier(lua_State *, pthread_mutex_t *, pthread_cond_t *,
 void __wrap_luaW_stop(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started;
+  if (L->world_depth == 0)
+    phase_event(G(L), &rendezvous_samples, 1);
   if (record == NULL || L->world_depth != 0) {
     __real_luaW_stop(L);
+    if (L->world_depth == 1)
+      phase_event(G(L), &rendezvous_samples, 0);
     return;
   }
   started = now();
@@ -248,6 +324,7 @@ void __wrap_luaW_stop(lua_State *L) {
   else
     record->stop_other++;
   __real_luaW_stop(L);
+  phase_event(G(L), &rendezvous_samples, 0);
   coordination_end(record);
   record->stop_request_ns += now() - started;
 }
@@ -255,6 +332,8 @@ void __wrap_luaW_stop(lua_State *L) {
 void __wrap_luaW_start(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started;
+  if (L->world_depth == 1)
+    phase_event(G(L), &pause_samples, 0);
   if (record == NULL || L->world_depth != 1) {
     __real_luaW_start(L);
     return;
@@ -264,6 +343,37 @@ void __wrap_luaW_start(lua_State *L) {
   __real_luaW_start(L);
   coordination_end(record);
   record->resume_ns += now() - started;
+}
+
+void __wrap_luaW_armtrace(lua_State *L) {
+  phase_event(G(L), &cycle_samples, 1);
+  phase_event(G(L), &arm_samples, 1);
+  __real_luaW_armtrace(L);
+}
+
+void __wrap_luaC_publishtraceplan(global_State *g) {
+  __real_luaC_publishtraceplan(g);
+  phase_event(g, &arm_samples, 0);
+  phase_event(g, &mark_samples, 1);
+}
+
+void __wrap_luaC_initialtrace(lua_State *L) {
+  /* The stopped startup calls this externally. Armed traces initialize the
+   * root queue inside lgc.c, then publish it through the wrapper above. */
+  phase_event(G(L), &cycle_samples, 1);
+  phase_event(G(L), &mark_samples, 1);
+  __real_luaC_initialtrace(L);
+}
+
+void __wrap_luaC_beginsweep(lua_State *L, unsigned kind, l_mem marked) {
+  phase_event(G(L), &sweep_samples, 1);
+  __real_luaC_beginsweep(L, kind, marked);
+}
+
+void __wrap_luaC_endsweep(lua_State *L) {
+  phase_event(G(L), &sweep_samples, 0);
+  phase_event(G(L), &cycle_samples, 0);
+  __real_luaC_endsweep(L);
 }
 
 static void heapenter(lua_State *L, void (*enter)(lua_State *)) {
@@ -406,6 +516,9 @@ int __wrap_luaC_userstep(lua_State *L, l_mem bytes) {
   return collect(L, COLLECT_USER_STEP, bytes);
 }
 void __wrap_luaC_fullgc(lua_State *L, int emergency) {
+  GcProbe *record = probe(L);
+  if (record != NULL && emergency)
+    record->emergency_collections++;
   collect(L, COLLECT_FULL, emergency);
 }
 
@@ -413,6 +526,7 @@ void __wrap_luaC_finishtrace(lua_State *L) {
   GcProbe *record = probe(L);
   if (record != NULL)
     record->trace_cycles++;
+  phase_event(G(L), &mark_samples, 0);
   __real_luaC_finishtrace(L);
 }
 
@@ -431,6 +545,7 @@ void __wrap_luaC_syncbarrier(lua_State *L, GCObject *owner, GCObject *value) {
 void __wrap_luaC_publish(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started = record != NULL ? now() : 0;
+  phase_event(G(L), &pause_samples, 1);
   /* World stop invokes publication after every mutator has withdrawn. The
    * first snapshot check on resume ends this interval, before root work. */
   if (record != NULL && L->world_depth == 1 && !record->stopped_start)
@@ -648,8 +763,10 @@ void __wrap_luaC_scantrace(lua_State *L, LuaTraceWork *work, unsigned limit) {
 
 void __wrap_luaC_assisttrace(lua_State *L) {
   GcProbe *record = probe(L);
-  if (record != NULL)
+  if (record != NULL) {
     record->trace_assist_calls++;
+    record->hard_trace_assists += luaC_cyclepressure(L) != 0;
+  }
   collect(L, COLLECT_ASSIST, 0);
 }
 
@@ -724,8 +841,10 @@ void __wrap_luaC_pollsweep(lua_State *L) {
 }
 void __wrap_luaC_assistsweep(lua_State *L) {
   GcProbe *record = probe(L);
-  if (record != NULL)
+  if (record != NULL) {
     record->sweep_assist_calls++;
+    record->hard_sweep_assists += luaC_cyclepressure(L) != 0;
+  }
   collect(L, COLLECT_SWEEP_ASSIST, 0);
 }
 

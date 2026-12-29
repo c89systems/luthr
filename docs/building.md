@@ -192,9 +192,45 @@ make benchmark-parallel
 make benchmark-scheduler
 make benchmark-embed
 make benchmark-gc
+make benchmark-cms
 make benchmark-scale
 make benchmark-skynet SKYNET_LEAVES=10000
 ```
+
+### Concurrent mark and sweep
+
+On native Linux, `make benchmark-cms` builds an uninstrumented control and
+a phase probe against the same static Luthr library. The separate build
+directory uses `BUILD_TESTING=OFF` and needs only the Luthr sources and build
+toolchain. The runner alternates fresh processes after a warmup. It checks
+the results of coroutine churn, mutations of a retained table graph, and
+weak-key tables with values that refer back to their keys. Runs cover both
+collector modes and use one and up to three scheduler slots.
+
+The default release results are in `build/cms-release/benchmarks/cms`.
+`samples.jsonl` contains each process's timing, CPU time, memory, and work
+counters. `summary.csv` reports medians across processes. Phase p50, p99 and
+maximum are measured within each process on completed intervals. A cycle
+spans arm or stopped mark initialization through sweep publication.
+Rendezvous includes the stop request and root publication. Pause measures
+the quiescent interval from root publication to the start of resume.
+Marker and sweeper work timers sum elapsed time across invocations and can
+exceed execution wall time. Compare the control with the probe to estimate
+instrumentation overhead.
+
+For short paired experiments, keep the same CPU mask and work settings.
+Save the previous probe before rebuilding and pass it with `--reference`.
+
+```sh
+taskset -c 0-2 python3 -IB tests/e2e/cms.py \
+  --control build/cms-release/scheduled_gc_control \
+  --profile build/cms-release/scheduled_gc_profile \
+  --reference build/cms/reference-profile \
+  --output build/cms/paired --workload weak --collector incremental \
+  --slots 3 --samples 2
+```
+
+### Runtime and application comparisons
 
 Native x86_64 GNU and musl Release tests compare tables, coroutines, allocation
 and native callbacks with upstream Lua in both collector modes. The basic

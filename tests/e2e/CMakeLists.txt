@@ -313,32 +313,13 @@ set(scheduled_arguments
 # adds invocation-local counters only to the probe; the static control exposes
 # measurement overhead without changing collector algorithms or public APIs.
 if(NOT APPLE)
-foreach(mode IN ITEMS control profile)
-  luthr_test_program(scheduled_gc_${mode} scheduled.c)
-  target_sources(scheduled_gc_${mode} PRIVATE native.c "${PROJECT_SOURCE_DIR}/src/cpu_capacity.c")
-  set_target_properties(scheduled_gc_${mode} PROPERTIES C_STANDARD 99)
-  target_compile_options(scheduled_gc_${mode} PRIVATE -Wall -Wextra -Werror)
-  target_compile_definitions(scheduled_gc_${mode} PRIVATE LUTHR_BENCH_SCHEDULER)
-  target_link_options(scheduled_gc_${mode} PRIVATE -Wl,--export-dynamic)
-  target_link_libraries(scheduled_gc_${mode} PRIVATE luthr_static)
-endforeach()
-target_sources(scheduled_gc_profile PRIVATE gc_probe.c)
-target_compile_definitions(scheduled_gc_profile PRIVATE LUTHR_BENCH_GC_PROBE)
+include("${PROJECT_SOURCE_DIR}/cmake/BenchmarkCms.cmake")
 luthr_test_program(gc_handoff_probe_test gc_handoff_probe.c)
 target_sources(gc_handoff_probe_test PRIVATE gc_probe.c)
 set_target_properties(gc_handoff_probe_test PROPERTIES C_STANDARD 99)
 target_compile_options(gc_handoff_probe_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gc_handoff_probe_test PRIVATE luthr_static)
-foreach(symbol IN ITEMS luaW_stop luaW_start luaW_heapenter luaW_collectenter luaW_trycollectenter luaW_heapleave
-    luaAL_realloc
-    luaC_step luaC_userstep luaC_fullgc luaC_syncbarrier luaC_publish luaC_drainbarriers luaC_reclaim
-    luaM_reclaimpages luaQ_wait luaQ_waitcarrier luaC_assistreclaim luaW_waitcollector luaCT_pause
-    luaC_tracebatch luaC_scantrace luaC_assisttrace luaC_polltrace luaC_snapshot luaC_checksnapshot luaC_finishtrace
-    luaC_sweepbatch luaC_sweeppayload luaSC_collectidle luaC_scansweep luaC_pollsweep luaC_assistsweep
-    luaC_runfinalizers luaQ_wake)
-  target_link_options(scheduled_gc_profile PRIVATE "-Wl,--wrap=${symbol}")
-  target_link_options(gc_handoff_probe_test PRIVATE "-Wl,--wrap=${symbol}")
-endforeach()
+luthr_wrap_gc(gc_handoff_probe_test)
 add_test(NAME gc_handoff_probe COMMAND gc_handoff_probe_test)
 set_tests_properties(gc_handoff_probe PROPERTIES
   LABELS "runtime;benchmark;parallel;memcheck;gc_profile" TIMEOUT 15)

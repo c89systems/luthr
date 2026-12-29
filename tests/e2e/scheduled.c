@@ -256,6 +256,7 @@ int main(int argc, char **argv) {
   int failed = 0, stopped = 0, default_allocator = 0, valid_options = 1;
 #ifdef LUTHR_BENCH_GC_PROBE
   GcProbe host_probe = {0};
+  int gc_phases = 0;
   if (argc == 2 && strcmp(argv[1], "--gc-fields") == 0) {
 #define GC_PROBE_NAME(name) puts("gc_" #name);
     GC_PROBE_COUNTERS(GC_PROBE_NAME)
@@ -284,6 +285,10 @@ int main(int argc, char **argv) {
       default_allocator = 1;
     else if (!stopped && strcmp(argv[i], "stopped") == 0)
       stopped = 1;
+#ifdef LUTHR_BENCH_GC_PROBE
+    else if (!gc_phases && strcmp(argv[i], "gc-phases") == 0)
+      gc_phases = 1;
+#endif
     else if (!seeded && strncmp(argv[i], "hash-seed=", 10) == 0 &&
              argv[i][10] >= '0' && argv[i][10] <= '9' &&
              number(argv[i] + 10, 0, UINT_MAX, &hash_seed))
@@ -367,6 +372,8 @@ int main(int argc, char **argv) {
   for (unsigned i = 0; i < tasks; ++i)
     jobs[i].state = lua_newthread(L);
 #ifdef LUTHR_BENCH_GC_PROBE
+  if (gc_phases)
+    gc_probe_enable_phases();
   gc_probe_bind(L, &host_probe);
 #endif
 #ifdef LUTHR_BENCH_SCHEDULER

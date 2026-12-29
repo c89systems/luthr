@@ -9,7 +9,7 @@ INSTALL_MAKE := $(MAKE)
 TARGET ?= $(DEFAULT_TARGET)
 DEMO_BENCHMARKS := benchmark-embed benchmark-skynet benchmark-big benchmark-thread-ring benchmark-ping-pong benchmark-bounded-buffer benchmark-snapshot benchmark-mandelbrot \
 	benchmark-policy-engine benchmark-fairness benchmark-wakeup-storm benchmark-allocation-churn benchmark-suite
-CONFIG ?= $(if $(filter test install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
+CONFIG ?= $(if $(filter test install package benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc benchmark-cms benchmark-scale $(DEMO_BENCHMARKS),$(MAKECMDGOALS)),release,debug)
 CANDIDATE_VERSION ?=
 JOBS ?= 1
 TEST_RUNNER ?=
@@ -47,13 +47,14 @@ $(error CONFIG must be debug or release)
 endif
 BUILD_ROOT := $(ROOT)/build/$(if $(filter $(DEFAULT_TARGET),$(TARGET)),,$(TARGET)/)
 BUILD_DIR := $(BUILD_ROOT)$(CONFIG)
+CMS_BUILD_DIR := $(BUILD_ROOT)cms-$(CONFIG)
 RACE_BUILD_DIR := $(BUILD_ROOT)thread-sanitizer
 RACE_FALLBACK_DIR := $(BUILD_ROOT)debug
 RELEASE_MAKE := $(MAKE)
 TOOLCHAIN := $(ROOT)/cmake/toolchains/$(if $(filter arm64-apple-darwin,$(TARGET)),darwin,bootlin).cmake
 
 .PHONY: help prepare configure build unit test benchmark benchmark-parallel benchmark-scheduler benchmark-native benchmark-pslog benchmark-gc memcheck racecheck install stage-install package package-checksums package-verify release-matrix prerelease prerelease-hardening lifecycle-version-contract release-check release format format-check clean
-.PHONY: benchmark-scale $(DEMO_BENCHMARKS)
+.PHONY: benchmark-scale benchmark-cms $(DEMO_BENCHMARKS)
 help:
 	@printf '%s\n' \
 	  'TARGET=<arch>-linux-<libc>|arm64-apple-darwin CONFIG=debug|release JOBS=1' \
@@ -71,6 +72,7 @@ help:
 	  'make benchmark-native: LoneJSON throughput using LUA_PATH and LUA_CPATH' \
 	  'make benchmark-pslog: callback and file throughput using the pinned libpslog release' \
 	  'make benchmark-gc: collector work, coordination and stopped-GC controls' \
+	  'make benchmark-cms: Luthr collector phase latency, pauses, and allocation pressure (native Linux)' \
 	  'make benchmark-scale: Lua slots, task and coroutine population, and blocking thread capacity' \
 	  'make benchmark-embed: synchronous C entry, transaction construction and shared callbacks (native Linux)' \
 	  'make benchmark-skynet: recursive task and channel benchmark (native Linux)' \
@@ -128,6 +130,9 @@ benchmark-pslog: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_pslog --parallel "$(JOBS)"
 benchmark-gc: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_gc --parallel "$(JOBS)"
+benchmark-cms:
+	$(MAKE) configure CONFIG="$(CONFIG)" BUILD_DIR="$(CMS_BUILD_DIR)" BUILD_TESTING=OFF
+	cmake --build "$(CMS_BUILD_DIR)" --target benchmark_cms --parallel "$(JOBS)"
 benchmark-scale: configure
 	cmake --build "$(BUILD_DIR)" --target benchmark_scale --parallel "$(JOBS)"
 $(DEMO_BENCHMARKS): configure
