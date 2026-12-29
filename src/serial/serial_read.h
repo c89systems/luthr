@@ -2,7 +2,17 @@
 #define serial_read_h
 #include "lobject.h"
 
+enum {
+  SERIAL_REGISTERS = 16,
+  SERIAL_INSTRUCTIONS = 24,
+  SERIAL_EFFECT_REGISTERS = 8,
+  SERIAL_EFFECT_CAPTURES = 4,
+  SERIAL_WRITES_CAPTURES = -2
+};
+
 typedef int (*SerialNative)(StkId args, TValue *result);
+typedef int (*SerialEffects)(StkId args, TValue *pending,
+                             const LClosure *closure);
 
 typedef struct SerialProto {
   Proto base;
@@ -12,13 +22,10 @@ typedef struct SerialProto {
   lu_byte result_register;
 } SerialProto;
 
-l_sinline int serialreadable(const Proto *p) {
-  return cast(const SerialProto *, p)->read_length > 0;
-}
-
 /* Classify the immutable code after compilation or binary loading. */
 LUAI_FUNC void serialreadprepare(lua_State *L, Proto *p);
-LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length);
+LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length,
+                                     unsigned reachable);
 LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
 
 /* Evaluate a verified straight-line call and commit its results on success.
@@ -26,12 +33,22 @@ LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
 LUAI_FUNC int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
                          int wanted);
 
+LUAI_FUNC int serialwrite(lua_State *L, LClosure *closure, StkId func,
+                          int nargs, int wanted);
+
+l_sinline int serialtryclosure(lua_State *L, LClosure *closure, StkId func,
+                               int nargs, int wanted) {
+  int length = cast(const SerialProto *, closure->p)->read_length;
+  if (length > 0)
+    return serialread(L, closure, func, nargs, wanted);
+  return length == SERIAL_WRITES_CAPTURES &&
+         serialwrite(L, closure, func, nargs, wanted);
+}
+
 l_sinline int serialtrycall(lua_State *L, StkId func, int nargs, int wanted) {
   if (!ttisLclosure(s2v(func)))
     return 0;
-  LClosure *closure = clLvalue(s2v(func));
-  return serialreadable(closure->p) &&
-         serialread(L, closure, func, nargs, wanted);
+  return serialtryclosure(L, clLvalue(s2v(func)), func, nargs, wanted);
 }
 
 #endif

@@ -229,7 +229,7 @@
 -      Proto *p = clLvalue(s2v(func))->p;
 +      LClosure *closure = clLvalue(s2v(func));
 +      Proto *p = closure->p;
-+      if (serialreadable(p) && serialread(L, closure, func, narg1 - 1, LUA_MULTRET))
++      if (serialtryclosure(L, closure, func, narg1 - 1, LUA_MULTRET))
 +        return cast_int(L->top.p - func);
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
@@ -242,7 +242,7 @@
 +      LClosure *closure = clLvalue(s2v(func));
 +      Proto *p = closure->p;
        int narg = cast_int(L->top.p - func) - 1;  /* number of real arguments */
-+      if (serialreadable(p) && serialread(L, closure, func, narg, nresults))
++      if (serialtryclosure(L, closure, func, narg, nresults))
 +        return NULL;  /* completed the call without creating a frame */
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */

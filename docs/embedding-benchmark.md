@@ -30,10 +30,13 @@ functions at load time. The ordinary interpreter handles hooks, metamethods,
 and calls whose arguments require the general path.
 
 For states using `luaL_alloc`, the standalone compiler lowers eligible
-integer expressions directly to x86-64 instructions, following the
-guarded execution used by the [loop compiler](../src/runtime/ljit_x86_64.c).
-Each call reads its current arguments. The compiled function owns one
-read-execute page until collection. `LUTHR_SERIAL_NATIVE_PAGES` sets the
+integer expressions and short callbacks directly to x86-64 instructions,
+following the guarded execution used by the
+[loop compiler](../src/runtime/ljit_x86_64.c). Each call reads its current
+arguments and captures. Callback writes are staged within the call and
+committed with the normal GC barriers after its guards pass. Hooks and
+aliased captures use the interpreter for these callbacks. The compiled
+function owns one read-execute page until collection. `LUTHR_SERIAL_NATIVE_PAGES` sets the
 per-state limit at configure time. It defaults to 32 pages, accepts up to
 256, and accepts zero to disable machine-code generation. A prototype uses
 the interpreter when it loads with a custom allocator, after the state

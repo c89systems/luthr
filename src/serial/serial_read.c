@@ -4,13 +4,12 @@
 
 #include "ldebug.h"
 #include "ldo.h"
+#include "lgc.h"
 #include "lopcodes.h"
 #include "lstate.h"
 #include "ltable.h"
 #include "lvm.h"
 #include "serial_read.h"
-
-enum { SERIAL_REGISTERS = 16, SERIAL_INSTRUCTIONS = 24 };
 
 static int initialized(unsigned regs, unsigned index) {
   return index < SERIAL_REGISTERS && (regs & (1u << index)) != 0;
@@ -111,16 +110,125 @@ static int readlength(const Proto *p, lu_byte *steps, int *uses_numeric) {
   return -1;
 }
 
+static int target(const Proto *p, int jump) {
+  if (jump >= p->sizecode || GET_OPCODE(p->code[jump]) != OP_JMP)
+    return -1;
+  int next = jump + 1 + GETARG_sJ(p->code[jump]);
+  return next > jump && next < p->sizecode ? next : -1;
+}
+
+static void edge(unsigned *reachable, unsigned *inputs, int pc, unsigned regs) {
+  unsigned bit = 1u << pc;
+  if (*reachable & bit)
+    inputs[pc] &= regs;
+  else {
+    *reachable |= bit;
+    inputs[pc] = regs;
+  }
+}
+
+/* A compiled callback may write captures and branch forward. Require
+** initialized operands on every incoming edge. Reads of a modified capture
+** use the interpreter, as do reads through aliased captures at runtime. */
+static unsigned effectspan(const Proto *p) {
+  if (isvararg(p) || p->maxstacksize > SERIAL_EFFECT_REGISTERS ||
+      p->numparams > p->maxstacksize || p->sizeupvalues == 0 ||
+      p->sizeupvalues > SERIAL_EFFECT_CAPTURES || p->sizecode == 0 ||
+      p->sizecode > SERIAL_INSTRUCTIONS)
+    return 0;
+  unsigned inputs[SERIAL_INSTRUCTIONS];
+  unsigned reachable = 1, written = 0, companion_bits = 0;
+  inputs[0] = (1u << p->numparams) - 1;
+  for (int pc = 0; pc < p->sizecode; ++pc) {
+    unsigned bit = 1u << pc;
+    if (!(reachable & bit))
+      continue;
+    unsigned regs = inputs[pc];
+    Instruction i = p->code[pc];
+    OpCode op = GET_OPCODE(i);
+    unsigned a = GETARG_A(i), b = GETARG_B(i);
+    int next = pc + 1;
+    if (companion_bits & bit)
+      return 0;
+    if (op == OP_RETURN0)
+      continue;
+    if (op == OP_JMP) {
+      next = target(p, pc);
+      if (next < 0)
+        return 0;
+    } else if (a >= p->maxstacksize) {
+      return 0;
+    } else if (arithmetic(op)) {
+      int companion = numericoperands(p, i, regs);
+      if (companion == 0 || next >= p->sizecode ||
+          cast_int(GET_OPCODE(p->code[next])) != companion)
+        return 0;
+      companion_bits |= 1u << next;
+      ++next;
+      regs |= 1u << a;
+    } else {
+      switch (op) {
+      case OP_GETUPVAL:
+        if (b >= cast_uint(p->sizeupvalues) || (written & (1u << b)))
+          return 0;
+        regs |= 1u << a;
+        break;
+      case OP_SETUPVAL:
+        if (b >= cast_uint(p->sizeupvalues) || !initialized(regs, a))
+          return 0;
+        written |= 1u << b;
+        break;
+      case OP_EQK: {
+        int branch = target(p, next);
+        if (!initialized(regs, a) || b >= cast_uint(p->sizek) ||
+            (!ttisnil(p->k + b) && !ttisboolean(p->k + b)) || branch < 0)
+          return 0;
+        companion_bits |= 1u << next;
+        edge(&reachable, inputs, branch, regs);
+        ++next;
+        break;
+      }
+      case OP_MOVE:
+      case OP_LEN:
+      case OP_UNM:
+      case OP_BNOT:
+        if (!initialized(regs, b))
+          return 0;
+        /* fall through */
+      case OP_LOADI:
+      case OP_LOADTRUE:
+      case OP_LOADFALSE:
+        regs |= 1u << a;
+        break;
+      default:
+        return 0;
+      }
+    }
+    if (next >= p->sizecode)
+      return 0;
+    edge(&reachable, inputs, next, regs);
+  }
+  return written != 0 ? reachable : 0;
+}
+
 void serialreadprepare(lua_State *L, Proto *p) {
   SerialProto *proto = cast(SerialProto *, p);
   proto->hook_steps = 0;
   int uses_numeric = 0;
   int length = readlength(p, &proto->hook_steps, &uses_numeric);
-  proto->native = uses_numeric ? serialcompile(L, p, length) : NULL;
+  proto->native = uses_numeric ? serialcompile(L, p, length, 0) : NULL;
   proto->read_length = !uses_numeric || proto->native != NULL ? length : -1;
   proto->result_register = length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1
                                ? GETARG_A(p->code[0]) + 1
                                : 0;
+  if (length < 0) {
+    unsigned reachable = effectspan(p);
+    if (reachable != 0) {
+      proto->native = serialcompile(L, p, p->sizecode, reachable);
+      if (proto->native != NULL)
+        proto->read_length = SERIAL_WRITES_CAPTURES;
+    }
+  }
 }
 
 /* Probe raw table storage. A miss can call __index on the ordinary path. */
@@ -257,4 +365,34 @@ int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
   int count = evalreads(closure, func + 1, length, regs, &first);
   return count >= 0 && commitresults(L, func, mask, proto->hook_steps, wanted,
                                      count, regs + first);
+}
+
+int serialwrite(lua_State *L, LClosure *closure, StkId func, int nargs,
+                int wanted) {
+  const SerialProto *proto = cast(const SerialProto *, closure->p);
+  if (L->hookmask != 0 || nargs != proto->base.numparams ||
+      L->tbclist.p >= func || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
+      (wanted != LUA_MULTRET && cast_uint(wanted) > SERIAL_REGISTERS) ||
+      L->stack_last.p - func < wanted)
+    return 0;
+  TValue pending[SERIAL_EFFECT_CAPTURES];
+  unsigned result =
+      cast(SerialEffects, proto->native)(func + 1, pending, closure);
+  if (result == 0 || L->hookmask != 0)
+    return 0;
+  unsigned changed = result >> 2;
+  while (changed != 0) {
+    unsigned index = cast_uint(__builtin_ctz(changed));
+    UpVal *capture = closure->upvals[index];
+    const TValue *value = &pending[index];
+    setobj(L, capture->v.p, value);
+    luaC_barrier(L, capture, value);
+    changed &= changed - 1;
+  }
+  if (wanted == LUA_MULTRET)
+    wanted = 0;
+  for (int i = 0; i < wanted; ++i)
+    setnilvalue2s(func + i);
+  L->top.p = func + wanted;
+  return 1;
 }

@@ -19,8 +19,68 @@ local operand = setmetatable({}, {
   __sub = function(_, _) calls = calls + 1; return 17 end,
 })
 
+local function counters()
+  local bytes, count, saved = 0, 0, nil
+  local function record(value)
+    bytes = bytes + #value
+    count = count + 1
+    if saved == nil then saved = value end
+  end
+  local function values()
+    return bytes, count, saved
+  end
+  return record, values
+end
+
+local function check_writes()
+  local record, values = counters()
+  local large = string.rep("example", 32)
+  record("abc")
+  record(large)
+  local bytes, count, saved = values()
+  assert(bytes == 3 + #large and count == 2 and saved == "abc")
+
+  local name = debug.getupvalue(record, 2)
+  assert(name == "count")
+  debug.upvaluejoin(record, 2, record, 1)
+  record("d")
+  bytes, count, saved = values()
+  assert(bytes == 5 + #large and count == 2 and saved == "abc")
+
+  local original = 0
+  local mutable = setmetatable({}, {
+    __add = function()
+      assert(original == 1)
+      return 42
+    end,
+  })
+  local function update()
+    original = original + 1
+    mutable = mutable + 1
+  end
+  update()
+  assert(original == 1 and mutable == 42)
+
+  local retained
+  local function remember(value)
+    if retained == nil then retained = value end
+  end
+  local weak = setmetatable({}, {__mode = "v"})
+  collectgarbage("collect")
+  local value = {}
+  weak[1] = value
+  remember(value)
+  value = nil
+  collectgarbage("step")
+  assert(retained == weak[1] and type(weak[1]) == "table")
+  retained = nil
+  collectgarbage("collect")
+  assert(weak[1] == nil)
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
+  check_writes()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)

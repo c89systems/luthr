@@ -12,14 +12,16 @@
 #include "serial_read.h"
 #include "serial_stack.h"
 
-/* SysV x86-64: rdi points to arguments, rsi points to one result. These
- * leaf functions never call out. The red zone holds integer temporaries. */
-enum { CODE_SIZE = 768, MAX_FIXUPS = 16 };
+/* SysV x86-64: rdi points to arguments, rsi to results or pending capture
+ * values, and rdx to the closure. Leaf code uses the red zone as scratch. */
+enum { CODE_SIZE = 1024, MAX_FIXUPS = 48 };
 
 _Static_assert(sizeof(lua_Integer) == 8,
                "the emitter requires 64-bit integers");
 _Static_assert(offsetof(TValue, value_) == 0,
                "the emitter stores the payload first");
+_Static_assert(SERIAL_EFFECT_REGISTERS * sizeof(TValue) <= 128,
+               "capture callback registers must fit in the red zone");
 
 typedef struct Code {
   unsigned char bytes[CODE_SIZE];
@@ -29,6 +31,7 @@ typedef struct Code {
   unsigned checked;
   unsigned written;
   int too_large;
+  int effects;
 } Code;
 
 static void emitbytes(Code *code, const void *data, size_t count) {
@@ -46,6 +49,38 @@ static void emitbytes(Code *code, const void *data, size_t count) {
 
 static void word(Code *code, int32_t n) { emitbytes(code, &n, sizeof(n)); }
 
+static unsigned branch(Code *code, unsigned condition) {
+  if (condition == 0)
+    emit(code, 0xe9);
+  else
+    emit(code, 0x0f, condition);
+  unsigned at = code->used;
+  word(code, 0);
+  return at;
+}
+
+static void linkbranch(Code *code, unsigned at, unsigned destination) {
+  int32_t displacement = (int32_t)destination - (int32_t)(at + 4);
+  if (!code->too_large)
+    memcpy(code->bytes + at, &displacement, sizeof(displacement));
+}
+
+static void guard(Code *code, unsigned condition) {
+  if (code->guard_count == MAX_FIXUPS) {
+    code->too_large = 1;
+    return;
+  }
+  code->guards[code->guard_count++] = branch(code, condition);
+}
+
+static int finish(Code *code) {
+  unsigned failure = code->used;
+  emit(code, 0x31, 0xc0, 0xc3); /* return fallback */
+  for (unsigned j = 0; j < code->guard_count; ++j)
+    linkbranch(code, code->guards[j], failure);
+  return !code->too_large;
+}
+
 static void immediate(Code *code, int target, lua_Integer value) {
   emit(code, 0x48, 0xb8 + target); /* movabs */
   emitbytes(code, &value, sizeof(value));
@@ -53,7 +88,21 @@ static void immediate(Code *code, int target, lua_Integer value) {
 
 static unsigned tempoffset(unsigned reg) { return 256 - 8 * (reg + 1); }
 
+static unsigned valueoffset(unsigned reg) {
+  return 256 - sizeof(TValue) * (reg + 1);
+}
+
+static unsigned tagoffset(unsigned reg) {
+  return valueoffset(reg) + offsetof(TValue, tt_);
+}
+
 static void load(Code *code, unsigned reg, unsigned target) {
+  if (code->effects) {
+    emit(code, 0x80, 0x7c, 0x24, tagoffset(reg), LUA_VNUMINT);
+    guard(code, 0x85);
+    emit(code, 0x48, 0x8b, 0x44 + 8 * target, 0x24, valueoffset(reg));
+    return;
+  }
   unsigned bit = 1u << reg;
   if (code->written & bit) {
     emit(code, 0x48, 0x8b, 0x44 + 8 * target, 0x24, tempoffset(reg));
@@ -63,9 +112,8 @@ static void load(Code *code, unsigned reg, unsigned target) {
   if (!(code->checked & bit)) {
     emit(code, 0x80, 0xbf); /* cmp byte [rdi + displacement], integer tag */
     word(code, offset + offsetof(TValue, tt_));
-    emit(code, LUA_VNUMINT, 0x0f, 0x85); /* jne fallback */
-    code->guards[code->guard_count++] = code->used;
-    word(code, 0);
+    emit(code, LUA_VNUMINT);
+    guard(code, 0x85);
     code->checked |= bit;
   }
   emit(code, 0x48, 0x8b, 0x87 + 8 * target); /* mov reg, [rdi + offset] */
@@ -181,25 +229,154 @@ result:
   emit(code, 0x48, 0x89, 0x06); /* store result payload */
   emit(code, 0xc6, 0x46, offsetof(TValue, tt_), LUA_VNUMINT);
   emit(code, 0xb8, 1, 0, 0, 0, 0xc3); /* return success */
-  unsigned failure = code->used;
-  emit(code, 0x31, 0xc0, 0xc3); /* return fallback */
-  if (code->too_large)
-    return 0;
-  for (unsigned j = 0; j < code->guard_count; ++j) {
-    unsigned branch = code->guards[j];
-    int32_t displacement = (int32_t)failure - (int32_t)(branch + 4);
-    memcpy(code->bytes + branch, &displacement, sizeof(displacement));
-  }
-  return 1;
+  return finish(code);
 }
 
-SerialNative serialcompile(lua_State *L, const Proto *p, int length) {
+/* Capture code moves tagged values through rax/cl. r8d records the writes
+ * in this invocation. Lua state changes only after the caller validates the
+ * successful exit and applies the pending values with ordinary barriers. */
+static void loadvalue(Code *code, unsigned reg) {
+  emit(code, 0x48, 0x8b, 0x44, 0x24, valueoffset(reg));
+  emit(code, 0x0f, 0xb6, 0x4c, 0x24, tagoffset(reg));
+}
+
+static void storevalue(Code *code, unsigned reg) {
+  emit(code, 0x48, 0x89, 0x44, 0x24, valueoffset(reg));
+  emit(code, 0x88, 0x4c, 0x24, tagoffset(reg));
+}
+
+static unsigned captureoffset(unsigned i) {
+  return offsetof(LClosure, upvals) + sizeof(UpVal *) * i;
+}
+
+static void captureguards(Code *code, unsigned captures) {
+  for (unsigned i = 0; i + 1 < captures; ++i) {
+    emit(code, 0x4c, 0x8b, 0x4a, captureoffset(i)); /* r9 = upvalue[i] */
+    for (unsigned j = i + 1; j < captures; ++j) {
+      emit(code, 0x4c, 0x3b, 0x4a, captureoffset(j));
+      guard(code, 0x84); /* aliased binding */
+    }
+  }
+}
+
+static void loadcapture(Code *code, unsigned capture) {
+  emit(code, 0x4c, 0x8b, 0x4a, captureoffset(capture));
+  emit(code, 0x4d, 0x8b, 0x49, offsetof(UpVal, v)); /* r9 = upvalue->v.p */
+  emit(code, 0x49, 0x8b, 0x01);
+  emit(code, 0x41, 0x0f, 0xb6, 0x49, offsetof(TValue, tt_));
+}
+
+static void stagecapture(Code *code, unsigned reg, unsigned capture) {
+  loadvalue(code, reg);
+  unsigned offset = capture * sizeof(TValue);
+  emit(code, 0x48, 0x89, 0x46, offset);
+  emit(code, 0x88, 0x4e, offset + offsetof(TValue, tt_));
+  emit(code, 0x41, 0x83, 0xc8, 1u << capture); /* r8d |= capture bit */
+}
+
+static void stringlength(Code *code, unsigned reg) {
+  emit(code, 0x0f, 0xb6, 0x4c, 0x24, tagoffset(reg));
+  emit(code, 0x80, 0xe1, 0x0f, 0x80, 0xf9, LUA_TSTRING); /* base type */
+  guard(code, 0x85);
+  emit(code, 0x4c, 0x8b, 0x4c, 0x24, valueoffset(reg));
+  emit(code, 0x49, 0x0f, 0xbe, 0x41, offsetof(TString, shrlen));
+  emit(code, 0x48, 0x85, 0xc0); /* short-string lengths are nonnegative */
+  unsigned short_string = branch(code, 0x89);
+  emit(code, 0x49, 0x8b, 0x41, offsetof(TString, u.lnglen));
+  linkbranch(code, short_string, code->used);
+}
+
+typedef struct Branch {
+  unsigned at;
+  int pc;
+} Branch;
+
+static int generateeffects(Code *code, const Proto *p, unsigned reachable) {
+  unsigned labels[SERIAL_INSTRUCTIONS];
+  Branch branches[SERIAL_INSTRUCTIONS];
+  unsigned count = 0;
+  code->effects = 1;
+  emit(code, 0xf3, 0x0f, 0x1e, 0xfa);
+  emit(code, 0x45, 0x31, 0xc0); /* clear pending capture bits */
+  captureguards(code, p->sizeupvalues);
+  for (unsigned reg = 0; reg < p->numparams; ++reg) {
+    unsigned offset = reg * sizeof(StackValue);
+    emit(code, 0x48, 0x8b, 0x47, offset);
+    emit(code, 0x0f, 0xb6, 0x4f, offset + offsetof(TValue, tt_));
+    storevalue(code, reg);
+  }
+  for (int pc = 0; pc < p->sizecode; ++pc) {
+    if (!(reachable & (1u << pc)))
+      continue;
+    labels[pc] = code->used;
+    Instruction i = p->code[pc];
+    unsigned a = GETARG_A(i), b = GETARG_B(i);
+    unsigned tag = LUA_VNUMINT;
+    switch (GET_OPCODE(i)) {
+    case OP_GETUPVAL:
+      loadcapture(code, b);
+      storevalue(code, a);
+      continue;
+    case OP_SETUPVAL:
+      stagecapture(code, a, b);
+      continue;
+    case OP_EQK:
+      emit(code, 0x80, 0x7c, 0x24, tagoffset(a), rawtt(p->k + b));
+      branches[count++] = (Branch){branch(code, GETARG_k(i) ? 0x84 : 0x85),
+                                   pc + 2 + GETARG_sJ(p->code[pc + 1])};
+      continue;
+    case OP_JMP:
+      branches[count++] = (Branch){branch(code, 0), pc + 1 + GETARG_sJ(i)};
+      continue;
+    case OP_MOVE:
+      loadvalue(code, b);
+      storevalue(code, a);
+      continue;
+    case OP_LEN:
+      stringlength(code, b);
+      break;
+    case OP_LOADI:
+      immediate(code, 0, GETARG_sBx(i));
+      break;
+    case OP_LOADTRUE:
+    case OP_LOADFALSE:
+      emit(code, 0x31, 0xc0);
+      tag = GET_OPCODE(i) == OP_LOADTRUE ? LUA_VTRUE : LUA_VFALSE;
+      break;
+    case OP_UNM:
+      load(code, b, 0);
+      emit(code, 0x48, 0xf7, 0xd8);
+      break;
+    case OP_BNOT:
+      load(code, b, 0);
+      emit(code, 0x48, 0xf7, 0xd0);
+      break;
+    case OP_RETURN0:
+      emit(code, 0x44, 0x89, 0xc0); /* result = (pending bits << 2) | 2 */
+      emit(code, 0x8d, 0x04, 0x85, 2, 0, 0, 0, 0xc3);
+      continue;
+    default:
+      if (!arithmetic(code, p, i))
+        return 0;
+      break;
+    }
+    emit(code, 0x48, 0x89, 0x44, 0x24, valueoffset(a));
+    emit(code, 0xc6, 0x44, 0x24, tagoffset(a), tag);
+  }
+  for (unsigned j = 0; j < count; ++j)
+    linkbranch(code, branches[j].at, labels[branches[j].pc]);
+  return finish(code);
+}
+
+SerialNative serialcompile(lua_State *L, const Proto *p, int length,
+                           unsigned reachable) {
   SerialGlobal *g = cast(SerialGlobal *, G(L));
   /* Embedders with their own allocator retain control of the storage budget. */
   if (g->base.frealloc != luaL_alloc || g->native_pages >= SERIAL_NATIVE_PAGES)
     return NULL;
   Code code = {0};
-  if (!generate(&code, p, length))
+  if (!(reachable ? generateeffects(&code, p, reachable)
+                  : generate(&code, p, length)))
     return NULL;
   void *page = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
