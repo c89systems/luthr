@@ -262,7 +262,15 @@
    if (l_likely(!errorstatus(status)))
 --- a/lapi.c
 +++ b/lapi.c
-@@ -24,8 +24,11 @@
+@@ -15,6 +15,7 @@
+ #include <string.h>
+
+ #include "lua.h"
++#include "lauxlib.h"
+
+ #include "lapi.h"
+ #include "ldebug.h"
+@@ -24,8 +25,11 @@
  #include "lmem.h"
  #include "lobject.h"
  #include "lstate.h"
@@ -274,7 +282,121 @@
  #include "ltm.h"
  #include "lundump.h"
  #include "lvm.h"
-@@ -792,11 +795,19 @@
+@@ -53,14 +57,14 @@
+
+ /*
+ ** Convert an acceptable index to a pointer to its respective value.
+-** Non-valid indices return the special nil value 'G(L)->nilvalue'.
+-*/
+-static TValue *index2value (lua_State *L, int idx) {
++** An absent value returns NULL or the traditional nil sentinel.
++*/
++l_sinline TValue *indexvalue (lua_State *L, int idx, int nullable) {
+   CallInfo *ci = L->ci;
+   if (idx > 0) {
+     StkId o = ci->func.p + idx;
+     api_check(L, idx <= ci->top.p - (ci->func.p + 1), "unacceptable index");
+-    if (o >= L->top.p) return &G(L)->nilvalue;
++    if (o >= L->top.p) return (nullable ? NULL : &G(L)->nilvalue);
+     else return s2v(o);
+   }
+   else if (!ispseudo(idx)) {  /* negative index */
+@@ -76,14 +80,19 @@
+     if (ttisCclosure(s2v(ci->func.p))) {  /* C closure? */
+       CClosure *func = clCvalue(s2v(ci->func.p));
+       return (idx <= func->nupvalues) ? &func->upvalue[idx-1]
+-                                      : &G(L)->nilvalue;
++                                      : (nullable ? NULL : &G(L)->nilvalue);
+     }
+     else {  /* light C function or Lua function (through a hook)?) */
+       api_check(L, ttislcf(s2v(ci->func.p)), "caller not a C function");
+-      return &G(L)->nilvalue;  /* no upvalues */
+-    }
+-  }
+-}
++      return (nullable ? NULL : &G(L)->nilvalue);  /* no upvalues */
++    }
++  }
++}
++
++static TValue *index2value (lua_State *L, int idx) {
++  return indexvalue(L, idx, 0);
++}
++
+
+
+
+@@ -280,8 +289,8 @@
+
+
+ LUA_API int lua_type (lua_State *L, int idx) {
+-  const TValue *o = index2value(L, idx);
+-  return (isvalid(L, o) ? ttype(o) : LUA_TNONE);
++  const TValue *o = indexvalue(L, idx, 1);
++  return o != NULL ? ttype(o) : LUA_TNONE;
+ }
+
+
+@@ -415,9 +424,9 @@
+ LUA_API const char *lua_tolstring (lua_State *L, int idx, size_t *len) {
+   TValue *o;
+   lua_lock(L);
+-  o = index2value(L, idx);
+-  if (!ttisstring(o)) {
+-    if (!cvt2str(o)) {  /* not convertible? */
++  o = indexvalue(L, idx, 1);
++  if (o == NULL || !ttisstring(o)) {
++    if (o == NULL || !cvt2str(o)) {  /* not convertible? */
+       if (len != NULL) *len = 0;
+       lua_unlock(L);
+       return NULL;
+@@ -462,6 +471,7 @@
+
+
+ l_sinline void *touserdata (const TValue *o) {
++  if (o == NULL) return NULL;
+   switch (ttype(o)) {
+     case LUA_TUSERDATA: return getudatamem(uvalue(o));
+     case LUA_TLIGHTUSERDATA: return pvalue(o);
+@@ -471,8 +481,7 @@
+
+
+ LUA_API void *lua_touserdata (lua_State *L, int idx) {
+-  const TValue *o = index2value(L, idx);
+-  return touserdata(o);
++  return touserdata(indexvalue(L, idx, 1));
+ }
+
+
+@@ -667,17 +676,22 @@
+ */
+
+
++static lu_byte finishgetstr (lua_State *L, const TValue *t,
++                             TString *str, lu_byte tag) {
++  setsvalue2s(L, L->top.p, str);
++  api_incr_top(L);
++  return luaV_finishget(L, t, s2v(L->top.p - 1), L->top.p - 1, tag);
++}
++
++
+ static int auxgetstr (lua_State *L, const TValue *t, const char *k) {
+   lu_byte tag;
+   TString *str = luaS_new(L, k);
+   luaV_fastget(t, str, s2v(L->top.p), luaH_getstr, tag);
+   if (!tagisempty(tag))
+     api_incr_top(L);
+-  else {
+-    setsvalue2s(L, L->top.p, str);
+-    api_incr_top(L);
+-    tag = luaV_finishget(L, t, s2v(L->top.p - 1), L->top.p - 1, tag);
+-  }
++  else
++    tag = finishgetstr(L, t, str, tag);
+   lua_unlock(L);
+   return novariant(tag);
+ }
+@@ -792,11 +806,19 @@
  LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
    Table *t;
    lua_lock(L);
@@ -298,7 +420,112 @@
    luaC_checkGC(L);
    lua_unlock(L);
  }
-@@ -1044,6 +1055,11 @@
+@@ -961,18 +983,7 @@
+ }
+
+
+-LUA_API int lua_setmetatable (lua_State *L, int objindex) {
+-  TValue *obj;
+-  Table *mt;
+-  lua_lock(L);
+-  api_checkpop(L, 1);
+-  obj = index2value(L, objindex);
+-  if (ttisnil(s2v(L->top.p - 1)))
+-    mt = NULL;
+-  else {
+-    api_check(L, ttistable(s2v(L->top.p - 1)), "table expected");
+-    mt = hvalue(s2v(L->top.p - 1));
+-  }
++l_sinline void setmetatable (lua_State *L, TValue *obj, Table *mt) {
+   switch (ttype(obj)) {
+     case LUA_TTABLE: {
+       hvalue(obj)->metatable = mt;
+@@ -995,9 +1006,84 @@
+       break;
+     }
+   }
++}
++
++
++LUA_API int lua_setmetatable (lua_State *L, int objindex) {
++  TValue *obj;
++  Table *mt;
++  lua_lock(L);
++  api_checkpop(L, 1);
++  obj = index2value(L, objindex);
++  if (ttisnil(s2v(L->top.p - 1)))
++    mt = NULL;
++  else {
++    api_check(L, ttistable(s2v(L->top.p - 1)), "table expected");
++    mt = hvalue(s2v(L->top.p - 1));
++  }
++  setmetatable(L, obj, mt);
+   L->top.p--;
+   lua_unlock(L);
+   return 1;
++}
++
++
++/* Keep ordinary named metatable access on the live registry entry.
++** A miss still takes the Lua lookup path, including any __index.
++*/
++LUALIB_API void luaL_setmetatable (lua_State *L, const char *name) {
++  TValue value;
++  lu_byte tag;
++  lua_lock(L);
++  api_check(L, L->top.p > L->ci->func.p + 1, "invalid index");
++  const TValue *registry = &G(L)->l_registry;
++  TString *key = luaS_new(L, name);
++  luaV_fastget(registry, key, &value, luaH_getstr, tag);
++  if (tag == LUA_VTABLE) {
++    setmetatable(L, s2v(L->top.p - 1), hvalue(&value));
++    lua_unlock(L);
++  }
++  else {
++    if (tagisempty(tag))
++      finishgetstr(L, registry, key, tag);
++    else {
++      setobj2s(L, L->top.p, &value);
++      api_incr_top(L);
++    }
++    lua_unlock(L);
++    lua_setmetatable(L, -2);
++  }
++}
++
++
++LUALIB_API void *luaL_testudata (lua_State *L, int idx, const char *name) {
++  const TValue *obj = indexvalue(L, idx, 1);
++  void *p = touserdata(obj);
++  if (p == NULL)
++    return NULL;
++  lua_lock(L);
++  Table *mt = ttisfulluserdata(obj) ? uvalue(obj)->metatable
++                                  : G(L)->mt[LUA_TLIGHTUSERDATA];
++  if (mt != NULL) {
++    TValue value;
++    lu_byte tag;
++    const TValue *registry = &G(L)->l_registry;
++    TString *key = luaS_new(L, name);
++    luaV_fastget(registry, key, &value, luaH_getstr, tag);
++    if (!tagisempty(tag)) {
++      lua_unlock(L);
++      return tag == LUA_VTABLE && hvalue(&value) == mt ? p : NULL;
++    }
++    sethvalue2s(L, L->top.p, mt);
++    api_incr_top(L);
++    finishgetstr(L, registry, key, tag);
++    lua_unlock(L);
++    int match = lua_rawequal(L, -1, -2);
++    lua_pop(L, 2);
++    return match ? p : NULL;
++  }
++  lua_unlock(L);
++  return NULL;
+ }
+
+
+@@ -1044,6 +1130,11 @@
    api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
    checkresults(L, nargs, nresults);
    func = L->top.p - (nargs+1);
@@ -310,7 +537,7 @@
    if (k != NULL && yieldable(L)) {  /* need to prepare continuation? */
      L->ci->u.c.k = k;  /* save continuation */
      L->ci->u.c.ctx = ctx;  /* save context */
-@@ -1092,6 +1108,12 @@
+@@ -1092,6 +1183,12 @@
      func = savestack(L, o);
    }
    c.func = L->top.p - (nargs+1);  /* function to be called */
@@ -323,13 +550,43 @@
    if (k == NULL || !yieldable(L)) {  /* no continuation or no yieldable? */
      c.nresults = nresults;  /* do a 'conventional' protected call */
      status = luaD_pcall(L, f_call, &c, savestack(L, c.func), func);
-@@ -1336,6 +1358,7 @@
+@@ -1336,6 +1433,7 @@
    lua_lock(L);
    G(L)->ud = ud;
    G(L)->frealloc = f;
 +  serialheap_allocator(&cast(SerialGlobal *, G(L))->heap, f);
    lua_unlock(L);
  }
+
+--- a/lauxlib.c
++++ b/lauxlib.c
+@@ -324,27 +324,6 @@
+   lua_pushvalue(L, -1);
+   lua_setfield(L, LUA_REGISTRYINDEX, tname);  /* registry.name = metatable */
+   return 1;
+-}
+-
+-
+-LUALIB_API void luaL_setmetatable (lua_State *L, const char *tname) {
+-  luaL_getmetatable(L, tname);
+-  lua_setmetatable(L, -2);
+-}
+-
+-
+-LUALIB_API void *luaL_testudata (lua_State *L, int ud, const char *tname) {
+-  void *p = lua_touserdata(L, ud);
+-  if (p != NULL) {  /* value is a userdata? */
+-    if (lua_getmetatable(L, ud)) {  /* does it have a metatable? */
+-      luaL_getmetatable(L, tname);  /* get correct metatable */
+-      if (!lua_rawequal(L, -1, -2))  /* not the same? */
+-        p = NULL;  /* value is a userdata with wrong metatable */
+-      lua_pop(L, 2);  /* remove both metatables */
+-      return p;
+-    }
+-  }
+-  return NULL;  /* value is not a userdata with a metatable */
+ }
+
 
 --- a/lfunc.c
 +++ b/lfunc.c

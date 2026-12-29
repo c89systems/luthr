@@ -46,6 +46,11 @@ executable mappings are unavailable.
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 
+The standalone C API reads argument types and values directly from the
+current frame. Named userdata checks and metatable assignment use the
+live registry entry. Registry misses still resolve through Lua's normal
+lookup, including any `__index` metamethod.
+
 States using `luaL_alloc` can allocate small tables, userdata and coroutine
 objects from a bounded arena. The arena uses size classes, as in the
 [parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot
@@ -64,11 +69,11 @@ cmake --build build/release --target check_serial_machine --parallel 1
 EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmark_serial_machine --parallel 1
 ```
 
-The check runs the official Lua suite, exercises the compiled call boundary,
-and verifies custom allocator accounting through coroutine and table growth,
-collection and allocation failure. The benchmark uses the same C host source
-for both libraries, keeps every case on one CPU and adds varied-key cases
-for lookup, eager and lazy calls. Raw results go under
+The check runs the official Lua suite, exercises the compiled call boundary
+and named metatable lookup, and verifies custom allocator accounting through
+coroutine and table growth, collection and allocation failure. The benchmark
+uses the same C host source for both libraries, keeps every case on one CPU
+and adds varied-key cases for lookup, eager and lazy calls. Raw results go under
 `build/release/benchmarks/serial-machine/`.
 
 The runner reads each shared library once. Within a sample it writes each

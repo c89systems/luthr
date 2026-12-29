@@ -58,6 +58,56 @@ static int close_value(lua_State *L) {
   return 0;
 }
 
+static int find_named_metatable(lua_State *L) {
+  int *lookups = lua_touserdata(L, lua_upvalueindex(1));
+  ++*lookups;
+  check(lua_checkstack(L, 2048));
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushvalue(L, lua_upvalueindex(2));
+  return 1;
+}
+
+static void check_named_metatable(void) {
+  const char *name = "serial named userdata";
+  const char *alias = "serial metatable resolved through __index";
+  lua_State *L = luaL_newstate();
+  check(L != NULL);
+
+  int closed = 0;
+  check(luaL_newmetatable(L, name) == 1);
+  lua_pushlightuserdata(L, &closed);
+  lua_pushcclosure(L, close_value, 1);
+  lua_setfield(L, 1, "__close");
+
+  int lookups = 0;
+  lua_newtable(L);
+  lua_pushlightuserdata(L, &lookups);
+  lua_pushvalue(L, 1);
+  lua_pushcclosure(L, find_named_metatable, 2);
+  lua_setfield(L, 2, "__index");
+  lua_setmetatable(L, LUA_REGISTRYINDEX);
+
+  void *value = lua_newuserdatauv(L, 1, 0);
+  luaL_setmetatable(L, alias);
+  check(lua_gettop(L) == 2 && lookups == 1);
+  check(luaL_testudata(L, 2, name) == value);
+  check(luaL_testudata(L, -1, alias) == value && lookups == 2);
+  check(lua_type(L, 3) == LUA_TNONE && lua_touserdata(L, 3) == NULL);
+  size_t length = 99;
+  check(lua_tolstring(L, 3, &length) == NULL && length == 0);
+
+  lua_pushboolean(L, 0);
+  lua_setfield(L, LUA_REGISTRYINDEX, alias);
+  check(luaL_testudata(L, 2, alias) == NULL && lookups == 2);
+
+  lua_toclose(L, 2);
+  luaL_setmetatable(L, name);
+  check(lua_gettop(L) == 2);
+  lua_pop(L, 1);
+  check(closed == 1);
+  lua_close(L);
+}
+
 static int return_with_close(lua_State *L) {
   lua_newtable(L);
   lua_newtable(L);
@@ -113,6 +163,7 @@ static void check_allocator_switch(void) {
 }
 
 int main(void) {
+  check_named_metatable();
   check_allocator_switch();
   Accounting account = {0, 0};
   lua_State *L = lua_newstate(allocate, &account, 0);
