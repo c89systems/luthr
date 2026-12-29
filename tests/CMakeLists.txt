@@ -1130,13 +1130,8 @@ luthr_c99_test(synchronization_failure_test luthr_static)
 target_link_options(synchronization_failure_test PRIVATE
   -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_cond_init
   -Wl,--wrap=pthread_mutex_destroy -Wl,--wrap=pthread_cond_destroy)
-foreach(case IN ITEMS allocator_mutex allocator_condition world_mutex world_condition
-    world_resume_condition world_rendezvous_condition world_phase_condition world_trace_condition
-    registry_first_condition registry_last_condition
-    publisher_mutex pool_mutex pool_last_mutex
-    thread_no_resources closed_capture_no_resources open_capture_no_resources
-    facade_policy_mutex facade_backing_mutex facade_allocator_mutex
-    facade_world_mutex facade_pool_mutex)
+foreach(case IN ITEMS state_mutexes state_conditions facade_mutexes facade_conditions
+    thread_no_resources closed_capture_no_resources open_capture_no_resources)
   add_test(NAME synchronization_failure_${case} COMMAND synchronization_failure_test ${case})
   set_tests_properties(synchronization_failure_${case} PROPERTIES LABELS "runtime;memcheck" TIMEOUT 10)
 endforeach()
