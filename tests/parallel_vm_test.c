@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/require.h"
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -41,13 +42,12 @@ struct fixture {
   void *failure_owner;
   unsigned failures_left;
   size_t failure_size;
+  lua_Integer conversion_input;
   unsigned allocation_failures;
   unsigned emergency_frees;
   global_State *global;
-  int inject_failure;
   int allocator_blocked;
   int release_allocator;
-  int waiter_observed;
   unsigned resources_created;
   unsigned resources_finalized;
   int native_entered;
@@ -96,50 +96,39 @@ static const char blocked_source[] =
     "function() local t={0}; coroutine.yield(); fixture_entered(); "
     "for i=1,5000 do t[1]=t[1]+1 end; return t[1] end";
 
-static const char allocation_source[] =
-    "local long=string.rep('long',32); local shared={0}; return "
-    "function() coroutine.yield(); fixture_allocate_ready(1); "
-    "if fixture_inject_failure then "
-    "fixture_fail() end; "
-    "local sum=0; for i=1,500 do local resource=fixture_resource(); "
-    "if type(resource)~='userdata' then error('resource') end; "
-    "local t={i}; local k=fixture_intern('key'..i); t[k]=i; "
-    "local lk=fixture_intern(long..i); t[long]=i; t[lk]=i; "
-    "local f=function() return t[1]+t[k]+t[long]+t[lk] end; sum=sum+f(); "
-    "shared=t "
-    "end; return sum end, "
-    "function() coroutine.yield(); fixture_allocate_ready(2); "
-    "if fixture_require_native then fixture_entered() end; "
-    "local ok=true; local sum=0; "
-    "for i=1,500 do local resource=fixture_resource(); "
-    "if type(resource)~='userdata' then error('resource') end; "
-    "local v=shared; if type(v)~='table' or "
-    "type(v[1])~='number' then ok=false end; local t={i}; "
-    "local k=fixture_intern('key'..i); t[k]=i; "
-    "local lk=fixture_intern(long..i); t[long]=i; t[lk]=i; "
-    "local f=function() return t[1]+t[k]+t[long]+t[lk] end; sum=sum+f() "
-    "end; return ok,sum end";
+/* Allow automatic sweeping to reach finalizers even with 32-bit objects. */
+enum { allocation_rounds = 2048 };
 
-static const char allocation_open_source[] =
-    "return function() local long=string.rep('long',32); local shared={0}; "
-    "local function reader() coroutine.yield(); local ok=true; local sum=0; "
-    "for i=1,500 do local resource=fixture_resource(); "
-    "if type(resource)~='userdata' then error('resource') end; "
-    "local v=shared; if type(v)~='table' or "
-    "type(v[1])~='number' then ok=false end; local t={i}; "
-    "local k=fixture_intern('key'..i); t[k]=i; "
-    "local lk=fixture_intern(long..i); t[long]=i; t[lk]=i; "
-    "local f=function() return t[1]+t[k]+t[long]+t[lk] end; sum=sum+f() "
-    "end; return ok,sum end; coroutine.yield(reader); "
-    "local sum=0; for i=1,500 do local resource=fixture_resource(); "
-    "if type(resource)~='userdata' then error('resource') end; local t={i}; "
+/* In the open case the writer owns the captured stack slot. In the closed
+ * case both actors get closures after the declaring frame has returned. */
+static const char allocation_source[] =
+    "local rounds=fixture_rounds; local long=string.rep('long',32); "
+    "local function build(i) local resource=fixture_resource(); "
+    "assert(type(resource)=='userdata'); local t={i}; "
     "local k=fixture_intern('key'..i); t[k]=i; "
     "local lk=fixture_intern(long..i); t[long]=i; t[lk]=i; "
     "local f=function() return t[1]+t[k]+t[long]+t[lk] end; "
-    "sum=sum+f(); shared=t end; return sum end";
+    "return t,f() end; "
+    "local function start() local shared={0}; "
+    "local function reader() coroutine.yield(); "
+    "if fixture_inject_failure then fixture_allocate_ready() end; "
+    "if fixture_require_native then fixture_entered() end; "
+    "local sum=0; for i=1,rounds do local v=shared; local n=v[1]; "
+    "assert(math.type(n)=='integer' and n>=0 and n<=rounds); "
+    "if n~=0 then assert(v['key'..n]==n and v[long]==n and v[long..n]==n) end; "
+    "local _,value=build(i); sum=sum+value end; return sum end; "
+    "if fixture_open then coroutine.yield(reader); "
+    "local sum=0; for i=1,rounds do local t,n=build(i); "
+    "shared=t; sum=sum+n end; return sum end; "
+    "return function() coroutine.yield(); "
+    "if fixture_require_native then fixture_wait(); return true end; "
+    "if fixture_inject_failure then fixture_fail() end; "
+    "local sum=0; for i=1,rounds do local t,n=build(i); "
+    "shared=t; sum=sum+n end; return sum end, reader end; "
+    "if fixture_open then return start end; return start()";
 
 static const char table_source[] =
-    "local t={hot=7}; fixture_table=t; local long=string.rep('long',32); "
+    "local t={hot=7}; local long=string.rep('long',32); "
     "local function actor(id) return function() coroutine.yield(); "
     "local sum=0; for i=1,300 do local k='key'..id..':'..i; "
     "local lk=long..id..':'..i; t[(id-1)*300+i]=i; t[k]={i}; t[lk]=i; "
@@ -174,7 +163,7 @@ static const char table_meta_source[] =
     "assert(v==nil or v==17); local len=#t; assert(len==0 or len==29); "
     "local equal=(t==mt); assert(type(equal)=='boolean'); "
     "fixture_userdata_api(u,id,i,t); "
-    "end; return true,45150 end end; return actor(1,a,b),actor(2,b,a)";
+    "end; return true end end; return actor(1,a,b),actor(2,b,a)";
 
 static const char table_blocked_source[] =
     "local t={}; local mt={__index=function() fixture_wait(); return 17 end}; "
@@ -186,15 +175,14 @@ static const char table_blocked_source[] =
     "mt['key'..i]=i end; mt=nil; collectgarbage('collect'); return 5000 end";
 
 static const char table_error_source[] =
-    "local t={}; local mt={__index=function(self,k) "
-    "if k=='wait' then fixture_wait(); return 17 end; error('meta failure') "
+    "local t={}; local mt={__index=function() error('meta failure') "
     "end}; "
     "setmetatable(t,mt); return function() coroutine.yield(); "
     "for i=1,300 do local ok,msg=xpcall(function() return t.missing end, "
     "function(e) rawset(t,'handled',true); return e end); "
     "assert(not ok and msg:match('meta failure')); "
     "local ok=pcall(function() t[nil]=1 end); assert(not ok); "
-    "rawset(t,i,i) end; return true,45150 end, "
+    "assert(t.handled); t.handled=nil; rawset(t,i,i) end; return true end, "
     "function() coroutine.yield(); local sum=0; for i=1,300 do "
     "t['key'..i]={i}; assert(t['key'..i][1]==i); sum=sum+i "
     "end; return true,sum end";
@@ -202,11 +190,12 @@ static const char table_error_source[] =
 static const char table_failure_source[] =
     "local t={hot=7}; for i=1,4096 do t[i]=0 end; "
     "return function() coroutine.yield(); "
-    "fixture_allocate_ready(1); fixture_fail(t); "
-    "assert(rawget(t,4097)==nil); t.recovered=true; return true,45150 end, "
-    "function() coroutine.yield(); fixture_allocate_ready(2); "
+    "fixture_fail(t); "
+    "assert(rawget(t,4097)==nil and t[4096]==0); "
+    "t[4097]=42; assert(t[4097]==42); return true end, "
+    "function() coroutine.yield(); fixture_allocate_ready(); "
     "assert(t.hot==7); for i=1,300 do t[i]={i}; assert(t[i][1]==i) end; "
-    "return true,45150 end";
+    "return true end";
 
 static const char table_handler_source[] =
     "local t={}; return function() coroutine.yield(); "
@@ -218,16 +207,17 @@ static const char table_handler_source[] =
 
 static const char table_yield_source[] =
     "local t,other={},{}; local mt={}; setmetatable(t,mt); "
-    "setmetatable(other,mt); local function method(v) return function() "
-    "coroutine.yield('metamethod'); return v end end; "
-    "mt.__index=method(17); mt.__newindex=function(self,k,v) "
+    "setmetatable(other,mt); local function method(name,v) return function() "
+    "coroutine.yield(name); return v end end; "
+    "mt.__index=method('index',17); mt.__newindex=function(self,k,v) "
     "coroutine.yield('newindex'); rawset(self,k,v) end; "
-    "mt.__len=method(29); mt.__eq=method(true); mt.__call=method(31); "
-    "mt.__add=method(37); return function() coroutine.yield(); "
+    "mt.__len=method('len',29); mt.__eq=method('eq',true); "
+    "mt.__call=method('call',31); mt.__add=method('add',37); return function() "
+    "coroutine.yield(); "
     "assert(t.missing==17); t.x=23; assert(t.x==23); assert(#t==29); "
-    "assert(t==other and t()==31 and t+t==37); return true,45150 end, "
+    "assert(t==other and t()==31 and t+t==37); return true end, "
     "function() coroutine.yield(); for i=1,300 do rawset(t,i,i); "
-    "mt['key'..i]={i}; assert(t[i]==i) end; return true,45150 end";
+    "mt['key'..i]={i}; assert(t[i]==i) end; return true end";
 
 static const char join_source[] =
     "local left,right=7,'word'; local function self() return left,right end; "
@@ -299,12 +289,13 @@ static const char capi_source[] =
 
 static const char capi_failure_source[] =
     "local shared=fixture_cclosure(867214391); return "
-    "function() coroutine.yield(); fixture_allocate_ready(1); "
+    "function() coroutine.yield(); "
     "local ok,msg=pcall(shared,5); assert(not ok and msg:match('memory')); "
-    "shared(1,7); collectgarbage('restart'); return true,45150 end, "
-    "function() coroutine.yield(); fixture_allocate_ready(2); "
-    "local v=tonumber(shared(8)); assert(v and (v==7 or "
-    "(v>=867214391 and v<=867218487))); local sum=0; "
+    "local retained=shared(8); shared(1,7); "
+    "collectgarbage('restart'); return retained end, "
+    "function() coroutine.yield(); fixture_allocate_ready(); "
+    "local v=shared(8); assert(math.type(v)=='integer' and (v==7 or "
+    "(v>867214391 and v<=867218487))); local sum=0; "
     "for i=1,300 do local t={i}; sum=sum+t[1] end; return true,sum end";
 
 static const char capi_blocked_source[] =
@@ -312,10 +303,10 @@ static const char capi_blocked_source[] =
     "resource=fixture_resource()}, {__index=function(t) "
     "fixture_wait(); return t.token end})); return "
     "function() coroutine.yield(); assert(shared(6)==17); "
-    "return true,45150 end, function() coroutine.yield(); fixture_entered(); "
+    "return true end, function() coroutine.yield(); fixture_entered(); "
     "shared(1,{token=29}); for i=1,300 do "
     "local value={i}; debug.setupvalue(shared,1,value) end; "
-    "collectgarbage('collect'); return true,45150 end";
+    "collectgarbage('collect'); return true end";
 
 static const char registry_source[] =
     "local r=debug.getregistry(); local g=fixture_registry_globals; "
@@ -340,11 +331,11 @@ static const char capi_conversion_source[] =
 
 static const char capi_borrowed_source[] =
     "local shared=fixture_cclosure(string.rep('borrowed',32)); return "
-    "function() coroutine.yield(); shared(12); return true,45150 end, "
+    "function() coroutine.yield(); shared(12); return true end, "
     "function() coroutine.yield(); fixture_entered(); "
     "debug.setupvalue(shared,1,'replacement'); collectgarbage('collect'); "
     "for i=1,300 do local t={string.rep('other',32)..i} end; "
-    "collectgarbage('collect'); return true,45150 end";
+    "collectgarbage('collect'); return true end";
 
 static void check(int status) {
   if (status != 0) {
@@ -659,7 +650,8 @@ static int native_shared(lua_State *state) {
      * backing storage. The failed conversion must leave the shared value
      * intact while the peer waits for its claim. */
     for (int i = 1; i <= 4096; ++i) {
-      lua_pushinteger(state, 867214391 + i);
+      fixture->conversion_input = 867214391 + i;
+      lua_pushinteger(state, fixture->conversion_input);
       lua_replace(state, slot);
       (void)lua_tolstring(state, slot, NULL);
       lua_pushvalue(state, slot);
@@ -678,7 +670,8 @@ static int native_shared(lua_State *state) {
     if (lua_isinteger(state, -1)) {
       if (lua_tointeger(state, -1) != 7)
         abort();
-    } else if (strcmp(lua_tostring(state, -1), "word") != 0)
+    } else if (lua_type(state, -1) != LUA_TSTRING ||
+               strcmp(lua_tostring(state, -1), "word") != 0)
       abort();
     lua_pop(state, 1);
     lua_pushinteger(state, 7);
@@ -777,13 +770,10 @@ static int native_fail(lua_State *state) {
 }
 
 static int native_allocate_ready(lua_State *state) {
-  struct fixture *fixture = lua_touserdata(state, lua_upvalueindex(1));
-  int role = (int)lua_tointeger(state, 1);
+  struct fixture *fixture = native_context(state);
   check(pthread_mutex_lock(&fixture->mutex));
-  if (fixture->inject_failure && role == 2) {
-    while (!fixture->allocator_blocked)
-      check(pthread_cond_wait(&fixture->changed, &fixture->mutex));
-  }
+  while (!fixture->allocator_blocked)
+    check(pthread_cond_wait(&fixture->changed, &fixture->mutex));
   check(pthread_mutex_unlock(&fixture->mutex));
   return 0;
 }
@@ -839,105 +829,145 @@ static lua_State *prepare_actor(lua_State *main, int function_index,
   return state;
 }
 
-static int prepare(lua_State *main, struct fixture *fixture, const char *name) {
-  const char *source;
-  int results;
-  if (strcmp(name, "closed") == 0)
-    source = closed_source;
-  else if (strcmp(name, "open") == 0)
-    source = open_source;
-  else if (strcmp(name, "api") == 0)
-    source = api_source;
-  else if (strcmp(name, "cycle") == 0)
-    source = cycle_source;
-  else if (strcmp(name, "blocked") == 0)
-    source = blocked_source;
-  else if (strncmp(name, "allocate_open", 13) == 0)
-    source = allocation_open_source;
-  else if (strncmp(name, "allocate", 8) == 0)
-    source = allocation_source;
-  else if (strncmp(name, "table_meta", 10) == 0)
-    source = table_meta_source;
-  else if (strcmp(name, "table_blocked") == 0)
-    source = table_blocked_source;
-  else if (strcmp(name, "table_error") == 0)
-    source = table_error_source;
-  else if (strcmp(name, "table_failure") == 0)
-    source = table_failure_source;
-  else if (strcmp(name, "table_handler_blocked") == 0)
-    source = table_handler_source;
-  else if (strcmp(name, "table_yield") == 0)
-    source = table_yield_source;
-  else if (strncmp(name, "join_open", 9) == 0)
-    source = join_open_source;
-  else if (strncmp(name, "join_", 5) == 0)
-    source = join_source;
-  else if (strcmp(name, "capi_failure") == 0)
-    source = capi_failure_source;
-  else if (strcmp(name, "capi_blocked") == 0)
-    source = capi_blocked_source;
-  else if (strcmp(name, "capi_borrowed") == 0)
-    source = capi_borrowed_source;
-  else if (strncmp(name, "capi_conversion", 15) == 0)
-    source = capi_conversion_source;
-  else if (strncmp(name, "capi_registry", 13) == 0)
-    source = registry_source;
-  else if (strncmp(name, "capi_", 5) == 0)
-    source = capi_source;
-  else if (strncmp(name, "table_", 6) == 0)
-    source = table_source;
-  else
-    return 1;
+enum setup { PAIR, OPEN, API, CYCLE, JOIN_OPEN };
+enum collector { NO_ALLOC, STOPPED, INC, GEN };
+enum overlap { RUN, NATIVE_WAIT, ALLOC_FAIL, TABLE_FAIL, CONVERT_FAIL, YIELDS };
+enum outcome {
+  SUCCESS,
+  SPINS,
+  STEPS,
+  CHECKED_STEPS,
+  CYCLE_SUM,
+  CONVERSION_INPUT,
+  ALLOC_SUM,
+  CHECKED_SUM
+};
+
+struct scenario {
+  const char *name, *source;
+  enum setup setup;
+  enum collector gc;
+  enum overlap overlap;
+  enum outcome first, second;
+};
+
+static const struct scenario cases[] = {
+    {"closed", closed_source, PAIR, NO_ALLOC, RUN, STEPS, CHECKED_STEPS},
+    {"open", open_source, OPEN, NO_ALLOC, RUN, SPINS, SUCCESS},
+    {"api", api_source, API, NO_ALLOC, RUN, SPINS, SUCCESS},
+    {"cycle", cycle_source, CYCLE, NO_ALLOC, RUN, CYCLE_SUM, CYCLE_SUM},
+    {"blocked", blocked_source, PAIR, NO_ALLOC, NATIVE_WAIT, SUCCESS, STEPS},
+    {"allocate_stopped", allocation_source, PAIR, STOPPED, RUN, ALLOC_SUM,
+     ALLOC_SUM},
+    {"allocate_incremental", allocation_source, PAIR, INC, RUN, ALLOC_SUM,
+     ALLOC_SUM},
+    {"allocate_generational", allocation_source, PAIR, GEN, RUN, ALLOC_SUM,
+     ALLOC_SUM},
+    {"allocate_failure", allocation_source, PAIR, STOPPED, ALLOC_FAIL,
+     ALLOC_SUM, ALLOC_SUM},
+    {"allocate_open", allocation_source, OPEN, INC, RUN, ALLOC_SUM, ALLOC_SUM},
+    {"allocate_open_generational", allocation_source, OPEN, GEN, RUN, ALLOC_SUM,
+     ALLOC_SUM},
+    {"allocate_blocked", allocation_source, PAIR, INC, NATIVE_WAIT, SUCCESS,
+     ALLOC_SUM},
+    {"table_stopped", table_source, PAIR, STOPPED, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"table_incremental", table_source, PAIR, INC, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"table_generational", table_source, PAIR, GEN, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"table_meta_incremental", table_meta_source, PAIR, INC, RUN, SUCCESS,
+     SUCCESS},
+    {"table_meta_generational", table_meta_source, PAIR, GEN, RUN, SUCCESS,
+     SUCCESS},
+    {"table_blocked", table_blocked_source, PAIR, INC, NATIVE_WAIT, SUCCESS,
+     STEPS},
+    {"table_error", table_error_source, PAIR, INC, RUN, SUCCESS, CHECKED_SUM},
+    {"table_failure", table_failure_source, PAIR, STOPPED, TABLE_FAIL, SUCCESS,
+     SUCCESS},
+    {"table_handler_blocked", table_handler_source, PAIR, INC, NATIVE_WAIT,
+     SUCCESS, STEPS},
+    {"table_yield", table_yield_source, PAIR, INC, YIELDS, SUCCESS, SUCCESS},
+    {"join_stopped", join_source, PAIR, STOPPED, RUN, CHECKED_SUM, CHECKED_SUM},
+    {"join_incremental", join_source, PAIR, INC, RUN, CHECKED_SUM, CHECKED_SUM},
+    {"join_generational", join_source, PAIR, GEN, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"join_open_incremental", join_open_source, JOIN_OPEN, INC, NATIVE_WAIT,
+     CHECKED_SUM, CHECKED_SUM},
+    {"join_open_generational", join_open_source, JOIN_OPEN, GEN, NATIVE_WAIT,
+     CHECKED_SUM, CHECKED_SUM},
+    {"capi_stopped", capi_source, PAIR, STOPPED, RUN, CHECKED_SUM, CHECKED_SUM},
+    {"capi_incremental", capi_source, PAIR, INC, RUN, CHECKED_SUM, CHECKED_SUM},
+    {"capi_generational", capi_source, PAIR, GEN, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"capi_failure", capi_failure_source, PAIR, STOPPED, CONVERT_FAIL,
+     CONVERSION_INPUT, CHECKED_SUM},
+    {"capi_blocked", capi_blocked_source, PAIR, INC, NATIVE_WAIT, SUCCESS,
+     SUCCESS},
+    {"capi_registry_incremental", registry_source, PAIR, INC, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"capi_registry_generational", registry_source, PAIR, GEN, RUN, CHECKED_SUM,
+     CHECKED_SUM},
+    {"capi_conversion_incremental", capi_conversion_source, PAIR, INC, RUN,
+     CHECKED_SUM, CHECKED_SUM},
+    {"capi_conversion_generational", capi_conversion_source, PAIR, GEN, RUN,
+     CHECKED_SUM, CHECKED_SUM},
+    {"capi_borrowed", capi_borrowed_source, PAIR, INC, NATIVE_WAIT, SUCCESS,
+     SUCCESS},
+};
+
+static const struct scenario *select_case(const char *name) {
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    if (strcmp(cases[i].name, name) == 0)
+      return &cases[i];
+  return NULL;
+}
+
+static int prepare(lua_State *main, struct fixture *fixture,
+                   const struct scenario *test) {
+  static const luaL_Reg operations[] = {
+      {"fixture_table_api", native_table_api},
+      {"fixture_userdata_api", native_userdata_api},
+      {"fixture_join_api", native_join_api},
+      {"fixture_cclosure", native_cclosure},
+      {"fixture_udnew", native_udnew},
+      {"fixture_setcapture", native_setcapture},
+      {"fixture_intern", native_intern},
+      {"fixture_fail", native_fail},
+      {"fixture_resource", native_resource},
+      {NULL, NULL}};
+  lua_pushglobaltable(main);
+  luaL_setfuncs(main, operations, 0);
+  lua_pop(main, 1);
   register_native(main, "fixture_wait", native_wait, fixture);
   register_native(main, "fixture_entered", native_entered, fixture);
-  lua_pushcfunction(main, native_table_api);
-  lua_setglobal(main, "fixture_table_api");
-  lua_pushcfunction(main, native_userdata_api);
-  lua_setglobal(main, "fixture_userdata_api");
-  lua_pushcfunction(main, native_join_api);
-  lua_setglobal(main, "fixture_join_api");
-  lua_pushcfunction(main, native_cclosure);
-  lua_setglobal(main, "fixture_cclosure");
-  lua_pushcfunction(main, native_udnew);
-  lua_setglobal(main, "fixture_udnew");
   lua_pushinteger(main, LUA_RIDX_GLOBALS);
   lua_setglobal(main, "fixture_registry_globals");
   lua_pushlightuserdata(main, &pointer_key);
   lua_setglobal(main, "fixture_lighttoken");
   (void)lua_newuserdatauv(main, 1, 2);
   lua_setglobal(main, "fixture_userdata");
-  lua_pushcfunction(main, native_setcapture);
-  lua_setglobal(main, "fixture_setcapture");
-  lua_pushcfunction(main, native_intern);
-  lua_setglobal(main, "fixture_intern");
-  lua_pushcfunction(main, native_fail);
-  lua_setglobal(main, "fixture_fail");
   /* This rendezvous runs while the allocator is deliberately blocked. */
-  lua_pushlightuserdata(main, fixture);
-  lua_pushcclosure(main, native_allocate_ready, 1);
-  lua_setglobal(main, "fixture_allocate_ready");
+  register_native(main, "fixture_allocate_ready", native_allocate_ready,
+                  fixture);
   luaL_newmetatable(main, "parallel.resource");
   lua_pushcfunction(main, finalize_resource);
   lua_setfield(main, -2, "__gc");
   lua_pop(main, 1);
-  lua_pushcfunction(main, native_resource);
-  lua_setglobal(main, "fixture_resource");
-  lua_pushboolean(main, strcmp(name, "allocate_failure") == 0);
+  lua_pushinteger(main, allocation_rounds);
+  lua_setglobal(main, "fixture_rounds");
+  lua_pushboolean(main, test->overlap == ALLOC_FAIL);
   lua_setglobal(main, "fixture_inject_failure");
-  lua_pushboolean(main, strcmp(name, "allocate_blocked") == 0);
+  lua_pushboolean(main, test->overlap == NATIVE_WAIT);
   lua_setglobal(main, "fixture_require_native");
-  if (luaL_loadstring(main, source) != LUA_OK ||
+  lua_pushboolean(main, test->setup == OPEN);
+  lua_setglobal(main, "fixture_open");
+  if (luaL_loadstring(main, test->source) != LUA_OK ||
       lua_pcall(main, 0, LUA_MULTRET, 0) != LUA_OK)
     return 1;
-  results = lua_gettop(main);
-  if (strcmp(name, "allocate_blocked") == 0) {
-    if (luaL_loadstring(main, "return function() coroutine.yield(); "
-                              "fixture_wait(); return true end") != LUA_OK ||
-        lua_pcall(main, 0, 1, 0) != LUA_OK)
-      return 1;
-    lua_replace(main, 1);
-  }
-  if (strncmp(name, "join_open", 9) == 0) {
+  if (lua_gettop(main) != (test->setup == PAIR ? 2 : 1))
+    return 1;
+  if (test->setup == JOIN_OPEN) {
     lua_State *owner = prepare_actor(main, 1, &fixture->actors[0], 3);
     int first_argument;
     if (owner == NULL)
@@ -952,15 +982,14 @@ static int prepare(lua_State *main, struct fixture *fixture, const char *name) {
     if (lua_pcall(main, 3, 1, 0) != LUA_OK ||
         prepare_actor(main, lua_gettop(main), &fixture->actors[1], 0) == NULL)
       return 1;
-  } else if (strcmp(name, "open") == 0 || strcmp(name, "api") == 0 ||
-             strncmp(name, "allocate_open", 13) == 0) {
+  } else if (test->setup == OPEN || test->setup == API) {
     lua_State *owner = prepare_actor(main, 1, &fixture->actors[0], 1);
     int reader_index;
     if (owner == NULL)
       return 1;
     lua_xmove(owner, main, 1);
     reader_index = lua_gettop(main);
-    if (strcmp(name, "api") == 0) {
+    if (test->setup == API) {
       if (luaL_loadstring(main,
                           "local capture=...; return function() "
                           "coroutine.yield(); fixture_setcapture(capture); "
@@ -973,7 +1002,7 @@ static int prepare(lua_State *main, struct fixture *fixture, const char *name) {
     }
     if (prepare_actor(main, reader_index, &fixture->actors[1], 0) == NULL)
       return 1;
-  } else if (strcmp(name, "cycle") == 0) {
+  } else if (test->setup == CYCLE) {
     int reader_refs[2];
     int i;
     for (i = 0; i < 2; ++i) {
@@ -985,18 +1014,20 @@ static int prepare(lua_State *main, struct fixture *fixture, const char *name) {
     }
     for (i = 0; i < 2; ++i) {
       lua_rawgeti(main, LUA_REGISTRYINDEX, reader_refs[1 - i]);
+      luaL_unref(main, LUA_REGISTRYINDEX, reader_refs[1 - i]);
       lua_xmove(main, fixture->actors[i].state, 1);
       fixture->actors[i].nargs = 1;
     }
   } else {
-    if (results != 2)
-      return 1;
     if (prepare_actor(main, 1, &fixture->actors[0], 0) == NULL ||
         prepare_actor(main, 2, &fixture->actors[1], 0) == NULL)
       return 1;
   }
   return 0;
 }
+
+static const char *const methods[] = {"index", "newindex", "len",
+                                      "eq",    "call",     "add"};
 
 static void *run_actor(void *context) {
   struct actor *actor = context;
@@ -1018,6 +1049,11 @@ static void *run_actor(void *context) {
   check(pthread_mutex_unlock(&fixture->mutex));
   actor->status = lua_resume(actor->state, NULL, actor->nargs, &actor->results);
   while (actor->status == LUA_YIELD && fixture->resume_yields) {
+    require(actor == &fixture->actors[0] && actor->results == 1);
+    require(actor->yields < sizeof(methods) / sizeof(methods[0]));
+    require(lua_type(actor->state, -1) == LUA_TSTRING);
+    require(strcmp(lua_tostring(actor->state, -1), methods[actor->yields]) ==
+            0);
     actor->yields++;
     lua_settop(actor->state, 0);
     (void)lua_gc(actor->state, LUA_GCCOLLECT);
@@ -1030,47 +1066,51 @@ static void *run_actor(void *context) {
   return NULL;
 }
 
-static int verify_results(struct fixture *fixture, const char *name) {
-  struct actor *first = &fixture->actors[0];
-  struct actor *second = &fixture->actors[1];
-  int i;
-  for (i = 0; i < 2; ++i) {
+static int matches(const struct actor *actor, enum outcome expected) {
+  lua_State *L = actor->state;
+  int checked = expected == CHECKED_STEPS || expected == CHECKED_SUM;
+  if (actor->results != 1 + checked)
+    return 0;
+  if (expected == SUCCESS)
+    return lua_isboolean(L, -1) && lua_toboolean(L, -1);
+  if (checked && (!lua_isboolean(L, -2) || !lua_toboolean(L, -2)))
+    return 0;
+  if (!lua_isinteger(L, -1))
+    return 0;
+  lua_Integer value = lua_tointeger(L, -1);
+  switch (expected) {
+  case SPINS:
+    return value >= 0;
+  case STEPS:
+  case CHECKED_STEPS:
+    return value == 5000;
+  case CYCLE_SUM:
+    return value == 7 * 5000;
+  case CONVERSION_INPUT:
+    return value == actor->fixture->conversion_input;
+  case ALLOC_SUM:
+    return value == 4 * (allocation_rounds * (allocation_rounds + 1) / 2);
+  case CHECKED_SUM:
+    return value == 300 * 301 / 2;
+  default:
+    return 0;
+  }
+}
+
+static int verify_results(struct fixture *fixture,
+                          const struct scenario *test) {
+  for (int i = 0; i < 2; ++i) {
     struct actor *actor = &fixture->actors[i];
-    if (actor->status != LUA_OK || !actor->polled) {
-      fprintf(stderr, "%s actor %d: status=%d poll=%d\n", name, i,
-              actor->status, actor->polled);
-      if (actor->status != LUA_OK)
+    if (actor->status != LUA_OK || !actor->polled ||
+        !matches(actor, i == 0 ? test->first : test->second)) {
+      fprintf(stderr, "%s actor %d: status=%d poll=%d results=%d\n", test->name,
+              i, actor->status, actor->polled, actor->results);
+      if (actor->status != LUA_OK && lua_type(actor->state, -1) == LUA_TSTRING)
         fprintf(stderr, "%s\n", lua_tostring(actor->state, -1));
       return 1;
     }
   }
-  if ((strncmp(name, "table_", 6) == 0 && strstr(name, "blocked") == NULL) ||
-      strncmp(name, "join_", 5) == 0 || strncmp(name, "capi_", 5) == 0)
-    return first->results != 2 || !lua_toboolean(first->state, -2) ||
-           lua_tointeger(first->state, -1) != 45150 || second->results != 2 ||
-           !lua_toboolean(second->state, -2) ||
-           lua_tointeger(second->state, -1) != 45150;
-  if (strcmp(name, "closed") == 0)
-    return first->results != 1 || lua_tointeger(first->state, -1) != 5000 ||
-           second->results != 2 || !lua_toboolean(second->state, -2) ||
-           lua_tointeger(second->state, -1) != 5000;
-  if (strcmp(name, "allocate_blocked") == 0)
-    return first->results != 1 || !lua_toboolean(first->state, -1) ||
-           second->results != 2 || !lua_toboolean(second->state, -2) ||
-           lua_tointeger(second->state, -1) != 501000;
-  if (strncmp(name, "allocate", 8) == 0)
-    return first->results != 1 || lua_tointeger(first->state, -1) != 501000 ||
-           second->results != 2 || !lua_toboolean(second->state, -2) ||
-           lua_tointeger(second->state, -1) != 501000;
-  if (strcmp(name, "open") == 0 || strcmp(name, "api") == 0)
-    return first->results != 1 || lua_tointeger(first->state, -1) < 0 ||
-           second->results != 1 || !lua_toboolean(second->state, -1);
-  if (strcmp(name, "cycle") == 0)
-    return first->results != 1 || second->results != 1 ||
-           lua_tointeger(first->state, -1) != 35000 ||
-           lua_tointeger(second->state, -1) != 35000;
-  return first->results != 1 || !lua_toboolean(first->state, -1) ||
-         second->results != 1 || lua_tointeger(second->state, -1) != 5000;
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1080,20 +1120,15 @@ int main(int argc, char **argv) {
   lua_State *main_state;
   int cpus[2] = {-1, -1};
   int cpu, i, created = 0, failed = 0;
-  int allocation_case, table_case, join_case, capi_case;
+  const struct scenario *test;
+  int inject_failure;
   unsigned before_allocations;
-  if (argc != 2)
+  if (argc != 2 || (test = select_case(argv[1])) == NULL)
     return 2;
   memset(&fixture, 0, sizeof(fixture));
-  table_case = strncmp(argv[1], "table_", 6) == 0;
-  join_case = strncmp(argv[1], "join_", 5) == 0;
-  capi_case = strncmp(argv[1], "capi_", 5) == 0;
-  allocation_case = strncmp(argv[1], "allocate", 8) == 0 || table_case ||
-                    join_case || capi_case;
-  fixture.inject_failure = strcmp(argv[1], "allocate_failure") == 0 ||
-                           strcmp(argv[1], "table_failure") == 0 ||
-                           strcmp(argv[1], "capi_failure") == 0;
-  fixture.resume_yields = strcmp(argv[1], "table_yield") == 0;
+  inject_failure = test->overlap == ALLOC_FAIL || test->overlap == TABLE_FAIL ||
+                   test->overlap == CONVERT_FAIL;
+  fixture.resume_yields = test->overlap == YIELDS;
   if (sched_getaffinity(0, sizeof(available), &available) != 0)
     return 1;
   for (cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
@@ -1120,24 +1155,21 @@ int main(int argc, char **argv) {
   luaL_openlibs(main_state);
   (void)lua_gc(main_state, LUA_GCSTOP);
   G(main_state)->gcstopem = 1;
-  if (prepare(main_state, &fixture, argv[1]) != 0) {
+  if (prepare(main_state, &fixture, test) != 0) {
     fputs("parallel fixture preparation failed\n", stderr);
     failed = 1;
     goto cleanup;
   }
-  if (allocation_case) {
+  if (test->gc != NO_ALLOC) {
     G(main_state)->gcstopem = 0;
-    if (fixture.inject_failure) {
+    if (inject_failure) {
       /* Backing storage, rather than a small object in a retained page. */
       lua_newuserdatauv(main_state, 4096, 0);
       lua_pop(main_state, 1);
     }
-    if (strstr(argv[1], "generational") != NULL)
+    if (test->gc == GEN)
       (void)lua_gc(main_state, LUA_GCGEN);
-    if (strcmp(argv[1], "allocate_stopped") != 0 &&
-        strcmp(argv[1], "table_stopped") != 0 &&
-        strcmp(argv[1], "join_stopped") != 0 &&
-        strcmp(argv[1], "capi_stopped") != 0 && !fixture.inject_failure)
+    if (test->gc != STOPPED)
       (void)lua_gc(main_state, LUA_GCRESTART);
   }
   before_allocations = fixture.allocations;
@@ -1157,22 +1189,18 @@ int main(int argc, char **argv) {
     created++;
   }
   check(pthread_mutex_lock(&fixture.mutex));
-  while (!failed && fixture.ready != 2)
+  /* Even after a partial launch, read affinity results only after each
+   * created actor has published them under the mutex. */
+  while (fixture.ready != created)
     check(pthread_cond_wait(&fixture.changed, &fixture.mutex));
   for (i = 0; i < created; ++i)
     failed |= fixture.actors[i].affinity_error != 0;
-  fixture.forbid_allocations = !failed && !allocation_case;
+  fixture.forbid_allocations = !failed && test->gc == NO_ALLOC;
   fixture.abort_start = failed;
   fixture.start = !failed;
   check(pthread_cond_broadcast(&fixture.changed));
   check(pthread_mutex_unlock(&fixture.mutex));
-  if (!failed && (strcmp(argv[1], "blocked") == 0 ||
-                  strcmp(argv[1], "allocate_blocked") == 0 ||
-                  strcmp(argv[1], "table_blocked") == 0 ||
-                  strcmp(argv[1], "table_handler_blocked") == 0 ||
-                  strcmp(argv[1], "capi_blocked") == 0 ||
-                  strcmp(argv[1], "capi_borrowed") == 0 ||
-                  strncmp(argv[1], "join_open", 9) == 0)) {
+  if (!failed && test->overlap == NATIVE_WAIT) {
     check(pthread_mutex_lock(&fixture.mutex));
     while (!fixture.native_entered)
       check(pthread_cond_wait(&fixture.changed, &fixture.mutex));
@@ -1185,7 +1213,7 @@ int main(int argc, char **argv) {
     check(pthread_mutex_unlock(&fixture.mutex));
     check(pthread_join(threads[0], NULL));
   } else {
-    if (!failed && fixture.inject_failure) {
+    if (!failed && inject_failure) {
       LuaWorld *world = &G(main_state)->world;
       check(pthread_mutex_lock(&fixture.mutex));
       while (!fixture.allocator_blocked)
@@ -1196,7 +1224,7 @@ int main(int argc, char **argv) {
       for (;;) {
         int waiting;
         check(pthread_mutex_lock(&world->mutex));
-        waiting = table_case || capi_case
+        waiting = test->overlap != ALLOC_FAIL
                       ? fixture.actors[1].state->object_waiting != 0
                       : __atomic_load_n(&G(main_state)->allocator.waiting,
                                         __ATOMIC_ACQUIRE) != 0;
@@ -1209,7 +1237,6 @@ int main(int argc, char **argv) {
                 fixture.actors[1].state->native_depth == 0 ||
                 __atomic_load_n(&G(main_state)->allocator.owner,
                                 __ATOMIC_ACQUIRE) != fixture.failure_owner;
-      fixture.waiter_observed = 1;
       check(pthread_mutex_unlock(&world->mutex));
       check(pthread_mutex_lock(&fixture.mutex));
       fixture.release_allocator = 1;
@@ -1221,26 +1248,32 @@ int main(int argc, char **argv) {
   }
   fixture.forbid_allocations = 0;
   if (!failed)
-    failed = verify_results(&fixture, argv[1]);
+    failed = verify_results(&fixture, test);
   if (fixture.resume_yields)
-    failed |= fixture.actors[0].yields != 6;
-  if (allocation_case && !table_case && !join_case && !capi_case) {
+    failed |= fixture.actors[0].yields != sizeof(methods) / sizeof(methods[0]);
+  if (test->source == allocation_source) {
     failed |= fixture.resources_created !=
-              (strcmp(argv[1], "allocate_blocked") == 0 ? 500U : 1000U);
-    if (strcmp(argv[1], "allocate_stopped") == 0)
+              allocation_rounds * (test->overlap == NATIVE_WAIT ? 1U : 2U);
+    if (test->gc == STOPPED && !inject_failure)
       failed |= fixture.resources_finalized != 0;
     else
       failed |= fixture.resources_finalized == 0;
   }
-  if (fixture.inject_failure)
-    failed |= !fixture.waiter_observed || fixture.emergency_frees == 0;
-  if (strcmp(argv[1], "capi_failure") == 0) {
+  if (inject_failure)
+    failed |= fixture.emergency_frees == 0;
+  if (test->overlap == CONVERT_FAIL) {
     failed |= fixture.allocation_failures < 2;
     fixture.failures_left = 0;
   } else
     failed |= fixture.failures_left != 0 ||
-              fixture.allocation_failures != (fixture.inject_failure ? 2U : 0U);
-  if (!failed)
+              fixture.allocation_failures != (inject_failure ? 2U : 0U);
+  if (failed)
+    fprintf(
+        stderr,
+        "%s: finalized %u/%u before close, failures %u, emergency frees %u\n",
+        test->name, fixture.resources_finalized, fixture.resources_created,
+        fixture.allocation_failures, fixture.emergency_frees);
+  else
     printf("parallel VM %s: shared VM, CPU %d/%d, managed overlap, %u "
            "allocator calls\n",
            argv[1], cpus[0], cpus[1], fixture.allocations - before_allocations);
