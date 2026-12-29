@@ -301,6 +301,90 @@ static void check_constant_remainders(lua_State *L) {
   lua_gc(L, LUA_GCCOLLECT);
 }
 
+static void observe_integer_step(lua_State *L, lua_Debug *debug) {
+  require(L == capture_runner && debug->event == LUA_HOOKCOUNT);
+}
+
+/* Compare compiled blocks and scalar fallbacks against the same functions
+ * with a count event on every instruction. Keep the intermediate dividend
+ * visible, including the last iteration before a poll. */
+static void check_integer_recurrences(lua_State *L) {
+  const char *program =
+      "local function indexed(x,lo,hi,step) "
+      "  local t "
+      "  for i=lo,hi,step do "
+      "    t=x*2147483647; t=t+i; x=t%65535 "
+      "  end return x,t end "
+      "local function fixed(x,lo,hi,step,k) "
+      "  local t "
+      "  for i=lo,hi,step do t=x*71; t=k+t; x=t%257 end "
+      "  return x,t end "
+      "local function aliased(x,lo,hi,step) "
+      "  for i=lo,hi,step do x=(x*41+x)%373 end return x end "
+      "local function compare(f,...) "
+      "  local x,t=f(...) "
+      "  debug.sethook(function() end,'',1) "
+      "  local y,u=f(...) "
+      "  debug.sethook() "
+      "  assert(x==y and t==u and math.type(x)==math.type(y) "
+      "         and math.type(t)==math.type(u)) "
+      "end "
+      "compare(indexed,2147483647,0,5000,3) "
+      "compare(fixed,77,5000,1,-2,2147483647) "
+      "compare(aliased,87,1,800,1) "
+      "for _,n in ipairs{0,1,31,32,33,63,64,65,255,256,257,1001} do "
+      "  compare(indexed,n,1,n,1); compare(fixed,n,1,n,1,n+1) "
+      "end "
+      "for _,x in ipairs{math.mininteger,math.maxinteger,-1,2147483648,2.5} "
+      "do compare(indexed,x,1,121,1); compare(fixed,42,1,137,1,x) end "
+      "compare(indexed,123,-11,444,2) "
+      "compare(indexed,321,710,10,-3) "
+      "compare(indexed,0,2147483500,2147483800,1) "
+      "compare(indexed,100,1,431,0.5) "
+      "local mt={__mul=function(_,m) return m+7 end} "
+      "compare(indexed,setmetatable({},mt),1,305,1) "
+      "return indexed,fixed";
+  require(luaL_dostring(L, program) == LUA_OK);
+  /* Vary the entry budget around a whole block. Poll count and remaining
+   * ticks must agree with single stepping across several poll intervals. */
+  for (unsigned budget = 123; budget <= 142; ++budget) {
+    unsigned polls = 0, left = 0;
+    for (int trace = 1; trace >= 0; --trace) {
+      lua_pushvalue(L, 1);
+      lua_pushinteger(L, 31);
+      lua_pushinteger(L, 9);
+      lua_pushinteger(L, 2059);
+      lua_pushinteger(L, 3);
+      if (trace)
+        lua_sethook(L, observe_integer_step, LUA_MASKCOUNT, 1);
+      capture_runner = L;
+      capture_polls = 0;
+      L->poll_remaining = budget;
+      require(lua_pcall(L, 4, 2, 0) == LUA_OK);
+      capture_runner = NULL;
+      if (trace) {
+        polls = capture_polls;
+        left = L->poll_remaining;
+        lua_sethook(L, NULL, 0, 0);
+      } else {
+        require(polls > 1 && capture_polls == polls &&
+                L->poll_remaining == left);
+        require(lua_rawequal(L, -4, -2) && lua_rawequal(L, -3, -1));
+        lua_pop(L, 4);
+      }
+    }
+  }
+  for (int i = 1; i <= 2; ++i) {
+    const LClosure *closure = lua_topointer(L, i);
+    require(closure && closure->p->sizeloops == 1);
+    const LuaLoopSite *site = closure->p->loops;
+    require(deny_execute ? site->entry == LUA_LOOP_UNAVAILABLE
+                         : site->entry > LUA_LOOP_UNAVAILABLE);
+  }
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void check_integer_trace(lua_State *L) {
   /* The count hook forces ordinary dispatch in the reference run. Exercise
    * both an early exit before the first back edge and repeated poll exits. */
@@ -3651,6 +3735,7 @@ int main(int argc, char **argv) {
     require(deny_execute || strcmp(argv[1], "serial") == 0);
     check_serial(L);
     check_constant_remainders(L);
+    check_integer_recurrences(L);
     check_integer_trace(L);
     check_closure_loop(L);
     check_capture_polls(L);

@@ -1257,6 +1257,104 @@ static void readintegerop (Emitter *e, const Proto *p, OpCode op,
   storetag(e, a, LUA_VNUMINT);
 }
 
+enum { FOLD_COUNT = 32, FOLD_TICKS = 4 * FOLD_COUNT };
+
+/* The same low product as divide(). Both dividends are below 2^48. */
+l_sinline lua_Unsigned smallmod (lua_Unsigned x, unsigned d, uint64_t scale) {
+  uint64_t low = x * scale;
+  return cast(uint64_t, (cast(__uint128_t, low) * d) >> 64);
+}
+
+/* Evaluate a block of x = (x*m + y) % d, where y is invariant or
+** the integer loop index. The first FOLD_COUNT-1 iterations form an
+** affine expression in x, y and step. Perform the last update separately
+** to materialize the unmodified dividend in the scratch register. */
+static LUA_SCALAR_ENTRY void foldintegers (LuaLoopFrame *frame, unsigned a,
+    unsigned b, unsigned c, uint64_t factors, uint64_t scale) {
+  unsigned m = cast_uint(factors >> 32), d = cast_uint(factors);
+  const Instruction *body = frame->entry;
+  unsigned control = GETARG_A(body[6]), src = GETARG_B(body[0]);
+  unsigned tmp = GETARG_A(body[0]);
+  unsigned add = GETARG_B(body[2]) == tmp ? GETARG_C(body[2])
+                                         : GETARG_B(body[2]);
+  StkId base = frame->base, loop = base + control;
+  lua_State *L = frame->thread;
+  lua_Unsigned x, y, step, stride, dividend = 0, remaining, index;
+  unsigned budget = L->poll_remaining;
+  if (frame->call->u.l.captures || budget <= FOLD_TICKS ||
+      !ttisinteger(s2v(base + src)) || !ttisinteger(s2v(base + add))) return;
+  remaining = l_castS2U(ivalue(s2v(loop)));
+  index = l_castS2U(ivalue(s2v(loop + 2)));
+  stride = l_castS2U(ivalue(s2v(loop + 1)));
+  step = add == control + 2 ? stride : 0;
+  x = l_castS2U(ivalue(s2v(base + src)));
+  y = l_castS2U(ivalue(s2v(base + add)));
+  if (x > INT32_MAX || step > INT32_MAX) return;
+  /* The original products fit in signed Lua integers. Each coefficient
+  ** is below d <= 65535, and x + y + step < 2^32, so the folded sum
+  ** fits in 48 bits. The final product uses a reduced x and m < 2^31.
+  ** Leave the terminating iteration and any partial block to native code. */
+  while (remaining >= FOLD_COUNT && budget > FOLD_TICKS &&
+         y <= INT32_MAX && y + (FOLD_COUNT - 1) * step <= INT32_MAX) {
+    /* Sample once per iteration. A hook change can reject the entire
+    ** block before it has modified any register or charged any ticks. */
+    unsigned mask = 0;
+#pragma GCC unroll 32
+    for (unsigned i = 0; i < FOLD_COUNT; ++i)
+      mask |= gethookmask(L);
+    if (mask) break;
+    x = smallmod(a * x + b * y + c * step, d, scale);
+    dividend = x * m + y + (FOLD_COUNT - 1) * step;
+    x = smallmod(dividend, d, scale);
+    y += FOLD_COUNT * step;
+    index += FOLD_COUNT * stride;
+    remaining -= FOLD_COUNT;
+    budget -= FOLD_TICKS;
+  }
+  if (budget == L->poll_remaining) return;
+  L->poll_remaining = budget;
+  setivalue(s2v(base + tmp), l_castU2S(dividend));
+  chgivalue(s2v(base + src), l_castU2S(x));
+  chgivalue(s2v(loop), l_castU2S(remaining));
+  chgivalue(s2v(loop + 2), l_castU2S(index));
+}
+
+static CODEGEN void foldloop (Emitter *e, const Proto *p,
+                              const Instruction *body) {
+  unsigned tmp, src, add, control;
+  lua_Unsigned m, d, a = 1, b = 0, c = 0;
+  if (GET_OPCODE(body[0]) != OP_MULK || GET_OPCODE(body[2]) != OP_ADD ||
+      GET_OPCODE(body[4]) != OP_MODK) return;
+  tmp = GETARG_A(body[0]);
+  src = GETARG_B(body[0]);
+  control = GETARG_A(body[6]);
+  if (src >= control || tmp == src || GETARG_A(body[2]) != tmp ||
+      GETARG_A(body[4]) != src || GETARG_B(body[4]) != tmp) return;
+  if (GETARG_B(body[2]) == tmp) add = GETARG_C(body[2]);
+  else if (cast_uint(GETARG_C(body[2])) == tmp) add = GETARG_B(body[2]);
+  else return;
+  if (add == tmp || add == src || (add >= control && add < control + 2) ||
+      !ttisinteger(&p->k[GETARG_C(body[0])])) return;
+  m = l_castS2U(ivalue(&p->k[GETARG_C(body[0])]));
+  d = l_castS2U(ivalue(&p->k[GETARG_C(body[4])]));
+  if (m > INT32_MAX || d > UINT16_MAX || d <= 1) return;
+  /* If x_i = a*x + b*y + c*step, expand x_(i+1) = m*x_i + y + i*step.
+  ** Only compile-time coefficients become immediates. */
+  for (unsigned i = 0; i < FOLD_COUNT - 1; ++i) {
+    a = a * m % d;
+    b = (b * m + 1) % d;
+    c = (c * m + i) % d;
+  }
+  emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
+  indexarg(e, 6, cast_uint(a));
+  indexarg(e, 2, cast_uint(b));
+  indexarg(e, 1, cast_uint(c));
+  immediate(e, 8, (m << 32) | d);
+  immediate(e, 9, UINT64_MAX / d + 1);
+  call(e, cast(uintptr_t, foldintegers), 0);
+  loadbudget(e);
+}
+
 CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
                        unsigned char *code, size_t capacity) {
   Emitter e = { .code = code, .next = code, .end = code + capacity };
@@ -1292,6 +1390,7 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
   entryframe(&e);
   opcodepc(&e, 0);
   checkintegerloop(&e, control);
+  if (last == 6) foldloop(&e, p, body);
   if (e.scan) {
     /* A scan cannot change its active frame or install a policy.
     ** Hooks and task stops remain live at each assertion. */
