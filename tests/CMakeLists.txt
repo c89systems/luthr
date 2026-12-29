@@ -530,7 +530,7 @@ endforeach()
 
 luthr_c99_test(table_writers_test luthr_static)
 target_link_options(table_writers_test PRIVATE -Wl,--wrap=luaA_begin
-  -Wl,--wrap=luaH_elementstore -Wl,--undefined=luaH_elementstore
+  -Wl,--wrap=luaH_elementstore
   -Wl,--wrap=luaH_replacehashcell
   -Wl,--wrap=luaH_recordstore -Wl,--wrap=luaQ_wait)
 foreach(collector IN ITEMS incremental generational)

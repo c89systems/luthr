@@ -1,3 +1,6 @@
+#include "private/moving_allocator.h"
+#include "private/require.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -11,14 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static struct {
   pthread_mutex_t mutex;
@@ -39,25 +34,6 @@ static int missing_value(lua_State *L) {
   } else
     lua_pushinteger(L, 11);
   return 1;
-}
-
-/* Stack-movement assertions must not depend on realloc's choice of address. */
-static void *allocate(void *unused, void *memory, size_t old_size,
-                      size_t size) {
-  void *replacement;
-  (void)unused;
-  if (size == 0) {
-    free(memory);
-    return NULL;
-  }
-  replacement = malloc(size);
-  if (replacement == NULL)
-    return NULL;
-  if (memory != NULL) {
-    memcpy(replacement, memory, old_size < size ? old_size : size);
-    free(memory);
-  }
-  return replacement;
 }
 
 void __real_luaH_elementstore(lua_State *, Table *, Value *, lu_byte *,
@@ -200,7 +176,8 @@ static void *write_value(void *argument) {
 }
 
 int main(int argc, char **argv) {
-  lua_State *L = lua_newstate(allocate, NULL, 0);
+  struct moving_allocator alloc = {0};
+  lua_State *L = lua_newstate(moving_realloc, &alloc, 0);
   lua_Integer seen[LUA_TABLE_WRITERS] = {0};
   Value *first = NULL;
   pthread_t a, b, c, marker;
@@ -343,6 +320,7 @@ int main(int argc, char **argv) {
     lua_pop(L, probe.graph ? 2 : 1);
   }
   lua_close(L);
+  require(alloc.live == 0);
   require(pthread_cond_destroy(&probe.changed) == 0);
   require(pthread_mutex_destroy(&probe.mutex) == 0);
   return 0;

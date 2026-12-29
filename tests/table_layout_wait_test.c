@@ -1,3 +1,5 @@
+#include "private/require.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -8,14 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static struct {
   pthread_mutex_t mutex;

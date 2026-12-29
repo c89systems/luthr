@@ -1,3 +1,5 @@
+#include "private/require.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -11,14 +13,6 @@
 #include <string.h>
 #include <time.h>
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
-
 static struct {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
@@ -26,10 +20,9 @@ static struct {
   Table *table;
   LuaHashCell *atomic_cell;
   int entered, release, second_done, layout_waiting, layout_done;
-  int rejected;
-  int hash, record, graph, deleting, collision, second_parent, length;
+  int rejected, widening;
+  int hash, graph, deleting;
   lua_Integer second_key;
-  unsigned first_slot;
   char hash_second[32];
 } probe = {.mutex = PTHREAD_MUTEX_INITIALIZER,
            .changed = PTHREAD_COND_INITIALIZER};
@@ -58,12 +51,15 @@ int __wrap_luaH_replacehashcell(LuaHashCell *cell, uint64_t *old,
 void __real_luaA_begin(lua_State *, GCObject *, LuaObjectScope *);
 void __wrap_luaA_begin(lua_State *L, GCObject *object, LuaObjectScope *scope) {
   __real_luaA_begin(L, object, scope);
-  if (L == probe.first && object == (GCObject *)probe.table && !probe.entered)
-    hold(); /* Old implementation owns the whole table. */
+  if (L == probe.first && object == (GCObject *)probe.table && !probe.entered) {
+    /* Only the packed transition should take the whole layout. */
+    require(probe.widening);
+    hold();
+  }
 }
 
 void __real_luaH_elementstore(lua_State *, Table *, Value *, lu_byte *,
-                              const TValue *) __attribute__((weak));
+                              const TValue *);
 void __wrap_luaH_elementstore(lua_State *L, Table *table, Value *payload,
                               lu_byte *tag, const TValue *value) {
   if (L == probe.first && table == probe.table && !probe.entered)
@@ -254,7 +250,7 @@ static void check_packed_transition(lua_State *L) {
           "return {['field-1']=1, ['field-2']=2, sibling=3, floating=0.0}") ==
       LUA_OK);
   probe.table = (Table *)lua_topointer(L, 1);
-  probe.hash = probe.graph = 1;
+  probe.hash = probe.graph = probe.widening = 1;
   probe.first = lua_newthread(L);
   lua_pushvalue(L, 1);
   lua_xmove(L, probe.first, 1);
@@ -576,6 +572,7 @@ static void check_atomic_hash(lua_State *L) {
 #endif
   lua_createtable(L, 0, 64);
   probe.table = (Table *)lua_topointer(L, 1);
+  probe.hash = 1;
   lua_pushboolean(L, 0);
   lua_setfield(L, 1, "field-1");
   lua_pushliteral(L, "field-1");
@@ -657,47 +654,19 @@ static void check_atomic_hash(lua_State *L) {
   require(lua_tointeger(probe.first, -1) == 42);
 }
 
-int main(int argc, char **argv) {
-  lua_State *L = luaL_newstate();
+static void check_writers(lua_State *L, const char *kind) {
   pthread_t a, b, c;
   struct timespec deadline;
-  unsigned i;
-  int backed, changes_tag;
-  require(argc == 3 && L != NULL);
-  probe.record = strstr(argv[2], "record") != NULL;
-  probe.hash = probe.record || strstr(argv[2], "hash") != NULL;
-  probe.graph = strstr(argv[2], "graph") != NULL;
-  probe.deleting = strcmp(argv[2], "hash_delete") == 0;
-  changes_tag = probe.graph || probe.deleting;
-  backed = strstr(argv[2], "backed") != NULL;
-  probe.collision = strcmp(argv[2], "collision") == 0;
-  probe.length = strcmp(argv[2], "length") == 0;
+  unsigned i, first_slot = 0;
+  int second_parent = 1;
+  int record = strstr(kind, "record") != NULL;
+  int length = strcmp(kind, "length") == 0;
+  probe.hash = record || strstr(kind, "hash") != NULL;
+  probe.graph = strstr(kind, "graph") != NULL;
+  probe.deleting = strcmp(kind, "hash_delete") == 0;
   probe.second_key = 2;
-  probe.second_parent = 1;
-  lua_gc(L, strcmp(argv[1], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
-  lua_gc(L, LUA_GCSTOP);
-  if (strcmp(argv[2], "hash_reinsert") == 0 ||
-      strcmp(argv[2], "hash_atomic") == 0) {
-    if (strcmp(argv[2], "hash_atomic") == 0)
-      check_atomic_hash(L);
-    else
-      check_hash_reinsert(L);
-    lua_close(L);
-    require(pthread_cond_destroy(&probe.changed) == 0);
-    require(pthread_mutex_destroy(&probe.mutex) == 0);
-    return 0;
-  }
-  if (backed || strcmp(argv[2], "record_packed") == 0) {
-    if (backed)
-      check_backed_transition(L, probe.graph);
-    else
-      check_packed_transition(L);
-    lua_close(L);
-    require(pthread_cond_destroy(&probe.changed) == 0);
-    require(pthread_mutex_destroy(&probe.mutex) == 0);
-    return 0;
-  }
-  if (probe.record) {
+  int changes_tag = probe.graph || probe.deleting;
+  if (record) {
     require(
         luaL_loadstring(
             L, "local n=...; return {['field-1']=n, ['field-2']=n, spare=0}") ==
@@ -709,12 +678,12 @@ int main(int argc, char **argv) {
   } else
     lua_createtable(L, probe.hash ? 0 : 1024, probe.hash ? 64 : 0);
   /* A metatable keeps the ordinary row protocol for short keys. */
-  if (probe.hash && !probe.record) {
+  if (probe.hash && !record) {
     lua_newtable(L);
     lua_setmetatable(L, -2);
   }
   probe.table = (Table *)lua_topointer(L, 1);
-  for (i = 1; !probe.record && i <= (probe.hash ? 1U : 1024U); i++) {
+  for (i = 1; !record && i <= (probe.hash ? 1U : 1024U); i++) {
     char key[32];
     /* Exercise the general array's writer rows with a full-width value. */
     lua_pushinteger(L, !probe.hash && i == 1024 ? LUA_MININTEGER : 0);
@@ -724,15 +693,15 @@ int main(int argc, char **argv) {
     } else
       lua_rawseti(L, 1, i);
   }
-  if (probe.length)
+  if (length)
     require(lua_rawlen(L, 1) == 1024);
-  if (probe.hash && !probe.record) {
+  if (probe.hash && !record) {
     const TValue *a;
     unsigned bucket, mask = sizenode(probe.table) - 1;
     lua_pushliteral(L, "field-1");
     bucket = tsvalue(s2v(L->top.p - 1))->hash & mask;
     a = luaH_shortslot(probe.table->node + bucket, tsvalue(s2v(L->top.p - 1)));
-    probe.first_slot = (unsigned)((const Node *)a - probe.table->node);
+    first_slot = (unsigned)((const Node *)a - probe.table->node);
     lua_pop(L, 1);
     for (i = 2; i <= 10000; i++) {
       const TValue *b;
@@ -755,10 +724,10 @@ int main(int argc, char **argv) {
     require(i <= 10000);
     snprintf(probe.hash_second, sizeof(probe.hash_second), "field-%u", i);
   }
-  if (probe.collision) {
+  if (strcmp(kind, "collision") == 0) {
     Table *other;
     lua_createtable(L, 4096, 0);
-    probe.second_parent = 2;
+    second_parent = 2;
     other = (Table *)lua_topointer(L, 2);
     for (i = 1; i <= 4096; i++) {
       lua_pushinteger(L, i == 4096 ? LUA_MININTEGER : 0);
@@ -778,7 +747,7 @@ int main(int argc, char **argv) {
     lua_State *state = i == 0   ? probe.first
                        : i == 1 ? probe.second
                                 : probe.layout;
-    lua_pushvalue(L, i == 1 ? probe.second_parent : 1);
+    lua_pushvalue(L, i == 1 ? second_parent : 1);
     lua_xmove(L, state, 1);
   }
   require(!(probe.table->sequence & LUA_TABLE_WRITER_FLAGS));
@@ -797,7 +766,7 @@ int main(int argc, char **argv) {
             0);
   require(!probe.release);
   require(pthread_mutex_unlock(&probe.mutex) == 0);
-  if (probe.length) {
+  if (length) {
     /* The writer is paused in this table. A cached length depends on the
      * layout and the final tag and can finish without taking ownership. */
     require(lua_rawlen(L, 1) == 1024);
@@ -807,7 +776,7 @@ int main(int argc, char **argv) {
     /* A paused same-type store leaves the previous atomic payload readable. */
     require((probe.hash ? lua_getfield(L, 1, "field-1")
                         : lua_rawgeti(L, 1, 1)) == LUA_TNUMBER);
-    require(lua_tointeger(L, -1) == (probe.record ? LUA_MININTEGER : 0));
+    require(lua_tointeger(L, -1) == (record ? LUA_MININTEGER : 0));
     lua_pop(L, 1);
   }
   /* A collector must defer rather than park, and must preserve the activity
@@ -821,7 +790,7 @@ int main(int argc, char **argv) {
     require(!(probe.table->sequence & 1));
     require(probe.table->sequence & LUA_TABLE_WRITER_GROUP_MASK);
     require(!!(probe.table->sequence & LUA_TABLE_SPLIT_VALUES) == changes_tag);
-    if (probe.record) {
+    if (record) {
       TValue value;
       uintptr_t image = probe.table->arraydata;
       int read = luaH_readrecord(G(L), probe.table, image, 0, &value,
@@ -833,14 +802,14 @@ int main(int argc, char **argv) {
                               probe.table->sequence));
       require(probe.graph ? ttistable(&value) : ttisinteger(&value));
     } else {
-      found = luaH_tracechunk(changes_tag ? G(L) : NULL, probe.table,
-                              probe.first_slot, 1, probe.hash,
-                              probe.table->sequence, edges);
+      found =
+          luaH_tracechunk(changes_tag ? G(L) : NULL, probe.table, first_slot, 1,
+                          probe.hash, probe.table->sequence, edges);
       if (changes_tag)
         require(found == UINT_MAX);
       else if (probe.hash) {
         require(found == 1);
-        require(edges[0] == gckey(gnode(probe.table, probe.first_slot)));
+        require(edges[0] == gckey(gnode(probe.table, first_slot)));
       } else
         require(found == 0);
     }
@@ -879,16 +848,33 @@ int main(int argc, char **argv) {
     require(lua_tointeger(L, -1) == 11);
     lua_pop(L, probe.graph ? 2 : 1);
   }
-  require((probe.hash
-               ? lua_getfield(L, probe.second_parent, probe.hash_second)
-               : lua_rawgeti(L, probe.second_parent, probe.second_key)) ==
+  require((probe.hash ? lua_getfield(L, second_parent, probe.hash_second)
+                      : lua_rawgeti(L, second_parent, probe.second_key)) ==
           (probe.graph ? LUA_TTABLE : LUA_TNUMBER));
   if (probe.graph)
     require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(L, -1) == 22);
-  if (probe.length)
+  if (length)
     check_length_changes(L);
   check_writer_groups(L);
+}
+
+int main(int argc, char **argv) {
+  lua_State *L = luaL_newstate();
+  require(argc == 3 && L != NULL);
+  const char *kind = argv[2];
+  lua_gc(L, strcmp(argv[1], "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
+  lua_gc(L, LUA_GCSTOP);
+  if (strcmp(kind, "hash_atomic") == 0)
+    check_atomic_hash(L);
+  else if (strcmp(kind, "hash_reinsert") == 0)
+    check_hash_reinsert(L);
+  else if (strstr(kind, "backed") != NULL)
+    check_backed_transition(L, strstr(kind, "graph") != NULL);
+  else if (strcmp(kind, "record_packed") == 0)
+    check_packed_transition(L);
+  else
+    check_writers(L, kind);
   lua_close(L);
   require(pthread_cond_destroy(&probe.changed) == 0);
   require(pthread_mutex_destroy(&probe.mutex) == 0);
