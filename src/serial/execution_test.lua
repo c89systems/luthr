@@ -163,10 +163,33 @@ local function check_writes()
   assert(weak[1] == nil)
 end
 
+local function check_pattern_runs()
+  assert(("b\0c,tail"):match("^([^,]+),") == "b\0c")
+  assert(("a,b,c"):match("^([^,]+),([^,]+),([^,]+)$") == "a")
+  local a, b = ("abc,out"):match("^([^,]+)c,(.*)$")
+  assert(a == "ab" and b == "out")
+  assert(("123"):match("^(%d+)3$") == "12")
+  assert(("aaa"):match("^(a+)a$") == "aa")
+  assert(("bravo"):match("^([a-z]+)o$") == "brav")
+  assert(("%foo"):match("^([^%%]+)$") == nil)
+  assert(("a]b"):match("^([^]]+)") == "a")
+  assert(not pcall(string.match, "x", "[^%]+"))
+
+  local iter = (",a,,,b\0c,,"):gmatch("[^,]+")
+  assert(iter() == "a" and iter() == "b\0c" and iter() == nil and iter() == nil)
+  iter = ("skip\0one\0\0two\0"):gmatch("[^\0]+", 5)
+  collectgarbage("collect")
+  assert(iter() == "one" and iter() == "two" and iter() == nil)
+  assert(("a"):gmatch("[^,]+", 4)() == nil)
+  iter = ("]x]]y"):gmatch("[^]]+")
+  assert(iter() == "x" and iter() == "y" and iter() == nil)
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
   check_writes()
+  check_pattern_runs()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)

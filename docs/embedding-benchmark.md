@@ -60,6 +60,12 @@ live locals before execution continues.
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 
+Lua patterns select the byte predicate once per greedy repetition. A
+single excluded byte uses a bounded delimiter scan. When that run is the
+entire `string.gmatch` pattern, the iterator skips delimiters and scans
+directly to the end of the next match. Other patterns retain Lua's capture,
+backtracking, and recursion-limit behavior.
+
 The standalone C API reads argument types and values directly from the
 current frame. Named userdata checks and metatable assignment use the
 live registry entry. Registry misses still resolve through Lua's normal

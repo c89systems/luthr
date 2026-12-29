@@ -994,3 +994,96 @@
    loadDebug(S, f);
 +  serialreadprepare(S->L, f);
  }
+--- a/lstrlib.c
++++ b/lstrlib.c
+@@ -452,6 +452,9 @@
+     sig = 0;
+     p++;  /* skip the '^' */
+   }
++  /* A singleton is the usual delimiter test. It needs no range parser. */
++  if (ec - p == 2 && p[1] != L_ESC)
++    return (cast_uchar(p[1]) == c) == sig;
+   while (++p < ec) {
+     if (*p == L_ESC) {
+       p++;
+@@ -505,18 +508,47 @@
+ }
+
+
++static int isnegatedbyte (const char *p, const char *ep) {
++  return ep - p == 4 && p[0] == '[' && p[1] == '^' &&
++         p[2] != L_ESC && p[3] == ']';
++}
++
++
++static const char *scanuntilbyte (const char *s, const char *end, int byte) {
++  const char *stop = cast(const char *, memchr(s, byte, ct_diff2sz(end - s)));
++  return stop == NULL ? end : stop;
++}
++
++
++/* Select the byte predicate once per run. Backtracking, capture handling
++** and depth accounting still belong to the full matcher. */
++static const char *scanrepeat (MatchState *ms, const char *s, const char *p,
++                               const char *ep) {
++  const char *end = ms->src_end;
++  if (ep - p == 1) {
++    if (*p == '.') return end;
++    while (s < end && *s == *p) s++;
++  }
++  else if (isnegatedbyte(p, ep))
++    return scanuntilbyte(s, end, cast_uchar(p[2]));
++  else if (ep - p == 2 && p[0] == L_ESC && p[1] == 'd') {
++    while (s < end && isdigit(cast_uchar(*s))) s++;
++  }
++  else {
++    while (singlematch(ms, s, p, ep)) s++;
++  }
++  return s;
++}
++
++
+ static const char *max_expand (MatchState *ms, const char *s,
+                                  const char *p, const char *ep) {
+-  ptrdiff_t i = 0;  /* counts maximum expand for item */
+-  while (singlematch(ms, s + i, p, ep))
+-    i++;
+-  /* keeps trying to match with the maximum repetitions */
+-  while (i>=0) {
+-    const char *res = match(ms, (s+i), ep+1);
+-    if (res) return res;
+-    i--;  /* else didn't match; reduce 1 repetition to try again */
+-  }
+-  return NULL;
++  const char *stop = scanrepeat(ms, s, p, ep);
++  for (;;) {
++    const char *res = match(ms, stop, ep + 1);
++    if (res || stop == s) return res;
++    stop--;  /* reduce the repetition and retry the continuation */
++  }
+ }
+
+
+@@ -848,6 +880,22 @@
+   GMatchState *gm = (GMatchState *)lua_touserdata(L, lua_upvalueindex(3));
+   const char *src;
+   gm->ms.L = L;
++  /* A complete nonempty delimiter scan needs neither a start-position
++  ** search nor backtracking. The iterator still uses the live subject. */
++  if (MAXCCALLS > 1 && gm->ms.p_end - gm->p == 5 && gm->p[4] == '+' &&
++      isnegatedbyte(gm->p, gm->p + 4)) {
++    const char *end = gm->ms.src_end;
++    int byte = cast_uchar(gm->p[2]);
++    for (src = gm->src; src < end && cast_uchar(*src) == byte; src++)
++      continue;
++    if (src < end) {
++      const char *stop = scanuntilbyte(src + 1, end, byte);
++      gm->src = gm->lastmatch = stop;
++      lua_pushlstring(L, src, ct_diff2sz(stop - src));
++      return 1;
++    }
++    return 0;
++  }
+   for (src = gm->src; src <= gm->ms.src_end; src++) {
+     const char *e;
+     reprepstate(&gm->ms);
