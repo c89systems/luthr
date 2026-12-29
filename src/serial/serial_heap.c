@@ -8,21 +8,33 @@
 #include "lauxlib.h"
 #include "serial_heap.h"
 
-void serialheap_allocator(SerialHeap *heap, lua_Alloc alloc) {
+void serialheap_allocator(global_State *g, SerialHeap *heap, lua_Alloc alloc,
+                          void *data) {
+  heap->allocator = alloc;
+  heap->allocator_data = data;
+  g->frealloc = heap->host_allocations ? serialhost_alloc : alloc;
+  g->ud = heap->host_allocations ? (void *)g : data;
 #if defined(EMERGENCYGCTESTS)
-  UNUSED(alloc);
   heap->enabled = 0;
 #else
-  heap->enabled = SERIAL_HEAP_BYTES != 0 && alloc == luaL_alloc;
+  heap->enabled =
+      SERIAL_HEAP_BYTES != 0 && alloc == luaL_alloc && !heap->host_allocations;
 #endif
 }
 
-void serialheap_init(SerialHeap *heap, lua_Alloc alloc) {
+void serialheap_init(global_State *g, SerialHeap *heap, lua_Alloc alloc,
+                     void *data) {
   memset(heap, 0, sizeof(*heap));
-  serialheap_allocator(heap, alloc);
+#if !defined(EMERGENCYGCTESTS)
+  heap->host_allocations = SERIAL_HOST_PAGES != 0 && alloc != luaL_alloc;
+#endif
+  serialheap_allocator(g, heap, alloc, data);
 }
 
-void serialheap_close(SerialHeap *heap) { free(heap->base); }
+void serialheap_close(SerialHeap *heap) {
+  serialhost_close(heap);
+  free(heap->base);
+}
 
 static unsigned bin_size(unsigned bin) {
   if (bin < 8)

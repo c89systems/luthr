@@ -15,6 +15,15 @@ math(EXPR serial_arena_remainder "${LUTHR_SERIAL_ARENA_KIB} % 4")
 if(NOT serial_arena_remainder EQUAL 0)
   message(FATAL_ERROR "LUTHR_SERIAL_ARENA_KIB must be a multiple of 4")
 endif()
+set(LUTHR_SERIAL_HOST_HEAP_KIB 1536 CACHE STRING "Per-state host-backed slab budget in KiB")
+if(NOT LUTHR_SERIAL_HOST_HEAP_KIB MATCHES "^(0|[1-9][0-9]?[0-9]?[0-9]?)$"
+    OR LUTHR_SERIAL_HOST_HEAP_KIB GREATER 2048)
+  message(FATAL_ERROR "LUTHR_SERIAL_HOST_HEAP_KIB must be between 0 and 2048")
+endif()
+math(EXPR serial_host_remainder "${LUTHR_SERIAL_HOST_HEAP_KIB} % 4")
+if(NOT serial_host_remainder EQUAL 0)
+  message(FATAL_ERROR "LUTHR_SERIAL_HOST_HEAP_KIB must be a multiple of 4")
+endif()
 set(serial_sources ${reference_sources})
 set(serial_units lapi.c lauxlib.c ldo.c lfunc.c lgc.c lmem.c lparser.c lstate.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
@@ -37,11 +46,12 @@ add_custom_command(
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
-  serial_intloop.c serial_heap.c)
+  serial_intloop.c serial_heap.c serial_hostheap.c)
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
   SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES}
-  SERIAL_ARENA_KIB=${LUTHR_SERIAL_ARENA_KIB})
+  SERIAL_ARENA_KIB=${LUTHR_SERIAL_ARENA_KIB}
+  SERIAL_HOST_HEAP_KIB=${LUTHR_SERIAL_HOST_HEAP_KIB})
 target_include_directories(luthr_serial_objects PRIVATE "${reference_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(luthr_serial_objects PUBLIC ${luthr_system_libs})
 add_library(luthr_serial SHARED EXCLUDE_FROM_ALL)

@@ -614,7 +614,7 @@ static int generateloop(Code *code, const Proto *p, int start, int end) {
 
 static int serialcancompile(SerialGlobal *g) {
   /* Embedders with their own allocator retain control of the storage budget. */
-  return g->base.frealloc == luaL_alloc &&
+  return g->heap.allocator == luaL_alloc &&
          g->native_pages < SERIAL_NATIVE_PAGES;
 }
 

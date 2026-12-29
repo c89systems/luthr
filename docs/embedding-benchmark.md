@@ -78,6 +78,24 @@ per state plus its allocation directory. It accepts multiples of 4 up to
 256 KiB. Zero disables the arena. Lua's live-byte count includes occupied
 objects. Process memory measurements include the arena's unused space.
 
+States created with a custom allocator can group small objects and buffers
+in 4 KiB pages obtained through that allocator. Each allocation tag uses
+one active page. An object keeps its address, and each page returns to the
+host when its last block is freed. The state starts provisioning pages when
+its logical heap reaches 32 KiB. If the allocator denies a page or the
+state reaches its page budget, requests use individual host allocations.
+Lua strings use their original allocation path. The state chooses its
+allocation layout at creation. Replacing the host allocator preserves that
+layout and forwards future backing allocations and frees to the new callback.
+
+`LUTHR_SERIAL_HOST_HEAP_KIB` defaults to 1536 KiB per state and accepts
+multiples of 4 up to 2048 KiB. Zero disables host-backed pages. The budget
+covers page storage. Each state also has a page directory with one pointer
+per Lua allocation tag. Individual blocks from the page allocator carry a
+16-byte prefix on this target. Lua reports logical allocation sizes.
+The host allocator accounts for physical pages, metadata, and individual
+blocks.
+
 ```sh
 cmake --build build/release --target check_serial_machine --parallel 1
 EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmark_serial_machine --parallel 1
@@ -85,10 +103,10 @@ EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmar
 
 The check runs the official Lua suite, exercises compiled loops, count
 hooks, the native call boundary and named metatable lookup, and verifies
-allocator accounting through coroutine and table growth, collection and
-allocation failure. The benchmark uses the same C host source for both
-libraries, keeps every case on one CPU and adds varied-key cases for lookup,
-eager and lazy calls. Raw results go under
+allocator accounting through coroutine and table growth, collection,
+allocator replacement, and backing-page refusal. The benchmark uses the
+same C host source for both libraries, keeps every case on one CPU and adds
+varied-key cases for lookup, eager and lazy calls. Raw results go under
 `build/release/benchmarks/serial-machine/`.
 
 The runner reads each shared library once. Within a sample it writes each

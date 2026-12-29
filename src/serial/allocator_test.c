@@ -13,6 +13,7 @@ typedef union BlockHeader {
 typedef struct Accounting {
   size_t live;
   int reject_growth;
+  size_t largest_request;
 } Accounting;
 
 #define check(condition)                                                       \
@@ -37,7 +38,8 @@ static void *allocate(void *context, void *memory, size_t oldsize,
     free(block);
     return NULL;
   }
-  if (account->reject_growth && size > oldsize)
+  if ((account->reject_growth && size > oldsize) ||
+      (account->largest_request != 0 && size > account->largest_request))
     return NULL;
   BlockHeader *grown = realloc(block, sizeof(*block) + size);
   if (!grown)
@@ -49,7 +51,7 @@ static void *allocate(void *context, void *memory, size_t oldsize,
 }
 
 static int newtable(lua_State *L) {
-  lua_createtable(L, 2, 2);
+  lua_createtable(L, 256, 2);
   return 1;
 }
 
@@ -163,6 +165,64 @@ static void check_allocator_switch(void) {
   lua_close(L);
 }
 
+typedef struct SwitchedAllocator {
+  Accounting *account;
+  size_t calls;
+} SwitchedAllocator;
+
+static void *allocate_after_switch(void *context, void *memory, size_t oldsize,
+                                   size_t size) {
+  SwitchedAllocator *switched = context;
+  ++switched->calls;
+  return allocate(switched->account, memory, oldsize, size);
+}
+
+static void check_host_pages(void) {
+  Accounting account = {.largest_request = 2048};
+  lua_State *L = lua_newstate(allocate, &account, 0);
+  check(L != NULL);
+
+  /* The host refuses backing pages while accepting the individual objects. */
+  lua_gc(L, LUA_GCSTOP);
+  for (int i = 0; i < 1024; ++i) {
+    int *value = lua_newuserdatauv(L, 40, 0);
+    *value = i;
+    lua_pop(L, 1);
+  }
+  size_t allocated = account.live;
+  check(allocated > 32 * 1024);
+  lua_gc(L, LUA_GCCOLLECT);
+  check(account.live < allocated);
+
+  account.largest_request = 0;
+  lua_gc(L, LUA_GCSTOP);
+  for (int i = 0; i < 1024; ++i) {
+    lua_newuserdatauv(L, 40, 0);
+    lua_pop(L, 1);
+  }
+  int *retained = lua_newuserdatauv(L, 40, 0);
+  *retained = 42;
+  enum { length = 96 };
+  char *external = allocate(&account, NULL, 0, length + 1);
+  check(external != NULL);
+  memset(external, 'a', length);
+  external[length] = '\0';
+  check(lua_pushexternalstring(L, external, length, allocate, &account) ==
+        external);
+  lua_pop(L, 1);
+  SwitchedAllocator switched = {&account, 0};
+  lua_setallocf(L, allocate_after_switch, &switched);
+  void *context = NULL;
+  check(lua_getallocf(L, &context) == allocate_after_switch &&
+        context == &switched);
+  lua_gc(L, LUA_GCCOLLECT);
+  check(lua_touserdata(L, -1) == retained && *retained == 42);
+  check(switched.calls != 0);
+  lua_pop(L, 1);
+  lua_close(L);
+  check(account.live == 0);
+}
+
 typedef struct CountTrace {
   unsigned events;
   unsigned lines;
@@ -235,7 +295,8 @@ static void check_integer_hooks(lua_State *L) {
 int main(void) {
   check_named_metatable();
   check_allocator_switch();
-  Accounting account = {0, 0};
+  check_host_pages();
+  Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);
   int closed = 0;
