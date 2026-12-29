@@ -2143,6 +2143,13 @@ reverses the direction. Counts of magnitude 64 or greater produce zero.
 An operand that fails an integer guard resumes at the original operation
 so the VM can apply conversions or invoke a metamethod.
 
+On x86-64, a compiled numeric `for` loop can compute the remainder for
+a positive constant divisor up to 65535 with two integer multiplications.
+The compiler rounds the reciprocal up at 64 bits of precision. An unsigned
+comparison checks that the dividend is below this scaled reciprocal.
+Negative and larger dividends use signed division with Lua's floor
+correction. Powers of two still use a mask for every integer dividend.
+
 On x86-64, AArch64 and ARMhf, a compiled loop can initialize a compact
 record in one step wherever it reaches the constructor. The field stores
 must be consecutive and use constants or registers below the destination.

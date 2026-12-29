@@ -264,6 +264,43 @@ static void run(lua_State *L, lua_Integer n) {
   lua_pop(L, 1);
 }
 
+static void check_constant_remainders(lua_State *L) {
+  const unsigned divisors[] = {3, 7, 10, 257, 32768, 65535, 65537};
+  for (size_t j = 0; j < sizeof(divisors) / sizeof(divisors[0]); ++j) {
+    unsigned d = divisors[j];
+    lua_Integer limit = (lua_Integer)(UINT64_MAX / d + 1);
+    lua_Integer multiple = (limit - 1) / d * d;
+    const lua_Integer inputs[] = {
+        LUA_MININTEGER, -(lua_Integer)d, -1,       0,         d - 1, d,
+        d + 1,          multiple - 1,    multiple, limit - 1, limit, limit + 1,
+        LUA_MAXINTEGER};
+    char source[128];
+    snprintf(
+        source, sizeof(source),
+        "return function(x) local r for i=1,257 do r=x%%%u end return r end",
+        d);
+    require(luaL_dostring(L, source) == LUA_OK);
+    /* Reuse the same loop across both sides of the reciprocal bound. */
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+      lua_Integer expected = inputs[i] % d;
+      if (expected < 0)
+        expected += d;
+      lua_pushvalue(L, -1);
+      lua_pushinteger(L, inputs[i]);
+      require(lua_pcall(L, 1, 1, 0) == LUA_OK);
+      require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == expected);
+      lua_pop(L, 1);
+    }
+    const LClosure *closure = lua_topointer(L, -1);
+    require(closure && closure->p->sizeloops == 1);
+    const LuaLoopSite *site = closure->p->loops;
+    require(deny_execute ? site->entry == LUA_LOOP_UNAVAILABLE
+                         : site->entry > LUA_LOOP_UNAVAILABLE);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+}
+
 static void check_integer_trace(lua_State *L) {
   /* The count hook forces ordinary dispatch in the reference run. Exercise
    * both an early exit before the first back edge and repeated poll exits. */
@@ -3613,6 +3650,7 @@ int main(int argc, char **argv) {
   } else {
     require(deny_execute || strcmp(argv[1], "serial") == 0);
     check_serial(L);
+    check_constant_remainders(L);
     check_integer_trace(L);
     check_closure_loop(L);
     check_capture_polls(L);

@@ -291,11 +291,37 @@ static void divide (Emitter *e, OpCode op, unsigned a, unsigned b,
     emit(e, 0x48, 0x21, 0xd0);  /* and rax, rdx */
   }
   else {
-    immediate(e, 1, divisor);  /* rcx */
+    unsigned char *done = NULL;
+    /* Small divisors cover at least 48 dividend bits. Keep one path
+    ** for larger divisors where the guard can alternate frequently. */
+    if (op == OP_MODK && divisor <= UINT16_MAX) {
+      /* With M = ceil(2^64/d), 0 <= x < M implies x*d < 2^64.
+      ** The fractional part of x*M/2^64 lies in [r/d, (r+1)/d),
+      ** where r = x mod d. Multiply the low word by d and take
+      ** the high word to recover r. Negative x fails the unsigned guard. */
+      unsigned char *wide;
+      immediate(e, 2, UINT64_MAX / divisor + 1);
+      emit(e, 0xb9);  /* mov ecx, d */
+      word(e, cast_uint(divisor));
+      emit(e, 0x48, 0x39, 0xd0);  /* cmp rax, rdx */
+      wide = branch(e, ABOVE_EQUAL);
+      emit(e, 0x48, 0x0f, 0xaf, 0xc2);  /* imul rax, rdx */
+      emit(e, 0x48, 0xf7, 0xe1, 0x48, 0x89, 0xd0);  /* mul rcx; mov rax, rdx */
+      done = branch(e, 0);
+      linkbranch(e, wide, e->next);
+    }
+    else immediate(e, 1, divisor);  /* rcx */
     emit(e, 0x48, 0x99, 0x48, 0xf7, 0xf9);  /* cqo; idiv rcx */
     if (op == OP_IDIVK) {
       /* Lua rounds toward minus infinity for a positive divisor. */
       emit(e, 0x48, 0xc1, 0xea, 63, 0x48, 0x29, 0xd0);  /* shr rdx; sub */
+    }
+    else if (done != NULL) {
+      /* Both signs reach the fallback. Avoid branching again on the sign. */
+      emit(e, 0x48, 0x8d, 0x04, 0x0a);  /* lea rax, [rdx + rcx] */
+      emit(e, 0x48, 0x85, 0xd2);  /* test rdx, rdx */
+      emit(e, 0x48, 0x0f, 0x49, 0xc2);  /* cmovns rax, rdx */
+      linkbranch(e, done, e->next);
     }
     else {
       unsigned char *positive;
