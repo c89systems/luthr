@@ -70,7 +70,50 @@ static int return_with_close(lua_State *L) {
   return 1;
 }
 
+static void *forward_malloc(void *context, void *memory, size_t oldsize,
+                            size_t size) {
+  unsigned *allocations = context;
+  if (size != 0 && memory == NULL)
+    ++*allocations;
+  return luaL_alloc(NULL, memory, oldsize, size);
+}
+
+static void check_allocator_switch(void) {
+  lua_State *L = luaL_newstate();
+  check(L != NULL);
+  lua_gc(L, LUA_GCGEN);
+  lua_newtable(L);
+  enum { objects = 8192 };
+  int *first = NULL;
+  for (int i = 1; i <= objects; ++i) {
+    int *value = lua_newuserdatauv(L, 32, 0);
+    *value = i;
+    if (i == 1)
+      first = value;
+    lua_rawseti(L, -2, i);
+  }
+  lua_State *child = lua_newthread(L);
+  unsigned allocations = 0;
+  lua_setallocf(L, forward_malloc, &allocations);
+  lua_gc(L, LUA_GCCOLLECT);
+  check(lua_tothread(L, -1) == child);
+  lua_pop(L, 1);
+  check(lua_rawgeti(L, -1, 1) == LUA_TUSERDATA);
+  check(lua_touserdata(L, -1) == first && *first == 1);
+  lua_pop(L, 1);
+  check(lua_rawgeti(L, -1, objects) == LUA_TUSERDATA);
+  check(*(int *)lua_touserdata(L, -1) == objects);
+  lua_pop(L, 1);
+  unsigned before = allocations;
+  lua_newuserdatauv(L, 32, 0);
+  check(allocations > before);
+  lua_pop(L, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_close(L);
+}
+
 int main(void) {
+  check_allocator_switch();
   Accounting account = {0, 0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);

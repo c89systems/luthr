@@ -2,6 +2,7 @@
 #ifndef serial_stack_h
 #define serial_stack_h
 #include "lstate.h"
+#include "serial_heap.h"
 
 enum { SERIAL_INLINE_FRAMES = 2, SERIAL_INLINE_STACK = 32 };
 
@@ -14,6 +15,7 @@ typedef struct SerialThread {
 typedef struct SerialGlobal {
   global_State base;
   unsigned native_pages;
+  SerialHeap heap;
 } SerialGlobal;
 
 l_sinline SerialThread *serialthread(lua_State *L) {

@@ -36,14 +36,28 @@ following the guarded execution used by the
 arguments and captures. Callback writes are staged within the call and
 committed with the normal GC barriers after its guards pass. Hooks and
 aliased captures use the interpreter for these callbacks. The compiled
-function owns one read-execute page until collection. `LUTHR_SERIAL_NATIVE_PAGES` sets the
-per-state limit at configure time. It defaults to 32 pages, accepts up to
-256, and accepts zero to disable machine-code generation. A prototype uses
-the interpreter when it loads with a custom allocator, after the state
-reaches its limit, or when executable mappings are unavailable.
+function owns one read-execute page until collection.
+`LUTHR_SERIAL_NATIVE_PAGES` sets the per-state limit at configure time. It
+defaults to 32 pages, accepts up to 256, and accepts zero to disable
+machine-code generation. A prototype uses the interpreter when it loads
+with a custom allocator, after the state reaches its limit, or when
+executable mappings are unavailable.
 
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
+
+States using `luaL_alloc` can allocate small tables, userdata and coroutine
+objects from a bounded arena. The arena uses size classes, as in the
+[parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot
+becomes available to its size class after collection. Live objects keep
+their addresses, and allocations outside the arena use the normal Lua
+allocator. The arena reserves storage on demand and belongs to the state,
+including all its coroutines. Switching to a custom allocator routes new
+allocations through it. The state releases its arena at close.
+`LUTHR_SERIAL_ARENA_KIB` defaults to 128 KiB
+per state plus its allocation directory. It accepts multiples of 4 up to
+256 KiB. Zero disables the arena. Lua's live-byte count includes occupied
+objects. Process memory measurements include the arena's unused space.
 
 ```sh
 cmake --build build/release --target check_serial_machine --parallel 1
