@@ -21,6 +21,26 @@ Keep the toolchain, configuration and compiler options the same. All Luthr
 revisions use the same host binary. Upstream Lua uses its own host.
 See the [build guide](building.md) for prerequisites.
 
+### Standalone serial executor
+
+On native x86-64 GNU/Linux, the experimental standalone executor uses
+the pinned Lua sources and a serial runtime overlay. Its library has its
+own Lua C ABI entry points and builds without the Luthr scheduler. Each
+call works on live inputs. Eligible straight-line functions are classified
+at load time and use the ordinary interpreter if hooks, metamethods or
+other runtime conditions require it.
+
+```sh
+cmake --build build/release --target check_serial_machine --parallel 1
+EMBED_SAMPLES=7 EMBED_CALLS=120000 cmake --build build/release --target benchmark_serial_machine --parallel 1
+```
+
+The check runs the official Lua suite and exercises custom allocator
+accounting through coroutine and table growth, collection and allocation
+failure. The benchmark uses the same C host source for both libraries,
+keeps every case on one CPU and adds varied-key cases for lookup, eager and
+lazy calls. Raw results go under `build/release/benchmarks/serial-machine/`.
+
 The runner reads each shared library once. Within a sample it writes each
 image in turn to the same temporary file, verifies its SHA-256 digest and
 starts the host. The host checks that `lua_resume` came from that file.

@@ -1,0 +1,119 @@
+#include <lauxlib.h>
+#include <lua.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef union BlockHeader {
+  size_t size;
+  long double alignment;
+  void *pointer_alignment;
+} BlockHeader;
+
+typedef struct Accounting {
+  size_t live;
+  int reject_growth;
+} Accounting;
+
+#define check(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "serial allocator:%d: %s\n", __LINE__, #condition);      \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
+
+static void *allocate(void *context, void *memory, size_t oldsize,
+                      size_t size) {
+  Accounting *account = context;
+  BlockHeader *block = memory ? (BlockHeader *)memory - 1 : NULL;
+  if (block)
+    check(block->size == oldsize);
+  else
+    oldsize = 0;
+  if (!size) {
+    check(account->live >= oldsize);
+    account->live -= oldsize;
+    free(block);
+    return NULL;
+  }
+  if (account->reject_growth && size > oldsize)
+    return NULL;
+  BlockHeader *grown = realloc(block, sizeof(*block) + size);
+  if (!grown)
+    return NULL;
+  check(account->live >= oldsize);
+  account->live = account->live - oldsize + size;
+  grown->size = size;
+  return grown + 1;
+}
+
+static int newtable(lua_State *L) {
+  lua_createtable(L, 2, 2);
+  return 1;
+}
+
+int main(void) {
+  Accounting account = {0, 0};
+  lua_State *L = lua_newstate(allocate, &account, 0);
+  check(L != NULL);
+  check(luaL_loadstring(L, "local function sum(n) if n==0 then return 0 end "
+                           "return n+sum(n-1) end "
+                           "return sum(96)") == LUA_OK);
+  int body = luaL_ref(L, LUA_REGISTRYINDEX);
+  for (int generation = 0; generation < 2; ++generation) {
+    lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    lua_createtable(L, 1, 8);
+    /* Fill colliding entries, then force the inline hash to grow. */
+    for (int key = 1; key <= 9; ++key) {
+      lua_pushinteger(L, key);
+      lua_rawseti(L, -2, -7 * key);
+    }
+    for (int key = 1; key <= 9; ++key) {
+      check(lua_rawgeti(L, -1, -7 * key) == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == key);
+      lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    for (int i = 0; i < 32; ++i) {
+      lua_State *co = lua_newthread(L);
+      check(lua_checkstack(co, 2048));
+      check(lua_rawgeti(co, LUA_REGISTRYINDEX, body) == LUA_TFUNCTION);
+      int results;
+      check(lua_resume(co, L, 0, &results) == LUA_OK && results == 1);
+      check(lua_tointeger(co, -1) == 4656);
+      check(lua_closethread(co, L) == LUA_OK);
+      lua_pop(L, 1);
+
+      lua_createtable(L, 1, 1);
+      lua_pushinteger(L, i);
+      lua_rawseti(L, -2, 1);
+      for (int key = 2; key <= 128; ++key) {
+        lua_pushinteger(L, key);
+        lua_rawseti(L, -2, key);
+        lua_pushfstring(L, "key%d", key);
+        lua_pushinteger(L, -key);
+        lua_rawset(L, -3);
+      }
+      check(lua_rawlen(L, -1) == 128);
+      check(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == i);
+      lua_pop(L, 1);
+      lua_pushliteral(L, "key128");
+      check(lua_rawget(L, -2) == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == -128);
+      lua_pop(L, 2);
+      lua_gc(L, LUA_GCCOLLECT);
+    }
+  }
+
+  lua_pushcfunction(L, newtable);
+  account.reject_growth = 1;
+  check(lua_pcall(L, 0, 1, 0) == LUA_ERRMEM);
+  account.reject_growth = 0;
+  lua_pop(L, 1);
+  lua_pushcfunction(L, newtable);
+  check(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_istable(L, -1));
+  lua_close(L);
+  check(account.live == 0);
+  return 0;
+}

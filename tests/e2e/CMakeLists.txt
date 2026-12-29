@@ -574,6 +574,11 @@ foreach(runtime IN ITEMS upstream luthr)
   set_tests_properties(lua_official_${runtime} PROPERTIES LABELS "runtime;compatibility" TIMEOUT 900)
 endforeach()
 
+if(NOT CMAKE_CROSSCOMPILING_EMULATOR AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
+    AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64" AND LUTHR_TARGET STREQUAL "x86_64-linux-gnu")
+  add_subdirectory("${PROJECT_SOURCE_DIR}/src/serial" "${PROJECT_BINARY_DIR}/serial")
+endif()
+
 include(LuaApplications.cmake)
 foreach(application IN LISTS lua_applications)
   foreach(runtime IN ITEMS upstream luthr)

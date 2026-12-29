@@ -1,0 +1,77 @@
+# The serial executor builds only the pinned Lua sources and the serial
+# overlay. No Luthr scheduler, parallel runtime objects, or threads library
+# can enter its link.
+set(serial_sources ${reference_sources})
+set(serial_units lapi.c ldo.c lfunc.c lparser.c lstate.c ltable.c lundump.c lvm.c)
+set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
+set(serial_generated "${CMAKE_CURRENT_BINARY_DIR}/overlay")
+set(serial_originals)
+set(serial_patched)
+foreach(unit IN LISTS serial_units)
+  list(APPEND serial_originals "${reference_dir}/${unit}")
+  list(APPEND serial_patched "${serial_generated}/${unit}")
+endforeach()
+list(REMOVE_ITEM serial_sources ${serial_originals})
+add_custom_command(
+  OUTPUT ${serial_patched}
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dreference_dir=${reference_dir}" "-Doutput_dir=${serial_generated}"
+    "-Dunits=${serial_units}" "-Doverlay=${serial_overlay}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/ApplyOverlay.cmake"
+  DEPENDS ${serial_originals} "${serial_overlay}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/ApplyOverlay.cmake"
+  VERBATIM)
+add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
+  ${serial_sources} ${serial_patched} serial_read.c)
+set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define})
+target_include_directories(luthr_serial_objects PRIVATE "${reference_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(luthr_serial_objects PUBLIC ${luthr_system_libs})
+add_library(luthr_serial SHARED EXCLUDE_FROM_ALL)
+target_link_libraries(luthr_serial PRIVATE luthr_serial_objects)
+
+add_executable(luthr_serial_cli EXCLUDE_FROM_ALL "${reference_dir}/lua.c"
+  test_tmpname.c
+  "${PROJECT_SOURCE_DIR}/tests/e2e/reference_process_status.c")
+set_target_properties(luthr_serial_cli PROPERTIES C_STANDARD 99)
+target_compile_definitions(luthr_serial_cli PRIVATE ${luthr_os_define})
+target_link_libraries(luthr_serial_cli PRIVATE luthr_serial_objects)
+target_link_options(luthr_serial_cli PRIVATE "${export_dynamic}"
+  "LINKER:--wrap=system" "LINKER:--wrap=mkstemp" "LINKER:--wrap=mkstemp64"
+  "LINKER:--wrap=tmpfile" "LINKER:--wrap=tmpfile64")
+luthr_local_runtime(luthr_serial_cli)
+
+add_executable(embed_serial EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/tests/e2e/embed.c")
+set_target_properties(embed_serial PROPERTIES C_STANDARD 99)
+target_compile_options(embed_serial PRIVATE -Wall -Wextra -Werror)
+target_include_directories(embed_serial PRIVATE "${reference_dir}")
+target_link_libraries(embed_serial PRIVATE luthr_serial Threads::Threads ${CMAKE_DL_LIBS})
+luthr_local_runtime(embed_serial)
+
+add_executable(serial_allocator_test EXCLUDE_FROM_ALL allocator_test.c)
+set_target_properties(serial_allocator_test PROPERTIES C_STANDARD 99)
+target_compile_options(serial_allocator_test PRIVATE -Wall -Wextra -Werror)
+target_include_directories(serial_allocator_test PRIVATE "${reference_dir}")
+target_link_libraries(serial_allocator_test PRIVATE luthr_serial)
+luthr_local_runtime(serial_allocator_test)
+
+add_custom_target(benchmark_serial_machine
+  COMMAND "${CMAKE_COMMAND}" -E env EMBED_SUITE=serial "${Python3_EXECUTABLE}" -I -B
+    "${PROJECT_SOURCE_DIR}/tests/e2e/embed.py" "$<TARGET_FILE_DIR:embed_upstream>"
+    "$<TARGET_FILE:luthr_serial>" "$<TARGET_FILE:upstream_lua_reference>"
+    "${PROJECT_BINARY_DIR}/benchmarks/serial-machine"
+    "${CMAKE_BUILD_TYPE}" "${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}"
+    "$<TARGET_FILE:embed_serial>"
+  DEPENDS embed_upstream embed_serial
+  VERBATIM USES_TERMINAL)
+
+add_custom_target(check_serial_machine
+  COMMAND "$<TARGET_FILE:serial_allocator_test>"
+  COMMAND "${CMAKE_COMMAND}"
+    "-Druntime=$<TARGET_FILE:luthr_serial_cli>" "-Darchive=${suite_archive}"
+    "-Dmodule_dir=${suite_modules}" "-Dtarget=${LUTHR_TARGET}"
+    "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/official"
+    -P "${PROJECT_SOURCE_DIR}/tests/e2e/OfficialLua.cmake"
+  DEPENDS serial_allocator_test luthr_serial_cli lua_suite_lib1 lua_suite_lib11 lua_suite_lib2
+          lua_suite_lib21 lua_suite_lib2-v2
+  VERBATIM USES_TERMINAL)

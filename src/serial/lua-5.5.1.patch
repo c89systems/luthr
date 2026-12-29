@@ -1,0 +1,508 @@
+--- a/lstate.c
++++ b/lstate.c
+@@ -23,6 +23,7 @@
+ #include "llex.h"
+ #include "lmem.h"
+ #include "lstate.h"
++#include "serial_stack.h"
+ #include "lstring.h"
+ #include "ltable.h"
+ #include "ltm.h"
+@@ -96,7 +97,7 @@
+   ci->next = NULL;
+   while ((ci = next) != NULL) {
+     next = ci->next;
+-    luaM_free(L, ci);
++    if (!serialframe(L, ci)) luaM_free(L, ci);
+     L->nci--;
+   }
+ }
+@@ -111,6 +112,8 @@
+   CallInfo *next;
+   if (ci == NULL)
+     return;  /* no extra elements */
++  while (ci->next != NULL && serialframe(L, ci->next))
++    ci = ci->next;
+   while ((next = ci->next) != NULL) {  /* two extra elements? */
+     CallInfo *next2 = next->next;  /* next's next */
+     ci->next = next2;  /* remove next from the list */
+@@ -160,16 +163,29 @@
+ }
+
+
+-static void stack_init (lua_State *L1, lua_State *L) {
++static void stack_init (lua_State *L1, lua_State *L, StkId inline_stack) {
+   int i;
+-  /* initialize stack array */
+-  L1->stack.p = luaM_newvector(L, BASIC_STACK_SIZE + EXTRA_STACK, StackValue);
++  int capacity = inline_stack != NULL ? SERIAL_INLINE_STACK : BASIC_STACK_SIZE;
++  L1->stack.p = inline_stack != NULL ? inline_stack
++    : luaM_newvector(L, BASIC_STACK_SIZE + EXTRA_STACK, StackValue);
+   L1->tbclist.p = L1->stack.p;
+-  for (i = 0; i < BASIC_STACK_SIZE + EXTRA_STACK; i++)
++  for (i = 0; i < capacity + EXTRA_STACK; i++)
+     setnilvalue2s(L1->stack.p + i);  /* erase new stack */
+-  L1->stack_last.p = L1->stack.p + BASIC_STACK_SIZE;
++  L1->stack_last.p = L1->stack.p + capacity;
+   /* initialize first ci */
+   resetCI(L1);
++  if (inline_stack != NULL) {
++    CallInfo *frames = serialthread(L1)->frames;
++    CallInfo *previous = &L1->base_ci;
++    for (i = 0; i < SERIAL_INLINE_FRAMES; ++i) {
++      previous->next = &frames[i];
++      frames[i].previous = previous;
++      frames[i].u.l.trap = 0;
++      previous = &frames[i];
++    }
++    previous->next = NULL;
++    L1->nci = SERIAL_INLINE_FRAMES;
++  }
+   L1->top.p = L1->stack.p + 1;  /* +1 for 'function' entry */
+ }
+
+@@ -181,7 +197,8 @@
+   freeCI(L);
+   lua_assert(L->nci == 0);
+   /* free stack */
+-  luaM_freearray(L, L->stack.p, cast_sizet(stacksize(L) + EXTRA_STACK));
++  if (L->stack.p != serialstack(L))
++    luaM_freearray(L, L->stack.p, cast_sizet(stacksize(L) + EXTRA_STACK));
+ }
+
+
+@@ -212,7 +229,7 @@
+ static void f_luaopen (lua_State *L, void *ud) {
+   global_State *g = G(L);
+   UNUSED(ud);
+-  stack_init(L, L);  /* init stack */
++  stack_init(L, L, NULL);  /* init stack */
+   init_registry(L, g);
+   luaS_init(L);
+   luaT_init(L);
+@@ -249,9 +266,12 @@
+
+
+ lu_mem luaE_threadsize (lua_State *L) {
+-  lu_mem sz = cast(lu_mem, sizeof(LX))
+-            + cast_uint(L->nci) * sizeof(CallInfo);
+-  if (L->stack.p != NULL)
++  int child = L != mainthread(G(L));
++  unsigned nci = cast_uint(L->nci);
++  lu_mem sz = child ? sizeof(SerialThread) : sizeof(LX);
++  if (child && L->stack.p != NULL) nci -= SERIAL_INLINE_FRAMES;
++  sz += nci * sizeof(CallInfo);
++  if (L->stack.p != NULL && L->stack.p != serialstack(L))
+     sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
+   return sz;
+ }
+@@ -282,7 +302,7 @@
+   lua_lock(L);
+   luaC_checkGC(L);
+   /* create new thread */
+-  o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(LX), offsetof(LX, l));
++  o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(SerialThread), offsetof(LX, l));
+   L1 = gco2th(o);
+   /* anchor it on L stack */
+   setthvalue2s(L, L->top.p, L1);
+@@ -296,14 +316,14 @@
+   memcpy(lua_getextraspace(L1), lua_getextraspace(mainthread(g)),
+          LUA_EXTRASPACE);
+   luai_userstatethread(L, L1);
+-  stack_init(L1, L);  /* init stack */
++  stack_init(L1, L, serialstack(L1));
+   lua_unlock(L);
+   return L1;
+ }
+
+
+ void luaE_freethread (lua_State *L, lua_State *L1) {
+-  LX *l = fromstate(L1);
++  SerialThread *l = serialthread(L1);
+   luaF_closeupval(L1, L1->stack.p);  /* close all upvalues */
+   lua_assert(L1->openupval == NULL);
+   luai_userstatefree(L, L1);
+--- a/ldo.c
++++ b/ldo.c
+@@ -26,6 +26,8 @@
+ #include "lopcodes.h"
+ #include "lparser.h"
+ #include "lstate.h"
++#include "serial_stack.h"
++#include "serial_read.h"
+ #include "lstring.h"
+ #include "ltable.h"
+ #include "ltm.h"
+@@ -333,11 +335,28 @@
+   StkId newstack;
+   StkId oldstack = L->stack.p;
+   lu_byte oldgcstop = G(L)->gcstopem;
++  StkId inline_stack = serialstack(L);
+   lua_assert(newsize <= MAXSTACK || newsize == ERRORSTACKSIZE);
++  if (inline_stack != NULL && newsize <= SERIAL_INLINE_STACK) {
++    if (oldstack == inline_stack) return 1;
++    newsize = SERIAL_INLINE_STACK;
++  }
+   relstack(L);  /* change pointers to offsets */
+   G(L)->gcstopem = 1;  /* stop emergency collection */
+-  newstack = luaM_reallocvector(L, oldstack, oldsize + EXTRA_STACK,
+-                                   newsize + EXTRA_STACK, StackValue);
++  if (oldstack == inline_stack) {
++    newstack = luaM_reallocvector(L, NULL, 0, newsize + EXTRA_STACK, StackValue);
++    if (newstack != NULL)
++      memcpy(newstack, oldstack, (cast_sizet(oldsize) + EXTRA_STACK) * sizeof(StackValue));
++  }
++  else if (inline_stack != NULL && newsize == SERIAL_INLINE_STACK) {
++    int copy = oldsize < newsize ? oldsize : newsize;
++    newstack = inline_stack;
++    memcpy(newstack, oldstack, (cast_sizet(copy) + EXTRA_STACK) * sizeof(StackValue));
++    luaM_freearray(L, oldstack, cast_sizet(oldsize) + EXTRA_STACK);
++  }
++  else
++    newstack = luaM_reallocvector(L, oldstack, oldsize + EXTRA_STACK,
++                                 newsize + EXTRA_STACK, StackValue);
+   G(L)->gcstopem = oldgcstop;  /* restore emergency collection */
+   if (l_unlikely(newstack == NULL)) {  /* reallocation failed? */
+     correctstack(L, oldstack);  /* change offsets back to pointers */
+@@ -423,6 +442,8 @@
+      size is larger than maximum "reasonable" size, shrink it */
+   if (inuse <= MAXSTACK && stacksize(L) > max) {
+     int nsize = (inuse > MAXSTACK / 2) ? MAXSTACK : inuse * 2;
++    if (inuse <= SERIAL_INLINE_STACK && serialstack(L) != NULL)
++      nsize = SERIAL_INLINE_STACK;
+     luaD_reallocstack(L, nsize, 0);  /* ok if that fails */
+   }
+   else  /* don't change stack */
+@@ -983,7 +1004,9 @@
+   L->nCcalls++;
+   luai_userstateresume(L, nargs);
+   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
+-  status = luaD_rawrunprotected(L, resume, &nargs);
++  if (L->status == LUA_OK && serialread(L, L->top.p - nargs - 1, nargs, LUA_MULTRET))
++    status = LUA_OK;
++  else status = luaD_rawrunprotected(L, resume, &nargs);
+    /* continue running after recoverable errors */
+   status = precover(L, status);
+   if (l_likely(!errorstatus(status)))
+--- a/lapi.c
++++ b/lapi.c
+@@ -24,8 +24,10 @@
+ #include "lmem.h"
+ #include "lobject.h"
+ #include "lstate.h"
++#include "serial_read.h"
+ #include "lstring.h"
+ #include "ltable.h"
++#include "serial_table.h"
+ #include "ltm.h"
+ #include "lundump.h"
+ #include "lvm.h"
+@@ -792,11 +794,19 @@
+ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
+   Table *t;
+   lua_lock(L);
+-  t = luaH_new(L);
+-  sethvalue2s(L, L->top.p, t);
+-  api_incr_top(L);
+-  if (narray > 0 || nrec > 0)
++  int sized = narray > 0 || nrec > 0;
++  t = serialnewtable(L, sized ? cast_uint(narray) : 0,
++                     sized ? cast_uint(nrec) : 0);
++  if (t != NULL) {
++    sethvalue2s(L, L->top.p, t);
++    api_incr_top(L);
++  }
++  else {
++    t = luaH_new(L);
++    sethvalue2s(L, L->top.p, t);
++    api_incr_top(L);
+     luaH_resize(L, t, cast_uint(narray), cast_uint(nrec));
++  }
+   luaC_checkGC(L);
+   lua_unlock(L);
+ }
+@@ -1092,6 +1102,12 @@
+     func = savestack(L, o);
+   }
+   c.func = L->top.p - (nargs+1);  /* function to be called */
++  if (k == NULL && errfunc == 0 && !isLua(L->ci) &&
++      serialread(L, c.func, nargs, nresults)) {
++    adjustresults(L, nresults);
++    lua_unlock(L);
++    return LUA_OK;
++  }
+   if (k == NULL || !yieldable(L)) {  /* no continuation or no yieldable? */
+     c.nresults = nresults;  /* do a 'conventional' protected call */
+     status = luaD_pcall(L, f_call, &c, savestack(L, c.func), func);
+--- a/lfunc.c
++++ b/lfunc.c
+@@ -21,6 +21,7 @@
+ #include "lmem.h"
+ #include "lobject.h"
+ #include "lstate.h"
++#include "serial_read.h"
+
+
+
+@@ -241,8 +242,9 @@
+
+
+ Proto *luaF_newproto (lua_State *L) {
+-  GCObject *o = luaC_newobj(L, LUA_VPROTO, sizeof(Proto));
++  GCObject *o = luaC_newobj(L, LUA_VPROTO, sizeof(SerialProto));
+   Proto *f = gco2p(o);
++  cast(SerialProto *, f)->read_length = -1;
+   f->k = NULL;
+   f->sizek = 0;
+   f->p = NULL;
+@@ -268,7 +270,7 @@
+
+
+ lu_mem luaF_protosize (Proto *p) {
+-  lu_mem sz = cast(lu_mem, sizeof(Proto))
++  lu_mem sz = cast(lu_mem, sizeof(SerialProto))
+             + cast_uint(p->sizep) * sizeof(Proto*)
+             + cast_uint(p->sizek) * sizeof(TValue)
+             + cast_uint(p->sizelocvars) * sizeof(LocVar)
+@@ -292,7 +294,7 @@
+   luaM_freearray(L, f->k, cast_sizet(f->sizek));
+   luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
+   luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
+-  luaM_free(L, f);
++  luaM_free(L, cast(SerialProto *, f));
+ }
+
+
+--- a/lvm.c
++++ b/lvm.c
+@@ -26,8 +26,10 @@
+ #include "lobject.h"
+ #include "lopcodes.h"
+ #include "lstate.h"
++#include "serial_read.h"
+ #include "lstring.h"
+ #include "ltable.h"
++#include "serial_table.h"
+ #include "ltm.h"
+ #include "lvm.h"
+
+@@ -1216,6 +1218,14 @@
+   cl = ci_func(ci);
+   k = cl->p->k;
+   pc = ci->u.l.savedpc;
++  if (pc == cl->p->code && !(ci->callstatus & (CIST_TBC | CIST_HOOKYIELD)) &&
++      serialread(L, ci->func.p, cl->p->numparams, get_nresults(ci->callstatus))) {
++    L->ci = ci->previous;
++    trap = L->hookmask;
++    if (trap && isLua(L->ci))
++      L->oldpc = pcRel(L->ci->u.l.savedpc, ci_func(L->ci)->p);
++    goto ret;
++  }
+   if (l_unlikely(trap))
+     trap = luaG_tracecall(L);
+   base = ci->func.p + 1;
+@@ -1424,10 +1434,13 @@
+         }
+         pc++;  /* skip extra argument */
+         L->top.p = ra + 1;  /* correct top in case of emergency GC */
+-        t = luaH_new(L);  /* memory allocation */
+-        sethvalue2s(L, ra, t);
+-        if (b != 0 || c != 0)
+-          luaH_resize(L, t, c, b);  /* idem */
++        t = serialnewtable(L, c, b);
++        if (t != NULL) { sethvalue2s(L, ra, t); }
++        else {
++          t = luaH_new(L);
++          sethvalue2s(L, ra, t);
++          luaH_resize(L, t, c, b);
++        }
+         checkGC(L, ra + 1);
+         vmbreak;
+       }
+--- a/ltable.c
++++ b/ltable.c
+@@ -37,6 +37,7 @@
+ #include "lstate.h"
+ #include "lstring.h"
+ #include "ltable.h"
++#include "serial_table.h"
+ #include "lvm.h"
+
+
+@@ -549,6 +550,41 @@
+ }
+
+
++/* The original inline extents stay in the object when a resize moves
++** either part. They are charged until the table itself is freed. */
++typedef struct SerialTable {
++  Table table;
++  unsigned inline_array;
++  unsigned inline_nodes;
++} SerialTable;
++
++l_sinline size_t serialnodeoffset (SerialTable *layout) {
++  size_t end = sizeof(SerialTable) + concretesize(layout->inline_array);
++  if (layout->inline_nodes >= twoto(LIMFORLAST)) end += sizeof(Limbox);
++  size_t align = _Alignof(Node);
++  return (end + align - 1) & ~(align - 1);
++}
++
++l_sinline Node *serialnodes (Table *table) {
++  SerialTable *layout = cast(SerialTable *, table);
++  return layout->inline_nodes == 0 ? NULL :
++    cast(Node *, cast_charp(layout) + serialnodeoffset(layout));
++}
++
++l_sinline Value *serialarray (Table *table) {
++  SerialTable *layout = cast(SerialTable *, table);
++  return layout->inline_array == 0 ? NULL :
++    cast(Value *, (layout + 1)) + layout->inline_array;
++}
++
++l_sinline size_t serialtablesize (SerialTable *layout) {
++  if (layout->inline_nodes != 0)
++    return serialnodeoffset(layout) +
++           layout->inline_nodes * sizeof(Node);
++  return sizeof(*layout) + concretesize(layout->inline_array);
++}
++
++
+ /*
+ ** Resize the array part of a table. If new size is equal to the old,
+ ** do nothing. Else, if new size is zero, free the old array. (It must
+@@ -567,7 +603,7 @@
+     return t->array;  /* nothing to be done */
+   else if (newasize == 0) {  /* erasing array? */
+     Value *op = t->array - oldasize;  /* original array's real address */
+-    luaM_freemem(L, op, concretesize(oldasize));  /* free it */
++    if (t->array != serialarray(t)) luaM_freemem(L, op, concretesize(oldasize));
+     return NULL;
+   }
+   else {
+@@ -585,7 +621,7 @@
+       size_t tomoveb = (oldasize < newasize) ? oldasizeb : newasizeb;
+       lua_assert(tomoveb > 0);
+       memcpy(np - tomove, op - tomove, tomoveb);
+-      luaM_freemem(L, op - oldasize, oldasizeb);  /* free old block */
++      if (op != serialarray(t)) luaM_freemem(L, op - oldasize, oldasizeb);
+     }
+     return np;
+   }
+@@ -743,7 +779,7 @@
+   clearNewSlice(t, oldasize, newasize);
+   /* re-insert elements from old hash part into new parts */
+   reinserthash(L, &newt, t);  /* 'newt' now has the old hash */
+-  freehash(L, &newt);  /* free old hash part */
++  if (newt.node != serialnodes(t)) freehash(L, &newt);
+ }
+
+
+@@ -795,22 +831,52 @@
+ */
+
+
++Table *serialnewtable (lua_State *L, unsigned asize, unsigned hsize) {
++  /* Bound the retained original extents of tables that later grow. */
++  enum { SERIAL_INLINE_LIMIT = 8 };
++  SerialTable shape;
++  if (asize > SERIAL_INLINE_LIMIT || hsize > SERIAL_INLINE_LIMIT)
++    return NULL;
++  unsigned lsize = hsize == 0 ? 0 : luaO_ceillog2(hsize);
++  unsigned nodes = hsize == 0 ? 0 : twoto(lsize);
++  shape.inline_array = asize;
++  shape.inline_nodes = nodes;
++  Table *t = gco2t(luaC_newobj(L, LUA_VTABLE, serialtablesize(&shape)));
++  SerialTable *layout = cast(SerialTable *, t);
++  layout->inline_array = asize;
++  layout->inline_nodes = nodes;
++  t->metatable = NULL;
++  t->flags = maskflags;
++  t->array = serialarray(t);
++  t->asize = asize;
++  if (asize != 0) {
++    *lenhint(t) = asize / 2u;
++    clearNewSlice(t, 0, asize);
++  }
++  if (nodes != 0) {
++    t->node = serialnodes(t);
++    t->lsizenode = cast_byte(lsize);
++    if (haslastfree(t)) getlastfree(t) = gnode(t, nodes);
++    for (unsigned i = 0; i < nodes; ++i) {
++      Node *node = gnode(t, i);
++      gnext(node) = 0;
++      setnilkey(node);
++      setempty(gval(node));
++    }
++  }
++  else setnodevector(L, t, 0);
++  return t;
++}
++
+ Table *luaH_new (lua_State *L) {
+-  GCObject *o = luaC_newobj(L, LUA_VTABLE, sizeof(Table));
+-  Table *t = gco2t(o);
+-  t->metatable = NULL;
+-  t->flags = maskflags;  /* table has no metamethod fields */
+-  t->array = NULL;
+-  t->asize = 0;
+-  setnodevector(L, t, 0);
+-  return t;
++  return serialnewtable(L, 0, 0);
+ }
+
+
+ lu_mem luaH_size (Table *t) {
+-  lu_mem sz = cast(lu_mem, sizeof(Table)) + concretesize(t->asize);
+-  if (!isdummy(t))
+-    sz += sizehash(t);
++  lu_mem sz = cast(lu_mem, serialtablesize(cast(SerialTable *, t)));
++  if (t->array != serialarray(t)) sz += concretesize(t->asize);
++  if (!isdummy(t) && t->node != serialnodes(t)) sz += sizehash(t);
+   return sz;
+ }
+
+@@ -819,9 +885,9 @@
+ ** Frees a table.
+ */
+ void luaH_free (lua_State *L, Table *t) {
+-  freehash(L, t);
++  if (t->node != serialnodes(t)) freehash(L, t);
+   resizearray(L, t, t->asize, 0);
+-  luaM_free(L, t);
++  luaM_freemem(L, t, serialtablesize(cast(SerialTable *, t)));
+ }
+
+
+--- a/lparser.c
++++ b/lparser.c
+@@ -27,6 +27,7 @@
+ #include "lstate.h"
+ #include "lstring.h"
+ #include "ltable.h"
++#include "serial_read.h"
+
+
+
+@@ -843,6 +844,7 @@
+   luaM_shrinkvector(L, f->p, f->sizep, fs->np, Proto *);
+   luaM_shrinkvector(L, f->locvars, f->sizelocvars, fs->ndebugvars, LocVar);
+   luaM_shrinkvector(L, f->upvalues, f->sizeupvalues, fs->nups, Upvaldesc);
++  serialreadprepare(f);
+   /* remove kcache table from scanner table ("weigh" its anchor) */
+   sethvalue(L, &temp, fs->kcache);  /* key to be set to nil */
+   luaH_set(L, ls->h, &temp, &G(L)->nilvalue);
+--- a/lundump.c
++++ b/lundump.c
+@@ -24,6 +24,7 @@
+ #include "ltable.h"
+ #include "lundump.h"
+ #include "lzio.h"
++#include "serial_read.h"
+
+
+ #if !defined(luai_verifycode)
+@@ -340,2 +341,3 @@
+   loadDebug(S, f);
++  serialreadprepare(f);
+ }
