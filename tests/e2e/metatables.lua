@@ -159,7 +159,7 @@ end
 do
   local weak=setmetatable({}, {__mode='v'})
   local finalized=0
-  local function populate(kind)
+  local function populate(kind,slot)
     local common,roots={},{}
     local child=setmetatable({kind=kind},{
       __gc=function() finalized=finalized+1 end,
@@ -168,26 +168,32 @@ do
       roots[i]=common
       roots[-i]='item'..(i%3)
     end
-    if kind==1 then roots[56]=child
+    if kind==1 then roots[slot]=child
     elseif kind==2 then roots[-57]=child
     else roots[child]=common end
     weak[1]=child
     return roots
   end
-  for kind=1,3 do
-    local roots=populate(kind)
+  local function exercise(kind,slot)
+    local before=finalized
+    local roots=populate(kind,slot)
     for pass=1,5 do
       collectgarbage('collect')
-      assert(finalized==kind-1 and weak[1].kind==kind)
+      assert(finalized==before and weak[1].kind==kind)
     end
-    if kind==1 then roots[56]=roots[1]
+    if kind==1 then roots[slot]=roots[1]
     elseif kind==2 then roots[-57]=nil
     else roots[weak[1]]=nil end
     collectgarbage('collect')
     collectgarbage('collect')
-    assert(finalized==kind and weak[1]==nil)
+    assert(finalized==before+1 and weak[1]==nil)
     assert(roots[1]==roots[97] and roots[-97]=='item1')
   end
+  -- Move the only strong reference through a full group and the final slot.
+  for slot=49,56 do exercise(1,slot) end
+  exercise(1,97)
+  exercise(2)
+  exercise(3)
 end
 
 -- Misses insert keys through the allocating path; hits copy whole values.
