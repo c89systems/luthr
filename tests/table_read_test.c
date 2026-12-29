@@ -1,3 +1,5 @@
+#include "private/require.h"
+
 #include <laccess.h>
 #include <lauxlib.h>
 #include <ldo.h>
@@ -18,14 +20,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static __thread unsigned measuring, reading;
 static __thread pthread_mutex_t *unexpected_mutex;
@@ -2054,7 +2048,13 @@ struct iteration_probe {
 static void *iterate_table(void *argument) {
   struct iteration_probe *test = argument;
   rendezvous(&test->ready);
-  require(lua_pcall(test->reader, test->arguments, 1, 0) == LUA_OK);
+  int status = lua_pcall(test->reader, test->arguments, 1, 0);
+  if (status != LUA_OK) {
+    const char *message = lua_tostring(test->reader, -1);
+    fprintf(stderr, "table iteration: %s\n",
+            message ? message : luaL_typename(test->reader, -1));
+    abort();
+  }
   require(lua_tointeger(test->reader, -1) == test->expected);
   return NULL;
 }
@@ -2067,14 +2067,16 @@ static void shared_record_iteration(lua_State *state, int generational) {
   require(luaL_dostring(state, "return {a=42,b=11}") == LUA_OK);
   test.reader = lua_newthread(state);
   require(luaL_loadstring(test.reader,
-                          "local row = ...; local sum = 0; "
+                          "local row = ...; local sum, seen = 0, {}; "
                           "for i=1,2000 do "
                           "  row.b = -11; assert(row.b == -11); "
                           "  row.b = 11; assert(row.b == 11); "
                           "  local count = 0; "
                           "  for k,v in pairs(row) do "
                           "    assert(k == 'a' or k == 'b'); "
+                          "    assert(seen[k] ~= i); seen[k] = i; "
                           "    if type(v) == 'table' then v = v.number end; "
+                          "    assert(v == (k == 'a' and 42 or 11)); "
                           "    sum = sum + v; count = count + 1 "
                           "  end; "
                           "  assert(count == 2) "
@@ -2211,12 +2213,14 @@ static void shared_ordinary_iteration(lua_State *state, int generational) {
     test.reader = lua_newthread(state);
     require(luaL_loadstring(test.reader,
                             "local row, scans, size, array = ...; "
-                            "local wanted, sum = {}, 0; "
+                            "local wanted, seen, sum = {}, {}, 0; "
+                            "for i=1,array do wanted[i]=i end; "
                             "for i=array+1,size do wanted['k'..i]=i end; "
                             "for i=1,scans do "
                             "  local count = 0; "
                             "  for k,v in pairs(row) do "
-                            "    local n = wanted[k] or k; "
+                            "    local n = assert(wanted[k]); "
+                            "    assert(seen[n] ~= i); seen[n] = i; "
                             "    if type(v)=='table' then v=v.number end; "
                             "    assert(v==n); sum=sum+v; count=count+1 "
                             "  end; "
