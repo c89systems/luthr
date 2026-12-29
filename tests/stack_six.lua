@@ -483,6 +483,32 @@ do
     assert(frame:find("LUA SCHEDULER", 1, true) and frame:find("8 live coroutines", 1, true))
 end
 
+-- In cooperative mode a player exits at top-out, even when the other
+-- player still needs several turns to decide the match.
+for _, size in ipairs({compact, narrow}) do
+    local screen <close> = View.terminal(output, size, Game)
+    local frames, previous = {}, {matches = {}}
+    for id = 1, 8 do frames[id] = View.snapshot(game) end
+    local display = {mode = "LUA COOPERATIVE COROUTINES", threaded = false,
+        winners = {}, completed = 0, latency = 0, now = 1, heartbeat = 1}
+    local function expect(label)
+        local count = #writes
+        View.paint(screen, frames, previous, display)
+        assert(#writes == count + 1 and visible(writes[#writes]):find(label .. " ", 1, true), label)
+    end
+    expect("8 live coroutines")
+    frames[1].top_out = 26
+    expect("7 live coroutines")
+    frames[2].survived = 26
+    display.winners[1], display.completed = 2, 1
+    expect("6 live coroutines")
+    for id = 3, 7 do frames[id].top_out = 5 end
+    display.winners[2], display.winners[3], display.completed = 0, 0, 3
+    expect("1 live coroutine")
+    frames[8].top_out, display.winners[4], display.completed = 5, 0, 4
+    expect("0 live coroutines")
+end
+
 assert(Game.winner({survived = 44}, {survived = 20}) == nil)
 assert(Game.winner({top_out = 43}, {survived = 19}) == nil)
 assert(Game.winner({survived = 20}, {top_out = 43}) == nil)

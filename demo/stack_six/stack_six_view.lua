@@ -182,6 +182,16 @@ local function bottom_edge(width)
     return border .. "└" .. string.rep("─", width - 2) .. "┘" .. reset
 end
 
+local function live_coroutines(frames, display)
+    local count = 0
+    for id, frame in ipairs(frames) do
+        if not frame.top_out and not display.winners[(id + 1) // 2] then
+            count = count + 1
+        end
+    end
+    return tostring(count), count == 1 and " live coroutine" or " live coroutines"
+end
+
 local function footer(width, title, frames, display, samples)
     local stats = display.scheduler
     local sample_width = 21
@@ -192,9 +202,12 @@ local function footer(width, title, frames, display, samples)
     if #heading + #progress + #tostring(display.heartbeat) > scheduler - 5 then heading = title end
     heading = heading .. progress .. counter_color .. display.heartbeat
     if not stats then
-        local message = display.threaded and "Stats unavailable" or
-            ("1 VM thread    %d live coroutines    One runs per resume    Blocking TCP reads pause the whole VM")
-                :format(8 - 2 * display.completed)
+        local message = "Stats unavailable"
+        if not display.threaded then
+            local count, label = live_coroutines(frames, display)
+            message = "1 VM thread    " .. count .. label
+                .. "    One runs per resume    Blocking TCP reads pause the whole VM"
+        end
         local blank = framed(field(width - 3))
         return {edge("┌", heading, "┐", width), blank, framed(field(width - 3, message)), blank, bottom_edge(width)}
     end
@@ -269,8 +282,9 @@ local function sidebar(width, title, frames, display, samples)
     elseif display.threaded then
         line("Stats unavailable")
     else
+        local count, label = live_coroutines(frames, display)
         line("1", counter_color, " VM thread", reset)
-        line(tostring(8 - 2 * display.completed), counter_color, " live coroutines", reset)
+        line(count, counter_color, label, reset)
         line()
         line("One runs per resume")
         line("Blocking TCP reads")

@@ -46,9 +46,10 @@ observed worker and logical CPU for each player. A sample can change as a
 coroutine moves.
 
 When a player tops out, the opponent wins by surviving that round. A player
-behind in rounds keeps playing until they reach it or top out. If both top
-out in the same round, the match is a draw. A green frame and blinking label
-mark the winner. Topped-out boards have a red frame and label.
+behind in rounds keeps playing until they reach it or top out. The cooperative
+Lua panel counts only players still in play, including those catching up.
+If both top out in the same round, the match is a draw. A green frame and
+blinking label mark the winner. Topped-out boards have a red frame and label.
 Each board's footer shows its round alongside garbage counts or the current
 status. A network wait holds the round until the reply arrives. The final
 screen stays open until Ctrl-C.
