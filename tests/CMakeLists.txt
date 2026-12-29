@@ -475,10 +475,9 @@ foreach(case IN ITEMS array hash userdata metatable cclosure capture stack stack
 endforeach()
 
 luthr_c99_test(gc_table_scan_test luthr_static)
-target_link_options(gc_table_scan_test PRIVATE -Wl,--wrap=luaA_tryscan
+target_link_options(gc_table_scan_test PRIVATE
   -Wl,--wrap=luaC_scanstrong -Wl,--wrap=luaH_tracechunk -Wl,--wrap=luaC_traceedges
-  -Wl,--wrap=luaC_finishstrong -Wl,--wrap=luaM_free_ -Wl,--wrap=luaHS_scanend
-  -Wl,--undefined=luaC_scanstrong)
+  -Wl,--wrap=luaC_finishstrong -Wl,--wrap=luaM_free_ -Wl,--wrap=luaHS_scanend)
 foreach(collector IN ITEMS incremental generational)
   foreach(case IN ITEMS array list metatable reference relocate pause first_write first_write_small scalar_cards record record_backed leaf leaf_packed)
     add_test(NAME gc_table_scan_${case}_${collector}

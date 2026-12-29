@@ -1,3 +1,5 @@
+#include "private/minor_step.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -8,14 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static struct {
   pthread_mutex_t mutex;
@@ -122,11 +116,9 @@ int main(int argc, char **argv) {
   epoch = G(L)->trace_epoch;
   for (i = 0; i < 64 && G(L)->trace_epoch - epoch < 3; i++) {
     if (minor) {
-      require(G(L)->gckind == KGC_GENMINOR);
       lua_newtable(L); /* Give each step a young object to collect. */
       lua_pop(L, 1);
-      lua_gc(L, LUA_GCSTEP, (size_t)0);
-      lua_gc(L, LUA_GCCOUNT);
+      minor_step(L);
     } else
       lua_gc(L, LUA_GCCOLLECT);
   }

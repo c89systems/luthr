@@ -1,3 +1,5 @@
+#include "private/minor_step.h"
+
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lgc.h>
@@ -6,14 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static unsigned records[3], unchanged;
 static LuaAllocPage *watched_page;
@@ -103,14 +97,6 @@ static void execute(lua_State *state, const char *source) {
   }
 }
 
-static void minor(lua_State *state) {
-  unsigned steps = 0;
-  do {
-    lua_gc(state, LUA_GCSTEP, (size_t)0);
-    require(++steps < 10000);
-  } while (luaC_tracing(state) || luaC_sweeping(state));
-}
-
 static void reset(void) {
   memset(records, 0, sizeof(records));
   unchanged = 0;
@@ -170,8 +156,8 @@ static void mature_page(lua_State *state, int capacity) {
   watched_page = luaMP_page((LuaAllocBlock *)table - 1);
   require(watched_page != NULL);
   page_visits = 0;
-  minor(state);
-  minor(state);
+  minor_step(state);
+  minor_step(state);
   require(page_visits == 0);
   lua_createtable(state, capacity, 0);
   young = (LuaAllocBlock *)lua_topointer(state, -1) - 1;
@@ -184,7 +170,7 @@ static void mature_page(lua_State *state, int capacity) {
     require((luaMP_leafmarks(watched_page)[group] & detached) == detached);
   }
   lua_pop(state, 1);
-  minor(state);
+  minor_step(state);
   require(page_visits == 1 && !(luaMP_header(young) & LUA_BLOCK_COLLECTABLE));
   watched_page = NULL;
   require(lua_rawgeti(state, -1, 1) == LUA_TNUMBER);
@@ -209,7 +195,7 @@ static void mature_string_page(lua_State *state) {
   lua_gc(state, LUA_GCCOLLECT);
   require(getage(root) == G_OLD);
   page_visits = 0;
-  minor(state);
+  minor_step(state);
   require(page_visits == 0);
 
   watched_page = NULL;
@@ -222,7 +208,7 @@ static void mature_string_page(lua_State *state) {
       lua_pop(state, 1);
     }
     require(interned(state) == before + 2048);
-    minor(state);
+    minor_step(state);
     require(interned(state) == before);
   }
   require(lua_pushliteral(state, "retained interned key") == key);
@@ -249,8 +235,8 @@ static void mature_userdata_page(lua_State *state, size_t size) {
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   require(getage(object) == G_OLD);
   page_visits = 0;
-  minor(state);
-  minor(state);
+  minor_step(state);
+  minor_step(state);
   require(page_visits == 0);
 
   void *temporary = lua_newuserdatauv(state, size, 1);
@@ -258,7 +244,7 @@ static void mature_userdata_page(lua_State *state, size_t size) {
       (LuaAllocBlock *)((char *)temporary - udatamemoffset(1)) - 1;
   require(luaMP_page(young) == watched_page);
   lua_pop(state, 1);
-  minor(state);
+  minor_step(state);
   require(page_visits == 1 && !(luaMP_header(young) & LUA_BLOCK_COLLECTABLE));
   watched_page = NULL;
   require(lua_topointer(state, -1) == payload);
@@ -277,7 +263,7 @@ static void mature_userdata_page(lua_State *state, size_t size) {
       require(lua_rawlen(state, -1) == bytes);
       lua_pop(state, 1);
     }
-    minor(state);
+    minor_step(state);
     require(full_visits == 1);
     require(luaMP_header(old) & LUA_BLOCK_COLLECTABLE);
     require(lua_touserdata(state, -1) == payload && *payload == 43);
@@ -288,8 +274,8 @@ static void mature_userdata_page(lua_State *state, size_t size) {
   lua_newuserdatauv(state, size, 1);
   void *child = lua_touserdata(state, -1);
   require(lua_setiuservalue(state, -2, 1));
-  minor(state);
-  minor(state);
+  minor_step(state);
+  minor_step(state);
   require(lua_getiuservalue(state, -1, 1) == LUA_TUSERDATA);
   require(lua_touserdata(state, -1) == child);
 }
@@ -363,7 +349,7 @@ static void rotations(lua_State *state) {
     if (i % 3 != 0) {
       for (j = 0; j < 8; j++) {
         execute(state, "anchor[1].young={#anchor}");
-        minor(state);
+        minor_step(state);
         execute(state, "assert(anchor[1].young[1]==#anchor)");
         require(retained == 0);
       }
@@ -379,13 +365,13 @@ static void weak_age(lua_State *state) {
   lua_gc(state, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   execute(state, "weak=setmetatable({}, {__mode='v'}); hold={}");
   lua_gc(state, LUA_GCCOLLECT);
-  minor(state);
+  minor_step(state);
   execute(state, "hold[1]={17}; weak[1]=hold[1]");
   lua_getglobal(state, "weak");
   weak = (GCObject *)lua_topointer(state, -1);
   lua_pop(state, 1);
-  minor(state);
-  minor(state);
+  minor_step(state);
+  minor_step(state);
   lua_lock(state);
   require(getage(weak) == G_OLD && !isgray(weak));
   lua_unlock(state);

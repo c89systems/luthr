@@ -1,3 +1,5 @@
+#include "private/minor_step.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -16,19 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
-
 struct collection {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   lua_State *main, *collector, *worker;
   size_t live, limit;
+  uint64_t parked_epoch;
   unsigned allocating, failures, fail, assisted, stops, sweep_stops;
   int entered, release, done, emergency, minor, help;
 };
@@ -235,6 +230,7 @@ void __wrap_luaQ_poll(lua_State *L) {
     if (collection->emergency || collection->help)
       scope = luaW_detach(L); /* a real safepoint with no claimed graph work */
     require(pthread_mutex_lock(&collection->mutex) == 0);
+    collection->parked_epoch = luaC_traceepoch(G(L));
     collection->entered = 1;
     require(pthread_cond_broadcast(&collection->changed) == 0);
     while (!collection->release)
@@ -1105,17 +1101,16 @@ static void emergency_string_cache(void) {
 
 static void *collect_graph(void *context) {
   struct collection *collection = context;
+  lua_State *L = collection->collector;
   if (collection->minor) {
-    require(lua_gc(collection->collector, LUA_GCSTEP, (size_t)0) >= 0);
-    /* A normal minor request is a slice too. This fixture needs a complete
-     * job to check the overlapping helper/emergency termination handshake. */
-    lua_lock(collection->collector);
-    luaC_waittrace(collection->collector);
-    lua_unlock(collection->collector);
+    require(lua_gc(L, LUA_GCSTEP, (size_t)0) >= 0);
+    /* A helper or emergency collection can supersede the parked step.
+     * The worker may already be sweeping a later epoch on our return. */
+    if (luaC_traceepoch(G(L)) == collection->parked_epoch)
+      require(!luaC_sweeping(L));
   } else
-    require(lua_gc(collection->collector, LUA_GCCOLLECT) == 0);
-  require(!luaC_tracing(collection->collector) &&
-          !G(collection->collector)->trace_busy);
+    require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(!luaC_tracing(L) && !G(L)->trace_busy);
   require(pthread_mutex_lock(&collection->mutex) == 0);
   collection->done = 1;
   require(pthread_cond_broadcast(&collection->changed) == 0);
@@ -1236,13 +1231,8 @@ static void concurrent_collection(const char *kind) {
     require(luaL_loadstring(collection.worker, "retained[1][1].later={{99}}") ==
             LUA_OK);
     require(lua_pcall(collection.worker, 0, 0, 0) == LUA_OK);
-    for (cycle = 0; cycle < 8; cycle++) {
-      unsigned steps = 0;
-      do {
-        require(lua_gc(collection.main, LUA_GCSTEP, (size_t)0) >= 0);
-        require(++steps < 10000);
-      } while (luaC_tracing(collection.main) || luaC_sweeping(collection.main));
-    }
+    for (cycle = 0; cycle < 8; cycle++)
+      minor_step(collection.main);
     require(G(collection.main)->gckind == KGC_GENMINOR);
     require(luaL_loadstring(collection.worker,
                             "return retained[1][1][1], "

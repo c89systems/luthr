@@ -1,4 +1,5 @@
 #include "private/bytecode.h"
+#include "private/minor_step.h"
 
 #include <laccess.h>
 #include <lapi.h>
@@ -1047,8 +1048,7 @@ static void borrowed_storage(int generational) {
 }
 
 static void young_cycle(lua_State *L) {
-  require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
-  require(!luaC_tracing(L) && !luaC_sweeping(L));
+  require(minor_step(L) == 0);
   require(lua_gc(L, LUA_GCISRUNNING) == 0);
 }
 

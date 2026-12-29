@@ -1,3 +1,5 @@
+#include "private/minor_step.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -15,14 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 enum { OBJECTS = 4096 };
 static _Thread_local size_t sweep_limit;
@@ -230,14 +224,6 @@ static void *release_string(void *context, void *pointer, size_t old,
   return NULL;
 }
 
-static void minor(lua_State *state) {
-  unsigned steps = 0;
-  do {
-    lua_gc(state, LUA_GCSTEP, (size_t)0);
-    require(++steps < 10000);
-  } while (luaC_tracing(state) || luaC_sweeping(state));
-}
-
 static void *collect(void *argument) {
   struct fixture *test = argument;
   if (test->unwind) {
@@ -249,7 +235,7 @@ static void *collect(void *argument) {
             test->collector->world_depth == 0);
     lua_unlock(test->collector);
   } else if (test->kind == SWEEP_YOUNG)
-    minor(test->collector);
+    minor_step(test->collector);
   else
     lua_gc(test->collector,
            test->kind == SWEEP_OLD ? LUA_GCGEN : LUA_GCCOLLECT);
@@ -351,7 +337,7 @@ static int empty_bands(lua_State *state) {
   lua_pushinteger(state, 83);
   lua_rawseti(state, -2, 128);
   for (i = 0; i < 8; i++) {
-    minor(state);
+    minor_step(state);
     require(!luaHS_scanning(state));
     lua_lock(state);
     require(G(state)->old1 != NULL && G(state)->survival != NULL);
@@ -371,8 +357,8 @@ static int empty_bands(lua_State *state) {
   execute(state, "assert(anchor[1]==17)");
   /* Drain the chunk, then leave a partial batch of unreachable stacks
    * for the thread phase. Repeat with a smaller budget after detachment. */
-  minor(state);
-  minor(state);
+  minor_step(state);
+  minor_step(state);
   for (i = 0; i < 2; i++) {
     unsigned count = 23;
     for (unsigned j = 0; j < count; ++j) {
@@ -381,7 +367,7 @@ static int empty_bands(lua_State *state) {
     }
     detached_scanned = 0;
     detached_limit = i ? 3 : 0;
-    minor(state);
+    minor_step(state);
     require(detached_scanned == count);
     detached_limit = 0;
   }
@@ -408,13 +394,13 @@ static int empty_bands(lua_State *state) {
     if (major)
       lua_gc(state, LUA_GCCOLLECT);
     else
-      minor(state);
+      minor_step(state);
     require(detached_total == count);
     require(lua_tothread(state, -1) == kept);
     require(lua_tointeger(kept, 1) == count / 2);
     lua_pop(state, 1);
     if (!major)
-      minor(state);
+      minor_step(state);
   }
   sizing_owner = NULL;
   lua_close(state);
@@ -457,7 +443,7 @@ static int promoted_builder(lua_State *state) {
   lua_unlock(state);
   lua_pop(state, 1); /* Only the promoted prototype retains the string now. */
   for (i = 0; i < 4; i++) {
-    minor(state);
+    minor_step(state);
     require(test.freed == 0);
   }
   lua_lock(state);
@@ -656,7 +642,7 @@ int main(int argc, char **argv) {
   if (strstr(argv[1], "resurrect") != NULL) {
     lua_pushliteral(state, "sweep resurrection sentinel");
     test.revive = lua_topointer(state, -1);
-    minor(state);
+    minor_step(state);
     require(getage((GCObject *)test.revive) == G_SURVIVAL);
     lua_pop(state, 1);
   }
@@ -751,7 +737,7 @@ int main(int argc, char **argv) {
   lua_unlock(test.collector);
   for (i = 0; i < 4; i++) {
     if (generational || test.kind == SWEEP_OLD)
-      minor(state);
+      minor_step(state);
     else
       lua_gc(state, LUA_GCCOLLECT);
     execute(state, "assert(anchor.child[1]==round*10+1); "

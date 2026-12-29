@@ -1,3 +1,5 @@
+#include "private/minor_step.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -11,14 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static struct {
   pthread_mutex_t mutex;
@@ -76,8 +70,7 @@ static void hold(void) {
   require(pthread_mutex_unlock(&probe.mutex) == 0);
 }
 
-int __real_luaC_scanstrong(lua_State *, LuaTraceWork *, Table *)
-    __attribute__((weak));
+int __real_luaC_scanstrong(lua_State *, LuaTraceWork *, Table *);
 int __wrap_luaC_scanstrong(lua_State *L, LuaTraceWork *work, Table *table) {
   int result;
   scanning = L == probe.marker && table == probe.table;
@@ -93,8 +86,7 @@ int __wrap_luaC_scanstrong(lua_State *L, LuaTraceWork *work, Table *table) {
   return result;
 }
 unsigned __real_luaH_tracechunk(global_State *, const Table *, unsigned,
-                                unsigned, int, uint64_t, GCObject **)
-    __attribute__((weak));
+                                unsigned, int, uint64_t, GCObject **);
 unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
                                 unsigned first, unsigned count, int hash,
                                 uint64_t layout, GCObject **edges) {
@@ -140,8 +132,7 @@ unsigned __wrap_luaH_tracechunk(global_State *g, const Table *view,
     hold();
   return found;
 }
-void __real_luaC_traceedges(LuaTraceWork *, GCObject **, unsigned)
-    __attribute__((weak));
+void __real_luaC_traceedges(LuaTraceWork *, GCObject **, unsigned);
 void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
   l_mem marked = work->marked, promoted = work->promoted;
   if (scanning && probe.record)
@@ -165,8 +156,7 @@ void __wrap_luaC_traceedges(LuaTraceWork *work, GCObject **edges, unsigned n) {
   if (scanning && probe.relocate && hash_chunk && first_chunk == 0)
     hold();
 }
-void __real_luaC_finishstrong(LuaTraceWork *, GCObject *, int)
-    __attribute__((weak));
+void __real_luaC_finishstrong(LuaTraceWork *, GCObject *, int);
 void __wrap_luaC_finishstrong(LuaTraceWork *work, GCObject *object, int clear) {
   __real_luaC_finishstrong(work, object, clear);
   /* The remembered owner now belongs to a private result list. A fresh write
@@ -177,14 +167,6 @@ void __wrap_luaC_finishstrong(LuaTraceWork *work, GCObject *object, int clear) {
     hold();
   } else if (scanning && probe.remember)
     hold();
-}
-int __real_luaA_tryscan(lua_State *, GCObject *);
-int __wrap_luaA_tryscan(lua_State *L, GCObject *object) {
-  int result = __real_luaA_tryscan(L, object);
-  /* The same test, linked to the previous runtime, holds its ownership scan. */
-  if (result && L == probe.marker && object == (GCObject *)probe.table)
-    hold();
-  return result;
 }
 
 static void *mark(void *unused) {
@@ -451,8 +433,7 @@ int main(int argc, char **argv) {
     lua_pushvalue(L, 3);
     lua_rawseti(L, 4, 1);
     lua_remove(L, 3);
-    lua_gc(L, LUA_GCSTEP, (size_t)0);
-    lua_gc(L, LUA_GCCOUNT);
+    minor_step(L);
     require(getage(obj2gco(probe.table)) == G_SURVIVAL);
   } else if (probe.fields) {
     require(probe.record ? luaH_recordshape(probe.table->node) != 0
@@ -524,8 +505,7 @@ int main(int argc, char **argv) {
   }
   if (probe.leaf_survivor) {
     lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
-    lua_gc(L, LUA_GCSTEP, (size_t)0);
-    lua_gc(L, LUA_GCCOUNT);
+    minor_step(L);
     require(getage(probe.child) == G_SURVIVAL);
   }
   lua_lock(L);
@@ -615,11 +595,8 @@ int main(int argc, char **argv) {
       lua_unlock(L);
       require(luaH_arraycards(probe.table)[1] == 0);
     }
-    for (i = 0; i < 2; i++) {
-      require(G(L)->gckind == KGC_GENMINOR);
-      lua_gc(L, LUA_GCSTEP, (size_t)0);
-      lua_gc(L, LUA_GCCOUNT);
-    }
+    for (i = 0; i < 2; i++)
+      minor_step(L);
     require(G(L)->gckind == KGC_GENMINOR);
   } else {
     if (probe.scalar_cards)
