@@ -7,6 +7,7 @@ enum {
   SERIAL_INSTRUCTIONS = 24,
   SERIAL_EFFECT_REGISTERS = 8,
   SERIAL_EFFECT_CAPTURES = 4,
+  SERIAL_CAPTURE_SPAN = 3,
   SERIAL_WRITES_CAPTURES = -2
 };
 
@@ -37,6 +38,9 @@ LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                unsigned results);
 LUAI_FUNC unsigned short serialintegerprepare(const Proto *p);
 LUAI_FUNC const Instruction *serialintegerloop(lua_State *L, CallInfo *ci,
+                                               const Proto *p, StkId base,
+                                               const Instruction *first);
+LUAI_FUNC const Instruction *serialcaptureloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);
 

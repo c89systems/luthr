@@ -57,6 +57,13 @@ hook installed, it accounts for each executed Lua instruction and returns
 to the interpreter before the next hook is due. Hooks can yield or change
 live locals before execution continues.
 
+A numeric `for` loop can inline a fixed-argument closure call that only
+updates an integer upvalue. The executor verifies the live closure and
+aliasing before running a batch of calls. It keeps the upvalue and the
+argument in registers and writes back the caller's stack at the batch
+boundary. This also works for states with custom allocators. Debug hooks,
+noninteger operands, and observable aliases use the regular call path.
+
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 

@@ -726,12 +726,21 @@
          updatetrap(ci);  /* allows a signal to break the loop */
          vmbreak;
        }
-@@ -1857,6 +1867,20 @@
+@@ -1857,6 +1867,29 @@
          savestate(L, ci);  /* in case of errors */
          if (forprep(L, ra))
            pc += GETARG_Bx(i) + 1;  /* skip the loop */
 +        else if (ttisinteger(s2v(ra + 1))) {
 +          const SerialProto *proto = cast(const SerialProto *, cl->p);
++          if (!trap && L->hookmask == 0 &&
++              GETARG_Bx(i) == SERIAL_CAPTURE_SPAN && GET_OPCODE(*pc) == OP_MOVE) {
++            const Instruction *next = serialcaptureloop(L, ci, cl->p, base, pc);
++            updatetrap(ci);
++            if (next != pc) {
++              pc = next;
++              vmbreak;
++            }
++          }
 +          if (!trap && L->hookmask == 0 && proto->loop_body != 0 &&
 +              pc == cl->p->code + proto->loop_body) {
 +            pc = cl->p->code + cast(SerialLoop, proto->native)(L, ci, base);

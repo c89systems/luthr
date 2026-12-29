@@ -185,11 +185,83 @@ local function check_pattern_runs()
   assert(iter() == "x" and iter() == "y" and iter() == nil)
 end
 
+local function call_in_loop(fn, first, last, step)
+  for i = first, last, step do fn(i) end
+end
+
+local function check_capture_loops()
+  local value = 0
+  local function add(i) value = value + i end
+  local function reverse(i) value = i - value end
+  call_in_loop(add, 66, 2, -2)
+  assert(value == 1122)
+  call_in_loop(reverse, 1, 100, 1)
+  assert(value == 1172)
+  call_in_loop(add, 2, 1, 1)
+  assert(value == 1172)
+
+  value = math.maxinteger
+  call_in_loop(add, 1, 1, 1)
+  assert(value == math.mininteger)
+  value = 0
+  for _ = 1, 65 do add(2) end
+  assert(value == 130)
+
+  local outer = 1
+  local function captured() return outer end
+  debug.upvaluejoin(add, 1, captured, 1)
+  call_in_loop(add, 1, 100, 1)
+  assert(outer == 5051 and value == 130)
+
+  local calls, returns = 0, 0
+  debug.sethook(function(kind)
+    if debug.getinfo(2, "f").func == add then
+      if kind == "call" then calls = calls + 1 end
+      if kind == "return" then returns = returns + 1 end
+    end
+  end, "cr")
+  call_in_loop(add, 1, 40, 1)
+  debug.sethook()
+  assert(calls == 40 and returns == 40 and outer == 5871)
+
+  local counted = 0
+  debug.sethook(function()
+    if debug.getinfo(2, "f").func == add then counted = counted + 1 end
+  end, "", 1)
+  call_in_loop(add, 1, 40, 1)
+  debug.sethook()
+  assert(counted == 160 and outer == 6691)
+
+  local alias = 1
+  local function add_alias(i) alias = alias + i end
+  for _ = 1, 40 do add_alias(alias) end
+  assert(alias == 1 << 40)
+
+  local values, remove = {7, 8, 9}, table.remove
+  for _ = 1, 3 do remove(values) end
+  assert(#values == 0)
+
+  local observed, slow = 0, {}
+  local function metamethod(i) slow = slow + i end
+  setmetatable(slow, {__add = function(self, i)
+    observed = observed + i
+    coroutine.yield(observed)
+    return self
+  end})
+  local co = coroutine.create(call_in_loop)
+  local ok, result = coroutine.resume(co, metamethod, 1, 2, 1)
+  assert(ok and result == 1 and coroutine.status(co) == "suspended")
+  ok, result = coroutine.resume(co)
+  assert(ok and result == 3 and coroutine.status(co) == "suspended")
+  assert(coroutine.resume(co) and coroutine.status(co) == "dead")
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
   check_writes()
   check_pattern_runs()
+  check_capture_loops()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)
