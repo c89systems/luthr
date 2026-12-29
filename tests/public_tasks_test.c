@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "private/require.h"
 #include <luthr/tasks.h>
 #include <poll.h>
 #include <pthread.h>
@@ -11,14 +12,6 @@
 #include <errno.h>
 #include <unistd.h>
 #endif
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 struct fixture;
 struct context {
@@ -37,13 +30,13 @@ struct fixture {
   pthread_cond_t changed;
   unsigned entered, release;
   luthr_lua_runtime_status warning_trace_status;
-  size_t live, allocations;
+  size_t live;
   unsigned failing, failed;
   size_t fail_size;
   int allocating;
 };
 struct invocation {
-  struct fixture *fixture;
+  luthr_lua_callback *callback;
   int argument, value, lua_status;
   luthr_lua_runtime_status status;
   char error[128];
@@ -55,7 +48,6 @@ static void *allocate(void *context, size_t size) {
   void *block;
   require(!f->allocating);
   f->allocating = 1;
-  f->allocations++;
   if (f->failing != 0 && size >= f->fail_size) {
     f->failing--;
     f->failed++;
@@ -90,7 +82,7 @@ static void signal_change(struct fixture *f) {
 }
 static unsigned integer(luthr_lua_state *L, int index) {
   luthr_lua_integer value = luthr_lua_tointeger(L, index);
-  require(value.high == 0);
+  require(luthr_lua_isinteger(L, index) && value.high == 0);
   return value.low;
 }
 static void push_integer(luthr_lua_state *L, unsigned value) {
@@ -261,10 +253,11 @@ static void release_block(struct fixture *f) {
   signal_change(f);
   unlock(f);
 }
-static void entered(struct fixture *f) {
+static void wait_entered(struct fixture *f, unsigned count) {
   lock(f);
-  while (f->entered == 0)
+  while (f->entered < count)
     change(f);
+  require(f->entered == count);
   unlock(f);
 }
 
@@ -290,7 +283,7 @@ static void drain_window(struct fixture *f, struct pollfd *descriptor) {
   luthr_lua_runtime_status status;
   unsigned i;
   submit(f, 1, "return block()", NULL);
-  entered(f);
+  wait_entered(f, 1);
   submit(f, 0, "return 42", NULL);
   require(poll(descriptor, 1, 5000) == 1 && (descriptor->revents & POLLIN));
   __atomic_store_n(&drain_fd, descriptor->fd, __ATOMIC_RELEASE);
@@ -400,10 +393,7 @@ static void parallel_load(struct fixture *f) {
   init(f, 0);
   submit(f, 0, source, NULL);
   submit(f, 1, source, NULL);
-  lock(f);
-  while (f->entered != 2)
-    change(f);
-  unlock(f);
+  wait_entered(f, 2);
   release_block(f);
   for (i = 0; i < 2; ++i) {
     luthr_lua_task_result result = await(f, i, LUTHR_LUA_RUNTIME_OK);
@@ -514,7 +504,7 @@ static void traces(struct fixture *f, int blocked) {
   f->contexts[0].block = blocked;
   submit(f, 0, "local n=0; for i=1,100 do n=n+i end; return n", &options[0]);
   if (blocked)
-    entered(f);
+    wait_entered(f, 1);
   submit(f, 1, "local n=0; for i=1,100 do n=n+i end; return n", &options[1]);
   (void)await(f, 1, LUTHR_LUA_RUNTIME_OK);
   if (blocked) {
@@ -583,7 +573,7 @@ static void active_default_trace(struct fixture *f) {
   require(luthr_lua_runtime_set_trace_callback(
               f->runtime, trace, &f->contexts[0]) == LUTHR_LUA_RUNTIME_OK);
   submit(f, 0, "local n=0\nfor i=1,100 do n=n+i end\nreturn n", NULL);
-  entered(f);
+  wait_entered(f, 1);
   require(pthread_create(&thread, NULL, release_delayed, f) == 0);
   require(luthr_lua_runtime_set_trace_callback(f->runtime, NULL, NULL) ==
           LUTHR_LUA_RUNTIME_OK);
@@ -629,7 +619,7 @@ static void defaults(struct fixture *f) {
   require(luthr_lua_runtime_set_instruction_limit(f->runtime, 800) ==
           LUTHR_LUA_RUNTIME_OK);
   submit(f, 0, "block(); context_id(0); while true do end", NULL);
-  entered(f);
+  wait_entered(f, 1);
   require(luthr_lua_runtime_clear_instruction_limit(f->runtime) ==
           LUTHR_LUA_RUNTIME_OK);
   luthr_lua_runtime_set_context(f->runtime, &f->contexts[1]);
@@ -647,12 +637,14 @@ static void shutdown_test(struct fixture *f) {
   luthr_lua_task_result result;
   init(f, 0);
   submit(f, 0, "return block()", NULL);
-  entered(f);
+  wait_entered(f, 1);
+  result.status = LUTHR_LUA_RUNTIME_BUSY;
   result.lua_status = -123;
   result.result_count = -123;
   require(luthr_lua_task_wait(f->tasks[0], 1, &result) ==
           LUTHR_LUA_RUNTIME_PENDING);
-  require(result.lua_status == -123 && result.result_count == -123);
+  require(result.status == LUTHR_LUA_RUNTIME_BUSY &&
+          result.lua_status == -123 && result.result_count == -123);
   require(luthr_lua_scheduler_shutdown(f->scheduler) ==
           LUTHR_LUA_RUNTIME_PENDING);
   luthr_lua_runtime_free(f->runtime); /* live scheduler keeps the VM owned */
@@ -855,7 +847,7 @@ static void detached_shutdown(struct fixture *f) {
   unsigned attempts = 0;
   init(f, 0);
   execute(f, "coroutine.spawn(block)");
-  entered(f);
+  wait_entered(f, 1);
   require(luthr_lua_scheduler_shutdown(f->scheduler) ==
           LUTHR_LUA_RUNTIME_PENDING);
   require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_BUSY);
@@ -881,12 +873,33 @@ static void nested_test(struct fixture *f) {
   options.instruction_limit = 800;
   submit(f, 0, "local value=nested_facade(); context_id(0); return value",
          &options);
-  entered(f); /* submission has retired its preparation stack before reentry */
+  /* Submission has retired its preparation stack before reentry. */
+  wait_entered(f, 1);
   release_block(f);
   (void)await(f, 0, LUTHR_LUA_RUNTIME_OK);
   require(f->contexts[0].calls == 1 && f->contexts[1].calls == 1);
   discard(f, 0);
   finish(f);
+}
+
+static luthr_lua_callback *
+register_callback(struct fixture *f, unsigned limit,
+                  const luthr_lua_task_options *options) {
+  luthr_lua_callback *callback;
+  int top = luthr_lua_gettop(f->state);
+  const void *function = luthr_lua_topointer(f->state, -1);
+  require(function != NULL && luthr_lua_isfunction(f->state, -1));
+  require(luthr_lua_callback_new(f->scheduler, f->state, limit, options,
+                                 &callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_gettop(f->state) == top &&
+          luthr_lua_topointer(f->state, -1) == function);
+  luthr_lua_pop(f->state, 1);
+  return callback;
+}
+
+static void retire_callback(luthr_lua_callback *callback) {
+  require(luthr_lua_callback_revoke(callback) == LUTHR_LUA_RUNTIME_OK);
+  require(luthr_lua_callback_free(callback) == LUTHR_LUA_RUNTIME_OK);
 }
 
 static void marshal(luthr_lua_state *L, void *data) {
@@ -897,9 +910,10 @@ static void marshal(luthr_lua_state *L, void *data) {
 }
 static void *provider(void *data) {
   struct invocation *call = data;
-  call->status = luthr_lua_callback_call(call->fixture->callback, marshal, call,
-                                         &call->lua_status, call->error,
-                                         sizeof(call->error));
+  call->value = 0;
+  call->status =
+      luthr_lua_callback_call(call->callback, marshal, call, &call->lua_status,
+                              call->error, sizeof(call->error));
   return NULL;
 }
 
@@ -931,18 +945,15 @@ static void callback_retirement(struct fixture *f) {
   pthread_t thread;
   init(f, 0);
   require(luthr_lua_l_loadstring(f->state, "return 42") == LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 2, NULL,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  f->callback = register_callback(f, 2, NULL);
   memset(&call, 0, sizeof(call));
-  call.fixture = f;
+  call.callback = f->callback;
   /* Retire one provider before a different thread starts admission. */
   provider(&call);
   require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
-  call.value = 0;
   pause_entry = 1;
   require(pthread_create(&thread, NULL, provider, &call) == 0);
-  entered(f);
+  wait_entered(f, 1);
   require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_BUSY);
   release_block(f);
@@ -956,11 +967,10 @@ static void callback_retirement(struct fixture *f) {
 static int recurse(luthr_lua_state *L) {
   struct invocation call;
   memset(&call, 0, sizeof(call));
-  call.fixture = active;
+  call.callback = active->callback;
   call.argument = (int)integer(L, 1);
-  require(luthr_lua_callback_call(active->callback, marshal, &call,
-                                  &call.lua_status, call.error,
-                                  sizeof(call.error)) == LUTHR_LUA_RUNTIME_OK);
+  provider(&call);
+  require(call.status == LUTHR_LUA_RUNTIME_OK);
   push_integer(L, (unsigned)call.value);
   return 1;
 }
@@ -968,45 +978,63 @@ static int pipe_new(luthr_lua_state *L) {
   luthr_lua_pipe_new(L, 1);
   return 1;
 }
-static void callbacks(struct fixture *f, int mode) {
+static void wait_for_receiver(struct fixture *f) {
+  unsigned waiting;
+  do {
+    require(luthr_lua_l_dostring(f->state,
+                                 "return event:stats().waiting_receivers") ==
+            LUTHR_LUA_OK);
+    waiting = integer(f->state, -1);
+    luthr_lua_pop(f->state, 1);
+    if (!waiting)
+      sched_yield();
+  } while (!waiting);
+  require(waiting == 1);
+}
+
+enum callback_case { RECURSIVE, BUDGET, SHUTDOWN, ALLOCATION };
+
+static void callbacks(struct fixture *f, enum callback_case mode) {
   struct invocation call;
-  luthr_lua_task_options options;
+  luthr_lua_task_options options = {0};
   pthread_t thread;
+  const char *source;
   init(f, 0);
-  luthr_lua_register(f->state, "recurse", recurse);
-  luthr_lua_register(f->state, "newpipe", pipe_new);
-  execute(f, "event=newpipe()");
-  memset(&options, 0, sizeof(options));
   options.context = &f->contexts[1];
-  options.instruction_limit = mode == 1 ? 800 : 0;
-  require(luthr_lua_l_loadstring(
-              f->state, mode == 4   ? "allocate_big(); return 42"
-                        : mode == 1 ? "context_id(1); while true do end"
-                        : mode == 2
-                            ? "return event:recv()"
-                            : "local n=...; context_id(1); if n>0 then return "
-                              "recurse(n-1)+1 end; return 40") == LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 1, &options,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  switch (mode) {
+  case RECURSIVE:
+    luthr_lua_register(f->state, "recurse", recurse);
+    source = "local n=...; context_id(1); if n>0 then return "
+             "recurse(n-1)+1 end; return 40";
+    break;
+  case BUDGET:
+    options.instruction_limit = 800;
+    source = "context_id(1); while true do end";
+    break;
+  case SHUTDOWN:
+    luthr_lua_register(f->state, "newpipe", pipe_new);
+    execute(f, "event=newpipe()");
+    source = "return event:recv()";
+    break;
+  case ALLOCATION:
+    source = "allocate_big(); return 42";
+    break;
+  default:
+    abort();
+  }
+  require(luthr_lua_l_loadstring(f->state, source) == LUTHR_LUA_OK);
+  f->callback = register_callback(f, 1, &options);
   memset(&call, 0, sizeof(call));
-  call.fixture = f;
+  call.callback = f->callback;
   call.argument = 2;
-  if (mode == 4) {
+  if (mode == ALLOCATION) {
     f->fail_size = 16000;
     f->failing = 2;
   }
   require(pthread_create(&thread, NULL, provider, &call) == 0);
-  if (mode == 2) {
+  if (mode == SHUTDOWN) {
     luthr_lua_runtime_status shutdown;
-    do {
-      execute(f, "receiving=event:stats().waiting_receivers");
-      luthr_lua_getglobal(f->state, "receiving");
-      mode = integer(f->state, -1) == 0 ? 2 : 3;
-      luthr_lua_pop(f->state, 1);
-      if (mode == 2)
-        sched_yield();
-    } while (mode == 2);
+    wait_for_receiver(f);
     require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_BUSY);
     shutdown = luthr_lua_scheduler_shutdown(f->scheduler);
     /* Cancellation can retire the callback before shutdown takes its final
@@ -1015,35 +1043,40 @@ static void callbacks(struct fixture *f, int mode) {
             shutdown == LUTHR_LUA_RUNTIME_OK);
   }
   require(pthread_join(thread, NULL) == 0);
-  require(call.status == (mode == 4   ? LUTHR_LUA_RUNTIME_ERR_ALLOC
-                          : mode == 1 ? LUTHR_LUA_RUNTIME_ERR_LIMIT
-                          : mode == 3 ? LUTHR_LUA_RUNTIME_CANCELLED
-                                      : LUTHR_LUA_RUNTIME_OK));
-  if (mode == 0)
+  switch (mode) {
+  case RECURSIVE:
+    require(call.status == LUTHR_LUA_RUNTIME_OK &&
+            call.lua_status == LUTHR_LUA_OK);
     require(call.value == 42 && f->contexts[1].calls == 3);
-  if (mode == 3)
+    break;
+  case BUDGET:
+    require(call.status == LUTHR_LUA_RUNTIME_ERR_LIMIT &&
+            call.lua_status == LUTHR_LUA_ERRRUN);
+    require(f->contexts[1].calls == 1 &&
+            strstr(call.error, "instruction limit"));
+    break;
+  case SHUTDOWN:
+    require(call.status == LUTHR_LUA_RUNTIME_CANCELLED &&
+            call.lua_status == LUTHR_LUA_ERRRUN);
+    require(strstr(call.error, "task stopped"));
     require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+    break;
+  case ALLOCATION:
+    require(call.status == LUTHR_LUA_RUNTIME_ERR_ALLOC &&
+            call.lua_status == LUTHR_LUA_ERRMEM);
+    require(f->failed == 2 && call.error[0] != 0);
+    provider(&call);
+    require(call.status == LUTHR_LUA_RUNTIME_OK &&
+            call.lua_status == LUTHR_LUA_OK);
+    require(call.value == 42 && call.error[0] == 0);
+    break;
+  }
+  retire_callback(f->callback);
   finish(f);
 }
 
-struct registered_call {
-  luthr_lua_callback *callback;
-  struct invocation request;
-};
-
-static void *registered_provider(void *data) {
-  struct registered_call *call = data;
-  struct invocation *req = &call->request;
-  req->status =
-      luthr_lua_callback_call(call->callback, marshal, req, &req->lua_status,
-                              req->error, sizeof(req->error));
-  return NULL;
-}
-
 static void callback_admission(struct fixture *f, int shared, int one_slot) {
-  struct registered_call calls[3];
+  struct invocation calls[3];
   pthread_t threads[2];
   struct pollfd descriptor;
   luthr_lua_scheduler_stats stats;
@@ -1059,48 +1092,39 @@ static void callback_admission(struct fixture *f, int shared, int one_slot) {
   memset(calls, 0, sizeof(calls));
   for (i = 0; i < (shared ? 1U : 3U); i++) {
     require(luthr_lua_l_loadstring(f->state, "return block()") == LUTHR_LUA_OK);
-    require(luthr_lua_callback_new(f->scheduler, f->state, shared ? 2 : 1, NULL,
-                                   &calls[i].callback) == LUTHR_LUA_RUNTIME_OK);
-    luthr_lua_pop(f->state, 1);
+    calls[i].callback = register_callback(f, shared ? 2 : 1, NULL);
   }
   if (shared)
     calls[1].callback = calls[2].callback = calls[0].callback;
   for (i = 0; i < 2; i++) {
     if (one_slot && i == 1) {
-      struct registered_call retry;
+      struct invocation retry;
       memset(&retry, 0, sizeof(retry));
       retry.callback = calls[0].callback;
-      lock(f);
-      while (f->entered != 1)
-        change(f);
-      unlock(f);
+      wait_entered(f, 1);
       /* Scheduler capacity cannot override the registration's limit. */
-      registered_provider(&retry);
-      require(retry.request.status == LUTHR_LUA_RUNTIME_BUSY);
+      provider(&retry);
+      require(retry.status == LUTHR_LUA_RUNTIME_BUSY);
     }
-    require(pthread_create(&threads[i], NULL, registered_provider, &calls[i]) ==
-            0);
+    require(pthread_create(&threads[i], NULL, provider, &calls[i]) == 0);
   }
-  lock(f);
-  while (f->entered != 2)
-    change(f);
-  unlock(f);
+  wait_entered(f, 2);
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
           LUTHR_LUA_RUNTIME_OK);
   require(stats.callbacks_active == 2 && stats.callback_limit == 2);
   require(stats.parallelism == (one_slot ? 1U : 2U));
-  registered_provider(&calls[2]);
-  require(calls[2].request.status == LUTHR_LUA_RUNTIME_BUSY);
+  provider(&calls[2]);
+  require(calls[2].status == LUTHR_LUA_RUNTIME_BUSY);
   execute(f, "collectgarbage('collect')");
   require(luthr_lua_scheduler_shutdown(f->scheduler) ==
           LUTHR_LUA_RUNTIME_PENDING);
-  registered_provider(&calls[2]);
-  require(calls[2].request.status == LUTHR_LUA_RUNTIME_ERR_CLOSED);
+  provider(&calls[2]);
+  require(calls[2].status == LUTHR_LUA_RUNTIME_ERR_CLOSED);
   require(luthr_lua_scheduler_drain(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
   release_block(f);
   for (i = 0; i < 2; i++) {
     require(pthread_join(threads[i], NULL) == 0);
-    require(calls[i].request.status == LUTHR_LUA_RUNTIME_CANCELLED);
+    require(calls[i].status == LUTHR_LUA_RUNTIME_CANCELLED);
   }
   descriptor.fd = luthr_lua_scheduler_fd(f->scheduler);
   descriptor.events = POLLIN;
@@ -1111,11 +1135,8 @@ static void callback_admission(struct fixture *f, int shared, int one_slot) {
           LUTHR_LUA_RUNTIME_OK);
   require(stats.callbacks_active == 0);
   require(luthr_lua_scheduler_shutdown(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
-  for (i = 0; i < (shared ? 1U : 3U); i++) {
-    require(luthr_lua_callback_revoke(calls[i].callback) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_callback_free(calls[i].callback) == LUTHR_LUA_RUNTIME_OK);
-  }
+  for (i = 0; i < (shared ? 1U : 3U); i++)
+    retire_callback(calls[i].callback);
   finish(f);
 }
 
@@ -1138,21 +1159,16 @@ static void callback_yield(struct fixture *f) {
               "local n=block(); ok,v=coroutine.resume(co,n); "
               "assert(ok and v==42+id); "
               "if id<2 then coroutine.yield() end; return v") == LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 2, NULL,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  f->callback = register_callback(f, 2, NULL);
   for (round = 0; round < 2; round++) {
     f->entered = f->release = 0;
     memset(calls, 0, sizeof(calls));
     for (i = 0; i < 2; i++) {
-      calls[i].fixture = f;
+      calls[i].callback = f->callback;
       calls[i].argument = round * 2 + i;
       require(pthread_create(&threads[i], NULL, provider, &calls[i]) == 0);
     }
-    lock(f);
-    while (f->entered != 2)
-      change(f);
-    unlock(f);
+    wait_entered(f, 2);
     execute(f, "collectgarbage('collect')");
     release_block(f);
     for (i = 0; i < 2; i++) {
@@ -1166,8 +1182,7 @@ static void callback_yield(struct fixture *f) {
                 calls[i].value == 42 + calls[i].argument);
     }
   }
-  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  retire_callback(f->callback);
   finish(f);
 }
 
@@ -1175,19 +1190,19 @@ static void blocked_marshal(luthr_lua_state *L, void *data) {
   struct invocation *call = data;
   require(!luthr_lua_isyieldable(L) && luthr_lua_isfunction(L, -1));
   if (!call->argument)
-    luthr_lua_pop(L, block_in(L, call->fixture));
+    luthr_lua_pop(L, block_in_task(L));
   luthr_lua_call(L, 0, 2);
   if (call->argument)
-    luthr_lua_pop(L, block_in(L, call->fixture));
+    luthr_lua_pop(L, block_in_task(L));
   call->value = (int)integer(L, -2);
   luthr_lua_toclose(L, -1);
 }
 
 static void *blocked_provider(void *data) {
   struct invocation *call = data;
-  call->status = luthr_lua_callback_call(
-      call->fixture->callback, blocked_marshal, call, &call->lua_status,
-      call->error, sizeof(call->error));
+  call->status = luthr_lua_callback_call(call->callback, blocked_marshal, call,
+                                         &call->lua_status, call->error,
+                                         sizeof(call->error));
   return NULL;
 }
 
@@ -1196,6 +1211,7 @@ static void *blocked_provider(void *data) {
  * directions of the call and retain its results across collection. */
 static void callback_handoff(struct fixture *f) {
   luthr_lua_scheduler_config config;
+  luthr_lua_task_options options = {0};
   struct invocation call;
   pthread_t thread;
   int round;
@@ -1206,16 +1222,15 @@ static void callback_handoff(struct fixture *f) {
   require(luthr_lua_l_loadstring(
               f->state, "return 42, setmetatable({}, {__close=function() "
                         "closed=closed+1 end})") == LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 1, NULL,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  options.context = f;
+  f->callback = register_callback(f, 1, &options);
   for (round = 0; round < 2; round++) {
     f->entered = f->release = 0;
     memset(&call, 0, sizeof(call));
-    call.fixture = f;
+    call.callback = f->callback;
     call.argument = round;
     require(pthread_create(&thread, NULL, blocked_provider, &call) == 0);
-    entered(f);
+    wait_entered(f, 1);
     submit(f, 0, "collectgarbage('collect'); return 1", NULL);
     require(await(f, 0, LUTHR_LUA_RUNTIME_OK).result_count == 1);
     discard(f, 0);
@@ -1223,8 +1238,7 @@ static void callback_handoff(struct fixture *f) {
     require(pthread_join(thread, NULL) == 0);
     require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
   }
-  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  retire_callback(f->callback);
   execute(f, "collectgarbage('collect'); assert(closed==2)");
   finish(f);
 }
@@ -1234,7 +1248,7 @@ static void *default_callback_invocations(void *data) {
   struct invocation call;
   unsigned i;
   memset(&call, 0, sizeof(call));
-  call.fixture = f;
+  call.callback = f->callback;
   lock(f);
   while (!f->release)
     change(f);
@@ -1259,20 +1273,15 @@ static void callback_default_budget(struct fixture *f) {
               f->state, "if (...)==1 then block() end; "
                         "local n=0; for i=1,500 do n=n+i end; "
                         "assert(n==125250); return 42") == LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 2, NULL,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  f->callback = register_callback(f, 2, NULL);
   memset(&call, 0, sizeof(call));
-  call.fixture = f;
+  call.callback = f->callback;
   /* Hold an unrestricted invocation while a second stack samples both
    * policies. The first call must finish under its original snapshot. */
   held = call;
   held.argument = 1;
   require(pthread_create(&thread, NULL, provider, &held) == 0);
-  lock(f);
-  while (!f->entered)
-    change(f);
-  unlock(f);
+  wait_entered(f, 1);
   require(luthr_lua_runtime_set_instruction_limit(f->runtime, 30) ==
           LUTHR_LUA_RUNTIME_OK);
   provider(&call);
@@ -1286,10 +1295,7 @@ static void callback_default_budget(struct fixture *f) {
   provider(&call);
   require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
   require(pthread_create(&thread, NULL, default_callback_invocations, f) == 0);
-  lock(f);
-  f->release = 1;
-  signal_change(f);
-  unlock(f);
+  release_block(f);
   do {
     require(luthr_lua_runtime_set_instruction_limit(f->runtime, 30) ==
             LUTHR_LUA_RUNTIME_OK);
@@ -1301,28 +1307,19 @@ static void callback_default_budget(struct fixture *f) {
     unlock(f);
   } while (!done);
   require(pthread_join(thread, NULL) == 0);
-  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  retire_callback(f->callback);
   finish(f);
 }
 
 static void pin_test(struct fixture *f, int cancel) {
   luthr_lua_task_result result;
-  unsigned receiving;
   init(f, 0);
   luthr_lua_register(f->state, "pinned", pinned);
   luthr_lua_register(f->state, "newpipe", pipe_new);
   execute(f, "event=newpipe()");
   submit(f, 0, "return pinned(function() return tonumber(event:recv()) end)",
          NULL);
-  do {
-    execute(f, "receiving=event:stats().waiting_receivers");
-    luthr_lua_getglobal(f->state, "receiving");
-    receiving = integer(f->state, -1);
-    luthr_lua_pop(f->state, 1);
-    if (!receiving)
-      sched_yield();
-  } while (!receiving);
+  wait_for_receiver(f);
   execute(f, "collectgarbage()");
   submit(f, 1, "return 42", NULL);
   (void)await(f, 1, LUTHR_LUA_RUNTIME_OK);
@@ -1354,15 +1351,23 @@ static void allocation_failure(struct fixture *f, int collecting) {
   f->fail_size = 16000;
   f->failing = collecting ? 1 : 2;
   if (collecting) {
+    int i;
+    result.status = LUTHR_LUA_RUNTIME_PENDING;
+    result.result_count = -123;
     result.lua_status = -123;
     require(luthr_lua_task_collect(f->tasks[0], f->state, &result) ==
             LUTHR_LUA_RUNTIME_ERR_ALLOC);
-    require(result.lua_status == -123 && f->failed == 1);
+    require(result.status == LUTHR_LUA_RUNTIME_PENDING &&
+            result.result_count == -123 && result.lua_status == -123);
+    require(f->failed == 1 && luthr_lua_gettop(f->state) == 0);
     f->failing = 0;
     require(luthr_lua_task_collect(f->tasks[0], f->state, &result) ==
             LUTHR_LUA_RUNTIME_OK);
-    require(result.result_count == 5000 && integer(f->state, 1) == 1 &&
-            integer(f->state, -1) == 5000);
+    require(result.status == LUTHR_LUA_RUNTIME_OK &&
+            result.lua_status == LUTHR_LUA_OK && result.result_count == 5000);
+    require(luthr_lua_gettop(f->state) == result.result_count);
+    for (i = 1; i <= result.result_count; ++i)
+      require(integer(f->state, i) == (unsigned)i);
     luthr_lua_settop(f->state, 0);
     require(luthr_lua_task_free(f->tasks[0]) == LUTHR_LUA_RUNTIME_OK);
   } else {
@@ -1440,10 +1445,8 @@ static void discard_without_host_stack(struct fixture *f) {
   require(luthr_lua_gettop(f->state) == (int)top);
   require(luthr_lua_tothread(f->state, 1) == children[0]);
   require(luthr_lua_tothread(f->state, 2) == children[1]);
-  for (i = 2; i < top; ++i) {
-    require(luthr_lua_isinteger(f->state, (int)i + 1));
+  for (i = 2; i < top; ++i)
     require(integer(f->state, (int)i + 1) == i);
-  }
   luthr_lua_settop(f->state, 2);
   /* Verify that discard releases the values while both handles still exist. */
   require(luthr_lua_l_dostring(
@@ -1471,10 +1474,7 @@ static void independent_native_limits(struct fixture *f) {
     options.context = peer;
     for (job = 0; job < 2; job++)
       submit(peer, job, "return block_in_task()", &options);
-    lock(peer);
-    while (peer->entered < 2)
-      change(peer);
-    unlock(peer);
+    wait_entered(peer, 2);
   }
   for (i = 0; i < 2; i++) {
     struct fixture *peer = peers[i];
@@ -1508,10 +1508,7 @@ static void thread_limit(struct fixture *f) {
           LUTHR_LUA_RUNTIME_OK);
   submit(f, 0, "return block()", NULL);
   submit(f, 1, "return block()", NULL);
-  lock(f);
-  while (f->entered == 0)
-    change(f);
-  unlock(f);
+  wait_entered(f, 1);
   require(luthr_lua_task_wait(f->tasks[1], 20, &result) ==
           LUTHR_LUA_RUNTIME_PENDING);
   lock(f);
@@ -1523,10 +1520,7 @@ static void thread_limit(struct fixture *f) {
          NULL);
   (void)await(f, 2, LUTHR_LUA_RUNTIME_OK);
   discard(f, 2);
-  lock(f);
-  while (f->entered < 2)
-    change(f);
-  unlock(f);
+  wait_entered(f, 2);
   require(luthr_lua_scheduler_set_thread_limit(f->scheduler, 3) ==
           LUTHR_LUA_RUNTIME_OK);
   require(luthr_lua_scheduler_snapshot(f->scheduler, &stats) ==
@@ -1556,10 +1550,7 @@ static void thread_limit(struct fixture *f) {
   unlock(f);
   submit(f, 0, "return block()", NULL);
   submit(f, 1, "return block()", NULL);
-  lock(f);
-  while (f->entered < 2)
-    change(f);
-  unlock(f);
+  wait_entered(f, 2);
   release_block(f);
   for (i = 0; i < 2; i++) {
     (void)await(f, i, LUTHR_LUA_RUNTIME_OK);
@@ -1606,7 +1597,8 @@ static void load_error(struct fixture *f) {
   discard(f, 0);
   require(luthr_lua_gettop(f->state) == 64);
   for (i = 0; i < 64; ++i)
-    require(luthr_lua_toboolean(f->state, i + 1) == (i & 1));
+    require(luthr_lua_isboolean(f->state, i + 1) &&
+            luthr_lua_toboolean(f->state, i + 1) == (i & 1));
   luthr_lua_settop(f->state, 0);
   finish(f);
 }
@@ -1628,7 +1620,7 @@ static void preload_registration(struct fixture *f) {
          "while package.preload[c]==nil do end; assert(require(c)==42); "
          "while package.preload[l]==nil do end; assert(require(l)==91) end",
          NULL);
-  entered(f);
+  wait_entered(f, 1);
   release_block(f);
   for (i = 1; i <= 32; ++i) {
     snprintf(name, sizeof(name), "preload_c%u", i);
@@ -1698,7 +1690,7 @@ static void raw_vm(struct fixture *f) {
          "for i=1,2000 do n=n+i end; return n end); "
          "assert(coroutine.resume(child)); return block()",
          &options);
-  entered(f);
+  wait_entered(f, 1);
   submit(f, 1,
          "local ok,n=coroutine.resume(child); assert(ok,n); "
          "assert(n==2001000); return n",
@@ -1710,17 +1702,14 @@ static void raw_vm(struct fixture *f) {
   discard(f, 0);
   require(luthr_lua_l_loadstring(f->state, "local n=...; return n+40") ==
           LUTHR_LUA_OK);
-  require(luthr_lua_callback_new(f->scheduler, f->state, 1, NULL,
-                                 &f->callback) == LUTHR_LUA_RUNTIME_OK);
-  luthr_lua_pop(f->state, 1);
+  f->callback = register_callback(f, 1, NULL);
   memset(&call, 0, sizeof(call));
-  call.fixture = f;
+  call.callback = f->callback;
   call.argument = 2;
   require(pthread_create(&thread, NULL, provider, &call) == 0);
   require(pthread_join(thread, NULL) == 0);
   require(call.status == LUTHR_LUA_RUNTIME_OK && call.value == 42);
-  require(luthr_lua_callback_revoke(f->callback) == LUTHR_LUA_RUNTIME_OK);
-  require(luthr_lua_callback_free(f->callback) == LUTHR_LUA_RUNTIME_OK);
+  retire_callback(f->callback);
   require(luthr_lua_scheduler_free(f->scheduler) == LUTHR_LUA_RUNTIME_OK);
   luthr_lua_close(f->state);
   require(f->live == 0);
@@ -1771,17 +1760,17 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "replacement") == 0)
     scheduler_replacement(f);
   else if (strcmp(argv[1], "callback") == 0)
-    callbacks(f, 0);
+    callbacks(f, RECURSIVE);
 #ifdef LUTHR_TEST_CALLBACK_ENTRY
   else if (strcmp(argv[1], "callback_retirement") == 0)
     callback_retirement(f);
 #endif
   else if (strcmp(argv[1], "callback_budget") == 0)
-    callbacks(f, 1);
+    callbacks(f, BUDGET);
   else if (strcmp(argv[1], "callback_default_budget") == 0)
     callback_default_budget(f);
   else if (strcmp(argv[1], "callback_shutdown") == 0)
-    callbacks(f, 2);
+    callbacks(f, SHUTDOWN);
   else if (strcmp(argv[1], "callback_admission") == 0)
     callback_admission(f, 0, 0);
   else if (strcmp(argv[1], "callback_yield") == 0)
@@ -1793,7 +1782,7 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "callback_shared") == 0)
     callback_admission(f, 1, 0);
   else if (strcmp(argv[1], "callback_oom") == 0)
-    callbacks(f, 4);
+    callbacks(f, ALLOCATION);
   else if (strcmp(argv[1], "pin") == 0)
     pin_test(f, 0);
   else if (strcmp(argv[1], "pin_cancel") == 0)
