@@ -1775,11 +1775,15 @@ static int __attribute__((noinline)) trystringrangecall (
 #define haslocalcaptures(ci) \
   (VM_CAPTURE && (ci)->u.l.captures != 0)
 
-/* Poll the asynchronous mask at every traced instruction. A pure count
-** interval needs no debugger entry until its last instruction. */
-l_sinline int traceinstruction (lua_State *L, CallInfo *ci, const Instruction *pc) {
-  int mask = gethookmask(L);
-  int due = 0;
+l_sinline int countdue (lua_State *L) {
+  L->hookcount = luaG_hookremaining(L) - 1u;
+  return L->hookcount == 0;
+}
+
+/* Handle the first fetch, polls, and traps other than pure counts. */
+static __attribute__((noinline)) int traceinstruction (
+    lua_State *L, CallInfo *ci, const Instruction *pc, int mask) {
+  int due;
   /* A poll can refresh the trap before vararg setup initializes the frame. */
   if (GET_OPCODE(*pc) == OP_VARARGPREP) return 0;
   if (!(mask & (LUA_MASKLINE | LUA_MASKCOUNT))) {
@@ -1787,36 +1791,37 @@ l_sinline int traceinstruction (lua_State *L, CallInfo *ci, const Instruction *p
     return 0;
   }
   ci->u.l.savedpc = pc + 1;
-  if (mask & LUA_MASKCOUNT) {
-    L->hookcount = luaG_hookremaining(L) - 1u;
-    due = L->hookcount == 0;
-  }
+  due = (mask & LUA_MASKCOUNT) && countdue(L);
   if (due || (mask & LUA_MASKLINE)) luaG_tracehook(L, mask, due);
   return 1;
 }
 
-/* fetch an instruction and prepare its execution */
-#define vmfetch()	{ \
-  ip = NULL; \
-  if (l_unlikely(--L->poll_remaining == 0)) { \
-    ptrdiff_t top = savestack(L, L->top.p); \
-    savepc(ci); \
-    if (L->top.p < ci->top.p) L->top.p = ci->top.p; \
-    L->poll_remaining = 1024; \
-    luaX_poll(L); \
-    if (L->task_nursery_pending && L->native_depth == 0) luaC_taskstep(L); \
-    updatebase(ci); \
-    L->top.p = restorestack(L, top); \
-    updatetrap(ci); \
-  } \
-  if (l_unlikely(trap)) {  /* stack reallocation or hooks? */ \
+/* Keep the count-only case at the opcode's own dispatch site. Without
+** optimization, forcing a copy per opcode inflates the native frame. */
+#if defined(__OPTIMIZE__)
+__attribute__((always_inline))
+#endif
+l_sinline int tracecount (
+    lua_State *L, CallInfo *ci, const Instruction *pc) {
+  int mask = gethookmask(L);
+  if (mask != LUA_MASKCOUNT || GET_OPCODE(*pc) == OP_VARARGPREP)
+    return traceinstruction(L, ci, pc, mask);
+  ci->u.l.savedpc = pc + 1;
+  if (countdue(L)) luaG_tracehook(L, LUA_MASKCOUNT, 1);
+  return 1;
+}
+
+/* Keep dispatch local to each opcode even when a hook fires. The
+** current instruction has already consumed a poll tick at vm_poll. */
+#define vmfetch() { \
+  if (l_unlikely(--L->poll_remaining == 0)) goto vm_poll; \
+  if (l_unlikely(trap)) { \
     ci->u.l.rootpc = NULL; \
-    trap = traceinstruction(L, ci, pc);  /* handle hooks */ \
-    updatebase(ci);  /* correct stack */ \
+    trap = tracecount(L, ci, pc); \
+    updatebase(ci); \
   } \
   ip = pc; \
-  i = *pc; \
-  pc++; \
+  i = *pc++; \
 }
 
 #define storeinstructionresults() { \

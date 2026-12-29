@@ -815,9 +815,10 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
 ** The parent remains admitted or holds a bounded claim throughout. With
 ** no user initialization and no second allocation there is no safepoint
 ** between taking the block and publishing the new stack. Keep
-** one copy of the constructor for bounded and refill entries. */
-static __attribute__((hot, noinline)) lua_State *hostthread (lua_State *L,
-                                                           int bounded) {
+** one copy of the constructor for bounded and refill entries. Align
+** its entry independently of the size of the VM dispatch loop. */
+static __attribute__((hot, noinline, aligned(128))) lua_State *hostthread (
+    lua_State *L, int bounded) {
   global_State *g = G(L);
   LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
   lua_State *thread;

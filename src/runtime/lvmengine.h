@@ -115,7 +115,26 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
   /* main loop of interpreter */
   for (;;) {
     Instruction i;  /* instruction being executed */
-    vmfetch();
+    if (l_unlikely(--L->poll_remaining == 0)) {
+     vm_poll:
+      ip = NULL;
+      ptrdiff_t top = savestack(L, L->top.p);
+      savepc(ci);
+      if (L->top.p < ci->top.p) L->top.p = ci->top.p;
+      L->poll_remaining = 1024;
+      luaX_poll(L);
+      if (L->task_nursery_pending && L->native_depth == 0) luaC_taskstep(L);
+      updatebase(ci);
+      L->top.p = restorestack(L, top);
+      updatetrap(ci);
+    }
+    if (l_unlikely(trap)) {  /* stack reallocation or hooks? */
+      ci->u.l.rootpc = NULL;
+      trap = traceinstruction(L, ci, pc, gethookmask(L));
+      updatebase(ci);  /* correct stack */
+    }
+    ip = pc;
+    i = *pc++;
     lua_assert(base == ci->func.p + 1);
     lua_assert(base <= L->top.p && L->top.p <= L->stack_last.p);
     /* for tests, invalidate top for instructions not expecting it */

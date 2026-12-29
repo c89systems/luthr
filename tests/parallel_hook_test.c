@@ -515,6 +515,22 @@ static void *run_counts(void *user) {
                     "local b = assert(string.byte('x'))\n"
                     "return n+a, b, false, type(n)\n",
                     509);
+  /* Branches alternate the dispatch sites between events. Open results
+   * grow the stack, then a vararg frame reads the relocated arguments. */
+  check_count_trace(parent,
+                    "local function pick(...)\n"
+                    "  local first = ...\n"
+                    "  return first, select('#', ...)\n"
+                    "end\n"
+                    "local n = 0\n"
+                    "for i = 1,640 do\n"
+                    "  if i & 1 == 0 then n = n+1\n"
+                    "  else n = n-1 end\n"
+                    "end\n"
+                    "local s = string.rep('x', 2048)\n"
+                    "local b,k = pick(string.byte(s, 1, -1))\n"
+                    "return n+42, b, k~=2048, type(n)\n",
+                    97);
   check_count_reset(fixture, parent);
   return NULL;
 }

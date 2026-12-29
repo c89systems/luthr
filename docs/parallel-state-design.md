@@ -1759,7 +1759,11 @@ The executing coroutine owns its remaining instruction count. A hook
 installation publishes the interval and a reset request, even when the
 mask and interval are unchanged. The interpreter checks for a reset before
 decrementing the count. It enters the debugger when the count expires or
-line tracking is enabled. A guarded read may charge a batch only when
+line tracking is enabled. With only a count hook active, each opcode can
+charge an instruction and deliver a due event at its own dispatch site.
+All sites share the VM poll routine. A due poll runs before the next
+instruction can trigger its hook.
+A guarded read may charge a batch only when
 every instruction precedes the next hook event.
 
 With only a count hook, the interpreter can finish an eligible built-in
