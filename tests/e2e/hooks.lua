@@ -17,6 +17,42 @@ for padding=0,2047 do
 end
 collectgarbage('restart')
 
+-- Compare the exact progression of a count hook with upstream, including
+-- values visible while the loop is live and a write back into its frame.
+do
+  local function fold(value,first,last,step)
+    for i=first,last,step do
+      value=(value+i)*7
+      value=value//3
+      value=value%997
+    end
+    return value
+  end
+  for _,interval in ipairs{37,127,128,511,1023,1024,1025} do
+    local ticks,trace,changed=0,0,false
+    local function sample()
+      if debug.getinfo(2,'f').func~=fold then return end
+      local _,value=debug.getlocal(2,1)
+      local name,index=debug.getlocal(2,7)
+      ticks=ticks+1
+      trace=trace*31+value
+      if name=='i' then
+        trace=trace*17+index
+        if not changed then
+          assert(debug.setlocal(2,1,-101)=='value')
+          changed=true
+        end
+      end
+    end
+    debug.sethook(sample,'',interval)
+    local down=fold(math.maxinteger,1700,-1700,-2)
+    local up=fold(math.mininteger,-1700,1700,2)
+    debug.sethook()
+    assert(ticks>0 and changed)
+    print(interval,ticks,trace,down,up)
+  end
+end
+
 do
   local function target(a,b) return a,b end
   local function operands() return 'original',nil,'extra' end

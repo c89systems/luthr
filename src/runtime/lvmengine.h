@@ -329,6 +329,15 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
         native = luaJ_countloop;
         goto runloop;
       }
+      if (trap && L->hookcount >= 8 && L->poll_remaining >= 8 &&
+          gethookmask(L) == LUA_MASKCOUNT && !ci->u.l.captures &&
+          GET_OPCODE(ip[site->words - 1]) == OP_FORLOOP) {
+        const Instruction *next = luaJ_countnumeric(L, p, base, ip, site->words);
+        if (next != NULL) {
+          pc = next;
+          vmbreak;
+        }
+      }
 #endif
       goto ordinaryloop;
     }

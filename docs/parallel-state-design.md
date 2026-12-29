@@ -1749,6 +1749,15 @@ the caller's line position on return. Call, return or line hooks require
 ordinary dispatch, as do calls without a current Lua call instruction
 when hooks are active.
 
+With a count hook alone, short integer `for` bodies can run in batches of
+up to 128 iterations. Each batch stops before the next count event or VM
+poll. Only executed instructions count, including the loop backedge and
+excluding skipped metamethods. The VM checks for hook changes at each
+iteration and restores all written registers before returning to ordinary
+dispatch. A hook can inspect or change the live locals before execution
+continues. Captured frames, noninteger inputs and unsupported operations
+use ordinary dispatch.
+
 With only an instruction-count hook active, eligible stack-only loops
 that call light C functions use the portable executor. It charges each
 instruction before the next callback can observe the count. The VM

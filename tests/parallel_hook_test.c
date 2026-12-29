@@ -434,12 +434,10 @@ static void count_builtins(lua_State *L, lua_Debug *ar) {
 
 /* A return hook forces ordinary C frames. Count events must identify the
  * same Lua instructions across a yield, open results and a caught error. */
-static void check_builtin_counts(lua_State *parent) {
-  static const char source[] = "local n = tonumber('41')\n"
-                               "local a,b = assert(n, string.byte('x'))\n"
-                               "local ok = pcall(tonumber, 'x', 1)\n"
-                               "return a+1, b, ok, type(n)\n";
-  for (int interval = 1; interval <= 5; ++interval) {
+static void check_count_trace(lua_State *parent, const char *source,
+                              int first_interval) {
+  for (int interval = first_interval; interval < first_interval + 5;
+       ++interval) {
     int expected[128];
     unsigned count = 0;
     for (int full = 1; full >= 0; --full) {
@@ -500,7 +498,23 @@ static void *run_counts(void *user) {
   lua_sethook(parent, NULL, LUA_MASKCOUNT, 1);
   if (lua_gethook(parent) != NULL || lua_gethookmask(parent) != 0)
     abort();
-  check_builtin_counts(parent);
+  check_count_trace(parent,
+                    "local n = tonumber('41')\n"
+                    "local a,b = assert(n, string.byte('x'))\n"
+                    "local ok = pcall(tonumber, 'x', 1)\n"
+                    "return a+1, b, ok, type(n)\n",
+                    1);
+  /* Yield inside a loop, then cross several poll and count boundaries. */
+  check_count_trace(parent,
+                    "local n = 0\n"
+                    "for i = -2000,2000 do\n"
+                    "  n = n+i\n"
+                    "  n = (n*3)//3\n"
+                    "end\n"
+                    "local a = assert(tonumber('42'))\n"
+                    "local b = assert(string.byte('x'))\n"
+                    "return n+a, b, false, type(n)\n",
+                    509);
   check_count_reset(fixture, parent);
   return NULL;
 }

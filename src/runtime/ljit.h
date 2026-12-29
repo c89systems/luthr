@@ -324,6 +324,8 @@ LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
                                      uint64_t field);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC unsigned luaJ_countloop (LuaLoopFrame *frame);
+LUAI_FUNC const Instruction *luaJ_countnumeric (lua_State *L, const Proto *p,
+    StkId base, const Instruction *body, unsigned words);
 LUAI_FUNC void luaJ_lowersequences (Proto *p);
 LUAI_FUNC unsigned luaJ_runsequence (lua_State *L, CallInfo *ci,
                                      const Instruction *entry, int mask);
