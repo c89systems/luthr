@@ -1,3 +1,5 @@
+#include "private/require.h"
+
 #include <laccess.h>
 #include <lauxlib.h>
 #include <ldo.h>
@@ -15,14 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(condition)                                                     \
-  do {                                                                         \
-    if (!(condition)) {                                                        \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 struct handoff {
   pthread_mutex_t mutex;
@@ -51,17 +45,15 @@ struct metadata_handoff {
   pthread_cond_t changed;
   pthread_cond_t *first_condition;
   lua_State *states[2];
-  unsigned waits[2], order[2], count;
-  int grant, first_returned, release_first, second_arrived, collect, priority;
+  unsigned first_waits, order[2], count;
+  int first_granted, release_first, second_arrived, collect, priority;
 };
 static struct metadata_handoff *metadata;
 static lua_State *frame_refill_probe;
 
 static struct handoff *handoff;
 static LuaWorld *watched;
-static pthread_mutex_t *watched_gate;
 static __thread unsigned measured, world_locks, polls, entries;
-static __thread unsigned stack_locks;
 static __thread int role;
 static struct {
   lua_State *owner, *collector;
@@ -116,14 +108,14 @@ void __real_luaQ_wait(lua_State *state, pthread_mutex_t *mutex,
 void __wrap_luaQ_wait(lua_State *state, pthread_mutex_t *mutex,
                       pthread_cond_t *changed, LuaWaiter **waiters) {
   struct metadata_handoff *fixture = metadata;
-  int index = role - 4;
-  if (fixture != NULL && index >= 0 && index < 2 &&
-      mutex == &G(state)->world.mutex) {
+  int heap_wait =
+      fixture && mutex == &G(state)->world.mutex && state->heap_waiting != 0;
+  if (heap_wait) {
     require(pthread_mutex_lock(&fixture->mutex) == 0);
-    fixture->waits[index]++;
-    if (index == 0)
+    if (state == fixture->states[0]) {
       fixture->first_condition = changed;
-    else
+      fixture->first_waits++;
+    } else if (state == fixture->states[1])
       fixture->second_arrived = 1;
     require(pthread_cond_broadcast(&fixture->changed) == 0);
     require(pthread_mutex_unlock(&fixture->mutex) == 0);
@@ -135,26 +127,23 @@ void __wrap_luaQ_wait(lua_State *state, pthread_mutex_t *mutex,
     require(pthread_mutex_unlock(&handoff->mutex) == 0);
   }
   __real_luaQ_wait(state, mutex, changed, waiters);
-  if (fixture != NULL && index == 0 && mutex == &G(state)->world.mutex) {
+  /* Pause the selected recipient only after ownership has transferred.
+   * A spurious wake before the grant must go straight back to waiting. */
+  if (heap_wait && state == fixture->states[0] && !fixture->priority &&
+      luaW_ownsheap(state)) {
     require(pthread_mutex_lock(&fixture->mutex) == 0);
-    if (fixture->grant && !fixture->first_returned) {
-      /* Delay the selected recipient before it tests ownership. A fresh
-       * entrant must not take the grant while this recipient is delayed. */
-      fixture->first_returned = 1;
-      require(pthread_cond_broadcast(&fixture->changed) == 0);
-      require(pthread_mutex_unlock(mutex) == 0);
-      while (!fixture->release_first)
-        require(pthread_cond_wait(&fixture->changed, &fixture->mutex) == 0);
-      require(pthread_mutex_unlock(&fixture->mutex) == 0);
-      require(pthread_mutex_lock(mutex) == 0);
-    } else
-      require(pthread_mutex_unlock(&fixture->mutex) == 0);
+    fixture->first_granted = 1;
+    require(pthread_cond_broadcast(&fixture->changed) == 0);
+    require(pthread_mutex_unlock(mutex) == 0);
+    while (!fixture->release_first)
+      require(pthread_cond_wait(&fixture->changed, &fixture->mutex) == 0);
+    require(pthread_mutex_unlock(&fixture->mutex) == 0);
+    require(pthread_mutex_lock(mutex) == 0);
+    require(luaW_ownsheap(state));
   }
 }
 
 int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
-  if (measured && mutex == watched_gate)
-    stack_locks++;
   if (measured && watched != NULL && mutex == &watched->mutex)
     world_locks++;
   return __real_pthread_mutex_lock(mutex);
@@ -246,8 +235,8 @@ static void no_requests(lua_State *state) {
 static void stack_admission(lua_State *state) {
   unsigned i;
   lua_gc(state, LUA_GCSTOP);
-  watched_gate = &G(state)->world.mutex;
-  stack_locks = 0;
+  watched = &G(state)->world;
+  world_locks = 0;
   measured++;
   for (i = 0; i < 100; i++) {
     lua_pushinteger(state, i);
@@ -255,10 +244,9 @@ static void stack_admission(lua_State *state) {
     lua_pop(state, 1);
   }
   measured--;
-  fprintf(stderr, "uncontended stack admission: %u OS mutex locks\n",
-          stack_locks);
-  require(stack_locks == 0);
-  watched_gate = NULL;
+  fprintf(stderr, "uncontended stack admission: %u world locks\n", world_locks);
+  require(world_locks == 0);
+  watched = NULL;
 }
 
 static void allocation_admission(lua_State *state) {
@@ -1143,7 +1131,6 @@ static void *metadata_worker(void *context) {
   unsigned index = (unsigned)(uintptr_t)context;
   struct metadata_handoff *fixture = metadata;
   lua_State *state = fixture->states[index];
-  role = (int)index + 4;
   if (index == 1 && fixture->collect) {
     require(lua_gc(state, LUA_GCCOLLECT) == 0);
     metadata_order(fixture, index);
@@ -1160,11 +1147,25 @@ static void *metadata_worker(void *context) {
   return NULL;
 }
 
+static void start_contender(struct metadata_handoff *fixture,
+                            pthread_t *second) {
+  require(pthread_create(second, NULL, metadata_worker, (void *)(uintptr_t)1) ==
+          0);
+  require(pthread_mutex_lock(&fixture->mutex) == 0);
+  while (!fixture->second_arrived)
+    require(pthread_cond_wait(&fixture->changed, &fixture->mutex) == 0);
+  require(fixture->count == 0);
+  if (!fixture->priority) {
+    fixture->release_first = 1;
+    require(pthread_cond_broadcast(&fixture->changed) == 0);
+  }
+  require(pthread_mutex_unlock(&fixture->mutex) == 0);
+}
+
 static void metadata_handoff(lua_State *state, int spurious, int collect,
                              int priority) {
   struct metadata_handoff fixture = {0};
   pthread_t first, second;
-  int bypassed;
   require(pthread_mutex_init(&fixture.mutex, NULL) == 0);
   require(pthread_cond_init(&fixture.changed, NULL) == 0);
   fixture.states[0] = lua_newthread(state);
@@ -1177,61 +1178,38 @@ static void metadata_handoff(lua_State *state, int spurious, int collect,
   require(pthread_create(&first, NULL, metadata_worker, (void *)(uintptr_t)0) ==
           0);
   require(pthread_mutex_lock(&fixture.mutex) == 0);
-  while (fixture.waits[0] == 0)
+  while (fixture.first_waits == 0)
     require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
   require(pthread_mutex_unlock(&fixture.mutex) == 0);
   if (priority) {
-    /* Queue the collector behind an ordinary waiter before granting either.
-     * Its admission must precede the refill, without a timing assumption. */
-    require(pthread_create(&second, NULL, metadata_worker,
-                           (void *)(uintptr_t)1) == 0);
-    require(pthread_mutex_lock(&fixture.mutex) == 0);
-    while (!fixture.second_arrived)
-      require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
-    require(pthread_mutex_unlock(&fixture.mutex) == 0);
-    luaW_heapleave(state);
-    luaX_unlockstate(state);
-    require(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
-    require(fixture.count == 2 && fixture.order[0] == 1 &&
-            fixture.order[1] == 0);
-    metadata = NULL;
-    require(pthread_cond_destroy(&fixture.changed) == 0);
-    require(pthread_mutex_destroy(&fixture.mutex) == 0);
-    return;
-  }
-  if (spurious) {
+    /* A collector arriving second must be admitted before the refill. */
+    start_contender(&fixture, &second);
+  } else if (spurious) {
+    unsigned before;
     require(pthread_mutex_lock(&G(state)->world.mutex) == 0);
+    before = fixture.first_waits;
     require(pthread_cond_broadcast(fixture.first_condition) == 0);
     require(pthread_mutex_unlock(&G(state)->world.mutex) == 0);
     require(pthread_mutex_lock(&fixture.mutex) == 0);
-    while (fixture.waits[0] < 2)
+    while (fixture.first_waits == before)
       require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
     require(pthread_mutex_unlock(&fixture.mutex) == 0);
   }
-  require(pthread_mutex_lock(&fixture.mutex) == 0);
-  fixture.grant = 1;
-  require(pthread_mutex_unlock(&fixture.mutex) == 0);
   luaW_heapleave(state);
   luaX_unlockstate(state);
-  require(pthread_mutex_lock(&fixture.mutex) == 0);
-  while (!fixture.first_returned)
-    require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
-  require(pthread_mutex_unlock(&fixture.mutex) == 0);
-  require(pthread_create(&second, NULL, metadata_worker,
-                         (void *)(uintptr_t)1) == 0);
-  require(pthread_mutex_lock(&fixture.mutex) == 0);
-  while (!fixture.second_arrived)
-    require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
-  bypassed = fixture.count != 0;
-  fixture.release_first = 1;
-  require(pthread_cond_broadcast(&fixture.changed) == 0);
-  require(pthread_mutex_unlock(&fixture.mutex) == 0);
+  if (!priority) {
+    require(pthread_mutex_lock(&fixture.mutex) == 0);
+    while (!fixture.first_granted)
+      require(pthread_cond_wait(&fixture.changed, &fixture.mutex) == 0);
+    require(pthread_mutex_unlock(&fixture.mutex) == 0);
+    start_contender(&fixture, &second);
+  }
   require(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
   metadata = NULL;
   require(pthread_cond_destroy(&fixture.changed) == 0);
   require(pthread_mutex_destroy(&fixture.mutex) == 0);
-  require(!bypassed && fixture.count == 2 && fixture.order[0] == 0 &&
-          fixture.order[1] == 1);
+  require(fixture.count == 2 && fixture.order[0] == (unsigned)priority &&
+          fixture.order[1] == (unsigned)!priority);
 }
 
 struct metadata_counter {
