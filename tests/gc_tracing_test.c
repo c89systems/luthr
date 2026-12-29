@@ -11,6 +11,7 @@
 #include <lstackapi.h>
 #include <lstate.h>
 #include <ltable.h>
+#include <ltablestorage.h>
 #include <lualib.h>
 #include <pthread.h>
 #include <sched.h>
@@ -42,6 +43,12 @@ static unsigned weak_deferred_seen, weak_rescans, weak_target_scanned;
 static unsigned weak_round_stops;
 static unsigned weak_retries[TRACE_VERIFY + 1];
 static int retry_weak;
+static struct weak_storage_wait {
+  lua_State *reader, *writer;
+  GCObject *table;
+  LuaTableRetirement *retired;
+  int started;
+} *weak_storage;
 static struct parallel_scan {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
@@ -166,6 +173,16 @@ int __real_luaA_tryscan(lua_State *, GCObject *);
 int __wrap_luaA_tryscan(lua_State *state, GCObject *object) {
   int acquired;
   unsigned phase = luaC_tracephase(G(state));
+  struct weak_storage_wait *storage = weak_storage;
+  if (storage != NULL && state == storage->reader && object == storage->table &&
+      (phase == TRACE_EPHEMERONS || phase == TRACE_VALUES ||
+       phase == TRACE_CLEAR) && !luaW_iscollector(state) &&
+      !__atomic_exchange_n(&storage->started, 1, __ATOMIC_RELEASE)) {
+    /* The reader is still admitted at the old storage epoch. Let the
+     * writer claim the weak table and park before this batch retries it. */
+    while (!(luaW_control(&G(state)->world) & LUA_WORLD_STORAGE_WAIT))
+      sched_yield();
+  }
   if (retry_weak && !luaW_iscollector(state) && object->tt == LUA_VTABLE &&
       (phase == TRACE_EPHEMERONS || phase == TRACE_VALUES ||
        phase == TRACE_CLEAR) &&
@@ -1344,6 +1361,65 @@ static void weak_retry(void) {
   lua_close(L);
 }
 
+static void *retire_weak_storage(void *context) {
+  struct weak_storage_wait *storage = context;
+  lua_State *L = storage->writer;
+  LuaObjectScope scope;
+  while (!__atomic_load_n(&storage->started, __ATOMIC_ACQUIRE))
+    sched_yield();
+  lua_lock(L);
+  luaA_begin(L, storage->table, &scope);
+  luaHS_publish(L, storage->retired, 0);
+  luaHS_reclaim(L, LUAHS_DRAIN);
+  luaA_end(L, &scope);
+  lua_unlock(L);
+  return NULL;
+}
+
+static void weak_storage_progress(void) {
+  lua_State *L = newstate();
+  struct weak_storage_wait storage = {.reader = L};
+  pthread_t writer;
+  lua_newtable(L);
+  storage.table = (GCObject *)lua_topointer(L, 1);
+  lua_newtable(L); /* the live key stays independently rooted */
+  lua_pushvalue(L, 2);
+  lua_newtable(L);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, -2, 1);
+  lua_rawset(L, 1);
+  lua_newtable(L); /* the dead key requires a weak retry */
+  lua_newtable(L);
+  lua_rawset(L, 1);
+  lua_newtable(L);
+  lua_pushliteral(L, "k");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, 1);
+  storage.writer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, storage.writer, 1);
+
+  lua_lock(L);
+  storage.retired = luaM_new(L, LuaTableRetirement);
+  *storage.retired = (LuaTableRetirement){0};
+  storage.retired->nodes = luaM_malloc_(L, 4096, 0);
+  storage.retired->node_bytes = 4096;
+  lua_unlock(L);
+
+  weak_storage = &storage;
+  require(pthread_create(&writer, NULL, retire_weak_storage, &storage) == 0);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(__atomic_load_n(&storage.started, __ATOMIC_ACQUIRE));
+  require(pthread_join(writer, NULL) == 0);
+  weak_storage = NULL;
+
+  lua_pushvalue(L, 2);
+  require(lua_rawget(L, 1) == LUA_TTABLE);
+  require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 42);
+  lua_close(L);
+}
+
 static void *parallel_finisher(void *context) {
   struct parallel_scan *scan = context;
   require(lua_gc(scan->finisher, LUA_GCCOLLECT) == 0);
@@ -1521,6 +1597,8 @@ int main(int argc, char **argv) {
     read_before_weakening(strcmp(argv[1], "weaken_array_after_read") == 0);
   else if (strcmp(argv[1], "weak_retry") == 0)
     weak_retry();
+  else if (strcmp(argv[1], "weak_storage_progress") == 0)
+    weak_storage_progress();
   else if (strcmp(argv[1], "weak_stamp_wrap") == 0)
     weak_stamp_wrap();
   else if (strcmp(argv[1], "page_frontier") == 0)

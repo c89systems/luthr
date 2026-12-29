@@ -3883,6 +3883,11 @@ static lu_mem traceslice (lua_State *L, uint64_t epoch, lu_mem budget,
           luaC_advancetrace(L);
         break;
       }
+      /* A table writer can hold the layout while it waits for old storage
+      ** readers. This batch has returned every borrowed view. Publish that
+      ** boundary before retrying a weak table owned by the parked writer. */
+      if (l_unlikely(luaW_control(&g->world) & LUA_WORLD_STORAGE_WAIT))
+        luaHS_quiescent(L);
       luaX_pollrequests(L);
       luaQ_poll(L);
       if (done == 0) waittraceprogress(L, epoch);
