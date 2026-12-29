@@ -2513,19 +2513,27 @@ static void check_reads(lua_State *L) {
   }
   check_resumes(L, ref);
   luaL_unref(L, LUA_REGISTRYINDEX, ref);
-  /* On a miss, the metamethod must run exactly once and keep its error. */
-  require(luaL_dostring(L, "local seen = 0\n"
-                           "local t = setmetatable({key = 42}, {__index = "
-                           "function() seen = seen + 1; error(seen, 0) end})\n"
-                           "return function(k) return t[k] end") == LUA_OK);
+  /* A short string miss after a hit must replay the original call once.
+   * Alternate with a non-string key and check the metamethod's error. */
+  require(luaL_dostring(L,
+                        "local seen = 0\n"
+                        "local t = setmetatable({key = 42}, {__index = "
+                        "function(_, k) seen = seen + 1; "
+                        "assert(k == (seen%2 == 1 and 'missing' or seen)); "
+                        "error(seen, 0) end})\n"
+                        "return function(k) return t.key, t[k] end") == LUA_OK);
   ref = luaL_ref(L, LUA_REGISTRYINDEX);
   for (int i = 1; i <= 32; ++i) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
     lua_pushstring(L, "key");
-    require(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 42);
-    lua_pop(L, 1);
+    require(lua_pcall(L, 1, 2, 0) == LUA_OK);
+    require(lua_tointeger(L, -2) == 42 && lua_tointeger(L, -1) == 42);
+    lua_pop(L, 2);
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
-    lua_pushinteger(L, i);
+    if (i % 2)
+      lua_pushliteral(L, "missing");
+    else
+      lua_pushinteger(L, i);
     require(lua_pcall(L, 1, 1, 0) == LUA_ERRRUN && lua_tointeger(L, -1) == i);
     lua_pop(L, 1);
   }

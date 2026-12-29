@@ -6751,9 +6751,8 @@ int luaH_absentshort (Table *table, TString *key) {
 
 /* A short storage ticket cannot wait for a writer or walk a collision
 ** chain of arbitrary length. A miss may need a Lua metamethod. */
-int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value) {
-  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
-  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+int luaH_probenonflat (global_State *g, Table *table, Node *nodes, uint64_t layout,
+                       TString *key, TValue *value) {
   LuaHashDirectory *dir;
   LuaHashPart *part = NULL;
   uint64_t revision = 0;
@@ -6769,8 +6768,7 @@ int luaH_probeshort (global_State *g, Table *table, TString *key, TValue *value)
     if (revision & 1) return 0;
     nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   }
-  else if (!(layout & LUA_TABLE_SPLIT_VALUES))
-    return readflatshort(table, nodes, key, layout, value);
+  else lua_assert(layout & LUA_TABLE_SPLIT_VALUES);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, value, &tag, layout, part, revision,
                           part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag) ? -1 : 0;

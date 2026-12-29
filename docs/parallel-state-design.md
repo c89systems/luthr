@@ -181,6 +181,12 @@ For a direct host read, a storage ticket retains the array. A miss or layout
 change discards the scratch values and restarts ordinary execution with
 the original stack and hook count.
 
+For an interned short string, the guarded reader checks up to four nodes
+in a flat hash and validates the table layout before accepting a hit.
+Records, partitioned hashes and split values use their own read protocols.
+An unresolved lookup returns to ordinary dispatch so that a missing key
+can invoke `__index` with the original receiver and key.
+
 Each call evaluates the verified body from its current arguments,
 captures and table entries. Scratch registers belong to that invocation.
 The VM keeps no history of the inputs or computed results for later calls.

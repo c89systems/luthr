@@ -614,9 +614,8 @@ l_sinline int luaH_absentmethod (lua_State *L, Table *mt, unsigned event) {
   }
   return luaH_absentshort(mt, G(L)->tmname[event]);
 }
-/* A positive result is a one-based flat slot. Other hits return -1
-** and zero means the lookup needs ordinary dispatch. */
-LUAI_FUNC int luaH_probeshort (global_State *, Table *, TString *, TValue *);
+LUAI_FUNC int luaH_probenonflat (global_State *, Table *, Node *, uint64_t,
+                                TString *, TValue *);
 
 /* The value tag orders insertion into a tombstone. The caller retains
 ** this flat image and validates its layout after sampling the payload. */
@@ -662,6 +661,23 @@ l_sinline __attribute__((always_inline)) int luaH_scanflatshort (
   return 0;
 }
 
+l_sinline int luaH_plainhash (const Node *nodes, uint64_t layout) {
+  return !(layout & (1 | LUA_TABLE_SPLIT_VALUES)) &&
+         !(cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG));
+}
+
+/* A storage ticket retains the sampled image through validation. A positive
+** result is a one-based flat slot. Other hits return -1 and zero means the
+** lookup needs ordinary dispatch. */
+l_sinline __attribute__((always_inline)) int luaH_probeshort (
+    global_State *g, Table *table, TString *key, TValue *value) {
+  uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
+  Node *nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
+  if (luaH_plainhash(nodes, layout))
+    return luaH_scanflatshort(table, nodes, key, layout, value, 0);
+  return luaH_probenonflat(g, table, nodes, layout, key, value);
+}
+
 /* A managed reader can probe a shared flat image without retaining
 ** a bucket pointer. The caller excludes tracing or discards the result. */
 l_sinline __attribute__((always_inline)) int luaH_scanfield (
@@ -672,9 +688,7 @@ l_sinline __attribute__((always_inline)) int luaH_scanfield (
     return 0;
   layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   nodes = __atomic_load_n(&table->node, __ATOMIC_ACQUIRE);
-  if ((layout & (1 | LUA_TABLE_SPLIT_VALUES)) ||
-      (cast(uintptr_t, nodes) & (LUA_RECORD_TAG | LUA_HASH_DIRECTORY_TAG)))
-    return 0;
+  if (!luaH_plainhash(nodes, layout)) return 0;
   return luaH_scanflatshort(table, nodes, key, layout, value, indexing);
 }
 
