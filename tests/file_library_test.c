@@ -1,12 +1,11 @@
 #define _GNU_SOURCE
-#include "private/moving_allocator.h"
+#include "private/runtime_fixture.h"
 #include <errno.h>
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
 #include <luthr/tasks.h>
 #include <pthread.h>
 #include <sched.h>
@@ -17,16 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 struct fixture {
   lua_State *state, *line_reader, *writer;
-  luthr_lua_runtime *runtime;
   const char *mode, *directory;
   char *path;
   struct moving_allocator alloc;
@@ -92,18 +83,6 @@ size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
     require(status == 0);
   }
   return __real_fwrite(data, size, count, file);
-}
-static int capture(void *state) {
-  active->state = state;
-  return 0;
-}
-static void execute(lua_State *state, const char *source) {
-  int status = luaL_loadstring(state, source);
-  if (status == LUA_OK)
-    status = lua_pcall(state, 0, 0, 0);
-  if (status != LUA_OK)
-    fprintf(stderr, "file library: %s\n", lua_tostring(state, -1));
-  require(status == LUA_OK);
 }
 
 static void check_process_status(lua_State *state) {
@@ -653,7 +632,6 @@ static void stdin_case(struct fixture *test) {
 static void *run(void *context) {
   static const char source[] = "return marker,42,nil,7\n";
   struct fixture *test = context;
-  lua_State *state;
   size_t size = strlen(test->directory) + 40;
   int descriptor;
   test->path = malloc(size);
@@ -662,23 +640,9 @@ static void *run(void *context) {
                    test->directory) > 0);
   descriptor = mkstemp(test->path);
   require(descriptor >= 0 && close(descriptor) == 0);
-  if (strstr(test->mode, "facade")) {
-    static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
-    require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(
-                test->runtime, "fixture", capture) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(test->runtime, load, sizeof(load) - 1,
-                                         "file-library", 0, NULL,
-                                         0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
-    require(test->state != NULL);
-    luaL_openlibs(test->state);
-  }
-  state = test->state;
+  struct test_runtime vm = open_test_runtime(test->mode, &test->alloc, 0);
+  lua_State *state = vm.state;
+  test->state = state;
   if (strstr(test->mode, "generational"))
     lua_gc(state, LUA_GCGEN);
   lua_pushstring(state, test->path);
@@ -766,10 +730,7 @@ static void *run(void *context) {
   else
     oom(test);
   require(state->native_roots == NULL && state->object_scopes == NULL);
-  if (test->runtime)
-    luthr_lua_runtime_free(test->runtime);
-  else
-    lua_close(state);
+  close_test_runtime(vm);
   if (test->alloc.live != 0 || test->opened != test->closed)
     fprintf(stderr, "file cleanup: live=%zu opened=%u closed=%u\n",
             test->alloc.live, test->opened, test->closed);

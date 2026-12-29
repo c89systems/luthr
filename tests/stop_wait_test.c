@@ -1,28 +1,19 @@
-#include "private/moving_allocator.h"
+#include "private/runtime_fixture.h"
 
 #include <lauxlib.h>
 #include <ldo.h>
 #include <lpipe.h>
 #include <ltask.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   lua_State *main;
-  luthr_lua_runtime *runtime;
   LuaTaskRoot tasks[3];
   LuaExecution executions[3];
   const char *mode;
@@ -117,18 +108,6 @@ void __wrap_luaQ_interrupt(LuaStopWait *wait) {
   }
   unlock(active);
   __real_luaQ_interrupt(wait);
-}
-static int capture(void *state) {
-  active->main = state;
-  return 0;
-}
-static void execute(lua_State *state, const char *source) {
-  int status = luaL_loadstring(state, source);
-  if (status == LUA_OK)
-    status = lua_pcall(state, 0, 0, 0);
-  if (status != LUA_OK)
-    fprintf(stderr, "stop wait: %s\n", lua_tostring(state, -1));
-  require(status == LUA_OK);
 }
 static int cleanup(lua_State *state) {
   (void)state;
@@ -247,26 +226,11 @@ static void *run(void *context) {
   int cleaning = strstr(test->mode, "cleanup") != NULL;
   int shutdown = strstr(test->mode, "shutdown") != NULL;
   int target_collected = 0;
-  lua_State *state;
   require(pthread_mutex_init(&test->mutex, NULL) == 0);
   require(pthread_cond_init(&test->changed, NULL) == 0);
-  if (strstr(test->mode, "facade")) {
-    static const unsigned char source[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
-    require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(
-                test->runtime, "fixture", capture) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(test->runtime, source,
-                                         sizeof(source) - 1, "stop-wait", 0,
-                                         NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
-    require(test->main != NULL);
-    luaL_openlibs(test->main);
-  }
-  state = test->main;
+  struct test_runtime vm = open_test_runtime(test->mode, &test->alloc, 0);
+  lua_State *state = vm.state;
+  test->main = state;
   if (strstr(test->mode, "generational"))
     lua_gc(state, LUA_GCGEN);
   luaQ_pushmanaged(state, cleanup, 0);
@@ -454,10 +418,7 @@ static void *run(void *context) {
   execute(state, "token=nil");
   gc(test);
   require(test->finalized == 1 && G(state)->tasks == NULL);
-  if (test->runtime)
-    luthr_lua_runtime_free(test->runtime);
-  else
-    lua_close(state);
+  close_test_runtime(vm);
   require(test->alloc.live == 0);
   require(pthread_cond_destroy(&test->changed) == 0);
   require(pthread_mutex_destroy(&test->mutex) == 0);

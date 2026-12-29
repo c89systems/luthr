@@ -1,23 +1,15 @@
-#include "private/moving_allocator.h"
+#include "private/runtime_fixture.h"
 
 #include <fenv.h>
 #include <lapi.h>
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 struct input {
   char *bytes;
   size_t size;
@@ -25,7 +17,6 @@ struct input {
 };
 struct fixture {
   lua_State *state;
-  luthr_lua_runtime *runtime;
   const char *mode;
   struct moving_allocator alloc;
   size_t external, external_peak;
@@ -35,18 +26,6 @@ struct fixture {
   pthread_t carrier;
 };
 static struct fixture *active;
-static int capture(void *state) {
-  active->state = state;
-  return 0;
-}
-static void execute(lua_State *state, const char *source) {
-  int code = luaL_loadstring(state, source);
-  if (code == LUA_OK)
-    code = lua_pcall(state, 0, 0, 0);
-  if (code != LUA_OK)
-    fprintf(stderr, "load library: %s\n", lua_tostring(state, -1));
-  require(code == LUA_OK);
-}
 static int finalize(lua_State *state) {
   (void)state;
   active->finalized++;
@@ -461,25 +440,9 @@ static void changing_rounding(lua_State *state) {
 
 static void *run(void *context) {
   struct fixture *test = context;
-  lua_State *state;
-  int facade = strstr(test->mode, "facade") != NULL;
-  if (facade) {
-    static const unsigned char src[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
-    require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(
-                test->runtime, "fixture", capture) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(test->runtime, src, sizeof(src) - 1,
-                                         "load-library", 0, NULL,
-                                         0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    test->state = lua_newstate(moving_realloc, &test->alloc, 0);
-    require(test->state != NULL);
-    luaL_openlibs(test->state);
-  }
-  state = test->state;
+  struct test_runtime vm = open_test_runtime(test->mode, &test->alloc, 0);
+  lua_State *state = vm.state;
+  test->state = state;
   if (strstr(test->mode, "generational"))
     (void)lua_gc(state, LUA_GCGEN);
   if (strstr(test->mode, "semantics")) {
@@ -539,10 +502,7 @@ static void *run(void *context) {
   else
     oom(test);
   require(state->native_roots == NULL && state->object_scopes == NULL);
-  if (facade)
-    luthr_lua_runtime_free(test->runtime);
-  else
-    lua_close(state);
+  close_test_runtime(vm);
   require(test->alloc.live == 0);
   return NULL;
 }

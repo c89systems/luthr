@@ -1,7 +1,7 @@
+#include "private/runtime_fixture.h"
 #include <lauxlib.h>
 #include <lstate.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,19 +10,11 @@
 struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
-  lua_State *main, *caller;
-  luthr_lua_runtime *runtime;
+  lua_State *caller;
   int armed, entered, release, status, results, finalized;
   const char *mode;
 };
 static struct fixture *active;
-#define require(condition)                                                     \
-  do {                                                                         \
-    if (!(condition)) {                                                        \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 int __real_luaX_joinpair(lua_State *, lua_State *);
 int __wrap_luaX_joinpair(lua_State *state, lua_State *thread) {
   struct fixture *test = active;
@@ -46,10 +38,6 @@ int __wrap_luaX_joinpair(lua_State *state, lua_State *thread) {
   luaW_restoreapi(suspended);
   return __real_luaX_joinpair(state, thread);
 }
-static int capture(void *context) {
-  active->main = context;
-  return 0;
-}
 static int finalize(lua_State *state) {
   unsigned *token = lua_touserdata(state, 1);
   require(token != NULL && *token == 12345);
@@ -64,27 +52,11 @@ static void *invoke(void *context) {
 }
 static void *run(void *context) {
   struct fixture *test = context;
-  lua_State *state, *replacement;
+  lua_State *replacement;
   pthread_t caller;
   unsigned *token;
-  int facade = strstr(test->mode, "facade") != NULL;
-  if (facade) {
-    static const unsigned char source[] = "require('fixture')";
-    require(luthr_lua_runtime_new(&test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(
-                test->runtime, "fixture", capture) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_set_instruction_limit(test->runtime, 10000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(test->runtime, source,
-                                         sizeof(source) - 1, "control-snapshot",
-                                         0, NULL, 0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    test->main = luaL_newstate();
-    require(test->main != NULL);
-    luaL_openlibs(test->main);
-  }
-  state = test->main;
+  struct test_runtime vm = open_test_runtime(test->mode, NULL, 10000);
+  lua_State *state = vm.state;
   if (strstr(test->mode, "generational") != NULL)
     (void)lua_gc(state, LUA_GCGEN);
   token = lua_newuserdatauv(state, sizeof(*token), 0);
@@ -138,10 +110,7 @@ static void *run(void *context) {
               "assert(coroutine.wrap(function() return 42 end)()==42)") ==
           LUA_OK);
   require(lua_pcall(state, 0, 0, 0) == LUA_OK);
-  if (facade)
-    luthr_lua_runtime_free(test->runtime);
-  else
-    lua_close(state);
+  close_test_runtime(vm);
   require(test->finalized == 1);
   return NULL;
 }

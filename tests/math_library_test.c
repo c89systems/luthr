@@ -1,21 +1,13 @@
-#include "private/moving_allocator.h"
+#include "private/runtime_fixture.h"
 
 #include <laccess.h>
 #include <lauxlib.h>
 #include <lualib.h>
-#include <luthr/lua_runtime.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define require(condition)                                                     \
-  do {                                                                         \
-    if (!(condition)) {                                                        \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 enum { DRAWS = 256 };
 struct actor {
   lua_State *state;
@@ -27,8 +19,6 @@ struct fixture {
   pthread_mutex_t mutex;
   pthread_cond_t changed;
   pthread_barrier_t start;
-  lua_State *main;
-  luthr_lua_runtime *runtime;
   struct actor actors[2];
   lua_Integer values[2][DRAWS], expected[2 * DRAWS];
   const char *mode;
@@ -55,18 +45,6 @@ void __wrap_luaA_beginpayload(lua_State *state, Udata *object,
     require(pthread_mutex_unlock(&active->mutex) == 0);
     luaX_lockstate(state);
   }
-}
-static int capture(void *context) {
-  active->main = context;
-  return 0;
-}
-static void execute(lua_State *state, const char *source) {
-  int status = luaL_loadstring(state, source);
-  if (status == LUA_OK)
-    status = lua_pcall(state, 0, 0, 0);
-  if (status != LUA_OK)
-    fprintf(stderr, "math library: %s\n", lua_tostring(state, -1));
-  require(status == LUA_OK);
 }
 static int emit(lua_State *state) {
   require(current != NULL && current->count < current->limit);
@@ -120,27 +98,8 @@ static const char golden[] =
     "0xcf06a4c0bbf1a2a0,0x94a61833292392a8,0x3bc82c7dbb5fde6b}";
 static void *run(void *context) {
   struct fixture *test = context;
-  int facade = strstr(test->mode, "facade") != NULL;
-  lua_State *state;
-  if (facade) {
-    static const unsigned char load[] = "require('fixture')";
-    luthr_lua_runtime_allocator_config config = moving_config(&test->alloc);
-    require(luthr_lua_runtime_new_with_allocator(&test->runtime, &config) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_openlibs(test->runtime) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_register_c_module(
-                test->runtime, "fixture", capture) == LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_set_instruction_limit(test->runtime, 2000000) ==
-            LUTHR_LUA_RUNTIME_OK);
-    require(luthr_lua_runtime_run_buffer(test->runtime, load, sizeof(load) - 1,
-                                         "math-library", 0, NULL,
-                                         0) == LUTHR_LUA_RUNTIME_OK);
-  } else {
-    test->main = lua_newstate(moving_realloc, &test->alloc, 0);
-    require(test->main != NULL);
-    luaL_openlibs(test->main);
-  }
-  state = test->main;
+  struct test_runtime vm = open_test_runtime(test->mode, &test->alloc, 2000000);
+  lua_State *state = vm.state;
   lua_pushcfunction(state, emit);
   lua_setglobal(state, "emit");
   lua_pushcfunction(state, new_math);
@@ -348,10 +307,7 @@ static void *run(void *context) {
     }
   }
   require(state->object_scopes == NULL && state->native_roots == NULL);
-  if (facade)
-    luthr_lua_runtime_free(test->runtime);
-  else
-    lua_close(state);
+  close_test_runtime(vm);
   require(test->alloc.live == 0);
   return NULL;
 }
