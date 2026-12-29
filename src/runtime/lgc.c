@@ -4192,14 +4192,14 @@ static int markstep (lua_State *L, l_mem debt, int concurrent, int user,
   lu_mem host = 0;
   uint64_t epoch;
   lua_assert(young ? luaC_state(g) == GCSpropagate : (arming && budget != 0));
-  /* A small host graph can finish before idle carriers would join it.
+  /* A small host graph can finish before the next coroutine needs
+  ** allocation barriers, even when there are no idle carriers to help.
   ** Limit extra work to the last live estimate and a bounded batch count.
   ** Only this execution delays its own wakeups. Other publishers and
   ** already running helpers can still share every batch. */
   if (arming && !young && !user && g->GCcyclelive > 0 &&
       g->GCcyclelive <= 16 * LUA_GC_ASSIST_BYTES &&
       cast(lu_mem, g->GCcyclelive) > budget && luaC_defaultsteps(g) &&
-      __atomic_load_n(&g->scheduler_slots, __ATOMIC_RELAXED) > 1 &&
       luaQ_current() == NULL) {
     host = cast(lu_mem, g->GCcyclelive);
     driver->host_mark = 1;

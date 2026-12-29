@@ -343,20 +343,22 @@ static void automatic_step(lua_State *L, void *unused) {
 
 enum host_slice { COMPACT, SMALL_STEP, INTERRUPTED, BATCH_LIMIT, LARGE_HEAP };
 
-static void host_mark(enum host_slice kind) {
+static void host_mark(enum host_slice kind, unsigned slots) {
   unsigned length = kind == LARGE_HEAP    ? 16000
                     : kind == BATCH_LIMIT ? 3200
                                           : 1200;
   lua_State *L = luaL_newstate();
   luthr_lua_scheduler_config config = {0};
-  luthr_lua_scheduler *scheduler;
+  luthr_lua_scheduler *scheduler = NULL;
   require(L != NULL);
   lua_gc(L, LUA_GCINC);
   lua_gc(L, LUA_GCSTOP);
   host_driver = L;
-  config.parallelism = 2;
-  require(luthr_lua_scheduler_new(L, &config, &scheduler) ==
-          LUTHR_LUA_RUNTIME_OK);
+  if (slots) {
+    config.parallelism = slots;
+    require(luthr_lua_scheduler_new(L, &config, &scheduler) ==
+            LUTHR_LUA_RUNTIME_OK);
+  }
   lua_createtable(L, (int)length, 0);
   for (unsigned i = 1; i <= length; ++i) {
     lua_createtable(L, 1, 0);
@@ -394,7 +396,8 @@ static void host_mark(enum host_slice kind) {
     require(lua_tointeger(L, -1) == (lua_Integer)i);
     lua_pop(L, 2);
   }
-  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  if (scheduler)
+    require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
   host_driver = NULL;
   lua_close(L);
 }
@@ -1594,11 +1597,13 @@ int main(int argc, char **argv) {
   require(argc == 2);
   if (strcmp(argv[1], "initial_mark") == 0) {
     lu_mem quota = LUA_GC_ASSIST_BYTES;
-    host_mark(COMPACT);
-    host_mark(SMALL_STEP);
-    host_mark(INTERRUPTED);
-    host_mark(BATCH_LIMIT);
-    host_mark(LARGE_HEAP);
+    for (unsigned slots = 0; slots <= 2; ++slots) {
+      host_mark(COMPACT, slots);
+      host_mark(SMALL_STEP, slots);
+      host_mark(INTERRUPTED, slots);
+      host_mark(BATCH_LIMIT, slots);
+      host_mark(LARGE_HEAP, slots);
+    }
     require(initial_mark(AUTOMATIC, 0, 0, 1) >= quota);
     require(initial_mark(EXPLICIT, 0, 0, 1) < quota);
     require(initial_mark(STOPPED, 0, 0, 0) < quota);

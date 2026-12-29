@@ -1466,8 +1466,10 @@ checks for pending requests. It can return early if work is unavailable.
 A step size or multiplier below its default disables this minimum.
 Explicit steps and minor collections keep their own budgets.
 
-On a VM with multiple scheduler slots, a host outside the scheduler
-can spend more of the first automatic major slice on a small graph.
+During the first automatic major slice, a host outside the scheduler
+can spend more time marking a small graph. This also applies to hosts
+without a scheduler or with a single slot. Finishing the trace early
+lets subsequent host calls use their ordinary stack and allocation paths.
 If the previous live estimate exceeds the ordinary budget and is at
 most 1 MiB, the host can continue to that estimate. It checks the
 budget after each batch and takes no extra batches after the first 32.
