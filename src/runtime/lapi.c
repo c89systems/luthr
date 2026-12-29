@@ -411,7 +411,7 @@ static void reverse (lua_State *L, StkId from, StkId to) {
 ** Let x = AB, where A is a prefix of length 'n'. Then,
 ** rotate x n == BA. But BA == (A^r . B^r)^r.
 */
-LUA_API void lua_rotate (lua_State *L, int idx, int n) {
+LUA_API LUA_SCALAR_ENTRY void lua_rotate (lua_State *L, int idx, int n) {
   StkId p, t, m;
   uintptr_t owner = luaX_enterbounded(L, 1);
   t = L->top.p - 1;  /* end of stack segment being rotated */
@@ -424,6 +424,11 @@ LUA_API void lua_rotate (lua_State *L, int idx, int n) {
   }
   api_check(L, L->tbclist.p < p, "moving a to-be-closed slot");
   api_check(L, (n >= 0 ? n : -n) <= (t - p + 1), "invalid 'n'");
+  if (t == p + 1 && (n == 1 || n == -1)) {
+    reverse(L, p, t);
+    luaX_leaveboundedvalue(L, owner);
+    return;
+  }
   m = (n >= 0 ? t - n : p - n - 1);  /* end of prefix */
   reverse(L, p, m);  /* reverse the prefix with length 'n' */
   reverse(L, m + 1, t);  /* reverse the suffix */
@@ -1203,44 +1208,50 @@ LUA_API const char *lua_pushfstring (lua_State *L, const char *fmt, ...) {
 }
 
 
-static void pushcclosure (lua_State *L, lua_CFunction fn, int n, int managed) {
-  if (n == 0) {
-    uintptr_t owner = luaX_enterobservation(L, 1);
-    if (managed) {
-      int builtin = luaB_leafindex(fn);
-      if (builtin >= 0) { setbcfvalue(s2v(L->top.p), builtin); }
-      else { setmcfvalue(s2v(L->top.p), fn); }
-    }
-    else { setfvalue(s2v(L->top.p), fn); }
-    api_incr_top(L);
-    luaX_leaveboundedvalue(L, owner);
+/* Only closures with upvalues need allocation and managed admission. */
+static __attribute__((noinline)) void pushcclosure (
+    lua_State *L, lua_CFunction fn, int n, int managed) {
+  int i;
+  CClosure *cl;
+  lua_lock(L);
+  api_checkpop(L, n);
+  api_check(L, n <= MAXUPVAL, "upvalue index too large");
+  cl = luaF_newCclosure(L, n);
+  cl->f = fn;
+  cl->managed = cast_byte(managed);
+  for (i = 0; i < n; i++) {
+    luaA_store(L, &cl->upvalue[i], s2v(L->top.p - n + i));
+    luaC_barrier(L, cl, &cl->upvalue[i]);
   }
-  else {
-    int i;
-    CClosure *cl;
-    lua_lock(L);
-    api_checkpop(L, n);
-    api_check(L, n <= MAXUPVAL, "upvalue index too large");
-    cl = luaF_newCclosure(L, n);
-    cl->f = fn;
-    cl->managed = cast_byte(managed);
-    for (i = 0; i < n; i++) {
-      luaA_store(L, &cl->upvalue[i], s2v(L->top.p - n + i));
-      luaC_barrier(L, cl, &cl->upvalue[i]);
-    }
-    L->top.p -= n;
-    setclCvalue(L, s2v(L->top.p), cl);
-    api_incr_top(L);
-    luaC_checkGC(L);
-    lua_unlock(L);
-  }
+  L->top.p -= n;
+  setclCvalue(L, s2v(L->top.p), cl);
+  api_incr_top(L);
+  luaC_checkGC(L);
+  lua_unlock(L);
 }
 
-LUA_API void lua_pushcclosure (lua_State *L, lua_CFunction fn, int n) {
+LUA_API LUA_SCALAR_ENTRY void lua_pushcclosure (lua_State *L, lua_CFunction fn,
+                                                int n) {
+  if (n == 0) {
+    uintptr_t owner = luaX_enterobservation(L, 1);
+    setfvalue(s2v(L->top.p), fn);
+    api_incr_top(L);
+    luaX_leaveboundedvalue(L, owner);
+    return;
+  }
   pushcclosure(L, fn, n, 0);
 }
 
 void luaQ_pushmanaged (lua_State *L, lua_CFunction fn, int n) {
+  if (n == 0) {
+    uintptr_t owner = luaX_enterobservation(L, 1);
+    int builtin = luaB_leafindex(fn);
+    if (builtin >= 0) { setbcfvalue(s2v(L->top.p), builtin); }
+    else { setmcfvalue(s2v(L->top.p), fn); }
+    api_incr_top(L);
+    luaX_leaveboundedvalue(L, owner);
+    return;
+  }
   pushcclosure(L, fn, n, 1);
 }
 
@@ -1256,7 +1267,7 @@ LUA_API void lua_pushboolean (lua_State *L, int b) {
 }
 
 
-LUA_API void lua_pushlightuserdata (lua_State *L, void *p) {
+LUA_API LUA_SCALAR_ENTRY void lua_pushlightuserdata (lua_State *L, void *p) {
   uintptr_t owner = luaX_enterobservation(L, 1);
   setpvalue(s2v(L->top.p), p);
   api_incr_top(L);

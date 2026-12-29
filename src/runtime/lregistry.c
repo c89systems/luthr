@@ -14,9 +14,9 @@
 l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   LuaStringCache *cache = L->strcache;
   uintptr_t address = cast(uintptr_t, name);
-  /* Short literals often share an aligned word. Keep the low address
-  ** bits. A hint still requires the complete name and all three versions. */
-  unsigned hash = cast_uint(address ^ (address >> 8));
+  /* Keep low bits for adjacent literals and fold in the next four
+  ** bits to separate aligned names. Validate the name and all versions. */
+  unsigned hash = cast_uint(address ^ (address >> 4));
   if (l_likely(L->host_cache))
     return &G(L)->host_registry[hash % LUA_HOST_REGISTRY_FIELDS];
   return cache != NULL ? luaE_registryfields(cache) + (hash & cache->registry_mask) : NULL;

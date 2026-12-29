@@ -558,6 +558,56 @@ static int reenter_results(lua_State *L) {
   return 0;
 }
 
+/* A protected C call repeatedly invokes a Lua callback. Its first argument
+ * escapes, a registry replacement raises an error, and the original
+ * function must still run once per call after recovery. */
+static int deliver(lua_State *L) {
+  char *data = lua_touserdata(L, 1);
+  require(data != NULL);
+  lua_rawgetp(L, LUA_REGISTRYINDEX, data);
+  lua_remove(L, -2);
+  lua_pushlstring(L, data, 80);
+  lua_call(L, 1, 0);
+  return 0;
+}
+
+static int dispatch(lua_State *L) {
+  char data[80];
+  for (int i = 1; i <= 600; i++) {
+    int fail = i == 401;
+    if (i == 1 || fail || i == 402 || i == 600) {
+      lua_pushvalue(L, fail ? 2 : (i == 600 ? 4 : 1));
+      lua_rawsetp(L, LUA_REGISTRYINDEX, data);
+    }
+    memset(data, i == 1 ? 'a' : 'b', sizeof(data));
+    lua_pushcfunction(L, deliver);
+    lua_pushlightuserdata(L, data);
+    int status = lua_pcall(L, 1, 0, 0);
+    if (fail) {
+      require(status == LUA_ERRRUN && lua_rawequal(L, -1, 3));
+      lua_pop(L, 1);
+    } else
+      require(status == LUA_OK);
+    require(lua_gettop(L) == 4);
+  }
+  lua_pushnil(L);
+  lua_rawsetp(L, LUA_REGISTRYINDEX, data);
+  return 0;
+}
+
+static void check_protected_callback(lua_State *L) {
+  require(luaL_loadstring(L, "local run=...; local err={} "
+                             "local first,last; local seen=0 "
+                             "run(function(s) seen=seen+#s; "
+                             "if not first then first=s end end, "
+                             "function() error(err) end,err, "
+                             "function(s) last=s end) "
+                             "assert(seen==598*80 and first==('a'):rep(80) "
+                             "and last==('b'):rep(80))") == LUA_OK);
+  lua_pushcfunction(L, dispatch);
+  require(lua_pcall(L, 1, 0, 0) == LUA_OK);
+}
+
 static void check_arithmetic(lua_State *L) {
   require(luaL_loadstring(L, "local run=...; local n=0 "
                              "run(function(x) n=n+x end, "
@@ -589,6 +639,7 @@ int main(int argc, char **argv) {
   suspended_index(L);
   string_lengths(L);
   check_calls(L);
+  check_protected_callback(L);
   check_arithmetic(L);
   require(lua_gettop(L) == 0);
   lua_close(L);

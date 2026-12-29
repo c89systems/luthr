@@ -944,6 +944,13 @@ l_sinline LUA_ARM_INLINE int tryinteger (lua_State *L, NativeStackContext *conte
 }
 #endif
 
+#if !defined(HARDSTACKTESTS)
+l_sinline int cantrynativepcall (LuaExecution *execution) {
+  return execution == NULL || (execution->managed_depth == 0 &&
+         execution->scheduler != NULL && execution->trusted == NULL);
+}
+#endif
+
 luaAT_entry(l_noipa, int, luaX_callenter,
             (lua_State *L, int nargs, int nresults, TStatus *status),
             (L, nargs, nresults, status)) {
@@ -989,6 +996,13 @@ luaAT_entry(l_noipa, int, luaX_callenter,
           entry = previous == LUA_NATIVE_FRESH_STRING ? 1 | LUA_NATIVE_FRESH_STRING : 1;
       }
       bounded = entry != 0;
+      /* A protected C trampoline can call the compiled Lua body again.
+      ** Give it the existing observation and keep the Lua reentry hint. */
+      if (bounded && status != NULL &&
+          !(entry & (LUA_CALL_NATIVE_STORAGE | LUA_CALL_STORAGE_CLAIM)) &&
+          cantrynativepcall(execution) &&
+          luaD_trynativepcall(L, context, nargs, nresults, status))
+        return 1;
       if (bounded && luaD_trycompiledstack(L, context, nargs, nresults, entry, status))
         return 1;
 #if LUA_CARRIER_STORAGE
@@ -1008,9 +1022,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
       }
     }
     /* A protected trampoline can itself have set the scalar reentry hint. */
-    if (status != NULL && (execution == NULL ||
-        (execution->managed_depth == 0 && execution->scheduler != NULL &&
-         execution->trusted == NULL))) {
+    if (status != NULL && cantrynativepcall(execution)) {
       if (execution == NULL &&
           luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) == NULL) {
         int result = luaD_tryreadcall(L, context, nargs, nresults, NULL);
