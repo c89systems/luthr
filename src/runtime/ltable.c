@@ -6969,8 +6969,9 @@ l_sinline unsigned __attribute__((always_inline)) tracechunk (
     global_State *g, const Table *view, unsigned first, unsigned count,
     int hash, GCObject **edges) {
   unsigned i, found = 0;
+  const Node *nodes = hash ? view->node : NULL;
   for (i = first; i < first + count; i++) {
-    const Node *node = hash ? gnode(view, i) : NULL;
+    const Node *node = hash ? nodes + i : NULL;
     const Value *payload = hash ? &node->u.value_ : getArrVal(view, i);
     const lu_byte *tag = hash ? &node->u.tt_ : getArrTag(view, i);
     LuaTableWriter *writer = g != NULL ? luaH_writer(g, payload) : NULL;
@@ -6985,9 +6986,9 @@ l_sinline unsigned __attribute__((always_inline)) tracechunk (
     /* GC needs raw edges, not numeric payloads or complete mutator values.
     ** They remain representations until both row and layout are validated. */
     valuetag = __atomic_load_n(tag, __ATOMIC_ACQUIRE);
-    if (hash && !tagisempty(valuetag)) {
+    if (hash) {
       lu_byte keytag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
-      if (keytag & BIT_ISCOLLECTABLE)
+      if ((keytag & BIT_ISCOLLECTABLE) && !tagisempty(valuetag))
         __atomic_load(&node->u.key_val.gc, &edges[found++], __ATOMIC_ACQUIRE);
     }
     if (valuetag & BIT_ISCOLLECTABLE)

@@ -1451,9 +1451,12 @@ a time. It checks the table layout and any partition version before
 following those references. If a partition writer overlaps a snapshot,
 the scanner can try that chunk up to eight times. A layout conflict,
 a stop request or persistent contention returns the table to the work
-queue. Hash order can scatter objects across pages,
-so the marker asks the processor to prefetch all the object headers in
-each validated batch before it marks the first object.
+queue. During a major trace the marker checks the leading references
+of each validated batch in groups of eight. It skips a group only when
+all eight object headers carry the current major stamp. A deferred page
+mark or any other mismatch ends that check. The marker prefetches the
+remaining object headers before marking them. Minor traces use the
+ordinary age and minor stamp checks throughout.
 
 When the VM starts an automatic major trace through the barrier
 handshake, it budgets at least one allocation assist (64 KiB of work)

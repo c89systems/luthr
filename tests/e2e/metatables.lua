@@ -154,6 +154,42 @@ do
   assert(a.weak==nil and finalized==1)
 end
 
+-- Repeated references must not hide a distinct live child. Keep the
+-- last reference in an array, a hash value, or a hash key in turn.
+do
+  local weak=setmetatable({}, {__mode='v'})
+  local finalized=0
+  local function populate(kind)
+    local common,roots={},{}
+    local child=setmetatable({kind=kind},{
+      __gc=function() finalized=finalized+1 end,
+    })
+    for i=1,97 do
+      roots[i]=common
+      roots[-i]='item'..(i%3)
+    end
+    if kind==1 then roots[56]=child
+    elseif kind==2 then roots[-57]=child
+    else roots[child]=common end
+    weak[1]=child
+    return roots
+  end
+  for kind=1,3 do
+    local roots=populate(kind)
+    for pass=1,5 do
+      collectgarbage('collect')
+      assert(finalized==kind-1 and weak[1].kind==kind)
+    end
+    if kind==1 then roots[56]=roots[1]
+    elseif kind==2 then roots[-57]=nil
+    else roots[weak[1]]=nil end
+    collectgarbage('collect')
+    collectgarbage('collect')
+    assert(finalized==kind and weak[1]==nil)
+    assert(roots[1]==roots[97] and roots[-97]=='item1')
+  end
+end
+
 -- Misses insert keys through the allocating path; hits copy whole values.
 do
   for _,base in ipairs({1<<40, -(1<<40), math.mininteger, math.maxinteger-4096}) do

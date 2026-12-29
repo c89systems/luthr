@@ -1082,6 +1082,23 @@ static void __attribute__((noinline)) markpageleaves (
 
 void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   unsigned i;
+  unsigned state = luaC_markstate(work->global);
+  /* A current major stamp needs no further work. Check a group at a time
+  ** so independent header loads can overlap. Deferred page marks have
+  ** zero major bits and still go through the ordinary marking path. */
+  if (!(state & LUA_MARK_YOUNG)) {
+    while (count >= 8) {
+      unsigned different =
+        __atomic_load_n(&objects[0]->marked, __ATOMIC_RELAXED) ^ state;
+      if (different & MAJORBITS) break;
+      for (i = 1; i < 8; ++i)
+        different |= __atomic_load_n(&objects[i]->marked, __ATOMIC_RELAXED) ^ state;
+      if (different & MAJORBITS) break;
+      count -= 8;
+      objects += 8;
+    }
+    if (count == 0) return;
+  }
   /* Hash order can scatter a validated batch across unrelated pages.
   ** Issue independent requests before the first header load or mark. */
   for (i = 0; i < count; ++i) __builtin_prefetch(objects[i], 0, 3);
@@ -1091,7 +1108,6 @@ void luaC_traceedges (LuaTraceWork *work, GCObject **objects, unsigned count) {
   }
   /* A batch retains its mark epoch. Interned strings never belong to
   ** a task nursery and cannot have a deferred page stamp. */
-  unsigned state = luaC_markstate(work->global);
   for (i = 0; i < count; i++) {
     GCObject *object = objects[i];
     if (object->tt == LUA_VSHRSTR) {
