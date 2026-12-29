@@ -1,3 +1,5 @@
+#include "private/bytecode.h"
+
 #include <laccess.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -11,15 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-
-#define require(condition)                                                     \
-  do {                                                                         \
-    if (!(condition)) {                                                        \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 enum step_mode {
   AUTOMATIC,
@@ -1009,39 +1002,13 @@ static void persistent_storage(int generational, int refresh) {
   lua_close(L);
 }
 
-struct chunk {
-  char *bytes;
-  size_t size;
-  int read;
-};
-
-static int save_chunk(lua_State *L, const void *bytes, size_t size,
-                      void *context) {
-  struct chunk *chunk = context;
-  char *grown = realloc(chunk->bytes, chunk->size + size);
-  (void)L;
-  require(grown != NULL);
-  chunk->bytes = grown;
-  memcpy(grown + chunk->size, bytes, size);
-  chunk->size += size;
-  return 0;
-}
-
-static const char *read_chunk(lua_State *L, void *context, size_t *size) {
-  struct chunk *chunk = context;
-  (void)L;
-  *size = chunk->read ? 0 : chunk->size;
-  chunk->read = 1;
-  return *size != 0 ? chunk->bytes : NULL;
-}
-
 static void borrowed_storage(int generational) {
   static const char prefix[] = "local payload=[[";
   static const char suffix[] =
       "]]; local function add(x) return x+40 end; return add(2),payload";
   enum { PAYLOAD_SIZE = 4097 };
   char source[sizeof(prefix) - 1 + PAYLOAD_SIZE + sizeof(suffix) - 1];
-  struct chunk dumped = {0}, image = {0};
+  struct test_chunk image = {0};
   lua_State *L = luaL_newstate();
   unsigned pass;
   require(L != NULL);
@@ -1051,19 +1018,13 @@ static void borrowed_storage(int generational) {
   memcpy(source + sizeof(prefix) - 1 + PAYLOAD_SIZE, suffix,
          sizeof(suffix) - 1);
   require(luaL_loadbuffer(L, source, sizeof(source), "=borrowed") == LUA_OK);
-  require(lua_dump(L, save_chunk, &dumped, 0) == 0 && dumped.size != 0);
+  require(lua_dump(L, write_chunk, &image, 0) == 0);
   lua_pop(L, 1);
-  image.size = dumped.size;
-  image.bytes = mmap(NULL, image.size, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  require(image.bytes != MAP_FAILED);
-  memcpy(image.bytes, dumped.bytes, image.size);
-  require(mprotect(image.bytes, image.size, PROT_READ) == 0);
+  map_chunk(&image);
   for (pass = 0; pass < 2; pass++) {
     const char *payload;
     size_t len;
-    image.read = 0;
-    require(lua_load(L, read_chunk, &image, "=borrowed", "B") == LUA_OK);
+    load_chunk(L, &image, "=borrowed");
     lua_lock(L);
     require(clLvalue(s2v(L->top.p - 1))->p->flag & PF_FIXED);
     lua_unlock(L);
@@ -1071,19 +1032,18 @@ static void borrowed_storage(int generational) {
     require(lua_tointeger(L, -2) == 42);
     payload = lua_tolstring(L, -1, &len);
     require(payload != NULL && len == PAYLOAD_SIZE && len < image.size);
-    require((uintptr_t)payload >= (uintptr_t)image.bytes &&
-            (uintptr_t)payload - (uintptr_t)image.bytes <= image.size - len);
+    require((uintptr_t)payload >= (uintptr_t)image.mapping &&
+            (uintptr_t)payload - (uintptr_t)image.mapping <= image.size - len);
     require(memcmp(payload, source + sizeof(prefix) - 1, len) == 0);
     lua_pop(L, 2);
     lua_gc(L, LUA_GCCOLLECT);
     require(G(L)->GCretired == 0);
     /* Reloading the same read-only mapping also proves that retirement did
      * not treat its borrowed code/debug arrays as allocator-owned buffers. */
-    require(memcmp(image.bytes, dumped.bytes, image.size) == 0);
+    require(memcmp(image.mapping, image.bytes, image.size) == 0);
   }
   lua_close(L);
-  require(munmap(image.bytes, image.size) == 0);
-  free(dumped.bytes);
+  free_chunk(&image);
 }
 
 static void young_cycle(lua_State *L) {

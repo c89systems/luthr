@@ -1,3 +1,5 @@
+#include "private/bytecode.h"
+
 #include <laccess.h>
 #include <lauxlib.h>
 #include <ldo.h>
@@ -16,8 +18,7 @@ struct fixture {
   lua_State *worker;
   void *old_stack;
   void *retired_stack;
-  char *bytecode;
-  size_t bytecode_size;
+  struct test_chunk bytecode;
   unsigned collections;
   unsigned live_allocations;
   int entry_case;
@@ -174,18 +175,8 @@ static void *allocate(void *user, void *pointer, size_t old_size, size_t size) {
 
 static int write_bytecode(lua_State *state, const void *data, size_t size,
                           void *user) {
-  struct fixture *fixture = user;
-  char *replacement;
-  if (luaW_scope(state).heap != 0 || state->world_depth != 0)
-    abort();
-  replacement = realloc(fixture->bytecode, fixture->bytecode_size + size);
-  if (replacement == NULL && size != 0)
-    return 1;
-  fixture->bytecode = replacement;
-  if (size != 0)
-    memcpy(fixture->bytecode + fixture->bytecode_size, data, size);
-  fixture->bytecode_size += size;
-  return 0;
+  require(luaW_scope(state).heap == 0 && state->world_depth == 0);
+  return write_chunk(state, data, size, user);
 }
 
 static int exercise(lua_State *state) {
@@ -219,12 +210,10 @@ static int exercise(lua_State *state) {
       abort();
     lua_pop(state, 1);
   } else if (fixture->entry_case) {
-    if (lua_dump(state, write_bytecode, fixture, 0) != 0 ||
-        fixture->bytecode_size == 0)
-      abort();
-    if (luaL_loadbufferx(state, fixture->bytecode, fixture->bytecode_size,
-                         "ownership", "b") != LUA_OK)
-      abort();
+    struct test_chunk *code = &fixture->bytecode;
+    require(lua_dump(state, write_bytecode, code, 0) == 0 && code->ended);
+    require(luaL_loadbufferx(state, code->bytes, code->size, "ownership",
+                             "b") == LUA_OK);
     lua_call(state, 0, 1);
     if (lua_tointeger(state, -1) != 42)
       abort();
@@ -356,7 +345,7 @@ int main(int argc, char **argv) {
   check(pthread_join(carrier, NULL));
   check(pthread_cond_destroy(&fixture.changed));
   check(pthread_mutex_destroy(&fixture.mutex));
-  free(fixture.bytecode);
+  free_chunk(&fixture.bytecode);
   if (!fixture.failed)
     printf("API ownership %s: protected observable result\n", argv[1]);
   return fixture.failed;
