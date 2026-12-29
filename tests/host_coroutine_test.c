@@ -1,3 +1,4 @@
+#include "private/require.h"
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
@@ -7,14 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 static unsigned finalized, writes;
 
@@ -1267,6 +1260,29 @@ static void check_forwarded_names(lua_State *L) {
   luaL_unref(L, LUA_REGISTRYINDEX, right);
 }
 
+static void check_text(lua_State *co, int index, const char *expected) {
+  size_t length;
+  require(lua_type(co, index) == LUA_TSTRING);
+  const char *text = lua_tolstring(co, index, &length);
+  require(length == strlen(expected) && !memcmp(text, expected, length));
+}
+
+/* The same five values cross protected calls, hooks and resumed frames. */
+static void check_read_results(lua_State *co, int base, int wanted, int two) {
+  int count = wanted == LUA_MULTRET ? 5 : wanted;
+  require(lua_gettop(co) == base + count);
+  require(lua_isinteger(co, base + 1) &&
+          lua_tointeger(co, base + 1) == (two ? 19 : 23));
+  if (count == 1)
+    return;
+  require(lua_isinteger(co, base + 2) && lua_tointeger(co, base + 2) == 61);
+  require(lua_isboolean(co, base + 3) && lua_toboolean(co, base + 3));
+  check_text(co, base + 4, "literal");
+  check_text(co, base + 5, two ? "two" : "one");
+  for (int i = 6; i <= count; ++i)
+    require(lua_isnil(co, base + i));
+}
+
 static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_State *co = lua_newthread(L);
   events = 0;
@@ -1283,16 +1299,7 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
     lua_pushstring(co, i % 2 ? "two" : "one");
     /* An explicit error handler always takes the ordinary protected path. */
     require(lua_pcall(co, 1, wanted, full) == LUA_OK);
-    require(lua_gettop(co) == 1 + (wanted == LUA_MULTRET ? 5 : wanted));
-    require(lua_tointeger(co, 2) == (i % 2 ? 19 : 23));
-    if (wanted != 1) {
-      require(lua_tointeger(co, 3) == 61);
-      require(lua_toboolean(co, 4));
-      require(!strcmp(lua_tostring(co, 5), "literal"));
-      require(!strcmp(lua_tostring(co, 6), i % 2 ? "two" : "one"));
-      if (wanted == 7)
-        require(lua_isnil(co, 7) && lua_isnil(co, 8));
-    }
+    check_read_results(co, 1, wanted, i % 2);
     lua_settop(co, 1);
   }
   if (!interval)
@@ -1302,7 +1309,7 @@ static unsigned run_reads(lua_State *L, int ref, int interval, int full) {
   lua_pushstring(co, "two");
   int n;
   require(lua_resume(co, full ? L : NULL, 1, &n) == LUA_OK && n == 5);
-  require(lua_tointeger(co, 1) == 19 && lua_tointeger(co, 2) == 61);
+  check_read_results(co, 0, n, 1);
   lua_sethook(co, NULL, 0, 0);
   lua_pop(L, 1);
   return events;
@@ -1753,11 +1760,8 @@ static void check_resumes(lua_State *L, int ref) {
       lua_gc(L, LUA_GCCOLLECT);
       status = lua_resume(co, L, 0, &n);
     }
-    require(status == LUA_OK && n == 5 && lua_gettop(co) == 5);
-    require(lua_tointeger(co, 1) == (i % 2 ? 19 : 23));
-    require(lua_tointeger(co, 2) == 61 && lua_toboolean(co, 3));
-    require(!strcmp(lua_tostring(co, 4), "literal"));
-    require(!strcmp(lua_tostring(co, 5), key));
+    require(status == LUA_OK && n == 5);
+    check_read_results(co, 0, n, i % 2);
     lua_pop(co, n);
     require(lua_gettop(L) == top && lua_tothread(L, -1) == co);
   }
@@ -1943,9 +1947,8 @@ static void check_read_frames(lua_State *L) {
         lua_gc(L, LUA_GCCOLLECT);
         status = lua_resume(co, L, 0, &n);
       }
-      require(status == LUA_OK && n == 5 && lua_gettop(co) == 5);
-      require(lua_tointeger(co, 1) == 19 && lua_tointeger(co, 2) == 61);
-      require(!strcmp(lua_tostring(co, 5), "two"));
+      require(status == LUA_OK && n == 5);
+      check_read_results(co, 0, n, 1);
       lua_pop(L, 1);
     }
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
@@ -1983,10 +1986,10 @@ static void read_pair(lua_State *co, int ref, const char *key, int number,
     int first = wanted == LUA_MULTRET ? -2 : -wanted;
     require(lua_isinteger(co, first) && lua_tointeger(co, first) == number);
     if (first < -1)
-      require(!strcmp(lua_tostring(co, first + 1), text));
+      check_text(co, first + 1, text);
   }
-  if (wanted > 2)
-    require(lua_isnil(co, -1));
+  for (int i = 3; i <= wanted; ++i)
+    require(lua_isnil(co, i));
   lua_settop(co, 0);
 }
 
@@ -2021,7 +2024,7 @@ static void check_zero_argument_reads(lua_State *L) {
       lua_gc(L, LUA_GCCOLLECT);
     require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 2);
     require(lua_tointeger(co, -2) == (captured ? (i < 64 ? 7 : 19) : 11));
-    require(!strcmp(lua_tostring(co, -1), captured ? "cell" : "literal"));
+    check_text(co, -1, captured ? "cell" : "literal");
     lua_pop(L, 1);
   }
   luaL_unref(L, LUA_REGISTRYINDEX, cell);
@@ -2187,8 +2190,7 @@ static void check_read_storage(lua_State *L) {
       lua_rawgeti(co, LUA_REGISTRYINDEX, read);
       require(lua_resume(co, NULL, 0, &n) == LUA_OK && n == 2);
       require(lua_isinteger(co, 1) && lua_tointeger(co, 1) == 17 + step);
-      require(lua_type(co, 2) == LUA_TSTRING);
-      require(!strcmp(lua_tostring(co, 2), step % 2 ? "blue" : "red"));
+      check_text(co, 2, step % 2 ? "blue" : "red");
       lua_pop(L, 1);
     }
     if (step < 4) {
@@ -2221,24 +2223,94 @@ static void check_read_storage(lua_State *L) {
   lua_gc(L, LUA_GCRESTART);
 }
 
+enum update_phase { WARMUP, PUBLISH, MIDPOINT, CONTINUE_WRITES };
+
 struct updates {
   lua_State *L;
-  int ref, ready;
+  int ref;
+  enum update_phase phase;
 };
+
+static void await_phase(struct updates *run, enum update_phase phase) {
+  while (__atomic_load_n(&run->phase, __ATOMIC_ACQUIRE) != phase)
+    sched_yield();
+}
 
 static void *publish_rows(void *arg) {
   struct updates *run = arg;
   lua_State *L = run->L;
-  while (!__atomic_load_n(&run->ready, __ATOMIC_ACQUIRE))
-    sched_yield();
+  await_phase(run, PUBLISH);
   for (int i = 1; i <= 256; i++) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, run->ref);
     lua_pushinteger(L, i);
     require(lua_pcall(L, 1, 0, 0) == LUA_OK);
     if (i % 64 == 0)
       lua_gc(L, LUA_GCCOLLECT);
+    if (i == 128) {
+      __atomic_store_n(&run->phase, MIDPOINT, __ATOMIC_RELEASE);
+      await_phase(run, CONTINUE_WRITES);
+    }
   }
   return NULL;
+}
+
+static void read_rows(lua_State *co, int read, int keyed, int count, int low,
+                      int high) {
+  char key[16];
+  for (int i = 0; i < count; ++i) {
+    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+    int delta = 1;
+    if (keyed) {
+      int id = 1 + (i / 2) % 64;
+      int len = snprintf(key, sizeof(key), "key%d", id);
+      key[len + 1] = 'x';
+      if (i % 2)
+        lua_pushstring(co, key);
+      else
+        lua_pushlstring(co, key, (size_t)len + 2);
+      delta = i % 2 ? id : -id;
+    }
+    require(lua_pcall(co, keyed, 2, 0) == LUA_OK);
+    require(lua_isinteger(co, -2) && lua_isinteger(co, -1));
+    lua_Integer generation = lua_tointeger(co, -2);
+    require(generation >= low && generation <= high);
+    if (keyed)
+      require(generation % 64 == 0);
+    require(lua_tointeger(co, -1) == generation + delta);
+    lua_pop(co, 2);
+  }
+}
+
+/* Race both halves of publication. Even if one thread runs to completion
+ * between time slices, the same reader must see an intermediate row. */
+static void read_published_rows(lua_State *L, int keyed) {
+  struct updates run = {L, luaL_ref(L, LUA_REGISTRYINDEX), WARMUP};
+  int read = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_State *co = lua_newthread(L);
+  pthread_t writer;
+  require(!pthread_create(&writer, NULL, publish_rows, &run));
+  read_rows(co, read, keyed, 256, 0, 0);
+  __atomic_store_n(&run.phase, PUBLISH, __ATOMIC_RELEASE);
+  read_rows(co, read, keyed, 2048, 0, 128);
+  await_phase(&run, MIDPOINT);
+  read_rows(co, read, keyed, 128, 128, 128);
+  __atomic_store_n(&run.phase, CONTINUE_WRITES, __ATOMIC_RELEASE);
+  read_rows(co, read, keyed, 2048, 128, 256);
+  require(!pthread_join(writer, NULL));
+  read_rows(co, read, keyed, 128, 256, 256);
+  if (keyed) {
+    /* A nil key after a sequence of string keys must still miss. */
+    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
+    lua_pushnil(co);
+    require(lua_pcall(co, 1, 2, 0) == LUA_OK);
+    require(lua_isinteger(co, -2) && lua_tointeger(co, -2) == 256);
+    require(lua_isnil(co, -1));
+    lua_pop(co, 2);
+  }
+  lua_pop(L, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, read);
+  luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
 }
 
 /* Reuse one buffer for C and binary keys with a common prefix. A writer
@@ -2255,41 +2327,7 @@ static void check_changing_keys(lua_State *L) {
                  "return function(k) local r=t; return r[1],r[k] end,\n"
                  " function(i) if i%64==0 then t=make(i) end\n"
                  " for j=1,8 do t['extra'..(8*i+j)]=i end end") == LUA_OK);
-  struct updates run = {L, luaL_ref(L, LUA_REGISTRYINDEX), 0};
-  int read = luaL_ref(L, LUA_REGISTRYINDEX);
-  lua_gc(L, LUA_GCCOLLECT);
-  lua_State *co = lua_newthread(L);
-  pthread_t writer;
-  require(!pthread_create(&writer, NULL, publish_rows, &run));
-  for (int i = 0; i < 4096; ++i) {
-    char key[16];
-    int id = 1 + (i / 2) % 64;
-    int len = snprintf(key, sizeof(key), "key%d", id);
-    key[len + 1] = 'x';
-    if (i == 256)
-      __atomic_store_n(&run.ready, 1, __ATOMIC_RELEASE);
-    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
-    if (i % 2)
-      lua_pushstring(co, key);
-    else
-      lua_pushlstring(co, key, (size_t)len + 2);
-    require(lua_pcall(co, 1, 2, 0) == LUA_OK);
-    require(lua_isinteger(co, -2) && lua_isinteger(co, -1));
-    lua_Integer generation = lua_tointeger(co, -2);
-    require(generation >= 0 && generation <= 256 && generation % 64 == 0);
-    require(lua_tointeger(co, -1) == generation + (i % 2 ? id : -id));
-    lua_pop(co, 2);
-  }
-  require(!pthread_join(writer, NULL));
-  /* A nil key after a sequence of string keys must still miss. */
-  lua_rawgeti(co, LUA_REGISTRYINDEX, read);
-  lua_pushnil(co);
-  require(lua_pcall(co, 1, 2, 0) == LUA_OK);
-  require(lua_tointeger(co, -2) == 256 && lua_isnil(co, -1));
-  lua_pop(co, 2);
-  lua_pop(L, 1);
-  luaL_unref(L, LUA_REGISTRYINDEX, read);
-  luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
+  read_published_rows(L, 1);
 }
 
 /* Keep the short names interned on a different stack. Reuse a single
@@ -2385,8 +2423,7 @@ static void check_pending_key(lua_State *L) {
       lua_setfield(L, -3, key);
     }
     require(lua_resume(co, NULL, 1, &n) == LUA_OK && n == 1);
-    require(lua_type(co, 1) == LUA_TSTRING);
-    require(!strcmp(lua_tostring(co, 1), expected));
+    check_text(co, 1, expected);
     lua_pop(L, 1);
   }
   lua_pop(L, 1);
@@ -2402,28 +2439,7 @@ static void check_parallel_reads(lua_State *L) {
               "local t={row={0, value=1}}\n"
               "local function read() local r=t.row; return r[1],r.value end\n"
               "return read, function(i) t.row={i, value=i+1} end") == LUA_OK);
-  struct updates run = {L, luaL_ref(L, LUA_REGISTRYINDEX), 0};
-  int read = luaL_ref(L, LUA_REGISTRYINDEX);
-  lua_State *co = lua_newthread(L);
-  pthread_t writer;
-  require(!pthread_create(&writer, NULL, publish_rows, &run));
-  for (int i = 0; i < 4096; ++i) {
-    if (i == 128)
-      __atomic_store_n(&run.ready, 1, __ATOMIC_RELEASE);
-    lua_rawgeti(co, LUA_REGISTRYINDEX, read);
-    require(lua_pcall(co, 0, 2, 0) == LUA_OK);
-    lua_Integer n = lua_tointeger(co, -2);
-    require(n >= 0 && n <= 256 && lua_tointeger(co, -1) == n + 1);
-    lua_pop(co, 2);
-  }
-  require(!pthread_join(writer, NULL));
-  lua_rawgeti(co, LUA_REGISTRYINDEX, read);
-  require(lua_pcall(co, 0, 2, 0) == LUA_OK);
-  require(lua_tointeger(co, -2) == 256 && lua_tointeger(co, -1) == 257);
-  lua_pop(co, 2);
-  lua_pop(L, 1);
-  luaL_unref(L, LUA_REGISTRYINDEX, read);
-  luaL_unref(L, LUA_REGISTRYINDEX, run.ref);
+  read_published_rows(L, 0);
 }
 
 static void check_reads(lua_State *L) {
@@ -3230,6 +3246,7 @@ static void check_unary_resume(lua_State *L) {
 int main(int argc, char **argv) {
   lua_State *L = luaL_newstate();
   require(argc == 2 && L != NULL);
+  require(!strcmp(argv[1], "incremental") || !strcmp(argv[1], "generational"));
   check_refill_failure();
   luaL_openlibs(L);
   int collector = !strcmp(argv[1], "incremental") ? LUA_GCINC : LUA_GCGEN;
