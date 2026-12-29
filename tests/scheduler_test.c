@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "private/aligned.h"
+#include "private/require.h"
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
@@ -16,13 +17,6 @@
 #include <time.h>
 
 #define TASKS 12
-#define require(c)                                                             \
-  do {                                                                         \
-    if (!(c)) {                                                                \
-      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                  \
-      abort();                                                                 \
-    }                                                                          \
-  } while (0)
 
 struct fixture {
   LuaScheduler scheduler;
@@ -623,20 +617,34 @@ static void submit(struct fixture *f, unsigned i, const char *source, int id) {
   lua_pop(f->main, 1); /* only the admitted root retains the task */
 }
 
-static lua_Integer collect(struct fixture *f, unsigned i, int expected) {
+static void collect_one(struct fixture *f, unsigned i, int expected) {
   int status = -9, results = -9;
   LuaScheduledTask *task = &f->tasks[i];
-  lua_Integer value;
   luaSC_wait(task);
   require(task->slot == NULL && task->fiber.execution.allocation_cache == NULL);
   require(task->fiber.execution.managed_depth == 0);
   require(task->fiber.execution.native_depth == 0);
+  int top = lua_gettop(f->main);
   require(luaSC_collect(f->main, task, &status, &results) == LUA_OK);
-  require(status == expected && results == 1);
-  value = lua_tointeger(f->main, -1);
-  lua_pop(f->main, 1);
+  require(status == expected && results == 1 && lua_gettop(f->main) == top + 1);
   require(luaSC_collect(f->main, task, &status, &results) == LUA_TK_COLLECTED);
+  require(lua_gettop(f->main) == top + 1);
+}
+
+static lua_Integer collect(struct fixture *f, unsigned i) {
+  collect_one(f, i, LUA_OK);
+  require(lua_isinteger(f->main, -1));
+  lua_Integer value = lua_tointeger(f->main, -1);
+  lua_pop(f->main, 1);
   return value;
+}
+
+static void collect_stopped(struct fixture *f, unsigned i) {
+  collect_one(f, i, LUA_ERRRUN);
+  require(f->tasks[i].root.stop_delivered);
+  require(lua_type(f->main, -1) == LUA_TSTRING &&
+          strcmp(lua_tostring(f->main, -1), "task stopped") == 0);
+  lua_pop(f->main, 1);
 }
 
 static int metadata_owner(lua_State *L) {
@@ -697,8 +705,8 @@ static void metadata_progress(struct fixture *f, unsigned quantum_polls) {
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
   require(luaSC_submit(&f->scheduler, &f->tasks[1], peer, 0) == 0);
-  require(collect(f, 0, LUA_OK) == 1);
-  require(collect(f, 1, LUA_OK) == 2);
+  require(collect(f, 0) == 1);
+  require(collect(f, 1) == 2);
   f->metadata_peer = NULL;
   finish(f);
 }
@@ -836,7 +844,35 @@ static int check_native_slice(lua_State *L) {
   return 1;
 }
 
-static int hold_second_permit(lua_State *L);
+static int hold_second_permit(lua_State *L) {
+  struct fixture *f = fixture;
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->seen[5] = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  while (!f->admission_release)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  lua_pushinteger(L, 66);
+  return 1;
+}
+
+static void occupy_second_permit(struct fixture *f) {
+  lua_pushcfunction(f->main, hold_second_permit);
+  lua_setglobal(f->main, "hold_second_permit");
+  submit(f, 5, "return hold_second_permit()", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->seen[5])
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static void release_second_permit(struct fixture *f) {
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->admission_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 5) == 66);
+}
 
 static int expire_bypass(lua_State *L) {
   /* The queue deadline uses real time outside the running Lua fiber.
@@ -902,13 +938,7 @@ static void timed_slice(struct fixture *f, int continuation,
             "return check_native_slice(resource)";
     if (overlap) {
       managed(f->main, "expire_bypass", expire_bypass);
-      lua_pushcfunction(f->main, hold_second_permit);
-      lua_setglobal(f->main, "hold_second_permit");
-      submit(f, 5, "return hold_second_permit()", 0);
-      require(pthread_mutex_lock(&f->mutex) == 0);
-      while (!f->seen[5])
-        require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-      require(pthread_mutex_unlock(&f->mutex) == 0);
+      occupy_second_permit(f);
       /* Provision the second permit before queueing fresh peers. */
       chunk =
           "advance(0); local resource=begin_native_slice(); "
@@ -952,16 +982,11 @@ static void timed_slice(struct fixture *f, int continuation,
              "poll_retained(true,true,...); return rows[...][1]";
     submit(f, i, peer, (int)i);
   }
-  require(collect(f, 0, LUA_OK) == 10);
-  if (overlap) {
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    f->admission_release = 1;
-    require(pthread_cond_broadcast(&f->changed) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(collect(f, 5, LUA_OK) == 66);
-  }
+  require(collect(f, 0) == 10);
+  if (overlap)
+    release_second_permit(f);
   for (unsigned i = 1; i <= SLICE_PEERS; i++)
-    require(collect(f, i, LUA_OK) == (lua_Integer)i);
+    require(collect(f, i) == (lua_Integer)i);
   finish(f);
 }
 
@@ -983,10 +1008,18 @@ static void fairness(struct fixture *f, unsigned slots, int generational) {
         "id+1000",
         (int)i);
   for (i = 0; i < TASKS; i++) {
-    if (i == 11)
-      (void)collect(f, i, LUA_ERRRUN);
-    else
-      require(collect(f, i, LUA_OK) == (lua_Integer)i + 1000);
+    if (i == 11) {
+      collect_one(f, i, LUA_ERRRUN);
+      require(lua_istable(f->main, -1));
+      for (int j = 0; j < 23; ++j) {
+        lua_rawgeti(f->main, -1, j);
+        require(lua_isinteger(f->main, -1) &&
+                lua_tointeger(f->main, -1) % 23 == j);
+        lua_pop(f->main, 1);
+      }
+      lua_pop(f->main, 1);
+    } else
+      require(collect(f, i) == (lua_Integer)i + 1000);
     handoffs += f->tasks[i].handoffs;
   }
   require(f->started == TASKS && handoffs != 0);
@@ -1036,9 +1069,9 @@ static void retained_fairness(struct fixture *f) {
     submit(f, i, "started(...); return ...", (int)i);
   __atomic_store_n(&f->native_release, 1, __ATOMIC_RELEASE);
   for (unsigned i = 2; i < TASKS; ++i)
-    require(collect(f, i, LUA_OK) == (lua_Integer)i);
+    require(collect(f, i) == (lua_Integer)i);
   for (unsigned i = 0; i < 2; ++i)
-    require(collect(f, i, LUA_OK) == 8193);
+    require(collect(f, i) == 8193);
   finish(f);
 }
 
@@ -1049,7 +1082,7 @@ static void no_requests(struct fixture *f) {
   lua_gc(f->main, LUA_GCSTOP);
   f->inspect_polls = 1;
   submit(f, 0, "local n=0; for i=1,10000 do n=n+i end; return n", 0);
-  require(collect(f, 0, LUA_OK) == 50005000);
+  require(collect(f, 0) == 50005000);
   require(poll_calls > 10 && poll_locks == 0);
   require(f->tasks[0].handoffs == 0);
   finish(f);
@@ -1101,7 +1134,7 @@ static void native_reentry(struct fixture *f) {
   submit(f, 0, "return local_api()", 0);
   luaSC_wait(&f->tasks[0]);
   require(pthread_mutex_unlock(&f->scheduler.native_mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 1999000);
+  require(collect(f, 0) == 1999000);
   require(f->scheduler.native_peak == 1 && (uint32_t)f->scheduler.native == 0);
   require(f->scheduler.reentry_waiting == 0);
   finish(f);
@@ -1180,7 +1213,7 @@ static void native_callback(struct fixture *f, int generational) {
          "assert(s==3000); "
          "return total",
          0);
-  require(collect(f, 0, LUA_OK) == 180300 + 600 + 200 * 10 + 200 * 20);
+  require(collect(f, 0) == 180300 + 600 + 200 * 10 + 200 * 20);
   require(f->scheduler.native_peak == 1 && f->scheduler.reentry_waiting == 0);
   finish(f);
 }
@@ -1219,7 +1252,7 @@ static void wake_before_publication(struct fixture *f, int generational) {
   f->pause_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 119);
+  require(collect(f, 0) == 119);
   require(f->tasks[0].early_wakes == 1 && f->tasks[0].parks == 1);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(f->finalized == 1);
@@ -1238,7 +1271,7 @@ static void detached_wake(struct fixture *f, int early) {
          "done=coroutine.channel(1); coroutine.spawn(function() "
          "done:send(event_wait()) end); return 42",
          0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->waiting || (early && !f->pause_seen))
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
@@ -1259,7 +1292,7 @@ static void detached_wake(struct fixture *f, int early) {
   }
   require(pthread_mutex_unlock(&f->mutex) == 0);
   submit(f, 1, "return (done:recv())", 0);
-  require(collect(f, 1, LUA_OK) == 77);
+  require(collect(f, 1) == 77);
   while (luaSC_spawns(s) != 0)
     sched_yield();
   require(__atomic_load_n(&early_wake_queue, __ATOMIC_ACQUIRE) == NULL);
@@ -1305,14 +1338,38 @@ static void wake_waiters(struct fixture *f) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
 
   for (unsigned i = 0; i < WAITING_TASKS; i++) {
-    require(collect(f, i, LUA_OK) == 77);
+    require(collect(f, i) == 77);
     require(f->tasks[i].early_wakes == (i == 0) && f->tasks[i].parks == 1);
   }
   require(s->pending_ready == 0);
   finish(f);
 }
 
-static int hold_broadcast_slot(lua_State *L) {
+static void wait_native(struct fixture *f, unsigned count) {
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (f->native_entered < count)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(f->native_entered == count);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static void release_native(struct fixture *f) {
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static void release_after_peer_starts(struct fixture *f) {
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->waiting)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  f->native_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+}
+
+static int blocked_leaf(lua_State *L) {
   struct fixture *f = fixture;
   (void)L;
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -1338,7 +1395,7 @@ static void broadcast_fairness(struct fixture *f) {
   int shutdown;
   init(f, 1);
   lua_gc(f->main, LUA_GCSTOP);
-  managed(f->main, "hold_broadcast_slot", hold_broadcast_slot);
+  managed(f->main, "hold_broadcast_slot", blocked_leaf);
   managed(f->main, "pinned_broadcast_wait", pinned_broadcast_wait);
   require(
       luaL_dostring(
@@ -1357,20 +1414,14 @@ static void broadcast_fairness(struct fixture *f) {
   /* Hold the only Lua slot while queuing a broadcast followed by both kinds
    * of ordinary work. The observed dispatch order is independent of timing. */
   submit(f, 0, "hold_broadcast_slot(); return 42", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
 
   require(luaL_dostring(f->main, "gate:close(); peer:send(true); "
                                  "for i=97,128 do coroutine.spawn(function() "
                                  "events:send(i) end) end") == LUA_OK);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  release_native(f);
 
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(luaL_dostring(
               f->main,
               "local seen, bulk, ordinary = {}, 0, 0; "
@@ -1428,12 +1479,12 @@ static void stopped_dispatch(struct fixture *f) {
   lua_unlock(f->main);
   /* The existing task is parked on its own resource. Only reopening the
    * world can dispatch the fresh task. */
-  require(collect(f, 1, LUA_OK) == 43);
+  require(collect(f, 1) == 43);
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->native_release = 1;
   luaQ_wake(&f->changed, &f->waiters);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   finish(f);
 }
 
@@ -1473,13 +1524,10 @@ static void trace_pause(struct fixture *f, int retain_mutators) {
   managed(f->main, "poll_at_trace_pause", poll_at_trace_pause);
   managed(f->main, "close_trace_pause", close_trace_pause);
   submit(f, 0, "poll_at_trace_pause(); return 42", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "close_trace_pause(); return 43", 0);
-  require(collect(f, 0, LUA_OK) == 42);
-  require(collect(f, 1, LUA_OK) == 43 && f->tasks[1].parks == 0);
+  require(collect(f, 0) == 42);
+  require(collect(f, 1) == 43 && f->tasks[1].parks == 0);
   require(!retain_mutators || f->tasks[0].parks == 0);
   finish(f);
 }
@@ -1513,16 +1561,10 @@ static int block_binding(lua_State *L) {
 }
 
 static int hold_userdata(lua_State *L) {
-  struct fixture *f = fixture;
   unsigned char *bytes = lua_newuserdatauv(L, 4096, 0);
   bytes[0] = 41;
   bytes[4095] = 1;
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_entered = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  while (!f->native_release)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  blocked_leaf(L);
   lua_newuserdatauv(L, 4096, 0); /* leave a fresh batch for the task's exit */
   lua_pushinteger(L, bytes[0] + bytes[4095]);
   return 1;
@@ -1539,10 +1581,7 @@ static void native_accounting(struct fixture *f, int arm) {
   lua_pushcfunction(f->main, hold_userdata);
   lua_setglobal(f->main, "hold_userdata");
   submit(f, 0, "return hold_userdata()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   owner = f->tasks[0].root.thread;
   g = G(f->main);
   withdrawn.pending = __atomic_load_n(&owner->withdrawn_debt, __ATOMIC_ACQUIRE);
@@ -1559,13 +1598,10 @@ static void native_accounting(struct fixture *f, int arm) {
     require(getgcbytes(g) == shared);
   }
   require(__atomic_load_n(&owner->withdrawn_debt, __ATOMIC_ACQUIRE) == 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  release_native(f);
   luaSC_wait(&f->tasks[0]);
   require(__atomic_load_n(&owner->withdrawn_debt, __ATOMIC_ACQUIRE) == 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   finish(f);
 }
 
@@ -1580,10 +1616,7 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
                   "call(); local result=call(); return result"
                 : "return block_binding()",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   if (nested) {
     lua_State *caller = f->tasks[0].root.thread;
     lua_Debug frame;
@@ -1603,7 +1636,7 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
                : "local t={}; for i=1,500 do t[i]=i end; return t[500]",
            (int)i);
   for (i = 1; i < 5; i++)
-    require(collect(f, i, LUA_OK) == 500);
+    require(collect(f, i) == 500);
   require(!luaSC_complete(&f->tasks[0]) && f->scheduler.native_peak == 1);
   if (shutdown) {
     f->shutting_down = 1;
@@ -1619,14 +1652,11 @@ static void native_progress(struct fixture *f, int shutdown, int nested) {
       lua_pop(f->main, 1);
     }
   }
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  if (nested)
-    require(collect(f, 0, LUA_OK) == 500500);
+  release_native(f);
+  if (shutdown)
+    collect_stopped(f, 0);
   else
-    (void)collect(f, 0, shutdown ? LUA_ERRRUN : LUA_OK);
+    require(collect(f, 0) == 500500);
   require((uint32_t)f->scheduler.native == 0);
   if (shutdown)
     require(luaSC_shutdown(&f->scheduler) == LUA_OK);
@@ -1652,10 +1682,7 @@ static void native_overlapping_stops(struct fixture *f) {
   lua_setglobal(f->main, "native_stop_gate");
   for (unsigned i = 0; i < 2; i++)
     submit(f, i, "local value=native_stop_gate(...); return value", (int)i);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered != 2)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 2);
   for (unsigned i = 0; i < 2; i++) {
     require(luaTK_requeststop(&f->tasks[i].root) == LUA_OK);
     require(luaTK_requeststop(&f->tasks[i].root) == LUA_OK);
@@ -1667,10 +1694,10 @@ static void native_overlapping_stops(struct fixture *f) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
     luaSC_wait(&f->tasks[i]);
     require(luaTK_hasstops(f->main) == (i == 0));
-    (void)collect(f, i, LUA_ERRRUN);
+    collect_stopped(f, i);
     if (i == 0) {
       submit(f, 2, "local function answer() return 42 end; return answer()", 0);
-      require(collect(f, 2, LUA_OK) == 42);
+      require(collect(f, 2) == 42);
     }
   }
   require(!luaTK_hasstops(f->main));
@@ -1685,25 +1712,19 @@ static void parallel_native_compensation(struct fixture *f) {
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
   submit(f, 1, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered != 2)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 2);
 
   /* Both managed executions must reach the barrier before either C call
    * returns. Progress in only one reclaimed slot cannot pass this test. */
   submit(f, 2, "started(...); return 42", 0);
   submit(f, 3, "started(...); return 43", 1);
-  require(collect(f, 2, LUA_OK) == 42);
-  require(collect(f, 3, LUA_OK) == 43);
+  require(collect(f, 2) == 42);
+  require(collect(f, 3) == 43);
   require(luaSC_nativeactive(&f->scheduler) == 2);
 
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
-  require(collect(f, 1, LUA_OK) == 500500);
+  release_native(f);
+  require(collect(f, 0) == 500500);
+  require(collect(f, 1) == 500500);
   finish(f);
 }
 
@@ -1722,10 +1743,7 @@ static void hash_placement(struct fixture *f, int mode) {
     lua_pushcfunction(f->main, block_binding);
     lua_setglobal(f->main, "block_binding");
     submit(f, 0, "return block_binding()", 0);
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    while (!f->native_entered)
-      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
+    wait_native(f, 1);
   }
   if (f->hash_expiry) {
     submit(f, 0, "local n=0; for i=1,10000 do n=n+i end; return n", 0);
@@ -1738,22 +1756,19 @@ static void hash_placement(struct fixture *f, int mode) {
          "local n=0; for i=1,10000 do n=n+i end; "
          "coroutine.yield(); return n",
          0);
-  require(collect(f, worker, LUA_OK) == 50005000);
+  require(collect(f, worker) == 50005000);
   require(f->hash_checked);
   if (mode == 1) {
     require(luaSC_nativeactive(&f->scheduler) == 1);
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    f->native_release = 1;
-    require(pthread_cond_broadcast(&f->changed) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(collect(f, 0, LUA_OK) == 500500);
+    release_native(f);
+    require(collect(f, 0) == 500500);
   }
   if (f->hash_expiry) {
     require(pthread_mutex_lock(&f->mutex) == 0);
     f->hash_release = 1;
     require(pthread_cond_broadcast(&f->changed) == 0);
     require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(collect(f, 0, LUA_OK) == 50005000);
+    require(collect(f, 0) == 50005000);
   }
   finish(f);
 }
@@ -1816,30 +1831,15 @@ static void native_return_compensation(struct fixture *f, int handoff) {
   }
   /* The second call took the sole slot to enter C. The first return must
    * proceed now, with no queued Lua work and the second still blocked. */
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 50);
+  release_native(f);
+  require(collect(f, 0) == 50);
   require(luaSC_nativeactive(&f->scheduler) == 1);
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->native_release = 3;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 1, LUA_OK) == 51);
+  require(collect(f, 1) == 51);
   finish(f);
-}
-
-static int blocked_leaf(lua_State *L) {
-  struct fixture *f = fixture;
-  (void)L;
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_entered = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  while (!f->native_release)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  return 0;
 }
 
 static void lua_hook_without_native_slot(struct fixture *f, int without_offer) {
@@ -1861,22 +1861,16 @@ static void lua_hook_without_native_slot(struct fixture *f, int without_offer) {
   lua_pushvalue(f->main, -2);
   require(lua_pcall(f->main, 1, 0, 0) == LUA_OK);
   submit(f, 0, "hook_blocker(); return 43", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   require(luaSC_nativeactive(&f->scheduler) == 1);
 
   require(luaSC_submit(&f->scheduler, &f->tasks[1], observer, 0) == 0);
   lua_pop(f->main, 1);
-  require(collect(f, 1, LUA_OK) == 42);
+  require(collect(f, 1) == 42);
   require(luaSC_nativeactive(&f->scheduler) == 1);
 
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 43);
+  release_native(f);
+  require(collect(f, 0) == 43);
   finish(f);
 }
 
@@ -1921,21 +1915,15 @@ static void native_index_dispatch(struct fixture *f) {
       "assert(not ok and err:find('yield across a C-call boundary',1,true)); "
       "local old=u.blocked; return old+u.replaced",
       0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1,
          "local mt=getmetatable(index_target); mt.__index=nil; "
          "for i=1,300 do mt['grow'..i]=i end; "
          "mt.__index={replaced=10}; collectgarbage('collect'); return 52",
          0);
-  require(collect(f, 1, LUA_OK) == 52);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
+  require(collect(f, 1) == 52);
+  release_native(f);
+  require(collect(f, 0) == 51);
   finish(f);
 }
 
@@ -1961,19 +1949,11 @@ static void native_leaf_return(struct fixture *f) {
   lua_pushcfunction(f->main, blocked_leaf);
   lua_setglobal(f->main, "blocked_leaf");
   submit(f, 0, "blocked_leaf(); return 51", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "inspect_leaf_return(); return 52", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->waiting)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
-  require(collect(f, 1, LUA_OK) == 52);
+  release_after_peer_starts(f);
+  require(collect(f, 0) == 51);
+  require(collect(f, 1) == 52);
   finish(f);
 }
 
@@ -1989,10 +1969,7 @@ static int hold_for_return(lua_State *L) {
   /* Release the native caller only once both managed slots are busy. */
   status = pthread_barrier_wait(&f->parallel);
   if (status == PTHREAD_BARRIER_SERIAL_THREAD) {
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    f->native_release = 1;
-    require(pthread_cond_broadcast(&f->changed) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
+    release_native(f);
     while (!__atomic_load_n(&f->scheduler.reentry_waiting, __ATOMIC_ACQUIRE))
       sched_yield();
     /* Join the waiter's final slot scan before releasing either slot. */
@@ -2017,10 +1994,7 @@ static void return_burst(struct fixture *f, int timed) {
   lua_pushcfunction(f->main, warm_native_permit);
   lua_setglobal(f->main, "step");
   submit(f, 0, "gate(); return 40", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "hold(); return 41", 0);
   /* Alternate native and managed calls to return to Lua on every step. */
   submit(f, 2,
@@ -2028,7 +2002,7 @@ static void return_burst(struct fixture *f, int timed) {
          "for i=1,16 do s(); inside() end; return 42",
          0);
   for (unsigned i = 0; i < 3; i++)
-    require(collect(f, i, LUA_OK) == (lua_Integer)i + 40);
+    require(collect(f, i) == (lua_Integer)i + 40);
   require(f->tasks[2].handoffs == (unsigned)timed);
   finish(f);
 }
@@ -2070,10 +2044,7 @@ static void queued_native_return(struct fixture *f, int timed) {
    * stalled offer and run the peer submitted during reentry. */
   submit(f, 0, timed ? "gate(); return 40" : "gate(); wait_peer(); return 40",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "hold(true); return 41", 0);
   submit(f, 2, "hold(false); return 42", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -2084,7 +2055,7 @@ static void queued_native_return(struct fixture *f, int timed) {
    * is gone by the time it can hand off to this peer. */
   submit(f, 3, "return 43", 0);
   for (unsigned i = 0; i < 4; i++)
-    require(collect(f, i, LUA_OK) == (lua_Integer)i + 40);
+    require(collect(f, i) == (lua_Integer)i + 40);
   require(f->tasks[0].handoffs == (unsigned)timed);
   finish(f);
 }
@@ -2098,6 +2069,7 @@ static int make_argument(lua_State *L) {
 static int observe_arguments(lua_State *L) {
   size_t len;
   int nargs = lua_gettop(L);
+  require(nargs == 2 || nargs == 8);
   require(lua_type(L, nargs + 1) == LUA_TNONE);
   require(lua_type(L, nargs + LUA_MINSTACK) == LUA_TNONE);
   const char *before = lua_tolstring(L, 2, &len);
@@ -2113,7 +2085,8 @@ static int observe_arguments(lua_State *L) {
     require(lua_isinteger(L, 3) && lua_tointegerx(L, 3, &isnum) == -17 &&
             isnum);
     require(lua_tonumberx(L, 3, &isnum) == -17 && isnum);
-    require(!lua_toboolean(L, 6) && !lua_toboolean(L, 7) &&
+    /* Read the unpacked numbers only after the foreign stack edit. */
+    require(lua_isboolean(L, 6) && !lua_toboolean(L, 6) && lua_isnil(L, 7) &&
             lua_toboolean(L, 8));
     require(lua_checkstack(L, 3));
   }
@@ -2134,9 +2107,11 @@ static int observe_arguments(lua_State *L) {
   require(len == 8 && memcmp(after, "next\0key", len) == 0);
   require(luaL_checkstring(L, 1) == before);
   if (nargs > 2) {
-    require(!lua_isinteger(L, 3) && lua_tonumber(L, 3) == 4.5);
+    require(lua_type(L, 3) == LUA_TNUMBER && !lua_isinteger(L, 3) &&
+            lua_tonumber(L, 3) == 4.5);
     require(lua_isinteger(L, 4) && lua_tointeger(L, 4) == LUA_MININTEGER);
-    require(!lua_isinteger(L, 5) && lua_tonumber(L, 5) == 2.0);
+    require(lua_type(L, 5) == LUA_TNUMBER && !lua_isinteger(L, 5) &&
+            lua_tonumber(L, 5) == 2.0);
   }
   lua_getglobal(L, "check_native_arguments");
   lua_pushvalue(L, 1);
@@ -2171,6 +2146,7 @@ static void native_argument_observation(struct fixture *f, int wide) {
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   target = f->tasks[0].root.thread;
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(lua_gettop(target) == (wide ? 8 : 2) + 2);
   bytes = lua_tolstring(target, 2, &len);
   require(bytes && len == 7 && memcmp(bytes, "old\0key", len) == 0);
   require(lua_tocfunction(target, -1) == warm_native_permit);
@@ -2185,14 +2161,11 @@ static void native_argument_observation(struct fixture *f, int wide) {
     lua_replace(target, 3);
   }
   submit(f, 1, "return 52", 0);
-  require(collect(f, 1, LUA_OK) == 52);
+  require(collect(f, 1) == 52);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(lua_tolstring(target, 1, &len) == bytes && len == 7);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
+  release_native(f);
+  require(collect(f, 0) == 51);
   finish(f);
 }
 
@@ -2294,7 +2267,7 @@ static void native_argument_addresses(struct fixture *f) {
          "local p=1<<56; return observe_argument_addresses(a,b,'',"
          "('a'):rep(1023), ('b'):rep(1024), -p, p-1, p)",
          0);
-  require(collect(f, 0, LUA_OK) == 53);
+  require(collect(f, 0) == 53);
   /* Reuse the same call sites across receiver types and userdata layouts.
    * The second call also has a dynamic slot beyond three literals. */
   receiver_calls = 0;
@@ -2310,7 +2283,7 @@ static void native_argument_addresses(struct fixture *f) {
          "run(observe_receiver,first_receiver); run(observe_receiver,29); "
          "run(observe_receiver,last_receiver); return 54",
          0);
-  require(collect(f, 1, LUA_OK) == 54 && receiver_calls == 1536);
+  require(collect(f, 1) == 54 && receiver_calls == 1536);
   finish(f);
 }
 
@@ -2364,16 +2337,13 @@ static void native_recall_during_stack_borrow(struct fixture *f, int root_offer,
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   /* The independent task can use the sole slot while this stack stays held. */
   submit(f, 1, "return 52", 0);
-  require(collect(f, 1, LUA_OK) == 52);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 1) == 52);
+  release_native(f);
   while (!(__atomic_load_n(&target->stack_gate.word, __ATOMIC_ACQUIRE) &
            LUA_GATE_WAITING))
     sched_yield();
   luaX_endreserve(target, reservation);
-  require(collect(f, 0, LUA_OK) == 51);
+  require(collect(f, 0) == 51);
   finish(f);
 }
 
@@ -2399,10 +2369,7 @@ static int read_native_metadata(lua_State *L) {
 static int wait_for_native_operation(lua_State *L) {
   struct fixture *f = fixture;
   mark_running(L);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered < 2)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 2);
   return 0;
 }
 
@@ -2435,19 +2402,11 @@ static void native_metadata_without_slot(struct fixture *f) {
          "return read_native_metadata(metadata_owner, "
          "getmetatable(metadata_owner)).answer",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "wait_for_metadata_read(metadata_owner); return 52", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->waiting)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
-  require(collect(f, 1, LUA_OK) == 52);
+  release_after_peer_starts(f);
+  require(collect(f, 0) == 51);
+  require(collect(f, 1) == 52);
   finish(f);
 }
 
@@ -2515,24 +2474,16 @@ static void native_registry_without_slot(struct fixture *f) {
   lua_pushinteger(reader, ref);
   require(luaSC_submit(&f->scheduler, &f->tasks[0], reader, 1) == 0);
   lua_pop(f->main, 1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   /* A cached location must see a sibling's same-type replacement. */
   lua_pushinteger(f->main, 61);
   lua_rawseti(f->main, LUA_REGISTRYINDEX, ref);
   lua_pushinteger(f->main, 36);
   lua_setfield(f->main, LUA_REGISTRYINDEX, native_registry_probe);
   submit(f, 1, "wait_for_native_operation(); return 52", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->waiting)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
-  require(collect(f, 1, LUA_OK) == 52);
+  release_after_peer_starts(f);
+  require(collect(f, 0) == 51);
+  require(collect(f, 1) == 52);
   require(lua_rawgeti(f->main, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
   require(lua_tointeger(f->main, -1) == 60);
   lua_pop(f->main, 1);
@@ -2706,7 +2657,7 @@ static void cached_fields(struct fixture *f) {
          "assert(row['after\\0suffix'] == 13); "
          "assert(rawget(proxy, 'first') == nil); return target.first",
          0);
-  require(collect(f, 0, LUA_OK) == 15);
+  require(collect(f, 0) == 15);
   finish(f);
 }
 
@@ -2890,7 +2841,7 @@ static void edit_userdata_finalizer(struct fixture *f, int add) {
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
 
-  require(collect(f, 0, LUA_OK) == 51);
+  require(collect(f, 0) == 51);
   /* An object bound while the method was absent must stay unregistered
    * after the method returns. */
   set_edited_finalizer(f->main, 1);
@@ -2925,7 +2876,7 @@ static void warm_userdata_finalizer(struct fixture *f) {
   lua_setglobal(f->main, "change_warm_metatable");
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0, "change_warm_metatable(); return 51", 0);
-  require(collect(f, 0, LUA_OK) == 51);
+  require(collect(f, 0) == 51);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 4);
@@ -3002,7 +2953,7 @@ static void finalizer_batch(struct fixture *f, int generational) {
   lua_setwarnf(f->main, count_finalizer_warning, &warnings);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0, "create_batch(); return 51", 0);
-  require(collect(f, 0, LUA_OK) == 51);
+  require(collect(f, 0) == 51);
   require(f->finalized == FINALIZER_OBJECTS && warnings == 2);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(f->finalized == FINALIZER_OBJECTS && warnings == 2);
@@ -3041,7 +2992,7 @@ static void finalizer_turnover(struct fixture *f, int generational) {
   managed(f->main, "turnover", check_finalizer_turnover);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0, "for i=1,300 do allocate() end; return turnover()", 0);
-  require(collect(f, 0, LUA_OK) == 256);
+  require(collect(f, 0) == 256);
   require(f->finalized == 300);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(f->finalized == 300);
@@ -3092,13 +3043,14 @@ static void callback_owner(struct fixture *f, int generational) {
   lua_setglobal(f->main, "deliver_chunks");
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0,
-         "local first, bytes = nil, 0; "
-         "deliver_chunks(function(s) bytes=bytes+#s; "
+         "local first, last, bytes = nil, nil, 0; "
+         "deliver_chunks(function(s) bytes=bytes+#s; last=s; "
          "if first==nil then first=s end end); "
-         "assert(first==string.rep(string.char(0),95)..'a'); "
+         "local prefix=string.rep(string.char(0),95); "
+         "assert(first==prefix..'a' and last==prefix..'b'); "
          "return bytes",
          0);
-  require(collect(f, 0, LUA_OK) == 512 * 96);
+  require(collect(f, 0) == 512 * 96);
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   require(__atomic_load_n(&f->finalized, __ATOMIC_RELAXED) == 1);
@@ -3338,18 +3290,12 @@ static int rebind_global(lua_State *L) {
 }
 
 static void replace_loop_binding(struct fixture *f, const char *name) {
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   require(lua_getglobal(f->main, "bindings") == LUA_TTABLE);
   lua_pushcfunction(f->main, replacement_binding);
   lua_setfield(f->main, -2, name);
   lua_pop(f->main, 1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  release_native(f);
 }
 
 static void native_loop_rebind(struct fixture *f) {
@@ -3363,7 +3309,7 @@ static void native_loop_rebind(struct fixture *f) {
          "for i=1,200 do sum=sum+guard(step(i)) end; "
          "return sum",
          0);
-  require(collect(f, 0, LUA_OK) == 70100);
+  require(collect(f, 0) == 70100);
 
   /* Both replacements retain the light C function tag. A cached binding
    * must stop matching before the next read, even in the same iteration. */
@@ -3381,7 +3327,7 @@ static void native_loop_rebind(struct fixture *f) {
          "for i=1,250 do sum=sum+u.value+u.value end; return sum",
          0);
   replace_loop_binding(f, "__index");
-  require(collect(f, 1, LUA_OK) == 301 + 199 * 10);
+  require(collect(f, 1) == 301 + 199 * 10);
   f->native_entered = f->native_release = 0;
   lua_createtable(f->main, 0, 4);
   lua_pushcfunction(f->main, rebind_global);
@@ -3393,7 +3339,7 @@ static void native_loop_rebind(struct fixture *f) {
          "return run()",
          0);
   replace_loop_binding(f, "step");
-  require(collect(f, 2, LUA_OK) == 301 + 199 * 10);
+  require(collect(f, 2) == 301 + 199 * 10);
   finish(f);
 }
 
@@ -3418,7 +3364,7 @@ static int unary_loop_without_slot(lua_State *L) {
 
 static int call_loop_without_managed_slot(lua_State *L) {
   lua_Integer index = luaL_checkinteger(L, 1);
-  require(lua_toboolean(L, 2));
+  require(lua_isboolean(L, 2) && lua_toboolean(L, 2));
   require(lua_gettop(L) == 2 && lua_checkstack(L, 2));
   lua_pushinteger(L, index);
   lua_pushcfunction(L, native_loop_identity);
@@ -3480,16 +3426,21 @@ static int inspect_native_stack(lua_State *L) {
     require(lua_checkstack(L, 80));
     return 0;
   }
-  require(lua_type(L, 1) == LUA_TNIL && lua_type(L, 2) == LUA_TBOOLEAN);
-  require(lua_type(L, 3) == LUA_TNUMBER && lua_isstring(L, 4));
+  require(lua_isnil(L, 1) && lua_isboolean(L, 2) && lua_toboolean(L, 2));
+  require(lua_isinteger(L, 3) && lua_tointeger(L, 3) == 2);
+  require(lua_type(L, 4) == LUA_TSTRING &&
+          strcmp(lua_tostring(L, 4), "key") == 0);
   require(lua_type(L, 5) == LUA_TTABLE && lua_type(L, 6) == LUA_TFUNCTION);
   require(lua_type(L, 7) == LUA_TTHREAD && lua_isuserdata(L, 8));
-  require(lua_type(L, 9) == LUA_TNUMBER && lua_type(L, 10) == LUA_TNONE);
+  require(lua_isinteger(L, 9) && lua_tointeger(L, 9) == 9 &&
+          lua_type(L, 10) == LUA_TNONE);
   blocked_leaf(L);
   require(lua_checkstack(L, 48));
   for (int i = 0; i < 47; i++)
     lua_pushinteger(L, i);
-  require(lua_gettop(L) == 56 && lua_tointeger(L, 56) == 46);
+  require(lua_gettop(L) == 56);
+  for (int i = 0; i < 47; i++)
+    require(lua_isinteger(L, 10 + i) && lua_tointeger(L, 10 + i) == i);
   require(lua_type(L, 1) == LUA_TNIL && lua_isuserdata(L, 8));
   lua_pushinteger(L, 51);
   native_operation_done();
@@ -3516,10 +3467,7 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
   }
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
   submit(f, 0, source, 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   if (fn == call_loop_without_managed_slot || fn == counted_loop_without_slot ||
       fn == unary_loop_without_slot) {
     int nargs = fn == unary_loop_without_slot ? 1 : 2;
@@ -3548,21 +3496,16 @@ static void native_operation_without_slot(struct fixture *f, lua_CFunction fn,
   }
   /* The peer holds the only managed slot until the native operation ends. */
   submit(f, 1, "wait_for_native_operation(); return 52", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->waiting)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 51);
-  require(collect(f, 1, LUA_OK) == 52);
+  release_after_peer_starts(f);
+  require(collect(f, 0) == 51);
+  require(collect(f, 1) == 52);
   finish(f);
 }
 
 static void voluntary(struct fixture *f) {
   init(f, 1);
   submit(f, 0, "for i=1,5 do coroutine.yield(i) end; return 42", 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(f->tasks[0].dispatches >= 6);
   finish(f);
 }
@@ -3589,22 +3532,16 @@ static void native_yield_arguments(struct fixture *f) {
   init(f, 1);
   lua_pushcfunction(f->main, yield_with_arguments);
   lua_setglobal(f->main, "yield_with_arguments");
-  submit(f, 0,
-         "local value = ...; "
-         "local handle = setmetatable({}, {__close=function(h) h.closed=true "
-         "end}); "
-         "assert(yield_with_arguments(value, handle) == value); "
-         "assert(handle.closed); return value",
-         41);
-  submit(f, 1,
-         "local value = ...; "
-         "local handle = setmetatable({}, {__close=function(h) h.closed=true "
-         "end}); "
-         "assert(yield_with_arguments(value, handle) == value); "
-         "assert(handle.closed); return value",
-         42);
-  require(collect(f, 0, LUA_OK) == 41);
-  require(collect(f, 1, LUA_OK) == 42);
+  for (unsigned i = 0; i < 2; ++i)
+    submit(f, i,
+           "local value = ...; "
+           "local handle = setmetatable({}, {__close=function(h) h.closed=true "
+           "end}); "
+           "assert(yield_with_arguments(value, handle) == value); "
+           "assert(handle.closed); return value",
+           41 + (int)i);
+  require(collect(f, 0) == 41);
+  require(collect(f, 1) == 42);
   finish(f);
 }
 
@@ -3642,22 +3579,16 @@ static void warning_fragments(struct fixture *f) {
   initlimits(f, 2, 2);
   lua_setwarnf(f->main, warning_head, f);
   submit(f, 0, "warn('first', 'last'); return 41", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "warn('peer'); return 42", 0);
   require(pthread_mutex_lock(&s->mutex) == 0);
   while (!f->tasks[1].published &&
          !__atomic_load_n(&f->tasks[1].complete, __ATOMIC_ACQUIRE))
     require(pthread_cond_wait(&s->changed, &s->mutex) == 0);
   require(pthread_mutex_unlock(&s->mutex) == 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 41);
-  require(collect(f, 1, LUA_OK) == 42);
+  release_native(f);
+  require(collect(f, 0) == 41);
+  require(collect(f, 1) == 42);
   require(f->started == 3 && f->seen[0] == 1 && f->seen[1] == 2 &&
           f->seen[2] == 3);
   lua_setwarnf(f->main, NULL, NULL);
@@ -3679,7 +3610,7 @@ static void shutdown_parked(struct fixture *f) {
   require(luaSC_shutdown(s) == LUA_TK_PENDING);
   require(luaSC_shutdown(s) == LUA_TK_PENDING);
   for (i = 0; i < TASKS; i++) {
-    (void)collect(f, i, LUA_ERRRUN);
+    collect_stopped(f, i);
     require(f->tasks[i].root.stop_wait == NULL && f->tasks[i].waiter == NULL);
   }
   require(f->waiters == NULL && luaSC_shutdown(s) == LUA_OK);
@@ -3698,7 +3629,7 @@ static void parked_wait(struct fixture *f, int cancel) {
   require(f->tasks[0].slot == NULL && f->tasks[0].waiter != NULL);
   require(pthread_mutex_unlock(&s->mutex) == 0);
   submit(f, 1, "return 42", 0);
-  require(collect(f, 1, LUA_OK) == 42);
+  require(collect(f, 1) == 42);
   lua_gc(f->main, LUA_GCCOLLECT);
   if (cancel)
     require(luaTK_requeststop(&f->tasks[0].root) == LUA_OK);
@@ -3709,9 +3640,9 @@ static void parked_wait(struct fixture *f, int cancel) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
   }
   if (cancel)
-    (void)collect(f, 0, LUA_ERRRUN);
+    collect_stopped(f, 0);
   else
-    require(collect(f, 0, LUA_OK) == 77);
+    require(collect(f, 0) == 77);
   /* Cancellation may park again while its notifier borrow retires. */
   require(f->tasks[0].parks >= 1 && (cancel || f->tasks[0].parks == 1));
   require(f->tasks[0].root.stop_wait == NULL && f->tasks[0].waiter == NULL);
@@ -3730,10 +3661,7 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "return block_binding()", 0);
   if (early_return) {
     require(pthread_mutex_lock(&f->mutex) == 0);
@@ -3754,11 +3682,11 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
     require(f->native_entered == 1);
     require(pthread_mutex_unlock(&s->native_mutex) == 0);
     submit(f, 2, "return 42", 0);
-    require(collect(f, 2, LUA_OK) == 42);
+    require(collect(f, 2) == 42);
   }
   if (cancel) {
     require(luaTK_requeststop(&f->tasks[1].root) == LUA_OK);
-    (void)collect(f, 1, LUA_ERRRUN);
+    collect_stopped(f, 1);
     require(pthread_mutex_lock(&s->native_mutex) == 0);
     require(s->native_waiters.head == NULL);
     require(pthread_mutex_unlock(&s->native_mutex) == 0);
@@ -3767,11 +3695,8 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
   require(luaSC_collect(f->main, &f->tasks[0], &status, &results) ==
           LUA_TK_PENDING);
   require(status == -1 && results == -1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
+  release_native(f);
+  require(collect(f, 0) == 500500);
   if (early_return) {
     /* The only release happened before this entrant could publish interest. */
     require(pthread_mutex_lock(&f->mutex) == 0);
@@ -3780,7 +3705,7 @@ static void native_saturation(struct fixture *f, int cancel, int early_return) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
   }
   if (!cancel)
-    require(collect(f, 1, LUA_OK) == 500500);
+    require(collect(f, 1) == 500500);
   require(f->native_entered == (cancel ? 1u : 2u));
   require(s->native_waiters.head == NULL && (uint32_t)s->native == 0);
   finish(f);
@@ -3806,18 +3731,6 @@ static void wait_for_permit(struct fixture *f, unsigned id) {
 
 enum { FIFO_ADMISSION, CANCEL_GRANT, COMPETITIVE_ADMISSION };
 
-static int hold_second_permit(lua_State *L) {
-  struct fixture *f = fixture;
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->seen[5] = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  while (!f->admission_release)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  lua_pushinteger(L, 66);
-  return 1;
-}
-
 static int release_native_permit(lua_State *L) {
   LuaScheduledTask *task = luaQ_current()->context;
   /* A managed C poll ends reuse without yielding the task's slice. */
@@ -3835,10 +3748,7 @@ static void native_grant_stopped_world(struct fixture *f) {
   lua_setglobal(f->main, "block_binding");
   managed(f->main, "release_native_permit", release_native_permit);
   submit(f, 0, "local n=block_binding(); release_native_permit(); return n", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "return block_binding()", 0);
   wait_for_permit(f, 1);
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -3847,7 +3757,7 @@ static void native_grant_stopped_world(struct fixture *f) {
   while (!f->grant_attach_seen)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
+  require(collect(f, 0) == 500500);
 
   /* Stop the world after admission grants the permit, before the binding
    * starts. The entrant must keep its grant while attachment parks. */
@@ -3865,7 +3775,7 @@ static void native_grant_stopped_world(struct fixture *f) {
   luaW_start(f->main);
   lua_unlock(f->main);
 
-  require(collect(f, 1, LUA_OK) == 500500);
+  require(collect(f, 1) == 500500);
   require(f->native_entered == 2 && luaSC_nativeactive(s) == 0);
   finish(f);
 }
@@ -3878,15 +3788,8 @@ static void native_fifo(struct fixture *f, int mode) {
   f->cancel_grant = cancel_grant;
   f->pause_hold = competitive;
   initlimits(f, 2, competitive ? 2 : 1);
-  if (competitive) {
-    lua_pushcfunction(f->main, hold_second_permit);
-    lua_setglobal(f->main, "hold_second_permit");
-    submit(f, 5, "return hold_second_permit()", 0);
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    while (!f->seen[5])
-      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-  }
+  if (competitive)
+    occupy_second_permit(f);
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
   managed(f->main, "release_native_permit", release_native_permit);
@@ -3895,10 +3798,7 @@ static void native_fifo(struct fixture *f, int mode) {
                      : "local result=block_binding(...); "
                        "release_native_permit(); return result",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   for (unsigned i = 1; i <= 3; i++) {
     submit(f, i, "return block_binding(...)", (int)i);
     wait_for_permit(f, i);
@@ -3921,13 +3821,13 @@ static void native_fifo(struct fixture *f, int mode) {
     require(pthread_cond_broadcast(&f->changed) == 0);
   }
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
+  require(collect(f, 0) == 500500);
   if (competitive) {
     /* Task 1 was notified before saving its context. A running task can
      * claim that free permit, and returning it needs no second notice. */
     require(luaSC_nativeactive(s) == 1);
     submit(f, 4, "return block_binding(...)", 4);
-    require(collect(f, 4, LUA_OK) == 500500 && f->seen[4] == 2);
+    require(collect(f, 4) == 500500 && f->seen[4] == 2);
     wait_for_permit(f, 2);
     wait_for_permit(f, 3);
     require(pthread_mutex_lock(&f->mutex) == 0);
@@ -3936,18 +3836,13 @@ static void native_fifo(struct fixture *f, int mode) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
   }
   if (cancel_grant)
-    (void)collect(f, 1, LUA_ERRRUN);
+    collect_stopped(f, 1);
   else
-    require(collect(f, 1, LUA_OK) == 500500);
-  require(collect(f, 2, LUA_OK) == 500500);
-  require(collect(f, 3, LUA_OK) == 500500);
-  if (competitive) {
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    f->admission_release = 1;
-    require(pthread_cond_broadcast(&f->changed) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(collect(f, 5, LUA_OK) == 66);
-  }
+    require(collect(f, 1) == 500500);
+  require(collect(f, 2) == 500500);
+  require(collect(f, 3) == 500500);
+  if (competitive)
+    release_second_permit(f);
   require(f->seen[0] == 1 &&
           f->seen[1] == (cancel_grant ? 0u : 2u + (unsigned)competitive));
   require(f->seen[2] == 3u + (unsigned)competitive - (unsigned)cancel_grant &&
@@ -4011,12 +3906,9 @@ static void native_burst(struct fixture *f, int polling, unsigned slots) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
   submit(f, 1, "return short_native_call(...)", 1);
   wait_for_permit(f, 1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 77 && f->tasks[0].parks == !polling);
-  require(collect(f, 1, LUA_OK) == 1);
+  release_native(f);
+  require(collect(f, 0) == 77 && f->tasks[0].parks == !polling);
+  require(collect(f, 1) == 1);
   require(f->seen[0] == 1 && f->seen[4] == 2 && f->seen[1] == 3);
   require((uint32_t)s->native == 0 && s->native_waiters.head == NULL &&
           s->native_peak == 1);
@@ -4029,15 +3921,8 @@ static void native_lease(struct fixture *f, int continuous, unsigned permits) {
   f->poll_time_ns = 1;
   initlimits(f, 2, permits);
   lua_gc(f->main, LUA_GCSTOP);
-  if (permits == 2) {
-    lua_pushcfunction(f->main, hold_second_permit);
-    lua_setglobal(f->main, "hold_second_permit");
-    submit(f, 5, "return hold_second_permit()", 0);
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    while (!f->seen[5])
-      require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-  }
+  if (permits == 2)
+    occupy_second_permit(f);
   lua_pushcfunction(f->main, short_native_call);
   lua_setglobal(f->main, "short_native_call");
   submit(f, 0,
@@ -4052,27 +3937,14 @@ static void native_lease(struct fixture *f, int continuous, unsigned permits) {
   require(pthread_mutex_unlock(&f->mutex) == 0);
   submit(f, 1, "return short_native_call(...)", 1);
   wait_for_permit(f, 1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 42 && f->native_lease_polls == 2);
-  require(collect(f, 1, LUA_OK) == 1);
-  if (permits == 2) {
-    require(pthread_mutex_lock(&f->mutex) == 0);
-    f->admission_release = 1;
-    require(pthread_cond_broadcast(&f->changed) == 0);
-    require(pthread_mutex_unlock(&f->mutex) == 0);
-    require(collect(f, 5, LUA_OK) == 66);
-  }
+  release_native(f);
+  require(collect(f, 0) == 42 && f->native_lease_polls == 2);
+  require(collect(f, 1) == 1);
+  if (permits == 2)
+    release_second_permit(f);
   require((uint32_t)s->native == 0 && s->native_waiters.head == NULL &&
           s->native_peak == permits);
   finish(f);
-}
-
-static int native_noop(lua_State *L) {
-  (void)L;
-  return 0;
 }
 
 static int native_yield_value(lua_State *L) {
@@ -4088,7 +3960,7 @@ static int native_permit_cached(lua_State *L) {
 static void native_lease_yield(struct fixture *f) {
   init(f, 1);
   lua_gc(f->main, LUA_GCSTOP);
-  lua_pushcfunction(f->main, native_noop);
+  lua_pushcfunction(f->main, warm_native_permit);
   lua_setglobal(f->main, "native_noop");
   lua_pushcfunction(f->main, native_yield_value);
   lua_setglobal(f->main, "native_yield_value");
@@ -4100,19 +3972,25 @@ static void native_lease_yield(struct fixture *f) {
          "local native=coroutine.wrap(native_yield_value); "
          "assert(native()==43 and not native_permit_cached()); return result",
          0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(luaSC_nativeactive(&f->scheduler) == 0);
   finish(f);
 }
 
-static int poll_after_native_waiter(lua_State *L) {
+static int hold_managed_slot(lua_State *L) {
   struct fixture *f = fixture;
+  (void)L;
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->waiting = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   while (!f->pause_release)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
+  return 0;
+}
+
+static int poll_after_native_waiter(lua_State *L) {
+  hold_managed_slot(L);
   return poll_for_native_peer(L);
 }
 
@@ -4121,15 +3999,9 @@ static void late_native_waiter(struct fixture *f) {
   lua_gc(f->main, LUA_GCSTOP);
   f->native_release = 1;
   managed(f->main, "poll_after_native_waiter", poll_after_native_waiter);
-  lua_pushcfunction(f->main, hold_second_permit);
-  lua_setglobal(f->main, "hold_second_permit");
   lua_pushcfunction(f->main, short_native_call);
   lua_setglobal(f->main, "short_native_call");
-  submit(f, 5, "return hold_second_permit()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->seen[5])
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  occupy_second_permit(f);
   submit(f, 0, "short_native_call(0); return poll_after_native_waiter()", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
   while (!f->waiting)
@@ -4145,15 +4017,11 @@ static void late_native_waiter(struct fixture *f) {
   f->pause_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 77);
-  require(collect(f, 1, LUA_OK) == 1);
+  require(collect(f, 0) == 77);
+  require(collect(f, 1) == 1);
   require(luaSC_nativeactive(&f->scheduler) == 1);
 
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->admission_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 5, LUA_OK) == 66);
+  release_second_permit(f);
   require(luaSC_nativeactive(&f->scheduler) == 0);
   finish(f);
 }
@@ -4175,22 +4043,14 @@ static void callback_progress(struct fixture *f, int timed) {
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1,
          "mark_running(); repeat local n=0; for i=1,100 do n=n+i end "
          "until callback_done(); return 42",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->waiting == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 1, LUA_OK) == 42);
-  require(collect(f, 0, LUA_OK) == 500500);
+  release_after_peer_starts(f);
+  require(collect(f, 1) == 42);
+  require(collect(f, 0) == 500500);
   require(f->scheduler.reentry_waiting == 0);
   finish(f);
 }
@@ -4240,21 +4100,13 @@ static void synchronous_callback(struct fixture *f) {
                        "  collectgarbage('collect'); return t[40][1] + #t "
                        "end, ... ~= 0)";
   submit(f, 0, source, 0);
-  require(collect(f, 0, LUA_OK) == 80);
+  require(collect(f, 0) == 80);
   submit(f, 1, source, 1);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 2, "inspect_waiting_callback(); return 42", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->waiting == 0)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 2, LUA_OK) == 42);
-  require(collect(f, 1, LUA_OK) == 80);
+  release_after_peer_starts(f);
+  require(collect(f, 2) == 42);
+  require(collect(f, 1) == 80);
   finish(f);
 }
 
@@ -4273,10 +4125,7 @@ static void simultaneous_reentry(struct fixture *f) {
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
   submit(f, 1, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered != 2)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 2);
 
   submit(f, 2, "hold_for_native_returns(); return 42", 0);
   require(pthread_mutex_lock(&f->mutex) == 0);
@@ -4284,15 +4133,12 @@ static void simultaneous_reentry(struct fixture *f) {
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
   submit(f, 3, "return 43", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  release_native(f);
 
-  require(collect(f, 0, LUA_OK) == 500500);
-  require(collect(f, 1, LUA_OK) == 500500);
-  require(collect(f, 2, LUA_OK) == 42);
-  require(collect(f, 3, LUA_OK) == 43);
+  require(collect(f, 0) == 500500);
+  require(collect(f, 1) == 500500);
+  require(collect(f, 2) == 42);
+  require(collect(f, 3) == 43);
   require(f->scheduler.native_peak == 2 && f->scheduler.reentry_waiting == 0);
   finish(f);
 }
@@ -4329,21 +4175,9 @@ static void idle_notifications(struct fixture *f) {
   for (i = 0; i < TASKS; i++)
     submit(f, i, "local t={}; for i=1,300 do t[i]=i end; return t[300]", 0);
   for (i = 0; i < TASKS; i++)
-    require(collect(f, i, LUA_OK) == 300);
+    require(collect(f, i) == 300);
   finish(f);
   observe_idle = 0;
-}
-
-static int hold_managed_slot(lua_State *L) {
-  struct fixture *f = fixture;
-  (void)L;
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->waiting = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  while (!f->pause_release)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  return 0;
 }
 
 static int managed_then_native(lua_State *L) {
@@ -4387,7 +4221,7 @@ static void local_children(struct fixture *f) {
          "coroutine.spawn(function() order=order*10+3; done:send(true) end); "
          "join_children(); done:recv(); return order",
          0);
-  require(collect(f, 0, LUA_OK) == 213);
+  require(collect(f, 0) == 213);
   require(luaSC_submitted(&f->scheduler) == 4 &&
           luaSC_spawns(&f->scheduler) == 0);
   finish(f);
@@ -4454,7 +4288,7 @@ static void private_spawn_cache(struct fixture *f) {
          "assert(run(native_key) == 64) "
          "return private",
          0);
-  lua_Integer stacks = collect(f, 0, LUA_OK);
+  lua_Integer stacks = collect(f, 0);
   require(stacks > 0 && stacks < 64);
   require(luaSC_submitted(&f->scheduler) == 1 + 4 * 64);
   lua_gc(f->main, LUA_GCRESTART);
@@ -4494,7 +4328,7 @@ static void spawn_handoff(struct fixture *f) {
          "  assert(k>=1 and k<=128 and not seen[k]); seen[k]=true end "
          "assert(rest:recv()); return ok and children or 0",
          0);
-  require(collect(f, 0, LUA_OK) == 128);
+  require(collect(f, 0) == 128);
   require(luaSC_submitted(&f->scheduler) == 514);
   await_spawn_retirement(f);
   finish(f);
@@ -4527,7 +4361,7 @@ static void spawn_bursts(struct fixture *f) {
          "end "
          "burst(768); collectgarbage('collect'); burst(768); return 42",
          0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(luaSC_submitted(&f->scheduler) == 1537);
   await_spawn_retirement(f);
   require(f->scheduler.spare_count > 0);
@@ -4555,7 +4389,7 @@ static void local_spawn_cache(struct fixture *f) {
          "for _ in pairs(records) do count = count + 1 end "
          "return count",
          0);
-  lua_Integer records = collect(f, 0, LUA_OK);
+  lua_Integer records = collect(f, 0);
   require(records > 0 && records < 64);
   require(f->scheduler.slots[0].idle_spawn_count > 0);
   require(luaSC_spawns(&f->scheduler) == 0);
@@ -4598,13 +4432,10 @@ static void native_recall_after_idle(struct fixture *f, int timed) {
   while (!f->native_entered)
     require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 1, LUA_OK) == 42);
+  require(collect(f, 1) == 42);
   require(!luaSC_complete(&f->tasks[0]));
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
+  release_native(f);
+  require(collect(f, 0) == 500500);
   finish(f);
   observe_idle = 0;
 }
@@ -4630,21 +4461,18 @@ static void native_recall_late_peer(struct fixture *f, unsigned slots) {
     require(pthread_mutex_unlock(&f->mutex) == 0);
   }
   submit(f, 0, "warm(); return block()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   submit(f, 1, "return 42", 0);
-  require(collect(f, 1, LUA_OK) == 42);
+  require(collect(f, 1) == 42);
   require(!luaSC_complete(&f->tasks[0]));
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->pause_release = 1;
   f->native_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
+  require(collect(f, 0) == 500500);
   if (slots == 2)
-    require(collect(f, 2, LUA_OK) == 43);
+    require(collect(f, 2) == 43);
   finish(f);
   require(recall_timeouts == 1);
 }
@@ -4663,29 +4491,23 @@ static void standby_carriers(struct fixture *f) {
   lua_setglobal(f->main, "block_binding");
 
   submit(f, 0, "return current_carrier()", 0);
-  require(collect(f, 0, LUA_OK) <= 1);
+  require(collect(f, 0) <= 1);
   for (unsigned i = 1; i <= 3; i++)
     submit(f, i, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered != 3)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 3);
   require(luaSC_nativeactive(&f->scheduler) == 3);
   require(luaSC_workercount(&f->scheduler) == 4);
 
   /* Only one of the four carrier threads can execute this task. */
   submit(f, 4, "current_carrier(); return 42", 0);
-  require(collect(f, 4, LUA_OK) == 42);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 4) == 42);
+  release_native(f);
   for (unsigned i = 1; i <= 3; i++)
-    require(collect(f, i, LUA_OK) == 500500);
+    require(collect(f, i) == 500500);
   require(luaSC_nativeactive(&f->scheduler) == 0);
   require(luaSC_workercount(&f->scheduler) == 4);
   submit(f, 5, "return current_carrier()", 0);
-  require(collect(f, 5, LUA_OK) <= 1);
+  require(collect(f, 5) <= 1);
   finish(f);
 }
 
@@ -4697,10 +4519,7 @@ static void native_worker_creation(struct fixture *f, int shutdown,
   lua_pushcfunction(f->main, block_binding);
   lua_setglobal(f->main, "block_binding");
   submit(f, 0, "return block_binding()", 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (f->native_entered != 1)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
 
   if (shutdown)
     f->hold_creation = 1;
@@ -4717,17 +4536,20 @@ static void native_worker_creation(struct fixture *f, int shutdown,
     require(pthread_mutex_unlock(&f->mutex) == 0);
     require(luaSC_workercount(s) == initial && luaSC_nativeactive(s) == 1);
     submit(f, 2, "return 42", 0);
-    require(collect(f, 2, LUA_OK) == 42);
+    require(collect(f, 2) == 42);
     require(luaSC_shutdown(s) == LUA_TK_PENDING);
     require(luaSC_destroy(f->main, s) == EBUSY);
     require(pthread_mutex_lock(&f->mutex) == 0);
     f->release_creation = 1;
     require(pthread_cond_broadcast(&f->changed) == 0);
     require(pthread_mutex_unlock(&f->mutex) == 0);
-    (void)collect(f, 1, LUA_ERRRUN);
+    collect_stopped(f, 1);
     require(luaSC_workercount(s) == initial + 1 && luaSC_nativeactive(s) == 1);
   } else {
-    (void)collect(f, 1, LUA_ERRMEM);
+    collect_one(f, 1, LUA_ERRMEM);
+    require(lua_type(f->main, -1) == LUA_TSTRING &&
+            strcmp(lua_tostring(f->main, -1), "not enough memory") == 0);
+    lua_pop(f->main, 1);
     require(luaSC_workercount(s) == initial && luaSC_nativeactive(s) == 1);
     submit(f, 2, "return block_binding()", 0);
   }
@@ -4743,9 +4565,12 @@ static void native_worker_creation(struct fixture *f, int shutdown,
   f->native_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  (void)collect(f, 0, shutdown ? LUA_ERRRUN : LUA_OK);
+  if (shutdown)
+    collect_stopped(f, 0);
+  else
+    require(collect(f, 0) == 500500);
   if (!shutdown)
-    require(collect(f, 2, LUA_OK) == 500500);
+    require(collect(f, 2) == 500500);
   require(luaSC_nativeactive(s) == 0);
   finish(f);
 }
@@ -4797,7 +4622,7 @@ static void idle_affinity(struct fixture *f) {
   f->native_release = 1;
   luaQ_wake(&f->changed, &f->waiters);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 77);
+  require(collect(f, 0) == 77);
   finish(f);
   observe_idle = 0;
 }
@@ -4815,8 +4640,8 @@ static void destroy_while_reaping(struct fixture *f) {
   f->native_release = 1;
   require(pthread_cond_broadcast(&f->changed) == 0);
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 500500);
-  require(collect(f, 1, LUA_OK) == 500500);
+  require(collect(f, 0) == 500500);
+  require(collect(f, 1) == 500500);
 
   require(luaSC_workercount(s) == 3);
   f->destroyer = pthread_self();
@@ -4839,27 +4664,27 @@ static void startup_failures(struct fixture *f) {
                                .quantum_polls = 1,
                                .callback_limit = 1};
   LuaScheduler other = {0};
-  unsigned i;
   fixture = f;
   f->main = lua_newstate(backing, f, 42);
   require(f->main != NULL);
-  for (i = 0; i < 2 + config.slots; i++) {
-    fail_mutex = (int)i;
-    require(luaSC_init(f->main, &f->scheduler, &config) == EAGAIN);
-    require(f->main->l_G->scheduler == NULL &&
-            f->main->l_G->slot_caches == NULL);
-  }
-  for (i = 0; i < 2 + config.carriers; i++) {
-    fail_condition = (int)i;
-    require(luaSC_init(f->main, &f->scheduler, &config) == EAGAIN);
-    require(f->main->l_G->scheduler == NULL &&
-            f->main->l_G->slot_caches == NULL);
-  }
-  for (i = 0; i < 3; i++) {
-    fail_carrier = (int)i;
-    require(luaSC_init(f->main, &f->scheduler, &config) == EAGAIN);
-    require(f->main->l_G->scheduler == NULL &&
-            f->main->l_G->slot_caches == NULL);
+  /* Fail successive calls until a complete startup no longer reaches
+   * the injection point. Reuse the same state after each rollback. */
+  int *failures[] = {&fail_mutex, &fail_condition, &fail_carrier};
+  for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+    int *counter = failures[i];
+    for (int n = 0;; ++n) {
+      *counter = n;
+      int status = luaSC_init(f->main, &f->scheduler, &config);
+      if (status == 0) {
+        require(n > 0 && *counter == 0);
+        *counter = -1;
+        require(luaSC_destroy(f->main, &f->scheduler) == 0);
+        break;
+      }
+      require(status == EAGAIN && *counter == -1);
+      require(!f->scheduler.ready && G(f->main)->scheduler == NULL &&
+              G(f->main)->slot_caches == NULL);
+    }
   }
   f->deny = 1;
   config.slots = 16;
@@ -4901,7 +4726,7 @@ static void startup_failures(struct fixture *f) {
     require(live_mapping_bytes == 0);
   }
   submit(f, 0, "return 42", 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   require(luaSC_destroy(f->main, &f->scheduler) == 0);
   lua_close(f->main);
   require(f->live == 0);
@@ -4994,12 +4819,7 @@ static int nursery_roundtrip(lua_State *L) {
   require(!(luaMP_header(block) & LUA_BLOCK_COLLECTABLE));
   data[0] = 37;
   data[31] = 42;
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_entered = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  while (!f->native_release)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  blocked_leaf(L);
   require(luaMP_header(block) & LUA_BLOCK_COLLECTABLE);
   require(lua_touserdata(L, -1) == data && data[0] == 37 && data[31] == 42);
   lua_pop(L, 1);
@@ -5065,18 +4885,12 @@ static void nursery_native_call(struct fixture *f, int generational) {
       "  return nursery_inspect(value),value.child.answer "
       "end,row); assert(private and edges==0 and array[2]==42); return result",
       0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   for (unsigned i = 0; i < 4; i++)
     require(lua_gc(f->main, LUA_GCSTEP, (size_t)0) >= 0);
   require(lua_gc(f->main, LUA_GCCOLLECT) == 0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  release_native(f);
+  require(collect(f, 0) == 42);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_getfield(f->main, -1, "payload") == LUA_TSTRING);
   require(lua_rawlen(f->main, -1) == 168);
@@ -5093,7 +4907,6 @@ static void nursery_native_call(struct fixture *f, int generational) {
 }
 
 static void nursery_native_allocation(struct fixture *f, int generational) {
-  int status, results;
   init(f, 1);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   managed(f->main, "nursery_inspect", nursery_inspect);
@@ -5107,18 +4920,19 @@ static void nursery_native_allocation(struct fixture *f, int generational) {
          "end; "
          "assert(nursery_inspect(first)); return first",
          0);
-  luaSC_wait(&f->tasks[0]);
-  require(luaSC_collect(f->main, &f->tasks[0], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 0, LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_rawlen(f->main, -1) == 6);
   require(lua_rawgeti(f->main, -1, 1) == LUA_TTABLE);
   require(lua_rawgeti(f->main, -1, 1) == LUA_TNUMBER);
   require(lua_tointeger(f->main, -1) == 41);
   lua_pop(f->main, 2);
-  require(lua_rawgeti(f->main, -1, 2) == LUA_TNUMBER);
-  require(lua_tointeger(f->main, -1) == 42);
-  lua_pop(f->main, 2);
+  for (int i = 2; i <= 6; ++i) {
+    lua_rawgeti(f->main, -1, i);
+    require(lua_isinteger(f->main, -1) && lua_tointeger(f->main, -1) == 40 + i);
+    lua_pop(f->main, 1);
+  }
+  lua_pop(f->main, 1);
   finish(f);
 }
 
@@ -5187,7 +5001,7 @@ static void nursery_native_strings(struct fixture *f, int generational) {
          "assert(saved:byte(10)==42 and published_string==('z'):rep(80)); "
          "return 42",
          0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   finish(f);
 }
 
@@ -5244,7 +5058,7 @@ static void nursery_array_reuse(struct fixture *f, int custom) {
            "array_storage(a); assert(a[5001]==nil and #a==5000); "
            "return a[4999]",
            0);
-    require(collect(f, i, LUA_OK) == 4999);
+    require(collect(f, i) == 4999);
     require(f->array_storage != 0);
     if (custom)
       require(slot->backing == NULL && !slot->backing_bytes);
@@ -5261,7 +5075,7 @@ static void nursery_array_reuse(struct fixture *f, int custom) {
            "local a=table.create(10000); assert(next(a)==nil); "
            "a[10000]=42; return a[10000]",
            0);
-    require(collect(f, 5, LUA_OK) == 42);
+    require(collect(f, 5) == 42);
     require(slot->backing_bytes > previous);
     require((uintptr_t)slot->backing != f->array_storage);
     lua_setallocf(f->main, alloc, context);
@@ -5284,14 +5098,14 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
    * to the next task without waiting for a shared collection. */
   submit(f, 0, "local rows={}; for i=1,4096 do rows[i]={} end; return #rows",
          0);
-  require(collect(f, 0, LUA_OK) == 4096);
+  require(collect(f, 0) == 4096);
   remember_spare_pages(f);
   submit(f, 1,
          "local rows={}; for i=1,4096 do rows[i]={} end; "
          "assert(recycled_page(rows)); "
          "for i=1,#rows do assert(next(rows[i])==nil) end; return #rows",
          0);
-  require(collect(f, 1, LUA_OK) == 4096);
+  require(collect(f, 1) == 4096);
   if (custom) {
     global_State *g = G(f->main);
     require(g->allocation_spare_bytes != 0 &&
@@ -5323,7 +5137,7 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
          "fill(special); assert(edits==5 and next(special)==nil); "
          "return #rows",
          0);
-  require(collect(f, 2, LUA_OK) == 8192);
+  require(collect(f, 2) == 8192);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(luaL_dostring(
               f->main, "local rows=recycled_rows; assert(#rows==8192); "
@@ -5334,16 +5148,15 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
                        "assert(one[1]==rows[512] and one[2]==rows[513]); "
                        "local a=recycled_array; assert(#a==5 and a[6]==nil); "
                        "for i=1,5 do assert(a[i]==i) end; "
-                       "for i=2,#rows do assert(rows[i]~=rows[i-1]); "
+                       "local seen={}; for i=1,8192 do "
+                       "  assert(not seen[rows[i]]); seen[rows[i]]=true; "
                        "  if i~=512 and i~=513 then assert(next(rows[i])==nil) "
                        "  end end") == LUA_OK);
   finish(f);
 }
 
 static void nursery_edges(struct fixture *f, int generational) {
-  int status, results;
   init(f, 2);
-  luaL_openlibs(f->main);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   managed(f->main, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(f->main, "nursery_external={child={42}}; "
@@ -5373,7 +5186,7 @@ static void nursery_edges(struct fixture *f, int generational) {
           LUA_OK);
   lua_pushboolean(f->main, 1);
   lua_setglobal(f->main, "nursery_release");
-  require(collect(f, 0, LUA_OK) == 42 && f->nursery_finished == 1);
+  require(collect(f, 0) == 42 && f->nursery_finished == 1);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(luaL_dostring(f->main, "assert(nursery_weak[1]==nil)") == LUA_OK);
 
@@ -5395,9 +5208,7 @@ static void nursery_edges(struct fixture *f, int generational) {
          "assert(private and edges==96 and retained[own]==own); "
          "return retained",
          0);
-  luaSC_wait(&f->tasks[1]);
-  require(luaSC_collect(f->main, &f->tasks[1], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 1, LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   for (unsigned i = 1; i <= 96; i++) {
     require(lua_geti(f->main, -1, i) == LUA_TNIL);
@@ -5409,7 +5220,9 @@ static void nursery_edges(struct fixture *f, int generational) {
     require(length > 0 && (size_t)length < sizeof(prefix));
     require(lua_geti(f->main, -1, i) == LUA_TSTRING);
     require(lua_rawlen(f->main, -1) == (size_t)length * 12);
-    require(strncmp(lua_tostring(f->main, -1), prefix, (size_t)length) == 0);
+    const char *data = lua_tostring(f->main, -1);
+    for (int j = 0; j < 12; ++j)
+      require(memcmp(data + j * length, prefix, (size_t)length) == 0);
     lua_pop(f->main, 1);
   }
   require(lua_geti(f->main, -1, 193) == LUA_TSTRING);
@@ -5450,15 +5263,13 @@ static void nursery_turnover(struct fixture *f, int generational) {
          "end "
          "return peak",
          0);
-  lua_Integer peak = collect(f, 0, LUA_OK);
+  lua_Integer peak = collect(f, 0);
   require(peak > 0 && peak < 1024 * 1024);
   finish(f);
 }
 
 static void nursery_survivors(struct fixture *f, int generational) {
-  int status, results;
   init(f, 2);
-  luaL_openlibs(f->main);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   managed(f->main, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(f->main, "nursery_external={42}") == LUA_OK);
@@ -5482,9 +5293,7 @@ static void nursery_survivors(struct fixture *f, int generational) {
          "assert(root[4]==root[5] and root[4][1]==43 and root[root[4]]==23); "
          "return root",
          0);
-  luaSC_wait(&f->tasks[0]);
-  require(luaSC_collect(f->main, &f->tasks[0], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 0, LUA_OK);
   lua_setglobal(f->main, "nursery_result");
   require(
       luaL_dostring(f->main,
@@ -5524,10 +5333,8 @@ static int native_repeated_key(lua_State *L) {
 
 static void nursery_root_pressure(struct fixture *f, int generational) {
   lua_State *L;
-  int status, results;
   init(f, 2);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   lua_pushcfunction(L, native_repeated_key);
@@ -5565,9 +5372,7 @@ static void nursery_root_pressure(struct fixture *f, int generational) {
       "names=nil; for i=1,8192 do local garbage={i,i+1} end; "
       "assert(nursery_inspect(map)); return row",
       42);
-  luaSC_wait(&f->tasks[0]);
-  require(luaSC_collect(L, &f->tasks[0], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 0, LUA_OK);
   lua_setglobal(L, "nursery_result");
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(L, "local r=nursery_result; "
@@ -5592,7 +5397,6 @@ static void nursery_retained_roots(struct fixture *f, int generational) {
   lua_State *L;
   init(f, 2);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(L, "nursery_labels={}; for i=1,24000 do "
@@ -5625,7 +5429,7 @@ static void nursery_retained_roots(struct fixture *f, int generational) {
     lua_gc(L, LUA_GCSTEP, (size_t)256 * 1024);
   lua_pushboolean(L, 1);
   lua_setglobal(L, "nursery_release");
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   finish(f);
 }
 
@@ -5634,7 +5438,6 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
   uint64_t epoch;
   init(f, 2);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   managed(L, "resize_retained_rows", resize_retained_rows);
@@ -5658,10 +5461,7 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
          "assert(private and edges>=4098); "
          "for i=1,4096 do assert(rows[i].label[1]==i) end; return 42",
          0);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  while (!f->native_entered)
-    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
+  wait_native(f, 1);
   epoch = luaC_traceepoch(G(L));
   /* Charge explicit work so the idle-heap shortcut cannot skip the cycle. */
   for (unsigned i = 0; i < 512 && luaC_traceepoch(G(L)) == epoch; i++)
@@ -5673,11 +5473,8 @@ static void nursery_parked_roots(struct fixture *f, int generational) {
   require(
       luaL_dostring(L, "for i=1,4098 do assert(nursery_weak[i][1]==i) end") ==
       LUA_OK);
-  require(pthread_mutex_lock(&f->mutex) == 0);
-  f->native_release = 1;
-  require(pthread_cond_broadcast(&f->changed) == 0);
-  require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  release_native(f);
+  require(collect(f, 0) == 42);
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(L, "assert(next(nursery_weak)==nil)") == LUA_OK);
   finish(f);
@@ -5687,7 +5484,6 @@ static void nursery_shared_store(struct fixture *f, int generational) {
   lua_State *L;
   init(f, 2);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(L, "sink={}; redirects={}; "
@@ -5706,7 +5502,7 @@ static void nursery_shared_store(struct fixture *f, int generational) {
          "assert(target.changed==nil and nursery_inspect(keep)); "
          "return keep.child.number",
          0);
-  require(collect(f, 0, LUA_OK) == 8);
+  require(collect(f, 0) == 8);
   lua_gc(L, LUA_GCCOLLECT);
   require(luaL_dostring(L,
                         "assert(sink.named.number==8 and sink[1][1]==8); "
@@ -5723,7 +5519,6 @@ static void nursery_republish(struct fixture *f, int generational) {
   lua_State *L;
   init(f, 1);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(L, "published={}") == LUA_OK);
@@ -5736,7 +5531,7 @@ static void nursery_republish(struct fixture *f, int generational) {
          "  alias.id=-batch; assert(sink[batch][1]==alias) "
          "end; rows[1]=42; sink.tail=rows; return #sink",
          0);
-  require(collect(f, 0, LUA_OK) == 4);
+  require(collect(f, 0) == 4);
   /* The last task page has a live prefix. Fill its unused slots from the
    * host, then collect with both the original and new rows still rooted. */
   lua_gc(L, LUA_GCSTOP);
@@ -5761,15 +5556,17 @@ static void nursery_republish(struct fixture *f, int generational) {
   }
   require(reused);
   lua_pop(L, 2);
-  require(luaL_dostring(L, "for i=1,4 do local rows=published[i]; "
-                           "assert(rows[1].id==-i and rows[2400].id==2400 "
-                           "and rows[2400].batch==i) end") == LUA_OK);
+  require(luaL_dostring(
+              L,
+              "for i=1,4 do local rows=published[i]; "
+              "for j=1,2400 do local row=rows[j]; "
+              "assert(row.id==(j==1 and -i or j) and row.batch==i) end end") ==
+          LUA_OK);
   finish(f);
 }
 
 static void nursery_layout_roots(struct fixture *f, int generational) {
   lua_State *L;
-  int status, results;
   init(f, 2);
   L = f->main;
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
@@ -5799,9 +5596,7 @@ static void nursery_layout_roots(struct fixture *f, int generational) {
     lua_gc(L, LUA_GCSTEP, (size_t)256 * 1024);
   lua_pushboolean(L, 1);
   lua_setglobal(L, "layout_release");
-  luaSC_wait(&f->tasks[0]);
-  require(luaSC_collect(L, &f->tasks[0], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 0, LUA_OK);
   lua_gc(L, LUA_GCCOLLECT);
   require(lua_getfield(L, -1, "answer") == LUA_TTABLE);
   require(lua_geti(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 51);
@@ -5840,7 +5635,7 @@ static void nursery_mark(struct fixture *f, int generational, int publish) {
          "assert(#rows[4096]==0 and rows[4095]~=rows[4096]); "
          "return graph[1][2][1]",
          publish);
-  require(collect(f, 0, LUA_OK) == 57);
+  require(collect(f, 0) == 57);
   finish(f);
 }
 
@@ -5848,7 +5643,6 @@ static void nursery_full(struct fixture *f, int generational) {
   lua_State *L;
   init(f, 3);
   L = f->main;
-  luaL_openlibs(L);
   lua_gc(L, generational ? LUA_GCGEN : LUA_GCINC);
   managed(L, "nursery_inspect", nursery_inspect);
   require(luaL_dostring(L, "ready, done = {}, {}") == LUA_OK);
@@ -5873,9 +5667,9 @@ static void nursery_full(struct fixture *f, int generational) {
            (int)id);
   require(luaL_dostring(L, "while not (ready[0] and ready[1] and ready[2]) "
                            "do end; start_full=true") == LUA_OK);
-  require(collect(f, 0, LUA_OK) == 65536);
-  require(collect(f, 1, LUA_OK) == 42);
-  require(collect(f, 2, LUA_OK) == 42);
+  require(collect(f, 0) == 65536);
+  require(collect(f, 1) == 42);
+  require(collect(f, 2) == 42);
   finish(f);
 }
 
@@ -5920,7 +5714,7 @@ static void retract_during_collection(struct fixture *f, int generational) {
   meet_peer();
   require(pthread_join(collector, NULL) == 0);
   require(luaSC_submit(&f->scheduler, &f->tasks[1], child, 0) == 0);
-  require(collect(f, 1, LUA_OK) == 42);
+  require(collect(f, 1) == 42);
   finish(f);
 }
 
@@ -5964,15 +5758,13 @@ static void nursery_full_cutoff(struct fixture *f, int generational) {
   require(pthread_mutex_lock(&f->mutex) == 0);
   f->full_stage = FULL_COMPLETE;
   require(pthread_mutex_unlock(&f->mutex) == 0);
-  require(collect(f, 0, LUA_OK) == 42);
+  require(collect(f, 0) == 42);
   lua_pop(L, 1);
   finish(f);
 }
 
 static void nursery(struct fixture *f, int generational) {
-  int status, results;
   init(f, 2);
-  luaL_openlibs(f->main);
   lua_gc(f->main, generational ? LUA_GCGEN : LUA_GCINC);
   lua_pushcfunction(f->main, nursery_native);
   lua_setglobal(f->main, "nursery_native");
@@ -5999,7 +5791,7 @@ static void nursery(struct fixture *f, int generational) {
     lua_gc(f->main, LUA_GCSTEP, (size_t)0);
   lua_pushboolean(f->main, 1);
   lua_setglobal(f->main, "nursery_release");
-  require(collect(f, 0, LUA_OK) == 42 && f->nursery_finished == 1);
+  require(collect(f, 0) == 42 && f->nursery_finished == 1);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(luaL_dostring(f->main, "assert(nursery_native_root.answer == 42)") ==
           LUA_OK);
@@ -6008,9 +5800,7 @@ static void nursery(struct fixture *f, int generational) {
          "local result={}; result.self=result; "
          "result.child={answer=42}; return result",
          0);
-  luaSC_wait(&f->tasks[1]);
-  require(luaSC_collect(f->main, &f->tasks[1], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 1, LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_getfield(f->main, -1, "self") == LUA_TTABLE);
   require(lua_rawequal(f->main, -1, -2));
@@ -6033,7 +5823,7 @@ static void nursery(struct fixture *f, int generational) {
   lua_pop(f->main, 3);
   lua_pushboolean(f->main, 1);
   lua_setglobal(f->main, "nursery_second_release");
-  require(collect(f, 2, LUA_OK) == 42);
+  require(collect(f, 2) == 42);
 
   submit(f, 3,
          "local root={answer=42}; "
@@ -6044,13 +5834,13 @@ static void nursery(struct fixture *f, int generational) {
   lua_gc(f->main, LUA_GCCOLLECT);
   lua_pushboolean(f->main, 1);
   lua_setglobal(f->main, "nursery_third_release");
-  require(collect(f, 3, LUA_OK) == 42);
+  require(collect(f, 3) == 42);
 
   submit(f, 4,
          "local root={answer=42}; local ok,value=pcall(nursery_native,root); "
          "assert(ok); return value",
          0);
-  require(collect(f, 4, LUA_OK) == 42);
+  require(collect(f, 4) == 42);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_getglobal(f->main, "nursery_native_root") == LUA_TTABLE);
   require(lua_getfield(f->main, -1, "answer") == LUA_TNUMBER);
@@ -6072,15 +5862,13 @@ static void nursery(struct fixture *f, int generational) {
   lua_pop(f->main, 1);
   lua_pushboolean(f->main, 1);
   lua_setglobal(f->main, "nursery_capture_release");
-  require(collect(f, 5, LUA_OK) == 42);
+  require(collect(f, 5) == 42);
 
   submit(f, 6,
          "local root={child={answer=42}}; "
          "return function() return root.child.answer end",
          0);
-  luaSC_wait(&f->tasks[6]);
-  require(luaSC_collect(f->main, &f->tasks[6], &status, &results) == LUA_OK);
-  require(status == LUA_OK && results == 1);
+  collect_one(f, 6, LUA_OK);
   lua_gc(f->main, LUA_GCCOLLECT);
   require(lua_pcall(f->main, 0, 1, 0) == LUA_OK);
   require(lua_tointeger(f->main, -1) == 42);
@@ -6130,7 +5918,7 @@ static void nursery_pacing(struct fixture *f) {
   lua_pop(L, 2);
   lua_pushboolean(L, 1);
   lua_setglobal(L, "nursery_release");
-  require(collect(f, 0, LUA_OK) == 32768);
+  require(collect(f, 0) == 32768);
   require(nursery_bytes(L) == 0 && f->nursery_finished == 1);
   finish(f);
 }
