@@ -2,6 +2,7 @@
 #include <lua.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef union BlockHeader {
   size_t size;
@@ -162,6 +163,75 @@ static void check_allocator_switch(void) {
   lua_close(L);
 }
 
+typedef struct CountTrace {
+  unsigned events;
+  unsigned lines;
+  unsigned yields;
+  int changed_value;
+  lua_Integer result;
+} CountTrace;
+
+static void count_integer_loop(lua_State *L, lua_Debug *event) {
+  if (event->event != LUA_HOOKCOUNT)
+    return;
+  CountTrace *trace;
+  memcpy(&trace, lua_getextraspace(L), sizeof(trace));
+  check(lua_getinfo(L, "l", event));
+  ++trace->events;
+  trace->lines = trace->lines * 33u + (unsigned)event->currentline;
+  if (!trace->changed_value && event->currentline == 3) {
+    const char *name = lua_getlocal(L, event, 1);
+    check(name != NULL && strcmp(name, "value") == 0);
+    lua_pop(L, 1);
+    lua_pushinteger(L, -123);
+    check(lua_setlocal(L, event, 1) != NULL);
+    trace->changed_value = 1;
+  }
+  if (trace->events % 4 == 0)
+    lua_yield(L, 0);
+}
+
+static CountTrace run_integer_loop(lua_State *L, int mask, int budget) {
+  static const char program[] = "local value = ...\n"
+                                "for i = -600, 600, 3 do\n"
+                                "  value = (value * 13 + i) % -97\n"
+                                "end\n"
+                                "return value";
+  CountTrace trace = {0};
+  CountTrace *context = &trace;
+  lua_State *co = lua_newthread(L);
+  memcpy(lua_getextraspace(co), &context, sizeof(context));
+  check(luaL_loadstring(co, program) == LUA_OK);
+  lua_pushinteger(co, LUA_MININTEGER);
+  lua_sethook(co, count_integer_loop, mask, budget);
+  int results;
+  int status = lua_resume(co, L, 1, &results);
+  while (status == LUA_YIELD) {
+    check(results == 0 && trace.yields < 500);
+    ++trace.yields;
+    status = lua_resume(co, L, 0, &results);
+  }
+  check(status == LUA_OK && results == 1 && lua_isinteger(co, -1));
+  trace.result = lua_tointeger(co, -1);
+  check(trace.result >= -96 && trace.result <= 0);
+  lua_sethook(co, NULL, 0, 0);
+  lua_pop(L, 1);
+  return trace;
+}
+
+static void check_integer_hooks(lua_State *L) {
+  static const int budgets[] = {1, 17, 257};
+  for (size_t i = 0; i < sizeof(budgets) / sizeof(*budgets); ++i) {
+    CountTrace counted = run_integer_loop(L, LUA_MASKCOUNT, budgets[i]);
+    CountTrace traced =
+        run_integer_loop(L, LUA_MASKCOUNT | LUA_MASKLINE, budgets[i]);
+    check(counted.changed_value && traced.changed_value);
+    check(counted.events == traced.events && counted.lines == traced.lines);
+    check(counted.yields != 0 && counted.yields == traced.yields);
+    check(counted.result == traced.result);
+  }
+}
+
 int main(void) {
   check_named_metatable();
   check_allocator_switch();
@@ -180,6 +250,7 @@ int main(void) {
   int body = luaL_ref(L, LUA_REGISTRYINDEX);
   for (int generation = 0; generation < 2; ++generation) {
     lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    check_integer_hooks(L);
     lua_newtable(L);
     lua_pushliteral(L, "zero");
     lua_rawseti(L, -2, 0);

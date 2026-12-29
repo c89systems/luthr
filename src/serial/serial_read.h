@@ -18,10 +18,11 @@ typedef int (*SerialLoop)(lua_State *L, CallInfo *ci, StkId base);
 typedef struct SerialProto {
   Proto base;
   SerialNative native;
-  int read_length;
+  ls_byte read_length;
   lu_byte hook_steps;
   lu_byte result_register;
   unsigned short loop_body;
+  unsigned short integer_body;
 } SerialProto;
 
 /* Classify the immutable code after compilation or binary loading. */
@@ -34,6 +35,10 @@ LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
 LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                const Instruction *pc, StkId func, unsigned args,
                                unsigned results);
+LUAI_FUNC unsigned short serialintegerprepare(const Proto *p);
+LUAI_FUNC const Instruction *serialintegerloop(lua_State *L, CallInfo *ci,
+                                               const Proto *p, StkId base,
+                                               const Instruction *first);
 
 /* Evaluate a verified straight-line call and commit its results on success.
 ** A failed guard leaves the Lua stack, hooks, and upvalues untouched. */

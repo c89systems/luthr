@@ -36,7 +36,8 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/ApplyOverlay.cmake"
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
-  ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c serial_heap.c)
+  ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
+  serial_intloop.c serial_heap.c)
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
   SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES}

@@ -217,11 +217,13 @@ void serialreadprepare(lua_State *L, Proto *p) {
   int uses_numeric = 0;
   int length = readlength(p, &proto->hook_steps, &uses_numeric);
   proto->native = uses_numeric ? serialcompile(L, p, length, 0) : NULL;
-  proto->read_length = !uses_numeric || proto->native != NULL ? length : -1;
+  proto->read_length =
+      cast(ls_byte, (!uses_numeric || proto->native != NULL) ? length : -1);
   proto->result_register = length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1
                                ? GETARG_A(p->code[0]) + 1
                                : 0;
   if (length < 0) {
+    proto->integer_body = serialintegerprepare(p);
     unsigned reachable = effectspan(p);
     if (reachable != 0) {
       proto->native = serialcompile(L, p, p->sizecode, reachable);
