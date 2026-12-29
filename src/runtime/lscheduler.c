@@ -1479,6 +1479,9 @@ void luaSC_notifygc (global_State *g) {
       s->config.slots == 1 || !luaC_workerready(g) ||
       __atomic_load_n(&s->minor_driver, __ATOMIC_ACQUIRE) != NULL ||
       luaW_stopped(&g->world)) return;
+  LuaGCFrame *frame = luaC_gcframe();
+  if (frame && frame->global == g && frame->host_mark && luaC_scanready(g))
+    return;
   lock(s);
   wakecollectors(s);
   unlock(s);

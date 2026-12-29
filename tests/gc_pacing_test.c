@@ -10,6 +10,7 @@
 #include <lstate.h>
 #include <ltable.h>
 #include <lualib.h>
+#include <luthr/tasks.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,9 @@ enum step_mode {
   SWEEP_POLL_PRESSURE
 };
 static unsigned unavailable_batches, scan_batches, sweep_batches;
-static unsigned interrupt_assist, stops;
+static unsigned stops;
+static __thread unsigned interrupt_assist;
+static lua_State *host_driver;
 static void *nursery_backing;
 static LuaAllocBlock *nursery_slot;
 static lua_State *nursery_peer;
@@ -66,6 +69,9 @@ void __wrap_luaQ_poll(lua_State *L) {
 }
 lu_mem __real_luaC_tracebatch(lua_State *, unsigned);
 lu_mem __wrap_luaC_tracebatch(lua_State *L, unsigned limit) {
+  /* Observe the host's own slice even if an idle worker is already awake. */
+  if (host_driver != NULL && L != host_driver)
+    return 0;
   if (unavailable_batches != 0) {
     unavailable_batches--;
     return 0; /* The shared work may already be claimed by another scanner. */
@@ -327,6 +333,70 @@ static lu_mem initial_mark(enum step_mode mode, int parameter, int value,
   require(lua_istable(L, -1));
   lua_close(L);
   return work;
+}
+
+static void automatic_step(lua_State *L, void *unused) {
+  (void)unused;
+  luaE_setdebt(G(L), 0);
+  luaC_step(L);
+}
+
+enum host_slice { COMPACT, SMALL_STEP, INTERRUPTED, BATCH_LIMIT, LARGE_HEAP };
+
+static void host_mark(enum host_slice kind) {
+  unsigned length = kind == LARGE_HEAP    ? 16000
+                    : kind == BATCH_LIMIT ? 3200
+                                          : 1200;
+  lua_State *L = luaL_newstate();
+  luthr_lua_scheduler_config config = {0};
+  luthr_lua_scheduler *scheduler;
+  require(L != NULL);
+  lua_gc(L, LUA_GCINC);
+  lua_gc(L, LUA_GCSTOP);
+  host_driver = L;
+  config.parallelism = 2;
+  require(luthr_lua_scheduler_new(L, &config, &scheduler) ==
+          LUTHR_LUA_RUNTIME_OK);
+  lua_createtable(L, (int)length, 0);
+  for (unsigned i = 1; i <= length; ++i) {
+    lua_createtable(L, 1, 0);
+    lua_pushinteger(L, i);
+    lua_rawseti(L, -2, 1);
+    lua_rawseti(L, -2, i);
+  }
+  lua_gc(L, LUA_GCCOLLECT);
+  if (kind == SMALL_STEP)
+    lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPSIZE, 4096);
+  lua_gc(L, LUA_GCRESTART);
+  lua_lock(L);
+  scan_batches = 0;
+  if (kind == INTERRUPTED) {
+    interrupt_assist = 1;
+    require(luaD_rawrunprotected(L, automatic_step, NULL) == LUA_ERRRUN);
+    require(!luaC_ingc(L) && L->native_depth == 0 && luaC_tracing(L));
+  } else {
+    automatic_step(L, NULL);
+    if (kind == SMALL_STEP)
+      require(luaC_tracing(L) && G(L)->pacer.work < LUA_GC_ASSIST_BYTES);
+    else if (kind == BATCH_LIMIT)
+      require(luaC_tracing(L) && scan_batches == 32 && luaC_workerready(G(L)));
+    else if (kind == LARGE_HEAP)
+      require(luaC_tracing(L) && scan_batches < 32 && luaC_workerready(G(L)));
+    else
+      require(!luaC_tracing(L) && scan_batches > 1);
+  }
+  require(!luaW_stopped(&G(L)->world));
+  lua_unlock(L);
+  lua_gc(L, LUA_GCCOLLECT);
+  for (unsigned i = 1; i <= length; ++i) {
+    require(lua_rawgeti(L, 1, i) == LUA_TTABLE);
+    require(lua_rawgeti(L, -1, 1) == LUA_TNUMBER);
+    require(lua_tointeger(L, -1) == (lua_Integer)i);
+    lua_pop(L, 2);
+  }
+  require(luthr_lua_scheduler_free(scheduler) == LUTHR_LUA_RUNTIME_OK);
+  host_driver = NULL;
+  lua_close(L);
 }
 
 static void bounded_marking(const char *kind) {
@@ -1524,6 +1594,11 @@ int main(int argc, char **argv) {
   require(argc == 2);
   if (strcmp(argv[1], "initial_mark") == 0) {
     lu_mem quota = LUA_GC_ASSIST_BYTES;
+    host_mark(COMPACT);
+    host_mark(SMALL_STEP);
+    host_mark(INTERRUPTED);
+    host_mark(BATCH_LIMIT);
+    host_mark(LARGE_HEAP);
     require(initial_mark(AUTOMATIC, 0, 0, 1) >= quota);
     require(initial_mark(EXPLICIT, 0, 0, 1) < quota);
     require(initial_mark(STOPPED, 0, 0, 0) < quota);

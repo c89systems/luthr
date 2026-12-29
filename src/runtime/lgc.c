@@ -3798,8 +3798,8 @@ static void waittraceprogress (lua_State *L, uint64_t epoch) {
 
 /* Only scalar tickets and ownership scopes survive a scheduler poll. Every
 ** graph cursor is shared, so another execution can finish this very job. */
-static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
-                         int complete) {
+static lu_mem traceslice (lua_State *L, uint64_t epoch, lu_mem budget,
+                          int complete, lu_mem host) {
   global_State *g = G(L);
   lu_mem worked = 0;
   if (luaC_markstate(g) & LUA_MARK_ARMING) {
@@ -3822,6 +3822,7 @@ static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
   }
   else {
     LuaWorldScope scope;
+    unsigned batches = 0;
     if (!luaC_tracepending(g))
       luaC_advancetrace(L);
     if (L->world_depth != 0) g->gcstopem = 0;
@@ -3832,9 +3833,11 @@ static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
         luaC_advancetrace(L);
       if (!luaC_tracing(L) || luaC_traceepoch(g) != epoch) break;
       done = luaC_tracebatch(L, LUA_TRACE_BATCH);
+      batches++;
       worked = done > cast(lu_mem, MAX_LMEM) - worked
         ? cast(lu_mem, MAX_LMEM) : worked + done;
-      if (!complete && (worked >= budget || done == 0)) {
+      if (!complete && (done == 0 ||
+          (worked >= budget && (worked >= host || batches >= 32)))) {
         /* The last publisher also services termination. Deferring an empty
         ** job until another allocation slice would retain every black object
         ** allocated in that gap and inflate the following cycle's live base. */
@@ -3853,6 +3856,11 @@ static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
       __atomic_load_n(&g->world.work_epoch, __ATOMIC_ACQUIRE))
     L->trace_debt = worked >= L->trace_debt ? 0 : L->trace_debt - worked;
   return worked;
+}
+
+static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
+                         int complete) {
+  return traceslice(L, epoch, budget, complete, 0);
 }
 
 static int atomic (lua_State *L) {
@@ -4156,7 +4164,8 @@ static lu_mem majorbudget (global_State *g, l_mem size, l_mem debt, int user) {
   return LUA_GC_ASSIST_BYTES;
 }
 
-static int markstep (lua_State *L, l_mem debt, int concurrent, int user) {
+static int markstep (lua_State *L, l_mem debt, int concurrent, int user,
+                     LuaGCFrame *driver) {
   global_State *g = G(L);
   int young = luaC_kind(g) == KGC_GENMINOR;
   int arming = L->world_depth == 0;
@@ -4164,8 +4173,21 @@ static int markstep (lua_State *L, l_mem debt, int concurrent, int user) {
   lu_mem budget = young ? cast(lu_mem, applygcparam(g, STEPMUL, size))
                        : majorbudget(g, size, debt, user);
   int complete = young && (user || budget == 0);
+  lu_mem host = 0;
   uint64_t epoch;
   lua_assert(young ? luaC_state(g) == GCSpropagate : (arming && budget != 0));
+  /* A small host graph can finish before idle carriers would join it.
+  ** Limit extra work to the last live estimate and a bounded batch count.
+  ** Only this execution delays its own wakeups. Other publishers and
+  ** already running helpers can still share every batch. */
+  if (arming && !young && !user && g->GCcyclelive > 0 &&
+      g->GCcyclelive <= 16 * LUA_GC_ASSIST_BYTES &&
+      cast(lu_mem, g->GCcyclelive) > budget && luaC_defaultsteps(g) &&
+      __atomic_load_n(&g->scheduler_slots, __ATOMIC_RELAXED) > 1 &&
+      luaQ_current() == NULL) {
+    host = cast(lu_mem, g->GCcyclelive);
+    driver->host_mark = 1;
+  }
   starttrace(L, young ? TRACE_YOUNG : TRACE_MAJOR, user && !young);
   if (arming && !user) finishrequest(g);
   epoch = luaC_traceepoch(g);
@@ -4179,7 +4201,11 @@ static int markstep (lua_State *L, l_mem debt, int concurrent, int user) {
     luaW_start(L);
   }
   if (user || complete || luaC_scanready(g))
-    tracework(L, epoch, budget, complete);
+    traceslice(L, epoch, budget, complete, host);
+  if (driver->host_mark) {
+    driver->host_mark = 0;
+    if (luaC_scanready(g)) luaSC_notifygc(g);
+  }
   if (young && user && luaC_sweeping(L) && luaC_traceepoch(g) == epoch)
     sweepwork(L, cast(lu_mem, MAX_LMEM), 1);
   if (luaC_traceepoch(g) != epoch) return 0;
@@ -4208,7 +4234,7 @@ static void runstep (lua_State *L, l_mem debt, int concurrent, int user) {
     luaW_heapleave(L);
   }
   else if (L->world_depth == 0 || luaC_kind(g) == KGC_GENMINOR)
-    reclaim = markstep(L, debt, concurrent, user);
+    reclaim = markstep(L, debt, concurrent, user, &frame);
   else {
     incstep(L, g, debt, concurrent);
     reclaim = !luaC_tracing(L) &&

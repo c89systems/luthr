@@ -1396,8 +1396,7 @@ idle workers join. Once admitted, helpers can keep taking ordinary
 ranges until those ranges run out or the host stops collection.
 Restarting collection makes remaining ranges available again. A
 single-slot scheduler already excludes helpers, so the collector skips
-the execution check there. Marking and young sweeps retain their usual
-parallelism.
+the execution check there. Young sweeps retain their usual parallelism.
 
 When the collector has observed one active mutator and no local nursery
 scans have spent the cycle's quota, a sole young-sweep worker can split
@@ -1463,6 +1462,16 @@ the next allocation assist comes due. Between batches the marker
 checks for pending requests. It can return early if work is unavailable.
 A step size or multiplier below its default disables this minimum.
 Explicit steps and minor collections keep their own budgets.
+
+On a VM with multiple scheduler slots, a host outside the scheduler
+can spend more of the first automatic major slice on a small graph.
+If the previous live estimate exceeds the ordinary budget and is at
+most 1 MiB, the host can continue to that estimate. It checks the
+budget after each batch and takes no extra batches after the first 32.
+The host delays its own notifications to idle markers until the slice
+ends. Other publishers can still wake workers, and running workers can
+claim work throughout the slice. Smaller step sizes or multipliers
+disable this extension too.
 
 Short-lived host coroutines can finish before they owe a marking
 assist. During incremental marking, a top-level host creating a coroutine

@@ -39,6 +39,7 @@ void luaC_entergc (lua_State *L, LuaGCFrame *frame) {
   frame->retired = frame->retired_tail = NULL;
   frame->retired_bytes = 0;
   frame->batch = 0;
+  frame->host_mark = 0;
   L->native_depth++;
   *slot = frame;
 }

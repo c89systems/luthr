@@ -50,6 +50,7 @@ typedef struct LuaGCFrame {
   GCObject *retired, *retired_tail;
   l_mem retired_bytes;
   int batch;
+  int host_mark;  /* defer this host's idle worker wake until its first slice ends */
 } LuaGCFrame;
 
 enum {
