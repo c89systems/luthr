@@ -1103,6 +1103,8 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   memset(&g->trace_plan, 0, sizeof(g->trace_plan));
   g->trace_interrupt = 0;
   g->trace_changes = 0;
+  g->trace_retry = 1;
+  g->trace_stalls = 0;
   g->trace_ready = 0;
   g->barrier_ready = 0;
   memset(g->barriers, 0, sizeof(g->barriers));

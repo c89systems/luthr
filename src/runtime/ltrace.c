@@ -303,6 +303,9 @@ lu_mem luaC_tracebatch (lua_State *L, unsigned limit) {
   luaX_checksync(pthread_mutex_lock(&g->trace_mutex));
   previous = __atomic_load_n(&g->trace_workers, __ATOMIC_RELAXED);
   luaC_publishtrace(L, &work);
+  if (work.phase != TRACE_MARK && work.marked == 0 &&
+      work.scanned == 0 && !luaC_watchretries(g))
+    __atomic_fetch_add(&g->trace_stalls, 1, __ATOMIC_RELAXED);
   notify = !previous && luaC_workerready(g);
   luaP_work(G(L), cast(lu_mem, work.marked) + work.scanned);
   /* Even an empty last batch lets an assist advance the phase. */

@@ -1324,6 +1324,8 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
   }
   __atomic_store_n(&g->trace_weakcutoff, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g->trace_changes, 0, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g->trace_retry, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&g->trace_stalls, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g->trace_ready, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g->trace_workers, 0, __ATOMIC_RELAXED);
   g->trace_deferred = NULL;
@@ -1908,6 +1910,8 @@ void luaC_assisttrace (lua_State *L) {
   LuaGCFrame frame;
   lu_mem budget = L->trace_debt;
   uint64_t epoch = luaC_traceepoch(g);
+  unsigned retry;
+  unsigned phase;
   int pressure = luaC_cyclepressure(L);
   if (!gcrunning(g) || (budget < LUA_GC_ASSIST_BYTES && !pressure) ||
       luaC_ingc(L) || L->reclaiming ||
@@ -1918,6 +1922,18 @@ void luaC_assisttrace (lua_State *L) {
   ** including its startup handshake. A soft assist can simply retry. */
   if (!luaC_scanready(g) && !pressure) return;
   if (!pressure && !traceavailable(L) && !luaC_needassist(L)) return;
+  retry = __atomic_load_n(&g->trace_retry, __ATOMIC_RELAXED);
+  phase = luaC_tracephase(g);
+  /* Fresh mark work and independently required reclaim work still run.
+  ** An empty retry-only slice need not run again on this allocation
+  ** stream before an object owner has released access. */
+  if (!pressure && (phase == TRACE_EPHEMERONS || phase == TRACE_VALUES ||
+                    phase == TRACE_CLEAR) &&
+      luaC_watchretries(g) && !luaC_markready(g) &&
+      retry == L->trace_retry &&
+      __atomic_load_n(&g->trace_ready, __ATOMIC_RELAXED) &&
+      !luaC_needassist(L))
+    return;
   luaC_entergc(L, &frame);
   /* Earlier cycles can still have physical garbage. A stream of new marking
   ** jobs must not monopolize every allocation assist and starve that storage. */
@@ -1927,7 +1943,11 @@ void luaC_assisttrace (lua_State *L) {
         __atomic_load_n(&g->world.work_epoch, __ATOMIC_ACQUIRE)) {
       lu_mem due = pressure ? budget :
         (luaC_scanready(g) ? luaP_budget(L, budget) : 0);
-      if (pressure || due != 0) tracework(L, epoch, due, pressure);
+      if (pressure || due != 0) {
+        lu_mem worked = tracework(L, epoch, due, pressure);
+        if (!pressure && worked == 0 && luaC_watchretries(g))
+          L->trace_retry = retry;
+      }
       else L->trace_debt = 0;
     }
     else L->trace_debt = 0;
@@ -2335,6 +2355,7 @@ void luaC_scantrace (lua_State *L, LuaTraceWork *work, unsigned limit) {
     else {
       int reservation = quiescent ? 0 : luaA_tryscan(L, object);
       if (!quiescent && reservation == 0) {
+        luaA_watchscan(L, object);
         deferweak(&work->retry, &work->retry_tail, object);
         continue;
       }

@@ -113,6 +113,7 @@ l_sinline int luaA_lockwatched (const LuaObjectLock *lock) {
 /* A scanner must defer busy objects; it cannot wait on a mutator which may
 ** itself be awaiting collection. Return the reservation to luaA_endscan. */
 LUAI_FUNC int luaA_tryscan (lua_State *L, GCObject *object);
+LUAI_FUNC void luaA_watchscan (lua_State *L, GCObject *object);
 LUAI_FUNC void luaA_endscan (lua_State *L, GCObject *object, int reservation);
 enum { ACCESS_OWNED = 1, ACCESS_BORROWED };
 

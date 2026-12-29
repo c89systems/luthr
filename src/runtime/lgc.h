@@ -104,6 +104,10 @@ l_sinline int luaC_scanready (global_State *g) {
 ** must not yield or park while these private references are outstanding. */
 #define LUA_TRACE_BATCH 64
 #define LUA_TRACE_PAGE_SLICES 4
+/* Only register object-release notices once retries repeatedly consume a
+** useful marking slice. Ordinary short traces keep their original path. */
+#define luaC_watchretries(g) \
+  (__atomic_load_n(&(g)->trace_stalls, __ATOMIC_RELAXED) >= LUA_TRACE_BATCH / 4)
 typedef struct LuaTracePageSlice {
   LuaAllocPage *page;
   uint64_t bits;

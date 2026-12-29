@@ -100,8 +100,21 @@ int luaA_tryscan (lua_State *L, GCObject *object) {
   return reservation;
 }
 
+void luaA_watchscan (lua_State *L, GCObject *object) {
+  LuaObjectLock *lock;
+  if (!luaC_watchretries(G(L))) return;
+  lock = objectlock(object);
+  luaA_watchlock(lock);
+  /* If the owner released before registration, allow another attempt.
+  ** Otherwise its normal notification publishes the retry opportunity. */
+  if (luaA_lockowner(lock) == NULL)
+    __atomic_fetch_add(&G(L)->trace_retry, 1, __ATOMIC_RELAXED);
+}
+
 void luaA_notifyaccess (lua_State *L) {
   LuaWorld *world = &G(L)->world;
+  if (luaC_tracing(L) && luaC_watchretries(G(L)))
+    __atomic_fetch_add(&G(L)->trace_retry, 1, __ATOMIC_RELAXED);
   luaX_checksync(pthread_mutex_lock(&world->mutex));
   luaQ_wake(&world->changed, &world->waiters);
   luaX_checksync(pthread_mutex_unlock(&world->mutex));

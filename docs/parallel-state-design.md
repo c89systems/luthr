@@ -1458,6 +1458,12 @@ mark or any other mismatch ends that check. The marker prefetches the
 remaining object headers before marking them. Minor traces use the
 ordinary age and minor stamp checks throughout.
 
+A trace that repeatedly fails to take ownership of weak tables registers
+for their existing layout release notices. After a soft allocation assist
+that makes no progress, the allocating stack skips retry-only weak work
+until an access release or fresh mark work appears. Regular safepoint polls
+and hard-limit assists still drive the trace.
+
 When the VM starts an automatic major trace through the barrier
 handshake, it budgets at least one allocation assist (64 KiB of work)
 for the first marking slice. This lets a small graph finish before

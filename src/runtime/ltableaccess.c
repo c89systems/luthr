@@ -67,12 +67,7 @@ void luaH_notifypart (lua_State *L, const LuaPartNotice *notice) {
     luaQ_wake(&part->changed, &part->waiters);
     luaX_checksync(pthread_mutex_unlock(mutex));
   }
-  if (notice->flags & WAKE_LAYOUT) {
-    LuaWorld *world = &G(L)->world;
-    luaX_checksync(pthread_mutex_lock(&world->mutex));
-    luaQ_wake(&world->changed, &world->waiters);
-    luaX_checksync(pthread_mutex_unlock(&world->mutex));
-  }
+  if (notice->flags & WAKE_LAYOUT) luaA_notifyaccess(L);
 }
 
 void luaH_releasepart (lua_State *L, Table *table, LuaHashPart *part) {

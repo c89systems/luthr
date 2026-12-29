@@ -497,6 +497,7 @@ struct lua_State {
   unsigned reclaim_registered;  /* world mutex; helpers may finish the queue */
   lu_mem assist_debt;
   lu_mem trace_debt;  /* unpaid marking work, independent of physical returns */
+  unsigned trace_retry;  /* contention generation of last unproductive assist */
   uint64_t assist_epoch;
   GCObject *new_objects;
   GCObject *new_objects_tail;
@@ -735,6 +736,8 @@ typedef struct global_State {
   unsigned trace_workers;  /* atomic: payloads excluding failed reservations */
   unsigned sweep_workers;  /* atomic: ordinary ranges in an admitted sweep */
   uint64_t trace_changes;  /* atomic monotonic shading progress */
+  unsigned trace_retry;  /* atomic notification of released object access */
+  unsigned trace_stalls;  /* empty payload batches in the current trace */
   GCObject *trace_deferred;
   GCObject *trace_stacks;  /* blocked stack roots, owned by trace_mutex */
   LuaTracePlan trace_plan;
