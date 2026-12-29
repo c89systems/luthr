@@ -230,6 +230,7 @@ install(FILES
   docs/lua/manual.css docs/lua/manual.html docs/lua/readme.html
   DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/docs/lua)
 install(FILES README.md LICENSE NOTICES DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr)
+install(FILES logos/luthr-logo-white-on-black.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/luthr/logos)
 set(luthr_config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/luthr")
 configure_package_config_file(cmake/luthrConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/luthrConfig.cmake"
