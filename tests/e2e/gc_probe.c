@@ -74,6 +74,24 @@ static uint64_t now(void) {
 
 void gc_probe_enable_phases(void) { phase_enabled = 1; }
 
+static void record_duration(PhaseSamples *phase, uint64_t elapsed) {
+  if (phase->count == PHASE_SAMPLES) {
+    fputs("CMS phase sample capacity exceeded; reduce iterations per run\n",
+          stderr);
+    abort();
+  }
+  phase->elapsed[phase->count++] = elapsed;
+}
+
+static void phase_duration(PhaseSamples *phase, uint64_t elapsed) {
+  if (!phase_enabled)
+    return;
+  luaX_checksync(pthread_mutex_lock(&workers_mutex));
+  if (worker_sampling)
+    record_duration(phase, elapsed);
+  luaX_checksync(pthread_mutex_unlock(&workers_mutex));
+}
+
 /* Transitions can be driven by different tasks in the same VM. Match
  * their timestamps at the phase boundaries, independent of task ownership. */
 static void phase_event(global_State *g, PhaseSamples *phase, int start) {
@@ -85,12 +103,7 @@ static void phase_event(global_State *g, PhaseSamples *phase, int start) {
     if (start)
       phase->started = stamp;
     else if (phase->started != 0) {
-      if (phase->count == PHASE_SAMPLES) {
-        fputs("CMS phase sample capacity exceeded; reduce iterations per run\n",
-              stderr);
-        abort();
-      }
-      phase->elapsed[phase->count++] = stamp - phase->started;
+      record_duration(phase, stamp - phase->started);
       phase->started = 0;
     }
   }
@@ -216,8 +229,8 @@ void gc_probe_emit(const GcProbe *record) {
   GC_PROBE_MAXIMA(GC_PROBE_EMIT)
 #define EMIT_PHASE(name)                                                       \
   GC_PROBE_EMIT(name##_samples)                                                \
-  GC_PROBE_EMIT(name##_p50_ns) GC_PROBE_EMIT(name##_p99_ns)                    \
-      GC_PROBE_EMIT(name##_max_ns)
+  GC_PROBE_EMIT(name##_p50_ns)                                                 \
+  GC_PROBE_EMIT(name##_p99_ns) GC_PROBE_EMIT(name##_max_ns)
   GC_PROBE_PHASES(EMIT_PHASE)
 #undef EMIT_PHASE
 #undef GC_PROBE_EMIT
@@ -306,34 +319,33 @@ void __real_luaQ_waitcarrier(lua_State *, pthread_mutex_t *, pthread_cond_t *,
 void __wrap_luaW_stop(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started;
-  if (L->world_depth == 0)
-    phase_event(G(L), &rendezvous_samples, 1);
-  if (record == NULL || L->world_depth != 0) {
+  if (L->world_depth != 0 || (record == NULL && !phase_enabled)) {
     __real_luaW_stop(L);
-    if (L->world_depth == 1)
-      phase_event(G(L), &rendezvous_samples, 0);
     return;
   }
   started = now();
-  coordination_begin(record);
-  record->stop_requests++;
-  if (record->reason == REASON_GC)
-    record->stop_gc++;
-  else if (record->reason == REASON_BARRIER)
-    record->stop_barrier++;
-  else
-    record->stop_other++;
+  if (record != NULL) {
+    coordination_begin(record);
+    record->stop_requests++;
+    if (record->reason == REASON_GC)
+      record->stop_gc++;
+    else if (record->reason == REASON_BARRIER)
+      record->stop_barrier++;
+    else
+      record->stop_other++;
+  }
   __real_luaW_stop(L);
-  phase_event(G(L), &rendezvous_samples, 0);
-  coordination_end(record);
-  record->stop_request_ns += now() - started;
+  uint64_t elapsed = now() - started;
+  if (record != NULL) {
+    coordination_end(record);
+    record->stop_request_ns += elapsed;
+  }
+  phase_duration(&rendezvous_samples, elapsed);
 }
 
 void __wrap_luaW_start(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started;
-  if (L->world_depth == 1)
-    phase_event(G(L), &pause_samples, 0);
   if (record == NULL || L->world_depth != 1) {
     __real_luaW_start(L);
     return;
@@ -545,7 +557,6 @@ void __wrap_luaC_syncbarrier(lua_State *L, GCObject *owner, GCObject *value) {
 void __wrap_luaC_publish(lua_State *L) {
   GcProbe *record = probe(L);
   uint64_t started = record != NULL ? now() : 0;
-  phase_event(G(L), &pause_samples, 1);
   /* World stop invokes publication after every mutator has withdrawn. The
    * first snapshot check on resume ends this interval, before root work. */
   if (record != NULL && L->world_depth == 1 && !record->stopped_start)
@@ -856,7 +867,9 @@ static unsigned snapshot(lua_State *L, lua_State *thread) {
   if (record != NULL) {
     outer = record->root_depth++ == 0;
     if (thread == NULL && record->stopped_start && L->world_depth == 0) {
-      record->stopped_ns += now() - record->stopped_start;
+      uint64_t elapsed = now() - record->stopped_start;
+      record->stopped_ns += elapsed;
+      phase_duration(&pause_samples, elapsed);
       record->stopped_start = 0;
     }
     if (outer) {

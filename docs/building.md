@@ -212,8 +212,9 @@ The default release results are in `build/cms-release/benchmarks/cms`.
 counters. `summary.csv` reports medians across processes. Phase p50, p99 and
 maximum are measured within each process on completed intervals. A cycle
 spans arm or stopped mark initialization through sweep publication.
-Rendezvous includes the stop request and root publication. Pause measures
-the quiescent interval from root publication to the start of resume.
+Rendezvous measures each observed stop request through root publication.
+Pause measures the interval from root publication through the stopped
+owner's first root check after resume.
 Marker and sweeper work timers sum elapsed time across invocations and can
 exceed execution wall time. Compare the control with the probe to estimate
 instrumentation overhead.
