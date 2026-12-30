@@ -13,6 +13,8 @@
 #include "worker_stack.h"
 #endif
 
+enum { WORKER_STACK_BUDGET = 128 * 1024 };
+
 struct stack_case {
   const char *name;
   const char *program;
@@ -184,6 +186,10 @@ static int check_yield_entry(lua_State *root) {
   if (status != 0)
     return 1;
   low = (uintptr_t)base;
+#if defined(__GLIBC__)
+  if (size > WORKER_STACK_BUDGET)
+    low += size - WORKER_STACK_BUDGET;
+#endif
 #elif defined(__APPLE__)
   low = (uintptr_t)pthread_get_stackaddr_np(pthread_self()) -
         pthread_get_stacksize_np(pthread_self());
@@ -430,10 +436,12 @@ static int exercise(const struct stack_case *test) {
   memset(&context, 0, sizeof(context));
   context.test = test;
 #ifdef LUTHR_TEST_SMALL_NATIVE_STACK
-  /* glibc otherwise hides the default-musl-stack regression with several MiB.
-   */
+  /* Resume must also honor the 128 KiB budget on a larger glibc stack. */
+  size_t stack_size = strcmp(test->name, "yield_entry") == 0
+                          ? 2 * WORKER_STACK_BUDGET
+                          : WORKER_STACK_BUDGET;
   if (pthread_attr_init(&attributes) != 0 ||
-      pthread_attr_setstacksize(&attributes, 128 * 1024) != 0)
+      pthread_attr_setstacksize(&attributes, stack_size) != 0)
     return 2;
   selected_attributes = &attributes;
 #else
