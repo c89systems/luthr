@@ -1149,6 +1149,7 @@ void luaX_transferpair (lua_State *caller, lua_State *callee) {
   lua_State *active = caller->admission->thread;
   NativeStackContext *context = luaX_boundcontext(active);
   lua_assert(caller->stack_peer == callee && callee->stack_peer == caller);
+  if (active == caller) luaW_enrollpeer(callee);
   luaM_publishdebt(active);
   caller->stack_peer = callee->stack_peer = NULL;
   caller->admission = &caller->participation;
@@ -1181,25 +1182,22 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
              owner->stack_peer == NULL);
   if (l_unlikely(owner->wake_head != NULL)) luaSC_flushwakes(owner);
   /* The suspended caller is enrolled. Never wait in reverse gate order. */
-  if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST)) {
-    LuaWorld *world = &G(owner)->world;
-    int joined;
-    if (expected != LUA_GATE_DORMANT) return 0;
-    /* A first resume can enroll the child without withdrawing the caller.
-    ** Never wait for a stop here: the caller still owns an active gate. */
-    luaX_checksync(pthread_mutex_lock(&world->mutex));
-    joined = !luaW_stopped(world) &&
-      __atomic_compare_exchange_n(&gate->word, &expected, cast(uintptr_t, context),
-                                  0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
-    if (joined) luaW_enroll(other);
-    luaX_checksync(pthread_mutex_unlock(&world->mutex));
-    if (!joined) return 0;
-  }
+  /* The owner covers both root ranges. A borrowed dormant stack joins
+  ** the directory only when it needs independent admission or roots. */
+  if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST) &&
+      (expected != LUA_GATE_DORMANT || !luaW_active(owner->admission) ||
+       !__atomic_compare_exchange_n(&gate->word, &expected,
+          cast(uintptr_t, context) | LUA_GATE_DORMANT,
+          0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))) return 0;
   luaX_claimstack(gate);
   lua_assert(other->admission == &other->participation && other->stack_peer == NULL);
   owner->stack_peer = other;
   other->stack_peer = owner;
   other->admission = &owner->participation;
+  /* Dormancy also certifies that a withdrawn inline stack has no storage
+  ** to clean up. Consume that proof before it can execute again. */
+  if (expected == LUA_GATE_DORMANT && other->inline_stack)
+    luaW_enrollpeer(other);
   luaC_checksnapshot(other);
   preparecall(other, context);
   return 1;

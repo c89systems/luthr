@@ -367,25 +367,15 @@ static const char *const statname[] =
   {"running", "dead", "suspended", "normal"};
 
 
-static int auxstatus (lua_State *L, lua_State *co) {
-  return luaO_status(L, co);
-}
-
-
-static int costatus (lua_State *L) {
+static int luaB_costatus (lua_State *L) {
   lua_State *co = getco(L);
-  lua_pushstring(L, statname[auxstatus(L, co)]);
+  lua_pushstring(L, statname[luaO_status(L, co)]);
   return 1;
 }
 
 
 static lua_State *getoptco (lua_State *L) {
   return (lua_isnone(L, 1) ? L : getco(L));
-}
-
-
-static int luaB_costatus (lua_State *L) {
-  return otherstate(L, costatus);
 }
 
 

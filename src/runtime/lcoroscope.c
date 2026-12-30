@@ -10,6 +10,7 @@
 void luaO_publish (LuaCoroutineScope *scope) {
   if (scope->ownership == LUA_CO_LOCAL) {
     lua_State *source = scope->source, *target = scope->target;
+    luaW_enrollpeer(target);
     scope->ownership = LUA_CO_SHARED;
     lua_assert(__atomic_load_n(&target->operation, __ATOMIC_RELAXED) == NULL);
     __atomic_store_n(&target->operation, scope, __ATOMIC_RELEASE);
@@ -106,9 +107,14 @@ void luaO_unwind (LuaCoroutineScope *boundary) {
 }
 
 int luaO_status (lua_State *L, lua_State *co) {
-  int status;
+  int status, reservation;
+  LuaWorldScope suspended = {0};
   if (L == co) return LUA_CO_RUNNING;
-  lua_lock(co);
+  reservation = luaX_tryreserve(co);
+  if (reservation == 0) {
+    suspended = luaW_suspendapi();
+    lua_lock(co);
+  }
   if (__atomic_load_n(&co->task_owner, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL || co->resume_active ||
       co->close_active || co->callback_active)
@@ -121,6 +127,10 @@ int luaO_status (lua_State *L, lua_State *co) {
     status = LUA_CO_NORMAL;
   else
     status = co->top.p == co->ci->func.p + 1 ? LUA_CO_DEAD : LUA_CO_SUSPENDED;
-  lua_unlock(co);
+  if (reservation == 0) {
+    lua_unlock(co);
+    luaW_restoreapi(suspended);
+  }
+  else luaX_endreserve(co, reservation);
   return status;
 }

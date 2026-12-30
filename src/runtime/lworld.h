@@ -148,6 +148,7 @@ LUAI_FUNC int luaW_trytrackpublisher (lua_State *L);
 LUAI_FUNC unsigned luaW_activecount (LuaWorld *world);
 /* Admission records are local to a coroutine, not managed execution permits.
 ** These transitions require world.mutex or the entry/exit handshake below. */
+LUAI_FUNC void luaW_enrollpeer (lua_State *L);
 LUAI_FUNC void luaW_activate (lua_State *L);
 LUAI_FUNC void luaW_resume (lua_State *L);
 LUAI_FUNC void luaW_deactivate (lua_State *L);

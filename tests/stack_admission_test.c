@@ -412,6 +412,36 @@ static void host_pop(lua_State *parent, struct fixture *fixture) {
   luaL_unref(parent, LUA_REGISTRYINDEX, ref);
 }
 
+static int inspect_enrolled(lua_State *state) {
+  require(state->participation.previous != NULL);
+  require(!(__atomic_load_n(&state->stack_gate.word, __ATOMIC_ACQUIRE) &
+            LUA_GATE_DORMANT));
+  return lua_gettop(state);
+}
+
+static void borrowed_dormant(lua_State *parent, struct fixture *fixture) {
+  int results;
+  lua_settop(parent, 0);
+  require(luaL_dostring(parent,
+      "local child=coroutine.create(function(n) return coroutine.yield(n+1) end); "
+      "local ok, value=coroutine.resume(child,41); "
+      "assert(ok and value==42 and coroutine.status(child)=='suspended'); "
+      "return child") == LUA_OK);
+  fixture->state = lua_tothread(parent, 1);
+  require(fixture->state != NULL && fixture->state->participation.previous == NULL);
+  lua_gc(parent, LUA_GCCOLLECT);
+  require(fixture->state->participation.previous == NULL);
+  wake_dormant(parent, fixture, 0);
+  require(lua_resume(fixture->state, NULL, 1, &results) == LUA_OK);
+  require(results == 1 && lua_tointeger(fixture->state, -1) == 1);
+
+  lua_pushcfunction(parent, inspect_enrolled);
+  lua_setglobal(parent, "inspect_enrolled");
+  require(luaL_dostring(parent,
+      "local child=coroutine.create(function(n) return inspect_enrolled(n) end); "
+      "local ok, value=coroutine.resume(child,42); assert(ok and value==42)") == LUA_OK);
+}
+
 static void dormant(lua_State *parent, struct fixture *fixture) {
   static const char source[] =
       "local captured = {41}; "
@@ -436,6 +466,7 @@ static void dormant(lua_State *parent, struct fixture *fixture) {
   require(lua_gettop(fixture->state) == 2);
   require(lua_resume(fixture->state, NULL, 1, &results) == LUA_OK);
   require(results == 1 && lua_tointeger(fixture->state, -1) == 42);
+  borrowed_dormant(parent, fixture);
   host_pop(parent, fixture);
 }
 

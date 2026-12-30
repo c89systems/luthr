@@ -102,10 +102,14 @@ or allocation debt. An atomic removal fails if a scanner took the
 batch or the main stack published another child first.
 
 Withdrawal leaves the coroutine dormant. Its Lua identity, references
-and GC ownership are unchanged. A later caller, including one on another
-host thread, enrolls it under the world mutex before resuming execution.
-This keeps completed short calls out of subsequent stack scans. When
-an inline child becomes unreachable, the sweeper checks the stack gate
+and GC ownership are unchanged. An inline child re-enrolls before executing
+again, consuming the retirement proof established during withdrawal.
+A managed caller holding both stack gates can borrow an ordinary dormant
+child while one admission covers both root ranges. Independent entry or
+publication of an operation root enrolls the child under the world mutex.
+Status observations can borrow dormant stacks directly.
+
+When an inline child becomes unreachable, the sweeper checks the stack gate
 and value reservations under the world mutex. If the gate is still
 dormant and unreserved, withdrawal already established that the stack
 can be returned directly. Reentered children need the full storage

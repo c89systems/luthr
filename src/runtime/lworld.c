@@ -240,6 +240,23 @@ void luaW_register (lua_State *L) {
   luaX_checksync(pthread_mutex_unlock(&world->mutex));
 }
 
+/* A borrowed stack shares an active admission. That admission keeps a
+** pending stop from leaving its rendezvous until both stacks are safe.
+** Establish independent visibility before publishing an operation root
+** or transferring the managed admission. */
+void luaW_enrollpeer (lua_State *L) {
+  if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) & LUA_GATE_DORMANT) {
+    LuaWorld *world = &G(L)->world;
+    lua_assert(L->stack_peer != NULL && L->admission != &L->participation &&
+               luaW_active(L->admission));
+    luaX_checksync(pthread_mutex_lock(&world->mutex));
+    __atomic_fetch_and(&L->stack_gate.word, ~cast(LuaStackWord, LUA_GATE_DORMANT),
+                       __ATOMIC_SEQ_CST);
+    luaW_enroll(L);
+    luaX_checksync(pthread_mutex_unlock(&world->mutex));
+  }
+}
+
 static LuaPublishShard *publishershard (lua_State *L) {
   uintptr_t address = cast(uintptr_t, L);
   return &G(L)->publishers[(address >> 8) & (LUA_PUBLISH_SHARDS - 1)];
