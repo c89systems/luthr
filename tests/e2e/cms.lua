@@ -1,5 +1,5 @@
 local workload, iterations, tasks = ...
-local widths = {churn=32, graph=1024, weak=128, ephemeron=128}
+local widths = {churn=32, graph=1024, growth=1024, weak=128, ephemeron=128}
 local width = assert(widths[workload])
 assert(iterations >= width)
 local roots, fixed, weak
@@ -81,6 +81,13 @@ local function run(id)
     local row = {i, id, link}
     if workload == 'weak' then
       index[row] = {row, i}
+    elseif workload == 'growth' then
+      -- Grow the array and hash after construction while replacing old rows.
+      row[4] = i + id
+      row[5] = i - id
+      row.owner = link
+      row.slot = slot
+      if i%2 == 0 then row.task = id end
     elseif workload == 'churn' and i%4 == 0 then
       local thread = coroutine.create(thread_value)
       local ok, value = coroutine.resume(thread, i)
@@ -111,6 +118,10 @@ local function verify()
       if workload == 'weak' then
         local value = weak[id][row]
         assert(value and rawequal(value[1], row) and value[2] == i)
+      elseif workload == 'growth' then
+        assert(row[4] == i + id and row[5] == i - id)
+        assert(rawequal(row.owner, fixed[slot]) and row.slot == slot)
+        assert(row.task == (i%2 == 0 and id or nil))
       elseif workload == 'churn' and i%4 == 0 then
         assert(coroutine.status(row[4]) == 'dead')
       end

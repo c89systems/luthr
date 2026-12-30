@@ -12,7 +12,7 @@ import subprocess
 
 
 WORKLOAD = Path(__file__).with_suffix(".lua")
-WORKLOADS = ("churn", "graph", "weak", "ephemeron")
+WORKLOADS = ("churn", "graph", "growth", "weak", "ephemeron")
 COLLECTORS = ("incremental", "generational")
 PHASES = ("arm", "mark", "sweep", "cycle", "pause", "rendezvous")
 FIELDS = (

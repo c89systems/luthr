@@ -204,7 +204,9 @@ a phase probe against the same static Luthr library. The separate build
 directory uses `BUILD_TESTING=OFF` and needs only the Luthr sources and build
 toolchain. The runner alternates fresh processes after a warmup. It checks
 the results of coroutine churn, mutations of a retained table graph, and
-weak-key tables with values that refer back to their keys. The `ephemeron`
+weak-key tables with values that refer back to their keys. The `growth`
+workload expands each row's array and hash before publishing it into the
+graph and checks the retained data after collection. The `ephemeron`
 workload repeatedly replaces the roots of weak-key chains. It verifies
 that the collector keeps each chain reachable from its current root and
 clears the entries from older chains. Runs cover both collector modes
