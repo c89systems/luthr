@@ -101,6 +101,13 @@ current frame. Named userdata checks and metatable assignment use the
 live registry entry. Registry misses still resolve through Lua's normal
 lookup, including any `__index` metamethod.
 
+The package loader uses the live module-name string as the table key
+when it matches the C API name. Each `require` reads the current registry
+and runs the configured searchers and loader when the loaded entry is nil
+or false.
+Debug info queries decode the requested fields once and use that selection
+to assemble the Lua result table.
+
 The standalone coroutine library reserves stack space and transfers
 arguments or results together when both stack sizes suffice. A coroutine
 suspended at an ordinary Lua call can deliver its resume values and

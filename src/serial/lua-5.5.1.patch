@@ -1778,3 +1778,322 @@
    for (i = 1; i <= n; i++)  /* push arguments to 'g_read' */
      lua_pushvalue(L, lua_upvalueindex(3 + i));
    n = g_read(L, p->f, 2);  /* 'n' is number of results */
+--- a/loadlib.c
++++ b/loadlib.c
+@@ -22,7 +22,14 @@
+
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "lapi.h"
++#include "ldo.h"
++#include "lgc.h"
+ #include "llimits.h"
++#include "lstate.h"
++#include "lstring.h"
++#include "ltable.h"
++#include "lvm.h"
+
+
+ /*
+@@ -601,10 +608,72 @@
+ }
+
+
++/* Reuse the argument's string object while it still denotes the name.
++** Lua's public field API truncates embedded NULs, and callbacks can change
++** the original argument through the debug API. Retain both behaviors. */
++static TString *modulekey (lua_State *L, const char *name) {
++  StkId argument = L->ci->func.p + 1;
++  if (argument < L->top.p && ttisstring(s2v(argument))) {
++    TString *key = tsvalue(s2v(argument));
++    if (getstr(key) == name && memchr(name, '\0', tsslen(key)) == NULL)
++      return key;
++  }
++  return luaS_new(L, name);
++}
++
++
++static const char *modulename (lua_State *L) {
++  StkId argument = L->ci->func.p + 1;
++  if (argument < L->top.p && ttisstring(s2v(argument)))
++    return getstr(tsvalue(s2v(argument)));
++  return luaL_checkstring(L, 1);
++}
++
++
++static lu_byte pushfield (lua_State *L, const TValue *table, TString *key) {
++  StkId result = L->top.p;
++  lu_byte tag;
++  luaV_fastget(table, key, s2v(result), luaH_getstr, tag);
++  if (tagisempty(tag)) {
++    setsvalue2s(L, result, key);
++    api_incr_top(L);
++    return luaV_finishget(L, table, s2v(result), result, tag);
++  }
++  api_incr_top(L);
++  return tag;
++}
++
++
++static lu_byte pushmodule (lua_State *L, const char *name) {
++  TString *key = modulekey(L, name);
++  return pushfield(L, s2v(L->ci->func.p + 2), key);
++}
++
++
++static void storemodule (lua_State *L, const char *name) {
++  TString *key = modulekey(L, name);
++  const TValue *table = s2v(L->ci->func.p + 2);
++  TValue *value = s2v(L->top.p - 1);
++  int result;
++  luaV_fastset(table, key, value, result, luaH_psetstr);
++  if (result == HOK) {
++    luaV_finishfastset(L, table, value);
++    L->top.p--;
++  }
++  else {
++    setsvalue2s(L, L->top.p, key);
++    api_incr_top(L);
++    luaV_finishset(L, table, s2v(L->top.p - 1), value, result);
++    L->top.p -= 2;
++  }
++}
++
++
+ static int searcher_preload (lua_State *L) {
+-  const char *name = luaL_checkstring(L, 1);
+-  lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+-  if (lua_getfield(L, -1, name) == LUA_TNIL) {  /* not found? */
++  const char *name = modulename(L);
++  pushfield(L, &G(L)->l_registry, luaS_newliteral(L, LUA_PRELOAD_TABLE));
++  TString *key = modulekey(L, name);
++  if (novariant(pushfield(L, s2v(L->top.p - 1), key)) == LUA_TNIL) {
+     lua_pushfstring(L, "no field package.preload['%s']", name);
+     return 1;
+   }
+@@ -632,8 +701,11 @@
+       luaL_pushresult(&msg);  /* create error message */
+       luaL_error(L, "module '%s' not found:%s", name, lua_tostring(L, -1));
+     }
+-    lua_pushstring(L, name);
+-    lua_call(L, 1, 2);  /* call it */
++    TString *key = modulekey(L, name);
++    setsvalue2s(L, L->top.p, key);
++    api_incr_top(L);
++    luaC_checkGC(L);
++    luaD_callnoyield(L, L->top.p - 2, 2);  /* call searcher */
+     if (lua_isfunction(L, -2))  /* did it find a loader? */
+       return;  /* module loader found */
+     else if (lua_isstring(L, -2)) {  /* searcher returned error message? */
+@@ -648,31 +720,39 @@
+
+
+ static int ll_require (lua_State *L) {
+-  const char *name = luaL_checkstring(L, 1);
++  const char *name = modulename(L);
+   lua_settop(L, 1);  /* LOADED table will be at index 2 */
+-  lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+-  lua_getfield(L, 2, name);  /* LOADED[name] */
+-  if (lua_toboolean(L, -1))  /* is it there? */
++  pushfield(L, &G(L)->l_registry, luaS_newliteral(L, LUA_LOADED_TABLE));
++  pushmodule(L, name);
++  if (!l_isfalse(s2v(L->top.p - 1)))  /* is it there? */
+     return 1;  /* package is already loaded */
+   /* else must load package */
+   lua_pop(L, 1);  /* remove 'getfield' result */
+   findloader(L, name);
+-  lua_rotate(L, -2, 1);  /* function <-> loader data */
+-  lua_pushvalue(L, 1);  /* name is 1st argument to module loader */
+-  lua_pushvalue(L, -3);  /* loader data is 2nd argument */
+-  /* stack: ...; loader data; loader function; mod. name; loader data */
+-  lua_call(L, 2, 1);  /* run loader to load module */
++  /* Keep the same caller stack visible during loader execution. */
++  StkId top = L->top.p;
++  TValue data = *s2v(top - 1);
++  setobjs2s(L, top - 1, top - 2);
++  setobj2s(L, top - 2, &data);
++  setobjs2s(L, top, L->ci->func.p + 1);
++  setobj2s(L, top + 1, &data);
++  L->top.p = top + 2;
++  luaD_callnoyield(L, top - 1, 1);  /* call loader */
+   /* stack: ...; loader data; result from loader */
+-  if (!lua_isnil(L, -1))  /* non-nil return? */
+-    lua_setfield(L, 2, name);  /* LOADED[name] = returned value */
++  if (!ttisnil(s2v(L->top.p - 1)))
++    storemodule(L, name);
+   else
+-    lua_pop(L, 1);  /* pop nil */
+-  if (lua_getfield(L, 2, name) == LUA_TNIL) {   /* module set no value? */
+-    lua_pushboolean(L, 1);  /* use true as result */
+-    lua_copy(L, -1, -2);  /* replace loader result */
+-    lua_setfield(L, 2, name);  /* LOADED[name] = true */
+-  }
+-  lua_rotate(L, -2, 1);  /* loader data <-> module result  */
++    L->top.p--;
++  if (novariant(pushmodule(L, name)) == LUA_TNIL) {
++    setbtvalue(s2v(L->top.p - 1));  /* replace nil with true */
++    setbtvalue(s2v(L->top.p));
++    api_incr_top(L);
++    storemodule(L, name);
++  }
++  top = L->top.p;
++  data = *s2v(top - 2);
++  setobjs2s(L, top - 2, top - 1);
++  setobj2s(L, top - 1, &data);
+   return 2;  /* return module result and loader data */
+ }
+
+--- a/ldebug.c
++++ b/ldebug.c
+@@ -29,4 +29,5 @@
+ #include "ltm.h"
+ #include "lvm.h"
++#include "serial_debug.h"
+
+
+@@ -329,18 +330,21 @@
+
+
+-static int auxgetinfo (lua_State *L, const char *what, lua_Debug *ar,
++static unsigned auxgetinfo (lua_State *L, const char *what, lua_Debug *ar,
+                        Closure *f, CallInfo *ci) {
+-  int status = 1;
++  unsigned fields = SERIAL_INFO_VALID;
+   for (; *what; what++) {
+     switch (*what) {
+       case 'S': {
++        fields |= SERIAL_INFO_SOURCE;
+         funcinfo(ar, f);
+         break;
+       }
+       case 'l': {
++        fields |= SERIAL_INFO_LINE;
+         ar->currentline = (ci && isLua(ci)) ? getcurrentline(ci) : -1;
+         break;
+       }
+       case 'u': {
++        fields |= SERIAL_INFO_UPVALUES;
+         ar->nups = (f == NULL) ? 0 : f->c.nupvalues;
+         if (!LuaClosure(f)) {
+@@ -355,4 +359,5 @@
+       }
+       case 't': {
++        fields |= SERIAL_INFO_TAIL;
+         if (ci != NULL) {
+           ar->istailcall = !!(ci->callstatus & CIST_TAIL);
+@@ -367,4 +372,5 @@
+       }
+       case 'n': {
++        fields |= SERIAL_INFO_NAME;
+         ar->namewhat = getfuncname(L, ci, &ar->name);
+         if (ar->namewhat == NULL) {
+@@ -375,4 +381,5 @@
+       }
+       case 'r': {
++        fields |= SERIAL_INFO_TRANSFER;
+         if (ci == NULL || !(ci->callstatus & CIST_HOOKED))
+           ar->ftransfer = ar->ntransfer = 0;
+@@ -383,16 +390,14 @@
+         break;
+       }
+-      case 'L':
+-      case 'f':  /* handled by lua_getinfo */
+-        break;
+-      default: status = 0;  /* invalid option */
+-    }
+-  }
+-  return status;
+-}
+-
+-
+-LUA_API int lua_getinfo (lua_State *L, const char *what, lua_Debug *ar) {
+-  int status;
++      case 'L': fields |= SERIAL_INFO_LINES; break;
++      case 'f': fields |= SERIAL_INFO_FUNCTION; break;
++      default: fields &= ~cast_uint(SERIAL_INFO_VALID);
++    }
++  }
++  return fields;
++}
++
++
++unsigned serialgetinfo (lua_State *L, const char *what, lua_Debug *ar) {
+   Closure *cl;
+   CallInfo *ci;
+@@ -412,13 +417,18 @@
+   }
+   cl = ttisclosure(func) ? clvalue(func) : NULL;
+-  status = auxgetinfo(L, what, ar, cl, ci);
+-  if (strchr(what, 'f')) {
++  unsigned fields = auxgetinfo(L, what, ar, cl, ci);
++  if (fields & SERIAL_INFO_FUNCTION) {
+     setobj2s(L, L->top.p, func);
+     api_incr_top(L);
+   }
+-  if (strchr(what, 'L'))
++  if (fields & SERIAL_INFO_LINES)
+     collectvalidlines(L, cl);
+   lua_unlock(L);
+-  return status;
++  return fields;
++}
++
++
++LUA_API int lua_getinfo (lua_State *L, const char *what, lua_Debug *ar) {
++  return (serialgetinfo(L, what, ar) & SERIAL_INFO_VALID) != 0;
+ }
+
+--- a/ldblib.c
++++ b/ldblib.c
+@@ -19,4 +19,5 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "serial_debug.h"
+ #include "llimits.h"
+
+@@ -166,8 +167,9 @@
+     }
+   }
+-  if (!lua_getinfo(L1, options, &ar))
++  unsigned fields = serialgetinfo(L1, options, &ar);
++  if (!(fields & SERIAL_INFO_VALID))
+     return luaL_argerror(L, arg+2, "invalid option");
+   lua_newtable(L);  /* table to collect results */
+-  if (strchr(options, 'S')) {
++  if (fields & SERIAL_INFO_SOURCE) {
+     lua_pushlstring(L, ar.source, ar.srclen);
+     lua_setfield(L, -2, "source");
+@@ -177,26 +179,26 @@
+     settabss(L, "what", ar.what);
+   }
+-  if (strchr(options, 'l'))
++  if (fields & SERIAL_INFO_LINE)
+     settabsi(L, "currentline", ar.currentline);
+-  if (strchr(options, 'u')) {
++  if (fields & SERIAL_INFO_UPVALUES) {
+     settabsi(L, "nups", ar.nups);
+     settabsi(L, "nparams", ar.nparams);
+     settabsb(L, "isvararg", ar.isvararg);
+   }
+-  if (strchr(options, 'n')) {
++  if (fields & SERIAL_INFO_NAME) {
+     settabss(L, "name", ar.name);
+     settabss(L, "namewhat", ar.namewhat);
+   }
+-  if (strchr(options, 'r')) {
++  if (fields & SERIAL_INFO_TRANSFER) {
+     settabsi(L, "ftransfer", ar.ftransfer);
+     settabsi(L, "ntransfer", ar.ntransfer);
+   }
+-  if (strchr(options, 't')) {
++  if (fields & SERIAL_INFO_TAIL) {
+     settabsb(L, "istailcall", ar.istailcall);
+     settabsi(L, "extraargs", ar.extraargs);
+   }
+-  if (strchr(options, 'L'))
++  if (fields & SERIAL_INFO_LINES)
+     treatstackoption(L, L1, "activelines");
+-  if (strchr(options, 'f'))
++  if (fields & SERIAL_INFO_FUNCTION)
+     treatstackoption(L, L1, "func");
+   return 1;  /* return table */

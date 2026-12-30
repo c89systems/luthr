@@ -431,6 +431,56 @@ local function check_resume_transfer()
   assert(coroutine.status(co) == "dead")
 end
 
+local function check_module_names()
+  local registry = debug.getregistry()
+  local loaded, preload = registry._LOADED, registry._PRELOAD
+  local values, events = {}, {}
+  registry._LOADED = setmetatable({}, {
+    __index = values,
+    __newindex = function(_, key, value)
+      events[#events + 1] = key
+      values[key] = value
+    end,
+  })
+  registry._PRELOAD = setmetatable({}, {
+    __index = function(_, key)
+      return function(name, origin)
+        assert(name:gsub("%z.*", "") == key and origin == ":preload:")
+        collectgarbage("collect")
+        if key == "use_true" then return nil end
+        return {name = name}
+      end
+    end,
+  })
+  for _, name in ipairs({"ordinary", "prefix\0suffix", string.rep("wide", 20), 813}) do
+    local original = tostring(name)
+    local value, origin = require(name)
+    assert(value.name == original and origin == ":preload:")
+    local same = table.pack(require(name))
+    assert(same.n == 1 and same[1] == value)
+    local key = original:gsub("%z.*", "")
+    assert(values[key] == value and events[#events] == key)
+  end
+  local default, origin = require("use_true")
+  assert(default == true and origin == ":preload:" and #events == 5)
+
+  local first = package.searchers[1]
+  package.searchers[1] = function(key)
+    assert(key == "changed")
+    return function(name, origin)
+      assert(name == "changed\0argument" and origin == values)
+      return false
+    end, values
+  end
+  for _ = 1, 2 do
+    local value, origin = require("changed\0argument")
+    assert(value == false and origin == values)
+  end
+  assert(#events == 7 and values.changed == false)
+  package.searchers[1] = first
+  registry._LOADED, registry._PRELOAD = loaded, preload
+end
+
 local function check_text_io()
   local minimum, maximum = "-9223372036854775808", "9223372036854775807"
   assert(tostring(math.mininteger) == minimum and tostring(math.maxinteger) == maximum)
@@ -468,6 +518,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_binary_records()
   check_date_records()
   check_resume_transfer()
+  check_module_names()
   check_text_io()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
