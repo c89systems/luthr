@@ -157,7 +157,7 @@ void luaC_finishhost (lua_State *L) {
   if (L->host_cache &&
       L->nursery_tables + L->host_userdata >= minimum &&
       L->task_owner == NULL && L->native_depth == 0 &&
-      luaC_kind(G(L)) == KGC_GENMINOR) {
+      (L->host_cache == LUA_HOST_REUSED || luaC_kind(G(L)) == KGC_GENMINOR)) {
     bytes = discardhost(L);
     /* On a miss all slots remain enrolled in shared sweep. Do not retry
     ** the same ineligible prefix at every subsequent call. */

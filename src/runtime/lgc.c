@@ -506,9 +506,9 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
     ** A first loan ends at return. Only start linking payloads once
     ** construction has grown beyond a pair of tables. */
     if (L->host_cache && L->new_tables &&
-        (L->host_cache == LUA_HOST_REUSED || L->nursery_tables > 2) &&
-        !L->stack_peer && !L->task_owner && luaC_kind(G(L)) == KGC_GENMINOR &&
-        L->host_userdata < LUA_TRACE_BATCH) {
+        (L->host_cache == LUA_HOST_REUSED ||
+         (L->nursery_tables > 2 && luaC_kind(G(L)) == KGC_GENMINOR)) &&
+        !L->stack_peer && !L->task_owner && L->host_userdata < LUA_TRACE_BATCH) {
       block->block.link.object = L->new_tables;
       L->new_tables = o;
       L->host_userdata++;

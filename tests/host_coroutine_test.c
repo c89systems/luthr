@@ -752,8 +752,7 @@ static void check_method_charges(lua_State *L, int pair) {
 
 /* Compare heap growth at the protected boundary with collection on and
  * off. Warm the allocation classes before measuring the temporary graph. */
-static void check_call_growth(lua_State *L, lua_State *co, int pair,
-                              int collector) {
+static void check_call_growth(lua_State *L, lua_State *co, int pair) {
   for (int i = 0; i < 128; ++i)
     protected_field(co, pair, 1, 2, 0, 0);
   int growth[2];
@@ -768,19 +767,18 @@ static void check_call_growth(lua_State *L, lua_State *co, int pair,
   }
   lua_gc(L, LUA_GCRESTART);
   require(growth[1] > 0);
-  if (collector == LUA_GCGEN)
-    require(growth[0] < growth[1] / (method_bytes ? 4 : 2));
+  require(growth[0] < growth[1] / (method_bytes ? 4 : 2));
 }
 
 /* Compare the same protected calls with and without collection. Retain
  * one table through a registry entry and another through the stack prefix
  * while subsequent calls keep allocating in the same size classes. */
-static void check_call_temps(lua_State *L, int pair, int collector) {
+static void check_call_temps(lua_State *L, int pair) {
   lua_gc(L, LUA_GCCOLLECT);
   lua_State *co = lua_newthread(L);
   lua_pushinteger(co, 73);
   action = ONE_RESULT;
-  check_call_growth(L, co, pair, collector);
+  check_call_growth(L, co, pair);
   lua_gc(L, LUA_GCCOLLECT);
   lua_createtable(co, 1, 1);
   lua_pushinteger(co, 101);
@@ -822,13 +820,13 @@ static int finalize_payload(lua_State *L) {
 
 /* A native method allocates a temporary on the same stack that supplied
  * its receiver. Exercise both the private and the escaped payload cases. */
-static void check_call_payloads(lua_State *L, int pair, int collector) {
+static void check_call_payloads(lua_State *L, int pair) {
   lua_gc(L, LUA_GCCOLLECT);
   lua_State *co = lua_newthread(L);
   lua_pushinteger(co, 73);
   action = ONE_RESULT;
   method_bytes = 32;
-  check_call_growth(L, co, pair, collector);
+  check_call_growth(L, co, pair);
   lua_gc(L, LUA_GCCOLLECT);
   payload_finalized = 0;
   lua_newtable(co);
@@ -866,6 +864,31 @@ static void check_call_payloads(lua_State *L, int pair, int collector) {
   lua_gc(L, LUA_GCCOLLECT);
   require(payload_finalized == 1);
   method_bytes = 0;
+}
+
+/* Private turnover must keep the shared collector running. The parent
+ * holds the weak table while the child repeatedly drops mixed batches. */
+static void check_call_progress(lua_State *L, int pair) {
+  lua_State *co = lua_newthread(L);
+  lua_pushinteger(co, 73);
+  action = ONE_RESULT;
+  method_bytes = 32;
+  require(luaL_dostring(L, "return setmetatable({}, {__mode='v'})") == LUA_OK);
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_newtable(L);
+  lua_rawseti(L, -2, 1);
+  require(lua_rawgeti(L, -1, 1) == LUA_TTABLE);
+  lua_pop(L, 1);
+  int type = LUA_TTABLE;
+  for (int i = 0; i < 256 && type == LUA_TTABLE; ++i) {
+    for (int j = 0; j < 256; ++j)
+      protected_field(co, pair, 1, 2, 0, 0);
+    type = lua_rawgeti(L, -1, 1);
+    lua_pop(L, 1);
+  }
+  require(type == LUA_TNIL);
+  method_bytes = 0;
+  lua_pop(L, 2);
 }
 
 /* Fill the same pages from fresh stacks, keeping a payload alive across
@@ -954,8 +977,9 @@ static void check_protected_fields(lua_State *L, int collector) {
   int pair = luaL_ref(L, LUA_REGISTRYINDEX);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   check_method_charges(L, pair);
-  check_call_temps(L, pair, collector);
-  check_call_payloads(L, pair, collector);
+  check_call_temps(L, pair);
+  check_call_payloads(L, pair);
+  check_call_progress(L, pair);
   check_first_payloads(L, pair, collector);
   /* Keep the first stack and its result alive as another stack allocates
    * and collects. Both stacks can then enter protected calls again. */

@@ -1028,15 +1028,21 @@ pages. This avoids repeated local scans that reclaim only tables and
 postpone processing other young objects and weak references. A subsequent
 batch without pins can use local collection again.
 
-In generational minor mode, a host can retire a batch when a protected
-call or first resume finishes under the stack ticket while the stack
-still owns the VM's host allocation pages. A first loan ends at return,
-so the VM checks batches of 8 to 64 objects. A reused stack can accumulate
-objects across calls and checks batches of 32 to 64. Both paths require
-automatic GC and skip active marking. During sweep, every slot must
-carry the current sweep's birth stamp. These returns share the collector's
-limit of 16 nursery scans per cycle so further allocations continue to
-pay for sweep work.
+A host can retire a batch when a protected call or first resume finishes
+under the stack ticket while the stack still owns the VM's host allocation
+pages. In generational minor mode the VM checks batches of 8 to 64 objects
+on the first loan, which ends at return. A reused stack can accumulate
+objects across calls and checks batches of 32 to 64 in either collector,
+including the incremental phase of a generational major collection.
+Both paths require automatic GC and skip active marking.
+During sweep, every slot must carry the current sweep's birth stamp. These
+returns share the collector's limit of 16 nursery scans per cycle so further
+allocations continue to pay for sweep work.
+
+Once local retirement starts during an incremental sweep, the pacer counts
+bytes reclaimed from the original heap snapshot when measuring allocation
+progress. This keeps those returns from cancelling the next sweep assist.
+The heap pressure check still uses net occupancy.
 
 On a first loan, bounded userdata allocations can join the construction
 list once the stack has built three tables. This keeps small calls from

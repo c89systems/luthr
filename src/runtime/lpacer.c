@@ -255,12 +255,15 @@ static __attribute__((noinline)) lu_mem budget (lua_State *L, lu_mem requested, 
       ? MAX_LMEM : bytes + cast(l_mem, pending);
   }
   else bytes = debt < bytes ? bytes - debt : 0;
-  /* Even without extra sweep slack, a young page can return more bytes
-  ** than the mutator allocated since the snapshot. The built-in allocator
-  ** can recycle those pages. Count returns toward allocation progress so
-  ** they cannot cancel the next assist. Pressure still uses net occupancy. */
+  /* A young page can return more bytes than the mutator allocated since
+  ** the snapshot. Incremental hosts recycling private batches can also
+  ** spend the entire next allocation interval in sweep if those returns
+  ** cancel assists. Count snapshot returns toward allocation progress
+  ** once local retirement starts. Pressure still uses net occupancy. */
   l_mem base = p->start;
-  if (sweeping && p->sweep_mode != LUA_PACE_NET) {
+  if (sweeping && (p->sweep_mode != LUA_PACE_NET ||
+                   (luaC_kind(g) != KGC_GENMINOR &&
+                    __atomic_load_n(&p->nursery_scans, __ATOMIC_RELAXED)))) {
     l_mem live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
     if (live < base) base = live;
   }
