@@ -2,6 +2,7 @@
 
 #include "lprefix.h"
 
+#include "lfunc.h"
 #include "lgc.h"
 #include "lopcodes.h"
 #include "ltable.h"
@@ -134,6 +135,13 @@ static unsigned fieldspan(const Proto *p, const Instruction *first,
     if (a >= control && a <= control + 2)
       return 0;
     written |= 1u << a;
+    if (op == OP_GETUPVAL || op == OP_GETTABUP) {
+      if (b >= cast_uint(p->sizeupvalues) ||
+          (op == OP_GETTABUP && shortkey(p, c) == NULL))
+        return 0;
+      reads = 1;
+      continue;
+    }
     if (b >= p->maxstacksize)
       return 0;
     if (op == OP_GETFIELD) {
@@ -361,17 +369,25 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
   return 0;
 }
 
-static int preparefields(lua_State *L, const Proto *p, StkId base,
+static int preparefields(lua_State *L, const LClosure *closure, StkId base,
                          const Instruction *first, unsigned span,
                          unsigned dynamic, FieldPlan *plan) {
+  const Proto *p = closure->p;
   for (unsigned pc = 0; pc < span; ++pc) {
     Instruction ins = first[pc];
     OpCode op = GET_OPCODE(ins);
     unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
     FieldStep step = {.pc = pc, .out = s2v(base + a)};
-    if (op == OP_SETFIELD || op == OP_GETFIELD) {
-      const TValue *receiver = s2v(base + (op == OP_SETFIELD ? a : b));
-      if (op == OP_GETFIELD && (dynamic & (1u << b))) {
+    if (op == OP_SETFIELD || op == OP_GETFIELD || op == OP_GETTABUP) {
+      const TValue *receiver = op == OP_GETTABUP ? closure->upvals[b]->v.p
+                              : s2v(base + (op == OP_SETFIELD ? a : b));
+      int changing = op == OP_GETFIELD && (dynamic & (1u << b));
+      if (op == OP_GETTABUP && upisopen(closure->upvals[b])) {
+        for (unsigned reg = 0; reg < p->maxstacksize; ++reg)
+          if (receiver == s2v(base + reg) && (dynamic & (1u << reg)))
+            changing = 1;
+      }
+      if (changing) {
         step.action.op = FIELD_DYNAMIC_READ;
         step.left = receiver;
         step.right = p->k + c;
@@ -429,9 +445,9 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
         }
       }
     }
-    else if (op == OP_MOVE) {
+    else if (op == OP_MOVE || op == OP_GETUPVAL) {
       step.action.op = FIELD_COPY;
-      step.left = s2v(base + b);
+      step.left = op == OP_GETUPVAL ? closure->upvals[b]->v.p : s2v(base + b);
     }
     else {
       step.left = s2v(base + b);
@@ -541,6 +557,158 @@ l_sinline int runfieldstep(lua_State *L, const FieldStep *step, FieldOp op) {
   }
 }
 
+typedef struct FieldAffine {
+  lua_Unsigned state, index, offset;
+  const TValue *object;
+} FieldAffine;
+
+/* A value read before any write to its slot crosses the backedge. The plan
+ * can eliminate a loop with one such dependency, plus its numeric index. */
+static int fieldoperand(const FieldPlan *plan, const FieldAffine *values,
+                        unsigned at, const TValue *slot, const TValue *index,
+                        const TValue *remaining, TValue **carried,
+                        FieldAffine *out) {
+  for (unsigned j = at; j > 0; --j) {
+    if (slot == plan->steps[j - 1].out) {
+      *out = values[j - 1];
+      return 1;
+    }
+  }
+  if (slot == remaining)
+    return 0;
+  if (slot == index) {
+    *out = (FieldAffine){.index = 1};
+    return 1;
+  }
+  for (unsigned j = at; j < plan->count; ++j) {
+    if (slot == plan->steps[j].out) {
+      if (!ttisinteger(slot) || (*carried != NULL && *carried != slot))
+        return 0;
+      *carried = plan->steps[j].out;
+      *out = (FieldAffine){.state = 1};
+      return 1;
+    }
+  }
+  *out = ttisinteger(slot) ? (FieldAffine){.offset = l_castS2U(ivalue(slot))}
+                         : (FieldAffine){.object = slot};
+  return 1;
+}
+
+/* Compose (x, i) -> (a*x + b*i + c, i + stride) in Lua's wrapping integer
+ * ring. At most one iteration per bit of the trip count is needed. */
+static lua_Unsigned advancefield(FieldAffine form, lua_Unsigned x,
+                                 lua_Unsigned i, lua_Unsigned stride,
+                                 lua_Unsigned count) {
+  lua_Unsigned a = form.state, b = form.index, c = form.offset;
+  if (a == 1) {
+    lua_Unsigned pairs = (count & 1) ? count * (count / 2)
+                                     : (count / 2) * (count - 1);
+    return x + count * (b * i + c) + pairs * b * stride;
+  }
+  while (count != 0) {
+    if (count & 1) {
+      x = a * x + b * i + c;
+      i += stride;
+    }
+    count >>= 1;
+    c += a * c + b * stride;
+    b += a * b;
+    a *= a;
+    stride += stride;
+  }
+  return x;
+}
+
+static int foldfields(lua_State *L, const FieldPlan *plan, TValue *remaining,
+                      TValue *index, lua_Integer delta, lua_Unsigned extra) {
+  FieldAffine values[SERIAL_FIELD_STEPS];
+  FieldAffine recurrence = {0};
+  TValue *carried = NULL;
+  for (unsigned j = 0; j < plan->count; ++j) {
+    const FieldStep *step = plan->steps + j;
+    FieldOp op = step->action.op;
+    if (op != FIELD_COPY && op != FIELD_READ && op != FIELD_DYNAMIC_READ &&
+        op != FIELD_ADD && op != FIELD_SUB && op != FIELD_MUL)
+      return 0;
+    FieldAffine left, right;
+    if (!fieldoperand(plan, values, j, step->left, index, remaining, &carried,
+                      &left))
+      return 0;
+    if (op == FIELD_DYNAMIC_READ) {
+      if (left.object == NULL || !ttistable(left.object))
+        return 0;
+      const TValue *slot = rawshortfield(hvalue(left.object), tsvalue(step->right));
+      if (ttisnil(slot))
+        return 0;
+      left = ttisinteger(slot) ? (FieldAffine){.offset = l_castS2U(ivalue(slot))}
+                              : (FieldAffine){.object = slot};
+    }
+    else if (op == FIELD_READ && ttisnil(step->left))
+      return 0;
+    else if (op >= FIELD_ADD) {
+      if (!fieldoperand(plan, values, j, step->right, index, remaining, &carried,
+                        &right) || left.object != NULL || right.object != NULL)
+        return 0;
+      if (op == FIELD_MUL) {
+        if (right.state != 0 || right.index != 0) {
+          FieldAffine swap = right;
+          right = left;
+          left = swap;
+        }
+        if (right.state != 0 || right.index != 0)
+          return 0;
+        left.state *= right.offset;
+        left.index *= right.offset;
+        left.offset *= right.offset;
+      }
+      else if (op == FIELD_ADD) {
+        left.state += right.state;
+        left.index += right.index;
+        left.offset += right.offset;
+      }
+      else {
+        left.state -= right.state;
+        left.index -= right.index;
+        left.offset -= right.offset;
+      }
+    }
+    values[j] = left;
+  }
+  if (carried != NULL) {
+    for (unsigned j = plan->count; j > 0; --j) {
+      if (plan->steps[j - 1].out == carried) {
+        recurrence = values[j - 1];
+        break;
+      }
+    }
+    if (recurrence.object != NULL)
+      return 0;
+  }
+  lua_Unsigned first = l_castS2U(ivalue(index));
+  lua_Unsigned stride = l_castS2U(delta);
+  lua_Unsigned last = first + stride * extra;
+  lua_Unsigned prior = carried == NULL ? 0 :
+      advancefield(recurrence, l_castS2U(ivalue(carried)), first, stride, extra);
+  if (L->hookmask != 0)
+    return 0;
+  /* Reconstruct every written slot at the last iteration. The fixed values
+   * point to inputs unmodified by the region, never to its local outputs. */
+  for (unsigned j = 0; j < plan->count; ++j) {
+    const FieldAffine *value = values + j;
+    TValue *out = plan->steps[j].out;
+    if (value->object != NULL) {
+      setobj(L, out, value->object);
+    }
+    else {
+      setivalue(out, l_castU2S(value->state * prior + value->index * last +
+                              value->offset));
+    }
+  }
+  chgivalue(index, l_castU2S(last));
+  chgivalue(remaining, 0);
+  return 1;
+}
+
 const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
                                    StkId base, const Instruction *first) {
   unsigned dynamic;
@@ -559,8 +727,14 @@ const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
   setnilvalue(&plan.nil);
   setbtvalue(&plan.yes);
   setbfvalue(&plan.no);
-  if (!preparefields(L, p, base, first, span, dynamic, &plan))
+  if (!preparefields(L, clLvalue(s2v(ci->func.p)), base, first, span, dynamic,
+                     &plan))
     return first;
+  if (extra >= 63 && foldfields(L, &plan, remaining, index, delta, extra)) {
+    const Instruction *after = first + span + 1;
+    ci->u.l.savedpc = after;
+    return after;
+  }
 
   /* Replace each opcode with its handler offset in the current plan.
    * A terminating descriptor dispatches to the loop backedge. */

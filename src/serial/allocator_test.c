@@ -484,7 +484,7 @@ static void check_integer_hooks(lua_State *L) {
   }
 }
 
-static void check_modular_loops(void) {
+static void check_affine_loops(void) {
   const char program[] =
       "local function fold(value, first, last, step)\n"
       "  for i = first, last, step do\n"
@@ -507,7 +507,50 @@ static void check_modular_loops(void) {
       "end\n"
       "local edge = math.maxinteger\n"
       "assert(fold(31, edge - 499, edge, 1) == reference(31, edge - 499, edge, "
-      "1, 4099))";
+      "1, 4099))\n"
+      "local current\n"
+      "local function field(value, first, last, step)\n"
+      "  local scale, term\n"
+      "  for i = first, last, step do\n"
+      "    scale = current.scale\n"
+      "    term = current.inner.shift + i\n"
+      "    value = value * scale + term\n"
+      "  end\n"
+      "  return value, scale, term\n"
+      "end\n"
+      "for _, stride in ipairs({1, -3}) do\n"
+      "  local first = stride == 1 and edge - 300 or math.mininteger + 900\n"
+      "  local last = first + stride * 300\n"
+      "  for _, factor in ipairs({-2, 0, 1, 3, 0.5}) do\n"
+      "    for _, shift in ipairs({math.mininteger, 19}) do\n"
+      "      current = {scale = factor, inner = {shift = shift}}\n"
+      "      collectgarbage('collect')\n"
+      "      local expected = edge\n"
+      "      for i = first, last, stride do\n"
+      "        expected = expected * factor + (shift + i)\n"
+      "      end\n"
+      "      local result, scale, term = field(edge, first, last, stride)\n"
+      "      assert(result == expected and math.type(result) == math.type(expected))\n"
+      "      assert(scale == factor and term == shift + last)\n"
+      "    end\n"
+      "  end\n"
+      "end\n"
+      "local misses = 0\n"
+      "current = {scale = 1, inner = setmetatable({}, {__index = function()\n"
+      "  misses = misses + 1\n"
+      "  return misses\n"
+      "end})}\n"
+      "local result, scale, term = field(0, 1, 200, 1)\n"
+      "assert(result == 40200 and scale == 1 and term == 400 and misses == 200)\n"
+      "current = {scale = 1, inner = {shift = 0}}\n"
+      "local hooks = 0\n"
+      "debug.sethook(function()\n"
+      "  hooks = hooks + 1\n"
+      "  current.inner.shift = hooks\n"
+      "end, '', 1)\n"
+      "result, scale, term = field(0, 1, 200, 1)\n"
+      "debug.sethook()\n"
+      "assert(hooks > 200 and result > 20100 and scale == 1 and term > 200)";
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);
@@ -681,7 +724,7 @@ int main(void) {
   check_reference_lists();
   check_date_retry();
   check_load_retry();
-  check_modular_loops();
+  check_affine_loops();
   check_record_fill_retry();
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);

@@ -62,13 +62,17 @@ storage and reuse pools.
 
 LuaJIT guards table slot references and follows eligible metamethods while
 recording a trace. The standalone serial executor uses a bounded C-frame
-plan for short, integer-controlled loops over existing table fields.
-Each operation reads the live slot. The plan checks live metamethod
-bindings, upvalue receivers, operand types, and builtin identity before
-using an inlined Lua handler. [LuaJIT indexed access recording](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_record.c)
+plan for short, integer-controlled loops over existing table fields and
+captured values. The plan checks live metamethod bindings, upvalue
+receivers, operand types, and builtin identity before using an inlined Lua
+handler. [LuaJIT indexed access recording](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_record.c)
 
-The prepared plan replaces its opcodes with relative handler offsets and
-dispatches between handlers using computed gotos.
+The prepared plan normally reads live slots through computed-goto handlers.
+For effect-free loops, it can read invariant fields once per invocation and
+compose a single integer recurrence with the loop index. The composition uses
+Lua's wrapping integer arithmetic and reconstructs the written slots at the
+last iteration. Installed hooks, dynamic effects, and unsupported operands
+use the ordinary execution paths.
 
 `LUTHR_SERIAL_FIELD_STEPS` defaults to 24 and accepts 0 through 48.
 Zero selects the ordinary execution paths. A plan that exceeds its limit
@@ -76,8 +80,9 @@ also uses the ordinary paths. The bound covers the plan's descriptors and
 temporary values, with one descriptor and one value per configured step
 and one descriptor for the loop backedge.
 The handler decoder uses up to 16 register references while building the
-plan. The loop entry reuses the existing arithmetic-loop offset in its
-prototype.
+plan. The recurrence analysis uses up to one temporary expression per
+configured step on the same invocation's native stack. The loop entry
+reuses the existing arithmetic-loop offset in its prototype.
 
 Borrowed slots belong to the current serial invocation. The plan may
 update existing non-nil fields, with the regular GC barrier. A failed
