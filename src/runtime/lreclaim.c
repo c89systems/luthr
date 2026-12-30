@@ -73,32 +73,25 @@ static void freeobj (lua_State *L, GCObject *o) {
 
 /* The caller owns the dead coroutine's gate, or complete quiescence. */
 static void retirethreadlinks (lua_State *L, lua_State *thread) {
-    lua_assert(thread != L && thread->native_depth == 0);
-    if (__atomic_load_n(&thread->stack_gate.word, __ATOMIC_RELAXED) &
-        LUA_GATE_DORMANT) {
-      lua_assert(thread->participation.previous == NULL &&
-                 thread->openupval == NULL && !thread->reclaim_registered &&
-                 thread->publish_previous == NULL);
-      return;
-    }
-    luaM_releasecache(L, thread->allocation);
-    luaF_dropupvals(thread, 1);
-    luaW_unregister(thread);
-    if (thread->reclaim_pages) L->reclaim_pages = 1;
-    /* An abandoned protected collection may leave private garbage behind. */
-    luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
-    if (luaC_retired(thread) != NULL) {
-      thread->retired_tail->next = luaC_retired(L);
-      if (luaC_retired(L) == NULL) L->retired_tail = thread->retired_tail;
-      __atomic_store_n(&L->retired, luaC_retired(thread), __ATOMIC_RELEASE);
-      __atomic_store_n(&thread->retired, NULL, __ATOMIC_RELEASE);
-      thread->retired_tail = NULL;
-    }
-    if (thread->reclaim_registered) {
-      lua_assert(thread->reclaim_workers == 0);
-      unregisterreclaimer(thread, &G(L)->world);
-    }
-    luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
+  lua_assert(thread != L && thread->native_depth == 0);
+  luaM_releasecache(L, thread->allocation);
+  luaF_dropupvals(thread, 1);
+  luaW_unregister(thread);
+  if (thread->reclaim_pages) L->reclaim_pages = 1;
+  /* An abandoned protected collection may leave private garbage behind. */
+  luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
+  if (luaC_retired(thread) != NULL) {
+    thread->retired_tail->next = luaC_retired(L);
+    if (luaC_retired(L) == NULL) L->retired_tail = thread->retired_tail;
+    __atomic_store_n(&L->retired, luaC_retired(thread), __ATOMIC_RELEASE);
+    __atomic_store_n(&thread->retired, NULL, __ATOMIC_RELEASE);
+    thread->retired_tail = NULL;
+  }
+  if (thread->reclaim_registered) {
+    lua_assert(thread->reclaim_workers == 0);
+    unregisterreclaimer(thread, &G(L)->world);
+  }
+  luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
 }
 
 static void publishgarbage (lua_State *L, GCObject *head, GCObject *tail) {
@@ -322,22 +315,18 @@ int luaC_tryretire (lua_State *L, GCObject *o) {
     int reservation = luaX_tryreserve(thread);
     int busy, unlinked = 0;
     if (reservation == 0) return SWEEP_RETRY;
-    if (!(__atomic_load_n(&thread->stack_gate.word, __ATOMIC_RELAXED) &
-          LUA_GATE_DORMANT)) {
-      luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
-      busy = busythread(thread);
-      /* Most scheduled threads allocated through a slot. If they have
-      ** nothing to release or transfer, remove the participation record
-      ** under the same lock that establishes the absence of borrowers. */
-      if (!busy && simplethreadlinks(thread)) {
-        luaW_unenroll(thread);
-        unlinked = 1;
-      }
-      luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
-      if (busy || (!unlinked && !luaF_dropupvals(thread, 0))) {
-        luaX_endreserve(thread, reservation);
-        return SWEEP_RETRY;
-      }
+    /* A dormant coroutine can acquire captures or private storage under
+    ** its caller's admission. Check what it owns before unlinking it. */
+    luaX_checksync(pthread_mutex_lock(&G(L)->world.mutex));
+    busy = busythread(thread);
+    if (!busy && simplethreadlinks(thread)) {
+      luaW_unenroll(thread);
+      unlinked = 1;
+    }
+    luaX_checksync(pthread_mutex_unlock(&G(L)->world.mutex));
+    if (busy || (!unlinked && !luaF_dropupvals(thread, 0))) {
+      luaX_endreserve(thread, reservation);
+      return SWEEP_RETRY;
     }
     if (!unlinked) retirethreadlinks(L, thread);
     else if (thread->reclaim_pages) L->reclaim_pages = 1;
