@@ -1029,7 +1029,7 @@ l_sinline void luaW_unlinkparticipant (lua_State *L) {
   }
 }
 
-/* The sweeper holds world.mutex on a dead, idle inline stack. Pending
+/* The sweeper holds world.mutex on a dead, idle stack. Pending
 ** enrollment, cursor handoff and any unsettled allocation state still
 ** require the full removal path. */
 l_sinline void luaW_unenrollidle (global_State *g, lua_State *thread) {

@@ -182,13 +182,16 @@ static int unencumbered (lua_State *thread) {
          __atomic_load_n(&thread->publish_previous, __ATOMIC_RELAXED) == NULL;
 }
 
+static int simplethreadlinks (lua_State *thread) {
+  return unencumbered(thread) &&
+         (thread->allocation == NULL || thread->allocation->used_pools == 0);
+}
+
 static int detachable (lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
   return luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
          thread->allocation == NULL && !busythread(thread) &&
-         unencumbered(thread) && luaE_inlinestack(thread, thread->stack.p) &&
-         thread->policy == NULL && thread->call_blocks == NULL &&
-         thread->strcache == NULL && luaC_taskrootbytes(thread) == 0 &&
+         unencumbered(thread) &&
          (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
          !gate->arguments[0] && !gate->arguments[1];
 }
@@ -196,24 +199,30 @@ static int detachable (lua_State *thread) {
 /* The world mutex excludes new participant and reclaimer borrows.
 ** A private allocation cache can still lend its owner's gate independently,
 ** so leave outstanding reservations to normal retirement. */
-static int detachhost (lua_State *L, lua_State *thread) {
+static int detachidle (lua_State *L, lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
   LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE);
-  lua_assert(thread->inline_stack);
   if ((word & ~LUA_GATE_DORMANT) ||
       __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE)) return 0;
-  /* Only trywithdraw can put an inline host stack into dormancy.
-  ** It checked the storage and withdrew the directory entry before
-  ** releasing the gate. Reentry must clear dormancy to enroll again. */
-  if (word == LUA_GATE_DORMANT) {
-    lua_assert(thread->participation.previous == NULL &&
-               !thread->reclaim_pages && detachable(thread));
-    return 1;
-  }
   if (!detachable(thread)) return 0;
-  luaW_unenrollidle(G(L), thread);
+  /* Inline bodies in this list can return directly to their page.
+  ** Bodies with auxiliary host storage retain ordinary retirement. */
+  if (thread->inline_stack &&
+      (!luaE_inlinestack(thread, thread->stack.p) || thread->policy != NULL ||
+       thread->call_blocks != NULL ||
+       thread->strcache != NULL || luaC_taskrootbytes(thread) != 0))
+    return 0;
+  if (word == LUA_GATE_DORMANT) {
+    lua_assert(thread->participation.previous == NULL);
+  }
+  else luaW_unenrollidle(G(L), thread);
   if (thread->reclaim_pages) L->reclaim_pages = 1;
   return 1;
+}
+
+void luaC_retiredetached (lua_State *L, lua_State *thread) {
+  lua_assert(!thread->inline_stack && thread->participation.previous == NULL);
+  retirestorage(L, obj2gco(thread));
 }
 
 /* With no outstanding sweep claims, no upvalue worker can be between
@@ -241,17 +250,19 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
     /* Thread marks always live in the header, never in a page bitmap. */
     lua_assert(o->tt != LUA_VTHREAD ||
                __atomic_load_n(&o->marked, __ATOMIC_RELAXED) != LUA_TASK_PAGE_MARK);
-    if (detach && o->tt == LUA_VTHREAD && gco2th(o)->inline_stack &&
+    /* Ordinary stacks retire in the thread phase, after object work has
+    ** settled. Inline stacks can return directly to the host page pool. */
+    if (detach && o->tt == LUA_VTHREAD && (threads || gco2th(o)->inline_stack) &&
         (threads || luaC_unmarked(state, __atomic_load_n(&o->marked,
                                                           __ATOMIC_RELAXED))) &&
-        detachhost(L, gco2th(o))) {
+        detachidle(L, gco2th(o))) {
       lua_assert(isdead(G(L), o));
       if (*detached != o) *detached = o;
       detached = link;
       /* An inline stack is much larger than an ordinary sweep record.
       ** Limit the batch to one page's worth of stacks, preserving
       ** any smaller budget from the caller. */
-      if (count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
+      if (gco2th(o)->inline_stack && count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
         count = LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread);
     }
     else {
@@ -306,8 +317,7 @@ int luaC_tryretire (lua_State *L, GCObject *o) {
       /* Most scheduled threads allocated through a slot. If they have
       ** nothing to release or transfer, remove the participation record
       ** under the same lock that establishes the absence of borrowers. */
-      if (!busy && unencumbered(thread) &&
-          (thread->allocation == NULL || thread->allocation->used_pools == 0)) {
+      if (!busy && simplethreadlinks(thread)) {
         luaW_unenroll(thread);
         unlinked = 1;
       }

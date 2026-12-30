@@ -1576,7 +1576,10 @@ batch is outstanding, it can unlink unreachable idle inline host stacks
 with no open upvalues in the same pass. No other worker can be partway
 through unlinking a capture from its owner. Remaining unreachable stacks
 wait until the upvalue batches finish, then undergo the same eligibility
-checks.
+checks. In that thread phase, the same batch claim can also unlink an
+idle ordinary coroutine with no open cells, borrowers or private
+allocation cache. The worker queues its detached state and separate
+stack for normal reclamation outside the world mutex.
 
 The worker walks the allocation list once, preserving order in both
 the detached and remaining lists. It reuses links within each run and
@@ -1593,7 +1596,7 @@ withdrawn allocation debt. Otherwise the normal removal path finishes
 pending enrollment, returns cached storage, settles debt and advances
 any affected cursors before releasing the mutex.
 
-Workers return detached blocks outside the mutex. Inline host stacks
+Workers return detached inline blocks outside the mutex. Inline host stacks
 use the object list, so their block headers already contain untagged
 page addresses. A worker only relinks the blocks on return. The collector holds
 back the detached stacks from the final allocation batch until the

@@ -3196,16 +3196,23 @@ l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
   linkreturn(returned, block, bytes);
 }
 
-/* An inline host stack is only constructed in builds without user state
-** hooks. Detached stacks own no auxiliary storage. Return adjacent blocks
-** from each page together, as for the other pooled sweep records. */
-static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
+/* Ordinary detached stacks use the reclamation queue. Inline stacks own
+** no auxiliary storage or user state hooks. Return their adjacent blocks
+** together, as for other pooled sweep records. */
+static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
   GCObject *ready = work->detached;
   LuaSweepReturns returned = {0};
   LuaAllocPage *page = NULL;
   unsigned count = 0;
   while (ready != NULL) {
     lua_State *thread = gco2th(ready);
+    GCObject *next = luaC_allocnext(ready);
+    count++;
+    if (!thread->inline_stack) {
+      luaC_retiredetached(L, thread);
+      ready = next;
+      continue;
+    }
     LX *body = cast(LX *, cast_charp(thread) - offsetof(LX, l));
     LuaAllocBlock *block = cast(LuaAllocBlock *, body) - 1;
     /* Host stacks stay on the object list until detachment. Their
@@ -3213,8 +3220,7 @@ static void sweephostthreads (lua_State *L, LuaSweepWork *work) {
     LuaAllocPage *owner = cast(LuaAllocPage *, luaMP_header(block));
     lua_assert(owner == luaMP_page(block));
     lua_assert(thread->inline_stack && luaC_alloclink(ready) == &block->block.link.object);
-    ready = block->block.link.object;
-    count++;
+    ready = next;
     lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
     lua_assert(owner != NULL && owner->pool == LUA_ALLOC_HOST_THREAD_POOL);
     luaX_checkidlegate(&thread->stack_gate);
@@ -3486,7 +3492,7 @@ luaAT_entry(, void, luaC_scansweep,
     }
     return;
   }
-  if (work->detached != NULL) sweephostthreads(L, work);
+  if (work->detached != NULL) sweepdetachedthreads(L, work);
   work->live = work->next;
   work->tail = &work->live;
   while ((object = *work->tail) != NULL) {
