@@ -26,7 +26,15 @@
    while ((next = ci->next) != NULL) {  /* two extra elements? */
      CallInfo *next2 = next->next;  /* next's next */
      ci->next = next2;  /* remove next from the list */
-@@ -160,16 +163,29 @@
+@@ -142,6 +145,7 @@
+
+
+ LUAI_FUNC void luaE_incCstack (lua_State *L) {
++  serialcheckcstack(L);
+   L->nCcalls++;
+   if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
+     luaE_checkcstack(L);
+@@ -160,16 +164,29 @@
  }
 
 
@@ -61,7 +69,7 @@
    L1->top.p = L1->stack.p + 1;  /* +1 for 'function' entry */
  }
 
-@@ -181,7 +197,8 @@
+@@ -181,7 +198,8 @@
    freeCI(L);
    lua_assert(L->nci == 0);
    /* free stack */
@@ -71,7 +79,7 @@
  }
 
 
-@@ -212,7 +229,7 @@
+@@ -212,7 +230,7 @@
  static void f_luaopen (lua_State *L, void *ud) {
    global_State *g = G(L);
    UNUSED(ud);
@@ -80,7 +88,7 @@
    init_registry(L, g);
    luaS_init(L);
    luaT_init(L);
-@@ -249,9 +266,12 @@
+@@ -249,9 +267,12 @@
 
 
  lu_mem luaE_threadsize (lua_State *L) {
@@ -96,7 +104,7 @@
      sz += cast_uint(stacksize(L) + EXTRA_STACK) * sizeof(StackValue);
    return sz;
  }
-@@ -270,8 +290,10 @@
+@@ -270,8 +291,10 @@
    }
    luaM_freearray(L, G(L)->strt.hash, cast_sizet(G(L)->strt.size));
    freestack(L);
@@ -109,7 +117,7 @@
  }
 
 
-@@ -282,7 +304,7 @@
+@@ -282,7 +305,7 @@
    lua_lock(L);
    luaC_checkGC(L);
    /* create new thread */
@@ -118,7 +126,7 @@
    L1 = gco2th(o);
    /* anchor it on L stack */
    setthvalue2s(L, L->top.p, L1);
-@@ -296,14 +318,14 @@
+@@ -296,14 +319,14 @@
    memcpy(lua_getextraspace(L1), lua_getextraspace(mainthread(g)),
           LUA_EXTRASPACE);
    luai_userstatethread(L, L1);
@@ -135,7 +143,7 @@
    luaF_closeupval(L1, L1->stack.p);  /* close all upvalues */
    lua_assert(L1->openupval == NULL);
    luai_userstatefree(L, L1);
-@@ -342,7 +364,7 @@
+@@ -342,7 +365,7 @@
    int i;
    lua_State *L;
    global_State *g = cast(global_State*,
@@ -144,7 +152,7 @@
    if (g == NULL) return NULL;
    L = &g->mainth.l;
    L->tt = LUA_VTHREAD;
-@@ -373,7 +395,12 @@
+@@ -373,7 +396,12 @@
    g->gray = g->grayagain = NULL;
    g->weak = g->ephemeron = g->allweak = NULL;
    g->twups = NULL;
@@ -160,7 +168,27 @@
    setivalue(&g->nilvalue, 0);  /* to signal that state is not yet built */
 --- a/ldo.c
 +++ b/ldo.c
-@@ -26,6 +26,8 @@
+@@ -7,12 +7,19 @@
+ #define ldo_c
+ #define LUA_CORE
+
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE 1
++#endif
++
+ #include "lprefix.h"
+
+
++#include <pthread.h>
+ #include <setjmp.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+
+ #include "lua.h"
+
+@@ -26,6 +33,8 @@
  #include "lopcodes.h"
  #include "lparser.h"
  #include "lstate.h"
@@ -169,7 +197,134 @@
  #include "lstring.h"
  #include "ltable.h"
  #include "ltm.h"
-@@ -333,11 +335,28 @@
+@@ -58,8 +67,18 @@
+ */
+
+ /* chained list of long jump buffers */
++typedef struct SerialNativeStack {
++  uintptr_t limit;
++  uintptr_t high;
++  int overflow;
++} SerialNativeStack;
++
++static __thread SerialNativeStack native_stack;
++
++
+ typedef struct lua_longjmp {
+   struct lua_longjmp *previous;
++  SerialNativeStack *native;
+   jmp_buf b;
+   volatile TStatus status;  /* error code */
+ } lua_longjmp;
+@@ -157,16 +176,106 @@
+ }
+
+
+-TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
++/* Lua execution on a pthread shares one physical stack across all Lua
++** states. Workers use at most 128 KiB, with 32 KiB for protected recovery. */
++static int discoverstack (SerialNativeStack *stack, uintptr_t position) {
++  pthread_attr_t attributes;
++  if (pthread_getattr_np(pthread_self(), &attributes) != 0)
++    return 0;
++  void *base = NULL;
++  size_t size = 0;
++  int status = pthread_attr_getstack(&attributes, &base, &size);
++  pthread_attr_destroy(&attributes);
++  uintptr_t low = cast(uintptr_t, base);
++  if (status != 0 || size <= 32 * 1024 || low > UINTPTR_MAX - size ||
++      position < low || position >= low + size)
++    return 0;
++  stack->high = low + size;
++  if (size > 128 * 1024 && syscall(SYS_gettid) != getpid())
++    low = stack->high - 128 * 1024;
++  stack->limit = low + 32 * 1024;
++  return 1;
++}
++
++
++static __attribute__((noinline)) void checkstackslow (
++    lua_State *L, SerialNativeStack *stack, uintptr_t position) {
++  if (stack->limit == 0 || position >= stack->high) {
++    if (!discoverstack(stack, position)) {
++      if (!completestate(G(L)))
++        luaD_throw(L, LUA_ERRMEM);
++      luaD_checkstack(L, LUA_MINSTACK);
++      TString *message = luaS_newliteral(L, "native stack bounds unavailable");
++      setsvalue2s(L, L->top.p++, message);
++      luaD_throw(L, LUA_ERRRUN);
++    }
++    if (position > stack->limit)
++      return;
++  }
++  if (!completestate(G(L)))
++    luaD_throw(L, LUA_ERRMEM);
++  if (position <= stack->limit - (stack->overflow ? 16384 : 24576))
++    luaD_errerr(L);
++  if (!stack->overflow) {
++    stack->overflow = 1;
++    luaD_checkstack(L, LUA_MINSTACK);
++    luaG_runerror(L, "C stack overflow");
++  }
++}
++
++
++l_sinline void checkserialstack (lua_State *L) {
++  const lua_longjmp *boundary = L->errorJmp;
++  SerialNativeStack *stack = boundary != NULL ? boundary->native : &native_stack;
++  uintptr_t position;
++  __asm__ volatile ("mov %%rsp, %0" : "=r" (position));
++  if (l_unlikely(position <= stack->limit || position >= stack->high))
++    checkstackslow(L, stack, position);
++}
++
++
++void serialcheckcstack (lua_State *L) {
++  checkserialstack(L);
++}
++
++
++static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
++                             SerialNativeStack *stack) {
+   l_uint32 oldnCcalls = L->nCcalls;
+   lua_longjmp lj;
+   lj.status = LUA_OK;
+   lj.previous = L->errorJmp;  /* chain new error handler */
++  if (lj.previous != NULL)
++    stack = lj.previous->native;
++  else if (stack == NULL)
++    stack = &native_stack;
++  lj.native = stack;
++  int overflow = lj.native->overflow;
+   L->errorJmp = &lj;
+   LUAI_TRY(L, &lj, f, ud);  /* call 'f' catching errors */
+   L->errorJmp = lj.previous;  /* restore old error handler */
+   L->nCcalls = oldnCcalls;
++  stack->overflow = overflow;
+   return lj.status;
++}
++
++
++TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
++  return runprotected(L, f, ud, NULL);
++}
++
++
++/* The resumer can pass its native stack record through a coroutine
++** switch. Verify that execution is still on the same stack. */
++l_sinline SerialNativeStack *resumestack (lua_State *from) {
++  if (from != NULL && from->errorJmp != NULL) {
++    SerialNativeStack *stack = from->errorJmp->native;
++    uintptr_t position;
++    __asm__ volatile ("mov %%rsp, %0" : "=r" (position));
++    if (position > stack->limit && position < stack->high)
++      return stack;
++  }
++  return NULL;
+ }
+
+ /* }====================================================== */
+@@ -333,11 +442,28 @@
    StkId newstack;
    StkId oldstack = L->stack.p;
    lu_byte oldgcstop = G(L)->gcstopem;
@@ -200,7 +355,7 @@
    G(L)->gcstopem = oldgcstop;  /* restore emergency collection */
    if (l_unlikely(newstack == NULL)) {  /* reallocation failed? */
      correctstack(L, oldstack);  /* change offsets back to pointers */
-@@ -423,6 +442,8 @@
+@@ -423,6 +549,8 @@
       size is larger than maximum "reasonable" size, shrink it */
    if (inuse <= MAXSTACK && stacksize(L) > max) {
      int nsize = (inuse > MAXSTACK / 2) ? MAXSTACK : inuse * 2;
@@ -209,7 +364,7 @@
      luaD_reallocstack(L, nsize, 0);  /* ok if that fails */
    }
    else  /* don't change stack */
-@@ -657,8 +678,47 @@
+@@ -657,8 +785,47 @@
    n = (*f)(L);  /* do the actual call */
    lua_lock(L);
    api_checknelems(L, n);
@@ -258,7 +413,7 @@
  }
 
 
-@@ -678,7 +738,10 @@
+@@ -678,7 +845,10 @@
      case LUA_VLCF:  /* light C function */
        return precallC(L, func, status, fvalue(s2v(func)));
      case LUA_VLCL: {  /* Lua function */
@@ -270,7 +425,7 @@
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
        int i;
-@@ -722,13 +785,21 @@
+@@ -722,13 +892,21 @@
      case LUA_VCCL:  /* C closure */
        precallC(L, func, status, clCvalue(s2v(func))->f);
        return NULL;
@@ -295,13 +450,24 @@
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */
        checkstackp(L, fsize, func);
-@@ -775,7 +846,15 @@
- ** External interface for 'ccall'
+@@ -758,6 +936,7 @@
+ */
+ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
+   CallInfo *ci;
++  checkserialstack(L);
+   L->nCcalls += inc;
+   if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
+     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
+@@ -776,6 +955,19 @@
  */
  void luaD_call (lua_State *L, StkId func, int nResults) {
--  ccall(L, func, nResults, 1);
-+  /* Generic for iterators frequently enter an ordinary C closure. Keep
-+  ** the same call depth while entering its native frame directly. */
+   ccall(L, func, nResults, 1);
++}
++
++
++void serialitercall (lua_State *L, StkId func, int nResults) {
++  /* The active Lua interpreter has already checked its native stack.
++  ** A C iterator enters directly, just as a C function in OP_CALL. */
 +  if (ttisCclosure(s2v(func)) &&
 +      l_likely(getCcalls(L) < LUAI_MAXCCALLS - 1)) {
 +    L->nCcalls++;
@@ -312,10 +478,19 @@
  }
 
 
-@@ -932,6 +1011,16 @@
+@@ -923,6 +1115,7 @@
+     ccall(L, firstArg - 1, LUA_MULTRET, 0);  /* just call its body */
+   else {  /* resuming from previous yield */
+     lua_assert(L->status == LUA_YIELD);
++    checkserialstack(L);
+     L->status = LUA_OK;  /* mark that it is running (again) */
+     if (isLua(ci)) {  /* yielded inside a hook? */
+       /* undo increment made by 'luaG_traceexec': instruction was not
+@@ -931,6 +1124,16 @@
+       ci->u.l.savedpc--;
        L->top.p = firstArg;  /* discard arguments */
        luaV_execute(L, ci);  /* just continue running Lua code */
-     }
++    }
 +    else if (L->hookmask == 0 && ci->u.c.k == NULL &&
 +             !(ci->callstatus & CIST_TBC) && isLuacode(ci->previous) &&
 +             GET_OPCODE(ci->previous->u.l.savedpc[-1]) == OP_CALL) {
@@ -325,21 +500,28 @@
 +      moveresults(L, ci->func.p, n, ci->callstatus & CIST_NRESULTS);
 +      L->ci = caller;
 +      luaV_execute(L, caller);
-+    }
+     }
      else {  /* 'common' yield */
        if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
-         lua_unlock(L);
-@@ -983,7 +1072,9 @@
+@@ -983,7 +1186,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
 -  status = luaD_rawrunprotected(L, resume, &nargs);
 +  if (L->status == LUA_OK && serialtrycall(L, L->top.p - nargs - 1, nargs, LUA_MULTRET))
 +    status = LUA_OK;
-+  else status = luaD_rawrunprotected(L, resume, &nargs);
++  else status = runprotected(L, resume, &nargs, resumestack(from));
     /* continue running after recoverable errors */
    status = precover(L, status);
    if (l_likely(!errorstatus(status)))
+@@ -1132,6 +1337,7 @@
+   const char *mode = p->mode ? p->mode : "bt";
+   int c;
+   Table *anchor;
++  checkserialstack(L);
+   ptrdiff_t otop = savestack(L, L->top.p);  /* original top */
+   luaD_checkstack(L, 2);
+   anchor = luaH_new(L);  /* create the anchor table */
 --- a/lapi.c
 +++ b/lapi.c
 @@ -15,6 +15,7 @@
@@ -806,6 +988,15 @@
          vmbreak;
        }
        vmcase(OP_TFORPREP) {
+@@ -1891,7 +1924,7 @@
+         setobjs2s(L, ra + 4, ra + 1);  /* copy state */
+         setobjs2s(L, ra + 3, ra);  /* copy function */
+         L->top.p = ra + 3 + 3;
+-        ProtectNT(luaD_call(L, ra + 3, GETARG_C(i)));  /* do the call */
++        ProtectNT(serialitercall(L, ra + 3, GETARG_C(i)));  /* do the call */
+         updatestack(ci);  /* stack may have changed */
+         i = *(pc++);  /* go to next instruction */
+         lua_assert(GET_OPCODE(i) == OP_TFORLOOP && ra == RA(i));
 --- a/ltable.c
 +++ b/ltable.c
 @@ -37,6 +37,7 @@

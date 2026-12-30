@@ -34,6 +34,7 @@ LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length,
 LUAI_FUNC SerialNative serialcompileloop(lua_State *L, const Proto *p,
                                          unsigned short *body);
 LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
+LUAI_FUNC void serialitercall(lua_State *L, StkId func, int nresults);
 LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                const Instruction *pc, StkId func, unsigned args,
                                unsigned results);

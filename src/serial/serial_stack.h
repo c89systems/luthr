@@ -22,6 +22,8 @@ typedef struct SerialGlobal {
 #endif
 } SerialGlobal;
 
+LUAI_FUNC void serialcheckcstack(lua_State *L);
+
 /* String objects use the original allocator, including during collection. */
 l_sinline void serialheap_freestring(lua_State *L, TString *str, size_t size) {
   global_State *g = G(L);

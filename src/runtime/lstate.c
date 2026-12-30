@@ -19,13 +19,15 @@
 #include <stddef.h>
 #include <string.h>
 #include <pthread.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #if defined(__linux__) && !defined(__GLIBC__)
 #include <inttypes.h>
 #include <stdio.h>
 #include <sys/auxv.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 #include "lua.h"
@@ -294,9 +296,13 @@ uintptr_t luaE_initnativestack (void) {
 #else
 #error Unsupported Luthr Lua native stack platform
 #endif
-  if (low <= UINTPTR_MAX - size) {
-    if (size > 32768)
-      return low + 32768;
+  if (low <= UINTPTR_MAX - size && size > 32768) {
+#if defined(__linux__) && defined(__GLIBC__)
+    /* Check against the same budget as a default musl worker. */
+    if (size > 128 * 1024 && syscall(SYS_gettid) != getpid())
+      low += size - 128 * 1024;
+#endif
+    return low + 32768;
   }
   return UINTPTR_MAX;  /* retry failed discovery on the next outer entry */
 }

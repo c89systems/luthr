@@ -52,7 +52,9 @@ add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
   serial_intloop.c serial_heap.c serial_hostheap.c)
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(luthr_serial_objects PRIVATE ${luthr_tls_option})
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
+  "$<$<CONFIG:Debug>:LUA_USE_APICHECK>"
   SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES}
   SERIAL_ARENA_KIB=${LUTHR_SERIAL_ARENA_KIB}
   SERIAL_HOST_HEAP_KIB=${LUTHR_SERIAL_HOST_HEAP_KIB}
@@ -87,6 +89,13 @@ target_include_directories(serial_allocator_test PRIVATE "${reference_dir}")
 target_link_libraries(serial_allocator_test PRIVATE luthr_serial)
 luthr_local_runtime(serial_allocator_test)
 
+add_executable(serial_native_stack_test EXCLUDE_FROM_ALL native_stack_test.c)
+set_target_properties(serial_native_stack_test PROPERTIES C_STANDARD 99)
+target_compile_options(serial_native_stack_test PRIVATE -Wall -Wextra -Werror)
+target_include_directories(serial_native_stack_test PRIVATE "${reference_dir}")
+target_link_libraries(serial_native_stack_test PRIVATE luthr_serial Threads::Threads)
+luthr_local_runtime(serial_native_stack_test)
+
 add_custom_target(benchmark_serial_machine
   COMMAND "${CMAKE_COMMAND}" -E env EMBED_SUITE=serial "${Python3_EXECUTABLE}" -I -B
     "${PROJECT_SOURCE_DIR}/tests/e2e/embed.py" "$<TARGET_FILE_DIR:embed_upstream>"
@@ -99,12 +108,13 @@ add_custom_target(benchmark_serial_machine
 
 add_custom_target(check_serial_machine
   COMMAND "$<TARGET_FILE:serial_allocator_test>"
+  COMMAND "$<TARGET_FILE:serial_native_stack_test>"
   COMMAND "$<TARGET_FILE:luthr_serial_cli>" -E "${CMAKE_CURRENT_SOURCE_DIR}/execution_test.lua"
   COMMAND "${CMAKE_COMMAND}"
     "-Druntime=$<TARGET_FILE:luthr_serial_cli>" "-Darchive=${suite_archive}"
     "-Dmodule_dir=${suite_modules}" "-Dtarget=${LUTHR_TARGET}"
     "-Dwork_dir=${CMAKE_CURRENT_BINARY_DIR}/official"
     -P "${PROJECT_SOURCE_DIR}/tests/e2e/OfficialLua.cmake"
-  DEPENDS serial_allocator_test luthr_serial_cli lua_suite_lib1 lua_suite_lib11 lua_suite_lib2
-          lua_suite_lib21 lua_suite_lib2-v2
+  DEPENDS serial_allocator_test serial_native_stack_test luthr_serial_cli
+          lua_suite_lib1 lua_suite_lib11 lua_suite_lib2 lua_suite_lib21 lua_suite_lib2-v2
   VERBATIM USES_TERMINAL)

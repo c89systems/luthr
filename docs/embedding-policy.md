@@ -341,8 +341,12 @@ the userdata finalizer runs. Overlapping owners multiply that peak, and
 the system allocator can retain freed pages for later use.
 
 Lua-owned recursion checks the current OS thread's stack bounds and reports
-exhaustion as a Lua error, including on default musl worker stacks. Native
-modules remain responsible for their own stack consumption and cleanup.
+exhaustion as a Lua error. On Linux with glibc, this check caps the native
+worker budget at 128 KiB, matching musl's default worker stack. The main
+thread uses its operating-system stack bounds. The budget follows the
+native thread across nested Lua states and coroutines and reserves 32 KiB
+for error recovery. Native modules remain responsible for their own stack
+consumption and cleanup.
 
 Module openers borrow a state and must preserve embedder-owned extra space.
 Keep module data in owned userdata or registry keys. Registered Lua source and
