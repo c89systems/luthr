@@ -75,7 +75,6 @@ static struct closure_builder {
 } *building_closure;
 
 static void pause_builder(struct closure_builder *builder) {
-  /* The existing header is reachable before allocation of its payload. */
   require(pthread_mutex_lock(&builder->mutex) == 0);
   builder->entered = 1;
   require(pthread_cond_broadcast(&builder->changed) == 0);
@@ -811,15 +810,13 @@ static void closure_construction(int thread_build) {
   require(pthread_mutex_unlock(&builder.mutex) == 0);
   if (thread_build) {
     begin(L);
-    lua_lock(builder.worker);
-    builder.child = thvalue(s2v(builder.worker->top.p - 1));
-    lua_unlock(builder.worker);
+    /* No Lua value names the child until its stack is initialized. */
+    require(lua_gettop(builder.worker) == 0);
   }
   lua_lock(L);
   luaC_tracebatch(L, 256);
   require(!luaW_stopped(&G(L)->world) &&
-          (thread_build ? isgray(obj2gco(builder.child))
-                        : isblack(G(L), builder.closure)) &&
+          (thread_build || isblack(G(L), builder.closure)) &&
           isblack(G(L), independent));
   /* Atomic closure pointers can be marked even while capture allocation is
    * paused. The later inserted cell must still be marked before termination. */
@@ -832,6 +829,7 @@ static void closure_construction(int thread_build) {
   building_closure = NULL;
   drain(L);
   if (thread_build) {
+    require(builder.child != NULL && lua_tothread(builder.worker, -1) == builder.child);
     require(isblack(G(L), builder.child));
     require(luaL_loadstring(builder.child, "return 42") == LUA_OK);
     require(lua_pcall(builder.child, 0, 1, 0) == LUA_OK);
