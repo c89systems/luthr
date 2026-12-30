@@ -310,6 +310,50 @@ static void check_integer_hooks(lua_State *L) {
   }
 }
 
+static void check_integer_leaves(lua_State *L) {
+  check(luaL_loadstring(L, "return function(a) return a+1 end, "
+                           "function(a,b) return a%b end, "
+                           "function(a) return (a*3)~5 end") == LUA_OK);
+  lua_call(L, 0, 3);
+
+  lua_pushvalue(L, 1);
+  lua_pushinteger(L, LUA_MAXINTEGER);
+  lua_call(L, 1, 2);
+  check(lua_isinteger(L, -2) && lua_tointeger(L, -2) == LUA_MININTEGER);
+  check(lua_isnil(L, -1));
+  lua_pop(L, 2);
+
+  lua_pushvalue(L, 1);
+  lua_pushnumber(L, 2.5);
+  lua_call(L, 1, 1);
+  check(lua_type(L, -1) == LUA_TNUMBER && lua_tonumber(L, -1) == 3.5);
+  lua_pop(L, 1);
+
+  lua_pushvalue(L, 2);
+  lua_pushinteger(L, -7);
+  lua_pushinteger(L, 5);
+  check(lua_pcall(L, 2, LUA_MULTRET, 0) == LUA_OK);
+  check(lua_gettop(L) == 4 && lua_tointeger(L, -1) == 3);
+  lua_pop(L, 1);
+
+  lua_pushvalue(L, 2);
+  lua_pushinteger(L, LUA_MININTEGER);
+  lua_pushinteger(L, 0);
+  check(lua_pcall(L, 2, 1, 0) == LUA_ERRRUN);
+  check(lua_type(L, -1) == LUA_TSTRING &&
+        strstr(lua_tostring(L, -1), "n%0") != NULL);
+  lua_pop(L, 1);
+
+  lua_State *co = lua_newthread(L);
+  lua_pushvalue(L, 3);
+  lua_xmove(L, co, 1);
+  lua_pushinteger(co, 7);
+  int results;
+  check(lua_resume(co, L, 1, &results) == LUA_OK && results == 1);
+  check(lua_isinteger(co, -1) && lua_tointeger(co, -1) == (21 ^ 5));
+  lua_settop(L, 0);
+}
+
 static void check_date_retry(void) {
   for (unsigned seed = 0; seed < 8; ++seed) {
     Accounting account = {0};
@@ -437,6 +481,7 @@ int main(void) {
   int body = luaL_ref(L, LUA_REGISTRYINDEX);
   for (int generation = 0; generation < 2; ++generation) {
     lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    check_integer_leaves(L);
     check_integer_hooks(L);
     lua_newtable(L);
     lua_pushliteral(L, "zero");

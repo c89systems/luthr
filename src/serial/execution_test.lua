@@ -528,6 +528,21 @@ local function check_protected_reads()
   assert(ok and value == 2)
   assert(not pcall(quotient, 5, 0))
 
+  local function add(value) return value + 1 end
+  ok, value = pcall(add, math.maxinteger)
+  assert(ok and value == math.mininteger)
+  local additions = 0
+  local operand = setmetatable({}, {__add = function(self, other)
+    assert(other == 1)
+    additions = additions + 1
+    return self
+  end})
+  for _ = 1, 2 do
+    ok, value = pcall(add, operand)
+    assert(ok and rawequal(value, operand))
+  end
+  assert(additions == 2)
+
   local object = {}
   local function identity(value) return value end
   ok, value = pcall(identity, object)

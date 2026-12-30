@@ -11,11 +11,27 @@
 #include "lvm.h"
 #include "serial_read.h"
 
+enum {
+  READ_NUMERIC = 1,
+  READ_NATIVE_ONLY = 2,
+  SCALAR_RESULT = SERIAL_REGISTERS + 1
+};
+
 static int initialized(unsigned regs, unsigned index) {
   return index < SERIAL_REGISTERS && (regs & (1u << index)) != 0;
 }
 
 static int arithmetic(OpCode op) { return (op >= OP_ADDI && op <= OP_SHR); }
+
+static int guardedbinary(OpCode op) {
+  return op == OP_ADDI || (op >= OP_ADDK && op <= OP_MODK) ||
+         (op >= OP_ADD && op <= OP_MOD);
+}
+
+static int portablebinary(OpCode op) {
+  return guardedbinary(op) || (op >= OP_BANDK && op <= OP_BXORK) ||
+         (op >= OP_BAND && op <= OP_BXOR);
+}
 
 static int numericoperands(const Proto *p, Instruction i, unsigned regs) {
   OpCode op = GET_OPCODE(i);
@@ -29,7 +45,7 @@ static int numericoperands(const Proto *p, Instruction i, unsigned regs) {
   return OP_MMBINI;
 }
 
-static int readlength(const Proto *p, lu_byte *steps, int *uses_numeric) {
+static int readlength(const Proto *p, lu_byte *steps, int *numeric) {
   if (isvararg(p) || p->maxstacksize > SERIAL_REGISTERS ||
       p->numparams > p->maxstacksize)
     return -1;
@@ -44,7 +60,9 @@ static int readlength(const Proto *p, lu_byte *steps, int *uses_numeric) {
     if (a >= p->maxstacksize)
       return -1;
     if (arithmetic(op)) {
-      *uses_numeric = 1;
+      *numeric |= READ_NUMERIC;
+      if (!portablebinary(op))
+        *numeric |= READ_NATIVE_ONLY;
       int companion = numericoperands(p, i, regs);
       if (companion == 0 || pc + 1 >= p->sizecode ||
           cast_int(GET_OPCODE(p->code[pc + 1])) != companion)
@@ -56,7 +74,7 @@ static int readlength(const Proto *p, lu_byte *steps, int *uses_numeric) {
     switch (op) {
     case OP_UNM:
     case OP_BNOT:
-      *uses_numeric = 1;
+      *numeric |= READ_NUMERIC;
       /* fall through */
     case OP_MOVE:
       if (!initialized(regs, b))
@@ -125,11 +143,6 @@ static void edge(unsigned *reachable, unsigned *inputs, int pc, unsigned regs) {
     *reachable |= bit;
     inputs[pc] = regs;
   }
-}
-
-static int guardedbinary(OpCode op) {
-  return op == OP_ADDI || (op >= OP_ADDK && op <= OP_MODK) ||
-         (op >= OP_ADD && op <= OP_MOD);
 }
 
 /* Mark the forward paths that can complete without a call, stack growth,
@@ -272,17 +285,30 @@ static unsigned effectspan(const Proto *p) {
   return written != 0 ? reachable : 0;
 }
 
+static int scalarresult(const Proto *p, int length) {
+  if (length != 2 && length != 3)
+    return 0;
+  Instruction last = p->code[length - 1];
+  if (GET_OPCODE(last) != OP_RETURN1 || GETARG_A(last) != GETARG_A(p->code[0]))
+    return 0;
+  OpCode op = GET_OPCODE(p->code[0]);
+  return length == 2 ? op == OP_UNM || op == OP_BNOT : portablebinary(op);
+}
+
 void serialreadprepare(lua_State *L, Proto *p) {
   SerialProto *proto = cast(SerialProto *, p);
   proto->hook_steps = 0;
-  int uses_numeric = 0;
-  int length = readlength(p, &proto->hook_steps, &uses_numeric);
-  proto->native = uses_numeric ? serialcompile(L, p, length, 0) : NULL;
+  int numeric = 0;
+  int length = readlength(p, &proto->hook_steps, &numeric);
+  int scalar = scalarresult(p, length);
+  proto->native =
+      length > 0 && numeric && !scalar ? serialcompile(L, p, length, 0) : NULL;
   proto->read_length =
-      cast(ls_byte, (!uses_numeric || proto->native != NULL) ? length : -1);
-  proto->result_register = length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1
-                               ? GETARG_A(p->code[0]) + 1
-                               : 0;
+      cast(ls_byte,
+           (numeric & READ_NATIVE_ONLY) && proto->native == NULL ? -1 : length);
+  proto->result_register = scalar ? SCALAR_RESULT : 0;
+  if (length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1)
+    proto->result_register = GETARG_A(p->code[0]) + 1;
   if (length < 0) {
     proto->guarded_reads = guardedspan(p);
     proto->arithmetic_body = serialarithmeticprepare(p, &proto->record_body);
@@ -296,7 +322,8 @@ void serialreadprepare(lua_State *L, Proto *p) {
       SerialCallback *callback = serialcallbackprepare(L, p);
       if (callback != NULL) {
         proto->callback = callback;
-        proto->callback_size = cast(unsigned short, serialcallbacksize(callback));
+        proto->callback_size =
+            cast(unsigned short, serialcallbacksize(callback));
         proto->read_length = SERIAL_WRITES_CAPTURES;
         return;
       }
@@ -305,35 +332,40 @@ void serialreadprepare(lua_State *L, Proto *p) {
   }
 }
 
-static int guardedarith(const Proto *p, Instruction ins, TValue *regs) {
+/* A failed guard leaves the operands intact for coercion, metamethods and
+ * ordinary VM error handling. Scratch results are local to the call. */
+l_sinline int integerresult(Instruction ins, const TValue *left,
+                            const TValue *right, TValue *result) {
   OpCode op = GET_OPCODE(ins);
-  const TValue *left = regs + GETARG_B(ins);
   if (!ttisinteger(left))
     return 0;
   lua_Integer a = ivalue(left), b, value;
   if (op == OP_ADDI) {
-    b = GETARG_sC(ins);
-    op = OP_ADD;
-  } else {
-    unsigned c = GETARG_C(ins);
-    const TValue *right = op >= OP_ADD ? regs + c : p->k + c;
-    if (!ttisinteger(right))
-      return 0;
-    b = ivalue(right);
-    if (op < OP_ADD)
-      op = cast(OpCode, OP_ADD + op - OP_ADDK);
+    setivalue(result, intop(+, a, GETARG_sC(ins)));
+    return 1;
   }
+  if (op == OP_UNM || op == OP_BNOT) {
+    setivalue(result, op == OP_UNM ? intop(-, 0, a) : intop(^, a, -1));
+    return 1;
+  }
+  if (!ttisinteger(right))
+    return 0;
+  b = ivalue(right);
   switch (op) {
   case OP_ADD:
+  case OP_ADDK:
     value = intop(+, a, b);
     break;
   case OP_SUB:
+  case OP_SUBK:
     value = intop(-, a, b);
     break;
   case OP_MUL:
+  case OP_MULK:
     value = intop(*, a, b);
     break;
   case OP_MOD:
+  case OP_MODK:
     if (b == 0)
       return 0;
     if (b > 0 && (b & (b - 1)) == 0)
@@ -343,11 +375,43 @@ static int guardedarith(const Proto *p, Instruction ins, TValue *regs) {
     if (value != 0 && (value ^ b) < 0)
       value += b;
     break;
+  case OP_BAND:
+  case OP_BANDK:
+    value = intop(&, a, b);
+    break;
+  case OP_BOR:
+  case OP_BORK:
+    value = intop(|, a, b);
+    break;
+  case OP_BXOR:
+  case OP_BXORK:
+    value = intop(^, a, b);
+    break;
   default:
     return 0;
   }
-  setivalue(regs + GETARG_A(ins), value);
+  setivalue(result, value);
   return 1;
+}
+
+static int guardedarith(const Proto *p, Instruction ins, TValue *regs) {
+  OpCode op = GET_OPCODE(ins);
+  unsigned c = GETARG_C(ins);
+  const TValue *right = op >= OP_ADD && op <= OP_SHR      ? regs + c
+                        : op >= OP_ADDK && op <= OP_BXORK ? p->k + c
+                                                          : NULL;
+  return integerresult(ins, regs + GETARG_B(ins), right, regs + GETARG_A(ins));
+}
+
+static __attribute__((noinline)) int scalarread(const Proto *p, StkId args,
+                                                TValue *result) {
+  Instruction ins = p->code[0];
+  OpCode op = GET_OPCODE(ins);
+  unsigned c = GETARG_C(ins);
+  const TValue *right = op >= OP_ADD && op <= OP_SHR      ? s2v(args + c)
+                        : op >= OP_ADDK && op <= OP_BXORK ? p->k + c
+                                                          : NULL;
+  return integerresult(ins, s2v(args + GETARG_B(ins)), right, result);
 }
 
 static int guardedread(const SerialProto *proto, StkId args, TValue *result) {
@@ -419,7 +483,11 @@ int serialprotected(lua_State *L, StkId callee, StkId dest, int wanted) {
   int count;
   if (proto->guarded_reads != 0)
     count = guardedread(proto, callee + 1, &result);
-  else if (proto->result_register != 0) {
+  else if (proto->result_register == SCALAR_RESULT) {
+    if (!scalarread(&proto->base, callee + 1, &result))
+      return -1;
+    count = 1;
+  } else if (proto->result_register != 0) {
     result = *s2v(callee + proto->result_register);
     count = 1;
   } else
@@ -524,7 +592,10 @@ static int evalreads(LClosure *closure, StkId args, int length, TValue *regs,
       *first = a;
       return cast_int(b) - 1;
     default:
-      return -1;
+      if (!guardedarith(p, i, regs))
+        return -1;
+      pc += arithmetic(op); /* successful binary operations skip MMBIN* */
+      break;
     }
   }
   return -1;
@@ -543,6 +614,11 @@ static int commitresults(lua_State *L, StkId func, int mask, int steps,
     CallInfo *ci = L->ci;
     L->oldpc = isLua(ci) ? pcRel(ci->u.l.savedpc, ci_func(ci)->p) : 0;
   }
+  if (wanted == 1 && count == 1) {
+    setobj2s(L, func, values);
+    L->top.p = func + 1;
+    return 1;
+  }
   int i = 0;
   for (; i < count && i < wanted; ++i)
     setobj2s(L, func + i, values + i);
@@ -550,6 +626,16 @@ static int commitresults(lua_State *L, StkId func, int mask, int steps,
     setnilvalue2s(func + i);
   L->top.p = func + wanted;
   return 1;
+}
+
+static __attribute__((noinline)) int
+readspan(lua_State *L, LClosure *closure, StkId func, int mask, int wanted) {
+  const SerialProto *proto = cast(const SerialProto *, closure->p);
+  TValue regs[SERIAL_REGISTERS];
+  unsigned first;
+  int count = evalreads(closure, func + 1, proto->read_length, regs, &first);
+  return count >= 0 && commitresults(L, func, mask, proto->hook_steps, wanted,
+                                     count, regs + first);
 }
 
 int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
@@ -563,9 +649,18 @@ int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
   SerialProto *proto = cast(SerialProto *, closure->p);
   if (nargs != proto->base.numparams)
     return 0;
-  int length = proto->read_length;
   if (mask != 0 && L->hookcount <= proto->hook_steps)
     return 0;
+  if (proto->result_register == SCALAR_RESULT) {
+    TValue value;
+    Instruction ins = proto->base.code[0];
+    if (GET_OPCODE(ins) == OP_ADDI) {
+      if (!integerresult(ins, s2v(func + 1 + GETARG_B(ins)), NULL, &value))
+        return 0;
+    } else if (!scalarread(&proto->base, func + 1, &value))
+      return 0;
+    return commitresults(L, func, mask, proto->hook_steps, wanted, 1, &value);
+  }
   if (proto->native != NULL) {
     TValue value;
     return proto->native(func + 1, &value) &&
@@ -574,11 +669,7 @@ int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
   if (proto->result_register != 0)
     return commitresults(L, func, mask, proto->hook_steps, wanted, 1,
                          s2v(func + proto->result_register));
-  TValue regs[SERIAL_REGISTERS];
-  unsigned first;
-  int count = evalreads(closure, func + 1, length, regs, &first);
-  return count >= 0 && commitresults(L, func, mask, proto->hook_steps, wanted,
-                                     count, regs + first);
+  return readspan(L, closure, func, mask, wanted);
 }
 
 int serialwrite(lua_State *L, LClosure *closure, StkId func, int nargs,

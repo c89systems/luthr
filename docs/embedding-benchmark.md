@@ -29,6 +29,13 @@ sources and a serial runtime overlay. It classifies eligible straight-line
 functions at load time. The ordinary interpreter handles hooks, metamethods,
 and calls whose arguments require the general path.
 
+A verified single-operation integer function can return directly through
+the Lua call ABI, including when a host supplies the allocator. Larger
+straight-line functions can evaluate supported integer operations and table
+reads in call-local registers when executable pages are unavailable. Each
+call reads the live arguments. Noninteger operands, metamethods and Lua
+errors use the VM. These paths allocate no executable pages.
+
 For states using `luaL_alloc`, the standalone compiler lowers eligible
 integer expressions and short callbacks directly to x86-64 instructions,
 following the guarded execution used by the
@@ -39,9 +46,10 @@ aliased captures use the interpreter for these callbacks. The compiled
 function owns one read-execute page until collection.
 `LUTHR_SERIAL_NATIVE_PAGES` sets the per-state limit at configure time. It
 defaults to 32 pages, accepts up to 256, and accepts zero to disable
-machine-code generation. A prototype uses the interpreter when it loads
-with a custom allocator, after the state reaches its limit, or when
-executable mappings are unavailable.
+machine-code generation. When a host supplies an allocator, the state
+reaches its limit, or executable mappings are unavailable, a prototype
+uses the portable execution paths where eligible and the interpreter for
+the remaining cases.
 
 The standalone compiler can also lower an integer `for` loop with a
 straight-line body, including fixed-argument calls. The loop shares the
@@ -138,6 +146,10 @@ The standalone C API reads argument types and values directly from the
 current frame. Named userdata checks and metatable assignment use the
 live registry entry. Registry misses still resolve through Lua's normal
 lookup, including any `__index` metamethod.
+For synchronous protected calls to C functions without a message handler,
+the jump boundary enters the C frame directly. Errors use the same stack
+recovery as other protected calls. This preserves the thread-local native
+stack budget through nested C and Lua calls.
 
 The package loader uses the live module-name string as the table key
 when it matches the C API name. Each `require` reads the current registry
