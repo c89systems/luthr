@@ -366,23 +366,16 @@ static void resetCI (lua_State *L) {
 }
 
 
-l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
-                            StkId embedded) {
-  int i;
-  int size;
-  /* initialize stack array */
-  if (embedded != NULL) {
-    size = HOST_STACK_SIZE;
-    L1->stack.p = embedded;
-  }
-  else {
-    size = entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
-                                          : luaD_initialstack(L, entries);
-    L1->stack.p = cast(StkId, luaM_allocstack(L,
-      (size + EXTRA_STACK) * sizeof(StackValue), 1));
-    if (l_unlikely(L1->stack.p == NULL)) luaM_error(L);
-    for (i = 0; i < size + EXTRA_STACK; i++)
-      setnilvalue2s(L1->stack.p + i);
+l_sinline int initialstacksize (lua_State *L, int entries) {
+  return entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
+                                        : luaD_initialstack(L, entries);
+}
+
+l_sinline void installstack (lua_State *L1, StkId stack, int size,
+                              int entries, int embedded) {
+  L1->stack.p = stack;
+  if (!embedded) {
+    for (int i = 0; i < size + EXTRA_STACK; i++) setnilvalue2s(stack + i);
     if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
   }
   L1->tbclist.p = L1->stack.p;
@@ -391,6 +384,14 @@ l_sinline void stack_init (lua_State *L1, lua_State *L, int entries,
   resetCI(L1);
   L1->top.p = L1->stack.p + 1;  /* +1 for 'function' entry */
   if (entries > LUA_MINSTACK) L1->ci->top.p = L1->top.p + entries;
+}
+
+l_sinline void stack_init (lua_State *L1, lua_State *L, int entries) {
+  int size = initialstacksize(L, entries);
+  StkId stack = cast(StkId, luaM_allocstack(L,
+                           (size + EXTRA_STACK) * sizeof(StackValue), 1));
+  if (l_unlikely(stack == NULL)) luaM_error(L);
+  installstack(L1, stack, size, entries, 0);
 }
 
 
@@ -439,7 +440,7 @@ static void init_registry (lua_State *L, global_State *g) {
 static void f_luaopen (lua_State *L, void *ud) {
   global_State *g = G(L);
   UNUSED(ud);
-  stack_init(L, L, 0, NULL);  /* init stack */
+  stack_init(L, L, 0);  /* init stack */
   init_registry(L, g);
   luaS_init(L);
   luaX_init(L);
@@ -575,11 +576,6 @@ static void close_state (lua_State *L, int owns_gate) {
 }
 
 
-typedef struct NewThread {
-  lua_State *thread;
-  int entries;
-} NewThread;
-
 static void copyentries (lua_State *L, lua_State *thread, int entries) {
   for (int i = 1; i <= entries; i++) {
     StkId source = L->ci->func.p + i;
@@ -618,24 +614,18 @@ void luaE_reborrowhostcache (lua_State *L) {
     lendhostcache(L);
 }
 
-/* Keep the protected builder and the single-allocation path on the same
-** initialization rules. Only the latter already owns an unpublished stack. */
-l_sinline void initthread (lua_State *L, lua_State *thread, int entries,
-                            StkId embedded) {
-  int inlined = embedded != NULL;
-  lua_assert(inlined == thread->inline_stack);
-  lua_assert(!inlined || (entries == 0 && !thread->participation.collector));
-  if (!inlined && entries == 0) luaW_register(thread);
-  if (!inlined && thread->participation.collector)
+/* Inherit creation settings before invoking any configured thread hook. */
+l_sinline void inheritthread (lua_State *L, lua_State *thread, int unpublished) {
+  if (thread->participation.collector)
     lua_sethook(thread, NULL, 0, 0);
   else {
     lua_Hook hook = gethook(L);
     const LuthrCliInterrupt *interrupt = G(L)->cli_interrupt;
-    if (!inlined || L->policy != NULL) luaCP_bind(thread, L->policy);
+    if (L->policy != NULL) luaCP_bind(thread, L->policy);
     /* Only the interpreter thread should consume its private interrupt. */
     if (interrupt != NULL && hook == interrupt->hook)
       hook = NULL;
-    if (inlined) {  /* still private, no asynchronous observers */
+    if (unpublished) {
       int mask = gethookmask(L);
       thread->hookmask = hook == NULL ? 0 : cast_byte(mask);
       thread->hook = mask == 0 ? NULL : hook;
@@ -647,17 +637,6 @@ l_sinline void initthread (lua_State *L, lua_State *thread, int entries,
   memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
          LUA_EXTRASPACE);
   luai_userstatethread(L, thread);
-  stack_init(thread, L, entries, embedded);
-  copyentries(L, thread, entries);
-  /* Only a top-level host stack may borrow. A protected builder can
-  ** be preparing a long-lived callback registration or scheduler task. */
-  if (inlined && L->errorJmp == NULL)
-    lendhostcache(thread);
-}
-
-static void buildthread (lua_State *L, void *context) {
-  NewThread *build = cast(NewThread *, context);
-  initthread(L, build->thread, build->entries, NULL);
 }
 
 /* The stack gate protects the borrower. A completed host call may still
@@ -715,8 +694,72 @@ static void preparethread (lua_State *L, int entries) {
   }
 }
 
-/* A child in a native root cannot become visible through the parent's
-** temporary stack slots while admission waits for GC or scheduler startup. */
+static void exposethread (lua_State *L, lua_State *thread, LuaNativeRoot *anchor) {
+  if (anchor != NULL) { setthvalue(L, &anchor->value, thread); }
+  else {
+    setthvalue2s(L, L->top.p, thread);
+    api_incr_top(L);
+  }
+}
+
+#if defined(LUA_PRIVATE_SPAWN)
+/* Allocate both blocks before publishing a coroutine. Emergency collection
+** can run while the state block is still raw storage. No collector gate or
+** protected call is needed to clean up a failed stack allocation. */
+static lua_State *newthread (lua_State *L, int collector, int entries,
+                             LuaNativeRoot *anchor) {
+  int size = collector ? 0 : initialstacksize(L, entries);
+  LX *storage = cast(LX *, luaM_newobject(L, LUA_TTHREAD, sizeof(LX)));
+  StkId stack = NULL;
+  lua_State *thread = &storage->l;
+  GCObject *object;
+  if (!collector) {
+    stack = cast(StkId, luaM_allocstack(L,
+                  (size + EXTRA_STACK) * sizeof(StackValue), 1));
+    if (l_unlikely(stack == NULL)) {
+      luaM_freemem(L, storage, sizeof(LX));
+      luaM_error(L);
+    }
+  }
+  thread->tt = LUA_VTHREAD;
+  object = obj2gco(thread);
+  object->next = NULL;
+  luaC_initmark(object, luaC_newmark(G(L)));
+  preinit_thread(thread, G(L), entries != 0, 0);
+  thread->participation.collector = collector;
+  if (!collector) {
+    inheritthread(L, thread, 1);
+    installstack(thread, stack, size, entries, 0);
+    copyentries(L, thread, entries);
+  }
+  else {
+    lua_assert(entries == 0 && anchor == NULL);
+    memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
+           LUA_EXTRASPACE);
+  }
+  luaC_publishobjects(L, object, object);
+  if (entries == 0) luaW_register(thread);
+  exposethread(L, thread, anchor);
+  return thread;
+}
+#else
+
+typedef struct NewThread {
+  lua_State *thread;
+  int entries;
+} NewThread;
+
+static void buildthread (lua_State *L, void *context) {
+  NewThread *build = cast(NewThread *, context);
+  lua_State *thread = build->thread;
+  if (build->entries == 0) luaW_register(thread);
+  inheritthread(L, thread, 0);
+  stack_init(thread, L, build->entries);
+  copyentries(L, thread, build->entries);
+}
+
+/* A configured thread hook sees the child's rooted state and can raise.
+** Keep construction protected until its stack is initialized. */
 static lua_State *newthread (lua_State *L, int collector, int entries,
                              LuaNativeRoot *anchor) {
   global_State *g = G(L);
@@ -728,13 +771,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   /* create new thread */
   o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(LX), offsetof(LX, l));
   L1 = gco2th(o);
-  if (anchor != NULL) {
-    setthvalue(L, &anchor->value, L1);
-  }
-  else {
-    setthvalue2s(L, L->top.p, L1);
-    api_incr_top(L);
-  }
+  exposethread(L, L1, anchor);
   preinit_thread(L1, g, entries != 0, 0);
   /* No safepoint has exposed this fresh gate. Retain it while stack allocation
   ** can park the parent, so a concurrent scanner cannot read partial bounds.
@@ -745,18 +782,6 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   /* Establish the system role and its lifetime pin before registration or
   ** stack allocation can expose this context to a concurrent scanner. */
   L1->participation.collector = collector;
-#if defined(LUA_PRIVATE_SPAWN)
-  /* Private collectors trace and sweep without Lua frames. Registration
-  ** needs no protected builder when there are no user thread hooks. */
-  if (collector) {
-    lua_assert(entries == 0 && anchor == NULL);
-    memcpy(lua_getextraspace(L1), lua_getextraspace(mainthread(g)),
-           LUA_EXTRASPACE);
-    luaW_register(L1);
-    luaX_endreserve(L1, reservation);
-    return L1;
-  }
-#endif
   build.thread = L1;
   build.entries = entries;
   status = luaD_rawrunprotected(L, buildthread, &build);
@@ -769,6 +794,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   if (status != LUA_OK) luaD_throw(L, status);
   return L1;
 }
+#endif
 
 
 lua_State *luaE_newthread (lua_State *L, int collector, int entries) {
@@ -834,7 +860,10 @@ static __attribute__((hot, noinline, aligned(128))) lua_State *hostthread (
   luaC_initmark(obj2gco(thread), luaC_newmark(g));
   thread->next = NULL;
   preinit_thread(thread, g, 0, 1);
-  initthread(L, thread, 0, storage->stack);
+  inheritthread(L, thread, 1);
+  installstack(thread, storage->stack, HOST_STACK_SIZE, 0, 1);
+  /* A top-level host stack may borrow from the VM's host cache. */
+  if (L->errorJmp == NULL) lendhostcache(thread);
   luaW_publishhost(thread);
   /* Both callers already excluded collector ownership. The allocation
   ** prefix belongs to the whole host stack, including its extraspace. */

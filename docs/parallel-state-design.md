@@ -76,6 +76,14 @@ managed entry checks for collector work and can refill the page or fall
 back to separate allocations. The cost of `lua_newthread` can therefore
 include collection work triggered by earlier calls.
 
+With separate allocations, the default build reserves storage for the
+coroutine and its initial value stack before publishing the child. An
+emergency collection can run while the coroutine storage is still an
+unpublished block. If the stack allocation fails, the runtime releases that
+block before raising the memory error. Configured thread hooks retain
+protected construction so the hook can observe its rooted child and raise
+an error during initialization.
+
 The main stack publishes the inline child's participation record before
 returning it. The bounded push clears the main stack's top-relative
 result view and leaves existing arguments in place. The main stack
