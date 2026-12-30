@@ -204,8 +204,11 @@ a phase probe against the same static Luthr library. The separate build
 directory uses `BUILD_TESTING=OFF` and needs only the Luthr sources and build
 toolchain. The runner alternates fresh processes after a warmup. It checks
 the results of coroutine churn, mutations of a retained table graph, and
-weak-key tables with values that refer back to their keys. Runs cover both
-collector modes and use one and up to three scheduler slots.
+weak-key tables with values that refer back to their keys. The `ephemeron`
+workload repeatedly replaces the roots of weak-key chains. It verifies
+that the collector keeps each chain reachable from its current root and
+clears the entries from older chains. Runs cover both collector modes
+and use one and up to three scheduler slots.
 
 The default release results are in `build/cms-release/benchmarks/cms`.
 `samples.jsonl` contains each process's timing, CPU time, memory, and work
