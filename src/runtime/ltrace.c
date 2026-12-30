@@ -177,6 +177,29 @@ static int shadowroot (CallInfo **frame, StkId slot) {
          luaP_shadowroot(ci->u.l.rootpc, cast_int(slot - (ci->func.p + 1)));
 }
 
+static void tracestackrange (lua_State *L, StkId first, StkId end) {
+  while (end > first) {
+    const TValue *value = s2v(--end);
+    if (iscollectable(value)) luaC_traceobject(L, gcvalue(value));
+  }
+}
+
+/* Mark the same descending stack ranges, skipping only shared captures
+** whose shadows are dead at the current instruction. The cells themselves
+** stay in the normal snapshot order after the native and sharing roots. */
+static void tracestack (lua_State *L, lua_State *thread) {
+  StkId end = thread->top.p;
+  CallInfo *frame = thread->ci;
+  for (UpVal *uv = thread->openupval; uv != NULL; uv = uv->open.next) {
+    StkId slot = restorestack(thread, uv->level);
+    if (slot >= end || luaF_localupval(thread, uv) || shadowroot(&frame, slot))
+      continue;
+    tracestackrange(L, slot + 1, end);
+    end = slot;
+  }
+  tracestackrange(L, thread->stack.p, end);
+}
+
 /* The thread's execution owns all stack/native-root descriptors. No mutable
 ** referent is inspected here: capture cells and objects are separate work.
 ** The epoch publication makes both the snapshot and its barrier queues visible
@@ -199,22 +222,7 @@ unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
     for (i = 0; i < thread->task_root_count; i++)
       luaC_traceobject(L, luaC_taskrootat(thread, i));
   }
-  if (thread->stack.p != NULL) {
-    /* Open private bindings live on the stack. For shared bindings, a
-    ** register shadow is a root only while an operation can still use it.
-    ** Stack slots, open bindings, and the frame search descend together. */
-    CallInfo *frame = thread->ci;
-    upvalue = thread->openupval;
-    for (slot = thread->top.p; slot > thread->stack.p;) {
-      ptrdiff_t level = savestack(thread, --slot);
-      while (upvalue != NULL && upvalue->level > level)
-        upvalue = upvalue->open.next;
-      if (upvalue == NULL || upvalue->level != level ||
-          luaF_localupval(thread, upvalue) ||
-          shadowroot(&frame, slot))
-        luaC_tracevalue(L, s2v(slot));
-    }
-  }
+  if (thread->stack.p != NULL) tracestack(L, thread);
   for (root = thread->native_roots; root != NULL; root = root->previous) {
     luaC_tracevalue(L, &root->value);
     if (root->table_view != NULL) luaC_traceview(L, root->table_view);
