@@ -697,7 +697,12 @@ SerialNative serialcompileloop(lua_State *L, const Proto *p,
   return NULL;
 }
 
-void serialfreecode(lua_State *L, SerialNative native) {
+void serialfreecompiled(lua_State *L, SerialProto *proto) {
+  if (proto->callback_size != 0) {
+    serialcallbackfree(L, proto->callback);
+    return;
+  }
+  SerialNative native = proto->native;
   if (native != NULL) {
     SerialGlobal *g = cast(SerialGlobal *, G(L));
     munmap(cast(void *, native), CODE_SIZE);

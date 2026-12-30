@@ -84,6 +84,12 @@ that only computes results in temporary registers. A path that needs a
 call, metamethod, error handler, or debug hook enters Lua's protected
 interpreter with the original arguments.
 
+Short callbacks invoked through the Lua C API can use a portable plan
+for forward branches, raw field reads, integer arithmetic, and guarded
+`assert` calls. Capture writes apply when the callback completes. A
+failed guard uses the ordinary Lua call to preserve any errors, yields,
+or other effects. [Callback plan bounds](runtime-contract.md#standalone-callback-plans)
+
 Unaligned integer and string binary records use a bounded encoder and
 decoder for `string.pack` and `string.unpack`. Each call reads its current
 format and arguments. Alignment, numeric coercion, and format errors use

@@ -16,6 +16,7 @@ typedef struct SerialThread {
 typedef struct SerialGlobal {
   global_State base;
   unsigned native_pages;
+  unsigned callback_bytes;
   SerialHeap heap;
 #if SERIAL_DATE_LAYOUTS
   SerialRecordPlan date_record;

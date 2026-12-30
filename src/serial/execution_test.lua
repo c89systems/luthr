@@ -234,6 +234,83 @@ local function check_field_loops()
   assert(object.payload.marker == 41)
 end
 
+local function make_callback(environment)
+  local left, right = 2, 3
+  local _ENV = environment
+  local function update(delta)
+    local old = left
+    left = left + delta
+    right = left + right
+    assert(delta ~= 3, "callback rejected")
+    return old
+  end
+  return update, function() return left, right end
+end
+
+local function callback_slots(callback)
+  local slots = {}
+  for i = 1, 16 do
+    local name = debug.getupvalue(callback, i)
+    if not name then break end
+    slots[name] = i
+  end
+  return slots
+end
+
+local function check_callback_plans()
+  local environment = {assert = assert}
+  local update, state = make_callback(environment)
+  assert(update(4) == 2)
+  local left, right = state()
+  assert(left == 6 and right == 9)
+
+  local ok, err = pcall(update, 3)
+  assert(not ok and err:find("callback rejected", 1, true))
+  left, right = state()
+  assert(left == 9 and right == 18)
+
+  environment.assert = function()
+    coroutine.yield(state())
+  end
+  local worker = coroutine.create(update)
+  local suspended, yielded_left, yielded_right = coroutine.resume(worker, 5)
+  assert(suspended and yielded_left == 14 and yielded_right == 32)
+  assert(coroutine.status(worker) == "suspended")
+  local completed, old = coroutine.resume(worker)
+  assert(completed and old == 9 and coroutine.status(worker) == "dead")
+  environment.assert = assert
+
+  local slots = callback_slots(update)
+  local binary = assert(load(string.dump(update, true), "=callback", "b"))
+  for _, index in pairs(slots) do debug.upvaluejoin(binary, index, update, index) end
+  assert(binary(1) == 14)
+  left, right = state()
+  assert(left == 15 and right == 47)
+
+  local aliased = make_callback(environment)
+  slots = callback_slots(aliased)
+  debug.upvaluejoin(aliased, slots.right, aliased, slots.left)
+  assert(aliased(4) == 2)
+  local _, value = debug.getupvalue(aliased, slots.left)
+  assert(value == 12)
+
+  local hook_calls = 0
+  debug.sethook(function()
+    if debug.getinfo(2, "f").func == update then hook_calls = hook_calls + 1 end
+  end, "c")
+  local hooked = update(1)
+  debug.sethook()
+  assert(hooked == 15 and hook_calls == 1)
+
+  local code = "local count = ...; return function() count = count + 1; return count end"
+  local callbacks = {}
+  for i = 1, 640 do callbacks[i] = assert(load(code, "=bounded-callback", "t"))(i) end
+  for i, callback in ipairs(callbacks) do assert(callback() == i + 1) end
+  callbacks = nil
+  collectgarbage("collect")
+  assert(assert(load(code, "=fresh-callback", "t"))(41)() == 42)
+end
+
 local function arithmetic(value, offset)
   return (value + 3) * 7 - offset + 1
 end
@@ -664,6 +741,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_loops()
   check_vector_loops()
   check_field_loops()
+  check_callback_plans()
   check_writes()
   check_pattern_runs()
   check_capture_loops()

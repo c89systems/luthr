@@ -292,8 +292,16 @@ void serialreadprepare(lua_State *L, Proto *p) {
       if (proto->native != NULL)
         proto->read_length = SERIAL_WRITES_CAPTURES;
     }
-    if (proto->native == NULL)
+    if (proto->native == NULL) {
+      SerialCallback *callback = serialcallbackprepare(L, p);
+      if (callback != NULL) {
+        proto->callback = callback;
+        proto->callback_size = cast(unsigned short, serialcallbacksize(callback));
+        proto->read_length = SERIAL_WRITES_CAPTURES;
+        return;
+      }
       proto->native = serialcompileloop(L, p, &proto->loop_body);
+    }
   }
 }
 
@@ -576,6 +584,8 @@ int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
 int serialwrite(lua_State *L, LClosure *closure, StkId func, int nargs,
                 int wanted) {
   const SerialProto *proto = cast(const SerialProto *, closure->p);
+  if (proto->callback_size != 0)
+    return serialcallbackrun(L, closure, func, nargs, wanted);
   if (L->hookmask != 0 || nargs != proto->base.numparams ||
       L->tbclist.p >= func || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
       (wanted != LUA_MULTRET && cast_uint(wanted) > SERIAL_REGISTERS) ||

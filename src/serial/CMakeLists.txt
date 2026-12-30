@@ -33,6 +33,11 @@ if(NOT LUTHR_SERIAL_FIELD_STEPS MATCHES "^(0|[1-9][0-9]?)$"
     OR LUTHR_SERIAL_FIELD_STEPS GREATER 48)
   message(FATAL_ERROR "LUTHR_SERIAL_FIELD_STEPS must be between 0 and 48")
 endif()
+set(LUTHR_SERIAL_CALLBACK_KIB 4 CACHE STRING "Per-state standalone Lua callback plan budget in KiB")
+if(NOT LUTHR_SERIAL_CALLBACK_KIB MATCHES "^(0|[1-9][0-9]?)$"
+    OR LUTHR_SERIAL_CALLBACK_KIB GREATER 16)
+  message(FATAL_ERROR "LUTHR_SERIAL_CALLBACK_KIB must be between 0 and 16")
+endif()
 set(serial_sources ${reference_sources})
 set(serial_units lapi.c lauxlib.c lbaselib.c lcorolib.c ldblib.c ldebug.c ldo.c lfunc.c lgc.c liolib.c lmathlib.c lmem.c loadlib.c lobject.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
@@ -55,12 +60,14 @@ add_custom_command(
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
-  serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_heap.c
+  serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_callback.c serial_heap.c
   serial_hostheap.c)
 set_source_files_properties(serial_vectorloop.c
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 set_source_files_properties(serial_fieldloop.c
   PROPERTIES COMPILE_DEFINITIONS "SERIAL_FIELD_STEPS=${LUTHR_SERIAL_FIELD_STEPS}")
+set_source_files_properties(serial_callback.c
+  PROPERTIES COMPILE_DEFINITIONS "SERIAL_CALLBACK_KIB=${LUTHR_SERIAL_CALLBACK_KIB}")
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(luthr_serial_objects PRIVATE ${luthr_tls_option})
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}

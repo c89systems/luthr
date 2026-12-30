@@ -107,6 +107,29 @@ table growth can proceed after the plan is discarded. The bounded plan
 has no heap allocation or independent roots. It expires on loop
 completion, interpreter exit from the plan, or transfer to a debug hook.
 
+### Standalone callback plans
+
+LuaJIT records upvalue loads and stores in compiled traces. The standalone
+callback executor lowers short, forward-only Lua functions to a portable
+plan. It resolves arguments and captures from the live closure on each
+invocation and stages capture writes until all guards have passed.
+[LuaJIT upvalue recording](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_record.c)
+
+`LUTHR_SERIAL_CALLBACK_KIB` defaults to 4 and accepts 0 through 16.
+Each global state counts the bytes of its immutable plans against that
+budget. Each eligible prototype can own one allocation of
+`sizeof(SerialCallback) + count * sizeof(CallbackStep)`, bounded by
+24 steps. Plan storage uses the state allocator and is reclaimed with
+the prototype. Zero selects the ordinary execution paths. Reaching the
+budget or an allocation failure also selects the ordinary paths.
+
+Plans store operand indices, literals and branch destinations. They read
+the current upvalue cells, field contents and builtin identity on each
+call. Writes and return values live on the active C frame until commit.
+Aliased captures read the last staged write for their cell. Failed guards
+discard the staged values before the interpreter runs the original call.
+Hooks, errors and yields retain their ordinary Lua call behavior.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

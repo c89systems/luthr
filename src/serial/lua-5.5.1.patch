@@ -152,13 +152,14 @@
    if (g == NULL) return NULL;
    L = &g->mainth.l;
    L->tt = LUA_VTHREAD;
-@@ -373,7 +396,12 @@
+@@ -373,7 +396,13 @@
    g->gray = g->grayagain = NULL;
    g->weak = g->ephemeron = g->allweak = NULL;
    g->twups = NULL;
 -  g->GCtotalbytes = sizeof(global_State);
 +  g->GCtotalbytes = sizeof(SerialGlobal);
 +  cast(SerialGlobal *, g)->native_pages = 0;
++  cast(SerialGlobal *, g)->callback_bytes = 0;
 +#if SERIAL_DATE_LAYOUTS
 +  cast(SerialGlobal *, g)->date_record.state = SERIAL_RECORD_EMPTY;
 +#endif
@@ -875,7 +876,7 @@
 
 
 
-@@ -241,8 +242,14 @@
+@@ -241,8 +242,15 @@
 
 
  Proto *luaF_newproto (lua_State *L) {
@@ -888,10 +889,11 @@
 +  proto->arithmetic_body = 0;
 +  proto->guarded_reads = 0;
 +  proto->native = NULL;
++  proto->callback_size = 0;
    f->k = NULL;
    f->sizek = 0;
    f->p = NULL;
-@@ -268,7 +275,7 @@
+@@ -268,11 +276,12 @@
 
 
  lu_mem luaF_protosize (Proto *p) {
@@ -900,15 +902,20 @@
              + cast_uint(p->sizep) * sizeof(Proto*)
              + cast_uint(p->sizek) * sizeof(TValue)
              + cast_uint(p->sizelocvars) * sizeof(LocVar)
-@@ -283,6 +290,7 @@
+             + cast_uint(p->sizeupvalues) * sizeof(Upvaldesc);
++  sz += cast(const SerialProto *, p)->callback_size;
+   if (!(p->flag & PF_FIXED)) {
+     sz += cast_uint(p->sizecode) * sizeof(Instruction);
+     sz += cast_uint(p->sizelineinfo) * sizeof(lu_byte);
+@@ -283,6 +292,7 @@
 
 
  void luaF_freeproto (lua_State *L, Proto *f) {
-+  serialfreecode(L, cast(SerialProto *, f)->native);
++  serialfreecompiled(L, cast(SerialProto *, f));
    if (!(f->flag & PF_FIXED)) {
      luaM_freearray(L, f->code, cast_sizet(f->sizecode));
      luaM_freearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
-@@ -292,7 +300,7 @@
+@@ -292,7 +302,7 @@
    luaM_freearray(L, f->k, cast_sizet(f->sizek));
    luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
    luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));

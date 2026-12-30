@@ -16,16 +16,21 @@ typedef int (*SerialNative)(StkId args, TValue *result);
 typedef int (*SerialEffects)(StkId args, TValue *pending,
                              const LClosure *closure);
 typedef int (*SerialLoop)(lua_State *L, CallInfo *ci, StkId base);
+typedef struct SerialCallback SerialCallback;
 
 typedef struct SerialProto {
   Proto base;
-  SerialNative native;
+  union {
+    SerialNative native;
+    SerialCallback *callback;
+  };
   ls_byte read_length;
   lu_byte hook_steps;
   lu_byte result_register;
   unsigned short loop_body;
   unsigned short arithmetic_body;
   unsigned guarded_reads;
+  unsigned short callback_size;
 } SerialProto;
 
 /* Classify the immutable code after compilation or binary loading. */
@@ -34,7 +39,12 @@ LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length,
                                      unsigned reachable);
 LUAI_FUNC SerialNative serialcompileloop(lua_State *L, const Proto *p,
                                          unsigned short *body);
-LUAI_FUNC void serialfreecode(lua_State *L, SerialNative native);
+LUAI_FUNC void serialfreecompiled(lua_State *L, SerialProto *proto);
+LUAI_FUNC SerialCallback *serialcallbackprepare(lua_State *L, const Proto *p);
+LUAI_FUNC size_t serialcallbacksize(const SerialCallback *plan);
+LUAI_FUNC void serialcallbackfree(lua_State *L, SerialCallback *plan);
+LUAI_FUNC int serialcallbackrun(lua_State *L, LClosure *closure, StkId func,
+                                int nargs, int wanted);
 LUAI_FUNC void serialitercall(lua_State *L, StkId func, int nresults);
 LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                const Instruction *pc, StkId func, unsigned args,
