@@ -75,6 +75,10 @@ static TValue *capturetarget(const LClosure *closure, OpCode *op,
 static lua_Integer capturebatch(OpCode op, int reverse, lua_Integer value,
                                 lua_Integer argument, lua_Integer stride,
                                 unsigned iterations) {
+  lua_Unsigned n = iterations;
+  lua_Unsigned start = l_castS2U(argument);
+  lua_Unsigned delta = l_castS2U(stride);
+  lua_Unsigned initial = l_castS2U(value);
 #define COMPUTE(left, oper, right)                                             \
   do {                                                                         \
     for (unsigned i = 0; i < iterations; ++i) {                                \
@@ -84,12 +88,18 @@ static lua_Integer capturebatch(OpCode op, int reverse, lua_Integer value,
     return value;                                                              \
   } while (0)
   switch (op) {
-  case OP_ADD:
-    COMPUTE(value, +, argument);
+  case OP_ADD: {
+    /* Lua integer updates wrap. Sum the affine arguments in the same ring. */
+    lua_Unsigned total = n * start + ((n * (n - 1)) / 2) * delta;
+    return l_castU2S(initial + total);
+  }
   case OP_SUB:
-    if (reverse)
-      COMPUTE(argument, -, value);
-    COMPUTE(value, -, argument);
+    if (reverse) {
+      /* Each pair of reversed subtractions adds one stride. */
+      lua_Unsigned pairs = (n / 2) * delta;
+      return l_castU2S((n & 1) != 0 ? start + pairs - initial : initial + pairs);
+    }
+    return l_castU2S(initial - n * start - ((n * (n - 1)) / 2) * delta);
   case OP_MUL:
     COMPUTE(value, *, argument);
   case OP_BAND:
@@ -247,20 +257,32 @@ static int integersteps(const Proto *p, const Instruction *first, StkId base,
   return span / 2;
 }
 
-unsigned short serialarithmeticprepare(const Proto *p) {
+unsigned short serialarithmeticprepare(const Proto *p, unsigned short *record_body) {
+  unsigned short integer_body = 0;
   unsigned short vector_body = 0;
   unsigned short field_body = 0;
   for (int i = 0; i < p->sizecode && i < USHRT_MAX; ++i) {
     if (GET_OPCODE(p->code[i]) == OP_FORPREP) {
       const Instruction *first = p->code + i + 1;
-      if (integersteps(p, first, NULL, NULL) != 0)
-        return cast(unsigned short, i + 1);
+      unsigned short offset = cast(unsigned short, i + 1);
+      if (*record_body == 0 && first < p->code + p->sizecode &&
+          GET_OPCODE(*first) == OP_NEWTABLE && serialrecordcandidate(p, first))
+        *record_body = offset;
+      if (integer_body == 0 && integersteps(p, first, NULL, NULL) != 0)
+        integer_body = offset;
+      if (integer_body != 0) {
+        if (*record_body != 0)
+          break;
+        continue;
+      }
       if (vector_body == 0 && serialvectorcandidate(p, first))
-        vector_body = cast(unsigned short, i + 1);
+        vector_body = offset;
       if (field_body == 0 && serialfieldcandidate(p, first))
-        field_body = cast(unsigned short, i + 1);
+        field_body = offset;
     }
   }
+  if (integer_body != 0)
+    return integer_body;
   return vector_body != 0 ? vector_body : field_body;
 }
 

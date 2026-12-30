@@ -420,6 +420,7 @@ end
 local function check_capture_loops()
   local value = 0
   local function add(i) value = value + i end
+  local function subtract(i) value = value - i end
   local function reverse(i) value = i - value end
   call_in_loop(add, 66, 2, -2)
   assert(value == 1122)
@@ -427,6 +428,20 @@ local function check_capture_loops()
   assert(value == 1172)
   call_in_loop(add, 2, 1, 1)
   assert(value == 1172)
+
+  for _, update in ipairs({add, subtract, reverse}) do
+    for _, count in ipairs({63, 64, 65}) do
+      local initial, last = math.maxinteger - 11, -41 - 3 * (count - 1)
+      value = initial
+      call_in_loop(update, -41, last, -3)
+      local actual = value
+      value = initial
+      debug.sethook(function () end, "", 100000)
+      call_in_loop(update, -41, last, -3)
+      debug.sethook()
+      assert(value == actual)
+    end
+  end
 
   value = math.maxinteger
   call_in_loop(add, 1, 1, 1)
@@ -641,6 +656,71 @@ local function check_date_records()
   })
   assert(type(os.time(input)) == "number")
   assert(written.hour == 12 and written.yday == 2 and written.wday == 1)
+end
+
+local function check_record_loops()
+  local function fill(rows, n)
+    for i = 1, n do
+      rows[i] = { key = i, triple = i * 3, previous = i - 2,
+                  next = i + 5, __metatable = 17 }
+    end
+    return rows
+  end
+  local n = 137
+  local rows = fill({}, n)
+  local saved = rows[n]
+  assert(fill(rows, n) == rows and rows[n] ~= saved)
+  local hooked_events = 0
+  debug.sethook(function () hooked_events = hooked_events + 1 end, "", 1)
+  local ordinary = fill({}, n)
+  debug.sethook()
+  assert(hooked_events >= n)
+  for i = 1, n do
+    local row = rows[i]
+    assert(row.key == i and row.triple == i * 3 and row.previous == i - 2 and row.next == i + 5)
+    assert(getmetatable(setmetatable({}, row)) == 17)
+    local key, ordinary_key
+    repeat
+      key = next(row, key)
+      ordinary_key = next(ordinary[i], ordinary_key)
+      assert(key == ordinary_key)
+    until key == nil
+  end
+  assert(saved.key == n and saved.triple == 3 * n)
+
+  local observed, writes = {}, 0
+  local virtual = setmetatable({}, {
+    __newindex = function (_, key, row)
+      writes = writes + 1
+      observed[key] = row
+    end,
+  })
+  fill(virtual, n)
+  assert(writes == n and next(virtual) == nil and observed[n].next == n + 5)
+
+  local function total(input)
+    local sum = 0
+    for i = 1, n do
+      sum = sum + input[i].key + input[i].triple
+    end
+    return sum
+  end
+  local expected = 2 * n * (n + 1)
+  assert(total(rows) == expected)
+  rows[61] = setmetatable({key = 61}, {
+    __index = function (_, key)
+      assert(key == "triple")
+      rows[62].key = 1
+      return 183
+    end,
+  })
+  assert(total(rows) == expected - 61)
+  rows[71] = nil
+  setmetatable(rows, { __index = function (_, key)
+    assert(key == 71)
+    return { key = 71, triple = 213 }
+  end })
+  assert(total(rows) == expected - 61)
 end
 
 local function check_resume_transfer()
@@ -886,6 +966,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_protected_reads()
   check_binary_records()
   check_date_records()
+  check_record_loops()
   check_resume_transfer()
   check_builtin_yield()
   check_chunk_loaders(mode)

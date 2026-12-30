@@ -14,6 +14,7 @@
 typedef enum FieldOp {
   FIELD_COPY, FIELD_READ, FIELD_WRITE, FIELD_NONNULL,
   FIELD_TABLE, FIELD_CLOSURE, FIELD_ASSERT, FIELD_EQUAL, FIELD_TRUTH,
+  FIELD_INDEX, FIELD_INDEXFIELD, FIELD_DYNAMIC_READ,
   FIELD_ADD, FIELD_SUB, FIELD_MUL
 } FieldOp;
 
@@ -24,6 +25,7 @@ typedef struct FieldStep {
   union {
     Table *table;
     const LClosure *closure;
+    TString *key;
     int condition;
   } guard;
   FieldOp op;
@@ -95,7 +97,8 @@ static int fieldarith(const Proto *p, const Instruction *at,
   return 1;
 }
 
-static unsigned fieldspan(const Proto *p, const Instruction *first) {
+static unsigned fieldspan(const Proto *p, const Instruction *first,
+                          unsigned *dynamic) {
   unsigned span = GETARG_Bx(first[-1]), control = GETARG_A(first[-1]);
   if (span < 2 || span > SERIAL_INSTRUCTIONS ||
       span >= p->code + p->sizecode - first ||
@@ -128,7 +131,11 @@ static unsigned fieldspan(const Proto *p, const Instruction *first) {
     if (op == OP_GETFIELD) {
       if (shortkey(p, c) == NULL)
         return 0;
-      receivers |= 1u << b;
+      reads = 1;
+    }
+    else if (op == OP_GETTABLE) {
+      if (c >= p->maxstacksize)
+        return 0;
       reads = 1;
     }
     else if (op != OP_MOVE) {
@@ -143,14 +150,17 @@ static unsigned fieldspan(const Proto *p, const Instruction *first) {
         return 0;
     }
   }
-  /* The region can borrow slots only from receivers that it cannot change. */
-  if (!reads || (receivers & (written | (7u << control))))
+  /* Stores borrow slots from fixed receivers. Reads from changing receivers
+   * resolve the live layout on each operation. */
+  *dynamic = written | (7u << control);
+  if (!reads || (receivers & *dynamic))
     return 0;
   return span;
 }
 
 int serialfieldcandidate(const Proto *p, const Instruction *first) {
-  return fieldspan(p, first) != 0;
+  unsigned dynamic;
+  return fieldspan(p, first, &dynamic) != 0;
 }
 
 static int jumpdest(const Proto *p, int pc) {
@@ -345,7 +355,7 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
 
 static int preparefields(lua_State *L, const Proto *p, StkId base,
                          const Instruction *first, unsigned span,
-                         FieldPlan *plan) {
+                         unsigned dynamic, FieldPlan *plan) {
   for (unsigned pc = 0; pc < span; ++pc) {
     Instruction ins = first[pc];
     OpCode op = GET_OPCODE(ins);
@@ -353,6 +363,14 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
     FieldStep step = {.pc = pc, .out = s2v(base + a)};
     if (op == OP_SETFIELD || op == OP_GETFIELD) {
       const TValue *receiver = s2v(base + (op == OP_SETFIELD ? a : b));
+      if (op == OP_GETFIELD && (dynamic & (1u << b))) {
+        step.op = FIELD_DYNAMIC_READ;
+        step.left = receiver;
+        step.right = p->k + c;
+        if (!addfieldstep(plan, step))
+          return 0;
+        continue;
+      }
       if (!ttistable(receiver))
         return 0;
       Table *table = hvalue(receiver);
@@ -389,6 +407,20 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
         continue;
       }
     }
+    else if (op == OP_GETTABLE) {
+      step.op = FIELD_INDEX;
+      step.left = s2v(base + b);
+      step.right = s2v(base + c);
+      if (pc + 1 < span) {
+        Instruction field = first[pc + 1];
+        if (GET_OPCODE(field) == OP_GETFIELD && GETARG_A(field) == a &&
+            GETARG_B(field) == a) {
+          step.op = FIELD_INDEXFIELD;
+          step.guard.key = tsvalue(p->k + GETARG_C(field));
+          ++pc;
+        }
+      }
+    }
     else if (op == OP_MOVE) {
       step.op = FIELD_COPY;
       step.left = s2v(base + b);
@@ -410,6 +442,15 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
 /* No allocations or callbacks happen during a prepared region, and writes
  * can only update existing table entries. Every borrowed node is valid
  * until the interpreter resumes, even when a write clears its value. */
+l_sinline const TValue *rawshortfield(Table *table, TString *name) {
+  if (!isdummy(table)) {
+    Node *node = gnode(table, name->hash & (sizenode(table) - 1));
+    if (keyisshrstr(node) && keystrval(node) == name)
+      return gval(node);
+  }
+  return luaH_Hgetshortstr(table, name);
+}
+
 l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
   const TValue *left = step->left, *right = step->right;
   TValue *out = step->out;
@@ -427,6 +468,39 @@ l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
     setobj(L, out, left);
     luaC_barrierback(L, obj2gco(step->guard.table), left);
     return 1;
+  case FIELD_INDEX: {
+    if (!ttistable(left) || !ttisinteger(right))
+      return 0;
+    Table *table = hvalue(left);
+    lua_Unsigned index = l_castS2U(ivalue(right)) - 1;
+    if (index >= table->asize || tagisempty(*getArrTag(table, index)))
+      return 0;
+    arr2obj(table, index, out);
+    return 1;
+  }
+  case FIELD_INDEXFIELD: {
+    if (!ttistable(left) || !ttisinteger(right))
+      return 0;
+    Table *table = hvalue(left);
+    lua_Unsigned index = l_castS2U(ivalue(right)) - 1;
+    if (index >= table->asize || *getArrTag(table, index) != ctb(LUA_VTABLE))
+      return 0;
+    Table *row = gco2t(getArrVal(table, index)->gc);
+    const TValue *slot = rawshortfield(row, step->guard.key);
+    if (ttisnil(slot))
+      return 0;
+    setobj(L, out, slot);
+    return 1;
+  }
+  case FIELD_DYNAMIC_READ: {
+    if (!ttistable(left))
+      return 0;
+    const TValue *slot = luaH_Hgetshortstr(hvalue(left), tsvalue(right));
+    if (ttisnil(slot))
+      return 0;
+    setobj(L, out, slot);
+    return 1;
+  }
   case FIELD_NONNULL:
     return !ttisnil(left);
   case FIELD_TABLE:
@@ -461,7 +535,8 @@ l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
 
 const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
                                    StkId base, const Instruction *first) {
-  unsigned span = fieldspan(p, first);
+  unsigned dynamic;
+  unsigned span = fieldspan(p, first, &dynamic);
   if (span == 0 || L->hookmask != 0 || getCcalls(L) >= LUAI_MAXCCALLS - 2)
     return first;
   StkId counter = base + GETARG_A(first[-1]);
@@ -476,7 +551,7 @@ const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
   setnilvalue(&plan.nil);
   setbtvalue(&plan.yes);
   setbfvalue(&plan.no);
-  if (!preparefields(L, p, base, first, span, &plan))
+  if (!preparefields(L, p, base, first, span, dynamic, &plan))
     return first;
 
   const Instruction *next = first;

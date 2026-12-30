@@ -70,14 +70,27 @@ and arithmetic. The executor reads live fields and can inline a Lua
 `__index` handler whose effects are limited to computing a result.
 Failed guards and calls with observable effects resume Lua at the
 corresponding operation. Installed hooks use the interpreter.
+An integer array lookup followed by a short-string field read can share
+one guarded step. Both reads use the current table contents.
 [Field-loop plan bounds](runtime-contract.md#standalone-field-loop-plans)
+
+A numeric loop that fills array slots with records of up to eight distinct
+short-string keys can build a temporary hash layout and reuse it during
+that run. Each row is a fresh table with its values computed from the
+current index. The layout uses Lua's normal insertion and collision rules
+and lives only in the executing C frame. Array growth returns to the
+ordinary store path. When an allocation needs a collection, the
+interpreter resumes with the new empty table and runs the original field stores.
+[Parallel runtime record fills](../src/runtime/ltable.c)
 
 A numeric `for` loop can inline a fixed-argument closure call that only
 updates an integer upvalue. The executor verifies the live closure and
 aliasing before running a batch of calls. It keeps the upvalue and the
 argument in registers and writes back the caller's stack at the batch
-boundary. This also works for states with custom allocators. Debug hooks,
-noninteger operands, and observable aliases use the regular call path.
+boundary. Addition and subtraction can reduce an affine batch directly
+using Lua's wrapping integer arithmetic. This also works for states with
+custom allocators. Debug hooks, noninteger operands, and observable aliases
+use the regular call path.
 
 Protected calls can return directly from a verified forward bytecode path
 that only computes results in temporary registers. A path that needs a

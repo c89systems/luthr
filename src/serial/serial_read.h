@@ -31,6 +31,7 @@ typedef struct SerialProto {
   unsigned short arithmetic_body;
   unsigned guarded_reads;
   unsigned short callback_size;
+  unsigned short record_body;
 } SerialProto;
 
 /* Classify the immutable code after compilation or binary loading. */
@@ -49,7 +50,8 @@ LUAI_FUNC void serialitercall(lua_State *L, StkId func, int nresults);
 LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                const Instruction *pc, StkId func, unsigned args,
                                unsigned results);
-LUAI_FUNC unsigned short serialarithmeticprepare(const Proto *p);
+LUAI_FUNC unsigned short serialarithmeticprepare(const Proto *p,
+                                                  unsigned short *record_body);
 LUAI_FUNC const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);
@@ -63,6 +65,10 @@ LUAI_FUNC const Instruction *serialvectorloop(lua_State *L, CallInfo *ci,
 LUAI_FUNC int serialfieldcandidate(const Proto *p, const Instruction *first);
 LUAI_FUNC const Instruction *serialfieldloop(lua_State *L, CallInfo *ci,
                                              const Proto *p, StkId base,
+                                             const Instruction *first);
+LUAI_FUNC int serialrecordcandidate(const Proto *p, const Instruction *first);
+LUAI_FUNC const Instruction *serialrecordfill(lua_State *L, CallInfo *ci,
+                                             const Proto *p,
                                              const Instruction *first);
 
 /* Evaluate a verified straight-line call and commit its results on success.

@@ -377,12 +377,51 @@ static void check_load_retry(void) {
   free(source);
 }
 
+static void check_record_fill_retry(void) {
+  enum { count = 64 };
+  for (int generation = 0; generation < 2; ++generation) {
+    Accounting account = {0};
+    lua_State *L = lua_newstate(allocate, &account, 0);
+    check(L != NULL);
+    lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    check(luaL_loadstring(L, "local rows,n=...; for i=1,n do "
+                             "rows[i]={value=i, scaled=i*2} end") == LUA_OK);
+    lua_createtable(L, count, 0);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_pushinteger(L, count);
+    account.growth_until_failure = 6;
+    check(lua_pcall(L, 2, 0, 0) == LUA_ERRMEM);
+    account.growth_until_failure = 0;
+    lua_pop(L, 1);
+    unsigned length = (unsigned)lua_rawlen(L, 2);
+    check(length > 0 && length < count);
+    for (unsigned i = 1; i <= length; ++i) {
+      check(lua_rawgeti(L, 2, i) == LUA_TTABLE);
+      check(lua_getfield(L, -1, "scaled") == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == 2 * i);
+      lua_pop(L, 2);
+    }
+    check(lua_rawgeti(L, 2, length + 1) == LUA_TNIL);
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 2);
+    lua_pushinteger(L, count);
+    check(lua_pcall(L, 2, 0, 0) == LUA_OK);
+    check(lua_rawlen(L, 2) == count);
+    lua_close(L);
+    check(account.live == 0);
+  }
+}
+
 int main(void) {
   check_named_metatable();
   check_allocator_switch();
   check_host_pages();
   check_date_retry();
   check_load_retry();
+  check_record_fill_retry();
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);

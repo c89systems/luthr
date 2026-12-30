@@ -60,11 +60,12 @@ add_custom_command(
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
-  serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_callback.c serial_heap.c
-  serial_hostheap.c)
+  serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_recordloop.c
+  serial_callback.c serial_heap.c serial_hostheap.c)
 # Keep hot dispatch entries aligned as the compiler and loader change size.
 set_source_files_properties(
   "${serial_generated}/ldo.c" "${serial_generated}/lvm.c" "${serial_generated}/lmathlib.c"
+  serial_callback.c
   PROPERTIES COMPILE_OPTIONS "-falign-functions=64")
 set_source_files_properties("${serial_generated}/liolib.c"
   PROPERTIES COMPILE_DEFINITIONS "_GNU_SOURCE")

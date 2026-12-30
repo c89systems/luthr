@@ -993,7 +993,7 @@
 
 
 
-@@ -241,8 +242,15 @@
+@@ -241,8 +242,16 @@
 
 
  Proto *luaF_newproto (lua_State *L) {
@@ -1007,10 +1007,11 @@
 +  proto->guarded_reads = 0;
 +  proto->native = NULL;
 +  proto->callback_size = 0;
++  proto->record_body = 0;
    f->k = NULL;
    f->sizek = 0;
    f->p = NULL;
-@@ -268,11 +276,12 @@
+@@ -268,11 +277,12 @@
 
 
  lu_mem luaF_protosize (Proto *p) {
@@ -1024,7 +1025,7 @@
    if (!(p->flag & PF_FIXED)) {
      sz += cast_uint(p->sizecode) * sizeof(Instruction);
      sz += cast_uint(p->sizelineinfo) * sizeof(lu_byte);
-@@ -283,6 +292,7 @@
+@@ -283,6 +293,7 @@
 
 
  void luaF_freeproto (lua_State *L, Proto *f) {
@@ -1032,7 +1033,7 @@
    if (!(f->flag & PF_FIXED)) {
      luaM_freearray(L, f->code, cast_sizet(f->sizecode));
      luaM_freearray(L, f->lineinfo, cast_sizet(f->sizelineinfo));
-@@ -292,7 +302,7 @@
+@@ -292,7 +303,7 @@
    luaM_freearray(L, f->k, cast_sizet(f->sizek));
    luaM_freearray(L, f->locvars, cast_sizet(f->sizelocvars));
    luaM_freearray(L, f->upvalues, cast_sizet(f->sizeupvalues));
@@ -1052,7 +1053,25 @@
  #include "ltm.h"
  #include "lvm.h"
 
-@@ -1424,10 +1426,13 @@
+@@ -1411,6 +1413,17 @@
+         vmbreak;
+       }
+       vmcase(OP_NEWTABLE) {
++        const SerialProto *proto = cast(const SerialProto *, cl->p);
++        if (l_unlikely(!trap && L->hookmask == 0 && proto->record_body != 0 &&
++                       pc - 1 == cl->p->code + proto->record_body)) {
++          const Instruction *next = serialrecordfill(L, ci, cl->p, pc - 1);
++          updatebase(ci);
++          updatetrap(ci);
++          if (next != pc - 1) {
++            pc = next;
++            vmbreak;
++          }
++        }
+         StkId ra = RA(i);
+         unsigned b = cast_uint(GETARG_vB(i));  /* log2(hash size) + 1 */
+         unsigned c = cast_uint(GETARG_vC(i));  /* array size */
+@@ -1424,10 +1437,13 @@
          }
          pc++;  /* skip extra argument */
          L->top.p = ra + 1;  /* correct top in case of emergency GC */
@@ -1070,7 +1089,7 @@
          checkGC(L, ra + 1);
          vmbreak;
        }
-@@ -1732,6 +1737,10 @@
+@@ -1732,6 +1748,10 @@
            L->top.p = ra + b;  /* top signals number of arguments */
          /* else previous instruction set top */
          savepc(ci);  /* in case of errors */
@@ -1081,7 +1100,7 @@
          if ((newci = luaD_precall(L, ra, nresults)) == NULL)
            updatetrap(ci);  /* C call; nothing else to be done */
          else {  /* Lua call: run function in this same C frame */
-@@ -1757,6 +1766,10 @@
+@@ -1757,6 +1777,10 @@
            lua_assert(L->tbclist.p < base);  /* no pending tbc variables */
            lua_assert(base == ci->func.p + 1);
          }
@@ -1092,7 +1111,7 @@
          if ((n = luaD_pretailcall(L, ci, ra, b, delta)) < 0)  /* Lua function? */
            goto startfunc;  /* execute the callee */
          else {  /* C function? */
-@@ -1849,6 +1862,11 @@
+@@ -1849,6 +1873,11 @@
          }
          else if (floatforloop(L, ra))  /* float loop */
            pc -= GETARG_Bx(i);  /* jump back */
@@ -1104,7 +1123,7 @@
          updatetrap(ci);  /* allows a signal to break the loop */
          vmbreak;
        }
-@@ -1857,6 +1875,29 @@
+@@ -1857,6 +1886,29 @@
          savestate(L, ci);  /* in case of errors */
          if (forprep(L, ra))
            pc += GETARG_Bx(i) + 1;  /* skip the loop */
@@ -1134,7 +1153,7 @@
          vmbreak;
        }
        vmcase(OP_TFORPREP) {
-@@ -1891,7 +1932,7 @@
+@@ -1891,7 +1943,7 @@
          setobjs2s(L, ra + 4, ra + 1);  /* copy state */
          setobjs2s(L, ra + 3, ra);  /* copy function */
          L->top.p = ra + 3 + 3;
@@ -1222,18 +1241,26 @@
  }
 
 
-@@ -795,22 +831,53 @@
+@@ -795,22 +831,72 @@
  */
 
 
-+Table *serialnewtable (lua_State *L, unsigned asize, unsigned hsize) {
-+  /* Bound the retained original extents of tables that later grow. */
-+  enum { SERIAL_INLINE_LIMIT = 8 };
++void serialclearrow (Table *t) {
++  t->flags = maskflags;
++  unsigned nodes = sizenode(t);
++  if (haslastfree(t)) getlastfree(t) = gnode(t, nodes);
++  for (unsigned i = 0; i < nodes; ++i) {
++    Node *node = gnode(t, i);
++    gnext(node) = 0;
++    setnilkey(node);
++    setempty(gval(node));
++  }
++}
++
++
++l_sinline Table *newinlinetable (lua_State *L, unsigned asize, unsigned nodes,
++                                 unsigned lsize, const Node *initial) {
 +  SerialTable shape;
-+  if (asize > SERIAL_INLINE_LIMIT || hsize > SERIAL_INLINE_LIMIT)
-+    return NULL;
-+  unsigned lsize = hsize == 0 ? 0 : luaO_ceillog2(hsize);
-+  unsigned nodes = hsize == 0 ? 0 : twoto(lsize);
 +  shape.inline_array = asize;
 +  shape.inline_nodes = nodes;
 +  Table *t = gco2t(luaC_newobj(L, LUA_VTABLE, serialtablesize(&shape)));
@@ -1251,16 +1278,27 @@
 +  if (nodes != 0) {
 +    t->node = serialnodes(t);
 +    t->lsizenode = cast_byte(lsize);
-+    if (haslastfree(t)) getlastfree(t) = gnode(t, nodes);
-+    for (unsigned i = 0; i < nodes; ++i) {
-+      Node *node = gnode(t, i);
-+      gnext(node) = 0;
-+      setnilkey(node);
-+      setempty(gval(node));
++    if (initial != NULL) {
++      t->flags = 0;
++      if (haslastfree(t)) getlastfree(t) = gnode(t, nodes);
++      memcpy(t->node, initial, nodes * sizeof(Node));
 +    }
++    else
++      serialclearrow(t);
 +  }
 +  else setnodevector(L, t, 0);
 +  return t;
++}
++
++
++Table *serialnewtable (lua_State *L, unsigned asize, unsigned hsize) {
++  /* Bound the retained original extents of tables that later grow. */
++  enum { SERIAL_INLINE_LIMIT = 8 };
++  if (asize > SERIAL_INLINE_LIMIT || hsize > SERIAL_INLINE_LIMIT)
++    return NULL;
++  unsigned lsize = hsize == 0 ? 0 : luaO_ceillog2(hsize);
++  unsigned nodes = hsize == 0 ? 0 : twoto(lsize);
++  return newinlinetable(L, asize, nodes, lsize, NULL);
 +}
 +
 +
@@ -1273,7 +1311,7 @@
 -  t->asize = 0;
 -  setnodevector(L, t, 0);
 -  return t;
-+  return serialnewtable(L, 0, 0);
++  return newinlinetable(L, 0, 0, 0, NULL);
  }
 
 
@@ -1287,7 +1325,7 @@
    return sz;
  }
 
-@@ -819,9 +886,9 @@
+@@ -819,9 +905,9 @@
  ** Frees a table.
  */
  void luaH_free (lua_State *L, Table *t) {
@@ -1299,32 +1337,47 @@
  }
 
 
-@@ -910,6 +977,46 @@
+@@ -910,6 +996,61 @@
  }
 
 
-+Table *serialnewrecord (lua_State *L) {
-+  SerialTable shape;
-+  shape.inline_array = 0;
-+  shape.inline_nodes = SERIAL_RECORD_NODES;
-+  Table *table = gco2t(luaC_newobj(L, LUA_VTABLE, serialtablesize(&shape)));
-+  SerialTable *layout = cast(SerialTable *, table);
-+  layout->inline_array = 0;
-+  layout->inline_nodes = SERIAL_RECORD_NODES;
-+  table->metatable = NULL;
-+  table->flags = maskflags;
-+  table->array = NULL;
-+  table->asize = 0;
-+  table->node = serialnodes(table);
-+  table->lsizenode = cast_byte(luaO_ceillog2(SERIAL_RECORD_NODES));
-+  if (haslastfree(table)) getlastfree(table) = table->node + SERIAL_RECORD_NODES;
-+  for (unsigned i = 0; i < SERIAL_RECORD_NODES; ++i) {
-+    Node *node = table->node + i;
-+    gnext(node) = 0;
-+    setnilkey(node);
-+    setempty(gval(node));
++/* Lay out keys with the ordinary collision rules. All values in this
++** temporary are field ordinals, independent of the current row. */
++void serialrowshape (lua_State *L, SerialRowShape *shape,
++                     TString *const *keys, unsigned count, unsigned logsize) {
++  struct {
++    Limbox position;
++    Node nodes[SERIAL_ROW_FIELDS];
++  } scratch;
++  Table table;
++  table.node = scratch.nodes;
++  table.lsizenode = cast_byte(logsize);
++  serialclearrow(&table);
++  for (unsigned i = 0; i < count; ++i) {
++    TValue key, ordinal;
++    setsvalue(L, &key, keys[i]);
++    setivalue(&ordinal, i);
++    int inserted = insertkey(&table, &key, &ordinal);
++    lua_assert(inserted);
++    UNUSED(inserted);
 +  }
-+  return table;
++  unsigned nodes = twoto(logsize);
++  for (unsigned i = 0; i < nodes; ++i)
++    if (!isempty(gval(scratch.nodes + i)))
++      shape->slots[ivalue(gval(scratch.nodes + i))] = cast_byte(i);
++  memcpy(shape->nodes, scratch.nodes, nodes * sizeof(Node));
++  shape->logsize = logsize;
++}
++
++
++Table *serialrowtable (lua_State *L, const SerialRowShape *shape) {
++  return newinlinetable(L, 0, twoto(shape->logsize), shape->logsize, shape->nodes);
++}
++
++
++Table *serialnewrecord (lua_State *L) {
++  return newinlinetable(L, 0, SERIAL_RECORD_NODES,
++                        luaO_ceillog2(SERIAL_RECORD_NODES), NULL);
 +}
 +
 +
