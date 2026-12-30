@@ -65,6 +65,13 @@ The plan and intermediate values live in the active C frame. Leftover
 iterations, installed hooks, enabled floating-point traps, and unsupported
 operands use the interpreter.
 
+A short integer-controlled loop can use a plan for existing table fields
+and arithmetic. The executor reads live fields and can inline a Lua
+`__index` handler whose effects are limited to computing a result.
+Failed guards and calls with observable effects resume Lua at the
+corresponding operation. Installed hooks use the interpreter.
+[Field-loop plan bounds](runtime-contract.md#standalone-field-loop-plans)
+
 A numeric `for` loop can inline a fixed-argument closure call that only
 updates an integer upvalue. The executor verifies the live closure and
 aliasing before running a batch of calls. It keeps the upvalue and the

@@ -140,6 +140,100 @@ local function check_vector_loops()
   end
 end
 
+local function sum_fields(object, n)
+  local sum = 0
+  for i = 1, n do
+    object.value = object.value + i
+    sum = sum + object.result
+  end
+  return sum
+end
+
+local function rebind_index(object, metatable, replacement)
+  local sum = 0
+  for i = 1, 17 do
+    metatable.__index = replacement
+    object.value = i
+    sum = sum + object.result
+  end
+  return sum
+end
+
+local function store_payload(object, payload)
+  local sum = 0
+  for i = 1, 17 do
+    object.payload = payload
+    sum = sum + object.result
+  end
+  return sum
+end
+
+local function check_field_loops()
+  local n = 17
+  local total = n * (n + 1) * (n + 2) // 6
+  local function read(object, key)
+    assert(key == "result")
+    return object.value * 2
+  end
+  local meta = {__index = read}
+  local object = setmetatable({value = 0}, meta)
+  for i = 1, 97 do object["field" .. i] = i end
+  assert(sum_fields(object, n) == total * 2)
+  for i = 98, 291 do object["field" .. i] = i end
+  collectgarbage("collect")
+  object.value = 0
+  local binary = assert(load(string.dump(sum_fields, true), "=fields", "b"))
+  assert(binary(object, n) == total * 2 and object.field89 == 89)
+
+  local calls = 0
+  object.value = 0
+  meta.__index = function(t)
+    if t.value == 3 then
+      calls = calls + 1
+      return 100
+    end
+    return t.value
+  end
+  assert(sum_fields(object, n) == total + 97 and calls == 1)
+
+  object.value = 0
+  meta.__index = function(t)
+    if t.value == 3 then return coroutine.yield(t.value) end
+    return t.value
+  end
+  local worker = coroutine.create(sum_fields)
+  local yielded, value = coroutine.resume(worker, object, n)
+  assert(yielded and value == 3 and object.value == 3)
+  local finished, sum = coroutine.resume(worker, 100)
+  assert(finished and sum == total + 97 and coroutine.status(worker) == "dead")
+
+  object.value = 0
+  meta.__index = function(t)
+    assert(t.value ~= 6, "field guard failed")
+    return t.value
+  end
+  local ok, err = pcall(sum_fields, object, n)
+  assert(not ok and err:find("field guard failed", 1, true) and object.value == 6)
+
+  meta.__index = read
+  calls = 0
+  assert(rebind_index(object, meta, function(t)
+    calls = calls + 1
+    return t.value
+  end) == n * (n + 1) // 2 and calls == n)
+
+  meta.__index = read
+  object.payload = false
+  collectgarbage("collect")
+  do
+    local payload = {marker = 41}
+    assert(store_payload(object, payload) == n * n * 2)
+    assert(object.payload == payload)
+  end
+  collectgarbage("step", 16)
+  assert(object.payload.marker == 41)
+end
+
 local function arithmetic(value, offset)
   return (value + 3) * 7 - offset + 1
 end
@@ -569,6 +663,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
   check_vector_loops()
+  check_field_loops()
   check_writes()
   check_pattern_runs()
   check_capture_loops()

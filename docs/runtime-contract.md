@@ -83,6 +83,30 @@ If a GC step at table creation could expose the unfinished table to Lua,
 ordinary field writes preserve any changes made by finalizers. Records
 with unspecified daylight-saving status use direct insertion.
 
+### Standalone field-loop plans
+
+LuaJIT guards table slot references and follows eligible metamethods while
+recording a trace. The standalone serial executor uses a bounded C-frame
+plan for short, integer-controlled loops over existing table fields.
+Each operation reads the live slot. The plan checks live metamethod
+bindings, upvalue receivers, operand types, and builtin identity before
+using an inlined Lua handler. [LuaJIT indexed access recording](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_record.c)
+
+`LUTHR_SERIAL_FIELD_STEPS` defaults to 24 and accepts 0 through 48.
+Zero selects the ordinary execution paths. A plan that exceeds its limit
+also uses the ordinary paths. The bound covers the plan's descriptors and
+temporary values, with one descriptor and one value per configured step.
+The handler decoder uses up to 16 register references while building the
+plan. The loop entry reuses the existing arithmetic-loop offset in its
+prototype.
+
+Borrowed slots belong to the current serial invocation. The plan may
+update existing non-nil fields, with the regular GC barrier. A failed
+guard returns to the exact Lua opcode, where callbacks, allocation, or
+table growth can proceed after the plan is discarded. The bounded plan
+has no heap allocation or independent roots. It expires on loop
+completion, interpreter exit from the plan, or transfer to a debug hook.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

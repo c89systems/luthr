@@ -1481,7 +1481,18 @@
  #include "llimits.h"
 
 
-@@ -474,6 +475,9 @@
+@@ -425,7 +426,7 @@
+ }
+
+
+-static int luaB_assert (lua_State *L) {
++int luaB_assert (lua_State *L) {
+   if (l_likely(lua_toboolean(L, 1)))  /* condition is true? */
+     return lua_gettop(L);  /* return all arguments */
+   else {  /* error */
+@@ -472,8 +473,11 @@
+ }
+
 
 -static int luaB_pcall (lua_State *L) {
 +int luaB_pcall (lua_State *L) {

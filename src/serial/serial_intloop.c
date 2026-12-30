@@ -249,6 +249,7 @@ static int integersteps(const Proto *p, const Instruction *first, StkId base,
 
 unsigned short serialarithmeticprepare(const Proto *p) {
   unsigned short vector_body = 0;
+  unsigned short field_body = 0;
   for (int i = 0; i < p->sizecode && i < USHRT_MAX; ++i) {
     if (GET_OPCODE(p->code[i]) == OP_FORPREP) {
       const Instruction *first = p->code + i + 1;
@@ -256,9 +257,11 @@ unsigned short serialarithmeticprepare(const Proto *p) {
         return cast(unsigned short, i + 1);
       if (vector_body == 0 && serialvectorcandidate(p, first))
         vector_body = cast(unsigned short, i + 1);
+      if (field_body == 0 && serialfieldcandidate(p, first))
+        field_body = cast(unsigned short, i + 1);
     }
   }
-  return vector_body;
+  return vector_body != 0 ? vector_body : field_body;
 }
 
 l_sinline lua_Integer computestep(const IntegerStep *step) {
@@ -302,8 +305,13 @@ const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci, const Proto 
     return first;
   IntegerStep steps[MAX_INTEGER_STEPS];
   int count = integersteps(p, first, base, steps);
-  if (count == 0)
-    return mask == 0 ? serialvectorloop(L, ci, p, base, first) : first;
+  if (count == 0) {
+    if (mask != 0)
+      return first;
+    if (serialvectorcandidate(p, first))
+      return serialvectorloop(L, ci, p, base, first);
+    return serialfieldloop(L, ci, p, base, first);
+  }
 
   /* The arithmetic and FORLOOP count as one instruction each. Stop before
    * the instruction that would invoke the hook, even after a resumed hook.

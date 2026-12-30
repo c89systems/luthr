@@ -1,0 +1,520 @@
+#define LUA_CORE
+
+#include "lprefix.h"
+
+#include "lgc.h"
+#include "lopcodes.h"
+#include "ltable.h"
+#include "ltm.h"
+#include "lvm.h"
+#include "serial_read.h"
+
+#if SERIAL_FIELD_STEPS > 0
+
+typedef enum FieldOp {
+  FIELD_COPY, FIELD_READ, FIELD_WRITE, FIELD_NONNULL,
+  FIELD_TABLE, FIELD_CLOSURE, FIELD_ASSERT, FIELD_EQUAL, FIELD_TRUTH,
+  FIELD_ADD, FIELD_SUB, FIELD_MUL
+} FieldOp;
+
+typedef struct FieldStep {
+  const TValue *left;
+  const TValue *right;
+  TValue *out;
+  union {
+    Table *table;
+    const LClosure *closure;
+    int condition;
+  } guard;
+  FieldOp op;
+  unsigned pc;
+} FieldStep;
+
+typedef struct FieldPlan {
+  FieldStep steps[SERIAL_FIELD_STEPS];
+  TValue values[SERIAL_FIELD_STEPS];
+  TValue nil;
+  TValue yes;
+  TValue no;
+  unsigned count;
+  unsigned used;
+} FieldPlan;
+
+typedef struct FieldValue {
+  const TValue *value;
+  int ready;     /* the slot can be read while preparing the plan */
+  int invariant; /* the value is fixed for this invocation */
+} FieldValue;
+
+static int addfieldstep(FieldPlan *plan, FieldStep step) {
+  if (plan->count == SERIAL_FIELD_STEPS)
+    return 0;
+  plan->steps[plan->count++] = step;
+  return 1;
+}
+
+static TValue *fieldtemp(FieldPlan *plan) {
+  return plan->used == SERIAL_FIELD_STEPS ? NULL : plan->values + plan->used++;
+}
+
+static TString *shortkey(const Proto *p, unsigned key) {
+  return key < cast_uint(p->sizek) && ttisshrstring(p->k + key)
+             ? tsvalue(p->k + key)
+             : NULL;
+}
+
+/* Both Lua's main loop and the inlined handler use the original integer
+ * arithmetic and leave other operand types to the VM at the same opcode. */
+static int fieldarith(const Proto *p, const Instruction *at,
+                      const Instruction *end, FieldPlan *plan, FieldStep *step) {
+  if (end - at < 2)
+    return 0;
+  Instruction ins = *at;
+  OpCode op = GET_OPCODE(ins), companion = GET_OPCODE(at[1]);
+  if (op == OP_ADDI) {
+    if (companion != OP_MMBINI)
+      return 0;
+    TValue *literal = fieldtemp(plan);
+    if (literal == NULL)
+      return 0;
+    setivalue(literal, GETARG_sC(ins));
+    step->right = literal;
+    op = OP_ADD;
+  }
+  else if (op >= OP_ADDK && op <= OP_MULK) {
+    if (companion != OP_MMBINK || GETARG_C(ins) >= cast_uint(p->sizek))
+      return 0;
+    step->right = p->k + GETARG_C(ins);
+    op = cast(OpCode, OP_ADD + op - OP_ADDK);
+  }
+  else if (companion != OP_MMBIN)
+    return 0;
+  if (op < OP_ADD || op > OP_MUL)
+    return 0;
+  step->op = cast(FieldOp, FIELD_ADD + op - OP_ADD);
+  return 1;
+}
+
+static unsigned fieldspan(const Proto *p, const Instruction *first) {
+  unsigned span = GETARG_Bx(first[-1]), control = GETARG_A(first[-1]);
+  if (span < 2 || span > SERIAL_INSTRUCTIONS ||
+      span >= p->code + p->sizecode - first ||
+      p->maxstacksize > SERIAL_REGISTERS || control + 2 >= p->maxstacksize)
+    return 0;
+  Instruction backedge = first[span];
+  if (GET_OPCODE(backedge) != OP_FORLOOP || GETARG_A(backedge) != control ||
+      GETARG_Bx(backedge) != span + 1)
+    return 0;
+  unsigned written = 0, receivers = 0;
+  int reads = 0;
+  for (unsigned pc = 0; pc < span; ++pc) {
+    Instruction ins = first[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+    if (a >= p->maxstacksize)
+      return 0;
+    if (op == OP_SETFIELD) {
+      if (shortkey(p, b) == NULL ||
+          c >= (TESTARG_k(ins) ? cast_uint(p->sizek) : p->maxstacksize))
+        return 0;
+      receivers |= 1u << a;
+      continue;
+    }
+    if (a >= control && a <= control + 2)
+      return 0;
+    written |= 1u << a;
+    if (b >= p->maxstacksize)
+      return 0;
+    if (op == OP_GETFIELD) {
+      if (shortkey(p, c) == NULL)
+        return 0;
+      receivers |= 1u << b;
+      reads = 1;
+    }
+    else if (op != OP_MOVE) {
+      if (pc + 1 >= span)
+        return 0;
+      OpCode companion = GET_OPCODE(first[++pc]);
+      if (!((op == OP_ADDI && companion == OP_MMBINI) ||
+            (op >= OP_ADDK && op <= OP_MULK && companion == OP_MMBINK &&
+             c < cast_uint(p->sizek)) ||
+            (op >= OP_ADD && op <= OP_MUL && companion == OP_MMBIN &&
+             c < p->maxstacksize)))
+        return 0;
+    }
+  }
+  /* The region can borrow slots only from receivers that it cannot change. */
+  if (!reads || (receivers & (written | (7u << control))))
+    return 0;
+  return span;
+}
+
+int serialfieldcandidate(const Proto *p, const Instruction *first) {
+  return fieldspan(p, first) != 0;
+}
+
+static int jumpdest(const Proto *p, int pc) {
+  if (pc >= p->sizecode || GET_OPCODE(p->code[pc]) != OP_JMP)
+    return -1;
+  int next = pc + 1 + GETARG_sJ(p->code[pc]);
+  return next > pc && next < p->sizecode ? next : -1;
+}
+
+l_sinline int fieldequal(const TValue *a, const TValue *b) {
+  if (ttisshrstring(a) && ttisshrstring(b))
+    return tsvalue(a) == tsvalue(b);
+  return luaV_rawequalobj(a, b);
+}
+
+/* Lower the allocation-free path through a Lua handler. Runtime guards
+ * precede its only outward effect, the final copy of the return value.
+ * Register aliases in this plan refer to the current invocation's values. */
+static int inlinefield(FieldPlan *plan, const LClosure *closure,
+                       const TValue *receiver, const TValue *key, TValue *out,
+                       unsigned parent) {
+  const Proto *p = closure->p;
+  if (isvararg(p) || p->maxstacksize > SERIAL_REGISTERS ||
+      p->numparams > p->maxstacksize || p->sizecode > SERIAL_INSTRUCTIONS)
+    return 0;
+
+  FieldValue regs[SERIAL_REGISTERS] = {{0}};
+  for (unsigned i = 0; i < p->numparams; ++i)
+    regs[i] = (FieldValue){i == 0 ? receiver : i == 1 ? key : &plan->nil, 1, 1};
+  for (int pc = 0; pc < p->sizecode;) {
+    Instruction ins = p->code[pc++];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+    FieldStep step = {.pc = parent};
+    if (op == OP_JMP) {
+      pc = jumpdest(p, pc - 1);
+      if (pc < 0)
+        return 0;
+      continue;
+    }
+    if (op == OP_RETURN0)
+      return addfieldstep(plan, (FieldStep){.op = FIELD_COPY, .pc = parent,
+                                            .left = &plan->nil, .out = out});
+    if (a >= p->maxstacksize)
+      return 0;
+    FieldValue value;
+    switch (op) {
+    case OP_RETURN:
+    case OP_RETURN1:
+      if (op == OP_RETURN) {
+        if (b == 0 || c != 0 || TESTARG_k(ins) || a + b - 1 > p->maxstacksize)
+          return 0;
+        for (unsigned i = 0; i + 1 < b; ++i)
+          if (regs[a + i].value == NULL)
+            return 0;
+      }
+      step.op = FIELD_COPY;
+      step.left = op == OP_RETURN && b == 1 ? &plan->nil : regs[a].value;
+      step.out = out;
+      return step.left != NULL && addfieldstep(plan, step);
+    case OP_MOVE:
+      if (b >= p->maxstacksize || regs[b].value == NULL)
+        return 0;
+      value = regs[b];
+      break;
+    case OP_LOADK:
+      if (GETARG_Bx(ins) >= p->sizek)
+        return 0;
+      value = (FieldValue){p->k + GETARG_Bx(ins), 1, 1};
+      break;
+    case OP_LOADI: {
+      TValue *literal = fieldtemp(plan);
+      if (literal == NULL)
+        return 0;
+      setivalue(literal, GETARG_sBx(ins));
+      value = (FieldValue){literal, 1, 1};
+      break;
+    }
+    case OP_GETUPVAL:
+      if (b >= closure->nupvalues)
+        return 0;
+      value = (FieldValue){closure->upvals[b]->v.p, 1, 0};
+      break;
+    case OP_LOADTRUE:
+    case OP_LOADFALSE:
+    case OP_LFALSESKIP:
+      value = (FieldValue){op == OP_LOADTRUE ? &plan->yes : &plan->no, 1, 1};
+      pc += op == OP_LFALSESKIP;
+      break;
+    case OP_GETTABUP:
+    case OP_GETFIELD: {
+      if (op == OP_GETTABUP) {
+        if (b >= closure->nupvalues)
+          return 0;
+        value = (FieldValue){closure->upvals[b]->v.p, 1, 0};
+      }
+      else {
+        if (b >= p->maxstacksize)
+          return 0;
+        value = regs[b];
+      }
+      TString *name = shortkey(p, c);
+      if (name == NULL || !value.ready || !ttistable(value.value))
+        return 0;
+      Table *table = hvalue(value.value);
+      const TValue *slot = luaH_Hgetshortstr(table, name);
+      if (ttisnil(slot))
+        return 0;
+      if (!value.invariant) {
+        step.op = FIELD_TABLE;
+        step.left = value.value;
+        step.guard.table = table;
+        if (!addfieldstep(plan, step))
+          return 0;
+      }
+      step.op = FIELD_NONNULL;
+      step.left = slot;
+      if (!addfieldstep(plan, step))
+        return 0;
+      value = (FieldValue){slot, 1, 0};
+      break;
+    }
+    case OP_EQK:
+    case OP_EQI:
+    case OP_TEST: {
+      int taken = jumpdest(p, pc);
+      if (taken < 0 || !regs[a].ready)
+        return 0;
+      step.left = regs[a].value;
+      step.op = op == OP_TEST ? FIELD_TRUTH : FIELD_EQUAL;
+      if (op == OP_EQK) {
+        if (b >= cast_uint(p->sizek))
+          return 0;
+        step.right = p->k + b;
+      }
+      else if (op == OP_EQI) {
+        TValue *literal = fieldtemp(plan);
+        if (literal == NULL)
+          return 0;
+        setivalue(literal, GETARG_sB(ins));
+        step.right = literal;
+      }
+      int cond = op == OP_TEST ? !l_isfalse(step.left)
+                               : fieldequal(step.left, step.right);
+      step.guard.condition = cond;
+      if (!regs[a].invariant && !addfieldstep(plan, step))
+        return 0;
+      pc = cond == GETARG_k(ins) ? taken : pc + 1;
+      continue;
+    }
+    case OP_CALL:
+      if (b < 2 || c == 0 || a + b > p->maxstacksize ||
+          a + c - 1 > p->maxstacksize || !regs[a].ready ||
+          !ttislcf(regs[a].value) || fvalue(regs[a].value) != luaB_assert)
+        return 0;
+      for (unsigned i = 1; i < b; ++i)
+        if (regs[a + i].value == NULL)
+          return 0;
+      step.op = FIELD_ASSERT;
+      step.left = regs[a].value;
+      step.right = regs[a + 1].value;
+      if (!addfieldstep(plan, step))
+        return 0;
+      for (unsigned i = 0; i + 1 < c; ++i)
+        regs[a + i] = i + 1 < b ? regs[a + i + 1]
+                                : (FieldValue){&plan->nil, 1, 1};
+      for (unsigned i = a + c - 1; i < p->maxstacksize; ++i)
+        regs[i] = (FieldValue){0};
+      continue;
+    default:
+      if (b >= p->maxstacksize || regs[b].value == NULL)
+        return 0;
+      step.left = regs[b].value;
+      if (op >= OP_ADD) {
+        if (c >= p->maxstacksize || regs[c].value == NULL)
+          return 0;
+        step.right = regs[c].value;
+      }
+      if (!fieldarith(p, p->code + pc - 1, p->code + p->sizecode, plan, &step))
+        return 0;
+      step.out = fieldtemp(plan);
+      if (step.out == NULL || !addfieldstep(plan, step))
+        return 0;
+      value = (FieldValue){step.out, 0, 0};
+      ++pc;
+      break;
+    }
+    regs[a] = value;
+  }
+  return 0;
+}
+
+static int preparefields(lua_State *L, const Proto *p, StkId base,
+                         const Instruction *first, unsigned span,
+                         FieldPlan *plan) {
+  for (unsigned pc = 0; pc < span; ++pc) {
+    Instruction ins = first[pc];
+    OpCode op = GET_OPCODE(ins);
+    unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+    FieldStep step = {.pc = pc, .out = s2v(base + a)};
+    if (op == OP_SETFIELD || op == OP_GETFIELD) {
+      const TValue *receiver = s2v(base + (op == OP_SETFIELD ? a : b));
+      if (!ttistable(receiver))
+        return 0;
+      Table *table = hvalue(receiver);
+      const TValue *key = p->k + (op == OP_SETFIELD ? b : c);
+      const TValue *slot = luaH_Hgetshortstr(table, tsvalue(key));
+      if (op == OP_SETFIELD) {
+        if (ttisnil(slot))
+          return 0;
+        step.op = FIELD_WRITE;
+        step.out = cast(TValue *, slot);
+        step.left = TESTARG_k(ins) ? p->k + c : s2v(base + c);
+        step.guard.table = table;
+      }
+      else if (!ttisnil(slot)) {
+        step.op = FIELD_READ;
+        step.left = slot;
+      }
+      else if (table->metatable == NULL) {
+        step.op = FIELD_COPY;
+        step.left = &plan->nil;
+      }
+      else {
+        const TValue *method =
+            luaH_Hgetshortstr(table->metatable, G(L)->tmname[TM_INDEX]);
+        if (!ttisLclosure(method))
+          return 0;
+        const LClosure *handler = clLvalue(method);
+        step.op = FIELD_CLOSURE;
+        step.left = method;
+        step.guard.closure = handler;
+        if (!addfieldstep(plan, step) ||
+            !inlinefield(plan, handler, receiver, key, step.out, pc))
+          return 0;
+        continue;
+      }
+    }
+    else if (op == OP_MOVE) {
+      step.op = FIELD_COPY;
+      step.left = s2v(base + b);
+    }
+    else {
+      step.left = s2v(base + b);
+      if (op >= OP_ADD)
+        step.right = s2v(base + c);
+      if (!fieldarith(p, first + pc, first + span, plan, &step))
+        return 0;
+      ++pc;
+    }
+    if (!addfieldstep(plan, step))
+      return 0;
+  }
+  return 1;
+}
+
+/* No allocations or callbacks happen during a prepared region, and writes
+ * can only update existing table entries. Every borrowed node is valid
+ * until the interpreter resumes, even when a write clears its value. */
+l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
+  const TValue *left = step->left, *right = step->right;
+  TValue *out = step->out;
+  switch (step->op) {
+  case FIELD_READ:
+    if (ttisnil(left))
+      return 0;
+    /* fall through */
+  case FIELD_COPY:
+    setobj(L, out, left);
+    return 1;
+  case FIELD_WRITE:
+    if (ttisnil(out))
+      return 0;
+    setobj(L, out, left);
+    luaC_barrierback(L, obj2gco(step->guard.table), left);
+    return 1;
+  case FIELD_NONNULL:
+    return !ttisnil(left);
+  case FIELD_TABLE:
+    return ttistable(left) && hvalue(left) == step->guard.table;
+  case FIELD_CLOSURE:
+    return ttisLclosure(left) && clLvalue(left) == step->guard.closure;
+  case FIELD_ASSERT:
+    return ttislcf(left) && fvalue(left) == luaB_assert && !l_isfalse(right);
+  case FIELD_EQUAL:
+    return fieldequal(left, right) == step->guard.condition;
+  case FIELD_TRUTH:
+    return (!l_isfalse(left)) == step->guard.condition;
+  default:
+    if (!ttisinteger(left) || !ttisinteger(right))
+      return 0;
+    switch (step->op) {
+    case FIELD_ADD:
+      setivalue(out, intop(+, ivalue(left), ivalue(right)));
+      return 1;
+    case FIELD_SUB:
+      setivalue(out, intop(-, ivalue(left), ivalue(right)));
+      return 1;
+    case FIELD_MUL:
+      setivalue(out, intop(*, ivalue(left), ivalue(right)));
+      return 1;
+    default:
+      lua_assert(0);
+      return 0;
+    }
+  }
+}
+
+const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
+                                   StkId base, const Instruction *first) {
+  unsigned span = fieldspan(p, first);
+  if (span == 0 || L->hookmask != 0 || getCcalls(L) >= LUAI_MAXCCALLS - 2)
+    return first;
+  StkId counter = base + GETARG_A(first[-1]);
+  TValue *remaining = s2v(counter), *index = s2v(counter + 2);
+  lua_Unsigned extra = l_castS2U(ivalue(remaining));
+  if (extra < 3)
+    return first;
+  lua_Integer delta = ivalue(s2v(counter + 1));
+
+  FieldPlan plan;
+  plan.count = plan.used = 0;
+  setnilvalue(&plan.nil);
+  setbtvalue(&plan.yes);
+  setbfvalue(&plan.no);
+  if (!preparefields(L, p, base, first, span, &plan))
+    return first;
+
+  const Instruction *next = first;
+  while (L->hookmask == 0) {
+    for (unsigned i = 0; i < plan.count; ++i) {
+      if (!runfieldstep(L, &plan.steps[i])) {
+        next = first + plan.steps[i].pc;
+        goto exit;
+      }
+    }
+    if (extra == 0) {
+      next = first + span + 1;
+      break;
+    }
+    --extra;
+    chgivalue(index, intop(+, ivalue(index), delta));
+    chgivalue(remaining, l_castU2S(extra));
+  }
+exit:
+  ci->u.l.savedpc = next;
+  return next;
+}
+
+#else
+
+int serialfieldcandidate(const Proto *p, const Instruction *first) {
+  (void)p;
+  (void)first;
+  return 0;
+}
+
+const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
+                                   StkId base, const Instruction *first) {
+  (void)L;
+  (void)ci;
+  (void)p;
+  (void)base;
+  return first;
+}
+
+#endif

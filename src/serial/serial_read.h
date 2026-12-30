@@ -50,6 +50,10 @@ LUAI_FUNC int serialvectorcandidate(const Proto *p, const Instruction *first);
 LUAI_FUNC const Instruction *serialvectorloop(lua_State *L, CallInfo *ci,
                                               const Proto *p, StkId base,
                                               const Instruction *first);
+LUAI_FUNC int serialfieldcandidate(const Proto *p, const Instruction *first);
+LUAI_FUNC const Instruction *serialfieldloop(lua_State *L, CallInfo *ci,
+                                             const Proto *p, StkId base,
+                                             const Instruction *first);
 
 /* Evaluate a verified straight-line call and commit its results on success.
 ** A failed guard leaves the Lua stack, hooks, and upvalues untouched. */
@@ -59,6 +63,7 @@ LUAI_FUNC int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
 LUAI_FUNC int serialwrite(lua_State *L, LClosure *closure, StkId func,
                           int nargs, int wanted);
 LUAI_FUNC int luaB_pcall(lua_State *L);
+LUAI_FUNC int luaB_assert(lua_State *L);
 LUAI_FUNC int serialprotected(lua_State *L, StkId callee, StkId dest,
                               int wanted);
 
