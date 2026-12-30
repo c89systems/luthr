@@ -99,31 +99,24 @@ def attempt(directory, token, program, library, policy, args, mask, extra):
 
 def main():
     binary, candidate, upstream, output = map(Path, sys.argv[1:5])
-    standalone = Path(sys.argv[7]).resolve(strict=True) if len(sys.argv) > 7 else None
     suite = os.getenv("EMBED_SUITE", "all")
     calls = int(os.getenv("EMBED_CALLS", "50000"))
     samples = int(os.getenv("EMBED_SAMPLES", "5"))
     if suite not in ("all", "serial", "memory", "concurrent", "contention"):
         sys.exit("EMBED_SUITE must be all, serial, memory, concurrent or contention")
-    if standalone and suite != "serial":
-        sys.exit("The standalone executor requires EMBED_SUITE=serial")
     contention = suite == "contention"
     suffix = "_waits" if contention else ""
     if not (4 <= calls <= 10000000 and 1 <= samples <= 999):
         sys.exit("EMBED_CALLS must be 4..10000000 and EMBED_SAMPLES 1..999")
     cpus = sorted(os.sched_getaffinity(0))[:3]
     libs = {"upstream": upstream}
-    if standalone:
-        libs["serial"] = candidate
-        programs = {"upstream": binary / "embed_upstream", "serial": standalone}
-    else:
-        for name in ("release", "baseline"):
-            path = os.getenv("EMBED_" + name.upper())
-            if path:
-                libs[name] = Path(path).resolve(strict=True)
-        libs["luthr"] = candidate
-        hosts = ("upstream", "luthr") if contention else ("upstream", "luthr", "sweep")
-        programs = {k: binary / ("embed_" + k + suffix) for k in hosts}
+    for name in ("release", "baseline"):
+        path = os.getenv("EMBED_" + name.upper())
+        if path:
+            libs[name] = Path(path).resolve(strict=True)
+    libs["luthr"] = candidate
+    hosts = ("upstream", "luthr") if contention else ("upstream", "luthr", "sweep")
+    programs = {k: binary / ("embed_" + k + suffix) for k in hosts}
     policy = Path(__file__).with_suffix(".lua")
     root = policy.parents[2]
     output.mkdir(parents=True, exist_ok=True)
@@ -159,13 +152,9 @@ def main():
         if contention:
             metrics.extend(["wait_p99_ns", "outside_wait_p99_ns", "tail_wait_pct"])
         table.writerow(["case", "runtime", *CASES, "successes", *metrics])
-        selected = list(cases(suite, len(cpus)))
-        if standalone:
-            selected.extend((*case[:4], 1, *case[5:]) for case in tuple(selected)
-                            if case[0] != "constant")
-        for index, case in enumerate(selected, 1):
+        for index, case in enumerate(cases(suite, len(cpus)), 1):
             op, mode, readers, routes, varied, updates, metered, gc = case
-            mask = ",".join(map(str, cpus if not standalone and (varied or readers > 1) else cpus[:1]))
+            mask = ",".join(map(str, cpus if varied or readers > 1 else cpus[:1]))
             runtimes = [k for k in libs if mode not in SDK or k != "upstream"]
             if metered:
                 runtimes.append("sweep")
