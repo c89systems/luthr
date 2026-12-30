@@ -159,6 +159,20 @@ static void mature_page(lua_State *state, int capacity) {
   minor_step(state);
   minor_step(state);
   require(page_visits == 0);
+
+  /* Hand the mature page back before another minor cycle. A later birth
+   * into the reused page must still be collected by a young sweep. */
+  lua_lock(state);
+  if (watched_page->owner != NULL)
+    luaM_releasecache(state, watched_page->owner);
+  lua_unlock(state);
+  lua_newthread(state);
+  lua_pop(state, 1);
+  uint64_t before = G(state)->sweep_plan.epoch;
+  minor_step(state);
+  require(G(state)->sweep_plan.epoch > before);
+  require(page_visits == 0);
+
   lua_createtable(state, capacity, 0);
   young = (LuaAllocBlock *)lua_topointer(state, -1) - 1;
   require(luaMP_page(young) == watched_page);

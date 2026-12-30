@@ -240,9 +240,17 @@ unsigned luaMP_sweepcount (global_State *g) {
   return LUA_ALLOC_BINS + (udatapools(g) != NULL ? LUA_ALLOC_USERDATA_BINS : 0);
 }
 
-LuaAllocPage **luaMP_sweephead (global_State *g, unsigned pool) {
+l_sinline LuaAllocPage **sweephead (global_State *g, unsigned pool) {
   return pool < LUA_ALLOC_BINS ? &g->sweep_pages[pool]
     : &udatapools(g)->sweep[pool - LUA_ALLOC_USERDATA_POOL];
+}
+
+LuaAllocPage *luaMP_poolhead (global_State *g, unsigned pool) {
+  return *poolpages(g, pool);
+}
+
+LuaAllocPage *luaMP_sweepstart (global_State *g, unsigned pool, int young) {
+  return young ? *sweephead(g, pool) : *poolpages(g, pool);
 }
 
 LuaAllocPage **luaMP_sweepcursor (global_State *g, unsigned pool) {
@@ -443,13 +451,27 @@ static void offerpage (global_State *g, LuaAllocPage *page);
 ** of the frozen sweep cursor and enter the next cohort. */
 static void tracksweep (global_State *g, LuaAllocPage *page) {
   unsigned pool = page->pool;
-  LuaAllocPage **head = luaMP_sweephead(g, pool);
+  LuaAllocPage **head = sweephead(g, pool);
   lua_assert(page->sweep_previous == NULL);
   page->sweep_next = *head;
   page->sweep_previous = head;
   if (page->sweep_next != NULL)
     page->sweep_next->sweep_previous = &page->sweep_next;
   *head = page;
+}
+
+/* Full sweeps borrow the allocation directory. Young sweeps borrow
+** its young subset through the page's independent sweep link. */
+void luaMP_untracksweep (global_State *g, LuaAllocPage *page) {
+  LuaAllocPage **cursor = luaMP_sweepcursor(g, page->pool);
+  LuaAllocPage **previous = page->sweep_previous;
+  if (*cursor == page)
+    *cursor = g->sweep_plan.kind == SWEEP_YOUNG ? page->sweep_next : page->next;
+  if (previous != NULL) {
+    *previous = page->sweep_next;
+    if (page->sweep_next != NULL) page->sweep_next->sweep_previous = previous;
+    page->sweep_previous = NULL;
+  }
 }
 
 void luaM_enrollsweep (lua_State *L, LuaAllocPage *page, uint64_t epoch) {
@@ -745,13 +767,10 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     int reusable;
     luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
     reusable = page->state == LUA_PAGE_SWEPT || pool == LUA_ALLOC_HOST_THREAD_POOL;
-    if (page->sweep_previous != NULL) {
-      LuaAllocPage **cursor = luaMP_sweepcursor(g, pool);
-      reusable |= reuse_partial;
-      if (*cursor == page) *cursor = page->sweep_next;
-      *page->sweep_previous = page->sweep_next;
-      if (page->sweep_next != NULL)
-        page->sweep_next->sweep_previous = page->sweep_previous;
+    if (pool < LUA_ALLOC_BINS || pool >= LUA_ALLOC_USERDATA_POOL) {
+      reusable |= reuse_partial &&
+        __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) != 0;
+      luaMP_untracksweep(g, page);
     }
     *page->previous = page->next;
     if (page->next != NULL) page->next->previous = page->previous;
@@ -1065,6 +1084,11 @@ static LuaAllocPage *availablepage (lua_State *L, unsigned pool) {
     if (page->available_next != NULL)
       page->available_next->available_previous = poolavailable(g, pool);
     page->available_previous = NULL;
+    /* A young sweep can drop a mature page while it has no owner. Restore
+    ** its membership before cached allocations publish slots without a lock. */
+    if (page->sweep_previous == NULL &&
+        __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) != 0)
+      tracksweep(g, page);
     attachpage(cache, pool, page);
   }
   luaX_checksync(pthread_mutex_unlock(poolmutex(g, pool)));

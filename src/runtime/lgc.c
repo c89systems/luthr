@@ -1235,7 +1235,7 @@ static void resetweakstamps (global_State *g) {
     if (blockbytes > LUA_TABLE_INLINE_LIMIT &&
         pool != luaMP_sizeclass(sizeof(Table) + LUA_TABLE_FIXED_HASH_BYTES))
       continue;
-    for (page = g->sweep_pages[pool]; page != NULL; page = page->sweep_next) {
+    for (page = luaMP_poolhead(g, pool); page != NULL; page = page->next) {
       size_t offset, limit = luaMP_slotend(page);
       if (page->state != LUA_PAGE_OPEN || page->sweep_epoch == 0) continue;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
@@ -3693,7 +3693,7 @@ static void retire_pages (lua_State *L) {
   for (i = 0; i < pools; i++) {
     LuaAllocPage *page;
     unsigned pool = luaMP_sweeppool(i);
-    for (page = *luaMP_sweephead(g, pool); page != NULL; page = page->sweep_next) {
+    for (page = luaMP_poolhead(g, pool); page != NULL; page = page->next) {
       size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
       size_t offset, limit = luaMP_slotend(page);
       if (__atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) continue;

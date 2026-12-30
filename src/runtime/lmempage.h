@@ -89,9 +89,12 @@ typedef struct LuaUserdataPools {
 } LuaUserdataPools;
 
 LUAI_FUNC unsigned luaMP_sweepcount (struct global_State *g);
-LUAI_FUNC LuaAllocPage **luaMP_sweephead (struct global_State *g, unsigned pool);
+LUAI_FUNC LuaAllocPage *luaMP_poolhead (struct global_State *g, unsigned pool);
+LUAI_FUNC LuaAllocPage *luaMP_sweepstart (struct global_State *g, unsigned pool,
+                                        int young);
 LUAI_FUNC LuaAllocPage **luaMP_sweepcursor (struct global_State *g, unsigned pool);
 LUAI_FUNC pthread_mutex_t *luaMP_sweepmutex (struct global_State *g, unsigned pool);
+LUAI_FUNC void luaMP_untracksweep (struct global_State *g, LuaAllocPage *page);
 
 l_sinline unsigned luaMP_sweeppool (unsigned index) {
   return index < LUA_ALLOC_BINS ? index

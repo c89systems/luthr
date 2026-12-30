@@ -16,12 +16,14 @@
 _Static_assert(LUA_ALLOC_PAGE_MAX / sizeof(LuaAllocBlock) <= UINT16_MAX,
                "sweep slot ranges fit");
 
-/* The collector visits pages that have held collectable objects. The pool
-** mutex serializes cursor advancement against return of the backing page. */
+/* Full sweeps use the allocator's directory. Young sweeps keep a separate
+** queue so they can drop unowned mature pages. The pool mutex protects both
+** cursors against the return of a backing page. */
 static void findpage (global_State *g, LuaSweepWork *work, unsigned limit) {
   LuaSweepPlan *plan = &g->sweep_plan;
   unsigned pools = luaMP_sweepcount(g);
   unsigned inspected = 0;
+  int young = plan->kind == SWEEP_YOUNG;
   while (plan->page_pool < pools && inspected < limit) {
     unsigned pool = luaMP_sweeppool(plan->page_pool);
     pthread_mutex_t *mutex = luaMP_sweepmutex(g, pool);
@@ -30,10 +32,13 @@ static void findpage (global_State *g, LuaSweepWork *work, unsigned limit) {
     while (*cursor != NULL && inspected < limit) {
       LuaAllocPage *page = *cursor;
       uint64_t epoch = __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED);
-      *cursor = page->sweep_next;
+      *cursor = young ? page->sweep_next : page->next;
       inspected++;
-      if (page->state == LUA_PAGE_OPEN && epoch != 0 &&
-          (plan->kind != SWEEP_YOUNG || epoch >= plan->epoch)) {
+      if (page->state != LUA_PAGE_OPEN || epoch == 0) continue;
+      if (young && epoch < plan->epoch) {
+        if (page->owner == NULL) luaMP_untracksweep(g, page);
+      }
+      else {
         page->state = LUA_PAGE_SWEEPING;
         work->page = page;
         /* A birth in the next epoch already rules out bulk release.
@@ -117,7 +122,7 @@ void luaC_beginsweep (lua_State *L, unsigned kind, l_mem marked) {
     unsigned pools = luaMP_sweepcount(g);
     for (unsigned i = 0; i < pools; i++) {
       unsigned pool = luaMP_sweeppool(i);
-      *luaMP_sweepcursor(g, pool) = *luaMP_sweephead(g, pool);
+      *luaMP_sweepcursor(g, pool) = luaMP_sweepstart(g, pool, kind == SWEEP_YOUNG);
     }
   }
   __atomic_fetch_and(&g->world.control, ~cast(LuaWorldControl, AGEBITS),
@@ -373,6 +378,21 @@ static int finishmaintenance (lua_State *L, uint64_t epoch, int complete) {
   return finalize;
 }
 
+static void releasepageclaim (global_State *g, LuaSweepWork *work) {
+  LuaAllocPage *page = work->page;
+  pthread_mutex_t *mutex = luaMP_sweepmutex(g, page->pool);
+  luaX_checksync(pthread_mutex_lock(mutex));
+  page->state = LUA_PAGE_OPEN;
+  /* The entire page has returned its work, with no records awaiting
+  ** retry. An unowned page cannot receive allocations until reattachment. */
+  if (work->kind == SWEEP_YOUNG && work->first == 0 && work->retry == NULL &&
+      page->owner == NULL &&
+      __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) <= g->sweep_plan.epoch)
+    luaMP_untracksweep(g, page);
+  luaX_checksync(pthread_mutex_unlock(mutex));
+  work->page = NULL;
+}
+
 luaAT_entry(static, lu_mem, sweepbatch,
             (lua_State *L, unsigned limit, int advance, int complete),
             (L, limit, advance, complete)) {
@@ -405,13 +425,8 @@ luaAT_entry(static, lu_mem, sweepbatch,
     luaC_scansweep(L, &work);
     if (work.borrowing) luaHS_scanend(L);
     if (work.count != 0) scanned = work.count;
-    if (work.page != NULL && work.end == work.page->capacity) {
-      pthread_mutex_t *mutex = luaMP_sweepmutex(G(L), work.page->pool);
-      luaX_checksync(pthread_mutex_lock(mutex));
-      work.page->state = LUA_PAGE_OPEN;
-      luaX_checksync(pthread_mutex_unlock(mutex));
-      work.page = NULL;
-    }
+    if (work.page != NULL && work.end == work.page->capacity)
+      releasepageclaim(G(L), &work);
     frame.batch = 0;
     luaX_checksync(pthread_mutex_lock(&world->mutex));
     luaC_publishretired(L, &frame);
