@@ -6,15 +6,6 @@ if(NOT LUTHR_SERIAL_NATIVE_PAGES MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
     OR LUTHR_SERIAL_NATIVE_PAGES GREATER 256)
   message(FATAL_ERROR "LUTHR_SERIAL_NATIVE_PAGES must be between 0 and 256")
 endif()
-set(LUTHR_SERIAL_ARENA_KIB 0 CACHE STRING "Optional per-state standalone object arena in KiB")
-if(NOT LUTHR_SERIAL_ARENA_KIB MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
-    OR LUTHR_SERIAL_ARENA_KIB GREATER 256)
-  message(FATAL_ERROR "LUTHR_SERIAL_ARENA_KIB must be between 0 and 256")
-endif()
-math(EXPR serial_arena_remainder "${LUTHR_SERIAL_ARENA_KIB} % 4")
-if(NOT serial_arena_remainder EQUAL 0)
-  message(FATAL_ERROR "LUTHR_SERIAL_ARENA_KIB must be a multiple of 4")
-endif()
 set(LUTHR_SERIAL_HOST_HEAP_KIB 0 CACHE STRING "Optional per-state host-backed slab budget in KiB")
 if(NOT LUTHR_SERIAL_HOST_HEAP_KIB MATCHES "^(0|[1-9][0-9]?[0-9]?[0-9]?)$"
     OR LUTHR_SERIAL_HOST_HEAP_KIB GREATER 2048)
@@ -39,7 +30,7 @@ if(NOT LUTHR_SERIAL_CALLBACK_KIB MATCHES "^(0|[1-9][0-9]?)$"
   message(FATAL_ERROR "LUTHR_SERIAL_CALLBACK_KIB must be between 0 and 16")
 endif()
 set(serial_sources ${reference_sources})
-set(serial_units lapi.c lauxlib.c lbaselib.c lcode.c lcorolib.c ldblib.c ldebug.c ldo.c lfunc.c lgc.c liolib.c llex.c lmathlib.c lmem.c loadlib.c lobject.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
+set(serial_units lapi.c lauxlib.c lbaselib.c lcode.c lcorolib.c ldblib.c ldebug.c ldo.c lfunc.c lgc.c liolib.c llex.c lmathlib.c loadlib.c lobject.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
 set(serial_generated "${CMAKE_CURRENT_BINARY_DIR}/overlay")
 set(serial_originals)
@@ -61,7 +52,7 @@ add_custom_command(
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
   serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_recordloop.c
-  serial_callback.c serial_heap.c serial_hostheap.c serial_modloop.c)
+  serial_callback.c serial_hostheap.c serial_modloop.c)
 # Keep hot dispatch entries aligned as the compiler and loader change size.
 set_source_files_properties(
   "${serial_generated}/ldo.c" "${serial_generated}/lvm.c" "${serial_generated}/lmathlib.c"
@@ -80,7 +71,6 @@ target_compile_options(luthr_serial_objects PRIVATE ${luthr_tls_option})
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
   "$<$<CONFIG:Debug>:LUA_USE_APICHECK>"
   SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES}
-  SERIAL_ARENA_KIB=${LUTHR_SERIAL_ARENA_KIB}
   SERIAL_HOST_HEAP_KIB=${LUTHR_SERIAL_HOST_HEAP_KIB}
   SERIAL_DATE_LAYOUTS=${LUTHR_SERIAL_DATE_LAYOUTS})
 target_include_directories(luthr_serial_objects PRIVATE "${reference_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")

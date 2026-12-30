@@ -27,7 +27,6 @@ typedef struct SerialGlobal {
 LUAI_FUNC void serialcheckcstack(lua_State *L);
 LUAI_FUNC TStatus serialpcallc(lua_State *L, StkId func, int wanted,
                                lua_CFunction call);
-LUAI_FUNC void serialcallfinalizer(lua_State *L);
 
 l_sinline SerialThread *serialthread(lua_State *L) {
   return cast(SerialThread *, cast(lu_byte *, L) - offsetof(LX, l));

@@ -195,23 +195,8 @@ the interpreter leaves the usual suspended C frame and returns to
 interrupted metamethod or close operations use the full resume path.
 
 The standalone runtime uses the state's allocator by default.
-`LUTHR_SERIAL_ARENA_KIB` and `LUTHR_SERIAL_HOST_HEAP_KIB` both default to
-zero. Set a positive value when configuring the build to enable that
-allocation layout. Set both options to zero to use the state's allocator
-in a build directory that previously enabled either arena.
-
-With `LUTHR_SERIAL_ARENA_KIB` enabled, states using `luaL_alloc` can
-allocate short strings, small tables, userdata and coroutine objects
-from a bounded arena. It uses size classes, as in the
-[parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot
-becomes available to its size class after collection. Live objects keep
-their addresses, and allocations outside the arena use the normal Lua
-allocator. The arena reserves storage on demand and belongs to the state,
-including all its coroutines. Switching to a custom allocator routes new
-allocations through it. The state releases its arena at close.
-`LUTHR_SERIAL_ARENA_KIB` accepts multiples of 4 up to 256 KiB per state.
-The allocation directory is separate. Lua's live-byte count includes occupied
-objects. Process memory measurements include the arena's unused space.
+`LUTHR_SERIAL_HOST_HEAP_KIB` defaults to zero. Set it to zero in any build
+used to benchmark LoneJSON.
 
 With `LUTHR_SERIAL_HOST_HEAP_KIB` enabled, states created with a custom
 allocator can group small objects and buffers in 4 KiB pages obtained
@@ -233,11 +218,8 @@ allocation sizes.
 The host allocator accounts for physical pages, metadata, and individual
 blocks.
 
-The collector shares a protected entry across finalizers within the
-current GC work budget. Each finalizer is looked up at the time of its
-call. An error unwinds and reports its warning before the collector
-resumes finalization. C reference allocation and release update the
-reference table's live links directly when they are array entries.
+C reference allocation and release update the reference table's live
+links directly when they are array entries.
 
 ```sh
 cmake --build build/release --target check_serial_machine --parallel 1

@@ -2,8 +2,10 @@
 
 #include "lprefix.h"
 
+#include <stdint.h>
 #include <string.h>
 
+#include "lauxlib.h"
 #include "serial_stack.h"
 
 enum { HOST_HEAP_MIN_LIVE = 32 * 1024 };
@@ -118,8 +120,8 @@ static int growtail(HostPage *page, HostBlock *slot, size_t size) {
   return 1;
 }
 
-void *serialhost_alloc(void *data, void *block, size_t oldsize,
-                       size_t newsize) {
+static void *serialhost_alloc(void *data, void *block, size_t oldsize,
+                              size_t newsize) {
   global_State *g = data;
   SerialHeap *heap = &cast(SerialGlobal *, g)->heap;
   if (block == NULL && newsize == 0)
@@ -152,7 +154,24 @@ void *serialhost_alloc(void *data, void *block, size_t oldsize,
   return grown;
 }
 
-void serialhost_close(SerialHeap *heap) {
+void serialheap_allocator(global_State *g, SerialHeap *heap, lua_Alloc alloc,
+                          void *data) {
+  heap->allocator = alloc;
+  heap->allocator_data = data;
+  g->frealloc = heap->host_allocations ? serialhost_alloc : alloc;
+  g->ud = heap->host_allocations ? (void *)g : data;
+}
+
+void serialheap_init(global_State *g, SerialHeap *heap, lua_Alloc alloc,
+                     void *data) {
+  memset(heap, 0, sizeof(*heap));
+#if !defined(EMERGENCYGCTESTS)
+  heap->host_allocations = SERIAL_HOST_PAGES != 0 && alloc != luaL_alloc;
+#endif
+  serialheap_allocator(g, heap, alloc, data);
+}
+
+void serialheap_close(SerialHeap *heap) {
   SerialHostHeap *host = heap->host;
   if (host != NULL) {
     lua_assert(host->pages == 0);

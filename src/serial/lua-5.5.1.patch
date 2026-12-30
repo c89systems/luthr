@@ -531,7 +531,7 @@
    L->nCcalls += inc;
    if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
      checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
-@@ -779,11 +1005,50 @@
+@@ -779,12 +1005,26 @@
  }
 
 
@@ -553,36 +553,12 @@
  */
  void luaD_callnoyield (lua_State *L, StkId func, int nResults) {
    ccall(L, func, nResults, nyci);
-+}
-+
-+
-+void serialcallfinalizer (lua_State *L) {
-+  StkId func = L->top.p - 2;
-+  const TValue *value = s2v(func);
-+  lua_CFunction call = ttislcf(value) ? fvalue(value) :
-+                       ttisCclosure(value) ? clCvalue(value)->f : NULL;
-+  if (call == NULL) {
-+    ccall(L, func, 0, nyci);
-+    return;
-+  }
-+  checkserialstack(L);
-+  L->nCcalls += nyci;
-+  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
-+    checkstackp(L, 0, func);
-+    luaE_checkcstack(L);
-+  }
-+  CallInfo *frame;
-+  int results = runCframe(L, func, 1, call, &frame);
-+  if (l_likely(L->hookmask == 0 && !(frame->callstatus & CIST_TBC))) {
-+    L->top.p = frame->func.p;
-+    L->ci = frame->previous;
-+  }
-+  else luaD_poscall(L, frame, results);
-+  L->nCcalls -= nyci;
  }
++
 
 
-@@ -874,6 +1139,8 @@
+ /*
+@@ -874,6 +1114,8 @@
      else {  /* Lua function */
        luaV_finishOp(L);  /* finish interrupted instruction */
        luaV_execute(L, ci);  /* execute down to higher C 'boundary' */
@@ -591,7 +567,7 @@
      }
    }
  }
-@@ -923,6 +1190,7 @@
+@@ -923,6 +1165,7 @@
      ccall(L, firstArg - 1, LUA_MULTRET, 0);  /* just call its body */
    else {  /* resuming from previous yield */
      lua_assert(L->status == LUA_YIELD);
@@ -599,7 +575,7 @@
      L->status = LUA_OK;  /* mark that it is running (again) */
      if (isLua(ci)) {  /* yielded inside a hook? */
        /* undo increment made by 'luaG_traceexec': instruction was not
-@@ -931,6 +1199,16 @@
+@@ -931,6 +1174,16 @@
        ci->u.l.savedpc--;
        L->top.p = firstArg;  /* discard arguments */
        luaV_execute(L, ci);  /* just continue running Lua code */
@@ -616,7 +592,7 @@
      }
      else {  /* 'common' yield */
        if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
-@@ -941,7 +1219,8 @@
+@@ -941,7 +1194,8 @@
        }
        luaD_poscall(L, ci, n);  /* finish 'luaD_call' */
      }
@@ -626,7 +602,7 @@
    }
  }
 
-@@ -983,7 +1262,9 @@
+@@ -983,7 +1237,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -637,7 +613,7 @@
     /* continue running after recoverable errors */
    status = precover(L, status);
    if (l_likely(!errorstatus(status)))
-@@ -1075,6 +1356,17 @@
+@@ -1075,6 +1331,17 @@
  }
 
 
@@ -655,7 +631,7 @@
  /*
  ** Call the C function 'func' in protected mode, restoring basic
  ** thread information ('allowhook', etc.) and in particular
-@@ -1088,17 +1380,52 @@
+@@ -1088,17 +1355,52 @@
    ptrdiff_t old_errfunc = L->errfunc;
    L->errfunc = ef;
    status = luaD_rawrunprotected(L, func, u);
@@ -715,7 +691,7 @@
 
 
  /*
-@@ -1122,20 +1449,24 @@
+@@ -1122,20 +1424,24 @@
  }
 
 
@@ -747,7 +723,7 @@
    c = zgetc(p->z);  /* read first character */
    if (c == LUA_SIGNATURE[0]) {
      int fixed = 0;
-@@ -1143,11 +1474,11 @@
+@@ -1143,11 +1449,11 @@
        fixed = 1;
      else
        checkmode(L, mode, "binary");
@@ -761,7 +737,7 @@
    }
    L->top.p = restorestack(L, otop);  /* restore stack */
    setclLvalue2s(L, L->top.p++, cl);  /* push closure */
-@@ -1157,7 +1488,7 @@
+@@ -1157,7 +1463,7 @@
 
 
  /*
@@ -770,7 +746,7 @@
  ** temporarily in the stack, as luaH_set may call an emergency GC.
  ** Then, add it in the table with itself as its key.
  */
-@@ -1174,6 +1505,13 @@
+@@ -1174,6 +1480,13 @@
                                              const char *mode) {
    struct SParser p;
    TStatus status;
@@ -784,7 +760,7 @@
    incnny(L);  /* cannot yield during parsing */
    p.z = z; p.name = name; p.mode = mode;
    p.dyd.actvar.arr = NULL; p.dyd.actvar.size = 0;
-@@ -1181,6 +1519,7 @@
+@@ -1181,6 +1494,7 @@
    p.dyd.label.arr = NULL; p.dyd.label.size = 0;
    luaZ_initbuffer(L, &p.buff);
    status = luaD_pcall(L, f_parser, &p, savestack(L, L->top.p), L->errfunc);
@@ -1812,21 +1788,7 @@
  #include "lstring.h"
  #include "ltable.h"
  #include "ltm.h"
-@@ -296,7 +298,12 @@
- */
- GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
-   global_State *g = G(L);
--  char *p = cast_charp(luaM_newobject(L, novariant(tt), sz));
-+  char *p = NULL;
-+  if (tt == LUA_VTABLE || tt == LUA_VUSERDATA || tt == LUA_VTHREAD ||
-+      tt == LUA_VSHRSTR)
-+    p = serialheap_take(&cast(SerialGlobal *, g)->heap, sz);
-+  if (p != NULL) g->GCdebt -= cast(l_mem, sz);
-+  else p = cast_charp(luaM_newobject(L, novariant(tt), sz));
-   GCObject *o = cast(GCObject *, p + offset);
-   o->marked = luaC_white(g);
-   o->tt = tt;
-@@ -437,11 +444,36 @@
+@@ -437,11 +439,36 @@
  ** 'GCmarked' is initialized to count the total number of live bytes
  ** during a cycle.
  */
@@ -1863,117 +1825,7 @@
    markmt(g);
    markbeingfnz(g);  /* mark any finalizing object left from previous cycle */
  }
-@@ -959,47 +991,70 @@
- }
-
-
--static void dothecall (lua_State *L, void *ud) {
--  UNUSED(ud);
--  luaD_callnoyield(L, L->top.p - 2, 0);
--}
--
--
--static void GCTM (lua_State *L) {
-+/* A GC slice shares its protected entry across successful finalizers.
-+** Each callback still gets its own call frame and sees live metamethods.
-+** An error exits the protected entry before its warning is delivered. */
-+typedef struct FinalizerBatch {
-+  l_mem remaining;
-+  lu_byte oldstop;
-+  int paced;
-+} FinalizerBatch;
-+
-+
-+l_sinline void leavefinalizer (lua_State *L, FinalizerBatch *batch) {
-+  L->ci->callstatus &= ~CIST_FIN;
-+  G(L)->gcstp = batch->oldstop;
-+}
-+
-+
-+static void runfinalizerbatch (lua_State *L, void *ud) {
-+  FinalizerBatch *batch = cast(FinalizerBatch *, ud);
-   global_State *g = G(L);
--  const TValue *tm;
--  TValue v;
--  lua_assert(!g->gcemergency);
--  setgcovalue(L, &v, udata2finalize(g));
--  tm = luaT_gettmbyobj(L, &v, TM_GC);
--  if (!notm(tm)) {  /* is there a finalizer? */
--    TStatus status;
--    lu_byte oldah = L->allowhook;
--    lu_byte oldgcstp  = g->gcstp;
--    g->gcstp |= GCSTPGC;  /* avoid GC steps */
--    L->allowhook = 0;  /* stop debug hooks during GC metamethod */
--    setobj2s(L, L->top.p++, tm);  /* push finalizer... */
--    setobj2s(L, L->top.p++, &v);  /* ... and its argument */
--    L->ci->callstatus |= CIST_FIN;  /* will run a finalizer */
--    status = luaD_pcall(L, dothecall, NULL, savestack(L, L->top.p - 2), 0);
--    L->ci->callstatus &= ~CIST_FIN;  /* not running a finalizer anymore */
--    L->allowhook = oldah;  /* restore hooks */
--    g->gcstp = oldgcstp;  /* restore state */
--    if (l_unlikely(status != LUA_OK)) {  /* error while running __gc? */
--      luaE_warnerror(L, "__gc");
--      L->top.p--;  /* pops error object */
--    }
--  }
--}
--
--
--/*
--** call all pending finalizers
--*/
-+  while (batch->remaining > 0 && g->tobefnz != NULL) {
-+    if (batch->paced) {
-+      if (g->gcstate != GCScallfin || g->gcemergency) break;
-+      g->gcstopem = 1;  /* preserve the incremental stack-growth rule */
-+      int ready = luaD_checkminstack(L);
-+      g->gcstopem = 0;
-+      if (!ready) break;
-+    }
-+    --batch->remaining;
-+    TValue object;
-+    lua_assert(!g->gcemergency);
-+    setgcovalue(L, &object, udata2finalize(g));
-+    const TValue *method = luaT_gettmbyobj(L, &object, TM_GC);
-+    if (notm(method)) continue;
-+    batch->oldstop = g->gcstp;
-+    g->gcstp |= GCSTPGC;
-+    setobj2s(L, L->top.p++, method);
-+    setobj2s(L, L->top.p++, &object);
-+    L->ci->callstatus |= CIST_FIN;
-+    serialcallfinalizer(L);
-+    leavefinalizer(L, batch);
-+  }
-+}
-+
-+
-+static l_mem callfinalizers (lua_State *L, l_mem limit, int paced) {
-+  global_State *g = G(L);
-+  FinalizerBatch batch = { .remaining = limit, .paced = paced };
-+  while (batch.remaining > 0 && g->tobefnz != NULL) {
-+    lu_byte oldhook = L->allowhook;
-+    L->allowhook = 0;  /* also suppress hooks while unwinding __close */
-+    TStatus status = luaD_pcall(L, runfinalizerbatch, &batch,
-+                               savestack(L, L->top.p), 0);
-+    L->allowhook = oldhook;
-+    if (l_likely(status == LUA_OK)) break;
-+    leavefinalizer(L, &batch);
-+    luaE_warnerror(L, "__gc");
-+    L->top.p--;
-+  }
-+  return limit - batch.remaining;
-+}
-+
-+
- static void callallpendingfinalizers (lua_State *L) {
--  global_State *g = G(L);
--  while (g->tobefnz)
--    GCTM(L);
-+  callfinalizers(L, MAX_LMEM, 0);
- }
-
-
-@@ -1549,8 +1604,12 @@
+@@ -1549,8 +1576,12 @@
    lua_assert(!iswhite(mainthread(g)));
    g->gcstate = GCSatomic;
    markobject(g, L);  /* mark running thread */
@@ -1986,50 +1838,6 @@
    markmt(g);  /* mark global metatables */
    propagateall(g);  /* empties 'gray' list */
    /* remark occasional upvalues of (maybe) dead threads */
-@@ -1614,7 +1673,7 @@
- #define step2minor	-1  /* moved to minor collections */
-
-
--static l_mem singlestep (lua_State *L, int fast) {
-+static l_mem singlestep (lua_State *L, int fast, l_mem budget) {
-   global_State *g = G(L);
-   l_mem stepresult;
-   lua_assert(!g->gcstopem);  /* collector is not reentrant */
-@@ -1667,11 +1726,13 @@
-       break;
-     }
-     case GCScallfin: {  /* call finalizers */
--      if (g->tobefnz && !g->gcemergency && luaD_checkminstack(L)) {
-+      l_mem finished = 0;
-+      if (g->tobefnz && !g->gcemergency) {
-+        l_mem limit = fast ? MAX_LMEM / CWUFIN : 1 + (budget - 1) / CWUFIN;
-         g->gcstopem = 0;  /* ok collections during finalizers */
--        GCTM(L);  /* call one finalizer */
--        stepresult = CWUFIN;
-+        finished = callfinalizers(L, limit, 1);
-       }
-+      if (finished > 0) stepresult = finished * CWUFIN;
-       else {  /* no more finalizers or emergency mode or not enough stack
-                  to run finalizers */
-         g->gcstate = GCSpause;  /* finish collection */
-@@ -1695,7 +1756,7 @@
-   global_State *g = G(L);
-   lua_assert(g->gckind == KGC_INC);
-   while (state != g->gcstate)
--    singlestep(L, fast);
-+    singlestep(L, fast, CWUFIN);
- }
-
-
-@@ -1713,7 +1774,7 @@
-   l_mem stres;
-   int fast = (work2do == 0);  /* special case: do a full collection */
-   do {  /* repeat until enough work */
--    stres = singlestep(L, fast);  /* perform one single step */
-+    stres = singlestep(L, fast, work2do);
-     if (stres == step2minor)  /* returned to minor collections? */
-       return;  /* nothing else to be done here */
-     else if (stres == step2pause || (stres == atomicstep && !fast))
 --- a/llex.c
 +++ b/llex.c
 @@ -25,6 +25,7 @@
@@ -2141,26 +1949,6 @@
              return TK_NAME;
            }
          }
---- a/lmem.c
-+++ b/lmem.c
-@@ -20,6 +20,7 @@
- #include "lmem.h"
- #include "lobject.h"
- #include "lstate.h"
-+#include "serial_stack.h"
-
-
-
-@@ -150,7 +151,8 @@
- void luaM_free_ (lua_State *L, void *block, size_t osize) {
-   global_State *g = G(L);
-   lua_assert((osize == 0) == (block == NULL));
--  callfrealloc(g, block, osize, 0);
-+  if (!serialheap_reclaim(&cast(SerialGlobal *, g)->heap, block, osize))
-+    callfrealloc(g, block, osize, 0);
-   g->GCdebt += cast(l_mem, osize);
- }
-
 --- a/lundump.c
 +++ b/lundump.c
 @@ -24,6 +24,8 @@
