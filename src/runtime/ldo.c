@@ -321,7 +321,7 @@ l_sinline __attribute__((always_inline)) TStatus finishprotected (lua_State *L,
     luaW_restore(L, unwind->world_scope, unwind->native_depth);
   }
   L->errorJmp = lj->previous;  /* restore old error handler */
-  L->nCcalls = oldnCcalls;
+  luaE_setcalls(L, oldnCcalls);
   if (l_unlikely(status != LUA_OK))
     context->overflow = unwind->luthr_stack_overflow;
   return status;
@@ -351,7 +351,7 @@ l_sinline __attribute__((always_inline)) void protectstack (lua_State *L,
 
 static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
                               NativeStackContext *context) {
-  l_uint32 oldnCcalls = L->nCcalls;
+  l_uint32 oldnCcalls = luaE_calldepth(L);
   LuaUnwindState unwind;
   lua_longjmp lj;
   LuaExecution *execution = context->execution;
@@ -1305,8 +1305,7 @@ CallInfo *luaD_precall (lua_State *L, StkId func, int nresults) {
 */
 l_sinline StkId entercall (lua_State *L, StkId func, l_uint32 inc) {
   luaD_checknativestack(L);
-  L->nCcalls += inc;
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
+  if (l_unlikely(luaE_adjustcalls(L, inc) >= LUAI_MAXCCALLS)) {
     checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
     luaE_checkcstack(L);
   }
@@ -1352,7 +1351,7 @@ static __attribute__((noinline)) NativeStackContext *startloopnative (
   context = luaW_trynativeframe(L, func, status);
   if (context == NULL) {
     L->top.p = top;
-    L->nCcalls -= method;
+    luaE_adjustcalls(L, -cast(l_uint32, method));
     ++L->poll_remaining;
   }
   return context;
@@ -1380,7 +1379,7 @@ static __attribute__((noinline)) int finishloopnative (
     checkreturn(L);
   }
   else luaD_poscall(L, ci, n);
-  L->nCcalls -= method;
+  luaE_adjustcalls(L, -cast(l_uint32, method));
   if (l_unlikely(L->task_nursery_pending)) L->poll_remaining = 1;
   frame->base = caller->func.p + 1;
   if (method) setobjs2s(L, frame->base + GETARG_A(*at), --L->top.p);
@@ -1554,7 +1553,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   int method = kind == TABLE_INDEX || kind == USERDATA_INDEX;
   int n;
   --L->poll_remaining;
-  L->nCcalls += method;
+  luaE_adjustcalls(L, method);
   caller->u.l.rootpc = at;
   caller->u.l.savedpc = at + 1;
   if (frame->detached != NULL) {
@@ -1619,7 +1618,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       /* Count-only hooks still maintain the return PC for line hooks. */
       if (counted) L->oldpc = pcRel(caller->u.l.savedpc, frame->closure->p);
       L->ci = caller;
-      L->nCcalls -= method;
+      luaE_adjustcalls(L, -cast(l_uint32, method));
       frame->base = base;
       frame->detached = context;
       return 1;
@@ -2196,7 +2195,7 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
     StkId func, StkId top, const Instruction *at, int wanted, unsigned storage,
     TStatus *status) {
   CallInfo *ci;
-  L->nCcalls += nyci;
+  luaE_adjustcalls(L, nyci);
   ci = luaD_initframe(L, L->ci->next, func, cast_uint(wanted + 1), top);
   ci->callstatus |= CIST_FRESH;
   luaD_initluaframe(ci, at);
@@ -2208,7 +2207,7 @@ static __attribute__((noinline)) void resumecompiledstack (lua_State *L,
     *status = pcallfrom(L, L->ci->previous, continuecompiled, NULL,
                         savestack(L, L->ci->func.p), 0);
   else continuecompiled(L, NULL);
-  L->nCcalls -= nyci;
+  luaE_adjustcalls(L, -cast(l_uint32, nyci));
   adjustresults(L, wanted);
   lua_unlock(L);
 }
@@ -2492,14 +2491,14 @@ l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc,
         ((L->callback_active && ci_func(ci)->p->read_ticks &&
           luaD_tryreadframe(L, ci)) ||
          (L->host_cache && hostfieldentry(L, ci)))) {
-      L->nCcalls -= inc;
+      luaE_adjustcalls(L, -cast(l_uint32, inc));
       return;
     }
 #endif
     if (luaV_execute(L, ci) && !returnyield)
       luaD_throw(L, LUA_YIELD);  /* unwind a caller using the C API */
   }
-  L->nCcalls -= inc;
+  luaE_adjustcalls(L, -cast(l_uint32, inc));
 }
 
 /* Method lookup already resolved an opaque light C function. Keep the
@@ -2508,7 +2507,7 @@ void luaD_calllightmethod (lua_State *L, StkId func, lua_CFunction method) {
   l_uint32 inc = isLuacode(L->ci) ? 1 : nyci;
   func = entercall(L, func, inc);
   luaD_precallC(L, func, 1 + 1, method, 0);
-  L->nCcalls -= inc;
+  luaE_adjustcalls(L, -cast(l_uint32, inc));
 }
 
 
@@ -2755,10 +2754,10 @@ CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
       co->stack_last.p - co->top.p <= nargs ||
       (wanted >= 0 && wanted > L->ci->top.p - func))
     return NULL;
-  *previous = co->nCcalls;
-  co->nCcalls = calls + 1;
+  *previous = luaE_calldepth(co);
+  luaE_setcalls(co, calls + 1);
   yielded = yieldframe(co);
-  if (yielded == NULL) co->nCcalls = *previous;
+  if (yielded == NULL) luaE_setcalls(co, *previous);
   return yielded;
 #else
   UNUSED(L); UNUSED(co); UNUSED(func); UNUSED(nargs); UNUSED(status);
@@ -2777,7 +2776,7 @@ int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
   int i, count, wanted = get_nresults(status);
   if (yielded == NULL) return -1;
   if (!luaJ_resumeyield(co, yielded)) {
-    co->nCcalls = previous_calls;
+    luaE_setcalls(co, previous_calls);
     return -1;
   }
   count = yielded->u2.nyield;
@@ -2851,10 +2850,11 @@ __attribute__((noinline)) int luaD_resume (lua_State *L, l_uint32 calls,
   }
   else if (L->status != LUA_YIELD)  /* ended with errors? */
     return resume_error(L, "cannot resume dead coroutine", nargs);
-  L->nCcalls = calls;
-  if (getCcalls(L) >= LUAI_MAXCCALLS)
+  if (l_unlikely(calls >= LUAI_MAXCCALLS)) {
+    luaE_setcalls(L, calls);
     return resume_error(L, "C stack overflow", nargs);
-  L->nCcalls++;
+  }
+  luaE_setcalls(L, calls + 1);
   L->resume_active = 1;
   luai_userstateresume(L, nargs);
   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -2877,7 +2877,7 @@ static __attribute__((noinline)) TStatus runboundedprotected (
     lua_State *L, NativeStackContext *context, const LuaUnwindState *unwind,
     Pfunc body, void *data, const int *committed) {
   LuaExecution *execution = context->execution;
-  l_uint32 oldnCcalls = L->nCcalls;
+  l_uint32 oldnCcalls = luaE_calldepth(L);
   lua_longjmp lj;
   pthread_t carrier = L->errorJmp ? L->errorJmp->carrier : pthread_self();
   protectstack(L, &lj, context, execution, unwind, carrier);
@@ -2891,7 +2891,7 @@ static __attribute__((noinline)) TStatus runboundedprotected (
     if (execution != NULL) execution->protected = lj.execution_previous;
     L->reclaiming = unwind->reclaiming;
     L->errorJmp = lj.previous;
-    L->nCcalls = oldnCcalls;
+    luaE_setcalls(L, oldnCcalls);
     return LUA_OK;
   }
   return finishprotected(L, &lj, oldnCcalls);
@@ -3071,7 +3071,7 @@ int luaD_tryreadframe (lua_State *L, CallInfo *ci) {
 static FIELD_SEQUENCE void runinitial (lua_State *L, void *ud) {
   CallInfo *ci = L->ci;
   /* runprotected restores the original depth on success and on error. */
-  if (!L->resume_active) L->nCcalls += nyci;
+  if (!L->resume_active) luaE_adjustcalls(L, nyci);
   if (!startfields(L, ci, cast(InitialFields *, ud))) {
     luaD_checknativestack(L);
     if (luaV_execute(L, ci) && !L->resume_active) luaD_throw(L, LUA_YIELD);
@@ -3114,7 +3114,7 @@ l_sinline __attribute__((always_inline)) int initialfields (
   ci->callstatus |= CIST_FRESH;
   if (resume) {
     L->resume_active = 1;
-    L->nCcalls = 1;
+    luaE_setcalls(L, 1);
   }
   return 1;
 }
@@ -3152,7 +3152,7 @@ int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
   done = hostcall(L, context, nargs, wanted, resumed);
   if (done == LUA_READ_FIELDS) return done;
   if (done > 0 && resumed) {
-    L->nCcalls = 1;
+    luaE_setcalls(L, 1);
     if (L->host_cache) luaE_returnhostcache(L);
   }
   luaX_leavesharedread(L);
@@ -3188,7 +3188,7 @@ static __attribute__((noinline)) int resumemanaged (lua_State *L,
 
 LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
                         int *nresults) {
-  l_uint32 calls = from == NULL ? 0 : luaX_parentcalls(from);
+  l_uint32 calls = from == NULL ? 0 : getCcalls(from);
 #if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
   /* The read path commits a C depth of one. An idle parent supplies the
   ** same starting depth as a host that omitted the parent. */
@@ -3441,13 +3441,13 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
   olderr = L->errfunc;
   allowhooks = L->allowhook;
   L->errfunc = 0;
-  L->nCcalls += nyci;
+  luaE_adjustcalls(L, nyci);
   luaD_initframe(L, caller->next, func, cast_uint(nresults + 1) | CIST_C,
                     L->top.p + LUA_MINSTACK);
   lua_assert(context->api_region == NULL);
   *status = runboundedprotected(L, context, &detachedunwind, f_nativeprotected,
                                 &call, &call.bounded_return);
-  L->nCcalls -= nyci;
+  luaE_adjustcalls(L, -cast(l_uint32, nyci));
   if (l_unlikely(*status != LUA_OK))
     *status = recovercall(L, caller, allowhooks, top, *status);
   L->errfunc = olderr;
@@ -3946,7 +3946,7 @@ LUA_SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
   luaQ_leavecall(L, &call);
   api_checknelems(L, n);
   luaD_poscall(L, L->ci, n);
-  L->nCcalls -= nyci;
+  luaE_adjustcalls(L, -cast(l_uint32, nyci));
 }
 #endif
 

@@ -452,6 +452,37 @@ static void *hold_gate(void *argument) {
   return NULL;
 }
 
+static int report_call_depth(lua_State *state) {
+  lua_pushinteger(state, getCcalls(state));
+  lua_pushboolean(state, lua_isyieldable(state));
+  return 2;
+}
+
+static void parent_depth(lua_State *parent, struct fixture *fixture) {
+  pthread_t holder;
+  int results;
+  lua_State *child = lua_newthread(parent);
+  lua_pushcfunction(child, report_call_depth);
+  luaX_lockstate(parent);
+  l_uint32 depth = luaE_calldepth(parent);
+  luaE_setcalls(parent, 2 * nyci);
+  luaX_unlockstate(parent);
+  fixture->state = parent;
+  require(pthread_create(&holder, NULL, hold_gate, fixture) == 0);
+  wait_flag(fixture, &fixture->paused);
+  /* Resume and close can read the parent depth while another carrier
+   * retains the parent's stack. Their value operations use the child. */
+  require(lua_resume(child, parent, 0, &results) == LUA_OK);
+  require(results == 2 && lua_tointeger(child, 1) == 3 && lua_toboolean(child, 2));
+  require(lua_closethread(child, parent) == LUA_OK && lua_gettop(child) == 0);
+  resume_owner(fixture);
+  require(pthread_join(holder, NULL) == 0);
+  require(lua_gettop(parent) == 2 && lua_tointeger(parent, 2) == 42);
+  luaX_lockstate(parent);
+  luaE_setcalls(parent, depth);
+  luaX_unlockstate(parent);
+}
+
 static void *stop_world(void *argument) {
   lua_State *state = argument;
   struct fixture *fixture = current;
@@ -593,6 +624,8 @@ int main(int argc, char **argv) {
     world_stop(state, &fixture);
   } else if (strncmp(argv[1], "dormant_", 8) == 0) {
     dormant(state, &fixture);
+  } else if (strncmp(argv[1], "parent_depth_", 13) == 0) {
+    parent_depth(state, &fixture);
   } else if (strncmp(argv[1], "bounded_", 8) == 0) {
     fixture.mode = BOUNDED;
     bounded_handoff(state, &fixture);

@@ -266,7 +266,6 @@ LUAI_FUNC void luaX_unlockpair (lua_State *first, lua_State *second);
 LUAI_FUNC void luaX_transferpair (lua_State *caller, lua_State *callee);
 LUAI_FUNC void luaX_releaseparent (lua_State *child);
 LUAI_FUNC int luaX_joinpair (lua_State *owner, lua_State *other);
-LUAI_FUNC l_uint32 luaX_parentcalls (lua_State *from);
 LUAI_FUNC void luaX_checksync (int status);
 LUAI_FUNC void luaX_poll (lua_State *L);
 /* Caller publishes live stack values before a possible collector handoff.

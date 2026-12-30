@@ -82,17 +82,17 @@ typedef struct CallInfo CallInfo;
 
 
 /* true if this thread does not have non-yieldable calls in the stack */
-#define yieldable(L)		(((L)->nCcalls & 0xffff0000) == 0)
+#define yieldable(L)		((luaE_calldepth(L) & 0xffff0000) == 0)
 
 /* real number of C calls */
-#define getCcalls(L)	((L)->nCcalls & 0xffff)
+#define getCcalls(L)	(luaE_calldepth(L) & 0xffff)
 
 
 /* Increment the number of non-yieldable calls */
-#define incnny(L)	((L)->nCcalls += 0x10000)
+#define incnny(L)	luaE_adjustcalls(L, 0x10000u)
 
 /* Decrement the number of non-yieldable calls */
-#define decnny(L)	((L)->nCcalls -= 0x10000)
+#define decnny(L)	luaE_adjustcalls(L, -0x10000u)
 
 /* Non-yieldable call increment */
 #define nyci	(0x10000 | 1)
@@ -537,6 +537,23 @@ struct lua_State {
   unsigned wake_burst;  /* saturating host wake count across partial flushes */
   CallInfo frames[2];  /* first activation and its first nested call */
 };
+
+/* A coroutine operation may read the parent depth without accessing its
+** frame or heap. The gate still serializes writers, so an adjustment needs
+** only a load and store of the counter word. */
+l_sinline l_uint32 luaE_calldepth (const lua_State *L) {
+  return __atomic_load_n(&L->nCcalls, __ATOMIC_RELAXED);
+}
+
+l_sinline void luaE_setcalls (lua_State *L, l_uint32 calls) {
+  __atomic_store_n(&L->nCcalls, calls, __ATOMIC_RELAXED);
+}
+
+l_sinline l_uint32 luaE_adjustcalls (lua_State *L, l_uint32 change) {
+  l_uint32 depth = luaE_calldepth(L) + change;
+  luaE_setcalls(L, depth);
+  return depth & 0xffffu;
+}
 
 
 /*

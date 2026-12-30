@@ -246,7 +246,8 @@ target_link_options(stack_admission_test PRIVATE -Wl,--wrap=luaW_enter -Wl,--wra
 foreach(case IN ITEMS fifo_incremental fifo_generational fifo_stack_incremental fifo_stack_generational retire_incremental retire_generational
     reuse_incremental reuse_generational world_stop_incremental world_stop_generational
     rendezvous_incremental rendezvous_generational grow_incremental grow_generational
-    dormant_incremental dormant_generational bounded_incremental bounded_generational)
+    dormant_incremental dormant_generational bounded_incremental bounded_generational
+    parent_depth_incremental parent_depth_generational)
   add_test(NAME stack_admission_${case} COMMAND stack_admission_test ${case})
   set_tests_properties(stack_admission_${case} PROPERTIES
     LABELS "unit;runtime;parallel;memcheck" TIMEOUT 15)

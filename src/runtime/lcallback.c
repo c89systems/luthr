@@ -136,17 +136,17 @@ static void protectedinvoke (lua_State *L, void *context) {
     NativeStackContext *native;
     luaD_checknativestack(L);
     setobj2s(L, L->top.p++, &call->callback->function);
-    L->nCcalls += nyci;
+    luaE_adjustcalls(L, nyci);
     native = luaW_trynativeframe(L, function, 1);
     if (native != NULL) {
       call->invoke(L, call->context);
       luaW_returnnative(L, NULL, native);
       if (l_unlikely(luaTK_hasstops(L))) luaTK_checkstop(L);
       luaD_poscall(L, L->ci, 0);
-      L->nCcalls -= nyci;
+      luaE_adjustcalls(L, -cast(l_uint32, nyci));
       return;
     }
-    L->nCcalls -= nyci;
+    luaE_adjustcalls(L, -cast(l_uint32, nyci));
     --L->top.p;
   }
 #endif

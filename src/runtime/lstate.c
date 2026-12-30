@@ -347,9 +347,9 @@ void luaE_checkcstack (lua_State *L) {
 
 
 LUAI_FUNC void luaE_incCstack (lua_State *L) {
-  L->nCcalls++;
+  l_uint32 calls = luaE_adjustcalls(L, 1);
   luaD_checknativestack(L);
-  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS))
+  if (l_unlikely(calls >= LUAI_MAXCCALLS))
     luaE_checkcstack(L);
 }
 
@@ -824,7 +824,7 @@ lua_State *luaE_spawnthread (lua_State *L, int entries, int linger,
 void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
   int count = getbasehookcount(L);
   resetCI(thread);
-  thread->nCcalls = 0;
+  luaE_setcalls(thread, 0);
   thread->oldpc = 0;
   thread->allowhook = 1;
   thread->poll_remaining = 1024;
@@ -1003,7 +1003,7 @@ TStatus luaE_resetthread (lua_State *L, TStatus status) {
 LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   TStatus status;
   TString *error = NULL;
-  l_uint32 calls = luaX_parentcalls(from);
+  l_uint32 calls = from == NULL ? 0 : getCcalls(from);
   lua_lock(L);
   if (L->callback_active != 0)
     error = L->callback_owner->close_error;
@@ -1019,7 +1019,7 @@ LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   }
   L->close_active++;
   if (L == from && L->close_active == 1) luaSC_workerselfclose(L);
-  L->nCcalls = calls;
+  luaE_setcalls(L, calls);
   status = luaE_resetthread(L, L->status);
   L->trim_calls = L->call_blocks != NULL;
   L->close_active--;

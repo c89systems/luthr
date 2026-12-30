@@ -1611,7 +1611,7 @@ const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
     L->poll_remaining -= plan.count;
   }
  restore:
-  if (next == NULL) co->nCcalls = previous_calls;
+  if (next == NULL) luaE_setcalls(co, previous_calls);
  release:
   luaX_transferpair(co, L);
   return next;

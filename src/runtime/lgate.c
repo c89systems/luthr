@@ -1205,31 +1205,6 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
   return 1;
 }
 
-l_uint32 luaX_parentcalls (lua_State *from) {
-  l_uint32 calls = 0;
-  if (from != NULL) {
-    LuaStackGate *gate = &from->stack_gate;
-    /* Every depth writer owns this ticket or joins it under the gate.
-    ** On an idle stack the count is independent of stack slots, roots
-    ** and heap storage, even while the collector takes a snapshot.
-    ** Preserve ordinary observation rules for a native activation. */
-    if (luaX_claimvalues(gate, LUA_GATE_VALUES)) {
-      int idle = __atomic_load_n(&gate->word, __ATOMIC_SEQ_CST) == 0 &&
-        luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL;
-      if (idle || luaX_boundedready(from, 0, NULL)) {
-        calls = getCcalls(from);
-        luaX_leavebounded(from);
-        return calls;
-      }
-      luaX_leavebounded(from);
-    }
-    luaX_lockstate(from);
-    calls = getCcalls(from);
-    luaX_unlockstate(from);
-  }
-  return calls;
-}
-
 luaAT_entry(, void, luaX_pollrequests, (lua_State *L), (L)) {
   uint64_t control;
   if (L->object_scopes == NULL && luaC_barriernotice(G(L)))
