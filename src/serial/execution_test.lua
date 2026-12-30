@@ -348,6 +348,73 @@ local function check_binary_records()
   assert(not pcall(unpack, "I2", "a", 3))
 end
 
+local function check_date_records()
+  local function hour(date, format, stamp) return date(format, stamp).hour end
+  local function missing(date, format, stamp) return date(format, stamp)["sec\0more"] end
+
+  local epoch = os.date("!*t", 0)
+  assert(epoch.year == 1970 and epoch.month == 1 and epoch.day == 1)
+  assert(epoch.hour == 0 and epoch.min == 0 and epoch.sec == 0)
+  assert(epoch.yday == 1 and epoch.wday == 5 and epoch.isdst == false)
+  assert(not rawequal(epoch, os.date("!*t", 0)))
+  epoch.year = 9999
+  assert(os.date("!*t", 0).year == 1970)
+  for index = 1, 100 do epoch["extra" .. index] = index end
+  epoch.month = nil
+  assert(epoch.year == 9999 and epoch.extra100 == 100 and epoch.month == nil)
+  for index = 1, 2 do collectgarbage("collect") end
+  local fresh = os.date("!*t", 0)
+  assert(fresh.year == 1970 and fresh.extra100 == nil and fresh.month == 1)
+
+  for _, format in ipairs({"*t", "!*t"}) do
+    for _, stamp in ipairs({-86401, -1, 0, 1700000000, 4107542400}) do
+      local materialized = os.date(format, stamp)
+      assert(hour(os.date, format, stamp) == materialized.hour)
+      assert(missing(os.date, format, stamp) == nil)
+      for _, key in ipairs({"year", "month", "day", "hour", "min", "sec", "yday", "wday", "isdst"}) do
+        local read = assert(load(("local f, t = ...; return os.date(f, t).%s"):format(key)))
+        assert(read(format, stamp) == materialized[key])
+      end
+    end
+  end
+
+  local ok, date = pcall(os.date, "!*t", math.maxinteger)
+  local projected, result = pcall(hour, os.date, "!*t", math.maxinteger)
+  assert(projected == ok)
+  if ok then assert(result == date.hour) end
+
+  local intercepted = 0
+  local function replacement()
+    return setmetatable({}, {__index = function(_, key)
+      assert(key == "hour")
+      intercepted = intercepted + 1
+      return 123
+    end})
+  end
+  assert(hour(replacement, "!*t", 0) == 123 and intercepted == 1)
+
+  local calls, returns = 0, 0
+  debug.sethook(function(kind)
+    if debug.getinfo(2, "f").func == os.date then
+      if kind == "call" then calls = calls + 1 end
+      if kind == "return" then returns = returns + 1 end
+    end
+  end, "cr")
+  local observed = hour(os.date, "!*t", 0)
+  debug.sethook()
+  assert(observed == 0 and calls == 1 and returns == 1)
+
+  local written = {}
+  local input = setmetatable({year = 2000, month = 1, day = 2}, {
+    __newindex = function(t, key, value)
+      written[key] = value
+      rawset(t, key, value)
+    end,
+  })
+  assert(type(os.time(input)) == "number")
+  assert(written.hour == 12 and written.yday == 2 and written.wday == 1)
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
@@ -356,6 +423,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_capture_loops()
   check_protected_reads()
   check_binary_records()
+  check_date_records()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)

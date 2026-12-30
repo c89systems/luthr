@@ -1,5 +1,6 @@
 #include <lauxlib.h>
 #include <lua.h>
+#include <lualib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@ typedef struct Accounting {
   size_t live;
   int reject_growth;
   size_t largest_request;
+  unsigned growth_until_failure;
 } Accounting;
 
 #define check(condition)                                                       \
@@ -41,6 +43,11 @@ static void *allocate(void *context, void *memory, size_t oldsize,
   if ((account->reject_growth && size > oldsize) ||
       (account->largest_request != 0 && size > account->largest_request))
     return NULL;
+  if (size > oldsize && account->growth_until_failure != 0) {
+    if (account->growth_until_failure == 1)
+      return NULL;
+    --account->growth_until_failure;
+  }
   BlockHeader *grown = realloc(block, sizeof(*block) + size);
   if (!grown)
     return NULL;
@@ -292,10 +299,44 @@ static void check_integer_hooks(lua_State *L) {
   }
 }
 
+static void check_date_retry(void) {
+  for (unsigned seed = 0; seed < 8; ++seed) {
+    Accounting account = {0};
+    lua_State *L = lua_newstate(allocate, &account, seed);
+    check(L != NULL);
+    luaL_requiref(L, "os", luaopen_os, 1);
+    lua_pop(L, 1);
+    check(luaL_loadstring(L, "return os.date('!*t', ...)") == LUA_OK);
+    lua_pushvalue(L, -1);
+    lua_pushinteger(L, 0);
+    account.growth_until_failure = 4;
+    check(lua_pcall(L, 1, 1, 0) == LUA_ERRMEM);
+    account.growth_until_failure = 0;
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    for (int hour = 0; hour < 6; ++hour) {
+      lua_pushvalue(L, -1);
+      lua_pushinteger(L, hour * 3600);
+      check(lua_pcall(L, 1, 1, 0) == LUA_OK);
+      check(lua_getfield(L, -1, "year") == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == 1970);
+      lua_pop(L, 1);
+      check(lua_getfield(L, -1, "hour") == LUA_TNUMBER);
+      check(lua_tointeger(L, -1) == hour);
+      lua_pop(L, 2);
+      if (hour == 2)
+        lua_gc(L, LUA_GCCOLLECT);
+    }
+    lua_close(L);
+    check(account.live == 0);
+  }
+}
+
 int main(void) {
   check_named_metatable();
   check_allocator_switch();
   check_host_pages();
+  check_date_retry();
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);

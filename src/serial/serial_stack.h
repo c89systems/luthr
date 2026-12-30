@@ -3,6 +3,7 @@
 #define serial_stack_h
 #include "lstate.h"
 #include "serial_heap.h"
+#include "serial_table.h"
 
 enum { SERIAL_INLINE_FRAMES = 2, SERIAL_INLINE_STACK = 32 };
 
@@ -16,6 +17,9 @@ typedef struct SerialGlobal {
   global_State base;
   unsigned native_pages;
   SerialHeap heap;
+#if SERIAL_DATE_LAYOUTS
+  SerialRecordPlan date_record;
+#endif
 } SerialGlobal;
 
 /* String objects use the original allocator, including during collection. */

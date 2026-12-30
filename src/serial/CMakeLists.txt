@@ -24,8 +24,12 @@ math(EXPR serial_host_remainder "${LUTHR_SERIAL_HOST_HEAP_KIB} % 4")
 if(NOT serial_host_remainder EQUAL 0)
   message(FATAL_ERROR "LUTHR_SERIAL_HOST_HEAP_KIB must be a multiple of 4")
 endif()
+set(LUTHR_SERIAL_DATE_LAYOUTS 1 CACHE STRING "Per-state standalone date table layout limit")
+if(NOT LUTHR_SERIAL_DATE_LAYOUTS MATCHES "^[01]$")
+  message(FATAL_ERROR "LUTHR_SERIAL_DATE_LAYOUTS must be 0 or 1")
+endif()
 set(serial_sources ${reference_sources})
-set(serial_units lapi.c lauxlib.c lbaselib.c ldo.c lfunc.c lgc.c lmem.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
+set(serial_units lapi.c lauxlib.c lbaselib.c ldo.c lfunc.c lgc.c lmem.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
 set(serial_generated "${CMAKE_CURRENT_BINARY_DIR}/overlay")
 set(serial_originals)
@@ -51,7 +55,8 @@ set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_IND
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}
   SERIAL_NATIVE_PAGES=${LUTHR_SERIAL_NATIVE_PAGES}
   SERIAL_ARENA_KIB=${LUTHR_SERIAL_ARENA_KIB}
-  SERIAL_HOST_HEAP_KIB=${LUTHR_SERIAL_HOST_HEAP_KIB})
+  SERIAL_HOST_HEAP_KIB=${LUTHR_SERIAL_HOST_HEAP_KIB}
+  SERIAL_DATE_LAYOUTS=${LUTHR_SERIAL_DATE_LAYOUTS})
 target_include_directories(luthr_serial_objects PRIVATE "${reference_dir}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(luthr_serial_objects PUBLIC ${luthr_system_libs})
 add_library(luthr_serial SHARED EXCLUDE_FROM_ALL)
