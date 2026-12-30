@@ -184,8 +184,7 @@ LUAI_FUNC int luaJ_readloopmethod (lua_State *L, StkId dst,
                                     const TValue *receiver, const TValue *key);
 #endif
 
-/* Linked dispatch opcode for CALL followed by a projected field, or zero. */
-LUAI_FUNC unsigned luaV_callprojection (const Proto *p, int pc);
+LUAI_FUNC int luaV_callrecordsite (const Proto *p, int pc);
 LUAI_FUNC int luaV_loopclosure (lua_State *L, Proto *p, StkId dst);
 
 struct LuaRecordFill;

@@ -34,13 +34,19 @@ LUAI_FUNC void luaB_debughook (lua_State *L, lua_Debug *ar);
 LUAI_FUNC void luaB_runhook (lua_State *L, lua_Debug *ar);
 LUAI_FUNC int luaB_getinfo (lua_State *L);
 LUAI_FUNC int luaB_trygetinfo (lua_State *L, StkId func, unsigned status);
-LUAI_FUNC int luaB_tryfunctionfield (lua_State *L, StkId func,
-                                     const Instruction *field);
-LUAI_FUNC int luaB_datefieldname (const TString *name);
-enum { LUA_DATE_RETURNED_TABLE = 1, LUA_DATE_RETURNED_FIELD = 2 };
-/* Zero leaves the call pending. A returned table still needs the field read. */
-LUAI_FUNC int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
-                                 const Instruction *field);
+LUAI_FUNC int luaB_osdate (lua_State *L);
+/* A provider can decline, return the whole record, or finish the field read. */
+enum { LUA_RECORD_PENDING, LUA_RECORD_RETURNED, LUA_RECORD_PROJECTED };
+LUAI_FUNC int luaB_debugrecord (lua_State *L, StkId func, const TString *name);
+LUAI_FUNC int luaB_daterecord (lua_State *L, StkId func, const TString *name,
+                               const Instruction *field, int nargs);
+l_sinline lua_CFunction luaB_recordcallee (const TValue *value) {
+  if (checktag(value, LUA_VLCF)) {
+    lua_CFunction callee = fvalue(value);
+    if (callee == luaB_getinfo || callee == luaB_osdate) return callee;
+  }
+  return NULL;
+}
 LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
 LUAI_FUNC int luaB_sendvalue (lua_State *L);
 LUAI_FUNC int luaB_receivemethod (lua_State *L);

@@ -612,6 +612,16 @@ do
   assert(second(date, '%Y', 0) == nil)
   assert(second(function() return {sec = 42} end, '!*t', 0) == 42)
   assert(not pcall(second, date, '!*t', math.maxinteger))
+  local function absent(callee, a, b)
+    return callee(a, b, false).missing
+  end
+  local function target() end
+  assert(absent(date, '!*t', 59) == nil)
+  assert(absent(debug.getinfo, target, 'f') == nil)
+  assert(absent(function(a, b, c)
+    assert(a == target and b == 'f' and c == false)
+    return {missing = target}
+  end, target, 'f') == target)
 
   local calls, returns = 0, 0
   debug.sethook(function(event)

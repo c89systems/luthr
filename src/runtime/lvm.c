@@ -1842,6 +1842,35 @@ typedef struct LuaInstructionFrame {
 enum { VM_NEXT, VM_START, VM_RETURNING, VM_DONE, VM_SUSPENDED };
 static const int32_t suspended;
 
+#if !defined(HARDSTACKTESTS)
+/* Providers evaluate the current call. A whole-record return can complete
+** the ordinary field instruction after a detached provider reenters. */
+static int tryrecordfield (lua_State *L, StkId func, const TString *name,
+                            const Instruction *field, int nargs) {
+  int mask = gethookmask(L);
+  int outcome;
+  lua_CFunction callee = luaB_recordcallee(s2v(func));
+  if (callee == NULL || nargs < 2 ||
+      L->poll_remaining <= 1 || L->policy != NULL ||
+      (mask & (LUA_MASKLINE | LUA_MASKCOUNT)) || (L->allowhook && mask) ||
+      (L->openupval != NULL && L->openupval->level >= savestack(L, func)))
+    return LUA_RECORD_PENDING;
+  if (callee == luaB_getinfo) outcome = luaB_debugrecord(L, func, name);
+  else outcome = luaB_daterecord(L, func, name, field, nargs);
+  if (outcome == LUA_RECORD_PROJECTED) {
+    CallInfo *ci = L->ci;
+    --L->poll_remaining;
+    if (mask) L->oldpc = pcRel(field, ci_func(ci)->p);
+    if (l_unlikely(luaTK_hasstops(L))) {
+      ci->u.l.savedpc = field + 1;
+      ci->u.l.rootpc = field;
+      luaTK_checkstop(L);
+    }
+  }
+  return outcome;
+}
+#endif
+
 #define LUA_VM_TARGET
 #define LUA_VM_READSHORT luaH_trygetshortstr
 #define LUA_VM_CREATETABLE createtable
@@ -1884,30 +1913,21 @@ l_sinline const int32_t *executeselect (lua_State *L, CallInfo *ci) {
 #define executeselect execute
 #endif
 
-/* The field read replaces the sole result in the same uncaptured register.
-** The VM checks the callee and options when executing the linked dispatch. */
-unsigned luaV_callprojection (const Proto *p, int pc) {
+/* Prove that the field read consumes the sole result. Runtime guards
+** verify that the register is uncaptured and the live callee can project. */
+int luaV_callrecordsite (const Proto *p, int pc) {
   Instruction call, field;
   int reg, key;
-  const TValue *value;
-  if (pc + 1 >= p->sizecode || p->dispatch[pc + 1].opcode != OP_GETFIELD)
-    return 0;
+  if (pc + 1 >= p->sizecode) return 0;
   call = p->code[pc];
   field = p->code[pc + 1];
+  if (GET_OPCODE(field) != OP_GETFIELD) return 0;
   reg = GETARG_A(call);
   key = GETARG_C(field);
-  if (GETARG_B(call) != 3 || GETARG_C(call) != 2 ||
-      GETARG_A(field) != reg || GETARG_B(field) != reg ||
-      key >= p->sizek) return 0;
-  value = &p->k[key];
-#if LUA_DATE_PROJECTION
-  if (reg + 2 < p->maxstacksize && ttisshrstring(value) &&
-      luaB_datefieldname(tsvalue(value)))
-    return LUA_CALL_DATE_FIELD;
-#endif
-  return ttisshrstring(value) && tsvalue(value)->shrlen == 4 &&
-         memcmp(getshrstr(tsvalue(value)), "func", 4) == 0
-           ? LUA_CALL_FUNCTION_FIELD : 0;
+  return GETARG_B(call) >= 3 && GETARG_C(call) == 2 &&
+         reg + GETARG_B(call) <= p->maxstacksize &&
+         GETARG_A(field) == reg && GETARG_B(field) == reg &&
+         key < p->sizek && ttisshrstring(&p->k[key]);
 }
 
 /* Both arithmetic operands and the store must use uncaptured registers.
@@ -1935,19 +1955,14 @@ void luaV_linkdispatch (Proto *p) {
   for (pc = 0; pc < p->sizecode; pc++) {
     unsigned op = p->dispatch[pc].opcode;
     lua_assert(op < LUA_DISPATCH_COUNT);
-    if (op == OP_CALL) {
-      unsigned projection = luaV_callprojection(p, pc);
-      if (projection != 0) op = projection;
+    if (op == OP_CALL && luaV_callrecordsite(p, pc)) {
+      op = LUA_CALL_RECORD_FIELD;
+      /* A paired MOVE enters the ordinary CALL directly. */
+      if (pc > 0 && p->dispatch[pc - 1].offset == offsets[LUA_PAIR_OP_MOVE_OP_CALL])
+        p->dispatch[pc - 1].offset = offsets[OP_MOVE];
     }
     else if (op == OP_GETFIELD && pc < p->sizecode - 3 && addfieldsite(p, pc))
       op = LUA_ADD_FIELD;
-#if LUA_DATE_PROJECTION
-    /* A paired MOVE enters the ordinary CALL directly. Let the following
-    ** field projection receive control through the linked dispatch. */
-    if (op == LUA_CALL_DATE_FIELD && pc > 0 &&
-        p->dispatch[pc - 1].offset == offsets[LUA_PAIR_OP_MOVE_OP_CALL])
-      p->dispatch[pc - 1].offset = offsets[OP_MOVE];
-#endif
     p->dispatch[pc].offset = offsets[op];
   }
 }

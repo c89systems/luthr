@@ -2095,6 +2095,16 @@ static LUA_SCALAR_ENTRY int loopotherresults (LuaLoopFrame *frame,
   return 0;
 }
 
+/* Only a live provider needs to take the ordinary call-and-field dispatch.
+** Leave before touching its argument list so the VM can own both words. */
+l_sinline int looprecordfield (LuaLoopFrame *frame, StkId func,
+                                const Instruction *at) {
+  const Proto *proto = frame->closure->p;
+  return GETARG_B(*at) >= 3 && GETARG_C(*at) == 2 &&
+         luaB_recordcallee(s2v(func)) != NULL &&
+         luaV_callrecordsite(proto, pcRel(at + 1, proto));
+}
+
 /* The general dispatcher reads both counts from the instruction. Argument
 ** values are live and return adjustment uses the actual count. */
 l_sinline __attribute__((always_inline)) int loopresults (
@@ -2106,6 +2116,7 @@ l_sinline __attribute__((always_inline)) int loopresults (
   lua_assert(frame->bounded && GET_OPCODE(*at) == OP_CALL);
   if (!checktag(s2v(func), LUA_VLCF))
     return loopotherresults(frame, func, top, at, results);
+  if (looprecordfield(frame, func, at)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, results, LOOP_CALL,
@@ -2132,6 +2143,7 @@ luaAT_entry(LUA_SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalu
   lua_assert(GETARG_B(*at) <= 3 && publish == NULL);
   if (!checktag(s2v(func), LUA_VLCF))
     return luaD_tryloopresults(frame, func, offset, publish);
+  if (looprecordfield(frame, func, at)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
   return callloopnative(frame, context, func, top, at, 2, STACK_RESULT,

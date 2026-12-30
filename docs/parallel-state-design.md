@@ -1728,11 +1728,13 @@ Silicon uses the shared arena described below.
 
 ### Reading a field directly from a call
 
-When a two-argument call produces one result and the next instruction
-replaces that result with one of its fields, the VM can sometimes skip
-the temporary table. It checks the actual function and arguments at
-execution time. Replacing a library function or enabling a hook that
-needs to observe the call preserves ordinary Lua behavior.
+When a fixed-argument call produces one result and the following field
+read overwrites the same uncaptured register, both instructions can use
+one dispatch operation. It checks whether the live callee can produce
+the requested field from the current arguments. Replacing the callee or
+enabling a hook that observes the call restores ordinary dispatch.
+A native loop can hand a live provider back to the interpreter before
+the call. Other callees can complete the field read in the native loop.
 
 For `debug.getinfo(target, "f").func`, the VM can read the function
 directly from the current stack or use a function supplied as the

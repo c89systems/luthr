@@ -452,30 +452,21 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #endif
     directdispatch(OP_GETFIELD);
   }
-  vmcase(LUA_CALL_FUNCTION_FIELD) {
+  vmcase(LUA_CALL_RECORD_FIELD) {
 #if !defined(HARDSTACKTESTS)
-    if (!trap && luaB_tryfunctionfield(L, RA(i), pc)) {
-      ++pc;
-      vmbreak;
-    }
-#endif
-    directdispatch(OP_CALL);
-  }
-#if LUA_DATE_PROJECTION
-  vmcase(LUA_CALL_DATE_FIELD) {
     if (!trap) {
-      int completed = luaB_trydatefield(L, RA(i),
-                        tsvalue(k + GETARG_C(*pc)), pc);
-      if (completed) {
-        if (completed == LUA_DATE_RETURNED_FIELD) ++pc;
+      int completed = tryrecordfield(L, RA(i), tsvalue(k + GETARG_C(*pc)),
+                                      pc, GETARG_B(i) - 1);
+      if (completed != LUA_RECORD_PENDING) {
+        if (completed == LUA_RECORD_PROJECTED) ++pc;
         updatebase(ci);
         updatetrap(ci);
         vmbreak;
       }
     }
+#endif
     directdispatch(OP_CALL);
   }
-#endif
 #undef directdispatch
 #undef l_tforloop
 #undef l_tforcall
