@@ -1224,7 +1224,7 @@
 +        if (trap && L->hookmask == LUA_MASKCOUNT) {
 +          const SerialProto *proto = cast(const SerialProto *, cl->p);
 +          if (proto->arithmetic_body != 0 && pc == cl->p->code + proto->arithmetic_body)
-+            pc = serialarithmeticloop(L, ci, cl->p, base, pc);
++            pc = serialmodularloop(L, ci, cl->p, base, pc);
 +        }
          updatetrap(ci);  /* allows a signal to break the loop */
          vmbreak;
@@ -1252,7 +1252,7 @@
 +          }
 +          else if (proto->arithmetic_body != 0 &&
 +                   pc == cl->p->code + proto->arithmetic_body) {
-+            pc = serialarithmeticloop(L, ci, cl->p, base, pc);
++            pc = serialmodularloop(L, ci, cl->p, base, pc);
 +            updatetrap(ci);
 +          }
 +        }

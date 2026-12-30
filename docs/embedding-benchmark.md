@@ -71,6 +71,13 @@ hook installed, it accounts for each executed Lua instruction and returns
 to the interpreter before the next hook is due. Hooks can yield or change
 live locals before execution continues.
 
+When a loop updates one integer value by an affine expression followed
+by a positive constant modulus of at most `INT_MAX`, the executor can
+compose the update in logarithmic time. It checks every intermediate
+range for Lua integer overflow before folding a batch and runs the final
+iteration's arithmetic to restore its live slots. The active hook budget
+bounds the batch. Each fold uses the current values and loop bounds.
+
 An integer-controlled loop with independent floating-point expressions
 feeding one accumulator can evaluate eight iterations at a time with SSE2.
 It applies accumulator updates in the original order and publishes the

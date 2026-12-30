@@ -6,17 +6,11 @@
 
 #include "lopcodes.h"
 #include "lvm.h"
-#include "serial_read.h"
+#include "serial_integer.h"
 
-enum { MAX_INTEGER_STEPS = SERIAL_INSTRUCTIONS / 2, LOOP_BATCH = 32 };
+enum { LOOP_BATCH = 32 };
 
-typedef struct IntegerStep {
-  TValue *target;
-  const TValue *left;
-  const TValue *right;
-  TValue literal;
-  OpCode op;
-} IntegerStep;
+
 
 /* A fixed-argument call can lower a closure that updates one integer
  * capture without returning values. Its function and argument are loaded
@@ -179,7 +173,7 @@ const Instruction *serialcaptureloop(lua_State *L, CallInfo *ci, const Proto *p,
 /* Find a straight-line body of integer operations. Every instruction has
  * its ordinary, adjacent metamethod instruction. Installed hooks and
  * unsupported values can always return to this original bytecode. */
-static int integersteps(const Proto *p, const Instruction *first, StkId base,
+int serialintegersteps(const Proto *p, const Instruction *first, StkId base,
                         IntegerStep *steps) {
   Instruction prep = first[-1];
   int span = GETARG_Bx(prep);
@@ -268,7 +262,7 @@ unsigned short serialarithmeticprepare(const Proto *p, unsigned short *record_bo
       if (*record_body == 0 && first < p->code + p->sizecode &&
           GET_OPCODE(*first) == OP_NEWTABLE && serialrecordcandidate(p, first))
         *record_body = offset;
-      if (integer_body == 0 && integersteps(p, first, NULL, NULL) != 0)
+      if (integer_body == 0 && serialintegersteps(p, first, NULL, NULL) != 0)
         integer_body = offset;
       if (integer_body != 0) {
         if (*record_body != 0)
@@ -286,35 +280,6 @@ unsigned short serialarithmeticprepare(const Proto *p, unsigned short *record_bo
   return vector_body != 0 ? vector_body : field_body;
 }
 
-l_sinline lua_Integer computestep(const IntegerStep *step) {
-  lua_Integer left = ivalue(step->left), right = ivalue(step->right);
-  switch (step->op) {
-  case OP_ADD:
-    return intop(+, left, right);
-  case OP_SUB:
-    return intop(-, left, right);
-  case OP_MUL:
-    return intop(*, left, right);
-  case OP_BAND:
-    return intop(&, left, right);
-  case OP_BOR:
-    return intop(|, left, right);
-  case OP_BXOR:
-    return intop(^, left, right);
-  case OP_MOD: {
-    if (right == -1)
-      return 0; /* Avoid overflowing the platform's signed division. */
-    lua_Integer result = left % right;
-    if (result != 0 && (result ^ right) < 0)
-      result += right;
-    return result;
-  }
-  default:
-    lua_assert(0);
-    return 0;
-  }
-}
-
 const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci, const Proto *p,
                                      StkId base, const Instruction *first) {
   int mask = L->hookmask;
@@ -326,7 +291,7 @@ const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci, const Proto 
       !ttisinteger(increment) || !ttisinteger(index))
     return first;
   IntegerStep steps[MAX_INTEGER_STEPS];
-  int count = integersteps(p, first, base, steps);
+  int count = serialintegersteps(p, first, base, steps);
   if (count == 0) {
     if (mask != 0)
       return first;

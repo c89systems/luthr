@@ -64,6 +64,9 @@ LUAI_FUNC unsigned short serialarithmeticprepare(const Proto *p,
 LUAI_FUNC const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);
+LUAI_FUNC const Instruction *serialmodularloop(lua_State *L, CallInfo *ci,
+                                              const Proto *p, StkId base,
+                                              const Instruction *first);
 LUAI_FUNC const Instruction *serialcaptureloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);

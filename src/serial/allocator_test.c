@@ -317,45 +317,103 @@ static void count_integer_loop(lua_State *L, lua_Debug *event) {
     lua_yield(L, 0);
 }
 
-static CountTrace run_integer_loop(lua_State *L, int mask, int budget) {
-  static const char program[] = "local value = ...\n"
-                                "for i = -600, 600, 3 do\n"
-                                "  value = (value * 13 + i) % -97\n"
-                                "end\n"
-                                "return value";
+static CountTrace run_integer_loop(lua_State *L, const char *program,
+                                   lua_Integer initial, int mask, int budget) {
   CountTrace trace = {0};
   CountTrace *context = &trace;
   lua_State *co = lua_newthread(L);
   memcpy(lua_getextraspace(co), &context, sizeof(context));
   check(luaL_loadstring(co, program) == LUA_OK);
-  lua_pushinteger(co, LUA_MININTEGER);
+  lua_pushinteger(co, initial);
   lua_sethook(co, count_integer_loop, mask, budget);
   int results;
   int status = lua_resume(co, L, 1, &results);
   while (status == LUA_YIELD) {
-    check(results == 0 && trace.yields < 500);
+    check(results == 0 && trace.yields < 4096);
     ++trace.yields;
     status = lua_resume(co, L, 0, &results);
   }
   check(status == LUA_OK && results == 1 && lua_isinteger(co, -1));
   trace.result = lua_tointeger(co, -1);
-  check(trace.result >= -96 && trace.result <= 0);
   lua_sethook(co, NULL, 0, 0);
   lua_pop(L, 1);
   return trace;
 }
 
 static void check_integer_hooks(lua_State *L) {
-  static const int budgets[] = {1, 17, 257};
-  for (size_t i = 0; i < sizeof(budgets) / sizeof(*budgets); ++i) {
-    CountTrace counted = run_integer_loop(L, LUA_MASKCOUNT, budgets[i]);
+  static const char wrapped[] = "local value = ...\n"
+                                "for i = -600, 600, 3 do\n"
+                                "  value = (value * 13 + i) % -97\n"
+                                "end\n"
+                                "return value";
+  static const char affine[] = "local value = ...\n"
+                               "for i = 1800, -1800, -2 do\n"
+                               "  value = (value * 29 - i + 73) % 4099\n"
+                               "end\n"
+                               "return value";
+  static const struct {
+    const char *program;
+    lua_Integer initial;
+    int budget;
+    lua_Integer low;
+    lua_Integer high;
+  } cases[] = {{wrapped, LUA_MININTEGER, 1, -96, 0},
+               {wrapped, LUA_MININTEGER, 17, -96, 0},
+               {wrapped, LUA_MININTEGER, 257, -96, 0},
+               {affine, 31, 1, 0, 4098},
+               {affine, 31, 509, 0, 4098},
+               {affine, 31, 1021, 0, 4098}};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+    CountTrace counted = run_integer_loop(L, cases[i].program, cases[i].initial,
+                                          LUA_MASKCOUNT, cases[i].budget);
     CountTrace traced =
-        run_integer_loop(L, LUA_MASKCOUNT | LUA_MASKLINE, budgets[i]);
+        run_integer_loop(L, cases[i].program, cases[i].initial,
+                         LUA_MASKCOUNT | LUA_MASKLINE, cases[i].budget);
     check(counted.changed_value && traced.changed_value);
     check(counted.events == traced.events && counted.lines == traced.lines);
     check(counted.yields != 0 && counted.yields == traced.yields);
     check(counted.result == traced.result);
+    check(counted.result >= cases[i].low && counted.result <= cases[i].high);
   }
+}
+
+static void check_modular_loops(void) {
+  const char program[] =
+      "local function fold(value, first, last, step)\n"
+      "  for i = first, last, step do\n"
+      "    value = (value * 37 + i * 11 - 7) % 4099\n"
+      "  end\n"
+      "  return value\n"
+      "end\n"
+      "local function reference(value, first, last, step, mod)\n"
+      "  for i = first, last, step do\n"
+      "    value = (value * 37 + i * 11 - 7) % mod\n"
+      "  end\n"
+      "  return value\n"
+      "end\n"
+      "for _, value in ipairs({-1234, 0, 7324, math.mininteger, "
+      "math.maxinteger}) do\n"
+      "  assert(fold(value, -1531, 1400, 5) == reference(value, -1531, 1400, "
+      "5, 4099))\n"
+      "  assert(fold(value, 731, -432, -3) == reference(value, 731, -432, -3, "
+      "4099))\n"
+      "end\n"
+      "local edge = math.maxinteger\n"
+      "assert(fold(31, edge - 499, edge, 1) == reference(31, edge - 499, edge, "
+      "1, 4099))";
+  Accounting account = {0};
+  lua_State *L = lua_newstate(allocate, &account, 0);
+  check(L != NULL);
+  luaL_openlibs(L);
+  for (int generation = 0; generation < 2; ++generation) {
+    lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    int status = luaL_dostring(L, program);
+    if (status != LUA_OK)
+      fprintf(stderr, "%s\n", lua_tostring(L, -1));
+    check(status == LUA_OK);
+  }
+  lua_close(L);
+  check(account.live == 0);
 }
 
 static void check_integer_leaves(lua_State *L) {
@@ -514,6 +572,7 @@ int main(void) {
   check_host_pages();
   check_date_retry();
   check_load_retry();
+  check_modular_loops();
   check_record_fill_retry();
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
