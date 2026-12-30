@@ -73,14 +73,10 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
                        LuaWorldScope suspended, int mode) {
   int status, nres;
   l_uint32 calls = getCcalls(L);
-  /* The caller's private C closure roots the child for a paired resume.
-  ** Publish independent roots before a transfer that can park, before
-  ** dropping the caller's gate, or before running error recovery. */
-  int root = mode != CO_PRIVATE_WRAP || co->status != LUA_YIELD ||
-             calls >= LUAI_MAXCCALLS ||
-             co->stack_last.p - co->top.p <= narg ||
-             (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
-                                          LUA_WORLD_ARM_TRACE)) != 0;
+  /* A retained caller roots the target through its argument, wrapper or
+  ** native root. Transfers and operations that can park publish first. */
+  int root = region == NULL || calls >= LUAI_MAXCCALLS ||
+             co->stack_last.p - co->top.p <= narg;
   if (!luaO_claim(L, co, scope, root)) {
     finishresume(L, co, region, suspended);
     return -2;

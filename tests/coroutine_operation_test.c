@@ -121,14 +121,14 @@ static int reenter_owner(lua_State *state) {
   lua_State *owner = active->caller;
   require(owner->owned_operations == 0);
   require(scope != NULL && scope->source != owner && scope->target == state &&
-          scope->held);
+          scope->ownership == LUA_CO_SHARED);
   hold(active);
   lua_getglobal(owner, "request_close");
   require(lua_pcall(owner, 0, 0, 0) == LUA_ERRRUN);
   require(strstr(lua_tostring(owner, -1), "active operations") != NULL);
   lua_pop(owner, 1);
   require(luaE_getnativestackcontext()->coroutine_scopes == scope &&
-          scope->held);
+          scope->ownership == LUA_CO_SHARED);
   lua_pushinteger(state, 42);
   return 1;
 }

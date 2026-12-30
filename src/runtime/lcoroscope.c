@@ -8,9 +8,11 @@
 #include "lgc.h"
 
 void luaO_publish (LuaCoroutineScope *scope) {
-  if (!scope->rooted) {
+  if (scope->ownership == LUA_CO_LOCAL) {
     lua_State *source = scope->source, *target = scope->target;
-    scope->rooted = 1;
+    scope->ownership = LUA_CO_SHARED;
+    lua_assert(__atomic_load_n(&target->operation, __ATOMIC_RELAXED) == NULL);
+    __atomic_store_n(&target->operation, scope, __ATOMIC_RELEASE);
     /* A later trace sees these roots in the participation directory. A
     ** trace that already sampled the directory gets both from the barrier. */
     __atomic_fetch_add(&source->owned_operations, 1, __ATOMIC_RELEASE);
@@ -37,12 +39,22 @@ int luaO_claim (lua_State *L, lua_State *co, LuaCoroutineScope *scope,
     scope->context->coroutine_scopes = scope;
     scope->source = L;
     scope->target = co;
-    scope->held = 1;
-    scope->rooted = 0;
-    __atomic_store_n(&co->operation, scope, __ATOMIC_RELEASE);
+    scope->ownership = LUA_CO_LOCAL;
     if (root) luaO_publish(scope);
   }
   return available;
+}
+
+/* The owner still holds both gates. Publish before a poll or native call
+** can make either stack independently accessible. */
+void luaO_publishpair (lua_State *source, lua_State *target) {
+  LuaCoroutineScope *scope = luaX_boundcontext(source)->coroutine_scopes;
+  for (; scope != NULL; scope = scope->previous) {
+    if (scope->source == source && scope->target == target) {
+      luaO_publish(scope);
+      return;
+    }
+  }
 }
 
 int luaO_begin (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
@@ -55,10 +67,10 @@ int luaO_begin (lua_State *L, lua_State *co, LuaCoroutineScope *scope) {
 /* Recovery can yield the claim to an error handler while keeping the target
 ** rooted. Unwinding can retire scopes without borrowing either Lua stack. */
 static void release (LuaCoroutineScope *scope) {
-  if (scope->held) {
+  if (scope->ownership == LUA_CO_SHARED) {
     lua_assert(__atomic_load_n(&scope->target->operation, __ATOMIC_RELAXED) == scope);
     __atomic_store_n(&scope->target->operation, NULL, __ATOMIC_RELEASE);
-    scope->held = 0;
+    scope->ownership = LUA_CO_RELEASED;
   }
 }
 
@@ -68,7 +80,7 @@ void luaO_end (LuaCoroutineScope *scope) {
              context->coroutine_scopes == scope);
   release(scope);
   context->coroutine_scopes = scope->previous;
-  if (scope->rooted) {
+  if (scope->ownership == LUA_CO_RELEASED) {
     lua_assert(__atomic_load_n(&scope->source->owned_operations, __ATOMIC_RELAXED) != 0);
     lua_assert(__atomic_load_n(&scope->target->operation_roots, __ATOMIC_RELAXED) != 0);
     __atomic_fetch_sub(&scope->source->owned_operations, 1, __ATOMIC_RELEASE);

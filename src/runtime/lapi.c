@@ -261,7 +261,7 @@ void luaA_move (lua_State *from, lua_State *to, int n, LuaCoroutineScope *scope)
     if (iscollectable(s2v(source))) {
       /* Promotion can wait for a weak cutoff. Retain the source stack
       ** roots and recompute the address after that admission boundary. */
-      if (scope != NULL && !scope->rooted) luaO_publish(scope);
+      if (scope != NULL && scope->ownership == LUA_CO_LOCAL) luaO_publish(scope);
       luaA_sharevalue(from, s2v(source));
       source = from->top.p - n + i;
       luaC_tracevalue(to, s2v(source));

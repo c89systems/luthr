@@ -1166,12 +1166,10 @@ void luaX_transferpair (lua_State *caller, lua_State *callee) {
 
 void luaX_releaseparent (lua_State *child) {
   lua_State *parent = child->stack_peer;
-  LuaCoroutineScope *scope;
   lua_assert(child->resume_with_parent && parent != NULL &&
              child->admission == &parent->participation);
   child->resume_with_parent = 0;
-  scope = __atomic_load_n(&child->operation, __ATOMIC_RELAXED);
-  if (scope != NULL) luaO_publish(scope);
+  luaO_publishpair(parent, child);
   luaX_transferpair(parent, child);
 }
 
