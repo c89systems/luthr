@@ -937,6 +937,7 @@ LUAI_FUNC void luaE_publishhost (lua_State *L);
 LUAI_FUNC void luaE_returnhostcache (lua_State *L);
 LUAI_FUNC void luaE_returnhostpages (lua_State *L);
 LUAI_FUNC void luaE_retirethread (lua_State *L, lua_State *thread);
+LUAI_FUNC lu_mem luaE_freedetached (lua_State *L, lua_State *thread);
 LUAI_FUNC void luaE_trimstringcaches (lua_State *L);
 LUAI_FUNC lu_mem luaE_threadsize (lua_State *L);
 LUAI_FUNC void luaE_prepareframes (lua_State *L);

@@ -971,6 +971,24 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
 }
 
 
+/* A detached stack has no borrowed storage or linked upvalues. A builtin
+** allocator can return its storage without suspending the sweep claim. */
+lu_mem luaE_freedetached (lua_State *L, lua_State *thread) {
+#if defined(LUA_PRIVATE_SPAWN)
+  lua_assert(!thread->inline_stack && thread->participation.previous == NULL &&
+             thread->openupval == NULL && thread->allocation == NULL);
+  if (G(L)->allocator.function == luaAL_builtin && thread->policy == NULL) {
+    lu_mem bytes = luaE_threadsize(thread);
+    luaE_freethread(L, thread);
+    return bytes;
+  }
+#else
+  UNUSED(L); UNUSED(thread);
+#endif
+  return 0;
+}
+
+
 TStatus luaE_resetthread (lua_State *L, TStatus status) {
   resetCI(L);
   if (status == LUA_YIELD)

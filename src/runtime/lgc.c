@@ -3196,9 +3196,9 @@ l_sinline void appendswept (LuaSweepReturns *returned, LuaAllocPage *page,
   linkreturn(returned, block, bytes);
 }
 
-/* Ordinary detached stacks use the reclamation queue. Inline stacks own
-** no auxiliary storage or user state hooks. Return their adjacent blocks
-** together, as for other pooled sweep records. */
+/* Return adjacent inline stack blocks together, as for other pooled sweep
+** records. Ordinary detached stacks can free without queueing when their
+** destruction cannot call back into Lua. */
 static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
   GCObject *ready = work->detached;
   LuaSweepReturns returned = {0};
@@ -3209,7 +3209,7 @@ static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
     GCObject *next = luaC_allocnext(ready);
     count++;
     if (!thread->inline_stack) {
-      luaC_retiredetached(L, thread);
+      work->freed += luaC_retiredetached(L, thread);
       ready = next;
       continue;
     }

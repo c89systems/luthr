@@ -220,9 +220,10 @@ static int detachidle (lua_State *L, lua_State *thread) {
   return 1;
 }
 
-void luaC_retiredetached (lua_State *L, lua_State *thread) {
-  lua_assert(!thread->inline_stack && thread->participation.previous == NULL);
-  retirestorage(L, obj2gco(thread));
+lu_mem luaC_retiredetached (lua_State *L, lua_State *thread) {
+  lu_mem freed = luaE_freedetached(L, thread);
+  if (freed == 0) retirestorage(L, obj2gco(thread));
+  return freed;
 }
 
 /* With no outstanding sweep claims, no upvalue worker can be between

@@ -778,7 +778,7 @@ l_sinline int luaC_hasfinalizers (global_State *g) {
 LUAI_FUNC void luaC_takeobjects (lua_State *, LuaSweepWork *, GCObject **,
                                 GCObject *limit, GCObject *middle, unsigned count);
 LUAI_FUNC int luaC_tryretire (lua_State *L, GCObject *object);
-LUAI_FUNC void luaC_retiredetached (lua_State *L, lua_State *thread);
+LUAI_FUNC lu_mem luaC_retiredetached (lua_State *L, lua_State *thread);
 /* Publish a complete private batch while holding world.mutex. */
 LUAI_FUNC void luaC_publishretired (lua_State *L, LuaGCFrame *frame);
 LUAI_FUNC int luaC_sweepgray (GCObject *object);
