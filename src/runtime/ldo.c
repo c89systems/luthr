@@ -2870,6 +2870,33 @@ __attribute__((noinline)) int luaD_resume (lua_State *L, l_uint32 calls,
 }
 
 #if !defined(HARDSTACKTESTS)
+/* A prepared caller can commit its results while retaining the bounded
+** stack claim. A jump with LUA_OK (self-close) never commits that claim.
+** Both kinds of exit retire the same protected and execution links. */
+static __attribute__((noinline)) TStatus runboundedprotected (
+    lua_State *L, NativeStackContext *context, const LuaUnwindState *unwind,
+    Pfunc body, void *data, const int *committed) {
+  LuaExecution *execution = context->execution;
+  l_uint32 oldnCcalls = L->nCcalls;
+  lua_longjmp lj;
+  pthread_t carrier = L->errorJmp ? L->errorJmp->carrier : pthread_self();
+  protectstack(L, &lj, context, execution, unwind, carrier);
+  LUAI_TRY(L, &lj, body, data);
+  if (l_likely(*committed >= 0)) {
+    lua_assert(lj.status == LUA_OK && context->api_region == unwind->api_region &&
+               *luaX_gcslot(context) == lj.gc_frame);
+    lua_assert(execution == NULL ||
+               (execution->trusted == unwind->execution_trusted &&
+                execution->native_depth == unwind->execution_native_depth));
+    if (execution != NULL) execution->protected = lj.execution_previous;
+    L->reclaiming = unwind->reclaiming;
+    L->errorJmp = lj.previous;
+    L->nCcalls = oldnCcalls;
+    return LUA_OK;
+  }
+  return finishprotected(L, &lj, oldnCcalls);
+}
+
 typedef struct ReadRange {
   const TValue *first;  /* NULL on a miss */
   int count;
@@ -3056,26 +3083,14 @@ static FIELD_SEQUENCE void runinitial (lua_State *L, void *ud) {
 static FIELD_SEQUENCE TStatus protectinitial (lua_State *L, InitialFields *initial) {
   static const LuaUnwindState empty = {0};
   NativeStackContext *context = initial->context;
-  l_uint32 oldnCcalls = L->nCcalls;
-  lua_longjmp lj;
   if (l_unlikely(L->native_roots != NULL || context->overflow))
     return runprotected(L, runinitial, initial, context);
   lua_assert(!L->errorJmp && !L->native_depth && !L->reclaiming &&
              !L->object_scopes && !L->world_depth && !context->api_region &&
              !context->execution &&
              __atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) != context);
-  protectstack(L, &lj, context, NULL, &empty, pthread_self());
-  LUAI_TRY(L, &lj, runinitial, initial);
-  /* A self-close can jump with LUA_OK. Only a committed return still owns
-  ** the ticket and has completed all the nested operations. */
-  if (l_likely(initial->results >= 0)) {
-    lua_assert(lj.status == LUA_OK && context->api_region == NULL &&
-               !L->reclaiming && *luaX_gcslot(context) == lj.gc_frame);
-    L->errorJmp = NULL;
-    L->nCcalls = oldnCcalls;
-    return LUA_OK;
-  }
-  return finishprotected(L, &lj, oldnCcalls);
+  return runboundedprotected(L, context, &empty, runinitial, initial,
+                             &initial->results);
 }
 
 /* hostcall validated the live base frame, callee and argument range.
@@ -3355,7 +3370,7 @@ static const LuaUnwindState detachedunwind = {
 
 struct NativeProtectedCall {
   lua_CFunction function;
-  int bounded_return;
+  int bounded_return;  /* nonnegative while returning with a stack claim */
 };
 
 
@@ -3379,7 +3394,7 @@ static __attribute__((noinline)) void f_nativeprotected (lua_State *L, void *ud)
       api_checknelems(L, n);
       moveresults(L, ci->func.p, n, ci->callstatus & CIST_NRESULTS);
       L->ci = ci->previous;
-      call->bounded_return = 1;
+      call->bounded_return = 0;
       return;  /* keep the stack claim while retiring the error handler */
     }
     luaX_leavebounded(L);
@@ -3390,43 +3405,13 @@ static __attribute__((noinline)) void f_nativeprotected (lua_State *L, void *ud)
 }
 
 
-/* The outer call pins the carrier, and entry through the bounded stack gate
-** holds neither the heap nor an API region. The jump buffer still belongs to
-** this call, and the coroutine and GC chains record its actual entry point. */
-static TStatus runnativeprotected (lua_State *L, struct NativeProtectedCall *call,
-                                    NativeStackContext *context) {
-  LuaExecution *execution = context->execution;
-  l_uint32 oldnCcalls = L->nCcalls;
-  lua_longjmp lj;
-  lua_assert(context->api_region == NULL && L->object_scopes == NULL);
-  lua_assert(L->world_depth == 0 && !luaW_ownsheap(L));
-  lua_assert(execution == NULL || (execution->trusted == NULL &&
-                                  execution->native_depth == 1));
-  protectstack(L, &lj, context, execution, &detachedunwind, L->errorJmp->carrier);
-  LUAI_TRY(L, &lj, f_nativeprotected, call);
-  /* Self-close may jump with LUA_OK. Only an actual return to the bounded
-  ** stack gate proves that the native and API operations have completed. */
-  if (l_likely(call->bounded_return)) {
-    lua_assert(context->api_region == NULL && luaC_gcframe() == lj.gc_frame);
-    lua_assert(execution == NULL || (execution->trusted == NULL &&
-               execution->native_depth == 1));
-    if (execution != NULL) execution->protected = lj.execution_previous;
-    L->reclaiming = 0;
-    L->errorJmp = lj.previous;
-    L->nCcalls = oldnCcalls;
-    return LUA_OK;
-  }
-  return finishprotected(L, &lj, oldnCcalls);
-}
-
-
 /* The caller already has a bounded claim. A rejected call leaves it held.
 ** A C-to-C call consumes no Lua instructions and has no Lua return PC.
 ** Reentry into Lua performs its own hook checks. */
 int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
                          int nargs, int nresults, TStatus *status) {
   LuaExecution *execution = context->execution;
-  struct NativeProtectedCall call = {NULL, 0};
+  struct NativeProtectedCall call = {NULL, -1};
   CallInfo *caller;
   StkId func;
   lu_byte allowhooks;
@@ -3459,13 +3444,15 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
   L->nCcalls += nyci;
   luaD_initframe(L, caller->next, func, cast_uint(nresults + 1) | CIST_C,
                     L->top.p + LUA_MINSTACK);
-  *status = runnativeprotected(L, &call, context);
+  lua_assert(context->api_region == NULL);
+  *status = runboundedprotected(L, context, &detachedunwind, f_nativeprotected,
+                                &call, &call.bounded_return);
   L->nCcalls -= nyci;
   if (l_unlikely(*status != LUA_OK))
     *status = recovercall(L, caller, allowhooks, top, *status);
   L->errfunc = olderr;
   adjustresults(L, nresults);
-  if (call.bounded_return) luaX_leavebounded(L);
+  if (call.bounded_return >= 0) luaX_leavebounded(L);
   else lua_unlock(L);
   return 1;
 }
