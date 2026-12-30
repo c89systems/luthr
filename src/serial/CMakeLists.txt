@@ -6,7 +6,7 @@ if(NOT LUTHR_SERIAL_NATIVE_PAGES MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
     OR LUTHR_SERIAL_NATIVE_PAGES GREATER 256)
   message(FATAL_ERROR "LUTHR_SERIAL_NATIVE_PAGES must be between 0 and 256")
 endif()
-set(LUTHR_SERIAL_ARENA_KIB 128 CACHE STRING "Per-state standalone object arena in KiB")
+set(LUTHR_SERIAL_ARENA_KIB 0 CACHE STRING "Optional per-state standalone object arena in KiB")
 if(NOT LUTHR_SERIAL_ARENA_KIB MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
     OR LUTHR_SERIAL_ARENA_KIB GREATER 256)
   message(FATAL_ERROR "LUTHR_SERIAL_ARENA_KIB must be between 0 and 256")
@@ -15,7 +15,7 @@ math(EXPR serial_arena_remainder "${LUTHR_SERIAL_ARENA_KIB} % 4")
 if(NOT serial_arena_remainder EQUAL 0)
   message(FATAL_ERROR "LUTHR_SERIAL_ARENA_KIB must be a multiple of 4")
 endif()
-set(LUTHR_SERIAL_HOST_HEAP_KIB 1536 CACHE STRING "Per-state host-backed slab budget in KiB")
+set(LUTHR_SERIAL_HOST_HEAP_KIB 0 CACHE STRING "Optional per-state host-backed slab budget in KiB")
 if(NOT LUTHR_SERIAL_HOST_HEAP_KIB MATCHES "^(0|[1-9][0-9]?[0-9]?[0-9]?)$"
     OR LUTHR_SERIAL_HOST_HEAP_KIB GREATER 2048)
   message(FATAL_ERROR "LUTHR_SERIAL_HOST_HEAP_KIB must be between 0 and 2048")

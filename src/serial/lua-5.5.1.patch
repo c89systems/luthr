@@ -393,11 +393,35 @@
      luaD_reallocstack(L, nsize, 0);  /* ok if that fails */
    }
    else  /* don't change stack */
-@@ -657,8 +803,67 @@
+@@ -639,10 +785,10 @@
+
+
+ /*
+-** precall for C functions
+-*/
+-l_sinline int precallC (lua_State *L, StkId func, unsigned status,
+-                                            lua_CFunction f) {
++** Enter and run a C frame. Its caller completes the frame's results.
++*/
++l_sinline int runCframe (lua_State *L, StkId func, unsigned status,
++                            lua_CFunction f, CallInfo **frame) {
+   int n;  /* number of returns */
+   CallInfo *ci;
+   checkstackp(L, LUA_MINSTACK, func);  /* ensure minimum stack size */
+@@ -657,8 +803,76 @@
    n = (*f)(L);  /* do the actual call */
    lua_lock(L);
    api_checknelems(L, n);
 -  luaD_poscall(L, ci, n);
++  *frame = ci;
+   return n;
++}
++
++
++l_sinline int precallC (lua_State *L, StkId func, unsigned status,
++                                            lua_CFunction f) {
++  CallInfo *ci;
++  int n = runCframe(L, func, status, f, &ci);
 +  /* A synchronous C result is already on this stack. Complete ordinary
 +  ** calls here and let the general return path handle hooks and closing. */
 +  unsigned wanted = ci->callstatus & (CIST_TBC | CIST_NRESULTS);
@@ -409,7 +433,7 @@
 +    L->ci = ci->previous;
 +  }
 +  else luaD_poscall(L, ci, n);
-   return n;
++  return n;
 +}
 +
 +
@@ -462,7 +486,7 @@
  }
 
 
-@@ -678,7 +883,10 @@
+@@ -678,7 +892,10 @@
      case LUA_VLCF:  /* light C function */
        return precallC(L, func, status, fvalue(s2v(func)));
      case LUA_VLCL: {  /* Lua function */
@@ -474,7 +498,7 @@
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
        int i;
-@@ -722,13 +930,21 @@
+@@ -722,13 +939,21 @@
      case LUA_VCCL:  /* C closure */
        precallC(L, func, status, clCvalue(s2v(func))->f);
        return NULL;
@@ -499,7 +523,7 @@
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */
        checkstackp(L, fsize, func);
-@@ -758,6 +974,7 @@
+@@ -758,6 +983,7 @@
  */
  l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
    CallInfo *ci;
@@ -507,13 +531,10 @@
    L->nCcalls += inc;
    if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
      checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
-@@ -776,6 +993,19 @@
- */
- void luaD_call (lua_State *L, StkId func, int nResults) {
-   ccall(L, func, nResults, 1);
-+}
-+
-+
+@@ -779,11 +1005,50 @@
+ }
+
+
 +void serialitercall (lua_State *L, StkId func, int nResults) {
 +  /* The active Lua interpreter has already checked its native stack.
 +  ** A C iterator enters directly, just as a C function in OP_CALL. */
@@ -524,10 +545,44 @@
 +    L->nCcalls--;
 +  }
 +  else ccall(L, func, nResults, 1);
++}
++
++
+ /*
+ ** Similar to 'luaD_call', but does not allow yields during the call.
+ */
+ void luaD_callnoyield (lua_State *L, StkId func, int nResults) {
+   ccall(L, func, nResults, nyci);
++}
++
++
++void serialcallfinalizer (lua_State *L) {
++  StkId func = L->top.p - 2;
++  const TValue *value = s2v(func);
++  lua_CFunction call = ttislcf(value) ? fvalue(value) :
++                       ttisCclosure(value) ? clCvalue(value)->f : NULL;
++  if (call == NULL) {
++    ccall(L, func, 0, nyci);
++    return;
++  }
++  checkserialstack(L);
++  L->nCcalls += nyci;
++  if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
++    checkstackp(L, 0, func);
++    luaE_checkcstack(L);
++  }
++  CallInfo *frame;
++  int results = runCframe(L, func, 1, call, &frame);
++  if (l_likely(L->hookmask == 0 && !(frame->callstatus & CIST_TBC))) {
++    L->top.p = frame->func.p;
++    L->ci = frame->previous;
++  }
++  else luaD_poscall(L, frame, results);
++  L->nCcalls -= nyci;
  }
 
 
-@@ -874,6 +1104,8 @@
+@@ -874,6 +1139,8 @@
      else {  /* Lua function */
        luaV_finishOp(L);  /* finish interrupted instruction */
        luaV_execute(L, ci);  /* execute down to higher C 'boundary' */
@@ -536,7 +591,7 @@
      }
    }
  }
-@@ -923,6 +1155,7 @@
+@@ -923,6 +1190,7 @@
      ccall(L, firstArg - 1, LUA_MULTRET, 0);  /* just call its body */
    else {  /* resuming from previous yield */
      lua_assert(L->status == LUA_YIELD);
@@ -544,7 +599,7 @@
      L->status = LUA_OK;  /* mark that it is running (again) */
      if (isLua(ci)) {  /* yielded inside a hook? */
        /* undo increment made by 'luaG_traceexec': instruction was not
-@@ -931,6 +1164,16 @@
+@@ -931,6 +1199,16 @@
        ci->u.l.savedpc--;
        L->top.p = firstArg;  /* discard arguments */
        luaV_execute(L, ci);  /* just continue running Lua code */
@@ -561,7 +616,7 @@
      }
      else {  /* 'common' yield */
        if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
-@@ -941,7 +1184,8 @@
+@@ -941,7 +1219,8 @@
        }
        luaD_poscall(L, ci, n);  /* finish 'luaD_call' */
      }
@@ -571,7 +626,7 @@
    }
  }
 
-@@ -983,7 +1227,9 @@
+@@ -983,7 +1262,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -582,7 +637,7 @@
     /* continue running after recoverable errors */
    status = precover(L, status);
    if (l_likely(!errorstatus(status)))
-@@ -1075,6 +1321,17 @@
+@@ -1075,6 +1356,17 @@
  }
 
 
@@ -600,7 +655,7 @@
  /*
  ** Call the C function 'func' in protected mode, restoring basic
  ** thread information ('allowhook', etc.) and in particular
-@@ -1088,17 +1345,52 @@
+@@ -1088,17 +1380,52 @@
    ptrdiff_t old_errfunc = L->errfunc;
    L->errfunc = ef;
    status = luaD_rawrunprotected(L, func, u);
@@ -660,7 +715,7 @@
 
 
  /*
-@@ -1122,20 +1414,24 @@
+@@ -1122,20 +1449,24 @@
  }
 
 
@@ -692,7 +747,7 @@
    c = zgetc(p->z);  /* read first character */
    if (c == LUA_SIGNATURE[0]) {
      int fixed = 0;
-@@ -1143,11 +1439,11 @@
+@@ -1143,11 +1474,11 @@
        fixed = 1;
      else
        checkmode(L, mode, "binary");
@@ -706,7 +761,7 @@
    }
    L->top.p = restorestack(L, otop);  /* restore stack */
    setclLvalue2s(L, L->top.p++, cl);  /* push closure */
-@@ -1157,7 +1453,7 @@
+@@ -1157,7 +1488,7 @@
 
 
  /*
@@ -715,7 +770,7 @@
  ** temporarily in the stack, as luaH_set may call an emergency GC.
  ** Then, add it in the table with itself as its key.
  */
-@@ -1174,6 +1470,13 @@
+@@ -1174,6 +1505,13 @@
                                              const char *mode) {
    struct SParser p;
    TStatus status;
@@ -729,7 +784,7 @@
    incnny(L);  /* cannot yield during parsing */
    p.z = z; p.name = name; p.mode = mode;
    p.dyd.actvar.arr = NULL; p.dyd.actvar.size = 0;
-@@ -1181,6 +1484,7 @@
+@@ -1181,6 +1519,7 @@
    p.dyd.label.arr = NULL; p.dyd.label.size = 0;
    luaZ_initbuffer(L, &p.buff);
    status = luaD_pcall(L, f_parser, &p, savestack(L, L->top.p), L->errfunc);
@@ -1059,6 +1114,126 @@
    lua_unlock(L);
  }
 
+@@ -1477,3 +1584,119 @@
+ }
+
+
++/*
++** {======================================================
++** Reference system
++** =======================================================
++*/
++
++/*
++** The previously freed references form a linked list: t[1] is the index
++** of a first free index, t[t[1]] is the index of the second element,
++** etc. A zero signals the end of the list.
++*/
++static int refslow (lua_State *L, int t) {
++  int ref;
++  if (lua_isnil(L, -1)) {
++    lua_pop(L, 1);  /* remove from stack */
++    return LUA_REFNIL;  /* 'nil' has a unique fixed reference */
++  }
++  t = lua_absindex(L, t);
++  if (lua_rawgeti(L, t, 1) == LUA_TNUMBER)  /* already initialized? */
++    ref = (int)lua_tointeger(L, -1);  /* ref = t[1] */
++  else {  /* first access */
++    lua_assert(!lua_toboolean(L, -1));  /* must be nil or false */
++    ref = 0;  /* list is empty */
++    lua_pushinteger(L, 0);  /* initialize as an empty list */
++    lua_rawseti(L, t, 1);  /* ref = t[1] = 0 */
++  }
++  lua_pop(L, 1);  /* remove element from stack */
++  if (ref != 0) {  /* any free element? */
++    lua_rawgeti(L, t, ref);  /* remove it from list */
++    lua_rawseti(L, t, 1);  /* (t[1] = t[ref]) */
++  }
++  else  /* no free elements */
++    ref = (int)lua_rawlen(L, t) + 1;  /* get a new reference */
++  lua_rawseti(L, t, ref);
++  return ref;
++}
++
++
++static void unrefslow (lua_State *L, int t, int ref) {
++  if (ref >= 0) {
++    t = lua_absindex(L, t);
++    lua_rawgeti(L, t, 1);
++    lua_assert(lua_isinteger(L, -1));
++    lua_rawseti(L, t, ref);  /* t[ref] = t[1] */
++    lua_pushinteger(L, ref);
++    lua_rawseti(L, t, 1);  /* t[1] = ref */
++  }
++}
++
++/* An initialized reference table usually has its free-list links in
++** the array. Update those live slots without moving links through Lua's
++** value stack. Hash-backed or manually modified links use the API path. */
++LUALIB_API int luaL_ref (lua_State *L, int index) {
++  lua_lock(L);
++  api_checknelems(L, 1);
++  StkId top = L->top.p - 1;
++  TValue *value = s2v(top);
++  if (L->tbclist.p < top) {
++    if (ttisnil(value)) {
++      L->top.p = top;
++      lua_unlock(L);
++      return LUA_REFNIL;
++    }
++    const TValue *owner = index2value(L, index);
++    if (ttistable(owner)) {
++      Table *table = hvalue(owner);
++      if (table->asize > 0 && *getArrTag(table, 0) == LUA_VNUMINT) {
++        lua_Integer ref = getArrVal(table, 0)->i;
++        if (ref > 1 && ref <= INT_MAX && l_castS2U(ref) <= table->asize &&
++            *getArrTag(table, ref - 1) == LUA_VNUMINT) {
++          *getArrVal(table, 0) = *getArrVal(table, ref - 1);
++          obj2arr(table, ref - 1, value);
++          luaC_barrierback(L, obj2gco(table), value);
++          L->top.p = top;
++          lua_unlock(L);
++          return cast_int(ref);
++        }
++        else if (ref == 0) {
++          lua_Unsigned length = luaH_getn(L, table);
++          if (length < INT_MAX) {
++            ref = cast(lua_Integer, length + 1);
++            luaH_setint(L, table, ref, value);
++            luaC_barrierback(L, obj2gco(table), value);
++            L->top.p--;
++            lua_unlock(L);
++            return cast_int(ref);
++          }
++        }
++      }
++    }
++  }
++  lua_unlock(L);
++  return refslow(L, index);
++}
++
++
++LUALIB_API void luaL_unref (lua_State *L, int index, int ref) {
++  if (ref < 0) return;
++  lua_lock(L);
++  const TValue *owner = index2value(L, index);
++  if (ttistable(owner)) {
++    Table *table = hvalue(owner);
++    if (ref > 1 && cast_uint(ref) <= table->asize &&
++        *getArrTag(table, 0) == LUA_VNUMINT) {
++      *getArrTag(table, ref - 1) = LUA_VNUMINT;
++      *getArrVal(table, ref - 1) = *getArrVal(table, 0);
++      getArrVal(table, 0)->i = ref;
++      lua_unlock(L);
++      return;
++    }
++  }
++  lua_unlock(L);
++  unrefslow(L, index, ref);
++}
++
++/* }====================================================== */
 --- a/lauxlib.c
 +++ b/lauxlib.c
 @@ -324,27 +324,6 @@
@@ -1089,6 +1264,65 @@
  }
 
 
+@@ -683,58 +662,6 @@
+ LUALIB_API char *luaL_buffinitsize (lua_State *L, luaL_Buffer *B, size_t sz) {
+   luaL_buffinit(L, B);
+   return prepbuffsize(B, sz, -1);
+-}
+-
+-/* }====================================================== */
+-
+-
+-/*
+-** {======================================================
+-** Reference system
+-** =======================================================
+-*/
+-
+-/*
+-** The previously freed references form a linked list: t[1] is the index
+-** of a first free index, t[t[1]] is the index of the second element,
+-** etc. A zero signals the end of the list.
+-*/
+-LUALIB_API int luaL_ref (lua_State *L, int t) {
+-  int ref;
+-  if (lua_isnil(L, -1)) {
+-    lua_pop(L, 1);  /* remove from stack */
+-    return LUA_REFNIL;  /* 'nil' has a unique fixed reference */
+-  }
+-  t = lua_absindex(L, t);
+-  if (lua_rawgeti(L, t, 1) == LUA_TNUMBER)  /* already initialized? */
+-    ref = (int)lua_tointeger(L, -1);  /* ref = t[1] */
+-  else {  /* first access */
+-    lua_assert(!lua_toboolean(L, -1));  /* must be nil or false */
+-    ref = 0;  /* list is empty */
+-    lua_pushinteger(L, 0);  /* initialize as an empty list */
+-    lua_rawseti(L, t, 1);  /* ref = t[1] = 0 */
+-  }
+-  lua_pop(L, 1);  /* remove element from stack */
+-  if (ref != 0) {  /* any free element? */
+-    lua_rawgeti(L, t, ref);  /* remove it from list */
+-    lua_rawseti(L, t, 1);  /* (t[1] = t[ref]) */
+-  }
+-  else  /* no free elements */
+-    ref = (int)lua_rawlen(L, t) + 1;  /* get a new reference */
+-  lua_rawseti(L, t, ref);
+-  return ref;
+-}
+-
+-
+-LUALIB_API void luaL_unref (lua_State *L, int t, int ref) {
+-  if (ref >= 0) {
+-    t = lua_absindex(L, t);
+-    lua_rawgeti(L, t, 1);
+-    lua_assert(lua_isinteger(L, -1));
+-    lua_rawseti(L, t, ref);  /* t[ref] = t[1] */
+-    lua_pushinteger(L, ref);
+-    lua_rawseti(L, t, 1);  /* t[1] = ref */
+-  }
+ }
+
+ /* }====================================================== */
 --- a/lfunc.c
 +++ b/lfunc.c
 @@ -21,6 +21,7 @@
@@ -1629,7 +1863,117 @@
    markmt(g);
    markbeingfnz(g);  /* mark any finalizing object left from previous cycle */
  }
-@@ -1549,8 +1581,12 @@
+@@ -959,47 +991,70 @@
+ }
+
+
+-static void dothecall (lua_State *L, void *ud) {
+-  UNUSED(ud);
+-  luaD_callnoyield(L, L->top.p - 2, 0);
+-}
+-
+-
+-static void GCTM (lua_State *L) {
++/* A GC slice shares its protected entry across successful finalizers.
++** Each callback still gets its own call frame and sees live metamethods.
++** An error exits the protected entry before its warning is delivered. */
++typedef struct FinalizerBatch {
++  l_mem remaining;
++  lu_byte oldstop;
++  int paced;
++} FinalizerBatch;
++
++
++l_sinline void leavefinalizer (lua_State *L, FinalizerBatch *batch) {
++  L->ci->callstatus &= ~CIST_FIN;
++  G(L)->gcstp = batch->oldstop;
++}
++
++
++static void runfinalizerbatch (lua_State *L, void *ud) {
++  FinalizerBatch *batch = cast(FinalizerBatch *, ud);
+   global_State *g = G(L);
+-  const TValue *tm;
+-  TValue v;
+-  lua_assert(!g->gcemergency);
+-  setgcovalue(L, &v, udata2finalize(g));
+-  tm = luaT_gettmbyobj(L, &v, TM_GC);
+-  if (!notm(tm)) {  /* is there a finalizer? */
+-    TStatus status;
+-    lu_byte oldah = L->allowhook;
+-    lu_byte oldgcstp  = g->gcstp;
+-    g->gcstp |= GCSTPGC;  /* avoid GC steps */
+-    L->allowhook = 0;  /* stop debug hooks during GC metamethod */
+-    setobj2s(L, L->top.p++, tm);  /* push finalizer... */
+-    setobj2s(L, L->top.p++, &v);  /* ... and its argument */
+-    L->ci->callstatus |= CIST_FIN;  /* will run a finalizer */
+-    status = luaD_pcall(L, dothecall, NULL, savestack(L, L->top.p - 2), 0);
+-    L->ci->callstatus &= ~CIST_FIN;  /* not running a finalizer anymore */
+-    L->allowhook = oldah;  /* restore hooks */
+-    g->gcstp = oldgcstp;  /* restore state */
+-    if (l_unlikely(status != LUA_OK)) {  /* error while running __gc? */
+-      luaE_warnerror(L, "__gc");
+-      L->top.p--;  /* pops error object */
+-    }
+-  }
+-}
+-
+-
+-/*
+-** call all pending finalizers
+-*/
++  while (batch->remaining > 0 && g->tobefnz != NULL) {
++    if (batch->paced) {
++      if (g->gcstate != GCScallfin || g->gcemergency) break;
++      g->gcstopem = 1;  /* preserve the incremental stack-growth rule */
++      int ready = luaD_checkminstack(L);
++      g->gcstopem = 0;
++      if (!ready) break;
++    }
++    --batch->remaining;
++    TValue object;
++    lua_assert(!g->gcemergency);
++    setgcovalue(L, &object, udata2finalize(g));
++    const TValue *method = luaT_gettmbyobj(L, &object, TM_GC);
++    if (notm(method)) continue;
++    batch->oldstop = g->gcstp;
++    g->gcstp |= GCSTPGC;
++    setobj2s(L, L->top.p++, method);
++    setobj2s(L, L->top.p++, &object);
++    L->ci->callstatus |= CIST_FIN;
++    serialcallfinalizer(L);
++    leavefinalizer(L, batch);
++  }
++}
++
++
++static l_mem callfinalizers (lua_State *L, l_mem limit, int paced) {
++  global_State *g = G(L);
++  FinalizerBatch batch = { .remaining = limit, .paced = paced };
++  while (batch.remaining > 0 && g->tobefnz != NULL) {
++    lu_byte oldhook = L->allowhook;
++    L->allowhook = 0;  /* also suppress hooks while unwinding __close */
++    TStatus status = luaD_pcall(L, runfinalizerbatch, &batch,
++                               savestack(L, L->top.p), 0);
++    L->allowhook = oldhook;
++    if (l_likely(status == LUA_OK)) break;
++    leavefinalizer(L, &batch);
++    luaE_warnerror(L, "__gc");
++    L->top.p--;
++  }
++  return limit - batch.remaining;
++}
++
++
+ static void callallpendingfinalizers (lua_State *L) {
+-  global_State *g = G(L);
+-  while (g->tobefnz)
+-    GCTM(L);
++  callfinalizers(L, MAX_LMEM, 0);
+ }
+
+
+@@ -1549,8 +1604,12 @@
    lua_assert(!iswhite(mainthread(g)));
    g->gcstate = GCSatomic;
    markobject(g, L);  /* mark running thread */
@@ -1642,6 +1986,50 @@
    markmt(g);  /* mark global metatables */
    propagateall(g);  /* empties 'gray' list */
    /* remark occasional upvalues of (maybe) dead threads */
+@@ -1614,7 +1673,7 @@
+ #define step2minor	-1  /* moved to minor collections */
+
+
+-static l_mem singlestep (lua_State *L, int fast) {
++static l_mem singlestep (lua_State *L, int fast, l_mem budget) {
+   global_State *g = G(L);
+   l_mem stepresult;
+   lua_assert(!g->gcstopem);  /* collector is not reentrant */
+@@ -1667,11 +1726,13 @@
+       break;
+     }
+     case GCScallfin: {  /* call finalizers */
+-      if (g->tobefnz && !g->gcemergency && luaD_checkminstack(L)) {
++      l_mem finished = 0;
++      if (g->tobefnz && !g->gcemergency) {
++        l_mem limit = fast ? MAX_LMEM / CWUFIN : 1 + (budget - 1) / CWUFIN;
+         g->gcstopem = 0;  /* ok collections during finalizers */
+-        GCTM(L);  /* call one finalizer */
+-        stepresult = CWUFIN;
++        finished = callfinalizers(L, limit, 1);
+       }
++      if (finished > 0) stepresult = finished * CWUFIN;
+       else {  /* no more finalizers or emergency mode or not enough stack
+                  to run finalizers */
+         g->gcstate = GCSpause;  /* finish collection */
+@@ -1695,7 +1756,7 @@
+   global_State *g = G(L);
+   lua_assert(g->gckind == KGC_INC);
+   while (state != g->gcstate)
+-    singlestep(L, fast);
++    singlestep(L, fast, CWUFIN);
+ }
+
+
+@@ -1713,7 +1774,7 @@
+   l_mem stres;
+   int fast = (work2do == 0);  /* special case: do a full collection */
+   do {  /* repeat until enough work */
+-    stres = singlestep(L, fast);  /* perform one single step */
++    stres = singlestep(L, fast, work2do);
+     if (stres == step2minor)  /* returned to minor collections? */
+       return;  /* nothing else to be done here */
+     else if (stres == step2pause || (stres == atomicstep && !fast))
 --- a/llex.c
 +++ b/llex.c
 @@ -25,6 +25,7 @@

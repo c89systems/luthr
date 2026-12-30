@@ -194,21 +194,28 @@ the interpreter leaves the usual suspended C frame and returns to
 `lua_resume` directly. Hooks, native continuations, deeper calls, and
 interrupted metamethod or close operations use the full resume path.
 
-States using `luaL_alloc` can allocate short strings, small tables,
-userdata and coroutine objects from a bounded arena. It uses size classes, as in the
+The standalone runtime uses the state's allocator by default.
+`LUTHR_SERIAL_ARENA_KIB` and `LUTHR_SERIAL_HOST_HEAP_KIB` both default to
+zero. Set a positive value when configuring the build to enable that
+allocation layout. Set both options to zero to use the state's allocator
+in a build directory that previously enabled either arena.
+
+With `LUTHR_SERIAL_ARENA_KIB` enabled, states using `luaL_alloc` can
+allocate short strings, small tables, userdata and coroutine objects
+from a bounded arena. It uses size classes, as in the
 [parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot
 becomes available to its size class after collection. Live objects keep
 their addresses, and allocations outside the arena use the normal Lua
 allocator. The arena reserves storage on demand and belongs to the state,
 including all its coroutines. Switching to a custom allocator routes new
 allocations through it. The state releases its arena at close.
-`LUTHR_SERIAL_ARENA_KIB` defaults to 128 KiB
-per state plus its allocation directory. It accepts multiples of 4 up to
-256 KiB. Zero disables the arena. Lua's live-byte count includes occupied
+`LUTHR_SERIAL_ARENA_KIB` accepts multiples of 4 up to 256 KiB per state.
+The allocation directory is separate. Lua's live-byte count includes occupied
 objects. Process memory measurements include the arena's unused space.
 
-States created with a custom allocator can group small objects and buffers
-in 4 KiB pages obtained through that allocator. Each allocation tag uses
+With `LUTHR_SERIAL_HOST_HEAP_KIB` enabled, states created with a custom
+allocator can group small objects and buffers in 4 KiB pages obtained
+through that allocator. Each allocation tag uses
 one active page. An object keeps its address, and each page returns to the
 host when its last block is freed. The state starts provisioning pages when
 its logical heap reaches 32 KiB. If the allocator denies a page or the
@@ -218,13 +225,19 @@ contents still use their supplied allocator. The state chooses its
 allocation layout at creation. Replacing the host allocator preserves that
 layout and forwards future backing allocations and frees to the new callback.
 
-`LUTHR_SERIAL_HOST_HEAP_KIB` defaults to 1536 KiB per state and accepts
-multiples of 4 up to 2048 KiB. Zero disables host-backed pages. The budget
-covers page storage. Each state also has a page directory with one pointer
-per Lua allocation tag. Individual blocks from the page allocator carry a
-16-byte prefix on this target. Lua reports logical allocation sizes.
+`LUTHR_SERIAL_HOST_HEAP_KIB` accepts multiples of 4 up to 2048 KiB per state.
+The budget covers page storage. Each state also has a page directory with
+one pointer per Lua allocation tag. Individual blocks from the page
+allocator carry a 16-byte prefix on this target. Lua reports logical
+allocation sizes.
 The host allocator accounts for physical pages, metadata, and individual
 blocks.
+
+The collector shares a protected entry across finalizers within the
+current GC work budget. Each finalizer is looked up at the time of its
+call. An error unwinds and reports its warning before the collector
+resumes finalization. C reference allocation and release update the
+reference table's live links directly when they are array entries.
 
 ```sh
 cmake --build build/release --target check_serial_machine --parallel 1

@@ -289,6 +289,113 @@ static void check_host_pages(void) {
   check(account.live == 0);
 }
 
+typedef struct FinalizerTrace {
+  int next;
+  int closed;
+  unsigned warnings;
+  unsigned hooks;
+} FinalizerTrace;
+
+static void finalizer_warning(void *context, const char *part, int continued) {
+  FinalizerTrace *trace = context;
+  (void)part;
+  if (!continued)
+    ++trace->warnings;
+}
+
+static void finalizer_hook(lua_State *L, lua_Debug *event) {
+  FinalizerTrace *trace;
+  (void)event;
+  memcpy(&trace, lua_getextraspace(L), sizeof(trace));
+  ++trace->hooks;
+}
+
+static int finish_userdata(lua_State *L) {
+  FinalizerTrace *trace = lua_touserdata(L, lua_upvalueindex(1));
+  int id = *(const int *)lua_touserdata(L, 1);
+  check(id == trace->next--);
+  check(lua_gc(L, LUA_GCCOUNT) == -1);
+  if (id == 3 || id == 2) {
+    check(lua_checkstack(L, 2048));
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushlightuserdata(L, &trace->closed);
+    lua_pushcclosure(L, close_value, 1);
+    lua_setfield(L, -2, "__close");
+    lua_setmetatable(L, -2);
+    lua_toclose(L, -1);
+    if (id == 2)
+      return luaL_error(L, "failed finalizer");
+  }
+  lua_pushinteger(L, id);
+  return 1;
+}
+
+static void check_finalizer_recovery(void) {
+  for (int generation = 0; generation < 2; ++generation) {
+    lua_State *L = luaL_newstate();
+    check(L != NULL);
+    lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+    lua_gc(L, LUA_GCSTOP);
+    FinalizerTrace trace = {.next = 4};
+    FinalizerTrace *context = &trace;
+    memcpy(lua_getextraspace(L), &context, sizeof(context));
+    lua_setwarnf(L, finalizer_warning, &trace);
+    lua_newtable(L);
+    lua_pushlightuserdata(L, &trace);
+    lua_pushcclosure(L, finish_userdata, 1);
+    lua_setfield(L, -2, "__gc");
+    for (int id = 1; id <= 4; ++id) {
+      int *data = lua_newuserdatauv(L, sizeof(*data), 0);
+      *data = id;
+      lua_pushvalue(L, 1);
+      lua_setmetatable(L, -2);
+      lua_pop(L, 1);
+    }
+
+    lua_sethook(L, finalizer_hook, LUA_MASKCALL | LUA_MASKRET, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    check(lua_gettop(L) == 1 && lua_istable(L, 1));
+    check(trace.next == 0 && trace.closed == 2 && trace.warnings == 1);
+    check(trace.hooks == 0);
+    lua_pushcfunction(L, newtable);
+    check(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_istable(L, -1));
+    check(trace.hooks != 0);
+    lua_close(L);
+  }
+}
+
+static void check_reference_lists(void) {
+  lua_State *L = luaL_newstate();
+  check(L != NULL);
+  for (int array = 0; array <= 16; array += 16) {
+    lua_createtable(L, array, 4);
+    lua_pushinteger(L, 11);
+    int first = luaL_ref(L, -2);
+    lua_pushinteger(L, 22);
+    int second = luaL_ref(L, -2);
+    check(first == 2 && second == 3 && lua_gettop(L) == 1);
+    luaL_unref(L, -1, first);
+    luaL_unref(L, -1, second);
+    lua_pushnil(L);
+    check(luaL_ref(L, -2) == LUA_REFNIL);
+
+    lua_newtable(L);
+    const void *value = lua_topointer(L, -1);
+    check(luaL_ref(L, -2) == second);
+    lua_pushinteger(L, 33);
+    check(luaL_ref(L, -2) == first);
+    lua_gc(L, LUA_GCCOLLECT);
+    check(lua_rawgeti(L, -1, second) == LUA_TTABLE);
+    check(lua_topointer(L, -1) == value);
+    lua_pop(L, 1);
+    check(lua_rawgeti(L, -1, first) == LUA_TNUMBER);
+    check(lua_tointeger(L, -1) == 33);
+    lua_pop(L, 2);
+  }
+  lua_close(L);
+}
+
 typedef struct CountTrace {
   unsigned events;
   unsigned lines;
@@ -570,6 +677,8 @@ int main(void) {
   check_lookup_results();
   check_allocator_switch();
   check_host_pages();
+  check_finalizer_recovery();
+  check_reference_lists();
   check_date_retry();
   check_load_retry();
   check_modular_loops();
