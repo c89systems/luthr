@@ -823,11 +823,16 @@ local function check_text_io()
     minimum .. "/" .. maximum .. "/18446744073709551615")
   assert(string.format("%%|%05d\0%i", -17, 7) == "%|-0017\0" .. "7")
   assert(not pcall(string.format, "%d", 0.5))
+  assert(tonumber("+999999999999999999") == 999999999999999999)
+  assert(tonumber(minimum) == math.mininteger and tonumber(maximum) == math.maxinteger)
+  assert(math.type(tonumber("9223372036854775808")) == "float")
+  assert(tonumber("\t-23\n") == -23 and tonumber("0x20") == 32)
+  assert(tonumber("21\0") == nil and tonumber("21", 8) == 17)
 
   local long = string.rep("x", 8192) .. "\0x"
   local prefix = "\n" .. minimum .. "," .. maximum .. "\n"
   local tail = "\0tail"
-  for _, buffering in ipairs({"full", "no"}) do
+  for _, buffering in ipairs({"full", "line", "no"}) do
     local file <close> = assert(io.tmpfile())
     assert(file:setvbuf(buffering))
     assert(file:write("\n", math.mininteger, ",", math.maxinteger, "\n", long, "\n", tail))
@@ -841,6 +846,32 @@ local function check_text_io()
     assert(file:seek() == #prefix + #long + 1 + #tail)
     assert(file:seek("set", #prefix) == #prefix and file:read("l") == long)
   end
+
+  local file <close> = assert(io.tmpfile())
+  assert(file:write("ready\n") == file)
+  local lengths = { 127, 128, 129, 1023, 1024, 1025 }
+  for _, length in ipairs(lengths) do
+    assert(file:write(string.rep("x", length - 1), "\0", "\n") == file)
+  end
+  assert(file:write(123, "\n") == file)
+  local ok, message = pcall(file.write, file, "prefix", 17, {}, "skipped")
+  assert(not ok and message:find("string expected", 1, true))
+  assert(file:seek("set") == 0 and file:read("L") == "ready\n")
+  local nextline = file:lines()
+  for _, length in ipairs(lengths) do
+    assert(nextline() == string.rep("x", length - 1) .. "\0")
+  end
+  assert(nextline() == "123" and nextline() == "prefix17" and nextline() == nil)
+
+  local path = os.tmpname()
+  do
+    local writer <close> = assert(io.open(path, "w"))
+    local reader <close> = assert(io.open(path, "r"))
+    assert(writer:setvbuf("line"))
+    assert(writer:write(314, "\n"))
+    assert(reader:read("l") == "314")
+  end
+  assert(os.remove(path))
 end
 
 for _, mode in ipairs({"incremental", "generational"}) do

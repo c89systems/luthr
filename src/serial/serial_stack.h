@@ -26,14 +26,6 @@ typedef struct SerialGlobal {
 
 LUAI_FUNC void serialcheckcstack(lua_State *L);
 
-/* String objects use the original allocator, including during collection. */
-l_sinline void serialheap_freestring(lua_State *L, TString *str, size_t size) {
-  global_State *g = G(L);
-  SerialHeap *heap = &cast(SerialGlobal *, g)->heap;
-  (*heap->allocator)(heap->allocator_data, str, size, 0);
-  g->GCdebt += cast(l_mem, size);
-}
-
 l_sinline SerialThread *serialthread(lua_State *L) {
   return cast(SerialThread *, cast(lu_byte *, L) - offsetof(LX, l));
 }

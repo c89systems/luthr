@@ -1419,20 +1419,21 @@
  #include "lstring.h"
  #include "ltable.h"
  #include "ltm.h"
-@@ -296,7 +298,11 @@
+@@ -296,7 +298,12 @@
  */
  GCObject *luaC_newobjdt (lua_State *L, lu_byte tt, size_t sz, size_t offset) {
    global_State *g = G(L);
 -  char *p = cast_charp(luaM_newobject(L, novariant(tt), sz));
 +  char *p = NULL;
-+  if (tt == LUA_VTABLE || tt == LUA_VUSERDATA || tt == LUA_VTHREAD)
++  if (tt == LUA_VTABLE || tt == LUA_VUSERDATA || tt == LUA_VTHREAD ||
++      tt == LUA_VSHRSTR)
 +    p = serialheap_take(&cast(SerialGlobal *, g)->heap, sz);
 +  if (p != NULL) g->GCdebt -= cast(l_mem, sz);
 +  else p = cast_charp(luaM_newobject(L, novariant(tt), sz));
    GCObject *o = cast(GCObject *, p + offset);
    o->marked = luaC_white(g);
    o->tt = tt;
-@@ -437,11 +443,36 @@
+@@ -437,11 +444,36 @@
  ** 'GCmarked' is initialized to count the total number of live bytes
  ** during a cycle.
  */
@@ -1469,24 +1470,7 @@
    markmt(g);
    markbeingfnz(g);  /* mark any finalizing object left from previous cycle */
  }
-@@ -866,14 +897,14 @@
-     case LUA_VSHRSTR: {
-       TString *ts = gco2ts(o);
-       luaS_remove(L, ts);  /* remove it from hash table */
--      luaM_freemem(L, ts, sizestrshr(cast_uint(ts->shrlen)));
-+      serialheap_freestring(L, ts, sizestrshr(cast_uint(ts->shrlen)));
-       break;
-     }
-     case LUA_VLNGSTR: {
-       TString *ts = gco2ts(o);
-       if (ts->shrlen == LSTRMEM)  /* must free external string? */
-         (*ts->falloc)(ts->ud, ts->contents, ts->u.lnglen + 1, 0);
--      luaM_freemem(L, ts, luaS_sizelngstr(ts->u.lnglen, ts->shrlen));
-+      serialheap_freestring(L, ts, luaS_sizelngstr(ts->u.lnglen, ts->shrlen));
-       break;
-     }
-     default: lua_assert(0);
-@@ -1549,8 +1580,12 @@
+@@ -1549,8 +1581,12 @@
    lua_assert(!iswhite(mainthread(g)));
    g->gcstate = GCSatomic;
    markobject(g, L);  /* mark running thread */
@@ -1883,24 +1867,49 @@
    const char *data = luaL_checklstring(L, 2, &ld);
 --- a/lbaselib.c
 +++ b/lbaselib.c
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,8 @@
 
  #include "lauxlib.h"
  #include "lualib.h"
 +#include "serial_read.h"
++#include "serial_decimal.h"
  #include "llimits.h"
 
 
-@@ -425,7 +426,7 @@
+@@ -81,6 +83,18 @@
+
+
+ static int luaB_tonumber (lua_State *L) {
++  StkId first = L->ci->func.p + 1;
++  if (first < L->top.p && ttisstring(s2v(first)) &&
++      (first + 1 == L->top.p || ttisnil(s2v(first + 1)))) {
++    size_t length;
++    const char *text = getlstr(tsvalue(s2v(first)), length);
++    lua_Integer value;
++    if (serialparseinteger(text, length, &value)) {
++      setivalue(s2v(L->top.p), value);
++      L->top.p++;
++      return 1;
++    }
++  }
+   if (lua_isnoneornil(L, 2)) {  /* standard conversion? */
+     if (lua_type(L, 1) == LUA_TNUMBER) {  /* already a number? */
+       lua_settop(L, 1);  /* yes; return it */
+@@ -425,9 +439,10 @@
  }
 
 
 -static int luaB_assert (lua_State *L) {
+-  if (l_likely(lua_toboolean(L, 1)))  /* condition is true? */
+-    return lua_gettop(L);  /* return all arguments */
 +int luaB_assert (lua_State *L) {
-   if (l_likely(lua_toboolean(L, 1)))  /* condition is true? */
-     return lua_gettop(L);  /* return all arguments */
++  StkId first = L->ci->func.p + 1;
++  if (l_likely(first < L->top.p && !l_isfalse(s2v(first))))
++    return cast_int(L->top.p - first);  /* return all arguments */
    else {  /* error */
-@@ -472,8 +473,11 @@
+     luaL_checkany(L, 1);  /* there must be a condition */
+     lua_remove(L, 1);  /* remove it */
+@@ -472,8 +487,11 @@
  }
 
 
@@ -2190,16 +2199,39 @@
  }
 --- a/liolib.c
 +++ b/liolib.c
-@@ -518,24 +518,60 @@
+@@ -22,6 +22,12 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
+ #include "llimits.h"
++#include "lstate.h"
++#include "serial_decimal.h"
++
++#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
++#include <stdio_ext.h>
++#endif
+
+
+ /*
+@@ -518,24 +524,88 @@
  }
 
 
+-static int read_line (lua_State *L, FILE *f, int chop) {
 +/* Consume the existing read buffer without a second file cursor. Lua
 +** allocations stay outside the stdio lock, including on the long path. */
-+static int readlinechunk (FILE *f, char *out, size_t limit, size_t *used) {
++static int readlinechunk (FILE *f, char *out, size_t limit, size_t *used,
++                          int reset) {
 +  int c = 0;
 +  size_t len = 0;
 +  l_lockfile(f);
++  if (reset) {
++#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
++    clearerr_unlocked(f);
++#else
++    clearerr(f);
++#endif
++    errno = 0;
++  }
 +  while (len < limit) {
 +#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
 +    char *first = f->_IO_read_ptr;
@@ -2229,9 +2261,13 @@
 +}
 +
 +
- static int read_line (lua_State *L, FILE *f, int chop) {
++static int read_longline (lua_State *L, FILE *f, int chop,
++                          const char *prefix, size_t len) {
    luaL_Buffer b;
--  int c;
++  luaL_buffinit(L, &b);
++  luaL_addlstring(&b, prefix, len);
++  size_t limit = LUAL_BUFFERSIZE - len;
+   int c;
 -  luaL_buffinit(L, &b);
 -  do {  /* may need to read several chunks to get whole line */
 -    char *buff = luaL_prepbuffer(&b);  /* preallocate buffer space */
@@ -2247,35 +2283,211 @@
 -  luaL_pushresult(&b);  /* close buffer */
 -  /* return ok if read something (either a newline or something else) */
 -  return (c == '\n' || lua_rawlen(L, -1) > 0);
-+  size_t len;
-+  int c = readlinechunk(f, b.init.b, LUAL_BUFFERSIZE, &len);
-+  if (c == 0) {
-+    luaL_buffinit(L, &b);
-+    do {
-+      luaL_addsize(&b, len);
-+      char *out = luaL_prepbuffer(&b);
-+      c = readlinechunk(f, out, LUAL_BUFFERSIZE, &len);
-+    } while (c == 0);
++  do {
++    char *out = luaL_prepbuffsize(&b, limit);
++    c = readlinechunk(f, out, limit, &len, 0);
 +    luaL_addsize(&b, len);
-+    if (!chop && c == '\n') luaL_addchar(&b, '\n');
-+    luaL_pushresult(&b);
-+    return 1;
-+  }
-+  if (!chop && c == '\n') b.init.b[len++] = '\n';
-+  lua_pushlstring(L, b.init.b, len);
++    limit = LUAL_BUFFERSIZE;
++  } while (c == 0);
++  if (!chop && c == '\n') luaL_addchar(&b, '\n');
++  luaL_pushresult(&b);
++  return 1;
++}
++
++
++static int read_line (lua_State *L, FILE *f, int chop, int reset) {
++  char line[129];
++  size_t len;
++  int c = readlinechunk(f, line, sizeof(line) - 1, &len, reset);
++  if (c == 0)
++    return read_longline(L, f, chop, line, len);
++  if (!chop && c == '\n') line[len++] = '\n';
++  lua_pushlstring(L, line, len);
 +  return c == '\n' || len != 0;
++}
++
++
++static int read_default (lua_State *L, FILE *f) {
++  int success = read_line(L, f, 1, 1);
++  if (ferror(f))
++    return luaL_fileresult(L, 0, NULL);
++  if (!success)
++    setnilvalue(s2v(L->top.p - 1));
++  return 1;
  }
 
 
-@@ -636,7 +672,7 @@
+@@ -567,42 +637,37 @@
+
+ static int g_read (lua_State *L, FILE *f, int first) {
+   int nargs = lua_gettop(L) - 1;
+-  int n, success;
++  int n, success = 1;
++  if (nargs == 0)
++    return read_default(L, f);
+   clearerr(f);
+   errno = 0;
+-  if (nargs == 0) {  /* no arguments? */
+-    success = read_line(L, f, 1);
+-    n = first + 1;  /* to return 1 result */
+-  }
+-  else {
+-    /* ensure stack space for all results and for auxlib's buffer */
+-    luaL_checkstack(L, nargs+LUA_MINSTACK, "too many arguments");
+-    success = 1;
+-    for (n = first; nargs-- && success; n++) {
+-      if (lua_type(L, n) == LUA_TNUMBER) {
+-        size_t l = (size_t)luaL_checkinteger(L, n);
+-        success = (l == 0) ? test_eof(L, f) : read_chars(L, f, l);
+-      }
+-      else {
+-        const char *p = luaL_checkstring(L, n);
+-        if (*p == '*') p++;  /* skip optional '*' (for compatibility) */
+-        switch (*p) {
+-          case 'n':  /* number */
+-            success = read_number(L, f);
+-            break;
+-          case 'l':  /* line */
+-            success = read_line(L, f, 1);
+-            break;
+-          case 'L':  /* line with end-of-line */
+-            success = read_line(L, f, 0);
+-            break;
+-          case 'a':  /* file */
+-            read_all(L, f);  /* read entire file */
+-            success = 1; /* always success */
+-            break;
+-          default:
+-            return luaL_argerror(L, n, "invalid format");
+-        }
++  /* ensure stack space for all results and for auxlib's buffer */
++  luaL_checkstack(L, nargs+LUA_MINSTACK, "too many arguments");
++  for (n = first; nargs-- && success; n++) {
++    if (lua_type(L, n) == LUA_TNUMBER) {
++      size_t l = (size_t)luaL_checkinteger(L, n);
++      success = (l == 0) ? test_eof(L, f) : read_chars(L, f, l);
++    }
++    else {
++      const char *p = luaL_checkstring(L, n);
++      if (*p == '*') p++;  /* skip optional '*' (for compatibility) */
++      switch (*p) {
++        case 'n':  /* number */
++          success = read_number(L, f);
++          break;
++        case 'l':  /* line */
++          success = read_line(L, f, 1, 0);
++          break;
++        case 'L':  /* line with end-of-line */
++          success = read_line(L, f, 0, 0);
++          break;
++        case 'a':  /* file */
++          read_all(L, f);  /* read entire file */
++          success = 1; /* always success */
++          break;
++        default:
++          return luaL_argerror(L, n, "invalid format");
+       }
+     }
+   }
+@@ -630,18 +695,26 @@
+ ** Iteration function for 'lines'.
+ */
+ static int io_readline (lua_State *L) {
+-  LStream *p = (LStream *)lua_touserdata(L, lua_upvalueindex(1));
+-  int i;
+-  int n = (int)lua_tointeger(L, lua_upvalueindex(2));
++  const TValue *func = s2v(L->ci->func.p);
++  const CClosure *closure = ttisCclosure(func) ? clCvalue(func) : NULL;
++  LStream *p = closure && closure->nupvalues && ttisfulluserdata(&closure->upvalue[0]) ?
++      cast(LStream *, getudatamem(uvalue(&closure->upvalue[0]))) :
++      cast(LStream *, lua_touserdata(L, lua_upvalueindex(1)));
++  int n = closure && closure->nupvalues >= 2 && ttisinteger(&closure->upvalue[1]) ?
++      cast_int(ivalue(&closure->upvalue[1])) : cast_int(lua_tointeger(L, lua_upvalueindex(2)));
    if (isclosed(p))  /* file is already closed? */
      return luaL_error(L, "file is already closed");
    lua_settop(L , 1);
 -  luaL_checkstack(L, n, "too many arguments");
-+  if (n > 0) luaL_checkstack(L, n, "too many arguments");
-   for (i = 1; i <= n; i++)  /* push arguments to 'g_read' */
-     lua_pushvalue(L, lua_upvalueindex(3 + i));
-   n = g_read(L, p->f, 2);  /* 'n' is number of results */
+-  for (i = 1; i <= n; i++)  /* push arguments to 'g_read' */
+-    lua_pushvalue(L, lua_upvalueindex(3 + i));
+-  n = g_read(L, p->f, 2);  /* 'n' is number of results */
++  if (l_likely(n == 0))
++    n = read_default(L, p->f);
++  else {
++    if (n > 0) luaL_checkstack(L, n, "too many arguments");
++    for (int i = 1; i <= n; i++)  /* push arguments to 'g_read' */
++      lua_pushvalue(L, lua_upvalueindex(3 + i));
++    n = g_read(L, p->f, 2);
++  }
+   lua_assert(n > 0);  /* should return at least a nil */
+-  if (lua_toboolean(L, -n))  /* read at least one value? */
++  if (!l_isfalse(s2v(L->top.p - n)))  /* read at least one value? */
+     return n;  /* return them */
+   else {  /* first result is false: EOF or error */
+     if (n > 1) {  /* is there error information? */
+@@ -660,10 +733,62 @@
+ /* }====================================================== */
+
+
++#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
++/* Append one call's fully checked arguments only to free space in the
++** active byte output buffer. A buffer transition, flush, invalid argument
++** or short write stays with the ordinary per-argument stdio path. */
++static int write_buffered (lua_State *L, FILE *f, int arg, int nargs) {
++  char bytes[128];
++  size_t used = 0;
++  StkId first = L->ci->func.p + arg;
++  const TValue *handle = s2v(L->top.p - 1);
++  if (nargs < 1 || nargs > 4 || !ttisfulluserdata(handle))
++    return 0;
++  const LStream *stream = cast(const LStream *, getudatamem(uvalue(handle)));
++  if (stream->closef != io_fclose)
++    return 0;
++  for (int i = 0; i < nargs; ++i) {
++    const TValue *value = s2v(first + i);
++    if (ttisinteger(value) && sizeof(bytes) - used >= LUA_N2SBUFFSZ) {
++      lua_Integer n = ivalue(value);
++      used += serialdecimal(bytes + used, l_castS2U(n), n < 0);
++    }
++    else if (ttisstring(value)) {
++      size_t len;
++      const char *s = getlstr(tsvalue(value), len);
++      if (len > sizeof(bytes) - used)
++        return 0;
++      memcpy(bytes + used, s, len);
++      used += len;
++    }
++    else
++      return 0;
++  }
++  if (used == 0)
++    return 0;
++  l_lockfile(f);
++  char *out = f->_IO_write_ptr;
++  int fits = out != NULL && out < f->_IO_write_end &&
++             used <= cast_sizet(f->_IO_write_end - out) &&
++             f->_mode < 0 && __fwritable(f) && !__flbf(f);
++  if (fits) {
++    memcpy(out, bytes, used);
++    f->_IO_write_ptr += used;
++  }
++  l_unlockfile(f);
++  return fits;
++}
++#endif
++
++
+ static int g_write (lua_State *L, FILE *f, int arg) {
+-  int nargs = lua_gettop(L) - arg;
++  int nargs = cast_int(L->top.p - (L->ci->func.p + 1)) - arg;
+   size_t totalbytes = 0;  /* total number of bytes written */
+   errno = 0;
++#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
++  if (write_buffered(L, f, arg, nargs))
++    return 1;
++#endif
+   for (; nargs--; arg++) {  /* for each argument */
+     char buff[LUA_N2SBUFFSZ];
+     const char *s;
 --- a/loadlib.c
 +++ b/loadlib.c
 @@ -22,7 +22,14 @@

@@ -66,6 +66,8 @@ add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
 set_source_files_properties(
   "${serial_generated}/ldo.c" "${serial_generated}/lvm.c" "${serial_generated}/lmathlib.c"
   PROPERTIES COMPILE_OPTIONS "-falign-functions=64")
+set_source_files_properties("${serial_generated}/liolib.c"
+  PROPERTIES COMPILE_DEFINITIONS "_GNU_SOURCE")
 set_source_files_properties(serial_vectorloop.c
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 set_source_files_properties(serial_fieldloop.c

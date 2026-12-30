@@ -209,6 +209,14 @@ static void check_host_pages(void) {
   }
   int *retained = lua_newuserdatauv(L, 40, 0);
   *retained = 42;
+  char text[32];
+  for (int i = 0; i < 2048; ++i) {
+    int size = snprintf(text, sizeof(text), "page string %d", i);
+    check(size > 0 && (size_t)size < sizeof(text));
+    lua_pushlstring(L, text, (size_t)size);
+    lua_pop(L, 1);
+  }
+  const char *short_string = lua_pushliteral(L, "retained page string");
   enum { length = 96 };
   char *external = allocate(&account, NULL, 0, length + 1);
   check(external != NULL);
@@ -223,9 +231,12 @@ static void check_host_pages(void) {
   check(lua_getallocf(L, &context) == allocate_after_switch &&
         context == &switched);
   lua_gc(L, LUA_GCCOLLECT);
-  check(lua_touserdata(L, -1) == retained && *retained == 42);
+  check(lua_touserdata(L, -2) == retained && *retained == 42);
+  check(lua_tostring(L, -1) == short_string);
+  check(lua_pushliteral(L, "retained page string") == short_string);
+  check(lua_rawequal(L, -1, -2));
   check(switched.calls != 0);
-  lua_pop(L, 1);
+  lua_pop(L, 3);
   lua_close(L);
   check(account.live == 0);
 }

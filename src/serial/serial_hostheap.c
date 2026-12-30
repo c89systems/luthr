@@ -122,7 +122,7 @@ void *serialhost_alloc(void *data, void *block, size_t oldsize,
                        size_t newsize) {
   global_State *g = data;
   SerialHeap *heap = &cast(SerialGlobal *, g)->heap;
-  if (block == NULL && (oldsize == LUA_TSTRING || newsize == 0))
+  if (block == NULL && newsize == 0)
     return (*heap->allocator)(heap->allocator_data, NULL, oldsize, newsize);
   if (newsize > SIZE_MAX - sizeof(HostBlock))
     return NULL;

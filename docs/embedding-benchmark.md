@@ -112,10 +112,14 @@ directly to the end of the next match. Other patterns retain Lua's capture,
 backtracking, and recursion-limit behavior.
 
 Integer-to-string conversion, integer writes, and plain decimal
-`string.format` conversions use direct decimal encoding. On glibc, line
-reads scan and consume the bytes already in the locked stdio buffer in
-chunks. Refills use the normal stdio operation, and line results share
-the current stream position with numeric reads, byte reads, and seeks.
+`string.format` conversions use direct decimal encoding. `tonumber`
+parses short signed decimal strings from their current bytes. On glibc,
+short writes that fit in a regular file's fully buffered byte output
+area append under a single stdio lock. Writes that require a flush or
+an argument check use the ordinary per-argument path. Line reads consume
+the locked stdio buffer in chunks. Refills use stdio, and line reads share
+the stream position with numeric reads, byte reads, and seeks.
+[glibc buffered byte writes](https://codebrowser.dev/glibc/glibc/libio/fileops.c.html#1197)
 
 The standalone C API reads argument types and values directly from the
 current frame. Named userdata checks and metatable assignment use the
@@ -149,8 +153,8 @@ the interpreter leaves the usual suspended C frame and returns to
 `lua_resume` directly. Hooks, native continuations, deeper calls, and
 interrupted metamethod or close operations use the full resume path.
 
-States using `luaL_alloc` can allocate small tables, userdata and coroutine
-objects from a bounded arena. The arena uses size classes, as in the
+States using `luaL_alloc` can allocate short strings, small tables,
+userdata and coroutine objects from a bounded arena. It uses size classes, as in the
 [parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot
 becomes available to its size class after collection. Live objects keep
 their addresses, and allocations outside the arena use the normal Lua
@@ -168,7 +172,8 @@ one active page. An object keeps its address, and each page returns to the
 host when its last block is freed. The state starts provisioning pages when
 its logical heap reaches 32 KiB. If the allocator denies a page or the
 state reaches its page budget, requests use individual host allocations.
-Lua strings use their original allocation path. The state chooses its
+String objects share the same page budget as other objects. External string
+contents still use their supplied allocator. The state chooses its
 allocation layout at creation. Replacing the host allocator preserves that
 layout and forwards future backing allocations and frees to the new callback.
 
