@@ -202,6 +202,17 @@ static int detachable (lua_State *thread) {
 static int detachidle (lua_State *L, lua_State *thread) {
   LuaStackGate *gate = &thread->stack_gate;
   LuaStackWord word = __atomic_load_n(&gate->word, __ATOMIC_ACQUIRE);
+  /* An inline stack can become dormant only by withdrawing a settled
+  ** publication under a full stack reservation. The gate already proves
+  ** that no owner or construction storage needs to be retired. */
+  if (word == LUA_GATE_DORMANT && thread->inline_stack) {
+    luaX_checkidlegate(gate);
+    lua_assert(thread->participation.previous == NULL && detachable(thread) &&
+               luaE_inlinestack(thread, thread->stack.p) && thread->policy == NULL &&
+               thread->call_blocks == NULL && thread->strcache == NULL &&
+               luaC_taskrootbytes(thread) == 0 && !thread->reclaim_pages);
+    return 1;
+  }
   if ((word & ~LUA_GATE_DORMANT) ||
       __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE)) return 0;
   if (!detachable(thread)) return 0;
