@@ -95,6 +95,12 @@ current frame. Named userdata checks and metatable assignment use the
 live registry entry. Registry misses still resolve through Lua's normal
 lookup, including any `__index` metamethod.
 
+The standalone coroutine library reserves stack space and transfers
+arguments or results together when both stack sizes suffice. A coroutine
+suspended at an ordinary Lua call can deliver its resume values and
+continue directly in the caller's frame. Hooks, native continuations,
+and interrupted metamethod or close operations use the full resume path.
+
 States using `luaL_alloc` can allocate small tables, userdata and coroutine
 objects from a bounded arena. The arena uses size classes, as in the
 [parallel runtime's page allocator](../src/runtime/lmem.c). A freed slot

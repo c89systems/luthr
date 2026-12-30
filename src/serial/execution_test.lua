@@ -415,6 +415,22 @@ local function check_date_records()
   assert(written.hour == 12 and written.yday == 2 and written.wday == 1)
 end
 
+local function check_resume_transfer()
+  local arguments = { [2] = "second", [180] = "last" }
+  local co = coroutine.create(function (...)
+    local resumed = table.pack(coroutine.yield(...))
+    assert(resumed.n == 3 and resumed[1] == nil and resumed[2] == "reply")
+    assert(resumed[3] == nil)
+    return coroutine.resume(coroutine.running(), resumed[2])
+  end)
+  local yielded = table.pack(coroutine.resume(co, table.unpack(arguments, 1, 180)))
+  assert(yielded.n == 181 and yielded[1] == true and yielded[2] == nil)
+  assert(yielded[3] == "second" and yielded[180] == nil and yielded[181] == "last")
+  local ok, nested, message = coroutine.resume(co, nil, "reply", nil)
+  assert(ok and nested == false and message:find("non-suspended coroutine", 1, true))
+  assert(coroutine.status(co) == "dead")
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
@@ -424,6 +440,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_protected_reads()
   check_binary_records()
   check_date_records()
+  check_resume_transfer()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)

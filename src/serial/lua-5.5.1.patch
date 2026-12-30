@@ -270,7 +270,10 @@
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
        int i;
-@@ -725,10 +788,18 @@
+@@ -722,13 +785,21 @@
+     case LUA_VCCL:  /* C closure */
+       precallC(L, func, status, clCvalue(s2v(func))->f);
+       return NULL;
 -    case LUA_VLCF:  /* light C function */
 -      precallC(L, func, status, fvalue(s2v(func)));
 +    case LUA_VLCF: {  /* light C function */
@@ -292,7 +295,41 @@
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */
        checkstackp(L, fsize, func);
-@@ -983,7 +1054,9 @@
+@@ -775,7 +846,15 @@
+ ** External interface for 'ccall'
+ */
+ void luaD_call (lua_State *L, StkId func, int nResults) {
+-  ccall(L, func, nResults, 1);
++  /* Generic for iterators frequently enter an ordinary C closure. Keep
++  ** the same call depth while entering its native frame directly. */
++  if (ttisCclosure(s2v(func)) &&
++      l_likely(getCcalls(L) < LUAI_MAXCCALLS - 1)) {
++    L->nCcalls++;
++    precallC(L, func, cast_uint(nResults + 1), clCvalue(s2v(func))->f);
++    L->nCcalls--;
++  }
++  else ccall(L, func, nResults, 1);
+ }
+
+
+@@ -932,6 +1011,16 @@
+       L->top.p = firstArg;  /* discard arguments */
+       luaV_execute(L, ci);  /* just continue running Lua code */
+     }
++    else if (L->hookmask == 0 && ci->u.c.k == NULL &&
++             !(ci->callstatus & CIST_TBC) && isLuacode(ci->previous) &&
++             GET_OPCODE(ci->previous->u.l.savedpc[-1]) == OP_CALL) {
++      /* An ordinary CALL already names the receiving slots. No
++      ** interrupted opcode or native continuation has to run first. */
++      CallInfo *caller = ci->previous;
++      moveresults(L, ci->func.p, n, ci->callstatus & CIST_NRESULTS);
++      L->ci = caller;
++      luaV_execute(L, caller);
++    }
+     else {  /* 'common' yield */
+       if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
+         lua_unlock(L);
+@@ -983,7 +1072,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -1319,3 +1356,78 @@
    }
    else {
      char cc[4];  /* buffer for individual conversion specifiers */
+--- a/lcorolib.c
++++ b/lcorolib.c
+@@ -17,12 +17,41 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
+ #include "llimits.h"
++#include "lapi.h"
++#include "lstate.h"
+
+
+ static lua_State *getco (lua_State *L) {
+   lua_State *co = lua_tothread(L, 1);
+   luaL_argexpected(L, co, 1, "thread");
+   return co;
++}
++
++
++/*
++** Reserve and transfer in one operation when both stacks already fit.
++** Growth still uses the API, which preserves the frame limits and the
++** ordinary stack overflow and allocator behavior.
++*/
++l_sinline int transfer (lua_State *from, lua_State *to, int n, int spare) {
++  int needed = n + spare;
++  if (l_unlikely(from == to || to->stack_last.p - to->top.p <= needed)) {
++    if (!lua_checkstack(to, needed))
++      return 0;
++    lua_xmove(from, to, n);
++    return 1;
++  }
++  api_checkpop(from, n);
++  api_check(from, G(from) == G(to), "moving among independent states");
++  StkId dest = to->top.p;
++  StkId top = dest + needed;
++  if (to->ci->top.p < top)
++    to->ci->top.p = top;
++  from->top.p -= n;
++  for (int i = 0; i < n; ++i)
++    setobjs2s(to, dest + i, from->top.p + i);
++  to->top.p = dest + n;
++  return 1;
+ }
+
+
+@@ -32,19 +61,17 @@
+ */
+ static int auxresume (lua_State *L, lua_State *co, int narg) {
+   int status, nres;
+-  if (l_unlikely(!lua_checkstack(co, narg))) {
++  if (l_unlikely(!transfer(L, co, narg, 0))) {
+     lua_pushliteral(L, "too many arguments to resume");
+     return -1;  /* error flag */
+   }
+-  lua_xmove(L, co, narg);
+   status = lua_resume(co, L, narg, &nres);
+   if (l_likely(status == LUA_OK || status == LUA_YIELD)) {
+-    if (l_unlikely(!lua_checkstack(L, nres + 1))) {
++    if (l_unlikely(!transfer(co, L, nres, 1))) {
+       lua_pop(co, nres);  /* remove results anyway */
+       lua_pushliteral(L, "too many results to resume");
+       return -1;  /* error flag */
+     }
+-    lua_xmove(co, L, nres);  /* move yielded values */
+     return nres;
+   }
+   else {
+@@ -73,7 +100,7 @@
+
+ static int luaB_auxwrap (lua_State *L) {
+   lua_State *co = lua_tothread(L, lua_upvalueindex(1));
+-  int r = auxresume(L, co, lua_gettop(L));
++  int r = auxresume(L, co, cast_int(L->top.p - (L->ci->func.p + 1)));
+   if (l_unlikely(r < 0)) {  /* error? */
+     int stat = lua_status(co);
+     if (stat != LUA_OK && stat != LUA_YIELD) {  /* error in the coroutine? */
