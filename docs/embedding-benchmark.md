@@ -90,6 +90,12 @@ entire `string.gmatch` pattern, the iterator skips delimiters and scans
 directly to the end of the next match. Other patterns retain Lua's capture,
 backtracking, and recursion-limit behavior.
 
+Integer-to-string conversion, integer writes, and plain decimal
+`string.format` conversions use direct decimal encoding. On glibc, line
+reads scan and consume the bytes already in the locked stdio buffer in
+chunks. Refills use the normal stdio operation, and line results share
+the current stream position with numeric reads, byte reads, and seeks.
+
 The standalone C API reads argument types and values directly from the
 current frame. Named userdata checks and metatable assignment use the
 live registry entry. Registry misses still resolve through Lua's normal

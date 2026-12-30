@@ -1329,17 +1329,18 @@
  }
 --- a/lstrlib.c
 +++ b/lstrlib.c
-@@ -25,6 +25,9 @@
+@@ -25,6 +25,10 @@
  #include "lauxlib.h"
  #include "lualib.h"
  #include "llimits.h"
++#include "serial_decimal.h"
 +#include "lapi.h"
 +#include "lstate.h"
 +#include "lstring.h"
 
 
  /*
-@@ -452,6 +455,9 @@
+@@ -452,6 +456,9 @@
      sig = 0;
      p++;  /* skip the '^' */
    }
@@ -1349,7 +1350,7 @@
    while (++p < ec) {
      if (*p == L_ESC) {
        p++;
-@@ -505,18 +511,47 @@
+@@ -505,18 +512,47 @@
  }
 
 
@@ -1407,7 +1408,7 @@
  }
 
 
-@@ -848,6 +883,22 @@
+@@ -848,6 +884,22 @@
    GMatchState *gm = (GMatchState *)lua_touserdata(L, lua_upvalueindex(3));
    const char *src;
    gm->ms.L = L;
@@ -1430,7 +1431,24 @@
    for (src = gm->src; src <= gm->ms.src_end; src++) {
      const char *e;
      reprepstate(&gm->ms);
-@@ -1614,9 +1665,13 @@
+@@ -1294,6 +1346,16 @@
+       luaL_addchar(&b, *strfrmt++);
+     else if (*++strfrmt == L_ESC)
+       luaL_addchar(&b, *strfrmt++);  /* %% */
++    else if (*strfrmt == 'd' || *strfrmt == 'i' || *strfrmt == 'u') {
++      int unsigned_conversion = *strfrmt++ == 'u';
++      if (++arg > top)
++        return luaL_argerror(L, arg, "no value");
++      char *buff = luaL_prepbuffsize(&b, LUA_N2SBUFFSZ);
++      lua_Integer n = luaL_checkinteger(L, arg);
++      unsigned len = serialdecimal(buff, l_castS2U(n),
++                                    n < 0 && !unsigned_conversion);
++      luaL_addsize(&b, len);
++    }
+     else { /* format item */
+       char form[MAX_FORMAT];  /* to store the format ('%...') */
+       unsigned maxitem = MAX_ITEM;  /* maximum length for the result */
+@@ -1614,9 +1676,13 @@
  }
 
 
@@ -1444,7 +1462,7 @@
    const char *fmt = luaL_checkstring(L, 1);  /* format string */
    int arg = 1;  /* current argument to pack */
    size_t totalsize = 0;  /* accumulate total size of result */
-@@ -1777,6 +1832,8 @@
+@@ -1777,6 +1843,8 @@
 
  static int str_unpack (lua_State *L) {
    Header h;
@@ -1622,3 +1640,141 @@
    if (l_unlikely(r < 0)) {  /* error? */
      int stat = lua_status(co);
      if (stat != LUA_OK && stat != LUA_YIELD) {  /* error in the coroutine? */
+--- a/lobject.c
++++ b/lobject.c
+@@ -28,6 +28,7 @@
+ #include "lstate.h"
+ #include "lstring.h"
+ #include "lvm.h"
++#include "serial_decimal.h"
+
+
+ /*
+@@ -443,16 +444,35 @@
+ }
+
+
++/* Use unsigned negation so the minimum signed integer is representable. */
++unsigned serialdecimal (char *buffer, lua_Unsigned n, int negative) {
++  char digits[LUA_N2SBUFFSZ];
++  char *end = digits + sizeof(digits);
++  char *first = end;
++  if (negative) n = 0u - n;
++  do {
++    *--first = cast_char('0' + n % 10);
++    n /= 10;
++  } while (n != 0);
++  if (negative) *--first = '-';
++  unsigned len = cast_uint(end - first);
++  memcpy(buffer, first, len);
++  buffer[len] = '\0';
++  return len;
++}
++
++
+ /*
+ ** Convert a number object to a string, adding it to a buffer.
+ */
+ unsigned luaO_tostringbuff (const TValue *obj, char *buff) {
+   int len;
+   lua_assert(ttisnumber(obj));
+-  if (ttisinteger(obj))
+-    len = lua_integer2str(buff, LUA_N2SBUFFSZ, ivalue(obj));
+-  else
+-    len = tostringbuffFloat(fltvalue(obj), buff);
++  if (ttisinteger(obj)) {
++    lua_Integer n = ivalue(obj);
++    return serialdecimal(buff, l_castS2U(n), n < 0);
++  }
++  len = tostringbuffFloat(fltvalue(obj), buff);
+   lua_assert(len < LUA_N2SBUFFSZ);
+   return cast_uint(len);
+ }
+--- a/liolib.c
++++ b/liolib.c
+@@ -518,24 +518,60 @@
+ }
+
+
++/* Consume the existing read buffer without a second file cursor. Lua
++** allocations stay outside the stdio lock, including on the long path. */
++static int readlinechunk (FILE *f, char *out, size_t limit, size_t *used) {
++  int c = 0;
++  size_t len = 0;
++  l_lockfile(f);
++  while (len < limit) {
++#if defined(__GLIBC__) && defined(LUA_USE_POSIX)
++    char *first = f->_IO_read_ptr;
++    if (first != NULL && first < f->_IO_read_end) {
++      size_t count = cast_sizet(f->_IO_read_end - first);
++      if (count > limit - len) count = limit - len;
++      char *newline = cast_charp(memchr(first, '\n', count));
++      if (newline != NULL) count = cast_sizet(newline - first);
++      memcpy(out + len, first, count);
++      len += count;
++      f->_IO_read_ptr = first + count;
++      if (newline != NULL) {
++        f->_IO_read_ptr++;
++        c = '\n';
++        break;
++      }
++      continue;
++    }
++#endif
++    c = l_getc(f);
++    if (c == EOF || c == '\n') break;
++    out[len++] = cast_char(c);
++  }
++  l_unlockfile(f);
++  *used = len;
++  return len == limit ? 0 : c;
++}
++
++
+ static int read_line (lua_State *L, FILE *f, int chop) {
+   luaL_Buffer b;
+-  int c;
+-  luaL_buffinit(L, &b);
+-  do {  /* may need to read several chunks to get whole line */
+-    char *buff = luaL_prepbuffer(&b);  /* preallocate buffer space */
+-    unsigned i = 0;
+-    l_lockfile(f);  /* no memory errors can happen inside the lock */
+-    while (i < LUAL_BUFFERSIZE && (c = l_getc(f)) != EOF && c != '\n')
+-      buff[i++] = cast_char(c);  /* read up to end of line or buffer limit */
+-    l_unlockfile(f);
+-    luaL_addsize(&b, i);
+-  } while (c != EOF && c != '\n');  /* repeat until end of line */
+-  if (!chop && c == '\n')  /* want a newline and have one? */
+-    luaL_addchar(&b, '\n');  /* add ending newline to result */
+-  luaL_pushresult(&b);  /* close buffer */
+-  /* return ok if read something (either a newline or something else) */
+-  return (c == '\n' || lua_rawlen(L, -1) > 0);
++  size_t len;
++  int c = readlinechunk(f, b.init.b, LUAL_BUFFERSIZE, &len);
++  if (c == 0) {
++    luaL_buffinit(L, &b);
++    do {
++      luaL_addsize(&b, len);
++      char *out = luaL_prepbuffer(&b);
++      c = readlinechunk(f, out, LUAL_BUFFERSIZE, &len);
++    } while (c == 0);
++    luaL_addsize(&b, len);
++    if (!chop && c == '\n') luaL_addchar(&b, '\n');
++    luaL_pushresult(&b);
++    return 1;
++  }
++  if (!chop && c == '\n') b.init.b[len++] = '\n';
++  lua_pushlstring(L, b.init.b, len);
++  return c == '\n' || len != 0;
+ }
+
+
+@@ -636,7 +672,7 @@
+   if (isclosed(p))  /* file is already closed? */
+     return luaL_error(L, "file is already closed");
+   lua_settop(L , 1);
+-  luaL_checkstack(L, n, "too many arguments");
++  if (n > 0) luaL_checkstack(L, n, "too many arguments");
+   for (i = 1; i <= n; i++)  /* push arguments to 'g_read' */
+     lua_pushvalue(L, lua_upvalueindex(3 + i));
+   n = g_read(L, p->f, 2);  /* 'n' is number of results */

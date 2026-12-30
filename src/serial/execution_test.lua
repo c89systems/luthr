@@ -431,6 +431,33 @@ local function check_resume_transfer()
   assert(coroutine.status(co) == "dead")
 end
 
+local function check_text_io()
+  local minimum, maximum = "-9223372036854775808", "9223372036854775807"
+  assert(tostring(math.mininteger) == minimum and tostring(math.maxinteger) == maximum)
+  assert(string.format("%i/%d/%u", minimum, math.maxinteger, -1) ==
+    minimum .. "/" .. maximum .. "/18446744073709551615")
+  assert(string.format("%%|%05d\0%i", -17, 7) == "%|-0017\0" .. "7")
+  assert(not pcall(string.format, "%d", 0.5))
+
+  local long = string.rep("x", 8192) .. "\0x"
+  local prefix = "\n" .. minimum .. "," .. maximum .. "\n"
+  local tail = "\0tail"
+  for _, buffering in ipairs({"full", "no"}) do
+    local file <close> = assert(io.tmpfile())
+    assert(file:setvbuf(buffering))
+    assert(file:write("\n", math.mininteger, ",", math.maxinteger, "\n", long, "\n", tail))
+    assert(file:seek("set") == 0)
+    assert(file:read("l") == "")
+    assert(file:read("n") == math.mininteger and file:read(1) == ",")
+    assert(file:read("L") == maximum .. "\n")
+    assert(file:seek() == #prefix)
+    local nextline = file:lines("L")
+    assert(nextline() == long .. "\n" and nextline() == tail and nextline() == nil)
+    assert(file:seek() == #prefix + #long + 1 + #tail)
+    assert(file:seek("set", #prefix) == #prefix and file:read("l") == long)
+  end
+end
+
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
@@ -441,6 +468,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_binary_records()
   check_date_records()
   check_resume_transfer()
+  check_text_io()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))
   for _, fn in ipairs({arithmetic, binary}) do
     assert(fn(7, 4) == 67)
