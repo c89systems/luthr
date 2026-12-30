@@ -15,6 +15,7 @@ typedef struct SerialThread {
 
 typedef struct SerialGlobal {
   global_State base;
+  struct SerialLoadRoots *loading;
   unsigned native_pages;
   unsigned callback_bytes;
   SerialHeap heap;

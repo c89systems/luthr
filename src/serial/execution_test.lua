@@ -719,6 +719,53 @@ local function check_builtin_yield()
   assert(not ok and message:find("yield across a C%-call boundary"))
 end
 
+local function check_chunk_loaders(mode)
+  local members = {}
+  for i = 1, 24 do members[i] = ("token%02d"):format(i) end
+  local fields = {}
+  for i, member in ipairs(members) do fields[i] = ("%q"):format(member) end
+  local name = ("extended_identifier_"):rep(4)
+  local source = ("local %s={%s}; return function() return %s, chunk_value, " ..
+                  "1000023, 1000023.0, 1000023, 'token01' end")
+                  :format(name, table.concat(fields, ","), name)
+
+  local function read(data, format, width, env)
+    local offset, calls = 1, 0
+    return load(function ()
+      calls = calls + 1
+      if calls % 13 == 0 then
+        collectgarbage("collect")
+        local nested = assert(load("local reader_value=17; return reader_value"))
+        assert(nested() == 17)
+        local failed, why = load("local =broken")
+        assert(failed == nil and why:find("near", 1, true))
+      end
+      if offset > #data then return nil end
+      local piece = data:sub(offset, offset + width - 1)
+      offset = offset + #piece
+      return piece
+    end, "=chunk fixture", format, env)
+  end
+
+  local first = assert(read(source, "t", 7, { chunk_value = {} }))
+  local chunk = string.dump(first)
+  for _, input in ipairs({ { source, "t" }, { chunk, "b" } }) do
+    local expected = {}
+    local program = assert(read(input[1], input[2], 17, { chunk_value = expected }))
+    local repeated = assert(load(input[1], "=chunk fixture", input[2], { chunk_value = expected }))
+    assert(program ~= repeated and program() ~= repeated())
+    local values, observed, integer, float, duplicate, member = program()()
+    assert(observed == expected and member == members[1] and integer == duplicate)
+    assert(math.type(integer) == "integer" and math.type(float) == "float" and integer == float)
+    for i, value in ipairs(values) do assert(value == members[i]) end
+    assert(#values == #members)
+  end
+  local broken, message = read(chunk:sub(1, #chunk - 2), "b", 17, {})
+  assert(broken == nil and message:find("truncated chunk", 1, true))
+  collectgarbage(mode)
+  assert(assert(load("return 42"))() == 42)
+end
+
 local function check_module_names()
   local registry = debug.getregistry()
   local loaded, preload = registry._LOADED, registry._PRELOAD
@@ -810,6 +857,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_date_records()
   check_resume_transfer()
   check_builtin_yield()
+  check_chunk_loaders(mode)
   check_module_names()
   check_text_io()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))

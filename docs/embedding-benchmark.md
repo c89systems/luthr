@@ -129,6 +129,13 @@ or false.
 Debug info queries decode the requested fields once and use that selection
 to assemble the Lua result table.
 
+Source and binary loads use temporary roots for the unfinished closure
+and the first eight strings. Larger loads use a table for overflow.
+The collector sees active loads during reader reentry and emergency
+collection. A small source function can search its own constant vector
+before it needs a hash index. Both loaders consume the current reader's
+bytes, and each load produces its own closure and prototype.
+
 Fixed-argument math functions read numeric values and write results directly
 in the active C frame. String coercion and invalid arguments use the regular
 Lua library checks.

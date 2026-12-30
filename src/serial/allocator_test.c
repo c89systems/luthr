@@ -332,11 +332,46 @@ static void check_date_retry(void) {
   }
 }
 
+static void check_load_retry(void) {
+  const char prefix[] = "local a,b,c = 'first','second','third'; return #'";
+  const size_t payload = 4096;
+  const size_t length = sizeof(prefix) + payload;
+  char *source = malloc(length);
+  check(source != NULL);
+  memcpy(source, prefix, sizeof(prefix) - 1);
+  memset(source + sizeof(prefix) - 1, 'x', payload);
+  source[length - 1] = '\'';
+  for (int generation = 0; generation < 2; ++generation) {
+    unsigned failures = 0;
+    for (unsigned budget = 1; budget <= 8; ++budget) {
+      Accounting account = {0};
+      lua_State *L = lua_newstate(allocate, &account, 0);
+      check(L != NULL);
+      lua_gc(L, generation ? LUA_GCGEN : LUA_GCINC);
+      account.growth_until_failure = budget;
+      int status = luaL_loadbufferx(L, source, length, "=load retry", "t");
+      account.growth_until_failure = 0;
+      check(status == LUA_OK || status == LUA_ERRMEM);
+      failures += status == LUA_ERRMEM;
+      lua_pop(L, 1);
+      lua_gc(L, LUA_GCCOLLECT);
+      check(luaL_loadbufferx(L, source, length, "=load retry", "t") == LUA_OK);
+      check(lua_pcall(L, 0, 1, 0) == LUA_OK);
+      check((size_t)lua_tointeger(L, -1) == payload);
+      lua_close(L);
+      check(account.live == 0);
+    }
+    check(failures > 0);
+  }
+  free(source);
+}
+
 int main(void) {
   check_named_metatable();
   check_allocator_switch();
   check_host_pages();
   check_date_retry();
+  check_load_retry();
   Accounting account = {0};
   lua_State *L = lua_newstate(allocate, &account, 0);
   check(L != NULL);

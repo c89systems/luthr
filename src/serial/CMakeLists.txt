@@ -39,7 +39,7 @@ if(NOT LUTHR_SERIAL_CALLBACK_KIB MATCHES "^(0|[1-9][0-9]?)$"
   message(FATAL_ERROR "LUTHR_SERIAL_CALLBACK_KIB must be between 0 and 16")
 endif()
 set(serial_sources ${reference_sources})
-set(serial_units lapi.c lauxlib.c lbaselib.c lcorolib.c ldblib.c ldebug.c ldo.c lfunc.c lgc.c liolib.c lmathlib.c lmem.c loadlib.c lobject.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
+set(serial_units lapi.c lauxlib.c lbaselib.c lcode.c lcorolib.c ldblib.c ldebug.c ldo.c lfunc.c lgc.c liolib.c llex.c lmathlib.c lmem.c loadlib.c lobject.c loslib.c lparser.c lstate.c lstrlib.c ltable.c lundump.c lvm.c)
 set(serial_overlay "${CMAKE_CURRENT_SOURCE_DIR}/lua-5.5.1.patch")
 set(serial_generated "${CMAKE_CURRENT_BINARY_DIR}/overlay")
 set(serial_originals)
@@ -62,6 +62,10 @@ add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
   serial_intloop.c serial_vectorloop.c serial_fieldloop.c serial_callback.c serial_heap.c
   serial_hostheap.c)
+# Keep hot dispatch entries aligned as the compiler and loader change size.
+set_source_files_properties(
+  "${serial_generated}/ldo.c" "${serial_generated}/lvm.c" "${serial_generated}/lmathlib.c"
+  PROPERTIES COMPILE_OPTIONS "-falign-functions=64")
 set_source_files_properties(serial_vectorloop.c
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 set_source_files_properties(serial_fieldloop.c
