@@ -2097,3 +2097,295 @@
 +  if (fields & SERIAL_INFO_FUNCTION)
      treatstackoption(L, L1, "func");
    return 1;  /* return table */
+--- a/lmathlib.c
++++ b/lmathlib.c
+@@ -21,5 +21,7 @@
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "lapi.h"
+ #include "llimits.h"
++#include "lvm.h"
+
+
+@@ -28,12 +30,50 @@
+
+
++/* Fixed-position math arguments live in the active C frame. Use the
++** regular library checks for coercion and errors outside the numeric path. */
++l_sinline const TValue *matharg (lua_State *L, int index) {
++  StkId argument = L->ci->func.p + index;
++  return argument < L->top.p ? s2v(argument) : &G(L)->nilvalue;
++}
++
++
++l_sinline lua_Number mathnumber (lua_State *L, int index) {
++  const TValue *argument = matharg(L, index);
++  lua_Number number;
++  if (tonumberns(argument, number))
++    return number;
++  return luaL_checknumber(L, index);
++}
++
++
++l_sinline lua_Integer mathinteger (lua_State *L, int index) {
++  const TValue *argument = matharg(L, index);
++  if (ttisinteger(argument))
++    return ivalue(argument);
++  return luaL_checkinteger(L, index);
++}
++
++
++l_sinline void mathpushnumber (lua_State *L, lua_Number number) {
++  setfltvalue(s2v(L->top.p), number);
++  api_incr_top(L);
++}
++
++
++l_sinline void mathpushinteger (lua_State *L, lua_Integer number) {
++  setivalue(s2v(L->top.p), number);
++  api_incr_top(L);
++}
++
++
+ static int math_abs (lua_State *L) {
+-  if (lua_isinteger(L, 1)) {
+-    lua_Integer n = lua_tointeger(L, 1);
++  const TValue *value = matharg(L, 1);
++  if (ttisinteger(value)) {
++    lua_Integer n = ivalue(value);
+     if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
+-    lua_pushinteger(L, n);
++    mathpushinteger(L, n);
+   }
+   else
+-    lua_pushnumber(L, l_mathop(fabs)(luaL_checknumber(L, 1)));
++    mathpushnumber(L, l_mathop(fabs)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -41,5 +81,5 @@
+
+ static int math_sin (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(sin)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(sin)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -47,5 +87,5 @@
+
+ static int math_cos (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(cos)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(cos)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -53,5 +93,5 @@
+
+ static int math_tan (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(tan)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(tan)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -59,5 +99,5 @@
+
+ static int math_asin (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(asin)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(asin)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -65,5 +105,5 @@
+
+ static int math_acos (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(acos)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(acos)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -71,7 +111,7 @@
+
+ static int math_atan (lua_State *L) {
+-  lua_Number y = luaL_checknumber(L, 1);
+-  lua_Number x = luaL_optnumber(L, 2, 1);
+-  lua_pushnumber(L, l_mathop(atan2)(y, x));
++  lua_Number y = mathnumber(L, 1);
++  lua_Number x = ttisnil(matharg(L, 2)) ? 1 : mathnumber(L, 2);
++  mathpushnumber(L, l_mathop(atan2)(y, x));
+   return 1;
+ }
+@@ -79,8 +119,7 @@
+
+ static int math_toint (lua_State *L) {
+-  int valid;
+-  lua_Integer n = lua_tointegerx(L, 1, &valid);
+-  if (l_likely(valid))
+-    lua_pushinteger(L, n);
++  lua_Integer n;
++  if (tointeger(matharg(L, 1), &n))
++    mathpushinteger(L, n);
+   else {
+     luaL_checkany(L, 1);
+@@ -94,15 +133,17 @@
+   lua_Integer n;
+   if (lua_numbertointeger(d, &n))  /* does 'd' fit in an integer? */
+-    lua_pushinteger(L, n);  /* result is integer */
++    mathpushinteger(L, n);  /* result is integer */
+   else
+-    lua_pushnumber(L, d);  /* result is float */
++    mathpushnumber(L, d);  /* result is float */
+ }
+
+
+ static int math_floor (lua_State *L) {
+-  if (lua_isinteger(L, 1))
++  const TValue *value = matharg(L, 1);
++  if (ttisinteger(value))
+     lua_settop(L, 1);  /* integer is its own floor */
+   else {
+-    lua_Number d = l_mathop(floor)(luaL_checknumber(L, 1));
++    lua_Number n = ttisfloat(value) ? fltvalue(value) : luaL_checknumber(L, 1);
++    lua_Number d = l_mathop(floor)(n);
+     pushnumint(L, d);
+   }
+@@ -112,8 +153,10 @@
+
+ static int math_ceil (lua_State *L) {
+-  if (lua_isinteger(L, 1))
++  const TValue *value = matharg(L, 1);
++  if (ttisinteger(value))
+     lua_settop(L, 1);  /* integer is its own ceiling */
+   else {
+-    lua_Number d = l_mathop(ceil)(luaL_checknumber(L, 1));
++    lua_Number n = ttisfloat(value) ? fltvalue(value) : luaL_checknumber(L, 1);
++    lua_Number d = l_mathop(ceil)(n);
+     pushnumint(L, d);
+   }
+@@ -123,16 +166,23 @@
+
+ static int math_fmod (lua_State *L) {
+-  if (lua_isinteger(L, 1) && lua_isinteger(L, 2)) {
+-    lua_Integer d = lua_tointeger(L, 2);
++  const TValue *left = matharg(L, 1);
++  const TValue *right = matharg(L, 2);
++  if (ttisinteger(left) && ttisinteger(right)) {
++    lua_Integer d = ivalue(right);
+     if ((lua_Unsigned)d + 1u <= 1u) {  /* special cases: -1 or 0 */
+       luaL_argcheck(L, d != 0, 2, "zero");
+-      lua_pushinteger(L, 0);  /* avoid overflow with 0x80000... / -1 */
++      mathpushinteger(L, 0);  /* avoid overflow with 0x80000... / -1 */
+     }
+     else
+-      lua_pushinteger(L, lua_tointeger(L, 1) % d);
+-  }
+-  else
+-    lua_pushnumber(L, l_mathop(fmod)(luaL_checknumber(L, 1),
+-                                     luaL_checknumber(L, 2)));
++      mathpushinteger(L, ivalue(left) % d);
++  }
++  else {
++    lua_Number x, y;
++    if (tonumberns(left, x) && tonumberns(right, y))
++      mathpushnumber(L, l_mathop(fmod)(x, y));
++    else
++      mathpushnumber(L, l_mathop(fmod)(luaL_checknumber(L, 1),
++                                       luaL_checknumber(L, 2)));
++  }
+   return 1;
+ }
+@@ -145,15 +195,16 @@
+ */
+ static int math_modf (lua_State *L) {
+-  if (lua_isinteger(L ,1)) {
++  const TValue *value = matharg(L, 1);
++  if (ttisinteger(value)) {
+     lua_settop(L, 1);  /* number is its own integer part */
+-    lua_pushnumber(L, 0);  /* no fractional part */
++    mathpushnumber(L, 0);  /* no fractional part */
+   }
+   else {
+-    lua_Number n = luaL_checknumber(L, 1);
++    lua_Number n = ttisfloat(value) ? fltvalue(value) : luaL_checknumber(L, 1);
+     /* integer part (rounds toward zero) */
+     lua_Number ip = (n < 0) ? l_mathop(ceil)(n) : l_mathop(floor)(n);
+     pushnumint(L, ip);
+     /* fractional part (test needed for inf/-inf) */
+-    lua_pushnumber(L, (n == ip) ? l_mathop(0.0) : (n - ip));
++    mathpushnumber(L, (n == ip) ? l_mathop(0.0) : (n - ip));
+   }
+   return 2;
+@@ -162,5 +213,5 @@
+
+ static int math_sqrt (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(sqrt)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(sqrt)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -168,6 +219,6 @@
+
+ static int math_ult (lua_State *L) {
+-  lua_Integer a = luaL_checkinteger(L, 1);
+-  lua_Integer b = luaL_checkinteger(L, 2);
++  lua_Integer a = mathinteger(L, 1);
++  lua_Integer b = mathinteger(L, 2);
+   lua_pushboolean(L, (lua_Unsigned)a < (lua_Unsigned)b);
+   return 1;
+@@ -176,10 +227,10 @@
+
+ static int math_log (lua_State *L) {
+-  lua_Number x = luaL_checknumber(L, 1);
++  lua_Number x = mathnumber(L, 1);
+   lua_Number res;
+-  if (lua_isnoneornil(L, 2))
++  if (ttisnil(matharg(L, 2)))
+     res = l_mathop(log)(x);
+   else {
+-    lua_Number base = luaL_checknumber(L, 2);
++    lua_Number base = mathnumber(L, 2);
+ #if !defined(LUA_USE_C89)
+     if (base == l_mathop(2.0))
+@@ -192,5 +243,5 @@
+       res = l_mathop(log)(x)/l_mathop(log)(base);
+   }
+-  lua_pushnumber(L, res);
++  mathpushnumber(L, res);
+   return 1;
+ }
+@@ -198,5 +249,5 @@
+
+ static int math_exp (lua_State *L) {
+-  lua_pushnumber(L, l_mathop(exp)(luaL_checknumber(L, 1)));
++  mathpushnumber(L, l_mathop(exp)(mathnumber(L, 1)));
+   return 1;
+ }
+@@ -204,5 +255,5 @@
+
+ static int math_deg (lua_State *L) {
+-  lua_pushnumber(L, luaL_checknumber(L, 1) * (l_mathop(180.0) / PI));
++  mathpushnumber(L, mathnumber(L, 1) * (l_mathop(180.0) / PI));
+   return 1;
+ }
+@@ -210,5 +261,5 @@
+
+ static int math_rad (lua_State *L) {
+-  lua_pushnumber(L, luaL_checknumber(L, 1) * (PI / l_mathop(180.0)));
++  mathpushnumber(L, mathnumber(L, 1) * (PI / l_mathop(180.0)));
+   return 1;
+ }
+@@ -216,8 +267,8 @@
+
+ static int math_frexp (lua_State *L) {
+-  lua_Number x = luaL_checknumber(L, 1);
++  lua_Number x = mathnumber(L, 1);
+   int ep;
+-  lua_pushnumber(L, l_mathop(frexp)(x, &ep));
+-  lua_pushinteger(L, ep);
++  mathpushnumber(L, l_mathop(frexp)(x, &ep));
++  mathpushinteger(L, ep);
+   return 2;
+ }
+@@ -225,7 +276,7 @@
+
+ static int math_ldexp (lua_State *L) {
+-  lua_Number x = luaL_checknumber(L, 1);
+-  int ep = (int)luaL_checkinteger(L, 2);
+-  lua_pushnumber(L, l_mathop(ldexp)(x, ep));
++  lua_Number x = mathnumber(L, 1);
++  int ep = (int)mathinteger(L, 2);
++  mathpushnumber(L, l_mathop(ldexp)(x, ep));
+   return 1;
+ }

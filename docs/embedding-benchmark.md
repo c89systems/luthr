@@ -108,6 +108,10 @@ or false.
 Debug info queries decode the requested fields once and use that selection
 to assemble the Lua result table.
 
+Fixed-argument math functions read numeric values and write results directly
+in the active C frame. String coercion and invalid arguments use the regular
+Lua library checks.
+
 The standalone coroutine library reserves stack space and transfers
 arguments or results together when both stack sizes suffice. A coroutine
 suspended at an ordinary Lua call can deliver its resume values and
