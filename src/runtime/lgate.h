@@ -42,7 +42,7 @@ enum {
   LUA_GATE_FLAGS = LUA_GATE_ACTIVE | LUA_GATE_WAITING | LUA_GATE_DORMANT
 };
 
-enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2, LUA_GATE_APPEND = 4 };
+enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2 };
 enum { LUA_NATIVE_ARGUMENTS = 8, LUA_HOST_RESULTS = 2 };
 /* Keep the result marker above frame depths and below the ARM argument
 ** and result tags. A new native claim consumes it in the same store. */
@@ -103,7 +103,7 @@ typedef struct LuaStackGate {
   LuaStackWord word;
   void *native_carrier;  /* published and retired by this native activation */
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
-  LuaStackWord values;  /* bounded API scope or idle append carrier */
+  LuaStackWord values;  /* bounded stack claim */
   uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   uint64_t results[LUA_HOST_RESULTS];  /* top-relative host observations */
   struct LuaGateWaiter *head;
@@ -155,7 +155,7 @@ LUAI_FUNC void luaX_waitvalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_fencenativevalues (void);
 LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_clearargumenttail (LuaStackGate *gate);
-LUAI_FUNC void luaX_initappend (void);
+LUAI_FUNC void luaX_initcarrier (void);
 
 l_sinline int luaX_nativestorage (LuaNativeState state) {
 #if LUA_CARRIER_STORAGE && LUA_NATIVE_RESULT_VIEW
@@ -207,24 +207,6 @@ l_sinline LUA_ARM_INLINE void luaX_endnativevalues (LuaStackGate *gate) {
     luaX_clearframeview(gate);
     __atomic_store_n(&gate->native_carrier, NULL, __ATOMIC_RELEASE);
   }
-}
-
-/* An idle append lease identifies the pinned carrier until it is consumed. */
-l_sinline LuaStackWord luaX_appendlease (void) {
-#if defined(__linux__)
-  uintptr_t carrier = cast(uintptr_t, luaX_carriertoken());
-  lua_assert(!(carrier & (LUA_GATE_VALUES | LUA_GATE_SHARED_READ |
-                          LUA_GATE_APPEND)));
-  return carrier | LUA_GATE_APPEND;
-#else
-  return 0;
-#endif
-}
-
-l_sinline LUA_ARM_INLINE void luaX_endappend (LuaStackGate *gate) {
-  LuaStackWord values = __atomic_load_n(&gate->values, __ATOMIC_RELAXED);
-  if ((values & LUA_GATE_APPEND) && values == luaX_appendlease())
-    __atomic_store_n(&gate->values, 0, __ATOMIC_RELEASE);
 }
 
 /* A full claim is published before this join. A racing bounded claim must

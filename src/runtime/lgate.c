@@ -63,7 +63,7 @@ static void __attribute__((constructor(101))) initoutlinedatomics (void) {
 static __thread LuaThreadContext thread_context;
 
 #if defined(__linux__)
-static pthread_once_t append_once = PTHREAD_ONCE_INIT;
+static pthread_once_t carrier_once = PTHREAD_ONCE_INIT;
 LUAI_DDEF int luaX_membarrier_available;
 #if LUA_ARM_VARIANTS
 LUAI_DDEF unsigned luaAT_v8;
@@ -71,7 +71,7 @@ LUAI_DDEF unsigned luaAT_v8;
 LUAI_DDEF unsigned luaAT_rcpc;
 #endif
 
-static void registerappend (void) {
+static void initcarriersupport (void) {
   int saved = errno;
 #if LUA_ARM_VARIANTS
   const char *platform = cast(const char *, getauxval(AT_PLATFORM));
@@ -88,9 +88,9 @@ static void registerappend (void) {
 }
 #endif
 
-void luaX_initappend (void) {
+void luaX_initcarrier (void) {
 #if defined(__linux__)
-  luaX_checksync(pthread_once(&append_once, registerappend));
+  luaX_checksync(pthread_once(&carrier_once, initcarriersupport));
 #endif
 }
 
@@ -182,24 +182,8 @@ l_sinline LUA_ARM_INLINE void prefernativecarrier (lua_State *L) {
 }
 
 void __attribute__((cold)) luaX_waitvalues (LuaStackGate *gate) {
-  LuaStackWord values;
-  while ((values = __atomic_load_n(&gate->values, __ATOMIC_SEQ_CST)) != 0) {
-    if (values & LUA_GATE_APPEND) {
-      if (values == luaX_appendlease()) {
-        luaX_endappend(gate);
-        return;
-      }
-      /* Our gate or collector request is already published. The lease holder
-      ** either sees that request or publishes its active append before we
-      ** examine it. An idle native call can remain blocked indefinitely. */
-      luaX_fencenativevalues();
-      while ((values = __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE)) != 0 &&
-             (values & (LUA_GATE_APPEND | LUA_GATE_VALUES)) != LUA_GATE_APPEND)
-        sched_yield();
-      return;
-    }
+  while (__atomic_load_n(&gate->values, __ATOMIC_SEQ_CST) != 0)
     sched_yield();
-  }
 }
 
 void luaX_clearargumenttail (LuaStackGate *gate) {

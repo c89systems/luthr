@@ -719,16 +719,10 @@ change between calls. Each bounded operation checks the current stack
 and [private table](#allocation-and-garbage-collection) independently.
 If a check fails, the API enters managed execution for that operation.
 
-On Linux, a compiled loop that has already released its managed slot
-can leave an idle append lease for a userdata `__index` callback. Only
-the preferred native thread can use it. A `lua_pushinteger` on that
-thread marks the lease active and rechecks the stack gate and collector
-requests before writing. The append retires any top-relative observation
-left by an intervening `lua_pushvalue` or `lua_rawgeti` before it changes
-the top. A competing stack owner waits for an active
-append to finish, but can borrow the stack while the callback is idle
-or blocked. The push consumes the lease. On normal return the VM clears
-any unused lease before continuing the loop.
+Compiled loops publish the callback frame and release their stack claim
+before entering native code. A push takes the usual bounded stack claim.
+The claim retires any top-relative observation before the top changes.
+A competing owner joins an active claim before borrowing the stack.
 
 ### Callback admission and revocation
 

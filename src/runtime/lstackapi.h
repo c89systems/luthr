@@ -281,19 +281,15 @@ l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
   return 1;
 }
 
-l_sinline LUA_ARM_INLINE void luaX_releaseread (lua_State *L, LuaStackWord idle) {
+l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
   global_State *g = G(L);
   uint64_t control;
   uintptr_t stack = cast(uintptr_t, L);
   /* The drain checks bounded readers itself, so this wake can be advisory. */
-  __atomic_store_n(&L->stack_gate.values, idle, __ATOMIC_RELEASE);
+  __atomic_store_n(&L->stack_gate.values, 0, __ATOMIC_RELEASE);
   control = luaW_control(&g->world);
   if (l_unlikely(control & LUA_WORLD_STORAGE_WAIT))
     luaW_leave(g, stack, 0, control);
-}
-
-l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
-  luaX_releaseread(L, 0);
 }
 
 /* A reader publishes its claim before checking whether admission is closed.

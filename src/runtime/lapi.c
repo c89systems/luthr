@@ -325,10 +325,7 @@ LUA_API int lua_gettop (lua_State *L) {
   ci = L->ci;
   top = L->top.p;
   result = cast_int(top - (ci->func.p + 1));
-  /* A leased field append can grow the stack without a carrier claim. */
-  if (owner == LUA_VALUE_NATIVE &&
-      !(__atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED) & LUA_GATE_APPEND) &&
-      publishframeview(L, ci, top)) return result;
+  if (owner == LUA_VALUE_NATIVE && publishframeview(L, ci, top)) return result;
   luaX_leaveboundedvalue(L, owner);
   return result;
 }
@@ -1002,25 +999,7 @@ LUA_API void lua_pushnumber (lua_State *L, lua_Number n) {
 
 
 luaAT_entry(LUA_API, void, lua_pushinteger, (lua_State *L, lua_Integer n), (L, n)) {
-  uintptr_t owner;
-  LuaStackWord values = __atomic_load_n(&L->stack_gate.values, __ATOMIC_RELAXED);
-  if ((values & LUA_GATE_APPEND) && values == luaX_appendlease()) {
-    __atomic_store_n(&L->stack_gate.values, values | LUA_GATE_VALUES,
-                     __ATOMIC_RELAXED);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    /* A competing full owner fences after publishing its gate reservation. */
-    if (luaX_boundedstackready(L, 0)) {
-      /* A copy or a raw read can publish a top-relative observation
-      ** without consuming the lease. Retire it before the append. */
-      __atomic_store_n(&L->stack_gate.native_state, 0, __ATOMIC_RELEASE);
-      setivalue(s2v(L->top.p), n);
-      api_incr_top(L);
-      luaX_leavebounded(L);
-      return;
-    }
-    luaX_leavebounded(L);
-  }
-  owner = luaX_enterobservation(L, 1);
+  uintptr_t owner = luaX_enterobservation(L, 1);
   setivalue(s2v(L->top.p), n);
   api_incr_top(L);
   luaX_leaveboundedvalue(L, owner);

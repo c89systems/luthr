@@ -1423,9 +1423,7 @@ void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
   frame->base = ci->func.p + 1;
 }
 
-/* The fixed result entry requires a stack-only loop and one output.
-** Table __index begins the sequence. Only a repeated userdata
-** lookup can publish an append lease while already detached. */
+/* The fixed result entry requires a stack-only loop and one output. */
 enum LoopCallKind { LOOP_CALL, STACK_RESULT, TABLE_INDEX, USERDATA_INDEX };
 
 /* Loops that only touch registers, captures and immutable data join the
@@ -1563,10 +1561,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     L->top.p = argtop;
     if (kind == USERDATA_INDEX) {
       LuaStackGate *gate = &L->stack_gate;
-      /* The generated call carries the packed key. The carrier may keep
-      ** the idle append offer after releasing its storage ticket. */
-      LuaStackWord idle = luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED))
-        ? luaX_appendlease() : 0;
+      /* The generated call carries the packed key. */
       lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
                  ttisshrstring(s2v(func + 2)));
       lua_assert(field == luaW_packargument(s2v(func + 2)));
@@ -1575,10 +1570,8 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       __atomic_store_n(&gate->arguments[0],
         luaX_packuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
       __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
-      /* Only a shared ticket can transfer its values word to a lease.
-      ** A guarded loop can enter here with just a carrier stack claim. */
       if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
-      else luaX_releaseread(L, idle);
+      else luaX_leavesharedread(L);
     }
     else {
       publishloopcall(frame, func, argtop, status, publish);
@@ -1589,7 +1582,6 @@ l_sinline __attribute__((always_inline)) int callloopnative (
     if (context == NULL) return 0;
   }
   n = (*function)(L);
-  if (kind == USERDATA_INDEX) luaX_endappend(&L->stack_gate);
   if (retainloopstack(frame, kind)) {
     CallInfo *call = L->ci;
     if (call->callstatus == (CIST_C | status) &&

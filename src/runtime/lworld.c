@@ -58,7 +58,7 @@ static void grantheap (LuaWorld *world, lua_State *L) {
 int luaW_init (global_State *g) {
   LuaWorld *world = &g->world;
   int status, i;
-  luaX_initappend();
+  luaX_initcarrier();
   world->control = bitmask(MAJOR0BIT);
 #if UINTPTR_MAX == UINT32_MAX
   world->storage_epoch = 0;
