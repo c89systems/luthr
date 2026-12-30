@@ -735,7 +735,13 @@ void __wrap_luaC_scantrace(lua_State *L, LuaTraceWork *work, unsigned limit) {
   __atomic_fetch_sub(&scanners, 1, __ATOMIC_ACQ_REL);
   if (record != NULL) {
     GCObject *object;
-    record->trace_scan_ns += now() - started;
+    uint64_t elapsed = now() - started;
+    int ephemerons = work->phase == TRACE_EPHEMERONS;
+    record->trace_scan_ns += elapsed;
+    if (ephemerons) {
+      record->ephemeron_scan_ns += elapsed;
+      record->ephemeron_scan_tables += work->object_count;
+    }
     /* These lists are still private to this admitted batch. Attribute failed
      * payload reservations before publication makes them available again. */
     for (object = work->deferred.head; object != NULL;
@@ -764,8 +770,10 @@ void __wrap_luaC_scantrace(lua_State *L, LuaTraceWork *work, unsigned limit) {
         abort();
       }
     }
-    for (object = work->retry; object != NULL; object = luaC_allocnext(object))
+    for (object = work->retry; object != NULL; object = luaC_allocnext(object)) {
       record->trace_retry_tables++;
+      record->ephemeron_retry_tables += ephemerons;
+    }
     for (object = work->stacks.head; object != NULL;
          object = *luaC_graylink(object))
       record->trace_retry_threads++;

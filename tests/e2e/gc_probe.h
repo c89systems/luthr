@@ -14,6 +14,7 @@
   X(coordination_ns) X(stop_request_ns) X(resume_ns) \
   X(stopped_ns) X(worker_calls) X(worker_empty_calls) X(worker_ns) X(worker_trace_calls) X(worker_sweep_calls) \
   X(trace_calls) X(trace_ns) X(trace_scan_ns) X(trace_work_bytes) X(trace_cycles) \
+  X(ephemeron_scan_ns) X(ephemeron_scan_tables) X(ephemeron_retry_tables) \
   X(hard_trace_assists) X(hard_sweep_assists) X(emergency_collections) \
   X(startup_waits) X(startup_wait_ns) \
   X(arm_waits) X(arm_wait_ns) X(minor_waits) X(minor_wait_ns) \

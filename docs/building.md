@@ -222,6 +222,10 @@ Marker and sweeper work timers sum elapsed time across invocations and can
 exceed execution wall time. Compare the control with the probe to estimate
 instrumentation overhead.
 
+The probe reports elapsed time in ephemeron scan batches, how many table
+scans they attempt, and how many they defer when a table is busy. Repeated
+visits count as separate attempts.
+
 For short paired experiments, keep the same CPU mask and work settings.
 Save the previous probe before rebuilding and pass it with `--reference`.
 

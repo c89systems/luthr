@@ -19,6 +19,7 @@ FIELDS = (
     "execution_wall_ns execution_cpu_ns completion_p95_ns lua_live_bytes "
     "lua_peak_bytes lua_retained_bytes rss_kib rss_hwm_kib threads "
     "gc_trace_cycles gc_trace_ns gc_trace_scan_ns gc_trace_work_bytes "
+    "gc_ephemeron_scan_ns gc_ephemeron_scan_tables gc_ephemeron_retry_tables "
     "gc_sweep_ns gc_sweep_scan_ns gc_sweep_records gc_sweep_empty_calls "
     "gc_stop_request_ns gc_stopped_ns gc_root_snapshot_ns gc_phase_wait_ns "
     "gc_trace_wait_ns gc_trace_zero_progress_batches gc_trace_retry_tables "
