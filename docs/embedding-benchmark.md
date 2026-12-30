@@ -129,13 +129,6 @@ decoder for `string.pack` and `string.unpack`. Each call reads its current
 format and arguments. Alignment, numeric coercion, and format errors use
 the general Lua codecs.
 
-Each call to `os.date` with a table format converts its timestamp and
-fills a fresh table with inline hash storage. The standalone runtime can
-reuse the field positions and collision chains for that table shape.
-The table keeps its initial inline hash storage through resizes until
-collection. Table mutations and growth use the regular Lua table
-operations. [Date table layout policy](runtime-contract.md#standalone-date-table-layout)
-
 Unsized tables created through the Lua C API start with one inline hash
 slot. The first keyed entry can share the original table allocation.
 

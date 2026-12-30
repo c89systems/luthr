@@ -152,7 +152,7 @@
    if (g == NULL) return NULL;
    L = &g->mainth.l;
    L->tt = LUA_VTHREAD;
-@@ -373,7 +396,14 @@
+@@ -373,7 +396,11 @@
    g->gray = g->grayagain = NULL;
    g->weak = g->ephemeron = g->allweak = NULL;
    g->twups = NULL;
@@ -161,9 +161,6 @@
 +  cast(SerialGlobal *, g)->loading = NULL;
 +  cast(SerialGlobal *, g)->native_pages = 0;
 +  cast(SerialGlobal *, g)->callback_bytes = 0;
-+#if SERIAL_DATE_LAYOUTS
-+  cast(SerialGlobal *, g)->date_record.state = SERIAL_RECORD_EMPTY;
-+#endif
 +  serialheap_init(g, &cast(SerialGlobal *, g)->heap, f, ud);
    g->GCmarked = 0;
    g->GCdebt = 0;
@@ -1653,7 +1650,7 @@
  }
 
 
-@@ -910,6 +996,61 @@
+@@ -910,6 +996,40 @@
  }
 
 
@@ -1688,27 +1685,6 @@
 +
 +Table *serialrowtable (lua_State *L, const SerialRowShape *shape) {
 +  return newinlinetable(L, 0, twoto(shape->logsize), shape->logsize, shape->nodes);
-+}
-+
-+
-+Table *serialnewrecord (lua_State *L) {
-+  return newinlinetable(L, 0, SERIAL_RECORD_NODES,
-+                        luaO_ceillog2(SERIAL_RECORD_NODES), NULL);
-+}
-+
-+
-+void serialnewfield (lua_State *L, Table *table, TString *name, TValue *value) {
-+  TValue key;
-+  lua_assert(name->tt == LUA_VSHRSTR && !iscollectable(value) && !ttisnil(value));
-+  setsvalue(L, &key, name);
-+  Node *main = hashstr(table, name);
-+  if (isempty(gval(main))) {
-+    setnodekey(main, &key);
-+    setobj2t(L, gval(main), value);
-+  }
-+  else
-+    newcheckedkey(table, &key, value);
-+  luaC_barrierback(L, obj2gco(table), &key);
 +}
 +
 +
@@ -1788,20 +1764,10 @@
  #include "lstring.h"
  #include "ltable.h"
  #include "ltm.h"
-@@ -437,11 +439,36 @@
+@@ -437,9 +439,21 @@
  ** 'GCmarked' is initialized to count the total number of live bytes
  ** during a cycle.
  */
-+#if SERIAL_DATE_LAYOUTS
-+static void markdaterecord (global_State *g) {
-+  const SerialRecordPlan *plan = &cast(SerialGlobal *, g)->date_record;
-+  if (plan->state == SERIAL_RECORD_READY)
-+    for (unsigned i = 0; i < SERIAL_RECORD_FIELDS; ++i)
-+      markobject(g, plan->keys[i]);
-+}
-+#endif
-+
-+
 +static void markloadroots (global_State *g) {
 +  for (const SerialLoadRoots *roots = cast(SerialGlobal *, g)->loading;
 +       roots != NULL; roots = roots->previous) {
@@ -1819,25 +1785,15 @@
 +  markloadroots(g);
    markobject(g, mainthread(g));
    markvalue(g, &g->l_registry);
-+#if SERIAL_DATE_LAYOUTS
-+  markdaterecord(g);
-+#endif
    markmt(g);
-   markbeingfnz(g);  /* mark any finalizing object left from previous cycle */
- }
-@@ -1549,8 +1576,12 @@
+@@ -1549,6 +1563,7 @@
    lua_assert(!iswhite(mainthread(g)));
    g->gcstate = GCSatomic;
    markobject(g, L);  /* mark running thread */
 +  markloadroots(g);
    /* registry and global metatables may be changed by API */
    markvalue(g, &g->l_registry);
-+#if SERIAL_DATE_LAYOUTS
-+  markdaterecord(g);
-+#endif
    markmt(g);  /* mark global metatables */
-   propagateall(g);  /* empties 'gray' list */
-   /* remark occasional upvalues of (maybe) dead threads */
 --- a/llex.c
 +++ b/llex.c
 @@ -25,6 +25,7 @@
@@ -2257,79 +2213,6 @@
    luaL_checkany(L, 1);
    lua_pushboolean(L, 1);  /* first result if no errors */
    lua_insert(L, 1);  /* put it in place */
---- a/loslib.c
-+++ b/loslib.c
-@@ -21,6 +21,11 @@
- #include "lauxlib.h"
- #include "lualib.h"
- #include "llimits.h"
-+#include "lapi.h"
-+#include "lgc.h"
-+#include "lstring.h"
-+#include "ltable.h"
-+#include "serial_table.h"
-
-
- /*
-@@ -200,47 +205,7 @@
- ** =======================================================
- */
-
--/*
--** About the overflow check: an overflow cannot occur when time
--** is represented by a lua_Integer, because either lua_Integer is
--** large enough to represent all int fields or it is not large enough
--** to represent a time that cause a field to overflow.  However, if
--** times are represented as doubles and lua_Integer is int, then the
--** time 0x1.e1853b0d184f6p+55 would cause an overflow when adding 1900
--** to compute the year.
--*/
--static void setfield (lua_State *L, const char *key, int value, int delta) {
--  #if (defined(LUA_NUMTIME) && LUA_MAXINTEGER <= INT_MAX)
--    if (l_unlikely(value > LUA_MAXINTEGER - delta))
--      luaL_error(L, "field '%s' is out-of-bound", key);
--  #endif
--  lua_pushinteger(L, (lua_Integer)value + delta);
--  lua_setfield(L, -2, key);
--}
--
--
--static void setboolfield (lua_State *L, const char *key, int value) {
--  if (value < 0)  /* undefined? */
--    return;  /* does not set field */
--  lua_pushboolean(L, value);
--  lua_setfield(L, -2, key);
--}
--
--
--/*
--** Set all fields from structure 'tm' in the table on top of the stack
--*/
--static void setallfields (lua_State *L, struct tm *stm) {
--  setfield(L, "year", stm->tm_year, 1900);
--  setfield(L, "month", stm->tm_mon, 1);
--  setfield(L, "day", stm->tm_mday, 0);
--  setfield(L, "hour", stm->tm_hour, 0);
--  setfield(L, "min", stm->tm_min, 0);
--  setfield(L, "sec", stm->tm_sec, 0);
--  setfield(L, "yday", stm->tm_yday, 1);
--  setfield(L, "wday", stm->tm_wday, 1);
--  setboolfield(L, "isdst", stm->tm_isdst);
--}
-+#include "serial_date.h"
-
-
- static int getboolfield (lua_State *L, const char *key) {
-@@ -318,8 +283,7 @@
-     return luaL_error(L,
-                  "date result cannot be represented in this installation");
-   if (strcmp(s, "*t") == 0) {
--    lua_createtable(L, 0, 9);  /* 9 = number of fields */
--    setallfields(L, stm);
-+    pushdatetable(L, stm);
-   }
-   else {
-     char cc[4];  /* buffer for individual conversion specifiers */
 --- a/lcode.c
 +++ b/lcode.c
 @@ -26,6 +26,7 @@

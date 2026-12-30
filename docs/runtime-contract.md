@@ -58,31 +58,6 @@ storage and reuse pools.
    Reject gains confined to repeated benchmark inputs or accompanied by a
    material regression elsewhere.
 
-### Standalone date table layout
-
-The standalone serial runtime can reuse the hash shape of the nine-field
-`os.date("*t")` record. LuaJIT's table duplication similarly uses a
-template to initialize independent tables. Luthr stores field names,
-positions, and collision links and writes the current conversion's
-values into a fresh table on every call. [LuaJIT table duplication](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_tab.c)
-
-`LUTHR_SERIAL_DATE_LAYOUTS` accepts 0 or 1 and defaults to 1. With 0, the
-standalone runtime inserts the fields on every call and allocates no
-layout storage. With 1, a Lua global state owns one fixed-size layout
-(`sizeof(SerialRecordPlan)`) and roots up to nine interned short strings
-of at most five characters (`9 * sizestrshr(5)` bytes). Coroutines share
-the layout within that state. It is populated from the second eligible
-record with that state's seed and lives until the state closes. Garbage
-collection marks the interned names when the layout is ready and
-reclaims them at state close. The layout references no result table.
-
-The standalone runtime has a single executor. Once published, the
-layout is immutable. Returned table mutation, resize, and collection do
-not affect it. An incomplete layout is ignored after allocation failure.
-If a GC step at table creation could expose the unfinished table to Lua,
-ordinary field writes preserve any changes made by finalizers. Records
-with unspecified daylight-saving status use direct insertion.
-
 ### Standalone field-loop plans
 
 LuaJIT guards table slot references and follows eligible metamethods while

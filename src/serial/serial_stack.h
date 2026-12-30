@@ -3,7 +3,6 @@
 #define serial_stack_h
 #include "lstate.h"
 #include "serial_heap.h"
-#include "serial_table.h"
 
 enum { SERIAL_INLINE_FRAMES = 2, SERIAL_INLINE_STACK = 32 };
 
@@ -19,9 +18,6 @@ typedef struct SerialGlobal {
   unsigned native_pages;
   unsigned callback_bytes;
   SerialHeap heap;
-#if SERIAL_DATE_LAYOUTS
-  SerialRecordPlan date_record;
-#endif
 } SerialGlobal;
 
 LUAI_FUNC void serialcheckcstack(lua_State *L);
