@@ -74,6 +74,8 @@ LUAI_FUNC int serialwrite(lua_State *L, LClosure *closure, StkId func,
                           int nargs, int wanted);
 LUAI_FUNC int luaB_pcall(lua_State *L);
 LUAI_FUNC int luaB_assert(lua_State *L);
+LUAI_FUNC int luaB_yield(lua_State *L);
+LUAI_FUNC int serialyield(lua_State *L, CallInfo *caller, StkId func, int wanted);
 LUAI_FUNC int serialprotected(lua_State *L, StkId callee, StkId dest,
                               int wanted);
 

@@ -198,7 +198,7 @@
  #include "lstring.h"
  #include "ltable.h"
  #include "ltm.h"
-@@ -58,8 +67,18 @@
+@@ -58,10 +67,21 @@
  */
 
  /* chained list of long jump buffers */
@@ -216,8 +216,11 @@
 +  SerialNativeStack *native;
    jmp_buf b;
    volatile TStatus status;  /* error code */
++  int resuming;
  } lua_longjmp;
-@@ -157,16 +176,106 @@
+
+
+@@ -157,16 +177,110 @@
  }
 
 
@@ -285,11 +288,15 @@
 +}
 +
 +
++static void resume (lua_State *L, void *ud);
++
++
 +static TStatus runprotected (lua_State *L, Pfunc f, void *ud,
 +                             SerialNativeStack *stack) {
    l_uint32 oldnCcalls = L->nCcalls;
    lua_longjmp lj;
    lj.status = LUA_OK;
++  lj.resuming = (f == resume);
    lj.previous = L->errorJmp;  /* chain new error handler */
 +  if (lj.previous != NULL)
 +    stack = lj.previous->native;
@@ -325,7 +332,7 @@
  }
 
  /* }====================================================== */
-@@ -333,11 +442,28 @@
+@@ -333,11 +447,28 @@
    StkId newstack;
    StkId oldstack = L->stack.p;
    lu_byte oldgcstop = G(L)->gcstopem;
@@ -356,7 +363,7 @@
    G(L)->gcstopem = oldgcstop;  /* restore emergency collection */
    if (l_unlikely(newstack == NULL)) {  /* reallocation failed? */
      correctstack(L, oldstack);  /* change offsets back to pointers */
-@@ -423,6 +549,8 @@
+@@ -423,6 +554,8 @@
       size is larger than maximum "reasonable" size, shrink it */
    if (inuse <= MAXSTACK && stacksize(L) > max) {
      int nsize = (inuse > MAXSTACK / 2) ? MAXSTACK : inuse * 2;
@@ -365,7 +372,7 @@
      luaD_reallocstack(L, nsize, 0);  /* ok if that fails */
    }
    else  /* don't change stack */
-@@ -657,8 +785,47 @@
+@@ -657,8 +790,67 @@
    n = (*f)(L);  /* do the actual call */
    lua_lock(L);
    api_checknelems(L, n);
@@ -382,6 +389,26 @@
 +  }
 +  else luaD_poscall(L, ci, n);
    return n;
++}
++
++
++/* The root VM activation can return straight to lua_resume. Keep the
++** ordinary suspended C frame so the C API and debug library see the
++** function and its live yield arguments. */
++int serialyield (lua_State *L, CallInfo *caller, StkId func, int wanted) {
++  if (caller->previous != &L->base_ci || !yieldable(L) ||
++      L->errorJmp == NULL || !L->errorJmp->resuming)
++    return 0;
++  int nresults = cast_int(L->top.p - (func + 1));
++  checkstackp(L, LUA_MINSTACK, func);
++  CallInfo *ci = prepCallInfo(L, func, cast_uint(wanted + 1) | CIST_C,
++                            L->top.p + LUA_MINSTACK);
++  luai_userstateyield(L, nresults);
++  ci->u.c.k = NULL;
++  ci->u2.nyield = nresults;
++  L->status = LUA_YIELD;
++  L->errorJmp->status = LUA_YIELD;
++  return 1;
 +}
 +
 +
@@ -414,7 +441,7 @@
  }
 
 
-@@ -678,7 +845,10 @@
+@@ -678,7 +870,10 @@
      case LUA_VLCF:  /* light C function */
        return precallC(L, func, status, fvalue(s2v(func)));
      case LUA_VLCL: {  /* Lua function */
@@ -426,7 +453,7 @@
        int fsize = p->maxstacksize;  /* frame size */
        int nfixparams = p->numparams;
        int i;
-@@ -722,13 +892,21 @@
+@@ -722,13 +917,21 @@
      case LUA_VCCL:  /* C closure */
        precallC(L, func, status, clCvalue(s2v(func))->f);
        return NULL;
@@ -451,7 +478,7 @@
        int nfixparams = p->numparams;
        int fsize = p->maxstacksize;  /* frame size */
        checkstackp(L, fsize, func);
-@@ -758,6 +936,7 @@
+@@ -758,6 +961,7 @@
  */
  l_sinline void ccall (lua_State *L, StkId func, int nResults, l_uint32 inc) {
    CallInfo *ci;
@@ -459,7 +486,7 @@
    L->nCcalls += inc;
    if (l_unlikely(getCcalls(L) >= LUAI_MAXCCALLS)) {
      checkstackp(L, 0, func);  /* free any use of EXTRA_STACK */
-@@ -776,6 +955,19 @@
+@@ -776,6 +980,19 @@
  */
  void luaD_call (lua_State *L, StkId func, int nResults) {
    ccall(L, func, nResults, 1);
@@ -479,7 +506,16 @@
  }
 
 
-@@ -923,6 +1115,7 @@
+@@ -874,6 +1091,8 @@
+     else {  /* Lua function */
+       luaV_finishOp(L);  /* finish interrupted instruction */
+       luaV_execute(L, ci);  /* execute down to higher C 'boundary' */
++      if (L->status == LUA_YIELD)
++        return;  /* direct VM suspension */
+     }
+   }
+ }
+@@ -923,6 +1142,7 @@
      ccall(L, firstArg - 1, LUA_MULTRET, 0);  /* just call its body */
    else {  /* resuming from previous yield */
      lua_assert(L->status == LUA_YIELD);
@@ -487,7 +523,7 @@
      L->status = LUA_OK;  /* mark that it is running (again) */
      if (isLua(ci)) {  /* yielded inside a hook? */
        /* undo increment made by 'luaG_traceexec': instruction was not
-@@ -931,6 +1124,16 @@
+@@ -931,6 +1151,16 @@
        ci->u.l.savedpc--;
        L->top.p = firstArg;  /* discard arguments */
        luaV_execute(L, ci);  /* just continue running Lua code */
@@ -504,7 +540,17 @@
      }
      else {  /* 'common' yield */
        if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
-@@ -983,7 +1186,9 @@
+@@ -941,7 +1171,8 @@
+       }
+       luaD_poscall(L, ci, n);  /* finish 'luaD_call' */
+     }
+-    unroll(L, NULL);  /* run continuation */
++    if (L->status == LUA_OK)
++      unroll(L, NULL);  /* run continuation */
+   }
+ }
+
+@@ -983,7 +1214,9 @@
    L->nCcalls++;
    luai_userstateresume(L, nargs);
    api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
@@ -515,7 +561,7 @@
     /* continue running after recoverable errors */
    status = precover(L, status);
    if (l_likely(!errorstatus(status)))
-@@ -1132,6 +1337,7 @@
+@@ -1132,6 +1365,7 @@
    const char *mode = p->mode ? p->mode : "bt";
    int c;
    Table *anchor;
@@ -953,7 +999,29 @@
          checkGC(L, ra + 1);
          vmbreak;
        }
-@@ -1849,6 +1854,11 @@
+@@ -1732,6 +1737,10 @@
+           L->top.p = ra + b;  /* top signals number of arguments */
+         /* else previous instruction set top */
+         savepc(ci);  /* in case of errors */
++        if (l_unlikely(ttislcf(s2v(ra)) && fvalue(s2v(ra)) == luaB_yield &&
++                       L->hookmask == 0) &&
++            serialyield(L, ci, ra, nresults))
++          return;
+         if ((newci = luaD_precall(L, ra, nresults)) == NULL)
+           updatetrap(ci);  /* C call; nothing else to be done */
+         else {  /* Lua call: run function in this same C frame */
+@@ -1757,6 +1766,10 @@
+           lua_assert(L->tbclist.p < base);  /* no pending tbc variables */
+           lua_assert(base == ci->func.p + 1);
+         }
++        if (l_unlikely(ttislcf(s2v(ra)) && fvalue(s2v(ra)) == luaB_yield &&
++                       L->hookmask == 0) &&
++            serialyield(L, ci, ra, LUA_MULTRET))
++          return;
+         if ((n = luaD_pretailcall(L, ci, ra, b, delta)) < 0)  /* Lua function? */
+           goto startfunc;  /* execute the callee */
+         else {  /* C function? */
+@@ -1849,6 +1862,11 @@
          }
          else if (floatforloop(L, ra))  /* float loop */
            pc -= GETARG_Bx(i);  /* jump back */
@@ -965,7 +1033,7 @@
          updatetrap(ci);  /* allows a signal to break the loop */
          vmbreak;
        }
-@@ -1857,6 +1867,29 @@
+@@ -1857,6 +1875,29 @@
          savestate(L, ci);  /* in case of errors */
          if (forprep(L, ra))
            pc += GETARG_Bx(i) + 1;  /* skip the loop */
@@ -995,7 +1063,7 @@
          vmbreak;
        }
        vmcase(OP_TFORPREP) {
-@@ -1891,7 +1924,7 @@
+@@ -1891,7 +1932,7 @@
          setobjs2s(L, ra + 4, ra + 1);  /* copy state */
          setobjs2s(L, ra + 3, ra);  /* copy function */
          L->top.p = ra + 3 + 3;
@@ -1585,12 +1653,13 @@
      char cc[4];  /* buffer for individual conversion specifiers */
 --- a/lcorolib.c
 +++ b/lcorolib.c
-@@ -17,12 +17,41 @@
+@@ -17,12 +17,42 @@
  #include "lauxlib.h"
  #include "lualib.h"
  #include "llimits.h"
 +#include "lapi.h"
 +#include "lstate.h"
++#include "serial_read.h"
 
 
  static lua_State *getco (lua_State *L) {
@@ -1627,7 +1696,7 @@
  }
 
 
-@@ -32,19 +61,17 @@
+@@ -32,19 +62,17 @@
  */
  static int auxresume (lua_State *L, lua_State *co, int narg) {
    int status, nres;
@@ -1649,15 +1718,29 @@
      return nres;
    }
    else {
-@@ -73,7 +100,7 @@
+@@ -72,8 +100,9 @@
+
 
  static int luaB_auxwrap (lua_State *L) {
-   lua_State *co = lua_tothread(L, lua_upvalueindex(1));
+-  lua_State *co = lua_tothread(L, lua_upvalueindex(1));
 -  int r = auxresume(L, co, lua_gettop(L));
++  const TValue *thread = &clCvalue(s2v(L->ci->func.p))->upvalue[0];
++  lua_State *co = ttisthread(thread) ? thvalue(thread) : NULL;
 +  int r = auxresume(L, co, cast_int(L->top.p - (L->ci->func.p + 1)));
    if (l_unlikely(r < 0)) {  /* error? */
      int stat = lua_status(co);
      if (stat != LUA_OK && stat != LUA_YIELD) {  /* error in the coroutine? */
+@@ -110,8 +139,8 @@
+ }
+
+
+-static int luaB_yield (lua_State *L) {
+-  return lua_yield(L, lua_gettop(L));
++int luaB_yield (lua_State *L) {
++  return lua_yield(L, cast_int(L->top.p - (L->ci->func.p + 1)));
+ }
+
+
 --- a/lobject.c
 +++ b/lobject.c
 @@ -28,6 +28,7 @@

@@ -659,6 +659,66 @@ local function check_resume_transfer()
   assert(coroutine.status(co) == "dead")
 end
 
+local function check_builtin_yield()
+  local yield = coroutine.yield
+  local value = {}
+  local function body(first)
+    local reply = yield(nil, first)
+    assert(reply == first)
+    return yield(first, nil)
+  end
+  local co = coroutine.create(body)
+  local first = table.pack(coroutine.resume(co, value))
+  assert(first.n == 3 and first[1] and first[2] == nil and first[3] == value)
+  assert(debug.getinfo(co, 0, "f").func == yield)
+  assert(debug.getinfo(co, 1, "f").func == body)
+  collectgarbage("collect")
+  local second = table.pack(coroutine.resume(co, value))
+  assert(second.n == 3 and second[1] and second[2] == value and second[3] == nil)
+  assert(debug.getinfo(co, 0, "f").func == yield)
+  assert(debug.getinfo(co, 1, "f").func == body)
+  local last = table.pack(coroutine.resume(co, nil, value, nil))
+  assert(last.n == 4 and last[1] and last[2] == nil and last[3] == value and last[4] == nil)
+  assert(coroutine.status(co) == "dead")
+
+  local events = {}
+  local hooked = coroutine.create(function ()
+    local v = yield(value)
+    return v
+  end)
+  debug.sethook(hooked, function (event)
+    if debug.getinfo(2, "f").func == yield then
+      events[#events + 1] = event
+    end
+  end, "cr")
+  local ok, yielded = coroutine.resume(hooked)
+  assert(ok and yielded == value and #events == 1 and events[1] == "call")
+  local resumed, returned = coroutine.resume(hooked, value)
+  assert(resumed and returned == value and #events == 2 and events[2] == "return")
+
+  local protected = coroutine.create(function ()
+    local ok, result = pcall(function () return yield(value) end)
+    assert(ok and result == value)
+    return yield(result)
+  end)
+  ok, yielded = coroutine.resume(protected)
+  assert(ok and yielded == value)
+  resumed, returned = coroutine.resume(protected, value)
+  assert(resumed and returned == value and coroutine.status(protected) == "suspended")
+  resumed, returned = coroutine.resume(protected, value)
+  assert(resumed and returned == value)
+
+  local blocked = coroutine.create(function ()
+    return string.gsub("a", "a", function ()
+      local result = yield(value)
+      return result
+    end)
+  end)
+  local message
+  ok, message = coroutine.resume(blocked)
+  assert(not ok and message:find("yield across a C%-call boundary"))
+end
+
 local function check_module_names()
   local registry = debug.getregistry()
   local loaded, preload = registry._LOADED, registry._PRELOAD
@@ -749,6 +809,7 @@ for _, mode in ipairs({"incremental", "generational"}) do
   check_binary_records()
   check_date_records()
   check_resume_transfer()
+  check_builtin_yield()
   check_module_names()
   check_text_io()
   local binary = assert(load(string.dump(arithmetic, true), "=binary", "b"))

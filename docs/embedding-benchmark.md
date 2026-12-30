@@ -136,8 +136,11 @@ Lua library checks.
 The standalone coroutine library reserves stack space and transfers
 arguments or results together when both stack sizes suffice. A coroutine
 suspended at an ordinary Lua call can deliver its resume values and
-continue directly in the caller's frame. Hooks, native continuations,
-and interrupted metamethod or close operations use the full resume path.
+continue directly in the caller's frame. For an unhooked call or tail call
+to the builtin `coroutine.yield` in the coroutine's outermost Lua frame,
+the interpreter leaves the usual suspended C frame and returns to
+`lua_resume` directly. Hooks, native continuations, deeper calls, and
+interrupted metamethod or close operations use the full resume path.
 
 States using `luaL_alloc` can allocate small tables, userdata and coroutine
 objects from a bounded arena. The arena uses size classes, as in the
