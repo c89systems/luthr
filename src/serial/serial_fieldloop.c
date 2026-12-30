@@ -11,12 +11,17 @@
 
 #if SERIAL_FIELD_STEPS > 0
 
+#define FIELD_OPERATIONS(OP)                                                   \
+  OP(FIELD_COPY) OP(FIELD_READ) OP(FIELD_WRITE) OP(FIELD_NONNULL)                \
+  OP(FIELD_TABLE) OP(FIELD_CLOSURE) OP(FIELD_ASSERT) OP(FIELD_EQUAL)             \
+  OP(FIELD_TRUTH) OP(FIELD_INDEX) OP(FIELD_INDEXFIELD) OP(FIELD_DYNAMIC_READ)    \
+  OP(FIELD_ADD) OP(FIELD_SUB) OP(FIELD_MUL)
+
+#define FIELD_ENUM(op) op,
 typedef enum FieldOp {
-  FIELD_COPY, FIELD_READ, FIELD_WRITE, FIELD_NONNULL,
-  FIELD_TABLE, FIELD_CLOSURE, FIELD_ASSERT, FIELD_EQUAL, FIELD_TRUTH,
-  FIELD_INDEX, FIELD_INDEXFIELD, FIELD_DYNAMIC_READ,
-  FIELD_ADD, FIELD_SUB, FIELD_MUL
+  FIELD_OPERATIONS(FIELD_ENUM)
 } FieldOp;
+#undef FIELD_ENUM
 
 typedef struct FieldStep {
   const TValue *left;
@@ -28,12 +33,15 @@ typedef struct FieldStep {
     TString *key;
     int condition;
   } guard;
-  FieldOp op;
+  union {
+    FieldOp op;
+    int dispatch;
+  } action;
   unsigned pc;
 } FieldStep;
 
 typedef struct FieldPlan {
-  FieldStep steps[SERIAL_FIELD_STEPS];
+  FieldStep steps[SERIAL_FIELD_STEPS + 1];  /* includes the loop terminator */
   TValue values[SERIAL_FIELD_STEPS];
   TValue nil;
   TValue yes;
@@ -93,7 +101,7 @@ static int fieldarith(const Proto *p, const Instruction *at,
     return 0;
   if (op < OP_ADD || op > OP_MUL)
     return 0;
-  step->op = cast(FieldOp, FIELD_ADD + op - OP_ADD);
+  step->action.op = cast(FieldOp, FIELD_ADD + op - OP_ADD);
   return 1;
 }
 
@@ -202,8 +210,8 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
       continue;
     }
     if (op == OP_RETURN0)
-      return addfieldstep(plan, (FieldStep){.op = FIELD_COPY, .pc = parent,
-                                            .left = &plan->nil, .out = out});
+      return addfieldstep(plan, (FieldStep){.left = &plan->nil, .out = out,
+                                           .action.op = FIELD_COPY, .pc = parent});
     if (a >= p->maxstacksize)
       return 0;
     FieldValue value;
@@ -217,7 +225,7 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
           if (regs[a + i].value == NULL)
             return 0;
       }
-      step.op = FIELD_COPY;
+      step.action.op = FIELD_COPY;
       step.left = op == OP_RETURN && b == 1 ? &plan->nil : regs[a].value;
       step.out = out;
       return step.left != NULL && addfieldstep(plan, step);
@@ -270,13 +278,13 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
       if (ttisnil(slot))
         return 0;
       if (!value.invariant) {
-        step.op = FIELD_TABLE;
+        step.action.op = FIELD_TABLE;
         step.left = value.value;
         step.guard.table = table;
         if (!addfieldstep(plan, step))
           return 0;
       }
-      step.op = FIELD_NONNULL;
+      step.action.op = FIELD_NONNULL;
       step.left = slot;
       if (!addfieldstep(plan, step))
         return 0;
@@ -290,7 +298,7 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
       if (taken < 0 || !regs[a].ready)
         return 0;
       step.left = regs[a].value;
-      step.op = op == OP_TEST ? FIELD_TRUTH : FIELD_EQUAL;
+      step.action.op = op == OP_TEST ? FIELD_TRUTH : FIELD_EQUAL;
       if (op == OP_EQK) {
         if (b >= cast_uint(p->sizek))
           return 0;
@@ -319,7 +327,7 @@ static int inlinefield(FieldPlan *plan, const LClosure *closure,
       for (unsigned i = 1; i < b; ++i)
         if (regs[a + i].value == NULL)
           return 0;
-      step.op = FIELD_ASSERT;
+      step.action.op = FIELD_ASSERT;
       step.left = regs[a].value;
       step.right = regs[a + 1].value;
       if (!addfieldstep(plan, step))
@@ -364,7 +372,7 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
     if (op == OP_SETFIELD || op == OP_GETFIELD) {
       const TValue *receiver = s2v(base + (op == OP_SETFIELD ? a : b));
       if (op == OP_GETFIELD && (dynamic & (1u << b))) {
-        step.op = FIELD_DYNAMIC_READ;
+        step.action.op = FIELD_DYNAMIC_READ;
         step.left = receiver;
         step.right = p->k + c;
         if (!addfieldstep(plan, step))
@@ -379,17 +387,17 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
       if (op == OP_SETFIELD) {
         if (ttisnil(slot))
           return 0;
-        step.op = FIELD_WRITE;
+        step.action.op = FIELD_WRITE;
         step.out = cast(TValue *, slot);
         step.left = TESTARG_k(ins) ? p->k + c : s2v(base + c);
         step.guard.table = table;
       }
       else if (!ttisnil(slot)) {
-        step.op = FIELD_READ;
+        step.action.op = FIELD_READ;
         step.left = slot;
       }
       else if (table->metatable == NULL) {
-        step.op = FIELD_COPY;
+        step.action.op = FIELD_COPY;
         step.left = &plan->nil;
       }
       else {
@@ -398,7 +406,7 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
         if (!ttisLclosure(method))
           return 0;
         const LClosure *handler = clLvalue(method);
-        step.op = FIELD_CLOSURE;
+        step.action.op = FIELD_CLOSURE;
         step.left = method;
         step.guard.closure = handler;
         if (!addfieldstep(plan, step) ||
@@ -408,21 +416,21 @@ static int preparefields(lua_State *L, const Proto *p, StkId base,
       }
     }
     else if (op == OP_GETTABLE) {
-      step.op = FIELD_INDEX;
+      step.action.op = FIELD_INDEX;
       step.left = s2v(base + b);
       step.right = s2v(base + c);
       if (pc + 1 < span) {
         Instruction field = first[pc + 1];
         if (GET_OPCODE(field) == OP_GETFIELD && GETARG_A(field) == a &&
             GETARG_B(field) == a) {
-          step.op = FIELD_INDEXFIELD;
+          step.action.op = FIELD_INDEXFIELD;
           step.guard.key = tsvalue(p->k + GETARG_C(field));
           ++pc;
         }
       }
     }
     else if (op == OP_MOVE) {
-      step.op = FIELD_COPY;
+      step.action.op = FIELD_COPY;
       step.left = s2v(base + b);
     }
     else {
@@ -451,10 +459,10 @@ l_sinline const TValue *rawshortfield(Table *table, TString *name) {
   return luaH_Hgetshortstr(table, name);
 }
 
-l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
+l_sinline int runfieldstep(lua_State *L, const FieldStep *step, FieldOp op) {
   const TValue *left = step->left, *right = step->right;
   TValue *out = step->out;
-  switch (step->op) {
+  switch (op) {
   case FIELD_READ:
     if (ttisnil(left))
       return 0;
@@ -516,7 +524,7 @@ l_sinline int runfieldstep(lua_State *L, const FieldStep *step) {
   default:
     if (!ttisinteger(left) || !ttisinteger(right))
       return 0;
-    switch (step->op) {
+    switch (op) {
     case FIELD_ADD:
       setivalue(out, intop(+, ivalue(left), ivalue(right)));
       return 1;
@@ -554,26 +562,51 @@ const Instruction *serialfieldloop(lua_State *L, CallInfo *ci, const Proto *p,
   if (!preparefields(L, p, base, first, span, dynamic, &plan))
     return first;
 
+  /* Replace each opcode with its handler offset in the current plan.
+   * A terminating descriptor dispatches to the loop backedge. */
+#define FIELD_LABEL(op) [op] = &&op##_entry - &&iteration,
+  static const int offsets[] = { FIELD_OPERATIONS(FIELD_LABEL) };
+#undef FIELD_LABEL
+  for (unsigned i = 0; i < plan.count; ++i) {
+    FieldStep *step = plan.steps + i;
+    step->action.dispatch = offsets[step->action.op];
+  }
+  plan.steps[plan.count].action.dispatch = &&backedge - &&iteration;
+
   const Instruction *next = first;
-  while (L->hookmask == 0) {
-    for (unsigned i = 0; i < plan.count; ++i) {
-      if (!runfieldstep(L, &plan.steps[i])) {
-        next = first + plan.steps[i].pc;
-        goto exit;
-      }
-    }
-    if (extra == 0) {
-      next = first + span + 1;
-      break;
-    }
+  const FieldStep *step;
+iteration:
+  if (L->hookmask != 0)
+    goto exit;
+  step = plan.steps;
+#define DISPATCH_FIELD() goto *(&&iteration + step->action.dispatch)
+  DISPATCH_FIELD();
+#define FIELD_HANDLER(op)                                                      \
+  op##_entry:                                                                  \
+    if (!runfieldstep(L, step, op))                                             \
+      goto failed;                                                             \
+    ++step;                                                                    \
+    DISPATCH_FIELD();
+  FIELD_OPERATIONS(FIELD_HANDLER)
+#undef FIELD_HANDLER
+#undef DISPATCH_FIELD
+backedge:
+  if (extra != 0) {
     --extra;
     chgivalue(index, intop(+, ivalue(index), delta));
     chgivalue(remaining, l_castU2S(extra));
+    goto iteration;
   }
+  next = first + span + 1;
+  goto exit;
+failed:
+  next = first + step->pc;
 exit:
   ci->u.l.savedpc = next;
   return next;
 }
+
+#undef FIELD_OPERATIONS
 
 #else
 
