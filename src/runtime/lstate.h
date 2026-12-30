@@ -1003,6 +1003,13 @@ l_sinline struct LuaGCFrame **luaX_gcslot (NativeStackContext *context) {
                            : &luaX_contexthost(context)->gc_frame;
 }
 
+/* A bounded allocation can extend an existing publication or make one
+** nonblocking attempt to join the producer list. */
+l_sinline int luaW_ensurepublisher (lua_State *L) {
+  return __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL ||
+         luaW_trytrackpublisher(L);
+}
+
 l_sinline void *luaX_token (lua_State *L) {
   return luaX_context(L);
 }

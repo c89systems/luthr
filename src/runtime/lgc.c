@@ -485,9 +485,7 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
   if (page == NULL ||
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
   /* A bounded host loan already names the producer until its batch settles. */
-  if ((!bounded || !L->host_cache) &&
-      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) == NULL &&
-      !luaW_trytrackpublisher(L)) return NULL;
+  if ((!bounded || !L->host_cache) && !luaW_ensurepublisher(L)) return NULL;
   block = luaM_reservelocal(page);
   if (block == NULL) return NULL;
   if (bounded) luaM_chargebounded(L, size);

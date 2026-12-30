@@ -1054,15 +1054,6 @@ static __attribute__((noinline)) const char *pushinterned (
   return result;
 }
 
-/* A native provider may remain outside Lua after any allocation. The
-** collector flushes local debt through the publisher list, including
-** allocations from an empty page borrowed at callback entry. A bounded
-** ticket can only start a new batch if enrollment succeeds immediately. */
-l_sinline int allocationbatch (lua_State *L) {
-  return __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL ||
-         luaW_trytrackpublisher(L);
-}
-
 /*
 ** Pushes on the stack a string with given length. The canonical empty
 ** string is selected without reading 's' when 'len' is zero.
@@ -1076,7 +1067,7 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING | LUA_WORLD_ARM_TRACE)) {
     int fresh = 0;
     ts = len <= LUAI_MAXSHORTLEN ? luaS_trycachedshort(L, s, len)
-         : !isLua(L->ci) && allocationbatch(L)
+         : !isLua(L->ci) && luaW_ensurepublisher(L)
            ? luaS_trylongstr(L, s, len, &fresh) : NULL;
     if (ts != NULL) {
       if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
@@ -1738,7 +1729,7 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
     /* Host allocations handle pacing and enrollment in luaC_tryhostobject. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
         (L->host_cache || (L->task_owner != NULL && luaC_canallocate(L, 1) &&
-                           allocationbatch(L)))) {
+                           luaW_ensurepublisher(L)))) {
       t = asize == 0 && hsize == 0 ? luaH_newnative(L, 1)
                                    : luaH_trycachedtable(L, asize, hsize);
       if (t != NULL) {
@@ -2589,7 +2580,7 @@ LUA_API void *lua_newuserdatauv (lua_State *L, size_t size, int nuvalue) {
         ~LUA_GATE_OFFER_MASK) &&
       luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                          LUA_WORLD_ARM_TRACE)) {
-    u = !isLua(L->ci) && (L->host_cache || allocationbatch(L))
+    u = !isLua(L->ci) && (L->host_cache || luaW_ensurepublisher(L))
       ? tryuserdata(L, size, nuvalue) : NULL;
     if (u != NULL) {
       setuvalue(L, s2v(L->top.p), u);

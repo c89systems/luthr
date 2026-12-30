@@ -1848,7 +1848,7 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
     return cast(LuaHostThread *, allocatepooled(L, size, bytes, pool, 0));
   }
   page = L->allocation->pages[pool];
-  if (page == NULL) return NULL;
+  if (page == NULL || !luaW_ensurepublisher(L)) return NULL;
   block = luaM_localblock(page);
   if (block == NULL) return NULL;
   luaM_chargehostthread(L, size);

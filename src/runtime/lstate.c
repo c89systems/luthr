@@ -885,12 +885,9 @@ static lua_State *tryhostthread (lua_State *L) {
       luaX_nativecarrier(&L->stack_gate, __ATOMIC_RELAXED) != NULL ||
       !luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                           LUA_WORLD_ARM_TRACE)) return NULL;
-  /* An existing publisher can extend its chain without taking a shard
-  ** lock. Child publication cannot block on the world mutex. */
+  /* The allocator must secure a publication before taking a local block. */
   if (L->ci == &L->base_ci && L->policy == NULL && !L->reclaiming &&
-      !L->native_depth && !L->world_depth &&
-      __atomic_load_n(&L->publish_previous, __ATOMIC_RELAXED) != NULL &&
-      luaC_canallocate(L, 0)) {
+      !L->native_depth && !L->world_depth && luaC_canallocate(L, 0)) {
     thread = hostthread(L, 1);
   }
   luaX_leavebounded(L);
