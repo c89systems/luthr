@@ -309,6 +309,11 @@ void serialreadprepare(lua_State *L, Proto *p) {
   proto->result_register = scalar ? SCALAR_RESULT : 0;
   if (length == 1 && GET_OPCODE(p->code[0]) == OP_RETURN1)
     proto->result_register = GETARG_A(p->code[0]) + 1;
+  proto->native_lookup = 0;
+  if (length > 1 && numeric == 0) {
+    proto->native = serialcompilelookup(L, p, length);
+    proto->native_lookup = proto->native != NULL;
+  }
   if (length < 0) {
     proto->guarded_reads = guardedspan(p);
     proto->arithmetic_body = serialarithmeticprepare(p, &proto->record_body);
@@ -638,6 +643,12 @@ readspan(lua_State *L, LClosure *closure, StkId func, int mask, int wanted) {
                                      count, regs + first);
 }
 
+int seriallookupresults(lua_State *L, StkId func, int mask, int wanted,
+                        unsigned count_and_steps, const TValue *values) {
+  return commitresults(L, func, mask, count_and_steps >> 8, wanted,
+                       count_and_steps & 0xff, values);
+}
+
 int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
                int wanted) {
   int mask = L->hookmask;
@@ -662,6 +673,9 @@ int serialread(lua_State *L, LClosure *closure, StkId func, int nargs,
     return commitresults(L, func, mask, proto->hook_steps, wanted, 1, &value);
   }
   if (proto->native != NULL) {
+    if (proto->native_lookup)
+      return cast(SerialLookup, proto->native)(L, closure, func, mask, wanted) ||
+             readspan(L, closure, func, mask, wanted);
     TValue value;
     return proto->native(func + 1, &value) &&
            commitresults(L, func, mask, proto->hook_steps, wanted, 1, &value);

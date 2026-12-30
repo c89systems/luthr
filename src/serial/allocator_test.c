@@ -118,6 +118,54 @@ static void check_named_metatable(void) {
   lua_close(L);
 }
 
+static void check_lookup_results(void) {
+  lua_State *L = luaL_newstate();
+  check(L != NULL);
+  luaL_openlibs(L);
+  const char program[] =
+      "local first, second = {}, {}\n"
+      "local current = {first, second, field = first, [first] = second}\n"
+      "local owner = {current = current}\n"
+      "local function read(key)\n"
+      "  local t = owner.current\n"
+      "  return t[2], t[key], t.field\n"
+      "end\n"
+      "local a,b,c,d = read(first)\n"
+      "assert(a == second and b == second and c == first and d == nil)\n"
+      "assert((read(first)) == second and select('#', read(first)) == 3)\n"
+      "current[first], current[2], current.field = first, first, second\n"
+      "a,b,c = read(first)\n"
+      "assert(a == first and b == first and c == second)\n"
+      "local misses = 0\n"
+      "owner.current = setmetatable({[2] = second, field = first}, {\n"
+      "  __index = function(t, key)\n"
+      "    misses = misses + 1\n"
+      "    if key == 'fault' then error('lookup fault') end\n"
+      "    if key == 'yield' then return coroutine.yield(first) end\n"
+      "    return key\n"
+      "  end})\n"
+      "a,b,c = read('missing')\n"
+      "assert(a == second and b == 'missing' and c == first and misses == 1)\n"
+      "local ok, err = pcall(read, 'fault')\n"
+      "assert(not ok and err:find('lookup fault', 1, true) and misses == 2)\n"
+      "local co = coroutine.create(read)\n"
+      "ok,a = coroutine.resume(co, 'yield')\n"
+      "assert(ok and a == first and misses == 3)\n"
+      "ok,a,b,c = coroutine.resume(co, second)\n"
+      "assert(ok and a == second and b == second and c == first and misses == 3)\n"
+      "local binary = assert(load(string.dump(read), nil, 'b'))\n"
+      "assert(debug.setupvalue(binary, 1, owner) == 'owner')\n"
+      "owner.current = {first, first, field = second, [second] = first}\n"
+      "collectgarbage('collect')\n"
+      "ok,a,b,c = pcall(binary, second)\n"
+      "assert(ok and a == first and b == first and c == second and misses == 3)";
+  int status = luaL_dostring(L, program);
+  if (status != LUA_OK)
+    fprintf(stderr, "%s\n", lua_tostring(L, -1));
+  check(status == LUA_OK);
+  lua_close(L);
+}
+
 static int return_with_close(lua_State *L) {
   lua_newtable(L);
   lua_newtable(L);
@@ -461,6 +509,7 @@ static void check_record_fill_retry(void) {
 
 int main(void) {
   check_named_metatable();
+  check_lookup_results();
   check_allocator_switch();
   check_host_pages();
   check_date_retry();

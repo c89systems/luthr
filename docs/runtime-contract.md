@@ -130,6 +130,22 @@ Aliased captures read the last staged write for their cell. Failed guards
 discard the staged values before the interpreter runs the original call.
 Hooks, errors and yields retain their ordinary Lua call behavior.
 
+### Standalone compiled table reads
+
+Verified straight-line table reads can use generated x86-64 code. Like
+LuaJIT's guarded table accesses, the generated code checks live types
+and array bounds before it loads a value. Hash reads use Lua's raw
+lookup routines. A failed guard leaves the call frame available to the
+portable executor. [LuaJIT x86-64 table access compiler](https://github.com/LuaJIT/LuaJIT/blob/v2.1/src/lj_asm_x86.h#L1275)
+
+A compiled prototype owns one read-execute mapping. It shares the
+existing `LUTHR_SERIAL_NATIVE_PAGES` limit of 32 pages by default and
+256 pages at most. A setting of zero, an embedder-supplied allocator, a
+full budget, or mapping failure uses the portable executor. Prototype
+collection releases the mapping and its budget slot. Constants referenced
+by the code belong to that prototype. Captures, keys, values, and result
+storage are read or supplied anew for each invocation.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

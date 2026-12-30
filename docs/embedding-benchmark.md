@@ -51,6 +51,12 @@ reaches its limit, or executable mappings are unavailable, a prototype
 uses the portable execution paths where eligible and the interpreter for
 the remaining cases.
 
+Verified straight-line table reads can share the same executable-page
+budget. The generated code probes live hash storage and in-bounds array
+slots, then transfers its fixed set of results from call-local registers.
+Missing keys, type changes, and hook boundaries use the portable read
+executor or the Lua interpreter.
+
 The standalone compiler can also lower an integer `for` loop with a
 straight-line body, including fixed-argument calls. The loop shares the
 same executable-page budget and keeps its live values on the Lua stack.

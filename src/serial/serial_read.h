@@ -8,11 +8,14 @@ enum {
   SERIAL_EFFECT_REGISTERS = 8,
   SERIAL_EFFECT_CAPTURES = 4,
   SERIAL_CAPTURE_SPAN = 3,
+  SERIAL_LOOKUP_REGISTERS = 8,
   SERIAL_VECTOR_WIDTH = 8,
   SERIAL_WRITES_CAPTURES = -2
 };
 
 typedef int (*SerialNative)(StkId args, TValue *result);
+typedef int (*SerialLookup)(lua_State *L, const LClosure *closure, StkId func,
+                            int mask, int wanted);
 typedef int (*SerialEffects)(StkId args, TValue *pending,
                              const LClosure *closure);
 typedef int (*SerialLoop)(lua_State *L, CallInfo *ci, StkId base);
@@ -27,6 +30,7 @@ typedef struct SerialProto {
   ls_byte read_length;
   lu_byte hook_steps;
   lu_byte result_register;
+  lu_byte native_lookup;
   unsigned short loop_body;
   unsigned short arithmetic_body;
   unsigned guarded_reads;
@@ -38,6 +42,11 @@ typedef struct SerialProto {
 LUAI_FUNC void serialreadprepare(lua_State *L, Proto *p);
 LUAI_FUNC SerialNative serialcompile(lua_State *L, const Proto *p, int length,
                                      unsigned reachable);
+LUAI_FUNC SerialNative serialcompilelookup(lua_State *L, const Proto *p,
+                                           int length);
+LUAI_FUNC int seriallookupresults(lua_State *L, StkId func, int mask,
+                                 int wanted, unsigned count_and_steps,
+                                 const TValue *values);
 LUAI_FUNC SerialNative serialcompileloop(lua_State *L, const Proto *p,
                                          unsigned short *body);
 LUAI_FUNC void serialfreecompiled(lua_State *L, SerialProto *proto);

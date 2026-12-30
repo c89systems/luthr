@@ -291,6 +291,168 @@ static void loadcapture(Code *code, unsigned capture) {
   emit(code, 0x41, 0x0f, 0xb6, 0x49, offsetof(TValue, tt_));
 }
 
+/* A read leaf can call the ordinary raw hash probes. r12-r15 hold the
+ * state, closure, function slot and hook mask. The result count requested
+ * by the caller is kept above the tagged temporaries. */
+enum { LOOKUP_FRAME = SERIAL_LOOKUP_REGISTERS * sizeof(TValue) + 8 };
+
+_Static_assert(sizeof(TValue) == 16, "lookup loads require 16-byte values");
+_Static_assert(LOOKUP_FRAME % 16 == 8 && LOOKUP_FRAME <= 136,
+               "lookup temporaries require aligned calls and byte offsets");
+
+static unsigned lookupslot(unsigned reg) { return reg * sizeof(TValue); }
+
+static void lookupvalue(Code *code, unsigned reg) {
+  emit(code, 0xf3, 0x0f, 0x6f, 0x44, 0x24, lookupslot(reg));
+}
+
+static void lookupstore(Code *code, unsigned reg) {
+  emit(code, 0xf3, 0x0f, 0x7f, 0x44, 0x24, lookupslot(reg));
+}
+
+static void lookupcapture(Code *code, unsigned capture) {
+  emit(code, 0x49, 0x8b, 0x85); /* rax = r13->upvals[capture] */
+  word(code, cast_int(captureoffset(capture)));
+  emit(code, 0x48, 0x8b, 0x40, offsetof(UpVal, v)); /* rax = upvalue->v.p */
+}
+
+static void lookuptable(Code *code, unsigned reg, int capture) {
+  if (capture)
+    lookupcapture(code, reg);
+  else
+    emit(code, 0x48, 0x8d, 0x44, 0x24, lookupslot(reg));
+  emit(code, 0x80, 0x78, offsetof(TValue, tt_), ctb(LUA_VTABLE));
+  guard(code, 0x85);
+  emit(code, 0x48, 0x8b, 0x38); /* rdi = table */
+}
+
+static void lookupcall(Code *code, uintptr_t target, unsigned out) {
+  emit(code, 0x48, 0x8d, 0x54, 0x24, lookupslot(out)); /* rdx = output */
+  immediate(code, 0, cast(lua_Integer, target));
+  emit(code, 0xff, 0xd0, 0xa8, 0x0f); /* call rax; test returned base tag */
+  guard(code, 0x84);                  /* a miss can require __index */
+}
+
+static void lookuparray(Code *code, unsigned out, unsigned index) {
+  /* The pinned Lua array stores tags after the length hint and payloads
+   * before the array base. A miss or hash key uses the portable read path. */
+  emit(code, 0x81, 0xbf);
+  word(code, offsetof(Table, asize));
+  word(code, index);
+  guard(code, 0x82); /* asize < index */
+  emit(code, 0x48, 0x8b, 0x87);
+  word(code, offsetof(Table, array));
+  emit(code, 0x0f, 0xb6, 0x88);
+  word(code, sizeof(unsigned) + index - 1);
+  emit(code, 0xf6, 0xc1, 0x0f);
+  guard(code, 0x84);
+  emit(code, 0x48, 0x8b, 0x80);
+  word(code, -cast_int(index * sizeof(Value)));
+  emit(code, 0x48, 0x89, 0x44, 0x24, lookupslot(out));
+  emit(code, 0x88, 0x4c, 0x24, lookupslot(out) + offsetof(TValue, tt_));
+}
+
+static void lookupexit(Code *code) {
+  emit(code, 0x48, 0x81, 0xc4); /* restore the temporary frame */
+  word(code, LOOKUP_FRAME);
+  emit(code, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0xc3);
+}
+
+static void lookupresults(Code *code, unsigned first, unsigned count,
+                          unsigned steps) {
+  /* The common commit routine consumes these contiguous live values
+   * while the generated frame still owns them. */
+  emit(code, 0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xf6, 0x44, 0x89, 0xfa);
+  emit(code, 0x8b, 0x8c, 0x24);
+  word(code, LOOKUP_FRAME - 8);
+  emit(code, 0x41, 0xb8);
+  word(code, (steps << 8) | count);
+  emit(code, 0x4c, 0x8d, 0x4c, 0x24, lookupslot(first));
+  immediate(code, 0, cast(lua_Integer, cast(uintptr_t, seriallookupresults)));
+  emit(code, 0xff, 0xd0);
+  lookupexit(code);
+}
+
+/* readlength has already proved initialization, operand bounds and the
+ * fixed return shape. Compile just the leaves that perform table reads. */
+static int generatelookup(Code *code, const Proto *p, int length) {
+  if (p->maxstacksize > SERIAL_LOOKUP_REGISTERS)
+    return 0;
+  emit(code, 0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
+       0x41, 0x57);
+  emit(code, 0x48, 0x81, 0xec);
+  word(code, LOOKUP_FRAME);
+  emit(code, 0x49, 0x89, 0xfc, 0x49, 0x89, 0xf5, 0x49, 0x89, 0xd6, 0x41,
+       0x89, 0xcf);
+  emit(code, 0x44, 0x89, 0x84, 0x24); /* save r8d above the temporaries */
+  word(code, LOOKUP_FRAME - 8);
+  for (unsigned i = 0; i < p->numparams; ++i) {
+    emit(code, 0xf3, 0x41, 0x0f, 0x6f, 0x86); /* xmm0 = func[i + 1] */
+    word(code, stackoffset(i + 1));
+    lookupstore(code, i);
+  }
+  int reads = 0;
+  for (int pc = 0; pc < length; ++pc) {
+    Instruction ins = p->code[pc];
+    unsigned a = GETARG_A(ins), b = GETARG_B(ins), c = GETARG_C(ins);
+    OpCode op = GET_OPCODE(ins);
+    switch (op) {
+    case OP_MOVE:
+      lookupvalue(code, b);
+      lookupstore(code, a);
+      break;
+    case OP_LOADK:
+      immediate(code, 0,
+                cast(lua_Integer, cast(uintptr_t, p->k + GETARG_Bx(ins))));
+      emit(code, 0xf3, 0x0f, 0x6f, 0x00);
+      lookupstore(code, a);
+      break;
+    case OP_GETUPVAL:
+      lookupcapture(code, b);
+      emit(code, 0xf3, 0x0f, 0x6f, 0x00);
+      lookupstore(code, a);
+      break;
+    case OP_GETTABUP:
+    case OP_GETFIELD:
+      lookuptable(code, b, op == OP_GETTABUP);
+      immediate(code, 6, cast(lua_Integer, cast(uintptr_t, tsvalue(p->k + c))));
+      lookupcall(code, cast(uintptr_t, luaH_getshortstr), a);
+      ++reads;
+      break;
+    case OP_GETTABLE:
+      lookuptable(code, b, 0);
+      emit(code, 0x48, 0x8d, 0x74, 0x24, lookupslot(c));
+      lookupcall(code, cast(uintptr_t, luaH_get), a);
+      ++reads;
+      break;
+    case OP_GETI:
+      if (c == 0)
+        return 0;
+      lookuptable(code, b, 0);
+      lookuparray(code, a, c);
+      ++reads;
+      break;
+    case OP_RETURN0:
+    case OP_RETURN1:
+    case OP_RETURN: {
+      if (reads == 0)
+        return 0;
+      unsigned count = op == OP_RETURN0 ? 0 : op == OP_RETURN1 ? 1 : b - 1;
+      lookupresults(code, count == 0 ? 0 : a, count, cast_uint(length));
+      unsigned miss = code->used;
+      emit(code, 0x31, 0xc0); /* fall back with the original call frame */
+      lookupexit(code);
+      for (unsigned i = 0; i < code->guard_count; ++i)
+        linkbranch(code, code->guards[i], miss);
+      return !code->too_large;
+    }
+    default:
+      return 0;
+    }
+  }
+  return 0;
+}
+
 static void stagecapture(Code *code, unsigned reg, unsigned capture) {
   loadvalue(code, reg);
   unsigned offset = capture * sizeof(TValue);
@@ -666,6 +828,14 @@ SerialNative serialcompile(lua_State *L, const Proto *p, int length,
                   : generate(&code, p, length)))
     return NULL;
   return publishcode(g, &code);
+}
+
+SerialNative serialcompilelookup(lua_State *L, const Proto *p, int length) {
+  SerialGlobal *g = cast(SerialGlobal *, G(L));
+  if (!serialcancompile(g))
+    return NULL;
+  Code code = {0};
+  return generatelookup(&code, p, length) ? publishcode(g, &code) : NULL;
 }
 
 SerialNative serialcompileloop(lua_State *L, const Proto *p,
