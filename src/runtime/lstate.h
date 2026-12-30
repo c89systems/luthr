@@ -164,12 +164,13 @@ typedef struct LuaRegistryReference {
   const lu_byte *tag;
 } LuaRegistryReference;
 
-typedef struct LuaPointerRead {
+/* A native loop can retain a checked callable binding within its activation. */
+typedef struct LuaLoopBinding {
   uintptr_t table, key;
   const struct LuaTableWriter *writer;  /* stable for the lifetime of the VM */
   uint64_t epoch, layout, revision;
   TValue value;
-} LuaPointerRead;
+} LuaLoopBinding;
 
 typedef struct LuaLoadedChunk {
   uint64_t epoch;
@@ -197,7 +198,6 @@ typedef struct LuaStringCache {
   uint64_t epoch;
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
-  LuaPointerRead pointer;
   LuaRegistryReference reference;
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;

@@ -277,7 +277,7 @@ void luaS_clearcache (global_State *g) {
          participant = participant->next) {
       LuaStringCache *cache = participant->thread->strcache;
       if (cache != NULL) {
-        cache->epoch = cache->pointer.epoch = 0;
+        cache->epoch = 0;
         cache->native_string_epoch = 0;
         memset(cache->chunks, 0, sizeof(cache->chunks));
       }
@@ -648,7 +648,6 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache = cast(LuaStringCache *, luaM_tryalloc(L, luaE_stringcachebytes(fields)));
     if (cache == NULL) return NULL;
     cache->epoch = 0;
-    cache->pointer.epoch = 0;
     cache->reference.key = 0;
     cache->native_string_epoch = 0;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));

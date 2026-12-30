@@ -309,7 +309,7 @@ l_sinline int lightindexslot (const Node *node, TString *key,
 
 /* Validate weak identity against a live table. No node is dereferenced
 ** here, so a detached carrier only needs to exclude collection. */
-l_sinline int luaH_callcurrent (global_State *g, const LuaPointerRead *cache,
+l_sinline int luaH_callcurrent (global_State *g, const LuaLoopBinding *cache,
                                 const Table *table) {
   return cache->table == cast(uintptr_t, table) &&
          cache->epoch == g->strcache_epoch &&

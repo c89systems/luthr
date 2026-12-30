@@ -37,13 +37,20 @@ coroutine. Shared table reads validate versions and use storage that remains
 live through the admission. Layout changes and conflicts enter the relevant
 object's slow path. Weak-reference reads account for the collector's phase.
 
-The VM hashes shared element addresses into 512 writer rows. Each row
-records the table that owns the claim and uses the low bit of that
-pointer to request a wake. A waiter sets the bit only while the same
-table owns the row. Release clears the owner and takes the wake request
-in one atomic exchange. All waiters recheck the owner after waking and
-register again if needed. Layout owners also check outstanding claims
-in the groups advertised by the table.
+A short store in an unpartitioned shared table can claim its layout
+version while there are no advertised writer groups. It publishes the
+value before advancing the version. A rejected store reopens the same
+version so the caller can enter the ordinary assignment path. A layout
+owner joins an in-flight short store before changing the layout. A
+collector defers the scan if the table is busy.
+
+The VM hashes the remaining element claims into 512 writer rows. Each
+row records the table that owns the claim and uses the low bit of
+that pointer to request a wake. A waiter sets the bit only while the
+same table owns the row. Release clears the owner and takes the wake
+request in one atomic exchange. Waiters recheck the owner after waking
+and register again if needed. Layout owners also check outstanding
+claims in the groups advertised by the table.
 
 ### Host coroutines and guarded reads
 
@@ -194,6 +201,9 @@ The [result view](#returning-results-and-sharing-captures) describes
 values already on the stack for the current caller.
 
 ### Registry references and binding caches
+
+Pointer-key raw lookups read the current slot under a storage ticket or
+ordinary managed admission.
 
 A serial host can remember the location of one integer registry reference
 across coroutine handoffs. Other stacks keep their own location in the

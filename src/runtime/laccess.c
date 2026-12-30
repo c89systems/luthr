@@ -46,18 +46,12 @@ l_sinline int version (GCObject *object, LuaObjectLock *lock, int transition) {
     uint64_t *sequence = luaA_sequence(object);
     if (sequence != NULL) {
       int shared = transition == VERSION_ENTER_SHARED || transition == VERSION_TRY;
-      if (shared && object->tt == LUA_VUSERDATA && gco2u(object)->nuvalue > 1)
+      if (shared && (object->tt == LUA_VTABLE ||
+                     (object->tt == LUA_VUSERDATA && gco2u(object)->nuvalue > 1)))
         return claimvalues(sequence, transition != VERSION_TRY);
-      if (shared && object->tt == LUA_VTABLE) {
-        /* Preserve a first writer's advertisement if it published before
-        ** our layout admission closed. The drain uses the resulting flag. */
-        __atomic_fetch_or(sequence, 1, __ATOMIC_RELEASE);
-      }
-      else {
-        unsigned delta = transition == VERSION_LEAVE && object->tt == LUA_VTABLE
-                         ? LUA_TABLE_VERSION_STEP - 1 : 1;
-        luaA_advanceversion(sequence, delta);
-      }
+      unsigned delta = transition == VERSION_LEAVE && object->tt == LUA_VTABLE
+                       ? LUA_TABLE_VERSION_STEP - 1 : 1;
+      luaA_advanceversion(sequence, delta);
     }
   }
   return 1;

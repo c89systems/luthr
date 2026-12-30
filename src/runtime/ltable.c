@@ -4845,15 +4845,53 @@ typedef struct LuaTableWriteRetry {
   LuaPartSize needed;
 } LuaTableWriteRetry;
 
-l_sinline LuaTableWriter *claimslot (lua_State *L, Table *table, Value *payload,
-                                    uint64_t layout, LuaTableWriteRetry *retry) {
+typedef struct LuaSlotWrite {
+  LuaTableWriter *writer;
+  uint64_t layout;
+} LuaSlotWrite;
+
+/* A short write can close the layout directly when there are no advertised
+** row borrows. Older row claims must advertise against the unchanged even
+** layout before touching a slot. Layout owners and collectors join the same
+** close bit before accessing the image. No short writer can park. */
+l_sinline int claimslot (lua_State *L, Table *table, Value *payload,
+                         uint64_t layout, LuaTableWriteRetry *retry,
+                         LuaSlotWrite *claim) {
+  uint64_t expected = layout;
+  if (!(layout & (1 | LUA_TABLE_WRITER_GROUP_MASK)) &&
+      luaH_hashdir(__atomic_load_n(&table->node, __ATOMIC_ACQUIRE)) == NULL &&
+      luaA_lockowner(&table->access) == NULL && luaH_strongaccess(L, table) &&
+      __atomic_compare_exchange_n(&table->sequence, &expected, layout | 1, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    claim->writer = NULL;
+    claim->layout = layout;
+    return 1;
+  }
   LuaTableWriter *writer = luaH_claimwriter(L, table, payload, layout);
   if (writer == NULL && retry != NULL) {
     LuaTableWriter *row = luaH_writer(G(L), payload);
     if (luaA_lockowner(&row->access) == table)
       retry->writer = row;
   }
-  return writer;
+  claim->writer = writer;
+  claim->layout = layout;
+  return writer != NULL;
+}
+
+l_sinline int splitslot (Table *table, const LuaSlotWrite *claim, Value *slot) {
+  return claim->writer == NULL ||
+         luaH_beginsplit(table, claim->writer, slot, claim->layout);
+}
+
+l_sinline void releaseslot (lua_State *L, Table *table,
+                             const LuaSlotWrite *claim, int changed) {
+  if (claim->writer != NULL) luaH_releasewriter(L, table, claim->writer);
+  else {
+    /* A rejected write leaves the same image available to the fallback.
+    ** Advancing its version would treat each miss as a concurrent resize. */
+    uint64_t layout = claim->layout + (changed ? LUA_TABLE_VERSION_STEP : 0);
+    __atomic_store_n(&table->sequence, layout, __ATOMIC_RELEASE);
+  }
 }
 
 static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table,
@@ -4861,7 +4899,7 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
     LuaTableWriteRetry *retry) {
   uint64_t layout = __atomic_load_n(&table->sequence, __ATOMIC_ACQUIRE);
   uintptr_t image = __atomic_load_n(&table->arraydata, __ATOMIC_ACQUIRE);
-  LuaTableWriter *writer;
+  LuaSlotWrite claim;
   uintptr_t *tags;
   Value *payload;
   lu_byte oldtag, newtag;
@@ -4873,8 +4911,7 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
       ((!raw && table->metatable != NULL) || !ttistable(value) ||
        !luaA_tryshareleaf(L, hvalue(value))))
     return 0;
-  writer = claimslot(L, table, payload, layout, retry);
-  if (writer == NULL) return 0;
+  if (!claimslot(L, table, payload, layout, retry, &claim)) return 0;
   /* A successful claim pins the sampled address. Other fields can still
   ** change their tag bytes through the same word. */
   tags = &table->arraydata;
@@ -4883,13 +4920,13 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
   if (!luaH_recordinline(oldtag) &&
       (!tagisempty(oldtag) || raw || table->metatable == NULL)) {
     if (tagisempty(oldtag) && ttisnil(value)) assigned = 1;
-    else if (oldtag == newtag || luaH_beginsplit(table, writer, payload, layout)) {
+    else if (oldtag == newtag || splitslot(table, &claim, payload)) {
       luaH_recordstore(L, table, payload, tags, field, oldtag, value);
       invalidatemethod(table, name);
       assigned = 1;
     }
   }
-  luaH_releasewriter(L, table, writer);
+  releaseslot(L, table, &claim, assigned);
   return assigned;
 }
 
@@ -4898,14 +4935,13 @@ static int __attribute__((noinline)) sharedrecordset (lua_State *L, Table *table
 l_sinline int setflatint (lua_State *L, Table *table, const LuaTableSlot *slot,
                            const TValue *value, uint64_t layout,
                            LuaTableWriteRetry *retry) {
-  LuaTableWriter *writer;
+  LuaSlotWrite claim;
   int assigned;
   if (__atomic_load_n(slot->tag, __ATOMIC_ACQUIRE) != LUA_VNUMINT) return -1;
-  writer = claimslot(L, table, slot->payload, layout, retry);
-  if (writer == NULL) return 0;
+  if (!claimslot(L, table, slot->payload, layout, retry, &claim)) return 0;
   assigned = *slot->tag == LUA_VNUMINT;
   if (assigned) luaH_elementstore(L, table, slot->payload, slot->tag, value);
-  luaH_releasewriter(L, table, writer);
+  releaseslot(L, table, &claim, assigned);
   return assigned ? 1 : -1;
 }
 
@@ -4915,17 +4951,17 @@ static int __attribute__((noinline)) storearraypresence (
     lua_State *L, Table *table, const LuaTableSlot *slot, const TValue *value,
     int raw, uint64_t layout, LuaTableWriteRetry *retry) {
   Value *cell = slot->payload;
-  LuaTableWriter *writer = claimslot(L, table, cell, layout, retry);
+  LuaSlotWrite claim;
   lua_Integer old;
   int assigned = 0;
-  if (writer == NULL) return 0;
+  if (!claimslot(L, table, cell, layout, retry, &claim)) return 0;
   old = luaH_partintload(cell);
   if (old != LUA_PART_FROZEN &&
       (raw || luaH_arrayintpresent(old) || table->metatable == NULL)) {
     storearrayinteger(table, cell, value);
     assigned = 1;
   }
-  luaH_releasewriter(L, table, writer);
+  releaseslot(L, table, &claim, assigned);
   return assigned;
 }
 
@@ -5249,7 +5285,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
                        const TValue *key, TValue *value, int raw,
                        LuaTableWriteRetry *retry) {
   LuaTableSlot slot;
-  LuaTableWriter *writer;
+  LuaSlotWrite claim;
   Node *node;
   lu_byte oldtag;
   uint64_t layout = sharedlayout(L, table, key);
@@ -5323,8 +5359,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     lu_byte keytag = __atomic_load_n(&node->u.key_tt, __ATOMIC_ACQUIRE);
     if (keytag == ctb(LUA_VSHRSTR) || keytag == LUA_TDEADSTR) return 0;
   }
-  writer = claimslot(L, table, slot.payload, layout, retry);
-  if (writer == NULL) return 0;
+  if (!claimslot(L, table, slot.payload, layout, retry, &claim)) return 0;
   /* Revalidate a retired key under the row claim. A missing value can still
   ** invoke __newindex under ordered metatable ownership. */
   oldtag = *slot.tag;
@@ -5333,18 +5368,17 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
       (revive && !reusableshortkey(node, key)) ||
       (publish && !luaA_tryshareleaf(L, hvalue(value))) ||
       (oldtag != rawtt(value) && (slot.part == NULL || !tagisempty(oldtag)) &&
-       !luaH_beginsplit(table, writer, slot.payload, layout))) {
-    luaH_releasewriter(L, table, writer);
+       !splitslot(table, &claim, slot.payload))) {
+    releaseslot(L, table, &claim, 0);
     return 0;
   }
-  /* Cached pointer keys and light function bindings validate this row
-  ** even when replacement does not change the tag or table layout. */
-  if (oldtag == rawtt(value) && slot.part == NULL &&
-      (ttislightuserdata(key) || (node != NULL && tagislcf(oldtag))))
-    luaH_beginrow(writer, slot.payload);
+  /* Loop call bindings validate this row even on a same-tag replacement. */
+  if (claim.writer != NULL && node != NULL && slot.part == NULL &&
+      oldtag == rawtt(value) && tagislcf(oldtag))
+    luaH_beginrow(claim.writer, slot.payload);
   if (l_unlikely(revive)) {
     if (ttisnil(value)) {
-      luaH_releasewriter(L, table, writer);
+      releaseslot(L, table, &claim, 0);
       return 1;
     }
     lua_assert(tagisempty(oldtag));
@@ -5381,7 +5415,7 @@ static int __attribute__((noinline)) sharedarrayhashset (lua_State *L, Table *ta
     }
     else if (ttisnil(value) && keyiscollectable(node)) setdeadkey(node);
   }
-  luaH_releasewriter(L, table, writer);
+  releaseslot(L, table, &claim, 1);
   return 1;
 }
 
@@ -5391,7 +5425,7 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
   uint64_t stamp;
   lu_byte tag;
   int tracing;
-  LuaTableWriter *writer = NULL;
+  LuaSlotWrite claim;
   GCObject *displaced = NULL;
   int assigned;
   if ((layout & 1) || !luaH_sharedwriteallowed(L, table) || ttisnil(value)) return 0;
@@ -5404,12 +5438,11 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
   tracing = luaC_tracing(L);
   if (tracing) {
     LuaRecordField old;
-    writer = claimslot(L, table, &slot->payload, layout, retry);
-    if (writer == NULL) return 0;
+    if (!claimslot(L, table, &slot->payload, layout, retry, &claim)) return 0;
     /* An admission from before trace arming may still finish an unclaimed
     ** write. Validate its tag and payload together before following an edge. */
     if (!luaH_tryloadwide(slot, &old)) {
-      luaH_releasewriter(L, table, writer);
+      releaseslot(L, table, &claim, 0);
       return 0;
     }
     stamp = old.stamp;
@@ -5430,7 +5463,7 @@ static int __attribute__((noinline)) sharedwideset (lua_State *L, Table *table,
       else luaC_objbarrier(L, table, gcvalue(value));
     }
   }
-  if (writer != NULL) luaH_releasewriter(L, table, writer);
+  if (tracing) releaseslot(L, table, &claim, assigned);
   return assigned;
 }
 
@@ -6257,9 +6290,7 @@ int luaH_setshared (lua_State *L, Table *table, const TValue *key,
             installarraytail(L, table, prefix, ivalue(key), ivalue(value)))
           return 1;
       }
-      if (luaH_waitlayout(L, table)) continue;
-      if (luaH_samelayout(table, sequence))
-        return 0;
+      return 0;  /* the owning path rechecks the live layout */
     }
   }
 }
@@ -6575,7 +6606,7 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
     global_State *g, Table *table, Node *nodes,
     const void *key, lu_byte keytag, unsigned hash, TValue *result,
     lu_byte *tag, uint64_t layout, const LuaHashPart *part, uint64_t revision,
-    int cells, LuaPointerRead *hint, LuaNamedBorrow *borrow, unsigned *slot,
+    int cells, LuaNamedBorrow *borrow, unsigned *slot,
     unsigned limit) {
   unsigned size = nodesteps(nodes);
   unsigned index = keytag == ctb(LUA_VSHRSTR) ? lmod(hash, size)
@@ -6586,9 +6617,6 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
     int next;
     if (samehashkey(node, key, keytag)) {
       TValue value;
-      LuaTableWriter *writer = hint ? luaH_writer(g, &node->u.value_) : NULL;
-      uint64_t before = writer != NULL
-        ? __atomic_load_n(&writer->sequence, __ATOMIC_ACQUIRE) : 0;
       if (!(cells ? luaH_readhashvalue(g, nodes, node, &value, layout)
                   : luaH_readvalue(g, &node->u.value_, &node->u.tt_, &value,
                                    part != NULL ? 0 : layout)) ||
@@ -6597,13 +6625,6 @@ l_sinline int __attribute__((always_inline)) readidentityhash (
       if (slot != NULL && *slot != index + 1) *slot = index + 1;
       if (borrow != NULL && !isempty(&value))
         *borrow = (LuaNamedBorrow){{nodes}, {.node = node}, layout};
-      if (writer != NULL && !tagisempty(*tag) && !(before & 1) &&
-          luaH_samerow(writer, before)) {
-        *hint = (LuaPointerRead){.table = cast(uintptr_t, table),
-          .key = cast(uintptr_t, key), .writer = writer,
-          .epoch = g->strcache_epoch, .layout = layout, .revision = before,
-          .value = *result};
-      }
       return 1;
     }
     next = __atomic_load_n(&node->u.next, __ATOMIC_ACQUIRE);
@@ -6644,7 +6665,7 @@ l_sinline int __attribute__((always_inline)) readshortpartition (
   if (revision & 1) return 0;
   nodes = __atomic_load_n(&part->nodes, __ATOMIC_ACQUIRE);
   if (!readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                        key->hash, result, tag, layout, part, revision, 0, NULL,
+                        key->hash, result, tag, layout, part, revision, 0,
                         NULL, NULL, UINT_MAX)) return 0;
   if (field != NULL && !tagisempty(*tag))
     saveregistrybinding(g, table, part, layout, revision, result, field);
@@ -6662,7 +6683,7 @@ static int __attribute__((noinline)) readshortcells (
     global_State *g, Table *table, Node *nodes, TString *key, TValue *result,
     lu_byte *tag, uint64_t layout, LuaNamedBorrow *borrow) {
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, layout, NULL, 0, 1, NULL, borrow,
+                          key->hash, result, tag, layout, NULL, 0, 1, borrow,
                           NULL, UINT_MAX);
 }
 
@@ -6719,7 +6740,7 @@ l_sinline int __attribute__((always_inline)) readshortimage (
   if ((sequence & LUA_TABLE_SPLIT_VALUES) && (nodes->u.hashflags & LUA_HASH_CELLS))
     return readshortcells(g, table, nodes, key, result, tag, sequence, borrow);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                          key->hash, result, tag, sequence, NULL, 0, 0, NULL,
+                          key->hash, result, tag, sequence, NULL, 0, 0,
                           borrow, NULL, UINT_MAX);
 }
 
@@ -6771,7 +6792,7 @@ int luaH_probenonflat (global_State *g, Table *table, Node *nodes, uint64_t layo
   else lua_assert(layout & LUA_TABLE_SPLIT_VALUES);
   return readidentityhash(g, table, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
                           key->hash, value, &tag, layout, part, revision,
-                          part == NULL, NULL, NULL, NULL, 4) && !tagisempty(tag) ? -1 : 0;
+                          part == NULL, NULL, NULL, 4) && !tagisempty(tag) ? -1 : 0;
 }
 
 /* A userdata metatable often serves as its own __index table. Validate both
@@ -7138,7 +7159,6 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
   Node *nodes;
   LuaHashDirectory *directory;
   LuaHashPart *part = NULL;
-  LuaPointerRead *hint = NULL;
   uint64_t sequence, revision = 0;
   unsigned hash = point2uint(pointer);
   lu_byte tag;
@@ -7157,10 +7177,8 @@ int luaH_readsharedpointer (lua_State *L, Table *t, void *pointer,
     setnilvalue(res);
     return 1;
   }
-  if (part == NULL && L->strcache != NULL)
-    hint = &L->strcache->pointer;
   if (!readidentityhash(G(L), t, nodes, pointer, LUA_VLIGHTUSERDATA, hash,
-                        res, &tag, sequence, part, revision, 0, hint, NULL, NULL, UINT_MAX))
+                        res, &tag, sequence, part, revision, 0, NULL, NULL, UINT_MAX))
     return 0;
   if (tagisempty(tag)) setnilvalue(res);
   return 1;
@@ -7396,7 +7414,7 @@ luaAT_entry(, int, luaH_trygetshortslot,
   }
   if (!availableread(L, t, layout) ||
       !readidentityhash(G(L), t, nodes, obj2gco(key), ctb(LUA_VSHRSTR),
-                       key->hash, res, tag, layout, NULL, 0, 1, NULL, NULL, hint, UINT_MAX))
+                       key->hash, res, tag, layout, NULL, 0, 1, NULL, hint, UINT_MAX))
     return 0;
   *tag = finishsharedread(L, t, res, *tag, layout);
   return 1;

@@ -668,7 +668,7 @@ void luaE_returnhostcache (lua_State *L) {
   LuaStringCache *cache = L->strcache;
   lua_assert(L->host_cache && g->host_strings == NULL);
   if (cache != NULL) {
-    cache->native_string_epoch = cache->pointer.epoch = 0;
+    cache->native_string_epoch = 0;
     cache->chunks[0].epoch = cache->chunks[1].epoch = 0;
     L->strcache = NULL;
     g->host_strings = cache;

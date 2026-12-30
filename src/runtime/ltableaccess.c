@@ -405,6 +405,7 @@ void luaH_elementstore (lua_State *L, Table *table, Value *payload, lu_byte *tag
     return;
   }
   lua_assert(tagisempty(oldtag) || oldtag == value->tt_ ||
+    (__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
     (__atomic_load_n(&luaH_writer(G(L), payload)->sequence, __ATOMIC_RELAXED) & 1));
   tracewrite(L, payload, oldtag, value);
   luaO_storevalue(payload, value->value_);
@@ -426,8 +427,9 @@ void luaH_recordstore (lua_State *L, Table *table, Value *payload,
     uintptr_t mask = luaH_recordtagbits(index, LUA_RECORD_TAG_MASK);
     uintptr_t tags = __atomic_load_n(word, __ATOMIC_RELAXED);
     uintptr_t next;
-    lua_assert(__atomic_load_n(&luaH_writer(G(L), payload)->sequence,
-                               __ATOMIC_RELAXED) & 1);
+    lua_assert((__atomic_load_n(&table->sequence, __ATOMIC_RELAXED) & 1) ||
+      (__atomic_load_n(&luaH_writer(G(L), payload)->sequence,
+                       __ATOMIC_RELAXED) & 1));
     do { next = (tags & ~mask) | luaH_recordtagbits(index, newtag); }
     while (!__atomic_compare_exchange_n(word, &tags, next, 0,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED));

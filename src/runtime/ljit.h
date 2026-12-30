@@ -12,7 +12,7 @@ enum LuaLoopAccess {
 };
 
 typedef struct LuaLoopBindings {
-  LuaPointerRead method, capture;
+  LuaLoopBinding method, capture;
 } LuaLoopBindings;
 
 typedef struct LuaLoopFrame {

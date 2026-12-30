@@ -2369,7 +2369,7 @@ FIELD_SEQUENCE int luaD_loopstorage (LuaLoopFrame *frame) {
 ** the ticket still protects the nodes. Only the VM-owned writer survives. */
 FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
                                      TString *key, TValue *dst, int method) {
-  LuaPointerRead *cache;
+  LuaLoopBinding *cache;
   unsigned *hint = method ? &frame->index_hint : &frame->capture_hint;
   global_State *g = G(frame->thread);
   uint64_t layout;
@@ -2390,7 +2390,7 @@ FIELD_SEQUENCE int luaD_loopbinding (LuaLoopFrame *frame, Table *table,
       TValue value;
       if (!(before & 1) && lightindexslot(node, key, &value, method) &&
           luaH_samerow(row, before) && luaH_samelayout(table, layout)) {
-        *cache = (LuaPointerRead){.table = cast(uintptr_t, table),
+        *cache = (LuaLoopBinding){.table = cast(uintptr_t, table),
           .key = cast(uintptr_t, key), .writer = row, .epoch = g->strcache_epoch,
           .layout = layout, .revision = before, .value = value};
         frame->access = LUA_LOOP_GUARDED;
