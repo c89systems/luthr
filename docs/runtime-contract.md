@@ -110,6 +110,12 @@ reference processing, and reclamation. Native roots, parked tasks, callback
 frames, finalizers, and allocator failures participate in the same lifetime
 protocol. [Runtime architecture](parallel-state-design.md)
 
+After a major trace, automatic collection can switch to young collections
+when recent allocations are mostly short-lived. The collector keeps the
+default allocation allowance and reports incremental as the default Lua
+mode. Explicit mode switches select the requested policy. A manual step
+can drive an incremental cycle while leaving automatic selection available.
+
 ## Native calls and task lifecycle
 
 An eligible blocking C binding keeps its activation and arguments on its

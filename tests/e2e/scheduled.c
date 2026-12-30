@@ -303,8 +303,7 @@ int main(int argc, char **argv) {
       !number(argv[8], 1, 1000, &samples) ||
       !number(argv[9], 0, 1000, &warmups) ||
       !number(argv[10], 0, 1000000, &delay_us) ||
-      (strcmp(argv[3], "incremental") != 0 &&
-       strcmp(argv[3], "generational") != 0)) {
+      !valid_collector(argv[3])) {
     fprintf(stderr,
             "usage: %s script workload collector slots native_limit "
             "tasks iterations samples warmups delay_us "

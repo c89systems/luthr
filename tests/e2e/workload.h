@@ -109,13 +109,20 @@ static void print_affinity(const struct luthr_capacity *cpus) {
   printf("]");
 }
 
+static int valid_collector(const char *collector) {
+  return strcmp(collector, "automatic") == 0 ||
+         strcmp(collector, "incremental") == 0 ||
+         strcmp(collector, "generational") == 0;
+}
+
 /* Leave run, reset, validate and the positive checksum rooted on the host
  * stack. The caller owns the state and closes it on setup failure. */
 static lua_Integer load_workload(lua_State *L, const char *script,
                                  const char *workload, const char *collector,
                                  unsigned iterations, unsigned tasks) {
   lua_Integer expected;
-  lua_gc(L, strcmp(collector, "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
+  if (strcmp(collector, "automatic") != 0)
+    lua_gc(L, strcmp(collector, "generational") == 0 ? LUA_GCGEN : LUA_GCINC);
   if (luaL_loadfile(L, script) != LUA_OK) {
     fprintf(stderr, "benchmark source: %s\n", error_text(L));
     return 0;

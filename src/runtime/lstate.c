@@ -1122,6 +1122,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->operation_error = NULL;
   g->gcstate = GCSpause;
   g->gckind = KGC_INC;
+  g->gc_policy = 0;
   g->gcstopem = 0;
   g->gcemergency = 0;
   g->finobj = g->fixedgc = NULL;
@@ -1142,6 +1143,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->GCstep = 0;
   g->GCretired = 0;
   g->GCmajorlive = sizeof(global_State);
+  g->GCmajorminor = 0;
   g->GCcyclelive = sizeof(global_State);
   g->gcstep_pending = 0;
   g->trace_epoch = g->trace_busy = g->trace_advance = 0;

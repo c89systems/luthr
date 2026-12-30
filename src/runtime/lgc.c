@@ -91,10 +91,9 @@ static lu_mem tracework (lua_State *L, uint64_t epoch, lu_mem budget,
 static lu_mem sweepwork (lua_State *L, lu_mem budget, int complete);
 static void waitcollection (lua_State *L);
 static void entersweep (lua_State *L);
-static void setidledebt (global_State *g);
 static void finishyoung (lua_State *L, global_State *g, l_mem marked);
 static void atomic2gen (lua_State *L, global_State *g);
-static int checkmajorminor (lua_State *L, global_State *g);
+static int checkmajorminor (lua_State *L, global_State *g, unsigned finish);
 
 
 
@@ -1311,7 +1310,7 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
     g->GCmarked = 0;
     stamps = (stamps & ~MAJORBITS) |
       (major == MAJORBITS ? bitmask(MAJOR0BIT) : major + bitmask(MAJOR0BIT));
-    if (finish == TRACE_GENERATIONAL || luaC_kind(g) == KGC_GENMAJOR)
+    if (finish == TRACE_GENERATIONAL || luaC_policy(g) == LUA_GCGEN)
       stamps |= G_OLD;
   }
   __atomic_fetch_add(&g->trace_epoch, 1, __ATOMIC_RELEASE);
@@ -2922,50 +2921,17 @@ void luaC_registerfinalizer (lua_State *L, GCObject *o) {
 ** Trace and generational-mode heuristics use 'GCmarked' and 'GCmajorminor'.
 ** Allocation pacing instead uses logical live storage and the pacer's targets.
 ** The tracing counters play several roles, depending on the collector mode:
-** * KGC_INC:
-**     GCmarked: number of marked bytes during a cycle.
-**     GCmajorminor: not used.
-** * KGC_GENMINOR
-**     GCmarked: number of bytes that became old since last major collection.
-**     GCmajorminor: number of bytes marked in last major collection.
-** * KGC_GENMAJOR
-**     GCmarked: number of bytes that became old since last major collection.
-**     GCmajorminor: number of bytes marked in last major collection.
+** A full trace counts marked bytes. A young collection counts bytes that
+** became old since the last full trace. GCmajorminor retains the comparison
+** base across the change of cohort.
 */
 
-
-/*
-** Pacing counts every live allocation, including non-GC runtime records and
-** allocations made black during tracing. Pending destruction is not live.
-** The cycle's fixed goal survives later physical reclamation: refreshing debt
-** must not grant a fresh growth allowance for intervening allocations.
-*/
-static void setidledebt (global_State *g) {
-  luaP_idle(g);
-}
 
 static void finishincremental (lua_State *L, global_State *g) {
-  /* Allocations made after marking already consume the next cycle's
-  ** allowance. Only the swept cohort sets its live base. */
   luaC_setstate(g, GCSpause);
-  __atomic_store_n(&g->pacer.goal, applygcparam(g, PAUSE, g->GCcyclelive),
-                   __ATOMIC_RELAXED);
-  setidledebt(g);
+  luaP_finish(g);
   L->reclaim_pages = 1;
   __atomic_fetch_add(&g->major_completed, 1, __ATOMIC_RELEASE);
-}
-
-
-/*
-** Finish a young-generation collection.
-*/
-static void finishgencycle (global_State *g) {
-  l_mem live = g->GCcyclelive;
-  l_mem growth = applygcparam(g, MINORMUL, g->GCmajorlive);
-  lua_assert(live >= 0);
-  __atomic_store_n(&g->pacer.goal,
-    growth > MAX_LMEM - live ? MAX_LMEM : live + growth, __ATOMIC_RELAXED);
-  luaC_setstate(g, GCSpropagate);  /* skip restart */
 }
 
 
@@ -2973,9 +2939,9 @@ static void finishgencycle (global_State *g) {
 ** Shift from minor to major collections. The next major rotates its stamp;
 ** no sweep is required to reset the old generation's marking state.
 */
-static void minor2inc (global_State *g, lu_byte kind) {
+static void minor2inc (global_State *g) {
   g->GCmajorminor = g->GCmarked;  /* number of live bytes */
-  luaC_setkind(g, kind);
+  luaC_setkind(g, KGC_INC);
   g->old1 = g->survival = NULL;
   g->finobjold1 = g->finobjsur = NULL;
   luaC_setstate(g, GCSpause);  /* the next major rotates its stamp in constant time */
@@ -3548,7 +3514,7 @@ void luaC_endsweep (lua_State *L) {
   if (plan->kind == SWEEP_YOUNG) {
     g->GCmarked = plan->base_marked + plan->addedold;
     if (checkminormajor(g)) {
-      minor2inc(g, KGC_GENMAJOR);
+      minor2inc(g);
       g->GCmarked = 0;
       return;
     }
@@ -3559,8 +3525,8 @@ void luaC_endsweep (lua_State *L) {
     g->GCmarked = 0;
   }
   L->reclaim_pages = 1;
-  finishgencycle(g);
-  setidledebt(g);
+  luaC_setstate(g, GCSpropagate);  /* skip restart */
+  luaP_finish(g);
   if (plan->kind == SWEEP_OLD)
     __atomic_fetch_add(&g->major_completed, 1, __ATOMIC_RELEASE);
 }
@@ -3606,16 +3572,13 @@ static void entergen (lua_State *L, global_State *g) {
 
 
 /*
-** Change collector mode to 'newmode'.
+** Change an idle collector to 'newmode'.
 */
-void luaC_changemode (lua_State *L, int newmode) {
+static void changemode (lua_State *L, int newmode) {
   global_State *g = G(L);
-  waitcollection(L);
-  if (luaC_kind(g) == KGC_GENMAJOR)  /* doing major collections? */
-    luaC_setkind(g, KGC_INC);  /* already incremental but in name */
   if (newmode != luaC_kind(g)) {  /* does it need to change? */
     if (newmode == KGC_INC)  /* entering incremental mode? */
-      minor2inc(g, KGC_INC);  /* entering incremental mode */
+      minor2inc(g);
     else {
       lua_assert(newmode == KGC_GENMINOR);
       entergen(L, g);
@@ -3624,12 +3587,26 @@ void luaC_changemode (lua_State *L, int newmode) {
   luaC_waitsweep(L);
 }
 
+int luaC_selectmode (lua_State *L, int mode) {
+  global_State *g = G(L);
+  int previous;
+  waitcollection(L);
+  previous = luaC_policy(g);
+  /* An explicit transition to generational mode enters through the
+  ** full mark required by the Lua API, even after an automatic minor. */
+  if (previous == 0 && mode == LUA_GCGEN && luaC_kind(g) == KGC_GENMINOR)
+    minor2inc(g);
+  __atomic_store_n(&g->gc_policy, cast_byte(mode), __ATOMIC_RELAXED);
+  changemode(L, mode == LUA_GCGEN ? KGC_GENMINOR : KGC_INC);
+  return previous == 0 ? LUA_GCINC : previous;
+}
+
 
 /*
 ** Does a full collection in generational mode.
 */
 static void fullgen (lua_State *L, global_State *g) {
-  minor2inc(g, KGC_INC);
+  minor2inc(g);
   entergen(L, g);
 }
 
@@ -3641,8 +3618,9 @@ static void fullgen (lua_State *L, global_State *g) {
 ** is greater than 'majorminor'% of the number of bytes added
 ** since the last collection ('addedbytes').
 */
-static int checkmajorminor (lua_State *L, global_State *g) {
-  if (luaC_kind(g) == KGC_GENMAJOR) {  /* generational mode? */
+static int checkmajorminor (lua_State *L, global_State *g, unsigned finish) {
+  if (luaC_policy(g) == LUA_GCGEN ||
+      (finish == TRACE_ADAPTIVE && gcrunning(g) && !g->gcemergency)) {
     l_mem numbytes = gettotalbytes(g);
     l_mem addedbytes = numbytes - g->GCmajorminor;
     l_mem limit = applygcparam(g, MAJORMINOR, addedbytes);
@@ -3725,8 +3703,7 @@ void luaC_freeallobjects (lua_State *L) {
     atomic(L);
     g->gcemergency = emergency;
   }
-  luaC_changemode(L, KGC_INC);
-  luaC_waitsweep(L);
+  luaC_selectmode(L, LUA_GCINC);
   separateallfinalizers(g);  /* teardown finalizes every remaining object */
   lua_assert(g->finobj == NULL);
   luaC_runfinalizers(L);
@@ -3803,7 +3780,7 @@ void luaC_finishtrace (lua_State *L) {
     atomic2gen(L, g);
     L->reclaim_pages = 1;
   }
-  else if (!checkmajorminor(L, g))
+  else if (!checkmajorminor(L, g, finish))
     entersweep(L);
 }
 
@@ -4031,14 +4008,19 @@ static int sweepstep (lua_State *L, global_State *g, int fast) {
 #define stepinterrupted -4  /* an emergency completed suspended collection */
 
 
-static l_mem singlestep (lua_State *L, int fast, l_mem budget) {
+static unsigned majorfinish (global_State *g, int user) {
+  return !user && luaC_policy(g) == 0 && luaC_defaultsteps(g)
+       ? TRACE_ADAPTIVE : TRACE_MAJOR;
+}
+
+static l_mem singlestep (lua_State *L, int fast, l_mem budget, int user) {
   global_State *g = G(L);
   l_mem stepresult;
   lua_assert(!g->gcstopem);  /* collector is not reentrant */
   g->gcstopem = 1;  /* no emergency collections while collecting */
   switch (luaC_state(g)) {
     case GCSpause: {
-      restartcollection(L, g, TRACE_MAJOR);
+      restartcollection(L, g, majorfinish(g, user));
       luaC_setstate(g, GCSpropagate);
       stepresult = luaC_tracing(L) ? 0 : 1;
       break;
@@ -4100,7 +4082,7 @@ void luaC_runtilstate (lua_State *L, int state, int fast) {
   global_State *g = G(L);
   lua_assert(luaC_kind(g) != KGC_GENMINOR);
   while (state != luaC_state(g) && luaC_kind(g) != KGC_GENMINOR) {
-    l_mem result = singlestep(L, fast, 0);
+    l_mem result = singlestep(L, fast, 0, 1);
     if (result == stepinterrupted || result == step2minor) return;
   }
 }
@@ -4136,7 +4118,8 @@ static lu_mem tracebudget (l_mem work) {
     ? cast(lu_mem, MAX_LMEM) : cast(lu_mem, work * cast_int(sizeof(void *)));
 }
 
-static void incstep (lua_State *L, global_State *g, l_mem debt, int concurrent) {
+static void incstep (lua_State *L, global_State *g, l_mem debt, int concurrent,
+                     int user) {
   l_mem stepsize = applygcparam(g, STEPSIZE, 100);
   l_mem work2do = incstepwork(g, stepsize, debt);
   l_mem stres;
@@ -4158,7 +4141,7 @@ static void incstep (lua_State *L, global_State *g, l_mem debt, int concurrent) 
       if (luaC_traceepoch(g) != epoch || luaC_kind(g) == KGC_GENMINOR) return;
       break;
     }
-    stres = singlestep(L, fast, fast ? 0 : work2do);
+    stres = singlestep(L, fast, fast ? 0 : work2do, user);
     if (stres == stepinterrupted) return;
     if (stres == step2minor)  /* returned to minor collections? */
       return;  /* nothing else to be done here */
@@ -4234,7 +4217,7 @@ static int markstep (lua_State *L, l_mem debt, int concurrent, int user,
     host = cast(lu_mem, g->GCcyclelive);
     driver->host_mark = 1;
   }
-  starttrace(L, young ? TRACE_YOUNG : TRACE_MAJOR, user && !young);
+  starttrace(L, young ? TRACE_YOUNG : majorfinish(g, user), user && !young);
   if (arming && !user) finishrequest(g);
   epoch = luaC_traceepoch(g);
   if (arming) {
@@ -4258,7 +4241,6 @@ static int markstep (lua_State *L, l_mem debt, int concurrent, int user,
   if (luaC_tracing(L)) return 0;
   if (!young) return luaC_state(g) == GCSpause || luaC_kind(g) == KGC_GENMINOR;
   if (luaC_sweeping(L)) return 0;
-  if (!concurrent) setidledebt(g);
   return 1;
 }
 
@@ -4276,13 +4258,13 @@ static void runstep (lua_State *L, l_mem debt, int concurrent, int user) {
     ** callbacks and singlestep rechecks the epoch after reacquiring it. */
     lua_assert(concurrent && !user && luaW_ownsheap(L));
     finishrequest(g);
-    incstep(L, g, debt, concurrent);
+    incstep(L, g, debt, concurrent, user);
     luaW_heapleave(L);
   }
   else if (L->world_depth == 0 || luaC_kind(g) == KGC_GENMINOR)
     reclaim = markstep(L, debt, concurrent, user, &frame);
   else {
-    incstep(L, g, debt, concurrent);
+    incstep(L, g, debt, concurrent, user);
     reclaim = !luaC_tracing(L) &&
               (luaC_state(g) == GCSpause || luaC_kind(g) == KGC_GENMINOR);
   }
@@ -4527,6 +4509,16 @@ int luaC_userstep (lua_State *L, l_mem bytes) {
     luaP_spend(g, bytes);
     if (!luaC_needstep(L)) return 0;
   }
+  /* A manual step of the default incremental policy can drive a full
+  ** cycle. Leave automatic selection available for future allocations. */
+  if (luaC_policy(g) == 0 && luaC_kind(g) != KGC_INC) {
+    luaW_stop(L);
+    if (luaC_policy(g) == 0) {
+      waitcollection(L);
+      changemode(L, KGC_INC);
+    }
+    luaW_start(L);
+  }
   luaC_entergc(L, &frame);
   if (luaC_kind(g) == KGC_GENMINOR && L->object_scopes == NULL &&
       !luaW_ownsheap(L)) {
@@ -4567,7 +4559,7 @@ static void fullinc (lua_State *L, global_State *g) {
   /* finish any pending sweep phase to start a new cycle */
   luaC_runtilstate(L, GCSpause, 1);
   if (g->trace_interrupt != interrupted || luaC_kind(g) == KGC_GENMINOR) return;
-  singlestep(L, 1, 0);  /* begin exactly one fresh cycle */
+  singlestep(L, 1, 0, 1);  /* begin exactly one fresh cycle */
   luaC_runtilstate(L, GCSpause, 1);  /* finish collection */
 }
 
@@ -4596,7 +4588,7 @@ static uint64_t startfullcycle (lua_State *L) {
   luaW_heapleave(L);
   if (g->allocator.function != luaAL_builtin) luaM_drainsparepages(L);
   if (luaC_kind(g) == KGC_GENMINOR) {
-    minor2inc(g, KGC_INC);
+    minor2inc(g);
     finish = TRACE_GENERATIONAL;
   }
   starttrace(L, finish, 0);
@@ -4656,7 +4648,6 @@ static void fullconcurrent (lua_State *L) {
 void luaC_fullgc (lua_State *L, int isemergency) {
   global_State *g = G(L);
   LuaGCFrame frame;
-  int kind;
   uint64_t interrupted;
   if (!isemergency && L->world_depth == 0 && !luaW_ownsheap(L) &&
       L->object_scopes == NULL && !L->reclaiming) {
@@ -4683,11 +4674,8 @@ void luaC_fullgc (lua_State *L, int isemergency) {
     luaC_snapshot(L, L);
   }
   waitcollection(L);
-  kind = luaC_kind(g);
-  switch (kind) {
-    case KGC_GENMINOR: fullgen(L, g); break;
-    case KGC_INC: case KGC_GENMAJOR: fullinc(L, g); break;
-  }
+  if (luaC_kind(g) == KGC_GENMINOR) fullgen(L, g);
+  else fullinc(L, g);
   luaC_waitsweep(L);
   L->reclaim_pages = 1;
   /* An allocation retry may still borrow its caller's stack/object storage.

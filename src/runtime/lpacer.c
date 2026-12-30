@@ -62,10 +62,16 @@ static l_mem recyclewindow (global_State *g, l_mem batch) {
   return freed > room / 2 ? room : 2 * freed;
 }
 
-static int atleastdefaultinterval (global_State *g) {
-  int minor = luaC_kind(g) == KGC_GENMINOR;
-  lu_byte setting = g->gcparams[minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE];
-  return setting >= luaO_codeparam(minor ? LUAI_GENMINORMUL : LUAI_GCPAUSE);
+static int intervalparam (global_State *g) {
+  /* The selected Lua policy controls the allowance. Automatic nursery
+  ** selection narrows the traced cohort while keeping the pause budget. */
+  return luaC_kind(g) == KGC_GENMINOR && luaC_policy(g) == LUA_GCGEN
+       ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
+}
+
+static int atleastdefaultinterval (global_State *g, int param) {
+  return g->gcparams[param] >= luaO_codeparam(param == LUA_GCPMINORMUL
+                                            ? LUAI_GENMINORMUL : LUAI_GCPAUSE);
 }
 
 static l_mem parallelwindow (unsigned slots) {
@@ -76,6 +82,7 @@ static l_mem parallelwindow (unsigned slots) {
 
 void luaP_idle (global_State *g) {
   LuaGCPacer *p = &g->pacer;
+  int param = intervalparam(g);
   l_mem bytes = getgcbytes(g);
   l_mem window = 0, slack = 0;
   if (p->parallelism > 1) {
@@ -90,15 +97,14 @@ void luaP_idle (global_State *g) {
   ** scheduler. Scale the minimum with the VM's page budget and respect
   ** shorter explicit intervals. */
   else if (p->parallelism == 1) {
-    if (atleastdefaultinterval(g)) {
+    if (atleastdefaultinterval(g, param)) {
       size_t batch = g->allocation_page_target;
       if (batch > LUA_GC_ASSIST_BYTES) batch = LUA_GC_ASSIST_BYTES;
       window = recyclewindow(g, cast(l_mem, batch));
       if (window > 2 * cast(l_mem, batch)) slack = 2 * cast(l_mem, batch);
     }
   }
-  if (window != 0 && g->gcparams[luaC_kind(g) == KGC_GENMINOR
-                                ? LUA_GCPMINORMUL : LUA_GCPPAUSE] != 0) {
+  if (window != 0 && g->gcparams[param] != 0) {
     l_mem minimum = add(g->GCcyclelive, window);
     if (p->goal < minimum)
       __atomic_store_n(&p->goal, minimum, __ATOMIC_RELAXED);
@@ -122,6 +128,19 @@ void luaP_idle (global_State *g) {
   __atomic_store_n(&g->GCstep, trigger > bytes ? trigger : bytes,
                    __ATOMIC_RELAXED);
   p->parallelism = 0;  /* the next completed cycle observes its own demand */
+}
+
+void luaP_finish (global_State *g) {
+  int param = intervalparam(g);
+  l_mem live = g->GCcyclelive;
+  l_mem goal = param == LUA_GCPMINORMUL
+             ? add(live, applygcparam(g, MINORMUL, g->GCmajorlive))
+             : applygcparam(g, PAUSE, live);
+  /* Only the swept cohort determines the next allowance. Allocations
+  ** made after marking already consume it. */
+  lua_assert(live >= 0);
+  __atomic_store_n(&g->pacer.goal, goal, __ATOMIC_RELAXED);
+  luaP_idle(g);
 }
 
 void luaP_init (global_State *g) {
@@ -159,7 +178,7 @@ void luaP_begin (global_State *g) {
 void luaP_minorsweep (global_State *g) {
   LuaGCPacer *p = &g->pacer;
   if (p->parallelism != 1 || p->sweep_slack != 0 ||
-      g->gcparams[LUA_GCPMINORMUL] < luaO_codeparam(LUAI_GENMINORMUL) ||
+      !atleastdefaultinterval(g, intervalparam(g)) ||
       luaM_sparelimit(g) <= 2 * LUA_GC_ASSIST_BYTES)
     return;
   p->sweep_mode = LUA_PACE_GROSS;
@@ -197,7 +216,7 @@ void luaP_spend (global_State *g, l_mem bytes) {
 ** Never refund published work or extend the shared heap trigger. */
 static l_mem nurserycredit (global_State *g, unsigned slots) {
   l_mem live, goal, window;
-  if (slots < 2 || !atleastdefaultinterval(g)) return 0;
+  if (slots < 2 || !atleastdefaultinterval(g, intervalparam(g))) return 0;
   live = __atomic_load_n(&g->GCcyclelive, __ATOMIC_RELAXED);
   goal = __atomic_load_n(&g->pacer.goal, __ATOMIC_RELAXED);
   window = parallelwindow(slots);

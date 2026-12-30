@@ -57,7 +57,7 @@ enum {
   TRACE_INIT, TRACE_PENDING, TRACE_MARK, TRACE_EPHEMERONS, TRACE_VALUES, TRACE_FINALIZERS,
   TRACE_CLEAR, TRACE_VERIFY
 };
-enum { TRACE_MAJOR = 1, TRACE_YOUNG, TRACE_GENERATIONAL };
+enum { TRACE_MAJOR = 1, TRACE_YOUNG, TRACE_GENERATIONAL, TRACE_ADAPTIVE };
 #define luaC_tracephase(g) \
   __atomic_load_n(&(g)->trace_plan.phase, __ATOMIC_ACQUIRE)
 #define luaC_traceepoch(g) __atomic_load_n(&(g)->trace_epoch, __ATOMIC_ACQUIRE)
@@ -183,6 +183,7 @@ LUAI_FUNC void luaC_leavegc (lua_State *L, LuaGCFrame *frame);
 
 #define luaC_state(g) __atomic_load_n(&(g)->gcstate, __ATOMIC_RELAXED)
 #define luaC_kind(g) __atomic_load_n(&(g)->gckind, __ATOMIC_RELAXED)
+#define luaC_policy(g) __atomic_load_n(&(g)->gc_policy, __ATOMIC_RELAXED)
 #define luaC_setstate(g,s) __atomic_store_n(&(g)->gcstate, (s), __ATOMIC_RELAXED)
 #define luaC_setkind(g,k) __atomic_store_n(&(g)->gckind, (k), __ATOMIC_RELAXED)
 #define issweepphase(g)  (luaC_state(g) == GCSswpallgc)
@@ -885,7 +886,7 @@ LUAI_FUNC void luaC_publish (lua_State *L);
 LUAI_FUNC void luaC_checkfinalizer (lua_State *L, GCObject *o, Table *mt);
 /* The caller has published the receiver's graph and checked eligibility. */
 LUAI_FUNC void luaC_registerfinalizer (lua_State *L, GCObject *o);
-LUAI_FUNC void luaC_changemode (lua_State *L, int newmode);
+LUAI_FUNC int luaC_selectmode (lua_State *L, int mode);
 
 
 #endif

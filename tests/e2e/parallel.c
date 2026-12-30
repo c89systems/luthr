@@ -166,8 +166,7 @@ int main(int argc, char **argv) {
       !number(argv[6], 1, 1000000, &iterations) ||
       !number(argv[7], 1, 1000, &samples) ||
       !number(argv[8], 0, 1000, &warmups) || pool.count < pool.width ||
-      (strcmp(argv[3], "incremental") != 0 &&
-       strcmp(argv[3], "generational") != 0)) {
+      !valid_collector(argv[3])) {
     fprintf(stderr,
             "usage: %s script workload collector workers tasks iterations "
             "samples warmups\n",

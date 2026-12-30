@@ -106,7 +106,7 @@ foreach(workload IN ITEMS integers independent_tables allocation_only allocation
     set(iterations 1)
   endif()
   unset(reference_checksum)
-  foreach(collector IN ITEMS incremental generational)
+  foreach(collector IN ITEMS automatic incremental generational)
     foreach(automatic_gc IN ITEMS running stopped)
       set(extra)
       if(automatic_gc STREQUAL "stopped")

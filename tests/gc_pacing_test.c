@@ -1592,9 +1592,58 @@ static void leaf_publication(int generational) {
   lua_close(L);
 }
 
+static void allocate_until_nursery(lua_State *L) {
+  for (unsigned i = 0; i < 4096 && luaC_kind(G(L)) != KGC_GENMINOR; i++) {
+    lua_newuserdatauv(L, 1024, 0);
+    lua_pop(L, 1);
+  }
+  require(luaC_kind(G(L)) == KGC_GENMINOR);
+  require(lua_getfield(L, 1, "token") == LUA_TNUMBER);
+  require(lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+}
+
+static void automatic_policy(void) {
+  lua_State *L = luaL_newstate();
+  int step = 0;
+  require(L != NULL);
+  lua_newtable(L);
+  lua_pushinteger(L, 42);
+  lua_setfield(L, 1, "token");
+  lua_gc(L, LUA_GCSTOP);
+  for (unsigned i = 0; i < 256; i++) {
+    lua_newuserdatauv(L, 1024, 0);
+    lua_pop(L, 1);
+  }
+  lua_gc(L, LUA_GCRESTART);
+  allocate_until_nursery(L);
+
+  require(lua_gc(L, LUA_GCPARAM, LUA_GCPPAUSE, 200) > 0);
+  require(lua_gc(L, LUA_GCPARAM, LUA_GCPPAUSE, -1) == 200);
+  for (unsigned i = 0; i < 4096 && step == 0; i++)
+    step = lua_gc(L, LUA_GCSTEP, (size_t)0);
+  require(step == 1);
+  require(luaC_kind(G(L)) == KGC_INC);
+  allocate_until_nursery(L);
+  require(lua_gc(L, LUA_GCCOLLECT) == 0);
+  require(lua_gc(L, LUA_GCGEN) == LUA_GCINC);
+  require(lua_gc(L, LUA_GCINC) == LUA_GCGEN);
+  for (unsigned i = 0; i < 512; i++) {
+    lua_newuserdatauv(L, 1024, 0);
+    lua_pop(L, 1);
+  }
+  require(luaC_kind(G(L)) == KGC_INC);
+  require(lua_gc(L, LUA_GCINC) == LUA_GCINC);
+  lua_close(L);
+}
+
 int main(int argc, char **argv) {
   l_mem basic, overdue;
   require(argc == 2);
+  if (strcmp(argv[1], "automatic_policy") == 0) {
+    automatic_policy();
+    return 0;
+  }
   if (strcmp(argv[1], "initial_mark") == 0) {
     lu_mem quota = LUA_GC_ASSIST_BYTES;
     for (unsigned slots = 0; slots <= 2; ++slots) {

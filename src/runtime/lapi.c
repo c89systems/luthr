@@ -2385,14 +2385,9 @@ LUA_API int lua_gc (lua_State *L, int what, ...) {
       res = gcrunning(g);
       break;
     }
-    case LUA_GCGEN: {
-      res = (luaC_kind(g) == KGC_INC) ? LUA_GCINC : LUA_GCGEN;
-      luaC_changemode(L, KGC_GENMINOR);
-      break;
-    }
+    case LUA_GCGEN:
     case LUA_GCINC: {
-      res = (luaC_kind(g) == KGC_INC) ? LUA_GCINC : LUA_GCGEN;
-      luaC_changemode(L, KGC_INC);
+      res = luaC_selectmode(L, what);
       break;
     }
     case LUA_GCPARAM: {

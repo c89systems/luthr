@@ -226,9 +226,8 @@ l_sinline size_t luaE_cachesize (const LuaStringCache *cache) {
 
 
 /* kinds of Garbage Collection */
-#define KGC_INC		0	/* incremental gc */
-#define KGC_GENMINOR	1	/* generational gc in minor (regular) mode */
-#define KGC_GENMAJOR	2	/* generational in major mode */
+#define KGC_INC		0	/* incremental collection of the full heap */
+#define KGC_GENMINOR	1	/* young-generation collection */
 
 
 typedef struct LuaStringIndex LuaStringIndex;
@@ -772,6 +771,7 @@ typedef struct global_State {
   lu_byte gcparams[LUA_GCPN];
   lu_byte gcstate;  /* state of garbage collector */
   lu_byte gckind;  /* kind of GC running */
+  lu_byte gc_policy;  /* zero for automatic, otherwise the requested Lua mode */
   lu_byte gcstopem;  /* stops emergency collections */
   lu_byte gcstp;  /* control whether GC is running */
   lu_byte gcemergency;  /* true if this is an emergency collection */

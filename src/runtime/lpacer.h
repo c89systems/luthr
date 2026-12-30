@@ -28,6 +28,7 @@ typedef struct LuaGCPacer {
 
 LUAI_FUNC void luaP_init (struct global_State *g);
 LUAI_FUNC void luaP_idle (struct global_State *g);
+LUAI_FUNC void luaP_finish (struct global_State *g);
 LUAI_FUNC void luaP_begin (struct global_State *g);
 LUAI_FUNC void luaP_minorsweep (struct global_State *g);
 /* Completed batches publish credit before releasing their participation. */

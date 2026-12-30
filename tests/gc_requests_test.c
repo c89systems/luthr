@@ -629,7 +629,8 @@ static void major_after_minor(lua_State *L) {
     require(++steps < 8);
   } while (luaC_kind(g) == KGC_GENMINOR);
   lua_lock(L);
-  require(luaC_kind(g) == KGC_GENMAJOR && luaC_state(g) == GCSpause &&
+  require(luaC_kind(g) == KGC_INC && luaC_policy(g) == LUA_GCGEN &&
+          luaC_state(g) == GCSpause &&
           (luaC_markstate(g) & LUA_MARK_YOUNG));
   root = gcvalue(s2v(L->top.p - 2));
   require(isold(root) && !isgray(root));
@@ -956,7 +957,7 @@ static void empty_minor(lua_State *L) {
   require(luaC_traceepoch(G(L)) == epoch);
   lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 1);
   require(lua_gc(L, LUA_GCSTEP, (size_t)0) == 0);
-  require(luaC_kind(G(L)) == KGC_GENMAJOR);
+  require(luaC_kind(G(L)) == KGC_INC && luaC_policy(G(L)) == LUA_GCGEN);
 }
 
 static void minor_sweep_birth(lua_State *L) {
