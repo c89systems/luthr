@@ -408,23 +408,45 @@ l_sinline void publishoffer (lua_State *L, NativeStackContext *context,
     luaSC_releaseslot(task);
 }
 
-static int offerstack (lua_State *L, NativeStackContext *context,
-                       LuaExecution *execution) {
+static LuaScheduledTask *offerstack (lua_State *L, LuaExecution *execution) {
   LuaScheduledTask *task;
   if (execution == NULL || execution->scheduler == NULL ||
       execution->managed_depth != 1 || execution->allocation_cache == NULL ||
       execution->native_depth == 0 ||
       (execution->trusted != NULL &&
        execution->native_depth <= execution->trusted->native_depth))
-    return 0;
+    return NULL;
   task = execution->context;
   /* The final unlock retires the provider's lease. Never leave a slot
   ** pointing into the registration once that activation is gone. */
   if (task->root.thread != L || task->slot->stack_offer == 0 ||
       (task->external && !L->callback_active))
-    return 0;
-  publishoffer(L, context, execution, task, task->slot->stack_offer);
-  return 1;
+    return NULL;
+  return task;
+}
+
+l_sinline void publishstackdebt (lua_State *L, int native, int values) {
+  if (L->allocation_debt.pending != 0 || L->reclaim_credit != 0 ||
+      (!values && L->stack_peer != NULL) ||
+      (!native && __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0)) {
+    if (native) luaM_withdrawdebt(L);
+    else luaM_publishdebt(L);
+  }
+}
+
+l_sinline void retirestack (lua_State *L, NativeStackContext *context,
+                            LuaScheduledTask *task) {
+  LuaExecution *execution = context->execution;
+  if (L->object_scopes == NULL && luaC_barriernotice(G(L)))
+    luaC_notifybarriers(G(L));
+  lua_assert(L->admission == &L->participation);
+  if (task != NULL) {
+    publishoffer(L, context, execution, task, task->slot->stack_offer);
+    return;
+  }
+  /* The collector may reclaim this state after the final leave. */
+  release(L, context, LUA_GATE_MANAGED);
+  if (execution != NULL) luaQ_leavemanaged(execution);
 }
 
 static void unlockstate (lua_State *L, NativeStackContext *context, int values,
@@ -441,20 +463,8 @@ static void unlockstate (lua_State *L, NativeStackContext *context, int values,
     if (!L->reclaiming && (luaC_retired(L) != NULL || L->reclaim_pages))
       luaC_reclaim(L);
   }
-  if (L->allocation_debt.pending != 0 || L->reclaim_credit != 0 ||
-      (!values && L->stack_peer != NULL) ||
-      (!native && __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0)) {
-    if (native) luaM_withdrawdebt(L);
-    else luaM_publishdebt(L);
-  }
-  if (L->object_scopes == NULL && luaC_barriernotice(G(L)))
-    luaC_notifybarriers(G(L));
-  lua_assert(L->admission == &L->participation);
-  if (offer && offerstack(L, context, execution)) return;
-  /* Keep participation until all physical gate accesses have finished. A
-  ** collector may reclaim this state after the final leave; do not touch it. */
-  release(L, context, LUA_GATE_MANAGED);
-  if (execution != NULL) luaQ_leavemanaged(execution);
+  publishstackdebt(L, native, values);
+  retirestack(L, context, offer ? offerstack(L, execution) : NULL);
 }
 
 void luaX_unlockstate (lua_State *L) {
@@ -553,21 +563,25 @@ l_sinline void attachstack (lua_State *L, NativeStackContext *context) {
   preparecall(L, context);
 }
 
-static void attach (lua_State *L, LuaWorldScope scope,
+static void attach (lua_State *L, const LuaWorldScope *scope,
                     NativeStackContext *context) {
-  attachstack(L, context);
-  if (scope.collection != 0 || scope.heap != 0 || luaW_ownsheap(L))
-    luaW_restore(L, scope, L->native_depth);
+  /* A returning unmanaged activation can use the existing idle-gate
+  ** grant. The full attach handles queued owners and scheduler slots. */
+  if (context->execution != NULL || !tryresume(L, context))
+    attachstack(L, context);
+  if ((scope != NULL && (scope->collection != 0 || scope->heap != 0)) ||
+      luaW_ownsheap(L))
+    luaW_restore(L, scope != NULL ? *scope : (LuaWorldScope){0}, L->native_depth);
   lua_assert(L->native_depth != 0);
   if (--L->native_depth == 0) luaX_endnativevalues(&L->stack_gate);
-  context->api_region = scope.api_region;
+  context->api_region = scope != NULL ? scope->api_region : NULL;
 }
 
 l_noipa void luaW_attach (lua_State *L, LuaWorldScope scope) {
-  attach(L, scope, luaE_resolvestack(&thread_context));
+  attach(L, &scope, luaE_resolvestack(&thread_context));
 }
 
-void luaW_returnnative (lua_State *L, LuaWorldScope scope,
+void luaW_returnnative (lua_State *L, const LuaWorldScope *scope,
                          NativeStackContext *context) {
   lua_assert(context == luaQ_ownertoken());
   attach(L, scope, context);
@@ -648,7 +662,6 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   LuaExecution *execution = context->execution;
   LuaScheduledTask *task = NULL;
   CallInfo *ci = L->ci->next;
-  LuaStackWord offer = 0;
   if (context->api_region != NULL || ci == NULL ||
       L->stack_last.p - L->top.p <= LUA_MINSTACK ||
       L->world_depth != 0 || L->object_scopes != NULL ||
@@ -660,7 +673,7 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
       return NULL;
     task = execution->context;
     if (task->root.thread != L || task->native_pending ||
-        (offer = task->slot->stack_offer) == 0) return NULL;
+        task->slot->stack_offer == 0) return NULL;
     if (task->external) {
       if (execution->native_depth == 0 || !L->callback_active ||
           execution->pin_depth != 0) return NULL;
@@ -675,8 +688,6 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
       (gethookmask(L) & LUA_MASKCALL))
     return NULL;
   lua_assert(context == luaQ_ownertoken());
-  if (l_unlikely(luaC_barriernotice(G(L))))
-    luaC_notifybarriers(G(L));
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   L->private_spawn = 0;
   if (L->top.p == func + 3 && ttistable(s2v(func + 1)) &&
@@ -685,31 +696,12 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   else luaW_publishnativearguments(L, func);
   if (L->native_depth == 0) prefernativecarrier(L);
   L->native_depth++;
-  if (task != NULL) {
-    if (L->allocation_debt.pending != 0) luaM_withdrawdebt(L);
-    execution->native_depth++;
-    publishoffer(L, context, execution, task, offer);
-  }
-  else {
-    /* Entry excluded a stack peer and outstanding reclaim credit. */
-    if (L->allocation_debt.pending != 0 ||
-        __atomic_load_n(&L->withdrawn_debt, __ATOMIC_RELAXED) != 0)
-      luaM_flushdebt(L);
-    release(L, context, LUA_GATE_MANAGED);
-  }
+  if (execution != NULL) execution->native_depth++;
+  /* The frame has no outstanding reclamation work and the slot offer
+  ** was checked before publication. Retire the same ownership as unlockstate. */
+  publishstackdebt(L, task != NULL, 1);
+  retirestack(L, context, task);
   return context;
-}
-
-luaAT_entry(, void, luaW_finishnativeframe,
-            (lua_State *L, NativeStackContext *context), (L, context)) {
-  LuaExecution *execution = context->execution;
-  lua_assert(context == luaQ_ownertoken());
-  if (execution != NULL || !tryresume(L, context)) attachstack(L, context);
-  if (__atomic_load_n(&G(L)->world.heap_owner.token, __ATOMIC_ACQUIRE) == context)
-    luaW_restore(L, (LuaWorldScope){0}, L->native_depth);
-  lua_assert(context->api_region == NULL && L->native_depth != 0);
-  if (--L->native_depth == 0) luaX_endnativevalues(&L->stack_gate);
-  if (execution != NULL) luaQ_endnative(L, execution);
 }
 #endif
 

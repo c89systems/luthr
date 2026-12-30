@@ -52,7 +52,7 @@ l_sinline void luaQ_entercall (lua_State *L, LuaCallScope *scope) {
 l_sinline void luaQ_leavecall (lua_State *L, LuaCallScope *scope) {
   NativeStackContext *context = scope->context;
   if (!scope->managed) {
-    luaW_returnnative(L, scope->world, context);
+    luaW_returnnative(L, &scope->world, context);
   }
   else {
     LuaExecution *execution = context->execution;

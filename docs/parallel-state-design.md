@@ -548,6 +548,12 @@ original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
 
+Ordinary and prepared detached C frames share the stack withdrawal and
+return protocol. A prepared frame passes its validated slot offer to that
+protocol. Withdrawal settles allocation debt before releasing the stack.
+On return, an unmanaged carrier can claim an idle gate directly and
+checks the storage epoch and collector requests before resuming execution.
+
 For native calls, the stack gate can publish up to eight argument
 observations. The publisher reads userdata payload addresses and string
 bytes and lengths from the live arguments. The value accessors check

@@ -967,7 +967,7 @@ luaAT_entry(, int, luaD_precallC,
       : luaW_trynativeframe(L, func, status);
     if (context != NULL) {
       n = (*f)(L);
-      luaW_finishnativeframe(L, context);
+      luaW_returnnative(L, NULL, context);
     }
     else n = callCwithscope(L, func, status, f, managed);
   }
@@ -1363,7 +1363,7 @@ static __attribute__((noinline)) int finishloopnative (
     int method, int n) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
-  luaW_finishnativeframe(L, context);
+  luaW_returnnative(L, NULL, context);
   frame->detached = NULL;
   api_checknelems(L, n);
   /* A plain open C call returning one value needs no adjustment. Read
@@ -1419,7 +1419,7 @@ void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
   ci->u.l.rootpc = NULL;
   ci->u.l.savedpc = frame->entry + resume;
   leaveloopstack(frame);
-  luaW_finishnativeframe(L, frame->detached);
+  luaW_returnnative(L, NULL, frame->detached);
   frame->base = ci->func.p + 1;
 }
 

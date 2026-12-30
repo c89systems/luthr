@@ -474,7 +474,7 @@ int luaB_trydatefield (lua_State *L, StkId func, const TString *name,
   date = utc ? l_gmtime(&timestamp, &storage) : l_localtime(&timestamp, &storage);
   if (date == NULL)
     return luaL_error(L, "date result cannot be represented in this installation");
-  luaW_finishnativeframe(L, context);
+  luaW_returnnative(L, NULL, context);
   count = datevalues(L, date, values);
   func = L->ci->func.p;
   if (L->ci->callstatus != (CIST_C | (1 + 1)) || gethookmask(L) ||

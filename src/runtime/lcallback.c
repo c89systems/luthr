@@ -140,7 +140,7 @@ static void protectedinvoke (lua_State *L, void *context) {
     native = luaW_trynativeframe(L, function, 1);
     if (native != NULL) {
       call->invoke(L, call->context);
-      luaW_finishnativeframe(L, native);
+      luaW_returnnative(L, NULL, native);
       if (l_unlikely(luaTK_hasstops(L))) luaTK_checkstop(L);
       luaD_poscall(L, L->ci, 0);
       L->nCcalls -= nyci;
