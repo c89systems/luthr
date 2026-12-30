@@ -83,6 +83,63 @@ local function check_loops()
   assert(events == 17)
 end
 
+local function sum_squares(first, last, step, scale, total)
+  local value = 0.0
+  for i = first, last, step do
+    value = i * scale
+    total = total + value * value
+  end
+  return total, value
+end
+
+local function reverse_reduction(first, last, step, scale, total)
+  for i = first, last, step do
+    local value = i / scale
+    total = value - total
+  end
+  return total
+end
+
+local function dependent_map(first, last, step, scale, total)
+  local value = 1.0
+  for _ = first, last, step do
+    value = value * scale
+    total = total + value
+  end
+  return total, value
+end
+
+local function check_vector_loops()
+  local boundary = 1 << 53
+  local binary = assert(load(string.dump(sum_squares, true), "=vector", "b"))
+  for _, run in ipairs({sum_squares, binary, reverse_reduction, dependent_map}) do
+    for _, args in ipairs({
+      {1, 7, 1, 0.13, 0.1},
+      {1, 8, 1, 0.13, 0.1},
+      {1, 9, 1, 0.13, 0.1},
+      {88, -7, -3, 0.17, 0},
+      {1, 88, 3, 0.17, 0},
+      {1, 18, 1, "0.17", -0.0},
+      {1, 18, 1, -0.0, -0.0},
+      {1, 18, 1, math.huge, 0},
+      {1, 18, 1, 0/0, 0},
+      {1.5, 18.5, 0.5, 0.13, 0},
+      {boundary - 18, boundary - 1, 1, 0.13, 0},
+      {boundary - 8, boundary + 12, 1, 0.13, 0},
+    }) do
+      local actual = table.pack(run(table.unpack(args)))
+      debug.sethook(function() end, "", 1)
+      local interpreted = table.pack(run(table.unpack(args)))
+      debug.sethook()
+      assert(actual.n == interpreted.n)
+      for i = 1, actual.n do
+        assert(math.type(actual[i]) == math.type(interpreted[i]))
+        assert(string.pack("n", actual[i]) == string.pack("n", interpreted[i]))
+      end
+    end
+  end
+end
+
 local function arithmetic(value, offset)
   return (value + 3) * 7 - offset + 1
 end
@@ -511,6 +568,7 @@ end
 for _, mode in ipairs({"incremental", "generational"}) do
   collectgarbage(mode)
   check_loops()
+  check_vector_loops()
   check_writes()
   check_pattern_runs()
   check_capture_loops()

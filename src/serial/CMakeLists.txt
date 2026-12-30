@@ -50,7 +50,9 @@ add_custom_command(
   VERBATIM)
 add_library(luthr_serial_objects OBJECT EXCLUDE_FROM_ALL
   ${serial_sources} ${serial_patched} serial_read.c serial_codegen.c
-  serial_intloop.c serial_heap.c serial_hostheap.c)
+  serial_intloop.c serial_vectorloop.c serial_heap.c serial_hostheap.c)
+set_source_files_properties(serial_vectorloop.c
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 set_target_properties(luthr_serial_objects PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(luthr_serial_objects PRIVATE ${luthr_tls_option})
 target_compile_definitions(luthr_serial_objects PRIVATE ${luthr_os_define}

@@ -885,7 +885,7 @@
 +  SerialProto *proto = cast(SerialProto *, f);
 +  proto->read_length = -1;
 +  proto->loop_body = 0;
-+  proto->integer_body = 0;
++  proto->arithmetic_body = 0;
 +  proto->guarded_reads = 0;
 +  proto->native = NULL;
    f->k = NULL;
@@ -952,8 +952,8 @@
            pc -= GETARG_Bx(i);  /* jump back */
 +        if (trap && L->hookmask == LUA_MASKCOUNT) {
 +          const SerialProto *proto = cast(const SerialProto *, cl->p);
-+          if (proto->integer_body != 0 && pc == cl->p->code + proto->integer_body)
-+            pc = serialintegerloop(L, ci, cl->p, base, pc);
++          if (proto->arithmetic_body != 0 && pc == cl->p->code + proto->arithmetic_body)
++            pc = serialarithmeticloop(L, ci, cl->p, base, pc);
 +        }
          updatetrap(ci);  /* allows a signal to break the loop */
          vmbreak;
@@ -979,9 +979,9 @@
 +            updatebase(ci);
 +            updatetrap(ci);
 +          }
-+          else if (proto->integer_body != 0 &&
-+                   pc == cl->p->code + proto->integer_body) {
-+            pc = serialintegerloop(L, ci, cl->p, base, pc);
++          else if (proto->arithmetic_body != 0 &&
++                   pc == cl->p->code + proto->arithmetic_body) {
++            pc = serialarithmeticloop(L, ci, cl->p, base, pc);
 +            updatetrap(ci);
 +          }
 +        }

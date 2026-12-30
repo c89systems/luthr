@@ -285,7 +285,7 @@ void serialreadprepare(lua_State *L, Proto *p) {
                                : 0;
   if (length < 0) {
     proto->guarded_reads = guardedspan(p);
-    proto->integer_body = serialintegerprepare(p);
+    proto->arithmetic_body = serialarithmeticprepare(p);
     unsigned reachable = effectspan(p);
     if (reachable != 0) {
       proto->native = serialcompile(L, p, p->sizecode, reachable);

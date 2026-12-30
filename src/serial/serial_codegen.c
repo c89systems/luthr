@@ -483,10 +483,31 @@ static void loopgetfield(Code *code, const Proto *p, Instruction i) {
   guard(code, 0x84);
 }
 
+static void loopleave(Code *code) {
+  emit(code, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c);
+}
+
 static void loopreturn(Code *code, int pc) {
   emit(code, 0xb8); /* return the next bytecode offset */
   word(code, pc);
-  emit(code, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0xc3);
+  loopleave(code);
+  emit(code, 0xc3);
+}
+
+static int loopvector(lua_State *L, CallInfo *ci, StkId base, int pc) {
+  const Proto *p = clLvalue(s2v(ci->func.p))->p;
+  return cast_int(serialvectorloop(L, ci, p, base, p->code + pc) - p->code);
+}
+
+/* A native guard at the start has yet to execute any of this iteration.
+ * The vector executor can still accept it using the live numeric types. */
+static void loopvectorreturn(Code *code, int pc) {
+  emit(code, 0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xee, 0x4c, 0x89, 0xf2);
+  emit(code, 0xb9); /* ecx = bytecode offset */
+  word(code, pc);
+  immediate(code, 0, cast(lua_Integer, (uintptr_t)loopvector));
+  loopleave(code);
+  emit(code, 0xff, 0xe0); /* tail jump to the C executor */
 }
 
 static void loopfooter(Code *code, unsigned first, unsigned control, int end) {
@@ -604,7 +625,10 @@ static int generateloop(Code *code, const Proto *p, int start, int end) {
     int resume = code->resumes[j];
     if (resume != prior) {
       exit = code->used;
-      loopreturn(code, resume);
+      if (resume == start && serialvectorcandidate(p, p->code + start))
+        loopvectorreturn(code, resume);
+      else
+        loopreturn(code, resume);
       prior = resume;
     }
     linkbranch(code, code->guards[j], exit);

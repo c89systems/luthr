@@ -247,13 +247,18 @@ static int integersteps(const Proto *p, const Instruction *first, StkId base,
   return span / 2;
 }
 
-unsigned short serialintegerprepare(const Proto *p) {
+unsigned short serialarithmeticprepare(const Proto *p) {
+  unsigned short vector_body = 0;
   for (int i = 0; i < p->sizecode && i < USHRT_MAX; ++i) {
-    if (GET_OPCODE(p->code[i]) == OP_FORPREP &&
-        integersteps(p, p->code + i + 1, NULL, NULL) != 0)
-      return cast(unsigned short, i + 1);
+    if (GET_OPCODE(p->code[i]) == OP_FORPREP) {
+      const Instruction *first = p->code + i + 1;
+      if (integersteps(p, first, NULL, NULL) != 0)
+        return cast(unsigned short, i + 1);
+      if (vector_body == 0 && serialvectorcandidate(p, first))
+        vector_body = cast(unsigned short, i + 1);
+    }
   }
-  return 0;
+  return vector_body;
 }
 
 l_sinline lua_Integer computestep(const IntegerStep *step) {
@@ -285,7 +290,7 @@ l_sinline lua_Integer computestep(const IntegerStep *step) {
   }
 }
 
-const Instruction *serialintegerloop(lua_State *L, CallInfo *ci, const Proto *p,
+const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci, const Proto *p,
                                      StkId base, const Instruction *first) {
   int mask = L->hookmask;
   StkId counter = base + GETARG_A(first[-1]);
@@ -298,7 +303,7 @@ const Instruction *serialintegerloop(lua_State *L, CallInfo *ci, const Proto *p,
   IntegerStep steps[MAX_INTEGER_STEPS];
   int count = integersteps(p, first, base, steps);
   if (count == 0)
-    return first;
+    return mask == 0 ? serialvectorloop(L, ci, p, base, first) : first;
 
   /* The arithmetic and FORLOOP count as one instruction each. Stop before
    * the instruction that would invoke the hook, even after a resumed hook.

@@ -57,6 +57,14 @@ hook installed, it accounts for each executed Lua instruction and returns
 to the interpreter before the next hook is due. Hooks can yield or change
 live locals before execution continues.
 
+An integer-controlled loop with independent floating-point expressions
+feeding one accumulator can evaluate eight iterations at a time with SSE2.
+It applies accumulator updates in the original order and publishes the
+last completed iteration's values before resuming the interpreter.
+The plan and intermediate values live in the active C frame. Leftover
+iterations, installed hooks, enabled floating-point traps, and unsupported
+operands use the interpreter.
+
 A numeric `for` loop can inline a fixed-argument closure call that only
 updates an integer upvalue. The executor verifies the live closure and
 aliasing before running a batch of calls. It keeps the upvalue and the

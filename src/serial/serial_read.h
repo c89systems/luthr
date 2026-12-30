@@ -8,6 +8,7 @@ enum {
   SERIAL_EFFECT_REGISTERS = 8,
   SERIAL_EFFECT_CAPTURES = 4,
   SERIAL_CAPTURE_SPAN = 3,
+  SERIAL_VECTOR_WIDTH = 8,
   SERIAL_WRITES_CAPTURES = -2
 };
 
@@ -23,7 +24,7 @@ typedef struct SerialProto {
   lu_byte hook_steps;
   lu_byte result_register;
   unsigned short loop_body;
-  unsigned short integer_body;
+  unsigned short arithmetic_body;
   unsigned guarded_reads;
 } SerialProto;
 
@@ -38,13 +39,17 @@ LUAI_FUNC void serialitercall(lua_State *L, StkId func, int nresults);
 LUAI_FUNC StkId serialloopcall(lua_State *L, CallInfo *ci,
                                const Instruction *pc, StkId func, unsigned args,
                                unsigned results);
-LUAI_FUNC unsigned short serialintegerprepare(const Proto *p);
-LUAI_FUNC const Instruction *serialintegerloop(lua_State *L, CallInfo *ci,
+LUAI_FUNC unsigned short serialarithmeticprepare(const Proto *p);
+LUAI_FUNC const Instruction *serialarithmeticloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);
 LUAI_FUNC const Instruction *serialcaptureloop(lua_State *L, CallInfo *ci,
                                                const Proto *p, StkId base,
                                                const Instruction *first);
+LUAI_FUNC int serialvectorcandidate(const Proto *p, const Instruction *first);
+LUAI_FUNC const Instruction *serialvectorloop(lua_State *L, CallInfo *ci,
+                                              const Proto *p, StkId base,
+                                              const Instruction *first);
 
 /* Evaluate a verified straight-line call and commit its results on success.
 ** A failed guard leaves the Lua stack, hooks, and upvalues untouched. */
