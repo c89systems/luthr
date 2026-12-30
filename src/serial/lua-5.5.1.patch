@@ -2814,13 +2814,16 @@
 
 --- a/ldebug.c
 +++ b/ldebug.c
-@@ -29,4 +29,5 @@
+@@ -28,6 +28,7 @@
+ #include "ltable.h"
  #include "ltm.h"
  #include "lvm.h"
 +#include "serial_debug.h"
 
 
-@@ -329,18 +330,21 @@
+
+@@ -328,20 +329,23 @@
+ }
 
 
 -static int auxgetinfo (lua_State *L, const char *what, lua_Debug *ar,
@@ -2844,25 +2847,33 @@
 +        fields |= SERIAL_INFO_UPVALUES;
          ar->nups = (f == NULL) ? 0 : f->c.nupvalues;
          if (!LuaClosure(f)) {
-@@ -355,4 +359,5 @@
+           ar->isvararg = 1;
+@@ -354,6 +358,7 @@
+         break;
        }
        case 't': {
 +        fields |= SERIAL_INFO_TAIL;
          if (ci != NULL) {
            ar->istailcall = !!(ci->callstatus & CIST_TAIL);
-@@ -367,4 +372,5 @@
+           ar->extraargs =
+@@ -366,6 +371,7 @@
+         break;
        }
        case 'n': {
 +        fields |= SERIAL_INFO_NAME;
          ar->namewhat = getfuncname(L, ci, &ar->name);
          if (ar->namewhat == NULL) {
-@@ -375,4 +381,5 @@
+           ar->namewhat = "";  /* not found */
+@@ -374,6 +380,7 @@
+         break;
        }
        case 'r': {
 +        fields |= SERIAL_INFO_TRANSFER;
          if (ci == NULL || !(ci->callstatus & CIST_HOOKED))
            ar->ftransfer = ar->ntransfer = 0;
-@@ -383,16 +390,14 @@
+         else {
+@@ -382,18 +389,16 @@
+         }
          break;
        }
 -      case 'L':
@@ -2889,7 +2900,9 @@
 +unsigned serialgetinfo (lua_State *L, const char *what, lua_Debug *ar) {
    Closure *cl;
    CallInfo *ci;
-@@ -412,13 +417,18 @@
+   TValue *func;
+@@ -411,15 +416,20 @@
+     lua_assert(ttisfunction(func));
    }
    cl = ttisclosure(func) ? clvalue(func) : NULL;
 -  status = auxgetinfo(L, what, ar, cl, ci);
@@ -2912,6 +2925,31 @@
 +  return (serialgetinfo(L, what, ar) & SERIAL_INFO_VALID) != 0;
  }
 
+
+@@ -933,7 +943,7 @@
+ ** This function is not "Protected" when called, so it should correct
+ ** 'L->top.p' before calling anything that can run the GC.
+ */
+-int luaG_traceexec (lua_State *L, const Instruction *pc) {
++static __attribute__((noinline)) int tracehook (lua_State *L, const Instruction *pc) {
+   CallInfo *ci = L->ci;
+   lu_byte mask = cast_byte(L->hookmask);
+   const Proto *p = ci_func(ci)->p;
+@@ -977,3 +987,14 @@
+   return 1;  /* keep 'trap' on */
+ }
+
++
++/* Keep the ordinary interpreter dispatch compact. A countdown with no
++** event has only to account for the instruction and save its PC. */
++int luaG_traceexec (lua_State *L, const Instruction *pc) {
++  if (L->hookmask == LUA_MASKCOUNT && L->hookcount > 1) {
++    L->ci->u.l.savedpc = pc + 1;
++    L->hookcount--;
++    return 1;
++  }
++  return tracehook(L, pc);
++}
 --- a/ldblib.c
 +++ b/ldblib.c
 @@ -19,4 +19,5 @@

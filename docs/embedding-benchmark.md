@@ -157,6 +157,9 @@ and runs the configured searchers and loader when the loaded entry is nil
 or false.
 Debug info queries decode the requested fields once and use that selection
 to assemble the Lua result table.
+Count-only tracing saves the instruction's program counter and decrements
+the remaining count directly. The hook dispatcher runs when the count
+expires or another hook mode is active.
 
 Source and binary loads use temporary roots for the unfinished closure
 and the first eight strings. Larger loads use a table for overflow.
