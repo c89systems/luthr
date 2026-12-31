@@ -652,7 +652,9 @@ static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
     cache = cast(LuaStringCache *, luaM_tryalloc(L, luaE_stringcachebytes(fields)));
     if (cache == NULL) return NULL;
     cache->epoch = 0;
+#if LUA_REGISTRY_REFERENCE_HINTS
     cache->reference.key = 0;
+#endif
     cache->native_string_epoch = 0;
     memset(cache->field_hints, 0, sizeof(cache->field_hints));
     cache->registry_mask = fields - 1;

@@ -1173,6 +1173,52 @@ static void write_registry_field(lua_State *L, const char *name,
   lua_setfield(L, LUA_REGISTRYINDEX, name);
 }
 
+static void registry_reference_hints(lua_State *L) {
+  lua_State *child = lua_newthread(L);
+  TValue value;
+  lua_pushliteral(child, "reference cache");
+  lua_pop(child, 1);
+  lua_pushinteger(L, 41);
+  int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+  require(lua_tointeger(child, -1) == 41);
+  lua_pop(child, 1);
+  require(luaX_trysharedread(child));
+  require(luaH_readref(child, ref, &value) && ivalue(&value) == 41);
+  require(luaH_cachedref(child, ref, &value) == LUA_REGISTRY_REFERENCE_HINTS);
+  luaX_leavesharedread(child);
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, LUA_REGISTRYINDEX, ref);
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+  require(lua_tointeger(child, -1) == 42);
+  lua_pop(child, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_pushinteger(L, 43);
+  int reused = luaL_ref(L, LUA_REGISTRYINDEX);
+  require(reused == ref);
+  lua_gc(L, LUA_GCCOLLECT);
+  require(lua_rawgeti(child, LUA_REGISTRYINDEX, ref) == LUA_TNUMBER);
+  require(lua_tointeger(child, -1) == 43);
+  lua_pop(child, 1);
+  luaL_unref(L, LUA_REGISTRYINDEX, ref);
+  lua_pop(L, 1);
+}
+
+static void package_binding_hints(lua_State *L) {
+  luaL_openlibs(L);
+  int status = luaL_dostring(L,
+    "local r=debug.getregistry(); local loaded,preload=r._LOADED,r._PRELOAD; "
+    "local key='runtime_binding_probe'; "
+    "r._LOADED={}; r._PRELOAD={[key]=function() return 41 end}; "
+    "assert(require(key)==41 and require(key)==41); "
+    "r._LOADED={}; r._PRELOAD={[key]=function() return 42 end}; "
+    "collectgarbage('collect'); assert(require(key)==42 and require(key)==42); "
+    "r._LOADED[key]=43; assert(require(key)==43); "
+    "r._LOADED=loaded; r._PRELOAD=preload");
+  if (status != LUA_OK) fprintf(stderr, "%s\n", lua_tostring(L, -1));
+  require(status == LUA_OK);
+}
+
 static void registry_field_snapshots(lua_State *L) {
   struct stack_reader reader;
   pthread_t thread;
@@ -1211,12 +1257,14 @@ static void registry_field_snapshots(lua_State *L) {
   check_registry_field(reader.child, name, 91);
   require(luaX_trysharedread(reader.child));
   TValue cached;
-  require(luaA_cachedregistryfield(reader.child, name, &cached));
-  require(ttistable(&cached));
-  Table *second = hvalue(&cached);
+  int found = luaA_cachedregistryfield(reader.child, name, &cached);
+  require(found == (LUA_REGISTRY_FIELDS != 0));
+  Table *second = found && ttistable(&cached) ? hvalue(&cached) : NULL;
+  require(!found || second != NULL);
   name[sizeof(name) - 2] = 'a';
-  require(luaA_cachedregistryfield(reader.child, name, &cached));
-  require(ttistable(&cached) && hvalue(&cached) != second);
+  found = luaA_cachedregistryfield(reader.child, name, &cached);
+  require(found == (LUA_REGISTRY_FIELDS >= 2));
+  require(!found || (ttistable(&cached) && hvalue(&cached) != second));
   luaX_leavesharedread(reader.child);
   name[sizeof(name) - 2] = 'b';
   write_registry_field(L, name, 92);
@@ -2322,6 +2370,10 @@ int main(int argc, char **argv) {
   else if (strncmp(argv[1], "userdata_named_", 15) == 0)
     userdata_named(state, strcmp(argv[1], "userdata_named_generational") == 0);
   else if (strncmp(argv[1], "registry_", 9) == 0) {
+    lua_gc(state, strcmp(argv[1], "registry_generational") == 0
+                  ? LUA_GCGEN : LUA_GCINC);
+    package_binding_hints(state);
+    registry_reference_hints(state);
     registry_snapshots(state, strcmp(argv[1], "registry_generational") == 0);
     registry_field_snapshots(state);
   } else if (strcmp(argv[1], "primitive_index") == 0)

@@ -1288,12 +1288,17 @@ typedef struct ReferenceSlot {
   int key;
 } ReferenceSlot;
 
+_Static_assert(LUA_REGISTRY_REFERENCE_HINTS == 0 || LUA_REGISTRY_REFERENCE_HINTS == 1,
+               "registry reference hints must be 0 or 1");
+
+#if LUA_REGISTRY_REFERENCE_HINTS
 l_sinline ReferenceSlot *mainhint (LuaHashDirectory *dir) {
   return cast(ReferenceSlot *, dir + 1);
 }
+#endif
 
 static size_t hashdirbytes (int references) {
-  size_t tail = references ? sizeof(ReferenceSlot)
+  size_t tail = references ? LUA_REGISTRY_REFERENCE_HINTS * sizeof(ReferenceSlot)
                            : (LUA_HASH_PARTS - 1) * sizeof(LuaIntHash *);
   return sizeof(LuaHashDirectory) + tail;
 }
@@ -1757,7 +1762,9 @@ static void partitionhash (lua_State *L, Table *table, const TValue *extra,
     luaM_free(L, retirement);
     luaM_error(L);
   }
+#if LUA_REGISTRY_REFERENCE_HINTS
   if (extra == NULL) *mainhint(directory) = (ReferenceSlot){0};
+#endif
   directory->intbase = plan.layout;
   for (i = 1; i < LUA_HASH_PARTS; ++i)
     if (!allocatepartition(L, table, directory, &plan, i, reserve, extra == NULL))
@@ -4763,11 +4770,15 @@ int luaH_tryref (lua_State *L, Table *table, const TValue *value,
   if (iscollectable(value) && !ttisthread(value) &&
       (!published(value) || luaC_taskobject(gcvalue(value)))) return 0;
   if (L == mainthread(G(L))) {
+#if LUA_REGISTRY_REFERENCE_HINTS
     ReferenceSlot *hint = mainhint(dir);
+#endif
     part = luaH_part(dir, LUA_MAIN_REFS);
     if (!mainreference(L, table, part)) return 0;
+#if LUA_REGISTRY_REFERENCE_HINTS
     if (l_likely(part->reffree && part->reffree == hint->rank))
       return fillreference(L, table, part, *hint, value);
+#endif
     result = assignreference(L, table, part, LUA_MAIN_REFS, value, NULL, NULL);
     return result > 0 ? result : 0;
   }
@@ -4791,10 +4802,14 @@ int luaH_tryunref (lua_State *L, Table *table, int ref, LuaPartNotice *notice) {
   if (L == mainthread(G(L)) && part == luaH_part(dir, LUA_MAIN_REFS)) {
     if (!mainreference(L, table, part)) return 0;
     if (rank <= part->refend) {
+#if LUA_REGISTRY_REFERENCE_HINTS
       ReferenceSlot *hint = mainhint(dir);
       if (l_unlikely(hint->rank != rank))
         *hint = referenceslot(part, rank, ref);
       freereference(L, table, part, *hint);
+#else
+      freereference(L, table, part, referenceslot(part, rank, ref));
+#endif
     }
     return 1;
   }

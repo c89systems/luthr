@@ -99,11 +99,14 @@ _Static_assert(_Alignof(LuaScheduledTask) > SLOT_TAGS &&
 ** another carrier even if this one has not yet reacquired the engine mutex. */
 static void wakecarrier (LuaCarrier **link) {
   LuaCarrier *carrier = *link;
+  LuaScheduler *s = carrier->scheduler;
   lua_assert(carrier->idle_link == link);
   *link = carrier->idle_next;
   if (*link != NULL) (*link)->idle_link = link;
   carrier->idle_next = NULL;
   carrier->idle_link = NULL;
+  s->sleeping--;
+  s->spawn_deadline.tv_sec = 0;
   luaX_checksync(pthread_cond_signal(&carrier->changed));
 }
 
@@ -2283,8 +2286,9 @@ static void pollcapacity (LuaScheduler *s) {
 
 /* Wake a sleeper to arm the timer without taking it off the idle list. */
 static void watchspawnreserves (LuaScheduler *s) {
-  LuaCarrier *carrier = s->idle != NULL ? s->idle : s->standby;
-  if (s->spawn_watcher == NULL && carrier != NULL)
+  LuaCarrier *carrier = s->spawn_watcher;
+  if (carrier == NULL) carrier = s->idle != NULL ? s->idle : s->standby;
+  if (carrier != NULL)
     luaX_checksync(pthread_cond_signal(&carrier->changed));
 }
 
@@ -2299,28 +2303,56 @@ static int hasspawnreserves (LuaScheduler *s) {
     __atomic_load_n(&s->stack_reserve.remaining, __ATOMIC_RELAXED) != 0;
 }
 
-/* One sleeper watches a quiet interval. Compare submissions at its ends so
-** spawning and retirement need no timestamp or shared timer update. */
+static int spawnquiescent (LuaScheduler *s) {
+  return !s->stopping && s->sleeping == luaSC_workercount(s) &&
+    __atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) == 0 &&
+    __atomic_load_n(&s->reentry_waiting, __ATOMIC_SEQ_CST) == 0;
+}
+
+/* The last sleeper starts the interval. A wake clears it before dispatch,
+** so even a short task handled by another carrier restarts the full window.
+** Publish the callback observer before looking for the final provider. */
+static void armspawnreserves (LuaScheduler *s) {
+  if (s->spawn_deadline.tv_sec != 0 || !spawnquiescent(s)) return;
+  if (!hasspawnreserves(s)) {
+    if (__atomic_load_n(&s->spawn_observed, __ATOMIC_RELAXED))
+      __atomic_store_n(&s->spawn_observed, 0, __ATOMIC_RELAXED);
+    return;
+  }
+  __atomic_store_n(&s->spawn_observed, 1, __ATOMIC_SEQ_CST);
+  if (luaSC_callbacks(s) != 0) return;
+  s->spawn_deadline = deadlineafter(0);
+  s->spawn_deadline.tv_sec += SPAWN_IDLE_SECONDS;
+}
+
+/* Host collection can return storage after every carrier has gone to sleep. */
+static void restartspawnreserves (LuaScheduler *s) {
+  s->spawn_deadline.tv_sec = 0;
+  armspawnreserves(s);
+  if (s->spawn_deadline.tv_sec != 0) watchspawnreserves(s);
+}
+
 static int waitspawnreserves (LuaCarrier *carrier) {
   LuaScheduler *s = carrier->scheduler;
-  if (s->spawn_watcher != NULL || !hasspawnreserves(s)) return 0;
-  struct timespec until = deadlineafter(0);
-  until.tv_sec += SPAWN_IDLE_SECONDS;
-  uint64_t submitted = luaSC_submitted(s);
-  int status;
+  armspawnreserves(s);
+  if (s->spawn_watcher != NULL || s->spawn_deadline.tv_sec == 0) return 0;
   s->spawn_watcher = carrier;
   do {
-    status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
-    if (status != ETIMEDOUT) luaX_checksync(status);
-  } while (status != ETIMEDOUT && carrier->idle_link != NULL && !needslots(s));
-  if (status == ETIMEDOUT && carrier->idle_link != NULL &&
-      __atomic_load_n(&s->ready_slots, __ATOMIC_SEQ_CST) == 0 &&
-      __atomic_load_n(&s->reentry_waiting, __ATOMIC_SEQ_CST) == 0 &&
-      submitted == luaSC_submitted(s))
-    reapspawnreserves(carrier);
+    struct timespec until = s->spawn_deadline;
+    int status = luaQ_timedwait(&carrier->changed, &s->mutex, &until);
+    if (status == ETIMEDOUT) {
+      if (until.tv_sec != s->spawn_deadline.tv_sec ||
+          until.tv_nsec != s->spawn_deadline.tv_nsec) continue;
+      s->spawn_deadline.tv_sec = 0;
+      if (carrier->idle_link != NULL && spawnquiescent(s) &&
+          luaSC_callbacks(s) == 0)
+        reapspawnreserves(carrier);
+      break;
+    }
+    luaX_checksync(status);
+  } while (s->spawn_deadline.tv_sec != 0 && carrier->idle_link != NULL &&
+           !needslots(s));
   s->spawn_watcher = NULL;
-  if (carrier->idle_link == NULL && !s->stopping && hasspawnreserves(s))
-    watchspawnreserves(s);
   return 1;
 }
 
@@ -2337,6 +2369,7 @@ static __attribute__((noinline)) void waitforwork (LuaCarrier *carrier) {
   if (*head != NULL) (*head)->idle_link = &carrier->idle_next;
   carrier->idle_link = head;
   *head = carrier;
+  s->sleeping++;
   do {
     if ((s->slot_watcher == NULL || s->slot_watcher == carrier) &&
         serving(carrier) && needslots(s)) {
@@ -3206,7 +3239,7 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
     luaCT_unmap(luaCT_release(&task->fiber));
     if (task->root.detached && s->batch_stacks) {
       lock(s);
-      watchspawnreserves(s);
+      restartspawnreserves(s);
       unlock(s);
     }
     return status;
@@ -3493,7 +3526,7 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
     if (!s->closed && s->idle_stack_count < s->idle_stack_limit) {
       s->idle_stacks[s->idle_stack_count++] = stack;
       stack.mapping = NULL;
-      if (s->idle_stack_count == 1) watchspawnreserves(s);
+      restartspawnreserves(s);
     }
     unlock(s);
     if (stack.mapping != NULL) luaCT_unmap(stack);
@@ -3638,6 +3671,13 @@ static int admitcallback (LuaScheduler *s) {
     if (active >= s->config.callback_limit) return LUA_CB_CAPACITY;
   } while (!__atomic_compare_exchange_n(&s->callbacks, &active, active + 1,
                                         1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+  /* Invalidate the previous interval before starting the first provider.
+  ** Otherwise a short callback could finish just as the old timer expires. */
+  if (active == 0 && __atomic_load_n(&s->spawn_observed, __ATOMIC_SEQ_CST)) {
+    lock(s);
+    s->spawn_deadline.tv_sec = 0;
+    unlock(s);
+  }
   peak = __atomic_load_n(&s->callbacks_peak, __ATOMIC_RELAXED);
   while (peak <= active &&
          !__atomic_compare_exchange_n(&s->callbacks_peak, &peak,
@@ -3670,6 +3710,12 @@ void luaSC_callbackhome (LuaExecution *execution, LuaCallbackEntry *entry) {
 static void finishcallback (LuaScheduler *s) {
   lua_assert(luaSC_callbacks(s) != 0);
   __atomic_fetch_sub(&s->callbacks, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&s->spawn_observed, __ATOMIC_SEQ_CST) &&
+      luaSC_callbacks(s) == 0) {
+    lock(s);
+    restartspawnreserves(s);
+    unlock(s);
+  }
   /* The provider retains the registration through this notification.
   ** No scheduler condition predicate waits on the callback count. */
   if (s->completed != NULL) s->completed(s->completion_context);

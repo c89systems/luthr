@@ -179,6 +179,9 @@ struct LuaScheduler {
   unsigned local_spawn_limit, shared_spawn_limit, idle_stack_limit;
   int batch_stacks;
   LuaCarrier *spawn_watcher;  /* scheduler mutex; one idle reserve timer */
+  unsigned sleeping;  /* scheduler mutex; carriers linked as idle */
+  int spawn_observed;  /* atomic; idle reserves need a callback completion wake */
+  struct timespec spawn_deadline;  /* scheduler mutex; zero until quiescent */
 };
 
 l_sinline unsigned luaSC_callbacks (const LuaScheduler *s) {

@@ -140,6 +140,12 @@ enum { LUA_FIELD_HINTS = 8 };
 #ifndef LUA_HOST_REGISTRY_FIELDS
 #define LUA_HOST_REGISTRY_FIELDS 16
 #endif
+#ifndef LUA_REGISTRY_REFERENCE_HINTS
+#define LUA_REGISTRY_REFERENCE_HINTS 1
+#endif
+#ifndef LUA_PACKAGE_BINDING_HINTS
+#define LUA_PACKAGE_BINDING_HINTS 1
+#endif
 enum { LUA_REGISTRY_NAME_BYTES = 32 };
 enum { LUA_LEAF_RESULTS = 4 };
 
@@ -203,7 +209,9 @@ typedef struct LuaStringCache {
   uint64_t epoch;
   uintptr_t entries[STRCACHE_N][STRCACHE_M];  /* pointer and embedded-zero bit */
   uint64_t field_hints[LUA_FIELD_HINTS];  /* hash and one-based hash slot */
+#if LUA_REGISTRY_REFERENCE_HINTS
   LuaRegistryReference reference;
+#endif
   LuaLoadedChunk chunks[2];  /* last text and binary chunk, respectively */
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared result, writable only with LSTR_RECYCLE */
@@ -717,7 +725,9 @@ typedef struct global_State {
   LuaAllocationCache host_allocation;
   void *host_permission;  /* NULL, borrowing stack, or &host_allocation for reclamation */
   LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS ? LUA_HOST_REGISTRY_FIELDS : 1];
+#if LUA_REGISTRY_REFERENCE_HINTS
   LuaRegistryReference host_reference;
+#endif
   LuaStringCache *host_strings;  /* idle weak entries, never a GC root */
   LuaAllocator allocator;
   size_t native_loop_bytes;  /* atomic budget for generated code and alignment */
@@ -838,7 +848,9 @@ typedef struct global_State {
   struct LuaAllocPage *trace_pages;  /* imported under trace_mutex */
   struct LuaAllocPage *sweep_pages[LUA_SWEEP_POOLS];  /* pool mutex */
   struct LuaUserdataPools *userdata_pools;  /* published on first medium allocation */
+#if LUA_PACKAGE_BINDING_HINTS
   LuaPackageBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
+#endif
   TString *package_keys[LUA_PACKAGE_KEYS];  /* published when package opens */
   TString *date_keys[LUA_DATE_FIELDS];  /* published when os opens */
   uint16_t date_fields[2][LUA_DATE_FIELDS];  /* hash layout with/without isdst */

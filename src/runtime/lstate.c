@@ -1081,7 +1081,9 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->host_allocation.permission = &g->host_permission;
   g->host_permission = NULL;
   memset(g->host_registry, 0, sizeof(g->host_registry));
+#if LUA_REGISTRY_REFERENCE_HINTS
   g->host_reference.key = 0;
+#endif
   g->host_strings = NULL;
   g->slot_caches = NULL;
   g->warnf = NULL;
@@ -1101,7 +1103,9 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->pipe_meta = NULL;
   g->channel_meta = NULL;
   g->spawn_processes = NULL;
+#if LUA_PACKAGE_BINDING_HINTS
   memset(g->package_registry, 0, sizeof(g->package_registry));
+#endif
   memset(g->package_keys, 0, sizeof(g->package_keys));
   memset(g->date_keys, 0, sizeof(g->date_keys));
   memset(g->date_fields, 0, sizeof(g->date_fields));

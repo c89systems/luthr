@@ -97,6 +97,12 @@ field positions per eligible compiled prototype. `LUA_CALLBACK_SLOT_HINT`
 controls one stamped registration-slot hint per provider thread.
 Both accept 0 or 1 and default to 1. Zero disables reuse across calls.
 
+`LUA_REGISTRY_REFERENCE_HINTS` controls one integer lookup position per
+participating stack and one free-list position per reference directory.
+`LUA_PACKAGE_BINDING_HINTS` controls two weak binding snapshots per VM
+for `_LOADED` and `_PRELOAD`. Both accept 0 or 1 and default to 1.
+Zero resolves the current table or reference without keeping the hint.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

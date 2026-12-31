@@ -695,8 +695,13 @@ l_sinline __attribute__((always_inline)) int luaH_scanfield (
 /* The host can borrow a hint before its first string. Other stacks use
 ** the private cache only when it already exists. */
 l_sinline LuaRegistryReference *luaH_refhint (lua_State *L) {
+#if LUA_REGISTRY_REFERENCE_HINTS
   if (L->host_cache) return &G(L)->host_reference;
   return L->strcache != NULL ? &L->strcache->reference : NULL;
+#else
+  UNUSED(L);
+  return NULL;
+#endif
 }
 
 /* The stack owner has exclusive use of this hint. The storage ticket

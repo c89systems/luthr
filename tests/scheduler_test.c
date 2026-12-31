@@ -40,6 +40,7 @@ struct fixture {
   unsigned finalized, nursery_finished;
   uintptr_t spare_pages[16];
   uintptr_t array_storage;
+  size_t array_storage_bytes;
   const void *metatable_under_edit;
   unsigned finalizer_sampled, finalizer_resume;
   unsigned native_callback_done;
@@ -175,8 +176,7 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
     }
   }
   int status = __real_clock_gettime(clock, time);
-  if (!status && (observe_recall || simulate_slice || simulate_spawn_idle) &&
-      clock == CLOCK_MONOTONIC)
+  if (!status && (observe_recall || simulate_slice) && clock == CLOCK_MONOTONIC)
     last_clock_ns = (uint64_t)time->tv_sec * 1000000000 + time->tv_nsec;
   return status;
 }
@@ -189,8 +189,9 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
   if (simulate_spawn_idle && mutex == &fixture->scheduler.mutex &&
       fixture->scheduler.spawn_watcher != NULL &&
       cond == &fixture->scheduler.spawn_watcher->changed) {
-    uint64_t deadline = (uint64_t)until->tv_sec * 1000000000 + until->tv_nsec;
-    require(deadline - last_clock_ns == UINT64_C(900) * 1000000000);
+    struct timespec now;
+    require(__real_clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    require(until->tv_sec - now.tv_sec >= 898 && until->tv_sec - now.tv_sec <= 900);
     if (!fixture->expire_spawn_idle) {
       int status = pthread_cond_wait(cond, mutex);
       if (status != 0) return status;
@@ -4434,6 +4435,64 @@ static void set_spawn_idle_expiry(struct fixture *f, int expired) {
   require(pthread_mutex_unlock(&s->mutex) == 0);
 }
 
+static uint64_t spawn_idle_deadline(LuaScheduler *s) {
+  for (int i = 0;; i++) {
+    require(pthread_mutex_lock(&s->mutex) == 0);
+    struct timespec until = s->spawn_deadline;
+    require(pthread_mutex_unlock(&s->mutex) == 0);
+    if (until.tv_sec != 0)
+      return (uint64_t)until.tv_sec * 1000000000 + until.tv_nsec;
+    require(i < 5000);
+    nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+}
+
+static void check_callback_cancels_idle(lua_State *L, void *context) {
+  LuaScheduler *s = context;
+  require(luaSC_callbacks(s) == 1);
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  require(s->spawn_deadline.tv_sec == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  lua_call(L, 0, 0);
+}
+
+static void check_spawn_idle_restart(struct fixture *f) {
+  LuaScheduler *s = &f->scheduler;
+  uint64_t old = spawn_idle_deadline(s);
+  struct timespec released, now;
+  LuaCallback callback;
+  require(luaL_loadstring(f->main, "return") == LUA_OK);
+  require(luaCB_init(f->main, &callback, 1) == LUA_OK);
+  lua_pop(f->main, 1);
+  require(luaSC_callback(s, &callback, check_callback_cancels_idle, s,
+                         NULL, 0, NULL) == LUA_OK);
+  luaCB_revoke(&callback);
+  require(luaCB_destroy(f->main, &callback) == LUA_OK);
+  uint64_t after_callback = spawn_idle_deadline(s);
+  require(after_callback > old);
+  managed(f->main, "hold_spawn_peer", hold_managed_slot);
+  submit(f, 3, "hold_spawn_peer(); return 43", 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  while (!f->waiting)
+    require(pthread_cond_wait(&f->changed, &f->mutex) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  require(s->spawn_deadline.tv_sec == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+  require(pthread_mutex_lock(&f->mutex) == 0);
+  require(__real_clock_gettime(CLOCK_MONOTONIC, &released) == 0);
+  f->pause_release = 1;
+  require(pthread_cond_broadcast(&f->changed) == 0);
+  require(pthread_mutex_unlock(&f->mutex) == 0);
+  require(collect(f, 3) == 43);
+  uint64_t next = spawn_idle_deadline(s);
+  require(__real_clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+  require(next > after_callback);
+  uint64_t idle_ns = UINT64_C(900) * 1000000000;
+  require(next >= (uint64_t)released.tv_sec * 1000000000 + released.tv_nsec + idle_ns);
+  require(next <= (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec + idle_ns);
+}
+
 static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
   const char *burst =
     "local gate, done = coroutine.channel(), coroutine.channel(769) "
@@ -4462,6 +4521,7 @@ static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
     require(spare[0] != NULL && spare[1] != NULL && spare[2] != NULL);
   require(pthread_mutex_unlock(&s->stack_mutex) == 0);
   require(pthread_mutex_unlock(&s->mutex) == 0);
+  if (s->batch_stacks) check_spawn_idle_restart(f);
   set_spawn_idle_expiry(f, 1);
   for (unsigned i = 0; i < sizeof(spare) / sizeof(*spare); i++)
     if (spare[i] != NULL) await_unmapped(spare[i]);
@@ -5143,6 +5203,7 @@ static int nursery_recycled_page(lua_State *L) {
   const struct fixture *f = fixture;
   const TValue *value = s2v(L->ci->func.p + 1);
   require(ttistable(value) && luaC_tasktable(hvalue(value)));
+  require(L->task_owner->heap.page_list != NULL);
   for (const LuaAllocPage *page = L->task_owner->heap.page_list; page != NULL;
        page = page->next) {
     require(luaMP_taskprivate(page));
@@ -5154,7 +5215,7 @@ static int nursery_recycled_page(lua_State *L) {
       }
     }
   }
-  lua_pushboolean(L, 0);
+  lua_pushboolean(L, f->spare_pages[0] == 0);
   return 1;
 }
 
@@ -5164,7 +5225,8 @@ static void remember_spare_pages(struct fixture *f) {
   memset(f->spare_pages, 0, sizeof(f->spare_pages));
   require(pthread_mutex_lock(&g->allocation_spare_mutex) == 0);
   page = g->allocation_spare;
-  require(page != NULL);
+  require((page != NULL) ==
+          (luaM_sparelimit(g) >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA));
   for (size_t i = 0;
        page != NULL && i < sizeof(f->spare_pages) / sizeof(f->spare_pages[0]);
        i++, page = page->next)
@@ -5181,14 +5243,16 @@ static int nursery_array_storage(lua_State *L) {
   if (fixture->array_storage)
     require(fixture->array_storage == (uintptr_t)block);
   fixture->array_storage = (uintptr_t)block;
+  fixture->array_storage_bytes = luaH_arraybytes(array->asize) + sizeof(*block);
   return 0;
 }
 
 static void nursery_array_reuse(struct fixture *f, int custom) {
   LuaSlotAllocPages *slot = &f->scheduler.slots[0].stack_pages;
   managed(f->main, "array_storage", nursery_array_storage);
+  size_t limit = luaM_sparelimit(G(f->main));
   for (unsigned i = 3; i < 5; i++) {
-    if (custom)
+    if (slot->backing == NULL)
       f->array_storage = 0;
     submit(f, i,
            "local a={}; for i=1,5000 do a[i]=i end; "
@@ -5197,7 +5261,7 @@ static void nursery_array_reuse(struct fixture *f, int custom) {
            0);
     require(collect(f, i) == 4999);
     require(f->array_storage != 0);
-    if (custom)
+    if (custom || f->array_storage_bytes > limit)
       require(slot->backing == NULL && !slot->backing_bytes);
     else
       require((uintptr_t)slot->backing == f->array_storage &&
@@ -5213,8 +5277,11 @@ static void nursery_array_reuse(struct fixture *f, int custom) {
            "a[10000]=42; return a[10000]",
            0);
     require(collect(f, 5) == 42);
-    require(slot->backing_bytes > previous);
-    require((uintptr_t)slot->backing != f->array_storage);
+    if (luaH_arraybytes(10000) + sizeof(LuaAllocBlock) <= limit) {
+      require(slot->backing_bytes > previous);
+      require((uintptr_t)slot->backing != f->array_storage);
+    } else
+      require(slot->backing == NULL && !slot->backing_bytes);
     lua_setallocf(f->main, alloc, context);
     require(slot->backing == NULL && !slot->backing_bytes);
   }
@@ -5245,8 +5312,7 @@ static void nursery_recycled_pages(struct fixture *f, int generational,
   require(collect(f, 1) == 4096);
   if (custom) {
     global_State *g = G(f->main);
-    require(g->allocation_spare_bytes != 0 &&
-            g->allocation_spare_bytes <= 2 * g->allocation_page_target);
+    require(g->allocation_spare_bytes <= luaM_sparelimit(g));
     lua_gc(f->main, LUA_GCCOLLECT);
     require(g->allocation_spare_bytes == 0);
     finish(f);

@@ -11,6 +11,9 @@
 #include "lstring.h"
 #include "ltableaccess.h"
 
+_Static_assert(LUA_PACKAGE_BINDING_HINTS == 0 || LUA_PACKAGE_BINDING_HINTS == 1,
+               "package binding hints must be 0 or 1");
+
 l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   LuaStringCache *cache = L->strcache;
   uintptr_t address = cast(uintptr_t, name);
@@ -113,6 +116,7 @@ int luaA_readregistryfield (lua_State *L, const char *name, TValue *result) {
   return readregistryfield(L, name, result, 1);
 }
 
+#if LUA_PACKAGE_BINDING_HINTS
 /* A package name has one registry binding per VM. Copy the weak hint
 ** before following either pointer. Its sequence protects the copy, while
 ** the registry and partition versions protect the referenced objects. */
@@ -168,19 +172,28 @@ static int __attribute__((noinline)) refreshpackage (
     publishpackage(&g->package_registry[key], sequence, &field);
   return 1;
 }
+#endif
 
 luaAT_entry(, int, luaA_readpackageregistry,
             (lua_State *L, unsigned key, TValue *result), (L, key, result)) {
   global_State *g = G(L);
+  lua_assert(key < LUA_PACKAGE_REGISTRY_KEYS);
+#if LUA_PACKAGE_BINDING_HINTS
   LuaPackageBinding *cache = &g->package_registry[key];
   uint64_t binding = __atomic_load_n(&g->registry_sequence, __ATOMIC_ACQUIRE);
   uint64_t sequence = __atomic_load_n(&cache->sequence, __ATOMIC_ACQUIRE);
   LuaRegistryBinding field;
-  lua_assert(key < LUA_PACKAGE_REGISTRY_KEYS);
   if (readpackage(cache, sequence, &field) &&
       cachedbinding(g, &field, binding, result)) {
     luaC_tracevalue(L, result);
     return 1;
   }
   return refreshpackage(L, key, result, binding, sequence);
+#else
+  TValue registry;
+  return luaA_tryregistry(g, &registry) && ttistable(&registry) &&
+    luaH_readregistrykey(L, hvalue(&registry),
+                         __atomic_load_n(&g->package_keys[key], __ATOMIC_ACQUIRE),
+                         result, NULL);
+#endif
 }
