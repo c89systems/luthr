@@ -84,7 +84,7 @@ among slot-local records, shared records, idle stacks and unissued
 mappings. Each record is budgeted for a guarded native stack and the
 maximum reusable coroutine storage. Zero disables all of these reserves.
 An idle carrier releases the spare mappings and scheduler records after
-about one second of scheduler inactivity. It also drops the roots of
+15 minutes of scheduler inactivity. It also drops the roots of
 reusable coroutine stacks so the collector can reclaim them.
 
 `LUA_REGISTRY_FIELDS` sets the number of named binding hints on ordinary

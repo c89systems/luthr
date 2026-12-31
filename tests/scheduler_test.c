@@ -55,6 +55,7 @@ struct fixture {
   unsigned hash_route, hash_checked;
   int hash_expiry, hash_blocked, hash_release;
   int inspect_polls, shutting_down, parallel_check, deny;
+  int expire_spawn_idle;  /* scheduler mutex */
 };
 static struct fixture *fixture;
 static __thread int inspecting;
@@ -67,7 +68,7 @@ static unsigned fail_carrier_block;
 static int fail_mapping, fail_protection;
 /* One mapping can be released as several independent stacks and a suffix. */
 static size_t live_mapping_bytes;
-static int observe_idle, observe_recall, simulate_slice;
+static int observe_idle, observe_recall, simulate_slice, simulate_spawn_idle;
 static __thread uint64_t last_clock_ns;
 static unsigned recall_waits, recall_timeouts;
 static int observe_trace_pause, delay_return;
@@ -174,7 +175,8 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
     }
   }
   int status = __real_clock_gettime(clock, time);
-  if (!status && (observe_recall || simulate_slice) && clock == CLOCK_MONOTONIC)
+  if (!status && (observe_recall || simulate_slice || simulate_spawn_idle) &&
+      clock == CLOCK_MONOTONIC)
     last_clock_ns = (uint64_t)time->tv_sec * 1000000000 + time->tv_nsec;
   return status;
 }
@@ -184,6 +186,17 @@ int __real_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *,
                                   const struct timespec *);
 int __wrap_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
                                   const struct timespec *until) {
+  if (simulate_spawn_idle && mutex == &fixture->scheduler.mutex &&
+      fixture->scheduler.spawn_watcher != NULL &&
+      cond == &fixture->scheduler.spawn_watcher->changed) {
+    uint64_t deadline = (uint64_t)until->tv_sec * 1000000000 + until->tv_nsec;
+    require(deadline - last_clock_ns == UINT64_C(900) * 1000000000);
+    if (!fixture->expire_spawn_idle) {
+      int status = pthread_cond_wait(cond, mutex);
+      if (status != 0) return status;
+    }
+    return fixture->expire_spawn_idle ? ETIMEDOUT : 0;
+  }
   if ((observe_recall || simulate_slice) &&
       mutex == &fixture->scheduler.mutex &&
       fixture->scheduler.slot_watcher != NULL &&
@@ -4412,6 +4425,15 @@ static void await_unmapped(void *address) {
   require(errno == ENOMEM);
 }
 
+static void set_spawn_idle_expiry(struct fixture *f, int expired) {
+  LuaScheduler *s = &f->scheduler;
+  require(pthread_mutex_lock(&s->mutex) == 0);
+  f->expire_spawn_idle = expired;
+  if (expired && s->spawn_watcher != NULL)
+    require(pthread_cond_signal(&s->spawn_watcher->changed) == 0);
+  require(pthread_mutex_unlock(&s->mutex) == 0);
+}
+
 static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
   const char *burst =
     "local gate, done = coroutine.channel(), coroutine.channel(769) "
@@ -4423,6 +4445,7 @@ static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
     "return sum";
   LuaScheduler *s = &f->scheduler;
   void *spare[3] = {0};
+  simulate_spawn_idle = 1;
   init(f, slots);
   submit(f, 0, burst, 0);
   require(collect(f, 0) == 769);
@@ -4439,8 +4462,10 @@ static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
     require(spare[0] != NULL && spare[1] != NULL && spare[2] != NULL);
   require(pthread_mutex_unlock(&s->stack_mutex) == 0);
   require(pthread_mutex_unlock(&s->mutex) == 0);
+  set_spawn_idle_expiry(f, 1);
   for (unsigned i = 0; i < sizeof(spare) / sizeof(*spare); i++)
     if (spare[i] != NULL) await_unmapped(spare[i]);
+  set_spawn_idle_expiry(f, 0);
 
   /* Submit again after expiry. Its host-owned stack enters the reserve
    * only after every carrier has gone back to sleep. */
@@ -4458,11 +4483,18 @@ static void spawn_idle_reclaim(struct fixture *f, unsigned slots) {
     nanosleep(&(struct timespec){0, 1000000}, NULL);
   }
   require(collect(f, 1) == 42);
+  if (s->idle_stack_limit != 0) {
+    unsigned char resident;
+    require(mincore(mapping, 1, &resident) == 0);
+  }
+  set_spawn_idle_expiry(f, 1);
   await_unmapped(mapping);
+  set_spawn_idle_expiry(f, 0);
   submit(f, 2, burst, 0);
   require(collect(f, 2) == 769);
   await_spawn_retirement(f);
   finish(f);
+  simulate_spawn_idle = 0;
 }
 
 static void local_spawn_cache(struct fixture *f) {

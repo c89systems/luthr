@@ -35,7 +35,7 @@ enum {
   LOCAL_SPAWNS = 64,
   SPAWN_BATCH = 32,
   SPAWN_REFILL = 4,
-  SPAWN_IDLE_NS = 1000 * 1000 * 1000,
+  SPAWN_IDLE_SECONDS = 15 * 60,
   RETAINED_QUEUE_LOOKAHEAD = 16,
   NATIVE_SLOT_CHECK_NS = 100 * 1000
 };
@@ -2304,7 +2304,8 @@ static int hasspawnreserves (LuaScheduler *s) {
 static int waitspawnreserves (LuaCarrier *carrier) {
   LuaScheduler *s = carrier->scheduler;
   if (s->spawn_watcher != NULL || !hasspawnreserves(s)) return 0;
-  struct timespec until = deadlineafter(SPAWN_IDLE_NS);
+  struct timespec until = deadlineafter(0);
+  until.tv_sec += SPAWN_IDLE_SECONDS;
   uint64_t submitted = luaSC_submitted(s);
   int status;
   s->spawn_watcher = carrier;

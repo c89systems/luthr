@@ -373,7 +373,7 @@ stack mappings against `LUA_SPAWN_SPARE_LIMIT` at initialization.
 When a detached task needs a new native stack and the reserve is large
 enough, the scheduler maps up to 16 stacks together. Each stack has its
 own guard page at each end and can be released independently.
-One idle carrier checks the reserve after a one-second quiet interval.
+One idle carrier checks the reserve after a 15-minute quiet interval.
 New submissions defer reclamation. The carrier detaches idle records and
 mappings under their existing ownership rules, then releases the backing
 outside the scheduler locks. A slot in use keeps its reserve until a
