@@ -1154,6 +1154,16 @@ finds these coroutines through the object list. A refill can therefore
 leave unused slots untouched. The allocator initializes each block header
 when it reserves the slot and gives every new coroutine its own identity.
 
+Ordinary coroutines with default-sized initial stacks use the same
+fixed-width slab in scheduled and unscheduled execution. The state record
+and initial stack occupy corresponding slots in two arrays and retire as
+one allocation. The current allocation lease owns one active slab for
+this size class, capped at 64 KiB plus alignment padding. Empty slabs leave
+the directory through normal reclamation and return to the allocator.
+Oversized initial stacks and coroutines using custom allocator callbacks
+use separate backing. The lease serves the same role as the local span
+owner in the [Go allocator](https://go.dev/src/runtime/malloc.go).
+
 With the built-in allocator and multiple scheduler slots, a full-sized
 page in the sweep directory can enter its size class's reserve even
 when individual block returns empty it over several cycles. The allocator

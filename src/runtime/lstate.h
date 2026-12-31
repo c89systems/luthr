@@ -825,10 +825,6 @@ typedef struct global_State {
   pthread_mutex_t trace_mutex;  /* trace batch claims and publication */
   pthread_cond_t trace_changed;
   LuaWaiter *trace_waiters;  /* trace_mutex */
-  /* Only managed slots allocate coroutine records and stacks from slabs. */
-  pthread_mutex_t slot_allocation_mutex[LUA_ALLOC_SLOT_POOLS];
-  struct LuaAllocPage *slot_allocation_pages[LUA_ALLOC_SLOT_POOLS];
-  struct LuaAllocPage *slot_allocation_available[LUA_ALLOC_SLOT_POOLS];
   struct LuaAllocPage *allocation_spare[LUA_ALLOC_BINS + 1];  /* last bin: host stacks */
   struct LuaAllocPage **allocation_spare_tail[LUA_ALLOC_BINS + 1];
   size_t allocation_spare_bytes;

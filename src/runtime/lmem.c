@@ -210,30 +210,25 @@ l_sinline LuaUserdataCache *udatacache (LuaAllocationCache *cache) {
 l_sinline pthread_mutex_t *poolmutex (global_State *g, unsigned pool) {
   if (pool >= LUA_ALLOC_USERDATA_POOL)
     return &udatapools(g)->mutex[pool - LUA_ALLOC_USERDATA_POOL];
-  return pool < LUA_ALLOC_POOLS ? &g->allocation_mutex[pool]
-      : &g->slot_allocation_mutex[pool - LUA_ALLOC_POOLS];
+  return &g->allocation_mutex[pool];
 }
 
 l_sinline LuaAllocPage **poolpages (global_State *g, unsigned pool) {
   if (pool >= LUA_ALLOC_USERDATA_POOL)
     return &udatapools(g)->pages[pool - LUA_ALLOC_USERDATA_POOL];
-  return pool < LUA_ALLOC_POOLS ? &g->allocation_pages[pool]
-      : &g->slot_allocation_pages[pool - LUA_ALLOC_POOLS];
+  return &g->allocation_pages[pool];
 }
 
 l_sinline LuaAllocPage **poolavailable (global_State *g, unsigned pool) {
   if (pool >= LUA_ALLOC_USERDATA_POOL)
     return &udatapools(g)->available[pool - LUA_ALLOC_USERDATA_POOL];
-  return pool < LUA_ALLOC_POOLS ? &g->allocation_available[pool]
-      : &g->slot_allocation_available[pool - LUA_ALLOC_POOLS];
+  return &g->allocation_available[pool];
 }
 
 l_sinline LuaAllocPage **cachepage (LuaAllocationCache *cache, unsigned pool) {
   if (pool >= LUA_ALLOC_USERDATA_POOL)
     return &udatacache(cache)->pages[pool - LUA_ALLOC_USERDATA_POOL];
-  if (pool < LUA_ALLOC_POOLS) return &cache->pages[pool];
-  lua_assert(cache->slot_pages != NULL);
-  return &cache->slot_pages->pages[pool - LUA_ALLOC_POOLS];
+  return &cache->pages[pool];
 }
 
 unsigned luaMP_sweepcount (global_State *g) {
@@ -306,7 +301,7 @@ int luaM_initpools (lua_State *L, size_t budget) {
   g->allocation_return_epoch = 0;
   g->allocation_epoch = 0;
   g->allocation_busy = 0;
-  for (i = 0; i < LUA_ALLOC_TOTAL_POOLS; i++) {
+  for (i = 0; i < LUA_ALLOC_POOLS; i++) {
     *poolavailable(g, i) = NULL;
     *poolpages(g, i) = NULL;
     status = pthread_mutex_init(poolmutex(g, i), NULL);
@@ -327,7 +322,7 @@ void luaM_destroypools (lua_State *L) {
              G(L)->allocation_retired == NULL &&
              G(L)->allocation_returning == NULL &&
              G(L)->allocation_busy == 0 && G(L)->allocation_spare_bytes == 0);
-  for (i = 0; i < LUA_ALLOC_TOTAL_POOLS; i++) {
+  for (i = 0; i < LUA_ALLOC_POOLS; i++) {
     lua_assert(*poolavailable(G(L), i) == NULL);
     lua_assert(*poolpages(G(L), i) == NULL);
     lua_assert(i >= LUA_ALLOC_BINS || G(L)->sweep_pages[i] == NULL);
@@ -350,7 +345,7 @@ void luaM_destroypools (lua_State *L) {
 ** retiring a cache that could have been visible to a reclaimer. */
 static void attachpage (LuaAllocationCache *cache, unsigned pool,
                         LuaAllocPage *page) {
-  _Static_assert(LUA_ALLOC_TOTAL_POOLS + LUA_ALLOC_USERDATA_BINS <= 64,
+  _Static_assert(LUA_ALLOC_POOLS + LUA_ALLOC_USERDATA_BINS <= 64,
                  "allocation pool mask too small");
   lua_assert(page->owner == NULL && *cachepage(cache, pool) == NULL);
   cache->used_pools |= UINT64_C(1) << pool;
@@ -804,7 +799,7 @@ static void reclaimpages (lua_State *L, int complete) {
     }
     {
       unsigned pool;
-      unsigned end = LUA_ALLOC_TOTAL_POOLS +
+      unsigned end = LUA_ALLOC_POOLS +
                      (udatapools(g) != NULL ? LUA_ALLOC_USERDATA_BINS : 0);
       for (pool = 0; pool < end; pool++)
         for (page = *poolpages(g, pool); page != NULL; page = page->next)
@@ -1578,8 +1573,6 @@ static size_t growcache (lua_State *L, LuaAllocationCache *cache, unsigned pool,
     return requested;
   if (cache->growth_epoch != luaC_traceepoch(cache->global)) {
     memset(cache->growth, 0, sizeof(cache->growth));
-    if (cache->slot_pages != NULL)
-      memset(cache->slot_pages->growth, 0, sizeof(cache->slot_pages->growth));
     if (udatacache(cache) != NULL)
       memset(udatacache(cache)->growth, 0, sizeof(udatacache(cache)->growth));
     cache->growth_epoch = luaC_traceepoch(cache->global);
@@ -1587,8 +1580,7 @@ static size_t growcache (lua_State *L, LuaAllocationCache *cache, unsigned pool,
   if (pool >= LUA_ALLOC_USERDATA_POOL)
     growth = &udatacache(cache)->growth[pool - LUA_ALLOC_USERDATA_POOL];
   else
-    growth = pool < LUA_ALLOC_POOLS ? &cache->growth[pool]
-        : &cache->slot_pages->growth[pool - LUA_ALLOC_POOLS];
+    growth = &cache->growth[pool];
   bytes = minimum << *growth;
   if (bytes > LUA_ALLOC_PAGE_MAX) bytes = LUA_ALLOC_PAGE_MAX;
   while (bytes < requested && bytes < LUA_ALLOC_PAGE_MAX) {
@@ -1934,9 +1926,9 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
     return allocatepooled(L, size, cast_uint(luaMP_binbytes(bin)),
                           bin + poolbase, emergency);
   }
-  if (tag == LUA_TTHREAD && size == luaE_inlinebytes(BASIC_STACK_SIZE) && hasslotpages(L)) {
-    /* A slot can reuse the fixed-size backing across ordinary coroutines.
-    ** Collector records and larger initial stacks use separate storage. */
+  if (tag == LUA_TTHREAD && size == luaE_inlinebytes(BASIC_STACK_SIZE)) {
+    /* Ordinary coroutines share this fixed-width slab under the current
+    ** allocation lease. Collector records and larger stacks use separate storage. */
     size_t width = sizeof(LuaAllocBlock);
     unsigned blockbytes = cast_uint(((sizeof(LX) + width - 1) / width) * width);
     void *block;

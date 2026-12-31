@@ -41,15 +41,13 @@ typedef struct LuaWorldScope {
 #define LUA_ALLOC_TABLE_POOL 12  /* bare tables with page-local first cells */
 #define LUA_ALLOC_BINS (LUA_ALLOC_TABLE_POOL + 1)
 #define LUA_ALLOC_HOST_THREAD_POOL (2 * LUA_ALLOC_BINS)
-#define LUA_ALLOC_POOLS (LUA_ALLOC_HOST_THREAD_POOL + 1)
 /* Ordinary objects, call frames, coroutine records, stacks and array blocks. */
-#define LUA_ALLOC_THREAD_POOL LUA_ALLOC_POOLS
+#define LUA_ALLOC_THREAD_POOL (LUA_ALLOC_HOST_THREAD_POOL + 1)
 #define LUA_ALLOC_STACK_POOL (LUA_ALLOC_THREAD_POOL + 1)
 #define LUA_ALLOC_STACK_CLASSES 6
 #define LUA_ALLOC_ARRAY_POOL (LUA_ALLOC_STACK_POOL + LUA_ALLOC_STACK_CLASSES)
-#define LUA_ALLOC_SLOT_POOLS (2 + LUA_ALLOC_STACK_CLASSES)
-#define LUA_ALLOC_TOTAL_POOLS (LUA_ALLOC_POOLS + LUA_ALLOC_SLOT_POOLS)
-#define LUA_ALLOC_USERDATA_POOL LUA_ALLOC_TOTAL_POOLS
+#define LUA_ALLOC_POOLS (LUA_ALLOC_ARRAY_POOL + 1)
+#define LUA_ALLOC_USERDATA_POOL LUA_ALLOC_POOLS
 #define LUA_ALLOC_USERDATA_BINS 8
 
 typedef struct LuaUserdataCache {
@@ -64,8 +62,6 @@ typedef struct LuaSlotAllocPages {
   unsigned spare_count;
   uint64_t nursery_epoch;
   l_mem nursery_spend;  /* private turnover charge in this epoch */
-  struct LuaAllocPage *pages[LUA_ALLOC_SLOT_POOLS];
-  unsigned char growth[LUA_ALLOC_SLOT_POOLS];
   LuaUserdataCache userdata;
   union LuaAllocBlock *backing;
   size_t backing_bytes;
