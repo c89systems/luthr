@@ -241,7 +241,7 @@ static void private_cache(lua_State *L, struct fixture *f) {
 
   /* The first coroutine holds the VM loan. The second has room for a
      shallow call chain, but not a private page. Reuse it without growth. */
-  if (second->inline_stack) {
+  if (luaE_hostinline(second)) {
     f->cap = f->live + 512;
     for (int i = 0; i < 2; i++) {
       lua_pushcfunction(second, nested_call);

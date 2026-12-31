@@ -152,7 +152,7 @@ static void remove_publishers(lua_State *L) {
  * returns to managed execution. A second removal must not charge it again. */
 static void retire_batch(lua_State *L) {
   lua_State *co = lua_newthread(L);
-  if (co->inline_stack) {
+  if (luaE_hostinline(co)) {
     global_State *g = G(L);
     lua_newuserdatauv(co, 32, 0); /* prime the host page */
     lua_gc(L, LUA_GCCOLLECT);
@@ -606,7 +606,7 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   require(stacksize(moved) == 1024);
   require(trim_calls == 2);
   require(stacksize(large) < 1024 && lua_tointeger(large, -1) == 42);
-  if (large->inline_stack)
+  if (luaE_hostinline(large))
     require(luaE_inlinestack(large, large->stack.p));
   require(frames->call_bytes < frame_capacity &&
           stacksize(frames) == initial_size);
@@ -667,7 +667,7 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   for (int i = 0; i < 2; ++i) {
     require(lua_closethread(packed, NULL) == LUA_OK);
     require(lua_gettop(packed) == 0);
-    if (packed->inline_stack)
+    if (luaE_hostinline(packed))
       require(luaE_inlinestack(packed, packed->stack.p));
     require(lua_checkstack(packed, 80));
     for (int j = 1; j <= 80; ++j)

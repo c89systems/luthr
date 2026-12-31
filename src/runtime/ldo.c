@@ -473,11 +473,11 @@ static int resizestack (lua_State *L, lua_State *owner, int newsize,
   if (newsize == stacksize(L)) return 1;
 #endif
   /* Reset and idle trimming can reuse the storage that remains part of
-  ** the host thread even after the value stack has grown out of it. */
-  if (L->inline_stack && newsize <= HOST_STACK_SIZE) {
-    newstack = luaE_hoststack(L);
+  ** the coroutine even after the value stack has grown out of it. */
+  if (L->stack_storage != LUA_STACK_SEPARATE && newsize <= luaE_inlinecapacity(L)) {
+    newstack = luaE_stackbacking(L);
     if (L->stack.p == newstack) return 1;
-    newsize = HOST_STACK_SIZE;
+    newsize = luaE_inlinecapacity(L);
   }
   else
     newstack = cast(StkId, luaM_allocstack(owner,
@@ -2826,7 +2826,7 @@ static int endresume (lua_State *L, TStatus status, int *nresults) {
   /* Overlapping host calls can finish with partially occupied private
   ** pages. Relinquish the free slots at normal completion, even if the
   ** host keeps the stack and its results rooted until a later call. */
-  if (status == LUA_OK && L->inline_stack && !L->host_cache &&
+  if (status == LUA_OK && luaE_hostinline(L) && !L->host_cache &&
       L->allocation != NULL && !L->native_depth && !L->task_owner &&
       luaX_execution(L) == NULL)
     luaM_releasecache(L, L->allocation);

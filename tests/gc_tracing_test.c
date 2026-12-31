@@ -83,12 +83,27 @@ static void pause_builder(struct closure_builder *builder) {
   require(pthread_mutex_unlock(&builder->mutex) == 0);
 }
 
+static void pause_thread_builder(lua_State *L, struct closure_builder *builder) {
+  LuaWorldScope scope = luaW_detach(L);
+  pause_builder(builder);
+  luaW_attach(L, scope);
+}
+
 void *__real_luaM_malloc_(lua_State *, size_t, int);
 void *__wrap_luaM_malloc_(lua_State *L, size_t size, int tag) {
   struct closure_builder *builder = building_closure;
-  if (builder != NULL && L == builder->worker && !builder->thread_build &&
-      size == sizeof(UpVal))
-    pause_builder(builder);
+  if (builder != NULL && L == builder->worker) {
+    if (!builder->thread_build && size == sizeof(UpVal))
+      pause_builder(builder);
+    if (builder->thread_build && tag == LUA_TTHREAD &&
+        size == luaE_inlinebytes(BASIC_STACK_SIZE)) {
+      void *block;
+      if (builder->fail) luaM_error(L);
+      block = __real_luaM_malloc_(L, size, tag);
+      pause_thread_builder(L, builder);
+      return block;
+    }
+  }
   return __real_luaM_malloc_(L, size, tag);
 }
 
@@ -97,12 +112,9 @@ void *__wrap_luaM_allocstack(lua_State *L, size_t size, int emergency) {
   struct closure_builder *builder = building_closure;
   if (builder != NULL && L == builder->worker && builder->thread_build &&
       size == (BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(StackValue)) {
-    LuaWorldScope scope;
     if (builder->fail)
       return NULL;
-    scope = luaW_detach(L);
-    pause_builder(builder);
-    luaW_attach(L, scope);
+    pause_thread_builder(L, builder);
   }
   return __real_luaM_allocstack(L, size, emergency);
 }
@@ -853,9 +865,14 @@ static int create_child(lua_State *L) {
   return 1;
 }
 
-static void thread_construction_error(void) {
+static void *forward_allocator(void *ud, void *memory, size_t old, size_t size) {
+  return luaL_alloc(ud, memory, old, size);
+}
+
+static void thread_construction_error(int custom) {
   lua_State *L = newstate();
   struct closure_builder builder = {0};
+  if (custom) lua_setallocf(L, forward_allocator, NULL);
   builder.worker = L;
   builder.thread_build = builder.fail = 1;
   lua_pushcfunction(L, create_child);
@@ -1576,8 +1593,10 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "closure_builder") == 0 ||
            strcmp(argv[1], "thread_builder") == 0)
     closure_construction(strcmp(argv[1], "thread_builder") == 0);
-  else if (strcmp(argv[1], "thread_builder_error") == 0)
-    thread_construction_error();
+  else if (strcmp(argv[1], "thread_builder_error") == 0) {
+    thread_construction_error(0);
+    thread_construction_error(1);
+  }
   else if (strcmp(argv[1], "resurrected_weak") == 0)
     resurrected_weak();
   else if (strcmp(argv[1], "intern") == 0 || strcmp(argv[1], "cache") == 0)

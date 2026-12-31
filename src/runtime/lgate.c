@@ -1196,7 +1196,7 @@ int luaX_joinpair (lua_State *owner, lua_State *other) {
   other->admission = &owner->participation;
   /* Dormancy also certifies that a withdrawn inline stack has no storage
   ** to clean up. Consume that proof before it can execute again. */
-  if (expected == LUA_GATE_DORMANT && other->inline_stack)
+  if (expected == LUA_GATE_DORMANT && luaE_hostinline(other))
     luaW_enrollpeer(other);
   luaC_checksnapshot(other);
   preparecall(other, context);

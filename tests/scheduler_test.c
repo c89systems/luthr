@@ -4200,9 +4200,17 @@ static int join_children(lua_State *L) {
   for (int i = 0; i < 2; i++) {
     children[i].thread = lua_newthread(L);
     LuaWorldScope scope = luaW_suspendapi();
-    require(luaL_loadstring(children[i].thread,
-                            i == 0 ? "order = order*10+1; return 1"
-                                   : "order = order*10+2; return 1") == LUA_OK);
+    lua_pushinteger(children[i].thread, i + 1);
+    luaW_restoreapi(scope);
+  }
+  for (int i = 0; i < 2; i++) {
+    lua_State *child = children[i].thread;
+    LuaWorldScope scope = luaW_suspendapi();
+    require(lua_checkstack(child, 256));
+    require(lua_gettop(child) == 1 && lua_tointeger(child, 1) == i + 1);
+    require(lua_closethread(child, L) == LUA_OK && lua_gettop(child) == 0);
+    require(luaL_loadstring(child, i == 0 ? "order = order*10+1; return 1"
+                                         : "order = order*10+2; return 1") == LUA_OK);
     luaW_restoreapi(scope);
   }
   luaSC_runworkers(L, &fixture->scheduler, children, 2, NULL);

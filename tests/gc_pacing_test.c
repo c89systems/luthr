@@ -508,7 +508,7 @@ static void bounded_marking(const char *kind) {
 /* A stop must find an unfinished host batch even when its only objects
  * occupy existing page slots. The stack can continue building its result. */
 static void stop_host_batch(lua_State *collector, lua_State *child) {
-  if (!child->inline_stack)
+  if (!luaE_hostinline(child))
     return;
   lua_lock(collector);
   luaW_stop(collector);
@@ -565,7 +565,7 @@ static void sweep_growth(void) {
     text[0] = (char)(i + 1);
     lua_pushlstring(child, text, sizeof(text));
   }
-  if (child->inline_stack) {
+  if (luaE_hostinline(child)) {
     require(luaM_shareddebt(parent) < 0);
     require(luaM_shareddebt(child) < 0);
   }
@@ -596,7 +596,7 @@ static void sweep_growth(void) {
   luaM_free_(L, during_mark, CONTROL_BYTES);
   luaM_free_(L, after_mark, CONTROL_BYTES);
   lua_unlock(L);
-  if (child->inline_stack) {
+  if (luaE_hostinline(child)) {
     require(lua_rawgeti(child, record, 1) == LUA_TUSERDATA);
     require(*(unsigned char *)lua_touserdata(child, -1) == 42);
   }
@@ -1382,7 +1382,7 @@ static void host_minor(void) {
   require(parent != NULL);
   lua_gc(parent, LUA_GCGEN);
   lua_State *L = lua_newthread(parent);
-  if (!L->inline_stack) {
+  if (!luaE_hostinline(L)) {
     lua_close(parent);
     return;
   }

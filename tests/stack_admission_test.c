@@ -352,7 +352,7 @@ static void host_pop(lua_State *parent, struct fixture *fixture) {
   require(lua_tointeger(child, -1) == 41);
   lua_pop(child, 1);
   lua_gc(parent, LUA_GCCOLLECT);
-  if (child->inline_stack && luaC_kind(G(parent)) == KGC_GENMINOR) {
+  if (luaE_hostinline(child) && luaC_kind(G(parent)) == KGC_GENMINOR) {
     fixture->state = child;
     require(child->participation.previous == NULL);
     wake_dormant(parent, fixture, 0);
@@ -434,6 +434,11 @@ static void borrowed_dormant(lua_State *parent, struct fixture *fixture) {
   wake_dormant(parent, fixture, 0);
   require(lua_resume(fixture->state, NULL, 1, &results) == LUA_OK);
   require(results == 1 && lua_tointeger(fixture->state, -1) == 1);
+  require(lua_checkstack(fixture->state, 256));
+  require(lua_tointeger(fixture->state, -1) == 1);
+  require(lua_closethread(fixture->state, parent) == LUA_OK);
+  if (fixture->state->stack_storage != LUA_STACK_SEPARATE)
+    require(luaE_inlinestack(fixture->state, fixture->state->stack.p));
 
   lua_pushcfunction(parent, inspect_enrolled);
   lua_setglobal(parent, "inspect_enrolled");

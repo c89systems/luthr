@@ -89,7 +89,7 @@ static unsigned takepage (global_State *g, LuaSweepWork *work, unsigned limit) {
     /* A short directory walk can leave enough of the request to
     ** return the withheld stack batch. Charge inspected pages first. */
     if (plan->pending.objects.detached &&
-        limit - work->count >= LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread)) {
+        limit - work->count >= LUA_ALLOC_PAGE_MAX / luaE_inlinebytes(HOST_STACK_SIZE)) {
       limit -= work->count;
       work->count = 0;
     }
@@ -224,7 +224,7 @@ static void claim (lua_State *L, LuaSweepWork *work, unsigned limit, int shared)
     if (plan->pending.objects.detached != NULL) {
       /* This list came from one bounded claim. Like a page, transfer
       ** it as a unit and count its records during the unlocked scan. */
-      if (limit >= LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread)) {
+      if (limit >= LUA_ALLOC_PAGE_MAX / luaE_inlinebytes(HOST_STACK_SIZE)) {
         work->detached = plan->pending.objects.detached;
         plan->pending.objects.detached = NULL;
         work->count = 1;

@@ -141,8 +141,8 @@ LUAI_FUNC void *luaM_tryalloc (lua_State *L, size_t size);
 LUAI_FUNC void *luaM_trycode (lua_State *L, size_t size, size_t alignment);
 LUAI_FUNC void luaM_freecode (lua_State *L, void *memory, size_t size, void *owner);
 /* Bounded allocation from an admitted owner's enrolled page. */
-struct LuaHostThread;
-LUAI_FUNC struct LuaHostThread *luaM_tryhostthread (lua_State *L, int refill);
+struct LX;
+LUAI_FUNC struct LX *luaM_tryhostthread (lua_State *L, int refill);
 LUAI_FUNC void *luaM_trycachedobject (lua_State *L, size_t size);
 /* Bounded allocation for backing bytes, with no collector header. */
 LUAI_FUNC void *luaM_tryhostbytes (lua_State *L, size_t size);

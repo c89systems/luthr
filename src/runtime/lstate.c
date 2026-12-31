@@ -129,7 +129,7 @@ static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
 ** the to-be-closed list. */
 void luaE_prepareframes (lua_State *L) {
   StkId slot;
-  lua_assert(L->inline_stack && L->ci == &L->base_ci &&
+  lua_assert(luaE_hostinline(L) && L->ci == &L->base_ci &&
              L->base_ci.next == NULL && L->call_blocks == NULL);
   _Static_assert(LUA_VNIL == 0, "a cleared slot must be nil");
   linkframes(&L->base_ci, L->frames, 2);
@@ -155,7 +155,7 @@ CallInfo *luaE_extendCI (lua_State *L, int err) {
   /* A shallow host stack without a loan need not pin a private page
   ** and directory for its first block. The pool still handles deeper
   ** calls and allocation pressure, including the emergency retry. */
-  if (L->inline_stack && !L->call_blocks && !L->host_cache &&
+  if (luaE_hostinline(L) && !L->call_blocks && !L->host_cache &&
       L->allocation == NULL && luaX_execution(L) == NULL)
     block = cast(LuaCallBlock *, luaM_tryalloc(L, bytes));
   if (block == NULL)
@@ -469,7 +469,8 @@ l_sinline void clearstate (lua_State *L, size_t start, size_t end) {
 ** preinitialize a thread with consistent values without allocating
 ** any memory (to avoid errors)
 */
-l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant, int host) {
+l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant,
+                               lu_byte storage) {
   /* Preserve the allocation header. The gate has its own initializer,
   ** and the inline frames are initialized when they are linked. */
   clearstate(L, offsetof(lua_State, allowhook), offsetof(lua_State, stack_gate));
@@ -481,17 +482,18 @@ l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant, int h
   L->nursery_epoch = NURSERY_TAG;
   L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
   L->task_nursery = LUA_NURSERY_INACTIVE;
-  L->inline_stack = cast_byte(host);
+  L->stack_storage = storage;
   L->participation.thread = L;
   L->admission = &L->participation;
   L->poll_remaining = 1024;
-  if (!host) linkframes(&L->base_ci, L->frames, 2);
+  if (storage != LUA_STACK_HOST) linkframes(&L->base_ci, L->frames, 2);
   luaX_initgate(&L->stack_gate, dormant);
 }
 
 
 static size_t threadbytes (lua_State *L) {
-  return L->inline_stack ? sizeof(LuaHostThread) : sizeof(LX);
+  return L->stack_storage == LUA_STACK_SEPARATE ? sizeof(LX)
+       : luaE_inlinebytes(cast_sizet(luaE_inlinecapacity(L)));
 }
 
 lu_mem luaE_threadsize (lua_State *L) {
@@ -605,7 +607,7 @@ static void lendhostcache (lua_State *L) {
 ** Reborrow on demand without replacing a private cache or interfering
 ** with a suspended call, callback registration or managed activation. */
 void luaE_reborrowhostcache (lua_State *L) {
-  lua_assert(L->inline_stack && !L->host_cache);
+  lua_assert(luaE_hostinline(L) && !L->host_cache);
   if (L->strcache == NULL && L->ci == &L->base_ci &&
       L->status == LUA_OK && !L->native_depth && !L->resume_active &&
       !L->close_active && !L->reclaiming && L->errorJmp == NULL &&
@@ -703,17 +705,21 @@ static void exposethread (lua_State *L, lua_State *thread, LuaNativeRoot *anchor
 }
 
 #if defined(LUA_PRIVATE_SPAWN)
-/* Allocate both blocks before publishing a coroutine. Emergency collection
-** can run while the state block is still raw storage. No collector gate or
-** protected call is needed to clean up a failed stack allocation. */
+/* Finish allocating before publishing any part of the coroutine. Builtin
+** allocation can place a small initial value stack in the same backing.
+** A collector or an oversized initial frame uses the separate layout. */
 static lua_State *newthread (lua_State *L, int collector, int entries,
                              LuaNativeRoot *anchor) {
   int size = collector ? 0 : initialstacksize(L, entries);
-  LX *storage = cast(LX *, luaM_newobject(L, LUA_TTHREAD, sizeof(LX)));
+  int embedded = size == BASIC_STACK_SIZE &&
+                 G(L)->allocator.function == luaAL_builtin;
+  LX *storage = cast(LX *, luaM_newobject(L, LUA_TTHREAD,
+                           embedded ? luaE_inlinebytes(BASIC_STACK_SIZE) : sizeof(LX)));
   StkId stack = NULL;
   lua_State *thread = &storage->l;
   GCObject *object;
-  if (!collector) {
+  if (embedded) stack = luaE_managedstack(storage);
+  else if (!collector) {
     stack = cast(StkId, luaM_allocstack(L,
                   (size + EXTRA_STACK) * sizeof(StackValue), 1));
     if (l_unlikely(stack == NULL)) {
@@ -725,7 +731,8 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   object = obj2gco(thread);
   object->next = NULL;
   luaC_initmark(object, luaC_newmark(G(L)));
-  preinit_thread(thread, G(L), entries != 0, 0);
+  preinit_thread(thread, G(L), entries != 0,
+                 embedded ? LUA_STACK_INLINE : LUA_STACK_SEPARATE);
   thread->participation.collector = collector;
   if (!collector) {
     inheritthread(L, thread, 1);
@@ -772,7 +779,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   o = luaC_newobjdt(L, LUA_TTHREAD, sizeof(LX), offsetof(LX, l));
   L1 = gco2th(o);
   exposethread(L, L1, anchor);
-  preinit_thread(L1, g, entries != 0, 0);
+  preinit_thread(L1, g, entries != 0, LUA_STACK_SEPARATE);
   /* No safepoint has exposed this fresh gate. Retain it while stack allocation
   ** can park the parent, so a concurrent scanner cannot read partial bounds.
   ** The parent supplies participation; the child must not add an active entry
@@ -852,16 +859,16 @@ void luaE_resetspawn (lua_State *L, lua_State *thread, int entries) {
 static __attribute__((hot, noinline, aligned(128))) lua_State *hostthread (
     lua_State *L, int bounded) {
   global_State *g = G(L);
-  LuaHostThread *storage = luaM_tryhostthread(L, !bounded);
+  LX *storage = luaM_tryhostthread(L, !bounded);
   lua_State *thread;
   if (storage == NULL) return NULL;
-  thread = &storage->body.l;
+  thread = &storage->l;
   thread->tt = LUA_VTHREAD;
   luaC_initmark(obj2gco(thread), luaC_newmark(g));
   thread->next = NULL;
-  preinit_thread(thread, g, 0, 1);
+  preinit_thread(thread, g, 0, LUA_STACK_HOST);
   inheritthread(L, thread, 1);
-  installstack(thread, storage->stack, HOST_STACK_SIZE, 0, 1);
+  installstack(thread, luaE_inlinebase(storage), HOST_STACK_SIZE, 0, 1);
   /* A top-level host stack may borrow from the VM's host cache. */
   if (L->errorJmp == NULL) lendhostcache(thread);
   luaW_publishhost(thread);
@@ -972,7 +979,7 @@ void luaE_freethread (lua_State *L, lua_State *L1) {
 ** allocator can return its storage without suspending the sweep claim. */
 lu_mem luaE_freedetached (lua_State *L, lua_State *thread) {
 #if defined(LUA_PRIVATE_SPAWN)
-  lua_assert(!thread->inline_stack && thread->participation.previous == NULL &&
+  lua_assert(!luaE_hostinline(thread) && thread->participation.previous == NULL &&
              thread->openupval == NULL && thread->allocation == NULL);
   if (G(L)->allocator.function == luaAL_builtin && thread->policy == NULL) {
     lu_mem bytes = luaE_threadsize(thread);
@@ -1047,7 +1054,7 @@ lua_State *luaE_newstate (lua_Alloc f, void *ud, unsigned seed, size_t budget) {
   g->shrink_strings = 0;
   g->young_work = LUA_YOUNG_SURVIVOR;
   g->native_loop_bytes = 0;
-  preinit_thread(L, g, 0, 0);
+  preinit_thread(L, g, 0, LUA_STACK_SEPARATE);
   L->allocation = &g->main_allocation;
   memset(L->allocation, 0, sizeof(*L->allocation));
   L->allocation->global = g;

@@ -1708,7 +1708,7 @@ static __attribute__((noinline)) void createtablelocked (
     lua_State *L, unsigned asize, unsigned hsize) {
   Table *t;
   lua_lock(L);
-  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
+  if (luaE_hostinline(L) && !L->host_cache) luaE_reborrowhostcache(L);
   if (asize == 0 && hsize == 0 && !isLua(L->ci) &&
       (L->host_cache || (L->task_owner != NULL && L->native_depth != 0 &&
                          luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))))
@@ -2553,7 +2553,7 @@ static __attribute__((noinline)) void *newuserdatalocked (
   Udata *u;
   void *result;
   lua_lock(L);
-  if (L->inline_stack && !L->host_cache) luaE_reborrowhostcache(L);
+  if (luaE_hostinline(L) && !L->host_cache) luaE_reborrowhostcache(L);
   api_check(L, 0 <= nuvalue && nuvalue < SHRT_MAX, "invalid value");
   u = luaS_newudata(L, size, cast(unsigned short, nuvalue));
   setuvalue(L, s2v(L->top.p), u);

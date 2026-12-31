@@ -61,28 +61,32 @@ separately borrow the VM's [host allocation cache](#allocation-and-garbage-colle
 for objects it creates. Each call creates a distinct Lua thread, even
 when the allocator reuses storage from a collected thread.
 
-The embedded value stack holds twice the space counted as live for an
-idle base frame, matching the collector's trim target. A larger call can
-move the stack into a separate allocation. When `lua_closethread` resets
-the coroutine or the collector trims it back to this size, the runtime
-reuses the embedded storage. It preserves live values, including an error
-object returned by close, and retargets the frame pointers before releasing
-the separate allocation.
+The embedded host value stack holds twice the space counted as live for an
+idle base frame, matching the collector's trim target. With the builtin
+allocator, an ordinary coroutine also stores its default-size value stack
+with the coroutine state. Managed allocation pages pack the coroutine
+records together and place their initial value stacks in a trailing array.
+Each record and its stack slot have the same lifetime. Either stack can grow
+into a separate allocation.
+When `lua_closethread` resets the coroutine or the collector trims it to fit,
+the runtime reuses the embedded storage. It preserves live values, including
+an error object returned by close, and retargets the frame pointers before
+releasing the separate allocation.
 
 The bounded constructor requires the main stack to be on a publisher
 list and its current page to have a free block. It checks GC pressure
 before taking the block. If the check or reservation fails,
-managed entry checks for collector work and can refill the page or fall
-back to separate allocations. The cost of `lua_newthread` can therefore
-include collection work triggered by earlier calls.
+managed entry checks for collector work and can refill the page or use the
+ordinary constructor. The cost of `lua_newthread` can therefore include
+collection work triggered by earlier calls.
 
-With separate allocations, the default build reserves storage for the
-coroutine and its initial value stack before publishing the child. An
-emergency collection can run while the coroutine storage is still an
-unpublished block. If the stack allocation fails, the runtime releases that
-block before raising the memory error. Configured thread hooks retain
-protected construction so the hook can observe its rooted child and raise
-an error during initialization.
+The ordinary constructor reserves both the coroutine and its value stack
+before publishing the child. A custom allocator or large initial frame uses
+separate storage. An emergency collection can run while the coroutine storage
+is still an unpublished block. If the stack allocation fails, the runtime
+releases that block before raising the memory error. Configured thread hooks
+retain protected construction so the hook can observe its rooted child and
+raise an error during initialization.
 
 The main stack publishes the inline child's participation record before
 returning it. The bounded push clears the main stack's top-relative
@@ -102,15 +106,15 @@ or allocation debt. An atomic removal fails if a scanner took the
 batch or the main stack published another child first.
 
 Withdrawal leaves the coroutine dormant. Its Lua identity, references
-and GC ownership are unchanged. An inline child re-enrolls before executing
+and GC ownership are unchanged. An inline host child re-enrolls before executing
 again, consuming the retirement proof established during withdrawal.
 A managed caller holding both stack gates can borrow an ordinary dormant
 child while one admission covers both root ranges. Independent entry or
 publication of an operation root enrolls the child under the world mutex.
 Status observations can borrow dormant stacks directly.
 
-When an inline child becomes unreachable, the sweeper checks the stack gate
-and value reservations under the world mutex. If the gate is still
+When an inline host child becomes unreachable, the sweeper checks the stack
+gate and value reservations under the world mutex. If the gate is still
 dormant and unreserved, withdrawal already established that the stack
 can be returned directly. Reentered children need the full storage
 and participation checks.
@@ -1584,8 +1588,8 @@ through unlinking a capture from its owner. Remaining unreachable stacks
 wait until the upvalue batches finish, then undergo the same eligibility
 checks. In that thread phase, the same batch claim can also unlink an
 idle ordinary coroutine with no open cells, borrowers or private
-allocation cache. The worker queues its detached state and separate
-stack for normal reclamation outside the world mutex.
+allocation cache. The worker queues its detached state and any separate
+stack allocation for normal reclamation outside the world mutex.
 
 The worker walks the allocation list once, preserving order in both
 the detached and remaining lists. It reuses links within each run and

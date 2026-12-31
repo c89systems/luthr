@@ -781,7 +781,7 @@ static void resume_epoch(lua_State *state) {
    * retired storage. Check both immediate and delayed entry, then reuse. */
   lua_State *immediate = lua_newthread(state);
   lua_State *delayed = lua_newthread(state);
-  if (delayed->inline_stack)
+  if (luaE_hostinline(delayed))
     require(delayed->participation.storage_epoch == luaW_currentepoch(world));
   luaX_apienter(immediate);
   require(luaW_active(immediate->admission));

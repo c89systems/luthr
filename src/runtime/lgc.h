@@ -15,6 +15,33 @@
 #include "lstate.h"
 #include "lmempage.h"
 
+l_sinline StkId luaE_inlinebase (LX *body) {
+  return cast(StkId, cast_charp(body) + offsetof(LuaInlineThread, stack_alignment));
+}
+
+/* A managed slab enumerates thread records without stepping over their
+** registers. A record and its slot in the stack array have one lifetime. */
+l_sinline StkId luaE_managedstack (LX *body) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, body) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  if (page != NULL) {
+    lua_assert(page->pool == LUA_ALLOC_THREAD_POOL);
+    return cast(StkId, cast_charp(page) + luaMP_slotend(page) +
+                       luaMP_slotindex(page, block) * luaE_stackbytes(BASIC_STACK_SIZE));
+  }
+  return luaE_inlinebase(body);
+}
+
+l_sinline StkId luaE_stackbacking (lua_State *L) {
+  LX *body = cast(LX *, cast_charp(L) - offsetof(LX, l));
+  lua_assert(L->stack_storage != LUA_STACK_SEPARATE);
+  return luaE_hostinline(L) ? luaE_inlinebase(body) : luaE_managedstack(body);
+}
+
+l_sinline int luaE_inlinestack (lua_State *L, StkId stack) {
+  return L->stack_storage != LUA_STACK_SEPARATE && stack == luaE_stackbacking(L);
+}
+
 /* Allocation membership is independent of finalization and trace queues.
 ** The embedded main thread alone has no allocator prefix; it is always the
 ** last allocation and its header link is never used by other queues. */

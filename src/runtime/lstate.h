@@ -511,7 +511,7 @@ struct lua_State {
   unsigned require_slot;  /* one-based bucket hint for the loaded table */
   unsigned preload_slot;
   LuaAllocationCache *allocation;  /* fallback for work outside a slot or host lease */
-  lu_byte inline_stack;  /* initial stack lives in the thread allocation */
+  lu_byte stack_storage;  /* backing for the initial value stack */
   lu_byte trim_calls;  /* closed stack may release its warm frames at GC */
   lu_byte host_cache;  /* zero or the kind of loan from the VM */
   lu_byte nursery_pinned;  /* an incoming edge was recorded this epoch */
@@ -567,18 +567,23 @@ typedef struct LX {
 ** counts the function slot and one slot beyond the frame limit. */
 #define HOST_STACK_SIZE (2 * (1 + LUA_MINSTACK + 1))
 
-typedef struct LuaHostThread {
-  LX body;
-  StackValue stack[HOST_STACK_SIZE + EXTRA_STACK];
-} LuaHostThread;
+enum { LUA_STACK_SEPARATE, LUA_STACK_INLINE, LUA_STACK_HOST };
 
-l_sinline StkId luaE_hoststack (lua_State *L) {
-  lua_assert(L->inline_stack);
-  return cast(LuaHostThread *, cast_charp(L) - offsetof(LX, l))->stack;
+typedef struct LuaInlineThread {
+  LX body;
+  StackValue stack_alignment;  /* offset of the separately sized value array */
+} LuaInlineThread;
+
+#define luaE_stackbytes(size) (((size) + EXTRA_STACK) * sizeof(StackValue))
+#define luaE_inlinebytes(size) \
+  (offsetof(LuaInlineThread, stack_alignment) + luaE_stackbytes(size))
+
+l_sinline int luaE_hostinline (const lua_State *L) {
+  return L->stack_storage == LUA_STACK_HOST;
 }
 
-l_sinline int luaE_inlinestack (lua_State *L, StkId stack) {
-  return L->inline_stack && stack == luaE_hoststack(L);
+l_sinline int luaE_inlinecapacity (const lua_State *L) {
+  return luaE_hostinline(L) ? HOST_STACK_SIZE : BASIC_STACK_SIZE;
 }
 
 

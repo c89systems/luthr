@@ -198,7 +198,7 @@ static int detachidle (lua_State *L, lua_State *thread) {
   /* An inline stack can become dormant only by withdrawing a settled
   ** publication under a full stack reservation. The gate already proves
   ** that no owner or construction storage needs to be retired. */
-  if (word == LUA_GATE_DORMANT && thread->inline_stack) {
+  if (word == LUA_GATE_DORMANT && luaE_hostinline(thread)) {
     luaX_checkidlegate(gate);
     lua_assert(thread->participation.previous == NULL && detachable(thread) &&
                luaE_inlinestack(thread, thread->stack.p) && thread->policy == NULL &&
@@ -211,7 +211,7 @@ static int detachidle (lua_State *L, lua_State *thread) {
   if (!detachable(thread)) return 0;
   /* Inline bodies in this list can return directly to their page.
   ** Bodies with auxiliary host storage retain ordinary retirement. */
-  if (thread->inline_stack &&
+  if (luaE_hostinline(thread) &&
       (!luaE_inlinestack(thread, thread->stack.p) || thread->policy != NULL ||
        thread->call_blocks != NULL ||
        thread->strcache != NULL || luaC_taskrootbytes(thread) != 0))
@@ -257,7 +257,7 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
                __atomic_load_n(&o->marked, __ATOMIC_RELAXED) != LUA_TASK_PAGE_MARK);
     /* Ordinary stacks retire in the thread phase, after object work has
     ** settled. Inline stacks can return directly to the host page pool. */
-    if (detach && o->tt == LUA_VTHREAD && (threads || gco2th(o)->inline_stack) &&
+    if (detach && o->tt == LUA_VTHREAD && (threads || luaE_hostinline(gco2th(o))) &&
         (threads || luaC_unmarked(state, __atomic_load_n(&o->marked,
                                                           __ATOMIC_RELAXED))) &&
         detachidle(L, gco2th(o))) {
@@ -267,8 +267,8 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
       /* An inline stack is much larger than an ordinary sweep record.
       ** Limit the batch to one page's worth of stacks, preserving
       ** any smaller budget from the caller. */
-      if (gco2th(o)->inline_stack && count > LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread))
-        count = LUA_ALLOC_PAGE_MAX / sizeof(LuaHostThread);
+      if (luaE_hostinline(gco2th(o)) && count > LUA_ALLOC_PAGE_MAX / luaE_inlinebytes(HOST_STACK_SIZE))
+        count = LUA_ALLOC_PAGE_MAX / luaE_inlinebytes(HOST_STACK_SIZE);
     }
     else {
       if (*tail != o) *tail = o;

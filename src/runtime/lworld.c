@@ -196,7 +196,7 @@ void luaW_publishhost (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *part = &L->participation;
   LuaParticipation *head = __atomic_load_n(&world->incoming, __ATOMIC_RELAXED);
-  lua_assert(L->inline_stack && part->previous == NULL);
+  lua_assert(luaE_hostinline(L) && part->previous == NULL);
   /* A fresh stack has no borrowed storage. Publish its initial epoch
   ** with the participant. Managed entry still checks for a newer epoch. */
   part->storage_epoch = luaW_currentepoch(world);
@@ -307,7 +307,7 @@ l_sinline void settlewithdrawn (lua_State *L) {
 void luaW_unenroll (lua_State *L) {
   LuaWorld *world = &G(L)->world;
   LuaParticipation *participant = &L->participation;
-  if (L->inline_stack && participant->previous == NULL) {
+  if (luaE_hostinline(L) && participant->previous == NULL) {
     if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) & LUA_GATE_DORMANT)
       return;
     luaW_participants(world);

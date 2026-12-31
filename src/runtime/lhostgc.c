@@ -27,7 +27,7 @@ void luaC_pollhostthread (lua_State *L) {
 static int trywithdraw (lua_State *L) {
   global_State *g = G(L);
   LuaParticipation *part = &L->participation;
-  lua_assert(part->withdrawable && L->inline_stack && L->top.p == L->stack.p + 1);
+  lua_assert(part->withdrawable && luaE_hostinline(L) && L->top.p == L->stack.p + 1);
   if (__atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED) != LUA_GATE_STACK ||
       L->native_depth || L->status != LUA_OK ||
       L->host_cache || L->allocation || L->strcache || L->policy ||

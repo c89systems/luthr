@@ -128,9 +128,9 @@ void __wrap_luaC_scansweep(lua_State *state, LuaSweepWork *work) {
   int candidate = 0, detached_only = work->next == NULL;
   for (object = work->detached; object != NULL; object = luaC_allocnext(object)) {
     require(++detached <= LUA_TRACE_BATCH);
-    detached_inline += gco2th(object)->inline_stack != 0;
+    detached_inline += luaE_hostinline(gco2th(object));
   }
-  require(detached_inline * sizeof(LuaHostThread) <= LUA_ALLOC_PAGE_MAX);
+  require(detached_inline * luaE_inlinebytes(HOST_STACK_SIZE) <= LUA_ALLOC_PAGE_MAX);
   detached_total += detached;
   if (work->phase == SWEEP_THREADS && detached_limit)
     require(detached <= detached_limit);

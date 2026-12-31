@@ -3172,7 +3172,7 @@ static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
     lua_State *thread = gco2th(ready);
     GCObject *next = luaC_allocnext(ready);
     count++;
-    if (!thread->inline_stack) {
+    if (!luaE_hostinline(thread)) {
       work->freed += luaC_retiredetached(L, thread);
       ready = next;
       continue;
@@ -3183,7 +3183,7 @@ static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
     ** allocation prefix already holds the untagged page address. */
     LuaAllocPage *owner = cast(LuaAllocPage *, luaMP_header(block));
     lua_assert(owner == luaMP_page(block));
-    lua_assert(thread->inline_stack && luaC_alloclink(ready) == &block->block.link.object);
+    lua_assert(luaE_hostinline(thread) && luaC_alloclink(ready) == &block->block.link.object);
     ready = next;
     lua_assert(thread->storage_retired == NULL && thread->storage_bytes == 0);
     lua_assert(owner != NULL && owner->pool == LUA_ALLOC_HOST_THREAD_POOL);
@@ -3192,7 +3192,7 @@ static void sweepdetachedthreads (lua_State *L, LuaSweepWork *work) {
       returnswept(L, work, page, &returned);
       page = owner;
     }
-    linkreturn(&returned, block, sizeof(LuaHostThread));
+    linkreturn(&returned, block, luaE_inlinebytes(HOST_STACK_SIZE));
   }
   returnswept(L, work, page, &returned);
   /* Mixed claims already count the detached and ordinary objects. */

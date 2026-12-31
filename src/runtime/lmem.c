@@ -1118,6 +1118,7 @@ l_sinline size_t finalizerbytes (unsigned blockbytes, unsigned pool) {
 }
 
 l_sinline size_t slotmetadata (unsigned blockbytes, unsigned pool) {
+  if (pool == LUA_ALLOC_THREAD_POOL) return luaE_stackbytes(BASIC_STACK_SIZE);
   return finalizerbytes(blockbytes, pool) +
          (pool == LUA_ALLOC_TABLE_POOL ? LUA_TABLE_PAGE_INLINE : 0);
 }
@@ -1137,6 +1138,8 @@ static void preparepage (LuaAllocPage *page,
                  "first array slot fits the page layout");
   _Static_assert(sizeof(Table) % _Alignof(LuaAllocBlock) == 0,
                  "bare table slots preserve allocation alignment");
+  _Static_assert(_Alignof(LuaAllocBlock) >= _Alignof(StackValue),
+                 "slab payload aligns coroutine registers");
   lua_assert(blockbytes % _Alignof(LuaAllocBlock) == 0);
   page->local = NULL;
   page->remote = 0;
@@ -1836,8 +1839,7 @@ static void *allocatepooled (lua_State *L, size_t size, unsigned blockbytes,
   }
   page = *cachepage(cache, pool);
   block = page != NULL ? takeblock(page) : NULL;
-  lua_assert(size <= blockbytes ||
-             (pool == LUA_ALLOC_TABLE_POOL && size == LUA_TABLE_BARE_BYTES));
+  lua_assert(size <= blockbytes + slotmetadata(blockbytes, pool));
   if (block == NULL) {
     page = refill(L, blockbytes, pool, emergency);
     if (page == NULL) return NULL;
@@ -1860,8 +1862,8 @@ l_sinline void *trycachedblock (lua_State *L, size_t size, int collectable) {
 #if defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
 __attribute__((optimize("Os")))
 #endif
-LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
-  size_t size = sizeof(LuaHostThread);
+LX *luaM_tryhostthread (lua_State *L, int refill) {
+  size_t size = luaE_inlinebytes(HOST_STACK_SIZE);
   unsigned pool = LUA_ALLOC_HOST_THREAD_POOL;
   LuaAllocPage *page;
   LuaAllocBlock *block;
@@ -1869,14 +1871,14 @@ LuaHostThread *luaM_tryhostthread (lua_State *L, int refill) {
   if (refill) {
     size_t width = sizeof(LuaAllocBlock);
     unsigned bytes = cast_uint(((size + width - 1) / width) * width);
-    return cast(LuaHostThread *, allocatepooled(L, size, bytes, pool, 0));
+    return cast(LX *, allocatepooled(L, size, bytes, pool, 0));
   }
   page = L->allocation->pages[pool];
   if (page == NULL || !luaW_ensurepublisher(L)) return NULL;
   block = luaM_localblock(page);
   if (block == NULL) return NULL;
   luaM_chargehostthread(L, size);
-  return cast(LuaHostThread *, block + 1);
+  return cast(LX *, block + 1);
 }
 
 void *luaM_trycachedobject (lua_State *L, size_t size) {
@@ -1932,13 +1934,12 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
     return allocatepooled(L, size, cast_uint(luaMP_binbytes(bin)),
                           bin + poolbase, emergency);
   }
-  if (tag == LUA_TTHREAD && hasslotpages(L)) {
-    /* Coroutine records have one uniform layout. Unlike host-side creation,
-    ** managed creation can amortize these pages across all tasks on a slot. */
+  if (tag == LUA_TTHREAD && size == luaE_inlinebytes(BASIC_STACK_SIZE) && hasslotpages(L)) {
+    /* A slot can reuse the fixed-size backing across ordinary coroutines.
+    ** Collector records and larger initial stacks use separate storage. */
     size_t width = sizeof(LuaAllocBlock);
     unsigned blockbytes = cast_uint(((sizeof(LX) + width - 1) / width) * width);
     void *block;
-    lua_assert(size == sizeof(LX));
     block = allocatepooled(L, size, blockbytes, LUA_ALLOC_THREAD_POOL, 0);
     if (block != NULL) return block;
   }
