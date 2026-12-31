@@ -143,7 +143,8 @@ luaAT_entry(, void, luaC_snapshotproto,
 ** retains it even if the coroutine replaces or drops the directory. Older
 ** and newborn buffers still have new payload to trace when already marked. */
 static void __attribute__((noinline))
-publishtaskroots (lua_State *L, lua_State *thread, uint64_t epoch) {
+publishtaskroots (lua_State *L, lua_State *thread, const LuaTaskHeap *heap,
+                  uint64_t epoch) {
   global_State *g = G(L);
   LuaRootSnapshot *snapshot = cast(LuaRootSnapshot *, *luaC_taskrootallocation(thread));
   unsigned state;
@@ -155,9 +156,9 @@ publishtaskroots (lua_State *L, lua_State *thread, uint64_t epoch) {
   lua_assert(!testbit(marked, QUEUEDBIT));
   snapshot->marked_bytes = luaC_unmarked(state, marked)
     ? luaC_rootsnapshotbytes(snapshot->capacity) : 0;
-  snapshot->count = thread->task_root_count;
+  snapshot->count = heap->root_count;
   lua_assert(snapshot->count <= snapshot->capacity);
-  memcpy(snapshot + 1, thread->task_roots, snapshot->count * sizeof(uintptr_t));
+  memcpy(snapshot + 1, heap->roots, snapshot->count * sizeof(uintptr_t));
   snapshot->next_root = 0;
   snapshot->epoch = epoch;
   setmarked(snapshot, cast_byte(luaC_stamp(state, marked) | bitmask(QUEUEDBIT)));
@@ -207,7 +208,6 @@ static void tracestack (lua_State *L, lua_State *thread) {
 ** heap barrier; they do not need a second, globally paused traversal. */
 unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
   uint64_t epoch = luaC_traceepoch(G(L));
-  StkId slot;
   LuaNativeRoot *root;
   LuaSharingRoots *sharing;
   UpVal *upvalue;
@@ -215,12 +215,14 @@ unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
   if (__atomic_load_n(&thread->trace_snapshot, __ATOMIC_ACQUIRE) == epoch)
     return 0;
   luaC_traceobject(L, obj2gco(thread));
-  if (l_unlikely(thread->task_root_capacity > LUA_TASK_DIRECT_ROOTS))
-    publishtaskroots(L, thread, epoch);
-  else if (luaC_hastaskheap(thread)) {
-    unsigned i;
-    for (i = 0; i < thread->task_root_count; i++)
-      luaC_traceobject(L, luaC_taskrootat(thread, i));
+  const LuaTaskHeap *heap = luaC_taskheap(thread);
+  if (heap != NULL) {
+    if (l_unlikely(heap->root_capacity > LUA_TASK_DIRECT_ROOTS))
+      publishtaskroots(L, thread, heap, epoch);
+    else if (heap->objects != NULL || heap->page_list != NULL) {
+      for (unsigned i = 0; i < heap->root_count; i++)
+        luaC_traceobject(L, luaC_taskrootat(thread, i));
+    }
   }
   if (thread->stack.p != NULL) tracestack(L, thread);
   for (root = thread->native_roots; root != NULL; root = root->previous) {
@@ -245,10 +247,13 @@ unsigned luaC_snapshot (lua_State *L, lua_State *thread) {
     luaC_snapshotproto(L, proto);
   }
   if (thread->stack.p != NULL) {
-    /* Obsolete slots must not retain dangling payloads after this cycle.
-    ** Registers live across a safepoint were published through top first. */
-    for (slot = thread->top.p; slot < thread->stack_last.p + EXTRA_STACK; slot++)
-      setnilvalue2s(slot);
+    /* A dormant stack under an anonymous inspection has no execution
+    ** that can widen top. Its next admission clears the unused slots. */
+    unsigned dormant = LUA_GATE_DORMANT | LUA_GATE_STACK;
+    if (thread != L && (__atomic_load_n(&thread->stack_gate.word, __ATOMIC_RELAXED)
+                        & dormant) == dormant)
+      thread->stack_clear_pending = 1;
+    else luaE_clearstacktail(thread);
   }
   else thread->trace_trimmed = epoch;  /* no value stack to trim */
   thread->trace_bytes = luaE_threadsize(thread);

@@ -143,7 +143,6 @@ void luaX_initgate (LuaStackGate *gate, int dormant) {
 #if defined(__arm__)
   gate->result_view = 0;
 #endif
-  for (i = 0; i < LUA_NATIVE_ARGUMENTS; i++) gate->arguments[i] = 0;
 }
 
 void __attribute__((cold)) luaX_fencenativevalues (void) {
@@ -186,17 +185,12 @@ void __attribute__((cold)) luaX_waitvalues (LuaStackGate *gate) {
     sched_yield();
 }
 
-void luaX_clearargumenttail (LuaStackGate *gate) {
-  unsigned i;
-  for (i = 2; i < LUA_NATIVE_ARGUMENTS; i++)
-    __atomic_store_n(&gate->arguments[i], 0, __ATOMIC_RELEASE);
-}
-
 l_sinline LUA_ARM_INLINE int trygate (LuaStackGate *gate, LuaStackWord *expected,
-                       uintptr_t desired, int order) {
-  while ((*expected & ~LUA_GATE_OFFER_MASK) == 0) {
+                                     uintptr_t desired, LuaStackWord idle) {
+  while ((*expected & ~(LUA_GATE_OFFER_MASK | idle)) == 0) {
     if (__atomic_compare_exchange_n(&gate->word, expected, desired | *expected,
-                                     0, order, __ATOMIC_RELAXED)) return 1;
+                                     0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+      return 1;
   }
   return 0;
 }
@@ -206,7 +200,7 @@ static void reserve (lua_State *L, NativeStackContext *context,
   LuaStackGate *gate = &L->stack_gate;
   LuaStackWord expected = 0;
   uintptr_t desired = cast(uintptr_t, context) | active;
-  if (!trygate(gate, &expected, desired, __ATOMIC_SEQ_CST)) {
+  if (!trygate(gate, &expected, desired, 0)) {
     LuaWorld *world = &G(L)->world;
     LuaGateWaiter wait = {NULL};
     /* Recursive entry is a boundary error. Waiting would deadlock. */
@@ -263,15 +257,12 @@ l_noipa int luaX_tryreserve (lua_State *target) {
   LuaStackGate *gate = &target->stack_gate;
   LuaThreadContext *thread = &thread_context;
   NativeStackContext *context = luaE_resolvestack(thread);
-  LuaStackWord expected = 0;
+  LuaStackWord expected = __atomic_load_n(&gate->word, __ATOMIC_RELAXED);
   uintptr_t owner = cast(uintptr_t, context);
-  if (trygate(gate, &expected, owner, __ATOMIC_SEQ_CST)) {
-    luaX_claimstack(gate);
+  if (trygate(gate, &expected, owner, LUA_GATE_DORMANT)) {
+    if (!(expected & LUA_GATE_DORMANT)) luaX_claimstack(gate);
     return 1;
   }
-  if (expected == LUA_GATE_DORMANT &&
-      __atomic_compare_exchange_n(&gate->word, &expected, owner | LUA_GATE_DORMANT,
-                                  0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
   return luaX_gateowner(expected) == context ? 2 : 0;
 }
 
@@ -302,12 +293,15 @@ void luaX_endreserve (lua_State *target, int reservation) {
   }
 }
 
-static void preparecall (lua_State *L, NativeStackContext *context) {
+static void preparecall (lua_State *L, NativeStackContext *context,
+                          int materialize) {
   LuaPolicy *policy = luaX_contextpolicy(context);
+  if (l_unlikely(L->stack_clear_pending &&
+                 (materialize || L->host_userdata || policy || L->policy)))
+    luaE_clearstacktail(L);
   /* A managed operation can store userdata outside the construction
   ** list. Hand the whole batch to shared GC before allowing such a store. */
   if (l_unlikely(L->host_userdata)) luaC_endconstruction(L);
-  if (l_unlikely(L->base_ci.next == NULL)) luaE_prepareframes(L);
   if (policy != NULL || L->policy != NULL) {
     LuaExecution *execution = context->execution;
     if (policy == NULL && execution != NULL && execution->empty_policy == G(L))
@@ -351,7 +345,7 @@ l_sinline LUA_ARM_INLINE int tryresume (lua_State *L, NativeStackContext *contex
         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
     luaX_claimstack(&L->stack_gate);
     reenterworld(L);
-    preparecall(L, context);
+    preparecall(L, context, 1);
     return 1;
   }
   return 0;
@@ -371,7 +365,7 @@ l_noipa void luaX_lockstate (lua_State *L) {
     execution->managed_depth = 0;
   }
   lockstate(L, context);
-  preparecall(L, context);
+  preparecall(L, context, 1);
 }
 
 l_sinline void publishoffer (lua_State *L, NativeStackContext *context,
@@ -544,7 +538,25 @@ l_sinline int reclaimstack (lua_State *L, NativeStackContext *context,
 
 l_sinline void attachstack (lua_State *L, NativeStackContext *context) {
   lockstate(L, context);
-  preparecall(L, context);
+  preparecall(L, context, 1);
+}
+
+void luaX_admitread (lua_State *L, NativeStackContext *context) {
+  LuaStackWord expected = 0;
+  lua_assert(context->execution == NULL && context->api_region == NULL);
+  if (trygate(&L->stack_gate, &expected,
+              cast(uintptr_t, context) | LUA_GATE_MANAGED, 0)) {
+    /* No other stack borrower can enter between the read and admission.
+    ** Drop the storage ticket before servicing a raced world request. */
+    luaX_clearframeview(&L->stack_gate);
+    luaX_leavesharedread(L);
+    reenterworld(L);
+  }
+  else {
+    luaX_leavesharedread(L);
+    lockstate(L, context);
+  }
+  preparecall(L, context, 1);
 }
 
 static void attach (lua_State *L, const LuaWorldScope *scope,
@@ -598,45 +610,6 @@ void luaW_publishresults (lua_State *L, int results) {
   }
 }
 
-void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
-                                    unsigned dynamic) {
-  lua_assert(dynamic != 0 && (dynamic >> LUA_NATIVE_ARGUMENTS) == 0);
-  /* A method with literal arguments can leave only its receiver to pack.
-  ** Recheck the live slot, including when the same site changes receivers. */
-  if ((dynamic & 1u) && ttisfulluserdata(s2v(arguments))) {
-    __atomic_store_n(&gate->arguments[0], luaX_packuserdata(uvalue(s2v(arguments))),
-                     __ATOMIC_RELEASE);
-    if (--dynamic == 0) return;
-  }
-  do {
-    unsigned slot = cast_uint(__builtin_ctz(dynamic));
-    __atomic_store_n(&gate->arguments[slot], luaW_packargument(s2v(arguments + slot)),
-                     __ATOMIC_RELEASE);
-    dynamic &= dynamic - 1;
-  } while (dynamic != 0);
-}
-
-/* The ordinary stack remains authoritative. Once it is exposed, a pure
-** observation can linearize at the read of its packed argument. Clear the
-** observations before any owner can change the corresponding stack slots. */
-luaAT_entry(, void, luaW_publishnativearguments,
-            (lua_State *L, StkId func), (L, func)) {
-  StkId args = func + 1;
-  ptrdiff_t count = L->top.p - args;
-  ptrdiff_t i, limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
-#if defined(__arm__)
-  /* The bounded file writer prepares its arguments under the stack ticket.
-  ** Calls that need observations can use the live stack. */
-  if (ttislcf(s2v(func)) && fvalue(s2v(func)) == luaB_filewrite) {
-    lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
-    return;
-  }
-#endif
-  for (i = 0; i < limit; i++)
-    __atomic_store_n(&L->stack_gate.arguments[i], luaW_packargument(s2v(args + i)),
-                     __ATOMIC_RELEASE);
-}
-
 /* A reusable frame with no inherited heap or API scope can be published
 ** before dispatch. A worker needs a pinned permit. An external provider
 ** already owns its native thread for the entire protected callback. */
@@ -674,10 +647,6 @@ luaAT_entry(, NativeStackContext *, luaW_trynativeframe,
   lua_assert(context == luaQ_ownertoken());
   luaD_initframe(L, ci, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   L->private_spawn = 0;
-  if (L->top.p == func + 3 && ttistable(s2v(func + 1)) &&
-      ttisshrstring(s2v(func + 2)))
-    luaX_publishfield(&L->stack_gate, func + 1);
-  else luaW_publishnativearguments(L, func);
   if (L->native_depth == 0) prefernativecarrier(L);
   L->native_depth++;
   if (execution != NULL) execution->native_depth++;
@@ -752,7 +721,7 @@ l_sinline uintptr_t apienter (lua_State *L, NativeStackContext *context) {
 
 l_noipa void luaX_apienter (lua_State *L) {
   uintptr_t owner = apienter(L, luaE_resolvestack(&thread_context));
-  if (owner != 0) preparecall(L, cast(NativeStackContext *, owner));
+  if (owner != 0) preparecall(L, cast(NativeStackContext *, owner), 1);
 }
 
 static void releaseaftertrace (lua_State *L, uintptr_t reservation) {
@@ -769,7 +738,7 @@ static int promotecall (lua_State *L, NativeStackContext *context) {
     if (execution != NULL && !luaQ_tryentermanaged(execution)) return 0;
     managestack(L, context);
   }
-  preparecall(L, context);
+  preparecall(L, context, 1);
   return 1;
 }
 
@@ -833,7 +802,6 @@ luaAT_entry(static __attribute__((noinline)), int, enterothercall,
         const Proto *p = scalarcallee(L, nargs, nresults, &func);
         bounded = 1;
         if (p != NULL) {
-          luaX_invalidatearguments(&L->stack_gate);
           if (trydetachedscalar(L, func, p, nargs, nresults, context)) {
             luaX_leavebounded(L);
             return 1;
@@ -846,11 +814,10 @@ luaAT_entry(static __attribute__((noinline)), int, enterothercall,
     /* Stack-only reservations do not delay trace arming. Promote before
     ** executing anything that needs a managed slot or table storage. */
     expected = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
-    if (trygate(&L->stack_gate, &expected, LUA_GATE_STACK, __ATOMIC_SEQ_CST)) {
+    if (trygate(&L->stack_gate, &expected, LUA_GATE_STACK, 0)) {
       int traced = 0;
       if (bounded) {
         /* Advertise the full claim before retiring our bounded ticket. */
-        luaX_invalidatearguments(&L->stack_gate);
         luaX_leavebounded(L);
       }
       else luaX_claimstack(&L->stack_gate);
@@ -874,7 +841,7 @@ luaAT_entry(static __attribute__((noinline)), int, enterothercall,
     else if (bounded) luaX_leavebounded(L);  /* a competing owner joins it */
   }
   owner = apienter(L, context);
-  if (owner != 0) preparecall(L, cast(NativeStackContext *, owner));
+  if (owner != 0) preparecall(L, cast(NativeStackContext *, owner), 1);
   return 0;
 }
 
@@ -946,7 +913,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
     ** one step. A missed claim still gets the ordinary scalar probe. */
     if (execution != NULL && status == NULL && !context->compiled_reentry &&
         !context->scalar_reentry && reclaimstack(L, context, 0)) {
-      preparecall(L, context);
+      preparecall(L, context, 1);
       return 0;
     }
     if (context->compiled_reentry) {
@@ -1007,13 +974,7 @@ luaAT_entry(l_noipa, int, luaX_callenter,
           *status = luaD_pcallfields(L, context, nresults);
           return 1;
         }
-        /* A Lua closure without a read or scalar plan needs the VM.
-        ** Skip probing for a native trampoline and a scalar body. The
-        ** protected caller reloads the actual callee under the gate. */
-        if (result == LUA_READ_MANAGED) {
-          attachstack(L, context);
-          return 0;
-        }
+        if (result == LUA_READ_MANAGED) return 0;
       }
       bounded = luaX_tryobserve(L, 0);
       if (bounded && luaD_trynativepcall(L, context, nargs, nresults, status))
@@ -1096,7 +1057,7 @@ l_noipa int luaX_valuecall (lua_State *L, uintptr_t owner) {
     }
     managestack(L, context);
   }
-  if (owner != 0) preparecall(L, luaX_boundcontext(L));
+  if (owner != 0) preparecall(L, luaX_boundcontext(L), 1);
   return 1;
 }
 
@@ -1128,8 +1089,8 @@ l_noipa void luaX_lockpair (lua_State *first, lua_State *second) {
   luaW_activate(first);
   luaW_enter(first);
   if (second != first) luaC_checksnapshot(second);
-  preparecall(first, context);
-  if (second != first) preparecall(second, context);
+  preparecall(first, context, 1);
+  if (second != first) preparecall(second, context, 1);
 }
 
 void luaX_unlockpair (lua_State *first, lua_State *second) {
@@ -1145,24 +1106,39 @@ void luaX_unlockpair (lua_State *first, lua_State *second) {
   luaQ_leavemanaged(execution);
 }
 
+/* Keep the active admission and its allocation batch with the owner. */
+l_sinline void endborrow (lua_State *owner, lua_State *peer,
+                          NativeStackContext *context) {
+  lua_assert(owner->admission == &owner->participation &&
+             peer->admission == &owner->participation &&
+             owner->stack_peer == peer && peer->stack_peer == owner);
+  if (luaM_hasdebt(peer)) luaM_flushdebt(peer);
+  owner->stack_peer = peer->stack_peer = NULL;
+  peer->admission = &peer->participation;
+  release(peer, context, 0);
+}
+
+void luaX_endborrow (lua_State *owner, lua_State *peer) {
+  endborrow(owner, peer, luaX_boundcontext(owner));
+}
+
 void luaX_transferpair (lua_State *caller, lua_State *callee) {
   lua_State *active = caller->admission->thread;
   NativeStackContext *context = luaX_boundcontext(active);
   lua_assert(caller->stack_peer == callee && callee->stack_peer == caller);
-  if (active == caller) luaW_enrollpeer(callee);
-  luaM_publishdebt(active);
-  caller->stack_peer = callee->stack_peer = NULL;
-  caller->admission = &caller->participation;
-  callee->admission = &callee->participation;
-  if (active == callee)
-    release(caller, context, 0);
-  else {
-    /* Advertise the new mutator before withdrawing the old one. Entry
-    ** rechecks any collector request which raced this handoff. */
-    luaW_activate(callee);
-    release(caller, context, LUA_GATE_MANAGED);
-    luaW_enter(callee);
+  if (active == callee) {
+    endborrow(callee, caller, context);
+    return;
   }
+  lua_assert(active == caller);
+  luaW_enrollpeer(callee);
+  luaM_publishdebt(caller);
+  caller->stack_peer = callee->stack_peer = NULL;
+  callee->admission = &callee->participation;
+  /* Advertise the new mutator before withdrawing the old one. */
+  luaW_activate(callee);
+  release(caller, context, LUA_GATE_MANAGED);
+  luaW_enter(callee);
 }
 
 void luaX_releaseparent (lua_State *child) {
@@ -1176,30 +1152,32 @@ void luaX_releaseparent (lua_State *child) {
 
 int luaX_joinpair (lua_State *owner, lua_State *other) {
   NativeStackContext *context = luaX_boundcontext(owner);
-  LuaStackWord expected = 0;
   LuaStackGate *gate = &other->stack_gate;
+  LuaStackWord expected, idle = 0;
   lua_assert(owner != other && owner->admission == &owner->participation &&
              owner->stack_peer == NULL);
   if (l_unlikely(owner->wake_head != NULL)) luaSC_flushwakes(owner);
   /* The suspended caller is enrolled. Never wait in reverse gate order. */
   /* The owner covers both root ranges. A borrowed dormant stack joins
   ** the directory only when it needs independent admission or roots. */
-  if (!trygate(gate, &expected, cast(uintptr_t, context), __ATOMIC_SEQ_CST) &&
-      (expected != LUA_GATE_DORMANT || !luaW_active(owner->admission) ||
-       !__atomic_compare_exchange_n(&gate->word, &expected,
-          cast(uintptr_t, context) | LUA_GATE_DORMANT,
-          0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))) return 0;
-  luaX_claimstack(gate);
+  expected = __atomic_load_n(&gate->word, __ATOMIC_RELAXED);
+  if ((expected & LUA_GATE_DORMANT) && luaW_active(owner->admission))
+    idle = LUA_GATE_DORMANT;
+  if (!trygate(gate, &expected, cast(uintptr_t, context), idle)) return 0;
+  /* A dormant stack already excludes bounded access and native views. */
+  if (!(expected & LUA_GATE_DORMANT)) luaX_claimstack(gate);
   lua_assert(other->admission == &other->participation && other->stack_peer == NULL);
   owner->stack_peer = other;
   other->stack_peer = owner;
   other->admission = &owner->participation;
   /* Dormancy also certifies that a withdrawn inline stack has no storage
   ** to clean up. Consume that proof before it can execute again. */
-  if (expected == LUA_GATE_DORMANT && luaE_hostinline(other))
+  if ((expected & LUA_GATE_DORMANT) && luaE_hostinline(other))
     luaW_enrollpeer(other);
   luaC_checksnapshot(other);
-  preparecall(other, context);
+  /* The bounded resume can finish using the live slots alone. A path that
+  ** enters execution clears the deferred suffix at its own boundary. */
+  preparecall(other, context, 0);
   return 1;
 }
 

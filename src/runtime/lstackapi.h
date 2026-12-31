@@ -94,22 +94,6 @@ l_sinline uint64_t luaX_packshort (TString *string) {
   return luaX_packstring(getshrstr(string), string->shrlen, LUA_VSHRSTR);
 }
 
-/* Field dispatch has validated the receiver and key. Keep the actual
-** values in the C frame and publish the same observations as a generic call. */
-l_sinline void luaX_publishreceiver (LuaStackGate *gate, StkId arguments) {
-  lua_assert(ttistable(s2v(arguments)));
-  UNUSED(arguments);
-  __atomic_store_n(&gate->arguments[0], LUA_ARGUMENT_TAG(LUA_VTABLE),
-                   __ATOMIC_RELEASE);
-}
-
-l_sinline void luaX_publishfield (LuaStackGate *gate, StkId arguments) {
-  luaX_publishreceiver(gate, arguments);
-  lua_assert(ttisshrstring(s2v(arguments + 1)));
-  __atomic_store_n(&gate->arguments[1], luaX_packshort(tsvalue(s2v(arguments + 1))),
-                   __ATOMIC_RELEASE);
-}
-
 l_sinline int luaX_argumenttag (uint64_t argument) {
   return cast_int(argument >> LUA_ARGUMENT_TAG_SHIFT) - 1;
 }
@@ -138,17 +122,6 @@ l_sinline lua_Integer luaX_argumentinteger (uint64_t argument) {
                   LUA_ARGUMENT_SIGN);
 }
 
-l_sinline LUA_ARM_INLINE void luaX_invalidatearguments (LuaStackGate *gate) {
-  if (l_unlikely(__atomic_load_n(&gate->arguments[0], __ATOMIC_RELAXED))) {
-    /* Published arguments occupy a contiguous prefix. Field calls use
-    ** only the receiver and key, so the rest of the array is already idle. */
-    __atomic_store_n(&gate->arguments[0], 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&gate->arguments[1], 0, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&gate->arguments[2], __ATOMIC_RELAXED))
-      luaX_clearargumenttail(gate);
-  }
-}
-
 /* A native ticket replaces the result marker on entry. Publish both
 ** positions before the marker, including the absent second result. */
 l_sinline void luaX_setresults (LuaStackGate *gate, uint64_t top, uint64_t second) {
@@ -162,7 +135,6 @@ l_sinline void luaX_setresults (LuaStackGate *gate, uint64_t top, uint64_t secon
 l_sinline LUA_ARM_INLINE void luaX_claimstack (LuaStackGate *gate) {
   luaX_joinvalues(gate);
   luaX_clearframeview(gate);
-  luaX_invalidatearguments(gate);
 }
 
 /* Stack-only scopes can borrow stack slots, immutable payloads, and atomic
@@ -273,12 +245,6 @@ l_sinline __attribute__((always_inline)) int luaX_tryobservation (
 l_sinline __attribute__((always_inline)) int luaX_tryobserve (
     lua_State *L, unsigned requests) {
   return luaX_tryobservation(L, requests, NULL);
-}
-
-l_sinline int luaX_tryboundedscope (lua_State *L, unsigned requests) {
-  if (!luaX_tryobserve(L, requests)) return 0;
-  luaX_invalidatearguments(&L->stack_gate);
-  return 1;
 }
 
 l_sinline LUA_ARM_INLINE void luaX_leavesharedread (lua_State *L) {
@@ -403,12 +369,6 @@ l_sinline LUA_ARM_INLINE uintptr_t luaX_enterobservation (lua_State *L, int stac
   else if (carrier == NULL && luaX_tryobserve(L, 0)) return LUA_VALUE_BOUNDED;
 #endif
   return luaX_reservevalues(L);
-}
-
-l_sinline LUA_ARM_INLINE uintptr_t luaX_enterbounded (lua_State *L, int stackonly) {
-  uintptr_t owner = luaX_enterobservation(L, stackonly);
-  if (luaX_boundedowner(owner)) luaX_invalidatearguments(&L->stack_gate);
-  return owner;
 }
 
 l_sinline void luaX_valueleave (lua_State *L, uintptr_t owner) {

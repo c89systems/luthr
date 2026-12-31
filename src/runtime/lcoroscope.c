@@ -106,31 +106,33 @@ void luaO_unwind (LuaCoroutineScope *boundary) {
   }
 }
 
-int luaO_status (lua_State *L, lua_State *co) {
-  int status, reservation;
-  LuaWorldScope suspended = {0};
-  if (L == co) return LUA_CO_RUNNING;
-  reservation = luaX_tryreserve(co);
-  if (reservation == 0) {
-    suspended = luaW_suspendapi();
-    lua_lock(co);
-  }
+l_sinline int statusowned (lua_State *co) {
   if (__atomic_load_n(&co->task_owner, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL || co->resume_active ||
-      co->close_active || co->callback_active)
-    status = LUA_CO_NORMAL;
-  else if (co->status == LUA_YIELD)
-    status = LUA_CO_SUSPENDED;
-  else if (co->status != LUA_OK)
-    status = LUA_CO_DEAD;
-  else if (co->ci != &co->base_ci)
-    status = LUA_CO_NORMAL;
-  else
-    status = co->top.p == co->ci->func.p + 1 ? LUA_CO_DEAD : LUA_CO_SUSPENDED;
-  if (reservation == 0) {
-    lua_unlock(co);
-    luaW_restoreapi(suspended);
-  }
-  else luaX_endreserve(co, reservation);
+      co->close_active || co->callback_active) return LUA_CO_NORMAL;
+  if (co->status == LUA_YIELD) return LUA_CO_SUSPENDED;
+  if (co->status != LUA_OK) return LUA_CO_DEAD;
+  if (co->ci != &co->base_ci) return LUA_CO_NORMAL;
+  return co->top.p == co->ci->func.p + 1 ? LUA_CO_DEAD : LUA_CO_SUSPENDED;
+}
+
+int luaO_trystatus (lua_State *L, lua_State *co) {
+  int reservation, status;
+  if (L == co) return LUA_CO_RUNNING;
+  reservation = luaX_tryreserve(co);
+  if (reservation == 0) return -1;
+  status = statusowned(co);
+  luaX_endreserve(co, reservation);
+  return status;
+}
+
+int luaO_status (lua_State *L, lua_State *co) {
+  int status = luaO_trystatus(L, co);
+  if (status >= 0) return status;
+  LuaWorldScope suspended = luaW_suspendapi();
+  lua_lock(co);
+  status = statusowned(co);
+  lua_unlock(co);
+  luaW_restoreapi(suspended);
   return status;
 }

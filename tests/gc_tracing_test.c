@@ -96,7 +96,7 @@ void *__wrap_luaM_malloc_(lua_State *L, size_t size, int tag) {
     if (!builder->thread_build && size == sizeof(UpVal))
       pause_builder(builder);
     if (builder->thread_build && tag == LUA_TTHREAD &&
-        size == luaE_inlinebytes(BASIC_STACK_SIZE)) {
+        size == luaE_inlinebytes(luaE_managedcapacity())) {
       void *block;
       if (builder->fail) luaM_error(L);
       block = __real_luaM_malloc_(L, size, tag);
@@ -111,7 +111,7 @@ void *__real_luaM_allocstack(lua_State *, size_t, int);
 void *__wrap_luaM_allocstack(lua_State *L, size_t size, int emergency) {
   struct closure_builder *builder = building_closure;
   if (builder != NULL && L == builder->worker && builder->thread_build &&
-      size == (BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(StackValue)) {
+      size == luaE_stackbytes(luaE_managedcapacity())) {
     if (builder->fail)
       return NULL;
     pause_thread_builder(L, builder);
@@ -561,7 +561,7 @@ static void bounded_stack_after_snapshot(void) {
   lua_setmetatable(worker, 1);
 
   begin(L);
-  owner = luaX_enterbounded(worker, 1);
+  owner = luaX_enterobservation(worker, 1);
   require(owner == (LUA_VALUE_STACK | LUA_VALUE_TRACING));
   luaX_leaveboundedvalue(worker, owner);
   require(luaC_tracing(worker));

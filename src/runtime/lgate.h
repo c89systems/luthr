@@ -43,7 +43,7 @@ enum {
 };
 
 enum { LUA_GATE_VALUES = 1, LUA_GATE_SHARED_READ = 2 };
-enum { LUA_NATIVE_ARGUMENTS = 8, LUA_HOST_RESULTS = 2 };
+enum { LUA_HOST_RESULTS = 2 };
 /* Keep the result marker above frame depths and below the ARM argument
 ** and result tags. A new native claim consumes it in the same store. */
 enum { LUA_NATIVE_BUSY = 1, LUA_NATIVE_FRESH_STRING = 2,
@@ -67,10 +67,6 @@ enum { LUA_ARGUMENT_TAG_SHIFT = 58 };
 #if defined(__arm__)
 /* The stack size bound leaves this bit above every encoded frame depth. */
 #define LUA_NATIVE_RESULT UINT32_C(0x80000000)
-#define LUA_NATIVE_ARGUMENT_PAIR UINT32_C(0x40000000)
-enum { LUA_NATIVE_PAIR_TAG_SHIFT = 24 };
-#define LUA_NATIVE_PAIR_SIGN (UINT32_C(1) << 21)
-#define LUA_NATIVE_PAIR_MASK ((LUA_NATIVE_PAIR_SIGN << 1) - 1)
 #define LUA_NATIVE_STORAGE_TAG 3u
 #endif
 
@@ -104,7 +100,6 @@ typedef struct LuaStackGate {
   void *native_carrier;  /* published and retired by this native activation */
   LuaNativeState native_state;  /* claim, frame hint, or packed result */
   LuaStackWord values;  /* bounded stack claim */
-  uint64_t arguments[LUA_NATIVE_ARGUMENTS];  /* detached argument observations */
   uint64_t results[LUA_HOST_RESULTS];  /* top-relative host observations */
   struct LuaGateWaiter *head;
   struct LuaGateWaiter **tail;
@@ -146,7 +141,6 @@ l_sinline void luaX_checkidlegate (const LuaStackGate *gate) {
              gate->head == NULL && gate->values == 0 &&
              (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
              gate->native_carrier == NULL &&
-             gate->arguments[0] == 0 && gate->arguments[1] == 0 &&
              gate->tail == &gate->head);
   UNUSED(gate);
 }
@@ -154,7 +148,6 @@ l_sinline void luaX_checkidlegate (const LuaStackGate *gate) {
 LUAI_FUNC void luaX_waitvalues (LuaStackGate *gate);
 LUAI_FUNC void luaX_fencenativevalues (void);
 LUAI_FUNC void luaX_waitnativevalues (LuaStackGate *gate);
-LUAI_FUNC void luaX_clearargumenttail (LuaStackGate *gate);
 LUAI_FUNC void luaX_initcarrier (void);
 
 l_sinline int luaX_nativestorage (LuaNativeState state) {
@@ -194,9 +187,6 @@ l_sinline LUA_ARM_INLINE void luaX_setframeview (LuaStackGate *gate,
 
 l_sinline unsigned luaX_readframeview (const LuaStackGate *gate) {
   LuaNativeState view = __atomic_load_n(&gate->native_state, __ATOMIC_ACQUIRE);
-#if defined(__arm__)
-  if (view & LUA_NATIVE_ARGUMENT_PAIR) return 3;
-#endif
   return view >= LUA_NATIVE_RESULTS ? 0 : cast_uint(view) >> LUA_NATIVE_FRAME_SHIFT;
 }
 
@@ -253,6 +243,8 @@ LUAI_FUNC void luaX_apileave (lua_State *L);
 ** dispatch. A nonnull status permits a protected call to finish here. */
 LUAI_FUNC int luaX_callenter (lua_State *L, int nargs, int nresults,
                               TStatus *status);
+/* Consume a host storage ticket and return with managed admission. */
+LUAI_FUNC void luaX_admitread (lua_State *L, struct NativeStackContext *context);
 /* Nonblocking collector reservation. 0 means busy, 1 is a new reservation,
 ** and 2 means this execution already owns the target. The collector remains
 ** admitted on its own state throughout a reservation. */
@@ -261,6 +253,7 @@ LUAI_FUNC int luaX_trytracestack (lua_State *target);
 LUAI_FUNC void luaX_endreserve (lua_State *target, int reservation);
 LUAI_FUNC void luaX_lockpair (lua_State *first, lua_State *second);
 LUAI_FUNC void luaX_unlockpair (lua_State *first, lua_State *second);
+LUAI_FUNC void luaX_endborrow (lua_State *owner, lua_State *peer);
 /* Keep the execution slot when transferring from a pair to its callee.
 ** Joining the suspended caller at return never waits on its gate. */
 LUAI_FUNC void luaX_transferpair (lua_State *caller, lua_State *callee);

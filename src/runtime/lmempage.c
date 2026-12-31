@@ -41,14 +41,16 @@ l_sinline uint64_t blockoffset (LuaAllocPage *page, LuaAllocBlock *block) {
   return offset;
 }
 
-void luaMP_collectpage (LuaAllocPage *page) {
+l_sinline int collectreturns (LuaAllocPage *page, int single_attempt) {
   uint64_t old = __atomic_load_n(&page->remote, __ATOMIC_ACQUIRE);
   LuaAllocBlock *head, *tail;
   unsigned returned;
-  do {
-    if (!(old & ~LUA_PAGE_NOTIFIED)) return;
-  } while (!__atomic_compare_exchange_n(&page->remote, &old,
-              old & LUA_PAGE_NOTIFIED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+  for (;;) {
+    if (!(old & ~LUA_PAGE_NOTIFIED)) return 0;
+    if (__atomic_compare_exchange_n(&page->remote, &old,
+          old & LUA_PAGE_NOTIFIED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    if (single_attempt) return 0;
+  }
   head = atblock(page, cast(uint16_t, old));
   tail = atblock(page, cast(uint16_t, old >> 16));
   returned = cast_uint((old & ~LUA_PAGE_NOTIFIED) >> 32);
@@ -56,6 +58,17 @@ void luaMP_collectpage (LuaAllocPage *page) {
   page->used -= returned;
   tail->block.link.next = page->local;
   page->local = head;
+  return 1;
+}
+
+void luaMP_collectpage (LuaAllocPage *page) {
+  collectreturns(page, 0);
+}
+
+/* A bounded allocation can claim an already published batch. The page
+** notice and its held block remain with the reclamation queue. */
+int luaMP_trycollectpage (LuaAllocPage *page) {
+  return collectreturns(page, 1);
 }
 
 /* A notification owns one return outside the page's remote list. That block

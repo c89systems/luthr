@@ -121,22 +121,20 @@ static void linkframes (CallInfo *previous, CallInfo *frames, unsigned count) {
   previous->next = NULL;
 }
 
-/* A host stack starts with just its C base frame. Bounded API operations
-** write every slot they push and the collector only scans below top.
-** Before a managed call can expose a register window beyond top,
-** link both spare frames and clear only the unused suffix under the
-** gate or a host entry ticket. Live slots can hold links in
-** the to-be-closed list. */
+/* A stack starts with just its C base frame. The first call that needs a
+** frame also initializes the unused register window. The collector scans
+** live values below top, which includes any to-be-closed links. */
 void luaE_prepareframes (lua_State *L) {
   StkId slot;
-  lua_assert(luaE_hostinline(L) && L->ci == &L->base_ci &&
-             L->base_ci.next == NULL && L->call_blocks == NULL);
+  lua_assert(L->ci == &L->base_ci && L->base_ci.next == NULL &&
+             L->call_blocks == NULL);
   _Static_assert(LUA_VNIL == 0, "a cleared slot must be nil");
   linkframes(&L->base_ci, L->frames, 2);
   slot = L->top.p;
   lua_assert(L->stack.p <= slot && slot <= L->stack_last.p + EXTRA_STACK);
   memset(slot, 0, cast_sizet(L->stack_last.p + EXTRA_STACK - slot) *
                   sizeof(*slot));
+  L->stack_clear_pending = 0;
 }
 
 /* Keep one loop for both block sizes. The inline pair used during stack
@@ -147,6 +145,10 @@ static void __attribute__((noinline)) linkblock (CallInfo *previous,
 }
 
 CallInfo *luaE_extendCI (lua_State *L, int err) {
+  if (l_unlikely(L->base_ci.next == NULL)) {
+    luaE_prepareframes(L);
+    return L->base_ci.next;
+  }
   unsigned count = L->call_bytes < CALL_CACHE_BYTES
                    ? CALL_WARM_FRAMES : CALL_BLOCK_FRAMES;
   size_t bytes = callblockbytes(count);
@@ -367,17 +369,15 @@ static void resetCI (lua_State *L) {
 
 
 l_sinline int initialstacksize (lua_State *L, int entries) {
-  return entries < BASIC_STACK_SIZE - 1 ? BASIC_STACK_SIZE
-                                        : luaD_initialstack(L, entries);
+  int capacity = luaE_managedcapacity();
+  return entries < capacity ? capacity : luaD_initialstack(L, entries);
 }
 
 l_sinline void installstack (lua_State *L1, StkId stack, int size,
-                              int entries, int embedded) {
+                              int entries) {
   L1->stack.p = stack;
-  if (!embedded) {
-    for (int i = 0; i < size + EXTRA_STACK; i++) setnilvalue2s(stack + i);
-    if (size > BASIC_STACK_SIZE) L1->gc_check_pending = 1;
-  }
+  if (size > BASIC_STACK_SIZE && !luaE_hostinline(L1))
+    L1->gc_check_pending = 1;
   L1->tbclist.p = L1->stack.p;
   L1->stack_last.p = L1->stack.p + size;
   /* initialize first ci */
@@ -391,7 +391,7 @@ l_sinline void stack_init (lua_State *L1, lua_State *L, int entries) {
   StkId stack = cast(StkId, luaM_allocstack(L,
                            (size + EXTRA_STACK) * sizeof(StackValue), 1));
   if (l_unlikely(stack == NULL)) luaM_error(L);
-  installstack(L1, stack, size, entries, 0);
+  installstack(L1, stack, size, entries);
 }
 
 
@@ -471,8 +471,8 @@ l_sinline void clearstate (lua_State *L, size_t start, size_t end) {
 */
 l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant,
                                lu_byte storage) {
-  /* Preserve the allocation header. The gate has its own initializer,
-  ** and the inline frames are initialized when they are linked. */
+  /* Preserve the allocation header. The gate has its own initializer.
+  ** The base frame is ready before the inline successors are linked. */
   clearstate(L, offsetof(lua_State, allowhook), offsetof(lua_State, stack_gate));
   clearstate(L, offsetof(lua_State, stack_gate) + sizeof(L->stack_gate),
              offsetof(lua_State, frames));
@@ -480,13 +480,10 @@ l_sinline void preinit_thread (lua_State *L, global_State *g, int dormant,
   L->allowhook = 1;
   L->status = LUA_OK;
   L->nursery_epoch = NURSERY_TAG;
-  L->task_root_capacity = LUA_TASK_INLINE_ROOTS;
-  L->task_nursery = LUA_NURSERY_INACTIVE;
   L->stack_storage = storage;
   L->participation.thread = L;
   L->admission = &L->participation;
   L->poll_remaining = 1024;
-  if (storage != LUA_STACK_HOST) linkframes(&L->base_ci, L->frames, 2);
   luaX_initgate(&L->stack_gate, dormant);
 }
 
@@ -711,10 +708,10 @@ static void exposethread (lua_State *L, lua_State *thread, LuaNativeRoot *anchor
 static lua_State *newthread (lua_State *L, int collector, int entries,
                              LuaNativeRoot *anchor) {
   int size = collector ? 0 : initialstacksize(L, entries);
-  int embedded = size == BASIC_STACK_SIZE &&
+  int embedded = size == luaE_managedcapacity() &&
                  G(L)->allocator.function == luaAL_builtin;
   LX *storage = cast(LX *, luaM_newobject(L, LUA_TTHREAD,
-                           embedded ? luaE_inlinebytes(BASIC_STACK_SIZE) : sizeof(LX)));
+                           embedded ? luaE_inlinebytes(size) : sizeof(LX)));
   StkId stack = NULL;
   lua_State *thread = &storage->l;
   GCObject *object;
@@ -736,7 +733,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
   thread->participation.collector = collector;
   if (!collector) {
     inheritthread(L, thread, 1);
-    installstack(thread, stack, size, entries, 0);
+    installstack(thread, stack, size, entries);
     copyentries(L, thread, entries);
   }
   else {
@@ -744,7 +741,7 @@ static lua_State *newthread (lua_State *L, int collector, int entries,
     memcpy(lua_getextraspace(thread), lua_getextraspace(mainthread(G(L))),
            LUA_EXTRASPACE);
   }
-  luaC_publishobjects(L, object, object);
+  luaC_publishthread(L, storage);
   if (entries == 0) luaW_register(thread);
   exposethread(L, thread, anchor);
   return thread;
@@ -868,15 +865,11 @@ static __attribute__((hot, noinline, aligned(128))) lua_State *hostthread (
   thread->next = NULL;
   preinit_thread(thread, g, 0, LUA_STACK_HOST);
   inheritthread(L, thread, 1);
-  installstack(thread, luaE_inlinebase(storage), HOST_STACK_SIZE, 0, 1);
+  installstack(thread, luaE_inlinebase(storage), HOST_STACK_SIZE, 0);
   /* A top-level host stack may borrow from the VM's host cache. */
   if (L->errorJmp == NULL) lendhostcache(thread);
   luaW_publishhost(thread);
-  /* Both callers already excluded collector ownership. The allocation
-  ** prefix belongs to the whole host stack, including its extraspace. */
-  lua_assert(!luaW_iscollector(L));
-  luaC_linkobjects(L, obj2gco(thread), obj2gco(thread),
-                   &(cast(LuaAllocBlock *, storage) - 1)->block.link.object);
+  luaC_publishthread(L, storage);
   setthvalue2s(L, L->top.p, thread);
   api_incr_top(L);
   return thread;

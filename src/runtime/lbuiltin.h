@@ -28,6 +28,7 @@ LUAI_FUNC int luaB_pcall (lua_State *L);
 LUAI_FUNC int luaB_xpcall (lua_State *L);
 LUAI_FUNC int luaB_cocreate (lua_State *L);
 LUAI_FUNC int luaB_coresume (lua_State *L);
+LUAI_FUNC int luaB_costatus (lua_State *L);
 LUAI_FUNC int luaB_auxwrap (lua_State *L);
 LUAI_FUNC int luaB_yield (lua_State *L);
 LUAI_FUNC void luaB_debughook (lua_State *L, lua_Debug *ar);
@@ -85,7 +86,7 @@ enum {
   LUA_NUMERIC_FUNCTIONS(LUA_NUMERIC_ENUM)
 #undef LUA_NUMERIC_ENUM
   LUA_LEAF_STRFORMAT, LUA_LEAF_OSDIFFTIME, LUA_LEAF_STRPACK, LUA_LEAF_STRUNPACK,
-  LUA_LEAF_STRREP, LUA_LEAF_COUNT
+  LUA_LEAF_STRREP, LUA_LEAF_COSTATUS, LUA_LEAF_COUNT
 };
 
 LUAI_FUNC int luaB_leafindex (lua_CFunction f);

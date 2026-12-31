@@ -680,29 +680,5 @@ static void scratch (Emitter *e, unsigned dst, unsigned offset) {
   addoffset(e, dst, 31, offset);
 }
 
-#include "ljit_arguments.h"
-
-static void publisher (Emitter *e, uint64_t *values, unsigned mask, unsigned n) {
-  emit(e, 0xd503245f);  /* bti c */
-  for (unsigned i = 0; i < n; ++i) {
-    if (mask & (1u << i)) continue;
-    addoffset(e, 9, 0, offsetof(LuaStackGate, arguments) + i * sizeof(uint64_t));
-    if (values[i] == ARGUMENT_LIVE_TAG) {
-      unsigned shift = LUA_ARGUMENT_TAG_SHIFT;
-      memory(e, 0x39400000, 10, 1, slot(i) + offsetof(TValue, tt_), 1);
-      addoffset(e, 10, 10, 1);
-      emit(e, 0xd340014a | ((64 - shift) << 16) | ((63 - shift) << 10));  /* lsl x10,x10 */
-    }
-    else immediate(e, 10, values[i]);
-    emit(e, 0xc89ffd2a);  /* stlr x10,[x9] */
-  }
-  if (mask) {
-    immediate(e, 2, mask);
-    immediate(e, 16, cast(uintptr_t, luaW_publishdynamicarguments));
-    emit(e, 0xd61f0200);  /* br x16 */
-  }
-  else emit(e, 0xd65f03c0);
-}
-
 #include "ljit_arm.h"
 #endif

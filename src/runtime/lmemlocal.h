@@ -9,23 +9,26 @@
 
 #define LUA_DEBT_BATCH 65536
 
-/* Only the allocation owner may consume virgin slots or local returns.
-** Bounded admissions must leave remote returns for the refill path. */
-l_sinline LuaAllocBlock *luaM_reservelocal (LuaAllocPage *page) {
+/* The allocation owner may take one already published return batch
+** before falling back to refill. The notice stays in the return queue. */
+l_sinline LuaAllocBlock *luaM_reservelocal (LuaAllocPage *page, int take_remote) {
   LuaAllocBlock *head;
   if (page->virgin < page->capacity)
     head = luaMP_slotblock(page, page->virgin++);
   else {
     head = page->local;
-    if (head == NULL) return NULL;
+    if (head == NULL) {
+      if (!take_remote || !luaMP_trycollectpage(page)) return NULL;
+      head = page->local;
+    }
     page->local = head->block.link.next;
   }
   page->used++;
   return head;
 }
 
-l_sinline LuaAllocBlock *luaM_localblock (LuaAllocPage *page) {
-  LuaAllocBlock *head = luaM_reservelocal(page);
+l_sinline LuaAllocBlock *luaM_localblock (LuaAllocPage *page, int take_remote) {
+  LuaAllocBlock *head = luaM_reservelocal(page, take_remote);
   if (head != NULL)
     __atomic_store_n(&head->block.page, cast(uintptr_t, page), __ATOMIC_RELAXED);
   return head;
@@ -54,7 +57,7 @@ l_sinline void *luaM_cachedslot (lua_State *L, size_t size, int collectable) {
   if (page == NULL ||
       (collectable && __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0))
     return NULL;
-  block = luaM_localblock(page);
+  block = luaM_localblock(page, 1);
   if (block == NULL) return NULL;
   return block + 1;
 }

@@ -2437,18 +2437,6 @@ static void __attribute__((noinline)) initfreshhash (lua_State *L, Table *t,
   luaR_poproot(L, &root);
 }
 
-/* Native constructors without hints reserve inline space. Leave it unused
-** until a private store supplies the first key. The collector sees an
-** ordinary empty table in the meantime. */
-enum { HOST_ARRAY = 2, TASK_ARRAY = 6, HOST_BYTES = 2 * sizeof(Node) };
-
-Table *luaH_newnative (lua_State *L, int cached) {
-  size_t bytes = L->host_cache ? HOST_BYTES : arraypayload(TASK_ARRAY);
-  Table *t = newtable(L, bytes, 1, cached);
-  if (t != NULL) t->node = cast(Node *, &luaH_dummynode);
-  return t;
-}
-
 l_sinline Value *initinlinearray (Table *t, unsigned asize) {
   Value *array = t->inline_bytes == LUA_TABLE_FIRST_BYTES
     ? luaH_firstarray(t) : cast(Value *, t + 1) + asize;
@@ -5785,69 +5773,57 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
   return done != 0;
 }
 
-/* The caller retained both edges. Install the first entry while building
-** the layout, before publishing its version. A fresh hash has no collisions. */
-static int firstnativekey (Table *t, const TValue *key, TValue *value) {
-  char *storage = cast_charp(t + 1);
-  unsigned count, index;
-  _Static_assert(HOST_ARRAY * (sizeof(Value) + 1) + LUA_ARRAY_HEADER_BYTES
-                   <= sizeof(Node), "host array fits alongside a hash slot");
-  if (t->inline_bytes == HOST_BYTES) count = HOST_ARRAY;
-  else if (t->inline_bytes == arraypayload(TASK_ARRAY)) count = TASK_ARRAY;
-  else return 0;
-  if (!virginarray(t, 0) || t->arraydata != 0) return 0;
-  index = ttisinteger(key) ? luaH_indexin(ivalue(key), count) : 0;
-  if (index == 0 && t->inline_bytes < nodebytes(1)) return 0;
-  __atomic_store_n(&t->sequence, 1, __ATOMIC_RELEASE);
-  if (index != 0) {
-    Value *slots = initinlinearray(t, count);
-    if (count == HOST_ARRAY) {
-      Node *node = initnodes(storage + sizeof(Node), 0, 0);
-      __atomic_store_n(&t->node, node, __ATOMIC_RELEASE);
-    }
-    __atomic_store_n(&t->arraydata, cast(uintptr_t, slots), __ATOMIC_RELEASE);
-    __atomic_store_n(&t->asize, count, __ATOMIC_RELEASE);
-    obj2arr(t, index - 1, value);
-  }
-  else {
-    Node *nodes = initnodes(storage, 1, 0);
-    /* A native store supplies only integer and short string keys. */
-    unsigned slot = ttisinteger(key) ? hashint(2, ivalue(key), 0)
-                                     : lmod(tsvalue(key)->hash, 2);
-    fillnode(nodes, nodes + slot, key, value,
-             ttisshrstring(key) ? tsvalue(key)->hash : 0);
-    __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
-  }
-  __atomic_store_n(&t->sequence, LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);
-  return 1;
-}
-
-/* A full inline hash can move into the ordinary first host group without
-** parking. There is no backing to retire. Reject holes, array candidates
-** and keys that could need unbounded string work before reserving a slot.
-** With no keys to migrate, any existing array stays in place. */
-static int growlocalhash (lua_State *L, Table *t, const TValue *key,
-                          TValue *value) {
+/* A full inline hash can grow using backing already owned by the host.
+** A dense integer sequence moves to an array. A sparse hash keeps its
+** existing array and grows only the hash. Inline backing needs no return. */
+static int growlocaltable (lua_State *L, Table *t, const TValue *key,
+                           TValue *value) {
+  enum { capacity = LUA_SHARED_INTEGER_ARRAY_MIN };
   Node *old = t->node;
   unsigned count = luaH_nodesize(old);
-  size_t bytes = nodebytes(HOST_HASH_LOG);
+  unsigned index = ttisinteger(key) ? arrayindex(ivalue(key)) : 0;
   if (!L->host_cache || count == 0 || count >= HOST_HASH_GROUP ||
-      (ttisinteger(key) && arrayindex(ivalue(key)) != 0) ||
       old->u.hashflags != 0 || separate(t, old)) return 0;
+  int dense = index == count + 1 && index <= capacity &&
+              t->asize == 0 && t->arraydata == 0;
   for (unsigned i = 0; i < count; ++i) {
     Node *node = old + i;
-    if (isempty(gval(node)) || (!keyisshrstr(node) &&
-        !(keyisinteger(node) && arrayindex(keyival(node)) == 0))) return 0;
+    if (isempty(gval(node)) || (!keyisinteger(node) && !keyisshrstr(node)))
+      return 0;
+    if (dense && (!keyisinteger(node) || luaH_indexin(keyival(node), count) == 0))
+      dense = 0;
   }
-  char *storage = luaM_tryhostbytes(L, bytes);
+  char *storage = luaM_tryhostbytes(L, dense ? luaH_arraybytes(capacity)
+                                            : nodebytes(HOST_HASH_LOG));
   if (storage == NULL) return 0;
-  Table image = {0};
-  image.node = initnodes(storage, HOST_HASH_LOG, 0);
-  reinserthash(L, t, &image);
-  newcheckedkey(&image, key, value);
   uint64_t sequence = __atomic_load_n(&t->sequence, __ATOMIC_RELAXED);
+  Node *nodes;
   __atomic_store_n(&t->sequence, sequence + 1, __ATOMIC_RELEASE);
-  __atomic_store_n(&t->node, image.node, __ATOMIC_RELEASE);
+  if (dense) {
+    Value *array = cast(Value *, storage) + capacity;
+    arraycapacity(array) = capacity;
+    luaH_setarrayhint(array, index);
+    memset(arraytag(array, 0), LUA_VEMPTY, capacity);
+    for (unsigned i = 0; i < count; ++i) {
+      Node *node = old + i;
+      unsigned slot = cast_uint(keyival(node) - 1);
+      *arrayval(array, slot) = val_(gval(node));
+      *arraytag(array, slot) = rawtt(gval(node));
+    }
+    *arrayval(array, index - 1) = val_(value);
+    *arraytag(array, index - 1) = rawtt(value);
+    __atomic_store_n(&t->arraydata, cast(uintptr_t, array), __ATOMIC_RELEASE);
+    __atomic_store_n(&t->asize, capacity, __ATOMIC_RELEASE);
+    nodes = cast(Node *, &luaH_dummynode);
+  }
+  else {
+    Table image = {0};
+    image.node = initnodes(storage, HOST_HASH_LOG, 0);
+    reinserthash(L, t, &image);
+    newcheckedkey(&image, key, value);
+    nodes = image.node;
+  }
+  __atomic_store_n(&t->node, nodes, __ATOMIC_RELEASE);
   __atomic_store_n(&t->sequence, sequence + LUA_TABLE_VERSION_STEP, __ATOMIC_RELEASE);
   return 1;
 }
@@ -5862,19 +5838,15 @@ l_sinline __attribute__((always_inline)) int localstore (
     int named) {
   Node *nodes = t->node;
   int record = luaH_recordshape(nodes) != 0;
+  int stored;
   lua_assert(named ? ttisshrstring(key) : ttisinteger(key));
   lua_assert(state || (luaC_nurserytable(L, t) && getage(t) == G_NEW));
   if ((gettableflags(t) & LUA_TABLE_DIRECT_INDEX) ||
       (record ? !named : !luaH_smallhash(nodes))) return 0;
   if (state && !retaintaskentry(L, t, state, key, value)) return 0;
-  if (nodes == &luaH_dummynode && !ttisnil(value)) {
-    if (!firstnativekey(t, key, value)) return 0;
-  }
-  else {
-    int stored = named && !record ? privatefield(L, t, key, value, 1, 0, 1)
-                                  : privatestoreslot(L, t, key, value, 1, 0, 1);
-    if (!stored && (state || record || !growlocalhash(L, t, key, value))) return 0;
-  }
+  stored = named && !record ? privatefield(L, t, key, value, 1, 0, 1)
+                            : privatestoreslot(L, t, key, value, 1, 0, 1);
+  if (!stored && (state || record || !growlocaltable(L, t, key, value))) return 0;
   settableflags(t, gettableflags(t) &
                    cast_byte(~(maskflags | LUA_TABLE_STRING_RANGES)));
   return 1;

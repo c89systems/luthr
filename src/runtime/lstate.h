@@ -434,6 +434,7 @@ struct lua_State {
   lu_byte gc_check_pending;  /* allocation pending a safepoint check */
   lu_byte hook_reset;  /* asynchronous request to reload the count interval */
   lu_byte host_userdata;  /* mixed list is valid only between managed entries */
+  lu_byte stack_clear_pending;  /* dormant snapshot left the unused suffix */
   StackPointer top;  /* first free slot in the stack */
   struct global_State *l_G;
   CallInfo *ci;  /* call info for current function */
@@ -515,21 +516,14 @@ struct lua_State {
   lu_byte trim_calls;  /* closed stack may release its warm frames at GC */
   lu_byte host_cache;  /* zero or the kind of loan from the VM */
   lu_byte nursery_pinned;  /* an incoming edge was recorded this epoch */
-  GCObject *task_objects;  /* task stack gate owns the cohort and its roots */
-  TString *task_string;  /* last private string, invalidated by local sweep */
-  GCObject *task_finalizers;
-  unsigned task_finalizable;
-  unsigned task_root_count;
-  int task_nursery;
-  unsigned resume_active;
-  unsigned close_active;  /* nesting depth, including recursive self-close */
-  uintptr_t *task_roots;  /* dense outgoing roots for shared snapshots */
-  unsigned task_root_capacity;
+  lu_byte task_nursery;
   lu_byte task_nursery_pending;
   lu_byte task_seal_requested;  /* atomic request, retired under world.mutex */
-  lu_byte private_spawn;  /* cleared permanently on observable identity */
   lu_byte task_mark_scan;  /* active mature scan, zero when idle */
-  struct LuaAllocPage *task_pages;
+  unsigned task_finalizable;
+  unsigned resume_active;
+  unsigned close_active;  /* nesting depth, including recursive self-close */
+  lu_byte private_spawn;  /* cleared permanently on observable identity */
   /* Host channel continuations, owned by this stack gate until publication. */
   struct LuaScheduledTask *wake_head, *wake_tail;
   unsigned wake_count;
@@ -582,10 +576,15 @@ l_sinline int luaE_hostinline (const lua_State *L) {
   return L->stack_storage == LUA_STACK_HOST;
 }
 
-l_sinline int luaE_inlinecapacity (const lua_State *L) {
-  return luaE_hostinline(L) ? HOST_STACK_SIZE : BASIC_STACK_SIZE;
+l_sinline void luaE_clearstacktail (lua_State *L) {
+  StkId slot;
+  for (slot = L->top.p; slot < L->stack_last.p + EXTRA_STACK; ++slot)
+    setnilvalue2s(slot);
+  L->stack_clear_pending = 0;
 }
 
+enum { LUA_CO_RUNNING, LUA_CO_DEAD, LUA_CO_SUSPENDED, LUA_CO_NORMAL,
+       LUA_CO_STATUS_COUNT };
 
 /*
 ** 'global state', shared by all threads of this state
@@ -636,7 +635,7 @@ typedef struct LuaTracePlan {
 ** Newly published allocations stay in allgc, before the append anchor. */
 typedef struct LuaSweepPlan {
   GCObject *next, *middle, *limit;
-  struct LuaAllocPage *pages[LUA_ALLOC_BINS];
+  struct LuaAllocPage *pages[LUA_SWEEP_POOLS];
   unsigned page_pool;
   GCObject *live[2], **tail[2];
   GCObject *retry[2];
@@ -644,7 +643,6 @@ typedef struct LuaSweepPlan {
   GCObject *threads;
   union {
     struct {
-      GCObject *detached;  /* last allocation batch, released after page work */
       struct LuaAllocPage *partial;  /* still pinned between young sweep claims */
       unsigned slot;  /* first unvisited slot in the pinned page */
     } objects;
@@ -805,6 +803,7 @@ typedef struct global_State {
   void *policy_context;
   TString *tmname[TM_N];  /* array with tag-method names */
   TString *type_names[LUA_NUMTYPES];  /* fixed names returned by type() */
+  TString *co_status_names[LUA_CO_STATUS_COUNT];
   struct Table *mt[LUA_NUMTYPES];  /* metatables for basic types */
   struct Table *string_index;  /* atomic projection of the installed __index */
   lua_WarnFunction warnf;  /* warning function */
@@ -825,13 +824,14 @@ typedef struct global_State {
   pthread_mutex_t trace_mutex;  /* trace batch claims and publication */
   pthread_cond_t trace_changed;
   LuaWaiter *trace_waiters;  /* trace_mutex */
-  struct LuaAllocPage *allocation_spare[LUA_ALLOC_BINS + 1];  /* last bin: host stacks */
-  struct LuaAllocPage **allocation_spare_tail[LUA_ALLOC_BINS + 1];
+  pthread_mutex_t allocation_spare_mutex;
+  struct LuaAllocPage *allocation_spare;
+  struct LuaAllocPage **allocation_spare_tail;
   size_t allocation_spare_bytes;
   size_t allocation_page_target;  /* preferred maximum from the backing budget */
   struct LuaAllocPage *trace_page_incoming;  /* atomic producer stack */
   struct LuaAllocPage *trace_pages;  /* imported under trace_mutex */
-  struct LuaAllocPage *sweep_pages[LUA_ALLOC_BINS];  /* pool mutex */
+  struct LuaAllocPage *sweep_pages[LUA_SWEEP_POOLS];  /* pool mutex */
   struct LuaUserdataPools *userdata_pools;  /* published on first medium allocation */
   LuaPackageBinding package_registry[LUA_PACKAGE_REGISTRY_KEYS];
   TString *package_keys[LUA_PACKAGE_KEYS];  /* published when package opens */

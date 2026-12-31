@@ -83,7 +83,7 @@ static __attribute__((noinline)) l_mem discardhost (lua_State *L) {
       L->nursery_pinned ||
       !luaE_inlinestack(L, L->stack.p) || L->openupval != NULL ||
       L->native_roots != NULL || L->sharing_roots != NULL ||
-      L->task_root_count || L->stack_peer != NULL ||
+      luaC_taskrootcount(L) || L->stack_peer != NULL ||
       L->reclaiming || L->tbclist.p != L->stack.p ||
       luaC_tracing(L) || !gcrunning(g) ||
       luaC_hasfinalizers(g) || g->gcparams[LUA_GCPSTEPSIZE] == 0 ||

@@ -225,6 +225,7 @@ void luaW_enroll (lua_State *L) {
   }
   /* Dormant stacks have no outstanding allocation batch. Their creator
   ** accounts for construction and withdrawal requires settled debt. */
+  if (l_unlikely(L->stack_clear_pending)) luaE_clearstacktail(L);
   participant->trace_armed = luaW_armepoch(world);
   participant->next = world->participants;
   participant->previous = &world->participants;

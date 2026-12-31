@@ -2093,7 +2093,6 @@ static int observe_arguments(lua_State *L) {
   lua_pushinteger(L, 17);
   require(lua_type(L, nargs + 1) == LUA_TNUMBER);
   lua_pushcfunction(L, warm_native_permit);
-  require(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_ACQUIRE) != 0);
   require(lua_tolstring(L, 2, &len) == before && len == 7);
   require(lua_gettop(L) == nargs + 2);
   require(lua_type(L, nargs + 3) == LUA_TNONE);
@@ -4762,7 +4761,7 @@ static int nursery_inspect(lua_State *L) {
   const TValue *value = s2v(L->ci->func.p + 1);
   require(ttistable(value));
   lua_pushboolean(L, luaC_tasktable(hvalue(value)));
-  lua_pushinteger(L, L->task_root_count);
+  lua_pushinteger(L, luaC_taskrootcount(L));
   return 2;
 }
 
@@ -4776,8 +4775,9 @@ static int nursery_layout_count(lua_State *L) {
   unsigned count = 0;
   require(ttistable(value) && luaC_tasktable(hvalue(value)));
   require(luaH_recordshape(hvalue(value)->node) != 0);
-  for (unsigned i = 0; i < L->task_root_count; i++)
-    count += (L->task_roots[i] & LUA_TASK_ROOT_LAYOUT) != 0;
+  const LuaTaskHeap *heap = &L->task_owner->heap;
+  for (unsigned i = 0; i < heap->root_count; i++)
+    count += (heap->roots[i] & LUA_TASK_ROOT_LAYOUT) != 0;
   lua_pushinteger(L, count);
   return 1;
 }
@@ -5017,7 +5017,7 @@ static int nursery_recycled_page(lua_State *L) {
   const struct fixture *f = fixture;
   const TValue *value = s2v(L->ci->func.p + 1);
   require(ttistable(value) && luaC_tasktable(hvalue(value)));
-  for (const LuaAllocPage *page = L->task_pages; page != NULL;
+  for (const LuaAllocPage *page = L->task_owner->heap.page_list; page != NULL;
        page = page->next) {
     require(luaMP_taskprivate(page));
     for (size_t j = 0; j < sizeof(f->spare_pages) / sizeof(f->spare_pages[0]);
@@ -5033,14 +5033,17 @@ static int nursery_recycled_page(lua_State *L) {
 }
 
 static void remember_spare_pages(struct fixture *f) {
+  global_State *g = G(f->main);
   const LuaAllocPage *page;
   memset(f->spare_pages, 0, sizeof(f->spare_pages));
-  page = G(f->main)->allocation_spare[LUA_ALLOC_TABLE_POOL];
+  require(pthread_mutex_lock(&g->allocation_spare_mutex) == 0);
+  page = g->allocation_spare;
   require(page != NULL);
   for (size_t i = 0;
        page != NULL && i < sizeof(f->spare_pages) / sizeof(f->spare_pages[0]);
        i++, page = page->next)
     f->spare_pages[i] = (uintptr_t)page;
+  require(pthread_mutex_unlock(&g->allocation_spare_mutex) == 0);
 }
 
 static int nursery_array_storage(lua_State *L) {

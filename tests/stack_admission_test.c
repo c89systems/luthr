@@ -4,6 +4,7 @@
 #include <lstate.h>
 #include <lualib.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,7 @@ __typeof__(luaX_waitvalues) __real_luaX_waitvalues;
 
 void __wrap_luaX_waitvalues(LuaStackGate *gate) {
   struct fixture *fixture = current;
-  if (fixture != NULL && fixture->mode == BOUNDED && role > 0 &&
+  if (fixture != NULL && fixture->mode == BOUNDED && role == 2 &&
       gate == &fixture->state->stack_gate) {
     require(pthread_mutex_lock(&fixture->mutex) == 0);
     fixture->queued[role] = 1;
@@ -138,6 +139,13 @@ static void *collect_bounded(void *argument) {
   return NULL;
 }
 
+static void wait_bounded_borrower(lua_State *thread) {
+  /* The borrower publishes its reservation before joining the live claim. */
+  while ((__atomic_load_n(&thread->stack_gate.word, __ATOMIC_ACQUIRE) &
+          ~(LUA_GATE_OFFER_MASK | LUA_GATE_DORMANT)) == 0)
+    sched_yield();
+}
+
 static void bounded_handoff(lua_State *parent, struct fixture *fixture) {
   lua_State *thread = lua_newthread(parent);
   pthread_t contender;
@@ -145,16 +153,16 @@ static void bounded_handoff(lua_State *parent, struct fixture *fixture) {
   fixture->state = thread;
   lua_gc(parent, LUA_GCSTOP);
   lua_pushliteral(thread, "retained after stack handoff");
-  owner = luaX_enterbounded(thread, 1);
+  owner = luaX_enterobservation(thread, 1);
   require(owner == LUA_VALUE_BOUNDED);
   require(pthread_create(&contender, NULL, read_bounded, thread) == 0);
-  wait_flag(fixture, &fixture->queued[1]);
+  wait_bounded_borrower(thread);
   setivalue(s2v(thread->top.p), 42);
   thread->top.p++;
   luaX_leaveboundedvalue(thread, owner);
   require(pthread_join(contender, NULL) == 0);
 
-  owner = luaX_enterbounded(thread, 1);
+  owner = luaX_enterobservation(thread, 1);
   require(owner == LUA_VALUE_BOUNDED);
   require(pthread_create(&contender, NULL, collect_bounded, parent) == 0);
   wait_flag(fixture, &fixture->queued[2]);

@@ -107,10 +107,6 @@ l_sinline const TValue *index2read (lua_State *L, int idx, TValue *snapshot,
   return readpseudo(L, idx, snapshot);
 }
 
-l_sinline uintptr_t readenter (lua_State *L, int idx) {
-  return luaX_valueenter(L, !ispseudo(idx));
-}
-
 static void writeindex (lua_State *L, int idx, const TValue *value) {
   TValue *target;
   if (isupvalue(idx)) {
@@ -240,7 +236,6 @@ LUA_API int lua_checkstack (lua_State *L, int n) {
     api_check(L, n >= 0, "negative 'n'");
     if (L->stack_last.p - L->top.p > n) {
       CallInfo *ci = L->ci;
-      /* Reserving existing capacity leaves published arguments intact. */
       if (ci->top.p < L->top.p + n) ci->top.p = L->top.p + n;
       if (luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED)))
         publishframeview(L, ci, L->top.p);
@@ -340,7 +335,7 @@ luaAT_entry(, void, luaA_settop, (lua_State *L, int idx), (L, idx)) {
   int bounded = 1;
   uintptr_t owner;
  retry:
-  owner = bounded ? luaX_enterbounded(L, stackonly)
+  owner = bounded ? luaX_enterobservation(L, stackonly)
                   : luaX_valueenter(L, stackonly);
   ci = L->ci;
   func = ci->func.p;
@@ -410,7 +405,7 @@ static void reverse (lua_State *L, StkId from, StkId to) {
 */
 LUA_API LUA_SCALAR_ENTRY void lua_rotate (lua_State *L, int idx, int n) {
   StkId p, t, m;
-  uintptr_t owner = luaX_enterbounded(L, 1);
+  uintptr_t owner = luaX_enterobservation(L, 1);
   t = L->top.p - 1;  /* end of stack segment being rotated */
   p = index2stack(L, idx);  /* start of segment */
   if (luaX_boundedowner(owner) && t - p >= LUA_MINSTACK) {
@@ -458,7 +453,7 @@ LUA_API void lua_copy (lua_State *L, int fromidx, int toidx) {
     copyshared(L, fromidx, toidx);
     return;
   }
-  owner = luaX_enterbounded(L, 1);
+  owner = luaX_enterobservation(L, 1);
   from = index2addr(L, fromidx);
   to = index2addr(L, toidx);
   api_check(L, isvalid(L, to), "invalid index");
@@ -493,8 +488,7 @@ luaAT_entry(, void, luaA_pushvalue, (lua_State *L, int idx), (L, idx)) {
 */
 
 
-/* Keep the stack reservation and its rooted snapshots out of the argument
-** observation paths. A packed argument can return without a C stack frame. */
+/* Keep stack and pseudo-index resolution off the result observation path. */
 luaAT_entry(static __attribute__((noinline)), int, stacktag,
             (lua_State *L, int idx), (L, idx)) {
   TValue snapshot;
@@ -543,37 +537,10 @@ l_sinline uint64_t resultview (lua_State *L, int idx) {
 }
 
 
-/* A callback can read several arguments for each result it returns.
-** Keep positive slots on the direct path in every observing API. */
-l_sinline LUA_ARM_INLINE uint64_t argumentview (lua_State *L, int idx) {
-  unsigned slot = cast_uint(idx) - 1u;
-  if (l_likely(slot < LUA_NATIVE_ARGUMENTS)) {
-    uint64_t argument = __atomic_load_n(&L->stack_gate.arguments[slot], __ATOMIC_ACQUIRE);
-#if defined(__arm__)
-    if (argument == 0 && slot < 2) {
-      LuaNativeState view = __atomic_load_n(&L->stack_gate.native_state, __ATOMIC_ACQUIRE);
-      if (view & LUA_NATIVE_ARGUMENT_PAIR) {
-        if (slot == 0) {
-          unsigned tag = (view ^ LUA_NATIVE_ARGUMENT_PAIR) >> LUA_NATIVE_PAIR_TAG_SHIFT;
-          return cast(uint64_t, tag) << LUA_ARGUMENT_TAG_SHIFT;
-        }
-        uint32_t bits = (view >> LUA_NATIVE_FRAME_SHIFT) & LUA_NATIVE_PAIR_MASK;
-        uint64_t integer = cast(uint64_t, bits ^ LUA_NATIVE_PAIR_SIGN) - LUA_NATIVE_PAIR_SIGN;
-        return LUA_ARGUMENT_TAG(LUA_VNUMINT) | LUA_ARGUMENT_INLINE |
-               (integer & LUA_ARGUMENT_INTEGER);
-      }
-    }
-#endif
-    return argument;
-  }
-  return resultview(L, idx);
-}
-
-
 /* Preserve the variant until the caller decides which types match. No
 ** pointers borrowed from the stack escape the observation. */
 l_sinline int observedtag (lua_State *L, int idx) {
-  int tag = luaX_argumenttag(argumentview(L, idx));
+  int tag = luaX_argumenttag(resultview(L, idx));
   if (l_likely(tag != LUA_TNONE)) return tag;
   /* A published frame depth includes the function and guarantees space
   ** for LUA_MINSTACK more slots. Optional arguments in that interval
@@ -615,10 +582,10 @@ LUA_API int lua_isnumber (lua_State *L, int idx) {
   lua_Number n;
   const TValue *o;
   int result;
-  uintptr_t owner = readenter(L, idx);
+  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
   result = tonumber(o, &n);
-  luaX_valueleave(L, owner);
+  luaX_leaveboundedvalue(L, owner);
   return result;
 }
 
@@ -719,13 +686,13 @@ LUA_API unsigned lua_numbertocstring (lua_State *L, int idx, char *buff) {
   TValue snapshot;
   const TValue *o;
   unsigned len = 0;
-  uintptr_t owner = readenter(L, idx);
+  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
   if (ttisnumber(o)) {
     len = luaO_tostringbuff(o, buff);
     buff[len++] = '\0';  /* add final zero */
   }
-  luaX_valueleave(L, owner);
+  luaX_leaveboundedvalue(L, owner);
   return len;
 }
 
@@ -748,18 +715,18 @@ static lua_Number __attribute__((noinline)) stacktonumber (lua_State *L,
   lua_Number n = 0;
   const TValue *o;
   int isnum;
-  uintptr_t owner = readenter(L, idx);
+  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
   isnum = tonumber(o, &n);
   if (pisnum)
     *pisnum = isnum;
-  luaX_valueleave(L, owner);
+  luaX_leaveboundedvalue(L, owner);
   return n;
 }
 
 
 LUA_API lua_Number lua_tonumberx (lua_State *L, int idx, int *pisnum) {
-  uint64_t argument = argumentview(L, idx);
+  uint64_t argument = resultview(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return cast_num(luaX_argumentinteger(argument));
@@ -775,18 +742,18 @@ static lua_Integer __attribute__((noinline)) stacktointeger (lua_State *L,
   lua_Integer res = 0;
   const TValue *o;
   int isnum;
-  uintptr_t owner = readenter(L, idx);
+  uintptr_t owner = luaX_enterobservation(L, !ispseudo(idx));
   o = index2read(L, idx, &snapshot, owner);
   isnum = tointeger(o, &res);
   if (pisnum)
     *pisnum = isnum;
-  luaX_valueleave(L, owner);
+  luaX_leaveboundedvalue(L, owner);
   return res;
 }
 
 
 LUA_API lua_Integer lua_tointegerx (lua_State *L, int idx, int *pisnum) {
-  uint64_t argument = argumentview(L, idx);
+  uint64_t argument = resultview(L, idx);
   if (luaX_inlineinteger(argument)) {
     if (pisnum) *pisnum = 1;
     return luaX_argumentinteger(argument);
@@ -843,7 +810,7 @@ luaAT_entry(static __attribute__((noinline)), const char *, stacktolstring,
 
 
 LUA_API const char *lua_tolstring (lua_State *L, int idx, size_t *len) {
-  const char *bytes = luaX_argumentstring(argumentview(L, idx), len);
+  const char *bytes = luaX_argumentstring(resultview(L, idx), len);
   if (bytes != NULL) return bytes;
   return stacktolstring(L, idx, len);
 }
@@ -925,7 +892,7 @@ static void * __attribute__((noinline)) stacktouserdata (lua_State *L, int idx) 
 
 
 LUA_API void *lua_touserdata (lua_State *L, int idx) {
-  uint64_t argument = argumentview(L, idx);
+  uint64_t argument = resultview(L, idx);
   int tag = luaX_argumenttag(argument);
   if (tag == LUA_VUSERDATA || tag == LUA_VLIGHTUSERDATA) {
     if (argument & LUA_ARGUMENT_INLINE) return luaX_argumentaddress(argument);
@@ -1045,7 +1012,6 @@ static __attribute__((noinline)) const char *pushinterned (
   }
   ts = luaS_borrowshort(L, s, len);
   if (ts != NULL) {
-    if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
     setsvalue2s(L, L->top.p - replacebuffer, ts);
     if (!replacebuffer) api_incr_top(L);
     result = getstr(ts);
@@ -1070,7 +1036,6 @@ l_sinline const char *pushlstring (lua_State *L, const char *s, size_t len,
          : !isLua(L->ci) && luaW_ensurepublisher(L)
            ? luaS_trylongstr(L, s, len, &fresh) : NULL;
     if (ts != NULL) {
-      if (replacebuffer) luaX_invalidatearguments(&L->stack_gate);
       setsvalue2s(L, L->top.p - replacebuffer, ts);
       if (!replacebuffer) api_incr_top(L);
       s = getstr(ts);
@@ -1421,7 +1386,6 @@ static __attribute__((noinline)) Table *tryregistryreferences (
   if (!luaX_trysharedticket(L, LUA_WORLD_ARM_TRACE,
                             L == mainthread(G(L)) ? LUA_GATE_VALUES : 0))
     return NULL;
-  luaX_invalidatearguments(&L->stack_gate);
   /* Keep an extra slot available to retain the directory through a wake
   ** after withdrawing the storage ticket. */
   if (!isLua(L->ci) && L->top.p < L->ci->top.p &&
@@ -1585,7 +1549,7 @@ l_sinline int localheap (lua_State *L, int idx, int writing) {
   LuaStackWord gate = __atomic_load_n(&L->stack_gate.word, __ATOMIC_RELAXED);
   return !ispseudo(idx) && (gate & ~LUA_GATE_OFFER_MASK) == 0 &&
     (gate != 0 || constructionstack(L, writing)) &&
-    luaX_tryboundedscope(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+    luaX_tryobserve(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                            LUA_WORLD_ARM_TRACE);
 }
 
@@ -1648,18 +1612,18 @@ LUA_API int lua_rawgeti (lua_State *L, int idx, lua_Integer n) {
       tag = i != 0 ? luaH_arrayvalue(t, i - 1, s2v(L->top.p))
                    : luaH_getinthash(t, n, s2v(L->top.p));
       result = finishrawget(L, tag);
-      /* Publishing the rooted payload also retires a carrier claim.
-      ** Do not touch the stack after the release store. */
-      if (ttisfulluserdata(s2v(L->top.p - 1))) {
-        Udata *u = uvalue(s2v(L->top.p - 1));
-        uint64_t view = luaX_packuserdata(u);
-        if (carrier) {
-          luaA_publishtop(L, view);
-          return result;
-        }
-        luaX_setresults(&L->stack_gate, view, 0);
+      /* Describe the new live top using the same view as a native return.
+      ** The release publishes the stack write and ends the carrier claim. */
+      const TValue *value = s2v(L->top.p - 1);
+      uint64_t view = ttisinteger(value) ? luaX_packinteger(ivalue(value))
+        : ttisfulluserdata(value) ? luaX_packuserdata(uvalue(value))
+        : LUA_ARGUMENT_TAG(ttypetag(value));
+      if (carrier) {
+        luaA_publishtop(L, view);
+        return result;
       }
-      luaX_leaveboundedvalue(L, carrier ? LUA_VALUE_NATIVE : LUA_VALUE_BOUNDED);
+      luaX_setresults(&L->stack_gate, view, 0);
+      luaX_leavebounded(L);
       return result;
     }
     luaX_leaveboundedvalue(L, carrier ? LUA_VALUE_NATIVE : LUA_VALUE_BOUNDED);
@@ -1709,11 +1673,7 @@ static __attribute__((noinline)) void createtablelocked (
   Table *t;
   lua_lock(L);
   if (luaE_hostinline(L) && !L->host_cache) luaE_reborrowhostcache(L);
-  if (asize == 0 && hsize == 0 && !isLua(L->ci) &&
-      (L->host_cache || (L->task_owner != NULL && L->native_depth != 0 &&
-                         luaC_tasktableeligible(L, LUA_TABLE_INLINE_LIMIT))))
-    t = luaH_newnative(L, 0);
-  else t = luaH_new(L, asize, hsize);
+  t = luaH_new(L, asize, hsize);
   sethvalue2s(L, L->top.p, t);
   api_incr_top(L);
   luaC_checkGC(L);
@@ -1725,13 +1685,16 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
   unsigned hsize = nrec > 0 ? cast_uint(nrec) : 0;
 #if !defined(HARDMEMTESTS)
   Table *t;
+#endif
+  /* Use a small inline hash when the caller provides no size hint. */
+  if ((asize | hsize) == 0) hsize = 2;
+#if !defined(HARDMEMTESTS)
   if (localheap(L, 0, 0)) {
     /* Host allocations handle pacing and enrollment in luaC_tryhostobject. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
         (L->host_cache || (L->task_owner != NULL && luaC_canallocate(L, 1) &&
                            luaW_ensurepublisher(L)))) {
-      t = asize == 0 && hsize == 0 ? luaH_newnative(L, 1)
-                                   : luaH_trycachedtable(L, asize, hsize);
+      t = luaH_trycachedtable(L, asize, hsize);
       if (t != NULL) {
         sethvalue2s(L, L->top.p, t);
         api_incr_top(L);
@@ -1865,7 +1828,6 @@ void luaA_setfield (lua_State *L, int idx, const char *k) {
       constructionstack(L, 1) &&
       luaX_trysharedaccess(L, LUA_MARK_ACTIVE | LUA_MARK_ARMING |
                               LUA_WORLD_ARM_TRACE)) {
-    luaX_invalidatearguments(&L->stack_gate);
     uint64_t state;
     Table *t = localtable(L, idx, &state);
     if (t != NULL) {

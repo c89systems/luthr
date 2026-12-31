@@ -686,28 +686,29 @@ void luaD_hookcall (lua_State *L, CallInfo *ci) {
 }
 
 
-/*
-** Executes a return hook for Lua and C functions and sets/corrects
-** 'oldpc'. (Note that this correction is needed by the line hook, so it
-** is done even when return hooks are off.)
-*/
-static void rethook (lua_State *L, CallInfo *ci, int nres) {
-  if (gethookmask(L) & LUA_MASKRET) {  /* is return hook on? */
-    StkId firstres = L->top.p - nres;  /* index of first result */
-    int delta = 0;  /* correction for vararg functions */
-    int ftransfer;
-    if (isLua(ci)) {
-      Proto *p = ci_func(ci)->p;
-      if (p->flag & PF_VAHID)
-        delta = ci->u.l.nextraargs + p->numparams + 1;
-    }
-    ci->func.p += delta;  /* if vararg, back to virtual 'func' */
-    ftransfer = cast_int(firstres - ci->func.p);
-    luaD_hook(L, LUA_HOOKRET, -1, ftransfer, nres);  /* call it */
-    ci->func.p -= delta;
+static __attribute__((noinline)) void callreturnhook (
+    lua_State *L, CallInfo *ci, int nres) {
+  StkId firstres;
+  int delta = 0;
+  int ftransfer;
+  if (!(gethookmask(L) & LUA_MASKRET)) return;
+  firstres = L->top.p - nres;
+  if (isLua(ci)) {
+    Proto *p = ci_func(ci)->p;
+    if (p->flag & PF_VAHID)
+      delta = ci->u.l.nextraargs + p->numparams + 1;
   }
-  if (isLua(ci = ci->previous))
-    L->oldpc = pcRel(ci->u.l.savedpc, ci_func(ci)->p);  /* set 'oldpc' */
+  ci->func.p += delta;
+  ftransfer = cast_int(firstres - ci->func.p);
+  luaD_hook(L, LUA_HOOKRET, -1, ftransfer, nres);
+  ci->func.p -= delta;
+}
+
+/* Preserve the caller's line history even with only count hooks enabled. */
+l_sinline void rethook (lua_State *L, CallInfo *ci, int nres, int mask) {
+  if (l_unlikely(mask & LUA_MASKRET)) callreturnhook(L, ci, nres);
+  ci = ci->previous;
+  if (isLua(ci)) L->oldpc = pcRel(ci->u.l.savedpc, ci_func(ci)->p);
 }
 
 
@@ -745,13 +746,15 @@ static __attribute__((noinline)) void moveotherresults (lua_State *L,
   StkId firstresult;
   int i;
   if (fwanted & CIST_TBC) {
+    int mask;
     L->ci->u2.nres = nres;
     L->ci->callstatus |= CIST_CLSRET;  /* in case of yields */
     res = luaF_close(L, res, CLOSEKTOP, 1);
     L->ci->callstatus &= ~CIST_CLSRET;
-    if (gethookmask(L)) {
+    mask = gethookmask(L);
+    if (mask) {
       ptrdiff_t savedres = savestack(L, res);
-      rethook(L, L->ci, nres);
+      rethook(L, L->ci, nres, mask);
       res = restorestack(L, savedres);
     }
   }
@@ -776,6 +779,13 @@ static __attribute__((noinline)) void moveotherresults (lua_State *L,
 l_sinline void moveresults (lua_State *L, StkId res, int nres,
                                           l_uint32 fwanted) {
   switch (fwanted) {  /* handle typical cases separately */
+    case LUA_MULTRET + 1:
+      if (nres <= 1) {
+        if (nres == 1) { setobjs2s(L, res, L->top.p - 1); }
+        L->top.p = res + nres;
+      }
+      else moveotherresults(L, res, nres, fwanted);
+      return;
     case 0 + 1:  /* no values needed */
       L->top.p = res;
       return;
@@ -810,10 +820,11 @@ l_sinline int capturesfrom (lua_State *L, StkId first) {
 ** info. If function has to close variables, hook must be called after
 ** that.
 */
-void luaD_poscall (lua_State *L, CallInfo *ci, int nres) {
+l_sinline void finishcall (lua_State *L, CallInfo *ci, int nres) {
   l_uint32 fwanted = ci->callstatus & (CIST_TBC | CIST_NRESULTS);
-  if (l_unlikely(gethookmask(L)) && !(fwanted & CIST_TBC))
-    rethook(L, ci, nres);
+  int mask = gethookmask(L);
+  if (l_unlikely(mask) && !(fwanted & CIST_TBC))
+    rethook(L, ci, nres, mask);
   /* move results to proper place */
   moveresults(L, ci->func.p, nres, fwanted);
   if (capturesfrom(L, ci->func.p))
@@ -823,6 +834,10 @@ void luaD_poscall (lua_State *L, CallInfo *ci, int nres) {
         (CIST_HOOKED | CIST_YPCALL | CIST_FIN | CIST_CLSRET)));
   L->ci = ci->previous;  /* back to caller (after closing variables) */
   checkreturn(L);
+}
+
+void luaD_poscall (lua_State *L, CallInfo *ci, int nres) {
+  finishcall(L, ci, nres);
 }
 
 
@@ -891,16 +906,8 @@ static int __attribute__((noinline)) callCwithscope (lua_State *L, StkId func,
 /* The builtin yield has no native body to unwind. Keep its CallInfo so
 ** resumed arguments, debug inspection and close see the usual Lua frame. */
 #if !defined(HARDSTACKTESTS)
-static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
-                       const Instruction *at) {
-  CallInfo *ci = L->ci->next;
-  LuaExecution *execution;
-  if (ci == NULL || L->stack_last.p - top <= LUA_MINSTACK ||
-      !yieldable(L) || !L->resume_active || gethookmask(L) || luaW_ownsheap(L))
-    return 0;
-  /* A host-driven execution can observe the protected unwind on yield. */
-  execution = luaX_execution(L);
-  if (execution != NULL && execution->native_restore != NULL) return 0;
+static void suspendframe (lua_State *L, CallInfo *ci, StkId func, StkId top,
+                          unsigned status, const Instruction *at) {
   if (at != NULL) {
     L->ci->u.l.rootpc = at;
     L->ci->u.l.savedpc = at + 1;
@@ -911,6 +918,19 @@ static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
   ci->u2.nyield = cast_int(top - (func + 1));
   luai_userstateyield(L, ci->u2.nyield);
   L->status = LUA_YIELD;
+}
+
+static int trysuspend (lua_State *L, StkId func, StkId top, unsigned status,
+                       const Instruction *at) {
+  CallInfo *ci = L->ci->next;
+  LuaExecution *execution;
+  if (ci == NULL || L->stack_last.p - top <= LUA_MINSTACK ||
+      !yieldable(L) || !L->resume_active || gethookmask(L) || luaW_ownsheap(L))
+    return 0;
+  /* A host-driven execution can observe the protected unwind on yield. */
+  execution = luaX_execution(L);
+  if (execution != NULL && execution->native_restore != NULL) return 0;
+  suspendframe(L, ci, func, top, status, at);
   return 1;
 }
 #endif
@@ -978,13 +998,7 @@ luaAT_entry(, int, luaD_precallC,
   ci = L->ci;
   /* The frame can have moved or acquired cleanup during the call. Use the
   ** live frame after reentry, with the full return path for hooks and captures. */
-  if (ci->callstatus == (CIST_C | (1 + 1)) && !capturesfrom(L, ci->func.p) &&
-      gethookmask(L) == 0) {
-    moveresults(L, ci->func.p, n, 1 + 1);
-    L->ci = ci->previous;
-    checkreturn(L);
-  }
-  else luaD_poscall(L, ci, n);
+  finishcall(L, ci, n);
 #if !defined(HARDSTACKTESTS)
  finished:
 #endif
@@ -1024,6 +1038,14 @@ static LUA_ARM_FORCE_INLINE int leafresult (lua_State *L, StkId func, unsigned b
   case LUA_LEAF_TYPE:
     setsvalue(L, value, G(L)->type_names[ttype(first)]);
     return 1;
+  case LUA_LEAF_COSTATUS: {
+    int status;
+    if (!ttisthread(first)) return -1;
+    status = luaO_trystatus(L, thvalue(first));
+    if (status < 0) return -1;
+    setsvalue(L, value, G(L)->co_status_names[status]);
+    return 1;
+  }
   case LUA_LEAF_STRBYTE: case LUA_LEAF_STRSUB:
     return luaB_leafrange(L, func, nargs, builtin == LUA_LEAF_STRBYTE, value);
   case LUA_LEAF_NEXT: {
@@ -1164,9 +1186,24 @@ luaAT_entry(, int, luaD_tryleaf,
   return n;
 }
 
-int luaD_callleaffallback (lua_State *L, StkId func, int wanted) {
+int luaD_callleaf (lua_State *L, StkId func, int nargs, int wanted,
+                   const Instruction *at, const Instruction *next) {
+  CallInfo *ci = L->ci;
   unsigned status = cast_uint(wanted + 1);
   lua_assert(checktag(s2v(func), LUA_VBCF));
+  if (luaD_tryleaf(L, func, nargs, wanted, at) >= 0) {
+    if (l_unlikely(luaTK_pendingstop(L) != NULL ||
+                   (L->policy != NULL && luaCP_exhausted(L)))) {
+      ci->u.l.rootpc = at;
+      ci->u.l.savedpc = next;
+      luaTK_checkstop(L);
+      luaCP_checklimit(L);
+    }
+    return 0;
+  }
+  L->top.p = func + nargs + 1;
+  ci->u.l.rootpc = at;
+  ci->u.l.savedpc = next;
 #if !defined(HARDSTACKTESTS)
   if (bcfindex(s2v(func)) == LUA_LEAF_YIELD &&
       trysuspend(L, func, L->top.p, status, NULL))
@@ -1365,20 +1402,8 @@ static __attribute__((noinline)) int finishloopnative (
   luaW_returnnative(L, NULL, context);
   frame->detached = NULL;
   api_checknelems(L, n);
-  /* A plain open C call returning one value needs no adjustment. Read
-  ** the live frame after reentry and keep the Lua caller's line history.
-  ** Cleanup, return hooks and captured slots use the full epilogue. */
-  CallInfo *ci = L->ci;
-  int mask = gethookmask(L);
-  lua_assert(isLua(caller) && ci->previous == caller);
-  if (n == 1 && ci->callstatus == CIST_C && !(mask & LUA_MASKRET) &&
-      !capturesfrom(L, ci->func.p)) {
-    if (mask) L->oldpc = pcRel(caller->u.l.savedpc, ci_func(caller)->p);
-    moveresults(L, ci->func.p, n, 1 + 1);
-    L->ci = caller;
-    checkreturn(L);
-  }
-  else luaD_poscall(L, ci, n);
+  lua_assert(isLua(caller) && L->ci->previous == caller);
+  finishcall(L, L->ci, n);
   luaE_adjustcalls(L, -cast(l_uint32, method));
   if (l_unlikely(L->task_nursery_pending)) L->poll_remaining = 1;
   frame->base = caller->func.p + 1;
@@ -1396,10 +1421,7 @@ l_sinline void clearloopregisters (lua_State *L, const CallInfo *caller) {
 
 l_sinline void loopcallresults (lua_State *L, CallInfo *caller, StkId func,
                                 int n, unsigned status) {
-  /* A single result also fills an open argument list exactly. */
-  if (l_likely((status == 0 || status == 2) && n == 1))
-    moveresults(L, func, 1, 2);
-  else moveresults(L, func, n, status);
+  moveresults(L, func, n, status);
   clearloopregisters(L, caller);
 }
 
@@ -1423,7 +1445,7 @@ void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume) {
 }
 
 /* The fixed result entry requires a stack-only loop and one output. */
-enum LoopCallKind { LOOP_CALL, STACK_RESULT, TABLE_INDEX, USERDATA_INDEX };
+enum LoopCallKind { LOOP_CALL, STACK_RESULT, INDEX_METHOD };
 
 /* Loops that only touch registers, captures and immutable data join the
 ** preferred carrier's short claim. A full stack borrower fences and joins
@@ -1446,56 +1468,8 @@ l_sinline LUA_ARM_INLINE int retainloopstack (LuaLoopFrame *frame,
                              : luaX_trysharedaccess(L, requests);
 }
 
-#if defined(__arm__)
-/* The first argument needs only its type. Put a small second integer and
-** the known frame depth in the same word. Any stack claim retires both. */
-l_sinline LUA_ARM_INLINE LuaNativeState nativeargumentpair (StkId func, StkId top) {
-  const TValue *first = s2v(func + 1), *second = s2v(func + 2);
-  unsigned tag;
-  lua_Unsigned value;
-  if (top != func + 3 || !ttisinteger(second)) return 0;
-  tag = ttypetag(first);
-  switch (tag) {
-    case LUA_VUSERDATA: case LUA_VLIGHTUSERDATA:
-    case LUA_VSHRSTR: case LUA_VLNGSTR: case LUA_VNUMINT:
-      return 0;
-  }
-  value = l_castS2U(ivalue(second));
-  if (value + LUA_NATIVE_PAIR_SIGN > LUA_NATIVE_PAIR_MASK) return 0;
-  return LUA_NATIVE_ARGUMENT_PAIR | ((tag + 1u) << LUA_NATIVE_PAIR_TAG_SHIFT) |
-         ((cast_uint(value) & LUA_NATIVE_PAIR_MASK) << LUA_NATIVE_FRAME_SHIFT);
-}
-#endif
-
-/* A repeated native call often starts with one or more userdata handles.
-** Pack the live payloads while the caller owns the stack. A single trailing
-** value needs no mask. The dynamic publisher handles any longer suffix. */
-luaAT_entry(static LUA_SCALAR_ENTRY, void, publishlooparguments,
-            (lua_State *L, StkId func), (L, func)) {
-  StkId args = func + 1;
-  ptrdiff_t n = L->top.p - args;
-  ptrdiff_t i, limit = n < LUA_NATIVE_ARGUMENTS ? n : LUA_NATIVE_ARGUMENTS;
-#if defined(__arm__)
-  /* Like luaW_publishnativearguments, leave the file writer its stack read. */
-  if (fvalue(s2v(func)) == luaB_filewrite) return;
-#endif
-  for (i = 0; i < limit; i++) {
-    const TValue *value = s2v(args + i);
-    uint64_t word;
-    if (ttisfulluserdata(value)) word = luaX_packuserdata(uvalue(value));
-    else if (i + 1 == limit) word = luaW_packargument(value);
-    else {
-      unsigned mask = (1u << limit) - (1u << i);
-      luaW_publishdynamicarguments(&L->stack_gate, args, mask);
-      return;
-    }
-    __atomic_store_n(&L->stack_gate.arguments[i], word, __ATOMIC_RELEASE);
-  }
-}
-
 l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
-                                               StkId argtop, unsigned status,
-                                               LuaArgumentPublisher publish) {
+                                               StkId argtop, unsigned status) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_assert(L->ci == caller && caller->next != NULL && L->top.p == argtop);
@@ -1505,34 +1479,10 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
   int observe = frame->stack_ticket ||
     luaX_isnativecarrier(luaX_nativecarrier(gate, __ATOMIC_RELAXED));
 #endif
-#if defined(__arm__)
-  LuaNativeState pair = observe && publish == NULL ? nativeargumentpair(func, argtop) : 0;
-  if (pair != 0 || argtop == func + 1)
-#else
-  if (argtop == func + 1)
-#endif
-  {
-    /* No separate argument observations to publish. */
-    lua_assert(__atomic_load_n(&L->stack_gate.arguments[0], __ATOMIC_RELAXED) == 0);
-  }
-  else if (argtop == func + 2 && ttisinteger(s2v(func + 1)))
-    __atomic_store_n(&L->stack_gate.arguments[0],
-       luaX_packinteger(ivalue(s2v(func + 1))), __ATOMIC_RELEASE);
-  else if (publish != NULL) (*publish)(&L->stack_gate, func + 1);
-  /* Reentry invalidates argument observations. When the first argument
-  ** is a function, publish its type and read later arguments on demand. */
-  else if (ttisfunction(s2v(func + 1)))
-    __atomic_store_n(&L->stack_gate.arguments[0],
-       LUA_ARGUMENT_TAG(ttypetag(s2v(func + 1))), __ATOMIC_RELEASE);
-  else publishlooparguments(L, func);
 #if LUA_CARRIER_STORAGE
   if (observe) {
     /* The C frame reserves LUA_MINSTACK slots beyond its arguments.
     ** The next stack writer retires this depth before changing it. */
-#if defined(__arm__)
-    if (pair != 0) __atomic_store_n(&gate->native_state, pair, __ATOMIC_RELEASE);
-    else
-#endif
     luaX_setframeview(gate, cast_uint(argtop - func));
     if (!frame->stack_ticket) luaX_leavesharedread(L);
     return;
@@ -1545,12 +1495,11 @@ l_sinline LUA_ARM_INLINE void publishloopcall (LuaLoopFrame *frame, StkId func,
 ** remains recallable. Each C call can block or reenter through the usual ABI. */
 l_sinline __attribute__((always_inline)) int callloopnative (
     LuaLoopFrame *frame, NativeStackContext *context, StkId func,
-    StkId argtop, const Instruction *at, unsigned status, enum LoopCallKind kind,
-    LuaArgumentPublisher publish, uint64_t field, int counted) {
+    StkId argtop, const Instruction *at, unsigned status, enum LoopCallKind kind, int counted) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
   lua_CFunction function = fvalue(s2v(func));
-  int method = kind == TABLE_INDEX || kind == USERDATA_INDEX;
+  int method = kind == INDEX_METHOD;
   int n;
   --L->poll_remaining;
   luaE_adjustcalls(L, method);
@@ -1558,23 +1507,7 @@ l_sinline __attribute__((always_inline)) int callloopnative (
   caller->u.l.savedpc = at + 1;
   if (frame->detached != NULL) {
     L->top.p = argtop;
-    if (kind == USERDATA_INDEX) {
-      LuaStackGate *gate = &L->stack_gate;
-      /* The generated call carries the packed key. */
-      lua_assert(argtop == func + 3 && ttisfulluserdata(s2v(func + 1)) &&
-                 ttisshrstring(s2v(func + 2)));
-      lua_assert(field == luaW_packargument(s2v(func + 2)));
-      luaD_initframe(L, caller->next, func, CIST_C | status,
-                     argtop + LUA_MINSTACK);
-      __atomic_store_n(&gate->arguments[0],
-        luaX_packuserdata(uvalue(s2v(func + 1))), __ATOMIC_RELEASE);
-      __atomic_store_n(&gate->arguments[1], field, __ATOMIC_RELEASE);
-      if (frame->stack_ticket) luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
-      else luaX_leavesharedread(L);
-    }
-    else {
-      publishloopcall(frame, func, argtop, status, publish);
-    }
+    publishloopcall(frame, func, argtop, status);
   }
   else {
     context = startloopnative(L, func, argtop, status, method);
@@ -1594,14 +1527,6 @@ l_sinline __attribute__((always_inline)) int callloopnative (
       StkId above = call->func.p;
       StkId base = caller->func.p + 1;
       api_checknelems(L, n);
-      if (kind == STACK_RESULT || kind == USERDATA_INDEX) {
-        /* Only the first two arguments can be published here. A nested
-        ** call clears its own observations before restoring this frame. */
-        lua_assert(!__atomic_load_n(&L->stack_gate.arguments[2], __ATOMIC_RELAXED));
-        __atomic_store_n(&L->stack_gate.arguments[0], 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&L->stack_gate.arguments[1], 0, __ATOMIC_RELEASE);
-      }
-      else luaX_invalidatearguments(&L->stack_gate);
       if (method) {
         /* Native code may relocate the stack. The current caller frame and
         ** instruction give the result slot after either kind of return. */
@@ -1748,7 +1673,6 @@ static FIELD_SEQUENCE unsigned finishinitial (LuaLoopFrame *frame,
     return 0;
   }
   api_checknelems(L, 1);
-  luaX_invalidatearguments(&L->stack_gate);
   if (mask) L->oldpc = pcRel(ci->u.l.savedpc, ci_func(ci)->p);
   moveresults(L, call->func.p, 1, 1 + 1);
   L->ci = ci;
@@ -1793,8 +1717,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
     setobj2s(L, func + 1, receiver);
     setobj2s(L, func + 2, key);
     ++L->poll_remaining;  /* dispatch already charged the field */
-    if (!callloopnative(&frame, context, func, func + 3, entry, 2, TABLE_INDEX,
-                        luaX_publishfield, 0, mask)) {
+    if (!callloopnative(&frame, context, func, func + 3, entry, 2, INDEX_METHOD, mask)) {
       --L->poll_remaining;
       goto miss;
     }
@@ -1829,7 +1752,7 @@ static FIELD_SEQUENCE unsigned runfields (lua_State *L, CallInfo *ci,
   L->top.p = func + 2;
   int host = initial && frame.detached;
   if (frame.detached)
-    publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]), luaX_publishreceiver);
+    publishloopcall(&frame, func, func + 2, GETARG_C(entry[2]));
   else frame.detached = luaW_trynativeframe(L, func, GETARG_C(entry[2]));
   if (frame.detached) {
     n = (*function)(L);
@@ -1937,8 +1860,7 @@ luaAT_entry(, int, luaD_countedcall,
   if (context == NULL) return 0;
   /* The interpreter already charged the entry word. */
   if (offset != 0) --L->hookcount;
-  done = callloopnative(frame, context, func, top, at, GETARG_C(*at), LOOP_CALL,
-                        NULL, 0, 1);
+  done = callloopnative(frame, context, func, top, at, GETARG_C(*at), LOOP_CALL, 1);
   if (!done && offset != 0) ++L->hookcount;
   return done;
 }
@@ -2003,10 +1925,6 @@ static int tryloopmanaged (LuaLoopFrame *frame, StkId func, StkId top,
                            const Instruction *at) {
   lua_State *L = frame->thread;
   CallInfo *caller = frame->call;
-  /* The VM can evaluate an immediate first resume across several opcodes.
-  ** Leave the create call intact until it has checked that sequence. */
-  if (GETARG_C(*at) == 2 && top - func == 2 &&
-      fvalue(s2v(func)) == luaB_cocreate) return 0;
   if (frame->detached != NULL || gethookmask(L) || caller->u.l.trap ||
       L->policy != NULL || luaTK_hasstops(L) || luaW_ownsheap(L) ||
       caller->u.l.captures != 0 || getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
@@ -2026,8 +1944,8 @@ static int tryloopmanaged (LuaLoopFrame *frame, StkId func, StkId top,
 }
 
 luaAT_entry(, int, luaD_tryloopcall,
-            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
-            (frame, func, offset, publish)) {
+            (LuaLoopFrame *frame, StkId func, unsigned offset),
+            (frame, func, offset)) {
   const Instruction *at = frame->entry + offset;
   StkId top = func + GETARG_B(*at);
   NativeStackContext *context;
@@ -2042,8 +1960,7 @@ luaAT_entry(, int, luaD_tryloopcall,
   }
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 1, LOOP_CALL,
-                        publish, 0, 0);
+  return callloopnative(frame, context, func, top, at, 1, LOOP_CALL, 0);
 }
 
 /* Both fixed and open calls must recheck the argument and any
@@ -2108,7 +2025,7 @@ l_sinline int looprecordfield (LuaLoopFrame *frame, StkId func,
 ** values are live and return adjustment uses the actual count. */
 l_sinline __attribute__((always_inline)) int loopresults (
     LuaLoopFrame *frame, StkId func, const Instruction *at,
-    LuaArgumentPublisher publish, unsigned inputs, unsigned results) {
+    unsigned inputs, unsigned results) {
   lua_State *L = frame->thread;
   StkId top = inputs != 0 ? func + inputs : L->top.p;
   NativeStackContext *context;
@@ -2118,48 +2035,46 @@ l_sinline __attribute__((always_inline)) int loopresults (
   if (looprecordfield(frame, func, at)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, results, LOOP_CALL,
-                        publish, 0, 0);
+  return callloopnative(frame, context, func, top, at, results, LOOP_CALL, 0);
 }
 
 luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryloopresults,
-            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
-            (frame, func, offset, publish)) {
+            (LuaLoopFrame *frame, StkId func, unsigned offset),
+            (frame, func, offset)) {
   const Instruction *at = frame->entry + offset;
-  return loopresults(frame, func, at, publish, GETARG_B(*at), GETARG_C(*at));
+  return loopresults(frame, func, at, GETARG_B(*at), GETARG_C(*at));
 }
 
 /* A fixed argument list with a single result needs neither open-list
 ** adjustment nor a storage epoch in a stack-only loop. */
 luaAT_entry(LUA_SCALAR_ENTRY __attribute__((aligned(64))), int, luaD_tryloopvalue,
-            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
-            (frame, func, offset, publish)) {
+            (LuaLoopFrame *frame, StkId func, unsigned offset),
+            (frame, func, offset)) {
   const Instruction *at = frame->entry + offset;
   StkId top = func + GETARG_B(*at);
   NativeStackContext *context;
   lua_assert(frame->access == LUA_LOOP_REGISTERS);
   lua_assert(GETARG_B(*at) != 0 && GETARG_C(*at) == 2);
-  lua_assert(GETARG_B(*at) <= 3 && publish == NULL);
+  lua_assert(GETARG_B(*at) <= 3);
   if (!checktag(s2v(func), LUA_VLCF))
-    return luaD_tryloopresults(frame, func, offset, publish);
+    return luaD_tryloopresults(frame, func, offset);
   if (looprecordfield(frame, func, at)) return 0;
   context = loopcallcontext(frame, top);
   if (context == NULL) return 0;
-  return callloopnative(frame, context, func, top, at, 2, STACK_RESULT,
-                        NULL, 0, 0);
+  return callloopnative(frame, context, func, top, at, 2, STACK_RESULT, 0);
 }
 
 /* The producer has already returned. Check the live callee and result
 ** count before entering the general dispatcher. A miss must consume the
 ** original open list without running the producer again. */
 luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryloopopen,
-            (LuaLoopFrame *frame, StkId func, unsigned offset, LuaArgumentPublisher publish),
-            (frame, func, offset, publish)) {
+            (LuaLoopFrame *frame, StkId func, unsigned offset),
+            (frame, func, offset)) {
   lua_State *L = frame->thread;
   const Instruction *at = frame->entry + offset;
   lua_assert(GETARG_B(*at) == 0 && (GETARG_C(*at) == 1 || GETARG_C(*at) == 2));
   if (!checktag(s2v(func), LUA_VBCF) || bcfindex(s2v(func)) != LUA_LEAF_ASSERT)
-    return luaD_tryloopresults(frame, func, offset, publish);
+    return luaD_tryloopresults(frame, func, offset);
   if (!canforwardassert(L, func, cast_int(L->top.p - (func + 1))) ||
       L->policy != NULL || luaTK_hasstops(L)) return 0;
   /* Only the first value can survive this call, regardless of how
@@ -2261,7 +2176,6 @@ luaAT_entry(, int, luaD_trycompiledstack,
     lua_assert(ttislngstring(s2v(L->top.p - 1)));
     consumed = tsvalue(s2v(L->top.p - 1));
   }
-  luaX_invalidatearguments(&L->stack_gate);
   base = func + 1;
   top = base + p->maxstacksize;
 #if LUA_PRIVATE_CALL_TRACE
@@ -2434,8 +2348,7 @@ l_sinline lua_CFunction loopindexmethod (LuaLoopFrame *frame, Udata *object) {
 /* Return zero to execute the original instruction, or a negative value
 ** when the field call completed and a newly installed trap needs dispatch. */
 int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
-                           const TValue *key, unsigned offset,
-                           uint64_t field) {
+                           const TValue *key, unsigned offset) {
   lua_State *L = frame->thread;
   const Instruction *at = frame->entry + offset;
   lua_CFunction function;
@@ -2456,13 +2369,11 @@ int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
       setobj2s(L, func + 1, object);
       setobj2s(L, func + 2, key);
       completed = callloopnative(frame, context, func, func + 3, at, 2,
-                                  USERDATA_INDEX, NULL, field, 0);
+                                  INDEX_METHOD, 0);
       if (completed) return completed;
     }
     if (frame->detached != NULL) return 0;
   }
-#else
-  UNUSED(field);
 #endif
   return loopfieldfallback(frame, object, key, at, function);
 }
@@ -2737,6 +2648,97 @@ static int tryresumeyield (lua_State *L) {
 }
 #endif
 
+typedef struct LuaResumeReturn {
+  int first;
+  int count;
+  int values;
+  unsigned ticks;
+} LuaResumeReturn;
+
+#if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
+/* A yielded C frame without a continuation consumes the resume arguments
+** as its return values. Recognize a final Lua return over those values
+** while preserving both frames for inspection throughout suspension. */
+static int resumereadreturn (lua_State *L, int nargs, LuaResumeReturn *result) {
+  CallInfo *yielded = L->ci;
+  CallInfo *caller = yielded->previous;
+  NativeStackContext *context;
+  int produced = get_nresults(yielded->callstatus);
+  int first = 0, count, ticks = 0;
+  if (isLua(yielded) || (yielded->callstatus & ~(CIST_C | CIST_NRESULTS)) ||
+      yielded->u.c.k != NULL || L->native_depth ||
+      L->openupval || L->tbclist.p != L->stack.p ||
+      L->policy || L->state_poll || luaTK_hasstops(L) || gethookmask(L) ||
+      luaW_ownsheap(L)) return 0;
+  context = luaX_boundcontext(L);
+  if ((context->execution != NULL && context->execution->native_restore != NULL) ||
+      luaD_nativeposition() <= luaD_nativelimit(context)) return 0;
+  if (produced == LUA_MULTRET) produced = nargs;
+  count = produced;
+  if (caller != &L->base_ci) {
+    const Instruction *pc;
+    const Proto *proto;
+    Instruction ins;
+    OpCode op;
+    StkId start;
+    if (!isLuacode(caller) || caller->previous != &L->base_ci ||
+        !(caller->callstatus & CIST_FRESH) ||
+        (caller->callstatus & ~(CIST_FRESH | CIST_TAIL)) ||
+        caller->u.l.captures || L->poll_remaining <= 1) return 0;
+    proto = ci_func(caller)->p;
+    pc = caller->u.l.savedpc;
+    if (isvararg(proto) || pc < proto->code || pc >= proto->code + proto->sizecode)
+      return 0;
+    ins = *pc;
+    op = GET_OPCODE(ins);
+    if (op == OP_RETURN0) count = 0;
+    else {
+      if (op == OP_RETURN1) count = 1;
+      else if (op == OP_RETURN && !TESTARG_k(ins) && GETARG_C(ins) == 0)
+        count = GETARG_B(ins) - 1;
+      else return 0;
+      start = caller->func.p + 1 + GETARG_A(ins);
+      if (start < yielded->func.p || start - yielded->func.p > produced)
+        return 0;
+      first = cast_int(start - yielded->func.p);
+      if (count < 0) count = produced - first;
+      else if (count > produced - first) return 0;
+    }
+    ticks = 1;
+  }
+  int values = nargs > first ? nargs - first : 0;
+  *result = (LuaResumeReturn){first, count, values < count ? values : count, ticks};
+  return 1;
+}
+
+l_sinline void endresumeread (lua_State *L, const LuaResumeReturn *result) {
+  L->ci = &L->base_ci;
+  L->status = LUA_OK;
+  L->poll_remaining -= result->ticks;
+}
+#endif
+
+l_sinline void copyresumeresults (lua_State *L, StkId dest, int wanted,
+                                  StkId values, int count) {
+  int i;
+  for (i = 0; i < wanted && i < count; ++i)
+    setobjs2s(L, dest + i, values + i);
+  for (; i < wanted; ++i) setnilvalue2s(dest + i);
+  L->top.p = dest + wanted;
+}
+
+l_sinline int pairresults (lua_State *L, StkId dest, int wanted,
+                            int reportstatus, StkId values, int live, int count) {
+  if (wanted == LUA_MULTRET) wanted = count + reportstatus;
+  if (reportstatus && wanted != 0) {
+    setbtvalue(s2v(dest));
+    dest++;
+    wanted--;
+  }
+  copyresumeresults(L, dest, wanted, values, live);
+  return count + reportstatus;
+}
+
 /* Both gates retain the suspended frame and its stack space. If no bounded
 ** resume commits, the caller restores the previous call depth. */
 CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
@@ -2758,6 +2760,7 @@ CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
   luaE_setcalls(co, calls + 1);
   yielded = yieldframe(co);
   if (yielded == NULL) luaE_setcalls(co, *previous);
+  else if (l_unlikely(co->stack_clear_pending)) luaE_clearstacktail(co);
   return yielded;
 #else
   UNUSED(L); UNUSED(co); UNUSED(func); UNUSED(nargs); UNUSED(status);
@@ -2766,14 +2769,50 @@ CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
 #endif
 }
 
-/* The bounded resume keeps both gates and publishes only scalar results. */
+#if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
+static int tryreadresumepair (lua_State *L, lua_State *co, StkId func,
+                              int nargs, unsigned status, int reportstatus);
+
+static int tryreturnpair (lua_State *L, lua_State *co, StkId func,
+                           int nargs, unsigned status, int reportstatus) {
+  int wanted = get_nresults(status);
+  l_uint32 calls = getCcalls(L);
+  LuaResumeReturn result;
+  StkId args = L->top.p - nargs;
+  if (co->status != LUA_YIELD || co->task_owner != NULL ||
+      co->resume_active || co->close_active || co->callback_active ||
+      co->task_finalizable || luaE_hostinline(co) ||
+      __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL ||
+      calls >= LUAI_MAXCCALLS || gethookmask(L) || L->policy ||
+      luaTK_hasstops(L) || capturesfrom(L, func) ||
+      !resumereadreturn(co, nargs, &result)) return -1;
+  if ((wanted == LUA_MULTRET ? result.count + reportstatus : wanted) >
+      L->ci->top.p - func) return -1;
+  for (int i = 0; i < nargs; ++i)
+    if (iscollectable(s2v(args + i))) return -1;
+  luaE_setcalls(co, calls + 1);
+  endresumeread(co, &result);
+  co->top.p = co->base_ci.func.p + 1;
+  return pairresults(L, func, wanted, reportstatus,
+                     args + (result.values ? result.first : 0),
+                     result.values, result.count);
+}
+#endif
+
+/* The bounded resume keeps both gates and publishes scalar results. */
 int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
                          unsigned status, int reportstatus) {
+#if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
+  if (co->status == LUA_OK)
+    return tryreadresumepair(L, co, func, nargs, status, reportstatus);
+  int returned = tryreturnpair(L, co, func, nargs, status, reportstatus);
+  if (returned >= 0) return returned;
+#endif
   l_uint32 previous_calls;
   CallInfo *yielded = luaD_pairyieldframe(L, co, func, nargs, status,
                                          &previous_calls);
   StkId results;
-  int i, count, wanted = get_nresults(status);
+  int count, returned_count;
   if (yielded == NULL) return -1;
   if (!luaJ_resumeyield(co, yielded)) {
     luaE_setcalls(co, previous_calls);
@@ -2781,18 +2820,10 @@ int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
   }
   count = yielded->u2.nyield;
   results = co->top.p - count;
-  if (wanted == LUA_MULTRET) wanted = count + reportstatus;
-  if (reportstatus && wanted != 0) {
-    setbtvalue(s2v(func));
-    func++;
-    wanted--;
-  }
-  for (i = 0; i < count && i < wanted; i++)
-    setobjs2s(L, func + i, results + i);
-  for (; i < wanted; i++) setnilvalue2s(func + i);
-  L->top.p = func + wanted;
+  returned_count = pairresults(L, func, get_nresults(status), reportstatus,
+                               results, count, count);
   co->top.p = results;
-  return count + reportstatus;
+  return returned_count;
 }
 
 
@@ -2863,6 +2894,16 @@ __attribute__((noinline)) int luaD_resume (lua_State *L, l_uint32 calls,
   L->resume_active = 1;
   luai_userstateresume(L, nargs);
   api_checkpop(L, (L->status == LUA_OK) ? nargs + 1 : nargs);
+#if defined(LUA_DEFAULT_USERSTATERESUME) && !defined(HARDSTACKTESTS)
+  LuaResumeReturn result;
+  if (L->status == LUA_YIELD && resumereadreturn(L, nargs, &result) &&
+      result.count < L->stack_last.p - (L->base_ci.func.p + 1)) {
+    StkId first = L->top.p - nargs + (result.values ? result.first : 0);
+    copyresumeresults(L, L->base_ci.func.p + 1, result.count, first, result.values);
+    endresumeread(L, &result);
+    return endresume(L, LUA_OK, nresults);
+  }
+#endif
 #if defined(LUA_DEFAULT_USERSTATEYIELD) && !defined(HARDSTACKTESTS)
   if (L->status == LUA_YIELD && L->resume_with_parent && tryresumeyield(L)) {
     *nresults = L->ci->u2.nyield;
@@ -2907,13 +2948,21 @@ typedef struct ReadRange {
   int count;
 } ReadRange;
 
+l_sinline int freshbase (lua_State *L) {
+  return L->ci == &L->base_ci && L->status == LUA_OK && L->native_depth == 0 &&
+    L->openupval == NULL && L->tbclist.p == L->stack.p &&
+    !L->resume_active && !L->close_active && L->errorJmp == NULL &&
+    L->callback_owner == NULL && !L->reclaiming && !L->task_finalizable;
+}
+
 /* Evaluate each call against live inputs. A failed instruction leaves
 ** the entire function for ordinary dispatch. */
-static ReadRange runreads (lua_State *L, LClosure *cl, StkId args, TValue *slots) {
+static ReadRange runreads (lua_State *L, LClosure *cl, StkId args, TValue *slots,
+                            unsigned ticks) {
   const Proto *p = cl->p;
   unsigned first, count, pc;
   for (int j = 0; j < p->numparams; ++j) slots[j] = *s2v(args + j);
-  for (pc = 0; pc < p->read_ticks; ++pc) {
+  for (pc = 0; pc < ticks; ++pc) {
     Instruction i = p->code[pc];
     OpCode op = GET_OPCODE(i);
     unsigned a = GETARG_A(i);
@@ -2981,12 +3030,131 @@ static ReadRange runreads (lua_State *L, LClosure *cl, StkId args, TValue *slots
         first = a;
         count = op == OP_RETURN ? GETARG_B(i) - 1 : op == OP_RETURN1;
         return (ReadRange){count ? slots + first : slots, cast_int(count)};
+      case OP_CALL: case OP_TAILCALL:
+        return (ReadRange){slots + a, GETARG_B(i)};
       default: goto miss;
     }
   }
  miss:
   return (ReadRange){NULL, 0};
 }
+
+l_sinline void movereadresults (lua_State *L, StkId dest, int wanted,
+                                 ReadRange range) {
+  int i;
+  for (i = 0; i < wanted && i < range.count; i++)
+    setobj2s(L, dest + i, range.first + i);
+  for (; i < wanted; i++) setnilvalue2s(dest + i);
+  L->top.p = dest + wanted;
+}
+
+#if defined(LUA_DEFAULT_USERSTATERESUME)
+#if defined(LUA_DEFAULT_USERSTATEYIELD)
+/* The bounded prefix leaves the callable and its arguments in scratch.
+** Commit only the live builtin yield and keep the real frames for close,
+** hooks installed later, debug inspection and ordinary continuation. */
+static int readtosuspend (lua_State *L, lua_State *co, StkId entry,
+                           StkId receiver, StkId args, const Proto *p,
+                           int wanted, int reportstatus, l_uint32 calls) {
+  TValue registers[LUA_SCALAR_REGISTERS];
+  const Instruction *at = p->code + p->firstcall_ticks - 1;
+  StkId base = entry + 1, fn = base + GETARG_A(*at);
+  unsigned callstatus = GET_OPCODE(*at) == OP_CALL ? GETARG_C(*at) : LUA_MULTRET + 1;
+  unsigned reg;
+  for (reg = 0; reg < p->maxstacksize; ++reg) setnilvalue(&registers[reg]);
+  ReadRange call = runreads(co, clLvalue(s2v(entry)), args, registers,
+                            p->firstcall_ticks);
+  if (call.first == NULL || !checktag(call.first, LUA_VBCF) ||
+      bcfindex(call.first) != LUA_LEAF_YIELD || gethookmask(co) ||
+      co->stack_last.p - fn <= call.count + LUA_MINSTACK) return -1;
+  int results = call.count - 1;
+  if ((wanted == LUA_MULTRET ? results + reportstatus : wanted) >
+      L->ci->top.p - receiver) return -1;
+  for (int i = 1; i < call.count; ++i)
+    if (iscollectable(call.first + i)) return -1;
+  if (co->base_ci.next == NULL) luaE_prepareframes(co);
+  for (reg = 0; reg < p->maxstacksize; ++reg)
+    setobj2s(co, base + reg, registers + reg);
+  luaE_setcalls(co, calls + 1);
+  CallInfo *body = luaD_initframe(co, co->base_ci.next, entry, LUA_MULTRET + 1,
+                                 base + p->maxstacksize);
+  luaD_initluaframe(body, p->code);
+  body->callstatus |= CIST_FRESH;
+  suspendframe(co, body->next, fn, fn + call.count, callstatus, at);
+  co->poll_remaining -= p->firstcall_ticks;
+  co->top.p = fn + 1;
+  return pairresults(L, receiver, wanted, reportstatus, co->top.p,
+                     results, results);
+}
+#endif
+
+/* Dispatch the same bounded body over the caller's live arguments. Both
+** gates remain held. Scalar values require no graph promotion between the
+** two stacks. A miss leaves the real coroutine available for ordinary resume. */
+static int tryreadresumepair (lua_State *L, lua_State *co, StkId func,
+                              int nargs, unsigned status, int reportstatus) {
+  l_uint32 calls = getCcalls(L);
+  int wanted = get_nresults(status);
+  StkId entry;
+  StkId args = func + 1 + reportstatus;
+  const Proto *p;
+  LClosure *cl;
+  TValue slots[LUA_SCALAR_REGISTERS];
+  ReadRange range;
+  uintptr_t position, limit;
+  NativeStackContext *context;
+  unsigned ticks;
+  lua_assert(L->stack_peer == co && co->stack_peer == L);
+  if (!freshbase(co) || co->stack.p == NULL || co->task_owner != NULL ||
+      __atomic_load_n(&co->operation, __ATOMIC_ACQUIRE) != NULL ||
+      co->callback_active || luaE_hostinline(co) || co->state_poll ||
+      co->policy != NULL || luaTK_hasstops(co) ||
+      calls >= LUAI_MAXCCALLS || gethookmask(co) || capturesfrom(L, func) ||
+      (luaW_control(&G(L)->world) & (LUA_MARK_ACTIVE | LUA_MARK_ARMING |
+                                     LUA_WORLD_ARM_TRACE))) return -1;
+  entry = co->base_ci.func.p + 1;
+  if (co->top.p != entry + 1 || !ttisLclosure(s2v(entry))) return -1;
+  cl = clLvalue(s2v(entry));
+  p = cl->p;
+  ticks = p->read_ticks;
+#if defined(LUA_DEFAULT_USERSTATEYIELD)
+  if (ticks == 0) ticks = p->firstcall_ticks;
+#endif
+  if (ticks == 0 || nargs != p->numparams ||
+      p->sizeupvalues != cl->nupvalues || co->poll_remaining <= ticks ||
+      co->stack_last.p - co->top.p <= nargs + p->maxstacksize ||
+      co->ci->top.p - co->top.p < nargs) return -1;
+  context = luaX_boundcontext(co);
+  if (luaX_contextpolicy(context) != NULL ||
+      (context->execution != NULL && context->execution->native_restore != NULL))
+    return -1;
+  position = luaD_nativeposition();
+  limit = luaD_nativelimit(context);
+  if (position <= limit || position - limit <= 4096) return -1;
+  for (int i = 0; i < nargs; ++i)
+    if (iscollectable(s2v(args + i))) return -1;
+#if defined(LUA_DEFAULT_USERSTATEYIELD)
+  if (p->firstcall_ticks != 0)
+    return readtosuspend(L, co, entry, func, args, p, wanted, reportstatus, calls);
+#endif
+  range = runreads(co, cl, args, slots, p->read_ticks);
+  if (range.first == NULL || gethookmask(co)) return -1;
+  for (int i = 0; i < range.count; ++i)
+    if (iscollectable(range.first + i)) return -1;
+  if (wanted == LUA_MULTRET) wanted = range.count + reportstatus;
+  if (wanted > L->ci->top.p - func) return -1;
+  if (reportstatus && wanted != 0) {
+    setbtvalue(s2v(func));
+    func++;
+    wanted--;
+  }
+  movereadresults(L, func, wanted, range);
+  luaE_setcalls(co, calls + 1);
+  co->top.p = entry;
+  co->poll_remaining -= p->read_ticks;
+  return range.count + reportstatus;
+}
+#endif
 
 /* A storage ticket or an admitted Lua frame retains sampled values.
 ** Until commit, a guard failure leaves the stack and hook budget intact.
@@ -3027,7 +3195,7 @@ static int readcall (lua_State *L, CallInfo *frame, int wanted, int *hostresults
     api_checkpop(L, nargs + 1);
     api_checkresults(L, nargs, wanted);
   }
-  range = runreads(L, cl, func + 1, slots);
+  range = runreads(L, cl, func + 1, slots, p->read_ticks);
   if (range.first == NULL || gethookmask(L) != mask) return 0;
   count = range.count;
   if (mask != 0) {
@@ -3037,14 +3205,9 @@ static int readcall (lua_State *L, CallInfo *frame, int wanted, int *hostresults
     if (old <= ticks || gethookmask(L) != mask) return 0;
     L->hookcount = old - ticks;
   }
-  if (frame == NULL) luaX_invalidatearguments(&L->stack_gate);
-  else func = frame->func.p;
+  if (frame != NULL) func = frame->func.p;
   int results = wanted == LUA_MULTRET ? count : wanted;
-  for (int j = 0; j < results; ++j) {
-    if (j < count) { setobj2s(L, func + j, range.first + j); }
-    else setnilvalue2s(func + j);
-  }
-  L->top.p = func + results;
+  movereadresults(L, func, results, range);
   L->poll_remaining -= ticks;
   if (frame != NULL) {
     /* Count-only dispatch advances oldpc at call and return. */
@@ -3112,7 +3275,6 @@ l_sinline __attribute__((always_inline)) int initialfields (
   api_checkpop(L, nargs + 1);
   if (!resume) api_checkresults(L, nargs, wanted);
   if (!L->base_ci.next) luaE_prepareframes(L);
-  luaX_invalidatearguments(&L->stack_gate);
   CallInfo *ci = luaD_initframe(L, L->base_ci.next, func, cast_uint(wanted + 1),
                                func + 1 + p->maxstacksize);
   luaD_initluaframe(ci, p->code);
@@ -3130,10 +3292,7 @@ l_sinline int hostcall (lua_State *L, NativeStackContext *context,
   StkId func;
   /* The reader uses scratch registers. Even a base frame with no
   ** linked successor can accept its explicitly written results. */
-  if (L->ci != &L->base_ci || L->status != LUA_OK || L->native_depth != 0 ||
-      L->openupval != NULL || L->tbclist.p != L->stack.p ||
-      L->resume_active || L->close_active || L->errorJmp != NULL ||
-      L->callback_owner != NULL || L->reclaiming || L->task_finalizable ||
+  if (!freshbase(L) ||
       getCcalls(L) >= LUAI_MAXCCALLS - 1 ||
       nargs < 0 || nargs >= L->top.p - (L->ci->func.p + 1)) return 0;
   func = L->top.p - nargs - 1;
@@ -3143,7 +3302,7 @@ l_sinline int hostcall (lua_State *L, NativeStackContext *context,
   if (p->field_entry && initialfields(L, context, func, p, nargs, wanted,
                                       resumed != NULL))
     return LUA_READ_FIELDS;
-  return !resumed && !p->scalar_ticks ? LUA_READ_MANAGED : 0;
+  return resumed || !p->scalar_ticks ? LUA_READ_MANAGED : 0;
 }
 
 int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
@@ -3156,6 +3315,10 @@ int luaD_tryreadcall (lua_State *L, NativeStackContext *context,
                               LUA_WORLD_ARM_TRACE)) return 0;
   done = hostcall(L, context, nargs, wanted, resumed);
   if (done == LUA_READ_FIELDS) return done;
+  if (done == LUA_READ_MANAGED) {
+    luaX_admitread(L, context);
+    return done;
+  }
   if (done > 0 && resumed) {
     luaE_setcalls(L, 1);
     if (L->host_cache) luaE_returnhostcache(L);
@@ -3185,9 +3348,7 @@ static __attribute__((noinline)) int closeresume (lua_State *L, int status,
 
 static __attribute__((noinline)) int resumemanaged (lua_State *L,
                               l_uint32 calls, int nargs, int *nresults) {
-  int status;
-  lua_lock(L);
-  status = luaD_resume(L, calls, nargs, nresults);
+  int status = luaD_resume(L, calls, nargs, nresults);
   return closeresume(L, status, nresults);
 }
 
@@ -3218,8 +3379,10 @@ LUA_API int lua_resume (lua_State *L, lua_State *from, int nargs,
       }
       return closeresume(L, endresume(L, status, nresults), nresults);
     }
+    if (result == LUA_READ_MANAGED) return resumemanaged(L, calls, nargs, nresults);
   }
 #endif
+  lua_lock(L);
   return resumemanaged(L, calls, nargs, nresults);
 }
 
@@ -3385,10 +3548,9 @@ struct NativeProtectedCall {
 static __attribute__((noinline)) void f_nativeprotected (lua_State *L, void *ud) {
   struct NativeProtectedCall *call = cast(struct NativeProtectedCall *, ud);
   int n;
-  luaW_publishnativearguments(L, L->ci->func.p);
   luaX_leavebounded(L);
   n = (*call->function)(L);
-  if (luaX_tryboundedscope(L, 0)) {
+  if (luaX_tryobserve(L, 0)) {
     CallInfo *ci = L->ci;
     int wanted = get_nresults(ci->callstatus);
     if (l_likely(!(gethookmask(L) & ~LUA_MASKCOUNT) &&
@@ -3440,7 +3602,6 @@ int luaD_trynativepcall (lua_State *L, NativeStackContext *context,
     return 0;
   api_check(L, L->status == LUA_OK, "cannot do calls on non-normal thread");
   api_checkresults(L, nargs, nresults);
-  luaX_invalidatearguments(&L->stack_gate);
   call.function = fvalue(s2v(func));
   top = savestack(L, func);
   olderr = L->errfunc;
@@ -3897,7 +4058,6 @@ luaAT_entry(LUA_SCALAR_ENTRY, int, luaD_tryintegercallback,
   ticks = p->scalar_ticks;
   value = affineresult(p, ivalue(s2v(func + 1)), scale);
   if (l_unlikely(gethookmask(L)) || luaTK_hasstops(L)) goto fail;
-  luaX_invalidatearguments(&L->stack_gate);
   setivalue(s2v(func), value);
   L->top.p = func + 1;
   L->poll_remaining -= ticks;
@@ -3934,7 +4094,6 @@ LUA_SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
     lua_assert(L->ci == ci);
     api_checknelems(L, n);
     func = ci->func.p;
-    luaX_invalidatearguments(&L->stack_gate);
     if (ci->callstatus != (CIST_C | 1) || capturesfrom(L, func) ||
         L->wake_head || luaW_ownsheap(L) ||
         luaX_contextpolicy(call.context) ||
@@ -3945,7 +4104,6 @@ LUA_SCALAR_ENTRY void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root) {
       break;
     }
     luaD_initframe(L, ci, func, CIST_C | 1, L->top.p + LUA_MINSTACK);
-    luaW_publishnativearguments(L, func);
     luaX_leavesharedread(L);
   }
   luaQ_leavecall(L, &call);

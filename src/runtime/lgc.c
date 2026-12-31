@@ -305,6 +305,22 @@ luaAT_entry(static, void, publishslot,
   luaMP_publishslot(L, page, publishblock(L, block, page));
 }
 
+void luaC_publishthread (lua_State *L, LX *storage) {
+  LuaAllocBlock *block = cast(LuaAllocBlock *, storage) - 1;
+  LuaAllocPage *page = luaMP_page(block);
+  if (page == NULL)
+    luaC_publishobjects(L, obj2gco(&storage->l), obj2gco(&storage->l));
+  else {
+    unsigned slot = luaMP_slotindex(page, block);
+    lua_assert(luaMP_threadpool(page->pool));
+    publishslot(L, block, page);
+    /* Each allocator owner initializes the virgin prefix in order. A
+    ** concurrent sweep can read a published header even after reuse. */
+    if (slot == __atomic_load_n(&page->thread_slots, __ATOMIC_RELAXED))
+      __atomic_store_n(&page->thread_slots, slot + 1, __ATOMIC_RELEASE);
+  }
+}
+
 /* Bootstrap strings can still move to fixedgc. Once initialization ends,
 ** the page itself enumerates interned strings, even for task allocators. */
 void luaC_publishshort (lua_State *L, GCObject *o) {
@@ -485,7 +501,7 @@ l_sinline GCObject *trylocalobject (lua_State *L, LuaAllocationCache *cache,
       __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) return NULL;
   /* A bounded host loan already names the producer until its batch settles. */
   if ((!bounded || !L->host_cache) && !luaW_ensurepublisher(L)) return NULL;
-  block = luaM_reservelocal(page);
+  block = luaM_reservelocal(page, 1);
   if (block == NULL) return NULL;
   if (bounded) luaM_chargebounded(L, size);
   else luaM_chargelocal(L, size);
@@ -1310,7 +1326,11 @@ static void starttrace (lua_State *L, unsigned finish, int user_incremental) {
     g->GCmarked = 0;
     stamps = (stamps & ~MAJORBITS) |
       (major == MAJORBITS ? bitmask(MAJOR0BIT) : major + bitmask(MAJOR0BIT));
-    if (finish == TRACE_GENERATIONAL || luaC_policy(g) == LUA_GCGEN)
+    /* A trace that can enter the nursery stamps its live cohort old
+    ** before mutators resume. Writes during the following sweep must
+    ** remember edges from that cohort to births outside the sweep. */
+    if (finish == TRACE_GENERATIONAL || finish == TRACE_ADAPTIVE ||
+        luaC_policy(g) == LUA_GCGEN)
       stamps |= G_OLD;
   }
   __atomic_fetch_add(&g->trace_epoch, 1, __ATOMIC_RELEASE);
@@ -2571,7 +2591,7 @@ luaAT_entry(, int, luaC_sweepobject,
 */
 
 static void poptaskfinalizer (lua_State *L, Udata *userdata) {
-  L->task_finalizers = userdata->gclist;
+  L->task_owner->heap.finalizers = userdata->gclist;
   userdata->gclist = NULL;
   L->task_finalizable--;
 }
@@ -2589,7 +2609,8 @@ l_sinline void rootfinalizer (lua_State *L, LuaNativeRoot *root, GCObject *o) {
 ** queue unchanged unless the next method can run in a plain C frame. */
 lua_CFunction luaC_nextfinalizer (lua_State *L, LuaNativeRoot *root,
                                   unsigned *hint, StkId func) {
-  GCObject *next = L->task_finalizers;
+  const LuaTaskHeap *heap = luaC_taskheap(L);
+  GCObject *next = heap != NULL ? heap->finalizers : NULL;
   Udata *userdata;
   lua_CFunction method;
   if (next == NULL || gethookmask(L) || L->policy != NULL || luaTK_hasstops(L) ||
@@ -2703,7 +2724,7 @@ static int GCTM (lua_State *L) {
 static void runtaskfinalizers (lua_State *L, void *argument) {
   GCObject *object;
   UNUSED(argument);
-  while ((object = L->task_finalizers) != NULL) {
+  while ((object = L->task_owner->heap.finalizers) != NULL) {
     poptaskfinalizer(L, gco2u(object));
     callfinalizer(L, object, 1);
   }
@@ -2713,8 +2734,10 @@ void luaC_runtaskfinalizers (lua_State *L) {
   GCObject **tail;
   LuaGCFrame frame;
   TStatus status;
-  if (L->task_finalizers == NULL) return;
-  sortfinalizers(&L->task_finalizers, &tail, 1);
+  if (luaC_taskheap(L) == NULL) return;
+  GCObject **queue = &L->task_owner->heap.finalizers;
+  if (*queue == NULL) return;
+  sortfinalizers(queue, &tail, 1);
   luaC_entergc(L, &frame);
   status = luaD_rawrunprotected(L, runtaskfinalizers, NULL);
   luaC_leavegc(L, &frame);
@@ -3363,6 +3386,97 @@ static unsigned __attribute__((noinline)) sweepleafpage (
   return visited;
 }
 
+static void deferthread (LuaSweepWork *work, GCObject *object) {
+  GCObject **link = luaC_alloclink(object);
+  if (work->threads == NULL) work->threads_tail = link;
+  *link = work->threads;
+  work->threads = object;
+}
+
+/* A fully dead slab can return its backing as one allocation. The slot
+** pass has established liveness, so only ownership remains to check. */
+static int releasethreadpage (lua_State *L, LuaSweepWork *work) {
+  global_State *g = G(L);
+  LuaAllocPage *page = work->page;
+  unsigned slots = page->capacity;
+  size_t size = luaE_inlinebytes(page->pool == LUA_ALLOC_HOST_THREAD_POOL
+                               ? HOST_STACK_SIZE : luaE_managedcapacity());
+  unsigned i;
+  luaX_checksync(pthread_mutex_lock(&g->world.mutex));
+  /* Another sweep worker can still own an open upvalue's link to a
+  ** coroutine. Only this claim can be outstanding during bulk retirement. */
+  if (g->sweep_plan.busy != 1) i = 0;
+  else for (i = 0; i < slots; i++) {
+    lua_State *thread = &cast(LX *, luaMP_slotblock(page, i) + 1)->l;
+    if (!luaC_canbulkthread(thread)) break;
+  }
+  if (i == slots) {
+    work->page = NULL;
+    work->count = slots;
+    work->freed = cast(l_mem, slots * size);
+    luaM_releasepage(L, page, work->freed);
+  }
+  luaX_checksync(pthread_mutex_unlock(&g->world.mutex));
+  return i == slots;
+}
+
+/* Thread slabs own their sweep membership. A dead stack with auxiliary
+** state goes through the ordinary thread phase after upvalue retirement. */
+static void sweepthreadpage (lua_State *L, LuaSweepWork *work, uintptr_t birth) {
+  global_State *g = G(L);
+  LuaAllocPage *page = work->page;
+  LuaSweepReturns returned = {0};
+  uint64_t dead[LUA_PAGE_TRACE_WORDS] = {0};
+  unsigned state = luaC_markstate(g), count = 0, dead_count = 0;
+  unsigned end = __atomic_load_n(&page->thread_slots, __ATOMIC_ACQUIRE);
+  if (end > work->end) end = work->end;
+  for (unsigned i = work->first; i < end; i++) {
+    LuaAllocBlock *block = luaMP_slotblock(page, i);
+    uintptr_t header = luaMP_header(block);
+    if (!(header & LUA_BLOCK_COLLECTABLE) || (header & LUA_BLOCK_BIRTH) == birth)
+      continue;
+    lua_State *thread = &cast(LX *, block + 1)->l;
+    GCObject *object = obj2gco(thread);
+    lu_byte mark = __atomic_load_n(&object->marked, __ATOMIC_RELAXED);
+    if ((state & LUA_MARK_YOUNG) && (mark & AGEBITS) > G_SURVIVAL_CLEAN)
+      continue;
+    count++;
+    if (luaC_unmarked(state, mark)) {
+      dead[i / 64] |= UINT64_C(1) << (i % 64);
+      dead_count++;
+    }
+    else {
+      int result = luaC_sweepobject(L, object, work->kind, work);
+      lua_assert(result == SWEEP_LIVE || result == SWEEP_WATCH);
+      if (!isold(object)) luaMP_young(page, g->sweep_plan.epoch + 1);
+      if (header & LUA_BLOCK_BIRTH)
+        __atomic_store_n(&block->block.page, header & ~cast(uintptr_t, LUA_BLOCK_BIRTH),
+                         __ATOMIC_RELAXED);
+      if (result == SWEEP_WATCH) queuework(&work->watch, object);
+    }
+  }
+  if (work->full_page && dead_count == page->capacity && releasethreadpage(L, work))
+    return;
+  for (unsigned word = 0; dead_count != 0 && word < (end + 63) / 64; word++) {
+    uint64_t slots = dead[word];
+    while (slots != 0) {
+      unsigned slot = 64 * word + cast_uint(__builtin_ctzll(slots));
+      LuaAllocBlock *block = luaMP_slotblock(page, slot);
+      lua_State *thread = &cast(LX *, block + 1)->l;
+      slots &= slots - 1;
+      if (luaE_hostinline(thread) && luaC_canbulkthread(thread))
+        appendswept(&returned, page, block, luaE_inlinebytes(HOST_STACK_SIZE));
+      else {
+        /* Remove the frozen slot before exposing its thread-phase link. */
+        __atomic_store_n(&block->block.page, cast(uintptr_t, page), __ATOMIC_RELEASE);
+        deferthread(work, obj2gco(thread));
+      }
+    }
+  }
+  returnswept(L, work, page, &returned);
+  work->count = count;
+}
+
 /* Keep the page loops out of the linked-object and stack sweep driver. */
 static __attribute__((noinline)) void sweep_page_batch (
     lua_State *L, LuaSweepWork *work) {
@@ -3373,6 +3487,10 @@ static __attribute__((noinline)) void sweep_page_batch (
     size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
     uintptr_t birth = luaMP_birth(g->sweep_plan.epoch);
     LuaSweepReturns returned = {0};
+    if (luaMP_threadpool(page->pool)) {
+      sweepthreadpage(L, work, birth);
+      return;
+    }
     /* A birth during sweep schedules this page for the next epoch.
     ** Skip the whole-page probe in that case. The hint can race with
     ** publication, so both scans still check each block's birth flags. */
@@ -3465,19 +3583,13 @@ luaAT_entry(, void, luaC_scansweep,
     if (work->phase == SWEEP_OBJECTS && object->tt == LUA_VTHREAD &&
         isdead(g, object)) {
       *work->tail = next;
-      if (work->threads == NULL) work->threads_tail = luaC_alloclink(object);
-      luaC_allocnext(object) = work->threads;
-      work->threads = object;
+      deferthread(work, object);
       continue;
     }
     result = luaC_sweepobject(L, object, work->kind, work);
     if (result == SWEEP_RETRY) {
       *work->tail = next;
-      if (work->phase == SWEEP_THREADS) {
-        if (work->threads == NULL) work->threads_tail = luaC_alloclink(object);
-        luaC_allocnext(object) = work->threads;
-        work->threads = object;
-      }
+      if (work->phase == SWEEP_THREADS) deferthread(work, object);
       else {
         if (work->retry == NULL) work->retry_tail = luaC_alloclink(object);
         luaC_allocnext(object) = work->retry;
@@ -3673,13 +3785,17 @@ static void retire_pages (lua_State *L) {
     unsigned pool = luaMP_sweeppool(i);
     for (page = luaMP_poolhead(g, pool); page != NULL; page = page->next) {
       size_t stride = sizeof(LuaAllocBlock) + page->blockbytes;
-      size_t offset, limit = luaMP_slotend(page);
+      size_t offset, limit = luaMP_threadpool(pool)
+        ? LUA_ALLOC_PAGE_HEADER + page->thread_slots * stride : luaMP_slotend(page);
       if (__atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) == 0) continue;
       for (offset = LUA_ALLOC_PAGE_HEADER; offset + stride <= limit;
            offset += stride) {
         LuaAllocBlock *block = cast(LuaAllocBlock *, cast_charp(page) + offset);
-        if (luaMP_header(block) & LUA_BLOCK_COLLECTABLE)
-          luaC_retireobject(L, cast(GCObject *, block + 1));
+        if (luaMP_header(block) & LUA_BLOCK_COLLECTABLE) {
+          GCObject *object = luaMP_threadpool(pool)
+            ? obj2gco(&cast(LX *, block + 1)->l) : cast(GCObject *, block + 1);
+          luaC_retireobject(L, object);
+        }
       }
     }
   }

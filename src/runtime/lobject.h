@@ -667,6 +667,7 @@ typedef struct Proto {
   int16_t scalar_scale;  /* optional single-integer-argument transform */
   uint16_t scalar_mask;  /* side-effect-free instructions in that body */
   lu_byte read_ticks;  /* verified straight-line read body, including return */
+  lu_byte firstcall_ticks;  /* verified read prefix, including its first call */
   lu_byte field_entry;  /* leading capture reads plus a native field access */
   int sizeupvalues;  /* size of 'upvalues' */
   int sizek;  /* size of 'k' */

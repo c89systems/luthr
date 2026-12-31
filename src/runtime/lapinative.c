@@ -45,7 +45,6 @@ LUA_API void lua_setfield (lua_State *L, int idx, const char *k) {
       Table *t = localtable(L, idx, &state);
       if (t != NULL && t->metatable == NULL) {
         api_checkpop(L, 1);
-        luaX_invalidatearguments(&L->stack_gate);
         if (luaH_trylocalfield(L, t, state, name, s2v(L->top.p - 1))) {
           L->top.p--;
           luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
@@ -87,7 +86,6 @@ luaAT_entry(LUA_API LUA_SCALAR_ENTRY __attribute__((aligned(64))), void,
   if (idx < 0 && luaX_trycarrier(L, LUA_MARK_ACTIVE)) {
     StkId newtop = L->top.p + luaA_relativediff(L, idx);
     if (L->tbclist.p < newtop) {
-      luaX_invalidatearguments(&L->stack_gate);
       L->top.p = newtop;
       luaX_leaveboundedvalue(L, LUA_VALUE_NATIVE);
       return;

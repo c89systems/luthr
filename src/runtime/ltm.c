@@ -64,6 +64,17 @@ void luaT_init (lua_State *L) {
     if (!isreserved(name) && i != LUA_TUSERDATA) luaC_fix(L, obj2gco(name));
     G(L)->type_names[i] = name;
   }
+  static const char *const states[LUA_CO_STATUS_COUNT] = {
+    [LUA_CO_RUNNING] = "running",
+    [LUA_CO_DEAD] = "dead",
+    [LUA_CO_SUSPENDED] = "suspended",
+    [LUA_CO_NORMAL] = "normal",
+  };
+  for (i = 0; i < LUA_CO_STATUS_COUNT; i++) {
+    TString *name = luaS_new(L, states[i]);
+    luaC_fix(L, obj2gco(name));
+    G(L)->co_status_names[i] = name;
+  }
 }
 
 

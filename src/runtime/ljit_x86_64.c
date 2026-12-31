@@ -914,11 +914,6 @@ static void readfield (Emitter *e, const Proto *p, unsigned pc,
   argument(e, 6, b);          /* rsi = receiver */
   immediate(e, 2, cast(uintptr_t, &p->k[c]));
   indexarg(e, 1, pc);         /* ecx = original instruction offset */
-#if !defined(HARDSTACKTESTS)
-  immediate(e, 8, luaW_packargument(&p->k[c]));
-#else
-  emit(e, 0x45, 0x31, 0xc0);  /* xor r8d, r8d */
-#endif
   budgetcall(e, cast(uintptr_t, luaD_loopfieldmethod), 1);
   loadbase(e);
   opcodepc(e, pc + 1);
@@ -1187,44 +1182,11 @@ static void moveorload (Emitter *e, const Proto *p, Instruction ins) {
 }
 
 
-#include "ljit_arguments.h"
-
-#if !defined(HARDSTACKTESTS)
-static __attribute__((noinline, cold)) uintptr_t argumentpublisher (
-    Emitter *e, const Proto *p,
-    const Instruction *body, unsigned pc, unsigned base, unsigned count) {
-  uint64_t literals[LUA_NATIVE_ARGUMENTS];
-  unsigned i, dynamic;
-  unsigned limit = count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS;
-  unsigned char *skip, *entry;
-  if (!planarguments(p, literals, &dynamic, body, pc, base, count)) return 0;
-  skip = branch(e, 0);
-  entry = e->next;
-  emit(e, 0xf3, 0x0f, 0x1e, 0xfa);  /* endbr64 */
-  for (i = 0; i < limit; ++i) {
-    if ((dynamic >> i) & 1u) continue;
-    if (literals[i] == ARGUMENT_LIVE_TAG) {
-      emit(e, 0x0f, 0xb6, 0x86);  /* movzx eax, byte [rsi + tag] */
-      word(e, tagoffset(i));
-      emit(e, 0xff, 0xc0);  /* inc eax */
-      emit(e, 0x48, 0xc1, 0xe0, LUA_ARGUMENT_TAG_SHIFT);  /* shl rax */
-    }
-    else immediate(e, 0, literals[i]);
-    emit(e, 0x48, 0x89, 0x87);  /* release store to [rdi + argument offset] */
-    word(e, offsetof(LuaStackGate, arguments) + i * sizeof(uintptr_t));
-  }
-  if (dynamic != 0) {
-    indexarg(e, 2, dynamic);  /* edx = remaining argument positions */
-    immediate(e, 0, cast(uintptr_t, luaW_publishdynamicarguments));
-    emit(e, 0xff, 0xe0);  /* tail call with the original gate and argument base */
-  }
-  else emit(e, 0xc3);
-  linkbranch(e, skip, e->next);
-  return cast(uintptr_t, entry);
+static int localoperation (OpCode op) {
+  return op == OP_MOVE || op == OP_LOADK || op == OP_LOADI ||
+         op == OP_LOADF || op == OP_LOADTRUE || op == OP_LOADFALSE ||
+         (op >= OP_ADDI && op <= OP_MMBINK);
 }
-#endif
-
-
 
 #include "ljit_trace_x86_64.h"
 
@@ -1521,7 +1483,6 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
         continue;
 #if !defined(HARDSTACKTESTS)
       case OP_CALL: {
-        uintptr_t publish;
         unsigned char *done = NULL;
         if (e.scan && (b != 2 || c != 1)) {
           exitif(&e, 0);
@@ -1546,13 +1507,10 @@ CODEGEN int luaJ_emit (const Proto *p, const LuaLoopSite *site,
           done = branch(&e, 0);
           linkexits(&e, first);
         }
-        publish = b > 1 ? argumentpublisher(&e, p, body, pc, a + 1, b - 1) : 0;
         forgettableborrows(&e);
         emit(&e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
         argument(&e, 6, a);
         indexarg(&e, 2, pc);
-        if (publish != 0) immediate(&e, 1, publish);
-        else emit(&e, 0x31, 0xc9);  /* rcx = optional argument publisher */
         budgetcall(&e, luaJ_calltarget(site->flags, b, c), 1);
         loadbase(&e);
         opcodepc(&e, pc + 1);

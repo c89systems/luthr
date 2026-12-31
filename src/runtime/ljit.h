@@ -156,8 +156,6 @@ LUAI_FUNC unsigned luaJ_numericloopflags (const Proto *, const Instruction *,
 LUAI_FUNC unsigned luaJ_numericloop (LuaLoopFrame *);
 #endif
 LUAI_FUNC int luaJ_resumeyield (lua_State *L, CallInfo *yielded);
-LUAI_FUNC const Instruction *luaJ_tryfirstresume (lua_State *L, StkId create,
-                                                  const Instruction *pc);
 LUAI_FUNC const Instruction *luaJ_wraploop (lua_State *L, const Proto *p,
                                              const Instruction *call,
                                              CClosure *closure);
@@ -319,8 +317,7 @@ LUAI_FUNC int luaD_loopbinding (LuaLoopFrame *frame, Table *table, TString *key,
                                  TValue *dst, int method);
 LUAI_FUNC int luaD_loopstorage (LuaLoopFrame *frame);
 LUAI_FUNC int luaD_loopfieldmethod (LuaLoopFrame *frame, const TValue *object,
-                                     const TValue *key, unsigned offset,
-                                     uint64_t field);
+                                     const TValue *key, unsigned offset);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC unsigned luaJ_countloop (LuaLoopFrame *frame);
 LUAI_FUNC const Instruction *luaJ_countnumeric (lua_State *L, const Proto *p,
@@ -336,13 +333,13 @@ LUAI_FUNC unsigned luaD_fieldsequence (lua_State *L, CallInfo *ci,
 LUAI_FUNC int luaD_countedcall (LuaLoopFrame *frame, StkId func, unsigned offset);
 LUAI_FUNC void luaD_finishloopstack (LuaLoopFrame *frame, unsigned resume);
 LUAI_FUNC int luaD_tryloopcall (LuaLoopFrame *frame, StkId function,
-                               unsigned offset, LuaArgumentPublisher publish);
+                               unsigned offset);
 LUAI_FUNC int luaD_tryloopresults (LuaLoopFrame *frame, StkId function,
-                                  unsigned offset, LuaArgumentPublisher publish);
+                                  unsigned offset);
 LUAI_FUNC int luaD_tryloopopen (LuaLoopFrame *frame, StkId function,
-                                unsigned offset, LuaArgumentPublisher publish);
+                                unsigned offset);
 LUAI_FUNC int luaD_tryloopvalue (LuaLoopFrame *frame, StkId function,
-                                  unsigned offset, LuaArgumentPublisher publish);
+                                  unsigned offset);
 
 l_sinline uintptr_t luaJ_calltarget (unsigned flags, unsigned inputs,
                                      unsigned results) {

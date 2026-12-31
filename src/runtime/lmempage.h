@@ -50,9 +50,10 @@ struct LuaAllocPage {
   size_t task_bytes;  /* payload of allocated slots while task-owned */
   uintptr_t task_owner;  /* Lua state and its private nursery bit */
   lu_byte task_backing;
-  lu_byte task_listed;  /* userdata tracked by task_objects, outside the bitmap */
+  lu_byte task_listed;  /* userdata tracked by the nursery's object list */
   lu_byte task_dirty;
   unsigned virgin;  /* next slot outside the recycled free list */
+  unsigned thread_slots;  /* release-published prefix in a coroutine slab */
   unsigned capacity;  /* number of allocation slots */
   unsigned slot_end;  /* slot metadata follows the allocation slots */
   unsigned task_stamps;  /* inherited stamp or biased offset to leaf marks */
@@ -84,8 +85,6 @@ typedef struct LuaUserdataPools {
   LuaAllocPage *available[LUA_ALLOC_USERDATA_BINS];
   LuaAllocPage *sweep[LUA_ALLOC_USERDATA_BINS];
   LuaAllocPage *cursor[LUA_ALLOC_USERDATA_BINS];
-  LuaAllocPage *spare[LUA_ALLOC_USERDATA_BINS];
-  LuaAllocPage **spare_tail[LUA_ALLOC_USERDATA_BINS];
 } LuaUserdataPools;
 
 LUAI_FUNC unsigned luaMP_sweepcount (struct global_State *g);
@@ -98,7 +97,13 @@ LUAI_FUNC void luaMP_untracksweep (struct global_State *g, LuaAllocPage *page);
 
 l_sinline unsigned luaMP_sweeppool (unsigned index) {
   return index < LUA_ALLOC_BINS ? index
-    : LUA_ALLOC_USERDATA_POOL + index - LUA_ALLOC_BINS;
+    : index < LUA_SWEEP_POOLS
+    ? LUA_ALLOC_HOST_THREAD_POOL + index - LUA_ALLOC_BINS
+    : LUA_ALLOC_USERDATA_POOL + index - LUA_SWEEP_POOLS;
+}
+
+l_sinline int luaMP_threadpool (unsigned pool) {
+  return pool == LUA_ALLOC_HOST_THREAD_POOL || pool == LUA_ALLOC_THREAD_POOL;
 }
 
 /* Task pages reserve this storage after their slots. Keep the same slot
@@ -363,5 +368,6 @@ l_sinline void luaMP_publishslot (lua_State *L, LuaAllocPage *page,
 LUAI_FUNC void luaMP_initpage (lua_State *L, LuaAllocPage *page);
 /* Sole allocation owner or borrowed cache lease. Consume a whole return list. */
 LUAI_FUNC void luaMP_collectpage (LuaAllocPage *page);
+LUAI_FUNC int luaMP_trycollectpage (LuaAllocPage *page);
 
 #endif

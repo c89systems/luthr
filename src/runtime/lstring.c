@@ -401,7 +401,8 @@ static TString *copyrecycled (TString *ts, const char *str, size_t len,
 ** 'fresh' permits ordinary allocation and immutable content hits only.
 ** Only the bounded API call can publish a fresh-string observation. */
 TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh) {
-  TString *ts = L->task_string;
+  const LuaTaskHeap *heap = luaC_taskheap(L);
+  TString *ts = heap != NULL ? heap->last_string : NULL;
   GCObject *object;
   /* The stack claim protects the recent result against sweep and transfer. */
   if (ts != NULL && ts->shrlen == LSTRREG && ts->u.lnglen == len) {
@@ -434,12 +435,13 @@ TString *luaS_trylongstr (lua_State *L, const char *str, size_t len, int *fresh)
   return ts;
 }
 
-/* Retain only weak pointers. Local sweep drops 'task_string', and shared
+/* Retain only weak pointers. Local sweep drops the nursery's entry, and shared
 ** sweep invalidates the cache epoch before releasing any dead string. */
 void luaS_recyclelongstr (lua_State *L, TString *ts) {
   lu_byte flags = __atomic_load_n(&ts->extra, __ATOMIC_RELAXED);
   if (flags & LSTR_TASK) {
-    lua_assert(ts == L->task_string && (flags & LSTR_TASKPAGE));
+    lua_assert(L->task_nursery != LUA_NURSERY_INACTIVE &&
+               ts == L->task_owner->heap.last_string && (flags & LSTR_TASKPAGE));
     __atomic_store_n(&ts->extra, flags | LSTR_RECYCLE, __ATOMIC_RELAXED);
   }
   else if (L->strcache != NULL) {

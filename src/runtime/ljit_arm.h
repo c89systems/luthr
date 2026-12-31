@@ -541,7 +541,7 @@ static int loopfield (LuaLoopFrame *frame, unsigned pc) {
   const TValue *object = s2v(frame->base + GETARG_B(ins));
   const TValue *key = frame->closure->p->k + GETARG_C(ins);
   if (ttisfulluserdata(object))
-    return luaD_loopfieldmethod(frame, object, key, pc, luaW_packargument(key));
+    return luaD_loopfieldmethod(frame, object, key, pc);
   if (!getfieldormethod(frame, s2v(frame->base + GETARG_A(ins)), object, key))
     return 0;
   --frame->thread->poll_remaining;
@@ -621,19 +621,6 @@ static int storetable (LuaLoopFrame *frame, unsigned pc, LoopBorrows *borrows,
                          value, borrows, borrows->arrays + site);
   return setindex(frame->thread, receiver, s2v(base + GETARG_B(ins)),
                   value, &hash, &array);
-}
-
-static uintptr_t argumentpublisher (Emitter *e, const Proto *p,
-    const Instruction *body, unsigned pc, unsigned base, unsigned count) {
-  uint64_t literals[LUA_NATIVE_ARGUMENTS];
-  unsigned skip, mask;
-  uintptr_t entry;
-  if (!planarguments(p, literals, &mask, body, pc, base, count)) return 0;
-  skip = jump(e, ALWAYS);
-  entry = cast(uintptr_t, e->code + e->count * sizeof(uint32_t));
-  publisher(e, literals, mask, count < LUA_NATIVE_ARGUMENTS ? count : LUA_NATIVE_ARGUMENTS);
-  linkhere(e, skip);
-  return entry;
 }
 
 static void resumeafter (Emitter *e, unsigned next, unsigned words) {
@@ -819,7 +806,6 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
         framearg(e);
         addoffset(e, 1, BASE, slot(a));
         immediate(e, 2, pc);
-        immediate(e, 3, b > 3 ? argumentpublisher(e, p, body, pc, a + 1, b - 1) : 0);
         call(e, luaJ_calltarget(site->flags, b, c));
         resumeafter(e, pc + 1, site->words);
         continue;

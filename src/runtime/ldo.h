@@ -127,19 +127,15 @@ LUAI_FUNC void luaD_calllightmethod (lua_State *L, StkId func,
                                     lua_CFunction method);
 #if !defined(HARDSTACKTESTS)
 LUAI_FUNC void luaD_callfinalizers (lua_State *L, LuaNativeRoot *root);
-typedef void (*LuaArgumentPublisher)(LuaStackGate *gate, StkId arguments);
 
 LUAI_FUNC NativeStackContext *luaW_trynativeframe (lua_State *L, StkId func,
                                                    unsigned status);
-LUAI_FUNC void luaW_publishnativearguments (lua_State *L, StkId func);
 LUAI_FUNC uint64_t luaW_packargument (const TValue *value);
 LUAI_FUNC void luaW_publishresults (lua_State *L, int results);
-LUAI_FUNC void luaW_publishdynamicarguments (LuaStackGate *gate, StkId arguments,
-                                             unsigned dynamic);
 LUAI_FUNC int luaD_tryreadframe (lua_State *, CallInfo *);
-/* LUA_READ_FIELDS transfers the ticket and installed frame to the
-** protected call or resume. All other outcomes release the ticket.
-** LUA_READ_MANAGED skips further probes before managed admission. */
+/* LUA_READ_FIELDS retains the ticket and the installed frame.
+** LUA_READ_MANAGED transfers an admitted stack to the caller.
+** Other outcomes release the ticket. */
 enum { LUA_READ_MANAGED = -1, LUA_READ_FIELDS = -2 };
 LUAI_FUNC TStatus luaD_pcallfields (lua_State *L, NativeStackContext *context,
                                      int wanted);
@@ -158,8 +154,9 @@ LUAI_FUNC int luaD_tryleaf (lua_State *L, StkId func, int nargs, int wanted,
                             const Instruction *at);
 LUAI_FUNC CallInfo *luaD_beginleafresult (lua_State *L, StkId func, int nargs,
                                          int wanted, const Instruction *at);
-/* Returns nonzero when the builtin suspends the VM. */
-LUAI_FUNC int luaD_callleaffallback (lua_State *L, StkId func, int wanted);
+/* Complete a builtin call or report that it suspended the VM. */
+LUAI_FUNC int luaD_callleaf (lua_State *L, StkId func, int nargs, int wanted,
+                             const Instruction *at, const Instruction *next);
 LUAI_FUNC void luaD_call (lua_State *L, StkId func, int nResults);
 LUAI_FUNC void luaD_callnoyield (lua_State *L, StkId func, int nResults);
 LUAI_FUNC int luaD_resume (lua_State *L, l_uint32 calls, int nargs,

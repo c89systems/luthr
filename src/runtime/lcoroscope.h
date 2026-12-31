@@ -18,7 +18,6 @@ typedef struct LuaCoroutineScope {
   LuaCoroutineOwnership ownership;
 } LuaCoroutineScope;
 
-enum { LUA_CO_RUNNING, LUA_CO_DEAD, LUA_CO_SUSPENDED, LUA_CO_NORMAL };
 /* Called outside state gates by a C activation. Scope storage stays on its
 ** retained stack until end or protected unwinding; no physical mutex is held
 ** across user code. A failed claim does not change either Lua stack. */
@@ -33,5 +32,7 @@ LUAI_FUNC void luaO_end (LuaCoroutineScope *scope);
 LUAI_FUNC void luaO_release (LuaCoroutineScope *boundary);
 LUAI_FUNC void luaO_unwind (LuaCoroutineScope *boundary);
 LUAI_FUNC int luaO_status (lua_State *L, lua_State *co);
+/* An unavailable stack leaves the caller's admission untouched. */
+LUAI_FUNC int luaO_trystatus (lua_State *L, lua_State *co);
 
 #endif

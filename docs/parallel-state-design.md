@@ -324,8 +324,7 @@ still read the stack. The original argument slots remain unchanged.
 
 Outside concurrent marking, the preferred carrier can copy an ordinary
 slot or pop a relative number of slots under a short stack claim.
-A pop retires argument observations before moving the top. If the pop
-would remove a to-be-closed slot, the carrier releases the claim without
+If the pop would remove a to-be-closed slot, the carrier releases the claim without
 moving the top. The general path checks the live stack again and runs
 the close methods. Pseudo-index copies and operations during marking
 keep their usual snapshot and tracing checks.
@@ -568,10 +567,8 @@ take the world mutex followed by all groups in index order for a complete scan.
 The managed slot count is fixed at startup. The OS worker pool grows when
 native admission needs capacity, up to the configured worker limit.
 Native admission is bounded separately from managed slots. The runtime
-publishes the arguments and roots of an eligible C call before releasing
-managed capacity. A loop passing one integer publishes its type and, when
-it fits, its value directly. The traced stack holds the full integer in
-either case. Another carrier can then run Lua in that slot while the
+publishes the live frame and roots of an eligible C call before releasing
+managed capacity. Another carrier can then run Lua in that slot while the
 original carrier remains in C. Lua API reentry uses a bounded stack claim or
 reacquires managed ownership according to the operation. Explicit pins keep a
 native resource's create, use, and close operations on the same carrier.
@@ -582,22 +579,14 @@ protocol. Withdrawal settles allocation debt before releasing the stack.
 On return, an unmanaged carrier can claim an idle gate directly and
 checks the storage epoch and collector requests before resuming execution.
 
-For native calls, the stack gate can publish up to eight argument
-observations. The publisher reads userdata payload addresses and string
-bytes and lengths from the live arguments. The value accessors check
-positive argument slots directly. On x86-64 Linux, AArch64 Linux and
-Apple Silicon, the frame state can hold a tagged observation of the top
+C API argument accessors read the live frame under a stack claim.
+On x86-64 Linux, AArch64 Linux and Apple Silicon, the frame state can
+hold a tagged observation of the top
 value. One acquire load supplies the tag and any inline payload. A stack
 copy publishes only the type, so reading a userdata address still requires
 the stack. Frame depths and storage claims cannot supply a value. For
 either of the two top-relative positions, accessors recheck the marker
 after reading any separate result word.
-For a positive argument index,
-`luaL_checklstring` can read an observed string directly. The address must
-fit in 48 bits and the length in 10 bits. Other cases fall back to
-`lua_tolstring`, which can convert numbers. The auxiliary library reports
-a type error if conversion fails. A stack owner retires the observations
-before replacing an argument. The original stack slots keep the objects alive.
 
 In compiled loops, the x86-64, AArch64 and ARMhf emitters select a
 fixed call path when the loop needs only a stack claim and the
@@ -614,18 +603,13 @@ on each read and copies only present values. A miss, a shared table or
 separate storage requires a storage ticket. The carrier upgrades its claim
 in place. If storage admission is closed, the loop exits at the pending
 instruction without repeating a completed callback.
-A userdata lookup passes exactly two arguments, the receiver and key.
-On direct return the carrier clears those two observations without
-checking for more. A nested call clears its own observations, including
-on error.
+A userdata lookup passes the receiver and key in its C frame.
 
 The fixed path checks the current callee, poll budget and hooks each
 time. A light C function gets a normal C frame with its arguments on the
 stack. Other callees use the general result dispatcher. On a direct
-return the carrier clears both argument observations, takes the
-first result or supplies `nil` for an empty return, and clears discarded
-registers. A nested call retires its own observations before restoring
-the outer frame.
+return the carrier takes the first result or supplies `nil` for an
+empty return and clears discarded registers.
 
 When the next call consumes all results, the general dispatcher can
 also move a single returned value directly. Zero or multiple results
@@ -685,7 +669,7 @@ Calls that need a call hook, a larger stack or a suspended API scope use
 the ordinary C call path. Nested returns unwind one native level at a time.
 Only the outermost return clears the stack's preferred native thread.
 
-On withdrawal into C, the runtime publishes the arguments and can encode
+On withdrawal into C, the runtime publishes the frame and can encode
 the managed slot in the registered stack's gate. Reentry can atomically
 claim the stack and slot together. A competing native return, worker or
 collector can claim the slot by clearing its code in the gate. Workers
@@ -1150,9 +1134,9 @@ the registry binding, the table layout and the partition revision.
 
 Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. The collector
-finds these coroutines through the object list. A refill can therefore
-leave unused slots untouched. The allocator initializes each block header
-when it reserves the slot and gives every new coroutine its own identity.
+enumerates host and managed coroutine slabs through the page directory.
+Each slab publishes the end of its initialized slots. The allocator sets
+the block header on reservation and gives every new coroutine its own identity.
 
 Ordinary coroutines with default-sized initial stacks use the same
 fixed-width slab in scheduled and unscheduled execution. The state record
@@ -1218,10 +1202,11 @@ the normal Lua lock. The helper owns stack updates and any required GC
 check until it releases that lock.
 
 The task root owns the private allocation nursery across suspension and
-resumption, including its accounting, incremental trace, remembered list
-and root index. The coroutine retains the root directory for shared
-tracing. A task closes its nursery before running cleanup that can reenter
-Lua. A later admission of the same coroutine starts with a new nursery.
+resumption, including its object and page lists, accounting, incremental
+trace and outgoing root directory. Shared tracing reads the directory
+through the coroutine while holding its stack gate. A task closes its
+nursery before running cleanup that can reenter Lua. A later admission
+of the same coroutine starts with a new nursery.
 
 The shared collector follows the task's outgoing root directory for
 references from private tables. When a table grows, the owner checks
@@ -1424,6 +1409,11 @@ allocation assists when pressure requires them. Safepoint handshakes
 coordinate root snapshots, phase changes, weak processing, and safe
 reclamation. Full and emergency collections drain outstanding collector work.
 
+A collector that inspects a dormant coroutine publishes the live roots
+without writing its unused stack slots. Ordinary admission or a resumed
+frame clears the unused slots before execution can expose them. A bounded
+completion using only live values can leave them untouched.
+
 On schedulers with multiple slots, each slot has a private collector
 thread for idle marking and sweeping. It participates in root snapshots
 and uses the usual stack gate. These helpers never execute Lua or run
@@ -1591,54 +1581,30 @@ and within one assist batch of the hard limit, a short-lived coroutine
 with little local debt can help with one batch after checking credit
 from other workers. The hard limit requires completion.
 
-When a sweep worker claims a batch under the world mutex and no other
-batch is outstanding, it can unlink unreachable idle inline host stacks
-with no open upvalues in the same pass. No other worker can be partway
-through unlinking a capture from its owner. Remaining unreachable stacks
-wait until the upvalue batches finish, then undergo the same eligibility
-checks. In that thread phase, the same batch claim can also unlink an
-idle ordinary coroutine with no open cells, borrowers or private
-allocation cache. The worker queues its detached state and any separate
-stack allocation for normal reclamation outside the world mutex.
+Sweep workers classify published coroutine slots in the page claims they
+already hold. An unowned, fully dead slab can return its backing as one
+allocation after the worker confirms there are no other sweep claims
+and no remaining stack owners, captures or auxiliary storage. Eligible
+inactive host coroutine slots can also return individually in a batch.
 
-The worker walks the allocation list once, preserving order in both
-the detached and remaining lists. It reuses links within each run and
-splices the runs together when their destinations change. The first
-unclaimed object stays at the head of the next batch.
-In every sweep, detaching an inline host stack limits the batch to at
-most one allocator page's worth of these stacks. A smaller caller
-budget still applies. This bounds the work under the world mutex when
-many short-lived coroutines become unreachable together.
-
-The worker can unlink an enrolled stack directly if neither the trim
-nor the rendezvous cursor points to it and it has no host cache or
-withdrawn allocation debt. Otherwise the normal removal path finishes
-pending enrollment, returns cached storage, settles debt and advances
-any affected cursors before releasing the mutex.
-
-Workers return detached inline blocks outside the mutex. Inline host stacks
-use the object list, so their block headers already contain untagged
-page addresses. A worker only relinks the blocks on return. The collector holds
-back the detached stacks from the final allocation batch until the
-pooled pages have been swept. This keeps the credit from that batch
-from delaying the remaining page work. Under the same conditions that
-allow a young sweep to split pages, a worker that reaches the end of
-the page directory without claiming a page can continue to the pending
-work. It deducts the pages inspected and must have enough budget left
-for a page of stacks. A worker with that much budget takes the list in
-one operation and counts the stacks as it returns them outside the world
-mutex. A smaller request splits the list under the mutex. The collector
-reuses the pending list head's storage when it starts scanning remembered
-objects.
+Other unreachable coroutine slots leave the slab's frozen cohort and join
+the deferred thread phase, along with unreachable coroutines from the
+object list. That phase waits for the upvalue batches and checks each
+stack's ownership before retiring it. The normal removal path drains
+private storage, settles debt and advances active cursors. Workers
+return detached backing outside the world mutex.
 
 A private allocation cache can lend its owner's gate independently of the
 participant list. Stacks with such a cache, other auxiliary storage or
 outstanding claims follow ordinary retirement under a stack reservation.
 
 Major marking uses rotating stamps. Young marking has separate state and
-uses remembered references from older objects. Sweep workers classify
-disjoint batches. Finalizers enter protected execution after the relevant
-collector boundary.
+uses remembered references from older objects. A major trace that can
+enter young collection stamps survivors old while marking them. After
+the transition, writes from those survivors to newly allocated objects
+enter the remembered set even while sweep is still running. Sweep
+workers classify disjoint batches. Finalizers enter protected execution
+after the relevant collector boundary.
 
 For objects that need deferred destruction, a sweep worker moves the
 batch's bytes from shared usage to retired storage before it publishes
@@ -1914,11 +1880,8 @@ attempted yield and restores the original stack prefix and C call
 depth on recovery.
 
 If the field is absent and `__index` is a light C function, a managed
-caller can withdraw once for both calls. Both managed callers and hosts
-holding the initial storage ticket publish the table type and the short
-string key directly. The key observation includes its byte length when
-its address fits the packed representation. Both arguments stay on the
-traced stack. If another thread borrows the stack and replaces an
+caller can withdraw once for both calls. The table and key occupy slots
+on the traced stack. If another thread borrows the stack and replaces an
 argument, subsequent C API queries see the replacement.
 
 After `__index` returns, a short storage claim protects the method lookup
@@ -1928,9 +1891,8 @@ keys and values again and verifies the layout before using the method.
 A separate dictionary requires a separate lookup after validating the
 `__index` value.
 
-The receiver is the method's only argument, so the
-VM publishes its table type directly and keeps it rooted in the new C
-frame. The VM releases the claim before invoking the method.
+The VM keeps the receiver rooted in the new C frame and releases the
+claim before invoking the method.
 
 Both paths check the current receiver, method and hook budget on each
 call. If a check fails after the field access, the interpreter resumes
@@ -1986,24 +1948,9 @@ managed execution resumes at the tail call.
 Linux x86_64, Linux AArch64, Linux ARMhf and Apple Silicon compile hot
 callback bodies, recursive functions, numeric and table loops, conditional
 integer traces and loops that invoke Lua and C functions. They share the
-bytecode verifier, table access and writer protocols, conditional trace
-planner and argument analysis. The compiler tracks the instruction that
-defined each register through moves and packs only values reaching observed
-argument slots. A publisher can embed literals whose loads execute on
-every path to the call. When a comparison writes
-either `false` or `true` to the same register, the publisher reads the live
-stack tag directly. That tag encodes the complete boolean value. When a
-publisher leaves the first argument dynamic, the runtime checks for a
-full userdata receiver and packs its current payload address directly.
-Only the remaining dynamic slots need a scan of the argument mask. ARMhf
-uses aligned 64-bit exclusive stores for these observations.
-
-For repeated native calls without a generated argument publisher, the
-runtime can pack a leading sequence of full userdata directly from the
-live stack. It packs a single remaining argument individually or uses a
-bit mask to publish the remaining observed slots together. It checks the
-argument types again on every call, so a change of receiver or argument
-type needs no cache invalidation.
+bytecode verifier, table access and writer protocols and conditional
+trace planner. The emitted calls use the same live C frames as the
+interpreter.
 
 When C calls a compiled Lua body, a guarded return with one value can
 write directly to the function slot on the caller's stack. A caller

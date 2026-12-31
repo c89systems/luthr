@@ -14,6 +14,21 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "lmempage.h"
+#include "ltask.h"
+
+/* Use the allocator class that covers the base frame's C API reserve.
+** Growth supplies space for larger Lua and native activations. */
+l_sinline int luaE_managedcapacity (void) {
+  size_t need = luaE_stackbytes(1 + LUA_MINSTACK);
+  if (need <= LUA_ALLOC_MAX)
+    return cast_int(luaMP_binbytes(luaMP_sizeclass(need)) /
+                    sizeof(StackValue)) - EXTRA_STACK;
+  return 1 + LUA_MINSTACK;
+}
+
+l_sinline int luaE_inlinecapacity (const lua_State *L) {
+  return luaE_hostinline(L) ? HOST_STACK_SIZE : luaE_managedcapacity();
+}
 
 l_sinline StkId luaE_inlinebase (LX *body) {
   return cast(StkId, cast_charp(body) + offsetof(LuaInlineThread, stack_alignment));
@@ -27,7 +42,8 @@ l_sinline StkId luaE_managedstack (LX *body) {
   if (page != NULL) {
     lua_assert(page->pool == LUA_ALLOC_THREAD_POOL);
     return cast(StkId, cast_charp(page) + luaMP_slotend(page) +
-                       luaMP_slotindex(page, block) * luaE_stackbytes(BASIC_STACK_SIZE));
+                       luaMP_slotindex(page, block) *
+                       luaE_stackbytes(luaE_managedcapacity()));
   }
   return luaE_inlinebase(body);
 }
@@ -613,7 +629,21 @@ LUAI_FUNC void luaC_linkcachedtablerun (lua_State *, Table *,
 LUAI_FUNC GCObject *luaC_trytaskstring (lua_State *L, size_t size, int refill);
 LUAI_FUNC int luaC_tasktableeligible (lua_State *L, size_t bytes);
 LUAI_FUNC int luaC_taskpagefits (lua_State *L, size_t bytes);
-#define luaC_hastaskheap(L) ((L)->task_objects != NULL || (L)->task_pages != NULL)
+/* The nursery is closed under the stack gate before the task driver can
+** retire its record. Stack readers only follow a live nursery's owner. */
+l_sinline const LuaTaskHeap *luaC_taskheap (const lua_State *L) {
+  return L->task_nursery != LUA_NURSERY_INACTIVE ? &L->task_owner->heap : NULL;
+}
+
+l_sinline int luaC_hastaskheap (const lua_State *L) {
+  const LuaTaskHeap *heap = luaC_taskheap(L);
+  return heap != NULL && (heap->objects != NULL || heap->page_list != NULL);
+}
+
+l_sinline unsigned luaC_taskrootcount (const lua_State *L) {
+  const LuaTaskHeap *heap = luaC_taskheap(L);
+  return heap != NULL ? heap->root_count : 0;
+}
 LUAI_FUNC GCObject *luaC_newuserdata (lua_State *L, size_t size, int leaf);
 LUAI_FUNC GCObject *luaC_trytaskuserdata (lua_State *L, size_t size, int refill);
 LUAI_FUNC void luaC_publishtaskuserdata (lua_State *L, GCObject *object);
@@ -669,7 +699,7 @@ l_sinline void luaC_endconstruction (lua_State *L) {
 #define LUA_TASK_ROOT_LAYOUT cast(uintptr_t, 2u)
 #define LUA_TASK_ROOT_FLAGS (LUA_TASK_ROOT_LIVE | LUA_TASK_ROOT_LAYOUT)
 l_sinline GCObject *luaC_taskrootat (lua_State *thread, unsigned index) {
-  return cast(GCObject *, thread->task_roots[index] & ~LUA_TASK_ROOT_FLAGS);
+  return cast(GCObject *, thread->task_owner->heap.roots[index] & ~LUA_TASK_ROOT_FLAGS);
 }
 
 l_sinline size_t luaC_taskrootsize (unsigned capacity) {
@@ -680,12 +710,14 @@ l_sinline size_t luaC_taskrootsize (unsigned capacity) {
 /* Large directories store the prepared snapshot pointer before the roots.
 ** Inline and small heap directories use the same compact layout as before. */
 l_sinline uintptr_t *luaC_taskrootallocation (const lua_State *L) {
-  return L->task_roots - (L->task_root_capacity > LUA_TASK_DIRECT_ROOTS);
+  const LuaTaskHeap *heap = &L->task_owner->heap;
+  return heap->roots - (heap->root_capacity > LUA_TASK_DIRECT_ROOTS);
 }
 
 l_sinline size_t luaC_taskrootbytes (const lua_State *L) {
-  return L->task_root_capacity > LUA_TASK_INLINE_ROOTS
-    ? luaC_taskrootsize(L->task_root_capacity) : 0;
+  const LuaTaskHeap *heap = luaC_taskheap(L);
+  return heap != NULL && heap->root_capacity > LUA_TASK_INLINE_ROOTS
+    ? luaC_taskrootsize(heap->root_capacity) : 0;
 }
 
 l_sinline int luaC_weakvalid (global_State *g, uint64_t state) {
@@ -830,6 +862,8 @@ l_sinline void luaC_linkobjects (lua_State *L, GCObject *head, GCObject *tail,
   L->new_objects = head;
 }
 LUAI_FUNC void luaC_publishobjects (lua_State *L, GCObject *head, GCObject *tail);
+LUAI_FUNC void luaC_publishthread (lua_State *L, LX *storage);
+LUAI_FUNC int luaC_canbulkthread (lua_State *thread);
 LUAI_FUNC void luaC_publishshort (lua_State *L, GCObject *o);
 LUAI_FUNC void luaC_syncbarrier (lua_State *L, GCObject *o, GCObject *v);
 /* Drain under trace_mutex during concurrent tracing, world.mutex during

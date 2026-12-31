@@ -209,6 +209,15 @@ foreach(runtime IN ITEMS upstream luthr embedded)
   endforeach()
 endforeach()
 
+foreach(slots IN ITEMS 1 3)
+  add_test(NAME lua_scheduled_cms_growth_automatic_${slots}
+    COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/cms.lua"
+      growth automatic "${slots}" 1 8 4096 1 1 0
+      default-allocator hash-seed=21)
+  set_tests_properties(lua_scheduled_cms_growth_automatic_${slots}
+    PROPERTIES LABELS "runtime;parallel;memcheck" TIMEOUT 30)
+endforeach()
+
 foreach(collector IN ITEMS incremental generational)
   add_test(NAME lua_scheduled_luthr_shared_array_blocks_${collector}
     COMMAND scheduled_luthr "${CMAKE_CURRENT_SOURCE_DIR}/parallel.lua"

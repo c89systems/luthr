@@ -18,18 +18,25 @@ typedef struct LuaNurseryTrace {
 } LuaNurseryTrace;
 
 /* This state belongs to one admission, including all of its yields.
-** The coroutine keeps its root directory visible to shared tracing. */
+** The stack gate protects the nursery and its outgoing roots. */
 typedef struct LuaTaskHeap {
+  GCObject *objects;
+  GCObject *finalizers;
+  struct LuaAllocPage *page_list;
+  TString *last_string;  /* weak, cleared by local collection */
+  uintptr_t *roots;  /* dense outgoing roots for shared snapshots */
+  unsigned root_count;
+  unsigned root_capacity;
   size_t nursery_bytes;
   size_t live_bytes;
   unsigned nursery_limit;
   unsigned finalizing_bytes;  /* young survivors retained for finalization */
   uint16_t *root_index;  /* hash slots contain dense indices plus one */
-  GCObject *old_objects;  /* first survivor in task_objects */
+  GCObject *old_objects;  /* first survivor in objects */
   GCObject *remembered;  /* young targets, terminated by the owning thread */
   size_t old_bytes;
   unsigned minor_budget;
-  unsigned unpaged_bytes;  /* headers and inline payload on task_objects */
+  unsigned unpaged_bytes;  /* headers and inline payload on objects */
   struct LuaAllocPage *young_pages;
   size_t page_bytes;
   struct LuaAllocPage *spare;  /* raw backing borrowed during a callback */

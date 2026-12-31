@@ -185,8 +185,25 @@ static int detachable (lua_State *thread) {
   return luaX_nativecarrier(gate, __ATOMIC_ACQUIRE) == NULL &&
          thread->allocation == NULL && !busythread(thread) &&
          unencumbered(thread) &&
-         (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS) &&
-         !gate->arguments[0] && !gate->arguments[1];
+         (gate->native_state == 0 || gate->native_state == LUA_NATIVE_RESULTS);
+}
+
+/* A dead slab can bypass per-stack destruction when every record is
+** dormant and its allocation contains all of its remaining storage. */
+int luaC_canbulkthread (lua_State *thread) {
+  LuaStackGate *gate = &thread->stack_gate;
+  if (__atomic_load_n(&gate->word, __ATOMIC_ACQUIRE) != LUA_GATE_DORMANT ||
+      __atomic_load_n(&gate->values, __ATOMIC_ACQUIRE) != 0) return 0;
+  lua_assert(thread->participation.previous == NULL);
+  if (luaE_hostinline(thread)) {
+    luaX_checkidlegate(gate);
+    lua_assert(detachable(thread) && luaE_inlinestack(thread, thread->stack.p));
+    return 1;
+  }
+  return luaE_inlinestack(thread, thread->stack.p) && detachable(thread) &&
+    thread->call_blocks == NULL && thread->strcache == NULL &&
+    thread->policy == NULL && thread->task_owner == NULL &&
+    thread->storage_retired == NULL && !thread->reclaim_pages;
 }
 
 /* The world mutex excludes new participant and reclaimer borrows.
@@ -230,17 +247,14 @@ lu_mem luaC_retiredetached (lua_State *L, lua_State *thread) {
   return freed;
 }
 
-/* With no outstanding sweep claims, no upvalue worker can be between
-** reading the owner and unlinking its cell. An unreachable idle stack
-** with an empty open list can then leave in the first pass. Otherwise
-** defer the decision until every upvalue batch has returned. */
+/* Only the thread phase detaches idle stacks from the object work. Its
+** earlier upvalue workers have returned all links to these stacks. */
 void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
                        GCObject *limit, GCObject *middle, unsigned count) {
   GCObject **tail = &work->next, **detached = &work->detached;
-  unsigned state = luaC_markstate(G(L));  /* stable throughout sweep */
   int threads = work->phase == SWEEP_THREADS;
-  int detach = (threads || G(L)->sweep_plan.busy == 0) && !luaW_iscollector(L);
-  lua_assert(!(state & LUA_MARK_ACTIVE));
+  int detach = threads && !luaW_iscollector(L);
+  lua_assert(!luaC_tracing(L));
   /* Keep the input cursor independent of both output tails. Adjacent
   ** objects in the same list already have the right link. Only splice
   ** across a change of destination, then terminate both lists below. */
@@ -255,12 +269,7 @@ void luaC_takeobjects (lua_State *L, LuaSweepWork *work, GCObject **source,
     /* Thread marks always live in the header, never in a page bitmap. */
     lua_assert(o->tt != LUA_VTHREAD ||
                __atomic_load_n(&o->marked, __ATOMIC_RELAXED) != LUA_TASK_PAGE_MARK);
-    /* Ordinary stacks retire in the thread phase, after object work has
-    ** settled. Inline stacks can return directly to the host page pool. */
-    if (detach && o->tt == LUA_VTHREAD && (threads || luaE_hostinline(gco2th(o))) &&
-        (threads || luaC_unmarked(state, __atomic_load_n(&o->marked,
-                                                          __ATOMIC_RELAXED))) &&
-        detachidle(L, gco2th(o))) {
+    if (detach && detachidle(L, gco2th(o))) {
       lua_assert(isdead(G(L), o));
       if (*detached != o) *detached = o;
       detached = link;

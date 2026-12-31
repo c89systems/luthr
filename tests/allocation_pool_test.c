@@ -570,7 +570,7 @@ static void partial_page_reuse(unsigned slots) {
   lua_pop(L, 2);
   lua_gc(L, LUA_GCCOLLECT);
   require(luaSC_destroy(L, &scheduler) == 0);
-  LuaAllocPage *spare = G(L)->allocation_spare[pool];
+  LuaAllocPage *spare = G(L)->allocation_spare;
   while (spare && (uintptr_t)spare != target)
     spare = spare->next;
   require((spare != NULL) == (slots > 1));

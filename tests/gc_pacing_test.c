@@ -1136,10 +1136,10 @@ static void cohort_promotion(void) {
   lua_gc(L, LUA_GCPARAM, LUA_GCPMINORMAJOR, 0);
   lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPSIZE, 64);
   lua_gc(L, LUA_GCSTOP);
-  lua_newtable(L);
+  require(luaL_dostring(L, "return {}") == LUA_OK);
   parent = (GCObject *)lua_topointer(L, -1);
   lua_setglobal(L, "parent");
-  lua_newtable(L);
+  require(luaL_dostring(L, "return {}") == LUA_OK);
   control = (GCObject *)lua_topointer(L, -1);
   lua_setglobal(L, "control");
   lua_newtable(L);

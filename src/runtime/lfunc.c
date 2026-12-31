@@ -531,7 +531,7 @@ StkId luaF_close (lua_State *L, StkId level, TStatus status, int yy) {
 /* Validate straight-line, read-only functions before publishing a prototype.
 ** All reads must be from initialized registers. A dynamic miss, including
 ** a possible metamethod, discards the scratch frame without observable work. */
-static lu_byte readlength (const Proto *p) {
+static lu_byte readlength (Proto *p) {
   unsigned live;
   int pc;
   if (isvararg(p) || p->maxstacksize > LUA_SCALAR_REGISTERS ||
@@ -577,6 +577,16 @@ static lu_byte readlength (const Proto *p) {
           ++a;
         }
         return cast_byte(pc + 1);
+      }
+      case OP_CALL: case OP_TAILCALL: {
+        unsigned count = GETARG_B(i);
+        if (count == 0 || a + count > p->maxstacksize ||
+            (GET_OPCODE(i) == OP_TAILCALL && (TESTARG_k(i) || GETARG_C(i))))
+          return 0;
+        for (unsigned r = a; r < a + count; ++r)
+          if (!initialized(r)) return 0;
+        p->firstcall_ticks = cast_byte(pc + 1);
+        return 0;
       }
       default: return 0;
     }
@@ -1165,6 +1175,7 @@ static Proto *newproto (lua_State *L, int instructions) {
   f->flag = instructions != 0 ? PF_INLINE_CODE : 0;
   f->maxstacksize = 0;
   f->read_ticks = 0;
+  f->firstcall_ticks = 0;
   f->field_entry = 0;
   f->scalar_ticks = 0;
   f->scalar_scale = 0;

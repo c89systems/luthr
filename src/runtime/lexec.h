@@ -43,6 +43,7 @@ typedef struct LuaWorldScope {
 #define LUA_ALLOC_HOST_THREAD_POOL (2 * LUA_ALLOC_BINS)
 /* Ordinary objects, call frames, coroutine records, stacks and array blocks. */
 #define LUA_ALLOC_THREAD_POOL (LUA_ALLOC_HOST_THREAD_POOL + 1)
+#define LUA_SWEEP_POOLS (LUA_ALLOC_BINS + 2)
 #define LUA_ALLOC_STACK_POOL (LUA_ALLOC_THREAD_POOL + 1)
 #define LUA_ALLOC_STACK_CLASSES 6
 #define LUA_ALLOC_ARRAY_POOL (LUA_ALLOC_STACK_POOL + LUA_ALLOC_STACK_CLASSES)

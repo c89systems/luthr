@@ -75,6 +75,7 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
   ** native root. Transfers and operations that can park publish first. */
   int root = region == NULL || calls >= LUAI_MAXCCALLS ||
              co->stack_last.p - co->top.p <= narg;
+  if (l_unlikely(co->stack_clear_pending)) luaE_clearstacktail(co);
   if (!luaO_claim(L, co, scope, root)) {
     finishresume(L, co, region, suspended);
     return -2;
@@ -260,7 +261,7 @@ int luaB_trypairedresume (lua_State *L, StkId func, unsigned status,
   nargs = cast_int(L->top.p - (func + 1 + reportstatus));
   nres = luaD_tryresumepair(L, co, func, nargs, status, reportstatus);
   if (nres >= 0) {
-    luaX_transferpair(co, L);
+    luaX_endborrow(L, co);
     return nres;
   }
   luaQ_begincall(L, 1, &call);
@@ -358,19 +359,13 @@ int luaB_yield (lua_State *L) {
 }
 
 
-#define COS_RUN LUA_CO_RUNNING
-#define COS_DEAD LUA_CO_DEAD
-#define COS_YIELD LUA_CO_SUSPENDED
-#define COS_NORM LUA_CO_NORMAL
-
-
-static const char *const statname[] =
-  {"running", "dead", "suspended", "normal"};
-
-
-static int luaB_costatus (lua_State *L) {
+int luaB_costatus (lua_State *L) {
   lua_State *co = getco(L);
-  lua_pushstring(L, statname[luaO_status(L, co)]);
+  int status = luaO_status(L, co);
+  lua_lock(L);
+  setsvalue2s(L, L->top.p, G(L)->co_status_names[status]);
+  api_incr_top(L);
+  lua_unlock(L);
   return 1;
 }
 

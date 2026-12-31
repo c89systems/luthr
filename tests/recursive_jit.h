@@ -58,7 +58,7 @@ static unsigned probe_recursive(lua_State *L, StkId base,
   unsigned ticks = L->poll_remaining;
   const LuaTaskHeap *heap = &L->task_owner->heap;
   size_t before = heap->nursery_bytes;
-  unsigned roots = L->task_root_count;
+  unsigned roots = heap->root_count;
   if (frame->batch.page) {
     require(!L->task_mark_scan && L->task_nursery == LUA_NURSERY_OPEN);
     require(frame->batch.count == 0 && frame->batch.limit > 0);
@@ -86,7 +86,7 @@ static unsigned probe_recursive(lua_State *L, StkId base,
       GET_OPCODE(closure->p->code[pc]) == OP_RETURN1 &&
       ivalue(s2v(base)) == 0) {
     require(frame->batch.count == 0 && heap->nursery_bytes == before);
-    require(L->task_root_count == roots);
+    require(heap->root_count == roots);
     probe->skipped++;
   }
   /* build(n) produces exactly n+1 four-field records. Count the slots

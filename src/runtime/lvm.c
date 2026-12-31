@@ -1371,7 +1371,7 @@ l_sinline StkId directregister (StkId base, int reg) {
 
 
 
-#define updatetrap(ci) \
+#define stacktrap(ci) \
   (trap = (ci)->u.l.trap | (gethookmask(L) & (LUA_MASKLINE | LUA_MASKCOUNT)))
 
 #define updatebase(ci)	(base = ci->func.p + 1)
@@ -1403,7 +1403,12 @@ l_sinline StkId directregister (StkId base, int reg) {
 ** Correct global 'pc'.
 */
 #define savepc(ci) \
-  (ci->u.l.rootpc = ip, ci->u.l.savedpc = pc)
+  (vmcommit(), ci->u.l.rootpc = ip, ci->u.l.savedpc = pc)
+
+/* A dispatch loop owns its instruction budget between calls. Publish it
+** before an operation can run code, collect or transfer the stack. */
+#define vmrun(exp) (vmcommit(), (exp), vmreload())
+#define vmresult(result, exp) (vmcommit(), (result) = (exp), vmreload(), (result))
 
 
 /*
@@ -1417,16 +1422,16 @@ l_sinline StkId directregister (StkId base, int reg) {
 ** Protect code that, in general, can raise errors, reallocate the
 ** stack, and change the hooks.
 */
-#define Protect(exp)  (savestate(L,ci), (exp), updatetrap(ci))
+#define Protect(exp)  (savestate(L,ci), (exp), vmreload(), updatetrap(ci))
 
 /* special version that does not change the top */
-#define ProtectNT(exp)  (savepc(ci), (exp), updatetrap(ci))
+#define ProtectNT(exp)  (savepc(ci), (exp), vmreload(), updatetrap(ci))
 
 /*
 ** Protect code that can only raise errors. (That is, it cannot change
 ** the stack or hooks.)
 */
-#define halfProtect(exp)  (savestate(L,ci), (exp))
+#define halfProtect(exp)  (savestate(L,ci), (exp), vmreload())
 
 /* Only waits and metamethod dispatch need to publish the current frame. */
 #define vmtableget(receiver,key,read,index,upvalue) { \
@@ -1461,7 +1466,7 @@ l_sinline StkId directregister (StkId base, int reg) {
 #define checkGC(L,c)  \
 	{ savepc(ci); L->top.p = (c); \
 	  luaC_condGC(L, (void)0, (void)0); \
-	  luaX_pollrequests(L); updatebase(ci); updatetrap(ci); }
+	  luaX_pollrequests(L); vmreload(); updatebase(ci); updatetrap(ci); }
 
 static const TValue *projectedvalue (const LuaRecordSite *site,
                                      const Proto *p, StkId base, StkId result,
@@ -1796,37 +1801,40 @@ static __attribute__((noinline)) int traceinstruction (
   return 1;
 }
 
-/* Keep the count-only case at the opcode's own dispatch site. Without
-** optimization, forcing a copy per opcode inflates the native frame. */
-#if defined(__OPTIMIZE__)
-__attribute__((always_inline))
-#endif
-l_sinline int tracecount (
-    lua_State *L, CallInfo *ci, const Instruction *pc) {
-  int mask = gethookmask(L);
-  if (mask != LUA_MASKCOUNT || GET_OPCODE(*pc) == OP_VARARGPREP)
-    return traceinstruction(L, ci, pc, mask);
-  ci->u.l.savedpc = pc + 1;
-  if (countdue(L)) luaG_tracehook(L, LUA_MASKCOUNT, 1);
-  return 1;
+/* Use the scheduler countdown for count-only hooks too. The unsigned
+** offset reconstructs the hook count when code outside dispatch needs it. */
+typedef struct LuaInstructionDeadline {
+  unsigned next;
+  unsigned count_offset;
+  unsigned mode;
+} LuaInstructionDeadline;
+
+enum { VM_TRAP = 1, VM_COUNT = VM_TRAP | LUA_MASKCOUNT };
+
+l_sinline unsigned tracemode (int trap, int mask) {
+  return trap ? VM_TRAP | (mask & (LUA_MASKLINE | LUA_MASKCOUNT)) : 0;
 }
 
-/* Keep dispatch local to each opcode even when a hook fires. The
-** current instruction has already consumed a poll tick at vm_poll. */
+l_sinline LuaInstructionDeadline instructiondeadline (
+    lua_State *L, unsigned ticks, unsigned mode) {
+  if (mode == VM_COUNT) {
+    unsigned count = luaG_hookremaining(L);
+    unsigned next = count != 0 && count <= ticks ? ticks - count : 0;
+    return (LuaInstructionDeadline){next, count - ticks, mode};
+  }
+  return (LuaInstructionDeadline){mode ? UINT_MAX : 0, 0, mode};
+}
+
+/* The common boundary services the current instruction after the decrement. */
 #define vmfetch() { \
-  if (l_unlikely(--L->poll_remaining == 0)) goto vm_poll; \
-  if (l_unlikely(trap)) { \
-    ci->u.l.rootpc = NULL; \
-    trap = tracecount(L, ci, pc); \
-    updatebase(ci); \
-  } \
+  if (l_unlikely(--ticks <= deadline.next)) goto vm_boundary; \
   ip = pc; \
   i = *pc++; \
 }
 
 #define storeinstructionresults() { \
   if (l_unlikely(haslocalcaptures(ci))) { \
-    savepc(ci); storeinstruction(L, ci, i, pc); updatebase(ci); \
+    savepc(ci); storeinstruction(L, ci, i, pc); vmreload(); updatebase(ci); \
   } \
 }
 

@@ -58,6 +58,21 @@ storage and reuse pools.
    Reject gains confined to repeated benchmark inputs or accompanied by a
    material regression elsewhere.
 
+Empty allocator pages can return to a per-VM backing reserve once their
+slots are free and all allocation and sweep cursors have detached. A refill
+rebuilds the slot layout before publishing the page to its new size class.
+This follows the separation between page ownership and span size classes
+used by the [Go runtime page heap](https://go.dev/src/runtime/mheap.go#L1215).
+The reserve lock protects the queue and per-execution allocation leases
+continue to serve ordinary slot allocations.
+
+The shared reserve counts the allocation size, including headers and
+alignment padding. The build define `LUA_ALLOC_SPARE_LIMIT` sets its
+maximum bytes per VM, from zero to 64 MiB. Zero disables the reserve and
+the default retains up to 64 MiB with an OS discard hint past 16 MiB.
+Custom allocators use at most two target-size pages within the same bound.
+Heap closure and emergency collection drain the shared reserve.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

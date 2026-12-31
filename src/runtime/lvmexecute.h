@@ -64,7 +64,7 @@
           luaF_writeprivate(L, uv, s2v(ra));
         else if (!luaF_trystoreinteger(uv, s2v(ra))) {
           savestate(L, ci);
-          luaF_writecapture(L, uv, s2v(ra));
+          vmrun(luaF_writecapture(L, uv, s2v(ra)));
           updatebase(ci);
         }
         vmbreak;
@@ -443,7 +443,7 @@
           setobj2s(L, ra, rb);
           if (haslocalcaptures(ci)) {
             savepc(ci);
-            luaF_storelocals(L, ra, 1);
+            vmrun(luaF_storelocals(L, ra, 1));
             updatebase(ci);
           }
           donextjump(ci);
@@ -455,57 +455,47 @@
         CallInfo *newci;
         int b = GETARG_B(i);
         int nresults = GETARG_C(i) - 1;
+        int completed;
         if (b == 0)  /* previous instruction set top */
           b = cast_int(L->top.p - ra);
         readrange(ra, b);
         if (checktag(s2v(ra), LUA_VBCF)) {
 #if defined(__arm__) || defined(__aarch64__)
-          int direct = tryunaryresult(L, ra, b - 1, nresults);
-#else
-          int direct = 0;
+          int direct;
+          (void)vmresult(direct, tryunaryresult(L, ra, b - 1, nresults));
+          if (direct) {
+            if (l_unlikely(luaTK_pendingstop(L) != NULL ||
+                           (L->policy != NULL && luaCP_exhausted(L)))) {
+              savepc(ci);
+              luaTK_checkstop(L);
+              luaCP_checklimit(L);
+              vmreload();
+            }
+            updatetrap(ci);
+            vmbreak;
+          }
 #endif
-          if (!direct && luaD_tryleaf(L, ra, b - 1, nresults, ip) < 0) {
-            L->top.p = ra + b;
-            savepc(ci);
-            if (luaD_callleaffallback(L, ra, nresults))
-              vmsuspend;
-          }
-          else if (l_unlikely(luaTK_pendingstop(L) != NULL ||
-                              (L->policy != NULL && luaCP_exhausted(L)))) {
-            savepc(ci);
-            luaTK_checkstop(L);
-            luaCP_checklimit(L);
-          }
+          if (vmresult(completed, luaD_callleaf(L, ra, b - 1, nresults, ip, pc)))
+            vmsuspend;
           updatetrap(ci);
           vmbreak;
         }
         L->top.p = ra + b;
         savepc(ci);  /* in case of errors */
 #if !VM_CAPTURE && !defined(HARDSTACKTESTS)
-#if !defined(luai_userstatethread) && !defined(luai_userstatefree) && \
-    !defined(luai_userstateresume) && !defined(luai_userstateyield)
-        if (checktag(s2v(ra), LUA_VMCF) && fvalue(s2v(ra)) == luaB_cocreate &&
-            b == 2 && nresults == 1 && ra > base && !trap) {
-          const Instruction *next = luaJ_tryfirstresume(L, ra, pc);
-          if (next != NULL) {
-            pc = next;
-            vmbreak;
-          }
-        }
-#endif
         /* Enter a Lua closure directly when its arguments and frame fit. */
         if (ttisLclosure(s2v(ra))) {
           LClosure *closure = clLvalue(s2v(ra));
           const Proto *callee = closure->p;
           int fsize = callee->maxstacksize;
           if (callee->scalar_ticks != 0 && !trap &&
-              luaD_tryscalarlua(L, ra, callee, b - 1, nresults)) {
+              vmresult(completed, luaD_tryscalarlua(L, ra, callee, b - 1, nresults))) {
             vmbreak;
           }
 #if LUA_PORTABLE_INTEGER_LOOPS
           if (!trap && callee->nativecall != NULL &&
               (callee->nativecall->flags & LUA_CALL_CAPTURE_ADD) &&
-              luaD_trycapturelua(L, ra, closure, b - 1, nresults)) {
+              vmresult(completed, luaD_trycapturelua(L, ra, closure, b - 1, nresults))) {
             updatetrap(ci);
             vmbreak;
           }
@@ -520,6 +510,7 @@
               base = ra + 1;
               pc = code;
               trap = 0;
+              vmrefreshhooks(0);
               vmbreak;
             }
             cl = closure;
@@ -531,12 +522,12 @@
         /* Leaf calls have already completed. Both remaining light C
         ** variants carry the entry directly in the function slot. */
         if (ttislcf(s2v(ra))) {
-          luaD_precallC(L, ra, GETARG_C(i), fvalue(s2v(ra)),
-                        checktag(s2v(ra), LUA_VMCF));
+          vmrun(luaD_precallC(L, ra, GETARG_C(i), fvalue(s2v(ra)),
+                              checktag(s2v(ra), LUA_VMCF)));
           updatetrap(ci);
           vmbreak;
         }
-        if ((newci = luaD_precall(L, ra, nresults)) == NULL)
+        if (vmresult(newci, luaD_precall(L, ra, nresults)) == NULL)
           updatetrap(ci);  /* C call; nothing else to be done */
         else {  /* Lua call: run function in this same C frame */
           ci = newci;
@@ -562,13 +553,13 @@
           lua_assert(L->tbclist.p < base);  /* no pending tbc variables */
           lua_assert(base == ci->func.p + 1);
         }
-        n = luaD_pretailcall(L, ci, ra, b, delta);
+        (void)vmresult(n, luaD_pretailcall(L, ci, ra, b, delta));
         if (n == -2) vmsuspend;  /* resume at the following return */
         if (n < 0)  /* Lua function? */
           goto startfunc;  /* execute the callee */
         else {  /* C function? */
           ci->func.p -= delta;  /* restore 'func' (if vararg) */
-          luaD_poscall(L, ci, n);  /* finish caller */
+          vmrun(luaD_poscall(L, ci, n));  /* finish caller */
           updatetrap(ci);  /* 'luaD_poscall' can change hooks */
           goto ret;  /* caller returns after the tail call */
         }
@@ -585,14 +576,14 @@
           ci->u2.nres = n;  /* save number of returns */
           if (L->top.p < ci->top.p)
             L->top.p = ci->top.p;
-          luaF_close(L, base, CLOSEKTOP, 1);
+          vmrun(luaF_close(L, base, CLOSEKTOP, 1));
           updatetrap(ci);
           updatestack(ci);
         }
         if (nparams1)  /* vararg function? */
           ci->func.p -= ci->u.l.nextraargs + nparams1;
         L->top.p = ra + n;  /* set call for 'luaD_poscall' */
-        luaD_poscall(L, ci, n);
+        vmrun(luaD_poscall(L, ci, n));
         updatetrap(ci);  /* 'luaD_poscall' can change hooks */
         goto ret;
       }
@@ -601,7 +592,7 @@
           StkId ra = RA(i);
           L->top.p = ra;
           savepc(ci);
-          luaD_poscall(L, ci, 0);  /* no hurry... */
+          vmrun(luaD_poscall(L, ci, 0));  /* no hurry... */
           trap = 1;
         }
         else {  /* do the 'poscall' here */
@@ -611,7 +602,7 @@
           for (; l_unlikely(nres > 0); nres--)
             setnilvalue(s2v(L->top.p++));  /* all results are nil */
           if (isLua(L->ci) && L->ci->u.l.captures != 0)
-            luaF_storelocals(L, base - 1, cast_int(L->top.p - (base - 1)));
+            vmrun(luaF_storelocals(L, base - 1, cast_int(L->top.p - (base - 1))));
         }
         goto ret;
       }
@@ -621,7 +612,7 @@
           StkId ra = RA(i);
           L->top.p = ra + 1;
           savepc(ci);
-          luaD_poscall(L, ci, 1);  /* no hurry... */
+          vmrun(luaD_poscall(L, ci, 1));  /* no hurry... */
           trap = 1;
         }
         else {  /* do the 'poscall' here */
@@ -636,7 +627,7 @@
             for (; l_unlikely(nres > 1); nres--)
               setnilvalue(s2v(L->top.p++));  /* complete missing results */
             if (isLua(L->ci) && L->ci->u.l.captures != 0)
-              luaF_storelocals(L, base - 1, cast_int(L->top.p - (base - 1)));
+              vmrun(luaF_storelocals(L, base - 1, cast_int(L->top.p - (base - 1))));
           }
 #if !VM_CAPTURE
           /* Only this return has the callee's dispatch state loaded.
@@ -671,9 +662,9 @@
             chgivalue(s2v(ra + 2), idx);  /* update control variable */
             if (haslocalcaptures(ci)) {
               savepc(ci);
-              luaF_storelocals(L, ra, 1);
+              vmrun(luaF_storelocals(L, ra, 1));
               updatebase(ci);
-              luaF_storelocals(L, RA(i) + 2, 1);
+              vmrun(luaF_storelocals(L, RA(i) + 2, 1));
               updatebase(ci);
             }
             pc -= GETARG_Bx(i);  /* jump back */
@@ -683,7 +674,7 @@
           pc -= GETARG_Bx(i);  /* jump back */
           if (haslocalcaptures(ci)) {
             savepc(ci);
-            luaF_storelocals(L, ra + 2, 1);
+            vmrun(luaF_storelocals(L, ra + 2, 1));
             updatebase(ci);
           }
         }
@@ -698,7 +689,7 @@
           pc += GETARG_Bx(i) + 1;  /* skip the loop */
         else if (haslocalcaptures(ci)) {
           savepc(ci);
-          luaF_storelocals(L, ra, 3);
+          vmrun(luaF_storelocals(L, ra, 3));
           updatebase(ci);
         }
         vmbreak;
@@ -718,7 +709,7 @@
        setobj2s(L, ra + 2, &temp);
        if (haslocalcaptures(ci)) {
          savepc(ci);
-         luaF_storelocals(L, ra + 2, 2);
+         vmrun(luaF_storelocals(L, ra + 2, 2));
          updatebase(ci);
          ra = RA(i);
        }
@@ -741,8 +732,12 @@
         readrange(ra, 3 + (GETARG_C(i) > 3 ? GETARG_C(i) : 3));
         if (GETARG_C(i) == 1 && ttisCclosure(s2v(ra))) {
           CClosure *iterator = clCvalue(s2v(ra));
+#if defined(__linux__)
+          int completed;
+#endif
           if (iterator->managed && iterator->f == luaB_auxwrap) {
-            const Instruction *next = luaJ_wraploop(L, cl->p, ip, iterator);
+            const Instruction *next;
+            (void)vmresult(next, luaJ_wraploop(L, cl->p, ip, iterator));
             if (next != NULL) {
               pc = next;
               updatetrap(ci);
@@ -752,10 +747,12 @@
           }
 #if defined(__linux__)
           else if (iterator->managed && iterator->f == luaB_fileiterator &&
-                   !haslocalcaptures(ci) && luaB_tryfileiterator(L, iterator, ra + 3, ip)) {
+                   !haslocalcaptures(ci) &&
+                   vmresult(completed, luaB_tryfileiterator(L, iterator, ra + 3, ip))) {
             luaC_checkGC(L);
             if (l_unlikely(luaTK_hasstops(L))) luaTK_deliverstop(L);
             if (l_unlikely(L->policy != NULL)) luaCP_checklimit(L);
+            vmreload();
             updatetrap(ci);
             updatestack(ci);
             goto l_tfornext;
@@ -835,7 +832,7 @@
       vmcase(OP_VARARGPREP) {
         ProtectNT(luaT_adjustvarargs(L, ci, cl->p));
         if (l_unlikely(trap)) {  /* previous "Protect" updated trap */
-          luaD_hookcall(L, ci);
+          vmrun(luaD_hookcall(L, ci));
           L->oldpc = 1;  /* next opcode will be seen as a "new" line */
         }
         updatebase(ci);  /* function has new base after adjustment */
