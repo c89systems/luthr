@@ -6293,7 +6293,8 @@ int main(int argc, char **argv) {
   else if (strcmp(argv[1], "native_allocation_without_slot") == 0)
     native_operation_without_slot(
         f, create_native_array,
-        "return native_table_operation({51, 1, 2, 3, 4, 5})[1][1][1]", 1);
+        "local row = native_table_operation({51, 1, 2, 3, 4, 5})[1]; "
+        "assert(#row == 1 and row[2] == nil); return row[1][1]", 1);
   else if (strcmp(argv[1], "native_userdata_without_slot") == 0) {
     native_operation_without_slot(f, allocate_userdata_without_managed_slot,
                                   "return native_table_operation()", 1);

@@ -268,8 +268,8 @@ LuaAllocPage **luaMP_sweepcursor (global_State *g, unsigned pool) {
 }
 
 l_sinline int sparepool (unsigned pool) {
-  return pool < LUA_ALLOC_BINS || pool == LUA_ALLOC_HOST_THREAD_POOL ||
-         pool == LUA_ALLOC_THREAD_POOL || pool >= LUA_ALLOC_USERDATA_POOL;
+  return pool < LUA_ALLOC_BINS || luaMP_threadpool(pool) ||
+         pool >= LUA_ALLOC_USERDATA_POOL;
 }
 
 pthread_mutex_t *luaMP_sweepmutex (global_State *g, unsigned pool) {
@@ -761,8 +761,7 @@ static unsigned returnpagebatch (lua_State *L, uint64_t *epoch) {
     unsigned pool = page->pool;
     int reusable;
     luaX_checksync(pthread_mutex_lock(poolmutex(g, pool)));
-    reusable = page->state == LUA_PAGE_SWEPT ||
-      pool == LUA_ALLOC_HOST_THREAD_POOL || pool == LUA_ALLOC_THREAD_POOL;
+    reusable = page->state == LUA_PAGE_SWEPT || luaMP_threadpool(pool);
     if (pool < LUA_ALLOC_BINS || luaMP_threadpool(pool) || pool >= LUA_ALLOC_USERDATA_POOL) {
       reusable |= reuse_partial &&
         __atomic_load_n(&page->sweep_epoch, __ATOMIC_RELAXED) != 0;
@@ -1944,15 +1943,18 @@ static void *allocateblock (lua_State *L, size_t size, int tag,
     return allocatepooled(L, size, cast_uint(luaMP_binbytes(bin)),
                           bin + poolbase, emergency);
   }
-  if (tag == LUA_TTHREAD && size == luaE_inlinebytes(luaE_managedcapacity())) {
-    /* Ordinary coroutines share this fixed-width slab under the current
-    ** allocation lease. Collector records and larger stacks use separate storage. */
+#if defined(LUA_PRIVATE_SPAWN)
+  if (tag == LUA_TTHREAD &&
+      (size == sizeof(LX) || size == luaE_inlinebytes(luaE_managedcapacity()))) {
+    /* A record without embedded registers needs only the record slab. */
     size_t width = sizeof(LuaAllocBlock);
     unsigned blockbytes = cast_uint(((sizeof(LX) + width - 1) / width) * width);
-    void *block;
-    block = allocatepooled(L, size, blockbytes, LUA_ALLOC_THREAD_POOL, 0);
+    unsigned pool = size == sizeof(LX) ? LUA_ALLOC_THREAD_RECORD_POOL
+                                       : LUA_ALLOC_THREAD_POOL;
+    void *block = allocatepooled(L, size, blockbytes, pool, 0);
     if (block != NULL) return block;
   }
+#endif
   /* Full array blocks have one width and are often allocated in batches by
   ** shared table growth. Reuse the slot's raw pool for this backing size. */
   if (tag == 0 && poolbase == 0 &&

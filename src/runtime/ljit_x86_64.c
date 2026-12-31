@@ -830,21 +830,23 @@ static unsigned char *scanrecord (Emitter *e, unsigned site,
 static CODEGEN
 void readtable (Emitter *e, const Proto *p, OpCode op,
                 unsigned a, unsigned b, unsigned c, unsigned site) {
-  unsigned char *done = op == OP_GETTABLE && (e->table_writes || e->scan)
+  unsigned char *done = op == OP_GETTABLE &&
+    (e->table_writes || (e->scan && LUA_SCAN_ARRAY_HINT))
     ? borrowedindex(e, site, b, c, a, 0, NULL) : NULL;
-  if (op == OP_GETFIELD && site < LUA_SCAN_FIELDS)
+  if (op == OP_GETFIELD && scanfieldsite(site))
     done = scanrecord(e, site, b, a);
   switch (op) {
     case OP_GETUPVAL:
       readupval(e, a, b);
       break;
     case OP_GETTABUP:
-      if (e->capture_borrows || (e->scan && site < LUA_SCAN_CAPTURES)) {
+      if (e->capture_borrows || (e->scan && scancapturesite(site))) {
         emit(e, 0x4c, 0x8d, 0x84, 0x24);  /* lea r8, [rsp + captured field] */
         word(e, e->scan ? offsetof(LuaScanCache, captures) +
                           site * sizeof(LuaCapturedField)
                         : captureborrowoffset(e, site));
-        if (site < LUA_SCAN_CAPTURES) done = scancapture(e, b, a);
+        if (e->scan ? scancapturesite(site) : site < LUA_INLINE_CAPTURE_BORROWS)
+          done = scancapture(e, b, a);
       }
       emit(e, 0x4c, 0x89, 0xe7);  /* rdi = frame */
       argument(e, 6, a);          /* rsi = destination */
@@ -860,7 +862,7 @@ void readtable (Emitter *e, const Proto *p, OpCode op,
       argument(e, 2, b);          /* rdx = receiver */
       if (op == OP_GETFIELD) {
         immediate(e, 1, cast(uintptr_t, &p->k[c]));
-        if (site < LUA_SCAN_FIELDS) call(e, cast(uintptr_t, scanfield), 1);
+        if (scanfieldsite(site)) call(e, cast(uintptr_t, scanfield), 1);
         else call(e, cast(uintptr_t, getfield), 1);
       }
       else if (op == OP_GETI) {
@@ -875,12 +877,13 @@ void readtable (Emitter *e, const Proto *p, OpCode op,
           else emit(e, 0x45, 0x31, 0xc9);  /* xor r9d, r9d */
           call(e, cast(uintptr_t, getloopindex), 1);
         }
-        else if (e->scan) {
+        else if (e->scan && LUA_SCAN_ARRAY_HINT) {
           emit(e, 0x4c, 0x8d, 0x84, 0x24);
           word(e, offsetof(LuaScanCache, dense));
           call(e, cast(uintptr_t, scanindex), 1);
         }
-        else call(e, cast(uintptr_t, gettable), 1);
+        else call(e, e->scan ? cast(uintptr_t, scanuncachedindex)
+                             : cast(uintptr_t, gettable), 1);
       }
   }
   if (done != NULL) linkbranch(e, done, e->next);
@@ -1059,7 +1062,7 @@ static void preserveregisters (Emitter *e) {
 }
 
 static unsigned framebytes (const Emitter *e) {
-  if (e->scan) return sizeof(LuaScanCache);
+  if (e->scan) return LUA_SCAN_FRAME_BYTES(16);
   return captureborrowoffset(e, e->capture_borrows);
 }
 
@@ -1076,18 +1079,19 @@ static void entryframe (Emitter *e) {
     if (e->scan) {
       _Static_assert(offsetof(LuaScanCache, fields) == 0 &&
                      offsetof(LuaRecordBorrow, table) == 0 &&
-                     offsetof(LuaScanArray, table) == 0 &&
-                     sizeof(LuaScanCache) % 16 == 0, "aligned scan hints");
+                     offsetof(LuaScanArray, table) == 0, "scan hint guards");
       emit(e, 0x31, 0xc0);
-      for (unsigned i = 0; i < LUA_SCAN_FIELDS; i++) {
+      for (unsigned i = 0; scanfieldsite(i); i++) {
         emit(e, 0x48, 0x89, 0x84, 0x24);  /* mov [rsp + hint.table], rax */
         word(e, i * sizeof(LuaRecordBorrow));
         emit(e, 0x48, 0x89, 0x84, 0x24);
         word(e, i * sizeof(LuaRecordBorrow) + offsetof(LuaRecordBorrow, shape));
       }
-      emit(e, 0x48, 0x89, 0x84, 0x24);
-      word(e, offsetof(LuaScanCache, dense));
-      for (unsigned i = 0; i < LUA_SCAN_CAPTURES; i++) {
+      if (LUA_SCAN_ARRAY_HINT) {
+        emit(e, 0x48, 0x89, 0x84, 0x24);
+        word(e, offsetof(LuaScanCache, dense));
+      }
+      for (unsigned i = 0; scancapturesite(i); i++) {
         emit(e, 0x48, 0x89, 0x84, 0x24);
         word(e, offsetof(LuaScanCache, captures) + i * sizeof(LuaCapturedField));
       }

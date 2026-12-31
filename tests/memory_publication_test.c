@@ -54,6 +54,7 @@ static lua_State *frame_refill_probe;
 static struct handoff *handoff;
 static LuaWorld *watched;
 static __thread unsigned measured, world_locks, polls, entries;
+static __thread int admitting_read;
 static __thread int role;
 static struct {
   lua_State *owner, *collector;
@@ -160,11 +161,19 @@ static void hold_handoff(void) {
 
 void __wrap_luaW_enter(lua_State *state) {
   measured++;
-  entries++;
+  if (!admitting_read) entries++;
   __real_luaW_enter(state);
   measured--;
   if (role == 2 && handoff->paired)
     hold_handoff();
+}
+
+void __real_luaX_admitread(lua_State *state, NativeStackContext *context);
+void __wrap_luaX_admitread(lua_State *state, NativeStackContext *context) {
+  admitting_read = 1;
+  entries++;
+  __real_luaX_admitread(state, context);
+  admitting_read = 0;
 }
 
 void __wrap_luaW_leave(global_State *g, uintptr_t stack, unsigned flags,

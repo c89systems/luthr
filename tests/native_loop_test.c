@@ -95,17 +95,29 @@ uint64_t *__wrap_luaH_borrowintegers(Table *table, lua_Integer key,
   return result;
 }
 
-int __real_luaH_trygetloophash(lua_State *, Table *, TString *, TValue *,
-                               lu_byte *, LuaNamedBorrow *);
-int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
-                               TValue *result, lu_byte *tag,
-                               LuaNamedBorrow *borrow) {
+static void wait_for_field_change(lua_State *L, Table *table) {
   if (L == captured_field.reader && table == captured_field.marker &&
       !__atomic_exchange_n(&captured_field.ready, 1, __ATOMIC_ACQ_REL)) {
     while (!__atomic_load_n(&captured_field.updated, __ATOMIC_ACQUIRE))
       sched_yield();
   }
+}
+
+int __real_luaH_trygetloophash(lua_State *, Table *, TString *, TValue *,
+                               lu_byte *, LuaNamedBorrow *);
+int __wrap_luaH_trygetloophash(lua_State *L, Table *table, TString *key,
+                               TValue *result, lu_byte *tag,
+                               LuaNamedBorrow *borrow) {
+  wait_for_field_change(L, table);
   return __real_luaH_trygetloophash(L, table, key, result, tag, borrow);
+}
+
+int __real_luaH_trygetsharedshortstr(lua_State *, Table *, TString *, TValue *,
+                                    lu_byte *);
+int __wrap_luaH_trygetsharedshortstr(lua_State *L, Table *table, TString *key,
+                                    TValue *result, lu_byte *tag) {
+  wait_for_field_change(L, table);
+  return __real_luaH_trygetsharedshortstr(L, table, key, result, tag);
 }
 
 int __real_luaH_fillnewtables(lua_State *, Table *, lua_Integer, unsigned,
@@ -1829,6 +1841,61 @@ static void check_parallel(lua_State *L) {
   lua_pop(L, 1);
   lua_gc(L, LUA_GCCOLLECT);
   require(G(L)->native_loop_bytes == 0);
+}
+
+static void check_scan_hints(lua_State *L) {
+  enum { WIDTH = 3, WORK = 768 };
+  LuaScheduler scheduler = {0};
+  const LClosure *scan;
+  require(luaL_dostring(
+              L, "local one,two,three = {x=6},{x=7},{x=8} "
+                 "local row, data = {a=1,b=2,c=3,d=4,e=5}, {} "
+                 "for i=1,768 do data[i]=i end "
+                 "local function scan(row, data, n) "
+                 "  local sum=0 "
+                 "  for i=1,n do "
+                 "    sum=sum+row.a+row.b+row.c+row.d+row.e "
+                 "           +one.x+two.x+three.x+data[i] "
+                 "  end "
+                 "  return sum "
+                 "end "
+                 "local function replace() "
+                 "  one,two,three = {x=60},{x=70},{x=80} "
+                 "  row.a,row.b,row.c,row.d,row.e = 10,20,30,40,50 "
+                 "  for i=1,768 do data[i]=2*i end "
+                 "end "
+                 "return scan, row, data, replace") == LUA_OK);
+  scan = lua_topointer(L, 1);
+  require(scan != NULL && scan->p->sizeloops == 1);
+  init_scheduler(L, &scheduler, WIDTH);
+  for (int pass = 0; pass < 2; ++pass) {
+    LuaScheduledTask tasks[WIDTH] = {0};
+    int total = WORK * (pass == 0 ? 36 : 360) +
+                WORK * (WORK + 1) / (pass == 0 ? 2 : 1);
+    for (unsigned i = 0; i < WIDTH; ++i) {
+      lua_State *child = lua_newthread(L);
+      lua_pushvalue(L, 1);
+      lua_pushvalue(L, 2);
+      lua_pushvalue(L, 3);
+      lua_xmove(L, child, 3);
+      lua_pushinteger(child, WORK);
+      require(luaSC_submit(&scheduler, &tasks[i], child, 3) == 0);
+      lua_pop(L, 1);
+    }
+    for (unsigned i = 0; i < WIDTH; ++i) {
+      collect_results(L, &tasks[i], 1);
+      require(lua_isinteger(L, -1) && lua_tointeger(L, -1) == total);
+      lua_pop(L, 1);
+    }
+    if (pass == 0) {
+      lua_pushvalue(L, 4);
+      require(lua_pcall(L, 0, 0, 0) == LUA_OK);
+      lua_gc(L, LUA_GCCOLLECT);
+    }
+  }
+  require(scan->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
+  require(luaSC_destroy(L, &scheduler) == 0);
+  lua_pop(L, 4);
 }
 
 static void check_indexed_loops(lua_State *L) {
@@ -3704,6 +3771,8 @@ int main(int argc, char **argv) {
   } else if (collector_case(L, argv[1], "mixed_table_")) {
     check_loop_constructors(L);
     check_mixed_table_loop(L);
+  } else if (collector_case(L, argv[1], "scan_hints_")) {
+    check_scan_hints(L);
   } else if (collector_case(L, argv[1], "indexed_")) {
     check_indexed_loops(L);
   } else if (collector_case(L, argv[1], "native_append_")) {

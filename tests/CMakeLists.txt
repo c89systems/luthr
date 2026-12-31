@@ -109,8 +109,8 @@ endforeach()
 
 if(NOT APPLE)
 luthr_c99_test(native_loop_test luthr_static)
-target_link_options(native_loop_test PRIVATE -Wl,--wrap=mprotect -Wl,--wrap=luaH_claimwriter -Wl,--wrap=luaX_poll -Wl,--wrap=luaH_fillnewtables -Wl,--wrap=luaC_unbindtaskrow -Wl,--wrap=luaH_trygetloophash -Wl,--wrap=luaH_claimintegers -Wl,--wrap=luaH_borrowintegers -Wl,--wrap=luaM_resetemptypage)
-foreach(case IN ITEMS serial denied incremental generational cancel native_fields native_callbacks native_calls native_capture_race native_capture_reads_incremental native_capture_reads_generational native_append_incremental native_append_generational native_owner_incremental native_owner_generational native_results_incremental native_results_generational native_methods_incremental native_methods_generational lua_calls_incremental lua_calls_generational owned_row_fields_incremental owned_row_fields_generational indexed_incremental indexed_generational shared_hash_incremental shared_hash_generational shared_array_incremental shared_array_generational mixed_table_incremental mixed_table_generational)
+target_link_options(native_loop_test PRIVATE -Wl,--wrap=mprotect -Wl,--wrap=luaH_claimwriter -Wl,--wrap=luaX_poll -Wl,--wrap=luaH_fillnewtables -Wl,--wrap=luaC_unbindtaskrow -Wl,--wrap=luaH_trygetloophash -Wl,--wrap=luaH_trygetsharedshortstr -Wl,--wrap=luaH_claimintegers -Wl,--wrap=luaH_borrowintegers -Wl,--wrap=luaM_resetemptypage)
+foreach(case IN ITEMS serial denied incremental generational cancel native_fields native_callbacks native_calls native_capture_race native_capture_reads_incremental native_capture_reads_generational native_append_incremental native_append_generational native_owner_incremental native_owner_generational native_results_incremental native_results_generational native_methods_incremental native_methods_generational lua_calls_incremental lua_calls_generational owned_row_fields_incremental owned_row_fields_generational indexed_incremental indexed_generational scan_hints_incremental scan_hints_generational shared_hash_incremental shared_hash_generational shared_array_incremental shared_array_generational mixed_table_incremental mixed_table_generational)
   add_test(NAME native_loop_${case} COMMAND native_loop_test ${case})
   set_tests_properties(native_loop_${case}
     PROPERTIES LABELS "unit;runtime;parallel;memcheck" TIMEOUT 20)
@@ -563,6 +563,7 @@ foreach(collector IN ITEMS incremental generational)
 endforeach()
 
 luthr_c99_test(table_layout_wait_test luthr_static)
+target_link_options(table_layout_wait_test PRIVATE -Wl,--wrap=luaH_waitlayout)
 target_link_options(table_layout_wait_test PRIVATE -Wl,--wrap=luaA_begin
   -Wl,--wrap=luaH_elementstore -Wl,--wrap=luaQ_wait -Wl,--wrap=pthread_mutex_lock)
 foreach(collector IN ITEMS incremental generational)
@@ -683,7 +684,7 @@ endforeach()
 luthr_c99_test(memory_publication_test luthr_static)
 target_link_options(memory_publication_test PRIVATE -Wl,--wrap=pthread_mutex_lock
   -Wl,--wrap=luaW_enter -Wl,--wrap=luaW_leave -Wl,--wrap=luaX_poll -Wl,--wrap=luaQ_wait
-  -Wl,--wrap=luaM_realloc_)
+  -Wl,--wrap=luaM_realloc_ -Wl,--wrap=luaX_admitread)
 target_link_options(memory_publication_test PRIVATE -Wl,--wrap=luaAL_enter)
 foreach(case IN ITEMS no_requests stack_admission allocation_admission stack_contention intern_hits ordinary_operations allocation_cache local_returns stack_retry marking_cache coalesced_gc handoff paired_handoff late waiting
     totals construction weak_resize metatable_resize incremental generational page_growth page_cap page_isolation

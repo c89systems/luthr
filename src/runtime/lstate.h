@@ -24,6 +24,12 @@ typedef struct CallInfo CallInfo;
 #include "ltm.h"
 #include "lzio.h"
 
+/* Thread slabs publish fully initialized records. A user hook may raise
+** during construction and needs the ordinary GC allocation chain. */
+#if !defined(luai_userstatethread) && !defined(luai_userstatefree) && \
+    !defined(luai_userstateresume) && !defined(luai_userstateyield)
+#define LUA_PRIVATE_SPAWN
+#endif
 
 /*
 ** Garbage-collected objects are discoverable until retirement:

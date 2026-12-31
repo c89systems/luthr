@@ -1191,8 +1191,9 @@ LUAI_FUNC lu_byte luaH_getowned (Table *t, const TValue *key, TValue *res);
 ** Encoded storage locations never leave this operation. */
 LUAI_FUNC int luaH_assignowned (lua_State *L, Table *t, const TValue *key,
                                TValue *value, int raw);
-/* Try a non-allocating write. Failure leaves the operation
-** for ordinary rooted access; no encoded storage location escapes. */
+/* Try a non-allocating write. Zero leaves the operation for rooted
+** access. A successful private store can also request a nursery poll. */
+enum { LUA_TABLE_STORED = 1, LUA_TABLE_STORED_POLL };
 LUAI_FUNC int luaH_tryset (lua_State *, Table *, const TValue *, TValue *, int);
 LUAI_FUNC int luaH_tryloopset (lua_State *, Table *, const TValue *, TValue *,
                                LuaHashBorrow *);
@@ -1326,10 +1327,6 @@ LUAI_FUNC int luaH_hashresume (Table *t, const LuaHashDirectory *dir,
                                LuaHashCursor *cursor);
 LUAI_FUNC lua_Unsigned luaH_getn (lua_State *L, Table *t);
 
-
-#if defined(LUA_DEBUG)
-LUAI_FUNC Node *luaH_mainposition (const Table *t, const TValue *key);
-#endif
 
 /* Collector snapshots borrow buffers under an admission storage epoch. Only
 ** validated chunks may be followed; captured pointers can otherwise be bits

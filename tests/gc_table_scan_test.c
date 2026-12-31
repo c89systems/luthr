@@ -231,9 +231,8 @@ static void *write_values(void *unused) {
     lua_pushinteger(L, LUA_MININTEGER);
     lua_rawseti(L, probe.index, 1);
     layout = __atomic_load_n(&probe.table->sequence, __ATOMIC_ACQUIRE);
-    require((layout & ~(uint64_t)LUA_TABLE_WRITER_GROUP_MASK) ==
-            (probe.initial_layout | LUA_TABLE_SPLIT_VALUES));
-    require(layout & LUA_TABLE_WRITER_GROUP_MASK);
+    require(layout == probe.initial_layout + LUA_TABLE_VERSION_STEP);
+    require(!(layout & LUA_TABLE_WRITER_FLAGS));
   } else if (probe.relocate) {
     lua_pushvalue(L, 2);
     lua_pushinteger(L, 123);

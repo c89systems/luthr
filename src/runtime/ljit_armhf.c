@@ -19,7 +19,7 @@
 ** untouched. Value operands use the low/high pairs r0:r1 and r2:r3.
 ** The first eight bytes at sp hold the fifth and sixth arguments. */
 enum { THREAD = 4, BASE = 5, CLOSURE = 6, BUDGET = 7, EXIT_PC = 8,
-       CACHE = 8, STACK_BYTES = CACHE + sizeof(LuaScanCache) };
+       CACHE = 8, STACK_BYTES = CACHE + LUA_SCAN_FRAME_BYTES(8) };
 _Static_assert(STACK_BYTES < 256 && STACK_BYTES % 8 == 0, "aligned ARM frame");
 _Static_assert(sizeof(Value) == 8 && sizeof(lua_Integer) == 8 &&
                offsetof(TValue, value_) == 0, "64-bit Lua payloads");

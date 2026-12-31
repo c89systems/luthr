@@ -1,4 +1,5 @@
 #include "private/require.h"
+#include "private/row_writer.h"
 
 #include <laccess.h>
 #include <lapi.h>
@@ -658,6 +659,7 @@ static void check_writers(lua_State *L, const char *kind) {
   pthread_t a, b, c;
   struct timespec deadline;
   unsigned i, first_slot = 0;
+  Table *collision = NULL;
   int second_parent = 1;
   int record = strstr(kind, "record") != NULL;
   int length = strcmp(kind, "length") == 0;
@@ -729,6 +731,7 @@ static void check_writers(lua_State *L, const char *kind) {
     lua_createtable(L, 4096, 0);
     second_parent = 2;
     other = (Table *)lua_topointer(L, 2);
+    collision = other;
     for (i = 1; i <= 4096; i++) {
       lua_pushinteger(L, i == 4096 ? LUA_MININTEGER : 0);
       lua_rawseti(L, 2, i);
@@ -751,6 +754,10 @@ static void check_writers(lua_State *L, const char *kind) {
     lua_xmove(L, state, 1);
   }
   require(!(probe.table->sequence & LUA_TABLE_WRITER_FLAGS));
+  lua_lock(L);
+  advertise_writer_row(L, probe.table);
+  if (collision != NULL) advertise_writer_row(L, collision);
+  lua_unlock(L);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 10;
   require(pthread_create(&a, NULL, first, NULL) == 0);

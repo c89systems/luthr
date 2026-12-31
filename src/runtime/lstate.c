@@ -70,11 +70,6 @@
 #define luai_userstateclose(L)		((void)L)
 #endif
 
-#if !defined(luai_userstatethread) && !defined(luai_userstatefree) && \
-    !defined(luai_userstateresume) && !defined(luai_userstateyield)
-#define LUA_PRIVATE_SPAWN
-#endif
-
 #if !defined(luai_userstatethread)
 #define luai_userstatethread(L,L1)	((void)L)
 #endif

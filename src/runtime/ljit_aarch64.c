@@ -651,8 +651,7 @@ static unsigned scanrecord (Emitter *e, unsigned hint, unsigned src, unsigned ds
 }
 
 static void readframe (Emitter *e) {
-  _Static_assert(sizeof(LuaScanCache) % 16 == 0, "aligned scan stack");
-  loopframe(e, sizeof(LuaScanCache));
+  loopframe(e, LUA_SCAN_FRAME_BYTES(16));
   addoffset(e, 1, 31, 0);  /* x1 = sp */
 }
 
@@ -673,7 +672,7 @@ static unsigned readcompare (Emitter *e, unsigned a, unsigned b, OpCode op) {
 }
 
 static void readexit (Emitter *e) {
-  returnloop(e, sizeof(LuaScanCache));
+  returnloop(e, LUA_SCAN_FRAME_BYTES(16));
 }
 
 static void scratch (Emitter *e, unsigned dst, unsigned offset) {

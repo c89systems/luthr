@@ -2502,8 +2502,28 @@ Table *luaH_newtable (lua_State *L, unsigned asize, unsigned hsize,
   return createtable(L, asize, hsize, tasklocal, 0);
 }
 
+/* A native task may have to allocate while its managed slot is elsewhere.
+** If the bare class is cold, try the warmed inline array classes, using
+** the smallest array that fits each class. No probe refills or parks. */
+static __attribute__((noinline)) Table *warmemptytable (lua_State *L) {
+  unsigned previous = LUA_ALLOC_TABLE_POOL;
+  for (unsigned n = 2;; n++) {
+    size_t size = sizeof(Table) + luaH_arraybytes(n);
+    if (size > LUA_TABLE_INLINE_LIMIT) return NULL;
+    unsigned pool = luaMP_sizeclass(size);
+    if (pool != previous) {
+      Table *t = createtable(L, n, 0, 1, 1);
+      if (t != NULL) return t;
+      previous = pool;
+    }
+  }
+}
+
 Table *luaH_trycachedtable (lua_State *L, unsigned asize, unsigned hsize) {
-  return createtable(L, asize, hsize, 1, 1);
+  Table *t = createtable(L, asize, hsize, 1, 1);
+  if (t == NULL && (asize | hsize) == 0 && L->task_owner != NULL && !L->host_cache)
+    return warmemptytable(L);
+  return t;
 }
 
 
@@ -5785,7 +5805,8 @@ l_sinline __attribute__((always_inline)) int tryprivatewrite (
   if (tracing)
     __atomic_store_n(&t->sequence, sequence + (done ? LUA_TABLE_VERSION_STEP : 0),
                      __ATOMIC_RELEASE);
-  return done != 0;
+  return done ? (L->poll_remaining == 1 ? LUA_TABLE_STORED_POLL
+                                      : LUA_TABLE_STORED) : 0;
 }
 
 /* A full inline hash can grow using backing already owned by the host.
@@ -5941,8 +5962,11 @@ luaAT_entry(, int, luaH_tryset,
     }
     return sharedset(L, t, key, value, raw, NULL) > 0;
   }
-  return sharing == cast(uintptr_t, L) &&
-    (tryprivatewrite(L, t, key, value, raw, 0) || firstscalar(t, key, value));
+  if (sharing == cast(uintptr_t, L)) {
+    int stored = tryprivatewrite(L, t, key, value, raw, 0);
+    return stored ? stored : firstscalar(t, key, value);
+  }
+  return 0;
 }
 
 /* A lookup is worth repeating once a burst has used the same field twice.
@@ -7668,13 +7692,3 @@ int luaH_hashresume (Table *t, const LuaHashDirectory *dir, const TValue *key,
   cursor->index = capacity + cast_uint(slot.node - cursor->nodes) + 1;
   return 1;
 }
-
-#if defined(LUA_DEBUG)
-
-/* export this function for the test library */
-
-Node *luaH_mainposition (const Table *t, const TValue *key) {
-  return mainpositionTV(keynodes(t, key), key);
-}
-
-#endif

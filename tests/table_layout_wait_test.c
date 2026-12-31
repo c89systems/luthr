@@ -1,4 +1,5 @@
 #include "private/require.h"
+#include "private/row_writer.h"
 
 #include <laccess.h>
 #include <lapi.h>
@@ -23,6 +24,15 @@ static struct {
            .changed = PTHREAD_COND_INITIALIZER};
 
 static __thread pthread_mutex_t *delay_registration, *unexpected_mutex;
+
+int __real_luaH_waitlayout(lua_State *, Table *);
+int __wrap_luaH_waitlayout(lua_State *L, Table *table) {
+  int waited = __real_luaH_waitlayout(L, table);
+  if (waited && L == probe.writer && table == probe.table &&
+      !probe.entered && table->asize == 8192)
+    advertise_writer_row(L, table);
+  return waited;
+}
 
 int __real_pthread_mutex_lock(pthread_mutex_t *);
 int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {

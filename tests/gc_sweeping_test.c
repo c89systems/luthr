@@ -203,11 +203,9 @@ lu_mem __wrap_luaC_sweepbatch(lua_State *state, unsigned limit, int complete) {
   if (test != NULL && state == test->worker && test->entered &&
       !test->release && test->helpers >= 8)
     return 0; /* Keep the cohort pending while its first scanner is parked. */
-  /* Only the serial collection below varies the budget between claims. */
-  if (detached_limit &&
-      (G(state)->sweep_plan.phase == SWEEP_THREADS ||
-       (G(state)->sweep_plan.phase == SWEEP_OBJECTS &&
-        G(state)->sweep_plan.pending.objects.detached != NULL)))
+  /* A claim can finish the page phase and take detached threads in the
+   * same call. Apply the trial's budget before either phase is selected. */
+  if (detached_limit)
     limit = detached_limit;
   sweep_limit = limit < LUA_TRACE_BATCH ? limit : LUA_TRACE_BATCH;
   worked = __real_luaC_sweepbatch(state, limit, complete);

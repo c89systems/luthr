@@ -67,13 +67,38 @@ int getfield (lua_State *L, TValue *dst, const TValue *table, const TValue *key)
 /* Hints live only until the scan leaves storage admission. A record's
 ** immutable shape identifies the field position across receivers.
 ** Each receiver still supplies its own tags, version and live value. */
-enum { LUA_SCAN_FIELDS = 4, LUA_SCAN_CAPTURES = 2 };
+#ifndef LUA_SCAN_FIELD_HINTS
+#define LUA_SCAN_FIELD_HINTS 4
+#endif
+#ifndef LUA_SCAN_CAPTURE_HINTS
+#define LUA_SCAN_CAPTURE_HINTS 2
+#endif
+#ifndef LUA_SCAN_ARRAY_HINT
+#define LUA_SCAN_ARRAY_HINT 1
+#endif
+_Static_assert(LUA_SCAN_FIELD_HINTS >= 0 && LUA_SCAN_FIELD_HINTS <= 4 &&
+               LUA_SCAN_CAPTURE_HINTS >= 0 && LUA_SCAN_CAPTURE_HINTS <= 2 &&
+               (LUA_SCAN_ARRAY_HINT == 0 || LUA_SCAN_ARRAY_HINT == 1),
+               "scan hint capacities exceed their bounded admission");
+enum { LUA_SCAN_FIELDS = LUA_SCAN_FIELD_HINTS,
+       LUA_SCAN_CAPTURES = LUA_SCAN_CAPTURE_HINTS,
+       LUA_INLINE_CAPTURE_BORROWS = 2 };
+
+l_sinline int scanfieldsite (unsigned site) {
+  const unsigned count = LUA_SCAN_FIELDS;
+  return site < count;
+}
+
+l_sinline int scancapturesite (unsigned site) {
+  const unsigned count = LUA_SCAN_CAPTURES;
+  return site < count;
+}
 
 /* A record field position depends on the shape and name. A captured
 ** field also depends on which upvalue supplies the receiver. */
 typedef struct LuaScanKeys {
-  unsigned fields[LUA_SCAN_FIELDS];
-  unsigned captures[LUA_SCAN_CAPTURES];
+  unsigned fields[LUA_SCAN_FIELDS ? LUA_SCAN_FIELDS : 1];
+  unsigned captures[LUA_SCAN_CAPTURES ? LUA_SCAN_CAPTURES : 1];
 } LuaScanKeys;
 
 l_sinline unsigned scanslot (unsigned *keys, unsigned limit, unsigned key) {
@@ -162,10 +187,14 @@ _Static_assert(LUA_HASH_CELL_TAG_BITS == 7 && LUA_HASH_CELL_BODY_BITS == 45 &&
                "compact field layout");
 
 typedef struct LuaScanCache {
-  LuaRecordBorrow fields[LUA_SCAN_FIELDS];
+  LuaRecordBorrow fields[LUA_SCAN_FIELDS ? LUA_SCAN_FIELDS : 1];
   LuaScanArray dense;
-  LuaCapturedField captures[LUA_SCAN_CAPTURES];
+  LuaCapturedField captures[LUA_SCAN_CAPTURES ? LUA_SCAN_CAPTURES : 1];
 } LuaScanCache;
+
+#define LUA_SCAN_FRAME_BYTES(alignment) \
+  ((LUA_SCAN_FIELDS || LUA_SCAN_CAPTURES || LUA_SCAN_ARRAY_HINT) \
+     ? (sizeof(LuaScanCache) + (alignment) - 1) & ~cast_sizet((alignment) - 1) : 0)
 
 /* Only read loops call scanshort and scanindex. Entry checks tracing
 ** and neither probe can park or call Lua. A new trace must rendezvous
@@ -244,6 +273,11 @@ l_sinline int scanindex (lua_State *L, TValue *dst, const TValue *receiver,
   }
  slow:
   return getinteger(L, dst, receiver, index);
+}
+
+l_sinline int scanuncachedindex (lua_State *L, TValue *dst,
+                                const TValue *receiver, const TValue *key) {
+  return scanindex(L, dst, receiver, key, NULL);
 }
 
 l_sinline int dependentindex (Instruction first, Instruction second) {

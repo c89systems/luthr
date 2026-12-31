@@ -1673,6 +1673,8 @@ static __attribute__((noinline)) void createtablelocked (
   Table *t;
   lua_lock(L);
   if (luaE_hostinline(L) && !L->host_cache) luaE_reborrowhostcache(L);
+  if ((asize | hsize) == 0 && (luaE_hostinline(L) || L->callback_active))
+    hsize = 2;
   t = luaH_new(L, asize, hsize);
   sethvalue2s(L, L->top.p, t);
   api_incr_top(L);
@@ -1686,15 +1688,17 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
 #if !defined(HARDMEMTESTS)
   Table *t;
 #endif
-  /* Use a small inline hash when the caller provides no size hint. */
-  if ((asize | hsize) == 0) hsize = 2;
 #if !defined(HARDMEMTESTS)
   if (localheap(L, 0, 0)) {
     /* Host allocations handle pacing and enrollment in luaC_tryhostobject. */
     if (!isLua(L->ci) && !L->task_nursery_pending &&
         (L->host_cache || (L->task_owner != NULL && luaC_canallocate(L, 1) &&
                            luaW_ensurepublisher(L)))) {
-      t = luaH_trycachedtable(L, asize, hsize);
+      /* Keep the warmed small hash for a host loan. Tasks and ordinary
+      ** stacks use the bare-table layout when the caller gives no hint. */
+      unsigned cachedhash = (asize | hsize) == 0 &&
+          (L->host_cache || L->callback_active) ? 2 : hsize;
+      t = luaH_trycachedtable(L, asize, cachedhash);
       if (t != NULL) {
         sethvalue2s(L, L->top.p, t);
         api_incr_top(L);

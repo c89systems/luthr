@@ -100,6 +100,19 @@ field positions per eligible compiled prototype. `LUA_CALLBACK_SLOT_HINT`
 controls one stamped registration-slot hint per provider thread.
 Both accept 0 or 1 and default to 1. Zero disables reuse across calls.
 
+`LUA_SCAN_FIELD_HINTS` accepts 0 through 4 and defaults to 4.
+`LUA_SCAN_CAPTURE_HINTS` accepts 0 through 2 and defaults to 2.
+`LUA_SCAN_ARRAY_HINT` accepts 0 or 1 and defaults to 1. These bounds apply
+to the native and portable scan executors. Each active scan uses at most
+four record borrows, two captured-field borrows and one dense-array
+descriptor, with storage aligned to the executor's stack ABI. The
+maximum scan cache is 288 bytes on 64-bit targets. The descriptors reuse
+the same versioned lookup metadata as table borrows.
+Every probe validates the relevant layout and binding and reads the
+current cell. The scan discards the descriptors when it exits. A zero
+setting skips that hint, and disabling all three removes the scan cache
+frame.
+
 `LUA_REGISTRY_REFERENCE_HINTS` controls one integer lookup position per
 participating stack and one free-list position per reference directory.
 `LUA_PACKAGE_BINDING_HINTS` controls two weak binding snapshots per VM

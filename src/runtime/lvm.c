@@ -1452,10 +1452,13 @@ l_sinline StkId directregister (StkId base, int reg) {
 }
 
 #define vmtableset(receiver,key,value,upvalue,write) { \
-  if (l_unlikely(!ttistable(receiver) || \
-      !write(L, hvalue(receiver), key, value, 0))) { \
-    Protect(finishset(L, receiver, key, value, upvalue)); \
-    updatebase(ci); \
+  int assigned = ttistable(receiver) ? write(L, hvalue(receiver), key, value, 0) : 0; \
+  if (l_unlikely(assigned != LUA_TABLE_STORED)) { \
+    (void)vmstorepoll(); \
+    if (!assigned) { \
+      Protect(finishset(L, receiver, key, value, upvalue)); \
+      updatebase(ci); \
+    } \
   } \
 }
 

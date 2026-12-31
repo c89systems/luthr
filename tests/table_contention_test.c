@@ -1,5 +1,6 @@
 #include "private/moving_allocator.h"
 #include "private/require.h"
+#include "private/row_writer.h"
 
 #include <laccess.h>
 #include <lapi.h>
@@ -264,6 +265,9 @@ int main(int argc, char **argv) {
       require(luaL_loadstring(state, chunk) == LUA_OK);
     }
   }
+  lua_lock(L);
+  advertise_writer_row(L, probe.table);
+  lua_unlock(L);
   require(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
   deadline.tv_sec += 10;
   require(pthread_create(&a, NULL, write_value, (void *)(uintptr_t)0) == 0);

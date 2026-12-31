@@ -643,6 +643,7 @@ static void trim_idle_stacks(lua_State *L, int generational) {
   frames = lua_newthread(L);
   initial_size = stacksize(frames);
   lua_lock(frames);
+  luaE_prepareframes(frames);
   require(luaE_extendCI(frames, 1) != NULL);
   first_block = frames->call_bytes;
   for (int i = 1; i < 5; i++)

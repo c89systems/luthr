@@ -17,6 +17,7 @@ LUA_VM_TARGET static unsigned LUA_VM_CAPTURED (lua_State *L, Instruction i,
 #define VM_CAPTURE 1
 #define vmcommit() ((void)0)
 #define vmreload() ((void)0)
+#define vmstorepoll() 0
 #define updatetrap(ci) stacktrap(ci)
 #define vmreturn goto captured_done
 #define vmsuspend goto captured_suspended
@@ -58,6 +59,7 @@ LUA_VM_TARGET static unsigned LUA_VM_CAPTURED (lua_State *L, Instruction i,
 #undef updatetrap
 #undef vmcommit
 #undef vmreload
+#undef vmstorepoll
 #undef VM_CAPTURE
 #undef vmcase
 #undef vmbreak
@@ -91,6 +93,12 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #define vmplan() \
   (deadline = instructiondeadline(L, ticks, trap ? tracemode(trap, gethookmask(L)) : 0))
 #define vmreload() (ticks = L->poll_remaining, vmplan())
+/* A barrier can request a nursery poll without leaving dispatch. The
+** next fetch reaches the boundary at zero regardless of deadline.next.
+** Preserve the hook count reconstructed from the shorter countdown. */
+#define vmstorepoll() \
+  (l_unlikely(L->poll_remaining == 1 && ticks > 1) \
+    ? (deadline.count_offset += ticks - 1, ticks = 1, 1) : 0)
 #define vmrefreshhooks(mask) \
   (mode = tracemode(trap, (mask)), \
    (mode != deadline.mode || (mode == VM_COUNT && \
@@ -230,9 +238,11 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #define RECORDSTORE(field) \
   vmcase(LUA_SETRECORD_##field) { \
     TValue *receiver = s2v(RA(i)); \
-    if (l_unlikely(!ttistable(receiver) || \
-        !luaH_trysetrecord(L, hvalue(receiver), tsvalue(KB(i)), field, RKC(i)))) { \
-      directdispatch(OP_SETFIELD); \
+    int assigned = ttistable(receiver) ? \
+      luaH_trysetrecord(L, hvalue(receiver), tsvalue(KB(i)), field, RKC(i)) : 0; \
+    if (l_unlikely(assigned != LUA_TABLE_STORED)) { \
+      (void)vmstorepoll(); \
+      if (!assigned) directdispatch(OP_SETFIELD); \
     } \
     vmbreak; \
   }
@@ -249,9 +259,14 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     TValue *receiver = s2v(RA(i)); \
     TValue *value = RKC(i); \
     if (l_unlikely(trap || ticks == 1 || \
-        !ttistable(receiver) || ttisnil(value) || \
-        !write(L, hvalue(receiver), index, value, 0))) { \
+        !ttistable(receiver) || ttisnil(value))) { \
       directdispatch(store); \
+    } \
+    int assigned = write(L, hvalue(receiver), index, value, 0); \
+    if (l_unlikely(assigned != LUA_TABLE_STORED)) { \
+      int poll = vmstorepoll(); \
+      if (!assigned) directdispatch(store); \
+      if (poll) continue; \
     } \
     setobj2s(L, RA(*pc), value); \
     ticks--; \
@@ -266,9 +281,14 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
     TValue key;
     setivalue(&key, GETARG_B(i));
     if (l_unlikely(trap || ticks == 1 ||
-        !ttistable(receiver) || ttisnil(value) ||
-        !luaH_tryset(L, hvalue(receiver), &key, value, 0))) {
+        !ttistable(receiver) || ttisnil(value))) {
       directdispatch(OP_SETI);
+    }
+    int assigned = luaH_tryset(L, hvalue(receiver), &key, value, 0);
+    if (l_unlikely(assigned != LUA_TABLE_STORED)) {
+      int poll = vmstorepoll();
+      if (!assigned) directdispatch(OP_SETI);
+      if (poll) continue;
     }
     setobj2s(L, RA(*pc), value);
     ticks--;
@@ -562,5 +582,6 @@ LUA_VM_TARGET static const int32_t *LUA_VM_EXECUTE (lua_State *L, CallInfo *ci) 
 #undef vmhookremaining
 #undef vmcommit
 #undef vmreload
+#undef vmstorepoll
 #undef vmjump
 #undef vmbreak

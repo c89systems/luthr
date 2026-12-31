@@ -405,7 +405,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   NEXT(1);
  tabup: {
   unsigned site = captureslot(&keys, ins);
-  if (site < LUA_SCAN_CAPTURES) {
+  if (scancapturesite(site)) {
     if (!scanbinding(L, closure, RA, ins, &hints.captures[site])) goto leave;
   }
   else if (!readcapturedfield(L, closure, RA, ins)) goto leave;
@@ -413,7 +413,7 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
  }
  field: {
   unsigned site = scanslot(keys.fields, LUA_SCAN_FIELDS, GETARG_C(ins));
-  if (site < LUA_SCAN_FIELDS) {
+  if (scanfieldsite(site)) {
     if (!scanfield(L, RA, RB, KC, &hints.fields[site])) goto leave;
   }
   else if (!getfield(L, RA, RB, KC)) goto leave;
@@ -423,7 +423,8 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
   if (GET_OPCODE(ins) == OP_GETI) {
     TValue key;
     setivalue(&key, GETARG_C(ins));
-    if (!scanindex(L, RA, RB, &key, &hints.dense)) goto leave;
+    if (!scanindex(L, RA, RB, &key, LUA_SCAN_ARRAY_HINT ? &hints.dense : NULL))
+      goto leave;
   }
   else if (dependentindex(ins, pc[1])) {
     unsigned completed = luaJ_scanpair(L, RA, RB, RC, s2v(base + GETARG_A(pc[1])),
@@ -433,7 +434,8 @@ unsigned luaJ_readloop (LuaLoopFrame *frame) {
     if (completed != 2) goto leave;
     READ_DISPATCH();
   }
-  else if (!scanindex(L, RA, RB, RC, &hints.dense)) goto leave;
+  else if (!scanindex(L, RA, RB, RC, LUA_SCAN_ARRAY_HINT ? &hints.dense : NULL))
+    goto leave;
   NEXT(1);
  }
  addi:

@@ -3455,7 +3455,8 @@ static void sweepthreadpage (lua_State *L, LuaSweepWork *work, uintptr_t birth) 
       if (result == SWEEP_WATCH) queuework(&work->watch, object);
     }
   }
-  if (work->full_page && dead_count == page->capacity && releasethreadpage(L, work))
+  if (work->full_page && page->pool != LUA_ALLOC_THREAD_RECORD_POOL &&
+      dead_count == page->capacity && releasethreadpage(L, work))
     return;
   for (unsigned word = 0; dead_count != 0 && word < (end + 63) / 64; word++) {
     uint64_t slots = dead[word];

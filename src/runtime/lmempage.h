@@ -103,7 +103,7 @@ l_sinline unsigned luaMP_sweeppool (unsigned index) {
 }
 
 l_sinline int luaMP_threadpool (unsigned pool) {
-  return pool == LUA_ALLOC_HOST_THREAD_POOL || pool == LUA_ALLOC_THREAD_POOL;
+  return pool >= LUA_ALLOC_HOST_THREAD_POOL && pool <= LUA_ALLOC_THREAD_RECORD_POOL;
 }
 
 /* Task pages reserve this storage after their slots. Keep the same slot

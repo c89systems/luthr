@@ -5,7 +5,7 @@
 ** uncharged instruction on a miss, including the CALL on a cold edge. */
 static int startscan (LuaLoopFrame *frame, LuaScanCache *cache) {
   if (!nativecallready(frame)) return 0;
-  memset(cache, 0, sizeof(*cache));
+  if (LUA_SCAN_FRAME_BYTES(8) != 0) memset(cache, 0, sizeof(*cache));
   return 1;
 }
 
@@ -14,6 +14,11 @@ static int scanliteral (lua_State *L, TValue *dst, const TValue *receiver,
   TValue key;
   setivalue(&key, index);
   return scanindex(L, dst, receiver, &key, hint);
+}
+
+static int scanuncachedliteral (lua_State *L, TValue *dst,
+                                const TValue *receiver, unsigned index) {
+  return scanliteral(L, dst, receiver, index, NULL);
 }
 
 static unsigned readblock (Emitter *e, const Proto *p, const Instruction *body,
@@ -78,7 +83,7 @@ static __attribute__((noinline)) int emitread (const Proto *p,
     switch (op) {
       case OP_GETTABUP: {
         unsigned hint = captureslot(&keys, ins);
-        if (hint < LUA_SCAN_CAPTURES) {
+        if (scancapturesite(hint)) {
           unsigned offset = offsetof(LuaScanCache, captures) +
                             hint * sizeof(LuaCapturedField);
           unsigned done = scancapture(&e, offset, GETARG_B(ins), a);
@@ -101,13 +106,13 @@ static __attribute__((noinline)) int emitread (const Proto *p,
         _Static_assert(LUA_TABLE_SPLIT_VALUES == 2 && sizeof(Value) == 8 &&
                        LUA_RECORD_FROZEN == UINT64_MAX && LUA_VNUMINT != 255,
                        "record layout, payload stride and packed tag");
-        if (hint < LUA_SCAN_FIELDS) done = scanrecord(&e, hint, b, a);
+        if (scanfieldsite(hint)) done = scanrecord(&e, hint, b, a);
         move(&e, 0, THREAD);
         addoffset(&e, 1, BASE, slot(a));
         addoffset(&e, 2, BASE, slot(b));
         if (op == OP_GETFIELD) {
           immediate(&e, 3, cast(uintptr_t, p->k + c));
-          if (hint < LUA_SCAN_FIELDS) {
+          if (scanfieldsite(hint)) {
             readhint(&e, hint * sizeof(LuaRecordBorrow));
             readcall(&e, cast(uintptr_t, scanfield));
             linkhere(&e, done);
@@ -128,9 +133,13 @@ static __attribute__((noinline)) int emitread (const Proto *p,
             branch(&e, ALWAYS, pc + 2);
             continue;
           }
-          readhint(&e, offsetof(LuaScanCache, dense));
-          readcall(&e, op == OP_GETI ? cast(uintptr_t, scanliteral)
-                                      : cast(uintptr_t, scanindex));
+          if (LUA_SCAN_ARRAY_HINT) {
+            readhint(&e, offsetof(LuaScanCache, dense));
+            readcall(&e, op == OP_GETI ? cast(uintptr_t, scanliteral)
+                                       : cast(uintptr_t, scanindex));
+          }
+          else readcall(&e, op == OP_GETI ? cast(uintptr_t, scanuncachedliteral)
+                                          : cast(uintptr_t, scanuncachedindex));
         }
         break;
       }

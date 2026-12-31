@@ -695,7 +695,7 @@ static int emitfor (Emitter *e, const Proto *p, const LuaLoopSite *site,
       case OP_GETTABUP: {
         unsigned offset = sizeof(LoopBorrows) + plan.arrays * sizeof(LuaArrayBorrow)
                           + binding * sizeof(LuaCapturedField);
-        unsigned done = binding < plan.captures && binding < LUA_SCAN_CAPTURES
+        unsigned done = binding < plan.captures && binding < LUA_INLINE_CAPTURE_BORROWS
           ? scancapture(e, offset, b, a) : 0;
         framearg(e);
         immediate(e, 1, pc);
