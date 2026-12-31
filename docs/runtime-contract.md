@@ -58,6 +58,8 @@ storage and reuse pools.
    Reject gains confined to repeated benchmark inputs or accompanied by a
    material regression elsewhere.
 
+Set these limits through C preprocessor definitions when building Luthr.
+
 Empty allocator pages can return to a per-VM backing reserve once their
 slots are free and all allocation and sweep cursors have detached. A refill
 rebuilds the slot layout before publishing the page to its new size class.
@@ -66,12 +68,31 @@ used by the [Go runtime page heap](https://go.dev/src/runtime/mheap.go#L1215).
 The reserve lock protects the queue and per-execution allocation leases
 continue to serve ordinary slot allocations.
 
-The shared reserve counts the allocation size, including headers and
-alignment padding. The build define `LUA_ALLOC_SPARE_LIMIT` sets its
-maximum bytes per VM, from zero to 64 MiB. Zero disables the reserve and
-the default retains up to 64 MiB with an OS discard hint past 16 MiB.
-Custom allocators use at most two target-size pages within the same bound.
-Heap closure and emergency collection drain the shared reserve.
+The allocator reserve counts backing bytes, including headers and alignment
+padding. The build define `LUA_ALLOC_SPARE_LIMIT` sets the combined maximum
+per VM for shared pages, private callback pages and private blocks, from
+zero to 64 MiB. The default is 64 MiB and shared pages get an OS discard hint
+past 16 MiB. Each managed slot can retain up to four initial callback
+pages of 8 KiB plus backing overhead. Empty pages borrowed by a callback
+stay charged until used or freed. Custom allocators use at most two
+target-size shared pages within the same bound. Zero disables retention
+and heap closure and emergency collection release idle backing.
+
+`LUA_SPAWN_SPARE_LIMIT` sets the retirement budget per scheduler, from
+zero to 64 MiB, with a default of 64 MiB. The scheduler divides the budget
+among slot-local records, shared records, idle stacks and unissued
+mappings. Each record is budgeted for a guarded native stack and the
+maximum reusable coroutine storage. Zero disables all of these reserves.
+
+`LUA_REGISTRY_FIELDS` sets the number of named binding hints on ordinary
+stacks. It accepts 0, 1, 2 and 4 and defaults to 4.
+`LUA_HOST_REGISTRY_FIELDS` sets the capacity for host and registered
+callback stacks and accepts 0, 1, 2, 4, 8 and 16, defaulting to 16. Each
+entry stores validated lookup metadata. A zero capacity goes straight to
+the registry. `LUA_RECURSIVE_FIELD_HINTS` controls one packed word of
+field positions per eligible compiled prototype. `LUA_CALLBACK_SLOT_HINT`
+controls one stamped registration-slot hint per provider thread.
+Both accept 0 or 1 and default to 1. Zero disables reuse across calls.
 
 ## Parallel execution
 

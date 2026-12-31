@@ -39,18 +39,21 @@ _Static_assert(offsetof(LuaContext, r4_r11) == 0 &&
                offsetof(LuaContext, fpscr) == 104, "AAPCS32 context layout");
 #endif
 
-enum { STACK_BYTES = 128U * 1024U, STACK_BATCH = 16 };
+enum { STACK_BYTES = 128U * 1024U };
+
+size_t luaCT_stackstride (void) {
+  long page = sysconf(_SC_PAGESIZE);
+  return page > 0 && STACK_BYTES % page == 0 ? STACK_BYTES + 2U * (size_t)page : 0;
+}
 
 /* Keep a guard page on each side of every stack, including at the boundary
  * between two neighbours. Issue nothing until the whole batch is protected.
  * Each issued range can then be released independently. */
 static int mapstacks(LuaStackReserve *reserve, unsigned count) {
-  long page = sysconf(_SC_PAGESIZE);
-  size_t stride, bytes;
+  size_t stride = luaCT_stackstride(), bytes, page;
   char *mapping;
-  if (page <= 0 || STACK_BYTES % page != 0)
-    return EINVAL;
-  stride = STACK_BYTES + 2U * (size_t)page;
+  if (stride == 0) return EINVAL;
+  page = (stride - STACK_BYTES) / 2;
   bytes = count * stride;
   mapping = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mapping == MAP_FAILED)
@@ -83,7 +86,7 @@ static LuaFiberStack takestack(LuaStackReserve *reserve) {
 
 LuaFiberStack luaCT_takestack(LuaStackReserve *reserve) {
   if (reserve->remaining == 0 &&
-      (reserve->unavailable || mapstacks(reserve, STACK_BATCH) != 0)) {
+      (reserve->unavailable || mapstacks(reserve, LUA_FIBER_STACK_BATCH) != 0)) {
     reserve->unavailable = 1;
     return (LuaFiberStack){0}; /* retry with one stack in luaCT_create */
   }

@@ -49,6 +49,36 @@ static void first_native_keys(lua_State *state) {
   }
 }
 
+static void registry_hint_collisions(lua_State *L) {
+  /* The row stride makes every name select the same primary entry. */
+  char names[20][256];
+  for (int i = 0; i < 20; i++) {
+    snprintf(names[i], sizeof(names[i]), "dispatch.registry.%d", i);
+    lua_pushinteger(L, i);
+    lua_setfield(L, LUA_REGISTRYINDEX, names[i]);
+  }
+  for (int pass = 0; pass < 3; pass++) {
+    for (int warm = 0; warm < 2; warm++) {
+      for (int i = 0; i < 20; i++) {
+        require(lua_getfield(L, LUA_REGISTRYINDEX, names[i]) == LUA_TNUMBER);
+        require(lua_tointeger(L, -1) == 20 * pass + i);
+        lua_pop(L, 1);
+      }
+    }
+    for (int i = 0; i < 20; i++) {
+      lua_pushinteger(L, 20 * (pass + 1) + i);
+      lua_setfield(L, LUA_REGISTRYINDEX, names[i]);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+  }
+  for (int i = 0; i < 20; i++) {
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, names[i]);
+    require(lua_getfield(L, LUA_REGISTRYINDEX, names[i]) == LUA_TNIL);
+    lua_pop(L, 1);
+  }
+}
+
 static int yield_index(lua_State *state) {
   require(lua_gettop(state) == 2 && lua_istable(state, 1));
   require(lua_checkstack(state, 2048));
@@ -636,6 +666,12 @@ int main(int argc, char **argv) {
   luaL_openlibs(L);
   lua_gc(L, strcmp(argv[1], "incremental") == 0 ? LUA_GCINC : LUA_GCGEN);
   first_native_keys(L);
+  registry_hint_collisions(L);
+  lua_State *child = lua_newthread(L);
+  lua_pushstring(child, "registry cache");
+  lua_pop(child, 1);
+  registry_hint_collisions(child);
+  lua_pop(L, 1);
   suspended_index(L);
   string_lengths(L);
   check_calls(L);

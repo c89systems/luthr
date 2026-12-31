@@ -427,10 +427,15 @@ static void spare_reuse(int mode) {
   fill_tables(L);
   lua_gc(L, LUA_GCCOLLECT);
   saved = G(L)->allocation_spare_bytes;
-  require(discard_bytes != 0 && saved != 0);
-  require((saved > 16u * 1024 * 1024) == (mode == ADVICE_DISCARD));
+  size_t limit = luaM_sparelimit(G(L));
+  require(saved <= limit);
+  if (limit >= 16u * 1024 * 1024 + LUA_ALLOC_PAGE_BACKING_EXTRA) {
+    require(discard_bytes != 0 && saved != 0);
+    require((saved > 16u * 1024 * 1024) == (mode == ADVICE_DISCARD));
+  }
   fill_tables(L);
-  require(G(L)->allocation_spare_bytes < saved / 2);
+  require(saved == 0 ? G(L)->allocation_spare_bytes == 0 :
+                       G(L)->allocation_spare_bytes < saved / 2);
   lua_close(L);
 }
 
@@ -447,14 +452,17 @@ static void spare_pressure(void) {
   advice_mode = ADVICE_DISCARD;
   fill_tables(L);
   lua_gc(L, LUA_GCCOLLECT);
-  require(G(L)->allocation_spare_bytes != 0);
+  size_t limit = luaM_sparelimit(G(L));
+  require((G(L)->allocation_spare_bytes != 0) ==
+          (limit >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA));
   lua_lock(L);
   luaC_fullgc(L, 1);
   lua_unlock(L);
   require(G(L)->allocation_spare_bytes == 0);
   fill_tables(L);
   lua_gc(L, LUA_GCCOLLECT);
-  require(G(L)->allocation_spare_bytes != 0);
+  require((G(L)->allocation_spare_bytes != 0) ==
+          (limit >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA));
   lua_setallocf(L, replacement_allocator, &calls);
   require(G(L)->allocation_spare_bytes == 0 && calls == 0);
   fill_tables(L);
@@ -464,14 +472,16 @@ static void spare_pressure(void) {
 }
 
 static size_t populate_spares(lua_State *L) {
-  for (int i = 0; i < 2000; i++) {
+  size_t limit = luaM_sparelimit(G(L));
+  int fits = limit >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  for (int i = 0; i < (fits ? 2000 : 32); i++) {
     fill_tables(L);
     size_t bytes = G(L)->allocation_spare_bytes;
-    require(bytes <= 2 * G(L)->allocation_page_target);
+    require(bytes <= limit && (fits || bytes == 0));
     if (bytes != 0)
       return bytes;
   }
-  require(0);
+  require(!fits);
   return 0;
 }
 
@@ -483,13 +493,15 @@ static void host_spares(void) {
   /* The first stack stays reachable while its siblings turn over. */
   lua_State *first = lua_newthread(L);
   lua_pushinteger(first, 42);
-  for (int i = 0; i < 10000 && !G(L)->allocation_spare_bytes; ++i) {
+  size_t limit = luaM_sparelimit(G(L));
+  int fits = limit >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  for (int i = 0; i < (fits ? 10000 : 512) && !G(L)->allocation_spare_bytes; ++i) {
     lua_State *child = lua_newthread(L);
     require(child != first && lua_gettop(child) == 0);
     lua_pop(L, 1);
   }
   size_t saved = G(L)->allocation_spare_bytes;
-  require(saved > 0 && saved <= 2 * G(L)->allocation_page_target);
+  require((saved > 0) == fits && saved <= limit);
   /* With collection stopped the reserve can only shrink. */
   lua_gc(L, LUA_GCSTOP);
   for (int i = 0; i < 512 && G(L)->allocation_spare_bytes; ++i) {
@@ -573,7 +585,8 @@ static void partial_page_reuse(unsigned slots) {
   LuaAllocPage *spare = G(L)->allocation_spare;
   while (spare && (uintptr_t)spare != target)
     spare = spare->next;
-  require((spare != NULL) == (slots > 1));
+  int fits = luaM_sparelimit(G(L)) >= LUA_ALLOC_PAGE_MAX + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  require((spare != NULL) == (slots > 1 && fits));
   if (spare == NULL) {
     lua_close(L);
     return;

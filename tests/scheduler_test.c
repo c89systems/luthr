@@ -4296,7 +4296,8 @@ static void private_spawn_cache(struct fixture *f) {
          "return private",
          0);
   lua_Integer stacks = collect(f, 0);
-  require(stacks > 0 && stacks < 64);
+  require(stacks > 0 &&
+          (f->scheduler.local_spawn_limit ? stacks < 64 : stacks == 64));
   require(luaSC_submitted(&f->scheduler) == 1 + 4 * 64);
   lua_gc(f->main, LUA_GCRESTART);
   lua_gc(f->main, LUA_GCCOLLECT);
@@ -4371,8 +4372,30 @@ static void spawn_bursts(struct fixture *f) {
   require(collect(f, 0) == 42);
   require(luaSC_submitted(&f->scheduler) == 1537);
   await_spawn_retirement(f);
-  require(f->scheduler.spare_count > 0);
+  require(f->scheduler.spare_count <= f->scheduler.shared_spawn_limit);
+  require(f->scheduler.slots[0].idle_spawn_count <= f->scheduler.local_spawn_limit);
+  require(f->scheduler.idle_stack_count <= f->scheduler.idle_stack_limit);
+  size_t mappings = f->scheduler.stack_reserve.remaining *
+                    f->scheduler.stack_reserve.stride;
+  for (LuaScheduledTask *task = f->scheduler.spare; task != NULL; task = task->next)
+    mappings += task->fiber.stack.mapping_size;
+  for (LuaScheduledTask *task = f->scheduler.slots[0].idle_spawns;
+       task != NULL; task = task->next)
+    mappings += task->fiber.stack.mapping_size;
+  for (unsigned i = 0; i < f->scheduler.idle_stack_count; i++)
+    mappings += f->scheduler.idle_stacks[i].mapping_size;
+  require(mappings <= LUA_SPAWN_SPARE_LIMIT);
+  if (f->scheduler.shared_spawn_limit && f->scheduler.local_spawn_limit)
+    require(f->scheduler.spare_count > 0);
+  if (LUA_SPAWN_SPARE_LIMIT == 0)
+    require(f->scheduler.local_spawn_limit == 0 &&
+            f->scheduler.shared_spawn_limit == 0 &&
+            f->scheduler.idle_stack_limit == 0 &&
+            f->scheduler.stack_reserve.remaining == 0);
   finish(f);
+  require(f->scheduler.spare == NULL && f->scheduler.spare_count == 0 &&
+          f->scheduler.idle_stack_count == 0 &&
+          f->scheduler.stack_reserve.remaining == 0);
 }
 
 static void local_spawn_cache(struct fixture *f) {
@@ -4397,8 +4420,11 @@ static void local_spawn_cache(struct fixture *f) {
          "return count",
          0);
   lua_Integer records = collect(f, 0);
-  require(records > 0 && records < 64);
-  require(f->scheduler.slots[0].idle_spawn_count > 0);
+  require(records > 0 && records <= 64);
+  if (f->scheduler.local_spawn_limit) {
+    require(records < 64);
+    require(f->scheduler.slots[0].idle_spawn_count > 0);
+  }
   require(luaSC_spawns(&f->scheduler) == 0);
   require(luaSC_submitted(&f->scheduler) == 65);
   finish(f);

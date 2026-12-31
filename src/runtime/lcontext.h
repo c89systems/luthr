@@ -51,6 +51,8 @@ typedef struct LuaFiber {
 #endif
 } LuaFiber;
 
+enum { LUA_FIBER_STACK_BATCH = 16 };
+LUAI_FUNC size_t luaCT_stackstride (void);
 LUAI_FUNC int luaCT_create (LuaFiber *, LuaFiberStack, void (*)(void *), void *);
 LUAI_FUNC LuaFiberStack luaCT_takestack (LuaStackReserve *);
 LUAI_FUNC void luaCT_freereserve (LuaStackReserve *);

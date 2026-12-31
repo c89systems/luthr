@@ -33,6 +33,9 @@ typedef unsigned (*LuaLoopCode)(LuaLoopFrame *frame);
 typedef unsigned (*LuaCallCode)(lua_State *L, StkId base, LClosure *closure);
 
 /* Nonparking recursion borrows unused CallInfo entries for continuations. */
+#ifndef LUA_RECURSIVE_FIELD_HINTS
+#define LUA_RECURSIVE_FIELD_HINTS 1
+#endif
 enum { LUA_RECURSIVE_HINTS = 4 };
 typedef struct LuaRecursiveFrame {
   LClosure *closure;

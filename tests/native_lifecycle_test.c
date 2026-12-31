@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <lapi.h>
 #include <lauxlib.h>
+#include <lmempage.h>
 #include <lpipe.h>
 #include <lscheduler.h>
 #include <lualib.h>
@@ -23,6 +24,7 @@ struct fixture {
   pthread_t pinned_carrier;
   unsigned entered, release[2], opened, closed, probes, cpu_on_reserved;
   unsigned callback_started, callback_release, callback_value, callback_parks;
+  size_t borrowed_callback_bytes;
   int callback_status, nested, marshalling_error;
   int opaque_marshalling;
   unsigned cpu_ready, ack_ready, ack_release, generated;
@@ -168,7 +170,7 @@ static void *allocate(void *context, void *block, size_t old, size_t size) {
   return replacement;
 }
 
-static void init_with_max(struct fixture *f, unsigned max_workers) {
+static void init_with_allocator(struct fixture *f, unsigned max_workers, int builtin) {
   LuaSchedulerConfig config = {.slots = 1,
                                .carriers = max_workers,
                                .carrier_target = 3,
@@ -176,7 +178,7 @@ static void init_with_max(struct fixture *f, unsigned max_workers) {
                                .quantum_polls = 1,
                                .callback_limit = 1};
   active = f;
-  f->main = lua_newstate(allocate, f, 42);
+  f->main = builtin ? luaL_newstate() : lua_newstate(allocate, f, 42);
   require(f->main != NULL);
   luaL_openlibs(f->main);
   require(pthread_mutex_init(&f->mutex, NULL) == 0);
@@ -184,6 +186,10 @@ static void init_with_max(struct fixture *f, unsigned max_workers) {
   require(luaSC_init(f->main, &f->scheduler, &config) == 0);
   luaP_newpipe(f->main, 1);
   lua_setglobal(f->main, "event");
+}
+
+static void init_with_max(struct fixture *f, unsigned max_workers) {
+  init_with_allocator(f, max_workers, 0);
 }
 
 static void init(struct fixture *f) { init_with_max(f, 3); }
@@ -566,7 +572,52 @@ static void callback_identity(struct fixture *f) {
   unregister_callback(f);
   provider(f);
   require(f->callback_status == LUA_CB_INVALID);
+  register_callback(f, "return 43");
+  provider(f);
+  require(f->callback_status == LUA_OK && f->callback_value == 43);
+  unregister_callback(f);
   finish(f);
+}
+
+static int observe_callback_pages(lua_State *L) {
+  size_t borrowed = 0;
+  require(L->task_owner != NULL && L->task_owner->callback);
+  for (const LuaAllocPage *page = L->task_owner->heap.spare;
+       page != NULL; page = page->next)
+    borrowed += page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  require(__atomic_load_n(&G(L)->allocation_spare_bytes, __ATOMIC_RELAXED) >= borrowed);
+  active->borrowed_callback_bytes = borrowed;
+  return 0;
+}
+
+static void callback_page_reserve(struct fixture *f) {
+  init_with_allocator(f, 3, 1);
+  managed(f, "observe_callback_pages", observe_callback_pages);
+  register_callback(f, "observe_callback_pages(); "
+                        "local rows={}; for i=1,16 do rows[i]={i,i*2} end; "
+                        "return rows[14][2]+14");
+  provider(f);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  LuaSlotAllocPages *slot = &f->scheduler.slots[0].stack_pages;
+  size_t limit = luaM_sparelimit(G(f->main));
+  size_t reserved = __atomic_load_n(&G(f->main)->allocation_spare_bytes, __ATOMIC_RELAXED);
+  require(reserved <= limit);
+  int fits = limit >= LUA_ALLOC_PAGE_MAX / 8 + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  require((slot->spare_count != 0) == fits);
+  provider(f);
+  require(f->callback_status == LUA_OK && f->callback_value == 42);
+  require((f->borrowed_callback_bytes != 0) == fits);
+  size_t idle = 0;
+  for (const LuaAllocPage *page = slot->spare; page != NULL; page = page->next)
+    idle += page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA;
+  reserved = G(f->main)->allocation_spare_bytes;
+  require(idle <= reserved && reserved <= limit);
+  unregister_callback(f);
+  require(luaSC_destroy(f->main, &f->scheduler) == 0);
+  require(G(f->main)->allocation_spare_bytes <= reserved - idle);
+  lua_close(f->main);
+  require(pthread_cond_destroy(&f->changed) == 0);
+  require(pthread_mutex_destroy(&f->mutex) == 0);
 }
 
 static void callbacks(struct fixture *f, const char *mode) {
@@ -1170,6 +1221,8 @@ int main(int argc, char **argv) {
     callback_fairness(f, 1);
   else if (strcmp(argv[1], "callback_identity") == 0)
     callback_identity(f);
+  else if (strcmp(argv[1], "callback_page_reserve") == 0)
+    callback_page_reserve(f);
   else if (strcmp(argv[1], "callback_dispatch") == 0)
     callback_dispatch(f, 0);
   else if (strcmp(argv[1], "callback_release_window") == 0)

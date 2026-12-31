@@ -3248,15 +3248,18 @@ static void check_first_resume_loop(lua_State *L) {
   require(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 490700);
   require(loop->p->loops[0].entry > LUA_LOOP_UNAVAILABLE);
   lua_pop(L, 1);
-  /* With collection stopped, allocating a thread for every scalar first
-   * resume would retain at least one lua_State per iteration. */
+  /* The loop creates a distinct coroutine on every iteration. With
+   * collection stopped, scalar first resume needs no extra frames
+   * beyond the coroutine's initial inline allocation. */
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCSTOP);
-  int before = lua_gc(L, LUA_GCCOUNT);
+  size_t before = 1024u * (size_t)lua_gc(L, LUA_GCCOUNT) +
+                  (size_t)lua_gc(L, LUA_GCCOUNTB);
   require(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, -1) == 490700);
-  int growth = lua_gc(L, LUA_GCCOUNT) - before;
+  size_t after = 1024u * (size_t)lua_gc(L, LUA_GCCOUNT) +
+                 (size_t)lua_gc(L, LUA_GCCOUNTB);
   lua_gc(L, LUA_GCRESTART);
-  require(growth < (int)(700 * sizeof(lua_State) / 1024));
+  require(after <= before + 700 * luaE_inlinebytes(luaE_managedcapacity()));
   lua_pop(L, 1);
 }
 

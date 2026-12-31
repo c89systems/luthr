@@ -45,6 +45,10 @@ enum {
 #define RECORD_ENTRY __attribute__((noinline))
 #endif
 
+_Static_assert(LUA_RECURSIVE_FIELD_HINTS == 0 || LUA_RECURSIVE_FIELD_HINTS == 1,
+               "recursive field hints must be 0 or 1");
+
+#if LUA_RECURSIVE_FIELD_HINTS
 /* Learn once per body, without retaining any object or bouncing a cache
 ** line between tasks using different layouts. Each byte describes one
 ** short-string constant. The winner's predictions are never trusted. */
@@ -89,6 +93,7 @@ static void seedfields (lua_State *L, LuaRecursiveFrame *frame,
     }
   }
 }
+#endif
 
 /* A side exit can leave ordinary Lua callers waiting for this same
 ** closure. Reuse their return sites when a subsequent call goes native.
@@ -124,8 +129,10 @@ unsigned luaJ_runrecursive (uintptr_t code, lua_State *L, StkId base,
   LuaRecursiveFrame frame = { .closure = closure, .cursor = L->ci, .thread = L };
   if (p->sizerecords == 1 && p->records->keys && L->task_owner)
     luaC_begintablebatch(L, &frame.batch, p->records->keys);
+#if LUA_RECURSIVE_FIELD_HINTS
   if (GET_OPCODE(p->code[0]) == OP_GETFIELD)
     seedfields(L, &frame, p, base);
+#endif
   /* Constructors cannot assume records from before a poll are fresh. */
   if (!p->sizerecords)
     L->ci = recursiveparents(L->ci, closure);

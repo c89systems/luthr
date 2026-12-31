@@ -405,10 +405,16 @@ static void freepagebacking (lua_State *L, LuaAllocPage *page) {
                 page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, 0);
 }
 
+l_sinline void unchargesparepage (global_State *g, const LuaAllocPage *page) {
+  __atomic_fetch_sub(&g->allocation_spare_bytes,
+                     page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA, __ATOMIC_RELAXED);
+}
+
 static void drainprivate (lua_State *L, LuaSlotAllocPages *slot) {
   while (slot->spare != NULL) {
     LuaAllocPage *page = slot->spare;
     slot->spare = page->next;
+    unchargesparepage(G(L), page);
     freepagebacking(L, page);
   }
   slot->spare_count = 0;
@@ -1268,15 +1274,25 @@ void luaM_borrowprivate (lua_State *L) {
   }
 }
 
-static void returnprivate (lua_State *L, LuaAllocPage *page) {
+/* Keep callback reserve accounting out of ordinary nursery retirement. */
+static __attribute__((noinline)) void returnprivate (lua_State *L,
+                                                      LuaAllocPage *page,
+                                                      int charged) {
+  global_State *g = G(L);
   LuaSlotAllocPages *slot = privatecache(L);
-  if (slot != NULL && slot->spare_count < LUA_SLOT_SPARES) {
+  size_t reserved;
+  if (slot != NULL && slot->spare_count < LUA_SLOT_SPARES &&
+      !g->gcemergency && !(g->gcstp & GCSTPCLS) &&
+      (charged || reservespare(g, page->bytes + LUA_ALLOC_PAGE_BACKING_EXTRA,
+                              LUA_ALLOC_SPARE_LIMIT, &reserved))) {
     page->next = slot->spare;
     slot->spare = page;
     slot->spare_count++;
   }
-  else
+  else {
+    if (charged) unchargesparepage(g, page);
     freepagebacking(L, page);
+  }
 }
 
 void luaM_returnprivate (lua_State *L) {
@@ -1284,7 +1300,7 @@ void luaM_returnprivate (lua_State *L) {
   while (heap->spare != NULL) {
     LuaAllocPage *page = heap->spare;
     heap->spare = page->next;
-    returnprivate(L, page);
+    returnprivate(L, page, 1);
   }
 }
 
@@ -1293,7 +1309,7 @@ void luaM_discardtaskpage (lua_State *L, LuaAllocPage *page) {
   size_t bytes = page->task_bytes;
   lua_assert(luaMP_taskprivate(page));
   if (page->bytes == INITIAL_TASK_PAGE && L->callback_active)
-    returnprivate(L, page);
+    returnprivate(L, page, 0);
   /* Full task pages can refill from the same reserve as swept pages.
   ** Return their backing there too, so successive tasks do not repeatedly
   ** fault in pages released by the system allocator. */
@@ -1401,6 +1417,7 @@ static __attribute__((noinline)) LuaAllocPage *refilltaskpage (
   if (bytes == INITIAL_TASK_PAGE && L->task_owner->heap.spare != NULL) {
     page = L->task_owner->heap.spare;
     L->task_owner->heap.spare = page->next;
+    unchargesparepage(G(L), page);
   }
   else {
     if (!refill) return NULL;
@@ -1455,6 +1472,7 @@ static __attribute__((noinline)) LuaAllocPage *installtaskpage (
     lua_assert(spare->blockbytes == blockbytes && spare->bytes == INITIAL_TASK_PAGE);
     page = spare;
     heap->spare = page->next;
+    unchargesparepage(G(L), page);
     resetprivate(L, page);
   }
   else {

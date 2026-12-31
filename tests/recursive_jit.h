@@ -1,5 +1,6 @@
 /* Included by both the ARM diagnostics and the native Linux tests. */
 #include "lgc.h"
+#include "ljit.h"
 #include "lopcodes.h"
 #include "lscheduler.h"
 #include "ltable.h"
@@ -153,6 +154,7 @@ static void check_record_fields(lua_State *L, int denied) {
                            " local row={a=n,b=n+1,c=n+2,d=v} "
                            " if n>0 then local sub=fill(n-1,v) end "
                            " return row end "
+                           "local function shifted(v) return {d=v,c=1,b=2,a=3} end "
                            "local function read(row,n) "
                            " local v=row.d "
                            " if n>0 then v=read(row,n-1) end "
@@ -176,6 +178,7 @@ static void check_record_fields(lua_State *L, int denied) {
                            "local head={a=1,b=false,c=2,next=leaf} "
                            "collectgarbage('collect') "
                            "for i=1,100 do assert(read(fill(4,i),4)==i) "
+                           " assert(read(shifted(-i),4)==-i) "
                            " assert(selectfield(head,true)==5) "
                            " assert(across(leaf,leaf)==nil) "
                            " assert(build(2,i,false).next.b==i+2) end "
@@ -549,7 +552,8 @@ static void check_recursive(lua_State *L, int denied) {
     require(recursion[0].contiguous > 0);
     require(recursion[0].batch_exit > 0);
     require(recursion[1].cached > 0);
-    require(recursion[1].seeded > 0);
+    require((recursion[1].seeded > 0) == LUA_RECURSIVE_FIELD_HINTS);
+    require((recursion[1].site->fields != 0) == LUA_RECURSIVE_FIELD_HINTS);
     require(recursion[2].retained > 0);
     require(recursion[4].mixed > 0);
     require(recursion[4].skipped > 0);

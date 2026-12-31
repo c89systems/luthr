@@ -35,8 +35,6 @@ enum {
   LOCAL_SPAWNS = 64,
   SPAWN_BATCH = 32,
   SPAWN_REFILL = 4,
-  SPARES_PER_SLOT = 512,
-  MAX_SPARES = sizeof(void *) == 4 ? 256 : 4096,
   RETAINED_QUEUE_LOOKAHEAD = 16,
   NATIVE_SLOT_CHECK_NS = 100 * 1000
 };
@@ -2420,11 +2418,13 @@ static void unpinspawn (LuaScheduledTask *task) {
 ** records. Detach the batch before relinquishing exclusive slot ownership. */
 static LuaScheduledTask *trimspawns (LuaExecutionSlot *slot) {
   LuaScheduledTask *batch = slot->idle_spawns, *last = batch;
-  lua_assert(slot->idle_spawn_count == LOCAL_SPAWNS + SPAWN_BATCH);
-  for (unsigned i = 1; i < SPAWN_BATCH; i++) last = last->next;
+  unsigned count = slot->idle_spawn_count;
+  if (count > SPAWN_BATCH) count = SPAWN_BATCH;
+  lua_assert(count != 0);
+  for (unsigned i = 1; i < count; i++) last = last->next;
   slot->idle_spawns = last->next;
   last->next = NULL;
-  slot->idle_spawn_count -= SPAWN_BATCH;
+  slot->idle_spawn_count -= count;
   return batch;
 }
 
@@ -2432,8 +2432,7 @@ static LuaScheduledTask *trimspawns (LuaExecutionSlot *slot) {
 ** another. Transfer the private root pin with the guarded mapping and
 ** retired record. Serialize mapping misses outside the scheduler locks. */
 static LuaScheduledTask *poolspawns (LuaScheduler *s, LuaScheduledTask *batch) {
-  unsigned limit = s->config.slots <= MAX_SPARES / SPARES_PER_SLOT
-                 ? s->config.slots * SPARES_PER_SLOT : MAX_SPARES;
+  unsigned limit = s->shared_spawn_limit;
   luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
   while (batch != NULL &&
          __atomic_load_n(&s->spare_count, __ATOMIC_RELAXED) < limit) {
@@ -2716,10 +2715,12 @@ static void *carrierentry (void *argument) {
       /* Retiring a result or policy can need capacity. Only pass the
       ** slot on when collection can finish without entering the VM. */
       LuaScheduledTask *batch = detached && task->slot != NULL &&
-        task->slot->idle_spawn_count == LOCAL_SPAWNS + SPAWN_BATCH
+        s->local_spawn_limit != 0 &&
+        task->slot->idle_spawn_count == s->local_spawn_limit
         ? trimspawns(task->slot) : NULL;
       int reuse = !detached || (task->policy == NULL && task->root.results == 0 &&
-                                task->slot != NULL && batch == NULL);
+                                task->slot != NULL && batch == NULL &&
+                                s->local_spawn_limit != 0);
       LuaExecutionSlot *cache = detached && reuse ? task->slot : NULL;
       next = takefinishedslot(carrier, task, reuse);
       publishcomplete(s, task);
@@ -2863,6 +2864,29 @@ static void freeengine (lua_State *L, LuaScheduler *s) {
   destroywaits(s);
 }
 
+static void spawnlimits (LuaScheduler *s) {
+  _Static_assert(LUA_SPAWN_SPARE_LIMIT >= 0 &&
+                 LUA_SPAWN_SPARE_LIMIT <= 64u * 1024u * 1024u,
+                 "spawn reserve exceeds its memory budget");
+  size_t stride = luaCT_stackstride();
+  /* A reusable coroutine has an empty value stack and a bounded frame
+  ** list. Include both, plus the largest supported string cache. */
+  size_t entry = stride + sizeof(LuaScheduledTask) + sizeof(LX) + LUA_ALLOC_MAX +
+    luaE_stackbytes(4 * BASIC_STACK_SIZE) + luaE_stringcachebytes(LUA_HOST_REGISTRY_FIELDS) +
+    LUA_REGISTRY_FIELDS * sizeof(LuaRegistryField);
+  unsigned entries = stride != 0 ? cast_uint(LUA_SPAWN_SPARE_LIMIT / entry) : 0;
+  s->batch_stacks = entries >= LUA_FIBER_STACK_BATCH * 2;
+  if (s->batch_stacks) entries -= LUA_FIBER_STACK_BATCH - 1;
+  s->idle_stack_limit = entries / 8;
+  if (s->idle_stack_limit > LUA_SCHEDULER_IDLE_STACKS)
+    s->idle_stack_limit = LUA_SCHEDULER_IDLE_STACKS;
+  entries -= s->idle_stack_limit;
+  s->local_spawn_limit = (entries - entries / 4) / s->config.slots;
+  if (s->local_spawn_limit > LOCAL_SPAWNS + SPAWN_BATCH)
+    s->local_spawn_limit = LOCAL_SPAWNS + SPAWN_BATCH;
+  s->shared_spawn_limit = entries - s->local_spawn_limit * s->config.slots;
+}
+
 int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config) {
   unsigned i, initialized = 0;
   size_t directories;
@@ -2878,6 +2902,7 @@ int luaSC_init (lua_State *L, LuaScheduler *s, const LuaSchedulerConfig *config)
   directories = carrierdirectory(config->carriers);
   memset(s, 0, sizeof(*s));
   s->config = *config;
+  spawnlimits(s);
   s->carrier_limit = config->carrier_target != 0
     ? config->carrier_target : config->carriers;
   s->global = G(L);
@@ -3050,7 +3075,8 @@ int luaSC_submit (LuaScheduler *s, LuaScheduledTask *task, lua_State *L,
   }
   if (stack.mapping == NULL) {
     luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
-    if (task->root.detached) stack = luaCT_takestack(&s->stack_reserve);
+    if (task->root.detached && s->batch_stacks)
+      stack = luaCT_takestack(&s->stack_reserve);
     /* A reserved mapping belongs exclusively to this task. Fault in its
     ** initial frame outside the lock. Serialize only individual map misses. */
     if (stack.mapping != NULL) luaX_checksync(pthread_mutex_unlock(&s->stack_mutex));
@@ -3145,7 +3171,8 @@ static int hasspares (LuaScheduler *s) {
 
 static void refillspawns (LuaScheduler *s, LuaExecutionSlot *slot) {
   luaX_checksync(pthread_mutex_lock(&s->stack_mutex));
-  while (slot->idle_spawn_count < SPAWN_REFILL && s->spare != NULL) {
+  unsigned limit = s->local_spawn_limit < SPAWN_REFILL ? s->local_spawn_limit : SPAWN_REFILL;
+  while (slot->idle_spawn_count < limit && s->spare != NULL) {
     LuaScheduledTask *task = takespare(s);
     task->next = slot->idle_spawns;
     slot->idle_spawns = task;
@@ -3334,7 +3361,7 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
   if (result == LUA_OK) {
     LuaFiberStack stack = luaCT_release(&task->fiber);
     if (local != NULL) {
-      lua_assert(task->root.detached && local->idle_spawn_count < LOCAL_SPAWNS + SPAWN_BATCH);
+      lua_assert(task->root.detached && local->idle_spawn_count < s->local_spawn_limit);
       task->fiber.stack = stack;
       task->next = local->idle_spawns;
       local->idle_spawns = task;
@@ -3351,7 +3378,7 @@ static int collecttask (lua_State *L, LuaScheduledTask *task,
         task->registered_next->registered_link = task->registered_link;
       task->registered_link = NULL;
     }
-    if (!s->closed && s->idle_stack_count < LUA_SCHEDULER_IDLE_STACKS) {
+    if (!s->closed && s->idle_stack_count < s->idle_stack_limit) {
       s->idle_stacks[s->idle_stack_count++] = stack;
       stack.mapping = NULL;
     }

@@ -364,13 +364,15 @@ the current execution policy. A busy gate or a queued predecessor sends
 the task through ordinary admission.
 
 An execution slot is the scheduler's logical processor. It owns a run queue,
-allocation caches, and up to 96 retired spawn records with guarded stacks.
-At capacity, a processor moves 32 records to a shared reserve and releases
-any excess. The reserve grows on demand to 512 records per processor, capped
-at 4096 per VM on 64-bit platforms and 256 on 32-bit platforms.
+allocation caches and a share of the scheduler's spawn reserve.
+Each slot can keep up to 96 retired records with guarded stacks. At its
+assigned limit a slot moves up to 32 records to the shared reserve and
+releases any excess. The scheduler budgets both reserves and unused
+stack mappings against `LUA_SPAWN_SPARE_LIMIT` at initialization.
 
-When a detached task needs a new native stack, the scheduler maps up to
-16 stacks together. Each stack has its own guard page at each end and can
+When a detached task needs a new native stack and the reserve is large
+enough, the scheduler maps up to 16 stacks together. Each stack has its
+own guard page at each end and can
 be released independently. When trimming the cache or shutting down, the
 scheduler combines consecutive retired stacks that touch in virtual memory
 into one unmap operation. A live stack or an unused part of the reservation
@@ -1110,9 +1112,12 @@ allocation cursors and the marks covering previously used slots. When a
 task can discard its nursery and all its objects occupy private pages,
 the allocator retires the objects and their byte charges by page. Tables
 with separate backing still release it before the page returns.
-With the built-in allocator, full-sized private pages return to the
-same bounded reserve as swept pages. A refill rebuilds the page before
-use. Custom allocators receive discarded private pages directly.
+With the built-in allocator, full-sized private pages can return to the
+same bounded reserve as swept pages. Each slot can also keep up to four
+initial callback pages within the same byte budget. Borrowing transfers
+the empty pages to the callback while keeping their reserve charge. A
+refill consumes the charge and rebuilds the page as needed. Custom
+allocators receive discarded private pages directly.
 
 With the built-in allocator, each managed slot can also keep one
 unpooled block released by a private task. The block must span 64 to
@@ -1127,10 +1132,11 @@ drain the reserve. Custom allocators bypass this cache.
 
 When a registered callback first needs a native string cache, its stack
 gets the same capacity for named registry bindings as a host stack.
-Ordinary coroutines retain a smaller cache. The address of a C name
-selects a candidate. On a name collision a registry read can probe up to
-three adjacent entries. Reuse requires matching the name's current bytes,
-the registry binding, the table layout and the partition revision.
+Ordinary coroutines have a separately configurable capacity. The address
+of a C name selects a candidate. On collision the reader can probe up to
+three adjacent entries, bounded by the configured capacity. Reuse requires
+matching the name's current bytes, the registry binding, the table layout
+and the partition revision. A zero capacity bypasses the hint.
 
 Empty pages of inline host coroutines enter the reuse pool after the
 last block returns and the allocator unlinks the page. The collector
@@ -2051,7 +2057,8 @@ record's layout and field position for the duration of this activation.
 If the body starts by reading a parameter's field, the first private
 record with matching names can supply slot predictions for later calls.
 The compiled body shares one atomic word of one-based positions across
-tasks. A zero byte means there is no prediction for that constant.
+tasks when `LUA_RECURSIVE_FIELD_HINTS` is enabled. A zero byte means there
+is no prediction for that constant.
 Each activation checks ownership, slot bounds and the interned name
 against the incoming layout before using a prediction. All layout
 pointers stay local to the activation.

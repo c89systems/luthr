@@ -636,9 +636,11 @@ l_sinline void resetentries (LuaStringCache *cache, uint64_t epoch) {
 
 _Static_assert(_Alignof(LuaStringCache) >= _Alignof(LuaRegistryField),
                "registry field alignment");
-_Static_assert((LUA_REGISTRY_FIELDS & (LUA_REGISTRY_FIELDS - 1)) == 0 &&
+_Static_assert(LUA_REGISTRY_FIELDS >= 0 && LUA_REGISTRY_FIELDS <= 4 &&
+               LUA_HOST_REGISTRY_FIELDS >= 0 && LUA_HOST_REGISTRY_FIELDS <= 16 &&
+               (LUA_REGISTRY_FIELDS & (LUA_REGISTRY_FIELDS - 1)) == 0 &&
                (LUA_HOST_REGISTRY_FIELDS & (LUA_HOST_REGISTRY_FIELDS - 1)) == 0,
-               "registry field counts must be powers of two");
+               "registry field counts must be zero or powers of two within their limits");
 
 static uintptr_t *stringcacherow (lua_State *L, unsigned set) {
   LuaStringCache *cache = L->strcache;

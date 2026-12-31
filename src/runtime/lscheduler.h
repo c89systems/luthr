@@ -9,6 +9,10 @@
 typedef struct LuaScheduler LuaScheduler;
 typedef struct LuaScheduledTask LuaScheduledTask;
 typedef struct LuaExecutionSlot LuaExecutionSlot;
+
+#ifndef LUA_SPAWN_SPARE_LIMIT
+#define LUA_SPAWN_SPARE_LIMIT (64u * 1024u * 1024u)
+#endif
 typedef struct LuaCarrier LuaCarrier;
 
 typedef struct LuaSchedulerConfig {
@@ -172,6 +176,8 @@ struct LuaScheduler {
   LuaScheduledTask *cli_failure;  /* atomic; first CLI task to fail */
   uint64_t callbacks;  /* atomic, low word active, high word admission closed */
   unsigned callbacks_peak;
+  unsigned local_spawn_limit, shared_spawn_limit, idle_stack_limit;
+  int batch_stacks;
 };
 
 l_sinline unsigned luaSC_callbacks (const LuaScheduler *s) {

@@ -15,6 +15,13 @@
 #include "lstring.h"
 #include "ltask.h"
 
+#ifndef LUA_CALLBACK_SLOT_HINT
+#define LUA_CALLBACK_SLOT_HINT 1
+#endif
+_Static_assert(LUA_CALLBACK_SLOT_HINT == 0 || LUA_CALLBACK_SLOT_HINT == 1,
+               "callback slot hint must be 0 or 1");
+
+#if LUA_CALLBACK_SLOT_HINT
 /* Providers may outlive registrations. Only reuse a hint for the same
 ** live registration, even when the allocator recycles its address. */
 static uint64_t sequence;
@@ -27,6 +34,7 @@ static uint64_t newstamp (void) {
       return id + 1;
   }
 }
+#endif
 
 static void createthread (lua_State *L, void *context) {
   LuaCallback *callback = cast(LuaCallback *, context);
@@ -67,7 +75,9 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
     G(L)->callbacks = callback;
     __atomic_store_n(&callback->first.thread->callback_owner, callback,
                      __ATOMIC_RELAXED);
+#if LUA_CALLBACK_SLOT_HINT
     callback->stamp = newstamp();
+#endif
     callback->global = G(L);
     luaA_end(L, &access);
   }
@@ -183,10 +193,12 @@ static LuaCallbackSlot *ownedslot (LuaCallback *callback, void *token) {
   return NULL;
 }
 
+#if LUA_CALLBACK_SLOT_HINT
 static __thread struct {
   uint64_t stamp;
   LuaCallbackSlot *slot;
 } hint;
+#endif
 
 static int claim (LuaCallbackSlot *slot, uint64_t lease) {
   return !(lease & 1) &&
@@ -273,10 +285,12 @@ static int grow (LuaCallbackEntry *entry, char *error, size_t error_size) {
   if (status != LUA_OK) copyerror(L, error, error_size);
   L->top.p = restorestack(L, top);
   lua_unlock(L);
+#if LUA_CALLBACK_SLOT_HINT
   if (status == LUA_OK) {
     hint.stamp = callback->stamp;
     hint.slot = entry->slot;
   }
+#endif
   return status;
 }
 
@@ -295,14 +309,19 @@ int luaCB_enter (LuaCallback *callback, LuaExecution *current,
     entry->nested = 1;
     return LUA_OK;
   }
+#if LUA_CALLBACK_SLOT_HINT
   if (hint.stamp == callback->stamp && hint.stamp != 0 &&
       claim(hint.slot, __atomic_load_n(&hint.slot->lease, __ATOMIC_RELAXED)))
     entry->slot = hint.slot;
-  else {
+  else
+#endif
+  {
     status = findslot(callback, &entry->slot);
     if (status != LUA_OK || entry->slot == NULL) return status;
+#if LUA_CALLBACK_SLOT_HINT
     hint.stamp = callback->stamp;
     hint.slot = entry->slot;
+#endif
   }
   if (__atomic_load_n(&callback->admission, __ATOMIC_SEQ_CST) & CALLBACK_CLOSED) {
     release(entry->slot);

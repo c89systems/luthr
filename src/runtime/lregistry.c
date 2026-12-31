@@ -17,9 +17,18 @@ l_sinline LuaRegistryField *registryhint (lua_State *L, const char *name) {
   /* Keep low bits for adjacent literals and fold in the next four
   ** bits to separate aligned names. Validate the name and all versions. */
   unsigned hash = cast_uint(address ^ (address >> 4));
-  if (l_likely(L->host_cache))
-    return &G(L)->host_registry[hash % LUA_HOST_REGISTRY_FIELDS];
-  return cache != NULL ? luaE_registryfields(cache) + (hash & cache->registry_mask) : NULL;
+  if (l_likely(L->host_cache)) {
+#if LUA_HOST_REGISTRY_FIELDS
+    return &G(L)->host_registry[hash & (LUA_HOST_REGISTRY_FIELDS - 1)];
+#else
+    return NULL;
+#endif
+  }
+  if (cache == NULL) return NULL;
+#if LUA_REGISTRY_FIELDS == 0 || LUA_HOST_REGISTRY_FIELDS == 0
+  if (cache->registry_mask == UINT_MAX) return NULL;
+#endif
+  return luaE_registryfields(cache) + (hash & cache->registry_mask);
 }
 
 /* Check the binding before borrowing the directory. It lives with the table,
@@ -48,14 +57,15 @@ static int __attribute__((noinline)) registryfieldmiss (
   if (collision) {
     LuaRegistryField *base = L->host_cache ? G(L)->host_registry
                                            : luaE_registryfields(L->strcache);
-    unsigned mask = L->host_cache ? LUA_HOST_REGISTRY_FIELDS - 1
+    unsigned mask = L->host_cache ? LUA_HOST_REGISTRY_FIELDS - 1u
                                   : L->strcache->registry_mask;
     unsigned index = cast_uint(field - base);
     enum { PROBES = 4 };
-    _Static_assert(cast_uint(PROBES) <= LUA_REGISTRY_FIELDS &&
-                   cast_uint(PROBES) <= LUA_HOST_REGISTRY_FIELDS,
-                   "bounded registry probe");
-    for (unsigned i = 1; i < PROBES; i++) {
+    unsigned probes = PROBES;
+#if LUA_REGISTRY_FIELDS < 4 || LUA_HOST_REGISTRY_FIELDS < 4
+    if (mask < PROBES - 1) probes = mask + 1;
+#endif
+    for (unsigned i = 1; i < probes; i++) {
       field = base + ((index + i) & mask);
       if (field->snapshot.partition_version == NULL) break;
       if (field->name[0] == name[0] && strcmp(field->name, name) == 0) {

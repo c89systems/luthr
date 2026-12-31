@@ -134,8 +134,13 @@ struct lua_longjmp;  /* defined in ldo.c */
 #endif
 
 enum { LUA_FIELD_HINTS = 8 };
-enum { LUA_REGISTRY_FIELDS = 4, LUA_REGISTRY_NAME_BYTES = 32 };
-enum { LUA_HOST_REGISTRY_FIELDS = 16 };
+#ifndef LUA_REGISTRY_FIELDS
+#define LUA_REGISTRY_FIELDS 4
+#endif
+#ifndef LUA_HOST_REGISTRY_FIELDS
+#define LUA_HOST_REGISTRY_FIELDS 16
+#endif
+enum { LUA_REGISTRY_NAME_BYTES = 32 };
 enum { LUA_LEAF_RESULTS = 4 };
 
 typedef struct LuaRegistryBinding {
@@ -203,7 +208,7 @@ typedef struct LuaStringCache {
   uint64_t native_string_epoch;
   TString *native_string;  /* weak shared result, writable only with LSTR_RECYCLE */
   TString *recent;  /* short C string from a new address row, weak under epoch */
-  unsigned registry_mask;
+  unsigned registry_mask;  /* count minus one, UINT_MAX when disabled */
 } LuaStringCache;
 
 /* A variable number of named binding hints follows the cache header. */
@@ -711,7 +716,7 @@ typedef struct global_State {
   LuaAllocationCache main_allocation;
   LuaAllocationCache host_allocation;
   void *host_permission;  /* NULL, borrowing stack, or &host_allocation for reclamation */
-  LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS];
+  LuaRegistryField host_registry[LUA_HOST_REGISTRY_FIELDS ? LUA_HOST_REGISTRY_FIELDS : 1];
   LuaRegistryReference host_reference;
   LuaStringCache *host_strings;  /* idle weak entries, never a GC root */
   LuaAllocator allocator;

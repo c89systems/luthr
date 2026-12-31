@@ -146,7 +146,7 @@ static void *forward(void *ud, void *ptr, size_t old, size_t size) {
   return luaL_alloc(ud, ptr, old, size);
 }
 
-static void minor_assists(lua_State *L, int custom) {
+static void minor_assists(lua_State *L, int has_reserve) {
   global_State *g = G(L);
   LuaGCPacer *p = &g->pacer;
   const l_mem quota = LUA_GC_ASSIST_BYTES;
@@ -180,9 +180,9 @@ static void minor_assists(lua_State *L, int custom) {
   p->previous++;
   luaP_minorsweep(g);
   require(p->goal == used + quota - 1 && p->hard == used + 4 * quota);
-  require(luaP_sweepbudget(L, quota) == (custom ? (lu_mem)quota : 1));
+  require(luaP_sweepbudget(L, quota) == (has_reserve ? 1 : (lu_mem)quota));
   luaP_work(g, quota / 2);
-  require(luaP_sweepbudget(L, quota) == (custom ? (lu_mem)quota : 1));
+  require(luaP_sweepbudget(L, quota) == (has_reserve ? 1 : (lu_mem)quota));
   __atomic_store_n(&g->GCused, p->goal + 2 * quota, __ATOMIC_RELAXED);
   require(luaP_sweepbudget(L, quota) == (lu_mem)quota);
   __atomic_store_n(&g->GCused, p->hard, __ATOMIC_RELAXED);
@@ -191,7 +191,7 @@ static void minor_assists(lua_State *L, int custom) {
 
   /* At the default multiplier half a batch pays one work quota.
    * Exercise the host's actual publication boundary under the stop.
-   * A custom allocator has no extra reserve for early assists. */
+   * Early assists require enough allocator reserve. */
   require(!luaC_sweeping(L) && !luaM_hasdebt(L));
   lu_mem trace = L->trace_debt, assist = L->assist_debt;
   uint64_t epoch = L->assist_epoch;
@@ -203,8 +203,8 @@ static void minor_assists(lua_State *L, int custom) {
   luaM_chargehostthread(L, quota / 2 - 1);
   require(!luaC_sweepdue(L) && getgcbytes(g) == used);
   luaM_chargehostthread(L, 1);
-  require(luaC_sweepdue(L) == !custom);
-  require(getgcbytes(g) == used + (custom ? 0 : quota / 2));
+  require(luaC_sweepdue(L) == has_reserve);
+  require(getgcbytes(g) == used + (has_reserve ? quota / 2 : 0));
   luaM_flushdebt(L);
   require(getgcbytes(g) == used + quota / 2 && L->trace_debt == (lu_mem)quota);
   g->sweep_plan.active = 0;
@@ -250,7 +250,7 @@ static void bounded_allocation(lua_State *L) {
   L->allocation_debt.pending = 0;
 }
 
-static void single_owner(lua_State *L, int minor, int custom) {
+static void single_owner(lua_State *L, int minor) {
   global_State *g = G(L);
   int param = minor ? LUA_GCPMINORMUL : LUA_GCPPAUSE;
   lua_gc(L, minor ? LUA_GCGEN : LUA_GCINC);
@@ -264,6 +264,7 @@ static void single_owner(lua_State *L, int minor, int custom) {
   require(setting > 1);
   for (size_t batch = LUA_GC_ASSIST_BYTES; batch >= 4096; batch /= 4) {
     g->allocation_page_target = batch;
+    l_mem reserve = (l_mem)luaM_sparelimit(g);
     for (int shorter = 0; shorter <= 1; shorter++) {
       g->gcparams[param] = setting - shorter;
       for (int reclaimed = 0; reclaimed <= 5; reclaimed++) {
@@ -274,8 +275,11 @@ static void single_owner(lua_State *L, int minor, int custom) {
         g->pacer.parallelism = 1;
         luaP_idle(g);
         l_mem growth = shorter ? 0 : 2 * unit;
-        if (!shorter && !custom && reclaimed > 1)
+        if (!shorter && reclaimed > 1 && reserve > 3 * unit) {
           growth = reclaimed >= 4 ? 7 * unit : 2 * reclaimed * unit;
+          if (growth > reserve - unit)
+            growth = reserve - unit;
+        }
         require(g->pacer.goal == unit + growth);
         require(g->pacer.hard == unit + 2 * growth);
         require(g->pacer.parallelism == 0);
@@ -284,6 +288,7 @@ static void single_owner(lua_State *L, int minor, int custom) {
   }
   g->gcparams[param] = setting;
   g->allocation_page_target = LUA_GC_ASSIST_BYTES;
+  int has_reserve = luaM_sparelimit(g) > 2 * LUA_GC_ASSIST_BYTES;
   g->GCcyclelive = getgcbytes(g);
   g->pacer.start = g->GCcyclelive + 2 * LUA_GC_ASSIST_BYTES;
   g->pacer.goal = g->GCcyclelive;
@@ -294,12 +299,12 @@ static void single_owner(lua_State *L, int minor, int custom) {
    * extra reserve should keep paying for outstanding page work. */
   g->pacer.expected = 65536;
   g->GCcyclelive -= 1024;
-  require(luaP_sweepbudget(L, 65536) == (custom ? 0 : 1));
+  require(luaP_sweepbudget(L, 65536) == (has_reserve ? 1 : 0));
   require(luaP_budget(L, 65536) == 0);
   g->GCcyclelive += 1024;
   l_mem used = getgcbytes(g);
   __atomic_store_n(&g->GCused, g->pacer.goal, __ATOMIC_RELAXED);
-  require(luaP_sweepbudget(L, 65536) == (custom ? g->pacer.expected : 1));
+  require(luaP_sweepbudget(L, 65536) == (has_reserve ? 1 : g->pacer.expected));
   __atomic_store_n(&g->GCused, g->pacer.goal + 2 * LUA_GC_ASSIST_BYTES,
                    __ATOMIC_RELAXED);
   require(luaP_sweepbudget(L, 65536) == 65536);
@@ -310,7 +315,7 @@ static void single_owner(lua_State *L, int minor, int custom) {
   luaP_idle(g);
   require(g->pacer.goal == used + 2 * LUA_GC_ASSIST_BYTES);
   if (minor)
-    minor_assists(L, custom);
+    minor_assists(L, has_reserve);
   bounded_allocation(L);
   g->GCcyclelive = live;
   g->pacer = saved;
@@ -492,11 +497,11 @@ int main(int argc, char **argv) {
   } else if (strcmp(argv[1], "single_incremental") == 0 ||
              strcmp(argv[1], "single_generational") == 0) {
     int minor = strcmp(argv[1], "single_generational") == 0;
-    single_owner(L, minor, 0);
+    single_owner(L, minor);
     lua_State *other = lua_newstate(forward, NULL, 0);
     require(other != NULL);
     lua_gc(other, LUA_GCSTOP);
-    single_owner(other, minor, 1);
+    single_owner(other, minor);
     lua_close(other);
   } else
     publication(L, argv[1]);
