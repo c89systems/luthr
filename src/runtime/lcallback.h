@@ -15,6 +15,12 @@ enum {
   LUA_CB_INVALID = -4
 };
 
+#ifndef LUA_CALLBACK_STACK_SPARES
+#define LUA_CALLBACK_STACK_SPARES 8
+#endif
+_Static_assert(LUA_CALLBACK_STACK_SPARES >= 0 && LUA_CALLBACK_STACK_SPARES <= 32,
+               "callback stack reserve must be between 0 and 32");
+
 /* Only the holder runs the stack. The owner token identifies same-execution
 ** recursion. A provider hint only influences the first probe. */
 typedef struct LuaCallbackSlot {
@@ -27,7 +33,8 @@ typedef struct LuaCallbackSlot {
   uint64_t lease;  /* odd while in use, advances on every reservation */
   unsigned index;
   unsigned gc_calls;  /* provider calls since the last collection poll */
-  char tail_padding[64];
+  unsigned temporary;  /* rooted only for the current entry */
+  char tail_padding[64 - sizeof(unsigned)];
 } LuaCallbackSlot;
 
 typedef struct LuaCallback {
@@ -58,7 +65,7 @@ LUAI_FUNC int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit);
 typedef struct LuaCallbackEntry {
   LuaCallback *callback;
   LuaCallbackSlot *slot;
-  int nested;
+  int nested, discard;
 } LuaCallbackEntry;
 
 LUAI_FUNC int luaCB_enter (LuaCallback *callback, LuaExecution *current,

@@ -746,14 +746,17 @@ A competing owner joins an active claim before borrowing the stack.
 
 ### Callback admission and revocation
 
-Each registration retains a first coroutine and records its owning VM.
+Each registration records its owning VM and can retain a set of bounded
+execution stacks.
 The scheduler checks that identity on the registration so a provider
 does not read the stack header another provider is updating. Higher
 limits allow concurrent outer calls on additional stacks. A provider tries
 its last stack first, using a non-reused registration identifier to reject
 stale hints. An atomic lease grants exclusive use through task cleanup.
 A recursive call finds the stack owned by its current execution and
-shares the lease.
+shares the lease. Entries beyond the idle stack limit use invocation
+roots and are released for collection on return. A nested call on a
+temporary stack finds its lease on the current execution.
 
 If no stack is free, the provider reserves growth against the entry limit
 before scheduler admission. A private builder stack and its FIFO stack gate

@@ -115,10 +115,12 @@ add_custom_command(OUTPUT "${facade_header}" "${facade_source}" "${export_map}"
 add_custom_target(luthr_facade_header DEPENDS "${facade_header}")
 
 # Keep dispatch and native paths together ahead of collector and scheduler policy.
+# Link registered callbacks with the scheduler so callback growth leaves
+# ordinary interpreter and C API entry points in the earlier group.
 set(lua_sources
-  laccess lallocator lapi lbarrier lcallback lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
+  laccess lallocator lapi lbarrier lcode lcontext lcoroscope lctype ldebug ldo ldump lexec lfunc lgate lvm lgc lgcobject lgctable llex lmem lmemcache lmempage lobject lopcodes
   ljit ${luthr_codegen} ljit_portable lpacer lparser lpipe lpolicy lprocess lreclaim lschedulergc lsharing lstate lsweep ltable ltableaccess ltablestorage ltask ltm ltrace lcollector lundump ltablelist lstring lworld lzio lauxlib lbaselib lcorolib
-  ldblib lluthrlib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lapinative lscheduler ltableiter liolib lregistry lsort lhostgc)
+  ldblib lluthrlib lmathlib loadlib loslib lstrlib ltablib lutf8lib linit ltracepage lnursery lapinative lcallback lscheduler ltableiter liolib lregistry lsort lhostgc)
 list(TRANSFORM lua_sources PREPEND "src/runtime/")
 list(TRANSFORM lua_sources APPEND ".c")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

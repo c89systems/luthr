@@ -103,6 +103,14 @@ participating stack and one free-list position per reference directory.
 for `_LOADED` and `_PRELOAD`. Both accept 0 or 1 and default to 1.
 Zero resolves the current table or reference without keeping the hint.
 
+`LUA_CALLBACK_STACK_SPARES` sets how many idle execution stacks each
+registration may retain. It accepts 0 through 32 and defaults to 8.
+Each retained stack allows up to 1,024 value slots, 8 KiB of call frames
+and the bounded per-stack string cache. Larger stacks and stacks with
+private allocator leases are released for collection. Each registration
+has one private builder stack for initialization and replacement.
+The reserve size is independent of the number of admitted providers.
+
 ## Parallel execution
 
 A scheduler admits multiple coroutines in one VM. Tasks share the heap and

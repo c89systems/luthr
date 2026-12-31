@@ -41,8 +41,9 @@ static void createthread (lua_State *L, void *context) {
   LuaWorldScope scope;
   luaD_checkstack(L, 3);
   scope = luaW_detach(L);
-  callback->first.thread = lua_newthread(L);
-  if (callback->limit > 1) callback->builder = lua_newthread(L);
+  callback->builder = lua_newthread(L);
+  callback->first.thread = LUA_CALLBACK_STACK_SPARES == 0 ? callback->builder
+                                                        : lua_newthread(L);
   luaW_attach(L, scope);
   callback->close_error =
     luaS_newliteral(L, "cannot close an active registered callback");
@@ -73,8 +74,9 @@ int luaCB_init (lua_State *L, LuaCallback *callback, unsigned limit) {
     if (callback->next != NULL)
       callback->next->previous = &callback->next;
     G(L)->callbacks = callback;
-    __atomic_store_n(&callback->first.thread->callback_owner, callback,
-                     __ATOMIC_RELAXED);
+    if (LUA_CALLBACK_STACK_SPARES != 0)
+      __atomic_store_n(&callback->first.thread->callback_owner, callback,
+                       __ATOMIC_RELAXED);
 #if LUA_CALLBACK_SLOT_HINT
     callback->stamp = newstamp();
 #endif
@@ -185,11 +187,14 @@ static LuaCallbackSlot *more (LuaCallback *callback) {
   return __atomic_load_n(&callback->first.next, __ATOMIC_ACQUIRE);
 }
 
-static LuaCallbackSlot *ownedslot (LuaCallback *callback, void *token) {
+static LuaCallbackSlot *ownedslot (LuaCallback *callback, LuaExecution *token) {
   LuaCallbackSlot *slot = &callback->first;
   if (__atomic_load_n(&slot->owner, __ATOMIC_ACQUIRE) == token) return slot;
   for (slot = more(callback); slot != NULL; slot = slot->next)
     if (__atomic_load_n(&slot->owner, __ATOMIC_ACQUIRE) == token) return slot;
+  for (slot = token->callback_overflow; slot != NULL; slot = slot->next)
+    if (slot->thread->callback_owner == callback)
+      return slot;
   return NULL;
 }
 
@@ -262,15 +267,28 @@ static int findslot (LuaCallback *callback, LuaCallbackSlot **result) {
 static void addslot (lua_State *L, void *context) {
   LuaCallbackEntry *entry = context;
   LuaCallback *callback = entry->callback;
-  LuaCallbackSlot *slot;
+  LuaCallbackSlot *slot = entry->slot;
   lua_State *thread;
   luaD_checkstack(L, 1);
   thread = luaE_newthread(L, 0, 0);
-  slot = luaM_new(L, LuaCallbackSlot);
-  *slot = (LuaCallbackSlot){.thread = thread, .next = more(callback), .lease = 1};
-  slot->index = slot->next == NULL ? 1 : slot->next->index + 1;
+  if (slot == NULL) {
+    LuaCallbackSlot *head = more(callback);
+    unsigned index = head == NULL ? 1 : head->index + 1;
+    slot = luaM_new(L, LuaCallbackSlot);
+    *slot = (LuaCallbackSlot){.lease = 1, .index = index};
+#if LUA_CALLBACK_STACK_SPARES > 1
+    if (index < LUA_CALLBACK_STACK_SPARES)
+      slot->next = head;
+    else
+#endif
+      slot->temporary = 1;
+  }
+  slot->thread = thread;
   __atomic_store_n(&thread->callback_owner, callback, __ATOMIC_RELAXED);
-  __atomic_store_n(&callback->first.next, slot, __ATOMIC_RELEASE);
+  if (slot->temporary)
+    __atomic_fetch_add(&thread->operation_roots, 1, __ATOMIC_RELEASE);
+  else if (entry->slot == NULL)
+    __atomic_store_n(&callback->first.next, slot, __ATOMIC_RELEASE);
   entry->slot = slot;
 }
 
@@ -286,7 +304,7 @@ static int grow (LuaCallbackEntry *entry, char *error, size_t error_size) {
   L->top.p = restorestack(L, top);
   lua_unlock(L);
 #if LUA_CALLBACK_SLOT_HINT
-  if (status == LUA_OK) {
+  if (status == LUA_OK && !entry->slot->temporary) {
     hint.stamp = callback->stamp;
     hint.slot = entry->slot;
   }
@@ -303,6 +321,7 @@ int luaCB_enter (LuaCallback *callback, LuaExecution *current,
   entry->callback = callback;
   entry->slot = NULL;
   entry->nested = 0;
+  entry->discard = 0;
   if (__atomic_load_n(&callback->admission, __ATOMIC_ACQUIRE) & CALLBACK_CLOSED)
     return LUA_CB_REVOKED;
   if (current != NULL && (entry->slot = ownedslot(callback, current)) != NULL) {
@@ -330,9 +349,33 @@ int luaCB_enter (LuaCallback *callback, LuaExecution *current,
   return LUA_OK;
 }
 
+/* A temporary slot never enters the shared probe list. Its operation root
+** survives scheduler cleanup and is released only after the backing has
+** stopped referring to the registration. Retained descriptors stay stable
+** for provider hints even when a large coroutine must be replaced. */
+static __attribute__((noinline, cold)) void discardstack (LuaCallbackEntry *entry) {
+  LuaCallbackSlot *slot = entry->slot;
+  lua_State *L = slot->thread;
+  int temporary = slot->temporary;
+  lua_lock(L);
+  if (!temporary)
+    __atomic_fetch_add(&L->operation_roots, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&L->callback_owner, NULL, __ATOMIC_RELAXED);
+  /* The builder supplies an already rooted placeholder for an empty slot. */
+  slot->thread = entry->callback->builder;
+  slot->gc_calls = 0;
+  if (temporary) luaM_free(L, slot);
+  lua_unlock(L);
+  __atomic_fetch_sub(&L->operation_roots, 1, __ATOMIC_RELEASE);
+  if (temporary)
+    __atomic_fetch_sub(&entry->callback->admission, 1, __ATOMIC_RELEASE);
+  else release(slot);
+}
+
 void luaCB_leave (LuaCallbackEntry *entry) {
   if (entry->nested) return;
-  if (entry->slot != NULL) release(entry->slot);
+  if (entry->discard) discardstack(entry);
+  else if (entry->slot != NULL) release(entry->slot);
   else __atomic_fetch_sub(&entry->callback->admission, 1, __ATOMIC_RELEASE);
 }
 
@@ -375,13 +418,19 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
     native.execution = execution;
     previous = luaE_setnativestackcontext(&native);
   }
-  if (entry->slot == NULL) {
+  if (entry->slot == NULL || entry->slot->thread == callback->builder) {
     status = grow(entry, error, error_size);
     if (status != LUA_OK) goto done;
   }
   slot = entry->slot;
+  LuaExecution *owner = current != NULL ? current : execution;
   if (!entry->nested)
-    __atomic_store_n(&slot->owner, current != NULL ? current : execution, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->owner, owner, __ATOMIC_RELEASE);
+  int temporary = !entry->nested && slot->temporary;
+  if (l_unlikely(temporary)) {
+    slot->next = owner->callback_overflow;
+    owner->callback_overflow = slot;
+  }
   if (current == NULL && execution->scheduler != NULL)
     luaSC_callbackhome(execution, entry);
   L = slot->thread;
@@ -399,7 +448,16 @@ int luaCB_invoke (LuaCallbackEntry *entry, LuaExecution *execution,
   L->top.p = restorestack(L, top);
   if (root != NULL) luaTK_endcallback(L, root, status);
   L->callback_active--;
+  /* The owner-local allocation lease may carry pages outside the backing
+  ** estimate. Drop those stacks, as well as unusually large value stacks
+  ** or call-frame lists. The VM's ordinary weak caches stay bounded. */
+  if (l_unlikely(!entry->nested &&
+      (LUA_CALLBACK_STACK_SPARES == 0 || temporary ||
+       stacksize(L) > 1024 || L->call_bytes > 8 * 1024 ||
+       L->allocation != NULL || L->storage_bytes != 0)))
+    entry->discard = 1;
   lua_unlock(L);
+  if (l_unlikely(temporary)) owner->callback_overflow = slot->next;
  done:
   if (source != NULL) {
     lua_assert(execution->managed_depth == 0 && execution->native_depth == 1 &&
@@ -443,6 +501,7 @@ int luaCB_destroy (lua_State *L, LuaCallback *callback) {
   callback->global = NULL;
   /* Retain every root until its stack no longer references the registration. */
   for (slot = &callback->first; slot != NULL; slot = slot->next) {
+    if (slot->thread == callback->builder) continue;
     luaX_lockpair(L, slot->thread);
     __atomic_store_n(&slot->thread->callback_owner, NULL, __ATOMIC_RELAXED);
     luaX_unlockpair(L, slot->thread);

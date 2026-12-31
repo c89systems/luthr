@@ -116,6 +116,7 @@ typedef struct LuaExecution {
   LuaCallScope *trusted;  /* runtime-owned C frames, including nested callbacks */
   struct LuaGCFrame *gc_frame;  /* execution-local collector reentrancy */
   struct global_State *empty_policy;  /* clear inherited controls in this VM */
+  struct LuaCallbackSlot *callback_overflow;  /* scoped overflow entries */
 } LuaExecution;
 
 enum { LUA_PIN_INVALID = -1, LUA_PIN_UNAVAILABLE = -2, LUA_PIN_OVERFLOW = -3 };

@@ -279,6 +279,8 @@ static void check_overlap(struct fixture *fixture) {
 static void *run(void *context) {
   struct fixture *fixture = context;
   lua_State *state;
+  int stack_failure = strcmp(fixture->mode, "create_oom_stack") == 0;
+  int defer_stack_failure = stack_failure && LUA_CALLBACK_STACK_SPARES == 0;
   unsigned i;
   fixture->state = state = lua_newstate(moving_realloc, &fixture->alloc, 0);
   require(state != NULL);
@@ -305,8 +307,9 @@ static void *run(void *context) {
     require(message_failure == 0 && G(state)->callbacks == NULL);
     require(fixture->callbacks[0].first.thread == NULL &&
             fixture->callbacks[0].close_error == NULL);
-  } else if (strncmp(fixture->mode, "create_oom", 10) == 0) {
-    fixture->alloc.remaining = strcmp(fixture->mode, "create_oom_stack") == 0;
+  } else if (strncmp(fixture->mode, "create_oom", 10) == 0 &&
+             !defer_stack_failure) {
+    fixture->alloc.remaining = stack_failure;
     fixture->alloc.deny = 1;
     require(luaCB_init(state, &fixture->callbacks[0], 0) == LUA_ERRMEM);
     fixture->alloc.deny = 0;
@@ -346,7 +349,8 @@ static void *run(void *context) {
       }
     }
     lua_pop(state, 1);
-    if (strcmp(fixture->mode, "invoke_oom") == 0) {
+    /* With zero retention the first execution stack is built on entry. */
+    if (defer_stack_failure || strcmp(fixture->mode, "invoke_oom") == 0) {
       fixture->alloc.deny = 1;
       call(fixture, 0, LUA_ERRMEM, "memory");
       require(fixture->alloc.failures >= 2);

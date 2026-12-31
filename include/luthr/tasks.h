@@ -228,8 +228,8 @@ typedef void (*luthr_lua_callback_invoke_fn)(luthr_lua_state *state,
  * the copied options, or snapshot the owning runtime's defaults on entry if
  * options is NULL. A raw VM with NULL options uses unrestricted defaults.
  * Same-carrier nested calls share the current invocation policy.
- * An entry_limit of zero or one retains one coroutine. Larger limits allow
- * concurrent outer calls on reusable stacks sharing the closure and heap.
+ * An entry_limit of zero or one admits one outer call. Larger limits allow
+ * concurrent outer calls on separate stacks sharing the closure and heap.
  * The stack can change between calls. Nested owner calls reuse their stack
  * and admission. Synchronize shared host data and clear borrowed pointers. */
 luthr_lua_runtime_status

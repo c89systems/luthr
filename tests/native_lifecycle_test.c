@@ -24,9 +24,10 @@ struct fixture {
   pthread_t pinned_carrier;
   unsigned entered, release[2], opened, closed, probes, cpu_on_reserved;
   unsigned callback_started, callback_release, callback_value, callback_parks;
+  unsigned callback_limit;
   size_t borrowed_callback_bytes;
   int callback_status, nested, marshalling_error;
-  int opaque_marshalling;
+  int opaque_marshalling, polling_callback;
   unsigned cpu_ready, ack_ready, ack_release, generated;
   int verify_handoff, hold_poll;
   unsigned park_ready, publish_park, release_epoch, peer_started;
@@ -176,7 +177,7 @@ static void init_with_allocator(struct fixture *f, unsigned max_workers, int bui
                                .carrier_target = 3,
                                .native_limit = max_workers - 1,
                                .quantum_polls = 1,
-                               .callback_limit = 1};
+                               .callback_limit = f->callback_limit ? f->callback_limit : 1};
   active = f;
   f->main = builtin ? luaL_newstate() : lua_newstate(allocate, f, 42);
   require(f->main != NULL);
@@ -458,10 +459,18 @@ static void affinity(struct fixture *f, enum affinity_cancel cancel,
   finish(f);
 }
 
+static void cpu_poll(lua_State *L, void *context);
+
 static void marshal(lua_State *L, void *context) {
   struct fixture *f = context;
   LuaExecution *execution = luaQ_current();
   pthread_t carrier = pthread_self();
+  if (f->polling_callback) {
+    lua_lock(L);
+    L->state_poll = cpu_poll;
+    L->state_poll_context = f;
+    lua_unlock(L);
+  }
   if (f->opaque_marshalling) {
     lock(f);
     f->callback_started = 1;
@@ -575,6 +584,93 @@ static void callback_identity(struct fixture *f) {
   register_callback(f, "return 43");
   provider(f);
   require(f->callback_status == LUA_OK && f->callback_value == 43);
+  unregister_callback(f);
+  finish(f);
+}
+
+struct reserve_provider {
+  struct fixture *fixture;
+  unsigned index;
+  int oversized;
+};
+
+static void same_callback_stack(lua_State *L, void *context) {
+  require(L == context);
+}
+
+static void hold_reserve_stack(lua_State *L, void *context) {
+  struct reserve_provider *call = context;
+  struct fixture *f = call->fixture;
+  lua_pushinteger(L, call->index);
+  lua_call(L, 1, 1);
+  require(lua_tointeger(L, -1) == call->index);
+  if (call->oversized) {
+    require(lua_checkstack(L, 4096));
+    return;
+  }
+  lock(f);
+  f->callback_started++;
+  notify(f);
+  while (!f->callback_release)
+    change(f);
+  unlock(f);
+  require(luaSC_callback(&f->scheduler, &f->callback, same_callback_stack, L,
+                         NULL, 0, NULL) == LUA_OK);
+}
+
+static void *reserve_provider(void *context) {
+  struct reserve_provider *call = context;
+  struct fixture *f = call->fixture;
+  require(luaSC_callback(&f->scheduler, &f->callback, hold_reserve_stack, call,
+                         NULL, 0, NULL) == LUA_OK);
+  return NULL;
+}
+
+static void callback_stack_reserve(struct fixture *f) {
+  enum { providers = LUA_CALLBACK_STACK_SPARES + 2 };
+  struct reserve_provider calls[providers];
+  pthread_t threads[providers];
+  f->callback_limit = providers;
+  init_with_allocator(f, 3, 1);
+  execute(f->main, "entries=setmetatable({}, {__mode='v'})");
+  require(luaL_loadstring(f->main,
+      "local i=...; entries[i]=coroutine.running(); return i") == LUA_OK);
+  require(luaCB_init(f->main, &f->callback, providers) == LUA_OK);
+  lua_pop(f->main, 1);
+  for (unsigned i = 0; i < providers; i++) {
+    calls[i] = (struct reserve_provider){f, i + 1, 0};
+    require(pthread_create(&threads[i], NULL, reserve_provider, &calls[i]) == 0);
+  }
+  wait_for(f, &f->callback_started, providers);
+  require(luaSC_callbacks(&f->scheduler) == providers);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  execute(f->main, "local seen={}; for _,v in pairs(entries) do "
+                   "assert(not seen[v]); seen[v]=true end");
+  lua_getglobal(f->main, "entries");
+  for (unsigned i = 1; i <= providers; ++i) {
+    require(lua_rawgeti(f->main, -1, i) == LUA_TTHREAD);
+    lua_pop(f->main, 1);
+  }
+  lua_pop(f->main, 1);
+  lock(f);
+  f->callback_release = 1;
+  notify(f);
+  unlock(f);
+  for (unsigned i = 0; i < providers; i++)
+    require(pthread_join(threads[i], NULL) == 0);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  lua_getglobal(f->main, "entries");
+  unsigned retained = 0;
+  for (unsigned i = 1; i <= providers; i++) {
+    if (lua_rawgeti(f->main, -1, i) == LUA_TTHREAD) retained++;
+    lua_pop(f->main, 1);
+  }
+  require(retained == LUA_CALLBACK_STACK_SPARES);
+  struct reserve_provider oversized = {f, providers + 1, 1};
+  reserve_provider(&oversized);
+  lua_gc(f->main, LUA_GCCOLLECT);
+  require(lua_rawgeti(f->main, -1, providers + 1) == LUA_TNIL);
+  lua_pop(f->main, 2);
   unregister_callback(f);
   finish(f);
 }
@@ -725,11 +821,7 @@ static void cpu_poll(lua_State *L, void *context) {
 }
 static void register_polling_callback(struct fixture *f, const char *source) {
   register_callback(f, source);
-  lua_State *thread = f->callback.first.thread;
-  lua_lock(thread);
-  thread->state_poll = cpu_poll;
-  thread->state_poll_context = f;
-  lua_unlock(thread);
+  f->polling_callback = 1;
 }
 static int call_registered(lua_State *L) {
   struct fixture *f = active;
@@ -1221,6 +1313,8 @@ int main(int argc, char **argv) {
     callback_fairness(f, 1);
   else if (strcmp(argv[1], "callback_identity") == 0)
     callback_identity(f);
+  else if (strcmp(argv[1], "callback_stack_reserve") == 0)
+    callback_stack_reserve(f);
   else if (strcmp(argv[1], "callback_page_reserve") == 0)
     callback_page_reserve(f);
   else if (strcmp(argv[1], "callback_dispatch") == 0)
