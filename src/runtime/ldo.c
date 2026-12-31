@@ -946,8 +946,8 @@ luaAT_entry(, int, luaD_precallC,
       goto finished;
     }
   }
-  else if (managed && f == luaB_auxwrap) {
-    n = luaB_tryauxwrap(L, func, status);
+  else if (managed && (f == luaB_auxwrap || f == luaB_coresume)) {
+    n = luaB_trypairedresume(L, func, status, f == luaB_coresume);
     if (n >= 0 && isLuacode(L->ci)) {
       checkreturn(L);
       goto finished;
@@ -2768,7 +2768,7 @@ CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
 
 /* The bounded resume keeps both gates and publishes only scalar results. */
 int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
-                         unsigned status) {
+                         unsigned status, int reportstatus) {
   l_uint32 previous_calls;
   CallInfo *yielded = luaD_pairyieldframe(L, co, func, nargs, status,
                                          &previous_calls);
@@ -2781,13 +2781,18 @@ int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func, int nargs,
   }
   count = yielded->u2.nyield;
   results = co->top.p - count;
-  if (wanted == LUA_MULTRET) wanted = count;
+  if (wanted == LUA_MULTRET) wanted = count + reportstatus;
+  if (reportstatus && wanted != 0) {
+    setbtvalue(s2v(func));
+    func++;
+    wanted--;
+  }
   for (i = 0; i < count && i < wanted; i++)
     setobjs2s(L, func + i, results + i);
   for (; i < wanted; i++) setnilvalue2s(func + i);
   L->top.p = func + wanted;
   co->top.p = results;
-  return count;
+  return count + reportstatus;
 }
 
 

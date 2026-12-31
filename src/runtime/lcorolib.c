@@ -62,15 +62,13 @@ static void finishresume (lua_State *L, lua_State *co, LuaApiRegion *region,
   }
 }
 
-enum { CO_RESUME, CO_WRAP, CO_PRIVATE_WRAP };
-
 /*
 ** Resumes a reserved coroutine. Returns the number of results for non-error
 ** cases, -1 for errors, or -2 when another operation owns the target.
 */
 static int resumepair (lua_State *L, lua_State *co, int narg,
                        LuaCoroutineScope *scope, LuaApiRegion *region,
-                       LuaWorldScope suspended, int mode) {
+                       LuaWorldScope suspended, int reportstatus) {
   int status, nres;
   l_uint32 calls = getCcalls(L);
   /* A retained caller roots the target through its argument, wrapper or
@@ -114,7 +112,7 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
     }
     /* The reservation includes the status slot. Place it before the
     ** transferred values so even a large yield needs only one pass. */
-    if (mode == CO_RESUME) {
+    if (reportstatus) {
       setbtvalue(s2v(L->top.p));
       L->top.p++;
     }
@@ -130,12 +128,47 @@ static int resumepair (lua_State *L, lua_State *co, int narg,
   }
 }
 
-static int auxresume (lua_State *L, lua_State *co, int narg,
-                      LuaCoroutineScope *scope, int mode) {
+static int resumeoutcome (lua_State *L, lua_State *co, int r,
+                          LuaCoroutineScope *scope, int reportstatus) {
+  if (l_likely(r >= 0)) {
+    luaO_end(scope);
+    return r + reportstatus;
+  }
+  if (reportstatus) {
+    if (r != -2) luaO_end(scope);
+    lua_pushboolean(L, 0);
+    if (r == -2) lua_pushliteral(L, "cannot resume non-suspended coroutine");
+    else lua_insert(L, -2);
+    return 2;
+  }
+  if (r == -2) return luaL_error(L, "cannot resume non-suspended coroutine");
+  {
+    LuaWorldScope depth = luaW_suspendapi();
+    int stat = lua_status(co);
+    if (stat != LUA_OK && stat != LUA_YIELD) {  /* close its tbc variables */
+      stat = lua_closethread(co, L);
+      lua_assert(stat != LUA_OK);
+      lua_xmove(co, L, 1);
+    }
+    luaW_restoreapi(depth);
+    if (stat != LUA_ERRMEM && lua_type(L, -1) == LUA_TSTRING) {
+      luaL_where(L, 1);
+      lua_insert(L, -2);
+      lua_concat(L, 2);
+    }
+  }
+  luaO_end(scope);
+  return lua_error(L);
+}
+
+
+static int auxresume (lua_State *L, lua_State *co, int narg, int reportstatus) {
   NativeStackContext *context = luaE_getnativestackcontext();
   LuaApiRegion *region = context->api_region;
   LuaWorldScope suspended = {0};
-  if (L == co) return -2;
+  LuaCoroutineScope scope;
+  int r;
+  if (L == co) return resumeoutcome(L, co, -2, NULL, reportstatus);
   /* A local continuation can use the caller's slot. If its stack is being
   ** borrowed, release the caller and take the gates in canonical order. */
   if (region != NULL && region->state == L && L->stack_peer == NULL &&
@@ -146,15 +179,15 @@ static int auxresume (lua_State *L, lua_State *co, int narg,
     region = NULL;
     luaX_lockpair(L, co);
   }
-  return resumepair(L, co, narg, scope, region, suspended, mode);
+  r = resumepair(L, co, narg, &scope, region, suspended, reportstatus);
+  return resumeoutcome(L, co, r, &scope, reportstatus);
 }
 
 
 int luaB_coresume (lua_State *L) {
   lua_State *co;
   StkId arg;
-  LuaCoroutineScope scope;
-  int nargs, r;
+  int nargs;
   lua_lock(L);
   arg = L->ci->func.p + 1;
   if (l_unlikely(arg >= L->top.p || !ttisthread(s2v(arg)))) {
@@ -164,52 +197,12 @@ int luaB_coresume (lua_State *L) {
   co = thvalue(s2v(arg));
   nargs = cast_int(L->top.p - (arg + 1));
   lua_unlock(L);
-  r = auxresume(L, co, nargs, &scope, CO_RESUME);
-  if (r == -2) {
-    lua_pushboolean(L, 0);
-    lua_pushliteral(L, "cannot resume non-suspended coroutine");
-    return 2;
-  }
-  luaO_end(&scope);
-  if (l_unlikely(r < 0)) {
-    lua_pushboolean(L, 0);
-    lua_insert(L, -2);
-    return 2;  /* return false + error message */
-  }
-  return r + 1;
-}
-
-
-static int wrapresult (lua_State *L, lua_State *co, int r,
-                       LuaCoroutineScope *scope) {
-  if (r == -2)
-    return luaL_error(L, "cannot resume non-suspended coroutine");
-  if (l_unlikely(r < 0)) {  /* error? */
-    LuaWorldScope depth = luaW_suspendapi();
-    int stat = lua_status(co);
-    if (stat != LUA_OK && stat != LUA_YIELD) {  /* error in the coroutine? */
-      stat = lua_closethread(co, L);  /* close its tbc variables */
-      lua_assert(stat != LUA_OK);
-      lua_xmove(co, L, 1);  /* move error message to the caller */
-    }
-    luaW_restoreapi(depth);
-    if (stat != LUA_ERRMEM &&  /* not a memory error and ... */
-        lua_type(L, -1) == LUA_TSTRING) {  /* ... error object is a string? */
-      luaL_where(L, 1);  /* add extra info, if available */
-      lua_insert(L, -2);
-      lua_concat(L, 2);
-    }
-    luaO_end(scope);
-    return lua_error(L);  /* propagate error */
-  }
-  luaO_end(scope);
-  return r;
+  return auxresume(L, co, nargs, 1);
 }
 
 
 int luaB_auxwrap (lua_State *L) {
   LuaNativeRoot target;
-  LuaCoroutineScope scope;
   const TValue *value;
   lua_State *co;
   int narg, nres;
@@ -227,37 +220,45 @@ int luaB_auxwrap (lua_State *L) {
   co = thvalue(value);
   narg = cast_int(L->top.p - (L->ci->func.p + 1));
   lua_unlock(L);
-  nres = auxresume(L, co, narg, &scope, CO_WRAP);
-  nres = wrapresult(L, co, nres, &scope);
+  nres = auxresume(L, co, narg, 0);
   return luaL_rootresult(L, &target, 1, nres);
 }
 
-/* A private wrapper retains its capture through the nonwaiting pair claim.
-** The coroutine operation keeps both states rooted once either gate can be
-** withdrawn. The ordinary C frame stays visible during the whole resume. */
-int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
+/* A direct argument or a private capture retains the target through the
+** nonwaiting pair claim. Both library calls use the same frame and root
+** publication when the child needs to leave the retained pair. */
+int luaB_trypairedresume (lua_State *L, StkId func, unsigned status,
+                          int reportstatus) {
   CallInfo *caller = L->ci;
-  CClosure *closure;
+  const TValue *target;
   lua_State *co;
   LuaCallScope call;
   LuaCoroutineScope operation;
   LuaWorldScope suspended = {0};
   ptrdiff_t offset;
   int nargs, nres;
-  if (!ttisCclosure(s2v(func)) || !isLuacode(caller) || caller->next == NULL ||
+  if (!isLuacode(caller) || caller->next == NULL ||
       gethookmask(L) || L->stack_peer != NULL || L->object_scopes != NULL ||
       L->stack_last.p - L->top.p <= LUA_MINSTACK || luaW_ownsheap(L))
     return -1;
-  closure = clCvalue(s2v(func));
-  if (closure->nupvalues != 1 || !luaA_local(L, obj2gco(closure)) ||
-      !ttisthread(&closure->upvalue[0]))
-    return -1;
-  co = thvalue(&closure->upvalue[0]);
+  if (reportstatus) {
+    if (func + 1 >= L->top.p) return -1;
+    target = s2v(func + 1);
+  }
+  else {
+    CClosure *closure;
+    if (!ttisCclosure(s2v(func))) return -1;
+    closure = clCvalue(s2v(func));
+    if (closure->nupvalues != 1 || !luaA_local(L, obj2gco(closure))) return -1;
+    target = &closure->upvalue[0];
+  }
+  if (!ttisthread(target)) return -1;
+  co = thvalue(target);
   offset = savestack(L, func);
   if (co == L || !luaX_joinpair(L, co)) return -1;
   func = restorestack(L, offset);
-  nargs = cast_int(L->top.p - (func + 1));
-  nres = luaD_tryresumepair(L, co, func, nargs, status);
+  nargs = cast_int(L->top.p - (func + 1 + reportstatus));
+  nres = luaD_tryresumepair(L, co, func, nargs, status, reportstatus);
   if (nres >= 0) {
     luaX_transferpair(co, L);
     return nres;
@@ -266,8 +267,8 @@ int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status) {
   luaD_initframe(L, caller->next, func, status | CIST_C, L->top.p + LUA_MINSTACK);
   luaQ_entercall(L, &call);
   call.context->api_region = NULL;
-  nres = resumepair(L, co, nargs, &operation, &call.api, suspended, CO_PRIVATE_WRAP);
-  nres = wrapresult(L, co, nres, &operation);
+  nres = resumepair(L, co, nargs, &operation, &call.api, suspended, reportstatus);
+  nres = resumeoutcome(L, co, nres, &operation, reportstatus);
   luaQ_leavecall(L, &call);
   return nres;
 }

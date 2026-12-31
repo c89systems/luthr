@@ -155,10 +155,12 @@ between to-be-closed values below it.
 This transition also applies when another thread first enters the child
 or a Lua caller resumes it through a paired stack reservation.
 
-During a paired resume the parent and child can hold both stack gates
-under one managed admission. A Lua hook on the child can read the hook
-registry under that admission. The active gate belongs to the parent
-until the runtime transfers admission to the child or the child returns.
+`coroutine.resume` and `coroutine.wrap` share paired admission and result
+handling. The parent and child can hold both stack gates under one managed
+admission. A bounded yield continuation can return directly to the parent,
+including the success flag for `resume`. A Lua hook on the child can read
+the hook registry under the same admission. The active gate belongs to the
+parent until the runtime transfers admission to the child or the child returns.
 
 When a call chain outgrows the two spare frames, each of the first two
 allocations adds three frames. For an inline host stack without a cache

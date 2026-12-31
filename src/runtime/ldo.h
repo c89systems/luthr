@@ -165,7 +165,7 @@ LUAI_FUNC void luaD_callnoyield (lua_State *L, StkId func, int nResults);
 LUAI_FUNC int luaD_resume (lua_State *L, l_uint32 calls, int nargs,
                            int *nresults);
 LUAI_FUNC int luaD_tryresumepair (lua_State *L, lua_State *co, StkId func,
-                                  int nargs, unsigned status);
+                                  int nargs, unsigned status, int reportstatus);
 LUAI_FUNC CallInfo *luaD_pairyieldframe (lua_State *L, lua_State *co, StkId func,
                                          int nargs, unsigned status,
                                          l_uint32 *previous);

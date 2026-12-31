@@ -153,6 +153,22 @@ for i = 1, 200 do
 end
 assert(select('#', bounded()) == 0 and wrapper_hooks == 2)
 
+local resumed = coroutine.create(function()
+  for i = 1, 12 do yield(i, 17) end
+end)
+assert((coroutine.resume(resumed)))
+local ok, first, second, padded = coroutine.resume(resumed, "ignored")
+assert(ok and first == 2 and second == 17 and padded == nil)
+coroutine.resume(resumed)
+local values = table.pack(coroutine.resume(resumed))
+assert(values.n == 3 and values[1] == true and values[2] == 4 and values[3] == 17)
+for i = 5, 12 do
+  local ok, value = coroutine.resume(resumed)
+  assert(ok and value == i)
+end
+values = table.pack(coroutine.resume(resumed))
+assert(values.n == 1 and values[1] == true and coroutine.status(resumed) == "dead")
+
 local function fold(iterator, closer, seed)
   local function initial() return seed end
   local sum, squares = seed, 0

@@ -47,7 +47,8 @@ l_sinline lua_CFunction luaB_recordcallee (const TValue *value) {
   }
   return NULL;
 }
-LUAI_FUNC int luaB_tryauxwrap (lua_State *L, StkId func, unsigned status);
+LUAI_FUNC int luaB_trypairedresume (lua_State *L, StkId func, unsigned status,
+                                    int reportstatus);
 LUAI_FUNC int luaB_sendvalue (lua_State *L);
 LUAI_FUNC int luaB_receivemethod (lua_State *L);
 LUAI_FUNC int luaB_trychannel (lua_State *L, StkId func, unsigned status, int sending);
